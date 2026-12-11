@@ -303,6 +303,11 @@ struct Impl {
     std::vector<std::string> targets;
   };
   std::vector<BuildExport> build_exports;
+  // file(GENERATE OUTPUT f CONTENT|INPUT ...): the text (genex not yet expanded), written at generation
+  struct GeneratedFile {
+    std::string file, content;
+  };
+  std::vector<GeneratedFile> generated_files;
   std::set<std::string> include_guards;  // include_guard(): the scopes already entered (file, directory or global)
   std::map<TaskId, std::unique_ptr<Task>> tasks;
   std::deque<TaskId> ready;

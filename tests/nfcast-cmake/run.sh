@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# nfcast-cmake, the CMake-language interpreter in lib/ast/cmake (docs/notes/nfcast-cmake.md), built with the host C++
+# nfcast-cmake, the CMake-language interpreter in lib/ast/cmake (docs/notes/nfcast-cmake.md), built with the host C++ (with nfcpoly.cpp for string(JSON))
 # compiler ($CXX, default c++; the engine is plain C++17):
 #   - driver.cpp configures every tests/nfcast-cmake/cases/*/CMakeLists.txt; what it prints on stderr must equal the
 #     expected.txt next to it, which CMake wrote (tests/nfcast-cmake/regen.sh)
@@ -18,7 +18,7 @@ read -ra extra <<< "${NFCAST_CMAKE_FLAGS:-}"; flags+=("${extra[@]}")
 [ "${NFCAST_CMAKE_SANITIZE:-0}" = 1 ] && flags+=(-O1 -fsanitize=address,undefined -fno-omit-frame-pointer)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 objs=(); pids=()
-for f in lib/ast/cmake/*.cpp tests/nfcast-cmake/driver.cpp tests/nfcast-cmake/host.cpp; do
+for f in lib/ast/cmake/*.cpp lib/poly/nfcpoly.cpp tests/nfcast-cmake/driver.cpp tests/nfcast-cmake/host.cpp; do
   o=$tmp/$(basename "$f" .cpp).o; objs+=("$o")
   ("$CXX" "${flags[@]}" -c "$f" -o "$o" > "$o.log" 2>&1 || touch "$o.failed") & pids+=($!)
 done

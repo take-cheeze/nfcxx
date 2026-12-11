@@ -15,6 +15,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "../../poly/nfcpoly.hpp"  // string(JSON): nfcpoly::Json, the document reader
 #include "nfcast_cmake_impl.hpp"
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -499,6 +500,116 @@ ShellRun run_shell(const std::string& cmd) {
   return r;
 }
 
+// ---- string(JSON): the documents are read by nfcpoly's JSON (lib/poly/nfcpoly.hpp, RFC 8259) ----
+// string(JSON <out> [ERROR_VARIABLE <err>] GET|TYPE|LENGTH|MEMBER|EQUAL <json> ...): a path is member names (object) or
+// indexes (array), each argument taken as an index when the value at that point is an array.
+struct JsonFailure {
+  std::string message;
+};
+
+nfcpoly::Json json_walk(const nfcpoly::Json& doc, const std::vector<std::string>& path, std::size_t n) {
+  nfcpoly::Json v = doc;
+  for (std::size_t k = 0; k < n; ++k) {
+    const std::string& p = path[k];
+    if (v.type() == nfcpoly::Json::Arr) {
+      char* end = nullptr;
+      long long i = std::strtoll(p.c_str(), &end, 10);
+      if (p.empty() || *end != '\0' || i < 0 || static_cast<std::size_t>(i) >= v.size())
+        throw JsonFailure{"array index " + p + " is out of range or not a number"};
+      v = v.at(static_cast<std::size_t>(i));
+    } else if (v.type() == nfcpoly::Json::Obj) {
+      std::optional<nfcpoly::Json> m = v.find(p);
+      if (!m) throw JsonFailure{"member \"" + p + "\" not found"};
+      v = *m;
+    } else {
+      throw JsonFailure{"member \"" + p + "\" of a value that is not an array or object"};
+    }
+  }
+  return v;
+}
+
+std::string json_type_name(const nfcpoly::Json& v) {
+  switch (v.type()) {
+    case nfcpoly::Json::Null: return "NULL";
+    case nfcpoly::Json::True:
+    case nfcpoly::Json::False: return "BOOLEAN";
+    case nfcpoly::Json::Int:
+    case nfcpoly::Json::Num: return "NUMBER";
+    case nfcpoly::Json::Str: return "STRING";
+    case nfcpoly::Json::Arr: return "ARRAY";
+    case nfcpoly::Json::Obj: return "OBJECT";
+  }
+  return "NULL";
+}
+
+void b_string_json(Impl& I, Task& t, Args& a) {
+  // a[0] is JSON, a[1] the output variable
+  need(a, 3, "string");
+  std::size_t k = 2;
+  std::string err_var;
+  if (a[k] == "ERROR_VARIABLE") {
+    need(a, k + 4, "string");
+    err_var = a[k + 1];
+    k += 2;
+  }
+  need(a, k + 2, "string");
+  const std::string mode = a[k], json = a[k + 1];
+  std::vector<std::string> path(a.begin() + static_cast<std::ptrdiff_t>(k + 2), a.end());
+  std::string result, error;
+  try {
+    nfcpoly::Json doc;
+    try {
+      doc = nfcpoly::Json::parse(json);
+    } catch (const nfcpoly::JsonError& e) {
+      throw JsonFailure{e.what()};
+    }
+    if (mode == "GET") {
+      nfcpoly::Json v = json_walk(doc, path, path.size());
+      switch (v.type()) {
+        case nfcpoly::Json::Null: result = ""; break;
+        case nfcpoly::Json::Str: result = std::string(v.string()); break;
+        case nfcpoly::Json::True: result = "ON"; break;
+        case nfcpoly::Json::False: result = "OFF"; break;
+        default: result = v.encode(); break;  // numbers and containers as their JSON text
+      }
+    } else if (mode == "TYPE") {
+      result = json_type_name(json_walk(doc, path, path.size()));
+    } else if (mode == "LENGTH") {
+      nfcpoly::Json v = json_walk(doc, path, path.size());
+      if (!v.is_container()) throw JsonFailure{"JSON value is not an array or object"};
+      result = std::to_string(v.size());
+    } else if (mode == "MEMBER") {
+      // MEMBER <json> [<member|index>...] <index>: the name of the index-th member of the object at the path
+      if (path.empty()) throw JsonFailure{"MEMBER needs an index"};
+      nfcpoly::Json v = json_walk(doc, path, path.size() - 1);
+      if (v.type() != nfcpoly::Json::Obj) throw JsonFailure{"JSON value is not an object"};
+      char* end = nullptr;
+      long long i = std::strtoll(path.back().c_str(), &end, 10);
+      if (*end != '\0' || i < 0 || static_cast<std::size_t>(i) >= v.size()) throw JsonFailure{"member index out of range"};
+      result = v.key(static_cast<std::size_t>(i));
+    } else if (mode == "EQUAL") {
+      // EQUAL <json2>: the same document, compared as compact JSON text
+      if (path.size() != 1) throw JsonFailure{"EQUAL takes one JSON string"};
+      nfcpoly::Json other;
+      try {
+        other = nfcpoly::Json::parse(path[0]);
+      } catch (const nfcpoly::JsonError& e) {
+        throw JsonFailure{e.what()};
+      }
+      result = doc.encode() == other.encode() ? "TRUE" : "FALSE";
+    } else {
+      throw JsonFailure{"sub-command " + mode + " is not supported"};
+    }
+  } catch (const JsonFailure& f) {
+    error = f.message;
+  } catch (const nfcpoly::JsonError& e) {
+    error = e.what();
+  }
+  if (!error.empty() && err_var.empty()) err("string(JSON) " + mode + ": " + error);
+  I.set_var(t, a[1], error.empty() ? result : std::string());
+  if (!err_var.empty()) I.set_var(t, err_var, error);
+}
+
 void b_string(Impl& I, Task& t, const Cmd&, Args& a) {
   need(a, 1, "string");
   const std::string& sub = a[0];
@@ -646,6 +757,8 @@ void b_string(Impl& I, Task& t, const Cmd&, Args& a) {
     if (r.status != 0) err("string " + sub + " failed: " + r.out);
     while (!r.out.empty() && (r.out.back() == '\n' || r.out.back() == '\r')) r.out.pop_back();
     out(a[1], r.out);
+  } else if (sub == "JSON") {
+    b_string_json(I, t, a);
   } else if (sub == "TIMESTAMP") {
     // as cmake: the time now, or SOURCE_DATE_EPOCH (seconds, UTC) when it is set
     need(a, 2, "string");
@@ -1218,6 +1331,14 @@ void b_export(Impl& I, Task& t, const Cmd&, Args& a) {
   if (file.empty()) err("export TARGETS requires FILE");
   be.file = I.abs_path(I.var(t, "CMAKE_CURRENT_BINARY_DIR").value_or("."), file);
   I.build_exports.push_back(std::move(be));
+}
+
+// build_command(<var> [CONFIGURATION cfg] ...): the command that builds the project in the
+// build tree. Ninja and Make generators use CMAKE_MAKE_PROGRAM; otherwise use `cmake --build`.
+void b_build_command(Impl& I, Task& t, const Cmd&, Args& a) {
+  need(a, 1, "build_command");
+  std::string prog = I.var(t, "CMAKE_MAKE_PROGRAM").value_or("");
+  I.set_var(t, a[0], prog.empty() ? std::string("cmake --build .") : prog);
 }
 
 void b_add_subdirectory(Impl& I, Task& t, const Cmd& c, Args& a) {
@@ -2210,6 +2331,8 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
         o.destination = g == "RUNTIME" ? "bin" : g == "PUBLIC_HEADER" || g == "PRIVATE_HEADER" ? "include" : "lib";
         o.has_destination = true;
       }
+      // BUNDLE and FRAMEWORK are Apple-only artifacts: elsewhere CMake installs nothing for them
+      if ((g == "BUNDLE" || g == "FRAMEWORK") && I.var(t, "CMAKE_SYSTEM_NAME").value_or("") != "Darwin") continue;
       if (g != "RUNTIME" && g != "LIBRARY" && g != "ARCHIVE" && g != "PUBLIC_HEADER" && g != "PRIVATE_HEADER") {
         InstallRule r;
         r.unsupported = "install(TARGETS) " + g + " is not generated by the Ninja generator";
@@ -2276,9 +2399,8 @@ void b_install(Impl& I, Task& t, const Cmd&, Args& a) {
       InstallRule r;
       r.kind = mode == "FILES" ? "FILE" : mode == "PROGRAMS" ? "PROGRAM" : "DIRECTORY";
       r.item = I.abs_path(d->source, f);
-      if (mode == "DIRECTORY" && !f.empty() && f.back() == '/') {
-        r.unsupported = "install(DIRECTORY " + f + ") (the contents of a directory) is not generated by the Ninja generator";
-      }
+      // install(DIRECTORY dir/): the contents of dir, not dir itself; the trailing slash marks that form
+      if (mode == "DIRECTORY" && !f.empty() && f.back() == '/' && r.item.back() != '/') r.item += '/';
       r.destination = o.destination;
       r.permissions = o.permissions;
       r.configs = o.configs;
@@ -2653,6 +2775,26 @@ void b_file(Impl& I, Task& t, const Cmd&, Args& a) {
       lines.push_back(e);
     }
     I.set_var(t, a[2], join(lines));
+  } else if (sub == "GENERATE") {
+    // file(GENERATE OUTPUT o CONTENT c | INPUT i [TARGET t] ...): written when the build files are generated,
+    // with generator expressions expanded there. TARGET and CONDITION are accepted but not applied.
+    std::string out, content, input;
+    bool have_content = false;
+    for (std::size_t k = 1; k < a.size(); ++k) {
+      if (a[k] == "OUTPUT" && k + 1 < a.size()) out = a[++k];
+      else if (a[k] == "CONTENT" && k + 1 < a.size()) { content = a[++k]; have_content = true; }
+      else if (a[k] == "INPUT" && k + 1 < a.size()) input = a[++k];
+      else if ((a[k] == "TARGET" || a[k] == "CONDITION" || a[k] == "NEWLINE_STYLE") && k + 1 < a.size()) ++k;
+    }
+    if (out.empty()) err("file(GENERATE) requires OUTPUT");
+    if (!have_content && input.empty()) err("file(GENERATE) requires CONTENT or INPUT");
+    if (!have_content) {
+      std::string data;
+      std::string src = I.abs_path(base, input);
+      if (!read_text(I, src, data)) err("file(GENERATE) cannot read INPUT:\n  " + src);
+      content = data;
+    }
+    I.generated_files.push_back({I.abs_path(base, out), content});
   } else if (sub == "WRITE" || sub == "APPEND") {
     need(a, 2, "file");
     std::string p = I.abs_path(I.dir_of(t)->binary, a[1]);
@@ -3315,6 +3457,7 @@ void register_builtins(Impl& I) {
   b["include"] = b_include;
   b["try_compile"] = b_try_compile;
   b["export"] = b_export;
+  b["build_command"] = b_build_command;
   b["try_run"] = b_try_run;
   b["add_subdirectory"] = b_add_subdirectory;
   b["cmake_language"] = b_cmake_language;

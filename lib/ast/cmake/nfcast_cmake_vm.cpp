@@ -811,6 +811,10 @@ void Impl::invoke(Task& t, const std::string& name, std::vector<std::string> arg
     for (std::size_t k = 0; k < fn.params.size(); ++k) put(fn.params[k], args[k]);
     put("CMAKE_CURRENT_FUNCTION", fn.name);
     put("CMAKE_CURRENT_FUNCTION_LIST_FILE", fn.code->file);
+    {
+      std::size_t sl = fn.code->file.rfind('/');
+      put("CMAKE_CURRENT_FUNCTION_LIST_DIR", sl == std::string::npos ? std::string(".") : fn.code->file.substr(0, sl));
+    }
     Frame f;
     f.kind = Frame::Function;
     f.code = fn.code;

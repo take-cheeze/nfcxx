@@ -360,6 +360,20 @@ class Ninja {
       if (name == "TARGET_FILE_NAME") return f.substr(f.rfind('/') + 1);
       return f;
     }
+    if (name.size() > 12 && name.compare(name.size() - 12, 12, "_COMPILER_ID") == 0) {  // $<CXX_COMPILER_ID:GNU,Clang>
+      std::string lang_name = name.substr(0, name.size() - 12);
+      std::string id = upper(topvar("CMAKE_" + lang_name + "_COMPILER_ID").value_or(""));
+      if (lang_name != "C" && lang_name != "CXX") fail("Unsupported generator expression $<" + name + ":...> in \"" + inner + "\" (nfcast-cmake generates Ninja build files).");
+      std::size_t from = 0;
+      while (from <= arg.size()) {  // a comma-separated list of ids
+        std::size_t comma = arg.find(',', from);
+        std::string one_id = upper(arg.substr(from, comma == std::string::npos ? std::string::npos : comma - from));
+        if (one_id == id) return "1";
+        if (comma == std::string::npos) break;
+        from = comma + 1;
+      }
+      return "0";
+    }
     if (name == "TARGET_PROPERTY") {  // $<TARGET_PROPERTY:tgt,prop>: the target's property (empty when unset)
       std::size_t comma = arg.find(',');
       if (comma == std::string::npos) fail("$<TARGET_PROPERTY:tgt,prop> needs a property: \"" + inner + "\"");
@@ -935,10 +949,14 @@ class Ninja {
       std::string base = r.rename.empty() || it.dir ? basename_of(it.src) : r.rename;
       std::string line = "mkdir -p " + D + " && echo \"-- Installing: ${DESTDIR}\"" + shell_word(dir + "/" + base);
       if (it.dir) {
-        line += " && cp -R" + std::string(it.source_perms ? "p" : "") + " " + shell_word(it.src) + " " + D + "/";
+        // a trailing slash copies the contents of the directory into the destination itself
+        const bool contents = it.src.size() > 1 && it.src.back() == '/';
+        const std::string from = contents ? shell_word(it.src.substr(0, it.src.size() - 1)) + "/." : shell_word(it.src);
+        const std::string into = contents ? D : D + "/" + shell_word(base);
+        line += " && cp -R" + std::string(it.source_perms ? "p" : "") + " " + from + " " + D + "/";
         if (!it.source_perms) {
-          line += " && find " + D + "/" + shell_word(base) + " -type d -exec chmod 755 {} +";
-          line += " && find " + D + "/" + shell_word(base) + " -type f -exec chmod 644 {} +";
+          line += " && find " + into + " -type d -exec chmod 755 {} +";
+          line += " && find " + into + " -type f -exec chmod 644 {} +";
         }
       } else {
         line += " && cp -f " + shell_word(it.src) + " " + D + "/" + shell_word(base);
@@ -1075,6 +1093,7 @@ class Ninja {
       for (const InstallRule& r : rules) members.push_back(&r);
       files.push_back({be.file, export_text(ex, members)});
     }
+    for (const auto& gf : I_.generated_files) files.push_back({gf.file, genex(gf.content, nullptr, "", false)});
     for (const auto& dp : I_.dirs) {
       for (const InstallRule& r : dp->install) {
         if (!r.unsupported.empty()) fail(r.unsupported);
@@ -1165,6 +1184,12 @@ Result State::generate_ninja() {
     }
 #endif
     for (const auto& [file, content] : gen.files) {
+      // file(GENERATE) may name directories that do not exist yet: create them, one level at a time
+      for (std::size_t slash = file.find('/', 1); slash != std::string::npos; slash = file.find('/', slash + 1)) {
+        struct stat st;
+        std::string dir = file.substr(0, slash);
+        if (stat(dir.c_str(), &st) != 0) mkdir(dir.c_str(), 0777);
+      }
       std::ofstream g(file, std::ios::binary);
       if (!g || !(g << content)) {
         r.status = Result::Failed;

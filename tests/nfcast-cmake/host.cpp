@@ -457,6 +457,28 @@ endif()
 )");
   CHECK(r.ok());
   CHECK_EQ(S.get("hit").value_or("?"), "123");
+  // string(JSON) on nfcpoly's reader: GET, TYPE, LENGTH, MEMBER, EQUAL, and errors through ERROR_VARIABLE
+  r = S.exec(R"(set(j "{\"a\":[1,\"x\",{\"b\":true}],\"n\":null}")
+string(JSON g GET "${j}" a 2 b)
+string(JSON ty TYPE "${j}" a)
+string(JSON len LENGTH "${j}" a)
+string(JSON mem MEMBER "${j}" 1)
+string(JSON s GET "${j}" a 1)
+string(JSON eq EQUAL "${j}" "{\"a\":[1,\"x\",{\"b\":true}],\"n\":null}")
+string(JSON bad ERROR_VARIABLE err GET "${j}" zz)
+set(seen "${g}|${ty}|${len}|${mem}|${s}|${eq}|${bad}|${err}")
+)");
+  CHECK(r.ok());
+  CHECK_EQ(S.get("seen").value_or("?"), "ON|ARRAY|3|n|x|TRUE||member \"zz\" not found");
+  // build_command(): the make program when the generator set one, else the cmake --build form
+  r = S.exec(R"(set(CMAKE_MAKE_PROGRAM "/usr/bin/ninja")
+build_command(bc_with)
+unset(CMAKE_MAKE_PROGRAM)
+build_command(bc_without)
+)");
+  CHECK(r.ok());
+  CHECK_EQ(S.get("bc_with").value_or("?"), "/usr/bin/ninja");
+  CHECK_EQ(S.get("bc_without").value_or("?"), "cmake --build .");
   // CMake's own modules and the compile checks they run (skipped where no CMake modules are installed)
   if (S.get("CMAKE_ROOT").value_or("").size()) {
     r = S.exec(R"(project(hostcheck C CXX)

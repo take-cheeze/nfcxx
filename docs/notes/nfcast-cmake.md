@@ -174,11 +174,11 @@ Inside `cmake_language(CALL execute_process ...)` the process is run to its end 
 | Group | Commands |
 | --- | --- |
 | Variables and messages | `set` (`CACHE`, `PARENT_SCOPE`, `ENV`), `unset`, `option`, `mark_as_advanced`, `message` (all modes, `CHECK_START`/`PASS`/`FAIL`), `math` (`EXPR`, `OUTPUT_FORMAT`) |
-| Text and lists | `string` (`APPEND`, `PREPEND`, `CONCAT`, `JOIN`, `LENGTH`, `SUBSTRING`, `FIND`, `REPLACE`, `TOLOWER`, `TOUPPER`, `STRIP`, `REPEAT`, `COMPARE`, `REGEX MATCH/MATCHALL/REPLACE`, `ASCII`, `HEX`, `MAKE_C_IDENTIFIER`, `GENEX_STRIP`, `CONFIGURE`), `list` (every subcommand, including `SORT`, `FILTER`, `TRANSFORM`), `cmake_parse_arguments` (also `PARSE_ARGV`), `separate_arguments` |
+| Text and lists | `string` (`APPEND`, `PREPEND`, `CONCAT`, `JOIN`, `LENGTH`, `SUBSTRING`, `FIND`, `REPLACE`, `TOLOWER`, `TOUPPER`, `STRIP`, `REPEAT`, `COMPARE`, `REGEX MATCH/MATCHALL/REPLACE`, `ASCII`, `HEX`, `MAKE_C_IDENTIFIER`, `GENEX_STRIP`, `CONFIGURE`, `JSON` (`GET`, `TYPE`, `LENGTH`, `MEMBER`, `EQUAL`, `ERROR_VARIABLE`, read with `nfcpoly::Json`), `MD5`/`SHA*`, `TIMESTAMP`), `list` (every subcommand, including `SORT`, `FILTER`, `TRANSFORM`), `cmake_parse_arguments` (also `PARSE_ARGV`), `separate_arguments` |
 | Flow | `if`, `foreach` (`RANGE`, `IN LISTS/ITEMS/ZIP_LISTS`), `while`, `break`, `continue`, `function`, `macro`, `block`, `return`, `include`, `add_subdirectory`, `cmake_language` (`CALL`, `EVAL CODE`, `GET_MESSAGE_LOG_LEVEL`), `cmake_minimum_required`, `cmake_policy`, `project` |
 | Properties | `set_property`, `get_property`, `define_property`, `get_cmake_property`, `set/get_target_property`, `set/get_directory_property`, `set_source_files_properties`, `get_source_file_property`, `set_tests_properties`, `get_test_property` |
 | Targets | `add_executable`, `add_library` (types, `ALIAS`, `IMPORTED`, `INTERFACE`), `add_custom_target`, `add_test`, `target_include_directories`, `target_compile_definitions`, `target_compile_options`, `target_compile_features`, `target_link_libraries`, `target_link_options`, `target_sources`, `include_directories`, `add_compile_definitions`, `add_compile_options`, `add_link_options`, `add_definitions`, `link_directories`, `link_libraries` |
-| Files | `file` (`READ`, `STRINGS`, `WRITE`, `APPEND`, `TOUCH`, `MAKE_DIRECTORY`, `CHMOD`, `CHMOD_RECURSE`, `REMOVE`, `REMOVE_RECURSE`, `GLOB`, `GLOB_RECURSE`, `RELATIVE_PATH`, `TO_CMAKE_PATH`, `REAL_PATH`, `CONFIGURE`, `SIZE`), `configure_file` (`#cmakedefine`, `#cmakedefine01`, `@ONLY`), `get_filename_component`, `find_program`, `site_name` |
+| Files | `file` (`READ`, `STRINGS`, `WRITE`, `APPEND`, `TOUCH`, `MAKE_DIRECTORY`, `CHMOD`, `CHMOD_RECURSE`, `REMOVE`, `REMOVE_RECURSE`, `GLOB`, `GLOB_RECURSE`, `RELATIVE_PATH`, `TO_CMAKE_PATH`, `REAL_PATH`, `CONFIGURE`, `SIZE`, `GENERATE`), `configure_file` (`#cmakedefine`, `#cmakedefine01`, `@ONLY`), `get_filename_component`, `find_program`, `site_name` |
 | Processes | `execute_process` (through the graph) |
 | Accepted, no effect | `add_custom_command`, `add_dependencies`, `enable_testing`, `enable_language`, `install` |
 
@@ -243,14 +243,17 @@ What it writes:
   - Each step runs every time (its target output file is never created), as CMake's install does.
   - `install(DIRECTORY ... FILES_MATCHING PATTERN p [EXCLUDE])` copies the matching files of the tree with their
     directories; `find` filters when the install runs. `install(FILES ... RENAME name)` renames one file.
+  - `install(DIRECTORY dir/)` (with the trailing slash) copies the contents of `dir` into the destination.
   - `install(TARGETS ... EXPORT name)` and `install(EXPORT name NAMESPACE ns DESTINATION d [FILE f])` write an export file
     under `CMakeFiles/Export` at generate time and install it. This is a simplified file, not CMake's: the targets are
     IMPORTED at the places their artifacts are installed, with their INTERFACE_* properties (INSTALL_INTERFACE is relative
     to the prefix, BUILD_INTERFACE is left out). It has no `<name>-noconfig.cmake`, so the install of an export set
     differs from CMake's by that file.
   - Not generated, and each fails the generate step with its name: `install(CODE)`, `install(SCRIPT)`,
-    RUNTIME_DEPENDENCY_SET, FILE_SET, the OBJECTS, FRAMEWORK, BUNDLE and RESOURCE groups, NAMELINK_ONLY, REGEX, and a
-    DIRECTORY given with a trailing slash.
+    RUNTIME_DEPENDENCY_SET, FILE_SET, the OBJECTS and RESOURCE groups, NAMELINK_ONLY and REGEX. The FRAMEWORK and BUNDLE
+    groups install nothing off Apple, as in CMake, and fail the generate step on Apple hosts.
+  - `file(GENERATE OUTPUT o CONTENT c | INPUT i)` writes its file at generate time, with generator expressions expanded
+    (without a target: `TARGET`, `CONDITION` and `NEWLINE_STYLE` are accepted and not applied).
 
 Generator expressions that the generator evaluates: `$<CONFIG:...>`, `$<COMPILE_LANGUAGE:...>`, `$<BOOL:...>`, `$<NOT:...>`,
 `$<AND:...>`, `$<OR:...>`, `$<BUILD_INTERFACE:...>`, `$<INSTALL_INTERFACE:...>`, `$<LINK_ONLY:...>`, `$<COMMA>`,
@@ -293,11 +296,13 @@ tree fails at `mk_errinfo` under node 18 in this environment, with the real buil
   `CMAKE_SYSTEM_PROCESSOR`). Compiler checks run: `try_compile` and `try_run` compile and link with `CMAKE_C_COMPILER` /
   `CMAKE_CXX_COMPILER` (flags from `CMAKE_<LANG>_FLAGS`, `CMAKE_FLAGS`, `COMPILE_DEFINITIONS`, `LINK_LIBRARIES`, `COPY_FILE`),
   in a temporary directory under the binary directory, without a try_compile project; their results are internal cache
-  entries, so the `Check*` modules work. `FetchContent` is not provided.
+  entries, so the `Check*` modules work. `FetchContent` runs as CMake's own module does (its sub-build included), so
+  onnxsim's protobuf download configures; the `build_command()` builtin returns `CMAKE_MAKE_PROGRAM` or `cmake --build .`.
 - `include()` and `find_package()` (module mode) search `CMAKE_MODULE_PATH`, then CMake's own modules in `CMAKE_ROOT/Modules`
   (`CMAKE_ROOT` is the newest `/usr/share/cmake-X.Y` or `/usr/local/share/cmake-X.Y`, or `NFCAST_CMAKE_ROOT`). Known gaps
-  there: `install(CODE)` and `install(SCRIPT)` (no install-time script), `string(JSON)`, `export(PACKAGE)`, and
-  `$<TARGET_PROPERTY>` beyond the plain property lookup.
+  there: `install(CODE)` and `install(SCRIPT)` (no install-time script), `export(PACKAGE)`, and
+  `$<TARGET_PROPERTY>` beyond the plain property lookup. `$<C_COMPILER_ID:...>` and `$<CXX_COMPILER_ID:...>` are evaluated;
+  other `$<..._COMPILER_ID>` and version genexes are not.
 - `find_package()` runs in module mode only: `Find<Pkg>.cmake` is searched on `CMAKE_MODULE_PATH` and included in the caller's
   scope, then `<Pkg>_FOUND` decides. The `<Pkg>_FIND_*` variables are set as CMake sets them (REQUIRED, QUIETLY, VERSION,
   VERSION_EXACT, COMPONENTS, REQUIRED_<comp>). Without a module the package is not found (`<Pkg>_FOUND` is 0; REQUIRED
