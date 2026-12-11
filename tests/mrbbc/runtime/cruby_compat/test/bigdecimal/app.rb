@@ -33,3 +33,4 @@ show('bad string nil') { BigDecimal('abc', exception: false).inspect }
 show('sign') { BigDecimal('-3.5').abs.to_s }
 show('split') { BigDecimal('-123.45e3').split }
 show('hash') { { BigDecimal('1.0') => 1 }[BigDecimal('1')] }
+show('sqrt') { BigDecimal('2').sqrt(30).to_s }
