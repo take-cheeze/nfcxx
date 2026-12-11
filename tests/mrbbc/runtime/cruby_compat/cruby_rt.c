@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <ctype.h>
+#include <fcntl.h>
 #include <math.h>
 #include <sys/time.h>
 #include <time.h>
@@ -299,7 +300,9 @@ static VALUE cx_const_or_nil(const char *name) {
     mrbbc_object_class(&v);
     return val(v);
   }
-  if (!mrbbc_const_defined(name)) return Qnil;
+  /* Thread is the runtime's system class: a lookup reaches it though the program never defines the constant (rb_thread_current
+   * sends it `current`) */
+  if (!mrbbc_const_defined(name) && strcmp(name, "Thread") != 0) return Qnil;
   mrbbc_getconst(&v, name);
   return val(v);
 }
@@ -2752,7 +2755,9 @@ VALUE rb_f_require(VALUE self, VALUE feature) {
 }
 void ruby_init(void) {}
 int ruby_native_thread_p(void) { return 1; }
-VALUE rb_thread_current(void) { return rb_funcall(rb_cThread, rb_intern("current"), 0); }
+/* the runtime runs one thread: its identity is the Thread class (C code compares it, as nio4r's selector does its lock holder;
+ * a call of Thread.current is not a name the runtime can send from C) */
+VALUE rb_thread_current(void) { return rb_cThread; }
 void rb_thread_check_ints(void) {}
 void rb_thread_schedule(void) {}
 int rb_thread_alone(void) { return 1; }
@@ -3147,6 +3152,11 @@ VALUE rb_reg_quote(VALUE str) { return rb_funcall(rb_cRegexp, rb_intern("escape"
 int rb_reg_options(VALUE re) { return (int)NUM2LONG(rb_funcall(re, rb_intern("options"), 0)); }
 
 /* ---- IO (ruby/io.h): its Ruby methods ---- */
+int rb_io_descriptor(VALUE io) { return NUM2INT(rb_funcall(io, rb_intern("fileno"), 0)); }
+void rb_io_set_nonblock(rb_io_t *fptr) {
+  int flags = fcntl(fptr->fd, F_GETFL);
+  if (flags < 0 || fcntl(fptr->fd, F_SETFL, flags | O_NONBLOCK) < 0) rb_sys_fail("fcntl");
+}
 void rb_eof_error(void) { rb_raise(rb_eEOFError, "end of file reached"); }
 VALUE rb_io_getbyte(VALUE io) { return rb_funcall(io, rb_intern("getbyte"), 0); }
 VALUE rb_io_gets(VALUE io) { return rb_funcall(io, rb_intern("gets"), 0); }

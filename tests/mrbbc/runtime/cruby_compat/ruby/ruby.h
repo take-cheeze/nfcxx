@@ -29,6 +29,8 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <inttypes.h>
+#include <errno.h>
+#include <unistd.h>
 #include <alloca.h>
 #include <time.h>
 /* CRuby's ruby/internal/stdbool.h sets this guard; an extension's own fallback bool (json's parser.c) is skipped under it. */
