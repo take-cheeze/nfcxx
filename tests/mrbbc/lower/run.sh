@@ -555,21 +555,47 @@ else
   fail=1
 fi
 
-# A native entry roots its body and dependencies, and dispatches only after a lookup.
+if mrbc -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
+    "$work/direct_self.rite" > "$work/direct_self.ir" &&
+  awk '/^\(function / { body = ($2 ~ /^"mrb_k[0-9]+"/) }
+       body && /call void &"mrb_m[0-9]+"/ { direct++ }
+       body && /call int &"mrbbc_find_and_call_nb"/ { indirect++ }
+       END { exit !(direct == 2 && indirect == 1) }' "$work/direct_self.ir"; then
+  :
+else
+  echo "FAIL direct self definition: expected two direct calls and lookup after a call"
+  fail=1
+fi
+
+# A native entry roots its body and dependencies and binds to the compiled method.
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled \
-    '--entry-point=Game#frame' "$work/entry.rite" > "$work/entry.ir" 2> "$work/entry.err" &&
+    '--entry-point=Game#frame/0' '--entry-point=Game#change_frame' "$work/entry.rite" > "$work/entry.ir" 2> "$work/entry.err" &&
   grep -q '1 method bodies of 1 names left out' "$work/entry.err" &&
   awk '/^\(function / { entry = ($2 == "\"mrbbc_entry_Game_frame\"") }
        entry && /call int &"mrbbc_find_any"/ { lookup = 1 }
        entry && /call void &"mrb_m[0-9]+"/ { direct = 1 }
-       END { exit !(lookup && direct) }' "$work/entry.ir" &&
+       END { exit !direct || lookup }' "$work/entry.ir" &&
   ! "$work/lower" '--entry-point=Game#missing' "$work/entry.rite" > /dev/null 2> "$work/entry-missing.err" &&
-  grep -q 'missing entry point' "$work/entry-missing.err"; then
+  grep -q 'missing entry point' "$work/entry-missing.err" &&
+  ! "$work/lower" '--entry-point=Game#frame/1' "$work/entry.rite" > /dev/null 2> "$work/entry-arity.err" &&
+  grep -q 'has 0 arguments' "$work/entry-arity.err"; then
   :
 else
-  echo "FAIL entry point: expected a rooted, guarded native call and rejection of a missing method"
+  echo "FAIL entry point: expected a rooted, lookup-free native call and rejection of a missing method"
   fail=1
+fi
+
+if [ "$BACKEND" = c ] && [ "$TARGET" = host ] && [ "$(uname -s)" = Linux ]; then
+  # shellcheck disable=SC2086
+  if ! c_emit "$work/entry.ir" > "$work/entry.c" ||
+    ! $CC -std=c99 $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -Wl,--wrap=mrbbc_find_any \
+      -o "$work/static-entry" "$work/entry.c" "$dir/embed/static_entry.c" "$work/mrbrt.o" "$onig_lib" -lm $RT_LIBS ||
+    ! "$work/static-entry"; then
+    echo "FAIL static entry: expected the compiled body without lookup"
+    fail=1
+  fi
 fi
 
 # --flat-dispatch: mrbbc_user_yield tests its six blocks in one chain, with no halving branch (lt.s) left in it.
