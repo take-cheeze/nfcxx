@@ -268,6 +268,40 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
           system("sh -c 'echo o; echo e >&2'", out: :err, err: :out)]
     $stdout.write(r.inspect)
   RUBY
+  # what the driver's compiled helpers use (scripts/nfcxx-mrbbc.rb): out: and err: to a file (a path, [path, mode]),
+  # err: [:child, :out], File::NULL, a redirection that cannot be opened (its Errno), Dir.mktmpdir(prefix), File.symlink and
+  # its Errno, and exec, which replaces the process without running the at_exit blocks. ARGV[0] is an empty directory, which
+  # the program leaves empty.
+  driver_host = fixture.call('driver_host', <<~'RUBY')
+    require "open3"
+    require "tmpdir"
+    require "fileutils"
+    d = ARGV[0]
+    o = File.join(d, "o.txt")
+    r = []
+    r << [system("echo one", out: o), system("echo two", out: [o, "a"]), File.read(o), system("echo three", out: [o, "w"]), File.read(o)]
+    e = File.join(d, "e.txt")
+    r << [system("sh", "-c", "echo e >&2", err: e), File.read(e), system("sh", "-c", "echo x; echo y >&2", out: e, err: [:child, :out]), File.read(e)]
+    r << [system("echo gone", out: File::NULL), File::NULL, Open3.capture2("sh", "-c", "echo k; echo j >&2", err: File::NULL)[0]]
+    r << (begin; system("true", out: File.join(d, "no", "x")); rescue SystemCallError => x; [x.class, x.message.sub(d, "D")]; end)
+    t = Dir.mktmpdir("mrbbc-t")
+    r << [File.directory?(t), File.basename(t).start_with?("mrbbc-t"), Dir.children(t), File.stat(t).mode & 0o777]
+    FileUtils.rm_rf(t)
+    l = File.join(d, "l.txt")
+    r << [File.symlink("o.txt", l), File.symlink?(l), File.read(l)]
+    r << (begin; File.symlink("o.txt", l); rescue SystemCallError => x; [x.class, x.message.gsub(d, "D")]; end)
+    [o, e, l].each { |f| File.delete(f) }
+    at_exit { $stdout.write(" (not run: exec)") }
+    $stdout.write(r.inspect)
+    $stdout.flush   # (CRuby's exec drops what $stdout still buffers; the runtime's flushes it: the runner flushes first too)
+    exec({"X" => "env"}, "sh", "-c", "printf ' exec %s' \"$X\"")
+  RUBY
+  # at_exit blocks: run last first, after the program's end and after exit, with the output they make
+  at_exit_order = fixture.call('at_exit_order', <<~'RUBY')
+    at_exit { $stdout.write(" first") }
+    at_exit { $stdout.write(" second"); at_exit { $stdout.write(" nested") } }
+    $stdout.write("main")
+  RUBY
   lines_file = File.join(dir, 'lines.ini')
   File.write(lines_file, "[RPG_RT]\r\nGameTitle=Quest\n\nlast")
   predicates = fixture.call('predicates', <<~'RUBY')
@@ -313,7 +347,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     'backtick_missing' => ['`mrbbc-no-such-command`', 'Errno::ENOENT'],
     'wait_none' => ['Process.wait', 'Errno::ECHILD'],
     'system_type' => ['system("echo", 1)', 'TypeError'],
-    'system_option' => ['system("true", out: "/dev/null")', 'NotImplementedError'],
+    'system_option' => ['system("true", in: "/dev/null")', 'NotImplementedError'],
     'status_other' => ['Object.new.exitstatus', 'NoMethodError']
   }
   # File, Dir and FileUtils class methods (mrbbc_host_const_send) and a File open on its descriptor (a writing mode, open(2)
@@ -430,7 +464,9 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
      [byte_io_scan, "byte_io_scan#{value}", [big_file]],
      [own_read, "own_read#{value}", [rom_file, lines_file]],
      [path_mutation, "path_mutation#{value}", [File.join(dir, "mutable#{value}.dat")]],
-     [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []]].each do |src, name, args2|
+     [file_lines, "file_lines#{value}", [lines_file]], [children, "children#{value}", []],
+     [driver_host, "driver_host#{value}", [FileUtils.mkdir_p(File.join(dir, "driver_host_cwd#{value}"))[0]]],
+     [at_exit_order, "at_exit_order#{value}", []]].each do |src, name, args2|
       exe = build.call(value, name, [src], natives: name.start_with?('byte_io') ? %w[getbyte readbyte eof? eof pos tell pos= seek size read each_line] : [])
       ref = fixture.call("reference_#{name}", byte_mode + File.read(src))
       expected, expected_err, expected_status = Open3.capture3(RbConfig.ruby, ref, *args2, stdin_data: "input\x00bytes")

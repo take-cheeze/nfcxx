@@ -25,7 +25,7 @@ mkdir -p "$work"
 [ -n "${KEEP:-}" ] && echo "work: $work" >&2 || trap 'rm -rf "$work"' EXIT
 cflags=(-DMRBBC_VALUE=8 -DMRBBC_GC_CONSERVATIVE=1)
 cc -std=gnu11 -O1 -w "${cflags[@]}" -I"$onig_inc" -c "$rt/mrbrt.c" -o "$work/mrbrt.o"
-cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror "${cflags[@]}" -I"$cx" -c "$cx/cruby_rt.c" -o "$work/cruby_rt.o"
+cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -Werror "${cflags[@]}" -I"$cx" -I"$onig_inc" -c "$cx/cruby_rt.c" -o "$work/cruby_rt.o"
 
 failed=0
 # run_one NAME EXT_DIR APP INIT [SOURCES [CFLAGS...]]: the extension's sources are EXT_DIR/*.c (or the comma-separated
@@ -38,12 +38,22 @@ run_one() {
   local xflags=("$@") files=()
   if [ "$srcs" = - ]; then files=("$ext"/*.c); else IFS=, read -ra files <<< "$srcs"; files=("${files[@]/#/$ext/}"); fi
   mkdir -p "$w/cruby" "$w/mrbbc"
+  # the CRuby side's copies sit in $w/cruby, so an include that climbs out of the extension's directory (nio4r's
+  # nio4r_ext.c includes ../libev/ev.c) resolves through the sibling directories of the extension, linked into $w
+  for s in "$ext"/../*/; do [ -d "$s" ] && ln -sfn "$(cd "$s" && pwd)" "$w/$(basename "$s")"; done
   # CRuby: mkmf builds the extension (a generated extconf, never the gem's); the program runs with it required
   cp "${files[@]}" "$w/cruby/"
   cp "$ext"/*.h "$w/cruby/" 2>/dev/null || true
-  printf "require 'mkmf'\n\$CFLAGS << ' %s'\ncreate_makefile('%s')\n" "${xflags[*]}" "$init" > "$w/cruby/extconf.rb"
+  # the extension's directory is on the include path too: a source that includes a sibling directory's header (json's generator)
+  printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "$init" > "$w/cruby/extconf.rb"
   (cd "$w/cruby" && "$cruby" extconf.rb >/dev/null && make >/dev/null 2>"$w/cruby/make.log") || { cat "$w/cruby/make.log" >&2; failed=1; return 0; }
-  "$cruby" -I"$w/cruby" -r"$init" "$app" > "$w/expected.txt" 2>&1 || true
+  # a test's lib/ directory (its stubs of the gem's Ruby files, empty; the layer's require is a no-op) is on CRuby's path only
+  local incs=(-I"$w/cruby")
+  [ -d "$(dirname "$app")/lib" ] && incs+=(-I"$(dirname "$app")/lib")
+  # the extension is loaded by the program's own require (feature NAME) when the test's app.rb does so, else before the program
+  local preload=(-r"$init")
+  grep -q "^require '$init'" "$app" && preload=()
+  "$cruby" "${incs[@]}" "${preload[@]}" "$app" > "$w/expected.txt" 2>&1 || true
   # mrbbc: the program lowered with the extension's method names as native ones, the extension built against the layer
   natives=$(ruby "$cx/gen_names.rb" "${files[@]}" | paste -sd, -)
   # the dispatcher of the extension's calls by name (gen_send.rb) goes before the program
@@ -57,11 +67,14 @@ run_one() {
   for c in "${files[@]}"; do
     # the extension's own warnings go to a log (shown when the compile fails); an undeclared function is an error: it is an
     # API the layer lacks (-w would hide it)
-    cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$ext" -c "$c" \
+    cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -c "$c" \
       -o "$w/mrbbc/$(basename "$c" .c).o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; }
     objs+=("$w/mrbbc/$(basename "$c" .c).o")
   done
-  cc -std=gnu11 -O1 -Wall -Werror "${cflags[@]}" "-DCX_INITS=X($init)" -I"$cx" -c "$cx/driver.c" -o "$w/mrbbc/driver.o"
+  # the program's own require of the feature loads it (CX_FEATURES) when its app.rb requires it, else Init runs before the program
+  local driver_def=("-DCX_INITS=X($init)")
+  grep -q "^require '$init'" "$app" && driver_def=("-DCX_INITS=" "-DCX_FEATURES=X($init)")
+  cc -std=gnu11 -O1 -Wall -Werror "${cflags[@]}" "${driver_def[@]}" -I"$cx" -c "$cx/driver.c" -o "$w/mrbbc/driver.o"
   cc "$w/mrbbc/driver.o" "$w/mrbbc/app.o" "${objs[@]}" "$work/cruby_rt.o" "$work/mrbrt.o" "$onig_lib" -lm -o "$w/mrbbc/app"
   "$w/mrbbc/app" > "$w/out.txt" 2>&1 || true
   if diff -u "$w/expected.txt" "$w/out.txt"; then

@@ -15,6 +15,8 @@
 #include <setjmp.h>
 #include <stdio.h>
 #include <errno.h>
+#include <ctype.h>
+#include <fcntl.h>
 #include <math.h>
 #include <sys/time.h>
 #include <time.h>
@@ -298,7 +300,9 @@ static VALUE cx_const_or_nil(const char *name) {
     mrbbc_object_class(&v);
     return val(v);
   }
-  if (!mrbbc_const_defined(name)) return Qnil;
+  /* Thread is the runtime's system class: a lookup reaches it though the program never defines the constant (rb_thread_current
+   * sends it `current`) */
+  if (!mrbbc_const_defined(name) && strcmp(name, "Thread") != 0) return Qnil;
   mrbbc_getconst(&v, name);
   return val(v);
 }
@@ -389,6 +393,7 @@ int rb_type(VALUE v) {
     case MRBBC_TIME: case MRBBC_BLK: case MRBBC_FOREIGN: return T_DATA;
     case MRBBC_CLS: { MV c = mv(v); return mrbbc_is_module(&c) ? T_MODULE : T_CLASS; }
     case MRBBC_OBJ: if (cx_attached(v) != Qundef) return T_CLASS;
+      if (rb_obj_is_kind_of(v, rb_cStruct) == Qtrue) return T_STRUCT;
       return cx_data_of(v) != NULL || (cx_alloc_n > 0 && rb_get_alloc_func(rb_obj_class(v)) != NULL) ? T_DATA : T_OBJECT;
     default: return T_NONE;
   }
@@ -509,6 +514,8 @@ void rb_gc_mark_locations(const VALUE *start, const VALUE *end) {
   for (const VALUE *p = start; p < end; p++) rb_gc_mark_maybe(*p);
 }
 VALUE rb_gc_location(VALUE v) { return v; }
+/* a deprecated constant warns only under -W:deprecated in CRuby, which the layer does not model: the constant stays */
+void rb_deprecate_constant(VALUE mod, const char *name) { (void)mod; (void)name; }
 void rb_gc(void) { mrbbc_gc_collect(); }
 VALUE rb_gc_start(void) { mrbbc_gc_collect(); return Qnil; }
 VALUE rb_gc_enable(void) { return Qfalse; }
@@ -785,6 +792,151 @@ VALUE rb_num_coerce_bin(VALUE x, VALUE y, ID op) {
   VALUE pair = rb_funcall(y, rb_intern("coerce"), 1, x);
   return rb_funcall(rb_ary_entry(pair, 0), op, 1, rb_ary_entry(pair, 1));
 }
+/* CRuby's: y.coerce(x) and the comparison of its pair; a failure is an ArgumentError (relop) or nil (cmp) */
+VALUE rb_num_coerce_relop(VALUE x, VALUE y, ID op) {
+  if (!rb_respond_to(y, rb_intern("coerce"))) rb_raise(rb_eArgError, "comparison of %s with %s failed", rb_obj_classname(x), rb_obj_classname(y));
+  return rb_num_coerce_bin(x, y, op);
+}
+VALUE rb_num_coerce_cmp(VALUE x, VALUE y, ID op) {
+  if (!rb_respond_to(y, rb_intern("coerce"))) return Qnil;
+  return rb_num_coerce_bin(x, y, op);
+}
+VALUE rb_big_norm(VALUE x) { return x; }
+/* rb_integer_pack: the magnitude of val, as big-endian bytes over numwords * wordsize bytes, in the words' and bytes' order the
+ * flags name (native order is little-endian); a negative value is two's complement under INTEGER_PACK_2COMP. The return is the
+ * sign (-1, 0, 1), or -2 / 2 when the value does not fit. nails are not supported (0). */
+static void cx_pack_order(unsigned char *out, const unsigned char *be, size_t numwords, size_t wordsize, int flags) {
+  size_t cap = numwords * wordsize;
+  int ls_word = (flags & INTEGER_PACK_LSWORD_FIRST) != 0;
+  int ls_byte = (flags & (INTEGER_PACK_LSBYTE_FIRST | INTEGER_PACK_NATIVE_BYTE_ORDER)) != 0;
+  for (size_t p = 0; p < numwords; p++) {
+    size_t start = ls_word ? cap - (p + 1) * wordsize : p * wordsize;  /* big-endian source of word p */
+    for (size_t k = 0; k < wordsize; k++) {
+      unsigned char b = be[start + k];
+      out[p * wordsize + (ls_byte ? wordsize - 1 - k : k)] = b;
+    }
+  }
+}
+int rb_integer_pack(VALUE val, void *words, size_t numwords, size_t wordsize, size_t nails, int flags) {
+  size_t cap = numwords * wordsize;
+  unsigned char *be = calloc(cap ? cap : 1, 1), *out = words;
+  int sign = RTEST(rb_funcall(val, rb_intern("<"), 1, INT2FIX(0))) ? -1 : RTEST(rb_funcall(val, rb_intern(">"), 1, INT2FIX(0))) ? 1 : 0;
+  (void)nails;
+  if (!be) rb_memerror();
+  VALUE mag = rb_funcall(val, rb_intern("abs"), 0);
+  VALUE hex = rb_funcall(mag, rb_intern("to_s"), 1, INT2FIX(16));
+  const char *h = RSTRING_PTR(hex);
+  long n = RSTRING_LEN(hex);
+  size_t nbytes = (size_t)(n + 1) / 2;
+  int overflow = 0;
+  if (nbytes > cap) overflow = 1;
+  /* byte i from the least significant end: the hex digits at n-1-2i (low) and n-2-2i (high), when there are such digits */
+  for (size_t i = 0; i < nbytes && !overflow; i++) {
+    unsigned v = 0;
+    for (long j = (long)n - 2 * (long)i - 2; j <= (long)n - 1 - 2 * (long)i; j++) {
+      if (j < 0) continue;
+      unsigned digit = isdigit((unsigned char)h[j]) ? (unsigned)(h[j] - '0') : (unsigned)(h[j] - 'a' + 10);
+      v = v * 16 + digit;
+    }
+    be[cap - 1 - i] = (unsigned char)v;
+  }
+  if (sign < 0 && (flags & INTEGER_PACK_2COMP)) {
+    /* two's complement over cap bytes: invert and add one */
+    unsigned carry = 1;
+    for (size_t i = cap; i-- > 0;) { unsigned v = (unsigned)(unsigned char)~be[i] + carry; be[i] = (unsigned char)v; carry = v >> 8; }
+  }
+  cx_pack_order(out, be, numwords, wordsize, flags);
+  free(be);
+  return overflow ? 2 * sign : sign;
+}
+VALUE rb_integer_unpack(const void *words, size_t numwords, size_t wordsize, size_t nails, int flags) {
+  size_t cap = numwords * wordsize;
+  unsigned char *be = calloc(cap ? cap : 1, 1);
+  char *hex = malloc(2 * cap + 1);
+  VALUE r;
+  (void)nails;
+  if (!be || !hex) rb_memerror();
+  /* words -> big-endian: the inverse of cx_pack_order */
+  int ls_word = (flags & INTEGER_PACK_LSWORD_FIRST) != 0;
+  int ls_byte = (flags & (INTEGER_PACK_LSBYTE_FIRST | INTEGER_PACK_NATIVE_BYTE_ORDER)) != 0;
+  const unsigned char *in = words;
+  for (size_t p = 0; p < numwords; p++) {
+    size_t start = ls_word ? cap - (p + 1) * wordsize : p * wordsize;
+    for (size_t k = 0; k < wordsize; k++) be[start + k] = in[p * wordsize + (ls_byte ? wordsize - 1 - k : k)];
+  }
+  for (size_t i = 0; i < cap; i++) snprintf(hex + 2 * i, 3, "%02x", be[i]);
+  free(be);
+  if (cap == 0) hex[0] = '0', hex[1] = '\0';
+  r = rb_funcall(rb_str_new_cstr(hex), rb_intern("to_i"), 1, INT2FIX(16));
+  free(hex);
+  if ((flags & INTEGER_PACK_2COMP) && cap > 0) {
+    /* a set top bit is the negative value: r - 2**(8*cap) */
+    VALUE top = rb_funcall(INT2FIX(1), rb_intern("<<"), 1, LONG2NUM((long)(cap * 8)));
+    VALUE half = rb_funcall(INT2FIX(1), rb_intern("<<"), 1, LONG2NUM((long)(cap * 8 - 1)));
+    if (RTEST(rb_funcall(r, rb_intern(">="), 1, half))) r = rb_funcall(r, rb_intern("-"), 1, top);
+  }
+  if (flags & INTEGER_PACK_NEGATIVE) r = rb_funcall(r, rb_intern("-@"), 0);
+  return r;
+}
+/* a Rational's and a Complex's parts by their methods (the runtime has no Rational or Complex class of its own to read) */
+VALUE rb_rational_num(VALUE rat) { return rb_funcall(rat, rb_intern("numerator"), 0); }
+VALUE rb_rational_den(VALUE rat) { return rb_funcall(rat, rb_intern("denominator"), 0); }
+VALUE rb_complex_real(VALUE cmp) { return rb_funcall(cmp, rb_intern("real"), 0); }
+VALUE rb_complex_imag(VALUE cmp) { return rb_funcall(cmp, rb_intern("imaginary"), 0); }
+void rb_category_warn(int category, const char *fmt, ...) {
+  (void)category;  /* the deprecation warnings of CRuby are off unless enabled: here a category's warning is a warning */
+  va_list ap;
+  va_start(ap, fmt);
+  VALUE msg = rb_vsprintf(fmt, ap);
+  va_end(ap);
+  rb_warn("%s", RSTRING_PTR(msg));
+}
+/* rb_big_pack: the low num_longs words of val as two's complement, least significant word first (CRuby's) */
+int rb_big_pack(VALUE val, unsigned long *buf, long num_longs) {
+  rb_integer_pack(val, buf, (size_t)num_longs, sizeof(unsigned long), 0,
+                  INTEGER_PACK_LSWORD_FIRST | INTEGER_PACK_NATIVE_BYTE_ORDER | INTEGER_PACK_2COMP);
+  return 0;
+}
+/* rb_opts_exception_p: the :exception keyword of a Hash of options (true or false); the default when there is none */
+int rb_opts_exception_p(VALUE opts, int default_value) {
+  if (NIL_P(opts) || !RB_TYPE_P(opts, T_HASH)) return default_value;
+  VALUE v = rb_hash_lookup2(opts, ID2SYM(rb_intern("exception")), Qundef);
+  if (v == Qundef) return default_value;
+  if (v == Qtrue) return 1;
+  if (v == Qfalse) return 0;
+  rb_raise(rb_eArgError, "expected true or false as exception: %s", RSTRING_PTR(rb_inspect(v)));
+}
+VALUE rb_thread_local_aref(VALUE thread, ID id) { return rb_funcall(thread, rb_intern("[]"), 1, rb_id2sym(id)); }
+VALUE rb_thread_local_aset(VALUE thread, ID id, VALUE val) { return rb_funcall(thread, rb_intern("[]="), 2, rb_id2sym(id), val); }
+/* rb_cmpint: the sign of a <=> result; nil is the failed comparison (ArgumentError as CRuby's rb_cmperr) */
+int rb_cmpint(VALUE val, VALUE a, VALUE b) {
+  if (NIL_P(val)) {
+    VALUE other = SPECIAL_CONST_P(b) ? rb_inspect(b) : rb_obj_class(b);
+    rb_raise(rb_eArgError, "comparison of %"PRIsVALUE" with %"PRIsVALUE" failed", rb_obj_class(a), other);
+  }
+  if (FIXNUM_P(val)) {
+    long l = FIX2LONG(val);
+    return l > 0 ? 1 : l < 0 ? -1 : 0;
+  }
+  if (RTEST(rb_funcall(val, rb_intern(">"), 1, INT2FIX(0)))) return 1;
+  if (RTEST(rb_funcall(val, rb_intern("<"), 1, INT2FIX(0)))) return -1;
+  return 0;
+}
+/* rb_memhash: a 64-bit FNV-1a of the bytes (a hash value; CRuby's is seeded, and no output shows it) */
+st_index_t rb_memhash(const void *ptr, long len) {
+  const unsigned char *p = ptr;
+  uint64_t h = 1469598103934665603ULL;
+  for (long i = 0; i < len; i++) {
+    h ^= p[i];
+    h *= 1099511628211ULL;
+  }
+  return (st_index_t)h;
+}
+/* rb_copy_generic_ivar: the instance variables a dup or clone copies. The runtime's objects keep their ivars with the
+ * object, so a copy of an object made by a C extension has none of them here: nothing to copy. */
+void rb_copy_generic_ivar(VALUE clone, VALUE obj) { (void)clone; (void)obj; }
+/* Rational: the runtime has no Rational (the Rational of Time and Complex is not lowered either) */
+VALUE rb_rational_raw(VALUE num, VALUE den) { return rb_rational_new(num, den); }
 
 /* ---- classes and modules ---- */
 static VALUE cx_cbase(VALUE outer) { return outer; }
@@ -971,6 +1123,9 @@ VALUE rb_path2class(const char *path) {
   if (tag(val(dst)) != MRBBC_CLS) rb_raise(rb_eTypeError, "%s does not refer to class/module", path);
   return val(dst);
 }
+VALUE rb_mutex_new(void) { return rb_class_new_instance(0, NULL, rb_path2class("Thread::Mutex")); }
+VALUE rb_mutex_lock(VALUE mutex) { return rb_funcall(mutex, rb_intern("lock"), 0); }
+VALUE rb_mutex_unlock(VALUE mutex) { return rb_funcall(mutex, rb_intern("unlock"), 0); }
 VALUE rb_path_to_class(VALUE path) { return rb_path2class(StringValueCStr(path)); }
 VALUE rb_gv_get(const char *name) {
   MV dst;
@@ -1103,6 +1258,10 @@ VALUE rb_class_new_instance(int argc, const VALUE *argv, VALUE klass) {
   if (mrbbc_find_any(&o, "initialize", argc, 0) >= 0 || argc > 0) rb_funcallv(obj, rb_intern("initialize"), argc, argv);
   return obj;
 }
+void rb_obj_call_init(VALUE obj, int argc, const VALUE *argv) {
+  MV o = mv(obj);
+  if (mrbbc_find_any(&o, "initialize", argc, 0) >= 0 || argc > 0) rb_funcallv(obj, rb_intern("initialize"), argc, argv);
+}
 VALUE rb_class_new_instance_kw(int argc, const VALUE *argv, VALUE klass, int kw_splat) {
   (void)kw_splat;
   return rb_class_new_instance(argc, argv, klass);
@@ -1205,6 +1364,46 @@ VALUE rb_iv_set(VALUE obj, const char *name, VALUE v) {
 VALUE rb_ivar_get(VALUE obj, ID id) { return rb_iv_get(obj, rb_id2name(id)); }
 VALUE rb_ivar_set(VALUE obj, ID id, VALUE v) { return rb_iv_set(obj, rb_id2name(id), v); }
 VALUE rb_attr_get(VALUE obj, ID id) { return rb_ivar_get(obj, id); }
+/* the instance variables of obj, in order (its instance_variables) */
+static VALUE cx_ivar_names(VALUE obj) { return rb_funcall(obj, rb_intern("instance_variables"), 0); }
+long rb_ivar_count(VALUE obj) { return RARRAY_LEN(cx_ivar_names(obj)); }
+void rb_ivar_foreach(VALUE obj, rb_ivar_foreach_func *func, st_data_t arg) {
+  VALUE names = cx_ivar_names(obj);
+  for (long i = 0; i < RARRAY_LEN(names); i++) {
+    ID id = SYM2ID(RARRAY_AREF(names, i));
+    if (func(id, rb_ivar_get(obj, id), arg) == ST_STOP) break;
+  }
+}
+VALUE rb_obj_method_arity(VALUE obj, ID id) {
+  return rb_funcall(rb_funcall(obj, rb_intern("method"), 1, rb_id2sym(id)), rb_intern("arity"), 0);
+}
+/* Rational, Complex and a Time from a timespec: the runtime has none of them as the C API builds them (not approximated) */
+VALUE rb_time_timespec_new(const struct timespec *ts, int offset) {
+  (void)ts; (void)offset;
+  rb_raise(rb_eNotImpError, "rb_time_timespec_new is not in the mrbbc runtime");
+}
+struct timespec rb_time_timespec(VALUE time) {
+  struct timespec ts;
+  ts.tv_sec = (time_t)NUM2LONG(rb_funcall(time, rb_intern("to_i"), 0));
+  ts.tv_nsec = (long)NUM2LONG(rb_funcall(time, rb_intern("nsec"), 0));
+  return ts;
+}
+VALUE rb_time_nano_new(time_t sec, long nsec) {
+  (void)sec; (void)nsec;
+  rb_raise(rb_eNotImpError, "Time.at with nanoseconds is not in the C API of the mrbbc runtime");
+}
+VALUE rb_Rational(VALUE num, VALUE den) {
+  (void)num; (void)den;
+  rb_raise(rb_eNotImpError, "Rational is not in the mrbbc runtime");
+}
+VALUE rb_rational_new(VALUE num, VALUE den) {
+  (void)num; (void)den;
+  rb_raise(rb_eNotImpError, "Rational is not in the mrbbc runtime");
+}
+VALUE rb_complex_new(VALUE real, VALUE imag) {
+  (void)real; (void)imag;
+  rb_raise(rb_eNotImpError, "rb_complex_new is not in the mrbbc runtime");
+}
 VALUE rb_ivar_defined(VALUE obj, ID id) {
   MV dst, self = mv(obj), name = mv(rb_id2sym(id)), nil;
   mrbbc_set_nil(&nil);
@@ -1215,7 +1414,7 @@ VALUE rb_ivar_defined(VALUE obj, ID id) {
 /* ---- calls ---- */
 /* the builtins a call by name reaches when the receiver has no program or native method of the name: the runtime's codes */
 static const struct { const char *name; int code; } cx_send0_names[] = {
-  {"to_s", MRBBC_M_TO_S}, {"size", MRBBC_M_SIZE}, {"length", MRBBC_M_LENGTH}, {"!", MRBBC_M_NOT},
+  {"to_s", MRBBC_M_TO_S}, {"current", MRBBC_M_CURRENT}, {"size", MRBBC_M_SIZE}, {"length", MRBBC_M_LENGTH}, {"!", MRBBC_M_NOT},
   {"inspect", MRBBC_M_INSPECT}, {"first", MRBBC_M_FIRST}, {"join", MRBBC_M_JOIN}, {"name", MRBBC_M_NAME},
   {"superclass", MRBBC_M_SUPERCLASS}, {"class", MRBBC_M_CLASS}, {"frozen?", MRBBC_M_FROZEN}, {"to_i", MRBBC_M_TO_I},
   {"ord", MRBBC_M_ORD}, {"object_id", MRBBC_M_OBJECT_ID}, {"abs", MRBBC_M_ABS}, {"freeze", MRBBC_M_FREEZE},
@@ -2084,8 +2283,10 @@ VALUE rb_locale_str_new_cstr(const char *ptr) { return rb_str_new_cstr(ptr); }
 VALUE rb_filesystem_str_new(const char *ptr, long len) { return rb_str_new(ptr, len); }
 VALUE rb_filesystem_str_new_cstr(const char *ptr) { return rb_str_new_cstr(ptr); }
 VALUE rb_str_buf_new(long capa) {
-  (void)capa;
-  return rb_str_new("", 0);
+  VALUE s = rb_str_new("", 0);
+  MV m = mv(s);
+  mrbbc_str_reserve(&m, capa);
+  return s;
 }
 VALUE rb_str_buf_new_cstr(const char *ptr) { return rb_str_new_cstr(ptr); }
 VALUE rb_str_tmp_new(long len) { return rb_str_new(NULL, len); }
@@ -2148,7 +2349,11 @@ VALUE rb_str_resize(VALUE str, long len) {
   if (len > old) memset(RSTRING_PTR(str) + old, 0, (size_t)(len - old));
   return str;
 }
-void rb_str_set_len(VALUE str, long len) { rb_str_resize(str, len); }
+void rb_str_set_len(VALUE str, long len) {
+  cx_need_str(str);
+  MV s = mv(str);
+  mrbbc_str_set_len(&s, len);
+}
 void rb_str_modify(VALUE str) {
   cx_need_str(str);
   rb_check_frozen(str);
@@ -2158,9 +2363,7 @@ void rb_str_modify_expand(VALUE str, long expand) {
   if (expand < 0) rb_raise(rb_eArgError, "negative expanding string size");
   long len = RSTRING_LEN(str);
   MV s = mv(str);
-  /* the capacity grows by resizing and back: the bytes past the length stay allocated (mrbbc_str_resize keeps capacity) */
-  mrbbc_str_resize(&s, len + expand);
-  mrbbc_str_resize(&s, len);
+  mrbbc_str_reserve(&s, len + expand);
 }
 size_t rb_str_capacity(VALUE str) { return (size_t)RSTRING_LEN(str); }
 VALUE rb_str_freeze(VALUE str) { return rb_obj_freeze(str); }
@@ -2196,7 +2399,62 @@ int rb_str_cmp(VALUE a, VALUE b) {
 }
 VALUE rb_str_hash(VALUE str) { return rb_hash(str); }
 VALUE rb_str_inspect(VALUE str) { return rb_inspect(str); }
-VALUE rb_str_dump(VALUE str) { return rb_funcall(str, rb_intern("dump"), 0); }
+/* String#dump: the quoted string with CRuby's escapes (the runtime has no String#dump): \" \\ \n \r \t \f \v \b \a \e, \#
+ * before { $ @, \uXXXX (\u{X...} above FFFF) for a UTF-8 character, \xHH (uppercase) for another byte outside printable
+ * ASCII. The result has the encoding of str. */
+VALUE rb_str_dump(VALUE str) {
+  const unsigned char *s = (const unsigned char *)RSTRING_PTR(str);
+  long n = RSTRING_LEN(str), i = 0;
+  int utf8 = rb_enc_get_index(str) == RUBY_ENCINDEX_UTF_8;
+  char *out = ruby_xmalloc((size_t)n * 12 + 3);
+  long o = 0;
+  out[o++] = '"';
+  while (i < n) {
+    unsigned char c = s[i];
+    const char *esc = NULL;
+    switch (c) {
+      case '"': esc = "\\\""; break;
+      case '\\': esc = "\\\\"; break;
+      case '\n': esc = "\\n"; break;
+      case '\r': esc = "\\r"; break;
+      case '\t': esc = "\\t"; break;
+      case '\f': esc = "\\f"; break;
+      case '\v': esc = "\\v"; break;
+      case '\b': esc = "\\b"; break;
+      case '\a': esc = "\\a"; break;
+      case 033: esc = "\\e"; break;
+      case '#':
+        if (i + 1 < n && (s[i + 1] == '{' || s[i + 1] == '$' || s[i + 1] == '@')) esc = "\\#";
+        break;
+    }
+    if (esc != NULL) {
+      o += sprintf(out + o, "%s", esc);
+      i++;
+    } else if (c >= 0x20 && c < 0x7f) {
+      out[o++] = (char)c;
+      i++;
+    } else if (c >= 0x80 && utf8) {
+      int len = rb_enc_precise_mbclen((const char *)s + i, (const char *)s + n, rb_utf8_encoding());
+      if (len > 0) {
+        unsigned long cp = c & (0xff >> (len + 1));
+        for (int k = 1; k < len; k++) cp = (cp << 6) | (s[i + k] & 0x3f);
+        o += cp <= 0xffff ? sprintf(out + o, "\\u%04lX", cp) : sprintf(out + o, "\\u{%lX}", cp);
+        i += len;
+      } else {
+        o += sprintf(out + o, "\\x%02X", c);
+        i++;
+      }
+    } else {
+      o += sprintf(out + o, "\\x%02X", c);
+      i++;
+    }
+  }
+  out[o++] = '"';
+  VALUE r = rb_str_new(out, o);
+  free(out);
+  rb_enc_copy(r, str);
+  return r;
+}
 VALUE rb_str_substr(VALUE str, long beg, long len) {
   return rb_funcall(str, rb_intern("[]"), 2, LONG2NUM(beg), LONG2NUM(len));
 }
@@ -2577,6 +2835,8 @@ VALUE rb_f_require(VALUE self, VALUE feature) {
 }
 void ruby_init(void) {}
 int ruby_native_thread_p(void) { return 1; }
+/* the runtime runs one thread: its identity is the Thread class (C code compares it, as nio4r's selector does its lock holder;
+ * a call of Thread.current is not a name the runtime can send from C) */
 VALUE rb_thread_current(void) { return rb_funcall(rb_cThread, rb_intern("current"), 0); }
 void rb_thread_check_ints(void) {}
 void rb_thread_schedule(void) {}
@@ -2744,6 +3004,28 @@ int rb_enc_str_coderange(VALUE str) {
   }
   return ascii ? ENC_CODERANGE_7BIT : ENC_CODERANGE_VALID;
 }
+/* rb_memsearch: the first position of the m bytes x in the n bytes y, or -1 */
+long rb_memsearch(const void *x0, long m, const void *y0, long n, rb_encoding *enc) {
+  const char *x = x0, *y = y0;
+  (void)enc;
+  if (m > n) return -1;
+  for (long i = 0; i + m <= n; i++) {
+    if (memcmp(y + i, x, (size_t)m) == 0) return i;
+  }
+  return -1;
+}
+int ruby_strcasecmp(const char *s1, const char *s2) { return strcasecmp(s1, s2); }
+int ruby_strncasecmp(const char *s1, const char *s2, size_t n) { return strncasecmp(s1, s2, n); }
+/* every encoding the layer has is ASCII-compatible, so the check passes (CRuby raises for UTF-16 and the like) */
+void rb_must_asciicompat(VALUE str) { (void)str; }
+void rb_enc_raise(rb_encoding *enc, VALUE exc, const char *fmt, ...) {
+  (void)enc;
+  va_list ap;
+  va_start(ap, fmt);
+  VALUE msg = rb_vsprintf(fmt, ap);
+  va_end(ap);
+  rb_exc_raise(rb_funcall(exc, rb_intern("new"), 1, msg));
+}
 long rb_enc_strlen(const char *p, const char *e, rb_encoding *enc) {
   long n = 0;
   while (p < e) {
@@ -2806,6 +3088,7 @@ VALUE rb_enc_sprintf(rb_encoding *enc, const char *fmt, ...) {
   va_end(ap);
   return rb_enc_associate(s, enc);
 }
+
 
 /* ---- more numbers ---- */
 long long rb_big2ll(VALUE x) { return rb_num2ll(x); }
@@ -2960,7 +3243,79 @@ VALUE rb_reg_match_post(VALUE match) { return NIL_P(match) ? Qnil : rb_funcall(m
 VALUE rb_reg_quote(VALUE str) { return rb_funcall(rb_cRegexp, rb_intern("escape"), 1, str); }
 int rb_reg_options(VALUE re) { return (int)NUM2LONG(rb_funcall(re, rb_intern("options"), 0)); }
 
+/* The Onigmo pattern of a Regexp, for the registers of a match (strscan's onig_match and onig_search, the Ruby syntax as
+ * the runtime compiles a Regexp). The layer compiles it once per source and options and keeps it: a pattern is not freed
+ * while the program runs. */
+struct rx_entry { char *key; long klen; regex_t *re; };
+static struct rx_entry *rx_entries;
+static long rx_count, rx_cap;
+regex_t *RREGEXP_PTR(VALUE re) {
+  VALUE src = rb_funcall(re, rb_intern("source"), 0);
+  /* the options are the flags after the last / of the inspect (the runtime has no Regexp#options): i, x, m as 1, 2, 4 */
+  VALUE insp = rb_funcall(re, rb_intern("inspect"), 0);
+  long opts = 0, islash = RSTRING_LEN(insp);
+  while (islash > 0 && RSTRING_PTR(insp)[islash - 1] != '/') islash--;
+  for (long i = islash; i < RSTRING_LEN(insp); i++) {
+    char f = RSTRING_PTR(insp)[i];
+    if (f == 'i') opts |= 1;
+    else if (f == 'x') opts |= 2;
+    else if (f == 'm') opts |= 4;
+  }
+  long slen = RSTRING_LEN(src), klen = slen + 1;
+  char *key = ruby_xmalloc((size_t)klen);
+  key[0] = (char)opts;
+  memcpy(key + 1, RSTRING_PTR(src), (size_t)slen);
+  for (long i = 0; i < rx_count; i++) {
+    if (rx_entries[i].klen == klen && memcmp(rx_entries[i].key, key, (size_t)klen) == 0) { free(key); return rx_entries[i].re; }
+  }
+  OnigErrorInfo einfo;
+  regex_t *re_out = NULL;
+  int status = onig_new(&re_out, (const OnigUChar *)key + 1, (const OnigUChar *)key + klen, (OnigOptionType)opts,
+                        ONIG_ENCODING_UTF8, ONIG_SYNTAX_RUBY, &einfo);
+  if (status != ONIG_NORMAL) {
+    OnigUChar err[ONIG_MAX_ERROR_MESSAGE_LEN];
+    onig_error_code_to_str(err, status, &einfo);
+    free(key);
+    rb_raise(rb_eRegexpError, "%s", (const char *)err);
+  }
+  if (rx_count == rx_cap) {
+    rx_cap = rx_cap ? rx_cap * 2 : 8;
+    rx_entries = realloc(rx_entries, (size_t)rx_cap * sizeof *rx_entries);
+  }
+  rx_entries[rx_count].key = key;
+  rx_entries[rx_count].klen = klen;
+  rx_entries[rx_count].re = re_out;
+  rx_count++;
+  return re_out;
+}
+/* rb_reg_onig_match (CRuby 3.3+, used by strscan when the header has it): the match of str by re's pattern into regs. */
+OnigPosition rb_reg_onig_match(VALUE re, VALUE str,
+                               OnigPosition (*match)(regex_t *reg, VALUE str, struct re_registers *regs, void *args),
+                               void *args, struct re_registers *regs) {
+  return match(RREGEXP_PTR(re), str, regs, args);
+}
+/* sprintf of fmt with the arguments: fmt % [args] */
+VALUE rb_str_format(int argc, const VALUE *argv, VALUE fmt) {
+  return rb_funcall(fmt, rb_intern("%"), 1, rb_ary_new_from_values(argc, argv));
+}
+/* Marshal is not in the runtime */
+VALUE rb_marshal_load(VALUE port) { (void)port; rb_raise(rb_eNotImpError, "Marshal is not in the mrbbc runtime"); return Qnil; }
+void rb_match_busy(VALUE match) { (void)match; }
+int rb_reg_region_copy(struct re_registers *to, const struct re_registers *from) {
+  onig_region_copy(to, from);
+  return 0;
+}
+/* onig_region_memsize (strscan's ObjectSpace size, a HAVE_ONIG_REGION_MEMSIZE function of CRuby's Onigmo) */
+size_t onig_region_memsize(const struct re_registers *regs) {
+  return sizeof *regs + (size_t)regs->allocated * 2 * sizeof regs->beg[0];
+}
+
 /* ---- IO (ruby/io.h): its Ruby methods ---- */
+int rb_io_descriptor(VALUE io) { return NUM2INT(rb_funcall(io, rb_intern("fileno"), 0)); }
+void rb_io_set_nonblock(rb_io_t *fptr) {
+  int flags = fcntl(fptr->fd, F_GETFL);
+  if (flags < 0 || fcntl(fptr->fd, F_SETFL, flags | O_NONBLOCK) < 0) rb_sys_fail("fcntl");
+}
 void rb_eof_error(void) { rb_raise(rb_eEOFError, "end of file reached"); }
 VALUE rb_io_getbyte(VALUE io) { return rb_funcall(io, rb_intern("getbyte"), 0); }
 VALUE rb_io_gets(VALUE io) { return rb_funcall(io, rb_intern("gets"), 0); }
@@ -3015,16 +3370,40 @@ static VALUE cx_struct_init(int argc, VALUE *argv, VALUE self) {
   for (long i = 0; i < n; i++) rb_ary_store(v, i, i < argc ? argv[i] : Qnil);
   return Qnil;
 }
-VALUE rb_struct_aref(VALUE s, VALUE idx) { return rb_ary_entry(cx_struct_values(s), cx_struct_index(s, idx)); }
+/* a struct of this layer (rb_struct_define's class, or a subclass of it), or one the program made with Struct.new (the runtime's
+ * Struct, whose members are its own: its accessors are called by name) */
+static int cx_layer_struct(VALUE self) {
+  for (VALUE k = rb_obj_class(self); tag(k) == MRBBC_CLS;) {
+    MV c = mv(k), m, sup;
+    mrbbc_getiv(&m, &c, "__cx_members");
+    if (tag(val(m)) == MRBBC_ARY) return 1;
+    mrbbc_superclass(&sup, &c);
+    k = val(sup);
+  }
+  return 0;
+}
+VALUE rb_struct_aref(VALUE s, VALUE idx) {
+  if (!cx_layer_struct(s)) {
+    VALUE a = rb_funcall(rb_funcall(s, rb_intern("to_h"), 0), rb_intern("values"), 0);
+    long i = NUM2LONG(idx);
+    if (i < 0) i += RARRAY_LEN(a);
+    return i < 0 || i >= RARRAY_LEN(a) ? Qnil : rb_ary_entry(a, i);
+  }
+  return rb_ary_entry(cx_struct_values(s), cx_struct_index(s, idx));
+}
 VALUE rb_struct_aset(VALUE s, VALUE idx, VALUE v) {
   rb_check_frozen(s);
+  if (!cx_layer_struct(s)) return rb_funcall(s, rb_intern("[]="), 2, idx, v);
   rb_ary_store(cx_struct_values(s), cx_struct_index(s, idx), v);
   return v;
 }
 VALUE rb_struct_getmember(VALUE s, ID id) { return rb_struct_aref(s, rb_id2sym(id)); }
 VALUE rb_struct_s_members(VALUE klass) { return rb_ary_dup(cx_struct_members_of(klass)); }
 VALUE rb_struct_members(VALUE s) { return rb_struct_s_members(rb_obj_class(s)); }
-VALUE rb_struct_size(VALUE s) { return LONG2NUM(RARRAY_LEN(cx_struct_members_of(rb_obj_class(s)))); }
+VALUE rb_struct_size(VALUE s) {
+  if (!cx_layer_struct(s)) return LONG2NUM(RARRAY_LEN(rb_funcall(rb_funcall(s, rb_intern("to_h"), 0), rb_intern("values"), 0)));
+  return LONG2NUM(RARRAY_LEN(cx_struct_members_of(rb_obj_class(s))));
+}
 static VALUE cx_struct_to_a(VALUE self) { return rb_ary_dup(cx_struct_values(self)); }
 static VALUE cx_struct_to_h(VALUE self) {
   VALUE members = cx_struct_members_of(rb_obj_class(self)), v = cx_struct_values(self), h = rb_hash_new();

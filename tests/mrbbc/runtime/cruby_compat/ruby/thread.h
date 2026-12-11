@@ -7,6 +7,10 @@ typedef void rb_unblock_function_t(void *);
 #define RUBY_UBF_PROCESS ((rb_unblock_function_t *)-1)
 #define RB_NOGVL_INTR_FAIL 1
 #define RB_NOGVL_UBF_ASYNC_SAFE 2
+/* Mutex (Thread::Mutex): the program's own, locked and unlocked by the calls of the class */
+VALUE rb_mutex_new(void);
+VALUE rb_mutex_lock(VALUE mutex);
+VALUE rb_mutex_unlock(VALUE mutex);
 static inline void *rb_thread_call_without_gvl(void *(*func)(void *), void *data1, rb_unblock_function_t *ubf, void *data2) {
   (void)ubf; (void)data2;
   return func(data1);

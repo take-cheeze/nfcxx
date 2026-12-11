@@ -1085,25 +1085,27 @@ struct Builder {
   //    calls anything, and call only if it moves to the very next statement, which reads no memory and calls nothing else.
   //    Only lets and sets that do not write the registers it reads may be in between.
 
+  // the kept statements move down over the folded ones, so a long body is rewritten in linear time
   void fold_slots(std::vector<Sx>& xs, std::size_t from) {
-    for (std::size_t i = from; i < xs.size();) {
+    std::size_t kept = from;
+    for (std::size_t i = from; i < xs.size(); ++i) {
       Sx& x = xs[i];
       if (x.head() == "let" && x.kids.size() == 4 && defs[x.kids[1].text] == 1) {
         if (long long c = slot_const(x.kids[3]); c >= 0) {
           slot_reg[x.kids[1].text] = static_cast<std::size_t>(c);
-          xs.erase(xs.begin() + static_cast<std::ptrdiff_t>(i));
           continue;
         }
         if (constant(x.kids[3])) {
           const_reg[x.kids[1].text] = x.kids[3];
-          xs.erase(xs.begin() + static_cast<std::ptrdiff_t>(i));
           continue;
         }
       }
       if (x.head() == "if")
         for (std::size_t k = 2; k < x.kids.size(); ++k) fold_slots(x.kids[k].kids, 1);
-      ++i;
+      if (kept != i) xs[kept] = std::move(x);
+      ++kept;
     }
+    if (kept < xs.size()) xs.erase(xs.begin() + static_cast<std::ptrdiff_t>(kept), xs.end());
   }
 
   bool constant(const Sx& x) {
@@ -1214,7 +1216,8 @@ struct Builder {
   }
   // the let at xs[i] into the statement that reads its register: the next one, or a later one past lets and sets that do
   // not write what its expression reads (nor call anything, if it loads; it may not call)
-  bool substitute_at(std::vector<Sx>& xs, std::size_t i) {
+  // gone[j]: statement j was substituted into a later one (substitute removes them all at once)
+  bool substitute_at(std::vector<Sx>& xs, const std::vector<char>& gone, std::size_t i) {
     const Sx& x = xs[i];
     if (x.head() != "let" || x.kids.size() != 4 || !is_reg(x.kids[1])) return false;
     if (calls_setjmp(x.kids[3])) return false;  // a _setjmp stays a statement of its own (SetjmpStmt)
@@ -1222,9 +1225,12 @@ struct Builder {
     if (defs[r] != 1 || uses[r] != 1) return false;
     const Sx& e = x.kids[3];
     bool e_loads = has_head(e, "load"), e_calls = has_head(e, "call");
+    bool next = true;  // y is the statement right after xs[i]
     for (std::size_t j = i + 1; j < xs.size(); ++j) {
+      if (gone[j]) continue;
       Sx& y = xs[j];
-      if (occurrences(y, r) > 0) return (j == i + 1 || !e_calls) && substitute_into(xs[i], y);
+      if (occurrences(y, r) > 0) return (next || !e_calls) && substitute_into(xs[i], y);
+      next = false;
       const std::string& h = y.head();
       if (e_calls || !((h == "let" && y.kids.size() == 4) || (h == "set" && y.kids.size() == 3))) return false;
       if (occurrences(e, y.kids[1].text) > 0 || (e_loads && has_head(y, "call"))) return false;
@@ -1235,14 +1241,31 @@ struct Builder {
     for (std::size_t i = from; i < xs.size(); ++i)
       if (xs[i].head() == "if")
         for (std::size_t k = 2; k < xs[i].kids.size(); ++k) substitute(xs[i].kids[k].kids, 1);
-    for (std::size_t i = from; i + 1 < xs.size();) {
-      if (substitute_at(xs, i)) {
-        xs.erase(xs.begin() + static_cast<std::ptrdiff_t>(i));
-        if (i > from) --i;
+    std::vector<char> gone(xs.size(), 0);
+    std::vector<std::size_t> before;  // the statements kept before i, to retry the nearest after a removal
+    for (std::size_t i = from; i < xs.size();) {
+      if (gone[i]) {
+        ++i;
+      } else if (substitute_at(xs, gone, i)) {
+        gone[i] = 1;
+        if (before.empty()) {
+          ++i;
+        } else {
+          i = before.back();
+          before.pop_back();
+        }
       } else {
+        before.push_back(i);
         ++i;
       }
     }
+    std::size_t kept = from;
+    for (std::size_t i = from; i < xs.size(); ++i) {
+      if (gone[i]) continue;
+      if (kept != i) xs[kept] = std::move(xs[i]);
+      ++kept;
+    }
+    if (kept < xs.size()) xs.erase(xs.begin() + static_cast<std::ptrdiff_t>(kept), xs.end());
   }
 
   // ---- expressions ----

@@ -45,8 +45,13 @@ class Compiler {
   virtual bool compile(const CompileRequest& req, std::string* ir, std::string* err, bool* syntax_error) = 0;
 };
 
-// The stand-in compile: `MRBC -o FILE.rite FILE.rb`, then `LOWER --module=... --native-methods=FILE.names FILE.rite`, in a
+// The stand-in compile: `MRBC -o FILE.rite FILE.rb`, then `LOWER --module=... --native-methods=FILE.names FILE.rite` with
+// the flags that make IR for the interpreter (COMPACT_IR in nfcast_rb_world.cpp), in a
 // temporary directory. mrbc is a shell command (it may be `bundle exec .../mrbc_rb`), lower a path.
+// IR_CACHE: with NFCAST_RB_IR_CACHE=DIR, the IR of a request is kept in DIR and a later process runs neither program for
+// the same one (a game's scripts load in the same order each run). An entry is named by a digest of the request (source,
+// file name, number bases, external names) and of the tools (the command, the size and time of the files it names, the
+// scripts beside a bin/ one, and the lowerer). DIR is made 0700; one another user can write to is not used.
 class PipelineCompiler : public Compiler {
  public:
   PipelineCompiler(std::string mrbc_command, std::string lower_path, std::string tmp_dir = "");
@@ -54,6 +59,7 @@ class PipelineCompiler : public Compiler {
 
  private:
   std::string mrbc_, lower_, tmp_;
+  std::string cache_, tools_;  // the IR cache's directory ("" for none) and the tools' identity in its names
   int serial_ = 0;
 };
 
