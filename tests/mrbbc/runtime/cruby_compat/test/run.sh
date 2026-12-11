@@ -58,7 +58,12 @@ run_one() {
   cp "${files[@]}" "$w/cruby/"
   cp "$ext"/*.h "$w/cruby/" 2>/dev/null || true
   # the extension's directory is on the include path too: a source that includes a sibling directory's header (json's generator)
-  printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\n\$LIBS << ' %s'\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "${xlibs[*]}" "$init" > "$w/cruby/extconf.rb"
+  # CPPFLAGS too: mkmf compiles a C++ source (.cc) with CXXFLAGS and CPPFLAGS, not CFLAGS
+  # a C++ source needs the C++ runtime's library (the gem's extconf has have_library('stdc++'), which is this flag)
+  # its directory is an rpath too: CRuby's own loader (nix) does not search the system's libraries
+  local cxxlib=""
+  for c in "${files[@]}"; do case "$c" in *.cc|*.cpp) cxxlib="\$LIBS << ' -lstdc++'; \$LDFLAGS << ' -Wl,-rpath,$(dirname "$(c++ -print-file-name=libstdc++.so.6)")'" ;; esac; done
+  printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\n\$CPPFLAGS << ' -I%s'\n\$LIBS << ' %s'\n%s\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "$(cd "$ext" && pwd)" "${xlibs[*]}" "$cxxlib" "$init" > "$w/cruby/extconf.rb"
   # a gem's extconf.h (mkmf's create_header: its configuration results, here the -D flags) is generated for both sides
   write_extconf "$w/cruby" "${xflags[@]}"
   (cd "$w/cruby" && "$cruby" extconf.rb >/dev/null && make >/dev/null 2>"$w/cruby/make.log") || { cat "$w/cruby/make.log" >&2; failed=1; return 0; }
@@ -78,20 +83,28 @@ run_one() {
   $ruby_cmd scripts/pathb-qbe-emit.rb "$w/mrbbc/app.ir" > "$w/mrbbc/app.ssa"
   build/qbe/qbe "$w/mrbbc/app.ssa" > "$w/mrbbc/app.s"
   cc -c -x assembler "$w/mrbbc/app.s" -o "$w/mrbbc/app.o"
-  local objs=()
+  local objs=() link=cc
   write_extconf "$w/mrbbc" "${xflags[@]}"
   for c in "${files[@]}"; do
     # the extension's own warnings go to a log (shown when the compile fails); an undeclared function is an error: it is an
     # API the layer lacks (-w would hide it)
-    cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -I"$w/mrbbc" -c "$c" \
-      -o "$w/mrbbc/$(basename "$c" .c).o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; }
-    objs+=("$w/mrbbc/$(basename "$c" .c).o")
+    case "$c" in
+      *.cc|*.cpp)
+        # a C++ source (unf_ext) is compiled by the C++ compiler and the program is linked by it (libstdc++)
+        link=c++
+        c++ -std=gnu++17 -O1 "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -c "$c" \
+          -o "$w/mrbbc/$(basename "$c" | sed 's/\.[^.]*$//').o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; } ;;
+      *)
+        cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -c "$c" \
+          -o "$w/mrbbc/$(basename "$c" .c).o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; } ;;
+    esac
+    objs+=("$w/mrbbc/$(basename "$c" | sed 's/\.[^.]*$//').o")
   done
   # the program's own require of the feature loads it (CX_FEATURES) when its app.rb requires it, else Init runs before the program
   local driver_def=("-DCX_INITS=X($init)")
   grep -q "^require '$init'" "$app" && driver_def=("-DCX_INITS=" "-DCX_FEATURES=X($init)")
   cc -std=gnu11 -O1 -Wall -Werror "${cflags[@]}" "${driver_def[@]}" -I"$cx" -c "$cx/driver.c" -o "$w/mrbbc/driver.o"
-  cc "$w/mrbbc/driver.o" "$w/mrbbc/app.o" "${objs[@]}" "$work/cruby_rt.o" "$work/mrbrt.o" "$onig_lib" -lm "${xlibs[@]}" -o "$w/mrbbc/app"
+  $link "$w/mrbbc/driver.o" "$w/mrbbc/app.o" "${objs[@]}" "$work/cruby_rt.o" "$work/mrbrt.o" "$onig_lib" -lm "${xlibs[@]}" -o "$w/mrbbc/app"
   "$w/mrbbc/app" > "$w/out.txt" 2>&1 || true
   if diff -u "$w/expected.txt" "$w/out.txt"; then
     echo "cruby-compat $name: the lowered program with the extension matches CRuby ($(wc -l < "$w/out.txt") lines)"
@@ -106,6 +119,7 @@ run_one erb-escape "${ERB_ESCAPE_DIR:-$here/erb_escape/ext}" "$here/erb_escape/a
 run_one idpunct "$here/idpunct" "$here/idpunct/app.rb" idpunct
 run_one regmatch "$here/regmatch" "$here/regmatch/app.rb" regmatch
 run_one idpunct "$here/idpunct" "$here/idpunct/app.rb" idpunct
+run_one apinext "$here/apinext" "$here/apinext/app.rb" apinext
 
 # the released gems of gems.txt: fetched once (checked by SHA-256), each test's app.rb run against its extension
 gems=${CRUBY_COMPAT_GEMS:-$root/build/cruby_compat/gems}
