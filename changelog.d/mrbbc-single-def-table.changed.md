@@ -1,0 +1,1 @@
+- mrbbc_lower defines a lone `def` or `attr_*` through a def table too, so the runtime keeps it in static data (a run node) instead of a heap method entry.
