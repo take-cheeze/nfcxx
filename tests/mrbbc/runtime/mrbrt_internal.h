@@ -125,7 +125,7 @@ typedef struct GCHdr {
 enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME };
+       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN };
 /* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
@@ -219,6 +219,7 @@ typedef struct MHash {
  * GETCONST and CLASS find it by (the plain name), its class-level instance variables, and the next class of the registry.
  * An object is its class and its instance variables. Each of these is a collected object (see "the collector" below). */
 typedef struct MDef {
+  struct MDef *next; /* first, where MRun has it: a list holds both */
   const char *name;
   long sym;
   int id;
@@ -238,8 +239,18 @@ typedef struct MDef {
   struct MClass *dm_owner;
   long dm_sym;
   int dm_kind;
-  struct MDef *next;
 } MDef;
+
+/* A run of a def table (mrbbc_def_table) on a method list, in place of an MDef per row: the rows stay in the program's
+ * static data (names[i], and info's 4 bytes per row), the last one the newest, so a method costs no RAM until something
+ * changes it (add_def then gives the row an MDef of its own in its place, run_split). vis is the visibility of the run's
+ * rows (initialize and the other private_name ones: private). Told apart from an MDef by its GCHdr kind (GC_RUN). */
+typedef struct MRun {
+  struct MDef *next;
+  const char *const *names;
+  const unsigned char *info;
+  int n, vis;
+} MRun;
 
 /* the define_method body of src (its block and the super's start) to dst, an entry made from src (alias, visibility) */
 static inline void dm_copy(MDef *dst, const MDef *src) {
