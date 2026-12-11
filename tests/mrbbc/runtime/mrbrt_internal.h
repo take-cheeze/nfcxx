@@ -133,7 +133,9 @@ typedef struct MRange { MV first, last; int exclude; } MRange;
 typedef struct MCpx { MV re, im; } MCpx;
 
 /* Strings and arrays own growable buffers; their object addresses stay stable when an alias appends to them. */
-#define MRBBC_STR_INLINE 32
+/* A String of fewer bytes than this keeps them in the object (inline_buf, as many bytes as its block has room for: cap); a
+ * longer one, or one that grows past cap, in a buffer of its own */
+#define MRBBC_STR_INLINE 40
 typedef struct MStr {
   long len;
   size_t cap;
@@ -143,7 +145,7 @@ typedef struct MStr {
    * (every mutation of a String passes there first), and a length that differs makes it stale, so String#[i, n] on a long
    * ASCII text (a tokenizer's loop) scans the text once rather than once per call. */
   long ascii_len;
-  char inline_buf[MRBBC_STR_INLINE];
+  char inline_buf[]; /* cap bytes when p points here (new_str_storage sizes the object by the String's length) */
 } MStr;
 
 /* The encodings a String can carry: UTF-8 (the default and the encoding of literals), ASCII-8BIT (BINARY) and US-ASCII. */
@@ -385,6 +387,10 @@ typedef MRBBC_SWORD SWord;
 #define SMALL_BITS (MRBBC_VALUE * 8 - 1)
 #define SMALL_MAX (((int64_t)1 << (SMALL_BITS - 1)) - 1)
 #define SMALL_MIN (-((int64_t)1 << (SMALL_BITS - 1)))
+#if defined(__GNUC__)
+/* inlined everywhere: in a file the size of mrbrt.c the compiler otherwise keeps an out-of-line copy and calls it */
+static inline int tag_of(const MV *v) __attribute__((always_inline));
+#endif
 static inline int tag_of(const MV *v) {
   MRBBC_WORD w = v->w;
   if (w & 1) return MRBBC_INT;
@@ -432,6 +438,13 @@ static inline MV sym_value(long index) { return word_value(((MRBBC_WORD)index <<
 static inline long sym_index(const MV *v) { return (long)(v->w >> 2); }
 #endif
 
+/* whether nil is a value of zero bytes (memory gc_alloc zeroed holds nils): it is in every layout */
+#if MRBBC_VALUE == 16
+#define MRBBC_NIL_ZERO (MRBBC_NIL == 0)
+#else
+#define MRBBC_NIL_ZERO (MRBBC_W_NIL == 0)
+#endif
+
 static inline int is_num(const MV *v) { return tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_FLT; }
 /* tag_of(v) == MRBBC_STR, without tag_of's tests of the immediate values one by one */
 static inline int is_str(const MV *v) {
@@ -440,6 +453,24 @@ static inline int is_str(const MV *v) {
 #else
   MRBBC_WORD w = v->w;
   return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_STR;
+#endif
+}
+
+/* tag_of(v) == MRBBC_ARY, as is_str */
+static inline int is_ary(const MV *v) {
+#if MRBBC_VALUE == 16
+  return v->tag == MRBBC_ARY;
+#else
+  MRBBC_WORD w = v->w;
+  return (w & 3) == 0 && w > MRBBC_W_TRUE && ((const GCHdr *)(uintptr_t)w - 1)->kind == GC_ARY;
+#endif
+}
+/* whether a and b are both Integers held in the value itself (no boxed one): int_of reads them without a load */
+static inline int both_small_int(const MV *a, const MV *b) {
+#if MRBBC_VALUE == 16
+  return a->tag == MRBBC_INT && b->tag == MRBBC_INT;
+#else
+  return (a->w & b->w & 1) != 0;
 #endif
 }
 

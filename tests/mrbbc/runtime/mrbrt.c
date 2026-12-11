@@ -612,21 +612,35 @@ static int str_ascii_only(const MStr *s) {
   return 1;
 }
 
+static MStr *new_str_storage_big(long n) __attribute__((noinline));
 static MStr *new_str_storage(long n) {
   MStr *s;
-  if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
+  /* a String that fits the inline buffer here, in a frame small enough for a leaf; the others in new_str_storage_big */
+  size_t cap;
+  if ((unsigned long)n >= MRBBC_STR_INLINE) return new_str_storage_big(n);
+  /* the inline buffer: the bytes and the NUL, rounded up to fill the allocator's 16-byte block (a one-byte String of
+   * s[i] takes a 64-byte block, not the 96 a fixed 32-byte buffer took) */
+  cap = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)n + 1 + 15) & ~(size_t)15) - sizeof(GCHdr) - sizeof(MStr);
   /* every field is set here (the inline buffer's bytes past n are never read) */
+  s = gc_alloc_dirty(GC_STR, sizeof(MStr) + cap);
+  s->enc = MRBBC_ENC_UTF8;
+  s->ascii_len = 0;
+  s->cap = cap;
+  s->p = s->inline_buf;
+  s->len = n;
+  s->p[n] = '\0';
+  return s;
+}
+
+static MStr *new_str_storage_big(long n) {
+  MStr *s;
+  if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
   s = gc_alloc_dirty(GC_STR, sizeof(MStr));
   s->enc = MRBBC_ENC_UTF8;
   s->ascii_len = 0;
-  if ((size_t)n < MRBBC_STR_INLINE) {
-    s->cap = MRBBC_STR_INLINE;
-    s->p = s->inline_buf;
-  } else {
-    s->cap = (size_t)n + 1;
-    s->p = alloc(s->cap);
-    gc_grow(s, s->cap);
-  }
+  s->cap = (size_t)n + 1;
+  s->p = alloc(s->cap);
+  gc_grow(s, s->cap);
   s->len = n;
   s->p[n] = '\0';
   return s;
@@ -760,10 +774,26 @@ static void frozen_lit_add(MV *dst, const char *p, long n) {
   *dst = v;
 }
 
+/* A frozen literal of the lowered code (the word layouts): cell is the site's zeroed static word, which gets the literal's
+ * String (kept by the collector, mrbbc_gc_register) for the lowered code to copy from at the site's later runs. */
+void mrbbc_fstr_lit(MV *dst, MV *cell, const char *p, long n) {
+  mrbbc_str_new_frozen(dst, p, n);
+  *cell = *dst;
+}
+
 /* The lowering passes a literal that is the right operand of an == or != (`c == "("`) here, the register dying at the
  * operator. String#== and #!= of a String compare the bytes and keep neither operand, so the literal's frozen String (one
  * per literal, mrbbc_str_new_frozen) stands for the new String nothing could tell from it; any other left operand gets a
  * new String, as its == may keep or change it. */
+/* the left operand of mrbbc_eq_strlit and mrbbc_eq_fstrlit that is not a String: its == of the literal's String, made here
+ * (new, or the frozen literal's), out of line so that the comparison of two Strings needs no frame */
+static void eq_lit_other(MV *a, MV *rhs, const char *p, long n, int frozen) __attribute__((noinline));
+static void eq_lit_other(MV *a, MV *rhs, const char *p, long n, int frozen) {
+  if (frozen) mrbbc_str_new_frozen(rhs, p, n);
+  else mrbbc_str_new(rhs, p, n);
+  mrbbc_binop(MRBBC_OP_EQ, a, a, rhs);
+}
+
 void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n) {
   if (is_str(a)) {
     /* String#== (mrbbc_binop's): the same bytes; the encoding tags do not enter, as there */
@@ -771,8 +801,18 @@ void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n) {
     *a = bool_value(s->len == n && (n == 0 || (s->p[0] == p[0] && (n == 1 || memcmp(s->p, p, (size_t)n) == 0))));
     return;
   }
-  mrbbc_str_new(rhs, p, n);
-  mrbbc_binop(MRBBC_OP_EQ, a, a, rhs);
+  eq_lit_other(a, rhs, p, n, 0);
+}
+
+/* mrbbc_eq_strlit of a frozen literal (FSTRING, `# frozen_string_literal: true`): another left operand gets the literal's
+ * frozen String (mrbbc_str_new_frozen), as the unfused FSTRING would have given it */
+void mrbbc_eq_fstrlit(MV *a, MV *rhs, const char *p, long n) {
+  if (is_str(a)) {
+    const MStr *s = str_of(a);
+    *a = bool_value(s->len == n && (n == 0 || (s->p[0] == p[0] && (n == 1 || memcmp(s->p, p, (size_t)n) == 0))));
+    return;
+  }
+  eq_lit_other(a, rhs, p, n, 1);
 }
 
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
@@ -3456,7 +3496,9 @@ void *mrbbc_frame_alloc(long n) {
   long k;
   if (n < 1) mrbbc_raise("ArgumentError", "a frame has at least one value");
   f = gc_alloc(GC_VEC, (size_t)n * sizeof(MV));
-  for (k = 0; k < n; k++) f[k] = nil_value();
+  /* gc_alloc zeroed it, which is nil already in every layout (MRBBC_NIL_ZERO) */
+  if (!MRBBC_NIL_ZERO)
+    for (k = 0; k < n; k++) f[k] = nil_value();
   return f;
 }
 
@@ -4653,6 +4695,16 @@ static int eq_push(const void *x, const void *y, int kind) {
   return 1;
 }
 RT_SHARED int value_eq(const MV *a, const MV *b) {
+  /* two Strings and two Integers (Array#include? and index of a String or an Integer, a Hash's keys), ahead of the tests of
+   * the other kinds: the same answers as the cases below */
+  if (is_str(a)) {
+    if (is_str(b)) {
+      const MStr *x = str_of(a), *y = str_of(b);
+      return x->len == y->len && (x->len == 0 || (x->p[0] == y->p[0] && memcmp(x->p, y->p, (size_t)x->len) == 0));
+    }
+  } else if (both_small_int(a, b)) {
+    return int_of(a) == int_of(b);
+  }
   if ((tag_of(a) == MRBBC_CPX || tag_of(b) == MRBBC_CPX) && tag_of(a) != MRBBC_OBJ) return cpx_eq(a, b);
   if (tag_of(a) == MRBBC_TIME) return time_eq_values(a, b);
   if (tag_of(a) == MRBBC_OBJ) {
@@ -7109,6 +7161,17 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   OnigRegion *region;
   long at;
   int mark;
+  if (which == MRBBC_RX_EQQ && is_str(recv)) {
+    /* String#=== (a `when "name"`) is ==: of two Strings, their bytes (mrbbc_binop's), ahead of the other receivers' tests */
+    if (is_str(arg)) {
+      const MStr *sa = str_of(recv), *sb = str_of(arg);
+      long n = sa->len;
+      *dst = bool_value(n == sb->len && (n == 0 || (sa->p[0] == sb->p[0] && memcmp(sa->p, sb->p, (size_t)n) == 0)));
+      return;
+    }
+    mrbbc_binop(MRBBC_OP_EQ, dst, recv, arg);
+    return;
+  }
   if (which == MRBBC_RX_EQQ && is_set(recv) && user_method(recv, "===", 1) < 0) {
     /* Set#=== is include? */
     *dst = bool_value(set_member(recv, arg));
@@ -8306,11 +8369,35 @@ void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx) {
   mrbbc_gc_leave(&frame);
 }
 
+static void send0_full(MV *dst, const MV *recv, int m) __attribute__((noinline));
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
 #endif
+  /* ! and the size of a String or an Array, in a small frame, ahead of the tests of the receivers with send0s of their own
+   * (none of which answers these differently); the rest in send0_full */
+  if (m == MRBBC_M_NOT) {
+    *dst = bool_value(tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_FALSE);
+    return;
+  }
+  if (m == MRBBC_M_SIZE || m == MRBBC_M_LENGTH) {
+    if (is_str(recv)) {
+      *dst = int_value(str_of(recv)->len);
+      return;
+    }
+    if (is_ary(recv)) {
+      *dst = int_value(ary_of(recv)->len);
+      return;
+    }
+  }
+  send0_full(dst, recv, m);
+}
+
+static void send0_full(MV *dst, const MV *recv, int m) {
   MV r;
+#ifdef MRBBC_USED_SEND0
+  if (!MRBBC_USED_SEND0(m)) __builtin_unreachable(); /* mrbbc_send0 refused the others: the compiler drops their cases */
+#endif
   if (tag_of(recv) == MRBBC_CPX && cpx_send0(dst, recv, m)) return;
   if (tag_of(recv) == MRBBC_TIME && time_send0(dst, recv, m)) return;
   if (tag_of(recv) == MRBBC_OBJ && is_set(recv) && set_send0(dst, recv, m)) return;
@@ -9120,8 +9207,12 @@ static long long str_to_index(const MV *v) {
 static long str_search(const char *haystack, long hlen, const char *needle, long nlen, long from) {
   long k;
   if (nlen == 0) return from <= hlen ? from : -1;
+  /* the next place of the first byte (memchr), then the rest compared there */
   for (k = from; k + nlen <= hlen; k++) {
-    if (memcmp(haystack + k, needle, (size_t)nlen) == 0) return k;
+    const char *hit = memchr(haystack + k, (unsigned char)needle[0], (size_t)(hlen - nlen + 1 - k));
+    if (hit == NULL) return -1;
+    k = (long)(hit - haystack);
+    if (nlen == 1 || memcmp(hit + 1, needle + 1, (size_t)nlen - 1) == 0) return k;
   }
   return -1;
 }
@@ -9232,6 +9323,24 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     int64_t idx = int_of(arg);
     if (idx < 0) idx += t->len;
     *dst = idx < 0 || idx >= t->len ? nil_value() : int_value((unsigned char)t->p[idx]);
+    return;
+  }
+  if (which == MRBBC_S_INCLUDE && is_str(recv) && is_str(arg)) {
+    /* String#include? of a String (str_one_rest's, ahead of its tests of the other receivers): `"$@&".include?(c)` */
+    const MStr *t = str_of(recv), *u = str_of(arg);
+    *dst = bool_value(str_search(t->p, t->len, u->p, u->len, 0) >= 0);
+    return;
+  }
+  if (which == MRBBC_S_INCLUDE && is_ary(recv)) {
+    /* Array#include?: an element == to the argument (str_one_rest's, ahead of its tests of Set, Module and Hash) */
+    long k;
+    for (k = 0; k < ary_of(recv)->len; k++) {
+      if (value_eq(&ary_of(recv)->items[k], arg)) {
+        *dst = bool_value(1);
+        return;
+      }
+    }
+    *dst = bool_value(0);
     return;
   }
   str_one_rest(dst, recv, arg, which);
@@ -10661,6 +10770,10 @@ static int find_ic_from(int finder, const MV *caller, const MV *recv, const char
 }
 
 int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long kw, void *cell) {
+  const SendIC *ic = cell;
+  /* a hit on the receiver the cell was filled for (find_ic_from's first test), in a small frame */
+  if (finder != 1 && ic->epoch == meth_epoch && ic->def != NULL && same_value(&ic->recv, recv))
+    return check_arity(ic->def, argc, kw);
   return find_ic_from(finder, NULL, recv, name, argc, kw, cell);
 }
 
@@ -11268,7 +11381,9 @@ enum { WI_WK_OBJECT, WI_WK_BASIC, WI_WK_KERNEL, WI_WK_BUILTIN, WI_WK_MAIN, WI_WK
 
 static int world_in_fiber(void);
 static void host_stream(MV *dst, int fd);
-static GCHdr *gc_all_objects(void);
+/* the lists of every object (see the collector's all_objects) */
+#define GC_LANES 16
+static GCHdr *gc_all_objects(int lane);
 typedef struct WBuf { unsigned char *p; size_t n, cap; } WBuf;
 static void wb_put(WBuf *b, const void *p, size_t n) {
   if (b->n + n > b->cap) {
@@ -11470,9 +11585,12 @@ static const void *wi_frame_owner(const void *owner, const MV *p) {
   if (owner != NULL && HDR(owner)->kind == GC_VEC && (const MV *)owner <= p &&
       p < (const MV *)owner + HDR(owner)->size / sizeof(MV))
     return owner;
-  for (h = gc_all_objects(); h != NULL; h = h->next) {
-    const MV *v = (const MV *)(const void *)(h + 1);
-    if (h->kind == GC_VEC && v <= p && p < v + h->size / sizeof(MV)) return v;
+  int lane;
+  for (lane = 0; lane < GC_LANES; lane++) {
+    for (h = gc_all_objects(lane); h != NULL; h = h->next) {
+      const MV *v = (const MV *)(const void *)(h + 1);
+      if (h->kind == GC_VEC && v <= p && p < v + h->size / sizeof(MV)) return v;
+    }
   }
   return NULL;
 }
@@ -13163,7 +13281,9 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
   if (which == MRBBC_R_IS_A && tag_of(arg) == MRBBC_CLS && !cls_of(arg)->is_module) {
     /* is_a?(SomeClass), the common form (x.is_a?(Array)), in a small frame: the superclass chain only, nothing allocated
      * (the receiver and the argument are the caller's registers) */
-    MClass *c = class_of_value(recv);
+    /* a String's and an Array's class without class_of_value's dispatch (made already when an Array or String is about) */
+    MClass *c = is_str(recv) ? bcls[BC_STRING] : is_ary(recv) ? bcls[BC_ARRAY] : NULL;
+    if (c == NULL) c = class_of_value(recv);
     if (c != NULL) {
       while (c != NULL && c != cls_of(arg)) c = super_cls(c);
       *dst = bool_value(c != NULL);
@@ -19630,7 +19750,11 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
 #endif
 #define GC_TOMB ((void *)1)
 
-static GCHdr *all_objects = NULL;
+/* Every object is on one of GC_LANES lists, a new one on the next list in turn. The sweep walks them side by side, so the
+ * loads of the next headers (cache misses mostly: the objects are spread over the heap) of different lists overlap, where
+ * one list's walk waits for each before it can read the next address: the sweep of scripts/pathb-ssa.rb's run took a third
+ * of its time with one list (docs/notes/mrbbc-pathb-speed.md). (GC_LANES is defined above.) */
+static GCHdr *all_objects[GC_LANES];
 static long gc_count = 0;             /* the objects allocated and not yet swept */
 static size_t gc_allocated = 0;       /* bytes allocated since the last collection */
 static size_t gc_live = 0;            /* bytes that survived the last collection */
@@ -19642,11 +19766,11 @@ static int gc_forced = 0;             /* the threshold is forced (MRBBC_GC_THRES
 static int gc_busy = 0;               /* a collection is running */
 static void *stack_base = NULL;       /* the frame of mrbbc_run: the top of the C stack that the collector scans */
 static MV *entry_ret = NULL;          /* the result slot of the entry, while the entry runs */
-static GCHdr *gc_all_objects(void) { return all_objects; } /* (the world image's search for a block's frame) */
+/* (the world image's search for a block's frame) */
+static GCHdr *gc_all_objects(int lane) { return all_objects[lane]; }
 
-void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
-  long k;
-  for (k = 0; k < n; k++) frame[k] = nil_value();
+/* mrbbc_gc_enter of a frame whose values are set already */
+static inline void gc_enter_set(MrbbcGCFrame *f, MV *frame, long n) {
   f->prev = gc_top;
   f->base = frame;
   f->n = n;
@@ -19656,6 +19780,12 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   f->clo = NULL;
   f->error = f->saved_error = NULL;
   gc_top = f;
+}
+
+void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
+  long k;
+  for (k = 0; k < n; k++) frame[k] = nil_value();
+  gc_enter_set(f, frame, n);
 }
 
 void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv) {
@@ -19679,8 +19809,8 @@ void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *s
 }
 
 MV *mrbbc_gc_enter_heap(MrbbcGCFrame *f, long n) {
-  MV *fr = (MV *)mrbbc_frame_alloc(n);
-  mrbbc_gc_enter(f, fr, n);
+  MV *fr = (MV *)mrbbc_frame_alloc(n);  /* every value nil */
+  gc_enter_set(f, fr, n);
   f->own = fr;
   return fr;
 }
@@ -19902,8 +20032,12 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
   h->block = (uint16_t)block;
   h->kind = kind;
   h->size = (uint32_t)size;
-  h->next = all_objects;
-  all_objects = h;
+  {
+    /* the list: by the count of objects, which every allocation moves on (and a sweep back), so the lists stay even */
+    GCHdr **head = &all_objects[(unsigned long)gc_count % GC_LANES];
+    h->next = *head;
+    *head = h;
+  }
 #if MRBBC_GC_CONSERVATIVE
   set_insert(h + 1);
 #endif
@@ -20278,20 +20412,29 @@ static void free_object(GCHdr *h) {
 }
 
 static void sweep(void) {
-  GCHdr **pp = &all_objects;
+  GCHdr **pp[GC_LANES];
   size_t live = 0;
-  while (*pp != NULL) {
-    GCHdr *h = *pp;
-    if (h->marked) {
-      h->marked = 0;
-      live += sizeof(GCHdr) + h->size;
-      pp = &h->next;
-    } else {
-      *pp = h->next;
-      if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
-      free_object(h);
+  int lane, busy;
+  for (lane = 0; lane < GC_LANES; lane++) pp[lane] = &all_objects[lane];
+  /* a step of each list in turn, the next header of each prefetched: GC_LANES loads in flight (GC_LANES above) */
+  do {
+    busy = 0;
+    for (lane = 0; lane < GC_LANES; lane++) {
+      GCHdr *h = *pp[lane];
+      if (h == NULL) continue;
+      busy = 1;
+      __builtin_prefetch(h->next);
+      if (h->marked) {
+        h->marked = 0;
+        live += sizeof(GCHdr) + h->size;
+        pp[lane] = &h->next;
+      } else {
+        *pp[lane] = h->next;
+        if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
+        free_object(h);
+      }
     }
-  }
+  } while (busy);
   gc_live = live;
 }
 

@@ -9697,6 +9697,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   std::size_t strlit_eq_idx = SIZE_MAX;
   std::string strlit_item;
   std::size_t strlit_len = 0;
+  bool strlit_frozen = false;  // the STRING is a FSTRING (mrbbc_eq_fstrlit)
   // Unboxed Floats: the temporaries whose Float the operator that wrote them left in a double (Unboxed). float_unbox(idx)
   // tells whether the + - * or / at idx may: its register R is a temporary (no block can see it), and the next instruction
   // that reads R is a Float operator (+ - * / < <= > >=) in the same straight-line code, after which R is written before
@@ -10464,8 +10465,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // For an EQ in the same straight-line code (no jump lands on it, no region starts there), with no unboxed Float
         // about, the STRING makes nothing: the EQ compares the left operand with the literal's bytes (mrbbc_eq_strlit),
         // which makes the String only for a left operand that is not a String.
+        // A frozen literal (FSTRING) fuses with the EQ the same way: mrbbc_eq_fstrlit gives another left operand the
+        // literal's frozen String, as FSTRING itself would; its != already passes that String.
         bool cmp_arg = false;
-        if (in.op == mrb::OP_STRING && x[0] >= irep.nlocals && x[0] >= 1 && idx + 1 < insns.size() && idx + 1 >= def_run_end &&
+        if ((in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING) && x[0] >= irep.nlocals && x[0] >= 1 && idx + 1 < insns.size() && idx + 1 >= def_run_end &&
             idx + 1 >= lit_run_end) {
           const mrb::Insn &nx = insns[idx + 1];
           if (nx.op == mrb::OP_EQ && nx.args.at(0) + 1 == x[0]) {
@@ -10476,10 +10479,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
               strlit_eq_idx = idx + 1;
               strlit_item = item;
               strlit_len = k.s.size();
+              strlit_frozen = in.op == mrb::OP_FSTRING;
               break;
             }
-            cmp_arg = true;
-          } else if (nx.op == mrb::OP_SEND) {
+            cmp_arg = in.op == mrb::OP_STRING;
+          } else if (nx.op == mrb::OP_SEND && in.op == mrb::OP_STRING) {
             cmp_arg = nx.args.at(0) + 1 == x[0] && nx.args.at(2) == 1 && sym_at(irep, nx.args.at(1), nx.pc) == "!=" &&
                       sh.defined.count("!=") == 0 && sh.native_names.count("!=") == 0 && !sh.dm_dynamic && !sh.dyn_names;
           }
@@ -10487,6 +10491,25 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (cmp_arg) {
           c.line("(eval (call void &\"mrbbc_str_new_cmp\" " + c.reg(x[0]) + " @\"" + item + "\" (const long " +
                  num(static_cast<long long>(k.s.size())) + ") " + c.reg(x[0] - 1) + "))");
+          break;
+        }
+        if (in.op == mrb::OP_FSTRING && word_layout()) {
+          // The literal's frozen String is one object (mrbbc_str_new_frozen, which keeps it): made once into a zeroed
+          // static cell of the site (mrbbc_fstr_lit), as a Float literal's box, and copied from there afterwards.
+          const std::string cell_item = "mrbbc_fstrlit" + std::to_string(sh.ivar_ics++);
+          const int bytes = g_value_bytes;
+          sh.data << "(global \"" << cell_item << "\" (array " << bytes << " char) " << bytes << " " << bytes
+                  << " (static) (init (zero 0 " << bytes << ")))\n";
+          const std::string cell = "@\"" + cell_item + "\"";
+          const std::string w = wty(), v = c.fresh(), p = c.fresh(), have = c.fresh(), d = c.fresh();
+          c.line("(let " + p + " (ptr " + w + ") (offset " + cell + " 0))");
+          c.line("(let " + v + " " + w + " (load " + w + " " + p + "))");
+          c.line("(let " + have + " bool (ne " + w + " " + v + " " + wconst(0) + "))");
+          c.line("(if " + have + " (then");
+          c.line("(let " + d + " (ptr " + w + ") (offset " + c.reg(x[0]) + " 0))");
+          c.line("(store " + w + " " + d + " " + v + ")");
+          c.line(") (else (eval (call void &\"mrbbc_fstr_lit\" " + c.reg(x[0]) + " " + cell + " @\"" + item +
+                 "\" (const long " + num(static_cast<long long>(k.s.size())) + ")))))");
           break;
         }
         const char *make = in.op == mrb::OP_FSTRING ? "mrbbc_str_new_frozen" : "mrbbc_str_new";
@@ -10528,8 +10551,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (strlit_eq_idx == idx) {
           // R[a] == the literal of the STRING before (left to this EQ): R[a+1] gets the String only when R[a] is not one
           strlit_eq_idx = SIZE_MAX;
-          c.line("(eval (call void &\"mrbbc_eq_strlit\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" + strlit_item +
-                 "\" (const long " + num(static_cast<long long>(strlit_len)) + ")))");
+          c.line(std::string("(eval (call void &\"") + (strlit_frozen ? "mrbbc_eq_fstrlit" : "mrbbc_eq_strlit") + "\" " +
+                 c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" + strlit_item + "\" (const long " +
+                 num(static_cast<long long>(strlit_len)) + ")))");
           set_cmp_from(c, cmp, c.reg(x[0]));
           break;
         }

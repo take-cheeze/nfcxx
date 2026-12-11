@@ -54,8 +54,8 @@
 # Hash#compare_by_identity). The case-mapping options (str_case_options and rterr/str_case_option_*: the pinned mruby's
 # case mappings take no option) are CRuby's run and errors; rterr/str_case_option_unmapped is the closed world's
 # NotImplementedError for a non-ASCII character it does not map, and rterr/str_case_option_frozen has the runtime's (mruby's)
-# FrozenError text. fstring_literal_site is CRuby's run (the pinned mruby ignores `# frozen_string_literal: true`; the runtime
-# makes one frozen String per literal site, as CRuby does), and rterr/str_slice_after_mutation is the closed world's
+# FrozenError text. fstring_literal_site and fstring_literal_compare are CRuby's runs (the pinned mruby ignores
+# `# frozen_string_literal: true`; the runtime makes one frozen String per literal site, as CRuby does), and rterr/str_slice_after_mutation is the closed world's
 # NotImplementedError for String#[start, length] of a non-ASCII String.
 # time_utc_fields, time_strftime, time_arith, time_errors, time_local_invariants and rterr/time_* are CRuby's values and
 # errors (the pinned mruby build has no Time; the runtime's is CRuby 4.0's); time_local_invariants prints only what holds in every TZ, so it passes whatever the TZ of the run.

@@ -208,6 +208,56 @@ What is left in pathb-qbe-emit's profile is the method call path (`mrbbc_method_
 `check_arity`, the inline cache lookup, and the nil fill of each frame), Array growth through `realloc`, and `is_a?`.
 Each is a few percent.
 
+## The sweep, String sizes and more fast paths (pathb-ssa)
+
+A later pass profiled `scripts/pathb-ssa.rb` as a native helper (`build/mrbbc-scripts/pathb-ssa`) on
+`tests/pathb-ir/eh_libstdcxx_throw.ir`. Callgrind counted 7.45 G instructions. The top self costs were `mrbbc_binop`,
+`gc_collect`, `str_one_rest` (`String#include?`), `mrbbc_str_new_frozen` and the 1-byte Strings of the tokenizer's `s[i]`.
+The script has `# frozen_string_literal: true`, so its `c == "("` did not take the fused comparison of the earlier pass
+(that one was for `STRING` only). Wall-clock timing inside the collector showed that the sweep alone took 0.63 s of the
+run's 1.9 s, far more than its instruction count suggests. The sweep walked one linked list of every object, so it waited
+for one cache miss per object.
+
+Every step below was measured with the same script revision, lowered once and linked with each runtime. The output was
+byte-identical with CRuby's each time.
+
+| Change | Instructions (G) | Effect |
+| --- | --- | --- |
+| before | 7.45 | |
+| `==` of a frozen literal fused like a plain one (`mrbbc_eq_fstrlit`) | 7.21 | |
+| fast paths: `String#include?` of a String, `Array#include?`, `value_eq` of two Strings or two small Integers, `!` and `size`/`length` of a String or an Array in `mrbbc_send0`; `str_search` finds the first byte with `memchr` | 6.77 | |
+| `tag_of` always inlined (GCC kept an out-of-line copy) | 6.70 | |
+| a heap frame is nil-filled once, not three times (`gc_alloc` zeroes it, and a zero value is nil in every layout) | 6.64 | |
+| `String#===` of a String (`when "x"`) and `is_a?` of a String or an Array, ahead of the general tests | 6.38 | |
+| `mrbbc_send0`'s fast paths in a small frame (`send0_full` for the rest) | 6.34 | |
+| the sweep over 16 lists (below) | 6.48 | sweep 0.63 s to 0.18 s |
+| a frozen literal's String kept in a static cell per site (`mrbbc_fstr_lit`, as a Float literal's box) | 6.31 | |
+| a hit of the send inline cache in `mrbbc_find_ic`'s own small frame; the short String's allocation and `==` of a literal without a frame | 6.13 | |
+| a String's inline buffer sized to its length (below) | 6.24 | 1.02 GB to 0.86 GB allocated, 14 to 13 collections |
+
+- **The sweep.** Every object is on one of `GC_LANES` (16) lists, chosen by the object count when it is allocated. The
+  sweep advances each list by one object in turn and prefetches each next header, so 16 cache misses are in flight instead
+  of one. With 4 lists the sweep took 0.31 s, with 8 0.23 s, with 16 0.18 s and with 32 0.16 s. Prefetching the values of
+  an Array or a frame before marking them did not make the mark phase (0.13 s) faster, so it was left out.
+- **String sizes.** `MStr` ends in a flexible array: a String shorter than 40 bytes keeps them inline, in as many bytes as
+  its 16-byte block has room for. The 1-byte String of `s[i]` takes a 64-byte block instead of 96. A String that grows past
+  its inline capacity moves to a buffer of its own, as before.
+- **Frozen literals.** `c == "("` under `# frozen_string_literal: true` calls `mrbbc_eq_fstrlit`. A left operand that is not
+  a String gets the literal's frozen String, as the `FSTRING` would have made it. In the word layouts, any other `FSTRING`
+  reads the literal's String from a zeroed static cell of the site and calls the runtime only the first time.
+
+Wall times are the best of 7 interleaved runs, with process startup included. The machine was shared with other jobs, so
+the absolute times are noisy. Both helpers were built from the same script revisions: "before" with the lowerer and runtime
+of the parent commit, "after" with this change. CRuby is 3.3.6 without YJIT.
+
+| Helper | Input | Before | After | CRuby |
+| --- | --- | --- | --- | --- |
+| pathb-ssa | `tests/pathb-ir/eh_libstdcxx_throw.ir` | 2.02 s (7.45 G instructions) | 1.38 s (6.24 G) | 2.34 s |
+| pathb-qbe-emit | `tests/pathb-ir/eh_libstdcxx_throw.ir` | 0.52 s (3.36 G) | 0.46 s (3.16 G) | 1.03 s |
+
+pathb-ssa's peak RSS went from 396 MB to 367 MB (CRuby's is 78 MB). What is left in its profile: the collector (mark and
+sweep, about 0.3 s), the allocation of the 1-byte Strings, `is_a?` (`mrbbc_reflect`), and the method call path.
+
 ## Reproducing
 
 1. Build the helpers: `ruby scripts/setup-mrbbc-scripts.rb --all`. The binaries go to `build/mrbbc-scripts/`.
