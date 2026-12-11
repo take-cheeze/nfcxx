@@ -237,6 +237,9 @@ def same_as_script(name, arg_lists, env = {})
   Dir.mktmpdir("driver-mrbbc-#{name}") do |tmp|
     dir = File.join(tmp, "w")
     arg_lists.each do |args|
+      # a first run may build a tool under build/ (weak-symbols, cuda-rewrite), with ninja's lines on its stderr: that run
+      # is not compared
+      sample_run(dir, [RbConfig.ruby, script, *args], env)
       a = sample_run(dir, [NfcxxMrbbc.exe_path(name), *args], env)
       b = sample_run(dir, [RbConfig.ruby, script, *args], env)
       diff = %w[stdout stderr status files].zip(a, b).reject { |_, x, y| x == y }.map(&:first)
@@ -280,9 +283,6 @@ if File.executable?(File.join(root, "build/pathb/cmake/bin/cpfe"))
   same_as_script("pathb-cc", [["-std=c11", "hello.c", "-o", "c.o"], ["-std=c++23", "hello.cpp", "-o", "cpp.o"],
                               ["--emitter=mruby", "hello.c", "-o", "m.o"], ["vec.cpp", "-o", "vec.o"], ["bad.cpp", "-o", "bad.o"], ["--emitter=nope", "hello.c"]])
 end
-# gcc-cc builds build/weak-symbols on its first -c (ninja's lines on stderr): built here, so both runs find it
-require File.join(root, "scripts", "tool-ensure")
-ToolEnsure.ensure("weak-symbols", root)
 same_as_script("gcc-cc", [["-c", "edg.c", "-o", "edg.o"], ["-c", "hello.c", "-o", "h.o"], ["-c", "hello.c"], ["-E", "hello.c"],
                           ["-c", "bad.cpp", "-o", "b.o"]])
 same_as_script("pathb-ldrt", [[]])
