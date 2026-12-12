@@ -1178,6 +1178,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_parts.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_auth.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_production.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_csp.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_profiler.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_site.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_host.rb
