@@ -17748,10 +17748,11 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   if (owners != nullptr) {
-    // one line per method body: "method <name> owner=<cref or main> super=<superclass or - or ?>"; sorted, as the bodies are
-    // keyed by address
+    // one line per method body: "mrb_m<id> method <name> owner=<cref or main> super=<superclass or - or ?>"; sorted, as the
+    // bodies are keyed by address. The id is the function name of the body's refusals (mrb_m<id>).
     for (const auto &[body, name] : sh.method_names) {
       std::string owner = "main", super = "-";
+      const std::string id = sh.method_ids.count(body) != 0 ? "mrb_m" + std::to_string(sh.method_ids.at(body)) : "-";
       const auto cls = sh.method_class.find(body);
       if (cls != sh.method_class.end()) {
         const auto scope = sh.lexical.find(cls->second);
@@ -17759,7 +17760,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
         const auto sup = sh.class_super.find(cls->second);
         if (sup != sh.class_super.end()) super = sup->second.empty() ? "(none)" : sup->second;
       }
-      owners->push_back("method " + name + " owner=" + owner + " super=" + super);
+      owners->push_back(id + " method " + name + " owner=" + owner + " super=" + super);
     }
     std::sort(owners->begin(), owners->end());
   }
