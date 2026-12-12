@@ -291,15 +291,6 @@ typedef struct MRun {
   int n, vis;
 } MRun;
 
-/* the define_method body of src (its block and the super's start) to dst, an entry made from src (alias, visibility) */
-static inline void dm_copy(MDef *dst, const MDef *src) {
-  dst->has_proc = src->has_proc;
-  dst->proc = src->proc;
-  dst->dm_owner = src->dm_owner;
-  dst->dm_sym = src->dm_sym;
-  dst->dm_kind = src->dm_kind;
-}
-
 typedef struct MIvar {
   const char *name;
   MV val;
@@ -533,6 +524,16 @@ static inline void mv_store_counted(MV *dst, MV v) {
 #define mv_store_counted(dst, v) (*(dst) = (v))
 #endif
 static inline void set_obj(MV *dst, int tag, const void *p) { mv_store_counted(dst, ptr_value(tag, p)); }
+
+/* the define_method body of src (its block and the super's start) to dst, an entry made from src (alias, visibility): the
+ * body is a counted holder (GC_DEF's proc), so the copy counts it (a count of a replaced body runs high, never low) */
+static inline void dm_copy(MDef *dst, const MDef *src) {
+  dst->has_proc = src->has_proc;
+  mv_store_counted(&dst->proc, src->proc);
+  dst->dm_owner = src->dm_owner;
+  dst->dm_sym = src->dm_sym;
+  dst->dm_kind = src->dm_kind;
+}
 
 static inline MClass *cls_of(const MV *v) { return (MClass *)ptr_of(v); }
 

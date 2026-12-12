@@ -13722,7 +13722,7 @@ static void ri_defs(RImg *r, MDef **head) {
     d->alias_owner = ri_cls(r);
     d->ivar = ri_name(r);
     d->has_proc = ri_byte(r);
-    if (d->has_proc) d->proc = ri_value(r);
+    if (d->has_proc) rc_push_item(&d->proc, ri_value(r));
     d->dm_owner = ri_cls(r);
     dm = ri_name(r);
     d->dm_sym = dm != NULL ? intern(dm) : -1;
@@ -14648,7 +14648,7 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
   else list = &object_cls()->defs;
   d = add_def(list, s, id, min, max, (flags & 2) ? 1 : 0);
   d->has_proc = 1;
-  d->proc = roots[1];
+  rc_set_item(&d->proc, roots[1]);
   d->dm_sym = intern(s);
   if (tag_of(&roots[0]) == MRBBC_CLS) {
     d->dm_owner = cls_of(&roots[0]);
@@ -22791,6 +22791,9 @@ static void rc_release_children(GCHdr *h, void *p) {
       for (v = ((MObj *)p)->ivars; v != NULL; v = v->next) rc_dec_value(v->val);
       break;
     }
+    case GC_DEF:
+      if (((MDef *)p)->has_proc) rc_dec_value(((MDef *)p)->proc);
+      break;
     case GC_CLO: {
       Clo *c = p;
       rc_dec_value(c->self);
@@ -22937,7 +22940,13 @@ static void traverse(const void *p) {
       break;
     }
     case GC_DEF:
+#if RC_VERIFY_ON
+      rc_scope_obj = 1;  /* a define_method body is counted; the class and the next entry are not */
+#endif
       if (((const MDef *)p)->has_proc) mark_value(&((const MDef *)p)->proc);
+#if RC_VERIFY_ON
+      rc_scope_obj = 0;
+#endif
       mark_obj(((const MDef *)p)->dm_owner);
       mark_obj(((const MDef *)p)->next);
       break;

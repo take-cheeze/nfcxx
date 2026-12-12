@@ -122,15 +122,43 @@ static void const_part(MV *fr) {
 #undef t
 }
 
+/* define_method bodies (C blocks holding a string each) replaced round by round, so each replacement drops the old body's count */
+static void dm_part(MV *fr) {
+#define cls fr[0]
+#define data fr[1]
+#define blk fr[2]
+#define name fr[3]
+#define out fr[4]
+  long i, round;
+  mrbbc_object_class(&cls);
+  mrbbc_sym(&name, "rc_dm");
+  for (round = 0; round < 4; round++) {
+    for (i = 0; i < 50; i++) {
+      item_str(&data, i + round, "dm");
+      mrbbc_cblock(&blk, noop_block, &data, 0);
+      mrbbc_define_method(&out, &cls, &name, &blk, 1, -1, 0, 0, NULL, NULL);
+    }
+    mrbbc_gc_set_threshold(1);
+    mrbbc_gc_collect();
+    mrbbc_gc_set_threshold(0);
+  }
+#undef cls
+#undef data
+#undef blk
+#undef name
+#undef out
+}
+
 static void body(MV *ret) {
-  MV fr[4];
+  MV fr[5];
   MrbbcGCFrame f;
   (void)ret;
-  mrbbc_gc_enter(&f, fr, 4);
+  mrbbc_gc_enter(&f, fr, 5);
   hash_part(fr);
   obj_part(fr);
   clo_part(fr);
   const_part(fr);
+  dm_part(fr);
   mrbbc_gc_collect();
   mrbbc_gc_leave(&f);
 }
