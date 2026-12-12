@@ -13221,16 +13221,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
   };
   // A singleton definition on self wins lookup until another instruction can change it.
-  auto direct_self_def = [&](std::size_t at, const std::string &name, unsigned argc) -> int {
+  auto direct_self_def = [&](std::size_t at, const std::string &name, unsigned argc, unsigned recv) -> int {
     make_run_stops();
     const auto *region = region_at(insns[at].pc);
     while (at != 0 && run_stops.count(insns[at].pc) == 0) {
       const auto &prev = insns[--at];
       if (region_at(prev.pc) != region || prev.args.empty() || prev.args.front() == 0) break;
       if (prev.op == mrb::OP_SDEF) {
-        if (at == 0 || run_stops.count(prev.pc) != 0 ||
+        if (prev.args[0] == recv || at == 0 || run_stops.count(prev.pc) != 0 ||
             !self_copy(insns[at - 1], prev.args[0])) break;
         if (sym_at(irep, prev.args[1], prev.pc) != name) continue;
+        if (recv != 0) break;
         const auto &target = child_at(irep, prev.args[2], prev.pc);
         const auto params = params_of(target);
         return fast_params(params) && params.req == static_cast<long>(argc) && sh.pruned.count(&target) == 0
@@ -13238,12 +13239,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
                    : -1;
       }
       if (!reg_overwritten(at, prev.args[0]) || prev.op == mrb::OP_TDEF) break;
+      if (prev.args[0] == recv) {
+        if (prev.op == mrb::OP_MOVE) recv = prev.args[1];
+        else if (prev.op == mrb::OP_LOADSELF) recv = 0;
+        else break;
+      }
     }
     return -1;
   };
-  auto emit_direct_self_def = [&](std::size_t idx, const std::string &name, unsigned reg, unsigned n) {
+  auto emit_direct_self_def = [&](std::size_t idx, const std::string &name, unsigned reg, unsigned n, unsigned recv) {
     if (!c.spec_fargs.empty()) return false;
-    const int id = direct_self_def(idx, name, n);
+    const int id = direct_self_def(idx, name, n, recv);
     if (id >= 0) {
       const auto ca = emit_call_args(c, "argv" + std::to_string(insns[idx].pc), c.reg(0), reg, n, 0);
       const auto blk = nil_block(c, "nil" + std::to_string(insns[idx].pc));
@@ -15282,7 +15288,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         emit_gem_guard(c, c.reg(0), name);
         if (!g_module_mode && k == 0 && n != 15 && in.op != mrb::OP_SSENDB &&
             (kind == Kind::Main || kind == Kind::Class) && vsites.calls.count(idx) == 0) {
-          if (emit_direct_self_def(idx, name, x[0], n)) break;
+          if (emit_direct_self_def(idx, name, x[0], n, 0)) break;
         }
 
         // a self call of a name the program does not define is lowered without a lookup of the program's methods (a
@@ -16106,8 +16112,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const std::string name = method_name(x[1]);
         emit_gem_guard(c, c.reg(x[0]), name);
         if (!g_module_mode && (kind == Kind::Main || kind == Kind::Class) && k == 0 && n != 15 &&
-            in.op != mrb::OP_SENDB && vsites.calls.count(idx) == 0 && self_receiver(insns, idx, x[0]) &&
-            emit_direct_self_def(idx, name, x[0], n)) break;
+            in.op != mrb::OP_SENDB && vsites.calls.count(idx) == 0 &&
+            emit_direct_self_def(idx, name, x[0], n, x[0])) break;
 
         // to_enum(:m, args).each { ... } (Shared::enum_each): m of the to_enum's receiver with the block (mrbbc_enum_each)
         {
