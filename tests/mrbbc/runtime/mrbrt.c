@@ -733,15 +733,10 @@ int mrbbc_truthy_ptr(const void *v) {
   return t != MRBBC_NIL && t != MRBBC_FALSE;
 }
 
-/* Symbols are interned by name: a value holds the index, and the names are the module's static strings. */
-static const char **sym_names;
-/* Each symbol's encoding, as CRuby keeps it: US-ASCII for an ASCII-only name, else the encoding of the String it was made
- * from (UTF-8, or BINARY for String#to_sym of binary bytes). A non-ASCII name is two symbols in the two encodings
- * (the BINARY symbol of the bytes of a UTF-8 name is not that name's symbol); the program's own names (method names, literal symbols) are UTF-8. */
-static unsigned char *sym_encs;
+/* A symbol value holds a stable index into the name and encoding storage. */
 static long sym_count, sym_cap;
 /* MRBBC_SMALL_SYMBOLS (default off a hosted system, as the Wio Terminal's 192 KiB of RAM): the table has 16-bit slots (at
- * most 65534 symbols) and goes to 3/4 full, and the arrays of the symbols grow by 256 entries instead of doubling. */
+ * most 65534 symbols) and goes to 3/4 full, and symbol records grow in fixed-size pages. */
 #ifndef MRBBC_SMALL_SYMBOLS
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define MRBBC_SMALL_SYMBOLS 0
@@ -751,15 +746,71 @@ static long sym_count, sym_cap;
 #endif
 #if MRBBC_SMALL_SYMBOLS
 typedef uint16_t SymSlot;
-#define SYM_TABLE_FULL(n) ((n) * 4 > sym_table_cap * 3)
-#define SYM_NEXT_CAP() (sym_cap + 256)
+#define SYM_SHARD_BITS 3
+#define SYM_TABLE_FULL(t) (((t)->count + 1) * 4 > (t)->cap * 3)
+enum { SYM_PAGE_BITS = 7, SYM_PAGE_SIZE = 1 << SYM_PAGE_BITS };
+typedef struct SymPage {
+  const char *names[SYM_PAGE_SIZE];
+  unsigned char encodings[SYM_PAGE_SIZE / 4];
+} SymPage;
+static SymPage **sym_pages;
+static long sym_page_cap;
+#define SYM_PAGE(id) (sym_pages[(id) >> SYM_PAGE_BITS])
+#define SYM_NAME(id) (SYM_PAGE(id)->names[(id) & (SYM_PAGE_SIZE - 1)])
+
+static unsigned char sym_encoding(long id) {
+  return (SYM_PAGE(id)->encodings[(id & (SYM_PAGE_SIZE - 1)) / 4] >> (2 * (id & 3))) & 3;
+}
+
+static void sym_set_encoding(long id, unsigned char encoding) {
+  unsigned char *byte = &SYM_PAGE(id)->encodings[(id & (SYM_PAGE_SIZE - 1)) / 4];
+  unsigned int shift = (unsigned int)(2 * (id & 3));
+  *byte = (*byte & ~(3u << shift)) | ((unsigned int)encoding << shift);
+}
+
+static void sym_grow(void) {
+  long page = sym_cap >> SYM_PAGE_BITS;
+  if (page == sym_page_cap) {
+    long capacity = sym_page_cap ? sym_page_cap * 2 : 4;
+    SymPage **pages = realloc(sym_pages, (size_t)capacity * sizeof *pages);
+    if (pages == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    sym_pages = pages;
+    sym_page_cap = capacity;
+  }
+  SymPage *storage = malloc(sizeof *storage);
+  if (storage == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  memset(storage->encodings, 0, sizeof storage->encodings);
+  sym_pages[page] = storage;
+  sym_cap += SYM_PAGE_SIZE;
+}
 #else
 typedef long SymSlot;
-#define SYM_TABLE_FULL(n) ((n) * 2 > sym_table_cap)
-#define SYM_NEXT_CAP() (sym_cap ? sym_cap * 2 : 32)
+#define SYM_SHARD_BITS 0
+#define SYM_TABLE_FULL(t) (((t)->count + 1) * 2 > (t)->cap)
+static const char **sym_names;
+static unsigned char *sym_encs;
+#define SYM_NAME(id) (sym_names[id])
+#define sym_encoding(id) (sym_encs[id])
+#define sym_set_encoding(id, encoding) (sym_encs[id] = (encoding))
+
+static void sym_grow(void) {
+  long cap = sym_cap ? sym_cap * 2 : 32;
+  const char **names = realloc(sym_names, (size_t)cap * sizeof *names);
+  if (names == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  sym_names = names;
+  unsigned char *encodings = realloc(sym_encs, (size_t)cap);
+  if (encodings == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  sym_encs = encodings;
+  sym_cap = cap;
+}
 #endif
-static SymSlot *sym_table; /* open addressing: index + 1, or 0 for an empty entry */
-static long sym_table_cap;
+
+typedef struct SymTable {
+  SymSlot *slots; /* open addressing: index + 1, or 0 for an empty entry */
+  long cap, count;
+} SymTable;
+/* Grow one shard at a time to bound the allocation during a rehash on small targets. */
+static SymTable sym_tables[1 << SYM_SHARD_BITS];
 
 static unsigned long name_hash(const char *s) {
   unsigned long h = 2166136261u;
@@ -767,18 +818,24 @@ static unsigned long name_hash(const char *s) {
   return h;
 }
 
-static void sym_rehash(void) {
-  long cap = sym_table_cap ? sym_table_cap * 2 : 64, k;
-  SymSlot *t = calloc((size_t)cap, sizeof *t);
-  if (t == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  for (k = 0; k < sym_count; k++) {
-    unsigned long i = name_hash(sym_names[k]) & (unsigned long)(cap - 1);
-    while (t[i]) i = (i + 1) & (unsigned long)(cap - 1);
-    t[i] = (SymSlot)(k + 1);
+static unsigned long sym_shard(unsigned long hash) { return hash & ((1UL << SYM_SHARD_BITS) - 1); }
+
+static unsigned long sym_bucket(unsigned long hash, long cap) { return (hash >> SYM_SHARD_BITS) & (unsigned long)(cap - 1); }
+
+static void sym_rehash(SymTable *table) {
+  long cap = table->cap ? table->cap * 2 : 64;
+  SymSlot *slots = realloc(table->slots, (size_t)cap * sizeof *slots);
+  if (slots == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  memset(slots, 0, (size_t)cap * sizeof *slots);
+  for (long k = 0; k < sym_count; k++) {
+    unsigned long hash = name_hash(SYM_NAME(k));
+    if (&sym_tables[sym_shard(hash)] != table) continue;
+    unsigned long i = sym_bucket(hash, cap);
+    while (slots[i]) i = (i + 1) & (unsigned long)(cap - 1);
+    slots[i] = (SymSlot)(k + 1);
   }
-  free(sym_table);
-  sym_table = t;
-  sym_table_cap = cap;
+  table->slots = slots;
+  table->cap = cap;
 }
 
 /* Symbols by the address of their name: the lowered code passes the same static string at every run of a site (an ivar
@@ -807,12 +864,13 @@ static long intern_enc(const char *name, int binary) {
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
 #endif
-  if (SYM_TABLE_FULL(sym_count + 1)) sym_rehash();
-  i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
-  for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
-    long k = sym_table[i] - 1;
-    const char *n = sym_names[k];
-    if ((sym_encs[k] == MRBBC_ENC_BINARY) != binary) continue;
+  unsigned long hash = name_hash(name);
+  SymTable *table = &sym_tables[sym_shard(hash)];
+  for (i = table->cap ? sym_bucket(hash, table->cap) : 0;
+       table->cap && table->slots[i]; i = (i + 1) & (unsigned long)(table->cap - 1)) {
+    long k = table->slots[i] - 1;
+    const char *n = SYM_NAME(k);
+    if ((sym_encoding(k) == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
       if (!binary) SYM_CACHE_FILL(name, k);
       return k;
@@ -822,20 +880,16 @@ static long intern_enc(const char *name, int binary) {
 #if MRBBC_SMALL_SYMBOLS
   if (sym_count == UINT16_MAX - 1) mrbbc_raise("RuntimeError", "symbol table overflow (65534 symbols)");
 #endif
-  if (sym_count == sym_cap) {
-    long cap = SYM_NEXT_CAP();
-    const char **p = realloc(sym_names, (size_t)cap * sizeof *p);
-    unsigned char *q;
-    if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-    sym_names = p;
-    q = realloc(sym_encs, (size_t)cap);
-    if (q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-    sym_encs = q;
-    sym_cap = cap;
+  if (sym_count == sym_cap) sym_grow();
+  SYM_NAME(sym_count) = name;
+  sym_set_encoding(sym_count, binary ? MRBBC_ENC_BINARY : name_ascii_only(name) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8);
+  if (SYM_TABLE_FULL(table)) {
+    sym_rehash(table);
+    i = sym_bucket(hash, table->cap);
+    while (table->slots[i]) i = (i + 1) & (unsigned long)(table->cap - 1);
   }
-  sym_names[sym_count] = name;
-  sym_encs[sym_count] = binary ? MRBBC_ENC_BINARY : name_ascii_only(name) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8;
-  sym_table[i] = (SymSlot)(sym_count + 1);
+  table->slots[i] = (SymSlot)(sym_count + 1);
+  table->count++;
   if (!binary) SYM_CACHE_FILL(name, sym_count);
   return sym_count++;
 }
@@ -848,12 +902,13 @@ static long intern_lookup_enc(const char *name, int binary) {
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
 #endif
-  if (sym_table_cap == 0) return -1;
-  i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
-  for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
-    long k = sym_table[i] - 1;
-    const char *n = sym_names[k];
-    if ((sym_encs[k] == MRBBC_ENC_BINARY) != binary) continue;
+  unsigned long hash = name_hash(name);
+  const SymTable *table = &sym_tables[sym_shard(hash)];
+  if (table->cap == 0) return -1;
+  for (i = sym_bucket(hash, table->cap); table->slots[i]; i = (i + 1) & (unsigned long)(table->cap - 1)) {
+    long k = table->slots[i] - 1;
+    const char *n = SYM_NAME(k);
+    if ((sym_encoding(k) == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
       if (!binary) SYM_CACHE_FILL(name, k);
       return k;
@@ -865,13 +920,13 @@ static long intern_lookup_enc(const char *name, int binary) {
 
 RT_SHARED long intern_lookup(const char *name) { return intern_lookup_enc(name, 0); }
 
-RT_SHARED const char *sym_of(const MV *v) { return sym_names[sym_index(v)]; }
+RT_SHARED const char *sym_of(const MV *v) { return SYM_NAME(sym_index(v)); }
 /* Symbol#to_s, #name and every String made of a symbol: the name in the symbol's encoding */
 static MV sym_string(const MV *v) {
 /* a binary symbol is a different key from the UTF-8 symbol of the same bytes: its hash differs too, as in CRuby */
-#define sym_code(v) (bytes_code(sym_of(v), strlen(sym_of(v))) ^ (sym_encs[sym_index(v)] == MRBBC_ENC_BINARY ? 0x9e3779b97f4a7c15ULL : 0))
+#define sym_code(v) (bytes_code(sym_of(v), strlen(sym_of(v))) ^ (sym_encoding(sym_index(v)) == MRBBC_ENC_BINARY ? 0x9e3779b97f4a7c15ULL : 0))
   const char *n = sym_of(v);
-  return new_str_enc(sym_encs[sym_index(v)], n, (long)strlen(n));
+  return new_str_enc(sym_encoding(sym_index(v)), n, (long)strlen(n));
 }
 
 
@@ -7668,7 +7723,7 @@ static int bytes_cmp_enc(const char *p, long n, int pe, const char *q, long m, i
 }
 static int sym_cmp(const MV *a, const MV *b) {
   const char *p = sym_of(a), *q = sym_of(b);
-  return bytes_cmp_enc(p, (long)strlen(p), sym_encs[sym_index(a)], q, (long)strlen(q), sym_encs[sym_index(b)]);
+  return bytes_cmp_enc(p, (long)strlen(p), sym_encoding(sym_index(a)), q, (long)strlen(q), sym_encoding(sym_index(b)));
 }
 
 /* Symbol#<=> (nil against another class) and the Comparable operators: the names' order, as CRuby's Symbol#<=> */
@@ -9238,7 +9293,7 @@ void mrbbc_strcat(MV *dst, const MV *src) {
       case MRBBC_NIL: return;
       case MRBBC_SYM: {
         const char *n = sym_of(src);
-        strcat_bytes(s, n, (long)strlen(n), sym_encs[sym_index(src)], 0);
+        strcat_bytes(s, n, (long)strlen(n), sym_encoding(sym_index(src)), 0);
         return;
       }
       default: break;
@@ -10178,7 +10233,7 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
       {
         int enc;
         if (tag_of(recv) == MRBBC_STR) enc = str_of(recv)->enc;
-        else if (tag_of(recv) == MRBBC_SYM) enc = sym_encs[sym_index(recv)];
+        else if (tag_of(recv) == MRBBC_SYM) enc = sym_encoding(sym_index(recv));
         else no_method("encoding", recv);
         builtin_cls(BC_ENCODING);  /* builds the Encoding objects on first use */
         if (enc == MRBBC_ENC_BINARY) r = enc_objects[1];
@@ -11977,8 +12032,8 @@ static const char *persist_name(const char *s) {
   if (copy == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   memcpy(copy, s, n + 1);
   i = intern(copy);
-  if (sym_names[i] != copy) free(copy);
-  return sym_names[i];
+  if (SYM_NAME(i) != copy) free(copy);
+  return SYM_NAME(i);
 }
 
 void mrbbc_intern(MV *dst, const MV *string) {
@@ -12413,7 +12468,7 @@ static void world_defs(FILE *f, WorldSet *s, const MDef *list) {
     }
     if (d->has_proc && d->dm_sym >= 0) {
       fputs(",\"defined_as\":", f);
-      world_str(f, sym_names[d->dm_sym]);
+      world_str(f, SYM_NAME(d->dm_sym));
       fputs(",\"defined_on\":", f);
       world_ref(f, s, d->dm_owner);
     }
@@ -12951,7 +13006,7 @@ static void wi_defs(WImg *w, WBuf *b, const MDef *d) {
     wb_byte(b, e->has_proc);
     if (e->has_proc) wi_value(w, b, &e->proc);
     wi_ref(w, b, e->dm_owner);
-    wb_str(b, e->dm_sym >= 0 ? sym_names[e->dm_sym] : NULL);
+    wb_str(b, e->dm_sym >= 0 ? SYM_NAME(e->dm_sym) : NULL);
     wb_byte(b, e->dm_kind);
   }
 }
@@ -13196,7 +13251,7 @@ static void wi_record(WImg *w, WBuf *out, long k) {
         wb_byte(&b, c->mhas_proc);
         if (c->mhas_proc) wi_value(w, &b, &c->mproc);
         wi_ref(w, &b, c->mdm_owner);
-        wb_str(&b, c->mdm_sym >= 0 ? sym_names[c->mdm_sym] : NULL);
+        wb_str(&b, c->mdm_sym >= 0 ? SYM_NAME(c->mdm_sym) : NULL);
         wb_sv(&b, c->mdm_kind);
         wb_sv(&b, c->collect);
         wb_sv(&b, c->collect_single);
@@ -23498,11 +23553,10 @@ static void run_entry(void *data) {
   r->entry(r->ret);
 }
 
-int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
+static int run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *err) {
   static int stats_on = 0;
   const char *env = getenv("MRBBC_GC_THRESHOLD");
   const char *stats = getenv("MRBBC_GC_STATS");
-  MrbbcCallError local, *err = error != NULL ? error : &local;
   RuntimeGuard *previous_run_guard = run_status_guard;
   RunEntry r;
   long n;
@@ -23539,6 +23593,16 @@ int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
   if (ok) return MRBBC_RUN_OK;
   *ret = nil_value();
   return exited ? MRBBC_RUN_EXIT : MRBBC_RUN_ERROR;
+}
+
+// Keep the fallback error buffer off the stack when the caller supplies one.
+static __attribute__((noinline)) int run_status_without_error(void (*entry)(MV *ret), MV *ret) {
+  MrbbcCallError error;
+  return run_status(entry, ret, &error);
+}
+
+int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
+  return error != NULL ? run_status(entry, ret, error) : run_status_without_error(entry, ret);
 }
 
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
@@ -24361,7 +24425,7 @@ static void fiber_current(MV *dst) {
 
 /* ---- accessors for the mruby compatibility header (mruby_compat/mruby.h) ---- */
 long mrbbc_sym_index(const MV *v) { return sym_index(v); }
-const char *mrbbc_sym_name(long index) { return sym_names[index]; }
+const char *mrbbc_sym_name(long index) { return SYM_NAME(index); }
 void mrbbc_sym_from_index(MV *dst, long index) { *dst = sym_value(index); }
 void mrbbc_ary_items(const MV *ary, const MV **items, long *len) {
   const MAry *a = ary_of(ary);
