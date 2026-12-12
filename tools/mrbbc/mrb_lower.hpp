@@ -112,8 +112,11 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
 // first: a census of what the lowering still lacks. No IR is produced. A body whose scan cannot go on past a refused
 // instruction is reported as "stopped:" and the other bodies are still scanned. *functions, when given, is set to the
 // number of functions scanned.
+// *owners, when given, receives one line per method body: "method <name> owner=<cref> super=<superclass>" (--report-owners),
+// the owner the method is defined in and the superclass of that class ("-" when the method is not in a class, "?" when the
+// superclass is not a constant). Only the collection runs for it; the refusals are still computed.
 std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options = {},
-                                         std::size_t *functions = nullptr);
+                                         std::size_t *functions = nullptr, std::vector<std::string> *owners = nullptr);
 
 }  // namespace mrbbc
 

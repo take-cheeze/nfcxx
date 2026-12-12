@@ -350,6 +350,10 @@ struct Shared {
   // collect_define_methods when the program defines no method of the call's name and the constant names a program type
   std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, int, std::string, std::string>> eval_candidates;
   std::set<const mrb::Irep *> hash_subclass_bodies;  // the bodies of `class X < Hash` (core_class_scope)
+  // Owner facts recorded by collect, for report_refusals' owner lines (--report-owners): the class body whose TDEF gives each
+  // method body, and each class body's superclass ("" for none, "?" when it is not a constant or nil)
+  std::map<const mrb::Irep *, const mrb::Irep *> method_class;
+  std::map<const mrb::Irep *, std::string> class_super;
   std::set<std::string> type_names;  // the classes and modules the program makes (CLASS, MODULE, and constants of the above)
   // obj.singleton_class.alias_method(new, old) and singleton_class.alias_method(new, old) (singleton_alias_site): the
   // singleton_class calls, which leave obj in their register, and the alias_method calls, an alias among obj's singleton
@@ -3330,6 +3334,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     const std::string name = sym_at(irep, sym, pc);
     sh.defined.insert(name);
     sh.method_names[body] = name;
+    if (kind == Kind::Class) sh.method_class[body] = &irep;
     if (singleton || kind == Kind::Class || kind == Kind::Block) sh.in_class.insert(name);
     if (!singleton && kind == Kind::Main) {
       sh.top.insert(name);
@@ -3341,6 +3346,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   std::map<std::uint32_t, std::string> pending_cls;
   std::map<std::uint32_t, std::string> child_name;  // child index -> the class name its body runs under
   std::map<std::uint32_t, bool> pending_hash_sub;    // the register of a CLASS whose superclass is Hash
+  std::map<std::uint32_t, std::string> pending_super;  // the register of a CLASS -> its superclass (class_super)
   std::set<std::uint32_t> sclass_child;              // the children that are `class << self` bodies (sclass_self)
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
@@ -3360,6 +3366,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       const std::size_t sup = before(insns, i);
       pending_hash_sub[in.args[0]] = in.op == mrb::OP_CLASS && sup < insns.size() && insns[sup].op == mrb::OP_GETCONST &&
                                      insns[sup].args[0] == in.args[0] + 1 && sym_at(irep, insns[sup].args[1], insns[sup].pc) == "Hash";
+      if (in.op == mrb::OP_CLASS && sup < insns.size() && insns[sup].args[0] == in.args[0] + 1) {
+        pending_super[in.args[0]] = insns[sup].op == mrb::OP_GETCONST ? sym_at(irep, insns[sup].args[1], insns[sup].pc)
+                                    : insns[sup].op == mrb::OP_LOADNIL ? std::string()
+                                                                       : std::string("?");
+      }
       // `class A::B` (or `class A::B::C`) at the top level: the base R[a] is a constant chain (GETCONST A, GETMCNST B), after
       // which only the superclass R[a+1] is loaded. The body's cref is the one class A::B, not A then B: the scope is written
       // "A|B" (`|` joins the names of one cref; the runtime reads it as `::` and never walks out to A).
@@ -3575,6 +3586,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     } else if (in.op == mrb::OP_EXEC) {
       const mrb::Irep *body = &child_at(irep, in.args[1], in.pc);
       if (pending_cls.count(in.args[0]) != 0) child_name[in.args[1]] = pending_cls[in.args[0]];
+      if (pending_super.count(in.args[0]) != 0) sh.class_super[body] = pending_super[in.args[0]];
       if (pending_hash_sub.count(in.args[0]) != 0 && pending_hash_sub[in.args[0]])
         sh.hash_subclass_bodies.insert(&child_at(irep, in.args[1], in.pc));
       if (sh.class_ids.count(body) == 0) {
@@ -17702,7 +17714,8 @@ std::vector<std::string> unused_gems(const mrb::Module &module, const LowerOptio
   return out;
 }
 
-std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options, std::size_t *functions) {
+std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options, std::size_t *functions,
+                                         std::vector<std::string> *owners) {
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
   }
@@ -17734,6 +17747,22 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  if (owners != nullptr) {
+    // one line per method body: "method <name> owner=<cref or main> super=<superclass or - or ?>"; sorted, as the bodies are
+    // keyed by address
+    for (const auto &[body, name] : sh.method_names) {
+      std::string owner = "main", super = "-";
+      const auto cls = sh.method_class.find(body);
+      if (cls != sh.method_class.end()) {
+        const auto scope = sh.lexical.find(cls->second);
+        owner = scope == sh.lexical.end() || scope->second.empty() ? "(top)" : scope->second;
+        const auto sup = sh.class_super.find(cls->second);
+        if (sup != sh.class_super.end()) super = sup->second.empty() ? "(none)" : sup->second;
+      }
+      owners->push_back("method " + name + " owner=" + owner + " super=" + super);
+    }
+    std::sort(owners->begin(), owners->end());
+  }
   // a body whose scan stops (a malformed operand past a refused instruction) is reported and the next body goes on
   auto scan = [&](const mrb::Irep &irep, const std::string &fname, Kind kind) {
     try {
