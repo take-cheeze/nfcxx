@@ -354,6 +354,7 @@ struct Shared {
   // method body, and each class body's superclass ("" for none, "?" when it is not a constant or nil)
   std::map<const mrb::Irep *, const mrb::Irep *> method_class;
   std::map<const mrb::Irep *, std::string> class_super;
+  std::set<const mrb::Irep *> mixin_bodies;  // the class bodies that include, prepend or extend (owner_chain_clear)
   std::set<std::string> type_names;  // the classes and modules the program makes (CLASS, MODULE, and constants of the above)
   // obj.singleton_class.alias_method(new, old) and singleton_class.alias_method(new, old) (singleton_alias_site): the
   // singleton_class calls, which leave obj in their register, and the alias_method calls, an alias among obj's singleton
@@ -429,6 +430,7 @@ struct Shared {
   std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, std::string>> dm_candidates;
   std::vector<std::pair<std::string, std::string>> dm_name_candidates;  // (the method's name, define_method or the singleton one)
   bool dm_dynamic = false;
+  std::set<const mrb::Irep *> dm_dynamic_bodies;  // the bodies that make a define_method with a name the program does not know
   // a define_method or an alias_method of a name the lowering does not see: a send of a literal name the program does not
   // define looks it up at run time, as a name value (lower_send_family)
   bool dyn_names = false;
@@ -3393,6 +3395,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       }
     }
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) sh.const_names.insert(sym_at(irep, in.args[1], in.pc));
+    if (kind == Kind::Class && (in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SSENDB || in.op == mrb::OP_SENDB)) {
+      const std::string call = sym_at(irep, in.args[1], in.pc);
+      if (call == "include" || call == "prepend" || call == "extend") sh.mixin_bodies.insert(&irep);
+    }
     if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) sh.const_names.insert(sym_at(irep, in.args[1], in.pc));
     if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_SSEND) && sym_at(irep, in.args[1], in.pc) == "URI") sh.uses_uri = true;
     if (in.op == mrb::OP_ALIAS && (kind == Kind::Main || kind == Kind::Class)) {
@@ -3556,7 +3562,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         sh.dm_candidates.emplace_back(&irep, in.pc, body, call);
         std::string mname;
         if (literal_name(irep, insns, i, first, mname)) sh.dm_name_candidates.emplace_back(mname, call);
-        else sh.dm_dynamic = sh.dyn_names = true;
+        else {
+          sh.dm_dynamic = sh.dyn_names = true;
+          sh.dm_dynamic_bodies.insert(&irep);
+        }
       }
     }
     if (in.op == mrb::OP_TDEF) {
@@ -6060,6 +6069,114 @@ bool core_class_scope(const Shared &sh, const mrb::Irep &irep) {
     if (b != sh.lexical.end() && !b->second.empty() && b->second == it->second) return true;
   }
   return false;
+}
+
+// The last segment of a cref ("Outer::Inner", "A|B": "Inner", "B"): the name a superclass constant gives.
+std::string cref_last(const std::string &cref) {
+  const std::size_t at = cref.find_last_of(":|");
+  return at == std::string::npos ? cref : cref.substr(at + 1);
+}
+
+// The cref of a class body ("?" when the body has none): a class reopened has a body of its own for each opening, and is one
+// class by its cref.
+std::string body_cref(const Shared &sh, const mrb::Irep *body) {
+  const auto lx = sh.lexical.find(body);
+  return lx == sh.lexical.end() || lx->second.empty() ? std::string("?") : lx->second;
+}
+
+// class_chain: the classes a class's instances look methods up in, by cref, itself first, through the program's classes to
+// Object. False when a class on it is not known: a superclass that is no program class (or more than one, or an expression),
+// a class with no superclass recorded, a class that includes, prepends or extends a module, or the openings of one class that
+// give different superclasses.
+bool class_chain(const Shared &sh, const std::string &start, std::vector<std::string> &chain) {
+  std::string cref = start;
+  for (;;) {
+    if (cref == "?" || std::find(chain.begin(), chain.end(), cref) != chain.end()) return false;
+    chain.push_back(cref);
+    for (const mrb::Irep *body : sh.mixin_bodies) {
+      if (body_cref(sh, body) == cref) return false;
+    }
+    std::string super;
+    bool have_super = false;
+    for (const auto &entry : sh.class_super) {
+      if (body_cref(sh, entry.first) != cref) continue;
+      if (have_super && entry.second != super) return false;
+      super = entry.second;
+      have_super = true;
+    }
+    if (!have_super || super == "?") return false;
+    if (super.empty()) return true;  // no superclass: Object
+    std::set<std::string> matches;
+    for (const auto &entry : sh.class_super) {
+      const std::string c = body_cref(sh, entry.first);
+      if (c != "?" && cref_last(c) == super) matches.insert(c);
+    }
+    if (matches.size() != 1) return false;
+    cref = *matches.begin();
+  }
+}
+
+// may_inherit: whether a class could have the owner among its superclasses. A walk up the program's classes that ends at Object
+// or at a superclass no program class has (an external class: it cannot be a subclass of a program class's chain) does not
+// reach the owner. An expression superclass, an ambiguous name or an unknown body could be the owner, so it may.
+bool may_inherit(const Shared &sh, const std::string &start, const std::string &owner) {
+  std::string cref = start;
+  std::set<std::string> seen;
+  for (;;) {
+    if (cref == owner || cref == "?" || !seen.insert(cref).second) return true;
+    std::string super;
+    bool have_super = false;
+    for (const auto &entry : sh.class_super) {
+      if (body_cref(sh, entry.first) != cref) continue;
+      if (have_super && entry.second != super) return true;
+      super = entry.second;
+      have_super = true;
+    }
+    if (!have_super || super == "?") return true;
+    if (super.empty()) return false;  // no superclass: Object
+    std::set<std::string> matches;
+    for (const auto &entry : sh.class_super) {
+      const std::string c = body_cref(sh, entry.first);
+      if (c != "?" && cref_last(c) == super) matches.insert(c);
+    }
+    if (matches.empty()) return false;  // an external superclass
+    if (matches.size() != 1) return true;
+    cref = *matches.begin();
+  }
+}
+
+// owner_chain_clear: a self call of a name the program defines is still Object's method, as CRuby's lookup finds it, when the
+// class a method (or a block of one) is defined in has a known chain (class_chain) on which no class defines the name, and
+// no class defining it has that class on its own chain (a subclass's override would be self's method, which the call must
+// find). A name defined by a means other than a def (an alias, a dynamic definition) is not known, so it is not clear.
+bool owner_chain_clear(const Shared &sh, const mrb::Irep *method, const std::string &name) {
+  if (method == nullptr || sh.top.count(name) != 0) return false;
+  for (const auto &alias : sh.aliases) {
+    if (alias.first == name) return false;
+  }
+  const auto first = sh.method_class.find(method);
+  if (first == sh.method_class.end()) return false;
+  const std::string owner = body_cref(sh, first->second);
+  std::vector<std::string> chain;
+  if (!class_chain(sh, owner, chain)) return false;
+  // a dynamic define_method defines its name on the class its call runs in (and that class's subclasses): on the owner's chain
+  // it could be the name. A call at top level defines it on Object.
+  for (const mrb::Irep *body : sh.dm_dynamic_bodies) {
+    const std::string c = body_cref(sh, body);
+    if (c == "?" || c.empty() || std::find(chain.begin(), chain.end(), c) != chain.end()) return false;
+  }
+  std::set<std::string> defining;  // the classes that define the name
+  for (const auto &[body, cls] : sh.method_class) {
+    if (sh.method_names.at(body) == name) defining.insert(body_cref(sh, cls));
+  }
+  if (defining.empty() && sh.defined.count(name) != 0) return false;
+  for (const std::string &cref : chain) {
+    if (defining.count(cref) != 0) return false;
+  }
+  for (const std::string &cref : defining) {
+    if (may_inherit(sh, cref, owner)) return false;  // a class defining the name that may be a subclass of the owner
+  }
+  return true;
 }
 
 bool self_builtin(const std::string &name, unsigned n) {
@@ -15864,9 +15981,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(eval (call void &\"mrbbc_kernel_putc\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
           break;
         }
+        // new and hash of self, a name the program defines on some class that is not self's owner's chain (owner_chain_clear):
+        // the explicit call on self finds Object's method, as CRuby's lookup does
+        const mrb::Irep *home = kind == Kind::Method ? &irep
+                                : kind == Kind::Block && sh.block_method.count(&irep) != 0 ? sh.block_method.at(&irep)
+                                                                                           : nullptr;
+        const bool lift = (name == "new" || name == "hash") && owner_chain_clear(sh, home, name);
         // Kernel#hash of self, a name the program does not define: the explicit call's Object#hash (the hash Hash keys and
         // eql? use; a Struct's or a Data's of its members)
-        if (name == "hash" && sh.defined.count(name) == 0 && k == 0 && n == 0 && in.op != mrb::OP_SSENDB) {
+        if (name == "hash" && (sh.defined.count(name) == 0 || lift) && k == 0 && n == 0 && in.op != mrb::OP_SSENDB) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false);
           break;
@@ -15927,7 +16050,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // new(...) of self, a name the program does not define: Class#new of self (a class method's `new(list, repeat: true)`)
         // as an explicit call on self, keywords and a splat included. For a self that is not a class, mrbbc_alloc raises the
         // NoMethodError.
-        if (name == "new" && sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB) {
+        if (name == "new" && (sh.defined.count(name) == 0 || lift) && in.op != mrb::OP_SSENDB) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false);
           break;
