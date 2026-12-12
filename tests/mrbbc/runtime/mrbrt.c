@@ -50,6 +50,24 @@ static inline void rc_set_item(MV *slot, MV v) {
   rc_dec_value(*slot);
   *slot = v;
 }
+/* A closure's frame owner (a GC_VEC object of mrbbc_frame_alloc, or NULL): a counted holder like a value. A store counts the
+ * new owner; an overwritten owner keeps its count (high, never low), and a release drops the current owners. */
+static inline void rc_inc_ptr(const void *p) {
+  if (p != NULL) hdr_rc_inc(HDR((void *)p));
+}
+static inline void rc_dec_ptr(void *p) {
+  if (p != NULL) {
+    GCHdr *h = HDR(p);
+    hdr_rc_dec(h);
+#if RC_FREE_ON
+    if (hdr_rc(h) == 0) rc_zct_push(p);
+#endif
+  }
+}
+static inline void own_store(void **slot, void *o) {
+  rc_inc_ptr(o);
+  *slot = o;
+}
 /* A push: the slot past the last item holds no item (its bytes are unset), so only the new item counts. */
 static inline void rc_push_item(MV *slot, MV v) {
   rc_inc_value(v);
@@ -60,6 +78,9 @@ static inline void rc_push_item(MV *slot, MV v) {
 #define rc_dec_value(v) ((void)(v))
 #define rc_set_item(slot, v) (*(slot) = (v))
 #define rc_push_item(slot, v) (*(slot) = (v))
+#define rc_inc_ptr(p) ((void)(p))
+#define rc_dec_ptr(p) ((void)(p))
+#define own_store(slot, o) (*(slot) = (o))
 #endif
 
 const char *mrbbc_progname = "mrbbc";
@@ -4449,7 +4470,10 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
   c->home = home;
   c->stack = 1;
   /* the owner of the caller's heap frame, which a promotion's closure keeps (as mrbbc_clo_own_top sets it) */
-  if (gc_top != NULL && gc_top->own != NULL && frame == gc_top->base) c->frame_o = c->home_o = gc_top->own;
+  if (gc_top != NULL && gc_top->own != NULL && frame == gc_top->base) {
+    own_store(&c->frame_o, gc_top->own);
+    own_store(&c->home_o, gc_top->own);
+  }
   set_obj(dst, MRBBC_BLK, c);
 }
 
@@ -4459,9 +4483,13 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
 /* A closure struct copied into a new one: the copy holds the same values, so each counts once more (the value fields
  * are counted whether or not their flag says the collector marks them, so a stale field is never uncounted). */
 static void clo_rc_copy(Clo *c) {
+  long k;
   rc_inc_value(c->self);
   rc_inc_value(c->mproc);
   rc_inc_value(c->cdata);
+  rc_inc_ptr(c->frame_o);
+  rc_inc_ptr(c->home_o);
+  for (k = 0; k < MRBBC_MAX_DEPTH; k++) rc_inc_ptr(c->disp_o[k]);
 }
 
 void mrbbc_blk_promote(MV *blk) {
@@ -4505,9 +4533,9 @@ void mrbbc_clo_own(const MV *blk, void *frame_o, void *home_o, void *const *disp
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
   if (nd < 0 || nd > MRBBC_MAX_DEPTH) mrbbc_raise("ArgumentError", "a block's disp is out of range");
   c = clo_of(blk);
-  c->frame_o = frame_o;
-  c->home_o = home_o;
-  for (k = 0; k < nd; k++) c->disp_o[k] = disp_o[k];
+  own_store(&c->frame_o, frame_o);
+  own_store(&c->home_o, home_o);
+  for (k = 0; k < nd; k++) own_store(&c->disp_o[k], disp_o[k]);
 }
 
 /* A lambda: a closure that keeps no frame of its creator, so it may outlive the creator's frame, with the arity lambda checks
@@ -14180,9 +14208,12 @@ static void ri_fill(RImg *r, int kind, long k) {
       c->id = (long)ri_sv(r);
       rc_set_item(&c->self, ri_value(r));
       c->frame = ri_frame(r, &c->frame_o);
+      rc_inc_ptr(c->frame_o);
       c->home = ri_frame(r, &c->home_o);
+      rc_inc_ptr(c->home_o);
       for (i = 0; i < MRBBC_MAX_DEPTH; i++) {
         c->disp[i] = ri_frame(r, &c->disp_o[i]);
+        rc_inc_ptr(c->disp_o[i]);
       }
       c->lambda = (long)ri_sv(r);
       c->lam_min = (long)ri_sv(r);
@@ -22427,8 +22458,8 @@ void mrbbc_clo_own_top(const MV *blk) {
   if (gc_top == NULL || gc_top->own == NULL) return;
   c = clo_of(blk);
   if (c->frame != gc_top->base) return;
-  c->frame_o = gc_top->own;
-  c->home_o = gc_top->own;
+  own_store(&c->frame_o, gc_top->own);
+  own_store(&c->home_o, gc_top->own);
 }
 
 void mrbbc_blk_enter(const MV *blk) {
@@ -22453,10 +22484,10 @@ void mrbbc_clo_own_nested(const MV *blk, long nd) {
   c = clo_of(blk);
   if (c->frame != f->base) return;
   run = (Clo *)f->clo;
-  c->frame_o = f->own;
-  c->home_o = run->home_o;
-  c->disp_o[0] = run->frame_o;
-  for (k = 0; k < nd; k++) c->disp_o[k + 1] = run->disp_o[k];
+  own_store(&c->frame_o, f->own);
+  own_store(&c->home_o, run->home_o);
+  own_store(&c->disp_o[0], run->frame_o);
+  for (k = 0; k < nd; k++) own_store(&c->disp_o[k + 1], run->disp_o[k]);
 }
 
 void mrbbc_gc_leave(MrbbcGCFrame *f) { gc_top = f->prev; }
@@ -22513,16 +22544,16 @@ static void frame_close(MrbbcGCFrame *f) {
     Clo *c = clo_of(&ary_of(&list)->items[i]);
     if (c->frame == base) {
       c->frame = heap;
-      c->frame_o = heap;
+      own_store(&c->frame_o, heap);
     }
     if (c->home == base) {
       c->home = heap;
-      c->home_o = heap;
+      own_store(&c->home_o, heap);
     }
     for (k = 0; k < MRBBC_MAX_DEPTH; k++) {
       if (c->disp[k] == base) {
         c->disp[k] = heap;
-        c->disp_o[k] = heap;
+        own_store(&c->disp_o[k], heap);
       }
     }
   }
@@ -22958,9 +22989,13 @@ static void rc_release_children(GCHdr *h, void *p) {
       break;
     case GC_CLO: {
       Clo *c = p;
+      long k;
       rc_dec_value(c->self);
       rc_dec_value(c->mproc);
       rc_dec_value(c->cdata);
+      rc_dec_ptr(c->frame_o);
+      rc_dec_ptr(c->home_o);
+      for (k = 0; k < MRBBC_MAX_DEPTH; k++) rc_dec_ptr(c->disp_o[k]);
       break;
     }
     default: break;
@@ -23147,9 +23182,15 @@ static void traverse(const void *p) {
 #if RC_VERIFY_ON
       rc_scope_obj = 0;
 #endif
+#if RC_VERIFY_ON
+      rc_scope_obj = 1;  /* the frame owners are counted (own_store); the class and alias pointers below are not */
+#endif
       mark_obj(c->frame_o);
       mark_obj(c->home_o);
       for (k = 0; k < MRBBC_MAX_DEPTH; k++) mark_obj(c->disp_o[k]);
+#if RC_VERIFY_ON
+      rc_scope_obj = 0;
+#endif
       mark_obj(c->malias);
       mark_obj(c->mowner);
       mark_obj(c->mdm_owner);
@@ -24347,11 +24388,11 @@ void mrbbc_clo_open_nested(const MV *blk, const MV *recv, long nd) {
   if (tag_of(blk) != MRBBC_BLK || clo_open_safe(recv)) return;
   if (nd < 0 || nd > MRBBC_MAX_DEPTH) mrbbc_raise("ArgumentError", "a block's disp is out of range");
   c = clo_of(blk);
-  if ((o = clo_open_frame(blk, c->frame)) != NULL) c->frame_o = o;
-  if (c->home != c->frame && (o = clo_open_frame(blk, c->home)) != NULL) c->home_o = o;
-  if (c->home == c->frame) c->home_o = c->frame_o;
+  if ((o = clo_open_frame(blk, c->frame)) != NULL) own_store(&c->frame_o, o);
+  if (c->home != c->frame && (o = clo_open_frame(blk, c->home)) != NULL) own_store(&c->home_o, o);
+  if (c->home == c->frame) own_store(&c->home_o, c->frame_o);
   for (k = 0; k < nd; k++) {
-    if ((o = clo_open_frame(blk, c->disp[k])) != NULL) c->disp_o[k] = o;
+    if ((o = clo_open_frame(blk, c->disp[k])) != NULL) own_store(&c->disp_o[k], o);
   }
 }
 static ExecCtx *switch_from; /* the context the last switch left (ASan's fiber annotations) */

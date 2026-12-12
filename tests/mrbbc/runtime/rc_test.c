@@ -149,6 +149,37 @@ static void dm_part(MV *fr) {
 #undef out
 }
 
+/* closures owning heap frames (mrbbc_frame_alloc, kept by mrbbc_clo_own): each round's frames are reachable only through
+ * the closures that own them, so a frame whose owner count is short is freed while a closure still refers to it */
+static void frame_part(MV *fr) {
+#define ary fr[0]
+#define data fr[1]
+#define blk fr[2]
+#define t fr[3]
+  long i, round;
+  void *frame, *disp[1];
+  mrbbc_ary_new(&ary, 0);
+  for (round = 0; round < 4; round++) {
+    mrbbc_ary_new(&ary, 0);
+    for (i = 0; i < 100; i++) {
+      item_str(&data, i + round, "frame");
+      mrbbc_cblock(&blk, noop_block, &data, 0);
+      frame = mrbbc_frame_alloc(3);
+      disp[0] = frame;
+      mrbbc_clo_own(&blk, frame, frame, disp, 1);
+      mrbbc_ary_push(&ary, &blk);
+      item_str(&t, i, "junk");
+    }
+    mrbbc_gc_set_threshold(1);
+    mrbbc_gc_collect();
+    mrbbc_gc_set_threshold(0);
+  }
+#undef ary
+#undef data
+#undef blk
+#undef t
+}
+
 static void body(MV *ret) {
   MV fr[5];
   MrbbcGCFrame f;
@@ -159,6 +190,7 @@ static void body(MV *ret) {
   clo_part(fr);
   const_part(fr);
   dm_part(fr);
+  frame_part(fr);
   mrbbc_gc_collect();
   mrbbc_gc_leave(&f);
 }
