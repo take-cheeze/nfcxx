@@ -3,7 +3,7 @@ class DirectSelfDefinition
     value + 2
   end
 
-  $direct_self_before = calculate(40)
+  $direct_self_before = self.calculate(40)
 
   def self.replace
     def self.calculate(value)
