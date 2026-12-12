@@ -437,6 +437,7 @@ struct Shared {
   mutable bool find_and_call = false;
   mutable bool find_and_call_nb = false;
   mutable bool find_and_call_blk = false;
+  bool shared_init = false;
   // a Proc#arity, parameters or lambda? (or Method#arity, parameters) call: the parameter lists of the blocks and the methods
   // are data items (mrbbc_blk_shapes, mrbbc_meth_shapes; param_shapes_data)
   bool param_shapes = false;
@@ -4106,6 +4107,24 @@ void emit_new(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std:
 }
 
 void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, const std::string &tag, const std::string &blk) {
+  const auto initializers = sh.methods_named.find("initialize");
+  const bool share = g_shared_dispatch && blk.empty() && initializers != sh.methods_named.end() &&
+                     initializers->second.size() > 1;
+  auto call_init = [&](const std::string &argv, const std::string &argc, const std::string &kw) {
+    if (share) {
+      sh.shared_init = true;
+      sh.user_call_kw = true;
+      c.line("(eval (call void &\"mrbbc_shared_init\" " + c.reg(a) + " " + argv + " " + argc + " " + kw + "))");
+    } else {
+      const std::string id = c.fresh();
+      c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + argv + " " + argc + " " + kw + "))");
+      const std::string block = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
+      const bool shared = emit_method_branches(c, sh, "initialize", id, c.reg(a), argv, block, argc, kw);
+      if (sh.native_names.count("initialize") != 0 && !shared)
+        emit_native_call(c, id, c.reg(a), argv, block, argc, kw, k);
+    }
+    emit_unwind_check(c);
+  };
   if (!blk.empty()) c.line("(eval (call void &\"mrbbc_new_blk_check\" " + c.reg(a) + "))");
   if (n == 15) {
     // new with a splat (`Klass.new(x, *args)`: the arguments are the Array in R[a+1]): the instance is in a slot of its own,
@@ -4115,13 +4134,7 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
     c.add_slot(obj, kV());
     c.line("(eval (call void &\"mrbbc_alloc_splat\" $\"" + obj + "\" " + c.reg(a) + "))");
     const CallArgs ca = emit_call_args(c, "newargv" + tag, "$\"" + obj + "\"", a, n, k);
-    const std::string id = c.fresh();
-    c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + ca.argv + " " + ca.argc + " " + ca.kw + "))");
-    const std::string nb = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
-    const bool shared = emit_method_branches(c, sh, "initialize", id, c.reg(a), ca.argv, nb, ca.argc, ca.kw);
-    if (sh.native_names.count("initialize") != 0 && !shared)
-      emit_native_call(c, id, c.reg(a), ca.argv, nb, ca.argc, ca.kw, k);
-    emit_unwind_check(c);
+    call_init(ca.argv, ca.argc, ca.kw);
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + obj + "\")");
     return;
   }
@@ -4155,14 +4168,7 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
     c.line("(eval (call void &\"mrbbc_alloc\" $\"" + argv + "\" " + c.reg(a) + "))");
     emit_args(c, argv, a, n);
     const std::string kw0 = kw_flag(c, k, a + n + 1);
-    std::string id0 = c.fresh();
-    c.line("(let " + id0 + " int (call int &\"mrbbc_find_init\" $\"" + argv + "\" (const long " + num(n) + ") " + kw0 + "))");
-    const std::string nb0 = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
-    const bool shared0 =
-        emit_method_branches(c, sh, "initialize", id0, c.reg(a), "$\"" + argv + "\"", nb0, "(const long " + num(n) + ")", kw0);
-    if (sh.native_names.count("initialize") != 0 && !shared0)
-      emit_native_call(c, id0, c.reg(a), "$\"" + argv + "\"", nb0, "(const long " + num(n) + ")", kw0, 0);
-    emit_unwind_check(c);
+    call_init("$\"" + argv + "\"", "(const long " + num(n) + ")", kw0);
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
     if (n == 1) c.line("))");
     c.line("))");
@@ -4173,16 +4179,7 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
   emit_args(c, argv, a, n);
   if (k != 0) emit_kwargs(c, argv, n, a + n + 1, k);
   const std::string kw = kw_flag(c, k, a + n + 1);
-  std::string id = c.fresh();
-  c.line("(let " + id + " int (call int &\"mrbbc_find_init\" $\"" + argv + "\" (const long " + num(n) + ") " + kw + "))");
-  const std::string nb = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
-  const bool shared =
-      emit_method_branches(c, sh, "initialize", id, c.reg(a), "$\"" + argv + "\"", nb, "(const long " + num(n) + ")", kw);
-  // a native initialize is not a program method: the hook runs it (the program's branches ignore its id), the keywords as
-  // its last argument (emit_native_call), unless the shared dispatcher ran it
-  if (sh.native_names.count("initialize") != 0 && !shared)
-    emit_native_call(c, id, c.reg(a), "$\"" + argv + "\"", nb, "(const long " + num(n) + ")", kw, k);
-  emit_unwind_check(c);
+  call_init("$\"" + argv + "\"", "(const long " + num(n) + ")", kw);
   c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
 }
 
@@ -13211,6 +13208,22 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
     return -1;
   };
+  auto emit_direct_self_def = [&](std::size_t idx, const std::string &name, unsigned reg, unsigned n) {
+    if (!c.spec_fargs.empty()) return false;
+    const int id = direct_self_def(idx, name, n);
+    if (id >= 0) {
+      const auto ca = emit_call_args(c, "argv" + std::to_string(insns[idx].pc), c.reg(0), reg, n, 0);
+      const auto blk = nil_block(c, "nil" + std::to_string(insns[idx].pc));
+      c.line("(store long @\"mrbbc_rt_alias_owner\" (const long 0))");
+      const std::string target = "(const int " + num(id) + ")";
+      esc_send_hook(c, target, name, reg, n);
+      stk_send_hook(c, target, name, reg, n, ca.argv);
+      c.line(method_call(sh, id, ca.argv, c.reg(reg) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+      emit_unwind_check(c);
+      return true;
+    }
+    return false;
+  };
   auto def_run = [&](std::size_t idx, std::vector<DefRow> &rows) {
     if (!def_row_fits(rows[0])) return idx + 1;
     make_run_stops();
@@ -15231,18 +15244,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         emit_gem_guard(c, c.reg(0), name);
         if (!g_module_mode && k == 0 && n != 15 && in.op != mrb::OP_SSENDB &&
             (kind == Kind::Main || kind == Kind::Class) && vsites.calls.count(idx) == 0) {
-          const int id = direct_self_def(idx, name, n);
-          if (id >= 0) {
-            const auto ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
-            const auto blk = nil_block(c, "nil" + std::to_string(in.pc));
-            c.line("(store long @\"mrbbc_rt_alias_owner\" (const long 0))");
-            const std::string target = "(const int " + num(id) + ")";
-            esc_send_hook(c, target, name, x[0], n);
-            stk_send_hook(c, target, name, x[0], n, ca.argv);
-            c.line(method_call(sh, id, ca.argv, c.reg(x[0]) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
-            emit_unwind_check(c);
-            break;
-          }
+          if (emit_direct_self_def(idx, name, x[0], n)) break;
         }
 
         // a self call of a name the program does not define is lowered without a lookup of the program's methods (a
@@ -16065,6 +16067,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const unsigned k = has_c ? (x[2] >> 4) : 0;
         const std::string name = method_name(x[1]);
         emit_gem_guard(c, c.reg(x[0]), name);
+        if (!g_module_mode && (kind == Kind::Main || kind == Kind::Class) && k == 0 && n != 15 &&
+            in.op != mrb::OP_SENDB && vsites.calls.count(idx) == 0 && self_receiver(insns, idx, x[0]) &&
+            emit_direct_self_def(idx, name, x[0], n)) break;
+
         // to_enum(:m, args).each { ... } (Shared::enum_each): m of the to_enum's receiver with the block (mrbbc_enum_each)
         {
           auto ee = sh.enum_each.find({&irep, in.pc});
@@ -18143,6 +18149,20 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     uc << "  (eval (call void &\"mrbbc_native_user_call_kw\" %0 %1 %2 %3 %4 %5))\n";
     uc << "  (return))\n";
     sh.functions += uc.str();
+  }
+  if (sh.shared_init) {
+    std::ostringstream out;
+    out << "(function \"mrbbc_shared_init\" (ret void)"
+        << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
+        << " (param %2 \"argc\" long) (param %3 \"kw\" long))\n"
+        << "  (slot \"nil\" (struct \"MV\") " << kV() << " " << kAlign() << ")\n"
+        << (word_layout() ? "  (store " + wty() + " $\"nil\" " + wconst(word_of_tag(kTagNil)) + ")\n"
+                          : "  (store unsigned_char $\"nil\" (const unsigned_char " + num(kTagNil) + "))\n")
+        << "  (let %4 int (call int &\"mrbbc_find_init\" %1 %2 %3))\n"
+        << "  (let %5 bool (lt.s int (const int -1) %4))\n"
+        << "  (if %5 (then (eval (call void &\"mrbbc_user_call_kw\" %4 %0 %1 $\"nil\" %2 %3))))\n"
+        << "  (return))\n";
+    sh.functions += out.str();
   }
   if (sh.find_and_call) {
     std::ostringstream fc;
