@@ -20,6 +20,9 @@ struct Refused : std::runtime_error {
 // byte and an int64). The runtime must be built with the same MRBBC_VALUE (tests/mrbbc/runtime/mrbrt.h).
 struct LowerOptions {
   int value_bytes = 8;
+  // Count the heap values a register copy stores (the runtime built with MRBBC_RC_VERIFY, the walking pool, value size 8):
+  // each copy calls mrbbc_rc_inc_word on the word it stores, so the reference counts of the frame's values are kept.
+  bool rc_counts = false;
   // The data model of the target: 8 for LP64 (long and pointers 8 bytes, the default; the QBE route), 4 for ILP32 (long and
   // pointers 4 bytes: 32-bit Arm through scripts/pathb-c-emit.rb). The IR's (layout ...) header says which. A
   // value word of the 8-byte layout and the int64 of the 16-byte one are then long_long, and long keeps the C long of the

@@ -155,6 +155,8 @@ int main(int argc, char **argv) {
       options.pointer_bytes = std::stoi(arg.substr(10));
     } else if (arg == "--no-ic") {
       options.no_ic = true;
+    } else if (arg == "--rc-counts") {
+      options.rc_counts = true;
     } else if (arg == "--no-live-roots") {
       options.live_roots = false;
     } else if (arg == "--no-ver-loops") {

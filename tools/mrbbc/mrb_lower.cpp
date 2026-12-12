@@ -661,6 +661,7 @@ int g_value_bytes = 8;
 // C long that the runtime's prototypes take (counts, statuses, the argc of a method).
 int g_pointer_bytes = 8;
 bool g_no_ic = false;
+bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = false;  // --direct-static-sends (direct_static_target)
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
@@ -689,6 +690,11 @@ std::size_t kV() { return static_cast<std::size_t>(g_value_bytes); }
 std::string vsize() { return std::to_string(g_value_bytes); }
 int kAlign() { return g_value_bytes == 4 ? 4 : 8; }
 bool word_layout() { return g_value_bytes != 16; }
+// The count of a value word that a register or a frame slot gets (LowerOptions::rc_counts): a call on the word, to put before
+// its store; empty when the lowering does not count.
+std::string rc_count(const std::string &v) {
+  return g_rc_counts && g_value_bytes == 8 ? "(eval (call void &\"mrbbc_rc_inc_word\" " + v + ")) " : std::string();
+}
 // The IR type of a word, and the small integers' range (the runtime's SMALL_MIN and SMALL_MAX).
 std::string i64ty() { return g_pointer_bytes == 8 ? "long" : "long_long"; }
 std::string wty() { return g_value_bytes == 4 ? "int" : i64ty(); }
@@ -2063,7 +2069,7 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
     c.line("      (if " + isf + " (then) (else");
   }
   c.line("      (let " + dp + " (ptr " + w + ") (offset " + dst + " 0))");
-  c.line("      (store " + w + " " + dp + " " + v + ")");
+  c.line("      " + rc_count(v) + "(store " + w + " " + dp + " " + v + ")");
   c.line("      (goto " + done + ")" + std::string(flt_inline() ? "))" : "") + ")))" + (g_rt_direct ? "" : "))") + ")");
   c.line(call);
   c.line("(label " + done + ")");
@@ -2098,7 +2104,7 @@ void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const st
   c.line("      (let " + np + " (ptr (ptr unsigned_char)) (offset " + ic + " " + std::to_string(node_off) + "))");
   c.line("      (let " + node + " (ptr unsigned_char) (load (ptr unsigned_char) " + np + "))");
   c.line("      (let " + vp + " (ptr " + w + ") (offset " + node + " " + std::to_string(val_off) + "))");
-  c.line("      (store " + w + " " + vp + " " + vw + ")");
+  c.line("      " + rc_count(vw) + "(store " + w + " " + vp + " " + vw + ")");
   c.line("      (goto " + done + ")))" + (g_rt_direct ? "" : "))") + "))");
   c.line(call);
   c.line("(label " + done + ")");
@@ -6237,6 +6243,7 @@ std::string expand_copies(Ctx &c, const std::string &body) {
     }
     for (int k = 0; k < words; ++k) {
       std::string p = c.fresh();
+      if (g_rc_counts && g_value_bytes == 8) out << "  (eval (call void &\"mrbbc_rc_inc_word\" " << vals[static_cast<std::size_t>(k)] << "))\n";
       out << "  (let " << p << " (ptr " << ty << ") (offset " << dst << " " << 8 * k << "))\n";
       out << "  (store " << ty << " " << p << " " << vals[static_cast<std::size_t>(k)] << ")\n";
     }
@@ -6363,6 +6370,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
           const std::string sp = c.fresh(), v = c.fresh();
           out << "    (let " << sp << " (ptr " << w << ") (offset %1 " << i * g_value_bytes << "))\n";
           out << "    (let " << v << " " << w << " (load " << w << " " << sp << "))\n";
+          if (g_rc_counts && g_value_bytes == 8) out << "    (eval (call void &\"mrbbc_rc_inc_word\" " << v << "))\n";
           out << "    (store " << w << " " << dp << " " << v << ")\n";
         } else {
           out << "    (store " << w << " " << dp << " " << wconst(word_of_tag(kTagNil)) << ")\n";
@@ -7005,7 +7013,7 @@ const std::map<const mrb::Irep *, std::set<std::uint32_t>> &pvf_all(Shared &sh) 
 std::string pvf_word_copy(Ctx &c, const std::string &dst, const std::string &src) {
   const std::string wt = wty(), sp = c.fresh(), w = c.fresh(), dp = c.fresh();
   return "(let " + sp + " (ptr " + wt + ") (offset " + src + " 0)) (let " + w + " " + wt + " (load " + wt + " " + sp + ")) (let " +
-         dp + " (ptr " + wt + ") (offset " + dst + " 0)) (store " + wt + " " + dp + " " + w + ")";
+         dp + " (ptr " + wt + ") (offset " + dst + " 0)) " + rc_count(w) + "(store " + wt + " " + dp + " " + w + ")";
 }
 
 // *p = the double d for a pvf local (SETUPVAR of an operator's unboxed result): in place when the slot holds a private box
@@ -12148,7 +12156,7 @@ bool spec_farg_site(Ctx &c, const mrb::Insn &in, const std::map<std::uint32_t, i
 std::string spec_word_copy(Ctx &c, const std::string &dst, const std::string &src) {
   const std::string w = wty(), p = c.fresh(), v = c.fresh(), q = c.fresh();
   return "(let " + p + " (ptr " + w + ") (offset " + src + " 0)) (let " + v + " " + w + " (load " + w + " " + p + ")) (let " +
-         q + " (ptr " + w + ") (offset " + dst + " 0)) (store " + w + " " + q + " " + v + ")";
+         q + " (ptr " + w + ") (offset " + dst + " 0)) " + rc_count(v) + "(store " + w + " " + q + " " + v + ")";
 }
 
 // The double of f boxed into its register (a frame slot, a root); the local it came from, when it still holds the same bits
@@ -12228,7 +12236,7 @@ std::string spec_farg_call(Ctx &c, int m, int k, const std::string &args, std::s
             bp2 + ")) (let " + bdp2 + " (ptr double) (offset " + b2 + " 0)) (let " + d2 + " double (load double " + bdp2 +
             ")) (let " + same + " long (call long &\"mrbbc_flt_same\" " + d2 + " " + f->src_d + ")) (let " + yes +
             " bool (ne long " + same + " (const long 0))) (if " + yes + " (then (let " + q + " (ptr " + wty() + ") (offset " +
-            c.reg(static_cast<unsigned>(f->src)) + " 0)) (store " + wty() + " " + q + " " + w + ") (set " + f->src_flag +
+            c.reg(static_cast<unsigned>(f->src)) + " 0)) " + rc_count(w) + "(store " + wty() + " " + q + " " + w + ") (set " + f->src_flag +
             " (const bool 0))))))))";
   }
   if (pre.empty()) return call;
@@ -12352,7 +12360,7 @@ void flt_local_share(Ctx &c, std::uint32_t L, const std::string &d,
     c.line("(if " + u.flag + " (then (let " + same + " long (call long &\"mrbbc_flt_same\" " + d + " " + u.d + "))");
     c.line("(let " + yes + " bool (ne long " + same + " (const long 0)))");
     c.line("(if " + yes + " (then (let " + wp + " (ptr " + wty() + ") (offset " + c.reg(L) + " 0)) (let " + w + " " + wty() +
-           " (load " + wty() + " " + wp + ")) (let " + dp + " (ptr " + wty() + ") (offset " + c.reg(P) + " 0)) (store " + wty() +
+           " (load " + wty() + " " + wp + ")) (let " + dp + " (ptr " + wty() + ") (offset " + c.reg(P) + " 0)) " + rc_count(w) + "(store " + wty() +
            " " + dp + " " + w + ") (set " + u.flag + " (const bool 0))))))");
   }
 }
@@ -14600,7 +14608,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           c.line("(let " + cp + " (ptr " + w + ") (offset @\"" + cell + "\" 0))");
           c.line("(let " + cv + " " + w + " (load " + w + " " + cp + "))");
           c.line("(let " + nz + " bool (ne " + w + " " + cv + " " + wconst(0) + "))");
-          c.line("(if " + nz + " (then (let " + rp + " (ptr " + w + ") (offset " + c.reg(x[0]) + " 0)) (store " + w + " " + rp +
+          c.line("(if " + nz + " (then (let " + rp + " (ptr " + w + ") (offset " + c.reg(x[0]) + " 0)) " + rc_count(cv) + "(store " + w + " " + rp +
                  " " + cv + ")) (else (eval (call void &\"mrbbc_str_new_frozen_ic\" " + c.reg(x[0]) + " @\"" + item +
                  "\" (const long " + num(static_cast<long long>(k.s.size())) + ") @\"" + cell + "\"))))");
           break;
@@ -14719,7 +14727,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
             c.line("(let " + have + " bool (ne " + w + " " + v + " " + wconst(0) + "))");
             c.line("(if " + have + " (then");
             c.line("(let " + d + " (ptr " + w + ") (offset " + c.reg(x[0]) + " 0))");
-            c.line("(store " + w + " " + d + " " + v + ")");
+            c.line(rc_count(v) + "(store " + w + " " + d + " " + v + ")");
             c.line(") (else (eval (call void &\"mrbbc_flt_lit\" " + c.reg(x[0]) + " " + cell + " (const long_long " +
                    num(bits) + ")))))");
           } else {
@@ -17945,6 +17953,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
+  g_rc_counts = options.rc_counts;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
@@ -18127,6 +18136,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
+  g_rc_counts = options.rc_counts;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
