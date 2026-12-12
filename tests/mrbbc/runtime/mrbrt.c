@@ -785,9 +785,14 @@ static void sym_rehash(void) {
  * name, a method name). An entry is filled only for the very pointer sym_names keeps for the symbol, which stays valid and
  * unchanged for good, so a hit is right whatever the bytes at another address are (a buffer reused for other names never
  * matches, since its address is not one sym_names keeps). */
+#ifndef MRBBC_NO_SYM_CACHE
 typedef struct SymCache { const char *name; long sym; } SymCache;
 static SymCache sym_cache[256];
 static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & 255]; }
+#define SYM_CACHE_FILL(nm, id) do { SymCache *e_ = sym_cache_slot(nm); e_->name = (nm); e_->sym = (id); } while (0)
+#else
+#define SYM_CACHE_FILL(nm, id) ((void)0)
+#endif
 
 static int name_ascii_only(const char *s) {
   for (; *s; s++) if ((unsigned char)*s >= 0x80) return 0;
@@ -798,8 +803,10 @@ static int name_ascii_only(const char *s) {
  * what every interning of a program name asks for. */
 static long intern_enc(const char *name, int binary) {
   unsigned long i;
+#ifndef MRBBC_NO_SYM_CACHE
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
+#endif
   if (SYM_TABLE_FULL(sym_count + 1)) sym_rehash();
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
@@ -807,10 +814,7 @@ static long intern_enc(const char *name, int binary) {
     const char *n = sym_names[k];
     if ((sym_encs[k] == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
-      if (!binary) {
-        e->name = name;
-        e->sym = k;
-      }
+      if (!binary) SYM_CACHE_FILL(name, k);
       return k;
     }
     if (strcmp(n, name) == 0) return k;
@@ -832,10 +836,7 @@ static long intern_enc(const char *name, int binary) {
   sym_names[sym_count] = name;
   sym_encs[sym_count] = binary ? MRBBC_ENC_BINARY : name_ascii_only(name) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8;
   sym_table[i] = (SymSlot)(sym_count + 1);
-  if (!binary) {
-    e->name = name;
-    e->sym = sym_count;
-  }
+  if (!binary) SYM_CACHE_FILL(name, sym_count);
   return sym_count++;
 }
 
@@ -843,8 +844,10 @@ static long intern(const char *name) { return intern_enc(name, 0); }
 
 static long intern_lookup_enc(const char *name, int binary) {
   unsigned long i;
+#ifndef MRBBC_NO_SYM_CACHE
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
+#endif
   if (sym_table_cap == 0) return -1;
   i = name_hash(name) & (unsigned long)(sym_table_cap - 1);
   for (; sym_table[i]; i = (i + 1) & (unsigned long)(sym_table_cap - 1)) {
@@ -852,10 +855,7 @@ static long intern_lookup_enc(const char *name, int binary) {
     const char *n = sym_names[k];
     if ((sym_encs[k] == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
-      if (!binary) {
-        e->name = name;
-        e->sym = k;
-      }
+      if (!binary) SYM_CACHE_FILL(name, k);
       return k;
     }
     if (strcmp(n, name) == 0) return k;
@@ -886,21 +886,35 @@ static int str_ascii_only(const MStr *s) {
   return 1;
 }
 
+static MStr *new_str_storage_big(long n) __attribute__((noinline));
 static MStr *new_str_storage(long n) {
   MStr *s;
-  if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
+  /* a String that fits the inline buffer here, in a frame small enough for a leaf; the others in new_str_storage_big */
+  size_t cap;
+  if ((unsigned long)n >= MRBBC_STR_INLINE) return new_str_storage_big(n);
+  /* the inline buffer: the bytes and the NUL, rounded up to fill the allocator's 16-byte block (a one-byte String of
+   * s[i] takes a 64-byte block, not the 96 a fixed 32-byte buffer took) */
+  cap = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)n + 1 + 15) & ~(size_t)15) - sizeof(GCHdr) - sizeof(MStr);
   /* every field is set here (the inline buffer's bytes past n are never read) */
+  s = gc_alloc_dirty(GC_STR, sizeof(MStr) + cap);
+  s->enc = MRBBC_ENC_UTF8;
+  s->ascii_len = 0;
+  s->cap = cap;
+  s->p = s->inline_buf;
+  s->len = n;
+  s->p[n] = '\0';
+  return s;
+}
+
+static MStr *new_str_storage_big(long n) {
+  MStr *s;
+  if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
   s = gc_alloc_dirty(GC_STR, sizeof(MStr));
   s->enc = MRBBC_ENC_UTF8;
   s->ascii_len = 0;
-  if ((size_t)n < MRBBC_STR_INLINE) {
-    s->cap = MRBBC_STR_INLINE;
-    s->p = s->inline_buf;
-  } else {
-    s->cap = (size_t)n + 1;
-    s->p = alloc(s->cap);
-    gc_grow(s, s->cap);
-  }
+  s->cap = (size_t)n + 1;
+  s->p = alloc(s->cap);
+  gc_grow(s, s->cap);
   s->len = n;
   s->p[n] = '\0';
   return s;
@@ -1207,10 +1221,26 @@ static void frozen_lit_add(MV *dst, const char *p, long n) {
   *dst = v;
 }
 
+/* A frozen literal of the lowered code (the word layouts): cell is the site's zeroed static word, which gets the literal's
+ * String (kept by the collector, mrbbc_gc_register) for the lowered code to copy from at the site's later runs. */
+void mrbbc_fstr_lit(MV *dst, MV *cell, const char *p, long n) {
+  mrbbc_str_new_frozen(dst, p, n);
+  *cell = *dst;
+}
+
 /* The lowering passes a literal that is the right operand of an == or != (`c == "("`) here, the register dying at the
  * operator. String#== and #!= of a String compare the bytes and keep neither operand, so the literal's frozen String (one
  * per literal, mrbbc_str_new_frozen) stands for the new String nothing could tell from it; any other left operand gets a
  * new String, as its == may keep or change it. */
+/* the left operand of mrbbc_eq_strlit and mrbbc_eq_fstrlit that is not a String: its == of the literal's String, made here
+ * (new, or the frozen literal's), out of line so that the comparison of two Strings needs no frame */
+static void eq_lit_other(MV *a, MV *rhs, const char *p, long n, int frozen) __attribute__((noinline));
+static void eq_lit_other(MV *a, MV *rhs, const char *p, long n, int frozen) {
+  if (frozen) mrbbc_str_new_frozen(rhs, p, n);
+  else mrbbc_str_new(rhs, p, n);
+  mrbbc_binop(MRBBC_OP_EQ, a, a, rhs);
+}
+
 void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n) {
   if (is_str(a)) {
     /* String#== (mrbbc_binop's): the same bytes; the encoding tags do not enter, as there */
@@ -1218,8 +1248,18 @@ void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n) {
     *a = bool_value(s->len == n && (n == 0 || (s->p[0] == p[0] && (n == 1 || memcmp(s->p, p, (size_t)n) == 0))));
     return;
   }
-  mrbbc_str_new(rhs, p, n);
-  mrbbc_binop(MRBBC_OP_EQ, a, a, rhs);
+  eq_lit_other(a, rhs, p, n, 0);
+}
+
+/* mrbbc_eq_strlit of a frozen literal (FSTRING, `# frozen_string_literal: true`): another left operand gets the literal's
+ * frozen String (mrbbc_str_new_frozen), as the unfused FSTRING would have given it */
+void mrbbc_eq_fstrlit(MV *a, MV *rhs, const char *p, long n) {
+  if (is_str(a)) {
+    const MStr *s = str_of(a);
+    *a = bool_value(s->len == n && (n == 0 || (s->p[0] == p[0] && (n == 1 || memcmp(s->p, p, (size_t)n) == 0))));
+    return;
+  }
+  eq_lit_other(a, rhs, p, n, 1);
 }
 
 void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
@@ -1291,7 +1331,9 @@ typedef struct MethCache { const void *cls; const char *name; MHit hit; struct M
 #define IVAR_CACHE_SIZE 64
 #define METH_CACHE_SIZE 64
 #endif
+#ifndef MRBBC_NO_IVAR_CACHE
 static IvarCache ivar_cache[IVAR_CACHE_SIZE];
+#endif
 static MethCache meth_cache[METH_CACHE_SIZE];
 static size_t lookup_slot(const void *a, const char *b, size_t size) {
   uint64_t h = (uint64_t)(uintptr_t)a * UINT64_C(0x9E3779B97F4A7C15) ^ (uint64_t)(uintptr_t)b * UINT64_C(0xC2B2AE3D27D4EB4F);
@@ -3902,17 +3944,21 @@ typedef char ivar_d_layout[sizeof(MV) != sizeof(void *) || offsetof(MIvar, d) ==
 
 /* the node of name on the ivar list at head, or NULL, through the ivar cache (see "lookup caches") */
 static MIvar *ivar_node(MIvar **head, const char *name) {
-  IvarCache *e = &ivar_cache[lookup_slot(head, name, IVAR_CACHE_SIZE)];
   MIvar *v;
   long sym;
+#ifndef MRBBC_NO_IVAR_CACHE
+  IvarCache *e = &ivar_cache[lookup_slot(head, name, IVAR_CACHE_SIZE)];
   if (e->owner == head && e->name == name && e->epoch == ivar_epoch) return e->node;
+#endif
   if (*head == NULL) return NULL; /* a new object */
   for (v = *head; v != NULL; v = v->next) {
     if (v->name == name) {
+#ifndef MRBBC_NO_IVAR_CACHE
       e->owner = head;
       e->name = name;
       e->node = v;
       e->epoch = ivar_epoch;
+#endif
       return v;
     }
   }
@@ -4096,16 +4142,22 @@ static MIvar *gvar_head = NULL;
 
 /* The globals a lookup has found, by the address of the name (the lowered code passes its symbol's string): an entry is
  * never removed from gvar_head, so a hit is one compare of the name rather than a walk of every global. */
+#ifndef MRBBC_NO_GVAR_CACHE
 #define GVAR_CACHE 64
 static struct { const char *name; MIvar *g; } gvar_cache[GVAR_CACHE];
+#endif
 static MIvar *gvar_find(const char *name) {
   MIvar *g;
+#ifndef MRBBC_NO_GVAR_CACHE
   size_t k = ((uintptr_t)name >> 3) % GVAR_CACHE;
   if (gvar_cache[k].name == name && strcmp(gvar_cache[k].g->name, name) == 0) return gvar_cache[k].g;
+#endif
   for (g = gvar_head; g != NULL; g = g->next) {
     if (strcmp(g->name, name) == 0) {
+#ifndef MRBBC_NO_GVAR_CACHE
       gvar_cache[k].name = name;
       gvar_cache[k].g = g;
+#endif
       return g;
     }
   }
@@ -4316,7 +4368,9 @@ void *mrbbc_frame_alloc(long n) {
   long k;
   if (n < 1) mrbbc_raise("ArgumentError", "a frame has at least one value");
   f = gc_alloc(GC_VEC, (size_t)n * sizeof(MV));
-  for (k = 0; k < n; k++) f[k] = nil_value();
+  /* gc_alloc zeroed it, which is nil already in every layout (MRBBC_NIL_ZERO) */
+  if (!MRBBC_NIL_ZERO)
+    for (k = 0; k < n; k++) f[k] = nil_value();
   return f;
 }
 
@@ -9693,11 +9747,35 @@ void mrbbc_vals_aref(MV *dst, const MV *src, long n, const MV *idx) {
 /* dup and clone of an object with an allocator (mrbrt.h, mrbbc_set_dup_alloc_hook) */
 static MrbbcDupAllocHook dup_alloc_hook = NULL;
 
+static void send0_full(MV *dst, const MV *recv, int m) __attribute__((noinline));
 void mrbbc_send0(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   BUILTIN_USED(MRBBC_USED_SEND0, "mrbbc_send0", m);
 #endif
+  /* ! and the size of a String or an Array, in a small frame, ahead of the tests of the receivers with send0s of their own
+   * (none of which answers these differently); the rest in send0_full */
+  if (m == MRBBC_M_NOT) {
+    *dst = bool_value(tag_of(recv) == MRBBC_NIL || tag_of(recv) == MRBBC_FALSE);
+    return;
+  }
+  if (m == MRBBC_M_SIZE || m == MRBBC_M_LENGTH) {
+    if (is_str(recv)) {
+      *dst = int_value(str_of(recv)->len);
+      return;
+    }
+    if (is_ary(recv)) {
+      *dst = int_value(ary_of(recv)->len);
+      return;
+    }
+  }
+  send0_full(dst, recv, m);
+}
+
+static void send0_full(MV *dst, const MV *recv, int m) {
   MV r;
+#ifdef MRBBC_USED_SEND0
+  if (!MRBBC_USED_SEND0(m)) __builtin_unreachable(); /* mrbbc_send0 refused the others: the compiler drops their cases */
+#endif
   if (tag_of(recv) == MRBBC_CPX && cpx_send0(dst, recv, m)) return;
   if (tag_of(recv) == MRBBC_TIME && time_send0(dst, recv, m)) return;
   if (tag_of(recv) == MRBBC_OBJ && is_set(recv) && set_send0(dst, recv, m)) return;
@@ -10546,8 +10624,12 @@ static long long str_to_index(const MV *v) {
 static long str_search(const char *haystack, long hlen, const char *needle, long nlen, long from) {
   long k;
   if (nlen == 0) return from <= hlen ? from : -1;
+  /* the next place of the first byte (memchr), then the rest compared there */
   for (k = from; k + nlen <= hlen; k++) {
-    if (memcmp(haystack + k, needle, (size_t)nlen) == 0) return k;
+    const char *hit = memchr(haystack + k, (unsigned char)needle[0], (size_t)(hlen - nlen + 1 - k));
+    if (hit == NULL) return -1;
+    k = (long)(hit - haystack);
+    if (nlen == 1 || memcmp(hit + 1, needle + 1, (size_t)nlen - 1) == 0) return k;
   }
   return -1;
 }
@@ -10658,6 +10740,24 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     int64_t idx = int_of(arg);
     if (idx < 0) idx += t->len;
     *dst = idx < 0 || idx >= t->len ? nil_value() : int_value((unsigned char)t->p[idx]);
+    return;
+  }
+  if (which == MRBBC_S_INCLUDE && is_str(recv) && is_str(arg)) {
+    /* String#include? of a String (str_one_rest's, ahead of its tests of the other receivers): `"$@&".include?(c)` */
+    const MStr *t = str_of(recv), *u = str_of(arg);
+    *dst = bool_value(str_search(t->p, t->len, u->p, u->len, 0) >= 0);
+    return;
+  }
+  if (which == MRBBC_S_INCLUDE && is_ary(recv)) {
+    /* Array#include?: an element == to the argument (str_one_rest's, ahead of its tests of Set, Module and Hash) */
+    long k;
+    for (k = 0; k < ary_of(recv)->len; k++) {
+      if (value_eq(&ary_of(recv)->items[k], arg)) {
+        *dst = bool_value(1);
+        return;
+      }
+    }
+    *dst = bool_value(0);
     return;
   }
   str_one_rest(dst, recv, arg, which);
@@ -14130,7 +14230,9 @@ static void world_restore_main(MV *ret) {
     g->sym = intern(g->name);
     g->val = ri_value(&r);
   }
+#ifndef MRBBC_NO_GVAR_CACHE
   memset(gvar_cache, 0, sizeof gvar_cache);
+#endif
   /* the owners of the method numbers */
   n = ri_len(&r, 1u << 24);
   for (i = 0; i < n && r.error == NULL; i++) {
@@ -22076,9 +22178,8 @@ static void gc_each_object(void (*fn)(GCHdr *, void *), void *ctx) {
 #endif
 }
 
-void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
-  long k;
-  for (k = 0; k < n; k++) frame[k] = nil_value();
+/* mrbbc_gc_enter of a frame whose values are set already */
+static inline void gc_enter_set(MrbbcGCFrame *f, MV *frame, long n) {
   f->prev = gc_top;
   f->base = frame;
   f->n = n;
@@ -22088,6 +22189,12 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
   f->clo = NULL;
   f->error = f->saved_error = NULL;
   gc_top = f;
+}
+
+void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
+  long k;
+  for (k = 0; k < n; k++) frame[k] = nil_value();
+  gc_enter_set(f, frame, n);
 }
 
 void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv) {
@@ -22169,8 +22276,8 @@ void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *s
 }
 
 MV *mrbbc_gc_enter_heap(MrbbcGCFrame *f, long n) {
-  MV *fr = (MV *)mrbbc_frame_alloc(n);
-  mrbbc_gc_enter(f, fr, n);
+  MV *fr = (MV *)mrbbc_frame_alloc(n);  /* every value nil */
+  gc_enter_set(f, fr, n);
   f->own = fr;
   return fr;
 }
@@ -22514,7 +22621,7 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
   }
 #elif MRBBC_GC_MMTK
   /* under MMTk only an object whose sweep frees something is on the list (mmtk_kind_frees); MMTk reclaims the others'
-     cells, and the collection's scan counts them (mrbbc_mmtk_scan_object) */
+     cells, and the collection's scan counts them (mrbbc_mmtk_scan_object). */
   if (mmtk_kind_frees(kind)) {
     h->next = all_objects;
     all_objects = h;
@@ -25677,6 +25784,8 @@ static void str_slice_bang_pattern(MV *dst, const MV *recv, const MV *pattern, c
     }
   } else {
 #if MRBBC_NO_REGEXP
+    (void)nth;
+    (void)k;
     mrbbc_raise("NotImplementedError", "Regexp is not in this build of the runtime (MRBBC_NO_REGEXP)");
 #else
     OnigRegion *region;

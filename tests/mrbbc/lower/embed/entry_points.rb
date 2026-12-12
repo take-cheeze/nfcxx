@@ -5,6 +5,10 @@ class Game
 
   def self.frame = 100
 
+  def change_frame
+    def self.frame = 99
+  end
+
   def frame_helper = 42
   def unused = 9
 end

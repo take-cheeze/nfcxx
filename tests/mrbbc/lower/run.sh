@@ -30,8 +30,9 @@
 # as errors; MRBBC_C_CFLAGS replaces -O1). MRBBC_TARGET=armhf (implies the C backend) lowers for ILP32 (--pointer=4),
 # cross-compiles the program, the runtime and Onigmo for 32-bit Arm Linux in Thumb-2 (arm-linux-gnueabihf-gcc, static)
 # and runs each program under qemu-arm; it skips (77) without those tools. MRBBC_TARGET=cortex-m4 is a Cortex-M4F
-# (tests/mrbbc/cortex-m4; the Wio Terminal's part): ILP32, arm-none-eabi-gcc with newlib (-Os), the Onigmo without Unicode
-# property tables, each program linked to 512 KiB of flash and 192 KiB of SRAM (cortex-m4.ld) and run on qemu-system-arm's
+# (tests/mrbbc/cortex-m4; the Wio Terminal's part): ILP32, arm-none-eabi-gcc with newlib (-Os), each program linked to
+# 512 KiB of flash and 192 KiB of SRAM (cortex-m4.ld) with the runtime trimmed to it (-DMRBBC_NO_REGEXP=1 and the builtin
+# codes it reaches; NAME.regexp next to a program keeps the whole runtime and Onigmo for a program that makes a Regexp), run on qemu-system-arm's
 # mps2-an386 with semihosting (cortex-m4/qemu.sh). QBE is not needed by the C backend.
 # MRBBC_BACKEND=nfcast-rb runs each lowered program in nfcast-rb, the IR interpreter (lib/ast/rb, docs/notes/nfcast-rb.md),
 # instead of compiling it: the same IR, the same runtime and the same references (the host executable is built by
@@ -58,8 +59,8 @@
 # Hash#compare_by_identity). The case-mapping options (str_case_options and rterr/str_case_option_*: the pinned mruby's
 # case mappings take no option) are CRuby's run and errors; rterr/str_case_option_unmapped is the closed world's
 # NotImplementedError for a non-ASCII character it does not map, and rterr/str_case_option_frozen has the runtime's (mruby's)
-# FrozenError text. fstring_literal_site is CRuby's run (the pinned mruby ignores `# frozen_string_literal: true`; the runtime
-# makes one frozen String per literal site, as CRuby does), and rterr/str_slice_after_mutation is the closed world's
+# FrozenError text. fstring_literal_site and fstring_literal_compare are CRuby's runs (the pinned mruby ignores
+# `# frozen_string_literal: true`; the runtime makes one frozen String per literal site, as CRuby does), and rterr/str_slice_after_mutation is the closed world's
 # NotImplementedError for String#[start, length] of a non-ASCII String.
 # time_utc_fields, time_strftime, time_arith, time_errors, time_local_invariants and rterr/time_* are CRuby's values and
 # errors (the pinned mruby build has no Time; the runtime's is CRuby 4.0's); time_local_invariants prints only what holds in every TZ, so it passes whatever the TZ of the run.
@@ -304,8 +305,21 @@ build() {
     # shellcheck disable=SC2086
     $CC $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -c -o "$work/$base.o" \
       "$work/$base.c" 2> "$work/$base.err" || { echo "cc: $(head -n 5 "$work/$base.err")"; return 1; }
+    local rt_obj=$work/mrbrt.o rt_link=("$onig_lib")
+    if [ "$TARGET" = cortex-m4 ] && [ ! -f "${rb%.rb}.regexp" ]; then
+      # the Wio's runtime, trimmed to this program (-DMRBBC_NO_REGEXP=1 and the builtin codes the program reaches, from
+      # scripts/mrbbc-used-builtins.rb): no Onigmo in the link, so the flash holds the program and what it uses. A program
+      # that makes a Regexp (NAME.regexp next to it) links the whole runtime instead.
+      ruby "$root/scripts/mrbbc-used-builtins.rb" "$work/$base.ir" "$rt" > "$work/$base.used.h" 2> "$work/$base.err" \
+        || { echo "used builtins: $(head -n 5 "$work/$base.err")"; return 1; }
+      # shellcheck disable=SC2086
+      $CC $TFLAGS -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -DMRBBC_NO_REGEXP=1 \
+        -include "$work/$base.used.h" -I"$rt" -c -o "$work/$base.rt.o" "$rt/mrbrt.c" 2> "$work/$base.err" \
+        || { echo "trimmed runtime: $(head -n 5 "$work/$base.err")"; return 1; }
+      rt_obj=$work/$base.rt.o rt_link=()
+    fi
     # shellcheck disable=SC2086
-    $CC $TFLAGS $LFLAGS $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$work/mrbrt.o" "$work/driver.o" "$onig_lib" -lm $RT_LIBS \
+    $CC $TFLAGS $LFLAGS $RT_CFLAGS -o "$work/$base" "$work/$base.o" "$rt_obj" "$work/driver.o" "${rt_link[@]}" -lm $RT_LIBS \
       || { echo "link"; return 1; }
     return 0
   fi
@@ -555,21 +569,47 @@ else
   fail=1
 fi
 
-# A native entry roots its body and dependencies, and dispatches only after a lookup.
+if mrbc -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
+    "$work/direct_self.rite" > "$work/direct_self.ir" &&
+  awk '/^\(function / { body = ($2 ~ /^"mrb_k[0-9]+"/) }
+       body && /call void &"mrb_m[0-9]+"/ { direct++ }
+       body && /call int &"mrbbc_find_and_call_nb"/ { indirect++ }
+       END { exit !(direct == 2 && indirect == 1) }' "$work/direct_self.ir"; then
+  :
+else
+  echo "FAIL direct self definition: expected two direct calls and lookup after a call"
+  fail=1
+fi
+
+# A native entry roots its body and dependencies and binds to the compiled method.
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled \
-    '--entry-point=Game#frame' "$work/entry.rite" > "$work/entry.ir" 2> "$work/entry.err" &&
+    '--entry-point=Game#frame/0' '--entry-point=Game#change_frame' "$work/entry.rite" > "$work/entry.ir" 2> "$work/entry.err" &&
   grep -q '1 method bodies of 1 names left out' "$work/entry.err" &&
   awk '/^\(function / { entry = ($2 == "\"mrbbc_entry_Game_frame\"") }
        entry && /call int &"mrbbc_find_any"/ { lookup = 1 }
        entry && /call void &"mrb_m[0-9]+"/ { direct = 1 }
-       END { exit !(lookup && direct) }' "$work/entry.ir" &&
+       END { exit !direct || lookup }' "$work/entry.ir" &&
   ! "$work/lower" '--entry-point=Game#missing' "$work/entry.rite" > /dev/null 2> "$work/entry-missing.err" &&
-  grep -q 'missing entry point' "$work/entry-missing.err"; then
+  grep -q 'missing entry point' "$work/entry-missing.err" &&
+  ! "$work/lower" '--entry-point=Game#frame/1' "$work/entry.rite" > /dev/null 2> "$work/entry-arity.err" &&
+  grep -q 'has 0 arguments' "$work/entry-arity.err"; then
   :
 else
-  echo "FAIL entry point: expected a rooted, guarded native call and rejection of a missing method"
+  echo "FAIL entry point: expected a rooted, lookup-free native call and rejection of a missing method"
   fail=1
+fi
+
+if [ "$BACKEND" = c ] && [ "$TARGET" = host ] && [ "$(uname -s)" = Linux ]; then
+  # shellcheck disable=SC2086
+  if ! c_emit "$work/entry.ir" > "$work/entry.c" ||
+    ! $CC -std=c99 $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -Wl,--wrap=mrbbc_find_any \
+      -o "$work/static-entry" "$work/entry.c" "$dir/embed/static_entry.c" "$work/mrbrt.o" "$onig_lib" -lm $RT_LIBS ||
+    ! "$work/static-entry"; then
+    echo "FAIL static entry: expected the compiled body without lookup"
+    fail=1
+  fi
 fi
 
 # --flat-dispatch: mrbbc_user_yield tests its six blocks in one chain, with no halving branch (lt.s) left in it.

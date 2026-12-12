@@ -1,0 +1,20 @@
+# Exceptions through frames of both versions of a tiered function (tests/qbe-mir/sljit/tier-host.cpp): $rec recurses
+# n deep and calls $thrower, native C++ in the host, at the bottom. When tiering makes $rec's MIR code during a call,
+# the frames above stay in its sljit code and the deeper calls run MIR's: an exception from $thrower unwinds through
+# both to the host's handler.
+
+export
+function l $rec(l %n, l %x) {
+@start
+	%c =w ceql %n, 0
+	jnz %c, @bottom, @deeper
+@bottom
+	%r =l call $thrower(l %x)
+	ret %r
+@deeper
+	%m =l sub %n, 1
+	%y =l add %x, 1
+	%r1 =l call $rec(l %m, l %y)
+	%r2 =l add %r1, 1
+	ret %r2
+}
