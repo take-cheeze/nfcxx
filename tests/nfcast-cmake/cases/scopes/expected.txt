@@ -1,0 +1,20 @@
+l1 sees outer
+l2 sees l1
+l2 still sees l1
+l1 after l2: l2
+top: x='' y=fromL1
+double ref: deep
+policy block shares variables: yes
+inner propagated z=2
+outer z=''
+e not defined
+function unset sees cache: cache
+top keeps normal: normal
+newlist=a len=0
+macro in function: set by macro
+not leaked: ''
+macro ARGV: p;q ARGC: 2 first: p
+more than one
+generated gen_a
+generated gen_b
+counter only one level up: 5

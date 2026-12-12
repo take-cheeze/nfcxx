@@ -17,6 +17,38 @@
 #
 # --qbe=PATH (or NFCXX_QBE) overrides the QBE binary (default build/qbe/qbe under the repository root); the flag wins.
 
+# YJIT, where the Ruby has it (3.3 or later, built with it): about a quarter less time (docs/notes/pathb-ssa-build.md,
+# "Performance"). PATHB_SSA_NO_YJIT=1 keeps the interpreter. A Ruby without YJIT runs as before.
+if defined?(RubyVM::YJIT) && RubyVM::YJIT.respond_to?(:enable) && ENV["PATHB_SSA_NO_YJIT"].to_s.empty?
+  RubyVM::YJIT.enable
+end
+
+# PATHB_SSA_TIMES=1: the wall time of each phase on stderr (docs/notes/pathb-ssa-build.md, "Performance"). Output unchanged.
+$phase_times = ENV["PATHB_SSA_TIMES"].to_s.empty? ? nil : []
+$phase_t0 = $phase_last = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+$phase_objs = $phase_times ? GC.stat(:total_allocated_objects) : 0
+
+def phase_lap(name)
+  return unless $phase_times
+
+  now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  objs = GC.stat(:total_allocated_objects)
+  $phase_times << [name, now - $phase_last, objs - $phase_objs]
+  $phase_last = now
+  $phase_objs = objs
+end
+
+def phase_report
+  return unless $phase_times
+
+  $phase_times.each { |name, t, objs| warn format("pathb-ssa-build: time %-24s %8.3f s %9d objects", name, t, objs) }
+  warn format("pathb-ssa-build: time %-24s %8.3f s", "total", $phase_last - $phase_t0)
+  return unless GC.stat.key?(:time)
+
+  warn format("pathb-ssa-build: time %-24s %8.3f s (%d runs, %d major; %d objects allocated)", "of which GC",
+              GC.stat(:time) / 1000.0, GC.count, GC.stat(:major_gc_count), GC.stat(:total_allocated_objects))
+end
+
 # Base64 through pack("m0"): the base64 gem is not a default gem from Ruby 3.4
 require "open3"
 require "rbconfig"
@@ -24,12 +56,14 @@ require_relative "pathb-egraph"
 require_relative "pathb-ssa-qbe"
 require_relative "pathb-x87-thunks"
 require_relative "pathb-ssa-split"
+require "digest"
 
 # The reader of the IR and SSA text, for CRuby. scripts/pathb-ssa.rb tokenizes with a character loop, so that it runs in the
 # script worlds (tests/bc2cpp/run_pathb_ssa.sh: no Regexp); under CRuby that loop takes about 15 times as long as one
-# regex scan (Dev09_192736 of the Microsoft STL survey, 11.7 MB of IR: 42 s for the build, 11 s with this reader), and the
-# build reads a module's text three times. Same forms: TOKEN_RE is the regex that the character loop reproduces, and a
-# (const ...) form is normalised as its parenthesis closes, as normalise_literals does after the whole read.
+# regex scan (Dev09_192736 of the Microsoft STL survey, 11.7 MB of IR: 42 s for the build, 11 s with this reader). The build
+# reads only the IR text (the converted and optimized modules are passed on as forms, see reform). Same forms: TOKEN_RE is
+# the regex that the character loop reproduces, and a (const ...) form is normalised as its parenthesis closes, as
+# normalise_literals does after the whole read.
 TOKEN_RE = /\(|\)|"(?:\\.|[^"\\])*"|[$@&]"(?:\\.|[^"\\])*"|[^\s()"]+/
 
 def normalise_const!(x)
@@ -50,11 +84,44 @@ end
 $ilp32 = false
 $llp64 = false
 
+# The atoms read: one object for each distinct token (a frozen string, or a shared Str or Ref; nothing changes a token in
+# place), so that the forms of a module do not hold a copy of "ptr" or "let" for each use. Keyed by $ilp32 as well, which
+# renames two of them.
+$read_atoms = {}
+$read_atoms_mode = false
+# ILP32 and LLP64 rename long (see $ilp32 and $llp64 below).
+def atom_mode = $ilp32 || $llp64
+
+def read_atom(t)
+  if $read_atoms_mode != atom_mode
+    $read_atoms = {}
+    $read_atoms_mode = atom_mode
+  end
+  a = $read_atoms[t]
+  return a if a
+
+  c = t.getbyte(0)
+  t = -t   # (a frozen copy, or t if it is frozen: a caller's string is not frozen in place)
+  $read_atoms[t] = if c == 34 # "
+                     Str.new(t)
+                   elsif t.length > 1 && t.getbyte(1) == 34 && (c == 36 || c == 64 || c == 38)
+                     Ref.new(-t[0], -t[1..])
+                   elsif atom_mode && t == "long"
+                     "int"
+                   elsif atom_mode && t == "unsigned_long"
+                     "unsigned_int"
+                   else
+                     t
+                   end
+end
+
+# String#scan over TOKEN_RE (no capture groups, so each match is its token). It is what the mrbbc lowering supports: a
+# StringScanner is not (the compiled helper stops at the first token).
 def read_forms(text)
   stack = []
   cur = []
   text.scan(TOKEN_RE) do |t|
-    c = t.getbyte(0)
+    c = t.bytesize == 1 ? t.getbyte(0) : 0
     if c == 40 # (
       stack.push(cur)
       cur = []
@@ -65,16 +132,8 @@ def read_forms(text)
       cur = stack.pop
       cur << done
       normalise_const!(done) if done[0] == "const" && done.size >= 3 && done[1].is_a?(String) && done[2].is_a?(String)
-    elsif c == 34 # "
-      cur << Str.new(t)
-    elsif t.length > 1 && t.getbyte(1) == 34 && (c == 36 || c == 64 || c == 38)
-      cur << Ref.new(t[0], t[1..])
-    elsif ($ilp32 || $llp64) && t == "long"
-      cur << "int"
-    elsif ($ilp32 || $llp64) && t == "unsigned_long"
-      cur << "unsigned_int"
     else
-      cur << t
+      cur << ($read_atoms_mode == atom_mode && $read_atoms[t] || read_atom(t))
     end
   end
   raise Fail, "unbalanced parentheses" unless stack.empty?
@@ -90,7 +149,7 @@ EXIT_PARTIAL = 3
 EXIT_NOFP = 5   # --no-fp: the code QBE wrote uses SSE or x87 (nfcc's -mno-sse; scripts/pathb-cc.rb does not retry this one)
 
 def usage_exit
-  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--vectorize] [--vectorize-assoc] [--avx2] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] FILE.ir"
+  warn "usage: pathb-ssa-build [-o OUT.s] [--qbe=PATH] [--no-opt] [--no-fp] [--no-unwind] [--vectorize] [--vectorize-assoc] [--avx2] [--trap-checks] [--no-pie] [--safe | --asan] [--pic] [--debug-lines] [--target=i386|i386_regparm3] [--m16] [--il=OUT.ssa [--il-only]] FILE.ir"
   exit EXIT_USAGE
 end
 
@@ -102,6 +161,7 @@ end
 $qbe_path = nil
 $qbe_flags = []   # --no-fp (qbe -n) and --no-unwind (qbe -U): nfcc's -mno-sse and -fno-asynchronous-unwind-tables
 $il_path = nil
+$il_only = false   # --il-only: write the IL (--il) and stop, no QBE and no assembly (lib/eval's qbemir route, docs/notes/eval.md)
 $target32 = nil   # --target=i386 or i386_regparm3: the 32-bit QBE target the (32-bit) IR is emitted for
 
 def qbe_binary
@@ -395,15 +455,79 @@ def marker_asm(il, target, qbe_asm)
   (weak + helpers + aliases + startup + hidden_result_asm(il, target)).map { |line| "#{line}\n" }.join + texts.join
 end
 
-# The SSA text of the module's forms, from scripts/pathb-ssa.rb's convert_module, run in this process (the IR file is read
-# once, and a second process would read it again). Its warnings go to stderr as they did from a process of its own, and
-# a function it cannot convert is reported there. live: the names the module keeps (see live_names): the others are not
-# converted, since the prune below would drop them.
+# The forms of a printed form read back, without the text: read_forms(sx(x)) for one form x, as a copy (new arrays and
+# strings: nothing is shared with x). The driver used to print the converted module and read it again, and print the
+# optimized one and read that again; the reads took more time than the conversion of some modules. An integer becomes its
+# digits, a (const ...) form is normalised and an ILP32 long renamed, as read_forms does. A token that the reader would not
+# read back as itself (an empty string, or one with a space, a parenthesis or a quote) makes the form go through the text.
+REFORM_PLAIN_RE = /\A[^\s()"]+\z/
+REFORM_SIGILS = { "$" => true, "@" => true, "&" => true }.freeze
+ReformText = Class.new(StandardError)
+
+# A token is the atom read_forms gives for it (read_atom): a string atom is frozen and shared, which the reader's are too.
+def reform_s(e)
+  a = $read_atoms_mode == atom_mode && $read_atoms[e]
+  return a if a.is_a?(String)
+  raise ReformText unless e.match?(REFORM_PLAIN_RE)
+
+  read_atom(e)
+end
+
+$reform_ints = {}
+
+def reform_x(x)
+  case x
+  when Array
+    # (a string element is turned into its atom here, not by a call of reform_x per token)
+    y = x.map { |e| e.is_a?(String) ? reform_s(e) : reform_x(e) }
+    normalise_const!(y) if y[0] == "const" && y.size >= 3 && y[1].is_a?(String) && y[2].is_a?(String)
+    y
+  when String then reform_s(x)
+  when Integer then $reform_ints[x] ||= read_atom(x.to_s)
+  when Ref
+    raise ReformText unless x.sigil.is_a?(String) && REFORM_SIGILS.key?(x.sigil) && x.raw.is_a?(String) && x.raw.start_with?('"')
+
+    read_atom(x.sigil + x.raw)
+  when Str
+    raise ReformText unless x.raw.is_a?(String) && x.raw.start_with?('"')
+
+    read_atom(x.raw)
+  else reform_x(x.to_s)
+  end
+end
+
+# PATHB_SSA_REFORM_CHECK=1: every reform is compared with the read of the text it stands for (slow; for testing).
+$reform_check = !ENV["PATHB_SSA_REFORM_CHECK"].to_s.empty?
+
+# The forms read_forms(sx(x)) gives, as a list (one form, unless the text path is taken).
+def reform(x)
+  out = [reform_x(x)]
+  error_exit("reform differs from the text read: #{sx(x)[0, 300]}") if $reform_check && out != read_forms(sx(x))
+  out
+rescue ReformText
+  read_forms(sx(x))
+end
+
+# The module's forms in SSA (what reading its printed text gives), from scripts/pathb-ssa.rb's convert_module, run in
+# this process (the IR file is read once, and a second process would read it again). Its warnings go to stderr as they
+# did from a process of its own, and a function it cannot convert is reported there. live: the names the module keeps (see
+# live_names): the others are not converted, since the prune below would drop them.
 def convert(forms, live, file)
-  output, = convert_module(forms, live)
-  output.map { |l| l.end_with?("\n") ? l : "#{l}\n" }.join   # what `puts output` printed
-rescue VerifyFailed
-  error_exit("pathb-ssa.rb failed on #{file}")
+  emit = lambda do |form, conv|
+    next reform(form) unless conv
+
+    if $reform_check && reform(conv.render_form) != read_forms(conv.render)
+      error_exit("Converter#render_form differs from render: #{sx(form[1])}")
+    end
+    reform(conv.render_form)
+  end
+  output, = convert_module(forms, live, emit)
+  error_exit("pathb-ssa.rb failed on #{file}") if output.nil?   # a function did not verify (the message is on stderr)
+
+  # one level of nesting (flatten(1)): the mrbbc lowering of this script refuses flatten with an argument
+  flat = []
+  output.each { |x| x.is_a?(Array) ? flat.concat(x) : flat << x }
+  flat
 rescue Unsupported, Fail => e
   warn "pathb-ssa: #{e.message}"
   error_exit("pathb-ssa.rb failed on #{file}")
@@ -502,15 +626,42 @@ end
 
 def linked_or_startup?(f)
   # emits it strong and other units refer to it), so a unit that does not construct the class would drop the only copy.
-  f.drop(2).any? { |p| %w[constructor destructor used].include?(head(p)) } ||
-    f.drop(2).none? { |p| head(p) == "static" || head(p) == "extern" || (head(p) == "weak" && p.length == 1) }
+  # (a loop over the attributes, with no copy of the function: this runs for every definition, twice)
+  n = f.size
+  i = 2
+  while i < n
+    return true if STARTUP_HEAD.key?(head(f[i]))
+
+    i += 1
+  end
+  i = 2
+  while i < n
+    p = f[i]
+    h = head(p)
+    return false if h == "static" || h == "extern" || (h == "weak" && p.length == 1)
+
+    i += 1
+  end
+  true
 end
+STARTUP_HEAD = { "constructor" => true, "destructor" => true, "used" => true }.freeze
+
+# A quoted name without its quotes, made once per name.
+UNQUOTED = {}
+
+def unquoted(raw) = UNQUOTED[raw] ||= raw.delete('"').freeze
 
 def collect_symbol_refs(x, out)
   if x.is_a?(Ref)
-    out[x.raw.delete('"')] = true if x.sigil == "@" || x.sigil == "&"
+    out[unquoted(x.raw)] = true if x.sigil == "@" || x.sigil == "&"
   elsif x.is_a?(Array)
-    x.each { |y| collect_symbol_refs(y, out) }
+    i = 0
+    n = x.size
+    while i < n   # (no call for a string leaf: most of a module's nodes)
+      y = x[i]
+      collect_symbol_refs(y, out) if y.is_a?(Array) || y.is_a?(Ref)
+      i += 1
+    end
   end
 end
 
@@ -565,11 +716,13 @@ while args.first&.start_with?("-") && args.first != "-"
   when /\A--target=(i386|i386_regparm3)\z/ then $target32 = $1
   when "--m16" then m16 = true
   when /\A--il=(.+)\z/ then $il_path = $1   # keep the QBE IL (debugging)
+  when "--il-only" then $il_only = true
   when /\A--qbe=(.+)\z/ then $qbe_path = $1
   else usage_exit
   end
 end
 usage_exit unless args.size == 1
+usage_exit if $il_only && $il_path.nil?
 usage_exit if safe && output.nil?
 usage_exit if asan && safe   # both replace malloc and check accesses: one at a time
 Qbe.safe = safe
@@ -583,8 +736,9 @@ Qbe.no_pie = no_pie && !pic   # -fPIC wins
 Qbe.darwin = pathb_host_config("host_os").include?("darwin")
 # extern data through the GOT (copy extern): on Darwin (ld64 cannot bind a dylib symbol at a page offset) and on aarch64
 # Linux (a PIE adrp to a symbol in another object or a shared library is out of its range: R_AARCH64_ADR_PREL_PG_HI21)
-Qbe.got_extern = Qbe.darwin || %w[aarch64 arm64].include?(pathb_host_config("host_cpu"))
-Qbe.aarch64 = %w[aarch64 arm64].include?(pathb_host_config("host_cpu"))
+# The IL's ABI is the QBE target's (an x86-64 host's PATHB_QBE_TARGET=arm64 makes AArch64 IL, as qbemir's aarch64 tests do).
+Qbe.aarch64 = %w[aarch64 arm64].include?(pathb_host_config("host_cpu")) || arm64_target?(qbe_target)
+Qbe.got_extern = Qbe.darwin || Qbe.aarch64
 # QBE's xadd (a locked add) is amd64 only: the arm64 backend has no op for it, so the atomics go through libatomic there.
 Qbe.xadd = !Qbe.aarch64
 Qbe.cmpxchg = !Qbe.aarch64   # the fork's cmpxchg0/cmpxchg1 pair (3rd/qbe 44b4eb5 or later), amd64 lock cmpxchg
@@ -627,8 +781,9 @@ $qbe_flags << "-A" if head_text
 # before the conversion, the optimizer and the emitter, which work on each function alone: a function nothing reaches
 # costs their time for no output (the STL route timed out on it, docs/notes/library-suite-results.md).
 live = no_prune ? nil : live_names(ir_forms)
-ssa = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file)
-ssa_forms = read_forms(ssa)
+phase_lap("live names")
+ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file)
+phase_lap("SSA convert")
 x87_forms = ir_forms.select { |f| head(f) == "x87-thunk" }
 skipped = []
 # A global the emitter refuses is reported and left out, so it does not stop the functions that do not use it.
@@ -643,8 +798,19 @@ end
 globals = ssa_forms.select { |f| head(f) == "abi-type" } + globals
 # The string literals: top-level data forms, which the SSA text does not carry.
 globals += ir_forms.select { |f| head(f) == "data" }
-text = no_opt ? ssa : PathbEgraph.optimize_forms(ssa_forms).first
-fns = read_forms(text).select { |f| head(f) == "ssa-function" }
+phase_lap("globals check")
+# The functions as the emitter takes them: the optimized ones (what reading PathbEgraph.optimize_forms's text gives), or with
+# --no-opt a copy of the converted ones.
+fns = ssa_forms.select { |f| head(f) == "ssa-function" }.flat_map do |form|
+  next reform(form) if no_opt
+
+  out, = PathbEgraph.optimize_fn(PathbEgraph.parse_fn(form))
+  if $reform_check && reform(PathbEgraph.render_form(out)) != read_forms(PathbEgraph.render(out))
+    error_exit("PathbEgraph.render_form differs from render: #{sx(form[1])}")
+  end
+  reform(PathbEgraph.render_form(out))
+end
+phase_lap("egraph")
 unless no_prune
   # The reachable set again, from the optimized functions: the e-graph pass and the SSA simplifier fold constant branches, so a
   # call in a dead branch is gone (the kernel's `if (IS_ENABLED(CONFIG_X) && ...)` after the inlining of a helper that returns 0),
@@ -658,7 +824,9 @@ end
 
 # The globals' data, emitted once: the emitter writes data for a module's globals together with its functions.
 # The functions are passed too: the module's shared text (its volatile helpers) depends on what the functions do.
+phase_lap("prune")
 ctx = Qbe.module_context(globals + fns)
+phase_lap("QBE module context")
 data_text = ctx[:data].join("\n\n").strip
 bodies = []
 Qbe.hidden_thunks = {}   # the thunks of the hidden-result calls the bodies make (AArch64), marked below
@@ -671,6 +839,7 @@ end
 
 # The module's alias forms (IR: (alias NAME TARGET KIND [weak])), kept whatever the pruning: a resolver may be live
 # only through its alias. Each becomes a `# pathb-alias` marker that marker_asm turns into the assembly directives.
+phase_lap("QBE function emit")
 name_of = ->(x) { (x.respond_to?(:raw) ? x.raw : x.to_s).delete('"') }
 alias_markers = ir_forms.select { |f| head(f) == "alias" }.map do |a|
   weak = a[4] == "weak" ? " weak" : ""
@@ -735,7 +904,14 @@ unless x86_asm.empty? || x87_target_x86_64?
   warn "pathb-ssa-build: refused: #{File.basename(file)}: long double ABI thunks (x87) are x86-64 assembly; target is #{x87_target_name}"
   exit EXIT_PARTIAL
 end
+phase_lap("IL markers")
 File.write($il_path, il) if $il_path
+phase_lap("IL write")
+if $il_only
+  phase_report
+  skipped.each { |name, why| warn "pathb-ssa-build: not emitted: #{name}: #{why}" }
+  exit(skipped.empty? ? EXIT_OK : EXIT_PARTIAL)
+end
 # NFCXX_SSA_CHUNK_MB=N: QBE runs on chunks of about N MB of functions (pathb-ssa-split.rb), not on the whole module at once.
 def assemble_split(il, file)
   mb = ENV["NFCXX_SSA_CHUNK_MB"].to_s
@@ -755,6 +931,7 @@ def assemble_split(il, file)
   [PathbSsaSplit.join_asm(asms), nil, full]
 end
 asm, qbe_err, il = assemble_split(il, file)
+phase_lap("QBE (process)")
 error_exit("QBE failed: #{qbe_err.lines.first&.strip}") if asm.nil?
 # -mno-sse: QBE has no switch to avoid SSE and x87 (-n only keeps integer moves out of %xmm15), so the code it wrote is checked, as
 # scripts/qbe-cc does. The inline asm thunks and the long double helpers appended below are the program's own, as with gcc.
@@ -782,5 +959,7 @@ if safe
   error_exit("safeptr-rt failed: #{rt_err.lines.first&.strip}") unless rt_st.success?
   File.write("#{output}.link", rt_out.strip + "\n")
 end
+phase_lap("asm markers and write")
+phase_report
 skipped.each { |name, why| warn "pathb-ssa-build: not emitted: #{name}: #{why}" }
 exit(skipped.empty? ? EXIT_OK : EXIT_PARTIAL)

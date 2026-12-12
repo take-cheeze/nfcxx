@@ -1,14 +1,19 @@
 /* qbemir-run: run QBE IL in this process through qbemir (docs/notes/qbe-mir.md).
 
-     qbemir-run [-O N] [--eager] [--dump] [--time] [--cache DIR] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]
+     qbemir-run [-O N] [--eager] [--dump] [--time] [--cache DIR] [--sljit] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]
+     qbemir-run --cache-trim DIR
 
    Each FILE.ssa is a unit of QBE IL; each --driver FILE.c a unit of C, compiled by MIR's c2mir into the same context
    (QBE's tests keep their C drivers this way). After linking, main(argc, argv) of any unit runs and its value is the
    exit status. --eager compiles every function at link time (the default compiles each on its first call); --dump
    prints the MIR of every unit on standard error; --time prints the time of each step on standard error (with --cache
-   also, at exit, how many functions came from the cache and how many were compiled); --cache DIR keeps the machine
-   code in DIR for the next run of the same units (qbemir_cache); -l loads a shared library (-lstdc++, or a path) whose
-   symbols the units then find through dlsym. */
+   also, at exit, how many functions came from the cache, how many were compiled and how many units were parsed);
+   --cache DIR keeps the machine
+   code in DIR for the next run of the same units (qbemir_cache); --sljit compiles each function sljit can take with
+   sljit, the baseline tier (qbemir_sljit; QBEMIR_TIER=sljit in the environment does the same), and hot ones again with
+   MIR (tiering: QBEMIR_TIERUP=N, the count of calls and loop iterations, 0 for none); -l loads a shared library (-lstdc++, or a path) whose
+   symbols the units then find through dlsym. --cache-trim DIR only trims the cache in DIR to its bound
+   (QBEMIR_CACHE_MAX), as every write to it does (qbemir_cache_trim). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,22 +30,34 @@ now(void)
 	return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
+/* the whole file: read in chunks, so that a pipe or a process substitution (<(...)), whose size is unknown, works too */
 static char *
 slurp(const char *path, size_t *len)
 {
 	FILE *f = fopen(path, "rb");
-	char *b;
-	long n;
+	char *b = 0, *nb;
+	size_t n = 0, cap = 0, got;
 
 	if (!f)
 		return 0;
-	fseek(f, 0, SEEK_END);
-	n = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	b = malloc(n + 1);
-	if (!b || fread(b, 1, n, f) != (size_t)n) {
-		fclose(f);
+	for (;;) {
+		if (cap - n < 65536) {
+			cap = cap ? cap * 2 : 1 << 16;
+			if (!(nb = realloc(b, cap + 1))) {
+				free(b);
+				fclose(f);
+				return 0;
+			}
+			b = nb;
+		}
+		got = fread(b + n, 1, cap - n, f);
+		n += got;
+		if (got == 0)
+			break;
+	}
+	if (ferror(f)) {
 		free(b);
+		fclose(f);
 		return 0;
 	}
 	b[n] = 0;
@@ -58,15 +75,18 @@ savecache(void)
 	size_t ld, mk;
 	if (qbemir_cache_save(theq))
 		fprintf(stderr, "qbemir-run: the cache could not be written\n");
+	size_t parsed, tiered;
+	int whole = qbemir_cache_whole(theq, &parsed, &tiered);
 	qbemir_cache_stats(theq, &ld, &mk);
 	if (timing)
-		fprintf(stderr, "qbemir-run: %zu functions from the cache, %zu compiled\n", ld, mk);
+		fprintf(stderr, "qbemir-run: %zu functions from the cache, %zu compiled, %zu units parsed%s%s\n", ld, mk, parsed,
+		        whole ? " (the whole image)" : "", tiered ? " (tiered code from the cache)" : "");
 }
 
 int
 main(int argc, char **argv)
 {
-	int opt = 2, eager = 0, dump = 0, tm = 0, a, rc;
+	int opt = 2, eager = 0, dump = 0, tm = 0, sljit = 0, a, rc;
 	const char *il[256], *c[256];
 	int nil = 0, nc = 0;
 	double t0, t1, t2;
@@ -88,8 +108,16 @@ main(int argc, char **argv)
 			dump = 1;
 		else if (strcmp(argv[a], "--time") == 0)
 			tm = 1;
+		else if (strcmp(argv[a], "--sljit") == 0)
+			sljit = 1;
 		else if (strcmp(argv[a], "--cache") == 0 && a+1 < argc)
 			cache = argv[++a];
+		else if (strcmp(argv[a], "--cache-trim") == 0 && a == 1 && argc == 3) {
+			if (qbemir_cache_trim(argv[2], 0) == 0)
+				return 0;
+			fprintf(stderr, "qbemir-run: cannot read the cache %s\n", argv[2]);
+			return 2;
+		}
 		else if (strncmp(argv[a], "-l", 2) == 0 && (argv[a][2] || a+1 < argc)) {
 			/* a shared library whose symbols the units may use (libstdc++ for C++ from Path B): -lNAME or a path */
 			const char *l = argv[a][2] ? argv[a] + 2 : argv[++a];
@@ -105,7 +133,8 @@ main(int argc, char **argv)
 		} else if (strcmp(argv[a], "--driver") == 0 && a+1 < argc && nc < 256)
 			c[nc++] = argv[++a];
 		else if (argv[a][0] == '-') {
-			fprintf(stderr, "usage: qbemir-run [-O N] [--eager] [--dump] [--time] [--cache DIR] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]\n");
+			fprintf(stderr, "usage: qbemir-run [-O N] [--eager] [--dump] [--time] [--cache DIR] [--sljit] [-l LIB]... [--driver FILE.c]... FILE.ssa... [-- ARG...]\n"
+			                "       qbemir-run --cache-trim DIR\n");
 			return 2;
 		} else if (nil < 256)
 			il[nil++] = argv[a];
@@ -113,6 +142,10 @@ main(int argc, char **argv)
 	q = qbemir_new(opt);
 	if (!q) {
 		fprintf(stderr, "qbemir-run: MIR could not be set up\n");
+		return 2;
+	}
+	if (sljit && qbemir_sljit(q, 1)) {
+		fprintf(stderr, "qbemir-run: the sljit tier cannot be set up\n");
 		return 2;
 	}
 	if (cache && qbemir_cache(q, cache)) {
@@ -157,9 +190,19 @@ main(int argc, char **argv)
 	argv[a-1] = (char *)(nil ? il[0] : "qbemir-run");
 	rc = mainf(argc - a + 1, argv + a - 1);
 	fflush(stdout);
-	if (tm)
+	if (tm) {
+		size_t made, refused;
+		double ms;
 		fprintf(stderr, "qbemir-run: translate %.2f ms, link%s %.2f ms, run %.2f ms\n", t1 - t0,
 		        eager ? " and compile" : "", t2 - t1, now() - t2);
+		qbemir_sljit_stats(q, &made, &refused, &ms);
+		if (made + refused)
+			fprintf(stderr, "qbemir-run: sljit compiled %zu functions (MIR %zu) in %.3f ms (in translate)\n", made,
+			        refused, ms);
+		qbemir_tier_stats(q, &made, &ms);
+		if (made)
+			fprintf(stderr, "qbemir-run: tiering compiled %zu functions with MIR in %.3f ms (in run)\n", made, ms);
+	}
 	/* not qbemir_free: the program's static destructors (atexit, __cxa_atexit) run after this, in its code */
 	exit(rc);
 }

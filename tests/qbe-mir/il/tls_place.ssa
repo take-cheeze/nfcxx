@@ -1,0 +1,135 @@
+# qbemir's own: where a function asks for this thread's block of thread-local data (docs/notes/qbe-mir.md,
+# "Thread-local data"): the nearest common dominator of the uses, out of loops. Uses on one path only, on both arms of
+# a branch, a thread-local address as a phi argument (made at the end of the predecessor), uses in a loop (the call
+# before the loop) and in an irreducible loop (the call on entry); each in the main thread and in two other threads,
+# whose blocks start from the template.
+
+thread data $t = align 8 { l 0 }
+thread data $arr = align 8 { l 1, l 2, l 3, l 4 }
+data $garr = align 8 { l 10, l 20, l 30, l 40 }
+
+# thread-local data on the rare path only: the hot one makes no call
+export function l $cold(l %x) {
+@s
+	%c =w csltl %x, 0
+	jnz %c, @rare, @hot
+@rare
+	%v =l loadl thread $t
+	%w =l add %v, 1
+	storel %w, thread $t
+	ret %w
+@hot
+	%r =l add %x, 1
+	ret %r
+}
+
+# both arms: the call above the branch
+export function l $both(l %x) {
+@s
+	%c =w csltl %x, 0
+	jnz %c, @a, @b
+@a
+	%v =l loadl thread $t
+	jmp @j
+@b
+	%u =l add thread $arr, 8
+	%v2 =l loadl %u
+	jmp @j
+@j
+	%r =l phi @a %v, @b %v2
+	ret %r
+}
+
+# a thread-local address only as a phi argument from @a
+export function l $phiaddr(l %x) {
+@s
+	%c =w csltl %x, 2
+	jnz %c, @a, @b
+@a
+	jmp @j
+@b
+	jmp @j
+@j
+	%p =l phi @a thread $arr, @b $garr
+	%q =l mul %x, 8
+	%r =l add %p, %q
+	%v =l loadl %r
+	ret %v
+}
+
+# uses in a loop, on a path of the body: the call before the loop
+export function l $loopsum(l %n) {
+@s
+	jmp @h
+@h
+	%i =l phi @s 0, @b %j, @skip %j2
+	%s =l phi @s 0, @b %s2, @skip %s
+	%c =w csltl %i, %n
+	jnz %c, @body, @e
+@body
+	%odd =l and %i, 1
+	jnz %odd, @skip, @b
+@skip
+	%j2 =l add %i, 1
+	jmp @h
+@b
+	%k =l and %i, 3
+	%o =l mul %k, 8
+	%a =l add thread $arr, %o
+	%v =l loadl %a
+	%s2 =l add %s, %v
+	%j =l add %i, 1
+	jmp @h
+@e
+	ret %s
+}
+
+# an irreducible loop (@p and @q both entered from @s) with a use in it: the call on entry
+export function l $irr(l %x) {
+@s
+	%c =w csltl %x, 0
+	jnz %c, @q, @p
+@p
+	%i =l phi @s 0, @q %k2
+	%k =l add %i, 1
+	jmp @q
+@q
+	%m =l phi @s 0, @p %k
+	%v =l loadl thread $t
+	%k2 =l add %m, 1
+	%e =w csltl %k2, 6
+	jnz %e, @p, @out
+@out
+	%r =l add %k2, %v
+	ret %r
+}
+
+# >>> driver
+# #include <pthread.h>
+# extern long cold(long), both(long), phiaddr(long), loopsum(long), irr(long);
+# static void *check(void *arg) {
+# 	long bad = 0;
+# 	(void)arg;
+# 	bad |= (cold(5) != 6) << 0;
+# 	bad |= (cold(-1) != 1) << 1;
+# 	bad |= (cold(-7) != 2) << 2;
+# 	bad |= (both(-1) != 2) << 3;
+# 	bad |= (both(1) != 2) << 4;
+# 	bad |= (phiaddr(1) != 2) << 5;
+# 	bad |= (phiaddr(3) != 40) << 6;
+# 	bad |= (loopsum(8) != 8) << 7;   /* the even i: arr[0] + arr[2] twice */
+# 	bad |= (irr(1) != 8) << 8;
+# 	bad |= (irr(-1) != 9) << 9;
+# 	return (void *)bad;
+# }
+# int main(void) {
+# 	pthread_t a, b;
+# 	void *ra, *rb;
+# 	if (pthread_create(&a, 0, check, 0) || pthread_create(&b, 0, check, 0))
+# 		return 100;
+# 	long r = (long)check(0);
+# 	pthread_join(a, &ra);
+# 	pthread_join(b, &rb);
+# 	return r || ra || rb;
+# }
+# <<<

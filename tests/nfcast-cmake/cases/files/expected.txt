@@ -1,0 +1,23 @@
+including Helpers.cmake from cmake at line 7
+helper (Helpers.cmake): loaded
+other: before return
+include result: <src>/cmake/other.cmake line=8
+optional: NOTFOUND
+back in CMakeLists.txt
+read: [first line
+second;line
+]
+strings: 2
+hex: 727374
+glob: a.txt;b.txt | a.txt;b.txt;sub/c.txt
+size: 23
+configured:
+#define NAME "files"
+#define KEEP "${PROJ}"
+#define ON_VAR
+/* #undef OFF_VAR */
+#define ON_VAR 1
+#define OFF_VAR 0
+
+removed
+exists ok
