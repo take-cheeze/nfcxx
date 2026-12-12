@@ -79,7 +79,7 @@ module MrbcRb
                           Prism::IndexOperatorWriteNode, Prism::IndexOrWriteNode, Prism::IndexAndWriteNode,
                           Prism::CallOperatorWriteNode, Prism::CallOrWriteNode, Prism::CallAndWriteNode, Prism::LambdaNode,
                           Prism::RegularExpressionNode, Prism::InterpolatedRegularExpressionNode, Prism::MatchLastLineNode, Prism::InterpolatedMatchLastLineNode, Prism::RescueModifierNode, Prism::UndefNode, Prism::ParenthesesNode, Prism::MatchRequiredNode, Prism::MatchPredicateNode, Prism::SuperNode,
-                          Prism::ForwardingSuperNode, Prism::ClassVariableWriteNode, Prism::ClassVariableOrWriteNode,
+                          Prism::ForwardingSuperNode, Prism::ClassVariableWriteNode, Prism::ClassVariableOrWriteNode, Prism::YieldNode,
                           Prism::ClassVariableAndWriteNode, Prism::ClassVariableOperatorWriteNode, Prism::ConstantPathWriteNode].freeze
 
   # Nodes whose line `enter` sets: every node the fork's codegen enters (a leaf, a call, a write, an array or a hash).
@@ -1250,9 +1250,10 @@ module MrbcRb
 
     # A call whose `.` is on a later line than its receiver's end: the parser reads the `.` (skipping the newline) before it
     # can reduce a receiver that is not complete in itself, so that receiver takes the line of the `.`. Verified with the
-    # node dump: a local, a constant, a string, `a::B`, and a call without parentheses (`foo`, `x.y`, `x[1]`) take the line of
-    # the dot; an integer, nil, true, false, self, a symbol, an instance or global variable, an array, a hash and a call
-    # ending in `)` keep their own line. Other receivers are Unsupported.
+    # node dump: a local, a constant, a string, an interpolated string, `a::B`, and a call without parentheses (`foo`, `x.y`,
+    # `x[1]`) take the line of the dot; an integer, nil, true, false, self, a symbol, an instance, class or global variable,
+    # an array, a hash and a call ending in `)` keep their own line. Other receivers are Unsupported. (The interpolated
+    # string and the class variable were checked against `mrbc -g` on the shapes of mrbc_discourse_census's app/ files.)
     def leading_dot(call)
       recv = call.receiver
       op = call.call_operator_loc
@@ -1263,10 +1264,10 @@ module MrbcRb
         # A negative literal needs the token after it to be built (see #continuation_line).
         @leading_dot[recv] = op.start_line if recv.location.slice.start_with?('-')
       when Prism::NilNode, Prism::TrueNode, Prism::FalseNode, Prism::SelfNode, Prism::SymbolNode,
-           Prism::InstanceVariableReadNode, Prism::GlobalVariableReadNode, Prism::ArrayNode, Prism::HashNode,
+           Prism::InstanceVariableReadNode, Prism::ClassVariableReadNode, Prism::GlobalVariableReadNode, Prism::ArrayNode, Prism::HashNode,
            Prism::RegularExpressionNode, Prism::InterpolatedRegularExpressionNode, Prism::MatchLastLineNode, Prism::InterpolatedMatchLastLineNode # built at the closing delimiter, like `)`
         nil
-      when Prism::LocalVariableReadNode, Prism::ConstantReadNode, Prism::StringNode, Prism::ConstantPathNode
+      when Prism::LocalVariableReadNode, Prism::ConstantReadNode, Prism::StringNode, Prism::InterpolatedStringNode, Prism::ConstantPathNode
         @leading_dot[recv] = op.start_line
       when Prism::CallNode
         # A call with a block ends in its `}` or `end`: it is built without the next token, like one ending in `)`.

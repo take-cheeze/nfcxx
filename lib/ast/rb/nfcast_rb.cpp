@@ -223,10 +223,22 @@ struct Expr {
 // Builder). The tail calls need the compiler's sibling-call optimization (-O2, or -foptimize-sibling-calls, which
 // scripts/nfcast-rb-build.rb passes); without it a run is a recursion, as deep as the statements between two backward
 // gotos.
+// Every statement's work is a step: a function of this one type, so the step of one statement can tail-call the step of the
+// next with [[clang::musttail]] (NFCAST_RB_TAIL), which clang requires to be a jump. A virtual exec could not be: its callee's
+// implicit `this` (Stmt*) differs from the caller's (the derived type), and clang rejects that signature.
+// Clang guarantees the tail calls; GCC has no such attribute, so there they rest on -foptimize-sibling-calls.
+#if defined(__clang__)
+#define NFCAST_RB_TAIL [[clang::musttail]]
+#else
+#define NFCAST_RB_TAIL
+#endif
+struct Stmt;
+using StepFn = Stmt* (*)(Stmt*, Frame&);
 struct Stmt {
   Stmt* next = nullptr;
+  StepFn step;
+  explicit Stmt(StepFn s) : step(s) {}
   virtual ~Stmt() = default;
-  virtual Stmt* exec(Frame& f) = 0;
 };
 
 struct Fn {
@@ -285,14 +297,15 @@ static u64 call_native(void* p, const u64* a, int n) {
 // A _setjmp statement returns kSetjmp with itself in f.sj_pending: the rest of the call runs from setjmp_at.
 static void setjmp_at(Frame& f, SetjmpStmt* st);
 struct Marker final : Stmt {
-  Stmt* exec(Frame&) override { return nullptr; }
+  Marker() : Stmt(&run) {}
+  static Stmt* run(Stmt*, Frame&) { return nullptr; }
 };
 static Marker g_setjmp_marker;
 static Stmt* const kSetjmp = &g_setjmp_marker;
 
 static void run_from(Frame& f, Stmt* s) {
   while (s) {
-    s = s->exec(f);
+    s = s->step(s, f);
     if (s == kSetjmp) {
       setjmp_at(f, f.sj_pending);
       return;
@@ -756,30 +769,33 @@ template <class E>
 struct SetRegT final : Stmt {  // (let %r E), (set %r E)
   unsigned i;
   E e;
-  SetRegT(E&& x, unsigned r) : i(r), e(std::move(x)) {}
-  Stmt* exec(Frame& f) override {
-    f.regs[i] = e.E::eval(f);
-    return next->exec(f);
+  SetRegT(E&& x, unsigned r) : Stmt(&run), i(r), e(std::move(x)) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    auto* self = static_cast<SetRegT*>(s);
+    f.regs[self->i] = self->e.E::eval(f);
+    NFCAST_RB_TAIL return self->next->step(self->next, f);
   }
 };
 template <class E>
 struct EvalT final : Stmt {  // (eval E)
   E e;
-  explicit EvalT(E&& x) : e(std::move(x)) {}
-  Stmt* exec(Frame& f) override {
-    e.E::eval(f);
-    return next->exec(f);
+  explicit EvalT(E&& x) : Stmt(&run), e(std::move(x)) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    auto* self = static_cast<EvalT*>(s);
+    self->e.E::eval(f);
+    NFCAST_RB_TAIL return self->next->step(self->next, f);
   }
 };
 template <class E>
 struct StoreSlotT final : Stmt {  // (store long|ptr|double ADDR E), ADDR a constant offset into the frame's slots
   std::size_t off;
   E e;
-  StoreSlotT(E&& x, std::size_t o) : off(o), e(std::move(x)) {}
-  Stmt* exec(Frame& f) override {
-    u64 v = e.E::eval(f);
-    std::memcpy(f.slots + off, &v, 8);
-    return next->exec(f);
+  StoreSlotT(E&& x, std::size_t o) : Stmt(&run), off(o), e(std::move(x)) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    auto* self = static_cast<StoreSlotT*>(s);
+    u64 v = self->e.E::eval(f);
+    std::memcpy(f.slots + self->off, &v, 8);
+    NFCAST_RB_TAIL return self->next->step(self->next, f);
   }
 };
 template <class E>
@@ -787,44 +803,54 @@ struct StoreRegOffT final : Stmt {  // (store long|ptr|double (offset %r k) E)
   unsigned reg;
   i64 k;
   E e;
-  StoreRegOffT(E&& x, unsigned r, i64 n) : reg(r), k(n), e(std::move(x)) {}
-  Stmt* exec(Frame& f) override {
-    u64 v = e.E::eval(f);
-    std::memcpy(reinterpret_cast<void*>(f.regs[reg] + static_cast<u64>(k)), &v, 8);
-    return next->exec(f);
+  StoreRegOffT(E&& x, unsigned r, i64 n) : Stmt(&run), reg(r), k(n), e(std::move(x)) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    auto* self = static_cast<StoreRegOffT*>(s);
+    u64 v = self->e.E::eval(f);
+    std::memcpy(reinterpret_cast<void*>(f.regs[self->reg] + static_cast<u64>(self->k)), &v, 8);
+    NFCAST_RB_TAIL return self->next->step(self->next, f);
   }
 };
 struct Store final : Stmt {
   Rep r;
   std::unique_ptr<Expr> addr, val;
-  Store(Rep rep, std::unique_ptr<Expr> a, std::unique_ptr<Expr> v) : r(rep), addr(std::move(a)), val(std::move(v)) {}
-  Stmt* exec(Frame& f) override {
-    u64 v = val->eval(f);
-    store_rep(r, reinterpret_cast<void*>(addr->eval(f)), v);
-    return next->exec(f);
+  Store(Rep rep, std::unique_ptr<Expr> a, std::unique_ptr<Expr> v)
+      : Stmt(&run), r(rep), addr(std::move(a)), val(std::move(v)) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    auto* self = static_cast<Store*>(s);
+    u64 v = self->val->eval(f);
+    store_rep(self->r, reinterpret_cast<void*>(self->addr->eval(f)), v);
+    NFCAST_RB_TAIL return self->next->step(self->next, f);
   }
 };
 // (if C (then ...) (else ...)): the arms are the first statements of the blocks, or where an empty one leads
 struct Branch : Stmt {
   Stmt* then_ = nullptr;
   Stmt* else_ = nullptr;
+  explicit Branch(StepFn s) : Stmt(s) {}
 };
 template <class E>
 struct BranchT final : Branch {
   E e;
-  explicit BranchT(E&& x) : e(std::move(x)) {}
-  Stmt* exec(Frame& f) override { return (e.E::eval(f) ? then_ : else_)->exec(f); }
+  explicit BranchT(E&& x) : Branch(&run), e(std::move(x)) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    auto* self = static_cast<BranchT*>(s);
+    Stmt* arm = self->e.E::eval(f) ? self->then_ : self->else_;
+    NFCAST_RB_TAIL return arm->step(arm, f);
+  }
 };
 // (let %r E) (if %r ...): the register set and the branch taken in one statement
 template <class E>
 struct SetBranchT final : Branch {
   unsigned i;
   E e;
-  SetBranchT(E&& x, unsigned r) : i(r), e(std::move(x)) {}
-  Stmt* exec(Frame& f) override {
-    u64 v = e.E::eval(f);
-    f.regs[i] = v;
-    return (v ? then_ : else_)->exec(f);
+  SetBranchT(E&& x, unsigned r) : Branch(&run), i(r), e(std::move(x)) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    auto* self = static_cast<SetBranchT*>(s);
+    u64 v = self->e.E::eval(f);
+    f.regs[self->i] = v;
+    Stmt* arm = v ? self->then_ : self->else_;
+    NFCAST_RB_TAIL return arm->step(arm, f);
   }
 };
 template <class E, class C>
@@ -832,10 +858,12 @@ struct LoadBranchT final : Branch {
   unsigned i;
   E e;
   C c;
-  LoadBranchT(E&& x, C&& y, unsigned r) : i(r), e(std::move(x)), c(std::move(y)) {}
-  Stmt* exec(Frame& f) override {
-    f.regs[i] = e.E::eval(f);
-    return (c.C::eval(f) ? then_ : else_)->exec(f);
+  LoadBranchT(E&& x, C&& y, unsigned r) : Branch(&run), i(r), e(std::move(x)), c(std::move(y)) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    auto* self = static_cast<LoadBranchT*>(s);
+    f.regs[self->i] = self->e.E::eval(f);
+    Stmt* arm = self->c.C::eval(f) ? self->then_ : self->else_;
+    NFCAST_RB_TAIL return arm->step(arm, f);
   }
 };
 static bool osr_back_edge(Fn* fn, int label, Frame& f);
@@ -847,17 +875,24 @@ struct Goto final : Stmt {
   Stmt* to = nullptr;
   Fn* fn = nullptr;
   int label = 0;  // Builder's number of the label
-  Stmt* exec(Frame& f) override { return osr_back_edge(fn, label, f) ? nullptr : to; }
+  Goto() : Stmt(&run) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    auto* self = static_cast<Goto*>(s);
+    return osr_back_edge(self->fn, self->label, f) ? nullptr : self->to;
+  }
 };
 // Where a function's statements run out: it returns. Every link that would lead nowhere leads here.
 struct End final : Stmt {
-  Stmt* exec(Frame&) override { return nullptr; }
+  End() : Stmt(&run) {}
+  static Stmt* run(Stmt*, Frame&) { return nullptr; }
 };
 static End g_end;
 struct Return final : Stmt {
   std::unique_ptr<Expr> x;  // null for (return)
-  Stmt* exec(Frame& f) override {
-    if (x) f.ret = x->eval(f);
+  Return() : Stmt(&run) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    auto* self = static_cast<Return*>(s);
+    if (self->x) f.ret = self->x->eval(f);
     return nullptr;
   }
 };
@@ -875,8 +910,9 @@ struct Return final : Stmt {
 struct SetjmpStmt final : Stmt {
   unsigned reg = 0;
   std::unique_ptr<Expr> buf;
-  Stmt* exec(Frame& f) override {
-    f.sj_pending = this;
+  SetjmpStmt() : Stmt(&run) {}
+  static Stmt* run(Stmt* s, Frame& f) {
+    f.sj_pending = static_cast<SetjmpStmt*>(s);
     return kSetjmp;
   }
 };
