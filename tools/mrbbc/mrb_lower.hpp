@@ -53,6 +53,9 @@ struct LowerOptions {
   bool ver_regions = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
+  // --direct-static-sends: a self call of a name the program defines once in its class binds to that method with no lookup
+  // (direct_static_target's proof in mrb_lower.cpp). Off by default; the count of such sends goes to stderr.
+  bool direct_static_sends = false;
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
   // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
   bool flat_dispatch = false;
@@ -79,6 +82,7 @@ struct LowerOptions {
   // interpreter does for any program. The method and block numbers are those of the program lowered without it.
   bool world_enter = false;
   std::vector<std::string> keep_names;
+  std::vector<std::string> entry_points;  // Owner#method roots with guarded native entries
   // --module=METHOD_BASE,BLOCK_BASE: an open-world module, one of several lowered apart and loaded into one runtime
   // (nfcast-rb's World; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"). Its method numbers start at
   // method_base and its block numbers at block_base (past the numbers of the modules loaded before it); a send of a name it

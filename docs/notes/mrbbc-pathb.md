@@ -4353,7 +4353,8 @@ the block, a nested and an anonymous class, a subclass of a Data class and of a 
 class or module: a constant that a CLASS or MODULE names, or that a SETCONST sets to what a Class.new, Module.new,
 Struct.new or Data.define site makes (`Shared::type_names`; R[a] the GETCONST or the last name of a GETMCNST, no jump into
 the instructions between it and the call), or self in a class or module body (not a `class << obj` one) or in a class
-block (LOADSELF R[a], or the self call). The block is a class block (its defs are methods of the receiver, its bare
+block (LOADSELF R[a], or the self call). This also covers a literal eval nested inside a known class eval block.
+The block is a class block (its defs are methods of the receiver, its bare
 private/protected/public/module_function its own mode, define_method and attr_* the receiver's), and `mrbbc_eval_blk` runs
 it with the receiver as self (and as its argument; the _exec forms give it the call's arguments): NoMethodError when the
 receiver is not a class or module, NotImplementedError for a builtin class. The call's value is the block's, a `break`'s

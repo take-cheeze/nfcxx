@@ -1,6 +1,8 @@
 // nfceval host test: exit status 0 when every check passes. Run by tests/eval/run.sh, which sets
 // NFCEVAL_CACHE, NFCXX, NFCXX_BACKEND and passes the include directory of vec3.hpp as argv[1].
 #include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
 #include <string>
 
 // The library is a separate translation unit (lib/eval/nfceval.cpp, linked by tests/eval/run.sh), or, in
@@ -40,6 +42,7 @@ static int run_tests(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::string inc = argc > 1 ? argv[1] : ".";
   nfceval::Engine eng;
+  std::printf("-- route: %s\n", eng.route() == nfceval::Engine::Route::qbemir ? "qbemir (in process)" : "shared object");
   eng.add_flag("-I" + inc);
   eng.include("<vector>");
   eng.include("<stdexcept>");
@@ -140,6 +143,11 @@ static int run_tests(int argc, char** argv) {
     eng2.bind_method("Counter_bump", &Counter::bump);
     CHECK(eng2.eval<int>("counter * 2") == 42);
     CHECK(eng2.compiles() == 0 && eng2.loads() == 1);
+    // qbemir: the machine code too comes from the cache (the first engine's call saved it), nothing compiled by MIR
+    if (eng2.route() == nfceval::Engine::Route::qbemir) {
+      CHECK(eng2.jit_cached() > 0 && eng2.jit_compiled() == 0);
+      if (eng2.jit_compiled() != 0) std::printf("qbemir: %lu cached, %lu compiled\n", eng2.jit_cached(), eng2.jit_compiled());
+    }
   }
 
   std::printf("-- compile error: exception with the compiler's output, snippet line numbers\n");
@@ -196,6 +204,27 @@ static int run_tests(int argc, char** argv) {
   }
   CHECK(got);
 
+  // A bound host function throws through the snippet's frames: Path B's code (a shared object, or qbemir's in process, with its
+  // unwind tables registered) unwinds with the host's own runtime. The gcc backend's snippets use EDG's runtime (docs/notes/eval.md).
+  const char* be = std::getenv("NFCXX_BACKEND");
+  if (!(be && std::string(be) == "gcc")) {
+    std::printf("-- exception thrown by a bound host function, caught in the snippet or passed on as RuntimeError\n");
+    eng.bind_fn("host_throw", [](int v) -> int {
+      if (v > 0) throw std::runtime_error("thrown by the host");
+      return v;
+    });
+    CHECK(eng.eval<int>("struct D { int& c; ~D() { ++c; } }; int n = 0; try { D d{n}; return host_throw(1); }"
+                        " catch (const std::runtime_error& e) { return std::string(e.what()) == \"thrown by the host\" ? 10 + n : 0; }") == 11);
+    got = false;
+    try {
+      eng.eval<int>("host_throw(2)");
+    } catch (const nfceval::RuntimeError& e) {
+      got = std::string(e.what()) == "thrown by the host";
+    }
+    CHECK(got);
+    eng.unbind("host_throw");
+  }
+
   std::printf("-- rebinding: same name, new object (same type: no recompile), then a different type\n");
   int other = 1000;
   eng.bind("counter", other);
@@ -248,6 +277,51 @@ static int run_tests(int argc, char** argv) {
     e3.add_flag("-I" + inc);
     e3.prelude("struct G { int v; G() : v(11) {} ~G() {} }; static G g_global; static int helper(int x) { return x + g_global.v; }");
     CHECK(e3.eval<int>("helper(1)") == 12);
+  }
+
+  std::printf("-- forget: the snippet's static destructors run now, and a later eval loads it again\n");
+  {
+    nfceval::Engine e4;
+    int dtors = 0;
+    e4.bind("dtors", dtors);
+    const char* snip = "struct D { int* p; ~D() { ++*p; } }; static D d{&dtors}; return 5;";
+    CHECK(e4.eval<int>(snip) == 5);
+    CHECK(dtors == 0);
+    unsigned n = e4.loads();
+    CHECK(e4.forget<int>(snip));
+    CHECK(dtors == 1);
+    CHECK(!e4.forget<int>(snip));  // not loaded any more
+    CHECK(e4.eval<int>(snip) == 5);
+    CHECK(e4.loads() == n + 1);
+    CHECK(e4.forget<int>(snip));
+    CHECK(dtors == 2);
+    CHECK(e4.loaded() == 0 && e4.forgotten() == 2);
+
+    std::printf("-- set_max_loaded: the least recently used snippets beyond the limit are forgotten\n");
+    e4.set_max_loaded(2);
+    CHECK(e4.eval<int>("return 1;") == 1);
+    CHECK(e4.eval<int>("return 2;") == 2);
+    CHECK(e4.eval<int>("return 1;") == 1);
+    CHECK(e4.eval<int>("return 3;") == 3);  // "return 2;" goes
+    CHECK(e4.loaded() == 2 && e4.forgotten() == 3);
+    n = e4.loads();
+    CHECK(e4.eval<int>("return 1;") == 1);
+    CHECK(e4.loads() == n);
+    CHECK(e4.eval<int>("return 2;") == 2);
+    CHECK(e4.loads() == n + 1);
+    CHECK(e4.eval<int>(snip) == 5);  // its destructor runs when it is forgotten in turn
+    CHECK(e4.eval<int>("return 4;") == 4);
+    CHECK(e4.eval<int>("return 5;") == 5);
+    CHECK(dtors == 3);
+
+    if (e4.route() == nfceval::Engine::Route::qbemir) {
+      std::printf("-- forget, qbemir: code that registers a thread_local destructor stays loaded\n");
+      const char* tl = "struct D { int* p; ~D() { ++*p; } }; static thread_local D t{&dtors}; return t.p == &dtors;";
+      e4.set_max_loaded(0);
+      CHECK(e4.eval<bool>(tl));
+      CHECK(!e4.forget<bool>(tl));
+      CHECK(e4.eval<bool>(tl));
+    }
   }
 
   if (failures) std::printf("%d check(s) failed\n", failures);

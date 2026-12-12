@@ -58,6 +58,9 @@ run_one() {
   cp "${files[@]}" "$w/cruby/"
   cp "$ext"/*.h "$w/cruby/" 2>/dev/null || true
   # the extension's directory is on the include path too: a source that includes a sibling directory's header (json's generator)
+  # CPPFLAGS too: mkmf compiles a C++ source (.cc) with CXXFLAGS and CPPFLAGS, not CFLAGS
+  # a C++ source needs the C++ runtime's library (the gem's extconf has have_library('stdc++'), which is this flag)
+  # its directory is an rpath too: CRuby's own loader (nix) does not search the system's libraries
   local cxxlib=""
   for c in "${files[@]}"; do case "$c" in *.cc|*.cpp) cxxlib="\$LIBS << ' -lstdc++'; \$LDFLAGS << ' -Wl,-rpath,$(dirname "$(c++ -print-file-name=libstdc++.so.6)")'" ;; esac; done
   printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\n\$CPPFLAGS << ' -I%s'\n%s\n\$LIBS << ' %s'\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "$(cd "$ext" && pwd)" "$cxxlib" "${xlibs[*]}" "$init" > "$w/cruby/extconf.rb"

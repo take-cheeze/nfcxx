@@ -1,0 +1,1 @@
+- `mrbbc_lower --direct-static-sends`: a self call of a name the program defines once, in a class's method of that class, binds to the method with no lookup, unless the program can redefine or subclass it (aliases, define_method, singleton defs, subclasses, refinements and prepends all keep the dispatch). CI runs the lowering suite with the flag on the Wio firmware's flags.

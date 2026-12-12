@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.25)
+project(graph_fail LANGUAGES NONE)
+# A failure in a deferred check: the commands after it, which nfcast-cmake may have started ahead, never show.
+execute_process(COMMAND sh -c "sleep 0.1; exit 1" RESULT_VARIABLE rc)
+message("rc=${rc}")
+if(rc)
+  message(FATAL_ERROR "step failed with ${rc}")
+endif()
+execute_process(COMMAND sh -c "echo never >&2")
+message("never")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/never.txt x)

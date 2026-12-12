@@ -1,0 +1,57 @@
+# Landing pads in a tiered function (tests/qbe-mir/sljit/tier-host.cpp): $catchrec recurses n deep and calls $thrower,
+# native C++ in the host, at the bottom, which throws an int. Each level's call has a pad that catches it: the level k
+# returns the value plus 1000 * k, and the others rethrow it. When tiering makes catchrec's MIR code during a call, the
+# frames above stay in its sljit code and the deeper calls run MIR's, so the exception lands in either version, and
+# passes through both on its way there. The result: the value + 1000 * k + (n - k).
+
+export
+function l $catchrec(l %n, l %x, l %k) {
+@start
+	ehtype 1 $_ZTIi
+	%z =w ceql %n, 0
+	jnz %z, @bottom, @deeper
+@bottom
+	%r =l call $thrower(l %x)
+	ret %r
+@deeper
+	ehunwind @pad
+	%m =l sub %n, 1
+	%y =l add %x, 1
+	%r1 =l call $catchrec(l %m, l %y, l %k)
+	%r2 =l add %r1, 1
+	ret %r2
+@pad
+	ehpad 0 1
+	%e =l ehptr
+	%s =l ehsel
+	%c =w ceql %s, 1
+	jnz %c, @catch, @resume
+@resume
+	call $_Unwind_Resume(l %e)
+	hlt
+@catch
+	ehunwind 0
+	%p =l call $__cxa_begin_catch(l %e)
+	%h =w ceql %n, %k
+	jnz %h, @here, @again
+@here
+	ehunwind 0
+	%v =w loadsw %p
+	%vl =l extsw %v
+	call $__cxa_end_catch()
+	%w =l mul %n, 1000
+	%res =l add %vl, %w
+	ret %res
+@again
+	ehunwind @endpad
+	call $__cxa_rethrow()
+	hlt
+@endpad
+	ehpad 1
+	%e2 =l ehptr
+	call $__cxa_end_catch()
+	jmp @resume2
+@resume2
+	call $_Unwind_Resume(l %e2)
+	hlt
+}

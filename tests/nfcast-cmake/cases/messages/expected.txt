@@ -1,0 +1,40 @@
+plain concatenated args
+notice
+CMake Warning at CMakeLists.txt:6 (message):
+  a warning
+
+  with two lines
+
+
+CMake Warning (dev) at CMakeLists.txt:7 (message):
+  for developers
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Deprecation Warning at CMakeLists.txt:8 (message):
+  old stuff
+
+
+
+CMake Warning at wrap.cmake:1 (message):
+  aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo
+  pppp qqqq rrrr ssss tttt uuuu vvvv.  Two spaces and a
+  verylongwordthatgoesonandonandonandonandonandonandonandonandonandonandonandonandonandonandon
+  end
+
+    preformatted   line kept
+
+  next para
+Call Stack (most recent call first):
+  CMakeLists.txt:13 (include)
+
+
+x  y   z
+end
+CMake Warning at CMakeLists.txt:16 (message):
+  from inner
+Call Stack (most recent call first):
+  CMakeLists.txt:19 (inner)
+  CMakeLists.txt:22 (outer)
+  CMakeLists.txt:24 (top)
+
+
