@@ -14847,6 +14847,8 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
   }
   if (mode != NULL) set_def_mode(d, mode);
   rc_push_item(dst, sym_value(intern(s)));
+  rc_dec_value(roots[0]);  /* the call's roots (counted while it runs, as mrbbc_dm_call's) */
+  rc_dec_value(roots[1]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -14879,6 +14881,7 @@ void mrbbc_dm_call(MV *ret, MV *argv, const MV *blk, long argc, long kw) {
   MV roots[DM_ROOTS];
   MrbbcGCFrame frame, live;
   MV *home, *made;
+  long i;
   if (pending_dm_proc == NULL) mrbbc_raise("NotImplementedError", "a define_method body was called without its lookup");
   mrbbc_gc_enter(&frame, roots, DM_ROOTS);
   rc_push_item(&roots[0], *pending_dm_proc);
@@ -14906,6 +14909,9 @@ void mrbbc_dm_call(MV *ret, MV *argv, const MV *blk, long argc, long kw) {
     unwind_pending = 0;
     unwind_break = 0;
   }
+  /* the call's roots hold a count while the call runs (a frame's references are edges): released here, so a define_method
+   * called many times does not count the block (its definition holds its one count, rc_set_item) once more per call */
+  for (i = 0; i < DM_ROOTS; i++) rc_dec_value(roots[i]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -22929,6 +22935,9 @@ static int rc_scope_obj;
 static const void **rc_edges;
 static size_t rc_edges_n, rc_edges_cap;
 static void rc_edge(const void *p) {
+  /* a class is not counted (its pointers are uncounted by policy: the class lives on as the constant or method that holds it,
+   * and tracing keeps it while it is reachable), so a frame or object that holds it is no edge the verifier checks */
+  if (HDR(p)->kind == GC_CLS) return;
   if (rc_edges_n == rc_edges_cap) {
     rc_edges_cap = rc_edges_cap == 0 ? 1024 : rc_edges_cap * 2;
     rc_edges = realloc(rc_edges, rc_edges_cap * sizeof *rc_edges);
