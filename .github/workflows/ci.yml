@@ -926,7 +926,7 @@ jobs:
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
     # the value-8 leg runs every lowering pass and the nfcast-rb suite (with its multi-module checks): about 30 minutes
-    timeout-minutes: ${{ matrix.arm && 45 || 40 }}
+    timeout-minutes: ${{ matrix.arm && 60 || 40 }}
     env:
       RUBY_YJIT_ENABLE: "1"
     strategy:
