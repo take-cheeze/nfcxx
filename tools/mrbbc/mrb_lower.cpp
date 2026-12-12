@@ -593,6 +593,11 @@ struct Ctx {
   // Methods specialized by argument types (spec_site): the name of the call being lowered and its arguments' facts
   std::string spec_name;
   std::vector<int> spec_tys;
+  // A typed native's send (typed_direct_prepare): the instruction it is at (SIZE_MAX: none), the symbol of its entry point and
+  // the parameter types
+  std::size_t typed_pc = SIZE_MAX;
+  std::string typed_sym;
+  std::vector<std::string> typed_params;
   // its arguments held unboxed (spec_farg_*), whether emit_method_branches took them and its argument vector; and in an entry
   // that takes Float parameters unboxed, what its leave hands back to the caller (spec_farg_take)
   std::vector<SpecFarg> spec_fargs;
@@ -664,6 +669,8 @@ bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = false;  // --direct-static-sends (direct_static_target)
+bool g_typed_direct = false;  // --typed-direct-natives (typed_direct_prepare)
+const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
 bool g_no_flt_inline = false;
@@ -737,11 +744,31 @@ std::string word_is_int(Ctx &c, const std::string &w) {
 
 // Type facts (type_facts, above lower_irep): what the lowering has proved of a register's value before an instruction.
 // kTySmall is a small integer (the layout's unboxed one: the low bit set in a word layout, the tag MRBBC_INT in layout 16),
-// kTyInt any Integer (a small one, a boxed one or a Bignum), kTyFlt a Float. 0 (kTyNone) is nothing proved.
-enum TyK : int { kTyNone = 0, kTyInt = 1, kTySmall = 2, kTyFlt = 3 };
+// kTyInt any Integer (a small one, a boxed one or a Bignum), kTyFlt a Float, kTyBool true or false. From kTyObj on, a
+// program class's instance (ty_inst) or class object (ty_cls), by the class's index in g_fact_classes. 0 (kTyNone) is
+// nothing proved.
+enum TyK : int { kTyNone = 0, kTyInt = 1, kTySmall = 2, kTyFlt = 3, kTyBool = 4, kTyObj = 8 };
 bool ty_can_flt(int k) { return k == kTyNone || k == kTyFlt; }
-bool ty_can_int(int k) { return k != kTyFlt; }
-bool ty_num(int k) { return k != kTyNone; }
+bool ty_can_int(int k) { return k == kTyNone || k == kTyInt || k == kTySmall; }
+bool ty_num(int k) { return k == kTyInt || k == kTySmall || k == kTyFlt; }
+// The classes of the receiver-class facts, by scope ("A::B"): a fact names one by its index (type_class_prepare).
+std::vector<std::string> g_fact_classes;
+int fact_class(const std::string &scope) {
+  for (std::size_t i = 0; i < g_fact_classes.size(); ++i) {
+    if (g_fact_classes[i] == scope) return static_cast<int>(i);
+  }
+  g_fact_classes.push_back(scope);
+  return static_cast<int>(g_fact_classes.size()) - 1;
+}
+int ty_inst(int id) { return kTyObj + 2 * id; }
+int ty_cls(int id) { return kTyObj + 2 * id + 1; }
+bool ty_is_inst(int k) { return k >= kTyObj && (k - kTyObj) % 2 == 0; }
+bool ty_is_cls(int k) { return k >= kTyObj && (k - kTyObj) % 2 == 1; }
+// The sites whose fact the program proves (type_class_prepare; empty in module mode and when the program may rebind a
+// constant or a method at run time): a method body's self, a GETCONST's class object.
+std::map<const mrb::Irep *, int> g_self_fact;
+std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
+bool g_new_safe = false;  // Class#new of a class object gives an instance of it (type_class_prepare)
 
 // The type facts of the operator being lowered, in c.ty_a and c.ty_b for the scope's life.
 struct TyScope {
@@ -4688,6 +4715,136 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
   if (class_const && new_with_arg) sh.direct_disabled = true;  // Class.new(superclass): a subclass of any class
 }
 
+// Receiver-class facts (type_facts): the sites the program proves to hold a class's instance or class object. The proofs:
+//  - self in a method defined directly in a class body (instance_defs): an instance of that class. A def's method runs only
+//    on a receiver of its class (the lookup and UnboundMethod#bind check kind_of), so this holds for every subclass too;
+//  - a GETCONST at the top level of a name the program declares once, as a top-level class: the class object (a constant
+//    the program assigns, or a module, is not one);
+//  - Class#new of a class object: an instance of it, while the program defines or aliases no `new`.
+// Any program that can rebind a method or a constant at run time (the list below) has no facts at all.
+void type_class_prepare(Shared &sh, const mrb::Irep &root) {
+  g_self_fact.clear();
+  g_const_fact.clear();
+  g_new_safe = false;
+  if (g_module_mode) return;
+  static const std::set<std::string> rebinding = {
+      "eval",       "instance_eval", "class_eval", "module_eval", "class_exec", "module_exec", "instance_exec", "const_set",
+      "remove_const", "const_missing", "refine",  "using",       "prepend",    "extend",      "remove_method", "undef_method",
+      "alias_method", "singleton_class", "define_method", "define_singleton_method", "send", "__send__", "public_send"};
+  std::vector<const mrb::Irep *> all;
+  std::vector<const mrb::Irep *> todo{&root};
+  while (!todo.empty()) {
+    const mrb::Irep *irep = todo.back();
+    todo.pop_back();
+    all.push_back(irep);
+    for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
+  }
+  auto scope_of = [&](const mrb::Irep *irep) {
+    const auto it = sh.lexical.find(irep);
+    std::string scope = it == sh.lexical.end() ? std::string() : it->second;
+    for (char &ch : scope) {
+      if (ch == '|') ch = ':';
+    }
+    return scope;
+  };
+  std::set<std::string> class_full, module_full, assigned;  // full names; a last name the program assigns or reopens as a module
+  std::vector<std::pair<const mrb::Irep *, std::vector<mrb::Insn>>> decoded;
+  for (const mrb::Irep *irep : all) {
+    std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+    const std::string scope = scope_of(irep);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
+          in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
+        if (rebinding.count(sym_at(*irep, in.args[1], in.pc)) != 0) return;
+      }
+      if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
+        const std::string name = sym_at(*irep, in.args[1], in.pc);
+        const std::string full = scope.empty() ? name : scope + "::" + name;
+        // `class A::B`: the base is a constant chain loaded into R[a] just before the CLASS (the name is not the one scope)
+        bool chain = false;
+        for (std::size_t j = i; j-- > 0 && i - j <= 8;) {
+          if (insns[j].op == mrb::OP_GETMCNST && insns[j].args[0] == in.args[0]) chain = true;
+        }
+        if (in.op == mrb::OP_CLASS) class_full.insert(full);
+        else module_full.insert(full);
+        if (chain || in.op == mrb::OP_MODULE) assigned.insert(name);
+      }
+      if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) assigned.insert(sym_at(*irep, in.args[1], in.pc));
+    }
+    decoded.emplace_back(irep, std::move(insns));
+  }
+  auto last = [](const std::string &scope) {
+    const std::size_t p = scope.rfind(':');
+    return p == std::string::npos ? scope : scope.substr(p + 1);
+  };
+  // the self facts: a class body's instance method, of a class (not a module) the program declares once
+  for (const mrb::Irep *body : sh.instance_defs) {
+    if (sh.pruned.count(body) != 0) continue;
+    const std::string scope = scope_of(body);
+    if (scope.empty() || class_full.count(scope) == 0 || module_full.count(scope) != 0) continue;
+    if (assigned.count(last(scope)) != 0) continue;
+    g_self_fact[body] = ty_inst(fact_class(scope));
+  }
+  // the constants: a top-level class's name, read at the top level (a nested class of the same name does not shadow it there)
+  for (const auto &d : decoded) {
+    if (!scope_of(d.first).empty()) continue;
+    for (std::size_t i = 0; i < d.second.size(); ++i) {
+      const mrb::Insn &in = d.second[i];
+      if (in.op != mrb::OP_GETCONST) continue;
+      const std::string name = sym_at(*d.first, in.args[1], in.pc);
+      if (class_full.count(name) == 0 || module_full.count(name) != 0 || assigned.count(name) != 0) continue;
+      g_const_fact[{d.first, in.pc}] = ty_cls(fact_class(name));
+    }
+  }
+  // Class#new: the program defines no `new`, aliases none, and leaves Class's dispatch alone
+  g_new_safe = sh.defined.count("new") == 0 && sh.native_names.count("new") == 0 && sh.dm_id < 0 && sh.direct_no_bind.count("new") == 0;
+  for (const auto &a : sh.aliases) {
+    if (a.first == "new") g_new_safe = false;
+  }
+}
+
+// The typed native a send calls directly (--typed-direct-natives; emit_typed_direct): a SEND of a name the table gives an
+// owner's method, to a receiver the facts prove an instance of that owner, with one argument per parameter, each proved the
+// parameter's type (int64_t: a small Integer, double: a Float, bool: true or false). The name must be the table's alone: no
+// def, alias, native, define_method or run-time accessor of it anywhere in the program (the rules of direct_static_target).
+// Anything else keeps dispatch, so a wrong type raises from the boxed wrapper as the send does.
+void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+  c.typed_pc = SIZE_MAX;
+  if (!g_typed_direct || g_typed_natives == nullptr || in.op != mrb::OP_SEND) return;
+  const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+  if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
+  const auto rf = facts.find(in.args.at(0));
+  if (rf == facts.end() || !ty_is_inst(rf->second)) return;
+  const std::string owner = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
+  const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
+  const TypedNative *row = nullptr;
+  for (const TypedNative &t : *g_typed_natives) {
+    if (t.owner == owner && t.method == name) row = &t;
+  }
+  if (row == nullptr || row->params.size() != n) return;
+  if (sh.defined.count(name) != 0 || sh.methods_named.count(name) != 0 ||
+      sh.direct_no_bind.count(name) != 0 || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.direct_disabled)
+    return;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return;
+  }
+  for (const auto &acc : sh.accessors) {
+    if (acc.second.first == name) return;
+  }
+  std::vector<std::string> params;
+  for (unsigned i = 1; i <= n; ++i) {
+    const std::string &t = row->params[i - 1];
+    const int want = t == "int64_t" ? kTySmall : t == "double" ? kTyFlt : t == "bool" ? kTyBool : kTyNone;
+    const auto f = facts.find(in.args.at(0) + i);
+    if (want == kTyNone || f == facts.end() || f->second != want) return;
+    params.push_back(t);
+  }
+  c.typed_pc = in.pc;
+  c.typed_sym = row->symbol;
+  c.typed_params = params;
+}
+
 // The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
 int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
   if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
@@ -4715,12 +4872,49 @@ int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name
   return m;
 }
 
+// The typed native's direct call (typed_direct_prepare): nfcx_shim_<symbol>(ret, self, args...) with each argument unboxed by
+// its proof (a small Integer's word, a Float's double, a bool's word), the result written to R[a] and the unwind check a
+// dispatched send takes. Receiver and arguments are the registers of the send (R[a] and R[a+1..]).
+void emit_typed_direct(Ctx &c, const mrb::Insn &in, unsigned a) {
+  (void)in;
+  std::string call = "(eval (call void &\"nfcx_shim_" + c.typed_sym + "\" " + c.reg(a) + " " + c.reg(a);
+  for (std::size_t i = 0; i < c.typed_params.size(); ++i) {
+    const std::string addr = c.reg(a + 1 + static_cast<unsigned>(i));
+    const std::string &t = c.typed_params[i];
+    std::string v = c.fresh();
+    if (t == "double") {
+      v = flt_load(c, addr);
+    } else if (t == "bool") {
+      // true is the word 20 (word_of_tag), the tag byte in the 16-byte layout
+      if (word_layout()) {
+        const std::string w = load_word(c, addr);
+        c.line("(let " + v + " bool (eq " + wty() + " " + w + " " + wconst(word_of_tag(kTagTrue)) + "))");
+      } else {
+        v = tag_is(c, load_tag(c, addr), kTagTrue);
+      }
+    } else if (g_value_bytes == 8) {
+      // the small Integer's word, shifted down (the tag bit is its low bit)
+      const std::string w = load_word(c, addr);
+      c.line("(let " + v + " " + wty() + " (cshr " + wty() + " " + w + " " + wconst(1) + "))");
+    } else {
+      c.line("(let " + v + " long_long (call long_long &\"mrbbc_int_require\" " + addr + "))");
+    }
+    call += " " + v;
+  }
+  c.line(call + "))");
+  emit_unwind_check(c);
+}
+
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   auto refuse = [&](const std::string &why) {
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
   };
+  if (c.typed_pc == in.pc && mode == SendMode::kDirect && !has_blk) {
+    emit_typed_direct(c, in, a);
+    return;
+  }
   // a send's dispatch also reaches the program's top-level methods (kSend, kPublic): they are the program's defs too
   bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
@@ -7478,6 +7672,10 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   if (n == 0) return out;
   std::map<std::size_t, std::size_t> index;
   for (std::size_t i = 0; i < n; ++i) index[insns[i].pc] = i;
+  // what every entry of the body starts with: self (register 0) when the body is a class's instance method. Self does not
+  // change in a frame, so this holds at a pc that starts with nothing else proved too.
+  std::map<std::uint32_t, int> entry0;
+  if (const auto sf = g_self_fact.find(&irep); sf != g_self_fact.end()) entry0[0] = sf->second;
   // the registers a nested block may set (SETUPVAR's register, of any level)
   std::set<std::uint32_t> captured;
   std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
@@ -7537,10 +7735,12 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   // so that what follows them is joined in even where no modeled edge reaches them
   std::vector<std::size_t> work = {0};
   reached[0] = true;
+  in_facts[0] = entry0;
   for (std::size_t i = 0; i < n; ++i) {
     forced[i] = top.count(insns[i].pc) != 0;
     if (forced[i] && !reached[i]) {
       reached[i] = true;
+      in_facts[i] = entry0;
       work.push_back(i);
     }
   }
@@ -7563,11 +7763,11 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     const bool force = forced[j] || ranges(from_pc) != ranges(to_pc);
     if (!reached[j]) {
       reached[j] = true;
-      if (!force) in_facts[j] = f;
+      in_facts[j] = force ? entry0 : f;
       work.push_back(j);
       return;
     }
-    Facts joined;
+    Facts joined = force ? entry0 : Facts();
     if (!force) {
       for (const auto &e : in_facts[j]) {
         const int k = join(e.second, kind_of(f, e.first));
@@ -7599,6 +7799,11 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     } else if (in.op == mrb::OP_LOADI8 || in.op == mrb::OP_LOADINEG || in.op == mrb::OP_LOADI16 ||
                in.op == mrb::OP_LOADI32) {
       f[a] = kTyInt;  // outside the layout's small range
+    } else if (in.op == mrb::OP_LOADTRUE || in.op == mrb::OP_LOADFALSE) {
+      f[a] = kTyBool;
+    } else if (in.op == mrb::OP_LOADSELF) {
+      f.erase(a);
+      if (const auto sf = g_self_fact.find(&irep); sf != g_self_fact.end()) f[a] = sf->second;
     } else if (in.op == mrb::OP_LOADL) {
       f.erase(a);
       if (in.args.at(1) < irep.pool.size()) {
@@ -7611,8 +7816,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       const int k = kind_of(f, in.args.at(1));
       if (k != kTyNone) f[a] = k;
       else f.erase(a);
-    } else if (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADTRUE || in.op == mrb::OP_LOADFALSE ||
-               in.op == mrb::OP_LOADSELF || in.op == mrb::OP_LOADSYM || in.op == mrb::OP_STRING ||
+    } else if (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADSYM || in.op == mrb::OP_STRING ||
                in.op == mrb::OP_FSTRING || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_GETIV || in.op == mrb::OP_GETGV ||
                in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) {
       f.erase(a);  // runs no program code: only the written register changes
@@ -7635,11 +7839,22 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       const int r = stays_small(i, A, kTySmall) ? kTySmall : arith(A, kTySmall);
       if (r != kTyNone) f[a] = r;
       else f.erase(a);
+    } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && g_new_safe &&
+               ty_is_cls(kind_of(f, a)) && sym_at(irep, in.args[1], in.pc) == "new") {
+      // Class#new of a class object: an instance of that class (see type_class_prepare)
+      const int id = (kind_of(f, a) - kTyObj - 1) / 2;
+      forget_captured();
+      forget_from(a);
+      f[a] = ty_inst(id);
     } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
                in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB || in.op == mrb::OP_GETIDX || in.op == mrb::OP_SETIDX) {
       forget_captured();
       forget_from(a);
-    } else if (in.op == mrb::OP_STRCAT || in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST ||
+    } else if (in.op == mrb::OP_GETCONST) {
+      forget_captured();
+      f.erase(a);
+      if (const auto cf = g_const_fact.find({&irep, in.pc}); cf != g_const_fact.end()) f[a] = cf->second;
+    } else if (in.op == mrb::OP_STRCAT || in.op == mrb::OP_GETMCNST ||
                in.op == mrb::OP_GETCV || in.op == mrb::OP_GETSV) {
       forget_captured();
       f.erase(a);
@@ -7649,6 +7864,9 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       ends = true;
     } else if (in.op == mrb::OP_ENTER && seed != nullptr && i == 0) {
       f = *seed;
+      f.insert(entry0.begin(), entry0.end());
+    } else if (in.op == mrb::OP_ENTER) {
+      f = entry0;
     } else {
       f.clear();
     }
@@ -7663,7 +7881,8 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     if (i + 1 < n) merge(in.pc, insns[i + 1].pc, f);
   }
   for (std::size_t i = 0; i < n; ++i) {
-    if (reached[i] && !forced[i]) out[i] = in_facts[i];
+    // a forced pc's entry is the body's entry facts (self), the one join it takes: nothing else is proved there
+    if (reached[i]) out[i] = in_facts[i];
   }
   return out;
 }
@@ -14305,6 +14524,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.fret_meth = (fret_kind & kFretMeth) != 0;
     c.fret_acc = (fret_kind & kFretAcc) != 0;
     spec_site(c, in, tyf[idx]);  // (methods specialized by argument types)
+    typed_direct_prepare(c, sh, in, tyf[idx]);
     std::string fnew_done;
     if (fnew_site(idx)) {
       std::vector<std::pair<unsigned, Unboxed>> fargs;
@@ -17959,6 +18179,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
+  g_typed_direct = options.typed_direct_natives;
+  g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -17975,12 +18197,14 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  type_class_prepare(sh, module.root);
   // a body whose scan stops (a malformed operand past a refused instruction) is reported and the next body goes on
   auto scan = [&](const mrb::Irep &irep, const std::string &fname, Kind kind) {
     try {
@@ -17997,6 +18221,74 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   for (std::size_t k = 0; k < sh.classes.size(); ++k) scan(*sh.classes[k], "mrb_k" + std::to_string(k), Kind::Class);
   for (std::size_t b = 0; b < sh.blocks.size(); ++b) scan(*sh.blocks[b], "mrb_b" + std::to_string(g_block_base + static_cast<int>(b)), Kind::Block);
   if (functions != nullptr) *functions = 1 + sh.methods.size() + sh.classes.size() + sh.blocks.size();
+  return out;
+}
+
+// --report-facts: the receiver facts of every send in the program, one line each ("label pc NAME recv KIND"), from the same
+// analysis the lowering uses (type_facts after type_class_prepare). A test of the facts reads these lines.
+std::vector<std::string> report_facts(const mrb::Module &module, const LowerOptions &options) {
+  if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
+    throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
+  }
+  if (options.pointer_bytes != 8 && options.pointer_bytes != 4) throw std::runtime_error("the pointer size is 8 or 4 bytes");
+  g_value_bytes = options.value_bytes;
+  g_pointer_bytes = options.pointer_bytes;
+  g_direct_static_sends = options.direct_static_sends;
+  g_typed_direct = options.typed_direct_natives;
+  g_typed_natives = &options.typed_natives;
+  g_direct_sites.clear();
+  g_no_flt_inline = options.no_flt_inline;
+  g_sym_ids = options.sym_ids;
+  set_module_options(options);
+  Shared sh;
+  sh.dbg_filenames = &module.dbg_filenames;
+  sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
+  if (g_module_mode) sh.native_names.insert("initialize");
+  if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
+  setup_gems(sh, module, options);
+  collect(sh, module.root, Kind::Main, true, true, nullptr);
+  collect_define_methods(sh);
+  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  type_class_prepare(sh, module.root);
+  bool no_complex = false;
+  if (sh.gems != nullptr) {
+    for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
+  }
+  auto kind_name = [](int k) -> std::string {
+    switch (k) {
+      case kTyNone: return "none";
+      case kTyInt: return "int";
+      case kTySmall: return "small";
+      case kTyFlt: return "flt";
+      case kTyBool: return "bool";
+      default: break;
+    }
+    const int id = ty_is_inst(k) ? (k - kTyObj) / 2 : (k - kTyObj - 1) / 2;
+    return std::string(ty_is_inst(k) ? "inst:" : "cls:") + g_fact_classes.at(static_cast<std::size_t>(id));
+  };
+  std::vector<std::string> out;
+  std::function<void(const mrb::Irep &, const std::string &)> walk = [&](const mrb::Irep &irep, const std::string &label) {
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+    const TypeFacts tf = type_facts(irep, insns, no_complex, nullptr, nullptr);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SENDB && in.op != mrb::OP_SSEND &&
+          in.op != mrb::OP_SSEND0 && in.op != mrb::OP_SSENDB) {
+        continue;
+      }
+      // an SSEND's receiver is self (R0): its codegen loads no register for it
+      const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
+      const auto it = tf[i].find(self_send ? 0u : in.args[0]);
+      const int k = it == tf[i].end() ? static_cast<int>(kTyNone) : it->second;
+      out.push_back(label + " pc " + std::to_string(in.pc) + " " + sym_at(irep, in.args[1], in.pc) + " recv " + kind_name(k));
+    }
+    for (std::size_t r = 0; r < irep.reps.size(); ++r) {
+      const auto mn = sh.method_names.find(&irep.reps[r]);
+      walk(irep.reps[r], label + "/" + (mn == sh.method_names.end() ? std::to_string(r) : mn->second));
+    }
+  };
+  walk(module.root, "main");
   return out;
 }
 
@@ -18142,6 +18434,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
+  g_typed_direct = options.typed_direct_natives;
+  g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -18154,12 +18448,14 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  type_class_prepare(sh, module.root);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = g_method_base + static_cast<int>(m);
     std::string name;

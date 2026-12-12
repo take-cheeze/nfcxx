@@ -18,8 +18,20 @@ struct Refused : std::runtime_error {
 
 // The value layout of the registers: value_bytes 8 (a 64-bit tagged word, the default), 4 (a 32-bit word) or 16 (a tag
 // byte and an int64). The runtime must be built with the same MRBBC_VALUE (tests/mrbbc/runtime/mrbrt.h).
+// A typed native (tests/mrbbc/runtime/mruby_compat/gen_typed_natives.rb writes the table): the Ruby owner and method it
+// defines, the C symbol of its typed body (nfcx_typed_<symbol>), and its parameter types (int64_t, double, bool).
+struct TypedNative {
+  std::string owner, method, symbol;
+  std::vector<std::string> params;
+};
+
 struct LowerOptions {
   int value_bytes = 8;
+  // --typed-natives=FILE: the table of typed natives (gen_typed_natives.rb). Read and checked.
+  std::vector<TypedNative> typed_natives;
+  // --typed-direct-natives: a send the facts prove a typed native's call is a direct call of its C entry point
+  // (typed_direct_prepare). Off by default; needs typed_natives, and the program must link nfcx_shim_<symbol> (--shims).
+  bool typed_direct_natives = false;
   // Count the heap values a register copy stores (the runtime built with MRBBC_RC_VERIFY, the walking pool, value size 8):
   // each copy calls mrbbc_rc_inc_word on the word it stores, so the reference counts of the frame's values are kept.
   bool rc_counts = false;
@@ -121,6 +133,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
 // number of functions scanned.
 std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options = {},
                                          std::size_t *functions = nullptr);
+// --report-facts: the receiver facts of each send (one line per send; the analysis of the type facts, no output of IR).
+std::vector<std::string> report_facts(const mrb::Module &module, const LowerOptions &options = {});
 
 }  // namespace mrbbc
 

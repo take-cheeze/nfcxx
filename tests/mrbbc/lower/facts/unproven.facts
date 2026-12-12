@@ -1,0 +1,5 @@
+main pc 35 new recv cls:Plane
+main pc 44 ox recv none
+main pc 50 probe recv none
+main/probe pc 7 ox recv none
+main/2/assist pc 4 ox recv none

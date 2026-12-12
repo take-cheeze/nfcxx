@@ -1009,7 +1009,7 @@ static inline const char *mrb_string_value_cstr(mrb_state *M, mrb_value *v) {
  * called with the values read. NFCX_TYPED_NATIVE0(name) is the form without parameters. nfcx::direct<&nfcx_typed_name>(M,
  * self, a, b, c) runs the same body on native values. Parameter types are int64_t, double and bool only: any other is a
  * static_assert (see typed_param). */
-#ifdef __cplusplus
+#if defined(__cplusplus) && __cplusplus >= 201703L  /* auto template parameters: C++17 only */
 #define NFCX_UNPAREN(...) __VA_ARGS__
 #define NFCX_COMMA ,
 #define NFCX_TYPED_NATIVE_IMPL(name, comma, plist)                                                      \
@@ -1019,6 +1019,17 @@ static inline const char *mrb_string_value_cstr(mrb_state *M, mrb_value *v) {
   mrb_value nfcx_typed_##name(mrb_state *M, mrb_value self comma plist)
 #define NFCX_TYPED_NATIVE(name, params) NFCX_TYPED_NATIVE_IMPL(name, NFCX_COMMA, NFCX_UNPAREN params)
 #define NFCX_TYPED_NATIVE0(name) NFCX_TYPED_NATIVE_IMPL(name, , )
+
+/* The registered form: NFCX_TYPED_NATIVE_IN(name, "Owner", "method", (int64_t a)) { body } also defines nfcx_typed_decl_name, the
+ * Ruby owner and method names. gen_typed_natives.rb reads these declarations from the sources into the table the lowerer takes
+ * (--typed-natives). The C name comes first because a string literal cannot name a C symbol. */
+struct nfcx_typed_decl {
+  const char *owner;
+  const char *method;
+};
+#define NFCX_TYPED_NATIVE_IN(name, owner, method, params)           \
+  inline constexpr nfcx_typed_decl nfcx_typed_decl_##name = {owner, method}; \
+  NFCX_TYPED_NATIVE(name, params)
 
 namespace nfcx {
 
@@ -1060,16 +1071,16 @@ struct typed_list {
 };
 
 /* the parameter list of a body: mrb_value (*)(mrb_state *, mrb_value, Ts...) */
-template <typename F>
+template <typename Fn>
 struct typed_sig {
-  static_assert(sizeof(F) == 0, "NFCX_TYPED_NATIVE: a body is mrb_value (mrb_state *, mrb_value, parameters...)");
+  static_assert(sizeof(Fn) == 0, "NFCX_TYPED_NATIVE: a body is mrb_value (mrb_state *, mrb_value, parameters...)");
 };
 template <typename... Ts>
 struct typed_sig<mrb_value (*)(mrb_state *, mrb_value, Ts...)> {
   using list = typed_list<Ts...>;
 };
-template <auto F>
-using typed_list_of = typename typed_sig<decltype(F)>::list;
+template <auto Fn>
+using typed_list_of = typename typed_sig<decltype(Fn)>::list;
 
 template <unsigned... I>
 struct typed_seq {};
@@ -1080,19 +1091,19 @@ struct typed_iota<0, I...> {
   using type = typed_seq<I...>;
 };
 
-template <auto F, unsigned... I, typename... Ts>
+template <auto Fn, unsigned... I, typename... Ts>
 mrb_value typed_call_boxed(mrb_state *M, mrb_value self, typed_seq<I...>, typed_list<Ts...>) {
   typed_slot s[sizeof...(Ts) + 1] = {};
   (void)s;
   /* the format is typed_list's: a count or type mismatch raises as mrb_get_args does */
   mrb_get_args(M, typed_list<Ts...>::fmt, typed_param<Ts>::ptr(s[I])...);
-  return F(M, self, typed_param<Ts>::value(s[I])...);
+  return Fn(M, self, typed_param<Ts>::value(s[I])...);
 }
 
-template <auto F>
+template <auto Fn>
 mrb_value boxed(mrb_state *M, mrb_value self) {
-  using L = typed_list_of<F>;
-  return typed_call_boxed<F>(M, self, typename typed_iota<L::size>::type{}, L{});
+  using L = typed_list_of<Fn>;
+  return typed_call_boxed<Fn>(M, self, typename typed_iota<L::size>::type{}, L{});
 }
 
 template <typename A, typename B>
@@ -1113,14 +1124,14 @@ struct typed_same_list<typed_list<Ts...>, typed_list<Ts...>> {
 };
 
 /* the body called with native values, no boxing; the arguments must have the body's parameter types exactly */
-template <auto F, typename... A>
+template <auto Fn, typename... A>
 mrb_value direct(mrb_state *M, mrb_value self, A... args) {
-  static_assert(typed_same_list<typed_list_of<F>, typed_list<A...>>::value,
+  static_assert(typed_same_list<typed_list_of<Fn>, typed_list<A...>>::value,
                 "nfcx::direct: the arguments must have the body's parameter types exactly (int64_t, double, bool)");
-  return F(M, self, args...);
+  return Fn(M, self, args...);
 }
 
 }  // namespace nfcx
-#endif /* __cplusplus */
+#endif /* typed natives: C++17 */
 
 #endif
