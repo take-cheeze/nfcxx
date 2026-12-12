@@ -343,6 +343,8 @@ class CEmit
     o << "#include <stdlib.h>"
     o << "#include <string.h>"
     o << "#include \"mrbrt.h\""
+    # the typed natives' C entry points (gen_typed_natives.rb --shims): the prototypes a call to one needs
+    o << "#include \"nfcx_typed_shims.h\"" if text_of(forms).include?("nfcx_shim_")
     o << ""
     o << "/* the IR's data model and value layout: a different target or MRBBC_VALUE is a compile error */"
     o << "typedef char mrbbc_c_long_bytes[sizeof(long) == #{@long_bytes} ? 1 : -1];"
@@ -411,6 +413,8 @@ class CEmit
       lit[-1] = lit[-1].sub(/\\000"\z/, "\"")
       return "#define #{@data[d[1].to_s]} (#{lit.join(" \\\n  ")})"
     end
+    # the array's last byte is the compiler's own NUL when the literal leaves its trailing \000 out
+    lit[-1] = lit[-1].sub(/\\000"\z/, "\"") if bytes[-1] == 0
     "static const char #{@data[d[1].to_s]}[#{n}] = #{lit.join("\n  ")};"
   end
 
