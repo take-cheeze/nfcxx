@@ -1003,4 +1003,124 @@ static inline const char *mrb_string_value_cstr(mrb_state *M, mrb_value *v) {
   return nfcx_cstr_copy(*v);
 }
 
+/* ---- typed natives (C++ only; C units do not see this section) ----
+ * NFCX_TYPED_NATIVE(name, (int64_t a, double b, bool c)) { body } defines nfcx_typed_name(M, self, a, b, c) as the body, and
+ * name(M, self), the boxed wrapper: its mrb_get_args format is derived from the parameter types (i, f, b) and the body is
+ * called with the values read. NFCX_TYPED_NATIVE0(name) is the form without parameters. nfcx::direct<&nfcx_typed_name>(M,
+ * self, a, b, c) runs the same body on native values. Parameter types are int64_t, double and bool only: any other is a
+ * static_assert (see typed_param). */
+#ifdef __cplusplus
+#define NFCX_UNPAREN(...) __VA_ARGS__
+#define NFCX_COMMA ,
+#define NFCX_TYPED_NATIVE_IMPL(name, comma, plist)                                                      \
+  mrb_value name(mrb_state *M, mrb_value self);                                                          \
+  mrb_value nfcx_typed_##name(mrb_state *M, mrb_value self comma plist);                                 \
+  mrb_value name(mrb_state *M, mrb_value self) { return nfcx::boxed<&nfcx_typed_##name>(M, self); }     \
+  mrb_value nfcx_typed_##name(mrb_state *M, mrb_value self comma plist)
+#define NFCX_TYPED_NATIVE(name, params) NFCX_TYPED_NATIVE_IMPL(name, NFCX_COMMA, NFCX_UNPAREN params)
+#define NFCX_TYPED_NATIVE0(name) NFCX_TYPED_NATIVE_IMPL(name, , )
+
+namespace nfcx {
+
+/* one argument's storage: mrb_get_args writes it through the pointer of its spec's type */
+union typed_slot {
+  mrb_int i;
+  double f;
+  mrb_bool b;
+};
+
+/* a parameter type's spec and its slot pointer and value; the primary template rejects every other type */
+template <typename T>
+struct typed_param {
+  static_assert(sizeof(T) == 0, "NFCX_TYPED_NATIVE: a parameter must be int64_t (i), double (f) or bool (b)");
+};
+template <>
+struct typed_param<int64_t> {
+  static constexpr char spec = 'i';
+  static mrb_int *ptr(typed_slot &s) { return &s.i; }
+  static int64_t value(const typed_slot &s) { return s.i; }
+};
+template <>
+struct typed_param<double> {
+  static constexpr char spec = 'f';
+  static double *ptr(typed_slot &s) { return &s.f; }
+  static double value(const typed_slot &s) { return s.f; }
+};
+template <>
+struct typed_param<bool> {
+  static constexpr char spec = 'b';
+  static mrb_bool *ptr(typed_slot &s) { return &s.b; }
+  static bool value(const typed_slot &s) { return s.b; }
+};
+
+template <typename... Ts>
+struct typed_list {
+  static constexpr unsigned size = sizeof...(Ts);
+  static constexpr char fmt[sizeof...(Ts) + 1] = {typed_param<Ts>::spec..., '\0'};
+};
+
+/* the parameter list of a body: mrb_value (*)(mrb_state *, mrb_value, Ts...) */
+template <typename F>
+struct typed_sig {
+  static_assert(sizeof(F) == 0, "NFCX_TYPED_NATIVE: a body is mrb_value (mrb_state *, mrb_value, parameters...)");
+};
+template <typename... Ts>
+struct typed_sig<mrb_value (*)(mrb_state *, mrb_value, Ts...)> {
+  using list = typed_list<Ts...>;
+};
+template <auto F>
+using typed_list_of = typename typed_sig<decltype(F)>::list;
+
+template <unsigned... I>
+struct typed_seq {};
+template <unsigned N, unsigned... I>
+struct typed_iota : typed_iota<N - 1, N - 1, I...> {};
+template <unsigned... I>
+struct typed_iota<0, I...> {
+  using type = typed_seq<I...>;
+};
+
+template <auto F, unsigned... I, typename... Ts>
+mrb_value typed_call_boxed(mrb_state *M, mrb_value self, typed_seq<I...>, typed_list<Ts...>) {
+  typed_slot s[sizeof...(Ts) + 1] = {};
+  (void)s;
+  /* the format is typed_list's: a count or type mismatch raises as mrb_get_args does */
+  mrb_get_args(M, typed_list<Ts...>::fmt, typed_param<Ts>::ptr(s[I])...);
+  return F(M, self, typed_param<Ts>::value(s[I])...);
+}
+
+template <auto F>
+mrb_value boxed(mrb_state *M, mrb_value self) {
+  using L = typed_list_of<F>;
+  return typed_call_boxed<F>(M, self, typename typed_iota<L::size>::type{}, L{});
+}
+
+template <typename A, typename B>
+struct typed_same {
+  static constexpr bool value = false;
+};
+template <typename A>
+struct typed_same<A, A> {
+  static constexpr bool value = true;
+};
+template <typename L1, typename L2>
+struct typed_same_list {
+  static constexpr bool value = false;
+};
+template <typename... Ts>
+struct typed_same_list<typed_list<Ts...>, typed_list<Ts...>> {
+  static constexpr bool value = true;
+};
+
+/* the body called with native values, no boxing; the arguments must have the body's parameter types exactly */
+template <auto F, typename... A>
+mrb_value direct(mrb_state *M, mrb_value self, A... args) {
+  static_assert(typed_same_list<typed_list_of<F>, typed_list<A...>>::value,
+                "nfcx::direct: the arguments must have the body's parameter types exactly (int64_t, double, bool)");
+  return F(M, self, args...);
+}
+
+}  // namespace nfcx
+#endif /* __cplusplus */
+
 #endif
