@@ -1,0 +1,1 @@
+- mrbbc: `--call-facts` narrows a send on a receiver that an earlier `x.m1` proved an instance of m1's one class (off by default).
