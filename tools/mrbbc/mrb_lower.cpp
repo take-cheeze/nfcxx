@@ -435,6 +435,10 @@ struct Shared {
   int dm_id = -1;
   std::set<const mrb::Irep *> dm_bodies;
   std::map<std::pair<const mrb::Irep *, std::size_t>, const mrb::Irep *> dm_sites;
+  // a define_method site (class body, pc) whose body is a method of its own: a static def row, not mrbbc_define_method (see
+  // static_dm_body); the body is the method (method_ids) and its name is method_names
+  std::map<std::pair<const mrb::Irep *, std::size_t>, const mrb::Irep *> static_dm;
+  std::set<std::pair<const mrb::Irep *, std::size_t>> static_dm_blocks;  // the BLOCK (pc) of each static site: no closure is made
   std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, std::string>> dm_candidates;
   std::vector<std::pair<std::string, std::string>> dm_name_candidates;  // (the method's name, define_method or the singleton one)
   bool dm_dynamic = false;
@@ -3330,6 +3334,77 @@ void fitem_map_scan(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::In
   }
 }
 
+// The static define_method (Shared::static_dm). A `define_method(name) { ... }` in a class body, with a literal name and block,
+// is a method of its own when it runs once with the class body and its body is closed: it reads and writes no local of an
+// enclosing scope, yields to no block, makes no super call and no non-local return, and calls none of the names that see the
+// method's own block or frame. Its def row is then static data (mrbbc_def_table), as a def's is, with no block and no proc
+// made at run time. Returns the body and sets name, or nullptr for a site that stays dynamic.
+// The body's own code and its blocks (depth 0 and deeper): an upvar reaches past the body when its level is past the depth.
+bool dm_body_closed(const mrb::Irep &body, unsigned depth) {
+  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+    switch (in.op) {
+      case mrb::OP_GETUPVAR: case mrb::OP_SETUPVAR:
+        if (in.args.at(2) > depth) return false;
+        break;
+      case mrb::OP_RETURN_BLK:  // the body's own return leaves the method; in a block of it, a return leaves the method too: refused
+        if (depth != 0) return false;
+        break;
+      case mrb::OP_BLKPUSH: case mrb::OP_SUPER: case mrb::OP_ARGARY: case mrb::OP_BREAK:
+      case mrb::OP_DEF: case mrb::OP_TDEF: case mrb::OP_SDEF: case mrb::OP_CLASS: case mrb::OP_MODULE: case mrb::OP_SCLASS:
+      case mrb::OP_EXEC:
+        return false;
+      case mrb::OP_RETURN:
+        // the body's value (kind 0) and a return from the body (kind 2, a return in its own block) leave the method; a break does not
+        if (in.args.size() > 1 && in.args[1] != 0 && (in.args[1] != 2 || depth != 0)) return false;
+        break;
+      case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB:
+      case mrb::OP_SEND0: case mrb::OP_SSEND0: {
+        const std::string &call = sym_at(body, in.args[1], in.pc);
+        if (call == "block_given?" || call == "binding" || call == "__method__" || call == "local_variables" ||
+            call == "define_method" || call == "define_singleton_method" || call == "yield")
+          return false;
+        break;
+      }
+      default: break;
+    }
+  }
+  for (const mrb::Irep &r : body.reps)
+    if (!dm_body_closed(r, depth + 1)) return false;
+  return true;
+}
+
+// The site runs once with its class body: no jump skips over it or returns to before it, and no exception handler covers it.
+bool dm_site_once(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t pc) {
+  for (const mrb::Catch &h : irep.catches)
+    if (h.begin <= pc && pc < h.end) return false;
+  for (const mrb::Insn &j : insns) {
+    if (j.op != mrb::OP_JMP && j.op != mrb::OP_JMPUW && j.op != mrb::OP_JMPIF && j.op != mrb::OP_JMPNOT && j.op != mrb::OP_JMPNIL)
+      continue;
+    const std::uint32_t off = (j.op == mrb::OP_JMP || j.op == mrb::OP_JMPUW) ? j.args.at(0) : j.args.at(1);
+    const std::size_t t = jump_target(j, s16(off));
+    if (j.pc < pc && pc < t) return false;  // a jump forward over the site
+    if (t <= pc && pc < j.pc) return false;  // a jump back over it (a loop)
+  }
+  return true;
+}
+
+const mrb::Irep *static_dm_body(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i,
+                                std::string &name) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SSENDB || in.args[2] != 1 || sh.sclass_bodies.count(&irep) != 0) return nullptr;  // self, one argument
+  if (sym_at(irep, in.args[1], in.pc) != "define_method") return nullptr;
+  const std::size_t p = before(insns, i);
+  if (p == insns.size() || insns[p].op != mrb::OP_BLOCK || insns[p].args[0] != block_reg(in.args[0], 1, 0)) return nullptr;
+  if (!literal_name(irep, insns, i, in.args[0] + 1, name) || !plain_symbol(name)) return nullptr;
+  const mrb::Irep &body = child_at(irep, insns[p].args[1], insns[p].pc);
+  Params bp;
+  if (!body_params(body, bp) || !block_param_unread(body, bp, true)) return nullptr;
+  if (!dm_site_once(irep, insns, in.pc) || !dm_body_closed(body, 0)) return nullptr;
+  if (!def_row_fits({name, 0, bp.req + bp.post, bp.rest != 0 ? -1L : bp.len(), static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)}))
+    return nullptr;
+  return &body;
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
@@ -3555,7 +3630,21 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         ++first;
         --nargs;
       }
-      if ((call == "define_method" || call == "define_singleton_method") && dk == 0 && dn != 15 && nargs >= 1) {
+      std::string sname;
+      const mrb::Irep *sbody = kind == Kind::Class && call == "define_method" ? static_dm_body(sh, irep, insns, i, sname) : nullptr;
+      if (sbody != nullptr) {
+        // a static define_method: the body is a method of the class body (as a def's), defined at the site (lower_define_method)
+        const std::size_t bi = insns[before(insns, i)].args[1];
+        child_kind[bi] = std::make_pair(Kind::Method, false);
+        sh.method_ids[sbody] = next_method_id(sh);
+        sh.methods.push_back(sbody);
+        sh.method_names[sbody] = sname;
+        sh.defined.insert(sname);
+        sh.instance_defs.insert(sbody);
+        sh.in_class.insert(sname);
+        sh.static_dm[{&irep, in.pc}] = sbody;
+        sh.static_dm_blocks.insert({&irep, insns[before(insns, i)].pc});
+      } else if ((call == "define_method" || call == "define_singleton_method") && dk == 0 && dn != 15 && nargs >= 1) {
         if (sh.dm_id < 0) {
           sh.dm_id = next_method_id(sh);
           sh.methods.push_back(nullptr);
@@ -4576,6 +4665,20 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " + std::to_string(in.pc) +
                   ")");
   };
+  const auto stat = sh.static_dm.find({&c.irep, in.pc});
+  if (stat != sh.static_dm.end()) {
+    // a static define_method (static_dm_body): its def row in the class body's table, as a def's (how 0), and its name
+    // as the call's value
+    const mrb::Irep &body = *stat->second;
+    Params bp;
+    body_params(body, bp);
+    const std::string mname = sh.method_names.at(&body);
+    const std::vector<DefRow> rows{{mname, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
+                                    bp.rest != 0 ? -1L : bp.len(), static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)}};
+    c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int 0)))");
+    c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(a) + " " + sym_arg(sh, mname) + "))");
+    return;
+  }
   if (sh.dm_id < 0) throw std::runtime_error("malformed: define_method without its body (pc " + std::to_string(in.pc) + ")");
   const unsigned body = has_blk ? block_reg(a, n, 0) : a + 2;
   long min = -1, max = -1;
@@ -15046,6 +15149,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_LAMBDA:
       case mrb::OP_BLOCK: {
         if (iter_blocks.count(in.pc) != 0) break;  // made by its iter_inline site (emit_iter_closure)
+        if (sh.static_dm_blocks.count({&irep, in.pc}) != 0) break;  // the body of a static define_method: a def, no closure
         if (in.op == mrb::OP_BLOCK && pblk_block(c, in.pc, x[0])) break;  // a record of this frame (pblk_sites)
         // R[a] = a lambda or a block made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
         // a copy of R(0), and the frame), and the value is its address with the BLK tag
