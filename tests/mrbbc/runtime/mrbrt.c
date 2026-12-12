@@ -8,13 +8,35 @@
  * Without the verifier a store is a plain assignment. */
 #if defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY && MRBBC_GC_WALK && MRBBC_VALUE == 8
 #define RC_VERIFY_ON 1
+#if defined(MRBBC_RC_FREE) && MRBBC_RC_FREE
+/* Freeing by count (MRBBC_RC_FREE): an object whose count falls to zero is a candidate; the collection frees the candidates
+ * it finds unmarked (see rc_free_candidates). The trace still decides what is live, so a count that is too low can only
+ * free an object the trace would free too. */
+#define RC_FREE_ON 1
+static void **rc_zct;
+static size_t rc_zct_n, rc_zct_cap;
+static void rc_zct_push(void *p) {
+  if (rc_zct_n == rc_zct_cap) {
+    rc_zct_cap = rc_zct_cap == 0 ? 256 : rc_zct_cap * 2;
+    rc_zct = realloc(rc_zct, rc_zct_cap * sizeof *rc_zct);
+    if (rc_zct == NULL) abort();
+  }
+  rc_zct[rc_zct_n++] = p;
+}
+#endif
 static inline void rc_inc_value(MV v) {
   MRBBC_WORD w = v.w;
   if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_inc(HDR((void *)(uintptr_t)w));
 }
 static inline void rc_dec_value(MV v) {
   MRBBC_WORD w = v.w;
-  if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_dec(HDR((void *)(uintptr_t)w));
+  if ((w & 3) == 0 && w > MRBBC_W_TRUE) {
+    GCHdr *h = HDR((void *)(uintptr_t)w);
+    hdr_rc_dec(h);
+#if RC_FREE_ON
+    if (hdr_rc(h) == 0) rc_zct_push((void *)(uintptr_t)w);
+#endif
+  }
 }
 static inline void rc_set_item(MV *slot, MV v) {
   rc_inc_value(v);
@@ -22738,6 +22760,41 @@ static void rc_verify(void) {
   }
   rc_edges_n = 0;
 }
+#if RC_FREE_ON
+/* The counted children of a dying object lose its references (read before the object is freed). */
+static void rc_release_children(GCHdr *h, void *p) {
+  switch (h->kind) {
+    case GC_ARY: {
+      MAry *a = p;
+      long k;
+      for (k = 0; k < a->len; k++) rc_dec_value(a->items[k]);
+      break;
+    }
+    case GC_HASH: {
+      MHash *hs = p;
+      long k;
+      for (k = 0; k < hs->len; k++) {
+        rc_dec_value(hs->keys[k]);
+        rc_dec_value(hs->vals[k]);
+      }
+      break;
+    }
+    case GC_OBJ: {
+      MIvar *v;
+      for (v = ((MObj *)p)->ivars; v != NULL; v = v->next) rc_dec_value(v->val);
+      break;
+    }
+    case GC_CLO: {
+      Clo *c = p;
+      rc_dec_value(c->self);
+      rc_dec_value(c->mproc);
+      rc_dec_value(c->cdata);
+      break;
+    }
+    default: break;
+  }
+}
+#endif
 #endif
 
 static void mark_obj(const void *p) {
@@ -23259,6 +23316,22 @@ static void gc_collect(void) {
   mmtk_gc_ns += mmtk_now_ns() - t0;
 }
 #else
+#if RC_FREE_ON
+/* Frees the candidates the trace left unmarked (unreachable) and that have no count: each one's children lose its references
+ * first, so a child that becomes unreferenced is a candidate too. Pool cells only (a big object is the sweep's). A candidate
+ * whose cell is free already, that the trace reached, or that has a count again is skipped. A stale candidate of a cell since
+ * reused is still garbage if unmarked, so it is safe to free. */
+static void rc_free_candidates(void) {
+  while (rc_zct_n > 0) {
+    void *p = rc_zct[--rc_zct_n];
+    GCHdr *h = HDR(p);
+    if (h->kind == 0 || h->marked || h->stack || hdr_block(h) == 0 || hdr_rc(h) != 0) continue;
+    rc_release_children(h, p);
+    if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
+    free_object(h);
+  }
+}
+#endif
 static void gc_collect(void) {
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
@@ -23268,6 +23341,9 @@ static void gc_collect(void) {
   meth_epoch++;
   gray_n = 0;
   mark_roots();
+#if RC_FREE_ON
+  rc_free_candidates();
+#endif
   sweep();
   if (!gc_forced) gc_threshold = auto_threshold();
   gc_allocated = 0;

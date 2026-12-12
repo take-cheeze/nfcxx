@@ -58,6 +58,9 @@ cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/we
 if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -I"$onig_inc" -c -o "$work/mrbrt_rc.o" "$rt/mrbrt.c" || exit 1
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -o "$work/rc_test" "$rt/rc_test.c" "$work/mrbrt_rc.o" "$onig_lib" -lm || exit 1
+  # the same with counts freeing the unreachable objects before the sweep (MRBBC_RC_FREE): the trace still decides
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -DMRBBC_RC_FREE=1 -I"$onig_inc" -c -o "$work/mrbrt_free.o" "$rt/mrbrt.c" || exit 1
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -DMRBBC_RC_FREE=1 -o "$work/rc_test_free" "$rt/rc_test.c" "$work/mrbrt_free.o" "$onig_lib" -lm || exit 1
 fi
 
 fail=0
@@ -120,6 +123,12 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
     fail=1
   else
     echo "rc_test: $got"
+  fi
+  if ! got=$("$work/rc_test_free" 2>&1); then
+    echo "FAIL rc_test (counts freeing): $got"
+    fail=1
+  else
+    echo "rc_test (counts freeing): $got"
   fi
 fi
 
