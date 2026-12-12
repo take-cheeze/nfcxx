@@ -218,7 +218,7 @@ static void entry(MV *ret) {
 }
 
 int main(int argc, char **argv) {
-  MV ret = {0};
+  MV ret = {};
   (void)argc;
   mrbbc_progname = argv[0];
   mrbbc_run(entry, &ret);

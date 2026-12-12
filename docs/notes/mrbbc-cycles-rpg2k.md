@@ -76,8 +76,20 @@ Of the cycles above, the WeakRef would only help with 4 (and 1 if the adapters u
 and in both cases the better fix is to remove the back-edge. So for rpg2k, WeakRef is a fallback, not the main tool.
 The rest of the work is the reference-counting runtime itself, which none of these cycles can avoid.
 
+## Status (2026-12-12)
+
+- **1 (Scene::Map <-> adapters): fixed** in rpg-maker-clone `72a96b2be`. The scene no longer stores its MapWorld and
+  VehicleWorld adapters; #map_world and #vehicle_world build them per use. scripts/rpg2k/scene_check.rb passes with the
+  same 1070 checks.
+- **4 (save records): not a cycle.** The parent record never stores its child: `Record#table` and `#rows` return a
+  fresh child that holds `@owner`, a one-way link. A child keeps its parent alive while held, but nothing points back,
+  so the tree frees as soon as the child is dropped. No change is needed. The earlier analysis assumed a parent-to-child
+  edge that the code does not have.
+- **2 and 3:** unchanged; see above.
+
 ## Open
 
-- The runtime has no reference-counting mode: nothing in `docs/notes` or the commit history implements it.
+- The runtime has no freeing by reference count yet. Counts exist as a verifier-only mode (walking pool, value size 8);
+  roots are not counted, so nothing is freed at zero (see `docs/notes/mrbbc-cycles-rpg2k.md`, Status).
 - `ObjectSpace::WeakMap` is not built; no rpg2k code needs it.
 - The WeakRef delegation (forwarding other methods to the target) is not built; no rpg2k code uses `WeakRef` at all.
