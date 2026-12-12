@@ -1,0 +1,186 @@
+# Numeric kernels for the sljit tier's measurements (tests/qbe-mir/sljit/bench.c; docs/notes/qbe-mir.md, "sljit tier").
+# Each $kNAME(l reps) returns a checksum. All of them are functions sljit takes.
+
+# a dot product of two 1024-element double vectors, reps times
+export
+function l $kdot(l %reps) {
+@start
+	%a =l call $malloc(l 8192)
+	%b =l call $malloc(l 8192)
+@fill
+	%i =l phi @start 0, @fill %i1
+	%p =l mul %i, 8
+	%pa =l add %a, %p
+	%pb =l add %b, %p
+	%x =d sltof %i
+	stored %x, %pa
+	%y =d mul %x, d_0.5
+	stored %y, %pb
+	%i1 =l add %i, 1
+	%c =w csltl %i1, 1024
+	jnz %c, @fill, @outer
+@outer
+	%r =l phi @fill 0, @next %r1
+	%tot =d phi @fill d_0, @next %tot1
+@inner
+	%j =l phi @outer 0, @inner %j1
+	%s =d phi @outer d_0, @inner %s1
+	%q =l mul %j, 8
+	%qa =l add %a, %q
+	%qb =l add %b, %q
+	%u =d loadd %qa
+	%v =d loadd %qb
+	%w =d mul %u, %v
+	%s1 =d add %s, %w
+	%j1 =l add %j, 1
+	%cj =w csltl %j1, 1024
+	jnz %cj, @inner, @next
+@next
+	%tot1 =d add %tot, %s1
+	%r1 =l add %r, 1
+	%cr =w csltl %r1, %reps
+	jnz %cr, @outer, @done
+@done
+	call $free(l %a)
+	call $free(l %b)
+	%t =d div %tot1, d_1000
+	%res =l dtosi %t
+	ret %res
+}
+
+# C = A * B for 48x48 double matrices, reps times
+export
+function l $kmatmul(l %reps) {
+@start
+	%a =l call $malloc(l 18432)
+	%b =l call $malloc(l 18432)
+	%c =l call $malloc(l 18432)
+@fill
+	%i =l phi @start 0, @fill %i1
+	%p =l mul %i, 8
+	%pa =l add %a, %p
+	%pb =l add %b, %p
+	%m =l rem %i, 7
+	%x =d sltof %m
+	stored %x, %pa
+	%m2 =l rem %i, 5
+	%y =d sltof %m2
+	stored %y, %pb
+	%i1 =l add %i, 1
+	%ci =w csltl %i1, 2304
+	jnz %ci, @fill, @rep
+@rep
+	%r =l phi @fill 0, @repn %r1
+@row
+	%ii =l phi @rep 0, @rown %ii1
+@col
+	%jj =l phi @row 0, @coln %jj1
+@dot
+	%kk =l phi @col 0, @dot %kk1
+	%s =d phi @col d_0, @dot %s1
+	%ik =l mul %ii, 48
+	%ik1 =l add %ik, %kk
+	%ik8 =l mul %ik1, 8
+	%ap =l add %a, %ik8
+	%kj =l mul %kk, 48
+	%kj1 =l add %kj, %jj
+	%kj8 =l mul %kj1, 8
+	%bp =l add %b, %kj8
+	%av =d loadd %ap
+	%bv =d loadd %bp
+	%pr =d mul %av, %bv
+	%s1 =d add %s, %pr
+	%kk1 =l add %kk, 1
+	%ck =w csltl %kk1, 48
+	jnz %ck, @dot, @coln
+@coln
+	%ij =l mul %ii, 48
+	%ij1 =l add %ij, %jj
+	%ij8 =l mul %ij1, 8
+	%cp =l add %c, %ij8
+	stored %s1, %cp
+	%jj1 =l add %jj, 1
+	%cj =w csltl %jj1, 48
+	jnz %cj, @col, @rown
+@rown
+	%ii1 =l add %ii, 1
+	%cii =w csltl %ii1, 48
+	jnz %cii, @row, @repn
+@repn
+	%r1 =l add %r, 1
+	%cr =w csltl %r1, %reps
+	jnz %cr, @rep, @sum
+@sum
+	%n =l phi @repn 0, @sum %n1
+	%t =d phi @repn d_0, @sum %t1
+	%np =l mul %n, 8
+	%cq =l add %c, %np
+	%cv =d loadd %cq
+	%t1 =d add %t, %cv
+	%n1 =l add %n, 1
+	%cn =w csltl %n1, 2304
+	jnz %cn, @sum, @done
+@done
+	call $free(l %a)
+	call $free(l %b)
+	call $free(l %c)
+	%res =l dtosi %t1
+	ret %res
+}
+
+# the Collatz steps of 1..reps*1000, in w and l arithmetic
+export
+function l $kcollatz(l %reps) {
+@start
+	%lim =l mul %reps, 1000
+@outer
+	%n =l phi @start 1, @step %n1
+	%tot =l phi @start 0, @step %tot1
+@loop
+	%x =l phi @outer %n, @odd %x3, @even %x2
+	%k =l phi @outer 0, @odd %k1, @even %k1
+	%c1 =w cnel %x, 1
+	jnz %c1, @body, @step
+@body
+	%k1 =l add %k, 1
+	%b =l and %x, 1
+	jnz %b, @odd, @even
+@odd
+	%x31 =l mul %x, 3
+	%x3 =l add %x31, 1
+	jmp @loop
+@even
+	%x2 =l shr %x, 1
+	jmp @loop
+@step
+	%tot1 =l add %tot, %k
+	%n1 =l add %n, 1
+	%c2 =w cslel %n1, %lim
+	jnz %c2, @outer, @done
+@done
+	ret %tot1
+}
+
+# naive recursive Fibonacci: calls
+function l $fib(l %n) {
+@start
+	%c =w csltl %n, 2
+	jnz %c, @base, @rec
+@base
+	ret %n
+@rec
+	%n1 =l sub %n, 1
+	%a =l call $fib(l %n1)
+	%n2 =l sub %n, 2
+	%b =l call $fib(l %n2)
+	%r =l add %a, %b
+	ret %r
+}
+
+export
+function l $kfib(l %reps) {
+@start
+	%n =l add %reps, 0
+	%r =l call $fib(l %n)
+	ret %r
+}

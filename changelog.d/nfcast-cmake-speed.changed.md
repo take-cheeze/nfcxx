@@ -1,0 +1,1 @@
+- nfcast-cmake: configure and generate do about 20% fewer instructions on the EDG front end (native configure about 450 ms, from about 500 ms). Lists without escapes are split without copying characters, generator expressions are skipped for values without `$<`, and relative paths are computed without `stringstream`. The generated build files are unchanged.

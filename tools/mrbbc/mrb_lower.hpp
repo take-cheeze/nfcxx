@@ -16,10 +16,22 @@ struct Refused : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// A typed native (tests/mrbbc/runtime/mruby_compat/gen_typed_natives.rb writes the table): the Ruby owner and method it
+// defines, the C symbol of its typed body (nfcx_typed_<symbol>), and its parameter types (int64_t, double, bool).
+struct TypedNative {
+  std::string owner, method, symbol;
+  std::vector<std::string> params;
+};
+
 // The value layout of the registers: value_bytes 8 (a 64-bit tagged word, the default), 4 (a 32-bit word) or 16 (a tag
 // byte and an int64). The runtime must be built with the same MRBBC_VALUE (tests/mrbbc/runtime/mrbrt.h).
 struct LowerOptions {
   int value_bytes = 8;
+  // --typed-natives=FILE: the table of typed natives. Read and checked; the lowering does not use it yet.
+  std::vector<TypedNative> typed_natives;
+  // Count the heap values a register copy stores (the runtime built with MRBBC_RC_VERIFY, the walking pool, value size 8):
+  // each copy calls mrbbc_rc_inc_word on the word it stores, so the reference counts of the frame's values are kept.
+  bool rc_counts = false;
   // The data model of the target: 8 for LP64 (long and pointers 8 bytes, the default; the QBE route), 4 for ILP32 (long and
   // pointers 4 bytes: 32-bit Arm through scripts/pathb-c-emit.rb). The IR's (layout ...) header says which. A
   // value word of the 8-byte layout and the int64 of the 16-byte one are then long_long, and long keeps the C long of the
@@ -50,6 +62,9 @@ struct LowerOptions {
   bool ver_regions = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
+  // --direct-static-sends: a self call of a name the program defines once in its class binds to that method with no lookup
+  // (direct_static_target's proof in mrb_lower.cpp). Off by default; the count of such sends goes to stderr.
+  bool direct_static_sends = false;
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
   // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
   bool flat_dispatch = false;
@@ -76,6 +91,7 @@ struct LowerOptions {
   // interpreter does for any program. The method and block numbers are those of the program lowered without it.
   bool world_enter = false;
   std::vector<std::string> keep_names;
+  std::vector<std::string> entry_points;  // Owner#method roots with guarded native entries
   // --module=METHOD_BASE,BLOCK_BASE: an open-world module, one of several lowered apart and loaded into one runtime
   // (nfcast-rb's World; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"). Its method numbers start at
   // method_base and its block numbers at block_base (past the numbers of the modules loaded before it); a send of a name it
@@ -117,6 +133,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
 // superclass is not a constant). Only the collection runs for it; the refusals are still computed.
 std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options = {},
                                          std::size_t *functions = nullptr, std::vector<std::string> *owners = nullptr);
+// --report-facts: the receiver facts of each send (one line per send; the analysis of the type facts, no output of IR).
+std::vector<std::string> report_facts(const mrb::Module &module, const LowerOptions &options = {});
 
 }  // namespace mrbbc
 

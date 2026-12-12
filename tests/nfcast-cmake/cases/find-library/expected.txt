@@ -1,0 +1,24 @@
+CMake Warning at CMakeLists.txt:6 (message):
+  LIBM=[/usr/lib/x86_64-linux-gnu/libm.so]
+
+
+CMake Warning at CMakeLists.txt:8 (message):
+  NOPE=[NOPE_LIB-NOTFOUND]
+
+
+CMake Warning at CMakeLists.txt:10 (message):
+  LIBZ=[/usr/lib/x86_64-linux-gnu/libz.so]
+
+
+CMake Warning at CMakeLists.txt:12 (message):
+  INC=[/usr/include]
+
+
+CMake Warning at CMakeLists.txt:14 (message):
+  INCNOPE=[INC_NOPE-NOTFOUND]
+
+
+CMake Warning at CMakeLists.txt:16 (message):
+  AGAIN=[/usr/lib/x86_64-linux-gnu/libm.so]
+
+

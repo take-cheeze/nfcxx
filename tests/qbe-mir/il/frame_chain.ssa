@@ -1,0 +1,97 @@
+# qbemir's own: Path B's __pathb_frameaddr and __pathb_retaddr (__builtin_frame_address(0),
+# __builtin_return_address(0); docs/notes/qbe-mir.md, "Frame and return addresses") read the caller's frame record:
+# 0(fp) the caller's own fp, 8(fp) its return address. The chain is walked as __builtin_frame_address(1) and (2) do,
+# through functions of either tier: tests/qbe-mir/sljit.sh runs it with --sljit and some functions sent to MIR
+# (QBEMIR_SLJIT_MIR), so that each link crosses from sljit's code to MIR's and back.
+
+# the frame of the caller: __builtin_frame_address(1)
+export function l $up1() {
+@s
+	%f =l call $__pathb_frameaddr()
+	%u =l loadl %f
+	ret %u
+}
+
+# the frame of the caller's caller: __builtin_frame_address(2)
+export function l $up2() {
+@s
+	%f =l call $__pathb_frameaddr()
+	%u =l loadl %f
+	%v =l loadl %u
+	ret %v
+}
+
+# the return address both ways: __builtin_return_address(0), and 8(fp); and fp, for its caller's check
+export function l $ra(l %p) {
+@s
+	%r =l call $__pathb_retaddr()
+	storel %r, %p
+	%f =l call $__pathb_frameaddr()
+	%q =l add %f, 8
+	%s =l loadl %q
+	%p8 =l add %p, 8
+	storel %s, %p8
+	ret %f
+}
+
+# up2 through it. A function keeps a frame record when it calls one of the helpers (in sljit's code), or has a frame
+# (in MIR's): the chain is whole when each function on it calls one, so mid checks its own record too.
+export function l $mid() {
+@s
+	%f =l call $__pathb_frameaddr()
+	%v =l call $up2()
+	%u =l loadl %f
+	%e =w cnel %u, %v
+	jnz %e, @bad, @ok
+@bad
+	ret 0
+@ok
+	ret %v
+}
+
+# the callers' frame (from here: up1, up2 through mid) is this function's own fp; and the frame record of each callee is
+# below it. The bits of the result tell which check failed.
+export function w $top(l %n) {
+@s
+	%buf =l alloc8 16
+	%fp =l call $__pathb_frameaddr()
+	%a =l call $up1()
+	%e1 =w cnel %a, %fp
+	%b =l call $mid()
+	%e2 =w cnel %b, %fp
+	%c =l call $ra(l %buf)
+	%r0 =l loadl %buf
+	%b8 =l add %buf, 8
+	%r1 =l loadl %b8
+	%e3 =w cnel %r0, %r1
+	%e4 =w ceql %r0, 0
+	%e5 =w cugel %c, %fp
+	%f2 =w shl %e2, 1
+	%f3 =w shl %e3, 2
+	%f4 =w shl %e4, 3
+	%f5 =w shl %e5, 4
+	%x =w or %e1, %f2
+	%x =w or %x, %f3
+	%x =w or %x, %f4
+	%x =w or %x, %f5
+	%m =w ceql %n, 0
+	jnz %m, @done, @more
+@more
+	%n1 =l sub %n, 1
+	%y =w call $top(l %n1)   # top's frame below top's: the chain of a recursion
+	%y8 =w shl %y, 5
+	%x =w or %x, %y8
+@done
+	ret %x
+}
+
+# >>> driver
+# extern int top(long);
+# int main(void) {
+# 	for (int i = 0; i < 3; i++) {
+# 		int r = top(3);
+# 		if (r) return r;
+# 	}
+# 	return 0;
+# }
+# <<<

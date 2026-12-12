@@ -2300,7 +2300,11 @@ static int go_child(const std::string& mode) {
   // a loaded CI runner does not guarantee; the other modes are not affected, since their outcome is the process going on.
   else if (mode == "afterfunc")
     c.eval_void("go", "time.AfterFunc(0, func() { panic(\"not a go statement\") })\ntime.Sleep(20 * time.Second)");
-  return 0;
+  // The goroutines are done (each mode sleeps past its own). Leave with _exit: a return would run exit()'s handlers (libasan's
+  // and LeakSanitizer's, under -fsanitize=address) while the Go runtime's threads are still alive, and a child that crashes
+  // there reports only its status (139 in CI, with nothing on stderr).
+  std::fflush(nullptr);
+  _exit(0);
 }
 #endif
 

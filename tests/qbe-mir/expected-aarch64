@@ -1,0 +1,4 @@
+# tests/qbe-mir/expected on aarch64 (QBEMIR_ARCH=aarch64 tests/qbe-mir/run.sh): NAME, KIND, why.
+abi10.ssa    driver   c2mir passes and returns 128-byte-aligned structs differently from gcc (as on x86-64)
+conaddr.ssa  driver   c2mir cannot read aarch64's <signal.h> (__uint128_t in its sigcontext and user structs)
+abi_cc.ssa   driver   checked against gcc's code (tests/qbe-mir/abi_cc-host.c), as on x86-64

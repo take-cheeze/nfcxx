@@ -140,12 +140,57 @@ int dump_gem_layer(const std::string &layer) {
   return 0;
 }
 
+// The table of gen_typed_natives.rb: owner, method, symbol, params (comma-separated C types, empty for none); '#' lines are
+// comments. A duplicate owner and method is an error (the generator refuses it too).
+bool read_typed_natives(const std::string &file, std::vector<mrbbc::TypedNative> &out, std::string &error) {
+  std::ifstream in(file);
+  if (!in) {
+    error = file + ": cannot open";
+    return false;
+  }
+  std::set<std::pair<std::string, std::string>> seen;
+  for (std::string line; std::getline(in, line);) {
+    if (line.empty() || line[0] == '#') continue;
+    std::vector<std::string> cols;
+    for (std::size_t at = 0;;) {
+      const std::size_t tab = line.find('\t', at);
+      cols.push_back(line.substr(at, tab == std::string::npos ? std::string::npos : tab - at));
+      if (tab == std::string::npos) break;
+      at = tab + 1;
+    }
+    if (cols.size() != 4 || cols[2].empty()) {
+      error = file + ": a row needs owner, method, symbol and params (tab-separated): " + line;
+      return false;
+    }
+    mrbbc::TypedNative t;
+    t.owner = cols[0];
+    t.method = cols[1];
+    t.symbol = cols[2];
+    for (std::size_t at = 0; at < cols[3].size();) {
+      const std::size_t comma = std::min(cols[3].find(',', at), cols[3].size());
+      t.params.push_back(cols[3].substr(at, comma - at));
+      const std::string &type = t.params.back();
+      if (type != "int64_t" && type != "double" && type != "bool") {
+        error = file + ": " + t.owner + "#" + t.method + ": parameter type " + type + " is not int64_t, double or bool";
+        return false;
+      }
+      at = comma + 1;
+    }
+    if (!seen.insert({t.owner, t.method}).second) {
+      error = file + ": " + t.owner + "#" + t.method + " is declared twice";
+      return false;
+    }
+    out.push_back(std::move(t));
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
   mrbbc::LowerOptions options;
   const char *path = nullptr;
-  bool usage = false, report = false, owners_only = false, list_gems = false, unused_gems = false, without_unused = false;
+  bool usage = false, report = false, owners_only = false, report_facts = false, list_gems = false, unused_gems = false, without_unused = false;
   std::string dump_layer;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -155,6 +200,8 @@ int main(int argc, char **argv) {
       options.pointer_bytes = std::stoi(arg.substr(10));
     } else if (arg == "--no-ic") {
       options.no_ic = true;
+    } else if (arg == "--rc-counts") {
+      options.rc_counts = true;
     } else if (arg == "--no-live-roots") {
       options.live_roots = false;
     } else if (arg == "--no-ver-loops") {
@@ -167,6 +214,8 @@ int main(int argc, char **argv) {
       options.shared_dispatch = true;
     } else if (arg == "--flat-dispatch") {
       options.flat_dispatch = true;
+    } else if (arg == "--direct-static-sends") {
+      options.direct_static_sends = true;
     } else if (arg == "--world-enter") {
       options.world_enter = true;
     } else if (arg == "--trace-reflection") {
@@ -185,6 +234,8 @@ int main(int argc, char **argv) {
       report = true;
     } else if (arg == "--report-owners") {
       report = owners_only = true;
+    } else if (arg == "--report-facts") {
+      report_facts = true;
     } else if (arg.compare(0, 13, "--export-i64=") == 0) {
       options.i64_exports.push_back(arg.substr(13));
     } else if (arg.compare(0, 14, "--without-gem=") == 0) {
@@ -208,6 +259,8 @@ int main(int argc, char **argv) {
     } else if (arg == "--prune-uncalled" || arg == "--prune-uncalled=strict") {
       options.prune_uncalled = true;
       options.prune_strict = arg != "--prune-uncalled";
+    } else if (arg.compare(0, 14, "--entry-point=") == 0) {
+      options.entry_points.push_back(arg.substr(14));
     } else if (arg.compare(0, 12, "--keep-name=") == 0) {
       options.keep_names.push_back(arg.substr(12));
     } else if (arg.compare(0, 13, "--keep-names=") == 0) {
@@ -230,6 +283,12 @@ int main(int argc, char **argv) {
       }
       for (std::string line; std::getline(names, line);)
         if (!line.empty()) options.native_methods.push_back(line);
+    } else if (arg.compare(0, 16, "--typed-natives=") == 0) {
+      std::string error;
+      if (!read_typed_natives(arg.substr(16), options.typed_natives, error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+      }
     } else if (arg.compare(0, 9, "--module=") == 0) {
       // METHOD_BASE,BLOCK_BASE: an open-world module (mrb_lower.hpp, LowerOptions::module_mode)
       int mb = -1, bb = -1;
@@ -260,7 +319,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-rt-direct] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--direct-static-sends] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-rt-direct] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);
@@ -289,6 +348,10 @@ int main(int argc, char **argv) {
           std::printf("%s\n", g.c_str());
         return 0;
       }
+    }
+    if (report_facts) {
+      for (const std::string &line : mrbbc::report_facts(m, options)) std::printf("%s\n", line.c_str());
+      return 0;
     }
     if (report) {
       std::size_t functions = 0;

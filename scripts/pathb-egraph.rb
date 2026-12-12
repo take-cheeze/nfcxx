@@ -28,6 +28,13 @@ module PathbEgraph
   CHECKED_OPS = %w[cdiv crem cshl cshr wshl].freeze
   # Float operations that cannot trap (fadd and the rest; cf2i traps on NaN and on overflow, so it stays opaque).
   FLOAT_OPS = %w[fadd fsub fmul fdiv fneg fconv i2f u2f lt.f le.f].freeze
+  # The sets above as hashes, for the lookups made per node and per iteration (apply_rules)
+  COMMUTATIVE_OP = {}
+  COMMUTATIVE.each { |o| COMMUTATIVE_OP[o] = true }
+  CHECKED_OP = {}
+  CHECKED_OPS.each { |o| CHECKED_OP[o] = true }
+  NO_RULES_OP = { "leaf" => true, "opaque" => true, "const" => true }.freeze
+  NOT_CSE_OP = { "load" => true, "const" => true, "null" => true }.freeze   # (pure, but not a node of the e-graph)
   KidRef = Struct.new(:i)                  # an operand of a node: the i-th class of its kids
   Node = Struct.new(:op, :ty, :args, :kids, :cls, :value)
   EFn = Struct.new(:name, :ret, :params, :header, :blocks)   # blocks: id => { phis:, instrs:, term: }
@@ -113,9 +120,32 @@ module PathbEgraph
     lines.join("\n")
   end
 
+  # The same function as a form: the tokens of render's text, before the reader's own work (as Converter#render_form in
+  # pathb-ssa.rb, for scripts/pathb-ssa-build). Keep the two in step (PATHB_SSA_REFORM_CHECK=1 compares them).
+  def self.render_form(fn)
+    form = ["ssa-function", fn.name] + fn.header
+    fn.blocks.keys.sort.each do |b|
+      blk = fn.blocks[b]
+      bb = ["bb", b]
+      blk[:phis].each { |ph| bb << ["phi", ph.name, ph.type] + ph.inc.keys.sort.map { |p| [p, ph.inc[p]] } }
+      blk[:instrs].each { |i| bb << i }
+      t = blk[:term]
+      bb << (t[0] == "switch" ? ["switch", t[1]] + t[2].map { |v, c| ["case", v, c] } + [["default", t[3]]] : t)
+      form << bb
+    end
+    form
+  end
+
   def self.atoms(x, out = [])
     case x
-    when Array then x.each { |y| atoms(y, out) }
+    when Array
+      x.each do |y|
+        if y.is_a?(String)
+          out << y if y.start_with?("%")
+        elsif y.is_a?(Array)
+          atoms(y, out)
+        end
+      end
     when String then out << x if reg?(x)
     end
     out
@@ -124,9 +154,11 @@ module PathbEgraph
   def self.reverse_postorder(fn)
     seen = {}
     post = []
-    stack = [[0, false]]
+    stack = [0]   # (block, expanded) pairs, flat: no array per entry
+    stack.push(false)
     until stack.empty?
-      b, expanded = stack.pop
+      expanded = stack.pop
+      b = stack.pop
       if expanded
         post << b
         next
@@ -134,15 +166,26 @@ module PathbEgraph
       next if seen[b]
 
       seen[b] = true
-      stack.push([b, true])
-      succs(fn.blocks.fetch(b)[:term]).reverse_each { |s| stack.push([s, false]) unless seen[s] }
+      stack.push(b)
+      stack.push(true)
+      succs(fn.blocks.fetch(b)[:term]).reverse_each do |s|
+        next if seen[s]
+
+        stack.push(s)
+        stack.push(false)
+      end
     end
     post.reverse
   end
 
   # Cooper, Harvey and Kennedy's iterative dominators over the reachable blocks.
   def self.idoms(fn, rpo)
-    idx = rpo.each_with_index.to_h
+    idx = {}
+    i = 0
+    while i < rpo.size
+      idx[rpo[i]] = i
+      i += 1
+    end
     preds = Hash.new { |h, k| h[k] = [] }
     rpo.each { |b| succs(fn.blocks[b][:term]).uniq.each { |s| preds[s] << b } }
     idom = { 0 => 0 }
@@ -156,7 +199,10 @@ module PathbEgraph
     changed = true
     while changed
       changed = false
-      rpo.drop(1).each do |b|
+      j = 1
+      while j < rpo.size
+        b = rpo[j]
+        j += 1
         new_idom = nil
         preds[b].each do |p|
           next unless idom.key?(p)
@@ -209,12 +255,20 @@ module PathbEgraph
     end
     rpo.each do |b|
       blk = fn.blocks[b]
+      sorted_preds = nil
       blk[:phis].each do |ph|
-        unless ph.inc.keys.sort == preds[b].sort
+        sorted_preds ||= preds[b].sort
+        unless ph.inc.keys.sort == sorted_preds
           raise Fail, "phi #{ph.name} in B#{b}: arguments from #{ph.inc.keys.sort}, predecessors #{preds[b].sort}"
         end
 
-        ph.inc.each { |p, v| atoms(v).each { |a| check.(a, p, INF) } }
+        ph.inc.each do |p, v|
+          if v.is_a?(String)
+            check.(v, p, INF) if v.start_with?("%")
+          else
+            atoms(v).each { |a| check.(a, p, INF) }
+          end
+        end
       end
       blk[:instrs].each_with_index do |i, k|
         atoms(head(i) == "let" ? i[2..] : i[1..]).each { |a| check.(a, b, k) }
@@ -283,10 +337,17 @@ module PathbEgraph
 
   # Number of `let`s in a function, and how many of them are pure (removable when unused).
   def self.let_counts(efn)
-    lets = efn.blocks.values.flat_map { |b| b[:instrs].select { |i| head(i) == "let" } }
+    n = 0
     pure_n = 0
-    lets.each { |i| pure_n += 1 if pure_rv?(i[3]) }
-    [lets.size, pure_n]
+    efn.blocks.each_value do |b|
+      b[:instrs].each do |i|
+        next unless head(i) == "let"
+
+        n += 1
+        pure_n += 1 if pure_rv?(i[3])
+      end
+    end
+    [n, pure_n]
   end
 
   # ---- the optimizer: one e-graph per basic block --------------------------------------------------------------
@@ -330,6 +391,8 @@ module PathbEgraph
 
     def reset_egraph
       @nodes = []
+      @nstat = []   # node id => the part of its node_key that does not change (op, type, literals), made once
+      @stat_ids ||= {}   # [op, type, literals] => a number that stands for them in a key (stat_id)
       @parent = []
       @cty = {}
       @cval = {}
@@ -392,6 +455,7 @@ module PathbEgraph
           id += 1
         end
         @nodes.slice!(node_mark..-1)
+        @nstat.slice!(node_mark..-1) if @nstat.size > node_mark
         @parent.slice!(node_mark..-1)
       end
       @scope_node_mark = prev_mark
@@ -455,7 +519,10 @@ module PathbEgraph
           blk[:phis].each do |ph|
             ph.inc.each do |p, v|
               lsub = @edge_local_subst[p]
-              ph.inc[p] = subst_with(v, lsub) if lsub && !lsub.empty?
+              next unless lsub && !lsub.empty?
+
+              nv = v.is_a?(String) ? lsub.fetch(v, v) : subst_with(v, lsub)
+              ph.inc[p] = nv unless nv.equal?(v)
             end
           end
         end
@@ -665,8 +732,7 @@ module PathbEgraph
       seed_facts(facts) unless facts.empty?
       seed_ivs(ivs) unless ivs.empty?
       seed_nonnull(nn) unless nn.empty?
-      pre_leaves = {}
-      @rc.each_key { |r| pre_leaves[r] = true }
+      pre_leaves = @rc.dup   # (only its keys are read: the registers known before the block; a copy, not a loop over them)
       blk[:instrs].each do |i|
         memory_step(i)
         classify(i) if head(i) == "let"
@@ -819,11 +885,24 @@ module PathbEgraph
       lsub
     end
 
+    # x with lsub applied; x itself (not a copy) when nothing in it is replaced.
     def subst_with(x, lsub)
       return x if lsub.empty?
 
       case x
-      when Array then x.map { |y| subst_with(y, lsub) }
+      when Array
+        y = nil
+        k = 0
+        while k < x.size
+          e = x[k]
+          m = subst_with(e, lsub)
+          unless m.equal?(e)
+            y ||= x.dup
+            y[k] = m
+          end
+          k += 1
+        end
+        y || x
       when String then lsub.fetch(x, x)
       else x
       end
@@ -1024,7 +1103,7 @@ module PathbEgraph
         c = operand_class(rv)
       elsif (cv = const_value(t, rv))
         c = hashcons("const", cv[0], nil, [], cv[1])
-      elsif rv.is_a?(Array) && PURE_OPS.include?(head(rv)) && !%w[load const null].include?(head(rv))
+      elsif rv.is_a?(Array) && PURE_OP.key?(head(rv)) && !NOT_CSE_OP.key?(head(rv))
         c = build_node(t, rv)
       elsif (c = build_checked(r, t, rv))
         @checked[r] = true
@@ -1167,13 +1246,23 @@ module PathbEgraph
     end
 
     # The class of a node, reusing an existing node with the same operator, type, operands and literals.
-    def hashcons(op, ty, args, kids, value = nil)
+    # stat: the fixed part of the key (node_stat) when the node has the op, type and literals of an existing one.
+    # The key of a node other than a constant is [stat_id, canonical kids]: one number for the op, type and literals, so
+    # that a lookup (made per node and per iteration) does not hash those strings again; a constant's is [op, type, value].
+    def hashcons(op, ty, args, kids, value = nil, stat = nil)
       kids = kids.map { |k| find(k) }
-      key = op == "const" ? [op, sx(ty), const_key(value)] : [op, sx(ty), args_key(args), kids]
-      return find(@nodes[@memo[key]].cls) if @memo.key?(key)
+      if op == "const"
+        key = [op, sx(ty), const_key(value)]
+      else
+        stat ||= stat_id(op, sx(ty), args_key(args))
+        key = kids_key(stat, kids)
+      end
+      m = @memo[key]
+      return find(@nodes[m].cls) if m
       return nil if @cap && @nodes.size >= @cap
 
       cid = new_node(op, ty, args, kids, value)
+      @nstat[@nodes.size - 1] = op == "const" ? key : stat
       @trail << [:memo_del, key]
       @memo[key] = @nodes.size - 1
       @changed = true
@@ -1284,9 +1373,10 @@ module PathbEgraph
             nid += 1
             next if nd.op == "leaf" || nd.op == "opaque"
 
-            key = node_key(nd)
-            if @memo.key?(key)
-              other_cls = @nodes[@memo[key]].cls
+            key = node_key(nd, nid - 1)
+            m = @memo[key]
+            if m
+              other_cls = @nodes[m].cls
               if find(nd.cls) != find(other_cls)
                 progressed = true if merge(nd.cls, other_cls)
               end
@@ -1307,9 +1397,10 @@ module PathbEgraph
           nd = @nodes[nid]
           next if nd.op == "leaf" || nd.op == "opaque"
 
-          key = node_key(nd)
-          if memo.key?(key)
-            progressed = true if merge(nd.cls, @nodes[memo[key]].cls)
+          key = node_key(nd, nid)
+          m = memo[key]
+          if m
+            progressed = true if merge(nd.cls, @nodes[m].cls)
           else
             memo[key] = nid
           end
@@ -1320,8 +1411,31 @@ module PathbEgraph
       end
     end
 
-    def node_key(nd)
-      nd.op == "const" ? [nd.op, sx(nd.ty), const_key(nd.value)] : [nd.op, sx(nd.ty), args_key(nd.args), nd.kids.map { |k| find(k) }]
+    # (the node's op, type and literals do not change: that part is made once per node, in @nstat)
+    def node_stat(nd, nid)
+      @nstat[nid] ||= nd.op == "const" ? [nd.op, sx(nd.ty), const_key(nd.value)] : stat_id(nd.op, sx(nd.ty), args_key(nd.args))
+    end
+
+    def stat_id(op, tk, akey)
+      s = [op, tk, akey]
+      @stat_ids[s] ||= @stat_ids.size
+    end
+
+    # [stat_id, kids], or, for up to two kids and small numbers (most nodes), one integer that holds the same: an integer
+    # key hashes faster than an array (under 2**50, an exact integer in any Ruby).
+    def kids_key(s, kids)
+      n = kids.size
+      if n <= 2 && s < 65_536
+        a = n > 0 ? kids[0] : 0
+        b = n > 1 ? kids[1] : 0
+        return ((s * 4 + n) * 65_536 + a) * 65_536 + b if a < 65_536 && b < 65_536
+      end
+      [s, kids]
+    end
+
+    def node_key(nd, nid)
+      s = node_stat(nd, nid)
+      nd.op == "const" ? s : kids_key(s, nd.kids.map { |k| find(k) })
     end
 
     # ---- equality saturation -----------------------------------------------------------------------------------
@@ -1360,22 +1474,22 @@ module PathbEgraph
 
     def apply_rules(nid)
       nd = @nodes[nid]
-      return if %w[leaf opaque const].include?(nd.op)
+      return if NO_RULES_OP.key?(nd.op)
 
       c = find(nd.cls)
-      return if @cval.key?(c) && !CHECKED_OPS.include?(nd.op)
+      return if @cval.key?(c) && !CHECKED_OP.key?(nd.op)
 
       kids = nd.kids.map { |k| find(k) }
       v = fold_value(nd, kids)
       unless v.nil?
         merge_const(c, nd.ty, v)
-        return unless CHECKED_OPS.include?(nd.op)
+        return unless CHECKED_OP.key?(nd.op)
       end
-      if COMMUTATIVE.include?(nd.op) && kids.size == 2 && kids[0] != kids[1]
-        add_equal(c, hashcons(nd.op, nd.ty, nd.args, kids.reverse))
+      if COMMUTATIVE_OP.key?(nd.op) && kids.size == 2 && kids[0] != kids[1]
+        add_equal(c, hashcons(nd.op, nd.ty, nd.args, kids.reverse, nil, node_stat(nd, nid)))
       end
       identities(nd, c, kids)
-      checked_identities(nd, c, kids) if CHECKED_OPS.include?(nd.op)
+      checked_identities(nd, c, kids) if CHECKED_OP.key?(nd.op)
       reassoc(nd, c, kids)
       multiply_to_shift(nd, c, kids) if nd.op == "wmul"
       offset_algebra(nd, c, kids) if nd.op == "offset"
@@ -1915,7 +2029,7 @@ module PathbEgraph
           else escape_in(i)
           end
         end
-        blk[:phis].each { |ph| ph.inc.each_value { |v| escape_in(v) } }
+        blk[:phis].each { |ph| ph.inc.each_value { |v| escape_in(v) unless v.is_a?(String) && !@roots.key?(v) } }
         escape_in(blk[:term])
       end
     end
@@ -1956,7 +2070,13 @@ module PathbEgraph
     # Marks the slots that escape through the operands of x, other than the operand `allowed` (identity).
     def escape_in(x, allowed = nil)
       case x
-      when Array then x.each { |y| escape_in(y, allowed) }
+      when Array
+        x.each do |y|
+          # a string that is not a derived address marks nothing (the String branch below)
+          next if y.is_a?(String) && !@roots.key?(y)
+
+          escape_in(y, allowed)
+        end
       when Ref
         k = slot_key(x)
         @escaping[k] = true if k && !x.equal?(allowed)
@@ -2348,14 +2468,34 @@ module PathbEgraph
     end
 
     def cse_operation?(rv)
-      rv.is_a?(Array) && PURE_OPS.include?(head(rv)) && !%w[load const null].include?(head(rv))
+      rv.is_a?(Array) && PURE_OP.key?(head(rv)) && !NOT_CSE_OP.key?(head(rv))
     end
 
     # ---- substitution and dead code --------------------------------------------------------------------------
 
+    # x with @subst applied; x itself (not a copy) when nothing in it is replaced (no pass changes a form in place).
     def subst_deep(x)
       case x
-      when Array then x.map { |y| subst_deep(y) }
+      when Array
+        y = nil
+        k = 0
+        n = x.size
+        while k < n
+          e = x[k]
+          m = if e.is_a?(String)
+                @subst.key?(e) ? subst_deep(e) : e
+              elsif e.is_a?(Array)
+                subst_deep(e)
+              else
+                e
+              end
+          unless m.equal?(e)
+            y ||= x.dup
+            y[k] = m
+          end
+          k += 1
+        end
+        y || x
       when String
         x = @subst[x] while x.is_a?(String) && @subst.key?(x)
         x
@@ -2365,7 +2505,14 @@ module PathbEgraph
 
     def count_regs(x, uses)
       case x
-      when Array then x.each { |y| count_regs(y, uses) }
+      when Array
+        x.each do |y|
+          if y.is_a?(String)
+            uses[y] += 1 if y.start_with?("%")
+          elsif y.is_a?(Array)
+            count_regs(y, uses)
+          end
+        end
       when String then uses[x] += 1 if reg?(x)
       end
     end
@@ -2396,7 +2543,12 @@ module PathbEgraph
     # Applies @subst (the replaced registers) to every phi argument, instruction and terminator.
     def apply_subst(out)
       out.each_value do |blk|
-        blk[:phis].each { |ph| ph.inc.transform_values! { |v| subst_deep(v) } }
+        blk[:phis].each do |ph|
+          ph.inc.each do |p, v|
+            nv = v.is_a?(String) && !@subst.key?(v) ? v : subst_deep(v)
+            ph.inc[p] = nv unless nv.equal?(v)
+          end
+        end
         blk[:instrs] = blk[:instrs].map { |i| head(i) == "let" ? ["let", i[1], i[2], subst_deep(i[3])] : subst_deep(i) }
         blk[:term] = subst_deep(blk[:term])
       end
@@ -2432,8 +2584,15 @@ module PathbEgraph
 
     # /\A-?\d+\z/ and /\A-?0x\h+\z/i and the float literal /\A-?\d+(\.\d+)?([eE][-+]?\d+)?\z/ as character scans: the
     # script world has no Regexp. digits_from(s, i) is the index after the run of digits starting at i (i when none).
+    # (on the bytes, with no string per character: the digits are ASCII, so a byte index is a character index up to there)
     def digits_from(s, i)
-      i += 1 while i < s.size && s[i] >= "0" && s[i] <= "9"
+      n = s.bytesize
+      while i < n
+        c = s.getbyte(i)
+        break unless c >= 48 && c <= 57
+
+        i += 1
+      end
       i
     end
 
@@ -2446,7 +2605,16 @@ module PathbEgraph
     def hex_literal?(s)
       i = s.start_with?("-") ? 1 : 0
       return false unless s.size > i + 2 && s[i] == "0" && (s[i + 1] == "x" || s[i + 1] == "X")
-      s[(i + 2)..].each_char.all? { |c| (c >= "0" && c <= "9") || (c >= "a" && c <= "f") || (c >= "A" && c <= "F") }
+
+      i += 2
+      n = s.bytesize
+      while i < n
+        c = s.getbyte(i)
+        return false unless (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+
+        i += 1
+      end
+      true
     end
 
     # A float literal as printed in the IR: an integer or a decimal, with an optional exponent.
@@ -2559,7 +2727,7 @@ module PathbEgraph
       out.each_value do |blk|
         blk[:phis].reject! do |ph|
           others = ph.inc.values.map { |v| subst_deep(v) }.reject { |v| v == ph.name }
-          next false if others.empty? || others.map { |v| sx(v) }.uniq.size != 1
+          next false if others.empty? || !one_operand?(others)
 
           @subst[ph.name] = others.first
           @stats[:phis_replaced] += 1
