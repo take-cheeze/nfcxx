@@ -3,6 +3,7 @@
  * runs the same body on native values. Calls go through mrb_funcall, the runtime's dispatch, as native_gem_test's do; errors
  * are caught with mrb_protect_error. Built and run by run_native_gem.sh. */
 #include <stdio.h>
+#include <string.h>
 #include "../mruby.h"
 
 extern "C" void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
@@ -47,8 +48,8 @@ static mrb_value plane_set_ox_body(mrb_state *m, mrb_value self, mrb_int ox) {
   return self;
 }
 
-/* the same method, typed: its wrapper is generated */
-NFCX_TYPED_NATIVE(plane_set_ox, (int64_t ox)) {
+/* the same method, typed and registered: its wrapper is generated, and the table names it (gen_typed_natives.rb) */
+NFCX_TYPED_NATIVE_IN(plane_set_ox, "TypedPlane", "ox=", (int64_t ox)) {
   const mrb_value cur = mrb_iv_get(M, self, sym("@ox"));
   if (mrb_fixnum_p(cur) && mrb_fixnum(cur) == ox) return self;
   mrb_iv_set(M, self, sym("@ox"), mrb_fixnum_value(ox));
@@ -135,6 +136,10 @@ static void entry(MV *ret) {
   typed = mrb_obj_new(&M, typed_cls, 0, NULL);
   hand = mrb_obj_new(&M, hand_cls, 0, NULL);
   str = mrb_str_new_cstr(&M, "x");
+
+  /* the registered form's declaration names the Ruby method the table lists (gen_typed_natives.rb) */
+  check(strcmp(nfcx_typed_decl_plane_set_ox.owner, "TypedPlane") == 0 && strcmp(nfcx_typed_decl_plane_set_ox.method, "ox=") == 0,
+        "NFCX_TYPED_NATIVE_IN declares its owner and method");
 
   /* the example: the body runs on a change only, as plane_set_ox's does */
   mrb_bool failed = 0;

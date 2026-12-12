@@ -19,6 +19,8 @@ v=${MRBBC_VALUE:-8}
 # the test's presym table (its MRB_DATA_IVAR_ENTRY names), written the way a program writes its own
 mkdir -p "$work/presym"
 ruby "$rt/mruby_compat/gen_presym.rb" "$work/presym/nfcx_presym.h" "$here" >/dev/null
+# the typed-native table (--typed-natives) is what the sources declare
+ruby "$rt/mruby_compat/gen_typed_natives.rb" --check "$rt/mruby_compat/typed_natives.tsv" "$rt/mruby_compat"
 "$cc" -std=c99 -Wall -Wextra -Wno-unused-parameter -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" \
   -c "$rt/mrbrt.c" -o "$work/mrbrt.o"
 "$cc" -std=c11 -Wall -Wextra -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 \

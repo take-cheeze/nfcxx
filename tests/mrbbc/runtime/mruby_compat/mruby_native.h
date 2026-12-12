@@ -1020,6 +1020,17 @@ static inline const char *mrb_string_value_cstr(mrb_state *M, mrb_value *v) {
 #define NFCX_TYPED_NATIVE(name, params) NFCX_TYPED_NATIVE_IMPL(name, NFCX_COMMA, NFCX_UNPAREN params)
 #define NFCX_TYPED_NATIVE0(name) NFCX_TYPED_NATIVE_IMPL(name, , )
 
+/* The registered form: NFCX_TYPED_NATIVE_IN(name, "Owner", "method", (int64_t a)) { body } also defines nfcx_typed_decl_name, the
+ * Ruby owner and method names. gen_typed_natives.rb reads these declarations from the sources into the table the lowerer takes
+ * (--typed-natives). The C name comes first because a string literal cannot name a C symbol. */
+struct nfcx_typed_decl {
+  const char *owner;
+  const char *method;
+};
+#define NFCX_TYPED_NATIVE_IN(name, owner, method, params)           \
+  inline constexpr nfcx_typed_decl nfcx_typed_decl_##name = {owner, method}; \
+  NFCX_TYPED_NATIVE(name, params)
+
 namespace nfcx {
 
 /* one argument's storage: mrb_get_args writes it through the pointer of its spec's type */
