@@ -25,6 +25,8 @@ require_relative '../../tools/bc2cpp/nomethod_reviewed_probe'
 require_relative '../../tools/bc2cpp/closed_world_env'
 require_relative 'cxx'
 
+require 'json'
+
 module Bc2cppFixtureRuntime
   ROOT = BC2CPP_WORLD_ROOT
   # BC2CPP_TOOL names another legacy_cpp.rb (a mutant copy, scripts/bc2cpp/class_pools_mutation_check.rb).
@@ -39,6 +41,12 @@ module Bc2cppFixtureRuntime
   end
 
   module_function
+
+  # The compiled methods generate wrote to BC2CPP_ANNOTATIONS: owner, name, label, entry and impl as data. A check reads
+  # these instead of parsing the `// Owner#name (compiled from irep` comments, which only --annotated keeps.
+  def method_annotations(dir)
+    JSON.parse(File.read(File.join(dir, 'annotations.json')))
+  end
 
   def mrbc
     MrbcRbDefault.from_env
@@ -215,7 +223,7 @@ module Bc2cppFixtureRuntime
       File.join(dir, extra_path).tap { |file| FileUtils.mkdir_p(File.dirname(file)) && File.write(file, text) }
     end
     env = { 'MRBC' => mrbc, 'OUT_SYMBOL' => 'fixture', 'OUT_DIR' => dir,
-            'BC2CPP_SELF_REGISTERING' => '1' }
+            'BC2CPP_SELF_REGISTERING' => '1', 'BC2CPP_ANNOTATIONS' => File.join(dir, 'annotations.json') }
     env['SKIP_UNSUPPORTED'] = '1' if skip_unsupported
     # COLD_COMPACT: a fixture is its own world, so the world's cold list (profiled on its methods) is not read.
     env['BC2CPP_COLD_LIST'] = ENV.fetch('BC2CPP_COLD_LIST', File::NULL)
