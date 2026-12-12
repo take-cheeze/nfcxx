@@ -102,6 +102,26 @@ static void clo_part(MV *fr) {
 #undef t
 }
 
+/* constants and global variables holding strings, overwritten round by round (the class of Object and the global list hold them) */
+static void const_part(MV *fr) {
+#define v fr[0]
+#define t fr[1]
+  long i, round;
+  for (round = 0; round < 4; round++) {
+    for (i = 0; i < 100; i++) {
+      item_str(&v, i + round, "const");
+      mrbbc_setconst_object("RC_CONST", &v);
+      mrbbc_setglobal("$rc_global", &v);
+      item_str(&t, i, "junk");
+    }
+    mrbbc_gc_set_threshold(1);
+    mrbbc_gc_collect();
+    mrbbc_gc_set_threshold(0);
+  }
+#undef v
+#undef t
+}
+
 static void body(MV *ret) {
   MV fr[4];
   MrbbcGCFrame f;
@@ -110,6 +130,7 @@ static void body(MV *ret) {
   hash_part(fr);
   obj_part(fr);
   clo_part(fr);
+  const_part(fr);
   mrbbc_gc_collect();
   mrbbc_gc_leave(&f);
 }

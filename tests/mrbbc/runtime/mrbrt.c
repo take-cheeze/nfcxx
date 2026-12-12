@@ -3334,7 +3334,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     e->next = c->consts;
     c->consts = e;
   }
-  e->val = *val;
+  rc_set_item(&e->val, *val);
   if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && c == object_cls()) {
     cls_of(val)->name = name;
     cls_of(val)->key = name;
@@ -3373,7 +3373,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
     e->next = c->sconsts;
     c->sconsts = e;
   }
-  e->val = *val;
+  rc_set_item(&e->val, *val);
 }
 
 /* private_constant(*names) as a self call of a class or module body (self is recv): each name (a Symbol or a String, else
@@ -4173,7 +4173,7 @@ void mrbbc_setglobal(const char *name, const MV *val) {
     g->next = gvar_head;
     gvar_head = g;
   }
-  g->val = *val;
+  rc_set_item(&g->val, *val);
 }
 
 /* The main object: self of the top level, an instance of Object that prints as "main" (its to_s and inspect). The lowered entry
@@ -13738,7 +13738,7 @@ static void ri_consts(RImg *r, MConst **head) {
     }
     e->sym = intern(e->name);
     e->priv = ri_byte(r);
-    e->val = ri_value(r);
+    rc_push_item(&e->val, ri_value(r));
   }
 }
 /* the ivars of self (none before): read newest first, set oldest first, so the list and the inline slots are as they were */
@@ -14205,7 +14205,7 @@ static void world_restore_main(MV *ret) {
       break;
     }
     g->sym = intern(g->name);
-    g->val = ri_value(&r);
+    rc_push_item(&g->val, ri_value(&r));
   }
   memset(gvar_cache, 0, sizeof gvar_cache);
   /* the owners of the method numbers */
@@ -22917,9 +22917,15 @@ static void traverse(const void *p) {
       if (HDR(o)->stack) mark_obj(*stk_fwd(o)); /* the heap copy it moved to, which its frame's registers take later */
       break;
     }
-    case GC_IVAR: {
+    case GC_IVAR: {  /* a global variable's node (the object's instance variables are marked by their objects) */
       const MIvar *v = p;
+#if RC_VERIFY_ON
+      rc_scope_obj = 1;  /* the value is counted; the next node is not */
+#endif
       mark_value(&v->val);
+#if RC_VERIFY_ON
+      rc_scope_obj = 0;
+#endif
       mark_obj(v->next);
       break;
     }
@@ -22938,8 +22944,14 @@ static void traverse(const void *p) {
       mark_obj(c->ivars);
       mark_obj(c->super);
       mark_obj(c->next);
+#if RC_VERIFY_ON
+      rc_scope_obj = 1;  /* the constants' values are counted; the rest of the class is not */
+#endif
       for (e = c->consts; e != NULL; e = e->next) mark_value(&e->val);
       for (e = c->sconsts; e != NULL; e = e->next) mark_value(&e->val);
+#if RC_VERIFY_ON
+      rc_scope_obj = 0;
+#endif
       for (k = 0; k < c->ninc; k++) mark_obj(c->incs[k]);
       for (k = 0; k < c->npre; k++) mark_obj(c->pres[k]);
       for (k = 0; k < c->next_; k++) mark_obj(c->exts[k]);
