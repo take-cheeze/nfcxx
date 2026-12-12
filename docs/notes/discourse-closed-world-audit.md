@@ -162,3 +162,22 @@ The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`,
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
 Most of the remaining clean files are the rest of `json_api_kit`, onebox engines, service steps and the validators that
 query models, which need ActiveRecord or Rails to run. None of this is a Discourse boot.
+
+## Self calls of Object methods in the world
+
+Measured on the single-program world of lib and app (`mrbbc_lower --report-all`, `--report-owners`). The lowerer refused 181 self
+calls of Object's methods (`new` 160, `send` 8, `hash` 4, and others). They are refused because the name is defined somewhere in
+the program, and the lowerer does not track which class a call's self belongs to.
+
+- `--report-owners` (commit 6d395080, e5073260) prints, per method, its owner class and superclass, with the function id the
+  refusals name (`mrb_m<id>`). Superclass `?` means an expression or an unresolved name.
+- Owner-chain lift (commit 5542b578): a self call of `new` or `hash` is lowered as Object's method when the owner's chain is known
+  (program classes ending at Object, no mixin), no class on it defines the name, and no class defining the name inherits from the
+  owner. A probe that lifts matches CRuby under `mrbc-run`; one that overrides in a subclass stays refused.
+- Result on the world: 0 of the 181 lift. The refusals that remain are blocked by (1) a dynamic `define_method` (name not
+  literal) in the owner's class or an ancestor: 103 refusals, (2) a superclass that is not a unique program class or is an
+  expression: 50, (3) a method not defined in a class: 7, which fall to the same check.
+
+Next step: record the literal names that dynamic `define_method` calls define, so a dynamic call only blocks the names it could
+define, and resolve superclasses through constant chains (`A::B`, `Struct.new`) to lift the 50. Other Object methods (`send`,
+`format`) still need their own lowering in self form; only `new` and `hash` have one today.
