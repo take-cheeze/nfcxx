@@ -218,6 +218,8 @@ case $BACKEND in qbe | c | nfcast-rb) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is 
 [ "$BACKEND" = nfcast-rb ] && [ "$TARGET" != host ] && { echo "mrbbc-lower: MRBBC_BACKEND=nfcast-rb runs on the host only" >&2; exit 2; }
 # the target's compile flags (empty on the host); the link of a cross build is static, so qemu-arm needs no sysroot
 LOWER_FLAGS=${MRBBC_LOWER_FLAGS:-}
+# a verifier runtime (MRBBC_RC_VERIFY in RT_CFLAGS) gets the lowering's counted register stores, as bc2cpp's build does
+case ${RT_CFLAGS:-} in *MRBBC_RC_VERIFY*) LOWER_FLAGS="$LOWER_FLAGS --rc-counts" ;; esac
 TFLAGS=${ARM_ARCH:-}
 LFLAGS=
 [ "$TARGET" = armhf ] && LFLAGS=-static

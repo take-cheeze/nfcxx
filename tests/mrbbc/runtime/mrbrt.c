@@ -1990,25 +1990,25 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
     switch (op) {
       case MRBBC_LIT_END: return;
       case MRBBC_LIT_SYM: mrbbc_sym(d, names[code[1] | code[2] << 8]); code += 3; break;
-      case MRBBC_LIT_I8: *d = int_value((signed char)code[1]); code += 2; break;
+      case MRBBC_LIT_I8: rc_push_item(d, int_value((signed char)code[1])); code += 2; break;
       case MRBBC_LIT_I32:
-        *d = int_value((int32_t)((uint32_t)code[1] | (uint32_t)code[2] << 8 | (uint32_t)code[3] << 16 | (uint32_t)code[4] << 24));
+        rc_push_item(d, int_value((int32_t)((uint32_t)code[1] | (uint32_t)code[2] << 8 | (uint32_t)code[3] << 16 | (uint32_t)code[4] << 24)));
         code += 5;
         break;
-      case MRBBC_LIT_NIL: *d = nil_value(); code += 1; break;
-      case MRBBC_LIT_TRUE: *d = bool_value(1); code += 1; break;
-      case MRBBC_LIT_FALSE: *d = bool_value(0); code += 1; break;
+      case MRBBC_LIT_NIL: rc_push_item(d, nil_value()); code += 1; break;
+      case MRBBC_LIT_TRUE: rc_push_item(d, bool_value(1)); code += 1; break;
+      case MRBBC_LIT_FALSE: rc_push_item(d, bool_value(0)); code += 1; break;
       case MRBBC_LIT_STR:
       case MRBBC_LIT_FSTR:
         (op == MRBBC_LIT_STR ? mrbbc_str_new : mrbbc_str_new_frozen)(d, names[code[1] | code[2] << 8], code[3] | code[4] << 8);
         code += 5;
         break;
-      case MRBBC_LIT_MOVE: *d = r[code[1]]; code += 2; break;
+      case MRBBC_LIT_MOVE: rc_push_item(d, r[code[1]]); code += 2; break;
       case MRBBC_LIT_HASH:
         n = code[1];
         mrbbc_hash_new(tmp, n);
         for (i = 0; i < n; i++) mrbbc_hash_set(tmp, &d[2 * i], &d[2 * i + 1]);
-        *d = *tmp;
+        rc_push_item(d, *tmp);
         code += 2;
         break;
       case MRBBC_LIT_ARRAY:
@@ -2016,7 +2016,7 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
         n = code[2];
         if (n == 0) mrbbc_ary_new(tmp, 0);
         else mrbbc_ary_lit(tmp, &r[code[1]], n);
-        *d = *tmp;
+        rc_push_item(d, *tmp);
         code += 3;
         break;
       case MRBBC_LIT_ARYPUSH:
@@ -3456,6 +3456,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     e->name = name;
     e->sym = intern(name);
     e->priv = 0;
+    e->val = nil_value();  /* a new entry holds no value yet (alloc does not clear it): rc_set_item releases the old one */
     e->next = c->consts;
     c->consts = e;
   }
@@ -3495,6 +3496,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
     e->name = name;
     e->sym = intern(name);
     e->priv = 0;
+    e->val = nil_value();  /* as a constant's entry: alloc does not clear it */
     e->next = c->sconsts;
     c->sconsts = e;
   }
@@ -22376,7 +22378,7 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
 void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv) {
   mrbbc_gc_enter(f, frame, n);
   mrbbc_method_frame(f);
-  frame[0] = argv[0];
+  rc_push_item(&frame[0], argv[0]);
 }
 
 /* the general case of mrbbc_method_enter_bind, out of line so that the common case saves no registers */
@@ -22394,8 +22396,8 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
    * arguments are written once, the other registers made nil, and the frame registered as mrbbc_method_enter does. */
   if (((ud >> 6) & 0x3fffUL) == 0 && kw == 0 && argc == (long)(ud & 0x3fUL) && argc < n) {
     long k;
-    frame[0] = argv[0];
-    for (k = 1; k <= argc; k++) frame[k] = argv[k];
+    rc_push_item(&frame[0], argv[0]);
+    for (k = 1; k <= argc; k++) rc_push_item(&frame[k], argv[k]);
     /* (k is opaque to the compiler, which would make the loop a call of memset: more than the few stores a frame needs) */
     for (; k + 1 < n; k += 2) {
       __asm__("" : "+r"(k));
