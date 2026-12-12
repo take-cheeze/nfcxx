@@ -1009,7 +1009,7 @@ static inline const char *mrb_string_value_cstr(mrb_state *M, mrb_value *v) {
  * called with the values read. NFCX_TYPED_NATIVE0(name) is the form without parameters. nfcx::direct<&nfcx_typed_name>(M,
  * self, a, b, c) runs the same body on native values. Parameter types are int64_t, double and bool only: any other is a
  * static_assert (see typed_param). */
-#ifdef __cplusplus
+#if defined(__cplusplus) && __cplusplus >= 201703L  /* auto template parameters: C++17 only */
 #define NFCX_UNPAREN(...) __VA_ARGS__
 #define NFCX_COMMA ,
 #define NFCX_TYPED_NATIVE_IMPL(name, comma, plist)                                                      \
@@ -1132,6 +1132,6 @@ mrb_value direct(mrb_state *M, mrb_value self, A... args) {
 }
 
 }  // namespace nfcx
-#endif /* __cplusplus */
+#endif /* typed natives: C++17 */
 
 #endif
