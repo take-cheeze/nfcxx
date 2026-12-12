@@ -19,6 +19,9 @@ module WorldDiscovery
       @pin = pin
       @overlay = overlay && File.expand_path(overlay)
       @events = []
+      # The text of every eval-generated compilation, one file per SHA-256 (eval-sources/ next to the manifest): the
+      # closed world compiles these statically in place of the eval.
+      @eval_dir = File.join(File.dirname(@output), 'eval-sources')
       @initial_load_path = $LOAD_PATH.dup
       @environment = %w[RAILS_ENV RACK_ENV LOAD_PLUGINS DISABLE_BOOTSNAP BUNDLE_WITH BUNDLE_WITHOUT BUNDLE_FROZEN BUNDLE_GEMFILE BUNDLE_PATH GEM_HOME GEM_PATH LD_LIBRARY_PATH DISCOURSE_REDIS_HOST DISCOURSE_REDIS_PORT DISCOURSE_MESSAGE_BUS_REDIS_HOST DISCOURSE_MESSAGE_BUS_REDIS_PORT DISCOURSE_DB_HOST DISCOURSE_DB_PORT DISCOURSE_DB_NAME].to_h do |key|
         [key, ENV[key]]
@@ -33,13 +36,20 @@ module WorldDiscovery
       trace = TracePoint.new(:script_compiled) do |event|
         seq = event.instruction_sequence
         generated = event.eval_script
+        sha = generated && Digest::SHA256.hexdigest(generated)
+        if generated
+          FileUtils.mkdir_p(@eval_dir)
+          target = File.join(@eval_dir, "#{sha}.rb")
+          File.binwrite(target, generated) unless File.exist?(target)
+        end
         @events << {
           'kind' => generated ? 'eval' : 'file',
           'path' => seq.absolute_path || seq.path,
           'caller' => event.path,
           'line' => event.lineno,
-          'source_sha256' => generated && Digest::SHA256.hexdigest(generated),
-          'source_bytes' => generated && generated.bytesize
+          'source_sha256' => sha,
+          'source_bytes' => generated && generated.bytesize,
+          'source' => generated && "eval-sources/#{sha}.rb"
         }.compact
       end
       begin
