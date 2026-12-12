@@ -9,6 +9,23 @@ require 'rbconfig'
 require 'fileutils'
 
 module WorldDiscovery
+  # The class or instance a string eval runs in. A class_eval, module_eval or instance_eval call is reported by a TracePoint
+  # on c_call and c_return with its receiver and call site, and a string compiled at that call site is the one it evaluates.
+  # A wrapper method would not do: a Ruby frame between the caller and class_eval hides the caller's local variables from the
+  # string, which class_eval gives it.
+  EVAL_CALLS = %i[class_eval module_eval instance_eval].freeze
+
+  # The name of a class_eval-style call's receiver, read through the C methods: a Ruby name or inspect of a model class runs its
+  # code in the middle of the boot (ActiveRecord's table_name), which must not happen here.
+  def self.receiver_name(receiver)
+    if Module === receiver
+      Module.instance_method(:name).bind_call(receiver) || Module.instance_method(:to_s).bind_call(receiver)
+    else
+      klass = Kernel.instance_method(:class).bind_call(receiver) rescue nil
+      klass && Module.instance_method(:name).bind_call(klass)
+    end
+  end
+
   class Recorder
     def initialize(root:, entry:, output:, pin: nil, overlay: nil)
       @root = File.realpath(root)
@@ -33,6 +50,17 @@ module WorldDiscovery
     def run
       completed = false
       failure = nil
+      # the class_eval-style calls in progress, innermost last: a string compiled at a call's site is its string
+      eval_calls = []
+      calls = TracePoint.new(:c_call, :c_return) do |event|
+        next unless EVAL_CALLS.include?(event.method_id)
+        if event.event == :c_call
+          eval_calls << { 'method' => event.method_id, 'path' => event.path, 'line' => event.lineno,
+                          'receiver' => WorldDiscovery.receiver_name(event.self), 'receiver_kind' => event.method_id == :instance_eval ? 'instance' : 'module' }
+        elsif eval_calls.last && eval_calls.last['method'] == event.method_id
+          eval_calls.pop
+        end
+      end
       trace = TracePoint.new(:script_compiled) do |event|
         seq = event.instruction_sequence
         generated = event.eval_script
@@ -42,6 +70,9 @@ module WorldDiscovery
           target = File.join(@eval_dir, "#{sha}.rb")
           File.binwrite(target, generated) unless File.exist?(target)
         end
+        # the class_eval-style call whose site compiled this string (the call's own file and line)
+        call = generated && eval_calls.last
+        call = nil unless call && call['path'] == event.path && call['line'] == event.lineno
         @events << {
           'kind' => generated ? 'eval' : 'file',
           'path' => seq.absolute_path || seq.path,
@@ -49,11 +80,14 @@ module WorldDiscovery
           'line' => event.lineno,
           'source_sha256' => sha,
           'source_bytes' => generated && generated.bytesize,
-          'source' => generated && "eval-sources/#{sha}.rb"
+          'source' => generated && "eval-sources/#{sha}.rb",
+          'receiver' => call && call['receiver'],
+          'receiver_kind' => call && call['receiver_kind']
         }.compact
       end
       begin
         Dir.chdir(@root) do
+          calls.enable
           trace.enable
           load @entry
           completed = true
@@ -64,6 +98,7 @@ module WorldDiscovery
         raise
       ensure
         trace.disable
+        calls.disable
         write_manifest(completed, failure)
       end
     end
