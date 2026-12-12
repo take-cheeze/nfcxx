@@ -520,7 +520,19 @@ static inline MAry *ary_of(const MV *v) {
   return a;
 }
 
-static inline void set_obj(MV *dst, int tag, const void *p) { *dst = ptr_value(tag, p); }
+/* A store into a frame slot (or any value holder) that counts the new value under MRBBC_RC_VERIFY (the walking pool, value
+ * size 8): the count of a heap value a slot holds is kept (rc_push_item in mrbrt.c does the same). The old value is not
+ * released, so a count can run high (a leak the trace reclaims) but never low. */
+#if defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY && MRBBC_GC_WALK && MRBBC_VALUE == 8
+static inline void mv_store_counted(MV *dst, MV v) {
+  MRBBC_WORD w = v.w;
+  if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_inc(HDR((void *)(uintptr_t)w));
+  *dst = v;
+}
+#else
+#define mv_store_counted(dst, v) (*(dst) = (v))
+#endif
+static inline void set_obj(MV *dst, int tag, const void *p) { mv_store_counted(dst, ptr_value(tag, p)); }
 
 static inline MClass *cls_of(const MV *v) { return (MClass *)ptr_of(v); }
 

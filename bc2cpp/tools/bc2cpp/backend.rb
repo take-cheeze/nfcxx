@@ -127,6 +127,8 @@ module Bc2cppBackend
     lower_args = ["--value=#{options.fetch(:value, '8')}"]
     lower_args << "--pointer=#{options[:pointer]}" if options[:pointer]
     lower_args << '--no-ic' if options[:no_ic]
+    # a runtime built with the reference-count verifier (RT_CFLAGS, mrbbc_build.rb) counts the register copies too
+    lower_args << '--rc-counts' if ENV.fetch('RT_CFLAGS', '').include?('MRBBC_RC_VERIFY')
     lower_args << '--shared-dispatch' if options[:shared_dispatch]
     lower_args.concat(exports.map { |name| "--export-i64=#{name}" })
     lower_args.concat(natives.map { |name| "--native-method=#{name}" })

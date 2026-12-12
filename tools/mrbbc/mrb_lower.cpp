@@ -647,6 +647,7 @@ int g_value_bytes = 8;
 // C long that the runtime's prototypes take (counts, statuses, the argc of a method).
 int g_pointer_bytes = 8;
 bool g_no_ic = false;
+bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
 bool g_no_flt_inline = false;
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
@@ -6108,6 +6109,7 @@ std::string expand_copies(Ctx &c, const std::string &body) {
     }
     for (int k = 0; k < words; ++k) {
       std::string p = c.fresh();
+      if (g_rc_counts && word_layout()) out << "  (eval (call void &\"mrbbc_rc_inc_word\" " << vals[static_cast<std::size_t>(k)] << "))\n";
       out << "  (let " << p << " (ptr " << ty << ") (offset " << dst << " " << 8 * k << "))\n";
       out << "  (store " << ty << " " << p << " " << vals[static_cast<std::size_t>(k)] << ")\n";
     }
@@ -17710,6 +17712,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
+  g_rc_counts = options.rc_counts;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
@@ -17889,6 +17892,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
+  g_rc_counts = options.rc_counts;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
