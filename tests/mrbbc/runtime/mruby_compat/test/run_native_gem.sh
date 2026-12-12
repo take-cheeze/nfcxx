@@ -28,3 +28,9 @@ ruby "$rt/mruby_compat/gen_presym.rb" "$work/presym/nfcx_presym.h" "$here" >/dev
 "$work/native_gem_test" > "$work/out.txt"  # NATIVE_GC_STRESS is read by the test itself
 cat "$work/out.txt"
 grep -q "native gem milestone OK" "$work/out.txt"
+# typed natives (NFCX_TYPED_NATIVE and nfcx::direct, mruby_native.h): the same runtime, no C gem
+"$cxx" -std=c++17 -Wall -Wextra -Wno-unused-parameter -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 -I"$rt/mruby_compat" -I"$work/presym" -I"$onig_inc" \
+  -o "$work/typed_native_test" "$here/typed_native_test.cpp" "$rt/mruby_compat/mruby_c.cpp" "$work/mrbrt.o" "$onig_lib" -lm
+"$work/typed_native_test" > "$work/typed.txt"
+cat "$work/typed.txt"
+grep -q "typed native milestone OK" "$work/typed.txt"
