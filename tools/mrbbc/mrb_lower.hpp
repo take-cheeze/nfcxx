@@ -127,6 +127,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
 // number of functions scanned.
 std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options = {},
                                          std::size_t *functions = nullptr);
+// --report-facts: the receiver facts of each send (one line per send; the analysis of the type facts, no output of IR).
+std::vector<std::string> report_facts(const mrb::Module &module, const LowerOptions &options = {});
 
 }  // namespace mrbbc
 

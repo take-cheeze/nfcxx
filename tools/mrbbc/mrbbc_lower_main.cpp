@@ -190,7 +190,7 @@ bool read_typed_natives(const std::string &file, std::vector<mrbbc::TypedNative>
 int main(int argc, char **argv) {
   mrbbc::LowerOptions options;
   const char *path = nullptr;
-  bool usage = false, report = false, list_gems = false, unused_gems = false, without_unused = false;
+  bool usage = false, report = false, report_facts = false, list_gems = false, unused_gems = false, without_unused = false;
   std::string dump_layer;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -230,6 +230,8 @@ int main(int argc, char **argv) {
       options.no_mul_inline = true;
     } else if (arg == "--report-all") {
       report = true;
+    } else if (arg == "--report-facts") {
+      report_facts = true;
     } else if (arg.compare(0, 13, "--export-i64=") == 0) {
       options.i64_exports.push_back(arg.substr(13));
     } else if (arg.compare(0, 14, "--without-gem=") == 0) {
@@ -342,6 +344,10 @@ int main(int argc, char **argv) {
           std::printf("%s\n", g.c_str());
         return 0;
       }
+    }
+    if (report_facts) {
+      for (const std::string &line : mrbbc::report_facts(m, options)) std::printf("%s\n", line.c_str());
+      return 0;
     }
     if (report) {
       std::size_t functions = 0;
