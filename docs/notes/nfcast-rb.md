@@ -59,11 +59,14 @@ A function's statements are linked, not listed (`Builder`, "control flow"). Each
 tail-calls the statement after it: its `next`, or the first statement of one arm of a branch. An `if` is such a branch, a
 forward `goto` is no statement at all but the links that lead to its label, and labels may be anywhere, also inside an
 `if`'s blocks. A backward `goto` is a `Goto` node: it returns its target to `exec_top`'s loop, which runs the chain from
-there, so `Goto::exec` and `exec_top` are where every loop goes round. `Goto::exec` is a loop's back-edge: the point of
+there, so `Goto::run` and `exec_top` are where every loop goes round. `Goto::run` is a loop's back-edge: the point of
 on-stack replacement (below). A `return`, or the end of the function (`End`),
-returns null and the call ends. The chain is a chain of jumps only with the compiler's sibling-call optimization, which
-the build asks for (`-foptimize-sibling-calls`); without it, it is a recursion as deep as the statements between two
-backward gotos.
+returns null and the call ends. A statement runs through its `step`, a function pointer of one type
+(`Stmt* (*)(Stmt*, Frame&)`) that the statement's class sets, and a step tail-calls the step of the next statement with
+`[[clang::musttail]]` (`NFCAST_RB_TAIL`): clang makes that a jump at every optimisation level or refuses to compile. A
+virtual `exec` could not do this, since the callee's `this` differs from the caller's. GCC has no `musttail`, so there the
+chain is a chain of jumps only with the sibling-call optimization the build asks for (`-foptimize-sibling-calls`);
+without it, it is a recursion as deep as the statements between two backward gotos.
 
 A call's slots are zeroed on entry except the register frame and the GC record, which `mrbbc_gc_enter` sets, the rule of
 the C emitter (`scripts/pathb-c-emit.rb`).
@@ -212,7 +215,7 @@ A long loop at the top level, `while i < 20_000_000; s += i & 7; i += 1; end` (n
 | nfcast-rb, a cached run | 0.08 s |
 | mruby 4.0 | 0.87 s |
 
-The back-edge's count and test in `Goto::exec` cost the interpreter about 1% here (1.87 s to 1.98 s against 1.85 s to
+The back-edge's count and test in `Goto::run` cost the interpreter about 1% here (1.87 s to 1.98 s against 1.85 s to
 1.89 s without them), the worst case: a loop of a few statements.
 The interpreter's job is to start at once and run while the compile happens. On the suite's largest program
 (`ensure_several`, 250 KB of IR), mrbc_rb plus the lowering take 0.22 s. The compile (emitter, QBE, `cc -shared`) takes
