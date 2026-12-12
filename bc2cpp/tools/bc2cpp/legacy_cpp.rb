@@ -292,6 +292,13 @@ def bc2cpp_own_unit_file(symbol, own_mrblib)
   ->(file) { file.match?(own_mrblib) }
 end
 
+# BC2CPP_ANNOTATIONS=PATH: each compiled method's owner, name, irep label and C symbols as data. A constant rather than a local of
+# BC2CPP_MAIN below: mrbc (this file is compiled by it for the bootstrap) allows a lambda 255 locals, and a local there overflowed.
+BC2CPP_WRITE_ANNOTATIONS = lambda do |compiled, path|
+  require 'json'
+  File.write(path, JSON.generate(compiled.map { |m| m.slice(:owner, :name, :label, :entry, :impl, :unsupported) }))
+end
+
 BC2CPP_MAIN = lambda do
   next unless $PROGRAM_NAME == __FILE__
 
@@ -1696,12 +1703,9 @@ BC2CPP_MAIN = lambda do
   end
   # MULTI_RETURN: the callees a destructuring caller names get their `X_mr` (codegen_multi_return.rb).
   compiled = gen.multi_return_link!(compiled)
-  # BC2CPP_ANNOTATIONS=PATH: each compiled method's owner, name, irep label and C symbols as data. A check reads these
-  # rather than the `// Owner#name (compiled from irep` comment, which only --annotated keeps in the output.
-  if (annotations_path = ENV['BC2CPP_ANNOTATIONS'])
-    require 'json'
-    File.write(annotations_path, JSON.generate(compiled.map { |m| m.slice(:owner, :name, :label, :entry, :impl, :unsupported) }))
-  end
+  # BC2CPP_ANNOTATIONS=PATH: see BC2CPP_WRITE_ANNOTATIONS. A check reads these rather than the `// Owner#name (compiled from
+  # irep` comment, which only --annotated keeps in the output.
+  BC2CPP_WRITE_ANNOTATIONS.call(compiled, ENV['BC2CPP_ANNOTATIONS']) if ENV['BC2CPP_ANNOTATIONS']
   # RESCUE_SHARED_HANDLER (rescue_shared_handler.rb): each helper defined ahead of its first site, before any pass reads
   # the methods' text.
   warn RescueSharedHandler.summary(RescueSharedHandler.place(compiled, symbol))
