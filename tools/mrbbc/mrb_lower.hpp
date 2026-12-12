@@ -27,8 +27,11 @@ struct TypedNative {
 
 struct LowerOptions {
   int value_bytes = 8;
-  // --typed-natives=FILE: the table of typed natives. Read and checked; the lowering does not use it yet.
+  // --typed-natives=FILE: the table of typed natives (gen_typed_natives.rb). Read and checked.
   std::vector<TypedNative> typed_natives;
+  // --typed-direct-natives: a send the facts prove a typed native's call is a direct call of its C entry point
+  // (typed_direct_prepare). Off by default; needs typed_natives, and the program must link nfcx_shim_<symbol> (--shims).
+  bool typed_direct_natives = false;
   // The data model of the target: 8 for LP64 (long and pointers 8 bytes, the default; the QBE route), 4 for ILP32 (long and
   // pointers 4 bytes: 32-bit Arm through scripts/pathb-c-emit.rb). The IR's (layout ...) header says which. A
   // value word of the 8-byte layout and the int64 of the 16-byte one are then long_long, and long keeps the C long of the

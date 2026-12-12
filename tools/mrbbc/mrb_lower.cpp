@@ -593,6 +593,11 @@ struct Ctx {
   // Methods specialized by argument types (spec_site): the name of the call being lowered and its arguments' facts
   std::string spec_name;
   std::vector<int> spec_tys;
+  // A typed native's send (typed_direct_prepare): the instruction it is at (SIZE_MAX: none), the symbol of its entry point and
+  // the parameter types
+  std::size_t typed_pc = SIZE_MAX;
+  std::string typed_sym;
+  std::vector<std::string> typed_params;
   // its arguments held unboxed (spec_farg_*), whether emit_method_branches took them and its argument vector; and in an entry
   // that takes Float parameters unboxed, what its leave hands back to the caller (spec_farg_take)
   std::vector<SpecFarg> spec_fargs;
@@ -663,6 +668,8 @@ int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = false;  // --direct-static-sends (direct_static_target)
+bool g_typed_direct = false;  // --typed-direct-natives (typed_direct_prepare)
+const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
 bool g_no_flt_inline = false;
@@ -4791,6 +4798,47 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   }
 }
 
+// The typed native a send calls directly (--typed-direct-natives; emit_typed_direct): a SEND of a name the table gives an
+// owner's method, to a receiver the facts prove an instance of that owner, with one argument per parameter, each proved the
+// parameter's type (int64_t: a small Integer, double: a Float, bool: true or false). The name must be the table's alone: no
+// def, alias, native, define_method or run-time accessor of it anywhere in the program (the rules of direct_static_target).
+// Anything else keeps dispatch, so a wrong type raises from the boxed wrapper as the send does.
+void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+  c.typed_pc = SIZE_MAX;
+  if (!g_typed_direct || g_typed_natives == nullptr || in.op != mrb::OP_SEND) return;
+  const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+  if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
+  const auto rf = facts.find(in.args.at(0));
+  if (rf == facts.end() || !ty_is_inst(rf->second)) return;
+  const std::string owner = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
+  const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
+  const TypedNative *row = nullptr;
+  for (const TypedNative &t : *g_typed_natives) {
+    if (t.owner == owner && t.method == name) row = &t;
+  }
+  if (row == nullptr || row->params.size() != n) return;
+  if (sh.defined.count(name) != 0 || sh.methods_named.count(name) != 0 ||
+      sh.direct_no_bind.count(name) != 0 || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.direct_disabled)
+    return;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return;
+  }
+  for (const auto &acc : sh.accessors) {
+    if (acc.second.first == name) return;
+  }
+  std::vector<std::string> params;
+  for (unsigned i = 1; i <= n; ++i) {
+    const std::string &t = row->params[i - 1];
+    const int want = t == "int64_t" ? kTySmall : t == "double" ? kTyFlt : t == "bool" ? kTyBool : kTyNone;
+    const auto f = facts.find(in.args.at(0) + i);
+    if (want == kTyNone || f == facts.end() || f->second != want) return;
+    params.push_back(t);
+  }
+  c.typed_pc = in.pc;
+  c.typed_sym = row->symbol;
+  c.typed_params = params;
+}
+
 // The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
 int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
   if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
@@ -4818,12 +4866,49 @@ int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name
   return m;
 }
 
+// The typed native's direct call (typed_direct_prepare): nfcx_shim_<symbol>(ret, self, args...) with each argument unboxed by
+// its proof (a small Integer's word, a Float's double, a bool's word), the result written to R[a] and the unwind check a
+// dispatched send takes. Receiver and arguments are the registers of the send (R[a] and R[a+1..]).
+void emit_typed_direct(Ctx &c, const mrb::Insn &in, unsigned a) {
+  (void)in;
+  std::string call = "(eval (call void &\"nfcx_shim_" + c.typed_sym + "\" " + c.reg(a) + " " + c.reg(a);
+  for (std::size_t i = 0; i < c.typed_params.size(); ++i) {
+    const std::string addr = c.reg(a + 1 + static_cast<unsigned>(i));
+    const std::string &t = c.typed_params[i];
+    std::string v = c.fresh();
+    if (t == "double") {
+      v = flt_load(c, addr);
+    } else if (t == "bool") {
+      // true is the word 20 (word_of_tag), the tag byte in the 16-byte layout
+      if (word_layout()) {
+        const std::string w = load_word(c, addr);
+        c.line("(let " + v + " bool (eq " + wty() + " " + w + " " + wconst(word_of_tag(kTagTrue)) + "))");
+      } else {
+        v = tag_is(c, load_tag(c, addr), kTagTrue);
+      }
+    } else if (g_value_bytes == 8) {
+      // the small Integer's word, shifted down (the tag bit is its low bit)
+      const std::string w = load_word(c, addr);
+      c.line("(let " + v + " " + wty() + " (cshr " + wty() + " " + w + " " + wconst(1) + "))");
+    } else {
+      c.line("(let " + v + " long_long (call long_long &\"mrbbc_int_require\" " + addr + "))");
+    }
+    call += " " + v;
+  }
+  c.line(call + "))");
+  emit_unwind_check(c);
+}
+
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   auto refuse = [&](const std::string &why) {
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
   };
+  if (c.typed_pc == in.pc && mode == SendMode::kDirect && !has_blk) {
+    emit_typed_direct(c, in, a);
+    return;
+  }
   // a send's dispatch also reaches the program's top-level methods (kSend, kPublic): they are the program's defs too
   bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
@@ -14431,6 +14516,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.fret_meth = (fret_kind & kFretMeth) != 0;
     c.fret_acc = (fret_kind & kFretAcc) != 0;
     spec_site(c, in, tyf[idx]);  // (methods specialized by argument types)
+    typed_direct_prepare(c, sh, in, tyf[idx]);
     std::string fnew_done;
     if (fnew_site(idx)) {
       std::vector<std::pair<unsigned, Unboxed>> fargs;
@@ -18084,6 +18170,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
+  g_typed_direct = options.typed_direct_natives;
+  g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -18100,6 +18188,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
@@ -18136,6 +18225,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_direct_static_sends = options.direct_static_sends;
+  g_typed_direct = options.typed_direct_natives;
+  g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_sym_ids = options.sym_ids;
@@ -18143,6 +18234,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
@@ -18332,6 +18424,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
+  g_typed_direct = options.typed_direct_natives;
+  g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -18344,6 +18438,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);

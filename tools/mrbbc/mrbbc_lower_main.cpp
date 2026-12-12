@@ -214,6 +214,8 @@ int main(int argc, char **argv) {
       options.flat_dispatch = true;
     } else if (arg == "--direct-static-sends") {
       options.direct_static_sends = true;
+    } else if (arg == "--typed-direct-natives") {
+      options.typed_direct_natives = true;
     } else if (arg == "--world-enter") {
       options.world_enter = true;
     } else if (arg == "--trace-reflection") {
