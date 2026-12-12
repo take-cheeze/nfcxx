@@ -12107,7 +12107,7 @@ std::string spec_farg_call(Ctx &c, int m, int k, const std::string &args, std::s
             bp2 + ")) (let " + bdp2 + " (ptr double) (offset " + b2 + " 0)) (let " + d2 + " double (load double " + bdp2 +
             ")) (let " + same + " long (call long &\"mrbbc_flt_same\" " + d2 + " " + f->src_d + ")) (let " + yes +
             " bool (ne long " + same + " (const long 0))) (if " + yes + " (then (let " + q + " (ptr " + wty() + ") (offset " +
-            c.reg(static_cast<unsigned>(f->src)) + " 0)) (store " + wty() + " " + q + " " + w + ") (set " + f->src_flag +
+            c.reg(static_cast<unsigned>(f->src)) + " 0)) " + rc_count(w) + "(store " + wty() + " " + q + " " + w + ") (set " + f->src_flag +
             " (const bool 0))))))))";
   }
   if (pre.empty()) return call;
