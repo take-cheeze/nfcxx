@@ -43,19 +43,19 @@ void mrbbc_str_squeeze(MV *dst, const MV *argv, long argc, int bang) {
   if (bang) {
     if (!changed) {
       buf_release(&b);
-      *dst = nil_value();
+      mv_store_counted(dst, nil_value());
       return;
     }
     mrbbc_str_resize((MV *)recv, 0);
     mrbbc_str_append((MV *)recv, b.p ? b.p : "", (long)b.n);
     buf_release(&b);
-    *dst = *recv;
+    mv_store_counted(dst, *recv);
     return;
   }
   {
     MV out = new_str_enc(s->enc, b.p ? b.p : "", (long)b.n);
     buf_release(&b);
-    *dst = out;
+    mv_store_counted(dst, out);
   }
 }
 
@@ -67,8 +67,8 @@ void mrbbc_str_codepoints(MV *dst, const MV *recv) {
   long i = 0;
   if (tag_of(recv) != MRBBC_STR) no_method("codepoints", recv);
   mrbbc_gc_enter(&frame, roots, 2);
-  roots[0] = *recv;
-  roots[1] = new_ary_value(0);
+  mv_store_counted(&roots[0], *recv);
+  mv_store_counted(&roots[1], new_ary_value(0));
   while (i < str_of(&roots[0])->len) {
     const MStr *s = str_of(&roots[0]);
     MV cp;
@@ -82,7 +82,7 @@ void mrbbc_str_codepoints(MV *dst, const MV *recv) {
     }
     mrbbc_ary_push(&roots[1], &cp);
   }
-  *dst = roots[1];
+  mv_store_counted(dst, roots[1]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -93,13 +93,13 @@ void mrbbc_str_chars(MV *dst, const MV *recv) {
   long i;
   if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "each_char");
   mrbbc_gc_enter(&frame, roots, 3);
-  roots[0] = *recv;
-  roots[1] = new_ary_value(0);
+  mv_store_counted(&roots[0], *recv);
+  mv_store_counted(&roots[1], new_ary_value(0));
   for (i = 0; i < str_of(&roots[0])->len; i++) {
-    roots[2] = new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + i, 1);
+    mv_store_counted(&roots[2], new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + i, 1));
     mrbbc_ary_push(&roots[1], &roots[2]);
   }
-  *dst = roots[1];
+  mv_store_counted(dst, roots[1]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -185,19 +185,19 @@ RT_SHARED void str_tr(MV *dst, const MV *recv, const MV *from, const MV *to, int
   if (bang) {
     if (!changed) {
       buf_release(&b);
-      *dst = nil_value();
+      mv_store_counted(dst, nil_value());
       return;
     }
     check_mutable(recv);
     mrbbc_str_resize((MV *)recv, 0);
     mrbbc_str_append((MV *)recv, b.p ? b.p : "", (long)b.n);
     buf_release(&b);
-    *dst = *recv;
+    mv_store_counted(dst, *recv);
     return;
   }
   {
     MV out = new_str_enc(s->enc, b.p ? b.p : "", (long)b.n);
     buf_release(&b);
-    *dst = out;
+    mv_store_counted(dst, out);
   }
 }

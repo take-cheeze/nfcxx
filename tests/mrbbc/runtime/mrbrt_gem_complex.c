@@ -54,11 +54,11 @@ static void r_mul(MV *dst, const MV *x, const MV *y) { mrbbc_binop(MRBBC_OP_MUL,
 static void r_safe_mul(MV *dst, const MV *a, const MV *b) {
   int az = r_zero(a), bz = r_zero(b);
   if (!az && bz && tag_of(a) == MRBBC_FLT && !isnan(flt_of(a))) {
-    *dst = flt_value((signbit(flt_of(a)) ? -1.0 : 1.0) * num_double(b));
+    mv_store_counted(dst, flt_value((signbit(flt_of(a)) ? -1.0 : 1.0) * num_double(b)));
     return;
   }
   if (!bz && az && tag_of(b) == MRBBC_FLT && !isnan(flt_of(b))) {
-    *dst = flt_value(num_double(a) * (signbit(flt_of(b)) ? -1.0 : 1.0));
+    mv_store_counted(dst, flt_value(num_double(a) * (signbit(flt_of(b)) ? -1.0 : 1.0)));
     return;
   }
   r_mul(dst, a, b);
@@ -67,7 +67,7 @@ static void r_safe_mul(MV *dst, const MV *a, const MV *b) {
  * otherwise, which is not lowered, unless inexact is set: the Float division then, for a step of a Float result) */
 static void r_quo(MV *dst, const MV *x, const MV *y, int inexact) {
   if (tag_of(x) == MRBBC_FLT || tag_of(y) == MRBBC_FLT) {
-    *dst = flt_value(num_double(x) / num_double(y));
+    mv_store_counted(dst, flt_value(num_double(x) / num_double(y)));
     return;
   }
   if (tag_of(x) == MRBBC_INT && tag_of(y) == MRBBC_INT) {
@@ -78,7 +78,7 @@ static void r_quo(MV *dst, const MV *x, const MV *y, int inexact) {
     }
   }
   if (inexact) {
-    *dst = flt_value(num_double(x) / num_double(y));
+    mv_store_counted(dst, flt_value(num_double(x) / num_double(y)));
     return;
   }
   mrbbc_raise("NotImplementedError", "a Rational part of a Complex is not lowered yet");
@@ -114,45 +114,45 @@ static void cpx_polar(MV *dst, const MV *abs, const MV *arg) {
   MV r[3];
   MrbbcGCFrame frame;
   mrbbc_gc_enter(&frame, r, 3);
-  r[0] = *abs;
-  r[1] = *arg;
+  mv_store_counted(&r[0], *abs);
+  mv_store_counted(&r[1], *arg);
   if (r_zero(&r[0]) || r_zero(&r[1])) {
-    r[2] = flt_value(0.0);
-    *dst = cpx_new(r[0], r[2]);
+    mv_store_counted(&r[2], flt_value(0.0));
+    mv_store_counted(dst, cpx_new(r[0], r[2]));
   } else if (tag_of(&r[1]) == MRBBC_FLT) {
     const double a = flt_of(&r[1]);
     if (a == M_PI) {
       r_neg(&r[1], &r[0]);
-      r[2] = flt_value(0.0);
-      *dst = cpx_new(r[1], r[2]);
+      mv_store_counted(&r[2], flt_value(0.0));
+      mv_store_counted(dst, cpx_new(r[1], r[2]));
     } else if (a == M_PI_2) {
-      r[2] = flt_value(0.0);
-      *dst = cpx_new(r[2], r[0]);
+      mv_store_counted(&r[2], flt_value(0.0));
+      mv_store_counted(dst, cpx_new(r[2], r[0]));
     } else if (a == M_PI_2 + M_PI) {
       r_neg(&r[1], &r[0]);
-      r[2] = flt_value(0.0);
-      *dst = cpx_new(r[2], r[1]);
+      mv_store_counted(&r[2], flt_value(0.0));
+      mv_store_counted(dst, cpx_new(r[2], r[1]));
     } else if (tag_of(&r[0]) == MRBBC_FLT) {
       const double m = flt_of(&r[0]), re = m * rt_cos(a), im = m * rt_sin(a);
-      r[1] = flt_value(re);
-      r[2] = flt_value(im);
-      *dst = cpx_new(r[1], r[2]);
+      mv_store_counted(&r[1], flt_value(re));
+      mv_store_counted(&r[2], flt_value(im));
+      mv_store_counted(dst, cpx_new(r[1], r[2]));
     } else {
       const double ax = rt_sin(a), ay = rt_cos(a);
-      r[2] = flt_value(ax);
+      mv_store_counted(&r[2], flt_value(ax));
       r_mul(&r[2], &r[0], &r[2]);
-      r[1] = flt_value(ay);
+      mv_store_counted(&r[1], flt_value(ay));
       r_mul(&r[1], &r[0], &r[1]);
-      *dst = cpx_new(r[1], r[2]);
+      mv_store_counted(dst, cpx_new(r[1], r[2]));
     }
   } else {
     /* an Integer angle: abs * cos(arg) and abs * sin(arg) of the Float functions */
     const double a = num_double(&r[1]);
-    r[1] = flt_value(rt_cos(a));
+    mv_store_counted(&r[1], flt_value(rt_cos(a)));
     r_mul(&r[1], &r[0], &r[1]);
-    r[2] = flt_value(rt_sin(a));
+    mv_store_counted(&r[2], flt_value(rt_sin(a)));
     r_mul(&r[2], &r[0], &r[2]);
-    *dst = cpx_new(r[1], r[2]);
+    mv_store_counted(dst, cpx_new(r[1], r[2]));
   }
   mrbbc_gc_leave(&frame);
 }
@@ -176,15 +176,15 @@ static void cpx_divide(MV *dst, const MV *ar, const MV *ai, const MV *br, const 
         __builtin_add_overflow(cc, dd, &n) || __builtin_add_overflow(ac, bd, &x) || __builtin_sub_overflow(bc, ad, &y))
       mrbbc_raise("NotImplementedError", "Complex division past 64 bits is not lowered yet");
     if (x % n != 0 || y % n != 0) mrbbc_raise("NotImplementedError", "a Rational part of a Complex is not lowered yet");
-    r[4] = int_value(x / n);
-    r[5] = int_value(y / n);
-    *dst = cpx_new(r[4], r[5]);
+    mv_store_counted(&r[4], int_value(x / n));
+    mv_store_counted(&r[5], int_value(y / n));
+    mv_store_counted(dst, cpx_new(r[4], r[5]));
     mrbbc_gc_leave(&frame);
     return;
   }
   r_abs(&r[4], &r[2]);
   r_abs(&r[5], &r[3]);
-  r[9] = int_value(1);
+  mv_store_counted(&r[9], int_value(1));
   if (r_cmp(&r[4], &r[5]) == 1) {
     /* r = bi / br; n = br * (1 + r*r); x = (ar + ai*r) / n; y = (ai - ar*r) / n */
     r_quo(&r[4], &r[3], &r[2], 1);
@@ -210,7 +210,7 @@ static void cpx_divide(MV *dst, const MV *ar, const MV *ai, const MV *br, const 
     r_sub(&r[6], &r[6], &r[0]);
     r_quo(&r[8], &r[6], &r[5], 1);
   }
-  *dst = cpx_new(r[7], r[8]);
+  mv_store_counted(dst, cpx_new(r[7], r[8]));
   mrbbc_gc_leave(&frame);
 }
 
@@ -237,7 +237,7 @@ RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b) {
     /* nucomp_cmp: only between values whose imaginary parts are zero; nil otherwise */
     int k;
     if ((!is_real(a) && !ac) || (!is_real(b) && !bc) || (ac && !r_zero(&cpx_of(a)->im)) || (bc && !r_zero(&cpx_of(b)->im))) {
-      *dst = nil_value();
+      mv_store_counted(dst, nil_value());
       return;
     }
     k = r_cmp(ac ? &cpx_of(a)->re : a, bc ? &cpx_of(b)->re : b);
@@ -294,13 +294,13 @@ RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b) {
         r_quo(&r[5], &r[1], &r[2], 0);
       } else {
         cpx_divide(&r[6], &r[0], &r[1], &r[2], &r[3]);
-        *dst = r[6];
+        mv_store_counted(dst, r[6]);
         mrbbc_gc_leave(&frame);
         return;
       }
       break;
   }
-  *dst = cpx_new(r[4], r[5]);
+  mv_store_counted(dst, cpx_new(r[4], r[5]));
   mrbbc_gc_leave(&frame);
 }
 
@@ -344,8 +344,8 @@ static void cpx_abs(MV *dst, const MV *v) {
   MV r[3];
   MrbbcGCFrame frame;
   mrbbc_gc_enter(&frame, r, 3);
-  r[0] = cpx_of(v)->re;
-  r[1] = cpx_of(v)->im;
+  mv_store_counted(&r[0], cpx_of(v)->re);
+  mv_store_counted(&r[1], cpx_of(v)->im);
   if (r_zero(&r[0])) {
     r_abs(&r[2], &r[1]);
     if (tag_of(&r[0]) == MRBBC_FLT && tag_of(&r[1]) != MRBBC_FLT) r[2] = flt_value(num_double(&r[2]));
@@ -353,9 +353,9 @@ static void cpx_abs(MV *dst, const MV *v) {
     r_abs(&r[2], &r[0]);
     if (tag_of(&r[0]) != MRBBC_FLT && tag_of(&r[1]) == MRBBC_FLT) r[2] = flt_value(num_double(&r[2]));
   } else {
-    r[2] = flt_value(rt_hypot(num_double(&r[0]), num_double(&r[1])));
+    mv_store_counted(&r[2], flt_value(rt_hypot(num_double(&r[0]), num_double(&r[1]))));
   }
-  *dst = r[2];
+  mv_store_counted(dst, r[2]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -370,7 +370,7 @@ RT_SHARED int cpx_send0(MV *dst, const MV *recv, int m) {
       if (m == MRBBC_M_INSPECT) buf_char(&b, '(');
       cpx_format(&b, recv);
       if (m == MRBBC_M_INSPECT) buf_char(&b, ')');
-      *dst = new_str_value(b.p ? b.p : "", (long)b.n);
+      mv_store_counted(dst, new_str_value(b.p ? b.p : "", (long)b.n));
       buf_release(&b);
       return 1;
     }
@@ -378,10 +378,10 @@ RT_SHARED int cpx_send0(MV *dst, const MV *recv, int m) {
       cpx_abs(dst, recv);
       return 1;
     case MRBBC_M_UPLUS:
-      *dst = *recv;
+      mv_store_counted(dst, *recv);
       return 1;
     case MRBBC_M_ZERO_P:
-      *dst = bool_value(r_zero(&cpx_of(recv)->re) && r_zero(&cpx_of(recv)->im));
+      mv_store_counted(dst, bool_value(r_zero(&cpx_of(recv)->re) && r_zero(&cpx_of(recv)->im)));
       return 1;
     case MRBBC_M_NONZERO_P:
       if (r_zero(&cpx_of(recv)->re) && r_zero(&cpx_of(recv)->im)) *dst = nil_value();
@@ -404,11 +404,11 @@ RT_SHARED int cpx_send0(MV *dst, const MV *recv, int m) {
     case MRBBC_M_UMINUS:
     case MRBBC_M_CONJ:
       mrbbc_gc_enter(&frame, r, 4);
-      r[0] = *recv;
+      mv_store_counted(&r[0], *recv);
       if (m == MRBBC_M_UMINUS) r_neg(&r[1], &cpx_of(&r[0])->re);
       else r[1] = cpx_of(&r[0])->re;
       r_neg(&r[2], &cpx_of(&r[0])->im);
-      *dst = cpx_new(r[1], r[2]);
+      mv_store_counted(dst, cpx_new(r[1], r[2]));
       mrbbc_gc_leave(&frame);
       return 1;
     default:
@@ -427,7 +427,7 @@ RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m) {
     mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1..2)");
   if (!cpx && !is_real(recv)) no_method(names[m - MRBBC_M_REAL], recv);
   mrbbc_gc_enter(&frame, r, 4);
-  r[0] = *recv;
+  mv_store_counted(&r[0], *recv);
   cpx_parts(&r[0], &r[1], &r[2]);
   switch (m) {
     case MRBBC_M_REAL: r[3] = r[1]; break;
@@ -454,21 +454,21 @@ RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m) {
       if (m == MRBBC_M_POLAR) {
         if (cpx) {
           cpx_abs(&r[1], &r[0]);
-          r[2] = flt_value(ruby_atan2(num_double(&cpx_of(&r[0])->im), num_double(&cpx_of(&r[0])->re)));
+          mv_store_counted(&r[2], flt_value(ruby_atan2(num_double(&cpx_of(&r[0])->im), num_double(&cpx_of(&r[0])->re))));
         } else {
           r_abs(&r[1], &r[0]);
           num_complex_send0(&r[2], &r[0], MRBBC_M_ARG);
         }
       }
-      r[3] = new_ary_value(2);
+      mv_store_counted(&r[3], new_ary_value(2));
       mrbbc_ary_push(&r[3], &r[1]);
       mrbbc_ary_push(&r[3], &r[2]);
       break;
     default: /* MRBBC_M_REAL_P */
-      r[3] = bool_value(!cpx);
+      mv_store_counted(&r[3], bool_value(!cpx));
       break;
   }
-  *dst = r[3];
+  mv_store_counted(dst, r[3]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -514,22 +514,22 @@ void mrbbc_kernel_complex(MV *dst, MV *argv, long argc) {
     }
   }
   mrbbc_gc_enter(&frame, r, 5);
-  r[0] = argv[1];
+  mv_store_counted(&r[0], argv[1]);
   r[1] = argc == 2 ? argv[2] : int_value(0);
   /* a Complex argument of an exact-zero imaginary part is its real part */
   if (tag_of(&r[0]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[0])->im)) r[0] = cpx_of(&r[0])->re;
   if (tag_of(&r[1]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[1])->im)) r[1] = cpx_of(&r[1])->re;
   if (tag_of(&r[0]) == MRBBC_CPX && r_exact_zero(&r[1])) {
-    r[4] = r[0];
+    mv_store_counted(&r[4], r[0]);
   } else if (tag_of(&r[0]) != MRBBC_CPX && tag_of(&r[1]) != MRBBC_CPX) {
-    r[4] = cpx_new(r[0], r[1]);
+    mv_store_counted(&r[4], cpx_new(r[0], r[1]));
   } else {
     /* a + b * i */
-    r[2] = cpx_new(int_value(0), int_value(1));
+    mv_store_counted(&r[2], cpx_new(int_value(0), int_value(1)));
     mrbbc_binop(MRBBC_OP_MUL, &r[3], &r[1], &r[2]);
     mrbbc_binop(MRBBC_OP_ADD, &r[4], &r[0], &r[3]);
   }
-  *dst = r[4];
+  mv_store_counted(dst, r[4]);
   mrbbc_gc_leave(&frame);
 }
 

@@ -2003,12 +2003,12 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
         (op == MRBBC_LIT_STR ? mrbbc_str_new : mrbbc_str_new_frozen)(d, names[code[1] | code[2] << 8], code[3] | code[4] << 8);
         code += 5;
         break;
-      case MRBBC_LIT_MOVE: rc_push_item(d, r[code[1]]); code += 2; break;
+      case MRBBC_LIT_MOVE: mv_store_counted(d, r[code[1]]); code += 2; break;
       case MRBBC_LIT_HASH:
         n = code[1];
         mrbbc_hash_new(tmp, n);
         for (i = 0; i < n; i++) mrbbc_hash_set(tmp, &d[2 * i], &d[2 * i + 1]);
-        rc_push_item(d, *tmp);
+        mv_store_counted(d, *tmp);
         code += 2;
         break;
       case MRBBC_LIT_ARRAY:
@@ -2016,7 +2016,7 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
         n = code[2];
         if (n == 0) mrbbc_ary_new(tmp, 0);
         else mrbbc_ary_lit(tmp, &r[code[1]], n);
-        rc_push_item(d, *tmp);
+        mv_store_counted(d, *tmp);
         code += 3;
         break;
       case MRBBC_LIT_ARYPUSH:
@@ -6405,14 +6405,14 @@ void mrbbc_vrest_arycat(MV *dst, MV *src) {
  * callee copies out at its entry, as it does a slot's. An Array goes the way of mrbbc_splat_argv. */
 MV *mrbbc_vrest_argv(const MV *self, const MV *rx, MV *ext) {
   if (!vrest_virtual(rx)) return mrbbc_splat_argv(self, rx);
-  ext[0] = *self;
+  mv_store_counted(&ext[0], *self);
   return ext;
 }
 
 MV *mrbbc_vrest_argv_kw(const MV *self, const MV *rx, MV *ext, const MV *kw) {
   if (!vrest_virtual(rx)) return mrbbc_splat_argv_kw(self, rx, kw);
-  ext[0] = *self;
-  ext[1 + int_of(rx)] = *kw;
+  mv_store_counted(&ext[0], *self);
+  mv_store_counted(&ext[1 + int_of(rx)], *kw);
   return ext;
 }
 
@@ -9926,11 +9926,11 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
   }
   if (m == MRBBC_M_SIZE || m == MRBBC_M_LENGTH) {
     if (is_str(recv)) {
-      *dst = int_value(str_of(recv)->len);
+      mv_store_counted(dst, int_value(str_of(recv)->len));
       return;
     }
     if (is_ary(recv)) {
-      *dst = int_value(ary_of(recv)->len);
+      mv_store_counted(dst, int_value(ary_of(recv)->len));
       return;
     }
   }
@@ -10672,8 +10672,8 @@ static void round_impl(MV *dst, const MV *recv, long n, const MV *digits, int ha
   if (tag_of(recv) == MRBBC_TIME) {
     MV v[2];
     if (half) mrbbc_raise("ArgumentError", "unknown keyword: :half");
-    v[0] = *recv;
-    v[1] = n > 0 ? *digits : nil_value();
+    mv_store_counted(&v[0], *recv);
+    mv_store_counted(&v[1], n > 0 ? *digits : nil_value());
     mrbbc_time_send(dst, v, n > 0 ? 1 : 0, 0, "round");
     return;
   }
@@ -10920,11 +10920,11 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     long k;
     for (k = 0; k < ary_of(recv)->len; k++) {
       if (value_eq(&ary_of(recv)->items[k], arg)) {
-        *dst = bool_value(1);
+        mv_store_counted(dst, bool_value(1));
         return;
       }
     }
-    *dst = bool_value(0);
+    mv_store_counted(dst, bool_value(0));
     return;
   }
   str_one_rest(dst, recv, arg, which);
@@ -11450,7 +11450,7 @@ void mrbbc_loop(MV *dst, const MV *blk) {
   int id;
   mrbbc_gc_enter(&frame, call.roots, 5);
   mrbbc_error_roots(&frame, &error, &error);
-  call.roots[0] = *blk;
+  mv_store_counted(&call.roots[0], *blk);
   call.status = 0;
   call.home = NULL;
   mrbbc_blk_args(&call.roots[1], &call.roots[0]);
@@ -11503,11 +11503,11 @@ void mrbbc_catch(MV *dst, const MV *tag, long n, const MV *blk) {
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("LocalJumpError", "no block given");
   mrbbc_gc_enter(&frame, call.roots, 5);
   mrbbc_error_roots(&frame, &error, &error);
-  call.roots[0] = *blk;
+  mv_store_counted(&call.roots[0], *blk);
   call.status = 0;
   call.home = NULL;
   if (n >= 1) {
-    call.roots[2] = *tag;
+    mv_store_counted(&call.roots[2], *tag);
   } else {
     MObj *o = gc_alloc(GC_OBJ, sizeof *o);
     o->cls = object_cls();
@@ -14602,8 +14602,8 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
     return;
   }
   v = gc_alloc(GC_VEC, (size_t)(argc + 2) * sizeof(MV));
-  v[0] = *recv;
-  v[1] = sym_value(intern(name));
+  mv_store_counted(&v[0], *recv);
+  mv_store_counted(&v[1], sym_value(intern(name)));
   for (k = 0; k < argc; k++) v[k + 2] = argv[k + 1];
   if (gc_top != NULL) gc_top->pin = v;
   mrbbc_user_call(d->id, ret, v, blk, argc + 1);
@@ -16304,7 +16304,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MV pairs[3];
     MrbbcGCFrame pframe;
     mrbbc_gc_enter(&pframe, pairs, 3);
-    pairs[0] = *recv;
+    mv_store_counted(&pairs[0], *recv);
     mrbbc_send0(&pairs[1], &pairs[0], MRBBC_M_TO_A);
     mrbbc_iter(dst, &pairs[1], blk, MRBBC_I_FILTER);
     mrbbc_gc_leave(&pframe);
@@ -16333,7 +16333,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MrbbcGCFrame sframe;
     mrbbc_gc_enter(&sframe, sp, 3);
     if (enum_multi_block(&sp[1], recv, blk)) {
-      sp[0] = *recv;
+      mv_store_counted(&sp[0], *recv);
       mrbbc_iter(&sp[2], &sp[0], &sp[1], method);
       if (method == MRBBC_I_EACH && !mrbbc_unwinding() && HDR(ptr_of(&sp[0]))->multi == MULTI_PAIRS)
         multi_pairs_firsts(&sp[2], &sp[0]);
@@ -16356,7 +16356,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MV mapped[2];
     MrbbcGCFrame mframe;
     mrbbc_gc_enter(&mframe, mapped, 2);
-    mapped[0] = *recv;
+    mv_store_counted(&mapped[0], *recv);
     mrbbc_iter(&mapped[1], &mapped[0], blk, MRBBC_I_MAP);
     if (!mrbbc_unwinding()) mrbbc_ary_to_h(dst, &mapped[1]);
     else rc_push_item(dst, mapped[1]);
@@ -16477,10 +16477,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MrbbcGCFrame pframe;
     long i;
     mrbbc_gc_enter(&pframe, pairs, 3);
-    pairs[0] = *recv;
-    pairs[1] = new_ary_value(hash_of(&pairs[0])->len);
+    mv_store_counted(&pairs[0], *recv);
+    mv_store_counted(&pairs[1], new_ary_value(hash_of(&pairs[0])->len));
     for (i = 0; i < hash_of(&pairs[0])->len; i++) {
-      pairs[2] = new_ary_value(2);
+      mv_store_counted(&pairs[2], new_ary_value(2));
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->keys[i]);
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->vals[i]);
       mrbbc_ary_push(&pairs[1], &pairs[2]);
@@ -16496,10 +16496,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MrbbcGCFrame pframe;
     long i;
     mrbbc_gc_enter(&pframe, pairs, 3);
-    pairs[0] = *recv;
-    pairs[1] = new_ary_value(hash_of(&pairs[0])->len);
+    mv_store_counted(&pairs[0], *recv);
+    mv_store_counted(&pairs[1], new_ary_value(hash_of(&pairs[0])->len));
     for (i = 0; i < hash_of(&pairs[0])->len; i++) {
-      pairs[2] = new_ary_value(2);
+      mv_store_counted(&pairs[2], new_ary_value(2));
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->keys[i]);
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->vals[i]);
       mrbbc_ary_push(&pairs[1], &pairs[2]);
@@ -16626,7 +16626,7 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
     MV ifnone_roots[1];
     MrbbcGCFrame ifnone_frame;
     mrbbc_gc_enter(&ifnone_frame, ifnone_roots, 1);
-    ifnone_roots[0] = *extra;
+    mv_store_counted(&ifnone_roots[0], *extra);
     mrbbc_iter(dst, recv, blk, MRBBC_I_FIND);
     if (!mrbbc_unwinding() && !iter_find_found && tag_of(&ifnone_roots[0]) != MRBBC_NIL) {
       if (tag_of(&ifnone_roots[0]) == MRBBC_BLK) {
@@ -17180,23 +17180,23 @@ __attribute__((noinline)) static long it_src_begin(MV *st, const MV *recv, const
     if (to >= from && to - from >= (1LL << 20)) return 0;
     n = to >= from ? (long)(to - from + 1) : 0;
   }
-  st[0] = *recv;
-  st[3] = *self;
+  mv_store_counted(&st[0], *recv);
+  mv_store_counted(&st[3], *self);
   if (hash) {
-    st[1] = new_ary_value(2 * n);
+    mv_store_counted(&st[1], new_ary_value(2 * n));
     for (i = 0; i < n; i++) {
       mrbbc_ary_push(&st[1], &hash_of(&st[0])->keys[i]);
       mrbbc_ary_push(&st[1], &hash_of(&st[0])->vals[i]);
     }
-    st[2] = int_value(0);
+    mv_store_counted(&st[2], int_value(0));
   } else {
-    st[1] = int_value(to);
-    st[2] = int_value(from);
-    st[8] = int_value(from);
+    mv_store_counted(&st[1], int_value(to));
+    mv_store_counted(&st[2], int_value(from));
+    mv_store_counted(&st[8], int_value(from));
   }
   switch (kind) {
     case MRBBC_IT_MAP:
-      st[7] = new_ary_value(n);
+      mv_store_counted(&st[7], new_ary_value(n));
       break;
     case MRBBC_IT_SELECT:
     case MRBBC_IT_REJECT:
@@ -17205,28 +17205,28 @@ __attribute__((noinline)) static long it_src_begin(MV *st, const MV *recv, const
       break;
     case MRBBC_IT_INJECT_INIT:
     case MRBBC_IT_EACH_WITH_OBJECT:
-      st[7] = args[0];
+      mv_store_counted(&st[7], args[0]);
       argc = 2;
       break;
     case MRBBC_IT_INJECT:
       /* the first value starts the accumulator (nil when there is none) */
-      st[7] = nil_value();
+      mv_store_counted(&st[7], nil_value());
       if (n > 0) {
         if (hash) it_src_pair(&st[7], st, 0);
         else st[7] = int_value(from);
-        st[2] = int_value(hash ? 1 : from + 1);
+        mv_store_counted(&st[2], int_value(hash ? 1 : from + 1));
       }
       argc = 2;
       break;
     case MRBBC_IT_SUM:
     case MRBBC_IT_COUNT:
-      st[7] = int_value(0);
+      mv_store_counted(&st[7], int_value(0));
       break;
     case MRBBC_IT_ANY:
-      st[7] = bool_value(0);
+      mv_store_counted(&st[7], bool_value(0));
       break;
     case MRBBC_IT_ALL:
-      st[7] = bool_value(1);
+      mv_store_counted(&st[7], bool_value(1));
       break;
     case MRBBC_IT_EACH_WITH_INDEX:
       argc = 2;
@@ -17238,7 +17238,7 @@ __attribute__((noinline)) static long it_src_begin(MV *st, const MV *recv, const
     dyn |= IT_SRC_PAIR2;
     argc = 2;
   }
-  st[9] = int_value(dyn);
+  mv_store_counted(&st[9], int_value(dyn));
   return argc;
 }
 
@@ -17250,8 +17250,8 @@ __attribute__((noinline)) static int it_src_next(MV *st, int kind) {
   if (hash) {
     if (2 * i >= ary_of(&st[1])->len) return 0;
     if (kind & IT_SRC_PAIR2) {
-      st[4] = ary_of(&st[1])->items[2 * i];
-      st[5] = ary_of(&st[1])->items[2 * i + 1];
+      mv_store_counted(&st[4], ary_of(&st[1])->items[2 * i]);
+      mv_store_counted(&st[5], ary_of(&st[1])->items[2 * i + 1]);
     } else {
       it_src_pair(item, st, (long)i);
     }
@@ -17262,23 +17262,23 @@ __attribute__((noinline)) static int it_src_next(MV *st, int kind) {
   switch (base) {
     case MRBBC_IT_INJECT_INIT:
     case MRBBC_IT_INJECT:
-      st[4] = st[7];
+      mv_store_counted(&st[4], st[7]);
       break;
     case MRBBC_IT_EACH_WITH_INDEX:
-      st[5] = int_value(hash ? i : i - int_of(&st[8]));
+      mv_store_counted(&st[5], int_value(hash ? i : i - int_of(&st[8])));
       break;
     case MRBBC_IT_EACH_WITH_OBJECT:
-      st[5] = st[7];
+      mv_store_counted(&st[5], st[7]);
       break;
     default:
       break;
   }
   if (!hash && i == int_of(&st[1])) {
     /* the last value: the next would pass the bound (and overflow at the largest Integer) */
-    st[1] = int_value(i - 1);
-    st[2] = int_value(i);
+    mv_store_counted(&st[1], int_value(i - 1));
+    mv_store_counted(&st[2], int_value(i));
   } else {
-    st[2] = int_value(i + 1);
+    mv_store_counted(&st[2], int_value(i + 1));
   }
   return 1;
 }
@@ -17328,75 +17328,75 @@ long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int 
     return 0;
   }
   /* (each kind sets the slots it reads; mrbbc_it_end clears them all) */
-  st[0] = *recv;
-  st[2] = int_value(0);
-  st[3] = *self;
-  st[9] = int_value(dyn);
+  mv_store_counted(&st[0], *recv);
+  mv_store_counted(&st[2], int_value(0));
+  mv_store_counted(&st[3], *self);
+  mv_store_counted(&st[9], int_value(dyn));
   switch (dyn) {
     case MRBBC_IT_UPTO:
     case MRBBC_IT_DOWNTO:
-      st[1] = args[0];
-      st[2] = *recv;
+      mv_store_counted(&st[1], args[0]);
+      mv_store_counted(&st[2], *recv);
       break;
     case MRBBC_IT_STEP1:
     case MRBBC_IT_STEP2:
-      st[1] = args[0];
-      st[2] = *recv;
+      mv_store_counted(&st[1], args[0]);
+      mv_store_counted(&st[2], *recv);
       st[8] = int_value(dyn == MRBBC_IT_STEP2 ? int_of(&args[1]) : 1);
       break;
     case MRBBC_IT_RANGE_EACH:
-      st[1] = int_value(to);
-      st[2] = int_value(from);
+      mv_store_counted(&st[1], int_value(to));
+      mv_store_counted(&st[2], int_value(from));
       break;
     case MRBBC_IT_MAP:
     case MRBBC_IT_SELECT:
     case MRBBC_IT_REJECT:
-      st[7] = new_ary_value(ary_of(&st[0])->len);
+      mv_store_counted(&st[7], new_ary_value(ary_of(&st[0])->len));
       break;
     case MRBBC_IT_EACH_WITH_INDEX:
       argc = 2;
       break;
     case MRBBC_IT_EACH_WITH_OBJECT:
-      st[1] = args[0];
+      mv_store_counted(&st[1], args[0]);
       argc = 2;
       break;
     case MRBBC_IT_INJECT_INIT:
-      st[7] = args[0];
+      mv_store_counted(&st[7], args[0]);
       argc = 2;
       break;
     case MRBBC_IT_INJECT:
-      st[7] = nil_value();
+      mv_store_counted(&st[7], nil_value());
       if (ary_of(&st[0])->len > 0) {
-        st[7] = ary_of(&st[0])->items[0];
-        st[2] = int_value(1);
+        mv_store_counted(&st[7], ary_of(&st[0])->items[0]);
+        mv_store_counted(&st[2], int_value(1));
       }
       argc = 2;
       break;
     case MRBBC_IT_SUM:
     case MRBBC_IT_COUNT:
-      st[7] = int_value(0);
+      mv_store_counted(&st[7], int_value(0));
       break;
     case MRBBC_IT_ANY:
-      st[7] = bool_value(0);
+      mv_store_counted(&st[7], bool_value(0));
       break;
     case MRBBC_IT_ALL:
-      st[7] = bool_value(1);
+      mv_store_counted(&st[7], bool_value(1));
       break;
     case MRBBC_IT_HASH_EACH: {
       /* the pairs of the start, keys and values in turn */
       long n = hash_of(&st[0])->len, i;
-      st[1] = new_ary_value(2 * n);
+      mv_store_counted(&st[1], new_ary_value(2 * n));
       for (i = 0; i < n; i++) {
         mrbbc_ary_push(&st[1], &hash_of(&st[0])->keys[i]);
         mrbbc_ary_push(&st[1], &hash_of(&st[0])->vals[i]);
       }
       argc = pairs2 ? 2 : 1;
-      st[8] = int_value(pairs2);
+      mv_store_counted(&st[8], int_value(pairs2));
       break;
     }
     case MRBBC_IT_EACH_KEY:
     case MRBBC_IT_EACH_VALUE:
-      st[8] = int_value(hash_of(&st[0])->len);
+      mv_store_counted(&st[8], int_value(hash_of(&st[0])->len));
       break;
     default:
       break;
@@ -17409,8 +17409,8 @@ static inline int it_ary_step(MV *st) {
   const MAry *a = ptr_of(&st[0]);  /* mrbbc_it_begin read it through ary_of, and its fitems bit never comes back */
   long i = (long)int_of(&st[2]);
   if (i >= a->len) return 0;
-  st[4] = a->items[i];
-  st[2] = int_value(i + 1);
+  mv_store_counted(&st[4], a->items[i]);
+  mv_store_counted(&st[2], int_value(i + 1));
   return 1;
 }
 
@@ -17435,7 +17435,7 @@ int mrbbc_it_int(MV *st, int kind) {
   const int64_t i = int_of(&st[2]);
   if (kind == MRBBC_IT_TIMES ? i >= int_of(&st[0]) : kind == MRBBC_IT_DOWNTO ? i < int_of(&st[1]) : i > int_of(&st[1]))
     return 0;
-  st[4] = st[2];
+  mv_store_counted(&st[4], st[2]);
   st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
   return 1;
 }
@@ -17466,13 +17466,13 @@ int mrbbc_it_next(MV *st) {
       const MAry *a = ptr_of(&st[0]);  /* (read through ary_of by mrbbc_it_begin, as for it_ary_step) */
       if (i >= a->len) return 0;
       if (kind == MRBBC_IT_INJECT_INIT || kind == MRBBC_IT_INJECT) {
-        st[4] = st[7];
-        st[5] = a->items[i];
+        mv_store_counted(&st[4], st[7]);
+        mv_store_counted(&st[5], a->items[i]);
       } else {
-        st[4] = a->items[i];
+        mv_store_counted(&st[4], a->items[i]);
         st[5] = kind == MRBBC_IT_EACH_WITH_INDEX ? int_value(i) : st[1];
       }
-      st[2] = int_value(i + 1);
+      mv_store_counted(&st[2], int_value(i + 1));
       return 1;
     }
     case MRBBC_IT_TIMES:
@@ -17489,35 +17489,35 @@ int mrbbc_it_next(MV *st) {
     case MRBBC_IT_STEP2: {
       const int64_t to = int_of(&st[1]), by = int_of(&st[8]);
       if (by > 0 ? i > to : i < to) return 0;
-      st[4] = st[2];
+      mv_store_counted(&st[4], st[2]);
       /* the runtime's loop stops after the value whose next would overflow */
-      st[2] = (by > 0 ? i > INT64_MAX - by : i < INT64_MIN - by) ? nil_value() : int_value(i + by);
+      mv_store_counted(&st[2], (by > 0 ? i > INT64_MAX - by : i < INT64_MIN - by) ? nil_value() : int_value(i + by));
       return 1;
     }
     case MRBBC_IT_HASH_EACH: {
       const MAry *p = ptr_of(&st[1]);  /* (the runtime made it: never a literal of the lowered code) */
       if (2 * i >= p->len) return 0;
       if (int_of(&st[8])) {
-        st[4] = p->items[2 * i];
-        st[5] = p->items[2 * i + 1];
+        mv_store_counted(&st[4], p->items[2 * i]);
+        mv_store_counted(&st[5], p->items[2 * i + 1]);
       } else {
-        st[4] = new_ary_value(2);
+        mv_store_counted(&st[4], new_ary_value(2));
         mrbbc_ary_push(&st[4], &p->items[2 * i]);
         mrbbc_ary_push(&st[4], &p->items[2 * i + 1]);
       }
-      st[2] = int_value(i + 1);
+      mv_store_counted(&st[2], int_value(i + 1));
       return 1;
     }
     case MRBBC_IT_EACH_KEY:
     case MRBBC_IT_EACH_VALUE:
       if (i >= int_of(&st[8])) return 0;
       st[4] = kind == MRBBC_IT_EACH_VALUE ? hash_of(&st[0])->vals[i] : hash_of(&st[0])->keys[i];
-      st[2] = int_value(i + 1);
+      mv_store_counted(&st[2], int_value(i + 1));
       return 1;
     default:
       return (kind & IT_SRC) ? it_src_next(st, kind) : 0;
   }
-  st[4] = st[2];
+  mv_store_counted(&st[4], st[2]);
   st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
   return 1;
 }
@@ -17543,7 +17543,7 @@ void mrbbc_it_push_flt(MV *st, double d) {
     }
   }
 #endif
-  st[6] = flt_value(d);
+  mv_store_counted(&st[6], flt_value(d));
   mrbbc_ary_push(&st[7], &st[6]);
 }
 
@@ -17564,16 +17564,16 @@ int mrbbc_it_post(MV *st) {
       return 0;
     case MRBBC_IT_INJECT_INIT:
     case MRBBC_IT_INJECT:
-      st[7] = st[6];
+      mv_store_counted(&st[7], st[6]);
       return 0;
     case MRBBC_IT_SUM:
       if (tag_of(&st[6]) == MRBBC_INT && tag_of(&st[7]) == MRBBC_INT &&
           !__builtin_add_overflow(int_of(&st[7]), int_of(&st[6]), &total)) {
-        st[7] = int_value(total);
+        mv_store_counted(&st[7], int_value(total));
       } else {
         /* the + of the values, as the runtime's sum with a block (an Integer that overflows, a Float, a program's +) */
         mrbbc_binop(MRBBC_OP_ADD, &st[5], &st[7], &st[6]);
-        st[7] = st[5];
+        mv_store_counted(&st[7], st[5]);
       }
       return 0;
     case MRBBC_IT_COUNT:
@@ -17581,11 +17581,11 @@ int mrbbc_it_post(MV *st) {
       return 0;
     case MRBBC_IT_ANY:
       if (!truthy) return 0;
-      st[7] = bool_value(1);
+      mv_store_counted(&st[7], bool_value(1));
       return 1;
     case MRBBC_IT_ALL:
       if (truthy) return 0;
-      st[7] = bool_value(0);
+      mv_store_counted(&st[7], bool_value(0));
       return 1;
     default:
       return 0;
@@ -17621,23 +17621,23 @@ long mrbbc_it_vbegin(MV *st, const MV *recv, const MV *args, const MV *self, int
   if (!vrest_virtual(recv)) return mrbbc_it_begin(st, recv, args, self, kind);
   kind &= MRBBC_IT_PAIRS2 - 1;
   if (!it_ary_kind(kind)) return 0;
-  st[0] = *recv;
-  st[2] = int_value(0);
-  st[3] = *self;
-  st[8] = int_value(1);
-  st[9] = int_value(kind);
+  mv_store_counted(&st[0], *recv);
+  mv_store_counted(&st[2], int_value(0));
+  mv_store_counted(&st[3], *self);
+  mv_store_counted(&st[8], int_value(1));
+  mv_store_counted(&st[9], int_value(kind));
   switch (kind) {
     case MRBBC_IT_MAP: case MRBBC_IT_SELECT: case MRBBC_IT_REJECT:
-      st[7] = new_ary_value((long)int_of(recv));
+      mv_store_counted(&st[7], new_ary_value((long)int_of(recv)));
       break;
     case MRBBC_IT_EACH_WITH_INDEX: argc = 2; break;
     case MRBBC_IT_EACH_WITH_OBJECT: st[1] = args[0]; argc = 2; break;
     case MRBBC_IT_INJECT_INIT: st[7] = args[0]; argc = 2; break;
     case MRBBC_IT_INJECT:
-      st[7] = nil_value();
+      mv_store_counted(&st[7], nil_value());
       if (int_of(recv) > 0) {
-        st[7] = ext[1];
-        st[2] = int_value(1);
+        mv_store_counted(&st[7], ext[1]);
+        mv_store_counted(&st[2], int_value(1));
       }
       argc = 2;
       break;
@@ -17658,14 +17658,14 @@ int mrbbc_it_vstep(MV *st, const MV *ext) {
   if (i >= n) return 0;
   switch (it_kind(st)) {
     case MRBBC_IT_INJECT_INIT: case MRBBC_IT_INJECT:
-      st[4] = st[7];
-      st[5] = ext[1 + i];
+      mv_store_counted(&st[4], st[7]);
+      mv_store_counted(&st[5], ext[1 + i]);
       break;
     case MRBBC_IT_EACH_WITH_INDEX: st[4] = ext[1 + i]; st[5] = int_value(i); break;
     case MRBBC_IT_EACH_WITH_OBJECT: st[4] = ext[1 + i]; st[5] = st[1]; break;
     default: st[4] = ext[1 + i]; break;
   }
-  st[2] = int_value(i + 1);
+  mv_store_counted(&st[2], int_value(i + 1));
   return 1;
 }
 
@@ -19750,9 +19750,9 @@ static void fd_file_open(MV *dst, const MV *args, long n, const MV *blk) {
     MrbbcCallError error;
     mrbbc_gc_enter(&yframe, y.roots, 5);
     mrbbc_error_roots(&yframe, &error, &error);
-    y.roots[0] = *blk;
+    mv_store_counted(&y.roots[0], *blk);
     y.roots[1] = nil_value();  /* argv[0], the block's self slot; the file is argv[1] */
-    y.roots[2] = roots[0];
+    mv_store_counted(&y.roots[2], roots[0]);
     y.status = 0;
     y.home = NULL;
     if (mrbbc_protect(fd_yield_body, &y, &error)) {
@@ -21926,10 +21926,10 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
   if (cc->o.args == NULL) return -ENOMEM;
   if (tag_of(&args[first]) == MRBBC_ARY) {
     cc->o.file = str_of(&ary_of(&args[first])->items[0])->p;
-    cc->o.args[0] = str_of(&ary_of(&args[first])->items[1])->p;
+    mv_store_counted(&cc->o.args[0], str_of(&ary_of(&args[first])->items[1])->p);
   } else {
     cc->o.file = str_of(&args[first])->p;
-    cc->o.args[0] = str_of(&args[first])->p;
+    mv_store_counted(&cc->o.args[0], str_of(&args[first])->p);
   }
   for (i = first + 1; i < n; i++) cc->o.args[i - first] = str_of(&args[i])->p;
   cc->name = cc->o.file;
@@ -22652,7 +22652,7 @@ void mrbbc_ensure_save(MV *flag, MV *root, MrbbcCallError *dst, const MrbbcCallE
   MrbbcCallError copy;
   memcpy(&copy, src, sizeof copy);
   *dst = copy;
-  *root = copy.exception;
+  mv_store_counted(root, copy.exception);
   mrbbc_set_bool(flag, 1);
 }
 
@@ -23325,8 +23325,13 @@ static void mark_error_roots(const MrbbcGCFrame *top) {
 static MV *gc_registered = NULL;
 static size_t gc_registered_n = 0, gc_registered_cap = 0;
 
+/* the collection being marked (mark_roots bumps it): a context is scanned once per collection. Reached twice (the root as a
+ * resumer and as the root of a fiber's chain, or a resumed fiber through its record), its frames would be scanned twice, and
+ * the verifier would count each of their heap edges twice. */
+static unsigned ctx_mark_epoch;
 static void mark_roots(void) {
   size_t i;
+  ctx_mark_epoch++;
   mark_obj(object_cls());
   mark_obj(basic_cls);
   for (i = 0; i < (size_t)BC_COUNT; i++) mark_obj(bcls[i]);
@@ -24305,6 +24310,7 @@ typedef struct ExecCtx {
                             * fiber entered by a transfer) */
   struct Fiber *fiber;     /* the Fiber record; for the root, the one Fiber.current made (NULL before) */
   int state;               /* FIBER_RUNNING, ... (mruby's statuses) */
+  unsigned mark_epoch;     /* the collection that last scanned this context (ctx_mark: scanned once per collection) */
   MV xfer;                 /* the value the switch that enters this context passes it */
 #if MRBBC_FIBER_ASAN
   const void *asan_bottom;
@@ -24591,8 +24597,10 @@ static void *fiber_stack_hi(void) {
 #endif
 
 /* The roots of a context that is switched out. */
-static void ctx_mark(const ExecCtx *c) {
+static void ctx_mark(ExecCtx *c) {
   long i;
+  if (c->mark_epoch == ctx_mark_epoch) return;
+  c->mark_epoch = ctx_mark_epoch;
   mark_error_roots(c->gc_top);
   mark_value(&c->unwind_value);
   mark_value(&c->xfer);
@@ -24611,7 +24619,7 @@ static void ctx_mark(const ExecCtx *c) {
 }
 
 static void fiber_mark_contexts(void) {
-  const ExecCtx *c;
+  ExecCtx *c;
   if (cur_ctx->fiber != NULL) mark_value(&cur_ctx->fiber->obj);
   for (c = cur_ctx->resumer; c != NULL; c = c->resumer) {
     ctx_mark(c);
@@ -24850,8 +24858,8 @@ static void fiber_ctx_init(Fiber *f) {
     uint32_t *sp = (uint32_t *)(top - WORDS * 4);
     int i;
     for (i = 0; i < WORDS; i++) sp[i] = 0;
-    sp[VFP_WORDS + 1] = (uint32_t)(uintptr_t)fiber_main;
-    sp[VFP_WORDS + 9] = (uint32_t)(uintptr_t)mrbbc_ctx_start;
+    mv_store_counted(&sp[VFP_WORDS + 1], (uint32_t)(uintptr_t)fiber_main);
+    mv_store_counted(&sp[VFP_WORDS + 9], (uint32_t)(uintptr_t)mrbbc_ctx_start);
     f->ctx.sp = sp;
   }
 #else
@@ -26444,8 +26452,8 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       MV idx;
       if (time_class_p(recv) && nargs == 1) {
         MV v[2];
-        v[0] = *recv;
-        v[1] = args[0];
+        mv_store_counted(&v[0], *recv);
+        mv_store_counted(&v[1], args[0]);
         mrbbc_time_send(dst, v, 1, 0, "at");
         return;
       }
@@ -27957,7 +27965,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     MrbbcGCFrame sframe;
     mrbbc_gc_enter(&sframe, sp, 2);
     if (enum_multi_block(&sp[1], recv, blk)) {
-      sp[0] = *recv;
+      mv_store_counted(&sp[0], *recv);
       mrbbc_blk_misc(dst, &sp[0], &sp[1], args, nargs, which);
       mrbbc_gc_leave(&sframe);
       return;
@@ -31367,8 +31375,8 @@ static void lock_synchronize(MV *dst, const MV *lock, const MV *blk) {
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ThreadError", "must be called with a block");
   mrbbc_gc_enter(&frame, call.roots, 5);
   mrbbc_error_roots(&frame, &error, &error);
-  call.roots[0] = *blk;
-  call.roots[4] = *lock;
+  mv_store_counted(&call.roots[0], *blk);
+  mv_store_counted(&call.roots[4], *lock);
   call.status = 0;
   call.home = NULL;
   mrbbc_blk_args(&call.roots[1], &call.roots[0]);
