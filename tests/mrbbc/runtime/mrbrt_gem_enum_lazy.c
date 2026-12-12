@@ -262,9 +262,9 @@ RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk,
     mrbbc_raise("LocalJumpError", brk ? "break from proc-closure" : "a return out of a block of Enumerator::Lazy is not lowered yet");
   }
   if (rc != LZ_UNWIND) {
-    if (each_blk != NULL) *dst = nil_value();
-    else if (one) *dst = ary_of(&run.roots[1])->len > 0 ? ary_of(&run.roots[1])->items[0] : nil_value();
-    else *dst = run.roots[1];
+    if (each_blk != NULL) mv_store_counted(dst, nil_value());
+    else if (one) mv_store_counted(dst, ary_of(&run.roots[1])->len > 0 ? ary_of(&run.roots[1])->items[0] : nil_value());
+    else mv_store_counted(dst, run.roots[1]);
   }
   mrbbc_gc_leave(&frame);
 }

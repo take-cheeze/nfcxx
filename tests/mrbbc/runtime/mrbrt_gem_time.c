@@ -622,8 +622,8 @@ static void time_s_at(MV *dst, const MV *argv, long argc, long kw) {
 static void time_s_utc_local(MV *dst, const MV *argv, long argc, int utc) {
   TArgs a;
   time_read_args(&a, &argv[1], argc);
-  if (utc) *dst = time_value(time_args_utc(&a), TM_UTC, 0);
-  else *dst = time_value(time_args_local(&a), TM_LOCAL, 0);
+  if (utc) mv_store_counted(dst, time_value(time_args_utc(&a), TM_UTC, 0));
+  else mv_store_counted(dst, time_value(time_args_local(&a), TM_LOCAL, 0));
 }
 
 /* Time.new: now, or the calendar fields with a zone (time_init_args, time_init_vtm); a String argument is not lowered */
@@ -1290,16 +1290,16 @@ RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const c
           default: *dst = bool_value(f.wday == (int)(k - 9)); return 1;
         }
       }
-      if (strcmp(name, "usec") == 0 || strcmp(name, "tv_usec") == 0) { *dst = int_value(t->v.nsec / 1000); return 1; }
-      if (strcmp(name, "nsec") == 0 || strcmp(name, "tv_nsec") == 0) { *dst = int_value(t->v.nsec); return 1; }
-      if (strcmp(name, "tv_sec") == 0) { *dst = int_value(t->v.sec); return 1; }
+      if (strcmp(name, "usec") == 0 || strcmp(name, "tv_usec") == 0) { mv_store_counted(dst, int_value(t->v.nsec / 1000)); return 1; }
+      if (strcmp(name, "nsec") == 0 || strcmp(name, "tv_nsec") == 0) { mv_store_counted(dst, int_value(t->v.nsec)); return 1; }
+      if (strcmp(name, "tv_sec") == 0) { mv_store_counted(dst, int_value(t->v.sec)); return 1; }
       if (strcmp(name, "subsec") == 0) {
-        if (t->v.kind == TF_NS && t->v.nsec == 0) { *dst = int_value(0); return 1; }
+        if (t->v.kind == TF_NS && t->v.nsec == 0) { mv_store_counted(dst, int_value(0)); return 1; }
         mrbbc_raise("NotImplementedError", "Time#subsec is a Rational, which is not lowered yet");
       }
       if (strcmp(name, "to_r") == 0) mrbbc_raise("NotImplementedError", "Time#to_r is a Rational, which is not lowered yet");
-      if (strcmp(name, "utc?") == 0 || strcmp(name, "gmt?") == 0) { *dst = bool_value(t->mode == TM_UTC); return 1; }
-      if (strcmp(name, "to_time") == 0) { *dst = *recv; return 1; }
+      if (strcmp(name, "utc?") == 0 || strcmp(name, "gmt?") == 0) { mv_store_counted(dst, bool_value(t->mode == TM_UTC)); return 1; }
+      if (strcmp(name, "to_time") == 0) { mv_store_counted(dst, *recv); return 1; }
       if (strcmp(name, "ctime") == 0 || strcmp(name, "asctime") == 0) {
         mv_store_counted(dst, time_format(t, "%a %b %e %H:%M:%S %Y", MRBBC_ENC_USASCII));
         return 1;
@@ -1366,8 +1366,8 @@ RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const c
 }
 
 RT_SHARED int time_key_cmp(const MV *a, const MV *b) { return tv_cmp(&time_of(a)->v, &time_of(b)->v); }
-RT_SHARED void time_alloc(MV *dst) { *dst = time_value(tv_ns(0, 0), TM_LOCAL, 0); }
-RT_SHARED void time_floor_ceil(MV *dst, const MV *recv, int mode) { *dst = time_round_impl(time_of(recv), NULL, mode); }
+RT_SHARED void time_alloc(MV *dst) { mv_store_counted(dst, time_value(tv_ns(0, 0), TM_LOCAL, 0)); }
+RT_SHARED void time_floor_ceil(MV *dst, const MV *recv, int mode) { mv_store_counted(dst, time_round_impl(time_of(recv), NULL, mode)); }
 /* the instance methods of a Time the runtime answers (respond_to?) */
 RT_SHARED int time_responds(const char *name) {
   static const char *const names[] = {

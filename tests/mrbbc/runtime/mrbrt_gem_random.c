@@ -198,7 +198,7 @@ static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int ker
     if (tag_of(&r->first) == MRBBC_INT && tag_of(&r->last) == MRBBC_INT) {
       int64_t lo = int_of(&r->first), hi = int_of(&r->last) - (r->exclude ? 1 : 0);
       if (hi < lo) {
-        if (kernel) *dst = nil_value();
+        if (kernel) mv_store_counted(dst, nil_value());
         else random_invalid(a);
         return;
       }
@@ -239,7 +239,7 @@ static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int ker
     }
     if (n < 0 && kernel) n = -n;
     if (n <= 0) {
-      if (kernel) *dst = flt_value(mt_real(m));
+      if (kernel) mv_store_counted(dst, flt_value(mt_real(m)));
       else random_invalid(a);
       return;
     }
@@ -362,8 +362,8 @@ void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV 
       a = ary_of(recv);
       len = a->len;
       if (nargs == 0) {
-        if (len == 0) *dst = nil_value();
-        else *dst = a->items[len == 1 ? 0 : rand_upto(m, len)];
+        if (len == 0) mv_store_counted(dst, nil_value());
+        else mv_store_counted(dst, a->items[len == 1 ? 0 : rand_upto(m, len)]);
         return;
       }
       if (tag_of(&args[0]) != MRBBC_INT) {

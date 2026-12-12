@@ -41,12 +41,12 @@ static void cpx_parts(const MV *v, MV *re, MV *im) {
 
 /* complex.c's f_add, f_sub and f_mul on real parts */
 static void r_add(MV *dst, const MV *x, const MV *y) {
-  if (r_exact_zero(x)) { *dst = *y; return; }
-  if ((tag_of(x) == MRBBC_INT || tag_of(x) == MRBBC_FLT) && r_exact_zero(y)) { *dst = *x; return; }
+  if (r_exact_zero(x)) { mv_store_counted(dst, *y); return; }
+  if ((tag_of(x) == MRBBC_INT || tag_of(x) == MRBBC_FLT) && r_exact_zero(y)) { mv_store_counted(dst, *x); return; }
   mrbbc_binop(MRBBC_OP_ADD, dst, x, y);
 }
 static void r_sub(MV *dst, const MV *x, const MV *y) {
-  if (r_exact_zero(y)) { *dst = *x; return; }
+  if (r_exact_zero(y)) { mv_store_counted(dst, *x); return; }
   mrbbc_binop(MRBBC_OP_SUB, dst, x, y);
 }
 static void r_mul(MV *dst, const MV *x, const MV *y) { mrbbc_binop(MRBBC_OP_MUL, dst, x, y); }
@@ -384,8 +384,8 @@ RT_SHARED int cpx_send0(MV *dst, const MV *recv, int m) {
       mv_store_counted(dst, bool_value(r_zero(&cpx_of(recv)->re) && r_zero(&cpx_of(recv)->im)));
       return 1;
     case MRBBC_M_NONZERO_P:
-      if (r_zero(&cpx_of(recv)->re) && r_zero(&cpx_of(recv)->im)) *dst = nil_value();
-      else *dst = *recv;
+      if (r_zero(&cpx_of(recv)->re) && r_zero(&cpx_of(recv)->im)) mv_store_counted(dst, nil_value());
+      else mv_store_counted(dst, *recv);
       return 1;
     case MRBBC_M_TO_F:
     case MRBBC_M_TO_I:
@@ -491,7 +491,7 @@ RT_SHARED void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs
   real_check(&args[0]);
   if (nargs == 2) real_check(&args[1]);
   if (polar) cpx_polar(dst, &args[0], nargs == 2 ? &args[1] : &zero);
-  else *dst = cpx_new(args[0], nargs == 2 ? args[1] : zero);
+  else mv_store_counted(dst, cpx_new(args[0], nargs == 2 ? args[1] : zero));
 }
 
 /* Kernel#Complex(a[, b]) (nucomp_convert) of numbers; a String is not lowered */
