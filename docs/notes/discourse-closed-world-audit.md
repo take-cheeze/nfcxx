@@ -174,10 +174,16 @@ the program, and the lowerer does not track which class a call's self belongs to
 - Owner-chain lift (commit 5542b578): a self call of `new` or `hash` is lowered as Object's method when the owner's chain is known
   (program classes ending at Object, no mixin), no class on it defines the name, and no class defining the name inherits from the
   owner. A probe that lifts matches CRuby under `mrbc-run`; one that overrides in a subclass stays refused.
-- Result on the world: 0 of the 181 lift. The refusals that remain are blocked by (1) a dynamic `define_method` (name not
-  literal) in the owner's class or an ancestor: 103 refusals, (2) a superclass that is not a unique program class or is an
-  expression: 50, (3) a method not defined in a class: 7, which fall to the same check.
+- Dynamic names resolved in class scope: a `define_method` name is a pattern, the literal, or the pieces of an interpolation
+  (`"visit_#{tag}"` is `visit_*`) read from the STRING/STRCAT run that builds it (name_pattern). A call whose name is a variable
+  is `*`. A pattern blocks a lift only when it matches the name.
+- Superclasses: a constant path (`ActionController::Base`) is recorded whole and matched against program classes by its end.
+  A module is in no superclass chain. A `class << self` body counts as its class.
+- Result on the world: 98 of the 181 lift (97 `new`, 1 `hash`); 83 Object-method refusals remain, and the refusal set has no
+  new entries. The remaining 83 are the variable-named `define_method` calls (33 sites) and the superclasses that are
+  expressions (`Struct.new`) or unresolved names.
 
-Next step: record the literal names that dynamic `define_method` calls define, so a dynamic call only blocks the names it could
-define, and resolve superclasses through constant chains (`A::B`, `Struct.new`) to lift the 50. Other Object methods (`send`,
+Next step: resolve the variable names of `define_method` in class scope (a block parameter of a literal `each`, or a method
+parameter whose call sites pass literals; `Discourse.filters` needs cross-file constant values), and the superclasses that are
+expressions. Other Object methods (`send`,
 `format`) still need their own lowering in self form; only `new` and `hash` have one today.
