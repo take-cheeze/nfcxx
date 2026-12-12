@@ -999,6 +999,8 @@ void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs);
 /* EQ of a String literal (`c == "("`), the literal's STRING left to it: a = (a == the n bytes at p). rhs, the literal's
  * register, gets a new String of them when a is not a String (its == runs then, mrbbc_binop) */
 void mrbbc_eq_strlit(MV *a, MV *rhs, const char *p, long n);
+void mrbbc_eq_fstrlit(MV *a, MV *rhs, const char *p, long n);
+void mrbbc_fstr_lit(MV *dst, MV *cell, const char *p, long n);
 void mrbbc_str_append(MV *s, const char *p, long n);
 
 #ifdef __cplusplus

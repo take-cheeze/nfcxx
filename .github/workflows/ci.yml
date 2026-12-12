@@ -568,6 +568,7 @@ jobs:
             - "scripts/nfcast-rb-build.rb"
             - "scripts/mrbbc-world-dump.rb"
             - "scripts/mrbbc-world-image.rb"
+            - "scripts/mrbbc-used-builtins.rb"
             - "tests/bc2cpp/fetch.sh"
             - "bc2cpp/tools/script_world/mrbbc_build.rb"
             - "bc2cpp/tools/script_world/mrbbc_runtime_cache.rb"

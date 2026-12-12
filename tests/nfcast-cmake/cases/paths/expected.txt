@@ -1,0 +1,24 @@
+CMake Warning at CMakeLists.txt:6 (message):
+  R1=[../../../]
+
+
+CMake Warning at CMakeLists.txt:8 (message):
+  R2=[../c/d]
+
+
+CMake Warning at CMakeLists.txt:10 (message):
+  R3=[]
+
+
+CMake Warning at CMakeLists.txt:12 (message):
+  G1=[/]
+
+
+CMake Warning at CMakeLists.txt:14 (message):
+  G2=[/x]
+
+
+CMake Warning at CMakeLists.txt:15 (message):
+  P=[/usr/local]
+
+

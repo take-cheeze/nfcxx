@@ -347,9 +347,17 @@ struct Shared {
   // or one a Class.new, Module.new, Struct.new or Data.define site sets) or of self in a class body or a class block, with a
   // literal block (eval_block_site): the site and its kind (kEval*). The block is a class block.
   std::map<std::pair<const mrb::Irep *, std::size_t>, int> eval_sites;
-  // the candidates collect finds (site, block, kind, receiver: "::" and a constant's name, or "" for self; the call's name), kept by
-  // collect_define_methods when the program defines no method of the call's name and the constant names a program type
-  std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, int, std::string, std::string>> eval_candidates;
+  // Candidates are collected before their children, so resolution can prove that a block's self is a class.
+  struct EvalCandidate {
+    const mrb::Irep *caller;
+    std::size_t pc;
+    const mrb::Irep *block;
+    int kind;
+    std::string receiver;  // Empty for self, otherwise a constant's name.
+    std::string name;
+    bool needs_class_self;
+  };
+  std::vector<EvalCandidate> eval_candidates;
   std::set<const mrb::Irep *> hash_subclass_bodies;  // the bodies of `class X < Hash` (core_class_scope)
   std::set<std::string> type_names;  // the classes and modules the program makes (CLASS, MODULE, and constants of the above)
   // obj.singleton_class.alias_method(new, old) and singleton_class.alias_method(new, old) (singleton_alias_site): the
@@ -3485,11 +3493,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       const mrb::Irep *eb = nullptr;
       std::string erecv;
       const int ek = eval_block_site(irep, insns, i, eb, erecv);
-      // self is a class or module in a class body (not a `class << obj` one) and in a class block
-      const bool class_self = (kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0) ||
-                              (kind == Kind::Block && sh.class_blocks.count(&irep) != 0);
-      if (ek >= 0 && (erecv.empty() ? class_self : erecv != "?")) {
-        sh.eval_candidates.emplace_back(&irep, in.pc, eb, ek, erecv.empty() ? "" : "::" + erecv, sym_at(irep, in.args[1], in.pc));
+      const bool class_body = kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0;
+      if (ek >= 0 && (erecv.empty() ? class_body || kind == Kind::Block : erecv != "?")) {
+        sh.eval_candidates.push_back({&irep, in.pc, eb, ek, erecv, sym_at(irep, in.args[1], in.pc),
+                                      erecv.empty() && !class_body});
       }
     }
     // the program's classes and modules: CLASS, MODULE, and a constant set to what a Class.new, Module.new, Struct.new or
@@ -13403,6 +13410,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   std::size_t strlit_eq_idx = SIZE_MAX;
   std::string strlit_item;
   std::size_t strlit_len = 0;
+  bool strlit_frozen = false;  // the STRING is a FSTRING (mrbbc_eq_fstrlit)
   // Unboxed Floats: the temporaries whose Float the operator that wrote them left in a double (Unboxed). float_unbox(idx)
   // tells whether the + - * or / at idx may: its register R is a temporary (no block can see it), and the next instruction
   // that reads R is a Float operator (+ - * / < <= > >=) in the same straight-line code, after which R is written before
@@ -14425,8 +14433,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         // For an EQ in the same straight-line code (no jump lands on it, no region starts there), with no unboxed Float
         // about, the STRING makes nothing: the EQ compares the left operand with the literal's bytes (mrbbc_eq_strlit),
         // which makes the String only for a left operand that is not a String.
+        // A frozen literal (FSTRING) fuses with the EQ the same way: mrbbc_eq_fstrlit gives another left operand the
+        // literal's frozen String, as FSTRING itself would; its != already passes that String.
         bool cmp_arg = false;
-        if (in.op == mrb::OP_STRING && x[0] >= irep.nlocals && x[0] >= 1 && idx + 1 < insns.size() && idx + 1 >= def_run_end &&
+        if ((in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING) && x[0] >= irep.nlocals && x[0] >= 1 && idx + 1 < insns.size() && idx + 1 >= def_run_end &&
             idx + 1 >= lit_run_end) {
           const mrb::Insn &nx = insns[idx + 1];
           if (nx.op == mrb::OP_EQ && nx.args.at(0) + 1 == x[0]) {
@@ -14437,10 +14447,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
               strlit_eq_idx = idx + 1;
               strlit_item = item;
               strlit_len = k.s.size();
+              strlit_frozen = in.op == mrb::OP_FSTRING;
               break;
             }
-            cmp_arg = true;
-          } else if (nx.op == mrb::OP_SEND) {
+            cmp_arg = in.op == mrb::OP_STRING;
+          } else if (nx.op == mrb::OP_SEND && in.op == mrb::OP_STRING) {
             cmp_arg = nx.args.at(0) + 1 == x[0] && nx.args.at(2) == 1 && sym_at(irep, nx.args.at(1), nx.pc) == "!=" &&
                       sh.defined.count("!=") == 0 && sh.native_names.count("!=") == 0 && !sh.dm_dynamic && !sh.dyn_names;
           }
@@ -14506,8 +14517,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         if (strlit_eq_idx == idx) {
           // R[a] == the literal of the STRING before (left to this EQ): R[a+1] gets the String only when R[a] is not one
           strlit_eq_idx = SIZE_MAX;
-          c.line("(eval (call void &\"mrbbc_eq_strlit\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" + strlit_item +
-                 "\" (const long " + num(static_cast<long long>(strlit_len)) + ")))");
+          c.line(std::string("(eval (call void &\"") + (strlit_frozen ? "mrbbc_eq_fstrlit" : "mrbbc_eq_strlit") + "\" " +
+                 c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" + strlit_item + "\" (const long " +
+                 num(static_cast<long long>(strlit_len)) + ")))");
           set_cmp_from(c, cmp, c.reg(x[0]));
           break;
         }
@@ -17404,14 +17416,12 @@ void collect_define_methods(Shared &sh) {
   }
   // class_eval and the others (eval_block_site) of a program that defines no method of the name, on self or a program type
   for (const auto &cand : sh.eval_candidates) {
-    const mrb::Irep *irep = std::get<0>(cand), *blk = std::get<2>(cand);
-    const int kind = std::get<3>(cand);
-    const std::string &recv = std::get<4>(cand);
-    if (sh.defined.count(std::get<5>(cand)) != 0) continue;
-    if (!recv.empty() && sh.type_names.count(recv.substr(2)) == 0) continue;
-    if (sh.class_blocks.count(blk) != 0 || sh.dm_bodies.count(blk) != 0) continue;
-    sh.eval_sites[{irep, std::get<1>(cand)}] = kind;
-    sh.class_blocks.insert(blk);
+    if (sh.defined.count(cand.name) != 0) continue;
+    if (!cand.receiver.empty() && sh.type_names.count(cand.receiver) == 0) continue;
+    if (cand.needs_class_self && sh.class_blocks.count(cand.caller) == 0) continue;
+    if (sh.class_blocks.count(cand.block) != 0 || sh.dm_bodies.count(cand.block) != 0) continue;
+    sh.eval_sites[{cand.caller, cand.pc}] = cand.kind;
+    sh.class_blocks.insert(cand.block);
   }
 }
 

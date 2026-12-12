@@ -1,0 +1,51 @@
+CMake Warning at CMakeLists.txt:8 (find_package):
+  By not providing "FindMissing.cmake" in CMAKE_MODULE_PATH this project has
+  asked CMake to find a package configuration file provided by "Missing", but
+  CMake did not find one.
+
+  Could not find a package configuration file provided by "Missing" with any
+  of the following names:
+
+    MissingConfig.cmake
+    missing-config.cmake
+
+  Add the installation prefix of "Missing" to CMAKE_PREFIX_PATH or set
+  "Missing_DIR" to a directory containing one of the above files.  If
+  "Missing" provides a separate development package or SDK, be sure it has
+  been installed.
+
+
+CMake Warning at CMakeLists.txt:10 (find_package):
+  By not providing "FindMissing2.cmake" in CMAKE_MODULE_PATH this project has
+  asked CMake to find a package configuration file provided by "Missing2",
+  but CMake did not find one.
+
+  Could not find a package configuration file provided by "Missing2" with any
+  of the following names:
+
+    Missing2Config.cmake
+    missing2-config.cmake
+
+  Add the installation prefix of "Missing2" to CMAKE_PREFIX_PATH or set
+  "Missing2_DIR" to a directory containing one of the above files.  If
+  "Missing2" provides a separate development package or SDK, be sure it has
+  been installed.
+
+
+CMake Error at CMakeLists.txt:12 (find_package):
+  By not providing "FindGone.cmake" in CMAKE_MODULE_PATH this project has
+  asked CMake to find a package configuration file provided by "Gone", but
+  CMake did not find one.
+
+  Could not find a package configuration file provided by "Gone" with any of
+  the following names:
+
+    GoneConfig.cmake
+    gone-config.cmake
+
+  Add the installation prefix of "Gone" to CMAKE_PREFIX_PATH or set
+  "Gone_DIR" to a directory containing one of the above files.  If "Gone"
+  provides a separate development package or SDK, be sure it has been
+  installed.
+
+

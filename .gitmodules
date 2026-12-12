@@ -31,3 +31,6 @@
 	path = 3rd/mir
 	url = https://github.com/take-cheeze/mir
 	branch = nfcxx
+[submodule "3rd/sljit"]
+	path = 3rd/sljit
+	url = https://github.com/zherczeg/sljit

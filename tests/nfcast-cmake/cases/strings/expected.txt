@@ -1,0 +1,18 @@
+[Hello, World] HELLO, WORLD hello, world 12 World World 4 8 -1
+HeLLo, WorLd | H<ello>, W<orld> | Hello | Hello;World | World
+0abc xyz a-b-c ababab 1 Hi 415a _1a_b_c ab
+hi world and world | hi world and ${NAME}
+sorted a;b;b;c;d
+dedup reversed d;c;b;a
+z;d;ins;c;b;a;e;f | z;f;d | 2 | d;ins;c | z,d,ins,c,b,a,e,f
+ins;c d e
+natural 100;10;9;2;1
+filter b.h;d.h
+transform A;<b>;<C>;<d> A;b_x;C;d_x
+item 'a'
+item ''
+item 'b'
+empty elements: 3
+file.tar.gz /x/y .tar.gz file .gz file.tar /base/b/c
+sep a;b c;d e;f g
+rel ../../d/e
