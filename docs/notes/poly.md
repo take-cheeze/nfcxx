@@ -2,7 +2,8 @@
 
 `lib/poly` lets a program compiled with nfcxx evaluate source text of **Ruby** (nfcast-rb), **Lua**, **Python** (CPython),
 **JavaScript** (QuickJS-NG), **Go** (yaegi), **ast** (Lua syntax, run by the self-specializing AST interpreter of `lib/ast`,
-`ast.md`) and **PHP** (tools/phpfe's lowering run by nfcast's IR interpreter, "PHP" below) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
+`ast.md`), **PHP** (tools/phpfe's lowering run by nfcast's IR interpreter, "PHP" below) and **CMake** (nfcast-cmake, "CMake"
+below) while it runs, with host objects and functions visible to the scripts and the scripts' values visible to C++: a small
 version of GraalVM's polyglot `Context.eval(language, source)` with shared bindings, several languages in one `Context`. Unlike
 `nfceval` (`eval.md`) no compiler runs per snippet.
 
@@ -38,17 +39,19 @@ linked in), plus that language's library:
 | ast (`"ast"`, `"nfcast"`) | `nfcpoly_ast.cpp` | the six `lib/ast/nfcast_*.cpp` files (`-I lib/ast`) | nothing to build |
 | Go (`"go"`, `"golang"`) | `nfcpoly_go.cpp` | `build/poly-go/libnfcgo.so`: yaegi and the bridge of `lib/poly/go`, a cgo shared library | `scripts/setup-poly-go.sh` (Go >= 1.24 and the Go module proxy) |
 | PHP (`"php"`) | `nfcpoly_php.cpp`, `nfcpoly_php_shim.c` | `lib/ast/rb/nfcast_rb.cpp` (`-I lib/ast/rb`, built `-std=c++17`) and `build/phpfe/phprt.o` (`-I tools/phpfe/runtime`), linked `-rdynamic` with the runtime's libraries; at run time `build/phpfe/php_lower` and the php CLI with php-ast | `scripts/setup-poly-php.sh` (`apt-get install php-cli php-ast`) |
+| CMake (`"cmake"`) | `nfcpoly_cmake.cpp` (`-I lib/ast/cmake`) | the five `lib/ast/cmake/nfcast_cmake_*.cpp` files | nothing to build |
 | astro (`"astro"`, `"luastro"`) | `nfcpoly_astro.cpp` | `build/poly-astro/<backend>/lib/libluastro.a`: `nfcpoly_astro_shim.c` and the evaluator ASTroGen generates for ASTro's `sample/luastro`, with `-ldl -lm -lpthread` | `scripts/setup-poly-astro.sh` (`ruby` and GitHub) |
 
 A C program (or Rust, or anything with a C FFI) uses the same contexts through `nfcpoly.h` ("The C API" below). Without
 `nfcpoly_lua.cpp`, `"lua"` runs on the ast backend ("Lua on nfcast").
 
-`tests/poly/run.sh` builds all eight for Path B (`pathb`) and `gcc` and runs `tests/poly/host.cpp` (CI: `ci.yml`); Python is skipped
+`tests/poly/run.sh` builds all nine for Path B (`pathb`) and `gcc` and runs `tests/poly/host.cpp` (CI: `ci.yml`); Python is skipped
 with a `SKIP` line when `python3-config` or `Python.h` is missing, Go when Go (>= 1.24, from `$GO`, `PATH` or
 `/usr/local/go/bin`), a C compiler for cgo or the Go module proxy is missing, astro when `ruby` or GitHub is missing, and PHP when the php CLI or its php-ast extension is missing.
 `POLY_LANGS="lua js ast go astro"` selects languages. astro is the one language that is not in the shared checks (it has no
 registered classes, see "astro: ASTro's luastro" below); its own part of `host.cpp` is `astro_tests()`. PHP is not either
-(its code is statements over `$variables`, which the shared snippets do not write): `php_tests()`.
+(its code is statements over `$variables`, which the shared snippets do not write): `php_tests()`. Nor is CMake (every value
+is a string, and its code is commands): its checks are the program `tests/poly/cmake.cpp`.
 
 Each backend has a header for raw access to its interpreter next to nfcpoly (`nfcpoly_rb.hpp`, `nfcpoly_lua.hpp`,
 `nfcpoly_python.hpp`, `nfcpoly_js.hpp`, `nfcpoly_go.hpp`): the interpreter's state, and a way to get the script value behind a `Value`. For
@@ -400,9 +403,9 @@ document shared with the script, and the JSON5 and JSON Lines functions (the exa
 ## ffi
 
 `Context::enable_ffi()` binds `ffi`, a module object: C functions declared at run time and called directly
-(`lib/ffi/nfcffi_cdef.hpp`; the same core as nfcast's `ffi` library, [luajit.md](luajit.md), "ffi"). No compiler runs. nfcffi
-([ffi.md](ffi.md)) compiles wrappers with nfcxx instead, and so handles structs by value and callbacks, which this module does
-not.
+(`lib/ffi/nfcffi_cdef.hpp`; the same core as nfcast's `ffi` library, [luajit.md](luajit.md), "ffi"). No compiler runs for a
+function without a callback. A function with a function-pointer parameter is compiled by nfcffi ([ffi.md](ffi.md)), see
+"Callbacks" below. Structs by value are not in this module (nfcffi has them, through `Ffi::load`).
 
 | | Ruby, Python, JavaScript | Lua, ast, astro | Go |
 | --- | --- | --- | --- |
@@ -421,10 +424,32 @@ a table ends at its first nil), an `FfiBuffer`, or an integer address. A result 
 host as themselves. astro has no registered classes: it can declare and call (`ffi.call`), but not use buffers or `ffi.load`. In
 the ast backend, a buffer's bytes count in nfcast's collector pacing.
 
+**Callbacks.** A parameter declared as a function pointer (`int (*cmp)(const void *, const void *)`) takes a script function,
+which the C side calls:
+
+```
+ffi.cdef("void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *));")
+buf = ffi.buffer("dcba")
+ffi.call("qsort", [buf, 4, 1, lambda a, b: -1 if ffi.string(a, 1) < ffi.string(b, 1) else (1 if ffi.string(a, 1) > ffi.string(b, 1) else 0)])
+buf.string()   # "abcd"
+```
+
+The first call of such a function compiles a wrapper: the `ffi.cdef` text read so far is the header, and nfcffi builds the
+function's wrapper with `nfcxx -shared` (cached, as nfcffi's builds are: `NFCFFI_CACHE` or `$TMPDIR/nfcffi-cache-<uid>`), so it
+takes seconds once and then reuses the object. The script function is called through a trampoline with the C arguments: an
+integer for a pointer is its address (`ffi.string(a, n)` reads it, `ffi.buffer` is passed as its address). A result it returns
+goes back to C. An error the script raises is caught at the trampoline and rethrown after the C call returns, so it reaches the
+host as an error, and the context keeps working. Only functions of the program or the C library take callbacks (`ffi.call`,
+not `ffi.load`); variadic callbacks are not supported. The compiler is nfcffi's, registered by linking `lib/ffi/nfcffi_poly.cpp`
+(`Context::set_ffi_callback_hook`): a host without it gets an `FfiError` for such a call. `tests/poly/run.sh` links it into
+every poly host.
+
 Test: `tests/poly/ffi.cpp`, built and run by `tests/poly/run.sh`. In each language it calls `strlen`, `abs`, `labs`, `ldexp`,
 `toupper`, `strtod`, `strcmp`, `strtoull` (the wrap), and `strchr` (a string result). It runs `snprintf` and `memset` into a
 buffer, and `fabs`, `sqrtf` and `fmaf` from `ffi.load("m")`. It also checks the errors: an undeclared function, a wrong count, a
-wrong kind, a struct definition, a missing library.
+wrong kind, a struct definition, a missing library. The callback checks: `qsort` sorts a buffer with a script comparator, and a
+comparator that raises is an error of the call after which the context still sorts. They run in Ruby, Python, Lua and JavaScript
+(the languages that have the callback syntax in the test table; Go and ast do not run them).
 
 Promises: QuickJS queues the jobs of promises and runs them only when asked, so nfcpoly runs them when the outermost `eval` or
 `Value::call` returns (an `async` function has finished its `await`s of resolved promises by then), not inside a call that a bound
@@ -1055,6 +1080,28 @@ context ends, not when the script drops it. Each `eval` keeps its interpreted mo
 holds its functions) and takes one of the interpreter's 2048 C trampolines, so a process can run about 2000 evaluations.
 
 `tests/poly/host.cpp`'s `php_tests()` (78 checks) and `capi.c`'s PHP snippets cover the above.
+
+## CMake
+
+`nfcpoly_cmake.cpp` runs CMake code on nfcast-cmake (`nfcast-cmake.md`), one `nfcast::cmake::State` per context
+(`cmake_state(ctx)` in `nfcpoly_cmake.hpp` gives it, for its tasks, properties and host commands). Every CMake value is a
+string, so the binding follows CMake's conventions:
+
+| C++ | CMake |
+| --- | --- |
+| `eval("cmake", code)` | the commands run in the top directory scope (what they set stays for the next eval); the value is what `return(PROPAGATE ...)` sends: nil for nothing, the value for one variable, a map for several. Code that is not commands is one argument list, evaluated: `"${A}-${B}"` |
+| values to CMake | text: `TRUE`/`FALSE`, decimal numbers, arrays as lists (a `;` in an element as `\;`); maps are refused (`ConversionError`) |
+| values from CMake | strings; a list is its `;`-joined text, and `as<std::vector<T>>` splits it |
+| `bind_fn("f", ...)` | the command `f(<out-var> args...)`: the first argument names the variable that gets the result (none for a `void` function). Arguments convert to the parameter types; a trailing `std::vector` parameter takes the rest of the arguments |
+| `set("x", v)`, `bind("n", var)` | the variable `${x}`; a bound variable is live (`def_live`), read-only when the binding is |
+| `def_class<T>("T")` | `T(<out-var> args...)` constructs; the object is a handle string `nfcpoly:T:N`. `nfcpoly(CALL out obj method args...)`, `nfcpoly(GET out obj prop)`, `nfcpoly(SET obj prop value)`, `nfcpoly(CLASS out obj)`, `nfcpoly(RELEASE obj...)` |
+| another language | `nfcpoly(EVAL out language code)` |
+| `Value::call(name)` | on a string: the command `name`; on an object handle: its method |
+
+A bound function is a host command to the dependency graph (nfcast-cmake.md, "The dependency graph"): it waits until the
+commands before it are done, and the processes of the script run beside one another where their files allow. A script error is
+a `ScriptError` of class `CMakeError` (a parse error a `SyntaxError`). A C++ exception thrown by a bound function comes back
+unchanged. `tests/poly/cmake.cpp` checks all of this (33 checks; the `TEST_AST` build adds the other languages in one context).
 
 ## Lifetime
 

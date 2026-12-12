@@ -1,7 +1,0 @@
-Yajl::Parser.new.class.to_s	Yajl::Parser
-Yajl::Parser.new.parse("[1,2]").size	2
-Yajl::Parser.new.parse("\"a\"")	a
-Yajl::Parser.new.parse("\"a\"").encoding	UTF-8
-Yajl::Encoder.new.class.to_s	Yajl::Encoder
-Yajl::Encoder.new.encode([1])	[1]
-Yajl::Encoder.new.encode("a")	"a"

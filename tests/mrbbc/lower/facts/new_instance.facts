@@ -1,0 +1,5 @@
+main pc 13 new recv cls:Plane
+main pc 22 ox recv inst:Plane
+main pc 31 ox recv inst:Plane
+main pc 37 new recv cls:Plane
+main pc 40 ox recv inst:Plane

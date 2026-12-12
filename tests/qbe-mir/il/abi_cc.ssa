@@ -1,0 +1,59 @@
+# Calls both ways between qbemir's code and gcc's (tests/qbe-mir/abi_cc-host.c, listed in tests/qbe-mir/expected:
+# a c2mir driver would be MIR's code calling MIR's): more floating point arguments than registers (on riscv64 the
+# rest go in integer registers), a float and an int in one struct, two doubles, a struct passed by reference, an
+# aggregate result, a variadic call; by MIR and by the sljit tier.
+
+type :fi = { s, w }
+type :dd = { d, d }
+type :big = { l, l, l }
+
+data $fi0 = { s s_1.5, w 2 }
+data $dd0 = { d d_3.25, d d_4.5 }
+data $big0 = { l 10, l 20, l 30 }
+
+# cg9(...) + i
+export function d $qf9(d %a, d %b, d %c, d %d, d %e, d %f, d %g, d %h, d %i, s %j, w %k) {
+@s
+	%x =d call $cg9(d %a, d %b, d %c, d %d, d %e, d %f, d %g, d %h, d %i, s %j, w %k)
+	%y =d add %x, %i
+	ret %y
+}
+
+# { p.f + q.a + r.a, p.i + q.b + r.c }
+export function :dd $qdd(:fi %p, :dd %q, :big %r) {
+@s
+	%pf =s loads %p
+	%pi4 =l add %p, 4
+	%pi =w loadw %pi4
+	%qa =d loadd %q
+	%qb8 =l add %q, 8
+	%qb =d loadd %qb8
+	%ra =l loadl %r
+	%rc16 =l add %r, 16
+	%rc =l loadl %rc16
+	%pfd =d exts %pf
+	%rad =d sltof %ra
+	%s0 =d add %pfd, %qa
+	%s0b =d add %s0, %rad
+	%pil =l extsw %pi
+	%t =l add %pil, %rc
+	%td =d sltof %t
+	%s1 =d add %qb, %td
+	%ret =l alloc8 16
+	stored %s0b, %ret
+	%r8 =l add %ret, 8
+	stored %s1, %r8
+	ret %ret
+}
+
+# cva(3, 1.25, 7, cdd(...).a) + cdd(...).b
+export function d $qcall() {
+@s
+	%r =:dd call $cdd(:fi $fi0, :dd $dd0, :big $big0)
+	%a =d loadd %r
+	%b8 =l add %r, 8
+	%b =d loadd %b8
+	%v =d call $cva(w 3, ..., d d_1.25, w 7, d %a)
+	%s =d add %v, %b
+	ret %s
+}

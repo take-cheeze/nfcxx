@@ -7,32 +7,46 @@
 # shared library built by scripts/setup-poly-go.sh (one library for both back ends), skipped with a SKIP line when Go or the
 # module proxy is missing. ASTro's luastro is built by scripts/setup-poly-astro.sh (ASTroGen is Ruby, the source comes from GitHub:
 # a SKIP line when either is missing). PHP is tools/phpfe's lowering run by nfcast's IR interpreter, set up by
-# scripts/setup-poly-php.sh (a SKIP line without the php CLI and its php-ast extension). See docs/notes/poly.md. Path B needs its harness (scripts/setup-pathb.sh).
+# scripts/setup-poly-php.sh (a SKIP line without the php CLI and its php-ast extension). CMake is nfcast-cmake (lib/ast/cmake),
+# built from source with the host, like ast. See docs/notes/poly.md. Path B needs its harness (scripts/setup-pathb.sh).
 #   NFCXX_BACKEND=pathb|gcc        (default: both)
-#   POLY_LANGS="ruby lua python ast js go astro php"   (default: all eight; ast is the nfcast engine, lib/ast, which needs nothing built)
+#   POLY_LANGS="ruby lua python ast js go astro php cmake"   (default: all nine; ast is the nfcast engine, lib/ast, and cmake its
+#                                  CMake-language interpreter, lib/ast/cmake: neither needs anything built)
 #   POLY_GO_DIR=DIR                use the Go library in DIR instead of build/poly-go (scripts/setup-poly-go.sh)
 #   POLY_OUT=DIR                   keep the built hosts as DIR/host-<backend>, DIR/ops-<backend> and DIR/sys-<backend> (to run them under valgrind: PYTHONMALLOC=malloc)
 #   TEST_BIN_CACHE=DIR             keep the compiled hosts in DIR and reuse one whose command line is the same (tests/bin-cache.sh; CI)
-#   POLY_PROGRAMS="host ops capi sys sql" the test programs (default: host ops capi sys json ffi protobuf flatbuffers). capi is tests/poly/capi.c: the C API
+#   POLY_PROGRAMS="host ops capi sys sql" the test programs (default: host ops capi sys json ffi protobuf flatbuffers cmake). capi is tests/poly/capi.c: the C API
 #                                  (lib/poly/nfcpoly.h) from C, compiled by nfcc. sys is tests/poly/sys.cpp: system calls, native
 #                                  library calls and native memory (lib/poly/nfcpoly_sys.cpp). json is tests/poly/json.cpp, maps and
 #                                  JSON; ffi is tests/poly/ffi.cpp, the ffi module; protobuf is tests/poly/protobuf.cpp;
-#                                  flatbuffers is tests/poly/flatbuffers.cpp. sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
+#                                  flatbuffers is tests/poly/flatbuffers.cpp. cmake is tests/poly/cmake.cpp, CMake scripts
+#                                  with bound functions and processes run by the dependency graph (skipped when cmake is not in POLY_LANGS). sql is tests/poly/sql.cpp: SQL run by nfcast's SQLite
 #                                  bytecode machine from every language (lib/poly/nfcpoly_sql.cpp); it needs scripts/setup-sqlvm.sh
 #                                  (SQLite downloaded from sqlite.org and built with nfcc: minutes on Path B, cached in build/sqlvm)
 cd "$(dirname "$0")/../.."
 . tests/bin-cache.sh   # TEST_BIN_CACHE: the compiled hosts are kept between CI runs (tests/bin-cache.sh)
 backends=${NFCXX_BACKEND:-"pathb gcc"}
-langs=${POLY_LANGS:-"ruby lua python ast js go astro php"}
-programs=${POLY_PROGRAMS:-"host ops capi sys json ffi protobuf flatbuffers"}
+langs=${POLY_LANGS:-"ruby lua python ast js go astro php cmake"}
+programs_all=${POLY_PROGRAMS:-"host ops capi sys json ffi protobuf flatbuffers cmake"}
 # Ruby: the mruby C API layer over the runtime (tests/mrbbc/runtime/mruby_compat) and the engine library (scripts/setup-poly-rb.sh)
 rbincs=(-I tests/mrbbc/runtime/mruby_compat -I tests/mrbbc/runtime -I lib/ast/rb)
 rblibs=(-Lbuild/poly-rb -lnfcrb "-Wl,-rpath,$PWD/build/poly-rb")
 astsrcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+cmakesrcs=(lib/ast/cmake/nfcast_cmake_parse.cpp lib/ast/cmake/nfcast_cmake_vm.cpp lib/ast/cmake/nfcast_cmake_cmds.cpp lib/ast/cmake/nfcast_cmake_proc.cpp lib/ast/cmake/nfcast_cmake_graph.cpp lib/ast/cmake/nfcast_cmake_gen.cpp)
+# The ffi test reads C declarations through the libclang-edg front end (lib/ffi/nfcffi.cpp runs scripts/libclang-cursors.rb):
+# build it once when it is missing, as tests/ffi/run.sh does.
+case " ${POLY_PROGRAMS:-host ops capi sys json ffi protobuf flatbuffers} " in
+  *" ffi "*)
+    [ -x build/libclang-edg/cmake/bin/cpfe ] || scripts/setup-libclang-edg.sh > "$tmp/setup-libclang-edg.log" 2>&1 || {
+      echo "FAIL poly libclang-edg (setup-libclang-edg)"; tail -20 "$tmp/setup-libclang-edg.log"; exit 1; }
+    ;;
+esac
 tsrc() { case $1 in capi) echo tests/poly/capi.c ;; *) echo tests/poly/$1.cpp ;; esac; }
 for be in $backends; do
-  defs=(); incs=(-I lib/poly); srcs=(lib/poly/nfcpoly_c.cpp); libs=(); built=(); bad=0
+  # nfcffi (the compiler of ffi.cdef's callbacks, registered when linked: lib/ffi/nfcffi_poly.cpp) is in every host, so the ffi test
+  # can call C with a script callback; it needs dlopen.
+  defs=(); incs=(-I lib/poly); srcs=(lib/poly/nfcpoly_c.cpp lib/ffi/nfcffi.cpp lib/ffi/nfcffi_poly.cpp); libs=(-ldl); built=(); bad=0
   for l in $langs; do
     case $l in
       ruby)
@@ -53,6 +67,8 @@ for be in $backends; do
         fi ;;
       ast)
         defs+=(-DTEST_AST); incs+=(-I lib/ast); srcs+=(lib/poly/nfcpoly_ast.cpp "${astsrcs[@]}"); built+=(ast) ;;
+      cmake)
+        defs+=(-DTEST_CMAKE); incs+=(-I lib/ast/cmake); srcs+=(lib/poly/nfcpoly_cmake.cpp "${cmakesrcs[@]}"); built+=(cmake) ;;
       astro)
         out=$(NFCXX_BACKEND=$be scripts/setup-poly-astro.sh 2>&1); rc=$?
         if [ $rc = 3 ]; then echo "SKIP $be poly astro: $(tail -1 <<<"$out" | sed 's/^setup-poly-astro: //')"; continue
@@ -75,6 +91,10 @@ for be in $backends; do
   done
   [ $bad = 0 ] || { fail=1; continue; }
   [ ${#built[@]} -gt 0 ] || { echo "SKIP $be poly: no language available"; continue; }
+  programs=""
+  for t in $programs_all; do
+    if [ "$t" = cmake ] && [[ " ${built[*]} " != *" cmake "* ]]; then echo "SKIP $be poly/cmake: cmake is not in POLY_LANGS"; else programs+=" $t"; fi
+  done
   sqlobjs=()
   case " $programs " in *" sql "*)
     if ! out=$(NFCXX_BACKEND=$be scripts/setup-sqlvm.sh 2>&1); then echo "FAIL $be poly sql (setup-sqlvm)"; grep -v warning <<<"$out" | tail -20; fail=1; continue; fi
