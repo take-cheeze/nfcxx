@@ -38,7 +38,11 @@ Dir.mktmpdir('world-discovery') do |dir|
   paths = report['compilations'].select { |event| event['kind'] == 'file' }.map { |event| event['path'] }
   assert(paths == %w[$WORLD/config/environment.rb $WORLD/dep.rb $WORLD/again.rb $WORLD/again.rb $WORLD/auto.rb], "load order changed: #{paths}")
   generated = report['compilations'].find { |event| event['kind'] == 'eval' }
-  assert(generated && generated['source_sha256'] && !generated.key?('source'), 'eval not fingerprinted')
+  assert(generated && generated['source_sha256'], 'eval not fingerprinted')
+  assert(generated['source'] == "eval-sources/#{generated['source_sha256']}.rb", 'eval source not content-addressed')
+  eval_text = File.binread(File.join(dir, generated['source']))
+  assert(Digest::SHA256.hexdigest(eval_text) == generated['source_sha256'], 'eval source does not match its hash')
+  assert(eval_text == 'class Generated; def value; 1; end; end', "eval source text changed: #{eval_text.inspect}")
   features = report['loaded_features'].map { |feature| feature['path'] }
   assert(features.include?('$WORLD/dep.rb') && features.include?('$WORLD/auto.rb'), 'resolved require/autoload missing')
   assert(!features.include?('$WORLD/again.rb'), 'load incorrectly treated as require')

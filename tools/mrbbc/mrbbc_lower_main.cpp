@@ -190,7 +190,7 @@ bool read_typed_natives(const std::string &file, std::vector<mrbbc::TypedNative>
 int main(int argc, char **argv) {
   mrbbc::LowerOptions options;
   const char *path = nullptr;
-  bool usage = false, report = false, report_facts = false, list_gems = false, unused_gems = false, without_unused = false;
+  bool usage = false, report = false, owners_only = false, report_facts = false, list_gems = false, unused_gems = false, without_unused = false;
   std::string dump_layer;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -232,6 +232,8 @@ int main(int argc, char **argv) {
       options.no_mul_inline = true;
     } else if (arg == "--report-all") {
       report = true;
+    } else if (arg == "--report-owners") {
+      report = owners_only = true;
     } else if (arg == "--report-facts") {
       report_facts = true;
     } else if (arg.compare(0, 13, "--export-i64=") == 0) {
@@ -317,7 +319,7 @@ int main(int argc, char **argv) {
   }
   if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--direct-static-sends] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-rt-direct] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--direct-static-sends] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-rt-direct] [--no-mul-inline] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);
@@ -353,7 +355,12 @@ int main(int argc, char **argv) {
     }
     if (report) {
       std::size_t functions = 0;
-      const std::vector<std::string> lines = mrbbc::report_refusals(m, options, &functions);
+      std::vector<std::string> owners;
+      const std::vector<std::string> lines = mrbbc::report_refusals(m, options, &functions, &owners);
+      if (owners_only) {
+        for (const std::string &line : owners) std::printf("%s\n", line.c_str());
+        return 0;
+      }
       std::set<std::string> refused;
       for (const std::string &line : lines) {
         std::printf("%s\n", line.c_str());

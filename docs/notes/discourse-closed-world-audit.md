@@ -6,6 +6,14 @@ records `closed_world: false`: it lists what was compiled and loaded, not what i
 
 Regenerate the figures with `ruby scripts/discourse-closed-world-audit.rb build/discourse-discovery/manifest.json`.
 
+Reproducing the boot (checked 2026-12-11 at the pin): `scripts/discourse-discover.sh --prepare-only` (needs GitHub), then a
+Ruby 4.0.7 install (the Gemfile's `ruby "~> 4.0.0"`; ruby-build's 4.0.7 definition is absent, so use a local copy with the
+tarball's checksum), `bundle install` with `BUNDLE_WITHOUT=development:test` into `build/discourse-discovery/gems`, PostgreSQL with
+a `discourse` role and database (`config/database.yml` production), and Redis. Two default gems are older than the lock
+(`json`, `digest`, plus `date`, `io-console`, `net-http`, `net-protocol`, `pp`, `prism`, `strscan`, `timeout`, `uri`): the
+discovery entry activates `json` before Bundler, so install the locked versions into the system gem home. The run then
+writes `manifest.json` with the counts above.
+
 ## What the boot compiles
 
 - 8,898 source files: 4,009 are Discourse's own (`app`, `lib`, `config`, `plugins`), and the rest are gems and the Ruby
@@ -132,6 +140,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 |---|---|
 | `mrbbc_discourse_profiler.rb` | `method_profiler.rb` (overlay 0001) |
 | `mrbbc_discourse_production.rb` | `middleware/anonymous_cache.rb` (overlay 0002; compared: `build_cache_key`) |
+| `mrbbc_discourse_csp.rb` | `content_security_policy/default.rb`, `content_security_policy/builder.rb` (production path: every page's policy; the only change is their two `require` lines, removed from the native program; with `csp_fixtures.rb` for Rails, ActiveSupport, SiteSetting/GlobalSetting, Discourse and EmbeddableHost, and an ActionDispatch recorder) |
 | `mrbbc_discourse_numeric.rb` | `color_math.rb`, `base62.rb`, `gaps.rb` |
 | `mrbbc_discourse_text.rb` | `text_cleaner.rb` |
 | `mrbbc_discourse_utils.rb` | `browser_detection.rb`, `content_buffer.rb` |
@@ -153,3 +162,28 @@ The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`,
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
 Most of the remaining clean files are the rest of `json_api_kit`, onebox engines, service steps and the validators that
 query models, which need ActiveRecord or Rails to run. None of this is a Discourse boot.
+
+## Self calls of Object methods in the world
+
+Measured on the single-program world of lib and app (`mrbbc_lower --report-all`, `--report-owners`). The lowerer refused 181 self
+calls of Object's methods (`new` 160, `send` 8, `hash` 4, and others). They are refused because the name is defined somewhere in
+the program, and the lowerer does not track which class a call's self belongs to.
+
+- `--report-owners` (commit 6d395080, e5073260) prints, per method, its owner class and superclass, with the function id the
+  refusals name (`mrb_m<id>`). Superclass `?` means an expression or an unresolved name.
+- Owner-chain lift (commit 5542b578): a self call of `new` or `hash` is lowered as Object's method when the owner's chain is known
+  (program classes ending at Object, no mixin), no class on it defines the name, and no class defining the name inherits from the
+  owner. A probe that lifts matches CRuby under `mrbc-run`; one that overrides in a subclass stays refused.
+- Dynamic names resolved in class scope: a `define_method` name is a pattern, the literal, or the pieces of an interpolation
+  (`"visit_#{tag}"` is `visit_*`) read from the STRING/STRCAT run that builds it (name_pattern). A call whose name is a variable
+  is `*`. A pattern blocks a lift only when it matches the name.
+- Superclasses: a constant path (`ActionController::Base`) is recorded whole and matched against program classes by its end.
+  A module is in no superclass chain. A `class << self` body counts as its class.
+- Result on the world: 98 of the 181 lift (97 `new`, 1 `hash`); 83 Object-method refusals remain, and the refusal set has no
+  new entries. The remaining 83 are the variable-named `define_method` calls (33 sites) and the superclasses that are
+  expressions (`Struct.new`) or unresolved names.
+
+Next step: resolve the variable names of `define_method` in class scope (a block parameter of a literal `each`, or a method
+parameter whose call sites pass literals; `Discourse.filters` needs cross-file constant values), and the superclasses that are
+expressions. Other Object methods (`send`,
+`format`) still need their own lowering in self form; only `new` and `hash` have one today.

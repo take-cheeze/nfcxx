@@ -167,6 +167,8 @@
     "markdown_endpoint/vary_middleware.rb": "3103c9d187d5fa560da97ea4b392c1e94b8ed929ce3c7bb894074c18c0600ae9",
     "sidekiq/suppress_user_email_errors.rb": "ddf6d2bf4c52a986bb13255fa99159d2b0ec8e761af34ba68468d50031730376",
     "gc_stat_instrumenter.rb": "b859f63a5d155ecf6260c68b5e4b54080128b0b31f109fe5b4512e0f6db21fcc",
-    "request_tracker/rate_limiters/user.rb": "cf6af919c0816edba67b810ba8b33a3248c03af2d6a975fb229bdb2df6f929bd"
+    "request_tracker/rate_limiters/user.rb": "cf6af919c0816edba67b810ba8b33a3248c03af2d6a975fb229bdb2df6f929bd",
+    "content_security_policy/builder.rb": "db43ae4c1c1ae793ed8e4de53532c2c4cc62119fe0867bd3ff15ec7fa652b62f",
+    "content_security_policy/default.rb": "55609df6c201c35fb6b91d766c84b8099505061271b1bd027243d21a754bb268"
   }
 }
