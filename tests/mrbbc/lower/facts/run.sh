@@ -2,7 +2,7 @@
 # The receiver facts of the lowering (type_facts, type_class_prepare): each program's sends, with the kind of value its
 # receiver is proved to hold (mrbbc_lower --report-facts). NAME.facts next to a program is the expected report; the
 # programs test what is recorded (an instance of a class, a class object, a bool) and what is not (an unproven receiver,
-# a constant the program assigns, a program that rebinds methods). Rewrite a .facts only after checking the change by hand.
+# a constant the program assigns, a program that rebinds methods, --call-facts' narrowed receiver). Rewrite a .facts only after checking the change by hand.
 #
 #   tests/mrbbc/lower/facts/run.sh
 set -u
@@ -21,7 +21,9 @@ fail=0
 for rb in "$here"/*.rb; do
   name=$(basename "$rb" .rb)
   "$MRBC" -o "$work/$name.rite" "$rb" > /dev/null 2>&1 || { echo "FAIL $name: mrbc_rb could not compile it"; fail=1; continue; }
-  if ! "$work/mrbbc_lower" --report-facts "$work/$name.rite" > "$work/$name.out" 2> "$work/$name.err"; then
+  flags=$(cat "$here/$name.flags" 2> /dev/null || true)  # NAME.flags: more mrbbc_lower options (--call-facts)
+  # shellcheck disable=SC2086
+  if ! "$work/mrbbc_lower" --report-facts $flags "$work/$name.rite" > "$work/$name.out" 2> "$work/$name.err"; then
     echo "FAIL $name: --report-facts exited with an error"; cat "$work/$name.err"; fail=1; continue
   fi
   if ! diff -u "$here/$name.facts" "$work/$name.out"; then
