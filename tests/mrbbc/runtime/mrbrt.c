@@ -736,7 +736,7 @@ int mrbbc_truthy_ptr(const void *v) {
 /* A symbol value holds a stable index into the name and encoding storage. */
 static long sym_count, sym_cap;
 /* MRBBC_SMALL_SYMBOLS (default off a hosted system, as the Wio Terminal's 192 KiB of RAM): the table has 16-bit slots (at
- * most 65534 symbols) and goes to 3/4 full, and symbol records grow in fixed-size pages. */
+ * most 65534 symbols) and goes to 7/8 full, and symbol records grow in fixed-size pages. */
 #ifndef MRBBC_SMALL_SYMBOLS
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define MRBBC_SMALL_SYMBOLS 0
@@ -747,7 +747,7 @@ static long sym_count, sym_cap;
 #if MRBBC_SMALL_SYMBOLS
 typedef uint16_t SymSlot;
 #define SYM_SHARD_BITS 3
-#define SYM_TABLE_FULL(t) (((t)->count + 1) * 4 > (t)->cap * 3)
+#define SYM_TABLE_FULL(t) (((t)->count + 1) * 8 > (t)->cap * 7)
 enum { SYM_PAGE_BITS = 7, SYM_PAGE_SIZE = 1 << SYM_PAGE_BITS };
 typedef struct SymPage {
   const char *names[SYM_PAGE_SIZE];
