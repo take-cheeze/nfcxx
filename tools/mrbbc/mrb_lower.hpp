@@ -18,8 +18,17 @@ struct Refused : std::runtime_error {
 
 // The value layout of the registers: value_bytes 8 (a 64-bit tagged word, the default), 4 (a 32-bit word) or 16 (a tag
 // byte and an int64). The runtime must be built with the same MRBBC_VALUE (tests/mrbbc/runtime/mrbrt.h).
+// A typed native (tests/mrbbc/runtime/mruby_compat/gen_typed_natives.rb writes the table): the Ruby owner and method it
+// defines, the C symbol of its typed body (nfcx_typed_<symbol>), and its parameter types (int64_t, double, bool).
+struct TypedNative {
+  std::string owner, method, symbol;
+  std::vector<std::string> params;
+};
+
 struct LowerOptions {
   int value_bytes = 8;
+  // --typed-natives=FILE: the table of typed natives. Read and checked; the lowering does not use it yet.
+  std::vector<TypedNative> typed_natives;
   // The data model of the target: 8 for LP64 (long and pointers 8 bytes, the default; the QBE route), 4 for ILP32 (long and
   // pointers 4 bytes: 32-bit Arm through scripts/pathb-c-emit.rb). The IR's (layout ...) header says which. A
   // value word of the 8-byte layout and the int64 of the 16-byte one are then long_long, and long keeps the C long of the
