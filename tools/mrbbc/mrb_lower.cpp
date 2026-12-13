@@ -615,6 +615,8 @@ struct Ctx {
   // A typed native's send (typed_direct_prepare): the instruction it is at (SIZE_MAX: none), the symbol of its entry point and
   // the parameter types
   std::size_t typed_pc = SIZE_MAX;
+  std::size_t recv_pc = SIZE_MAX;  // the send whose explicit receiver the facts prove an instance of a class (recv_direct_prepare)
+  int recv_m = -1;                 // the method number that send binds to with no lookup
   std::string typed_sym;
   std::vector<std::string> typed_params;
   // its arguments held unboxed (spec_farg_*), whether emit_method_branches took them and its argument vector; and in an entry
@@ -688,6 +690,7 @@ bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = false;  // --direct-static-sends (direct_static_target)
+bool g_visibility_used = false;  // the program names a visibility keyword: explicit calls may hit a private method (type_class_prepare)
 bool g_typed_direct = false;  // --typed-direct-natives (typed_direct_prepare)
 const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
@@ -4984,6 +4987,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
   g_const_fact.clear();
   g_new_safe = false;
+  g_visibility_used = false;
   if (g_module_mode) return;
   static const std::set<std::string> rebinding = {
       "eval",       "instance_eval", "class_eval", "module_eval", "class_exec", "module_exec", "instance_exec", "const_set",
@@ -5014,7 +5018,11 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       const mrb::Insn &in = insns[i];
       if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
           in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
-        if (rebinding.count(sym_at(*irep, in.args[1], in.pc)) != 0) return;
+        const std::string sname = sym_at(*irep, in.args[1], in.pc);
+        static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
+                                                         "private_class_method", "public_class_method"};
+        if (visibility.count(sname) != 0) g_visibility_used = true;
+        if (rebinding.count(sname) != 0) return;
       }
       if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
@@ -5060,6 +5068,51 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   for (const auto &a : sh.aliases) {
     if (a.first == "new") g_new_safe = false;
   }
+}
+
+// The method an explicit receiver's send binds to with no lookup (recv_direct_prepare): the one program method of the name,
+// defined in the class (scope, as the facts name it) the receiver is proved an instance of. The name must be the table's alone
+// (no alias, dynamic definition, native or accessor of it), not one Ruby calls implicitly private, and the program must name no
+// visibility keyword (g_visibility_used), so every def is public and the explicit call finds it as the lookup would.
+int recv_direct_target(const Shared &sh, const std::string &scope, const std::string &name) {
+  if (g_visibility_used || sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
+  if (sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
+  if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return -1;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return -1;
+  }
+  std::set<int> ids;
+  const auto named = sh.methods_named.find(name);
+  if (named != sh.methods_named.end()) ids.insert(named->second.begin(), named->second.end());
+  if (ids.size() != 1) return -1;
+  const int m = *ids.begin();
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return -1;
+  const mrb::Irep *body = sh.methods[m];
+  if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
+  const auto home = sh.lexical.find(body);
+  if (home == sh.lexical.end()) return -1;
+  std::string where = home->second;
+  for (char &ch : where) {
+    if (ch == '|') ch = ':';
+  }
+  return where == scope ? m : -1;
+}
+
+// recv_direct_prepare (--direct-static-sends): a SEND whose explicit receiver the type facts prove an instance of a class binds
+// to that class's one method of the name (recv_direct_target), with no block and no keyword arguments.
+void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+  c.recv_pc = SIZE_MAX;
+  c.recv_m = -1;
+  if (!g_direct_static_sends || in.op != mrb::OP_SEND || g_module_mode) return;
+  const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+  if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
+  const auto rf = facts.find(in.args.at(0));
+  if (rf == facts.end() || !ty_is_inst(rf->second)) return;
+  const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
+  const int m = recv_direct_target(sh, scope, sym_at(c.irep, in.args.at(1), in.pc));
+  if (m < 0) return;
+  c.recv_pc = in.pc;
+  c.recv_m = m;
 }
 
 // The typed native a send calls directly (--typed-direct-natives; emit_typed_direct): a SEND of a name the table gives an
@@ -5770,7 +5823,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
   const unsigned blk_reg = block_reg(a, n, k);
-  const int direct_m = dispatch && mode == SendMode::kSelf ? direct_static_target(sh, c, name) : -1;
+  // a self call binds by its caller's class (direct_static_target); an explicit receiver's by the class its facts prove
+  // (recv_direct_prepare), with no block
+  const int direct_m = !dispatch ? -1 : mode == SendMode::kSelf ? direct_static_target(sh, c, name)
+                       : (mode == SendMode::kDirect && !has_blk && c.recv_pc == in.pc) ? c.recv_m : -1;
   const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic && direct_m < 0;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
@@ -14983,6 +15039,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.fret_acc = (fret_kind & kFretAcc) != 0;
     spec_site(c, in, tyf[idx]);  // (methods specialized by argument types)
     typed_direct_prepare(c, sh, in, tyf[idx]);
+    recv_direct_prepare(c, sh, in, tyf[idx]);
     std::string fnew_done;
     if (fnew_site(idx)) {
       std::vector<std::pair<unsigned, Unboxed>> fargs;
