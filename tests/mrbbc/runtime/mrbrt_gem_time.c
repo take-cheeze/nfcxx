@@ -1219,7 +1219,7 @@ RT_SHARED int time_send0(MV *dst, const MV *recv, int m) {
       { MV x = int_value(f.wday); mrbbc_ary_push(&r[0], &x); }
       { MV x = int_value(f.yday); mrbbc_ary_push(&r[0], &x); }
       { MV x = bool_value(f.isdst); mrbbc_ary_push(&r[0], &x); }
-      rc_push_item(&r[1], f.zone_kind == 0 ? nil_value() : new_str_value(f.zone, (long)strlen(f.zone)));
+      mv_store_counted(&r[1], f.zone_kind == 0 ? nil_value() : new_str_value(f.zone, (long)strlen(f.zone)));
       mrbbc_ary_push(&r[0], &r[1]);
       mv_store_counted(dst, r[0]);
       mrbbc_gc_leave(&frame);
