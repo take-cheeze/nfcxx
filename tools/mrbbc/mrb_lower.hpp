@@ -29,6 +29,10 @@ struct LowerOptions {
   int value_bytes = 8;
   // --typed-natives=FILE: the table of typed natives. Read and checked; the lowering does not use it yet.
   std::vector<TypedNative> typed_natives;
+  // --world-methods=FILE: the method table of the world the boot recorded (tools/world/world_methods.rb writes it from a
+  // manifest). Read only to annotate the census: a "not defined by the program" refusal says whether the world defines its
+  // name along its owner's chain. Nothing is lowered differently.
+  std::string world_methods;
   // Count the heap values a register copy stores (the runtime built with MRBBC_RC_VERIFY, the walking pool, value size 8):
   // each copy calls mrbbc_rc_inc_word on the word it stores, so the reference counts of the frame's values are kept.
   bool rc_counts = false;

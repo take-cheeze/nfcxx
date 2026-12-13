@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -18365,6 +18366,56 @@ std::vector<std::string> unused_gems(const mrb::Module &module, const LowerOptio
   return out;
 }
 
+// --world-methods=FILE (tools/world/world_methods.rb writes it): "M owner singleton name" (a method the world defines),
+// "A owner ancestor" (the instance ancestors of a class, the class itself first) and "S owner ancestor" (its singleton ancestors).
+// A "not defined by the program" refusal gets a note: the world defines its name along the chain of its body's owner, by the
+// measurement's rule. A method or block self-calls through its owner's instance chain; a class body runs with self = its class,
+// so its chain is the singleton chain (class methods, and the instance methods of the modules it extends).
+void annotate_world_refusals(const std::string &path, const std::vector<std::string> &owner_rows, std::vector<std::string> &out) {
+  std::ifstream in(path);
+  if (!in) throw std::runtime_error("cannot read --world-methods file: " + path);
+  std::set<std::string> defined;  // owner, singleton flag, name: tab separated
+  std::map<std::string, std::vector<std::string>> instance_chain, singleton_chain;
+  for (std::string line; std::getline(in, line);) {
+    std::vector<std::string> f;
+    std::istringstream row(line);
+    for (std::string field; std::getline(row, field, '\t');) f.push_back(field);
+    if (f.size() == 4 && f[0] == "M") defined.insert(f[1] + "\t" + f[2] + "\t" + f[3]);
+    else if (f.size() == 3 && f[0] == "A") instance_chain[f[1]].push_back(f[2]);
+    else if (f.size() == 3 && f[0] == "S") singleton_chain[f[1]].push_back(f[2]);
+  }
+  // the owner of each body id ("mrb_m12", "mrb_k3", "mrb_b7") from the owner report, with the census's "|" written as "::"
+  std::map<std::string, std::string> owner_of;
+  for (const std::string &row : owner_rows) {
+    const std::size_t space = row.find(' '), at = row.find(" owner="), end = row.find(" super=");
+    if (space == std::string::npos || at == std::string::npos || end == std::string::npos) continue;
+    std::string owner = row.substr(at + 7, end - at - 7);
+    for (std::size_t p = owner.find('|'); p != std::string::npos; p = owner.find('|', p + 2)) owner.replace(p, 1, "::");
+    owner_of[row.substr(0, space)] = owner;
+  }
+  for (std::string &text : out) {
+    if (text.find("is not defined by the program") == std::string::npos) continue;
+    const std::string id = text.substr(0, text.find_first_of(": "));
+    const std::size_t q1 = text.find("method '");
+    const std::size_t q2 = q1 == std::string::npos ? std::string::npos : text.find('\'', q1 + 8);
+    const auto owner = owner_of.find(id);
+    if (q2 == std::string::npos || owner == owner_of.end()) continue;
+    const std::string name = text.substr(q1 + 8, q2 - q1 - 8);
+    const bool class_body = id.compare(0, 5, "mrb_k") == 0;
+    std::vector<std::string> chain = class_body ? singleton_chain[owner->second] : instance_chain[owner->second];
+    if (chain.empty()) chain.push_back(owner->second);
+    std::string where;
+    for (const std::string &c : chain) {
+      if (class_body ? (defined.count(c + "\t1\t" + name) != 0 || defined.count(c + "\t0\t" + name) != 0)
+                     : defined.count(c + "\t0\t" + name) != 0) {
+        where = c;
+        break;
+      }
+    }
+    text += where.empty() ? " [world: not defined along the owner's chain]" : " [world: defined by " + where + "]";
+  }
+}
+
 std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options, std::size_t *functions,
                                          std::vector<std::string> *owners) {
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
@@ -18403,7 +18454,9 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   type_class_prepare(sh, module.root);
-  if (owners != nullptr) {
+  std::vector<std::string> owner_rows;
+  std::vector<std::string> *owner_out = owners != nullptr ? owners : (options.world_methods.empty() ? nullptr : &owner_rows);
+  if (owner_out != nullptr) {
     // one line per method body: "mrb_m<id> method <name> owner=<cref or main> super=<superclass or - or ?>"; sorted, as the
     // bodies are keyed by address. The id is the function name of the body's refusals (mrb_m<id>).
     for (const auto &[body, name] : sh.method_names) {
@@ -18416,7 +18469,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
         const auto sup = sh.class_super.find(cls->second);
         if (sup != sh.class_super.end()) super = sup->second.empty() ? "(none)" : sup->second;
       }
-      owners->push_back(id + " method " + name + " owner=" + owner + " super=" + super);
+      owner_out->push_back(id + " method " + name + " owner=" + owner + " super=" + super);
     }
     // a class body (mrb_k<number>) is run with self = its class, so its owner is its own cref; a block (mrb_b<number>) runs with
     // self of the method it is made in (its owner), or main when it is made at the top level
@@ -18429,7 +18482,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
     for (const auto &[body, number] : sh.class_ids) {
       std::string super;
       const std::string owner = owner_of_class(body, super);
-      owners->push_back("mrb_k" + std::to_string(number) + " class owner=" + owner + " super=" + super);
+      owner_out->push_back("mrb_k" + std::to_string(number) + " class owner=" + owner + " super=" + super);
     }
     for (const auto &[body, number] : sh.block_ids) {
       std::string owner = "main", super = "-";
@@ -18438,9 +18491,9 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
         const auto cls = sh.method_class.find(made_in->second);
         if (cls != sh.method_class.end()) owner = owner_of_class(cls->second, super);
       }
-      owners->push_back("mrb_b" + std::to_string(number) + " block owner=" + owner + " super=" + super);
+      owner_out->push_back("mrb_b" + std::to_string(number) + " block owner=" + owner + " super=" + super);
     }
-    std::sort(owners->begin(), owners->end());
+    std::sort(owner_out->begin(), owner_out->end());
   }
   // a body whose scan stops (a malformed operand past a refused instruction) is reported and the next body goes on
   auto scan = [&](const mrb::Irep &irep, const std::string &fname, Kind kind) {
@@ -18457,6 +18510,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   }
   for (std::size_t k = 0; k < sh.classes.size(); ++k) scan(*sh.classes[k], "mrb_k" + std::to_string(k), Kind::Class);
   for (std::size_t b = 0; b < sh.blocks.size(); ++b) scan(*sh.blocks[b], "mrb_b" + std::to_string(g_block_base + static_cast<int>(b)), Kind::Block);
+  if (!options.world_methods.empty()) annotate_world_refusals(options.world_methods, owners != nullptr ? *owners : owner_rows, out);
   if (functions != nullptr) *functions = 1 + sh.methods.size() + sh.classes.size() + sh.blocks.size();
   return out;
 }
