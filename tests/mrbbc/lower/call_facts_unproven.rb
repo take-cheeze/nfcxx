@@ -1,4 +1,4 @@
-# --call-facts: x is an argument that no m1 call proved, so the m2 send dispatches over both classes
+# Call facts: x is an argument that no m1 call proved, so the m2 send dispatches over both classes
 class K
   def m1
     1

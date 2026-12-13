@@ -1,1 +1,1 @@
-- mrbbc: `--call-facts` narrows a send on a receiver that an earlier `x.m1` proved an instance of m1's one class (off by default).
+- mrbbc lowering: a send on a receiver that an earlier `x.m1` proved an instance of m1's one class keeps only the arms of that class's chain. On by default for the closed world; there is no flag.

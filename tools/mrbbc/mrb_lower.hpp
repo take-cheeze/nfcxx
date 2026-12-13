@@ -72,9 +72,9 @@ struct LowerOptions {
   // --direct-static-sends: a self call of a name the program defines once in its class binds to that method with no lookup
   // (direct_static_target's proof in mrb_lower.cpp). Off by default; the count of such sends goes to stderr.
   bool direct_static_sends = false;
-  // --call-facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
-  // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). Off by default.
-  bool call_facts = false;
+  // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
+  // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On for the closed world; no flag.
+  bool call_facts = true;
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
   // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
   bool flat_dispatch = false;

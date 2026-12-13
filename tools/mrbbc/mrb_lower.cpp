@@ -612,7 +612,7 @@ struct Ctx {
   std::size_t typed_pc = SIZE_MAX;
   std::string typed_sym;
   std::vector<std::string> typed_params;
-  // --call-facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
+  // Call facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
   const mrb::Insn *cf_insn = nullptr;
   std::set<int> cf_keep;
   // its arguments held unboxed (spec_farg_*), whether emit_method_branches took them and its argument vector; and in an entry
@@ -786,7 +786,7 @@ bool ty_is_cls(int k) { return k >= kTyObj && (k - kTyObj) % 2 == 1; }
 std::map<const mrb::Irep *, int> g_self_fact;
 std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
 bool g_new_safe = false;  // Class#new of a class object gives an instance of it (type_class_prepare)
-// --call-facts (call_facts_prepare; bc2cpp's CALL_FACTS, codegen_call_facts.rb): after `x.m1` returns normally, the receiver
+// Call facts (call_facts_prepare; bc2cpp's CALL_FACTS, codegen_call_facts.rb): after `x.m1` returns normally, the receiver
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
 // arms of the classes on that class's chain (call_facts_send_prepare).
 bool g_call_facts = false;
@@ -4201,7 +4201,7 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   const PblkSite *pb = pblk_take(c, name);  // a literal block whose closure is a record (pblk_sites)
   if (pb != nullptr) pblk_prelude(c, *pb, id, ids, !(g_shared_dispatch && ids.size() > 1));
   if (pb == nullptr && va == nullptr) spec_farg_prelude(c, name, id, argv, ids);  // (Float arguments passed unboxed)
-  // --call-facts: the arms of methods off the receiver's class chain are never taken (call_facts_send_prepare)
+  // Call facts: the arms of methods off the receiver's class chain are never taken (call_facts_send_prepare)
   if (only != nullptr) ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int m) { return only->count(m) == 0; }), ids.end());
   if (ids.empty()) return false;
   std::sort(ids.begin(), ids.end());
@@ -6733,7 +6733,7 @@ bool may_inherit(const Shared &sh, const std::string &start, const std::string &
   }
 }
 
-// --call-facts (CALL_FACTS: bc2cpp's codegen_call_facts.rb, which proves the same and gives the same soundness conditions).
+// Call facts (CALL_FACTS: bc2cpp's codegen_call_facts.rb, which proves the same and gives the same soundness conditions).
 // A name m1 the program defines once, in an instance method of a class K that no class subclasses (direct_static_prepare's
 // direct_no_subclass), and that no runtime class answers otherwise (mruby_builtin_name, natives, aliases, accessors, a
 // top-level def), is answered only by K's instances: a receiver whose m1 returned normally is one (g_cf_answer). The rule
@@ -6799,7 +6799,7 @@ void call_facts_prepare(const Shared &sh, const mrb::Irep &root) {
   }
 }
 
-// The receiver-class narrowing of a send (--call-facts): a receiver the facts prove an instance of K (g_cf_chain) of a
+// The receiver-class narrowing of a send (call facts): a receiver the facts prove an instance of K (g_cf_chain) of a
 // name, whose method bodies in a program class off K's chain are never the method the lookup finds (K has no subclass),
 // keeps only the arms of the bodies on the chain (emit_method_branches' `only`). A module, a top-level def and an owner
 // it cannot name keep their arm.

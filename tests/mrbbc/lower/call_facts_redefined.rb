@@ -1,4 +1,4 @@
-# --call-facts: m1 is defined in two classes, so no receiver is proved a K; both sends still dispatch
+# Call facts: m1 is defined in two classes, so no receiver is proved a K; both sends still dispatch
 class K
   def m1
     1

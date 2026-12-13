@@ -1,4 +1,4 @@
-# --call-facts: x.m1 returned, so x is a K; the m2 send keeps K's arm only (J's m2 is off K's chain)
+# Call facts: x.m1 returned, so x is a K; the m2 send keeps K's arm only (J's m2 is off K's chain)
 class K
   def m1
     1

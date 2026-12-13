@@ -37,6 +37,7 @@
 // program would lower.
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <set>
@@ -189,6 +190,12 @@ bool read_typed_natives(const std::string &file, std::vector<mrbbc::TypedNative>
 
 int main(int argc, char **argv) {
   mrbbc::LowerOptions options;
+  // MRBBC_LOWER_TEST_OFF=call_facts (a comma list): the test runner turns a rule off for a negative case (facts/run.sh). Not an
+  // option: no user build sets it.
+  if (const char *off = std::getenv("MRBBC_LOWER_TEST_OFF")) {
+    const std::string names = off;
+    if (names.find("call_facts") != std::string::npos) options.call_facts = false;
+  }
   const char *path = nullptr;
   bool usage = false, report = false, owners_only = false, report_facts = false, list_gems = false, unused_gems = false, without_unused = false;
   std::string dump_layer;
@@ -216,8 +223,6 @@ int main(int argc, char **argv) {
       options.flat_dispatch = true;
     } else if (arg == "--direct-static-sends") {
       options.direct_static_sends = true;
-    } else if (arg == "--call-facts") {
-      options.call_facts = true;
     } else if (arg == "--typed-direct-natives") {
       options.typed_direct_natives = true;
     } else if (arg == "--world-enter") {
