@@ -968,7 +968,10 @@ function `(weak)`.
 
 `scripts/pathb-borrowck-tally.rb` lowers a corpus (by default the C++ programs under `tests/`) and counts the
 verdicts and first refusal messages in four modes: plain, with `--infer-loan-ends --infer-summaries`, with the
-runtime and libc effects files too, and with `--emitted-only` on top. On 139 lowered programs, before and
+runtime and libc effects files too, and with `--emitted-only` on top.
+Verdicts listed in `scripts/pathb-borrowck-tally.known` (a file and its exact first diagnostic) are reported as
+known rather than as errors. The two entries are `tests/cases/qbe_uninit_*.cpp`, which copy an indeterminate
+one-char struct by value: the checker's `uninitialized` is correct, and those programs stay as QBE regressions. On 139 lowered programs, before and
 after accepting external projections and external call arguments (and adding `--emitted-only`):
 
 | mode | accepted | errors | refused |

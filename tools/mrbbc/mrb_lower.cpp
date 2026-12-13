@@ -442,6 +442,10 @@ struct Shared {
   int dm_id = -1;
   std::set<const mrb::Irep *> dm_bodies;
   std::map<std::pair<const mrb::Irep *, std::size_t>, const mrb::Irep *> dm_sites;
+  // a define_method site (class body, pc) whose body is a method of its own: a static def row, not mrbbc_define_method (see
+  // static_dm_body); the body is the method (method_ids) and its name is method_names
+  std::map<std::pair<const mrb::Irep *, std::size_t>, const mrb::Irep *> static_dm;
+  std::set<std::pair<const mrb::Irep *, std::size_t>> static_dm_blocks;  // the BLOCK (pc) of each static site: no closure is made
   std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, std::string>> dm_candidates;
   std::vector<std::pair<std::string, std::string>> dm_name_candidates;  // (the method's name, define_method or the singleton one)
   bool dm_dynamic = false;
@@ -603,6 +607,11 @@ struct Ctx {
   // Methods specialized by argument types (spec_site): the name of the call being lowered and its arguments' facts
   std::string spec_name;
   std::vector<int> spec_tys;
+  // A typed native's send (typed_direct_prepare): the instruction it is at (SIZE_MAX: none), the symbol of its entry point and
+  // the parameter types
+  std::size_t typed_pc = SIZE_MAX;
+  std::string typed_sym;
+  std::vector<std::string> typed_params;
   // its arguments held unboxed (spec_farg_*), whether emit_method_branches took them and its argument vector; and in an entry
   // that takes Float parameters unboxed, what its leave hands back to the caller (spec_farg_take)
   std::vector<SpecFarg> spec_fargs;
@@ -674,6 +683,8 @@ bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = false;  // --direct-static-sends (direct_static_target)
+bool g_typed_direct = false;  // --typed-direct-natives (typed_direct_prepare)
+const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
 bool g_no_flt_inline = false;
@@ -3456,6 +3467,77 @@ void fitem_map_scan(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::In
   }
 }
 
+// The static define_method (Shared::static_dm). A `define_method(name) { ... }` in a class body, with a literal name and block,
+// is a method of its own when it runs once with the class body and its body is closed: it reads and writes no local of an
+// enclosing scope, yields to no block, makes no super call and no non-local return, and calls none of the names that see the
+// method's own block or frame. Its def row is then static data (mrbbc_def_table), as a def's is, with no block and no proc
+// made at run time. Returns the body and sets name, or nullptr for a site that stays dynamic.
+// The body's own code and its blocks (depth 0 and deeper): an upvar reaches past the body when its level is past the depth.
+bool dm_body_closed(const mrb::Irep &body, unsigned depth) {
+  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+    switch (in.op) {
+      case mrb::OP_GETUPVAR: case mrb::OP_SETUPVAR:
+        if (in.args.at(2) > depth) return false;
+        break;
+      case mrb::OP_RETURN_BLK:  // the body's own return leaves the method; in a block of it, a return leaves the method too: refused
+        if (depth != 0) return false;
+        break;
+      case mrb::OP_BLKPUSH: case mrb::OP_SUPER: case mrb::OP_ARGARY: case mrb::OP_BREAK:
+      case mrb::OP_DEF: case mrb::OP_TDEF: case mrb::OP_SDEF: case mrb::OP_CLASS: case mrb::OP_MODULE: case mrb::OP_SCLASS:
+      case mrb::OP_EXEC:
+        return false;
+      case mrb::OP_RETURN:
+        // the body's value (kind 0) and a return from the body (kind 2, a return in its own block) leave the method; a break does not
+        if (in.args.size() > 1 && in.args[1] != 0 && (in.args[1] != 2 || depth != 0)) return false;
+        break;
+      case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB:
+      case mrb::OP_SEND0: case mrb::OP_SSEND0: {
+        const std::string &call = sym_at(body, in.args[1], in.pc);
+        if (call == "block_given?" || call == "binding" || call == "__method__" || call == "local_variables" ||
+            call == "define_method" || call == "define_singleton_method" || call == "yield")
+          return false;
+        break;
+      }
+      default: break;
+    }
+  }
+  for (const mrb::Irep &r : body.reps)
+    if (!dm_body_closed(r, depth + 1)) return false;
+  return true;
+}
+
+// The site runs once with its class body: no jump skips over it or returns to before it, and no exception handler covers it.
+bool dm_site_once(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t pc) {
+  for (const mrb::Catch &h : irep.catches)
+    if (h.begin <= pc && pc < h.end) return false;
+  for (const mrb::Insn &j : insns) {
+    if (j.op != mrb::OP_JMP && j.op != mrb::OP_JMPUW && j.op != mrb::OP_JMPIF && j.op != mrb::OP_JMPNOT && j.op != mrb::OP_JMPNIL)
+      continue;
+    const std::uint32_t off = (j.op == mrb::OP_JMP || j.op == mrb::OP_JMPUW) ? j.args.at(0) : j.args.at(1);
+    const std::size_t t = jump_target(j, s16(off));
+    if (j.pc < pc && pc < t) return false;  // a jump forward over the site
+    if (t <= pc && pc < j.pc) return false;  // a jump back over it (a loop)
+  }
+  return true;
+}
+
+const mrb::Irep *static_dm_body(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i,
+                                std::string &name) {
+  const mrb::Insn &in = insns[i];
+  if (in.op != mrb::OP_SSENDB || in.args[2] != 1 || sh.sclass_bodies.count(&irep) != 0) return nullptr;  // self, one argument
+  if (sym_at(irep, in.args[1], in.pc) != "define_method") return nullptr;
+  const std::size_t p = before(insns, i);
+  if (p == insns.size() || insns[p].op != mrb::OP_BLOCK || insns[p].args[0] != block_reg(in.args[0], 1, 0)) return nullptr;
+  if (!literal_name(irep, insns, i, in.args[0] + 1, name) || !plain_symbol(name)) return nullptr;
+  const mrb::Irep &body = child_at(irep, insns[p].args[1], insns[p].pc);
+  Params bp;
+  if (!body_params(body, bp) || !block_param_unread(body, bp, true)) return nullptr;
+  if (!dm_site_once(irep, insns, in.pc) || !dm_body_closed(body, 0)) return nullptr;
+  if (!def_row_fits({name, 0, bp.req + bp.post, bp.rest != 0 ? -1L : bp.len(), static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)}))
+    return nullptr;
+  return &body;
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
@@ -3716,7 +3798,21 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         ++first;
         --nargs;
       }
-      if ((call == "define_method" || call == "define_singleton_method") && dk == 0 && dn != 15 && nargs >= 1) {
+      std::string sname;
+      const mrb::Irep *sbody = kind == Kind::Class && call == "define_method" ? static_dm_body(sh, irep, insns, i, sname) : nullptr;
+      if (sbody != nullptr) {
+        // a static define_method: the body is a method of the class body (as a def's), defined at the site (lower_define_method)
+        const std::size_t bi = insns[before(insns, i)].args[1];
+        child_kind[bi] = std::make_pair(Kind::Method, false);
+        sh.method_ids[sbody] = next_method_id(sh);
+        sh.methods.push_back(sbody);
+        sh.method_names[sbody] = sname;
+        sh.defined.insert(sname);
+        sh.instance_defs.insert(sbody);
+        sh.in_class.insert(sname);
+        sh.static_dm[{&irep, in.pc}] = sbody;
+        sh.static_dm_blocks.insert({&irep, insns[before(insns, i)].pc});
+      } else if ((call == "define_method" || call == "define_singleton_method") && dk == 0 && dn != 15 && nargs >= 1) {
         if (sh.dm_id < 0) {
           sh.dm_id = next_method_id(sh);
           sh.methods.push_back(nullptr);
@@ -4745,6 +4841,20 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " + std::to_string(in.pc) +
                   ")");
   };
+  const auto stat = sh.static_dm.find({&c.irep, in.pc});
+  if (stat != sh.static_dm.end()) {
+    // a static define_method (static_dm_body): its def row in the class body's table, as a def's (how 0), and its name
+    // as the call's value
+    const mrb::Irep &body = *stat->second;
+    Params bp;
+    body_params(body, bp);
+    const std::string mname = sh.method_names.at(&body);
+    const std::vector<DefRow> rows{{mname, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
+                                    bp.rest != 0 ? -1L : bp.len(), static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)}};
+    c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int 0)))");
+    c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(a) + " " + sym_arg(sh, mname) + "))");
+    return;
+  }
   if (sh.dm_id < 0) throw std::runtime_error("malformed: define_method without its body (pc " + std::to_string(in.pc) + ")");
   const unsigned body = has_blk ? block_reg(a, n, 0) : a + 2;
   long min = -1, max = -1;
@@ -4946,6 +5056,47 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   }
 }
 
+// The typed native a send calls directly (--typed-direct-natives; emit_typed_direct): a SEND of a name the table gives an
+// owner's method, to a receiver the facts prove an instance of that owner, with one argument per parameter, each proved the
+// parameter's type (int64_t: a small Integer, double: a Float, bool: true or false). The name must be the table's alone: no
+// def, alias, native, define_method or run-time accessor of it anywhere in the program (the rules of direct_static_target).
+// Anything else keeps dispatch, so a wrong type raises from the boxed wrapper as the send does.
+void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+  c.typed_pc = SIZE_MAX;
+  if (!g_typed_direct || g_typed_natives == nullptr || in.op != mrb::OP_SEND) return;
+  const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+  if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
+  const auto rf = facts.find(in.args.at(0));
+  if (rf == facts.end() || !ty_is_inst(rf->second)) return;
+  const std::string owner = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
+  const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
+  const TypedNative *row = nullptr;
+  for (const TypedNative &t : *g_typed_natives) {
+    if (t.owner == owner && t.method == name) row = &t;
+  }
+  if (row == nullptr || row->params.size() != n) return;
+  if (sh.defined.count(name) != 0 || sh.methods_named.count(name) != 0 ||
+      sh.direct_no_bind.count(name) != 0 || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.direct_disabled)
+    return;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return;
+  }
+  for (const auto &acc : sh.accessors) {
+    if (acc.second.first == name) return;
+  }
+  std::vector<std::string> params;
+  for (unsigned i = 1; i <= n; ++i) {
+    const std::string &t = row->params[i - 1];
+    const int want = t == "int64_t" ? kTySmall : t == "double" ? kTyFlt : t == "bool" ? kTyBool : kTyNone;
+    const auto f = facts.find(in.args.at(0) + i);
+    if (want == kTyNone || f == facts.end() || f->second != want) return;
+    params.push_back(t);
+  }
+  c.typed_pc = in.pc;
+  c.typed_sym = row->symbol;
+  c.typed_params = params;
+}
+
 // The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
 int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
   if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
@@ -4973,12 +5124,49 @@ int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name
   return m;
 }
 
+// The typed native's direct call (typed_direct_prepare): nfcx_shim_<symbol>(ret, self, args...) with each argument unboxed by
+// its proof (a small Integer's word, a Float's double, a bool's word), the result written to R[a] and the unwind check a
+// dispatched send takes. Receiver and arguments are the registers of the send (R[a] and R[a+1..]).
+void emit_typed_direct(Ctx &c, const mrb::Insn &in, unsigned a) {
+  (void)in;
+  std::string call = "(eval (call void &\"nfcx_shim_" + c.typed_sym + "\" " + c.reg(a) + " " + c.reg(a);
+  for (std::size_t i = 0; i < c.typed_params.size(); ++i) {
+    const std::string addr = c.reg(a + 1 + static_cast<unsigned>(i));
+    const std::string &t = c.typed_params[i];
+    std::string v = c.fresh();
+    if (t == "double") {
+      v = flt_load(c, addr);
+    } else if (t == "bool") {
+      // true is the word 20 (word_of_tag), the tag byte in the 16-byte layout
+      if (word_layout()) {
+        const std::string w = load_word(c, addr);
+        c.line("(let " + v + " bool (eq " + wty() + " " + w + " " + wconst(word_of_tag(kTagTrue)) + "))");
+      } else {
+        v = tag_is(c, load_tag(c, addr), kTagTrue);
+      }
+    } else if (g_value_bytes == 8) {
+      // the small Integer's word, shifted down (the tag bit is its low bit)
+      const std::string w = load_word(c, addr);
+      c.line("(let " + v + " " + wty() + " (cshr " + wty() + " " + w + " " + wconst(1) + "))");
+    } else {
+      c.line("(let " + v + " long_long (call long_long &\"mrbbc_int_require\" " + addr + "))");
+    }
+    call += " " + v;
+  }
+  c.line(call + "))");
+  emit_unwind_check(c);
+}
+
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   auto refuse = [&](const std::string &why) {
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
   };
+  if (c.typed_pc == in.pc && mode == SendMode::kDirect && !has_blk) {
+    emit_typed_direct(c, in, a);
+    return;
+  }
   // a send's dispatch also reaches the program's top-level methods (kSend, kPublic): they are the program's defs too
   bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
@@ -14720,6 +14908,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.fret_meth = (fret_kind & kFretMeth) != 0;
     c.fret_acc = (fret_kind & kFretAcc) != 0;
     spec_site(c, in, tyf[idx]);  // (methods specialized by argument types)
+    typed_direct_prepare(c, sh, in, tyf[idx]);
     std::string fnew_done;
     if (fnew_site(idx)) {
       std::vector<std::pair<unsigned, Unboxed>> fargs;
@@ -15461,6 +15650,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       case mrb::OP_LAMBDA:
       case mrb::OP_BLOCK: {
         if (iter_blocks.count(in.pc) != 0) break;  // made by its iter_inline site (emit_iter_closure)
+        if (sh.static_dm_blocks.count({&irep, in.pc}) != 0) break;  // the body of a static define_method: a def, no closure
         if (in.op == mrb::OP_BLOCK && pblk_block(c, in.pc, x[0])) break;  // a record of this frame (pblk_sites)
         // R[a] = a lambda or a block made from child b: the closure is a slot of this frame (mrbbc_block fills it: the block's number,
         // a copy of R(0), and the frame), and the value is its address with the BLK tag
@@ -18431,6 +18621,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
+  g_typed_direct = options.typed_direct_natives;
+  g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -18447,6 +18639,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
@@ -18525,6 +18718,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_direct_static_sends = options.direct_static_sends;
+  g_typed_direct = options.typed_direct_natives;
+  g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_sym_ids = options.sym_ids;
@@ -18532,6 +18727,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
@@ -18722,6 +18918,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
+  g_typed_direct = options.typed_direct_natives;
+  g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -18734,6 +18932,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);

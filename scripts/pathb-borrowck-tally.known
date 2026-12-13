@@ -1,0 +1,9 @@
+# Known verdicts for scripts/pathb-borrowck-tally.rb: a checker error that is not counted as an error.
+# Each line is FILE, a tab, and the exact first diagnostic (the message after the exit status). A row counts as
+# known only when both match, so a new error in the same file is still an error.
+# The two programs copy a never-initialized one-char struct by value. The copy reads an indeterminate value, which
+# C++ does not allow (undefined behaviour, erroneous behaviour in C++26). The checker's "uninitialized" is right,
+# and the by-value rule is pinned by tests/pathb-borrow/calls/byval_uninit.ir. The programs stay as QBE regressions
+# for the never-stored slot.
+tests/cases/qbe_uninit_load.cpp	main: uninitialized: tmp
+tests/cases/qbe_uninit_struct_arg.cpp	main: uninitialized: tmp

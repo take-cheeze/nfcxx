@@ -926,7 +926,7 @@ jobs:
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
     # the value-8 leg runs every lowering pass and the nfcast-rb suite (with its multi-module checks): about 30 minutes
-    timeout-minutes: ${{ matrix.arm && 45 || 40 }}
+    timeout-minutes: ${{ matrix.arm && 60 || 40 }}
     env:
       RUBY_YJIT_ENABLE: "1"
     strategy:
@@ -982,7 +982,26 @@ jobs:
             run: |
               tests/mrbbc/runtime/fiber_arm.sh
               MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
+          # Each Cortex-M4 fixture compiles its own trimmed runtime. Split the error cases across runners.
+          - name: "Cortex-M4 (qemu) value cases"
+            arm: true
+            run: |
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*)' \
+                bundle exec bash -O extglob tests/mrbbc/lower/run.sh
+          - name: "Cortex-M4 (qemu) runtime errors a-f"
+            arm: true
+            run: |
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[a-f]*' \
+                bundle exec bash -O extglob tests/mrbbc/lower/run.sh
+          - name: "Cortex-M4 (qemu) runtime errors g-r"
+            arm: true
+            run: |
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[g-r]*' \
+                bundle exec bash -O extglob tests/mrbbc/lower/run.sh
+          - name: "Cortex-M4 (qemu) runtime errors remaining"
+            arm: true
+            run: |
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[!a-r]*' \
                 bundle exec bash -O extglob tests/mrbbc/lower/run.sh
     name: mrbbc ${{ matrix.name }}
     steps:

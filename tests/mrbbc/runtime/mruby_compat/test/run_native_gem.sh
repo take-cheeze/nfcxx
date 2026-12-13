@@ -36,3 +36,21 @@ grep -q "native gem milestone OK" "$work/out.txt"
 "$work/typed_native_test" > "$work/typed.txt"
 cat "$work/typed.txt"
 grep -q "typed native milestone OK" "$work/typed.txt"
+# typed natives' C shims (gen_typed_natives.rb --shims): the table of the test's own bodies, the shims generated from it, and
+# a C caller that reaches each body through its prototype (the lowered code's call)
+typed=$here/typed_shims
+ruby "$rt/mruby_compat/gen_typed_natives.rb" "$work/shims.tsv" "$typed"
+mkdir -p "$work/shims"
+ruby "$rt/mruby_compat/gen_typed_natives.rb" --shims "$work/shims" "$work/shims.tsv"
+# (the header's static helpers that a unit leaves unused are not warnings here)
+shim_flags="-Wno-unused-variable -Wno-unused-function"
+"$cxx" -std=c++17 -Wall -Wextra -Wno-unused-parameter $shim_flags -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 \
+  -I"$rt/mruby_compat" -I"$work/presym" -I"$onig_inc" -c "$typed/bodies.cpp" -o "$work/shim_bodies.o"
+"$cxx" -std=c++17 -Wall -Wextra -Wno-unused-parameter $shim_flags -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 \
+  -I"$rt/mruby_compat" -I"$work/presym" -I"$onig_inc" -I"$work/shims" -c "$work/shims/nfcx_typed_shims.cpp" -o "$work/shim_glue.o"
+"$cc" -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 -I"$rt" -I"$work/shims" \
+  -c "$typed/typed_shim_c_test.c" -o "$work/typed_shim_c_test.o"
+"$cxx" -o "$work/typed_shim_test" "$work/typed_shim_c_test.o" "$work/shim_bodies.o" "$work/shim_glue.o" "$work/mrbrt.o" "$onig_lib" -lm
+"$work/typed_shim_test" > "$work/shim.txt"
+cat "$work/shim.txt"
+grep -q "typed shim milestone OK" "$work/shim.txt"
