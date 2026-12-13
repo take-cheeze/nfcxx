@@ -266,20 +266,20 @@ typedef struct MDef {
   int id;
   long min;  /* the required and post parameters: the fewest arguments */
   long max;  /* the most arguments: the required, optional and post parameters, or -1 with a rest parameter */
-  int kd;    /* the method has keyword parameters (its keyword hash is not a positional argument) */
   int visibility; /* 0 public, 1 private, 2 protected */
-  int fast;  /* only required parameters (vm.c's ENTER fast path): an empty `**h` splat is a positional argument */
+  uint8_t kd;    /* the method has keyword parameters (its keyword hash is not a positional argument) */
+  uint8_t fast;  /* only required parameters (vm.c's ENTER fast path): an empty `**h` splat is a positional argument */
+  uint8_t has_proc;
+  uint8_t dm_kind;
   struct MClass *alias_owner; /* ALIAS lookup starts super at the class installing this entry */
   const char *ivar; /* an accessor attr_* defined with a name known at run time (mrbbc_attr_dyn): its "@name", else NULL */
   /* a method define_method or define_singleton_method made (mrbbc_define_method): has_proc is set and proc is its block,
    * which the lowering's define_method body (mrbbc_dm_call) runs with the receiver as self */
-  int has_proc;
   MV proc;
   /* the class define_method defined it on, the name it defined and the owner's kind (OWNER_*: dm_owner is NULL for an object's
    * singleton method): the super of the body (mrbbc_dm_super) starts there, whatever name an alias calls it by */
   struct MClass *dm_owner;
   long dm_sym;
-  int dm_kind;
 } MDef;
 
 /* A run of a def table (mrbbc_def_table) on a method list, in place of an MDef per row: the rows stay in the program's
@@ -326,12 +326,16 @@ typedef struct MClass {
   MIvar *ivars;
   struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
   struct MClass *next;
-  int is_module;        /* a module (MODULE) rather than a class: it has no superclass */
-  int is_native;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
+  uint8_t is_module;        /* a module (MODULE) rather than a class: it has no superclass */
+  uint8_t is_native;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
+  uint8_t is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
+  uint8_t anon;             /* a Struct class not yet named by a constant */
+  uint8_t is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
+  uint8_t ivar_slots;       /* the inline ivar slots a new instance gets (obj_new): the most ivars an instance has had, up to
+                             * OBJ_SLOTS_MAX */
+  uint8_t esc_n;
   MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
   MConst *sconsts;      /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
-  int is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
-  int anon;             /* a Struct class not yet named by a constant */
   const char **smembers; /* the ivar keys of the members, in order (static strings of the lowered code) */
   long nsmembers;
   /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
@@ -342,14 +346,14 @@ typedef struct MClass {
    * is the first in the method lookup, before the class's own methods, as Ruby's ancestors have it) */
   struct MClass **pres;
   long npre, cappre;
-  int is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
-  int ivar_slots;       /* the inline ivar slots a new instance gets (obj_new): the most ivars an instance has had, up to
-                         * OBJ_SLOTS_MAX */
   /* Instances that died in the lowered code that owned them (mrbbc_obj_dead), for the next new of the class to reuse
    * (mrbbc_new_simple): valid while esc_gen is the count of collections (a collection empties the pool) */
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
   struct MObj *esc_pool[4];
+#else
+  struct MObj *esc_pool[1];  /* paid by every class, even ones that never reuse an instance */
+#endif
   long esc_gen;
-  int esc_n;
 } MClass;
 
 /* An object. Its instance variables are the list at ivars (the last one set first). Its first nslot nodes are not objects
