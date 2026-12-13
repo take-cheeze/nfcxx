@@ -169,7 +169,19 @@ module WorldDiscovery
         name = WorldDiscovery.receiver_name(mod)
         next if name.nil? || name.start_with?('#<')
         chain = ancestors_of.bind_call(mod).map { |ancestor| WorldDiscovery.receiver_name(ancestor) }.compact.reject { |n| n.start_with?('#<') }
-        { 'owner' => name, 'ancestors' => chain }
+        # the singleton class's ancestors: the class methods the class inherits (the singleton classes of its superclasses,
+        # and the modules it extends). A singleton class of a named class is named by its attached class, not by its inspect.
+        singleton = Kernel.instance_method(:singleton_class).bind_call(mod)
+        singleton_chain = ancestors_of.bind_call(singleton).map do |ancestor|
+          if Module.instance_method(:singleton_class?).bind_call(ancestor)
+            attached = Class.instance_method(:attached_object).bind_call(ancestor) rescue nil
+            next nil unless Module === attached
+            WorldDiscovery.receiver_name(attached)
+          else
+            WorldDiscovery.receiver_name(ancestor)
+          end
+        end.compact.reject { |n| n.start_with?('#<') }
+        { 'owner' => name, 'ancestors' => chain, 'singleton_ancestors' => singleton_chain }
       end
       rows.compact.sort_by { |row| row['owner'] }
     end
