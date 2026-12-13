@@ -123,8 +123,8 @@ static void format_into(MV *dst, const MV *fmt, const MV *args) {
   }
   enc = str_of(fmt)->enc;
   mrbbc_gc_enter(&frame, roots, 2);
-  roots[0] = *fmt;
-  roots[1] = *args;
+  mv_store_counted(&roots[0], *fmt);
+  mv_store_counted(&roots[1], *args);
 #define FMT_NEXT() (style ? (snprintf(msg, sizeof msg, "unnumbered(%ld) mixed with %s", next + 1, style), \
                              mrbbc_raise("ArgumentError", msg), nil_value()) : \
                     next < ary_of(&roots[1])->len ? ary_of(&roots[1])->items[next++] : \
@@ -355,7 +355,7 @@ static void format_into(MV *dst, const MV *fmt, const MV *args) {
     }
   }
 #undef FMT_NEXT
-  *dst = new_str_enc(enc, b.p ? b.p : "", b.p ? (long)b.n : 0);
+  mv_store_counted(dst, new_str_enc(enc, b.p ? b.p : "", b.p ? (long)b.n : 0));
   buf_release(&b);
   mrbbc_gc_leave(&frame);
 }
@@ -376,8 +376,8 @@ void mrbbc_format_argv(MV *dst, const MV *argv, long argc) {
   long i;
   if (argc < 1) mrbbc_raise("ArgumentError", "too few arguments");
   mrbbc_gc_enter(&frame, roots, 2);
-  roots[0] = argv[1];
-  roots[1] = new_ary_value(argc);
+  mv_store_counted(&roots[0], argv[1]);
+  mv_store_counted(&roots[1], new_ary_value(argc));
   for (i = 2; i <= argc; i++) mrbbc_ary_push(&roots[1], &argv[i]);
   format_into(dst, &roots[0], &roots[1]);
   mrbbc_gc_leave(&frame);

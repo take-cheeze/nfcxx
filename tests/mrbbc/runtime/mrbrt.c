@@ -50,6 +50,24 @@ static inline void rc_set_item(MV *slot, MV v) {
   rc_dec_value(*slot);
   *slot = v;
 }
+/* A closure's frame owner (a GC_VEC object of mrbbc_frame_alloc, or NULL): a counted holder like a value. A store counts the
+ * new owner; an overwritten owner keeps its count (high, never low), and a release drops the current owners. */
+static inline void rc_inc_ptr(const void *p) {
+  if (p != NULL) hdr_rc_inc(HDR((void *)p));
+}
+static inline void rc_dec_ptr(void *p) {
+  if (p != NULL) {
+    GCHdr *h = HDR(p);
+    hdr_rc_dec(h);
+#if RC_FREE_ON
+    if (hdr_rc(h) == 0) rc_zct_push(p);
+#endif
+  }
+}
+static inline void own_store(void **slot, void *o) {
+  rc_inc_ptr(o);
+  *slot = o;
+}
 /* A push: the slot past the last item holds no item (its bytes are unset), so only the new item counts. */
 static inline void rc_push_item(MV *slot, MV v) {
   rc_inc_value(v);
@@ -60,6 +78,9 @@ static inline void rc_push_item(MV *slot, MV v) {
 #define rc_dec_value(v) ((void)(v))
 #define rc_set_item(slot, v) (*(slot) = (v))
 #define rc_push_item(slot, v) (*(slot) = (v))
+#define rc_inc_ptr(p) ((void)(p))
+#define rc_dec_ptr(p) ((void)(p))
+#define own_store(slot, o) (*(slot) = (o))
 #endif
 
 const char *mrbbc_progname = "mrbbc";
@@ -1973,25 +1994,25 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
     switch (op) {
       case MRBBC_LIT_END: return;
       case MRBBC_LIT_SYM: mrbbc_sym(d, names[code[1] | code[2] << 8]); code += 3; break;
-      case MRBBC_LIT_I8: *d = int_value((signed char)code[1]); code += 2; break;
+      case MRBBC_LIT_I8: rc_push_item(d, int_value((signed char)code[1])); code += 2; break;
       case MRBBC_LIT_I32:
-        *d = int_value((int32_t)((uint32_t)code[1] | (uint32_t)code[2] << 8 | (uint32_t)code[3] << 16 | (uint32_t)code[4] << 24));
+        rc_push_item(d, int_value((int32_t)((uint32_t)code[1] | (uint32_t)code[2] << 8 | (uint32_t)code[3] << 16 | (uint32_t)code[4] << 24)));
         code += 5;
         break;
-      case MRBBC_LIT_NIL: *d = nil_value(); code += 1; break;
-      case MRBBC_LIT_TRUE: *d = bool_value(1); code += 1; break;
-      case MRBBC_LIT_FALSE: *d = bool_value(0); code += 1; break;
+      case MRBBC_LIT_NIL: rc_push_item(d, nil_value()); code += 1; break;
+      case MRBBC_LIT_TRUE: rc_push_item(d, bool_value(1)); code += 1; break;
+      case MRBBC_LIT_FALSE: rc_push_item(d, bool_value(0)); code += 1; break;
       case MRBBC_LIT_STR:
       case MRBBC_LIT_FSTR:
         (op == MRBBC_LIT_STR ? mrbbc_str_new : mrbbc_str_new_frozen)(d, names[code[1] | code[2] << 8], code[3] | code[4] << 8);
         code += 5;
         break;
-      case MRBBC_LIT_MOVE: *d = r[code[1]]; code += 2; break;
+      case MRBBC_LIT_MOVE: mv_store_counted(d, r[code[1]]); code += 2; break;
       case MRBBC_LIT_HASH:
         n = code[1];
         mrbbc_hash_new(tmp, n);
         for (i = 0; i < n; i++) mrbbc_hash_set(tmp, &d[2 * i], &d[2 * i + 1]);
-        *d = *tmp;
+        mv_store_counted(d, *tmp);
         code += 2;
         break;
       case MRBBC_LIT_ARRAY:
@@ -1999,7 +2020,7 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
         n = code[2];
         if (n == 0) mrbbc_ary_new(tmp, 0);
         else mrbbc_ary_lit(tmp, &r[code[1]], n);
-        *d = *tmp;
+        mv_store_counted(d, *tmp);
         code += 3;
         break;
       case MRBBC_LIT_ARYPUSH:
@@ -2344,7 +2365,7 @@ void mrbbc_send_prepend(MV *dst, const MV *recv, const MV *args, long nargs) {
     mark = gc_protect(&vec);
     argv = ary_of(&vec)->items;
     rc_push_item(&argv[0], *recv);
-    for (k = 0; k < n; k++) argv[k + 1] = src[k];
+    for (k = 0; k < n; k++) rc_push_item(&argv[k + 1], src[k]);
     ary_of(&vec)->len = n + 1;
     mrbbc_prepend(dst, &argv[0], argv, n);
     gc_unprotect(mark);
@@ -3439,6 +3460,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     e->name = name;
     e->sym = intern(name);
     e->priv = 0;
+    e->val = nil_value();  /* a new entry holds no value yet (alloc does not clear it): rc_set_item releases the old one */
     e->next = c->consts;
     c->consts = e;
   }
@@ -3478,6 +3500,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
     e->name = name;
     e->sym = intern(name);
     e->priv = 0;
+    e->val = nil_value();  /* as a constant's entry: alloc does not clear it */
     e->next = c->sconsts;
     c->sconsts = e;
   }
@@ -4406,7 +4429,11 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   c->collect = 0;
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
-  if (keep != NULL) *keep = *dst;
+  /* a recycled slot holds c already (counted with its old value); a new closure is a new edge of the slot */
+  if (keep != NULL) {
+    if (tag_of(keep) == MRBBC_BLK && clo_of(keep) == c) *keep = *dst;
+    else rc_push_item(keep, *dst);
+  }
 }
 
 /* A block whose body is a C function (mrbbc.h): no frame, id -1 (no parameter shape: Proc#arity is -1) */
@@ -4453,7 +4480,10 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
   c->home = home;
   c->stack = 1;
   /* the owner of the caller's heap frame, which a promotion's closure keeps (as mrbbc_clo_own_top sets it) */
-  if (gc_top != NULL && gc_top->own != NULL && frame == gc_top->base) c->frame_o = c->home_o = gc_top->own;
+  if (gc_top != NULL && gc_top->own != NULL && frame == gc_top->base) {
+    own_store(&c->frame_o, gc_top->own);
+    own_store(&c->home_o, gc_top->own);
+  }
   set_obj(dst, MRBBC_BLK, c);
 }
 
@@ -4463,9 +4493,13 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
 /* A closure struct copied into a new one: the copy holds the same values, so each counts once more (the value fields
  * are counted whether or not their flag says the collector marks them, so a stale field is never uncounted). */
 static void clo_rc_copy(Clo *c) {
+  long k;
   rc_inc_value(c->self);
   rc_inc_value(c->mproc);
   rc_inc_value(c->cdata);
+  rc_inc_ptr(c->frame_o);
+  rc_inc_ptr(c->home_o);
+  for (k = 0; k < MRBBC_MAX_DEPTH; k++) rc_inc_ptr(c->disp_o[k]);
 }
 
 void mrbbc_blk_promote(MV *blk) {
@@ -4509,9 +4543,9 @@ void mrbbc_clo_own(const MV *blk, void *frame_o, void *home_o, void *const *disp
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
   if (nd < 0 || nd > MRBBC_MAX_DEPTH) mrbbc_raise("ArgumentError", "a block's disp is out of range");
   c = clo_of(blk);
-  c->frame_o = frame_o;
-  c->home_o = home_o;
-  for (k = 0; k < nd; k++) c->disp_o[k] = disp_o[k];
+  own_store(&c->frame_o, frame_o);
+  own_store(&c->home_o, home_o);
+  for (k = 0; k < nd; k++) own_store(&c->disp_o[k], disp_o[k]);
 }
 
 /* A lambda: a closure that keeps no frame of its creator, so it may outlive the creator's frame, with the arity lambda checks
@@ -6182,7 +6216,7 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
    * keyword field, bits 6..19), as many as the call gave (the block a loop of iter_inline calls, a method's plain call) */
   if (((us >> 6) & 0x3fffUL) == 0 && kw == 0 && argc == (long)(us & 0x3fUL)) {
     long k;
-    for (k = 0; k < argc; k++) r1[k] = argv[1 + k];
+    for (k = 0; k < argc; k++) mv_store_counted(&r1[k], argv[1 + k]);
     return 0;
   }
   long m1 = (long)(us & 0x3fUL);
@@ -6194,7 +6228,7 @@ long mrbbc_bind(MV *r1, const MV *argv, long argc, long kw, long shape) {
   long fast = (long)((us >> 21) & 1UL);
   if (argc == m1 && (o | r | m2 | kd | kw) == 0) {
     long k;
-    for (k = 0; k < m1; k++) r1[k] = argv[1 + k];
+    for (k = 0; k < m1; k++) mv_store_counted(&r1[k], argv[1 + k]);
     return 0;
   }
   return bind_full(r1, argv, argc, kw, m1, o, r, m2, kd, strict, fast);
@@ -6213,37 +6247,37 @@ static long bind_full(MV *r1, const MV *argv, long argc, long kw, long m1, long 
      * the fast path of ENTER) */
     n = argc + 1;
   }
-  for (k = 0; k < len + kd; k++) r1[k] = nil_value();
+  for (k = 0; k < len + kd; k++) mv_store_counted(&r1[k], nil_value());
   if (n < len) {
     mlen = m2;
     if (n < m1 + m2) mlen = m1 < n ? n - m1 : 0;
-    for (k = 0; k < n - mlen; k++) r1[k] = src[k];
-    for (k = 0; k < mlen; k++) r1[len - m2 + k] = src[n - mlen + k];
+    for (k = 0; k < n - mlen; k++) mv_store_counted(&r1[k], src[k]);
+    for (k = 0; k < mlen; k++) mv_store_counted(&r1[len - m2 + k], src[n - mlen + k]);
     if (r == 3) {
-      r1[m1 + o] = int_value(0);
+      mv_store_counted(&r1[m1 + o], int_value(0));
     } else if (r) {
       MV rest = new_ary_value(0);
-      r1[m1 + o] = rest;
+      mv_store_counted(&r1[m1 + o], rest);
     }
     g = n - m1 - m2;
   } else {
     long rnum = n - m1 - o - m2;
-    for (k = 0; k < m1 + o; k++) r1[k] = src[k];
+    for (k = 0; k < m1 + o; k++) mv_store_counted(&r1[k], src[k]);
     if (r == 3) {
-      r1[m1 + o] = int_value(rnum);
+      mv_store_counted(&r1[m1 + o], int_value(rnum));
     } else if (r) {
       MV rest = new_ary_value(rnum);
       for (k = 0; k < rnum; k++) mrbbc_ary_push(&rest, &src[m1 + o + k]);
-      r1[m1 + o] = rest;
+      mv_store_counted(&r1[m1 + o], rest);
     }
-    for (k = 0; k < m2; k++) r1[len - m2 + k] = src[m1 + o + rnum + k];
+    for (k = 0; k < m2; k++) mv_store_counted(&r1[len - m2 + k], src[m1 + o + rnum + k]);
     g = o;
   }
   if (g < 0) g = 0;
   if (g > o) g = o;
   if (kd) {
     /* the keyword hash: the call's, or a new empty one */
-    if (kw) r1[len] = src[argc];
+    if (kw) mv_store_counted(&r1[len], src[argc]);
     else mrbbc_hash_new(&r1[len], 0);
   }
   keep_alive(argv);  /* src points into argv (or into the array argv[1]), and the rest arrays above may collect */
@@ -6270,13 +6304,13 @@ static MV vrest_array(const MV *ext, long n) {
 static void vrest_take(MV *rest, MV *ext, const MV *argv, long start) {
   long n = (long)int_of(rest), k;
   if (n <= MRBBC_VREST_MAX) {
-    for (k = 0; k < n; k++) ext[1 + k] = argv[1 + start + k];
+    for (k = 0; k < n; k++) mv_store_counted(&ext[1 + k], argv[1 + start + k]);
     return;
   }
   {
     MV a = new_ary_value(n);
     for (k = 0; k < n; k++) mrbbc_ary_push(&a, &argv[1 + start + k]);
-    *rest = a;
+    rc_push_item(rest, a);
   }
   keep_alive(argv);
 }
@@ -6293,9 +6327,9 @@ long mrbbc_vrest_bind(MV *r1, MV *ext, const MV *argv, long argc, long kw, long 
     long rnum = argc - m1 - o - m2;
     if (rnum < 0) rnum = 0;
     g = argc - m1 - m2 - rnum;
-    for (k = 0; k < m1 + g; k++) r1[k] = src[k];
-    r1[m1 + o] = int_value(rnum);
-    for (k = 0; k < m2; k++) r1[m1 + o + 1 + k] = src[argc - m2 + k];
+    for (k = 0; k < m1 + g; k++) mv_store_counted(&r1[k], src[k]);
+    mv_store_counted(&r1[m1 + o], int_value(rnum));
+    for (k = 0; k < m2; k++) mv_store_counted(&r1[m1 + o + 1 + k], src[argc - m2 + k]);
   } else {
     g = bind_full(r1, argv, argc, kw, m1, o, 3, m2, kd, 1, 0);
   }
@@ -6306,7 +6340,7 @@ long mrbbc_vrest_bind(MV *r1, MV *ext, const MV *argv, long argc, long kw, long 
 void mrbbc_vrest_force(MV *rest, const MV *ext) {
   if (vrest_virtual(rest)) {
     MV a = vrest_array(ext, (long)int_of(rest));
-    *rest = a;
+    rc_push_item(rest, a);
   }
 }
 
@@ -6379,14 +6413,14 @@ void mrbbc_vrest_arycat(MV *dst, MV *src) {
  * callee copies out at its entry, as it does a slot's. An Array goes the way of mrbbc_splat_argv. */
 MV *mrbbc_vrest_argv(const MV *self, const MV *rx, MV *ext) {
   if (!vrest_virtual(rx)) return mrbbc_splat_argv(self, rx);
-  ext[0] = *self;
+  mv_store_counted(&ext[0], *self);
   return ext;
 }
 
 MV *mrbbc_vrest_argv_kw(const MV *self, const MV *rx, MV *ext, const MV *kw) {
   if (!vrest_virtual(rx)) return mrbbc_splat_argv_kw(self, rx, kw);
-  ext[0] = *self;
-  ext[1 + int_of(rx)] = *kw;
+  mv_store_counted(&ext[0], *self);
+  mv_store_counted(&ext[1 + int_of(rx)], *kw);
   return ext;
 }
 
@@ -6716,7 +6750,7 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
     if (tag_of(&roots[1]) == MRBBC_STR && !value_frozen(&roots[1]) && !h->ident) {
       rc_push_item(&roots[3], new_str_enc(str_of(&roots[1])->enc, str_of(&roots[1])->p, str_of(&roots[1])->len));
       HDR(ptr_of(&roots[3]))->frozen = 1;
-    } else roots[3] = roots[1];
+    } else mv_store_counted(&roots[3], roots[1]);
     hash_grow(h);
     rc_push_item(&h->keys[h->len], roots[3]);
     rc_push_item(&h->vals[h->len], roots[2]);
@@ -6873,7 +6907,7 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
       MV argv[15];
       long k;
       rc_push_item(&argv[0], nil_value());
-      for (k = 0; k < argc; k++) argv[k + 1] = args[k];
+      for (k = 0; k < argc; k++) rc_push_item(&argv[k + 1], args[k]);
       mrbbc_yield(dst, recv, argv, argc);
       return;
     }
@@ -9111,7 +9145,7 @@ static void range_slice(MV *dst, const MV *recv, const MV *index) {
       else if (!range->exclude) end++;
     }
     if (end < first) end = first;
-    if (tag_of(&roots[0]) == MRBBC_STR) roots[2] = new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + first, (long)(end - first));
+    if (tag_of(&roots[0]) == MRBBC_STR) mv_store_counted(&roots[2], new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + first, (long)(end - first)));
     else {
       rc_push_item(&roots[2], new_ary_value((long)(end - first)));
       for (i = (long)first; i < end; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
@@ -9564,7 +9598,7 @@ static void init_encodings(MClass *c) {
     rc_push_item(&roots[1], nil_value());
     mrbbc_str_new(&roots[1], names[k], (long)strlen(names[k]));
     mrbbc_setiv(&roots[0], "@name", &roots[1]);
-    enc_objects[k] = roots[0];
+    rc_push_item(&enc_objects[k], roots[0]);
     mrbbc_setconst(&cls, consts[k], &roots[0]);
     if (k == 1) mrbbc_setconst(&cls, "BINARY", &roots[0]);
   }
@@ -9900,11 +9934,11 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
   }
   if (m == MRBBC_M_SIZE || m == MRBBC_M_LENGTH) {
     if (is_str(recv)) {
-      *dst = int_value(str_of(recv)->len);
+      mv_store_counted(dst, int_value(str_of(recv)->len));
       return;
     }
     if (is_ary(recv)) {
-      *dst = int_value(ary_of(recv)->len);
+      mv_store_counted(dst, int_value(ary_of(recv)->len));
       return;
     }
   }
@@ -10646,8 +10680,8 @@ static void round_impl(MV *dst, const MV *recv, long n, const MV *digits, int ha
   if (tag_of(recv) == MRBBC_TIME) {
     MV v[2];
     if (half) mrbbc_raise("ArgumentError", "unknown keyword: :half");
-    v[0] = *recv;
-    v[1] = n > 0 ? *digits : nil_value();
+    mv_store_counted(&v[0], *recv);
+    mv_store_counted(&v[1], n > 0 ? *digits : nil_value());
     mrbbc_time_send(dst, v, n > 0 ? 1 : 0, 0, "round");
     return;
   }
@@ -10894,11 +10928,11 @@ void mrbbc_str_one(MV *dst, const MV *recv, const MV *arg, int which) {
     long k;
     for (k = 0; k < ary_of(recv)->len; k++) {
       if (value_eq(&ary_of(recv)->items[k], arg)) {
-        *dst = bool_value(1);
+        mv_store_counted(dst, bool_value(1));
         return;
       }
     }
-    *dst = bool_value(0);
+    mv_store_counted(dst, bool_value(0));
     return;
   }
   str_one_rest(dst, recv, arg, which);
@@ -11424,7 +11458,7 @@ void mrbbc_loop(MV *dst, const MV *blk) {
   int id;
   mrbbc_gc_enter(&frame, call.roots, 5);
   mrbbc_error_roots(&frame, &error, &error);
-  call.roots[0] = *blk;
+  mv_store_counted(&call.roots[0], *blk);
   call.status = 0;
   call.home = NULL;
   mrbbc_blk_args(&call.roots[1], &call.roots[0]);
@@ -11477,11 +11511,11 @@ void mrbbc_catch(MV *dst, const MV *tag, long n, const MV *blk) {
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("LocalJumpError", "no block given");
   mrbbc_gc_enter(&frame, call.roots, 5);
   mrbbc_error_roots(&frame, &error, &error);
-  call.roots[0] = *blk;
+  mv_store_counted(&call.roots[0], *blk);
   call.status = 0;
   call.home = NULL;
   if (n >= 1) {
-    call.roots[2] = *tag;
+    mv_store_counted(&call.roots[2], *tag);
   } else {
     MObj *o = gc_alloc(GC_OBJ, sizeof *o);
     o->cls = object_cls();
@@ -14184,9 +14218,12 @@ static void ri_fill(RImg *r, int kind, long k) {
       c->id = (long)ri_sv(r);
       rc_set_item(&c->self, ri_value(r));
       c->frame = ri_frame(r, &c->frame_o);
+      rc_inc_ptr(c->frame_o);
       c->home = ri_frame(r, &c->home_o);
+      rc_inc_ptr(c->home_o);
       for (i = 0; i < MRBBC_MAX_DEPTH; i++) {
         c->disp[i] = ri_frame(r, &c->disp_o[i]);
+        rc_inc_ptr(c->disp_o[i]);
       }
       c->lambda = (long)ri_sv(r);
       c->lam_min = (long)ri_sv(r);
@@ -14217,7 +14254,7 @@ static void ri_fill(RImg *r, int kind, long k) {
     case WI_K_VEC: {
       MV *v = p;
       long n = (long)ri_uv(r), j;
-      for (j = 0; j < n && r->error == NULL; j++) v[j] = ri_value(r);
+      for (j = 0; j < n && r->error == NULL; j++) rc_push_item(&v[j], ri_value(r));
       return;
     }
     case WI_K_RANGE: {
@@ -14567,14 +14604,14 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
     mrbbc_gc_enter(&frame, local, argc + 2);
     rc_push_item(&local[0], *recv);
     rc_push_item(&local[1], sym_value(intern(name)));
-    for (k = 0; k < argc; k++) local[k + 2] = argv[k + 1];
+    for (k = 0; k < argc; k++) rc_push_item(&local[k + 2], argv[k + 1]);
     mrbbc_user_call(d->id, ret, local, blk, argc + 1);
     mrbbc_gc_leave(&frame);
     return;
   }
   v = gc_alloc(GC_VEC, (size_t)(argc + 2) * sizeof(MV));
-  v[0] = *recv;
-  v[1] = sym_value(intern(name));
+  mv_store_counted(&v[0], *recv);
+  mv_store_counted(&v[1], sym_value(intern(name)));
   for (k = 0; k < argc; k++) v[k + 2] = argv[k + 1];
   if (gc_top != NULL) gc_top->pin = v;
   mrbbc_user_call(d->id, ret, v, blk, argc + 1);
@@ -14602,7 +14639,7 @@ int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {
     mrbbc_gc_enter(&frame, local, n + 1);
     a = ary_of(ary);
     rc_push_item(&local[0], *recv);
-    for (k = 0; k < n; k++) local[k + 1] = a->items[k + 1];
+    for (k = 0; k < n; k++) rc_push_item(&local[k + 1], a->items[k + 1]);
     mrbbc_user_call(id, ret, local, blk, n);
     mrbbc_gc_leave(&frame);
     return 1;
@@ -14820,6 +14857,8 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
   }
   if (mode != NULL) set_def_mode(d, mode);
   rc_push_item(dst, sym_value(intern(s)));
+  rc_dec_value(roots[0]);  /* the call's roots (counted while it runs, as mrbbc_dm_call's) */
+  rc_dec_value(roots[1]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -14852,6 +14891,7 @@ void mrbbc_dm_call(MV *ret, MV *argv, const MV *blk, long argc, long kw) {
   MV roots[DM_ROOTS];
   MrbbcGCFrame frame, live;
   MV *home, *made;
+  long i;
   if (pending_dm_proc == NULL) mrbbc_raise("NotImplementedError", "a define_method body was called without its lookup");
   mrbbc_gc_enter(&frame, roots, DM_ROOTS);
   rc_push_item(&roots[0], *pending_dm_proc);
@@ -14879,6 +14919,9 @@ void mrbbc_dm_call(MV *ret, MV *argv, const MV *blk, long argc, long kw) {
     unwind_pending = 0;
     unwind_break = 0;
   }
+  /* the call's roots hold a count while the call runs (a frame's references are edges): released here, so a define_method
+   * called many times does not count the block (its definition holds its one count, rc_set_item) once more per call */
+  for (i = 0; i < DM_ROOTS; i++) rc_dec_value(roots[i]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -15411,7 +15454,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       if (n > 16) mrbbc_raise("NotImplementedError", "an Enumerator's yield of more than 16 values is not lowered yet");
       mrbbc_gc_enter(&sframe, sargv, 17);
       rc_push_item(&sargv[0], argv[0]);
-      for (k = 0; k < n; k++) sargv[k + 1] = ary_of(&argv[1])->items[k];
+      for (k = 0; k < n; k++) rc_push_item(&sargv[k + 1], ary_of(&argv[1])->items[k]);
       for (k = n + 1; k < 17; k++) sargv[k] = nil_value();
       rc_push_item(&roots[1], clo_of(&roots[0])->self);
       mrbbc_yield(ret, &roots[1], sargv, n);
@@ -15472,7 +15515,7 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
   if (argc > 14) mrbbc_raise("NotImplementedError", "to_enum with more than 14 arguments is not lowered yet");
   if (enumerator != NULL) {
     set_obj(&roots[0], MRBBC_CLS, enumerator);
-    for (k = 0; k <= argc; k++) roots[4 + k] = argv[k];
+    for (k = 0; k <= argc; k++) mv_store_counted(&roots[4 + k], argv[k]);
     mrbbc_alloc(&roots[3], &roots[0]);
     id = mrbbc_find_init(&roots[3], argc + 1, 0);
     if (id >= 0) mrbbc_user_call(id, &roots[2], &roots[3], &roots[1], argc + 1);
@@ -15491,7 +15534,7 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
   mrbbc_block(&roots[1], NULL, -1, &roots[0], NULL, NULL);
   clo_of(&roots[1])->collect = 1;
   rc_push_item(&roots[3], argv[0]);
-  for (k = 0; k < n; k++) roots[4 + k] = argv[k + 2];
+  for (k = 0; k < n; k++) mv_store_counted(&roots[4 + k], argv[k + 2]);
   mrbbc_user_call(id, &roots[2], &roots[3], &roots[1], n);
   /* every yield gave two or more values: the Enumerator yields them as several (enum_multi_block) */
   if (!clo_of(&roots[1])->collect_single && ary_of(&roots[0])->len > 0) HDR(ptr_of(&roots[0]))->multi = MULTI_VALUES;
@@ -15520,7 +15563,7 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
   mrbbc_gc_enter(&frame, roots, 1 + 16);
   rc_push_item(&roots[0], *blk);
   rc_push_item(&roots[1], argv[0]);
-  for (k = 0; k < n; k++) roots[2 + k] = argv[k + 2];
+  for (k = 0; k < n; k++) mv_store_counted(&roots[2 + k], argv[k + 2]);
   mrbbc_user_call(id, ret, &roots[1], &roots[0], n);
   mrbbc_gc_leave(&frame);
 }
@@ -15882,7 +15925,7 @@ static void hash_iter(MV *dst, const MV *recv, const MV *blk, const MV *memo) {
   mrbbc_gc_enter(&frame, roots, 9);
   rc_push_item(&roots[0], *recv);
   rc_push_item(&roots[1], *blk);
-  if (memo != NULL) roots[2] = *memo;
+  if (memo != NULL) mv_store_counted(&roots[2], *memo);
   rc_push_item(&roots[3], new_ary_value(hash_of(&roots[0])->len));
   for (i = 0; i < hash_of(&roots[0])->len; i++) {
     rc_push_item(&roots[4], new_ary_value(2));
@@ -16269,7 +16312,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MV pairs[3];
     MrbbcGCFrame pframe;
     mrbbc_gc_enter(&pframe, pairs, 3);
-    pairs[0] = *recv;
+    mv_store_counted(&pairs[0], *recv);
     mrbbc_send0(&pairs[1], &pairs[0], MRBBC_M_TO_A);
     mrbbc_iter(dst, &pairs[1], blk, MRBBC_I_FILTER);
     mrbbc_gc_leave(&pframe);
@@ -16298,7 +16341,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MrbbcGCFrame sframe;
     mrbbc_gc_enter(&sframe, sp, 3);
     if (enum_multi_block(&sp[1], recv, blk)) {
-      sp[0] = *recv;
+      mv_store_counted(&sp[0], *recv);
       mrbbc_iter(&sp[2], &sp[0], &sp[1], method);
       if (method == MRBBC_I_EACH && !mrbbc_unwinding() && HDR(ptr_of(&sp[0]))->multi == MULTI_PAIRS)
         multi_pairs_firsts(&sp[2], &sp[0]);
@@ -16321,7 +16364,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MV mapped[2];
     MrbbcGCFrame mframe;
     mrbbc_gc_enter(&mframe, mapped, 2);
-    mapped[0] = *recv;
+    mv_store_counted(&mapped[0], *recv);
     mrbbc_iter(&mapped[1], &mapped[0], blk, MRBBC_I_MAP);
     if (!mrbbc_unwinding()) mrbbc_ary_to_h(dst, &mapped[1]);
     else rc_push_item(dst, mapped[1]);
@@ -16442,10 +16485,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MrbbcGCFrame pframe;
     long i;
     mrbbc_gc_enter(&pframe, pairs, 3);
-    pairs[0] = *recv;
-    pairs[1] = new_ary_value(hash_of(&pairs[0])->len);
+    mv_store_counted(&pairs[0], *recv);
+    mv_store_counted(&pairs[1], new_ary_value(hash_of(&pairs[0])->len));
     for (i = 0; i < hash_of(&pairs[0])->len; i++) {
-      pairs[2] = new_ary_value(2);
+      mv_store_counted(&pairs[2], new_ary_value(2));
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->keys[i]);
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->vals[i]);
       mrbbc_ary_push(&pairs[1], &pairs[2]);
@@ -16461,10 +16504,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MrbbcGCFrame pframe;
     long i;
     mrbbc_gc_enter(&pframe, pairs, 3);
-    pairs[0] = *recv;
-    pairs[1] = new_ary_value(hash_of(&pairs[0])->len);
+    mv_store_counted(&pairs[0], *recv);
+    mv_store_counted(&pairs[1], new_ary_value(hash_of(&pairs[0])->len));
     for (i = 0; i < hash_of(&pairs[0])->len; i++) {
-      pairs[2] = new_ary_value(2);
+      mv_store_counted(&pairs[2], new_ary_value(2));
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->keys[i]);
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->vals[i]);
       mrbbc_ary_push(&pairs[1], &pairs[2]);
@@ -16502,12 +16545,12 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       method == MRBBC_I_FLAT_MAP || method == MRBBC_I_FILTER_MAP)
     rc_push_item(&roots[2], new_ary_value(ary_of(&roots[0])->len));
   /* any? with a block: false unless a block result is truthy (the loop stops there) */
-  if (method == MRBBC_I_ANY) roots[2] = bool_value(0);
+  if (method == MRBBC_I_ANY) mv_store_counted(&roots[2], bool_value(0));
   for (i = 0; i < (bytes ? str_of(&roots[0])->len : method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
     /* The pinned non-UTF8 mruby each_char yields fresh one-byte Strings and reads live length. */
-    roots[3] = chars ? new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + i, 1) :
+    rc_push_item(&roots[3], chars ? new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + i, 1) :
                bytes ? int_value((unsigned char)str_of(&roots[0])->p[i]) :
-               i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
+               i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value());
     rc_push_item(&roots[6], roots[3]);
     mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);
     if (mrbbc_unwinding()) break;
@@ -16574,7 +16617,7 @@ static void range_values(MV *dst, const MV *recv) {
     MrbbcGCFrame range_f_;                                          \
     const MV *range_ary_ = &range_r_[1];                            \
     mrbbc_gc_enter(&range_f_, range_r_, 2);                         \
-    range_r_[0] = *(recv);                                          \
+    rc_push_item(&range_r_[0], *(recv));                                          \
     range_values(&range_r_[1], &range_r_[0]);                       \
     CALL;                                                           \
     if (self_value) rc_push_item(dst, range_r_[0]);                             \
@@ -16591,7 +16634,7 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
     MV ifnone_roots[1];
     MrbbcGCFrame ifnone_frame;
     mrbbc_gc_enter(&ifnone_frame, ifnone_roots, 1);
-    ifnone_roots[0] = *extra;
+    mv_store_counted(&ifnone_roots[0], *extra);
     mrbbc_iter(dst, recv, blk, MRBBC_I_FIND);
     if (!mrbbc_unwinding() && !iter_find_found && tag_of(&ifnone_roots[0]) != MRBBC_NIL) {
       if (tag_of(&ifnone_roots[0]) == MRBBC_BLK) {
@@ -17145,53 +17188,53 @@ __attribute__((noinline)) static long it_src_begin(MV *st, const MV *recv, const
     if (to >= from && to - from >= (1LL << 20)) return 0;
     n = to >= from ? (long)(to - from + 1) : 0;
   }
-  st[0] = *recv;
-  st[3] = *self;
+  mv_store_counted(&st[0], *recv);
+  mv_store_counted(&st[3], *self);
   if (hash) {
-    st[1] = new_ary_value(2 * n);
+    mv_store_counted(&st[1], new_ary_value(2 * n));
     for (i = 0; i < n; i++) {
       mrbbc_ary_push(&st[1], &hash_of(&st[0])->keys[i]);
       mrbbc_ary_push(&st[1], &hash_of(&st[0])->vals[i]);
     }
-    st[2] = int_value(0);
+    mv_store_counted(&st[2], int_value(0));
   } else {
-    st[1] = int_value(to);
-    st[2] = int_value(from);
-    st[8] = int_value(from);
+    mv_store_counted(&st[1], int_value(to));
+    mv_store_counted(&st[2], int_value(from));
+    mv_store_counted(&st[8], int_value(from));
   }
   switch (kind) {
     case MRBBC_IT_MAP:
-      st[7] = new_ary_value(n);
+      mv_store_counted(&st[7], new_ary_value(n));
       break;
     case MRBBC_IT_SELECT:
     case MRBBC_IT_REJECT:
       if (hash) mrbbc_hash_new(&st[7], 0);
-      else st[7] = new_ary_value(n);
+      else rc_push_item(&st[7], new_ary_value(n));
       break;
     case MRBBC_IT_INJECT_INIT:
     case MRBBC_IT_EACH_WITH_OBJECT:
-      st[7] = args[0];
+      mv_store_counted(&st[7], args[0]);
       argc = 2;
       break;
     case MRBBC_IT_INJECT:
       /* the first value starts the accumulator (nil when there is none) */
-      st[7] = nil_value();
+      mv_store_counted(&st[7], nil_value());
       if (n > 0) {
         if (hash) it_src_pair(&st[7], st, 0);
         else st[7] = int_value(from);
-        st[2] = int_value(hash ? 1 : from + 1);
+        mv_store_counted(&st[2], int_value(hash ? 1 : from + 1));
       }
       argc = 2;
       break;
     case MRBBC_IT_SUM:
     case MRBBC_IT_COUNT:
-      st[7] = int_value(0);
+      mv_store_counted(&st[7], int_value(0));
       break;
     case MRBBC_IT_ANY:
-      st[7] = bool_value(0);
+      mv_store_counted(&st[7], bool_value(0));
       break;
     case MRBBC_IT_ALL:
-      st[7] = bool_value(1);
+      mv_store_counted(&st[7], bool_value(1));
       break;
     case MRBBC_IT_EACH_WITH_INDEX:
       argc = 2;
@@ -17203,7 +17246,7 @@ __attribute__((noinline)) static long it_src_begin(MV *st, const MV *recv, const
     dyn |= IT_SRC_PAIR2;
     argc = 2;
   }
-  st[9] = int_value(dyn);
+  mv_store_counted(&st[9], int_value(dyn));
   return argc;
 }
 
@@ -17215,8 +17258,8 @@ __attribute__((noinline)) static int it_src_next(MV *st, int kind) {
   if (hash) {
     if (2 * i >= ary_of(&st[1])->len) return 0;
     if (kind & IT_SRC_PAIR2) {
-      st[4] = ary_of(&st[1])->items[2 * i];
-      st[5] = ary_of(&st[1])->items[2 * i + 1];
+      mv_store_counted(&st[4], ary_of(&st[1])->items[2 * i]);
+      mv_store_counted(&st[5], ary_of(&st[1])->items[2 * i + 1]);
     } else {
       it_src_pair(item, st, (long)i);
     }
@@ -17227,23 +17270,23 @@ __attribute__((noinline)) static int it_src_next(MV *st, int kind) {
   switch (base) {
     case MRBBC_IT_INJECT_INIT:
     case MRBBC_IT_INJECT:
-      st[4] = st[7];
+      mv_store_counted(&st[4], st[7]);
       break;
     case MRBBC_IT_EACH_WITH_INDEX:
-      st[5] = int_value(hash ? i : i - int_of(&st[8]));
+      mv_store_counted(&st[5], int_value(hash ? i : i - int_of(&st[8])));
       break;
     case MRBBC_IT_EACH_WITH_OBJECT:
-      st[5] = st[7];
+      mv_store_counted(&st[5], st[7]);
       break;
     default:
       break;
   }
   if (!hash && i == int_of(&st[1])) {
     /* the last value: the next would pass the bound (and overflow at the largest Integer) */
-    st[1] = int_value(i - 1);
-    st[2] = int_value(i);
+    mv_store_counted(&st[1], int_value(i - 1));
+    mv_store_counted(&st[2], int_value(i));
   } else {
-    st[2] = int_value(i + 1);
+    mv_store_counted(&st[2], int_value(i + 1));
   }
   return 1;
 }
@@ -17293,75 +17336,75 @@ long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int 
     return 0;
   }
   /* (each kind sets the slots it reads; mrbbc_it_end clears them all) */
-  st[0] = *recv;
-  st[2] = int_value(0);
-  st[3] = *self;
-  st[9] = int_value(dyn);
+  mv_store_counted(&st[0], *recv);
+  mv_store_counted(&st[2], int_value(0));
+  mv_store_counted(&st[3], *self);
+  mv_store_counted(&st[9], int_value(dyn));
   switch (dyn) {
     case MRBBC_IT_UPTO:
     case MRBBC_IT_DOWNTO:
-      st[1] = args[0];
-      st[2] = *recv;
+      mv_store_counted(&st[1], args[0]);
+      mv_store_counted(&st[2], *recv);
       break;
     case MRBBC_IT_STEP1:
     case MRBBC_IT_STEP2:
-      st[1] = args[0];
-      st[2] = *recv;
+      mv_store_counted(&st[1], args[0]);
+      mv_store_counted(&st[2], *recv);
       st[8] = int_value(dyn == MRBBC_IT_STEP2 ? int_of(&args[1]) : 1);
       break;
     case MRBBC_IT_RANGE_EACH:
-      st[1] = int_value(to);
-      st[2] = int_value(from);
+      mv_store_counted(&st[1], int_value(to));
+      mv_store_counted(&st[2], int_value(from));
       break;
     case MRBBC_IT_MAP:
     case MRBBC_IT_SELECT:
     case MRBBC_IT_REJECT:
-      st[7] = new_ary_value(ary_of(&st[0])->len);
+      mv_store_counted(&st[7], new_ary_value(ary_of(&st[0])->len));
       break;
     case MRBBC_IT_EACH_WITH_INDEX:
       argc = 2;
       break;
     case MRBBC_IT_EACH_WITH_OBJECT:
-      st[1] = args[0];
+      mv_store_counted(&st[1], args[0]);
       argc = 2;
       break;
     case MRBBC_IT_INJECT_INIT:
-      st[7] = args[0];
+      mv_store_counted(&st[7], args[0]);
       argc = 2;
       break;
     case MRBBC_IT_INJECT:
-      st[7] = nil_value();
+      mv_store_counted(&st[7], nil_value());
       if (ary_of(&st[0])->len > 0) {
-        st[7] = ary_of(&st[0])->items[0];
-        st[2] = int_value(1);
+        mv_store_counted(&st[7], ary_of(&st[0])->items[0]);
+        mv_store_counted(&st[2], int_value(1));
       }
       argc = 2;
       break;
     case MRBBC_IT_SUM:
     case MRBBC_IT_COUNT:
-      st[7] = int_value(0);
+      mv_store_counted(&st[7], int_value(0));
       break;
     case MRBBC_IT_ANY:
-      st[7] = bool_value(0);
+      mv_store_counted(&st[7], bool_value(0));
       break;
     case MRBBC_IT_ALL:
-      st[7] = bool_value(1);
+      mv_store_counted(&st[7], bool_value(1));
       break;
     case MRBBC_IT_HASH_EACH: {
       /* the pairs of the start, keys and values in turn */
       long n = hash_of(&st[0])->len, i;
-      st[1] = new_ary_value(2 * n);
+      mv_store_counted(&st[1], new_ary_value(2 * n));
       for (i = 0; i < n; i++) {
         mrbbc_ary_push(&st[1], &hash_of(&st[0])->keys[i]);
         mrbbc_ary_push(&st[1], &hash_of(&st[0])->vals[i]);
       }
       argc = pairs2 ? 2 : 1;
-      st[8] = int_value(pairs2);
+      mv_store_counted(&st[8], int_value(pairs2));
       break;
     }
     case MRBBC_IT_EACH_KEY:
     case MRBBC_IT_EACH_VALUE:
-      st[8] = int_value(hash_of(&st[0])->len);
+      mv_store_counted(&st[8], int_value(hash_of(&st[0])->len));
       break;
     default:
       break;
@@ -17374,8 +17417,8 @@ static inline int it_ary_step(MV *st) {
   const MAry *a = ptr_of(&st[0]);  /* mrbbc_it_begin read it through ary_of, and its fitems bit never comes back */
   long i = (long)int_of(&st[2]);
   if (i >= a->len) return 0;
-  st[4] = a->items[i];
-  st[2] = int_value(i + 1);
+  mv_store_counted(&st[4], a->items[i]);
+  mv_store_counted(&st[2], int_value(i + 1));
   return 1;
 }
 
@@ -17400,7 +17443,7 @@ int mrbbc_it_int(MV *st, int kind) {
   const int64_t i = int_of(&st[2]);
   if (kind == MRBBC_IT_TIMES ? i >= int_of(&st[0]) : kind == MRBBC_IT_DOWNTO ? i < int_of(&st[1]) : i > int_of(&st[1]))
     return 0;
-  st[4] = st[2];
+  mv_store_counted(&st[4], st[2]);
   st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
   return 1;
 }
@@ -17431,13 +17474,13 @@ int mrbbc_it_next(MV *st) {
       const MAry *a = ptr_of(&st[0]);  /* (read through ary_of by mrbbc_it_begin, as for it_ary_step) */
       if (i >= a->len) return 0;
       if (kind == MRBBC_IT_INJECT_INIT || kind == MRBBC_IT_INJECT) {
-        st[4] = st[7];
-        st[5] = a->items[i];
+        mv_store_counted(&st[4], st[7]);
+        mv_store_counted(&st[5], a->items[i]);
       } else {
-        st[4] = a->items[i];
+        mv_store_counted(&st[4], a->items[i]);
         st[5] = kind == MRBBC_IT_EACH_WITH_INDEX ? int_value(i) : st[1];
       }
-      st[2] = int_value(i + 1);
+      mv_store_counted(&st[2], int_value(i + 1));
       return 1;
     }
     case MRBBC_IT_TIMES:
@@ -17454,35 +17497,35 @@ int mrbbc_it_next(MV *st) {
     case MRBBC_IT_STEP2: {
       const int64_t to = int_of(&st[1]), by = int_of(&st[8]);
       if (by > 0 ? i > to : i < to) return 0;
-      st[4] = st[2];
+      mv_store_counted(&st[4], st[2]);
       /* the runtime's loop stops after the value whose next would overflow */
-      st[2] = (by > 0 ? i > INT64_MAX - by : i < INT64_MIN - by) ? nil_value() : int_value(i + by);
+      mv_store_counted(&st[2], (by > 0 ? i > INT64_MAX - by : i < INT64_MIN - by) ? nil_value() : int_value(i + by));
       return 1;
     }
     case MRBBC_IT_HASH_EACH: {
       const MAry *p = ptr_of(&st[1]);  /* (the runtime made it: never a literal of the lowered code) */
       if (2 * i >= p->len) return 0;
       if (int_of(&st[8])) {
-        st[4] = p->items[2 * i];
-        st[5] = p->items[2 * i + 1];
+        mv_store_counted(&st[4], p->items[2 * i]);
+        mv_store_counted(&st[5], p->items[2 * i + 1]);
       } else {
-        st[4] = new_ary_value(2);
+        mv_store_counted(&st[4], new_ary_value(2));
         mrbbc_ary_push(&st[4], &p->items[2 * i]);
         mrbbc_ary_push(&st[4], &p->items[2 * i + 1]);
       }
-      st[2] = int_value(i + 1);
+      mv_store_counted(&st[2], int_value(i + 1));
       return 1;
     }
     case MRBBC_IT_EACH_KEY:
     case MRBBC_IT_EACH_VALUE:
       if (i >= int_of(&st[8])) return 0;
       st[4] = kind == MRBBC_IT_EACH_VALUE ? hash_of(&st[0])->vals[i] : hash_of(&st[0])->keys[i];
-      st[2] = int_value(i + 1);
+      mv_store_counted(&st[2], int_value(i + 1));
       return 1;
     default:
       return (kind & IT_SRC) ? it_src_next(st, kind) : 0;
   }
-  st[4] = st[2];
+  mv_store_counted(&st[4], st[2]);
   st[2] = int_value(kind == MRBBC_IT_DOWNTO ? i - 1 : i + 1);
   return 1;
 }
@@ -17508,7 +17551,7 @@ void mrbbc_it_push_flt(MV *st, double d) {
     }
   }
 #endif
-  st[6] = flt_value(d);
+  mv_store_counted(&st[6], flt_value(d));
   mrbbc_ary_push(&st[7], &st[6]);
 }
 
@@ -17529,16 +17572,16 @@ int mrbbc_it_post(MV *st) {
       return 0;
     case MRBBC_IT_INJECT_INIT:
     case MRBBC_IT_INJECT:
-      st[7] = st[6];
+      mv_store_counted(&st[7], st[6]);
       return 0;
     case MRBBC_IT_SUM:
       if (tag_of(&st[6]) == MRBBC_INT && tag_of(&st[7]) == MRBBC_INT &&
           !__builtin_add_overflow(int_of(&st[7]), int_of(&st[6]), &total)) {
-        st[7] = int_value(total);
+        mv_store_counted(&st[7], int_value(total));
       } else {
         /* the + of the values, as the runtime's sum with a block (an Integer that overflows, a Float, a program's +) */
         mrbbc_binop(MRBBC_OP_ADD, &st[5], &st[7], &st[6]);
-        st[7] = st[5];
+        mv_store_counted(&st[7], st[5]);
       }
       return 0;
     case MRBBC_IT_COUNT:
@@ -17546,11 +17589,11 @@ int mrbbc_it_post(MV *st) {
       return 0;
     case MRBBC_IT_ANY:
       if (!truthy) return 0;
-      st[7] = bool_value(1);
+      mv_store_counted(&st[7], bool_value(1));
       return 1;
     case MRBBC_IT_ALL:
       if (truthy) return 0;
-      st[7] = bool_value(0);
+      mv_store_counted(&st[7], bool_value(0));
       return 1;
     default:
       return 0;
@@ -17586,23 +17629,23 @@ long mrbbc_it_vbegin(MV *st, const MV *recv, const MV *args, const MV *self, int
   if (!vrest_virtual(recv)) return mrbbc_it_begin(st, recv, args, self, kind);
   kind &= MRBBC_IT_PAIRS2 - 1;
   if (!it_ary_kind(kind)) return 0;
-  st[0] = *recv;
-  st[2] = int_value(0);
-  st[3] = *self;
-  st[8] = int_value(1);
-  st[9] = int_value(kind);
+  mv_store_counted(&st[0], *recv);
+  mv_store_counted(&st[2], int_value(0));
+  mv_store_counted(&st[3], *self);
+  mv_store_counted(&st[8], int_value(1));
+  mv_store_counted(&st[9], int_value(kind));
   switch (kind) {
     case MRBBC_IT_MAP: case MRBBC_IT_SELECT: case MRBBC_IT_REJECT:
-      st[7] = new_ary_value((long)int_of(recv));
+      mv_store_counted(&st[7], new_ary_value((long)int_of(recv)));
       break;
     case MRBBC_IT_EACH_WITH_INDEX: argc = 2; break;
     case MRBBC_IT_EACH_WITH_OBJECT: st[1] = args[0]; argc = 2; break;
     case MRBBC_IT_INJECT_INIT: st[7] = args[0]; argc = 2; break;
     case MRBBC_IT_INJECT:
-      st[7] = nil_value();
+      mv_store_counted(&st[7], nil_value());
       if (int_of(recv) > 0) {
-        st[7] = ext[1];
-        st[2] = int_value(1);
+        mv_store_counted(&st[7], ext[1]);
+        mv_store_counted(&st[2], int_value(1));
       }
       argc = 2;
       break;
@@ -17623,14 +17666,14 @@ int mrbbc_it_vstep(MV *st, const MV *ext) {
   if (i >= n) return 0;
   switch (it_kind(st)) {
     case MRBBC_IT_INJECT_INIT: case MRBBC_IT_INJECT:
-      st[4] = st[7];
-      st[5] = ext[1 + i];
+      mv_store_counted(&st[4], st[7]);
+      mv_store_counted(&st[5], ext[1 + i]);
       break;
     case MRBBC_IT_EACH_WITH_INDEX: st[4] = ext[1 + i]; st[5] = int_value(i); break;
     case MRBBC_IT_EACH_WITH_OBJECT: st[4] = ext[1 + i]; st[5] = st[1]; break;
     default: st[4] = ext[1 + i]; break;
   }
-  st[2] = int_value(i + 1);
+  mv_store_counted(&st[2], int_value(i + 1));
   return 1;
 }
 
@@ -18231,14 +18274,14 @@ void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk) {
   rc_push_item(&roots[1], *blk);
   rc_push_item(&roots[2], nil_value());  /* the maximum */
   rc_push_item(&roots[3], nil_value());  /* the block's value */
-  if (ary_of(&roots[0])->len > 0) roots[2] = ary_of(&roots[0])->items[0];
+  if (ary_of(&roots[0])->len > 0) mv_store_counted(&roots[2], ary_of(&roots[0])->items[0]);
   for (i = 1; i < ary_of(&roots[0])->len; i++) {
     rc_push_item(&roots[5], ary_of(&roots[0])->items[i]);  /* argv[1]: the element */
     rc_push_item(&roots[6], roots[2]);                      /* argv[2]: the maximum */
     mrbbc_yield(&roots[3], &roots[1], &roots[4], 2);
     if (mrbbc_unwinding()) break;
     if (tag_of(&roots[3]) != MRBBC_INT) mrbbc_raise("NotImplementedError", "Array#max block returning a non-Integer is not lowered yet");
-    if (int_of(&roots[3]) > 0) roots[2] = roots[5];
+    if (int_of(&roots[3]) > 0) mv_store_counted(&roots[2], roots[5]);
   }
   rc_push_item(dst, roots[2]);
   mrbbc_gc_leave(&frame);
@@ -18754,7 +18797,7 @@ void mrbbc_at_exit(MV *dst, const MV *blk) {
     at_exit_cap = cap;
   }
   mrbbc_gc_register(blk);
-  at_exit_blocks[at_exit_n++] = *blk;
+  rc_push_item(&at_exit_blocks[at_exit_n++], *blk);
   rc_push_item(dst, *blk);
 }
 
@@ -19715,9 +19758,9 @@ static void fd_file_open(MV *dst, const MV *args, long n, const MV *blk) {
     MrbbcCallError error;
     mrbbc_gc_enter(&yframe, y.roots, 5);
     mrbbc_error_roots(&yframe, &error, &error);
-    y.roots[0] = *blk;
+    mv_store_counted(&y.roots[0], *blk);
     y.roots[1] = nil_value();  /* argv[0], the block's self slot; the file is argv[1] */
-    y.roots[2] = roots[0];
+    mv_store_counted(&y.roots[2], roots[0]);
     y.status = 0;
     y.home = NULL;
     if (mrbbc_protect(fd_yield_body, &y, &error)) {
@@ -21580,7 +21623,7 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
   const char *cls = tag_of(recv) == MRBBC_CLS ? cls_of(recv)->name : "";
   mrbbc_gc_enter(&frame, roots, 3);
   rc_push_item(&roots[0], *recv);
-  for (i = 0; i < argc && i < 2; i++) roots[i + 1] = args[i];
+  for (i = 0; i < argc && i < 2; i++) mv_store_counted(&roots[i + 1], args[i]);
   if (strcmp(cls, "File") == 0 || strcmp(cls, "Dir") == 0 || strcmp(cls, "IO") == 0) {
     const char *path;
     /* read, binread, write and binwrite are IO's class methods, which File inherits: IO.read(path) is File.read(path) */
@@ -21891,10 +21934,10 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
   if (cc->o.args == NULL) return -ENOMEM;
   if (tag_of(&args[first]) == MRBBC_ARY) {
     cc->o.file = str_of(&ary_of(&args[first])->items[0])->p;
-    cc->o.args[0] = str_of(&ary_of(&args[first])->items[1])->p;
+    mv_store_counted(&cc->o.args[0], str_of(&ary_of(&args[first])->items[1])->p);
   } else {
     cc->o.file = str_of(&args[first])->p;
-    cc->o.args[0] = str_of(&args[first])->p;
+    mv_store_counted(&cc->o.args[0], str_of(&args[first])->p);
   }
   for (i = first + 1; i < n; i++) cc->o.args[i - first] = str_of(&args[i])->p;
   cc->name = cc->o.file;
@@ -22078,7 +22121,7 @@ static void open3_capture(MV *dst, const MV *args, long n, const MV *kwh, const 
   mrbbc_gc_enter(&frame, roots, 4);
   rc_push_item(&roots[0], new_str_enc(enc, cap.out != NULL ? cap.out : "", (long)cap.out_len));
   free(cap.out);
-  if (three) roots[1] = new_str_enc(enc, cap.err != NULL ? cap.err : "", (long)cap.err_len);
+  if (three) mv_store_counted(&roots[1], new_str_enc(enc, cap.err != NULL ? cap.err : "", (long)cap.err_len));
   free(cap.err);
   status_new(&roots[2], pid, raw);
   rc_push_item(&roots[3], new_ary_value(3));
@@ -22343,7 +22386,7 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
 void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv) {
   mrbbc_gc_enter(f, frame, n);
   mrbbc_method_frame(f);
-  frame[0] = argv[0];
+  rc_push_item(&frame[0], argv[0]);
 }
 
 /* the general case of mrbbc_method_enter_bind, out of line so that the common case saves no registers */
@@ -22361,8 +22404,8 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
    * arguments are written once, the other registers made nil, and the frame registered as mrbbc_method_enter does. */
   if (((ud >> 6) & 0x3fffUL) == 0 && kw == 0 && argc == (long)(ud & 0x3fUL) && argc < n) {
     long k;
-    frame[0] = argv[0];
-    for (k = 1; k <= argc; k++) frame[k] = argv[k];
+    rc_push_item(&frame[0], argv[0]);
+    for (k = 1; k <= argc; k++) rc_push_item(&frame[k], argv[k]);
     /* (k is opaque to the compiler, which would make the loop a call of memset: more than the few stores a frame needs) */
     for (; k + 1 < n; k += 2) {
       __asm__("" : "+r"(k));
@@ -22431,8 +22474,8 @@ void mrbbc_clo_own_top(const MV *blk) {
   if (gc_top == NULL || gc_top->own == NULL) return;
   c = clo_of(blk);
   if (c->frame != gc_top->base) return;
-  c->frame_o = gc_top->own;
-  c->home_o = gc_top->own;
+  own_store(&c->frame_o, gc_top->own);
+  own_store(&c->home_o, gc_top->own);
 }
 
 void mrbbc_blk_enter(const MV *blk) {
@@ -22457,10 +22500,10 @@ void mrbbc_clo_own_nested(const MV *blk, long nd) {
   c = clo_of(blk);
   if (c->frame != f->base) return;
   run = (Clo *)f->clo;
-  c->frame_o = f->own;
-  c->home_o = run->home_o;
-  c->disp_o[0] = run->frame_o;
-  for (k = 0; k < nd; k++) c->disp_o[k + 1] = run->disp_o[k];
+  own_store(&c->frame_o, f->own);
+  own_store(&c->home_o, run->home_o);
+  own_store(&c->disp_o[0], run->frame_o);
+  for (k = 0; k < nd; k++) own_store(&c->disp_o[k + 1], run->disp_o[k]);
 }
 
 void mrbbc_gc_leave(MrbbcGCFrame *f) { gc_top = f->prev; }
@@ -22517,16 +22560,16 @@ static void frame_close(MrbbcGCFrame *f) {
     Clo *c = clo_of(&ary_of(&list)->items[i]);
     if (c->frame == base) {
       c->frame = heap;
-      c->frame_o = heap;
+      own_store(&c->frame_o, heap);
     }
     if (c->home == base) {
       c->home = heap;
-      c->home_o = heap;
+      own_store(&c->home_o, heap);
     }
     for (k = 0; k < MRBBC_MAX_DEPTH; k++) {
       if (c->disp[k] == base) {
         c->disp[k] = heap;
-        c->disp_o[k] = heap;
+        own_store(&c->disp_o[k], heap);
       }
     }
   }
@@ -22617,7 +22660,7 @@ void mrbbc_ensure_save(MV *flag, MV *root, MrbbcCallError *dst, const MrbbcCallE
   MrbbcCallError copy;
   memcpy(&copy, src, sizeof copy);
   *dst = copy;
-  *root = copy.exception;
+  mv_store_counted(root, copy.exception);
   mrbbc_set_bool(flag, 1);
 }
 
@@ -22902,6 +22945,9 @@ static int rc_scope_obj;
 static const void **rc_edges;
 static size_t rc_edges_n, rc_edges_cap;
 static void rc_edge(const void *p) {
+  /* a class is not counted (its pointers are uncounted by policy: the class lives on as the constant or method that holds it,
+   * and tracing keeps it while it is reachable), so a frame or object that holds it is no edge the verifier checks */
+  if (HDR(p)->kind == GC_CLS) return;
   if (rc_edges_n == rc_edges_cap) {
     rc_edges_cap = rc_edges_cap == 0 ? 1024 : rc_edges_cap * 2;
     rc_edges = realloc(rc_edges, rc_edges_cap * sizeof *rc_edges);
@@ -22962,9 +23008,13 @@ static void rc_release_children(GCHdr *h, void *p) {
       break;
     case GC_CLO: {
       Clo *c = p;
+      long k;
       rc_dec_value(c->self);
       rc_dec_value(c->mproc);
       rc_dec_value(c->cdata);
+      rc_dec_ptr(c->frame_o);
+      rc_dec_ptr(c->home_o);
+      for (k = 0; k < MRBBC_MAX_DEPTH; k++) rc_dec_ptr(c->disp_o[k]);
       break;
     }
     default: break;
@@ -23151,9 +23201,15 @@ static void traverse(const void *p) {
 #if RC_VERIFY_ON
       rc_scope_obj = 0;
 #endif
+#if RC_VERIFY_ON
+      rc_scope_obj = 1;  /* the frame owners are counted (own_store); the class and alias pointers below are not */
+#endif
       mark_obj(c->frame_o);
       mark_obj(c->home_o);
       for (k = 0; k < MRBBC_MAX_DEPTH; k++) mark_obj(c->disp_o[k]);
+#if RC_VERIFY_ON
+      rc_scope_obj = 0;
+#endif
       mark_obj(c->malias);
       mark_obj(c->mowner);
       mark_obj(c->mdm_owner);
@@ -23230,11 +23286,33 @@ MRBBC_NO_ASAN static void scan_c_stack(void) {
 #else
 /* The frames the lowered functions registered (mrbbc_gc_enter), each with the argument vector of its last splat call, and
  * the values the helpers protect while they allocate (gc_protect). */
+#if RC_VERIFY_ON
+/* The frames scanned in this collection: a fiber's chain runs into its resumer's frames, which ctx_mark scans again, and
+ * a reference in a frame is one edge however many chains reach it. */
+static const MrbbcGCFrame **rc_seen_frames;
+static size_t rc_seen_n, rc_seen_cap;
+static int rc_frame_seen(const MrbbcGCFrame *f) {
+  size_t i;
+  for (i = 0; i < rc_seen_n; i++)
+    if (rc_seen_frames[i] == f) return 1;
+  if (rc_seen_n == rc_seen_cap) {
+    rc_seen_cap = rc_seen_cap == 0 ? 64 : rc_seen_cap * 2;
+    rc_seen_frames = realloc(rc_seen_frames, rc_seen_cap * sizeof *rc_seen_frames);
+    if (rc_seen_frames == NULL) abort();
+  }
+  rc_seen_frames[rc_seen_n++] = f;
+  return 0;
+}
+#endif
 static void scan_frames(const MrbbcGCFrame *top, const MV *const *prot, int prot_n) {
   const MrbbcGCFrame *f;
   int i;
   for (f = top; f != NULL; f = f->prev) {
     long k;
+#if RC_VERIFY_ON
+    /* the rest of the chain (its prev links) was scanned with f: no second edge for its references */
+    if (rc_frame_seen(f)) break;
+#endif
 #if RC_ROOTS_ON
     rc_scope_obj = 1;  /* a frame's references are counted too (MRBBC_RC_ROOTS): the verifier checks them as edges */
 #endif
@@ -23277,8 +23355,16 @@ static void mark_error_roots(const MrbbcGCFrame *top) {
 static MV *gc_registered = NULL;
 static size_t gc_registered_n = 0, gc_registered_cap = 0;
 
+/* the collection being marked (mark_roots bumps it): a context is scanned once per collection. Reached twice (the root as a
+ * resumer and as the root of a fiber's chain, or a resumed fiber through its record), its frames would be scanned twice, and
+ * the verifier would count each of their heap edges twice. */
+static unsigned ctx_mark_epoch;
 static void mark_roots(void) {
   size_t i;
+  ctx_mark_epoch++;
+#if RC_VERIFY_ON
+  rc_seen_n = 0;  /* the frames scanned by this collection only */
+#endif
   mark_obj(object_cls());
   mark_obj(basic_cls);
   for (i = 0; i < (size_t)BC_COUNT; i++) mark_obj(bcls[i]);
@@ -23559,7 +23645,7 @@ void mrbbc_gc_register(const MV *v) {
     gc_registered = p;
     gc_registered_cap = cap;
   }
-  gc_registered[gc_registered_n++] = *v;
+  rc_push_item(&gc_registered[gc_registered_n++], *v);
 }
 
 void mrbbc_gc_unregister(const MV *v) {
@@ -24095,8 +24181,8 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   error->exception = nil_value();
   errinfo_setup();
   mrbbc_gc_enter(&saved_frame, saved_value, 2);
-  saved_value[0] = unwind_value;
-  saved_value[1] = errinfo_cur;
+  rc_push_item(&saved_value[0], unwind_value);
+  rc_push_item(&saved_value[1], errinfo_cur);
   previous_errinfo_n = errinfo_n;
   guard.error = error;
   guard.buffers = NULL;
@@ -24257,6 +24343,7 @@ typedef struct ExecCtx {
                             * fiber entered by a transfer) */
   struct Fiber *fiber;     /* the Fiber record; for the root, the one Fiber.current made (NULL before) */
   int state;               /* FIBER_RUNNING, ... (mruby's statuses) */
+  unsigned mark_epoch;     /* the collection that last scanned this context (ctx_mark: scanned once per collection) */
   MV xfer;                 /* the value the switch that enters this context passes it */
 #if MRBBC_FIBER_ASAN
   const void *asan_bottom;
@@ -24351,11 +24438,11 @@ void mrbbc_clo_open_nested(const MV *blk, const MV *recv, long nd) {
   if (tag_of(blk) != MRBBC_BLK || clo_open_safe(recv)) return;
   if (nd < 0 || nd > MRBBC_MAX_DEPTH) mrbbc_raise("ArgumentError", "a block's disp is out of range");
   c = clo_of(blk);
-  if ((o = clo_open_frame(blk, c->frame)) != NULL) c->frame_o = o;
-  if (c->home != c->frame && (o = clo_open_frame(blk, c->home)) != NULL) c->home_o = o;
-  if (c->home == c->frame) c->home_o = c->frame_o;
+  if ((o = clo_open_frame(blk, c->frame)) != NULL) own_store(&c->frame_o, o);
+  if (c->home != c->frame && (o = clo_open_frame(blk, c->home)) != NULL) own_store(&c->home_o, o);
+  if (c->home == c->frame) own_store(&c->home_o, c->frame_o);
   for (k = 0; k < nd; k++) {
-    if ((o = clo_open_frame(blk, c->disp[k])) != NULL) c->disp_o[k] = o;
+    if ((o = clo_open_frame(blk, c->disp[k])) != NULL) own_store(&c->disp_o[k], o);
   }
 }
 static ExecCtx *switch_from; /* the context the last switch left (ASan's fiber annotations) */
@@ -24543,8 +24630,10 @@ static void *fiber_stack_hi(void) {
 #endif
 
 /* The roots of a context that is switched out. */
-static void ctx_mark(const ExecCtx *c) {
+static void ctx_mark(ExecCtx *c) {
   long i;
+  if (c->mark_epoch == ctx_mark_epoch) return;
+  c->mark_epoch = ctx_mark_epoch;
   mark_error_roots(c->gc_top);
   mark_value(&c->unwind_value);
   mark_value(&c->xfer);
@@ -24563,7 +24652,7 @@ static void ctx_mark(const ExecCtx *c) {
 }
 
 static void fiber_mark_contexts(void) {
-  const ExecCtx *c;
+  ExecCtx *c;
   if (cur_ctx->fiber != NULL) mark_value(&cur_ctx->fiber->obj);
   for (c = cur_ctx->resumer; c != NULL; c = c->resumer) {
     ctx_mark(c);
@@ -24665,7 +24754,7 @@ static void fiber_body(void *data) {
   long argc = f->xfer_argc, i;
   mrbbc_gc_enter(&frame, roots, 17);
   rc_push_item(&roots[0], f->block);
-  for (i = 0; i < argc; i++) roots[3 + i] = ary_of(&f->xfer)->items[i];
+  for (i = 0; i < argc; i++) mv_store_counted(&roots[3 + i], ary_of(&f->xfer)->items[i]);
   f->xfer = nil_value();
   mrbbc_yield(&roots[1], &roots[0], &roots[2], argc);
   if (unwind_pending) {
@@ -24802,8 +24891,8 @@ static void fiber_ctx_init(Fiber *f) {
     uint32_t *sp = (uint32_t *)(top - WORDS * 4);
     int i;
     for (i = 0; i < WORDS; i++) sp[i] = 0;
-    sp[VFP_WORDS + 1] = (uint32_t)(uintptr_t)fiber_main;
-    sp[VFP_WORDS + 9] = (uint32_t)(uintptr_t)mrbbc_ctx_start;
+    mv_store_counted(&sp[VFP_WORDS + 1], (uint32_t)(uintptr_t)fiber_main);
+    mv_store_counted(&sp[VFP_WORDS + 9], (uint32_t)(uintptr_t)mrbbc_ctx_start);
     f->ctx.sp = sp;
   }
 #else
@@ -25866,7 +25955,7 @@ static void str_sub_core(MV *dst, const MV *recv, const MV *pat, const MV *repl,
   rc_push_item(&roots[1], new_str_enc(enc, str_of(recv)->p, str_of(recv)->len));  /* the subject */
   rc_push_item(&roots[2], nil_value());
   rxv = pattern_regexp(pat, &roots[2]);
-  if (rxv == pat) roots[2] = *pat;
+  if (rxv == pat) mv_store_counted(&roots[2], *pat);
   rxv = &roots[2];
   rc_push_item(&roots[3], blk ? *blk : nil_value());
   rc_push_item(&roots[4], nil_value());  /* argv[0] of a yield: the receiver slot; argv[1]: roots[5] */
@@ -25945,7 +26034,7 @@ static void str_scan_blk(MV *dst, const MV *recv, const MV *pat, const MV *blk) 
   rc_push_item(&roots[1], new_str_enc(enc, str_of(recv)->p, str_of(recv)->len));
   rc_push_item(&roots[2], nil_value());
   rxv = pattern_regexp(pat, &roots[2]);
-  if (rxv == pat) roots[2] = *pat;
+  if (rxv == pat) mv_store_counted(&roots[2], *pat);
   rxv = &roots[2];
   rc_push_item(&roots[3], *blk);
   rc_push_item(&roots[4], nil_value());
@@ -26257,7 +26346,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
     if (tag_of(splat) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "a splat of this kind is not lowered yet");
     nargs = ary_of(splat)->len;
     if (nargs > 16) mrbbc_raise("NotImplementedError", "a splat of more than 16 arguments is not lowered yet");
-    for (i = 0; i < nargs; i++) spread[i] = ary_of(splat)->items[i];
+    for (i = 0; i < nargs; i++) rc_push_item(&spread[i], ary_of(splat)->items[i]);
     args = spread;
   }
   if (is_set(recv)) {
@@ -26396,8 +26485,8 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       MV idx;
       if (time_class_p(recv) && nargs == 1) {
         MV v[2];
-        v[0] = *recv;
-        v[1] = args[0];
+        mv_store_counted(&v[0], *recv);
+        mv_store_counted(&v[1], args[0]);
         mrbbc_time_send(dst, v, 1, 0, "at");
         return;
       }
@@ -27229,7 +27318,7 @@ static void caller_list(MV *dst, const MV *args, long nargs, int locations) {
   rc_push_item(&roots[0], new_ary_value(1));
   if (len > 0) {
     if (locations) location_new(&roots[1]);
-    else roots[1] = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
+    else mv_store_counted(&roots[1], new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname)));
     mrbbc_ary_push(&roots[0], &roots[1]);
   }
   rc_push_item(dst, roots[0]);
@@ -27909,7 +27998,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     MrbbcGCFrame sframe;
     mrbbc_gc_enter(&sframe, sp, 2);
     if (enum_multi_block(&sp[1], recv, blk)) {
-      sp[0] = *recv;
+      mv_store_counted(&sp[0], *recv);
       mrbbc_blk_misc(dst, &sp[0], &sp[1], args, nargs, which);
       mrbbc_gc_leave(&sframe);
       return;
@@ -28761,7 +28850,7 @@ void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, 
     rc_push_item(&r[2], enum_elements(&r[0], names[kind]));
   }
   if (hash_out) mrbbc_hash_new(&r[3], 0);
-  else r[3] = new_ary_value(0);
+  else rc_push_item(&r[3], new_ary_value(0));
   rc_push_item(&r[4], nil_value()); /* argv[0] of a yield; the element is r[5], the index r[6] */
   for (i = 0; i < ary_of(&r[2])->len; i++) {
     int keep;
@@ -29235,7 +29324,7 @@ static void uri_init(void) {
     rc_push_item(&roots[0], ptr_value(MRBBC_CLS, uri_cls[k]));
     rc_push_item(&roots[1], nil_value());
     for (i = 0; i < sizeof ports / sizeof ports[0]; i++)
-      if (ports[i].k == k) roots[1] = int_value(ports[i].port);
+      if (ports[i].k == k) mv_store_counted(&roots[1], int_value(ports[i].port));
     mrbbc_setconst(&roots[0], "DEFAULT_PORT", &roots[1]);
   }
   {
@@ -29622,8 +29711,8 @@ static void uri_parse(MV *dst, const MV *str) {
       rc_push_item(&roots[UP_HOST], uri_group(re, region, p, "host"));
       rc_push_item(&roots[UP_PORT], uri_group(re, region, p, "port"));
       rc_push_item(&roots[UP_PATH], uri_group(re, region, p, "path_abempty"));
-      if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_absolute");
-      if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_empty");
+      if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) mv_store_counted(&roots[UP_PATH], uri_group(re, region, p, "path_absolute"));
+      if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) mv_store_counted(&roots[UP_PATH], uri_group(re, region, p, "path_empty"));
     }
   } else {
     re = uri_rx(URX_REL);
@@ -29638,9 +29727,9 @@ static void uri_parse(MV *dst, const MV *str) {
     rc_push_item(&roots[UP_HOST], uri_group(re, region, p, "host"));
     rc_push_item(&roots[UP_PORT], uri_group(re, region, p, "port"));
     rc_push_item(&roots[UP_PATH], uri_group(re, region, p, "path_abempty"));
-    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_absolute");
-    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_noscheme");
-    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) roots[UP_PATH] = uri_group(re, region, p, "path_empty");
+    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) mv_store_counted(&roots[UP_PATH], uri_group(re, region, p, "path_absolute"));
+    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) mv_store_counted(&roots[UP_PATH], uri_group(re, region, p, "path_noscheme"));
+    if (tag_of(&roots[UP_PATH]) == MRBBC_NIL) mv_store_counted(&roots[UP_PATH], uri_group(re, region, p, "path_empty"));
     rc_push_item(&roots[UP_QUERY], uri_group(re, region, p, "query"));
     rc_push_item(&roots[UP_FRAGMENT], uri_group(re, region, p, "fragment"));
   }
@@ -29953,7 +30042,7 @@ static void uri_merge(MV *dst, const MV *u, const MV *oth) {
     /* set_authority(user, password, host, port || default_port), then the reference's path */
     for (i = UI_USER; i <= UI_PORT; i++) {
       rc_push_item(&r[3], uri_get(&r[1], i));
-      if (i == UI_PORT && tag_of(&r[3]) == MRBBC_NIL) r[3] = uri_default_port(uri_kind(&r[2]));
+      if (i == UI_PORT && tag_of(&r[3]) == MRBBC_NIL) rc_push_item(&r[3], uri_default_port(uri_kind(&r[2])));
       uri_put(&r[2], i, &r[3]);
     }
     rc_push_item(&r[3], uri_get(&r[1], UI_PATH));
@@ -31319,8 +31408,8 @@ static void lock_synchronize(MV *dst, const MV *lock, const MV *blk) {
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ThreadError", "must be called with a block");
   mrbbc_gc_enter(&frame, call.roots, 5);
   mrbbc_error_roots(&frame, &error, &error);
-  call.roots[0] = *blk;
-  call.roots[4] = *lock;
+  mv_store_counted(&call.roots[0], *blk);
+  mv_store_counted(&call.roots[4], *lock);
   call.status = 0;
   call.home = NULL;
   mrbbc_blk_args(&call.roots[1], &call.roots[0]);
