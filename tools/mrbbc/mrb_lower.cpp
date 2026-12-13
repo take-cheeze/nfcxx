@@ -5097,13 +5097,15 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
   c.typed_params = params;
 }
 
-// The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
-int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
-  if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
-  if (sh.instance_defs.count(&c.irep) == 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
+// The method number a self call of name in the caller binds to with no lookup, under the proof given by disabled,
+// no_subclass and no_bind (direct_static_prepare's fields), or -1.
+int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name, bool disabled,
+                        const std::set<std::string> &no_subclass, const std::set<std::string> &no_bind) {
+  if (disabled || c.kind != Kind::Method || g_module_mode) return -1;
+  if (sh.instance_defs.count(&c.irep) == 0 || sh.native_names.count(name) != 0 || no_bind.count(name) != 0) return -1;
   const auto caller = sh.lexical.find(&c.irep);
   if (caller == sh.lexical.end() || caller->second.empty()) return -1;
-  if (sh.direct_no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
+  if (no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
   // the numbers emit_method_branches tests for the name
   std::set<int> ids;
   const auto named = sh.methods_named.find(name);
@@ -5122,6 +5124,46 @@ int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name
   const auto home = sh.lexical.find(body);
   if (home == sh.lexical.end() || home->second != caller->second) return -1;
   return m;
+}
+
+int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
+  if (!g_direct_static_sends) return -1;
+  return direct_target_under(sh, c, name, sh.direct_disabled, sh.direct_no_subclass, sh.direct_no_bind);
+}
+
+// ARG_SHAPES (bc2cpp's codegen_arg_shapes.rb): a self call with a literal block, or to a target with a `&blk` or rest
+// parameter, binds direct under direct_static_prepare's proof with no flag. Soundness: that proof runs on a copy of
+// the Shared (g_shape_proof), so the flag's fields and their readers (g_new_safe, typed natives) are unchanged; a
+// splat (n = 15) stays on dispatch, its length not being proven.
+struct DirectProof {
+  bool disabled = true;  // until shape_proof_prepare has run on the module
+  std::set<std::string> no_subclass, no_bind;
+};
+DirectProof g_shape_proof;
+
+void shape_proof_prepare(const mrb::Irep &root) {
+  Shared scan;
+  direct_static_prepare(scan, root);
+  g_shape_proof = DirectProof{scan.direct_disabled, std::move(scan.direct_no_subclass), std::move(scan.direct_no_bind)};
+}
+
+// The count is checked here, as mrbbc_find's check_arity does for the lookup this form skips: a count the callee does not
+// take (or any keyword) stays on dispatch, which raises the ArgumentError.
+int arg_shape_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  if (n == 15 || k != 0) return -1;
+  const DirectProof &p = g_shape_proof;
+  const int m = direct_target_under(sh, c, name, p.disabled, p.no_subclass, p.no_bind);
+  if (m < 0) return -1;
+  Params bp;
+  if (!body_params(*sh.methods[m], bp) || bp.kd != 0 || bp.kdict) return -1;
+  if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;
+  if (!has_blk && bp.rest == 0 && !bp.blk) return -1;
+  return m;
+}
+
+// The direct form of a self send: --direct-static-sends binds every one, otherwise ARG_SHAPES binds the shapes.
+int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  return g_direct_static_sends ? direct_static_target(sh, c, name) : arg_shape_target(sh, c, name, n, k, has_blk);
 }
 
 // The typed native's direct call (typed_direct_prepare): nfcx_shim_<symbol>(ret, self, args...) with each argument unboxed by
@@ -5764,7 +5806,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
   const unsigned blk_reg = block_reg(a, n, k);
-  const int direct_m = dispatch && mode == SendMode::kSelf ? direct_static_target(sh, c, name) : -1;
+  const int direct_m = dispatch && mode == SendMode::kSelf ? direct_self_target(sh, c, name, n, k, has_blk) : -1;
   const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic && direct_m < 0;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
@@ -16765,7 +16807,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
-        const int direct_m = direct_static_target(sh, c, name);
+        const int direct_m = direct_self_target(sh, c, name, n, k, in.op == mrb::OP_SSENDB);
         bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
         if (g_shared_dispatch && g_no_ic && direct_m < 0) {
@@ -18646,6 +18688,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
   std::vector<std::string> owner_rows;
   std::vector<std::string> *owner_out = owners != nullptr ? owners : (options.world_methods.empty() ? nullptr : &owner_rows);
@@ -18734,6 +18777,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
   bool no_complex = false;
   if (sh.gems != nullptr) {
@@ -18939,6 +18983,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = g_method_base + static_cast<int>(m);
