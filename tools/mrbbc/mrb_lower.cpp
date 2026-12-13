@@ -4732,6 +4732,79 @@ bool literal_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, st
   return true;
 }
 
+// The loads that set reg on every path to the call insns[idx] (defs: their indices): false when a path reaches the
+// entry (a parameter, unset), a catch handler (the program has any: a path can enter it from any instruction), or any
+// other write of reg or of a lower register, which could be a multi-register write. A superset of the paths (the
+// fall-through of a jump) only adds defs, so it is sound. The same proof as bc2cpp's names_at
+// (tools/bc2cpp/block_self_world.rb), whose computed send refuses a name it cannot prove.
+bool reaching_loads(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg,
+                    std::vector<std::size_t> &defs) {
+  if (!irep.catches.empty()) return false;
+  std::map<std::size_t, std::size_t> index_of_pc;
+  for (std::size_t i = 0; i < insns.size(); ++i) index_of_pc[insns[i].pc] = i;
+  // jumps_to[j]: the jump instructions that land on insns[j]
+  std::vector<std::vector<std::size_t>> jumps_to(insns.size());
+  for (std::size_t p = 0; p < insns.size(); ++p) {
+    const mrb::Insn &jp = insns[p];
+    if (!is_jump_op(jp.op)) continue;
+    const std::uint32_t off = (jp.op == mrb::OP_JMP || jp.op == mrb::OP_JMPUW) ? jp.args.at(0) : jp.args.at(1);
+    const auto it = index_of_pc.find(jump_target(jp, s16(off)));
+    if (it != index_of_pc.end()) jumps_to[it->second].push_back(p);
+  }
+  std::vector<bool> seen(insns.size(), false);
+  std::vector<std::size_t> todo{idx};  // instructions whose predecessors are still to be read
+  while (!todo.empty()) {
+    const std::size_t j = todo.back();
+    todo.pop_back();
+    if (j == 0) return false;
+    std::vector<std::size_t> preds = jumps_to[j];
+    preds.push_back(j - 1);
+    for (const std::size_t p : preds) {
+      if (seen[p]) continue;
+      seen[p] = true;
+      const mrb::Insn &w = insns[p];
+      if (is_jump_op(w.op) || ext_prefix(w) || w.args.empty() || w.args[0] > reg) {
+        todo.push_back(p);
+        continue;
+      }
+      if (w.args[0] != reg) return false;
+      defs.push_back(p);
+    }
+  }
+  return !defs.empty();
+}
+
+// The Symbol and String names reg holds at the call insns[idx] when every load that reaches it is one of them
+// (`obj.send(flag ? :a : :b)`): the names of reaching_loads' defs, else false.
+bool reaching_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg,
+                    std::set<std::string> &names) {
+  std::vector<std::size_t> defs;
+  if (!reaching_loads(irep, insns, idx, reg, defs)) return false;
+  for (const std::size_t p : defs) {
+    const mrb::Insn &w = insns[p];
+    if (w.op == mrb::OP_LOADSYM) {
+      names.insert(sym_at(irep, w.args.at(1), w.pc));
+    } else if (w.op == mrb::OP_STRING || w.op == mrb::OP_FSTRING) {
+      const mrb::Pool &k = pool_at(irep, w.args.at(1), w.pc);
+      if (k.kind != mrb::Pool::Kind::Str) return false;
+      names.insert(k.s);
+    } else {
+      return false;
+    }
+  }
+  return !names.empty();
+}
+
+// Whether the receiver of the call insns[idx] in R[reg] is self on every path: every load that reaches it is LOADSELF.
+bool reaching_self(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg) {
+  std::vector<std::size_t> defs;
+  if (!reaching_loads(irep, insns, idx, reg, defs)) return false;
+  for (const std::size_t p : defs) {
+    if (insns[p].op != mrb::OP_LOADSELF) return false;
+  }
+  return true;
+}
+
 // Moves the arguments of a send down one register (R[a+2] .. R[a+n] and the block after them to R[a+1] ..), over its name: a
 // call of n counts the name, so after the move the call is of the method with receiver R[a] and n-1 arguments.
 void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
@@ -6560,6 +6633,43 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     drop_name(c, a, n, has_blk);
     lower_send(c, sh, in, literal, a, n - 1, 0, has_blk, mode);
     return;
+  }
+  // A self call whose name is one of a few literal names: each branch is the direct self call of that name. Soundness:
+  // the names are exhaustive (reaching_loads: every value reaching the send is a LOADSYM or STRING of a name in the
+  // set, the rule bc2cpp's names_at applies, tools/bc2cpp/block_self_world.rb), so the last branch is unreachable
+  // (mrbbc_send_fail_dyn). Each branch is the send of that name to self, bound by direct_static_target's proof; a name
+  // the program does not define (sh.defined) keeps the lookup, as does a rebinder. Only when every name binds; else the
+  // send keeps the lookup below. Off unless --direct-static-sends, which direct_static_target needs. No block: a block
+  // site is per send.
+  // (an SSEND's receiver is self; a SEND's is a LOADSELF on every path)
+  const bool self_call = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSENDB;
+  std::set<std::string> static_names;
+  if (!has_blk && (self_call || reaching_self(irep, insns, idx, a)) &&
+      reaching_names(irep, insns, idx, a + 1, static_names) && static_names.size() <= 8) {
+    bool all_direct = true;
+    for (const std::string &s : static_names)
+      all_direct = all_direct && sh.defined.count(s) != 0 && direct_static_target(sh, c, s) >= 0;
+    if (all_direct) {
+      c.line("(copy " + vsize() + " " + c.reg(a) + " " + c.reg(0) + ")");
+      const std::string slot = c.uniq();
+      c.add_slot(slot, kV());
+      c.line("(copy " + vsize() + " $\"" + slot + "\" " + c.reg(a + 1) + ")");
+      std::size_t open = 0;
+      for (const std::string &s : static_names) {
+        const std::string t = c.fresh(), hit = c.fresh();
+        c.line("(let " + t + " int (call int &\"mrbbc_name_is\" $\"" + slot + "\" @\"" + symbol_data(sh, s) + "\"))");
+        c.line("(let " + hit + " bool (eq int " + t + " (const int 1)))");
+        c.line("(if " + hit + " (then");
+        emit_gem_guard(c, c.reg(a), s);
+        drop_name(c, a, n, false);
+        lower_send(c, sh, in, s, a, n - 1, 0, false, SendMode::kSelf, c.uniq());
+        c.line(") (else");
+        ++open;
+      }
+      c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int 0)))");
+      for (std::size_t i = 0; i < open; ++i) c.line("))");
+      return;
+    }
   }
   if (has_blk) {
     const std::string slot = c.uniq();
