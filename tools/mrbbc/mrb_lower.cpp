@@ -300,6 +300,8 @@ struct Shared {
   std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
   std::set<std::string> program_syms;            // every symbol of the module's ireps (gem layers: names for dynamic sends)
   const std::vector<std::string> *dbg_filenames = nullptr;
+  std::vector<std::string> def_names;            // parallel tables for mrbbc_def_table_slice
+  std::string def_info;
   std::ostringstream data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
   std::map<std::string, int> sym_ids;            // LowerOptions::sym_ids: a name -> its number of first use (sym_arg)
@@ -1923,29 +1925,27 @@ struct DefRow {
 bool def_row_fits(const DefRow &r) {
   return r.id >= 0 && r.id < 0x4000 && r.flags >= 0 && r.flags < 4 && r.min >= 0 && r.min < 128 && r.max >= -1 && r.max < 128;
 }
-// The operands of mrbbc_def_table for rows: a static array of the names' addresses and a data item of 4 bytes per
-// row (the number and flags as a little-endian 16-bit word, then min and max). A boot-time loop over a table is smaller
-// than a call per def.
+// Keep the definition sites separate, but put their rows in one array pair so consecutive installations can share a run.
 std::string def_table(Shared &sh, const std::vector<DefRow> &rows) {
-  const std::string n = std::to_string(sh.serial++);
-  std::string info;
-  std::ostringstream names;
-  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
-  names << "(global \"mrbbc_defn" << n << "\" (const (array " << rows.size() << " (ptr char))) " << rows.size() * pb << " " << pb
-        << " (static) (init";
-  for (std::size_t i = 0; i < rows.size(); ++i) {
-    const DefRow &r = rows[i];
+  const std::size_t start = sh.def_names.size();
+  for (const DefRow &r : rows) {
+    sh.def_names.push_back(symbol_data(sh, r.name));
     const unsigned w = static_cast<unsigned>(r.id) | static_cast<unsigned>(r.flags) << 14;
-    info += static_cast<char>(w & 0xff);
-    info += static_cast<char>(w >> 8);
-    info += static_cast<char>(static_cast<signed char>(r.min));
-    info += static_cast<char>(static_cast<signed char>(r.max));
-    names << " (addr " << i * pb << " (ptr char) @\"" << symbol_data(sh, r.name) << "\" 0)";
+    sh.def_info += static_cast<char>(w & 0xff);
+    sh.def_info += static_cast<char>(w >> 8);
+    sh.def_info += static_cast<char>(static_cast<signed char>(r.min));
+    sh.def_info += static_cast<char>(static_cast<signed char>(r.max));
   }
-  names << "))\n";
-  sh.data << names.str();
-  add_data(sh, "mrbbc_defi" + n, info);
-  return "@\"mrbbc_defn" + n + "\" @\"mrbbc_defi" + n + "\" (const long " + std::to_string(rows.size()) + ")";
+  return "@\"mrbbc_defn\" @\"mrbbc_defi\" (const long " + std::to_string(start) + ") (const long " + std::to_string(rows.size()) + ")";
+}
+
+void emit_name_items(Shared &sh, const std::string &name, const std::vector<std::string> &items) {
+  if (items.empty()) return;
+  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
+  sh.data << "(global \"" << name << "\" (const (array " << items.size() << " (ptr char))) " << items.size() * pb
+          << " " << pb << " (static) (init";
+  for (std::size_t i = 0; i < items.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << items[i] << "\" 0)";
+  sh.data << "))\n";
 }
 
 // A static table of names (the mrbgem layers' tables, mrbbc_gem_tables): a constant array of the addresses of their
@@ -4851,7 +4851,7 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
     const std::string mname = sh.method_names.at(&body);
     const std::vector<DefRow> rows{{mname, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
                                     bp.rest != 0 ? -1L : bp.len(), static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)}};
-    c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int 0)))");
+    c.line("(eval (call void &\"mrbbc_def_table_slice\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int 0)))");
     c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(a) + " " + sym_arg(sh, mname) + "))");
     return;
   }
@@ -15619,7 +15619,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           const std::size_t j = in.op == mrb::OP_TDEF || sdef_run ? def_run(idx, rows) : idx + 1;
           // a single def too: the runtime keeps a table's rows in static data (a run node, not a method entry per def)
           if (def_row_fits(rows[0])) {
-            c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " " +
+            c.line("(eval (call void &\"mrbbc_def_table_slice\" " + c.reg(0) + " " + def_table(sh, rows) + " " +
                    (how == 4 ? c.reg(0) : std::string("$\"visibility\"")) + " (const int " + num(how) + ")))");
             if (!reg_overwritten(j, x[0]))
               c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_arg(sh, rows.back().name) + "))");
@@ -16250,7 +16250,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           bool fits = !rows.empty();
           for (const DefRow &r : rows) fits = fits && def_row_fits(r);
           if (fits) {
-            c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int " +
+            c.line("(eval (call void &\"mrbbc_def_table_slice\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int " +
                    (singleton ? "1" : "0") + ")))");
             store_tag(c, c.reg(x[0]), kTagNil);
             break;
@@ -19224,13 +19224,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.param_shapes) param_shapes_data(sh);
   if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
-  if (!sh.lit_names.empty()) {
-    const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
-    sh.data << "(global \"mrbbc_litnames\" (const (array " << sh.lit_names.size() << " (ptr char))) " << sh.lit_names.size() * pb
-            << " " << pb << " (static) (init";
-    for (std::size_t i = 0; i < sh.lit_names.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << sh.lit_names[i] << "\" 0)";
-    sh.data << "))\n";
-  }
+  emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
+  emit_name_items(sh, "mrbbc_defn", sh.def_names);
+  if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);
   emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);

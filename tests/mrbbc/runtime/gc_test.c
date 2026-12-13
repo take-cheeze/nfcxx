@@ -178,6 +178,26 @@ static void body(MV *ret) {
 
   owned_frames();
   many_symbols();
+  /* The second slice shares a run, but a skipped definition or a visibility change must break it. */
+  {
+    static const char *const methods[] = {"slice_a", "slice_b", "skipped", "slice_c", "slice_d"};
+    static const unsigned char info[] = {1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0};
+    mrbbc_gc_set_threshold(1L << 30);
+    mrbbc_int_new(&v, 0);
+    mrbbc_def_table_slice(&cls, methods, info, 0, 1, &v, 0);
+    before = mrbbc_gc_count();
+    mrbbc_def_table_slice(&cls, methods, info, 1, 1, &v, 0);
+    check(mrbbc_gc_count() == before, "adjacent definitions share one run", mrbbc_gc_count() - before);
+    mrbbc_def_table_slice(&cls, methods, info, 3, 1, &v, 0);
+    mrbbc_int_new(&v, 1);
+    mrbbc_def_table_slice(&cls, methods, info, 4, 1, &v, 0);
+    check(mrbbc_gc_count() == before + 2, "gaps and visibility changes start runs", mrbbc_gc_count() - before);
+    mrbbc_gc_collect();
+    check(mrbbc_find(&o, "slice_b", 0, 0) == 2, "the merged method survives collection", 0);
+    check(!mrbbc_responds(&o, "skipped"), "a skipped definition stays absent", 0);
+    check(mrbbc_find(&o, "slice_c", 0, 0) == 4, "a later slice reads its own row", 0);
+  }
+
   mrbbc_gc_set_threshold(0);
   mrbbc_gc_leave(&gf);
 }
