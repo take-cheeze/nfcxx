@@ -16,7 +16,7 @@ end
 
 class Child < Base
   def describe
-    [self.class.name, super.size]
+    [self.class.to_s, super.size]
   end
 end
 
