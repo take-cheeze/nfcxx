@@ -5156,6 +5156,22 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
   c.typed_params = params;
 }
 
+bool class_chain(const Shared &sh, const std::string &start, std::vector<std::string> &chain);
+std::string world_name(const std::string &cref);
+
+// on_caller_chain: whether the class home (a method's lexical scope) is on the instance chain of the class caller: the table's when
+// it was given (names as the table spells them), else the program's (class_chain). Unknown chains answer no.
+bool on_caller_chain(const Shared &sh, const std::string &caller, const std::string &home) {
+  if (sh.has_world) {
+    const auto chain = sh.world_chain.find(world_name(caller));
+    if (chain == sh.world_chain.end()) return false;
+    return std::find(chain->second.begin(), chain->second.end(), world_name(home)) != chain->second.end();
+  }
+  std::vector<std::string> chain;
+  if (!class_chain(sh, caller, chain)) return false;
+  return std::find(chain.begin(), chain.end(), home) != chain.end();
+}
+
 // The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
 int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
   if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
@@ -5178,8 +5194,11 @@ int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name
   if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || m == sh.dm_id || sh.accessors.count(m) != 0) return -1;
   const mrb::Irep *body = sh.methods[m];
   if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
+  // the method is the caller's own class's or one of its ancestors' (the one method of the name, so no class on the chain
+  // overrides it for any receiver of the caller's class or a subclass of it)
   const auto home = sh.lexical.find(body);
-  if (home == sh.lexical.end() || home->second != caller->second) return -1;
+  if (home == sh.lexical.end()) return -1;
+  if (home->second != caller->second && !on_caller_chain(sh, caller->second, home->second)) return -1;
   return m;
 }
 
