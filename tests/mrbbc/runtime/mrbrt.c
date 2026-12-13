@@ -2991,13 +2991,25 @@ static MClass *find_full(const char *name) {
   return NULL;
 }
 
+static MConst *const_alloc(void) {
+#if MRBBC_SMALL_SYMBOLS
+  /* Constant entries live as long as the registry. Share malloc overhead across a page. */
+  static MConst *page;
+  static unsigned left;
+  if (!left) {
+    page = alloc(32 * sizeof *page);
+    left = 32;
+  }
+  return &page[--left];
+#else
+  return alloc(sizeof(MConst));
+#endif
+}
+
 static MConst *const_find_in(MConst *list, const char *name) {
   MConst *e;
-  long sym;
-  for (e = list; e != NULL; e = e->next) {
-    if (e->name == name) return e;
-  }
-  sym = intern_lookup(name);
+  if (!list) return NULL;
+  long sym = intern_lookup(name);
   if (sym < 0) return NULL;
   for (e = list; e != NULL; e = e->next) {
     if (e->sym == sym) return e;
@@ -3462,8 +3474,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   MConst *e = const_find(c, name);
   meth_epoch++; /* the constant cache (and a class this names) */
   if (e == NULL) {
-    e = alloc(sizeof *e);
-    e->name = name;
+    e = const_alloc();
     e->sym = intern(name);
     e->priv = 0;
     e->next = c->consts;
@@ -3501,8 +3512,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
   e = const_find_in(c->sconsts, name);
   meth_epoch++; /* the constant cache */
   if (e == NULL) {
-    e = alloc(sizeof *e);
-    e->name = name;
+    e = const_alloc();
     e->sym = intern(name);
     e->priv = 0;
     e->next = c->sconsts;
@@ -11266,7 +11276,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     for (at = c; at != NULL; at = super_cls(at)) {
       MConst *e;
       for (e = at->consts; e != NULL; e = e->next) {
-        if (strcmp(e->name, name) == 0) {
+        if (strcmp(SYM_NAME(e->sym), name) == 0) {
           rc_push_item(dst, bool_value(1));
           return;
         }
@@ -12803,7 +12813,7 @@ static void world_consts(FILE *f, WorldSet *s, MConst *k) {
     if (!first) fputc(',', f);
     first = 0;
     fputs("{\"name\":", f);
-    world_str(f, k->name);
+    world_str(f, SYM_NAME(k->sym));
     fprintf(f, ",\"private\":%s,\"value\":", k->priv ? "true" : "false");
     world_value(f, s, &k->val);
     fputc('}', f);
@@ -13299,7 +13309,7 @@ static void wi_consts(WImg *w, WBuf *b, const MConst *k) {
   for (e = k; e != NULL; e = e->next) n++;
   wb_uv(b, (uint64_t)n);
   for (e = k; e != NULL; e = e->next) {
-    wb_str(b, e->name);
+    wb_str(b, SYM_NAME(e->sym));
     wb_byte(b, e->priv);
     wi_value(w, b, &e->val);
   }
@@ -13920,16 +13930,16 @@ static void ri_consts(RImg *r, MConst **head) {
   MConst **tail = head;
   *head = NULL;
   for (i = 0; i < n && r->error == NULL; i++) {
-    MConst *e = alloc(sizeof *e);
+    MConst *e = const_alloc();
     memset(e, 0, sizeof *e);
     *tail = e;
     tail = &e->next;
-    e->name = ri_name(r);
-    if (e->name == NULL) {
+    const char *name = ri_name(r);
+    if (name == NULL) {
       ri_fail(r, "a constant without a name");
       return;
     }
-    e->sym = intern(e->name);
+    e->sym = intern(name);
     e->priv = ri_byte(r);
     rc_push_item(&e->val, ri_value(r));
   }

@@ -178,6 +178,25 @@ static void body(MV *ret) {
 
   owned_frames();
   many_symbols();
+  {
+    static char keys[70][8];
+    for (int i = 0; i < 70; ++i) {
+      snprintf(keys[i], sizeof keys[i], "Key%d", i);
+      mrbbc_int_new(&v, i);
+      mrbbc_setconst_object(keys[i], &v);
+    }
+    mrbbc_int_new(&v, 100);
+    mrbbc_setconst_object("Key32", &v);
+    mrbbc_gc_collect();
+    for (int i = 0; i < 70; ++i) {
+      static char lookup[70][8];
+      char *key = lookup[i];
+      int64_t value;
+      snprintf(key, sizeof lookup[i], "Key%d", i);
+      mrbbc_getconst(&got, key);
+      check(mrbbc_int_read(&got, &value) && value == (i == 32 ? 100 : i), "constant across pages", i);
+    }
+  }
   /* The second slice shares a run, but a skipped definition or a visibility change must break it. */
   {
     static const char *const methods[] = {"slice_a", "slice_b", "skipped", "slice_c", "slice_d"};
