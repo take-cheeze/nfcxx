@@ -295,6 +295,11 @@ struct SpecState {
 // child ireps that a TDEF defines) and the blocks (the child ireps that a BLOCK makes), numbered in the order they are
 // found, the names the program defines, and the function definitions written so far.
 struct Shared {
+  // --world-methods: the instance ancestors the boot recorded for each named class (the class first, in method-resolution order).
+  // has_world says the table was given; then the chain of an owner is this one, not the program's superclasses.
+  std::set<const mrb::Irep *> singleton_bodies;  // the method bodies of def self.name (SDEF): self is the class, not an instance
+  std::map<std::string, std::vector<std::string>> world_chain;
+  bool has_world = false;
   std::set<const mrb::Irep *> pruned;            // the method bodies --prune-uncalled leaves out (prune_uncalled_bodies)
   std::set<std::string> native_names;            // the native methods' names (LowerOptions::native_methods)
   std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
@@ -3561,6 +3566,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     const std::string name = sym_at(irep, sym, pc);
     sh.defined.insert(name);
     sh.method_names[body] = name;
+    if (singleton) sh.singleton_bodies.insert(body);
     if (kind == Kind::Class) sh.method_class[body] = &irep;
     if (!singleton && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0)
       sh.instance_defs.insert(body);
@@ -6737,6 +6743,58 @@ bool object_builtin_lift(const std::string &name) {
   return names.count(name) != 0;
 }
 
+// world_name: a program class's cref in the table's spelling ("A|B" is "A::B"; a singleton class is its class, see sclass_base)
+std::string world_name(const std::string &cref) {
+  std::string out = cref;
+  for (std::size_t p = out.find('|'); p != std::string::npos; p = out.find('|', p + 2)) out.replace(p, 1, "::");
+  return out;
+}
+
+// load_world (--world-methods=FILE): the "A owner ancestor" rows of the table, the owner's instance ancestors in order
+void load_world(Shared &sh, const LowerOptions &options) {
+  if (options.world_methods.empty()) return;
+  std::ifstream in(options.world_methods);
+  if (!in) throw std::runtime_error("cannot read --world-methods file: " + options.world_methods);
+  for (std::string line; std::getline(in, line);) {
+    std::vector<std::string> f;
+    std::istringstream row(line);
+    for (std::string field; std::getline(row, field, '\t');) f.push_back(field);
+    if (f.size() == 3 && f[0] == "A") sh.world_chain[f[1]].push_back(f[2]);
+  }
+  sh.has_world = true;
+}
+
+// world_owner_clear: owner_chain_clear with the table (--world-methods). The owner's chain is the one the boot recorded, so the
+// program's superclasses need not be known. The name is clear when no class on that chain defines it and no class defining it
+// has the owner on its own recorded chain (a subclass's override would be the method self finds). A class the table does not
+// record blocks it, as a class that could be anywhere does.
+bool world_owner_clear(const Shared &sh, const std::string &owner_cref, const std::string &name) {
+  const std::string owner = world_name(owner_cref);
+  const auto chain = sh.world_chain.find(owner);
+  if (chain == sh.world_chain.end()) return false;
+  std::set<std::string> defining;  // the classes that define the name, in the table's spelling
+  for (const auto &site : sh.dm_names) {
+    if (!glob_match(site.second, name)) continue;
+    if (site.first == "?" || site.first.empty()) return false;
+    defining.insert(world_name(sclass_base(site.first)));
+  }
+  for (const auto &[body, cls] : sh.method_class) {
+    if (sh.method_names.at(body) == name) defining.insert(world_name(sclass_base(body_cref(sh, cls))));
+  }
+  if (defining.empty() && sh.defined.count(name) != 0) return false;
+  for (const std::string &c : chain->second) {
+    if (defining.count(c) != 0) return false;
+  }
+  for (const std::string &d : defining) {
+    const auto dc = sh.world_chain.find(d);
+    if (dc == sh.world_chain.end()) return false;
+    for (const std::string &c : dc->second) {
+      if (c == owner) return false;  // d is a subclass of the owner, or includes it
+    }
+  }
+  return true;
+}
+
 // owner_chain_clear: a self call of a name the program defines is still Object's method, as CRuby's lookup finds it, when the
 // class a method (or a block of one) is defined in has a known chain (class_chain) on which no class defines the name, and
 // no class defining it has that class on its own chain (a subclass's override would be self's method, which the call must
@@ -6749,6 +6807,13 @@ bool owner_chain_clear(const Shared &sh, const mrb::Irep *method, const std::str
   const auto first = sh.method_class.find(method);
   if (first == sh.method_class.end()) return false;
   const std::string owner = body_cref(sh, first->second);
+  // new keeps the program's own chain: with the table, its lift also reaches sites the lowering refuses (a Class#new that is not the
+  // explicit call's), so only the other builtins take the recorded chain
+  if (sh.has_world && name != "new") {
+    // the recorded chain is an instance's: a singleton method (def self.name, a def in a class << self body) runs with self = its class
+    if (sh.singleton_bodies.count(method) != 0 || (owner.size() >= 4 && owner.compare(owner.size() - 4, 4, "::<<") == 0)) return false;
+    return world_owner_clear(sh, sclass_base(owner), name);
+  }
   std::vector<std::string> chain;
   if (!class_chain(sh, owner, chain)) return false;
   // a define_method whose name may be this one defines it on the class its call runs in (and that class's subclasses): a call
@@ -18653,6 +18718,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   } reset;
   g_report = &out;
   Shared sh;
+  load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
@@ -18741,6 +18807,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_sym_ids = options.sym_ids;
   set_module_options(options);
   Shared sh;
+  load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
@@ -18946,6 +19013,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   set_module_options(options);
   const mrb::Irep &root = module.root;
   Shared sh;
+  load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
