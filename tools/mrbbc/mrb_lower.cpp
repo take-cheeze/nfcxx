@@ -319,7 +319,7 @@ struct Shared {
   std::map<const mrb::Irep *, std::string> lexical;
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
-  // --direct-static-sends (direct_static_prepare): what could subclass a class, or bind a name other than its one definition
+  // direct_static_prepare: what could subclass a class, or bind a name other than its one definition
   bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
   std::set<std::string> direct_no_subclass;     // the last name of a superclass or a module (a class of it may have a subclass)
   std::set<std::string> direct_no_bind;         // a name an alias makes
@@ -685,7 +685,7 @@ int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
-bool g_direct_static_sends = false;  // --direct-static-sends (direct_static_target)
+bool g_direct_static_sends = true;  // LowerOptions::direct_static_sends (--no-direct-static-sends turns direct_static_target off)
 bool g_typed_direct = false;  // --typed-direct-natives (typed_direct_prepare)
 const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
@@ -4898,13 +4898,13 @@ bool file_io_read(const std::string &name) {
   return names.count(name) != 0;
 }
 
-// --direct-static-sends. A self call of a name in a method of a class binds to the one method of that name in the program
+// A self call of a name in a method of a class binds to the one method of that name in the program
 // with no lookup, when every condition below holds (the proof; the code is the caller's `id` set to the method's number):
 //  - the caller is an instance method of a class body (not a block, which may run under instance_eval), and the target is
 //    an instance method of the same class body (lexical scope equal), not pruned;
 //  - the name has no other definition: methods_named, a run-time attr (dyn_*) and define_method (dm_id) give one number;
 //  - no class or module of the same last name may be a subclass or include point (direct_no_subclass): a superclass
-//    expression that is not a constant is a refusal of the flag, and so is any Class.new with an argument;
+//    expression that is not a constant disables the rule, and so does any Class.new with an argument;
 //  - no alias of the name (direct_no_bind), and the program has no refinement, prepend, extend, eval or method removal
 //    (direct_disabled), so the lookup from self (its class or the class's instances) reaches the method first.
 // The receiver of a self call in a method is an instance of its class: nothing else can be between it and the method.
