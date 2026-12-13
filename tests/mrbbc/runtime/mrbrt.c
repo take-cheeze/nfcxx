@@ -1919,8 +1919,19 @@ void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long m
 }
 
 /* a run of rows on the list (see MRun) */
-static void add_run(MDef **head, const char *const *names, const unsigned char *info, long n, int vis) {
-  MRun *r = gc_alloc(GC_RUN, sizeof *r);
+static void add_run(MDef **head, const char *const *names, const unsigned char *info, long start, long n, int vis) {
+  MRun *r;
+  /* Compare starts inside the new slice's backing arrays. Adjacent independent arrays cannot be traversed as one. */
+  if (*head != NULL && is_run(*head)) {
+    r = (MRun *)*head;
+    if (r->n > 0 && r->n <= start && r->vis == vis && n <= INT_MAX - r->n &&
+        r->names == names - r->n && r->info == info - 4 * (size_t)r->n) {
+      r->n += (int)n;
+      meth_epoch++;
+      return;
+    }
+  }
+  r = gc_alloc(GC_RUN, sizeof *r);
   meth_epoch++;
   r->names = names;
   r->info = info;
@@ -1932,14 +1943,14 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
 
 /* Defines n rows of a def table: runs of the names new to the list, and a redefinition (add_def) for a name the list or the
  * rows before it have, which keeps a list to one entry per name. */
-static void add_rows(MDef **head, const char *const *names, const unsigned char *info, long n, int vis) {
+static void add_rows(MDef **head, const char *const *names, const unsigned char *info, long start, long n, int vis) {
   long from = 0, i, j;
   for (i = 0; i < n; i++) {
     long sym = -2;
     int again = find_hit(*head, names[i], &sym).node != NULL;
     for (j = from; j < i && !again; j++) again = strcmp(names[j], names[i]) == 0;
     if (!again) continue;
-    if (i > from) add_run(head, names + from, info + 4 * from, i - from, vis);
+    if (i > from) add_run(head, names + from, info + 4 * from, start + from, i - from, vis);
     {
       const unsigned char *row = info + 4 * i;
       const int w = row[0] | row[1] << 8;
@@ -1948,7 +1959,7 @@ static void add_rows(MDef **head, const char *const *names, const unsigned char 
     }
     from = i + 1;
   }
-  if (n > from) add_run(head, names + from, info + 4 * from, n - from, vis);
+  if (n > from) add_run(head, names + from, info + 4 * from, start + from, n - from, vis);
 }
 
 /* A run of defs (the lowering's def_table): names[i] and info's 4 bytes per def (the method number in bits 0-13 and the
@@ -1956,12 +1967,15 @@ static void add_rows(MDef **head, const char *const *names, const unsigned char 
  * body (mrbbc_def_in_mode), 1 in a `class << self` body (mrbbc_def_singleton_mode), 2 at the top level (mrbbc_def_mode),
  * 3 in a class block (mrbbc_def_in_block), 4 `def self.name` (mrbbc_def_singleton; cls is self; mode is not read). The rows
  * stay in the tables, on the list as runs (add_rows), and mean what those calls one by one would. */
-void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned char *info, long n, const MV *mode, int how) {
+void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsigned char *info, long start, long n,
+                           const MV *mode, int how) {
   MDef **list = NULL;
   MClass *owner = NULL;
   int kind = OWNER_INSTANCE, vis = how == 4 ? 0 : mode_visibility(mode);
   long i;
   if (n <= 0) return;
+  names += start;
+  info += 4 * (size_t)start;
   if (how == 3 && tag_of(cls) != MRBBC_CLS)
     mrbbc_raise("NotImplementedError", "a def in a block run with a self that is not a class is not lowered yet");
   if (how == 2) {
@@ -1986,10 +2000,14 @@ void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned cha
   } else {
     mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
   }
-  add_rows(list, names, info, n, vis);
+  add_rows(list, names, info, start, n, vis);
   for (i = 0; i < n; i++) set_owner((info[4 * i] | info[4 * i + 1] << 8) & 0x3fff, owner, kind);
   /* after a bare module_function, each def is also a public singleton method of the module (mrbbc_def_in_mode) */
-  if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) add_rows(&owner->sdefs, names, info, n, 0);
+  if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) add_rows(&owner->sdefs, names, info, start, n, 0);
+}
+
+void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned char *info, long n, const MV *mode, int how) {
+  mrbbc_def_table_slice(cls, names, info, 0, n, mode, how);
 }
 
 /* A straight run of literal loads (the lowering's lit_run), on the frame's registers r as the VM does them; tmp is a GC-rooted
