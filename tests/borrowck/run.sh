@@ -19,10 +19,9 @@ if $nfcxx -fborrowck "$cases/ok.cpp" -o "$tmp/ok" 2>"$tmp/err" && "$tmp/ok"; the
 if $nfcxx -fborrowck "$cases/dangle.cpp" -o "$tmp/dangle" 2>"$tmp/err"; then bad "dangling pointer was built"
 elif grep -q 'use-after-scope: x' "$tmp/err"; then ok "dangling pointer fails the build (use-after-scope)"; else bad "dangling pointer: no diagnostic"; cat "$tmp/err"; fi
 
-# 3. An uninitialized read (undefined by the spec) is a warning: the program builds, and the warning names it.
-if $nfcxx -fborrowck "$cases/uninit.cpp" -o "$tmp/uninit" 2>"$tmp/err" && grep -q 'indeterminate read' "$tmp/err" && grep -q 'uninitialized: x' "$tmp/err"; then
-  ok "uninitialized read is a warning and the program builds"
-else bad "uninitialized read: no warning"; cat "$tmp/err"; fi
+# 3. An uninitialized read fails the build.
+if $nfcxx -fborrowck "$cases/uninit.cpp" -o "$tmp/uninit" 2>"$tmp/err"; then bad "uninitialized read was built"
+elif grep -q 'uninitialized: x' "$tmp/err"; then ok "uninitialized read fails the build"; else bad "uninitialized read: no diagnostic"; cat "$tmp/err"; fi
 
 # 4. The same dangling pointer builds without the flag (unchanged behaviour), and -fno-borrowck builds it too.
 if $nfcxx "$cases/dangle.cpp" -o "$tmp/dangle_off" 2>/dev/null && $nfcxx -fno-borrowck "$cases/dangle.cpp" -o "$tmp/dangle_no" 2>/dev/null; then
