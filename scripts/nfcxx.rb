@@ -89,7 +89,8 @@
 #                  aborts. -fno-safe-pointers turns it off.
 #   -fborrowck: the local borrow checker before each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
 #                  error fails the build with its diagnostic; a construct the checker refuses is a note. -fno-borrowck is the
-#                  default. Not with --cache (a cached object would not be checked). tests/borrowck/run.sh.
+#                  default. Not with --cache (a cached object would not be checked). A function marked
+#                  [[nfcxx::unchecked]] is skipped and named on stderr. tests/borrowck/run.sh.
 #   --freestanding: headers come only from lib/ (no EDG std headers, no hosted libc++/libstdc++),
 #                  and --gnu-version defaults to 130000. Opt-in; see docs/notes/freestanding.md.
 #   --target=NAME: with --freestanding and --emit-c only. The front end lays out the program for an EDG target (sizes,
