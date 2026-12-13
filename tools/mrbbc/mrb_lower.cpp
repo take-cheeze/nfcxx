@@ -6639,7 +6639,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
   // set, the rule bc2cpp's names_at applies, tools/bc2cpp/block_self_world.rb), so the last branch is unreachable
   // (mrbbc_send_fail_dyn). Each branch is the send of that name to self, bound by direct_static_target's proof; a name
   // the program does not define (sh.defined) keeps the lookup, as does a rebinder. Only when every name binds; else the
-  // send keeps the lookup below. Off unless --direct-static-sends, which direct_static_target needs. No block: a block
+  // send keeps the lookup below. Off under --no-direct-static-sends, which direct_static_target needs. No block: a block
   // site is per send.
   // (an SSEND's receiver is self; a SEND's is a LOADSELF on every path)
   const bool self_call = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSENDB;

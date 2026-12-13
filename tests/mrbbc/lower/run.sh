@@ -584,10 +584,10 @@ else
   fail=1
 fi
 
-# A self send whose name is one of two literals on every path binds each name's direct call (--direct-static-sends, the
+# A self send whose name is one of two literals on every path binds each name's direct call (the
 # static_names_branch program); the method with a parameter name keeps its lookup.
 if mrbc -o "$work/static_names.rite" "$dir/static_names_branch.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --direct-static-sends \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
     "$work/static_names.rite" > "$work/static_names.ir" &&
   awk '/^\(function / { fn = $2 }
        fn ~ /^"mrb_[mk][0-9]+"/ && /call void &"mrb_m[0-9]+"/ { direct[fn]++ }
