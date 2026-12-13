@@ -19628,9 +19628,17 @@ static void host_put_bytes(int fd, const char *p, long len) {
     sent += n;
   }
 }
+
+/* Bare-metal reads share the main stack with the engine. One SD sector bounds the scratch space. */
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define HOST_READ_CHUNK 16384
+#else
+#define HOST_READ_CHUNK 512
+#endif
+
 static void host_read(MV *dst, int fd, int owned) {
   Buf b = BUF_INIT;
-  char chunk[16384];
+  char chunk[HOST_READ_CHUNK];
   long n;
   int closed = 0;
   while ((n = mrbbc_uv_read(fd, chunk, sizeof chunk)) > 0) buf_put(&b, chunk, (size_t)n);
@@ -19835,7 +19843,7 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
     if (argc == 1 && tag_of(&argv[1]) != MRBBC_NIL) {
       int64_t want = host_int_arg(&argv[1]);
       Buf b = BUF_INIT;
-      char chunk[16384];
+      char chunk[HOST_READ_CHUNK];
       if (want < 0) {
         char msg[96];
         snprintf(msg, sizeof msg, "negative length %lld given", (long long)want);
