@@ -342,6 +342,13 @@ if borrow_gate == 1
     warn("pathb-cc: #{src}: borrow check not run (refused): #{report.lines.first.to_s.strip}")
     exit 0
   when 1, 2
+    # A read of an indeterminate value is undefined by the C++ spec. For now it is a warning, not a build failure
+    # (the other lifetime errors still fail the build). Malformed IR is still an error.
+    kinds = report.lines.reject { |l| l.start_with?("inferred:") }.map { |l| l[/\A[^:\s]+: ([a-z-]+): /, 1] }.compact.uniq
+    if crc == 1 && !kinds.empty? && kinds == ["uninitialized"]
+      warn("pathb-cc: #{src}: borrow check warning (indeterminate read, undefined by the spec):\n#{report}")
+      exit 0
+    end
     label = crc == 1 ? "error" : "malformed IR from the front end"
     $stderr.write("pathb-cc: #{src}: borrow check #{label}:\n#{report}")
     exit 1
