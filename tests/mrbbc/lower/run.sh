@@ -681,6 +681,18 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ prune_uncalled == $MRBBC_LOWER_ONLY ]]; 
   fi
 fi
 
+# direct_static_target is on by default: a self call of a name the program defines once binds direct (the stderr count);
+# --no-direct-static-sends turns it off, and then no count is printed.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_static_optout == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/direct_static_optout.rite" "$dir/direct_static_leaf.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" "$work/direct_static_optout.rite" 2>&1 > /dev/null | sed -n 's/^direct_static_sends: \([0-9]*\) sends.*/\1/p')
+  off=$("$work/lower" --value="$VALUE" --no-direct-static-sends "$work/direct_static_optout.rite" 2>&1 > /dev/null | grep -c '^direct_static_sends:')
+  if [ -z "$on" ] || [ "$on" = 0 ] || [ "$off" != 0 ]; then
+    echo "FAIL direct_static_optout: $on sends bound direct by default (more than 0 expected), $off counts with --no-direct-static-sends (0 expected)"
+    fail=1
+  fi
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "mrbbc-lower: FAILED"
   exit 1
