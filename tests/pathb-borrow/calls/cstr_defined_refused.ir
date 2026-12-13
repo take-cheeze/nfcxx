@@ -1,0 +1,5 @@
+(ir-module "calls" (layout (pointer 8) (int 4)))
+(call-effects "f" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char)))
+(function "f" (ret unsigned_long) (params (param %0 "s" (ptr char)))
+(decl %0 param)
+(return (const unsigned_long 0)))
