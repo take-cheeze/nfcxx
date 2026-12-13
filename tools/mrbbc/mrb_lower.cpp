@@ -47,6 +47,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <sstream>
@@ -783,6 +784,19 @@ bool ty_is_cls(int k) { return k >= kTyObj && (k - kTyObj) % 2 == 1; }
 std::map<const mrb::Irep *, int> g_self_fact;
 std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
 bool g_new_safe = false;  // Class#new of a class object gives an instance of it (type_class_prepare)
+// The gate (type_class_prepare): an exact program class's chain, itself first then its superclass's (a core class's is
+// kCoreSuper's). g_subclass_unknown: some class the gate refuses, which may be a subclass of any class.
+std::map<std::string, std::vector<std::string>> g_class_chain;
+bool g_subclass_unknown = false;
+// The core classes the runtime defines before the program, with their superclass ("" for BasicObject): ClassWorld::NATIVE
+// (class_world.rb). A program may reopen one, or name it as a superclass; any other external superclass is refused.
+const std::map<std::string, std::string> kCoreSuper = {
+    {"BasicObject", ""},       {"Object", "BasicObject"},   {"Module", "Object"},       {"Class", "Module"},
+    {"NilClass", "Object"},    {"TrueClass", "Object"},     {"FalseClass", "Object"},   {"Numeric", "Object"},
+    {"Integer", "Numeric"},    {"Float", "Numeric"},        {"String", "Object"},       {"Symbol", "Object"},
+    {"Array", "Object"},       {"Hash", "Object"},          {"Range", "Object"},        {"Struct", "Object"},
+    {"Proc", "Object"},        {"Exception", "Object"},     {"StandardError", "Exception"},
+    {"RuntimeError", "StandardError"}, {"Enumerator", "Object"}};
 
 // The type facts of the operator being lowered, in c.ty_a and c.ty_b for the scope's life.
 struct TyScope {
@@ -4978,6 +4992,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
   g_const_fact.clear();
   g_new_safe = false;
+  g_class_chain.clear();
+  g_subclass_unknown = false;
   if (g_module_mode) return;
   static const std::set<std::string> rebinding = {
       "eval",       "instance_eval", "class_eval", "module_eval", "class_exec", "module_exec", "instance_exec", "const_set",
@@ -5000,6 +5016,12 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     return scope;
   };
   std::set<std::string> class_full, module_full, assigned;  // full names; a last name the program assigns or reopens as a module
+  // a CLASS's superclass as the program states it: kind 0 none (Object), 1 not a constant the scan reads (refused), 2 a constant
+  struct SuperDecl {
+    std::string full, scope, name;
+    int kind;
+  };
+  std::vector<SuperDecl> supers;
   std::vector<std::pair<const mrb::Irep *, std::vector<mrb::Insn>>> decoded;
   for (const mrb::Irep *irep : all) {
     std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
@@ -5021,6 +5043,24 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         if (in.op == mrb::OP_CLASS) class_full.insert(full);
         else module_full.insert(full);
         if (chain || in.op == mrb::OP_MODULE) assigned.insert(name);
+        if (in.op == mrb::OP_CLASS) {
+          SuperDecl sd{full, scope, std::string(), 1};
+          // R[a+1] is the superclass; the nearest write of it in straight-line code (no jump between) names it
+          const unsigned sup = in.args[0] + 1;
+          for (std::size_t j = i; j-- > 0 && i - j <= 6 && !chain;) {
+            const mrb::Insn &w = insns[j];
+            if (w.op == mrb::OP_JMP || w.op == mrb::OP_JMPIF || w.op == mrb::OP_JMPNOT || w.op == mrb::OP_JMPNIL ||
+                w.op == mrb::OP_JMPUW) break;
+            if (w.args.empty() || w.args[0] != sup) continue;
+            if (w.op == mrb::OP_LOADNIL) sd.kind = 0;
+            else if (w.op == mrb::OP_GETCONST) {
+              sd.kind = 2;
+              sd.name = sym_at(*irep, w.args[1], w.pc);
+            }
+            break;
+          }
+          supers.push_back(sd);
+        }
       }
       if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) assigned.insert(sym_at(*irep, in.args[1], in.pc));
     }
@@ -5030,12 +5070,74 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     const std::size_t p = scope.rfind(':');
     return p == std::string::npos ? scope : scope.substr(p + 1);
   };
-  // the self facts: a class body's instance method, of a class (not a module) the program declares once
+  // A superclass constant, looked up from the scope outward (the nearest program class of that name, else a core one).
+  // "?" is refused: a name the program assigns, a module, or one the lookup cannot place.
+  auto resolve = [&](const std::string &name, const std::string &scope) -> std::string {
+    if (assigned.count(name) != 0) return "?";
+    std::string prefix = scope;
+    for (;;) {
+      const std::string cand = prefix.empty() ? name : prefix + "::" + name;
+      if (module_full.count(cand) != 0) return "?";
+      if (class_full.count(cand) != 0) return cand;
+      if (prefix.empty()) break;
+      const std::size_t p = prefix.rfind(':');
+      prefix = p == std::string::npos ? std::string() : prefix.substr(0, p);
+      while (!prefix.empty() && prefix.back() == ':') prefix.pop_back();
+    }
+    return kCoreSuper.count(name) != 0 ? name : "?";
+  };
+  std::map<std::string, std::set<std::string>> sup_of;  // full name -> its superclasses ("" none, "?" refused)
+  for (const SuperDecl &d : supers) {
+    sup_of[d.full].insert(d.kind == 0 ? std::string() : d.kind == 1 ? std::string("?") : resolve(d.name, d.scope));
+  }
+  // The chain of a class: exact only when each superclass is a program class with an exact chain, or a core class whose
+  // reopenings state its own superclass (or none). Memoized; a cycle or a refused link refuses the class.
+  using Chain = std::optional<std::vector<std::string>>;
+  std::map<std::string, Chain> chains;
+  std::set<std::string> busy;
+  std::function<Chain(const std::string &)> chain_of = [&](const std::string &name) -> Chain {
+    const auto memo = chains.find(name);
+    if (memo != chains.end()) return memo->second;
+    if (busy.count(name) != 0) return std::nullopt;
+    busy.insert(name);
+    Chain out;
+    const auto core = kCoreSuper.find(name);
+    const auto sd = sup_of.find(name);
+    const std::set<std::string> decls = sd == sup_of.end() ? std::set<std::string>() : sd->second;
+    if (module_full.count(name) == 0 && name.find(':') == std::string::npos && core != kCoreSuper.end()) {
+      bool ok = true;
+      for (const std::string &d : decls) ok = ok && (d.empty() || d == core->second);
+      std::vector<std::string> ch{name};
+      if (ok && !core->second.empty()) {
+        const Chain up = chain_of(core->second);
+        ok = up.has_value();
+        if (ok) ch.insert(ch.end(), up->begin(), up->end());
+      }
+      if (ok) out = ch;
+    } else if (class_full.count(name) != 0 && module_full.count(name) == 0 && decls.size() == 1 && *decls.begin() != "?") {
+      const std::string up_name = decls.begin()->empty() ? std::string("Object") : *decls.begin();
+      const Chain up = chain_of(up_name);
+      if (up) {
+        std::vector<std::string> ch{name};
+        ch.insert(ch.end(), up->begin(), up->end());
+        out = ch;
+      }
+    }
+    busy.erase(name);
+    chains[name] = out;
+    return out;
+  };
+  for (const std::string &c : class_full) {
+    if (module_full.count(c) != 0) continue;
+    if (const Chain ch = chain_of(c)) g_class_chain[c] = *ch;
+    else g_subclass_unknown = true;
+  }
+  // the self facts: a class body's instance method, of a class (not a module) the program declares once, exact in the gate
   for (const mrb::Irep *body : sh.instance_defs) {
     if (sh.pruned.count(body) != 0) continue;
     const std::string scope = scope_of(body);
     if (scope.empty() || class_full.count(scope) == 0 || module_full.count(scope) != 0) continue;
-    if (assigned.count(last(scope)) != 0) continue;
+    if (assigned.count(last(scope)) != 0 || g_class_chain.count(scope) == 0) continue;
     g_self_fact[body] = ty_inst(fact_class(scope));
   }
   // the constants: a top-level class's name, read at the top level (a nested class of the same name does not shadow it there)
@@ -5046,6 +5148,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       if (in.op != mrb::OP_GETCONST) continue;
       const std::string name = sym_at(*d.first, in.args[1], in.pc);
       if (class_full.count(name) == 0 || module_full.count(name) != 0 || assigned.count(name) != 0) continue;
+      if (g_class_chain.count(name) == 0) continue;
       g_const_fact[{d.first, in.pc}] = ty_cls(fact_class(name));
     }
   }
@@ -5054,6 +5157,55 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   for (const auto &a : sh.aliases) {
     if (a.first == "new") g_new_safe = false;
   }
+}
+
+// FREEZE_FOLD (bc2cpp's codegen_freeze_fold.rb has the same rule): the answer of a send the type facts decide, emitted as its
+// bool with no dispatch. -1 keeps the send; else 0 (false) or 1 (true). The receiver is R[a] (R[0], self, for an SSEND),
+// the argument R[a+1]. Soundness: a fact holds on every path that reaches the send (the join of two kinds gives none), and
+// each answer holds for every object of the fact:
+//  - nil?: every fact kind is a non-nil value (a number, a Float, a bool, a program class's instance or class object).
+//  - frozen?: true for a bool only (true and false are immediates; no other kind is decided).
+//  - is_a? / kind_of?(C) of an instance of C1 (a method's self is C1 or a subclass): true when C is in C1's chain, since
+//    every such object's chain contains C1's. False when C1 is not in C's chain: an object of C1 or a subclass is then not
+//    a C, as C is no descendant of C1 (C's chain is exact), so the only classes that could be C's descendants are C1's
+//    subclasses, and g_subclass_unknown forbids any refused class among them.
+//  - instance_of?(C): false under the same condition as the false of is_a? (the object's class is C1 or below it).
+// The send must be the program's own builtin: no def, alias, native, accessor or dispatch of the name, and no
+// rebinding of a class or method at run time (sh.direct_disabled, type_class_prepare's list).
+int freeze_fold_answer(const Shared &sh, const mrb::Irep &irep, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+  if (g_module_mode || facts.empty() || sh.direct_disabled) return -1;
+  const bool self = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0;
+  if (!(self || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0)) return -1;
+  const unsigned n = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0 ? 0 : in.args.at(2) & 0x0f;
+  if (n > 1 || ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && (in.args.at(2) >> 4) != 0)) return -1;
+  if (in.args.at(1) >= irep.syms.size()) return -1;
+  const std::string name = sym_at(irep, in.args[1], in.pc);
+  const bool class_test = n == 1 && (name == "is_a?" || name == "kind_of?" || name == "instance_of?");
+  if (!class_test && !(n == 0 && (name == "nil?" || name == "frozen?"))) return -1;
+  if (sh.defined.count(name) != 0 || sh.methods_named.count(name) != 0 || sh.native_names.count(name) != 0 ||
+      sh.direct_no_bind.count(name) != 0 || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0)
+    return -1;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return -1;
+  }
+  for (const auto &acc : sh.accessors) {
+    if (acc.second.first == name) return -1;
+  }
+  const auto rf = facts.find(self ? 0u : in.args.at(0));
+  if (rf == facts.end()) return -1;
+  const int kr = rf->second;
+  if (name == "nil?") return kr != kTyNone ? 0 : -1;
+  if (name == "frozen?") return kr == kTyBool ? 1 : -1;
+  if (!ty_is_inst(kr)) return -1;
+  const auto af = facts.find(in.args.at(0) + 1);
+  if (af == facts.end() || !ty_is_cls(af->second)) return -1;
+  const auto c1 = g_class_chain.find(g_fact_classes.at(static_cast<std::size_t>((kr - kTyObj) / 2)));
+  const auto c2 = g_class_chain.find(g_fact_classes.at(static_cast<std::size_t>((af->second - kTyObj - 1) / 2)));
+  if (c1 == g_class_chain.end() || c2 == g_class_chain.end()) return -1;
+  const auto has = [](const std::vector<std::string> &ch, const std::string &x) { return std::find(ch.begin(), ch.end(), x) != ch.end(); };
+  if (name != "instance_of?" && has(c1->second, c2->first)) return 1;
+  if (has(c2->second, c1->first)) return -1;  // C is C1 or a descendant of it: the answer depends on the object
+  return g_subclass_unknown ? -1 : 0;
 }
 
 // The typed native a send calls directly (--typed-direct-natives; emit_typed_direct): a SEND of a name the table gives an
@@ -15053,10 +15205,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
     }
     if (!lit_skip && !sh.reflect_sites.empty()) emit_reflect_site(c, sh, irep, in);
+    // FREEZE_FOLD: a send the facts decide is its bool (freeze_fold_answer); a register that is an unboxed local keeps its send
+    const int fold = !lit_skip && idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc
+                         ? freeze_fold_answer(sh, irep, in, tyf[idx]) : -1;
+    const bool fold_skip = fold >= 0 && unboxed.count(x[0]) == 0 && flt_local.count(x[0]) == 0;
+    if (fold_skip) store_tag(c, c.reg(x[0]), fold != 0 ? kTagTrue : kTagFalse);
     const std::streamoff vmark = c.body.tellp();  // where a fused call's fallback goes (emit_vargs_fallback)
     bool vtaken = false;
     pblk_enter(c, in.pc);  // a literal block given to a program method (pblk_sites)
-    if (!lit_skip) switch (in.op) {
+    if (!lit_skip && !fold_skip) switch (in.op) {
       case mrb::OP_NOP: break;
       case mrb::OP_ENTER:
         if ((kind == Kind::Method || kind == Kind::Block) && in.pc == 0) {
@@ -18766,6 +18923,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       const auto it = tf[i].find(self_send ? 0u : in.args[0]);
       const int k = it == tf[i].end() ? static_cast<int>(kTyNone) : it->second;
       out.push_back(label + " pc " + std::to_string(in.pc) + " " + sym_at(irep, in.args[1], in.pc) + " recv " + kind_name(k));
+      const int fold = freeze_fold_answer(sh, irep, in, tf[i]);
+      if (fold >= 0) out.push_back(label + " pc " + std::to_string(in.pc) + " fold " + (fold != 0 ? "true" : "false"));
     }
     for (std::size_t r = 0; r < irep.reps.size(); ++r) {
       const auto mn = sh.method_names.find(&irep.reps[r]);
