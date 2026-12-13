@@ -319,7 +319,7 @@ struct Shared {
   std::map<const mrb::Irep *, std::string> lexical;
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
-  // --direct-static-sends (direct_static_prepare): what could subclass a class, or bind a name other than its one definition
+  // direct_static_prepare: what could subclass a class, or bind a name other than its one definition
   bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
   std::set<std::string> direct_no_subclass;     // the last name of a superclass or a module (a class of it may have a subclass)
   std::set<std::string> direct_no_bind;         // a name an alias makes
@@ -682,7 +682,6 @@ int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
-bool g_direct_static_sends = false;  // --direct-static-sends (direct_static_target)
 bool g_typed_direct = false;  // --typed-direct-natives (typed_direct_prepare)
 const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
@@ -4884,13 +4883,13 @@ bool file_io_read(const std::string &name) {
   return names.count(name) != 0;
 }
 
-// --direct-static-sends. A self call of a name in a method of a class binds to the one method of that name in the program
+// A self call of a name in a method of a class binds to the one method of that name in the program
 // with no lookup, when every condition below holds (the proof; the code is the caller's `id` set to the method's number):
 //  - the caller is an instance method of a class body (not a block, which may run under instance_eval), and the target is
 //    an instance method of the same class body (lexical scope equal), not pruned;
 //  - the name has no other definition: methods_named, a run-time attr (dyn_*) and define_method (dm_id) give one number;
 //  - no class or module of the same last name may be a subclass or include point (direct_no_subclass): a superclass
-//    expression that is not a constant is a refusal of the flag, and so is any Class.new with an argument;
+//    expression that is not a constant disables the rule, and so does any Class.new with an argument;
 //  - no alias of the name (direct_no_bind), and the program has no refinement, prepend, extend, eval or method removal
 //    (direct_disabled), so the lookup from self (its class or the class's instances) reaches the method first.
 // The receiver of a self call in a method is an instance of its class: nothing else can be between it and the method.
@@ -5099,7 +5098,7 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
 
 // The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
 int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
-  if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
+  if (sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
   if (sh.instance_defs.count(&c.irep) == 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
   const auto caller = sh.lexical.find(&c.irep);
   if (caller == sh.lexical.end() || caller->second.empty()) return -1;
@@ -18620,7 +18619,6 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
-  g_direct_static_sends = options.direct_static_sends;
   g_typed_direct = options.typed_direct_natives;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
@@ -18645,7 +18643,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
-  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  direct_static_prepare(sh, module.root);
   type_class_prepare(sh, module.root);
   std::vector<std::string> owner_rows;
   std::vector<std::string> *owner_out = owners != nullptr ? owners : (options.world_methods.empty() ? nullptr : &owner_rows);
@@ -18717,7 +18715,6 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   if (options.pointer_bytes != 8 && options.pointer_bytes != 4) throw std::runtime_error("the pointer size is 8 or 4 bytes");
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
-  g_direct_static_sends = options.direct_static_sends;
   g_typed_direct = options.typed_direct_natives;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
@@ -18733,7 +18730,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
-  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  direct_static_prepare(sh, module.root);
   type_class_prepare(sh, module.root);
   bool no_complex = false;
   if (sh.gems != nullptr) {
@@ -18917,7 +18914,6 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
-  g_direct_static_sends = options.direct_static_sends;
   g_typed_direct = options.typed_direct_natives;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
@@ -18938,7 +18934,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
-  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  direct_static_prepare(sh, module.root);
   type_class_prepare(sh, module.root);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = g_method_base + static_cast<int>(m);
@@ -19234,7 +19230,6 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
-  if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
   std::ostringstream out;
   out << "(ir-module \"" << source_name
       << "\" (layout (short 2) (int 4) (long " << g_pointer_bytes << ") (long_long 8) (pointer " << g_pointer_bytes
