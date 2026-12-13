@@ -69,9 +69,9 @@ struct LowerOptions {
   bool ver_regions = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
-  // --direct-static-sends: a self call of a name the program defines once in its class binds to that method with no lookup
-  // (direct_static_target's proof in mrb_lower.cpp). Off by default; the count of such sends goes to stderr.
-  bool direct_static_sends = false;
+  // A self call of a name the program defines once in its class binds to that method with no lookup (direct_static_target's
+  // proof in mrb_lower.cpp). --no-direct-static-sends keeps every such send on the dispatch.
+  bool direct_static_sends = true;
   // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
   // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On for the closed world; no flag.
   bool call_facts = true;
