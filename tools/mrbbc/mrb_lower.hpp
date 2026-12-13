@@ -29,6 +29,10 @@ struct LowerOptions {
   int value_bytes = 8;
   // --typed-natives=FILE: the table of typed natives (gen_typed_natives.rb). Read and checked.
   std::vector<TypedNative> typed_natives;
+  // --world-methods=FILE: the method table of the world the boot recorded (tools/world/world_methods.rb writes it from a
+  // manifest). Read only to annotate the census: a "not defined by the program" refusal says whether the world defines its
+  // name along its owner's chain. Nothing is lowered differently.
+  std::string world_methods;
   // --typed-direct-natives: a send the facts prove a typed native's call is a direct call of its C entry point
   // (typed_direct_prepare). Off by default; needs typed_natives, and the program must link nfcx_shim_<symbol> (--shims).
   bool typed_direct_natives = false;
