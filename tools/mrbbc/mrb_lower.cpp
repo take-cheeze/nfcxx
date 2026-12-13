@@ -18418,6 +18418,28 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
       }
       owners->push_back(id + " method " + name + " owner=" + owner + " super=" + super);
     }
+    // a class body (mrb_k<number>) is run with self = its class, so its owner is its own cref; a block (mrb_b<number>) runs with
+    // self of the method it is made in (its owner), or main when it is made at the top level
+    auto owner_of_class = [&](const mrb::Irep *cls_body, std::string &super) {
+      const auto scope = sh.lexical.find(cls_body);
+      const auto sup = sh.class_super.find(cls_body);
+      super = sup == sh.class_super.end() ? "-" : (sup->second.empty() ? "(none)" : sup->second);
+      return scope == sh.lexical.end() || scope->second.empty() ? std::string("(top)") : scope->second;
+    };
+    for (const auto &[body, number] : sh.class_ids) {
+      std::string super;
+      const std::string owner = owner_of_class(body, super);
+      owners->push_back("mrb_k" + std::to_string(number) + " class owner=" + owner + " super=" + super);
+    }
+    for (const auto &[body, number] : sh.block_ids) {
+      std::string owner = "main", super = "-";
+      const auto made_in = sh.block_method.find(body);
+      if (made_in != sh.block_method.end()) {
+        const auto cls = sh.method_class.find(made_in->second);
+        if (cls != sh.method_class.end()) owner = owner_of_class(cls->second, super);
+      }
+      owners->push_back("mrb_b" + std::to_string(number) + " block owner=" + owner + " super=" + super);
+    }
     std::sort(owners->begin(), owners->end());
   }
   // a body whose scan stops (a malformed operand past a refused instruction) is reported and the next body goes on
