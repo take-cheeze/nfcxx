@@ -3591,6 +3591,8 @@ def emit_function(mod, f)
       static = true
     elsif h == "weak"
       weak = true
+    elsif h == "unchecked"
+      # (unchecked): [[nfcxx::unchecked]], an opt-out of the borrow checker; no code
     elsif h == "always-inline"
       # (always-inline): a hint for the inliner of the SSA route; nothing here
     elsif h == "section"

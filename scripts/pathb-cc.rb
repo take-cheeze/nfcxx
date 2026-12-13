@@ -335,11 +335,14 @@ if borrow_gate == 1
              "--emitted-only", bir]
   crc = status_of(*checker, out: checker_out, err: [:child, :out])
   report = File.file?(checker_out) ? File.read(checker_out) : ""
+  # [[nfcxx::unchecked]] functions are named on standard error, whatever the verdict
+  report.lines.select { |l| l.start_with?("unchecked:") }.each { |l| warn("pathb-cc: #{src}: #{l.strip}") }
+  details = report.lines.reject { |l| l.start_with?("unchecked:") || l.start_with?("inferred:") }
   case crc
   when 0
     exit 0
   when 3
-    warn("pathb-cc: #{src}: borrow check not run (refused): #{report.lines.first.to_s.strip}")
+    warn("pathb-cc: #{src}: borrow check not run (refused): #{details.first.to_s.strip}")
     exit 0
   when 1, 2
     label = crc == 1 ? "error" : "malformed IR from the front end"
