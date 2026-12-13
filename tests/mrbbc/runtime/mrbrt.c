@@ -2361,7 +2361,7 @@ void mrbbc_send_prepend(MV *dst, const MV *recv, const MV *args, long nargs) {
     mark = gc_protect(&vec);
     argv = ary_of(&vec)->items;
     rc_push_item(&argv[0], *recv);
-    for (k = 0; k < n; k++) argv[k + 1] = src[k];
+    for (k = 0; k < n; k++) rc_push_item(&argv[k + 1], src[k]);
     ary_of(&vec)->len = n + 1;
     mrbbc_prepend(dst, &argv[0], argv, n);
     gc_unprotect(mark);
@@ -4425,7 +4425,11 @@ void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *hom
   c->collect = 0;
   for (k = 0; k < MRBBC_MAX_DEPTH; k++) c->disp_o[k] = NULL;
   set_obj(dst, MRBBC_BLK, c);
-  if (keep != NULL) *keep = *dst;
+  /* a recycled slot holds c already (counted with its old value); a new closure is a new edge of the slot */
+  if (keep != NULL) {
+    if (tag_of(keep) == MRBBC_BLK && clo_of(keep) == c) *keep = *dst;
+    else rc_push_item(keep, *dst);
+  }
 }
 
 /* A block whose body is a C function (mrbbc.h): no frame, id -1 (no parameter shape: Proc#arity is -1) */
@@ -6302,7 +6306,7 @@ static void vrest_take(MV *rest, MV *ext, const MV *argv, long start) {
   {
     MV a = new_ary_value(n);
     for (k = 0; k < n; k++) mrbbc_ary_push(&a, &argv[1 + start + k]);
-    *rest = a;
+    rc_push_item(rest, a);
   }
   keep_alive(argv);
 }
@@ -6332,7 +6336,7 @@ long mrbbc_vrest_bind(MV *r1, MV *ext, const MV *argv, long argc, long kw, long 
 void mrbbc_vrest_force(MV *rest, const MV *ext) {
   if (vrest_virtual(rest)) {
     MV a = vrest_array(ext, (long)int_of(rest));
-    *rest = a;
+    rc_push_item(rest, a);
   }
 }
 
@@ -6899,7 +6903,7 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
       MV argv[15];
       long k;
       rc_push_item(&argv[0], nil_value());
-      for (k = 0; k < argc; k++) argv[k + 1] = args[k];
+      for (k = 0; k < argc; k++) rc_push_item(&argv[k + 1], args[k]);
       mrbbc_yield(dst, recv, argv, argc);
       return;
     }
@@ -9590,7 +9594,7 @@ static void init_encodings(MClass *c) {
     rc_push_item(&roots[1], nil_value());
     mrbbc_str_new(&roots[1], names[k], (long)strlen(names[k]));
     mrbbc_setiv(&roots[0], "@name", &roots[1]);
-    enc_objects[k] = roots[0];
+    rc_push_item(&enc_objects[k], roots[0]);
     mrbbc_setconst(&cls, consts[k], &roots[0]);
     if (k == 1) mrbbc_setconst(&cls, "BINARY", &roots[0]);
   }
@@ -14246,7 +14250,7 @@ static void ri_fill(RImg *r, int kind, long k) {
     case WI_K_VEC: {
       MV *v = p;
       long n = (long)ri_uv(r), j;
-      for (j = 0; j < n && r->error == NULL; j++) v[j] = ri_value(r);
+      for (j = 0; j < n && r->error == NULL; j++) rc_push_item(&v[j], ri_value(r));
       return;
     }
     case WI_K_RANGE: {
@@ -14596,7 +14600,7 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
     mrbbc_gc_enter(&frame, local, argc + 2);
     rc_push_item(&local[0], *recv);
     rc_push_item(&local[1], sym_value(intern(name)));
-    for (k = 0; k < argc; k++) local[k + 2] = argv[k + 1];
+    for (k = 0; k < argc; k++) rc_push_item(&local[k + 2], argv[k + 1]);
     mrbbc_user_call(d->id, ret, local, blk, argc + 1);
     mrbbc_gc_leave(&frame);
     return;
@@ -14631,7 +14635,7 @@ int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {
     mrbbc_gc_enter(&frame, local, n + 1);
     a = ary_of(ary);
     rc_push_item(&local[0], *recv);
-    for (k = 0; k < n; k++) local[k + 1] = a->items[k + 1];
+    for (k = 0; k < n; k++) rc_push_item(&local[k + 1], a->items[k + 1]);
     mrbbc_user_call(id, ret, local, blk, n);
     mrbbc_gc_leave(&frame);
     return 1;
@@ -15446,7 +15450,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       if (n > 16) mrbbc_raise("NotImplementedError", "an Enumerator's yield of more than 16 values is not lowered yet");
       mrbbc_gc_enter(&sframe, sargv, 17);
       rc_push_item(&sargv[0], argv[0]);
-      for (k = 0; k < n; k++) sargv[k + 1] = ary_of(&argv[1])->items[k];
+      for (k = 0; k < n; k++) rc_push_item(&sargv[k + 1], ary_of(&argv[1])->items[k]);
       for (k = n + 1; k < 17; k++) sargv[k] = nil_value();
       rc_push_item(&roots[1], clo_of(&roots[0])->self);
       mrbbc_yield(ret, &roots[1], sargv, n);
@@ -16540,9 +16544,9 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
   if (method == MRBBC_I_ANY) mv_store_counted(&roots[2], bool_value(0));
   for (i = 0; i < (bytes ? str_of(&roots[0])->len : method == MRBBC_I_MAP_BANG ? original_len : ary_of(&roots[0])->len); i++) {
     /* The pinned non-UTF8 mruby each_char yields fresh one-byte Strings and reads live length. */
-    roots[3] = chars ? new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + i, 1) :
+    rc_push_item(&roots[3], chars ? new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + i, 1) :
                bytes ? int_value((unsigned char)str_of(&roots[0])->p[i]) :
-               i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value();
+               i < ary_of(&roots[0])->len ? ary_of(&roots[0])->items[i] : nil_value());
     rc_push_item(&roots[6], roots[3]);
     mrbbc_yield(&roots[4], &roots[1], &roots[5], 1);
     if (mrbbc_unwinding()) break;
@@ -16609,7 +16613,7 @@ static void range_values(MV *dst, const MV *recv) {
     MrbbcGCFrame range_f_;                                          \
     const MV *range_ary_ = &range_r_[1];                            \
     mrbbc_gc_enter(&range_f_, range_r_, 2);                         \
-    range_r_[0] = *(recv);                                          \
+    rc_push_item(&range_r_[0], *(recv));                                          \
     range_values(&range_r_[1], &range_r_[0]);                       \
     CALL;                                                           \
     if (self_value) rc_push_item(dst, range_r_[0]);                             \
@@ -17201,7 +17205,7 @@ __attribute__((noinline)) static long it_src_begin(MV *st, const MV *recv, const
     case MRBBC_IT_SELECT:
     case MRBBC_IT_REJECT:
       if (hash) mrbbc_hash_new(&st[7], 0);
-      else st[7] = new_ary_value(n);
+      else rc_push_item(&st[7], new_ary_value(n));
       break;
     case MRBBC_IT_INJECT_INIT:
     case MRBBC_IT_EACH_WITH_OBJECT:
@@ -18789,7 +18793,7 @@ void mrbbc_at_exit(MV *dst, const MV *blk) {
     at_exit_cap = cap;
   }
   mrbbc_gc_register(blk);
-  at_exit_blocks[at_exit_n++] = *blk;
+  rc_push_item(&at_exit_blocks[at_exit_n++], *blk);
   rc_push_item(dst, *blk);
 }
 
@@ -23278,11 +23282,33 @@ MRBBC_NO_ASAN static void scan_c_stack(void) {
 #else
 /* The frames the lowered functions registered (mrbbc_gc_enter), each with the argument vector of its last splat call, and
  * the values the helpers protect while they allocate (gc_protect). */
+#if RC_VERIFY_ON
+/* The frames scanned in this collection: a fiber's chain runs into its resumer's frames, which ctx_mark scans again, and
+ * a reference in a frame is one edge however many chains reach it. */
+static const MrbbcGCFrame **rc_seen_frames;
+static size_t rc_seen_n, rc_seen_cap;
+static int rc_frame_seen(const MrbbcGCFrame *f) {
+  size_t i;
+  for (i = 0; i < rc_seen_n; i++)
+    if (rc_seen_frames[i] == f) return 1;
+  if (rc_seen_n == rc_seen_cap) {
+    rc_seen_cap = rc_seen_cap == 0 ? 64 : rc_seen_cap * 2;
+    rc_seen_frames = realloc(rc_seen_frames, rc_seen_cap * sizeof *rc_seen_frames);
+    if (rc_seen_frames == NULL) abort();
+  }
+  rc_seen_frames[rc_seen_n++] = f;
+  return 0;
+}
+#endif
 static void scan_frames(const MrbbcGCFrame *top, const MV *const *prot, int prot_n) {
   const MrbbcGCFrame *f;
   int i;
   for (f = top; f != NULL; f = f->prev) {
     long k;
+#if RC_VERIFY_ON
+    /* the rest of the chain (its prev links) was scanned with f: no second edge for its references */
+    if (rc_frame_seen(f)) break;
+#endif
 #if RC_ROOTS_ON
     rc_scope_obj = 1;  /* a frame's references are counted too (MRBBC_RC_ROOTS): the verifier checks them as edges */
 #endif
@@ -23332,6 +23358,9 @@ static unsigned ctx_mark_epoch;
 static void mark_roots(void) {
   size_t i;
   ctx_mark_epoch++;
+#if RC_VERIFY_ON
+  rc_seen_n = 0;  /* the frames scanned by this collection only */
+#endif
   mark_obj(object_cls());
   mark_obj(basic_cls);
   for (i = 0; i < (size_t)BC_COUNT; i++) mark_obj(bcls[i]);
@@ -23612,7 +23641,7 @@ void mrbbc_gc_register(const MV *v) {
     gc_registered = p;
     gc_registered_cap = cap;
   }
-  gc_registered[gc_registered_n++] = *v;
+  rc_push_item(&gc_registered[gc_registered_n++], *v);
 }
 
 void mrbbc_gc_unregister(const MV *v) {
@@ -24148,8 +24177,8 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   error->exception = nil_value();
   errinfo_setup();
   mrbbc_gc_enter(&saved_frame, saved_value, 2);
-  saved_value[0] = unwind_value;
-  saved_value[1] = errinfo_cur;
+  rc_push_item(&saved_value[0], unwind_value);
+  rc_push_item(&saved_value[1], errinfo_cur);
   previous_errinfo_n = errinfo_n;
   guard.error = error;
   guard.buffers = NULL;
@@ -26313,7 +26342,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
     if (tag_of(splat) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "a splat of this kind is not lowered yet");
     nargs = ary_of(splat)->len;
     if (nargs > 16) mrbbc_raise("NotImplementedError", "a splat of more than 16 arguments is not lowered yet");
-    for (i = 0; i < nargs; i++) spread[i] = ary_of(splat)->items[i];
+    for (i = 0; i < nargs; i++) rc_push_item(&spread[i], ary_of(splat)->items[i]);
     args = spread;
   }
   if (is_set(recv)) {
@@ -28817,7 +28846,7 @@ void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, 
     rc_push_item(&r[2], enum_elements(&r[0], names[kind]));
   }
   if (hash_out) mrbbc_hash_new(&r[3], 0);
-  else r[3] = new_ary_value(0);
+  else rc_push_item(&r[3], new_ary_value(0));
   rc_push_item(&r[4], nil_value()); /* argv[0] of a yield; the element is r[5], the index r[6] */
   for (i = 0; i < ary_of(&r[2])->len; i++) {
     int keep;
@@ -30009,7 +30038,7 @@ static void uri_merge(MV *dst, const MV *u, const MV *oth) {
     /* set_authority(user, password, host, port || default_port), then the reference's path */
     for (i = UI_USER; i <= UI_PORT; i++) {
       rc_push_item(&r[3], uri_get(&r[1], i));
-      if (i == UI_PORT && tag_of(&r[3]) == MRBBC_NIL) r[3] = uri_default_port(uri_kind(&r[2]));
+      if (i == UI_PORT && tag_of(&r[3]) == MRBBC_NIL) rc_push_item(&r[3], uri_default_port(uri_kind(&r[2])));
       uri_put(&r[2], i, &r[3]);
     }
     rc_push_item(&r[3], uri_get(&r[1], UI_PATH));

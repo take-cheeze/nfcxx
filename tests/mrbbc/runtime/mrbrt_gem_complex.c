@@ -163,7 +163,7 @@ static void cpx_divide(MV *dst, const MV *ar, const MV *ai, const MV *br, const 
   MrbbcGCFrame frame;
   int flo = tag_of(ar) == MRBBC_FLT || tag_of(ai) == MRBBC_FLT || tag_of(br) == MRBBC_FLT || tag_of(bi) == MRBBC_FLT;
   mrbbc_gc_enter(&frame, r, 10);
-  r[0] = *ar; r[1] = *ai; r[2] = *br; r[3] = *bi;
+  rc_push_item(&r[0], *ar); rc_push_item(&r[1], *ai); rc_push_item(&r[2], *br); rc_push_item(&r[3], *bi);
   if (!flo) {
     /* Integers: ((ac + bd) + (bc - ad)i) / (c*c + d*d), exact or not lowered (CRuby's Rational parts) */
     int64_t a, b, c, d, ac, bd, bc, ad, cc, dd, n, x, y;
@@ -263,12 +263,12 @@ RT_SHARED void cpx_binop(int op, MV *dst, const MV *a, const MV *b) {
     case MRBBC_OP_ADD:
       /* Complex + real is (re + x, im); real + Complex is the same sum (Integer#+ and Float#+ of a Complex) */
       if (ac && bc) { r_add(&r[4], &r[0], &r[2]); r_add(&r[5], &r[1], &r[3]); }
-      else if (ac) { r_add(&r[4], &r[0], &r[2]); r[5] = r[1]; }
-      else { r_add(&r[4], &r[2], &r[0]); r[5] = r[3]; }
+      else if (ac) { r_add(&r[4], &r[0], &r[2]); rc_push_item(&r[5], r[1]); }
+      else { r_add(&r[4], &r[2], &r[0]); rc_push_item(&r[5], r[3]); }
       break;
     case MRBBC_OP_SUB:
       /* real - Complex is Complex(real, 0) - Complex (the coerced subtraction) */
-      if (ac && !bc) { r_sub(&r[4], &r[0], &r[2]); r[5] = r[1]; }
+      if (ac && !bc) { r_sub(&r[4], &r[0], &r[2]); rc_push_item(&r[5], r[1]); }
       else { r_sub(&r[4], &r[0], &r[2]); r_sub(&r[5], &r[1], &r[3]); }
       break;
     case MRBBC_OP_MUL:
@@ -406,7 +406,7 @@ RT_SHARED int cpx_send0(MV *dst, const MV *recv, int m) {
       mrbbc_gc_enter(&frame, r, 4);
       mv_store_counted(&r[0], *recv);
       if (m == MRBBC_M_UMINUS) r_neg(&r[1], &cpx_of(&r[0])->re);
-      else r[1] = cpx_of(&r[0])->re;
+      else rc_push_item(&r[1], cpx_of(&r[0])->re);
       r_neg(&r[2], &cpx_of(&r[0])->im);
       mv_store_counted(dst, cpx_new(r[1], r[2]));
       mrbbc_gc_leave(&frame);
@@ -430,15 +430,15 @@ RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m) {
   mv_store_counted(&r[0], *recv);
   cpx_parts(&r[0], &r[1], &r[2]);
   switch (m) {
-    case MRBBC_M_REAL: r[3] = r[1]; break;
-    case MRBBC_M_IMAG: r[3] = r[2]; break;
+    case MRBBC_M_REAL: rc_push_item(&r[3], r[1]); break;
+    case MRBBC_M_IMAG: rc_push_item(&r[3], r[2]); break;
     case MRBBC_M_CONJ:
       if (cpx) cpx_send0(&r[3], &r[0], MRBBC_M_CONJ);
-      else r[3] = r[0];
+      else rc_push_item(&r[3], r[0]);
       break;
     case MRBBC_M_ARG:
       if (cpx) r[3] = flt_value(ruby_atan2(num_double(&r[2]), num_double(&r[1])));
-      else if (tag_of(&r[0]) == MRBBC_FLT && isnan(flt_of(&r[0]))) r[3] = r[0];
+      else if (tag_of(&r[0]) == MRBBC_FLT && isnan(flt_of(&r[0]))) rc_push_item(&r[3], r[0]);
       else if (r_tpositive(&r[0])) r[3] = int_value(0);
       else r[3] = flt_value(M_PI);
       break;
@@ -517,8 +517,8 @@ void mrbbc_kernel_complex(MV *dst, MV *argv, long argc) {
   mv_store_counted(&r[0], argv[1]);
   r[1] = argc == 2 ? argv[2] : int_value(0);
   /* a Complex argument of an exact-zero imaginary part is its real part */
-  if (tag_of(&r[0]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[0])->im)) r[0] = cpx_of(&r[0])->re;
-  if (tag_of(&r[1]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[1])->im)) r[1] = cpx_of(&r[1])->re;
+  if (tag_of(&r[0]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[0])->im)) rc_push_item(&r[0], cpx_of(&r[0])->re);
+  if (tag_of(&r[1]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[1])->im)) rc_push_item(&r[1], cpx_of(&r[1])->re);
   if (tag_of(&r[0]) == MRBBC_CPX && r_exact_zero(&r[1])) {
     mv_store_counted(&r[4], r[0]);
   } else if (tag_of(&r[0]) != MRBBC_CPX && tag_of(&r[1]) != MRBBC_CPX) {
