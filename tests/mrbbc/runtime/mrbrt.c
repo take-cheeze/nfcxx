@@ -687,6 +687,11 @@ void mrbbc_flt_new(MV *dst, long long bits) {
   memcpy(&d, &i, sizeof d);
   rc_push_item(dst, flt_value(d));
 }
+#if MRBBC_VALUE == 4 && UINTPTR_MAX == 0xffffffffu && !defined(__unix__) && !defined(__APPLE__) && !defined(_WIN32)
+/* Stay in the same 16-byte pool size classes on a Cortex-M, including the conservative collector's link. */
+typedef char mrbbc_small_def[sizeof(GCHdr) + sizeof(MDef) <= 64 ? 1 : -1];
+typedef char mrbbc_small_class[sizeof(GCHdr) + sizeof(MClass) <= 112 ? 1 : -1];
+#endif
 /* The lowered code's Float operations box their result here (the word layouts). The lowered code tells a Float by the
  * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
 typedef char mrbbc_kind_before_object[offsetof(GCHdr, kind) + 4 == sizeof(GCHdr) ? 1 : -1];
@@ -1092,7 +1097,11 @@ void *mrbbc_foreign_data(const MV *value, const void *domain) {
  * table (weak_bucket) by its target, and the target's header has the weakd bit: the free of an object with the bit clears
  * the references to it (weak_clear), so no other object pays for them, and the table holds only weak references. A
  * reference to an immediate (nil, a boolean, a Symbol, a small Integer) is strong: the value is marked (weak_mark). */
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define WEAK_BUCKETS 1024
+#else
+#define WEAK_BUCKETS 16  /* collisions only lengthen the chain of references to check */
+#endif
 typedef struct MWeakRef {
   void *target;             /* the object, NULL once it is collected (and while the reference is not linked) */
   int tag;                  /* the object's tag (tag_of of the target), for the value a get makes */
