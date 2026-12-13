@@ -6728,6 +6728,15 @@ std::string sclass_base(const std::string &cref) {
   return cref;
 }
 
+// object_builtin_lift: the Object builtins (Kernel and BasicObject methods of mruby) a self call of which the lowering may make an
+// explicit call on self, when owner_chain_clear allows it. send, respond_to?, method and initialize are left out: they have
+// their own reflective or constructor handling.
+bool object_builtin_lift(const std::string &name) {
+  static const std::set<std::string> names = {"class", "dup", "clone", "freeze", "frozen?", "is_a?",
+                                              "kind_of?", "instance_of?"};
+  return names.count(name) != 0;
+}
+
 // owner_chain_clear: a self call of a name the program defines is still Object's method, as CRuby's lookup finds it, when the
 // class a method (or a block of one) is defined in has a known chain (class_chain) on which no class defines the name, and
 // no class defining it has that class on its own chain (a subclass's override would be self's method, which the call must
@@ -16652,10 +16661,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const mrb::Irep *home = kind == Kind::Method ? &irep
                                 : kind == Kind::Block && sh.block_method.count(&irep) != 0 ? sh.block_method.at(&irep)
                                                                                            : nullptr;
-        const bool lift = (name == "new" || name == "hash") && owner_chain_clear(sh, home, name);
+        const bool lift = (name == "new" || name == "hash" || object_builtin_lift(name)) && owner_chain_clear(sh, home, name);
         // Kernel#hash of self, a name the program does not define: the explicit call's Object#hash (the hash Hash keys and
         // eql? use; a Struct's or a Data's of its members)
         if (name == "hash" && (sh.defined.count(name) == 0 || lift) && k == 0 && n == 0 && in.op != mrb::OP_SSENDB) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false);
+          break;
+        }
+        // An Object builtin of self (object_builtin_lift) a program that does not define it on self's chain: the explicit call on
+        // self finds Object's builtin, with the arguments the call has (none is a splat or a block).
+        if (object_builtin_lift(name) && (sh.defined.count(name) == 0 || lift) && k == 0 && in.op != mrb::OP_SSENDB) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false);
           break;
