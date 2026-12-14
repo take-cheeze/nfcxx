@@ -410,7 +410,8 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
           if (mrb_type(v) != MRB_TT_STRING) nfcx_type_error(v, "String");
           out = va_arg(ap, const char **);
           if (c == 's') len = va_arg(ap, mrb_int *);
-          *out = nfcx_cstr_copy(v);  /* a copy: the runtime's string is not NUL-terminated; the copy is not freed */
+          /* The native frame roots v. Only z requires a NUL terminator. */
+          *out = c == 's' ? RSTRING_PTR(v) : nfcx_cstr_copy(v);
           if (len != NULL) *len = RSTRING_LEN(v);
           break;
         }

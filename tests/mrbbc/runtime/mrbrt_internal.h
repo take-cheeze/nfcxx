@@ -221,10 +221,10 @@ typedef struct RuntimeGuard {
     MrbbcGCFrame set_f_;                                            \
     const MV *set_ary_ = &set_r_[1];                                \
     mrbbc_gc_enter(&set_f_, set_r_, 2);                             \
-    set_r_[0] = *(recv);                                            \
+    mv_store_counted(&set_r_[0], *(recv));                          \
     set_elements(&set_r_[1], &set_r_[0]);                           \
     CALL;                                                           \
-    if (self_value) *dst = set_r_[0];                               \
+    if (self_value) mv_store_counted(dst, set_r_[0]);               \
     mrbbc_gc_leave(&set_f_);                                        \
   } while (0)
 
@@ -357,11 +357,11 @@ typedef struct MClassX {
   /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
    * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
   struct MClass **incs, **exts;
-  long ninc, capinc, next_, capext;
+  long ninc, next_;
   /* the program modules `prepend` put in front of this class or module (mrbbc_prepend), in the order they were added (the last
    * is the first in the method lookup, before the class's own methods, as Ruby's ancestors have it) */
   struct MClass **pres;
-  long npre, cappre;
+  long npre;
 } MClassX;
 
 typedef struct MClass {
@@ -373,11 +373,11 @@ typedef struct MClass {
   struct MClass *next;
   MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
   MClassX *x;           /* NULL until the class has one of its rarer parts (cls_x) */
-  uint8_t is_module;        /* a module (MODULE) rather than a class: it has no superclass */
-  uint8_t is_native;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
-  uint8_t is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
-  uint8_t anon;             /* a Struct class not yet named by a constant */
-  uint8_t is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
+  uint8_t is_module : 1;        /* a module (MODULE) rather than a class: it has no superclass */
+  uint8_t is_native : 1;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
+  uint8_t is_struct : 1;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
+  uint8_t anon : 1;             /* a Struct class not yet named by a constant */
+  uint8_t is_data : 1;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
   uint8_t ivar_slots;       /* the inline ivar slots a new instance gets (obj_new): the most ivars an instance has had, up to
                              * OBJ_SLOTS_MAX */
   uint8_t esc_n;

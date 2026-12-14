@@ -1,0 +1,8 @@
+; Trusted call-effects for the stdio output functions (opt-in: --effects scripts/pathb-stdio.effects).
+;
+; printf's format is external-only: a literal or other external string, read through its NUL-terminated extent, which
+; no contract here describes. Its tail is checked per argument (check_tail_argument in pathb-borrowck.rb): a pointer
+; must name external memory (%s reads it, %n writes it), and a scalar carries no provenance. printf is nothrow and
+; keeps no pointer. It accesses stdout's hidden state, which is external to every checked frame and holds no local
+; address (the escape rule), so the summary is closed for the checker's purposes. See docs/notes/pathb-borrowck.md.
+(call-effects "printf" (returns int) (nothrow) (noescape) (closed) (args (external char) (variadic)))

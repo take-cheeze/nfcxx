@@ -189,7 +189,13 @@ void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* A register copy's word counted (the lowering's --rc-counts, for a runtime built with MRBBC_RC_VERIFY). */
 #ifdef MRBBC_WORD /* the word layouts only (value 8 and 4) */
 void mrbbc_rc_inc_word(MRBBC_WORD w);
+/* Register overwrites (mrb_lower.cpp's rc_overwrites): a store that releases the value it replaces, and the release after a
+ * call that wrote the register (old: the word before the call). */
+void mrbbc_rc_store_word(void *slot, MRBBC_WORD w);
+void mrbbc_rc_after_call(void *slot, MRBBC_WORD old);
 #endif
+/* The counts a frame's slots hold, released when it is left (the lowering's --rc-counts; keep: a heap frame's locals). */
+void mrbbc_rc_leave(MrbbcGCFrame *f, long keep);
 /* A frame on the stack whose closures a call may keep (mrb_lower.cpp's iter_open_frame): mrbbc_clo_open lists the block, unless
  * recv's map, select or reject keeps no block; when the frame goes (mrbbc_gc_leave_open, or a raise past it) the closures it
  * lists take a heap copy of the frame. */
@@ -708,7 +714,9 @@ void mrbbc_sym(MV *dst, const char *name);
 /* The same calls with the name as an index into the module's name table (mrbbc_lower --sym-ids), which the module
  * hands over with mrbbc_symtab_init before its other code runs: a small index is an immediate at the call site where a
  * name's address takes a literal-pool word. */
-void mrbbc_symtab_init(const char *const *names);
+/* n names; sorted: their indexes in byte order of the names, as little-endian 16-bit numbers (NULL: no ROM symbols, every
+ * name is interned at run time) */
+void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted);
 /* the module's static names (sorted), handed over before its other code runs; see mrbbc_find_dyn */
 void mrbbc_static_names_init(const char *const *names, long n);
 void mrbbc_sym_i(MV *dst, int name);
