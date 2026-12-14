@@ -27,15 +27,13 @@ struct TypedNative {
 // byte and an int64). The runtime must be built with the same MRBBC_VALUE (tests/mrbbc/runtime/mrbrt.h).
 struct LowerOptions {
   int value_bytes = 8;
-  // --typed-natives=FILE: the table of typed natives (gen_typed_natives.rb). Read and checked.
+  // --typed-natives=FILE: the table of typed natives (gen_typed_natives.rb). Read and checked. A send the facts prove calls a
+  // row's C entry point directly (typed_direct_prepare), so the program must link nfcx_shim_<symbol> (--shims).
   std::vector<TypedNative> typed_natives;
   // --world-methods=FILE: the method table of the world the boot recorded (tools/world/world_methods.rb writes it from a
   // manifest). Read only to annotate the census: a "not defined by the program" refusal says whether the world defines its
   // name along its owner's chain. Nothing is lowered differently.
   std::string world_methods;
-  // --typed-direct-natives: a send the facts prove a typed native's call is a direct call of its C entry point
-  // (typed_direct_prepare). Off by default; needs typed_natives, and the program must link nfcx_shim_<symbol> (--shims).
-  bool typed_direct_natives = false;
   // Count the heap values a register copy stores (the runtime built with MRBBC_RC_VERIFY, the walking pool, value size 8):
   // each copy calls mrbbc_rc_inc_word on the word it stores, so the reference counts of the frame's values are kept.
   bool rc_counts = false;
@@ -69,8 +67,10 @@ struct LowerOptions {
   bool ver_regions = true;
   // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
   bool shared_dispatch = false;
-  // A self call of a name the program defines once in its class binds to that method with no lookup (direct_static_target's
-  // proof in mrb_lower.cpp). --no-direct-static-sends keeps every such send on the dispatch.
+  // Direct static sends (on by default; --no-direct-static-sends turns it off): a self call of a name the program defines
+  // once, in its class or an ancestor, binds to that method with no lookup (direct_static_target's proof in mrb_lower.cpp), and
+  // so does an explicit receiver the type facts prove an instance of its class (recv_direct_prepare). The count of such sends
+  // goes to stderr.
   bool direct_static_sends = true;
   // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
   // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On for the closed world; no flag.
