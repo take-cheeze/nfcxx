@@ -3747,11 +3747,13 @@ void emit_arg_vector(Ctx &c, const std::string &argv, const std::string &self, u
   emit_args(c, argv, a, n);
 }
 
-// The block of a call that has none: a slot of this frame holding nil, named `name`.
-std::string nil_block(Ctx &c, const std::string &name) {
-  c.add_slot(name, kV());
-  store_tag(c, "$\"" + name + "\"", kTagNil);
-  return "$\"" + name + "\"";
+// The block of a call that has none (or another nil operand): one slot of the frame that nothing writes. Every entry sets
+// the frame's slots to nil (mrbbc_gc_enter, mrbbc_method_enter_bind, ENTER_INLINE's stores), so it holds nil without a
+// store, and the calls only read it.
+std::string nil_block(Ctx &c, const std::string &) {
+  // (looked up, not remembered: a lowering that is redone drops the slots it added, vrest_step)
+  if (std::none_of(c.slots.begin(), c.slots.end(), [](const auto &s) { return s.first == "nilblk"; })) c.add_slot("nilblk", kV());
+  return "$\"nilblk\"";
 }
 
 // The keyword flag of a call: 1 when it has keyword arguments (its hash is argv[n+1], see emit_kwargs), else 0. k = 15 is a
