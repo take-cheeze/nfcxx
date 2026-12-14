@@ -13192,7 +13192,7 @@ enum { WI_K_STR = 1, WI_K_ARY, WI_K_HASH, WI_K_OBJ, WI_K_CLS, WI_K_CLO, WI_K_VEC
  * main object get the image's state */
 enum { WI_WK_OBJECT, WI_WK_BASIC, WI_WK_KERNEL, WI_WK_BUILTIN, WI_WK_MAIN, WI_WK_STREAM, WI_WK_ARGV, WI_WK_ENV, WI_WK_ENC };
 #define WI_MAGIC "MRBBCWI\n"
-#define WI_VERSION 1
+#define WI_VERSION 2
 
 static int world_in_fiber(void);
 static void host_stream(MV *dst, int fd);
@@ -13709,6 +13709,8 @@ static int world_image_write(const char *path, int id, const MV *argv, const MV 
       wi_ref(&w, &roots, r->owner);
     }
   }
+  wb_uv(&roots, (uint64_t)static_nnames);
+  for (i = 0; i < static_nnames; i++) wb_str(&roots, static_names[i]);
   wb_uv(&roots, (uint64_t)gem_nhidden);
   for (i = 0; i < gem_nhidden; i++) wb_str(&roots, gem_hidden_consts[i]);
   wb_uv(&roots, (uint64_t)gem_nlayers);
@@ -14466,6 +14468,17 @@ static void world_restore_main(MV *ret) {
       break;
     }
     set_owner((int)mid, c, kind);
+  }
+  /* Restore skips the top-level call that registers the sorted names for computed sends. */
+  {
+    const char **keys = NULL;
+    n = ri_len(&r, 1u << 24);
+    if (r.error == NULL && n > 0 && (keys = calloc((size_t)n, sizeof *keys)) == NULL) ri_fail(&r, "out of memory");
+    for (i = 0; i < n && r.error == NULL; i++) {
+      keys[i] = ri_name(&r);
+      if (keys[i] == NULL) ri_fail(&r, "missing static name");
+    }
+    if (r.error == NULL) mrbbc_static_names_init(keys, n);
   }
   /* the gem layers: the tables the program's prologue (which the restore skips) hands over (mrbbc_gem_tables), as the
    * image wrote them, in their sorted order */
