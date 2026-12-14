@@ -710,7 +710,7 @@ void mrbbc_flt_new(MV *dst, long long bits) {
 }
 #if MRBBC_VALUE == 4 && UINTPTR_MAX == 0xffffffffu && !defined(__unix__) && !defined(__APPLE__) && !defined(_WIN32)
 /* Stay in the same 16-byte pool size classes on a Cortex-M, including the conservative collector's link. */
-typedef char mrbbc_small_def[sizeof(GCHdr) + sizeof(MDef) <= 64 ? 1 : -1];
+typedef char mrbbc_small_def[sizeof(GCHdr) + sizeof(MDef) <= (MRBBC_SMALL_SYMBOLS ? 48 : 64) ? 1 : -1];
 typedef char mrbbc_small_class[sizeof(GCHdr) + sizeof(MClass) <= 112 ? 1 : -1];
 #endif
 /* The lowered code's Float operations box their result here (the word layouts). The lowered code tells a Float by the
@@ -826,13 +826,6 @@ int mrbbc_truthy_ptr(const void *v) {
 static long sym_count, sym_cap;
 /* MRBBC_SMALL_SYMBOLS (default off a hosted system, as the Wio Terminal's 192 KiB of RAM): the table has 16-bit slots (at
  * most 65534 symbols) and goes to 7/8 full, and symbol records grow in fixed-size pages. */
-#ifndef MRBBC_SMALL_SYMBOLS
-#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
-#define MRBBC_SMALL_SYMBOLS 0
-#else
-#define MRBBC_SMALL_SYMBOLS 1
-#endif
-#endif
 #if MRBBC_SMALL_SYMBOLS
 typedef uint16_t SymSlot;
 #define SYM_SHARD_BITS 3
@@ -1503,7 +1496,9 @@ static void run_row(MDef *buf, const MRun *r, int i) {
   const int w = info[0] | info[1] << 8, flags = w >> 14;
   memset(buf, 0, sizeof *buf);
   buf->name = r->names[i];
+#if !MRBBC_SMALL_SYMBOLS
   buf->sym = -1;
+#endif
   buf->id = w & 0x3fff;
   buf->min = (signed char)info[2];
   buf->max = (signed char)info[3];
@@ -1543,8 +1538,13 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
       continue;
     }
     if (d->name != name) {
+#if MRBBC_SMALL_SYMBOLS
+      (void)sym;
+      if (d->name[0] != name[0] || strcmp(d->name, name) != 0) continue;
+#else
       if (*sym == -2) *sym = intern_lookup(name);
       if (*sym < 0 || d->sym != *sym) continue;
+#endif
     }
     h.node = d;
     return h;
@@ -1586,7 +1586,12 @@ static void run_cut(MRun *r, int i, MDef *m) {
  * a name once) and returns the entry, which the caller may change further. */
 static MDef *add_def(MDef **head, const char *name, int id, long min, long max, int flags) {
   MDef *d;
+#if MRBBC_SMALL_SYMBOLS
+  long look = -2;
+  if (min < -128 || min > 127 || max < -128 || max > 127) mrbbc_raise("ArgumentError", "method arity out of range");
+#else
   long sym = intern(name), look = sym;
+#endif
   MHit h;
   meth_epoch++;
   h = find_hit(*head, name, &look);
@@ -1602,7 +1607,9 @@ static MDef *add_def(MDef **head, const char *name, int id, long min, long max, 
     }
   }
   d->name = name;
+#if !MRBBC_SMALL_SYMBOLS
   d->sym = sym;
+#endif
   d->visibility = private_name(name) ? 1 : 0;
   d->alias_owner = NULL;
   d->ivar = NULL;
@@ -1647,13 +1654,16 @@ static MDef *own_def(MDef **head, const char *name) {
   long sym = -2;
   MHit h = find_hit(*head, name, &sym);
   MDef *d;
-  long id;
   if (h.row < 0) return h.node;
   meth_epoch++;
-  id = intern(hit_name(h)); /* before gc_alloc: nothing holds d until run_cut links it */
+#if !MRBBC_SMALL_SYMBOLS
+  long id = intern(hit_name(h)); /* before gc_alloc: nothing holds d until run_cut links it */
+#endif
   d = gc_alloc(GC_DEF, sizeof *d);
   run_row(d, (const MRun *)h.node, h.row);
+#if !MRBBC_SMALL_SYMBOLS
   d->sym = id;
+#endif
   run_cut((MRun *)h.node, h.row, d);
   return d;
 }
@@ -1672,7 +1682,7 @@ static void arity_error(const MDef *d, long argc, long kw, long count) {
    * (optional, rest or post parameters) gives the count with the keyword hash */
   if (!d->kd && d->max != d->min) given = count;
   else given = argc + (argc == 0 && kw == 1 ? 1 : 0);
-  snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, d->min);
+  snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, (long)d->min);
   mrbbc_raise("ArgumentError", msg);
 }
 
@@ -12820,8 +12830,8 @@ static void world_defs(FILE *f, WorldSet *s, const MDef *list) {
     first = 0;
     fputs("{\"name\":", f);
     world_str(f, d->name);
-    fprintf(f, ",\"id\":%d,\"min\":%ld,\"max\":%ld,\"kw\":%s,\"visibility\":\"%s\",\"body\":\"%s\"", d->id, d->min, d->max,
-            d->kd ? "true" : "false", vis[d->visibility >= 0 && d->visibility <= 2 ? d->visibility : 0], body);
+    fprintf(f, ",\"id\":%d,\"min\":%ld,\"max\":%ld,\"kw\":%s,\"visibility\":\"%s\",\"body\":\"%s\"", d->id, (long)d->min, (long)d->max,
+            d->kd ? "true" : "false", vis[(unsigned)d->visibility <= 2 ? d->visibility : 0], body);
     if (d->ivar != NULL) {
       fputs(",\"ivar\":", f);
       world_str(f, d->ivar);
@@ -13977,10 +13987,20 @@ static void ri_defs(RImg *r, MDef **head) {
       ri_fail(r, "a method without a name");
       return;
     }
+#if !MRBBC_SMALL_SYMBOLS
     d->sym = intern(d->name);
+#endif
     d->id = (int)ri_sv(r);
-    d->min = (long)ri_sv(r);
-    d->max = (long)ri_sv(r);
+    int64_t min = ri_sv(r);
+    int64_t max = ri_sv(r);
+#if MRBBC_SMALL_SYMBOLS
+    if (min < -128 || min > 127 || max < -128 || max > 127) {
+      ri_fail(r, "method arity out of range");
+      return;
+    }
+#endif
+    d->min = (long)min;
+    d->max = (long)max;
     d->kd = ri_byte(r);
     d->visibility = ri_byte(r);
     d->fast = ri_byte(r);

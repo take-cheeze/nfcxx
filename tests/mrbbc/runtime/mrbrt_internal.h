@@ -255,6 +255,14 @@ typedef struct MHash {
   int idx_off;
 } MHash;
 
+#ifndef MRBBC_SMALL_SYMBOLS
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define MRBBC_SMALL_SYMBOLS 0
+#else
+#define MRBBC_SMALL_SYMBOLS 1
+#endif
+#endif
+
 /* Classes and objects. A method of the program is an MDef in the list of its class (newest first, so a redefinition wins),
  * and a top-level one is in object_class's list. A class has its name (the full one, A::B for a nested class), the key
  * GETCONST and CLASS find it by (the plain name), its class-level instance variables, and the next class of the registry.
@@ -262,8 +270,17 @@ typedef struct MHash {
 typedef struct MDef {
   struct MDef *next; /* first, where MRun has it: a list holds both */
   const char *name;
-  long sym;
   int id;
+#if MRBBC_SMALL_SYMBOLS
+  /* Like a def-table row, match the name directly. ENTER has at most three 5-bit positional counts. */
+  int8_t min, max;
+  uint8_t visibility : 2;
+  uint8_t kd : 1;
+  uint8_t fast : 1;
+  uint8_t has_proc : 1;
+  uint8_t dm_kind : 2;
+#else
+  long sym;
   long min;  /* the required and post parameters: the fewest arguments */
   long max;  /* the most arguments: the required, optional and post parameters, or -1 with a rest parameter */
   int visibility; /* 0 public, 1 private, 2 protected */
@@ -271,6 +288,7 @@ typedef struct MDef {
   uint8_t fast;  /* only required parameters (vm.c's ENTER fast path): an empty `**h` splat is a positional argument */
   uint8_t has_proc;
   uint8_t dm_kind;
+#endif
   struct MClass *alias_owner; /* ALIAS lookup starts super at the class installing this entry */
   const char *ivar; /* an accessor attr_* defined with a name known at run time (mrbbc_attr_dyn): its "@name", else NULL */
   /* a method define_method or define_singleton_method made (mrbbc_define_method): has_proc is set and proc is its block,

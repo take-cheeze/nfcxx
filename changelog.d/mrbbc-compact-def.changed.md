@@ -1,0 +1,1 @@
+- mrbbc reduces heap use for method definitions on small-symbol targets. Method arity bounds must fit signed bytes.
