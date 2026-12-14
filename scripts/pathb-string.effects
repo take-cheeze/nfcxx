@@ -21,6 +21,7 @@
 (call-effects "_ZSt24__throw_invalid_argumentPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
 ; libstdc++'s [[noreturn]] throwers without an argument: each builds its exception from nothing the caller passes,
 ; and throws it, with the same trust in the runtime's exception state as the throwers above.
+(call-effects "_ZSt17__throw_bad_allocv" (returns void) (may-throw) (noescape) (closed) (args))
 (call-effects "_ZSt16__throw_bad_castv" (returns void) (may-throw) (noescape) (closed) (args))
 (call-effects "_ZSt25__throw_bad_function_callv" (returns void) (may-throw) (noescape) (closed) (args))
 (call-effects "_ZSt28__throw_bad_array_new_lengthv" (returns void) (may-throw) (noescape) (closed) (args))

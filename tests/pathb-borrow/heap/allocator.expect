@@ -1,0 +1,4 @@
+0
+inferred: (call-effects "allocate" (returns (ptr int) (external)) (may-throw) (noescape) (closed) (args (addr (struct "Alloc")) (value unsigned_long)))
+inferred: (call-effects "deallocate" (returns void) (nothrow) (noescape) (closed) (args (addr (struct "Alloc")) (external int)))
+ok: local lifetime checks passed (supported subset only)
