@@ -159,12 +159,12 @@ RT_SHARED void random_init(const MV *obj, long argc, long kw) {
   }
   seed = argc == 1 ? seed_arg(&obj[1]) : (int64_t)(mt_limited(mt_of_default(), ((uint64_t)1 << 62) - 1));
   mrbbc_gc_enter(&frame, roots, 2);
-  mv_store_counted(&roots[0], *obj);
-  mv_store_counted(&roots[1], new_str_value("", 0));
+  mv_fstore(&roots[0], *obj);
+  mv_fstore(&roots[1], new_str_value("", 0));
   mrbbc_str_resize(&roots[1], (long)sizeof(MtState));
   mt_seed((MtState *)(void *)str_of(&roots[1])->p, seed);
   mrbbc_setiv(&roots[0], "mt", &roots[1]);
-  mv_store_counted(&roots[1], int_value(seed));
+  mv_fstore(&roots[1], int_value(seed));
   mrbbc_setiv(&roots[0], "seed", &roots[1]);
   mrbbc_gc_leave(&frame);
 }
@@ -190,7 +190,7 @@ static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int ker
     mrbbc_raise("ArgumentError", msg);
   }
   if (a == NULL || (kernel && tag_of(a) == MRBBC_NIL)) {
-    mv_store_counted(dst, flt_value(mt_real(m)));
+    mv_fstore(dst, flt_value(mt_real(m)));
     return;
   }
   if (tag_of(a) == MRBBC_RANGE) {
@@ -198,11 +198,11 @@ static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int ker
     if (tag_of(&r->first) == MRBBC_INT && tag_of(&r->last) == MRBBC_INT) {
       int64_t lo = int_of(&r->first), hi = int_of(&r->last) - (r->exclude ? 1 : 0);
       if (hi < lo) {
-        if (kernel) mv_store_counted(dst, nil_value());
+        if (kernel) mv_fstore(dst, nil_value());
         else random_invalid(a);
         return;
       }
-      mv_store_counted(dst, int_value(lo + (int64_t)mt_limited(m, (uint64_t)(hi - lo))));
+      mv_fstore(dst, int_value(lo + (int64_t)mt_limited(m, (uint64_t)(hi - lo))));
       return;
     }
     if ((tag_of(&r->first) == MRBBC_INT || tag_of(&r->first) == MRBBC_FLT) &&
@@ -210,11 +210,11 @@ static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int ker
       double lo = num_double(&r->first), max = num_double(&r->last) - lo;
       if (isinf(max) || isnan(max)) mrbbc_raise("NotImplementedError", "rand of an infinite Float Range is not lowered yet");
       if (max > 0.0) {
-        mv_store_counted(dst, flt_value(lo + (r->exclude ? mt_real(m) : mt_real_incl(m)) * max));
+        mv_fstore(dst, flt_value(lo + (r->exclude ? mt_real(m) : mt_real_incl(m)) * max));
       } else if (max == 0.0 && !r->exclude) {
-        mv_store_counted(dst, flt_value(lo + 0.0));
+        mv_fstore(dst, flt_value(lo + 0.0));
       } else if (kernel) {
-        mv_store_counted(dst, nil_value());
+        mv_fstore(dst, nil_value());
       } else {
         random_invalid(a);
       }
@@ -225,7 +225,7 @@ static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int ker
   if (tag_of(a) == MRBBC_FLT && !kernel) {
     double max = flt_of(a);
     if (!(max > 0.0) || isinf(max)) random_invalid(a);
-    mv_store_counted(dst, flt_value(mt_real(m) * max));
+    mv_fstore(dst, flt_value(mt_real(m) * max));
     return;
   }
   if (tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT) {
@@ -239,11 +239,11 @@ static void random_rand(MV *dst, MtState *m, const MV *args, long nargs, int ker
     }
     if (n < 0 && kernel) n = -n;
     if (n <= 0) {
-      if (kernel) mv_store_counted(dst, flt_value(mt_real(m)));
+      if (kernel) mv_fstore(dst, flt_value(mt_real(m)));
       else random_invalid(a);
       return;
     }
-    mv_store_counted(dst, int_value((int64_t)mt_limited(m, (uint64_t)n - 1)));
+    mv_fstore(dst, int_value((int64_t)mt_limited(m, (uint64_t)n - 1)));
     return;
   }
   if (tag_of(a) == MRBBC_BIG) mrbbc_raise("NotImplementedError", "a Bignum bound of rand is not lowered yet");
@@ -305,7 +305,7 @@ void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV 
       old = mt_default_seed;
       mt_default_seed = nargs == 1 ? seed_arg(&args[0]) : (int64_t)mt_limited(&mt_default, ((uint64_t)1 << 62) - 1);
       mt_seed(&mt_default, mt_default_seed);
-      mv_store_counted(dst, int_value(old));
+      mv_fstore(dst, int_value(old));
       return;
     }
     case MRBBC_RND_SEED:
@@ -341,7 +341,7 @@ void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV 
         ary_of(&out)->items[i] = ary_of(&out)->items[j];
         ary_of(&out)->items[j] = t;
       }
-      mv_store_counted(dst, out);
+      mv_fstore(dst, out);
       return;
     }
     case MRBBC_RND_SAMPLE: {
@@ -362,8 +362,8 @@ void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV 
       a = ary_of(recv);
       len = a->len;
       if (nargs == 0) {
-        if (len == 0) mv_store_counted(dst, nil_value());
-        else mv_store_counted(dst, a->items[len == 1 ? 0 : rand_upto(m, len)]);
+        if (len == 0) mv_fstore(dst, nil_value());
+        else mv_fstore(dst, a->items[len == 1 ? 0 : rand_upto(m, len)]);
         return;
       }
       if (tag_of(&args[0]) != MRBBC_INT) {
@@ -418,7 +418,7 @@ void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV 
         }
         ary_of(&out)->len = n;
       }
-      mv_store_counted(dst, out);
+      mv_fstore(dst, out);
       gc_unprotect(mark);
       return;
     }

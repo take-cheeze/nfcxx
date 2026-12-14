@@ -18,7 +18,8 @@
 
 /* a counting runtime (MRBBC_RC, MRBBC_RC_VERIFY): a value the layer stores in a counted slot (a frame's, a register) is counted
  * there, because leaving the frame or overwriting the register releases it */
-#if (defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)
+#if ((defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)) && \
+    !(defined(MRBBC_RC_DEFERRED) && MRBBC_RC_DEFERRED)
 #define nfcx_rc_count(v) mrbbc_rc_inc_word((v).w)
 #else
 #define nfcx_rc_count(v) ((void)0)
@@ -573,6 +574,7 @@ static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
   b->slot = &b->own;
   b->t = t;
   mrbbc_foreign_new_marked(&box, &nfcx_data_domain_tag, b, nfcx_data_release, nfcx_data_mark);
+  mrbbc_arena_keep(&box);  /* (held across the ivar's allocation) */
   mrbbc_setiv(&v, nfcx_data_ivar, &box);
 }
 

@@ -145,6 +145,14 @@ double mrbbc_crm_pow(double x, double y);
 #ifndef MRBBC_RC_TRACE_BACKUP
 #define MRBBC_RC_TRACE_BACKUP 0
 #endif
+/* MRBBC_RC_DEFERRED=1 (with MRBBC_RC): the frames' slots and the C locals hold no counts (the lowering takes
+ * --rc-heap-counts, not --rc-counts); a drain pins what they hold instead. Only the heap's edges are counted. */
+#ifndef MRBBC_RC_DEFERRED
+#define MRBBC_RC_DEFERRED 0
+#endif
+#if MRBBC_RC_DEFERRED && !MRBBC_RC_FREEING
+#error "MRBBC_RC_DEFERRED needs MRBBC_RC"
+#endif
 typedef struct GCHdr {
 #if !MRBBC_GC_WALK
   struct GCHdr *next;  /* every object, newest first */
@@ -158,7 +166,7 @@ typedef struct GCHdr {
   uint8_t frozen : 1; /* independent of the mark bit, so collection preserves freeze */
   /* An Array that stands for an Enumerator whose each yields several values per element (a blockless each_with_index's
    * [element, index] pairs (MULTI_PAIRS), to_enum's values when each yield gave two or more (MULTI_VALUES)): see
-   * enum_multi_block */
+   * enum_multi_block. A GC_VEC with bit 1 is a heap frame of MRBBC_RC_DEFERRED (rc_frame_note) */
   uint8_t multi : 2;
   /* An Array made by a literal of the lowered code (mrbbc_ary_lit) that no runtime code has read since (ary_of clears it):
    * the lowered code may keep Float items unboxed in it (MAry.fd, ary_flt_seen; "Float items of Arrays" in
@@ -193,7 +201,7 @@ static inline void hdr_rc_dec(GCHdr *h) {
 enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN, GC_NRUN };
+       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN, GC_NRUN, GC_IVL };
 /* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
@@ -356,21 +364,51 @@ typedef struct MNRun {
   int n, id_base;
 } MNRun;
 
-typedef struct MIvar {
-  const char *name;
-  MV val;
-  struct MIvar *next;
-  long sym;
-#if MRBBC_VALUE != 16
-  /* the Float of an instance variable the lowered code keeps unboxed: val is then the word MRBBC_W_FLTIV (an immediate the
-   * collector skips) and the double is here; ivar_val boxes it on the first read that needs a value (mrb_lower.cpp's
-   * emit_getiv reads it itself for a Float operator) */
-  double d;
+/* MRBBC_IVAR_FLT: an instance variable can hold a Float the lowered code keeps unboxed (mrb_lower.cpp's "Floats across
+ * calls"): val is then the word MRBBC_W_FLTIV (an immediate the collector skips) and the double is d, 8 bytes past val
+ * (emit_getiv reads it there); ivar_val boxes it on the first read that needs a value. Without it a variable costs one
+ * value, and mrbbc_setiv_flt boxes. On by default on a hosted target; a microcontroller keeps the RAM. */
+#ifndef MRBBC_IVAR_FLT
+#if MRBBC_VALUE != 16 && (defined(__unix__) || defined(__APPLE__) || defined(_WIN32))
+#define MRBBC_IVAR_FLT 1
+#else
+#define MRBBC_IVAR_FLT 0
 #endif
-} MIvar;
+#endif
+#if MRBBC_IVAR_FLT && MRBBC_VALUE == 16
+#error "MRBBC_IVAR_FLT needs a word layout"
+#endif
+#if MRBBC_IVAR_FLT && MRBBC_VALUE == 4
+#define IVAR_FIELDS MV val; uint32_t d_pad; double d;
+#elif MRBBC_IVAR_FLT
+#define IVAR_FIELDS MV val; double d;
+#else
+#define IVAR_FIELDS MV val;
+#endif
 #if MRBBC_VALUE != 16
 #define MRBBC_W_FLTIV 8u
 #endif
+
+/* An instance variable's value: an object's inline slot (MObj), and the head of a node of a list (MIvar, IvEnt), so an
+ * inline cache keeps a pointer to val whatever holds it. */
+typedef struct IvSlot { IVAR_FIELDS } IvSlot;
+/* a class's instance variable or class variable, or a global: its name and value, on the owner's list */
+typedef struct MIvar {
+  IVAR_FIELDS
+  const char *name;
+  struct MIvar *next;
+  long sym;
+} MIvar;
+/* the instance variables of an object past its inline slots (or all of them, spilled), in the order they were set: a
+ * collected block of kind GC_IVL that only its object refers to (marked through it) */
+typedef struct IvEnt {
+  IVAR_FIELDS
+  long sym;
+} IvEnt;
+typedef struct IvList {
+  long n, cap;
+  IvEnt e[];
+} IvList;
 
 /* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
 typedef struct MConst {
@@ -402,6 +440,9 @@ typedef struct MClass {
   MDef *defs;
   MDef *sdefs;          /* the singleton methods (def self.name, SDEF): called on the class itself, inherited by subclasses */
   MIvar *ivars;
+  /* the layout of its instances' inline slots: slot j holds the ivar of symbol ivl[j] (ivl_n of them, learned as its
+   * instances set new ones; a malloc'd buffer of the class) */
+  long *ivl;
   struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
   struct MClass *next;
   MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
@@ -411,8 +452,7 @@ typedef struct MClass {
   uint8_t is_struct : 1;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
   uint8_t anon : 1;             /* a Struct class not yet named by a constant */
   uint8_t is_data : 1;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
-  uint8_t ivar_slots;       /* the inline ivar slots a new instance gets (obj_new): the most ivars an instance has had, up to
-                             * OBJ_SLOTS_MAX */
+  uint8_t ivl_n;
   uint8_t esc_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* Instances that died in the lowered code that owned them (mrbbc_obj_dead), for the next new of the class to reuse
@@ -431,25 +471,20 @@ static inline const MClassX *cls_xr(const MClass *c) {
   return c->x != NULL ? c->x : &none;
 }
 
-/* An object. Its instance variables are the list at ivars (the last one set first). Its first nslot nodes are not objects
- * of their own but the slots at the end of the object (slot[0..nslot), the first nused of them taken, in the order the
- * ivars were added): the GC marks their values through the object and frees them with it. A node past the slots is a
- * GC_IVAR of its own. A slot is never taken twice (a removed ivar's slot stays unused), so nadded, the nodes ever added
- * (counted up to OBJ_SLOTS_MAX), is what the class's ivar_slots learns from. */
-#define OBJ_SLOTS_MAX 8
+/* An object. Its instance variables are its inline slots, slot[j] the one cls->ivl[j] names (nslot of them, the layout of
+ * the class when it was made; an unset one holds the word IV_UNDEF), then the list at iv: one whose layout slot it does not
+ * have, or that its class's layout has no room for. The slots set are in the order they were set (hi is 1 + the highest
+ * one), all before the list, so the order of the variables is the slots' then the list's. A variable that would break that
+ * spills the object (obj_spill): every variable moves to the list, which then holds all of them. */
+#define IVL_MAX 255
 typedef struct MObj {
   MClass *cls;
-  MIvar *ivars;
+  IvList *iv;
   MDef *sdefs;  /* the singleton methods of this object (def obj.name, SDEF): called on this object only */
   struct MClass *ext; /* the modules the object extends (obj.extend(M)): a hidden class whose exts lists them, or NULL */
-  unsigned char nslot, nused, nadded;
-  MIvar slot[];
+  unsigned char nslot, hi, spilled;
+  IvSlot slot[];
 } MObj;
-
-/* whether v is one of o's inline slots */
-static inline int obj_slot(const MObj *o, const MIvar *v) {
-  return (uintptr_t)v >= (uintptr_t)o->slot && (uintptr_t)v < (uintptr_t)(o->slot + o->nslot);
-}
 
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,
@@ -640,7 +675,15 @@ static inline void mv_set_counted(MV *slot, MV v) {
 #define mv_store_counted(dst, v) (*(dst) = (v))
 #define mv_set_counted(slot, v) (*(slot) = (v))
 #endif
-static inline void set_obj(MV *dst, int tag, const void *p) { mv_store_counted(dst, ptr_value(tag, p)); }
+/* A store into a frame's slot or a C local: counted as mv_store_counted when frames hold counts, a plain store under
+ * MRBBC_RC_DEFERRED (the drain pins the frames). */
+#if MRBBC_RC_DEFERRED
+#define mv_fstore(dst, v) (*(dst) = (v))
+#else
+#define mv_fstore(dst, v) mv_store_counted(dst, v)
+#endif
+/* (dst is a register, a frame's slot, a C local or a global root: a frame store, mv_fstore) */
+static inline void set_obj(MV *dst, int tag, const void *p) { mv_fstore(dst, ptr_value(tag, p)); }
 
 /* the define_method body of src (its block and the super's start) to dst, an entry made from src (alias, visibility): the
  * body is a counted holder (GC_DEF's proc), so the copy counts it (a count of a replaced body runs high, never low) */
