@@ -38,6 +38,7 @@ static void rc_zct_push(void *p) {
 static void rc_zct_add(GCHdr *h);
 static void rc_foreign_forget(MForeign *f);
 static void rc_foreign_note(MForeign *f);
+static int rc_kind_freeable(unsigned kind);
 static unsigned long rc_swept;  /* the objects the backup trace found unreachable with a count (rc_trace_keeps) */
 static unsigned long rc_swept_kind[32];
 #endif
@@ -23694,6 +23695,8 @@ static void free_object(GCHdr *h) {
  * reported once (MRBBC_GC_STATS=2, by trace): the counts missed it, a cycle or a count that runs high. */
 static int rc_trace_keeps(GCHdr *h) {
 #if RC_ZCT_ON
+  /* the parts counts never free (an object's ivar nodes, classes, method entries) may belong to an object it keeps */
+  if (!h->stack && !rc_kind_freeable(h->kind)) return 1;
   if (h->stack || hdr_rc(h) == 0) return 0;
   if (hdr_rc(h) != HDR_RC_MAX) {
     h->block |= (uint16_t)(HDR_RC_MAX << HDR_RC_SHIFT);
