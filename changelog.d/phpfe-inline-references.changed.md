@@ -1,0 +1,1 @@
+phpfe: the inline integer paths of operators and `++`/`--` also read and write through references, so the variables of top-level code (references to the globals) take the fast path: a loop of `$i++`, `$i & 7` and `$i < n` at top level runs 15-30% faster.

@@ -1285,6 +1285,24 @@ class Fn {
     return r;
   }
 
+  // The PV a place names, for the inline paths: the place itself, or, for a reference (the variables of top-level code
+  // are references to the globals), the value it refers to, read through inline (a reference never holds another).
+  // An unboxed variable keeps its token. The runtime's calls keep the place and resolve it themselves.
+  std::string deref_at(const std::string &p) {
+    if (ub_of(p)) return p;
+    std::string q = reg(), t = reg(), c = reg(), lend = label();
+    line("(let " + q + " " + kPV + " (offset " + p + " 0))");
+    line("(let " + t + " int (load int " + p + "))");
+    line("(let " + c + " bool (ne int " + t + " " + c_int(PHP_REFERENCE) + "))");
+    goto_if(c, lend);
+    std::string a = reg(), rv = reg();
+    line("(let " + a + " " + kPtr + " (offset " + p + " 8))");
+    line("(let " + rv + " " + kPtr + " (load " + kPtr + " " + a + "))");
+    line("(set " + q + " (offset " + rv + " 8))");
+    raw_label(lend);
+    return q;
+  }
+
   // DST = A op B, with an inline path when both are integers (and for arithmetic and comparisons, numbers).
   void binop_at(int op, const std::string &dst, const std::string &a, const std::string &b) {
     bool arith = op == PHPOP_ADD || op == PHPOP_SUB || op == PHPOP_MUL;
@@ -1299,13 +1317,14 @@ class Fn {
       call_out("phprt_binop", {c_int(op), dst, a, b});
       return;
     }
+    std::string ai = deref_at(a), bi = deref_at(b), di = deref_at(dst);
     bool flt = hot_ > 0 && (arith || div || (cmp && !ident));  // a float path
     std::string lslow = label(), ldone = label(), lflt = label();
     std::string miss = flt ? lflt : lslow;
     if (!div) {
-      guard_tag(a, PHP_LONG, miss);
-      guard_tag(b, PHP_LONG, miss);
-      std::string x = long_at(a), y = long_at(b);
+      guard_tag(ai, PHP_LONG, miss);
+      guard_tag(bi, PHP_LONG, miss);
+      std::string x = long_at(ai), y = long_at(bi);
       if (arith) {
         std::string r;
         if (op == PHPOP_MUL) {
@@ -1319,13 +1338,13 @@ class Fn {
                                           : op2("and", "long", op2("xor", "long", x, y), op2("xor", "long", x, r));
           goto_if(op2("lt.s", "long", m, c_long(0), "bool"), lslow);
         }
-        put_long(dst, r);
+        put_long(di, r);
       } else if (mod) {
         // % 0 throws, % -1 is 0 (and INT64_MIN % -1 would trap): the runtime's
         goto_if(op2("le.u", "long", op2("wadd", "long", y, c_long(1)), c_long(1), "bool"), lslow);
-        put_long(dst, op2("crem", "long", x, y));
+        put_long(di, op2("crem", "long", x, y));
       } else if (bits) {
-        put_long(dst, op2(op == PHPOP_BAND ? "and" : op == PHPOP_BOR ? "or" : "xor", "long", x, y));
+        put_long(di, op2(op == PHPOP_BAND ? "and" : op == PHPOP_BOR ? "or" : "xor", "long", x, y));
       } else {
         std::string c;
         switch (op) {
@@ -1336,7 +1355,7 @@ class Fn {
           case PHPOP_GT: c = op2("lt.s", "long", y, x, "bool"); break;
           default: c = op2("le.s", "long", y, x, "bool"); break;
         }
-        put_bool(dst, c);
+        put_bool(di, c);
       }
       jump(ldone);
     }
@@ -1344,16 +1363,16 @@ class Fn {
       raw_label(lflt);
       if (div) {
         // an integer quotient is the runtime's (int when exact): one operand must be a float here
-        std::string ta = tag_at(a), tb = tag_at(b);
+        std::string ta = tag_at(ai), tb = tag_at(bi);
         std::string bothint = op2("and", "bool", op2("eq", "int", ta, c_int(PHP_LONG), "bool"),
                                   op2("eq", "int", tb, c_int(PHP_LONG), "bool"));
         goto_if(bothint, lslow);
       }
-      std::string x = num_at(a, lslow), y = num_at(b, lslow);
+      std::string x = num_at(ai, lslow), y = num_at(bi, lslow);
       if (arith || div) {
         if (div) goto_if(op2("eq", "double", y, "(const double 0)", "bool"), lslow);
         const char *o = op == PHPOP_ADD ? "fadd" : op == PHPOP_SUB ? "fsub" : op == PHPOP_MUL ? "fmul" : "fdiv";
-        put_double(dst, op2(o, "double", x, y));
+        put_double(di, op2(o, "double", x, y));
       } else {
         // IEEE comparisons are PHP's for floats: NAN compares false, and != is the negation of ==
         std::string c;
@@ -1365,7 +1384,7 @@ class Fn {
           case PHPOP_GT: c = op2("lt.f", "double", y, x, "bool"); break;
           default: c = op2("le.f", "double", y, x, "bool"); break;
         }
-        put_bool(dst, c);
+        put_bool(di, c);
       }
       jump(ldone);
     }
@@ -1378,12 +1397,13 @@ class Fn {
   void incdec_at(int op, const std::string &p, const std::string &dst) {
     std::string lslow = label(), ldone = label();
     bool inc = op == PHPOP_PRE_INC || op == PHPOP_POST_INC;
-    guard_tag(p, PHP_LONG, lslow);
-    std::string x = long_at(p);
+    std::string pi = deref_at(p);
+    guard_tag(pi, PHP_LONG, lslow);
+    std::string x = long_at(pi);
     goto_if(op2("eq", "long", x, inc ? "(const long 9223372036854775807)" : "(const long -9223372036854775808)", "bool"),
             lslow);
     std::string n = op2(inc ? "wadd" : "wsub", "long", x, c_long(1));
-    put_long(p, n);
+    put_long(pi, n);
     if (dst != kNullPV) put_long(dst, op == PHPOP_PRE_INC || op == PHPOP_PRE_DEC ? n : x);
     jump(ldone);
     raw_label(lslow);
