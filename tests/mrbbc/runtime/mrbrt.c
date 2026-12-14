@@ -11613,7 +11613,7 @@ void mrbbc_loop(MV *dst, const MV *blk) {
   int id;
   mrbbc_gc_enter(&frame, call.roots, 5);
   mrbbc_error_roots(&frame, &error, &error);
-  mv_store_counted(&call.roots[0], *blk);
+  mv_fstore(&call.roots[0], *blk);
   call.status = 0;
   call.home = NULL;
   mrbbc_blk_args(&call.roots[1], &call.roots[0]);
@@ -11666,11 +11666,11 @@ void mrbbc_catch(MV *dst, const MV *tag, long n, const MV *blk) {
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("LocalJumpError", "no block given");
   mrbbc_gc_enter(&frame, call.roots, 5);
   mrbbc_error_roots(&frame, &error, &error);
-  mv_store_counted(&call.roots[0], *blk);
+  mv_fstore(&call.roots[0], *blk);
   call.status = 0;
   call.home = NULL;
   if (n >= 1) {
-    mv_store_counted(&call.roots[2], *tag);
+    mv_fstore(&call.roots[2], *tag);
   } else {
     MObj *o = gc_alloc(GC_OBJ, sizeof *o);
     o->cls = object_cls();
@@ -16517,7 +16517,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MV pairs[3];
     MrbbcGCFrame pframe;
     mrbbc_gc_enter(&pframe, pairs, 3);
-    mv_store_counted(&pairs[0], *recv);
+    mv_fstore(&pairs[0], *recv);
     mrbbc_send0(&pairs[1], &pairs[0], MRBBC_M_TO_A);
     mrbbc_iter(dst, &pairs[1], blk, MRBBC_I_FILTER);
     mrbbc_gc_leave(&pframe);
@@ -16546,7 +16546,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MrbbcGCFrame sframe;
     mrbbc_gc_enter(&sframe, sp, 3);
     if (enum_multi_block(&sp[1], recv, blk)) {
-      mv_store_counted(&sp[0], *recv);
+      mv_fstore(&sp[0], *recv);
       mrbbc_iter(&sp[2], &sp[0], &sp[1], method);
       if (method == MRBBC_I_EACH && !mrbbc_unwinding() && HDR(ptr_of(&sp[0]))->multi == MULTI_PAIRS)
         multi_pairs_firsts(&sp[2], &sp[0]);
@@ -16569,7 +16569,7 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MV mapped[2];
     MrbbcGCFrame mframe;
     mrbbc_gc_enter(&mframe, mapped, 2);
-    mv_store_counted(&mapped[0], *recv);
+    mv_fstore(&mapped[0], *recv);
     mrbbc_iter(&mapped[1], &mapped[0], blk, MRBBC_I_MAP);
     if (!mrbbc_unwinding()) mrbbc_ary_to_h(dst, &mapped[1]);
     else rc_fput(dst, mapped[1]);
@@ -16690,10 +16690,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MrbbcGCFrame pframe;
     long i;
     mrbbc_gc_enter(&pframe, pairs, 3);
-    mv_store_counted(&pairs[0], *recv);
-    mv_store_counted(&pairs[1], new_ary_value(hash_of(&pairs[0])->len));
+    mv_fstore(&pairs[0], *recv);
+    mv_fstore(&pairs[1], new_ary_value(hash_of(&pairs[0])->len));
     for (i = 0; i < hash_of(&pairs[0])->len; i++) {
-      mv_store_counted(&pairs[2], new_ary_value(2));
+      mv_fstore(&pairs[2], new_ary_value(2));
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->keys[i]);
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->vals[i]);
       mrbbc_ary_push(&pairs[1], &pairs[2]);
@@ -16709,10 +16709,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     MrbbcGCFrame pframe;
     long i;
     mrbbc_gc_enter(&pframe, pairs, 3);
-    mv_store_counted(&pairs[0], *recv);
-    mv_store_counted(&pairs[1], new_ary_value(hash_of(&pairs[0])->len));
+    mv_fstore(&pairs[0], *recv);
+    mv_fstore(&pairs[1], new_ary_value(hash_of(&pairs[0])->len));
     for (i = 0; i < hash_of(&pairs[0])->len; i++) {
-      mv_store_counted(&pairs[2], new_ary_value(2));
+      mv_fstore(&pairs[2], new_ary_value(2));
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->keys[i]);
       mrbbc_ary_push(&pairs[2], &hash_of(&pairs[0])->vals[i]);
       mrbbc_ary_push(&pairs[1], &pairs[2]);
@@ -16839,7 +16839,7 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
     MV ifnone_roots[1];
     MrbbcGCFrame ifnone_frame;
     mrbbc_gc_enter(&ifnone_frame, ifnone_roots, 1);
-    mv_store_counted(&ifnone_roots[0], *extra);
+    mv_fstore(&ifnone_roots[0], *extra);
     mrbbc_iter(dst, recv, blk, MRBBC_I_FIND);
     if (!mrbbc_unwinding() && !iter_find_found && tag_of(&ifnone_roots[0]) != MRBBC_NIL) {
       if (tag_of(&ifnone_roots[0]) == MRBBC_BLK) {
@@ -19971,9 +19971,9 @@ static void fd_file_open(MV *dst, const MV *args, long n, const MV *blk) {
     MrbbcCallError error;
     mrbbc_gc_enter(&yframe, y.roots, 5);
     mrbbc_error_roots(&yframe, &error, &error);
-    mv_store_counted(&y.roots[0], *blk);
+    mv_fstore(&y.roots[0], *blk);
     y.roots[1] = nil_value();  /* argv[0], the block's self slot; the file is argv[1] */
-    mv_store_counted(&y.roots[2], roots[0]);
+    mv_fstore(&y.roots[2], roots[0]);
     y.status = 0;
     y.home = NULL;
     if (mrbbc_protect(fd_yield_body, &y, &error)) {
@@ -22599,7 +22599,7 @@ void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n) {
 void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv) {
   mrbbc_gc_enter(f, frame, n);
   mrbbc_method_frame(f);
-  rc_push_item(&frame[0], argv[0]);
+  rc_fput(&frame[0], argv[0]);
 }
 
 /* the general case of mrbbc_method_enter_bind, out of line so that the common case saves no registers */
@@ -22617,8 +22617,8 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
    * arguments are written once, the other registers made nil, and the frame registered as mrbbc_method_enter does. */
   if (((ud >> 6) & 0x3fffUL) == 0 && kw == 0 && argc == (long)(ud & 0x3fUL) && argc < n) {
     long k;
-    rc_push_item(&frame[0], argv[0]);
-    for (k = 1; k <= argc; k++) rc_push_item(&frame[k], argv[k]);
+    rc_fput(&frame[0], argv[0]);
+    for (k = 1; k <= argc; k++) rc_fput(&frame[k], argv[k]);
     /* (k is opaque to the compiler, which would make the loop a call of memset: more than the few stores a frame needs) */
     for (; k + 1 < n; k += 2) {
       __asm__("" : "+r"(k));
@@ -22845,6 +22845,7 @@ void mrbbc_rescue_class(MV *dst, MrbbcCallError *error) {
    * handler that takes every error, and must not fail on an error class the runtime does not have. */
   MV klass, msg;
   MObj *o;
+  int mark;
   MClass *c = strstr(error->kind, "::") != NULL ? find_full(error->kind) : find_class(error->kind);
   if (c == NULL) c = core_class(error->kind);
   if (c == NULL) {
@@ -22856,12 +22857,15 @@ void mrbbc_rescue_class(MV *dst, MrbbcCallError *error) {
   o = obj_new(cls_of(&klass));
   set_obj(dst, MRBBC_OBJ, o);
   error->exception = *dst;
+  /* (protected too: a native's caller gives a C local, which no frame roots) */
+  mark = gc_protect(dst);
   /* The ivar exists before the message is made: setting a new ivar allocates, and the message must not be held
    * unrooted across that allocation. Storing into the existing ivar does not allocate. */
   msg = nil_value();
   mrbbc_setiv(dst, "mesg", &msg);
   mrbbc_str_new(&msg, error->message, (long)strlen(error->message));
   mrbbc_setiv(dst, "mesg", &msg);
+  gc_unprotect(mark);
 }
 
 void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass) {
@@ -25149,8 +25153,8 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   error->exception = nil_value();
   errinfo_setup();
   mrbbc_gc_enter(&saved_frame, saved_value, 2);
-  rc_push_item(&saved_value[0], unwind_value);
-  rc_push_item(&saved_value[1], errinfo_cur);
+  rc_fput(&saved_value[0], unwind_value);
+  rc_fput(&saved_value[1], errinfo_cur);
   previous_errinfo_n = errinfo_n;
   guard.error = error;
   guard.buffers = NULL;
@@ -27314,7 +27318,7 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
     if (tag_of(splat) != MRBBC_ARY) mrbbc_raise("NotImplementedError", "a splat of this kind is not lowered yet");
     nargs = ary_of(splat)->len;
     if (nargs > 16) mrbbc_raise("NotImplementedError", "a splat of more than 16 arguments is not lowered yet");
-    for (i = 0; i < nargs; i++) rc_push_item(&spread[i], ary_of(splat)->items[i]);
+    for (i = 0; i < nargs; i++) rc_push_item(&spread[i], ary_of(splat)->items[i]);  /* (an unregistered C array: counted, as a default proc may change the Array) */
     args = spread;
   }
   if (is_set(recv)) {
@@ -28971,7 +28975,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     MrbbcGCFrame sframe;
     mrbbc_gc_enter(&sframe, sp, 2);
     if (enum_multi_block(&sp[1], recv, blk)) {
-      mv_store_counted(&sp[0], *recv);
+      mv_fstore(&sp[0], *recv);
       mrbbc_blk_misc(dst, &sp[0], &sp[1], args, nargs, which);
       mrbbc_gc_leave(&sframe);
       return;
@@ -32390,8 +32394,8 @@ static void lock_synchronize(MV *dst, const MV *lock, const MV *blk) {
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ThreadError", "must be called with a block");
   mrbbc_gc_enter(&frame, call.roots, 5);
   mrbbc_error_roots(&frame, &error, &error);
-  mv_store_counted(&call.roots[0], *blk);
-  mv_store_counted(&call.roots[4], *lock);
+  mv_fstore(&call.roots[0], *blk);
+  mv_fstore(&call.roots[4], *lock);
   call.status = 0;
   call.home = NULL;
   mrbbc_blk_args(&call.roots[1], &call.roots[0]);

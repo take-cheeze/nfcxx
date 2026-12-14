@@ -627,7 +627,8 @@ static inline void mv_set_counted(MV *slot, MV v) {
 #else
 #define mv_fstore(dst, v) mv_store_counted(dst, v)
 #endif
-static inline void set_obj(MV *dst, int tag, const void *p) { mv_store_counted(dst, ptr_value(tag, p)); }
+/* (dst is a register, a frame's slot, a C local or a global root: a frame store, mv_fstore) */
+static inline void set_obj(MV *dst, int tag, const void *p) { mv_fstore(dst, ptr_value(tag, p)); }
 
 /* the define_method body of src (its block and the super's start) to dst, an entry made from src (alias, visibility): the
  * body is a counted holder (GC_DEF's proc), so the copy counts it (a count of a replaced body runs high, never low) */
