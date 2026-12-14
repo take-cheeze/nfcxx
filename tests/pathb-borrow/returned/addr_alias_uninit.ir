@@ -1,0 +1,7 @@
+(ir-module "addr" (layout (pointer 8) (int 4)))
+(call-effects "addressof" (returns (ptr int) (from-arg 0 0 exclusive)) (nothrow) (noescape) (closed) (args (addr int)))
+(function "test" (ret int) (params)
+(slot "x" int 4 4)
+(decl $"x" val)
+(let %0 (ptr int) (call-borrow (ptr int) "R" root &"addressof" $"x"))
+(let %1 int (load int %0)) (loan-end "R") (return %1))

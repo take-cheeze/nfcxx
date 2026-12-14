@@ -1,0 +1,8 @@
+(ir-module "owned" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "Str") 16 8 (field "p" 0 (ptr char)) (field "n" 8 int))
+(call-effects "data" (returns (ptr char) (owned 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "Str"))))
+(function "test" (ret int) (params)
+(slot "s" (struct "Str") 16 8)
+(decl $"s" val) (store (ptr char) $"s" (const (ptr char) 0)) (store int (offset $"s" 8) (const int 0))
+(let %0 (ptr char) (call (ptr char) &"data" $"s")) (store int (offset $"s" 8) (const int 3))
+(let %1 char (load char %0)) (scope-end $"s") (return (const int 0)))

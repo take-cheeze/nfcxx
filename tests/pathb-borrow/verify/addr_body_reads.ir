@@ -1,0 +1,4 @@
+(ir-module "addr" (layout (pointer 8) (int 4)))
+(call-effects "peek" (returns int) (nothrow) (noescape) (closed) (args (addr int)))
+(function "peek" (ret int) (params (param %0 "p" (ptr int)))
+(decl %0 param) (return (load int %0)))

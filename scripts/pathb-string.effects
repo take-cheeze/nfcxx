@@ -1,5 +1,5 @@
 ; Trusted call-effects summaries of C string and memory functions, and of libstdc++'s noreturn helpers that take a
-; const char* (for scripts/pathb-borrowck.rb --effects). Each one reads through its pointer arguments only, and writes
+; const char* or no argument (for scripts/pathb-borrowck.rb --effects). Each one reads through its pointer arguments only, and writes
 ; none: strlen, strcmp and memcmp read a NUL-terminated string or a count of bytes, which the cstr and counted effects
 ; describe (see docs/notes/pathb-borrowck.md, "String and counted reads"). The trust is in the extent: the callee
 ; stops at a terminator, or reads the count, that lies within the object the pointer names. The checker covers
@@ -19,3 +19,12 @@
 (call-effects "_ZSt22__throw_overflow_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
 (call-effects "_ZSt23__throw_underflow_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
 (call-effects "_ZSt24__throw_invalid_argumentPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+; libstdc++'s [[noreturn]] throwers without an argument: each builds its exception from nothing the caller passes,
+; and throws it, with the same trust in the runtime's exception state as the throwers above.
+(call-effects "_ZSt16__throw_bad_castv" (returns void) (may-throw) (noescape) (closed) (args))
+(call-effects "_ZSt25__throw_bad_function_callv" (returns void) (may-throw) (noescape) (closed) (args))
+(call-effects "_ZSt28__throw_bad_array_new_lengthv" (returns void) (may-throw) (noescape) (closed) (args))
+; std::string's buffer pointer (libstdc++'s _M_data): the result points into memory the string owns, its inline buffer
+; or its heap allocation, so it keeps the string borrowed and its accesses are not tracked (an owned source). The body
+; returns the stored _M_dataplus._M_p, which the checker trusts to point there: that is libstdc++'s invariant.
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7_M_dataEv" (returns (ptr char) (owned 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))

@@ -1,0 +1,7 @@
+(ir-module "semantic" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "Outer") 12 4 (field "tag" 0 int) (field "u" 4 (union-of 8 4 int (struct "Pad"))))
+(borrow-layout (struct "Pad") 8 4 (field "a" 0 char) (field "b" 4 int))
+(function "test" (ret int) (params)
+(slot "s" (struct "Outer") 12 4)
+(decl $"s" val)(store char (offset $"s" 4) (const char 2))(let %0 (ptr (struct "Pad")) (borrow (ptr (struct "Pad")) "p" shared (offset $"s" 4))) (loan-end "p")(return (const int 0))
+)

@@ -39,7 +39,7 @@ ruby "$root/scripts/pathb-c-emit.rb" "$work/aot_engine.ir" > "$work/aot_engine.c
   -Dmrbbc_user_call=aot_user_call -Dmrbbc_user_call_kw=aot_user_call_kw -Dmrbbc_user_yield=aot_user_yield \
   -Dmrb_irep_0=aot_irep_0 -c "$work/aot_engine.c" -o "$work/aot_engine.o" || aot_fail cc
 # the numbers the module has: one past its highest mrb_mN and mrb_bN
-count() { grep -oE "^void mrb_$1[0-9]+\\(" "$work/aot_engine.c" | grep -oE '[0-9]+' | sort -n | tail -1 | awk '{print $1 + 1}'; }
+count() { grep -oE "^(void|int) mrb_$1[0-9]+\\(" "$work/aot_engine.c" | grep -oE '[0-9]+' | sort -n | tail -1 | awk '{print $1 + 1}'; }
 ruby "$root/scripts/nfcast-rb-world-build.rb" "$work/aot_test" "$root/tests/nfcast-rb/aot_test.cpp" "$work/aot_engine.o" \
   > /dev/null || aot_fail build
 methods=$(count m) blocks=$(count b)
