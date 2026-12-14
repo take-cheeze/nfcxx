@@ -1,0 +1,6 @@
+(ir-module "strings" (layout (pointer 8) (int 4)))
+(function "test" (ret int) (params )
+(slot "a" (array 4 char) 4 1) (slot "b" (array 4 char) 4 1)
+(decl $"a" val) (store char $"a" (const char 97)) (decl $"b" val) (zero-fill 4 $"b")
+(let %0 int (call int &"strcmp" $"a" $"b"))
+(scope-end $"b") (scope-end $"a") (return %0))

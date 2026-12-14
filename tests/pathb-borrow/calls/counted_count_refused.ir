@@ -1,0 +1,7 @@
+(ir-module "calls" (layout (pointer 8) (int 4)))
+(call-effects "bad" (returns int) (nothrow) (noescape) (closed) (args (counted unsigned_char 0) (value unsigned_long)))
+(function "test" (ret int) (params )
+(slot "a" (array 4 char) 4 1)
+(decl $"a" val) (zero-fill 4 $"a")
+(let %0 int (call int &"bad" $"a" (const unsigned_long 2)))
+(scope-end $"a") (return %0))

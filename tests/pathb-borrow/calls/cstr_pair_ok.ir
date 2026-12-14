@@ -1,0 +1,7 @@
+(ir-module "calls" (layout (pointer 8) (int 4)))
+(call-effects "strcmp" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
+(function "test" (ret int) (params )
+(slot "a" (array 4 char) 4 1) (slot "b" (array 4 char) 4 1)
+(decl $"a" val) (zero-fill 4 $"a") (decl $"b" val) (zero-fill 4 $"b")
+(let %0 int (call int &"strcmp" $"a" $"b"))
+(scope-end $"b") (scope-end $"a") (return %0))

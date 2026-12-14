@@ -1,0 +1,8 @@
+(ir-module "strings" (layout (pointer 8) (int 4)))
+(function "test" (ret int) (params (param %0 "n" unsigned_long))
+(slot "a" (array 4 char) 4 1) (slot "b" (array 4 char) 4 1)
+(decl %0 param)
+(decl $"a" val) (store char $"a" (const char 1)) (store char (offset $"a" 1) (const char 2))
+(decl $"b" val) (zero-fill 4 $"b")
+(let %1 int (call int &"memcmp" $"a" $"b" (const unsigned_long 2)))
+(scope-end $"b") (scope-end $"a") (return %1))

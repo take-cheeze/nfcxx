@@ -1,0 +1,21 @@
+; Trusted call-effects summaries of C string and memory functions, and of libstdc++'s noreturn helpers that take a
+; const char* (for scripts/pathb-borrowck.rb --effects). Each one reads through its pointer arguments only, and writes
+; none: strlen, strcmp and memcmp read a NUL-terminated string or a count of bytes, which the cstr and counted effects
+; describe (see docs/notes/pathb-borrowck.md, "String and counted reads"). The trust is in the extent: the callee
+; stops at a terminator, or reads the count, that lies within the object the pointer names. The checker covers
+; every byte that may be read, and does not verify that bound.
+(call-effects "strlen" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "strcmp" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
+(call-effects "memcmp" (returns int) (nothrow) (noescape) (closed) (args (counted unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
+; libstdc++'s [[noreturn]] throwers. Each builds its exception from a copy of the string (not a pointer to it), so
+; nothing it keeps aliases the argument. They throw, and touch the runtime's exception state, which the checker models
+; only through the __cxa_* calls it recognizes. The closed promise is trusted for that state, as it is for those calls.
+(call-effects "_ZSt19__throw_logic_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt19__throw_range_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt20__throw_domain_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt20__throw_length_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt20__throw_out_of_rangePKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt21__throw_runtime_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt22__throw_overflow_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt23__throw_underflow_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt24__throw_invalid_argumentPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
