@@ -5445,17 +5445,31 @@ static void data_inspect(Buf *b, const MV *v) {
   buf_char(b, '>');
 }
 
+/* the decimal digits of i (Integer#to_s) at the end of buf[0, 24): their start */
+static char *int_digits(char *end, int64_t i) {
+  uint64_t u = i < 0 ? (uint64_t)0 - (uint64_t)i : (uint64_t)i;
+  char *p = end;
+  do {
+    *--p = (char)('0' + u % 10);
+    u /= 10;
+  } while (u != 0);
+  if (i < 0) *--p = '-';
+  return p;
+}
+
+/* newlib-nano lacks long long printf conversions. */
+static void buf_int_decimal(Buf *b, int64_t i) {
+  char buf[24], *end = buf + sizeof buf;
+  char *p = int_digits(end, i);
+  buf_put(b, p, (size_t)(end - p));
+}
+
 RT_SHARED void inspect_value(Buf *b, const MV *v) {
   switch (tag_of(v)) {
     case MRBBC_NIL: buf_str(b, "nil"); break;
     case MRBBC_TRUE: buf_str(b, "true"); break;
     case MRBBC_FALSE: buf_str(b, "false"); break;
-    case MRBBC_INT: {
-      char h[32];
-      snprintf(h, sizeof h, "%lld", (long long)int_of(v));
-      buf_str(b, h);
-      break;
-    }
+    case MRBBC_INT: buf_int_decimal(b, int_of(v)); break;
     case MRBBC_BIG: {
       char *t = big_text_of(v);
       buf_str(b, t);
@@ -5615,7 +5629,7 @@ static int puts_value(Buf *b, const MV *v) {
     case MRBBC_NIL: buf_char(b, '\n'); return 1;
     case MRBBC_TRUE: buf_str(b, "true\n"); return 1;
     case MRBBC_FALSE: buf_str(b, "false\n"); return 1;
-    case MRBBC_INT: snprintf(h, sizeof h, "%lld\n", (long long)int_of(v)); buf_str(b, h); return 1;
+    case MRBBC_INT: buf_int_decimal(b, int_of(v)); buf_char(b, '\n'); return 1;
     case MRBBC_BIG: {
       char *t = big_text_of(v);
       buf_str(b, t);
@@ -9482,18 +9496,6 @@ static void strcat_bytes(MStr *s, const char *p, long n, unsigned char penc, int
   s->p[s->len] = '\0';
 }
 
-/* the decimal digits of i (Integer#to_s) at the end of buf[0, 24): their start */
-static char *int_digits(char *end, int64_t i) {
-  uint64_t u = i < 0 ? (uint64_t)0 - (uint64_t)i : (uint64_t)i;
-  char *p = end;
-  do {
-    *--p = (char)('0' + u % 10);
-    u /= 10;
-  } while (u != 0);
-  if (i < 0) *--p = '-';
-  return p;
-}
-
 /* STRCAT (mrb_str_concat): the operand's to_s (mrb_obj_as_string) appended to the String in dst. The String is the base
  * register of an interpolation, which starts with a fresh literal String (mrbc_rb's dstr_at, mruby's codegen of a dstr) that
  * no other register or object holds until the interpolation is done, so it grows in place, as mruby's STRCAT does: a String,
@@ -10117,9 +10119,9 @@ static void send0_full(MV *dst, const MV *recv, int m) {
           break;
         }
         case MRBBC_INT: {
-          char h[32];
-          int n = snprintf(h, sizeof h, "%lld", (long long)int_of(recv));
-          r = new_str_value(h, n);
+          char buf[24], *end = buf + sizeof buf;
+          char *p = int_digits(end, int_of(recv));
+          r = new_str_value(p, (long)(end - p));
           break;
         }
         default: {  /* Array#to_s is inspect */
@@ -29746,9 +29748,7 @@ static void uri_buf_value(Buf *b, const MV *v) {
   if (tag_of(v) == MRBBC_STR) {
     buf_put(b, str_of(v)->p, (size_t)str_of(v)->len);
   } else if (tag_of(v) == MRBBC_INT) {
-    char h[32];
-    snprintf(h, sizeof h, "%lld", (long long)int_of(v));
-    buf_str(b, h);
+    buf_int_decimal(b, int_of(v));
   } else if (tag_of(v) != MRBBC_NIL) {
     MV s = to_s_string(v);
     buf_put(b, str_of(&s)->p, (size_t)str_of(&s)->len);
