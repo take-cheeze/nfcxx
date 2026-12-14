@@ -8795,6 +8795,10 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   }
   regex_send_full(dst, recv, arg, which, 0);
 }
+int mrbbc_regex_send_u(MV *dst, const MV *recv, const MV *arg, int which) {
+  mrbbc_regex_send(dst, recv, arg, which);
+  return unwind_pending;
+}
 
 static long utf8_step(const char *p, const char *e);
 /* match(subject, pos) and match?(subject, pos) of a Regexp (or a String with the pattern as its argument): the search starts
@@ -15600,6 +15604,14 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
     if (d != NULL && d->visibility != 0) ans = bool_value(0);
   }
   rc_push_item(dst, ans);
+}
+int mrbbc_respond_to_u(MV *dst, const MV *recv, const MV *name, const MV *all, long n) {
+  mrbbc_respond_to(dst, recv, name, all, n);
+  return unwind_pending;
+}
+int mrbbc_reflect_u(MV *dst, const MV *recv, const MV *arg, int which) {
+  mrbbc_reflect(dst, recv, arg, which);
+  return unwind_pending;
 }
 
 /* A block is either a closure of the module or a Symbol as vm.c's SENDB accepts (&:first, for example). */
