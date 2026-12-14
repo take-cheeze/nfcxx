@@ -1118,7 +1118,7 @@ RT_SHARED MV new_str_static_value(const char *p, long n) {
   s->cap = 0;
   s->p = (char *)p;
   s->len = n;
-  set_obj(&v, MRBBC_STR, s);
+  v = ptr_value(MRBBC_STR, s);  /* (uncounted, as new_str_value's: the caller's store counts it) */
   return v;
 }
 void mrbbc_str_new_static(MV *dst, const char *p, long n) { rc_push_item(dst, new_str_static_value(p, n)); }
@@ -19963,20 +19963,43 @@ static void host_put_bytes(int fd, const char *p, long len) {
 #define HOST_READ_CHUNK 512
 #endif
 
-static void host_read(MV *dst, int fd, int owned) {
+/* The rest of fd as a String in dst. size is the file's size when known (else -1): the bytes are then read straight into a
+ * String of that size, so a whole-file read holds one copy of the file rather than a doubling buffer and a String made from
+ * it (a small heap's largest blocks); bytes past it, a file that grew, take the buffered path. */
+static void host_read_sized(MV *dst, int fd, int owned, long long size) {
   Buf b = BUF_INIT;
   char chunk[HOST_READ_CHUNK];
-  long n;
+  long n = 0, got = 0;
   int closed = 0;
-  while ((n = mrbbc_uv_read(fd, chunk, sizeof chunk)) > 0) buf_put(&b, chunk, (size_t)n);
+  MStr *s = NULL;
+  if (size > 0 && size <= (long long)(UINT32_MAX - sizeof(MStr) - 1) && (unsigned long long)size <= (unsigned long long)LONG_MAX) {
+    s = new_str_storage((long)size);  /* (exactly the file's bytes and the NUL) */
+    s->len = 0;
+    rc_push_item(dst, ptr_value(MRBBC_STR, s));
+    while (got < (long)size) {
+      unsigned int want = (unsigned int)((long)size - got > 1048576 ? 1048576 : (long)size - got);
+      n = mrbbc_uv_read(fd, s->p + got, want);
+      if (n <= 0) break;
+      got += n;
+    }
+    s->len = got;
+    s->p[got] = '\0';
+  }
+  if (n >= 0)
+    while ((n = mrbbc_uv_read(fd, chunk, sizeof chunk)) > 0) buf_put(&b, chunk, (size_t)n);
   if (owned) closed = mrbbc_uv_close(fd);
   if (n < 0 || closed < 0) {
     buf_release(&b);
     host_error(n < 0 ? (int)n : closed);
   }
-  rc_push_item(dst, new_str_value(b.p ? b.p : "", (long)b.n));
+  if (s != NULL) {
+    if (b.n > 0) mrbbc_str_append(dst, b.p, (long)b.n);
+  } else {
+    rc_push_item(dst, new_str_value(b.p ? b.p : "", (long)b.n));
+  }
   buf_release(&b);
 }
+static void host_read(MV *dst, int fd, int owned) { host_read_sized(dst, fd, owned, -1); }
 
 static void host_write(MV *dst, int fd, const MV *data, int owned) {
   const MStr *s = str_of(data);
@@ -20251,10 +20274,15 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   path = host_string(&args[0], 1);
   fd = mrbbc_uv_open(path, 0);
   if (fd < 0) host_open_error(fd, path);
-  mrbbc_gc_enter(&frame, roots, 6);
-  rc_push_item(&roots[0], args[0]);
-  rc_push_item(&roots[1], *blk);
-  host_read(&roots[2], fd, 1);
+  {
+    long long size = -1;
+    int kind = 0;
+    if (mrbbc_uv_stat(path, 1, &size, &kind) < 0 || kind != MRBBC_UV_FILE) size = -1;
+    mrbbc_gc_enter(&frame, roots, 6);
+    rc_push_item(&roots[0], args[0]);
+    rc_push_item(&roots[1], *blk);
+    host_read_sized(&roots[2], fd, 1, size);
+  }
   /* before the object's allocation: defining the methods allocates, and the object is not a root until set_obj */
   file_io_define(host_class("File"));
   o = gc_alloc(GC_OBJ, sizeof *o);
