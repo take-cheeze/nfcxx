@@ -72,6 +72,25 @@ void mrbbc_rc_after_ret(void *slot, MRBBC_WORD old) {
   o.w = old;
   if (((MV *)slot)->w != old || !mrbbc_rt_fret_given) rc_dec_value(o);
 }
+/* The arena of the native methods (mruby_compat): a value a runtime call wrote, counted, into a native's C local is the
+ * arena's (mrbbc_arena_keep) until the native returns or restores the arena (mrb_gc_arena_restore), which releases it. */
+static MV *rc_arena;
+static long rc_arena_n, rc_arena_cap;
+void mrbbc_arena_keep(const MV *v) {
+  if ((v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return;
+  if (rc_arena_n == rc_arena_cap) {
+    long cap = rc_arena_cap ? rc_arena_cap * 2 : 64;
+    MV *a = realloc(rc_arena, (size_t)cap * sizeof *a);
+    if (a == NULL) return;  /* (its count stays: a leak, never an early free) */
+    rc_arena = a;
+    rc_arena_cap = cap;
+  }
+  rc_arena[rc_arena_n++] = *v;
+}
+long mrbbc_arena_save(void) { return rc_arena_n; }
+void mrbbc_arena_restore(long n) {
+  while (rc_arena_n > n) rc_dec_value(rc_arena[--rc_arena_n]);
+}
 static inline void rc_inc_value(MV v) {
   MRBBC_WORD w = v.w;
   if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_inc(HDR((void *)(uintptr_t)w));
@@ -115,6 +134,9 @@ static inline void rc_push_item(MV *slot, MV v) {
   *slot = v;
 }
 #else
+void mrbbc_arena_keep(const MV *v) { (void)v; }
+long mrbbc_arena_save(void) { return 0; }
+void mrbbc_arena_restore(long n) { (void)n; }
 #define rc_inc_value(v) ((void)(v))
 #define rc_dec_value(v) ((void)(v))
 #define rc_set_item(slot, v) (*(slot) = (v))
