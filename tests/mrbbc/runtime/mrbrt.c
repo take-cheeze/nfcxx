@@ -64,6 +64,14 @@ void mrbbc_rc_after_call(void *slot, MRBBC_WORD old) {
   o.w = old;
   if (((MV *)slot)->w != old) rc_dec_value(o);
 }
+/* After a call of a lowered method that took the register for its result: the method wrote it counted (the same word too:
+ * `self` of a method that returns self), unless it gave an unboxed Float instead (the fret protocol), so the old word is
+ * released. */
+void mrbbc_rc_after_ret(void *slot, MRBBC_WORD old) {
+  MV o;
+  o.w = old;
+  if (((MV *)slot)->w != old || !mrbbc_rt_fret_given) rc_dec_value(o);
+}
 static inline void rc_inc_value(MV v) {
   MRBBC_WORD w = v.w;
   if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_inc(HDR((void *)(uintptr_t)w));
@@ -2383,7 +2391,9 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
         break;
       default: mrbbc_raise("RuntimeError", "a literal run with a bad opcode");
     }
-    if (!same_value(d, &old)) rc_dec_value(old);
+    /* every op but these wrote d counted, the same word too (a MOVE of what the register held) */
+    if (op != MRBBC_LIT_ARYPUSH && op != MRBBC_LIT_HASHADD && op != MRBBC_LIT_SETCONST && op != MRBBC_LIT_SETCONST_OBJ)
+      rc_dec_value(old);
   }
 }
 
@@ -6532,12 +6542,13 @@ void mrbbc_ary_cat(MV *dst, const MV *src) {
   }
   mrbbc_splat(&s, src);
   if (tag_of(dst) == MRBBC_NIL) {
-    rc_push_item(dst, s);
+    *dst = s;  /* (the count mrbbc_splat gave s moves to dst) */
     return;
   }
   if (tag_of(dst) != MRBBC_ARY) mrbbc_raise("TypeError", "expected Array");
   check_mutable(dst);
   for (k = 0; k < ary_of(&s)->len; k++) mrbbc_ary_push(dst, &ary_of(&s)->items[k]);
+  rc_dec_value(s);
 }
 
 /* ARYCAT whose result only a send of the send family reads (mrbbc_send_splat copies the elements out before the method
@@ -24964,9 +24975,10 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   GCHdr *h = HDR(o);
   StkLayout *e;
   long i, slots;
-#if MRBBC_GC_MMTK
+#if MRBBC_GC_MMTK || RC_ZCT_ON
   /* not under MMTk: its tracer takes only its own cells, and an object in a slot would have to be traversed in place by
-     the GC workers instead (mark_obj); the instance is made on the heap */
+     the GC workers instead (mark_obj); the instance is made on the heap. Not under MRBBC_RC: the slot's object dies with its
+     C frame, which nothing tells the runtime, so the counts its instance variables hold would never be released. */
   return 0;
 #endif
   if (tag_of(cls) != MRBBC_CLS || world_path != NULL) return 0;
