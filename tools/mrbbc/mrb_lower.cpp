@@ -625,6 +625,9 @@ struct Ctx {
   std::vector<std::pair<std::string, std::size_t>> slots;
   // slots of the function that the collector does not read, by name and size (iter_inline's disp, pblk's block records)
   std::vector<std::pair<std::string, std::size_t>> raw_slots;
+  // A callee's registers lowered into this frame (inlining): regmap[i] is the slot of the callee's R(i), one entry per
+  // register (null: R(i) is slot i)
+  const std::vector<unsigned> *regmap = nullptr;
 
   Ctx(Shared &s, const mrb::Irep &i, Kind k, unsigned frame_regs)
       : sh(s), irep(i), kind(k), nregs(frame_regs), next(kFirstReg + static_cast<int>(frame_regs)) {}
@@ -637,11 +640,13 @@ struct Ctx {
 
   // The address of R(i): the frame's slot i, defined by the prologue as the register kFirstReg + i (the emitter names
   // registers by number only), checked against the irep's register count.
+  // With a register map (inlining), R(i) is the frame's slot regmap[i]; nothing sets it yet, so R(i) is slot i.
   std::string reg(unsigned i) const {
     if (i >= nregs) {
       throw std::runtime_error("malformed: register R(" + std::to_string(i) + ") at pc " + std::to_string(pc) +
                                " is past the frame's " + std::to_string(nregs) + " registers");
     }
+    if (regmap != nullptr) i = (*regmap)[i];
     return "%" + std::to_string(kFirstReg + static_cast<int>(i));
   }
   // i when name is reg(i), else -1
@@ -13180,1825 +13185,128 @@ std::string flt_fpin_take(Ctx &c, const Unboxed &u) {
   return out;
 }
 
-void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
-  auto name_it = sh.method_names.find(&irep);
-  const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
-  std::vector<mrb::Catch> base_catches, extra_catches;  // mixed mode (split_catches): the ensure's catches and the others
-  const bool split = split_catches(irep, kind, base_catches, extra_catches);
-  if (!irep.catches.empty() && !rescue_region(irep, kind) && !split && !nested_regions(irep, kind)) {
-    const char *what = kind == Kind::Main ? "the main program" : kind == Kind::Method ? "a method" : kind == Kind::Class ? "a class body" : "a block";
-    refuse_or_record(fname, mname, std::string("refused: ") + what + (mname.empty() ? "" : " " + mname) + " has a catch table (" + std::to_string(irep.catches.size()) + " entries" + [&] { std::string d; for (const mrb::Catch &h : irep.catches) d += " [" + std::to_string(h.type) + " " + std::to_string(h.begin) + "-" + std::to_string(h.end) + " to " + std::to_string(h.target) + "]"; return d; }() + ")");
-  }
-  // the parameters of the body: a method or a block takes its required and optional ones (a block with two or more splats a
-  // single array argument, see the prologue); a class body takes none and has no ENTER
-  Params pr;
-  if (kind == Kind::Method || kind == Kind::Block) {
-    if (!body_params(irep, pr) || !block_param_unread(irep, pr, kind == Kind::Method || kind == Kind::Block)) {
-      refuse_or_record(fname, mname, "refused: " + fname + " has a block parameter (&b), which is not lowered yet");
-    }
-    if (kind == Kind::Block && pr.noblock) {
-      refuse_or_record(fname, mname, "refused: " + fname + " has a &nil parameter, which a block does not lower yet");
-    }
-  }
-  const long req = pr.req, opt = pr.opt;
-  const long len = pr.len();      // the registers 1..len take the parameters
-  const long bslot = pr.block_slot();  // the block slot: after the keyword hash (R(len+1)) when there are keyword parameters
-  std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
-  // loops and runs of arithmetic versioned on their operands' types (copies appended)
-  const VerLoops ver = ver_regions(sh, irep, insns, ver_loops(sh, irep, insns));
+constexpr int kFretMeth = 1, kFretAcc = 2;
+struct AryFuse {
+  enum Kind { kNone, kSend, kNear, kFar } kind = kNone;
+  std::string name;     // send: the method
+  std::size_t at = 0;   // the index of the SEND or GETIDX
+  bool konst = false;   // near: a constant index k
+  long long k = 0;
+};
 
-  // A `class << obj` body defines singleton methods of self, and its calls on self (sclass_call: attr_* of literal symbols,
-  // private, public and protected with no arguments, alias_method of literal names) are lowered as such. Its self (R0) is
-  // the object, not its singleton class, so what acts on self (sclass_self_op) is refused there and in the blocks it makes,
-  // except those calls, and in the body itself its defs, an alias and, in a `class << self` of a class body, a constant
-  // (a constant of the singleton class). Code that does not touch self (literals, calls on other receivers, constant reads in
-  // the body's lexical scope) is lowered as in any class body.
-  if (sclass_home(sh, irep, kind) != nullptr) {
-    std::set<std::size_t> calls;  // the indices of the instructions of the calls that are lowered
-    for (std::size_t i = 0; kind == Kind::Class && i < insns.size(); ++i) {
-      std::size_t first = i;
-      if (sclass_call(sh, irep, insns, i, first)) {
-        for (std::size_t t = first; t <= i; ++t) calls.insert(t);
-      }
-    }
-    for (std::size_t i = 0; i < insns.size(); ++i) {
-      const mrb::Insn &in = insns[i];
-      if (calls.count(i) != 0 || !sclass_self_op(in.op)) continue;
-      // define_method on self: a singleton method of the object (see the SSEND case)
-      if ((in.op == mrb::OP_SSENDB || in.op == mrb::OP_SSEND) && sh.defined.count("define_method") == 0 &&
-          sym_at(irep, in.args[1], in.pc) == "define_method")
-        continue;
-      if (kind == Kind::Class && in.op == mrb::OP_ALIAS) continue;
-      if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
-      // a class or module opened in a `class << self` body of a class (CLASS or MODULE, then the EXEC of its body unless the
-      // body is empty): one of the singleton class (mrbbc_class_singleton)
-      if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
-        auto opens = [](const mrb::Insn &o) { return o.op == mrb::OP_CLASS || o.op == mrb::OP_MODULE; };
-        if (opens(in)) continue;
-        if (in.op == mrb::OP_EXEC && i > 0 && opens(insns[i - 1]) && insns[i - 1].args[0] == in.args[0]) continue;
-      }
-      if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
-        // named, so that a report sorts it by the method (a gem's delegate, mruby's define_method, ...)
-        refuse_or_record(fname, mname, std::string("refused: ") + in.name + " of method '" + sym_at(irep, in.args[1], in.pc) +
-                                           "' in a class << body (whose self the lowering does not make) is not lowered yet (pc " +
-                                           std::to_string(in.pc) + ")");
-        continue;
-      }
-      refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name +
-                                         " (defs, attr_reader, attr_writer and attr_accessor of symbols, alias, alias_method of"
-                                         " symbols, private, public or protected with no arguments, constants of a class << self"
-                                         " and code that does not use self are lowered; pc " + std::to_string(in.pc) + ")");
-    }
-  }
-  // A define_method body (Shared::dm_bodies) and the blocks in it run as the method's body, with its receiver as self. Its super
-  // is the defined method's (mrbbc_dm_super), a zsuper CRuby's RuntimeError (mrbbc_dm_zsuper); a yield and block_given? read
-  // the block of the method the body was made in, as any block's do (CRuby's), and a break in the body itself leaves the
-  // method, as a lambda's does (the body is a lambda body).
-  const mrb::Irep *dm_body = kind == Kind::Block ? dm_home(sh, &irep) : nullptr;
-  std::set<std::size_t> starts;
-  for (const mrb::Insn &in : insns) starts.insert(in.pc);
-  std::set<std::size_t> ends;  // a jump may go to the end of the iseq (a fall-off return)
-  ends.insert(irep.iseq.size());
-  // Mixed mode (split_catches): an ensure, alone or with the rescue of its body, and further rescues (extra), each a region of
-  // nested mode. The clause of an extra rescue is [its handler, the target of the jump at its region's end): its EXCEPT,
-  // RESCUE and RAISEIF are lowered as nested mode's, with the error record nerr (see ntok below), not the ensure's.
-  struct XClause {
-    std::size_t rt, end;
-  };
-  std::vector<XClause> xclauses;
-  // the clauses of the extra rescues, checked: "" when they are lowered, else the reason
-  auto prepare_extras = [&]() -> std::string {
-    xclauses.clear();
-    for (const mrb::Catch &h : extra_catches) {
-      std::size_t ce = 0;
-      for (const mrb::Insn &in : insns) {
-        if (in.pc == h.end && in.op == mrb::OP_JMP) ce = jump_target(in, s16(in.args[0]));
-      }
-      if (!(h.begin < h.end && h.end <= h.target && ce > h.target)) {
-        return "a rescue whose clause end is not known, with an ensure, is not lowered yet";
-      }
-      xclauses.push_back({h.target, ce});
-    }
-    for (const mrb::Catch &a : extra_catches) {
-      for (const mrb::Catch &b : extra_catches) {
-        if (&a == &b) continue;
-        const bool disjoint = a.end <= b.begin || b.end <= a.begin;
-        const bool nested = (b.begin <= a.begin && a.end <= b.end) || (a.begin <= b.begin && b.end <= a.end);
-        if (!disjoint && !nested) return "rescues with an ensure that are neither nested nor disjoint are not lowered yet";
-      }
-    }
-    return "";
-  };
-  // the innermost clause of an extra rescue that holds pc (nullptr: none)
-  auto xclause_at = [&](std::size_t pc) -> const XClause * {
-    const XClause *best = nullptr;
-    for (const XClause &k : xclauses) {
-      if (pc >= k.rt && pc < k.end && (best == nullptr || k.end - k.rt < best->end - best->rt)) best = &k;
-    }
-    return best;
-  };
-  bool mixed = split && !extra_catches.empty();
-  if (mixed) {
-    const std::string why = prepare_extras();
-    if (!why.empty()) {
-      refuse_or_record(fname, mname, "refused: " + why);
-      mixed = false;
-    }
-  }
-  // A rescue inside an ensure (two catches) is lowered with two regions, if its shape is the one rescue_ensure_shape checks.
-  // A rescue that only starts where the ensure does (`begin; v = begin x rescue y end; ...; ensure ...`) is not that shape: it
-  // is an extra rescue of the ensure alone.
-  RescueEnsure two_pcs;
-  bool two = split && base_catches.size() == 2 && (mixed || extra_catches.empty());
-  if (two) {
-    const std::string why = rescue_ensure_shape(base_catches, insns, starts,
-                                                [&](std::size_t pc) { return xclause_at(pc) != nullptr; }, two_pcs);
-    if (!why.empty()) {
-      two = false;
-      extra_catches.push_back(base_catches[1]);
-      base_catches.pop_back();
-      const std::string why2 = prepare_extras();
-      mixed = why2.empty();
-      if (!mixed) refuse_or_record(fname, mname, "refused: " + why);
-    }
-  }
-  // an ensure alone with further rescues
-  const bool ensure_mixed = mixed && base_catches.size() == 1;
-  if (!mixed) xclauses.clear();
-  // Nested mode: several rescue catches, one region each (nested_regions), with the regions of catches inside others nested.
-  const bool nest = nested_regions(irep, kind);
-  // the word of a region's record that holds its error record's address (nested mode): word 64, or 88 in a block, whose
-  // words 40..80 hold the block's argc, frame, home, disp, retval and rethome (emit_protect)
-  const std::size_t errw = kind == Kind::Block ? 88 : 64;
-  // The protected regions. A rescue (or an ensure) of the method is region 1: the body [rb, re), whose handler is at rt. Its
-  // code is a separate function (fname_r) that mrbbc_protect runs. With two, region 2 is the rescue clause's [rb2, re2) (fname_r2),
-  // which the handler starts before. The ensure clause is at ens (for an ensure alone, ens is the handler, rt).
-  const bool rescue = two || ensure_mixed || rescue_region(irep, kind);
-  const bool ensure = two || ensure_mixed || ensure_region(irep, kind);
-  std::size_t rb = 0, re = 0, rt = 0, ens = 0;
-  if (two) {
-    rb = two_pcs.rb;
-    re = two_pcs.re;
-    rt = two_pcs.rt;
-    ens = two_pcs.ens;
-  } else if (rescue) {
-    const mrb::Catch &h0 = ensure_mixed ? base_catches[0] : irep.catches[0];
-    rb = h0.begin;
-    re = h0.end;
-    rt = h0.target;
-    ens = ensure ? rt : 0;
-    // a method's or a block's pc 0 is its ENTER; a class body or the main program may open the region at once
-    if (!((rb > 0 || kind == Kind::Class || kind == Kind::Main) && rb < re && re <= rt) || !starts.count(rb) || !(starts.count(re) || re == irep.iseq.size()) ||
-        !starts.count(rt)) {
-      throw std::runtime_error("malformed: the handler of " + fname + " does not bound instructions");
-    }
-  }
-
-  // The frame: the irep's registers, and the register a TDEF writes (mruby's VM has room past nregs for it, as the class
-  // bodies that define methods show, where TDEF writes R(1) with nregs 1).
-  // mruby's codegen does not count every register a call names: a zsuper in a class body is `LOADNIL 2` and `SUPER 1 0` with
-  // nregs 2 (vm.c's stack has room past nregs), so the frame has a few registers past the irep's count.
-  unsigned frame_regs = irep.nregs + kRegSlack;
-  for (const mrb::Insn &in : insns) {
-    if (in.op == mrb::OP_TDEF && in.args[0] + 1u > frame_regs) frame_regs = in.args[0] + 1u;
-  }
-  // a method and a block keep their block in R(bslot), where the VM's caller leaves it (a zsuper or a super reads it from there)
-  if ((kind == Kind::Method || kind == Kind::Block) && frame_regs < static_cast<unsigned>(bslot) + 1u) {
-    frame_regs = static_cast<unsigned>(bslot) + 1u;
-  }
-  // a rest parameter that does not escape (vrest_plan): its elements and a call vector's scratch in registers past the others
-  VrestPlan vrest = vrest_plan(sh, irep, kind, pr);
-  if (vrest.on) vrest.ext = frame_regs, frame_regs += kVrestMax + 2;
-
-  Ctx c(sh, irep, kind, frame_regs);
-  c.vrest_ext = vrest.ext;
-  if (kind == Kind::Method && multi_ret(sh, irep) != 0) {
-    c.mret = c.fresh();
-  }
-  if (kind == Kind::Method && flt_ret(sh, irep)) c.fret = c.fresh();
-  if (kind == Kind::Method) sret_setup(c, irep);  // (objects a callee makes in its caller's slot)
-  if (kind == Kind::Block && flt_blk(sh, irep).ret) c.fret = c.fresh();  // (Float block results)
-  if (kind == Kind::Method && c.fret.empty() && fret_reader_body(irep)) c.fret = c.fresh();  // (Float readers)
-  emit_vargs_fill(c, sh, irep);
-  // a method, the main program, a class body or a block whose own closures keep its frame: the frame is on the heap, owned by the record, so
-  // the closures outlive the call. Its regions (rescue, ensure, nested catches) run in functions that take the frame from the
-  // protect record (emit_protect), which names the frame as the body does, so they use the heap frame too.
-  // builtin iterators run as loops here (iter_inline): their BLOCK is made only on the call's other path, and a frame whose
-  // every closure is such a block stays on the stack (iter_stack_frame)
-  std::map<std::size_t, IterSite> iter_sites = iter_inline_sites(sh, irep, insns, kind);
-  std::set<std::size_t> iter_blocks;
-  for (const auto &e : iter_sites) iter_blocks.insert(e.second.block_pc);
-  const std::set<std::size_t> clo_reuse = clo_reuse_sites(sh, irep, insns);  // lambdas reused in a loop
-  c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, vrest_stack_sites(iter_sites, vrest)) &&
-           !iter_open_frame(c, irep, iter_sites);
-  if (!c.heap && !c.open_frame && kind != Kind::Class && iter_open_below(sh, irep)) c.open_frame = true;  // (map frames of blocks)
-  if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
-  for (unsigned i = 0; i < frame_regs; ++i) {
-    c.line("(let " + c.reg(i) + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * i) + "))");
-  }
-  if (pr.kd != 0) c.kdict = static_cast<unsigned>(len + 1);
-  if (kind == Kind::Method || kind == Kind::Block) {
-    // R(0) is self. mrbbc_bind writes the parameters as vm.c's ENTER binds them: R(1..len) and the keyword hash R(len+1) when
-    // there are keyword parameters, from the arguments the call gave (argv[1..argc] and, for a method, the keyword flag %4).
-    // It returns the count of optional parameters given, which the ENTER jumps choose the defaults by. A method's arguments are
-    // checked by the runtime (mrbbc_find); a block's are not (non-strict, and a splatted array argument is one of them).
-    const bool method = kind == Kind::Method;
-    if (!method || c.heap) c.line("(copy " + vsize() + " " + c.reg(0) + " %1)");
-    // vm.c's ENTER for a `&nil` parameter: a block given to the method is an ArgumentError (before the parameters are bound)
-    if (pr.noblock) c.line("(eval (call void &\"mrbbc_noblock\" %2))");
-    c.given = c.fresh();
-    // a define_method body of keyword parameters takes the keywords of the method's call (mrbbc_dm_kw, from mrbbc_dm_call)
-    std::string kwop = method ? "%4" : "(const long 0)";
-    // and so does any block of keyword parameters that instance_exec runs with keywords (mrbbc_instance_exec_kw); the flag is 0
-    // for any other yield
-    if (!method && pr.kd != 0) {
-      kwop = c.fresh();
-      c.line("(let " + kwop + " long (call long &\"mrbbc_dm_kw\"))");
-    }
-    const unsigned long strict_f = (method || sh.dm_bodies.count(&irep) != 0 || sh.lambda_bodies.count(&irep) != 0) ? 1UL : 0UL;
-    const unsigned long fast_f = fast_params(pr) ? 1UL : 0UL;
-    const unsigned long shape = static_cast<unsigned long>(req & 0x3f) |
-                                (static_cast<unsigned long>(opt & 0x3f) << 6) |
-                                (static_cast<unsigned long>(pr.post & 0x3f) << 12) |
-                                (static_cast<unsigned long>(pr.rest & 1) << 18) |
-                                (static_cast<unsigned long>(pr.kd & 1) << 19) |
-                                (strict_f << 20) |
-                                (fast_f << 21);
-    if (vrest.on) {
-      // a rest parameter that is not made (vrest_plan): its count, and its elements in the extra registers
-      c.line("(let " + c.given + " long (call long &\"mrbbc_vrest_bind\" " + c.reg(1) + " " + c.reg(vrest.ext) + " %1 %3 " +
-             kwop + " (const long " + std::to_string(shape) + ")))");
-    } else if (method && !c.heap && !pr.noblock) {
-      c.enter_given = c.given;
-      c.enter_shape = shape;
-    } else {
-      c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
-             kwop + " (const long " + std::to_string(shape) + ")))");
-    }
-    if (method) c.line("(copy " + vsize() + " " + c.reg(static_cast<unsigned>(bslot)) + " %2)");
-    // a block's &b: the block its yield was handed (`pr.call(args) { }`, mrbbc_call_any_blk), else nil (mrbbc_blk_param)
-    if (!method && pr.blk) c.line("(eval (call void &\"mrbbc_blk_param\" " + c.reg(static_cast<unsigned>(bslot)) + "))");
-    pblk_entry_prologue(c, irep, kind);  // a second entry reads its block's record (pblk_*)
-  }
-  if (kind == Kind::Class) {
-    // R(0) is self; a class body takes no parameters
-    c.line("(copy " + vsize() + " " + c.reg(0) + " %1)");
-  }
-  if (kind == Kind::Main) {
-    // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
-    c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
-    // mrbgem layers: the classes of the removed gems (their constants NameError), and the methods of the removed gems a
-    // dynamic send or respond_to? of a program symbol may name, with their tokens: static tables (gem_name_table), sorted
-    // by name, handed to the runtime in one call (mrbbc_gem_tables)
-    if (sh.gems) {
-      std::vector<std::string> hidden(sh.gems->hidden_classes().begin(), sh.gems->hidden_classes().end());
-      std::vector<std::pair<std::string, std::string>> layers;
-      for (const std::string &name : sh.program_syms) {
-        const std::string &tokens = sh.gems->tokens(name);
-        if (!tokens.empty()) layers.emplace_back(name, " " + tokens + " ");
-      }
-      std::sort(hidden.begin(), hidden.end());
-      hidden.erase(std::unique(hidden.begin(), hidden.end()), hidden.end());
-      std::sort(layers.begin(), layers.end());
-      layers.erase(std::unique(layers.begin(), layers.end(), [](const auto &a, const auto &b) { return a.first == b.first; }),
-                   layers.end());
-      if (!hidden.empty() || !layers.empty()) {
-        std::vector<std::string> names, tokens;
-        for (const auto &l : layers) {
-          names.push_back(l.first);
-          tokens.push_back(l.second);
-        }
-        // an empty table's operand is the other table's address: the runtime reads none of a table of 0 names, and
-        // not every backend takes a null pointer operand (pathb-c-emit.rb)
-        std::string h = gem_name_table(sh, "mrbbc_gemh", hidden), n = gem_name_table(sh, "mrbbc_gemn", names),
-                    t = gem_name_table(sh, "mrbbc_gemt", tokens);
-        if (hidden.empty()) h = n;
-        if (layers.empty()) n = t = h;
-        c.line("(eval (call void &\"mrbbc_gem_tables\" " + h + " (const long " + std::to_string(hidden.size()) + ") " + n +
-               " " + t + " (const long " + std::to_string(layers.size()) + ")))");
-      }
-    }
-  }
-  // a class block (Shared::class_blocks) has a class body's default visibility, public at its start
-  if (kind == Kind::Block && sh.class_blocks.count(&irep) != 0) {
-    c.add_slot("visibility", kV());
-    store_int_const(c, "$\"visibility\"", 0);
-  }
-  if (kind == Kind::Main || kind == Kind::Class) {
-    c.add_slot("visibility", kV());
-    if (kind == Kind::Main) store_int_const(c, "$\"visibility\"", 1);
-  }
-  // The ensure clause's trailing RETURN: the first RETURN after the first RAISEIF at or past the ensure clause. The clause's
-  // normal path ends with it; a return out of the body reaches it with retpend set and keeps the value already in ret.
-  // A block's ensure clause is entered with the RAISEIF that ends it (the first past the handler): the code after that
-  // RAISEIF runs only for a pending return or break, which leaves at once (emit_pending_exit), so no trailing RETURN is needed.
-  std::size_t ensure_end = 0, ensure_raise = 0;
-  if (ensure) {
-    bool past_raise = false;
-    for (const mrb::Insn &in : insns) {
-      if (in.pc < ens) continue;
-      // (the RAISEIF of a rescue in the ensure clause, mixed mode, is that rescue's)
-      if (in.op == mrb::OP_RAISEIF && ensure_raise == 0 && xclause_at(in.pc) == nullptr) ensure_raise = in.pc, past_raise = true;
-      else if (past_raise && kind != Kind::Block && (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK)) {
-        ensure_end = in.pc;
-        break;
-      }
-    }
-    // A method whose code after the clause ends with no RETURN (a RETNIL past a loop the ensure is in) has no trailing RETURN:
-    // ensure_end stays 0, and a pending return leaves at the clause's RAISEIF (emit_pending_exit), as a block's does.
-    if (ensure_raise == 0) throw std::runtime_error("malformed: the ensure handler of " + fname + " has no raise");
-  }
-  // A jump out of a rescue inside an ensure (a method, two regions): the bodies jump past the ensure clause, and the clause runs
-  // first. The jump is held in retpend as target + 2 (0 and 1 are the normal exit and a return) and the clause's exit jump, the
-  // one after its RAISEIF (pend_leave), takes it. pend_targets are the targets outside the construct that a body jumps to.
-  std::size_t pend_leave = 0;
-  std::set<std::size_t> pend_targets;
-  // A jump out of an ensure-protected body (a method or a block, with a rescue as well or the ensure alone) and the main
-  // program's ensure alone: the body's break or next past the clause is held the same way, and the clause's exit jump
-  // (after its RAISEIF) takes it.
-  if (((two || ensure) && (kind == Kind::Method || kind == Kind::Block)) || (ensure && !two && kind == Kind::Main)) {
-    // (the ensure alone's clause may fall through to the code after it: its exit is that instruction, any op)
-    for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
-      if (insns[i].pc == ensure_raise && (insns[i + 1].op == mrb::OP_JMP || !two)) pend_leave = insns[i + 1].pc;
-    }
-    std::size_t leave_end = 0;  // the end of the clause's exit jump: a target at or past it is outside the construct
-    for (const mrb::Insn &in : insns) {
-      if (pend_leave != 0 && in.pc == pend_leave) leave_end = in.pc + in.len;
-    }
-    for (const mrb::Insn &in : insns) {
-      if (pend_leave == 0 || in.pc < rb || in.pc >= ens) continue;
-      if (in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_JMPIF && in.op != mrb::OP_JMPNOT) continue;
-      const std::size_t t = jump_target(in, s16(in.args[0]));
-      if (t < rb || t >= leave_end) pend_targets.insert(t);
-    }
-  }
-  Ctx &oc = c;
-  // A protected region keeps a pending return or break in this frame while its ensure clause runs (retval holds the
-  // value, a root of the collector; rethome the home, a word); the region's epilogue writes them (root_frame).
-  if (rescue || nest) c.add_slot("retval", kV());
-  // The register frame in the region: the function's own (fpv), where its registers are. The region's `$"frame"` is its
-  // slot of collector roots, not the frame, so the body's `$"frame"` (a block's creator frame, a unwind's identity) is fpv.
-  const std::string kData = "%90000";  // the region function's parameter: its data record
-  Region reg1, reg2, reg3;
-  reg1.ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
-  reg2.ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
-  reg3.ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
-  for (Ctx *rc : {reg1.ctx.get(), reg2.ctx.get(), reg3.ctx.get()}) {
-    rc->given = c.given;
-    rc->kdict = c.kdict;
-  }
-  std::vector<Region *> regions;  // the regions of this irep, in pc order
-  // nested mode: one region per catch; its parent is the smallest region containing it (none: the function), and its depth the
-  // number of its ancestors. The record slot of its protect call is rec (rdata_<begin>), its error pointer local is errp.
-  std::vector<std::unique_ptr<Region>> owned;
-  if (nest) {
-    for (const mrb::Catch &h : irep.catches) {
-      auto r = std::make_unique<Region>();
-      r->begin = h.begin;
-      r->end = h.end;
-      r->fail = h.target;
-      r->fn = fname + "_r" + std::to_string(h.begin) + "_" + std::to_string(owned.size());
-      r->dispatch = "\"rs" + std::to_string(h.begin) + "_" + std::to_string(owned.size()) + "\"";
-      r->rec = "rdata_" + std::to_string(h.begin);
-      r->errp = "%" + std::to_string(80000 + h.begin);  // a local of the region's own function (numbered apart from registers)
-      r->ens = h.type == 1;
-      r->tag = std::to_string(h.begin) + "_" + std::to_string(owned.size());
-      r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
-      r->ctx->given = c.given;
-      r->ctx->kdict = c.kdict;
-      owned.push_back(std::move(r));
-    }
-    for (auto &r : owned) {
-      for (auto &p : owned) {
-        if (p.get() == r.get() || !(p->begin <= r->begin && r->end <= p->end)) continue;
-        if (r->parent == nullptr || p->end - p->begin < r->parent->end - r->parent->begin) r->parent = p.get();
-      }
-      for (const Region *q = r->parent; q != nullptr; q = q->parent) ++r->depth;
-      regions.push_back(r.get());
-    }
-  }
-  if (rescue) {
-    reg1.begin = rb;
-    reg1.end = re;
-    reg1.fail = rt;  // a raise in the body goes to the handler (for an ensure alone, to the ensure clause, which is rt)
-    reg1.fn = fname + "_r";
-    reg1.dispatch = "\"rs" + std::to_string(rb) + "\"";
-    regions.push_back(&reg1);
-  }
-  if (two) {
-    reg2.begin = two_pcs.rb2;
-    reg2.end = two_pcs.re2;
-    reg2.fail = ens;  // a raise in the rescue clause runs the ensure clause with the error pending
-    reg2.fn = fname + "_r2";
-    reg2.dispatch = "\"rs" + std::to_string(two_pcs.rb2) + "\"";
-    regions.push_back(&reg2);
-    if (two_pcs.els != 0) {
-      // the else clause [els, ens): its own region, whose raise runs the ensure clause with the error pending, as the rescue
-      // clause's does (in mruby the ensure catch covers it); the body's exit jump enters it
-      reg3.begin = two_pcs.els;
-      reg3.end = ens;
-      reg3.fail = ens;
-      reg3.fn = fname + "_r3";
-      reg3.dispatch = "\"rs" + std::to_string(two_pcs.els) + "\"";
-      regions.push_back(&reg3);
-    }
-  }
-  // Mixed mode: the extra rescues are regions of nested mode after the ensure's own (base) regions, so a protect call of a base
-  // region comes before that of an extra region that starts at the same pc. A base region gets an error pointer too (errp): the
-  // record of its extra regions' errors, which is nerr, not the ensure's rerr.
-  std::vector<Region *> base_regions(regions.begin(), regions.end());
-  // A rescue around the whole ensure (`begin; begin b ensure e end; rescue; h; end`, or a method's rescue around it): the
-  // smallest extra region that holds every base region and the ensure clause up to its exit is the ensure's host. The base
-  // regions are its children: their protect calls, their dispatch, the ensure clause and its exit checks are in the host's
-  // function, which reaches the function's records (retpend, rdata, rerr, retval, rethome) through words 96 to 112 of its
-  // record and 72, 80 (carriers below). A raise out of the ensure clause leaves the host to its handler; a held exit (a return,
-  // a break or next past the clause) leaves the host through its trampolines (a return is the host's status 1).
-  Region *host = nullptr;
-  std::set<const Region *> carriers;  // the host and the extra regions around it: their records carry the function's records
-  if (mixed) {
-    for (Region *b : base_regions) b->errp = "%" + std::to_string(80000 + b->begin);
-    std::vector<Region *> xs;
-    for (const mrb::Catch &h : extra_catches) {
-      auto r = std::make_unique<Region>();
-      r->begin = h.begin;
-      r->end = h.end;
-      r->fail = h.target;
-      r->fn = fname + "_r" + std::to_string(h.begin) + "_" + std::to_string(owned.size());
-      r->dispatch = "\"rs" + std::to_string(h.begin) + "_" + std::to_string(owned.size()) + "\"";
-      r->rec = "rdata_" + std::to_string(h.begin);
-      r->errp = "%" + std::to_string(80000 + h.begin);
-      r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
-      r->ctx->given = c.given;
-      r->ctx->kdict = c.kdict;
-      xs.push_back(r.get());
-      owned.push_back(std::move(r));
-    }
-    // the base handlers' own instructions (EXCEPT, RAISEIF) are in no extra region
-    std::vector<std::size_t> base_handler_pcs{rt, ens, ensure_raise};
-    if (two) base_handler_pcs.push_back(two_pcs.nomatch);
-    // the construct's extent: its first pc to the end of the ensure clause's RAISEIF
-    std::size_t lo = SIZE_MAX, hi = 0;
-    for (Region *b : base_regions) lo = std::min(lo, b->begin), hi = std::max(hi, b->end);
-    for (const mrb::Insn &in : insns) {
-      if (in.pc == ensure_raise) hi = std::max(hi, in.pc + in.len);
-    }
-    for (Region *r : xs) {
-      // a block's ensure clause leaves with a held exit at its RAISEIF, which a host does as a method's (emit_pending_exit)
-      if (r->begin <= lo && hi <= r->end && xclause_at(lo) == nullptr && xclause_at(ensure_raise) == nullptr &&
-          (host == nullptr || r->end - r->begin < host->end - host->begin)) {
-        host = r;
-      }
-    }
-    if (host != nullptr) {
-      for (Region *r : xs) {
-        if (r->begin <= host->begin && host->end <= r->end) carriers.insert(r);
-      }
-    }
-    for (Region *r : xs) {
-      if (carriers.count(r) != 0) continue;
-      for (Region *b : base_regions) {
-        const bool inside = b->begin <= r->begin && r->end <= b->end, disjoint = r->end <= b->begin || b->end <= r->begin;
-        if (!inside && !disjoint) {
-          throw Refused("refused: a rescue across the regions of an ensure (pc " + std::to_string(r->begin) + " to " +
-                        std::to_string(r->end) + ") is not lowered yet");
-        }
-      }
-      for (std::size_t h : base_handler_pcs) {
-        if ((h >= r->begin && h < r->end) || xclause_at(h) != nullptr) {
-          throw Refused("refused: a rescue around the clauses of an ensure (pc " + std::to_string(r->begin) + " to " +
-                        std::to_string(r->end) + ") is not lowered yet");
-        }
-      }
-    }
-    std::vector<Region *> all(base_regions);
-    all.insert(all.end(), xs.begin(), xs.end());
-    for (Region *r : xs) {
-      // the parent: the smallest region (an extra one, or one of the ensure's) that holds it
-      for (Region *p : all) {
-        if (p == r || !(p->begin <= r->begin && r->end <= p->end)) continue;
-        if (r->parent == nullptr || p->end - p->begin < r->parent->end - r->parent->begin) r->parent = p;
-      }
-    }
-    if (host != nullptr) {
-      // the base regions are the host's children (an extra region inside a base one already has the base as its parent)
-      for (Region *b : base_regions) b->parent = host;
-      for (Region *b : base_regions) {
-        for (const Region *q = b->parent; q != nullptr; q = q->parent) ++b->depth;
-      }
-    }
-    for (Region *r : xs) {
-      for (const Region *q = r->parent; q != nullptr; q = q->parent) ++r->depth;
-      regions.push_back(r);
-    }
-  }
-  // the code the ensure's machinery is in: the host's function, or the function's own
-  Ctx &hc = host != nullptr ? *host->ctx : oc;
-  // The region holding pc, or nullptr for the code of the function (oc).
-  auto region_at = [&](std::size_t pc) -> Region * {
-    Region *best = nullptr;
-    for (Region *r : regions) {
-      if (pc >= r->begin && pc < r->end && (best == nullptr || r->end - r->begin < best->end - best->begin)) best = r;
-    }
-    return best;
-  };
-  // several_ensures: each ensure's clause is EXCEPT R(a) at its target, then the clause's code, then the first RAISEIF R(a) past
-  // it (mruby's codegen keeps R(a) for the clause: a construct nested in the clause uses higher registers). The clause is in the
-  // region's parent, whose function holds its records (esave, the root eexc).
-  std::vector<std::pair<std::size_t, std::size_t>> ensure_clauses;  // [target, the end of the RAISEIF) of each ensure
-  for (Region *r : nest ? regions : std::vector<Region *>()) {
-    if (!r->ens) continue;
-    const mrb::Insn *ex = nullptr;
-    for (const mrb::Insn &in : insns) {
-      if (in.pc == r->fail) ex = &in;
-    }
-    if (ex == nullptr || ex->op != mrb::OP_EXCEPT) throw std::runtime_error("malformed: an ensure clause of " + fname + " does not start with EXCEPT");
-    r->ereg = ex->args[0];
-    r->elen = ex->len;
-    std::size_t end = 0;
-    for (const mrb::Insn &in : insns) {
-      if (in.pc <= r->fail || r->eraise != 0) continue;
-      if ((in.op == mrb::OP_EXCEPT || in.op == mrb::OP_RAISEIF) && in.args[0] == r->ereg) {
-        if (in.op == mrb::OP_EXCEPT) throw Refused("refused: an ensure clause that reuses its EXCEPT register is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        r->eraise = in.pc;
-        end = in.pc + in.len;
-      }
-    }
-    if (r->eraise == 0) throw std::runtime_error("malformed: the ensure handler of " + fname + " has no raise");
-    if (region_at(r->eraise) != r->parent || region_at(r->fail) != r->parent) {
-      throw Refused("refused: an ensure clause outside its protected region's parent (pc " + std::to_string(r->fail) + ")");
-    }
-    for (const Region *q : regions) {
-      if (q->begin < end && r->fail < q->end && !(r->fail <= q->begin && q->end <= end) && !(q->begin <= r->fail && end <= q->end)) {
-        throw Refused("refused: a protected region across an ensure clause (pc " + std::to_string(q->begin) + ")");
-      }
-    }
-    ensure_clauses.push_back({r->fail, end});
-    Ctx &pcx = r->parent != nullptr ? *r->parent->ctx : oc;
-    pcx.add_slot("eexc_" + r->tag, kV());
-  }
-  // the ensure (several_ensures) whose clause starts or ends at pc: its EXCEPT or its RAISEIF
-  auto ensure_at = [&](std::size_t pc) -> const Region * {
-    for (const Region *r : regions) {
-      if (r->ens && (r->fail == pc || r->eraise == pc)) return r;
-    }
-    return nullptr;
-  };
-  // The code of a rescue clause is [rt, clause_end): for a single rescue, the body's exit jump at re goes past the clause, to
-  // the code after the begin block, which is where the clause ends (0 when the body has no such jump, and the clause is not
-  // known); with two regions (a rescue inside an ensure), the clause ends at the ensure clause. A bare `raise` in the clause
-  // re-raises the rescued error (rerr, which mrbbc_protect recorded), as CRuby's raise re-raises $!.
-  std::size_t clause_end = 0;
-  if (two) {
-    clause_end = two_pcs.els != 0 ? two_pcs.els : ens;
-  } else if (rescue) {
-    for (const mrb::Insn &in : insns) {
-      if (in.pc == re && in.op == mrb::OP_JMP) clause_end = jump_target(in, s16(in.args[0]));
-    }
-    if (clause_end <= rt) clause_end = 0;
-  }
-
-  // $! (mrbbc_errinfo_*): a rescue clause [rt, end) pushes its exception when it starts (EXCEPT) and pops on every edge that leaves
-  // it: a jump to a pc outside, a return, a break, and the fall-through at its end (pops). A raise out of it is undone by
-  // mrbbc_protect. A single rescue has one clause; nested mode (nested_regions) has one per catch, and a clause inside another is
-  // popped by the edges that leave each. Two regions (a rescue inside an ensure) and a clause whose end is unknown are not covered:
-  // $! there is refused.
-  const bool single = rescue && !two && !ensure && clause_end != 0;
-  // An ensure alone in a method or the main program: its clause [rt, the end of its RAISEIF) pushes the pending error when the body
-  // raised, or the $! the clause started with otherwise (mrbbc_ensure_enter, at EXCEPT), and pops on the same edges as a rescue's
-  // clause. A block's ensure keeps its own pending exits, and is refused.
-  // (rescue is also true for an ensure alone, rescue_region takes a type 1 catch too: the ensure alone is `ensure && !two`)
-  const bool ensure_pops = ensure && !two && kind != Kind::Block && ensure_raise != 0;
-  if (ensure_pops) {
-    for (const mrb::Insn &in : insns) {
-      if (in.pc == ensure_raise) clause_end = in.pc + in.len;
-    }
-  }
-  const bool clause_pops = single || ensure_pops;
-  // Nested mode (several rescue catches, nested_regions): every catch's clause is tracked the same way. A catch whose body has no
-  // exit jump past its clause has an unknown end: its $! and bare raise are refused (unknown_rt, the lowest such handler).
-  struct Clause {
-    std::size_t rt, end;
-  };
-  std::vector<Clause> clauses;
-  std::size_t unknown_rt = SIZE_MAX;
-  if (clause_pops) clauses.push_back({rt, clause_end});
-  else if (rescue && !two && !ensure) unknown_rt = rt;
-  if (nest) {
-    for (const Region *r : regions) {
-      if (r->ens) continue;  // an ensure's clause tracks no $! (it is refused there, see GETGV)
-      std::size_t ce = 0;
-      for (const mrb::Insn &in : insns) {
-        if (in.pc == r->end && in.op == mrb::OP_JMP) ce = jump_target(in, s16(in.args[0]));
-      }
-      if (ce > r->fail) clauses.push_back({r->fail, ce});
-      else unknown_rt = std::min(unknown_rt, r->fail);
-    }
-  }
-  // mixed mode: the extra rescues' clauses (their ends are known, see xclauses)
-  for (const XClause &k : xclauses) clauses.push_back({k.rt, k.end});
-  // The error record of nested mode's regions: rerr in nested mode; in mixed mode nerr, apart from the ensure's rerr (a rescue
-  // in the ensure's body must not leave its error for the ensure clause, nor one in the clause clear the pending error). With
-  // a rescue inside the ensure it is rsave, which holds the body's error only until the rescue clause's class tests are done
-  // (a bare raise in that clause, which reads it later, is refused when an extra rescue is in the clause). The frame roots
-  // rerr and this record (mrbbc_error_roots).
-  const std::string ntok = mixed ? (two ? "$\"rsave\"" : "$\"nerr\"") : "$\"rerr\"";
-  // the pops of an edge from pc to `to` (SIZE_MAX: a leave of the function): one for each clause the edge leaves
-  auto pops = [&](std::size_t from, std::size_t to) {
-    int n = 0;
-    for (const Clause &k : clauses) {
-      const bool in_from = from >= k.rt && from < k.end;
-      const bool in_to = to != SIZE_MAX && to >= k.rt && to < k.end;
-      if (in_from && !in_to) ++n;
-    }
-    return n;
-  };
-  auto emit_pops = [](Ctx &c, int n) {
-    for (int i = 0; i < n; ++i) c.line("(eval (call void &\"mrbbc_errinfo_pop\"))");
-  };
-  // several_ensures: $! (and a bare raise) in an ensure clause, outside a rescue clause in it, is the pending error, which
-  // the clause does not push: refused
-  auto ensure_errinfo_unknown = [&](std::size_t pc) {
-    for (const auto &e : ensure_clauses) {
-      if (pc < e.first || pc >= e.second) continue;
-      bool rescued = false;
-      for (const Clause &k : clauses) rescued = rescued || (k.rt >= e.first && k.rt <= pc && pc < k.end);
-      if (!rescued) return true;
-    }
-    return false;
-  };
-  auto clause_starts_at = [&](std::size_t pc) {
-    for (const Clause &k : clauses) {
-      if (k.rt == pc) return true;
-    }
-    return false;
-  };
-
-  // The protect call of a region (in oc): the data record gets the status (0) and the function's frame, ret, argv, blk, argc
-  // and kw, then mrbbc_protect runs the region. A raise goes to r.fail; otherwise dispatch (r.dispatch, after the loop).
-  auto emit_protect = [&](const Region &r, Ctx &oc) {
-    auto at = [&](std::size_t off) {
-      const std::string q = oc.fresh();
-      oc.line("(let " + q + " (ptr unsigned_char) (offset $\"rdata\" " + num(off) + "))");
-      return q;
-    };
-    oc.line("(store long " + at(0) + " (const long 0))");
-    const std::string fr = oc.fresh();
-    oc.line("(let " + fr + " (ptr unsigned_char) (offset $\"frame\" 0))");
-    oc.line("(store (ptr unsigned_char) " + at(16) + " " + fr + ")");
-    oc.line("(store (ptr (struct \"MV\")) " + at(24) + " %0)");
-    // A main program has no argument vector, block, count or keyword flag: the region reads none of them (it has no
-    // block, and its arguments are the program's none), so they are the ret slot (a valid pointer) and zeros.
-    const bool top = kind == Kind::Main;
-    oc.line("(store (ptr (struct \"MV\")) " + at(32) + " " + (top ? std::string("%0") : std::string("%1")) + ")");
-    if (kind == Kind::Block) {
-      // a block's words: argc (%2), the creator's frame (%3), its home (%4) and disp (%5); then the addresses of the slots a
-      // pending return or break is held in (retval, rethome: the region's epilogue writes them, see root_frame)
-      oc.line("(store long " + at(40) + " %2)");
-      oc.line("(store (ptr (struct \"MV\")) " + at(48) + " %3)");
-      oc.line("(store (ptr (struct \"MV\")) " + at(56) + " %4)");
-      oc.line("(store (ptr (struct \"MV\")) " + at(64) + " %5)");
-    } else if (kind == Kind::Class) {
-      // a class body's words: blk (%2), and the address of its visibility slot, which the region's defs read ($"visibility"
-      // in a region function is word 48, see the region functions)
-      oc.line("(store (ptr (struct \"MV\")) " + at(40) + " %2)");
-      oc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
-      oc.line("(store long " + at(56) + " (const long 0))");
-    } else {
-      oc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
-      if (top) {
-        // the main program's word 48 is the address of its visibility slot, which the region's defs read (as a class body's)
-        oc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
-      } else {
-        oc.line("(store long " + at(48) + " %3)");
-      }
-      oc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
-    }
-    {
-      const std::string rv = oc.fresh(), rh = oc.fresh();
-      oc.line("(let " + rv + " (ptr unsigned_char) (offset $\"retval\" 0))");
-      oc.line("(store (ptr unsigned_char) " + at(72) + " " + rv + ")");
-      oc.line("(let " + rh + " (ptr unsigned_char) (offset $\"rethome\" 0))");
-      oc.line("(store (ptr unsigned_char) " + at(80) + " " + rh + ")");
-    }
-    if (ensure) {
-      // no return out of the body is pending yet (the handler's trailing RETURN checks it)
-      const std::string rp = oc.fresh();
-      oc.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
-      oc.line("(store long " + rp + " (const long 0))");
-    }
-    if (two && &r == &reg2) {
-      // the rescue clause's region: the address of rsave (the rescued error, word 8), which a bare raise in it re-raises
-      oc.line("(store (ptr unsigned_char) " + at(8) + " $\"rsave\")");
-    }
-    // mixed mode: the error record of the extra regions inside this one
-    if (mixed) oc.line("(store (ptr unsigned_char) " + at(errw) + " " + ntok + ")");
-    const std::string pd = oc.fresh(), pe = oc.fresh(), ps = oc.fresh(), okf = oc.fresh();
-    oc.line("(let " + pd + " (ptr unsigned_char) (offset $\"rdata\" 0))");
-    oc.line("(let " + pe + " (ptr unsigned_char) (offset $\"rerr\" 0))");
-    oc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + r.fn + "\" " + pd + " " + pe + "))");
-    // mrbbc_protect returns 1 when the region completed and 0 when it raised (its error is in rerr)
-    oc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
-    oc.line("(if " + okf + " (then (goto " + r.dispatch + ")))");
-    oc.line("(goto " + lbl(r.fail) + ")");
-  };
-
-  // nested mode: the protect call of region r is in its parent's function (the outer function, or the parent region's own
-  // function, whose record r's words are copied into the parent's %0..%4 by emit_protect). The error record is the outer
-  // function's rerr, handed down as word 64 of each record, so a region's handler reads the same record (errp).
-  auto emit_protect_nested = [&](const Region &r) {
-    Ctx &pc = r.parent != nullptr ? *r.parent->ctx : oc;
-    const bool in_fn = r.parent == nullptr;
-    if (region_at(r.fail) != r.parent) {
-      throw Refused("refused: a handler outside its protected region's parent (pc " + std::to_string(r.fail) + ")");
-    }
-    auto at = [&](std::size_t off) {
-      const std::string q = pc.fresh();
-      pc.line("(let " + q + " (ptr unsigned_char) (offset $\"" + r.rec + "\" " + num(off) + "))");
-      return q;
-    };
-    pc.line("(store long " + at(0) + " (const long 0))");
-    const std::string fr = pc.fresh();
-    pc.line("(let " + fr + " (ptr unsigned_char) (offset $\"frame\" 0))");
-    pc.line("(store (ptr unsigned_char) " + at(16) + " " + fr + ")");
-    pc.line("(store (ptr (struct \"MV\")) " + at(24) + " %0)");
-    const bool top = kind == Kind::Main;
-    pc.line("(store (ptr (struct \"MV\")) " + at(32) + " " + (top ? std::string("%0") : std::string("%1")) + ")");
-    if (kind == Kind::Block) {
-      // a block's words (emit_protect): argc (%2), the creator's frame (%3), home (%4), disp (%5), then the addresses of retval
-      // and rethome: the block function's slots, or the parent region's own words 72 and 80 (its data record, kData)
-      pc.line("(store long " + at(40) + " %2)");
-      pc.line("(store (ptr (struct \"MV\")) " + at(48) + " %3)");
-      pc.line("(store (ptr (struct \"MV\")) " + at(56) + " %4)");
-      pc.line("(store (ptr (struct \"MV\")) " + at(64) + " %5)");
-    } else if (kind == Kind::Class) {
-      pc.line("(store (ptr (struct \"MV\")) " + at(40) + " %2)");
-      pc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
-      pc.line("(store long " + at(56) + " (const long 0))");
-    } else {
-      pc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
-      if (top) {
-        // the main program's word 48 is the address of its visibility slot, which the region's defs read (as a class body's)
-        pc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
-      } else {
-        pc.line("(store long " + at(48) + " %3)");
-      }
-      pc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
-    }
-    {
-      const std::string rv = pc.fresh(), rh = pc.fresh();
-      if (in_fn) {
-        pc.line("(let " + rv + " (ptr unsigned_char) (offset $\"retval\" 0))");
-        pc.line("(let " + rh + " (ptr unsigned_char) (offset $\"rethome\" 0))");
-      } else {
-        const std::string qv = pc.fresh(), qh = pc.fresh();
-        pc.line("(let " + qv + " (ptr (ptr unsigned_char)) (offset " + kData + " 72))");
-        pc.line("(let " + rv + " (ptr unsigned_char) (load (ptr unsigned_char) " + qv + "))");
-        pc.line("(let " + qh + " (ptr (ptr unsigned_char)) (offset " + kData + " 80))");
-        pc.line("(let " + rh + " (ptr unsigned_char) (load (ptr unsigned_char) " + qh + "))");
-      }
-      pc.line("(store (ptr unsigned_char) " + at(72) + " " + rv + ")");
-      pc.line("(store (ptr unsigned_char) " + at(80) + " " + rh + ")");
-    }
-    if (carriers.count(&r) != 0) {
-      // the ensure's host or a region around it: the addresses of the function's retpend, rdata and rerr (in a carrier's
-      // parent that is a carrier itself, the tokens are its own words, see the region functions)
-      for (const auto &[tok, off] : std::vector<std::pair<std::string, std::size_t>>{{"retpend", 96}, {"rdata", 104}, {"rerr", 112}}) {
-        const std::string v = pc.fresh();
-        pc.line("(let " + v + " (ptr unsigned_char) (offset $\"" + tok + "\" 0))");
-        pc.line("(store (ptr unsigned_char) " + at(off) + " " + v + ")");
-      }
-    }
-    const std::string errsrc = in_fn ? ntok : r.parent->errp;
-    const std::string pd = pc.fresh(), pe = pc.fresh(), ps = pc.fresh(), okf = pc.fresh(), eword = pc.fresh();
-    pc.line("(let " + pd + " (ptr unsigned_char) (offset $\"" + r.rec + "\" 0))");
-    pc.line("(let " + pe + " (ptr unsigned_char) (offset " + errsrc + " 0))");
-    pc.line("(let " + eword + " (ptr unsigned_char) (offset $\"" + r.rec + "\" " + std::to_string(errw) + "))");
-    pc.line("(store (ptr unsigned_char) " + eword + " " + pe + ")");
-    pc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + r.fn + "\" " + pd + " " + pe + "))");
-    pc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
-    pc.line("(if " + okf + " (then (goto " + r.dispatch + ")))");
-    if (r.ens) {
-      // an ensure's body raised: its error is kept in esave (its exception rooted by eexc) while the clause runs, which is
-      // entered past its EXCEPT with R(a) true; no exit is pending (status 0), and the RAISEIF re-raises it
-      const std::string sp = pc.fresh();
-      pc.line("(let " + sp + " (ptr unsigned_char) (offset $\"" + r.rec + "\" 0))");
-      pc.line("(store long " + sp + " (const long 0))");
-      pc.line("(eval (call void &\"mrbbc_ensure_save\" " + pc.reg(r.ereg) + " $\"eexc_" + r.tag + "\" $\"esave_" + r.tag +
-              "\" " + pe + "))");
-      // (the clause's code may start with a region of its own: its protect call, before which "p<pc>" is)
-      std::string into = lbl(r.fail + r.elen);
-      for (const Region *x : regions) {
-        if (x->begin == r.fail + r.elen && x->parent == r.parent) into = "\"p" + std::to_string(x->begin) + "\"";
-      }
-      pc.line("(goto " + into + ")");
-      return;
-    }
-    pc.line("(goto " + lbl(r.fail) + ")");
-  };
-
-  // A RETURN (or RETURN_BLK in a method). In a region it leaves the region's function with its status set (the dispatch
-  // takes it). In the ensure clause it is the clause's own return, which clears retpend, unless it is the trailing RETURN,
-  // which keeps the value already in ret when a return out of the body is pending. Elsewhere it is the copy.
-  auto emit_return = [&](Ctx &c, std::size_t pc, const std::string &val) {
-    if (!ensure || &c != &hc) {
-      emit_pops(c, pops(pc, SIZE_MAX));
-      c.line("(copy " + vsize() + " %0 " + val + ")");
-      c.line("(return)");
-      return;
-    }
-    if (pc >= rt && pc < ens) {
-      throw Refused("refused: a return in a rescue clause outside its body is not lowered yet (pc " + std::to_string(pc) + ")");
-    }
-    const std::string rp = c.fresh();
-    c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
-    if (kind == Kind::Block) {
-      // a return in a block's ensure clause overrides the pending exit, which is not held any more
-      c.line("(store long " + rp + " (const long 0))");
-    } else if (ensure_end != 0 && pc == ensure_end) {
-      const std::string v = c.fresh(), pend = c.fresh();
-      c.line("(let " + v + " long (load long " + rp + "))");
-      c.line("(let " + pend + " bool (eq long " + v + " (const long 1)))");
-      c.line("(if " + pend + " (then (return)))");
-    } else {
-      c.line("(store long " + rp + " (const long 0))");
-    }
-    emit_pops(c, pops(pc, SIZE_MAX));
-    c.line("(copy " + vsize() + " %0 " + val + ")");
-    c.line("(return)");
-  };
-  // After an ensure's RAISEIF, a pending return (1) leaves with the
-  // value already in ret; a held return or break (2, 3) is put back (mrbbc_unwind_release) and leaves.
-  auto emit_pending_exit = [&](Ctx &c) {
-    const std::string rp = c.fresh(), v = c.fresh(), p1 = c.fresh();
-    c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
-    c.line("(let " + v + " long (load long " + rp + "))");
-    c.line("(let " + p1 + " bool (eq long " + v + " (const long 1)))");
-    c.line("(if " + p1 + " (then (return)))");
-    for (long k : {2L, 3L}) {
-      const std::string hit = c.fresh();
-      c.line("(let " + hit + " bool (eq long " + v + " (const long " + std::to_string(k) + ")))");
-      c.line("(if " + hit + " (then (eval (call void &\"mrbbc_unwind_release\" (const long " + std::to_string(k) +
-             ") $\"retval\" $\"rethome\"))");
-      c.line("  (return)))");
-    }
-  };
-  // the held jumps of pend_targets, taken at the ensure clause's exit (pend_leave): a jump whose retpend is target + 2 goes there
-  // The label of pc in the host's function: its own code, the entry of a region it holds, or an exit through its trampolines
-  // (finish_region; the host's dispatch in its parent takes it).
-  auto host_go = [&](std::size_t pc) -> std::string {
-    const Region *t = region_at(pc);
-    if (t == host) return lbl(pc);
-    for (const Region *x : regions) {
-      if (x->begin == pc && x->parent == host) return "\"p" + std::to_string(pc) + "\"";
-    }
-    if (t != nullptr && region_inside(t, host)) {
-      throw Refused("refused: a jump held by an ensure into a protected region (to pc " + std::to_string(pc) + ")");
-    }
-    host->exits.insert(pc);
-    return "\"x" + std::to_string(pc) + "\"";
-  };
-  auto pend_leave_check = [&](Ctx &c) {
-    const std::string rp = c.fresh(), v = c.fresh();
-    c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
-    c.line("(let " + v + " long (load long " + rp + "))");
-    // A body that returned (retpend 1) leaves through the trailing RETURN, not the code after the clause: a loop's back edge
-    // there would drop the return. When the clause's exit is that RETURN itself (no code between), it checks retpend already.
-    if (ensure_end != 0 && pend_leave != ensure_end) {
-      const std::string ret = c.fresh();
-      c.line("(let " + ret + " bool (eq long " + v + " (const long 1)))");
-      // (a RETURN in a region, mixed mode, is the region's: the value is in ret already, and the function returns)
-      c.line("(if " + ret + " (then " + (region_at(ensure_end) == host ? "(goto " + lbl(ensure_end) + ")" : std::string("(return)")) + "))");
-    }
-    for (std::size_t t : pend_targets) {
-      const std::string hit = c.fresh();
-      c.line("(let " + hit + " bool (eq long " + v + " (const long " + std::to_string(t + 2) + ")))");
-      if (host != nullptr) {
-        c.line("(if " + hit + " (then (goto " + host_go(t) + ")))");
-        continue;
-      }
-      // a target in the function's code, or the first pc of a region there (mixed mode: before its protect call)
-      std::string to = lbl(t);
-      if (const Region *tr = region_at(t); tr != nullptr) {
-        bool entry = false;
-        for (const Region *x : regions) entry = entry || (x->begin == t && x->parent == nullptr);
-        if (!entry) throw Refused("refused: a jump held by an ensure into a protected region (to pc " + std::to_string(t) + ")");
-        to = "\"p" + std::to_string(t) + "\"";
-      }
-      c.line("(if " + hit + " (then (goto " + to + ")))");
-    }
-  };
-  // Whether a region of the ensure (or the single rescue) may leave to target: an ensure alone leaves its body only at its end
-  // (the normal exit, the fall-out of the clause). The body of a rescue inside an ensure leaves it at its end; the rescue clause
-  // leaves it to the ensure clause, to its unmatched RAISEIF, or at its end; the else clause at its end, the ensure clause. A
-  // held jump (pend_targets) is an exit too: the dispatch runs the ensure clause first.
-  auto base_exit_ok = [&](const Region *b, std::size_t target) {
-    bool exit_ok = !ensure || target == re;
-    if (two) {
-      exit_ok = b == &reg1   ? target == re
-                : b == &reg3 ? target == ens
-                             : (target == two_pcs.nomatch || target == ens || target == reg2.end);
-    }
-    return exit_ok || pend_targets.count(target) != 0;
-  };
-  // the registers that hold a method's block parameter (b.call on them is a yield, see the SEND case)
-  const BlockFlow blk_flow = kind == Kind::Method ? block_flow(irep, pr) : BlockFlow{};
-  // def_run: the TDEFs after insns[idx] that one table call defines with it (rows has its row): the same a, no jump target,
-  // handler boundary, region change or ensure exit at them, and a row each that the per-def path would lower as plainly
-  // (no refusal, def_row_fits). Returns the index past the run; def_run_end is the end of the run being skipped.
-  std::size_t def_run_end = 0;
-  // Whether insns[k], which runs right after a def, sets R[a] without reading it or raising: the def's symbol in R[a] is
-  // not read then, and is not stored.
-  auto reg_overwritten = [&](std::size_t k, std::uint32_t a) {
-    if (k >= insns.size() || insns[k].args.empty() || insns[k].args[0] != a) return false;
-    switch (insns[k].op) {
-      case mrb::OP_MOVE: return insns[k].args[1] != a;
-      case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1:
-      case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6:
-      case mrb::OP_LOADI_7: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM: case mrb::OP_LOADNIL:
-      case mrb::OP_LOADSELF: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE: case mrb::OP_TDEF:
-        return true;
-      default:
-        return false;
-    }
-  };
-  // R[a] = self (the MOVE or LOADSELF before each SDEF of `def self.name` in a run)
-  auto self_copy = [](const mrb::Insn &m, std::uint32_t a) {
-    return (m.op == mrb::OP_MOVE && m.args[0] == a && m.args[1] == 0) || (m.op == mrb::OP_LOADSELF && m.args[0] == a);
-  };
-  std::set<std::size_t> run_stops;
-  bool run_stops_made = false;
-  auto make_run_stops = [&]() {
-    if (!run_stops_made) {
-      run_stops_made = true;
-      for (const mrb::Insn &j : insns) {
-        if (j.op == mrb::OP_JMP || j.op == mrb::OP_JMPUW) run_stops.insert(jump_target(j, s16(j.args[0])));
-        else if (is_jump_op(j.op)) run_stops.insert(jump_target(j, s16(j.args[1])));
-      }
-      for (const mrb::Catch &h : irep.catches) {
-        run_stops.insert(h.begin);
-        run_stops.insert(h.end);
-        run_stops.insert(h.target);
-      }
-      if (pend_leave != 0) run_stops.insert(pend_leave);
-    }
-  };
-  // A singleton definition on self wins lookup until another instruction can change it.
-  auto direct_self_def = [&](std::size_t at, const std::string &name, unsigned argc, unsigned recv) -> int {
-    make_run_stops();
-    const auto *region = region_at(insns[at].pc);
-    while (at != 0 && run_stops.count(insns[at].pc) == 0) {
-      const auto &prev = insns[--at];
-      if (region_at(prev.pc) != region || prev.args.empty() || prev.args.front() == 0) break;
-      if (prev.op == mrb::OP_SDEF) {
-        if (prev.args[0] == recv || at == 0 || run_stops.count(prev.pc) != 0 ||
-            !self_copy(insns[at - 1], prev.args[0])) break;
-        if (sym_at(irep, prev.args[1], prev.pc) != name) continue;
-        if (recv != 0) break;
-        const auto &target = child_at(irep, prev.args[2], prev.pc);
-        const auto params = params_of(target);
-        return fast_params(params) && params.req == static_cast<long>(argc) && sh.pruned.count(&target) == 0
-                   ? sh.method_ids.at(&target)
-                   : -1;
-      }
-      if (!reg_overwritten(at, prev.args[0]) || prev.op == mrb::OP_TDEF) break;
-      if (prev.args[0] == recv) {
-        if (prev.op == mrb::OP_MOVE) recv = prev.args[1];
-        else if (prev.op == mrb::OP_LOADSELF) recv = 0;
-        else break;
-      }
-    }
-    return -1;
-  };
-  auto emit_direct_self_def = [&](std::size_t idx, const std::string &name, unsigned reg, unsigned n, unsigned recv) {
-    if (!c.spec_fargs.empty()) return false;
-    const int id = direct_self_def(idx, name, n, recv);
-    if (id >= 0) {
-      const auto ca = emit_call_args(c, "argv" + std::to_string(insns[idx].pc), c.reg(0), reg, n, 0);
-      const auto blk = nil_block(c, "nil" + std::to_string(insns[idx].pc));
-      c.line("(store long @\"mrbbc_rt_alias_owner\" (const long 0))");
-      const std::string target = "(const int " + num(id) + ")";
-      esc_send_hook(c, target, name, reg, n);
-      stk_send_hook(c, target, name, reg, n, ca.argv);
-      c.line(method_call(sh, id, ca.argv, c.reg(reg) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
-      emit_unwind_check(c);
-      return true;
-    }
-    return false;
-  };
-  auto def_run = [&](std::size_t idx, std::vector<DefRow> &rows) {
-    if (!def_row_fits(rows[0])) return idx + 1;
-    make_run_stops();
-    const std::uint32_t a = insns[idx].args[0];
-    const Region *first = region_at(insns[idx].pc);
-    const bool sdef = insns[idx].op == mrb::OP_SDEF;
-    std::size_t j = idx + 1;
-    for (; j < insns.size(); j += sdef ? 2 : 1) {
-      std::size_t at = j;
-      if (sdef) {
-        if (j + 1 >= insns.size() || !self_copy(insns[j], a) || run_stops.count(insns[j].pc) != 0 || region_at(insns[j].pc) != first) break;
-        at = j + 1;
-      }
-      const mrb::Insn &d = insns[at];
-      if (d.op != insns[idx].op || d.args[0] != a || run_stops.count(d.pc) != 0 || region_at(d.pc) != first) break;
-      const std::string name = sym_at(irep, d.args[1], d.pc);
-      if (!plain_symbol(name) && !operator_symbol(name)) break;
-      const mrb::Irep &body = child_at(irep, d.args[2], d.pc);
-      Params bp;
-      if (!body_params(body, bp) || !block_param_unread(body, bp, true)) break;
-      const DefRow r{name, number_of(sh.method_ids, body, "method"), bp.req + bp.post, bp.rest != 0 ? -1L : bp.len(),
-                     static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)};
-      if (!def_row_fits(r)) break;
-      rows.push_back(r);
-    }
-    return j;
-  };
-  // lit_run: a straight run of literal loads at insns[idx] in a class body or the main program (code run once) as one
-  // mrbbc_lit_run call over a byte code of them (lit_code), when it has 4 or more; the same stops as def_run. Returns the
-  // index past the run (idx when there is none); lit_run_end is the end of the run being skipped.
-  std::size_t lit_run_end = 0;
-  auto lit_code = [&](const mrb::Insn &d, std::string &code) {
-    if (d.ext != 0) return false;
-    const std::vector<std::uint32_t> &y = d.args;
-    auto regs_ok = [&](std::uint32_t lo, std::uint32_t n) { return lo < 256 && lo + n <= frame_regs && lo + n <= 256; };
-    auto u16 = [&](unsigned v) { code += static_cast<char>(v & 0xff); code += static_cast<char>(v >> 8); };
-    auto int_op = [&](long long v) {
-      if (v >= -128 && v <= 127) {
-        code += static_cast<char>(MRBBC_LIT_I8_);
-        code += static_cast<char>(y[0]);
-        code += static_cast<char>(static_cast<signed char>(v));
-      } else if (v >= INT32_MIN && v <= INT32_MAX) {
-        code += static_cast<char>(MRBBC_LIT_I32_);
-        code += static_cast<char>(y[0]);
-        const auto u = static_cast<std::uint32_t>(static_cast<std::int32_t>(v));
-        for (int k = 0; k < 4; ++k) code += static_cast<char>((u >> (8 * k)) & 0xff);
-      } else {
-        return false;
-      }
-      return true;
-    };
-    if (y.empty() || !regs_ok(y[0], 1)) return false;
-    switch (d.op) {
-      case mrb::OP_LOADI8: return int_op(y[1]);
-      case mrb::OP_LOADINEG: return int_op(-static_cast<long long>(y[1]));
-      case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3:
-      case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6: case mrb::OP_LOADI_7:
-        return int_op(static_cast<long long>(d.op) - mrb::OP_LOADI_0);
-      case mrb::OP_LOADI16: return int_op(s16(y[1]));
-      case mrb::OP_LOADI32: return int_op(static_cast<std::int32_t>((y[1] << 16) + y[2]));
-      case mrb::OP_LOADL:
-        if (y[1] >= irep.pool.size() || irep.pool[y[1]].kind != mrb::Pool::Kind::Int) return false;
-        return int_op(irep.pool[y[1]].i);
-      case mrb::OP_LOADSYM: {
-        const std::string &name = sym_at(irep, y[1], d.pc);
-        if (name.find('\0') != std::string::npos) return false;
-        const int k = lit_name(sh, symbol_data(sh, name));
-        if (k > 0xffff) return false;
-        code += static_cast<char>(MRBBC_LIT_SYM_);
-        code += static_cast<char>(y[0]);
-        u16(static_cast<unsigned>(k));
-        return true;
-      }
-      case mrb::OP_LOADNIL: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
-        code += static_cast<char>(d.op == mrb::OP_LOADNIL ? MRBBC_LIT_NIL_ : d.op == mrb::OP_LOADTRUE ? MRBBC_LIT_TRUE_ : MRBBC_LIT_FALSE_);
-        code += static_cast<char>(y[0]);
-        return true;
-      case mrb::OP_STRING: case mrb::OP_FSTRING: {
-        if (y[1] >= irep.pool.size() || irep.pool[y[1]].kind != mrb::Pool::Kind::Str || irep.pool[y[1]].s.size() > 0xffff) return false;
-        const int k = lit_name(sh, string_data(sh, irep.pool[y[1]].s));
-        if (k > 0xffff) return false;
-        code += static_cast<char>(d.op == mrb::OP_STRING ? MRBBC_LIT_STR_ : MRBBC_LIT_FSTR_);
-        code += static_cast<char>(y[0]);
-        u16(static_cast<unsigned>(k));
-        u16(static_cast<unsigned>(irep.pool[y[1]].s.size()));
-        return true;
-      }
-      case mrb::OP_MOVE:
-        if (!regs_ok(y[1], 1)) return false;
-        code += static_cast<char>(MRBBC_LIT_MOVE_);
-        code += static_cast<char>(y[0]);
-        code += static_cast<char>(y[1]);
-        return true;
-      case mrb::OP_HASH:
-        if (!regs_ok(y[0], 2 * y[1] + 1) || y[1] > 255) return false;
-        code += static_cast<char>(MRBBC_LIT_HASH_);
-        code += static_cast<char>(y[0]);
-        code += static_cast<char>(y[1]);
-        return true;
-      case mrb::OP_ARRAY: case mrb::OP_ARRAY2: {
-        const std::uint32_t src = d.op == mrb::OP_ARRAY ? y[0] : y[1], n = d.op == mrb::OP_ARRAY ? y[1] : y[2];
-        if (!regs_ok(src, n) || n > 255) return false;
-        code += static_cast<char>(MRBBC_LIT_ARRAY_);
-        code += static_cast<char>(y[0]);
-        code += static_cast<char>(src);
-        code += static_cast<char>(n);
-        return true;
-      }
-      case mrb::OP_SETCONST: {
-        // as the SETCONST case lowers it in the main program and in a class body (not a `class << self` one)
-        const bool main = kind == Kind::Main;
-        if (!main && (kind != Kind::Class || sh.sclass_self.count(&irep) != 0 || sh.sclass_bodies.count(&irep) != 0)) return false;
-        const int k = lit_name(sh, symbol_data(sh, sym_at(irep, y[1], d.pc)));
-        if (k > 0xffff) return false;
-        code += static_cast<char>(main ? MRBBC_LIT_SETCONST_OBJ_ : MRBBC_LIT_SETCONST_);
-        code += static_cast<char>(y[0]);
-        u16(static_cast<unsigned>(k));
-        return true;
-      }
-      case mrb::OP_ARYPUSH: case mrb::OP_HASHADD:
-        if (!regs_ok(y[0], (d.op == mrb::OP_HASHADD ? 2 : 1) * y[1] + 1) || y[1] > 255) return false;
-        code += static_cast<char>(d.op == mrb::OP_ARYPUSH ? MRBBC_LIT_ARYPUSH_ : MRBBC_LIT_HASHADD_);
-        code += static_cast<char>(y[0]);
-        code += static_cast<char>(y[1]);
-        return true;
-      default:
-        return false;
-    }
-  };
-  // register facts (KnownInts and Fused, above lower_irep)
-  const std::set<std::size_t> landing = ver_landing(landing_pcs(irep, insns), ver);
-  const KnownInts known = known_ints(insns, landing);
-  // type facts (type_facts, above lower_irep); a build without mruby-complex has no Complex value
-  bool no_complex = false;
-  if (sh.gems != nullptr) {
-    for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
-  }
-  const TypeFacts tyf =
-      type_facts(irep, insns, no_complex, &ver.facts, sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr);
-  auto ty_of = [&](std::size_t idx, std::uint32_t r) {
-    const auto it = tyf[idx].find(r);
-    return it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second;
-  };
-  const LiveClears live_nil = live_clears(irep, insns, c.heap || !iter_blocks.empty());
-  std::size_t fused_pc = SIZE_MAX;  // the JMPIF or JMPNOT that tests fused_var instead of its register
-  std::string fused_var;
-  const Ctx *fused_ctx = nullptr;
-  std::size_t elided_pc = SIZE_MAX;  // a SEND or GETIDX that its ARRAY did already (a literal array that does not escape)
-  // a STRING left to the EQ right after it (the comparison of a String with the literal, mrbbc_eq_strlit): the EQ's index
-  // and the literal's data item and length
-  std::size_t strlit_eq_idx = SIZE_MAX;
-  std::string strlit_item;
-  std::size_t strlit_len = 0;
-  bool strlit_frozen = false;  // the STRING is a FSTRING (mrbbc_eq_fstrlit)
-  // Unboxed Floats: the temporaries whose Float the operator that wrote them left in a double (Unboxed). float_unbox(idx)
-  // tells whether the + - * or / at idx may: its register R is a temporary (no block can see it), and the next instruction
-  // that reads R is a Float operator (+ - * / < <= > >=) in the same straight-line code, after which R is written before
-  // it is read again. In between and after it, until that write, come only loads, MOVEs, those operators and ADDI/SUBI,
-  // none of them reading R, with no jump landing there and no protected region starting there. R keeps its old value until
-  // then, so the collector sees a valid value in it.
-  std::map<unsigned, Unboxed> unboxed;
-  std::map<std::string, unsigned> farg_src;  // an unboxed temporary's double -> the local a MOVE copied it from
-  auto float_operator = [](int op) {
-    return op == mrb::OP_ADD || op == mrb::OP_SUB || op == mrb::OP_MUL || op == mrb::OP_DIV || op == mrb::OP_LT ||
-           op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
-  };
-  auto loads = [](int op) {
-    return op == mrb::OP_LOADL || op == mrb::OP_LOADNIL || op == mrb::OP_LOADTRUE || op == mrb::OP_LOADFALSE ||
-           op == mrb::OP_LOADSELF || op == mrb::OP_LOADSYM || op == mrb::OP_LOADI__1 || op == mrb::OP_LOADI8 ||
-           op == mrb::OP_LOADINEG || op == mrb::OP_LOADI16 || op == mrb::OP_LOADI32 ||
-           (op >= mrb::OP_LOADI_0 && op <= mrb::OP_LOADI_7);
-  };
-  auto plain_pc = [&](std::size_t from, std::size_t pc) {
-    if (landing.count(pc) != 0 || region_at(pc) != region_at(from)) return false;
-    for (const Region *r : regions) {
-      if (r->begin == pc) return false;
-    }
-    return true;
-  };
-  // self calls that pass literal arrays as runs of values (vargs_sites)
-  VargsSites vsites = vargs_sites(sh, irep, insns, [&](std::size_t from, std::size_t pc) {
-    return plain_pc(from, pc) && pc != pend_leave;
-  }, kind == Kind::Method);
-  vrest_pass_sites(sh, vrest, irep, insns, vsites);  // and the calls that pass a rest parameter on (vrest_pass_site)
-  // Liveness of the temporaries, in a function with no catch table: live[i] are the registers some path from insns[i]
-  // reads before it writes them. A load writes its register, MOVE reads one and writes one, the operators read their
-  // operands and write R[a], the jumps and the returns read their operand; any other instruction reads every register
-  // (and writes none), so the sets are never too small. The edges are the fallthroughs, the jumps and ENTER's entries;
-  // without a catch table there is no other. (A local may also be read by a block after the return; dead_from asks only
-  // of temporaries, which no block sees.)
-  std::vector<std::vector<bool>> live;
-  // Float locals of a function with one rescue (flt_catch_mode): the same liveness with each protected pc's edge to its
-  // handler, which unbox_local asks of a local at the handler
-  const bool flt_catch = flt_catch_mode(irep, kind, rescue && !ensure && !two && !nest && !mixed && host == nullptr &&
-                                                       regions.size() == 1 && region_at(rt) == nullptr);
-  // (a Float returned from the protected region: the operator at its end, and the region's own request)
-  const std::size_t flt_rret = flt_catch && kind == Kind::Method && !oc.fret.empty() ? flt_ret_region(irep, insns) : SIZE_MAX;
-  const std::string flt_rfret = flt_rret != SIZE_MAX ? flt_region_take(*regions[0]->ctx) : std::string();
-  if ((irep.catches.empty() || flt_catch) && flt_inline()) {
-    const std::size_t n = insns.size();
-    const std::size_t nr = std::max<std::size_t>(irep.nregs, 1) + kRegSlack;
-    std::map<std::size_t, std::size_t> at;
-    for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
-    std::vector<std::vector<std::size_t>> succ(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      const mrb::Insn &in = insns[i];
-      auto edge = [&](std::size_t pc) {
-        const auto it = at.find(pc);
-        if (it != at.end()) succ[i].push_back(it->second);
-      };
-      if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL ||
-          in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE || in.op == mrb::OP_BREAK || in.op == mrb::OP_STOP)
-        continue;
-      if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) {
-        edge(jump_target(in, s16(in.args.at(0))));
-        continue;
-      }
-      if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) {
-        edge(jump_target(in, s16(in.args.at(1))));
-      }
-      if (in.op == mrb::OP_ENTER) {
-        for (std::size_t j = i + 1; j < n; ++j) {
-          edge(insns[j].pc);
-          if (insns[j].op != mrb::OP_JMP) break;
-        }
-      }
-      for (const mrb::Catch &h : flt_catch ? irep.catches : std::vector<mrb::Catch>()) {
-        if (in.pc >= h.begin && in.pc < h.end) edge(h.target);  // (a raise goes to the handler)
-      }
-      if (i + 1 < n) succ[i].push_back(i + 1);
-    }
-    live.assign(n, std::vector<bool>(nr, false));
-    for (bool more = true; more;) {
-      more = false;
-      for (std::size_t k = n; k-- > 0;) {
-        const mrb::Insn &in = insns[k];
-        std::vector<bool> l(nr, false);
-        for (std::size_t s2 : succ[k]) {
-          for (std::size_t r = 0; r < nr; ++r) l[r] = l[r] || live[s2][r];
-        }
-        const unsigned a = in.args.empty() ? 0 : in.args[0];
-        auto def = [&](unsigned r) { if (r < nr) l[r] = false; };
-        auto use = [&](unsigned r) { if (r < nr) l[r] = true; };
-        if (ext_prefix(in) || in.op == mrb::OP_NOP || in.op == mrb::OP_JMP) {
-        } else if (loads(in.op)) {
-          def(a);
-        } else if (in.op == mrb::OP_MOVE) {
-          def(a);
-          use(in.args.at(1));
-        } else if (float_operator(in.op) || in.op == mrb::OP_EQ) {
-          use(a);
-          use(a + 1);
-        } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV ||
-                   in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL ||
-                   in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_BREAK) {
-          use(a);
-        } else if (in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETTRUE ||
-                   in.op == mrb::OP_RETFALSE || in.op == mrb::OP_STOP) {
-        } else if (flt_window_op(in)) {
-          const RegUse u = flt_reg_use(in);
-          for (unsigned r : u.def) def(r);
-          for (unsigned r : u.use) use(r);
-        } else if (flt_catch && flt_catch_use(in, def, use)) {
-        } else {
-          l.assign(nr, true);
-        }
-        if (l != live[k]) {
-          live[k] = std::move(l);
-          more = true;
-        }
-      }
-    }
-  }
-  // R is written before it is read, from the instruction at j on
-  auto dead_from = [&](std::size_t from, std::size_t j, unsigned R) {
-    if (!live.empty()) return j >= insns.size() || (R < live[j].size() && !live[j][R]);
-    for (; j < insns.size(); ++j) {
-      const mrb::Insn &in = insns[j];
-      if (!plain_pc(from, in.pc) || ext_prefix(in)) return false;
-      const unsigned a = in.args.empty() ? 0 : in.args[0];
-      if (float_operator(in.op) || in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
-        if (a == R || (float_operator(in.op) && a + 1 == R)) return false;
-      } else if (in.op == mrb::OP_MOVE) {
-        if (in.args.at(1) == R) return false;
-        if (a == R) return true;
-      } else if (loads(in.op)) {
-        if (a == R) return true;
-      } else if (flt_window_op(in)) {
-        const RegUse u = flt_reg_use(in);
-        if (reg_in(u.use, R)) return false;
-        if (reg_in(u.def, R)) return true;
-      } else {
-        return false;
-      }
-    }
-    return false;
-  };
-  // Unboxed Float locals (the JIT's unboxed doubles kept across a loop's back edge, MMC's mrb_float2 locals): a local L of
-  // a function with no catch table, which no block reads or sets (no GETUPVAR or SETUPVAR of it in a nested irep), may
-  // keep its Float in a double dL with a bool fL that says it is there (a function-wide pair, made before the first
-  // instruction, so the flag is right on every path whatever the joins). While fL is set, L's slot keeps an older value,
-  // which the collector may still see. The pair is set by a MOVE into L of an operator's unboxed result (float_unbox: the
-  // MOVE is that result's reader) or of another such local, and copied by a MOVE of L into a temporary whose reader is a
-  // Float operator (move_unbox: the temporary is unboxed for it, as an operator's result is). Every other instruction that
-  // may read L boxes it into its slot first (materialize): any instruction but the loads, MOVE, NOP, JMP and the Float and
-  // integer operators boxes them all, and those box the locals they read. A load or another MOVE into L clears fL.
-  const bool local_unbox = flt_inline() && (irep.catches.empty() || flt_catch) && kind != Kind::Class;
-  std::set<std::uint32_t> upvar_regs;  // the registers a nested irep reads or sets
-  if (local_unbox) {
-    std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
-      for (const mrb::Irep &child : ir.reps) {
-        for (const mrb::Insn &in : mrb::decode_iseq(child)) {
-          if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) upvar_regs.insert(in.args.at(1));
-        }
-        scan(child);
-      }
-    };
-    scan(irep);
-  }
-  // (flt_catch_mode: L is dead where each handler starts)
-  auto flt_catch_dead = [&](std::uint32_t L) {
-    for (const mrb::Catch &h : irep.catches) {
-      for (std::size_t i = 0; i < insns.size(); ++i) {
-        if (insns[i].pc == h.target && (live.empty() || L >= live[i].size() || live[i][L])) return false;
-      }
-    }
-    return !live.empty();
-  };
-  auto unbox_local = [&](std::uint32_t L) {
-    return local_unbox && L >= 1 && L < irep.nlocals && upvar_regs.count(L) == 0 && (!flt_catch || flt_catch_dead(L));
-  };
-  // Floats across calls (docs/notes/mrbbc-pathb.md): a GETIV into a temporary whose reader is a Float operator takes the
-  // double of an instance variable that holds one unboxed (emit_getiv's give); a SETIV of an operator's unboxed result keeps
-  // the double in the node (mrbbc_setiv_flt); and the new of a class with a simple initializer (esc_new_fast) of
-  // arguments some of which an operator left unboxed tries the simple new with those doubles first (fnew_site,
-  // emit_fnew_fast), and boxes them for the call's other paths.
-  auto fnew_site = [&](std::size_t j) {
-    const mrb::Insn &in = insns[j];
-    if (in.op != mrb::OP_SEND || !flt_inline() || in.args.at(1) >= irep.syms.size()) return false;
-    const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
-    return n >= 1 && n <= 8 && k == 0 && sym_at(irep, in.args.at(1), in.pc) == "new" && sh.methods_named.count("new") == 0 &&
-           sh.defined.count("new") == 0 && sh.struct_sites.count({&irep, in.pc}) == 0 && esc_has_sinit(sh, n) &&
-           in.pc != pend_leave;
-  };
-  // Float items of Arrays (docs/notes/mrbbc-pathb.md): the SETIDX at k may store an operator's unboxed result R[a+2] as an
-  // unboxed item (emit_ary_set_flt) when the inline path runs (ary_index_inline, no []= of the program) and neither R[a+2] nor
-  // R[a] (where SETIDX leaves its value) is read after it before it is written; fset_move: the MOVE at j copies an operator's
-  // result into a temporary T that only such a SETIDX reads next, as `w[j] += x` does, across instructions that neither read
-  // nor write T. Only an operator's result: it has no box, so the item's box, made when a read needs a value, is its only
-  // one (a local's Float may have one already).
-  auto fset_at = [&](std::size_t k) {
-    const mrb::Insn &in = insns[k];
-    if (in.op != mrb::OP_SETIDX || !flt_inline() || !ary_index_inline() || sh.defined.count("[]=") != 0 ||
-        sh.native_names.count("[]=") != 0)
-      return false;
-    const unsigned a = in.args.at(0);
-    return a >= irep.nlocals && dead_from(in.pc, k + 1, a) && dead_from(in.pc, k + 1, a + 2);
-  };
-  auto fset_move = [&](std::size_t j) {
-    const mrb::Insn &mv = insns[j];
-    if (mv.op != mrb::OP_MOVE || mv.args.at(0) < irep.nlocals || mv.args.at(0) == mv.args.at(1)) return false;
-    const unsigned T = mv.args.at(0);
-    for (std::size_t k = j + 1; k < insns.size(); ++k) {
-      const mrb::Insn &in = insns[k];
-      if (!plain_pc(mv.pc, in.pc) || ext_prefix(in)) return false;
-      const unsigned a = in.args.empty() ? 0 : in.args[0];
-      if (in.op == mrb::OP_SETIDX && a + 2 == T) return fset_at(k);
-      if (in.op == mrb::OP_MOVE) {
-        if (a == T || in.args.at(1) == T) return false;
-      } else if (loads(in.op)) {
-        if (a == T) return false;
-      } else if (flt_window_op(in)) {
-        const RegUse u = flt_reg_use(in);
-        if (reg_in(u.use, T) || reg_in(u.def, T)) return false;
-      } else {
-        return false;
-      }
-    }
-    return false;
-  };
-  // The index of the instruction after insns[idx] that reads its register R (the operator's result, or the temporary a MOVE
-  // wrote), when that reader may take R unboxed: a Float operator in the same straight-line code, after which R is written
-  // before it is read again, or (to_local) a MOVE of R into a local that unbox_local allows, with the same condition after
-  // it. SIZE_MAX otherwise.
-  // Wider Float returns (flt_ret_wide): a JMP to a RETURN of a temporary, and the fallthrough into such a RETURN that a jump
-  // lands on, are the return itself (fret_fold) where an unboxed value reaches them
-  const FretFold fret_fold(insns, irep, landing, kind == Kind::Method && !oc.fret.empty());
-  // A RETURN of R[r - 1] folded into a jump or a fallthrough (FretFold): given when the value is unboxed there
-  auto fret_fold_emit = [&](Ctx &c, unsigned r) {
-    if (r == 0 || &c != &oc) return false;
-    const auto u = unboxed.find(r - 1);
-    if (u == unboxed.end()) return false;
-    emit_fret_give(c, oc.fret, c.reg(r - 1), u->second);
-    unboxed.erase(u);
-    emit_return(c, SIZE_MAX, c.reg(r - 1));
-    return true;
-  };
-  // Float arguments passed unboxed (spec_farg_site): the call at j may pass its argument R as a double
-  auto farg_at = [&](std::size_t j, unsigned R) {
-    return insns[j].pc != pend_leave && vsites.calls.count(j) == 0 && spec_farg_site(oc, insns[j], tyf[j], R);
-  };
-  auto unboxed_reader = [&](std::size_t idx, unsigned R, bool to_local, bool ops_only = false) -> std::size_t {
-    const mrb::Insn &p = insns[idx];
-    const bool fset_prod = !ops_only && (p.op == mrb::OP_ADD || p.op == mrb::OP_SUB || p.op == mrb::OP_MUL ||
-                                         p.op == mrb::OP_DIV);  // (Float items of Arrays: fset_at)
-    for (std::size_t j = idx + 1; j < insns.size(); ++j) {
-      const mrb::Insn &in = insns[j];
-      if (!ops_only && fret_fold.fall(j, oc.esc) == R + 1) return j;  // (flt_ret_wide)
-      if (!ops_only && idx == flt_rret && j == idx + 1 && p.args.at(0) == R) return j;  // (flt_ret_region)
-      if (!plain_pc(p.pc, in.pc) || ext_prefix(in)) return SIZE_MAX;
-      const unsigned a = in.args.empty() ? 0 : in.args[0];
-      if (float_operator(in.op)) {
-        if (a == R) return j;                       // the reader writes R too
-        if (a + 1 == R) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
-      } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
-        if (a == R) return SIZE_MAX;
-      } else if (in.op == mrb::OP_MOVE) {
-        if (to_local && in.args.at(1) == R && a != R && unbox_local(a)) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
-        if (fset_prod && in.args.at(1) == R && fset_move(j)) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
-        if (a == R || in.args.at(1) == R) return SIZE_MAX;
-      } else if (loads(in.op)) {
-        if (a == R) return SIZE_MAX;
-      } else if (in.op == mrb::OP_SETIV && a == R && !g_no_ic && !ops_only) {
-        return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;  // (Floats across calls)
-      } else if (fset_prod && in.op == mrb::OP_SETIDX && a + 2 == R && fset_at(j)) {
-        return j;  // (Float items of Arrays)
-      } else if (!ops_only && fnew_site(j) && R > a && R <= a + (in.args.at(2) & 0x0f)) {
-        return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
-      } else if (!ops_only && in.op == mrb::OP_SETUPVAR && a == R && kind == Kind::Block &&
-                 !pvf_frame(sh, irep, in).empty()) {  // (Float upvars: pvf_set)
-        const bool ret = j + 1 < insns.size() && insns[j + 1].op == mrb::OP_RETURN && insns[j + 1].args.at(0) == R &&
-                         plain_pc(p.pc, insns[j + 1].pc);
-        return ret || dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
-      } else if (!ops_only && farg_at(j, R)) {
-        return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;  // (Float arguments passed unboxed)
-      } else if (flt_window_op(in)) {
-        const RegUse u = flt_reg_use(in);
-        if (reg_in(u.use, R) || reg_in(u.def, R)) return SIZE_MAX;
-      } else if (in.op == mrb::OP_RETURN && !oc.fret.empty() && a == R && !ops_only && region_at(in.pc) == nullptr) {
-        return j;  // a method that gives its Float unboxed when asked (flt_ret)
-      } else if (!ops_only && fret_fold.jump(j, oc.esc) == R + 1) {
-        return j;  // (flt_ret_wide)
-      } else {
-        return SIZE_MAX;
-      }
-    }
-    return SIZE_MAX;
-  };
-  auto float_unbox = [&](std::size_t idx) {
-    const unsigned R = insns[idx].args.at(0);
-    if (!flt_inline() || R < irep.nlocals) return false;
-    return unboxed_reader(idx, R, true) != SIZE_MAX;
-  };
-  // Floats returned unboxed (flt_ret): a call without a block of a name some body of which may give its Float unboxed,
-  // whose value (a temporary) a Float operator reads as an operator's result would be read (float_unbox)
-  // (kFretMeth: a body of the name may give its Float, which any of these readers takes; kFretAcc: an attr_reader of the name
-  // gives the double of an instance variable, only to a Float operator, so that the variable's own box, made when another
-  // read needs a value, is the only box of that Float, as mruby's Floats are the same object when they are equal)
-  constexpr int kFretMeth = 1, kFretAcc = 2;
-  auto fret_site = [&](std::size_t idx) -> int {
-    const mrb::Insn &in = insns[idx];
-    if (in.op != mrb::OP_SEND && in.op != mrb::OP_SSEND && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SSEND0) return 0;
-    if (!flt_inline() || in.args.at(0) < irep.nlocals || in.args.at(1) >= irep.syms.size()) return 0;
-    const auto named = sh.methods_named.find(sym_at(irep, in.args.at(1), in.pc));
-    if (named == sh.methods_named.end() || named->first == "initialize") return 0;
-    bool meth = false, acc = false;
-    for (int m : named->second) {
-      const auto a = sh.accessors.find(m);
-      meth = meth || fret_target(sh, m);
-      acc = acc || fret_reader(sh, m);  // (Float readers)
-      acc = acc || (a != sh.accessors.end() && !a->second.second && !g_no_ic);
-    }
-    int out = 0;
-    if (meth && unboxed_reader(idx, in.args.at(0), true) != SIZE_MAX) out |= kFretMeth;
-    if (acc && unboxed_reader(idx, in.args.at(0), false, true) != SIZE_MAX) out |= kFretAcc;
-    return out;
-  };
-  auto getiv_site = [&](std::size_t idx) {
-    const mrb::Insn &in = insns[idx];
-    return in.op == mrb::OP_GETIV && flt_inline() && !g_no_ic && in.args.at(0) >= irep.nlocals &&
-           unboxed_reader(idx, in.args.at(0), false, true) != SIZE_MAX;
-  };
-  // Float items of Arrays: a GETIDX or GETIDX0 into a temporary whose reader is a Float operator takes the double of an
-  // unboxed item (emit_ary_fitem's give), only to such an operator, as for an instance variable
-  auto fidx_site = [&](std::size_t idx) {
-    const mrb::Insn &in = insns[idx];
-    return (in.op == mrb::OP_GETIDX || in.op == mrb::OP_GETIDX0) && sh.fitems && flt_inline() && ary_index_inline() &&
-           sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0 && in.args.at(0) >= irep.nlocals &&
-           unboxed_reader(idx, in.args.at(0), false, true) != SIZE_MAX;
-  };
-  // the locals that may hold an unboxed Float (the MOVEs into them that carry one), each with its double and its flag
-  std::set<std::uint32_t> flt_locals;
-  for (std::size_t i = 0; local_unbox && i < insns.size(); ++i) {
-    const mrb::Insn &in = insns[i];
-    const bool arith = in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
-    if (arith ? !float_unbox(i) : (fret_site(i) & kFretMeth) == 0) continue;
-    const std::size_t j = unboxed_reader(i, in.args.at(0), true);
-    if (insns[j].op == mrb::OP_MOVE && unbox_local(insns[j].args.at(0))) flt_locals.insert(insns[j].args.at(0));
-  }
-  const bool fpin = kind == Kind::Block && flt_blk(sh, irep).fpin;  // (Float block results: inject's accumulator in R1)
-  if (fpin && !unbox_local(1)) throw std::runtime_error("internal: the accumulator of " + fname + " is not an unboxed local");
-  if (fpin) flt_locals.insert(1);
-  const std::vector<unsigned> fparams = spec_farg_params(sh, irep, kind);  // (Float arguments passed unboxed)
-  for (unsigned i : fparams) {
-    if (!unbox_local(i)) throw std::runtime_error("internal: parameter " + std::to_string(i) + " of " + fname + " is not unboxed");
-    flt_locals.insert(i);
-  }
-  for (bool more = !flt_locals.empty(); more;) {
-    more = false;
-    for (const mrb::Insn &in : insns) {
-      if (in.op == mrb::OP_MOVE && flt_locals.count(in.args.at(1)) != 0 && unbox_local(in.args.at(0)) &&
-          flt_locals.insert(in.args.at(0)).second)
-        more = true;
-    }
-  }
-  // (made at the very start of the body, before anything that may jump into it)
-  std::map<std::uint32_t, Unboxed> flt_local;
-  std::string pairs;
-  for (std::uint32_t L : flt_locals) {
-    const Unboxed u{oc.fresh(), oc.fresh()};
-    pairs += "  (let " + u.d + " double (i2f double (const " + wty() + " 0)))\n";
-    pairs += "  (let " + u.flag + " bool (const bool 0))\n";
-    flt_local[L] = u;
-  }
-  if (fpin) pairs += flt_fpin_take(oc, flt_local.at(1));
-  pairs += spec_farg_take(oc, flt_local, fparams);
-  if (!pairs.empty()) {
-    const std::string prologue = oc.body.str();
-    oc.body.str(std::string());
-    oc.body << pairs << prologue;
-  }
-  // (flt_catch_mode: each function, the region's too, has its own pairs; flt_local is the pairs of the code being lowered)
-  std::map<const Ctx *, std::map<std::uint32_t, Unboxed>> flt_ctx_pairs;
-  if (flt_catch && !flt_local.empty()) flt_ctx_pairs = flt_catch_pairs(oc, regions, flt_local);
-  auto flt_switch = [&](const Ctx &x) {
-    if (const auto it = flt_ctx_pairs.find(&x); it != flt_ctx_pairs.end()) flt_local = it->second;
-  };
-  // Objects that do not escape (esc_plan): the flags and the epoch, at the very start too
-  EscPlan esc = esc_plan(sh, irep, oc);
-  if (!esc.prologue.empty()) {
-    const std::string prologue = oc.body.str();
-    oc.body.str(std::string());
-    oc.body << esc.prologue << prologue;
-    oc.esc = &esc;
-  }
-  StkPlan stk = stk_plan(sh, irep, oc);  // Objects kept on the stack (stk_plan)
-  if (!stk.prologue.empty() || !stk.news.empty() || !stk.sites.empty() || !stk.pre.empty() || !stk.srets.empty()) {
-    const std::string prologue = oc.body.str();
-    oc.body.str(std::string());
-    oc.body << stk.prologue << prologue;
-    oc.stk = &stk;
-  }
-  // a MOVE of an unboxed local into a temporary that a Float operator reads (unboxed_reader)
-  auto move_unbox = [&](std::size_t idx) {
-    const mrb::Insn &in = insns[idx];
-    return in.op == mrb::OP_MOVE && flt_local.count(in.args.at(1)) != 0 && in.args.at(0) >= irep.nlocals &&
-           unboxed_reader(idx, in.args.at(0), false) != SIZE_MAX;
-  };
-  const std::map<std::uint32_t, std::vector<std::uint32_t>> flt_partners =
-      spec_farg_partners(flt_local_partners(insns, flt_local), fparams);
-  // boxes the Float of a local whose flag is set into its slot
-  auto materialize = [&](Ctx &c, std::uint32_t L) {
-    const auto it = flt_local.find(L);
-    if (it == flt_local.end()) return;
-    if (reg_in(fparams, L)) return c.line(spec_farg_materialize(c, L, it->second));  // (Float arguments passed unboxed)
-    c.line("(if " + it->second.flag + " (then " + flt_local_box(c, L, it->second.d, flt_partners) + " (set " +
-           it->second.flag + " (const bool 0))");
-    flt_local_share(c, L, it->second.d, flt_partners, flt_local);
-    c.line("))");
-  };
-  // (flt_catch_mode) a protect call, or a region's exit, boxes the locals of the function it is in
-  // (only the locals live at the pc it goes on at: the region's first, or an exit's target)
-  auto flt_region_edge = [&](Ctx &x, std::size_t to) {
-    if (flt_ctx_pairs.empty()) return;
-    flt_switch(x);
-    std::size_t k = 0;
-    while (k < insns.size() && insns[k].pc != to) ++k;
-    for (const auto &e : flt_local) {
-      if (k >= insns.size() || live.empty() || e.first >= live[k].size() || live[k][e.first]) materialize(x, e.first);
-    }
-  };
-  // Float upvars of blocks (pvf_all): this body's pvf locals, whose slot may hold a private box
-  const std::set<std::uint32_t> *pvf_own = nullptr;
-  if (const auto &pa = pvf_all(sh); pa.find(&irep) != pa.end()) pvf_own = &pa.at(&irep);
-  // (the SETUPVAR whose register the RETURN right after it gives: its index, the slot's address and the double)
-  std::size_t pvf_pend = SIZE_MAX;
-  std::string pvf_pend_slot;
-  std::size_t pvf_held_until = SIZE_MAX;  // (the Float operator that reads a GETUPVAR's private box: Ctx::pvf_held)
-  // a GETUPVAR or SETUPVAR of a pvf local: true when lowered here
-  auto pvf_upvar = [&](Ctx &x, std::size_t idx) {
-    const mrb::Insn &in = insns[idx];
-    const std::string fr = kind == Kind::Block ? pvf_frame(sh, irep, in) : std::string();
-    if (fr.empty()) return false;
-    const unsigned R = in.args.at(0);
-    const std::string p = x.fresh();
-    x.line("(let " + p + " (ptr unsigned_char) (offset " + fr + " " + num(kV() * static_cast<long long>(in.args.at(1))) + "))");
-    if (in.op == mrb::OP_GETUPVAR) {
-      unboxed.erase(R);
-      x.line("(copy " + vsize() + " " + x.reg(R) + " " + p + ")");
-      const std::size_t j = unboxed_reader(idx, R, false, true);
-      if (j != SIZE_MAX) {  // a Float operator reads it: the box stays private unless an operator takes its slow path
-        x.pvf_held = x.reg(R);
-        pvf_held_until = j;
-      } else {
-        x.line("(eval (call void &\"mrbbc_pvf_expose\" " + x.reg(R) + "))");
-      }
-      return true;
-    }
-    const auto u = unboxed.find(R);
-    if (u == unboxed.end()) {
-      x.line("(copy " + vsize() + " " + p + " " + x.reg(R) + ")");
-      return true;
-    }
-    x.line("(if " + u->second.flag + " (then");
-    pvf_set(x, p, u->second.d);
-    x.line(") (else " + pvf_word_copy(x, p, x.reg(R)) + "))");
-    if (idx + 1 < insns.size() && insns[idx + 1].op == mrb::OP_RETURN && insns[idx + 1].args.at(0) == R) {
-      pvf_pend = idx + 1;
-      pvf_pend_slot = p;
-    } else {
-      unboxed.erase(u);
-    }
-    return true;
-  };
-  // the RETURN right after such a SETUPVAR: asked (c.fret, a loop of flt_blk), the double; for a caller that drops the value
-  // (the word 8 in the ret slot, pvf_drops), nothing (the register's older value is returned); else the slot's box, which
-  // the value exposes
-  auto pvf_return = [&](Ctx &x, std::size_t idx) {
-    if (idx != pvf_pend) return;
-    pvf_pend = SIZE_MAX;
-    const unsigned R = insns[idx].args.at(0);
-    const auto u = unboxed.find(R);
-    if (u == unboxed.end()) return;
-    const std::string drop = x.fresh(), dw = load_word(x, "%0");
-    x.line("(let " + drop + " bool (eq " + wty() + " " + dw + " " + wconst(8) + "))");
-    std::string own = "(if " + drop + " (then) (else " + pvf_word_copy(x, x.reg(R), pvf_pend_slot) +
-                      " (eval (call void &\"mrbbc_pvf_expose\" " + x.reg(R) + "))))";
-    if (!x.fret.empty() && &x == &oc) {
-      const std::string asked = x.fresh();
-      x.line("(let " + asked + " bool (ne long " + x.fret + " (const long 0)))");
-      own = "(if " + asked + " (then (eval (call void &\"mrbbc_fret_give\" " + u->second.d + "))) (else " + own + "))";
-    }
-    x.line("(if " + u->second.flag + " (then " + own + "))");
-    unboxed.erase(u);
-  };
-  // the body's own reads of its pvf locals copy the value out: each makes the box an ordinary Float first
-  auto pvf_expose_reads = [&](Ctx &x, const mrb::Insn &in, const std::set<std::uint32_t> &own) {
-    if (ext_prefix(in)) return;
-    const RegUse u = reg_use(in);
-    for (std::uint32_t L : own) {
-      if (u.all || reg_in(u.use, L)) x.line("(eval (call void &\"mrbbc_pvf_expose\" " + x.reg(L) + "))");
-    }
-  };
-  // Literal arrays that do not escape (AryFuse): the ARRAY or ARRAY2 at idx (n > 0 values into R[a]) whose only use is
-  //  - send: a blockless zero-argument min, max, sum, first, last, size, length or empty? of R[a] right after it, which
-  //    writes R[a], when the program, its gems and its native methods define no method of that name: the call is the
-  //    builtin's, which runs no program code and keeps no reference to the array;
-  //  - near: a GETIDX of R[a] after one instruction that sets the index R[a+1]: a LOADI of a small integer (konst, k) or a
-  //    MOVE from another register than R[a];
-  //  - far: a GETIDX of R[a] (at insns[at]) after up to 16 instructions that neither read nor write R[a] (R[a] a temporary,
-  //    which no block sees): moves, loads, arithmetic, blockless sends, GETIDX and ARRAY on registers above R[a].
-  // GETIDX of an Array runs no program code (mrbbc_getidx). In every case the call or the GETIDX is at a plain pc (no jump
-  // lands there, no protected region starts there, not the ensure clause's exit).
-  struct AryFuse {
-    enum Kind { kNone, kSend, kNear, kFar } kind = kNone;
-    std::string name;     // send: the method
-    std::size_t at = 0;   // the index of the SEND or GETIDX
-    bool konst = false;   // near: a constant index k
-    long long k = 0;
-  };
-  auto ary_fuse = [&](std::size_t idx) {
-    AryFuse f;
-    const mrb::Insn &in = insns[idx];
-    if (in.op != mrb::OP_ARRAY && in.op != mrb::OP_ARRAY2) return f;
-    const unsigned a = in.args.at(0), n = in.op == mrb::OP_ARRAY ? in.args.at(1) : in.args.at(2);
-    if (n == 0 || idx + 1 >= insns.size()) return f;
-    auto plain = [&](const mrb::Insn &m) { return plain_pc(in.pc, m.pc) && m.pc != pend_leave && !ext_prefix(m); };
-    const mrb::Insn &nx = insns[idx + 1];
-    if ((nx.op == mrb::OP_SEND0 || (nx.op == mrb::OP_SEND && nx.args.at(2) == 0)) && nx.args.at(0) == a && plain(nx)) {
-      static const std::set<std::string> fused = {"min", "max", "sum", "first", "last", "size", "length", "empty?"};
-      const std::string name = sym_at(irep, nx.args.at(1), nx.pc);
-      if (fused.count(name) != 0 && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
-          (!sh.gems || sh.gems->tokens(name).empty())) {
-        f.kind = AryFuse::kSend;
-        f.name = name;
-        f.at = idx + 1;
-      }
-      return f;
-    }
-    if (idx + 2 < insns.size() && plain(nx)) {
-      const mrb::Insn &gx = insns[idx + 2];
-      long long k = 0;
-      const bool konst = loadi_value(nx, k) && nx.args.at(0) == a + 1;
-      const bool moved = nx.op == mrb::OP_MOVE && nx.args.at(0) == a + 1 && nx.args.at(1) != a;
-      if ((konst || moved) && gx.op == mrb::OP_GETIDX && gx.args.at(0) == a && plain(gx)) {
-        f.kind = AryFuse::kNear;
-        f.at = idx + 2;
-        f.konst = konst;
-        f.k = k;
-        return f;
-      }
-    }
-    if (a < irep.nlocals) return f;
-    for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 17; ++j) {
-      const mrb::Insn &m = insns[j];
-      if (!plain(m) || m.args.empty()) return f;
-      const unsigned u = m.args[0];
-      if (m.op == mrb::OP_GETIDX && u == a) {
-        if (j > idx + 1) {
-          f.kind = AryFuse::kFar;
-          f.at = j;
-        }
-        return f;
-      }
-      bool ok = false;
-      switch (m.op) {
-        case mrb::OP_MOVE: ok = u != a && m.args.at(1) != a; break;
-        case mrb::OP_ADDI: case mrb::OP_SUBI: ok = u != a; break;
-        case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_EQ: case mrb::OP_LT:
-        case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE:
-          ok = u != a && u + 1 != a;
-          break;
-        case mrb::OP_SEND0: case mrb::OP_SEND: case mrb::OP_SSEND0: case mrb::OP_SSEND: case mrb::OP_GETIDX: ok = u > a; break;
-        case mrb::OP_ARRAY: ok = u > a; break;
-        case mrb::OP_ARRAY2: ok = u > a && m.args.at(1) > a; break;
-        default: ok = loads(m.op) && u != a; break;
-      }
-      if (!ok) return f;
-    }
-    return f;
-  };
-  std::map<std::size_t, std::pair<std::string, unsigned>> far_getidx;  // a far GETIDX's pc -> the slot of its items, n
-  // A self call at idx whose value is only destructured right after into n >= 2 values (multi_ret): the AREFs of R[a] for
-  // 0 .. n-1 at plain pcs, none writing R[a] .. R[a+n-1] (temporaries), which are then written before they are read in the
-  // straight-line code after them (moves, loads, sends above them). Returns n (0 for none) and in ids the numbers of the
-  // methods of the name whose bodies give n values.
-  auto mret_site = [&](std::size_t idx, const std::string &name, std::set<int> &ids) -> unsigned {
-    const mrb::Insn &in = insns[idx];
-    if (in.op != mrb::OP_SSEND || (in.args.at(2) >> 4) != 0) return 0;
-    const unsigned a = in.args.at(0);
-    if (a < irep.nlocals) return 0;
-    unsigned nv = 0;
-    std::size_t j = idx + 1;
-    for (; j < insns.size() && insns[j].op == mrb::OP_AREF && insns[j].args.at(1) == a && insns[j].args.at(2) == nv; ++j) {
-      if (!plain_pc(in.pc, insns[j].pc) || insns[j].pc == pend_leave) return 0;
-      ++nv;
-    }
-    if (nv < 2 || a + nv > frame_regs) return 0;
-    for (std::size_t q = idx + 1; q < j; ++q) {
-      if (insns[q].args.at(0) < a + nv && insns[q].args.at(0) >= a) return 0;
-    }
-    std::set<unsigned> live;
-    for (unsigned r = a; r < a + nv; ++r) live.insert(r);
-    for (; j < insns.size() && !live.empty(); ++j) {
-      const mrb::Insn &m = insns[j];
-      if (!plain_pc(in.pc, m.pc) || ext_prefix(m) || m.args.empty()) return 0;
-      const unsigned u = m.args[0];
-      if (m.op == mrb::OP_MOVE) {
-        if (live.count(m.args.at(1)) != 0) return 0;
-      } else if (m.op == mrb::OP_SEND || m.op == mrb::OP_SEND0 || m.op == mrb::OP_SSEND || m.op == mrb::OP_SSEND0) {
-        const bool has_c = m.op == mrb::OP_SEND || m.op == mrb::OP_SSEND;
-        const unsigned na = has_c ? (m.args.at(2) & 0x0f) : 0, nk = has_c ? (m.args.at(2) >> 4) : 0;
-        const unsigned lo = m.op == mrb::OP_SEND || m.op == mrb::OP_SEND0 ? u : u + 1;
-        const unsigned hi = u + (na == 15 ? 1 : na) + (nk == 15 ? 1 : 2 * nk) + 1;
-        for (unsigned r : live) {
-          if (r >= lo && r <= hi) return 0;
-        }
-      } else if (!loads(m.op)) {
-        return 0;
-      }
-      live.erase(u);
-    }
-    if (!live.empty()) return 0;
-    auto named = sh.methods_named.find(name);
-    if (named == sh.methods_named.end()) return 0;
-    for (int m : named->second) {
-      if (m < g_method_base || m >= method_end(sh) || method_body(sh, m) == nullptr) continue;
-      if (sh.accessors.count(m) != 0 || sh.pruned.count(method_body(sh, m)) != 0) continue;
-      if (multi_ret(sh, *method_body(sh, m)) == nv) ids.insert(m);
-    }
-    return ids.empty() ? 0 : nv;
-  };
-  std::map<std::size_t, unsigned> mret_arefs;  // an AREF of a multi_ret site's value -> its register (R[a+k])
-  // a forwarding call of a rest parameter that is not made (vrest_plan): lowered with the count, then checked
-  // (vrest_send_ok); when its lowering read the splat another way, it is lowered again after making the Array
-  std::size_t vr_site = SIZE_MAX, vr_slots = 0;
-  std::string::size_type vr_pos = 0;
-  std::set<std::size_t> vr_failed;
-  auto vrest_step = [&](std::size_t idx) {
-    if (vr_site != SIZE_MAX) {
-      const std::string text = oc.body.str();
-      const bool ok = vrest_send_ok(oc, text.substr(vr_pos), vrest.splat_send.at(insns[vr_site].pc));
-      oc.vrest_x = 0;
-      const std::size_t site = vr_site;
-      vr_site = SIZE_MAX;
-      if (!ok) {
-        oc.body.str(text.substr(0, vr_pos));
-        oc.body.seekp(0, std::ios_base::end);
-        oc.slots.resize(vr_slots);
-        vr_failed.insert(insns[site].pc);
-        idx = site;
-      }
-    }
-    if (idx < insns.size() && vrest.splat_send.count(insns[idx].pc) != 0 && vr_failed.count(insns[idx].pc) == 0) {
-      vr_site = idx;
-      vr_pos = oc.body.str().size();
-      vr_slots = oc.slots.size();
-      oc.vrest_x = vrest.splat_send.at(insns[idx].pc);
-      oc.vrest_used = false;
-    }
-    return idx;
-  };
-  for (std::size_t idx = 0; idx < insns.size(); ++idx) {
-    if (vrest.on) idx = vrest_step(idx);
+// One instruction of lower_irep's loop: the locals it reads are the plans (lower_irep's tie, bound by the names below in
+// that order) and the instruction at idx. A callee's instructions lowered into a caller's frame set Ctx::regmap.
+template <class... P>
+void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
+  auto &ary_fuse = std::get<0>(plans);
+  auto &base_exit_ok = std::get<1>(plans);
+  auto &blk_flow = std::get<2>(plans);
+  auto &clause_end = std::get<3>(plans);
+  auto &clause_starts_at = std::get<4>(plans);
+  auto &clo_reuse = std::get<5>(plans);
+  auto &def_run = std::get<6>(plans);
+  auto &def_run_end = std::get<7>(plans);
+  auto &dm_body = std::get<8>(plans);
+  auto &elided_pc = std::get<9>(plans);
+  auto &emit_direct_self_def = std::get<10>(plans);
+  auto &emit_pending_exit = std::get<11>(plans);
+  auto &emit_pops = std::get<12>(plans);
+  auto &emit_protect = std::get<13>(plans);
+  auto &emit_protect_nested = std::get<14>(plans);
+  auto &emit_return = std::get<15>(plans);
+  auto &ends = std::get<16>(plans);
+  auto &ens = std::get<17>(plans);
+  auto &ensure = std::get<18>(plans);
+  auto &ensure_at = std::get<19>(plans);
+  auto &ensure_end = std::get<20>(plans);
+  auto &ensure_errinfo_unknown = std::get<21>(plans);
+  auto &ensure_pops = std::get<22>(plans);
+  auto &ensure_raise = std::get<23>(plans);
+  auto &esc = std::get<24>(plans);
+  auto &far_getidx = std::get<25>(plans);
+  auto &farg_at = std::get<26>(plans);
+  auto &farg_src = std::get<27>(plans);
+  auto &fidx_site = std::get<28>(plans);
+  auto &float_operator = std::get<29>(plans);
+  auto &float_unbox = std::get<30>(plans);
+  auto &flt_local = std::get<31>(plans);
+  auto &flt_region_edge = std::get<32>(plans);
+  auto &flt_rfret = std::get<33>(plans);
+  auto &flt_rret = std::get<34>(plans);
+  auto &flt_switch = std::get<35>(plans);
+  auto &fname = std::get<36>(plans);
+  auto &fnew_site = std::get<37>(plans);
+  auto &fparams = std::get<38>(plans);
+  auto &fpin = std::get<39>(plans);
+  auto &frame_regs = std::get<40>(plans);
+  auto &fret_fold = std::get<41>(plans);
+  auto &fret_fold_emit = std::get<42>(plans);
+  auto &fret_site = std::get<43>(plans);
+  auto &fset_move = std::get<44>(plans);
+  auto &fused_ctx = std::get<45>(plans);
+  auto &fused_pc = std::get<46>(plans);
+  auto &fused_var = std::get<47>(plans);
+  auto &getiv_site = std::get<48>(plans);
+  auto &hc = std::get<49>(plans);
+  auto &host = std::get<50>(plans);
+  auto &insns = std::get<51>(plans);
+  auto &irep = std::get<52>(plans);
+  auto &iter_blocks = std::get<53>(plans);
+  auto &iter_sites = std::get<54>(plans);
+  auto &kind = std::get<55>(plans);
+  auto &known = std::get<56>(plans);
+  auto &landing = std::get<57>(plans);
+  auto &lit_code = std::get<58>(plans);
+  auto &lit_run_end = std::get<59>(plans);
+  auto &live_nil = std::get<60>(plans);
+  auto &loads = std::get<61>(plans);
+  auto &make_run_stops = std::get<62>(plans);
+  auto &materialize = std::get<63>(plans);
+  auto &mixed = std::get<64>(plans);
+  auto &mname = std::get<65>(plans);
+  auto &move_unbox = std::get<66>(plans);
+  auto &mret_arefs = std::get<67>(plans);
+  auto &mret_site = std::get<68>(plans);
+  auto &nest = std::get<69>(plans);
+  auto &ntok = std::get<70>(plans);
+  auto &oc = std::get<71>(plans);
+  auto &opt = std::get<72>(plans);
+  auto &pend_leave = std::get<73>(plans);
+  auto &pend_leave_check = std::get<74>(plans);
+  auto &pend_targets = std::get<75>(plans);
+  auto &pops = std::get<76>(plans);
+  auto &pr = std::get<77>(plans);
+  auto &pvf_expose_reads = std::get<78>(plans);
+  auto &pvf_held_until = std::get<79>(plans);
+  auto &pvf_own = std::get<80>(plans);
+  auto &pvf_return = std::get<81>(plans);
+  auto &pvf_upvar = std::get<82>(plans);
+  auto &reg2 = std::get<83>(plans);
+  auto &reg_overwritten = std::get<84>(plans);
+  auto &region_at = std::get<85>(plans);
+  auto &regions = std::get<86>(plans);
+  auto &rescue = std::get<87>(plans);
+  auto &rt = std::get<88>(plans);
+  auto &run_stops = std::get<89>(plans);
+  auto &self_copy = std::get<90>(plans);
+  auto &sh = std::get<91>(plans);
+  auto &single = std::get<92>(plans);
+  auto &starts = std::get<93>(plans);
+  auto &strlit_eq_idx = std::get<94>(plans);
+  auto &strlit_frozen = std::get<95>(plans);
+  auto &strlit_item = std::get<96>(plans);
+  auto &strlit_len = std::get<97>(plans);
+  auto &two = std::get<98>(plans);
+  auto &two_pcs = std::get<99>(plans);
+  auto &ty_of = std::get<100>(plans);
+  auto &tyf = std::get<101>(plans);
+  auto &unboxed = std::get<102>(plans);
+  auto &unknown_rt = std::get<103>(plans);
+  auto &ver = std::get<104>(plans);
+  auto &vr_failed = std::get<105>(plans);
+  auto &vrest = std::get<106>(plans);
+  auto &vsites = std::get<107>(plans);
+  auto &xclause_at = std::get<108>(plans);
     const mrb::Insn &in = insns[idx];
     const auto &blk_holds = block_registers(blk_flow, in.pc).must;
     sh.unknown_const_recv = unknown_const_recv(sh, irep, insns, idx) ? in.pc : SIZE_MAX;
@@ -15048,7 +13356,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // an operator the program defines at the top level is an Object method: the runtime's operator (mrbbc_binop) calls it
     // for the operands whose class has no operator of its own (nil, a Symbol, an object of a class of the program)
     // an EXT prefix only widens the operands of the next instruction, which the decoder has read in full
-    if (ext_prefix(in)) continue;
+    if (ext_prefix(in)) return;
     const std::vector<std::uint32_t> &x = in.args;
     // Unboxed Float locals (above): box what this instruction may read
     if (!flt_local.empty()) {
@@ -15200,9 +13508,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (pend_check_here && &c == &oc && host == nullptr) pend_leave_check(c);
     if (elided_pc == in.pc) {
       elided_pc = SIZE_MAX;
-      continue;
+      return;
     }
-    if (vrest.on && idx >= def_run_end && emit_vrest(c, vrest, in, vr_failed.count(in.pc) != 0)) continue;
+    if (vrest.on && idx >= def_run_end && emit_vrest(c, vrest, in, vr_failed.count(in.pc) != 0)) return;
     bool lit_skip = idx < lit_run_end;  // lowered by the mrbbc_lit_run call of the run it is in
     if (!lit_skip && (kind == Kind::Class || kind == Kind::Main)) {
       std::string code;
@@ -17782,6 +16090,1822 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       if (g_report == nullptr) throw;
       refuse_or_record(fname, mname, e.what());
     }
+}
+
+void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kind kind) {
+  auto name_it = sh.method_names.find(&irep);
+  const std::string mname = name_it == sh.method_names.end() ? "" : name_it->second;
+  std::vector<mrb::Catch> base_catches, extra_catches;  // mixed mode (split_catches): the ensure's catches and the others
+  const bool split = split_catches(irep, kind, base_catches, extra_catches);
+  if (!irep.catches.empty() && !rescue_region(irep, kind) && !split && !nested_regions(irep, kind)) {
+    const char *what = kind == Kind::Main ? "the main program" : kind == Kind::Method ? "a method" : kind == Kind::Class ? "a class body" : "a block";
+    refuse_or_record(fname, mname, std::string("refused: ") + what + (mname.empty() ? "" : " " + mname) + " has a catch table (" + std::to_string(irep.catches.size()) + " entries" + [&] { std::string d; for (const mrb::Catch &h : irep.catches) d += " [" + std::to_string(h.type) + " " + std::to_string(h.begin) + "-" + std::to_string(h.end) + " to " + std::to_string(h.target) + "]"; return d; }() + ")");
+  }
+  // the parameters of the body: a method or a block takes its required and optional ones (a block with two or more splats a
+  // single array argument, see the prologue); a class body takes none and has no ENTER
+  Params pr;
+  if (kind == Kind::Method || kind == Kind::Block) {
+    if (!body_params(irep, pr) || !block_param_unread(irep, pr, kind == Kind::Method || kind == Kind::Block)) {
+      refuse_or_record(fname, mname, "refused: " + fname + " has a block parameter (&b), which is not lowered yet");
+    }
+    if (kind == Kind::Block && pr.noblock) {
+      refuse_or_record(fname, mname, "refused: " + fname + " has a &nil parameter, which a block does not lower yet");
+    }
+  }
+  const long req = pr.req, opt = pr.opt;
+  const long len = pr.len();      // the registers 1..len take the parameters
+  const long bslot = pr.block_slot();  // the block slot: after the keyword hash (R(len+1)) when there are keyword parameters
+  std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  // loops and runs of arithmetic versioned on their operands' types (copies appended)
+  const VerLoops ver = ver_regions(sh, irep, insns, ver_loops(sh, irep, insns));
+
+  // A `class << obj` body defines singleton methods of self, and its calls on self (sclass_call: attr_* of literal symbols,
+  // private, public and protected with no arguments, alias_method of literal names) are lowered as such. Its self (R0) is
+  // the object, not its singleton class, so what acts on self (sclass_self_op) is refused there and in the blocks it makes,
+  // except those calls, and in the body itself its defs, an alias and, in a `class << self` of a class body, a constant
+  // (a constant of the singleton class). Code that does not touch self (literals, calls on other receivers, constant reads in
+  // the body's lexical scope) is lowered as in any class body.
+  if (sclass_home(sh, irep, kind) != nullptr) {
+    std::set<std::size_t> calls;  // the indices of the instructions of the calls that are lowered
+    for (std::size_t i = 0; kind == Kind::Class && i < insns.size(); ++i) {
+      std::size_t first = i;
+      if (sclass_call(sh, irep, insns, i, first)) {
+        for (std::size_t t = first; t <= i; ++t) calls.insert(t);
+      }
+    }
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (calls.count(i) != 0 || !sclass_self_op(in.op)) continue;
+      // define_method on self: a singleton method of the object (see the SSEND case)
+      if ((in.op == mrb::OP_SSENDB || in.op == mrb::OP_SSEND) && sh.defined.count("define_method") == 0 &&
+          sym_at(irep, in.args[1], in.pc) == "define_method")
+        continue;
+      if (kind == Kind::Class && in.op == mrb::OP_ALIAS) continue;
+      if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
+      // a class or module opened in a `class << self` body of a class (CLASS or MODULE, then the EXEC of its body unless the
+      // body is empty): one of the singleton class (mrbbc_class_singleton)
+      if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
+        auto opens = [](const mrb::Insn &o) { return o.op == mrb::OP_CLASS || o.op == mrb::OP_MODULE; };
+        if (opens(in)) continue;
+        if (in.op == mrb::OP_EXEC && i > 0 && opens(insns[i - 1]) && insns[i - 1].args[0] == in.args[0]) continue;
+      }
+      if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
+        // named, so that a report sorts it by the method (a gem's delegate, mruby's define_method, ...)
+        refuse_or_record(fname, mname, std::string("refused: ") + in.name + " of method '" + sym_at(irep, in.args[1], in.pc) +
+                                           "' in a class << body (whose self the lowering does not make) is not lowered yet (pc " +
+                                           std::to_string(in.pc) + ")");
+        continue;
+      }
+      refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name +
+                                         " (defs, attr_reader, attr_writer and attr_accessor of symbols, alias, alias_method of"
+                                         " symbols, private, public or protected with no arguments, constants of a class << self"
+                                         " and code that does not use self are lowered; pc " + std::to_string(in.pc) + ")");
+    }
+  }
+  // A define_method body (Shared::dm_bodies) and the blocks in it run as the method's body, with its receiver as self. Its super
+  // is the defined method's (mrbbc_dm_super), a zsuper CRuby's RuntimeError (mrbbc_dm_zsuper); a yield and block_given? read
+  // the block of the method the body was made in, as any block's do (CRuby's), and a break in the body itself leaves the
+  // method, as a lambda's does (the body is a lambda body).
+  const mrb::Irep *dm_body = kind == Kind::Block ? dm_home(sh, &irep) : nullptr;
+  std::set<std::size_t> starts;
+  for (const mrb::Insn &in : insns) starts.insert(in.pc);
+  std::set<std::size_t> ends;  // a jump may go to the end of the iseq (a fall-off return)
+  ends.insert(irep.iseq.size());
+  // Mixed mode (split_catches): an ensure, alone or with the rescue of its body, and further rescues (extra), each a region of
+  // nested mode. The clause of an extra rescue is [its handler, the target of the jump at its region's end): its EXCEPT,
+  // RESCUE and RAISEIF are lowered as nested mode's, with the error record nerr (see ntok below), not the ensure's.
+  struct XClause {
+    std::size_t rt, end;
+  };
+  std::vector<XClause> xclauses;
+  // the clauses of the extra rescues, checked: "" when they are lowered, else the reason
+  auto prepare_extras = [&]() -> std::string {
+    xclauses.clear();
+    for (const mrb::Catch &h : extra_catches) {
+      std::size_t ce = 0;
+      for (const mrb::Insn &in : insns) {
+        if (in.pc == h.end && in.op == mrb::OP_JMP) ce = jump_target(in, s16(in.args[0]));
+      }
+      if (!(h.begin < h.end && h.end <= h.target && ce > h.target)) {
+        return "a rescue whose clause end is not known, with an ensure, is not lowered yet";
+      }
+      xclauses.push_back({h.target, ce});
+    }
+    for (const mrb::Catch &a : extra_catches) {
+      for (const mrb::Catch &b : extra_catches) {
+        if (&a == &b) continue;
+        const bool disjoint = a.end <= b.begin || b.end <= a.begin;
+        const bool nested = (b.begin <= a.begin && a.end <= b.end) || (a.begin <= b.begin && b.end <= a.end);
+        if (!disjoint && !nested) return "rescues with an ensure that are neither nested nor disjoint are not lowered yet";
+      }
+    }
+    return "";
+  };
+  // the innermost clause of an extra rescue that holds pc (nullptr: none)
+  auto xclause_at = [&](std::size_t pc) -> const XClause * {
+    const XClause *best = nullptr;
+    for (const XClause &k : xclauses) {
+      if (pc >= k.rt && pc < k.end && (best == nullptr || k.end - k.rt < best->end - best->rt)) best = &k;
+    }
+    return best;
+  };
+  bool mixed = split && !extra_catches.empty();
+  if (mixed) {
+    const std::string why = prepare_extras();
+    if (!why.empty()) {
+      refuse_or_record(fname, mname, "refused: " + why);
+      mixed = false;
+    }
+  }
+  // A rescue inside an ensure (two catches) is lowered with two regions, if its shape is the one rescue_ensure_shape checks.
+  // A rescue that only starts where the ensure does (`begin; v = begin x rescue y end; ...; ensure ...`) is not that shape: it
+  // is an extra rescue of the ensure alone.
+  RescueEnsure two_pcs;
+  bool two = split && base_catches.size() == 2 && (mixed || extra_catches.empty());
+  if (two) {
+    const std::string why = rescue_ensure_shape(base_catches, insns, starts,
+                                                [&](std::size_t pc) { return xclause_at(pc) != nullptr; }, two_pcs);
+    if (!why.empty()) {
+      two = false;
+      extra_catches.push_back(base_catches[1]);
+      base_catches.pop_back();
+      const std::string why2 = prepare_extras();
+      mixed = why2.empty();
+      if (!mixed) refuse_or_record(fname, mname, "refused: " + why);
+    }
+  }
+  // an ensure alone with further rescues
+  const bool ensure_mixed = mixed && base_catches.size() == 1;
+  if (!mixed) xclauses.clear();
+  // Nested mode: several rescue catches, one region each (nested_regions), with the regions of catches inside others nested.
+  const bool nest = nested_regions(irep, kind);
+  // the word of a region's record that holds its error record's address (nested mode): word 64, or 88 in a block, whose
+  // words 40..80 hold the block's argc, frame, home, disp, retval and rethome (emit_protect)
+  const std::size_t errw = kind == Kind::Block ? 88 : 64;
+  // The protected regions. A rescue (or an ensure) of the method is region 1: the body [rb, re), whose handler is at rt. Its
+  // code is a separate function (fname_r) that mrbbc_protect runs. With two, region 2 is the rescue clause's [rb2, re2) (fname_r2),
+  // which the handler starts before. The ensure clause is at ens (for an ensure alone, ens is the handler, rt).
+  const bool rescue = two || ensure_mixed || rescue_region(irep, kind);
+  const bool ensure = two || ensure_mixed || ensure_region(irep, kind);
+  std::size_t rb = 0, re = 0, rt = 0, ens = 0;
+  if (two) {
+    rb = two_pcs.rb;
+    re = two_pcs.re;
+    rt = two_pcs.rt;
+    ens = two_pcs.ens;
+  } else if (rescue) {
+    const mrb::Catch &h0 = ensure_mixed ? base_catches[0] : irep.catches[0];
+    rb = h0.begin;
+    re = h0.end;
+    rt = h0.target;
+    ens = ensure ? rt : 0;
+    // a method's or a block's pc 0 is its ENTER; a class body or the main program may open the region at once
+    if (!((rb > 0 || kind == Kind::Class || kind == Kind::Main) && rb < re && re <= rt) || !starts.count(rb) || !(starts.count(re) || re == irep.iseq.size()) ||
+        !starts.count(rt)) {
+      throw std::runtime_error("malformed: the handler of " + fname + " does not bound instructions");
+    }
+  }
+
+  // The frame: the irep's registers, and the register a TDEF writes (mruby's VM has room past nregs for it, as the class
+  // bodies that define methods show, where TDEF writes R(1) with nregs 1).
+  // mruby's codegen does not count every register a call names: a zsuper in a class body is `LOADNIL 2` and `SUPER 1 0` with
+  // nregs 2 (vm.c's stack has room past nregs), so the frame has a few registers past the irep's count.
+  unsigned frame_regs = irep.nregs + kRegSlack;
+  for (const mrb::Insn &in : insns) {
+    if (in.op == mrb::OP_TDEF && in.args[0] + 1u > frame_regs) frame_regs = in.args[0] + 1u;
+  }
+  // a method and a block keep their block in R(bslot), where the VM's caller leaves it (a zsuper or a super reads it from there)
+  if ((kind == Kind::Method || kind == Kind::Block) && frame_regs < static_cast<unsigned>(bslot) + 1u) {
+    frame_regs = static_cast<unsigned>(bslot) + 1u;
+  }
+  // a rest parameter that does not escape (vrest_plan): its elements and a call vector's scratch in registers past the others
+  VrestPlan vrest = vrest_plan(sh, irep, kind, pr);
+  if (vrest.on) vrest.ext = frame_regs, frame_regs += kVrestMax + 2;
+
+  Ctx c(sh, irep, kind, frame_regs);
+  c.vrest_ext = vrest.ext;
+  if (kind == Kind::Method && multi_ret(sh, irep) != 0) {
+    c.mret = c.fresh();
+  }
+  if (kind == Kind::Method && flt_ret(sh, irep)) c.fret = c.fresh();
+  if (kind == Kind::Method) sret_setup(c, irep);  // (objects a callee makes in its caller's slot)
+  if (kind == Kind::Block && flt_blk(sh, irep).ret) c.fret = c.fresh();  // (Float block results)
+  if (kind == Kind::Method && c.fret.empty() && fret_reader_body(irep)) c.fret = c.fresh();  // (Float readers)
+  emit_vargs_fill(c, sh, irep);
+  // a method, the main program, a class body or a block whose own closures keep its frame: the frame is on the heap, owned by the record, so
+  // the closures outlive the call. Its regions (rescue, ensure, nested catches) run in functions that take the frame from the
+  // protect record (emit_protect), which names the frame as the body does, so they use the heap frame too.
+  // builtin iterators run as loops here (iter_inline): their BLOCK is made only on the call's other path, and a frame whose
+  // every closure is such a block stays on the stack (iter_stack_frame)
+  std::map<std::size_t, IterSite> iter_sites = iter_inline_sites(sh, irep, insns, kind);
+  std::set<std::size_t> iter_blocks;
+  for (const auto &e : iter_sites) iter_blocks.insert(e.second.block_pc);
+  const std::set<std::size_t> clo_reuse = clo_reuse_sites(sh, irep, insns);  // lambdas reused in a loop
+  c.heap = makes_frame_closure(irep) && !iter_stack_frame(irep, vrest_stack_sites(iter_sites, vrest)) &&
+           !iter_open_frame(c, irep, iter_sites);
+  if (!c.heap && !c.open_frame && kind != Kind::Class && iter_open_below(sh, irep)) c.open_frame = true;  // (map frames of blocks)
+  if (c.heap && kind == Kind::Block) sh.heap_blocks.insert(number_of(sh.block_ids, irep, "block"));
+  for (unsigned i = 0; i < frame_regs; ++i) {
+    c.line("(let " + c.reg(i) + " (ptr unsigned_char) (offset $\"frame\" " + num(kV() * i) + "))");
+  }
+  if (pr.kd != 0) c.kdict = static_cast<unsigned>(len + 1);
+  if (kind == Kind::Method || kind == Kind::Block) {
+    // R(0) is self. mrbbc_bind writes the parameters as vm.c's ENTER binds them: R(1..len) and the keyword hash R(len+1) when
+    // there are keyword parameters, from the arguments the call gave (argv[1..argc] and, for a method, the keyword flag %4).
+    // It returns the count of optional parameters given, which the ENTER jumps choose the defaults by. A method's arguments are
+    // checked by the runtime (mrbbc_find); a block's are not (non-strict, and a splatted array argument is one of them).
+    const bool method = kind == Kind::Method;
+    if (!method || c.heap) c.line("(copy " + vsize() + " " + c.reg(0) + " %1)");
+    // vm.c's ENTER for a `&nil` parameter: a block given to the method is an ArgumentError (before the parameters are bound)
+    if (pr.noblock) c.line("(eval (call void &\"mrbbc_noblock\" %2))");
+    c.given = c.fresh();
+    // a define_method body of keyword parameters takes the keywords of the method's call (mrbbc_dm_kw, from mrbbc_dm_call)
+    std::string kwop = method ? "%4" : "(const long 0)";
+    // and so does any block of keyword parameters that instance_exec runs with keywords (mrbbc_instance_exec_kw); the flag is 0
+    // for any other yield
+    if (!method && pr.kd != 0) {
+      kwop = c.fresh();
+      c.line("(let " + kwop + " long (call long &\"mrbbc_dm_kw\"))");
+    }
+    const unsigned long strict_f = (method || sh.dm_bodies.count(&irep) != 0 || sh.lambda_bodies.count(&irep) != 0) ? 1UL : 0UL;
+    const unsigned long fast_f = fast_params(pr) ? 1UL : 0UL;
+    const unsigned long shape = static_cast<unsigned long>(req & 0x3f) |
+                                (static_cast<unsigned long>(opt & 0x3f) << 6) |
+                                (static_cast<unsigned long>(pr.post & 0x3f) << 12) |
+                                (static_cast<unsigned long>(pr.rest & 1) << 18) |
+                                (static_cast<unsigned long>(pr.kd & 1) << 19) |
+                                (strict_f << 20) |
+                                (fast_f << 21);
+    if (vrest.on) {
+      // a rest parameter that is not made (vrest_plan): its count, and its elements in the extra registers
+      c.line("(let " + c.given + " long (call long &\"mrbbc_vrest_bind\" " + c.reg(1) + " " + c.reg(vrest.ext) + " %1 %3 " +
+             kwop + " (const long " + std::to_string(shape) + ")))");
+    } else if (method && !c.heap && !pr.noblock) {
+      c.enter_given = c.given;
+      c.enter_shape = shape;
+    } else {
+      c.line("(let " + c.given + " long (call long &\"mrbbc_bind\" " + c.reg(1) + " %1 " + (method ? "%3" : "%2") + " " +
+             kwop + " (const long " + std::to_string(shape) + ")))");
+    }
+    if (method) c.line("(copy " + vsize() + " " + c.reg(static_cast<unsigned>(bslot)) + " %2)");
+    // a block's &b: the block its yield was handed (`pr.call(args) { }`, mrbbc_call_any_blk), else nil (mrbbc_blk_param)
+    if (!method && pr.blk) c.line("(eval (call void &\"mrbbc_blk_param\" " + c.reg(static_cast<unsigned>(bslot)) + "))");
+    pblk_entry_prologue(c, irep, kind);  // a second entry reads its block's record (pblk_*)
+  }
+  if (kind == Kind::Class) {
+    // R(0) is self; a class body takes no parameters
+    c.line("(copy " + vsize() + " " + c.reg(0) + " %1)");
+  }
+  if (kind == Kind::Main) {
+    // R(0) is the main object, self of the top level (mruby's main: an Object that prints as "main")
+    c.line("(eval (call void &\"mrbbc_main_object\" " + c.reg(0) + "))");
+    // mrbgem layers: the classes of the removed gems (their constants NameError), and the methods of the removed gems a
+    // dynamic send or respond_to? of a program symbol may name, with their tokens: static tables (gem_name_table), sorted
+    // by name, handed to the runtime in one call (mrbbc_gem_tables)
+    if (sh.gems) {
+      std::vector<std::string> hidden(sh.gems->hidden_classes().begin(), sh.gems->hidden_classes().end());
+      std::vector<std::pair<std::string, std::string>> layers;
+      for (const std::string &name : sh.program_syms) {
+        const std::string &tokens = sh.gems->tokens(name);
+        if (!tokens.empty()) layers.emplace_back(name, " " + tokens + " ");
+      }
+      std::sort(hidden.begin(), hidden.end());
+      hidden.erase(std::unique(hidden.begin(), hidden.end()), hidden.end());
+      std::sort(layers.begin(), layers.end());
+      layers.erase(std::unique(layers.begin(), layers.end(), [](const auto &a, const auto &b) { return a.first == b.first; }),
+                   layers.end());
+      if (!hidden.empty() || !layers.empty()) {
+        std::vector<std::string> names, tokens;
+        for (const auto &l : layers) {
+          names.push_back(l.first);
+          tokens.push_back(l.second);
+        }
+        // an empty table's operand is the other table's address: the runtime reads none of a table of 0 names, and
+        // not every backend takes a null pointer operand (pathb-c-emit.rb)
+        std::string h = gem_name_table(sh, "mrbbc_gemh", hidden), n = gem_name_table(sh, "mrbbc_gemn", names),
+                    t = gem_name_table(sh, "mrbbc_gemt", tokens);
+        if (hidden.empty()) h = n;
+        if (layers.empty()) n = t = h;
+        c.line("(eval (call void &\"mrbbc_gem_tables\" " + h + " (const long " + std::to_string(hidden.size()) + ") " + n +
+               " " + t + " (const long " + std::to_string(layers.size()) + ")))");
+      }
+    }
+  }
+  // a class block (Shared::class_blocks) has a class body's default visibility, public at its start
+  if (kind == Kind::Block && sh.class_blocks.count(&irep) != 0) {
+    c.add_slot("visibility", kV());
+    store_int_const(c, "$\"visibility\"", 0);
+  }
+  if (kind == Kind::Main || kind == Kind::Class) {
+    c.add_slot("visibility", kV());
+    if (kind == Kind::Main) store_int_const(c, "$\"visibility\"", 1);
+  }
+  // The ensure clause's trailing RETURN: the first RETURN after the first RAISEIF at or past the ensure clause. The clause's
+  // normal path ends with it; a return out of the body reaches it with retpend set and keeps the value already in ret.
+  // A block's ensure clause is entered with the RAISEIF that ends it (the first past the handler): the code after that
+  // RAISEIF runs only for a pending return or break, which leaves at once (emit_pending_exit), so no trailing RETURN is needed.
+  std::size_t ensure_end = 0, ensure_raise = 0;
+  if (ensure) {
+    bool past_raise = false;
+    for (const mrb::Insn &in : insns) {
+      if (in.pc < ens) continue;
+      // (the RAISEIF of a rescue in the ensure clause, mixed mode, is that rescue's)
+      if (in.op == mrb::OP_RAISEIF && ensure_raise == 0 && xclause_at(in.pc) == nullptr) ensure_raise = in.pc, past_raise = true;
+      else if (past_raise && kind != Kind::Block && (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK)) {
+        ensure_end = in.pc;
+        break;
+      }
+    }
+    // A method whose code after the clause ends with no RETURN (a RETNIL past a loop the ensure is in) has no trailing RETURN:
+    // ensure_end stays 0, and a pending return leaves at the clause's RAISEIF (emit_pending_exit), as a block's does.
+    if (ensure_raise == 0) throw std::runtime_error("malformed: the ensure handler of " + fname + " has no raise");
+  }
+  // A jump out of a rescue inside an ensure (a method, two regions): the bodies jump past the ensure clause, and the clause runs
+  // first. The jump is held in retpend as target + 2 (0 and 1 are the normal exit and a return) and the clause's exit jump, the
+  // one after its RAISEIF (pend_leave), takes it. pend_targets are the targets outside the construct that a body jumps to.
+  std::size_t pend_leave = 0;
+  std::set<std::size_t> pend_targets;
+  // A jump out of an ensure-protected body (a method or a block, with a rescue as well or the ensure alone) and the main
+  // program's ensure alone: the body's break or next past the clause is held the same way, and the clause's exit jump
+  // (after its RAISEIF) takes it.
+  if (((two || ensure) && (kind == Kind::Method || kind == Kind::Block)) || (ensure && !two && kind == Kind::Main)) {
+    // (the ensure alone's clause may fall through to the code after it: its exit is that instruction, any op)
+    for (std::size_t i = 0; i + 1 < insns.size(); ++i) {
+      if (insns[i].pc == ensure_raise && (insns[i + 1].op == mrb::OP_JMP || !two)) pend_leave = insns[i + 1].pc;
+    }
+    std::size_t leave_end = 0;  // the end of the clause's exit jump: a target at or past it is outside the construct
+    for (const mrb::Insn &in : insns) {
+      if (pend_leave != 0 && in.pc == pend_leave) leave_end = in.pc + in.len;
+    }
+    for (const mrb::Insn &in : insns) {
+      if (pend_leave == 0 || in.pc < rb || in.pc >= ens) continue;
+      if (in.op != mrb::OP_JMP && in.op != mrb::OP_JMPUW && in.op != mrb::OP_JMPIF && in.op != mrb::OP_JMPNOT) continue;
+      const std::size_t t = jump_target(in, s16(in.args[0]));
+      if (t < rb || t >= leave_end) pend_targets.insert(t);
+    }
+  }
+  Ctx &oc = c;
+  // A protected region keeps a pending return or break in this frame while its ensure clause runs (retval holds the
+  // value, a root of the collector; rethome the home, a word); the region's epilogue writes them (root_frame).
+  if (rescue || nest) c.add_slot("retval", kV());
+  // The register frame in the region: the function's own (fpv), where its registers are. The region's `$"frame"` is its
+  // slot of collector roots, not the frame, so the body's `$"frame"` (a block's creator frame, a unwind's identity) is fpv.
+  const std::string kData = "%90000";  // the region function's parameter: its data record
+  Region reg1, reg2, reg3;
+  reg1.ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
+  reg2.ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
+  reg3.ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
+  for (Ctx *rc : {reg1.ctx.get(), reg2.ctx.get(), reg3.ctx.get()}) {
+    rc->given = c.given;
+    rc->kdict = c.kdict;
+  }
+  std::vector<Region *> regions;  // the regions of this irep, in pc order
+  // nested mode: one region per catch; its parent is the smallest region containing it (none: the function), and its depth the
+  // number of its ancestors. The record slot of its protect call is rec (rdata_<begin>), its error pointer local is errp.
+  std::vector<std::unique_ptr<Region>> owned;
+  if (nest) {
+    for (const mrb::Catch &h : irep.catches) {
+      auto r = std::make_unique<Region>();
+      r->begin = h.begin;
+      r->end = h.end;
+      r->fail = h.target;
+      r->fn = fname + "_r" + std::to_string(h.begin) + "_" + std::to_string(owned.size());
+      r->dispatch = "\"rs" + std::to_string(h.begin) + "_" + std::to_string(owned.size()) + "\"";
+      r->rec = "rdata_" + std::to_string(h.begin);
+      r->errp = "%" + std::to_string(80000 + h.begin);  // a local of the region's own function (numbered apart from registers)
+      r->ens = h.type == 1;
+      r->tag = std::to_string(h.begin) + "_" + std::to_string(owned.size());
+      r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
+      r->ctx->given = c.given;
+      r->ctx->kdict = c.kdict;
+      owned.push_back(std::move(r));
+    }
+    for (auto &r : owned) {
+      for (auto &p : owned) {
+        if (p.get() == r.get() || !(p->begin <= r->begin && r->end <= p->end)) continue;
+        if (r->parent == nullptr || p->end - p->begin < r->parent->end - r->parent->begin) r->parent = p.get();
+      }
+      for (const Region *q = r->parent; q != nullptr; q = q->parent) ++r->depth;
+      regions.push_back(r.get());
+    }
+  }
+  if (rescue) {
+    reg1.begin = rb;
+    reg1.end = re;
+    reg1.fail = rt;  // a raise in the body goes to the handler (for an ensure alone, to the ensure clause, which is rt)
+    reg1.fn = fname + "_r";
+    reg1.dispatch = "\"rs" + std::to_string(rb) + "\"";
+    regions.push_back(&reg1);
+  }
+  if (two) {
+    reg2.begin = two_pcs.rb2;
+    reg2.end = two_pcs.re2;
+    reg2.fail = ens;  // a raise in the rescue clause runs the ensure clause with the error pending
+    reg2.fn = fname + "_r2";
+    reg2.dispatch = "\"rs" + std::to_string(two_pcs.rb2) + "\"";
+    regions.push_back(&reg2);
+    if (two_pcs.els != 0) {
+      // the else clause [els, ens): its own region, whose raise runs the ensure clause with the error pending, as the rescue
+      // clause's does (in mruby the ensure catch covers it); the body's exit jump enters it
+      reg3.begin = two_pcs.els;
+      reg3.end = ens;
+      reg3.fail = ens;
+      reg3.fn = fname + "_r3";
+      reg3.dispatch = "\"rs" + std::to_string(two_pcs.els) + "\"";
+      regions.push_back(&reg3);
+    }
+  }
+  // Mixed mode: the extra rescues are regions of nested mode after the ensure's own (base) regions, so a protect call of a base
+  // region comes before that of an extra region that starts at the same pc. A base region gets an error pointer too (errp): the
+  // record of its extra regions' errors, which is nerr, not the ensure's rerr.
+  std::vector<Region *> base_regions(regions.begin(), regions.end());
+  // A rescue around the whole ensure (`begin; begin b ensure e end; rescue; h; end`, or a method's rescue around it): the
+  // smallest extra region that holds every base region and the ensure clause up to its exit is the ensure's host. The base
+  // regions are its children: their protect calls, their dispatch, the ensure clause and its exit checks are in the host's
+  // function, which reaches the function's records (retpend, rdata, rerr, retval, rethome) through words 96 to 112 of its
+  // record and 72, 80 (carriers below). A raise out of the ensure clause leaves the host to its handler; a held exit (a return,
+  // a break or next past the clause) leaves the host through its trampolines (a return is the host's status 1).
+  Region *host = nullptr;
+  std::set<const Region *> carriers;  // the host and the extra regions around it: their records carry the function's records
+  if (mixed) {
+    for (Region *b : base_regions) b->errp = "%" + std::to_string(80000 + b->begin);
+    std::vector<Region *> xs;
+    for (const mrb::Catch &h : extra_catches) {
+      auto r = std::make_unique<Region>();
+      r->begin = h.begin;
+      r->end = h.end;
+      r->fail = h.target;
+      r->fn = fname + "_r" + std::to_string(h.begin) + "_" + std::to_string(owned.size());
+      r->dispatch = "\"rs" + std::to_string(h.begin) + "_" + std::to_string(owned.size()) + "\"";
+      r->rec = "rdata_" + std::to_string(h.begin);
+      r->errp = "%" + std::to_string(80000 + h.begin);
+      r->ctx = std::make_unique<Ctx>(sh, irep, kind, frame_regs);
+      r->ctx->given = c.given;
+      r->ctx->kdict = c.kdict;
+      xs.push_back(r.get());
+      owned.push_back(std::move(r));
+    }
+    // the base handlers' own instructions (EXCEPT, RAISEIF) are in no extra region
+    std::vector<std::size_t> base_handler_pcs{rt, ens, ensure_raise};
+    if (two) base_handler_pcs.push_back(two_pcs.nomatch);
+    // the construct's extent: its first pc to the end of the ensure clause's RAISEIF
+    std::size_t lo = SIZE_MAX, hi = 0;
+    for (Region *b : base_regions) lo = std::min(lo, b->begin), hi = std::max(hi, b->end);
+    for (const mrb::Insn &in : insns) {
+      if (in.pc == ensure_raise) hi = std::max(hi, in.pc + in.len);
+    }
+    for (Region *r : xs) {
+      // a block's ensure clause leaves with a held exit at its RAISEIF, which a host does as a method's (emit_pending_exit)
+      if (r->begin <= lo && hi <= r->end && xclause_at(lo) == nullptr && xclause_at(ensure_raise) == nullptr &&
+          (host == nullptr || r->end - r->begin < host->end - host->begin)) {
+        host = r;
+      }
+    }
+    if (host != nullptr) {
+      for (Region *r : xs) {
+        if (r->begin <= host->begin && host->end <= r->end) carriers.insert(r);
+      }
+    }
+    for (Region *r : xs) {
+      if (carriers.count(r) != 0) continue;
+      for (Region *b : base_regions) {
+        const bool inside = b->begin <= r->begin && r->end <= b->end, disjoint = r->end <= b->begin || b->end <= r->begin;
+        if (!inside && !disjoint) {
+          throw Refused("refused: a rescue across the regions of an ensure (pc " + std::to_string(r->begin) + " to " +
+                        std::to_string(r->end) + ") is not lowered yet");
+        }
+      }
+      for (std::size_t h : base_handler_pcs) {
+        if ((h >= r->begin && h < r->end) || xclause_at(h) != nullptr) {
+          throw Refused("refused: a rescue around the clauses of an ensure (pc " + std::to_string(r->begin) + " to " +
+                        std::to_string(r->end) + ") is not lowered yet");
+        }
+      }
+    }
+    std::vector<Region *> all(base_regions);
+    all.insert(all.end(), xs.begin(), xs.end());
+    for (Region *r : xs) {
+      // the parent: the smallest region (an extra one, or one of the ensure's) that holds it
+      for (Region *p : all) {
+        if (p == r || !(p->begin <= r->begin && r->end <= p->end)) continue;
+        if (r->parent == nullptr || p->end - p->begin < r->parent->end - r->parent->begin) r->parent = p;
+      }
+    }
+    if (host != nullptr) {
+      // the base regions are the host's children (an extra region inside a base one already has the base as its parent)
+      for (Region *b : base_regions) b->parent = host;
+      for (Region *b : base_regions) {
+        for (const Region *q = b->parent; q != nullptr; q = q->parent) ++b->depth;
+      }
+    }
+    for (Region *r : xs) {
+      for (const Region *q = r->parent; q != nullptr; q = q->parent) ++r->depth;
+      regions.push_back(r);
+    }
+  }
+  // the code the ensure's machinery is in: the host's function, or the function's own
+  Ctx &hc = host != nullptr ? *host->ctx : oc;
+  // The region holding pc, or nullptr for the code of the function (oc).
+  auto region_at = [&](std::size_t pc) -> Region * {
+    Region *best = nullptr;
+    for (Region *r : regions) {
+      if (pc >= r->begin && pc < r->end && (best == nullptr || r->end - r->begin < best->end - best->begin)) best = r;
+    }
+    return best;
+  };
+  // several_ensures: each ensure's clause is EXCEPT R(a) at its target, then the clause's code, then the first RAISEIF R(a) past
+  // it (mruby's codegen keeps R(a) for the clause: a construct nested in the clause uses higher registers). The clause is in the
+  // region's parent, whose function holds its records (esave, the root eexc).
+  std::vector<std::pair<std::size_t, std::size_t>> ensure_clauses;  // [target, the end of the RAISEIF) of each ensure
+  for (Region *r : nest ? regions : std::vector<Region *>()) {
+    if (!r->ens) continue;
+    const mrb::Insn *ex = nullptr;
+    for (const mrb::Insn &in : insns) {
+      if (in.pc == r->fail) ex = &in;
+    }
+    if (ex == nullptr || ex->op != mrb::OP_EXCEPT) throw std::runtime_error("malformed: an ensure clause of " + fname + " does not start with EXCEPT");
+    r->ereg = ex->args[0];
+    r->elen = ex->len;
+    std::size_t end = 0;
+    for (const mrb::Insn &in : insns) {
+      if (in.pc <= r->fail || r->eraise != 0) continue;
+      if ((in.op == mrb::OP_EXCEPT || in.op == mrb::OP_RAISEIF) && in.args[0] == r->ereg) {
+        if (in.op == mrb::OP_EXCEPT) throw Refused("refused: an ensure clause that reuses its EXCEPT register is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        r->eraise = in.pc;
+        end = in.pc + in.len;
+      }
+    }
+    if (r->eraise == 0) throw std::runtime_error("malformed: the ensure handler of " + fname + " has no raise");
+    if (region_at(r->eraise) != r->parent || region_at(r->fail) != r->parent) {
+      throw Refused("refused: an ensure clause outside its protected region's parent (pc " + std::to_string(r->fail) + ")");
+    }
+    for (const Region *q : regions) {
+      if (q->begin < end && r->fail < q->end && !(r->fail <= q->begin && q->end <= end) && !(q->begin <= r->fail && end <= q->end)) {
+        throw Refused("refused: a protected region across an ensure clause (pc " + std::to_string(q->begin) + ")");
+      }
+    }
+    ensure_clauses.push_back({r->fail, end});
+    Ctx &pcx = r->parent != nullptr ? *r->parent->ctx : oc;
+    pcx.add_slot("eexc_" + r->tag, kV());
+  }
+  // the ensure (several_ensures) whose clause starts or ends at pc: its EXCEPT or its RAISEIF
+  auto ensure_at = [&](std::size_t pc) -> const Region * {
+    for (const Region *r : regions) {
+      if (r->ens && (r->fail == pc || r->eraise == pc)) return r;
+    }
+    return nullptr;
+  };
+  // The code of a rescue clause is [rt, clause_end): for a single rescue, the body's exit jump at re goes past the clause, to
+  // the code after the begin block, which is where the clause ends (0 when the body has no such jump, and the clause is not
+  // known); with two regions (a rescue inside an ensure), the clause ends at the ensure clause. A bare `raise` in the clause
+  // re-raises the rescued error (rerr, which mrbbc_protect recorded), as CRuby's raise re-raises $!.
+  std::size_t clause_end = 0;
+  if (two) {
+    clause_end = two_pcs.els != 0 ? two_pcs.els : ens;
+  } else if (rescue) {
+    for (const mrb::Insn &in : insns) {
+      if (in.pc == re && in.op == mrb::OP_JMP) clause_end = jump_target(in, s16(in.args[0]));
+    }
+    if (clause_end <= rt) clause_end = 0;
+  }
+
+  // $! (mrbbc_errinfo_*): a rescue clause [rt, end) pushes its exception when it starts (EXCEPT) and pops on every edge that leaves
+  // it: a jump to a pc outside, a return, a break, and the fall-through at its end (pops). A raise out of it is undone by
+  // mrbbc_protect. A single rescue has one clause; nested mode (nested_regions) has one per catch, and a clause inside another is
+  // popped by the edges that leave each. Two regions (a rescue inside an ensure) and a clause whose end is unknown are not covered:
+  // $! there is refused.
+  const bool single = rescue && !two && !ensure && clause_end != 0;
+  // An ensure alone in a method or the main program: its clause [rt, the end of its RAISEIF) pushes the pending error when the body
+  // raised, or the $! the clause started with otherwise (mrbbc_ensure_enter, at EXCEPT), and pops on the same edges as a rescue's
+  // clause. A block's ensure keeps its own pending exits, and is refused.
+  // (rescue is also true for an ensure alone, rescue_region takes a type 1 catch too: the ensure alone is `ensure && !two`)
+  const bool ensure_pops = ensure && !two && kind != Kind::Block && ensure_raise != 0;
+  if (ensure_pops) {
+    for (const mrb::Insn &in : insns) {
+      if (in.pc == ensure_raise) clause_end = in.pc + in.len;
+    }
+  }
+  const bool clause_pops = single || ensure_pops;
+  // Nested mode (several rescue catches, nested_regions): every catch's clause is tracked the same way. A catch whose body has no
+  // exit jump past its clause has an unknown end: its $! and bare raise are refused (unknown_rt, the lowest such handler).
+  struct Clause {
+    std::size_t rt, end;
+  };
+  std::vector<Clause> clauses;
+  std::size_t unknown_rt = SIZE_MAX;
+  if (clause_pops) clauses.push_back({rt, clause_end});
+  else if (rescue && !two && !ensure) unknown_rt = rt;
+  if (nest) {
+    for (const Region *r : regions) {
+      if (r->ens) continue;  // an ensure's clause tracks no $! (it is refused there, see GETGV)
+      std::size_t ce = 0;
+      for (const mrb::Insn &in : insns) {
+        if (in.pc == r->end && in.op == mrb::OP_JMP) ce = jump_target(in, s16(in.args[0]));
+      }
+      if (ce > r->fail) clauses.push_back({r->fail, ce});
+      else unknown_rt = std::min(unknown_rt, r->fail);
+    }
+  }
+  // mixed mode: the extra rescues' clauses (their ends are known, see xclauses)
+  for (const XClause &k : xclauses) clauses.push_back({k.rt, k.end});
+  // The error record of nested mode's regions: rerr in nested mode; in mixed mode nerr, apart from the ensure's rerr (a rescue
+  // in the ensure's body must not leave its error for the ensure clause, nor one in the clause clear the pending error). With
+  // a rescue inside the ensure it is rsave, which holds the body's error only until the rescue clause's class tests are done
+  // (a bare raise in that clause, which reads it later, is refused when an extra rescue is in the clause). The frame roots
+  // rerr and this record (mrbbc_error_roots).
+  const std::string ntok = mixed ? (two ? "$\"rsave\"" : "$\"nerr\"") : "$\"rerr\"";
+  // the pops of an edge from pc to `to` (SIZE_MAX: a leave of the function): one for each clause the edge leaves
+  auto pops = [&](std::size_t from, std::size_t to) {
+    int n = 0;
+    for (const Clause &k : clauses) {
+      const bool in_from = from >= k.rt && from < k.end;
+      const bool in_to = to != SIZE_MAX && to >= k.rt && to < k.end;
+      if (in_from && !in_to) ++n;
+    }
+    return n;
+  };
+  auto emit_pops = [](Ctx &c, int n) {
+    for (int i = 0; i < n; ++i) c.line("(eval (call void &\"mrbbc_errinfo_pop\"))");
+  };
+  // several_ensures: $! (and a bare raise) in an ensure clause, outside a rescue clause in it, is the pending error, which
+  // the clause does not push: refused
+  auto ensure_errinfo_unknown = [&](std::size_t pc) {
+    for (const auto &e : ensure_clauses) {
+      if (pc < e.first || pc >= e.second) continue;
+      bool rescued = false;
+      for (const Clause &k : clauses) rescued = rescued || (k.rt >= e.first && k.rt <= pc && pc < k.end);
+      if (!rescued) return true;
+    }
+    return false;
+  };
+  auto clause_starts_at = [&](std::size_t pc) {
+    for (const Clause &k : clauses) {
+      if (k.rt == pc) return true;
+    }
+    return false;
+  };
+
+  // The protect call of a region (in oc): the data record gets the status (0) and the function's frame, ret, argv, blk, argc
+  // and kw, then mrbbc_protect runs the region. A raise goes to r.fail; otherwise dispatch (r.dispatch, after the loop).
+  auto emit_protect = [&](const Region &r, Ctx &oc) {
+    auto at = [&](std::size_t off) {
+      const std::string q = oc.fresh();
+      oc.line("(let " + q + " (ptr unsigned_char) (offset $\"rdata\" " + num(off) + "))");
+      return q;
+    };
+    oc.line("(store long " + at(0) + " (const long 0))");
+    const std::string fr = oc.fresh();
+    oc.line("(let " + fr + " (ptr unsigned_char) (offset $\"frame\" 0))");
+    oc.line("(store (ptr unsigned_char) " + at(16) + " " + fr + ")");
+    oc.line("(store (ptr (struct \"MV\")) " + at(24) + " %0)");
+    // A main program has no argument vector, block, count or keyword flag: the region reads none of them (it has no
+    // block, and its arguments are the program's none), so they are the ret slot (a valid pointer) and zeros.
+    const bool top = kind == Kind::Main;
+    oc.line("(store (ptr (struct \"MV\")) " + at(32) + " " + (top ? std::string("%0") : std::string("%1")) + ")");
+    if (kind == Kind::Block) {
+      // a block's words: argc (%2), the creator's frame (%3), its home (%4) and disp (%5); then the addresses of the slots a
+      // pending return or break is held in (retval, rethome: the region's epilogue writes them, see root_frame)
+      oc.line("(store long " + at(40) + " %2)");
+      oc.line("(store (ptr (struct \"MV\")) " + at(48) + " %3)");
+      oc.line("(store (ptr (struct \"MV\")) " + at(56) + " %4)");
+      oc.line("(store (ptr (struct \"MV\")) " + at(64) + " %5)");
+    } else if (kind == Kind::Class) {
+      // a class body's words: blk (%2), and the address of its visibility slot, which the region's defs read ($"visibility"
+      // in a region function is word 48, see the region functions)
+      oc.line("(store (ptr (struct \"MV\")) " + at(40) + " %2)");
+      oc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
+      oc.line("(store long " + at(56) + " (const long 0))");
+    } else {
+      oc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
+      if (top) {
+        // the main program's word 48 is the address of its visibility slot, which the region's defs read (as a class body's)
+        oc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
+      } else {
+        oc.line("(store long " + at(48) + " %3)");
+      }
+      oc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
+    }
+    {
+      const std::string rv = oc.fresh(), rh = oc.fresh();
+      oc.line("(let " + rv + " (ptr unsigned_char) (offset $\"retval\" 0))");
+      oc.line("(store (ptr unsigned_char) " + at(72) + " " + rv + ")");
+      oc.line("(let " + rh + " (ptr unsigned_char) (offset $\"rethome\" 0))");
+      oc.line("(store (ptr unsigned_char) " + at(80) + " " + rh + ")");
+    }
+    if (ensure) {
+      // no return out of the body is pending yet (the handler's trailing RETURN checks it)
+      const std::string rp = oc.fresh();
+      oc.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+      oc.line("(store long " + rp + " (const long 0))");
+    }
+    if (two && &r == &reg2) {
+      // the rescue clause's region: the address of rsave (the rescued error, word 8), which a bare raise in it re-raises
+      oc.line("(store (ptr unsigned_char) " + at(8) + " $\"rsave\")");
+    }
+    // mixed mode: the error record of the extra regions inside this one
+    if (mixed) oc.line("(store (ptr unsigned_char) " + at(errw) + " " + ntok + ")");
+    const std::string pd = oc.fresh(), pe = oc.fresh(), ps = oc.fresh(), okf = oc.fresh();
+    oc.line("(let " + pd + " (ptr unsigned_char) (offset $\"rdata\" 0))");
+    oc.line("(let " + pe + " (ptr unsigned_char) (offset $\"rerr\" 0))");
+    oc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + r.fn + "\" " + pd + " " + pe + "))");
+    // mrbbc_protect returns 1 when the region completed and 0 when it raised (its error is in rerr)
+    oc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
+    oc.line("(if " + okf + " (then (goto " + r.dispatch + ")))");
+    oc.line("(goto " + lbl(r.fail) + ")");
+  };
+
+  // nested mode: the protect call of region r is in its parent's function (the outer function, or the parent region's own
+  // function, whose record r's words are copied into the parent's %0..%4 by emit_protect). The error record is the outer
+  // function's rerr, handed down as word 64 of each record, so a region's handler reads the same record (errp).
+  auto emit_protect_nested = [&](const Region &r) {
+    Ctx &pc = r.parent != nullptr ? *r.parent->ctx : oc;
+    const bool in_fn = r.parent == nullptr;
+    if (region_at(r.fail) != r.parent) {
+      throw Refused("refused: a handler outside its protected region's parent (pc " + std::to_string(r.fail) + ")");
+    }
+    auto at = [&](std::size_t off) {
+      const std::string q = pc.fresh();
+      pc.line("(let " + q + " (ptr unsigned_char) (offset $\"" + r.rec + "\" " + num(off) + "))");
+      return q;
+    };
+    pc.line("(store long " + at(0) + " (const long 0))");
+    const std::string fr = pc.fresh();
+    pc.line("(let " + fr + " (ptr unsigned_char) (offset $\"frame\" 0))");
+    pc.line("(store (ptr unsigned_char) " + at(16) + " " + fr + ")");
+    pc.line("(store (ptr (struct \"MV\")) " + at(24) + " %0)");
+    const bool top = kind == Kind::Main;
+    pc.line("(store (ptr (struct \"MV\")) " + at(32) + " " + (top ? std::string("%0") : std::string("%1")) + ")");
+    if (kind == Kind::Block) {
+      // a block's words (emit_protect): argc (%2), the creator's frame (%3), home (%4), disp (%5), then the addresses of retval
+      // and rethome: the block function's slots, or the parent region's own words 72 and 80 (its data record, kData)
+      pc.line("(store long " + at(40) + " %2)");
+      pc.line("(store (ptr (struct \"MV\")) " + at(48) + " %3)");
+      pc.line("(store (ptr (struct \"MV\")) " + at(56) + " %4)");
+      pc.line("(store (ptr (struct \"MV\")) " + at(64) + " %5)");
+    } else if (kind == Kind::Class) {
+      pc.line("(store (ptr (struct \"MV\")) " + at(40) + " %2)");
+      pc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
+      pc.line("(store long " + at(56) + " (const long 0))");
+    } else {
+      pc.line("(store (ptr (struct \"MV\")) " + at(40) + " " + (top ? std::string("%0") : std::string("%2")) + ")");
+      if (top) {
+        // the main program's word 48 is the address of its visibility slot, which the region's defs read (as a class body's)
+        pc.line("(store (ptr unsigned_char) " + at(48) + " $\"visibility\")");
+      } else {
+        pc.line("(store long " + at(48) + " %3)");
+      }
+      pc.line("(store long " + at(56) + " " + (top ? std::string("(const long 0)") : std::string("%4")) + ")");
+    }
+    {
+      const std::string rv = pc.fresh(), rh = pc.fresh();
+      if (in_fn) {
+        pc.line("(let " + rv + " (ptr unsigned_char) (offset $\"retval\" 0))");
+        pc.line("(let " + rh + " (ptr unsigned_char) (offset $\"rethome\" 0))");
+      } else {
+        const std::string qv = pc.fresh(), qh = pc.fresh();
+        pc.line("(let " + qv + " (ptr (ptr unsigned_char)) (offset " + kData + " 72))");
+        pc.line("(let " + rv + " (ptr unsigned_char) (load (ptr unsigned_char) " + qv + "))");
+        pc.line("(let " + qh + " (ptr (ptr unsigned_char)) (offset " + kData + " 80))");
+        pc.line("(let " + rh + " (ptr unsigned_char) (load (ptr unsigned_char) " + qh + "))");
+      }
+      pc.line("(store (ptr unsigned_char) " + at(72) + " " + rv + ")");
+      pc.line("(store (ptr unsigned_char) " + at(80) + " " + rh + ")");
+    }
+    if (carriers.count(&r) != 0) {
+      // the ensure's host or a region around it: the addresses of the function's retpend, rdata and rerr (in a carrier's
+      // parent that is a carrier itself, the tokens are its own words, see the region functions)
+      for (const auto &[tok, off] : std::vector<std::pair<std::string, std::size_t>>{{"retpend", 96}, {"rdata", 104}, {"rerr", 112}}) {
+        const std::string v = pc.fresh();
+        pc.line("(let " + v + " (ptr unsigned_char) (offset $\"" + tok + "\" 0))");
+        pc.line("(store (ptr unsigned_char) " + at(off) + " " + v + ")");
+      }
+    }
+    const std::string errsrc = in_fn ? ntok : r.parent->errp;
+    const std::string pd = pc.fresh(), pe = pc.fresh(), ps = pc.fresh(), okf = pc.fresh(), eword = pc.fresh();
+    pc.line("(let " + pd + " (ptr unsigned_char) (offset $\"" + r.rec + "\" 0))");
+    pc.line("(let " + pe + " (ptr unsigned_char) (offset " + errsrc + " 0))");
+    pc.line("(let " + eword + " (ptr unsigned_char) (offset $\"" + r.rec + "\" " + std::to_string(errw) + "))");
+    pc.line("(store (ptr unsigned_char) " + eword + " " + pe + ")");
+    pc.line("(let " + ps + " int (call int &\"mrbbc_protect\" &\"" + r.fn + "\" " + pd + " " + pe + "))");
+    pc.line("(let " + okf + " bool (eq int " + ps + " (const int 1)))");
+    pc.line("(if " + okf + " (then (goto " + r.dispatch + ")))");
+    if (r.ens) {
+      // an ensure's body raised: its error is kept in esave (its exception rooted by eexc) while the clause runs, which is
+      // entered past its EXCEPT with R(a) true; no exit is pending (status 0), and the RAISEIF re-raises it
+      const std::string sp = pc.fresh();
+      pc.line("(let " + sp + " (ptr unsigned_char) (offset $\"" + r.rec + "\" 0))");
+      pc.line("(store long " + sp + " (const long 0))");
+      pc.line("(eval (call void &\"mrbbc_ensure_save\" " + pc.reg(r.ereg) + " $\"eexc_" + r.tag + "\" $\"esave_" + r.tag +
+              "\" " + pe + "))");
+      // (the clause's code may start with a region of its own: its protect call, before which "p<pc>" is)
+      std::string into = lbl(r.fail + r.elen);
+      for (const Region *x : regions) {
+        if (x->begin == r.fail + r.elen && x->parent == r.parent) into = "\"p" + std::to_string(x->begin) + "\"";
+      }
+      pc.line("(goto " + into + ")");
+      return;
+    }
+    pc.line("(goto " + lbl(r.fail) + ")");
+  };
+
+  // A RETURN (or RETURN_BLK in a method). In a region it leaves the region's function with its status set (the dispatch
+  // takes it). In the ensure clause it is the clause's own return, which clears retpend, unless it is the trailing RETURN,
+  // which keeps the value already in ret when a return out of the body is pending. Elsewhere it is the copy.
+  auto emit_return = [&](Ctx &c, std::size_t pc, const std::string &val) {
+    if (!ensure || &c != &hc) {
+      emit_pops(c, pops(pc, SIZE_MAX));
+      c.line("(copy " + vsize() + " %0 " + val + ")");
+      c.line("(return)");
+      return;
+    }
+    if (pc >= rt && pc < ens) {
+      throw Refused("refused: a return in a rescue clause outside its body is not lowered yet (pc " + std::to_string(pc) + ")");
+    }
+    const std::string rp = c.fresh();
+    c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+    if (kind == Kind::Block) {
+      // a return in a block's ensure clause overrides the pending exit, which is not held any more
+      c.line("(store long " + rp + " (const long 0))");
+    } else if (ensure_end != 0 && pc == ensure_end) {
+      const std::string v = c.fresh(), pend = c.fresh();
+      c.line("(let " + v + " long (load long " + rp + "))");
+      c.line("(let " + pend + " bool (eq long " + v + " (const long 1)))");
+      c.line("(if " + pend + " (then (return)))");
+    } else {
+      c.line("(store long " + rp + " (const long 0))");
+    }
+    emit_pops(c, pops(pc, SIZE_MAX));
+    c.line("(copy " + vsize() + " %0 " + val + ")");
+    c.line("(return)");
+  };
+  // After an ensure's RAISEIF, a pending return (1) leaves with the
+  // value already in ret; a held return or break (2, 3) is put back (mrbbc_unwind_release) and leaves.
+  auto emit_pending_exit = [&](Ctx &c) {
+    const std::string rp = c.fresh(), v = c.fresh(), p1 = c.fresh();
+    c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+    c.line("(let " + v + " long (load long " + rp + "))");
+    c.line("(let " + p1 + " bool (eq long " + v + " (const long 1)))");
+    c.line("(if " + p1 + " (then (return)))");
+    for (long k : {2L, 3L}) {
+      const std::string hit = c.fresh();
+      c.line("(let " + hit + " bool (eq long " + v + " (const long " + std::to_string(k) + ")))");
+      c.line("(if " + hit + " (then (eval (call void &\"mrbbc_unwind_release\" (const long " + std::to_string(k) +
+             ") $\"retval\" $\"rethome\"))");
+      c.line("  (return)))");
+    }
+  };
+  // the held jumps of pend_targets, taken at the ensure clause's exit (pend_leave): a jump whose retpend is target + 2 goes there
+  // The label of pc in the host's function: its own code, the entry of a region it holds, or an exit through its trampolines
+  // (finish_region; the host's dispatch in its parent takes it).
+  auto host_go = [&](std::size_t pc) -> std::string {
+    const Region *t = region_at(pc);
+    if (t == host) return lbl(pc);
+    for (const Region *x : regions) {
+      if (x->begin == pc && x->parent == host) return "\"p" + std::to_string(pc) + "\"";
+    }
+    if (t != nullptr && region_inside(t, host)) {
+      throw Refused("refused: a jump held by an ensure into a protected region (to pc " + std::to_string(pc) + ")");
+    }
+    host->exits.insert(pc);
+    return "\"x" + std::to_string(pc) + "\"";
+  };
+  auto pend_leave_check = [&](Ctx &c) {
+    const std::string rp = c.fresh(), v = c.fresh();
+    c.line("(let " + rp + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+    c.line("(let " + v + " long (load long " + rp + "))");
+    // A body that returned (retpend 1) leaves through the trailing RETURN, not the code after the clause: a loop's back edge
+    // there would drop the return. When the clause's exit is that RETURN itself (no code between), it checks retpend already.
+    if (ensure_end != 0 && pend_leave != ensure_end) {
+      const std::string ret = c.fresh();
+      c.line("(let " + ret + " bool (eq long " + v + " (const long 1)))");
+      // (a RETURN in a region, mixed mode, is the region's: the value is in ret already, and the function returns)
+      c.line("(if " + ret + " (then " + (region_at(ensure_end) == host ? "(goto " + lbl(ensure_end) + ")" : std::string("(return)")) + "))");
+    }
+    for (std::size_t t : pend_targets) {
+      const std::string hit = c.fresh();
+      c.line("(let " + hit + " bool (eq long " + v + " (const long " + std::to_string(t + 2) + ")))");
+      if (host != nullptr) {
+        c.line("(if " + hit + " (then (goto " + host_go(t) + ")))");
+        continue;
+      }
+      // a target in the function's code, or the first pc of a region there (mixed mode: before its protect call)
+      std::string to = lbl(t);
+      if (const Region *tr = region_at(t); tr != nullptr) {
+        bool entry = false;
+        for (const Region *x : regions) entry = entry || (x->begin == t && x->parent == nullptr);
+        if (!entry) throw Refused("refused: a jump held by an ensure into a protected region (to pc " + std::to_string(t) + ")");
+        to = "\"p" + std::to_string(t) + "\"";
+      }
+      c.line("(if " + hit + " (then (goto " + to + ")))");
+    }
+  };
+  // Whether a region of the ensure (or the single rescue) may leave to target: an ensure alone leaves its body only at its end
+  // (the normal exit, the fall-out of the clause). The body of a rescue inside an ensure leaves it at its end; the rescue clause
+  // leaves it to the ensure clause, to its unmatched RAISEIF, or at its end; the else clause at its end, the ensure clause. A
+  // held jump (pend_targets) is an exit too: the dispatch runs the ensure clause first.
+  auto base_exit_ok = [&](const Region *b, std::size_t target) {
+    bool exit_ok = !ensure || target == re;
+    if (two) {
+      exit_ok = b == &reg1   ? target == re
+                : b == &reg3 ? target == ens
+                             : (target == two_pcs.nomatch || target == ens || target == reg2.end);
+    }
+    return exit_ok || pend_targets.count(target) != 0;
+  };
+  // the registers that hold a method's block parameter (b.call on them is a yield, see the SEND case)
+  const BlockFlow blk_flow = kind == Kind::Method ? block_flow(irep, pr) : BlockFlow{};
+  // def_run: the TDEFs after insns[idx] that one table call defines with it (rows has its row): the same a, no jump target,
+  // handler boundary, region change or ensure exit at them, and a row each that the per-def path would lower as plainly
+  // (no refusal, def_row_fits). Returns the index past the run; def_run_end is the end of the run being skipped.
+  std::size_t def_run_end = 0;
+  // Whether insns[k], which runs right after a def, sets R[a] without reading it or raising: the def's symbol in R[a] is
+  // not read then, and is not stored.
+  auto reg_overwritten = [&](std::size_t k, std::uint32_t a) {
+    if (k >= insns.size() || insns[k].args.empty() || insns[k].args[0] != a) return false;
+    switch (insns[k].op) {
+      case mrb::OP_MOVE: return insns[k].args[1] != a;
+      case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1:
+      case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6:
+      case mrb::OP_LOADI_7: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADSYM: case mrb::OP_LOADNIL:
+      case mrb::OP_LOADSELF: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE: case mrb::OP_TDEF:
+        return true;
+      default:
+        return false;
+    }
+  };
+  // R[a] = self (the MOVE or LOADSELF before each SDEF of `def self.name` in a run)
+  auto self_copy = [](const mrb::Insn &m, std::uint32_t a) {
+    return (m.op == mrb::OP_MOVE && m.args[0] == a && m.args[1] == 0) || (m.op == mrb::OP_LOADSELF && m.args[0] == a);
+  };
+  std::set<std::size_t> run_stops;
+  bool run_stops_made = false;
+  auto make_run_stops = [&]() {
+    if (!run_stops_made) {
+      run_stops_made = true;
+      for (const mrb::Insn &j : insns) {
+        if (j.op == mrb::OP_JMP || j.op == mrb::OP_JMPUW) run_stops.insert(jump_target(j, s16(j.args[0])));
+        else if (is_jump_op(j.op)) run_stops.insert(jump_target(j, s16(j.args[1])));
+      }
+      for (const mrb::Catch &h : irep.catches) {
+        run_stops.insert(h.begin);
+        run_stops.insert(h.end);
+        run_stops.insert(h.target);
+      }
+      if (pend_leave != 0) run_stops.insert(pend_leave);
+    }
+  };
+  // A singleton definition on self wins lookup until another instruction can change it.
+  auto direct_self_def = [&](std::size_t at, const std::string &name, unsigned argc, unsigned recv) -> int {
+    make_run_stops();
+    const auto *region = region_at(insns[at].pc);
+    while (at != 0 && run_stops.count(insns[at].pc) == 0) {
+      const auto &prev = insns[--at];
+      if (region_at(prev.pc) != region || prev.args.empty() || prev.args.front() == 0) break;
+      if (prev.op == mrb::OP_SDEF) {
+        if (prev.args[0] == recv || at == 0 || run_stops.count(prev.pc) != 0 ||
+            !self_copy(insns[at - 1], prev.args[0])) break;
+        if (sym_at(irep, prev.args[1], prev.pc) != name) continue;
+        if (recv != 0) break;
+        const auto &target = child_at(irep, prev.args[2], prev.pc);
+        const auto params = params_of(target);
+        return fast_params(params) && params.req == static_cast<long>(argc) && sh.pruned.count(&target) == 0
+                   ? sh.method_ids.at(&target)
+                   : -1;
+      }
+      if (!reg_overwritten(at, prev.args[0]) || prev.op == mrb::OP_TDEF) break;
+      if (prev.args[0] == recv) {
+        if (prev.op == mrb::OP_MOVE) recv = prev.args[1];
+        else if (prev.op == mrb::OP_LOADSELF) recv = 0;
+        else break;
+      }
+    }
+    return -1;
+  };
+  auto emit_direct_self_def = [&](std::size_t idx, const std::string &name, unsigned reg, unsigned n, unsigned recv) {
+    if (!c.spec_fargs.empty()) return false;
+    const int id = direct_self_def(idx, name, n, recv);
+    if (id >= 0) {
+      const auto ca = emit_call_args(c, "argv" + std::to_string(insns[idx].pc), c.reg(0), reg, n, 0);
+      const auto blk = nil_block(c, "nil" + std::to_string(insns[idx].pc));
+      c.line("(store long @\"mrbbc_rt_alias_owner\" (const long 0))");
+      const std::string target = "(const int " + num(id) + ")";
+      esc_send_hook(c, target, name, reg, n);
+      stk_send_hook(c, target, name, reg, n, ca.argv);
+      c.line(method_call(sh, id, ca.argv, c.reg(reg) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+      emit_unwind_check(c);
+      return true;
+    }
+    return false;
+  };
+  auto def_run = [&](std::size_t idx, std::vector<DefRow> &rows) {
+    if (!def_row_fits(rows[0])) return idx + 1;
+    make_run_stops();
+    const std::uint32_t a = insns[idx].args[0];
+    const Region *first = region_at(insns[idx].pc);
+    const bool sdef = insns[idx].op == mrb::OP_SDEF;
+    std::size_t j = idx + 1;
+    for (; j < insns.size(); j += sdef ? 2 : 1) {
+      std::size_t at = j;
+      if (sdef) {
+        if (j + 1 >= insns.size() || !self_copy(insns[j], a) || run_stops.count(insns[j].pc) != 0 || region_at(insns[j].pc) != first) break;
+        at = j + 1;
+      }
+      const mrb::Insn &d = insns[at];
+      if (d.op != insns[idx].op || d.args[0] != a || run_stops.count(d.pc) != 0 || region_at(d.pc) != first) break;
+      const std::string name = sym_at(irep, d.args[1], d.pc);
+      if (!plain_symbol(name) && !operator_symbol(name)) break;
+      const mrb::Irep &body = child_at(irep, d.args[2], d.pc);
+      Params bp;
+      if (!body_params(body, bp) || !block_param_unread(body, bp, true)) break;
+      const DefRow r{name, number_of(sh.method_ids, body, "method"), bp.req + bp.post, bp.rest != 0 ? -1L : bp.len(),
+                     static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)};
+      if (!def_row_fits(r)) break;
+      rows.push_back(r);
+    }
+    return j;
+  };
+  // lit_run: a straight run of literal loads at insns[idx] in a class body or the main program (code run once) as one
+  // mrbbc_lit_run call over a byte code of them (lit_code), when it has 4 or more; the same stops as def_run. Returns the
+  // index past the run (idx when there is none); lit_run_end is the end of the run being skipped.
+  std::size_t lit_run_end = 0;
+  auto lit_code = [&](const mrb::Insn &d, std::string &code) {
+    if (d.ext != 0) return false;
+    const std::vector<std::uint32_t> &y = d.args;
+    auto regs_ok = [&](std::uint32_t lo, std::uint32_t n) { return lo < 256 && lo + n <= frame_regs && lo + n <= 256; };
+    auto u16 = [&](unsigned v) { code += static_cast<char>(v & 0xff); code += static_cast<char>(v >> 8); };
+    auto int_op = [&](long long v) {
+      if (v >= -128 && v <= 127) {
+        code += static_cast<char>(MRBBC_LIT_I8_);
+        code += static_cast<char>(y[0]);
+        code += static_cast<char>(static_cast<signed char>(v));
+      } else if (v >= INT32_MIN && v <= INT32_MAX) {
+        code += static_cast<char>(MRBBC_LIT_I32_);
+        code += static_cast<char>(y[0]);
+        const auto u = static_cast<std::uint32_t>(static_cast<std::int32_t>(v));
+        for (int k = 0; k < 4; ++k) code += static_cast<char>((u >> (8 * k)) & 0xff);
+      } else {
+        return false;
+      }
+      return true;
+    };
+    if (y.empty() || !regs_ok(y[0], 1)) return false;
+    switch (d.op) {
+      case mrb::OP_LOADI8: return int_op(y[1]);
+      case mrb::OP_LOADINEG: return int_op(-static_cast<long long>(y[1]));
+      case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3:
+      case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6: case mrb::OP_LOADI_7:
+        return int_op(static_cast<long long>(d.op) - mrb::OP_LOADI_0);
+      case mrb::OP_LOADI16: return int_op(s16(y[1]));
+      case mrb::OP_LOADI32: return int_op(static_cast<std::int32_t>((y[1] << 16) + y[2]));
+      case mrb::OP_LOADL:
+        if (y[1] >= irep.pool.size() || irep.pool[y[1]].kind != mrb::Pool::Kind::Int) return false;
+        return int_op(irep.pool[y[1]].i);
+      case mrb::OP_LOADSYM: {
+        const std::string &name = sym_at(irep, y[1], d.pc);
+        if (name.find('\0') != std::string::npos) return false;
+        const int k = lit_name(sh, symbol_data(sh, name));
+        if (k > 0xffff) return false;
+        code += static_cast<char>(MRBBC_LIT_SYM_);
+        code += static_cast<char>(y[0]);
+        u16(static_cast<unsigned>(k));
+        return true;
+      }
+      case mrb::OP_LOADNIL: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
+        code += static_cast<char>(d.op == mrb::OP_LOADNIL ? MRBBC_LIT_NIL_ : d.op == mrb::OP_LOADTRUE ? MRBBC_LIT_TRUE_ : MRBBC_LIT_FALSE_);
+        code += static_cast<char>(y[0]);
+        return true;
+      case mrb::OP_STRING: case mrb::OP_FSTRING: {
+        if (y[1] >= irep.pool.size() || irep.pool[y[1]].kind != mrb::Pool::Kind::Str || irep.pool[y[1]].s.size() > 0xffff) return false;
+        const int k = lit_name(sh, string_data(sh, irep.pool[y[1]].s));
+        if (k > 0xffff) return false;
+        code += static_cast<char>(d.op == mrb::OP_STRING ? MRBBC_LIT_STR_ : MRBBC_LIT_FSTR_);
+        code += static_cast<char>(y[0]);
+        u16(static_cast<unsigned>(k));
+        u16(static_cast<unsigned>(irep.pool[y[1]].s.size()));
+        return true;
+      }
+      case mrb::OP_MOVE:
+        if (!regs_ok(y[1], 1)) return false;
+        code += static_cast<char>(MRBBC_LIT_MOVE_);
+        code += static_cast<char>(y[0]);
+        code += static_cast<char>(y[1]);
+        return true;
+      case mrb::OP_HASH:
+        if (!regs_ok(y[0], 2 * y[1] + 1) || y[1] > 255) return false;
+        code += static_cast<char>(MRBBC_LIT_HASH_);
+        code += static_cast<char>(y[0]);
+        code += static_cast<char>(y[1]);
+        return true;
+      case mrb::OP_ARRAY: case mrb::OP_ARRAY2: {
+        const std::uint32_t src = d.op == mrb::OP_ARRAY ? y[0] : y[1], n = d.op == mrb::OP_ARRAY ? y[1] : y[2];
+        if (!regs_ok(src, n) || n > 255) return false;
+        code += static_cast<char>(MRBBC_LIT_ARRAY_);
+        code += static_cast<char>(y[0]);
+        code += static_cast<char>(src);
+        code += static_cast<char>(n);
+        return true;
+      }
+      case mrb::OP_SETCONST: {
+        // as the SETCONST case lowers it in the main program and in a class body (not a `class << self` one)
+        const bool main = kind == Kind::Main;
+        if (!main && (kind != Kind::Class || sh.sclass_self.count(&irep) != 0 || sh.sclass_bodies.count(&irep) != 0)) return false;
+        const int k = lit_name(sh, symbol_data(sh, sym_at(irep, y[1], d.pc)));
+        if (k > 0xffff) return false;
+        code += static_cast<char>(main ? MRBBC_LIT_SETCONST_OBJ_ : MRBBC_LIT_SETCONST_);
+        code += static_cast<char>(y[0]);
+        u16(static_cast<unsigned>(k));
+        return true;
+      }
+      case mrb::OP_ARYPUSH: case mrb::OP_HASHADD:
+        if (!regs_ok(y[0], (d.op == mrb::OP_HASHADD ? 2 : 1) * y[1] + 1) || y[1] > 255) return false;
+        code += static_cast<char>(d.op == mrb::OP_ARYPUSH ? MRBBC_LIT_ARYPUSH_ : MRBBC_LIT_HASHADD_);
+        code += static_cast<char>(y[0]);
+        code += static_cast<char>(y[1]);
+        return true;
+      default:
+        return false;
+    }
+  };
+  // register facts (KnownInts and Fused, above lower_irep)
+  const std::set<std::size_t> landing = ver_landing(landing_pcs(irep, insns), ver);
+  const KnownInts known = known_ints(insns, landing);
+  // type facts (type_facts, above lower_irep); a build without mruby-complex has no Complex value
+  bool no_complex = false;
+  if (sh.gems != nullptr) {
+    for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
+  }
+  const TypeFacts tyf =
+      type_facts(irep, insns, no_complex, &ver.facts, sh.spec.seed_irep == &irep ? &sh.spec.seed : nullptr);
+  auto ty_of = [&](std::size_t idx, std::uint32_t r) {
+    const auto it = tyf[idx].find(r);
+    return it == tyf[idx].end() ? static_cast<int>(kTyNone) : it->second;
+  };
+  const LiveClears live_nil = live_clears(irep, insns, c.heap || !iter_blocks.empty());
+  std::size_t fused_pc = SIZE_MAX;  // the JMPIF or JMPNOT that tests fused_var instead of its register
+  std::string fused_var;
+  const Ctx *fused_ctx = nullptr;
+  std::size_t elided_pc = SIZE_MAX;  // a SEND or GETIDX that its ARRAY did already (a literal array that does not escape)
+  // a STRING left to the EQ right after it (the comparison of a String with the literal, mrbbc_eq_strlit): the EQ's index
+  // and the literal's data item and length
+  std::size_t strlit_eq_idx = SIZE_MAX;
+  std::string strlit_item;
+  std::size_t strlit_len = 0;
+  bool strlit_frozen = false;  // the STRING is a FSTRING (mrbbc_eq_fstrlit)
+  // Unboxed Floats: the temporaries whose Float the operator that wrote them left in a double (Unboxed). float_unbox(idx)
+  // tells whether the + - * or / at idx may: its register R is a temporary (no block can see it), and the next instruction
+  // that reads R is a Float operator (+ - * / < <= > >=) in the same straight-line code, after which R is written before
+  // it is read again. In between and after it, until that write, come only loads, MOVEs, those operators and ADDI/SUBI,
+  // none of them reading R, with no jump landing there and no protected region starting there. R keeps its old value until
+  // then, so the collector sees a valid value in it.
+  std::map<unsigned, Unboxed> unboxed;
+  std::map<std::string, unsigned> farg_src;  // an unboxed temporary's double -> the local a MOVE copied it from
+  auto float_operator = [](int op) {
+    return op == mrb::OP_ADD || op == mrb::OP_SUB || op == mrb::OP_MUL || op == mrb::OP_DIV || op == mrb::OP_LT ||
+           op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
+  };
+  auto loads = [](int op) {
+    return op == mrb::OP_LOADL || op == mrb::OP_LOADNIL || op == mrb::OP_LOADTRUE || op == mrb::OP_LOADFALSE ||
+           op == mrb::OP_LOADSELF || op == mrb::OP_LOADSYM || op == mrb::OP_LOADI__1 || op == mrb::OP_LOADI8 ||
+           op == mrb::OP_LOADINEG || op == mrb::OP_LOADI16 || op == mrb::OP_LOADI32 ||
+           (op >= mrb::OP_LOADI_0 && op <= mrb::OP_LOADI_7);
+  };
+  auto plain_pc = [&](std::size_t from, std::size_t pc) {
+    if (landing.count(pc) != 0 || region_at(pc) != region_at(from)) return false;
+    for (const Region *r : regions) {
+      if (r->begin == pc) return false;
+    }
+    return true;
+  };
+  // self calls that pass literal arrays as runs of values (vargs_sites)
+  VargsSites vsites = vargs_sites(sh, irep, insns, [&](std::size_t from, std::size_t pc) {
+    return plain_pc(from, pc) && pc != pend_leave;
+  }, kind == Kind::Method);
+  vrest_pass_sites(sh, vrest, irep, insns, vsites);  // and the calls that pass a rest parameter on (vrest_pass_site)
+  // Liveness of the temporaries, in a function with no catch table: live[i] are the registers some path from insns[i]
+  // reads before it writes them. A load writes its register, MOVE reads one and writes one, the operators read their
+  // operands and write R[a], the jumps and the returns read their operand; any other instruction reads every register
+  // (and writes none), so the sets are never too small. The edges are the fallthroughs, the jumps and ENTER's entries;
+  // without a catch table there is no other. (A local may also be read by a block after the return; dead_from asks only
+  // of temporaries, which no block sees.)
+  std::vector<std::vector<bool>> live;
+  // Float locals of a function with one rescue (flt_catch_mode): the same liveness with each protected pc's edge to its
+  // handler, which unbox_local asks of a local at the handler
+  const bool flt_catch = flt_catch_mode(irep, kind, rescue && !ensure && !two && !nest && !mixed && host == nullptr &&
+                                                       regions.size() == 1 && region_at(rt) == nullptr);
+  // (a Float returned from the protected region: the operator at its end, and the region's own request)
+  const std::size_t flt_rret = flt_catch && kind == Kind::Method && !oc.fret.empty() ? flt_ret_region(irep, insns) : SIZE_MAX;
+  const std::string flt_rfret = flt_rret != SIZE_MAX ? flt_region_take(*regions[0]->ctx) : std::string();
+  if ((irep.catches.empty() || flt_catch) && flt_inline()) {
+    const std::size_t n = insns.size();
+    const std::size_t nr = std::max<std::size_t>(irep.nregs, 1) + kRegSlack;
+    std::map<std::size_t, std::size_t> at;
+    for (std::size_t i = 0; i < n; ++i) at[insns[i].pc] = i;
+    std::vector<std::vector<std::size_t>> succ(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      const mrb::Insn &in = insns[i];
+      auto edge = [&](std::size_t pc) {
+        const auto it = at.find(pc);
+        if (it != at.end()) succ[i].push_back(it->second);
+      };
+      if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL ||
+          in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE || in.op == mrb::OP_BREAK || in.op == mrb::OP_STOP)
+        continue;
+      if (in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW) {
+        edge(jump_target(in, s16(in.args.at(0))));
+        continue;
+      }
+      if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) {
+        edge(jump_target(in, s16(in.args.at(1))));
+      }
+      if (in.op == mrb::OP_ENTER) {
+        for (std::size_t j = i + 1; j < n; ++j) {
+          edge(insns[j].pc);
+          if (insns[j].op != mrb::OP_JMP) break;
+        }
+      }
+      for (const mrb::Catch &h : flt_catch ? irep.catches : std::vector<mrb::Catch>()) {
+        if (in.pc >= h.begin && in.pc < h.end) edge(h.target);  // (a raise goes to the handler)
+      }
+      if (i + 1 < n) succ[i].push_back(i + 1);
+    }
+    live.assign(n, std::vector<bool>(nr, false));
+    for (bool more = true; more;) {
+      more = false;
+      for (std::size_t k = n; k-- > 0;) {
+        const mrb::Insn &in = insns[k];
+        std::vector<bool> l(nr, false);
+        for (std::size_t s2 : succ[k]) {
+          for (std::size_t r = 0; r < nr; ++r) l[r] = l[r] || live[s2][r];
+        }
+        const unsigned a = in.args.empty() ? 0 : in.args[0];
+        auto def = [&](unsigned r) { if (r < nr) l[r] = false; };
+        auto use = [&](unsigned r) { if (r < nr) l[r] = true; };
+        if (ext_prefix(in) || in.op == mrb::OP_NOP || in.op == mrb::OP_JMP) {
+        } else if (loads(in.op)) {
+          def(a);
+        } else if (in.op == mrb::OP_MOVE) {
+          def(a);
+          use(in.args.at(1));
+        } else if (float_operator(in.op) || in.op == mrb::OP_EQ) {
+          use(a);
+          use(a + 1);
+        } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI || in.op == mrb::OP_ADDILV || in.op == mrb::OP_SUBILV ||
+                   in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL ||
+                   in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_BREAK) {
+          use(a);
+        } else if (in.op == mrb::OP_RETSELF || in.op == mrb::OP_RETNIL || in.op == mrb::OP_RETTRUE ||
+                   in.op == mrb::OP_RETFALSE || in.op == mrb::OP_STOP) {
+        } else if (flt_window_op(in)) {
+          const RegUse u = flt_reg_use(in);
+          for (unsigned r : u.def) def(r);
+          for (unsigned r : u.use) use(r);
+        } else if (flt_catch && flt_catch_use(in, def, use)) {
+        } else {
+          l.assign(nr, true);
+        }
+        if (l != live[k]) {
+          live[k] = std::move(l);
+          more = true;
+        }
+      }
+    }
+  }
+  // R is written before it is read, from the instruction at j on
+  auto dead_from = [&](std::size_t from, std::size_t j, unsigned R) {
+    if (!live.empty()) return j >= insns.size() || (R < live[j].size() && !live[j][R]);
+    for (; j < insns.size(); ++j) {
+      const mrb::Insn &in = insns[j];
+      if (!plain_pc(from, in.pc) || ext_prefix(in)) return false;
+      const unsigned a = in.args.empty() ? 0 : in.args[0];
+      if (float_operator(in.op) || in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
+        if (a == R || (float_operator(in.op) && a + 1 == R)) return false;
+      } else if (in.op == mrb::OP_MOVE) {
+        if (in.args.at(1) == R) return false;
+        if (a == R) return true;
+      } else if (loads(in.op)) {
+        if (a == R) return true;
+      } else if (flt_window_op(in)) {
+        const RegUse u = flt_reg_use(in);
+        if (reg_in(u.use, R)) return false;
+        if (reg_in(u.def, R)) return true;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  };
+  // Unboxed Float locals (the JIT's unboxed doubles kept across a loop's back edge, MMC's mrb_float2 locals): a local L of
+  // a function with no catch table, which no block reads or sets (no GETUPVAR or SETUPVAR of it in a nested irep), may
+  // keep its Float in a double dL with a bool fL that says it is there (a function-wide pair, made before the first
+  // instruction, so the flag is right on every path whatever the joins). While fL is set, L's slot keeps an older value,
+  // which the collector may still see. The pair is set by a MOVE into L of an operator's unboxed result (float_unbox: the
+  // MOVE is that result's reader) or of another such local, and copied by a MOVE of L into a temporary whose reader is a
+  // Float operator (move_unbox: the temporary is unboxed for it, as an operator's result is). Every other instruction that
+  // may read L boxes it into its slot first (materialize): any instruction but the loads, MOVE, NOP, JMP and the Float and
+  // integer operators boxes them all, and those box the locals they read. A load or another MOVE into L clears fL.
+  const bool local_unbox = flt_inline() && (irep.catches.empty() || flt_catch) && kind != Kind::Class;
+  std::set<std::uint32_t> upvar_regs;  // the registers a nested irep reads or sets
+  if (local_unbox) {
+    std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
+      for (const mrb::Irep &child : ir.reps) {
+        for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+          if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) upvar_regs.insert(in.args.at(1));
+        }
+        scan(child);
+      }
+    };
+    scan(irep);
+  }
+  // (flt_catch_mode: L is dead where each handler starts)
+  auto flt_catch_dead = [&](std::uint32_t L) {
+    for (const mrb::Catch &h : irep.catches) {
+      for (std::size_t i = 0; i < insns.size(); ++i) {
+        if (insns[i].pc == h.target && (live.empty() || L >= live[i].size() || live[i][L])) return false;
+      }
+    }
+    return !live.empty();
+  };
+  auto unbox_local = [&](std::uint32_t L) {
+    return local_unbox && L >= 1 && L < irep.nlocals && upvar_regs.count(L) == 0 && (!flt_catch || flt_catch_dead(L));
+  };
+  // Floats across calls (docs/notes/mrbbc-pathb.md): a GETIV into a temporary whose reader is a Float operator takes the
+  // double of an instance variable that holds one unboxed (emit_getiv's give); a SETIV of an operator's unboxed result keeps
+  // the double in the node (mrbbc_setiv_flt); and the new of a class with a simple initializer (esc_new_fast) of
+  // arguments some of which an operator left unboxed tries the simple new with those doubles first (fnew_site,
+  // emit_fnew_fast), and boxes them for the call's other paths.
+  auto fnew_site = [&](std::size_t j) {
+    const mrb::Insn &in = insns[j];
+    if (in.op != mrb::OP_SEND || !flt_inline() || in.args.at(1) >= irep.syms.size()) return false;
+    const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+    return n >= 1 && n <= 8 && k == 0 && sym_at(irep, in.args.at(1), in.pc) == "new" && sh.methods_named.count("new") == 0 &&
+           sh.defined.count("new") == 0 && sh.struct_sites.count({&irep, in.pc}) == 0 && esc_has_sinit(sh, n) &&
+           in.pc != pend_leave;
+  };
+  // Float items of Arrays (docs/notes/mrbbc-pathb.md): the SETIDX at k may store an operator's unboxed result R[a+2] as an
+  // unboxed item (emit_ary_set_flt) when the inline path runs (ary_index_inline, no []= of the program) and neither R[a+2] nor
+  // R[a] (where SETIDX leaves its value) is read after it before it is written; fset_move: the MOVE at j copies an operator's
+  // result into a temporary T that only such a SETIDX reads next, as `w[j] += x` does, across instructions that neither read
+  // nor write T. Only an operator's result: it has no box, so the item's box, made when a read needs a value, is its only
+  // one (a local's Float may have one already).
+  auto fset_at = [&](std::size_t k) {
+    const mrb::Insn &in = insns[k];
+    if (in.op != mrb::OP_SETIDX || !flt_inline() || !ary_index_inline() || sh.defined.count("[]=") != 0 ||
+        sh.native_names.count("[]=") != 0)
+      return false;
+    const unsigned a = in.args.at(0);
+    return a >= irep.nlocals && dead_from(in.pc, k + 1, a) && dead_from(in.pc, k + 1, a + 2);
+  };
+  auto fset_move = [&](std::size_t j) {
+    const mrb::Insn &mv = insns[j];
+    if (mv.op != mrb::OP_MOVE || mv.args.at(0) < irep.nlocals || mv.args.at(0) == mv.args.at(1)) return false;
+    const unsigned T = mv.args.at(0);
+    for (std::size_t k = j + 1; k < insns.size(); ++k) {
+      const mrb::Insn &in = insns[k];
+      if (!plain_pc(mv.pc, in.pc) || ext_prefix(in)) return false;
+      const unsigned a = in.args.empty() ? 0 : in.args[0];
+      if (in.op == mrb::OP_SETIDX && a + 2 == T) return fset_at(k);
+      if (in.op == mrb::OP_MOVE) {
+        if (a == T || in.args.at(1) == T) return false;
+      } else if (loads(in.op)) {
+        if (a == T) return false;
+      } else if (flt_window_op(in)) {
+        const RegUse u = flt_reg_use(in);
+        if (reg_in(u.use, T) || reg_in(u.def, T)) return false;
+      } else {
+        return false;
+      }
+    }
+    return false;
+  };
+  // The index of the instruction after insns[idx] that reads its register R (the operator's result, or the temporary a MOVE
+  // wrote), when that reader may take R unboxed: a Float operator in the same straight-line code, after which R is written
+  // before it is read again, or (to_local) a MOVE of R into a local that unbox_local allows, with the same condition after
+  // it. SIZE_MAX otherwise.
+  // Wider Float returns (flt_ret_wide): a JMP to a RETURN of a temporary, and the fallthrough into such a RETURN that a jump
+  // lands on, are the return itself (fret_fold) where an unboxed value reaches them
+  const FretFold fret_fold(insns, irep, landing, kind == Kind::Method && !oc.fret.empty());
+  // A RETURN of R[r - 1] folded into a jump or a fallthrough (FretFold): given when the value is unboxed there
+  auto fret_fold_emit = [&](Ctx &c, unsigned r) {
+    if (r == 0 || &c != &oc) return false;
+    const auto u = unboxed.find(r - 1);
+    if (u == unboxed.end()) return false;
+    emit_fret_give(c, oc.fret, c.reg(r - 1), u->second);
+    unboxed.erase(u);
+    emit_return(c, SIZE_MAX, c.reg(r - 1));
+    return true;
+  };
+  // Float arguments passed unboxed (spec_farg_site): the call at j may pass its argument R as a double
+  auto farg_at = [&](std::size_t j, unsigned R) {
+    return insns[j].pc != pend_leave && vsites.calls.count(j) == 0 && spec_farg_site(oc, insns[j], tyf[j], R);
+  };
+  auto unboxed_reader = [&](std::size_t idx, unsigned R, bool to_local, bool ops_only = false) -> std::size_t {
+    const mrb::Insn &p = insns[idx];
+    const bool fset_prod = !ops_only && (p.op == mrb::OP_ADD || p.op == mrb::OP_SUB || p.op == mrb::OP_MUL ||
+                                         p.op == mrb::OP_DIV);  // (Float items of Arrays: fset_at)
+    for (std::size_t j = idx + 1; j < insns.size(); ++j) {
+      const mrb::Insn &in = insns[j];
+      if (!ops_only && fret_fold.fall(j, oc.esc) == R + 1) return j;  // (flt_ret_wide)
+      if (!ops_only && idx == flt_rret && j == idx + 1 && p.args.at(0) == R) return j;  // (flt_ret_region)
+      if (!plain_pc(p.pc, in.pc) || ext_prefix(in)) return SIZE_MAX;
+      const unsigned a = in.args.empty() ? 0 : in.args[0];
+      if (float_operator(in.op)) {
+        if (a == R) return j;                       // the reader writes R too
+        if (a + 1 == R) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
+      } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
+        if (a == R) return SIZE_MAX;
+      } else if (in.op == mrb::OP_MOVE) {
+        if (to_local && in.args.at(1) == R && a != R && unbox_local(a)) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
+        if (fset_prod && in.args.at(1) == R && fset_move(j)) return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
+        if (a == R || in.args.at(1) == R) return SIZE_MAX;
+      } else if (loads(in.op)) {
+        if (a == R) return SIZE_MAX;
+      } else if (in.op == mrb::OP_SETIV && a == R && !g_no_ic && !ops_only) {
+        return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;  // (Floats across calls)
+      } else if (fset_prod && in.op == mrb::OP_SETIDX && a + 2 == R && fset_at(j)) {
+        return j;  // (Float items of Arrays)
+      } else if (!ops_only && fnew_site(j) && R > a && R <= a + (in.args.at(2) & 0x0f)) {
+        return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
+      } else if (!ops_only && in.op == mrb::OP_SETUPVAR && a == R && kind == Kind::Block &&
+                 !pvf_frame(sh, irep, in).empty()) {  // (Float upvars: pvf_set)
+        const bool ret = j + 1 < insns.size() && insns[j + 1].op == mrb::OP_RETURN && insns[j + 1].args.at(0) == R &&
+                         plain_pc(p.pc, insns[j + 1].pc);
+        return ret || dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;
+      } else if (!ops_only && farg_at(j, R)) {
+        return dead_from(p.pc, j + 1, R) ? j : SIZE_MAX;  // (Float arguments passed unboxed)
+      } else if (flt_window_op(in)) {
+        const RegUse u = flt_reg_use(in);
+        if (reg_in(u.use, R) || reg_in(u.def, R)) return SIZE_MAX;
+      } else if (in.op == mrb::OP_RETURN && !oc.fret.empty() && a == R && !ops_only && region_at(in.pc) == nullptr) {
+        return j;  // a method that gives its Float unboxed when asked (flt_ret)
+      } else if (!ops_only && fret_fold.jump(j, oc.esc) == R + 1) {
+        return j;  // (flt_ret_wide)
+      } else {
+        return SIZE_MAX;
+      }
+    }
+    return SIZE_MAX;
+  };
+  auto float_unbox = [&](std::size_t idx) {
+    const unsigned R = insns[idx].args.at(0);
+    if (!flt_inline() || R < irep.nlocals) return false;
+    return unboxed_reader(idx, R, true) != SIZE_MAX;
+  };
+  // Floats returned unboxed (flt_ret): a call without a block of a name some body of which may give its Float unboxed,
+  // whose value (a temporary) a Float operator reads as an operator's result would be read (float_unbox)
+  // (kFretMeth: a body of the name may give its Float, which any of these readers takes; kFretAcc: an attr_reader of the name
+  // gives the double of an instance variable, only to a Float operator, so that the variable's own box, made when another
+  // read needs a value, is the only box of that Float, as mruby's Floats are the same object when they are equal)
+    auto fret_site = [&](std::size_t idx) -> int {
+    const mrb::Insn &in = insns[idx];
+    if (in.op != mrb::OP_SEND && in.op != mrb::OP_SSEND && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SSEND0) return 0;
+    if (!flt_inline() || in.args.at(0) < irep.nlocals || in.args.at(1) >= irep.syms.size()) return 0;
+    const auto named = sh.methods_named.find(sym_at(irep, in.args.at(1), in.pc));
+    if (named == sh.methods_named.end() || named->first == "initialize") return 0;
+    bool meth = false, acc = false;
+    for (int m : named->second) {
+      const auto a = sh.accessors.find(m);
+      meth = meth || fret_target(sh, m);
+      acc = acc || fret_reader(sh, m);  // (Float readers)
+      acc = acc || (a != sh.accessors.end() && !a->second.second && !g_no_ic);
+    }
+    int out = 0;
+    if (meth && unboxed_reader(idx, in.args.at(0), true) != SIZE_MAX) out |= kFretMeth;
+    if (acc && unboxed_reader(idx, in.args.at(0), false, true) != SIZE_MAX) out |= kFretAcc;
+    return out;
+  };
+  auto getiv_site = [&](std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    return in.op == mrb::OP_GETIV && flt_inline() && !g_no_ic && in.args.at(0) >= irep.nlocals &&
+           unboxed_reader(idx, in.args.at(0), false, true) != SIZE_MAX;
+  };
+  // Float items of Arrays: a GETIDX or GETIDX0 into a temporary whose reader is a Float operator takes the double of an
+  // unboxed item (emit_ary_fitem's give), only to such an operator, as for an instance variable
+  auto fidx_site = [&](std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    return (in.op == mrb::OP_GETIDX || in.op == mrb::OP_GETIDX0) && sh.fitems && flt_inline() && ary_index_inline() &&
+           sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0 && in.args.at(0) >= irep.nlocals &&
+           unboxed_reader(idx, in.args.at(0), false, true) != SIZE_MAX;
+  };
+  // the locals that may hold an unboxed Float (the MOVEs into them that carry one), each with its double and its flag
+  std::set<std::uint32_t> flt_locals;
+  for (std::size_t i = 0; local_unbox && i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    const bool arith = in.op == mrb::OP_ADD || in.op == mrb::OP_SUB || in.op == mrb::OP_MUL || in.op == mrb::OP_DIV;
+    if (arith ? !float_unbox(i) : (fret_site(i) & kFretMeth) == 0) continue;
+    const std::size_t j = unboxed_reader(i, in.args.at(0), true);
+    if (insns[j].op == mrb::OP_MOVE && unbox_local(insns[j].args.at(0))) flt_locals.insert(insns[j].args.at(0));
+  }
+  const bool fpin = kind == Kind::Block && flt_blk(sh, irep).fpin;  // (Float block results: inject's accumulator in R1)
+  if (fpin && !unbox_local(1)) throw std::runtime_error("internal: the accumulator of " + fname + " is not an unboxed local");
+  if (fpin) flt_locals.insert(1);
+  const std::vector<unsigned> fparams = spec_farg_params(sh, irep, kind);  // (Float arguments passed unboxed)
+  for (unsigned i : fparams) {
+    if (!unbox_local(i)) throw std::runtime_error("internal: parameter " + std::to_string(i) + " of " + fname + " is not unboxed");
+    flt_locals.insert(i);
+  }
+  for (bool more = !flt_locals.empty(); more;) {
+    more = false;
+    for (const mrb::Insn &in : insns) {
+      if (in.op == mrb::OP_MOVE && flt_locals.count(in.args.at(1)) != 0 && unbox_local(in.args.at(0)) &&
+          flt_locals.insert(in.args.at(0)).second)
+        more = true;
+    }
+  }
+  // (made at the very start of the body, before anything that may jump into it)
+  std::map<std::uint32_t, Unboxed> flt_local;
+  std::string pairs;
+  for (std::uint32_t L : flt_locals) {
+    const Unboxed u{oc.fresh(), oc.fresh()};
+    pairs += "  (let " + u.d + " double (i2f double (const " + wty() + " 0)))\n";
+    pairs += "  (let " + u.flag + " bool (const bool 0))\n";
+    flt_local[L] = u;
+  }
+  if (fpin) pairs += flt_fpin_take(oc, flt_local.at(1));
+  pairs += spec_farg_take(oc, flt_local, fparams);
+  if (!pairs.empty()) {
+    const std::string prologue = oc.body.str();
+    oc.body.str(std::string());
+    oc.body << pairs << prologue;
+  }
+  // (flt_catch_mode: each function, the region's too, has its own pairs; flt_local is the pairs of the code being lowered)
+  std::map<const Ctx *, std::map<std::uint32_t, Unboxed>> flt_ctx_pairs;
+  if (flt_catch && !flt_local.empty()) flt_ctx_pairs = flt_catch_pairs(oc, regions, flt_local);
+  auto flt_switch = [&](const Ctx &x) {
+    if (const auto it = flt_ctx_pairs.find(&x); it != flt_ctx_pairs.end()) flt_local = it->second;
+  };
+  // Objects that do not escape (esc_plan): the flags and the epoch, at the very start too
+  EscPlan esc = esc_plan(sh, irep, oc);
+  if (!esc.prologue.empty()) {
+    const std::string prologue = oc.body.str();
+    oc.body.str(std::string());
+    oc.body << esc.prologue << prologue;
+    oc.esc = &esc;
+  }
+  StkPlan stk = stk_plan(sh, irep, oc);  // Objects kept on the stack (stk_plan)
+  if (!stk.prologue.empty() || !stk.news.empty() || !stk.sites.empty() || !stk.pre.empty() || !stk.srets.empty()) {
+    const std::string prologue = oc.body.str();
+    oc.body.str(std::string());
+    oc.body << stk.prologue << prologue;
+    oc.stk = &stk;
+  }
+  // a MOVE of an unboxed local into a temporary that a Float operator reads (unboxed_reader)
+  auto move_unbox = [&](std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    return in.op == mrb::OP_MOVE && flt_local.count(in.args.at(1)) != 0 && in.args.at(0) >= irep.nlocals &&
+           unboxed_reader(idx, in.args.at(0), false) != SIZE_MAX;
+  };
+  const std::map<std::uint32_t, std::vector<std::uint32_t>> flt_partners =
+      spec_farg_partners(flt_local_partners(insns, flt_local), fparams);
+  // boxes the Float of a local whose flag is set into its slot
+  auto materialize = [&](Ctx &c, std::uint32_t L) {
+    const auto it = flt_local.find(L);
+    if (it == flt_local.end()) return;
+    if (reg_in(fparams, L)) return c.line(spec_farg_materialize(c, L, it->second));  // (Float arguments passed unboxed)
+    c.line("(if " + it->second.flag + " (then " + flt_local_box(c, L, it->second.d, flt_partners) + " (set " +
+           it->second.flag + " (const bool 0))");
+    flt_local_share(c, L, it->second.d, flt_partners, flt_local);
+    c.line("))");
+  };
+  // (flt_catch_mode) a protect call, or a region's exit, boxes the locals of the function it is in
+  // (only the locals live at the pc it goes on at: the region's first, or an exit's target)
+  auto flt_region_edge = [&](Ctx &x, std::size_t to) {
+    if (flt_ctx_pairs.empty()) return;
+    flt_switch(x);
+    std::size_t k = 0;
+    while (k < insns.size() && insns[k].pc != to) ++k;
+    for (const auto &e : flt_local) {
+      if (k >= insns.size() || live.empty() || e.first >= live[k].size() || live[k][e.first]) materialize(x, e.first);
+    }
+  };
+  // Float upvars of blocks (pvf_all): this body's pvf locals, whose slot may hold a private box
+  const std::set<std::uint32_t> *pvf_own = nullptr;
+  if (const auto &pa = pvf_all(sh); pa.find(&irep) != pa.end()) pvf_own = &pa.at(&irep);
+  // (the SETUPVAR whose register the RETURN right after it gives: its index, the slot's address and the double)
+  std::size_t pvf_pend = SIZE_MAX;
+  std::string pvf_pend_slot;
+  std::size_t pvf_held_until = SIZE_MAX;  // (the Float operator that reads a GETUPVAR's private box: Ctx::pvf_held)
+  // a GETUPVAR or SETUPVAR of a pvf local: true when lowered here
+  auto pvf_upvar = [&](Ctx &x, std::size_t idx) {
+    const mrb::Insn &in = insns[idx];
+    const std::string fr = kind == Kind::Block ? pvf_frame(sh, irep, in) : std::string();
+    if (fr.empty()) return false;
+    const unsigned R = in.args.at(0);
+    const std::string p = x.fresh();
+    x.line("(let " + p + " (ptr unsigned_char) (offset " + fr + " " + num(kV() * static_cast<long long>(in.args.at(1))) + "))");
+    if (in.op == mrb::OP_GETUPVAR) {
+      unboxed.erase(R);
+      x.line("(copy " + vsize() + " " + x.reg(R) + " " + p + ")");
+      const std::size_t j = unboxed_reader(idx, R, false, true);
+      if (j != SIZE_MAX) {  // a Float operator reads it: the box stays private unless an operator takes its slow path
+        x.pvf_held = x.reg(R);
+        pvf_held_until = j;
+      } else {
+        x.line("(eval (call void &\"mrbbc_pvf_expose\" " + x.reg(R) + "))");
+      }
+      return true;
+    }
+    const auto u = unboxed.find(R);
+    if (u == unboxed.end()) {
+      x.line("(copy " + vsize() + " " + p + " " + x.reg(R) + ")");
+      return true;
+    }
+    x.line("(if " + u->second.flag + " (then");
+    pvf_set(x, p, u->second.d);
+    x.line(") (else " + pvf_word_copy(x, p, x.reg(R)) + "))");
+    if (idx + 1 < insns.size() && insns[idx + 1].op == mrb::OP_RETURN && insns[idx + 1].args.at(0) == R) {
+      pvf_pend = idx + 1;
+      pvf_pend_slot = p;
+    } else {
+      unboxed.erase(u);
+    }
+    return true;
+  };
+  // the RETURN right after such a SETUPVAR: asked (c.fret, a loop of flt_blk), the double; for a caller that drops the value
+  // (the word 8 in the ret slot, pvf_drops), nothing (the register's older value is returned); else the slot's box, which
+  // the value exposes
+  auto pvf_return = [&](Ctx &x, std::size_t idx) {
+    if (idx != pvf_pend) return;
+    pvf_pend = SIZE_MAX;
+    const unsigned R = insns[idx].args.at(0);
+    const auto u = unboxed.find(R);
+    if (u == unboxed.end()) return;
+    const std::string drop = x.fresh(), dw = load_word(x, "%0");
+    x.line("(let " + drop + " bool (eq " + wty() + " " + dw + " " + wconst(8) + "))");
+    std::string own = "(if " + drop + " (then) (else " + pvf_word_copy(x, x.reg(R), pvf_pend_slot) +
+                      " (eval (call void &\"mrbbc_pvf_expose\" " + x.reg(R) + "))))";
+    if (!x.fret.empty() && &x == &oc) {
+      const std::string asked = x.fresh();
+      x.line("(let " + asked + " bool (ne long " + x.fret + " (const long 0)))");
+      own = "(if " + asked + " (then (eval (call void &\"mrbbc_fret_give\" " + u->second.d + "))) (else " + own + "))";
+    }
+    x.line("(if " + u->second.flag + " (then " + own + "))");
+    unboxed.erase(u);
+  };
+  // the body's own reads of its pvf locals copy the value out: each makes the box an ordinary Float first
+  auto pvf_expose_reads = [&](Ctx &x, const mrb::Insn &in, const std::set<std::uint32_t> &own) {
+    if (ext_prefix(in)) return;
+    const RegUse u = reg_use(in);
+    for (std::uint32_t L : own) {
+      if (u.all || reg_in(u.use, L)) x.line("(eval (call void &\"mrbbc_pvf_expose\" " + x.reg(L) + "))");
+    }
+  };
+  // Literal arrays that do not escape (AryFuse): the ARRAY or ARRAY2 at idx (n > 0 values into R[a]) whose only use is
+  //  - send: a blockless zero-argument min, max, sum, first, last, size, length or empty? of R[a] right after it, which
+  //    writes R[a], when the program, its gems and its native methods define no method of that name: the call is the
+  //    builtin's, which runs no program code and keeps no reference to the array;
+  //  - near: a GETIDX of R[a] after one instruction that sets the index R[a+1]: a LOADI of a small integer (konst, k) or a
+  //    MOVE from another register than R[a];
+  //  - far: a GETIDX of R[a] (at insns[at]) after up to 16 instructions that neither read nor write R[a] (R[a] a temporary,
+  //    which no block sees): moves, loads, arithmetic, blockless sends, GETIDX and ARRAY on registers above R[a].
+  // GETIDX of an Array runs no program code (mrbbc_getidx). In every case the call or the GETIDX is at a plain pc (no jump
+  // lands there, no protected region starts there, not the ensure clause's exit).
+  auto ary_fuse = [&](std::size_t idx) {
+    AryFuse f;
+    const mrb::Insn &in = insns[idx];
+    if (in.op != mrb::OP_ARRAY && in.op != mrb::OP_ARRAY2) return f;
+    const unsigned a = in.args.at(0), n = in.op == mrb::OP_ARRAY ? in.args.at(1) : in.args.at(2);
+    if (n == 0 || idx + 1 >= insns.size()) return f;
+    auto plain = [&](const mrb::Insn &m) { return plain_pc(in.pc, m.pc) && m.pc != pend_leave && !ext_prefix(m); };
+    const mrb::Insn &nx = insns[idx + 1];
+    if ((nx.op == mrb::OP_SEND0 || (nx.op == mrb::OP_SEND && nx.args.at(2) == 0)) && nx.args.at(0) == a && plain(nx)) {
+      static const std::set<std::string> fused = {"min", "max", "sum", "first", "last", "size", "length", "empty?"};
+      const std::string name = sym_at(irep, nx.args.at(1), nx.pc);
+      if (fused.count(name) != 0 && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
+          (!sh.gems || sh.gems->tokens(name).empty())) {
+        f.kind = AryFuse::kSend;
+        f.name = name;
+        f.at = idx + 1;
+      }
+      return f;
+    }
+    if (idx + 2 < insns.size() && plain(nx)) {
+      const mrb::Insn &gx = insns[idx + 2];
+      long long k = 0;
+      const bool konst = loadi_value(nx, k) && nx.args.at(0) == a + 1;
+      const bool moved = nx.op == mrb::OP_MOVE && nx.args.at(0) == a + 1 && nx.args.at(1) != a;
+      if ((konst || moved) && gx.op == mrb::OP_GETIDX && gx.args.at(0) == a && plain(gx)) {
+        f.kind = AryFuse::kNear;
+        f.at = idx + 2;
+        f.konst = konst;
+        f.k = k;
+        return f;
+      }
+    }
+    if (a < irep.nlocals) return f;
+    for (std::size_t j = idx + 1; j < insns.size() && j <= idx + 17; ++j) {
+      const mrb::Insn &m = insns[j];
+      if (!plain(m) || m.args.empty()) return f;
+      const unsigned u = m.args[0];
+      if (m.op == mrb::OP_GETIDX && u == a) {
+        if (j > idx + 1) {
+          f.kind = AryFuse::kFar;
+          f.at = j;
+        }
+        return f;
+      }
+      bool ok = false;
+      switch (m.op) {
+        case mrb::OP_MOVE: ok = u != a && m.args.at(1) != a; break;
+        case mrb::OP_ADDI: case mrb::OP_SUBI: ok = u != a; break;
+        case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_EQ: case mrb::OP_LT:
+        case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE:
+          ok = u != a && u + 1 != a;
+          break;
+        case mrb::OP_SEND0: case mrb::OP_SEND: case mrb::OP_SSEND0: case mrb::OP_SSEND: case mrb::OP_GETIDX: ok = u > a; break;
+        case mrb::OP_ARRAY: ok = u > a; break;
+        case mrb::OP_ARRAY2: ok = u > a && m.args.at(1) > a; break;
+        default: ok = loads(m.op) && u != a; break;
+      }
+      if (!ok) return f;
+    }
+    return f;
+  };
+  std::map<std::size_t, std::pair<std::string, unsigned>> far_getidx;  // a far GETIDX's pc -> the slot of its items, n
+  // A self call at idx whose value is only destructured right after into n >= 2 values (multi_ret): the AREFs of R[a] for
+  // 0 .. n-1 at plain pcs, none writing R[a] .. R[a+n-1] (temporaries), which are then written before they are read in the
+  // straight-line code after them (moves, loads, sends above them). Returns n (0 for none) and in ids the numbers of the
+  // methods of the name whose bodies give n values.
+  auto mret_site = [&](std::size_t idx, const std::string &name, std::set<int> &ids) -> unsigned {
+    const mrb::Insn &in = insns[idx];
+    if (in.op != mrb::OP_SSEND || (in.args.at(2) >> 4) != 0) return 0;
+    const unsigned a = in.args.at(0);
+    if (a < irep.nlocals) return 0;
+    unsigned nv = 0;
+    std::size_t j = idx + 1;
+    for (; j < insns.size() && insns[j].op == mrb::OP_AREF && insns[j].args.at(1) == a && insns[j].args.at(2) == nv; ++j) {
+      if (!plain_pc(in.pc, insns[j].pc) || insns[j].pc == pend_leave) return 0;
+      ++nv;
+    }
+    if (nv < 2 || a + nv > frame_regs) return 0;
+    for (std::size_t q = idx + 1; q < j; ++q) {
+      if (insns[q].args.at(0) < a + nv && insns[q].args.at(0) >= a) return 0;
+    }
+    std::set<unsigned> live;
+    for (unsigned r = a; r < a + nv; ++r) live.insert(r);
+    for (; j < insns.size() && !live.empty(); ++j) {
+      const mrb::Insn &m = insns[j];
+      if (!plain_pc(in.pc, m.pc) || ext_prefix(m) || m.args.empty()) return 0;
+      const unsigned u = m.args[0];
+      if (m.op == mrb::OP_MOVE) {
+        if (live.count(m.args.at(1)) != 0) return 0;
+      } else if (m.op == mrb::OP_SEND || m.op == mrb::OP_SEND0 || m.op == mrb::OP_SSEND || m.op == mrb::OP_SSEND0) {
+        const bool has_c = m.op == mrb::OP_SEND || m.op == mrb::OP_SSEND;
+        const unsigned na = has_c ? (m.args.at(2) & 0x0f) : 0, nk = has_c ? (m.args.at(2) >> 4) : 0;
+        const unsigned lo = m.op == mrb::OP_SEND || m.op == mrb::OP_SEND0 ? u : u + 1;
+        const unsigned hi = u + (na == 15 ? 1 : na) + (nk == 15 ? 1 : 2 * nk) + 1;
+        for (unsigned r : live) {
+          if (r >= lo && r <= hi) return 0;
+        }
+      } else if (!loads(m.op)) {
+        return 0;
+      }
+      live.erase(u);
+    }
+    if (!live.empty()) return 0;
+    auto named = sh.methods_named.find(name);
+    if (named == sh.methods_named.end()) return 0;
+    for (int m : named->second) {
+      if (m < g_method_base || m >= method_end(sh) || method_body(sh, m) == nullptr) continue;
+      if (sh.accessors.count(m) != 0 || sh.pruned.count(method_body(sh, m)) != 0) continue;
+      if (multi_ret(sh, *method_body(sh, m)) == nv) ids.insert(m);
+    }
+    return ids.empty() ? 0 : nv;
+  };
+  std::map<std::size_t, unsigned> mret_arefs;  // an AREF of a multi_ret site's value -> its register (R[a+k])
+  // a forwarding call of a rest parameter that is not made (vrest_plan): lowered with the count, then checked
+  // (vrest_send_ok); when its lowering read the splat another way, it is lowered again after making the Array
+  std::size_t vr_site = SIZE_MAX, vr_slots = 0;
+  std::string::size_type vr_pos = 0;
+  std::set<std::size_t> vr_failed;
+  auto vrest_step = [&](std::size_t idx) {
+    if (vr_site != SIZE_MAX) {
+      const std::string text = oc.body.str();
+      const bool ok = vrest_send_ok(oc, text.substr(vr_pos), vrest.splat_send.at(insns[vr_site].pc));
+      oc.vrest_x = 0;
+      const std::size_t site = vr_site;
+      vr_site = SIZE_MAX;
+      if (!ok) {
+        oc.body.str(text.substr(0, vr_pos));
+        oc.body.seekp(0, std::ios_base::end);
+        oc.slots.resize(vr_slots);
+        vr_failed.insert(insns[site].pc);
+        idx = site;
+      }
+    }
+    if (idx < insns.size() && vrest.splat_send.count(insns[idx].pc) != 0 && vr_failed.count(insns[idx].pc) == 0) {
+      vr_site = idx;
+      vr_pos = oc.body.str().size();
+      vr_slots = oc.slots.size();
+      oc.vrest_x = vrest.splat_send.at(insns[idx].pc);
+      oc.vrest_used = false;
+    }
+    return idx;
+  };
+  // the plans lower_insn reads, tied once (lower_insn binds them in this order)
+  auto plans = std::tie(ary_fuse, base_exit_ok, blk_flow, clause_end, clause_starts_at, clo_reuse, def_run, def_run_end, dm_body, elided_pc, emit_direct_self_def, emit_pending_exit, emit_pops, emit_protect, emit_protect_nested, emit_return, ends, ens, ensure, ensure_at, ensure_end, ensure_errinfo_unknown, ensure_pops, ensure_raise, esc, far_getidx, farg_at, farg_src, fidx_site, float_operator, float_unbox, flt_local, flt_region_edge, flt_rfret, flt_rret, flt_switch, fname, fnew_site, fparams, fpin, frame_regs, fret_fold, fret_fold_emit, fret_site, fset_move, fused_ctx, fused_pc, fused_var, getiv_site, hc, host, insns, irep, iter_blocks, iter_sites, kind, known, landing, lit_code, lit_run_end, live_nil, loads, make_run_stops, materialize, mixed, mname, move_unbox, mret_arefs, mret_site, nest, ntok, oc, opt, pend_leave, pend_leave_check, pend_targets, pops, pr, pvf_expose_reads, pvf_held_until, pvf_own, pvf_return, pvf_upvar, reg2, reg_overwritten, region_at, regions, rescue, rt, run_stops, self_copy, sh, single, starts, strlit_eq_idx, strlit_frozen, strlit_item, strlit_len, two, two_pcs, ty_of, tyf, unboxed, unknown_rt, ver, vr_failed, vrest, vsites, xclause_at);
+  for (std::size_t idx = 0; idx < insns.size(); ++idx) {
+    if (vrest.on) idx = vrest_step(idx);
+    lower_insn(plans, idx);
   }
   if (vrest.on && vrest_step(insns.size()) != insns.size()) {
     throw std::runtime_error("malformed: the forwarding call of " + fname + " ends the body");
