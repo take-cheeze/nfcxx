@@ -21,8 +21,8 @@ static MV cpx_new(MV re, MV im) {
   MCpx *c;
   gc_protect(&im);
   c = gc_alloc(GC_CPX, sizeof *c);
-  c->re = re;
-  c->im = im;
+  mv_store_counted(&c->re, re);
+  mv_store_counted(&c->im, im);
   HDR(c)->frozen = 1;
   gc_unprotect(mark);
   return ptr_value(MRBBC_CPX, c);

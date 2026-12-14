@@ -725,7 +725,7 @@ consume call does not implicitly drop a possibly absent value; guard correlation
 remain unsupported. Passing an exclusive loan alone does not establish ownership for consumption.
 
 This stage supports direct symbols, void/scalar results or the returned aliases below, and bounded local argument effects.
-Indirect/variadic calls, uncontracted pointer/reference or aggregate returns, unknown external targets, retained
+Indirect calls, variadic calls without a variadic contract (see "Variadic calls"), uncontracted pointer/reference or aggregate returns, unknown external targets, retained
 borrows, heap/deallocation effects, hidden globals/pointees, and potentially throwing calls remain
 refused. A native test links small C helpers and observes actual initialization/read/mutation/
 consumption results. It demonstrates call execution and state propagation, not general destructor
@@ -750,7 +750,7 @@ summary.
 A summary in an `--effects` file that the module cannot state, such as one over a `long double` in a module that
 never uses that type, is dropped. A call the module makes to such a function is refused at the call, as it would be
 with no file; a malformed file is still an error. A function that takes a pointer of unknown size (`memcpy`),
-is variadic (`printf`), or keeps a pointer (`pthread_create`) has no such summary. Neither does one that returns
+is variadic (`printf`, which has a summary in `pathb-stdio.effects`, see "Variadic calls"), or keeps a pointer (`pthread_create`) has no such summary. Neither does one that returns
 storage of unknown provenance (`malloc`, `__errno_location`), since the checker cannot name what it returns. `sqrt` and the
 conversions are left out because they set `errno`, which is global. `strlen`, `strcmp`, `memcmp` and libstdc++'s
 `const char*` throw helpers have summaries in `scripts/pathb-string.effects`, under "String and counted reads" below.
@@ -816,6 +816,57 @@ Their argument is read as a string, and the exception keeps only a copy of it. T
 
 Not covered: `memcpy`, `strcpy` and other writes through an unknown extent, the variadic `printf` family, and a string read from a
 pointer the checker cannot name (a value returned by an uncontracted call). Those remain refused.
+
+### Variadic calls (`pathb-stdio.effects`)
+
+A variadic callee has a closed summary whose last argument is `(variadic)`, and whose fixed arguments are
+described as usual:
+
+```text
+(call-effects "printf" (returns int) (nothrow) (noescape) (closed)
+  (args (external char) (variadic)))
+```
+
+The call carries `(variadic N)` after its callee, N being its named arguments. N must equal the contract's
+fixed count (a mismatch is malformed IR), and a variadic contract needs the marker. `(external TYPE)` is a pointer
+the callee reads through whose extent the contract does not state, here printf's format. Only external memory
+qualifies: the pointer's origin must be exactly external (a literal, a global address, a parameter), so a local
+buffer, a pointer of unknown provenance, or one into an ended scope is refused. Its `TYPE` must be a scalar.
+
+Each tail argument (after the named ones) is checked by its IR type, which the frontend writes on the operand: a
+constant's `const` type, a register's `let` type, or a symbol's address, which is a pointer. The rule:
+
+- A **pointer** (a symbol address, a `null`, or a typed pointer operand) must name only external memory. A local
+  place, a local through an ended scope, or unknown provenance is refused.
+- A **scalar** (a value of a primitive ABI class) must carry no provenance. It is then a value, as in a `value`
+  contract.
+- Anything else (an aggregate, an `sret`/`byval` form, a register of no single type) is refused.
+
+Why this is sound for printf. printf touches memory only through its format (read to the NUL), through a `%s`/`%ls`
+tail (read), and through a `%n` tail (write). It never dereferences a `%d`, `%p` or `%f` argument. The checker
+cannot see which conversion the format selects, so every pointer tail must be external, and the format must be
+external. An external pointer names no checked local: a store of a local's address into external memory is
+refused (the escape rule), and an integer cannot be made from a local's address in checked code (a pointer-to-
+integer conversion is refused). So no tail, whatever the conversion, reaches a local place that the call's
+arguments do not name. The fixtures `tests/pathb-borrow/variadic/*.cpp` cover each rule: a literal, scalars, and
+external globals are accepted (`scalars.cpp`); a local `%s` tail, a local `%n` tail, a local format, a pointer
+into an ended scope, and a pointer-to-integer conversion are refused; an uninitialized scalar tail is an error.
+
+The summary is `closed` as the checker reads it: no access to local storage except through the arguments. The
+literal reading is not met, since stdout's buffer is a hidden global that printf writes. That access reaches no
+local for the reason above, and a function with a verified summary that calls printf still reports the external
+access as `contract-not-closed`, so no closed summary is inferred for such a function.
+
+Trust assumption: a scalar tail is taken to hold no pointer. The checker does not model type punning through
+memory ("Typed loads, stores, and value transfers"), so an integer that a program reads from memory holding a
+local's address would escape the rule. A format that reads a scalar as a pointer is a type confusion, which the
+rule shares with every `value` contract. Whether that boundary is acceptable for printf is an open decision.
+
+Still refused: a defined variadic function (an `(ellipsis)` parameter), since its body reads a `va_list` the
+checker does not describe; a pointer loaded from memory, which is `unknown` even when it comes from a global; a
+format held in a local buffer (the NUL-terminated extent needs the unsized-pointer contract, which is future
+work); a variadic callee reached through a pointer; and a variadic contract that returns an alias. A defined
+function is never checked against a variadic or `external` summary.
 
 ## Returned alias loans
 

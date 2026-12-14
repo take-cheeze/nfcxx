@@ -554,8 +554,12 @@ class BorrowCallEffects
         raise refused, 'call effects support only void or scalar results'
       end
       args = f[6].drop(1)
+      # (variadic) last: the tail after the named arguments (scripts/pathb-borrowck.rb, BorrowCallEffects).
+      variadic = args.last.is_a?(Array) && args.last.length == 1 && (args.last[0] == 'variadic')
+      args = args[0...-1] if variadic
+      raise refused, 'variadic calls cannot return aliases' if variadic && f[2].length > 2
       args.each do |arg|
-        unless arg.is_a?(Array) && %w[value read write init consume byval byval-deep cstr counted].include?(arg[0]) &&
+        unless arg.is_a?(Array) && %w[value read write init consume byval byval-deep cstr counted external].include?(arg[0]) &&
                arg.length == (arg[0] == 'counted' ? 3 : 2)
           raise bad, 'call argument effect form'
         end
@@ -567,6 +571,10 @@ class BorrowCallEffects
         elsif %w[cstr counted].include?(arg[0])
           # A string or counted read is through a pointer to a one-byte character type; its extent is not in the type.
           raise refused, 'string effects require a character argument' unless %w[char signed_char unsigned_char].include?(ty)
+        elsif arg[0] == 'external'
+          unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
+            raise refused, 'external effects require scalar pointees'
+          end
         elsif ty.is_a?(Array) && ty[0] == 'struct' && !layouts.lookup(ty)
           raise refused, 'call aggregate effects require semantic layouts'
         else
