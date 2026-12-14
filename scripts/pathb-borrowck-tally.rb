@@ -4,6 +4,7 @@
 #   plain   no options
 #   infer   --infer-loan-ends --infer-summaries
 #   effects infer, plus --effects scripts/pathb-runtime.effects --effects scripts/pathb-libc.effects
+#           --effects scripts/pathb-string.effects
 #   emitted effects, plus --emitted-only (the functions the QBE emitter keeps)
 # Prints, per mode, the count of each exit status (0 accepted, 1 error, 2 malformed, 3 refused) and of each refusal
 # message (digits folded). The checker stops at its first refusal, so a message is the first one in the program.
@@ -25,7 +26,7 @@ MODES = {
   "plain" => [],
   "infer" => ["--infer-loan-ends", "--infer-summaries"],
   "effects" => ["--infer-loan-ends", "--infer-summaries", "--effects", "scripts/pathb-runtime.effects",
-                "--effects", "scripts/pathb-libc.effects"],
+                "--effects", "scripts/pathb-libc.effects", "--effects", "scripts/pathb-string.effects"],
 }
 MODES["emitted"] = MODES["effects"] + ["--emitted-only"]
 

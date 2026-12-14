@@ -63,4 +63,10 @@ if $nfcxx -fborrowck "$cases/layout_base_ok.cpp" -o "$tmp/lbok" 2>"$tmp/err"; th
   if [ "$rc" = 3 ]; then ok "a set base member builds and runs"; else bad "set base member: exit $rc, expected 3"; fi
 else bad "set base member did not build"; cat "$tmp/err"; fi
 
+# 11. The gate loads the string summaries (scripts/pathb-string.effects): strlen is checked, not a refusal note.
+if $nfcxx -fborrowck "$cases/string_effects.cpp" -o "$tmp/strfx" 2>"$tmp/err" && "$tmp/strfx"; then
+  if grep -q 'borrow check not run' "$tmp/err"; then bad "strlen call: refused by the gate"; cat "$tmp/err"
+  else ok "strlen is checked with the string summaries"; fi
+else bad "string_effects.cpp did not build and run"; cat "$tmp/err"; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

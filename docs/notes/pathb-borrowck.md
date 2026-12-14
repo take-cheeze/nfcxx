@@ -769,7 +769,9 @@ with no file; a malformed file is still an error. A function that takes a pointe
 is variadic (`printf`), or keeps a pointer (`pthread_create`) has no such summary. Neither does one that returns
 storage of unknown provenance (`malloc`, `__errno_location`), since the checker cannot name what it returns. `sqrt` and the
 conversions are left out because they set `errno`, which is global. `strlen`, `strcmp`, `memcmp` and libstdc++'s
-`const char*` throw helpers have summaries in `scripts/pathb-string.effects`, under "String and counted reads" below.
+throw helpers that take a `const char*` or no argument (`__throw_bad_array_new_length`, `__throw_bad_function_call`,
+`__throw_bad_cast`) have summaries in `scripts/pathb-string.effects`, under "String and counted reads" below. The
+driver's gate loads it with the runtime and libc files.
 
 Scalar floating operations (`fadd` and its siblings, the comparisons `lt.f` and so on) and the conversions
 `cf2i`, `i2f`, `u2f` and `fconv` are value operations on scalars, and they are checked like the integer ones.
@@ -1196,7 +1198,7 @@ alongside the stage 1/2 tests.
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
-summaries, the runtime and libc effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
+summaries, the runtime, libc and string effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
 exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
 user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
 `--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.
