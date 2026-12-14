@@ -231,6 +231,9 @@ void mrbbc_def(const char *name, int id, long min, long max, int flags);
 void mrbbc_def_mode(const char *name, int id, long min, long max, int flags, const MV *mode);
 void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long max, int flags, const MV *mode);
 void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned char *info, long n, const MV *mode, int how);
+/* Both arrays have static lifetime. start and n count rows (one name and four info bytes per row). */
+void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsigned char *info, long start, long n,
+                           const MV *mode, int how);
 /* the opcodes of mrbbc_lit_run (the lowering's lit_run writes them) */
 enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL, MRBBC_LIT_TRUE, MRBBC_LIT_FALSE, MRBBC_LIT_STR,
        MRBBC_LIT_FSTR, MRBBC_LIT_MOVE, MRBBC_LIT_HASH, MRBBC_LIT_ARRAY, MRBBC_LIT_ARYPUSH, MRBBC_LIT_HASHADD,

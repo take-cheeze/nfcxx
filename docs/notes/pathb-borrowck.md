@@ -1125,3 +1125,30 @@ reborrow cases cover permissions, overlapping loans, copies, branch joins,
 loop iterations, parent restoration, nested children, shared siblings, and invalid parent graphs. A native execution check verifies that loan metadata erasure leaves the QBE output
 unchanged and that the emitter agrees with its oracle. The Path B CI workflow runs this suite
 alongside the stage 1/2 tests.
+
+## Driver
+
+`nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
+summaries, the runtime and libc effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
+exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
+user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
+`--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.
+
+- A lifetime error (exit 1) or malformed IR from the front end ends the build with the diagnostic and `file:line`.
+  The gate is its own step, not a failed compile, so the gcc fallback that a failed Path B compile takes cannot build
+  the program around it.
+- A refused construct (exit 3) prints a note and the program is built unchecked. The refusal is not an error, because
+  the checker does not model that construct yet (the largest group is calls with no contract).
+- `-c` compiles are checked the same way. Each object is its own gate.
+- `[[nfcxx::unchecked]]` on a function (a C++ attribute, in the `nfcxx` namespace) opts that function out of the
+  checker explicitly. The IR carries an `(unchecked)` head on it, the checker skips it, and the gate names it on
+  standard error as `unchecked: NAME (not checked: [[nfcxx::unchecked]])`, so the skip is visible in the build. Its
+  callers still go through their contracts. Use it only for code the checker cannot yet verify, and keep it in
+  the source where a reviewer can see it.
+- Within a program, each function is checked on its own. A refusal in one function no longer hides a lifetime
+  error in another: errors are reported first (exit 1), then refusals (exit 3).
+- Not checked: the gcc backend (`--backend=gcc`, `--emit-c`, a program Path B does not build, which is then built by
+  gcc unchecked), and `--cache`, which the driver refuses with the flag.
+
+`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, unchecked-attribute
+and refusal-does-not-hide-error cases.

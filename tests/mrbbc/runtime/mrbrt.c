@@ -708,6 +708,11 @@ void mrbbc_flt_new(MV *dst, long long bits) {
   memcpy(&d, &i, sizeof d);
   rc_push_item(dst, flt_value(d));
 }
+#if MRBBC_VALUE == 4 && UINTPTR_MAX == 0xffffffffu && !defined(__unix__) && !defined(__APPLE__) && !defined(_WIN32)
+/* Stay in the same 16-byte pool size classes on a Cortex-M, including the conservative collector's link. */
+typedef char mrbbc_small_def[sizeof(GCHdr) + sizeof(MDef) <= 64 ? 1 : -1];
+typedef char mrbbc_small_class[sizeof(GCHdr) + sizeof(MClass) <= 112 ? 1 : -1];
+#endif
 /* The lowered code's Float operations box their result here (the word layouts). The lowered code tells a Float by the
  * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
 typedef char mrbbc_kind_before_object[offsetof(GCHdr, kind) + 4 == sizeof(GCHdr) ? 1 : -1];
@@ -1113,7 +1118,11 @@ void *mrbbc_foreign_data(const MV *value, const void *domain) {
  * table (weak_bucket) by its target, and the target's header has the weakd bit: the free of an object with the bit clears
  * the references to it (weak_clear), so no other object pays for them, and the table holds only weak references. A
  * reference to an immediate (nil, a boolean, a Symbol, a small Integer) is strong: the value is marked (weak_mark). */
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define WEAK_BUCKETS 1024
+#else
+#define WEAK_BUCKETS 16  /* collisions only lengthen the chain of references to check */
+#endif
 typedef struct MWeakRef {
   void *target;             /* the object, NULL once it is collected (and while the reference is not linked) */
   int tag;                  /* the object's tag (tag_of of the target), for the value a get makes */
@@ -1910,8 +1919,19 @@ void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long m
 }
 
 /* a run of rows on the list (see MRun) */
-static void add_run(MDef **head, const char *const *names, const unsigned char *info, long n, int vis) {
-  MRun *r = gc_alloc(GC_RUN, sizeof *r);
+static void add_run(MDef **head, const char *const *names, const unsigned char *info, long start, long n, int vis) {
+  MRun *r;
+  /* Compare starts inside the new slice's backing arrays. Adjacent independent arrays cannot be traversed as one. */
+  if (*head != NULL && is_run(*head)) {
+    r = (MRun *)*head;
+    if (r->n > 0 && r->n <= start && r->vis == vis && n <= INT_MAX - r->n &&
+        r->names == names - r->n && r->info == info - 4 * (size_t)r->n) {
+      r->n += (int)n;
+      meth_epoch++;
+      return;
+    }
+  }
+  r = gc_alloc(GC_RUN, sizeof *r);
   meth_epoch++;
   r->names = names;
   r->info = info;
@@ -1923,14 +1943,14 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
 
 /* Defines n rows of a def table: runs of the names new to the list, and a redefinition (add_def) for a name the list or the
  * rows before it have, which keeps a list to one entry per name. */
-static void add_rows(MDef **head, const char *const *names, const unsigned char *info, long n, int vis) {
+static void add_rows(MDef **head, const char *const *names, const unsigned char *info, long start, long n, int vis) {
   long from = 0, i, j;
   for (i = 0; i < n; i++) {
     long sym = -2;
     int again = find_hit(*head, names[i], &sym).node != NULL;
     for (j = from; j < i && !again; j++) again = strcmp(names[j], names[i]) == 0;
     if (!again) continue;
-    if (i > from) add_run(head, names + from, info + 4 * from, i - from, vis);
+    if (i > from) add_run(head, names + from, info + 4 * from, start + from, i - from, vis);
     {
       const unsigned char *row = info + 4 * i;
       const int w = row[0] | row[1] << 8;
@@ -1939,7 +1959,7 @@ static void add_rows(MDef **head, const char *const *names, const unsigned char 
     }
     from = i + 1;
   }
-  if (n > from) add_run(head, names + from, info + 4 * from, n - from, vis);
+  if (n > from) add_run(head, names + from, info + 4 * from, start + from, n - from, vis);
 }
 
 /* A run of defs (the lowering's def_table): names[i] and info's 4 bytes per def (the method number in bits 0-13 and the
@@ -1947,12 +1967,15 @@ static void add_rows(MDef **head, const char *const *names, const unsigned char 
  * body (mrbbc_def_in_mode), 1 in a `class << self` body (mrbbc_def_singleton_mode), 2 at the top level (mrbbc_def_mode),
  * 3 in a class block (mrbbc_def_in_block), 4 `def self.name` (mrbbc_def_singleton; cls is self; mode is not read). The rows
  * stay in the tables, on the list as runs (add_rows), and mean what those calls one by one would. */
-void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned char *info, long n, const MV *mode, int how) {
+void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsigned char *info, long start, long n,
+                           const MV *mode, int how) {
   MDef **list = NULL;
   MClass *owner = NULL;
   int kind = OWNER_INSTANCE, vis = how == 4 ? 0 : mode_visibility(mode);
   long i;
   if (n <= 0) return;
+  names += start;
+  info += 4 * (size_t)start;
   if (how == 3 && tag_of(cls) != MRBBC_CLS)
     mrbbc_raise("NotImplementedError", "a def in a block run with a self that is not a class is not lowered yet");
   if (how == 2) {
@@ -1977,10 +2000,14 @@ void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned cha
   } else {
     mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
   }
-  add_rows(list, names, info, n, vis);
+  add_rows(list, names, info, start, n, vis);
   for (i = 0; i < n; i++) set_owner((info[4 * i] | info[4 * i + 1] << 8) & 0x3fff, owner, kind);
   /* after a bare module_function, each def is also a public singleton method of the module (mrbbc_def_in_mode) */
-  if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) add_rows(&owner->sdefs, names, info, n, 0);
+  if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) add_rows(&owner->sdefs, names, info, start, n, 0);
+}
+
+void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned char *info, long n, const MV *mode, int how) {
+  mrbbc_def_table_slice(cls, names, info, 0, n, mode, how);
 }
 
 /* A straight run of literal loads (the lowering's lit_run), on the frame's registers r as the VM does them; tmp is a GC-rooted
@@ -2985,13 +3012,25 @@ static MClass *find_full(const char *name) {
   return NULL;
 }
 
+static MConst *const_alloc(void) {
+#if MRBBC_SMALL_SYMBOLS
+  /* Constant entries live as long as the registry. Share malloc overhead across a page. */
+  static MConst *page;
+  static unsigned left;
+  if (!left) {
+    page = alloc(32 * sizeof *page);
+    left = 32;
+  }
+  return &page[--left];
+#else
+  return alloc(sizeof(MConst));
+#endif
+}
+
 static MConst *const_find_in(MConst *list, const char *name) {
   MConst *e;
-  long sym;
-  for (e = list; e != NULL; e = e->next) {
-    if (e->name == name) return e;
-  }
-  sym = intern_lookup(name);
+  if (!list) return NULL;
+  long sym = intern_lookup(name);
   if (sym < 0) return NULL;
   for (e = list; e != NULL; e = e->next) {
     if (e->sym == sym) return e;
@@ -3456,8 +3495,7 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   MConst *e = const_find(c, name);
   meth_epoch++; /* the constant cache (and a class this names) */
   if (e == NULL) {
-    e = alloc(sizeof *e);
-    e->name = name;
+    e = const_alloc();
     e->sym = intern(name);
     e->priv = 0;
     e->val = nil_value();  /* a new entry holds no value yet (alloc does not clear it): rc_set_item releases the old one */
@@ -3496,8 +3534,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
   e = const_find_in(c->sconsts, name);
   meth_epoch++; /* the constant cache */
   if (e == NULL) {
-    e = alloc(sizeof *e);
-    e->name = name;
+    e = const_alloc();
     e->sym = intern(name);
     e->priv = 0;
     e->val = nil_value();  /* as a constant's entry: alloc does not clear it */
@@ -11273,7 +11310,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     for (at = c; at != NULL; at = super_cls(at)) {
       MConst *e;
       for (e = at->consts; e != NULL; e = e->next) {
-        if (strcmp(e->name, name) == 0) {
+        if (strcmp(SYM_NAME(e->sym), name) == 0) {
           rc_push_item(dst, bool_value(1));
           return;
         }
@@ -12810,7 +12847,7 @@ static void world_consts(FILE *f, WorldSet *s, MConst *k) {
     if (!first) fputc(',', f);
     first = 0;
     fputs("{\"name\":", f);
-    world_str(f, k->name);
+    world_str(f, SYM_NAME(k->sym));
     fprintf(f, ",\"private\":%s,\"value\":", k->priv ? "true" : "false");
     world_value(f, s, &k->val);
     fputc('}', f);
@@ -13306,7 +13343,7 @@ static void wi_consts(WImg *w, WBuf *b, const MConst *k) {
   for (e = k; e != NULL; e = e->next) n++;
   wb_uv(b, (uint64_t)n);
   for (e = k; e != NULL; e = e->next) {
-    wb_str(b, e->name);
+    wb_str(b, SYM_NAME(e->sym));
     wb_byte(b, e->priv);
     wi_value(w, b, &e->val);
   }
@@ -13927,16 +13964,16 @@ static void ri_consts(RImg *r, MConst **head) {
   MConst **tail = head;
   *head = NULL;
   for (i = 0; i < n && r->error == NULL; i++) {
-    MConst *e = alloc(sizeof *e);
+    MConst *e = const_alloc();
     memset(e, 0, sizeof *e);
     *tail = e;
     tail = &e->next;
-    e->name = ri_name(r);
-    if (e->name == NULL) {
+    const char *name = ri_name(r);
+    if (name == NULL) {
       ri_fail(r, "a constant without a name");
       return;
     }
-    e->sym = intern(e->name);
+    e->sym = intern(name);
     e->priv = ri_byte(r);
     rc_push_item(&e->val, ri_value(r));
   }
@@ -19619,9 +19656,17 @@ static void host_put_bytes(int fd, const char *p, long len) {
     sent += n;
   }
 }
+
+/* Bare-metal reads share the main stack with the engine. One SD sector bounds the scratch space. */
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define HOST_READ_CHUNK 16384
+#else
+#define HOST_READ_CHUNK 512
+#endif
+
 static void host_read(MV *dst, int fd, int owned) {
   Buf b = BUF_INIT;
-  char chunk[16384];
+  char chunk[HOST_READ_CHUNK];
   long n;
   int closed = 0;
   while ((n = mrbbc_uv_read(fd, chunk, sizeof chunk)) > 0) buf_put(&b, chunk, (size_t)n);
@@ -19826,7 +19871,7 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
     if (argc == 1 && tag_of(&argv[1]) != MRBBC_NIL) {
       int64_t want = host_int_arg(&argv[1]);
       Buf b = BUF_INIT;
-      char chunk[16384];
+      char chunk[HOST_READ_CHUNK];
       if (want < 0) {
         char msg[96];
         snprintf(msg, sizeof msg, "negative length %lld given", (long long)want);

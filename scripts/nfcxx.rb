@@ -87,6 +87,10 @@
 #                  stay in its object, loads and stores must be in a live object (heap, global, escaping local), and a
 #                  freed or returned-from object cannot be used; a failure prints "file:line: safety error: ..." and
 #                  aborts. -fno-safe-pointers turns it off.
+#   -fborrowck: the local borrow checker before each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
+#                  error fails the build with its diagnostic; a construct the checker refuses is a note. -fno-borrowck is the
+#                  default. Not with --cache (a cached object would not be checked). A function marked
+#                  [[nfcxx::unchecked]] is skipped and named on stderr. tests/borrowck/run.sh.
 #   --freestanding: headers come only from lib/ (no EDG std headers, no hosted libc++/libstdc++),
 #                  and --gnu-version defaults to 130000. Opt-in; see docs/notes/freestanding.md.
 #   --target=NAME: with --freestanding and --emit-c only. The front end lays out the program for an EDG target (sizes,
@@ -105,6 +109,18 @@
 # The children also load scripts/nfcxx-iseq-cache.rb first (RUBYOPT -r, as the driver requires it below), so they load the
 # compiled forms of the files they require instead of parsing them again; not for a checkout whose path has a space in it,
 # which RUBYOPT cannot carry.
+# -fborrowck / -fno-borrowck: the local borrow checker on each Path B compile (docs/notes/pathb-borrowck.md, pathb-cc.rb).
+# The driver takes the flag here, so no route has to know it, and exports it as NFCXX_BORROWCK for the children. A compile
+# that the cache would take back is not checked again, so the two are refused together.
+borrowck = ARGV.reverse.find { |a| a == "-fborrowck" || a == "-fno-borrowck" }
+ARGV.reject! { |a| a == "-fborrowck" || a == "-fno-borrowck" }
+if borrowck
+  if ARGV.any? { |a| a.start_with?("--cache") } || ENV["NFCXX_CACHE"].to_s != ""
+    $stderr.puts("nfcxx: -fborrowck is not run with the compile cache (--cache, NFCXX_CACHE): a cached object would not be checked")
+    exit(2)
+  end
+  ENV["NFCXX_BORROWCK"] = borrowck == "-fborrowck" ? "1" : "0"
+end
 require_relative "nfcxx-iseq-cache"
 ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) || opt == NfcxxIseqCacheOpt::RUBYOPT },
                   "--disable=gems", *NfcxxIseqCacheOpt::RUBYOPT].join(" ")

@@ -196,7 +196,7 @@ def clause(s, name)
 end
 
 # Linkage markers and constructor/destructor attributes follow the parameters; they have no runtime meaning in the body.
-FN_ATTR_HEADS = %w[static weak constructor destructor noinline used section always-inline eh-types eh-noexcept eh-spec].freeze
+FN_ATTR_HEADS = %w[static weak constructor destructor noinline used section always-inline unchecked eh-types eh-noexcept eh-spec].freeze
 # (eh-spec-pad PAD ID...): a landing pad's own dynamic exception specification (an inlined copy's, scripts/pathb-ir-opt.rb)
 PAD_SPEC_HEAD = "eh-spec-pad".freeze
 # The heads above as sets, and those of the forms that are not the body (fn_of looks at every statement of a function).

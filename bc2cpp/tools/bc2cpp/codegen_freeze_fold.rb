@@ -4,14 +4,14 @@ require_relative 'world_root'
 require 'shellwords'
 require_relative 'numeric_flow'
 
-# FREEZE_FOLD: `nil?`, `is_a?`, `kind_of?`, `instance_of?` and `frozen?` whose answer the NumericFlow
-# class set of the receiver proves are emitted as their bool, with no dispatch. BC2CPP_FREEZE_FOLD=1 turns it on; the
-# default is off, so the output is unchanged.
+# FREEZE_FOLD: `nil?`, `is_a?`, `kind_of?`, `instance_of?` and `frozen?` whose answer the NumericFlow class set of the
+# receiver proves are emitted as their bool, with no dispatch. On by default; BC2CPP_FREEZE_FOLD=0 is the only way off.
 #
-# A class test answers the same on every path when every bit of the mask passes it (or every bit fails it); the
-# verdicts are the ones class narrowing already uses, and OTHER passes neither, so an unknown receiver keeps its send.
-# `frozen?` is true only for a mask of nil and frozen table literals (and Symbols, which are immediates): an unfrozen
-# Array or Hash of the same class can share the ARR/HSH bit, so no false answer is claimed.
+# Soundness: the receiver's mask is a set of value classes, and the fold fires only when every bit of the mask gives
+# the same answer (all pass or all fail the test). A class test then answers the same on every path, and an
+# unknown receiver (a mask with an unproven bit) keeps its send. `frozen?` is true only for a mask of nil and frozen
+# table literals (and Symbols, which are immediates): an unfrozen Array or Hash of the same class can share the
+# ARR/HSH bit, so no false answer is claimed. The verdicts are the ones class narrowing already uses (class_test_verdict).
 class CodeGen
   FREEZE_FOLD_CLASS_TESTS = %w[nil? is_a? kind_of? instance_of?].freeze
   # mruby's Kernel#frozen? (kernel.c mrb_obj_frozen): immediates and frozen objects answer true.
@@ -19,7 +19,7 @@ class CodeGen
   KERNEL_FROZEN_OUTSIDE = /MRB_SYM_Q\(frozen\)|"frozen\?"|\bfrozen\?|mrb_obj_frozen\b/
 
   def freeze_fold_enabled?
-    ENV['BC2CPP_FREEZE_FOLD'] == '1'
+    ENV['BC2CPP_FREEZE_FOLD'] != '0'
   end
 
   # The C line that replaces the send of +name+ on the receiver register +reg+ (the SEND's own register, +dest+ the

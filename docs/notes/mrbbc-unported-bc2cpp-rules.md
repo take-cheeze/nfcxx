@@ -12,7 +12,7 @@ Status of the bc2cpp proof rules that `tools/mrbbc/mrb_lower.cpp` does not yet a
 | CALL_INLINE | `bc2cpp/tools/bc2cpp/codegen_call_inline.rb` | inlines calls whose target is known | not ported | probably flash-positive; needs the flash gate before porting |
 | CLASS_POOLS, class_layout | `bc2cpp/tools/bc2cpp/codegen_class_pools.rb`, `class_layout.rb` | carries exact-class bits (`Klass.new`, ARR/HSH/STR/RNG, NIL) for ivars and arguments across methods | partial: mrbbc has per-operand type facts (TyK) only, no cross-method pools | port the pools, or leave them out if the type facts cover the sends |
 | ARG_SHAPES | `bc2cpp/tools/bc2cpp/codegen_arg_shapes.rb` | direct calls for argument shapes (block, splat) with a resolved target | not ported | no plan yet |
-| FREEZE_FOLD | `bc2cpp/tools/bc2cpp/codegen_freeze_fold.rb` | `nil?`, `is_a?`, `kind_of?`, `instance_of?`, `frozen?` folded to a bool when the class set decides it | partial: the bc2cpp side is off by default (`BC2CPP_FREEZE_FOLD=1` turns it on) | none in mrbbc until the bc2cpp rule is on by default |
+| FREEZE_FOLD | `bc2cpp/tools/bc2cpp/codegen_freeze_fold.rb` | `nil?`, `is_a?`, `kind_of?`, `instance_of?`, `frozen?` folded to a bool when the class set decides it | ported in part: on by default on both sides (`BC2CPP_FREEZE_FOLD=0` turns bc2cpp's off); mrbbc folds the facts' proven receivers and classes (`freeze_fold_answer`) | none: the mrbbc side folds only what the class chains of the gate decide |
 
 Paths are relative to the nfcxx root. The `bc2cpp/` tree is the bc2cpp source of truth; `tools/mrbbc/mrb_lower.cpp`
 must not copy a rule without a comment naming its bc2cpp file.

@@ -157,6 +157,7 @@ avx2 = 0
 trapchk = 0
 trapimp = 0
 uchar = 0
+borrow_gate = 0   # --borrow-gate
 ld_trap = ((ENV["PATHB_LONG_DOUBLE"].to_s.empty? ? ENV["NFCXX_LONG_DOUBLE"].to_s : ENV["PATHB_LONG_DOUBLE"]) == "trap") ? 1 : 0
 keep = ENV["PATHB_KEEP"].to_s
 timeout_s = ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty? ? "300" : ENV["NFCXX_PATHB_TIMEOUT"]
@@ -172,6 +173,7 @@ while !args.empty?
   x = args.shift
   case x
   when "-o" then out = args.shift.to_s
+  when "--borrow-gate" then borrow_gate = 1   # the driver's -fborrowck gate: check, then stop (no object)
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
   when "--profile-ir" then ir_count = "clone"
@@ -313,6 +315,42 @@ if ENV["PATHB_IR"].to_s.empty?
   end
 else
   FileUtils.cp(ENV["PATHB_IR"], ir)   # a given IR file (tests run the emitters without the harness)
+end
+
+# --borrow-gate (the driver's -fborrowck, docs/notes/pathb-borrowck.md): the local borrow checker on the IR the front end
+# writes with the borrow facts, then stop without an object. The driver runs this as its own step before the Path B
+# compile, so a lifetime error ends the build; the compile itself is unchanged. The checker runs in the mode the tally
+# measures (inferred loan ends and summaries, the runtime and libc effects, emitted functions only). Exit 1: a lifetime
+# error or malformed IR from the front end. Exit 0: the checks passed, or the construct is refused (a note: outside the
+# checked subset, so it is built unchecked).
+if borrow_gate == 1
+  bir = File.join(tmp, "#{n}.borrow.ir")
+  brc = tmo_status(timeout_s, *dump_cmd, "--ir", "--borrow", "--ir-loc", *dump_opts, *opts, src, out: bir)
+  die("pathb-cc: #{src}: borrow check: the front end with the borrow facts failed (status #{brc})", 1) unless brc == 0
+  checker_out = File.join(tmp, "borrowck.out")
+  checker = [File.join(ROOT, "scripts", "mrb.rb"), File.join(ROOT, "scripts", "pathb-borrowck.rb"),
+             "--infer-loan-ends", "--infer-summaries",
+             "--effects", File.join(ROOT, "scripts", "pathb-runtime.effects"),
+             "--effects", File.join(ROOT, "scripts", "pathb-libc.effects"),
+             "--emitted-only", bir]
+  crc = status_of(*checker, out: checker_out, err: [:child, :out])
+  report = File.file?(checker_out) ? File.read(checker_out) : ""
+  # [[nfcxx::unchecked]] functions are named on standard error, whatever the verdict
+  report.lines.select { |l| l.start_with?("unchecked:") }.each { |l| warn("pathb-cc: #{src}: #{l.strip}") }
+  details = report.lines.reject { |l| l.start_with?("unchecked:") || l.start_with?("inferred:") }
+  case crc
+  when 0
+    exit 0
+  when 3
+    warn("pathb-cc: #{src}: borrow check not run (refused): #{details.first.to_s.strip}")
+    exit 0
+  when 1, 2
+    label = crc == 1 ? "error" : "malformed IR from the front end"
+    $stderr.write("pathb-cc: #{src}: borrow check #{label}:\n#{report}")
+    exit 1
+  else
+    die("pathb-cc: #{src}: borrow check: the checker failed (status #{crc})", 1)
+  end
 end
 
 # -funsigned-char: the IR's plain char is renamed unsigned_char, outside the quoted names and strings
