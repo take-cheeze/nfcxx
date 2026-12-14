@@ -100,6 +100,13 @@ static void body(MV *ret) {
   p = bytes_of(&fr[3], &n);
   check(n == 61 && p != rom + 1 && memcmp(p, rom + 1, 60) == 0 && p[60] == '!' && rom[61] == 'Z',
         "appending to a borrowed slice copies its bytes and leaves them unchanged");
+  /* to_sym of a borrowed String: its bytes have no NUL after them, so the name is its own n bytes, not what follows */
+  mrbbc_str_new_static(&fr[5], rom + 10, 5);  /* "abcde", then "fgh..." in rom */
+  mrbbc_intern(&fr[6], &fr[5]);
+  check(strcmp(mrbbc_sym_name(mrbbc_sym_index(&fr[6])), "abcde") == 0, "to_sym of a borrowed String names its own bytes");
+  mrbbc_str_new(&fr[7], "abcde", 5);
+  mrbbc_intern(&fr[7], &fr[7]);
+  check(mrbbc_sym_index(&fr[6]) == mrbbc_sym_index(&fr[7]), "to_sym of a borrowed String is the same Symbol as its bytes'");
   mrbbc_gc_collect();
   p = bytes_of(&fr[0], &n);
   check(p == rom && n == 62, "a collection keeps a borrowed String's bytes where they are");

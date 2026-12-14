@@ -12803,12 +12803,28 @@ void mrbbc_intern(MV *dst, const MV *string) {
     }
   }
   {
-    int binary = str->enc == MRBBC_ENC_BINARY && !name_ascii_only(str->p);
-    long id = intern_lookup_enc(str->p, binary);
-    if (id < 0) {
-      char *copy = malloc((size_t)str->len + 1);
+    /* the name NUL-terminated: a borrowed String (mrbbc_str_new_static) has no NUL after its bytes */
+    char *copy = NULL;
+    const char *z = str->p;
+    int binary;
+    long id;
+    if (str_borrowed(str)) {
+      copy = malloc((size_t)str->len + 1);
       if (copy == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-      memcpy(copy, str->p, (size_t)str->len + 1);
+      memcpy(copy, str->p, (size_t)str->len);
+      copy[str->len] = '\0';
+      z = copy;
+    }
+    binary = str->enc == MRBBC_ENC_BINARY && !name_ascii_only(z);
+    id = intern_lookup_enc(z, binary);
+    if (id >= 0) {
+      free(copy);
+    } else {
+      if (copy == NULL) {
+        copy = malloc((size_t)str->len + 1);
+        if (copy == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+        memcpy(copy, str->p, (size_t)str->len + 1);
+      }
       name = copy;
       id = intern_enc(name, binary);
     }
