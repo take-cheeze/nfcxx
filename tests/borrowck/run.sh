@@ -45,4 +45,13 @@ else bad "refused construct did not build"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck --cache="$tmp/cache" "$cases/ok.cpp" -o "$tmp/cached" 2>"$tmp/err"; then bad "--cache accepted -fborrowck"
 elif grep -q 'not run with the compile cache' "$tmp/err"; then ok "the compile cache refuses -fborrowck"; else bad "cache refusal: no message"; cat "$tmp/err"; fi
 
+# 8. [[nfcxx::unchecked]] opts a function out: its lifetime error is not reported, and it is named on standard error.
+if $nfcxx -fborrowck "$cases/unchecked_attr.cpp" -o "$tmp/unchk" 2>"$tmp/err" && grep -q 'unchecked: .*not checked' "$tmp/err"; then
+  ok "[[nfcxx::unchecked]] skips the function and names it"
+else bad "[[nfcxx::unchecked]]: not skipped or not named"; cat "$tmp/err"; fi
+
+# 9. A refusal in one function does not hide a lifetime error in another.
+if $nfcxx -fborrowck "$cases/refusal_hides_error.cpp" -o "$tmp/hidden" 2>"$tmp/err"; then bad "a refusal hid a lifetime error"
+elif grep -q 'use-after-scope: x' "$tmp/err"; then ok "a refusal does not hide a lifetime error"; else bad "refusal case: no error"; cat "$tmp/err"; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

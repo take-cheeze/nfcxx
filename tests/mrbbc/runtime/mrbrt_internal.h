@@ -311,10 +311,10 @@ typedef struct MIvar {
 
 /* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
 typedef struct MConst {
-  const char *name;
-  long sym;
+  /* Symbol indices are nonnegative longs, leaving the sign bit for visibility. */
+  unsigned long sym : sizeof(long) * 8 - 1;
+  unsigned long priv : 1;  /* private_constant forbids an explicit A::B read */
   MV val;
-  int priv;  /* made private by private_constant: an explicit scope's read (A::B, mrbbc_getmcnst) is a NameError */
   struct MConst *next;
 } MConst;
 

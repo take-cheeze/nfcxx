@@ -5,5 +5,3 @@
 # C++ does not allow (undefined behaviour, erroneous behaviour in C++26). The checker's "uninitialized" is right,
 # and the by-value rule is pinned by tests/pathb-borrow/calls/byval_uninit.ir. The programs stay as QBE regressions
 # for the never-stored slot.
-tests/cases/qbe_uninit_load.cpp	main: uninitialized: tmp
-tests/cases/qbe_uninit_struct_arg.cpp	main: uninitialized: tmp

@@ -1,2 +1,2 @@
-3
-refused: statement unsupported
+1
+unused_static: use-after-scope: x
