@@ -1,0 +1,6 @@
+main pc 12 new recv cls:Bag
+main pc 23 push recv inst:Bag
+main pc 38 push recv exact:Array
+main pc 50 << recv exact:Array
+main pc 65 add recv none
+main/add pc 10 push recv none
