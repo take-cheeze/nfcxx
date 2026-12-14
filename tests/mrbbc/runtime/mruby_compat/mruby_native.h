@@ -45,32 +45,61 @@ inline nfcx_frame *nfcx_top_frame(void) {
   return &nfcx_frames[nfcx_frame_n - 1];
 }
 
-/* the registry of native methods: the id of an entry is MRBBC_NATIVE_ID_BASE plus its index */
+/* the flags of an mrb_mt_entry row (MRB_MT_ENTRY): the aspec in the low 24 bits */
+#define MRB_MT_PRIVATE (1u << 25)
+#define MRB_MT_FUNC (1u << 24)
+#define MRB_MT_ASPEC_MASK ((1u << 24) - 1)
+
+/* the registry of native methods: an entry has the ids MRBBC_NATIVE_ID_BASE + first .. + first + n - 1, its own method
+ * (n 1) or the rows of a static method table (rows, MRB_MT_INIT_ROM), in the order of first */
 typedef struct nfcx_native {
   mrb_func_t fn;
   mrb_aspec aspec;
   uintptr_t owner;
   const char *name;
   struct RProc *proc;  /* the proc it was defined from (mrb_define_method_raw), else NULL */
+  const struct mrb_mt_entry *rows;
+  int first, n;
 } nfcx_native;
 
 inline nfcx_native *nfcx_natives = NULL;
-inline int nfcx_native_n = 0, nfcx_native_cap = 0;
+inline int nfcx_native_n = 0, nfcx_native_cap = 0, nfcx_native_ids = 0;
 
-static inline int nfcx_native_add(uintptr_t owner, const char *name, mrb_func_t fn, mrb_aspec aspec) {
+static inline nfcx_native *nfcx_native_new(uintptr_t owner, int n) {
+  nfcx_native *e;
   if (nfcx_native_n == nfcx_native_cap) {
-    int cap = nfcx_native_cap ? nfcx_native_cap * 2 : 64;
+    int cap = nfcx_native_cap + 16; /* by steps: a table is one entry, so few are made, and a small heap pays for each */
     nfcx_native *p = (nfcx_native *)realloc(nfcx_natives, sizeof *p * (size_t)cap);
     if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     nfcx_natives = p;
     nfcx_native_cap = cap;
   }
-  nfcx_natives[nfcx_native_n].fn = fn;
-  nfcx_natives[nfcx_native_n].aspec = aspec;
-  nfcx_natives[nfcx_native_n].owner = owner;
-  nfcx_natives[nfcx_native_n].name = name;
-  nfcx_natives[nfcx_native_n].proc = NULL;
-  return MRBBC_NATIVE_ID_BASE + nfcx_native_n++;
+  e = &nfcx_natives[nfcx_native_n++];
+  memset(e, 0, sizeof *e);
+  e->owner = owner;
+  e->first = nfcx_native_ids;
+  e->n = n;
+  nfcx_native_ids += n;
+  return e;
+}
+
+static inline int nfcx_native_add(uintptr_t owner, const char *name, mrb_func_t fn, mrb_aspec aspec) {
+  nfcx_native *e = nfcx_native_new(owner, 1);
+  e->fn = fn;
+  e->aspec = aspec;
+  e->name = name;
+  return MRBBC_NATIVE_ID_BASE + e->first;
+}
+
+/* the entry of id offset k (0 <= k < nfcx_native_ids) */
+static inline const nfcx_native *nfcx_native_at(int k) {
+  int lo = 0, hi = nfcx_native_n - 1;
+  while (lo < hi) {
+    int mid = (lo + hi + 1) / 2;
+    if (nfcx_natives[mid].first <= k) lo = mid;
+    else hi = mid - 1;
+  }
+  return &nfcx_natives[lo];
 }
 
 #ifdef NFCX_MRUBY_CXX_EXCEPTION
@@ -98,7 +127,11 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   MV *buf;
   MrbbcGCFrame gc;
   mrb_value r;
-  if (k < 0 || k >= nfcx_native_n) return 0;
+  const nfcx_native *e;
+  mrb_func_t fn;
+  if (k < 0 || k >= nfcx_native_ids) return 0;
+  e = nfcx_native_at(k);
+  fn = e->rows != NULL ? e->rows[k - e->first].fn : e->fn;
   if (nfcx_frame_n == nfcx_frame_cap) {
     int cap = nfcx_frame_cap ? nfcx_frame_cap * 2 : 16;
     nfcx_frame *p = (nfcx_frame *)realloc(nfcx_frames, sizeof *p * (size_t)cap);
@@ -119,7 +152,7 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   f.argc = argc;
   f.argv = buf + 1;
   f.blk = buf[argc + 1];
-  f.proc = nfcx_natives[k].proc;
+  f.proc = e->proc;
   nfcx_frames[nfcx_frame_n++] = f;
   const long arena = mrbbc_arena_save();
 #ifdef NFCX_MRUBY_CXX_EXCEPTION
@@ -128,7 +161,7 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
     int failed, saved = nfcx_runtime_zone;
     mrb_value exc = mrb_nil_value();
     nfcx_runtime_zone = 0;
-    failed = nfcx_native_call_cxx(nfcx_natives[k].fn, f.self, &r, &exc);
+    failed = nfcx_native_call_cxx(fn, f.self, &r, &exc);
     nfcx_runtime_zone = saved;
     nfcx_frame_n--;
     if (failed == 0) nfcx_rc_count(r);  /* (the caller's register, before the arena lets go of r) */
@@ -142,7 +175,7 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
     if (failed == 2) (mrbbc_raise)("RuntimeError", "a C++ exception left a native method");
   }
 #else
-  r = nfcx_natives[k].fn(nfcx_M, f.self);
+  r = fn(nfcx_M, f.self);
   nfcx_frame_n--;
   nfcx_rc_count(r);  /* (the caller's register, before the arena lets go of r) */
   mrbbc_arena_restore(arena);
@@ -248,9 +281,17 @@ static inline void mrb_define_alias(mrb_state *M, RClass *c, const char *alias_n
   mrb_value t = nfcx_method_target(c);
   uintptr_t owner = mrbbc_obj_identity(&t);
   for (int i = nfcx_native_n - 1; i >= 0; i--) {
-    if (nfcx_natives[i].owner == owner && nfcx_natives[i].name != NULL &&
-        strcmp(nfcx_natives[i].name, orig_name) == 0) {
-      mrb_define_method(M, c, alias_name, nfcx_natives[i].fn, nfcx_natives[i].aspec);
+    const nfcx_native *e = &nfcx_natives[i];
+    if (e->owner != owner) continue;
+    if (e->rows != NULL) {
+      for (int j = e->n - 1; j >= 0; j--) {
+        if (strcmp(nfcx_sym_name(e->rows[j].key), orig_name) == 0) {
+          mrb_define_method(M, c, alias_name, e->rows[j].fn, e->rows[j].flags & MRB_MT_ASPEC_MASK);
+          return;
+        }
+      }
+    } else if (e->name != NULL && strcmp(e->name, orig_name) == 0) {
+      mrb_define_method(M, c, alias_name, e->fn, e->aspec);
       return;
     }
   }
@@ -385,7 +426,14 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
           if (mrb_type(v) != MRB_TT_STRING) nfcx_type_error(v, "String");
           out = va_arg(ap, const char **);
           if (c == 's') len = va_arg(ap, mrb_int *);
-          *out = nfcx_cstr_copy(v);  /* a copy: the runtime's string is not NUL-terminated; the copy is not freed */
+          /* The native frame roots v. Only z requires a NUL terminator: in place when the buffer has room, else a copy
+           * (which is not freed). */
+          if (c == 's') {
+            *out = RSTRING_PTR(v);
+          } else {
+            const char *z = mrbbc_str_cstr_inplace(&v);
+            *out = z != NULL ? z : nfcx_cstr_copy(v);
+          }
           if (len != NULL) *len = RSTRING_LEN(v);
           break;
         }
@@ -639,7 +687,12 @@ static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mr
 
 static inline mrb_value mrb_str_new_cstr(mrb_state *M, const char *s) { return mrb_str_new(M, s, (mrb_int)strlen(s)); }
 static inline mrb_value mrb_str_new_capa(mrb_state *M, mrb_int capa) { (void)capa; return mrb_str_new(M, "", 0); }  /* the capacity is a hint: strings grow */
-static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n) { return mrb_str_new(M, s, (mrb_int)n); }
+static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n) {
+  mrb_value v;
+  (void)M;
+  mrbbc_str_new_static(&v, s, (long)n);  /* borrowed, as mruby's NOFREE String: the bytes are not copied */
+  return v;
+}
 static inline void mrb_str_cat_cstr(mrb_state *M, mrb_value s, const char *c) { mrb_str_buf_cat(M, s, c, strlen(c)); }
 static inline void mrb_str_cat(mrb_state *M, mrb_value s, const char *p, mrb_int n) { mrb_str_buf_cat(M, s, p, (size_t)n); }
 static inline char *mrb_str_to_cstr(mrb_state *M, mrb_value s) {
@@ -676,9 +729,6 @@ static inline mrb_bool mrb_respond_to(mrb_state *M, mrb_value v, mrb_sym s) { re
  * The fork's symbol macros name a presym id from its build. Here the same spellings are ids from the generated table, and the
  * suffix forms are "x!", "x?" and "x=". A table source compiles unchanged; its rows are the mrb_mt_entry rows of this layer. */
 #define MRB_ERROR_SYM(n) #n
-#define MRB_MT_PRIVATE (1u << 25)
-#define MRB_MT_FUNC (1u << 24)
-#define MRB_MT_ASPEC_MASK ((1u << 24) - 1)
 #define MRB_MT_ENTRY(fn, key, flags) { (fn), (key), (uint32_t)(flags) },
 #define MRB_MT_INIT_ROM(mrb, cls, entries) nfcx_mt_init_rom((mrb), (cls), (entries), sizeof(entries) / sizeof((entries)[0]))
 
@@ -694,10 +744,30 @@ static inline RClass *mrb_singleton_class_ptr(mrb_state *M, mrb_value v) {
   return s;
 }
 
+inline void nfcx_mt_shape(const void *row, long *min, long *max) {
+  nfcx_arity(((const mrb_mt_entry *)row)->flags & MRB_MT_ASPEC_MASK, min, max);
+}
+inline const MrbbcRowFormat nfcx_mt_format = {sizeof(mrb_mt_entry), offsetof(mrb_mt_entry, key), nfcx_presym_names,
+                                              nfcx_mt_shape};
+
+/* The rows stay in the gem's table (mrbbc_def_rows), as the fork's ROM method tables do, when every key is a presym; a key
+ * interned at run time has no name in nfcx_presym_names, so then each row is defined on its own. */
 __attribute__((noinline, noclone)) inline void nfcx_mt_init_rom(mrb_state *M, RClass *c, const mrb_mt_entry *rows, size_t n) {
   mrb_value t = nfcx_method_target(c);
   size_t i;
+  int presym = 1;
   (void)M;
+  for (i = 0; i < n; i++) {
+    long min, max;
+    nfcx_arity(rows[i].flags & MRB_MT_ASPEC_MASK, &min, &max);
+    presym = presym && rows[i].key > 0 && rows[i].key <= NFCX_PRESYM_COUNT;
+  }
+  if (presym && n > 0) {
+    nfcx_native *e = nfcx_native_new(c->singleton ? (uintptr_t)0 : mrbbc_obj_identity(&t), (int)n);
+    e->rows = rows;
+    mrbbc_def_rows(&t, c->singleton, &nfcx_mt_format, rows, (long)n, MRBBC_NATIVE_ID_BASE + e->first);
+    return;
+  }
   for (i = 0; i < n; i++)
     nfcx_define(&t, c->singleton, nfcx_sym_name(rows[i].key), rows[i].fn, rows[i].flags & MRB_MT_ASPEC_MASK);
 }
