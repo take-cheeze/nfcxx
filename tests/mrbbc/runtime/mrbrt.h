@@ -185,6 +185,8 @@ void mrbbc_blk_enter(const MV *blk);
  * the running block's home and frame, and its disp owners (nd of them). */
 void mrbbc_clo_own_nested(const MV *blk, long nd);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
+/* A register copy's word counted (the lowering's --rc-counts, for a runtime built with MRBBC_RC_VERIFY). */
+void mrbbc_rc_inc_word(MRBBC_WORD w);
 /* A frame on the stack whose closures a call may keep (mrb_lower.cpp's iter_open_frame): mrbbc_clo_open lists the block, unless
  * recv's map, select or reject keeps no block; when the frame goes (mrbbc_gc_leave_open, or a raise past it) the closures it
  * lists take a heap copy of the frame. */
