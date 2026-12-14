@@ -23678,6 +23678,9 @@ static void mark_root_set(void) {
   mark_value(&child_status_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
+#if RC_COUNT_ON
+  for (i = 0; i < (size_t)rc_arena_n; i++) mark_value(&rc_arena[i]);  /* (the natives' arena: what their C locals hold) */
+#endif
   if (entry_ret != NULL) mark_value(entry_ret);
   /* the objects of a world image being restored (and the frame of the values it is setting) */
   for (i = 0; world_tab != NULL && i <= (size_t)world_tab_n; i++) mark_obj(world_tab[i]);
@@ -23873,8 +23876,15 @@ static unsigned long rc_freed, rc_early;
 static MForeign **rc_mforeign;  /* the foreign objects with a mark callback, whose marks are roots of the drain */
 static size_t rc_mforeign_n, rc_mforeign_cap;
 
+/* the kinds of values (an allowlist: a class's records, method entries and ivar nodes of any kind added later stay) */
 static int rc_kind_freeable(unsigned kind) {
-  return kind != 0 && kind != GC_CLS && kind != GC_DEF && kind != GC_RUN && kind != GC_IVAR;
+  switch (kind) {
+    case GC_STR: case GC_ARY: case GC_HASH: case GC_VEC: case GC_OBJ: case GC_INT: case GC_CLO: case GC_FOREIGN: case GC_FLT:
+    case GC_REGEX: case GC_MATCH: case GC_RANGE: case GC_BIG: case GC_CPX: case GC_TIME:
+      return 1;
+    default:
+      return 0;
+  }
 }
 
 static int rc_grow(void ***a, size_t *cap) {
@@ -23956,7 +23966,6 @@ static void rc_frame_forget(const MV *f) {
 
 static void rc_pin_roots(void) {
   size_t i;
-  long a;
   rc_pinning = 1;
   rc_pin_short = 0;
   rc_pins_n = 0;
@@ -23964,7 +23973,6 @@ static void rc_pin_roots(void) {
   foreign_marking++;
   for (i = 0; i < rc_mforeign_n; i++) rc_mforeign[i]->mark(rc_mforeign[i]->data);
   foreign_marking--;
-  for (a = 0; a < rc_arena_n; a++) mark_value(&rc_arena[a]);
 #if RC_DEFERRED_ON
   for (i = 0; i < rc_frames_n; i++) {
     const MV *f = rc_frames[i];

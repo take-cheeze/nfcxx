@@ -716,7 +716,7 @@ static inline mrb_value nfcx_error_object(mrb_state *mrb, MrbbcCallError *errp) 
   {
     mrb_value obj;
     mrbbc_rescue_class(&obj, &err);
-    if (mrbbc_tag(&obj) == MRBBC_OBJ) return obj;
+    if (mrbbc_tag(&obj) == MRBBC_OBJ) return nfcx_out(obj);
   }
   mrb_value msg = mrb_str_new_cstr(mrb, err.message);
   const char *kname = err.kind[0] ? err.kind : "RuntimeError";

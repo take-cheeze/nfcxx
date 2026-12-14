@@ -526,6 +526,7 @@ static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
   b->slot = &b->own;
   b->t = t;
   mrbbc_foreign_new_marked(&box, &nfcx_data_domain_tag, b, nfcx_data_release, nfcx_data_mark);
+  mrbbc_arena_keep(&box);  /* (held across the ivar's allocation) */
   mrbbc_setiv(&v, nfcx_data_ivar, &box);
 }
 
