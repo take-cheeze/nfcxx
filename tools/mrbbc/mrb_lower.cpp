@@ -4046,8 +4046,9 @@ struct CallArgs {
 CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned k);
 
 // in_place: a call of a program method (or a native one) without keywords or a splat takes R[a] .. R[a+n] as its vector, as
-// vm.c's SEND does (a self call puts self in R[a] first, as its SSEND does). The callee copies the vector before it writes
-// *ret (mrbbc_bind, the native hook), and the registers past R[a] are the call's own, dead after it.
+// vm.c's SEND does (a self call puts self in R[a] first, as its SSEND does). The callee binds the vector before it writes
+// *ret (mrbbc_bind; a native hook reads its arguments first, MrbbcNativeHook's contract), and the registers past R[a] are
+// the call's own, dead after it.
 CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned n, unsigned k,
                         bool in_place = false) {
   if (n == 15 && c.vrest_x != 0 && a + 1 == c.vrest_x) return vrest_call_args(c, key, self, a, k);
@@ -18380,11 +18381,11 @@ static std::string world_enter_hooks(const std::string &text) {
     }
     ++body;
     while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
-    // (after kMethodCount's lets, which give the count and the flag)
-    while (text.compare(body, 10, "  (let %3 ") == 0 || text.compare(body, 10, "  (let %4 ") == 0) body = text.find('\n', body) + 1;
     out.append(text, from, body - from);
-    out += "  (eval (call void &\"mrbbc_world_enter_call\" (const int " + text.substr(digits, end - digits) +
-           ") %1 %2 %3 %4))\n";
+    // the count and the flag from the packed word (kMethodParams), in registers of the hook's own: not every body unpacks it
+    out += "  (let %90010 long (cshr long %5 (const int 2)))\n  (let %90011 long (and long %5 (const long 3)))\n"
+           "  (eval (call void &\"mrbbc_world_enter_call\" (const int " + text.substr(digits, end - digits) +
+           ") %1 %2 %90010 %90011))\n";
     from = body;
   }
   out.append(text, from, std::string::npos);
