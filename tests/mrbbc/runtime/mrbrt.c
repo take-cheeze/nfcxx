@@ -23722,7 +23722,7 @@ static void free_object(GCHdr *h) {
 #endif
 }
 
-#if GC_TRACE_ON
+#if GC_TRACE_ON && !MRBBC_GC_MMTK  /* (MMTk's sweep asks MMTk which objects live) */
 /* The backup trace (MRBBC_RC_TRACE_BACKUP) leaves an unreachable object that still has a count: a release can still come
  * for it (a register's old value, released after the call that replaced it), so it is not freed. Its count sticks and it is
  * reported once (MRBBC_GC_STATS=2, by trace): the counts missed it, a cycle or a count that runs high. */
