@@ -443,6 +443,18 @@ static void entry(MV *ret) {
   check(mrb_fixnum(mrb_funcall(&M, box, "payload", 0)) == 9, "Box#payload reads the C data (9)");
   check(DATA_PTR(box) != nullptr, "DATA_PTR of a Box is its pointer");
   check(mrb_data_check_get_ptr(&M, mrb_fixnum_value(1), &box_type) == nullptr, "a non-Box has no Box data");
+  /* BORROWED_WALK: nfcx_each_borrowed reports a live borrowed String's bytes and a C data's pointer with its type */
+  {
+    static const char rom[] = "mapped bytes";
+    struct Seen { const char *rom; void *box; int str, data; } seen = {rom, DATA_PTR(box), 0, 0};
+    mrb_value b = mrb_str_new_static(&M, rom, 12);
+    nfcx_each_borrowed(
+        &M, [](const char *p, long n, void *ctx) { Seen *s = (Seen *)ctx; s->str += p == s->rom && n == 12; },
+        [](void *ptr, const mrb_data_type *t, void *ctx) { Seen *s = (Seen *)ctx; s->data += ptr == s->box && t == &box_type; },
+        &seen);
+    check(seen.str == 1 && seen.data == 1, "nfcx_each_borrowed reports the borrowed String and the Box's data");
+    check(RSTRING_PTR(b) == rom, "the walk leaves a borrowed String in place");
+  }
   {
     mrb_value raw = mrb_obj_value(mrb_obj_alloc(&M, MRB_TT_DATA, box_cls));
     check(DATA_PTR(raw) == nullptr && DATA_TYPE(raw) == nullptr, "a new data object has a null pointer and type");

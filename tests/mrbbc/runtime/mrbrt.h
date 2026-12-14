@@ -671,6 +671,11 @@ void mrbbc_str_new(MV *dst, const char *p, long n);
 /* dst = a String of the n bytes at p, which it does not copy: p must stay valid and unchanged (ROM, a mapped file). Its first
  * mutation copies the bytes. */
 void mrbbc_str_new_static(MV *dst, const char *p, long n);
+/* BORROWED_WALK: after a collection (none outside mrbbc_run, so dead objects may be reported too), str(p, n, ctx) for each
+ * String that borrows bytes (mrbbc_str_new_static and the long slices of one), and foreign(data, ctx) for each foreign value
+ * of domain, whose borrowed bytes only its owner knows. What a platform asks before it reuses the memory under a borrow. */
+void mrbbc_each_borrowed(void (*str)(const char *p, long n, void *ctx), const void *domain,
+                         void (*foreign)(void *data, void *ctx), void *ctx);
 /* A native is about to write v's bytes (mruby's mrb_str_modify): FrozenError for a frozen String, and a borrowed one
  * takes a copy of its bytes first. */
 void mrbbc_str_modify(const MV *v);

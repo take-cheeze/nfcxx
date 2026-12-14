@@ -53,7 +53,7 @@ small_pid=$!
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc_test" "$rt/gc_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/weak_test" "$rt/weak_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
-# borrowed Strings (str_borrow_test.c): mrbbc_str_new_static's bytes in place, borrowed slices, a copy before a change
+# borrowed Strings (str_borrow_test.c): mrbbc_str_new_static's bytes in place, borrowed slices, a copy before a change, the walk of the live borrows
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/str_borrow_test" "$rt/str_borrow_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 # the reference-count verifier (rc_test.c): a runtime built with MRBBC_RC_VERIFY=1 checks the counts of Hash and object
 # values against the heap edges of each collection; it covers the walking pool with value size 8 only
