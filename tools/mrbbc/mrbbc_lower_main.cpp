@@ -214,6 +214,8 @@ int main(int argc, char **argv) {
       options.shared_dispatch = true;
     } else if (arg == "--flat-dispatch") {
       options.flat_dispatch = true;
+    } else if (arg == "--direct-static-sends") {
+      options.direct_static_sends = true;  // (the default; kept so existing command lines still work)
     } else if (arg == "--no-direct-static-sends") {
       options.direct_static_sends = false;
     } else if (arg == "--world-enter") {

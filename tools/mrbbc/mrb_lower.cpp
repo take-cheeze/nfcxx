@@ -296,6 +296,11 @@ struct SpecState {
 // child ireps that a TDEF defines) and the blocks (the child ireps that a BLOCK makes), numbered in the order they are
 // found, the names the program defines, and the function definitions written so far.
 struct Shared {
+  // --world-methods: the instance ancestors the boot recorded for each named class (the class first, in method-resolution order).
+  // has_world says the table was given; then the chain of an owner is this one, not the program's superclasses.
+  std::set<const mrb::Irep *> singleton_bodies;  // the method bodies of def self.name (SDEF): self is the class, not an instance
+  std::map<std::string, std::vector<std::string>> world_chain;
+  bool has_world = false;
   std::set<const mrb::Irep *> pruned;            // the method bodies --prune-uncalled leaves out (prune_uncalled_bodies)
   std::set<std::string> native_names;            // the native methods' names (LowerOptions::native_methods)
   std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
@@ -613,6 +618,10 @@ struct Ctx {
   // A typed native's send (typed_direct_prepare): the instruction it is at (SIZE_MAX: none), the symbol of its entry point and
   // the parameter types
   std::size_t typed_pc = SIZE_MAX;
+  std::size_t recv_pc = SIZE_MAX;  // the send whose explicit receiver the facts prove an instance of a class (recv_direct_prepare)
+  int recv_m = -1;                 // the method number that send binds to with no lookup
+  std::size_t new_pc = SIZE_MAX;   // the new whose class the facts prove (recv_direct_prepare): its initialize is bound to new_m
+  int new_m = -1;
   std::string typed_sym;
   std::vector<std::string> typed_params;
   // its arguments held unboxed (spec_farg_*), whether emit_method_branches took them and its argument vector; and in an entry
@@ -686,6 +695,7 @@ bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = true;  // LowerOptions::direct_static_sends (--no-direct-static-sends turns direct_static_target off)
+bool g_visibility_used = false;  // the program names a visibility keyword: explicit calls may hit a private method (type_class_prepare)
 const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
@@ -2622,6 +2632,17 @@ bool body_params(const mrb::Irep &body, Params &p) {
   return (aspec >> 24) == 0;
 }
 
+// arity_takes: whether a method body takes exactly n positional arguments with no keywords (the lookup's arity check passes):
+// the required and optional counts, and no rest only when n is within them. A body with other parameters is not bound.
+bool arity_takes(const mrb::Irep &body, long n) {
+  Params p;
+  if (!body_params(body, p)) return false;
+  if (p.kd != 0 || p.post != 0 || p.blk || p.noblock) return false;
+  if (n < p.req) return false;
+  if (p.rest == 0 && n > p.req + p.opt) return false;
+  return true;
+}
+
 // A method's block lives in %2. Its parameter may be copied, called or forwarded, but unsupported reads of a
 // holding register must still be refused. Call symbols and argument counts are metadata, not register reads.
 const std::string &sym_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc);
@@ -3574,6 +3595,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     const std::string name = sym_at(irep, sym, pc);
     sh.defined.insert(name);
     sh.method_names[body] = name;
+    if (singleton) sh.singleton_bodies.insert(body);
     if (kind == Kind::Class) sh.method_class[body] = &irep;
     if (!singleton && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0)
       sh.instance_defs.insert(body);
@@ -4415,7 +4437,13 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
       c.line("(eval (call void &\"mrbbc_shared_init\" " + c.reg(a) + " " + argv + " " + argc + " " + kw + "))");
     } else {
       const std::string id = c.fresh();
-      c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + argv + " " + argc + " " + kw + "))");
+      if (c.new_m >= 0) {
+        // the class is proved (recv_direct_prepare): its initialize is the one method of the name, with no lookup
+        c.line("(let " + id + " int (const int " + num(c.new_m) + "))");
+        g_direct_sites.insert({&c.irep, c.new_pc});
+      } else {
+        c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + argv + " " + argc + " " + kw + "))");
+      }
       const std::string block = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
       const bool shared = emit_method_branches(c, sh, "initialize", id, c.reg(a), argv, block, argc, kw);
       if (sh.native_names.count("initialize") != 0 && !shared)
@@ -4991,6 +5019,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
   g_const_fact.clear();
   g_new_safe = false;
+  g_visibility_used = false;
   g_class_chain.clear();
   g_subclass_unknown = false;
   if (g_module_mode) return;
@@ -5029,7 +5058,11 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       const mrb::Insn &in = insns[i];
       if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
           in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
-        if (rebinding.count(sym_at(*irep, in.args[1], in.pc)) != 0) return;
+        const std::string sname = sym_at(*irep, in.args[1], in.pc);
+        static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
+                                                         "private_class_method", "public_class_method"};
+        if (visibility.count(sname) != 0) g_visibility_used = true;
+        if (rebinding.count(sname) != 0) return;
       }
       if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
@@ -5158,6 +5191,79 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   }
 }
 
+bool on_caller_chain(const Shared &sh, const std::string &caller, const std::string &home);
+
+// unique_method_on: the one program method of the name a class's instances (scope, as the facts name it) find with no lookup,
+// or -1. The name must be the table's alone (no alias, dynamic definition, native or accessor of it), the method a class
+// body's instance method on the scope's chain (the scope itself, or an ancestor: a subclass that overrides the name would add a
+// second method, which refuses this).
+int unique_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
+  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
+  if (sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return -1;
+  }
+  std::set<int> ids;
+  const auto named = sh.methods_named.find(name);
+  if (named != sh.methods_named.end()) ids.insert(named->second.begin(), named->second.end());
+  if (ids.size() != 1) return -1;
+  const int m = *ids.begin();
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return -1;
+  const mrb::Irep *body = sh.methods[m];
+  if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
+  if (!arity_takes(*body, n)) return -1;
+  const auto home = sh.lexical.find(body);
+  if (home == sh.lexical.end()) return -1;
+  std::string where = home->second;
+  for (char &ch : where) {
+    if (ch == '|') ch = ':';
+  }
+  if (where != scope && !on_caller_chain(sh, scope, home->second)) return -1;
+  return m;
+}
+
+// The method an explicit receiver's send binds to with no lookup (recv_direct_prepare): unique_method_on, for a name that is
+// not one Ruby calls implicitly private, in a program with no visibility keyword (g_visibility_used), so every def is public
+// and the explicit call finds it as the lookup would.
+int recv_direct_target(const Shared &sh, const std::string &scope, const std::string &name, long n) {
+  if (g_visibility_used) return -1;
+  if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return -1;
+  return unique_method_on(sh, scope, name, n);
+}
+
+// recv_direct_prepare (--direct-static-sends): the send's binding, for the instruction being lowered (Ctx::recv_pc, new_pc).
+// A send whose explicit receiver the type facts prove an instance of a class binds to that class's one method of the name
+// (recv_direct_target); a new of a class object the facts prove (no new of the program's own) binds its initialize, the one
+// method of initialize on the class's chain (unique_method_on). Only sends with no block and no keyword arguments.
+void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+  c.recv_pc = SIZE_MAX;
+  c.recv_m = -1;
+  c.new_pc = SIZE_MAX;
+  c.new_m = -1;
+  if (!g_direct_static_sends || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return;
+  const bool zero = in.op == mrb::OP_SEND0;
+  const unsigned n = zero ? 0 : in.args.at(2) & 0x0f, k = zero ? 0 : in.args.at(2) >> 4;
+  if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
+  const auto rf = facts.find(in.args.at(0));
+  if (rf == facts.end()) return;
+  const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
+  if (name == "new" && ty_is_cls(rf->second)) {
+    if (!g_new_safe) return;
+    const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj - 1) / 2));
+    const int m = unique_method_on(sh, scope, "initialize", n);
+    if (m < 0) return;
+    c.new_pc = in.pc;
+    c.new_m = m;
+    return;
+  }
+  if (!ty_is_inst(rf->second)) return;
+  const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
+  const int m = recv_direct_target(sh, scope, name, n);
+  if (m < 0) return;
+  c.recv_pc = in.pc;
+  c.recv_m = m;
+}
+
 // FREEZE_FOLD (bc2cpp's codegen_freeze_fold.rb has the same rule): the answer of a send the type facts decide, emitted as its
 // bool with no dispatch. -1 keeps the send; else 0 (false) or 1 (true). The receiver is R[a] (R[0], self, for an SSEND),
 // the argument R[a+1]. Soundness: a fact holds on every path that reaches the send (the join of two kinds gives none), and
@@ -5248,6 +5354,22 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
   c.typed_params = params;
 }
 
+bool class_chain(const Shared &sh, const std::string &start, std::vector<std::string> &chain);
+std::string world_name(const std::string &cref);
+
+// on_caller_chain: whether the class home (a method's lexical scope) is on the instance chain of the class caller: the table's when
+// it was given (names as the table spells them), else the program's (class_chain). Unknown chains answer no.
+bool on_caller_chain(const Shared &sh, const std::string &caller, const std::string &home) {
+  if (sh.has_world) {
+    const auto chain = sh.world_chain.find(world_name(caller));
+    if (chain == sh.world_chain.end()) return false;
+    return std::find(chain->second.begin(), chain->second.end(), world_name(home)) != chain->second.end();
+  }
+  std::vector<std::string> chain;
+  if (!class_chain(sh, caller, chain)) return false;
+  return std::find(chain.begin(), chain.end(), home) != chain.end();
+}
+
 // The method number a self call of name in the caller binds to with no lookup, under the proof given by disabled,
 // no_subclass and no_bind (direct_static_prepare's fields), or -1.
 int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name, bool disabled,
@@ -5272,8 +5394,11 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
   if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || m == sh.dm_id || sh.accessors.count(m) != 0) return -1;
   const mrb::Irep *body = sh.methods[m];
   if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
+  // the method is the caller's own class's or one of its ancestors' (the one method of the name, so no class on the chain
+  // overrides it for any receiver of the caller's class or a subclass of it)
   const auto home = sh.lexical.find(body);
-  if (home == sh.lexical.end() || home->second != caller->second) return -1;
+  if (home == sh.lexical.end()) return -1;
+  if (home->second != caller->second && !on_caller_chain(sh, caller->second, home->second)) return -1;
   return m;
 }
 
@@ -5953,7 +6078,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
   const unsigned blk_reg = block_reg(a, n, k);
-  const int direct_m = dispatch && mode == SendMode::kSelf ? direct_self_target(sh, c, name, n, k, has_blk) : -1;
+  const int direct_m = dispatch && mode == SendMode::kSelf ? direct_self_target(sh, c, name, n, k, has_blk)
+                       : (dispatch && mode == SendMode::kDirect && !has_blk && c.recv_pc == in.pc) ? c.recv_m : -1;
   const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic && direct_m < 0;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
@@ -6917,6 +7043,67 @@ std::string sclass_base(const std::string &cref) {
   return cref;
 }
 
+// object_builtin_lift: the Object builtins (Kernel and BasicObject methods of mruby) a self call of which the lowering may make an
+// explicit call on self, when owner_chain_clear allows it. send, respond_to?, method and initialize are left out: they have
+// their own reflective or constructor handling.
+bool object_builtin_lift(const std::string &name) {
+  static const std::set<std::string> names = {"class", "dup", "clone", "freeze", "frozen?", "is_a?",
+                                              "kind_of?", "instance_of?"};
+  return names.count(name) != 0;
+}
+
+// world_name: a program class's cref in the table's spelling ("A|B" is "A::B"; a singleton class is its class, see sclass_base)
+std::string world_name(const std::string &cref) {
+  std::string out = cref;
+  for (std::size_t p = out.find('|'); p != std::string::npos; p = out.find('|', p + 2)) out.replace(p, 1, "::");
+  return out;
+}
+
+// load_world (--world-methods=FILE): the "A owner ancestor" rows of the table, the owner's instance ancestors in order
+void load_world(Shared &sh, const LowerOptions &options) {
+  if (options.world_methods.empty()) return;
+  std::ifstream in(options.world_methods);
+  if (!in) throw std::runtime_error("cannot read --world-methods file: " + options.world_methods);
+  for (std::string line; std::getline(in, line);) {
+    std::vector<std::string> f;
+    std::istringstream row(line);
+    for (std::string field; std::getline(row, field, '\t');) f.push_back(field);
+    if (f.size() == 3 && f[0] == "A") sh.world_chain[f[1]].push_back(f[2]);
+  }
+  sh.has_world = true;
+}
+
+// world_owner_clear: owner_chain_clear with the table (--world-methods). The owner's chain is the one the boot recorded, so the
+// program's superclasses need not be known. The name is clear when no class on that chain defines it and no class defining it
+// has the owner on its own recorded chain (a subclass's override would be the method self finds). A class the table does not
+// record blocks it, as a class that could be anywhere does.
+bool world_owner_clear(const Shared &sh, const std::string &owner_cref, const std::string &name) {
+  const std::string owner = world_name(owner_cref);
+  const auto chain = sh.world_chain.find(owner);
+  if (chain == sh.world_chain.end()) return false;
+  std::set<std::string> defining;  // the classes that define the name, in the table's spelling
+  for (const auto &site : sh.dm_names) {
+    if (!glob_match(site.second, name)) continue;
+    if (site.first == "?" || site.first.empty()) return false;
+    defining.insert(world_name(sclass_base(site.first)));
+  }
+  for (const auto &[body, cls] : sh.method_class) {
+    if (sh.method_names.at(body) == name) defining.insert(world_name(sclass_base(body_cref(sh, cls))));
+  }
+  if (defining.empty() && sh.defined.count(name) != 0) return false;
+  for (const std::string &c : chain->second) {
+    if (defining.count(c) != 0) return false;
+  }
+  for (const std::string &d : defining) {
+    const auto dc = sh.world_chain.find(d);
+    if (dc == sh.world_chain.end()) return false;
+    for (const std::string &c : dc->second) {
+      if (c == owner) return false;  // d is a subclass of the owner, or includes it
+    }
+  }
+  return true;
+}
+
 // owner_chain_clear: a self call of a name the program defines is still Object's method, as CRuby's lookup finds it, when the
 // class a method (or a block of one) is defined in has a known chain (class_chain) on which no class defines the name, and
 // no class defining it has that class on its own chain (a subclass's override would be self's method, which the call must
@@ -6929,6 +7116,13 @@ bool owner_chain_clear(const Shared &sh, const mrb::Irep *method, const std::str
   const auto first = sh.method_class.find(method);
   if (first == sh.method_class.end()) return false;
   const std::string owner = body_cref(sh, first->second);
+  // new keeps the program's own chain: with the table, its lift also reaches sites the lowering refuses (a Class#new that is not the
+  // explicit call's), so only the other builtins take the recorded chain
+  if (sh.has_world && name != "new") {
+    // the recorded chain is an instance's: a singleton method (def self.name, a def in a class << self body) runs with self = its class
+    if (sh.singleton_bodies.count(method) != 0 || (owner.size() >= 4 && owner.compare(owner.size() - 4, 4, "::<<") == 0)) return false;
+    return world_owner_clear(sh, sclass_base(owner), name);
+  }
   std::vector<std::string> chain;
   if (!class_chain(sh, owner, chain)) return false;
   // a define_method whose name may be this one defines it on the class its call runs in (and that class's subclasses): a call
@@ -15098,6 +15292,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     c.fret_acc = (fret_kind & kFretAcc) != 0;
     spec_site(c, in, tyf[idx]);  // (methods specialized by argument types)
     typed_direct_prepare(c, sh, in, tyf[idx]);
+    recv_direct_prepare(c, sh, in, tyf[idx]);
     std::string fnew_done;
     if (fnew_site(idx)) {
       std::vector<std::pair<unsigned, Unboxed>> fargs;
@@ -16846,10 +17041,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         const mrb::Irep *home = kind == Kind::Method ? &irep
                                 : kind == Kind::Block && sh.block_method.count(&irep) != 0 ? sh.block_method.at(&irep)
                                                                                            : nullptr;
-        const bool lift = (name == "new" || name == "hash") && owner_chain_clear(sh, home, name);
+        const bool lift = (name == "new" || name == "hash" || object_builtin_lift(name)) && owner_chain_clear(sh, home, name);
         // Kernel#hash of self, a name the program does not define: the explicit call's Object#hash (the hash Hash keys and
         // eql? use; a Struct's or a Data's of its members)
         if (name == "hash" && (sh.defined.count(name) == 0 || lift) && k == 0 && n == 0 && in.op != mrb::OP_SSENDB) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false);
+          break;
+        }
+        // An Object builtin of self (object_builtin_lift) a program that does not define it on self's chain: the explicit call on
+        // self finds Object's builtin, with the arguments the call has (none is a splat or a block).
+        if (object_builtin_lift(name) && (sh.defined.count(name) == 0 || lift) && k == 0 && in.op != mrb::OP_SSENDB) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false);
           break;
@@ -18830,6 +19032,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   } reset;
   g_report = &out;
   Shared sh;
+  load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
@@ -18918,6 +19121,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_sym_ids = options.sym_ids;
   set_module_options(options);
   Shared sh;
+  load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
@@ -19125,6 +19329,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   set_module_options(options);
   const mrb::Irep &root = module.root;
   Shared sh;
+  load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
