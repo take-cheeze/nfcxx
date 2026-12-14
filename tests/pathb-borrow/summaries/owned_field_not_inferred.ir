@@ -1,0 +1,4 @@
+(ir-module "owned" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "Str") 16 8 (field "p" 0 (ptr char)) (field "n" 8 int))
+(function "data" (ret (ptr char)) (params (param %0 "p" (ptr (struct "Str"))))
+(decl %0 param) (let %1 (ptr char) (load (ptr char) %0)) (return %1))

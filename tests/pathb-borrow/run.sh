@@ -293,9 +293,15 @@ cc "$tmp/lay.s" -o "$tmp/lay"
 "$tmp/lay" || { echo "FAIL $lay runtime: expected 0"; exit 1; }
 NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir tests/pathb-borrow/contracts/nolayouts.cpp > "$tmp/nolay.ir"
 grep '^(borrow-layout ' "$tmp/nolay.ir" > "$tmp/nolay.layouts" || true
-printf '%s\n' '(borrow-layout (struct "Plain") 16 8 (field "z" 0 int) (field "next" 8 (ptr (const (struct "Plain")))))' |
+printf '%s\n' '(borrow-layout (struct "Base") 4 4 (field "x" 0 int))' \
+  '(borrow-layout (struct "Der") 8 4 (field "<base0>" 0 (struct "Base")) (field "y" 4 int))' \
+  '(borrow-layout (struct "HasU") 4 4 (field "u" 0 (union-of 4 4 int float)))' \
+  '(borrow-layout (struct "Plain") 16 8 (field "z" 0 int) (field "next" 8 (ptr (const (struct "Plain")))))' |
   cmp - "$tmp/nolay.layouts" || { echo "FAIL nolayouts.cpp records"; cat "$tmp/nolay.layouts"; exit 1; }
-scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > /dev/null
+scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > "$tmp/nolay.qbe"
+# The emitter and its oracle validate the <baseN> and (union-of ...) records alike.
+scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > "$tmp/nolay-oracle.qbe"
+cmp "$tmp/nolay.qbe" "$tmp/nolay-oracle.qbe" || { echo "FAIL nolayouts.cpp: emitter and oracle differ"; exit 1; }
 echo "ok   frontend borrow-layout records, record-less mutant, unsupported structs, and native execution"
 pass=$((pass + 1))
 # A const pointer result gets a shared alias summary; writing its source while the
@@ -766,6 +772,28 @@ for src in tests/pathb-borrow/strings/*.ir; do
     cmp "$tmp/string.qbe" "$tmp/string-oracle.qbe"
   fi
   echo "ok   $src (--effects scripts/pathb-string.effects)"
+  pass=$((pass + 1))
+done
+# An owned returned source, (owned K KIND), is parsed alike by the checker, the QBE emitter and its oracle.
+for src in tests/pathb-borrow/inferred/owned_read.ir tests/pathb-borrow/returned/owned_field.ir; do
+  scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/owned.qbe"
+  scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/owned-oracle.qbe"
+  cmp "$tmp/owned.qbe" "$tmp/owned-oracle.qbe"
+  for emitter in scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+    rc=0
+    sed 's/(owned 0 shared)/(owned 0)/' "$src" > "$tmp/owned-bad.ir"
+    scripts/mrb.rb "$emitter" --no-prune "$tmp/owned-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && grep -Fq 'returned alias contract form' "$tmp/out" || { echo "FAIL $emitter accepted a malformed owned source"; cat "$tmp/out"; exit 1; }
+  done
+  echo "ok   $src (emitter and oracle parse owned sources)"
+  pass=$((pass + 1))
+done
+# An addr argument (the callee takes the address only) is parsed alike by the emitter and its oracle.
+for src in tests/pathb-borrow/calls/addr_uninit_ok.ir tests/pathb-borrow/returned/addr_alias.ir; do
+  scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/addr.qbe"
+  scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/addr-oracle.qbe"
+  cmp "$tmp/addr.qbe" "$tmp/addr-oracle.qbe"
+  echo "ok   $src (emitter and oracle parse addr arguments)"
   pass=$((pass + 1))
 done
 for src in tests/pathb-borrow/calls/cstr_*_ok.ir tests/pathb-borrow/calls/counted_*_ok.ir tests/pathb-borrow/calls/throw_external_ok.ir; do

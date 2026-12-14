@@ -522,6 +522,25 @@ class BorrowLayouts
               used: (0...count).flat_map { |i| elem[:used].map { |b| i * n + b } },
               objects: (0...count).flat_map { |i| elem[:objects].map { |o, t| [i * n + o, t] } }}
     end
+    if head(ty) == 'union-of'
+      # (union-of SIZE ALIGN ALT...): zero or more alternatives overlapping at offset 0. No byte is required (the active member
+      # is not known statically, so the bytes are padding to a whole-object borrow), but each alternative's
+      # subobjects may be borrowed, and such a borrow requires that alternative's own fields.
+      raise @bad, 'semantic union field type' unless ty.length >= 3
+      size = number(ty[1])
+      align = number(ty[2])
+      unless size > 0 && size <= 4096 && align > 0 && align <= 4096 && (align & (align - 1)) == 0 && size % align == 0
+        raise @bad, 'invalid semantic union size/alignment'
+      end
+      objects = []
+      ty.drop(3).each do |alt|
+        desc = field_type(alt, visiting)
+        raise @bad, 'semantic union member exceeds its union' if desc[:size] > size
+        raise @refused, 'unaligned semantic fields are unsupported' if align < desc[:align]
+        objects.concat(desc[:objects])
+      end
+      return {size: size, align: align, used: [], objects: objects}
+    end
     k = key(ty)
     raise @refused, 'unsupported semantic field type' unless k
     resolve(k, visiting)
@@ -590,7 +609,7 @@ class BorrowCallEffects
       end
       args = f[6].drop(1)
       args.each do |arg|
-        unless arg.is_a?(Array) && %w[value read write init consume byval byval-deep cstr counted].include?(arg[0]) &&
+        unless arg.is_a?(Array) && %w[value addr read write init consume byval byval-deep cstr counted].include?(arg[0]) &&
                arg.length == (arg[0] == 'counted' ? 3 : 2)
           raise bad, 'call argument effect form'
         end
@@ -621,31 +640,37 @@ class BorrowCallEffects
       end
       if alias_result
         alias_result = alias_forms.map do |form|
-          unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2 &&
-                 form.is_a?(Array) && form.length == 4 && form[0] == 'from-arg' &&
-                 %w[shared exclusive].include?(form[3])
+          # (from-arg K OFF KIND) is a range of argument K; (owned K KIND) is memory argument K owns (see below).
+          owned = form.is_a?(Array) && form[0] == 'owned'
+          unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2 && form.is_a?(Array) &&
+                 (owned ? form.length == 3 : form.length == 4 && form[0] == 'from-arg') &&
+                 %w[shared exclusive].include?(form[-1])
             raise bad, 'returned alias contract form'
           end
           index = layouts.number(form[1])
-          offset = layouts.number(form[2])
+          offset = owned ? 0 : layouts.number(form[2])
           source = args[index]
-          unless source && %w[read write].include?(source[0])
-            raise refused, 'returned aliases require a read or write source argument'
+          unless source && %w[addr read write].include?(source[0])
+            raise refused, 'returned aliases require an addr, read or write source argument'
           end
-          if form[3] == 'exclusive' && source[0] != 'write'
-            raise refused, 'exclusive returned aliases require a write source argument'
+          # An address-only source grants what the caller's place grants: the callee does not access it.
+          if form[-1] == 'exclusive' && !%w[addr write].include?(source[0])
+            raise refused, 'exclusive returned aliases require an addr or write source argument'
           end
           # A pointer to const grants no writes, so its alias is shared.
           pointee = result[1]
           pointee = pointee[1] while pointee.is_a?(Array) && pointee[0] == 'const' && pointee.length == 2
-          if !pointee.equal?(result[1]) && form[3] != 'shared'
+          if !pointee.equal?(result[1]) && form[-1] != 'shared'
             raise refused, 'returned aliases of const pointees must be shared'
           end
           width = layouts.field_type(pointee, [])[:size]
+          # An owned source is memory that argument K owns, such as a string's buffer (inline or on the heap). The
+          # result keeps the whole argument borrowed, and accesses through it are not tracked, as for external memory.
+          width = layouts.field_type(source[1], [])[:size] if owned
           if offset + width > layouts.field_type(source[1], [])[:size]
             raise refused, 'returned alias range escapes its source argument'
           end
-          {arg: index, offset: offset, kind: form[3], width: width}
+          {arg: index, offset: offset, kind: form[-1], width: width, owned: owned}
         end
         # Sources in one argument must be disjoint ranges: a call takes a loan of each.
         alias_result.each_with_index do |s, i|
