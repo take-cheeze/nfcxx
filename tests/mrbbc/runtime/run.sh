@@ -32,12 +32,18 @@ done
 cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_FIBER_STACK=16384 \
   -DMRBBC_FIBER_TEST_STACK=16384 -I"$onig_inc" -o "$work/fiber_overflow" "$rt/fiber_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
 overflow_pid=$!
-# The native mrbgem methods (mruby_compat, run_native_gem.sh with a work directory of its own): without and with GC stress
+# The native mrbgem methods (mruby_compat, run_native_gem.sh with a work directory of its own): without and with GC stress,
+# under the conservative scan and freeing by count (MRBBC_RC, the natives' arena)
 native_stress=("" 1)
+native_gc=(-DMRBBC_GC_CONSERVATIVE=1 -DMRBBC_GC_CONSERVATIVE=1)
+if [ "${MRBBC_VALUE:-8}" != 16 ]; then  # (counting needs a word layout)
+  native_stress+=("" 1)
+  native_gc+=(-DMRBBC_RC=1 -DMRBBC_RC=1)
+fi
 native_pids=()
 for i in "${!native_stress[@]}"; do
-  MRBBC_VALUE="${MRBBC_VALUE:-8}" NATIVE_GC_STRESS=${native_stress[$i]} "$rt/mruby_compat/test/run_native_gem.sh" \
-    > "$work/native_$i.txt" 2>&1 &
+  MRBBC_VALUE="${MRBBC_VALUE:-8}" NATIVE_GC_STRESS=${native_stress[$i]} NATIVE_GC_FLAGS=${native_gc[$i]} \
+    "$rt/mruby_compat/test/run_native_gem.sh" > "$work/native_$i.txt" 2>&1 &
   native_pids+=($!)
 done
 cc -std=c99 -Wall -Wextra -Werror -O2 -o "$work/crmath_test" "$rt/crmath_test.c" -lm &
@@ -215,11 +221,11 @@ esac
 for i in "${!native_stress[@]}"; do
   stress=${native_stress[$i]}
   if ! wait "${native_pids[$i]}"; then
-    echo "FAIL native gem test (value ${MRBBC_VALUE:-8}, GC stress ${stress:-off}):"
+    echo "FAIL native gem test (value ${MRBBC_VALUE:-8}, ${native_gc[$i]}, GC stress ${stress:-off}):"
     cat "$work/native_$i.txt"
     fail=1
   else
-    echo "native gem test (value ${MRBBC_VALUE:-8}, GC stress ${stress:-off}): $(tail -1 "$work/native_$i.txt")"
+    echo "native gem test (value ${MRBBC_VALUE:-8}, ${native_gc[$i]}, GC stress ${stress:-off}): $(tail -1 "$work/native_$i.txt")"
   fi
 done
 

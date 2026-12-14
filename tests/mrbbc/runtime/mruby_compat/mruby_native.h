@@ -16,6 +16,14 @@
 #include <string.h>
 #include <stdint.h>
 
+/* a counting runtime (MRBBC_RC, MRBBC_RC_VERIFY): a value the layer stores in a counted slot (a frame's, a register) is counted
+ * there, because leaving the frame or overwriting the register releases it */
+#if (defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)
+#define nfcx_rc_count(v) mrbbc_rc_inc_word((v).w)
+#else
+#define nfcx_rc_count(v) ((void)0)
+#endif
+
 /* the frame of the native call in progress (the innermost one is the top of nfcx_frames) */
 /* File-scope state is inline (one copy for the whole program, as C++17 variables): a gem's translation units register into and
  * read the same method registry, frames and data domain. */
@@ -102,14 +110,17 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   buf = (MV *)malloc(sizeof(MV) * (size_t)(argc + 2));
   if (buf == NULL) (mrbbc_raise)("NoMemoryError", "failed to allocate memory");
   mrbbc_gc_enter(&gc, buf, argc + 2);
-  for (long j = 0; j <= argc; j++) buf[j] = argv[j];
-  buf[argc + 1] = *blk;
+  for (long j = 0; j <= argc + 1; j++) {
+    buf[j] = j <= argc ? argv[j] : *blk;
+    nfcx_rc_count(buf[j]);
+  }
   f.self = buf[0];
   f.argc = argc;
   f.argv = buf + 1;
   f.blk = buf[argc + 1];
   f.proc = nfcx_natives[k].proc;
   nfcx_frames[nfcx_frame_n++] = f;
+  const long arena = mrbbc_arena_save();
 #ifdef NFCX_MRUBY_CXX_EXCEPTION
   /* the C function runs as C++ code; what it throws is raised here, after the C++ frames are gone (NFCX_MRUBY_CXX_EXCEPTION) */
   {
@@ -119,6 +130,8 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
     failed = nfcx_native_call_cxx(nfcx_natives[k].fn, f.self, &r, &exc);
     nfcx_runtime_zone = saved;
     nfcx_frame_n--;
+    if (failed == 0) nfcx_rc_count(r);  /* (the caller's register, before the arena lets go of r) */
+    mrbbc_arena_restore(arena);
     mrbbc_gc_leave(&gc);
     free(buf);
     if (failed == 1) {
@@ -130,6 +143,8 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
 #else
   r = nfcx_natives[k].fn(nfcx_M, f.self);
   nfcx_frame_n--;
+  nfcx_rc_count(r);  /* (the caller's register, before the arena lets go of r) */
+  mrbbc_arena_restore(arena);
   mrbbc_gc_leave(&gc);
   free(buf);
 #endif
@@ -411,7 +426,7 @@ static inline mrb_value nfcx_yield_raw(mrb_value blk, mrb_int argc, const mrb_va
   for (k = 0; k < argc; k++) vec[k + 1] = argv[k];
   mrbbc_yield(&ret, &blk, vec, (long)argc);
   if (vec != small) free(vec);
-  return ret;
+  return nfcx_out(ret);
 }
 #ifdef NFCX_MRUBY_CXX_EXCEPTION
 struct nfcx_yield_job {
@@ -573,7 +588,7 @@ static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *nam
   (void)M;
   if (s == NULL) {
     mrbbc_getiv(&out, &obj, name);
-    return out;
+    return nfcx_out(out);
   }
   {
     const char *p = (const char *)(*b->slot) + s->offset;
@@ -642,10 +657,11 @@ static inline mrb_value mrb_hash_fetch(mrb_state *M, mrb_value h, mrb_value key,
   for (i = 0; i < n; i++) {
     mrb_value k;
     mrbbc_hash_key(&k, &h, i);
+    nfcx_out(k);
     if (nfcx_eq(k, key)) {
       mrb_value v;
       mrbbc_hash_val(&v, &h, i);
-      return v;
+      return nfcx_out(v);
     }
   }
   return def;
@@ -737,7 +753,7 @@ static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, mrb_sym sym) 
   mrb_value out;
   (void)M;
   mrbbc_getmcnst(&out, &mod, nfcx_sym_name(sym));
-  return out;
+  return nfcx_out(out);
 }
 static inline void mrb_const_set(mrb_state *M, mrb_value mod, mrb_sym sym, mrb_value v) {
   (void)M;
@@ -780,7 +796,7 @@ static inline mrb_value mrb_const_get(mrb_state *M, mrb_value mod, const char *n
   mrb_value out;
   (void)M;
   mrbbc_getmcnst_dyn(&out, &mod, name);
-  return out;
+  return nfcx_out(out);
 }
 static inline void mrb_const_set(mrb_state *M, mrb_value mod, const char *name, mrb_value v) {
   (void)M;
@@ -861,7 +877,7 @@ static inline mrb_value nfcx_array_sort_bang(mrb_state *M, mrb_value self) {
   mrb_get_args(M, "&", &blk);
   if (mrb_nil_p(blk)) mrbbc_ary_sort_bang(&ret, &self);
   else mrbbc_blk_misc(&ret, &self, &blk, NULL, 0, MRBBC_B_SORT_BANG);
-  return ret;
+  return nfcx_out(ret);
 }
 static inline mrb_method_t nfcx_method_search(mrb_state *M, RClass *c, mrb_sym sym) {
   mrb_method_t m;
@@ -910,7 +926,7 @@ static inline mrb_value mrb_cptr_value(mrb_state *M, void *p) {
   mrb_value v;
   (void)M;
   mrbbc_int_new(&v, (long long)(intptr_t)p);
-  return v;
+  return nfcx_out(v);
 }
 static inline mrb_value mrb_format(mrb_state *M, const char *fmt, ...) {
   char buf[512];
