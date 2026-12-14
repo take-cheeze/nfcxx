@@ -712,7 +712,7 @@ void mrbbc_flt_new(MV *dst, long long bits) {
 #if MRBBC_VALUE == 4 && UINTPTR_MAX == 0xffffffffu && !defined(__unix__) && !defined(__APPLE__) && !defined(_WIN32)
 /* Stay in the same 16-byte pool size classes on a Cortex-M, including the conservative collector's link. */
 typedef char mrbbc_small_def[sizeof(GCHdr) + sizeof(MDef) <= (MRBBC_SMALL_SYMBOLS ? 48 : 64) ? 1 : -1];
-typedef char mrbbc_small_class[sizeof(GCHdr) + sizeof(MClass) <= 112 ? 1 : -1];
+typedef char mrbbc_small_class[sizeof(GCHdr) + sizeof(MClass) <= 96 ? 1 : -1];
 #endif
 /* The lowered code's Float operations box their result here (the word layouts). The lowered code tells a Float by the
  * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
@@ -2198,7 +2198,7 @@ void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, lon
  * methods and the modules it extends, the first argument nearest (Ruby's order), a later prepend before the earlier ones; a
  * module already prepended is skipped. The value (CRuby's singleton class, which the lowering does not make) is not read;
  * *dst gets obj. An object of a program class only (the singleton class of a class or a builtin value is not lowered). */
-static void cls_list_add(MClass ***v, long *n, long *cap, MClass *m);
+static void cls_list_add(MClass ***v, long *n, MClass *m);
 void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc) {
   long k, i;
   MObj *o;
@@ -2224,7 +2224,7 @@ void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc) {
       o->ext = x;
     }
     for (i = 0; i < o->ext->ninc; i++) seen = seen || o->ext->incs[i] == m;
-    if (!seen) cls_list_add(&o->ext->incs, &o->ext->ninc, &o->ext->capinc, m);
+    if (!seen) cls_list_add(&o->ext->incs, &o->ext->ninc, m);
   }
   rc_push_item(dst, argv[0]);
 }
@@ -2321,14 +2321,14 @@ static int extends_module(const MV *v, MClass *m) {
   return 0;
 }
 
-static void cls_list_add(MClass ***v, long *n, long *cap, MClass *m) {
+static void cls_list_add(MClass ***v, long *n, MClass *m) {
   meth_epoch++; /* an include or extend changes the method lookup */
-  if (*n == *cap) {
-    long ncap = *cap ? 2 * *cap : 4;
+  /* Module lists only grow. At each power of two the next append doubles the allocation. */
+  if (*n == 0 || (*n & (*n - 1)) == 0) {
+    size_t ncap = *n ? (size_t)*n * 2 : 1;
     MClass **p = realloc(*v, (size_t)ncap * sizeof *p);
     if (p == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     *v = p;
-    *cap = ncap;
   }
   (*v)[(*n)++] = m;
 }
@@ -2342,7 +2342,7 @@ RT_SHARED MClass *kernel_module(void) {
     kernel->key = kernel->name = "Kernel";
     kernel->is_module = 1;
     /* Kernel precedes all other includes in insertion order, so lookup visits it last. */
-    cls_list_add(&object->incs, &object->ninc, &object->capinc, kernel);
+    cls_list_add(&object->incs, &object->ninc, kernel);
     memmove(object->incs + 1, object->incs, (size_t)(object->ninc - 1) * sizeof *object->incs);
     object->incs[0] = kernel;
     kernel->next = class_registry;
@@ -2407,11 +2407,11 @@ void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which
     if (which == 0) {
       if (has_ancestor(m, target)) mrbbc_raise("ArgumentError", "cyclic include detected");
       if (has_ancestor(target, m)) continue;
-      cls_list_add(&target->incs, &target->ninc, &target->capinc, m);
+      cls_list_add(&target->incs, &target->ninc, m);
     } else if (tag_of(&self) == MRBBC_CLS) {
       MClass *c = cls_of(&self);
       if (extends_module(&self, m)) continue;
-      cls_list_add(&c->exts, &c->next_, &c->capext, m);
+      cls_list_add(&c->exts, &c->next_, m);
     } else {
       MObj *o = obj_of(&self);
       if (extends_module(&self, m)) continue;
@@ -2420,7 +2420,7 @@ void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which
         x->key = x->name = "";
         o->ext = x;
       }
-      cls_list_add(&o->ext->exts, &o->ext->next_, &o->ext->capext, m);
+      cls_list_add(&o->ext->exts, &o->ext->next_, m);
     }
   }
   /* then each module's hook, as CRuby calls it after append_features (extend_object): M.included(base) for include,
@@ -2470,7 +2470,7 @@ void mrbbc_prepend(MV *dst, const MV *recv, const MV *argv, long argc) {
                target->name);
       mrbbc_raise("NotImplementedError", msg);
     }
-    cls_list_add(&target->pres, &target->npre, &target->cappre, m);
+    cls_list_add(&target->pres, &target->npre, m);
   }
   rc_push_item(dst, *recv);
 }
@@ -12856,7 +12856,7 @@ static void world_strn(FILE *f, const char *s, long n) {
 }
 
 /* the classes the dump lists, in the order they were reached */
-typedef struct WorldSet { MClass **v; long n, cap; } WorldSet;
+typedef struct WorldSet { MClass **v; long n; } WorldSet;
 static long world_index(WorldSet *s, MClass *c) {
   long i;
   for (i = 0; i < s->n; i++) if (s->v[i] == c) return i;
@@ -12864,7 +12864,7 @@ static long world_index(WorldSet *s, MClass *c) {
 }
 static void world_add(WorldSet *s, MClass *c) {
   if (c == NULL || world_index(s, c) >= 0) return;
-  cls_list_add(&s->v, &s->n, &s->cap, c);
+  cls_list_add(&s->v, &s->n, c);
 }
 /* a class the program made (the registry's, a Struct or Data class) or a builtin class it added to */
 static int world_touched(const MClass *c) {
@@ -13108,7 +13108,7 @@ static void world_close(FILE *f) {
  * reflective sites are left for the program's end (world_file, world_at_exit). */
 int mrbbc_world_dump(const char *path) {
   FILE *f = strcmp(path, "-") == 0 ? stdout : fopen(path, "w");
-  WorldSet s = {NULL, 0, 0};
+  WorldSet s = {NULL, 0};
   MClass *c;
   long i;
   int k;
@@ -14155,12 +14155,12 @@ static void ri_ivars(RImg *r, const MV *self) {
   world_tab[world_tab_n] = NULL;
   free(names);
 }
-static void ri_cls_list(RImg *r, MClass ***v, long *n, long *cap) {
+static void ri_cls_list(RImg *r, MClass ***v, long *n) {
   long k = ri_len(r, 1u << 20), i;
   *n = 0;
   for (i = 0; i < k && r->error == NULL; i++) {
     MClass *m = ri_cls(r);
-    if (m != NULL) cls_list_add(v, n, cap, m);
+    if (m != NULL) cls_list_add(v, n, m);
   }
 }
 /* a class's contents; a builtin one (fill_only) keeps its name, superclass and kind */
@@ -14192,9 +14192,9 @@ static void ri_class_body(RImg *r, MClass *c, int fill_only) {
     c->smembers = m;
     c->nsmembers = nm;
   }
-  ri_cls_list(r, &c->incs, &c->ninc, &c->capinc);
-  ri_cls_list(r, &c->pres, &c->npre, &c->cappre);
-  ri_cls_list(r, &c->exts, &c->next_, &c->capext);
+  ri_cls_list(r, &c->incs, &c->ninc);
+  ri_cls_list(r, &c->pres, &c->npre);
+  ri_cls_list(r, &c->exts, &c->next_);
   ri_defs(r, &c->defs);
   ri_defs(r, &c->sdefs);
   ri_consts(r, &c->consts);
@@ -29834,7 +29834,7 @@ static void uri_init(void) {
   }
   /* URI::Generic includes URI (a URI is_a? URI) */
   if (!has_ancestor(uri_cls[UC_GENERIC], uri_cls[UC_URI]))
-    cls_list_add(&uri_cls[UC_GENERIC]->incs, &uri_cls[UC_GENERIC]->ninc, &uri_cls[UC_GENERIC]->capinc, uri_cls[UC_URI]);
+    cls_list_add(&uri_cls[UC_GENERIC]->incs, &uri_cls[UC_GENERIC]->ninc, uri_cls[UC_URI]);
   uri_ready = 1;
   mrbbc_gc_enter(&frame, roots, 2);
   /* DEFAULT_PORT of each class, and URI::DEFAULT_PARSER and RFC3986_PARSER (the parser object) */
