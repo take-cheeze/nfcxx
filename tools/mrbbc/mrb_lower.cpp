@@ -303,6 +303,7 @@ struct Shared {
   std::string def_info;
   std::ostringstream data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
+  std::map<std::string, std::size_t> symtab_at;  // --sym-ids: a name item's index in mrbbc_symtab (number_sym_ids)
   std::map<std::string, int> sym_ids;            // LowerOptions::sym_ids: a name -> its number of first use (sym_arg)
   std::vector<std::string> sym_id_items;          // the data items by number of first use
   int ivar_ics = 0;                              // the inline-cache cells of the ivar sites (ivar_ic)
@@ -681,6 +682,7 @@ bool g_rt_direct = true;
 constexpr unsigned long kEnterInlineMax = 64;
 bool g_no_mul_inline = false;
 bool g_sym_ids = false;
+bool g_ivar_slot_hints = false;  // LowerOptions::ivar_slot_hints
 // report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
 std::vector<std::string> *g_report = nullptr;
 // Records a refusal of fname (the method's name when it has one) in report mode, or throws it.
@@ -4725,6 +4727,271 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
 //    the program assigns, or a module, is not one);
 //  - Class#new of a class object: an instance of it, while the program defines or aliases no `new`.
 // Any program that can rebind a method or a constant at run time (the list below) has no facts at all.
+// IVAR_LAYOUT (ivar_layout_prepare): the layout of each program class's instances, fixed before the class has any
+// (mrbbc_ivl_static at the EXEC of its body): every name a SETIV or an attribute writer of its own, its modules' or its
+// ancestors' instance methods sets, in the order a new instance most likely sets them (its initialize first, through its
+// self calls and supers), so an instance whose names fit needs no list (mrbrt.c's MObj). A name the layout misses still
+// works (the object's list), and so does an order it misses (the object spills), so the scan may be approximate.
+std::map<std::string, std::vector<std::string>> g_ivar_layout;  // a class's cref ("A::B") -> its names, in slot order
+std::map<const mrb::Irep *, std::string> g_ivar_self;           // a method or block body -> the class its self is an instance of (or of a subclass)
+std::map<std::string, std::string> g_ivar_tables;               // a cref -> the data item of its layout (ivar_layout_table)
+
+std::string ivar_cref(std::string s) {
+  for (std::size_t p = s.find('|'); p != std::string::npos; p = s.find('|', p + 2)) s.replace(p, 1, "::");
+  return s;
+}
+
+// whether a block runs with the self of the method it is made in (assumed: a wrong guess costs only slots)
+bool ivar_block_self(const Shared &sh, const mrb::Irep *block) {
+  (void)sh;
+  (void)block;
+  return true;
+}
+
+void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
+  g_ivar_layout.clear();
+  g_ivar_self.clear();
+  g_ivar_tables.clear();
+  std::set<std::string> classes, modules;
+  std::map<std::string, std::string> super_of;                          // cref -> superclass cref (a program class)
+  std::map<std::string, std::vector<std::string>> includes;             // cref -> included modules, the lookup's order
+  std::map<std::string, std::map<std::string, const mrb::Irep *>> defs;  // cref -> instance method name -> body
+  std::map<std::string, std::map<std::string, std::string>> writers;    // cref -> attribute writer name -> its ivar
+  std::map<std::string, std::vector<std::string>> own;                  // cref -> the names its own methods set, in method order
+  std::map<const mrb::Irep *, std::vector<const mrb::Irep *>> blocks_of;
+  for (const auto &[block, method] : sh.block_method) {
+    if (ivar_block_self(sh, block)) blocks_of[method].push_back(block);
+  }
+  for (auto &[m, bs] : blocks_of) {
+    std::sort(bs.begin(), bs.end(), [&](const mrb::Irep *a, const mrb::Irep *b) { return sh.block_ids.at(a) < sh.block_ids.at(b); });
+  }
+  auto cref_of = [&](const mrb::Irep *body) {
+    const auto it = sh.lexical.find(body);
+    return it == sh.lexical.end() ? std::string() : ivar_cref(it->second);
+  };
+  // the class and module bodies (an EXEC of a CLASS's or MODULE's register), each class's stated superclass, and the class
+  // body each instance method is defined in
+  std::map<const mrb::Irep *, std::string> stated_super;
+  std::map<const mrb::Irep *, const mrb::Irep *> method_class;
+  std::vector<const mrb::Irep *> scan{&root};
+  scan.insert(scan.end(), sh.classes.begin(), sh.classes.end());
+  std::set<const mrb::Irep *> module_bodies;
+  for (std::size_t q = 0; q < scan.size(); ++q) {
+    const mrb::Irep *irep = scan[q];
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+    std::map<std::uint32_t, std::pair<int, std::string>> pending;  // a register -> its CLASS/MODULE and stated superclass
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
+        std::string sup;
+        for (std::size_t j = i; in.op == mrb::OP_CLASS && (j = before(insns, j)) < insns.size();) {
+          const mrb::Insn &w = insns[j];
+          if (is_jump_op(w.op)) break;
+          if (w.args.empty() || w.args[0] != in.args[0] + 1) continue;
+          if (w.op == mrb::OP_GETCONST) sup = sym_at(*irep, w.args[1], w.pc);
+          break;
+        }
+        pending[in.args[0]] = {in.op, sup};
+      } else if (in.op == mrb::OP_EXEC && pending.count(in.args[0]) != 0) {
+        const mrb::Irep *body = &child_at(*irep, in.args[1], in.pc);
+        if (pending[in.args[0]].first == mrb::OP_MODULE) module_bodies.insert(body);
+        else stated_super[body] = pending[in.args[0]].second;
+        pending.erase(in.args[0]);
+      } else if (in.op == mrb::OP_TDEF && sh.sclass_bodies.count(irep) == 0 && irep != &root) {
+        method_class[&child_at(*irep, in.args[2], in.pc)] = irep;
+      }
+    }
+  }
+  for (const mrb::Irep *body : sh.classes) {
+    if (sh.sclass_bodies.count(body) != 0) continue;
+    const std::string cref = cref_of(body);
+    if (cref.empty()) continue;
+    (module_bodies.count(body) != 0 ? modules : classes).insert(cref);
+  }
+  // a constant named in scope, looked up from it outward among the program's classes and modules
+  auto resolve = [&](const std::string &name, const std::string &scope) {
+    std::string prefix = scope;
+    for (;;) {
+      const std::string cand = prefix.empty() ? name : prefix + "::" + name;
+      if (classes.count(cand) != 0 || modules.count(cand) != 0) return cand;
+      if (prefix.empty()) return std::string();
+      const std::size_t p = prefix.rfind("::");
+      prefix = p == std::string::npos ? std::string() : prefix.substr(0, p);
+    }
+  };
+  for (const mrb::Irep *body : sh.classes) {
+    if (sh.sclass_bodies.count(body) != 0) continue;
+    const std::string cref = cref_of(body);
+    if (cref.empty()) continue;
+    const auto sup = stated_super.find(body);
+    if (sup != stated_super.end() && !sup->second.empty()) {
+      const std::size_t p = cref.rfind("::");
+      const std::string r = resolve(sup->second, p == std::string::npos ? std::string() : cref.substr(0, p));
+      if (!r.empty() && classes.count(r) != 0 && r != cref) super_of[cref] = r;
+    }
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(*body);
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op != mrb::OP_SSEND || in.args.size() < 3 || sym_at(*body, in.args[1], in.pc) != "include") continue;
+      const unsigned n = in.args[2] & 0x0f;
+      std::vector<std::string> mods;
+      for (unsigned a = 1; a <= n && n != 15; ++a) {
+        // the argument's constant, loaded in straight-line code before the call
+        for (std::size_t j = i; (j = before(insns, j)) < insns.size();) {
+          const mrb::Insn &w = insns[j];
+          if (is_jump_op(w.op)) break;
+          if (w.args.empty() || w.args[0] != in.args[0] + a) continue;
+          if (w.op == mrb::OP_GETCONST) {
+            const std::string r = resolve(sym_at(*body, w.args[1], w.pc), cref);
+            if (!r.empty()) mods.push_back(r);
+          }
+          break;
+        }
+      }
+      // the last module an include names is found first (as mrbbc_include appends them)
+      auto &dst = includes[cref];
+      dst.insert(dst.begin(), mods.begin(), mods.end());
+    }
+  }
+  for (const auto &[site, accs] : sh.attr_sites) {
+    const std::string cref = cref_of(site.first);
+    for (const auto &[mname, id, writer] : accs) {
+      if (!writer || sh.accessors.count(id) == 0) continue;
+      writers[cref][mname] = sh.accessors.at(id).first;
+      own[cref].push_back(sh.accessors.at(id).first);
+    }
+  }
+  std::vector<const mrb::Irep *> bodies(sh.instance_defs.begin(), sh.instance_defs.end());
+  std::sort(bodies.begin(), bodies.end(), [&](const mrb::Irep *a, const mrb::Irep *b) { return sh.method_ids.at(a) < sh.method_ids.at(b); });
+  auto setivs = [&](const mrb::Irep *body, std::vector<std::string> &out) {
+    for (const mrb::Insn &in : mrb::decode_iseq(*body)) {
+      if (in.op == mrb::OP_SETIV) out.push_back(sym_at(*body, in.args[1], in.pc));
+    }
+  };
+  for (const mrb::Irep *body : bodies) {
+    if (sh.pruned.count(body) != 0 || method_class.count(body) == 0) continue;
+    const std::string cref = cref_of(method_class.at(body));
+    if (cref.empty() || sh.method_names.count(body) == 0) continue;
+    defs[cref][sh.method_names.at(body)] = body;
+    setivs(body, own[cref]);
+    for (const mrb::Irep *b : blocks_of[body]) setivs(b, own[cref]);
+    if (classes.count(cref) != 0 && modules.count(cref) == 0) {
+      g_ivar_self[body] = cref;
+      for (const mrb::Irep *b : blocks_of[body]) g_ivar_self[b] = cref;
+    }
+  }
+  // the scopes a class's instances find methods in: itself, its modules, then its superclass's
+  std::function<std::vector<std::string>(const std::string &, int)> chain = [&](const std::string &cref, int depth) {
+    std::vector<std::string> out{cref};
+    const auto inc = includes.find(cref);
+    if (inc != includes.end()) out.insert(out.end(), inc->second.begin(), inc->second.end());
+    const auto sup = super_of.find(cref);
+    if (sup != super_of.end() && depth < 64) {
+      const std::vector<std::string> up = chain(sup->second, depth + 1);
+      out.insert(out.end(), up.begin(), up.end());
+    }
+    return out;
+  };
+  for (const std::string &cls : classes) {
+    if (modules.count(cls) != 0) continue;
+    const std::vector<std::string> mro = chain(cls, 0);
+    std::vector<std::string> order;
+    std::set<std::string> seen;
+    auto add = [&](const std::string &name) {
+      if (seen.insert(name).second) order.push_back(name);
+    };
+    // the method of name found from position `from` of the chain on, and its position
+    auto find = [&](const std::string &name, std::size_t from, std::size_t &at) -> const mrb::Irep * {
+      for (at = from; at < mro.size(); ++at) {
+        const auto d = defs.find(mro[at]);
+        if (d == defs.end()) continue;
+        const auto m = d->second.find(name);
+        if (m != d->second.end()) return m->second;
+      }
+      return nullptr;
+    };
+    std::set<const mrb::Irep *> visited;
+    std::function<void(const mrb::Irep *, std::size_t)> visit = [&](const mrb::Irep *body, std::size_t at) {
+      if (!visited.insert(body).second) return;
+      std::vector<const mrb::Irep *> parts{body};
+      const auto bs = blocks_of.find(body);
+      if (bs != blocks_of.end()) parts.insert(parts.end(), bs->second.begin(), bs->second.end());
+      for (const mrb::Irep *part : parts) {
+        for (const mrb::Insn &in : mrb::decode_iseq(*part)) {
+          if (in.op == mrb::OP_SETIV) {
+            add(sym_at(*part, in.args[1], in.pc));
+          } else if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
+            const std::string name = sym_at(*part, in.args[1], in.pc);
+            for (const std::string &s : mro) {
+              const auto w = writers.find(s);
+              if (w != writers.end() && w->second.count(name) != 0) {
+                add(w->second.at(name));
+                break;
+              }
+            }
+            std::size_t where = 0;
+            if (const mrb::Irep *m = find(name, 0, where)) visit(m, where);
+          } else if (in.op == mrb::OP_SUPER && sh.method_names.count(body) != 0) {
+            std::size_t where = 0;
+            if (const mrb::Irep *m = find(sh.method_names.at(body), at + 1, where)) visit(m, where);
+          }
+        }
+      }
+    };
+    std::size_t where = 0;
+    if (const mrb::Irep *init = find("initialize", 0, where)) visit(init, where);
+    // then the names no initialize sets: the superclass's first, as its own instances order them
+    for (std::size_t k = mro.size(); k-- > 0;) {
+      const auto o = own.find(mro[k]);
+      if (o != own.end()) for (const std::string &n : o->second) add(n);
+    }
+    if (order.size() > 255) order.resize(255);  // (IVL_MAX: the rest go to each object's list)
+    if (!order.empty()) g_ivar_layout[cls] = order;
+  }
+}
+
+// The data item of a class's layout (IVAR_LAYOUT): written at the end (ivar_layout_tables), once the symbols are numbered
+std::string ivar_layout_table(Shared &sh, const std::string &cref) {
+  auto it = g_ivar_tables.find(cref);
+  if (it != g_ivar_tables.end()) return it->second;
+  for (const std::string &n : g_ivar_layout.at(cref)) symbol_data(sh, n);
+  const std::string item = "mrbbc_ivl" + std::to_string(g_ivar_tables.size());
+  g_ivar_tables.emplace(cref, item);
+  return item;
+}
+
+// IVAR_LAYOUT: the layouts' data items (ivar_layout_table). With the ROM symbol table a layout is the two-byte indexes of
+// its names there, const data the runtime keeps no copy of (mrbbc_ivl_static_k); otherwise the addresses of their strings.
+void ivar_layout_tables(Shared &sh) {
+  if (g_ivar_tables.empty()) return;
+  bool idx = !g_module_mode && !sh.symtab_at.empty() && sh.symtab_at.size() <= 65535;
+  for (const auto &[cref, item] : g_ivar_tables) {
+    for (const std::string &n : g_ivar_layout.at(cref)) idx = idx && sh.symtab_at.count(sh.symbols.at(n)) != 0;
+  }
+  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
+  for (const auto &[cref, item] : g_ivar_tables) {
+    const std::vector<std::string> &names = g_ivar_layout.at(cref);
+    if (idx) {
+      std::string bytes;
+      for (const std::string &n : names) {
+        const std::size_t k = sh.symtab_at.at(sh.symbols.at(n));
+        bytes += static_cast<char>(k & 0xff);
+        bytes += static_cast<char>(k >> 8);
+      }
+      add_data(sh, item, bytes);
+      continue;
+    }
+    sh.data << "(global \"" << item << "\" (const (array " << names.size() << " (ptr char))) " << names.size() * pb << " " << pb
+            << " (static) (init";
+    for (std::size_t i = 0; i < names.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << sh.symbols.at(names[i]) << "\" 0)";
+    sh.data << "))\n";
+  }
+  if (!idx) return;
+  const std::string op = "&\"mrbbc_ivl_static\"", k = "&\"mrbbc_ivl_static_k\"";
+  std::string &t = sh.functions;
+  for (std::size_t at = t.find(op); at != std::string::npos; at = t.find(op, at + k.size())) t.replace(at, op.size(), k);
+}
+
 void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
   g_const_fact.clear();
@@ -16662,7 +16929,24 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
         if (g_no_ic) {
           const std::string name = sym_arg(sh, sym_at(irep, x[1], in.pc));
-          if (in.op == mrb::OP_GETIV) {
+          // IVAR_LAYOUT (--ivar-slot-hints): self is an instance of the class the body is a method of, or of a subclass,
+          // whose layout most likely has the name where the class's does (mrbbc_getiv_s checks it)
+          long slot = -1;
+          if (g_sym_ids && g_ivar_slot_hints) {
+            const auto self_cls = g_ivar_self.find(&irep);
+            const auto lay = self_cls == g_ivar_self.end() ? g_ivar_layout.end() : g_ivar_layout.find(self_cls->second);
+            if (lay != g_ivar_layout.end()) {
+              const auto at = std::find(lay->second.begin(), lay->second.end(), sym_at(irep, x[1], in.pc));
+              if (at != lay->second.end()) slot = at - lay->second.begin();
+            }
+          }
+          if (slot >= 0) {
+            const std::string j = "(const int " + std::to_string(slot) + ")";
+            if (in.op == mrb::OP_GETIV)
+              c.line("(eval (call void &\"mrbbc_getiv_s\" " + c.reg(x[0]) + " " + c.reg(0) + " " + name + " " + j + "))");
+            else
+              c.line("(eval (call void &\"mrbbc_setiv_s\" " + c.reg(0) + " " + name + " " + c.reg(x[0]) + " " + j + "))");
+          } else if (in.op == mrb::OP_GETIV) {
             c.line("(eval (call void &\"" + sym_fn("mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " + name + "))");
           } else {
             c.line("(eval (call void &\"" + sym_fn("mrbbc_setiv") + "\" " + c.reg(0) + " " + name + " " + c.reg(x[0]) + "))");
@@ -16859,6 +17143,13 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         c.add_slot(argv, kV());
         c.line("(copy " + vsize() + " $\"" + argv + "\" " + c.reg(x[0]) + ")");
         const std::string nil = nil_block(c, "nil" + std::to_string(in.pc));
+        // IVAR_LAYOUT: the class's layout, before its body (and so any instance) runs; a reopening keeps the first
+        if (sh.sclass_bodies.count(&body) == 0 && sh.lexical.count(&body) != 0) {
+          const std::string cref = ivar_cref(sh.lexical.at(&body));
+          if (g_ivar_layout.count(cref) != 0)
+            c.line("(eval (call void &\"mrbbc_ivl_static\" " + c.reg(x[0]) + " @\"" + ivar_layout_table(sh, cref) + "\" (const long " +
+                   std::to_string(g_ivar_layout.at(cref).size()) + ")))");
+        }
         c.line("(eval (call void &\"mrb_k" + std::to_string(number_of(sh.class_ids, body, "class")) + "\" " + c.reg(x[0]) +
                " $\"" + argv + "\" " + nil + "))");
         break;
@@ -18128,6 +18419,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
+  g_ivar_slot_hints = options.ivar_slot_hints;
   set_module_options(options);
   std::vector<std::string> out;
   struct Reset {
@@ -18144,6 +18436,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   type_class_prepare(sh, module.root);
+  ivar_layout_prepare(sh, module.root);
   // a body whose scan stops (a malformed operand past a refused instruction) is reported and the next body goes on
   auto scan = [&](const mrb::Irep &irep, const std::string &fname, Kind kind) {
     try {
@@ -18176,6 +18469,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_sym_ids = options.sym_ids;
+  g_ivar_slot_hints = options.ivar_slot_hints;
   set_module_options(options);
   Shared sh;
   sh.dbg_filenames = &module.dbg_filenames;
@@ -18187,6 +18481,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   type_class_prepare(sh, module.root);
+  ivar_layout_prepare(sh, module.root);
   bool no_complex = false;
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
@@ -18296,6 +18591,7 @@ void number_sym_ids(Shared &sh) {
   sh.data << "(global \"mrbbc_symtab\" (const (array " << total << " (ptr char))) " << total * pb << " " << pb << " (static) (init";
   for (std::size_t k = 0; k < total; ++k) sh.data << " (addr " << k * pb << " (ptr char) @\"" << items[k] << "\" 0)";
   sh.data << "))\n";
+  for (std::size_t k = 0; k < total; ++k) sh.symtab_at.emplace(items[k], k);
 }
 
 }  // namespace
@@ -18406,6 +18702,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
+  g_ivar_slot_hints = options.ivar_slot_hints;
   set_module_options(options);
   const mrb::Irep &root = module.root;
   Shared sh;
@@ -18418,6 +18715,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   type_class_prepare(sh, module.root);
+  ivar_layout_prepare(sh, module.root);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = g_method_base + static_cast<int>(m);
     std::string name;
@@ -18705,6 +19003,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
   emit_name_items(sh, "mrbbc_defn", sh.def_names);
   if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);
+  ivar_layout_tables(sh);
   emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
