@@ -518,6 +518,9 @@ constexpr int kFirstReg = 6;
 // parameters are four and none is passed on the stack; its body unpacks them into %3 and %4.
 constexpr const char *kMethodParams = " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\")))"
                                       " (param %5 \"argc_kw\" long)";
+// A method's function returns the unwind flag (mrbbc_unwinding's) as it leaves, so a direct call tests that instead of
+// calling mrbbc_unwinding after it (fold_direct_unwind). kMethodFlag returns it from a function with no frame of its own.
+constexpr const char *kMethodFlag = "  (let %90001 int (call int &\"mrbbc_unwinding\"))\n  (return %90001))\n";
 constexpr const char *kMethodCount = "  (let %3 long (cshr long %5 (const int 2)))\n  (let %4 long (and long %5 (const long 3)))\n";
 // The deepest block the lowering takes (the runtime's MRBBC_MAX_DEPTH: a closure keeps that many frames), and a block's
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
@@ -6643,10 +6646,27 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
         << "  (let " << s << " long (load long " << sp << "))\n  (let " << z << " bool (eq long " << s << " (const long 0)))\n"
         << "  (if " << z << " (then (store long " << sp << " (const long 1))))\n";
   }
+  const bool flag = c.kind == Kind::Method && region_data.empty();  // (kMethodFlag)
+  if (flag && !g_rt_direct && !c.open_frame) {
+    const std::string u = c.fresh();
+    out << "  (let " << u << " int (call int &\"mrbbc_gc_leave_u\" $\"gcf\"))\n  (return " << u << ")\n";
+    return out.str();
+  }
   if (g_rt_direct && !c.open_frame) {
     out << frame_unlink_ir(c);
   } else {
     out << "  (eval (call void &\"" << (c.open_frame ? "mrbbc_gc_leave_open" : "mrbbc_gc_leave") << "\" $\"gcf\"))\n";
+  }
+  if (flag && g_rt_direct) {
+    // (mrbbc_unwinding's flag, read in place, as emit_unwind_check does)
+    const std::string u = c.fresh();
+    out << "  (let " << u << " int (load int @\"mrbbc_rt_unwind_pending\"))\n  (return " << u << ")\n";
+    return out.str();
+  }
+  if (flag) {
+    const std::string u = c.fresh();
+    out << "  (let " << u << " int (call int &\"mrbbc_unwinding\"))\n  (return " << u << ")\n";
+    return out.str();
   }
   out << "  (return)\n";
   return out.str();
@@ -17381,7 +17401,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
   close_unwind_exit(c);
   const std::string body = expand_copies(c, root_frame(c, frame_regs, c.body.str(), "", rescue || nest, two ? "rsave" : mixed ? "nerr" : "rerr"));
   std::ostringstream fn;
-  fn << "(function \"" << fname << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))";
+  fn << "(function \"" << fname << "\" (ret " << (kind == Kind::Method ? "int" : "void") << ") (params (param %0 \"ret\" (ptr (struct \"MV\")))";
   if (kind == Kind::Method) {
     fn << kMethodParams;
   } else if (kind == Kind::Class) {
@@ -17520,14 +17540,14 @@ void lower_accessor(Shared &sh, int id) {
   const auto &acc = sh.accessors.at(id);
   const std::string ivar = sym_arg(sh, acc.first);
   std::ostringstream fn;
-  fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
+  fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
   if (acc.second) {
     fn << "  (let %6 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
        << "  (eval (call void &\"" << sym_fn("mrbbc_setiv") << "\" %1 " << ivar << " %6))\n";
   }
-  fn << "  (eval (call void &\"" << sym_fn("mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n  (return))\n";
+  fn << "  (eval (call void &\"" << sym_fn("mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n" << kMethodFlag;
   sh.functions += fn.str();
 }
 
@@ -17535,10 +17555,10 @@ void lower_accessor(Shared &sh, int id) {
 // chose it gave the runtime the accessor's instance variable, which mrbbc_dyn_attr_call reads or sets (see lower_accessor).
 void lower_dyn_accessor(Shared &sh, int id, bool writer) {
   std::ostringstream fn;
-  fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
+  fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
-  fn << "  (eval (call void &\"mrbbc_dyn_attr_call\" %0 %1 (const int " << (writer ? 1 : 0) << ")))\n  (return))\n";
+  fn << "  (eval (call void &\"mrbbc_dyn_attr_call\" %0 %1 (const int " << (writer ? 1 : 0) << ")))\n" << kMethodFlag;
   sh.functions += fn.str();
 }
 
@@ -17546,10 +17566,10 @@ void lower_dyn_accessor(Shared &sh, int id, bool writer) {
 // the block of the method, which mrbbc_dm_call runs with the receiver as self (see mrbbc_define_method).
 void lower_dm_body(Shared &sh, int id) {
   std::ostringstream fn;
-  fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
+  fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
-  fn << kMethodCount << "  (eval (call void &\"mrbbc_dm_call\" %0 %1 %2 %3 %4))\n  (return))\n";
+  fn << kMethodCount << "  (eval (call void &\"mrbbc_dm_call\" %0 %1 %2 %3 %4))\n" << kMethodFlag;
   sh.functions += fn.str();
 }
 
@@ -18521,6 +18541,72 @@ static std::string pack_method_calls(const std::string &text) {
   return out;
 }
 
+// A direct call of a method's function that an unwind check follows (`(eval (call void &"mrb_mN" ...))`, alone or as the one
+// call of an `(if %h (then ...))`, then `(let %p bool (call bool &"mrbbc_unwinding"))`) tests the flag the function returns
+// (kMethodFlag) instead; a branch not taken leaves 0, as nothing ran that could leave an exit pending. Registers %96000 up.
+static std::string fold_direct_unwind(const std::string &text) {
+  static const std::string call = "(eval (call void &\"mrb_m", check = "(call bool &\"mrbbc_unwinding\"))";
+  long reg = 96000;
+  std::vector<std::string> lines;
+  {
+    std::istringstream in(text);
+    std::string l;
+    while (std::getline(in, l)) lines.push_back(l);
+  }
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    std::string &l = lines[i];
+    const std::size_t at = l.find(call);
+    const bool next_checks = i + 1 < lines.size() && lines[i + 1].compare(0, 7, "  (let ") == 0 &&
+                             lines[i + 1].size() > check.size() &&
+                             lines[i + 1].compare(lines[i + 1].size() - check.size(), check.size(), check) == 0;
+    if (at == std::string::npos || !next_checks || l.find(call, at + 1) != std::string::npos) {
+      out += l;
+      out += '\n';
+      continue;
+    }
+    // the name: mrb_m<digits>, _y or _t<digits> (not a region's _r)
+    const std::size_t name_at = at + call.size(), name_end = l.find('"', name_at);
+    std::size_t d = name_at;
+    while (d < name_end && std::isdigit(static_cast<unsigned char>(l[d]))) ++d;
+    const std::string sfx = l.substr(d, name_end - d);
+    const bool tail_ok = sfx.empty() || sfx == "_y" || (sfx.size() > 2 && sfx.compare(0, 2, "_t") == 0 &&
+                                                         sfx.find_first_not_of("0123456789", 2) == std::string::npos);
+    // the eval's end: its parentheses balanced from at
+    int depth = 0;
+    std::size_t end = at;
+    for (; end < l.size(); ++end) {
+      if (l[end] == '(') ++depth;
+      else if (l[end] == ')' && --depth == 0) break;
+    }
+    const bool alone = at == 2 && end + 1 == l.size();
+    const bool in_then = l.compare(0, 6, "  (if ") == 0 && l.find(" (then ") != std::string::npos &&
+                         l.compare(end + 1, std::string::npos, "))") == 0 && l.find("(else") == std::string::npos;
+    if (d == name_at || !tail_ok || end >= l.size() || (!alone && !in_then)) {
+      out += l;
+      out += '\n';
+      continue;
+    }
+    const std::string inner = l.substr(at + 6, end - at - 6);  // (call void &"mrb_m..." ...)
+    const std::string called = "(call int " + inner.substr(11);
+    std::string &chk = lines[i + 1];
+    const std::size_t p_end = chk.find(" bool ");
+    const std::string p = chk.substr(7, p_end - 7);
+    const std::string t = "%" + std::to_string(reg++);
+    if (alone) {
+      out += "  (let " + t + " int " + called + ")\n";
+      chk = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
+    } else {
+      const std::string r = "%" + std::to_string(reg++);
+      out += "  (let " + r + " int (const int 0))\n";
+      out += l.substr(0, at) + "(let " + t + " int " + called + ") (set " + r + " " + t + ")" + l.substr(end + 1) + "\n";
+      chk = "  (let " + p + " bool (ne int " + r + " (const int 0)))";
+    }
+  }
+  return out;
+}
+
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options) {
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
@@ -18857,6 +18943,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   emit_i64_exports(sh, options);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
   sh.functions = pack_method_calls(sh.functions);
+  sh.functions = fold_direct_unwind(sh.functions);
   if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
   std::ostringstream out;
   out << "(ir-module \"" << source_name

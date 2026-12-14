@@ -568,7 +568,8 @@ class CEmit
     if name == "mrbbc_user_call_kw" && stmts.length >= 2 + pk && (stmts.length - 2 - pk).even?
       n_disp = (stmts.length - 2 - pk) / 2
       want = pk.zero? ? params[1..].map { |q| q[1] } : %w[%1 %2 %3 %7]
-      fn_type = pk.zero? ? "void (*fn)(MV *, MV *, MV *, long, long)" : "void (*fn)(MV *, MV *, MV *, long)"
+      # (and return the unwind flag, mrb_lower.cpp kMethodFlag)
+      fn_type = pk.zero? ? "void (*fn)(MV *, MV *, MV *, long, long)" : "int (*fn)(MV *, MV *, MV *, long)"
       fn_args = pk.zero? ? "p1, p2, p3, p4, p5" : "p1, p2, p3, (long)((unsigned long)p4 << 2 | (unsigned long)p5)"
       fns = []
       # A branch that calls a function with the dispatcher's own arguments is a table entry; any other call (a body
