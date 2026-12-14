@@ -120,9 +120,37 @@ double mrbbc_crm_pow(double x, double y);
 #else
 #define MRBBC_GC_WALK 1
 #endif
+/* Reference counting (the word layouts). MRBBC_RC=1: an object is freed once its count is zero and no root holds it (see
+ * "Freeing by count" in mrbrt.c), with no tracing collection; MRBBC_RC_TRACE_BACKUP=1 adds the trace as a backup that frees
+ * what the counts miss (cycles) and checks that they freed nothing live. MRBBC_RC_VERIFY=1 is the count verifier. */
+#if (defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)
+#if MRBBC_VALUE == 16
+#error "reference counting needs a word layout (MRBBC_VALUE 8 or 4)"
+#endif
+#define MRBBC_RC_COUNTING 1
+#else
+#define MRBBC_RC_COUNTING 0
+#endif
+#if defined(MRBBC_RC) && MRBBC_RC
+#if defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY
+#error "MRBBC_RC and MRBBC_RC_VERIFY are separate modes"
+#endif
+#if MRBBC_GC_CONSERVATIVE || MRBBC_GC_MMTK
+#error "MRBBC_RC needs the precise roots and the runtime's own heap"
+#endif
+#define MRBBC_RC_FREEING 1
+#else
+#define MRBBC_RC_FREEING 0
+#endif
+#ifndef MRBBC_RC_TRACE_BACKUP
+#define MRBBC_RC_TRACE_BACKUP 0
+#endif
 typedef struct GCHdr {
 #if !MRBBC_GC_WALK
   struct GCHdr *next;  /* every object, newest first */
+#if MRBBC_RC_FREEING
+  struct GCHdr *prev;  /* (a free by count unlinks the object) */
+#endif
 #endif
   uint32_t size;
   uint8_t kind;
@@ -139,7 +167,8 @@ typedef struct GCHdr {
   /* An object kept in a slot of a C frame (mrbbc_new_stack): on no list, never freed; the collector traverses it at every
    * reach and leaves its mark bit clear */
   uint8_t stack : 1;
-  uint8_t listed : 1; /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow) */
+  /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow); under MRBBC_RC: on the zero-count table */
+  uint8_t listed : 1;
   /* bit 7: weakly referred to by a WeakRef (mrbbc_weakref_new): the free of the object clears those references (weak_clear) */
   uint8_t weakd : 1;
   /* Bits 0-8: the arena's size class of the block (raw_free): 1-32 for a small block (16-byte units), 256 + log2 size for a
@@ -591,10 +620,9 @@ static inline MAry *ary_of(const MV *v) {
   return a;
 }
 
-/* A store into a frame slot (or any value holder) that counts the new value under MRBBC_RC_VERIFY (the word
- * layouts): the count of a heap value a slot holds is kept (rc_push_item in mrbrt.c does the same). The old value is not
+/* A store into a frame slot (or any value holder) that counts the new value when the runtime counts (MRBBC_RC_COUNTING): the count of a heap value a slot holds is kept (rc_push_item in mrbrt.c does the same). The old value is not
  * released, so a count can run high (a leak the trace reclaims) but never low. */
-#if defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY && MRBBC_VALUE != 16
+#if MRBBC_RC_COUNTING
 static inline void mv_store_counted(MV *dst, MV v) {
   MRBBC_WORD w = v.w;
   if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_inc(HDR((void *)(uintptr_t)w));
