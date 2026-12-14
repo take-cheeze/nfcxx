@@ -133,3 +133,14 @@ DISPATCHERS.each do |name, (_, macro)|
   body = codes.empty? ? '0' : codes.map { |c| "(c) == #{c}" }.join(' || ')
   puts "#define MRBBC_USED_#{macro}(c) (#{body})"
 end
+
+pow_used = ir.include?('"**\\000"')
+ir.scan(/\(call \S+ &"mrbbc_binop(?:_at)?" /) do
+  args, = split_args(ir, Regexp.last_match.begin(0), ' ')
+  op_arg = args[3]
+  if op_arg !~ /\A\(const (?:int|long) (-?\d+)\)\z/ || Regexp.last_match(1).to_i == 10
+    pow_used = true
+    break
+  end
+end
+puts "#define MRBBC_USED_POW #{pow_used ? 1 : 0}"
