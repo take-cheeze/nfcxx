@@ -838,6 +838,12 @@ bool ty_is_inst(int k) { return k >= kTyObj && k < kTyModBase && (k - kTyObj) % 
 bool ty_is_cls(int k) { return k >= kTyObj && k < kTyModBase && (k - kTyObj) % 2 == 1; }
 int ty_mod(int id) { return kTyModBase + id; }
 bool ty_is_mod(int k) { return k >= kTyModBase; }
+// An exact instance fact: the value is an instance of exactly this class (Class#new's result while `new` and
+// `allocate` are the program's own nowhere), by its index in g_fact_classes, encoded below zero so no other kind
+// test takes it. Joins downgrade it to the or-subclass instance fact.
+int ty_inst_x(int id) { return -1 - id; }
+bool ty_is_inst_x(int k) { return k < 0; }
+int inst_x_id(int k) { return -1 - k; }
 // The sites whose fact the program proves (type_class_prepare; empty in module mode and when the program may rebind a
 // constant or a method at run time): a method body's self, a GETCONST's class object.
 std::map<const mrb::Irep *, int> g_self_fact;
@@ -846,7 +852,15 @@ std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
 // when A::M is a program class with an exact chain and M is assigned nowhere (A's own M wins over any ancestor's). A
 // GETMCNST in type_facts threads a cls fact through it from a class or module base fact.
 std::map<std::pair<std::string, std::string>, std::string> g_const_member;
+// A class's included and prepended modules by full name, in the order the class body lists them (type_class_prepare,
+// from sh.mixin_bodies), and the scopes whose mixin list is not statically known (an unresolvable argument or
+// receiver, or an include/prepend outside a class body): chain_method_on refuses through them.
+std::map<std::string, std::vector<std::string>> g_includes, g_prepends;
+std::set<std::string> g_chain_unknown;
+bool g_chain_unknown_global = false;
 bool g_new_safe = false;  // Class#new of a class object gives an instance of it (type_class_prepare)
+bool g_new_exact = false;  // and of exactly that class: neither `new` nor `allocate` is defined, aliased or native anywhere
+std::set<std::string> g_reopened;  // full names defined by more than one class/module body (type_class_prepare)
 // Call facts (call_facts_prepare; bc2cpp's CALL_FACTS, codegen_call_facts.rb): after `x.m1` returns normally, the receiver
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
 // arms of the classes on that class's chain (call_facts_send_prepare).
@@ -5283,6 +5297,12 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
   g_const_fact.clear();
   g_new_safe = false;
+  g_new_exact = false;
+  g_includes.clear();
+  g_prepends.clear();
+  g_chain_unknown.clear();
+  g_chain_unknown_global = false;
+  g_reopened.clear();
   g_visibility_used = false;
   g_loads_code = false;
   g_class_chain.clear();
@@ -5318,6 +5338,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     return scope;
   };
   std::set<std::string> class_full, module_full, assigned;  // full names; a last name the program assigns or reopens as a module
+  std::set<std::string> body_seen;  // full names with a class/module body already scanned (g_reopened on the second)
   std::set<std::string> setconst_names;  // last names a SETCONST/SETMCNST assigns (a module's own name is in assigned)
   // a CLASS's superclass as the program states it: kind 0 none (Object), 1 not a constant the scan reads (refused), 2 a constant
   struct SuperDecl {
@@ -5354,6 +5375,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         }
         if (in.op == mrb::OP_CLASS) class_full.insert(full);
         else module_full.insert(full);
+        if (!body_seen.insert(full).second) g_reopened.insert(full);
         if (chain || in.op == mrb::OP_MODULE) assigned.insert(name);
         if (in.op == mrb::OP_CLASS) {
           SuperDecl sd{full, scope, std::string(), 1};
@@ -5512,10 +5534,86 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     (void)fact_class(full);
     g_const_member[{base, member}] = full;
   }
+  // The mixin lists chain_method_on walks: the include/prepend sends of each class body (sh.mixin_bodies), their
+  // arguments resolved as constant paths in straight-line code. An include/prepend anywhere else (a method or block
+  // body), or one whose receiver or argument does not resolve, makes its target scope (or every scope) unknown.
+  {
+    auto const_path = [&](const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, std::uint32_t reg) {
+      std::string path;
+      std::size_t j = idx;
+      while (j > 0) {
+        const mrb::Insn &w = insns[--j];
+        if (is_jump_op(w.op)) return std::string();
+        if (ext_prefix(w) || w.args.empty() || w.args[0] != reg) continue;
+        if (w.op == mrb::OP_GETCONST) {
+          const std::string name = sym_at(irep, w.args[1], w.pc);
+          return path.empty() ? name : name + "::" + path;
+        }
+        if (w.op == mrb::OP_GETMCNST) {
+          const std::string name = sym_at(irep, w.args[1], w.pc);
+          path = path.empty() ? name : name + "::" + path;
+          continue;
+        }
+        return std::string();
+      }
+      return path;
+    };
+    auto is_mixin_send = [&](const mrb::Insn &in, const mrb::Irep &irep, std::string &call) {
+      if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SEND && in.op != mrb::OP_SENDB && in.op != mrb::OP_SSENDB) return false;
+      if (in.args.size() < 2 || in.args[1] >= irep.syms.size()) return false;
+      call = sym_at(irep, in.args[1], in.pc);
+      return call == "include" || call == "prepend";
+    };
+    for (const auto &d : decoded) {
+      std::string call;
+      for (std::size_t i = 0; i < d.second.size(); ++i) {
+        if (!is_mixin_send(d.second[i], *d.first, call)) continue;
+        if (sh.mixin_bodies.count(d.first) == 0) {
+          g_chain_unknown_global = true;
+          continue;
+        }
+        const mrb::Insn &in = d.second[i];
+        std::string target = scope_of(d.first);
+        if (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB) {
+          target = const_path(*d.first, d.second, i, in.args[0]);
+          if (target.empty()) {
+            g_chain_unknown_global = true;
+            continue;
+          }
+        } else if (!scope_of(d.first).empty()) {
+          target = scope_of(d.first);
+        }
+        const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+        const unsigned n = zero ? 0 : (in.args.at(2) & 0x0f);
+        bool bad = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB || n == 15;
+        std::vector<std::string> mods;
+        for (unsigned a = 1; a <= n && !bad; ++a) {
+          std::string m = const_path(*d.first, d.second, i, in.args[0] + a);
+          if (!m.empty() && (class_full.count(m) != 0 || module_full.count(m) != 0))
+            mods.push_back(std::move(m));
+          else
+            bad = true;
+        }
+        if (bad) {
+          g_chain_unknown.insert(target);
+          continue;
+        }
+        // recorded in the runtime's append order (mrbbc_include/mrbbc_prepend append the arguments last-first);
+        // chain_method_on walks the list backwards, as the lookup does
+        auto &dst = call == "include" ? g_includes[target] : g_prepends[target];
+        dst.insert(dst.end(), mods.rbegin(), mods.rend());
+      }
+    }
+  }
   // Class#new: the program defines no `new`, aliases none, and leaves Class's dispatch alone
   g_new_safe = sh.defined.count("new") == 0 && sh.native_names.count("new") == 0 && sh.dm_id < 0 && sh.direct_no_bind.count("new") == 0;
   for (const auto &a : sh.aliases) {
     if (a.first == "new") g_new_safe = false;
+  }
+  g_new_exact = g_new_safe && sh.defined.count("allocate") == 0 && sh.native_names.count("allocate") == 0 &&
+                sh.direct_no_bind.count("allocate") == 0;
+  for (const auto &a : sh.aliases) {
+    if (a.first == "allocate") g_new_exact = false;
   }
 }
 
@@ -5526,6 +5624,8 @@ bool on_caller_chain(const Shared &sh, const std::string &caller, const std::str
 // body's instance method on the scope's chain (the scope itself, or an ancestor: a subclass that overrides the name would add a
 // second method, which refuses this).
 int unique_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
+  // A reopened scope defines its methods over time: a call before the reopening body ran must not bind the later def.
+  if (g_reopened.count(scope) != 0) return -1;
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   if (sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
   for (const auto &al : sh.aliases) {
@@ -5548,6 +5648,77 @@ int unique_method_on(const Shared &sh, const std::string &scope, const std::stri
   }
   if (where != scope && !on_caller_chain(sh, scope, home->second)) return -1;
   return m;
+}
+
+// The method an exact receiver's send binds to with no lookup: the first definition of the name walking scope's chain
+// (scope, then its superclasses), or -1. Unlike unique_method_on the name may be defined by other classes off the
+// chain; an exact instance of scope never reaches them, and a second definition on the winning home (a redefinition)
+// refuses. The other gates are unique_method_on's.
+int chain_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
+  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
+  if (sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return -1;
+  }
+  // An accessor of the name anywhere is a second, time-varying definition of it (attr_reader, then an explicit def
+  // replacing it): binding the explicit def at the earlier sites would run it before it exists (obj_stack). Accessors
+  // are stored by their ivar name ("@x", and whether the writer), so compare against the method name they define.
+  for (const auto &acc : sh.accessors) {
+    std::string base = acc.second.first;
+    if (!base.empty() && base[0] == '@') base.erase(0, 1);
+    if (acc.second.second ? base + "=" == name : base == name) return -1;
+  }
+  if (g_chain_unknown_global || g_reopened.count(scope) != 0) return -1;
+  const auto chain = g_class_chain.find(scope);
+  if (chain == g_class_chain.end()) return -1;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return -1;
+  auto home_of = [&](int m) {
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    if (body == nullptr) return std::string();
+    const auto home = sh.lexical.find(body);
+    if (home == sh.lexical.end()) return std::string();
+    std::string where = home->second;
+    for (char &ch : where) {
+      if (ch == '|') ch = ':';
+    }
+    return where;
+  };
+  // the one definition of the name whose home is `name_home`, or -1 (none, an ambiguous redefinition, or a bad number)
+  auto def_at = [&](const std::string &name_home) {
+    int found = -2;
+    for (const int m : named->second) {
+      if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return -1;
+      if (home_of(m) != name_home) continue;
+      if (found != -2) return -1;  // a redefinition on the winning home (or an ambiguous mixin order)
+      found = m;
+    }
+    return found;
+  };
+  auto bindable = [&](int m) {
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    return sh.accessors.count(m) == 0 && sh.pruned.count(body) == 0 && sh.instance_defs.count(body) != 0 &&
+           arity_takes(*body, n);
+  };
+  // Ruby's ancestor order per class on the chain: its prepends (last first), the class itself, its includes (last
+  // first). Two modules of one segment defining the name is order-ambiguous here (reopened bodies merge unordered),
+  // so def_at's redefinition refusal covers it.
+  for (const std::string &cls : chain->second) {
+    if (g_chain_unknown.count(cls) != 0 || g_reopened.count(cls) != 0) return -1;
+    std::vector<std::string> order;
+    if (const auto it = g_prepends.find(cls); it != g_prepends.end())
+      order.insert(order.end(), it->second.rbegin(), it->second.rend());
+    order.push_back(cls);
+    if (const auto it = g_includes.find(cls); it != g_includes.end())
+      order.insert(order.end(), it->second.rbegin(), it->second.rend());
+    for (const std::string &anc : order) {
+      const int m = def_at(anc);
+      if (m == -1) return -1;
+      if (m == -2) continue;
+      return bindable(m) ? m : -1;
+    }
+  }
+  return -1;
 }
 
 // The method an explicit receiver's send binds to with no lookup (recv_direct_prepare): unique_method_on, for a name that is
@@ -5586,6 +5757,20 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const st
     if (m < 0) return;
     c.new_pc = in.pc;
     c.new_m = m;
+    return;
+  }
+  // An exact instance: the one method of the name on its class's chain, even when other classes define the name too
+  // (chain_method_on). Visibility still gates explicit calls, as recv_direct_target's does.
+  if (ty_is_inst_x(rf->second)) {
+      if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0)
+      return;
+    if (g_visibility_used) return;
+    const int id = inst_x_id(rf->second);
+    if (id < 0 || static_cast<std::size_t>(id) >= g_fact_classes.size()) return;
+    const int m = chain_method_on(sh, g_fact_classes[static_cast<std::size_t>(id)], name, n);
+    if (m < 0) return;
+    c.recv_pc = in.pc;
+    c.recv_m = m;
     return;
   }
   if (!ty_is_inst(rf->second)) return;
@@ -9200,7 +9385,10 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   auto join = [&](int a, int b) {
     if (a == b) return a;
     if ((a == kTySmall && b == kTyInt) || (a == kTyInt && b == kTySmall)) return static_cast<int>(kTyInt);
-    if (ty_is_inst(a) && ty_is_inst(b)) return inst_join(a, b);
+    // an exact fact meeting anything weaker (or another class) downgrades to the or-subclass instance fact
+    const int ai = ty_is_inst_x(a) ? ty_inst(inst_x_id(a)) : a;
+    const int bi = ty_is_inst_x(b) ? ty_inst(inst_x_id(b)) : b;
+    if (ty_is_inst(ai) && ty_is_inst(bi)) return inst_join(ai, bi);
     return static_cast<int>(kTyNone);
   };
   auto kind_of = [](const Facts &f, std::uint32_t r) {
@@ -9338,11 +9526,12 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       f[insns[i - 1].args.at(1)] = g_cf_answer.at(sym_at(irep, in.args.at(1), in.pc));
     } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && g_new_safe &&
                ty_is_cls(kind_of(f, a)) && sym_at(irep, in.args[1], in.pc) == "new") {
-      // Class#new of a class object: an instance of that class (see type_class_prepare)
+      // Class#new of a class object: an instance of that class (see type_class_prepare), of exactly it when neither
+      // `new` nor `allocate` is the program's anywhere
       const int id = (kind_of(f, a) - kTyObj - 1) / 2;
       forget_captured();
       forget_from(a);
-      f[a] = ty_inst(id);
+      f[a] = g_new_exact ? ty_inst_x(id) : ty_inst(id);
     } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
                in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB || in.op == mrb::OP_GETIDX || in.op == mrb::OP_SETIDX) {
       forget_captured();
@@ -20046,6 +20235,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       case kTyArr: return "exact:Array";
       default: break;
     }
+    if (ty_is_inst_x(k)) return std::string("instx:") + g_fact_classes.at(static_cast<std::size_t>(inst_x_id(k)));
     if (ty_is_mod(k)) return std::string("mod:") + g_fact_classes.at(static_cast<std::size_t>(k - kTyModBase));
     const int id = ty_is_inst(k) ? (k - kTyObj) / 2 : (k - kTyObj - 1) / 2;
     return std::string(ty_is_inst(k) ? "inst:" : "cls:") + g_fact_classes.at(static_cast<std::size_t>(id));
