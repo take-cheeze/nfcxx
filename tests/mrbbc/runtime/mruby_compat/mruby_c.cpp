@@ -73,6 +73,7 @@ int nfcx_c_str_frozen(RString *s) {
 }
 void nfcx_c_str_modify(mrb_state *M, RString *s) {
   if (nfcx_c_str_frozen(s)) mrb_raise(M, mrb_class_get(M, "FrozenError"), "can't modify frozen String");
+  mrbbc_str_modify(&s->value);  /* (a borrowed String's bytes are copied before the native writes them) */
 }
 void nfcx_c_str_resize(mrb_state *M, mrb_value v, mrb_int n) { mrb_str_resize(M, v, n); }
 mrb_value nfcx_c_str_append(mrb_state *M, mrb_value v, mrb_value tail) {

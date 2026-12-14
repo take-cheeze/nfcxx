@@ -348,8 +348,12 @@ class BorrowCallEffects
       raise refused, 'call effects support only void or scalar results'
     end
     args = f[6].drop(1)
+    # (variadic) last: the calls' arguments after the named ones take the tail rule (BorrowCallEffects, apply_call).
+    variadic = args.last.is_a?(Array) && args.last.length == 1 && bh(args.last) == 'variadic'
+    args = args[0...-1] if variadic
+    raise refused, 'variadic calls cannot return aliases' if variadic && alias_result
     args.each do |arg|
-      unless arg.is_a?(Array) && %w[value addr read write init consume byval byval-deep cstr counted].include?(arg[0]) &&
+      unless arg.is_a?(Array) && %w[value addr read write init consume byval byval-deep cstr counted external].include?(arg[0]) &&
              arg.length == (arg[0] == 'counted' ? 3 : 2)
         raise bad, 'call argument effect form'
       end
@@ -361,6 +365,11 @@ class BorrowCallEffects
       elsif %w[cstr counted].include?(arg[0])
         # A string or counted read is through a pointer to a one-byte character type; its extent is not in the type.
         raise refused, 'string effects require a character argument' unless STRING_CHARACTERS.include?(ty)
+      elsif arg[0] == 'external'
+        # The pointer's extent is not described, so only its pointee's scalar type is named.
+        unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
+          raise refused, 'external effects require scalar pointees'
+        end
       elsif ty.is_a?(Array) && ty[0] == 'struct' && !layouts.lookup(ty)
         raise refused, 'call aggregate effects require semantic layouts'
       else
@@ -422,7 +431,7 @@ class BorrowCallEffects
     elsif result.is_a?(Array)
       raise refused, 'call effects support only void or scalar results'
     end
-    [name, {result: result, args: args, alias: alias_result, throws: bh(f[3]) == 'may-throw'}]
+    [name, {result: result, args: args, alias: alias_result, throws: bh(f[3]) == 'may-throw', variadic: variadic}]
   end
 
   def lookup(name)
@@ -702,6 +711,10 @@ class LocalLifetime
   # arguments are reached through a loan of that name lasting the whole call;
   # consume arguments are owned places with a live obligation of that name.
   def contract_regions
+    # A variadic or external-only contract describes an external callee (printf); a body cannot be checked against it.
+    if @summary[:variadic] || @summary[:args].any? { |mode, _ty| mode == 'external' }
+      raise BorrowRefused, 'variadic and external-only contracts describe external callees only'
+    end
     unless same_type?(@ret, @summary[:result])
       raise BadIR, 'function return type disagrees with its effect contract'
     end
@@ -1899,6 +1912,36 @@ class LocalLifetime
     end
   end
 
+  # A variadic tail argument (after the named ones). The IR gives it no parameter type, so the type comes from the
+  # operand: a constant's, a register's (let ...) type, or a symbol's address, which is a pointer. A pointer must
+  # name only external memory. printf reads through a %s pointer and writes through a %n one, so a pointer into local
+  # storage, or of unknown provenance, is refused. A local's address never reaches external memory (a store there
+  # is refused), so external pointers name no local. A scalar must carry no provenance, as a value contract requires:
+  # a pointer-to-integer cast is refused, so no integer holds a local address in checked code.
+  def check_tail_argument(arg, state)
+    if arg.is_a?(IRSym) || bh(arg) == 'null'
+      pointer = true
+    else
+      ty = if bh(arg) == 'const' && arg.length == 3 then arg[1]
+           elsif arg.is_a?(String) && arg.start_with?('%')
+             types = @register_types[arg] || []
+             raise BorrowRefused, 'variadic argument of unknown type' unless types.length == 1
+             types[0]
+           else
+             raise BorrowRefused, 'variadic argument form'
+           end
+      pointer = bh(ty) == 'ptr'
+    end
+    origins = value(arg, state)
+    if pointer
+      raise BorrowRefused, 'variadic pointer argument may name local storage' unless origins.all? { |p| p == 'external' }
+      access('external', state, true) unless origins.empty?
+    else
+      raise BorrowRefused, 'variadic argument has no scalar ABI class' unless scalar_abi_class(ty)
+      raise BorrowRefused, 'variadic scalar argument carries pointer provenance' unless origins.empty?
+    end
+  end
+
   # weak: the argument may name this place or another one, so the place may also keep its old bytes.
   def apply_call_output(root, off, width, ty, state, initialize, weak = false)
     required = semantic_bytes(root, off, ty) || (0...width).to_a
@@ -2027,9 +2070,24 @@ class LocalLifetime
     end
     raise BadIR, 'call return type disagrees with its effect contract' unless same_type?(x[1], summary[:result])
     args = x.drop(3)
-    raise BadIR, 'call arity disagrees with its effect contract' unless args.length == summary[:args].length
+    # (variadic N) after the callee: N named arguments, then the tail. Only a variadic contract takes it, and it must
+    # name as many arguments as the contract (a frontend mismatch is malformed IR, as an arity mismatch is).
+    if bh(args[0]) == 'variadic'
+      raise BadIR, 'variadic call form' unless args[0].length == 2 && args[0][1].is_a?(String) && !args[0][1].empty? &&
+                                              args[0][1].bytes.all? { |c| c >= 48 && c <= 57 }
+      raise BadIR, 'call arity disagrees with its effect contract' unless summary[:variadic] && args[0][1].to_i == summary[:args].length
+      args = args.drop(1)
+    elsif summary[:variadic]
+      raise BadIR, 'call arity disagrees with its effect contract'
+    end
+    raise BadIR, 'call arity disagrees with its effect contract' unless args.length >= summary[:args].length
+    raise BadIR, 'call arity disagrees with its effect contract' unless summary[:variadic] || args.length == summary[:args].length
     resolved = []
     args.each_with_index do |arg, i|
+      if i >= summary[:args].length
+        check_tail_argument(arg, state)
+        next
+      end
       mode, ty = summary[:args][i]
       deep = false
       if bh(arg) == 'sret'
@@ -2054,6 +2112,16 @@ class LocalLifetime
         raise BorrowRefused, 'value call argument carries pointer provenance' unless origins.empty?
         check_value_argument(arg, ty)
         resolved << [mode, ty, []]
+        next
+      end
+      if mode == 'external'
+        # The callee reads through the pointer, but its extent is not described (a NUL-terminated format string, say).
+        # Only external memory qualifies: a local buffer would need its whole extent initialized, which no contract
+        # here states. Local and unknown provenance are refused, and external memory is accessed as in the branch below.
+        raise BorrowRefused, 'external-only call argument may name local storage' unless origins == ['external']
+        check_memory_argument_abi(arg)
+        access('external', state, true)
+        resolved << [mode, ty, [], deep, true]
         next
       end
       # A pointer to ended storage or through an ended loan is an error at the call.

@@ -171,6 +171,8 @@ typedef struct MrbbcGCFrame {
 } MrbbcGCFrame;
 /* mrb_lower.cpp (gc_frame_slot) reserves nine pointer-sized words for this record */
 typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) == 9 * sizeof(void *) ? 1 : -1];
+/* where a frame of mrbbc_method_enter_bind4 starts after its record (mrb_lower.cpp gcf_frame_offset) */
+#define MRBBC_GCF_FRAME_OFFSET ((sizeof(MrbbcGCFrame) + sizeof(MV) - 1) / sizeof(MV) * sizeof(MV))
 /* Keep error records alive across allocations until their owning frame leaves. */
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error);
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
@@ -189,7 +191,20 @@ void mrbbc_gc_leave(MrbbcGCFrame *f);
 /* A register copy's word counted (the lowering's --rc-counts, for a runtime built with MRBBC_RC_VERIFY). */
 #ifdef MRBBC_WORD /* the word layouts only (value 8 and 4) */
 void mrbbc_rc_inc_word(MRBBC_WORD w);
+/* Register overwrites (mrb_lower.cpp's rc_overwrites): a store that releases the value it replaces, and the release after a
+ * call that wrote the register (old: the word before the call). */
+void mrbbc_rc_store_word(void *slot, MRBBC_WORD w);
+void mrbbc_rc_after_call(void *slot, MRBBC_WORD old);
+/* the same after a call of a lowered method (its result register): released even when the word is the same */
+void mrbbc_rc_after_ret(void *slot, MRBBC_WORD old);
 #endif
+/* The arena of the native methods (mruby_compat, a counting runtime): keep takes the count a runtime call gave a value in a C
+ * local; restore releases the values kept since save. Without counting they do nothing. */
+void mrbbc_arena_keep(const MV *v);
+long mrbbc_arena_save(void);
+void mrbbc_arena_restore(long n);
+/* The counts a frame's slots hold, released when it is left (the lowering's --rc-counts; keep: a heap frame's locals). */
+void mrbbc_rc_leave(MrbbcGCFrame *f, long keep);
 /* A frame on the stack whose closures a call may keep (mrb_lower.cpp's iter_open_frame): mrbbc_clo_open lists the block, unless
  * recv's map, select or reject keeps no block; when the frame goes (mrbbc_gc_leave_open, or a raise past it) the closures it
  * lists take a heap copy of the frame. */
@@ -204,6 +219,9 @@ void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
 /* mrbbc_method_enter, then mrbbc_bind of R(1) (frame + 1): desc is the bind's shape (bits 0-21) and the frame's size n
  * (from bit 22). Returns mrbbc_bind's count. */
 long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc);
+/* mrbbc_method_enter_bind of the frame MRBBC_GCF_FRAME_OFFSET after f, argc_kw the count and the keyword flag (argc << 2 | kw):
+ * four arguments, so a method's call of it passes none on the stack */
+long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, long desc);
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
 /* The runtime's state that the lowered code reads and writes by name (the lowering's RT_DIRECT, mrb_lower.cpp), so that its
  * commonest steps are loads and stores instead of calls: the innermost registered frame (mrbbc_frame_link, mrbbc_gc_leave),
@@ -272,11 +290,22 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
 #define MRBBC_NATIVE_ID_BASE 16384
 /* The runtime's own methods of its host objects (a File read whole: mrbrt.c's FILE_READ_IO), above every native id. */
 #define MRBBC_FILE_IO_ID_BASE (1 << 28)
+/* A hook reads its arguments before it writes *ret: ret may be argv[0] (a lowered call passes its registers, R[a] its
+ * receiver and its result). */
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_set_native_hook(MrbbcNativeHook hook);
 /* the hook installed now (NULL when none is): a layer that installs its own passes the ids it does not know on to it */
 MrbbcNativeHook mrbbc_native_hook_get(void);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+/* n rows of a native gem's static method table, defined as mrbbc_def_in (singleton: mrbbc_def_singleton) of each row would be:
+ * row i, at (const char *)rows + i * stride, is the method id_base + i named names[*(const long *)(row + key_off)], of the
+ * arity shape gives (it must not raise). The rows and fmt stay where they are: a row costs no RAM until something changes it. */
+typedef struct MrbbcRowFormat {
+  unsigned stride, key_off;
+  const char *const *names;
+  void (*shape)(const void *row, long *min, long *max);
+} MrbbcRowFormat;
+void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, const void *rows, long n, int id_base);
 /* dup and clone of an object whose class an extension gives an allocator (the CRuby layer's rb_define_alloc_func): the hook
  * makes a new object of recv's class in made and returns 1, and the runtime then copies recv's ivars the made object does not
  * have and runs initialize_copy; 0 (no allocator) is the plain copy. NULL when no layer installs one. */
@@ -351,6 +380,10 @@ void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name);
  * raises NameError. mrbbc_alloc makes an instance of cls (new). mrbbc_getiv and mrbbc_setiv read and write an instance
  * variable of self (an object or a class; nil for another value). */
 void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
+/* mrbbc_class and mrbbc_module with the lowering's guess of the full name (A::B, a static string): a new class whose outer
+ * scope's name makes that full name keeps the string instead of building its own */
+void mrbbc_class_in(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, const char *full);
+void mrbbc_module_in(MV *dst, const MV *cbase, const char *name, const MV *target, const char *full);
 void mrbbc_native_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
 /* A superclass must be a class (TypeError otherwise), and a reopened class must have the superclass it was made with. */
 void mrbbc_object_class(MV *dst);
@@ -661,6 +694,14 @@ void mrbbc_binop_at(int op, MV *a);
 void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
 /* dst = a new string of the n bytes at p (a copy). */
 void mrbbc_str_new(MV *dst, const char *p, long n);
+/* dst = a String of the n bytes at p, which it does not copy: p must stay valid and unchanged (ROM, a mapped file). Its first
+ * mutation copies the bytes. */
+void mrbbc_str_new_static(MV *dst, const char *p, long n);
+/* A native is about to write v's bytes (mruby's mrb_str_modify): FrozenError for a frozen String, and a borrowed one
+ * takes a copy of its bytes first. */
+void mrbbc_str_modify(const MV *v);
+/* v's bytes as a C string: NUL-terminated in place when its buffer has room, else NULL */
+const char *mrbbc_str_cstr_inplace(const MV *v);
 int mrbbc_str_view(const MV *value, const char **data, long *size);
 /* a String's encoding (MRBBC_ENC_UTF8 0, BINARY 1, US-ASCII 2), -1 for another value; and its change (a byte-level relabel, as
  * force_encoding) */
@@ -695,7 +736,9 @@ void mrbbc_sym(MV *dst, const char *name);
 /* The same calls with the name as an index into the module's name table (mrbbc_lower --sym-ids), which the module
  * hands over with mrbbc_symtab_init before its other code runs: a small index is an immediate at the call site where a
  * name's address takes a literal-pool word. */
-void mrbbc_symtab_init(const char *const *names);
+/* n names; sorted: their indexes in byte order of the names, as little-endian 16-bit numbers (NULL: no ROM symbols, every
+ * name is interned at run time) */
+void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted);
 /* the module's static names (sorted), handed over before its other code runs; see mrbbc_find_dyn */
 void mrbbc_static_names_init(const char *const *names, long n);
 void mrbbc_sym_i(MV *dst, int name);
@@ -864,6 +907,11 @@ void mrbbc_match_global(MV *dst, int which);
  * since the builtin names are not listed; instance_of? is the exact class. */
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
 void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, long n);
+/* mrbbc_regex_send, mrbbc_reflect and mrbbc_respond_to with the unwind flag (mrbbc_unwinding) as the result: a lowered call
+ * takes it in place of a call of mrbbc_unwinding after them */
+int mrbbc_regex_send_u(MV *dst, const MV *recv, const MV *arg, int which);
+int mrbbc_reflect_u(MV *dst, const MV *recv, const MV *arg, int which);
+int mrbbc_respond_to_u(MV *dst, const MV *recv, const MV *name, const MV *all, long n);
 /* include (which 0) and extend (which 1) of the program modules argv[1..argc] on recv (argv[0]); dst = recv. */
 void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which);
 /* prepend of the program modules argv[1..argc] in front of the class or module recv (argv[0]), Module#prepend; dst = recv. */
@@ -1129,6 +1177,7 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
 void mrbbc_math2(MV *dst, const MV *recv, const char *name, const MV *a, const MV *b);
 void mrbbc_send_unknown_const(const MV *recv, const char *name);
+void mrbbc_self_undefined(const MV *self, const char *name);
 /* Time's methods by name (mrbrt.c, "Time"): argv is the receiver then argc arguments, and the keyword hash after them when kw
  * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
  * a NoMethodError. */

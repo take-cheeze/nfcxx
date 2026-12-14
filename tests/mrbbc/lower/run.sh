@@ -218,9 +218,10 @@ case $BACKEND in qbe | c | nfcast-rb) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is 
 [ "$BACKEND" = nfcast-rb ] && [ "$TARGET" != host ] && { echo "mrbbc-lower: MRBBC_BACKEND=nfcast-rb runs on the host only" >&2; exit 2; }
 # the target's compile flags (empty on the host); the link of a cross build is static, so qemu-arm needs no sysroot
 LOWER_FLAGS=${MRBBC_LOWER_FLAGS:-}
-# a verifier runtime counts the register copies too (bc2cpp's backend.rb passes the same flag for RT_CFLAGS naming it)
+# a counting runtime (the verifier, or MRBBC_RC) counts the register copies too (bc2cpp's backend.rb passes the same flag
+# for RT_CFLAGS naming it)
 RC_COUNTS=
-case " $RT_CFLAGS " in *MRBBC_RC_VERIFY*) RC_COUNTS=--rc-counts LOWER_FLAGS="$LOWER_FLAGS --rc-counts" ;; esac
+case " $RT_CFLAGS " in *MRBBC_RC_VERIFY* | *-DMRBBC_RC=1*) RC_COUNTS=--rc-counts LOWER_FLAGS="$LOWER_FLAGS --rc-counts" ;; esac
 TFLAGS=${ARM_ARCH:-}
 LFLAGS=
 [ "$TARGET" = armhf ] && LFLAGS=-static
@@ -556,14 +557,16 @@ if [ -z "$small" ] || [ -z "$big" ] || [ "$small" -eq 0 ] || [ $((big * 10 / sma
 fi
 
 # --sym-ids: the name calls take indexes into mrbbc_symtab (no name's address), the most used name is index 0, and
-# mrb_irep_0 hands the table over first. MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
+# mrb_irep_0 hands the table over first, with its count and its name-sorted index (the ROM symbols). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
 if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
   if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 0))' "$work/symids.ir" ||
     ! grep -q '&"mrbbc_sym_i" %[0-9]* (const int [0-9]*))' "$work/symids.ir" ||
     grep -q '&"mrbbc_\(getiv\|setiv\|sym\)" ' "$work/symids.ir" ||
-    [ "$(sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1)" != '  (eval (call void &"mrbbc_symtab_init" @"mrbbc_symtab"))' ]; then
+    ! sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1 |
+      grep -qx '  (eval (call void &"mrbbc_symtab_init" @"mrbbc_symtab" (const long [1-9][0-9]*) @"mrbbc_symtab_sorted"))' ||
+    ! grep -q '^(data "mrbbc_symtab_sorted"' "$work/symids.ir"; then
     echo "FAIL sym ids: the IR of --sym-ids is not in its form"
     fail=1
   fi
@@ -585,6 +588,35 @@ else
   fail=1
 fi
 
+# A call of a program method without keywords or a splat passes its registers (R[a] .. R[a+n]) as the argument vector:
+# the receiver's operand is the vector's.
+printf 'class C\n  def f(a, b) = a + b\nend\ndef g(c) = c.f(1, 2)\ng(C.new)\n' > "$work/argv_reg.rb"
+if "$MRBC" -o "$work/argv_reg.rite" "$work/argv_reg.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argv_reg.rite" > "$work/argv_reg.ir" &&
+  awk '/call int &"mrbbc_find_and_call_nb"/ { n++; if (match($0, / %[0-9]+ %[0-9]+ @/)) { split(substr($0, RSTART + 1, RLENGTH - 3), o, " "); if (o[1] == o[2]) same++ } }
+       END { exit !(n >= 1 && same == n) }' "$work/argv_reg.ir"; then
+  :
+else
+  echo "FAIL argv in registers: expected each send to pass its receiver's register as the argument vector"
+  fail=1
+fi
+
+# A send of a name that is a program method and a builtin takes the pending exit from its result (NB_FOUND: -1 when no
+# method is found, else the unwind flag), with no call of mrbbc_unwinding after it.
+printf 'class C\n  def size = 1\nend\ndef f(x) = x.size\n[f(C.new), f([1, 2])]\n' > "$work/nb_found.rb"
+if "$MRBC" -o "$work/nb_found.rite" "$work/nb_found.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/nb_found.rite" > "$work/nb_found.ir" &&
+  awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
+       body && /call int &"mrbbc_find_and_call_nb" \(const long [0-9]+\)/ {
+         m = $0; sub(/.*\(const long /, "", m); sub(/\).*/, "", m); if (int(m / 1024) % 2 == 1 && int(m / 4096) % 2 == 1) found++ }
+       body && /call bool &"mrbbc_unwinding"/ { checks++ }
+       END { exit !(found >= 1 && checks == 0) }' "$work/nb_found.ir"; then
+  :
+else
+  echo "FAIL nb found: expected the send's result to carry the pending exit, with no mrbbc_unwinding call after it"
+  fail=1
+fi
+
 # A self send whose name is one of two literals on every path binds each name's direct call (the
 # static_names_branch program); the method with a parameter name keeps its lookup.
 if mrbc -o "$work/static_names.rite" "$dir/static_names_branch.rb" > /dev/null 2>&1 &&
@@ -603,6 +635,36 @@ if mrbc -o "$work/static_names.rite" "$dir/static_names_branch.rb" > /dev/null 2
   :
 else
   echo "FAIL static names: expected the two-literal send bound to two direct calls and the parameter send to keep its lookup"
+  fail=1
+fi
+
+# A method's stack frame that mrbbc_method_enter_bind binds follows its record in the slot "gcf": the prologue calls
+# mrbbc_method_enter_bind4 with four arguments, and the function has no slot "frame".
+printf 'def f(a, b = 2) = a + b\n[f(1), f(1, 3)]\n' > "$work/enter4.rb"
+if "$MRBC" -o "$work/enter4.rite" "$work/enter4.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/enter4.rite" > "$work/enter4.ir" &&
+  awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
+       body && /call long &"mrbbc_method_enter_bind4" \$"gcf" %1 %[0-9]+ \(const long/ { four++ }
+       body && /mrbbc_method_enter_bind"|\(slot "frame"/ { old++ }
+       END { exit !(four >= 1 && old == 0) }' "$work/enter4.ir"; then
+  :
+else
+  echo "FAIL enter bind4: expected the method's frame in its record's slot and a four-argument mrbbc_method_enter_bind4"
+  fail=1
+fi
+
+# A method's function takes the count and the keyword flag in one word (argc << 2 | kw): its fourth and last parameter, and
+# a direct call passes the two as one constant.
+printf 'class C\n  def f(a, b = 2) = a + b\n  def g = f(1) + f(1, 3)\nend\nC.new.g\n' > "$work/argckw.rb"
+if "$MRBC" -o "$work/argckw.rite" "$work/argckw.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argckw.rite" > "$work/argckw.ir" &&
+  awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(param %5 \"argc_kw\" long))") && !index($0, "\"kw\"")) packed++ }
+       /call void &"mrb_m[0-9]+" %[0-9]+ %[0-9]+ %[0-9]+ \(const long (4|9|8|12)\)\)/ { direct++ }
+       /call void &"mrb_m[0-9]+" [^()]* \(const long [0-9]+\) \(const long [0-9]+\)\)/ { unpacked++ }
+       END { exit !(fns >= 1 && packed == fns && direct >= 1 && unpacked == 0) }' "$work/argckw.ir"; then
+  :
+else
+  echo "FAIL argc kw: expected the methods to take argc << 2 | kw as one parameter and the calls to pass one word"
   fail=1
 fi
 

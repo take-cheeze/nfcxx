@@ -154,6 +154,31 @@ static const nfcx_mt_row gauge_rows[] = {
   NFCX_MT_ENTRY(gauge_full, "full?", MRB_ARGS_NONE())
 };
 
+/* Meter: a static table of MRB_MT_ENTRY rows (MRB_MT_INIT_ROM), whose rows stay in the table (mrbbc_def_rows): a name a
+ * later row repeats is that row's, a method defined after the table replaces its row, and an alias copies a row */
+static mrb_value meter_level(mrb_state *m, mrb_value self) { return mrb_iv_get(m, self, sym("@level")); }
+static mrb_value meter_set_level(mrb_state *m, mrb_value self) {
+  mrb_value v;
+  mrb_get_args(m, "o", &v);
+  mrb_iv_set(m, self, sym("@level"), v);
+  return v;
+}
+static mrb_value meter_peak_old(mrb_state *m, mrb_value self) { (void)m; (void)self; return mrb_fixnum_value(1); }
+static mrb_value meter_peak(mrb_state *m, mrb_value self) { (void)m; (void)self; return mrb_fixnum_value(2); }
+static mrb_value meter_reset_old(mrb_state *m, mrb_value self) { (void)m; (void)self; return mrb_fixnum_value(3); }
+static mrb_value meter_reset(mrb_state *m, mrb_value self) { (void)m; (void)self; return mrb_fixnum_value(4); }
+static mrb_value meter_unit(mrb_state *m, mrb_value self) { (void)self; return mrb_str_new_cstr(m, "dB"); }
+static const mrb_mt_entry meter_rows[] = {
+  MRB_MT_ENTRY(meter_peak_old, MRB_SYM(peak), MRB_ARGS_NONE())
+  MRB_MT_ENTRY(meter_level, MRB_SYM(level), MRB_ARGS_NONE())
+  MRB_MT_ENTRY(meter_set_level, MRB_SYM_E(level), MRB_ARGS_REQ(1))
+  MRB_MT_ENTRY(meter_reset_old, MRB_SYM(reset), MRB_ARGS_NONE())
+  MRB_MT_ENTRY(meter_peak, MRB_SYM(peak), MRB_ARGS_NONE())
+};
+static const mrb_mt_entry meter_s_rows[] = {
+  MRB_MT_ENTRY(meter_unit, MRB_SYM(unit), MRB_ARGS_NONE())
+};
+
 /* Slots: a data type whose instance variables are slots of its struct (the fork's data-ivar descriptors) */
 struct SlotsData {
   mrb_int count;
@@ -180,6 +205,11 @@ static void define_natives(void) {
   mrb_define_class_method(&M, slots_cls, "make", slots_make, MRB_ARGS_NONE());
   RClass *gauge = mrb_define_class(&M, "Gauge", M.object_class);
   nfcx_mt_define(&M, gauge, gauge_rows, sizeof gauge_rows / sizeof gauge_rows[0], 0);
+  RClass *meter = mrb_define_class(&M, "Meter", M.object_class);
+  MRB_MT_INIT_ROM(&M, meter, meter_rows);
+  MRB_MT_INIT_ROM(&M, mrb_singleton_class_ptr(&M, mrb_obj_value(meter)), meter_s_rows);
+  mrb_define_method(&M, meter, "reset", meter_reset, MRB_ARGS_NONE());
+  mrb_define_alias(&M, meter, "lvl", "level");
   counter_cls = mrb_define_class(&M, "Counter", M.object_class);
   mrb_define_method(&M, counter_cls, "initialize", counter_init, MRB_ARGS_ARG(1, 1));
   mrb_define_method(&M, counter_cls, "add", counter_add, MRB_ARGS_REQ(1));
@@ -302,6 +332,23 @@ static void entry(MV *ret) {
   check(RSTRING_LEN(s) == 9 && memcmp(RSTRING_PTR(s), "label:a\0b", 9) == 0, "s preserves embedded NUL bytes");
   s = mrb_funcall(&M, c, "label", 1, mrb_str_new_cstr(&M, "hi"));
   check(RSTRING_LEN(s) == 8 && memcmp(RSTRING_PTR(s), "label:hi", 8) == 0, "label(\"hi\") is \"label:hi\" (S)");
+  /* a borrowed String (mrb_str_new_static): read in place, and a change copies its bytes first */
+  {
+    static const char rom[] = "rom bytes";
+    mrb_value b = mrb_str_new_static(&M, rom, 9);
+    check(RSTRING_PTR(b) == rom && RSTRING_LEN(b) == 9, "mrb_str_new_static keeps the bytes where they are");
+    mrb_value l = mrb_funcall(&M, c, "label", 1, b);
+    check(RSTRING_LEN(l) == 15 && memcmp(RSTRING_PTR(l), "label:rom bytes", 15) == 0, "a borrowed String reads as any other");
+    mrb_str_cat(&M, b, "!", 1);
+    check(RSTRING_LEN(b) == 10 && memcmp(RSTRING_PTR(b), "rom bytes!", 10) == 0 && RSTRING_PTR(b) != rom &&
+              strcmp(rom, "rom bytes") == 0,
+          "appending to a borrowed String copies its bytes and leaves them unchanged");
+    mrb_value b2 = mrb_str_new_static(&M, rom, 9);
+    mrb_str_resize(&M, b2, 3);
+    check(RSTRING_LEN(b2) == 3 && memcmp(RSTRING_PTR(b2), "rom", 3) == 0 && RSTRING_PTR(b2) != rom &&
+              strcmp(rom, "rom bytes") == 0,
+          "resizing a borrowed String copies its bytes first");
+  }
   sum = mrb_funcall(&M, c, "sum", 3, mrb_fixnum_value(1), mrb_fixnum_value(2), mrb_fixnum_value(3));
   check(mrb_fixnum(sum) == 6, "sum(1, 2, 3) is 6 (rest parameter)");
   sum = mrb_funcall(&M, c, "sum", 0);
@@ -313,6 +360,21 @@ static void entry(MV *ret) {
     mrb_funcall(&M, g, "width=", 1, mrb_fixnum_value(12));
     check(mrb_fixnum(mrb_funcall(&M, g, "width", 0)) == 12, "table row width= then width reads 12");
     check(mrb_type(mrb_funcall(&M, g, "full?", 0)) == MRB_TT_TRUE, "table row full? is true at width 12");
+  }
+
+  /* a static table's rows */
+  {
+    RClass *meter = mrb_class_get(&M, "Meter");
+    mrb_value g = mrb_obj_new(&M, meter, 0, nullptr);
+    mrb_funcall(&M, g, "level=", 1, mrb_fixnum_value(7));
+    check(mrb_fixnum(mrb_funcall(&M, g, "level", 0)) == 7, "ROM table rows level= then level read 7");
+    check(mrb_fixnum(mrb_funcall(&M, g, "peak", 0)) == 2, "a name two rows of a ROM table have is the later row's");
+    check(mrb_fixnum(mrb_funcall(&M, g, "reset", 0)) == 4, "a method defined after a ROM table replaces its row");
+    check(mrb_fixnum(mrb_funcall(&M, g, "lvl", 0)) == 7, "mrb_define_alias copies a ROM table row");
+    check(mrb_respond_to(&M, g, sym("level=")) && !mrb_respond_to(&M, g, sym("unit")),
+          "a ROM table's rows are the class's instance methods");
+    mrb_value u = mrb_funcall(&M, mrb_obj_value(meter), "unit", 0);
+    check(RSTRING_LEN(u) == 2 && memcmp(RSTRING_PTR(u), "dB", 2) == 0, "a ROM table of the singleton class: Meter.unit");
   }
 
   /* data slots: an ivar the type names is a slot of its struct, read and written there; a VALUE slot is marked */
@@ -351,7 +413,10 @@ static void entry(MV *ret) {
   {
     size_t live0[MRB_TT_MAXDEFINE], allocs0[MRB_TT_MAXDEFINE], live1[MRB_TT_MAXDEFINE], allocs1[MRB_TT_MAXDEFINE];
     mrb_gc_type_counts(&M, live0, allocs0);
+    /* (the arena keeps what the layer hands out until it is restored, as mruby's does) */
+    const int ai = mrb_gc_arena_save(&M);
     for (int i = 0; i < 1000; i++) mrb_str_new_cstr(&M, "counted garbage");
+    mrb_gc_arena_restore(&M, ai);
     mrb_gc_type_counts(&M, live1, allocs1);
     check(allocs1[MRB_TT_STRING] >= allocs0[MRB_TT_STRING] + 1000, "the string allocation count grows by the strings made");
     mrbbc_gc_collect();

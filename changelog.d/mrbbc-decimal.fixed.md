@@ -1,0 +1,1 @@
+- mrbbc formats decimal integers on newlib-nano targets without requiring long long printf support.

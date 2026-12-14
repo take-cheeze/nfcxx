@@ -62,6 +62,23 @@ for src in tests/pathb-borrow/emitted/*.cpp; do
     pass=$((pass + 1))
   done
 done
+# Variadic calls: the printf contract (--effects scripts/pathb-stdio.effects) checks each tail argument. Lowered C++;
+# EXIT is the checker's status (3 is a refusal, 1 an error), DIAG a substring of its message.
+for src in tests/pathb-borrow/variadic/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir"
+  for options in "" "--infer-loan-ends"; do
+    want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+    rc=0
+    scripts/mrb.rb scripts/pathb-borrowck.rb --effects scripts/pathb-stdio.effects $options "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+    if [ "$rc" != "$want" ] || ! grep -Fq -- "$pattern" "$tmp/out"; then
+      echo "FAIL $src (${options:-explicit}): expected exit $want, got $rc"
+      cat "$tmp/out"
+      exit 1
+    fi
+    echo "ok   $src (${options:-explicit})"
+    pass=$((pass + 1))
+  done
+done
 # Inference is opt-in: compare each fixture with exact expectations in both modes.
 for src in tests/pathb-borrow/inferred/*.ir; do
   for mode in explicit inferred; do

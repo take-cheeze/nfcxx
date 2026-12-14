@@ -120,9 +120,37 @@ double mrbbc_crm_pow(double x, double y);
 #else
 #define MRBBC_GC_WALK 1
 #endif
+/* Reference counting (the word layouts). MRBBC_RC=1: an object is freed once its count is zero and no root holds it (see
+ * "Freeing by count" in mrbrt.c), with no tracing collection; MRBBC_RC_TRACE_BACKUP=1 adds the trace as a backup that frees
+ * what the counts miss (cycles) and checks that they freed nothing live. MRBBC_RC_VERIFY=1 is the count verifier. */
+#if (defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)
+#if MRBBC_VALUE == 16
+#error "reference counting needs a word layout (MRBBC_VALUE 8 or 4)"
+#endif
+#define MRBBC_RC_COUNTING 1
+#else
+#define MRBBC_RC_COUNTING 0
+#endif
+#if defined(MRBBC_RC) && MRBBC_RC
+#if defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY
+#error "MRBBC_RC and MRBBC_RC_VERIFY are separate modes"
+#endif
+#if MRBBC_GC_CONSERVATIVE || MRBBC_GC_MMTK
+#error "MRBBC_RC needs the precise roots and the runtime's own heap"
+#endif
+#define MRBBC_RC_FREEING 1
+#else
+#define MRBBC_RC_FREEING 0
+#endif
+#ifndef MRBBC_RC_TRACE_BACKUP
+#define MRBBC_RC_TRACE_BACKUP 0
+#endif
 typedef struct GCHdr {
 #if !MRBBC_GC_WALK
   struct GCHdr *next;  /* every object, newest first */
+#if MRBBC_RC_FREEING
+  struct GCHdr *prev;  /* (a free by count unlinks the object) */
+#endif
 #endif
   uint32_t size;
   uint8_t kind;
@@ -139,7 +167,8 @@ typedef struct GCHdr {
   /* An object kept in a slot of a C frame (mrbbc_new_stack): on no list, never freed; the collector traverses it at every
    * reach and leaves its mark bit clear */
   uint8_t stack : 1;
-  uint8_t listed : 1; /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow) */
+  /* under MMTk (bit 6): on the list of objects the sweep visits (gc_alloc, gc_grow); under MRBBC_RC: on the zero-count table */
+  uint8_t listed : 1;
   /* bit 7: weakly referred to by a WeakRef (mrbbc_weakref_new): the free of the object clears those references (weak_clear) */
   uint8_t weakd : 1;
   /* Bits 0-8: the arena's size class of the block (raw_free): 1-32 for a small block (16-byte units), 256 + log2 size for a
@@ -164,7 +193,7 @@ static inline void hdr_rc_dec(GCHdr *h) {
 enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN };
+       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN, GC_NRUN };
 /* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
@@ -193,6 +222,9 @@ typedef struct MStr {
   long ascii_len;
   char inline_buf[]; /* cap bytes when p points here (new_str_storage sizes the object by the String's length) */
 } MStr;
+/* A borrowed String (mrbbc_str_new_static): p is bytes the String does not own (ROM, a mapped file), cap is 0 and there is
+ * no NUL after them. Its first mutation copies them (str_unshare); an owned String always has cap > len. */
+static inline int str_borrowed(const MStr *s) { return s->cap == 0 && s->p != s->inline_buf; }
 
 /* The encodings a String can carry: UTF-8 (the default and the encoding of literals), ASCII-8BIT (BINARY) and US-ASCII. */
 enum { MRBBC_ENC_UTF8 = 0, MRBBC_ENC_BINARY = 1, MRBBC_ENC_USASCII = 2 };
@@ -221,10 +253,10 @@ typedef struct RuntimeGuard {
     MrbbcGCFrame set_f_;                                            \
     const MV *set_ary_ = &set_r_[1];                                \
     mrbbc_gc_enter(&set_f_, set_r_, 2);                             \
-    set_r_[0] = *(recv);                                            \
+    mv_store_counted(&set_r_[0], *(recv));                          \
     set_elements(&set_r_[1], &set_r_[0]);                           \
     CALL;                                                           \
-    if (self_value) *dst = set_r_[0];                               \
+    if (self_value) mv_store_counted(dst, set_r_[0]);               \
     mrbbc_gc_leave(&set_f_);                                        \
   } while (0)
 
@@ -302,14 +334,26 @@ typedef struct MDef {
 
 /* A run of a def table (mrbbc_def_table) on a method list, in place of an MDef per row: the rows stay in the program's
  * static data (names[i], and info's 4 bytes per row), the last one the newest, so a method costs no RAM until something
- * changes it (add_def then gives the row an MDef of its own in its place, run_split). vis is the visibility of the run's
- * rows (initialize and the other private_name ones: private). Told apart from an MDef by its GCHdr kind (GC_RUN). */
+ * changes it (add_def then gives the row an MDef of its own in its place, run_cut). The rows below split have the
+ * visibility vis, the others vis2 (split 0: all vis2), so a class body's public rows and the private ones after them are one
+ * run (initialize and the other private_name ones: private). Told apart from an MDef by its GCHdr kind (GC_RUN). */
 typedef struct MRun {
   struct MDef *next;
   const char *const *names;
   const unsigned char *info;
-  int n, vis;
+  int n;
+  uint16_t split;
+  uint8_t vis, vis2;
 } MRun;
+
+/* A run of a native gem's static method table (mrbbc_def_rows), as MRun is of a def table: row i at rows + i * fmt->stride is
+ * the method id_base + i. Told apart by its GCHdr kind (GC_NRUN). */
+typedef struct MNRun {
+  struct MDef *next;
+  const MrbbcRowFormat *fmt;
+  const char *rows;
+  int n, id_base;
+} MNRun;
 
 typedef struct MIvar {
   const char *name;
@@ -336,34 +380,40 @@ typedef struct MConst {
   struct MConst *next;
 } MConst;
 
+/* The parts of a class few classes have: written through cls_x, which makes the record, and read through cls_xr, which gives
+ * an empty one while there is none. */
+typedef struct MClassX {
+  struct MConst *sconsts; /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
+  const char **smembers;  /* the ivar keys of the members, in order (static strings of the lowered code) */
+  long nsmembers;
+  /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
+   * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
+  struct MClass **incs, **exts;
+  long ninc, next_;
+  /* the program modules `prepend` put in front of this class or module (mrbbc_prepend), in the order they were added (the last
+   * is the first in the method lookup, before the class's own methods, as Ruby's ancestors have it) */
+  struct MClass **pres;
+  long npre;
+} MClassX;
+
 typedef struct MClass {
   const char *key, *name;
-  char *owned_name;  /* the buffer of a full name (A::B), freed with the class; NULL when name is the producer's string */
   MDef *defs;
   MDef *sdefs;          /* the singleton methods (def self.name, SDEF): called on the class itself, inherited by subclasses */
   MIvar *ivars;
   struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
   struct MClass *next;
-  uint8_t is_module;        /* a module (MODULE) rather than a class: it has no superclass */
-  uint8_t is_native;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
-  uint8_t is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
-  uint8_t anon;             /* a Struct class not yet named by a constant */
-  uint8_t is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
+  MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
+  MClassX *x;           /* NULL until the class has one of its rarer parts (cls_x) */
+  uint8_t is_module : 1;        /* a module (MODULE) rather than a class: it has no superclass */
+  uint8_t is_native : 1;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
+  uint8_t is_struct : 1;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
+  uint8_t anon : 1;             /* a Struct class not yet named by a constant */
+  uint8_t is_data : 1;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
   uint8_t ivar_slots;       /* the inline ivar slots a new instance gets (obj_new): the most ivars an instance has had, up to
                              * OBJ_SLOTS_MAX */
   uint8_t esc_n;
-  MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
-  MConst *sconsts;      /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
-  const char **smembers; /* the ivar keys of the members, in order (static strings of the lowered code) */
-  long nsmembers;
-  /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
-   * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
-  struct MClass **incs, **exts;
-  long ninc, capinc, next_, capext;
-  /* the program modules `prepend` put in front of this class or module (mrbbc_prepend), in the order they were added (the last
-   * is the first in the method lookup, before the class's own methods, as Ruby's ancestors have it) */
-  struct MClass **pres;
-  long npre, cappre;
+  uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* Instances that died in the lowered code that owned them (mrbbc_obj_dead), for the next new of the class to reuse
    * (mrbbc_new_simple): valid while esc_gen is the count of collections (a collection empties the pool) */
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
@@ -373,6 +423,12 @@ typedef struct MClass {
 #endif
   long esc_gen;
 } MClass;
+
+/* the rarer parts of c (an empty record while it has none): read only */
+static inline const MClassX *cls_xr(const MClass *c) {
+  static const MClassX none;
+  return c->x != NULL ? c->x : &none;
+}
 
 /* An object. Its instance variables are the list at ivars (the last one set first). Its first nslot nodes are not objects
  * of their own but the slots at the end of the object (slot[0..nslot), the first nused of them taken, in the order the
@@ -564,10 +620,9 @@ static inline MAry *ary_of(const MV *v) {
   return a;
 }
 
-/* A store into a frame slot (or any value holder) that counts the new value under MRBBC_RC_VERIFY (the word
- * layouts): the count of a heap value a slot holds is kept (rc_push_item in mrbrt.c does the same). The old value is not
+/* A store into a frame slot (or any value holder) that counts the new value when the runtime counts (MRBBC_RC_COUNTING): the count of a heap value a slot holds is kept (rc_push_item in mrbrt.c does the same). The old value is not
  * released, so a count can run high (a leak the trace reclaims) but never low. */
-#if defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY && MRBBC_VALUE != 16
+#if MRBBC_RC_COUNTING
 static inline void mv_store_counted(MV *dst, MV v) {
   MRBBC_WORD w = v.w;
   if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_inc(HDR((void *)(uintptr_t)w));
@@ -662,6 +717,7 @@ RT_SHARED int lazy_value(const MV *v);
 RT_SHARED MV new_ary_value(long cap);
 RT_SHARED MV new_str_enc(unsigned char enc, const char *p, long n);
 RT_SHARED MV new_str_value(const char *p, long n);
+RT_SHARED MV new_str_static_value(const char *p, long n);
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
