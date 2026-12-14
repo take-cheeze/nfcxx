@@ -1165,6 +1165,7 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
 void mrbbc_math2(MV *dst, const MV *recv, const char *name, const MV *a, const MV *b);
 void mrbbc_send_unknown_const(const MV *recv, const char *name);
+void mrbbc_self_undefined(const MV *self, const char *name);
 /* Time's methods by name (mrbrt.c, "Time"): argv is the receiver then argc arguments, and the keyword hash after them when kw
  * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
  * a NoMethodError. */

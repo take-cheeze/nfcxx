@@ -29851,6 +29851,12 @@ static const char host_fileutils_methods[] =
     " mkdir_p mkpath move mv options options_of private_module_function pwd remove remove_dir remove_entry"
     " remove_entry_secure remove_file rm rm_f rm_r rm_rf rmdir rmtree safe_unlink symlink touch uptodate? ";
 
+/* a self call of a name the closed program does not define: the call raises NoMethodError when it runs (no lookup, no
+ * fallback). The receiver is self; the message is CRuby's for an instance receiver. */
+void mrbbc_self_undefined(const MV *self, const char *name) {
+  no_method(name, self);
+}
+
 void mrbbc_send_unknown_const(const MV *recv, const char *name) {
   char msg[200];
   if (tag_of(recv) == MRBBC_CLS && strlen(name) < 64) {
