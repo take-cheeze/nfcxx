@@ -22771,6 +22771,10 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
   return method_enter_bind_full(f, frame, argv, argc, kw, desc);
 }
 
+long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, long desc) {
+  return mrbbc_method_enter_bind(f, (MV *)(void *)((char *)f + MRBBC_GCF_BYTES), argv, argc_kw >> 2, argc_kw & 3, desc);
+}
+
 /* ENTER_INLINE (mrb_lower.cpp root_frame): a method's prologue binds its common call itself (self, the arguments, nil in
  * every other register) and registers the frame here, as mrbbc_method_enter_bind's common case does. */
 /* RT_DIRECT (mrb_lower.cpp's frame_link_ir) writes a record in place: a pointer-sized word a field, n a long as wide */
