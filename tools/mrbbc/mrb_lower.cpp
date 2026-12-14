@@ -4500,12 +4500,12 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
   const auto initializers = sh.methods_named.find("initialize");
   const bool share = g_shared_dispatch && blk.empty() && initializers != sh.methods_named.end() &&
                      initializers->second.size() > 1;
-  auto call_init = [&](const std::string &argv, const std::string &argc, const std::string &kw) {
+  auto call_init = [&](const std::string &argv, const std::string &argc, const std::string &kw, const std::string &ret) {
     if (share) {
       sh.shared_init = true;
       sh.user_call_kw = true;
       // its result is the unwind flag (as mrbbc_find_and_call_nb's NB_UNWIND), so no call of mrbbc_unwinding follows
-      const std::string call = "(call int &\"mrbbc_shared_init\" " + c.reg(a) + " " + argv + " " + argc + " " + kw + ")";
+      const std::string call = "(call int &\"mrbbc_shared_init\" " + ret + " " + argv + " " + argc + " " + kw + ")";
       if (c.kind == Kind::Main && !c.sh.top_return) {
         c.line("(eval " + call + ")");
       } else {
@@ -4525,9 +4525,9 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
         c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + argv + " " + argc + " " + kw + "))");
       }
       const std::string block = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
-      const bool shared = emit_method_branches(c, sh, "initialize", id, c.reg(a), argv, block, argc, kw);
+      const bool shared = emit_method_branches(c, sh, "initialize", id, ret, argv, block, argc, kw);
       if (sh.native_names.count("initialize") != 0 && !shared)
-        emit_native_call(c, id, c.reg(a), argv, block, argc, kw, k);
+        emit_native_call(c, id, ret, argv, block, argc, kw, k);
     }
     emit_unwind_check(c);
   };
@@ -4540,12 +4540,30 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
     c.add_slot(obj, kV());
     c.line("(eval (call void &\"mrbbc_alloc_splat\" $\"" + obj + "\" " + c.reg(a) + "))");
     const CallArgs ca = emit_call_args(c, "newargv" + tag, "$\"" + obj + "\"", a, n, k);
-    call_init(ca.argv, ca.argc, ca.kw);
+    call_init(ca.argv, ca.argc, ca.kw, c.reg(a));
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + obj + "\")");
     return;
   }
-  const std::string argv = "newargv" + tag;
-  c.add_slot(argv, kV() * argv_slots(n, k));
+  // Without keywords the instance goes to R[a] and R[a] .. R[a+n] is the argument vector, as a call's (emit_call_args's
+  // in_place); initialize's value goes to the slot "newret", which every such new of the function shares.
+  const bool in_place = k == 0;
+  if (in_place && std::none_of(c.slots.begin(), c.slots.end(), [](const auto &s) { return s.first == "newret"; }))
+    c.add_slot("newret", kV());
+  const std::string argv = in_place ? "newret" : "newargv" + tag;
+  if (!in_place) c.add_slot(argv, kV() * argv_slots(n, k));
+  // the instance made in the slot argv names, then the vector: R[a] .. R[a+n] (in place) or the slot's copy of them
+  auto alloc_args = [&]() {
+    c.line("(eval (call void &\"mrbbc_alloc\" $\"" + argv + "\" " + c.reg(a) + "))");
+    if (in_place) {
+      c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
+      return c.reg(a);
+    }
+    emit_args(c, argv, a, n);
+    return "$\"" + argv + "\"";
+  };
+  auto finish = [&]() {
+    if (!in_place) c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
+  };
   // Class.new(superclass) (or Class.new): a new anonymous class (mrbbc_class_new); any other receiver takes the path below
   if (k == 0 && n <= 2) {
     // mrbbc_new_kind: 1 for Class.new, 2 for Hash.new(default) (one argument), 3 for Array.new (up to two arguments: the
@@ -4571,22 +4589,20 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
       c.line("(eval (call void &\"mrbbc_hash_new_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
       c.line(") (else");
     }
-    c.line("(eval (call void &\"mrbbc_alloc\" $\"" + argv + "\" " + c.reg(a) + "))");
-    emit_args(c, argv, a, n);
+    const std::string vec = alloc_args();
     const std::string kw0 = kw_flag(c, k, a + n + 1);
-    call_init("$\"" + argv + "\"", "(const long " + num(n) + ")", kw0);
-    c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
+    call_init(vec, "(const long " + num(n) + ")", kw0, in_place ? "$\"newret\"" : c.reg(a));
+    finish();
     if (n == 1) c.line("))");
     c.line("))");
     c.line("))");
     return;
   }
-  c.line("(eval (call void &\"mrbbc_alloc\" $\"" + argv + "\" " + c.reg(a) + "))");
-  emit_args(c, argv, a, n);
+  const std::string vec = alloc_args();
   if (k != 0) emit_kwargs(c, argv, n, a + n + 1, k);
   const std::string kw = kw_flag(c, k, a + n + 1);
-  call_init("$\"" + argv + "\"", "(const long " + num(n) + ")", kw);
-  c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
+  call_init(vec, "(const long " + num(n) + ")", kw, in_place ? "$\"newret\"" : c.reg(a));
+  finish();
 }
 
 // How a call of a method finds it. kDirect is an explicit receiver's call: a top-level method is private, so the call is
