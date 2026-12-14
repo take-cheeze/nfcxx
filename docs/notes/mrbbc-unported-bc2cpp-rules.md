@@ -11,7 +11,7 @@ Status of the bc2cpp proof rules that `tools/mrbbc/mrb_lower.cpp` does not yet a
 | EXACT_CORE_ARMS | `bc2cpp/tools/bc2cpp/codegen_exact_core_arms.rb` | an extra proof that core-method arms are exact (`BC2CPP_EXACT_CORE_ARMS=0` turns it off) | not ported | measure first; no change planned until a gate shows a gain |
 | CALL_INLINE | `bc2cpp/tools/bc2cpp/codegen_call_inline.rb` | inlines calls whose target is known | not ported | probably flash-positive; needs the flash gate before porting |
 | CLASS_POOLS, class_layout | `bc2cpp/tools/bc2cpp/codegen_class_pools.rb`, `class_layout.rb` | carries exact-class bits (`Klass.new`, ARR/HSH/STR/RNG, NIL) for ivars and arguments across methods | partial: mrbbc has per-operand type facts (TyK) only, no cross-method pools | port the pools, or leave them out if the type facts cover the sends |
-| ARG_SHAPES | `bc2cpp/tools/bc2cpp/codegen_arg_shapes.rb` | direct calls for argument shapes (block, splat) with a resolved target | not ported | no plan yet |
+| ARG_SHAPES | `bc2cpp/tools/bc2cpp/codegen_arg_shapes.rb` | direct calls for argument shapes (block, splat) with a resolved target | ported for self calls (`arg_shape_target`), on by default: a literal block, or a `&blk` / rest target | explicit receivers need a class guard, which `--no-ic` lacks; splats need length facts |
 | FREEZE_FOLD | `bc2cpp/tools/bc2cpp/codegen_freeze_fold.rb` | `nil?`, `is_a?`, `kind_of?`, `instance_of?`, `frozen?` folded to a bool when the class set decides it | partial: the bc2cpp side is off by default (`BC2CPP_FREEZE_FOLD=1` turns it on) | none in mrbbc until the bc2cpp rule is on by default |
 
 Paths are relative to the nfcxx root. The `bc2cpp/` tree is the bc2cpp source of truth; `tools/mrbbc/mrb_lower.cpp`
