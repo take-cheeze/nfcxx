@@ -749,10 +749,11 @@ summary.
 
 A summary in an `--effects` file that the module cannot state, such as one over a `long double` in a module that
 never uses that type, is dropped. A call the module makes to such a function is refused at the call, as it would be
-with no file; a malformed file is still an error. A function that takes a pointer of unknown size (`memcpy`,
-`strlen`), is variadic (`printf`), or keeps a pointer (`pthread_create`) has no such summary. Neither does
-one that returns storage of unknown provenance (`malloc`, `__errno_location`), since the checker cannot
-name what it returns. `sqrt` and the conversions are left out because they set `errno`, which is global.
+with no file; a malformed file is still an error. A function that takes a pointer of unknown size (`memcpy`),
+is variadic (`printf`), or keeps a pointer (`pthread_create`) has no such summary. Neither does one that returns
+storage of unknown provenance (`malloc`, `__errno_location`), since the checker cannot name what it returns. `sqrt` and the
+conversions are left out because they set `errno`, which is global. `strlen`, `strcmp`, `memcmp` and libstdc++'s
+`const char*` throw helpers have summaries in `scripts/pathb-string.effects`, under "String and counted reads" below.
 
 Scalar floating operations (`fadd` and its siblings, the comparisons `lt.f` and so on) and the conversions
 `cf2i`, `i2f`, `u2f` and `fconv` are value operations on scalars, and they are checked like the integer ones.
@@ -765,6 +766,56 @@ implement `long double`, `__int128`, and `_Float128` operations, 106 in all. Eac
 `const` pointer arguments (`read`), and touches no other memory. Helpers for bit-fields, `va_list`,
 and the UBSan report are not described. Like every summary, these are trusted, not verified. The
 file is generated from the helper signatures, and each writer was checked to store all 16 bytes.
+
+### String and counted reads (`scripts/pathb-string.effects`)
+
+Two argument effects describe a read through a pointer whose extent its type does not give:
+
+| Argument effect | Reads, through the pointer argument |
+| --- | --- |
+| `(cstr T)` | a NUL-terminated string of `T`, a one-byte character type (`char`, `signed_char`, `unsigned_char`): the bytes up to and including its first zero byte. |
+| `(counted T K)` | `n` elements of `T`, where `n` is the value of argument `K` (the zero-based index of an integer `value` argument of the same call). |
+
+```text
+(call-effects "strlen" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "memcmp" (returns int) (nothrow) (noescape) (closed)
+  (args (counted unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
+```
+
+These are trusted, not verified, like every summary, and they are trusted with a bound: the callee stops at a terminator, or reads
+its count, within the object the pointer names. The checker does not verify that bound, just as it does not verify a call's other
+preconditions. What it checks is every byte the read may touch:
+
+- A local place (a slot, or the range of a loan) is read as the rest of that object from the pointer, since the position of
+  the terminator is unknown. Every byte of that rest must be initialized. A byte that is not is a refusal (exit 3,
+  `may read bytes not known to be initialized`), not an `uninitialized` error: the callee may stop before reaching it, so the
+  program may be correct. Storage that has ended is still reported as `use-after-scope`. The rest is conflict-checked as any
+  read of that range, so an active exclusive loan of it is `loan-conflict`.
+- A `counted` argument with a constant count reads exactly `n * sizeof(T)` bytes from the pointer, and is checked as any read
+  of that width: its bounds and initialization are exact, and a count past the object is refused.
+- External memory (a global, a string literal, a pointer parameter of a function checked without a summary) is accepted as
+  `read` is: the checker tracks none of it, and `noescape` keeps the argument pointers out of it.
+- A pointer of unknown provenance, a null pointer, a pointer into a dynamically indexed array (a ranged view), and a pointer that
+  may be external or local are refused.
+- Several local places are each read. Reads may overlap one another, as for `read`; a mutation may not overlap them.
+
+A `(cstr ...)` or `(counted ...)` contract is trusted at calls only. A module's own definition of the function is refused against
+it, since the body is not known to stop at a terminator; file summaries still apply only to functions the module does not define.
+The forms are validated, with the same rules, by the borrowck, the emitter (`scripts/pathb-qbe-emit.rb`) and its oracle.
+
+The whole rest of the object is the price of an unknown extent. A zero-terminated buffer that is only written up to its terminator,
+such as `char buf[64]` filled as far as a short string, is refused until every byte of the rest is written. A root with padding
+inside its rest is refused for the same reason, because padding is never initialized. The checker does not guess where a string
+ends, so it takes the whole rest; a constant `counted` count avoids that cost.
+
+`pathb-string.effects` also describes the nine libstdc++ helpers that throw a `std::` exception from a `const char*`
+(`_ZSt20__throw_out_of_rangePKc`, `_ZSt20__throw_domain_errorPKc`, and so on). They are `may-throw` and `noescape`. The
+summary's `closed` is trusted for the state of the C++ runtime that they touch (their exception and its heap copy of the string).
+Their argument is read as a string, and the exception keeps only a copy of it. This trust is the same as the trust in the
+`__cxa_*` calls the checker already recognizes, not a new kind.
+
+Not covered: `memcpy`, `strcpy` and other writes through an unknown extent, the variadic `printf` family, and a string read from a
+pointer the checker cannot name (a value returned by an uncontracted call). Those remain refused.
 
 ## Returned alias loans
 
@@ -968,7 +1019,10 @@ function `(weak)`.
 
 `scripts/pathb-borrowck-tally.rb` lowers a corpus (by default the C++ programs under `tests/`) and counts the
 verdicts and first refusal messages in four modes: plain, with `--infer-loan-ends --infer-summaries`, with the
-runtime and libc effects files too, and with `--emitted-only` on top. On 139 lowered programs, before and
+runtime and libc effects files too, and with `--emitted-only` on top.
+Verdicts listed in `scripts/pathb-borrowck-tally.known` (a file and its exact first diagnostic) are reported as
+known rather than as errors. The two entries are `tests/cases/qbe_uninit_*.cpp`, which copy an indeterminate
+one-char struct by value: the checker's `uninitialized` is correct, and those programs stay as QBE regressions. On 139 lowered programs, before and
 after accepting external projections and external call arguments (and adding `--emitted-only`):
 
 | mode | accepted | errors | refused |
@@ -1122,3 +1176,30 @@ reborrow cases cover permissions, overlapping loans, copies, branch joins,
 loop iterations, parent restoration, nested children, shared siblings, and invalid parent graphs. A native execution check verifies that loan metadata erasure leaves the QBE output
 unchanged and that the emitter agrees with its oracle. The Path B CI workflow runs this suite
 alongside the stage 1/2 tests.
+
+## Driver
+
+`nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
+summaries, the runtime and libc effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
+exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
+user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
+`--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.
+
+- A lifetime error (exit 1) or malformed IR from the front end ends the build with the diagnostic and `file:line`.
+  The gate is its own step, not a failed compile, so the gcc fallback that a failed Path B compile takes cannot build
+  the program around it.
+- A refused construct (exit 3) prints a note and the program is built unchecked. The refusal is not an error, because
+  the checker does not model that construct yet (the largest group is calls with no contract).
+- `-c` compiles are checked the same way. Each object is its own gate.
+- `[[nfcxx::unchecked]]` on a function (a C++ attribute, in the `nfcxx` namespace) opts that function out of the
+  checker explicitly. The IR carries an `(unchecked)` head on it, the checker skips it, and the gate names it on
+  standard error as `unchecked: NAME (not checked: [[nfcxx::unchecked]])`, so the skip is visible in the build. Its
+  callers still go through their contracts. Use it only for code the checker cannot yet verify, and keep it in
+  the source where a reviewer can see it.
+- Within a program, each function is checked on its own. A refusal in one function no longer hides a lifetime
+  error in another: errors are reported first (exit 1), then refusals (exit 3).
+- Not checked: the gcc backend (`--backend=gcc`, `--emit-c`, a program Path B does not build, which is then built by
+  gcc unchecked), and `--cache`, which the driver refuses with the flag.
+
+`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, unchecked-attribute
+and refusal-does-not-hide-error cases.

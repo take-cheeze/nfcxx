@@ -277,6 +277,9 @@ end
 # Keep this validator synchronized across the three standalone IR tools.
 class BorrowCallEffects
   attr_accessor :entries
+  # The element types of a cstr or counted argument (its pointee is one byte), and the integer types of a count.
+  STRING_CHARACTERS = %w[char signed_char unsigned_char].freeze
+  STRING_COUNTS = %w[int unsigned_int long unsigned_long long_long unsigned_long_long].freeze
   def initialize(forms, layouts, bad, refused)
     @entries = {}
     @layouts = layouts
@@ -325,7 +328,8 @@ class BorrowCallEffects
     end
     args = f[6].drop(1)
     args.each do |arg|
-      unless arg.is_a?(Array) && arg.length == 2 && %w[value read write init consume byval byval-deep].include?(arg[0])
+      unless arg.is_a?(Array) && %w[value read write init consume byval byval-deep cstr counted].include?(arg[0]) &&
+             arg.length == (arg[0] == 'counted' ? 3 : 2)
         raise bad, 'call argument effect form'
       end
       ty = arg[1]
@@ -333,11 +337,24 @@ class BorrowCallEffects
         unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
           raise refused, 'value effects require nonpointer scalar arguments'
         end
+      elsif %w[cstr counted].include?(arg[0])
+        # A string or counted read is through a pointer to a one-byte character type; its extent is not in the type.
+        raise refused, 'string effects require a character argument' unless STRING_CHARACTERS.include?(ty)
       elsif ty.is_a?(Array) && ty[0] == 'struct' && !layouts.lookup(ty)
         raise refused, 'call aggregate effects require semantic layouts'
       else
         layouts.field_type(ty, [])
       end
+    end
+    # A counted argument names the value argument that holds its element count, which must be an integer value.
+    args = args.each_with_index.map do |arg, i|
+      next arg unless arg[0] == 'counted'
+      index = layouts.number(arg[2])
+      count = args[index]
+      unless count && index != i && count[0] == 'value' && STRING_COUNTS.include?(count[1])
+        raise refused, 'counted effects require an integer value argument for the count'
+      end
+      ['counted', arg[1], index]
     end
     if alias_result
       alias_result = alias_forms.map do |form|
@@ -385,6 +402,9 @@ class BorrowCallEffects
     @entries[name]
   end
 end
+
+# Argument effects that only read through the pointer (a string or counted read is a read of a prefix of its extent).
+READ_MODES = %w[read cstr counted].freeze
 
 class LocalLifetime
   attr_reader :errors
@@ -527,7 +547,8 @@ class LocalLifetime
     f.drop(4).each do |x|
       if bh(x) == 'slot'
         raise BadIR, 'slot form' unless x.length == 5
-        borrow_scalar_type!(x[2]) unless %w[struct union array].include?(bh(x[2]))
+        # A const-qualified aggregate is still an aggregate: strip the qualifiers before the exclusion.
+        borrow_scalar_type!(x[2]) unless %w[struct union array].include?(bh(unconst(x[2])))
         size = constant_offset(x[3])
         raise BorrowRefused, 'local byte-range analysis requires slot sizes from 1 to 4096' unless size > 0 && size <= 4096
         name = bname(x[1])
@@ -653,6 +674,9 @@ class LocalLifetime
     end
     @params.each_with_index do |(reg, _name, pointer, pty), i|
       mode, ty = @summary[:args][i]
+      # A string or counted contract is trusted at calls only: a body's pointer is not known to read a prefix of
+      # its object, so the module's own body cannot be checked against it.
+      raise BorrowRefused, 'string or counted contracts are not checked against a defined function' if %w[cstr counted].include?(mode)
       if mode == 'byval' || mode == 'byval-deep'
         # The parameter is the callee's own copy (the synthetic slot *%N).
         unless bh(pty) == 'byval' && same_type?(pty[1], ty)
@@ -1876,6 +1900,23 @@ class LocalLifetime
     end
   end
 
+  # The bytes from OFF to the end of the object or loan a pointer names (ROOT, OWN): every byte a read through it may
+  # touch when the read stops at a terminator or count the checker does not know. An empty or past-the-end extent
+  # names no byte to read, and is refused.
+  def extent_width(root, off, own)
+    end_off = own ? @loans[own][3] + @loans[own][4] : @slot_info[root][1]
+    width = end_off - off
+    raise BorrowRefused, 'string or counted argument at the end of its object' if width <= 0
+    width
+  end
+
+  # The element count of a constant count argument, or nil for any other operand.
+  def constant_count(x)
+    return nil unless bh(x) == 'const' && x.length == 3 && x[2].is_a?(String) && !x[2].empty?
+    return nil unless x[2].bytes.all? { |c| c >= 48 && c <= 57 }
+    x[2].to_i
+  end
+
   def apply_call(x, state, returned_id = nil)
     unless x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
       raise BorrowRefused, 'contracted calls require direct function symbols'
@@ -1942,21 +1983,43 @@ class LocalLifetime
         # this frame's storage, so it overlaps no other argument's local place. The contract is noescape, so
         # the callee stores no argument pointer into it. A returned alias into it is external memory.
         check_memory_argument_abi(arg)
-        access('external', state, mode == 'read')
+        access('external', state, READ_MODES.include?(mode))
         resolved << [mode, ty, [], deep, true]
         next
       end
+      # A string or counted argument of a local place reads as far as its terminator or count goes, which the
+      # checker does not know: it may read any byte the object or loan has from that place on (see extent_width).
+      extent = %w[cstr counted].include?(mode)
+      raise BorrowRefused, 'string or counted argument of unknown extent' if extent && origins.any? { |p| ranged?(p) }
       raise BorrowRefused, 'memory call arguments require known local provenance' if origins.empty? || origins.any? { |p| !address(p) }
       check_memory_argument_abi(arg)
       # A write argument that may name several places mutates one of them; init and consume need the one place.
-      if mode != 'read' && origins.length != 1 && (mode != 'write' || origins.any? { |p| ranged?(p) })
+      if !READ_MODES.include?(mode) && origins.length != 1 && (mode != 'write' || origins.any? { |p| ranged?(p) })
         raise BorrowRefused, 'mutating call arguments require one known local place'
       end
+      # A counted argument with a constant count reads exactly that many elements; a dynamic one reads a prefix of
+      # its extent, as does a string. The extent is then conservative: any byte of it that is not initialized may be
+      # the one the callee reads, so the call is refused rather than reported as an error.
+      count = mode == 'counted' ? constant_count(args[summary[:args][i][2]]) : nil
+      unknown_extent = mode == 'cstr' || (mode == 'counted' && count.nil?)
       places = origins.map do |p|
         root, off, own = address(p)
-        width = type_width(ty, root, off)
+        width = if mode == 'cstr' || unknown_extent
+                  extent_width(root, off, own)
+                elsif mode == 'counted'
+                  count * type_width(ty, root, off)
+                else
+                  type_width(ty, root, off)
+                end
         check_range(root, off, width)
         semantic_bytes(root, off, ty)
+        # Ended storage is an error at the first byte, which access reports; any other byte the extent may reach
+        # must be initialized, else the read may be an unknown-extent read of bytes that are not.
+        if unknown_extent && state[byte_key(root, off)] != ['dead']
+          (0...width).each do |k|
+            raise BorrowRefused, 'string or counted argument may read bytes not known to be initialized' unless state[byte_key(root, off + k)] == ['initialized']
+          end
+        end
         [p, root, off, width, own]
       end
       resolved << [mode, ty, places, deep]
@@ -1966,7 +2029,7 @@ class LocalLifetime
     # overwrite, or consume memory that another argument still needs.
     resolved.each_with_index do |left, i|
       resolved.drop(i + 1).each do |right|
-        next if left[0] == 'read' && right[0] == 'read'
+        next if READ_MODES.include?(left[0]) && READ_MODES.include?(right[0])
         left[2].each do |a|
           right[2].each do |b|
             if a[1] == b[1] && overlaps(a[2], a[3], b[2], b[3])
@@ -1980,7 +2043,7 @@ class LocalLifetime
       places.each do |origin, root, off, width, own|
         activate_memory_loans(root, off, width, state) unless mode == 'init'
         case mode
-        when 'read'
+        when 'read', 'cstr', 'counted'
           access(origin, state, true, nil, width, ty)
           record_memory_loan_values(root, off, width, state)
           read_through(root, off, width, state, []) if deep
@@ -2836,18 +2899,32 @@ def main(argv)
     call_effects = inference.effects
     inference.inferred.each { |form| puts 'inferred: ' + form_text(form) }
   end
+  # [[nfcxx::unchecked]] (the (unchecked) head): the function is not checked. Its callers still need a contract.
+  # The skipped functions are named on standard error, so the opt-out stays visible.
+  unchecked, functions = functions.partition { |f| f.any? { |x| x.is_a?(Array) && bh(x) == 'unchecked' } }
+  unchecked.each { |f| $stderr.puts "unchecked: #{bname(f[1])} (not checked: [[nfcxx::unchecked]])" }
+  # A refusal of one function does not hide a lifetime error in another: each function is checked on its own,
+  # errors are reported first (exit 1), and a refusal with no error is exit 3.
   errors = []
+  refusal = nil
   functions.each do |f|
     checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)
-    checker.run
-    errors.concat(checker.errors)
+    begin
+      checker.run
+      errors.concat(checker.errors)
+    rescue BorrowRefused => e
+      refusal ||= e.message
+    end
   end
-  if errors.empty?
-    puts 'ok: local lifetime checks passed (supported subset only)'
-    0
-  else
+  if !errors.empty?
     errors.each { |e| puts e }
     1
+  elsif refusal
+    $stderr.puts "refused: #{refusal}"
+    3
+  else
+    puts 'ok: local lifetime checks passed (supported subset only)'
+    0
   end
 rescue BorrowRefused => e
   $stderr.puts "refused: #{e.message}"

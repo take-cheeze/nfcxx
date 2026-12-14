@@ -1,4 +1,4 @@
-# A self call of a name the program defines once in its class: bound direct (--direct-static-sends).
+# A self call of a name the program defines once in its class: bound direct.
 class DirectLeaf
   def half(x)
     x / 2

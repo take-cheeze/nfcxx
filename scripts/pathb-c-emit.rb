@@ -569,13 +569,15 @@ class CEmit
       n_disp = (stmts.length - 2) / 2
       fns = []
       # A branch that calls a function with the dispatcher's own arguments is a table entry; any other call (a body
-      # --prune-uncalled left out calls mrbbc_no_method) is a case of a switch the empty entries fall to.
+      # --prune-uncalled left out calls mrbbc_no_method) uses a name in the same table or a switch fallback.
       others = {}
       ok_tbl = n_disp.times.all? do |k|
         l_s = stmts[2 * k]
         i_s = stmts[2 * k + 1]
-        if l_s.is_a?(Array) && l_s[0] == "let" && i_s.is_a?(Array) && i_s[0] == "if" &&
-           i_s[2].is_a?(Array) && i_s[2][0] == "then" && i_s[2][1].is_a?(Array) &&
+        if l_s.is_a?(Array) && l_s[0] == "let" &&
+           l_s[3] == ["eq", "int", "%0", ["const", "int", k.to_s]] &&
+           i_s.is_a?(Array) && i_s.length == 3 && i_s[0] == "if" && i_s[1] == l_s[1] &&
+           i_s[2].is_a?(Array) && i_s[2].length == 3 && i_s[2][2] == ["return"] && i_s[2][0] == "then" && i_s[2][1].is_a?(Array) &&
            i_s[2][1][0] == "eval" && i_s[2][1][1].is_a?(Array) && i_s[2][1][1][0] == "call"
           callee = i_s[2][1][1][2]
           if callee.is_a?(IRSym) && callee.sig == "&" && ident?(callee.name)
@@ -591,12 +593,37 @@ class CEmit
       end
       if ok_tbl && fns.any? { |f| f != "0" }
         out = [prototype(name) + " {"]
-        out << "  static void (*const tbl[#{fns.length}])(MV *, MV *, MV *, long, long) = {"
-        fns.each_slice(8) { |sl| out << "    #{sl.join(", ")}," }
-        out << "  };"
-        if others.empty?
-          out << "  if ((unsigned int)p0 < #{fns.length}u) { tbl[p0](p1, p2, p3, p4, p5); return; }"
+        pruned = !others.empty? && others.values.all? do |c|
+          c[2].name == "mrbbc_no_method" && c.length == 5 && c[3] == "%2" &&
+            c[4].is_a?(IRSym) && c[4].sig == "@"
+        end
+        if pruned
+          out << "  static const union { void (*fn)(MV *, MV *, MV *, long, long); const char *name; } tbl[] = {"
+          bytes = Array.new((fns.length + 7) / 8, 0)
+          fns.each_with_index do |fn, id|
+            if others.key?(id)
+              bytes[id >> 3] |= 1 << (id & 7)
+              data = others[id][4]
+              @data_used[data.name] = true
+              out << "    { .name = #{@data.fetch(data.name)} },"
+            else
+              out << "    { .fn = #{fn} },"
+            end
+          end
+          out << "  };"
+          out << "  static const unsigned char pruned_bits[] = { #{bytes.join(", ")} };"
+          out << "  if ((unsigned int)p0 < #{fns.length}u) {"
+          out << "    if ((pruned_bits[(unsigned int)p0 >> 3] >> (p0 & 7)) & 1) { mrbbc_no_method(p2, tbl[p0].name); return; }"
+          out << "    tbl[p0].fn(p1, p2, p3, p4, p5); return;"
+          out << "  }"
         else
+          out << "  static void (*const tbl[#{fns.length}])(MV *, MV *, MV *, long, long) = {"
+          fns.each_slice(8) { |sl| out << "    #{sl.join(", ")}," }
+          out << "  };"
+        end
+        if !pruned && others.empty?
+          out << "  if ((unsigned int)p0 < #{fns.length}u) { tbl[p0](p1, p2, p3, p4, p5); return; }"
+        elsif !pruned
           used = others.values.flat_map { |c| c[3..].select { |a| reg?(a) } }.uniq
           used.each do |r|
             t = @regs[r]

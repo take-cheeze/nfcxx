@@ -16,6 +16,7 @@
 require "fileutils"
 require "open3"
 require "tmpdir"
+require "set"
 
 ROOT = File.expand_path(File.join(File.dirname($0), ".."))
 Dir.chdir(ROOT)
@@ -59,6 +60,12 @@ def default_files
 end
 
 # The name of a program's IR file in the output directory.
+# The known verdicts (scripts/pathb-borrowck-tally.known): a set of "FILE\tDIAGNOSTIC" keys.
+KNOWN_FILE = File.join(ROOT, "scripts", "pathb-borrowck-tally.known")
+def known_verdicts
+  File.readlines(KNOWN_FILE, chomp: true).reject { |l| l.empty? || l.start_with?("#") }.to_set
+end
+
 def ir_path(out, file)
   File.join(out, "ir", "#{file.tr('/', '_')}.ir")
 end
@@ -79,6 +86,7 @@ def tally(out, files)
   end
   puts "#{lowered} programs lowered, #{failed} not lowered by the front end"
 
+  known_set = known_verdicts
   stdout_file = File.join(out, "stdout")
   stderr_file = File.join(out, "stderr")
   MODES.each do |mode, opts|
@@ -98,8 +106,17 @@ def tally(out, files)
     end
 
     counts = Hash.new(0)
-    rows.each { |line| counts[line.split("\t", -1)[1].to_i] += 1 }
-    puts "== #{mode}: #{counts[0]} accepted, #{counts[1]} errors, #{counts[2]} malformed, #{counts[3]} refused"
+    known = 0
+    rows.each do |line|
+      fields = line.split("\t", -1)
+      if fields[1] == "1" && known_set.include?("#{fields[0]}\t#{fields[2]}")
+        known += 1
+        next
+      end
+      counts[fields[1].to_i] += 1
+    end
+    note = known > 0 ? ", #{known} known (see #{File.basename(KNOWN_FILE)}, not counted)" : ""
+    puts "== #{mode}: #{counts[0]} accepted, #{counts[1]} errors, #{counts[2]} malformed, #{counts[3]} refused#{note}"
 
     refused = rows.map { |line| line.split("\t", -1) }
                   .select { |fields| fields[1] == "3" }

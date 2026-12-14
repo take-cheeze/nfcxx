@@ -590,7 +590,8 @@ class BorrowCallEffects
       end
       args = f[6].drop(1)
       args.each do |arg|
-        unless arg.is_a?(Array) && arg.length == 2 && %w[value read write init consume byval byval-deep].include?(arg[0])
+        unless arg.is_a?(Array) && %w[value read write init consume byval byval-deep cstr counted].include?(arg[0]) &&
+               arg.length == (arg[0] == 'counted' ? 3 : 2)
           raise bad, 'call argument effect form'
         end
         ty = arg[1]
@@ -598,11 +599,25 @@ class BorrowCallEffects
           unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
             raise refused, 'value effects require nonpointer scalar arguments'
           end
+        elsif %w[cstr counted].include?(arg[0])
+          # A string or counted read is through a pointer to a one-byte character type; its extent is not in the type.
+          raise refused, 'string effects require a character argument' unless %w[char signed_char unsigned_char].include?(ty)
         elsif ty.is_a?(Array) && ty[0] == 'struct' && !layouts.lookup(ty)
           raise refused, 'call aggregate effects require semantic layouts'
         else
           layouts.field_type(ty, [])
         end
+      end
+      # A counted argument names the value argument that holds its element count, which must be an integer value.
+      args = args.each_with_index.map do |arg, i|
+        next arg unless arg[0] == 'counted'
+        index = layouts.number(arg[2])
+        count = args[index]
+        unless count && index != i && count[0] == 'value' &&
+               %w[int unsigned_int long unsigned_long long_long unsigned_long_long].include?(count[1])
+          raise refused, 'counted effects require an integer value argument for the count'
+        end
+        ['counted', arg[1], index]
       end
       if alias_result
         alias_result = alias_forms.map do |form|

@@ -728,4 +728,34 @@ rc=0
 [ "$rc" = 7 ] || { echo "FAIL verified callees runtime: expected 7, got $rc"; exit 1; }
 echo "ok   verified callee bodies, caller, oracle, and native execution"
 pass=$((pass + 1))
+# String and counted reads (scripts/pathb-string.effects). The module declares none of these functions, so without the file
+# each call is refused. With it the calls check, and a read through an extent the checker does not know is refused when
+# it may reach bytes that are not initialized. The emitter and its oracle accept the positive modules alike.
+for src in tests/pathb-borrow/strings/*.ir; do
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb "$src" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" = 3 ] && grep -Fxq 'refused: calls require lifetime/effect contracts' "$tmp/out" || { echo "FAIL $src without the string summaries: expected refusal, got $rc"; cat "$tmp/out"; exit 1; }
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --effects scripts/pathb-string.effects "$src" > "$tmp/out" 2>&1 || rc=$?
+  want=$(head -1 "${src%.ir}.expect")
+  if [ "$rc" != "$want" ] || ! diff -u <(tail -n +2 "${src%.ir}.expect") "$tmp/out"; then
+    echo "FAIL $src (--effects scripts/pathb-string.effects): expected exit $want, got $rc"
+    cat "$tmp/out"
+    exit 1
+  fi
+  if [ "$want" = 0 ]; then
+    scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string.qbe"
+    scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string-oracle.qbe"
+    cmp "$tmp/string.qbe" "$tmp/string-oracle.qbe"
+  fi
+  echo "ok   $src (--effects scripts/pathb-string.effects)"
+  pass=$((pass + 1))
+done
+for src in tests/pathb-borrow/calls/cstr_*_ok.ir tests/pathb-borrow/calls/counted_*_ok.ir tests/pathb-borrow/calls/throw_external_ok.ir; do
+  scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string.qbe"
+  scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string-oracle.qbe"
+  cmp "$tmp/string.qbe" "$tmp/string-oracle.qbe"
+  echo "ok   $src (emitter and oracle accept the string contract)"
+  pass=$((pass + 1))
+done
 echo "pass $pass fail 0"

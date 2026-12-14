@@ -1,0 +1,6 @@
+(ir-module "calls" (layout (pointer 8) (int 4)))
+(call-effects "_ZSt20__throw_out_of_rangePKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+(function "test" (ret int) (params (param %9 "external" (ptr char)))
+(decl %9 param)
+(eval (call void &"_ZSt20__throw_out_of_rangePKc" %9))
+(return (const int 0)))

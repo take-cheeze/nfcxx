@@ -101,25 +101,25 @@ static inline int nfcr_f2i_mode(double f, int ceil_mode, nfcr_i64* out) {
 }
 
 static inline int nfcr_lt_if(nfcr_i64 a, double b) {  // a < b
-  nfcr_i64 fi;
+  nfcr_i64 fi = 0;  // written by nfcr_f2i_mode only on success; zeroed so the checker sees it initialized
   if (nfcr_fits_double(a)) return (double)a < b;
   if (nfcr_f2i_mode(b, 1, &fi)) return a < fi;
   return b > 0;
 }
 static inline int nfcr_lt_fi(double a, nfcr_i64 b) {  // a < b
-  nfcr_i64 fi;
+  nfcr_i64 fi = 0;  // written by nfcr_f2i_mode only on success; zeroed so the checker sees it initialized
   if (nfcr_fits_double(b)) return a < (double)b;
   if (nfcr_f2i_mode(a, 0, &fi)) return fi < b;
   return a < 0;
 }
 static inline int nfcr_le_if(nfcr_i64 a, double b) {  // a <= b
-  nfcr_i64 fi;
+  nfcr_i64 fi = 0;  // written by nfcr_f2i_mode only on success; zeroed so the checker sees it initialized
   if (nfcr_fits_double(a)) return (double)a <= b;
   if (nfcr_f2i_mode(b, 0, &fi)) return a <= fi;
   return b > 0;
 }
 static inline int nfcr_le_fi(double a, nfcr_i64 b) {  // a <= b
-  nfcr_i64 fi;
+  nfcr_i64 fi = 0;  // written by nfcr_f2i_mode only on success; zeroed so the checker sees it initialized
   if (nfcr_fits_double(b)) return a <= (double)b;
   if (nfcr_f2i_mode(a, 1, &fi)) return fi <= b;
   return a < 0;

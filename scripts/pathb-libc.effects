@@ -1,7 +1,8 @@
 ; Trusted call-effects summaries of C library functions that take and return scalars only, for
 ; scripts/pathb-borrowck.rb --effects. Each one reads no program memory and writes none, and does not throw. They
-; are deliberately few: a function that takes a pointer of unknown size (memcpy, strlen), is variadic (printf), or
-; keeps a pointer (pthread_create, malloc's storage) has no closed summary the checker can state. fabs, floor, ceil and
+; are deliberately few: a function that takes a pointer of unknown size (memcpy), is variadic (printf), or keeps a
+; pointer (pthread_create, malloc's storage) has no closed summary the checker can state. The string functions (strlen,
+; strcmp, memcmp) are in scripts/pathb-string.effects. fabs, floor, ceil and
 ; trunc set no errno, and abs, labs and llabs have no overflow to report, unlike sqrt or the conversions.
 (call-effects "sched_yield" (returns int) (nothrow) (noescape) (closed) (args))
 (call-effects "getpid" (returns int) (nothrow) (noescape) (closed) (args))
@@ -12,6 +13,11 @@
 (call-effects "floor" (returns double) (nothrow) (noescape) (closed) (args (value double)))
 (call-effects "ceil" (returns double) (nothrow) (noescape) (closed) (args (value double)))
 (call-effects "trunc" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "fabsf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "floorf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "ceilf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "truncf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "roundf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
 ; glibc's canonical check of a long double, which takes the value in memory (byval) and reads nothing else.
 (call-effects "__iscanonicall" (returns int) (nothrow) (noescape) (closed) (args (byval (struct "__nfcxx_ld"))))
 ; glibc's signaling and canonical checks of a float, double or long double: pure predicates that raise no status flag.

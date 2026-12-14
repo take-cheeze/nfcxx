@@ -1,0 +1,8 @@
+(ir-module "calls" (layout (pointer 8) (int 4)))
+(call-effects "memcmp" (returns int) (nothrow) (noescape) (closed) (args (counted unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
+(function "test" (ret int) (params (param %0 "n" unsigned_long))
+(slot "a" (array 4 char) 4 1) (slot "b" (array 4 char) 4 1)
+(decl %0 param)
+(decl $"a" val) (zero-fill 4 $"a") (decl $"b" val) (zero-fill 4 $"b")
+(let %1 int (call int &"memcmp" $"a" $"b" %0))
+(scope-end $"b") (scope-end $"a") (return %1))

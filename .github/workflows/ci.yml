@@ -962,7 +962,7 @@ jobs:
               MRBBC_VALUE=4 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=4 RT_CFLAGS=-DMRBBC_SEPARATE_GEMS=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --sym-ids" bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --shared-dispatch --flat-dispatch --no-flt-inline --no-mul-inline --sym-ids --prune-uncalled --direct-static-sends" bundle exec tests/mrbbc/lower/run.sh
+              MRBBC_VALUE=4 MRBBC_BACKEND=c MRBBC_LOWER_FLAGS="--no-ic --shared-dispatch --flat-dispatch --no-flt-inline --no-mul-inline --sym-ids --prune-uncalled" bundle exec tests/mrbbc/lower/run.sh
               MRBBC_VALUE=4 tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
               MRBBC_VALUE=16 tests/mrbbc/runtime/run.sh
               MRBBC_VALUE=16 bundle exec tests/mrbbc/lower/run.sh
@@ -982,7 +982,26 @@ jobs:
             run: |
               tests/mrbbc/runtime/fiber_arm.sh
               MRBBC_TARGET=armhf bundle exec tests/mrbbc/lower/run.sh
-              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*|rterr_*)' \
+          # Each Cortex-M4 fixture compiles its own trimmed runtime. Split the error cases across runners.
+          - name: "Cortex-M4 (qemu) value cases"
+            arm: true
+            run: |
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='@(fiber_*|gc_*|str_*|ary_*|hash_*)' \
+                bundle exec bash -O extglob tests/mrbbc/lower/run.sh
+          - name: "Cortex-M4 (qemu) runtime errors a-f"
+            arm: true
+            run: |
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[a-f]*' \
+                bundle exec bash -O extglob tests/mrbbc/lower/run.sh
+          - name: "Cortex-M4 (qemu) runtime errors g-r"
+            arm: true
+            run: |
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[g-r]*' \
+                bundle exec bash -O extglob tests/mrbbc/lower/run.sh
+          - name: "Cortex-M4 (qemu) runtime errors remaining"
+            arm: true
+            run: |
+              MRBBC_TARGET=cortex-m4 MRBBC_VALUE=4 MRBBC_LOWER_ONLY='rterr_[!a-r]*' \
                 bundle exec bash -O extglob tests/mrbbc/lower/run.sh
     name: mrbbc ${{ matrix.name }}
     steps:

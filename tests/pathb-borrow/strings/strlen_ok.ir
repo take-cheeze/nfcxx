@@ -1,0 +1,6 @@
+(ir-module "strings" (layout (pointer 8) (int 4)))
+(function "test" (ret unsigned_long) (params )
+(slot "buf" (array 4 char) 4 1)
+(decl $"buf" val) (zero-fill 4 $"buf")
+(let %0 unsigned_long (call unsigned_long &"strlen" $"buf"))
+(scope-end $"buf") (return %0))
