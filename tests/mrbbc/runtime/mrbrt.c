@@ -12189,6 +12189,17 @@ void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const M
 
 /* byteslice, index and rindex (lower_send's str_idx): the first argument is the index or pattern, the second (when n is
  * 2) the length or offset. A non-String pattern is a TypeError; an index converts as mrb_as_int does. */
+/* n bytes of s from off, tagged as s: a slice of a borrowed String borrows the same bytes (they never change or go away),
+ * unless it is short enough for an inline String, which costs less than the borrowed one's own record */
+static MV str_part(const MStr *s, long off, long n) {
+  if (str_borrowed(s) && n >= MRBBC_STR_INLINE) {
+    MV v = new_str_static_value(s->p + off, n);
+    str_of(&v)->enc = s->enc;
+    return v;
+  }
+  return new_str_enc(s->enc, s->p + off, n);
+}
+
 void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *second, int which) {
   if ((tag_of(recv) == MRBBC_ARY && which == MRBBC_S_INDEX) || which == MRBBC_S_FIND_INDEX) {
     /* Array#index(value), and find_index(value) of an Array, a Hash (its pairs) or a Range of Integers */
@@ -12220,7 +12231,7 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
   if (which == MRBBC_S_BYTESLICE && n == 1 && tag_of(first) == MRBBC_RANGE) {
     /* byteslice(range): the bytes of the range (range_span resolves it as [] does), nil when it starts outside */
     long start = 0, count = 0;
-    rc_push_item(dst, range_span(first, len, &start, &count) ? new_str_enc(str_of(recv)->enc, p + start, count) : nil_value());
+    rc_push_item(dst, range_span(first, len, &start, &count) ? str_part(str_of(recv), start, count) : nil_value());
     return;
   }
   if (which == MRBBC_S_BYTESLICE) {
@@ -12236,7 +12247,7 @@ void mrbbc_str_idx(MV *dst, const MV *recv, const MV *first, long n, const MV *s
       return;
     }
     if (i + l > len) l = len - i;
-    rc_push_item(dst, new_str_enc(str_of(recv)->enc, p + (long)i, (long)l));
+    rc_push_item(dst, str_part(str_of(recv), (long)i, (long)l));
     return;
   }
   {
