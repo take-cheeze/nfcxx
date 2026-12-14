@@ -618,9 +618,10 @@ else
 fi
 
 # A self send whose name is one of two literals on every path binds each name's direct call (the
-# static_names_branch program); the method with a parameter name keeps its lookup.
+# static_names_branch program); the method with a parameter name keeps its lookup. --no-inline-calls: CALL_INLINE would
+# lower the straight-line callees as their bodies, with no call left to count (also in the direct flag check below).
 if mrbc -o "$work/static_names.rite" "$dir/static_names_branch.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-inline-calls \
     "$work/static_names.rite" > "$work/static_names.ir" &&
   awk '/^\(function / { fn = $2 }
        fn ~ /^"mrb_[mk][0-9]+"/ && /call void &"mrb_m[0-9]+"/ { direct[fn]++ }
@@ -671,7 +672,7 @@ fi
 # A method's function returns the unwind flag, and a direct call tests it: no call of mrbbc_unwinding follows one.
 printf 'class C\n  def f(x) = x + 1\n  def g(x) = f(x) * 2\nend\nC.new.g(1)\n' > "$work/dflag.rb"
 if "$MRBC" -o "$work/dflag.rite" "$work/dflag.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-rt-direct "$work/dflag.rite" > "$work/dflag.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-rt-direct --no-inline-calls "$work/dflag.rite" > "$work/dflag.ir" &&
   awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(ret int)")) ints++; direct_fn = 0 }
        /^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
        body && /call int &"mrb_m[0-9]+"/ { direct++ }
