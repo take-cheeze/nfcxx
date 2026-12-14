@@ -1683,8 +1683,16 @@ static int run_len(const MDef *d) { return HDR(d)->kind == GC_RUN ? ((const MRun
 static const char *nrun_name(const MNRun *r, int i) {
   return r->fmt->names[*(const long *)(const void *)(r->rows + (size_t)i * r->fmt->stride + r->fmt->key_off)];
 }
+/* a def table's rows (see MRun): 4 bytes each, or 6 with the name's symbol-table index when there is no names table */
+static size_t drow_bytes(const char *const *names) { return names != NULL ? 4 : 6; }
+static const char *drow_name(const char *const *names, const unsigned char *info, long i) {
+  if (names != NULL) return names[i];
+  info += 6 * (size_t)i;
+  return symtab[info[4] | info[5] << 8];
+}
+static const char *mrun_name(const MRun *r, int i) { return drow_name(r->names, r->info, i); }
 static const char *run_name(const MDef *d, int i) {
-  return HDR(d)->kind == GC_RUN ? ((const MRun *)d)->names[i] : nrun_name((const MNRun *)d, i);
+  return HDR(d)->kind == GC_RUN ? mrun_name((const MRun *)d, i) : nrun_name((const MNRun *)d, i);
 }
 
 /* the names whose methods are private wherever they are defined */
@@ -1715,10 +1723,10 @@ static void run_row(MDef *buf, const MDef *d, int i) {
     buf->visibility = private_name(buf->name) ? 1 : 0;
     return;
   }
-  info = r->info + 4 * (size_t)i;
+  info = r->info + drow_bytes(r->names) * (size_t)i;
   w = info[0] | info[1] << 8;
   flags = w >> 14;
-  buf->name = r->names[i];
+  buf->name = mrun_name(r, i);
 #if !MRBBC_SMALL_SYMBOLS
   buf->sym = -1;
 #endif
@@ -1749,7 +1757,7 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
       const MRun *r = (const MRun *)d;
       int i;
       for (i = r->n; i-- > 0;) {
-        const char *n = r->names[i];
+        const char *n = mrun_name(r, i);
         if (n == name || (n[0] == name[0] && strcmp(n, name) == 0)) {
           h.node = d;
           h.row = i;
@@ -1847,8 +1855,8 @@ static void run_cut(MDef *d, int i, MDef *m) {
   {
     MRun *r = (MRun *)d;
     run_vis(r, r, i + 1);
-    r->names += i + 1;
-    r->info += 4 * (size_t)(i + 1);
+    r->info += drow_bytes(r->names) * (size_t)(i + 1);
+    if (r->names != NULL) r->names += i + 1;
     r->n -= i + 1;
   }
 }
@@ -2207,7 +2215,7 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
     r = (MRun *)*head;
     /* a second visibility (rows past split) when the run has one so far */
     if (r->n > 0 && r->n <= start && (r->vis2 == vis || (r->split == 0 && r->n <= UINT16_MAX)) && n <= INT_MAX - r->n &&
-        r->names == names - r->n && r->info == info - 4 * (size_t)r->n) {
+        (names != NULL ? r->names == names - r->n : r->names == NULL) && r->info == info - drow_bytes(names) * (size_t)r->n) {
       if (r->vis2 != vis) {
         r->vis = r->vis2;
         r->vis2 = (uint8_t)vis;
@@ -2232,26 +2240,29 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
 /* Defines n rows of a def table: runs of the names new to the list, and a redefinition (add_def) for a name the list or the
  * rows before it have, which keeps a list to one entry per name. */
 static void add_rows(MDef **head, const char *const *names, const unsigned char *info, long start, long n, int vis) {
+  const size_t rb = drow_bytes(names);
   long from = 0, i, j;
   for (i = 0; i < n; i++) {
     long sym = -2;
-    int again = find_hit(*head, names[i], &sym).node != NULL;
-    for (j = from; j < i && !again; j++) again = strcmp(names[j], names[i]) == 0;
+    const char *name = drow_name(names, info, i);
+    int again = find_hit(*head, name, &sym).node != NULL;
+    for (j = from; j < i && !again; j++) again = strcmp(drow_name(names, info, j), name) == 0;
     if (!again) continue;
-    if (i > from) add_run(head, names + from, info + 4 * from, start + from, i - from, vis);
+    if (i > from) add_run(head, names != NULL ? names + from : NULL, info + rb * (size_t)from, start + from, i - from, vis);
     {
-      const unsigned char *row = info + 4 * i;
+      const unsigned char *row = info + rb * (size_t)i;
       const int w = row[0] | row[1] << 8;
-      MDef *d = add_def(head, names[i], w & 0x3fff, (signed char)row[2], (signed char)row[3], w >> 14);
-      if (!private_name(names[i])) d->visibility = vis;
+      MDef *d = add_def(head, name, w & 0x3fff, (signed char)row[2], (signed char)row[3], w >> 14);
+      if (!private_name(name)) d->visibility = vis;
     }
     from = i + 1;
   }
-  if (n > from) add_run(head, names + from, info + 4 * from, start + from, n - from, vis);
+  if (n > from) add_run(head, names != NULL ? names + from : NULL, info + rb * (size_t)from, start + from, n - from, vis);
 }
 
 /* A run of defs (the lowering's def_table): names[i] and info's 4 bytes per def (the method number in bits 0-13 and the
- * flags in 14-15 of a little-endian word, then min and max as signed bytes), defined in order as how says: 0 in a class
+ * flags in 14-15 of a little-endian word, then min and max as signed bytes; names NULL: then the name's index into the
+ * symbol table, mrbbc_symtab_init's, as two more bytes), defined in order as how says: 0 in a class
  * body (mrbbc_def_in_mode), 1 in a `class << self` body (mrbbc_def_singleton_mode), 2 at the top level (mrbbc_def_mode),
  * 3 in a class block (mrbbc_def_in_block), 4 `def self.name` (mrbbc_def_singleton; cls is self; mode is not read). The rows
  * stay in the tables, on the list as runs (add_rows), and mean what those calls one by one would. */
@@ -2261,9 +2272,10 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
   MClass *owner = NULL;
   int kind = OWNER_INSTANCE, vis = how == 4 ? 0 : mode_visibility(mode);
   long i;
+  const size_t rb = drow_bytes(names);
   if (n <= 0) return;
-  names += start;
-  info += 4 * (size_t)start;
+  if (names != NULL) names += start;
+  info += rb * (size_t)start;
   if (how == 3 && tag_of(cls) != MRBBC_CLS)
     mrbbc_raise("NotImplementedError", "a def in a block run with a self that is not a class is not lowered yet");
   if (how == 2) {
@@ -2289,7 +2301,7 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
     mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
   }
   add_rows(list, names, info, start, n, vis);
-  for (i = 0; i < n; i++) set_owner((info[4 * i] | info[4 * i + 1] << 8) & 0x3fff, owner, kind);
+  for (i = 0; i < n; i++) set_owner((info[rb * (size_t)i] | info[rb * (size_t)i + 1] << 8) & 0x3fff, owner, kind);
   /* after a bare module_function, each def is also a public singleton method of the module (mrbbc_def_in_mode) */
   if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) add_rows(&owner->sdefs, names, info, start, n, 0);
 }
@@ -23137,6 +23149,10 @@ void mrbbc_gc_leave(MrbbcGCFrame *f) {
   if (f->own == NULL) mrbbc_rc_leave(f, 0);
 #endif
   gc_top = f->prev;
+}
+int mrbbc_gc_leave_u(MrbbcGCFrame *f) {
+  mrbbc_gc_leave(f);
+  return unwind_pending;
 }
 
 /* Closures opened on a frame on the stack (mrb_lower.cpp's iter_open_frame). The other path of a map, select or reject loop

@@ -306,6 +306,7 @@ struct Shared {
   std::set<std::string> program_syms;            // every symbol of the module's ireps (gem layers: names for dynamic sends)
   const std::vector<std::string> *dbg_filenames = nullptr;
   std::vector<std::string> def_names;            // parallel tables for mrbbc_def_table_slice
+  std::map<std::string, std::size_t> symtab_at;  // --sym-ids: a name item's index in mrbbc_symtab (number_sym_ids)
   std::string def_info;
   std::ostringstream data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
@@ -548,6 +549,9 @@ constexpr int kFirstReg = 6;
 // parameters are four and none is passed on the stack; its body unpacks them into %3 and %4.
 constexpr const char *kMethodParams = " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\")))"
                                       " (param %5 \"argc_kw\" long)";
+// A method's function returns the unwind flag (mrbbc_unwinding's) as it leaves, so a direct call tests that instead of
+// calling mrbbc_unwinding after it (fold_direct_unwind). kMethodFlag returns it from a function with no frame of its own.
+constexpr const char *kMethodFlag = "  (let %90001 int (call int &\"mrbbc_unwinding\"))\n  (return %90001))\n";
 constexpr const char *kMethodCount = "  (let %3 long (cshr long %5 (const int 2)))\n  (let %4 long (and long %5 (const long 3)))\n";
 // The deepest block the lowering takes (the runtime's MRBBC_MAX_DEPTH: a closure keeps that many frames), and a block's
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
@@ -4564,12 +4568,12 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
   const auto initializers = sh.methods_named.find("initialize");
   const bool share = g_shared_dispatch && blk.empty() && initializers != sh.methods_named.end() &&
                      initializers->second.size() > 1;
-  auto call_init = [&](const std::string &argv, const std::string &argc, const std::string &kw) {
+  auto call_init = [&](const std::string &argv, const std::string &argc, const std::string &kw, const std::string &ret) {
     if (share) {
       sh.shared_init = true;
       sh.user_call_kw = true;
       // its result is the unwind flag (as mrbbc_find_and_call_nb's NB_UNWIND), so no call of mrbbc_unwinding follows
-      const std::string call = "(call int &\"mrbbc_shared_init\" " + c.reg(a) + " " + argv + " " + argc + " " + kw + ")";
+      const std::string call = "(call int &\"mrbbc_shared_init\" " + ret + " " + argv + " " + argc + " " + kw + ")";
       if (c.kind == Kind::Main && !c.sh.top_return) {
         c.line("(eval " + call + ")");
       } else {
@@ -4589,9 +4593,9 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
         c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + argv + " " + argc + " " + kw + "))");
       }
       const std::string block = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
-      const bool shared = emit_method_branches(c, sh, "initialize", id, c.reg(a), argv, block, argc, kw);
+      const bool shared = emit_method_branches(c, sh, "initialize", id, ret, argv, block, argc, kw);
       if (sh.native_names.count("initialize") != 0 && !shared)
-        emit_native_call(c, id, c.reg(a), argv, block, argc, kw, k);
+        emit_native_call(c, id, ret, argv, block, argc, kw, k);
     }
     emit_unwind_check(c);
   };
@@ -4604,12 +4608,30 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
     c.add_slot(obj, kV());
     c.line("(eval (call void &\"mrbbc_alloc_splat\" $\"" + obj + "\" " + c.reg(a) + "))");
     const CallArgs ca = emit_call_args(c, "newargv" + tag, "$\"" + obj + "\"", a, n, k);
-    call_init(ca.argv, ca.argc, ca.kw);
+    call_init(ca.argv, ca.argc, ca.kw, c.reg(a));
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + obj + "\")");
     return;
   }
-  const std::string argv = "newargv" + tag;
-  c.add_slot(argv, kV() * argv_slots(n, k));
+  // Without keywords the instance goes to R[a] and R[a] .. R[a+n] is the argument vector, as a call's (emit_call_args's
+  // in_place); initialize's value goes to the slot "newret", which every such new of the function shares.
+  const bool in_place = k == 0;
+  if (in_place && std::none_of(c.slots.begin(), c.slots.end(), [](const auto &s) { return s.first == "newret"; }))
+    c.add_slot("newret", kV());
+  const std::string argv = in_place ? "newret" : "newargv" + tag;
+  if (!in_place) c.add_slot(argv, kV() * argv_slots(n, k));
+  // the instance made in the slot argv names, then the vector: R[a] .. R[a+n] (in place) or the slot's copy of them
+  auto alloc_args = [&]() {
+    c.line("(eval (call void &\"mrbbc_alloc\" $\"" + argv + "\" " + c.reg(a) + "))");
+    if (in_place) {
+      c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
+      return c.reg(a);
+    }
+    emit_args(c, argv, a, n);
+    return "$\"" + argv + "\"";
+  };
+  auto finish = [&]() {
+    if (!in_place) c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
+  };
   // Class.new(superclass) (or Class.new): a new anonymous class (mrbbc_class_new); any other receiver takes the path below
   if (k == 0 && n <= 2) {
     // mrbbc_new_kind: 1 for Class.new, 2 for Hash.new(default) (one argument), 3 for Array.new (up to two arguments: the
@@ -4635,22 +4657,20 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
       c.line("(eval (call void &\"mrbbc_hash_new_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
       c.line(") (else");
     }
-    c.line("(eval (call void &\"mrbbc_alloc\" $\"" + argv + "\" " + c.reg(a) + "))");
-    emit_args(c, argv, a, n);
+    const std::string vec = alloc_args();
     const std::string kw0 = kw_flag(c, k, a + n + 1);
-    call_init("$\"" + argv + "\"", "(const long " + num(n) + ")", kw0);
-    c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
+    call_init(vec, "(const long " + num(n) + ")", kw0, in_place ? "$\"newret\"" : c.reg(a));
+    finish();
     if (n == 1) c.line("))");
     c.line("))");
     c.line("))");
     return;
   }
-  c.line("(eval (call void &\"mrbbc_alloc\" $\"" + argv + "\" " + c.reg(a) + "))");
-  emit_args(c, argv, a, n);
+  const std::string vec = alloc_args();
   if (k != 0) emit_kwargs(c, argv, n, a + n + 1, k);
   const std::string kw = kw_flag(c, k, a + n + 1);
-  call_init("$\"" + argv + "\"", "(const long " + num(n) + ")", kw);
-  c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + argv + "\")");
+  call_init(vec, "(const long " + num(n) + ")", kw, in_place ? "$\"newret\"" : c.reg(a));
+  finish();
 }
 
 // How a call of a method finds it. kDirect is an explicit receiver's call: a top-level method is private, so the call is
@@ -8298,10 +8318,27 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     const unsigned keep = c.heap ? std::min<unsigned>(c.irep.nlocals, frame_regs) : 0;
     out << "  (eval (call void &\"mrbbc_rc_leave\" $\"gcf\" (const long " << keep << ")))\n";
   }
+  const bool flag = c.kind == Kind::Method && region_data.empty();  // (kMethodFlag)
+  if (flag && !g_rt_direct && !c.open_frame) {
+    const std::string u = c.fresh();
+    out << "  (let " << u << " int (call int &\"mrbbc_gc_leave_u\" $\"gcf\"))\n  (return " << u << ")\n";
+    return out.str();
+  }
   if (g_rt_direct && !c.open_frame) {
     out << frame_unlink_ir(c);
   } else {
     out << "  (eval (call void &\"" << (c.open_frame ? "mrbbc_gc_leave_open" : "mrbbc_gc_leave") << "\" $\"gcf\"))\n";
+  }
+  if (flag && g_rt_direct) {
+    // (mrbbc_unwinding's flag, read in place, as emit_unwind_check does)
+    const std::string u = c.fresh();
+    out << "  (let " << u << " int (load int @\"mrbbc_rt_unwind_pending\"))\n  (return " << u << ")\n";
+    return out.str();
+  }
+  if (flag) {
+    const std::string u = c.fresh();
+    out << "  (let " << u << " int (call int &\"mrbbc_unwinding\"))\n  (return " << u << ")\n";
+    return out.str();
   }
   out << "  (return)\n";
   return out.str();
@@ -19243,7 +19280,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   close_unwind_exit(c);
   const std::string body = rc_overwrites(c, expand_copies(c, root_frame(c, frame_regs, c.body.str(), "", rescue || nest, two ? "rsave" : mixed ? "nerr" : "rerr")));
   std::ostringstream fn;
-  fn << "(function \"" << fname << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))";
+  fn << "(function \"" << fname << "\" (ret " << (kind == Kind::Method ? "int" : "void") << ") (params (param %0 \"ret\" (ptr (struct \"MV\")))";
   if (kind == Kind::Method) {
     fn << kMethodParams;
   } else if (kind == Kind::Class) {
@@ -19382,14 +19419,14 @@ void lower_accessor(Shared &sh, int id) {
   const auto &acc = sh.accessors.at(id);
   const std::string ivar = sym_arg(sh, acc.first);
   std::ostringstream fn;
-  fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
+  fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
   if (acc.second) {
     fn << "  (let %6 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
        << "  (eval (call void &\"" << sym_fn("mrbbc_setiv") << "\" %1 " << ivar << " %6))\n";
   }
-  fn << "  (eval (call void &\"" << sym_fn("mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n  (return))\n";
+  fn << "  (eval (call void &\"" << sym_fn("mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n" << kMethodFlag;
   sh.functions += fn.str();
 }
 
@@ -19397,10 +19434,10 @@ void lower_accessor(Shared &sh, int id) {
 // chose it gave the runtime the accessor's instance variable, which mrbbc_dyn_attr_call reads or sets (see lower_accessor).
 void lower_dyn_accessor(Shared &sh, int id, bool writer) {
   std::ostringstream fn;
-  fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
+  fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
-  fn << "  (eval (call void &\"mrbbc_dyn_attr_call\" %0 %1 (const int " << (writer ? 1 : 0) << ")))\n  (return))\n";
+  fn << "  (eval (call void &\"mrbbc_dyn_attr_call\" %0 %1 (const int " << (writer ? 1 : 0) << ")))\n" << kMethodFlag;
   sh.functions += fn.str();
 }
 
@@ -19408,10 +19445,10 @@ void lower_dyn_accessor(Shared &sh, int id, bool writer) {
 // the block of the method, which mrbbc_dm_call runs with the receiver as self (see mrbbc_define_method).
 void lower_dm_body(Shared &sh, int id) {
   std::ostringstream fn;
-  fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
+  fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
-  fn << kMethodCount << "  (eval (call void &\"mrbbc_dm_call\" %0 %1 %2 %3 %4))\n  (return))\n";
+  fn << kMethodCount << "  (eval (call void &\"mrbbc_dm_call\" %0 %1 %2 %3 %4))\n" << kMethodFlag;
   sh.functions += fn.str();
 }
 
@@ -20357,6 +20394,7 @@ void number_sym_ids(Shared &sh) {
   sh.data << "(global \"mrbbc_symtab\" (const (array " << total << " (ptr char))) " << total * pb << " " << pb << " (static) (init";
   for (std::size_t k = 0; k < total; ++k) sh.data << " (addr " << k * pb << " (ptr char) @\"" << items[k] << "\" 0)";
   sh.data << "))\n";
+  for (std::size_t k = 0; k < total; ++k) sh.symtab_at.emplace(items[k], k);
 }
 
 }  // namespace
@@ -20550,6 +20588,72 @@ static std::string pack_method_calls(const std::string &text) {
     out += pre;
     out += line;
     out += '\n';
+  }
+  return out;
+}
+
+// A direct call of a method's function that an unwind check follows (`(eval (call void &"mrb_mN" ...))`, alone or as the one
+// call of an `(if %h (then ...))`, then `(let %p bool (call bool &"mrbbc_unwinding"))`) tests the flag the function returns
+// (kMethodFlag) instead; a branch not taken leaves 0, as nothing ran that could leave an exit pending. Registers %96000 up.
+static std::string fold_direct_unwind(const std::string &text) {
+  static const std::string call = "(eval (call void &\"mrb_m", check = "(call bool &\"mrbbc_unwinding\"))";
+  long reg = 96000;
+  std::vector<std::string> lines;
+  {
+    std::istringstream in(text);
+    std::string l;
+    while (std::getline(in, l)) lines.push_back(l);
+  }
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    std::string &l = lines[i];
+    const std::size_t at = l.find(call);
+    const bool next_checks = i + 1 < lines.size() && lines[i + 1].compare(0, 7, "  (let ") == 0 &&
+                             lines[i + 1].size() > check.size() &&
+                             lines[i + 1].compare(lines[i + 1].size() - check.size(), check.size(), check) == 0;
+    if (at == std::string::npos || !next_checks || l.find(call, at + 1) != std::string::npos) {
+      out += l;
+      out += '\n';
+      continue;
+    }
+    // the name: mrb_m<digits>, _y or _t<digits> (not a region's _r)
+    const std::size_t name_at = at + call.size(), name_end = l.find('"', name_at);
+    std::size_t d = name_at;
+    while (d < name_end && std::isdigit(static_cast<unsigned char>(l[d]))) ++d;
+    const std::string sfx = l.substr(d, name_end - d);
+    const bool tail_ok = sfx.empty() || sfx == "_y" || (sfx.size() > 2 && sfx.compare(0, 2, "_t") == 0 &&
+                                                         sfx.find_first_not_of("0123456789", 2) == std::string::npos);
+    // the eval's end: its parentheses balanced from at
+    int depth = 0;
+    std::size_t end = at;
+    for (; end < l.size(); ++end) {
+      if (l[end] == '(') ++depth;
+      else if (l[end] == ')' && --depth == 0) break;
+    }
+    const bool alone = at == 2 && end + 1 == l.size();
+    const bool in_then = l.compare(0, 6, "  (if ") == 0 && l.find(" (then ") != std::string::npos &&
+                         l.compare(end + 1, std::string::npos, "))") == 0 && l.find("(else") == std::string::npos;
+    if (d == name_at || !tail_ok || end >= l.size() || (!alone && !in_then)) {
+      out += l;
+      out += '\n';
+      continue;
+    }
+    const std::string inner = l.substr(at + 6, end - at - 6);  // (call void &"mrb_m..." ...)
+    const std::string called = "(call int " + inner.substr(11);
+    std::string &chk = lines[i + 1];
+    const std::size_t p_end = chk.find(" bool ");
+    const std::string p = chk.substr(7, p_end - 7);
+    const std::string t = "%" + std::to_string(reg++);
+    if (alone) {
+      out += "  (let " + t + " int " + called + ")\n";
+      chk = "  (let " + p + " bool (ne int " + t + " (const int 0)))";
+    } else {
+      const std::string r = "%" + std::to_string(reg++);
+      out += "  (let " + r + " int (const int 0))\n";
+      out += l.substr(0, at) + "(let " + t + " int " + called + ") (set " + r + " " + t + ")" + l.substr(end + 1) + "\n";
+      chk = "  (let " + p + " bool (ne int " + r + " (const int 0)))";
+    }
   }
   return out;
 }
@@ -20867,12 +20971,31 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_static_dyn_sends) static_names_table(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
-  emit_name_items(sh, "mrbbc_defn", sh.def_names);
-  if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);
+  // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses
+  // (not in module mode: the modules share the runtime's one symbol table)
+  bool def_idx = !g_module_mode && !sh.def_names.empty() && !sh.symtab_at.empty() && sh.symtab_at.size() <= 65535;
+  for (const std::string &item : sh.def_names) def_idx = def_idx && sh.symtab_at.count(item) != 0;
+  if (def_idx) {
+    std::string info;
+    for (std::size_t i = 0; i < sh.def_names.size(); ++i) {
+      const std::size_t k = sh.symtab_at.at(sh.def_names[i]);
+      info += sh.def_info.substr(4 * i, 4);
+      info += static_cast<char>(k & 0xff);
+      info += static_cast<char>(k >> 8);
+    }
+    const std::string op = "@\"mrbbc_defn\"";
+    std::string &t = sh.functions;
+    for (std::size_t at = t.find(op); at != std::string::npos; at = t.find(op, at)) t.replace(at, op.size(), "(const long 0)");
+    add_data(sh, "mrbbc_defi", info);
+  } else {
+    emit_name_items(sh, "mrbbc_defn", sh.def_names);
+    if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);
+  }
   emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
   sh.functions = pack_method_calls(sh.functions);
+  sh.functions = fold_direct_unwind(sh.functions);
   if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
   std::ostringstream out;
   out << "(ir-module \"" << source_name
