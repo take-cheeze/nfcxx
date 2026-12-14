@@ -68,8 +68,12 @@ static mrb_value counter_label(mrb_state *m, mrb_value self) {
   mrb_value s;
   (void)self;
   mrb_get_args(m, "S", &s);
+  const char *bytes;
+  mrb_int length;
+  mrb_get_args(m, "s", &bytes, &length);
+  check(bytes == RSTRING_PTR(s) && length == RSTRING_LEN(s), "s borrows the rooted argument");
   mrb_value out = mrb_str_new_cstr(m, "label:");
-  mrb_str_cat(m, out, RSTRING_PTR(s), RSTRING_LEN(s));
+  mrb_str_cat(m, out, bytes, length);
   return out;
 }
 
@@ -294,6 +298,8 @@ static void entry(MV *ret) {
   check(mrb_obj_equal(&M, mrb_funcall(&M, c, "each", 0), c), "each without a block returns self (mrb_block_given_p is false)");
 
   /* mrb_get_args with a String, and with a rest parameter */
+  s = mrb_funcall(&M, c, "label", 1, mrb_str_new(&M, "a\0b", 3));
+  check(RSTRING_LEN(s) == 9 && memcmp(RSTRING_PTR(s), "label:a\0b", 9) == 0, "s preserves embedded NUL bytes");
   s = mrb_funcall(&M, c, "label", 1, mrb_str_new_cstr(&M, "hi"));
   check(RSTRING_LEN(s) == 8 && memcmp(RSTRING_PTR(s), "label:hi", 8) == 0, "label(\"hi\") is \"label:hi\" (S)");
   /* a borrowed String (mrb_str_new_static): read in place, and a change copies its bytes first */

@@ -1,0 +1,1 @@
+- mrbbc native methods borrow length-delimited string arguments without leaking a copy on each call.
