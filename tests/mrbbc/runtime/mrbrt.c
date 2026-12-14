@@ -724,7 +724,7 @@ void mrbbc_flt_new(MV *dst, long long bits) {
 }
 #if MRBBC_VALUE == 4 && UINTPTR_MAX == 0xffffffffu && !defined(__unix__) && !defined(__APPLE__) && !defined(_WIN32)
 /* Stay in the same 16-byte pool size classes on a Cortex-M, including the conservative collector's link. */
-typedef char mrbbc_small_def[sizeof(GCHdr) + sizeof(MDef) <= 64 ? 1 : -1];
+typedef char mrbbc_small_def[sizeof(GCHdr) + sizeof(MDef) <= (MRBBC_SMALL_SYMBOLS ? 48 : 64) ? 1 : -1];
 typedef char mrbbc_small_class[sizeof(GCHdr) + sizeof(MClass) <= 112 ? 1 : -1];
 #endif
 /* The lowered code's Float operations box their result here (the word layouts). The lowered code tells a Float by the
@@ -840,13 +840,6 @@ int mrbbc_truthy_ptr(const void *v) {
 static long sym_count, sym_cap;
 /* MRBBC_SMALL_SYMBOLS (default off a hosted system, as the Wio Terminal's 192 KiB of RAM): the table has 16-bit slots (at
  * most 65534 symbols) and goes to 7/8 full, and symbol records grow in fixed-size pages. */
-#ifndef MRBBC_SMALL_SYMBOLS
-#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
-#define MRBBC_SMALL_SYMBOLS 0
-#else
-#define MRBBC_SMALL_SYMBOLS 1
-#endif
-#endif
 #if MRBBC_SMALL_SYMBOLS
 typedef uint16_t SymSlot;
 #define SYM_SHARD_BITS 3
@@ -1517,7 +1510,9 @@ static void run_row(MDef *buf, const MRun *r, int i) {
   const int w = info[0] | info[1] << 8, flags = w >> 14;
   memset(buf, 0, sizeof *buf);
   buf->name = r->names[i];
+#if !MRBBC_SMALL_SYMBOLS
   buf->sym = -1;
+#endif
   buf->id = w & 0x3fff;
   buf->min = (signed char)info[2];
   buf->max = (signed char)info[3];
@@ -1557,8 +1552,13 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
       continue;
     }
     if (d->name != name) {
+#if MRBBC_SMALL_SYMBOLS
+      (void)sym;
+      if (d->name[0] != name[0] || strcmp(d->name, name) != 0) continue;
+#else
       if (*sym == -2) *sym = intern_lookup(name);
       if (*sym < 0 || d->sym != *sym) continue;
+#endif
     }
     h.node = d;
     return h;
@@ -1600,7 +1600,12 @@ static void run_cut(MRun *r, int i, MDef *m) {
  * a name once) and returns the entry, which the caller may change further. */
 static MDef *add_def(MDef **head, const char *name, int id, long min, long max, int flags) {
   MDef *d;
+#if MRBBC_SMALL_SYMBOLS
+  long look = -2;
+  if (min < -128 || min > 127 || max < -128 || max > 127) mrbbc_raise("ArgumentError", "method arity out of range");
+#else
   long sym = intern(name), look = sym;
+#endif
   MHit h;
   meth_epoch++;
   h = find_hit(*head, name, &look);
@@ -1616,7 +1621,9 @@ static MDef *add_def(MDef **head, const char *name, int id, long min, long max, 
     }
   }
   d->name = name;
+#if !MRBBC_SMALL_SYMBOLS
   d->sym = sym;
+#endif
   d->visibility = private_name(name) ? 1 : 0;
   d->alias_owner = NULL;
   d->ivar = NULL;
@@ -1661,13 +1668,16 @@ static MDef *own_def(MDef **head, const char *name) {
   long sym = -2;
   MHit h = find_hit(*head, name, &sym);
   MDef *d;
-  long id;
   if (h.row < 0) return h.node;
   meth_epoch++;
-  id = intern(hit_name(h)); /* before gc_alloc: nothing holds d until run_cut links it */
+#if !MRBBC_SMALL_SYMBOLS
+  long id = intern(hit_name(h)); /* before gc_alloc: nothing holds d until run_cut links it */
+#endif
   d = gc_alloc(GC_DEF, sizeof *d);
   run_row(d, (const MRun *)h.node, h.row);
+#if !MRBBC_SMALL_SYMBOLS
   d->sym = id;
+#endif
   run_cut((MRun *)h.node, h.row, d);
   return d;
 }
@@ -1686,7 +1696,7 @@ static void arity_error(const MDef *d, long argc, long kw, long count) {
    * (optional, rest or post parameters) gives the count with the keyword hash */
   if (!d->kd && d->max != d->min) given = count;
   else given = argc + (argc == 0 && kw == 1 ? 1 : 0);
-  snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, d->min);
+  snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", given, (long)d->min);
   mrbbc_raise("ArgumentError", msg);
 }
 
@@ -12838,8 +12848,8 @@ static void world_defs(FILE *f, WorldSet *s, const MDef *list) {
     first = 0;
     fputs("{\"name\":", f);
     world_str(f, d->name);
-    fprintf(f, ",\"id\":%d,\"min\":%ld,\"max\":%ld,\"kw\":%s,\"visibility\":\"%s\",\"body\":\"%s\"", d->id, d->min, d->max,
-            d->kd ? "true" : "false", vis[d->visibility >= 0 && d->visibility <= 2 ? d->visibility : 0], body);
+    fprintf(f, ",\"id\":%d,\"min\":%ld,\"max\":%ld,\"kw\":%s,\"visibility\":\"%s\",\"body\":\"%s\"", d->id, (long)d->min, (long)d->max,
+            d->kd ? "true" : "false", vis[(unsigned)d->visibility <= 2 ? d->visibility : 0], body);
     if (d->ivar != NULL) {
       fputs(",\"ivar\":", f);
       world_str(f, d->ivar);
@@ -13995,10 +14005,20 @@ static void ri_defs(RImg *r, MDef **head) {
       ri_fail(r, "a method without a name");
       return;
     }
+#if !MRBBC_SMALL_SYMBOLS
     d->sym = intern(d->name);
+#endif
     d->id = (int)ri_sv(r);
-    d->min = (long)ri_sv(r);
-    d->max = (long)ri_sv(r);
+    int64_t min = ri_sv(r);
+    int64_t max = ri_sv(r);
+#if MRBBC_SMALL_SYMBOLS
+    if (min < -128 || min > 127 || max < -128 || max > 127) {
+      ri_fail(r, "method arity out of range");
+      return;
+    }
+#endif
+    d->min = (long)min;
+    d->max = (long)max;
     d->kd = ri_byte(r);
     d->visibility = ri_byte(r);
     d->fast = ri_byte(r);
@@ -23771,6 +23791,279 @@ static void rc_free_candidates(void) {
   }
 }
 #endif
+#if MRBBC_RC_CYCLES
+/* The cycle report (MRBBC_RC_CYCLES=1): at each collection, the dead objects that sit in a strongly connected group of dead
+ * objects, the garbage a reference counter alone never frees (one edge of each group has to be weak). Found from the trace,
+ * so the counts need not be exact. Each distinct shape (the group's edges, "Class -@ivar-> Class") is printed when first
+ * seen, and every shape with its totals at exit. */
+typedef struct CycNodes {
+  void **obj;
+  size_t n, cap;
+} CycNodes;
+typedef struct CycEdge {
+  size_t to;
+  const char *label;
+} CycEdge;
+static void **cyc_slot;  /* the open-addressing index of the dead objects: node + 1, or 0 */
+static size_t *cyc_slot_node;
+static size_t cyc_slot_cap;
+static CycEdge *cyc_edges;
+static size_t cyc_edges_n, cyc_edges_cap;
+enum { CYC_SHAPES_MAX = 512, CYC_SHAPE_LEN = 1024 };
+static struct { char *shape; long groups, objects; } cyc_shapes[CYC_SHAPES_MAX];
+static int cyc_shapes_n, cyc_shapes_dropped;
+
+static void *cyc_grow(void *p, size_t *cap, size_t need, size_t size) {
+  if (need <= *cap) return p;
+  while (*cap < need) *cap = *cap == 0 ? 1024 : *cap * 2;
+  p = realloc(p, *cap * size);
+  if (p == NULL) abort();
+  return p;
+}
+static size_t cyc_hash(const void *p) { return (size_t)(((uintptr_t)p >> 4) * 0x9E3779B97F4A7C15ull); }
+static void cyc_collect(GCHdr *h, void *ctx) {
+  CycNodes *nodes = ctx;
+  /* the class and method records live as long as their class; an ivar node is walked through its object */
+  if (h->marked || h->stack || h->kind == GC_IVAR || h->kind == GC_CLS || h->kind == GC_DEF || h->kind == GC_RUN) return;
+  nodes->obj = cyc_grow(nodes->obj, &nodes->cap, nodes->n + 1, sizeof *nodes->obj);
+  nodes->obj[nodes->n++] = h + 1;
+}
+static long cyc_find(const void *p) {
+  size_t mask = cyc_slot_cap - 1, i;
+  if (p == NULL) return -1;
+  for (i = cyc_hash(p) & mask; cyc_slot[i] != NULL; i = (i + 1) & mask)
+    if (cyc_slot[i] == p) return (long)cyc_slot_node[i];
+  return -1;
+}
+static void cyc_edge_ptr(const void *p, const char *label) {
+  long to = cyc_find(p);
+  if (to < 0) return;
+  cyc_edges = cyc_grow(cyc_edges, &cyc_edges_cap, cyc_edges_n + 1, sizeof *cyc_edges);
+  cyc_edges[cyc_edges_n].to = (size_t)to;
+  cyc_edges[cyc_edges_n++].label = label;
+}
+static void cyc_edge(const MV *v, const char *label) {
+#if MRBBC_VALUE != 16
+  MRBBC_WORD w = v->w;
+  if ((w & 3) != 0 || w <= MRBBC_W_TRUE) return;
+  cyc_edge_ptr((const void *)(uintptr_t)w, label);
+#else
+  switch (tag_of(v)) {
+    case MRBBC_STR: case MRBBC_ARY: case MRBBC_HASH: case MRBBC_OBJ: case MRBBC_CLS: case MRBBC_BLK: case MRBBC_REGEXP:
+    case MRBBC_MATCH: case MRBBC_FOREIGN: case MRBBC_RANGE: case MRBBC_CPX: case MRBBC_TIME: case MRBBC_BIG:
+      cyc_edge_ptr(ptr_of(v), label);
+      break;
+    default: break;
+  }
+#endif
+}
+/* The edges from p to other dead objects, as traverse marks them. */
+static void cyc_children(const void *p) {
+  long k;
+  switch (HDR(p)->kind) {
+    case GC_ARY:
+      for (k = 0; k < ((const MAry *)p)->len; k++) cyc_edge(&((const MAry *)p)->items[k], "[]");
+      break;
+    case GC_HASH:
+      for (k = 0; k < ((const MHash *)p)->len; k++) {
+        cyc_edge(&((const MHash *)p)->keys[k], "{key}");
+        cyc_edge(&((const MHash *)p)->vals[k], "{}");
+      }
+      cyc_edge(&((const MHash *)p)->dflt, "default");
+      cyc_edge(&((const MHash *)p)->dflt_val, "default");
+      break;
+    case GC_VEC: {
+      size_t i, n = HDR(p)->size / sizeof(MV);
+      for (i = 0; i < n; i++) cyc_edge(&((const MV *)p)[i], "local");
+      break;
+    }
+    case GC_OBJ: {
+      const MIvar *v;
+      for (v = ((const MObj *)p)->ivars; v != NULL; v = v->next) cyc_edge(&v->val, v->name);
+      break;
+    }
+    case GC_CLO: {
+      const Clo *c = p;
+      cyc_edge(&c->self, "self");
+      if (c->mhas_proc) cyc_edge(&c->mproc, "proc");
+      if (c->cfun != NULL) cyc_edge(&c->cdata, "cdata");
+      cyc_edge_ptr(c->frame_o, "frame");
+      cyc_edge_ptr(c->home_o, "frame");
+      for (k = 0; k < MRBBC_MAX_DEPTH; k++) cyc_edge_ptr(c->disp_o[k], "frame");
+      break;
+    }
+    case GC_RANGE:
+      cyc_edge(&((const MRange *)p)->first, "first");
+      cyc_edge(&((const MRange *)p)->last, "last");
+      break;
+    case GC_MATCH: cyc_edge(&((const MMatch *)p)->str, "string"); break;
+    default: break;
+  }
+}
+/* A block is named by its id (the lowered code's mrb_b<id>), so the report says which block keeps its frame. */
+static const char *cyc_name(const void *p, char *buf, size_t n) {
+  switch (HDR(p)->kind) {
+    case GC_OBJ: {
+      const MClass *c = ((const MObj *)p)->cls;
+      return c != NULL && c->name != NULL ? c->name : "(object)";
+    }
+    case GC_ARY: return "Array";
+    case GC_HASH: return "Hash";
+    case GC_VEC: return "(frame)";
+    case GC_CLO:
+      if (((const Clo *)p)->id < 0) return "Proc";
+      snprintf(buf, n, "Proc(mrb_b%ld)", ((const Clo *)p)->id);
+      return buf;
+    case GC_RANGE: return "Range";
+    case GC_MATCH: return "MatchData";
+    default: return "(other)";
+  }
+}
+static int cyc_strcmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static void cyc_report_at_exit(void) {
+  int i;
+  if (cyc_shapes_n == 0) return;
+  fprintf(stderr, "[mrbbc] RC cycles at exit (groups, objects, shape):\n");
+  for (i = 0; i < cyc_shapes_n; i++)
+    fprintf(stderr, "[mrbbc]   %ld %ld %s\n", cyc_shapes[i].groups, cyc_shapes[i].objects, cyc_shapes[i].shape);
+  if (cyc_shapes_dropped) fprintf(stderr, "[mrbbc]   (%d more groups of shapes past %d)\n", cyc_shapes_dropped, CYC_SHAPES_MAX);
+}
+/* One group (members[0..n)): its distinct edges, sorted, are its shape. */
+static void cyc_group(const size_t *members, size_t n, const size_t *edge_start, void *const *obj, const long *group,
+                      long id) {
+  char **lines = NULL, shape[CYC_SHAPE_LEN];
+  size_t nl = 0, cap = 0, i, e, len = 0;
+  int s;
+  for (i = 0; i < n; i++) {
+    size_t m = members[i];
+    for (e = edge_start[m]; e < edge_start[m + 1]; e++) {
+      char buf[256], from[48], to[48];
+      if (group[cyc_edges[e].to] != id) continue;
+      snprintf(buf, sizeof buf, "%s -%s-> %s", cyc_name(obj[m], from, sizeof from),
+               cyc_edges[e].label ? cyc_edges[e].label : "?", cyc_name(obj[cyc_edges[e].to], to, sizeof to));
+      lines = cyc_grow(lines, &cap, nl + 1, sizeof *lines);
+      lines[nl] = strdup(buf);
+      if (lines[nl++] == NULL) abort();
+    }
+  }
+  qsort(lines, nl, sizeof *lines, cyc_strcmp);
+  shape[0] = '\0';
+  for (i = 0; i < nl; i++) {
+    if (i > 0 && strcmp(lines[i], lines[i - 1]) == 0) continue;
+    len += (size_t)snprintf(shape + len, len < sizeof shape ? sizeof shape - len : 0, "%s%s", len ? ", " : "", lines[i]);
+    if (len >= sizeof shape) break;
+  }
+  for (i = 0; i < nl; i++) free(lines[i]);
+  free(lines);
+  for (s = 0; s < cyc_shapes_n; s++) {
+    if (strcmp(cyc_shapes[s].shape, shape) == 0) {
+      cyc_shapes[s].groups++;
+      cyc_shapes[s].objects += (long)n;
+      return;
+    }
+  }
+  if (cyc_shapes_n == CYC_SHAPES_MAX) {
+    cyc_shapes_dropped++;
+    return;
+  }
+  if (cyc_shapes_n == 0) atexit(cyc_report_at_exit);
+  cyc_shapes[cyc_shapes_n].shape = strdup(shape);
+  if (cyc_shapes[cyc_shapes_n].shape == NULL) abort();
+  cyc_shapes[cyc_shapes_n].groups = 1;
+  cyc_shapes[cyc_shapes_n++].objects = (long)n;
+  fprintf(stderr, "[mrbbc] RC cycle of %zu objects: %s\n", n, shape);
+}
+/* Tarjan's strongly connected components over the dead objects, without recursion (a group can be long). */
+static void rc_cycle_report(void) {
+  CycNodes nodes = {NULL, 0, 0};
+  size_t *edge_start, *stack, *call, *next_edge, sp = 0, cp = 0, i, mask;
+  long *index, *low, *group, counter = 0, groups = 0;
+  char *on_stack;
+  gc_each_object(cyc_collect, &nodes);
+  if (nodes.n == 0) return;
+  cyc_slot_cap = 1;
+  while (cyc_slot_cap < nodes.n * 2) cyc_slot_cap *= 2;
+  mask = cyc_slot_cap - 1;
+  cyc_slot = calloc(cyc_slot_cap, sizeof *cyc_slot);
+  cyc_slot_node = malloc(cyc_slot_cap * sizeof *cyc_slot_node);
+  edge_start = malloc((nodes.n + 1) * sizeof *edge_start);
+  index = malloc(nodes.n * sizeof *index);
+  low = malloc(nodes.n * sizeof *low);
+  group = malloc(nodes.n * sizeof *group);
+  stack = malloc(nodes.n * sizeof *stack);
+  call = malloc(nodes.n * sizeof *call);
+  next_edge = malloc(nodes.n * sizeof *next_edge);
+  on_stack = calloc(nodes.n, 1);
+  if (!cyc_slot || !cyc_slot_node || !edge_start || !index || !low || !group || !stack || !call || !next_edge || !on_stack)
+    abort();
+  for (i = 0; i < nodes.n; i++) {
+    size_t k = cyc_hash(nodes.obj[i]) & mask;
+    while (cyc_slot[k] != NULL) k = (k + 1) & mask;
+    cyc_slot[k] = nodes.obj[i];
+    cyc_slot_node[k] = i;
+  }
+  cyc_edges_n = 0;
+  for (i = 0; i < nodes.n; i++) {
+    edge_start[i] = cyc_edges_n;
+    cyc_children(nodes.obj[i]);
+    index[i] = -1;
+    group[i] = -1;
+  }
+  edge_start[nodes.n] = cyc_edges_n;
+  for (i = 0; i < nodes.n; i++) {
+    if (index[i] >= 0) continue;
+    call[cp++] = i;
+    index[i] = low[i] = counter++;
+    next_edge[i] = edge_start[i];
+    stack[sp++] = i;
+    on_stack[i] = 1;
+    while (cp > 0) {
+      size_t v = call[cp - 1];
+      if (next_edge[v] < edge_start[v + 1]) {
+        size_t w = cyc_edges[next_edge[v]++].to;
+        if (index[w] < 0) {
+          index[w] = low[w] = counter++;
+          next_edge[w] = edge_start[w];
+          stack[sp++] = w;
+          on_stack[w] = 1;
+          call[cp++] = w;
+        } else if (on_stack[w] && index[w] < low[v]) {
+          low[v] = index[w];
+        }
+        continue;
+      }
+      cp--;
+      if (cp > 0 && low[v] < low[call[cp - 1]]) low[call[cp - 1]] = low[v];
+      if (low[v] == index[v]) {
+        size_t start = sp, e;
+        int cyclic;
+        do {
+          start--;
+          on_stack[stack[start]] = 0;
+          group[stack[start]] = groups;
+        } while (stack[start] != v);
+        cyclic = sp - start > 1;
+        for (e = edge_start[v]; !cyclic && e < edge_start[v + 1]; e++) cyclic = cyc_edges[e].to == v;
+        if (cyclic) cyc_group(stack + start, sp - start, edge_start, nodes.obj, group, groups);
+        sp = start;
+        groups++;
+      }
+    }
+  }
+  free(cyc_slot);
+  free(cyc_slot_node);
+  cyc_slot = NULL;
+  free(edge_start);
+  free(index);
+  free(low);
+  free(group);
+  free(stack);
+  free(call);
+  free(next_edge);
+  free(on_stack);
+  free(nodes.obj);
+}
+#endif
 static void gc_collect(void) {
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
@@ -23780,6 +24073,9 @@ static void gc_collect(void) {
   meth_epoch++;
   gray_n = 0;
   mark_roots();
+#if MRBBC_RC_CYCLES
+  rc_cycle_report();  /* before anything is freed: the dead objects' fields are still whole */
+#endif
 #if RC_FREE_ON
   rc_free_candidates();
 #endif

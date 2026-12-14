@@ -538,8 +538,10 @@ class LocalLifetime
     end
     where.call(f)
     # IR printed without the flag has no facts. A function with no slot and no
-    # parameter has nothing to declare either way.
-    needs_facts = f.drop(4).any? { |part| bh(part) == 'slot' } || f[3].length > 1
+    # parameter has nothing to declare either way. The exception-handling slots
+    # (eh.exc, eh.sel, eh.thrown) are the front end's per-function slots, which the
+    # checker treats as declared (@declared, EH_SLOTS), so they need no facts.
+    needs_facts = f.drop(4).any? { |part| bh(part) == 'slot' && !EH_SLOTS.include?(bname(part[1])) } || f[3].length > 1
     raise BorrowRefused, 'no local declaration facts; use NFCXX_PATHB_BORROW=1' if needs_facts && !@has_facts
     if !@implicit_loans.empty? && !@infer_loan_ends
       raise BorrowRefused, 'returned aliases from plain calls need call-borrow or --infer-loan-ends'
