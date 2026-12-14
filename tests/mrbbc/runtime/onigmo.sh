@@ -24,6 +24,9 @@ if [ ! -f "$tree/.libs/libonigmo.a" ]; then
     sed -i -e 's|^#define USE_UNICODE_PROPERTIES$|/* #undef USE_UNICODE_PROPERTIES */|' \
       -e 's|^#define USE_UNICODE_AGE_PROPERTIES$|/* #undef USE_UNICODE_AGE_PROPERTIES */|' "$tree/regenc.h"
   fi
+  # GCC 14+ makes -Wincompatible-pointer-types an error by default; Onigmo 6.2.0's st_foreach callbacks predate the
+  # signature fix. Append the downgrade to the caller's/target's CFLAGS, or configure's -g -O2 default when unset.
+  export CFLAGS="${CFLAGS:--g -O2} -Wno-error=incompatible-pointer-types"
   if ! (cd "$tree" && ./configure ${MRBBC_ONIGMO_HOST:+--host=$MRBBC_ONIGMO_HOST} --disable-shared --enable-static > "$dir/configure.log" 2>&1 &&
         make -j"$(nproc 2>/dev/null || echo 2)" libonigmo.la > "$dir/make.log" 2>&1); then
     echo "onigmo: the build failed, see $dir/make.log" >&2
