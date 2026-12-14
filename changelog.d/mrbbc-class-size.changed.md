@@ -1,0 +1,1 @@
+- mrbbc reduces per-class heap storage for module lists and class flags.

@@ -727,6 +727,9 @@ bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts th
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = true;  // LowerOptions::direct_static_sends (--no-direct-static-sends turns direct_static_target off)
 bool g_visibility_used = false;  // the program names a visibility keyword: explicit calls may hit a private method (type_class_prepare)
+// the program loads code it does not compile in (a call of require, require_relative, load or autoload): a name it defines
+// nowhere may be the loaded file's, so a self call of one is refused rather than a NoMethodError (type_class_prepare)
+bool g_loads_code = false;
 const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
@@ -819,14 +822,23 @@ int fact_class(const std::string &scope) {
   g_fact_classes.push_back(scope);
   return static_cast<int>(g_fact_classes.size()) - 1;
 }
+// A module object's fact (a GETCONST of a module's bare name), by the module's index in g_fact_classes: above every
+// class fact, so ty_is_inst/ty_is_cls never take it (`new` and instance sends on a module stay generic).
+constexpr int kTyModBase = 1 << 24;
 int ty_inst(int id) { return kTyObj + 2 * id; }
 int ty_cls(int id) { return kTyObj + 2 * id + 1; }
-bool ty_is_inst(int k) { return k >= kTyObj && (k - kTyObj) % 2 == 0; }
-bool ty_is_cls(int k) { return k >= kTyObj && (k - kTyObj) % 2 == 1; }
+bool ty_is_inst(int k) { return k >= kTyObj && k < kTyModBase && (k - kTyObj) % 2 == 0; }
+bool ty_is_cls(int k) { return k >= kTyObj && k < kTyModBase && (k - kTyObj) % 2 == 1; }
+int ty_mod(int id) { return kTyModBase + id; }
+bool ty_is_mod(int k) { return k >= kTyModBase; }
 // The sites whose fact the program proves (type_class_prepare; empty in module mode and when the program may rebind a
 // constant or a method at run time): a method body's self, a GETCONST's class object.
 std::map<const mrb::Irep *, int> g_self_fact;
 std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
+// A nested class a GETMCNST of it proves (type_class_prepare): (base full name, member name) -> the member's full name,
+// when A::M is a program class with an exact chain and M is assigned nowhere (A's own M wins over any ancestor's). A
+// GETMCNST in type_facts threads a cls fact through it from a class or module base fact.
+std::map<std::pair<std::string, std::string>, std::string> g_const_member;
 bool g_new_safe = false;  // Class#new of a class object gives an instance of it (type_class_prepare)
 // Call facts (call_facts_prepare; bc2cpp's CALL_FACTS, codegen_call_facts.rb): after `x.m1` returns normally, the receiver
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
@@ -1926,6 +1938,15 @@ const std::set<std::string> kTracedReflection = {"send", "__send__", "public_sen
                                                  "respond_to?"};
 
 // A symbol's name, as a static string shared by every use of the symbol in the module.
+// The full name a CLASS or MODULE in a class body gives when its cbase is nil: the body's lexical scope and the name. The
+// runtime keeps the string only when the outer class's name makes it (mrbbc_class_in), so a wrong guess costs nothing.
+std::string class_full_guess(Shared &sh, const mrb::Irep &irep, Kind kind, const std::string &name) {
+  if (kind != Kind::Class) return std::string();
+  const auto lx = sh.lexical.find(&irep);
+  if (lx == sh.lexical.end() || lx->second.empty() || lx->second.find("<<") != std::string::npos) return std::string();
+  return lx->second + "::" + name;
+}
+
 std::string symbol_data(Shared &sh, const std::string &name) {
   auto it = sh.symbols.find(name);
   if (it != sh.symbols.end()) return it->second;
@@ -2210,7 +2231,9 @@ void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const st
   c.line("      (let " + np + " (ptr (ptr unsigned_char)) (offset " + ic + " " + std::to_string(node_off) + "))");
   c.line("      (let " + node + " (ptr unsigned_char) (load (ptr unsigned_char) " + np + "))");
   c.line("      (let " + vp + " (ptr " + w + ") (offset " + node + " " + std::to_string(val_off) + "))");
-  c.line("      " + rc_count(vw) + "(store " + w + " " + vp + " " + vw + ")");
+  // (counting: the node's old value is released, as mrbbc_setiv_ic's store does)
+  if (g_rc_counts) c.line("      " + rc_count(vw) + "(eval (call void &\"mrbbc_rc_store_word\" " + vp + " " + vw + "))");
+  else c.line("      (store " + w + " " + vp + " " + vw + ")");
   c.line("      (goto " + done + ")))" + (g_rt_direct ? "" : "))") + "))");
   c.line(call);
   c.line("(label " + done + ")");
@@ -2240,6 +2263,23 @@ bool attr_ident(const std::string &s) {
 
 // The method names of mruby's builtin classes (the runtime's list, sorted in strcmp order).
 #include "../../tests/mrbbc/runtime/mrbbc_builtin_names.inc"
+
+// The Kernel methods CRuby defines on every object (its public and private module functions). A self call of one of these
+// names that the closed program does not define is still a call of Kernel's method: it stays a refusal rather than a
+// NoMethodError at run time.
+bool kernel_method_name(const std::string &name) {
+  static const char *const names[] = {
+      "Array", "Complex", "Float", "Hash", "Integer", "Rational", "String", "__callee__", "__dir__", "__method__", "abort",
+      "at_exit", "autoload", "autoload?", "binding", "block_given?", "caller", "caller_locations", "catch", "eval", "exit",
+      "exit!", "fail", "format", "gets", "global_variables", "iterator?", "lambda", "load", "local_variables", "loop", "open",
+      "p", "pp", "print", "printf", "proc", "putc", "puts", "raise", "rand", "readline", "readlines", "require",
+      "require_relative", "select", "set_trace_func", "sleep", "spawn", "sprintf", "srand", "syscall", "system", "test",
+      "throw", "trace_var", "trap", "untrace_var", "warn"};
+  for (const char *n : names) {
+    if (name == n) return true;
+  }
+  return false;
+}
 
 bool mruby_builtin_name(const std::string &name) {
   return std::binary_search(std::begin(mrbbc_builtin_names), std::end(mrbbc_builtin_names), name.c_str(),
@@ -5201,6 +5241,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_const_fact.clear();
   g_new_safe = false;
   g_visibility_used = false;
+  g_loads_code = false;
   g_class_chain.clear();
   g_subclass_unknown = false;
   if (g_module_mode) return;
@@ -5216,6 +5257,15 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     all.push_back(irep);
     for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
   }
+  static const std::set<std::string> loads = {"require", "require_relative", "load", "autoload"};
+  for (const mrb::Irep *irep : all) {
+    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+      if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
+           in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
+          loads.count(sym_at(*irep, in.args[1], in.pc)) != 0)
+        g_loads_code = true;
+    }
+  }
   auto scope_of = [&](const mrb::Irep *irep) {
     const auto it = sh.lexical.find(irep);
     std::string scope = it == sh.lexical.end() ? std::string() : it->second;
@@ -5225,6 +5275,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     return scope;
   };
   std::set<std::string> class_full, module_full, assigned;  // full names; a last name the program assigns or reopens as a module
+  std::set<std::string> setconst_names;  // last names a SETCONST/SETMCNST assigns (a module's own name is in assigned)
   // a CLASS's superclass as the program states it: kind 0 none (Object), 1 not a constant the scan reads (refused), 2 a constant
   struct SuperDecl {
     std::string full, scope, name;
@@ -5275,7 +5326,10 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
           supers.push_back(sd);
         }
       }
-      if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) assigned.insert(sym_at(*irep, in.args[1], in.pc));
+      if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) {
+        assigned.insert(sym_at(*irep, in.args[1], in.pc));
+        setconst_names.insert(sym_at(*irep, in.args[1], in.pc));
+      }
     }
     decoded.emplace_back(irep, std::move(insns));
   }
@@ -5353,17 +5407,62 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     if (assigned.count(last(scope)) != 0 || g_class_chain.count(scope) == 0) continue;
     g_self_fact[body] = ty_inst(fact_class(scope));
   }
-  // the constants: a top-level class's name, read at the top level (a nested class of the same name does not shadow it there)
+  // the constants: a name with exactly one definition in the program (by last segment, over class_full and
+  // module_full), read from a scope whose lexical prefixes reach it. Any other definition of the name — a nest in an
+  // inner scope, an ancestor's or an included module's member — is a second full name ending in ::name, so with one
+  // definition the lexical hit is the only one Ruby can find (a core or gem constant of the name is reached only when
+  // no lexical scope defines it).
+  std::map<std::string, std::pair<std::string, int>> ending;  // last name -> (the one full name, definitions)
+  for (const std::string &full : class_full) {
+    const std::size_t p = full.rfind("::");
+    auto &e = ending[p == std::string::npos ? full : full.substr(p + 2)];
+    e.first = full;
+    e.second += 1;
+  }
+  for (const std::string &full : module_full) {
+    const std::size_t p = full.rfind("::");
+    auto &e = ending[p == std::string::npos ? full : full.substr(p + 2)];
+    e.first = full;
+    e.second += 1;
+  }
+  g_const_member.clear();
   for (const auto &d : decoded) {
-    if (!scope_of(d.first).empty()) continue;
+    const std::string scope = scope_of(d.first);
     for (std::size_t i = 0; i < d.second.size(); ++i) {
       const mrb::Insn &in = d.second[i];
       if (in.op != mrb::OP_GETCONST) continue;
       const std::string name = sym_at(*d.first, in.args[1], in.pc);
-      if (class_full.count(name) == 0 || module_full.count(name) != 0 || assigned.count(name) != 0) continue;
-      if (g_class_chain.count(name) == 0) continue;
-      g_const_fact[{d.first, in.pc}] = ty_cls(fact_class(name));
+      const auto e = ending.find(name);
+      if (e == ending.end() || e->second.second != 1) continue;
+      const std::string &full = e->second.first;
+      // the definition must be reachable lexically from this scope: its base ("" for a top-level name) is the scope
+      // itself or one of its enclosing scopes
+      const std::size_t p = full.rfind("::");
+      const std::string base = p == std::string::npos ? std::string() : full.substr(0, p);
+      bool reached = base.empty() || base == scope;
+      for (std::string pre = scope; !reached && !pre.empty();) {
+        const std::size_t q = pre.rfind(':');
+        pre = q == std::string::npos ? std::string() : pre.substr(0, q);
+        while (!pre.empty() && pre.back() == ':') pre.pop_back();
+        reached = pre == base;
+      }
+      if (!reached) continue;
+      if (class_full.count(full) != 0 && module_full.count(full) == 0 && assigned.count(name) == 0 &&
+          g_class_chain.count(full) != 0)
+        g_const_fact[{d.first, in.pc}] = ty_cls(fact_class(full));
+      else if (module_full.count(full) != 0 && class_full.count(full) == 0 && setconst_names.count(name) == 0)
+        g_const_fact[{d.first, in.pc}] = ty_mod(fact_class(full));
     }
+  }
+  // the nested classes a GETMCNST proves: A::M a program class with an exact chain and M assigned nowhere. The lookup
+  // from A finds A's own M before any ancestor's, so no ancestor condition is needed; A may be a class or a module.
+  for (const std::string &full : class_full) {
+    const std::size_t p = full.rfind("::");
+    if (p == std::string::npos) continue;
+    const std::string base = full.substr(0, p), member = full.substr(p + 2);
+    if (module_full.count(full) != 0 || assigned.count(member) != 0 || g_class_chain.count(full) == 0) continue;
+    (void)fact_class(full);
+    g_const_member[{base, member}] = full;
   }
   // Class#new: the program defines no `new`, aliases none, and leaves Class's dispatch alone
   g_new_safe = sh.defined.count("new") == 0 && sh.native_names.count("new") == 0 && sh.dm_id < 0 && sh.direct_no_bind.count("new") == 0;
@@ -5421,6 +5520,10 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const st
   c.recv_m = -1;
   c.new_pc = SIZE_MAX;
   c.new_m = -1;
+  // A class body (and a block it runs while defining) executes its defs in order: a method defined later in the body
+  // does not exist yet at an earlier call there, so no direct bind (rterr/cls_before_def). In the main body the
+  // constant load itself fails first when the class is not yet defined; in a method body the class is complete.
+  if (c.kind == Kind::Class || c.kind == Kind::Block) return;
   if (!g_direct_static_sends || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return;
   const bool zero = in.op == mrb::OP_SEND0;
   const unsigned n = zero ? 0 : in.args.at(2) & 0x0f, k = zero ? 0 : in.args.at(2) >> 4;
@@ -7566,6 +7669,149 @@ std::string expand_copies(Ctx &c, const std::string &body) {
   return out.str();
 }
 
+// Register overwrites under --rc-counts: the frame's registers hold counted values (mrbbc_rc_leave releases what they hold
+// at the end), so a store into a register releases the value it replaces (mrbbc_rc_store_word), and a call that writes a
+// register (its first argument) releases the old value when the word changed (mrbbc_rc_after_call; a callee that left the
+// register alone keeps its count; a lowered method writes its result register counted even with the same word, so
+// mrbbc_rc_after_ret releases it either way). root_frame marks the body with `(rc_body BASE BYTES)`: the frame's base and
+// the bytes of its registers and slots. Only the body is rewritten: the prologue fills registers that held nothing yet,
+// and the exit after "gc_leave" releases the frame itself. A store or call nested in a branch of a line is rewritten in
+// place.
+namespace {
+// the end of the balanced form that starts at s[at] == '('
+std::size_t form_end(const std::string &s, std::size_t at) {
+  int depth = 0;
+  for (std::size_t i = at; i < s.size(); ++i) {
+    if (s[i] == '(') ++depth;
+    else if (s[i] == ')' && --depth == 0) return i + 1;
+  }
+  return std::string::npos;
+}
+std::string token_at(const std::string &s, std::size_t at) {
+  std::size_t e = at;
+  while (e < s.size() && s[e] != ' ' && s[e] != ')' && s[e] != '(') ++e;
+  return s.substr(at, e - at);
+}
+}  // namespace
+std::string rc_overwrites(Ctx &c, const std::string &text) {
+  if (!g_rc_counts || g_value_bytes == 16) return text;
+  std::istringstream in(text);
+  std::ostringstream out;
+  std::string line, base;
+  long regbytes = 0;
+  bool on = false;
+  std::map<std::string, long> off;  // a pointer into the frame: its byte offset from the base
+  const std::string w = wty();
+  auto reg = [&](const std::string &p) {
+    auto it = off.find(p);
+    return it != off.end() && it->second >= 0 && it->second < regbytes && it->second % static_cast<long>(kV()) == 0;
+  };
+  while (std::getline(in, line)) {
+    if (line.rfind("  (rc_body ", 0) == 0) {
+      std::istringstream f(line.substr(11));
+      f >> base >> regbytes;
+      on = true;
+      off.clear();
+      continue;
+    }
+    if (!on) {
+      out << line << "\n";
+      continue;
+    }
+    if (line.find("(label \"gc_leave\")") != std::string::npos) {
+      on = false;
+      out << line << "\n";
+      continue;
+    }
+    for (std::size_t at = line.find("(let %"); at != std::string::npos; at = line.find("(let %", at + 1)) {
+      const std::string x = token_at(line, at + 5);
+      std::size_t t = at + 5 + x.size() + 1;
+      if (line.compare(t, 5, "(ptr ") != 0) continue;
+      const std::size_t te = form_end(line, t);
+      if (te == std::string::npos || line.compare(te, 9, " (offset ") != 0) continue;
+      const std::string y = token_at(line, te + 9);
+      const std::string k = token_at(line, te + 9 + y.size() + 1);
+      if (k.empty() || k.find_first_not_of("-0123456789") != std::string::npos) continue;
+      if (y == base) off[x] = std::stol(k);
+      else if (off.count(y)) off[x] = off[y] + std::stol(k);
+    }
+    // A call that may write a register: the runtime's (every register argument, unless it releases what it overwrites
+    // itself: the literal runs and the iterators' state) and a lowered method's (its result register, the first argument).
+    // A call nested in a branch of the line gets the same release inside that branch.
+    const std::string ev = "(eval (call void &\"";
+    std::vector<std::size_t> calls;
+    for (std::size_t at = line.find(ev); at != std::string::npos; at = line.find(ev, at + 1)) calls.push_back(at);
+    bool top_done = false;
+    for (auto it = calls.rbegin(); it != calls.rend(); ++it) {
+      const std::size_t at = *it, fe = form_end(line, at);
+      if (fe == std::string::npos) continue;
+      const std::size_t name_at = at + ev.size();
+      const std::size_t name_end = line.find('"', name_at);
+      if (name_end == std::string::npos) continue;
+      const std::string name = line.substr(name_at, name_end - name_at);
+      const bool runtime = name.rfind("mrbbc_", 0) == 0;
+      const bool lowered = name.rfind("mrb_", 0) == 0;
+      if (!runtime && !lowered) continue;
+      if (name.rfind("mrbbc_rc_", 0) == 0 || name.rfind("mrbbc_gc_", 0) == 0 || name == "mrbbc_lit_run" ||
+          name.rfind("mrbbc_it_", 0) == 0)
+        continue;
+      std::vector<std::string> regs;
+      const std::size_t cend = fe - 2;  // the call's ')' (the eval's is last)
+      for (std::size_t a = name_end + 1; a < cend;) {
+        if (line[a] == ' ') {
+          ++a;
+          continue;
+        }
+        if (line[a] == '(') {
+          a = form_end(line, a);
+          if (a == std::string::npos || lowered) break;
+          continue;
+        }
+        const std::string p = token_at(line, a);
+        if (p.empty()) break;
+        if (reg(p) && std::find(regs.begin(), regs.end(), p) == regs.end()) regs.push_back(p);
+        if (lowered) break;
+        a += p.size();
+      }
+      if (regs.empty()) continue;
+      std::vector<std::string> olds;
+      for (std::size_t k = 0; k < regs.size(); ++k) olds.push_back(c.fresh());
+      // a lowered method writes its result counted, even the word the register held (`self` of a method returning self)
+      const std::string release_fn = lowered ? "mrbbc_rc_after_ret" : "mrbbc_rc_after_call";
+      if (at == 2 && line.rfind("  (eval", 0) == 0) {
+        for (std::size_t k = 0; k < regs.size(); ++k)
+          out << "  (let " << olds[k] << " " << w << " (load " << w << " " << regs[k] << "))\n";
+        std::string after;
+        for (std::size_t k = 0; k < regs.size(); ++k)
+          after += "  (eval (call void &\"" + release_fn + "\" " + regs[k] + " " + olds[k] + "))\n";
+        out << line << "\n" << after;
+        top_done = true;
+        break;
+      }
+      std::string pre, post;
+      for (std::size_t k = 0; k < regs.size(); ++k) {
+        pre += "(let " + olds[k] + " " + w + " (load " + w + " " + regs[k] + ")) ";
+        post += " (eval (call void &\"" + release_fn + "\" " + regs[k] + " " + olds[k] + "))";
+      }
+      line = line.substr(0, at) + pre + line.substr(at, fe - at) + post + line.substr(fe);
+    }
+    if (top_done) continue;
+    const std::string st = "(store " + w + " ";
+    for (std::size_t at = line.find(st); at != std::string::npos; at = line.find(st, at + 1)) {
+      const std::string p = token_at(line, at + st.size());
+      if (!reg(p)) continue;
+      const std::size_t vat = at + st.size() + p.size() + 1;
+      const std::size_t ve = line[vat] == '(' ? form_end(line, vat) : vat + token_at(line, vat).size();
+      if (ve == std::string::npos || ve >= line.size() || line[ve] != ')') continue;
+      const std::string v = line.substr(vat, ve - vat);
+      const std::string rep = "(eval (call void &\"mrbbc_rc_store_word\" " + p + " " + v + "))";
+      line.replace(at, ve + 1 - at, rep);
+    }
+    out << line << "\n";
+  }
+  return out.str();
+}
+
 // The values of a function's slots (argument vectors, temporaries; every slot holds values).
 std::size_t slot_values(const Ctx &c) {
   std::size_t n = 0;
@@ -7730,6 +7976,8 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
     }
   }
+  // (rc_overwrites; the slots after the registers hold counted values too: the argument vectors and temporaries)
+  if (g_rc_counts && g_value_bytes != 16) out << "  (rc_body " << base << " " << kV() * (frame_regs + slot_values(c)) << ")\n";
   std::istringstream in(body);
   std::string line;
   const std::string ret = "(return)", leave = "(goto \"gc_leave\")";
@@ -7781,6 +8029,11 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     out << "  (let " << sp << " (ptr unsigned_char) (offset " << region_data << " 0))\n"
         << "  (let " << s << " long (load long " << sp << "))\n  (let " << z << " bool (eq long " << s << " (const long 0)))\n"
         << "  (if " << z << " (then (store long " << sp << " (const long 1))))\n";
+  }
+  if (g_rc_counts && g_value_bytes != 16) {
+    // the frame's counts released (mrbbc_rc_leave): a heap frame keeps its locals, which the closures that keep it read
+    const unsigned keep = c.heap ? std::min<unsigned>(c.irep.nlocals, frame_regs) : 0;
+    out << "  (eval (call void &\"mrbbc_rc_leave\" $\"gcf\" (const long " << keep << ")))\n";
   }
   const bool flag = c.kind == Kind::Method && region_data.empty();  // (kMethodFlag)
   if (flag && !g_rt_direct && !c.open_frame) {
@@ -8866,9 +9119,27 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     }
     return r;
   };
-  auto join = [](int a, int b) {
+  // The meet of two instance facts: an instance of A on one path and of B on another is an instance of their lowest
+  // common ancestor (single inheritance; both chains exact in the gate). unique_method_on still refuses a name with
+  // more than one definition, so binding through the ancestor never skips an override.
+  auto inst_join = [](int a, int b) {
+    const int ida = (a - kTyObj) / 2, idb = (b - kTyObj) / 2;
+    if (ida < 0 || idb < 0 || static_cast<std::size_t>(ida) >= g_fact_classes.size() ||
+        static_cast<std::size_t>(idb) >= g_fact_classes.size())
+      return static_cast<int>(kTyNone);
+    const auto ca = g_class_chain.find(g_fact_classes[static_cast<std::size_t>(ida)]);
+    const auto cb = g_class_chain.find(g_fact_classes[static_cast<std::size_t>(idb)]);
+    if (ca == g_class_chain.end() || cb == g_class_chain.end()) return static_cast<int>(kTyNone);
+    const std::set<std::string> in_b(cb->second.begin(), cb->second.end());
+    for (const std::string &s : ca->second) {
+      if (in_b.count(s) != 0) return ty_inst(fact_class(s));
+    }
+    return static_cast<int>(kTyNone);
+  };
+  auto join = [&](int a, int b) {
     if (a == b) return a;
     if ((a == kTySmall && b == kTyInt) || (a == kTyInt && b == kTySmall)) return static_cast<int>(kTyInt);
+    if (ty_is_inst(a) && ty_is_inst(b)) return inst_join(a, b);
     return static_cast<int>(kTyNone);
   };
   auto kind_of = [](const Facts &f, std::uint32_t r) {
@@ -9019,7 +9290,21 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       forget_captured();
       f.erase(a);
       if (const auto cf = g_const_fact.find({&irep, in.pc}); cf != g_const_fact.end()) f[a] = cf->second;
-    } else if (in.op == mrb::OP_STRCAT || in.op == mrb::OP_GETMCNST ||
+    } else if (in.op == mrb::OP_GETMCNST) {
+      // R[a] = R[a]::member: a class or module object of the base threads to the nested class's, when the member
+      // table proves it
+      forget_captured();
+      const int bk = kind_of(f, a);
+      f.erase(a);
+      if (ty_is_cls(bk) || ty_is_mod(bk)) {
+        const int id = ty_is_cls(bk) ? (bk - kTyObj - 1) / 2 : bk - kTyModBase;
+        if (id >= 0 && static_cast<std::size_t>(id) < g_fact_classes.size()) {
+          const std::string &base = g_fact_classes[static_cast<std::size_t>(id)];
+          if (const auto it = g_const_member.find({base, sym_at(irep, in.args[1], in.pc)}); it != g_const_member.end())
+            f[a] = ty_cls(fact_class(it->second));
+        }
+      }
+    } else if (in.op == mrb::OP_STRCAT ||
                in.op == mrb::OP_GETCV || in.op == mrb::OP_GETSV) {
       forget_captured();
       f.erase(a);
@@ -15849,8 +16134,24 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         if (sh.defined.count(name) == 0) {
           if ((!dyn_attr_call(sh, name, n, k, in.op == mrb::OP_SSENDB) && !dyn_dm_call(sh, name, n, k, in.op == mrb::OP_SSENDB)) ||
-              object_method(name))
-            refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
+              object_method(name)) {
+            // an Object or Kernel method, or an mruby builtin, may be a native one the closed program does not define: that stays a
+            // refusal. Any other name the program does not define is no method of self in the closed world: the call raises
+            // NoMethodError when it runs (mrbbc_self_undefined), with no lookup or fallback. A program that loads code it does
+            // not compile in (g_loads_code) is not closed: the loaded file may define the name, as CRuby would find it.
+            // A body with keyword parameters keeps the refusal too: mruby compiles a keyword default's read of an earlier
+            // keyword (`j: k + 1`) as a self call, which is that local, not a method.
+            Params kw_params;
+            const bool keyword_body = body_params(irep, kw_params) && kw_params.kd > 0;
+            if (object_method(name) || mruby_builtin_name(name) || kernel_method_name(name) || keyword_body || g_loads_code ||
+                g_module_mode)
+              refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
+            c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+            c.line("(eval (call void &\"mrbbc_self_undefined\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
+            if (in.op == mrb::OP_SSENDB) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+            shadow_name.on = false;
+            break;
+          }
           shadow_name.on = false;
         }
         // puts or print that the program defines on some class (a $stdout wrapper's): self's method of the name when it has
@@ -16355,6 +16656,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
                  symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(0) + " (const long 1)))");
           break;
         }
+        const std::string full = class_full_guess(sh, irep, kind, sym_at(irep, x[1], in.pc));
+        if (!full.empty()) {
+          c.line("(eval (call void &\"mrbbc_module_in\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
+                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + " @\"" + symbol_data(sh, full) + "\"))");
+          break;
+        }
         c.line("(eval (call void &\"mrbbc_module\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
                symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + "))");
         break;
@@ -16370,6 +16677,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           // in a `class << self` body: a class of the singleton class (its self, R(0), is the class)
           c.line("(eval (call void &\"mrbbc_class_singleton\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) +
                  " @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(0) + " (const long 0)))");
+          break;
+        }
+        const std::string full = class_full_guess(sh, irep, kind, sym_at(irep, x[1], in.pc));
+        if (!full.empty()) {
+          c.line("(eval (call void &\"mrbbc_class_in\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
+                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + " @\"" + symbol_data(sh, full) + "\"))");
           break;
         }
         c.line("(eval (call void &\"mrbbc_class\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
@@ -18678,7 +18991,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
 
   const std::size_t frame_values = static_cast<std::size_t>(frame_regs) + slot_values(c);
   close_unwind_exit(c);
-  const std::string body = expand_copies(c, root_frame(c, frame_regs, c.body.str(), "", rescue || nest, two ? "rsave" : mixed ? "nerr" : "rerr"));
+  const std::string body = rc_overwrites(c, expand_copies(c, root_frame(c, frame_regs, c.body.str(), "", rescue || nest, two ? "rsave" : mixed ? "nerr" : "rerr")));
   std::ostringstream fn;
   fn << "(function \"" << fname << "\" (ret " << (kind == Kind::Method ? "int" : "void") << ") (params (param %0 \"ret\" (ptr (struct \"MV\")))";
   if (kind == Kind::Method) {
@@ -18807,7 +19120,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
       }
     }
-    rfn << expand_copies(rc, root_frame(rc, 0, rbody, kData)) << ")\n";
+    rfn << rc_overwrites(rc, expand_copies(rc, root_frame(rc, 0, rbody, kData))) << ")\n";
     sh.functions += rfn.str();
   }
 }
@@ -19670,6 +19983,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       case kTyArr: return "exact:Array";
       default: break;
     }
+    if (ty_is_mod(k)) return std::string("mod:") + g_fact_classes.at(static_cast<std::size_t>(k - kTyModBase));
     const int id = ty_is_inst(k) ? (k - kTyObj) / 2 : (k - kTyObj - 1) / 2;
     return std::string(ty_is_inst(k) ? "inst:" : "cls:") + g_fact_classes.at(static_cast<std::size_t>(id));
   };
@@ -19755,13 +20069,42 @@ void number_sym_ids(Shared &sh) {
   if (body == std::string::npos) throw std::runtime_error("--sym-ids: the module has no mrb_irep_0");
   body = out.find('\n', body) + 1;
   while (out.compare(body, 8, "  (slot ") == 0) body = out.find('\n', body) + 1;
-  out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" @\"mrbbc_symtab\"))\n");
+  // The table is every symbol name of the module (the ones sym_arg indexes first), so the runtime keeps them in ROM
+  // (mrbrt.c's ROM symbols) with a name-sorted index to find them by; past 65535 names there is no index.
+  std::map<std::string, std::string> name_of;
+  for (const auto &[name, item] : sh.symbols) name_of[item] = name;
+  std::vector<std::string> items;
+  for (std::size_t k = 0; k < n; ++k) items.push_back(sh.sym_id_items[order[k]]);
+  {
+    const std::set<std::string> indexed(items.begin(), items.end());
+    for (const auto &[name, item] : sh.symbols) {
+      if (indexed.count(item) == 0 && name.find('\0') == std::string::npos) items.push_back(item);
+    }
+  }
+  const std::size_t total = items.size();
+  std::vector<std::size_t> by_name(total);
+  for (std::size_t k = 0; k < total; ++k) by_name[k] = k;
+  std::sort(by_name.begin(), by_name.end(), [&](std::size_t a, std::size_t b) { return name_of[items[a]] < name_of[items[b]]; });
+  const bool sorted = total > 0 && total <= 65535;
+  bool unique = true;  // (two indexed items of one name cannot be told apart by the search)
+  for (std::size_t k = 1; k < total; ++k) unique = unique && name_of[items[by_name[k - 1]]] != name_of[items[by_name[k]]];
+  std::string sorted_bytes;
+  if (sorted && unique) {
+    for (std::size_t k : by_name) {
+      sorted_bytes += static_cast<char>(k & 0xff);
+      sorted_bytes += static_cast<char>(k >> 8);
+    }
+    add_data(sh, "mrbbc_symtab_sorted", sorted_bytes);
+  }
+  out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" @\"mrbbc_symtab\" (const long " +
+                       std::to_string(sorted && unique ? total : 0) + ") @\"" +
+                       (sorted && unique ? "mrbbc_symtab_sorted" : "mrbbc_symtab") + "\"))\n");
   text = std::move(out);
   const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
-  sh.data << "(global \"mrbbc_symtab\" (const (array " << n << " (ptr char))) " << n * pb << " " << pb << " (static) (init";
-  for (std::size_t k = 0; k < n; ++k) sh.data << " (addr " << k * pb << " (ptr char) @\"" << sh.sym_id_items[order[k]] << "\" 0)";
+  sh.data << "(global \"mrbbc_symtab\" (const (array " << total << " (ptr char))) " << total * pb << " " << pb << " (static) (init";
+  for (std::size_t k = 0; k < total; ++k) sh.data << " (addr " << k * pb << " (ptr char) @\"" << items[k] << "\" 0)";
   sh.data << "))\n";
-  for (std::size_t k = 0; k < n; ++k) sh.symtab_at.emplace(sh.sym_id_items[order[k]], k);
+  for (std::size_t k = 0; k < total; ++k) sh.symtab_at.emplace(items[k], k);
 }
 
 }  // namespace
@@ -20333,8 +20676,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   }
   if (sh.param_shapes) param_shapes_data(sh);
   if (sh.sinit_used) esc_sinit_data(sh);
-  if (!sh.sym_id_items.empty()) number_sym_ids(sh);
+  // (static names first: the def names it adds become ROM symbols too; number_sym_ids's call still goes first in mrb_irep_0)
   if (g_static_dyn_sends) static_names_table(sh);
+  if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
   // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses
   bool def_idx = !sh.def_names.empty() && !sh.symtab_at.empty() && sh.symtab_at.size() <= 65535;

@@ -218,9 +218,10 @@ case $BACKEND in qbe | c | nfcast-rb) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is 
 [ "$BACKEND" = nfcast-rb ] && [ "$TARGET" != host ] && { echo "mrbbc-lower: MRBBC_BACKEND=nfcast-rb runs on the host only" >&2; exit 2; }
 # the target's compile flags (empty on the host); the link of a cross build is static, so qemu-arm needs no sysroot
 LOWER_FLAGS=${MRBBC_LOWER_FLAGS:-}
-# a verifier runtime counts the register copies too (bc2cpp's backend.rb passes the same flag for RT_CFLAGS naming it)
+# a counting runtime (the verifier, or MRBBC_RC) counts the register copies too (bc2cpp's backend.rb passes the same flag
+# for RT_CFLAGS naming it)
 RC_COUNTS=
-case " $RT_CFLAGS " in *MRBBC_RC_VERIFY*) RC_COUNTS=--rc-counts LOWER_FLAGS="$LOWER_FLAGS --rc-counts" ;; esac
+case " $RT_CFLAGS " in *MRBBC_RC_VERIFY* | *-DMRBBC_RC=1*) RC_COUNTS=--rc-counts LOWER_FLAGS="$LOWER_FLAGS --rc-counts" ;; esac
 TFLAGS=${ARM_ARCH:-}
 LFLAGS=
 [ "$TARGET" = armhf ] && LFLAGS=-static
@@ -556,14 +557,16 @@ if [ -z "$small" ] || [ -z "$big" ] || [ "$small" -eq 0 ] || [ $((big * 10 / sma
 fi
 
 # --sym-ids: the name calls take indexes into mrbbc_symtab (no name's address), the most used name is index 0, and
-# mrb_irep_0 hands the table over first. MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
+# mrb_irep_0 hands the table over first, with its count and its name-sorted index (the ROM symbols). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
 if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
   if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 0))' "$work/symids.ir" ||
     ! grep -q '&"mrbbc_sym_i" %[0-9]* (const int [0-9]*))' "$work/symids.ir" ||
     grep -q '&"mrbbc_\(getiv\|setiv\|sym\)" ' "$work/symids.ir" ||
-    [ "$(sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1)" != '  (eval (call void &"mrbbc_symtab_init" @"mrbbc_symtab"))' ]; then
+    ! sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1 |
+      grep -qx '  (eval (call void &"mrbbc_symtab_init" @"mrbbc_symtab" (const long [1-9][0-9]*) @"mrbbc_symtab_sorted"))' ||
+    ! grep -q '^(data "mrbbc_symtab_sorted"' "$work/symids.ir"; then
     echo "FAIL sym ids: the IR of --sym-ids is not in its form"
     fail=1
   fi

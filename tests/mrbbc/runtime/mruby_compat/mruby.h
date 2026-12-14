@@ -98,12 +98,18 @@ static inline RObject *nfcx_robject(MV v) {
 static inline struct mrb_context *nfcx_context_none(void);
 
 /* ---- values (nil, booleans, integers, symbols, strings, arrays, hashes) ---- */
+/* A value a runtime call wrote counted into a C local here, handed to native code: the arena's until the native method returns
+ * or restores the arena (mrbbc_arena_keep; nothing without counting). */
+static inline mrb_value nfcx_out(mrb_value v) {
+  mrbbc_arena_keep(&v);
+  return v;
+}
 static inline mrb_value mrb_nil_value(void) { mrb_value v; mrbbc_set_nil(&v); return v; }
 static inline mrb_value mrb_true_value(void) { mrb_value v; mrbbc_set_bool(&v, 1); return v; }
 static inline mrb_value mrb_false_value(void) { mrb_value v; mrbbc_set_bool(&v, 0); return v; }
 static inline int mrb_nil_p(mrb_value v) { return mrbbc_tag(&v) == MRBBC_NIL; }
 static inline int mrb_test(mrb_value v) { int t = mrbbc_tag(&v); return t != MRBBC_NIL && t != MRBBC_FALSE; }
-static inline mrb_value mrb_fixnum_value(mrb_int i) { mrb_value v; mrbbc_int_new(&v, (long long)i); return v; }
+static inline mrb_value mrb_fixnum_value(mrb_int i) { mrb_value v; mrbbc_int_new(&v, (long long)i); return nfcx_out(v); }
 static inline mrb_int mrb_fixnum(mrb_value v) { int64_t i = 0; mrbbc_int_read(&v, &i); return (mrb_int)i; }
 static inline mrb_value mrb_symbol_value(mrb_sym s) { mrb_value v; mrbbc_sym(&v, nfcx_sym_name(s)); return v; }
 /* SYM_MEMO: the id of a runtime symbol, by its runtime index (the table only grows, so an index names one symbol for the
@@ -146,23 +152,23 @@ static inline int mrb_type(mrb_value v) {
   }
 }
 
-static inline mrb_value mrb_str_new(mrb_state *mrb, const char *p, mrb_int n) { mrb_value v; (void)mrb; mrbbc_str_new(&v, p, (long)n); return v; }
+static inline mrb_value mrb_str_new(mrb_state *mrb, const char *p, mrb_int n) { mrb_value v; (void)mrb; mrbbc_str_new(&v, p, (long)n); return nfcx_out(v); }
 /* writable: a runtime string is mutable storage, and a converted writer fills it in place */
 static inline char *nfcx_rstring_ptr(mrb_value v) { const char *p = NULL; long n = 0; mrbbc_str_view(&v, &p, &n); return (char *)p; }
 static inline mrb_int nfcx_rstring_len(mrb_value v) { const char *p = NULL; long n = 0; mrbbc_str_view(&v, &p, &n); return (mrb_int)n; }
 #define RSTRING_PTR(v) nfcx_rstring_ptr(v)
 #define RSTRING_LEN(v) nfcx_rstring_len(v)
 
-static inline mrb_value mrb_ary_new_capa(mrb_state *mrb, mrb_int capa) { mrb_value v; (void)mrb; mrbbc_ary_new(&v, (long)capa); return v; }
+static inline mrb_value mrb_ary_new_capa(mrb_state *mrb, mrb_int capa) { mrb_value v; (void)mrb; mrbbc_ary_new(&v, (long)capa); return nfcx_out(v); }
 static inline mrb_value mrb_ary_new(mrb_state *mrb) { return mrb_ary_new_capa(mrb, 4); }
 static inline void mrb_ary_push(mrb_state *mrb, mrb_value ary, mrb_value v) { (void)mrb; mrbbc_ary_push(&ary, &v); }
-static inline mrb_value mrb_ary_ref(mrb_state *mrb, mrb_value ary, mrb_int i) { mrb_value v; (void)mrb; mrbbc_ary_elt(&v, &ary, (long)i); return v; }
+static inline mrb_value mrb_ary_ref(mrb_state *mrb, mrb_value ary, mrb_int i) { mrb_value v; (void)mrb; mrbbc_ary_elt(&v, &ary, (long)i); return nfcx_out(v); }
 static inline mrb_int nfcx_ary_len(mrb_value ary) { return (mrb_int)mrbbc_ary_len(&ary); }
 static inline const mrb_value *nfcx_ary_ptr(mrb_value ary) { const MV *items = NULL; long n = 0; mrbbc_ary_items(&ary, &items, &n); return items; }
 #define RARRAY_LEN(v) nfcx_ary_len(v)
 #define RARRAY_PTR(v) ((mrb_value *)nfcx_ary_ptr(v))
 
-static inline mrb_value mrb_hash_new(mrb_state *mrb) { mrb_value v; (void)mrb; mrbbc_hash_new(&v, 4); return v; }
+static inline mrb_value mrb_hash_new(mrb_state *mrb) { mrb_value v; (void)mrb; mrbbc_hash_new(&v, 4); return nfcx_out(v); }
 static inline void mrb_hash_set(mrb_state *mrb, mrb_value h, mrb_value k, mrb_value v) { (void)mrb; mrbbc_hash_set(&h, &k, &v); }
 
 #ifdef __cplusplus
@@ -345,7 +351,7 @@ static inline bool nfcx_builtin(mrb_state *M, mrb_value recv, const char *name, 
       if (strcmp(name, "keys") == 0) {
         long n = mrbbc_hash_size(&recv), i;
         mrb_value keys = mrb_ary_new_capa(M, n > 0 ? n : 1);
-        for (i = 0; i < n; i++) { mrb_value k; mrbbc_hash_key(&k, &recv, i); mrb_ary_push(M, keys, k); }
+        for (i = 0; i < n; i++) { mrb_value k; mrbbc_hash_key(&k, &recv, i); mrb_ary_push(M, keys, nfcx_out(k)); }
         *out = keys;
         return true;
       }
@@ -488,9 +494,9 @@ static inline mrb_value mrb_cv_get(mrb_state *M, mrb_value mod, mrb_sym sym) {
   mrb_value v;
   (void)M;
   if (nfcx_host_const_find(nfcx_sym_name(sym), &v)) return v;
-  if (mrbbc_tag(&mod) == MRBBC_CLS) { mrbbc_getmcnst(&v, &mod, nfcx_sym_name(sym)); return v; }
+  if (mrbbc_tag(&mod) == MRBBC_CLS) { mrbbc_getmcnst(&v, &mod, nfcx_sym_name(sym)); return nfcx_out(v); }
   mrbbc_getconst(&v, nfcx_sym_name(sym));
-  return v;
+  return nfcx_out(v);
 }
 static inline int mrb_cv_defined(mrb_state *M, mrb_value mod, mrb_sym sym) {
   mrb_value v;
@@ -500,11 +506,11 @@ static inline int mrb_cv_defined(mrb_state *M, mrb_value mod, mrb_sym sym) {
 }
 static inline int mrb_class_defined(mrb_state *M, const char *name) { (void)M; return mrbbc_const_defined(name); }
 /* hashes: new, keys, and the value of a key (equal keys by value: integers, strings, symbols, nil, booleans) */
-static inline mrb_value mrb_hash_new_capa(mrb_state *M, mrb_int capa) { mrb_value v; (void)M; mrbbc_hash_new(&v, (long)capa); return v; }
+static inline mrb_value mrb_hash_new_capa(mrb_state *M, mrb_int capa) { mrb_value v; (void)M; mrbbc_hash_new(&v, (long)capa); return nfcx_out(v); }
 static inline mrb_value mrb_hash_keys(mrb_state *M, mrb_value h) {
   long n = mrbbc_hash_size(&h), i;
   mrb_value keys = mrb_ary_new_capa(M, n > 0 ? n : 1);
-  for (i = 0; i < n; i++) { mrb_value k; mrbbc_hash_key(&k, &h, i); mrb_ary_push(M, keys, k); }
+  for (i = 0; i < n; i++) { mrb_value k; mrbbc_hash_key(&k, &h, i); mrb_ary_push(M, keys, nfcx_out(k)); }
   return keys;
 }
 static inline int nfcx_eq(mrb_value a, mrb_value b) {
@@ -523,7 +529,8 @@ static inline mrb_value mrb_hash_get(mrb_state *M, mrb_value h, mrb_value key) {
   for (i = 0; i < n; i++) {
     mrb_value k;
     mrbbc_hash_key(&k, &h, i);
-    if (nfcx_eq(k, key)) { mrb_value v; mrbbc_hash_val(&v, &h, i); return v; }
+    nfcx_out(k);
+    if (nfcx_eq(k, key)) { mrb_value v; mrbbc_hash_val(&v, &h, i); return nfcx_out(v); }
   }
   return mrb_nil_value();
 }
@@ -535,7 +542,7 @@ static inline mrb_value mrb_float_value(mrb_state *M, double d) {
   (void)M;
   memcpy(&bits, &d, sizeof bits);
   mrbbc_flt_new(&v, bits);
-  return v;
+  return nfcx_out(v);
 }
 static inline double nfcx_float_of(mrb_value v) {
   long long bits = mrbbc_flt_bits(&v);
@@ -580,7 +587,7 @@ static inline mrb_value nfcx_funcall_raw(mrb_state *M, mrb_value recv, mrb_sym s
   }
   mrbbc_user_call(id, &ret, vec, &blk, (long)argc);
   if (vec != small) free(vec);
-  return ret;
+  return nfcx_out(ret);
 }
 #ifdef NFCX_MRUBY_CXX_EXCEPTION
 /* the exception object of an error the runtime's protection caught (below) */
@@ -676,9 +683,9 @@ inline mrb_value mrb_funcall(mrb_state *M, mrb_value recv, const char *name, mrb
   va_end(ap);
 }
 
-/* GC arena and assertions: the runtime's collector is precise on its own frames, so the arena is a no-op here */
-static inline int mrb_gc_arena_save(mrb_state *M) { (void)M; return 0; }
-static inline void mrb_gc_arena_restore(mrb_state *M, int idx) { (void)M; (void)idx; }
+/* GC arena (mrbbc_arena_keep: a counting runtime releases what the native was given since the save) and assertions */
+static inline int mrb_gc_arena_save(mrb_state *M) { (void)M; return (int)mrbbc_arena_save(); }
+static inline void mrb_gc_arena_restore(mrb_state *M, int idx) { (void)M; mrbbc_arena_restore(idx); }
 #define mrb_assert(x) ((void)0)
 
 /* identity */
