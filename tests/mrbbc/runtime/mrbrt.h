@@ -193,6 +193,8 @@ void mrbbc_rc_inc_word(MRBBC_WORD w);
  * call that wrote the register (old: the word before the call). */
 void mrbbc_rc_store_word(void *slot, MRBBC_WORD w);
 void mrbbc_rc_after_call(void *slot, MRBBC_WORD old);
+/* the same after a call of a lowered method (its result register): released even when the word is the same */
+void mrbbc_rc_after_ret(void *slot, MRBBC_WORD old);
 #endif
 /* The counts a frame's slots hold, released when it is left (the lowering's --rc-counts; keep: a heap frame's locals). */
 void mrbbc_rc_leave(MrbbcGCFrame *f, long keep);
