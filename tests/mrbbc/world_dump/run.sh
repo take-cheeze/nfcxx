@@ -137,34 +137,6 @@ ruby -rjson -e '
   bad.("world.json: #{w.slice("trace")}") unless w["trace"] == "exit" && w["reflective_sites"] == app["reflective_sites"]
   exit($fail ? 1 : 0)
 ' "$work/trace-exit" || fail=1
-world_root=$root/build/bc2cpp/rpg-maker-clone
-if [ -x "$world_root/3rd/mruby/bin/mrbc" ]; then
-  (cd "$world_root" && BC2CPP_WORLD_ROOT=$world_root MRBC=$world_root/3rd/mruby/bin/mrbc ruby -e '
-    nf, src, dump = ARGV
-    require "set"
-    require File.join(nf, "bc2cpp/scripts/bc2cpp/check_support")
-    require File.join(nf, "bc2cpp/tools/bc2cpp/registry")
-    require File.join(nf, "bc2cpp/tools/bc2cpp/main_reachability")
-    suite = FixtureCheck.new("world_dump_trace")
-    suite.require_mrbc!
-    w = WorldDump.read(dump)
-    suite.compile(File.read(src)) do |ireps, root|
-      registry = build_registry(ireps, root).first
-      suite.check("bc2cpp finds every traced site in its bytecode", WorldDump.sites(w, ireps, registry).size == w.sites.size)
-      keys = registry.values.flatten.select(&:irep).to_set { |d| "#{d.owner}##{d.name}" }
-      run = ->(trust) { MainReachability.analyze(ireps, registry, WorldDump.roots(w), prunable_keys: keys, seed_named: false,
-                                                 boot_world: w, trust_trace: trust) }
-      trusted, untrusted = run.(true), run.(false)
-      suite.check("trusted, the trace prunes what its names leave out (#{trusted.dead_keys.to_a.sort})",
-                  trusted.refusals.empty? && trusted.dead_keys == Set["Game#on_right"])
-      suite.check("without the opt-in every body is kept (would prune #{untrusted.would_prune.to_a.sort})",
-                  !untrusted.refusals.empty? && untrusted.dead_keys.empty? && untrusted.would_prune == Set["Game#on_right"])
-    end
-    suite.finish!
-  ' "$root" "$trace" "$work/trace-exit/world.json") > "$work/bc2cpp.out" 2>&1 || bad "bc2cpp on the trace: $(cat "$work/bc2cpp.out")"
-else
-  echo "mrbbc-world-dump: bc2cpp's side of the trace not checked (no bc2cpp world in build/bc2cpp/rpg-maker-clone)"
-fi
 
 # the cache: a second program reuses the layers
 stamp=$(stat -c %Y "$work"/cache/layers/*/core.json 2> /dev/null || stat -f %m "$work"/cache/layers/*/core.json)

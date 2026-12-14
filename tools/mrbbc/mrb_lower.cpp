@@ -295,6 +295,15 @@ struct SpecState {
 // child ireps that a TDEF defines) and the blocks (the child ireps that a BLOCK makes), numbered in the order they are
 // found, the names the program defines, and the function definitions written so far.
 struct Shared {
+  // CALL_INLINE (emit_inline_call): a method number -> its decoded, eligible straight-line body (InlCallee), or the number
+  // known not to be a candidate (inl_no)
+  struct InlCallee {
+    const mrb::Irep *body = nullptr;
+    std::vector<mrb::Insn> insns;
+    long len = 0;
+  };
+  std::map<int, InlCallee> inl_ok;
+  std::set<int> inl_no;
   // --world-methods: the instance ancestors the boot recorded for each named class (the class first, in method-resolution order).
   // has_world says the table was given; then the chain of an owner is this one, not the program's superclasses.
   std::set<const mrb::Irep *> singleton_bodies;  // the method bodies of def self.name (SDEF): self is the class, not an instance
@@ -661,14 +670,14 @@ struct Ctx {
   void line(const std::string &s) { body << "  " << s << "\n"; }
 
   // The address of R(i): the frame's slot i, defined by the prologue as the register kFirstReg + i (the emitter names
-  // registers by number only), checked against the irep's register count.
-  // With a register map (inlining), R(i) is the frame's slot regmap[i]; nothing sets it yet, so R(i) is slot i.
+  // registers by number only), checked against the irep's register count. With a register map (inlining), R(i) is the
+  // frame's slot regmap[i], unchecked: a callee may name more registers than the caller.
   std::string reg(unsigned i) const {
+    if (regmap != nullptr) { i = (*regmap)[i]; return "%" + std::to_string(kFirstReg + static_cast<int>(i)); }
     if (i >= nregs) {
       throw std::runtime_error("malformed: register R(" + std::to_string(i) + ") at pc " + std::to_string(pc) +
                                " is past the frame's " + std::to_string(nregs) + " registers");
     }
-    if (regmap != nullptr) i = (*regmap)[i];
     return "%" + std::to_string(kFirstReg + static_cast<int>(i));
   }
   // i when name is reg(i), else -1
@@ -729,6 +738,8 @@ bool g_no_flt_inline = false;
 bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
 bool g_send_ic_inline = true;
+// CALL_INLINE (emit_inline_call): a direct-bound call of a straight-line callee is lowered as its body, in the caller's frame
+bool g_inline_calls = true;
 // RT_DIRECT: the runtime's state the commonest steps touch is read and written by name (mrbbc_rt_*, mrbrt.h): a method's
 // frame is linked (ENTER_INLINE) and unlinked (root_frame) in place, a pending exit is a load (emit_unwind_check), and the
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
@@ -795,14 +806,28 @@ std::string word_is_int(Ctx &c, const std::string &w) {
 
 // Type facts (type_facts, above lower_irep): what the lowering has proved of a register's value before an instruction.
 // kTySmall is a small integer (the layout's unboxed one: the low bit set in a word layout, the tag MRBBC_INT in layout 16),
-// kTyInt any Integer (a small one, a boxed one or a Bignum), kTyFlt a Float, kTyBool true or false, kTyArr an Array of
-// exactly class Array (an ARRAY literal, the only producer; see exact_core_prepare). From kTyObj on, a
+// kTyInt any Integer (a small one, a boxed one or a Bignum), kTyFlt a Float, kTyBool true or false, kTyArr/kTyStr/kTyHsh/kTyRng
+// an exact instance of Array/String/Hash/Range (a literal, the only producer; see exact_core_prepare). From kTyObj on, a
 // program class's instance (ty_inst) or class object (ty_cls), by the class's index in g_fact_classes. 0 (kTyNone) is
 // nothing proved.
-enum TyK : int { kTyNone = 0, kTyInt = 1, kTySmall = 2, kTyFlt = 3, kTyBool = 4, kTyArr = 5, kTyObj = 8 };
+enum TyK : int {
+  kTyNone = 0,
+  kTyInt = 1,
+  kTySmall = 2,
+  kTyFlt = 3,
+  kTyBool = 4,
+  kTyArr = 5,
+  kTyStr = 6,
+  kTyHsh = 7,
+  kTyRng = 8,
+  kTyObj = 10
+};
 bool ty_can_flt(int k) { return k == kTyNone || k == kTyFlt; }
 bool ty_can_int(int k) { return k == kTyNone || k == kTyInt || k == kTySmall; }
 bool ty_num(int k) { return k == kTyInt || k == kTySmall || k == kTyFlt; }
+bool ty_exact_core(int k) {
+  return k == kTyInt || k == kTySmall || k == kTyFlt || k == kTyBool || k == kTyArr || k == kTyStr || k == kTyHsh || k == kTyRng;
+}
 // The classes of the receiver-class facts, by scope ("A::B"): a fact names one by its index (type_class_prepare).
 std::vector<std::string> g_fact_classes;
 int fact_class(const std::string &scope) {
@@ -825,6 +850,16 @@ bool ty_is_mod(int k) { return k >= kTyModBase; }
 // constant or a method at run time): a method body's self, a GETCONST's class object.
 std::map<const mrb::Irep *, int> g_self_fact;
 std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
+// Cross-method pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
+// - g_ivar_pool: (class_fact_id, ivar_name) -> joined TyK when all SETIVs agree and initialize assures it before escape.
+// - g_const_val_pool: bare constant name -> joined TyK when all SETCONSTs agree.
+// - g_unique_ret_fact: uniquely defined method name -> joined return TyK.
+// - g_class_ret_fact: (class_fact_id, method_name) -> joined return TyK.
+std::map<std::pair<int, std::string>, int> g_ivar_pool;
+std::set<const mrb::Irep *> g_init_ireps;
+std::map<std::string, int> g_const_val_pool;
+std::map<std::string, int> g_unique_ret_fact;
+std::map<std::pair<int, std::string>, int> g_class_ret_fact;
 // A nested class a GETMCNST of it proves (type_class_prepare): (base full name, member name) -> the member's full name,
 // when A::M is a program class with an exact chain and M is assigned nowhere (A's own M wins over any ancestor's). A
 // GETMCNST in type_facts threads a cls fact through it from a class or module base fact.
@@ -843,6 +878,29 @@ std::map<int, const mrb::Irep *> g_cf_body_of;    // a method number -> its body
 // kCoreSuper's). g_subclass_unknown: some class the gate refuses, which may be a subclass of any class.
 std::map<std::string, std::vector<std::string>> g_class_chain;
 bool g_subclass_unknown = false;
+
+int ty_inst_join(int a, int b) {
+  if (a == b) return a;
+  const int ida = (a - kTyObj) / 2, idb = (b - kTyObj) / 2;
+  if (ida < 0 || idb < 0 || static_cast<std::size_t>(ida) >= g_fact_classes.size() ||
+      static_cast<std::size_t>(idb) >= g_fact_classes.size())
+    return static_cast<int>(kTyNone);
+  const auto ca = g_class_chain.find(g_fact_classes[static_cast<std::size_t>(ida)]);
+  const auto cb = g_class_chain.find(g_fact_classes[static_cast<std::size_t>(idb)]);
+  if (ca == g_class_chain.end() || cb == g_class_chain.end()) return static_cast<int>(kTyNone);
+  const std::set<std::string> in_b(cb->second.begin(), cb->second.end());
+  for (const std::string &s : ca->second) {
+    if (in_b.count(s) != 0) return ty_inst(fact_class(s));
+  }
+  return static_cast<int>(kTyNone);
+}
+
+int ty_join(int a, int b) {
+  if (a == b) return a;
+  if ((a == kTySmall && b == kTyInt) || (a == kTyInt && b == kTySmall)) return static_cast<int>(kTyInt);
+  if (ty_is_inst(a) && ty_is_inst(b)) return ty_inst_join(a, b);
+  return static_cast<int>(kTyNone);
+}
 // The core classes the runtime defines before the program, with their superclass ("" for BasicObject): ClassWorld::NATIVE
 // (class_world.rb). A program may reopen one, or name it as a superclass; any other external superclass is refused.
 const std::map<std::string, std::string> kCoreSuper = {
@@ -5211,6 +5269,11 @@ bool static_dyn_computed(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
 void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
   g_const_fact.clear();
+  g_ivar_pool.clear();
+  g_init_ireps.clear();
+  g_const_val_pool.clear();
+  g_unique_ret_fact.clear();
+  g_class_ret_fact.clear();
   g_new_safe = false;
   g_visibility_used = false;
   g_class_chain.clear();
@@ -5552,12 +5615,19 @@ int freeze_fold_answer(const Shared &sh, const mrb::Irep &irep, const mrb::Insn 
   const int kr = rf->second;
   if (name == "nil?") return kr != kTyNone ? 0 : -1;
   if (name == "frozen?") return kr == kTyBool ? 1 : -1;
-  if (!ty_is_inst(kr)) return -1;
   const auto af = facts.find(in.args.at(0) + 1);
   if (af == facts.end() || !ty_is_cls(af->second)) return -1;
-  const auto c1 = g_class_chain.find(g_fact_classes.at(static_cast<std::size_t>((kr - kTyObj) / 2)));
   const auto c2 = g_class_chain.find(g_fact_classes.at(static_cast<std::size_t>((af->second - kTyObj - 1) / 2)));
-  if (c1 == g_class_chain.end() || c2 == g_class_chain.end()) return -1;
+  if (c2 == g_class_chain.end()) return -1;
+  if (ty_exact_core(kr)) {
+    const std::string &target = c2->first;
+    if (kCoreSuper.count(target) == 0 && target != "Kernel" && target != "Comparable" && target != "Enumerable")
+      return 0;
+    return -1;
+  }
+  if (!ty_is_inst(kr)) return -1;
+  const auto c1 = g_class_chain.find(g_fact_classes.at(static_cast<std::size_t>((kr - kTyObj) / 2)));
+  if (c1 == g_class_chain.end()) return -1;
   const auto has = [](const std::vector<std::string> &ch, const std::string &x) { return std::find(ch.begin(), ch.end(), x) != ch.end(); };
   if (name != "instance_of?" && has(c1->second, c2->first)) return 1;
   if (has(c2->second, c1->first)) return -1;  // C is C1 or a descendant of it: the answer depends on the object
@@ -5738,6 +5808,251 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
   if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;
   if (!g_direct_static_sends && !has_blk && bp.rest == 0 && !bp.blk) return -1;
   return m;
+}
+
+// CALL_INLINE (docs/notes/bc2cpp-unported-rules.md, codegen_call_inline.rb): a direct-bound call of a straight-line callee
+// is lowered as its body, in the caller's frame, instead of being called. The callee's registers are mapped into the
+// caller's frame (Ctx::regmap): the receiver and the argument registers are the call's own registers (no copies), the
+// callee's other registers are appended past the caller's own (one slot of kV() per register, scanned by the collector as
+// the frame's other slots are). The callee must be branchy register code only: no calls, no blocks, no rescue, no
+// constants, at most kInlineCallMaxInsns instructions past its ENTER, and every jump inside its own body.
+constexpr int kInlineCallMaxInsns = 24;
+bool esc_blocked(const EscPlan &p, std::size_t pc);  // defined after EscPlan
+
+// The eligible, decoded body of a method number m, or nullptr. Cached: the decode and the check are done once per method.
+const Shared::InlCallee *inline_callee(Shared &sh, int m) {
+  if (sh.inl_no.count(m) != 0) return nullptr;
+  const auto found = sh.inl_ok.find(m);
+  if (found != sh.inl_ok.end()) return &found->second;
+  auto refute = [&sh, m]() -> const Shared::InlCallee * { sh.inl_no.insert(m); return nullptr; };
+  const mrb::Irep *body = method_body(sh, m);
+  if (body == nullptr || !body->catches.empty() || !body->reps.empty()) return refute();
+  if (sh.method_ids.count(body) == 0 && sh.dm_bodies.count(body) == 0) return refute();
+  std::vector<mrb::Insn> insns;
+  try {
+    insns = mrb::decode_iseq(*body);
+  } catch (const std::exception &) {
+    return refute();
+  }
+  if (insns.empty() || insns[0].op != mrb::OP_ENTER) return refute();
+  Params lp;
+  if (!body_params(*body, lp)) return refute();
+  if (lp.rest != 0 || lp.kd != 0 || lp.kdict || lp.blk || lp.noblock) return refute();
+  int count = 0, returns = 0;
+  std::set<std::size_t> pcs;
+  for (const auto &in : insns) pcs.insert(in.pc);
+  for (const auto &in : insns) {
+    if (in.op == mrb::OP_EXT1 || in.op == mrb::OP_EXT2 || in.op == mrb::OP_EXT3 || in.op == mrb::OP_ENTER) continue;
+    ++count;
+    if (count > kInlineCallMaxInsns) return refute();
+    switch (in.op) {
+      case mrb::OP_NOP: case mrb::OP_MOVE:
+      case mrb::OP_LOADL: case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI16: case mrb::OP_LOADI32:
+      case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3:
+      case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6: case mrb::OP_LOADI_7:
+      case mrb::OP_LOADSYM: case mrb::OP_LOADNIL: case mrb::OP_LOADSELF: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
+      case mrb::OP_GETIV: case mrb::OP_SETIV: case mrb::OP_GETIDX: case mrb::OP_GETIDX0: case mrb::OP_SETIDX:
+      case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_ADDI: case mrb::OP_SUBI:
+      case mrb::OP_EQ: case mrb::OP_LT: case mrb::OP_LE: case mrb::OP_GT: case mrb::OP_GE:
+      case mrb::OP_JMP: case mrb::OP_JMPIF: case mrb::OP_JMPNOT: case mrb::OP_JMPNIL:
+      case mrb::OP_RETURN:
+        break;
+      default:
+        return refute();
+    }
+    if (in.op == mrb::OP_RETURN) ++returns;
+    if (in.op == mrb::OP_LOADL) {
+      const mrb::Pool &k = pool_at(*body, in.args.at(1), in.pc);
+      std::int64_t value = 0;
+      if (k.kind != mrb::Pool::Kind::Int &&
+          !(k.kind == mrb::Pool::Kind::BigInt && bigint_value(k, value)))
+        return refute();
+    }
+    if (in.op == mrb::OP_LOADSYM) {
+      const std::string &name = sym_at(*body, in.args.at(1), in.pc);
+      if (name.find('\0') != std::string::npos) return refute();
+    }
+    if (in.op == mrb::OP_JMP) {
+      if (pcs.count(jump_target(in, s16(in.args.at(0)))) == 0) return refute();
+    } else if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) {
+      if (pcs.count(jump_target(in, s16(in.args.at(1)))) == 0) return refute();
+    }
+  }
+  if (returns == 0) return refute();
+  Shared::InlCallee e;
+  e.body = body;
+  e.insns = std::move(insns);
+  e.len = lp.len();
+  auto at = sh.inl_ok.emplace(m, std::move(e)).first;
+  return &at->second;
+}
+
+// The direct-bound call lowered as the callee's body: the value goes to R[a]. Returns false when the callee is not a
+// candidate for this call (the call is left to dispatch).
+bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsigned a, unsigned recv, unsigned n,
+                      const mrb::Insn &in) {
+  if (!g_inline_calls || m < 0) return false;
+  const Shared::InlCallee *e = inline_callee(sh, m);
+  if (e == nullptr) return false;
+  if (e->len != static_cast<long>(n)) return false;  // every parameter given (no rest, no keyword, no optional asked)
+  if (c.spec_name == name || c.fret_meth || c.fret_acc) return false;  // the site's convention is not the caller's
+  if (c.esc != nullptr && esc_blocked(*c.esc, c.pc)) return false;  // the escape plan knows this call; leave it to it
+  const mrb::Irep &body = *e->body;
+  const unsigned params = static_cast<unsigned>(e->len);
+  const unsigned extras = body.nregs > params + 1 ? static_cast<unsigned>(body.nregs) - params - 1 : 0;
+  std::string slot;
+  if (extras != 0) {
+    slot = c.uniq();
+    c.add_slot(slot, kV() * extras);
+  }
+  std::vector<unsigned> map(body.nregs);
+  map[0] = recv;
+  for (unsigned j = 1; j <= params; ++j) map[j] = a + j;
+  for (unsigned j = 0; j < extras; ++j) {
+    map[params + 1 + j] = static_cast<unsigned>(c.next++ - kFirstReg);
+    c.line("(let %" + std::to_string(c.next - 1) + " (ptr unsigned_char) (offset $\"" + slot + "\" " + num(kV() * j) + "))");
+  }
+  const std::string done = done_label(c);
+  std::map<std::size_t, std::string> labels;  // the labels of the inlined body's jumps, by the pc of the target
+  auto label_of = [&labels, &c](std::size_t pc) {
+    auto at = labels.find(pc);
+    if (at != labels.end()) return at->second;
+    const std::string l = done_label(c);
+    labels.emplace(pc, l);
+    return l;
+  };
+  const std::string dst = c.reg(a);
+  c.regmap = &map;
+  const std::size_t synth = static_cast<std::size_t>(in.pc) * 131072 + 1;
+  std::size_t synth_i = 0;
+  for (const mrb::Insn &q : e->insns) {
+    const auto &x = q.args;
+    if (q.op == mrb::OP_EXT1 || q.op == mrb::OP_EXT2 || q.op == mrb::OP_EXT3 || q.op == mrb::OP_ENTER) continue;
+    c.pc = synth + synth_i++;
+    const auto lab = labels.find(q.pc);
+    if (lab != labels.end()) c.line("(label " + lab->second + ")");
+    switch (q.op) {
+      case mrb::OP_NOP:
+        break;
+      case mrb::OP_MOVE:
+        c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[1]) + ")");
+        break;
+      case mrb::OP_LOADNIL:
+        store_tag(c, c.reg(x[0]), kTagNil);
+        break;
+      case mrb::OP_LOADTRUE:
+        store_tag(c, c.reg(x[0]), kTagTrue);
+        break;
+      case mrb::OP_LOADFALSE:
+        store_tag(c, c.reg(x[0]), kTagFalse);
+        break;
+      case mrb::OP_LOADSELF:
+        c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+        break;
+      case mrb::OP_LOADI8:
+        store_int_const(c, c.reg(x[0]), x[1]);
+        break;
+      case mrb::OP_LOADINEG:
+        store_int_const(c, c.reg(x[0]), -static_cast<long long>(x[1]));
+        break;
+      case mrb::OP_LOADI16:
+        store_int_const(c, c.reg(x[0]), s16(x[1]));
+        break;
+      case mrb::OP_LOADI32: {
+        const std::uint32_t v = (x[1] << 16) + x[2];
+        store_int_const(c, c.reg(x[0]), static_cast<std::int32_t>(v));
+        break;
+      }
+      case mrb::OP_LOADI__1:
+        store_int_const(c, c.reg(x[0]), -1);
+        break;
+      case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3:
+      case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6: case mrb::OP_LOADI_7:
+        store_int_const(c, c.reg(x[0]), static_cast<long long>(q.op) - static_cast<long long>(mrb::OP_LOADI_0));
+        break;
+      case mrb::OP_LOADL: {
+        // Int or 64-bit-fitting BigInt (checked in inline_callee)
+        const mrb::Pool &k = pool_at(body, x[1], q.pc);
+        std::int64_t value = k.kind == mrb::Pool::Kind::Int ? k.i : 0;
+        if (k.kind == mrb::Pool::Kind::BigInt) bigint_value(k, value);
+        store_int_const(c, c.reg(x[0]), value);
+        break;
+      }
+      case mrb::OP_LOADSYM:
+        c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " +
+               sym_arg(sh, sym_at(body, x[1], q.pc)) + "))");
+        break;
+      case mrb::OP_GETIV: {
+        const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
+        const std::string ic = ivar_ic(sh);
+        emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
+        break;
+      }
+      case mrb::OP_SETIV: {
+        const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
+        emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
+        break;
+      }
+      case mrb::OP_GETIDX:
+      case mrb::OP_GETIDX0: {
+        const bool zero_idx = q.op == mrb::OP_GETIDX0;
+        std::string done;
+        if (ary_index_inline() && sh.defined.count("[]") == 0 && sh.native_names.count("[]") == 0) {
+          done = done_label(c);
+          emit_ary_get(c, c.reg(x[0]), c.reg(zero_idx ? x[1] : x[0]), zero_idx ? std::string() : c.reg(x[0] + 1), 0, done);
+        }
+        if (zero_idx) c.line("(eval (call void &\"mrbbc_getidx0\" " + c.reg(x[0]) + " " + c.reg(x[1]) + "))");
+        else c.line("(eval (call void &\"mrbbc_getidx_at\" " + c.reg(x[0]) + "))");
+        if (!done.empty()) c.line("(label " + done + ")");
+        break;
+      }
+      case mrb::OP_SETIDX: {
+        std::string done;
+        if (ary_index_inline() && sh.defined.count("[]=") == 0 && sh.native_names.count("[]=") == 0) {
+          done = done_label(c);
+          emit_ary_set(c, c.reg(x[0]), c.reg(x[0] + 1), c.reg(x[0] + 2), done);
+        }
+        c.line("(eval (call void &\"mrbbc_setidx\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " " + c.reg(x[0] + 2) +
+               "))");
+        if (!done.empty()) c.line("(label " + done + ")");
+        c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(x[0] + 2) + ")");
+        break;
+      }
+      case mrb::OP_ADD: emit_binary(c, kOpAdd, x[0], x[0] + 1); break;
+      case mrb::OP_SUB: emit_binary(c, kOpSub, x[0], x[0] + 1); break;
+      case mrb::OP_MUL: emit_binary(c, kOpMul, x[0], x[0] + 1); break;
+      case mrb::OP_DIV: emit_binary(c, kOpDiv, x[0], x[0] + 1); break;
+      case mrb::OP_ADDI: emit_immediate(c, kOpAdd, x[0], static_cast<long long>(x[1])); break;
+      case mrb::OP_SUBI: emit_immediate(c, kOpSub, x[0], static_cast<long long>(x[1])); break;
+      case mrb::OP_EQ: emit_binary(c, kOpEq, x[0], x[0] + 1); break;
+      case mrb::OP_LT: emit_binary(c, kOpLt, x[0], x[0] + 1); break;
+      case mrb::OP_LE: emit_binary(c, kOpLe, x[0], x[0] + 1); break;
+      case mrb::OP_GT: emit_binary(c, kOpGt, x[0], x[0] + 1); break;
+      case mrb::OP_GE: emit_binary(c, kOpGe, x[0], x[0] + 1); break;
+      case mrb::OP_JMP:
+        c.line("(goto " + label_of(jump_target(q, s16(x[0]))) + ")");
+        break;
+      case mrb::OP_JMPIF:
+        c.line("(if " + truthy(c, c.reg(x[0])) + " (then (goto " + label_of(jump_target(q, s16(x[1]))) + ")))");
+        break;
+      case mrb::OP_JMPNOT:
+        c.line("(if " + falsy(c, c.reg(x[0])) + " (then (goto " + label_of(jump_target(q, s16(x[1]))) + ")))");
+        break;
+      case mrb::OP_JMPNIL:
+        c.line("(if " + is_nil(c, c.reg(x[0])) + " (then (goto " + label_of(jump_target(q, s16(x[1]))) + ")))");
+        break;
+      case mrb::OP_RETURN:
+        c.line("(copy " + vsize() + " " + dst + " " + c.reg(x[0]) + ")");
+        c.line("(goto " + done + ")");
+        break;
+      default:
+        c.regmap = nullptr;
+        return false;
+    }
+  }
+  c.regmap = nullptr;
+  c.line("(label " + done + ")");
+  return true;
 }
 
 // The typed native's direct call (typed_direct_prepare): nfcx_shim_<symbol>(ret, self, args...) with each argument unboxed by
@@ -6384,6 +6699,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const unsigned blk_reg = block_reg(a, n, k);
   const int direct_m = dispatch && mode == SendMode::kSelf ? direct_self_target(sh, c, name, n, k, has_blk)
                        : (dispatch && mode == SendMode::kDirect && !has_blk && c.recv_pc == in.pc) ? c.recv_m : -1;
+  // CALL_INLINE: a straight-line callee is lowered as its body (no lookup, no call, no frame of its own)
+  if (dispatch && direct_m >= 0 && mode != SendMode::kSend && !has_blk && k == 0 && n != 15 &&
+      (c.esc == nullptr || !esc_blocked(*c.esc, c.pc)) && !c.fret_meth && !c.fret_acc && c.spec_name != name &&
+      emit_inline_call(c, sh, direct_m, name, a, mode == SendMode::kSelf ? 0u : a, n, in)) {
+    emit_unwind_check(c);
+    return;
+  }
   const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic && direct_m < 0;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
@@ -9078,26 +9400,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   // The meet of two instance facts: an instance of A on one path and of B on another is an instance of their lowest
   // common ancestor (single inheritance; both chains exact in the gate). unique_method_on still refuses a name with
   // more than one definition, so binding through the ancestor never skips an override.
-  auto inst_join = [](int a, int b) {
-    const int ida = (a - kTyObj) / 2, idb = (b - kTyObj) / 2;
-    if (ida < 0 || idb < 0 || static_cast<std::size_t>(ida) >= g_fact_classes.size() ||
-        static_cast<std::size_t>(idb) >= g_fact_classes.size())
-      return static_cast<int>(kTyNone);
-    const auto ca = g_class_chain.find(g_fact_classes[static_cast<std::size_t>(ida)]);
-    const auto cb = g_class_chain.find(g_fact_classes[static_cast<std::size_t>(idb)]);
-    if (ca == g_class_chain.end() || cb == g_class_chain.end()) return static_cast<int>(kTyNone);
-    const std::set<std::string> in_b(cb->second.begin(), cb->second.end());
-    for (const std::string &s : ca->second) {
-      if (in_b.count(s) != 0) return ty_inst(fact_class(s));
-    }
-    return static_cast<int>(kTyNone);
-  };
-  auto join = [&](int a, int b) {
-    if (a == b) return a;
-    if ((a == kTySmall && b == kTyInt) || (a == kTyInt && b == kTySmall)) return static_cast<int>(kTyInt);
-    if (ty_is_inst(a) && ty_is_inst(b)) return inst_join(a, b);
-    return static_cast<int>(kTyNone);
-  };
+  auto join = [&](int a, int b) { return ty_join(a, b); };
   auto kind_of = [](const Facts &f, std::uint32_t r) {
     const auto it = f.find(r);
     return it == f.end() ? static_cast<int>(kTyNone) : it->second;
@@ -9197,11 +9500,25 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       const int k = kind_of(f, in.args.at(1));
       if (k != kTyNone) f[a] = k;
       else f.erase(a);
-    } else if (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADSYM || in.op == mrb::OP_STRING ||
-               in.op == mrb::OP_FSTRING || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_GETIV || in.op == mrb::OP_GETGV) {
+    } else if (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADSYM || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_GETGV) {
       f.erase(a);  // runs no program code: only the written register changes
+    } else if (in.op == mrb::OP_GETIV) {
+      f.erase(a);
+      const auto sf = g_self_fact.find(&irep);
+      if (sf != g_self_fact.end() && g_init_ireps.count(&irep) == 0 && in.args.at(1) < irep.syms.size()) {
+        const int id = (sf->second - kTyObj) / 2;
+        const auto iv = g_ivar_pool.find({id, sym_at(irep, in.args.at(1), in.pc)});
+        if (iv != g_ivar_pool.end() && iv->second != kTyNone) f[a] = iv->second;
+      }
+    } else if (in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING) {
+      f[a] = kTyStr;
     } else if (in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) {
       f[a] = kTyArr;  // a fresh literal: exactly class Array (EXACT_CORE_ARMS)
+    } else if (in.op == mrb::OP_HASH) {
+      f[a] = kTyHsh;
+    } else if (in.op == mrb::OP_RANGE_INC || in.op == mrb::OP_RANGE_EXC) {
+      if (!ty_num(kind_of(f, a)) || !ty_num(kind_of(f, a + 1))) forget_captured();
+      f[a] = kTyRng;
     } else if (in.op == mrb::OP_NOP || in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW || in.op == mrb::OP_JMPIF ||
                in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL || in.op == mrb::OP_SETIV || in.op == mrb::OP_SETGV ||
                in.op == mrb::OP_SETUPVAR) {
@@ -9240,12 +9557,36 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       f[a] = ty_inst(id);
     } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
                in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB || in.op == mrb::OP_GETIDX || in.op == mrb::OP_SETIDX) {
+      const bool has_blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
+      const bool self_send = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
+      const int recv_k = self_send ? (g_self_fact.count(&irep) ? g_self_fact.at(&irep) : static_cast<int>(kTyNone))
+                                   : kind_of(f, a);
+      const std::string sname =
+          (in.op != mrb::OP_GETIDX && in.op != mrb::OP_SETIDX && in.args.at(1) < irep.syms.size())
+              ? sym_at(irep, in.args.at(1), in.pc)
+              : std::string();
       forget_captured();
       forget_from(a);
+      if (!has_blk && !sname.empty()) {
+        if (ty_is_inst(recv_k)) {
+          const int cid = (recv_k - kTyObj) / 2;
+          const auto cr = g_class_ret_fact.find({cid, sname});
+          if (cr != g_class_ret_fact.end() && cr->second != kTyNone) f[a] = cr->second;
+        }
+        if (f.count(a) == 0) {
+          const auto ur = g_unique_ret_fact.find(sname);
+          if (ur != g_unique_ret_fact.end() && ur->second != kTyNone) f[a] = ur->second;
+        }
+      }
     } else if (in.op == mrb::OP_GETCONST) {
       forget_captured();
       f.erase(a);
-      if (const auto cf = g_const_fact.find({&irep, in.pc}); cf != g_const_fact.end()) f[a] = cf->second;
+      if (const auto cf = g_const_fact.find({&irep, in.pc}); cf != g_const_fact.end()) {
+        f[a] = cf->second;
+      } else if (in.args.at(1) < irep.syms.size()) {
+        const auto cv = g_const_val_pool.find(sym_at(irep, in.args.at(1), in.pc));
+        if (cv != g_const_val_pool.end() && cv->second != kTyNone) f[a] = cv->second;
+      }
     } else if (in.op == mrb::OP_GETMCNST) {
       // R[a] = R[a]::member: a class or module object of the base threads to the nested class's, when the member
       // table proves it
@@ -9260,8 +9601,10 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
             f[a] = ty_cls(fact_class(it->second));
         }
       }
-    } else if (in.op == mrb::OP_STRCAT ||
-               in.op == mrb::OP_GETCV || in.op == mrb::OP_GETSV) {
+    } else if (in.op == mrb::OP_STRCAT) {
+      forget_captured();
+      f[a] = kTyStr;
+    } else if (in.op == mrb::OP_GETCV || in.op == mrb::OP_GETSV) {
       forget_captured();
       f.erase(a);
     } else if (in.op == mrb::OP_RETURN || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_RETSELF ||
@@ -9291,6 +9634,297 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     if (reached[i]) out[i] = in_facts[i];
   }
   return out;
+}
+
+// Cross-method class and value pools (CLASS_POOLS: bc2cpp's codegen_class_pools.rb):
+// - g_const_val_pool: bare constants assigned by OP_SETCONST whose sites all agree on a TyK.
+// - g_ivar_pool: (class_id, ivar) pairs assured by initialize before self escapes and whose SETIVs all agree on a TyK.
+// - g_unique_ret_fact / g_class_ret_fact: return TyK of direct-resolvable program methods.
+void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
+  g_ivar_pool.clear();
+  g_init_ireps.clear();
+  g_const_val_pool.clear();
+  g_unique_ret_fact.clear();
+  g_class_ret_fact.clear();
+  if (g_module_mode || sh.direct_disabled || g_self_fact.empty()) return;
+
+  bool no_complex = false;
+  if (sh.gems != nullptr) {
+    for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
+  }
+
+  bool ivar_safe = sh.dyn_writer < 0 && sh.native_names.count("instance_variable_set") == 0 &&
+                   sh.native_names.count("instance_variable_get") == 0 &&
+                   sh.native_names.count("remove_instance_variable") == 0;
+  std::set<std::string> blacklisted_ivars;
+  for (const auto &acc : sh.accessors) {
+    if (acc.second.second) blacklisted_ivars.insert(acc.second.first);
+  }
+  std::set<std::string> non_val_consts = {"Object", "Kernel", "BasicObject", "Numeric", "Comparable", "Enumerable",
+                                          "TRUE",   "FALSE",  "NIL",         "ARGV",    "ENV",        "STDIN",
+                                          "STDOUT", "STDERR"};
+  for (const auto &kv : kCoreSuper) non_val_consts.insert(kv.first);
+
+  std::vector<const mrb::Irep *> all;
+  std::vector<const mrb::Irep *> todo{&root};
+  while (!todo.empty()) {
+    const mrb::Irep *irep = todo.back();
+    todo.pop_back();
+    all.push_back(irep);
+    for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
+  }
+
+  for (const mrb::Irep *irep : all) {
+    const auto mn = sh.method_names.find(irep);
+    if (mn != sh.method_names.end() && mn->second == "initialize" && g_self_fact.count(irep) != 0) {
+      g_init_ireps.insert(irep);
+    }
+    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+      if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE || in.op == mrb::OP_SETMCNST) {
+        if (in.args.at(1) < irep->syms.size()) non_val_consts.insert(sym_at(*irep, in.args.at(1), in.pc));
+      } else if (in.op == mrb::OP_SETIV && in.args.at(1) < irep->syms.size()) {
+        if (g_self_fact.count(irep) == 0) blacklisted_ivars.insert(sym_at(*irep, in.args.at(1), in.pc));
+      } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND ||
+                  in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
+                 in.args.at(1) < irep->syms.size()) {
+        const std::string sname = sym_at(*irep, in.args.at(1), in.pc);
+        if (sname == "instance_variable_set" || sname == "instance_variable_get" || sname == "remove_instance_variable")
+          ivar_safe = false;
+      }
+    }
+  }
+
+  // Classes with no subclasses in g_class_chain, and ivars assured by their initialize before self escapes.
+  std::set<std::string> has_subclass;
+  for (const auto &kv : g_class_chain) {
+    for (std::size_t j = 1; j < kv.second.size(); ++j) has_subclass.insert(kv.second[j]);
+  }
+  std::map<std::pair<int, std::string>, bool> assured_ivars;
+  if (ivar_safe && !g_subclass_unknown) {
+    for (const mrb::Irep *init : g_init_ireps) {
+      const int cid = (g_self_fact.at(init) - kTyObj) / 2;
+      const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
+      if (has_subclass.count(scope) != 0 || g_class_chain.count(scope) == 0) continue;
+      std::set<std::string> seen_get;
+      for (const mrb::Insn &in : mrb::decode_iseq(*init)) {
+        if (in.op == mrb::OP_ENTER || in.op == mrb::OP_NOP || in.op == mrb::OP_MOVE || in.op == mrb::OP_LOADNIL ||
+            in.op == mrb::OP_LOADTRUE || in.op == mrb::OP_LOADFALSE || in.op == mrb::OP_LOADSYM ||
+            in.op == mrb::OP_LOADL || in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING || in.op == mrb::OP_ARRAY ||
+            in.op == mrb::OP_ARRAY2 || in.op == mrb::OP_HASH || in.op == mrb::OP_RANGE_INC ||
+            in.op == mrb::OP_RANGE_EXC || in.op == mrb::OP_GETCONST || in.op == mrb::OP_GETMCNST ||
+            in.op == mrb::OP_LOADI_0 || in.op == mrb::OP_LOADI_1 || in.op == mrb::OP_LOADI_2 ||
+            in.op == mrb::OP_LOADI_3 || in.op == mrb::OP_LOADI_4 || in.op == mrb::OP_LOADI_5 ||
+            in.op == mrb::OP_LOADI_6 || in.op == mrb::OP_LOADI_7 || in.op == mrb::OP_LOADI__1 ||
+            in.op == mrb::OP_LOADI8 || in.op == mrb::OP_LOADINEG || in.op == mrb::OP_LOADI16 ||
+            in.op == mrb::OP_LOADI32 || in.op == mrb::OP_ARGARY || in.op == mrb::OP_GETUPVAR) {
+          continue;
+        }
+        if (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) {
+          // A SEND (e.g. Foo.new) cannot pass self unless LOADSELF ran first.
+          continue;
+        }
+        if (in.op == mrb::OP_GETIV && in.args.at(1) < init->syms.size()) {
+          seen_get.insert(sym_at(*init, in.args.at(1), in.pc));
+          continue;
+        }
+        if (in.op == mrb::OP_SETIV && in.args.at(1) < init->syms.size()) {
+          const std::string iv = sym_at(*init, in.args.at(1), in.pc);
+          if (blacklisted_ivars.count(iv) == 0 && seen_get.count(iv) == 0) assured_ivars[{cid, iv}] = true;
+          continue;
+        }
+        break;
+      }
+    }
+  }
+
+  Shared scratch;
+  direct_static_prepare(scratch, root);
+
+  for (int iter = 0; iter < 3; ++iter) {
+    // 1. Constant value pools
+    std::map<std::string, int> next_consts;
+    std::set<std::string> bad_consts;
+    for (const mrb::Irep *irep : all) {
+      if (sh.pruned.count(irep) != 0) continue;
+      const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+      const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
+      for (std::size_t i = 0; i < insns.size(); ++i) {
+        const mrb::Insn &in = insns[i];
+        if (in.op != mrb::OP_SETCONST || in.args.at(1) >= irep->syms.size()) continue;
+        const std::string cname = sym_at(*irep, in.args.at(1), in.pc);
+        if (non_val_consts.count(cname) != 0 || mruby_builtin_name(cname) || bad_consts.count(cname) != 0) continue;
+        const auto rf = tf[i].find(in.args.at(0));
+        const int vk = rf == tf[i].end() ? static_cast<int>(kTyNone) : rf->second;
+        if (vk == kTyNone) {
+          bad_consts.insert(cname);
+          next_consts.erase(cname);
+          continue;
+        }
+        const auto cur = next_consts.find(cname);
+        if (cur == next_consts.end()) {
+          next_consts[cname] = vk;
+        } else {
+          const int j = ty_join(cur->second, vk);
+          if (j == kTyNone) {
+            bad_consts.insert(cname);
+            next_consts.erase(cname);
+          } else {
+            cur->second = j;
+          }
+        }
+      }
+    }
+
+    // 2. Ivar pools
+    std::map<std::pair<int, std::string>, int> next_ivars;
+    std::set<std::pair<int, std::string>> bad_ivars;
+    if (ivar_safe && !g_subclass_unknown && !assured_ivars.empty()) {
+      // Collect all SETIVs per (class_scope, ivar)
+      std::map<std::pair<std::string, std::string>, int> raw_ivars;
+      std::set<std::pair<std::string, std::string>> raw_bad;
+      for (const mrb::Irep *irep : sh.instance_defs) {
+        if (sh.pruned.count(irep) != 0 || g_self_fact.count(irep) == 0) continue;
+        const int cid = (g_self_fact.at(irep) - kTyObj) / 2;
+        const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
+        const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+        const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
+        for (std::size_t i = 0; i < insns.size(); ++i) {
+          const mrb::Insn &in = insns[i];
+          if (in.op != mrb::OP_SETIV || in.args.at(1) >= irep->syms.size()) continue;
+          const std::string iv = sym_at(*irep, in.args.at(1), in.pc);
+          if (blacklisted_ivars.count(iv) != 0) continue;
+          const auto key = std::make_pair(scope, iv);
+          if (raw_bad.count(key) != 0) continue;
+          const auto rf = tf[i].find(in.args.at(0));
+          const int vk = rf == tf[i].end() ? static_cast<int>(kTyNone) : rf->second;
+          if (vk == kTyNone) {
+            raw_bad.insert(key);
+            raw_ivars.erase(key);
+            continue;
+          }
+          const auto cur = raw_ivars.find(key);
+          if (cur == raw_ivars.end()) {
+            raw_ivars[key] = vk;
+          } else {
+            const int j = ty_join(cur->second, vk);
+            if (j == kTyNone) {
+              raw_bad.insert(key);
+              raw_ivars.erase(key);
+            } else {
+              cur->second = j;
+            }
+          }
+        }
+      }
+      for (const auto &[key, _] : assured_ivars) {
+        const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(key.first));
+        const std::string &iv = key.second;
+        int joined = kTyNone;
+        bool ok = true, any = false;
+        for (const std::string &anc : g_class_chain.at(scope)) {
+          const auto akey = std::make_pair(anc, iv);
+          if (raw_bad.count(akey) != 0) {
+            ok = false;
+            break;
+          }
+          const auto it = raw_ivars.find(akey);
+          if (it != raw_ivars.end()) {
+            joined = any ? ty_join(joined, it->second) : it->second;
+            any = true;
+            if (joined == kTyNone) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (ok && any && joined != kTyNone) next_ivars[key] = joined;
+      }
+    }
+
+    // 3. Method return facts
+    std::map<std::string, int> next_unique_ret;
+    std::map<std::pair<int, std::string>, int> next_class_ret;
+    std::map<const mrb::Irep *, int> body_ret;
+    for (const mrb::Irep *body : sh.methods) {
+      if (body == nullptr || sh.pruned.count(body) != 0 || !body->catches.empty()) continue;
+      const std::vector<mrb::Insn> insns = mrb::decode_iseq(*body);
+      const TypeFacts tf = type_facts(*body, insns, no_complex, nullptr, nullptr);
+      int rty = kTyNone;
+      bool any = false, ok = true;
+      for (std::size_t i = 0; i < insns.size() && ok; ++i) {
+        const mrb::Insn &in = insns[i];
+        int k = kTyNone;
+        if (in.op == mrb::OP_RETURN) {
+          const auto it = tf[i].find(in.args.at(0));
+          k = it == tf[i].end() ? static_cast<int>(kTyNone) : it->second;
+        } else if (in.op == mrb::OP_RETSELF) {
+          const auto sf = g_self_fact.find(body);
+          k = sf == g_self_fact.end() ? static_cast<int>(kTyNone) : sf->second;
+        } else if (in.op == mrb::OP_RETTRUE || in.op == mrb::OP_RETFALSE) {
+          k = kTyBool;
+        } else if (in.op == mrb::OP_RETNIL) {
+          k = kTyNone;
+        } else {
+          continue;
+        }
+        if (k == kTyNone) {
+          ok = false;
+          break;
+        }
+        rty = any ? ty_join(rty, k) : k;
+        any = true;
+        if (rty == kTyNone) ok = false;
+      }
+      if (ok && any && rty != kTyNone) body_ret[body] = rty;
+    }
+    auto plain_ret_name = [&](const std::string &name) {
+      if (sh.native_names.count(name) != 0 || mruby_builtin_name(name) || scratch.direct_no_bind.count(name) != 0 ||
+          sh.dyn_reader >= 0 || sh.dyn_writer >= 0)
+        return false;
+      for (const auto &al : sh.aliases) {
+        if (al.first == name || al.second == name) return false;
+      }
+      for (const auto &acc : sh.accessors) {
+        if (acc.second.first == name) return false;
+      }
+      return true;
+    };
+    for (const auto &[name, ids] : sh.methods_named) {
+      if (ids.size() == 1 && plain_ret_name(name)) {
+        const int id = ids[0];
+        if (id >= g_method_base && static_cast<std::size_t>(id - g_method_base) < sh.methods.size()) {
+          const mrb::Irep *b = sh.methods[static_cast<std::size_t>(id - g_method_base)];
+          const auto it = body_ret.find(b);
+          if (it != body_ret.end()) next_unique_ret[name] = it->second;
+        }
+      }
+    }
+    if (!g_subclass_unknown) {
+      for (const mrb::Irep *body : sh.instance_defs) {
+        if (g_self_fact.count(body) == 0 || sh.accessors.count(sh.method_ids.at(body)) != 0) continue;
+        const auto mn = sh.method_names.find(body);
+        if (mn == sh.method_names.end()) continue;
+        const std::string &mname = mn->second;
+        if (mruby_builtin_name(mname) || sh.native_names.count(mname) != 0 || sh.direct_no_bind.count(mname) != 0 ||
+            sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.top.count(mname) != 0)
+          continue;
+        const auto it = body_ret.find(body);
+        if (it == body_ret.end()) continue;
+        const int cid = (g_self_fact.at(body) - kTyObj) / 2;
+        const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
+        if (has_subclass.count(scope) != 0 || sh.methods_named[mname].size() != 1) continue;
+        next_class_ret[{cid, mname}] = it->second;
+      }
+    }
+
+    if (next_consts == g_const_val_pool && next_ivars == g_ivar_pool && next_unique_ret == g_unique_ret_fact &&
+        next_class_ret == g_class_ret_fact)
+      break;
+    g_const_val_pool = std::move(next_consts);
+    g_ivar_pool = std::move(next_ivars);
+    g_unique_ret_fact = std::move(next_unique_ret);
+    g_class_ret_fact = std::move(next_class_ret);
+  }
 }
 
 bool comparison_op(int op) {
@@ -12140,6 +12774,7 @@ struct EscPlan {
   std::map<std::size_t, std::string> pre, post;  // by instruction index
   std::map<std::size_t, EscSite> sites;           // by pc
 };
+bool esc_blocked(const EscPlan &p, std::size_t pc) { return p.sites.count(pc) != 0; }
 
 // Wider Float returns (docs/notes/mrbbc-pathb.md, "Wider Float returns"; flt_ret_wide): in a method that may give its Float
 // (flt_ret) and has no catch table, a RETURN of a temporary that a jump lands on is lowered in place at the JMPs to it and at
@@ -13580,7 +14215,11 @@ bool spec_useful(Shared &sh, const mrb::Irep &body, const std::vector<int> &tys)
       regs = {in.args.at(0), in.args.at(0) + 1};
     } else if (in.op == mrb::OP_ADDI || in.op == mrb::OP_SUBI) {
       regs = {in.args.at(0)};
-    } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && (in.args.at(2) & 0x0f) < 15) {
+    } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSEND) &&
+               in.args.size() >= 3 && (in.args.at(2) & 0x0f) < 15) {
+      regs.push_back(in.args.at(0));
+      for (std::uint32_t r = 1; r <= (in.args.at(2) & 0x0f); ++r) regs.push_back(in.args.at(0) + r);
+    } else if (in.op == mrb::OP_SSEND && (in.args.at(2) & 0x0f) < 15) {
       for (std::uint32_t r = 1; r <= (in.args.at(2) & 0x0f); ++r) regs.push_back(in.args.at(0) + r);
     }
     for (std::uint32_t r : regs) {
@@ -16105,8 +16744,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
-        const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
         const int direct_m = direct_self_target(sh, c, name, n, k, in.op == mrb::OP_SSENDB);
+        // CALL_INLINE: a straight-line callee is lowered as its body (no lookup, no call, no frame of its own)
+        if ((c.esc == nullptr || !esc_blocked(*c.esc, c.pc)) && k == 0 && n != 15 && in.op != mrb::OP_SSENDB &&
+            !c.fret_meth && !c.fret_acc && c.spec_name != name &&
+            emit_inline_call(c, sh, direct_m, name, x[0], /* recv */ 0, n, in)) {
+          emit_unwind_check(c);
+          break;
+        }
+        const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
         bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
         if (g_shared_dispatch && g_no_ic && direct_m < 0) {
@@ -19797,6 +20443,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
+  g_inline_calls = !options.no_inline_calls;
   g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
@@ -19917,6 +20564,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
     name_methods(sh);
     call_facts_prepare(sh, module.root);
   }
+  class_pools_prepare(sh, module.root);
   bool no_complex = false;
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
@@ -19929,6 +20577,9 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       case kTyFlt: return "flt";
       case kTyBool: return "bool";
       case kTyArr: return "exact:Array";
+      case kTyStr: return "exact:String";
+      case kTyHsh: return "exact:Hash";
+      case kTyRng: return "exact:Range";
       default: break;
     }
     if (ty_is_mod(k)) return std::string("mod:") + g_fact_classes.at(static_cast<std::size_t>(k - kTyModBase));
@@ -20194,6 +20845,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
+  g_inline_calls = !options.no_inline_calls;
   g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
@@ -20215,6 +20867,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   type_class_prepare(sh, module.root);
   name_methods(sh);
   if (options.call_facts) call_facts_prepare(sh, module.root);
+  class_pools_prepare(sh, module.root);
   if (options.trace_reflection) trace_reflection_sites(sh);
   esc_prepare(sh);
   stk_prepare(sh, root);
