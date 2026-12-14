@@ -2133,7 +2133,9 @@ void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const st
   c.line("      (let " + np + " (ptr (ptr unsigned_char)) (offset " + ic + " " + std::to_string(node_off) + "))");
   c.line("      (let " + node + " (ptr unsigned_char) (load (ptr unsigned_char) " + np + "))");
   c.line("      (let " + vp + " (ptr " + w + ") (offset " + node + " " + std::to_string(val_off) + "))");
-  c.line("      " + rc_count(vw) + "(store " + w + " " + vp + " " + vw + ")");
+  // (counting: the node's old value is released, as mrbbc_setiv_ic's store does)
+  if (g_rc_counts) c.line("      " + rc_count(vw) + "(eval (call void &\"mrbbc_rc_store_word\" " + vp + " " + vw + "))");
+  else c.line("      (store " + w + " " + vp + " " + vw + ")");
   c.line("      (goto " + done + ")))" + (g_rt_direct ? "" : "))") + "))");
   c.line(call);
   c.line("(label " + done + ")");
@@ -6378,9 +6380,11 @@ std::string expand_copies(Ctx &c, const std::string &body) {
 // Register overwrites under --rc-counts: the frame's registers hold counted values (mrbbc_rc_leave releases what they hold
 // at the end), so a store into a register releases the value it replaces (mrbbc_rc_store_word), and a call that writes a
 // register (its first argument) releases the old value when the word changed (mrbbc_rc_after_call; a callee that left the
-// register alone keeps its count). root_frame marks the body with `(rc_body BASE BYTES)`: the frame's base and the bytes of
-// its registers. Only the body is rewritten: the prologue fills registers that held nothing yet, and the exit after
-// "gc_leave" releases the frame itself. A store or call nested in a line's branch is left as it is (its count runs high).
+// register alone keeps its count; a lowered method writes its result register counted even with the same word, so
+// mrbbc_rc_after_ret releases it either way). root_frame marks the body with `(rc_body BASE BYTES)`: the frame's base and
+// the bytes of its registers and slots. Only the body is rewritten: the prologue fills registers that held nothing yet,
+// and the exit after "gc_leave" releases the frame itself. A store or call nested in a branch of a line is rewritten in
+// place.
 namespace {
 // the end of the balanced form that starts at s[at] == '('
 std::size_t form_end(const std::string &s, std::size_t at) {
@@ -6439,38 +6443,67 @@ std::string rc_overwrites(Ctx &c, const std::string &text) {
       if (y == base) off[x] = std::stol(k);
       else if (off.count(y)) off[x] = off[y] + std::stol(k);
     }
-    const std::string call = "  (eval (call void &\"mrbbc_";
-    auto own_release = [&](const char *prefix) { return line.rfind(std::string("  (eval (call void &\"") + prefix, 0) == 0; };
-    // (the runtime releases what these overwrite itself: the literal runs and the iterators' state)
-    if (line.rfind(call, 0) == 0 && !own_release("mrbbc_rc_") && !own_release("mrbbc_gc_") && !own_release("mrbbc_lit_run") &&
-        !own_release("mrbbc_it_")) {
-      std::size_t at = line.find("\" ", call.size());
+    // A call that may write a register: the runtime's (every register argument, unless it releases what it overwrites
+    // itself: the literal runs and the iterators' state) and a lowered method's (its result register, the first argument).
+    // A call nested in a branch of the line gets the same release inside that branch.
+    const std::string ev = "(eval (call void &\"";
+    std::vector<std::size_t> calls;
+    for (std::size_t at = line.find(ev); at != std::string::npos; at = line.find(ev, at + 1)) calls.push_back(at);
+    bool top_done = false;
+    for (auto it = calls.rbegin(); it != calls.rend(); ++it) {
+      const std::size_t at = *it, fe = form_end(line, at);
+      if (fe == std::string::npos) continue;
+      const std::size_t name_at = at + ev.size();
+      const std::size_t name_end = line.find('"', name_at);
+      if (name_end == std::string::npos) continue;
+      const std::string name = line.substr(name_at, name_end - name_at);
+      const bool runtime = name.rfind("mrbbc_", 0) == 0;
+      const bool lowered = name.rfind("mrb_", 0) == 0;
+      if (!runtime && !lowered) continue;
+      if (name.rfind("mrbbc_rc_", 0) == 0 || name.rfind("mrbbc_gc_", 0) == 0 || name == "mrbbc_lit_run" ||
+          name.rfind("mrbbc_it_", 0) == 0)
+        continue;
       std::vector<std::string> regs;
-      while (at != std::string::npos && at + 2 < line.size()) {
-        at += 2;
-        if (line[at] == '(') {
-          at = form_end(line, at);
-          if (at == std::string::npos) break;
-          --at;
+      const std::size_t cend = fe - 2;  // the call's ')' (the eval's is last)
+      for (std::size_t a = name_end + 1; a < cend;) {
+        if (line[a] == ' ') {
+          ++a;
           continue;
         }
-        const std::string p = token_at(line, at);
-        if (reg(p) && std::find(regs.begin(), regs.end(), p) == regs.end()) regs.push_back(p);
-        at = line.find(' ', at);
-        if (at != std::string::npos) --at;
-      }
-      if (!regs.empty()) {
-        std::vector<std::string> olds;
-        for (const auto &p : regs) {
-          olds.push_back(c.fresh());
-          out << "  (let " << olds.back() << " " << w << " (load " << w << " " << p << "))\n";
+        if (line[a] == '(') {
+          a = form_end(line, a);
+          if (a == std::string::npos || lowered) break;
+          continue;
         }
-        out << line << "\n";
-        for (std::size_t k = 0; k < regs.size(); ++k)
-          out << "  (eval (call void &\"mrbbc_rc_after_call\" " << regs[k] << " " << olds[k] << "))\n";
-        continue;
+        const std::string p = token_at(line, a);
+        if (p.empty()) break;
+        if (reg(p) && std::find(regs.begin(), regs.end(), p) == regs.end()) regs.push_back(p);
+        if (lowered) break;
+        a += p.size();
       }
+      if (regs.empty()) continue;
+      std::vector<std::string> olds;
+      for (std::size_t k = 0; k < regs.size(); ++k) olds.push_back(c.fresh());
+      // a lowered method writes its result counted, even the word the register held (`self` of a method returning self)
+      const std::string release_fn = lowered ? "mrbbc_rc_after_ret" : "mrbbc_rc_after_call";
+      if (at == 2 && line.rfind("  (eval", 0) == 0) {
+        for (std::size_t k = 0; k < regs.size(); ++k)
+          out << "  (let " << olds[k] << " " << w << " (load " << w << " " << regs[k] << "))\n";
+        std::string after;
+        for (std::size_t k = 0; k < regs.size(); ++k)
+          after += "  (eval (call void &\"" + release_fn + "\" " + regs[k] + " " + olds[k] + "))\n";
+        out << line << "\n" << after;
+        top_done = true;
+        break;
+      }
+      std::string pre, post;
+      for (std::size_t k = 0; k < regs.size(); ++k) {
+        pre += "(let " + olds[k] + " " + w + " (load " + w + " " + regs[k] + ")) ";
+        post += " (eval (call void &\"" + release_fn + "\" " + regs[k] + " " + olds[k] + "))";
+      }
+      line = line.substr(0, at) + pre + line.substr(at, fe - at) + post + line.substr(fe);
     }
+    if (top_done) continue;
     const std::string st = "(store " + w + " ";
     for (std::size_t at = line.find(st); at != std::string::npos; at = line.find(st, at + 1)) {
       const std::string p = token_at(line, at + st.size());
@@ -6643,7 +6676,8 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
     }
   }
-  if (g_rc_counts && g_value_bytes != 16) out << "  (rc_body " << base << " " << kV() * frame_regs << ")\n";  // (rc_overwrites)
+  // (rc_overwrites; the slots after the registers hold counted values too: the argument vectors and temporaries)
+  if (g_rc_counts && g_value_bytes != 16) out << "  (rc_body " << base << " " << kV() * (frame_regs + slot_values(c)) << ")\n";
   std::istringstream in(body);
   std::string line;
   const std::string ret = "(return)", leave = "(goto \"gc_leave\")";
