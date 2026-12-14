@@ -1333,21 +1333,21 @@ static char *ir_layout_field_type(a_type_ptr t)
   }
   if (s->kind == tk_union) {
     /* (union-of SIZE ALIGN ALT...): the members' types, overlapping at the union's offset. The checker requires none
-       of its bytes (the active member is not known statically), but each member's subobjects may be borrowed there. */
+       of its bytes (the active member is not known statically), but each member's subobjects may be borrowed there.
+       A member the checker does not describe (a bit-field, an __int128, a struct without a record) is left out: an
+       alternative only permits borrows of its subobjects, so a borrow of that member is refused, not accepted. */
     unsigned long long usz = ir_size_of(s), ual = ir_align_of(s);
     a_field_ptr m;
     char *alts = (char *)"";
-    int n = 0;
     if (usz == 0 || usz > 4096 || ual == 0 || usz % ual != 0) return NULL;
     for (m = s->variant.class_struct_union.field_list; m != NULL; m = m->next) {
       char *mt;
-      if (m->is_bit_field || m->offset != 0) return NULL;
-      if (m->is_optimized_empty_class) continue;
-      if ((mt = ir_layout_field_type(m->type)) == NULL) return NULL;
+      if (m->offset != 0) return NULL;
+      if (m->is_bit_field || m->is_optimized_empty_class) continue;
+      if ((mt = ir_layout_field_type(m->type)) == NULL) continue;
       alts = ir_fmt("%s %s", alts, mt);
-      n++;
     }
-    return n == 0 ? NULL : ir_fmt("(union-of %llu %llu%s)", usz, ual, alts);
+    return ir_fmt("(union-of %llu %llu%s)", usz, ual, alts);
   }
   if (s->kind != tk_integer && s->kind != tk_float) return NULL;
   txt = ir_capture_type(s, 1);
@@ -1374,8 +1374,11 @@ static int ir_layout_deps(a_type_ptr t, char **deps, int *ndeps)
     if (*ndeps >= 256) return 0;
     deps[(*ndeps)++] = ir_capture_type(s, 1);
   } else if (s->kind == tk_union) {
+    /* only the members its (union-of ...) lists */
     for (m = s->variant.class_struct_union.field_list; m != NULL; m = m->next)
-      if (!m->is_optimized_empty_class && !ir_layout_deps(m->type, deps, ndeps)) return 0;
+      if (!m->is_bit_field && !m->is_optimized_empty_class && ir_layout_field_type(m->type) != NULL &&
+          !ir_layout_deps(m->type, deps, ndeps))
+        return 0;
   }
   return 1;
 }
@@ -1393,9 +1396,9 @@ static int ir_is_base_storage(a_class_type_supplement_ptr extra, a_field_ptr f);
    <baseN> at its offset, with its own record, as any struct field; an empty base takes no bytes and is not listed. A
    union is a (union-of ...) field (ir_layout_field_type), named <unionN> when it is anonymous: the checker requires
    none of its bytes, as for padding, since the active member is not known statically, and a member's subobjects may be
-   borrowed at the union's offset. Refused: a virtual base, a bit-field, another member without a name, a union with a
-   member the checker does not describe, and a base whose tail padding a derived member reuses (EDG's copy of a non-POD
-   base without it, which is not the base's own type). */
+   borrowed at the union's offset (a member the checker does not describe is left out of it). Refused: a virtual base,
+   a bit-field, another member without a name, and a base whose tail padding a derived member reuses (EDG's copy of a
+   non-POD base without it, which is not the base's own type). */
 static int ir_layout_record(a_type_ptr s)
 {
   a_class_type_supplement_ptr extra = s->variant.class_struct_union.extra_info;

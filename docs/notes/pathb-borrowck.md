@@ -438,7 +438,9 @@ union's offset (an alternative larger than the union is an error). No byte of it
 whole-object borrow treats the union's bytes as padding, since the active member is not known
 statically. Each alternative's struct subobjects are declared at the union's offset, so a borrow of
 one of them matches, and requires that alternative's own fields
-(`tests/pathb-borrow/layouts/union_of_*.ir`).
+(`tests/pathb-borrow/layouts/union_of_*.ir`). The list may be empty: the C++ frontend leaves out a
+member it does not describe (a bit-field, an `__int128`, a struct without a record), so a borrow of
+that member there is refused (`union_of_omitted.ir`).
 
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
@@ -472,8 +474,8 @@ offset, with its own record, as the record of the struct that derives from it. A
 takes no bytes and is not listed. A union member is a `(union-of ...)` field of its members' types,
 named `<unionN>` when the union is anonymous; this is how `std::string`'s inline buffer and
 `std::vector<T>::_Temporary_value`'s storage for a `T` are described. A struct with a virtual base, a
-bit-field, a `long double` member, an unnamed member other than a union, a union with a member that is
-not described, or two members of one name (a lambda's captured pack) gets none, and the checker keeps
+bit-field, a `long double` member, an unnamed member other than a union, or two members of one name
+(a lambda's captured pack) gets none, and the checker keeps
 requiring all of its bytes. So does a base whose tail padding a derived member reuses (EDG's copy of
 the base without it), since that copy is not the base's own object. Distinct types that
 print under one name, such as a local struct in each instance of a function template, share a

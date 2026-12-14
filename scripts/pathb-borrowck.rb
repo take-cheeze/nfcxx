@@ -231,10 +231,10 @@ class BorrowLayouts
               objects: (0...count).flat_map { |i| elem[:objects].map { |o, t| [i * n + o, t] } }}
     end
     if head(ty) == 'union-of'
-      # (union-of SIZE ALIGN ALT...): alternatives overlapping at offset 0. No byte is required (the active member
+      # (union-of SIZE ALIGN ALT...): zero or more alternatives overlapping at offset 0. No byte is required (the active member
       # is not known statically, so the bytes are padding to a whole-object borrow), but each alternative's
       # subobjects may be borrowed, and such a borrow requires that alternative's own fields.
-      raise @bad, 'semantic union field type' unless ty.length >= 4
+      raise @bad, 'semantic union field type' unless ty.length >= 3
       size = number(ty[1])
       align = number(ty[2])
       unless size > 0 && size <= 4096 && align > 0 && align <= 4096 && (align & (align - 1)) == 0 && size % align == 0
