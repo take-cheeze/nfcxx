@@ -369,8 +369,14 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
           if (mrb_type(v) != MRB_TT_STRING) nfcx_type_error(v, "String");
           out = va_arg(ap, const char **);
           if (c == 's') len = va_arg(ap, mrb_int *);
-          /* The native frame roots v. Only z requires a NUL terminator. */
-          *out = c == 's' ? RSTRING_PTR(v) : nfcx_cstr_copy(v);
+          /* The native frame roots v. Only z requires a NUL terminator: in place when the buffer has room, else a copy
+           * (which is not freed). */
+          if (c == 's') {
+            *out = RSTRING_PTR(v);
+          } else {
+            const char *z = mrbbc_str_cstr_inplace(&v);
+            *out = z != NULL ? z : nfcx_cstr_copy(v);
+          }
           if (len != NULL) *len = RSTRING_LEN(v);
           break;
         }
@@ -623,7 +629,12 @@ static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mr
 
 static inline mrb_value mrb_str_new_cstr(mrb_state *M, const char *s) { return mrb_str_new(M, s, (mrb_int)strlen(s)); }
 static inline mrb_value mrb_str_new_capa(mrb_state *M, mrb_int capa) { (void)capa; return mrb_str_new(M, "", 0); }  /* the capacity is a hint: strings grow */
-static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n) { return mrb_str_new(M, s, (mrb_int)n); }
+static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n) {
+  mrb_value v;
+  (void)M;
+  mrbbc_str_new_static(&v, s, (long)n);  /* borrowed, as mruby's NOFREE String: the bytes are not copied */
+  return v;
+}
 static inline void mrb_str_cat_cstr(mrb_state *M, mrb_value s, const char *c) { mrb_str_buf_cat(M, s, c, strlen(c)); }
 static inline void mrb_str_cat(mrb_state *M, mrb_value s, const char *p, mrb_int n) { mrb_str_buf_cat(M, s, p, (size_t)n); }
 static inline char *mrb_str_to_cstr(mrb_state *M, mrb_value s) {

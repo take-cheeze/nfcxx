@@ -193,6 +193,9 @@ typedef struct MStr {
   long ascii_len;
   char inline_buf[]; /* cap bytes when p points here (new_str_storage sizes the object by the String's length) */
 } MStr;
+/* A borrowed String (mrbbc_str_new_static): p is bytes the String does not own (ROM, a mapped file), cap is 0 and there is
+ * no NUL after them. Its first mutation copies them (str_unshare); an owned String always has cap > len. */
+static inline int str_borrowed(const MStr *s) { return s->cap == 0 && s->p != s->inline_buf; }
 
 /* The encodings a String can carry: UTF-8 (the default and the encoding of literals), ASCII-8BIT (BINARY) and US-ASCII. */
 enum { MRBBC_ENC_UTF8 = 0, MRBBC_ENC_BINARY = 1, MRBBC_ENC_USASCII = 2 };
@@ -662,6 +665,7 @@ RT_SHARED int lazy_value(const MV *v);
 RT_SHARED MV new_ary_value(long cap);
 RT_SHARED MV new_str_enc(unsigned char enc, const char *p, long n);
 RT_SHARED MV new_str_value(const char *p, long n);
+RT_SHARED MV new_str_static_value(const char *p, long n);
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m);
 RT_SHARED const char *op_method(int op);
