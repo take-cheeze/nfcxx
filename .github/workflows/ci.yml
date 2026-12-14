@@ -1426,3 +1426,40 @@ jobs:
           bundle exec ruby bc2cpp/tools/mrbc_rb/embedded_vars_test.rb
           bundle exec ruby bc2cpp/tools/mrbc_rb/mruby41_test.rb
 
+  # Self-AOT build of bc2cpp (mrbc_rb + Prism + Bc2cppNative) via mrbbc -> Path B -> QBE.
+  bc2cpp-self-aot:
+    needs: pathb-changes
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUBY_YJIT_ENABLE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - name: Install build tools
+        run: sudo apt-get update -qq || true; sudo apt-get install -y -qq libuv1-dev pkg-config
+      - name: Restore the mrbbc runtime objects
+        uses: actions/cache@v6
+        with:
+          path: build/mrbbc/rt-cache
+          key: mrbbc-rt-cache-${{ runner.os }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
+          restore-keys: mrbbc-rt-cache-${{ runner.os }}-
+      - name: Build native bc2cpp via mrbbc
+        run: |
+          git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp
+          scripts/setup-mrbbc.sh
+          scripts/setup-qbe.sh
+          bash tests/mrbbc/runtime/onigmo.sh > /dev/null
+          bundle exec scripts/setup-bc2cpp-native.sh
+      - name: Verify native bc2cpp parity
+        run: |
+          tmp=$(mktemp -d)
+          OUT_DIR="$tmp/ref" OUT_SYMBOL=cp bundle exec scripts/bc2cpp tests/mrbbc/lower/class_pools.rb > "$tmp/ref.ir"
+          OUT_DIR="$tmp/nat" OUT_SYMBOL=cp build/bc2cpp-native/bc2cpp tests/mrbbc/lower/class_pools.rb > "$tmp/nat.ir"
+          diff -u <(sed "1,2s|$tmp/ref/||" "$tmp/ref.ir") <(sed "1,2s|$tmp/nat/||" "$tmp/nat.ir")
+          rm -rf "$tmp"
+
