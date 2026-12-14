@@ -20681,7 +20681,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
   // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses
-  bool def_idx = !sh.def_names.empty() && !sh.symtab_at.empty() && sh.symtab_at.size() <= 65535;
+  // (not in module mode: the modules share the runtime's one symbol table)
+  bool def_idx = !g_module_mode && !sh.def_names.empty() && !sh.symtab_at.empty() && sh.symtab_at.size() <= 65535;
   for (const std::string &item : sh.def_names) def_idx = def_idx && sh.symtab_at.count(item) != 0;
   if (def_idx) {
     std::string info;
