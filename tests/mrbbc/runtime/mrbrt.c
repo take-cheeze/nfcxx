@@ -23120,6 +23120,7 @@ void mrbbc_rescue_class(MV *dst, MrbbcCallError *error) {
    * handler that takes every error, and must not fail on an error class the runtime does not have. */
   MV klass, msg;
   MObj *o;
+  int mark;
   MClass *c = strstr(error->kind, "::") != NULL ? find_full(error->kind) : find_class(error->kind);
   if (c == NULL) c = core_class(error->kind);
   if (c == NULL) {
@@ -23131,12 +23132,15 @@ void mrbbc_rescue_class(MV *dst, MrbbcCallError *error) {
   o = obj_new(cls_of(&klass));
   set_obj(dst, MRBBC_OBJ, o);
   error->exception = *dst;
+  /* (protected too: a native's caller gives a C local, which no frame roots) */
+  mark = gc_protect(dst);
   /* The ivar exists before the message is made: setting a new ivar allocates, and the message must not be held
    * unrooted across that allocation. Storing into the existing ivar does not allocate. */
   msg = nil_value();
   mrbbc_setiv(dst, "mesg", &msg);
   mrbbc_str_new(&msg, error->message, (long)strlen(error->message));
   mrbbc_setiv(dst, "mesg", &msg);
+  gc_unprotect(mark);
 }
 
 void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass) {
