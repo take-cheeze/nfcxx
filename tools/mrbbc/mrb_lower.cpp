@@ -617,6 +617,8 @@ struct Ctx {
   std::size_t typed_pc = SIZE_MAX;
   std::size_t recv_pc = SIZE_MAX;  // the send whose explicit receiver the facts prove an instance of a class (recv_direct_prepare)
   int recv_m = -1;                 // the method number that send binds to with no lookup
+  std::size_t new_pc = SIZE_MAX;   // the new whose class the facts prove (recv_direct_prepare): its initialize is bound to new_m
+  int new_m = -1;
   std::string typed_sym;
   std::vector<std::string> typed_params;
   // its arguments held unboxed (spec_farg_*), whether emit_method_branches took them and its argument vector; and in an entry
@@ -2617,6 +2619,17 @@ bool body_params(const mrb::Irep &body, Params &p) {
   return (aspec >> 24) == 0;
 }
 
+// arity_takes: whether a method body takes exactly n positional arguments with no keywords (the lookup's arity check passes):
+// the required and optional counts, and no rest only when n is within them. A body with other parameters is not bound.
+bool arity_takes(const mrb::Irep &body, long n) {
+  Params p;
+  if (!body_params(body, p)) return false;
+  if (p.kd != 0 || p.post != 0 || p.blk || p.noblock) return false;
+  if (n < p.req) return false;
+  if (p.rest == 0 && n > p.req + p.opt) return false;
+  return true;
+}
+
 // A method's block lives in %2. Its parameter may be copied, called or forwarded, but unsupported reads of a
 // holding register must still be refused. Call symbols and argument counts are metadata, not register reads.
 const std::string &sym_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc);
@@ -4411,7 +4424,13 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
       c.line("(eval (call void &\"mrbbc_shared_init\" " + c.reg(a) + " " + argv + " " + argc + " " + kw + "))");
     } else {
       const std::string id = c.fresh();
-      c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + argv + " " + argc + " " + kw + "))");
+      if (c.new_m >= 0) {
+        // the class is proved (recv_direct_prepare): its initialize is the one method of the name, with no lookup
+        c.line("(let " + id + " int (const int " + num(c.new_m) + "))");
+        g_direct_sites.insert({&c.irep, c.new_pc});
+      } else {
+        c.line("(let " + id + " int (call int &\"mrbbc_find_init\" " + argv + " " + argc + " " + kw + "))");
+      }
       const std::string block = blk.empty() ? nil_block(c, "newnil" + tag) : blk;
       const bool shared = emit_method_branches(c, sh, "initialize", id, c.reg(a), argv, block, argc, kw);
       if (sh.native_names.count("initialize") != 0 && !shared)
@@ -5070,14 +5089,15 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   }
 }
 
-// The method an explicit receiver's send binds to with no lookup (recv_direct_prepare): the one program method of the name,
-// defined in the class (scope, as the facts name it) the receiver is proved an instance of. The name must be the table's alone
-// (no alias, dynamic definition, native or accessor of it), not one Ruby calls implicitly private, and the program must name no
-// visibility keyword (g_visibility_used), so every def is public and the explicit call finds it as the lookup would.
-int recv_direct_target(const Shared &sh, const std::string &scope, const std::string &name) {
-  if (g_visibility_used || sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
+bool on_caller_chain(const Shared &sh, const std::string &caller, const std::string &home);
+
+// unique_method_on: the one program method of the name a class's instances (scope, as the facts name it) find with no lookup,
+// or -1. The name must be the table's alone (no alias, dynamic definition, native or accessor of it), the method a class
+// body's instance method on the scope's chain (the scope itself, or an ancestor: a subclass that overrides the name would add a
+// second method, which refuses this).
+int unique_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
+  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   if (sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
-  if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return -1;
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return -1;
   }
@@ -5089,27 +5109,54 @@ int recv_direct_target(const Shared &sh, const std::string &scope, const std::st
   if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return -1;
   const mrb::Irep *body = sh.methods[m];
   if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
+  if (!arity_takes(*body, n)) return -1;
   const auto home = sh.lexical.find(body);
   if (home == sh.lexical.end()) return -1;
   std::string where = home->second;
   for (char &ch : where) {
     if (ch == '|') ch = ':';
   }
-  return where == scope ? m : -1;
+  if (where != scope && !on_caller_chain(sh, scope, home->second)) return -1;
+  return m;
 }
 
-// recv_direct_prepare (--direct-static-sends): a SEND whose explicit receiver the type facts prove an instance of a class binds
-// to that class's one method of the name (recv_direct_target), with no block and no keyword arguments.
+// The method an explicit receiver's send binds to with no lookup (recv_direct_prepare): unique_method_on, for a name that is
+// not one Ruby calls implicitly private, in a program with no visibility keyword (g_visibility_used), so every def is public
+// and the explicit call finds it as the lookup would.
+int recv_direct_target(const Shared &sh, const std::string &scope, const std::string &name, long n) {
+  if (g_visibility_used) return -1;
+  if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return -1;
+  return unique_method_on(sh, scope, name, n);
+}
+
+// recv_direct_prepare (--direct-static-sends): the send's binding, for the instruction being lowered (Ctx::recv_pc, new_pc).
+// A send whose explicit receiver the type facts prove an instance of a class binds to that class's one method of the name
+// (recv_direct_target); a new of a class object the facts prove (no new of the program's own) binds its initialize, the one
+// method of initialize on the class's chain (unique_method_on). Only sends with no block and no keyword arguments.
 void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
   c.recv_pc = SIZE_MAX;
   c.recv_m = -1;
-  if (!g_direct_static_sends || in.op != mrb::OP_SEND || g_module_mode) return;
-  const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+  c.new_pc = SIZE_MAX;
+  c.new_m = -1;
+  if (!g_direct_static_sends || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return;
+  const bool zero = in.op == mrb::OP_SEND0;
+  const unsigned n = zero ? 0 : in.args.at(2) & 0x0f, k = zero ? 0 : in.args.at(2) >> 4;
   if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
   const auto rf = facts.find(in.args.at(0));
-  if (rf == facts.end() || !ty_is_inst(rf->second)) return;
+  if (rf == facts.end()) return;
+  const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
+  if (name == "new" && ty_is_cls(rf->second)) {
+    if (!g_new_safe) return;
+    const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj - 1) / 2));
+    const int m = unique_method_on(sh, scope, "initialize", n);
+    if (m < 0) return;
+    c.new_pc = in.pc;
+    c.new_m = m;
+    return;
+  }
+  if (!ty_is_inst(rf->second)) return;
   const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
-  const int m = recv_direct_target(sh, scope, sym_at(c.irep, in.args.at(1), in.pc));
+  const int m = recv_direct_target(sh, scope, name, n);
   if (m < 0) return;
   c.recv_pc = in.pc;
   c.recv_m = m;
@@ -5173,7 +5220,7 @@ bool on_caller_chain(const Shared &sh, const std::string &caller, const std::str
 }
 
 // The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
-int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
+int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name, long n, unsigned k) {
   if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
   if (sh.instance_defs.count(&c.irep) == 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
   const auto caller = sh.lexical.find(&c.irep);
@@ -5194,6 +5241,7 @@ int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name
   if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || m == sh.dm_id || sh.accessors.count(m) != 0) return -1;
   const mrb::Irep *body = sh.methods[m];
   if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
+  if (k != 0 || !arity_takes(*body, n)) return -1;
   // the method is the caller's own class's or one of its ancestors' (the one method of the name, so no class on the chain
   // overrides it for any receiver of the caller's class or a subclass of it)
   const auto home = sh.lexical.find(body);
@@ -5844,7 +5892,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const unsigned blk_reg = block_reg(a, n, k);
   // a self call binds by its caller's class (direct_static_target); an explicit receiver's by the class its facts prove
   // (recv_direct_prepare), with no block
-  const int direct_m = !dispatch ? -1 : mode == SendMode::kSelf ? direct_static_target(sh, c, name)
+  const int direct_m = !dispatch ? -1 : mode == SendMode::kSelf ? direct_static_target(sh, c, name, n, k)
                        : (mode == SendMode::kDirect && !has_blk && c.recv_pc == in.pc) ? c.recv_m : -1;
   const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic && direct_m < 0;
   const bool fc_const_ak = n != 15 && k != 15;
@@ -16922,7 +16970,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
-        const int direct_m = direct_static_target(sh, c, name);
+        const int direct_m = direct_static_target(sh, c, name, n, k);
         bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
         if (g_shared_dispatch && g_no_ic && direct_m < 0) {
