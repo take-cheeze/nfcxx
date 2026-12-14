@@ -326,11 +326,11 @@ typedef struct MClass {
   MIvar *ivars;
   struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
   struct MClass *next;
-  uint8_t is_module;        /* a module (MODULE) rather than a class: it has no superclass */
-  uint8_t is_native;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
-  uint8_t is_struct;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
-  uint8_t anon;             /* a Struct class not yet named by a constant */
-  uint8_t is_data;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
+  uint8_t is_module : 1;        /* a module (MODULE) rather than a class: it has no superclass */
+  uint8_t is_native : 1;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
+  uint8_t is_struct : 1;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
+  uint8_t anon : 1;             /* a Struct class not yet named by a constant */
+  uint8_t is_data : 1;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
   uint8_t ivar_slots;       /* the inline ivar slots a new instance gets (obj_new): the most ivars an instance has had, up to
                              * OBJ_SLOTS_MAX */
   uint8_t esc_n;
@@ -341,11 +341,11 @@ typedef struct MClass {
   /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
    * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
   struct MClass **incs, **exts;
-  long ninc, capinc, next_, capext;
+  long ninc, next_;
   /* the program modules `prepend` put in front of this class or module (mrbbc_prepend), in the order they were added (the last
    * is the first in the method lookup, before the class's own methods, as Ruby's ancestors have it) */
   struct MClass **pres;
-  long npre, cappre;
+  long npre;
   /* Instances that died in the lowered code that owned them (mrbbc_obj_dead), for the next new of the class to reuse
    * (mrbbc_new_simple): valid while esc_gen is the count of collections (a collection empties the pool) */
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
