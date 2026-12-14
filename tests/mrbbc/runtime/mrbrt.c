@@ -1113,6 +1113,30 @@ static MStr *new_str_storage_big(long n) {
   return s;
 }
 
+/* A String of n bytes at p that it does not copy (p stays valid and unchanged for good: ROM, a mapped file). */
+RT_SHARED MV new_str_static_value(const char *p, long n) {
+  MStr *s;
+  MV v;
+  if (n <= 0) return new_str_value(p, 0);
+  if ((uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
+  s = gc_alloc_dirty(GC_STR, sizeof(MStr));
+  s->enc = MRBBC_ENC_UTF8;
+  s->ascii_len = 0;
+  s->cap = 0;
+  s->p = (char *)p;
+  s->len = n;
+  set_obj(&v, MRBBC_STR, s);
+  return v;
+}
+void mrbbc_str_new_static(MV *dst, const char *p, long n) { rc_push_item(dst, new_str_static_value(p, n)); }
+void mrbbc_str_modify(const MV *v) { check_mutable(v); }
+const char *mrbbc_str_cstr_inplace(const MV *v) {
+  MStr *s = str_of(v);
+  if (tag_of(v) != MRBBC_STR || str_borrowed(s) || s->cap <= (size_t)s->len) return NULL;
+  s->p[s->len] = '\0';  /* (the byte past the content is the buffer's own: writing it changes no content) */
+  return s->p;
+}
+
 RT_SHARED MV new_str_value(const char *p, long n) {
   MStr *s = new_str_storage(n);
   MV v;
@@ -5102,6 +5126,17 @@ static void frozen_error(const MV *v) {
 }
 
 /* (every mutation passes here: the error is out of line, so the check is a few instructions) */
+/* a borrowed String's bytes copied into a buffer of its own, before anything writes them */
+static void str_unshare(MStr *s) __attribute__((noinline));
+static void str_unshare(MStr *s) {
+  char *p = alloc((size_t)s->len + 1);
+  if (s->len > 0) memcpy(p, s->p, (size_t)s->len);
+  p[s->len] = '\0';
+  s->p = p;
+  gc_grow(s, (size_t)s->len + 1);
+  s->cap = (size_t)s->len + 1;
+}
+
 RT_SHARED void check_mutable(const MV *v) {
 #if MRBBC_VALUE != 16
   /* value_frozen's answer from the header alone: an object (not a boxed Integer or Float) is mutable unless it is frozen,
@@ -5111,13 +5146,20 @@ RT_SHARED void check_mutable(const MV *v) {
     GCHdr *h = (GCHdr *)(uintptr_t)w - 1;
     int t = kind_tag(h->kind);
     if (t != MRBBC_INT && t != MRBBC_FLT && !h->frozen) {
-      if (h->kind == GC_STR) ((MStr *)(void *)(h + 1))->ascii_len = 0;  /* the String is about to change (str_ascii_only) */
+      if (h->kind == GC_STR) {
+        MStr *s = (MStr *)(void *)(h + 1);
+        s->ascii_len = 0;  /* the String is about to change (str_ascii_only) */
+        if (str_borrowed(s)) str_unshare(s);
+      }
       return;
     }
   }
 #endif
   if (value_frozen(v)) frozen_error(v);
-  if (tag_of(v) == MRBBC_STR) str_of(v)->ascii_len = 0;  /* the String is about to change: str_ascii_only scans it again */
+  if (tag_of(v) == MRBBC_STR) {
+    str_of(v)->ascii_len = 0;  /* the String is about to change: str_ascii_only scans it again */
+    if (str_borrowed(str_of(v))) str_unshare(str_of(v));
+  }
 }
 
 RT_SHARED const char *type_text(const MV *v) {
@@ -19407,6 +19449,10 @@ static void str_reserve(MStr *s, size_t need) {
   size_t cap = s->cap;
   char *p;
   const size_t limit = UINT32_MAX - sizeof(MStr);
+  if (str_borrowed(s)) {
+    str_unshare(s);
+    cap = s->cap;
+  }
   if (need <= cap) return;
   if (need > limit) mrbbc_raise("ArgumentError", "argument too big");
   while (cap < need) cap = cap > limit / 2 ? need : cap * 2;
@@ -23638,7 +23684,7 @@ static void free_object(GCHdr *h) {
       if (foreign->release) foreign->release(foreign->data);
       break;
     }
-    case GC_STR: if (((MStr *)p)->p != ((MStr *)p)->inline_buf) free(((MStr *)p)->p); break;
+    case GC_STR: if (((MStr *)p)->p != ((MStr *)p)->inline_buf && ((MStr *)p)->cap != 0) free(((MStr *)p)->p); break;
     case GC_ARY:
       if (!ary_inline(p)) free(((MAry *)p)->items);
       free(((MAry *)p)->fd);

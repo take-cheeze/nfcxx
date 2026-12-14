@@ -668,6 +668,14 @@ void mrbbc_binop_at(int op, MV *a);
 void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end);
 /* dst = a new string of the n bytes at p (a copy). */
 void mrbbc_str_new(MV *dst, const char *p, long n);
+/* dst = a String of the n bytes at p, which it does not copy: p must stay valid and unchanged (ROM, a mapped file). Its first
+ * mutation copies the bytes. */
+void mrbbc_str_new_static(MV *dst, const char *p, long n);
+/* A native is about to write v's bytes (mruby's mrb_str_modify): FrozenError for a frozen String, and a borrowed one
+ * takes a copy of its bytes first. */
+void mrbbc_str_modify(const MV *v);
+/* v's bytes as a C string: NUL-terminated in place when its buffer has room, else NULL */
+const char *mrbbc_str_cstr_inplace(const MV *v);
 int mrbbc_str_view(const MV *value, const char **data, long *size);
 /* a String's encoding (MRBBC_ENC_UTF8 0, BINARY 1, US-ASCII 2), -1 for another value; and its change (a byte-level relabel, as
  * force_encoding) */
