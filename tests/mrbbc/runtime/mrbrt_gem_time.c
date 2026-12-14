@@ -1140,7 +1140,7 @@ RT_SHARED void time_binop(int op, MV *dst, const MV *a, const MV *b) {
           int64_t ds, ns;
           if (x->kind == TF_NS && y->kind == TF_NS && !__builtin_sub_overflow(x->sec, y->sec, &ds) &&
               !__builtin_mul_overflow(ds, (int64_t)1000000000, &ns) && !__builtin_add_overflow(ns, (int64_t)(x->nsec - y->nsec), &ns)) {
-            *dst = flt_value(ns % 1000000000 == 0 ? (double)(ns / 1000000000) : (double)ns / 1e9);
+            mv_store_counted(dst, flt_value(ns % 1000000000 == 0 ? (double)(ns / 1000000000) : (double)ns / 1e9));
           } else {
             *dst = flt_value((double)(x->sec - y->sec) + (tv_fd(x) - tv_fd(y)));
           }
@@ -1153,11 +1153,11 @@ RT_SHARED void time_binop(int op, MV *dst, const MV *a, const MV *b) {
         *dst = time_value(v, t->mode, t->off);
       }
       return;
-    case MRBBC_OP_EQ: *dst = bool_value(time_eq_values(a, b)); return;
-    case MRBBC_OP_NEQ: *dst = bool_value(!time_eq_values(a, b)); return;
+    case MRBBC_OP_EQ: mv_store_counted(dst, bool_value(time_eq_values(a, b))); return;
+    case MRBBC_OP_NEQ: mv_store_counted(dst, bool_value(!time_eq_values(a, b))); return;
     case MRBBC_OP_CMP:
-      if (tag_of(b) != MRBBC_TIME) { *dst = nil_value(); return; }
-      *dst = int_value(tv_cmp(&t->v, &time_of(b)->v));
+      if (tag_of(b) != MRBBC_TIME) { mv_store_counted(dst, nil_value()); return; }
+      mv_store_counted(dst, int_value(tv_cmp(&t->v, &time_of(b)->v)));
       return;
     case MRBBC_OP_LT: case MRBBC_OP_LE: case MRBBC_OP_GT: case MRBBC_OP_GE:
       if (tag_of(b) != MRBBC_TIME) cmp_fail(a, b);
@@ -1184,7 +1184,8 @@ RT_SHARED int time_send0(MV *dst, const MV *recv, int m) {
   const MTime *t = time_of(recv);
   switch (m) {
     case MRBBC_M_TO_S:
-      *dst = time_format(t, t->mode == TM_UTC ? "%Y-%m-%d %H:%M:%S UTC" : "%Y-%m-%d %H:%M:%S %z", MRBBC_ENC_USASCII);
+      mv_store_counted(dst, time_format(t, t->mode == TM_UTC ? "%Y-%m-%d %H:%M:%S UTC" : "%Y-%m-%d %H:%M:%S %z",
+                                        MRBBC_ENC_USASCII));
       return 1;
     case MRBBC_M_INSPECT: {
       Buf b = BUF_INIT;
@@ -1193,9 +1194,9 @@ RT_SHARED int time_send0(MV *dst, const MV *recv, int m) {
       buf_release(&b);
       return 1;
     }
-    case MRBBC_M_TO_I: *dst = int_value(t->v.sec); return 1;
-    case MRBBC_M_TO_F: *dst = flt_value(tv_to_f(&t->v)); return 1;
-    case MRBBC_M_HASH: *dst = int_value((int64_t)(time_hash_code(recv) >> 2)); return 1;
+    case MRBBC_M_TO_I: mv_store_counted(dst, int_value(t->v.sec)); return 1;
+    case MRBBC_M_TO_F: mv_store_counted(dst, flt_value(tv_to_f(&t->v))); return 1;
+    case MRBBC_M_HASH: mv_store_counted(dst, int_value((int64_t)(time_hash_code(recv) >> 2))); return 1;
     case MRBBC_M_MIN: {
       TFields f;
       time_fields(t, &f);
@@ -1275,19 +1276,19 @@ RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const c
         if (strcmp(name, fields[k]) != 0) continue;
         time_fields(t, &f);
         switch (k) {
-          case 0: *dst = int_value(f.year); return 1;
-          case 1: case 2: *dst = int_value(f.mon); return 1;
-          case 3: case 4: *dst = int_value(f.mday); return 1;
-          case 5: *dst = int_value(f.hour); return 1;
-          case 6: *dst = int_value(f.sec); return 1;
-          case 7: *dst = int_value(f.wday); return 1;
-          case 8: *dst = int_value(f.yday); return 1;
-          case 16: case 17: case 18: *dst = int_value(f.off); return 1;
+          case 0: mv_store_counted(dst, int_value(f.year)); return 1;
+          case 1: case 2: mv_store_counted(dst, int_value(f.mon)); return 1;
+          case 3: case 4: mv_store_counted(dst, int_value(f.mday)); return 1;
+          case 5: mv_store_counted(dst, int_value(f.hour)); return 1;
+          case 6: mv_store_counted(dst, int_value(f.sec)); return 1;
+          case 7: mv_store_counted(dst, int_value(f.wday)); return 1;
+          case 8: mv_store_counted(dst, int_value(f.yday)); return 1;
+          case 16: case 17: case 18: mv_store_counted(dst, int_value(f.off)); return 1;
           case 19:
-            *dst = f.zone_kind == 0 ? nil_value() : new_str_value(f.zone, (long)strlen(f.zone));
+            mv_store_counted(dst, f.zone_kind == 0 ? nil_value() : new_str_value(f.zone, (long)strlen(f.zone)));
             return 1;
-          case 20: case 21: *dst = bool_value(f.isdst); return 1;
-          default: *dst = bool_value(f.wday == (int)(k - 9)); return 1;
+          case 20: case 21: mv_store_counted(dst, bool_value(f.isdst)); return 1;
+          default: mv_store_counted(dst, bool_value(f.wday == (int)(k - 9))); return 1;
         }
       }
       if (strcmp(name, "usec") == 0 || strcmp(name, "tv_usec") == 0) { *dst = int_value(t->v.nsec / 1000); return 1; }
@@ -1306,7 +1307,7 @@ RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const c
       }
     }
     if (argc <= 1 && (strcmp(name, "iso8601") == 0 || strcmp(name, "xmlschema") == 0)) {
-      *dst = time_xmlschema(t, argc == 1 ? &argv[1] : NULL);
+      mv_store_counted(dst, time_xmlschema(t, argc == 1 ? &argv[1] : NULL));
       return 1;
     }
     if (argc == 1 && strcmp(name, "strftime") == 0) {
@@ -1329,7 +1330,7 @@ RT_SHARED int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const c
       return 1;
     }
     if (argc <= 1 && (strcmp(name, "floor") == 0 || strcmp(name, "ceil") == 0 || strcmp(name, "round") == 0)) {
-      *dst = time_round_impl(t, argc == 1 ? &argv[1] : NULL, name[0] == 'f' ? 1 : name[0] == 'c' ? 2 : 0);
+      mv_store_counted(dst, time_round_impl(t, argc == 1 ? &argv[1] : NULL, name[0] == 'f' ? 1 : name[0] == 'c' ? 2 : 0));
       return 1;
     }
     if (argc == 0 && (strcmp(name, "utc") == 0 || strcmp(name, "gmtime") == 0)) {

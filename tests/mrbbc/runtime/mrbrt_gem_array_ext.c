@@ -59,8 +59,8 @@ RT_SHARED void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, con
   if (beg >= (1LL << 28) || n > (1LL << 28) - beg) mrbbc_raise("ArgumentError", "argument too big");
   end = beg + n;
   mrbbc_gc_enter(&frame, r, 6);
-  r[0] = *recv;
-  r[1] = blk != NULL ? *blk : args[0];
+  mv_store_counted(&r[0], *recv);
+  mv_store_counted(&r[1], blk != NULL ? *blk : args[0]);
   if (ary_of(&r[0])->len < end) {
     MAry *a = ary_of(&r[0]);
     ary_reserve(a, (long)end);
@@ -68,7 +68,7 @@ RT_SHARED void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, con
     a->len = (long)end;
   }
   if (blk == NULL) {
-    for (i = (long)beg; i < end; i++) ary_of(&r[0])->items[i] = r[1];
+    for (i = (long)beg; i < end; i++) mv_set_counted(&ary_of(&r[0])->items[i], r[1]);
   } else {
     r[2] = nil_value(); /* argv[0] of a yield; the index is r[3] */
     for (i = (long)beg; i < end; i++) {
@@ -76,7 +76,7 @@ RT_SHARED void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, con
       mrbbc_yield(&r[4], &r[1], &r[2], 1);
       if (mrbbc_unwinding()) break;
       if (i >= ary_of(&r[0])->len) break;
-      ary_of(&r[0])->items[i] = r[4];
+      mv_set_counted(&ary_of(&r[0])->items[i], r[4]);
     }
   }
   *dst = r[0];

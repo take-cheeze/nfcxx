@@ -218,6 +218,9 @@ case $BACKEND in qbe | c | nfcast-rb) ;; *) echo "mrbbc-lower: MRBBC_BACKEND is 
 [ "$BACKEND" = nfcast-rb ] && [ "$TARGET" != host ] && { echo "mrbbc-lower: MRBBC_BACKEND=nfcast-rb runs on the host only" >&2; exit 2; }
 # the target's compile flags (empty on the host); the link of a cross build is static, so qemu-arm needs no sysroot
 LOWER_FLAGS=${MRBBC_LOWER_FLAGS:-}
+# a verifier runtime counts the register copies too (bc2cpp's backend.rb passes the same flag for RT_CFLAGS naming it)
+RC_COUNTS=
+case " $RT_CFLAGS " in *MRBBC_RC_VERIFY*) RC_COUNTS=--rc-counts LOWER_FLAGS="$LOWER_FLAGS --rc-counts" ;; esac
 TFLAGS=${ARM_ARCH:-}
 LFLAGS=
 [ "$TARGET" = armhf ] && LFLAGS=-static
@@ -585,8 +588,9 @@ else
 fi
 
 # A native entry roots its body and dependencies and binds to the compiled method.
+# shellcheck disable=SC2086
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled $RC_COUNTS \
     '--entry-point=Game#frame/0' '--entry-point=Game#change_frame' "$work/entry.rite" > "$work/entry.ir" 2> "$work/entry.err" &&
   grep -q '1 method bodies of 1 names left out' "$work/entry.err" &&
   awk '/^\(function / { entry = ($2 == "\"mrbbc_entry_Game_frame\"") }
