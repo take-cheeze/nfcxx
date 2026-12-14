@@ -628,6 +628,21 @@ else
   fail=1
 fi
 
+# A method's function takes the count and the keyword flag in one word (argc << 2 | kw): its fourth and last parameter, and
+# a direct call passes the two as one constant.
+printf 'class C\n  def f(a, b = 2) = a + b\n  def g = f(1) + f(1, 3)\nend\nC.new.g\n' > "$work/argckw.rb"
+if "$MRBC" -o "$work/argckw.rite" "$work/argckw.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argckw.rite" > "$work/argckw.ir" &&
+  awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(param %5 \"argc_kw\" long))") && !index($0, "\"kw\"")) packed++ }
+       /call void &"mrb_m[0-9]+" %[0-9]+ %[0-9]+ %[0-9]+ \(const long (4|9|8|12)\)\)/ { direct++ }
+       /call void &"mrb_m[0-9]+" [^()]* \(const long [0-9]+\) \(const long [0-9]+\)\)/ { unpacked++ }
+       END { exit !(fns >= 1 && packed == fns && direct >= 1 && unpacked == 0) }' "$work/argckw.ir"; then
+  :
+else
+  echo "FAIL argc kw: expected the methods to take argc << 2 | kw as one parameter and the calls to pass one word"
+  fail=1
+fi
+
 # A native entry roots its body and dependencies and binds to the compiled method.
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled \
