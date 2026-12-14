@@ -18,14 +18,14 @@ static void lazy_new(MV *dst, const MV *src, const MV *ops) {
   MObj *o;
   MClass *cls;
   mrbbc_gc_enter(&frame, roots, 3);
-  mv_store_counted(&roots[0], *src);
-  mv_store_counted(&roots[1], *ops);
+  mv_fstore(&roots[0], *src);
+  mv_fstore(&roots[1], *ops);
   cls = builtin_cls(BC_LAZY);  /* made (allocated) before the object, which nothing roots yet */
   o = obj_new(cls);
   set_obj(&roots[2], MRBBC_OBJ, o);
   mrbbc_setiv(&roots[2], "src", &roots[0]);
   mrbbc_setiv(&roots[2], "ops", &roots[1]);
-  mv_store_counted(dst, roots[2]);
+  mv_fstore(dst, roots[2]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -34,7 +34,7 @@ RT_SHARED void lazy_of(MV *dst, const MV *recv) {
   MV roots[1];
   MrbbcGCFrame frame;
   if (lazy_value(recv)) {
-    mv_store_counted(dst, *recv);
+    mv_fstore(dst, *recv);
     return;
   }
   if (tag_of(recv) == MRBBC_RANGE) {
@@ -46,7 +46,7 @@ RT_SHARED void lazy_of(MV *dst, const MV *recv) {
     no_method("lazy", recv);
   }
   mrbbc_gc_enter(&frame, roots, 1);
-  mv_store_counted(&roots[0], new_ary_value(0));
+  mv_fstore(&roots[0], new_ary_value(0));
   lazy_new(dst, recv, &roots[0]);
   mrbbc_gc_leave(&frame);
 }
@@ -56,12 +56,12 @@ RT_SHARED void lazy_add(MV *dst, const MV *lz, int op, const MV *val) {
   MrbbcGCFrame frame;
   long i;
   mrbbc_gc_enter(&frame, roots, 4);
-  mv_store_counted(&roots[0], *lz);
-  mv_store_counted(&roots[3], *val);
+  mv_fstore(&roots[0], *lz);
+  mv_fstore(&roots[3], *val);
   mrbbc_getiv(&roots[1], &roots[0], "ops");
-  mv_store_counted(&roots[2], new_ary_value(ary_of(&roots[1])->len + 1));
+  mv_fstore(&roots[2], new_ary_value(ary_of(&roots[1])->len + 1));
   for (i = 0; i < ary_of(&roots[1])->len; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[1])->items[i]);
-  mv_store_counted(&roots[1], new_ary_value(2));
+  mv_fstore(&roots[1], new_ary_value(2));
   {
     MV code = int_value(op);
     mrbbc_ary_push(&roots[1], &code);
@@ -101,7 +101,7 @@ static int lazy_push(LazyRun *run, long i, const MV *v) {
   int rc = LZ_GO;
   long nops = ary_of(&run->roots[0])->len;
   mrbbc_gc_enter(&frame, roots, 3);
-  mv_store_counted(&roots[0], *v);
+  mv_fstore(&roots[0], *v);
   if (i == nops) {
     if (tag_of(&run->roots[2]) != MRBBC_NIL) {
       if (lazy_yield(&roots[1], &run->roots[2], &roots[0])) rc = LZ_UNWIND;
@@ -115,7 +115,7 @@ static int lazy_push(LazyRun *run, long i, const MV *v) {
   {
     const MV *pair = &ary_of(&run->roots[0])->items[i];
     int op = (int)int_of(&ary_of(pair)->items[0]);
-    mv_store_counted(&roots[2], ary_of(pair)->items[1]);
+    mv_fstore(&roots[2], ary_of(pair)->items[1]);
     switch (op) {
       case LZ_MAP:
       case LZ_SELECT:
@@ -155,14 +155,14 @@ static int lazy_push(LazyRun *run, long i, const MV *v) {
       case LZ_EACH_SLICE: {
         MV *buf = &ary_of(&run->roots[3])->items[i];
         if (tag_of(buf) == MRBBC_NIL) {
-          mv_store_counted(&roots[1], new_ary_value(4));
+          mv_fstore(&roots[1], new_ary_value(4));
           mv_set_counted(&ary_of(&run->roots[3])->items[i], roots[1]);
           buf = &ary_of(&run->roots[3])->items[i];
         }
         mrbbc_ary_push(buf, &roots[0]);
         buf = &ary_of(&run->roots[3])->items[i];
         if (ary_of(buf)->len >= int_of(&roots[2])) {
-          mv_store_counted(&roots[1], *buf);
+          mv_fstore(&roots[1], *buf);
           mv_set_counted(&ary_of(&run->roots[3])->items[i], nil_value());
           rc = lazy_push(run, i + 1, &roots[1]);
         }
@@ -204,11 +204,11 @@ RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk,
   int rc = LZ_GO, mark;
   mrbbc_gc_enter(&frame, run.roots, 4);
   mrbbc_getiv(&run.roots[0], lz, "ops");
-  mv_store_counted(&run.roots[1], new_ary_value(0));
-  mv_store_counted(&run.roots[2], each_blk != NULL ? *each_blk : nil_value());
+  mv_fstore(&run.roots[1], new_ary_value(0));
+  mv_fstore(&run.roots[2], each_blk != NULL ? *each_blk : nil_value());
   run.limit = limit;
   nops = ary_of(&run.roots[0])->len;
-  mv_store_counted(&run.roots[3], new_ary_value(nops));
+  mv_fstore(&run.roots[3], new_ary_value(nops));
   for (i = 0; i < nops; i++) {
     MV none = int_value(0);
     const MV *pair = &ary_of(&run.roots[0])->items[i];
@@ -262,9 +262,9 @@ RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk,
     mrbbc_raise("LocalJumpError", brk ? "break from proc-closure" : "a return out of a block of Enumerator::Lazy is not lowered yet");
   }
   if (rc != LZ_UNWIND) {
-    if (each_blk != NULL) mv_store_counted(dst, nil_value());
-    else if (one) mv_store_counted(dst, ary_of(&run.roots[1])->len > 0 ? ary_of(&run.roots[1])->items[0] : nil_value());
-    else mv_store_counted(dst, run.roots[1]);
+    if (each_blk != NULL) mv_fstore(dst, nil_value());
+    else if (one) mv_fstore(dst, ary_of(&run.roots[1])->len > 0 ? ary_of(&run.roots[1])->items[0] : nil_value());
+    else mv_fstore(dst, run.roots[1]);
   }
   mrbbc_gc_leave(&frame);
 }

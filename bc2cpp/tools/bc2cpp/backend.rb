@@ -128,7 +128,10 @@ module Bc2cppBackend
     lower_args << "--pointer=#{options[:pointer]}" if options[:pointer]
     lower_args << '--no-ic' if options[:no_ic]
     # a counting runtime (RT_CFLAGS, mrbbc_build.rb: the verifier or MRBBC_RC) counts the register copies too
-    lower_args << '--rc-counts' if ENV.fetch('RT_CFLAGS', '').match?(/MRBBC_RC_VERIFY|MRBBC_RC=1/)
+    rt_cflags = ENV.fetch('RT_CFLAGS', '')
+    if rt_cflags.include?('MRBBC_RC_DEFERRED=1') then lower_args << '--rc-heap-counts'
+    elsif rt_cflags.match?(/MRBBC_RC_VERIFY|MRBBC_RC=1/) then lower_args << '--rc-counts'
+    end
     lower_args << '--shared-dispatch' if options[:shared_dispatch]
     lower_args.concat(exports.map { |name| "--export-i64=#{name}" })
     lower_args.concat(natives.map { |name| "--native-method=#{name}" })
