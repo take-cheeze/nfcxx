@@ -302,13 +302,16 @@ typedef struct MDef {
 
 /* A run of a def table (mrbbc_def_table) on a method list, in place of an MDef per row: the rows stay in the program's
  * static data (names[i], and info's 4 bytes per row), the last one the newest, so a method costs no RAM until something
- * changes it (add_def then gives the row an MDef of its own in its place, run_split). vis is the visibility of the run's
- * rows (initialize and the other private_name ones: private). Told apart from an MDef by its GCHdr kind (GC_RUN). */
+ * changes it (add_def then gives the row an MDef of its own in its place, run_cut). The rows below split have the
+ * visibility vis, the others vis2 (split 0: all vis2), so a class body's public rows and the private ones after them are one
+ * run (initialize and the other private_name ones: private). Told apart from an MDef by its GCHdr kind (GC_RUN). */
 typedef struct MRun {
   struct MDef *next;
   const char *const *names;
   const unsigned char *info;
-  int n, vis;
+  int n;
+  uint16_t split;
+  uint8_t vis, vis2;
 } MRun;
 
 /* A run of a native gem's static method table (mrbbc_def_rows), as MRun is of a def table: row i at rows + i * fmt->stride is
