@@ -281,7 +281,10 @@ printf '%s\n' '(borrow-layout (struct "Base") 4 4 (field "x" 0 int))' \
   '(borrow-layout (struct "HasU") 4 4 (field "u" 0 (union-of 4 4 int float)))' \
   '(borrow-layout (struct "Plain") 16 8 (field "z" 0 int) (field "next" 8 (ptr (const (struct "Plain")))))' |
   cmp - "$tmp/nolay.layouts" || { echo "FAIL nolayouts.cpp records"; cat "$tmp/nolay.layouts"; exit 1; }
-scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > /dev/null
+scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > "$tmp/nolay.qbe"
+# The emitter and its oracle validate the <baseN> and (union-of ...) records alike.
+scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$tmp/nolay.ir" > "$tmp/nolay-oracle.qbe"
+cmp "$tmp/nolay.qbe" "$tmp/nolay-oracle.qbe" || { echo "FAIL nolayouts.cpp: emitter and oracle differ"; exit 1; }
 echo "ok   frontend borrow-layout records, record-less mutant, unsupported structs, and native execution"
 pass=$((pass + 1))
 # A const pointer result gets a shared alias summary; writing its source while the
