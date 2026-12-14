@@ -801,14 +801,23 @@ int fact_class(const std::string &scope) {
   g_fact_classes.push_back(scope);
   return static_cast<int>(g_fact_classes.size()) - 1;
 }
+// A module object's fact (a GETCONST of a module's bare name), by the module's index in g_fact_classes: above every
+// class fact, so ty_is_inst/ty_is_cls never take it (`new` and instance sends on a module stay generic).
+constexpr int kTyModBase = 1 << 24;
 int ty_inst(int id) { return kTyObj + 2 * id; }
 int ty_cls(int id) { return kTyObj + 2 * id + 1; }
-bool ty_is_inst(int k) { return k >= kTyObj && (k - kTyObj) % 2 == 0; }
-bool ty_is_cls(int k) { return k >= kTyObj && (k - kTyObj) % 2 == 1; }
+bool ty_is_inst(int k) { return k >= kTyObj && k < kTyModBase && (k - kTyObj) % 2 == 0; }
+bool ty_is_cls(int k) { return k >= kTyObj && k < kTyModBase && (k - kTyObj) % 2 == 1; }
+int ty_mod(int id) { return kTyModBase + id; }
+bool ty_is_mod(int k) { return k >= kTyModBase; }
 // The sites whose fact the program proves (type_class_prepare; empty in module mode and when the program may rebind a
 // constant or a method at run time): a method body's self, a GETCONST's class object.
 std::map<const mrb::Irep *, int> g_self_fact;
 std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
+// A nested class a GETMCNST of it proves (type_class_prepare): (base full name, member name) -> the member's full name,
+// when A::M is a program class with an exact chain and M is assigned nowhere (A's own M wins over any ancestor's). A
+// GETMCNST in type_facts threads a cls fact through it from a class or module base fact.
+std::map<std::pair<std::string, std::string>, std::string> g_const_member;
 bool g_new_safe = false;  // Class#new of a class object gives an instance of it (type_class_prepare)
 // Call facts (call_facts_prepare; bc2cpp's CALL_FACTS, codegen_call_facts.rb): after `x.m1` returns normally, the receiver
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
@@ -5165,6 +5174,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     return scope;
   };
   std::set<std::string> class_full, module_full, assigned;  // full names; a last name the program assigns or reopens as a module
+  std::set<std::string> setconst_names;  // last names a SETCONST/SETMCNST assigns (a module's own name is in assigned)
   // a CLASS's superclass as the program states it: kind 0 none (Object), 1 not a constant the scan reads (refused), 2 a constant
   struct SuperDecl {
     std::string full, scope, name;
@@ -5215,7 +5225,10 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
           supers.push_back(sd);
         }
       }
-      if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) assigned.insert(sym_at(*irep, in.args[1], in.pc));
+      if (in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETMCNST) {
+        assigned.insert(sym_at(*irep, in.args[1], in.pc));
+        setconst_names.insert(sym_at(*irep, in.args[1], in.pc));
+      }
     }
     decoded.emplace_back(irep, std::move(insns));
   }
@@ -5293,17 +5306,62 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     if (assigned.count(last(scope)) != 0 || g_class_chain.count(scope) == 0) continue;
     g_self_fact[body] = ty_inst(fact_class(scope));
   }
-  // the constants: a top-level class's name, read at the top level (a nested class of the same name does not shadow it there)
+  // the constants: a name with exactly one definition in the program (by last segment, over class_full and
+  // module_full), read from a scope whose lexical prefixes reach it. Any other definition of the name — a nest in an
+  // inner scope, an ancestor's or an included module's member — is a second full name ending in ::name, so with one
+  // definition the lexical hit is the only one Ruby can find (a core or gem constant of the name is reached only when
+  // no lexical scope defines it).
+  std::map<std::string, std::pair<std::string, int>> ending;  // last name -> (the one full name, definitions)
+  for (const std::string &full : class_full) {
+    const std::size_t p = full.rfind("::");
+    auto &e = ending[p == std::string::npos ? full : full.substr(p + 2)];
+    e.first = full;
+    e.second += 1;
+  }
+  for (const std::string &full : module_full) {
+    const std::size_t p = full.rfind("::");
+    auto &e = ending[p == std::string::npos ? full : full.substr(p + 2)];
+    e.first = full;
+    e.second += 1;
+  }
+  g_const_member.clear();
   for (const auto &d : decoded) {
-    if (!scope_of(d.first).empty()) continue;
+    const std::string scope = scope_of(d.first);
     for (std::size_t i = 0; i < d.second.size(); ++i) {
       const mrb::Insn &in = d.second[i];
       if (in.op != mrb::OP_GETCONST) continue;
       const std::string name = sym_at(*d.first, in.args[1], in.pc);
-      if (class_full.count(name) == 0 || module_full.count(name) != 0 || assigned.count(name) != 0) continue;
-      if (g_class_chain.count(name) == 0) continue;
-      g_const_fact[{d.first, in.pc}] = ty_cls(fact_class(name));
+      const auto e = ending.find(name);
+      if (e == ending.end() || e->second.second != 1) continue;
+      const std::string &full = e->second.first;
+      // the definition must be reachable lexically from this scope: its base ("" for a top-level name) is the scope
+      // itself or one of its enclosing scopes
+      const std::size_t p = full.rfind("::");
+      const std::string base = p == std::string::npos ? std::string() : full.substr(0, p);
+      bool reached = base.empty() || base == scope;
+      for (std::string pre = scope; !reached && !pre.empty();) {
+        const std::size_t q = pre.rfind(':');
+        pre = q == std::string::npos ? std::string() : pre.substr(0, q);
+        while (!pre.empty() && pre.back() == ':') pre.pop_back();
+        reached = pre == base;
+      }
+      if (!reached) continue;
+      if (class_full.count(full) != 0 && module_full.count(full) == 0 && assigned.count(name) == 0 &&
+          g_class_chain.count(full) != 0)
+        g_const_fact[{d.first, in.pc}] = ty_cls(fact_class(full));
+      else if (module_full.count(full) != 0 && class_full.count(full) == 0 && setconst_names.count(name) == 0)
+        g_const_fact[{d.first, in.pc}] = ty_mod(fact_class(full));
     }
+  }
+  // the nested classes a GETMCNST proves: A::M a program class with an exact chain and M assigned nowhere. The lookup
+  // from A finds A's own M before any ancestor's, so no ancestor condition is needed; A may be a class or a module.
+  for (const std::string &full : class_full) {
+    const std::size_t p = full.rfind("::");
+    if (p == std::string::npos) continue;
+    const std::string base = full.substr(0, p), member = full.substr(p + 2);
+    if (module_full.count(full) != 0 || assigned.count(member) != 0 || g_class_chain.count(full) == 0) continue;
+    (void)fact_class(full);
+    g_const_member[{base, member}] = full;
   }
   // Class#new: the program defines no `new`, aliases none, and leaves Class's dispatch alone
   g_new_safe = sh.defined.count("new") == 0 && sh.native_names.count("new") == 0 && sh.dm_id < 0 && sh.direct_no_bind.count("new") == 0;
@@ -5361,6 +5419,10 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const st
   c.recv_m = -1;
   c.new_pc = SIZE_MAX;
   c.new_m = -1;
+  // A class body (and a block it runs while defining) executes its defs in order: a method defined later in the body
+  // does not exist yet at an earlier call there, so no direct bind (rterr/cls_before_def). In the main body the
+  // constant load itself fails first when the class is not yet defined; in a method body the class is complete.
+  if (c.kind == Kind::Class || c.kind == Kind::Block) return;
   if (!g_direct_static_sends || g_module_mode || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0)) return;
   const bool zero = in.op == mrb::OP_SEND0;
   const unsigned n = zero ? 0 : in.args.at(2) & 0x0f, k = zero ? 0 : in.args.at(2) >> 4;
@@ -8915,9 +8977,27 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
     }
     return r;
   };
-  auto join = [](int a, int b) {
+  // The meet of two instance facts: an instance of A on one path and of B on another is an instance of their lowest
+  // common ancestor (single inheritance; both chains exact in the gate). unique_method_on still refuses a name with
+  // more than one definition, so binding through the ancestor never skips an override.
+  auto inst_join = [](int a, int b) {
+    const int ida = (a - kTyObj) / 2, idb = (b - kTyObj) / 2;
+    if (ida < 0 || idb < 0 || static_cast<std::size_t>(ida) >= g_fact_classes.size() ||
+        static_cast<std::size_t>(idb) >= g_fact_classes.size())
+      return static_cast<int>(kTyNone);
+    const auto ca = g_class_chain.find(g_fact_classes[static_cast<std::size_t>(ida)]);
+    const auto cb = g_class_chain.find(g_fact_classes[static_cast<std::size_t>(idb)]);
+    if (ca == g_class_chain.end() || cb == g_class_chain.end()) return static_cast<int>(kTyNone);
+    const std::set<std::string> in_b(cb->second.begin(), cb->second.end());
+    for (const std::string &s : ca->second) {
+      if (in_b.count(s) != 0) return ty_inst(fact_class(s));
+    }
+    return static_cast<int>(kTyNone);
+  };
+  auto join = [&](int a, int b) {
     if (a == b) return a;
     if ((a == kTySmall && b == kTyInt) || (a == kTyInt && b == kTySmall)) return static_cast<int>(kTyInt);
+    if (ty_is_inst(a) && ty_is_inst(b)) return inst_join(a, b);
     return static_cast<int>(kTyNone);
   };
   auto kind_of = [](const Facts &f, std::uint32_t r) {
@@ -9068,7 +9148,21 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       forget_captured();
       f.erase(a);
       if (const auto cf = g_const_fact.find({&irep, in.pc}); cf != g_const_fact.end()) f[a] = cf->second;
-    } else if (in.op == mrb::OP_STRCAT || in.op == mrb::OP_GETMCNST ||
+    } else if (in.op == mrb::OP_GETMCNST) {
+      // R[a] = R[a]::member: a class or module object of the base threads to the nested class's, when the member
+      // table proves it
+      forget_captured();
+      const int bk = kind_of(f, a);
+      f.erase(a);
+      if (ty_is_cls(bk) || ty_is_mod(bk)) {
+        const int id = ty_is_cls(bk) ? (bk - kTyObj - 1) / 2 : bk - kTyModBase;
+        if (id >= 0 && static_cast<std::size_t>(id) < g_fact_classes.size()) {
+          const std::string &base = g_fact_classes[static_cast<std::size_t>(id)];
+          if (const auto it = g_const_member.find({base, sym_at(irep, in.args[1], in.pc)}); it != g_const_member.end())
+            f[a] = ty_cls(fact_class(it->second));
+        }
+      }
+    } else if (in.op == mrb::OP_STRCAT ||
                in.op == mrb::OP_GETCV || in.op == mrb::OP_GETSV) {
       forget_captured();
       f.erase(a);
@@ -19737,6 +19831,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       case kTyArr: return "exact:Array";
       default: break;
     }
+    if (ty_is_mod(k)) return std::string("mod:") + g_fact_classes.at(static_cast<std::size_t>(k - kTyModBase));
     const int id = ty_is_inst(k) ? (k - kTyObj) / 2 : (k - kTyObj - 1) / 2;
     return std::string(ty_is_inst(k) ? "inst:" : "cls:") + g_fact_classes.at(static_cast<std::size_t>(id));
   };
