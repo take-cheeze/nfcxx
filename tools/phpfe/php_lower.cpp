@@ -1483,6 +1483,8 @@ class Fn {
     return false;
   }
   bool no_inline_ = false;
+  bool own_args_ = false;  // this call hands its arguments over (phprt_args_owned): see prologue
+  std::string owned_;     // the register holding that flag
   int hot_ = 0;  // loops being lowered
 
   // The truth of the value at P as an int register, inline for booleans and integers.
@@ -2199,7 +2201,54 @@ class Fn {
 
   // ---------------------------------------------------------------- functions
 
+  // A parameter bound to its argument: a by-value one takes it over when the call handed its arguments over (see
+  // prologue), else assigns a copy, as before.
+  void bind_arg(const char *bind, const std::string &slot, const std::string &arg) {
+    // (an unboxed parameter is a register: the assignment the runtime path does for it stays)
+    if (std::strcmp(bind, "phprt_assign") != 0 || !own_args_ || ub_of(slot)) {
+      call(bind, {slot, arg});
+      return;
+    }
+    // the argument's two words move into the parameter, which is empty (a fresh frame), and the argument is emptied: no
+    // reference count changes. An undefined or a reference argument goes the way of phprt_assign.
+    std::string lassign = label(), lend = label();
+    branch(owned_, true, lassign);
+    std::string t = tag_at(arg);
+    goto_if(op2("eq", "int", t, c_int(PHP_UNDEF), "bool"), lassign);
+    goto_if(op2("eq", "int", t, c_int(PHP_REFERENCE), "bool"), lassign);
+    std::string a0 = reg(), a1 = reg(), d1 = reg(), s1 = reg();
+    line("(let " + a0 + " long (load long " + arg + "))");
+    line("(let " + a1 + " (ptr long) (offset " + arg + " 8))");
+    line("(let " + s1 + " long (load long " + a1 + "))");
+    line("(let " + d1 + " (ptr long) (offset " + slot + " 8))");
+    line("(store long " + slot + " " + a0 + ")");
+    line("(store long " + d1 + " " + s1 + ")");
+    line("(store long " + arg + " (const long 0))");
+    line("(store long " + a1 + " (const long 0))");
+    jump(lend);
+    put_label(lassign);
+    call("phprt_assign", {slot, arg});
+    put_label(lend);
+  }
+  // Whether a direct call handed over its arguments (phprt_args_owned, set just before the call and cleared here, first
+  // of all). Then a by-value parameter takes the argument's value (bind_arg). A function that reads its arguments as an
+  // array (func_get_args reads them after the parameters are bound), and a generator, keeps copying.
+  static bool names_func_args(const Value &v) {
+    if (v.k == Value::Str) {
+      std::string l = lower_ascii(v.s);
+      return l == "func_get_args" || l == "func_get_arg";
+    }
+    if (!v.is_node()) return false;
+    for (const auto &kv : v.n->kids)
+      if (names_func_args(kv.second)) return true;
+    return false;
+  }
   void prologue() {
+    // a generator keeps its arguments for the body it runs later (phprt_gen_new copies them), so it copies too
+    own_args_ = d_->kind != FnDecl::Main && !d_->generator && !names_func_args(d_->stmts);
+    owned_ = reg();
+    line("(let " + owned_ + " int " + (own_args_ ? std::string("(load int @\"phprt_args_owned\")") : std::string("(const int 0)")) + ")");
+    line("(store int @\"phprt_args_owned\" (const int 0))");
     if (has_this_) {
       if (d_->kind == FnDecl::Method || d_->kind == FnDecl::Main) call("phprt_set_obj", {P(cv_.at("this")), "%3"});
       else call("phprt_set_obj", {P(cv_.at("this")), call_ret(kPtr, "phprt_closure_this", {"%3"})});
@@ -2259,7 +2308,7 @@ class Fn {
       line("(let " + arg + " " + kPV + " (offset %1 " + std::to_string(i * 16) + "))");
       const char *bind = p.flag("PARAM_REF") ? "phprt_bind_param" : "phprt_assign";
       if (static_cast<int>(i) < required) {
-        call(bind, {P(slot), arg});
+        bind_arg(bind, P(slot), arg);
       } else {
         std::string lskip = label(), lend = label();
         // given, unless a named call skipped it
@@ -2270,7 +2319,7 @@ class Fn {
         ntmp_cur_ = save;
         jump(lend);
         put_label(lskip);
-        call(bind, {P(slot), arg});
+        bind_arg(bind, P(slot), arg);
         put_label(lend);
       }
       coerce_param(td, slot, static_cast<int>(i + 1), p.str("name"));
@@ -4089,6 +4138,7 @@ class Fn {
       const FnDecl &f = *fit->second;
       args_into(args, base, f.byref, -1);
       store_keep(keep);
+      line("(store int @\"phprt_args_owned\" (const int 1))");  // the callee takes the arguments (prologue)
       call(f.ir, {P(ret), P(base), c_int(n), kNullPtr, kNullPtr});
       after_call();
       release_args(args, base, f.byref, false);

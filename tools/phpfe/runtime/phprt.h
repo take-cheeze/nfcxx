@@ -98,6 +98,8 @@ void phprt_assign_ref(PV *dst, PV *src);
 void phprt_make_ref(PV *slot, PV *target);
 void phprt_bind_param(PV *dst, PV *arg);
 void phprt_release(PV *slot);
+/* A direct call hands its arguments over: set just before the call, cleared by the callee (php_lower, prologue). */
+extern int phprt_args_owned;
 void phprt_frame_release(PV *frame, int n);
 /* `global $name` (the variable of the top-level code, registered by phprt_global_var) and `static $x` (STORAGE is a
  * 16-byte zeroed global of the module; phprt_static_fresh is 1 the first time, when the initializer runs). */
