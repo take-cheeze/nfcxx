@@ -757,6 +757,20 @@ for src in tests/pathb-borrow/strings/*.ir; do
   echo "ok   $src (--effects scripts/pathb-string.effects)"
   pass=$((pass + 1))
 done
+# An owned returned source, (owned K KIND), is parsed alike by the checker, the QBE emitter and its oracle.
+for src in tests/pathb-borrow/inferred/owned_read.ir tests/pathb-borrow/returned/owned_field.ir; do
+  scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/owned.qbe"
+  scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/owned-oracle.qbe"
+  cmp "$tmp/owned.qbe" "$tmp/owned-oracle.qbe"
+  for emitter in scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+    rc=0
+    sed 's/(owned 0 shared)/(owned 0)/' "$src" > "$tmp/owned-bad.ir"
+    scripts/mrb.rb "$emitter" --no-prune "$tmp/owned-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && grep -Fq 'returned alias contract form' "$tmp/out" || { echo "FAIL $emitter accepted a malformed owned source"; cat "$tmp/out"; exit 1; }
+  done
+  echo "ok   $src (emitter and oracle parse owned sources)"
+  pass=$((pass + 1))
+done
 for src in tests/pathb-borrow/calls/cstr_*_ok.ir tests/pathb-borrow/calls/counted_*_ok.ir tests/pathb-borrow/calls/throw_external_ok.ir; do
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string.qbe"
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string-oracle.qbe"

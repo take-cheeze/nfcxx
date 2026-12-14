@@ -605,31 +605,36 @@ class BorrowCallEffects
       end
       if alias_result
         alias_result = alias_forms.map do |form|
-          unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2 &&
-                 form.is_a?(Array) && form.length == 4 && form[0] == 'from-arg' &&
-                 %w[shared exclusive].include?(form[3])
+          # (from-arg K OFF KIND) is a range of argument K; (owned K KIND) is memory argument K owns (see below).
+          owned = form.is_a?(Array) && form[0] == 'owned'
+          unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2 && form.is_a?(Array) &&
+                 (owned ? form.length == 3 : form.length == 4 && form[0] == 'from-arg') &&
+                 %w[shared exclusive].include?(form[-1])
             raise bad, 'returned alias contract form'
           end
           index = layouts.number(form[1])
-          offset = layouts.number(form[2])
+          offset = owned ? 0 : layouts.number(form[2])
           source = args[index]
           unless source && %w[read write].include?(source[0])
             raise refused, 'returned aliases require a read or write source argument'
           end
-          if form[3] == 'exclusive' && source[0] != 'write'
+          if form[-1] == 'exclusive' && source[0] != 'write'
             raise refused, 'exclusive returned aliases require a write source argument'
           end
           # A pointer to const grants no writes, so its alias is shared.
           pointee = result[1]
           pointee = pointee[1] while pointee.is_a?(Array) && pointee[0] == 'const' && pointee.length == 2
-          if !pointee.equal?(result[1]) && form[3] != 'shared'
+          if !pointee.equal?(result[1]) && form[-1] != 'shared'
             raise refused, 'returned aliases of const pointees must be shared'
           end
           width = layouts.field_type(pointee, [])[:size]
+          # An owned source is memory that argument K owns, such as a string's buffer (inline or on the heap). The
+          # result keeps the whole argument borrowed, and accesses through it are not tracked, as for external memory.
+          width = layouts.field_type(source[1], [])[:size] if owned
           if offset + width > layouts.field_type(source[1], [])[:size]
             raise refused, 'returned alias range escapes its source argument'
           end
-          {arg: index, offset: offset, kind: form[3], width: width}
+          {arg: index, offset: offset, kind: form[-1], width: width, owned: owned}
         end
         # Sources in one argument must be disjoint ranges: a call takes a loan of each.
         alias_result.each_with_index do |s, i|

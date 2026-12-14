@@ -863,8 +863,8 @@ apply to the returned loan and its ancestors. Field-range results protect only t
 after the call, while call preconditions still cover the complete argument effect region.
 
 These contracts remain trusted: the checker does not inspect the callee to prove where its pointer
-actually points. Heap-owned returns, retained borrows, generic lifetime signatures, and Rust
-frontend emission remain unsupported. The emitter erases `call-borrow` to an ordinary call. A native C identity helper verifies the actual pointer return,
+actually points. Retained borrows, generic lifetime signatures, and Rust frontend emission remain
+unsupported; memory an argument owns is an owned source (below). The emitter erases `call-borrow` to an ordinary call. A native C identity helper verifies the actual pointer return,
 write through the result, byte-identical metadata erasure, and emitter/oracle agreement.
 
 ### Several sources
@@ -894,6 +894,47 @@ The result therefore keeps every source borrowed while it is live. A write to an
 conflicts, and the end of any source's storage leaves the result dangling. A read through the result
 reads every possible place. A write through it is a weak update of each (see "Refusals and limits").
 `call-borrow` names a single loan, so it is refused for a summary with several sources.
+
+### Owned sources
+
+Some results point into memory that an argument owns rather than into the argument itself. A
+`std::string` holds a pointer to its characters, which are its inline buffer or a heap allocation,
+and `_M_data()` returns that pointer. No `from-arg` offset names that memory. An owned source does:
+
+```text
+(call-effects "data" (returns (ptr char) (owned 0 shared))
+  (nothrow) (noescape) (closed) (args (read (struct "Str"))))
+```
+
+`(owned K KIND)` takes the argument index and `shared` or `exclusive`, with the same rules on the
+source's mode and on `const` pointees as `from-arg`. Its range is the whole argument, so it overlaps
+any other source in that argument and cannot be combined with one. The checker, the QBE emitter and
+the emitter oracle parse it alike. At a call:
+
+- A source argument that is a local place gets an implicit loan of the whole argument, as for
+  `from-arg` (`&data#N`), and the result's provenance is `owned:&data#N`.
+- A source that is a pointer value through a loan L (an argument region `*%N` in a body, say) gives
+  `owned:L`. A source in external or owned memory gives the same provenance as the source.
+- `call-borrow` names a range loan, so it is refused for an owned source.
+
+An owned pointer keeps its loan live, and the loan ends with it: a use after the owner's scope ends
+or after the loan ends is `inactive-loan`, and a write to the owner while the result is live is
+`loan-conflict` (`tests/pathb-borrow/inferred/owned_*.ir`). An access through the result needs the
+loan and its ancestors active. A write also needs the loan to be exclusive (`write-through-shared-loan`).
+The bytes it reaches are not tracked, as for external memory: their initialization is the owner's
+business. Pointer arithmetic stays in owned memory, a pointer loaded from it is unknown, and a store
+or copy of a pointer that is not external into it is refused, as it may escape a local address.
+A returned owned pointer whose owner is a local is `return-local-address` of the owner.
+
+A body checked against a contract with an owned source returns an owned pointer of that argument's
+region. A pointer the body loads from the region and did not store there would be unknown. For a
+declared contract only (a module's or an `--effects` file's), it is taken as an owned pointer of the
+region instead: the contract states that the argument's stored pointers point into memory it owns,
+which is libstdc++'s invariant for `_M_p`. This is the trusted part of an owned contract. Summary
+inference never assumes it, since a pointer member may point anywhere, a local included
+(`tests/pathb-borrow/summaries/owned_field_not_inferred.ir`). `scripts/pathb-string.effects`
+declares `_M_data()` so. Inference then finds owned summaries for its callers that return its
+result, such as `data()` and `c_str()`, by verifying their bodies.
 
 ## Verified callee summaries
 
@@ -976,6 +1017,8 @@ The search is a verification loop, not a separate analysis:
    in step 3. A candidate that returns a range outside the set adds it, and the larger set is tried,
    at most once per range. `pick` above returns `*%0` on one path and `*%1` on the other, so no
    single source verifies, and the set of both does.
+6. Each argument region is tried as an owned source, after all offsets (see "Owned sources").
+   The set of step 5 may include it.
 
 A function with no surviving candidate keeps the plain analysis, and calls to it are still refused.
 So inference cannot accept anything the verifier would reject. It can only fail to find a

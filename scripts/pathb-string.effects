@@ -24,3 +24,7 @@
 (call-effects "_ZSt16__throw_bad_castv" (returns void) (may-throw) (noescape) (closed) (args))
 (call-effects "_ZSt25__throw_bad_function_callv" (returns void) (may-throw) (noescape) (closed) (args))
 (call-effects "_ZSt28__throw_bad_array_new_lengthv" (returns void) (may-throw) (noescape) (closed) (args))
+; std::string's buffer pointer (libstdc++'s _M_data): the result points into memory the string owns, its inline buffer
+; or its heap allocation, so it keeps the string borrowed and its accesses are not tracked (an owned source). The body
+; returns the stored _M_dataplus._M_p, which the checker trusts to point there: that is libstdc++'s invariant.
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7_M_dataEv" (returns (ptr char) (owned 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
