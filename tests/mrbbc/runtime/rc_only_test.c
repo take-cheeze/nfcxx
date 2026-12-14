@@ -1,7 +1,8 @@
 /* Freeing by count alone (run.sh builds the runtime with MRBBC_RC=1, no tracing collector): garbage made in loops is
- * freed by its counts, and a long chain of Arrays dropped at once is freed without recursion. Each runtime call that
- * writes a frame slot is followed by mrbbc_rc_after_call, as the lowered code of --rc-counts does, so the slot's old
- * value is released. The live object count must stay small. */
+ * freed by its counts, and a long chain of Arrays dropped at once is freed without recursion. With counted frames each
+ * runtime call that writes a frame slot is followed by mrbbc_rc_after_call, as the lowered code of --rc-counts does, so
+ * the slot's old value is released; under MRBBC_RC_DEFERRED the slots hold no counts and the drain pins them. The live
+ * object count must stay small. */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -30,12 +31,21 @@ static void check_live(const char *what, long limit) {
   }
 }
 
+#if defined(MRBBC_RC_DEFERRED) && MRBBC_RC_DEFERRED
+#define AFTER(slot, call) \
+  do {                    \
+    call;                 \
+  } while (0)
+#define COPY_COUNT(w) ((void)(w))
+#else
 #define AFTER(slot, call)              \
   do {                                 \
     MRBBC_WORD old_ = (slot).w;        \
     call;                              \
     mrbbc_rc_after_call(&(slot), old_); \
   } while (0)
+#define COPY_COUNT(w) mrbbc_rc_inc_word(w)
+#endif
 
 static void item_str(MV *dst, long i, const char *pre) {
   char buf[64];
@@ -74,7 +84,7 @@ static void body(MV *ret) {
   for (i = 0; i < 200000; i++) {
     AFTER(fr[1], mrbbc_ary_new(&fr[1], 1));
     mrbbc_ary_push(&fr[1], &fr[2]);
-    AFTER(fr[2], fr[2] = fr[1]; mrbbc_rc_inc_word(fr[1].w));
+    AFTER(fr[2], fr[2] = fr[1]; COPY_COUNT(fr[1].w));
   }
   AFTER(fr[1], mrbbc_set_nil(&fr[1]));
   AFTER(fr[2], mrbbc_set_nil(&fr[2]));

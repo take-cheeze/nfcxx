@@ -281,6 +281,7 @@ inline RObject *mrb_obj_alloc(mrb_state *M, int type, RClass *c) {
   }
   (void)M; (void)type;
   mrbbc_alloc(&o->v, &cls);
+  mrbbc_arena_keep(&o->v);  /* (o is malloc's: the arena holds the object for the native code) */
   return o;
 }
 

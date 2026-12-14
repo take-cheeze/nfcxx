@@ -221,7 +221,11 @@ LOWER_FLAGS=${MRBBC_LOWER_FLAGS:-}
 # a counting runtime (the verifier, or MRBBC_RC) counts the register copies too (bc2cpp's backend.rb passes the same flag
 # for RT_CFLAGS naming it)
 RC_COUNTS=
-case " $RT_CFLAGS " in *MRBBC_RC_VERIFY* | *-DMRBBC_RC=1*) RC_COUNTS=--rc-counts LOWER_FLAGS="$LOWER_FLAGS --rc-counts" ;; esac
+# (MRBBC_RC_DEFERRED: frames hold no counts, so only the heap stores of the lowered code count)
+case " $RT_CFLAGS " in
+  *-DMRBBC_RC_DEFERRED=1*) RC_COUNTS=--rc-heap-counts LOWER_FLAGS="$LOWER_FLAGS --rc-heap-counts" ;;
+  *MRBBC_RC_VERIFY* | *-DMRBBC_RC=1*) RC_COUNTS=--rc-counts LOWER_FLAGS="$LOWER_FLAGS --rc-counts" ;;
+esac
 TFLAGS=${ARM_ARCH:-}
 LFLAGS=
 [ "$TARGET" = armhf ] && LFLAGS=-static

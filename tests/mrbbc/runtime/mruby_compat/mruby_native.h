@@ -18,7 +18,8 @@
 
 /* a counting runtime (MRBBC_RC, MRBBC_RC_VERIFY): a value the layer stores in a counted slot (a frame's, a register) is counted
  * there, because leaving the frame or overwriting the register releases it */
-#if (defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)
+#if ((defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)) && \
+    !(defined(MRBBC_RC_DEFERRED) && MRBBC_RC_DEFERRED)
 #define nfcx_rc_count(v) mrbbc_rc_inc_word((v).w)
 #else
 #define nfcx_rc_count(v) ((void)0)
@@ -689,7 +690,7 @@ static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n
   mrb_value v;
   (void)M;
   mrbbc_str_new_static(&v, s, (long)n);  /* borrowed, as mruby's NOFREE String: the bytes are not copied */
-  return v;
+  return nfcx_out(v);
 }
 static inline void mrb_str_cat_cstr(mrb_state *M, mrb_value s, const char *c) { mrb_str_buf_cat(M, s, c, strlen(c)); }
 static inline void mrb_str_cat(mrb_state *M, mrb_value s, const char *p, mrb_int n) { mrb_str_buf_cat(M, s, p, (size_t)n); }

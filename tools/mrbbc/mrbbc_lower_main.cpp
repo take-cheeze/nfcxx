@@ -202,6 +202,8 @@ int main(int argc, char **argv) {
       options.no_ic = true;
     } else if (arg == "--rc-counts") {
       options.rc_counts = true;
+    } else if (arg == "--rc-heap-counts") {
+      options.rc_heap_counts = true;
     } else if (arg == "--no-live-roots") {
       options.live_roots = false;
     } else if (arg == "--no-ver-loops") {

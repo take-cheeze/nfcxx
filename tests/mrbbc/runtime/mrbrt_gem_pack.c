@@ -234,7 +234,7 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
   }
   str_of(&out)->enc = enc;
   gc_unprotect(mark);
-  *dst = out;
+  mv_fstore(dst, out);
 }
 
 /* The values of unpack pushed onto out, or (one) only the first one, into *first. A short string gives nil for each missing
@@ -383,12 +383,12 @@ void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt) {
   MrbbcGCFrame frame;
   if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "unpack");
   mrbbc_gc_enter(&frame, roots, 3);
-  roots[0] = *recv;
-  roots[2] = *fmt;
+  mv_fstore(&roots[0], *recv);
+  mv_fstore(&roots[2], *fmt);
   pack_fmt(&roots[2]);
-  roots[1] = new_ary_value(0);
+  mv_fstore(&roots[1], new_ary_value(0));
   unpack_into(&roots[1], str_of(&roots[0]), str_of(&roots[2]), 0, NULL);
-  *dst = roots[1];
+  mv_fstore(dst, roots[1]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -396,5 +396,5 @@ void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt) {
   MV first = nil_value();
   if (tag_of(recv) != MRBBC_STR) mrbbc_no_method(recv, "unpack1");
   unpack_into(NULL, str_of(recv), pack_fmt(fmt), 1, &first);
-  *dst = first;
+  mv_fstore(dst, first);
 }

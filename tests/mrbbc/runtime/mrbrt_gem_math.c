@@ -36,7 +36,7 @@ void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg) {
       double r = fns[i].fn(x);
       /* glibc's cbrt is not correctly rounded: CRuby refines it with a Newton step there (math.c), as this does */
       if (fns[i].fn == cbrt && isfinite(r) && r != 0.0) r = (2.0 * r + (x / r / r)) / 3.0;
-      *dst = flt_value(r);
+      mv_fstore(dst, flt_value(r));
     }
     return;
   }
@@ -65,5 +65,5 @@ void mrbbc_math2(MV *dst, const MV *recv, const char *name, const MV *a, const M
   }
   x = math_float_arg(a);
   y = math_float_arg(b);
-  *dst = flt_value(strcmp(name, "atan2") == 0 ? atan2(x, y) : hypot(x, y));
+  mv_fstore(dst, flt_value(strcmp(name, "atan2") == 0 ? atan2(x, y) : hypot(x, y)));
 }

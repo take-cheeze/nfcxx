@@ -37,8 +37,8 @@ overflow_pid=$!
 native_stress=("" 1)
 native_gc=(-DMRBBC_GC_CONSERVATIVE=1 -DMRBBC_GC_CONSERVATIVE=1)
 if [ "${MRBBC_VALUE:-8}" != 16 ]; then  # (counting needs a word layout)
-  native_stress+=("" 1)
-  native_gc+=(-DMRBBC_RC=1 -DMRBBC_RC=1)
+  native_stress+=("" 1 "" 1)
+  native_gc+=(-DMRBBC_RC=1 -DMRBBC_RC=1 "-DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1" "-DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1")
 fi
 native_pids=()
 for i in "${!native_stress[@]}"; do
@@ -76,6 +76,11 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -I"$onig_inc" -o "$work/rc_only_test" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_TRACE_BACKUP=1 -DMRBBC_RC_CHECK=1 -I"$onig_inc" \
     -o "$work/rc_only_test_backup" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  # the same with uncounted frames (MRBBC_RC_DEFERRED), alone and under the backup check
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -I"$onig_inc" -o "$work/rc_deferred_test" \
+    "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_TRACE_BACKUP=1 \
+    -DMRBBC_RC_CHECK=1 -I"$onig_inc" -o "$work/rc_deferred_test_backup" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
   # the cycle report (cycle_test.c): the dead groups of objects that refer to each other, printed at the collection
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_CYCLES=1 -I"$onig_inc" -o "$work/cycle_test" "$rt/cycle_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
 fi
@@ -153,7 +158,7 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   else
     echo "rc_test (counts freeing): $got"
   fi
-  for t in rc_only_test rc_only_test_backup; do
+  for t in rc_only_test rc_only_test_backup rc_deferred_test rc_deferred_test_backup; do
     if ! got=$(MRBBC_GC_STATS=2 "$work/$t" 2>&1); then
       echo "FAIL $t: $got"
       fail=1
