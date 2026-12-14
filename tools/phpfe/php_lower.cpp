@@ -2403,6 +2403,21 @@ class Fn {
   // The way out of the function: what the frame's variables and temporaries hold is released (not for the top-level
   // code, whose variables are the globals), then return. The frame's size is known once the body is done: the
   // placeholder is replaced then.
+  // The release of a few temporaries at the end of a statement: the tag is tested inline, and phprt_release is called only
+  // for an array or a reference (the others need nothing).
+  static constexpr int kInlineReleaseMax = 4;
+  void release_temp_inline(int i) {
+    std::string p = P(i);
+    std::string t = tag_at(p);
+    std::string lrel = label(), lnext = label();
+    goto_if(op2("eq", "int", t, c_int(PHP_ARRAY), "bool"), lrel);
+    goto_if(op2("eq", "int", t, c_int(PHP_REFERENCE), "bool"), lrel);
+    jump(lnext);
+    put_label(lrel);
+    call("phprt_release", {p});
+    put_label(lnext);
+  }
+
   void epilogue() {
     if (d_->kind != FnDecl::Main) {
       if (scalar_only_) {  // the variables are scalars: only the temporaries (after the variables) can hold arrays and references
@@ -2689,9 +2704,13 @@ class Fn {
       ntmp_hw_ = save;
       expr(sv, true);
       if (ntmp_hw_ > save) {
-        std::string r = reg();
-        line("(let " + r + " " + kPV + " (offset $\"frame\" " + std::to_string((ncv_ + save) * 16) + "))");
-        call("phprt_frame_release", {r, c_int(ntmp_hw_ - save)});
+        if (ntmp_hw_ - save <= kInlineReleaseMax) {
+          for (int k = save; k < ntmp_hw_; ++k) release_temp_inline(ncv_ + k);
+        } else {
+          std::string r = reg();
+          line("(let " + r + " " + kPV + " (offset $\"frame\" " + std::to_string((ncv_ + save) * 16) + "))");
+          call("phprt_frame_release", {r, c_int(ntmp_hw_ - save)});
+        }
       }
       if (hw > ntmp_hw_) ntmp_hw_ = hw;
     }
