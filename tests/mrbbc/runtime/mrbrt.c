@@ -20083,13 +20083,23 @@ static void file_io_define(MClass *file) {
 }
 static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   size_t k = (size_t)(id - MRBBC_FILE_IO_ID_BASE);
+  MrbbcGCFrame gc;
+  long j;
   if (id < MRBBC_FILE_IO_ID_BASE || k >= sizeof file_io_methods / sizeof file_io_methods[0]) return 0;
   if (tag_of(&argv[0]) != MRBBC_OBJ || !ivar_defined(&argv[0], "file_data")) no_method(file_io_methods[k].name, &argv[0]);
-  /* each_line takes the block (mrbbc_each_line reads a File's rest as the builtin call of it does) */
-  if (strcmp(file_io_methods[k].name, "each_line") == 0)
-    mrbbc_each_line(ret, &argv[0], blk, &argv[1], argc, NULL, 0);
-  else
-    host_file_read(ret, &argv[0], argc > 0 ? &argv[1] : &argv[0], file_io_methods[k].name, argc);
+  {
+    /* ret may be argv[0] (the caller's registers as the vector, mrb_lower.cpp's in_place), and the reads write it before
+     * they are done with the IO: they read a rooted copy of the vector (MrbbcNativeHook's contract) */
+    MV in[argc + 1];
+    mrbbc_gc_enter(&gc, in, argc + 1);
+    for (j = 0; j <= argc; j++) in[j] = argv[j];
+    /* each_line takes the block (mrbbc_each_line reads a File's rest as the builtin call of it does) */
+    if (strcmp(file_io_methods[k].name, "each_line") == 0)
+      mrbbc_each_line(ret, &in[0], blk, &in[1], argc, NULL, 0);
+    else
+      host_file_read(ret, &in[0], argc > 0 ? &in[1] : &in[0], file_io_methods[k].name, argc);
+    mrbbc_gc_leave(&gc);
+  }
   return 1;
 }
 
