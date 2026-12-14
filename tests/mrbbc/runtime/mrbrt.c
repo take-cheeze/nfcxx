@@ -24167,7 +24167,7 @@ static MForeign **rc_mforeign;  /* the foreign objects with a mark callback, who
 static size_t rc_mforeign_n, rc_mforeign_cap;
 
 static int rc_kind_freeable(unsigned kind) {
-  return kind != 0 && kind != GC_CLS && kind != GC_DEF && kind != GC_RUN && kind != GC_IVAR;
+  return kind != 0 && kind != GC_CLS && kind != GC_DEF && kind != GC_RUN && kind != GC_NRUN && kind != GC_IVAR;
 }
 
 static int rc_grow(void ***a, size_t *cap) {
