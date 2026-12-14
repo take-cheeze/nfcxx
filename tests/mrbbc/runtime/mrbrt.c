@@ -24167,7 +24167,8 @@ static MForeign **rc_mforeign;  /* the foreign objects with a mark callback, who
 static size_t rc_mforeign_n, rc_mforeign_cap;
 
 static int rc_kind_freeable(unsigned kind) {
-  return kind != 0 && kind != GC_CLS && kind != GC_DEF && kind != GC_RUN && kind != GC_IVAR;
+  /* (a native table's run, GC_NRUN, is a method run as GC_RUN is: the method list holds it uncounted) */
+  return kind != 0 && kind != GC_CLS && kind != GC_DEF && kind != GC_RUN && kind != GC_NRUN && kind != GC_IVAR;
 }
 
 static int rc_grow(void ***a, size_t *cap) {
