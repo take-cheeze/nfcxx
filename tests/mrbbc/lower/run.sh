@@ -584,6 +584,27 @@ else
   fail=1
 fi
 
+# A self send whose name is one of two literals on every path binds each name's direct call (the
+# static_names_branch program); the method with a parameter name keeps its lookup.
+if mrbc -o "$work/static_names.rite" "$dir/static_names_branch.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
+    "$work/static_names.rite" > "$work/static_names.ir" &&
+  awk '/^\(function / { fn = $2 }
+       fn ~ /^"mrb_[mk][0-9]+"/ && /call void &"mrb_m[0-9]+"/ { direct[fn]++ }
+       fn ~ /^"mrb_[mk][0-9]+"/ && /mrbbc_find_dyn/ { dyn[fn]++ }
+       END {
+         bound = 0; keep = 0; n = 0
+         for (f in dyn) n++
+         for (f in direct) if (direct[f] == 2 && !(f in dyn)) bound = 1
+         for (f in dyn) if (!(f in direct)) keep = 1
+         exit !(bound && keep && n == 1)
+       }' "$work/static_names.ir"; then
+  :
+else
+  echo "FAIL static names: expected the two-literal send bound to two direct calls and the parameter send to keep its lookup"
+  fail=1
+fi
+
 # A native entry roots its body and dependencies and binds to the compiled method.
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled \
