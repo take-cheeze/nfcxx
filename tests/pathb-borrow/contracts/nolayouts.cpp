@@ -1,17 +1,19 @@
 // Structs with members a (borrow-layout ...) record does not describe get none:
-// a base class, a bit-field, a union, and a long double.
+// a virtual base, a bit-field, and a long double. A direct base and a union are described (both get records).
 struct Base { int x; };
 struct Der : Base { int y; };
 struct Bits { int a : 3; int b; };
 union U { int i; float f; };
 struct HasU { U u; };
 struct Ld { long double x; };
+struct VB : virtual Base { int w; };
 struct Plain { int z; const Plain *next; };
 int main() {
   Der d{};
   Bits b{};
   HasU h{};
   Ld l{};
+  VB v{};
   Plain p{};
-  return d.y + b.b + h.u.i + (int)l.x + p.z;
+  return d.y + b.b + h.u.i + (int)l.x + p.z + v.w;
 }

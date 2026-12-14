@@ -460,13 +460,19 @@ that a slot holds or points to, and for the structs nested in those. The records
 module header. A struct gets a record only if every non-static data member is a named scalar
 (`bool`, the `char` and integer types, `float` or `double`; an enum prints as its underlying
 type), a pointer, an array of these, or a struct that itself gets a record, and is naturally aligned
-within its object. A struct with a base class, a bit-field, a union, a `long double` member, a
-`[[no_unique_address]]` member, an anonymous member, or two members of one name (a lambda's
-captured pack) gets none, and the checker keeps requiring all of its bytes. Distinct types that
+within its object. A direct non-virtual base is such a member: it is listed as `<baseN>` at its
+offset, with its own record, as the record of the struct that derives from it. An empty member or base
+takes no bytes and is not listed. A union, named or anonymous, is not listed either: the checker treats
+its bytes as padding, since the active member of a union is not known statically, so a whole-object read
+does not require them. A struct with a virtual base, a bit-field, a `long double` member, an unnamed
+member, or two members of one name (a lambda's captured pack) gets none, and the checker keeps
+requiring all of its bytes. So does a base whose tail padding a derived member reuses (EDG's copy of
+the base without it), since that copy is not the base's own object. Distinct types that
 print under one name, such as a local struct in each instance of a function template, share a
 record when their records agree. Otherwise neither gets one, and neither does any struct that
-holds one. A record the frontend prints therefore never makes the checker refuse. On the 93
-corpus programs that get records, checker results are the same with the records removed.
+holds one. A record the frontend prints therefore never makes the checker refuse. Before bases and
+unions were described, checker results on the 93 corpus programs that got records were the same with
+the records removed; `tests/borrowck/cases/layout_base.cpp` covers an unset base member.
 The frontend also records the three by-value pseudo-structs of its floating and wide integer types,
 which are passed as `(byval (struct "__nfcxx_ld"))` and its siblings: a `long double` has 10
 significant bytes, and `_Float128` and `__int128` have 16. Records are not printed for them without

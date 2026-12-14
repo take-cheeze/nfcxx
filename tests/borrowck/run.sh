@@ -54,4 +54,13 @@ else bad "[[nfcxx::unchecked]]: not skipped or not named"; cat "$tmp/err"; fi
 if $nfcxx -fborrowck "$cases/refusal_hides_error.cpp" -o "$tmp/hidden" 2>"$tmp/err"; then bad "a refusal hid a lifetime error"
 elif grep -q 'use-after-scope: x' "$tmp/err"; then ok "a refusal does not hide a lifetime error"; else bad "refusal case: no error"; cat "$tmp/err"; fi
 
+# 10. A direct base is a field of the derived struct: an unset base member is an uninitialized read, at the base's bytes,
+#     and a program that sets it first builds and runs (be/nfcxx_ir.c ir_layout_record; docs/notes/pathb-borrowck.md).
+if $nfcxx -fborrowck "$cases/layout_base.cpp" -o "$tmp/lb" 2>"$tmp/err"; then bad "unset base member was built"
+elif grep -q 'uninitialized: d\[0\.\.4\]' "$tmp/err"; then ok "an unset base member is an uninitialized read"; else bad "base member: no diagnostic"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck "$cases/layout_base_ok.cpp" -o "$tmp/lbok" 2>"$tmp/err"; then
+  "$tmp/lbok" && rc=0 || rc=$?
+  if [ "$rc" = 3 ]; then ok "a set base member builds and runs"; else bad "set base member: exit $rc, expected 3"; fi
+else bad "set base member did not build"; cat "$tmp/err"; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi
