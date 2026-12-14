@@ -702,7 +702,9 @@ void mrbbc_sym(MV *dst, const char *name);
 /* The same calls with the name as an index into the module's name table (mrbbc_lower --sym-ids), which the module
  * hands over with mrbbc_symtab_init before its other code runs: a small index is an immediate at the call site where a
  * name's address takes a literal-pool word. */
-void mrbbc_symtab_init(const char *const *names);
+/* n names; sorted: their indexes in byte order of the names, as little-endian 16-bit numbers (NULL: no ROM symbols, every
+ * name is interned at run time) */
+void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted);
 void mrbbc_sym_i(MV *dst, int name);
 void mrbbc_getiv_i(MV *dst, const MV *self, int name);
 void mrbbc_setiv_i(const MV *self, int name, const MV *v);

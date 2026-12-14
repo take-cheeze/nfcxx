@@ -826,9 +826,9 @@ typedef struct SymPage {
 static SymPage **sym_pages;
 static long sym_page_cap;
 #define SYM_PAGE(id) (sym_pages[(id) >> SYM_PAGE_BITS])
-#define SYM_NAME(id) (SYM_PAGE(id)->names[(id) & (SYM_PAGE_SIZE - 1)])
+#define DYN_NAME(id) (SYM_PAGE(id)->names[(id) & (SYM_PAGE_SIZE - 1)])
 
-static unsigned char sym_encoding(long id) {
+static unsigned char dyn_encoding(long id) {
   return (SYM_PAGE(id)->encodings[(id & (SYM_PAGE_SIZE - 1)) / 4] >> (2 * (id & 3))) & 3;
 }
 
@@ -859,8 +859,8 @@ typedef long SymSlot;
 #define SYM_TABLE_FULL(t) (((t)->count + 1) * 2 > (t)->cap)
 static const char **sym_names;
 static unsigned char *sym_encs;
-#define SYM_NAME(id) (sym_names[id])
-#define sym_encoding(id) (sym_encs[id])
+#define DYN_NAME(id) (sym_names[id])
+#define dyn_encoding(id) (sym_encs[id])
 #define sym_set_encoding(id, encoding) (sym_encs[id] = (encoding))
 
 static void sym_grow(void) {
@@ -874,6 +874,57 @@ static void sym_grow(void) {
   sym_cap = cap;
 }
 #endif
+
+/* ROM symbols: the program's names (mrbbc_symtab_init, mrb_lower.cpp's number_sym_ids) are the ids SYM_STATIC_BASE + k of
+ * the static table, found by a binary search of its name-sorted index, so they cost no RAM. Names interned before the table
+ * arrived (a native gem's init) keep their run-time ids: sym_alias maps those static indexes to them. Run-time names count
+ * up from 0 below the base. */
+#if MRBBC_SMALL_SYMBOLS
+#define SYM_STATIC_BASE 0x8000L
+#else
+#define SYM_STATIC_BASE 0x10000000L
+#endif
+static const char *const *symtab;
+static const unsigned char *symtab_sorted; /* little-endian 16-bit indexes */
+#define SYMTAB_SORTED(i) ((long)symtab_sorted[2 * (i)] | (long)symtab_sorted[2 * (i) + 1] << 8)
+static long symtab_n;
+typedef struct SymAlias { uint16_t k; uint16_t pad; long id; } SymAlias;
+static SymAlias *sym_alias;
+static long sym_alias_n;
+
+static int sym_static_p(long id) { return id >= SYM_STATIC_BASE && id < SYM_STATIC_BASE + symtab_n; }
+static const char *sym_name(long id) { return sym_static_p(id) ? symtab[id - SYM_STATIC_BASE] : DYN_NAME(id); }
+#define SYM_NAME(id) sym_name(id)
+static int name_ascii_only(const char *s);
+static unsigned char sym_encoding(long id) {
+  if (sym_static_p(id)) return name_ascii_only(symtab[id - SYM_STATIC_BASE]) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8;
+  return dyn_encoding(id);
+}
+
+/* The id of static name k: its alias when the name was interned first, else SYM_STATIC_BASE + k */
+static long sym_static_id(long k) {
+  long lo = 0, hi = sym_alias_n;
+  while (lo < hi) {
+    long mid = lo + (hi - lo) / 2;
+    if (sym_alias[mid].k < k) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < sym_alias_n && sym_alias[lo].k == k ? sym_alias[lo].id : SYM_STATIC_BASE + k;
+}
+
+/* The static index of name, or -1 */
+static long sym_static_find(const char *name) {
+  long lo = 0, hi = symtab_n;
+  if (symtab_sorted == NULL) return -1;
+  while (lo < hi) {
+    long mid = lo + (hi - lo) / 2;
+    int c = strcmp(symtab[SYMTAB_SORTED(mid)], name);
+    if (c == 0) return SYMTAB_SORTED(mid);
+    if (c < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return -1;
+}
 
 typedef struct SymTable {
   SymSlot *slots; /* open addressing: index + 1, or 0 for an empty entry */
@@ -898,7 +949,7 @@ static void sym_rehash(SymTable *table) {
   if (slots == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   memset(slots, 0, (size_t)cap * sizeof *slots);
   for (long k = 0; k < sym_count; k++) {
-    unsigned long hash = name_hash(SYM_NAME(k));
+    unsigned long hash = name_hash(DYN_NAME(k));
     if (&sym_tables[sym_shard(hash)] != table) continue;
     unsigned long i = sym_bucket(hash, cap);
     while (slots[i]) i = (i + 1) & (unsigned long)(cap - 1);
@@ -934,24 +985,30 @@ static long intern_enc(const char *name, int binary) {
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
 #endif
+  if (!binary) {
+    long k = sym_static_find(name);
+    if (k >= 0) {
+      k = sym_static_id(k);
+      SYM_CACHE_FILL(SYM_NAME(k), k);
+      return k;
+    }
+  }
   unsigned long hash = name_hash(name);
   SymTable *table = &sym_tables[sym_shard(hash)];
   for (i = table->cap ? sym_bucket(hash, table->cap) : 0;
        table->cap && table->slots[i]; i = (i + 1) & (unsigned long)(table->cap - 1)) {
     long k = table->slots[i] - 1;
-    const char *n = SYM_NAME(k);
-    if ((sym_encoding(k) == MRBBC_ENC_BINARY) != binary) continue;
+    const char *n = DYN_NAME(k);
+    if ((dyn_encoding(k) == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
       if (!binary) SYM_CACHE_FILL(name, k);
       return k;
     }
     if (strcmp(n, name) == 0) return k;
   }
-#if MRBBC_SMALL_SYMBOLS
-  if (sym_count == UINT16_MAX - 1) mrbbc_raise("RuntimeError", "symbol table overflow (65534 symbols)");
-#endif
+  if (sym_count == SYM_STATIC_BASE - 1) mrbbc_raise("RuntimeError", "symbol table overflow");
   if (sym_count == sym_cap) sym_grow();
-  SYM_NAME(sym_count) = name;
+  DYN_NAME(sym_count) = name;
   sym_set_encoding(sym_count, binary ? MRBBC_ENC_BINARY : name_ascii_only(name) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8);
   if (SYM_TABLE_FULL(table)) {
     sym_rehash(table);
@@ -972,13 +1029,17 @@ static long intern_lookup_enc(const char *name, int binary) {
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
 #endif
+  if (!binary) {
+    long k = sym_static_find(name);
+    if (k >= 0) return sym_static_id(k);
+  }
   unsigned long hash = name_hash(name);
   const SymTable *table = &sym_tables[sym_shard(hash)];
   if (table->cap == 0) return -1;
   for (i = sym_bucket(hash, table->cap); table->slots[i]; i = (i + 1) & (unsigned long)(table->cap - 1)) {
     long k = table->slots[i] - 1;
-    const char *n = SYM_NAME(k);
-    if ((sym_encoding(k) == MRBBC_ENC_BINARY) != binary) continue;
+    const char *n = DYN_NAME(k);
+    if ((dyn_encoding(k) == MRBBC_ENC_BINARY) != binary) continue;
     if (n == name) {
       if (!binary) SYM_CACHE_FILL(name, k);
       return k;
@@ -1399,9 +1460,40 @@ void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
 
 void mrbbc_sym(MV *dst, const char *name) { rc_push_item(dst, sym_value(intern(name))); }
 
-static const char *const *symtab;
-void mrbbc_symtab_init(const char *const *names) { symtab = names; }
-void mrbbc_sym_i(MV *dst, int name) { mrbbc_sym(dst, symtab[name]); }
+/* names: the program's table of n names; sorted: their indexes in byte order of the names (NULL: they are interned at run
+ * time as any other name). A name interned before this call keeps its id (sym_alias). */
+void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted) {
+  long j, m = 0;
+  symtab = names;
+  if (sorted == NULL || n <= 0 || n > UINT16_MAX) return;
+  for (j = 0; j < sym_count; j++) {
+    if (dyn_encoding(j) == MRBBC_ENC_BINARY) continue;
+    symtab_sorted = sorted;
+    symtab_n = n;
+    if (sym_static_find(DYN_NAME(j)) >= 0) m++;
+    symtab_sorted = NULL;
+    symtab_n = 0;
+  }
+  if (m > 0) {
+    sym_alias = malloc((size_t)m * sizeof *sym_alias);
+    if (sym_alias == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  }
+  symtab_sorted = sorted;
+  symtab_n = n;
+  for (j = 0; j < sym_count; j++) {
+    long k, a;
+    if (dyn_encoding(j) == MRBBC_ENC_BINARY || (k = sym_static_find(DYN_NAME(j))) < 0) continue;
+    for (a = sym_alias_n; a > 0 && sym_alias[a - 1].k > k; a--) sym_alias[a] = sym_alias[a - 1];
+    sym_alias[a].k = (uint16_t)k;
+    sym_alias[a].pad = 0;
+    sym_alias[a].id = j;
+    sym_alias_n++;
+  }
+}
+void mrbbc_sym_i(MV *dst, int name) {
+  if (symtab_sorted != NULL) rc_push_item(dst, sym_value(sym_static_id(name)));
+  else mrbbc_sym(dst, symtab[name]);
+}
 void mrbbc_getiv_i(MV *dst, const MV *self, int name) { mrbbc_getiv(dst, self, symtab[name]); }
 void mrbbc_setiv_i(const MV *self, int name, const MV *v) { mrbbc_setiv(self, symtab[name], v); }
 void mrbbc_getconst_i(MV *dst, int name) { mrbbc_getconst(dst, symtab[name]); }
