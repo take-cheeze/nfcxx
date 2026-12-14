@@ -18,7 +18,8 @@
 
 /* a counting runtime (MRBBC_RC, MRBBC_RC_VERIFY): a value the layer stores in a counted slot (a frame's, a register) is counted
  * there, because leaving the frame or overwriting the register releases it */
-#if (defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)
+#if ((defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)) && \
+    !(defined(MRBBC_RC_DEFERRED) && MRBBC_RC_DEFERRED)
 #define nfcx_rc_count(v) mrbbc_rc_inc_word((v).w)
 #else
 #define nfcx_rc_count(v) ((void)0)

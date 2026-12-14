@@ -145,6 +145,14 @@ double mrbbc_crm_pow(double x, double y);
 #ifndef MRBBC_RC_TRACE_BACKUP
 #define MRBBC_RC_TRACE_BACKUP 0
 #endif
+/* MRBBC_RC_DEFERRED=1 (with MRBBC_RC): the frames' slots and the C locals hold no counts (the lowering takes
+ * --rc-heap-counts, not --rc-counts); a drain pins what they hold instead. Only the heap's edges are counted. */
+#ifndef MRBBC_RC_DEFERRED
+#define MRBBC_RC_DEFERRED 0
+#endif
+#if MRBBC_RC_DEFERRED && !MRBBC_RC_FREEING
+#error "MRBBC_RC_DEFERRED needs MRBBC_RC"
+#endif
 typedef struct GCHdr {
 #if !MRBBC_GC_WALK
   struct GCHdr *next;  /* every object, newest first */
@@ -158,7 +166,7 @@ typedef struct GCHdr {
   uint8_t frozen : 1; /* independent of the mark bit, so collection preserves freeze */
   /* An Array that stands for an Enumerator whose each yields several values per element (a blockless each_with_index's
    * [element, index] pairs (MULTI_PAIRS), to_enum's values when each yield gave two or more (MULTI_VALUES)): see
-   * enum_multi_block */
+   * enum_multi_block. A GC_VEC with bit 1 is a heap frame of MRBBC_RC_DEFERRED (rc_frame_note) */
   uint8_t multi : 2;
   /* An Array made by a literal of the lowered code (mrbbc_ary_lit) that no runtime code has read since (ary_of clears it):
    * the lowered code may keep Float items unboxed in it (MAry.fd, ary_flt_seen; "Float items of Arrays" in
@@ -611,6 +619,13 @@ static inline void mv_set_counted(MV *slot, MV v) {
 #else
 #define mv_store_counted(dst, v) (*(dst) = (v))
 #define mv_set_counted(slot, v) (*(slot) = (v))
+#endif
+/* A store into a frame's slot or a C local: counted as mv_store_counted when frames hold counts, a plain store under
+ * MRBBC_RC_DEFERRED (the drain pins the frames). */
+#if MRBBC_RC_DEFERRED
+#define mv_fstore(dst, v) (*(dst) = (v))
+#else
+#define mv_fstore(dst, v) mv_store_counted(dst, v)
 #endif
 static inline void set_obj(MV *dst, int tag, const void *p) { mv_store_counted(dst, ptr_value(tag, p)); }
 

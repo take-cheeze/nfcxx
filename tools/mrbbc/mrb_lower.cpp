@@ -707,6 +707,7 @@ std::string gc_frame_slot() {
 std::size_t blk_rec_bytes() { return 80 * static_cast<std::size_t>(g_pointer_bytes); }
 bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
+bool g_rc_heap = false;    // LowerOptions::rc_heap_counts (or rc_counts): a heap store of the lowered code counts
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = true;  // LowerOptions::direct_static_sends (--no-direct-static-sends turns direct_static_target off)
 bool g_visibility_used = false;  // the program names a visibility keyword: explicit calls may hit a private method (type_class_prepare)
@@ -1376,7 +1377,13 @@ void emit_ary_set(Ctx &c, const std::string &recv, const std::string &idx, const
   ++opened;
   const std::string i = open_if_index(c, idx, opened);
   const std::string e = open_if_element(c, p, i, false, opened);
-  c.line("(copy " + vsize() + " " + e + " " + val + ")");
+  if (g_rc_heap && word_layout()) {
+    // (the item is a counted holder: the new word counts, the old one is released)
+    const std::string w = load_word(c, val);
+    c.line("(eval (call void &\"mrbbc_rc_inc_word\" " + w + ")) (eval (call void &\"mrbbc_rc_store_word\" " + e + " " + w + "))");
+  } else {
+    c.line("(copy " + vsize() + " " + e + " " + val + ")");
+  }
   c.line("(goto " + done + ")");
   close_ifs(c, opened);
 }
@@ -1465,7 +1472,8 @@ void emit_ary_set_flt(Ctx &c, const std::string &recv, const std::string &idx, c
   const std::string dp = ary_fd_addr(c, p, off), ep = c.fresh();
   c.line("(store double " + dp + " " + u.d + ")");
   c.line("(let " + ep + " (ptr " + wt + ") (offset " + e + " 0))");
-  c.line("(store " + wt + " " + ep + " " + wconst(8) + ")");
+  if (g_rc_heap) c.line("(eval (call void &\"mrbbc_rc_store_word\" " + ep + " " + wconst(8) + "))");  // (the old item released)
+  else c.line("(store " + wt + " " + ep + " " + wconst(8) + ")");
   c.line("(goto " + done + ")");
   close_ifs(c, opened);
   c.line("(eval (call void &\"mrbbc_flt_box\" " + val + " " + u.d + "))))");
@@ -2193,7 +2201,8 @@ void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const st
   c.line("      (let " + node + " (ptr unsigned_char) (load (ptr unsigned_char) " + np + "))");
   c.line("      (let " + vp + " (ptr " + w + ") (offset " + node + " " + std::to_string(val_off) + "))");
   // (counting: the node's old value is released, as mrbbc_setiv_ic's store does)
-  if (g_rc_counts) c.line("      " + rc_count(vw) + "(eval (call void &\"mrbbc_rc_store_word\" " + vp + " " + vw + "))");
+  if (g_rc_heap && g_value_bytes != 16)
+    c.line("      (eval (call void &\"mrbbc_rc_inc_word\" " + vw + ")) (eval (call void &\"mrbbc_rc_store_word\" " + vp + " " + vw + "))");
   else c.line("      (store " + w + " " + vp + " " + vw + ")");
   c.line("      (goto " + done + ")))" + (g_rt_direct ? "" : "))") + "))");
   c.line(call);
@@ -19572,6 +19581,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
   g_rc_counts = options.rc_counts;
+  g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;
@@ -19937,6 +19947,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
   g_rc_counts = options.rc_counts;
+  g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
   g_ver_regions = options.ver_regions;

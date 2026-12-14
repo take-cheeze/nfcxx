@@ -173,7 +173,7 @@ void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from
   if (bang) {
     str_store(dst, (MV *)recv, &out, to);
   } else {
-    mv_store_counted(dst, new_str_value(out.p ? out.p : "", (long)out.n));
+    mv_fstore(dst, new_str_value(out.p ? out.p : "", (long)out.n));
     str_of(dst)->enc = to;
   }
   buf_release(&out);
