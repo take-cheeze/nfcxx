@@ -193,7 +193,7 @@ static inline void hdr_rc_dec(GCHdr *h) {
 enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN };
+       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN, GC_NRUN };
 /* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
@@ -334,14 +334,26 @@ typedef struct MDef {
 
 /* A run of a def table (mrbbc_def_table) on a method list, in place of an MDef per row: the rows stay in the program's
  * static data (names[i], and info's 4 bytes per row), the last one the newest, so a method costs no RAM until something
- * changes it (add_def then gives the row an MDef of its own in its place, run_split). vis is the visibility of the run's
- * rows (initialize and the other private_name ones: private). Told apart from an MDef by its GCHdr kind (GC_RUN). */
+ * changes it (add_def then gives the row an MDef of its own in its place, run_cut). The rows below split have the
+ * visibility vis, the others vis2 (split 0: all vis2), so a class body's public rows and the private ones after them are one
+ * run (initialize and the other private_name ones: private). Told apart from an MDef by its GCHdr kind (GC_RUN). */
 typedef struct MRun {
   struct MDef *next;
   const char *const *names;
   const unsigned char *info;
-  int n, vis;
+  int n;
+  uint16_t split;
+  uint8_t vis, vis2;
 } MRun;
+
+/* A run of a native gem's static method table (mrbbc_def_rows), as MRun is of a def table: row i at rows + i * fmt->stride is
+ * the method id_base + i. Told apart by its GCHdr kind (GC_NRUN). */
+typedef struct MNRun {
+  struct MDef *next;
+  const MrbbcRowFormat *fmt;
+  const char *rows;
+  int n, id_base;
+} MNRun;
 
 typedef struct MIvar {
   const char *name;
@@ -368,25 +380,11 @@ typedef struct MConst {
   struct MConst *next;
 } MConst;
 
-typedef struct MClass {
-  const char *key, *name;
-  char *owned_name;  /* the buffer of a full name (A::B), freed with the class; NULL when name is the producer's string */
-  MDef *defs;
-  MDef *sdefs;          /* the singleton methods (def self.name, SDEF): called on the class itself, inherited by subclasses */
-  MIvar *ivars;
-  struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
-  struct MClass *next;
-  uint8_t is_module : 1;        /* a module (MODULE) rather than a class: it has no superclass */
-  uint8_t is_native : 1;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
-  uint8_t is_struct : 1;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
-  uint8_t anon : 1;             /* a Struct class not yet named by a constant */
-  uint8_t is_data : 1;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
-  uint8_t ivar_slots;       /* the inline ivar slots a new instance gets (obj_new): the most ivars an instance has had, up to
-                             * OBJ_SLOTS_MAX */
-  uint8_t esc_n;
-  MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
-  MConst *sconsts;      /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
-  const char **smembers; /* the ivar keys of the members, in order (static strings of the lowered code) */
+/* The parts of a class few classes have: written through cls_x, which makes the record, and read through cls_xr, which gives
+ * an empty one while there is none. */
+typedef struct MClassX {
+  struct MConst *sconsts; /* the constants of its singleton class: those a `class << self` body sets (mrbbc_setconst_singleton) */
+  const char **smembers;  /* the ivar keys of the members, in order (static strings of the lowered code) */
   long nsmembers;
   /* the program modules `include` put in this class or module, in the order of the includes (the last is the first after
    * the class in the method lookup, as Ruby's ancestors have it), and those `extend` put in its singleton (class methods) */
@@ -396,6 +394,26 @@ typedef struct MClass {
    * is the first in the method lookup, before the class's own methods, as Ruby's ancestors have it) */
   struct MClass **pres;
   long npre;
+} MClassX;
+
+typedef struct MClass {
+  const char *key, *name;
+  MDef *defs;
+  MDef *sdefs;          /* the singleton methods (def self.name, SDEF): called on the class itself, inherited by subclasses */
+  MIvar *ivars;
+  struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
+  struct MClass *next;
+  MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
+  MClassX *x;           /* NULL until the class has one of its rarer parts (cls_x) */
+  uint8_t is_module : 1;        /* a module (MODULE) rather than a class: it has no superclass */
+  uint8_t is_native : 1;        /* a class an extension defines (mrbbc_native_class): NoMethodError names its instances as CRuby does */
+  uint8_t is_struct : 1;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
+  uint8_t anon : 1;             /* a Struct class not yet named by a constant */
+  uint8_t is_data : 1;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
+  uint8_t ivar_slots;       /* the inline ivar slots a new instance gets (obj_new): the most ivars an instance has had, up to
+                             * OBJ_SLOTS_MAX */
+  uint8_t esc_n;
+  uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
   /* Instances that died in the lowered code that owned them (mrbbc_obj_dead), for the next new of the class to reuse
    * (mrbbc_new_simple): valid while esc_gen is the count of collections (a collection empties the pool) */
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
@@ -405,6 +423,12 @@ typedef struct MClass {
 #endif
   long esc_gen;
 } MClass;
+
+/* the rarer parts of c (an empty record while it has none): read only */
+static inline const MClassX *cls_xr(const MClass *c) {
+  static const MClassX none;
+  return c->x != NULL ? c->x : &none;
+}
 
 /* An object. Its instance variables are the list at ivars (the last one set first). Its first nslot nodes are not objects
  * of their own but the slots at the end of the object (slot[0..nslot), the first nused of them taken, in the order the

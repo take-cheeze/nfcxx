@@ -1908,6 +1908,15 @@ const std::set<std::string> kTracedReflection = {"send", "__send__", "public_sen
                                                  "respond_to?"};
 
 // A symbol's name, as a static string shared by every use of the symbol in the module.
+// The full name a CLASS or MODULE in a class body gives when its cbase is nil: the body's lexical scope and the name. The
+// runtime keeps the string only when the outer class's name makes it (mrbbc_class_in), so a wrong guess costs nothing.
+std::string class_full_guess(Shared &sh, const mrb::Irep &irep, Kind kind, const std::string &name) {
+  if (kind != Kind::Class) return std::string();
+  const auto lx = sh.lexical.find(&irep);
+  if (lx == sh.lexical.end() || lx->second.empty() || lx->second.find("<<") != std::string::npos) return std::string();
+  return lx->second + "::" + name;
+}
+
 std::string symbol_data(Shared &sh, const std::string &name) {
   auto it = sh.symbols.find(name);
   if (it != sh.symbols.end()) return it->second;
@@ -16398,6 +16407,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
                  symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(0) + " (const long 1)))");
           break;
         }
+        const std::string full = class_full_guess(sh, irep, kind, sym_at(irep, x[1], in.pc));
+        if (!full.empty()) {
+          c.line("(eval (call void &\"mrbbc_module_in\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
+                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + " @\"" + symbol_data(sh, full) + "\"))");
+          break;
+        }
         c.line("(eval (call void &\"mrbbc_module\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
                symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + "))");
         break;
@@ -16413,6 +16428,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           // in a `class << self` body: a class of the singleton class (its self, R(0), is the class)
           c.line("(eval (call void &\"mrbbc_class_singleton\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) +
                  " @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(0) + " (const long 0)))");
+          break;
+        }
+        const std::string full = class_full_guess(sh, irep, kind, sym_at(irep, x[1], in.pc));
+        if (!full.empty()) {
+          c.line("(eval (call void &\"mrbbc_class_in\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
+                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + " @\"" + symbol_data(sh, full) + "\"))");
           break;
         }
         c.line("(eval (call void &\"mrbbc_class\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
