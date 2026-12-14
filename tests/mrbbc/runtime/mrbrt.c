@@ -22645,6 +22645,10 @@ void mrbbc_clo_own_nested(const MV *blk, long nd) {
 }
 
 void mrbbc_gc_leave(MrbbcGCFrame *f) { gc_top = f->prev; }
+int mrbbc_gc_leave_u(MrbbcGCFrame *f) {
+  mrbbc_gc_leave(f);
+  return unwind_pending;
+}
 
 /* Closures opened on a frame on the stack (mrb_lower.cpp's iter_open_frame). The other path of a map, select or reject loop
  * gives its block to a call that may keep it (a Lazy's map keeps it in the Enumerator) while the frame of the method or the

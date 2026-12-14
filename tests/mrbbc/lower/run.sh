@@ -665,6 +665,21 @@ else
   fail=1
 fi
 
+# A method's function returns the unwind flag, and a direct call tests it: no call of mrbbc_unwinding follows one.
+printf 'class C\n  def f(x) = x + 1\n  def g(x) = f(x) * 2\nend\nC.new.g(1)\n' > "$work/dflag.rb"
+if "$MRBC" -o "$work/dflag.rite" "$work/dflag.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-rt-direct "$work/dflag.rite" > "$work/dflag.ir" &&
+  awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(ret int)")) ints++; direct_fn = 0 }
+       /^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
+       body && /call int &"mrb_m[0-9]+"/ { direct++ }
+       body && /call bool &"mrbbc_unwinding"/ { checks++ }
+       END { exit !(fns >= 2 && ints == fns && direct >= 1 && checks == 0) }' "$work/dflag.ir"; then
+  :
+else
+  echo "FAIL direct flag: expected the methods to return the unwind flag and the direct call to test it"
+  fail=1
+fi
+
 # A native entry roots its body and dependencies and binds to the compiled method.
 # shellcheck disable=SC2086
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&

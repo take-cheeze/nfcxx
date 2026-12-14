@@ -188,6 +188,8 @@ void mrbbc_blk_enter(const MV *blk);
  * the running block's home and frame, and its disp owners (nd of them). */
 void mrbbc_clo_own_nested(const MV *blk, long nd);
 void mrbbc_gc_leave(MrbbcGCFrame *f);
+/* mrbbc_gc_leave with the unwind flag (mrbbc_unwinding) as the result: what a method's function returns */
+int mrbbc_gc_leave_u(MrbbcGCFrame *f);
 /* A register copy's word counted (the lowering's --rc-counts, for a runtime built with MRBBC_RC_VERIFY). */
 #ifdef MRBBC_WORD /* the word layouts only (value 8 and 4) */
 void mrbbc_rc_inc_word(MRBBC_WORD w);
