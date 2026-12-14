@@ -1,7 +1,8 @@
 ; Trusted call-effects summaries of C library functions that take and return scalars only, for
 ; scripts/pathb-borrowck.rb --effects. Each one reads no program memory and writes none, and does not throw. They
-; are deliberately few: a function that takes a pointer of unknown size (memcpy, strlen), is variadic (printf), or
-; keeps a pointer (pthread_create, malloc's storage) has no closed summary the checker can state. fabs, floor, ceil and
+; are deliberately few: a function that takes a pointer of unknown size (memcpy), is variadic (printf), or keeps a
+; pointer (pthread_create, malloc's storage) has no closed summary the checker can state. The string functions (strlen,
+; strcmp, memcmp) are in scripts/pathb-string.effects. fabs, floor, ceil and
 ; trunc set no errno, and abs, labs and llabs have no overflow to report, unlike sqrt or the conversions.
 (call-effects "sched_yield" (returns int) (nothrow) (noescape) (closed) (args))
 (call-effects "getpid" (returns int) (nothrow) (noescape) (closed) (args))
