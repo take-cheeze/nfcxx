@@ -390,6 +390,15 @@ RT_SHARED void *alloc(size_t n) {
   return p;
 }
 
+/* the rarer parts of c to write (cls_xr reads them): made empty the first time, a raw buffer of the class */
+static MClassX *cls_x(MClass *c) {
+  if (c->x == NULL) {
+    c->x = alloc(sizeof *c->x);
+    memset(c->x, 0, sizeof *c->x);
+  }
+  return c->x;
+}
+
 /* The builtin codes of the program: a runtime compiled with the header of scripts/mrbbc-used-builtins.rb (-include) has
  * MRBBC_USED_<NAME>(code) for a dispatcher whose codes the program and the runtime pass are all known. Each such dispatcher
  * refuses any other code first, so the compiler drops the cases of the codes nothing passes. */
@@ -690,7 +699,7 @@ void mrbbc_flt_new(MV *dst, long long bits) {
 #if MRBBC_VALUE == 4 && UINTPTR_MAX == 0xffffffffu && !defined(__unix__) && !defined(__APPLE__) && !defined(_WIN32)
 /* Stay in the same 16-byte pool size classes on a Cortex-M, including the conservative collector's link. */
 typedef char mrbbc_small_def[sizeof(GCHdr) + sizeof(MDef) <= (MRBBC_SMALL_SYMBOLS ? 48 : 64) ? 1 : -1];
-typedef char mrbbc_small_class[sizeof(GCHdr) + sizeof(MClass) <= 96 ? 1 : -1];
+typedef char mrbbc_small_class[sizeof(GCHdr) + sizeof(MClass) <= 64 ? 1 : -1];
 #endif
 /* The lowered code's Float operations box their result here (the word layouts). The lowered code tells a Float by the
  * header's kind byte, 4 bytes before the object, so that byte's place and value are fixed: */
@@ -1754,12 +1763,12 @@ static MHit find_in_pres_hit(MClass *c, const char *name, MClass **where, long *
 static MHit find_in_incs_hit(MClass *c, const char *name, MClass **where, long *sym) {
   long i;
   MHit none = {NULL, -1};
-  for (i = c->ninc; i-- > 0;) {
-    MClass *m = c->incs[i];
+  for (i = cls_xr(c)->ninc; i-- > 0;) {
+    MClass *m = cls_xr(c)->incs[i];
     MHit h = none;
-    if (m->npre != 0) h = find_in_pres_hit(m, name, &m, sym);
+    if (cls_xr(m)->npre != 0) h = find_in_pres_hit(m, name, &m, sym);
     if (h.node == NULL) h = find_hit(m->defs, name, sym);
-    if (h.node == NULL && m->ninc != 0) h = find_in_incs_hit(m, name, &m, sym);
+    if (h.node == NULL && cls_xr(m)->ninc != 0) h = find_in_incs_hit(m, name, &m, sym);
     if (h.node != NULL) {
       if (where != NULL) *where = m;
       return h;
@@ -1773,12 +1782,12 @@ static MHit find_in_incs_hit(MClass *c, const char *name, MClass **where, long *
 static MHit find_in_pres_hit(MClass *c, const char *name, MClass **where, long *sym) {
   long i;
   MHit none = {NULL, -1};
-  for (i = c->npre; i-- > 0;) {
-    MClass *m = c->pres[i];
+  for (i = cls_xr(c)->npre; i-- > 0;) {
+    MClass *m = cls_xr(c)->pres[i];
     MHit h = none;
-    if (m->npre != 0) h = find_in_pres_hit(m, name, &m, sym);
+    if (cls_xr(m)->npre != 0) h = find_in_pres_hit(m, name, &m, sym);
     if (h.node == NULL) h = find_hit(m->defs, name, sym);
-    if (h.node == NULL && m->ninc != 0) h = find_in_incs_hit(m, name, &m, sym);
+    if (h.node == NULL && cls_xr(m)->ninc != 0) h = find_in_incs_hit(m, name, &m, sym);
     if (h.node != NULL) {
       if (where != NULL) *where = m;
       return h;
@@ -1798,13 +1807,13 @@ static MHit find_chain_walk(MClass *c, const char *name, MClass **where) {
   long sym = -2;
   MHit h = {NULL, -1};
   for (; c != NULL; c = c->super) {
-    if (c->npre != 0 && (h = find_in_pres_hit(c, name, where, &sym)).node != NULL) return h;
+    if (cls_xr(c)->npre != 0 && (h = find_in_pres_hit(c, name, where, &sym)).node != NULL) return h;
     h = find_hit(c->defs, name, &sym);
     if (h.node != NULL) {
       if (where != NULL) *where = c;
       return h;
     }
-    if (c->ninc != 0 && (h = find_in_incs_hit(c, name, where, &sym)).node != NULL) return h;
+    if (cls_xr(c)->ninc != 0 && (h = find_in_incs_hit(c, name, where, &sym)).node != NULL) return h;
   }
   return h;
 }
@@ -1850,8 +1859,8 @@ static void mro_push(MClass ***v, long *n, long *cap, MClass *c) {
 static void mro_prepends(MClass ***v, long *n, long *cap, long from, MClass *c);
 static void mro_expand(MClass ***v, long *n, long *cap, long from, MClass *c) {
   long i, j;
-  for (i = c->ninc; i-- > 0;) {
-    MClass *m = c->incs[i];
+  for (i = cls_xr(c)->ninc; i-- > 0;) {
+    MClass *m = cls_xr(c)->incs[i];
     int seen = 0;
     for (j = from; j < *n && !seen; j++) seen = (*v)[j] == m;
     if (seen) continue;
@@ -1863,8 +1872,8 @@ static void mro_expand(MClass ***v, long *n, long *cap, long from, MClass *c) {
 /* the modules c prepends (mrbbc_prepend), the last prepended first, each with its own prepends before it and its includes after */
 static void mro_prepends(MClass ***v, long *n, long *cap, long from, MClass *c) {
   long i, j;
-  for (i = c->npre; i-- > 0;) {
-    MClass *m = c->pres[i];
+  for (i = cls_xr(c)->npre; i-- > 0;) {
+    MClass *m = cls_xr(c)->pres[i];
     int seen = 0;
     for (j = from; j < *n && !seen; j++) seen = (*v)[j] == m;
     if (seen) continue;
@@ -1891,11 +1900,11 @@ static int has_ancestor(MClass *c, MClass *m) {
   for (; c != NULL; c = c->super) {
     long i;
     if (c == m) return 1;
-    for (i = 0; i < c->ninc; i++) {
-      if (has_ancestor(c->incs[i], m)) return 1;
+    for (i = 0; i < cls_xr(c)->ninc; i++) {
+      if (has_ancestor(cls_xr(c)->incs[i], m)) return 1;
     }
-    for (i = 0; i < c->npre; i++) {
-      if (has_ancestor(c->pres[i], m)) return 1;
+    for (i = 0; i < cls_xr(c)->npre; i++) {
+      if (has_ancestor(cls_xr(c)->pres[i], m)) return 1;
     }
   }
   return 0;
@@ -2224,8 +2233,8 @@ void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc) {
       x->key = x->name = "";
       o->ext = x;
     }
-    for (i = 0; i < o->ext->ninc; i++) seen = seen || o->ext->incs[i] == m;
-    if (!seen) cls_list_add(&o->ext->incs, &o->ext->ninc, m);
+    for (i = 0; i < cls_xr(o->ext)->ninc; i++) seen = seen || cls_xr(o->ext)->incs[i] == m;
+    if (!seen) cls_list_add(&cls_x(o->ext)->incs, &cls_x(o->ext)->ninc, m);
   }
   rc_push_item(dst, argv[0]);
 }
@@ -2272,9 +2281,9 @@ void mrbbc_remove_singleton(MV *dst, MV *argv, long argc) {
 static const MDef *find_in_module(MClass *m, const char *name, MDef *buf) {
   long sym = -2;
   MHit h = {NULL, -1};
-  if (m->npre != 0) h = find_in_pres_hit(m, name, NULL, &sym);
+  if (cls_xr(m)->npre != 0) h = find_in_pres_hit(m, name, NULL, &sym);
   if (h.node == NULL) h = find_hit(m->defs, name, &sym);
-  if (h.node == NULL && m->ninc != 0) h = find_in_incs_hit(m, name, NULL, &sym);
+  if (h.node == NULL && cls_xr(m)->ninc != 0) h = find_in_incs_hit(m, name, NULL, &sym);
   return hit_def(h, buf);
 }
 
@@ -2287,16 +2296,16 @@ static const MDef *find_obj_sdef(const MV *recv, const char *name, MDef *buf) {
   long i;
   if (tag_of(recv) != MRBBC_OBJ) return NULL;
   x = obj_of(recv)->ext;
-  for (i = x != NULL ? x->ninc : 0; i-- > 0;) {
-    d = find_in_module(x->incs[i], name, buf);
+  for (i = x != NULL ? cls_xr(x)->ninc : 0; i-- > 0;) {
+    d = find_in_module(cls_xr(x)->incs[i], name, buf);
     if (d != NULL) return d;
   }
   d = find_def(obj_of(recv)->sdefs, name, buf);
   if (d != NULL || x == NULL) return d;
-  for (i = x->next_; i-- > 0;) {
-    MClass *m = x->exts[i];
+  for (i = cls_xr(x)->next_; i-- > 0;) {
+    MClass *m = cls_xr(x)->exts[i];
     d = find_def(m->defs, name, buf);
-    if (d == NULL && m->ninc != 0) d = find_in_incs(m, name, NULL, buf);
+    if (d == NULL && cls_xr(m)->ninc != 0) d = find_in_incs(m, name, NULL, buf);
     if (d != NULL) return d;
   }
   return NULL;
@@ -2308,15 +2317,15 @@ static int extends_module(const MV *v, MClass *m) {
   long i;
   if (tag_of(v) == MRBBC_OBJ) {
     c = obj_of(v)->ext;
-    for (i = 0; c != NULL && i < c->next_; i++) {
-      if (has_ancestor(c->exts[i], m)) return 1;
+    for (i = 0; c != NULL && i < cls_xr(c)->next_; i++) {
+      if (has_ancestor(cls_xr(c)->exts[i], m)) return 1;
     }
     return 0;
   }
   if (tag_of(v) != MRBBC_CLS) return 0;
   for (c = cls_of(v); c != NULL; c = c->super) {
-    for (i = 0; i < c->next_; i++) {
-      if (has_ancestor(c->exts[i], m)) return 1;
+    for (i = 0; i < cls_xr(c)->next_; i++) {
+      if (has_ancestor(cls_xr(c)->exts[i], m)) return 1;
     }
   }
   return 0;
@@ -2343,9 +2352,9 @@ RT_SHARED MClass *kernel_module(void) {
     kernel->key = kernel->name = "Kernel";
     kernel->is_module = 1;
     /* Kernel precedes all other includes in insertion order, so lookup visits it last. */
-    cls_list_add(&object->incs, &object->ninc, kernel);
-    memmove(object->incs + 1, object->incs, (size_t)(object->ninc - 1) * sizeof *object->incs);
-    object->incs[0] = kernel;
+    cls_list_add(&cls_x(object)->incs, &cls_x(object)->ninc, kernel);
+    memmove(cls_x(object)->incs + 1, cls_x(object)->incs, (size_t)(cls_x(object)->ninc - 1) * sizeof *cls_x(object)->incs);
+    cls_x(object)->incs[0] = kernel;
     kernel->next = class_registry;
     class_registry = kernel;
     kernel_mod = kernel;
@@ -2408,11 +2417,11 @@ void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which
     if (which == 0) {
       if (has_ancestor(m, target)) mrbbc_raise("ArgumentError", "cyclic include detected");
       if (has_ancestor(target, m)) continue;
-      cls_list_add(&target->incs, &target->ninc, m);
+      cls_list_add(&cls_x(target)->incs, &cls_x(target)->ninc, m);
     } else if (tag_of(&self) == MRBBC_CLS) {
       MClass *c = cls_of(&self);
       if (extends_module(&self, m)) continue;
-      cls_list_add(&c->exts, &c->next_, m);
+      cls_list_add(&cls_x(c)->exts, &cls_x(c)->next_, m);
     } else {
       MObj *o = obj_of(&self);
       if (extends_module(&self, m)) continue;
@@ -2421,7 +2430,7 @@ void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which
         x->key = x->name = "";
         o->ext = x;
       }
-      cls_list_add(&o->ext->exts, &o->ext->next_, m);
+      cls_list_add(&cls_x(o->ext)->exts, &cls_x(o->ext)->next_, m);
     }
   }
   /* then each module's hook, as CRuby calls it after append_features (extend_object): M.included(base) for include,
@@ -2463,7 +2472,7 @@ void mrbbc_prepend(MV *dst, const MV *recv, const MV *argv, long argc) {
     MClass *m = cls_of(&argv[k]);
     int seen = 0;
     if (has_ancestor(m, target)) mrbbc_raise("ArgumentError", "cyclic prepend detected");
-    for (i = 0; i < target->npre && !seen; i++) seen = target->pres[i] == m;
+    for (i = 0; i < cls_xr(target)->npre && !seen; i++) seen = cls_xr(target)->pres[i] == m;
     if (seen) continue;
     if (has_ancestor(target, m)) {
       char msg[512];
@@ -2471,7 +2480,7 @@ void mrbbc_prepend(MV *dst, const MV *recv, const MV *argv, long argc) {
                target->name);
       mrbbc_raise("NotImplementedError", msg);
     }
-    cls_list_add(&target->pres, &target->npre, m);
+    cls_list_add(&cls_x(target)->pres, &cls_x(target)->npre, m);
   }
   rc_push_item(dst, *recv);
 }
@@ -2520,10 +2529,10 @@ static MHit find_sdef_chain_hit(MClass *c, const char *name) {
     long sym = -2, i;
     h = find_hit(c->sdefs, name, &sym);
     if (h.node != NULL) return h;
-    for (i = c->next_; i-- > 0;) {
-      MClass *m = c->exts[i];
+    for (i = cls_xr(c)->next_; i-- > 0;) {
+      MClass *m = cls_xr(c)->exts[i];
       h = find_hit(m->defs, name, &sym);
-      if (h.node == NULL && m->ninc != 0) h = find_in_incs_hit(m, name, NULL, &sym);
+      if (h.node == NULL && cls_xr(m)->ninc != 0) h = find_in_incs_hit(m, name, NULL, &sym);
       if (h.node != NULL) return h;
     }
   }
@@ -2734,13 +2743,13 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
      * object's own singleton methods, the modules it extends, then its class */
     MClass *x = obj_of(self)->ext;
     long at = -1, i;
-    for (i = 0; i < x->ninc && at < 0; i++) {
-      if (x->incs[i] == owner) at = i;
+    for (i = 0; i < cls_xr(x)->ninc && at < 0; i++) {
+      if (cls_xr(x)->incs[i] == owner) at = i;
     }
     if (at >= 0) {
-      for (i = at; i-- > 0 && d == NULL;) d = find_in_module(x->incs[i], name, &buf);
+      for (i = at; i-- > 0 && d == NULL;) d = find_in_module(cls_xr(x)->incs[i], name, &buf);
       if (d == NULL) d = find_def(obj_of(self)->sdefs, name, &buf);
-      for (i = x->next_; i-- > 0 && d == NULL;) d = find_in_module(x->exts[i], name, &buf);
+      for (i = cls_xr(x)->next_; i-- > 0 && d == NULL;) d = find_in_module(cls_xr(x)->exts[i], name, &buf);
       if (d != NULL) return check_arity(d, argc, kw);
       kind = OWNER_OBJECT_SINGLETON; /* then its class */
     }
@@ -2753,7 +2762,7 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
      * Module and Object, so a top-level def is found too) */
     if (owner != NULL) d = find_sdef_chain(owner->super, name, &buf);
     if (d == NULL) d = find_chain(object_cls(), name, NULL, &buf);
-  } else if (owner != NULL && (owner->is_module || owner->ninc != 0)) {
+  } else if (owner != NULL && (owner->is_module || cls_xr(owner)->ninc != 0)) {
     /* a method of a module, or of a class that includes modules: the next of self's ancestors (Ruby's method resolution
      * order) after the owner. A module that self's class does not include (one the object extends) continues at the class. */
     MClass *from = class_of_value(self);
@@ -2835,16 +2844,16 @@ static void struct_init(const MV *obj, long argc, long kw) {
   MClass *c = obj_of(obj)->cls;
   long i;
   if (kw == 1) mrbbc_raise("NotImplementedError", "keyword arguments to a Struct are not lowered yet");
-  if (argc > c->nsmembers) mrbbc_raise("ArgumentError", "struct size differs");
-  for (i = 0; i < c->nsmembers; i++) {
+  if (argc > cls_xr(c)->nsmembers) mrbbc_raise("ArgumentError", "struct size differs");
+  for (i = 0; i < cls_xr(c)->nsmembers; i++) {
     MV v = i < argc ? obj[1 + i] : nil_value();
-    mrbbc_setiv(obj, c->smembers[i], &v);
+    mrbbc_setiv(obj, cls_xr(c)->smembers[i], &v);
   }
 }
 
 /* The name of a Struct's or a Data's member i: a Struct keeps "@name" keys, a Data the plain names */
 static const char *member_name(const MClass *c, long i) {
-  const char *key = c->smembers[i];
+  const char *key = cls_xr(c)->smembers[i];
   return key[0] == '@' ? key + 1 : key;
 }
 
@@ -2857,7 +2866,7 @@ RT_SHARED void buf_str(Buf *b, const char *s);
  * count's ArgumentError. The instance is frozen. */
 static void data_init(const MV *obj, long argc, long kw) {
   MClass *c = obj_of(obj)->cls;
-  long n = c->nsmembers, i, j, nmiss = 0, nunk = 0;
+  long n = cls_xr(c)->nsmembers, i, j, nmiss = 0, nunk = 0;
   char msg[1024];
   char *set;
   if (argc > 0 && kw == 1) {
@@ -2872,7 +2881,7 @@ static void data_init(const MV *obj, long argc, long kw) {
   set = calloc((size_t)(n + 1), 1);
   if (set == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   for (i = 0; i < argc; i++) {
-    mrbbc_setiv(obj, c->smembers[i], &obj[1 + i]);
+    mrbbc_setiv(obj, cls_xr(c)->smembers[i], &obj[1 + i]);
     set[i] = 1;
   }
   if (kw == 1) {
@@ -2894,10 +2903,10 @@ static void data_init(const MV *obj, long argc, long kw) {
         klen = str_of(key)->len;
       }
       for (i = 0; i < n && kname != NULL; i++) {
-        if ((long)strlen(c->smembers[i]) == klen && memcmp(c->smembers[i], kname, (size_t)klen) == 0) break;
+        if ((long)strlen(cls_xr(c)->smembers[i]) == klen && memcmp(cls_xr(c)->smembers[i], kname, (size_t)klen) == 0) break;
       }
       if (kname != NULL && i < n) {
-        mrbbc_setiv(obj, c->smembers[i], &hash_of(h)->vals[j]);
+        mrbbc_setiv(obj, cls_xr(c)->smembers[i], &hash_of(h)->vals[j]);
         set[i] = 1;
       } else {
         if (nunk++ > 0) buf_str(&unk, ", ");
@@ -2920,7 +2929,7 @@ static void data_init(const MV *obj, long argc, long kw) {
     long k = 0;
     for (i = 0; i < n; i++) {
       if (set[i]) continue;
-      if (o < sizeof msg) o += (size_t)snprintf(msg + o, sizeof msg - o, "%s:%s", k++ > 0 ? ", " : "", c->smembers[i]);
+      if (o < sizeof msg) o += (size_t)snprintf(msg + o, sizeof msg - o, "%s:%s", k++ > 0 ? ", " : "", cls_xr(c)->smembers[i]);
     }
     free(set);
     mrbbc_raise("ArgumentError", msg);
@@ -2935,12 +2944,13 @@ static void inherit_members(MClass *c, const MClass *sup) {
   if (sup == NULL || !(sup->is_struct || sup->is_data)) return;
   c->is_struct = sup->is_struct;
   c->is_data = sup->is_data;
-  if (sup->nsmembers > 0) {
-    c->smembers = malloc((size_t)sup->nsmembers * sizeof *c->smembers);
-    if (c->smembers == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-    memcpy(c->smembers, sup->smembers, (size_t)sup->nsmembers * sizeof *c->smembers);
+  if (cls_xr(sup)->nsmembers > 0) {
+    MClassX *x = cls_x(c);
+    x->smembers = malloc((size_t)cls_xr(sup)->nsmembers * sizeof *x->smembers);
+    if (x->smembers == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    memcpy(x->smembers, cls_xr(sup)->smembers, (size_t)cls_xr(sup)->nsmembers * sizeof *x->smembers);
+    x->nsmembers = cls_xr(sup)->nsmembers;
   }
-  c->nsmembers = sup->nsmembers;
 }
 
 RT_SHARED const char *type_text(const MV *v);
@@ -3257,7 +3267,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
       char *full = alloc(n);
       snprintf(full, n, "%s::%s", outer->name, name);
       c->name = full;
-      c->owned_name = full;
+      c->own_name = 1;
       gc_grow(c, n);
     }
     c->defs = NULL;
@@ -3313,7 +3323,7 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
     if (sup == builtin_cls(BC_ARRAY) || sup == builtin_cls(BC_RANGE) || sup == builtin_cls(BC_STRING))
       mrbbc_raise("NotImplementedError", "subclassing a core class of values is not lowered yet");
   }
-  e = const_find_in(outer->sconsts, name);
+  e = const_find_in(cls_xr(outer)->sconsts, name);
   if (e != NULL) {
     char msg[600];
     if (tag_of(&e->val) != MRBBC_CLS || cls_of(&e->val)->is_module != (is_module != 0)) {
@@ -3335,7 +3345,7 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
     char *full = alloc(n);
     snprintf(full, n, "#<Class:0x%0*lx>::%s", (int)(2 * sizeof(void *)), (unsigned long)(uintptr_t)outer, name);
     c->key = c->name = full;
-    c->owned_name = full;
+    c->own_name = 1;
     gc_grow(c, n);
   }
   c->super = is_module ? NULL : (sup != NULL ? sup : object_cls());
@@ -3430,7 +3440,7 @@ static int anc_const_entry(MV *dst, MClass *c, const char *name, MConst **entry,
   long n = 0, i;
   MClass **mro;
   int hit = 0;
-  if (c == NULL || ((c->super == NULL || c->super == object_cls()) && c->ninc == 0)) return 0;
+  if (c == NULL || ((c->super == NULL || c->super == object_cls()) && cls_xr(c)->ninc == 0)) return 0;
   mro = mro_of(c, &n);
   for (i = 1; i < n && !hit; i++) {
     MConst *e;
@@ -3607,17 +3617,19 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   }
   rc_set_item(&e->val, *val);
   if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && c == object_cls()) {
+    if (cls_of(val)->own_name) free((void *)cls_of(val)->name);
+    cls_of(val)->own_name = 0;
     cls_of(val)->name = name;
     cls_of(val)->key = name;
     cls_of(val)->anon = 0;
-  } else if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && !c->anon && cls_of(val)->owned_name == NULL) {
+  } else if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && !c->anon && !cls_of(val)->own_name) {
     /* a constant of a named class or module (A::X = Data.define(...)): the full name, as CRuby gives it */
     MClass *k = cls_of(val);
     size_t n = strlen(c->name) + 2 + strlen(name) + 1;
     char *full = alloc(n);
     snprintf(full, n, "%s::%s", c->name, name);
     k->name = full;
-    k->owned_name = full;
+    k->own_name = 1;
     gc_grow(k, n);
     k->key = name;
     k->anon = 0;
@@ -3634,14 +3646,14 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
     mrbbc_raise("NotImplementedError", "a constant of the singleton class of an object is not lowered yet");
   c = cls_of(target);
   check_mutable(target);
-  e = const_find_in(c->sconsts, name);
+  e = const_find_in(cls_xr(c)->sconsts, name);
   meth_epoch++; /* the constant cache */
   if (e == NULL) {
     e = const_alloc();
     e->sym = intern(name);
     e->priv = 0;
-    e->next = c->sconsts;
-    c->sconsts = e;
+    e->next = cls_xr(c)->sconsts;
+    cls_x(c)->sconsts = e;
   }
   rc_set_item(&e->val, *val);
 }
@@ -3742,7 +3754,7 @@ static MClass *scope_class(const char *path) {
   if (len >= sizeof seg) return NULL;
   memcpy(seg, rest, len);
   seg[len] = '\0';
-  k = const_find_in(outer->sconsts, seg);
+  k = const_find_in(cls_xr(outer)->sconsts, seg);
   if (k == NULL || tag_of(&k->val) != MRBBC_CLS) return NULL;
   c = cls_of(&k->val);
   if (cut == NULL) return c;
@@ -3812,7 +3824,7 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
     MConst *k;
     path[n - 4] = '\0';
     c = scope_class(path);
-    k = c != NULL ? const_find_in(c->sconsts, name) : NULL;
+    k = c != NULL ? const_find_in(cls_xr(c)->sconsts, name) : NULL;
     if (k != NULL) {
       rc_push_item(dst, k->val);
       return;
@@ -3855,7 +3867,7 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
       if (m > 4 && strcmp(path + m - 4, "::<<") == 0) {
         path[m - 4] = '\0';
         oc = find_full(path);
-        k = oc != NULL ? const_find_in(oc->sconsts, name) : NULL;
+        k = oc != NULL ? const_find_in(cls_xr(oc)->sconsts, name) : NULL;
         if (k != NULL) {
           rc_push_item(dst, k->val);
           return;
@@ -3976,8 +3988,8 @@ static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cre
   if (c == NULL) {
     MClass *o = object_cls();
     long i;
-    for (i = o->ninc - 1; i >= 0; i--) {
-      MClass *m = o->incs[i], *nested;
+    for (i = cls_xr(o)->ninc - 1; i >= 0; i--) {
+      MClass *m = cls_xr(o)->incs[i], *nested;
       MConst *k = const_find(m, name);
       char full[512];
       if (k != NULL) {
@@ -5530,9 +5542,9 @@ static void struct_inspect(Buf *b, const MV *v) {
     buf_str(b, c->name);
     buf_char(b, ' ');
   }
-  for (i = 0; i < c->nsmembers; i++) {
+  for (i = 0; i < cls_xr(c)->nsmembers; i++) {
     MV item = nil_value();
-    const char *key = c->smembers[i];
+    const char *key = cls_xr(c)->smembers[i];
     if (i > 0) buf_str(b, ", ");
     buf_str(b, key[0] == '@' ? key + 1 : key);
     buf_char(b, '=');
@@ -5548,13 +5560,13 @@ static void data_inspect(Buf *b, const MV *v) {
   long i;
   buf_str(b, "#<data ");
   if (!c->anon) buf_str(b, c->name);
-  for (i = 0; i < c->nsmembers; i++) {
+  for (i = 0; i < cls_xr(c)->nsmembers; i++) {
     MV item = nil_value();
     if (i > 0) buf_str(b, ", ");
     else if (!c->anon) buf_char(b, ' ');
-    buf_str(b, c->smembers[i]);
+    buf_str(b, cls_xr(c)->smembers[i]);
     buf_char(b, '=');
-    mrbbc_getiv(&item, v, c->smembers[i]);
+    mrbbc_getiv(&item, v, cls_xr(c)->smembers[i]);
     inspect_value(b, &item);
   }
   buf_char(b, '>');
@@ -5945,10 +5957,10 @@ RT_SHARED int value_eq(const MV *a, const MV *b) {
         return 0;
       if (eq_seen(obj_of(a), obj_of(b), 0)) return 1;
       pushed = eq_push(obj_of(a), obj_of(b), 0);
-      for (i = 0; eq && i < obj_of(a)->cls->nsmembers; i++) {
+      for (i = 0; eq && i < cls_xr(obj_of(a)->cls)->nsmembers; i++) {
         MV x = nil_value(), y = nil_value();
-        mrbbc_getiv(&x, a, obj_of(a)->cls->smembers[i]);
-        mrbbc_getiv(&y, b, obj_of(a)->cls->smembers[i]);
+        mrbbc_getiv(&x, a, cls_xr(obj_of(a)->cls)->smembers[i]);
+        mrbbc_getiv(&y, b, cls_xr(obj_of(a)->cls)->smembers[i]);
         eq = value_eq(&x, &y);
       }
       if (pushed) eq_depth--;
@@ -6609,10 +6621,10 @@ static int key_eql(const MV *x, const MV *y) {
       if (eq_seen(obj_of(x), obj_of(y), 1)) return 1;
       {
         int pushed = eq_push(obj_of(x), obj_of(y), 1), eq = 1;
-        for (i = 0; eq && i < obj_of(x)->cls->nsmembers; i++) {
+        for (i = 0; eq && i < cls_xr(obj_of(x)->cls)->nsmembers; i++) {
           MV a = nil_value(), b = nil_value();
-          mrbbc_getiv(&a, x, obj_of(x)->cls->smembers[i]);
-          mrbbc_getiv(&b, y, obj_of(x)->cls->smembers[i]);
+          mrbbc_getiv(&a, x, cls_xr(obj_of(x)->cls)->smembers[i]);
+          mrbbc_getiv(&b, y, cls_xr(obj_of(x)->cls)->smembers[i]);
           eq = key_eql(&a, &b);
         }
         if (pushed) eq_depth--;
@@ -12414,10 +12426,10 @@ static int plain_program_object(const MV *v) {
   if (tag_of(v) != MRBBC_OBJ || obj_of(v)->ext != NULL) return 0;
   for (c = obj_of(v)->cls; c != NULL; c = c->super) {
     if (c != object_cls() && (c->is_struct || c->is_data || builtin_class_p(c))) return 0;
-    for (k = 0; k < c->ninc; k++)
-      if (builtin_class_p(c->incs[k])) return 0;
-    for (k = 0; k < c->npre; k++)
-      if (builtin_class_p(c->pres[k])) return 0;
+    for (k = 0; k < cls_xr(c)->ninc; k++)
+      if (builtin_class_p(cls_xr(c)->incs[k])) return 0;
+    for (k = 0; k < cls_xr(c)->npre; k++)
+      if (builtin_class_p(cls_xr(c)->pres[k])) return 0;
     if (c == object_cls()) return 1;
   }
   return 0;
@@ -12727,8 +12739,8 @@ static int gem_removed(const MV *recv, const char *name, const char *tokens) {
   if (c == NULL || find_chain(c, name, NULL, &buf) != NULL) return 0;
   for (; c != NULL; c = c->super) {
     if (!program_class(c)) return gem_token(tokens, c->name, 0);
-    for (i = 0; i < c->ninc; i++) {
-      if (!program_class(c->incs[i]) && gem_token(tokens, c->incs[i]->name, 0)) return 1;
+    for (i = 0; i < cls_xr(c)->ninc; i++) {
+      if (!program_class(cls_xr(c)->incs[i]) && gem_token(tokens, cls_xr(c)->incs[i]->name, 0)) return 1;
     }
   }
   return 0;
@@ -12823,8 +12835,8 @@ static void world_add(WorldSet *s, MClass *c) {
 }
 /* a class the program made (the registry's, a Struct or Data class) or a builtin class it added to */
 static int world_touched(const MClass *c) {
-  return c->defs != NULL || c->sdefs != NULL || c->consts != NULL || c->sconsts != NULL || c->ninc > 0 || c->next_ > 0 ||
-         c->npre > 0;
+  return c->defs != NULL || c->sdefs != NULL || c->consts != NULL || cls_xr(c)->sconsts != NULL || cls_xr(c)->ninc > 0 || cls_xr(c)->next_ > 0 ||
+         cls_xr(c)->npre > 0;
 }
 static void world_ref(FILE *f, WorldSet *s, MClass *c) {
   char buf[48];
@@ -13120,18 +13132,18 @@ int mrbbc_world_dump(const char *path) {
     if (m->is_struct || m->is_data) {
       long j;
       fprintf(f, ",\"%s\":[", m->is_data ? "data_members" : "struct_members");
-      for (j = 0; j < m->nsmembers; j++) {
+      for (j = 0; j < cls_xr(m)->nsmembers; j++) {
         if (j) fputc(',', f);
-        world_str(f, m->smembers[j][0] == '@' ? m->smembers[j] + 1 : m->smembers[j]);
+        world_str(f, cls_xr(m)->smembers[j][0] == '@' ? cls_xr(m)->smembers[j] + 1 : cls_xr(m)->smembers[j]);
       }
       fputc(']', f);
     }
     fputs(",\n  \"includes\":", f);
-    world_refs(f, &s, m->incs, m->ninc);
+    world_refs(f, &s, cls_xr(m)->incs, cls_xr(m)->ninc);
     fputs(",\"prepends\":", f);
-    world_refs(f, &s, m->pres, m->npre);
+    world_refs(f, &s, cls_xr(m)->pres, cls_xr(m)->npre);
     fputs(",\"extends\":", f);
-    world_refs(f, &s, m->exts, m->next_);
+    world_refs(f, &s, cls_xr(m)->exts, cls_xr(m)->next_);
     fputs(",\n  \"methods\":", f);
     world_defs(f, &s, m->defs);
     fputs(",\n  \"singleton_methods\":", f);
@@ -13139,7 +13151,7 @@ int mrbbc_world_dump(const char *path) {
     fputs(",\n  \"constants\":", f);
     world_consts(f, &s, m->consts);
     fputs(",\n  \"singleton_constants\":", f);
-    world_consts(f, &s, m->sconsts);
+    world_consts(f, &s, cls_xr(m)->sconsts);
     fputc('}', f);
   }
   fputc(']', f);
@@ -13466,15 +13478,15 @@ static void wi_class_body(WImg *w, WBuf *b, const MClass *c) {
   wb_byte(b, c->is_data);
   wb_uv(b, (uint64_t)(c->ivar_slots > 0 ? c->ivar_slots : 0));
   wi_ref(w, b, c->super);
-  wb_uv(b, (uint64_t)(c->smembers != NULL ? c->nsmembers : 0));
-  for (i = 0; c->smembers != NULL && i < c->nsmembers; i++) wb_str(b, c->smembers[i]);
-  wi_cls_list(w, b, c->incs, c->ninc);
-  wi_cls_list(w, b, c->pres, c->npre);
-  wi_cls_list(w, b, c->exts, c->next_);
+  wb_uv(b, (uint64_t)(cls_xr(c)->smembers != NULL ? cls_xr(c)->nsmembers : 0));
+  for (i = 0; cls_xr(c)->smembers != NULL && i < cls_xr(c)->nsmembers; i++) wb_str(b, cls_xr(c)->smembers[i]);
+  wi_cls_list(w, b, cls_xr(c)->incs, cls_xr(c)->ninc);
+  wi_cls_list(w, b, cls_xr(c)->pres, cls_xr(c)->npre);
+  wi_cls_list(w, b, cls_xr(c)->exts, cls_xr(c)->next_);
   wi_defs(w, b, c->defs);
   wi_defs(w, b, c->sdefs);
   wi_consts(w, b, c->consts);
-  wi_consts(w, b, c->sconsts);
+  wi_consts(w, b, cls_xr(c)->sconsts);
   wi_ivars(w, b, c->ivars);
 }
 static void wi_obj_body(WImg *w, WBuf *b, const MObj *o) {
@@ -14141,17 +14153,17 @@ static void ri_class_body(RImg *r, MClass *c, int fill_only) {
   if (nm > 0 || !fill_only) {
     const char **m = nm > 0 ? alloc((size_t)nm * sizeof *m) : NULL;
     for (i = 0; i < nm; i++) m[i] = ri_name(r);
-    free((void *)c->smembers);
-    c->smembers = m;
-    c->nsmembers = nm;
+    free((void *)cls_x(c)->smembers);
+    cls_x(c)->smembers = m;
+    cls_x(c)->nsmembers = nm;
   }
-  ri_cls_list(r, &c->incs, &c->ninc);
-  ri_cls_list(r, &c->pres, &c->npre);
-  ri_cls_list(r, &c->exts, &c->next_);
+  ri_cls_list(r, &cls_x(c)->incs, &cls_x(c)->ninc);
+  ri_cls_list(r, &cls_x(c)->pres, &cls_x(c)->npre);
+  ri_cls_list(r, &cls_x(c)->exts, &cls_x(c)->next_);
   ri_defs(r, &c->defs);
   ri_defs(r, &c->sdefs);
   ri_consts(r, &c->consts);
-  ri_consts(r, &c->sconsts);
+  ri_consts(r, &cls_x(c)->sconsts);
   c->ivars = NULL;
   ri_ivars(r, &self);
 }
@@ -18101,10 +18113,10 @@ void mrbbc_data_member(const MV *cls, const char *name, long get_id) {
   MClass *c = cls_of(cls);
   const char **m;
   mrbbc_def_in(cls, name, (int)get_id, 0, 0, 2);
-  m = realloc(c->smembers, (size_t)(c->nsmembers + 1) * sizeof *m);
+  m = realloc(cls_xr(c)->smembers, (size_t)(cls_xr(c)->nsmembers + 1) * sizeof *m);
   if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  c->smembers = m;
-  c->smembers[c->nsmembers++] = name;
+  cls_x(c)->smembers = m;
+  cls_x(c)->smembers[cls_x(c)->nsmembers++] = name;
 }
 
 /* the class of a Struct or Data class or instance, or NULL */
@@ -18121,8 +18133,8 @@ void mrbbc_data_members(MV *dst, const MV *recv) {
   long i;
   if (c == NULL) no_method("members", recv);
   mrbbc_gc_enter(&frame, roots, 2);
-  rc_push_item(&roots[0], new_ary_value(c->nsmembers));
-  for (i = 0; i < c->nsmembers; i++) {
+  rc_push_item(&roots[0], new_ary_value(cls_xr(c)->nsmembers));
+  for (i = 0; i < cls_xr(c)->nsmembers; i++) {
     rc_push_item(&roots[1], sym_value(intern(member_name(c, i))));
     mrbbc_ary_push(&roots[0], &roots[1]);
   }
@@ -18138,11 +18150,11 @@ static void data_to_h(MV *dst, const MV *recv) {
   long i;
   mrbbc_gc_enter(&frame, roots, 4);
   rc_push_item(&roots[0], *recv);
-  mrbbc_hash_new(&roots[1], c->nsmembers);
-  for (i = 0; i < c->nsmembers; i++) {
+  mrbbc_hash_new(&roots[1], cls_xr(c)->nsmembers);
+  for (i = 0; i < cls_xr(c)->nsmembers; i++) {
     rc_push_item(&roots[2], sym_value(intern(member_name(c, i))));
     rc_push_item(&roots[3], nil_value());
-    mrbbc_getiv(&roots[3], &roots[0], c->smembers[i]);
+    mrbbc_getiv(&roots[3], &roots[0], cls_xr(c)->smembers[i]);
     mrbbc_hash_set(&roots[1], &roots[2], &roots[3]);
   }
   rc_push_item(dst, roots[1]);
@@ -18189,10 +18201,10 @@ static int64_t data_hash(const MV *v, int depth) {
   const MClass *c = obj_of(v)->cls;
   uint64_t h = mix64((uint64_t)(uintptr_t)c);
   long i;
-  for (i = 0; i < c->nsmembers; i++) {
+  for (i = 0; i < cls_xr(c)->nsmembers; i++) {
     MV item = nil_value();
     uint64_t e = 0;
-    mrbbc_getiv(&item, v, c->smembers[i]);
+    mrbbc_getiv(&item, v, cls_xr(c)->smembers[i]);
     if (tag_of(&item) == MRBBC_OBJ && member_class(&item) != NULL && depth < 8) e = (uint64_t)data_hash(&item, depth + 1);
     else if (!key_code(&item, &e, 0)) e = 0;
     h = mix64(h * 31 + e);
@@ -18274,10 +18286,10 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
     long i;
     if (!eq && tag_of(o) == MRBBC_OBJ && obj_of(o)->cls == c) {
       eq = 1;
-      for (i = 0; i < c->nsmembers && eq; i++) {
+      for (i = 0; i < cls_xr(c)->nsmembers && eq; i++) {
         MV x = nil_value(), y = nil_value();
-        mrbbc_getiv(&x, a, c->smembers[i]);
-        mrbbc_getiv(&y, o, c->smembers[i]);
+        mrbbc_getiv(&x, a, cls_xr(c)->smembers[i]);
+        mrbbc_getiv(&y, o, cls_xr(c)->smembers[i]);
         eq = strcmp(name, "==") == 0 ? value_eq(&x, &y) : key_eql(&x, &y);
       }
     }
@@ -19561,7 +19573,8 @@ static MClass *host_class(const char *name) {
     strcpy(own, name);
     c = gc_alloc(GC_CLS, sizeof *c);
     /* the name is the class's own: an Errno class's comes from a caller's buffer (host_error) */
-    c->key = c->name = c->owned_name = own;
+    c->key = c->name = own;
+    c->own_name = 1;
     /* Errno::X (the host's errors) is a SystemCallError */
     c->super = strncmp(name, "Errno::", 7) == 0 ? builtin_cls(BC_SYSTEM_CALL_ERROR) : root;
     meth_epoch++;
@@ -19809,10 +19822,10 @@ void mrbbc_struct_member(const MV *cls, const char *name, const char *setter, co
   const char **m;
   mrbbc_def_in(cls, name, (int)get_id, 0, 0, 2);
   mrbbc_def_in(cls, setter, (int)set_id, 1, 1, 2);
-  m = realloc(c->smembers, (size_t)(c->nsmembers + 1) * sizeof *m);
+  m = realloc(cls_xr(c)->smembers, (size_t)(cls_xr(c)->nsmembers + 1) * sizeof *m);
   if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  c->smembers = m;
-  c->smembers[c->nsmembers++] = ivar;
+  cls_x(c)->smembers = m;
+  cls_x(c)->smembers[cls_x(c)->nsmembers++] = ivar;
 }
 
 /* FILE_SKIP (see file_skip): rewind resets it in every build */
@@ -23313,13 +23326,13 @@ static void traverse(const void *p) {
       rc_scope_obj = 1;  /* the constants' values are counted; the rest of the class is not */
 #endif
       for (e = c->consts; e != NULL; e = e->next) mark_value(&e->val);
-      for (e = c->sconsts; e != NULL; e = e->next) mark_value(&e->val);
+      for (e = cls_xr(c)->sconsts; e != NULL; e = e->next) mark_value(&e->val);
 #if RC_VERIFY_ON
       rc_scope_obj = 0;
 #endif
-      for (k = 0; k < c->ninc; k++) mark_obj(c->incs[k]);
-      for (k = 0; k < c->npre; k++) mark_obj(c->pres[k]);
-      for (k = 0; k < c->next_; k++) mark_obj(c->exts[k]);
+      for (k = 0; k < cls_xr(c)->ninc; k++) mark_obj(cls_xr(c)->incs[k]);
+      for (k = 0; k < cls_xr(c)->npre; k++) mark_obj(cls_xr(c)->pres[k]);
+      for (k = 0; k < cls_xr(c)->next_; k++) mark_obj(cls_xr(c)->exts[k]);
       break;
     }
     case GC_CLO: {
@@ -23529,11 +23542,15 @@ static void free_object(GCHdr *h) {
       break;
     case GC_BIG: free(((MBig *)p)->d); break;
     case GC_CLS:
-      free((void *)((MClass *)p)->smembers);
-      free(((MClass *)p)->owned_name);
-      free(((MClass *)p)->incs);
-      free(((MClass *)p)->pres);
-      free(((MClass *)p)->exts);
+      if (((MClass *)p)->own_name) free((void *)((MClass *)p)->name);
+      if (((MClass *)p)->x != NULL) {
+        MClassX *x = ((MClass *)p)->x;
+        free((void *)x->smembers);
+        free(x->incs);
+        free(x->pres);
+        free(x->exts);
+        free(x);
+      }
       break;
     case GC_REGEX:
 #if !MRBBC_NO_REGEXP
@@ -27766,10 +27783,10 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         const MClass *cls = obj_of(recv)->cls;
         MV out = nil_value(), v;
         long i;
-        mrbbc_ary_new(&out, cls->nsmembers);
-        for (i = 0; i < cls->nsmembers; i++) {
+        mrbbc_ary_new(&out, cls_xr(cls)->nsmembers);
+        for (i = 0; i < cls_xr(cls)->nsmembers; i++) {
           v = nil_value();
-          mrbbc_getiv(&v, recv, cls->smembers[i]);
+          mrbbc_getiv(&v, recv, cls_xr(cls)->smembers[i]);
           mrbbc_ary_push(&out, &v);
         }
         rc_push_item(dst, out);
@@ -29411,7 +29428,7 @@ static void uri_init(void) {
   }
   /* URI::Generic includes URI (a URI is_a? URI) */
   if (!has_ancestor(uri_cls[UC_GENERIC], uri_cls[UC_URI]))
-    cls_list_add(&uri_cls[UC_GENERIC]->incs, &uri_cls[UC_GENERIC]->ninc, uri_cls[UC_URI]);
+    cls_list_add(&cls_x(uri_cls[UC_GENERIC])->incs, &cls_x(uri_cls[UC_GENERIC])->ninc, uri_cls[UC_URI]);
   uri_ready = 1;
   mrbbc_gc_enter(&frame, roots, 2);
   /* DEFAULT_PORT of each class, and URI::DEFAULT_PARSER and RFC3986_PARSER (the parser object) */
@@ -31287,9 +31304,9 @@ static uint64_t value_hash(const MV *v, int depth) {
       }
       if ((obj_of(v)->cls->is_struct || obj_of(v)->cls->is_data) && user_method(v, "eql?", 1) < 0) {
         c = (uint64_t)(uintptr_t)obj_of(v)->cls;
-        for (i = 0; i < obj_of(v)->cls->nsmembers; i++) {
+        for (i = 0; i < cls_xr(obj_of(v)->cls)->nsmembers; i++) {
           MV m = nil_value();
-          mrbbc_getiv(&m, v, obj_of(v)->cls->smembers[i]);
+          mrbbc_getiv(&m, v, cls_xr(obj_of(v)->cls)->smembers[i]);
           c = mix64(c * 31 + value_hash(&m, depth + 1));
         }
         break;
