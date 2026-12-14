@@ -1,2 +1,2 @@
 3
-refused: exclusive returned aliases require a write source argument
+refused: exclusive returned aliases require an addr or write source argument

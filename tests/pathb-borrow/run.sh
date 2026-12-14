@@ -771,6 +771,14 @@ for src in tests/pathb-borrow/inferred/owned_read.ir tests/pathb-borrow/returned
   echo "ok   $src (emitter and oracle parse owned sources)"
   pass=$((pass + 1))
 done
+# An addr argument (the callee takes the address only) is parsed alike by the emitter and its oracle.
+for src in tests/pathb-borrow/calls/addr_uninit_ok.ir tests/pathb-borrow/returned/addr_alias.ir; do
+  scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/addr.qbe"
+  scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/addr-oracle.qbe"
+  cmp "$tmp/addr.qbe" "$tmp/addr-oracle.qbe"
+  echo "ok   $src (emitter and oracle parse addr arguments)"
+  pass=$((pass + 1))
+done
 for src in tests/pathb-borrow/calls/cstr_*_ok.ir tests/pathb-borrow/calls/counted_*_ok.ir tests/pathb-borrow/calls/throw_external_ok.ir; do
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string.qbe"
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string-oracle.qbe"

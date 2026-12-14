@@ -349,7 +349,7 @@ class BorrowCallEffects
     end
     args = f[6].drop(1)
     args.each do |arg|
-      unless arg.is_a?(Array) && %w[value read write init consume byval byval-deep cstr counted].include?(arg[0]) &&
+      unless arg.is_a?(Array) && %w[value addr read write init consume byval byval-deep cstr counted].include?(arg[0]) &&
              arg.length == (arg[0] == 'counted' ? 3 : 2)
         raise bad, 'call argument effect form'
       end
@@ -389,11 +389,12 @@ class BorrowCallEffects
         index = layouts.number(form[1])
         offset = owned ? 0 : layouts.number(form[2])
         source = args[index]
-        unless source && %w[read write].include?(source[0])
-          raise refused, 'returned aliases require a read or write source argument'
+        unless source && %w[addr read write].include?(source[0])
+          raise refused, 'returned aliases require an addr, read or write source argument'
         end
-        if form[-1] == 'exclusive' && source[0] != 'write'
-          raise refused, 'exclusive returned aliases require a write source argument'
+        # An address-only source grants what the caller's place grants: the callee does not access it.
+        if form[-1] == 'exclusive' && !%w[addr write].include?(source[0])
+          raise refused, 'exclusive returned aliases require an addr or write source argument'
         end
         # A pointer to const grants no writes, so its alias is shared.
         pointee = result[1]
@@ -441,9 +442,14 @@ class LocalLifetime
   # [argument index, offset] of the argument pointers the body returns, checked against its summary's sources
   attr_reader :returned_sources
 
+  # The slots and argument regions whose bytes the body accessed (summary inference makes the others addr)
+  attr_reader :touched
+
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {})
     @infer_loan_ends = infer_loan_ends
     @returned_sources = []
+    @touched = {}
+    @addr_regions = {}
     @layouts = semantic_layouts || BorrowLayouts.new([], BadIR, BorrowRefused)
     @call_effects = call_effects || BorrowCallEffects.new([], @layouts, BadIR, BorrowRefused)
     raise BadIR, 'function header' unless f.length >= 4 && bh(f[2]) == 'ret' && bh(f[3]) == 'params'
@@ -731,6 +737,7 @@ class LocalLifetime
       @slots[name] = true
       required = semantic_bytes(name, 0, ty) || (0...width).to_a
       @regions[reg] = {name: name, mode: mode, type: ty, width: width, required: required}
+      @addr_regions[name] = true if mode == 'addr'
       @loans[name] = [name, mode == 'read' ? 'shared' : 'exclusive', nil, 0, ty, ty] unless mode == 'consume'
     end
   end
@@ -1534,6 +1541,8 @@ class LocalLifetime
       end
       diagnostic('write-through-shared-loan', own) if !read && loan_kind(own, state) == 'shared'
       activate_loans([own] + @ancestors[own], state)
+      @touched[@loans[own][0]] = true if @loans[own][0]
+      diagnostic('contract-address-only', @loans[own][0]) if @addr_regions[@loans[own][0]]
       return
     end
     if base.start_with?('ended:')
@@ -1544,7 +1553,14 @@ class LocalLifetime
       diagnostic('inactive-loan', base[8..-1])
       return
     end
-    return ranged_access(place, state, read, borrowing, width, semantic_type) if ranged?(place)
+    if ranged?(place)
+      range = array_range(base_origin(place))
+      if range
+        @touched[range[0]] = true
+        diagnostic('contract-address-only', range[0]) if @addr_regions[range[0]]
+      end
+      return ranged_access(place, state, read, borrowing, width, semantic_type)
+    end
     a = address(place)
     raise BorrowRefused, 'unknown pointer provenance' unless a
     name, off, own = a
@@ -1560,6 +1576,9 @@ class LocalLifetime
       activate_loans([own] + @ancestors[own], state)
     end
     label = off == 0 && width == @slot_info[name][1] ? name : name + '[' + off.to_s + '..' + (off + width).to_s + ']'
+    @touched[name] = true
+    # An addr argument's callee takes its address only: an access to its bytes breaks the contract.
+    diagnostic('contract-address-only', label) if @addr_regions[name]
     status = (0...width).flat_map { |i| state[byte_key(name, off + i)] || ['dead'] }.uniq
     diagnostic('use-after-scope', label) if status.include?('dead')
     refuse_destroyed_write(name) if !read && status.include?('dropped')
@@ -2057,7 +2076,7 @@ class LocalLifetime
         # the callee stores no argument pointer into it. A returned alias into it is external memory.
         check_memory_argument_abi(arg)
         # Memory an owned pointer reaches is not tracked either, but the loan of its owner must allow the access.
-        origins.each { |p| access(p, state, READ_MODES.include?(mode)) }
+        origins.each { |p| access(p, state, READ_MODES.include?(mode)) } unless mode == 'addr'
         resolved << [mode, ty, [], deep, true, origins]
         next
       end
@@ -2068,7 +2087,7 @@ class LocalLifetime
       raise BorrowRefused, 'memory call arguments require known local provenance' if origins.empty? || origins.any? { |p| !address(p) }
       check_memory_argument_abi(arg)
       # A write argument that may name several places mutates one of them; init and consume need the one place.
-      if !READ_MODES.include?(mode) && origins.length != 1 && (mode != 'write' || origins.any? { |p| ranged?(p) })
+      if !READ_MODES.include?(mode) && mode != 'addr' && origins.length != 1 && (mode != 'write' || origins.any? { |p| ranged?(p) })
         raise BorrowRefused, 'mutating call arguments require one known local place'
       end
       # A counted argument with a constant count reads exactly that many elements; a dynamic one reads a prefix of
@@ -2104,6 +2123,7 @@ class LocalLifetime
     resolved.each_with_index do |left, i|
       resolved.drop(i + 1).each do |right|
         next if READ_MODES.include?(left[0]) && READ_MODES.include?(right[0])
+        next if left[0] == 'addr' || right[0] == 'addr' # no access, so no footprint
         left[2].each do |a|
           right[2].each do |b|
             if a[1] == b[1] && overlaps(a[2], a[3], b[2], b[3])
@@ -2115,8 +2135,14 @@ class LocalLifetime
     end
     resolved.each do |mode, ty, places, deep|
       places.each do |origin, root, off, width, own|
-        activate_memory_loans(root, off, width, state) unless mode == 'init'
+        activate_memory_loans(root, off, width, state) unless %w[init addr].include?(mode)
         case mode
+        when 'addr'
+          # The callee takes the address only: the place must be live, and its bytes need not be initialized.
+          ([own] + (own ? @ancestors[own] : [])).compact.each do |id|
+            diagnostic('inactive-loan', id) unless state['loan:' + id].include?('active')
+          end
+          diagnostic('use-after-scope', root) if (0...width).any? { |k| (state[byte_key(root, off + k)] || ['dead']).include?('dead') }
         when 'read', 'cstr', 'counted'
           access(origin, state, true, nil, width, ty)
           record_memory_loan_values(root, off, width, state)
@@ -2191,7 +2217,8 @@ class LocalLifetime
     record_loan_definition(returned_id)
     diagnostic('loan-already-active', returned_id) if state['loan:' + returned_id].include?('active')
     diagnostic('exclusive-reborrow-of-shared', returned_id) if parent && loan[1] == 'exclusive' && @loans[parent][1] == 'shared'
-    access(projected, state, true, loan[1], loan[4], loan[5])
+    # A loan of an addr source needs no initialized bytes: what the caller reads through it is checked then.
+    access(projected, state, true, loan[1], loan[4], loan[5], resolved[a[:arg]][0] == 'addr')
     state['loan:' + returned_id] = ['active']
     [(a[:owned] ? 'owned:' : 'loan:') + returned_id]
   end
@@ -2790,6 +2817,25 @@ class SummaryInference
     nil
   end
 
+  # A read or write argument whose bytes the verified body never accessed becomes addr, the weaker effect, if the body still
+  # verifies with it: its callers then need not initialize what they pass (an address taken by std::addressof).
+  def address_only(f, name, slots, form, checker)
+    args = form[6].drop(1)
+    weaker = args.each_with_index.map do |(mode, ty), i|
+      %w[read write].include?(mode) && !checker.touched['*' + slots[i][0]] ? ['addr', ty] : [mode, ty]
+    end
+    return form if weaker == args
+    candidate = form.dup
+    candidate[6] = ['args'] + weaker
+    begin
+      verified = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, candidate), @abi_sizes)
+      verified.run
+    rescue BorrowRefused, BadIR
+      return form
+    end
+    verified.errors.empty? ? candidate : form
+  end
+
   # Start every memory argument at the weakest effect and advance only the
   # arguments that diagnostics blame, until the body verifies or a choice runs out.
   # SOURCES: the [argument, offset, const result] ranges the result may point into, or nil; the offset 'owned' is
@@ -2836,7 +2882,7 @@ class SummaryInference
       checker.returned_sources.each { |s| returned << s unless returned.include?(s) }
       if checker.errors.empty?
         form[3] = [checker.throws ? 'may-throw' : 'nothrow']
-        return form
+        return address_only(f, name, slots, form, checker)
       end
       blamed = []
       checker.errors.each do |e|

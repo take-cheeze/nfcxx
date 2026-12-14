@@ -698,6 +698,7 @@ Contracts are validated before pruning, including unused declarations.
 | Argument effect | Required behavior and analysis |
 | --- | --- |
 | `value TYPE` | A nonpointer scalar value; carries no tracked address provenance. |
+| `addr TYPE` | Takes the address only (`std::addressof`): no byte is accessed, so none need be initialized, but the place must be live and its loans active. It has no footprint for the overlap check. |
 | `read TYPE` | Reads an initialized value through the argument without changing it. |
 | `write TYPE` | Reads/mutates an existing initialized value, preserving its ownership identity. |
 | `init TYPE` | Definitely initializes the value's required bytes without reading the old value. |
@@ -849,7 +850,9 @@ A trusted summary may return a pointer into one argument's declared memory regio
 
 `from-arg` takes a zero-based argument index, a nonnegative byte offset, and `shared` or
 `exclusive`. The returned pointee must fit wholly inside that argument's region. Shared results
-require a `read` or `write` source; exclusive results require `write`. `value`, `init`, and `consume`
+require an `addr`, `read` or `write` source; exclusive results require `addr` or `write`. An `addr`
+source grants what the caller's place grants, since the callee does not access it, and the loan the
+call takes of it needs no initialized bytes: a read through the result checks them then. `value`, `init`, and `consume`
 sources are refused. A result pointer to `const`, such as `(ptr (const int))`, grants no writes,
 so its alias must be `shared`. Its width comes from the unqualified pointee. The checker, the
 QBE emitter, and the emitter oracle validate this identically. An ordinary `call` cannot discard
@@ -950,6 +953,7 @@ Each memory argument `%N` points to a synthetic region named `*%N`, sized by the
 
 | Effect | Region at entry | Access inside the body | Required on every normal return |
 | --- | --- | --- | --- |
+| `addr` | nothing | an exclusive loan `*%N`, but any access is `contract-address-only` | nothing |
 | `read` | declared fields initialized | through a shared loan `*%N` | nothing |
 | `write` | declared fields initialized | through an exclusive loan `*%N` | declared fields initialized |
 | `init` | uninitialized | through an exclusive loan `*%N` | declared fields initialized |
@@ -1019,6 +1023,10 @@ The search is a verification loop, not a separate analysis:
    single source verifies, and the set of both does.
 6. Each argument region is tried as an owned source, after all offsets (see "Owned sources").
    The set of step 5 may include it.
+7. A `read` or `write` argument whose bytes the kept candidate's body never accessed becomes
+   `addr` if the body still verifies so. `std::addressof`, `pointer_traits::pointer_to` and
+   `basic_string::_M_local_data()` take their argument's address only, and their callers may then
+   pass storage that is not initialized yet, such as a string's inline buffer.
 
 A function with no surviving candidate keeps the plain analysis, and calls to it are still refused.
 So inference cannot accept anything the verifier would reject. It can only fail to find a

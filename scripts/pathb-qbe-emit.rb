@@ -574,7 +574,7 @@ class BorrowCallEffects
       end
       args = f[6].drop(1)
       args.each do |arg|
-        unless arg.is_a?(Array) && %w[value read write init consume byval byval-deep cstr counted].include?(arg[0]) &&
+        unless arg.is_a?(Array) && %w[value addr read write init consume byval byval-deep cstr counted].include?(arg[0]) &&
                arg.length == (arg[0] == 'counted' ? 3 : 2)
           raise bad, 'call argument effect form'
         end
@@ -615,11 +615,12 @@ class BorrowCallEffects
           index = layouts.number(form[1])
           offset = owned ? 0 : layouts.number(form[2])
           source = args[index]
-          unless source && %w[read write].include?(source[0])
-            raise refused, 'returned aliases require a read or write source argument'
+          unless source && %w[addr read write].include?(source[0])
+            raise refused, 'returned aliases require an addr, read or write source argument'
           end
-          if form[-1] == 'exclusive' && source[0] != 'write'
-            raise refused, 'exclusive returned aliases require a write source argument'
+          # An address-only source grants what the caller's place grants: the callee does not access it.
+          if form[-1] == 'exclusive' && !%w[addr write].include?(source[0])
+            raise refused, 'exclusive returned aliases require an addr or write source argument'
           end
           # A pointer to const grants no writes, so its alias is shared.
           pointee = result[1]

@@ -1,0 +1,7 @@
+(ir-module "addr" (layout (pointer 8) (int 4)))
+(call-effects "take" (returns void) (nothrow) (noescape) (closed) (args (addr int)))
+(function "test" (ret int) (params)
+(slot "q" (ptr int) 8 8) (slot "x" int 4 4)
+(decl $"q" val)
+(block (decl $"x" val) (store (ptr int) $"q" $"x") (scope-end $"x"))
+(let %0 (ptr int) (load (ptr int) $"q")) (eval (call void &"take" %0)) (scope-end $"q") (return (const int 0)))
