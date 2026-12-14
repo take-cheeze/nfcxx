@@ -527,7 +527,8 @@ class LocalLifetime
     f.drop(4).each do |x|
       if bh(x) == 'slot'
         raise BadIR, 'slot form' unless x.length == 5
-        borrow_scalar_type!(x[2]) unless %w[struct union array].include?(bh(x[2]))
+        # A const-qualified aggregate is still an aggregate: strip the qualifiers before the exclusion.
+        borrow_scalar_type!(x[2]) unless %w[struct union array].include?(bh(unconst(x[2])))
         size = constant_offset(x[3])
         raise BorrowRefused, 'local byte-range analysis requires slot sizes from 1 to 4096' unless size > 0 && size <= 4096
         name = bname(x[1])
