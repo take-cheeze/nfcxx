@@ -1140,7 +1140,15 @@ user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The 
 - A refused construct (exit 3) prints a note and the program is built unchecked. The refusal is not an error, because
   the checker does not model that construct yet (the largest group is calls with no contract).
 - `-c` compiles are checked the same way. Each object is its own gate.
+- `[[nfcxx::unchecked]]` on a function (a C++ attribute, in the `nfcxx` namespace) opts that function out of the
+  checker explicitly. The IR carries an `(unchecked)` head on it, the checker skips it, and the gate names it on
+  standard error as `unchecked: NAME (not checked: [[nfcxx::unchecked]])`, so the skip is visible in the build. Its
+  callers still go through their contracts. Use it only for code the checker cannot yet verify, and keep it in
+  the source where a reviewer can see it.
+- Within a program, each function is checked on its own. A refusal in one function no longer hides a lifetime
+  error in another: errors are reported first (exit 1), then refusals (exit 3).
 - Not checked: the gcc backend (`--backend=gcc`, `--emit-c`, a program Path B does not build, which is then built by
   gcc unchecked), and `--cache`, which the driver refuses with the flag.
 
-`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off and cache cases.
+`tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, unchecked-attribute
+and refusal-does-not-hide-error cases.

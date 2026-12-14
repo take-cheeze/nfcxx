@@ -527,7 +527,8 @@ class LocalLifetime
     f.drop(4).each do |x|
       if bh(x) == 'slot'
         raise BadIR, 'slot form' unless x.length == 5
-        borrow_scalar_type!(x[2]) unless %w[struct union array].include?(bh(x[2]))
+        # A const-qualified aggregate is still an aggregate: strip the qualifiers before the exclusion.
+        borrow_scalar_type!(x[2]) unless %w[struct union array].include?(bh(unconst(x[2])))
         size = constant_offset(x[3])
         raise BorrowRefused, 'local byte-range analysis requires slot sizes from 1 to 4096' unless size > 0 && size <= 4096
         name = bname(x[1])
@@ -2836,18 +2837,32 @@ def main(argv)
     call_effects = inference.effects
     inference.inferred.each { |form| puts 'inferred: ' + form_text(form) }
   end
+  # [[nfcxx::unchecked]] (the (unchecked) head): the function is not checked. Its callers still need a contract.
+  # The skipped functions are named on standard error, so the opt-out stays visible.
+  unchecked, functions = functions.partition { |f| f.any? { |x| x.is_a?(Array) && bh(x) == 'unchecked' } }
+  unchecked.each { |f| $stderr.puts "unchecked: #{bname(f[1])} (not checked: [[nfcxx::unchecked]])" }
+  # A refusal of one function does not hide a lifetime error in another: each function is checked on its own,
+  # errors are reported first (exit 1), and a refusal with no error is exit 3.
   errors = []
+  refusal = nil
   functions.each do |f|
     checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)
-    checker.run
-    errors.concat(checker.errors)
+    begin
+      checker.run
+      errors.concat(checker.errors)
+    rescue BorrowRefused => e
+      refusal ||= e.message
+    end
   end
-  if errors.empty?
-    puts 'ok: local lifetime checks passed (supported subset only)'
-    0
-  else
+  if !errors.empty?
     errors.each { |e| puts e }
     1
+  elsif refusal
+    $stderr.puts "refused: #{refusal}"
+    3
+  else
+    puts 'ok: local lifetime checks passed (supported subset only)'
+    0
   end
 rescue BorrowRefused => e
   $stderr.puts "refused: #{e.message}"
