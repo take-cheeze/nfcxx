@@ -4798,7 +4798,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
 }
 
 // The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
-int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
+int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n, unsigned k) {
+  if (n == 15 || k != 0) return -1;
   if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
   if (sh.instance_defs.count(&c.irep) == 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
   const auto caller = sh.lexical.find(&c.irep);
@@ -4821,6 +4822,9 @@ int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name
   if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
   const auto home = sh.lexical.find(body);
   if (home == sh.lexical.end() || home->second != caller->second) return -1;
+  // The lookup being elided would check arity before entering the method.
+  Params p;
+  if (!body_params(*body, p) || p.kd || p.kdict || n < p.req + p.post || (!p.rest && n > p.len())) return -1;
   return m;
 }
 
@@ -5427,7 +5431,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
   const unsigned blk_reg = block_reg(a, n, k);
-  const int direct_m = dispatch && mode == SendMode::kSelf ? direct_static_target(sh, c, name) : -1;
+  const int direct_m = dispatch && mode == SendMode::kSelf ? direct_static_target(sh, c, name, n, k) : -1;
   const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic && direct_m < 0;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
@@ -16288,7 +16292,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
-        const int direct_m = direct_static_target(sh, c, name);
+        const int direct_m = direct_static_target(sh, c, name, n, k);
         bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
         if (g_shared_dispatch && g_no_ic && direct_m < 0) {

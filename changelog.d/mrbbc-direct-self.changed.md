@@ -1,0 +1,1 @@
+- mrbbc binds eligible self calls directly by default after checking positional arity.
