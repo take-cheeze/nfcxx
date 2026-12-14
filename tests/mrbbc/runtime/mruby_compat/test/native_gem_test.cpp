@@ -407,7 +407,10 @@ static void entry(MV *ret) {
   {
     size_t live0[MRB_TT_MAXDEFINE], allocs0[MRB_TT_MAXDEFINE], live1[MRB_TT_MAXDEFINE], allocs1[MRB_TT_MAXDEFINE];
     mrb_gc_type_counts(&M, live0, allocs0);
+    /* (the arena keeps what the layer hands out until it is restored, as mruby's does) */
+    const int ai = mrb_gc_arena_save(&M);
     for (int i = 0; i < 1000; i++) mrb_str_new_cstr(&M, "counted garbage");
+    mrb_gc_arena_restore(&M, ai);
     mrb_gc_type_counts(&M, live1, allocs1);
     check(allocs1[MRB_TT_STRING] >= allocs0[MRB_TT_STRING] + 1000, "the string allocation count grows by the strings made");
     mrbbc_gc_collect();

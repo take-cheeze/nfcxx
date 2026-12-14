@@ -16,22 +16,24 @@ trap 'rm -rf "$work"' EXIT
 cc=${CC:-gcc}
 cxx=${CXX:-g++}
 v=${MRBBC_VALUE:-8}
+# the collector: the conservative scan by default; NATIVE_GC_FLAGS="-DMRBBC_RC=1" frees by count (the natives' arena)
+gcflags=${NATIVE_GC_FLAGS:--DMRBBC_GC_CONSERVATIVE=1}
 # the test's presym table (its MRB_DATA_IVAR_ENTRY names), written the way a program writes its own
 mkdir -p "$work/presym"
 ruby "$rt/mruby_compat/gen_presym.rb" "$work/presym/nfcx_presym.h" "$here" >/dev/null
 # the typed-native table (--typed-natives) is what the sources declare
 ruby "$rt/mruby_compat/gen_typed_natives.rb" --check "$rt/mruby_compat/typed_natives.tsv" "$rt/mruby_compat"
-"$cc" -std=c99 -Wall -Wextra -Wno-unused-parameter -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" \
+"$cc" -std=c99 -Wall -Wextra -Wno-unused-parameter -Werror -DMRBBC_VALUE=$v $gcflags -I"$onig_inc" \
   -c "$rt/mrbrt.c" -o "$work/mrbrt.o"
-"$cc" -std=c11 -Wall -Wextra -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 \
+"$cc" -std=c11 -Wall -Wextra -Werror -DMRBBC_VALUE=$v $gcflags \
   -I"$rt/mruby_compat" -I"$work/presym" -c "$here/native_c_gem.c" -o "$work/native_c_gem.o"
-"$cxx" -std=c++17 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 \
+"$cxx" -std=c++17 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -DMRBBC_VALUE=$v $gcflags \
   -I"$rt/mruby_compat" -I"$work/presym" -I"$onig_inc" -o "$work/native_gem_test" "$here/native_gem_test.cpp" "$rt/mruby_compat/mruby_c.cpp" "$work/native_c_gem.o" "$work/mrbrt.o" "$onig_lib" -lm
 "$work/native_gem_test" > "$work/out.txt"  # NATIVE_GC_STRESS is read by the test itself
 cat "$work/out.txt"
 grep -q "native gem milestone OK" "$work/out.txt"
 # typed natives (NFCX_TYPED_NATIVE and nfcx::direct, mruby_native.h): the same runtime, no C gem
-"$cxx" -std=c++17 -Wall -Wextra -Wno-unused-parameter -Werror -DMRBBC_VALUE=$v -DMRBBC_GC_CONSERVATIVE=1 -I"$rt/mruby_compat" -I"$work/presym" -I"$onig_inc" \
+"$cxx" -std=c++17 -Wall -Wextra -Wno-unused-parameter -Werror -DMRBBC_VALUE=$v $gcflags -I"$rt/mruby_compat" -I"$work/presym" -I"$onig_inc" \
   -o "$work/typed_native_test" "$here/typed_native_test.cpp" "$rt/mruby_compat/mruby_c.cpp" "$work/mrbrt.o" "$onig_lib" -lm
 "$work/typed_native_test" > "$work/typed.txt"
 cat "$work/typed.txt"
