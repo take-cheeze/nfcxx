@@ -8910,6 +8910,10 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   }
   regex_send_full(dst, recv, arg, which, 0);
 }
+int mrbbc_regex_send_u(MV *dst, const MV *recv, const MV *arg, int which) {
+  mrbbc_regex_send(dst, recv, arg, which);
+  return unwind_pending;
+}
 
 static long utf8_step(const char *p, const char *e);
 /* match(subject, pos) and match?(subject, pos) of a Regexp (or a String with the pattern as its argument): the search starts
@@ -15765,6 +15769,14 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
   }
   rc_push_item(dst, ans);
 }
+int mrbbc_respond_to_u(MV *dst, const MV *recv, const MV *name, const MV *all, long n) {
+  mrbbc_respond_to(dst, recv, name, all, n);
+  return unwind_pending;
+}
+int mrbbc_reflect_u(MV *dst, const MV *recv, const MV *arg, int which) {
+  mrbbc_reflect(dst, recv, arg, which);
+  return unwind_pending;
+}
 
 /* A block is either a closure of the module or a Symbol as vm.c's SENDB accepts (&:first, for example). */
 /* Native methods: the hook of the gem that registered them (see mrbrt.h). */
@@ -20495,13 +20507,23 @@ static void file_io_define(MClass *file) {
 }
 static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   size_t k = (size_t)(id - MRBBC_FILE_IO_ID_BASE);
+  MrbbcGCFrame gc;
+  long j;
   if (id < MRBBC_FILE_IO_ID_BASE || k >= sizeof file_io_methods / sizeof file_io_methods[0]) return 0;
   if (tag_of(&argv[0]) != MRBBC_OBJ || !ivar_defined(&argv[0], "file_data")) no_method(file_io_methods[k].name, &argv[0]);
-  /* each_line takes the block (mrbbc_each_line reads a File's rest as the builtin call of it does) */
-  if (strcmp(file_io_methods[k].name, "each_line") == 0)
-    mrbbc_each_line(ret, &argv[0], blk, &argv[1], argc, NULL, 0);
-  else
-    host_file_read(ret, &argv[0], argc > 0 ? &argv[1] : &argv[0], file_io_methods[k].name, argc);
+  {
+    /* ret may be argv[0] (the caller's registers as the vector, mrb_lower.cpp's in_place), and the reads write it before
+     * they are done with the IO: they read a rooted copy of the vector (MrbbcNativeHook's contract) */
+    MV in[argc + 1];
+    mrbbc_gc_enter(&gc, in, argc + 1);
+    for (j = 0; j <= argc; j++) in[j] = argv[j];
+    /* each_line takes the block (mrbbc_each_line reads a File's rest as the builtin call of it does) */
+    if (strcmp(file_io_methods[k].name, "each_line") == 0)
+      mrbbc_each_line(ret, &in[0], blk, &in[1], argc, NULL, 0);
+    else
+      host_file_read(ret, &in[0], argc > 0 ? &in[1] : &in[0], file_io_methods[k].name, argc);
+    mrbbc_gc_leave(&gc);
+  }
   return 1;
 }
 
@@ -22962,6 +22984,10 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
     return 0;
   }
   return method_enter_bind_full(f, frame, argv, argc, kw, desc);
+}
+
+long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, long desc) {
+  return mrbbc_method_enter_bind(f, (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET), argv, argc_kw >> 2, argc_kw & 3, desc);
 }
 
 /* ENTER_INLINE (mrb_lower.cpp root_frame): a method's prologue binds its common call itself (self, the arguments, nil in
