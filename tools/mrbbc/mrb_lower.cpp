@@ -710,6 +710,9 @@ bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts th
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = true;  // LowerOptions::direct_static_sends (--no-direct-static-sends turns direct_static_target off)
 bool g_visibility_used = false;  // the program names a visibility keyword: explicit calls may hit a private method (type_class_prepare)
+// the program loads code it does not compile in (a call of require, require_relative, load or autoload): a name it defines
+// nowhere may be the loaded file's, so a self call of one is refused rather than a NoMethodError (type_class_prepare)
+bool g_loads_code = false;
 const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
@@ -2256,6 +2259,23 @@ bool attr_ident(const std::string &s) {
 
 // The method names of mruby's builtin classes (the runtime's list, sorted in strcmp order).
 #include "../../tests/mrbbc/runtime/mrbbc_builtin_names.inc"
+
+// The Kernel methods CRuby defines on every object (its public and private module functions). A self call of one of these
+// names that the closed program does not define is still a call of Kernel's method: it stays a refusal rather than a
+// NoMethodError at run time.
+bool kernel_method_name(const std::string &name) {
+  static const char *const names[] = {
+      "Array", "Complex", "Float", "Hash", "Integer", "Rational", "String", "__callee__", "__dir__", "__method__", "abort",
+      "at_exit", "autoload", "autoload?", "binding", "block_given?", "caller", "caller_locations", "catch", "eval", "exit",
+      "exit!", "fail", "format", "gets", "global_variables", "iterator?", "lambda", "load", "local_variables", "loop", "open",
+      "p", "pp", "print", "printf", "proc", "putc", "puts", "raise", "rand", "readline", "readlines", "require",
+      "require_relative", "select", "set_trace_func", "sleep", "spawn", "sprintf", "srand", "syscall", "system", "test",
+      "throw", "trace_var", "trap", "untrace_var", "warn"};
+  for (const char *n : names) {
+    if (name == n) return true;
+  }
+  return false;
+}
 
 bool mruby_builtin_name(const std::string &name) {
   return std::binary_search(std::begin(mrbbc_builtin_names), std::end(mrbbc_builtin_names), name.c_str(),
@@ -5170,6 +5190,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_chain_unknown_global = false;
   g_reopened.clear();
   g_visibility_used = false;
+  g_loads_code = false;
   g_class_chain.clear();
   g_subclass_unknown = false;
   if (g_module_mode) return;
@@ -5184,6 +5205,15 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     todo.pop_back();
     all.push_back(irep);
     for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
+  }
+  static const std::set<std::string> loads = {"require", "require_relative", "load", "autoload"};
+  for (const mrb::Irep *irep : all) {
+    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+      if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
+           in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
+          loads.count(sym_at(*irep, in.args[1], in.pc)) != 0)
+        g_loads_code = true;
+    }
   }
   auto scope_of = [&](const mrb::Irep *irep) {
     const auto it = sh.lexical.find(irep);
@@ -16184,8 +16214,24 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         if (sh.defined.count(name) == 0) {
           if ((!dyn_attr_call(sh, name, n, k, in.op == mrb::OP_SSENDB) && !dyn_dm_call(sh, name, n, k, in.op == mrb::OP_SSENDB)) ||
-              object_method(name))
-            refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
+              object_method(name)) {
+            // an Object or Kernel method, or an mruby builtin, may be a native one the closed program does not define: that stays a
+            // refusal. Any other name the program does not define is no method of self in the closed world: the call raises
+            // NoMethodError when it runs (mrbbc_self_undefined), with no lookup or fallback. A program that loads code it does
+            // not compile in (g_loads_code) is not closed: the loaded file may define the name, as CRuby would find it.
+            // A body with keyword parameters keeps the refusal too: mruby compiles a keyword default's read of an earlier
+            // keyword (`j: k + 1`) as a self call, which is that local, not a method.
+            Params kw_params;
+            const bool keyword_body = body_params(irep, kw_params) && kw_params.kd > 0;
+            if (object_method(name) || mruby_builtin_name(name) || kernel_method_name(name) || keyword_body || g_loads_code ||
+                g_module_mode)
+              refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
+            c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+            c.line("(eval (call void &\"mrbbc_self_undefined\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
+            if (in.op == mrb::OP_SSENDB) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+            shadow_name.on = false;
+            break;
+          }
           shadow_name.on = false;
         }
         // puts or print that the program defines on some class (a $stdout wrapper's): self's method of the name when it has

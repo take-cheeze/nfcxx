@@ -24167,7 +24167,8 @@ static MForeign **rc_mforeign;  /* the foreign objects with a mark callback, who
 static size_t rc_mforeign_n, rc_mforeign_cap;
 
 static int rc_kind_freeable(unsigned kind) {
-  return kind != 0 && kind != GC_CLS && kind != GC_DEF && kind != GC_RUN && kind != GC_IVAR;
+  /* (a native table's run, GC_NRUN, is a method run as GC_RUN is: the method list holds it uncounted) */
+  return kind != 0 && kind != GC_CLS && kind != GC_DEF && kind != GC_RUN && kind != GC_NRUN && kind != GC_IVAR;
 }
 
 static int rc_grow(void ***a, size_t *cap) {
@@ -29850,6 +29851,12 @@ static const char host_fileutils_methods[] =
     " copy_stream cp cp_lr cp_r getwd have_option? identical? install link link_entry ln ln_s ln_sf ln_sr makedirs mkdir"
     " mkdir_p mkpath move mv options options_of private_module_function pwd remove remove_dir remove_entry"
     " remove_entry_secure remove_file rm rm_f rm_r rm_rf rmdir rmtree safe_unlink symlink touch uptodate? ";
+
+/* a self call of a name the closed program does not define: the call raises NoMethodError when it runs (no lookup, no
+ * fallback). The receiver is self; the message is CRuby's for an instance receiver. */
+void mrbbc_self_undefined(const MV *self, const char *name) {
+  no_method(name, self);
+}
 
 void mrbbc_send_unknown_const(const MV *recv, const char *name) {
   char msg[200];
