@@ -272,6 +272,8 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
 #define MRBBC_NATIVE_ID_BASE 16384
 /* The runtime's own methods of its host objects (a File read whole: mrbrt.c's FILE_READ_IO), above every native id. */
 #define MRBBC_FILE_IO_ID_BASE (1 << 28)
+/* A hook reads its arguments before it writes *ret: ret may be argv[0] (a lowered call passes its registers, R[a] its
+ * receiver and its result). */
 typedef int (*MrbbcNativeHook)(int id, MV *ret, MV *argv, MV *blk, long argc);
 void mrbbc_set_native_hook(MrbbcNativeHook hook);
 /* the hook installed now (NULL when none is): a layer that installs its own passes the ids it does not know on to it */
