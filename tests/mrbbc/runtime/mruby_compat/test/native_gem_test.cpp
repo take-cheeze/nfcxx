@@ -154,6 +154,31 @@ static const nfcx_mt_row gauge_rows[] = {
   NFCX_MT_ENTRY(gauge_full, "full?", MRB_ARGS_NONE())
 };
 
+/* Meter: a static table of MRB_MT_ENTRY rows (MRB_MT_INIT_ROM), whose rows stay in the table (mrbbc_def_rows): a name a
+ * later row repeats is that row's, a method defined after the table replaces its row, and an alias copies a row */
+static mrb_value meter_level(mrb_state *m, mrb_value self) { return mrb_iv_get(m, self, sym("@level")); }
+static mrb_value meter_set_level(mrb_state *m, mrb_value self) {
+  mrb_value v;
+  mrb_get_args(m, "o", &v);
+  mrb_iv_set(m, self, sym("@level"), v);
+  return v;
+}
+static mrb_value meter_peak_old(mrb_state *m, mrb_value self) { (void)m; (void)self; return mrb_fixnum_value(1); }
+static mrb_value meter_peak(mrb_state *m, mrb_value self) { (void)m; (void)self; return mrb_fixnum_value(2); }
+static mrb_value meter_reset_old(mrb_state *m, mrb_value self) { (void)m; (void)self; return mrb_fixnum_value(3); }
+static mrb_value meter_reset(mrb_state *m, mrb_value self) { (void)m; (void)self; return mrb_fixnum_value(4); }
+static mrb_value meter_unit(mrb_state *m, mrb_value self) { (void)self; return mrb_str_new_cstr(m, "dB"); }
+static const mrb_mt_entry meter_rows[] = {
+  MRB_MT_ENTRY(meter_peak_old, MRB_SYM(peak), MRB_ARGS_NONE())
+  MRB_MT_ENTRY(meter_level, MRB_SYM(level), MRB_ARGS_NONE())
+  MRB_MT_ENTRY(meter_set_level, MRB_SYM_E(level), MRB_ARGS_REQ(1))
+  MRB_MT_ENTRY(meter_reset_old, MRB_SYM(reset), MRB_ARGS_NONE())
+  MRB_MT_ENTRY(meter_peak, MRB_SYM(peak), MRB_ARGS_NONE())
+};
+static const mrb_mt_entry meter_s_rows[] = {
+  MRB_MT_ENTRY(meter_unit, MRB_SYM(unit), MRB_ARGS_NONE())
+};
+
 /* Slots: a data type whose instance variables are slots of its struct (the fork's data-ivar descriptors) */
 struct SlotsData {
   mrb_int count;
@@ -180,6 +205,11 @@ static void define_natives(void) {
   mrb_define_class_method(&M, slots_cls, "make", slots_make, MRB_ARGS_NONE());
   RClass *gauge = mrb_define_class(&M, "Gauge", M.object_class);
   nfcx_mt_define(&M, gauge, gauge_rows, sizeof gauge_rows / sizeof gauge_rows[0], 0);
+  RClass *meter = mrb_define_class(&M, "Meter", M.object_class);
+  MRB_MT_INIT_ROM(&M, meter, meter_rows);
+  MRB_MT_INIT_ROM(&M, mrb_singleton_class_ptr(&M, mrb_obj_value(meter)), meter_s_rows);
+  mrb_define_method(&M, meter, "reset", meter_reset, MRB_ARGS_NONE());
+  mrb_define_alias(&M, meter, "lvl", "level");
   counter_cls = mrb_define_class(&M, "Counter", M.object_class);
   mrb_define_method(&M, counter_cls, "initialize", counter_init, MRB_ARGS_ARG(1, 1));
   mrb_define_method(&M, counter_cls, "add", counter_add, MRB_ARGS_REQ(1));
@@ -330,6 +360,21 @@ static void entry(MV *ret) {
     mrb_funcall(&M, g, "width=", 1, mrb_fixnum_value(12));
     check(mrb_fixnum(mrb_funcall(&M, g, "width", 0)) == 12, "table row width= then width reads 12");
     check(mrb_type(mrb_funcall(&M, g, "full?", 0)) == MRB_TT_TRUE, "table row full? is true at width 12");
+  }
+
+  /* a static table's rows */
+  {
+    RClass *meter = mrb_class_get(&M, "Meter");
+    mrb_value g = mrb_obj_new(&M, meter, 0, nullptr);
+    mrb_funcall(&M, g, "level=", 1, mrb_fixnum_value(7));
+    check(mrb_fixnum(mrb_funcall(&M, g, "level", 0)) == 7, "ROM table rows level= then level read 7");
+    check(mrb_fixnum(mrb_funcall(&M, g, "peak", 0)) == 2, "a name two rows of a ROM table have is the later row's");
+    check(mrb_fixnum(mrb_funcall(&M, g, "reset", 0)) == 4, "a method defined after a ROM table replaces its row");
+    check(mrb_fixnum(mrb_funcall(&M, g, "lvl", 0)) == 7, "mrb_define_alias copies a ROM table row");
+    check(mrb_respond_to(&M, g, sym("level=")) && !mrb_respond_to(&M, g, sym("unit")),
+          "a ROM table's rows are the class's instance methods");
+    mrb_value u = mrb_funcall(&M, mrb_obj_value(meter), "unit", 0);
+    check(RSTRING_LEN(u) == 2 && memcmp(RSTRING_PTR(u), "dB", 2) == 0, "a ROM table of the singleton class: Meter.unit");
   }
 
   /* data slots: an ivar the type names is a slot of its struct, read and written there; a VALUE slot is marked */
