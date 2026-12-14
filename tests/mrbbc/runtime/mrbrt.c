@@ -3155,7 +3155,14 @@ static int core_name(const char *name) {
   return 0;
 }
 
-static void define_type(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, int is_module, int native) {
+/* whether full is outer::name */
+static int static_full_name(const char *full, const char *outer, const char *name) {
+  size_t a = strlen(outer);
+  return strncmp(full, outer, a) == 0 && full[a] == ':' && full[a + 1] == ':' && strcmp(full + a + 2, name) == 0;
+}
+
+static void define_type(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, int is_module, int native,
+                        const char *full) {
   MClass *outer = object_cls(), *c, *sup = NULL;
   if (tag_of(cbase) == MRBBC_CLS) {
     outer = cls_of(cbase);
@@ -3247,6 +3254,8 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     c->key = name;
     if (outer == object_cls()) {
       c->name = name;
+    } else if (full != NULL && static_full_name(full, outer->name, name)) {
+      c->name = full;
     } else {
       size_t n = strlen(outer->name) + 2 + strlen(name) + 1;
       char *full = alloc(n);
@@ -3275,7 +3284,11 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
 }
 
 void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target) {
-  define_type(dst, cbase, super, name, target, 0, 0);
+  define_type(dst, cbase, super, name, target, 0, 0, NULL);
+}
+
+void mrbbc_class_in(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, const char *full) {
+  define_type(dst, cbase, super, name, target, 0, 0, full);
 }
 
 /* CLASS and MODULE in a `class << self` body of a class or module body (target, the body's self, is that class): a class or
@@ -3291,7 +3304,7 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
   if (tag_of(cbase) == MRBBC_CLS || tag_of(target) != MRBBC_CLS) {
     if (tag_of(target) != MRBBC_CLS)
       mrbbc_raise("NotImplementedError", "a class in the singleton class of an object is not lowered yet");
-    define_type(dst, cbase, super, name, target, is_module != 0, 0);
+    define_type(dst, cbase, super, name, target, is_module != 0, 0, NULL);
     return;
   }
   outer = cls_of(target);
@@ -3344,13 +3357,18 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
 
 /* Native stream gems provide IO's constants; Ruby host I/O remains unsupported. */
 void mrbbc_native_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target) {
-  define_type(dst, cbase, super, name, target, 0, 1);
+  define_type(dst, cbase, super, name, target, 0, 1, NULL);
 }
 
 /* MODULE: a module of the given name under the same outer scope as a class (it has no superclass) */
 void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) {
   MV nil = nil_value();
-  define_type(dst, cbase, &nil, name, target, 1, 0);
+  define_type(dst, cbase, &nil, name, target, 1, 0, NULL);
+}
+
+void mrbbc_module_in(MV *dst, const MV *cbase, const char *name, const MV *target, const char *full) {
+  MV nil = nil_value();
+  define_type(dst, cbase, &nil, name, target, 1, 0, full);
 }
 
 /* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */

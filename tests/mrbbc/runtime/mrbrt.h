@@ -355,6 +355,10 @@ void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name);
  * raises NameError. mrbbc_alloc makes an instance of cls (new). mrbbc_getiv and mrbbc_setiv read and write an instance
  * variable of self (an object or a class; nil for another value). */
 void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
+/* mrbbc_class and mrbbc_module with the lowering's guess of the full name (A::B, a static string): a new class whose outer
+ * scope's name makes that full name keeps the string instead of building its own */
+void mrbbc_class_in(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, const char *full);
+void mrbbc_module_in(MV *dst, const MV *cbase, const char *name, const MV *target, const char *full);
 void mrbbc_native_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
 /* A superclass must be a class (TypeError otherwise), and a reopened class must have the superclass it was made with. */
 void mrbbc_object_class(MV *dst);
