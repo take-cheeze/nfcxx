@@ -179,6 +179,14 @@ static void body(MV *ret) {
   owned_frames();
   many_symbols();
   {
+    static char registered[] = "manual", queried[] = "manual";
+    mrbbc_def_in(&cls, registered, 7, 0, -1, 0);
+    mrbbc_gc_collect();
+    check(mrbbc_find(&o, queried, 3, 0) == 7, "lookup by equal method name", 0);
+    mrbbc_def_in(&cls, queried, 8, 93, 93, 0);
+    check(mrbbc_find(&o, registered, 93, 0) == 8, "redefined method with maximum positional arity", 0);
+  }
+  {
     static char keys[70][8];
     for (int i = 0; i < 70; ++i) {
       snprintf(keys[i], sizeof keys[i], "Key%d", i);
