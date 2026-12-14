@@ -230,6 +230,25 @@ class BorrowLayouts
               used: (0...count).flat_map { |i| elem[:used].map { |b| i * n + b } },
               objects: (0...count).flat_map { |i| elem[:objects].map { |o, t| [i * n + o, t] } }}
     end
+    if head(ty) == 'union-of'
+      # (union-of SIZE ALIGN ALT...): alternatives overlapping at offset 0. No byte is required (the active member
+      # is not known statically, so the bytes are padding to a whole-object borrow), but each alternative's
+      # subobjects may be borrowed, and such a borrow requires that alternative's own fields.
+      raise @bad, 'semantic union field type' unless ty.length >= 4
+      size = number(ty[1])
+      align = number(ty[2])
+      unless size > 0 && size <= 4096 && align > 0 && align <= 4096 && (align & (align - 1)) == 0 && size % align == 0
+        raise @bad, 'invalid semantic union size/alignment'
+      end
+      objects = []
+      ty.drop(3).each do |alt|
+        desc = field_type(alt, visiting)
+        raise @bad, 'semantic union member exceeds its union' if desc[:size] > size
+        raise @refused, 'unaligned semantic fields are unsupported' if align < desc[:align]
+        objects.concat(desc[:objects])
+      end
+      return {size: size, align: align, used: [], objects: objects}
+    end
     k = key(ty)
     raise @refused, 'unsupported semantic field type' unless k
     resolve(k, visiting)

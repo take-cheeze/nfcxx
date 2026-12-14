@@ -1296,7 +1296,7 @@ static int ir_scopes = 0;               /* NFCXX_IR_SCOPES=1: print only (decl $
    Printed at the end of the module for each struct a slot holds or points to, and for the structs among its fields. A
    struct with a field the checker does not describe (a bit-field, a virtual base, a long double, ...) gets no
    record, and the checker then requires all of its bytes, as for any struct without one. Direct bases and union members
-   are described as ir_layout_record says: a union's bytes are padding to the checker. */
+   are described as ir_layout_record says: a union is a (union-of ...) field, whose bytes are padding to the checker. */
 static ir_tab ir_layout_tab;
 
 typedef struct ir_layout_rec {
@@ -1331,6 +1331,24 @@ static char *ir_layout_field_type(a_type_ptr t)
     et = ir_layout_field_type(s->variant.array.element_type);
     return et == NULL ? NULL : ir_fmt("(array %lu %s)", cnt, et);
   }
+  if (s->kind == tk_union) {
+    /* (union-of SIZE ALIGN ALT...): the members' types, overlapping at the union's offset. The checker requires none
+       of its bytes (the active member is not known statically), but each member's subobjects may be borrowed there. */
+    unsigned long long usz = ir_size_of(s), ual = ir_align_of(s);
+    a_field_ptr m;
+    char *alts = (char *)"";
+    int n = 0;
+    if (usz == 0 || usz > 4096 || ual == 0 || usz % ual != 0) return NULL;
+    for (m = s->variant.class_struct_union.field_list; m != NULL; m = m->next) {
+      char *mt;
+      if (m->is_bit_field || m->offset != 0) return NULL;
+      if (m->is_optimized_empty_class) continue;
+      if ((mt = ir_layout_field_type(m->type)) == NULL) return NULL;
+      alts = ir_fmt("%s %s", alts, mt);
+      n++;
+    }
+    return n == 0 ? NULL : ir_fmt("(union-of %llu %llu%s)", usz, ual, alts);
+  }
   if (s->kind != tk_integer && s->kind != tk_float) return NULL;
   txt = ir_capture_type(s, 1);
   for (i = 0; ir_layout_prims[i] != NULL; i++)
@@ -1346,6 +1364,22 @@ static a_type_ptr ir_layout_base(a_type_ptr t)
   return s;
 }
 
+/* Add the structs t holds by value (directly, as array elements, or as union members, at any depth) to deps: each must
+   have its own record first. 0 when there are more than deps holds. */
+static int ir_layout_deps(a_type_ptr t, char **deps, int *ndeps)
+{
+  a_type_ptr s = ir_layout_base(t);
+  a_field_ptr m;
+  if (s->kind == tk_class || s->kind == tk_struct) {
+    if (*ndeps >= 256) return 0;
+    deps[(*ndeps)++] = ir_capture_type(s, 1);
+  } else if (s->kind == tk_union) {
+    for (m = s->variant.class_struct_union.field_list; m != NULL; m = m->next)
+      if (!m->is_optimized_empty_class && !ir_layout_deps(m->type, deps, ndeps)) return 0;
+  }
+  return 1;
+}
+
 /* One field of a record being built: its offset, size and alignment, its name and type text. */
 typedef struct ir_layout_ent {
   unsigned long long off, size, align;
@@ -1357,17 +1391,18 @@ static int ir_is_base_storage(a_class_type_supplement_ptr extra, a_field_ptr f);
 
 /* Add the record of struct s, or return 0 when it has none. A non-virtual direct base that takes bytes is a field named
    <baseN> at its offset, with its own record, as any struct field; an empty base takes no bytes and is not listed. A
-   union's bytes are not listed either: the checker treats them as padding (it requires no byte of a union to be
-   initialized, as for a padding byte), since the active member of a union is not known statically. Refused: a virtual
-   base, a bit-field, a member without a name, and a base whose tail padding a derived member reuses (EDG's copy of a
-   non-POD base without it, which is not the base's own type). */
+   union is a (union-of ...) field (ir_layout_field_type), named <unionN> when it is anonymous: the checker requires
+   none of its bytes, as for padding, since the active member is not known statically, and a member's subobjects may be
+   borrowed at the union's offset. Refused: a virtual base, a bit-field, another member without a name, a union with a
+   member the checker does not describe, and a base whose tail padding a derived member reuses (EDG's copy of a non-POD
+   base without it, which is not the base's own type). */
 static int ir_layout_record(a_type_ptr s)
 {
   a_class_type_supplement_ptr extra = s->variant.class_struct_union.extra_info;
   char *name = ir_capture_type(s, 1), *fields = (char *)"", *ft;
   char *deps[256];
   ir_layout_ent ents[256];
-  int ndeps = 0, nents = 0, nbase = 0, i, j;
+  int ndeps = 0, nents = 0, nbase = 0, nunion = 0, i, j;
   unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0;
   a_field_ptr f;
   ir_layout_rec *r;
@@ -1383,7 +1418,6 @@ static int ir_layout_record(a_type_ptr s)
     const char *fname;
     if (f->is_bit_field) return 0;
     if (f->is_optimized_empty_class) continue;
-    if (fs->kind == tk_union) continue;
     if (ir_is_base_storage(extra, f)) {
       a_base_class_ptr b;
       int same = 0;
@@ -1391,8 +1425,10 @@ static int ir_layout_record(a_type_ptr s)
         if (!b->is_virtual && b->offset == f->offset && skip_typerefs(b->type) == fs) same = 1;
       if (!same) return 0;
       fname = ir_fmt("<base%d>", nbase++);
+    } else if (f->source_corresp.name == NULL || f->source_corresp.name[0] == '\0') {
+      if (fs->kind != tk_union) return 0;
+      fname = ir_fmt("<union%d>", nunion++);
     } else {
-      if (f->source_corresp.name == NULL || f->source_corresp.name[0] == '\0') return 0;
       fname = f->source_corresp.name;
     }
     /* the members of a lambda's captured pack share one name */
@@ -1408,14 +1444,7 @@ static int ir_layout_record(a_type_ptr s)
     ents[nents].name = fname;
     ents[nents].type = ft;
     nents++;
-    {
-      /* a struct held by value, directly or as an array element, must have its own record first */
-      a_type_ptr base = ir_layout_base(f->type);
-      if (base->kind == tk_class || base->kind == tk_struct) {
-        if (ndeps >= 256) return 0;
-        deps[ndeps++] = ir_capture_type(base, 1);
-      }
-    }
+    if (!ir_layout_deps(f->type, deps, &ndeps)) return 0;
   }
   /* Base storage comes out of declaration order: the fields are listed by offset. */
   for (i = 1; i < nents; i++)

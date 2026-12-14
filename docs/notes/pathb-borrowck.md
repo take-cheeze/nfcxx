@@ -433,6 +433,13 @@ types are valid. By-value cycles, missing nested layouts, duplicate fields/layou
 fields are errors. Overlapping or unaligned fields, empty arrays, and union descriptors are refused.
 This excludes packed layouts and overlapping empty subobjects for now.
 
+A union is a field type of its own, `(union-of SIZE ALIGN ALT...)`: its alternatives overlap at the
+union's offset (an alternative larger than the union is an error). No byte of it is required, so a
+whole-object borrow treats the union's bytes as padding, since the active member is not known
+statically. Each alternative's struct subobjects are declared at the union's offset, so a borrow of
+one of them matches, and requires that alternative's own fields
+(`tests/pathb-borrow/layouts/union_of_*.ir`).
+
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
 correct offset. An arbitrary same-size byte range cannot claim a different struct's initialization
@@ -462,10 +469,11 @@ module header. A struct gets a record only if every non-static data member is a 
 type), a pointer, an array of these, or a struct that itself gets a record, and is naturally aligned
 within its object. A direct non-virtual base is such a member: it is listed as `<baseN>` at its
 offset, with its own record, as the record of the struct that derives from it. An empty member or base
-takes no bytes and is not listed. A union, named or anonymous, is not listed either: the checker treats
-its bytes as padding, since the active member of a union is not known statically, so a whole-object read
-does not require them. A struct with a virtual base, a bit-field, a `long double` member, an unnamed
-member, or two members of one name (a lambda's captured pack) gets none, and the checker keeps
+takes no bytes and is not listed. A union member is a `(union-of ...)` field of its members' types,
+named `<unionN>` when the union is anonymous; this is how `std::string`'s inline buffer and
+`std::vector<T>::_Temporary_value`'s storage for a `T` are described. A struct with a virtual base, a
+bit-field, a `long double` member, an unnamed member other than a union, a union with a member that is
+not described, or two members of one name (a lambda's captured pack) gets none, and the checker keeps
 requiring all of its bytes. So does a base whose tail padding a derived member reuses (EDG's copy of
 the base without it), since that copy is not the base's own object. Distinct types that
 print under one name, such as a local struct in each instance of a function template, share a
