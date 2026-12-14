@@ -1,6 +1,6 @@
 /* mruby-marshal (3rd/mruby-marshal/src/marshal.cpp), compiled against the compatibility layer and linked
- * with the mrbbc runtime: mrb_marshal_dump and mrb_marshal_load on the 28 values of marshal_test.c. The dumps must be CRuby's
- * Marshal.dump bytes (marshal_cases.rb), and each dump must load and dump back to the same bytes. */
+ * with the mrbbc runtime: mrb_marshal_dump and mrb_marshal_load on the 28 values of marshal_test.c and three objects. The
+ * dumps must be CRuby's Marshal.dump bytes (marshal_cases.rb), and each dump must load and dump back to the same bytes. */
 #include <stdio.h>
 #include <string.h>
 #include "../mruby.h"
@@ -20,9 +20,28 @@ static mrb_state M;
 
 static void make_str(mrb_value *dst, const char *s) { *dst = mrb_str_new(&M, s, (mrb_int)strlen(s)); }
 
+/* an instance of MarshalPt with the ivars names[0..n) set in that order to 1, 2, ... (the class's layout is the first
+ * instance's order, so a later instance in another order is past its slots) */
+static mrb_value make_obj(const char *const *names, int n) {
+  MV cls, nil = MRBBC_NIL_INIT, o, v;
+  int i;
+  mrbbc_class(&cls, &nil, &nil, "MarshalPt", &nil);
+  mrbbc_alloc(&o, &cls);
+  for (i = 0; i < n; i++) {
+    v = mrb_fixnum_value(i + 1);
+    mrbbc_setiv(&o, names[i], &v);
+  }
+  return o;
+}
+static const char *const ivar_abc[] = {"@a", "@b", "@c", "@d", "@e", "@f", "@g", "@h", "@i", "@j", "@k", "@l"};
+static const char *const ivar_cba[] = {"@c", "@b", "@a"};
+
 static mrb_value build(int which) {
   mrb_value a, b, k, x;
   switch (which) {
+    case 28: return make_obj(ivar_abc, 3);
+    case 29: return make_obj(ivar_cba, 3);
+    case 30: return make_obj(ivar_abc, 12);
     case 0: return mrb_nil_value();
     case 1: return mrb_true_value();
     case 2: return mrb_false_value();
@@ -72,7 +91,7 @@ static void hex(const mrb_value s) {
 
 static void entry(MV *ret) {
   int i;
-  for (i = 0; i < 28; i++) {
+  for (i = 0; i < 31; i++) {
     mrb_value v = build(i);
     mrb_value dumped = mrb_marshal_dump(&M, v, mrb_nil_value());
     mrb_value back = mrb_marshal_load(&M, dumped);
