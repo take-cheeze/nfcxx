@@ -193,7 +193,14 @@ void mrbbc_rc_inc_word(MRBBC_WORD w);
  * call that wrote the register (old: the word before the call). */
 void mrbbc_rc_store_word(void *slot, MRBBC_WORD w);
 void mrbbc_rc_after_call(void *slot, MRBBC_WORD old);
+/* the same after a call of a lowered method (its result register): released even when the word is the same */
+void mrbbc_rc_after_ret(void *slot, MRBBC_WORD old);
 #endif
+/* The arena of the native methods (mruby_compat, a counting runtime): keep takes the count a runtime call gave a value in a C
+ * local; restore releases the values kept since save. Without counting they do nothing. */
+void mrbbc_arena_keep(const MV *v);
+long mrbbc_arena_save(void);
+void mrbbc_arena_restore(long n);
 /* The counts a frame's slots hold, released when it is left (the lowering's --rc-counts; keep: a heap frame's locals). */
 void mrbbc_rc_leave(MrbbcGCFrame *f, long keep);
 /* A frame on the stack whose closures a call may keep (mrb_lower.cpp's iter_open_frame): mrbbc_clo_open lists the block, unless

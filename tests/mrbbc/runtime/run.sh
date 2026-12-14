@@ -32,12 +32,18 @@ done
 cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_FIBER_STACK=16384 \
   -DMRBBC_FIBER_TEST_STACK=16384 -I"$onig_inc" -o "$work/fiber_overflow" "$rt/fiber_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
 overflow_pid=$!
-# The native mrbgem methods (mruby_compat, run_native_gem.sh with a work directory of its own): without and with GC stress
+# The native mrbgem methods (mruby_compat, run_native_gem.sh with a work directory of its own): without and with GC stress,
+# under the conservative scan and freeing by count (MRBBC_RC, the natives' arena)
 native_stress=("" 1)
+native_gc=(-DMRBBC_GC_CONSERVATIVE=1 -DMRBBC_GC_CONSERVATIVE=1)
+if [ "${MRBBC_VALUE:-8}" != 16 ]; then  # (counting needs a word layout)
+  native_stress+=("" 1)
+  native_gc+=(-DMRBBC_RC=1 -DMRBBC_RC=1)
+fi
 native_pids=()
 for i in "${!native_stress[@]}"; do
-  MRBBC_VALUE="${MRBBC_VALUE:-8}" NATIVE_GC_STRESS=${native_stress[$i]} "$rt/mruby_compat/test/run_native_gem.sh" \
-    > "$work/native_$i.txt" 2>&1 &
+  MRBBC_VALUE="${MRBBC_VALUE:-8}" NATIVE_GC_STRESS=${native_stress[$i]} NATIVE_GC_FLAGS=${native_gc[$i]} \
+    "$rt/mruby_compat/test/run_native_gem.sh" > "$work/native_$i.txt" 2>&1 &
   native_pids+=($!)
 done
 cc -std=c99 -Wall -Wextra -Werror -O2 -o "$work/crmath_test" "$rt/crmath_test.c" -lm &
@@ -65,6 +71,11 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   # the same with counts freeing the unreachable objects before the sweep (MRBBC_RC_FREE): the trace still decides
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -DMRBBC_RC_FREE=1 -I"$onig_inc" -c -o "$work/mrbrt_free.o" "$rt/mrbrt.c" || exit 1
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -DMRBBC_RC_FREE=1 -o "$work/rc_test_free" "$rt/rc_test.c" "$work/mrbrt_free.o" "$onig_lib" -lm || exit 1
+  # freeing by count alone (rc_only_test.c, MRBBC_RC=1: no tracing collector), and its test under the backup trace with
+  # the check that the counts free nothing the trace reaches (MRBBC_RC_CHECK)
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -I"$onig_inc" -o "$work/rc_only_test" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_TRACE_BACKUP=1 -DMRBBC_RC_CHECK=1 -I"$onig_inc" \
+    -o "$work/rc_only_test_backup" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
   # the cycle report (cycle_test.c): the dead groups of objects that refer to each other, printed at the collection
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_CYCLES=1 -I"$onig_inc" -o "$work/cycle_test" "$rt/cycle_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
 fi
@@ -142,6 +153,17 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   else
     echo "rc_test (counts freeing): $got"
   fi
+  for t in rc_only_test rc_only_test_backup; do
+    if ! got=$(MRBBC_GC_STATS=2 "$work/$t" 2>&1); then
+      echo "FAIL $t: $got"
+      fail=1
+    elif ! printf '%s\n' "$got" | grep -q 'early 0, lost 0; unreachable with a count 0)'; then
+      echo "FAIL $t: the counts missed objects: $got"
+      fail=1
+    else
+      echo "$(printf '%s\n' "$got" | tail -1)"
+    fi
+  done
   got=$("$work/rc_neg_test" 2>&1)
   case $got in
     *"RC undercount"*) echo "rc_neg_test: the dropped count is reported" ;;
@@ -207,11 +229,11 @@ esac
 for i in "${!native_stress[@]}"; do
   stress=${native_stress[$i]}
   if ! wait "${native_pids[$i]}"; then
-    echo "FAIL native gem test (value ${MRBBC_VALUE:-8}, GC stress ${stress:-off}):"
+    echo "FAIL native gem test (value ${MRBBC_VALUE:-8}, ${native_gc[$i]}, GC stress ${stress:-off}):"
     cat "$work/native_$i.txt"
     fail=1
   else
-    echo "native gem test (value ${MRBBC_VALUE:-8}, GC stress ${stress:-off}): $(tail -1 "$work/native_$i.txt")"
+    echo "native gem test (value ${MRBBC_VALUE:-8}, ${native_gc[$i]}, GC stress ${stress:-off}): $(tail -1 "$work/native_$i.txt")"
   fi
 done
 
