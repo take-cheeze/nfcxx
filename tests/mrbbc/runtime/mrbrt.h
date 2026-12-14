@@ -171,6 +171,8 @@ typedef struct MrbbcGCFrame {
 } MrbbcGCFrame;
 /* mrb_lower.cpp (gc_frame_slot) reserves nine pointer-sized words for this record */
 typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) == 9 * sizeof(void *) ? 1 : -1];
+/* where a frame of mrbbc_method_enter_bind4 starts after its record (mrb_lower.cpp gcf_frame_offset) */
+#define MRBBC_GCF_FRAME_OFFSET ((sizeof(MrbbcGCFrame) + sizeof(MV) - 1) / sizeof(MV) * sizeof(MV))
 /* Keep error records alive across allocations until their owning frame leaves. */
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error);
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
@@ -204,6 +206,9 @@ void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
 /* mrbbc_method_enter, then mrbbc_bind of R(1) (frame + 1): desc is the bind's shape (bits 0-21) and the frame's size n
  * (from bit 22). Returns mrbbc_bind's count. */
 long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc);
+/* mrbbc_method_enter_bind of the frame MRBBC_GCF_FRAME_OFFSET after f, argc_kw the count and the keyword flag (argc << 2 | kw):
+ * four arguments, so a method's call of it passes none on the stack */
+long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, long desc);
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
 /* The runtime's state that the lowered code reads and writes by name (the lowering's RT_DIRECT, mrb_lower.cpp), so that its
  * commonest steps are loads and stores instead of calls: the innermost registered frame (mrbbc_frame_link, mrbbc_gc_leave),

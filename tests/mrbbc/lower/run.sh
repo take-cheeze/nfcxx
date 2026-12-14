@@ -635,6 +635,21 @@ else
   fail=1
 fi
 
+# A method's stack frame that mrbbc_method_enter_bind binds follows its record in the slot "gcf": the prologue calls
+# mrbbc_method_enter_bind4 with four arguments, and the function has no slot "frame".
+printf 'def f(a, b = 2) = a + b\n[f(1), f(1, 3)]\n' > "$work/enter4.rb"
+if "$MRBC" -o "$work/enter4.rite" "$work/enter4.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/enter4.rite" > "$work/enter4.ir" &&
+  awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
+       body && /call long &"mrbbc_method_enter_bind4" \$"gcf" %1 %[0-9]+ \(const long/ { four++ }
+       body && /mrbbc_method_enter_bind"|\(slot "frame"/ { old++ }
+       END { exit !(four >= 1 && old == 0) }' "$work/enter4.ir"; then
+  :
+else
+  echo "FAIL enter bind4: expected the method's frame in its record's slot and a four-argument mrbbc_method_enter_bind4"
+  fail=1
+fi
+
 # A native entry roots its body and dependencies and binds to the compiled method.
 # shellcheck disable=SC2086
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
