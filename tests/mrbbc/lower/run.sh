@@ -598,6 +598,22 @@ else
   fail=1
 fi
 
+# A send of a name that is a program method and a builtin takes the pending exit from its result (NB_FOUND: -1 when no
+# method is found, else the unwind flag), with no call of mrbbc_unwinding after it.
+printf 'class C\n  def size = 1\nend\ndef f(x) = x.size\n[f(C.new), f([1, 2])]\n' > "$work/nb_found.rb"
+if "$MRBC" -o "$work/nb_found.rite" "$work/nb_found.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/nb_found.rite" > "$work/nb_found.ir" &&
+  awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
+       body && /call int &"mrbbc_find_and_call_nb" \(const long [0-9]+\)/ {
+         m = $0; sub(/.*\(const long /, "", m); sub(/\).*/, "", m); if (int(m / 1024) % 2 == 1 && int(m / 4096) % 2 == 1) found++ }
+       body && /call bool &"mrbbc_unwinding"/ { checks++ }
+       END { exit !(found >= 1 && checks == 0) }' "$work/nb_found.ir"; then
+  :
+else
+  echo "FAIL nb found: expected the send's result to carry the pending exit, with no mrbbc_unwinding call after it"
+  fail=1
+fi
+
 # A self send whose name is one of two literals on every path binds each name's direct call (the
 # static_names_branch program); the method with a parameter name keeps its lookup.
 if mrbc -o "$work/static_names.rite" "$dir/static_names_branch.rb" > /dev/null 2>&1 &&

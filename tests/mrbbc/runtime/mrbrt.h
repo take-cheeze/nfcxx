@@ -864,6 +864,11 @@ void mrbbc_match_global(MV *dst, int which);
  * since the builtin names are not listed; instance_of? is the exact class. */
 void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which);
 void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, long n);
+/* mrbbc_regex_send, mrbbc_reflect and mrbbc_respond_to with the unwind flag (mrbbc_unwinding) as the result: a lowered call
+ * takes it in place of a call of mrbbc_unwinding after them */
+int mrbbc_regex_send_u(MV *dst, const MV *recv, const MV *arg, int which);
+int mrbbc_reflect_u(MV *dst, const MV *recv, const MV *arg, int which);
+int mrbbc_respond_to_u(MV *dst, const MV *recv, const MV *name, const MV *all, long n);
 /* include (which 0) and extend (which 1) of the program modules argv[1..argc] on recv (argv[0]); dst = recv. */
 void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which);
 /* prepend of the program modules argv[1..argc] in front of the class or module recv (argv[0]), Module#prepend; dst = recv. */

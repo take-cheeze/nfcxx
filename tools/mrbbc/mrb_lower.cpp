@@ -4013,6 +4013,19 @@ void emit_unwind_check(Ctx &c) {
   emit_unwind_exit(c, p);
 }
 
+// A runtime call that an unwind check follows: F_u (mrbrt.h) instead of F, whose result is the unwind flag, tested in place
+// of a call of mrbbc_unwinding. args are the call's operands.
+void emit_call_checked(Ctx &c, const std::string &fn, const std::string &args) {
+  if (c.kind == Kind::Main && !c.sh.top_return) {
+    c.line("(eval (call void &\"" + fn + "\" " + args + "))");
+    return;
+  }
+  const std::string r = c.fresh(), p = c.fresh();
+  c.line("(let " + r + " int (call int &\"" + fn + "_u\" " + args + "))");
+  c.line("(let " + p + " bool (ne int " + r + " (const int 0)))");
+  emit_unwind_exit(c, p);
+}
+
 // argv[i] = R[a+i] for i in 1..n (argv[0] is the caller's).
 void emit_args(Ctx &c, const std::string &argv, unsigned a, unsigned n) {
   for (unsigned i = 1; i <= n; ++i) {
@@ -4471,7 +4484,17 @@ void emit_new_alloc(Ctx &c, Shared &sh, unsigned a, unsigned n, unsigned k, cons
     if (share) {
       sh.shared_init = true;
       sh.user_call_kw = true;
-      c.line("(eval (call void &\"mrbbc_shared_init\" " + c.reg(a) + " " + argv + " " + argc + " " + kw + "))");
+      // its result is the unwind flag (as mrbbc_find_and_call_nb's NB_UNWIND), so no call of mrbbc_unwinding follows
+      const std::string call = "(call int &\"mrbbc_shared_init\" " + c.reg(a) + " " + argv + " " + argc + " " + kw + ")";
+      if (c.kind == Kind::Main && !c.sh.top_return) {
+        c.line("(eval " + call + ")");
+      } else {
+        const std::string r = c.fresh(), p = c.fresh();
+        c.line("(let " + r + " int " + call + ")");
+        c.line("(let " + p + " bool (ne int " + r + " (const int 0)))");
+        emit_unwind_exit(c, p);
+      }
+      return;
     } else {
       const std::string id = c.fresh();
       if (c.new_m >= 0) {
@@ -6338,20 +6361,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
   } else if (reflect && name == "respond_to?") {
     // respond_to?(name) of R[a] (mrbbc_respond_to: CRuby's answer, false for a private or protected method)
-    c.line("(eval (call void &\"mrbbc_respond_to\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a) +
-           " (const long 1)))");
-    emit_unwind_check(c);
+    emit_call_checked(c, "mrbbc_respond_to", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a) +
+           " (const long 1)");
   } else if (reflect) {
     // the reflection of R[a] with R[a+1] (is_a? and kind_of? take a class or module; respond_to? a name): it may run the
     // program's to_s for an error message, so the unwind check follows it
-    c.line("(eval (call void &\"mrbbc_reflect\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
-           num(which) + ")))");
-    emit_unwind_check(c);
+    emit_call_checked(c, "mrbbc_reflect", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
+           num(which) + ")");
   } else if (reflect2) {
     // respond_to?(name, include_all) of R[a] (mrbbc_respond_to)
-    c.line("(eval (call void &\"mrbbc_respond_to\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
-           " (const long 2)))");
-    emit_unwind_check(c);
+    emit_call_checked(c, "mrbbc_respond_to", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
+           " (const long 2)");
   } else if (str1) {
     // a one-argument String (or Array) builtin of R[a] with R[a+1] (mrbbc_str_one); no program code runs in these
     c.line("(eval (call void &\"mrbbc_str_one\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
@@ -6488,9 +6508,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (regex) {
     // =~, ===, match? and match of R[a] with R[a+1] (mrbbc_regex_send). === of a program object runs its ==, so the unwind
     // check follows it, as the reflection's does
-    c.line("(eval (call void &\"mrbbc_regex_send\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
-           num(rx_which) + ")))");
-    emit_unwind_check(c);
+    emit_call_checked(c, "mrbbc_regex_send", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
+           num(rx_which) + ")");
   } else if (regex_at) {
     c.line("(eval (call void &\"mrbbc_regex_send_at\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + " (const int " +
            num(name == "match" ? kRxMatch : kRxMatchP) + ")))");
@@ -6788,7 +6807,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     const int f_arg = finder | fail_kind;
     std::string call;
-    bool nb_unwind = false;
+    bool nb_unwind = false, nb_found = false;
     if (fc_const_ak) {
       const int kw_v = k == 0 ? 0 : 1;
       const int meta = f_arg | (kw_v << 4) | (static_cast<int>(n) << 6);
@@ -6805,9 +6824,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
           if (!digits.empty() && digits.size() <= 3 && digits.find_first_not_of("0123456789") == std::string::npos)
             send0 = std::stol(digits);
         }
-        nb_unwind = (fail_kind != 0 || send0 >= 0) && !(c.kind == Kind::Main && !c.sh.top_return);
+        const bool checks = !(c.kind == Kind::Main && !c.sh.top_return);
+        nb_unwind = (fail_kind != 0 || send0 >= 0) && checks;
         if (!nb_unwind) send0 = -1;
-        const long m = meta | (nb_unwind ? 1L << 10 : 0) | (send0 >= 0 ? (1L << 11) | (send0 << 12) : 0);
+        // NB_FOUND: a site with other builtins to run when no method is found takes -1 for that, else the unwind flag
+        nb_found = !nb_unwind && fail_kind == 0 && checks;
+        const long m = meta | (nb_unwind || nb_found ? 1L << 10 : 0) | (send0 >= 0 ? (1L << 11) | (send0 << 12) : 0) |
+                       (nb_found ? 1L << 12 : 0);
         call = "(call int &\"mrbbc_find_and_call_nb\" (const long " + std::to_string(m) + ") " +
                c.reg(0) + " " +
                c.reg(a) + " " + sd_argv + " @\"" + symbol_data(sh, name) + "\")";
@@ -6832,6 +6855,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       } else {
         emit_unwind_check(c);
       }
+    } else if (nb_found) {
+      const std::string p = c.fresh(), neg = c.fresh();
+      c.line("(let " + sd_id + " int " + call + ")");
+      c.line("(let " + p + " bool (lt.s int (const int 0) " + sd_id + "))");
+      emit_unwind_exit(c, p);
+      c.line("(let " + neg + " bool (lt.s int " + sd_id + " (const int 0)))");
+      c.line("(if " + neg + " (then");
+      c.body << fb;
+      c.line("))");
     } else {
       c.line("(let " + sd_id + " int " + call + ")");
       if (has_blk) {
@@ -15290,13 +15322,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(x[0]) + " " + c.reg(0) + " (const int " + num(code) + ")))");
           } else if (name == "respond_to?") {
             // CRuby's answer: false for a private or protected method (mrbbc_respond_to)
-            c.line("(eval (call void &\"mrbbc_respond_to\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + " " +
-                   c.reg(0) + " (const long 1)))");
-            emit_unwind_check(c);
+            emit_call_checked(c, "mrbbc_respond_to", c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + " " +
+                   c.reg(0) + " (const long 1)");
           } else {
-            c.line("(eval (call void &\"mrbbc_reflect\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) +
-                   " (const int " + num(which) + ")))");
-            emit_unwind_check(c);
+            emit_call_checked(c, "mrbbc_reflect", c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) +
+                   " (const int " + num(which) + ")");
           }
           break;
         }
@@ -15629,9 +15659,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // respond_to?(name, include_all) of self, a name the program does not define (mrbbc_respond_to, as an explicit
         // receiver's; the main object's too; respond_to?(name) is a reflection method of self, above)
         if (name == "respond_to?" && sh.defined.count(name) == 0 && k == 0 && n == 2 && in.op != mrb::OP_SSENDB) {
-          c.line("(eval (call void &\"mrbbc_respond_to\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + " " +
-                 c.reg(x[0] + 2) + " (const long 2)))");
-          emit_unwind_check(c);
+          emit_call_checked(c, "mrbbc_respond_to", c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + " " +
+                 c.reg(x[0] + 2) + " (const long 2)");
           break;
         }
         // Kernel#putc(c) of a program that does not define putc: the character to the standard output (mrbbc_kernel_putc)
@@ -19978,7 +20007,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   }
   if (sh.shared_init) {
     std::ostringstream out;
-    out << "(function \"mrbbc_shared_init\" (ret void)"
+    out << "(function \"mrbbc_shared_init\" (ret int)"
         << " (params (param %0 \"ret\" (ptr (struct \"MV\"))) (param %1 \"argv\" (ptr (struct \"MV\")))"
         << " (param %2 \"argc\" long) (param %3 \"kw\" long))\n"
         << "  (slot \"nil\" (struct \"MV\") " << kV() << " " << kAlign() << ")\n"
@@ -19987,7 +20016,11 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
         << "  (let %4 int (call int &\"mrbbc_find_init\" %1 %2 %3))\n"
         << "  (let %5 bool (lt.s int (const int -1) %4))\n"
         << "  (if %5 (then (eval (call void &\"mrbbc_user_call_kw\" %4 %0 %1 $\"nil\" %2 %3))))\n"
-        << "  (return))\n";
+        << "  (let %6 bool (call bool &\"mrbbc_unwinding\"))\n"
+        << "  (let %7 int (const int 0))\n"
+        << "  (let %8 int (const int 1))\n"
+        << "  (if %6 (then (set %7 %8)))\n"
+        << "  (return %7))\n";
     sh.functions += out.str();
   }
   if (sh.find_and_call) {
@@ -20048,14 +20081,20 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "    (if %18 (then\n"
        << "      (let %19 long (cshr long %0 (const int 12)))\n"
        << "      (eval (call void &\"mrbbc_send0\" %2 %2 %19))))))\n"
-       // NB_UNWIND (bit 10): the result is whether an exit is pending, not the method found
+       // NB_UNWIND (bit 10): the result is whether an exit is pending, not the method found. NB_FOUND (bit 12 without
+       // NB_SEND0, whose builtin is in bits 12 and up): no method found is -1.
        << "  (let %11 long (and long %0 (const long 1024)))\n"
        << "  (let %12 bool (ne long %11 (const long 0)))\n"
        << "  (if %12 (then\n"
        << "    (let %13 bool (call bool &\"mrbbc_unwinding\"))\n"
        << "    (let %14 int (const int 0))\n"
        << "    (let %15 int (const int 1))\n"
-       << "    (if %13 (then (set %14 %15)))\n"
+       << "    (if %13 (then (set %14 %15)) (else\n"
+       << "      (let %20 long (and long %0 (const long 6144)))\n"
+       << "      (let %21 bool (eq long %20 (const long 4096)))\n"
+       << "      (let %22 bool (lt.s int %10 (const int 0)))\n"
+       << "      (let %24 int (const int -1))\n"
+       << "      (if %21 (then (if %22 (then (set %14 %24)))))))\n"
        << "    (return %14)))\n"
        << "  (return %10))\n";
     sh.functions += fc.str();
