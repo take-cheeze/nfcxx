@@ -2199,6 +2199,23 @@ bool attr_ident(const std::string &s) {
 // The method names of mruby's builtin classes (the runtime's list, sorted in strcmp order).
 #include "../../tests/mrbbc/runtime/mrbbc_builtin_names.inc"
 
+// The Kernel methods CRuby defines on every object (its public and private module functions). A self call of one of these
+// names that the closed program does not define is still a call of Kernel's method: it stays a refusal rather than a
+// NoMethodError at run time.
+bool kernel_method_name(const std::string &name) {
+  static const char *const names[] = {
+      "Array", "Complex", "Float", "Hash", "Integer", "Rational", "String", "__callee__", "__dir__", "__method__", "abort",
+      "at_exit", "autoload", "autoload?", "binding", "block_given?", "caller", "caller_locations", "catch", "eval", "exit",
+      "exit!", "fail", "format", "gets", "global_variables", "iterator?", "lambda", "load", "local_variables", "loop", "open",
+      "p", "pp", "print", "printf", "proc", "putc", "puts", "raise", "rand", "readline", "readlines", "require",
+      "require_relative", "select", "set_trace_func", "sleep", "spawn", "sprintf", "srand", "syscall", "system", "test",
+      "throw", "trace_var", "trap", "untrace_var", "warn"};
+  for (const char *n : names) {
+    if (name == n) return true;
+  }
+  return false;
+}
+
 bool mruby_builtin_name(const std::string &name) {
   return std::binary_search(std::begin(mrbbc_builtin_names), std::end(mrbbc_builtin_names), name.c_str(),
                             [](const char *x, const char *y) { return std::strcmp(x, y) < 0; });
@@ -17148,8 +17165,22 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         if (sh.defined.count(name) == 0) {
           if ((!dyn_attr_call(sh, name, n, k, in.op == mrb::OP_SSENDB) && !dyn_dm_call(sh, name, n, k, in.op == mrb::OP_SSENDB)) ||
-              object_method(name))
-            refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
+              object_method(name)) {
+            // an Object or Kernel method, or an mruby builtin, may be a native one the closed program does not define: that stays a
+            // refusal. Any other name the program does not define is no method of self in the closed world: the call raises
+            // NoMethodError when it runs (mrbbc_self_undefined), with no lookup or fallback.
+            // A body with keyword parameters keeps the refusal too: mruby compiles a keyword default's read of an earlier
+            // keyword (`j: k + 1`) as a self call, which is that local, not a method.
+            Params kw_params;
+            const bool keyword_body = body_params(irep, kw_params) && kw_params.kd > 0;
+            if (object_method(name) || mruby_builtin_name(name) || kernel_method_name(name) || keyword_body || g_module_mode)
+              refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
+            c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+            c.line("(eval (call void &\"mrbbc_self_undefined\" " + c.reg(x[0]) + " @\"" + symbol_data(sh, name) + "\"))");
+            if (in.op == mrb::OP_SSENDB) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+            shadow_name.on = false;
+            break;
+          }
           shadow_name.on = false;
         }
         // puts or print that the program defines on some class (a $stdout wrapper's): self's method of the name when it has
