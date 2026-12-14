@@ -3,9 +3,13 @@
 #define MRBBC_RT_CORE 1
 #include "mrbrt_internal.h"
 
-/* The reference-count verifier (MRBBC_RC_VERIFY, the word layouts: value 8 or 4). Array item stores go through rc_set_item, which keeps
- * each heap item's count; the collector then checks every counted object against the heap edges it marked (rc_verify).
- * Without the verifier a store is a plain assignment. */
+/* The reference counts (MRBBC_RC_COUNTING: MRBBC_RC or MRBBC_RC_VERIFY, the word layouts: value 8 or 4). Array item stores go
+ * through rc_set_item, which keeps each heap item's count. The verifier (MRBBC_RC_VERIFY) checks at a collection every counted
+ * object against the heap edges the trace marked (rc_verify); MRBBC_RC frees by count ("Freeing by count" below). Without
+ * either a store is a plain assignment. */
+#if MRBBC_RC_COUNTING
+#define RC_COUNT_ON 1
+#endif
 #if defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY && MRBBC_VALUE != 16
 #define RC_VERIFY_ON 1
 #if defined(MRBBC_RC_ROOTS) && MRBBC_RC_ROOTS
@@ -27,7 +31,22 @@ static void rc_zct_push(void *p) {
   rc_zct[rc_zct_n++] = p;
 }
 #endif
-/* A register copy's word counted (the lowered code calls it when built with --rc-counts, for a verifier runtime) */
+#endif
+#if MRBBC_RC_FREEING
+/* MRBBC_RC: the zero-count table (rc_zct_add), the objects whose count is zero, each once (its listed bit). rc_drain frees them. */
+#define RC_ZCT_ON 1
+static void rc_zct_add(GCHdr *h);
+static void rc_foreign_forget(MForeign *f);
+static void rc_foreign_note(MForeign *f);
+static unsigned long rc_swept;  /* the objects the backup trace found unreachable with a count (rc_trace_keeps) */
+static unsigned long rc_swept_kind[32];
+#endif
+/* the tracing collection is built (MRBBC_RC alone has none) */
+#if !defined(RC_ZCT_ON) || MRBBC_RC_TRACE_BACKUP
+#define GC_TRACE_ON 1
+#endif
+#if RC_COUNT_ON
+/* A register copy's word counted (the lowered code calls it when built with --rc-counts, for a counting runtime) */
 void mrbbc_rc_inc_word(MRBBC_WORD w) {
   if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_inc(HDR((void *)(uintptr_t)w));
 }
@@ -48,15 +67,12 @@ static inline void rc_inc_value(MV v) {
   MRBBC_WORD w = v.w;
   if ((w & 3) == 0 && w > MRBBC_W_TRUE) hdr_rc_inc(HDR((void *)(uintptr_t)w));
 }
+/* A release. A count that falls to zero puts the object on the zero-count table (MRBBC_RC), or makes it a candidate
+ * (MRBBC_RC_FREE). */
+static inline void rc_dec_ptr(void *p);
 static inline void rc_dec_value(MV v) {
   MRBBC_WORD w = v.w;
-  if ((w & 3) == 0 && w > MRBBC_W_TRUE) {
-    GCHdr *h = HDR((void *)(uintptr_t)w);
-    hdr_rc_dec(h);
-#if RC_FREE_ON
-    if (hdr_rc(h) == 0) rc_zct_push((void *)(uintptr_t)w);
-#endif
-  }
+  if ((w & 3) == 0 && w > MRBBC_W_TRUE) rc_dec_ptr((void *)(uintptr_t)w);
 }
 RT_SHARED void rc_release_value(MV v) { rc_dec_value(v); }
 static inline void rc_set_item(MV *slot, MV v) {
@@ -75,6 +91,8 @@ static inline void rc_dec_ptr(void *p) {
     hdr_rc_dec(h);
 #if RC_FREE_ON
     if (hdr_rc(h) == 0) rc_zct_push(p);
+#elif RC_ZCT_ON
+    if (hdr_rc(h) == 0 && !h->listed) rc_zct_add(h);
 #endif
   }
 }
@@ -540,6 +558,9 @@ static char *pool_next, *pool_end;
 #define POOL_LINK_OFF 8
 typedef struct BigLink {
   struct BigLink *next;
+#if MRBBC_RC_FREEING
+  struct BigLink *prev;  /* (a free by count unlinks the object) */
+#endif
 } BigLink;
 static BigLink *big_objects = NULL;
 static char **pool_chunks = NULL; /* every chunk, the current one last (its cells end at pool_next) */
@@ -1111,6 +1132,9 @@ void mrbbc_foreign_new(MV *dst, const void *domain, void *data, void (*release)(
 void mrbbc_foreign_new_marked(MV *dst, const void *domain, void *data, void (*release)(void *), void (*mark)(void *)) {
   MForeign *value = gc_alloc(GC_FOREIGN, sizeof *value);
   value->domain = domain; value->data = data; value->release = release; value->mark = mark;
+#if RC_ZCT_ON
+  if (mark != NULL) rc_foreign_note(value);
+#endif
   rc_push_item(dst, ptr_value(MRBBC_FOREIGN, value));
 }
 void *mrbbc_foreign_data(const MV *value, const void *domain) {
@@ -1289,8 +1313,8 @@ void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end) 
   rc_push_item(&roots[0], *first);
   rc_push_item(&roots[1], *last);
   range = gc_alloc(GC_RANGE, sizeof *range);
-  range->first = roots[0];
-  range->last = roots[1];
+  rc_push_item(&range->first, roots[0]);
+  rc_push_item(&range->last, roots[1]);
   range->exclude = exclude_end != 0;
   rc_push_item(dst, ptr_value(MRBBC_RANGE, range));
   mrbbc_gc_leave(&frame);
@@ -4042,8 +4066,8 @@ static void hash_init(const MV *hash, const MV *argv, long argc, long kw) {
     mrbbc_raise("ArgumentError", msg);
   }
   check_mutable(hash);
-  hash_of(hash)->dflt = nil_value();
-  hash_of(hash)->dflt_val = given == 1 ? argv[0] : nil_value();
+  rc_set_item(&hash_of(hash)->dflt, nil_value());
+  rc_set_item(&hash_of(hash)->dflt_val, given == 1 ? argv[0] : nil_value());
   hash_of(hash)->has_dflt = given == 1;
 }
 
@@ -4538,16 +4562,21 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
   memset(h, 0, sizeof(GCHdr) + sizeof(Clo));
   h->kind = GC_CLO;
   h->marked = 1;
+#if RC_ZCT_ON
+  h->stack = 1;  /* never freed by count: the record is the caller's C frame's */
+#endif
   h->size = (uint32_t)sizeof(Clo);
   c->id = id;
-  rc_set_item(&c->self, *self);
+  /* the record's fields are not counted: it dies with its C frame, which roots what they hold (a promotion's copy counts
+   * them, clo_rc_copy) */
+  c->self = *self;
   c->frame = frame;
   c->home = home;
   c->stack = 1;
   /* the owner of the caller's heap frame, which a promotion's closure keeps (as mrbbc_clo_own_top sets it) */
   if (gc_top != NULL && gc_top->own != NULL && frame == gc_top->base) {
-    own_store(&c->frame_o, gc_top->own);
-    own_store(&c->home_o, gc_top->own);
+    c->frame_o = gc_top->own;
+    c->home_o = gc_top->own;
   }
   set_obj(dst, MRBBC_BLK, c);
 }
@@ -6011,7 +6040,7 @@ void mrbbc_ary_lit(MV *dst, const MV *src, long n) {
     v = ptr_value(MRBBC_ARY, a);
   }
   if (n > 0) {
-#if RC_VERIFY_ON
+#if RC_COUNT_ON
     long k;
     for (k = 0; k < n; k++) rc_inc_value(src[k]);  /* the Array's new items */
     for (k = 0; k < a->len; k++) rc_dec_value(a->items[k]);  /* the items it held (none for a new Array) */
@@ -6161,7 +6190,7 @@ void mrbbc_splat(MV *dst, const MV *v) {
     const MAry *a = ary_of(&src);
     out = new_ary_value(a->len);  /* reserves a->len items (the collector does not move a) */
     if (a->len > 0) {
-#if RC_VERIFY_ON
+#if RC_COUNT_ON
       long k;
       for (k = 0; k < a->len; k++) rc_inc_value(a->items[k]);  /* the copy's items */
 #endif
@@ -6239,7 +6268,7 @@ MV *mrbbc_splat_argv(const MV *self, const MV *ary) {
   n = a->len;
   argv = gc_alloc(GC_VEC, (size_t)(n + 1) * sizeof(MV));
   rc_push_item(&argv[0], *self);
-  for (k = 0; k < n; k++) argv[k + 1] = a->items[k];
+  for (k = 0; k < n; k++) rc_push_item(&argv[k + 1], a->items[k]);
   /* the caller holds the vector only in a register: it is a root of the caller's frame until the frame's next splat call
    * (a frame makes one call at a time) or its return */
   if (gc_top != NULL) gc_top->pin = argv;
@@ -6255,7 +6284,7 @@ MV *mrbbc_splat_argv_kw(const MV *self, const MV *ary, const MV *kw) {
   n = a->len;
   argv = gc_alloc(GC_VEC, (size_t)(n + 2) * sizeof(MV));
   rc_push_item(&argv[0], *self);
-  for (k = 0; k < n; k++) argv[k + 1] = a->items[k];
+  for (k = 0; k < n; k++) rc_push_item(&argv[k + 1], a->items[k]);
   rc_push_item(&argv[n + 1], *kw);
   if (gc_top != NULL) gc_top->pin = argv;
   return argv;
@@ -8430,7 +8459,7 @@ static MV new_match(const MV *s, const OnigRegion *region) {
   long k, n = region->num_regs;
   m = gc_alloc(GC_MATCH, sizeof *m);
   gc_unprotect(mark);
-  m->str = str;
+  rc_push_item(&m->str, str);
   m->n = n;
   m->pos = alloc(sizeof(long) * 2 * (size_t)n);
   for (k = 0; k < n; k++) {
@@ -8446,7 +8475,7 @@ static MV new_match_shared(const MV *s, const OnigRegion *region) {
   MMatch *m;
   long k, n = region->num_regs;
   m = gc_alloc(GC_MATCH, sizeof *m);
-  m->str = *s;
+  rc_push_item(&m->str, *s);
   m->n = n;
   m->pos = alloc(sizeof(long) * 2 * (size_t)n);
   for (k = 0; k < n; k++) {
@@ -10640,8 +10669,8 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         long k;
         n = gc_alloc(GC_HASH, sizeof *n);
         n->len = h->len;
-        n->dflt = h->dflt;
-        n->dflt_val = h->dflt_val;
+        rc_push_item(&n->dflt, h->dflt);
+        rc_push_item(&n->dflt_val, h->dflt_val);
         n->has_dflt = h->has_dflt;
         n->cls = h->cls;
         n->cap = h->len;
@@ -11878,7 +11907,7 @@ void mrbbc_str_mut(MV *dst, const MV *recv, int which) {
   {
     /* the case mappings: a changed byte count, or -1 when nothing changes (a bang then gives nil) */
     long k = 0, changed = 0;
-    MV out;
+    MV out = nil_value();
     if (!bang) {
       out = new_str_enc(str_of(recv)->enc, p, len);
       p = str_of(recv)->p;
@@ -14298,8 +14327,8 @@ static void ri_fill(RImg *r, int kind, long k) {
       h->ident = ri_byte(r);
       h->has_dflt = ri_byte(r);
       h->cls = ri_cls(r);
-      h->dflt = ri_value(r);
-      h->dflt_val = ri_value(r);
+      rc_push_item(&h->dflt, ri_value(r));
+      rc_push_item(&h->dflt_val, ri_value(r));
       for (j = 0; j < n && r->error == NULL; j++) {
         rc_push_item(&h->keys[j], ri_value(r));
         rc_push_item(&h->vals[j], ri_value(r));
@@ -14370,16 +14399,16 @@ static void ri_fill(RImg *r, int kind, long k) {
     case WI_K_RANGE: {
       MRange *g = p;
       flags = ri_byte(r);
-      g->first = ri_value(r);
-      g->last = ri_value(r);
+      rc_push_item(&g->first, ri_value(r));
+      rc_push_item(&g->last, ri_value(r));
       g->exclude = ri_byte(r);
       break;
     }
     case WI_K_CPX: {
       MCpx *c = p;
       flags = ri_byte(r);
-      c->re = ri_value(r);
-      c->im = ri_value(r);
+      rc_push_item(&c->re, ri_value(r));
+      rc_push_item(&c->im, ri_value(r));
       break;
     }
     case WI_K_BIG: flags = ri_byte(r); break;
@@ -14733,7 +14762,7 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
   v = gc_alloc(GC_VEC, (size_t)(argc + 2) * sizeof(MV));
   mv_store_counted(&v[0], *recv);
   mv_store_counted(&v[1], sym_value(intern(name)));
-  for (k = 0; k < argc; k++) v[k + 2] = argv[k + 1];
+  for (k = 0; k < argc; k++) mv_store_counted(&v[k + 2], argv[k + 1]);
   if (gc_top != NULL) gc_top->pin = v;
   mrbbc_user_call(d->id, ret, v, blk, argc + 1);
 }
@@ -14768,7 +14797,7 @@ int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {
   argv = gc_alloc(GC_VEC, (size_t)(n + 1) * sizeof(MV));
   a = ary_of(ary);
   rc_push_item(&argv[0], *recv);
-  for (k = 0; k < n; k++) argv[k + 1] = a->items[k + 1];
+  for (k = 0; k < n; k++) rc_push_item(&argv[k + 1], a->items[k + 1]);
   /* the vector is a root of the caller's frame while the method runs (as mrbbc_splat_argv's) */
   if (gc_top != NULL) gc_top->pin = argv;
   mrbbc_user_call(id, ret, argv, blk, n);
@@ -15091,7 +15120,7 @@ MV *mrbbc_splat_argv_name(MV *name, const MV *self, const MV *ary, const MV *kw)
   argv = gc_alloc(GC_VEC, (size_t)(n + 2) * sizeof(MV));
   a = ary_of(ary);
   rc_push_item(&argv[0], *self);
-  for (k = 0; k < n; k++) argv[k + 1] = a->items[k + 1];
+  for (k = 0; k < n; k++) rc_push_item(&argv[k + 1], a->items[k + 1]);
   rc_push_item(&argv[n + 1], *kw);
   if (gc_top != NULL) gc_top->pin = argv;
   return argv;
@@ -16968,7 +16997,7 @@ void mrbbc_hash_new_blk(MV *dst, const MV *cls, const MV *blk) {
   mrbbc_gc_enter(&frame, roots, 2);
   rc_push_item(&roots[0], *blk);
   mrbbc_hash_new(&roots[1], 0);
-  hash_of(&roots[1])->dflt = roots[0];
+  rc_set_item(&hash_of(&roots[1])->dflt, roots[0]);
   rc_push_item(dst, roots[1]);
   mrbbc_gc_leave(&frame);
 }
@@ -17944,7 +17973,7 @@ void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val) {
   mrbbc_gc_enter(&frame, roots, 2);
   rc_push_item(&roots[0], *val);
   mrbbc_hash_new(&roots[1], 0);
-  hash_of(&roots[1])->dflt_val = roots[0];
+  rc_set_item(&hash_of(&roots[1])->dflt_val, roots[0]);
   hash_of(&roots[1])->has_dflt = 1;
   rc_push_item(dst, roots[1]);
   mrbbc_gc_leave(&frame);
@@ -18611,8 +18640,8 @@ void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other) {
   rc_push_item(&roots[0], *recv);
   rc_push_item(&roots[1], *other);
   mrbbc_hash_new(&roots[2], hash_of(&roots[0])->len);
-  hash_of(&roots[2])->dflt = hash_of(&roots[0])->dflt;
-  hash_of(&roots[2])->dflt_val = hash_of(&roots[0])->dflt_val;
+  rc_set_item(&hash_of(&roots[2])->dflt, hash_of(&roots[0])->dflt);
+  rc_set_item(&hash_of(&roots[2])->dflt_val, hash_of(&roots[0])->dflt_val);
   hash_of(&roots[2])->has_dflt = hash_of(&roots[0])->has_dflt;
   hash_of(&roots[2])->cls = hash_of(&roots[0])->cls;  /* a subclass's merge is of the subclass, as dup's */
   for (i = 0; i < hash_of(&roots[0])->len; i++) {
@@ -22634,7 +22663,7 @@ void mrbbc_clo_own_nested(const MV *blk, long nd) {
  * reads its locals (GETUPVAR: the registers below keep): those keep their counts, the rest are released and made nil, which
  * also breaks the frame -> Proc cycle of a block kept in a temporary. A frame with opened closures (clo, see mrbbc_clo_open)
  * hands its values to the heap copy frame_close makes. A raise past a frame releases nothing: its counts stay high. */
-#if RC_VERIFY_ON
+#if RC_COUNT_ON
 void mrbbc_rc_leave(MrbbcGCFrame *f, long keep) {
   long k;
   if (f->own == NULL) {
@@ -22650,7 +22679,7 @@ void mrbbc_rc_leave(MrbbcGCFrame *f, long keep) {
 }
 #endif
 void mrbbc_gc_leave(MrbbcGCFrame *f) {
-#if RC_VERIFY_ON
+#if RC_COUNT_ON
   if (f->own == NULL) mrbbc_rc_leave(f, 0);
 #endif
   gc_top = f->prev;
@@ -22951,6 +22980,10 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
   if (block == 0) {
     BigLink *b = (BigLink *)(void *)((char *)h - sizeof(BigLink));
     b->next = big_objects;
+#if MRBBC_RC_FREEING
+    b->prev = NULL;
+    if (big_objects != NULL) big_objects->prev = b;
+#endif
     big_objects = b;
   }
 #elif MRBBC_GC_MMTK
@@ -22963,6 +22996,10 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
   }
 #else
   h->next = all_objects;
+#if MRBBC_RC_FREEING
+  h->prev = NULL;
+  if (all_objects != NULL) all_objects->prev = h;
+#endif
   all_objects = h;
 #endif
 #if MRBBC_GC_CONSERVATIVE
@@ -22971,6 +23008,9 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
   gc_count++;
   if (kind < GC_KIND_LIMIT) kind_allocs[kind]++;
   gc_allocated += need;
+#if RC_ZCT_ON
+  rc_zct_add(h);  /* a new object has no count yet */
+#endif
   return h + 1;
 }
 
@@ -23191,7 +23231,17 @@ static void rc_release_children(GCHdr *h, void *p) {
 #endif
 #endif
 
+#if RC_ZCT_ON
+static int rc_pinning;  /* 1 while rc_pin_roots runs: a mark pins the object (rc_pin) instead of tracing it */
+static void rc_pin(const void *p);
+#endif
 static void mark_obj(const void *p) {
+#if RC_ZCT_ON
+  if (rc_pinning) {
+    if (p != NULL) rc_pin(p);
+    return;
+  }
+#endif
 #if RC_VERIFY_ON
   if (rc_scope_obj && p != NULL) rc_edge(p);
 #endif
@@ -23240,6 +23290,7 @@ static void mark_value(const MV *v) {
 #endif
 }
 
+#if GC_TRACE_ON || MRBBC_GC_MMTK
 /* The fields of one object, by its kind. */
 static void traverse(const void *p) {
   switch (HDR(p)->kind) {
@@ -23262,11 +23313,11 @@ static void traverse(const void *p) {
     case GC_HASH: {
       const MHash *h = p;
       long k;
-#if RC_VERIFY_ON
-      rc_scope_obj = 0;  /* the default value and the class are not counted: only the keys and values are */
-#endif
       mark_value(&h->dflt);
       mark_value(&h->dflt_val);
+#if RC_VERIFY_ON
+      rc_scope_obj = 0;  /* the class is not counted: the default, the keys and the values are */
+#endif
       mark_obj(h->cls);
 #if RC_VERIFY_ON
       rc_scope_obj = 1;
@@ -23400,7 +23451,11 @@ static void traverse(const void *p) {
 static void propagate(void) {
   while (gray_n > 0) {
 #if RC_VERIFY_ON
-    rc_scope_obj = HDR(gray[gray_n - 1])->kind == GC_ARY || HDR(gray[gray_n - 1])->kind == GC_HASH || HDR(gray[gray_n - 1])->kind == GC_OBJ || HDR(gray[gray_n - 1])->kind == GC_CLO;  /* counted: Array, Hash, object and closure values */
+    {
+      const int k = HDR(gray[gray_n - 1])->kind;
+      /* counted: Array, Hash, object, closure, Range, Complex and MatchData values */
+      rc_scope_obj = k == GC_ARY || k == GC_HASH || k == GC_OBJ || k == GC_CLO || k == GC_RANGE || k == GC_CPX || k == GC_MATCH;
+    }
     rc_stk_again = HDR(gray[gray_n - 1])->stack && rc_stack_seen(gray[gray_n - 1]);
 #endif
     traverse(gray[--gray_n]);
@@ -23410,6 +23465,7 @@ static void propagate(void) {
 #endif
   }
 }
+#endif
 
 #if MRBBC_GC_CONSERVATIVE
 /* The scan reads every word of the stack, the padding between locals included: AddressSanitizer would flag those reads, so
@@ -23529,7 +23585,7 @@ static size_t gc_registered_n = 0, gc_registered_cap = 0;
  * resumer and as the root of a fiber's chain, or a resumed fiber through its record), its frames would be scanned twice, and
  * the verifier would count each of their heap edges twice. */
 static unsigned ctx_mark_epoch;
-static void mark_roots(void) {
+static void mark_root_set(void) {
   size_t i;
   ctx_mark_epoch++;
 #if RC_VERIFY_ON
@@ -23569,11 +23625,16 @@ static void mark_roots(void) {
   scan_frames(gc_top, protected, protect_n);
 #endif
   fiber_mark_contexts();
+}
+#if GC_TRACE_ON
+static void mark_roots(void) {
+  mark_root_set();
   propagate();
 #if RC_VERIFY_ON
   rc_verify();
 #endif
 }
+#endif
 
 /* Frees an unmarked object and the buffers it owns. */
 static void free_object(GCHdr *h) {
@@ -23588,6 +23649,9 @@ static void free_object(GCHdr *h) {
   switch (h->kind) {
     case GC_FOREIGN: {
       MForeign *foreign = p;
+#if RC_ZCT_ON
+      if (foreign->mark != NULL) rc_foreign_forget(foreign);
+#endif
       if (foreign->release) foreign->release(foreign->data);
       break;
     }
@@ -23624,18 +23688,41 @@ static void free_object(GCHdr *h) {
 #endif
 }
 
-#if MRBBC_GC_WALK
+#if GC_TRACE_ON
+/* The backup trace (MRBBC_RC_TRACE_BACKUP) leaves an unreachable object that still has a count: a release can still come
+ * for it (a register's old value, released after the call that replaced it), so it is not freed. Its count sticks and it is
+ * reported once (MRBBC_GC_STATS=2, by trace): the counts missed it, a cycle or a count that runs high. */
+static int rc_trace_keeps(GCHdr *h) {
+#if RC_ZCT_ON
+  if (h->stack || hdr_rc(h) == 0) return 0;
+  if (hdr_rc(h) != HDR_RC_MAX) {
+    h->block |= (uint16_t)(HDR_RC_MAX << HDR_RC_SHIFT);
+    rc_swept++;
+    if (h->kind < 32) rc_swept_kind[h->kind]++;
+  }
+  return 1;
+#else
+  (void)h;
+  return 0;
+#endif
+}
+#endif
+#if !GC_TRACE_ON
+#elif MRBBC_GC_WALK
 static void sweep(void) {
   BigLink **pp = &big_objects;
   size_t live = 0, i;
   while (*pp != NULL) {
     GCHdr *h = (GCHdr *)(void *)((char *)*pp + sizeof(BigLink));
-    if (h->marked) {
+    if (h->marked || rc_trace_keeps(h)) {
       h->marked = 0;
       live += sizeof(GCHdr) + h->size;
       pp = &(*pp)->next;
     } else {
       *pp = (*pp)->next;
+#if MRBBC_RC_FREEING
+      if (*pp != NULL) (*pp)->prev = ((BigLink *)(void *)((char *)h - sizeof(BigLink)))->prev;
+#endif
       if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
       free_object(h);
     }
@@ -23648,7 +23735,7 @@ static void sweep(void) {
       size_t sz = (size_t)hdr_block(h) * 16;
       if (sz == 0) abort(); /* a cell with no size class: the walk cannot go on */
       if (h->kind != 0 && !h->stack) {  /* (a stack cell: a Float literal's box, never freed: see mrbbc_flt_lit) */
-        if (h->marked) {
+        if (h->marked || rc_trace_keeps(h)) {
           h->marked = 0;
           live += sizeof(GCHdr) + h->size;
         } else {
@@ -23670,19 +23757,276 @@ static void sweep(void) {
 #if MRBBC_GC_MMTK
     if (mrbbc_mmtk_is_live(h + 1)) {
 #else
-    if (h->marked) {
+    if (h->marked || rc_trace_keeps(h)) {
       h->marked = 0;
 #endif
       live += sizeof(GCHdr) + h->size;
       pp = &h->next;
     } else {
       *pp = h->next;
+#if MRBBC_RC_FREEING
+      if (*pp != NULL) (*pp)->prev = h->prev;
+#endif
       if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
       free_object(h);
     }
   }
   gc_live = live;
 }
+#endif
+
+#if RC_ZCT_ON
+/* ---- Freeing by count (MRBBC_RC) ----
+ * An object whose count is zero is on the zero-count table: from its allocation on, and again whenever a release drops its
+ * count to zero. A drain (rc_drain: where the tracer would collect, an allocation past the threshold or out of memory) frees
+ * each one that still has no count and that no root holds. The roots are not counted (the runtime's globals, the helpers'
+ * protected values, the frames' records and slots, the switched-out fibers', and what the native mark callbacks name) and
+ * are read one level deep (rc_pin_roots): an object they hold stays on the table for a later drain. A freed object releases
+ * its children, and a child whose count falls to zero joins the table and is freed in the same drain (a worklist, no
+ * recursion). Classes, method entries and global variables' nodes are never freed by count; a count that runs high leaks
+ * (the backup trace, MRBBC_RC_TRACE_BACKUP, frees it), one that runs low would free a live object. */
+static size_t auto_threshold(void);
+static void **rc_zct;
+static size_t rc_zct_n, rc_zct_cap;
+static unsigned long rc_zct_lost;  /* objects the table had no room for: never freed by count (leaked, never freed early) */
+/* a drain is due once the table has this many entries (the entries the last drain kept, and RC_ZCT_SLACK) */
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define RC_ZCT_SLACK 4096
+#else
+#define RC_ZCT_SLACK 256
+#endif
+static size_t rc_zct_due = RC_ZCT_SLACK;
+static void **rc_pins;  /* the objects the roots hold, marked (rc_pin) */
+static size_t rc_pins_n, rc_pins_cap;
+static int rc_pin_short;  /* a pin found no room: the drain frees nothing */
+static unsigned long rc_freed, rc_early;
+static MForeign **rc_mforeign;  /* the foreign objects with a mark callback, whose marks are roots of the drain */
+static size_t rc_mforeign_n, rc_mforeign_cap;
+
+static int rc_kind_freeable(unsigned kind) {
+  return kind != 0 && kind != GC_CLS && kind != GC_DEF && kind != GC_RUN && kind != GC_IVAR;
+}
+
+static int rc_grow(void ***a, size_t *cap) {
+  size_t n = *cap ? *cap * 2 : 64;
+  void **p = realloc(*a, n * sizeof *p);
+  if (p == NULL) return 0;
+  *a = p;
+  *cap = n;
+  return 1;
+}
+
+static void rc_zct_add(GCHdr *h) {
+  if (h->stack || !rc_kind_freeable(h->kind)) return;
+  if (rc_zct_n == rc_zct_cap && !rc_grow(&rc_zct, &rc_zct_cap)) {
+    rc_zct_lost++;
+    return;
+  }
+  h->listed = 1;
+  rc_zct[rc_zct_n++] = h + 1;
+  if (rc_zct_n >= rc_zct_due) gc_threshold = 0;  /* the next allocation drains */
+}
+
+static void rc_foreign_note(MForeign *f) {
+  if (rc_mforeign_n == rc_mforeign_cap && !rc_grow((void ***)&rc_mforeign, &rc_mforeign_cap)) {
+    /* its marks would be no root: the object never leaves, so a drain never frees what it marks (leaked) */
+    rc_zct_lost++;
+    HDR(f)->block |= (uint16_t)(HDR_RC_MAX << HDR_RC_SHIFT);  /* a count that sticks */
+    return;
+  }
+  rc_mforeign[rc_mforeign_n++] = f;
+}
+static void rc_foreign_forget(MForeign *f) {
+  size_t i;
+  for (i = rc_mforeign_n; i > 0; i--) {
+    if (rc_mforeign[i - 1] == f) {
+      rc_mforeign[i - 1] = rc_mforeign[--rc_mforeign_n];
+      return;
+    }
+  }
+}
+
+static void rc_pin(const void *p) {
+  GCHdr *h = HDR(p);
+  if (h->stack) {
+    /* a C frame's object: the heap copy it moved to is the one its frame's registers take later */
+    if (h->kind == GC_OBJ && *stk_fwd(p) != NULL) rc_pin(*stk_fwd(p));
+    return;
+  }
+  if (h->marked || !rc_kind_freeable(h->kind)) return;
+  if (rc_pins_n == rc_pins_cap && !rc_grow(&rc_pins, &rc_pins_cap)) {
+    rc_pin_short = 1;
+    return;
+  }
+  h->marked = 1;
+  rc_pins[rc_pins_n++] = (void *)p;
+}
+
+static void rc_pin_roots(void) {
+  size_t i;
+  rc_pinning = 1;
+  rc_pin_short = 0;
+  rc_pins_n = 0;
+  mark_root_set();
+  foreign_marking++;
+  for (i = 0; i < rc_mforeign_n; i++) rc_mforeign[i]->mark(rc_mforeign[i]->data);
+  foreign_marking--;
+  rc_pinning = 0;
+}
+
+static void rc_unpin(void) {
+  size_t i;
+  for (i = 0; i < rc_pins_n; i++) HDR(rc_pins[i])->marked = 0;
+}
+
+static int rc_ptr_cmp(const void *a, const void *b) {
+  uintptr_t x = (uintptr_t)*(void *const *)a, y = (uintptr_t)*(void *const *)b;
+  return x < y ? -1 : x > y;
+}
+
+/* off its allocator's list of objects, before the free */
+static void rc_unlink(GCHdr *h) {
+#if MRBBC_GC_WALK
+  if (hdr_block(h) == 0) {
+    BigLink *b = (BigLink *)(void *)((char *)h - sizeof(BigLink));
+    if (b->prev != NULL) b->prev->next = b->next;
+    else big_objects = b->next;
+    if (b->next != NULL) b->next->prev = b->prev;
+  }
+#else
+  if (h->prev != NULL) h->prev->next = h->next;
+  else all_objects = h->next;
+  if (h->next != NULL) h->next->prev = h->prev;
+#endif
+}
+
+static void rc_free_cell(GCHdr *h) {
+  if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
+  gc_live -= gc_live < sizeof(GCHdr) + h->size ? gc_live : sizeof(GCHdr) + h->size;
+  rc_unlink(h);
+  free_object(h);
+}
+
+/* The object p dies: what it holds is released (read before the free), and its own instance-variable nodes go with it. */
+static void rc_free_one(GCHdr *h, void *p) {
+  long k;
+  switch (h->kind) {
+    case GC_ARY: {
+      MAry *a = p;
+      for (k = 0; k < a->len; k++) rc_dec_value(a->items[k]);
+      break;
+    }
+    case GC_HASH: {
+      MHash *hs = p;
+      for (k = 0; k < hs->len; k++) {
+        rc_dec_value(hs->keys[k]);
+        rc_dec_value(hs->vals[k]);
+      }
+      rc_dec_value(hs->dflt);
+      rc_dec_value(hs->dflt_val);
+      break;
+    }
+    case GC_OBJ: {
+      MObj *o = p;
+      MIvar *v = o->ivars, *next;
+      for (; v != NULL; v = next) {
+        next = v->next;
+        rc_dec_value(v->val);
+        if (!obj_slot(o, v)) rc_free_cell(HDR(v));
+      }
+      break;
+    }
+    case GC_CLO: {
+      Clo *c = p;
+      rc_dec_value(c->self);
+      rc_dec_value(c->mproc);
+      rc_dec_value(c->cdata);
+      rc_dec_ptr(c->frame_o);
+      rc_dec_ptr(c->home_o);
+      for (k = 0; k < MRBBC_MAX_DEPTH; k++) rc_dec_ptr(c->disp_o[k]);
+      break;
+    }
+    case GC_VEC: {
+      MV *items = p;
+      long n = (long)(h->size / sizeof(MV));
+      for (k = 0; k < n; k++) rc_dec_value(items[k]);
+      break;
+    }
+    case GC_RANGE:
+      rc_dec_value(((MRange *)p)->first);
+      rc_dec_value(((MRange *)p)->last);
+      break;
+    case GC_CPX:
+      rc_dec_value(((MCpx *)p)->re);
+      rc_dec_value(((MCpx *)p)->im);
+      break;
+    case GC_MATCH: rc_dec_value(((MMatch *)p)->str); break;
+    default: break;
+  }
+  rc_freed++;
+  rc_free_cell(h);
+}
+
+/* The table's pass: traced says a trace marked the live objects (the backup), whose pins are rc_pins sorted; otherwise the
+ * pins are the marked objects. An entry that is pinned stays; one with a count again leaves; the rest are freed. */
+static void rc_drain_table(int traced) {
+  size_t i, w = 0;
+  for (i = 0; i < rc_zct_n; i++) {
+    void *p = rc_zct[i];
+    GCHdr *h = HDR(p);
+    if (hdr_rc(h) != 0) {
+      h->listed = 0;
+      continue;
+    }
+    if (traced ? bsearch(&p, rc_pins, rc_pins_n, sizeof *rc_pins, rc_ptr_cmp) != NULL : h->marked) {
+      if (traced && !h->marked) {
+        /* pinned by a mark callback of a dead foreign object: the sweep frees both, so the entry goes */
+        h->listed = 0;
+        continue;
+      }
+      rc_zct[w++] = p;
+      continue;
+    }
+    if (traced && h->marked) {
+      /* the trace reached it with no count and no root: a count that runs low */
+      rc_early++;
+#if defined(MRBBC_RC_CHECK) && MRBBC_RC_CHECK
+      fprintf(stderr, "RC early free: kind %u size %u\n", (unsigned)h->kind, (unsigned)h->size);
+      abort();
+#endif
+      rc_zct[w++] = p;
+      continue;
+    }
+    h->listed = 0;
+    rc_free_one(h, p);
+  }
+  rc_zct_n = w;
+  rc_zct_due = w + RC_ZCT_SLACK;
+}
+
+static size_t rc_forced_threshold;  /* the threshold mrbbc_gc_set_threshold forced */
+
+#if !MRBBC_RC_TRACE_BACKUP
+/* The drain: the pins, then the table. */
+static void gc_collect(void) {
+  unsigned long freed = rc_freed;
+  if (stack_base == NULL || gc_busy) return;
+  gc_busy = 1;
+  gc_runs++;
+  gc_account();
+  gc_live += gc_allocated;
+  gc_allocated = 0;
+  rc_pin_roots();
+  if (!rc_pin_short) rc_drain_table(0);
+  rc_unpin();
+  if (rc_freed != freed) {
+    ivar_epoch++;  /* the caches may name a freed object or node (as after a collection) */
+    meth_epoch++;
+  }
+  gc_threshold = gc_forced ? rc_forced_threshold : auto_threshold();
+  gc_busy = 0;
+}
+#endif
 #endif
 
 /* The live and ever-allocated counts per mrb_vtype (mruby's order: false, true, symbol, integer, string, array, hash, object,
@@ -23702,10 +24046,22 @@ void mrbbc_gc_type_counts(size_t *live, size_t *allocs) {
   live[12] = kind_allocs[GC_FLT] - kind_freed[GC_FLT]; allocs[12] = kind_allocs[GC_FLT];
 }
 
+#if RC_ZCT_ON && !MRBBC_RC_TRACE_BACKUP
+/* the bytes allocated between two drains (-DMRBBC_RC_DRAIN=bytes) */
+#ifndef MRBBC_RC_DRAIN
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#define MRBBC_RC_DRAIN 65536
+#else
+#define MRBBC_RC_DRAIN 4096
+#endif
+#endif
+static size_t auto_threshold(void) { return (size_t)MRBBC_RC_DRAIN; }
+#else
 static size_t auto_threshold(void) {
   size_t grow = GC_GROWTH_PERCENT % 100 == 0 ? gc_live * (GC_GROWTH_PERCENT / 100) : gc_live / 100 * GC_GROWTH_PERCENT;
   return grow > GC_MIN_THRESHOLD ? grow : GC_MIN_THRESHOLD;
 }
+#endif
 
 #if MRBBC_GC_MMTK
 /* The runtime's part of a collection, from the GC worker that processes the weak references (the program's thread waits
@@ -24064,6 +24420,7 @@ static void rc_cycle_report(void) {
   free(nodes.obj);
 }
 #endif
+#if GC_TRACE_ON
 static void gc_collect(void) {
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
@@ -24071,6 +24428,12 @@ static void gc_collect(void) {
   gc_account();
   ivar_epoch++; /* the collection may free objects, ivar nodes and classes the lookup caches point to */
   meth_epoch++;
+#if RC_ZCT_ON
+  /* the backup: the drain's pins first (rc_pins, sorted), then the trace, which checks the drain */
+  rc_pin_roots();
+  rc_unpin();
+  qsort(rc_pins, rc_pins_n, sizeof *rc_pins, rc_ptr_cmp);
+#endif
   gray_n = 0;
   mark_roots();
 #if MRBBC_RC_CYCLES
@@ -24079,11 +24442,19 @@ static void gc_collect(void) {
 #if RC_FREE_ON
   rc_free_candidates();
 #endif
+#if RC_ZCT_ON
+  if (!rc_pin_short) rc_drain_table(1);
+#endif
   sweep();
+#if RC_ZCT_ON
+  gc_threshold = gc_forced ? rc_forced_threshold : auto_threshold();  /* (rc_zct_add may have lowered it) */
+#else
   if (!gc_forced) gc_threshold = auto_threshold();
+#endif
   gc_allocated = 0;
   gc_busy = 0;
 }
+#endif
 #endif
 
 void mrbbc_gc_register(const MV *v) {
@@ -24101,6 +24472,7 @@ void mrbbc_gc_unregister(const MV *v) {
   size_t i;
   for (i = gc_registered_n; i > 0; i--) {
     if (same_value(v, &gc_registered[i - 1])) {
+      rc_dec_value(gc_registered[i - 1]);
       gc_registered[i - 1] = gc_registered[--gc_registered_n];
       return;
     }
@@ -24113,6 +24485,9 @@ long mrbbc_gc_count(void) { return gc_count; }
 
 void mrbbc_gc_set_threshold(long bytes) {
   gc_forced = bytes > 0;
+#if RC_ZCT_ON
+  rc_forced_threshold = gc_forced ? (size_t)bytes : 0;
+#endif
   gc_threshold = gc_forced ? (size_t)bytes : auto_threshold();
 }
 
@@ -24144,6 +24519,11 @@ void mrbbc_obj_dead(const MV *v, long e0) {
   MObj *o;
   MClass *c;
   int i;
+#if RC_ZCT_ON
+  (void)v;
+  (void)e0;
+  return; /* a pooled instance has no count and no root: a drain would free it under the pool */
+#endif
   if (esc_off || e0 != esc_epoch || tag_of(v) != MRBBC_OBJ || is_main_object(v)) return;
   o = obj_of(v);
   c = o->cls;
@@ -24526,6 +24906,17 @@ static void gc_report(void) {
     fprintf(stderr, " freed %lu (by count %lu)", freed, rc_freed);
   }
 #endif
+#if RC_ZCT_ON
+  {
+    unsigned long freed = 0;
+    for (k = 1; k < GC_KIND_LIMIT; k++) freed += (unsigned long)kind_freed[k];
+    fprintf(stderr, " freed %lu (by count %lu, early %lu, lost %lu; unreachable with a count %lu", freed, rc_freed, rc_early,
+            rc_zct_lost, rc_swept);
+    for (k = 1; k < GC_KIND_LIMIT; k++)
+      if (rc_swept_kind[k] != 0) fprintf(stderr, " %s %lu", kinds[k], rc_swept_kind[k]);
+    fprintf(stderr, ")");
+  }
+#endif
   fprintf(stderr, "\n");
 }
 
@@ -24553,6 +24944,10 @@ void mrbbc_run(void (*entry)(MV *ret), MV *ret) {
 #endif
   entry(ret);
   run_at_exit();
+#if RC_ZCT_ON && MRBBC_RC_TRACE_BACKUP
+  /* the leak check: past the entry's frames, what the trace finds unreachable with a count is what the counts left */
+  if (stats != NULL && strcmp(stats, "2") == 0) gc_collect();
+#endif
 #if MRBBC_GC_MMTK
   gc_mmtk_on(0);
 #endif
@@ -25348,8 +25743,8 @@ static void fiber_ctx_init(Fiber *f) {
     uint32_t *sp = (uint32_t *)(top - WORDS * 4);
     int i;
     for (i = 0; i < WORDS; i++) sp[i] = 0;
-    mv_store_counted(&sp[VFP_WORDS + 1], (uint32_t)(uintptr_t)fiber_main);
-    mv_store_counted(&sp[VFP_WORDS + 9], (uint32_t)(uintptr_t)mrbbc_ctx_start);
+    sp[VFP_WORDS + 1] = (uint32_t)(uintptr_t)fiber_main;
+    sp[VFP_WORDS + 9] = (uint32_t)(uintptr_t)mrbbc_ctx_start;
     f->ctx.sp = sp;
   }
 #else
@@ -26243,8 +26638,8 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
     case MRBBC_S1_HASH_DEFAULT_EQ: {
       if (tag_of(recv) != MRBBC_HASH) no_method("default=", recv);
       check_mutable(recv);
-      hash_of(recv)->dflt = nil_value();
-      hash_of(recv)->dflt_val = *arg;
+      rc_set_item(&hash_of(recv)->dflt, nil_value());
+      rc_set_item(&hash_of(recv)->dflt_val, *arg);
       hash_of(recv)->has_dflt = 1;
       rc_push_item(dst, *arg);
       return;
@@ -26259,8 +26654,8 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
         mrbbc_raise("TypeError", msg);
       }
       check_mutable(recv);
-      hash_of(recv)->dflt = *arg;
-      hash_of(recv)->dflt_val = nil_value();
+      rc_set_item(&hash_of(recv)->dflt, *arg);
+      rc_set_item(&hash_of(recv)->dflt_val, nil_value());
       hash_of(recv)->has_dflt = 0;
       rc_push_item(dst, *arg);
       return;
@@ -28749,7 +29144,7 @@ void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length
     const MAry *v = ary_of(value);
     int64_t cut = st + ln > len ? len - st : ln, vlen = v->len, tail = len - st - cut, nlen = st + vlen + tail;
     ary_reserve(a, (long)nlen);
-#if RC_VERIFY_ON
+#if RC_COUNT_ON
     {
       int64_t k;
       for (k = 0; k < vlen; k++) rc_inc_value(v->items[k]);    /* the value's elements, copied in */

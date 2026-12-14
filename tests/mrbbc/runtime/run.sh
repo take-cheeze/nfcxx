@@ -63,6 +63,11 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   # the same with counts freeing the unreachable objects before the sweep (MRBBC_RC_FREE): the trace still decides
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -DMRBBC_RC_FREE=1 -I"$onig_inc" -c -o "$work/mrbrt_free.o" "$rt/mrbrt.c" || exit 1
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -DMRBBC_RC_FREE=1 -o "$work/rc_test_free" "$rt/rc_test.c" "$work/mrbrt_free.o" "$onig_lib" -lm || exit 1
+  # freeing by count alone (rc_only_test.c, MRBBC_RC=1: no tracing collector), and its test under the backup trace with
+  # the check that the counts free nothing the trace reaches (MRBBC_RC_CHECK)
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -I"$onig_inc" -o "$work/rc_only_test" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_TRACE_BACKUP=1 -DMRBBC_RC_CHECK=1 -I"$onig_inc" \
+    -o "$work/rc_only_test_backup" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
   # the cycle report (cycle_test.c): the dead groups of objects that refer to each other, printed at the collection
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_CYCLES=1 -I"$onig_inc" -o "$work/cycle_test" "$rt/cycle_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
 fi
@@ -134,6 +139,17 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   else
     echo "rc_test (counts freeing): $got"
   fi
+  for t in rc_only_test rc_only_test_backup; do
+    if ! got=$(MRBBC_GC_STATS=2 "$work/$t" 2>&1); then
+      echo "FAIL $t: $got"
+      fail=1
+    elif ! printf '%s\n' "$got" | grep -q 'early 0, lost 0; unreachable with a count 0)'; then
+      echo "FAIL $t: the counts missed objects: $got"
+      fail=1
+    else
+      echo "$(printf '%s\n' "$got" | tail -1)"
+    fi
+  done
   got=$("$work/rc_neg_test" 2>&1)
   case $got in
     *"RC undercount"*) echo "rc_neg_test: the dropped count is reported" ;;
