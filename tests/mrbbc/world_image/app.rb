@@ -32,6 +32,8 @@ class Game
   end
 
   def main_loop(times)
+    method_name = :greet
+    puts send(method_name)
     times.times { |i| tick(i) }
     puts greet, step(9), key_up, key_down, "#{name.shout} #{score}"
     puts BOTH[0].equal?(BOTH[1]), BOTH.inspect, TABLE.inspect, BIG, SPAN.to_a.size, TITLE.frozen?

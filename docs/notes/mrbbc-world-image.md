@@ -162,7 +162,7 @@ numbers were given. The roots follow the objects:
 - Object, BasicObject, the builtin classes and the main object;
 - the globals;
 - the method owners;
-- the gem layers;
+- the static names for computed sends and the gem layers;
 - the entry's number, its argument count, self and the arguments, and the block.
 
 The encodings:

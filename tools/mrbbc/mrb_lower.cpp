@@ -790,6 +790,7 @@ bool g_new_safe = false;  // Class#new of a class object gives an instance of it
 // is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
 // arms of the classes on that class's chain (call_facts_send_prepare).
 bool g_call_facts = false;
+bool g_static_dyn_sends = false;  // static_dyn_computed and the static names table (the runtime's check)
 std::map<std::string, int> g_cf_answer;           // m1 -> the ty_inst of its one class K
 std::map<int, std::set<std::string>> g_cf_chain;  // a ty_inst -> the crefs on K's chain, K first
 std::set<std::string> g_cf_classes;               // the crefs of the program's classes (not modules)
@@ -4987,6 +4988,17 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
 //    the program assigns, or a module, is not one);
 //  - Class#new of a class object: an instance of it, while the program defines or aliases no `new`.
 // Any program that can rebind a method or a constant at run time (the list below) has no facts at all.
+// A computed send (send, __send__ or public_send whose name no literal of the lowering gives) does
+// not block the facts. Soundness: closed world (the program's code adds no method, constant or class except through the
+// rebinders type_class_prepare lists) plus the runtime check: mrbbc_find_dyn refuses
+// before any lookup a name that is a rebinder or not a static name, so a computed send reaches no rebinder. A literal name
+// stays checked by the list; a send of any other name is not in the family.
+bool static_dyn_computed(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, const std::string &op) {
+  if (!g_static_dyn_sends || (op != "send" && op != "__send__" && op != "public_send")) return false;
+  std::string literal;
+  return !literal_name(irep, insns, i, insns[i].args.at(0) + 1, literal);
+}
+
 void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
   g_const_fact.clear();
@@ -5021,7 +5033,8 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       const mrb::Insn &in = insns[i];
       if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
           in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
-        if (rebinding.count(sym_at(*irep, in.args[1], in.pc)) != 0) return;
+        const std::string name = sym_at(*irep, in.args[1], in.pc);
+        if (rebinding.count(name) != 0 && !static_dyn_computed(*irep, insns, i, name)) return;
       }
       if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
@@ -18747,6 +18760,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
+  g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_direct = options.typed_direct_natives;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
@@ -18846,6 +18860,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_pointer_bytes = options.pointer_bytes;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
+  g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_direct = options.typed_direct_natives;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
@@ -18912,6 +18927,28 @@ namespace {
 
 // sym_arg's markers as indexes into mrbbc_symtab, the most used name first, the table itself, and the call that hands it to
 // the runtime ahead of mrb_irep_0's code (every other function of the module runs after it).
+// Every name the module emits as a literal (sh.symbols, a map so sorted as strcmp sorts) is the table
+// mrbbc_static_names, which the runtime's check bsearches (mrbbc_static_names_init, called first thing in mrb_irep_0).
+void static_names_table(Shared &sh) {
+  for (const std::string &name : sh.defined) symbol_data(sh, name);  // a def's name is a static name too
+  for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
+  if (sh.symbols.empty()) return;
+  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes), n = sh.symbols.size();
+  sh.data << "(global \"mrbbc_static_names\" (const (array " << n << " (ptr char))) " << n * pb << " " << pb << " (static) (init";
+  std::size_t k = 0;
+  for (const auto &entry : sh.symbols) sh.data << " (addr " << k++ * pb << " (ptr char) @\"" << entry.second << "\" 0)";
+  sh.data << "))\n";
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) throw std::runtime_error("static names: the module has no mrb_irep_0");
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  // mrbbc_symtab_init stays the first call of mrb_irep_0 (--sym-ids, sym_arg).
+  const std::string symtab_init = "  (eval (call void &\"mrbbc_symtab_init";
+  if (text.compare(body, symtab_init.size(), symtab_init) == 0) body = text.find('\n', body) + 1;
+  text.insert(body, "  (eval (call void &\"mrbbc_static_names_init\" @\"mrbbc_static_names\" (const long " + std::to_string(n) + ")))\n");
+}
+
 void number_sym_ids(Shared &sh) {
   const std::size_t n = sh.sym_id_items.size();
   std::vector<std::size_t> uses(n, 0);
@@ -19083,6 +19120,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
   g_call_facts = options.call_facts;
+  g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_direct = options.typed_direct_natives;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
@@ -19363,6 +19401,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.param_shapes) param_shapes_data(sh);
   if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
+  if (g_static_dyn_sends) static_names_table(sh);
   if (!sh.lit_names.empty()) {
     const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
     sh.data << "(global \"mrbbc_litnames\" (const (array " << sh.lit_names.size() << " (ptr char))) " << sh.lit_names.size() * pb

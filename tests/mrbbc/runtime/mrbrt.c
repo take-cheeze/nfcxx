@@ -12556,9 +12556,42 @@ int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long ar
   return find_ic_from(1, self, recv, name, argc, kw, cell);
 }
 
+/* A computed send's name (mrbbc_find_dyn) is a builtin or a name the module emits (mrbbc_static_names_init), and not a
+ * rebinder: the lowering's type_class_prepare relies on it. Literal sends do not come here. */
+static const char *const *static_names;
+static long static_nnames;
+
+/* sorted (cmp_builtin_name) for bsearch */
+static const char *const rebinders[] = {
+    "__send__",        "alias_method",   "class_eval",     "class_exec",     "const_missing",   "const_set",
+    "define_method",   "define_singleton_method",          "eval",           "extend",          "include",
+    "instance_eval",   "instance_exec",  "method_missing", "module_eval",    "module_exec",     "prepend",
+    "public_send",     "refine",         "remove_const",   "remove_method",  "send",            "singleton_class",
+    "undef_method",    "using"};
+
+static int in_sorted(const char *const *tbl, size_t n, const char *key) {
+  const char *k = key;
+  return bsearch(&k, tbl, n, sizeof tbl[0], cmp_builtin_name) != NULL;
+}
+
+static void static_dyn_check(const char *key) {
+  if (!in_sorted(rebinders, sizeof rebinders / sizeof rebinders[0], key) &&
+      (builtin_name(key) || (static_nnames > 0 && in_sorted(static_names, (size_t)static_nnames, key))))
+    return;
+  char msg[320];
+  snprintf(msg, sizeof msg, "a dynamic send to a name the program does not use statically is not supported ('%s')", key);
+  mrbbc_raise("NotImplementedError", msg);
+}
+
+void mrbbc_static_names_init(const char *const *names, long n) {
+  static_names = names;
+  static_nnames = n;
+}
+
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) {
   char buf[256];
   const char *key = name_cstr(name, buf, sizeof buf);
+  static_dyn_check(key);
   int id = pub ? mrbbc_find_send(recv, key, argc, kw) : mrbbc_find_any(recv, key, argc, kw);
   if (id < 0 && gem_nlayers != 0 && gem_removed_dyn(recv, key)) no_method(key, recv);
   return id;
@@ -13159,7 +13192,7 @@ enum { WI_K_STR = 1, WI_K_ARY, WI_K_HASH, WI_K_OBJ, WI_K_CLS, WI_K_CLO, WI_K_VEC
  * main object get the image's state */
 enum { WI_WK_OBJECT, WI_WK_BASIC, WI_WK_KERNEL, WI_WK_BUILTIN, WI_WK_MAIN, WI_WK_STREAM, WI_WK_ARGV, WI_WK_ENV, WI_WK_ENC };
 #define WI_MAGIC "MRBBCWI\n"
-#define WI_VERSION 1
+#define WI_VERSION 2
 
 static int world_in_fiber(void);
 static void host_stream(MV *dst, int fd);
@@ -13676,6 +13709,8 @@ static int world_image_write(const char *path, int id, const MV *argv, const MV 
       wi_ref(&w, &roots, r->owner);
     }
   }
+  wb_uv(&roots, (uint64_t)static_nnames);
+  for (i = 0; i < static_nnames; i++) wb_str(&roots, static_names[i]);
   wb_uv(&roots, (uint64_t)gem_nhidden);
   for (i = 0; i < gem_nhidden; i++) wb_str(&roots, gem_hidden_consts[i]);
   wb_uv(&roots, (uint64_t)gem_nlayers);
@@ -14433,6 +14468,17 @@ static void world_restore_main(MV *ret) {
       break;
     }
     set_owner((int)mid, c, kind);
+  }
+  /* Restore skips the top-level call that registers the sorted names for computed sends. */
+  {
+    const char **keys = NULL;
+    n = ri_len(&r, 1u << 24);
+    if (r.error == NULL && n > 0 && (keys = calloc((size_t)n, sizeof *keys)) == NULL) ri_fail(&r, "out of memory");
+    for (i = 0; i < n && r.error == NULL; i++) {
+      keys[i] = ri_name(&r);
+      if (keys[i] == NULL) ri_fail(&r, "missing static name");
+    }
+    if (r.error == NULL) mrbbc_static_names_init(keys, n);
   }
   /* the gem layers: the tables the program's prologue (which the restore skips) hands over (mrbbc_gem_tables), as the
    * image wrote them, in their sorted order */
