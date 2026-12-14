@@ -2132,34 +2132,29 @@ run time with static ones.
 
 #### Instance variables inline
 
-An object's instance variables are a list of `MIvar` nodes at `MObj.ivars`, the last one set first. The first nodes of
-an object are not allocations of their own: `MObj` ends in `nslot` slots (`slot[]`) in the same allocation, and
-`ivar_new_node` hands out the next free slot before it allocates a `GC_IVAR` node. Slots go on the same list as heap
-nodes, so every walk of the list (lookup, the caches, `remove_instance_variable`, `dup` and `clone`, the compatibility
-layer's enumeration) is unchanged. A slot is never handed out twice: a removed instance variable's slot stays unused
-until the object is freed.
+An object's instance variables are values in slots, not nodes: an `MIvar` node (name, value, next, symbol) costs four
+words or more, a slot one value. A class keeps a layout (`MClass.ivl`, `ivl_n` symbols, at most `IVL_MAX` = 255): slot
+`j` of its instances holds the instance variable named `ivl[j]`, or `IV_UNDEF` (the word 12 below `true`, which the
+collector and the counts skip) while it is not set. The layout learns a name the first time an instance of the class
+sets it (`ivl_slot`), and `obj_new` gives a new instance a slot for every name its class has learned. So the first
+instance of a class has no slots, and the instances after it need no allocation for their instance variables.
 
-The number of slots comes from the class. `MClass.ivar_slots` is the most instance variables any instance of the class
-has had, up to `OBJ_SLOTS_MAX` (8), and `obj_new` gives a new instance that many. So the first instance of a class
-allocates a node per instance variable, and the instances after it allocate none as long as they have no more. A class
-whose instances have no instance variables, such as most exception classes, adds no bytes to them. `mrbbc_alloc`
-(`new`), `dup` and `clone`, rescued exceptions, `Set` and `Enumerator::Lazy` objects use `obj_new`. Objects the runtime
-makes elsewhere have no slots and keep the heap nodes.
+An instance variable without a slot of its object (a name learned after the object was made, or past a full layout) is
+an entry of the object's list (`MObj.iv`, an `IvList` of symbol and value, a `GC_IVL` block that only its object refers
+to; the object marks its values). The variables are in the order they were set: the slots set rise in that order (`hi`
+is one past the highest), and every one of them comes before the list. A set that would break this (a name whose slot is
+below one set already, or any slot while the list has entries) spills the object (`obj_spill`): its slots move to the
+front of its list and every later variable goes to the list too, so the order stays exact for the compatibility layer's
+`instance_variables` and Marshal. Removing a variable clears its slot or entry.
 
-A slot is not a GC object: it has no header, and `mark_obj` must never see it. The collector's `GC_OBJ` case therefore
-walks the object's list itself. It marks each node's value, and sets the mark bit of each heap node (`obj_slot` tells
-the two apart by address) without traversing it. A heap node of an object is never reached on its own in the precise
-collector, as only classes and globals hand their lists to `mark_obj`. Under `MRBBC_GC_CONSERVATIVE` a stack word can
-reach one; its traversal may then pass a slot address to `mark_obj`, which `set_has` rejects. The inline caches keep
-node pointers as before. A slot lives as long as its object, and a collection or a removal bumps the ivar epoch.
+Classes and globals keep their `MIvar` lists. An inline cache keeps a pointer to the variable's value, which is the start
+of a slot, an entry and a node alike; anything that frees or moves one (a collection, a removal, a list that grows, a
+spill) bumps the ivar epoch.
 
-`dup` and `clone` of a program object now copy the list in the original's order; they used to reverse it.
-
-On the vector benchmark (`class V` with `@x`, `@y`, `@z`, a `V.new` per operation) the ivar allocations fall from
-120,006 to 3, the bytes allocated from 13.4 MB to 11.8 MB, and the instructions from 190.6 M to 182.0 M.
 `ivar_inline_slots.rb` covers objects with more instance variables than the slots, instance variables set after `new`,
 `remove_instance_variable` of a slot, `dup` and `clone` with `initialize_copy`, and values that must survive
-collections (with `MRBBC_GC_THRESHOLD=1`).
+collections (with `MRBBC_GC_THRESHOLD=1`); `ivar_layout.rb` instances that set the same names in other orders, subclasses
+that add names, and more names than a layout holds; `gc_test.c` the order the compatibility layer sees.
 
 #### Arrays that do not escape
 
@@ -2526,11 +2521,11 @@ it. The code is in `mrb_lower.cpp` (`stk_sealed_of`, `stk_safe`, `stk_prepare`, 
 
 **The object.** A slot of `MRBBC_OBJ_REC_BYTES` (512) that the collector does not read (`Ctx::raw_slots`, as the block
 records of "Blocks given to program methods") holds a forward pointer, a collector header with the new `stack` bit, and an
-`MObj` with its inline ivar slots (as many as the class's `ivar_slots`, at most 8). `mrbbc_new_stack` does what the simple
+`MObj` with an inline slot for each name of its class's layout, as many as fit. `mrbbc_new_stack` does what the simple
 new does (the site's cell, a plain class, an `initialize` of the program's simple ones) and fills the slot instead of taking
 a pooled or new instance; it answers 0 otherwise, and the site's usual code runs. The object is on no list of the
 collector, so no sweep frees it. `mark_obj` leaves its mark bit clear, so each reach traverses it: its instance variables,
-the heap nodes of the ones added past the slots, and its forward. The reaches are only the frames' registers and slots,
+the list of the ones added past the slots, and its forward. The reaches are only the frames' registers and slots,
 because nothing of the heap ever refers to one (below), so the traversal ends. The pools never take one (`mrbbc_obj_dead`),
 and a producer never hands one back (`mrbbc_esc_ret`). Under `MRBBC_GC_CONSERVATIVE` (nfcast-rb) the slot is on the C stack
 (QBE's `alloc`, the C backend's locals, the interpreter's `alloca`), whose scan finds the same values.
@@ -3314,10 +3309,12 @@ Five changes keep them in doubles:
   or reads the register as after any call. Every other path (another method of the name, a redefinition, `send`,
   `method_missing`, a native method) asks nothing and gets a value. The state is the runtime's, so both tiers of
   nfcast-rb see it.
-- **Float instance variables** (`MIvar.d`, `MRBBC_W_FLTIV`). An instance variable node can hold a Float unboxed: `val` is
-  the word 8 (below `true`, so the collector skips it, and never a valid value) and the double is in `d`, at four pointers
-  into the node. A SETIV of an operator's unboxed result stores it so (`mrbbc_setiv_flt`). The runtime's readers box it
-  on the first read that needs a value and keep the box in `val` (`ivar_val`: `mrbbc_getiv`, the inline cache's runtime
+- **Float instance variables** (`IvSlot.d`, `MRBBC_W_FLTIV`, `MRBBC_IVAR_FLT`). An instance variable can hold a Float
+  unboxed: its value is the word 8 (below `true`, so the collector skips it, and never a valid value) and the double is
+  `d`, 8 bytes past it. Only a runtime built with `MRBBC_IVAR_FLT` (the default on a hosted target) has room for `d`;
+  without it every slot is one value and `mrbbc_setiv_flt` boxes. A SETIV of an operator's unboxed result stores it so
+  (`mrbbc_setiv_flt`). The runtime's readers box it on the first read that needs a value and keep the box in `val`
+  (`ivar_val`: `mrbbc_getiv`, the inline cache's runtime
   path, `instance_variable_get`, `remove_instance_variable`, `dup` and `clone`, the compatibility layer), so every later
   read gives the same object. The inline GETIV, and an `attr_reader` inlined at its call site, read the double directly
   when the reader is a Float operator (`emit_getiv`'s give, `getiv_site`, `mrbbc_getiv_ic_give`); any other reader goes
