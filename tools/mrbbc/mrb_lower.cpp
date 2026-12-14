@@ -541,6 +541,7 @@ struct Ctx {
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
   bool heap = false;  // the frame is on the heap (mrbbc_gc_enter_heap, see root_frame): the closures it makes own it
+  bool frame_in_gcf = false;  // the stack frame is in the slot "gcf", after the record (root_frame's mrbbc_method_enter_bind4)
   bool open_frame = false;  // the frame is on the stack, and a closure may outlive it (iter_open_frame: mrbbc_gc_leave_open)
   int next;            // the next fresh register number, past the frame's registers (set by the constructor)
   bool unwind_exit = false;  // a check jumps to the function's one unwind exit (emit_unwind_check, close_unwind_exit)
@@ -6499,8 +6500,17 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   if (c.kind == Kind::Method && !c.vmask.empty() && region_data.empty()) {
     out << "  (let " << c.vmask << " long (call long &\"mrbbc_vargs_take\"))\n";
   }
+  // a method's frame that mrbbc_method_enter_bind binds (not ENTER_INLINE's) follows its record in the slot "gcf"
+  // (MRBBC_GCF_BYTES), so mrbbc_method_enter_bind4 finds it there and takes four arguments, none on the stack
+  const std::size_t n_values = frame_regs + slot_values(c);
+  const bool inline_enter = !c.enter_given.empty() && !errors && n_values < 512 && c.enter_shape < (1UL << 22) &&
+                            word_layout() && g_enter_inline && ((c.enter_shape >> 6) & 0x3fffUL) == 0 &&
+                            (c.enter_shape & 0x3fUL) < n_values && n_values <= kEnterInlineMax;
+  c.frame_in_gcf = !c.heap && c.kind == Kind::Method && region_data.empty() && !c.enter_given.empty() && !errors &&
+                   n_values < 512 && c.enter_shape < (1UL << 22) && !inline_enter;
   // the frame's base: the stack frame, or a heap frame (c.heap) that the record keeps, which the body then names by base
-  const std::string base = c.heap ? c.fresh() : "$\"frame\"";
+  const std::string base = c.heap || c.frame_in_gcf ? c.fresh() : "$\"frame\"";
+  if (c.frame_in_gcf) out << "  (let " << base << " (ptr unsigned_char) (offset $\"gcf\" " << kGcFrameBytes << "))\n";
   if (c.heap) {
     out << "  (let " << base << " (ptr unsigned_char) (call (ptr unsigned_char) &\"" << (c.kind == Kind::Block ? "mrbbc_gc_enter_block" : "mrbbc_gc_enter_heap") << "\" $\"gcf\" (const long " << frame_regs + slot_values(c) << ")))\n";
     if (errors) {
@@ -6514,8 +6524,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     // the frame's size and the bind's shape in one word (mrbbc_method_enter_bind): 22 bits of shape, 9 of size, so the word
     // is a positive 32-bit long
     const unsigned long req = c.enter_shape & 0x3fUL;
-    if (!c.enter_given.empty() && !errors && n < 512 && c.enter_shape < (1UL << 22) && word_layout() && g_enter_inline &&
-        ((c.enter_shape >> 6) & 0x3fffUL) == 0 && req < n && n <= kEnterInlineMax) {
+    if (inline_enter) {
       // ENTER_INLINE: mrbbc_method_enter_bind's common case in place, the frame's size known here. In a word layout nil
       // is one word (word_of_tag), so after self and the arguments each register is one store; mrbbc_frame_link registers the
       // frame. Any other call (another count, keywords) takes mrbbc_method_enter_bind, which binds it in full.
@@ -6553,8 +6562,10 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       out << "    (let " << full << " long (call long &\"mrbbc_method_enter_bind\" $\"gcf\" $\"frame\" %1 %3 %4 (const long "
           << (c.enter_shape | (static_cast<unsigned long>(n) << 22)) << ")))\n";
       out << "    (set " << c.enter_given << " " << full << ")))\n";
-    } else if (!c.enter_given.empty() && !errors && n < 512 && c.enter_shape < (1UL << 22)) {
-      out << "  (let " << c.enter_given << " long (call long &\"mrbbc_method_enter_bind\" $\"gcf\" $\"frame\" %1 %3 %4 (const long "
+    } else if (c.frame_in_gcf) {
+      const std::string sh2 = c.fresh(), ak = c.fresh();
+      out << "  (let " << sh2 << " long (wshl long %3 (const int 2)))\n  (let " << ak << " long (or long " << sh2 << " %4))\n";
+      out << "  (let " << c.enter_given << " long (call long &\"mrbbc_method_enter_bind4\" $\"gcf\" %1 " << ak << " (const long "
           << (c.enter_shape | (static_cast<unsigned long>(n) << 22)) << ")))\n";
     } else {
       out << "  (eval (call void &\"mrbbc_method_enter\" $\"gcf\" $\"frame\" (const long " << n << ") %1))\n";
@@ -6578,8 +6589,8 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
   std::string line;
   const std::string ret = "(return)", leave = "(goto \"gc_leave\")";
   while (std::getline(in, line)) {
-    // a heap frame is named by base in every line of the body
-    if (c.heap) {
+    // a heap frame (or a frame in the slot "gcf") is named by base in every line of the body
+    if (c.heap || c.frame_in_gcf) {
       for (std::size_t at = line.find("$\"frame\""); at != std::string::npos; at = line.find("$\"frame\"", at + base.size())) {
         line.replace(at, 8, base);
       }
@@ -6600,7 +6611,14 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     out << line << "\n";
   }
   out << "  (label \"gc_leave\")\n";
-  if (region_data.empty()) out << spec_farg_leave(c);  // (Float arguments passed unboxed)
+  if (region_data.empty()) {
+    std::string leave_fargs = spec_farg_leave(c);  // (Float arguments passed unboxed)
+    if (c.frame_in_gcf) {
+      for (std::size_t at = leave_fargs.find("$\"frame\""); at != std::string::npos; at = leave_fargs.find("$\"frame\"", at + base.size()))
+        leave_fargs.replace(at, 8, base);
+    }
+    out << leave_fargs;
+  }
   if (!region_data.empty()) {
     {
       // Hold pending exits before mrbbc_protect restores its caller's unwind state.
@@ -17368,8 +17386,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
        << " (param %4 \"home\" (ptr (struct \"MV\"))) (param %5 \"disp\" (ptr (struct \"MV\")))";
   }
   fn << ")\n";
-  if (!c.heap) fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
-  fn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+  if (!c.heap && !c.frame_in_gcf) fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
+  fn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes + (c.frame_in_gcf ? kV() * frame_values : 0) << " 8)\n";
   for (const auto &s : c.raw_slots) fn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
   if (rescue) {
     // the record mrbbc_protect's region reads and writes (96 bytes: status, the frame, ret, argv, then the kind's words: blk,

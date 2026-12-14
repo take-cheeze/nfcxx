@@ -169,7 +169,9 @@ typedef struct MrbbcGCFrame {
   void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */
   MrbbcCallError *error, *saved_error; /* exception objects held by protected regions */
 } MrbbcGCFrame;
-typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 72 ? 1 : -1];
+/* the lowering's record slot (mrb_lower.cpp kGcFrameBytes); a stack frame of mrbbc_method_enter_bind4 follows it */
+#define MRBBC_GCF_BYTES 72
+typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= MRBBC_GCF_BYTES ? 1 : -1];
 /* Keep error records alive across allocations until their owning frame leaves. */
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error);
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
@@ -199,6 +201,9 @@ void mrbbc_method_enter(MrbbcGCFrame *f, MV *frame, long n, const MV *argv);
 /* mrbbc_method_enter, then mrbbc_bind of R(1) (frame + 1): desc is the bind's shape (bits 0-21) and the frame's size n
  * (from bit 22). Returns mrbbc_bind's count. */
 long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long argc, long kw, long desc);
+/* mrbbc_method_enter_bind of the frame MRBBC_GCF_BYTES after f, argc_kw the count and the keyword flag (argc << 2 | kw):
+ * four arguments, so a method's call of it passes none on the stack */
+long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, long desc);
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n);
 /* The runtime's state that the lowered code reads and writes by name (the lowering's RT_DIRECT, mrb_lower.cpp), so that its
  * commonest steps are loads and stores instead of calls: the innermost registered frame (mrbbc_frame_link, mrbbc_gc_leave),
