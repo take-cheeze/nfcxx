@@ -5,8 +5,8 @@ Status of the bc2cpp proof rules that `tools/mrbbc/mrb_lower.cpp` does not yet a
 
 | Rule | bc2cpp file | What it proves or emits | mrbbc status | Next step |
 |------|-------------|-------------------------|--------------|-----------|
-| Direct calls at proven sends | not a separate file; the proof is in `mrb_lower.cpp` (`typed_direct_prepare`) | a send whose target is proven emits a direct call, not a dispatch | ported in nfcxx #2552 (merged, `eb107ebeb`) under `--typed-direct-natives` | none |
-| Direct self call | not a separate file (`direct_static_target` in `mrb_lower.cpp`) | a self call of a name binds to the one method that name is in the program | ported, opt-in via `--direct-static-sends` | none |
+| Direct calls at proven sends | not a separate file; the proof is in `mrb_lower.cpp` (`typed_direct_prepare`) | a send whose target is proven emits a direct call, not a dispatch | ported in nfcxx #2552 (merged, `eb107ebeb`), on whenever `--typed-natives` is given | none |
+| Direct self call | not a separate file (`direct_static_target` in `mrb_lower.cpp`) | a self call of a name binds to the one method that name is in the program | ported, on by default (closed world; `--no-direct-static-sends` turns it off) | none |
 | CALL_FACTS | `bc2cpp/tools/bc2cpp/codegen_call_facts.rb` | after `x.m1` returns, `x` is an instance of a class answering `m1`; narrows the guard chain of a later `x.m2` | not ported | port the narrowing behind `--call-facts`, gated on flash size (in progress) |
 | EXACT_CORE_ARMS | `bc2cpp/tools/bc2cpp/codegen_exact_core_arms.rb` | an extra proof that core-method arms are exact (`BC2CPP_EXACT_CORE_ARMS=0` turns it off) | not ported | measure first; no change planned until a gate shows a gain |
 | CALL_INLINE | `bc2cpp/tools/bc2cpp/codegen_call_inline.rb` | inlines calls whose target is known | not ported | probably flash-positive; needs the flash gate before porting |

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Typed direct sends (mrbbc_lower --typed-direct-natives; mrb_lower.cpp's typed_direct_prepare and emit_typed_direct): a send
+# Typed direct sends (mrbbc_lower --typed-natives; mrb_lower.cpp's typed_direct_prepare and emit_typed_direct): a send
 # the facts prove calls its typed native's C entry point, nfcx_shim_<symbol> (gen_typed_natives.rb --shims), with the arguments
 # unboxed. NAME.rb's "# shims: N" line is its number of such calls in the IR; a case with NAME.want also runs: the program is
 # emitted as C (scripts/pathb-c-emit.rb), linked with the runtime, the generated shims and bodies.cpp, and its value must be
@@ -40,7 +40,7 @@ for rb in "$here"/*.rb; do
   name=$(basename "$rb" .rb)
   want=$(sed -n 's/^# shims: \([0-9]*\).*/\1/p' "$rb" | head -n 1)
   "$MRBC" -o "$work/$name.rite" "$rb" > /dev/null 2>&1 || { echo "FAIL $name: mrbc_rb could not compile it"; fail=1; continue; }
-  if ! "$work/mrbbc_lower" --value=8 --pointer=8 --typed-natives="$work/typed.tsv" --typed-direct-natives \
+  if ! "$work/mrbbc_lower" --value=8 --pointer=8 --typed-natives="$work/typed.tsv" \
       "$work/$name.rite" > "$work/$name.ir" 2> "$work/$name.err"; then
     echo "FAIL $name: lowering: $(head -n 3 "$work/$name.err")"; fail=1; continue
   fi
