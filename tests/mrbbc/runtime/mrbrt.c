@@ -1051,9 +1051,14 @@ static void sym_rehash(SymTable *table) {
  * unchanged for good, so a hit is right whatever the bytes at another address are (a buffer reused for other names never
  * matches, since its address is not one sym_names keeps). */
 #ifndef MRBBC_NO_SYM_CACHE
+#if MRBBC_SMALL_SYMBOLS
+#define SYM_CACHE_SIZE 32
+#else
+#define SYM_CACHE_SIZE 256
+#endif
 typedef struct SymCache { const char *name; long sym; } SymCache;
-static SymCache sym_cache[256];
-static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & 255]; }
+static SymCache sym_cache[SYM_CACHE_SIZE];
+static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & (SYM_CACHE_SIZE - 1)]; }
 #define SYM_CACHE_FILL(nm, id) do { SymCache *e_ = sym_cache_slot(nm); e_->name = (nm); e_->sym = (id); } while (0)
 #else
 #define SYM_CACHE_FILL(nm, id) ((void)0)
@@ -3740,6 +3745,8 @@ static void private_const_error(const MClass *owner, const char *name) {
 typedef struct ConstCache { const void *scope; const char *name; MV val; unsigned long epoch; } ConstCache;
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define CONST_CACHE_SIZE 4096
+#elif MRBBC_SMALL_SYMBOLS
+#define CONST_CACHE_SIZE 16
 #else
 #define CONST_CACHE_SIZE 32
 #endif
@@ -4692,7 +4699,11 @@ static MIvar *gvar_head = NULL;
 /* The globals a lookup has found, by the address of the name (the lowered code passes its symbol's string): an entry is
  * never removed from gvar_head, so a hit is one compare of the name rather than a walk of every global. */
 #ifndef MRBBC_NO_GVAR_CACHE
+#if MRBBC_SMALL_SYMBOLS
+#define GVAR_CACHE 16
+#else
 #define GVAR_CACHE 64
+#endif
 static struct { const char *name; MIvar *g; } gvar_cache[GVAR_CACHE];
 #endif
 static MIvar *gvar_find(const char *name) {
@@ -5759,7 +5770,11 @@ static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper) {
 }
 
 /* The arrays being inspected, so that an array that contains itself prints as mruby prints it ("[...]"). */
+#if MRBBC_SMALL_SYMBOLS
+#define INSPECT_DEPTH 32
+#else
 #define INSPECT_DEPTH 64
+#endif
 static const MAry *inspecting[INSPECT_DEPTH];
 static int inspect_depth;
 
@@ -6203,7 +6218,11 @@ static int method_eq(const MV *a, const MV *b) {
  * worked out further out, so that a recursive structure compares: a pair met again is taken as equal, as mruby 4.1 and
  * CRuby do (`a = [1]; a << a; a == a.dup` is true). Past EQ_DEPTH nested containers no pair is recorded. A rescue
  * restores the depth (mrbbc_protect), as it does inspect_depth. */
+#if MRBBC_SMALL_SYMBOLS
+#define EQ_DEPTH 32
+#else
 #define EQ_DEPTH 256
+#endif
 static struct { const void *x, *y; int kind; } eq_pairs[EQ_DEPTH];
 static int eq_depth;
 static int eq_seen(const void *x, const void *y, int kind) {
@@ -8446,10 +8465,17 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
     rc_push_item(dst, int_value(result));
     return;
   }
+#ifndef MRBBC_USED_POW
+#define MRBBC_USED_POW 1
+#endif
   if (is_num(a) && is_num(b)) {
+#if MRBBC_USED_POW
     double x = num_double(a), y = num_double(b);
     rc_push_item(dst, flt_value(rt_pow(x, y)));
     return;
+#else
+    mrbbc_raise("NotImplementedError", "Float ** is not in this build (MRBBC_USED_POW=0)");
+#endif
   }
   if (tag_of(a) == MRBBC_FLT) {
     if (tag_of(b) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Float");
@@ -25066,7 +25092,11 @@ static MObj **stk_fwd(const MObj *o) { return (MObj **)(void *)((char *)(uintptr
 static unsigned long stk_made; /* objects made in a slot (MRBBC_GC_STATS=2) */
 static long stk_moves;         /* the moves to the heap: an owner compares the count across a call (mrbbc_stk_counter) */
 typedef struct StkLayout { const MObj *obj; const MClass *cls; const char *const *names; } StkLayout;
+#if MRBBC_SMALL_SYMBOLS
+#define STK_LAYOUTS 16
+#else
 #define STK_LAYOUTS 64
+#endif
 static StkLayout stk_layouts[STK_LAYOUTS];
 static StkLayout *stk_layout(const MObj *o) {
   return &stk_layouts[(size_t)(((uint64_t)(uintptr_t)o * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & (STK_LAYOUTS - 1)];
