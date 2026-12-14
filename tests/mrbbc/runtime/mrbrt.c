@@ -3,18 +3,18 @@
 #define MRBBC_RT_CORE 1
 #include "mrbrt_internal.h"
 
-/* The reference-count verifier (MRBBC_RC_VERIFY, walking pool, value 8). Array item stores go through rc_set_item, which keeps
+/* The reference-count verifier (MRBBC_RC_VERIFY, the word layouts: value 8 or 4). Array item stores go through rc_set_item, which keeps
  * each heap item's count; the collector then checks every counted object against the heap edges it marked (rc_verify).
  * Without the verifier a store is a plain assignment. */
-#if defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY && MRBBC_GC_WALK && MRBBC_VALUE == 8
+#if defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY && MRBBC_VALUE != 16
 #define RC_VERIFY_ON 1
 #if defined(MRBBC_RC_ROOTS) && MRBBC_RC_ROOTS
 #define RC_ROOTS_ON 1
 #endif
-#if defined(MRBBC_RC_FREE) && MRBBC_RC_FREE
+#if defined(MRBBC_RC_FREE) && MRBBC_RC_FREE && MRBBC_GC_WALK
 /* Freeing by count (MRBBC_RC_FREE): an object whose count falls to zero is a candidate; the collection frees the candidates
  * it finds unmarked (see rc_free_candidates). The trace still decides what is live, so a count that is too low can only
- * free an object the trace would free too. */
+ * free an object the trace would free too. The walking pool only: the list allocators unlink an object in their sweep. */
 #define RC_FREE_ON 1
 static void **rc_zct;
 static size_t rc_zct_n, rc_zct_cap;
