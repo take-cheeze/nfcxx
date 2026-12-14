@@ -138,7 +138,7 @@ static int lazy_push(LazyRun *run, long i, const MV *v) {
         } else {
           if (lazy_yield(&roots[1], &roots[2], &roots[0])) { rc = LZ_UNWIND; break; }
           if (!mrbbc_truthy_ptr(&roots[1])) {
-            *done = int_value(1);
+            mv_set_counted(done, int_value(1));
             rc = lazy_push(run, i + 1, &roots[0]);
           }
         }
@@ -147,7 +147,7 @@ static int lazy_push(LazyRun *run, long i, const MV *v) {
       case LZ_TAKE: {
         MV *count = &ary_of(&run->roots[3])->items[i];
         int64_t taken = int_of(count) + 1;
-        *count = int_value(taken);
+        mv_set_counted(count, int_value(taken));
         rc = lazy_push(run, i + 1, &roots[0]);
         if (rc == LZ_GO && taken >= int_of(&roots[2])) rc = LZ_END + (int)i;
         break;
@@ -156,14 +156,14 @@ static int lazy_push(LazyRun *run, long i, const MV *v) {
         MV *buf = &ary_of(&run->roots[3])->items[i];
         if (tag_of(buf) == MRBBC_NIL) {
           mv_store_counted(&roots[1], new_ary_value(4));
-          ary_of(&run->roots[3])->items[i] = roots[1];
+          mv_set_counted(&ary_of(&run->roots[3])->items[i], roots[1]);
           buf = &ary_of(&run->roots[3])->items[i];
         }
         mrbbc_ary_push(buf, &roots[0]);
         buf = &ary_of(&run->roots[3])->items[i];
         if (ary_of(buf)->len >= int_of(&roots[2])) {
           mv_store_counted(&roots[1], *buf);
-          ary_of(&run->roots[3])->items[i] = nil_value();
+          mv_set_counted(&ary_of(&run->roots[3])->items[i], nil_value());
           rc = lazy_push(run, i + 1, &roots[1]);
         }
         break;
@@ -184,7 +184,7 @@ static int lazy_flush(LazyRun *run, long from) {
     if (tag_of(buf) == MRBBC_ARY && ary_of(buf)->len > 0) {
       MV slice = *buf;
       int mark = gc_protect(&slice), rc;
-      ary_of(&run->roots[3])->items[i] = nil_value();
+      mv_set_counted(&ary_of(&run->roots[3])->items[i], nil_value());
       rc = lazy_push(run, i + 1, &slice);
       gc_unprotect(mark);
       if (rc == LZ_FULL || rc == LZ_UNWIND) return rc;
@@ -205,7 +205,7 @@ RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk,
   mrbbc_gc_enter(&frame, run.roots, 4);
   mrbbc_getiv(&run.roots[0], lz, "ops");
   mv_store_counted(&run.roots[1], new_ary_value(0));
-  run.roots[2] = each_blk != NULL ? *each_blk : nil_value();
+  mv_store_counted(&run.roots[2], each_blk != NULL ? *each_blk : nil_value());
   run.limit = limit;
   nops = ary_of(&run.roots[0])->len;
   mv_store_counted(&run.roots[3], new_ary_value(nops));

@@ -61,6 +61,8 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   # the same with counts freeing the unreachable objects before the sweep (MRBBC_RC_FREE): the trace still decides
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -DMRBBC_RC_FREE=1 -I"$onig_inc" -c -o "$work/mrbrt_free.o" "$rt/mrbrt.c" || exit 1
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_VERIFY=1 -DMRBBC_RC_FREE=1 -o "$work/rc_test_free" "$rt/rc_test.c" "$work/mrbrt_free.o" "$onig_lib" -lm || exit 1
+  # the cycle report (cycle_test.c): the dead groups of objects that refer to each other, printed at the collection
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_CYCLES=1 -I"$onig_inc" -o "$work/cycle_test" "$rt/cycle_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
 fi
 
 fail=0
@@ -129,6 +131,14 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
     fail=1
   else
     echo "rc_test (counts freeing): $got"
+  fi
+  got=$("$work/cycle_test" 2>&1)
+  if [ "$(printf '%s\n' "$got" | grep -c 'RC cycle of')" != 1 ] ||
+     ! printf '%s\n' "$got" | grep -q 'RC cycle of 2 objects: Object -@peer-> Object$'; then
+    echo "FAIL cycle_test: $got"
+    fail=1
+  else
+    echo "cycle_test: ok"
   fi
 fi
 

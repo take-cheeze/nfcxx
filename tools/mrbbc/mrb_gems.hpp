@@ -73,6 +73,7 @@ class GemLayers {
     }
   }
 
+  bool enabled(const std::string &name) const { return enabled_[index_of(name)]; }
   bool any_removed() const { return any_removed_; }
   // The classes the build lacks: their constants are hidden (NameError) unless the program defines them.
   const std::vector<std::string> &hidden_classes() const { return hidden_classes_; }

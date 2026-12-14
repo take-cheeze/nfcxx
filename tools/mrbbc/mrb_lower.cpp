@@ -278,7 +278,6 @@ struct PblkState {
   std::map<const mrb::Irep *, std::map<std::size_t, PblkSite>> fwd_sites;  // a second entry's calls that pass its block on
   int entry = -1;                       // the method whose second entry (mrb_m<n>_y) is being lowered
 };
-constexpr std::size_t kBlkRecBytes = 640;  // a record's slot (the runtime's MRBBC_BLK_REC_BYTES)
 // Methods specialized by argument types (spec_call, spec_lower_entries; docs/notes/mrbbc-pathb.md, "Methods specialized by
 // argument types"): a method's entries mrb_m<n>_t<k>, each its body lowered with the type facts (TyK) of its parameters
 // seeded, made for the facts a call site proves of its arguments.
@@ -538,8 +537,6 @@ constexpr int kFirstReg = 6;
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
 constexpr long kMaxDepth = 16;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
-// The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame, including alias dispatch context).
-constexpr std::size_t kGcFrameBytes = 72;
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
 // Float arguments passed unboxed (spec_farg_*): an argument R[a+pos] of the call being lowered that an operator or a MOVE of
@@ -624,6 +621,8 @@ struct Ctx {
   int new_m = -1;
   std::string typed_sym;
   std::vector<std::string> typed_params;
+  // A push or << on an Array of exact class (exact_core_prepare): the instruction it is at (SIZE_MAX: none)
+  std::size_t exact_arr_pc = SIZE_MAX;
   // Call facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
   const mrb::Insn *cf_insn = nullptr;
   std::set<int> cf_keep;
@@ -699,6 +698,13 @@ int g_value_bytes = 8;
 // 64-bit integers of the lowering (a word of the 8-byte layout, the int64 of the 16-byte one) are long_long; long stays the
 // C long that the runtime's prototypes take (counts, statuses, the argc of a method).
 int g_pointer_bytes = 8;
+// Frame records sized in the target's pointer words, so a 32-bit target does not reserve the 64-bit sizes on its stack.
+// gc_frame_slot: the collector's record of a frame (mrbrt.h, MrbbcGCFrame: nine words, which mrbrt.h asserts).
+std::string gc_frame_slot() {
+  return "  (slot \"gcf\" (struct \"MV\") " + std::to_string(9 * g_pointer_bytes) + " " + std::to_string(g_pointer_bytes) + ")\n";
+}
+// blk_rec_bytes: a block record's slot in its caller's frame (pblk_sites; mrbrt.h's MRBBC_BLK_REC_BYTES, 80 words).
+std::size_t blk_rec_bytes() { return 80 * static_cast<std::size_t>(g_pointer_bytes); }
 bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
@@ -734,7 +740,7 @@ bool word_layout() { return g_value_bytes != 16; }
 // The count of a value word that a register or a frame slot gets (LowerOptions::rc_counts): a call on the word, to put before
 // its store; empty when the lowering does not count.
 std::string rc_count(const std::string &v) {
-  return g_rc_counts && g_value_bytes == 8 ? "(eval (call void &\"mrbbc_rc_inc_word\" " + v + ")) " : std::string();
+  return g_rc_counts && g_value_bytes != 16 ? "(eval (call void &\"mrbbc_rc_inc_word\" " + v + ")) " : std::string();
 }
 // The IR type of a word, and the small integers' range (the runtime's SMALL_MIN and SMALL_MAX).
 std::string i64ty() { return g_pointer_bytes == 8 ? "long" : "long_long"; }
@@ -778,10 +784,11 @@ std::string word_is_int(Ctx &c, const std::string &w) {
 
 // Type facts (type_facts, above lower_irep): what the lowering has proved of a register's value before an instruction.
 // kTySmall is a small integer (the layout's unboxed one: the low bit set in a word layout, the tag MRBBC_INT in layout 16),
-// kTyInt any Integer (a small one, a boxed one or a Bignum), kTyFlt a Float, kTyBool true or false. From kTyObj on, a
+// kTyInt any Integer (a small one, a boxed one or a Bignum), kTyFlt a Float, kTyBool true or false, kTyArr an Array of
+// exactly class Array (an ARRAY literal, the only producer; see exact_core_prepare). From kTyObj on, a
 // program class's instance (ty_inst) or class object (ty_cls), by the class's index in g_fact_classes. 0 (kTyNone) is
 // nothing proved.
-enum TyK : int { kTyNone = 0, kTyInt = 1, kTySmall = 2, kTyFlt = 3, kTyBool = 4, kTyObj = 8 };
+enum TyK : int { kTyNone = 0, kTyInt = 1, kTySmall = 2, kTyFlt = 3, kTyBool = 4, kTyArr = 5, kTyObj = 8 };
 bool ty_can_flt(int k) { return k == kTyNone || k == kTyFlt; }
 bool ty_can_int(int k) { return k == kTyNone || k == kTyInt || k == kTySmall; }
 bool ty_num(int k) { return k == kTyInt || k == kTySmall || k == kTyFlt; }
@@ -5416,6 +5423,35 @@ int freeze_fold_answer(const Shared &sh, const mrb::Irep &irep, const mrb::Insn 
   return g_subclass_unknown ? -1 : 0;
 }
 
+// The name is the builtin's alone: no def, alias, native, define_method or run-time accessor of it (direct_static_target).
+bool name_is_builtin_only(const Shared &sh, const std::string &name) {
+  if (sh.defined.count(name) != 0 || sh.methods_named.count(name) != 0 ||
+      sh.direct_no_bind.count(name) != 0 || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.direct_disabled)
+    return false;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return false;
+  }
+  for (const auto &acc : sh.accessors) {
+    if (acc.second.first == name) return false;
+  }
+  return true;
+}
+
+// EXACT_CORE_ARMS (bc2cpp exact_core_arms): push or << on a kTyArr receiver (an ARRAY literal, exactly Array in a closed
+// world where no program can subclass it into another class) takes the builtin with no tag test; see name_is_builtin_only.
+void exact_core_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+  c.exact_arr_pc = SIZE_MAX;
+  if (in.op != mrb::OP_SEND || in.args.at(1) >= c.irep.syms.size()) return;
+  const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
+  if (k != 0 || n < 1 || n > 14) return;
+  const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
+  if (!((name == "push" || name == "append") || (name == "<<" && n == 1))) return;
+  const auto rf = facts.find(in.args.at(0));
+  if (rf == facts.end() || rf->second != kTyArr) return;
+  if (sh.native_names.count(name) != 0 || !name_is_builtin_only(sh, name)) return;
+  c.exact_arr_pc = in.pc;
+}
+
 // The typed native a send calls directly (typed_direct_prepare; emit_typed_direct): a SEND of a name the table gives an
 // owner's method, to a receiver the facts prove an instance of that owner, with one argument per parameter, each proved the
 // parameter's type (int64_t: a small Integer, double: a Float, bool: true or false). The name must be the table's alone: no
@@ -5435,15 +5471,7 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
     if (t.owner == owner && t.method == name) row = &t;
   }
   if (row == nullptr || row->params.size() != n) return;
-  if (sh.defined.count(name) != 0 || sh.methods_named.count(name) != 0 ||
-      sh.direct_no_bind.count(name) != 0 || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.direct_disabled)
-    return;
-  for (const auto &al : sh.aliases) {
-    if (al.first == name || al.second == name) return;
-  }
-  for (const auto &acc : sh.accessors) {
-    if (acc.second.first == name) return;
-  }
+  if (!name_is_builtin_only(sh, name)) return;
   std::vector<std::string> params;
   for (unsigned i = 1; i <= n; ++i) {
     const std::string &t = row->params[i - 1];
@@ -6124,7 +6152,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ? (name == "owner" ? 1 : name == "receiver" ? 2 : name == "to_proc" ? 3 : -1) : -1;
   // Proc#arity, parameters and lambda?, and Method#arity and parameters (mrbbc_proc_query, from the program's parameter
   // lists: param_shapes_data)
-  const int proc_query = (!has_blk && n == 0 && k == 0)
+  // Removing proc-ext also removes mruby-method. A program-defined parameters reader then needs no shape tables.
+  const bool user_parameters = dispatch && name == "parameters" && sh.gems && !sh.gems->enabled("mruby-proc-ext");
+  const int proc_query = (!has_blk && n == 0 && k == 0 && !user_parameters)
       ? (name == "arity" ? 0 : name == "parameters" ? 1 : name == "lambda?" ? 2 : -1) : -1;
   // the host's objects (mrbbc_host_send): File, Dir and IO's class methods, and the standard streams' write, print, puts
   // and flush (a splat of arguments too: `@io.write(*args)`), an IO's close, closed? and rewind, and an open File's
@@ -6288,9 +6318,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_join\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
     emit_unwind_check(c);
   } else if (append) {
-    c.line("(eval (call void &\"mrbbc_append\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    if (c.exact_arr_pc == in.pc) c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(a) + " " + c.reg(a + 1) + "))");
+    else c.line("(eval (call void &\"mrbbc_append\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (push) {
-    for (unsigned i = 1; i <= n; ++i) c.line("(eval (call void &\"mrbbc_push\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + i) + "))");
+    for (unsigned i = 1; i <= n; ++i) {
+      if (c.exact_arr_pc == in.pc) c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(a) + " " + c.reg(a + i) + "))");
+      else c.line("(eval (call void &\"mrbbc_push\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + i) + "))");
+    }
   } else if (reflect && name == "respond_to?") {
     // respond_to?(name) of R[a] (mrbbc_respond_to: CRuby's answer, false for a private or protected method)
     c.line("(eval (call void &\"mrbbc_respond_to\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a) +
@@ -7444,7 +7478,7 @@ std::string expand_copies(Ctx &c, const std::string &body) {
     }
     for (int k = 0; k < words; ++k) {
       std::string p = c.fresh();
-      if (g_rc_counts && g_value_bytes == 8) out << "  (eval (call void &\"mrbbc_rc_inc_word\" " << vals[static_cast<std::size_t>(k)] << "))\n";
+      if (g_rc_counts && g_value_bytes != 16) out << "  (eval (call void &\"mrbbc_rc_inc_word\" " << vals[static_cast<std::size_t>(k)] << "))\n";
       out << "  (let " << p << " (ptr " << ty << ") (offset " << dst << " " << 8 * k << "))\n";
       out << "  (store " << ty << " " << p << " " << vals[static_cast<std::size_t>(k)] << ")\n";
     }
@@ -7503,7 +7537,7 @@ std::string frame_unlink_ir(Ctx &c) {
 // The collector's roots (mrbrt.h, mrbbc_gc_enter): the slots of the function are placed in its frame after the registers,
 // so the frame is every value the function holds, and the function registers it on entry (the runtime sets it to nil) and
 // takes it off before it returns. A use of a slot `$"name"` in the body becomes an address in the frame; every `(return)`
-// jumps to the one exit, which calls mrbbc_gc_leave. The register record is the slot "gcf" (kGcFrameBytes).
+// jumps to the one exit, which calls mrbbc_gc_leave. The register record is the slot "gcf" (gc_frame_slot).
 std::string spec_farg_leave(const Ctx &c);
 bool spec_bind(const Ctx &c);
 std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "", bool errors = false, const std::string &saved_error = "rerr") {
@@ -7571,7 +7605,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
           const std::string sp = c.fresh(), v = c.fresh();
           out << "    (let " << sp << " (ptr " << w << ") (offset %1 " << i * g_value_bytes << "))\n";
           out << "    (let " << v << " " << w << " (load " << w << " " << sp << "))\n";
-          if (g_rc_counts && g_value_bytes == 8) out << "    (eval (call void &\"mrbbc_rc_inc_word\" " << v << "))\n";
+          if (g_rc_counts && g_value_bytes != 16) out << "    (eval (call void &\"mrbbc_rc_inc_word\" " << v << "))\n";
           out << "    (store " << w << " " << dp << " " << v << ")\n";
         } else {
           out << "    (store " << w << " " << dp << " " << wconst(word_of_tag(kTagNil)) << ")\n";
@@ -8825,9 +8859,10 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       if (k != kTyNone) f[a] = k;
       else f.erase(a);
     } else if (in.op == mrb::OP_LOADNIL || in.op == mrb::OP_LOADSYM || in.op == mrb::OP_STRING ||
-               in.op == mrb::OP_FSTRING || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_GETIV || in.op == mrb::OP_GETGV ||
-               in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) {
+               in.op == mrb::OP_FSTRING || in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_GETIV || in.op == mrb::OP_GETGV) {
       f.erase(a);  // runs no program code: only the written register changes
+    } else if (in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2) {
+      f[a] = kTyArr;  // a fresh literal: exactly class Array (EXACT_CORE_ARMS)
     } else if (in.op == mrb::OP_NOP || in.op == mrb::OP_JMP || in.op == mrb::OP_JMPUW || in.op == mrb::OP_JMPIF ||
                in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL || in.op == mrb::OP_SETIV || in.op == mrb::OP_SETGV ||
                in.op == mrb::OP_SETUPVAR) {
@@ -12946,7 +12981,7 @@ bool pblk_block(Ctx &c, std::size_t pc, unsigned dst) {
     const PblkSite &s = e.second;
     if (s.block_pc != pc || s.reg != dst) continue;
     const std::string rec = "pbrec" + std::to_string(pc);
-    c.raw_slots.emplace_back(rec, kBlkRecBytes);
+    c.raw_slots.emplace_back(rec, blk_rec_bytes());
     c.line("(eval (call void &\"mrbbc_block_rec\" " + c.reg(dst) + " $\"" + rec + "\" (const long " + num(s.bid) + ") " +
            c.reg(0) + " $\"frame\" $\"frame\"))");
     return true;
@@ -13846,6 +13881,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     c.fret_acc = (fret_kind & kFretAcc) != 0;
     spec_site(c, in, tyf[idx]);  // (methods specialized by argument types)
     typed_direct_prepare(c, sh, in, tyf[idx]);
+    exact_core_prepare(c, sh, in, tyf[idx]);
     recv_direct_prepare(c, sh, in, tyf[idx]);
     // Call facts run second: recv_direct binds the one method with no lookup, and facts only narrow a candidate set.
     if (c.recv_pc == SIZE_MAX && c.new_pc == SIZE_MAX) call_facts_send_prepare(c, sh, in, tyf[idx]);
@@ -18547,7 +18583,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   }
   fn << ")\n";
   if (!c.heap) fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
-  fn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+  fn << gc_frame_slot();
   for (const auto &s : c.raw_slots) fn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
   if (rescue) {
     // the record mrbbc_protect's region reads and writes (96 bytes: status, the frame, ret, argv, then the kind's words: blk,
@@ -18615,7 +18651,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     std::ostringstream rfn;
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
-    rfn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+    rfn << gc_frame_slot();
     if (nest || mixed) {
       for (const Region *ch : regions) {
         if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
@@ -18773,7 +18809,7 @@ void emit_i64_exports(Shared &sh, const LowerOptions &options) {
     out << "(function \"mrbbc_i64_" << name << "\" (ret long_long) (params";
     for (long i = 0; i < arity; i++) out << " (param %" << i << " \"a" << i << "\" long_long)";
     out << ")\n  (slot \"boxed\" (struct \"MV\") " << (arity + 3) * kV() << " " << kAlign() << ")\n"
-        << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+        << gc_frame_slot();
     long next = arity;
     auto fresh = [&]() { return "%" + std::to_string(next++); };
     const std::string blk = fresh(), ret = fresh();
@@ -19525,6 +19561,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
       case kTySmall: return "small";
       case kTyFlt: return "flt";
       case kTyBool: return "bool";
+      case kTyArr: return "exact:Array";
       default: break;
     }
     const int id = ty_is_inst(k) ? (k - kTyObj) / 2 : (k - kTyObj - 1) / 2;
