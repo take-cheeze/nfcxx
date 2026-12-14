@@ -1,0 +1,1 @@
+- mrbbc lowering: a self send (`self.send(flag ? :a : :b)`) whose name is one of a few literal names on every path binds each name's direct self call, when direct self calls are on (the default; `--no-direct-static-sends` turns them off). A name the program does not define keeps the lookup.
