@@ -4024,9 +4024,20 @@ struct CallArgs {
 
 CallArgs vrest_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned k);
 
-CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned n, unsigned k) {
+// in_place: a call of a program method (or a native one) without keywords or a splat takes R[a] .. R[a+n] as its vector, as
+// vm.c's SEND does (a self call puts self in R[a] first, as its SSEND does). The callee copies the vector before it writes
+// *ret (mrbbc_bind, the native hook), and the registers past R[a] are the call's own, dead after it.
+CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self, unsigned a, unsigned n, unsigned k,
+                        bool in_place = false) {
   if (n == 15 && c.vrest_x != 0 && a + 1 == c.vrest_x) return vrest_call_args(c, key, self, a, k);
   CallArgs r;
+  if (in_place && n != 15 && k == 0) {
+    if (self != c.reg(a)) c.line("(copy " + vsize() + " " + c.reg(a) + " " + self + ")");
+    r.kw = kw_flag(c, 0, 0);
+    r.argv = c.reg(a);
+    r.argc = "(const long " + num(n) + ")";
+    return r;
+  }
   if (n == 15 && k != 0) {
     // a splat with keyword arguments (`f(*a, k: 1)`, a zsuper of a method with keyword parameters): the vector is self, the
     // elements, then the keyword hash (the k pairs at R[a+2], made into a hash in a slot, or the hash of a `**h`, k = 15)
@@ -5448,7 +5459,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
   std::ostringstream saved_body;
   if (dispatch) {
-    const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k);
+    const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k, true);
     const std::string id = c.fresh();
     const std::string blk = (shared_fc && !has_blk && fc_const_ak) ? "" : (has_blk ? c.reg(blk_reg) : nil_block(c, "nil" + pc));
     if (shared_fc) {
@@ -13529,7 +13540,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (!c.spec_fargs.empty()) return false;
     const int id = direct_self_def(idx, name, n, recv);
     if (id >= 0) {
-      const auto ca = emit_call_args(c, "argv" + std::to_string(insns[idx].pc), c.reg(0), reg, n, 0);
+      const auto ca = emit_call_args(c, "argv" + std::to_string(insns[idx].pc), c.reg(0), reg, n, 0, true);
       const auto blk = nil_block(c, "nil" + std::to_string(insns[idx].pc));
       c.line("(store long @\"mrbbc_rt_alias_owner\" (const long 0))");
       const std::string target = "(const int " + num(id) + ")";
@@ -16302,7 +16313,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           break;
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
-        const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+        const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k, true);
         const int direct_m = direct_static_target(sh, c, name, n, k);
         bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
