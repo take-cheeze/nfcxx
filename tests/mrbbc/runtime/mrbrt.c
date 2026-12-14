@@ -22872,6 +22872,34 @@ static void gc_each_object(void (*fn)(GCHdr *, void *), void *ctx) {
 #endif
 }
 
+/* BORROWED_WALK (mrbrt.h): the borrowed Strings and the foreign objects of one domain, after a collection */
+typedef struct BorrowedWalk {
+  void (*str)(const char *, long, void *);
+  const void *domain;
+  void (*foreign)(void *, void *);
+  void *ctx;
+} BorrowedWalk;
+static void borrowed_cb(GCHdr *h, void *p) {
+  const BorrowedWalk *w = p;
+  if (h->kind == GC_STR) {
+    const MStr *s = (const MStr *)(void *)(h + 1);
+    if (str_borrowed(s) && w->str != NULL) w->str(s->p, s->len, w->ctx);
+  } else if (h->kind == GC_FOREIGN && w->foreign != NULL) {
+    const MForeign *f = (const MForeign *)(void *)(h + 1);
+    if (f->domain == w->domain) w->foreign(f->data, w->ctx);
+  }
+}
+void mrbbc_each_borrowed(void (*str)(const char *, long, void *), const void *domain, void (*foreign)(void *, void *),
+                         void *ctx) {
+  BorrowedWalk w;
+  w.str = str;
+  w.domain = domain;
+  w.foreign = foreign;
+  w.ctx = ctx;
+  gc_collect();
+  gc_each_object(borrowed_cb, &w);
+}
+
 /* mrbbc_gc_enter of a frame whose values are set already */
 static inline void gc_enter_set(MrbbcGCFrame *f, MV *frame, long n) {
   f->prev = gc_top;
