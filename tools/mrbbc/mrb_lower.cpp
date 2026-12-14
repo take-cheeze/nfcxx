@@ -399,8 +399,19 @@ struct Shared {
   // refused. shadow is the names of the calls lowered as builtins without a lookup of the program's methods: the runtime
   // refuses a run-time accessor of one of those names (the data item mrbbc_dyn_shadow).
   int dyn_reader = -1, dyn_writer = -1;
+  // the lexical scopes of bodies that have a run-time accessor site (a class body's `attr_accessor id` or its `each` block,
+  // as names.each { |n| attr_reader n }): the only classes the accessor can be defined on, as itself or a subclass; their
+  // ancestors may have one by inheritance or inclusion
+  std::set<std::string> dyn_scopes;
   std::set<std::string> shadow;
   std::map<const mrb::Irep *, int> block_ids;    // a block body -> its number (the function mrb_b<number>)
+  // the blocks that may run with self set by the caller rather than by the frame that created them: a literal block of a
+  // rebinding send (instance_eval, instance_exec, class_eval, class_exec, module_eval, module_exec, define_method,
+  // define_singleton_method), and every block nested in such a block. Their self is not the creator's self, so the
+  // self-binding proofs may not treat them as methods of their creating class. Calls the rebind whole program is analyzed
+  // with pass block_self_prepare; blocks of a program with no rebinding call in the whole text are never marked.
+  std::set<const mrb::Irep *> block_unsafe;
+  bool block_unsafe_all = false;      // a rebinding send with no literal block: the whole program's blocks are unsafe
   std::vector<const mrb::Irep *> blocks;         // the block bodies by number
   std::vector<const mrb::Irep *> classes;        // the class bodies (the children an EXEC runs) by number (mrb_k<number>)
   std::map<const mrb::Irep *, int> class_ids;    // a class body -> its number
@@ -3772,6 +3783,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // an attr_* whose names are known only at run time (dyn_attr_site): the run-time reader and writer bodies it needs
     if (dyn_attr_site(sh, irep, kind, insns, i)) {
+      const auto scope = sh.lexical.find(&irep);
+      if (scope != sh.lexical.end() && !scope->second.empty()) sh.dyn_scopes.insert(scope->second);
       const std::string call = sym_at(irep, in.args[1], in.pc);
       if (call != "attr_writer" && sh.dyn_reader < 0) {
         sh.dyn_reader = next_method_id(sh);
@@ -5063,6 +5076,13 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
   static const std::set<std::string> disabling = {"refine",   "using",        "prepend",     "extend",       "eval",
                                                   "instance_eval", "class_eval", "module_eval", "remove_method",
                                                   "undef_method",  "alias_method", "singleton_class"};
+  // The String eval forms lower to mrbbc_eval_string, which raises NotImplementedError, so they never redefine a method;
+  // they cannot invalidate the table proof. Only a block form runs code, so the disabling set applies to those.
+  auto raising_eval = [&sh](const mrb::Insn &in, const std::string &name) {
+    const bool has_blk = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB;
+    return !has_blk && (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval") &&
+           sh.defined.count(name) == 0;
+  };
   std::vector<const mrb::Irep *> todo{&root};
   bool class_const = false, new_with_arg = false;
   while (!todo.empty()) {
@@ -5115,7 +5135,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           break;
         case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB: {
           const std::string name = sym_at(*irep, in.args[1], in.pc);
-          if (disabling.count(name) != 0) sh.direct_disabled = true;
+          if (disabling.count(name) != 0 && !raising_eval(in, name)) sh.direct_disabled = true;
           if (name == "new" && in.args[2] != 0) new_with_arg = true;
           break;
         }
@@ -5139,6 +5159,49 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
 // rebinders type_class_prepare lists) plus the runtime check: mrbbc_find_dyn refuses
 // before any lookup a name that is a rebinder or not a static name, so a computed send reaches no rebinder. A literal name
 // stays checked by the list; a send of any other name is not in the family.
+// block_self_prepare: the blocks that may run with self set by the caller, not by the frame that created them. The closed
+// world rebinds self only through the rebinding sends (instance_eval and the exec forms, define_method): a literal block
+// of one of those calls runs under the receiver (or under the class it defines the method on), not under the creator's
+// self, and a block not written as a literal of one of those calls, or one nested in such a block, may still be one. The
+// proof that binds a block's self call to a method of the creating class relies on the block never running under another
+// self, so these are named and refused rather than assumed safe. A rebinding call with no literal block anywhere in its
+// body takes an arbitrary proc, so the whole program's blocks are unsafe.
+void block_self_prepare(Shared &sh, const mrb::Irep &root) {
+  static const std::set<std::string> rebinding = {"instance_eval", "instance_exec",
+                                                  "class_eval",   "module_eval",
+                                                  "class_exec",   "module_exec",
+                                                  "define_method", "define_singleton_method"};
+  // a depth-first walk that carries the enclosing block's unsafe flag; the irep tree and its children are scanned once
+  std::vector<std::pair<const mrb::Irep *, bool>> stack{{&root, false}};
+  while (!stack.empty()) {
+    const std::pair<const mrb::Irep *, bool> top = stack.back();
+    stack.pop_back();
+    const mrb::Irep &irep = *top.first;
+    const bool parent_unsafe = top.second;
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+    std::set<std::size_t> unsafe_children; // the irep-children a rebinding call takes a block of
+    bool rebind_without_literal = false;   // a rebinding call with no literal block in this body
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op != mrb::OP_SENDB && in.op != mrb::OP_SSENDB) continue;
+      if (rebinding.count(sym_at(irep, in.args[1], in.pc)) == 0) continue;
+      const unsigned breg = block_reg(in.args[0], in.args[2] & 0x0fu, in.args[2] >> 4);
+      const std::size_t prev = before(insns, i);
+      if (prev < insns.size() && insns[prev].op == mrb::OP_BLOCK && insns[prev].args[0] == breg)
+        unsafe_children.insert(insns[prev].args[1]);
+      else
+        rebind_without_literal = true;
+    }
+    if (rebind_without_literal) sh.block_unsafe_all = true;
+    for (std::size_t r = 0; r < irep.reps.size(); ++r) {
+      const bool unsafe = parent_unsafe || unsafe_children.count(r) != 0 || rebind_without_literal;
+      const mrb::Irep *child = &irep.reps[r];
+      if (unsafe) sh.block_unsafe.insert(child);
+      stack.push_back({child, unsafe});
+    }
+  }
+}
+
 bool static_dyn_computed(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, const std::string &op) {
   if (!g_static_dyn_sends || (op != "send" && op != "__send__" && op != "public_send")) return false;
   std::string literal;
@@ -5193,7 +5256,12 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
                                                          "private_class_method", "public_class_method"};
         if (visibility.count(name) != 0) g_visibility_used = true;
-        if (rebinding.count(name) != 0 && !static_dyn_computed(*irep, insns, i, name)) return;
+        // A plain eval/instance_eval/class_eval/module_eval with no block and the program not defining eval compiles to
+        // mrbbc_eval_string, a guaranteed NotImplementedError: it rebinds nothing. Only a block form can.
+        const bool blockless_raising_eval = !(in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB) &&
+            (name == "eval" || name == "instance_eval" || name == "class_eval" || name == "module_eval") &&
+            sh.defined.count(name) == 0;
+        if (rebinding.count(name) != 0 && !blockless_raising_eval && !static_dyn_computed(*irep, insns, i, name)) return;
       }
       if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
@@ -5578,8 +5646,16 @@ bool on_caller_chain(const Shared &sh, const std::string &caller, const std::str
 // no_subclass and no_bind (direct_static_prepare's fields), or -1.
 int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name, bool disabled,
                         const std::set<std::string> &no_subclass, const std::set<std::string> &no_bind) {
-  if (disabled || c.kind != Kind::Method || g_module_mode) return -1;
-  if (sh.instance_defs.count(&c.irep) == 0 || sh.native_names.count(name) != 0 || no_bind.count(name) != 0) return -1;
+  if (disabled || g_module_mode) return -1;
+  // a block that cannot run under another self is a method's block: its self is the self of the method's frame, which is
+  // the frame of the irep that opens the instance method whose body the block was created in
+  if (c.kind == Kind::Block) {
+    if (sh.block_unsafe.count(&c.irep) != 0 || sh.block_unsafe_all) return -1;
+    const auto f = sh.frame_owner.find(&c.irep);
+    if (f == sh.frame_owner.end() || sh.instance_defs.count(f->second) == 0) return -1;
+  } else if (c.kind != Kind::Method) return -1;
+  else if (sh.instance_defs.count(&c.irep) == 0) return -1;
+  if (sh.native_names.count(name) != 0 || no_bind.count(name) != 0) return -1;
   const auto caller = sh.lexical.find(&c.irep);
   if (caller == sh.lexical.end() || caller->second.empty()) return -1;
   if (no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
@@ -5590,7 +5666,29 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
   const bool writer = !name.empty() && name.back() == '=';
   if (attr_ident(writer ? name.substr(0, name.size() - 1) : name)) {
     const int dyn = writer ? sh.dyn_writer : sh.dyn_reader;
-    if (dyn >= 0) ids.insert(dyn);
+    // the run-time accessor (dyn_reader/dyn_writer) can answer an identifier here only when an accessor was defined at run
+    // time on this class or one of its ancestors: a body with a run-time accessor site is the only one that defines such a
+    // method, and only there can these run with self = this class (the call at hand passes one). Refuse the placeholder
+    // when no such body's scope is in this caller's chain, and refuse when the caller's chain has a mixin (a module's
+    // accessor may be defined on any class that includes it).
+    if (dyn >= 0 && sh.dyn_scopes.empty()) {
+      ids.insert(dyn);
+    } else if (dyn >= 0) {
+      std::vector<std::string> chain;
+      bool intersects = false;
+      if (class_chain(sh, caller->second, chain)) {
+        const auto last = [](const std::string &s) {
+          const std::size_t p = s.rfind("::");
+          return p == std::string::npos ? s : s.substr(p + 2);
+        };
+        for (const std::string &s : chain)
+          for (const std::string &d : sh.dyn_scopes)
+            if (last(s) == last(d)) { intersects = true; break; }
+      } else {
+        intersects = true; // a mixin in the chain: keep the placeholder
+      }
+      if (intersects) ids.insert(dyn);
+    }
   }
   if (sh.dm_id >= 0) ids.insert(sh.dm_id);
   if (ids.size() != 1) return -1;
@@ -19718,6 +19816,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  block_self_prepare(sh, module.root);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
@@ -19810,6 +19909,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  block_self_prepare(sh, module.root);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
@@ -20109,6 +20209,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  block_self_prepare(sh, module.root);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
