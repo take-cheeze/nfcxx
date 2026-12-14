@@ -221,10 +221,10 @@ typedef struct RuntimeGuard {
     MrbbcGCFrame set_f_;                                            \
     const MV *set_ary_ = &set_r_[1];                                \
     mrbbc_gc_enter(&set_f_, set_r_, 2);                             \
-    set_r_[0] = *(recv);                                            \
+    mv_store_counted(&set_r_[0], *(recv));                          \
     set_elements(&set_r_[1], &set_r_[0]);                           \
     CALL;                                                           \
-    if (self_value) *dst = set_r_[0];                               \
+    if (self_value) mv_store_counted(dst, set_r_[0]);               \
     mrbbc_gc_leave(&set_f_);                                        \
   } while (0)
 

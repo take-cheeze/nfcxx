@@ -7486,6 +7486,118 @@ std::string expand_copies(Ctx &c, const std::string &body) {
   return out.str();
 }
 
+// Register overwrites under --rc-counts: the frame's registers hold counted values (mrbbc_rc_leave releases what they hold
+// at the end), so a store into a register releases the value it replaces (mrbbc_rc_store_word), and a call that writes a
+// register (its first argument) releases the old value when the word changed (mrbbc_rc_after_call; a callee that left the
+// register alone keeps its count). root_frame marks the body with `(rc_body BASE BYTES)`: the frame's base and the bytes of
+// its registers. Only the body is rewritten: the prologue fills registers that held nothing yet, and the exit after
+// "gc_leave" releases the frame itself. A store or call nested in a line's branch is left as it is (its count runs high).
+namespace {
+// the end of the balanced form that starts at s[at] == '('
+std::size_t form_end(const std::string &s, std::size_t at) {
+  int depth = 0;
+  for (std::size_t i = at; i < s.size(); ++i) {
+    if (s[i] == '(') ++depth;
+    else if (s[i] == ')' && --depth == 0) return i + 1;
+  }
+  return std::string::npos;
+}
+std::string token_at(const std::string &s, std::size_t at) {
+  std::size_t e = at;
+  while (e < s.size() && s[e] != ' ' && s[e] != ')' && s[e] != '(') ++e;
+  return s.substr(at, e - at);
+}
+}  // namespace
+std::string rc_overwrites(Ctx &c, const std::string &text) {
+  if (!g_rc_counts || g_value_bytes == 16) return text;
+  std::istringstream in(text);
+  std::ostringstream out;
+  std::string line, base;
+  long regbytes = 0;
+  bool on = false;
+  std::map<std::string, long> off;  // a pointer into the frame: its byte offset from the base
+  const std::string w = wty();
+  auto reg = [&](const std::string &p) {
+    auto it = off.find(p);
+    return it != off.end() && it->second >= 0 && it->second < regbytes && it->second % static_cast<long>(kV()) == 0;
+  };
+  while (std::getline(in, line)) {
+    if (line.rfind("  (rc_body ", 0) == 0) {
+      std::istringstream f(line.substr(11));
+      f >> base >> regbytes;
+      on = true;
+      off.clear();
+      continue;
+    }
+    if (!on) {
+      out << line << "\n";
+      continue;
+    }
+    if (line.find("(label \"gc_leave\")") != std::string::npos) {
+      on = false;
+      out << line << "\n";
+      continue;
+    }
+    for (std::size_t at = line.find("(let %"); at != std::string::npos; at = line.find("(let %", at + 1)) {
+      const std::string x = token_at(line, at + 5);
+      std::size_t t = at + 5 + x.size() + 1;
+      if (line.compare(t, 5, "(ptr ") != 0) continue;
+      const std::size_t te = form_end(line, t);
+      if (te == std::string::npos || line.compare(te, 9, " (offset ") != 0) continue;
+      const std::string y = token_at(line, te + 9);
+      const std::string k = token_at(line, te + 9 + y.size() + 1);
+      if (k.empty() || k.find_first_not_of("-0123456789") != std::string::npos) continue;
+      if (y == base) off[x] = std::stol(k);
+      else if (off.count(y)) off[x] = off[y] + std::stol(k);
+    }
+    const std::string call = "  (eval (call void &\"mrbbc_";
+    auto own_release = [&](const char *prefix) { return line.rfind(std::string("  (eval (call void &\"") + prefix, 0) == 0; };
+    // (the runtime releases what these overwrite itself: the literal runs and the iterators' state)
+    if (line.rfind(call, 0) == 0 && !own_release("mrbbc_rc_") && !own_release("mrbbc_gc_") && !own_release("mrbbc_lit_run") &&
+        !own_release("mrbbc_it_")) {
+      std::size_t at = line.find("\" ", call.size());
+      std::vector<std::string> regs;
+      while (at != std::string::npos && at + 2 < line.size()) {
+        at += 2;
+        if (line[at] == '(') {
+          at = form_end(line, at);
+          if (at == std::string::npos) break;
+          --at;
+          continue;
+        }
+        const std::string p = token_at(line, at);
+        if (reg(p) && std::find(regs.begin(), regs.end(), p) == regs.end()) regs.push_back(p);
+        at = line.find(' ', at);
+        if (at != std::string::npos) --at;
+      }
+      if (!regs.empty()) {
+        std::vector<std::string> olds;
+        for (const auto &p : regs) {
+          olds.push_back(c.fresh());
+          out << "  (let " << olds.back() << " " << w << " (load " << w << " " << p << "))\n";
+        }
+        out << line << "\n";
+        for (std::size_t k = 0; k < regs.size(); ++k)
+          out << "  (eval (call void &\"mrbbc_rc_after_call\" " << regs[k] << " " << olds[k] << "))\n";
+        continue;
+      }
+    }
+    const std::string st = "(store " + w + " ";
+    for (std::size_t at = line.find(st); at != std::string::npos; at = line.find(st, at + 1)) {
+      const std::string p = token_at(line, at + st.size());
+      if (!reg(p)) continue;
+      const std::size_t vat = at + st.size() + p.size() + 1;
+      const std::size_t ve = line[vat] == '(' ? form_end(line, vat) : vat + token_at(line, vat).size();
+      if (ve == std::string::npos || ve >= line.size() || line[ve] != ')') continue;
+      const std::string v = line.substr(vat, ve - vat);
+      const std::string rep = "(eval (call void &\"mrbbc_rc_store_word\" " + p + " " + v + "))";
+      line.replace(at, ve + 1 - at, rep);
+    }
+    out << line << "\n";
+  }
+  return out.str();
+}
+
 // The values of a function's slots (argument vectors, temporaries; every slot holds values).
 std::size_t slot_values(const Ctx &c) {
   std::size_t n = 0;
@@ -7642,6 +7754,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
     }
   }
+  if (g_rc_counts && g_value_bytes != 16) out << "  (rc_body " << base << " " << kV() * frame_regs << ")\n";  // (rc_overwrites)
   std::istringstream in(body);
   std::string line;
   const std::string ret = "(return)", leave = "(goto \"gc_leave\")";
@@ -7686,6 +7799,11 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     out << "  (let " << sp << " (ptr unsigned_char) (offset " << region_data << " 0))\n"
         << "  (let " << s << " long (load long " << sp << "))\n  (let " << z << " bool (eq long " << s << " (const long 0)))\n"
         << "  (if " << z << " (then (store long " << sp << " (const long 1))))\n";
+  }
+  if (g_rc_counts && g_value_bytes != 16) {
+    // the frame's counts released (mrbbc_rc_leave): a heap frame keeps its locals, which the closures that keep it read
+    const unsigned keep = c.heap ? std::min<unsigned>(c.irep.nlocals, frame_regs) : 0;
+    out << "  (eval (call void &\"mrbbc_rc_leave\" $\"gcf\" (const long " << keep << ")))\n";
   }
   if (g_rt_direct && !c.open_frame) {
     out << frame_unlink_ir(c);
@@ -18569,7 +18687,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
 
   const std::size_t frame_values = static_cast<std::size_t>(frame_regs) + slot_values(c);
   close_unwind_exit(c);
-  const std::string body = expand_copies(c, root_frame(c, frame_regs, c.body.str(), "", rescue || nest, two ? "rsave" : mixed ? "nerr" : "rerr"));
+  const std::string body = rc_overwrites(c, expand_copies(c, root_frame(c, frame_regs, c.body.str(), "", rescue || nest, two ? "rsave" : mixed ? "nerr" : "rerr")));
   std::ostringstream fn;
   fn << "(function \"" << fname << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))";
   if (kind == Kind::Method) {
@@ -18698,7 +18816,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
       }
     }
-    rfn << expand_copies(rc, root_frame(rc, 0, rbody, kData)) << ")\n";
+    rfn << rc_overwrites(rc, expand_copies(rc, root_frame(rc, 0, rbody, kData))) << ")\n";
     sh.functions += rfn.str();
   }
 }
