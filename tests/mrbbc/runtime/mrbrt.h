@@ -272,6 +272,15 @@ void mrbbc_set_native_hook(MrbbcNativeHook hook);
 /* the hook installed now (NULL when none is): a layer that installs its own passes the ids it does not know on to it */
 MrbbcNativeHook mrbbc_native_hook_get(void);
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
+/* n rows of a native gem's static method table, defined as mrbbc_def_in (singleton: mrbbc_def_singleton) of each row would be:
+ * row i, at (const char *)rows + i * stride, is the method id_base + i named names[*(const long *)(row + key_off)], of the
+ * arity shape gives (it must not raise). The rows and fmt stay where they are: a row costs no RAM until something changes it. */
+typedef struct MrbbcRowFormat {
+  unsigned stride, key_off;
+  const char *const *names;
+  void (*shape)(const void *row, long *min, long *max);
+} MrbbcRowFormat;
+void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, const void *rows, long n, int id_base);
 /* dup and clone of an object whose class an extension gives an allocator (the CRuby layer's rb_define_alloc_func): the hook
  * makes a new object of recv's class in made and returns 1, and the runtime then copies recv's ivars the made object does not
  * have and runs initialize_copy; 0 (no allocator) is the plain copy. NULL when no layer installs one. */
