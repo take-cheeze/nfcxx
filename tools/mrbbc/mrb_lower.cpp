@@ -696,7 +696,6 @@ bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts th
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = true;  // LowerOptions::direct_static_sends (--no-direct-static-sends turns direct_static_target off)
 bool g_visibility_used = false;  // the program names a visibility keyword: explicit calls may hit a private method (type_class_prepare)
-bool g_typed_direct = false;  // --typed-direct-natives (typed_direct_prepare)
 const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
@@ -5314,14 +5313,14 @@ int freeze_fold_answer(const Shared &sh, const mrb::Irep &irep, const mrb::Insn 
   return g_subclass_unknown ? -1 : 0;
 }
 
-// The typed native a send calls directly (--typed-direct-natives; emit_typed_direct): a SEND of a name the table gives an
+// The typed native a send calls directly (typed_direct_prepare; emit_typed_direct): a SEND of a name the table gives an
 // owner's method, to a receiver the facts prove an instance of that owner, with one argument per parameter, each proved the
 // parameter's type (int64_t: a small Integer, double: a Float, bool: true or false). The name must be the table's alone: no
 // def, alias, native, define_method or run-time accessor of it anywhere in the program (the rules of direct_static_target).
 // Anything else keeps dispatch, so a wrong type raises from the boxed wrapper as the send does.
 void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
   c.typed_pc = SIZE_MAX;
-  if (!g_typed_direct || g_typed_natives == nullptr || in.op != mrb::OP_SEND) return;
+  if (g_typed_natives == nullptr || in.op != mrb::OP_SEND) return;
   const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
   if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
   const auto rf = facts.find(in.args.at(0));
@@ -19018,7 +19017,6 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
-  g_typed_direct = options.typed_direct_natives;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
@@ -19117,7 +19115,6 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_direct_static_sends = options.direct_static_sends;
-  g_typed_direct = options.typed_direct_natives;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
@@ -19321,7 +19318,6 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
-  g_typed_direct = options.typed_direct_natives;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
