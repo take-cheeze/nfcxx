@@ -1,0 +1,1 @@
+- mrbbc dispatches application-defined `parameters` readers when mruby-proc-ext is disabled.
