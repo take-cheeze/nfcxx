@@ -5149,21 +5149,17 @@ void shape_proof_prepare(const mrb::Irep &root) {
 
 // The count is checked here, as mrbbc_find's check_arity does for the lookup this form skips: a count the callee does not
 // take (or any keyword) stays on dispatch, which raises the ArgumentError.
-int arg_shape_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (n == 15 || k != 0) return -1;
   const DirectProof &p = g_shape_proof;
-  const int m = direct_target_under(sh, c, name, p.disabled, p.no_subclass, p.no_bind);
+  const int m = g_direct_static_sends ? direct_static_target(sh, c, name)
+                                      : direct_target_under(sh, c, name, p.disabled, p.no_subclass, p.no_bind);
   if (m < 0) return -1;
   Params bp;
   if (!body_params(*sh.methods[m], bp) || bp.kd != 0 || bp.kdict) return -1;
   if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;
-  if (!has_blk && bp.rest == 0 && !bp.blk) return -1;
+  if (!g_direct_static_sends && !has_blk && bp.rest == 0 && !bp.blk) return -1;
   return m;
-}
-
-// The direct form of a self send: --direct-static-sends binds every one, otherwise ARG_SHAPES binds the shapes.
-int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n, unsigned k, bool has_blk) {
-  return g_direct_static_sends ? direct_static_target(sh, c, name) : arg_shape_target(sh, c, name, n, k, has_blk);
 }
 
 // The typed native's direct call (typed_direct_prepare): nfcx_shim_<symbol>(ret, self, args...) with each argument unboxed by

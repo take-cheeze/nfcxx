@@ -1,4 +1,4 @@
-# ARG_SHAPES: a self call of a rest method with too few arguments raises the callee's ArgumentError (the direct form binds it).
+# Too few arguments must stay on checked dispatch even with --direct-static-sends.
 class ArgShapeArity
   def need(a, *r)
     a + r.size
