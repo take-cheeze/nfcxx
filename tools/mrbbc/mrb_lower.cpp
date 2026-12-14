@@ -740,7 +740,7 @@ bool word_layout() { return g_value_bytes != 16; }
 // The count of a value word that a register or a frame slot gets (LowerOptions::rc_counts): a call on the word, to put before
 // its store; empty when the lowering does not count.
 std::string rc_count(const std::string &v) {
-  return g_rc_counts && g_value_bytes == 8 ? "(eval (call void &\"mrbbc_rc_inc_word\" " + v + ")) " : std::string();
+  return g_rc_counts && g_value_bytes != 16 ? "(eval (call void &\"mrbbc_rc_inc_word\" " + v + ")) " : std::string();
 }
 // The IR type of a word, and the small integers' range (the runtime's SMALL_MIN and SMALL_MAX).
 std::string i64ty() { return g_pointer_bytes == 8 ? "long" : "long_long"; }
@@ -7478,7 +7478,7 @@ std::string expand_copies(Ctx &c, const std::string &body) {
     }
     for (int k = 0; k < words; ++k) {
       std::string p = c.fresh();
-      if (g_rc_counts && g_value_bytes == 8) out << "  (eval (call void &\"mrbbc_rc_inc_word\" " << vals[static_cast<std::size_t>(k)] << "))\n";
+      if (g_rc_counts && g_value_bytes != 16) out << "  (eval (call void &\"mrbbc_rc_inc_word\" " << vals[static_cast<std::size_t>(k)] << "))\n";
       out << "  (let " << p << " (ptr " << ty << ") (offset " << dst << " " << 8 * k << "))\n";
       out << "  (store " << ty << " " << p << " " << vals[static_cast<std::size_t>(k)] << ")\n";
     }
@@ -7605,7 +7605,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
           const std::string sp = c.fresh(), v = c.fresh();
           out << "    (let " << sp << " (ptr " << w << ") (offset %1 " << i * g_value_bytes << "))\n";
           out << "    (let " << v << " " << w << " (load " << w << " " << sp << "))\n";
-          if (g_rc_counts && g_value_bytes == 8) out << "    (eval (call void &\"mrbbc_rc_inc_word\" " << v << "))\n";
+          if (g_rc_counts && g_value_bytes != 16) out << "    (eval (call void &\"mrbbc_rc_inc_word\" " << v << "))\n";
           out << "    (store " << w << " " << dp << " " << v << ")\n";
         } else {
           out << "    (store " << w << " " << dp << " " << wconst(word_of_tag(kTagNil)) << ")\n";

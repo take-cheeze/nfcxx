@@ -31,11 +31,11 @@ static MV cpx_new(MV re, MV im) {
 /* the parts of a numeric value: a real one is itself and an Integer 0 */
 static void cpx_parts(const MV *v, MV *re, MV *im) {
   if (tag_of(v) == MRBBC_CPX) {
-    *re = cpx_of(v)->re;
-    *im = cpx_of(v)->im;
+    mv_store_counted(re, cpx_of(v)->re);
+    mv_store_counted(im, cpx_of(v)->im);
   } else {
-    *re = *v;
-    *im = int_value(0);
+    mv_store_counted(re, *v);
+    mv_store_counted(im, int_value(0));
   }
 }
 
@@ -348,10 +348,10 @@ static void cpx_abs(MV *dst, const MV *v) {
   mv_store_counted(&r[1], cpx_of(v)->im);
   if (r_zero(&r[0])) {
     r_abs(&r[2], &r[1]);
-    if (tag_of(&r[0]) == MRBBC_FLT && tag_of(&r[1]) != MRBBC_FLT) r[2] = flt_value(num_double(&r[2]));
+    if (tag_of(&r[0]) == MRBBC_FLT && tag_of(&r[1]) != MRBBC_FLT) mv_store_counted(&r[2], flt_value(num_double(&r[2])));
   } else if (r_zero(&r[1])) {
     r_abs(&r[2], &r[0]);
-    if (tag_of(&r[0]) != MRBBC_FLT && tag_of(&r[1]) == MRBBC_FLT) r[2] = flt_value(num_double(&r[2]));
+    if (tag_of(&r[0]) != MRBBC_FLT && tag_of(&r[1]) == MRBBC_FLT) mv_store_counted(&r[2], flt_value(num_double(&r[2])));
   } else {
     mv_store_counted(&r[2], flt_value(rt_hypot(num_double(&r[0]), num_double(&r[1]))));
   }
@@ -437,10 +437,10 @@ RT_SHARED void num_complex_send0(MV *dst, const MV *recv, int m) {
       else mv_store_counted(&r[3], r[0]);
       break;
     case MRBBC_M_ARG:
-      if (cpx) r[3] = flt_value(ruby_atan2(num_double(&r[2]), num_double(&r[1])));
+      if (cpx) mv_store_counted(&r[3], flt_value(ruby_atan2(num_double(&r[2]), num_double(&r[1]))));
       else if (tag_of(&r[0]) == MRBBC_FLT && isnan(flt_of(&r[0]))) mv_store_counted(&r[3], r[0]);
       else if (r_tpositive(&r[0])) r[3] = int_value(0);
-      else r[3] = flt_value(M_PI);
+      else mv_store_counted(&r[3], flt_value(M_PI));
       break;
     case MRBBC_M_ABS2:
       r_mul(&r[3], &r[1], &r[1]);
@@ -515,7 +515,7 @@ void mrbbc_kernel_complex(MV *dst, MV *argv, long argc) {
   }
   mrbbc_gc_enter(&frame, r, 5);
   mv_store_counted(&r[0], argv[1]);
-  r[1] = argc == 2 ? argv[2] : int_value(0);
+  mv_store_counted(&r[1], argc == 2 ? argv[2] : int_value(0));
   /* a Complex argument of an exact-zero imaginary part is its real part */
   if (tag_of(&r[0]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[0])->im)) mv_store_counted(&r[0], cpx_of(&r[0])->re);
   if (tag_of(&r[1]) == MRBBC_CPX && r_exact_zero(&cpx_of(&r[1])->im)) mv_store_counted(&r[1], cpx_of(&r[1])->re);
