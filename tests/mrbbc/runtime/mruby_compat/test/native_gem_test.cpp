@@ -296,6 +296,23 @@ static void entry(MV *ret) {
   /* mrb_get_args with a String, and with a rest parameter */
   s = mrb_funcall(&M, c, "label", 1, mrb_str_new_cstr(&M, "hi"));
   check(RSTRING_LEN(s) == 8 && memcmp(RSTRING_PTR(s), "label:hi", 8) == 0, "label(\"hi\") is \"label:hi\" (S)");
+  /* a borrowed String (mrb_str_new_static): read in place, and a change copies its bytes first */
+  {
+    static const char rom[] = "rom bytes";
+    mrb_value b = mrb_str_new_static(&M, rom, 9);
+    check(RSTRING_PTR(b) == rom && RSTRING_LEN(b) == 9, "mrb_str_new_static keeps the bytes where they are");
+    mrb_value l = mrb_funcall(&M, c, "label", 1, b);
+    check(RSTRING_LEN(l) == 15 && memcmp(RSTRING_PTR(l), "label:rom bytes", 15) == 0, "a borrowed String reads as any other");
+    mrb_str_cat(&M, b, "!", 1);
+    check(RSTRING_LEN(b) == 10 && memcmp(RSTRING_PTR(b), "rom bytes!", 10) == 0 && RSTRING_PTR(b) != rom &&
+              strcmp(rom, "rom bytes") == 0,
+          "appending to a borrowed String copies its bytes and leaves them unchanged");
+    mrb_value b2 = mrb_str_new_static(&M, rom, 9);
+    mrb_str_resize(&M, b2, 3);
+    check(RSTRING_LEN(b2) == 3 && memcmp(RSTRING_PTR(b2), "rom", 3) == 0 && RSTRING_PTR(b2) != rom &&
+              strcmp(rom, "rom bytes") == 0,
+          "resizing a borrowed String copies its bytes first");
+  }
   sum = mrb_funcall(&M, c, "sum", 3, mrb_fixnum_value(1), mrb_fixnum_value(2), mrb_fixnum_value(3));
   check(mrb_fixnum(sum) == 6, "sum(1, 2, 3) is 6 (rest parameter)");
   sum = mrb_funcall(&M, c, "sum", 0);
