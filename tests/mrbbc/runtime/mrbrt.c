@@ -1542,7 +1542,7 @@ static void run_row(MDef *buf, const MDef *d, int i) {
   buf->max = (signed char)info[3];
   buf->kd = flags & 1;
   buf->fast = (flags & 2) != 0;
-  buf->visibility = private_name(buf->name) ? 1 : r->vis;
+  buf->visibility = private_name(buf->name) ? 1 : i < r->split ? r->vis : r->vis2;
 }
 
 static const MDef *hit_def(MHit h, MDef *buf) {
@@ -1603,6 +1603,23 @@ static const MDef *find_def(MDef *d, const char *name, MDef *buf) {
   return find_def_sym(d, name, &sym, buf);
 }
 
+/* The visibilities of to, the rows from..from + to->n of from (to may be from, whose n is still its old one). */
+static void run_vis(MRun *to, const MRun *from, int first) {
+  const int split = from->split > first ? from->split - first : 0;
+  const uint8_t lo = from->vis, hi = from->vis2;
+  if (split == 0) {
+    to->vis = to->vis2 = hi;
+    to->split = 0;
+  } else if (split >= to->n - (to == from ? first : 0)) {
+    to->vis = to->vis2 = lo;
+    to->split = 0;
+  } else {
+    to->vis = lo;
+    to->vis2 = hi;
+    to->split = (uint16_t)split;
+  }
+}
+
 /* Takes row i out of run r, keeping the list's order: r keeps the rows after it, then m (the row's own entry, unless NULL),
  * then a run of the rows before it. r stays in its list, so the new nodes are reachable before the next allocation. */
 static void run_cut(MDef *d, int i, MDef *m) {
@@ -1633,12 +1650,13 @@ static void run_cut(MDef *d, int i, MDef *m) {
     low->names = r->names;
     low->info = r->info;
     low->n = i;
-    low->vis = r->vis;
+    run_vis(low, r, 0);
     low->next = *at;
     *at = (MDef *)low;
   }
   {
     MRun *r = (MRun *)d;
+    run_vis(r, r, i + 1);
     r->names += i + 1;
     r->info += 4 * (size_t)(i + 1);
     r->n -= i + 1;
@@ -1987,8 +2005,14 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
   /* Compare starts inside the new slice's backing arrays. Adjacent independent arrays cannot be traversed as one. */
   if (*head != NULL && HDR(*head)->kind == GC_RUN) {
     r = (MRun *)*head;
-    if (r->n > 0 && r->n <= start && r->vis == vis && n <= INT_MAX - r->n &&
+    /* a second visibility (rows past split) when the run has one so far */
+    if (r->n > 0 && r->n <= start && (r->vis2 == vis || (r->split == 0 && r->n <= UINT16_MAX)) && n <= INT_MAX - r->n &&
         r->names == names - r->n && r->info == info - 4 * (size_t)r->n) {
+      if (r->vis2 != vis) {
+        r->vis = r->vis2;
+        r->vis2 = (uint8_t)vis;
+        r->split = (uint16_t)r->n;
+      }
       r->n += (int)n;
       meth_epoch++;
       return;
@@ -1999,7 +2023,8 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
   r->names = names;
   r->info = info;
   r->n = (int)n;
-  r->vis = vis;
+  r->vis = r->vis2 = (uint8_t)vis;
+  r->split = 0;
   r->next = *head;
   *head = (MDef *)r;
 }
