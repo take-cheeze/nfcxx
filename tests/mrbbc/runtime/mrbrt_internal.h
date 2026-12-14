@@ -164,7 +164,7 @@ static inline void hdr_rc_dec(GCHdr *h) {
 enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
-       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN };
+       GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN, GC_NRUN };
 /* mark (optional): the collector calls it with data while it marks, so the payload can mark the values it holds */
 typedef struct MForeign { const void *domain; void *data; void (*release)(void *); void (*mark)(void *); } MForeign;
 
@@ -292,6 +292,15 @@ typedef struct MRun {
   const unsigned char *info;
   int n, vis;
 } MRun;
+
+/* A run of a native gem's static method table (mrbbc_def_rows), as MRun is of a def table: row i at rows + i * fmt->stride is
+ * the method id_base + i. Told apart by its GCHdr kind (GC_NRUN). */
+typedef struct MNRun {
+  struct MDef *next;
+  const MrbbcRowFormat *fmt;
+  const char *rows;
+  int n, id_base;
+} MNRun;
 
 typedef struct MIvar {
   const char *name;
