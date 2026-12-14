@@ -20095,8 +20095,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   }
   if (sh.param_shapes) param_shapes_data(sh);
   if (sh.sinit_used) esc_sinit_data(sh);
-  if (!sh.sym_id_items.empty()) number_sym_ids(sh);
+  // (static names first: the def names it adds become ROM symbols too; number_sym_ids's call still goes first in mrb_irep_0)
   if (g_static_dyn_sends) static_names_table(sh);
+  if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
   emit_name_items(sh, "mrbbc_defn", sh.def_names);
   if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);
