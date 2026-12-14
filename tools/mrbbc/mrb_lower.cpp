@@ -514,6 +514,11 @@ void set_module_options(const LowerOptions &options) {
 // `return` in it leaves), and a method has %4 the keyword flag (1 when the call gave keyword arguments). The registers are
 // numbered from kFirstReg.
 constexpr int kFirstReg = 6;
+// A method's function takes the count and the keyword flag in one word, %5 = argc << 2 | kw (pack_method_calls), so its
+// parameters are four and none is passed on the stack; its body unpacks them into %3 and %4.
+constexpr const char *kMethodParams = " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\")))"
+                                      " (param %5 \"argc_kw\" long)";
+constexpr const char *kMethodCount = "  (let %3 long (cshr long %5 (const int 2)))\n  (let %4 long (and long %5 (const long 3)))\n";
 // The deepest block the lowering takes (the runtime's MRBBC_MAX_DEPTH: a closure keeps that many frames), and a block's
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
 constexpr long kMaxDepth = 16;
@@ -6565,9 +6570,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
           << (c.enter_shape | (static_cast<unsigned long>(n) << 22)) << ")))\n";
       out << "    (set " << c.enter_given << " " << full << ")))\n";
     } else if (c.frame_in_gcf) {
-      const std::string sh2 = c.fresh(), ak = c.fresh();
-      out << "  (let " << sh2 << " long (wshl long %3 (const int 2)))\n  (let " << ak << " long (or long " << sh2 << " %4))\n";
-      out << "  (let " << c.enter_given << " long (call long &\"mrbbc_method_enter_bind4\" $\"gcf\" %1 " << ak << " (const long "
+      out << "  (let " << c.enter_given << " long (call long &\"mrbbc_method_enter_bind4\" $\"gcf\" %1 %5 (const long "
           << (c.enter_shape | (static_cast<unsigned long>(n) << 22)) << ")))\n";
     } else {
       out << "  (eval (call void &\"mrbbc_method_enter\" $\"gcf\" $\"frame\" (const long " << n << ") %1))\n";
@@ -17379,8 +17382,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
   std::ostringstream fn;
   fn << "(function \"" << fname << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))";
   if (kind == Kind::Method) {
-    fn << " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\"))) (param %3 \"argc\" long)"
-       << " (param %4 \"kw\" long)";
+    fn << kMethodParams;
   } else if (kind == Kind::Class) {
     fn << " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\")))";
   } else if (kind == Kind::Block) {
@@ -17412,6 +17414,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       if (ch->parent == nullptr && ch->ens) fn << "  (slot \"esave_" << ch->tag << "\" (struct \"MV\") " << 352 + kV() << " 8)\n";
     }
   }
+  if (kind == Kind::Method) fn << kMethodCount;
   fn << body << ")\n";
   sh.functions += fn.str();
 
@@ -17517,12 +17520,11 @@ void lower_accessor(Shared &sh, int id) {
   const std::string ivar = sym_arg(sh, acc.first);
   std::ostringstream fn;
   fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
-     << " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\"))) (param %3 \"argc\" long)"
-     << " (param %4 \"kw\" long))\n";
+     << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
   if (acc.second) {
-    fn << "  (let %5 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
-       << "  (eval (call void &\"" << sym_fn("mrbbc_setiv") << "\" %1 " << ivar << " %5))\n";
+    fn << "  (let %6 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
+       << "  (eval (call void &\"" << sym_fn("mrbbc_setiv") << "\" %1 " << ivar << " %6))\n";
   }
   fn << "  (eval (call void &\"" << sym_fn("mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n  (return))\n";
   sh.functions += fn.str();
@@ -17533,8 +17535,7 @@ void lower_accessor(Shared &sh, int id) {
 void lower_dyn_accessor(Shared &sh, int id, bool writer) {
   std::ostringstream fn;
   fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
-     << " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\"))) (param %3 \"argc\" long)"
-     << " (param %4 \"kw\" long))\n";
+     << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
   fn << "  (eval (call void &\"mrbbc_dyn_attr_call\" %0 %1 (const int " << (writer ? 1 : 0) << ")))\n  (return))\n";
   sh.functions += fn.str();
@@ -17545,10 +17546,9 @@ void lower_dyn_accessor(Shared &sh, int id, bool writer) {
 void lower_dm_body(Shared &sh, int id) {
   std::ostringstream fn;
   fn << "(function \"mrb_m" << id << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
-     << " (param %1 \"argv\" (ptr (struct \"MV\"))) (param %2 \"blk\" (ptr (struct \"MV\"))) (param %3 \"argc\" long)"
-     << " (param %4 \"kw\" long))\n";
+     << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
-  fn << "  (eval (call void &\"mrbbc_dm_call\" %0 %1 %2 %3 %4))\n  (return))\n";
+  fn << kMethodCount << "  (eval (call void &\"mrbbc_dm_call\" %0 %1 %2 %3 %4))\n  (return))\n";
   sh.functions += fn.str();
 }
 
@@ -18373,13 +18373,15 @@ static std::string world_enter_hooks(const std::string &text) {
     std::size_t body = text.find('\n', at);
     const bool second = text.compare(end, 3, "_y\"") == 0;
     if (end == digits || end >= text.size() || (text[end] != '"' && !second) || body == std::string::npos ||
-        text.find("(param %4 \"kw\" long)", at) > body) {
+        text.find("(param %5 \"argc_kw\" long)", at) > body) {
       out.append(text, from, at + head.size() - from);
       from = at + head.size();
       continue;
     }
     ++body;
     while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+    // (after kMethodCount's lets, which give the count and the flag)
+    while (text.compare(body, 10, "  (let %3 ") == 0 || text.compare(body, 10, "  (let %4 ") == 0) body = text.find('\n', body) + 1;
     out.append(text, from, body - from);
     out += "  (eval (call void &\"mrbbc_world_enter_call\" (const int " + text.substr(digits, end - digits) +
            ") %1 %2 %3 %4))\n";
@@ -18442,6 +18444,80 @@ void spec_lower_entries(Shared &sh) {
     lower_irep(sh, *method_body(sh, m), "mrb_m" + std::to_string(m) + "_t" + std::to_string(k), Kind::Method);
     sh.spec.seed_irep = nullptr;
   }
+}
+
+// The calls of a method's function (mrb_m<N> and its _y and _t<K> entries) pass the count and the keyword flag as one word
+// (kMethodParams): two constants fold into one, and other operands are packed by two lets before the call's line, in
+// registers past any the lowering numbers (%95000 up).
+static std::string pack_method_calls(const std::string &text) {
+  static const std::string head = "(call void &\"mrb_m";
+  auto method_name = [](const std::string &n) {
+    std::size_t i = 0;
+    while (i < n.size() && std::isdigit(static_cast<unsigned char>(n[i]))) ++i;
+    if (i == 0) return false;
+    if (i == n.size()) return true;
+    if (n.compare(i, std::string::npos, "_y") == 0) return true;
+    if (n.compare(i, 2, "_t") != 0 || i + 2 == n.size()) return false;
+    for (std::size_t j = i + 2; j < n.size(); ++j)
+      if (!std::isdigit(static_cast<unsigned char>(n[j]))) return false;
+    return true;
+  };
+  auto const_long = [](const std::string &op, long long &v) {
+    static const std::string k = "(const long ";
+    if (op.compare(0, k.size(), k) != 0 || op.back() != ')') return false;
+    const std::string d = op.substr(k.size(), op.size() - k.size() - 1);
+    if (d.empty() || d.find_first_not_of("-0123456789") != std::string::npos) return false;
+    v = std::stoll(d);
+    return true;
+  };
+  long reg = 95000;
+  std::string out;
+  out.reserve(text.size());
+  std::istringstream in(text);
+  std::string line;
+  while (std::getline(in, line)) {
+    std::string pre;
+    for (std::size_t at = line.find(head); at != std::string::npos; at = line.find(head, at + 1)) {
+      const std::size_t name_at = at + head.size() - 5, name_end = line.find('"', name_at);
+      if (name_end == std::string::npos || !method_name(line.substr(name_at + 5, name_end - name_at - 5))) continue;
+      std::vector<std::pair<std::size_t, std::size_t>> ops;  // each operand's start and length
+      std::size_t i = name_end + 1;
+      for (;;) {
+        while (i < line.size() && line[i] == ' ') ++i;
+        if (i >= line.size() || line[i] == ')') break;
+        const std::size_t b = i;
+        int depth = 0;
+        for (; i < line.size(); ++i) {
+          if (line[i] == '(') ++depth;
+          else if (line[i] == ')') {
+            if (depth == 0) break;
+            if (--depth == 0) { ++i; break; }
+          } else if (line[i] == ' ' && depth == 0) break;
+        }
+        ops.emplace_back(b, i - b);
+      }
+      if (ops.size() != 5) continue;
+      const std::string argc = line.substr(ops[3].first, ops[3].second), kw = line.substr(ops[4].first, ops[4].second);
+      long long a = 0, k = 0;
+      std::string packed;
+      if (const_long(argc, a) && const_long(kw, k)) {
+        packed = "(const long " + std::to_string(a * 4 + k) + ")";
+      } else {
+        for (const std::string &op : {argc, kw}) {
+          if (op[0] == '%' && line.find("(let " + op + " ") != std::string::npos)
+            throw std::runtime_error("malformed: a method call's count is defined on its own line: " + line);
+        }
+        const std::string r1 = "%" + std::to_string(reg++), r2 = "%" + std::to_string(reg++);
+        pre += "  (let " + r1 + " long (wshl long " + argc + " (const int 2)))\n  (let " + r2 + " long (or long " + r1 + " " + kw + "))\n";
+        packed = r2;
+      }
+      line.replace(ops[3].first, ops[4].first + ops[4].second - ops[3].first, packed);
+    }
+    out += pre;
+    out += line;
+    out += '\n';
+  }
+  return out;
 }
 
 std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options) {
@@ -18628,14 +18704,16 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     uc << "(function \"mrbbc_user_call_kw\" (ret void) (params (param %0 \"id\" int)"
        << " (param %1 \"ret\" (ptr (struct \"MV\"))) (param %2 \"argv\" (ptr (struct \"MV\")))"
        << " (param %3 \"blk\" (ptr (struct \"MV\"))) (param %4 \"argc\" long) (param %5 \"kw\" long))\n";
+    // the methods take the count and the flag in one word (kMethodParams)
+    uc << "  (let %6 long (wshl long %4 (const int 2)))\n  (let %7 long (or long %6 %5))\n";
     // split in halves, as mrbbc_user_call's branches are
-    int temp = 6;
+    int temp = 8;
     std::function<void(std::size_t, std::size_t)> split = [&](std::size_t lo, std::size_t hi) {
       if (options.flat_dispatch || hi - lo <= 4) {
         for (std::size_t m = lo; m < hi; ++m) {
           const std::string hit = "%" + std::to_string(temp++);
           uc << "  (let " << hit << " bool (eq int %0 (const int " << m << ")))\n";
-          uc << "  (if " << hit << " (then " << method_call(sh, static_cast<int>(m), "%2", "%1 %2 %3 %4 %5") << " (return)))\n";
+          uc << "  (if " << hit << " (then " << method_call(sh, static_cast<int>(m), "%2", "%1 %2 %3 %7") << " (return)))\n";
         }
         return;
       }
@@ -18777,6 +18855,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
+  sh.functions = pack_method_calls(sh.functions);
   if (options.direct_static_sends) std::fprintf(stderr, "direct_static_sends: %zu sends bound direct\n", g_direct_sites.size());
   std::ostringstream out;
   out << "(ir-module \"" << source_name
