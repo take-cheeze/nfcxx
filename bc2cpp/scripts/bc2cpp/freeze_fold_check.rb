@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 
 # FREEZE_FOLD: `nil?`, `is_a?`, `kind_of?` and `frozen?` whose answer the
-# NumericFlow class set proves are emitted as a bool. BC2CPP_FREEZE_FOLD=1 turns it on; unset or 0 emits the send as before.
+# NumericFlow class set proves are emitted as a bool. On by default; BC2CPP_FREEZE_FOLD=0 emits the send as before.
 #
 # 1. Host (CRuby, no mrbc): the frozen? mask rule on a hand-built frozen table shape, with the kernel audit stubbed.
 #    A table bit or nil folds to true; an unfrozen class bit, an Integer, or a mix with OTHER keeps the send.
@@ -94,7 +94,7 @@ puts '== gate (host)'
 previous = ENV.fetch('BC2CPP_FREEZE_FOLD', nil)
 begin
   ENV.delete('BC2CPP_FREEZE_FOLD')
-  suite.check('unset: the fold is off', !cg.freeze_fold_enabled?)
+  suite.check('unset: the fold is on', cg.freeze_fold_enabled?)
   ENV['BC2CPP_FREEZE_FOLD'] = '0'
   suite.check('0: the fold is off', !cg.freeze_fold_enabled?)
   ENV['BC2CPP_FREEZE_FOLD'] = '1'
