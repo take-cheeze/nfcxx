@@ -2184,8 +2184,9 @@ void emit_ivar_epoch_check(Ctx &c, const std::string &ic, long epoch_off, long e
 }
 
 // GETIV at a site with the inline-cache cell ic (mrbbc_getiv_ic). In the word layouts the cell's hit is read here: self's
-// word at offset 0, a nonzero epoch equal to the runtime's (through the pointer the cell keeps), and the value is the node's
-// val; the offsets are the runtime's IvarIC and MIvar (mrbrt.c checks them). Anything else, and the 16-byte layout, calls.
+// word at offset 0, a nonzero epoch equal to the runtime's (through the pointer the cell keeps), and the value is the word the
+// cell's node points to (an unboxed Float's double 8 bytes past it); the offsets are the runtime's IvarIC and IvSlot (mrbrt.c
+// checks them). Anything else, and the 16-byte layout, calls.
 // give: the reader is a Float operator (lower_irep's getiv_site, fret_site): an instance variable that holds an unboxed
 // Float (MRBBC_W_FLTIV, "Floats across calls") gives its double (mrbbc_fret_give) and leaves dst. Otherwise such a node is
 // read by the runtime's path, which boxes the Float into the node first.
@@ -2198,7 +2199,7 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
     return;
   }
   const long P = g_pointer_bytes, W = g_value_bytes;
-  const long node_off = (W + P - 1) / P * P, epoch_off = node_off + P, eptr_off = node_off + 2 * P, val_off = (P + W - 1) / W * W;
+  const long node_off = (W + P - 1) / P * P, epoch_off = node_off + P, eptr_off = node_off + 2 * P, val_off = 0;
   const std::string w = wty();
   const std::string sw = load_word(c, self);
   // a hit jumps past the call (no flag to set and test again)
@@ -2222,7 +2223,7 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
     c.line("      (let " + isf + " bool (eq " + w + " " + v + " (const " + w + " 8)))");
     if (give) {
       const std::string fp = c.fresh(), fd = c.fresh();
-      c.line("      (if " + isf + " (then (let " + fp + " (ptr double) (offset " + node + " " + std::to_string(4 * P) + "))");
+      c.line("      (if " + isf + " (then (let " + fp + " (ptr double) (offset " + node + " 8))");
       c.line("        (let " + fd + " double (load double " + fp + ")) " + fret_give_ir(fd));
       c.line("        (goto " + done + ")))");
     }
@@ -2247,7 +2248,7 @@ void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const st
     return;
   }
   const long P = g_pointer_bytes, W = g_value_bytes;
-  const long node_off = (W + P - 1) / P * P, epoch_off = node_off + P, eptr_off = node_off + 2 * P, val_off = (P + W - 1) / W * W;
+  const long node_off = (W + P - 1) / P * P, epoch_off = node_off + P, eptr_off = node_off + 2 * P, val_off = 0;
   const std::string w = wty();
   const std::string sw = load_word(c, self);
   const std::string done = done_label(c);
