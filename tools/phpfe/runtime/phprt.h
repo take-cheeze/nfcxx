@@ -87,6 +87,7 @@ void phprt_str(PV *dst, const char *bytes, int64_t len);
 void phprt_assign(PV *dst, const PV *src);
 /* The temporary DST gets the value of SRC (DST is overwritten, never written through). */
 void phprt_copy(PV *dst, const PV *src);
+void phprt_move(PV *dst, PV *src);  /* a temporary's value moves to dst; src is left undefined */
 
 /* References. phprt_assign_ref is `$dst = &$src` for the places DST and SRC (SRC becomes a reference when it is not;
  * DST stops being a holder of what it held). phprt_make_ref puts in the temporary SLOT a reference to the place TARGET

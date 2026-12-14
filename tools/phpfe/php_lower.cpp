@@ -896,7 +896,7 @@ class Fn {
     if (needs_symtab_) symtab_ = cv("\1symtab");
     scanning_ = false;
     ntmp_cur_ = ntmp_max_ = 0;
-    if (unbox) unbox_vars(body);
+    unbox_vars(body, unbox);
 
     // the file and its strict_types, for errors and the builtins
     at_file();
@@ -943,6 +943,9 @@ class Fn {
     const std::string fn = c_int(n);
     for (size_t at = text.find(kFrameN); at != std::string::npos; at = text.find(kFrameN, at + fn.size()))
       text.replace(at, std::strlen(kFrameN), fn);
+    const std::string nt = c_int(ntmp_max_);
+    for (size_t at = text.find(kTempsN); at != std::string::npos; at = text.find(kTempsN, at + nt.size()))
+      text.replace(at, std::strlen(kTempsN), nt);
     out << text << ")\n";
     return out.str();
   }
@@ -1104,6 +1107,7 @@ class Fn {
   std::map<std::string, int> cv_;
   int ncv_ = 0;
   static constexpr const char *kFrameN = "@FRAME_N@";
+  static constexpr const char *kTempsN = "@TEMPS_N@";  // the temporaries of the frame, when the variables need no release
   int ntmp_cur_ = 0, ntmp_max_ = 0;
   int ntmp_hw_ = 0;  // the temporaries an expression statement used: [its start, ntmp_hw_)
   int labels_ = 0;
@@ -1680,6 +1684,7 @@ class Fn {
   };
   std::map<int, Unboxed> ub_;
   bool ub_active_ = false;  // the function's code may use unboxed values
+  bool scalar_only_ = false;  // every variable of the function holds a scalar (see unbox_vars)
   int ub_next_ = 1 << 24;   // the pseudo frame indices of temporaries and constants
   int ub_scratch_ = 0;      // scratch values a line needs at most
 
@@ -2075,11 +2080,12 @@ class Fn {
     return U_ANY;
   }
 
-  void unbox_vars(const std::vector<const Value *> &body) {
+  // The analysis runs for every function (scalar_only_ needs it); the registers are made only when regs (--unbox).
+  void unbox_vars(const std::vector<const Value *> &body, bool regs) {
+    scalar_only_ = false;
     if (d_->kind == FnDecl::Main || d_->generator || needs_symtab_) return;
     for (const Value *s : body) ub_walk(*s);
     if (!ub_ok_) return;
-    ub_active_ = true;
     for (const FnDecl::Use &u : d_->uses) ub_bad_.insert(u.name);
     ub_bad_.insert("this");
     if (d_->params)
@@ -2114,6 +2120,12 @@ class Fn {
         }
       }
     }
+    // every variable holds a scalar (or nothing): a function's return releases only its temporaries
+    scalar_only_ = !names_func_args(d_->stmts);
+    for (const auto &kv : cv_)
+      if (ub_bad_.count(kv.first)) scalar_only_ = false;
+    if (!regs) return;
+    ub_active_ = true;
     for (const auto &kv : cv_) {
       if (ub_bad_.count(kv.first)) continue;
       Unboxed u{reg(), reg(), reg(), 0};
@@ -2392,7 +2404,14 @@ class Fn {
   // code, whose variables are the globals), then return. The frame's size is known once the body is done: the
   // placeholder is replaced then.
   void epilogue() {
-    if (d_->kind != FnDecl::Main) line("(eval (call void &\"phprt_frame_release\" $\"frame\" " + std::string(kFrameN) + "))");
+    if (d_->kind != FnDecl::Main) {
+      if (scalar_only_) {  // the variables are scalars: only the temporaries (after the variables) can hold arrays and references
+        std::string r = reg();
+        line("(let " + r + " " + kPV + " (offset $\"frame\" " + std::to_string(ncv_ * 16) + "))");
+        call("phprt_frame_release", {r, kTempsN});
+      } else
+        line("(eval (call void &\"phprt_frame_release\" $\"frame\" " + std::string(kFrameN) + "))");
+    }
     line("(return)");
   }
 
@@ -3960,7 +3979,9 @@ class Fn {
         }
       } else {
         int v = fresh(a);
-        call("phprt_copy", {P(base + static_cast<int>(i)), P(v)});
+        // a temporary of the caller's frame is used once: its value moves into the argument
+        if (v >= ncv_ && v < kCallBase && !ub_.count(v)) call("phprt_move", {P(base + static_cast<int>(i)), P(v)});
+        else call("phprt_copy", {P(base + static_cast<int>(i)), P(v)});
       }
       ntmp_cur_ = save;
     }
