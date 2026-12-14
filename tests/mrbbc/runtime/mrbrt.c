@@ -1461,7 +1461,16 @@ static size_t lookup_slot(const void *a, const char *b, size_t size) {
 }
 
 
-static int is_run(const MDef *d) { return HDR(d)->kind == GC_RUN; }
+static int is_run(const MDef *d) { return HDR(d)->kind == GC_RUN || HDR(d)->kind == GC_NRUN; }
+
+/* a run's row count and the name of its row i (a def table's MRun or a native table's MNRun) */
+static int run_len(const MDef *d) { return HDR(d)->kind == GC_RUN ? ((const MRun *)d)->n : ((const MNRun *)d)->n; }
+static const char *nrun_name(const MNRun *r, int i) {
+  return r->fmt->names[*(const long *)(const void *)(r->rows + (size_t)i * r->fmt->stride + r->fmt->key_off)];
+}
+static const char *run_name(const MDef *d, int i) {
+  return HDR(d)->kind == GC_RUN ? ((const MRun *)d)->names[i] : nrun_name((const MNRun *)d, i);
+}
 
 /* the names whose methods are private wherever they are defined */
 static int private_name(const char *name) {
@@ -1469,11 +1478,31 @@ static int private_name(const char *name) {
   return name[0] == 'r' && strcmp(name, "respond_to_missing?") == 0;
 }
 
-/* row i of run r as the entry add_def would have made for it (see mrbbc_def_table) */
-static void run_row(MDef *buf, const MRun *r, int i) {
-  const unsigned char *info = r->info + 4 * (size_t)i;
-  const int w = info[0] | info[1] << 8, flags = w >> 14;
+/* row i of run d as the entry add_def would have made for it (see mrbbc_def_table and mrbbc_def_rows) */
+static void run_row(MDef *buf, const MDef *d, int i) {
+  const MRun *r = (const MRun *)d;
+  const unsigned char *info;
+  int w, flags;
   memset(buf, 0, sizeof *buf);
+  buf->proc = nil_value();
+  buf->dm_sym = -1;
+#if !MRBBC_SMALL_SYMBOLS
+  buf->sym = -1;
+#endif
+  if (HDR(d)->kind == GC_NRUN) {
+    const MNRun *nr = (const MNRun *)d;
+    long mn, mx;  /* (MDef's min and max are narrower on a small target) */
+    buf->name = nrun_name(nr, i);
+    buf->id = nr->id_base + i;
+    nr->fmt->shape(nr->rows + (size_t)i * nr->fmt->stride, &mn, &mx);
+    buf->min = mn;
+    buf->max = mx;
+    buf->visibility = private_name(buf->name) ? 1 : 0;
+    return;
+  }
+  info = r->info + 4 * (size_t)i;
+  w = info[0] | info[1] << 8;
+  flags = w >> 14;
   buf->name = r->names[i];
 #if !MRBBC_SMALL_SYMBOLS
   buf->sym = -1;
@@ -1484,18 +1513,16 @@ static void run_row(MDef *buf, const MRun *r, int i) {
   buf->kd = flags & 1;
   buf->fast = (flags & 2) != 0;
   buf->visibility = private_name(buf->name) ? 1 : r->vis;
-  buf->proc = nil_value();
-  buf->dm_sym = -1;
 }
 
 static const MDef *hit_def(MHit h, MDef *buf) {
   if (h.node == NULL) return NULL;
   if (h.row < 0) return h.node;
-  run_row(buf, (const MRun *)h.node, h.row);
+  run_row(buf, h.node, h.row);
   return buf;
 }
 
-static const char *hit_name(MHit h) { return h.row < 0 ? h.node->name : ((const MRun *)h.node)->names[h.row]; }
+static const char *hit_name(MHit h) { return h.row < 0 ? h.node->name : run_name(h.node, h.row); }
 
 /* The entry of the name in the list d (a list holds a name once). An MDef matches by its name's address, else by the name's
  * interned id, looked up on the first MDef that needs it and kept in *sym (-2 before that), so a walk over a chain of
@@ -1503,11 +1530,24 @@ static const char *hit_name(MHit h) { return h.row < 0 ? h.node->name : ((const 
 static MHit find_hit(MDef *d, const char *name, long *sym) {
   MHit h = {NULL, -1};
   for (; d != NULL; d = d->next) {
-    if (is_run(d)) {
+    if (HDR(d)->kind == GC_RUN) {
       const MRun *r = (const MRun *)d;
       int i;
       for (i = r->n; i-- > 0;) {
         const char *n = r->names[i];
+        if (n == name || (n[0] == name[0] && strcmp(n, name) == 0)) {
+          h.node = d;
+          h.row = i;
+          return h;
+        }
+      }
+      continue;
+    }
+    if (HDR(d)->kind == GC_NRUN) {
+      const MNRun *r = (const MNRun *)d;
+      int i;
+      for (i = r->n; i-- > 0;) {
+        const char *n = nrun_name(r, i);
         if (n == name || (n[0] == name[0] && strcmp(n, name) == 0)) {
           h.node = d;
           h.row = i;
@@ -1540,15 +1580,31 @@ static const MDef *find_def(MDef *d, const char *name, MDef *buf) {
 
 /* Takes row i out of run r, keeping the list's order: r keeps the rows after it, then m (the row's own entry, unless NULL),
  * then a run of the rows before it. r stays in its list, so the new nodes are reachable before the next allocation. */
-static void run_cut(MRun *r, int i, MDef *m) {
-  MDef **at = &r->next;
+static void run_cut(MDef *d, int i, MDef *m) {
+  MDef **at = &d->next;
   if (m != NULL) {
-    m->next = r->next;
-    r->next = m;
+    m->next = d->next;
+    d->next = m;
     at = &m->next;
   }
+  if (HDR(d)->kind == GC_NRUN) {
+    MNRun *r = (MNRun *)d;
+    if (i > 0) {
+      MNRun *low = gc_alloc(GC_NRUN, sizeof *low);
+      low->fmt = r->fmt;
+      low->rows = r->rows;
+      low->n = i;
+      low->id_base = r->id_base;
+      low->next = *at;
+      *at = (MDef *)low;
+    }
+    r->rows += (size_t)(i + 1) * r->fmt->stride;
+    r->id_base += i + 1;
+    r->n -= i + 1;
+    return;
+  }
   if (i > 0) {
-    MRun *low = gc_alloc(GC_RUN, sizeof *low);
+    MRun *r = (MRun *)d, *low = gc_alloc(GC_RUN, sizeof *low);
     low->names = r->names;
     low->info = r->info;
     low->n = i;
@@ -1556,9 +1612,12 @@ static void run_cut(MRun *r, int i, MDef *m) {
     low->next = *at;
     *at = (MDef *)low;
   }
-  r->names += i + 1;
-  r->info += 4 * (size_t)(i + 1);
-  r->n -= i + 1;
+  {
+    MRun *r = (MRun *)d;
+    r->names += i + 1;
+    r->info += 4 * (size_t)(i + 1);
+    r->n -= i + 1;
+  }
 }
 
 /* Defines the name on the list (a redefinition takes the place of the name's entry, a run's row included, so the list holds
@@ -1579,7 +1638,7 @@ static MDef *add_def(MDef **head, const char *name, int id, long min, long max, 
   } else {
     d = gc_alloc(GC_DEF, sizeof *d);
     if (h.node != NULL) {
-      run_cut((MRun *)h.node, h.row, d);
+      run_cut(h.node, h.row, d);
     } else {
       d->next = *head;
       *head = d;
@@ -1615,9 +1674,9 @@ static const MDef *def_step(const MDef **at, int *done, MDef *buf) {
       return d;
     }
     {
-      const MRun *r = (const MRun *)d;
-      if (*done < r->n) {
-        run_row(buf, r, r->n - 1 - (*done)++);
+      const int n = run_len(d);
+      if (*done < n) {
+        run_row(buf, d, n - 1 - (*done)++);
         return buf;
       }
     }
@@ -1639,11 +1698,11 @@ static MDef *own_def(MDef **head, const char *name) {
   long id = intern(hit_name(h)); /* before gc_alloc: nothing holds d until run_cut links it */
 #endif
   d = gc_alloc(GC_DEF, sizeof *d);
-  run_row(d, (const MRun *)h.node, h.row);
+  run_row(d, h.node, h.row);
 #if !MRBBC_SMALL_SYMBOLS
   d->sym = id;
 #endif
-  run_cut((MRun *)h.node, h.row, d);
+  run_cut(h.node, h.row, d);
   return d;
 }
 
@@ -1911,7 +1970,7 @@ void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long m
 static void add_run(MDef **head, const char *const *names, const unsigned char *info, long start, long n, int vis) {
   MRun *r;
   /* Compare starts inside the new slice's backing arrays. Adjacent independent arrays cannot be traversed as one. */
-  if (*head != NULL && is_run(*head)) {
+  if (*head != NULL && HDR(*head)->kind == GC_RUN) {
     r = (MRun *)*head;
     if (r->n > 0 && r->n <= start && r->vis == vis && n <= INT_MAX - r->n &&
         r->names == names - r->n && r->info == info - 4 * (size_t)r->n) {
@@ -1997,6 +2056,62 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
 
 void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned char *info, long n, const MV *mode, int how) {
   mrbbc_def_table_slice(cls, names, info, 0, n, mode, how);
+}
+
+void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, const void *rows, long n, int id_base) {
+  const char *row = rows;
+  MDef **list;
+  MClass *owner = NULL;
+  int kind = OWNER_INSTANCE;
+  long from = 0, i, j;
+  if (n <= 0) return;
+  if (!singleton) {
+    if (tag_of(target) != MRBBC_CLS) mrbbc_raise("TypeError", "a method is defined on a class");
+    owner = cls_of(target);
+    list = &owner->defs;
+  } else if (tag_of(target) == MRBBC_CLS) {
+    owner = cls_of(target);
+    kind = OWNER_CLASS_SINGLETON;
+    list = &owner->sdefs;
+  } else if (tag_of(target) == MRBBC_OBJ) {
+    kind = OWNER_OBJECT_SINGLETON;
+    list = &obj_of(target)->sdefs;
+  } else {
+    mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
+  }
+  check_mutable(target);
+  /* as add_rows: a name the list or an earlier row has is a redefinition (add_def), so the list keeps one entry per name */
+  for (i = 0; i <= n; i++) {
+    MNRun probe;
+    const char *name = NULL;
+    int again = 0;
+    if (i < n) {
+      long sym = -2;
+      probe.fmt = fmt;
+      probe.rows = row;
+      name = nrun_name(&probe, (int)i);
+      again = find_hit(*list, name, &sym).node != NULL;
+      for (j = from; j < i && !again; j++) again = strcmp(nrun_name(&probe, (int)j), name) == 0;
+      if (!again) continue;
+    }
+    if (i > from) {
+      MNRun *r = gc_alloc(GC_NRUN, sizeof *r);
+      meth_epoch++;
+      r->fmt = fmt;
+      r->rows = row + (size_t)from * fmt->stride;
+      r->n = (int)(i - from);
+      r->id_base = id_base + (int)from;
+      r->next = *list;
+      *list = (MDef *)r;
+    }
+    if (i < n) {
+      long min = 0, max = 0;
+      fmt->shape(row + (size_t)i * fmt->stride, &min, &max);
+      add_def(list, name, id_base + (int)i, min, max, 0);
+    }
+    from = i + 1;
+  }
+  for (i = 0; i < n; i++) set_owner(id_base + (int)i, owner, kind);
 }
 
 /* A straight run of literal loads (the lowering's lit_run), on the frame's registers r as the VM does them; tmp is a GC-rooted
@@ -2123,7 +2238,7 @@ static int remove_def(MDef **head, const char *name) {
   if (h.node == NULL) return 0;
   meth_epoch++;
   if (h.row >= 0) {
-    run_cut((MRun *)h.node, h.row, NULL);
+    run_cut(h.node, h.row, NULL);
     return 1;
   }
   while (*at != h.node) at = &(*at)->next;
@@ -22311,7 +22426,7 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
 #define GC_TOMB ((void *)1)
 
 /* the kinds the collector counts (kind_allocs, kind_freed); a kind past them is counted with none */
-#define GC_KIND_LIMIT (GC_RUN + 1)
+#define GC_KIND_LIMIT (GC_NRUN + 1)
 #if !MRBBC_GC_WALK
 static GCHdr *all_objects = NULL;
 #endif
@@ -23182,6 +23297,7 @@ static void traverse(const void *p) {
       mark_obj(((const MDef *)p)->next);
       break;
     case GC_RUN: mark_obj(((const MRun *)p)->next); break;
+    case GC_NRUN: mark_obj(((const MNRun *)p)->next); break;
     case GC_CLS: {
       const MClass *c = p;
       const MConst *e;
@@ -24031,7 +24147,8 @@ long *mrbbc_stk_counter(void) { return &stk_moves; }
  * total is every byte the objects took, peak the most at once (headers and owned buffers included). */
 static void gc_report(void) {
   static const char *const kinds[GC_KIND_LIMIT] = {"?", "str", "ary", "hash", "vec", "obj", "ivar", "def", "cls", "int", "clo",
-                                                   "foreign", "flt", "regex", "match", "range", "big", "cpx", "time", "run"};
+                                                   "foreign", "flt", "regex", "match", "range", "big", "cpx", "time", "run",
+                                                   "nrun"};
   const char *stats = getenv("MRBBC_GC_STATS");
   int k;
   size_t total = gc_total + gc_allocated, peak = gc_live + gc_allocated > gc_peak ? gc_live + gc_allocated : gc_peak;
