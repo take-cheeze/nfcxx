@@ -658,6 +658,18 @@ else
   fail=1
 fi
 
+# --sym-ids: a def table's rows name their methods by symbol-table index (the info's two more bytes), with no table of
+# name addresses (mrbbc_defn): the slice gets no names table.
+printf 'class C\n  def a = 1\n  def b = 2\nend\nC.new.a + C.new.b\n' > "$work/defidx.rb"
+if "$MRBC" -o "$work/defidx.rite" "$work/defidx.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/defidx.rite" > "$work/defidx.ir" &&
+  ! grep -q '"mrbbc_defn"' "$work/defidx.ir" && grep -q 'mrbbc_def_table_slice" %[0-9]* (const long 0) @"mrbbc_defi"' "$work/defidx.ir"; then
+  :
+else
+  echo "FAIL def index: expected the def rows to name their methods by symbol-table index under --sym-ids"
+  fail=1
+fi
+
 # A native entry roots its body and dependencies and binds to the compiled method.
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled \
