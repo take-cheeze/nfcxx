@@ -1205,7 +1205,7 @@ RT_SHARED MV new_str_static_value(const char *p, long n) {
   s->cap = 0;
   s->p = (char *)p;
   s->len = n;
-  set_obj(&v, MRBBC_STR, s);
+  v = ptr_value(MRBBC_STR, s);  /* (uncounted, as new_str_value's: the caller's store counts it) */
   return v;
 }
 void mrbbc_str_new_static(MV *dst, const char *p, long n) { rc_push_item(dst, new_str_static_value(p, n)); }
@@ -1683,8 +1683,16 @@ static int run_len(const MDef *d) { return HDR(d)->kind == GC_RUN ? ((const MRun
 static const char *nrun_name(const MNRun *r, int i) {
   return r->fmt->names[*(const long *)(const void *)(r->rows + (size_t)i * r->fmt->stride + r->fmt->key_off)];
 }
+/* a def table's rows (see MRun): 4 bytes each, or 6 with the name's symbol-table index when there is no names table */
+static size_t drow_bytes(const char *const *names) { return names != NULL ? 4 : 6; }
+static const char *drow_name(const char *const *names, const unsigned char *info, long i) {
+  if (names != NULL) return names[i];
+  info += 6 * (size_t)i;
+  return symtab[info[4] | info[5] << 8];
+}
+static const char *mrun_name(const MRun *r, int i) { return drow_name(r->names, r->info, i); }
 static const char *run_name(const MDef *d, int i) {
-  return HDR(d)->kind == GC_RUN ? ((const MRun *)d)->names[i] : nrun_name((const MNRun *)d, i);
+  return HDR(d)->kind == GC_RUN ? mrun_name((const MRun *)d, i) : nrun_name((const MNRun *)d, i);
 }
 
 /* the names whose methods are private wherever they are defined */
@@ -1715,10 +1723,10 @@ static void run_row(MDef *buf, const MDef *d, int i) {
     buf->visibility = private_name(buf->name) ? 1 : 0;
     return;
   }
-  info = r->info + 4 * (size_t)i;
+  info = r->info + drow_bytes(r->names) * (size_t)i;
   w = info[0] | info[1] << 8;
   flags = w >> 14;
-  buf->name = r->names[i];
+  buf->name = mrun_name(r, i);
 #if !MRBBC_SMALL_SYMBOLS
   buf->sym = -1;
 #endif
@@ -1749,7 +1757,7 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
       const MRun *r = (const MRun *)d;
       int i;
       for (i = r->n; i-- > 0;) {
-        const char *n = r->names[i];
+        const char *n = mrun_name(r, i);
         if (n == name || (n[0] == name[0] && strcmp(n, name) == 0)) {
           h.node = d;
           h.row = i;
@@ -1847,8 +1855,8 @@ static void run_cut(MDef *d, int i, MDef *m) {
   {
     MRun *r = (MRun *)d;
     run_vis(r, r, i + 1);
-    r->names += i + 1;
-    r->info += 4 * (size_t)(i + 1);
+    r->info += drow_bytes(r->names) * (size_t)(i + 1);
+    if (r->names != NULL) r->names += i + 1;
     r->n -= i + 1;
   }
 }
@@ -2207,7 +2215,7 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
     r = (MRun *)*head;
     /* a second visibility (rows past split) when the run has one so far */
     if (r->n > 0 && r->n <= start && (r->vis2 == vis || (r->split == 0 && r->n <= UINT16_MAX)) && n <= INT_MAX - r->n &&
-        r->names == names - r->n && r->info == info - 4 * (size_t)r->n) {
+        (names != NULL ? r->names == names - r->n : r->names == NULL) && r->info == info - drow_bytes(names) * (size_t)r->n) {
       if (r->vis2 != vis) {
         r->vis = r->vis2;
         r->vis2 = (uint8_t)vis;
@@ -2232,26 +2240,29 @@ static void add_run(MDef **head, const char *const *names, const unsigned char *
 /* Defines n rows of a def table: runs of the names new to the list, and a redefinition (add_def) for a name the list or the
  * rows before it have, which keeps a list to one entry per name. */
 static void add_rows(MDef **head, const char *const *names, const unsigned char *info, long start, long n, int vis) {
+  const size_t rb = drow_bytes(names);
   long from = 0, i, j;
   for (i = 0; i < n; i++) {
     long sym = -2;
-    int again = find_hit(*head, names[i], &sym).node != NULL;
-    for (j = from; j < i && !again; j++) again = strcmp(names[j], names[i]) == 0;
+    const char *name = drow_name(names, info, i);
+    int again = find_hit(*head, name, &sym).node != NULL;
+    for (j = from; j < i && !again; j++) again = strcmp(drow_name(names, info, j), name) == 0;
     if (!again) continue;
-    if (i > from) add_run(head, names + from, info + 4 * from, start + from, i - from, vis);
+    if (i > from) add_run(head, names != NULL ? names + from : NULL, info + rb * (size_t)from, start + from, i - from, vis);
     {
-      const unsigned char *row = info + 4 * i;
+      const unsigned char *row = info + rb * (size_t)i;
       const int w = row[0] | row[1] << 8;
-      MDef *d = add_def(head, names[i], w & 0x3fff, (signed char)row[2], (signed char)row[3], w >> 14);
-      if (!private_name(names[i])) d->visibility = vis;
+      MDef *d = add_def(head, name, w & 0x3fff, (signed char)row[2], (signed char)row[3], w >> 14);
+      if (!private_name(name)) d->visibility = vis;
     }
     from = i + 1;
   }
-  if (n > from) add_run(head, names + from, info + 4 * from, start + from, n - from, vis);
+  if (n > from) add_run(head, names != NULL ? names + from : NULL, info + rb * (size_t)from, start + from, n - from, vis);
 }
 
 /* A run of defs (the lowering's def_table): names[i] and info's 4 bytes per def (the method number in bits 0-13 and the
- * flags in 14-15 of a little-endian word, then min and max as signed bytes), defined in order as how says: 0 in a class
+ * flags in 14-15 of a little-endian word, then min and max as signed bytes; names NULL: then the name's index into the
+ * symbol table, mrbbc_symtab_init's, as two more bytes), defined in order as how says: 0 in a class
  * body (mrbbc_def_in_mode), 1 in a `class << self` body (mrbbc_def_singleton_mode), 2 at the top level (mrbbc_def_mode),
  * 3 in a class block (mrbbc_def_in_block), 4 `def self.name` (mrbbc_def_singleton; cls is self; mode is not read). The rows
  * stay in the tables, on the list as runs (add_rows), and mean what those calls one by one would. */
@@ -2261,9 +2272,10 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
   MClass *owner = NULL;
   int kind = OWNER_INSTANCE, vis = how == 4 ? 0 : mode_visibility(mode);
   long i;
+  const size_t rb = drow_bytes(names);
   if (n <= 0) return;
-  names += start;
-  info += 4 * (size_t)start;
+  if (names != NULL) names += start;
+  info += rb * (size_t)start;
   if (how == 3 && tag_of(cls) != MRBBC_CLS)
     mrbbc_raise("NotImplementedError", "a def in a block run with a self that is not a class is not lowered yet");
   if (how == 2) {
@@ -2289,7 +2301,7 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
     mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
   }
   add_rows(list, names, info, start, n, vis);
-  for (i = 0; i < n; i++) set_owner((info[4 * i] | info[4 * i + 1] << 8) & 0x3fff, owner, kind);
+  for (i = 0; i < n; i++) set_owner((info[rb * (size_t)i] | info[rb * (size_t)i + 1] << 8) & 0x3fff, owner, kind);
   /* after a bare module_function, each def is also a public singleton method of the module (mrbbc_def_in_mode) */
   if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) add_rows(&owner->sdefs, names, info, start, n, 0);
 }
@@ -8910,6 +8922,10 @@ void mrbbc_regex_send(MV *dst, const MV *recv, const MV *arg, int which) {
   }
   regex_send_full(dst, recv, arg, which, 0);
 }
+int mrbbc_regex_send_u(MV *dst, const MV *recv, const MV *arg, int which) {
+  mrbbc_regex_send(dst, recv, arg, which);
+  return unwind_pending;
+}
 
 static long utf8_step(const char *p, const char *e);
 /* match(subject, pos) and match?(subject, pos) of a Regexp (or a String with the pattern as its argument): the search starts
@@ -12799,12 +12815,28 @@ void mrbbc_intern(MV *dst, const MV *string) {
     }
   }
   {
-    int binary = str->enc == MRBBC_ENC_BINARY && !name_ascii_only(str->p);
-    long id = intern_lookup_enc(str->p, binary);
-    if (id < 0) {
-      char *copy = malloc((size_t)str->len + 1);
+    /* the name NUL-terminated: a borrowed String (mrbbc_str_new_static) has no NUL after its bytes */
+    char *copy = NULL;
+    const char *z = str->p;
+    int binary;
+    long id;
+    if (str_borrowed(str)) {
+      copy = malloc((size_t)str->len + 1);
       if (copy == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-      memcpy(copy, str->p, (size_t)str->len + 1);
+      memcpy(copy, str->p, (size_t)str->len);
+      copy[str->len] = '\0';
+      z = copy;
+    }
+    binary = str->enc == MRBBC_ENC_BINARY && !name_ascii_only(z);
+    id = intern_lookup_enc(z, binary);
+    if (id >= 0) {
+      free(copy);
+    } else {
+      if (copy == NULL) {
+        copy = malloc((size_t)str->len + 1);
+        if (copy == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+        memcpy(copy, str->p, (size_t)str->len + 1);
+      }
       name = copy;
       id = intern_enc(name, binary);
     }
@@ -15764,6 +15796,14 @@ void mrbbc_respond_to(MV *dst, const MV *recv, const MV *name, const MV *all, lo
     if (d != NULL && d->visibility != 0) ans = bool_value(0);
   }
   rc_push_item(dst, ans);
+}
+int mrbbc_respond_to_u(MV *dst, const MV *recv, const MV *name, const MV *all, long n) {
+  mrbbc_respond_to(dst, recv, name, all, n);
+  return unwind_pending;
+}
+int mrbbc_reflect_u(MV *dst, const MV *recv, const MV *arg, int which) {
+  mrbbc_reflect(dst, recv, arg, which);
+  return unwind_pending;
 }
 
 /* A block is either a closure of the module or a Symbol as vm.c's SENDB accepts (&:first, for example). */
@@ -20127,20 +20167,43 @@ static void host_put_bytes(int fd, const char *p, long len) {
 #define HOST_READ_CHUNK 512
 #endif
 
-static void host_read(MV *dst, int fd, int owned) {
+/* The rest of fd as a String in dst. size is the file's size when known (else -1): the bytes are then read straight into a
+ * String of that size, so a whole-file read holds one copy of the file rather than a doubling buffer and a String made from
+ * it (a small heap's largest blocks); bytes past it, a file that grew, take the buffered path. */
+static void host_read_sized(MV *dst, int fd, int owned, long long size) {
   Buf b = BUF_INIT;
   char chunk[HOST_READ_CHUNK];
-  long n;
+  long n = 0, got = 0;
   int closed = 0;
-  while ((n = mrbbc_uv_read(fd, chunk, sizeof chunk)) > 0) buf_put(&b, chunk, (size_t)n);
+  MStr *s = NULL;
+  if (size > 0 && size <= (long long)(UINT32_MAX - sizeof(MStr) - 1) && (unsigned long long)size <= (unsigned long long)LONG_MAX) {
+    s = new_str_storage((long)size);  /* (exactly the file's bytes and the NUL) */
+    s->len = 0;
+    rc_push_item(dst, ptr_value(MRBBC_STR, s));
+    while (got < (long)size) {
+      unsigned int want = (unsigned int)((long)size - got > 1048576 ? 1048576 : (long)size - got);
+      n = mrbbc_uv_read(fd, s->p + got, want);
+      if (n <= 0) break;
+      got += n;
+    }
+    s->len = got;
+    s->p[got] = '\0';
+  }
+  if (n >= 0)
+    while ((n = mrbbc_uv_read(fd, chunk, sizeof chunk)) > 0) buf_put(&b, chunk, (size_t)n);
   if (owned) closed = mrbbc_uv_close(fd);
   if (n < 0 || closed < 0) {
     buf_release(&b);
     host_error(n < 0 ? (int)n : closed);
   }
-  rc_push_item(dst, new_str_value(b.p ? b.p : "", (long)b.n));
+  if (s != NULL) {
+    if (b.n > 0) mrbbc_str_append(dst, b.p, (long)b.n);
+  } else {
+    rc_push_item(dst, new_str_value(b.p ? b.p : "", (long)b.n));
+  }
   buf_release(&b);
 }
+static void host_read(MV *dst, int fd, int owned) { host_read_sized(dst, fd, owned, -1); }
 
 static void host_write(MV *dst, int fd, const MV *data, int owned) {
   const MStr *s = str_of(data);
@@ -20415,10 +20478,15 @@ void mrbbc_file_open(MV *dst, const MV *recv, const MV *args, long n, const MV *
   path = host_string(&args[0], 1);
   fd = mrbbc_uv_open(path, 0);
   if (fd < 0) host_open_error(fd, path);
-  mrbbc_gc_enter(&frame, roots, 6);
-  rc_push_item(&roots[0], args[0]);
-  rc_push_item(&roots[1], *blk);
-  host_read(&roots[2], fd, 1);
+  {
+    long long size = -1;
+    int kind = 0;
+    if (mrbbc_uv_stat(path, 1, &size, &kind) < 0 || kind != MRBBC_UV_FILE) size = -1;
+    mrbbc_gc_enter(&frame, roots, 6);
+    rc_push_item(&roots[0], args[0]);
+    rc_push_item(&roots[1], *blk);
+    host_read_sized(&roots[2], fd, 1, size);
+  }
   /* before the object's allocation: defining the methods allocates, and the object is not a root until set_obj */
   file_io_define(host_class("File"));
   o = gc_alloc(GC_OBJ, sizeof *o);
@@ -20467,13 +20535,23 @@ static void file_io_define(MClass *file) {
 }
 static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   size_t k = (size_t)(id - MRBBC_FILE_IO_ID_BASE);
+  MrbbcGCFrame gc;
+  long j;
   if (id < MRBBC_FILE_IO_ID_BASE || k >= sizeof file_io_methods / sizeof file_io_methods[0]) return 0;
   if (tag_of(&argv[0]) != MRBBC_OBJ || !ivar_defined(&argv[0], "file_data")) no_method(file_io_methods[k].name, &argv[0]);
-  /* each_line takes the block (mrbbc_each_line reads a File's rest as the builtin call of it does) */
-  if (strcmp(file_io_methods[k].name, "each_line") == 0)
-    mrbbc_each_line(ret, &argv[0], blk, &argv[1], argc, NULL, 0);
-  else
-    host_file_read(ret, &argv[0], argc > 0 ? &argv[1] : &argv[0], file_io_methods[k].name, argc);
+  {
+    /* ret may be argv[0] (the caller's registers as the vector, mrb_lower.cpp's in_place), and the reads write it before
+     * they are done with the IO: they read a rooted copy of the vector (MrbbcNativeHook's contract) */
+    MV in[argc + 1];
+    mrbbc_gc_enter(&gc, in, argc + 1);
+    for (j = 0; j <= argc; j++) in[j] = argv[j];
+    /* each_line takes the block (mrbbc_each_line reads a File's rest as the builtin call of it does) */
+    if (strcmp(file_io_methods[k].name, "each_line") == 0)
+      mrbbc_each_line(ret, &in[0], blk, &in[1], argc, NULL, 0);
+    else
+      host_file_read(ret, &in[0], argc > 0 ? &in[1] : &in[0], file_io_methods[k].name, argc);
+    mrbbc_gc_leave(&gc);
+  }
   return 1;
 }
 
@@ -22872,6 +22950,34 @@ static void gc_each_object(void (*fn)(GCHdr *, void *), void *ctx) {
 #endif
 }
 
+/* BORROWED_WALK (mrbrt.h): the borrowed Strings and the foreign objects of one domain, after a collection */
+typedef struct BorrowedWalk {
+  void (*str)(const char *, long, void *);
+  const void *domain;
+  void (*foreign)(void *, void *);
+  void *ctx;
+} BorrowedWalk;
+static void borrowed_cb(GCHdr *h, void *p) {
+  const BorrowedWalk *w = p;
+  if (h->kind == GC_STR) {
+    const MStr *s = (const MStr *)(void *)(h + 1);
+    if (str_borrowed(s) && w->str != NULL) w->str(s->p, s->len, w->ctx);
+  } else if (h->kind == GC_FOREIGN && w->foreign != NULL) {
+    const MForeign *f = (const MForeign *)(void *)(h + 1);
+    if (f->domain == w->domain) w->foreign(f->data, w->ctx);
+  }
+}
+void mrbbc_each_borrowed(void (*str)(const char *, long, void *), const void *domain, void (*foreign)(void *, void *),
+                         void *ctx) {
+  BorrowedWalk w;
+  w.str = str;
+  w.domain = domain;
+  w.foreign = foreign;
+  w.ctx = ctx;
+  gc_collect();
+  gc_each_object(borrowed_cb, &w);
+}
+
 /* mrbbc_gc_enter of a frame whose values are set already */
 static inline void gc_enter_set(MrbbcGCFrame *f, MV *frame, long n) {
   f->prev = gc_top;
@@ -22934,6 +23040,10 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
     return 0;
   }
   return method_enter_bind_full(f, frame, argv, argc, kw, desc);
+}
+
+long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, long desc) {
+  return mrbbc_method_enter_bind(f, (MV *)(void *)((char *)f + MRBBC_GCF_FRAME_OFFSET), argv, argc_kw >> 2, argc_kw & 3, desc);
 }
 
 /* ENTER_INLINE (mrb_lower.cpp root_frame): a method's prologue binds its common call itself (self, the arguments, nil in
@@ -23039,6 +23149,10 @@ void mrbbc_gc_leave(MrbbcGCFrame *f) {
   if (f->own == NULL) mrbbc_rc_leave(f, 0);
 #endif
   gc_top = f->prev;
+}
+int mrbbc_gc_leave_u(MrbbcGCFrame *f) {
+  mrbbc_gc_leave(f);
+  return unwind_pending;
 }
 
 /* Closures opened on a frame on the stack (mrb_lower.cpp's iter_open_frame). The other path of a map, select or reject loop
@@ -24167,7 +24281,8 @@ static MForeign **rc_mforeign;  /* the foreign objects with a mark callback, who
 static size_t rc_mforeign_n, rc_mforeign_cap;
 
 static int rc_kind_freeable(unsigned kind) {
-  return kind != 0 && kind != GC_CLS && kind != GC_DEF && kind != GC_RUN && kind != GC_IVAR;
+  /* (a native table's run, GC_NRUN, is a method run as GC_RUN is: the method list holds it uncounted) */
+  return kind != 0 && kind != GC_CLS && kind != GC_DEF && kind != GC_RUN && kind != GC_NRUN && kind != GC_IVAR;
 }
 
 static int rc_grow(void ***a, size_t *cap) {
@@ -29850,6 +29965,12 @@ static const char host_fileutils_methods[] =
     " copy_stream cp cp_lr cp_r getwd have_option? identical? install link link_entry ln ln_s ln_sf ln_sr makedirs mkdir"
     " mkdir_p mkpath move mv options options_of private_module_function pwd remove remove_dir remove_entry"
     " remove_entry_secure remove_file rm rm_f rm_r rm_rf rmdir rmtree safe_unlink symlink touch uptodate? ";
+
+/* a self call of a name the closed program does not define: the call raises NoMethodError when it runs (no lookup, no
+ * fallback). The receiver is self; the message is CRuby's for an instance receiver. */
+void mrbbc_self_undefined(const MV *self, const char *name) {
+  no_method(name, self);
+}
 
 void mrbbc_send_unknown_const(const MV *recv, const char *name) {
   char msg[200];

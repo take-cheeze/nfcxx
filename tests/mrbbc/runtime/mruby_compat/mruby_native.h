@@ -1035,8 +1035,8 @@ static inline double mrb_as_float(mrb_state *M, mrb_value v) {
 }
 
 /* ---- the fork's heap and string internals, for the libraries that read them (lcf: mapped files) ----
- * A string here owns its bytes (mrb_str_new copies them), so no string is NOFREE and nothing refers into a mapped file: the
- * heap walk calls nothing, and the symbol table is empty. */
+ * The heap walk calls nothing and the symbol table is empty (the runtime copies a symbol's name): what refers into memory a
+ * platform maps is a borrowed String (mrb_str_new_static) or a C data's own pointer, which nfcx_each_borrowed reports. */
 #define MRB_EACH_OBJ_OK 0
 #define MRB_EACH_OBJ_BREAK 1
 typedef struct RString {
@@ -1058,6 +1058,28 @@ static inline RString *mrb_str_ptr(mrb_value v) {
 }
 typedef int (*mrb_each_obj_fn)(mrb_state *M, RBasic *obj, void *data);
 static inline void mrb_objspace_each_objects(mrb_state *M, mrb_each_obj_fn fn, void *data) { (void)M; (void)fn; (void)data; }
+/* BORROWED_WALK (mrbbc_each_borrowed): after a collection, str for each String that borrows its bytes and data for each
+ * C data object (its pointer and type), so a native that knows its type finds the bytes it borrows. */
+typedef struct nfcx_borrowed_walk {
+  void (*str)(const char *p, long n, void *ctx);
+  void (*data)(void *ptr, const mrb_data_type *t, void *ctx);
+  void *ctx;
+} nfcx_borrowed_walk;
+static inline void nfcx_borrowed_str(const char *p, long n, void *walk_v) {
+  const nfcx_borrowed_walk *w = (const nfcx_borrowed_walk *)walk_v;
+  if (w->str != NULL) w->str(p, n, w->ctx);
+}
+static inline void nfcx_borrowed_box(void *box_v, void *walk_v) {
+  const nfcx_data_box *b = (const nfcx_data_box *)box_v;
+  const nfcx_borrowed_walk *w = (const nfcx_borrowed_walk *)walk_v;
+  if (w->data != NULL) w->data(*b->slot, b->t, w->ctx);
+}
+static inline void nfcx_each_borrowed(mrb_state *M, void (*str)(const char *p, long n, void *ctx),
+                                      void (*data)(void *ptr, const mrb_data_type *t, void *ctx), void *ctx) {
+  nfcx_borrowed_walk w = {str, data, ctx};
+  (void)M;
+  mrbbc_each_borrowed(nfcx_borrowed_str, &nfcx_data_domain_tag, nfcx_borrowed_box, &w);
+}
 
 /* ---- the collector's type counts and the value-type names (profiler.cxx) ----
  * mrb_gc_type_counts gives each mrb_vtype its live and ever-allocated counts, from the runtime's collector. The table of names

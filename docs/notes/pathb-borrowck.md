@@ -433,6 +433,15 @@ types are valid. By-value cycles, missing nested layouts, duplicate fields/layou
 fields are errors. Overlapping or unaligned fields, empty arrays, and union descriptors are refused.
 This excludes packed layouts and overlapping empty subobjects for now.
 
+A union is a field type of its own, `(union-of SIZE ALIGN ALT...)`: its alternatives overlap at the
+union's offset (an alternative larger than the union is an error). No byte of it is required, so a
+whole-object borrow treats the union's bytes as padding, since the active member is not known
+statically. Each alternative's struct subobjects are declared at the union's offset, so a borrow of
+one of them matches, and requires that alternative's own fields
+(`tests/pathb-borrow/layouts/union_of_*.ir`). The list may be empty: the C++ frontend leaves out a
+member it does not describe (a bit-field, an `__int128`, a struct without a record), so a borrow of
+that member there is refused (`union_of_omitted.ir`).
+
 A slot using a known layout must match its size and provide sufficient alignment. Known aggregate
 borrows must identify the root object or a declared nested subobject of the requested type at the
 correct offset. An arbitrary same-size byte range cannot claim a different struct's initialization
@@ -460,13 +469,20 @@ that a slot holds or points to, and for the structs nested in those. The records
 module header. A struct gets a record only if every non-static data member is a named scalar
 (`bool`, the `char` and integer types, `float` or `double`; an enum prints as its underlying
 type), a pointer, an array of these, or a struct that itself gets a record, and is naturally aligned
-within its object. A struct with a base class, a bit-field, a union, a `long double` member, a
-`[[no_unique_address]]` member, an anonymous member, or two members of one name (a lambda's
-captured pack) gets none, and the checker keeps requiring all of its bytes. Distinct types that
+within its object. A direct non-virtual base is such a member: it is listed as `<baseN>` at its
+offset, with its own record, as the record of the struct that derives from it. An empty member or base
+takes no bytes and is not listed. A union member is a `(union-of ...)` field of its members' types,
+named `<unionN>` when the union is anonymous; this is how `std::string`'s inline buffer and
+`std::vector<T>::_Temporary_value`'s storage for a `T` are described. A struct with a virtual base, a
+bit-field, a `long double` member, an unnamed member other than a union, or two members of one name
+(a lambda's captured pack) gets none, and the checker keeps
+requiring all of its bytes. So does a base whose tail padding a derived member reuses (EDG's copy of
+the base without it), since that copy is not the base's own object. Distinct types that
 print under one name, such as a local struct in each instance of a function template, share a
 record when their records agree. Otherwise neither gets one, and neither does any struct that
-holds one. A record the frontend prints therefore never makes the checker refuse. On the 93
-corpus programs that get records, checker results are the same with the records removed.
+holds one. A record the frontend prints therefore never makes the checker refuse. Before bases and
+unions were described, checker results on the 93 corpus programs that got records were the same with
+the records removed; `tests/borrowck/cases/layout_base.cpp` covers an unset base member.
 The frontend also records the three by-value pseudo-structs of its floating and wide integer types,
 which are passed as `(byval (struct "__nfcxx_ld"))` and its siblings: a `long double` has 10
 significant bytes, and `_Float128` and `__int128` have 16. Records are not printed for them without
@@ -682,6 +698,7 @@ Contracts are validated before pruning, including unused declarations.
 | Argument effect | Required behavior and analysis |
 | --- | --- |
 | `value TYPE` | A nonpointer scalar value; carries no tracked address provenance. |
+| `addr TYPE` | Takes the address only (`std::addressof`): no byte is accessed, so none need be initialized, but the place must be live and its loans active. It has no footprint for the overlap check. |
 | `read TYPE` | Reads an initialized value through the argument without changing it. |
 | `write TYPE` | Reads/mutates an existing initialized value, preserving its ownership identity. |
 | `init TYPE` | Definitely initializes the value's required bytes without reading the old value. |
@@ -753,7 +770,9 @@ with no file; a malformed file is still an error. A function that takes a pointe
 is variadic (`printf`, which has a summary in `pathb-stdio.effects`, see "Variadic calls"), or keeps a pointer (`pthread_create`) has no such summary. Neither does one that returns
 storage of unknown provenance (`malloc`, `__errno_location`), since the checker cannot name what it returns. `sqrt` and the
 conversions are left out because they set `errno`, which is global. `strlen`, `strcmp`, `memcmp` and libstdc++'s
-`const char*` throw helpers have summaries in `scripts/pathb-string.effects`, under "String and counted reads" below.
+throw helpers that take a `const char*` or no argument (`__throw_bad_array_new_length`, `__throw_bad_function_call`,
+`__throw_bad_cast`) have summaries in `scripts/pathb-string.effects`, under "String and counted reads" below. The
+driver's gate loads it with the runtime and libc files.
 
 Scalar floating operations (`fadd` and its siblings, the comparisons `lt.f` and so on) and the conversions
 `cf2i`, `i2f`, `u2f` and `fconv` are value operations on scalars, and they are checked like the integer ones.
@@ -882,7 +901,9 @@ A trusted summary may return a pointer into one argument's declared memory regio
 
 `from-arg` takes a zero-based argument index, a nonnegative byte offset, and `shared` or
 `exclusive`. The returned pointee must fit wholly inside that argument's region. Shared results
-require a `read` or `write` source; exclusive results require `write`. `value`, `init`, and `consume`
+require an `addr`, `read` or `write` source; exclusive results require `addr` or `write`. An `addr`
+source grants what the caller's place grants, since the callee does not access it, and the loan the
+call takes of it needs no initialized bytes: a read through the result checks them then. `value`, `init`, and `consume`
 sources are refused. A result pointer to `const`, such as `(ptr (const int))`, grants no writes,
 so its alias must be `shared`. Its width comes from the unqualified pointee. The checker, the
 QBE emitter, and the emitter oracle validate this identically. An ordinary `call` cannot discard
@@ -896,8 +917,8 @@ apply to the returned loan and its ancestors. Field-range results protect only t
 after the call, while call preconditions still cover the complete argument effect region.
 
 These contracts remain trusted: the checker does not inspect the callee to prove where its pointer
-actually points. Heap-owned returns, retained borrows, generic lifetime signatures, and Rust
-frontend emission remain unsupported. The emitter erases `call-borrow` to an ordinary call. A native C identity helper verifies the actual pointer return,
+actually points. Retained borrows, generic lifetime signatures, and Rust frontend emission remain
+unsupported; memory an argument owns is an owned source (below). The emitter erases `call-borrow` to an ordinary call. A native C identity helper verifies the actual pointer return,
 write through the result, byte-identical metadata erasure, and emitter/oracle agreement.
 
 ### Several sources
@@ -928,6 +949,47 @@ conflicts, and the end of any source's storage leaves the result dangling. A rea
 reads every possible place. A write through it is a weak update of each (see "Refusals and limits").
 `call-borrow` names a single loan, so it is refused for a summary with several sources.
 
+### Owned sources
+
+Some results point into memory that an argument owns rather than into the argument itself. A
+`std::string` holds a pointer to its characters, which are its inline buffer or a heap allocation,
+and `_M_data()` returns that pointer. No `from-arg` offset names that memory. An owned source does:
+
+```text
+(call-effects "data" (returns (ptr char) (owned 0 shared))
+  (nothrow) (noescape) (closed) (args (read (struct "Str"))))
+```
+
+`(owned K KIND)` takes the argument index and `shared` or `exclusive`, with the same rules on the
+source's mode and on `const` pointees as `from-arg`. Its range is the whole argument, so it overlaps
+any other source in that argument and cannot be combined with one. The checker, the QBE emitter and
+the emitter oracle parse it alike. At a call:
+
+- A source argument that is a local place gets an implicit loan of the whole argument, as for
+  `from-arg` (`&data#N`), and the result's provenance is `owned:&data#N`.
+- A source that is a pointer value through a loan L (an argument region `*%N` in a body, say) gives
+  `owned:L`. A source in external or owned memory gives the same provenance as the source.
+- `call-borrow` names a range loan, so it is refused for an owned source.
+
+An owned pointer keeps its loan live, and the loan ends with it: a use after the owner's scope ends
+or after the loan ends is `inactive-loan`, and a write to the owner while the result is live is
+`loan-conflict` (`tests/pathb-borrow/inferred/owned_*.ir`). An access through the result needs the
+loan and its ancestors active. A write also needs the loan to be exclusive (`write-through-shared-loan`).
+The bytes it reaches are not tracked, as for external memory: their initialization is the owner's
+business. Pointer arithmetic stays in owned memory, a pointer loaded from it is unknown, and a store
+or copy of a pointer that is not external into it is refused, as it may escape a local address.
+A returned owned pointer whose owner is a local is `return-local-address` of the owner.
+
+A body checked against a contract with an owned source returns an owned pointer of that argument's
+region. A pointer the body loads from the region and did not store there would be unknown. For a
+declared contract only (a module's or an `--effects` file's), it is taken as an owned pointer of the
+region instead: the contract states that the argument's stored pointers point into memory it owns,
+which is libstdc++'s invariant for `_M_p`. This is the trusted part of an owned contract. Summary
+inference never assumes it, since a pointer member may point anywhere, a local included
+(`tests/pathb-borrow/summaries/owned_field_not_inferred.ir`). `scripts/pathb-string.effects`
+declares `_M_data()` so. Inference then finds owned summaries for its callers that return its
+result, such as `data()` and `c_str()`, by verifying their bodies.
+
 ## Verified callee summaries
 
 When a module defines a function and also declares `call-effects` for its name, the checker
@@ -942,6 +1004,7 @@ Each memory argument `%N` points to a synthetic region named `*%N`, sized by the
 
 | Effect | Region at entry | Access inside the body | Required on every normal return |
 | --- | --- | --- | --- |
+| `addr` | nothing | an exclusive loan `*%N`, but any access is `contract-address-only` | nothing |
 | `read` | declared fields initialized | through a shared loan `*%N` | nothing |
 | `write` | declared fields initialized | through an exclusive loan `*%N` | declared fields initialized |
 | `init` | uninitialized | through an exclusive loan `*%N` | declared fields initialized |
@@ -1009,6 +1072,12 @@ The search is a verification loop, not a separate analysis:
    in step 3. A candidate that returns a range outside the set adds it, and the larger set is tried,
    at most once per range. `pick` above returns `*%0` on one path and `*%1` on the other, so no
    single source verifies, and the set of both does.
+6. Each argument region is tried as an owned source, after all offsets (see "Owned sources").
+   The set of step 5 may include it.
+7. A `read` or `write` argument whose bytes the kept candidate's body never accessed becomes
+   `addr` if the body still verifies so. `std::addressof`, `pointer_traits::pointer_to` and
+   `basic_string::_M_local_data()` take their argument's address only, and their callers may then
+   pass storage that is not initialized yet, such as a string's inline buffer.
 
 A function with no surviving candidate keeps the plain analysis, and calls to it are still refused.
 So inference cannot accept anything the verifier would reject. It can only fail to find a
@@ -1231,7 +1300,7 @@ alongside the stage 1/2 tests.
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
-summaries, the runtime and libc effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
+summaries, the runtime, libc and string effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
 exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
 user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
 `--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.

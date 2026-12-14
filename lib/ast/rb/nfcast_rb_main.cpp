@@ -174,10 +174,13 @@ int main(int argc, char** argv) {
     nfcast_rb::set_enter_hook(
         g_m,
         [](int id, const std::uint64_t* a, int n, void*) {
-          // a method body's arguments: ret, argv, blk, argc, kw
+          // a method body's arguments: ret, argv, blk, argc, kw; mrbbc_lower's pass argc << 2 | kw as one (kMethodParams)
           if (n >= 5)
             mrbbc_world_enter_call(id, reinterpret_cast<const MV*>(a[1]), reinterpret_cast<const MV*>(a[2]),
                                    static_cast<long>(a[3]), static_cast<long>(a[4]));
+          else if (n == 4)
+            mrbbc_world_enter_call(id, reinterpret_cast<const MV*>(a[1]), reinterpret_cast<const MV*>(a[2]),
+                                   static_cast<long>(a[3] >> 2), static_cast<long>(a[3] & 3));
           else
             mrbbc_world_enter(id);
         },
