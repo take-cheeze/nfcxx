@@ -278,7 +278,6 @@ struct PblkState {
   std::map<const mrb::Irep *, std::map<std::size_t, PblkSite>> fwd_sites;  // a second entry's calls that pass its block on
   int entry = -1;                       // the method whose second entry (mrb_m<n>_y) is being lowered
 };
-constexpr std::size_t kBlkRecBytes = 640;  // a record's slot (the runtime's MRBBC_BLK_REC_BYTES)
 // Methods specialized by argument types (spec_call, spec_lower_entries; docs/notes/mrbbc-pathb.md, "Methods specialized by
 // argument types"): a method's entries mrb_m<n>_t<k>, each its body lowered with the type facts (TyK) of its parameters
 // seeded, made for the facts a call site proves of its arguments.
@@ -538,8 +537,6 @@ constexpr int kFirstReg = 6;
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
 constexpr long kMaxDepth = 16;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
-// The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame, including alias dispatch context).
-constexpr std::size_t kGcFrameBytes = 72;
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
 // Float arguments passed unboxed (spec_farg_*): an argument R[a+pos] of the call being lowered that an operator or a MOVE of
@@ -701,6 +698,13 @@ int g_value_bytes = 8;
 // 64-bit integers of the lowering (a word of the 8-byte layout, the int64 of the 16-byte one) are long_long; long stays the
 // C long that the runtime's prototypes take (counts, statuses, the argc of a method).
 int g_pointer_bytes = 8;
+// Frame records sized in the target's pointer words, so a 32-bit target does not reserve the 64-bit sizes on its stack.
+// gc_frame_slot: the collector's record of a frame (mrbrt.h, MrbbcGCFrame: nine words, which mrbrt.h asserts).
+std::string gc_frame_slot() {
+  return "  (slot \"gcf\" (struct \"MV\") " + std::to_string(9 * g_pointer_bytes) + " " + std::to_string(g_pointer_bytes) + ")\n";
+}
+// blk_rec_bytes: a block record's slot in its caller's frame (pblk_sites; mrbrt.h's MRBBC_BLK_REC_BYTES, 80 words).
+std::size_t blk_rec_bytes() { return 80 * static_cast<std::size_t>(g_pointer_bytes); }
 bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
@@ -7531,7 +7535,7 @@ std::string frame_unlink_ir(Ctx &c) {
 // The collector's roots (mrbrt.h, mrbbc_gc_enter): the slots of the function are placed in its frame after the registers,
 // so the frame is every value the function holds, and the function registers it on entry (the runtime sets it to nil) and
 // takes it off before it returns. A use of a slot `$"name"` in the body becomes an address in the frame; every `(return)`
-// jumps to the one exit, which calls mrbbc_gc_leave. The register record is the slot "gcf" (kGcFrameBytes).
+// jumps to the one exit, which calls mrbbc_gc_leave. The register record is the slot "gcf" (gc_frame_slot).
 std::string spec_farg_leave(const Ctx &c);
 bool spec_bind(const Ctx &c);
 std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "", bool errors = false, const std::string &saved_error = "rerr") {
@@ -12975,7 +12979,7 @@ bool pblk_block(Ctx &c, std::size_t pc, unsigned dst) {
     const PblkSite &s = e.second;
     if (s.block_pc != pc || s.reg != dst) continue;
     const std::string rec = "pbrec" + std::to_string(pc);
-    c.raw_slots.emplace_back(rec, kBlkRecBytes);
+    c.raw_slots.emplace_back(rec, blk_rec_bytes());
     c.line("(eval (call void &\"mrbbc_block_rec\" " + c.reg(dst) + " $\"" + rec + "\" (const long " + num(s.bid) + ") " +
            c.reg(0) + " $\"frame\" $\"frame\"))");
     return true;
@@ -18577,7 +18581,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   }
   fn << ")\n";
   if (!c.heap) fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
-  fn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+  fn << gc_frame_slot();
   for (const auto &s : c.raw_slots) fn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
   if (rescue) {
     // the record mrbbc_protect's region reads and writes (96 bytes: status, the frame, ret, argv, then the kind's words: blk,
@@ -18645,7 +18649,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     std::ostringstream rfn;
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
-    rfn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+    rfn << gc_frame_slot();
     if (nest || mixed) {
       for (const Region *ch : regions) {
         if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
@@ -18803,7 +18807,7 @@ void emit_i64_exports(Shared &sh, const LowerOptions &options) {
     out << "(function \"mrbbc_i64_" << name << "\" (ret long_long) (params";
     for (long i = 0; i < arity; i++) out << " (param %" << i << " \"a" << i << "\" long_long)";
     out << ")\n  (slot \"boxed\" (struct \"MV\") " << (arity + 3) * kV() << " " << kAlign() << ")\n"
-        << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+        << gc_frame_slot();
     long next = arity;
     auto fresh = [&]() { return "%" + std::to_string(next++); };
     const std::string blk = fresh(), ret = fresh();
