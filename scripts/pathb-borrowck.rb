@@ -137,7 +137,7 @@ end
 def borrow_scalar_type!(ty)
   ty = unconst(ty)
   return if bh(ty) == 'ptr'
-  scalars = %w[bool char signed_char unsigned_char short unsigned_short int unsigned_int long unsigned_long long_long unsigned_long_long float double]
+  scalars = %w[bool char signed_char unsigned_char short unsigned_short int unsigned_int long unsigned_long long_long unsigned_long_long float double std::float16_t]
   raise BorrowRefused, 'aggregate/unsupported values need field-sensitive provenance' unless scalars.include?(ty)
 end
 
