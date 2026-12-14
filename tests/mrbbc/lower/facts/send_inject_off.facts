@@ -1,0 +1,6 @@
+main pc 31 new recv none
+main pc 37 run recv none
+main/inject pc 10 send recv none
+main/run pc 7 m1 recv none
+main/run pc 16 inject recv none
+main/run pc 23 m2 recv none

@@ -624,6 +624,9 @@ struct Ctx {
   int new_m = -1;
   std::string typed_sym;
   std::vector<std::string> typed_params;
+  // Call facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
+  const mrb::Insn *cf_insn = nullptr;
+  std::set<int> cf_keep;
   // its arguments held unboxed (spec_farg_*), whether emit_method_branches took them and its argument vector; and in an entry
   // that takes Float parameters unboxed, what its leave hands back to the caller (spec_farg_take)
   std::vector<SpecFarg> spec_fargs;
@@ -795,6 +798,15 @@ bool ty_is_cls(int k) { return k >= kTyObj && (k - kTyObj) % 2 == 1; }
 std::map<const mrb::Irep *, int> g_self_fact;
 std::map<std::pair<const mrb::Irep *, std::size_t>, int> g_const_fact;
 bool g_new_safe = false;  // Class#new of a class object gives an instance of it (type_class_prepare)
+// Call facts (call_facts_prepare; bc2cpp's CALL_FACTS, codegen_call_facts.rb): after `x.m1` returns normally, the receiver
+// is an instance of the one class that answers m1 (g_cf_answer, a ty_inst), so a later send of m2 on it keeps only the
+// arms of the classes on that class's chain (call_facts_send_prepare).
+bool g_call_facts = false;
+bool g_static_dyn_sends = false;  // static_dyn_computed and the static names table (the runtime's check)
+std::map<std::string, int> g_cf_answer;           // m1 -> the ty_inst of its one class K
+std::map<int, std::set<std::string>> g_cf_chain;  // a ty_inst -> the crefs on K's chain, K first
+std::set<std::string> g_cf_classes;               // the crefs of the program's classes (not modules)
+std::map<int, const mrb::Irep *> g_cf_body_of;    // a method number -> its body
 // The gate (type_class_prepare): an exact program class's chain, itself first then its superclass's (a core class's is
 // kCoreSuper's). g_subclass_unknown: some class the gate refuses, which may be a subclass of any class.
 std::map<std::string, std::vector<std::string>> g_class_chain;
@@ -4208,7 +4220,7 @@ void spec_farg_prelude(Ctx &c, const std::string &name, const std::string &id, c
 bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std::string &id, const std::string &ret,
                           const std::string &argv, const std::string &blk, const std::string &argc, const std::string &kw,
                           const std::set<int> *mret = nullptr, const std::string &spread = "",
-                          const VargsCall *va = nullptr) {
+                          const VargsCall *va = nullptr, const std::set<int> *only = nullptr) {
   std::vector<int> ids;
   auto named = sh.methods_named.find(name);
   if (named != sh.methods_named.end()) ids = named->second;
@@ -4225,6 +4237,8 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   const PblkSite *pb = pblk_take(c, name);  // a literal block whose closure is a record (pblk_sites)
   if (pb != nullptr) pblk_prelude(c, *pb, id, ids, !(g_shared_dispatch && ids.size() > 1));
   if (pb == nullptr && va == nullptr) spec_farg_prelude(c, name, id, argv, ids);  // (Float arguments passed unboxed)
+  // Call facts: the arms of methods off the receiver's class chain are never taken (call_facts_send_prepare)
+  if (only != nullptr) ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int m) { return only->count(m) == 0; }), ids.end());
   if (ids.empty()) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -4759,6 +4773,79 @@ bool literal_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, st
   return true;
 }
 
+// The loads that set reg on every path to the call insns[idx] (defs: their indices): false when a path reaches the
+// entry (a parameter, unset), a catch handler (the program has any: a path can enter it from any instruction), or any
+// other write of reg or of a lower register, which could be a multi-register write. A superset of the paths (the
+// fall-through of a jump) only adds defs, so it is sound. The same proof as bc2cpp's names_at
+// (tools/bc2cpp/block_self_world.rb), whose computed send refuses a name it cannot prove.
+bool reaching_loads(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg,
+                    std::vector<std::size_t> &defs) {
+  if (!irep.catches.empty()) return false;
+  std::map<std::size_t, std::size_t> index_of_pc;
+  for (std::size_t i = 0; i < insns.size(); ++i) index_of_pc[insns[i].pc] = i;
+  // jumps_to[j]: the jump instructions that land on insns[j]
+  std::vector<std::vector<std::size_t>> jumps_to(insns.size());
+  for (std::size_t p = 0; p < insns.size(); ++p) {
+    const mrb::Insn &jp = insns[p];
+    if (!is_jump_op(jp.op)) continue;
+    const std::uint32_t off = (jp.op == mrb::OP_JMP || jp.op == mrb::OP_JMPUW) ? jp.args.at(0) : jp.args.at(1);
+    const auto it = index_of_pc.find(jump_target(jp, s16(off)));
+    if (it != index_of_pc.end()) jumps_to[it->second].push_back(p);
+  }
+  std::vector<bool> seen(insns.size(), false);
+  std::vector<std::size_t> todo{idx};  // instructions whose predecessors are still to be read
+  while (!todo.empty()) {
+    const std::size_t j = todo.back();
+    todo.pop_back();
+    if (j == 0) return false;
+    std::vector<std::size_t> preds = jumps_to[j];
+    preds.push_back(j - 1);
+    for (const std::size_t p : preds) {
+      if (seen[p]) continue;
+      seen[p] = true;
+      const mrb::Insn &w = insns[p];
+      if (is_jump_op(w.op) || ext_prefix(w) || w.args.empty() || w.args[0] > reg) {
+        todo.push_back(p);
+        continue;
+      }
+      if (w.args[0] != reg) return false;
+      defs.push_back(p);
+    }
+  }
+  return !defs.empty();
+}
+
+// The Symbol and String names reg holds at the call insns[idx] when every load that reaches it is one of them
+// (`obj.send(flag ? :a : :b)`): the names of reaching_loads' defs, else false.
+bool reaching_names(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg,
+                    std::set<std::string> &names) {
+  std::vector<std::size_t> defs;
+  if (!reaching_loads(irep, insns, idx, reg, defs)) return false;
+  for (const std::size_t p : defs) {
+    const mrb::Insn &w = insns[p];
+    if (w.op == mrb::OP_LOADSYM) {
+      names.insert(sym_at(irep, w.args.at(1), w.pc));
+    } else if (w.op == mrb::OP_STRING || w.op == mrb::OP_FSTRING) {
+      const mrb::Pool &k = pool_at(irep, w.args.at(1), w.pc);
+      if (k.kind != mrb::Pool::Kind::Str) return false;
+      names.insert(k.s);
+    } else {
+      return false;
+    }
+  }
+  return !names.empty();
+}
+
+// Whether the receiver of the call insns[idx] in R[reg] is self on every path: every load that reaches it is LOADSELF.
+bool reaching_self(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg) {
+  std::vector<std::size_t> defs;
+  if (!reaching_loads(irep, insns, idx, reg, defs)) return false;
+  for (const std::size_t p : defs) {
+    if (insns[p].op != mrb::OP_LOADSELF) return false;
+  }
+  return true;
+}
+
 // Moves the arguments of a send down one register (R[a+2] .. R[a+n] and the block after them to R[a+1] ..), over its name: a
 // call of n counts the name, so after the move the call is of the method with receiver R[a] and n-1 arguments.
 void drop_name(Ctx &c, unsigned a, unsigned n, bool has_blk) {
@@ -5015,6 +5102,17 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
 //    the program assigns, or a module, is not one);
 //  - Class#new of a class object: an instance of it, while the program defines or aliases no `new`.
 // Any program that can rebind a method or a constant at run time (the list below) has no facts at all.
+// A computed send (send, __send__ or public_send whose name no literal of the lowering gives) does
+// not block the facts. Soundness: closed world (the program's code adds no method, constant or class except through the
+// rebinders type_class_prepare lists) plus the runtime check: mrbbc_find_dyn refuses
+// before any lookup a name that is a rebinder or not a static name, so a computed send reaches no rebinder. A literal name
+// stays checked by the list; a send of any other name is not in the family.
+bool static_dyn_computed(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i, const std::string &op) {
+  if (!g_static_dyn_sends || (op != "send" && op != "__send__" && op != "public_send")) return false;
+  std::string literal;
+  return !literal_name(irep, insns, i, insns[i].args.at(0) + 1, literal);
+}
+
 void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   g_self_fact.clear();
   g_const_fact.clear();
@@ -5058,11 +5156,11 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       const mrb::Insn &in = insns[i];
       if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
           in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
-        const std::string sname = sym_at(*irep, in.args[1], in.pc);
+        const std::string name = sym_at(*irep, in.args[1], in.pc);
         static const std::set<std::string> visibility = {"private", "protected", "public", "module_function",
                                                          "private_class_method", "public_class_method"};
-        if (visibility.count(sname) != 0) g_visibility_used = true;
-        if (rebinding.count(sname) != 0) return;
+        if (visibility.count(name) != 0) g_visibility_used = true;
+        if (rebinding.count(name) != 0 && !static_dyn_computed(*irep, insns, i, name)) return;
       }
       if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
         const std::string name = sym_at(*irep, in.args[1], in.pc);
@@ -6124,7 +6222,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       stk_send_hook(c, id, name, a, n, ca.argv);
       const VargsCall *va = std::exchange(c.vcall, nullptr);
       c.vcall_taken = va != nullptr;
-      const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va);
+      const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va,
+                                                       c.cf_insn == &in ? &c.cf_keep : nullptr);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if ((native || file_io_read(name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
@@ -6849,6 +6948,43 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     lower_send(c, sh, in, literal, a, n - 1, 0, has_blk, mode);
     return;
   }
+  // A self call whose name is one of a few literal names: each branch is the direct self call of that name. Soundness:
+  // the names are exhaustive (reaching_loads: every value reaching the send is a LOADSYM or STRING of a name in the
+  // set, the rule bc2cpp's names_at applies, tools/bc2cpp/block_self_world.rb), so the last branch is unreachable
+  // (mrbbc_send_fail_dyn). Each branch is the send of that name to self, bound by direct_static_target's proof; a name
+  // the program does not define (sh.defined) keeps the lookup, as does a rebinder. Only when every name binds; else the
+  // send keeps the lookup below. Off under --no-direct-static-sends, which direct_static_target needs. No block: a block
+  // site is per send.
+  // (an SSEND's receiver is self; a SEND's is a LOADSELF on every path)
+  const bool self_call = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSENDB;
+  std::set<std::string> static_names;
+  if (!has_blk && (self_call || reaching_self(irep, insns, idx, a)) &&
+      reaching_names(irep, insns, idx, a + 1, static_names) && static_names.size() <= 8) {
+    bool all_direct = true;
+    for (const std::string &s : static_names)
+      all_direct = all_direct && sh.defined.count(s) != 0 && direct_static_target(sh, c, s) >= 0;
+    if (all_direct) {
+      c.line("(copy " + vsize() + " " + c.reg(a) + " " + c.reg(0) + ")");
+      const std::string slot = c.uniq();
+      c.add_slot(slot, kV());
+      c.line("(copy " + vsize() + " $\"" + slot + "\" " + c.reg(a + 1) + ")");
+      std::size_t open = 0;
+      for (const std::string &s : static_names) {
+        const std::string t = c.fresh(), hit = c.fresh();
+        c.line("(let " + t + " int (call int &\"mrbbc_name_is\" $\"" + slot + "\" @\"" + symbol_data(sh, s) + "\"))");
+        c.line("(let " + hit + " bool (eq int " + t + " (const int 1)))");
+        c.line("(if " + hit + " (then");
+        emit_gem_guard(c, c.reg(a), s);
+        drop_name(c, a, n, false);
+        lower_send(c, sh, in, s, a, n - 1, 0, false, SendMode::kSelf, c.uniq());
+        c.line(") (else");
+        ++open;
+      }
+      c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int 0)))");
+      for (std::size_t i = 0; i < open; ++i) c.line("))");
+      return;
+    }
+  }
   if (has_blk) {
     const std::string slot = c.uniq();
     c.add_slot(slot, kV());
@@ -7032,6 +7168,105 @@ bool may_inherit(const Shared &sh, const std::string &start, const std::string &
     if (matches.size() != 1) return true;
     cref = *matches.begin();
   }
+}
+
+// Call facts (CALL_FACTS: bc2cpp's codegen_call_facts.rb, which proves the same and gives the same soundness conditions).
+// A name m1 the program defines once, in an instance method of a class K that no class subclasses (direct_static_prepare's
+// direct_no_subclass), and that no runtime class answers otherwise (mruby_builtin_name, natives, aliases, accessors, a
+// top-level def), is answered only by K's instances: a receiver whose m1 returned normally is one (g_cf_answer). The rule
+// is off for the whole program when it can give an instance a singleton method or a module's methods (sclass bodies, SDEF,
+// include, prepend, extend, singleton_class sites), when it can rebind a method (direct_disabled), or method_missing.
+bool cf_plain_name(const Shared &sh, const Shared &scratch, const std::string &name) {
+  if (sh.native_names.count(name) != 0 || mruby_builtin_name(name) || sh.top.count(name) != 0) return false;
+  if (scratch.direct_no_bind.count(name) != 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return false;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return false;
+  }
+  for (const auto &acc : sh.accessors) {
+    if (acc.second.first == name) return false;
+  }
+  return true;
+}
+
+void call_facts_prepare(const Shared &sh, const mrb::Irep &root) {
+  g_cf_answer.clear();
+  g_cf_chain.clear();
+  g_cf_classes.clear();
+  g_cf_body_of.clear();
+  if (g_module_mode) return;
+  Shared scratch;
+  direct_static_prepare(scratch, root);
+  if (scratch.direct_disabled || !sh.sclass_bodies.empty() || !sh.singleton_calls.empty() ||
+      !sh.singleton_class_sites.empty() || !sh.singleton_alias_sites.empty() || sh.singleton_alias_dyn ||
+      sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || sh.defined.count("method_missing") != 0 ||
+      sh.native_names.count("method_missing") != 0)
+    return;
+  std::vector<const mrb::Irep *> todo{&root};
+  while (!todo.empty()) {
+    const mrb::Irep *irep = todo.back();
+    todo.pop_back();
+    for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
+    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+      if (in.op == mrb::OP_SDEF) return;
+      const bool send = in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
+                        in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
+      if (send && in.args.at(1) < irep->syms.size()) {
+        const std::string name = sym_at(*irep, in.args.at(1), in.pc);
+        if (name == "include" || name == "prepend" || name == "extend") return;
+      }
+    }
+  }
+  for (const auto &entry : sh.class_super) g_cf_classes.insert(body_cref(sh, entry.first));
+  for (const auto &[body, id] : sh.method_ids) g_cf_body_of[id] = body;
+  for (const auto &[name, ids] : sh.methods_named) {
+    if (ids.size() != 1 || !cf_plain_name(sh, scratch, name)) continue;
+    const auto body = g_cf_body_of.find(ids[0]);
+    if (body == g_cf_body_of.end() || sh.pruned.count(body->second) != 0 || sh.instance_defs.count(body->second) == 0)
+      continue;
+    // the self fact is the class's instance proof (type_class_prepare): the class is declared once and not assigned
+    const auto self = g_self_fact.find(body->second);
+    const auto owner = sh.method_class.find(body->second);
+    if (self == g_self_fact.end() || !ty_is_inst(self->second) || owner == sh.method_class.end()) continue;
+    const std::string cref = body_cref(sh, owner->second);
+    if (cref == "?" || scratch.direct_no_subclass.count(last_name_segment(cref)) != 0) continue;
+    std::vector<std::string> chain;
+    if (!class_chain(sh, cref, chain)) continue;
+    g_cf_answer[name] = self->second;
+    g_cf_chain[self->second] = std::set<std::string>(chain.begin(), chain.end());
+  }
+}
+
+// The receiver-class narrowing of a send (call facts): a receiver the facts prove an instance of K (g_cf_chain) of a
+// name, whose method bodies in a program class off K's chain are never the method the lookup finds (K has no subclass),
+// keeps only the arms of the bodies on the chain (emit_method_branches' `only`). A module, a top-level def and an owner
+// it cannot name keep their arm.
+void call_facts_send_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
+  c.cf_insn = nullptr;
+  c.cf_keep.clear();
+  if (!g_call_facts || (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SENDB)) return;
+  const auto rf = facts.find(in.args.at(0));
+  if (rf == facts.end() || !ty_is_inst(rf->second)) return;
+  const auto chain = g_cf_chain.find(rf->second);
+  if (chain == g_cf_chain.end() || in.args.at(1) >= c.irep.syms.size()) return;
+  const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end() || sh.top.count(name) != 0) return;
+  std::set<int> keep;
+  bool dropped = false;
+  for (const int m : named->second) {
+    const auto body = g_cf_body_of.find(m);
+    const auto owner = body == g_cf_body_of.end() ? sh.method_class.end() : sh.method_class.find(body->second);
+    if (owner == sh.method_class.end()) {
+      keep.insert(m);
+      continue;
+    }
+    const std::string cref = body_cref(sh, owner->second);
+    if (cref == "?" || g_cf_classes.count(cref) == 0 || chain->second.count(cref) != 0) keep.insert(m);
+    else dropped = true;
+  }
+  if (!dropped) return;
+  c.cf_insn = &in;
+  c.cf_keep = keep;
 }
 
 // sclass_base: the class a singleton-class body ("X::<<", a `class << self`) belongs to. Its methods are singleton methods of X,
@@ -8439,6 +8674,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   if (n == 0) return out;
   std::map<std::size_t, std::size_t> index;
   for (std::size_t i = 0; i < n; ++i) index[insns[i].pc] = i;
+  const std::set<std::size_t> landing = landing_pcs(irep, insns);  // (a MOVE before a send reaches it only on a fallthrough)
   // what every entry of the body starts with: self (register 0) when the body is a class's instance method. Self does not
   // change in a frame, so this holds at a pc that starts with nothing else proved too.
   std::map<std::uint32_t, int> entry0;
@@ -8606,6 +8842,16 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
       const int r = stays_small(i, A, kTySmall) ? kTySmall : arith(A, kTySmall);
       if (r != kTyNone) f[a] = r;
       else f.erase(a);
+    } else if (g_call_facts && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && i > 0 &&
+               insns[i - 1].op == mrb::OP_MOVE && insns[i - 1].args.at(0) == a && insns[i - 1].args.at(1) != a &&
+               landing.count(in.pc) == 0 && (in.op == mrb::OP_SEND0 || (in.args.size() > 2 && (in.args.at(2) & 0xff) == 0)) &&
+               captured.count(insns[i - 1].args.at(1)) == 0 &&
+               g_cf_answer.count(sym_at(irep, in.args.at(1), in.pc)) != 0) {
+      // x.m1 with x copied from the local L just before (MOVE): when m1 returns, L holds an instance of m1's one class
+      // (call_facts_prepare). Only a send with no arguments and no block, so no argument or block runs first.
+      forget_captured();
+      forget_from(a);
+      f[insns[i - 1].args.at(1)] = g_cf_answer.at(sym_at(irep, in.args.at(1), in.pc));
     } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB) && g_new_safe &&
                ty_is_cls(kind_of(f, a)) && sym_at(irep, in.args[1], in.pc) == "new") {
       // Class#new of a class object: an instance of that class (see type_class_prepare)
@@ -15293,6 +15539,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     spec_site(c, in, tyf[idx]);  // (methods specialized by argument types)
     typed_direct_prepare(c, sh, in, tyf[idx]);
     recv_direct_prepare(c, sh, in, tyf[idx]);
+    // Call facts run second: recv_direct binds the one method with no lookup, and facts only narrow a candidate set.
+    if (c.recv_pc == SIZE_MAX && c.new_pc == SIZE_MAX) call_facts_send_prepare(c, sh, in, tyf[idx]);
     std::string fnew_done;
     if (fnew_site(idx)) {
       std::vector<std::pair<unsigned, Unboxed>> fargs;
@@ -19017,6 +19265,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_ver_regions = options.ver_regions;
   g_shared_dispatch = options.shared_dispatch;
   g_direct_static_sends = options.direct_static_sends;
+  g_call_facts = options.call_facts;
+  g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
@@ -19107,6 +19357,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
 
 // --report-facts: the receiver facts of every send in the program, one line each ("label pc NAME recv KIND"), from the same
 // analysis the lowering uses (type_facts after type_class_prepare). A test of the facts reads these lines.
+void name_methods(Shared &sh);
 std::vector<std::string> report_facts(const mrb::Module &module, const LowerOptions &options) {
   if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
     throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
@@ -19115,6 +19366,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_direct_static_sends = options.direct_static_sends;
+  g_call_facts = options.call_facts;
+  g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
@@ -19133,6 +19386,10 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
+  if (options.call_facts) {
+    name_methods(sh);
+    call_facts_prepare(sh, module.root);
+  }
   bool no_complex = false;
   if (sh.gems != nullptr) {
     for (const std::string &h : sh.gems->hidden_classes()) no_complex = no_complex || h == "Complex";
@@ -19180,6 +19437,28 @@ namespace {
 
 // sym_arg's markers as indexes into mrbbc_symtab, the most used name first, the table itself, and the call that hands it to
 // the runtime ahead of mrb_irep_0's code (every other function of the module runs after it).
+// Every name the module emits as a literal (sh.symbols, a map so sorted as strcmp sorts) is the table
+// mrbbc_static_names, which the runtime's check bsearches (mrbbc_static_names_init, called first thing in mrb_irep_0).
+void static_names_table(Shared &sh) {
+  for (const std::string &name : sh.defined) symbol_data(sh, name);  // a def's name is a static name too
+  for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
+  if (sh.symbols.empty()) return;
+  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes), n = sh.symbols.size();
+  sh.data << "(global \"mrbbc_static_names\" (const (array " << n << " (ptr char))) " << n * pb << " " << pb << " (static) (init";
+  std::size_t k = 0;
+  for (const auto &entry : sh.symbols) sh.data << " (addr " << k++ * pb << " (ptr char) @\"" << entry.second << "\" 0)";
+  sh.data << "))\n";
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) throw std::runtime_error("static names: the module has no mrb_irep_0");
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  // mrbbc_symtab_init stays the first call of mrb_irep_0 (--sym-ids, sym_arg).
+  const std::string symtab_init = "  (eval (call void &\"mrbbc_symtab_init";
+  if (text.compare(body, symtab_init.size(), symtab_init) == 0) body = text.find('\n', body) + 1;
+  text.insert(body, "  (eval (call void &\"mrbbc_static_names_init\" @\"mrbbc_static_names\" (const long " + std::to_string(n) + ")))\n");
+}
+
 void number_sym_ids(Shared &sh) {
   const std::size_t n = sh.sym_id_items.size();
   std::vector<std::size_t> uses(n, 0);
@@ -19304,43 +19583,8 @@ void spec_lower_entries(Shared &sh) {
   }
 }
 
-std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options) {
-  if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
-    throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
-  }
-  if (options.pointer_bytes != 8 && options.pointer_bytes != 4) throw std::runtime_error("the pointer size is 8 or 4 bytes");
-  g_value_bytes = options.value_bytes;
-  g_pointer_bytes = options.pointer_bytes;
-  g_no_ic = options.no_ic;
-  g_rc_counts = options.rc_counts;
-  g_live_roots = options.live_roots;
-  g_ver_loops = options.ver_loops;
-  g_ver_regions = options.ver_regions;
-  g_shared_dispatch = options.shared_dispatch;
-  g_direct_static_sends = options.direct_static_sends;
-  g_typed_natives = &options.typed_natives;
-  g_direct_sites.clear();
-  g_no_flt_inline = options.no_flt_inline;
-  g_enter_inline = !options.no_enter_inline;
-  g_send_ic_inline = !options.no_send_ic_inline;
-  g_rt_direct = !options.no_rt_direct;
-  g_no_mul_inline = options.no_mul_inline;
-  g_sym_ids = options.sym_ids;
-  set_module_options(options);
-  const mrb::Irep &root = module.root;
-  Shared sh;
-  load_world(sh, options);
-  sh.dbg_filenames = &module.dbg_filenames;
-  sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
-  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
-  if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
-  if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
-  setup_gems(sh, module, options);
-  collect(sh, root, Kind::Main, true, true, nullptr);
-  collect_define_methods(sh);
-  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
-  else shape_proof_prepare(module.root);
-  type_class_prepare(sh, module.root);
+// The method numbers by name (methods_named): the program's defs, accessors, and the aliases' lists.
+void name_methods(Shared &sh) {
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = g_method_base + static_cast<int>(m);
     std::string name;
@@ -19369,6 +19613,49 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
       }
     }
   } while (changed);
+}
+
+std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options) {
+  if (options.value_bytes != 16 && options.value_bytes != 8 && options.value_bytes != 4) {
+    throw std::runtime_error("the value layout is 16, 8 or 4 bytes");
+  }
+  if (options.pointer_bytes != 8 && options.pointer_bytes != 4) throw std::runtime_error("the pointer size is 8 or 4 bytes");
+  g_value_bytes = options.value_bytes;
+  g_pointer_bytes = options.pointer_bytes;
+  g_no_ic = options.no_ic;
+  g_rc_counts = options.rc_counts;
+  g_live_roots = options.live_roots;
+  g_ver_loops = options.ver_loops;
+  g_ver_regions = options.ver_regions;
+  g_shared_dispatch = options.shared_dispatch;
+  g_direct_static_sends = options.direct_static_sends;
+  g_call_facts = options.call_facts;
+  g_static_dyn_sends = options.static_dynamic_sends;
+  g_typed_natives = &options.typed_natives;
+  g_direct_sites.clear();
+  g_no_flt_inline = options.no_flt_inline;
+  g_enter_inline = !options.no_enter_inline;
+  g_send_ic_inline = !options.no_send_ic_inline;
+  g_rt_direct = !options.no_rt_direct;
+  g_no_mul_inline = options.no_mul_inline;
+  g_sym_ids = options.sym_ids;
+  set_module_options(options);
+  const mrb::Irep &root = module.root;
+  Shared sh;
+  load_world(sh, options);
+  sh.dbg_filenames = &module.dbg_filenames;
+  sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
+  if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
+  if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
+  setup_gems(sh, module, options);
+  collect(sh, root, Kind::Main, true, true, nullptr);
+  collect_define_methods(sh);
+  if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  else shape_proof_prepare(module.root);
+  type_class_prepare(sh, module.root);
+  name_methods(sh);
+  if (options.call_facts) call_facts_prepare(sh, module.root);
   if (options.trace_reflection) trace_reflection_sites(sh);
   esc_prepare(sh);
   stk_prepare(sh, root);
@@ -19625,6 +19912,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.param_shapes) param_shapes_data(sh);
   if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
+  if (g_static_dyn_sends) static_names_table(sh);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
   emit_name_items(sh, "mrbbc_defn", sh.def_names);
   if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);
