@@ -489,7 +489,7 @@ class BorrowLayouts
     end
     if head(ty) == 'union-of'
       # (union-of SIZE ALIGN ALT...): zero or more alternatives overlapping at offset 0. No byte is required (the active member
-      # is not known statically, so the bytes are padding to a whole-object borrow), but each alternative's
+      # is not known statically, so the bytes are padding to a whole-object borrow, except as below), but each alternative's
       # subobjects may be borrowed, and such a borrow requires that alternative's own fields.
       raise @bad, 'semantic union field type' unless ty.length >= 3
       size = number(ty[1])
@@ -498,13 +498,17 @@ class BorrowLayouts
         raise @bad, 'invalid semantic union size/alignment'
       end
       objects = []
+      scalar = ty.length > 3
       ty.drop(3).each do |alt|
         desc = field_type(alt, visiting)
         raise @bad, 'semantic union member exceeds its union' if desc[:size] > size
         raise @refused, 'unaligned semantic fields are unsupported' if align < desc[:align]
         objects.concat(desc[:objects])
+        scalar &&= (alt.is_a?(String) || head(alt) == 'ptr') && desc[:size] == size
       end
-      return {size: size, align: align, used: [], objects: objects}
+      # When every alternative is a scalar that fills the union (an int64_t, a double and a pointer), whichever member is
+      # active holds every byte, so the bytes are required as a scalar field's are.
+      return {size: size, align: align, used: scalar ? (0...size).to_a : [], objects: objects}
     end
     k = key(ty)
     raise @refused, 'unsupported semantic field type' unless k
@@ -568,8 +572,14 @@ class BorrowCallEffects
       result = f[2][1]
       # One (from-arg ...) per source the returned pointer may borrow from.
       alias_forms = f[2].drop(2)
+      # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
+      external_result = alias_forms == [['external']]
+      if external_result
+        raise bad, 'external result contract form' unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+        alias_forms = []
+      end
       alias_result = alias_forms[0]
-      unless alias_result || result == 'void' || (result.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(result))
+      unless alias_result || external_result || result == 'void' || (result.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(result))
         raise refused, 'call effects support only void or scalar results'
       end
       args = f[6].drop(1)
@@ -591,9 +601,12 @@ class BorrowCallEffects
           # A string or counted read is through a pointer to a one-byte character type; its extent is not in the type.
           raise refused, 'string effects require a character argument' unless %w[char signed_char unsigned_char].include?(ty)
         elsif arg[0] == 'external'
-          unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
-            raise refused, 'external effects require scalar pointees'
+          unless ty == 'void' || (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty))
+            raise refused, 'external effects require scalar or void pointees'
           end
+        elsif ty == 'void'
+          # A void pointee has no bytes to describe: the callee may only take its address, or reach external memory.
+          raise refused, 'void effects require an addr or external argument' unless arg[0] == 'addr'
         elsif ty.is_a?(Array) && ty[0] == 'struct' && !layouts.lookup(ty)
           raise refused, 'call aggregate effects require semantic layouts'
         else
@@ -636,11 +649,11 @@ class BorrowCallEffects
           if !pointee.equal?(result[1]) && form[-1] != 'shared'
             raise refused, 'returned aliases of const pointees must be shared'
           end
-          width = layouts.field_type(pointee, [])[:size]
+          width = (pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size])
           # An owned source is memory that argument K owns, such as a string's buffer (inline or on the heap). The
           # result keeps the whole argument borrowed, and accesses through it are not tracked, as for external memory.
-          width = layouts.field_type(source[1], [])[:size] if owned
-          if offset + width > layouts.field_type(source[1], [])[:size]
+          width = (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size]) if owned
+          if offset + width > (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size])
             raise refused, 'returned alias range escapes its source argument'
           end
           {arg: index, offset: offset, kind: form[-1], width: width, owned: owned}
@@ -653,7 +666,7 @@ class BorrowCallEffects
             end
           end
         end
-      elsif result.is_a?(Array)
+      elsif result.is_a?(Array) && !external_result
         raise refused, 'call effects support only void or scalar results'
       end
       @entries[name] = {result: result, args: args, alias: alias_result}

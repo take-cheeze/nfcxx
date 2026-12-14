@@ -796,6 +796,26 @@ for src in tests/pathb-borrow/calls/addr_uninit_ok.ir tests/pathb-borrow/returne
   echo "ok   $src (emitter and oracle parse addr arguments)"
   pass=$((pass + 1))
 done
+# Heap contracts: an external result (operator new), external and addr void arguments (operator delete, placement new),
+# and summary inference of both (an allocator's allocate and deallocate). Checked as the gate does, with inferred loan
+# ends and summaries; the accepted modules are emitted alike by the emitter and its oracle.
+for src in tests/pathb-borrow/heap/*.ir; do
+  want=$(head -1 "${src%.ir}.expect")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends --infer-summaries "$src" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! diff -u <(tail -n +2 "${src%.ir}.expect") "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    cat "$tmp/out"
+    exit 1
+  fi
+  if [ "$want" = 0 ]; then
+    scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/heap.qbe"
+    scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/heap-oracle.qbe"
+    cmp "$tmp/heap.qbe" "$tmp/heap-oracle.qbe"
+  fi
+  echo "ok   $src"
+  pass=$((pass + 1))
+done
 for src in tests/pathb-borrow/calls/cstr_*_ok.ir tests/pathb-borrow/calls/counted_*_ok.ir tests/pathb-borrow/calls/throw_external_ok.ir; do
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string.qbe"
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string-oracle.qbe"

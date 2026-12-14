@@ -436,7 +436,10 @@ This excludes packed layouts and overlapping empty subobjects for now.
 A union is a field type of its own, `(union-of SIZE ALIGN ALT...)`: its alternatives overlap at the
 union's offset (an alternative larger than the union is an error). No byte of it is required, so a
 whole-object borrow treats the union's bytes as padding, since the active member is not known
-statically. Each alternative's struct subobjects are declared at the union's offset, so a borrow of
+statically. The exception is a union whose alternatives are all scalars or pointers that fill it, as
+`nfcast::Value`'s `int64_t`, `double` and pointer do: whichever member is active holds every byte, so
+its bytes are required as a scalar field's are (`union_of_scalar*.ir`). If the frontend left a member
+out (below), the rule sees only the listed ones. Each alternative's struct subobjects are declared at the union's offset, so a borrow of
 one of them matches, and requires that alternative's own fields
 (`tests/pathb-borrow/layouts/union_of_*.ir`). The list may be empty: the C++ frontend leaves out a
 member it does not describe (a bit-field, an `__int128`, a struct without a record), so a borrow of
@@ -446,7 +449,10 @@ A slot using a known layout must match its size and provide sufficient alignment
 borrows must identify the root object or a declared nested subobject of the requested type at the
 correct offset. An arbitrary same-size byte range cannot claim a different struct's initialization
 mask. A root slot without a layout of its own (a Rust enum, whose variants overlap) has only untyped
-bytes, so a known aggregate may be borrowed at any offset inside it: a variant's payload. Layout validation runs before analysis and before code-generation pruning, including for
+bytes, so a known aggregate may be borrowed at any offset inside it: a variant's payload. An empty class
+(a record with no field, such as an allocator) holds no state, so a borrow of it requires no byte and
+may be at any offset: EDG lays an empty base out at no offset of its own, and the frontend's record
+omits it (`empty_base_borrow.ir`). Layout validation runs before analysis and before code-generation pruning, including for
 unused descriptors.
 
 Whole-aggregate borrow and reborrow creation checks only declared field bytes, recursively ignoring
@@ -698,7 +704,7 @@ Contracts are validated before pruning, including unused declarations.
 | Argument effect | Required behavior and analysis |
 | --- | --- |
 | `value TYPE` | A nonpointer scalar value; carries no tracked address provenance. |
-| `addr TYPE` | Takes the address only (`std::addressof`): no byte is accessed, so none need be initialized, but the place must be live and its loans active. It has no footprint for the overlap check. |
+| `addr TYPE` | Takes the address only (`std::addressof`): no byte is accessed, so none need be initialized, but the place must be live and its loans active. It has no footprint for the overlap check. `TYPE` may be `void` (placement new's pointer), and a null pointer qualifies. |
 | `read TYPE` | Reads an initialized value through the argument without changing it. |
 | `write TYPE` | Reads/mutates an existing initialized value, preserving its ownership identity. |
 | `init TYPE` | Definitely initializes the value's required bytes without reading the old value. |
@@ -885,7 +891,35 @@ Still refused: a defined variadic function (an `(ellipsis)` parameter), since it
 checker does not describe; a pointer loaded from memory, which is `unknown` even when it comes from a global; a
 format held in a local buffer (the NUL-terminated extent needs the unsized-pointer contract, which is future
 work); a variadic callee reached through a pointer; and a variadic contract that returns an alias. A defined
-function is never checked against a variadic or `external` summary.
+function is never checked against a variadic summary. An `external` argument of a defined function is external
+memory in its body: any access through it is `contract-not-closed`, so an inferred `external` argument is one the
+body only passes on, and a call to such a summary reads nothing through it. `TYPE` may be `void` (nothing is read),
+and a null pointer qualifies (see "Heap allocation").
+
+### Heap allocation (`scripts/pathb-heap.effects`)
+
+The global `operator new` forms return external memory, and the `operator delete` forms take it:
+
+```text
+(call-effects "_Znwm" (returns (ptr void) (external)) (may-throw) (noescape) (closed) (args (value unsigned_long)))
+(call-effects "_ZdlPv" (returns void) (nothrow) (noescape) (closed) (args (external void)))
+```
+
+`(external)`, alone after the result type, says the result points into memory that no local storage reaches, a
+fresh allocation. At a call the result's provenance is external, so its accesses are not tracked, and a store of a
+local's address into it is refused (the escape rule). `(external void)` takes only an external or null pointer, so
+deleting a local, or a pointer of unknown provenance, is refused at the call (`tests/pathb-borrow/heap/*.ir`). The
+heap itself is not modelled: a use after delete, a double delete and a leak are not reported. That is the trust the
+file carries. The gate loads it.
+
+A body checked against an `(external)` result must return only external pointers (`contract-return-mismatch:
+external memory`), so summary inference tries that result last for a pointer-returning function, and an allocator's
+`allocate` gets it. An argument that the body passes to an `external` argument is reported as `external-argument`
+on its region, and inference makes that argument `external`, so `deallocate` gets `(external T)`. Placement new
+(`operator new(size_t, void*)`) and placement delete are defined inline, and inference gives them `(addr void)`
+arguments; placement new's result is `(from-arg 1 0 exclusive)`. A `void` source takes no loan of its own: the
+result is the argument pointer itself, so construction into a local buffer is still governed by the buffer's scope
+(`placement_local_scope.ir`).
 
 ## Returned alias loans
 
@@ -1078,6 +1112,9 @@ The search is a verification loop, not a separate analysis:
    `addr` if the body still verifies so. `std::addressof`, `pointer_traits::pointer_to` and
    `basic_string::_M_local_data()` take their argument's address only, and their callers may then
    pass storage that is not initialized yet, such as a string's inline buffer.
+8. A pointer argument the body passes to an `external` argument becomes `external`, and a pointer
+   result that no source verifies tries `(external)` last (see "Heap allocation"). A `void` pointer
+   argument is only ever `addr` or `external`.
 
 A function with no surviving candidate keeps the plain analysis, and calls to it are still refused.
 So inference cannot accept anything the verifier would reject. It can only fail to find a
@@ -1300,7 +1337,7 @@ alongside the stage 1/2 tests.
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
-summaries, the runtime, libc and string effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
+summaries, the runtime, libc, string and heap effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
 exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
 user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
 `--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.

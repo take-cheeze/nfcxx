@@ -1,0 +1,4 @@
+(ir-module "addr" (layout (pointer 8) (int 4)))
+(call-effects "hint" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(function "test" (ret int) (params)
+(let %0 int (call int &"hint" (null (ptr void)))) (return %0))
