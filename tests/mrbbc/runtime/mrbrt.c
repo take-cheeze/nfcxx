@@ -3392,14 +3392,17 @@ static MConst *const_alloc(void) {
   /* Constant entries live as long as the registry. Share malloc overhead across a page. */
   static MConst *page;
   static unsigned left;
+  MConst *e;
   if (!left) {
     page = alloc(32 * sizeof *page);
     left = 32;
   }
-  return &page[--left];
+  e = &page[--left];
 #else
-  return alloc(sizeof(MConst));
+  MConst *e = alloc(sizeof(MConst));
 #endif
+  e->val = nil_value();  /* (a store into it releases what it held: alloc does not clear it) */
+  return e;
 }
 
 static MConst *const_find_in(MConst *list, const char *name) {
