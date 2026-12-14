@@ -301,6 +301,8 @@ struct Shared {
   std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
   std::set<std::string> program_syms;            // every symbol of the module's ireps (gem layers: names for dynamic sends)
   const std::vector<std::string> *dbg_filenames = nullptr;
+  std::vector<std::string> def_names;            // parallel tables for mrbbc_def_table_slice
+  std::string def_info;
   std::ostringstream data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
   std::map<std::string, int> sym_ids;            // LowerOptions::sym_ids: a name -> its number of first use (sym_arg)
@@ -320,7 +322,7 @@ struct Shared {
   std::map<const mrb::Irep *, std::string> lexical;
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
-  // --direct-static-sends (direct_static_prepare): what could subclass a class, or bind a name other than its one definition
+  // direct_static_prepare: what could subclass a class, or bind a name other than its one definition
   bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
   std::set<std::string> direct_no_subclass;     // the last name of a superclass or a module (a class of it may have a subclass)
   std::set<std::string> direct_no_bind;         // a name an alias makes
@@ -683,7 +685,7 @@ int g_pointer_bytes = 8;
 bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
-bool g_direct_static_sends = false;  // --direct-static-sends (direct_static_target)
+bool g_direct_static_sends = true;  // LowerOptions::direct_static_sends (--no-direct-static-sends turns direct_static_target off)
 bool g_typed_direct = false;  // --typed-direct-natives (typed_direct_prepare)
 const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
@@ -1937,29 +1939,27 @@ struct DefRow {
 bool def_row_fits(const DefRow &r) {
   return r.id >= 0 && r.id < 0x4000 && r.flags >= 0 && r.flags < 4 && r.min >= 0 && r.min < 128 && r.max >= -1 && r.max < 128;
 }
-// The operands of mrbbc_def_table for rows: a static array of the names' addresses and a data item of 4 bytes per
-// row (the number and flags as a little-endian 16-bit word, then min and max). A boot-time loop over a table is smaller
-// than a call per def.
+// Keep the definition sites separate, but put their rows in one array pair so consecutive installations can share a run.
 std::string def_table(Shared &sh, const std::vector<DefRow> &rows) {
-  const std::string n = std::to_string(sh.serial++);
-  std::string info;
-  std::ostringstream names;
-  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
-  names << "(global \"mrbbc_defn" << n << "\" (const (array " << rows.size() << " (ptr char))) " << rows.size() * pb << " " << pb
-        << " (static) (init";
-  for (std::size_t i = 0; i < rows.size(); ++i) {
-    const DefRow &r = rows[i];
+  const std::size_t start = sh.def_names.size();
+  for (const DefRow &r : rows) {
+    sh.def_names.push_back(symbol_data(sh, r.name));
     const unsigned w = static_cast<unsigned>(r.id) | static_cast<unsigned>(r.flags) << 14;
-    info += static_cast<char>(w & 0xff);
-    info += static_cast<char>(w >> 8);
-    info += static_cast<char>(static_cast<signed char>(r.min));
-    info += static_cast<char>(static_cast<signed char>(r.max));
-    names << " (addr " << i * pb << " (ptr char) @\"" << symbol_data(sh, r.name) << "\" 0)";
+    sh.def_info += static_cast<char>(w & 0xff);
+    sh.def_info += static_cast<char>(w >> 8);
+    sh.def_info += static_cast<char>(static_cast<signed char>(r.min));
+    sh.def_info += static_cast<char>(static_cast<signed char>(r.max));
   }
-  names << "))\n";
-  sh.data << names.str();
-  add_data(sh, "mrbbc_defi" + n, info);
-  return "@\"mrbbc_defn" + n + "\" @\"mrbbc_defi" + n + "\" (const long " + std::to_string(rows.size()) + ")";
+  return "@\"mrbbc_defn\" @\"mrbbc_defi\" (const long " + std::to_string(start) + ") (const long " + std::to_string(rows.size()) + ")";
+}
+
+void emit_name_items(Shared &sh, const std::string &name, const std::vector<std::string> &items) {
+  if (items.empty()) return;
+  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
+  sh.data << "(global \"" << name << "\" (const (array " << items.size() << " (ptr char))) " << items.size() * pb
+          << " " << pb << " (static) (init";
+  for (std::size_t i = 0; i < items.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << items[i] << "\" 0)";
+  sh.data << "))\n";
 }
 
 // A static table of names (the mrbgem layers' tables, mrbbc_gem_tables): a constant array of the addresses of their
@@ -4865,7 +4865,7 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
     const std::string mname = sh.method_names.at(&body);
     const std::vector<DefRow> rows{{mname, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
                                     bp.rest != 0 ? -1L : bp.len(), static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)}};
-    c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int 0)))");
+    c.line("(eval (call void &\"mrbbc_def_table_slice\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int 0)))");
     c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(a) + " " + sym_arg(sh, mname) + "))");
     return;
   }
@@ -4898,13 +4898,13 @@ bool file_io_read(const std::string &name) {
   return names.count(name) != 0;
 }
 
-// --direct-static-sends. A self call of a name in a method of a class binds to the one method of that name in the program
+// A self call of a name in a method of a class binds to the one method of that name in the program
 // with no lookup, when every condition below holds (the proof; the code is the caller's `id` set to the method's number):
 //  - the caller is an instance method of a class body (not a block, which may run under instance_eval), and the target is
 //    an instance method of the same class body (lexical scope equal), not pruned;
 //  - the name has no other definition: methods_named, a run-time attr (dyn_*) and define_method (dm_id) give one number;
 //  - no class or module of the same last name may be a subclass or include point (direct_no_subclass): a superclass
-//    expression that is not a constant is a refusal of the flag, and so is any Class.new with an argument;
+//    expression that is not a constant disables the rule, and so does any Class.new with an argument;
 //  - no alias of the name (direct_no_bind), and the program has no refinement, prepend, extend, eval or method removal
 //    (direct_disabled), so the lookup from self (its class or the class's instances) reaches the method first.
 // The receiver of a self call in a method is an instance of its class: nothing else can be between it and the method.
@@ -5249,13 +5249,15 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
   c.typed_params = params;
 }
 
-// The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
-int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
-  if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
-  if (sh.instance_defs.count(&c.irep) == 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
+// The method number a self call of name in the caller binds to with no lookup, under the proof given by disabled,
+// no_subclass and no_bind (direct_static_prepare's fields), or -1.
+int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name, bool disabled,
+                        const std::set<std::string> &no_subclass, const std::set<std::string> &no_bind) {
+  if (disabled || c.kind != Kind::Method || g_module_mode) return -1;
+  if (sh.instance_defs.count(&c.irep) == 0 || sh.native_names.count(name) != 0 || no_bind.count(name) != 0) return -1;
   const auto caller = sh.lexical.find(&c.irep);
   if (caller == sh.lexical.end() || caller->second.empty()) return -1;
-  if (sh.direct_no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
+  if (no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
   // the numbers emit_method_branches tests for the name
   std::set<int> ids;
   const auto named = sh.methods_named.find(name);
@@ -5273,6 +5275,42 @@ int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name
   if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
   const auto home = sh.lexical.find(body);
   if (home == sh.lexical.end() || home->second != caller->second) return -1;
+  return m;
+}
+
+int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
+  if (!g_direct_static_sends) return -1;
+  return direct_target_under(sh, c, name, sh.direct_disabled, sh.direct_no_subclass, sh.direct_no_bind);
+}
+
+// ARG_SHAPES (bc2cpp's codegen_arg_shapes.rb): a self call with a literal block, or to a target with a `&blk` or rest
+// parameter, binds direct under direct_static_prepare's proof with no flag. Soundness: that proof runs on a copy of
+// the Shared (g_shape_proof), so the flag's fields and their readers (g_new_safe, typed natives) are unchanged; a
+// splat (n = 15) stays on dispatch, its length not being proven.
+struct DirectProof {
+  bool disabled = true;  // until shape_proof_prepare has run on the module
+  std::set<std::string> no_subclass, no_bind;
+};
+DirectProof g_shape_proof;
+
+void shape_proof_prepare(const mrb::Irep &root) {
+  Shared scan;
+  direct_static_prepare(scan, root);
+  g_shape_proof = DirectProof{scan.direct_disabled, std::move(scan.direct_no_subclass), std::move(scan.direct_no_bind)};
+}
+
+// The count is checked here, as mrbbc_find's check_arity does for the lookup this form skips: a count the callee does not
+// take (or any keyword) stays on dispatch, which raises the ArgumentError.
+int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n, unsigned k, bool has_blk) {
+  if (n == 15 || k != 0) return -1;
+  const DirectProof &p = g_shape_proof;
+  const int m = g_direct_static_sends ? direct_static_target(sh, c, name)
+                                      : direct_target_under(sh, c, name, p.disabled, p.no_subclass, p.no_bind);
+  if (m < 0) return -1;
+  Params bp;
+  if (!body_params(*sh.methods[m], bp) || bp.kd != 0 || bp.kdict) return -1;
+  if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;
+  if (!g_direct_static_sends && !has_blk && bp.rest == 0 && !bp.blk) return -1;
   return m;
 }
 
@@ -5916,7 +5954,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
   const unsigned blk_reg = block_reg(a, n, k);
-  const int direct_m = dispatch && mode == SendMode::kSelf ? direct_static_target(sh, c, name) : -1;
+  const int direct_m = dispatch && mode == SendMode::kSelf ? direct_self_target(sh, c, name, n, k, has_blk) : -1;
   const bool shared_fc = dispatch && g_shared_dispatch && g_no_ic && direct_m < 0;
   const bool fc_const_ak = n != 15 && k != 15;
   std::string sd_id, sd_argv, sd_blk, sd_argc, sd_kw;
@@ -15776,7 +15814,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           const std::size_t j = in.op == mrb::OP_TDEF || sdef_run ? def_run(idx, rows) : idx + 1;
           // a single def too: the runtime keeps a table's rows in static data (a run node, not a method entry per def)
           if (def_row_fits(rows[0])) {
-            c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " " +
+            c.line("(eval (call void &\"mrbbc_def_table_slice\" " + c.reg(0) + " " + def_table(sh, rows) + " " +
                    (how == 4 ? c.reg(0) : std::string("$\"visibility\"")) + " (const int " + num(how) + ")))");
             if (!reg_overwritten(j, x[0]))
               c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_arg(sh, rows.back().name) + "))");
@@ -16407,7 +16445,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           bool fits = !rows.empty();
           for (const DefRow &r : rows) fits = fits && def_row_fits(r);
           if (fits) {
-            c.line("(eval (call void &\"mrbbc_def_table\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int " +
+            c.line("(eval (call void &\"mrbbc_def_table_slice\" " + c.reg(0) + " " + def_table(sh, rows) + " $\"visibility\" (const int " +
                    (singleton ? "1" : "0") + ")))");
             store_tag(c, c.reg(x[0]), kTagNil);
             break;
@@ -16922,7 +16960,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
-        const int direct_m = direct_static_target(sh, c, name);
+        const int direct_m = direct_self_target(sh, c, name, n, k, in.op == mrb::OP_SSENDB);
         bool nb_unwind = false;
         // the block: the one the instruction passes (after the arguments), or nil
         if (g_shared_dispatch && g_no_ic && direct_m < 0) {
@@ -18803,6 +18841,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
   std::vector<std::string> owner_rows;
   std::vector<std::string> *owner_out = owners != nullptr ? owners : (options.world_methods.empty() ? nullptr : &owner_rows);
@@ -18891,6 +18930,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
   bool no_complex = false;
   if (sh.gems != nullptr) {
@@ -19098,6 +19138,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
+  else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
   for (std::size_t m = 0; m < sh.methods.size(); ++m) {
     const int id = g_method_base + static_cast<int>(m);
@@ -19383,13 +19424,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.param_shapes) param_shapes_data(sh);
   if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
-  if (!sh.lit_names.empty()) {
-    const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
-    sh.data << "(global \"mrbbc_litnames\" (const (array " << sh.lit_names.size() << " (ptr char))) " << sh.lit_names.size() * pb
-            << " " << pb << " (static) (init";
-    for (std::size_t i = 0; i < sh.lit_names.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << sh.lit_names[i] << "\" 0)";
-    sh.data << "))\n";
-  }
+  emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
+  emit_name_items(sh, "mrbbc_defn", sh.def_names);
+  if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);
   emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);

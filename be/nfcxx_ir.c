@@ -9467,6 +9467,7 @@ static void ir_function(a_routine_ptr rout)
   ir_buf_write(&hdr, nf_out);
   ir_buf_write(&params, nf_out);
   fputs(")", nf_out);
+  if (rout->nfcxx_unchecked) fputs("\n  (unchecked)", nf_out); /* [[nfcxx::unchecked]]: the borrow checker does not check this function */
 #if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
   if (ir_noinline_attr && rout->never_inline) fputs("\n  (noinline)", nf_out); /* __attribute__((noinline)) */
   /* __attribute__((used)): kept though nothing refers to it (a static function the kernel's asm-offsets.c only uses for its asm

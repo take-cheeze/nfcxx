@@ -10,7 +10,7 @@ int take_p(int a, P) { return a; }
 int take_q(int a, Q) { return a; }
 int take_big(int a, Big) { return a; }
 
-int main() {
+[[nfcxx::unchecked]] int main() {
   P p;
   Q q;
   Big b;
