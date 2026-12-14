@@ -18254,11 +18254,40 @@ void number_sym_ids(Shared &sh) {
   if (body == std::string::npos) throw std::runtime_error("--sym-ids: the module has no mrb_irep_0");
   body = out.find('\n', body) + 1;
   while (out.compare(body, 8, "  (slot ") == 0) body = out.find('\n', body) + 1;
-  out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" @\"mrbbc_symtab\"))\n");
+  // The table is every symbol name of the module (the ones sym_arg indexes first), so the runtime keeps them in ROM
+  // (mrbrt.c's ROM symbols) with a name-sorted index to find them by; past 65535 names there is no index.
+  std::map<std::string, std::string> name_of;
+  for (const auto &[name, item] : sh.symbols) name_of[item] = name;
+  std::vector<std::string> items;
+  for (std::size_t k = 0; k < n; ++k) items.push_back(sh.sym_id_items[order[k]]);
+  {
+    const std::set<std::string> indexed(items.begin(), items.end());
+    for (const auto &[name, item] : sh.symbols) {
+      if (indexed.count(item) == 0 && name.find('\0') == std::string::npos) items.push_back(item);
+    }
+  }
+  const std::size_t total = items.size();
+  std::vector<std::size_t> by_name(total);
+  for (std::size_t k = 0; k < total; ++k) by_name[k] = k;
+  std::sort(by_name.begin(), by_name.end(), [&](std::size_t a, std::size_t b) { return name_of[items[a]] < name_of[items[b]]; });
+  const bool sorted = total > 0 && total <= 65535;
+  bool unique = true;  // (two indexed items of one name cannot be told apart by the search)
+  for (std::size_t k = 1; k < total; ++k) unique = unique && name_of[items[by_name[k - 1]]] != name_of[items[by_name[k]]];
+  std::string sorted_bytes;
+  if (sorted && unique) {
+    for (std::size_t k : by_name) {
+      sorted_bytes += static_cast<char>(k & 0xff);
+      sorted_bytes += static_cast<char>(k >> 8);
+    }
+    add_data(sh, "mrbbc_symtab_sorted", sorted_bytes);
+  }
+  out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" @\"mrbbc_symtab\" (const long " +
+                       std::to_string(sorted && unique ? total : 0) + ") @\"" +
+                       (sorted && unique ? "mrbbc_symtab_sorted" : "mrbbc_symtab") + "\"))\n");
   text = std::move(out);
   const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
-  sh.data << "(global \"mrbbc_symtab\" (const (array " << n << " (ptr char))) " << n * pb << " " << pb << " (static) (init";
-  for (std::size_t k = 0; k < n; ++k) sh.data << " (addr " << k * pb << " (ptr char) @\"" << sh.sym_id_items[order[k]] << "\" 0)";
+  sh.data << "(global \"mrbbc_symtab\" (const (array " << total << " (ptr char))) " << total * pb << " " << pb << " (static) (init";
+  for (std::size_t k = 0; k < total; ++k) sh.data << " (addr " << k * pb << " (ptr char) @\"" << items[k] << "\" 0)";
   sh.data << "))\n";
 }
 
