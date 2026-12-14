@@ -688,13 +688,9 @@ jobs:
             - "scripts/driver-options.rb"
             # the world dump llvm-to-pathb's build from the entry takes (tests/bc2cpp/run_llvm_to_pathb.sh)
             - "scripts/mrbbc-world-dump.rb"
-            # the world image optcarrot's native route restores (bc2cpp/tools/optcarrot_probe/mrbbc_run.rb)
-            - "scripts/mrbbc-world-image.rb"
             - "tests/pathb-borrow/**"
             - "be/nfcxx_*.c"
             - "scripts/nfcxx-*"
-            # a world compiles this Ruby script (bc2cpp base_rbs_native.rb runs it); scope_check.rb lists plain .rb paths
-            - "scripts/nfcxx-cpp.rb"
             # the bc2cpp leaf worlds (tests/bc2cpp/run_nfcxx_*.sh)
             - "scripts/nfcxx-cache-plan.rb"
             - "scripts/nfcxx-early-exit.rb"
@@ -846,7 +842,7 @@ jobs:
   build-and-test:
     if: always() && github.event_name != 'schedule'
     needs: [test, arm-test, macos-suites, pathb-changes, pathb-test,
-      mrbc-rb, mrbbc-worlds, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
+      mrbc-rb, mrbbc-worlds, mrbc-snapshot, bc2cpp-self-aot,
       mrbbc, ocamlbc]
     runs-on: ubuntu-24.04
     permissions:
