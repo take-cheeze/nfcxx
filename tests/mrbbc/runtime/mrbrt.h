@@ -169,7 +169,8 @@ typedef struct MrbbcGCFrame {
   void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */
   MrbbcCallError *error, *saved_error; /* exception objects held by protected regions */
 } MrbbcGCFrame;
-typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 72 ? 1 : -1];
+/* mrb_lower.cpp (gc_frame_slot) reserves nine pointer-sized words for this record */
+typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) == 9 * sizeof(void *) ? 1 : -1];
 /* Keep error records alive across allocations until their owning frame leaves. */
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error);
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
@@ -462,7 +463,8 @@ void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, 
  * caller's C frame (rec, MRBBC_BLK_REC_BYTES, not a root: the collector never marks or frees it), as mrbbc_block would fill a
  * heap one. mrbbc_blk_promote replaces such a record in *blk by a closure of the heap (owning the caller's heap frame, as
  * mrbbc_clo_own_top), for a call that may keep the block; any other block value is left as it is. */
-#define MRBBC_BLK_REC_BYTES 640
+/* 80 pointer-sized words, as mrb_lower.cpp's blk_rec_bytes reserves */
+#define MRBBC_BLK_REC_BYTES (80 * sizeof(void *))
 void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home);
 void mrbbc_blk_promote(MV *blk);
 int mrbbc_blk_fwd_safe(int id, const MV *recv, int kind);
