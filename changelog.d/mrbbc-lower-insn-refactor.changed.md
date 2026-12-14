@@ -1,0 +1,1 @@
+- mrbbc: lowering one instruction is a function over the irep's plans (lower_insn), with an optional register map on the frame for an inliner; the lowered output is unchanged.
