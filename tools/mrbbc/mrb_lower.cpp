@@ -6152,7 +6152,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ? (name == "owner" ? 1 : name == "receiver" ? 2 : name == "to_proc" ? 3 : -1) : -1;
   // Proc#arity, parameters and lambda?, and Method#arity and parameters (mrbbc_proc_query, from the program's parameter
   // lists: param_shapes_data)
-  const int proc_query = (!has_blk && n == 0 && k == 0)
+  // Removing proc-ext also removes mruby-method. A program-defined parameters reader then needs no shape tables.
+  const bool user_parameters = dispatch && name == "parameters" && sh.gems && !sh.gems->enabled("mruby-proc-ext");
+  const int proc_query = (!has_blk && n == 0 && k == 0 && !user_parameters)
       ? (name == "arity" ? 0 : name == "parameters" ? 1 : name == "lambda?" ? 2 : -1) : -1;
   // the host's objects (mrbbc_host_send): File, Dir and IO's class methods, and the standard streams' write, print, puts
   // and flush (a splat of arguments too: `@io.write(*args)`), an IO's close, closed? and rewind, and an open File's
