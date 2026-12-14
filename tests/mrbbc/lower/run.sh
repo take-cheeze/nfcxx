@@ -584,6 +584,19 @@ else
   fail=1
 fi
 
+# A call of a program method without keywords or a splat passes its registers (R[a] .. R[a+n]) as the argument vector:
+# the receiver's operand is the vector's.
+printf 'class C\n  def f(a, b) = a + b\nend\ndef g(c) = c.f(1, 2)\ng(C.new)\n' > "$work/argv_reg.rb"
+if "$MRBC" -o "$work/argv_reg.rite" "$work/argv_reg.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argv_reg.rite" > "$work/argv_reg.ir" &&
+  awk '/call int &"mrbbc_find_and_call_nb"/ { n++; if (match($0, / %[0-9]+ %[0-9]+ @/)) { split(substr($0, RSTART + 1, RLENGTH - 3), o, " "); if (o[1] == o[2]) same++ } }
+       END { exit !(n >= 1 && same == n) }' "$work/argv_reg.ir"; then
+  :
+else
+  echo "FAIL argv in registers: expected each send to pass its receiver's register as the argument vector"
+  fail=1
+fi
+
 # A native entry roots its body and dependencies and binds to the compiled method.
 if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled \
