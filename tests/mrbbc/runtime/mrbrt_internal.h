@@ -301,7 +301,8 @@ typedef struct MDef {
 } MDef;
 
 /* A run of a def table (mrbbc_def_table) on a method list, in place of an MDef per row: the rows stay in the program's
- * static data (names[i], and info's 4 bytes per row), the last one the newest, so a method costs no RAM until something
+ * static data (names[i], and info's 4 bytes per row; names NULL: 6 bytes, the last two the name's index into the
+ * program's symbol table, mrbbc_symtab_init), the last one the newest, so a method costs no RAM until something
  * changes it (add_def then gives the row an MDef of its own in its place, run_split). vis is the visibility of the run's
  * rows (initialize and the other private_name ones: private). Told apart from an MDef by its GCHdr kind (GC_RUN). */
 typedef struct MRun {

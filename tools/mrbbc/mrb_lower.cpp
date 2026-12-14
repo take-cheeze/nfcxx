@@ -306,6 +306,7 @@ struct Shared {
   std::set<std::string> program_syms;            // every symbol of the module's ireps (gem layers: names for dynamic sends)
   const std::vector<std::string> *dbg_filenames = nullptr;
   std::vector<std::string> def_names;            // parallel tables for mrbbc_def_table_slice
+  std::map<std::string, std::size_t> symtab_at;  // --sym-ids: a name item's index in mrbbc_symtab (number_sym_ids)
   std::string def_info;
   std::ostringstream data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
@@ -19760,6 +19761,7 @@ void number_sym_ids(Shared &sh) {
   sh.data << "(global \"mrbbc_symtab\" (const (array " << n << " (ptr char))) " << n * pb << " " << pb << " (static) (init";
   for (std::size_t k = 0; k < n; ++k) sh.data << " (addr " << k * pb << " (ptr char) @\"" << sh.sym_id_items[order[k]] << "\" 0)";
   sh.data << "))\n";
+  for (std::size_t k = 0; k < n; ++k) sh.symtab_at.emplace(sh.sym_id_items[order[k]], k);
 }
 
 }  // namespace
@@ -20334,8 +20336,25 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (g_static_dyn_sends) static_names_table(sh);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
-  emit_name_items(sh, "mrbbc_defn", sh.def_names);
-  if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);
+  // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses
+  bool def_idx = !sh.def_names.empty() && !sh.symtab_at.empty() && sh.symtab_at.size() <= 65535;
+  for (const std::string &item : sh.def_names) def_idx = def_idx && sh.symtab_at.count(item) != 0;
+  if (def_idx) {
+    std::string info;
+    for (std::size_t i = 0; i < sh.def_names.size(); ++i) {
+      const std::size_t k = sh.symtab_at.at(sh.def_names[i]);
+      info += sh.def_info.substr(4 * i, 4);
+      info += static_cast<char>(k & 0xff);
+      info += static_cast<char>(k >> 8);
+    }
+    const std::string op = "@\"mrbbc_defn\"";
+    std::string &t = sh.functions;
+    for (std::size_t at = t.find(op); at != std::string::npos; at = t.find(op, at)) t.replace(at, op.size(), "(const long 0)");
+    add_data(sh, "mrbbc_defi", info);
+  } else {
+    emit_name_items(sh, "mrbbc_defn", sh.def_names);
+    if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);
+  }
   emit_entry_points(sh, options);
   emit_i64_exports(sh, options);
   if (options.world_enter) sh.functions = world_enter_hooks(sh.functions);
