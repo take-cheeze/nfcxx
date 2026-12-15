@@ -417,6 +417,7 @@ struct Shared {
   // Owner facts recorded by collect, for report_refusals' owner lines (--report-owners): the class body whose TDEF gives each
   // method body, and each class body's superclass ("" for none, "?" when it is not a constant or nil)
   std::map<const mrb::Irep *, const mrb::Irep *> method_class;
+  std::map<const mrb::Irep *, std::set<std::string>> class_defined;  // instance defs & attr_* defined in a class body
   std::map<const mrb::Irep *, std::string> class_super;
   std::set<const mrb::Irep *> mixin_bodies;  // the class bodies that include, prepend or extend (owner_chain_clear)
   std::set<const mrb::Irep *> module_bodies;  // the module bodies (a module is in no superclass chain: may_inherit)
@@ -3968,8 +3969,14 @@ bool literal_string_elem(const mrb::Irep &irep, const std::vector<mrb::Insn> &in
       cur = j;
       continue;
     }
-    if (w.op == mrb::OP_LOADSYM || w.op == mrb::OP_SYMBOL) {
+    if (w.op == mrb::OP_LOADSYM) {
       out = sym_at(irep, w.args.at(1), w.pc);
+      return true;
+    }
+    if (w.op == mrb::OP_SYMBOL) {
+      const mrb::Pool &k = pool_at(irep, w.args.at(1), w.pc);
+      if (k.kind != mrb::Pool::Kind::Str) return false;
+      out = k.s;
       return true;
     }
     if (w.op == mrb::OP_STRING || w.op == mrb::OP_FSTRING) {
@@ -4083,8 +4090,14 @@ bool name_pattern(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, st
   const std::size_t last = writer(idx, reg);
   if (last >= insns.size()) return false;
   const mrb::Insn &ld = insns[last];
-  if (ld.op == mrb::OP_LOADSYM || ld.op == mrb::OP_SYMBOL) {
+  if (ld.op == mrb::OP_LOADSYM) {
     pattern = escape_pattern_stars(sym_at(irep, ld.args.at(1), ld.pc));
+    return true;
+  }
+  if (ld.op == mrb::OP_SYMBOL) {
+    const mrb::Pool &k = pool_at(irep, ld.args.at(1), ld.pc);
+    if (k.kind != mrb::Pool::Kind::Str) return false;
+    pattern = escape_pattern_stars(k.s);
     return true;
   }
   if (ld.op != mrb::OP_STRCAT && ld.op != mrb::OP_STRING && ld.op != mrb::OP_FSTRING) return false;
@@ -4333,8 +4346,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     sh.method_names[body] = name;
     if (singleton) sh.singleton_bodies.insert(body);
     if (kind == Kind::Class) sh.method_class[body] = &irep;
-    if (!singleton && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0)
+    if (!singleton && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0) {
       sh.instance_defs.insert(body);
+      sh.class_defined[&irep].insert(name);
+    }
     if (singleton || kind == Kind::Class || kind == Kind::Block) sh.in_class.insert(name);
     if (!singleton && kind == Kind::Main) {
       sh.top.insert(name);
@@ -4474,6 +4489,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           site.emplace_back(mname, id, writer);
           sh.defined.insert(mname);
           sh.in_class.insert(mname);
+          if (sh.sclass_bodies.count(&irep) == 0) sh.class_defined[&irep].insert(mname);
         }
       }
       if (site.empty()) sh.attr_sites.erase({&irep, in.pc});
@@ -18005,7 +18021,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;
         }
-        if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
+        const bool own_class_def = home != nullptr && sh.method_class.count(home) != 0 &&
+                                   sh.class_defined.count(sh.method_class.at(home)) != 0 &&
+                                   sh.class_defined.at(sh.method_class.at(home)).count(name) != 0;
+        if (object_method(name) && !own_class_def)
+          refuse_method(name, "is an Object method, which a self call is not lowered for");
         const int direct_m = direct_self_target(sh, c, name, n, k, in.op == mrb::OP_SSENDB);
         // CALL_INLINE: a straight-line callee is lowered as its body (no lookup, no call, no frame of its own)
         if ((c.esc == nullptr || !esc_blocked(*c.esc, c.pc)) && k == 0 && n != 15 && in.op != mrb::OP_SSENDB &&
