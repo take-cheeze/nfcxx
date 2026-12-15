@@ -996,6 +996,16 @@ static void sym_grow(void) {
 #else
 #define SYM_STATIC_BASE 0x10000000L
 #endif
+#ifndef MRBBC_NO_SYMTAB
+#define MRBBC_NO_SYMTAB 0
+#endif
+#if MRBBC_NO_SYMTAB
+static int sym_static_p(long id) { (void)id; return 0; }
+static const char *sym_name(long id) { return DYN_NAME(id); }
+#define SYM_NAME(id) sym_name(id)
+static unsigned char sym_encoding(long id) { return dyn_encoding(id); }
+static long sym_static_find(const char *name) { (void)name; return -1; }
+#else
 static const char *const *symtab;
 static const unsigned char *symtab_sorted; /* little-endian 16-bit indexes */
 #define SYMTAB_SORTED(i) ((long)symtab_sorted[2 * (i)] | (long)symtab_sorted[2 * (i) + 1] << 8)
@@ -1037,6 +1047,7 @@ static long sym_static_find(const char *name) {
   }
   return -1;
 }
+#endif
 
 typedef struct SymTable {
   SymSlot *slots; /* open addressing: index + 1, or 0 for an empty entry */
@@ -1097,6 +1108,7 @@ static long intern_enc(const char *name, int binary) {
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
 #endif
+#if !MRBBC_NO_SYMTAB
   if (!binary) {
     long k = sym_static_find(name);
     if (k >= 0) {
@@ -1105,6 +1117,7 @@ static long intern_enc(const char *name, int binary) {
       return k;
     }
   }
+#endif
   unsigned long hash = name_hash(name);
   SymTable *table = &sym_tables[sym_shard(hash)];
   for (i = table->cap ? sym_bucket(hash, table->cap) : 0;
@@ -1141,10 +1154,12 @@ static long intern_lookup_enc(const char *name, int binary) {
   SymCache *e = sym_cache_slot(name);
   if (!binary && e->name == name) return e->sym;
 #endif
+#if !MRBBC_NO_SYMTAB
   if (!binary) {
     long k = sym_static_find(name);
     if (k >= 0) return sym_static_id(k);
   }
+#endif
   unsigned long hash = name_hash(name);
   const SymTable *table = &sym_tables[sym_shard(hash)];
   if (table->cap == 0) return -1;
@@ -1598,6 +1613,7 @@ void mrbbc_sym(MV *dst, const char *name) { rc_fput(dst, sym_value(intern(name))
 
 /* names: the program's table of n names; sorted: their indexes in byte order of the names (NULL: they are interned at run
  * time as any other name). A name interned before this call keeps its id (sym_alias). */
+#if !MRBBC_NO_SYMTAB
 void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted) {
   long j, m = 0;
   symtab = names;
@@ -1638,6 +1654,7 @@ void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, in
   mrbbc_def_in_mode(cls, symtab[name], id, min, max, flags, mode);
 }
 void mrbbc_getglobal_i(MV *dst, int name) { mrbbc_getglobal(dst, symtab[name]); }
+#endif
 
 /* Object, the root class: made on first use (a root of the collector), so that under the 4-byte layout its address is the
  * arena's. */
@@ -1689,7 +1706,9 @@ typedef struct MethCache { const void *cls; const char *name; MHit hit; struct M
 #ifndef MRBBC_NO_IVAR_CACHE
 static IvarCache ivar_cache[IVAR_CACHE_SIZE];
 #endif
+#ifndef MRBBC_NO_METH_CACHE
 static MethCache meth_cache[METH_CACHE_SIZE];
+#endif
 static size_t lookup_slot(const void *a, const char *b, size_t size) {
   uint64_t h = (uint64_t)(uintptr_t)a * UINT64_C(0x9E3779B97F4A7C15) ^ (uint64_t)(uintptr_t)b * UINT64_C(0xC2B2AE3D27D4EB4F);
   return (size_t)(h >> 40) & (size - 1);
@@ -1709,9 +1728,14 @@ static const char *nrun_name(const MNRun *r, int i) {
 /* a def table's rows (see MRun): 4 bytes each, or 6 with the name's symbol-table index when there is no names table */
 static size_t drow_bytes(const char *const *names) { return names != NULL ? 4 : 6; }
 static const char *drow_name(const char *const *names, const unsigned char *info, long i) {
-  if (names != NULL) return names[i];
-  info += 6 * (size_t)i;
-  return symtab[info[4] | info[5] << 8];
+#if !MRBBC_NO_SYMTAB
+  if (names == NULL) {
+    info += 6 * (size_t)i;
+    return symtab[info[4] | info[5] << 8];
+  }
+#endif
+  (void)info;
+  return names[i];
 }
 static const char *mrun_name(const MRun *r, int i) { return drow_name(r->names, r->info, i); }
 static const char *run_name(const MDef *d, int i) {
@@ -2104,6 +2128,9 @@ static MHit find_chain_walk(MClass *c, const char *name, MClass **where) {
 
 /* find_chain_walk through the method cache (see "lookup caches") */
 static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
+#ifdef MRBBC_NO_METH_CACHE
+  return find_chain_walk(c, name, where);
+#else
   MethCache *e = &meth_cache[lookup_slot(c, name, METH_CACHE_SIZE)];
   MClass *at = NULL;
   MHit h;
@@ -2121,6 +2148,7 @@ static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
   }
   if (h.node != NULL && where != NULL) *where = at;
   return h;
+#endif
 }
 
 static const MDef *find_chain(MClass *c, const char *name, MClass **where, MDef *buf) {
@@ -2970,6 +2998,9 @@ static MHit find_sdef_chain_hit(MClass *c, const char *name) {
 /* find_sdef_chain_hit through the method cache (see "lookup caches"), keyed by &c->sdefs: no class is at that address, so
  * the singleton side of c has entries apart from its instance side, in the same table */
 static MHit find_sdef_cached(MClass *c, const char *name) {
+#ifdef MRBBC_NO_METH_CACHE
+  return find_sdef_chain_hit(c, name);
+#else
   MethCache *e = &meth_cache[lookup_slot(&c->sdefs, name, METH_CACHE_SIZE)];
   MHit h;
   if (e->cls == &c->sdefs && e->name == name && e->epoch == meth_epoch) return e->hit;
@@ -2982,6 +3013,7 @@ static MHit find_sdef_cached(MClass *c, const char *name) {
     e->epoch = meth_epoch;
   }
   return h;
+#endif
 }
 
 static const MDef *find_sdef_chain(MClass *c, const char *name, MDef *buf) { return hit_def(find_sdef_cached(c, name), buf); }
@@ -3627,6 +3659,7 @@ static int const_rom_link(MClass *c, const MV *val, long k) {
   const MConst *e;
   MConst **at = &c->consts;
   long sym;
+#if !MRBBC_NO_SYMTAB
   if (crom == NULL || k < 0 || k >= crom_n) return 0;
   e = (const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride);
   if (!e->rom || !same_value(val, &e->val) || (long)e->sym >= symtab_n) return 0;
@@ -3638,6 +3671,10 @@ static int const_rom_link(MClass *c, const MV *val, long k) {
   *at = (MConst *)(uintptr_t)e;
   meth_epoch++; /* the constant cache */
   return 1;
+#else
+  (void)c; (void)val; (void)k; (void)e; (void)at; (void)sym;
+  return 0;
+#endif
 }
 static MConst *const_find(const MClass *c, const char *name) { return const_find_in(c->consts, name); }
 
@@ -4210,6 +4247,7 @@ void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) 
   rc_fput(dst, *recv);
 }
 
+#if !MRBBC_NO_SYMTAB
 /* SETCONST of an immediate the lowering knows (CONST_ROM): node k of the table when it links, else mrbbc_setconst's */
 void mrbbc_setconst_rom(const MV *target, int name, const MV *val, long node) {
   MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
@@ -4217,6 +4255,7 @@ void mrbbc_setconst_rom(const MV *target, int name, const MV *val, long node) {
   check_mutable(&owner);
   if (!const_rom_link(c, val, node)) mrbbc_setconst(&owner, symtab[name], val);
 }
+#endif
 
 void mrbbc_setconst_object(const char *name, const MV *val) {
   MV top;
@@ -4732,15 +4771,22 @@ static inline long ivl_key(const MClass *c, long j) {
 }
 /* the symbol of slot j of c's layout */
 static long ivl_sym(const MClass *c, long j) {
-  return c->ivl_rom ? sym_static_id(ivl_key(c, j)) : ((const long *)c->ivl)[j];
+#if !MRBBC_NO_SYMTAB
+  if (c->ivl_rom) return sym_static_id(ivl_key(c, j));
+#endif
+  return ((const long *)c->ivl)[j];
 }
 /* the ROM symbol table index of the symbol sym, or -1 */
 static long sym_static_key(long sym) {
+#if !MRBBC_NO_SYMTAB
   long a;
   if (sym_static_p(sym)) return sym - SYM_STATIC_BASE;
   for (a = 0; a < sym_alias_n; a++) {
     if (sym_alias[a].id == sym) return sym_alias[a].k;
   }
+#else
+  (void)sym;
+#endif
   return -1;
 }
 /* the slot of the symbol sym in c's layout, or -1 */
@@ -4805,6 +4851,7 @@ void mrbbc_ivl_static(const MV *cls, const char *const *names, long n) {
   c->ivl = l;
   c->ivl_n = (uint8_t)n;
 }
+#if !MRBBC_NO_SYMTAB
 /* (--sym-ids: keys are the names' two-byte indexes in the module's symbol table; with its ROM index they are the layout) */
 void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n) {
   MClass *c = ivl_static_class(cls);
@@ -4823,6 +4870,7 @@ void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n) {
   c->ivl = l;
   c->ivl_n = (uint8_t)n;
 }
+#endif
 
 /* the value of o's ivar sym, whose slot in the layout is j (-1: none), or NULL when it has none */
 static MV *obj_ivar_at(MObj *o, long j, long sym) {
@@ -5339,6 +5387,7 @@ static void ivar_set(const MV *self, const char *name, long sym, const MV *val) 
   rc_push_item(v, *val);
 }
 void mrbbc_setiv(const MV *self, const char *name, const MV *val) { ivar_set(self, name, -1, val); }
+#if !MRBBC_NO_SYMTAB
 /* (--sym-ids: name is the index of the program's symbol table; with its ROM table, the symbol is known without a lookup) */
 void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
   MV *v;
@@ -5352,6 +5401,7 @@ void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
 void mrbbc_setiv_i(const MV *self, int name, const MV *v) {
   ivar_set(self, symtab[name], symtab_sorted != NULL ? sym_static_id(name) : -1, v);
 }
+#endif
 /* IVAR_LAYOUT: the same, at a site where the lowering expects the name in slot j of self's class's layout (a method of
  * the class): an object whose ROM layout has it there is read or written in place */
 static MV *ivar_slot_at(const MV *self, int name, int j) {
@@ -14736,7 +14786,9 @@ static int world_image_write(const char *path, int id, const MV *argv, const MV 
   /* what the image cannot hold */
   if (argv == NULL) wi_refuse(&w, "the host gave the entry's start without its call (mrbbc_world_enter_call)");
   if (kw != 0) wi_refuse(&w, "the entry is called with keyword arguments");
+#if !MRBBC_NO_SYMTAB
   if (symtab != NULL) wi_refuse(&w, "a program lowered with --sym-ids (its top level sets the symbol table)");
+#endif
   if (random_default_used()) wi_refuse(&w, "the boot drew from the default random generator (Kernel#rand, srand, shuffle)");
   if (world_in_fiber()) wi_refuse(&w, "the entry is called in a fiber");
   if (tag_of(&thread_current_v) != MRBBC_NIL || tag_of(&thread_locals_v) != MRBBC_NIL)
