@@ -99,7 +99,7 @@ static inline struct mrb_context *nfcx_context_none(void);
 
 /* ---- values (nil, booleans, integers, symbols, strings, arrays, hashes) ---- */
 /* A value a runtime call wrote counted into a C local here, handed to native code: the arena's until the native method returns
- * or restores the arena (mrbbc_arena_keep; nothing without counting). */
+ * or restores the arena (mrbbc_arena_keep: a root under the precise collector; nothing under the conservative one). */
 static inline mrb_value nfcx_out(mrb_value v) {
   mrbbc_arena_keep(&v);
   return v;

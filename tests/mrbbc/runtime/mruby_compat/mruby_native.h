@@ -691,7 +691,7 @@ static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n
   mrb_value v;
   (void)M;
   mrbbc_str_new_static(&v, s, (long)n);  /* borrowed, as mruby's NOFREE String: the bytes are not copied */
-  return v;
+  return nfcx_out(v);
 }
 static inline void mrb_str_cat_cstr(mrb_state *M, mrb_value s, const char *c) { mrb_str_buf_cat(M, s, c, strlen(c)); }
 static inline void mrb_str_cat(mrb_state *M, mrb_value s, const char *p, mrb_int n) { mrb_str_buf_cat(M, s, p, (size_t)n); }
