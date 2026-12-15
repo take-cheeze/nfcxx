@@ -76,7 +76,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMHash = 68, kMEachIndex = 69, kMBitLength = 70, kMSplit = 71, kMAncestors = 72, kMHashInvert = 73, kMUniqBang = 74,
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
     kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89, kMTimesAry = 90,
-    kMSucc = 91, kMId2name = 92;
+    kMSucc = 91, kMId2name = 92, kMStart = 93;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
@@ -2930,6 +2930,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "count") code = kMCount;
   else if (name == "current") code = kMCurrent;  // Thread.current
   else if (name == "stat") code = kMStat;        // GC.stat
+  else if (name == "start") code = kMStart;      // GC.start
   else if (name == "each_index") code = kMEachIndex;  // without a block: the Array of the indices
   else if (name == "bit_length") code = kMBitLength;
   else if (name == "split") code = kMSplit;           // no argument: awk-style, as split(" ")
@@ -7763,6 +7764,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool file_open = k == 0 && n >= 1 && n <= 3 && name == "open";
   // recv.method(name) (mrbbc_method_new), and Method#arity, owner, receiver and to_proc (mrbbc_method_query)
   const bool method_new = !has_blk && n == 1 && k == 0 && name == "method";
+  // Klass.allocate: an instance of the class with no initialize run (mrbbc_alloc, as new makes one), when the program
+  // defines no allocate
+  const bool allocate_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "allocate";
   // [] of no argument or of three or more: no Array, Hash or String builtin takes these, a Proc or a Method does (mrbbc_aref_any)
   const bool aref_any = !has_blk && k == 0 && name == "[]" && (n == 0 || (n >= 3 && n <= 14));
   const int method_query = (!has_blk && n == 0 && k == 0)
@@ -7796,7 +7800,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
-      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
+      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && !allocate_call && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send)
   {
     if (sh.unknown_const_recv == in.pc && !g_module_mode) {
@@ -7926,6 +7930,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (code == kMJoin) emit_unwind_check(c);
   } else if (method_new) {
     c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (allocate_call) {
+    const std::string obj = "allocobj" + pc;
+    c.add_slot(obj, kV());
+    c.line("(eval (call void &\"mrbbc_alloc\" $\"" + obj + "\" " + c.reg(a) + "))");
+    c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + obj + "\")");
   } else if (aref_any) {
     const CallArgs ca = emit_call_args(c, "aargv" + pc, c.reg(a), a, n, 0);
     c.line("(eval (call void &\"mrbbc_aref_any\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
@@ -17224,6 +17233,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           break;
         }
+        // global_variables, Kernel's: the globals set so far (defined?($x) is global_variables.include?(:$x))
+        if (name == "global_variables" && in.op == mrb::OP_SSEND0 && sh.defined.count(name) == 0) {
+          c.line("(eval (call void &\"mrbbc_global_variables\" " + c.reg(x[0]) + "))");
+          break;
+        }
         if (name == "block_given?" && n == 0 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
           if (kind == Kind::Main || kind == Kind::Class) {
             store_tag(c, c.reg(x[0]), kTagFalse);
@@ -18430,6 +18444,11 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         // R[a] = R[a]::Syms[b]: a constant of the class (or module) R[a] names, else a class of the full name (mrbbc_getmcnst)
         c.line("(eval (call void &\"" + sym_fn("mrbbc_getmcnst") + "\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " +
                sym_arg(sh, sym_at(irep, x[1], in.pc)) + "))");
+        break;
+      case mrb::OP_SETMCNST:
+        // R[a+1]::Syms[b] = R[a] (`Mod::X = v`, `::X = v`): a constant of the class or module R[a+1] (mrbbc_setmcnst)
+        c.line("(eval (call void &\"" + sym_fn("mrbbc_setmcnst") + "\" " + c.reg(x[0] + 1) + " " +
+               sym_arg(sh, sym_at(irep, x[1], in.pc)) + " " + c.reg(x[0]) + "))");
         break;
       case mrb::OP_SETCONST: {
         // Syms[b] = R[a] in the class body (self is the class), or at the top level (the object's constants)
