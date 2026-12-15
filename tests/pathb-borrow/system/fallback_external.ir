@@ -1,0 +1,9 @@
+(ir-module "system" (layout (pointer 8) (int 4)))
+; Without Err's layout the first contract cannot be stated, so the second one (external) is used: a local Err is
+; refused at the call.
+(data "msg" (const (array 2 char)) 1 (bytes 120 0))
+(function "main" (ret int) (params)
+(slot "e" (array 8 char) 8 8)
+(decl $"e" val)
+(eval (call void &"_ZN3ErrC1EPKc" $"e" @"msg"))
+(scope-end $"e") (return (const int 0)))

@@ -98,4 +98,14 @@ if $nfcxx -fborrowck "$cases/vector_invalidate.cpp" -o "$tmp/vinv" 2>"$tmp/err";
 elif grep -q 'loan-conflict: xs' "$tmp/err"; then ok "an element pointer used after push_back fails the build"
 else bad "vector_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
 
+# 15. std::map, std::set and std::runtime_error through scripts/pathb-stdlib.effects; a pointer to a mapped value used
+#     after clear() (which frees the node) fails the build.
+if $nfcxx -fborrowck "$cases/map_ok.cpp" -o "$tmp/mok" 2>"$tmp/err" && "$tmp/mok"; then
+  if grep -q 'borrow check not run' "$tmp/err"; then bad "map program: refused by the gate"; cat "$tmp/err"
+  else ok "a std::map, std::set and std::runtime_error program is checked through the stdlib contracts"; fi
+else bad "map_ok.cpp did not build and run"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck "$cases/map_invalidate.cpp" -o "$tmp/minv" 2>"$tmp/err"; then bad "a mapped-value pointer used after clear() was built"
+elif grep -q 'loan-conflict: m ' "$tmp/err"; then ok "a mapped-value pointer used after clear() fails the build"
+else bad "map_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

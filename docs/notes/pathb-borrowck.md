@@ -885,6 +885,49 @@ first may be a copy the function keeps (a pushed element), so it must point to a
 detected). An element pointer used after a `push_back`, which may move the elements, is `loan-conflict`
 (`tests/borrowck/cases/vector_*.cpp`). An `external` argument may name a struct pointee: its bytes are not tracked.
 
+Three template modes say more about an argument after the first:
+
+| Mode | Instance | Meaning |
+| --- | --- | --- |
+| `peek` | `read`, of any pointee | The function reads the argument and keeps nothing of it: a looked-up key. |
+| `copy` | `read` | The function keeps a copy of the argument's value: an inserted key, a copied container. |
+| `move` | `write` | The same, leaving the argument valid but unspecified: a moved-from key or container. |
+
+A `copy` or `move` argument is described only when the kept value holds no local address: a scalar that is not a
+pointer, a `std::string` (its copy owns its characters), or an object of the class itself (the first argument's type),
+whose contents get in only through these contracts and through its owned pointers, neither of which lets a local's
+address in. Any other pointee (a pointer key, a struct that holds one) gets no contract from the template, and its call
+is refused (`tests/pathb-borrow/system/template_{peek,copy_self,copy_pointer}.ir`).
+
+`scripts/pathb-stdlib.effects` uses them for `std::map`, `std::set`, `std::unordered_map` and `std::unordered_set`:
+constructors (default, copy, move), destructor, assignment, `size`, `empty`, `clear`, and `count`, `contains` and
+`erase` of a key (peek); `operator[]` (its key is a copy or a move) and `at` return the mapped value, a node the
+container owns (an owned source). A mapped-value pointer used after `clear` is `loan-conflict`, and after the map's
+scope `inactive-loan` (`tests/borrowck/cases/map_*.cpp`). The trust has two more parts than the vector's: the
+comparator, hasher and element members that these bodies run are not checked from here (libstdc++'s own on scalars and
+strings touch only the elements and the key; a user comparator that keeps a pointer to its key is outside the
+contract), and the tree's root node points back to the header inside the map object, which libstdc++ keeps right on a
+move. `find`, `lower_bound`, `begin`, `end`, `insert` and `emplace` return an iterator (or a pair holding one) by value,
+and have no contract here. The file also states `std::_Rb_tree_header`'s constructors and `_M_reset`,
+`char_traits<char>::length` and `compare` (std:: and `__gnu_cxx::`, as `strlen` and `memcmp`), and the exception
+classes of `<stdexcept>` (`runtime_error`, `logic_error` and their derived classes): a constructor from a `const char*`
+(cstr) or a `std::string` (read) initializes the object and keeps a copy of the characters, and the destructors (D1, and
+D2, which a derived class's destructor calls) release it. These live in `libstdc++.so`, so they are plain
+`call-effects`.
+
+An `--effects` file may hold several contracts of one function: the first one the module can state is used. Each
+exception constructor and destructor has two. The first takes the object as `init` (or `write`) of the class, which
+needs the class's layout; the frontend writes it only in a module that uses the class's members (one that derives a
+class from it, say). The second takes it as `external`, which a module without the layout can state: it accepts only
+memory no local reaches, which includes the exception object of a `throw` (`__cxa_allocate_exception`'s result, the
+runtime's storage, into which a store of a local address is refused). A local `std::runtime_error` is then refused in
+such a module (`tests/pathb-borrow/system/fallback_*.ir`).
+
+Not described: `std::function` (its constructor keeps a callable that may hold a local's address, a lambda capturing
+by reference, and `operator()` runs it with effects that no closed contract states) and `std::string_view` (its
+constructor keeps its pointer, and an `external` argument also takes memory a string owns, so `data()` could not
+honestly return external memory).
+
 A call argument that names the module's constant data directly (`(data "NAME" (const TYPE) ...)`, a string literal)
 is read without an access to external memory, so a body that passes a literal to a `cstr` argument still has a
 closed summary. Constant data holds no state a summary would have to describe
@@ -903,8 +946,9 @@ described as usual:
 The call carries `(variadic N)` after its callee, N being its named arguments. N must equal the contract's
 fixed count (a mismatch is malformed IR), and a variadic contract needs the marker. `(external TYPE)` is a pointer
 the callee reads through whose extent the contract does not state, here printf's format. Only external memory
-qualifies: the pointer's origin must be exactly external (a literal, a global address, a parameter), so a local
-buffer, a pointer of unknown provenance, or one into an ended scope is refused. Its `TYPE` must be a scalar.
+qualifies: the pointer's origin must be exactly external (a literal, a global address, a parameter), or the exception
+object of a throw (the runtime's storage), so a local buffer, a pointer of unknown provenance, or one into an ended
+scope is refused. Its `TYPE` must be a scalar.
 
 Each tail argument (after the named ones) is checked by its IR type, which the frontend writes on the operand: a
 constant's `const` type, a register's `let` type, or a symbol's address, which is a pointer. The rule:
@@ -1395,7 +1439,7 @@ alongside the stage 1/2 tests.
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
-summaries, the runtime, libc, string, heap and container effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
+summaries, the runtime, libc, string, heap, container and stdlib effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
 exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
 user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
 `--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.

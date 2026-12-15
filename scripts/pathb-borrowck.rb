@@ -2187,6 +2187,12 @@ class LocalLifetime
           resolved << [mode, ty, [], deep, true]
           next
         end
+        if origins == ['eh']
+          # The exception object (a thrown std::runtime_error under construction): the runtime's storage, which the
+          # checker does not track, and which no local address reaches (a store of one into it is refused).
+          resolved << [mode, ty, [], deep, true]
+          next
+        end
         unless origins == ['external'] || origins.empty? # a null pointer qualifies
           # In a body checked against a summary, an argument region passed here names that argument, so summary
           # inference can make it external in turn (an allocator's deallocate passes its pointer to operator delete).
@@ -3081,6 +3087,14 @@ class SummaryInference
   end
 end
 
+# The type of libstdc++'s std::string (__cxx11::basic_string<char>): a copy owns its characters.
+SYSTEM_EFFECTS_STRING = '_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE'
+
+# The struct's name, for a (struct "NAME") type; nil for any other type.
+def system_effects_struct(ty)
+  bh(ty) == 'struct' && ty.length == 2 && ty[1].is_a?(IRStr) ? ty[1].to_s : nil
+end
+
 # The functions the QBE emitter keeps (prune in scripts/pathb-qbe-emit.rb): the module's external definitions,
 # (constructor)/(destructor) functions and alias targets, and what they refer to, transitively. A (weak) or (static)
 # definition nothing reaches is not emitted. Another translation unit that needs a weak (inline, template) definition
@@ -3092,7 +3106,14 @@ end
 # one, trusted as any in the file is. An argument after the first (the object) may be a copy the function keeps (a
 # pushed element), so a pointer argument after the first must point to a scalar that is not a pointer, or be external
 # memory (which holds no local address): one that could hold a local's address is not described, and the function gets
-# no contract from the template.
+# no contract from the template. Three modes say more about such an argument:
+#   peek  the function reads it and keeps nothing of it (a looked-up key): read, whatever its type;
+#   copy  the function keeps a copy of its value (an inserted key, a copied container): read;
+#   move  the same, leaving the argument valid but unspecified (a moved-from key or container): write.
+# A copy or move is described only when the kept value holds no local address: a scalar that is not a pointer, a
+# std::string (whose copy owns its characters), or an object of the class itself (the first argument's type), whose
+# contents get in only through these contracts and through its owned pointers, neither of which lets a local's address
+# in. Each is trusted as the rest of the template is.
 def system_effects_template(f, path)
   ok = f.length == 6 && f[1].is_a?(IRStr) && f[2].is_a?(IRStr) && bh(f[3]) == 'returns' &&
        f[4].is_a?(Array) && f[4].length == 1 && %w[nothrow may-throw].include?(f[4][0]) && bh(f[5]) == 'args' &&
@@ -3107,13 +3128,22 @@ def system_effects_instance(templates, f)
   templates.each do |t|
     next unless name.start_with?(t[:prefix]) && name.index(t[:infix], t[:prefix].length)
     next unless params.length == t[:modes].length && params.all? { |p| bh(p) == 'param' }
+    first = nil
     args = params.each_with_index.map do |p, i|
       ty = unconst(p[3])
       mode = t[:modes][i]
       next [mode, ty] if mode == 'value'
       break nil unless bh(ty) == 'ptr'
       pointee = unconst(ty[1])
-      break nil if i > 0 && mode != 'external' && !(pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee))
+      first = pointee if i == 0
+      scalar = pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)
+      next ['read', pointee] if mode == 'peek'
+      if mode == 'copy' || mode == 'move'
+        kept = system_effects_struct(pointee)
+        break nil unless i > 0 && (scalar || kept == SYSTEM_EFFECTS_STRING || (kept && kept == system_effects_struct(first)))
+        next [mode == 'copy' ? 'read' : 'write', pointee]
+      end
+      break nil if i > 0 && mode != 'external' && !scalar
       [mode, pointee]
     end
     next unless args
@@ -3216,6 +3246,7 @@ def main(argv)
   # does not describe itself, such as runtime helpers (scripts/pathb-runtime.effects).
   own = {}
   forms.each { |f| own[f[1].to_s] = true if bh(f) == 'call-effects' && f[1].is_a?(IRStr) }
+  module_own = own.dup
   extra = []
   templates = []
   effect_files.each do |path|
@@ -3226,7 +3257,7 @@ def main(argv)
         next
       end
       raise BadIR, "#{path}: only call-effects and system-effects forms are allowed" unless bh(f) == 'call-effects' && f[1].is_a?(IRStr)
-      next if own[f[1].to_s]
+      next if module_own[f[1].to_s]
       own[f[1].to_s] = true
       extra << f
     end
@@ -3247,10 +3278,14 @@ def main(argv)
     semantic_layouts.key(f[1])
   end
   # A file summary this module cannot state (its layouts are absent, say) is dropped rather than refusing the module:
-  # a call the module makes to it is then refused at the call. A malformed file is still an error.
+  # a call the module makes to it is then refused at the call. A malformed file is still an error. Of several file
+  # summaries of one function, the first that the module can state is used (a constructor that initializes a struct
+  # whose layout the module has, else one that takes external memory only).
+  stated = {}
   extra = extra.select do |f|
+    next false if stated[f[1].to_s]
     BorrowCallEffects.new([f], semantic_layouts, BadIR, BorrowRefused)
-    true
+    stated[f[1].to_s] = true
   rescue BorrowRefused
     false
   end

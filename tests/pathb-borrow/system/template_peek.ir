@@ -1,0 +1,13 @@
+(ir-module "system" (layout (pointer 8) (int 4)))
+; has(const Pair&) gets a contract from a peek template although Pair holds a pointer: the key is read, not kept.
+(borrow-layout (struct "BoxI") 8 8 (field "p" 0 (ptr int)))
+(borrow-layout (struct "Pair") 8 8 (field "q" 0 (ptr int)))
+(function "_ZNK3BoxIiE3hasERK4Pair" (ret bool) (params (param %0 "this" (ptr (const (struct "BoxI")))) (param %1 "k" (ptr (const (struct "Pair"))))) (weak) (system)
+(decl %0 param) (decl %1 param) (return (const bool 0)))
+(function "main" (ret int) (params)
+(slot "b" (struct "BoxI") 8 8) (slot "y" int 4 4) (slot "k" (struct "Pair") 8 8)
+(decl $"b" val) (store (ptr int) $"b" (null (ptr int)))
+(decl $"y" val) (store int $"y" (const int 1))
+(decl $"k" val) (store (ptr int) $"k" $"y")
+(let %0 bool (call bool &"_ZNK3BoxIiE3hasERK4Pair" $"b" $"k"))
+(scope-end $"k") (scope-end $"y") (scope-end $"b") (return (const int 0)))
