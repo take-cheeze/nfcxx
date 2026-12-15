@@ -26537,7 +26537,9 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
  *   - The switch: a few instructions (mrbbc_ctx_swap) on x86-64 ELF (the callee-saved registers, MXCSR and the x87 control
  *     word are pushed on the stack that is left, and popped from the one entered) and on 32-bit Arm in Thumb-2 (Armv7-M,
  *     Armv7E-M, Armv8-M mainline and Armv7-A/R: r4-r11 and lr, and s16-s31 with a hardware FPU); elsewhere, or with
- *     -DMRBBC_FIBER_UCONTEXT=1, swapcontext. A target with neither (no <ucontext.h>) builds without fibers: Fiber.new raises
+ *     -DMRBBC_FIBER_UCONTEXT=1, swapcontext; under Emscripten with -DMRBBC_FIBER_JSPI=1, JSPI ("FIBER_JSPI" below), or with
+ *     -DMRBBC_FIBER_ASYNCIFY=1 (and -sASYNCIFY), emscripten_fiber_swap. A target with none of them (no <ucontext.h>, or
+ *     Emscripten without either, whose swapcontext does not switch) builds without fibers: Fiber.new raises
  *     NotImplementedError.
  *   - The state of the runtime that belongs to one stack is saved at each switch and loaded from the context entered
  *     (ExecCtx): the collector's frame chain (gc_top) and the helpers' protected values (each fiber has its own array), the
@@ -26590,7 +26592,35 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
 #define MRBBC_FIBER_NONE 1
 #endif
 #endif
-#define MRBBC_FIBER_UCONTEXT (!MRBBC_FIBER_ASM && !MRBBC_FIBER_NONE)
+/* FIBER_JSPI: each fiber runs on a stack of the browser's that JSPI suspends (mrbrt_jspi.js has the imports, and the page's
+ * hook that makes the switch an import JSPI suspends). A fiber is entered through the export mrbbc_jspi_fiber_start, which
+ * the switch calls as a promising function, so the code that resumes a fiber must run under a promising export too (the
+ * host's frames: mrbbc_jspi_promising in mrbrt_jspi.js). Its shadow stack is the fiber's heap stack; each side of a switch
+ * sets the stack pointer and limits back to its own when it runs again. A browser without JSPI has no fibers. */
+#if defined(__EMSCRIPTEN__) && defined(MRBBC_FIBER_JSPI) && MRBBC_FIBER_JSPI
+#define FIBER_JSPI 1
+#else
+#define FIBER_JSPI 0
+#endif
+/* FIBER_ASYNCIFY: Emscripten's fibers (the program linked with -sASYNCIFY), for a browser without JSPI. The switch unwinds
+ * the wasm frames into the fiber's Asyncify buffer, which the collector cannot read: so the precise roots only. */
+#if defined(__EMSCRIPTEN__) && defined(MRBBC_FIBER_ASYNCIFY) && MRBBC_FIBER_ASYNCIFY
+#define FIBER_ASYNCIFY 1
+#include <emscripten/fiber.h>
+#ifndef MRBBC_FIBER_ASYNCIFY_STACK
+#define MRBBC_FIBER_ASYNCIFY_STACK ((size_t)256 << 10) /* the bytes of a fiber's Asyncify buffer (its saved wasm locals) */
+#endif
+#if MRBBC_GC_CONSERVATIVE
+#error "MRBBC_FIBER_ASYNCIFY needs the precise roots"
+#endif
+#else
+#define FIBER_ASYNCIFY 0
+#endif
+#if !MRBBC_FIBER_ASM && defined(__EMSCRIPTEN__)
+#undef MRBBC_FIBER_NONE
+#define MRBBC_FIBER_NONE (!FIBER_JSPI && !FIBER_ASYNCIFY)
+#endif
+#define MRBBC_FIBER_UCONTEXT (!MRBBC_FIBER_ASM && !MRBBC_FIBER_NONE && !FIBER_JSPI && !FIBER_ASYNCIFY)
 #if MRBBC_FIBER_UCONTEXT
 #include <ucontext.h>
 #endif
@@ -26631,6 +26661,9 @@ typedef struct ExecCtx {
   size_t stack_size;
 #if MRBBC_FIBER_UCONTEXT
   ucontext_t uc;
+#endif
+#if FIBER_ASYNCIFY
+  emscripten_fiber_t em;
 #endif
   MrbbcGCFrame *gc_top;
   RuntimeGuard *guard;
@@ -26935,6 +26968,45 @@ static void fiber_stack_check(void) {
   }
 }
 
+#if FIBER_JSPI
+#include <emscripten/stack.h>
+/* mrbrt_jspi.js: the switch (suspends this stack until another switches back, or starts a fiber not started yet), the last
+ * switch of a fiber that ended, and whether the page has JSPI */
+void mrbbc_jspi_switch(ExecCtx *from, ExecCtx *to);
+void mrbbc_jspi_finish(ExecCtx *to);
+void mrbbc_jspi_forget(ExecCtx *c);
+int mrbbc_jspi_available(void);
+void mrbbc_jspi_limits(void);
+void _emscripten_stack_restore(uintptr_t sp);
+static uintptr_t jspi_root_base, jspi_root_end;
+/* The stack limits the overflow checks use (Binaryen's copies too: mrbbc_jspi_limits). These helpers keep no frame on the
+ * stack: one that did would put its caller's stack pointer back on return, on the other side of a switch. */
+static inline __attribute__((always_inline)) void jspi_limits(const ExecCtx *c) {
+  if (c->stack_lo == NULL) emscripten_stack_set_limits((void *)jspi_root_base, (void *)jspi_root_end);
+  else emscripten_stack_set_limits(c->stack_lo + c->stack_size, c->stack_lo);
+  mrbbc_jspi_limits();
+}
+/* A fiber's start: the page sets the limits here, then the stack pointer to the top this returns, then calls
+ * mrbbc_jspi_fiber_start, which runs on the fiber's stack from its first frame. */
+__attribute__((used, visibility("default"))) uintptr_t mrbbc_jspi_fiber_limits(ExecCtx *c) {
+  jspi_limits(c);
+  /* 16-aligned, as the compiled code assumes of a frame (it ORs offsets into it), and below the limit's top, which counts as
+   * past it; malloc's stack is only 8-aligned here */
+  return ((uintptr_t)(c->stack_lo + c->stack_size) - 16) & ~(uintptr_t)15;
+}
+/* Between a suspension and the next resume the page's own calls into the module run on the root's stack, below its saved
+ * stack pointer: the switch's last step sets the root's limits and returns that pointer, for the page to set. */
+__attribute__((used, visibility("default"))) uintptr_t mrbbc_jspi_root_rest(void) {
+  jspi_limits(&root_ctx);
+  return (uintptr_t)root_ctx.sp;
+}
+static void fiber_main(void);
+__attribute__((used, visibility("default"))) void mrbbc_jspi_fiber_start(ExecCtx *c) {
+  (void)c;
+  fiber_main(); /* its end returns here, and the page's call with it */
+}
+#endif
+
 /* Switches from the running context to another: the runtime's state of the stack is saved in from and loaded from to. When
  * from is a fiber that ended (dies), the switch never comes back. */
 static void ctx_switch(ExecCtx *from, ExecCtx *to, int dies) {
@@ -26963,6 +27035,29 @@ static void ctx_switch(ExecCtx *from, ExecCtx *to, int dies) {
     from->sp = (void *)&here < (void *)&regs ? (void *)&here : (void *)&regs;
     swapcontext(&from->uc, &to->uc);
     (void)here;
+  }
+#elif FIBER_ASYNCIFY
+  {
+    static char *root_asyncify;
+    if (root_asyncify == NULL) { /* the root's context: its stack is the program's, its buffer this one */
+      root_asyncify = malloc(MRBBC_FIBER_ASYNCIFY_STACK);
+      if (root_asyncify == NULL) abort();
+      emscripten_fiber_init_from_current_context(&root_ctx.em, root_asyncify, MRBBC_FIBER_ASYNCIFY_STACK);
+    }
+    emscripten_fiber_swap(&from->em, &to->em);
+  }
+#elif FIBER_JSPI
+  if (dies) {
+    mrbbc_jspi_finish(to); /* the fiber's start returns, and its JSPI stack with it */
+  } else {
+    from->sp = (void *)emscripten_stack_get_current();
+    if (jspi_root_base == 0) { /* the root's limits, while it runs */
+      jspi_root_base = emscripten_stack_get_base();
+      jspi_root_end = emscripten_stack_get_end();
+    }
+    mrbbc_jspi_switch(from, to);
+    jspi_limits(from); /* back on from's stack */
+    _emscripten_stack_restore((uintptr_t)from->sp);
   }
 #elif MRBBC_FIBER_ASM
   mrbbc_ctx_swap(&from->sp, to->sp);
@@ -27018,6 +27113,10 @@ static void fiber_mark_contexts(void) {
 }
 
 static void fiber_stack_free(Fiber *f) {
+#if FIBER_JSPI
+  /* a suspended fiber the collector frees: its JSPI stack is never resumed, and its record's address may be a new one's */
+  if (f->mem != NULL) mrbbc_jspi_forget(&f->ctx);
+#endif
 #if MRBBC_FIBER_GUARD_PAGE
   if (f->mem != NULL) munmap(f->mem, f->mem_size);
 #else
@@ -27078,6 +27177,8 @@ static void fiber_new(MV *dst, const MV *blk) {
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ArgumentError", "no block given");
 #if MRBBC_FIBER_NONE
   mrbbc_raise("NotImplementedError", "Fiber is not supported on this target (no context switch)");
+#elif FIBER_JSPI
+  if (!mrbbc_jspi_available()) mrbbc_raise("NotImplementedError", "Fiber needs WebAssembly JSPI, which this browser does not have");
 #endif
   fiber_make(dst, blk);
 }
@@ -27158,8 +27259,17 @@ static void fiber_main(void) {
   to->xfer = f->failed ? nil_value() : f->xfer;
   f->xfer = nil_value();
   fiber_switch_to(self, to, 1);
+#if !FIBER_JSPI
   abort(); /* an ended fiber is never switched to */
+#endif
 }
+
+#if FIBER_ASYNCIFY
+static void fiber_em_entry(void *arg) {
+  (void)arg;
+  fiber_main();
+}
+#endif
 
 /* The stack of a fiber and its first frame, before its first resume. */
 static void fiber_ctx_init(Fiber *f) {
@@ -27180,18 +27290,23 @@ static void fiber_ctx_init(Fiber *f) {
   /* the canary words, then the stack (its size a multiple of 16, so its top keeps malloc's alignment) */
   size_t canary = FIBER_CANARY_WORDS * sizeof(uintptr_t);
   size_t usable = (MRBBC_FIBER_STACK + 15) / 16 * 16;
-  char *m = malloc(canary + usable);
+#if FIBER_ASYNCIFY
+  size_t extra = MRBBC_FIBER_ASYNCIFY_STACK; /* the Asyncify buffer, after the stack */
+#else
+  size_t extra = 0;
+#endif
+  char *m = malloc(canary + usable + extra);
   int i;
   if (m == NULL && stack_base != NULL && !gc_busy) {
     /* out of memory in a small heap: the stacks of fibers no longer reachable go back with a collection, as in gc_alloc */
     gc_collect();
-    m = malloc(canary + usable);
+    m = malloc(canary + usable + extra);
   }
   if (m == NULL) mrbbc_raise("NoMemoryError", "failed to allocate a fiber stack");
-  gc_allocated += canary + usable; /* the stack is freed with its Fiber: it counts towards the next collection */
+  gc_allocated += canary + usable + extra; /* the stack is freed with its Fiber: it counts towards the next collection */
   for (i = 0; i < FIBER_CANARY_WORDS; i++) ((uintptr_t *)(void *)m)[i] = FIBER_CANARY;
   f->mem = m;
-  f->mem_size = canary + usable;
+  f->mem_size = canary + usable + extra;
   f->ctx.stack_lo = m + canary;
   f->ctx.stack_size = usable;
 #endif
@@ -27257,6 +27372,16 @@ static void fiber_ctx_init(Fiber *f) {
     sp[19] = (void *)(uintptr_t)mrbbc_ctx_start;
     f->ctx.sp = sp;
   }
+#elif FIBER_ASYNCIFY
+  {
+    /* 16-aligned, as the compiled code assumes of a frame; malloc's stack is only 8-aligned here */
+    char *lo = (char *)(((uintptr_t)f->ctx.stack_lo + 15) & ~(uintptr_t)15);
+    char *hi = (char *)(((uintptr_t)(f->ctx.stack_lo + f->ctx.stack_size)) & ~(uintptr_t)15);
+    emscripten_fiber_init(&f->ctx.em, fiber_em_entry, NULL, lo, (size_t)(hi - lo), f->ctx.stack_lo + f->ctx.stack_size,
+                          MRBBC_FIBER_ASYNCIFY_STACK);
+  }
+#elif FIBER_JSPI
+  f->ctx.sp = NULL; /* not started: the first switch to it starts it at the top of its stack */
 #else
   (void)fiber_main; /* fiber_new raised before a fiber is made (MRBBC_FIBER_NONE) */
 #endif
