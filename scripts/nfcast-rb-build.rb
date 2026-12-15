@@ -34,7 +34,7 @@ module NfcastRbBuild
     ["nfcast-rb host 1", "hosted #{hosted?}", "value #{ENV.fetch('MRBBC_VALUE', '8')}", "cc #{cc}",
      "cc-version #{tool_version(cc)}", "cxx #{cxx}", "cxx-version #{tool_version(cxx)}",
      "rt-cflags #{ENV.fetch('RT_CFLAGS', '')}", "cxxflags #{ENV.fetch('NFCAST_RB_CXXFLAGS', '')}",
-     "onigmo #{ENV.fetch('MRBBC_ONIGMO_DIR', '')}", "root #{ROOT}",
+     "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}", "root #{ROOT}",
      "host-backend #{MrbbcRuntimeCache.host_backend}"]
   end
 
@@ -46,7 +46,7 @@ module NfcastRbBuild
     out = File.expand_path(out)
     cap = ScriptWorldMrbbcBuild.method(:capture)
     uv = hosted? ? MrbbcRuntimeCache.host_libraries(cap) : []
-    onig_inc, onig_lib = cap.call(File.join(ROOT, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
+    onig_inc, onig_lib = cap.call(File.join(ROOT, 'tests/mrbbc/runtime/naraku.sh')).lines.map(&:chomp)
     value = ENV.fetch('MRBBC_VALUE', '8')
     abort 'nfcast-rb: MRBBC_VALUE must be 8' unless value == '8'
     cflags = ['-std=c99', '-O2', "-DMRBBC_VALUE=#{value}", *(hosted? ? ['-DMRBBC_LIBUV=1'] : []),

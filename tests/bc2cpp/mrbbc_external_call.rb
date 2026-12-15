@@ -8,8 +8,8 @@ require 'shellwords'
 require 'tmpdir'
 
 root = File.expand_path('../..', __dir__)
-onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
-abort 'onigmo.sh failed' unless onig_status.success?
+onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/naraku.sh'))
+abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
 selected = []
 selected << 'tvm' if ENV['TVM_FFI_ROOT']
