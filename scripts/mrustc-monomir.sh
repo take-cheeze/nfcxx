@@ -91,6 +91,13 @@ if [ "$cache_state" != hit ]; then
   compile_frontend
   if [ "$cache_state" = frontend ]; then
     cache_state=$(ruby scripts/mrustc-cache.rb lookup "${cache_args[@]}") || cache_state=""
+  elif [ -n "$cache_state" ] && [ -f "$tmp/mir-context" ] &&
+       ruby --disable-gems scripts/mrustc-cache.rb probe "$cache" "$tmp"; then
+    if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
+      echo "mrustc-mir hit $cache_state $src" >>"$NFCXX_CACHE_LOG" || true
+    fi
+    ruby scripts/mrustc-cache.rb "$cache_state" "${cache_args[@]}" || true
+    cache_state=hit
   fi
 fi
 if [ "$cache_state" != hit ]; then

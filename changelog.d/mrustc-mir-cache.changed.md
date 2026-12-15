@@ -1,0 +1,1 @@
+- Rust builds with `NFCXX_CACHE` can skip backend compilation after edits that leave the emitted MIR unchanged.

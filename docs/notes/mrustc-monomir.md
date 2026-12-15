@@ -25,6 +25,12 @@ scripts/mrustc-monomir.sh --cache=build/cache --cache-log=build/rust-cache.log \
 `NFCXX_CACHE` and `NFCXX_CACHE_LOG` provide the same settings. Caching is opt-in. For a
 self-contained source, a hit skips mrustc, MIR translation, QBE and assembly. The key includes
 source and compiler contents, compile arguments, Rust library metadata and backend tools.
+After editing a self-contained source, mrustc runs again. If the resulting MIR is
+byte-identical to a cached version under the same source path, compiler, libraries,
+options and backend tools, the driver restores the object and crate list. For example,
+appending a comment can produce a `mrustc miss` followed by `mrustc-mir hit` in the log.
+The next unchanged build can hit the source cache directly.
+
 For modules, includes, environment macros, external crates and unfamiliar flags, the driver
 runs mrustc first and keys the backend object on the emitted MIR and dependency layouts.
 The linker always runs using the current crate objects. Requests to keep intermediates or
@@ -36,9 +42,9 @@ module layout, Ruby version and optimizer implementation. For example,
 `mrustc-ssa hits=107 misses=8` in the cache log means eight functions needed conversion
 and optimization. An object hit skips this step entirely.
 
-Source edits still run mrustc and MIR translation. The backend recomputes reachability,
-global data, ABI layout and QBE output for the current module. Only the function-local
-passes are incremental. The local cache has no eviction policy. Remove its `mrustc/ssa`
+When the MIR changes and no object matches, the backend translates the dump again
+and recomputes reachability, global data, ABI layout and QBE output for the current
+module. The local cache has no eviction policy. Remove its `mrustc/ssa`
 subdirectory to reclaim the per-function storage.
 
 ### Persistent compiler session on Linux
