@@ -4397,7 +4397,13 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       const bool class_body = kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0;
       // a receiver of any other value too ("?": `m = Module.new; m.module_eval { def x; end }`): the block's self is the
       // receiver at run time, which mrbbc_eval_blk checks is a class or a module
-      if (ek >= 0 && (erecv.empty() ? class_body || kind == Kind::Block : true)) {
+      // (not `x.singleton_class.class_eval`, whose defs are x's singleton methods: singleton_alias_site's kSclEval)
+      bool scl_eval = false;
+      for (std::size_t k = 0; k < i && erecv == "?" && !scl_eval; ++k) {
+        int sk = 0;
+        scl_eval = singleton_alias_site(irep, insns, k, &sk) == i && sk == kSclEval;
+      }
+      if (ek >= 0 && !scl_eval && (erecv.empty() ? class_body || kind == Kind::Block : true)) {
         sh.eval_candidates.push_back({&irep, in.pc, eb, ek, erecv, sym_at(irep, in.args[1], in.pc),
                                       erecv.empty() && !class_body});
       }
