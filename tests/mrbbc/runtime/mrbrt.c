@@ -2715,9 +2715,12 @@ static int const_rom_link(MClass *c, MV *val, long k);
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp) {
   for (;;) {
     const int op = *code++;
-    MV *d = &r[code[0]];
-    const MV old = *d;  /* (a register: what an op writes over is released after it) */
+    MV *d;
+    MV old;
     long i, n;
+    if (op == MRBBC_LIT_END) return;
+    d = &r[code[0]];
+    old = *d;  /* (a register: what an op writes over is released after it) */
     switch (op) {
       case MRBBC_LIT_END: return;
       case MRBBC_LIT_SYM: mrbbc_sym(d, names[code[1] | code[2] << 8]); code += 3; break;
@@ -30321,12 +30324,14 @@ static void const_names(MV *dst, MClass *c, int inherit) {
       int seen = 0;
       const char *nm;
       MV sv;
+      long esym;
       if (e->priv) continue;
-      sv = sym_value((long)e->sym);
+      esym = const_sym(e);
+      sv = sym_value(esym);
       nm = sym_of(&sv);
       for (i = 0; i < start && !seen; i++) seen = strcmp(sym_of(&ary_of(&roots[0])->items[i]), nm) == 0;
       if (seen) continue;
-      rc_fput(&roots[1], sym_value((long)e->sym));
+      rc_fput(&roots[1], sym_value(esym));
       mrbbc_ary_push(&roots[0], &roots[1]);
     }
     for (i = start, j = ary_of(&roots[0])->len - 1; i < j; i++, j--) {
