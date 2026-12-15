@@ -1418,6 +1418,44 @@ static char *ir_layout_marks(const char *name, a_type_ptr ft, unsigned long long
    borrowed at the union's offset (a member the checker does not describe is left out of it). Refused: a virtual base,
    a bit-field, another member without a name, and a base whose tail padding a derived member reuses (EDG's copy of a
    non-POD base without it, which is not the base's own type). */
+static int ir_layout_record(a_type_ptr s);
+
+/* 1 when class s has a virtual base, directly or through a base. */
+static int ir_layout_has_virtual_base(a_type_ptr s)
+{
+  a_class_type_supplement_ptr extra = s->variant.class_struct_union.extra_info;
+  a_base_class_ptr b;
+  if (extra == NULL) return 0;
+  for (b = extra->direct_base_classes; b != NULL; b = b->next_direct)
+    if (b->is_virtual || ir_layout_has_virtual_base(skip_typerefs(b->type))) return 1;
+  return 0;
+}
+
+/* The record of a class from a system header that has a virtual base (std::ostream, std::ostringstream): its complete
+   object as one opaque field of bytes, which the checker requires initialized all through, as it does a struct without
+   a record. It lets a contract of a library function name the class (scripts/pathb-stdio.effects); first-party classes
+   with a virtual base still get no record. */
+static int ir_layout_opaque(a_type_ptr s, char *name, unsigned long long size, unsigned long long align)
+{
+  ir_layout_rec *r;
+  if (s->source_corresp.decl_position.seq == 0 || !seq_is_in_system_header(s->source_corresp.decl_position.seq) ||
+      !ir_layout_has_virtual_base(s))
+    return 0;
+  if (ir_layout_n >= ir_layout_cap) {
+    ir_layout_cap = ir_layout_cap ? ir_layout_cap * 2 : 64;
+    ir_layout_recs = (ir_layout_rec *)realloc(ir_layout_recs, (size_t)ir_layout_cap * sizeof *ir_layout_recs);
+    if (ir_layout_recs == NULL) abort();
+  }
+  r = &ir_layout_recs[ir_layout_n++];
+  r->name = name;
+  r->text = ir_fmt("(borrow-layout %s %llu %llu (field \"<bytes>\" 0 (array %llu unsigned_char)))\n", name, size, align, size);
+  r->ndeps = 0;
+  r->deps = (char **)malloc(sizeof *r->deps);
+  if (r->deps == NULL) abort();
+  r->skip = 0;
+  return 1;
+}
+
 static int ir_layout_record(a_type_ptr s)
 {
   a_class_type_supplement_ptr extra = s->variant.class_struct_union.extra_info;
@@ -1432,8 +1470,9 @@ static int ir_layout_record(a_type_ptr s)
   if (extra != NULL) {
     a_base_class_ptr b;
     for (b = extra->direct_base_classes; b != NULL; b = b->next_direct)
-      if (b->is_virtual) return 0;
+      if (b->is_virtual) return ir_layout_opaque(s, name, size, align);
   }
+  if (ir_layout_has_virtual_base(s)) return ir_layout_opaque(s, name, size, align);
   for (f = s->variant.class_struct_union.field_list; f != NULL; f = f->next) {
     unsigned long long off = (unsigned long long)f->offset, fa, fsz;
     a_type_ptr fs = skip_typerefs(f->type);
@@ -9692,8 +9731,16 @@ static void ir_function(a_routine_ptr rout)
   if (rout->nfcxx_unchecked) fputs("\n  (unchecked)", nf_out); /* [[nfcxx::unchecked]]: the borrow checker does not check this function */
   /* (system): the function is declared in a system header (libstdc++, libc). The borrow checker trusts a declared contract of
      such a function instead of checking its body against it (docs/notes/pathb-borrowck.md, "System functions"). */
-  if (ir_borrow && rout->source_corresp.decl_position.seq != 0 && seq_is_in_system_header(rout->source_corresp.decl_position.seq))
-    fputs("\n  (system)", nf_out);
+  {
+    /* An entry point lowering adds for a constructor or destructor (the complete-object one of a class with a virtual
+       base) has no position of its own: it is the primary routine's. */
+    a_routine_ptr at = rout;
+#if DO_IL_LOWERING && IA64_ABI
+    if (at->source_corresp.decl_position.seq == 0 && at->primary_ctor_or_dtor != NULL) at = at->primary_ctor_or_dtor;
+#endif
+    if (ir_borrow && at->source_corresp.decl_position.seq != 0 && seq_is_in_system_header(at->source_corresp.decl_position.seq))
+      fputs("\n  (system)", nf_out);
+  }
 #if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
   if (ir_noinline_attr && rout->never_inline) fputs("\n  (noinline)", nf_out); /* __attribute__((noinline)) */
   /* __attribute__((used)): kept though nothing refers to it (a static function the kernel's asm-offsets.c only uses for its asm

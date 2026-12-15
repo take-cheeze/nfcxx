@@ -253,6 +253,8 @@ int main(int argc, char **argv) {
       options.no_mul_inline = true;
     } else if (arg == "--ivar-slot-hints") {
       options.ivar_slot_hints = true;
+    } else if (arg == "--source-positions") {
+      options.source_positions = true;
     } else if (arg == "--report-all") {
       report = true;
     } else if (arg == "--report-owners") {

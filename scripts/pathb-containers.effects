@@ -48,6 +48,16 @@
 (system-effects "_ZNKSt6vectorI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
 (system-effects "_ZNSt6vectorI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
 ;
+; std::basic_string's iterators (__cxx11::basic_string<C>), the same way: the characters are memory the string owns
+; (its local buffer or the heap; data() and operator[] give them the same provenance, scripts/pathb-string.effects), so
+; a push_back or append through another loan of the string conflicts with a live iterator.
+(system-effects "_ZNKSt7__cxx1112basic_stringI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt7__cxx1112basic_stringI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNSt7__cxx1112basic_stringI" "E5beginEv" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args init addr))
+(system-effects "_ZNKSt7__cxx1112basic_stringI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt7__cxx1112basic_stringI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt7__cxx1112basic_stringI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+;
 ; __gnu_cxx::__normal_iterator<P, C> (vector's and string's iterator), a struct holding one pointer, _M_current, at
 ; offset 0. operator*, operator-> and operator[] return a pointer into the object that pointer points into (loaded): an
 ; owned element pointer keeps its vector's loan, so a use needs the loan live (and exclusive to write). operator++,
