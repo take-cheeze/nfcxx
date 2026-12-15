@@ -26242,7 +26242,7 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
 #define FIBER_ASYNCIFY 1
 #include <emscripten/fiber.h>
 #ifndef MRBBC_FIBER_ASYNCIFY_STACK
-#define MRBBC_FIBER_ASYNCIFY_STACK ((size_t)256 << 10) /* the bytes of a fiber's Asyncify buffer (its saved wasm locals) */
+#define MRBBC_FIBER_ASYNCIFY_STACK ((size_t)1 << 20) /* the bytes of a fiber's Asyncify buffer: the wasm locals of all its frames */
 #endif
 #if MRBBC_GC_CONSERVATIVE
 #error "MRBBC_FIBER_ASYNCIFY needs the precise roots"
