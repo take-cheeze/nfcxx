@@ -245,7 +245,7 @@ if [ "$TARGET" = armhf ]; then
 elif [ "$TARGET" = cortex-m4 ]; then
   # Naraku's compiler and Unicode tables exceed the 512 KiB flash, so cortex-m4 runs only the MRBBC_NO_REGEXP=1 subset
   # (programs without a .regexp marker); skip building libnaraku.a and compile the unused fallback mrbrt.o without it.
-  onig_inc=$root/3rd/naraku/include
+  onig_inc=$rt
   onig_lib=
   RT_CFLAGS="$RT_CFLAGS -DMRBBC_NO_REGEXP=1"
   # shellcheck disable=SC2086
