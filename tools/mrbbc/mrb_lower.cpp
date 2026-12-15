@@ -4690,8 +4690,6 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
                 if (ch == '\x01') expanded += esc;
                 else expanded += ch;
               }
-              if (expanded.find('*') == std::string::npos && elem.find('*') == std::string::npos)
-                sh.dm_name_candidates.emplace_back(expanded, call);
               sh.dm_names.emplace_back(cref, std::move(expanded));
             }
           } else if (kind == Kind::Method) {
@@ -18157,7 +18155,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // new(...) of self, a name the program does not define: Class#new of self (a class method's `new(list, repeat: true)`)
         // as an explicit call on self, keywords and a splat included. For a self that is not a class, mrbbc_alloc raises the
         // NoMethodError.
-        if (name == "new" && (sh.defined.count(name) == 0 || lift)) {
+        auto dm_undef = [&](const std::string &nm) {
+          if (sh.defined.count(nm) != 0) return false;
+          for (const auto &site : sh.dm_names) {
+            if (glob_match(site.second, nm)) return false;
+          }
+          return true;
+        };
+        if (name == "new" && (dm_undef(name) || lift)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, self_blk);
           break;
@@ -21544,8 +21549,6 @@ void collect_define_methods(Shared &sh) {
         if (ch == '\x01') expanded += esc;
         else expanded += ch;
       }
-      if (expanded.find('*') == std::string::npos && lit_val.find('*') == std::string::npos)
-        sh.dm_name_candidates.emplace_back(expanded, site.call);
       sh.dm_names.emplace_back(site.cref, std::move(expanded));
     }
   }
