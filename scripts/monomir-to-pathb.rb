@@ -1350,17 +1350,88 @@ def borrow_loan(expr, place, types, locals, params, stmts, regi)
   ["%#{r}", regi]
 end
 
+# Match simple, top-level call statements in a unique function body. Require
+# one AST site per MIR call, in straight-line order. On ambiguous syntax keep
+# the conservative name-based exclusion for explicit mutable arguments.
+def ast_method_receivers(name, method, lines)
+  path = $fn_path_map.key(name)
+  return [] unless path && (m = path.match(/\A::"bin#"::(\w+)\z/))
+  bodies = $ast_src.scan(/^fn #{m[1]}\([^\n]*\n\{\n(.*?)^\}/m)
+  return [] unless bodies.size == 1
+  return [] if lines.any? { |ln| ln.match?(/^(?:IF|SWITCH|GOTO)/) }
+  sites = bodies[0][0].lines.grep(/\b#{method}\s*(?:\/\*.*?\*\/)?\(/)
+  calls = lines.grep(/^CALL .* = ZR\w*#{method.length}#{method}0g\(/)
+  return [] unless sites.size == calls.size
+  sites.zip(calls).filter_map do |site, call|
+    next unless site.match?(/^    \w+\/\*v:Var\(\d+\)\[[^*]*\]\*\/\.#{method}\(/)
+    next unless site.scan(/\b#{method}\b/).size == 1
+    call
+  end
+end
+
+# IndexMut takes its receiver exclusively before evaluating the index.
+# mrustc emits the receiver after the index. For a straight-line chain of
+# index temporaries, move the borrow back to the first input in that same
+# temporary scope. A separately bound index has a different scope.
+def mir_index_borrows(blocks)
+  return [] unless blocks.values.any? { |body| body.include?("9index_mut0g") }
+  exclusive = []
+  ends = {}
+  preds = Hash.new { |h, k| h[k] = [] }
+  blocks.each do |b, body|
+    mir_successors(body).each { |to| preds[to] << b }
+    body.each_line do |line|
+      next unless line.strip.start_with?("SCOPEEND ")
+      line.scan(/var\d+/).each { |v| ends[v] = line }
+    end
+  end
+  blocks.each do |b, body|
+    call = body.match(/CALL .* = ZR\w*8IndexMut\w*9index_mut0g\((var\d+), (var\d+), /)
+    next unless call
+    receiver, index = call.captures
+    scope = ends[receiver]
+    next unless scope && ends[index].equal?(scope)
+    borrow = body.lines.find { |l| l.strip.match?(/^ASSIGN #{receiver} = &mut var\d+;$/) }
+    next unless borrow
+    needed = [index]
+    seen = []
+    current = b
+    first = nil
+    while current && !seen.include?(current) && !needed.empty?
+      seen << current
+      blocks[current].lines.reverse_each do |line|
+        defn = line.match(/(?:CALL|ASSIGN) (var\d+) = (.*)/)
+        next unless defn && needed.delete(defn[1])
+        first = [current, line]
+        needed |= defn[2].scan(/\bvar\d+\b/).select { |v| ends[v].equal?(scope) }
+      end
+      break unless preds[current].one?
+      prev = preds[current].first
+      break unless blocks[prev].match?(/goto #{current} else /)
+      current = prev
+    end
+    next unless first && needed.empty?
+    at, line = first
+    # An explicit method call already evaluates its receiver first.
+    next if at == b && body.index(borrow) < body.index(line)
+    exclusive << receiver
+    blocks[b] = body.sub(borrow, "")
+    blocks[at] = blocks[at].sub(line) { borrow + line }
+  end
+  exclusive
+end
+
 # --borrow: the locals that hold a `&mut` of a place only to pass it as the first argument of a call,
 # local => the borrow. This is the shape of an autoref'd method receiver (`c.set(c.get() + 1)`) and of
 # an overloaded compound assignment's left side (`c += c.get()`), which rustc makes two-phase: the
 # local is assigned once, from `&mut PLACE`, and its one other mention is as the first argument of a
 # call to a path. A user's `&mut` variable does not match, since mrustc passes it as a reborrow
 # `&mut (*varN)`. An explicit `&mut x` first argument (`set(&mut c, ..)`) or receiver does match, and
-# rustc does not make it two-phase. The MIR and the HIR have lost the difference, so the callees of
-# the AST's explicit ones (ast_explicit_mut_callees) are left out: a call to a function of one of those
-# names never gets a two-phase receiver. The checker makes these loans two-phase: shared until the
+# rustc does not make it two-phase. The MIR and the HIR have lost the difference, so the AST identifies
+# explicit calls. Where individual sites cannot be matched, exclude all calls of that name.
+# The checker makes these loans two-phase: shared until the
 # call, exclusive from there.
-def mir_two_phase_locals(blocks)
+def mir_two_phase_locals(blocks, name, exclusive)
   return {} unless $ast_src
   $explicit_mut_callees ||= ast_explicit_mut_callees($ast_src)
   lines = blocks.values.flat_map { |c| c.lines.map(&:strip) }.reject { |l| l.empty? || l.start_with?("SCOPEEND") }
@@ -1375,7 +1446,9 @@ def mir_two_phase_locals(blocks)
     c = call.match(/^CALL [^=]+ = (ZR[^\s(]+)\(#{v}, /)
     next unless c && call.scan(/\b#{v}\b/).length == 1
     # mrustc's mangled paths spell a name as its length and its text (`3set`).
-    next if $explicit_mut_callees.any? { |n| c[1].include?("#{n.length}#{n}") }
+    next if exclusive.include?(v)
+    explicit = $explicit_mut_callees.find { |n| c[1].include?("#{n.length}#{n}") }
+    next if explicit && !ast_method_receivers(name, explicit, lines).include?(call)
     found[v] = m[2].strip
   end
   found
@@ -2686,7 +2759,14 @@ functions.each do |fn|
     p = parse_place(place.strip.sub(/\A=/, ""))
     next false unless drops[p[:root]] && !p[:ops].empty?
     pid = ([p[:root]] + p[:ops].map { |w| w[:k] == :field ? w[:idx].to_s : "?" }).join(".")
-    drops[p[:root]].any? { |id, _, _| pid.start_with?(id + ".") }
+    unit = drops[p[:root]].find { |id, _, _| pid.start_with?(id + ".") }
+    # mir_move_copies has already excluded Copy fields. A user destructor
+    # must receive the complete value, even when the field spans all its bytes.
+    if unit && ($drop_impls || []).include?(bin_type_path(unit[2]))
+      warn "E0509: cannot move out of #{pid} because #{bin_type_path(unit[2])} implements Drop"
+      exit 5
+    end
+    !unit.nil?
   end
   param_lines = []
   param_reg = {}
@@ -2759,8 +2839,9 @@ functions.each do |fn|
     stmts << "(zero-fill #{sz} $\"#{n}\")"
   end unless $borrow
   $loan_n = 0
+  exclusive = mir_index_borrows(blocks) if $borrow
   storage = $borrow ? mir_storage_starts(blocks, block_nums, locals) : nil
-  $two_phase = $borrow ? mir_two_phase_locals(blocks) : {}
+  $two_phase = $borrow ? mir_two_phase_locals(blocks, name, exclusive) : {}
   params.each_with_index do |t, i|
     r = param_reg[i]
     next if r.nil?
