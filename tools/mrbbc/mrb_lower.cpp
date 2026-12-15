@@ -14982,8 +14982,10 @@ bool pblk_block(Ctx &c, std::size_t pc, unsigned dst) {
   for (const auto &e : it->second) {
     const PblkSite &s = e.second;
     if (s.block_pc != pc || s.reg != dst) continue;
-    const std::string rec = "pbrec" + std::to_string(pc);
-    c.raw_slots.emplace_back(rec, blk_rec_bytes());
+    // One record per function: a site's BLOCK is the instruction before its call, so no two of them are live at once.
+    const std::string rec = "pbrec";
+    if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == rec; }) == c.raw_slots.end())
+      c.raw_slots.emplace_back(rec, blk_rec_bytes());
     c.line("(eval (call void &\"mrbbc_block_rec\" " + c.reg(dst) + " $\"" + rec + "\" (const long " + num(s.bid) + ") " +
            c.reg(0) + " $\"frame\" $\"frame\"))");
     return true;

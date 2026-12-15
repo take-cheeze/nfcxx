@@ -453,6 +453,7 @@ static int at_exit_pending(void);
 static void run_at_exit(void);
 static void raise_record(const char *cls, const char *message, const MV *exception) __attribute__((noreturn));
 static void flt_seen_abort(void);
+static void uncaught_exit(const char *cls, const char *message) __attribute__((noreturn, noinline, cold));
 static void raise_record(const char *cls, const char *message, const MV *exception) {
   flt_seen_abort();
   if (runtime_guard) {
@@ -464,6 +465,11 @@ static void raise_record(const char *cls, const char *message, const MV *excepti
     frames_close_to(runtime_guard->gc);
     longjmp(runtime_guard->jump, 1);
   }
+  uncaught_exit(cls, message);
+}
+
+/* An error no handler takes: its copies are in this frame, not in raise_record's, which every raise runs. */
+static void uncaught_exit(const char *cls, const char *message) {
   /* the program's at_exit blocks run before the error is printed, as CRuby runs them */
   if (at_exit_pending()) {
     char cls_copy[160], message_copy[4096];
@@ -3416,7 +3422,19 @@ static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
   mrbbc_gc_leave(&frame);
 }
 
+static int find_init_rest(const MV *obj, long argc, long kw) __attribute__((noinline));
+/* Every new runs this: a program class's initialize is found here, in a small frame; the builtin initializers (whose
+ * inlined frames are kilobytes) are find_init_rest's. */
 int mrbbc_find_init(const MV *obj, long argc, long kw) {
+  if (tag_of(obj) == MRBBC_OBJ && obj_of(obj)->cls != builtin_cls(BC_RANDOM) && !obj_of(obj)->cls->is_data) {
+    MDef buf;
+    const MDef *d = find_chain(obj_of(obj)->cls, "initialize", NULL, &buf);
+    if (d != NULL) return check_arity(d, argc, kw);
+  }
+  return find_init_rest(obj, argc, kw);
+}
+
+static int find_init_rest(const MV *obj, long argc, long kw) {
   MDef buf;
   const MDef *d;
   if (tag_of(obj) == MRBBC_STR) {
@@ -3528,30 +3546,49 @@ static MClass *find_class(const char *key) {
   return NULL;
 }
 
-/* a class or module by its full name (A::B for a nested one) */
-static MClass *find_full(const char *name) {
-  MClass *c;
-  char joined[512];
-  /* a lexical scope writes the names of one cref (`class A::B` at the top level) joined by `|` (A|B): the class A::B */
-  if (strchr(name, '|') != NULL) {
-    size_t n = 0;
-    const char *p;
-    for (p = name; *p != '\0' && n + 2 < sizeof joined; ++p) {
-      if (*p == '|') {
-        joined[n++] = ':';
-        joined[n++] = ':';
-      } else {
-        joined[n++] = *p;
-      }
+/* The rest of cname after p[0..n) matches its start, a '|' of p (a lexical scope's names of one cref, `class A::B` at the
+ * top level writes A|B) standing for "::"; NULL when it does not. */
+static const char *name_prefix(const char *cname, const char *p, size_t n) {
+  size_t i;
+  for (i = 0; i < n; i++) {
+    if (p[i] == '|') {
+      if (cname[0] != ':' || cname[1] != ':') return NULL;
+      cname += 2;
+    } else if (*cname++ != p[i]) {
+      return NULL;
     }
-    if (*p != '\0') return NULL;
-    joined[n] = '\0';
-    name = joined;
   }
+  return cname;
+}
+
+/* A class or module by its full name a[0..an), followed by "::" b[0..bn) when b is not NULL: the joined name is matched in
+ * place, so a lookup takes no buffer of the C stack (a constant walk nests them). */
+static MClass *find_joined(const char *a, size_t an, const char *b, size_t bn) {
+  MClass *c;
   for (c = class_registry; c != NULL; c = c->next) {
-    if (!c->anon && strcmp(c->name, name) == 0) return c;
+    const char *r;
+    if (c->anon) continue;
+    r = name_prefix(c->name, a, an);
+    if (r != NULL && b != NULL) r = r[0] == ':' && r[1] == ':' ? name_prefix(r + 2, b, bn) : NULL;
+    if (r != NULL && *r == '\0') return c;
   }
   return NULL;
+}
+
+/* a class or module by its full name (A::B for a nested one) */
+static MClass *find_full(const char *name) { return find_joined(name, strlen(name), NULL, 0); }
+/* the class or module outer::name */
+static MClass *find_nested(const char *outer, const char *name) {
+  return find_joined(outer, strlen(outer), name, strlen(name));
+}
+
+/* An error naming a constant, its message formatted here: the buffer is on the stack only when it raises, not in the
+ * frames of the walks that call this. */
+static void raise_const(const char *cls, const char *fmt, const char *a, const char *b) __attribute__((noreturn, noinline, cold));
+static void raise_const(const char *cls, const char *fmt, const char *a, const char *b) {
+  char msg[600];
+  snprintf(msg, sizeof msg, fmt, a, b);
+  mrbbc_raise(cls, msg);
 }
 
 static MConst *const_alloc(void) {
@@ -3959,10 +3996,8 @@ static int anc_const_entry(MV *dst, MClass *c, const char *name, MConst **entry,
       hit = 1;
     } else if (!mro[i]->anon && mro[i]->name != NULL) {
       /* a class or module defined in an ancestor is a constant of it too, in no constant list (entry stays NULL) */
-      char full[512];
-      MClass *nested;
-      if ((size_t)snprintf(full, sizeof full, "%s::%s", mro[i]->name, name) < sizeof full &&
-          (nested = find_full(full)) != NULL) {
+      MClass *nested = find_nested(mro[i]->name, name);
+      if (nested != NULL) {
         set_obj(dst, MRBBC_CLS, nested);
         if (owner != NULL) *owner = mro[i];
         hit = 1;
@@ -4047,10 +4082,22 @@ void mrbbc_getmcnst_dyn(MV *dst, const MV *cbase, const char *name) {
   getmcnst_walk(dst, cbase, name);
 }
 
+/* The core class or the Errno class named outer::name (outer_name's buffer is in this frame, not in getmcnst_walk's). */
+static MClass *core_nested(const MClass *outer, const char *name) __attribute__((noinline));
+static MClass *core_nested(const MClass *outer, const char *name) {
+  char full[512];
+  snprintf(full, sizeof full, "%s::%s", outer->name, name);
+#if MRBBC_LIBUV
+  /* Errno::ENOENT and the others (a SystemCallError, host_class), before any error of the kind was raised */
+  if (strcmp(outer->name, "Errno") == 0 && outer->is_module && mrbbc_uv_errno_known(name)) return host_class(full);
+#endif
+  /* the core classes nested in Encoding (Encoding::UndefinedConversionError, ...) */
+  return core_class(full);
+}
+
 static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
   MClass *c, *core;
   MConst *e;
-  char full[512];
   c = cls_of(cbase);
   e = const_find(c, name);
   if (e != NULL) {
@@ -4079,32 +4126,20 @@ static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
     if (strcmp(name, "MULTILINE") == 0) { rc_fput(dst, int_value(4)); return; }
   }
   if (c == object_cls() && (core = core_class(name)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
-  snprintf(full, sizeof full, "%s::%s", c->name, name);
-  c = find_full(full);
-  if (c != NULL) { set_obj(dst, MRBBC_CLS, c); return; }
-#if MRBBC_LIBUV
-  /* Errno::ENOENT and the others (a SystemCallError, host_class), before any error of the kind was raised */
-  if (strcmp(cls_of(cbase)->name, "Errno") == 0 && cls_of(cbase)->is_module && mrbbc_uv_errno_known(name)) {
-    set_obj(dst, MRBBC_CLS, host_class(full));
+  if ((core = find_nested(c->name, name)) != NULL || (core = core_nested(c, name)) != NULL) {
+    set_obj(dst, MRBBC_CLS, core);
     return;
   }
-#endif
-  /* the core classes nested in Encoding (Encoding::UndefinedConversionError, ...) */
-  if ((core = core_class(full)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
   {
     MConst *found = NULL;
     MClass *owner = NULL;
-    if (anc_const_entry(dst, cls_of(cbase), name, &found, &owner)) {
+    if (anc_const_entry(dst, c, name, &found, &owner)) {
       if (found != NULL && found->priv) private_const_error(owner, name);
       return;
     }
   }
-  if (const_missing_call(dst, cls_of(cbase), name)) return;
-  {
-    char msg[600];
-    snprintf(msg, sizeof msg, "uninitialized constant %s", full);
-    mrbbc_raise("NameError", msg);
-  }
+  if (const_missing_call(dst, c, name)) return;
+  raise_const("NameError", "uninitialized constant %s::%s", c->name, name);
 }
 
 /* Foo::X = v (target is the class body's class) and X = v at the top level (the object's constants) */
@@ -4227,8 +4262,9 @@ void mrbbc_setconst_object(const char *name, const MV *val) {
 void mrbbc_object_class(MV *dst) { set_obj(dst, MRBBC_CLS, object_cls()); }
 
 /* A constant read in a lexical scope ("Outer::Inner", innermost first): the constants of Outer::Inner, then of Outer, and then
- * the top level (mrbbc_getconst). A scope that names no class is skipped. */
-static void getconst_lex_walk(MV *dst, const char *scope, const char *name);
+ * the top level (mrbbc_getconst). A scope that names no class is skipped. The walk reads the scope string in place, by its
+ * length: it nests (a scope's const_missing, a `class << self` scope) and takes no name buffer of the C stack. */
+static void getconst_lex_walk(MV *dst, const char *scope, size_t n, const char *name);
 
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
   ConstCache *e = &const_cache[lookup_slot(scope, name, CONST_CACHE_SIZE)];
@@ -4238,7 +4274,7 @@ void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
     return;
   }
   const_hit_missing = 0;
-  getconst_lex_walk(&v, scope, name);
+  getconst_lex_walk(&v, scope, strlen(scope), name);
   if (const_hit_missing) {
     rc_fput(dst, v);
     return;
@@ -4250,176 +4286,158 @@ void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
   rc_fput(dst, v);
 }
 
-/* The class of a lexical scope: its full name, or for a scope in a `class << self` body ("Outer::<<", "Outer::<<::A::B") the
- * outer class for "Outer::<<" and the classes of the singleton class (mrbbc_class_singleton) by their own names after it. */
-static MClass *scope_class(const char *path) {
-  const char *mark = strstr(path, "::<<");
-  char outer_name[512], seg[256];
+/* the first s in p[0..n), or NULL */
+static const char *find_in(const char *p, size_t n, const char *s) {
+  size_t m = strlen(s), i;
+  for (i = 0; i + m <= n; i++)
+    if (memcmp(p + i, s, m) == 0) return p + i;
+  return NULL;
+}
+
+/* p[0..n) without its last "::segment": the length of the rest, or n when p[0..n) has no "::" */
+static size_t scope_outer(const char *p, size_t n) {
+  size_t i = n;
+  while (i > 0 && p[i - 1] != ':') i--;
+  if (i < 2 || p[i - 2] != ':') return n;
+  return i - 2;
+}
+
+/* the constant named p[0..n) in list */
+static MConst *const_find_in_n(MConst *list, const char *p, size_t n) {
+  MConst *e;
+  for (e = list; e != NULL; e = e->next) {
+    const char *k = sym_name(const_sym(e));
+    if (strncmp(k, p, n) == 0 && k[n] == '\0') return e;
+  }
+  return NULL;
+}
+
+/* The class of a lexical scope path[0..n): its full name, or for a scope in a `class << self` body ("Outer::<<",
+ * "Outer::<<::A::B") the outer class for "Outer::<<" and the classes of the singleton class (mrbbc_class_singleton) by their
+ * own names after it. */
+static MClass *scope_class(const char *path, size_t n) {
+  const char *mark = find_in(path, n, "::<<"), *rest, *cut, *end = path + n;
   MClass *outer, *c;
   MConst *k;
-  const char *rest, *cut;
-  size_t len;
-  if (mark == NULL) return find_full(path);
-  len = (size_t)(mark - path);
-  if (len >= sizeof outer_name) return NULL;
-  memcpy(outer_name, path, len);
-  outer_name[len] = '\0';
-  outer = find_full(outer_name);
+  if (mark == NULL) return find_joined(path, n, NULL, 0);
+  outer = find_joined(path, (size_t)(mark - path), NULL, 0);
   rest = mark + 4;
-  if (outer == NULL || *rest == '\0') return outer;
-  if (strncmp(rest, "::", 2) != 0) return NULL;
+  if (outer == NULL || rest == end) return outer;
+  if (end - rest < 2 || strncmp(rest, "::", 2) != 0) return NULL;
   rest += 2;
-  cut = strstr(rest, "::");
-  len = cut != NULL ? (size_t)(cut - rest) : strlen(rest);
-  if (len >= sizeof seg) return NULL;
-  memcpy(seg, rest, len);
-  seg[len] = '\0';
-  k = const_find_in(cls_xr(outer)->sconsts, seg);
+  cut = find_in(rest, (size_t)(end - rest), "::");
+  k = const_find_in_n(cls_xr(outer)->sconsts, rest, (size_t)((cut != NULL ? cut : end) - rest));
   if (k == NULL || tag_of(&k->val) != MRBBC_CLS) return NULL;
   c = cls_of(&k->val);
   if (cut == NULL) return c;
-  {
-    char full[1024];
-    snprintf(full, sizeof full, "%s%s", c->name, cut);
-    return find_full(full);
-  }
+  return find_joined(c->name, strlen(c->name), cut + 2, (size_t)(end - cut - 2));
 }
 
 /* SETCONST in a block: a constant of the block's lexical scope (scope, as mrbbc_getconst_lex takes it), as CRuby's cref. */
 void mrbbc_setconst_lex(const char *scope, const char *name, const MV *val) {
-  MClass *c = scope_class(scope);
+  MClass *c = scope_class(scope, strlen(scope));
   MV owner;
   if (c == NULL) mrbbc_raise("NotImplementedError", "a constant of this scope is not lowered yet");
   owner = ptr_value(MRBBC_CLS, c);
   mrbbc_setconst(&owner, name, val);
 }
 
-/* The lexical scopes of path, innermost first ("A::B", then "A"): a constant of each, or a class or module defined in it.
- * 1 when one has the name (in dst). path is cut as the walk goes out. */
-static int lex_scopes(MV *dst, char *path, const char *name) {
-  size_t n = strlen(path);
+/* The lexical scopes of path[0..n), innermost first ("A::B", then "A"): a constant of each, or a class or module defined in
+ * it. 1 when one has the name (in dst). */
+static int lex_scopes(MV *dst, const char *path, size_t n, const char *name) {
+  size_t m = strlen(name);
   while (n > 0) {
-    MClass *c = find_full(path);
+    MClass *c = find_joined(path, n, NULL, 0);
     MConst *k = c != NULL ? const_find(c, name) : NULL;
+    size_t outer;
     if (k != NULL) {
       rc_fput(dst, k->val);
       return 1;
     }
     /* a class or module defined in the scope (scope::name) is a constant of it too, ahead of an outer one of the name */
-    if (c != NULL && n + 2 + strlen(name) < 512) {
-      char inner[512];
-      MClass *nested;
-      size_t m = strlen(name);
-      memcpy(inner, path, n);
-      memcpy(inner + n, "::", 2);
-      memcpy(inner + n + 2, name, m + 1);
-      nested = find_full(inner);
+    if (c != NULL) {
+      MClass *nested = find_joined(path, n, name, m);
       if (nested != NULL) {
         set_obj(dst, MRBBC_CLS, nested);
         return 1;
       }
     }
-    {
-      char *cut = strrchr(path, ':');
-      if (cut == NULL) break;
-      /* drop "::inner": the path ends where the segment before the last :: ends */
-      cut--;
-      if (cut < path || *cut != ':') break;
-      cut[0] = '\0';
-      n = strlen(path);
-    }
+    outer = scope_outer(path, n);
+    if (outer == n) break;
+    n = outer;
   }
   return 0;
 }
 
-static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
-  char path[512];
-  size_t n = strlen(scope);
-  if (n >= sizeof path) mrbbc_raise("NotImplementedError", "a lexical scope this long is not lowered yet");
-  memcpy(path, scope, n + 1);
+static void getconst_lex_walk(MV *dst, const char *scope, size_t n, const char *name) {
+  const char *path = scope;
   /* "Outer::<<" is the body of a `class << self` in the body of Outer (and the methods and blocks lexically in it): the
    * constants of Outer's singleton class (mrbbc_setconst_singleton) first, then the scope Outer as it is read there */
-  if (n > 4 && strcmp(path + n - 4, "::<<") == 0) {
-    MClass *c;
-    MConst *k;
-    path[n - 4] = '\0';
-    c = scope_class(path);
-    k = c != NULL ? const_find_in(cls_xr(c)->sconsts, name) : NULL;
+  if (n > 4 && memcmp(path + n - 4, "::<<", 4) == 0) {
+    MClass *c = scope_class(path, n - 4);
+    MConst *k = c != NULL ? const_find_in(cls_xr(c)->sconsts, name) : NULL;
     if (k != NULL) {
       rc_fput(dst, k->val);
       return;
     }
-    getconst_lex_walk(dst, path, name);
+    getconst_lex_walk(dst, path, n - 4, name);
     return;
   }
   /* a scope inside a class of a `class << self` body ("Outer::<<::A"): A's constants and the scopes out to the body's, whose
    * walk (above) goes on, then A's ancestors (CRuby's cref, then the ancestors of the innermost class) */
-  if (strstr(path, "::<<::") != NULL) {
-    MClass *inner = scope_class(path);
-    while (strstr(path, "::<<::") != NULL) {
-      MClass *c = scope_class(path);
+  if (find_in(path, n, "::<<::") != NULL) {
+    MClass *inner = scope_class(path, n);
+    while (find_in(path, n, "::<<::") != NULL) {
+      MClass *c = scope_class(path, n);
       MConst *k = c != NULL ? const_find(c, name) : NULL;
-      char *cut;
+      size_t outer;
       if (k != NULL) {
         rc_fput(dst, k->val);
         return;
       }
       if (c != NULL) {
-        char nested_name[1024];
-        MClass *nested;
-        snprintf(nested_name, sizeof nested_name, "%s::%s", c->name, name);
-        nested = find_full(nested_name);
+        MClass *nested = find_nested(c->name, name);
         if (nested != NULL) {
           set_obj(dst, MRBBC_CLS, nested);
           return;
         }
       }
-      cut = strrchr(path, ':');
-      if (cut == NULL || cut == path || cut[-1] != ':') break;
-      cut[-1] = '\0';
+      outer = scope_outer(path, n);
+      if (outer == n) break;
+      n = outer;
     }
     {
       /* the body's own scope ("Outer::<<": the singleton class's constants, then Outer's scopes), then the innermost class's
        * ancestors and the top level */
-      size_t m = strlen(path);
-      MClass *oc;
-      MConst *k;
-      if (m > 4 && strcmp(path + m - 4, "::<<") == 0) {
-        path[m - 4] = '\0';
-        oc = find_full(path);
-        k = oc != NULL ? const_find_in(cls_xr(oc)->sconsts, name) : NULL;
+      if (n > 4 && memcmp(path + n - 4, "::<<", 4) == 0) {
+        MClass *oc = find_joined(path, n - 4, NULL, 0);
+        MConst *k = oc != NULL ? const_find_in(cls_xr(oc)->sconsts, name) : NULL;
         if (k != NULL) {
           rc_fput(dst, k->val);
           return;
         }
-        if (lex_scopes(dst, path, name)) return;
+        if (lex_scopes(dst, path, n - 4, name)) return;
       }
       if (inner != NULL && anc_const(dst, inner, name)) return;
       mrbbc_getconst(dst, name);
       return;
     }
   }
-  if (lex_scopes(dst, path, name)) return;
+  if (lex_scopes(dst, path, n, name)) return;
   /* then the ancestors of the innermost class (its superclasses and the modules they include), Object's constants last */
-  if (anc_const(dst, find_full(scope), name)) return;
+  if (anc_const(dst, find_joined(scope, n, NULL, 0), name)) return;
   /* then the superclasses of the innermost class (Object's constants are the top level's, below): `MAPPER_DB[4] = self` in
    * `class MMC3 < ROM` reads ROM's constant, as CRuby's cref lookup does after the lexical scopes */
   {
-    MClass *c = scope[0] != '\0' ? find_full(scope) : NULL;
+    MClass *c = n > 0 ? find_joined(scope, n, NULL, 0) : NULL;
     for (c = c != NULL ? c->super : NULL; c != NULL && c != object_cls(); c = c->super) {
       MConst *k = const_find(c, name);
-      char inner[512];
-      size_t a = strlen(c->name), m = strlen(name);
       MClass *nested;
       if (k != NULL) {
         rc_fput(dst, k->val);
         return;
       }
-      if (a + 2 + m >= sizeof inner) continue;
-      memcpy(inner, c->name, a);
-      memcpy(inner + a, "::", 2);
-      memcpy(inner + a + 2, name, m + 1);
-      nested = find_full(inner);
+      nested = find_nested(c->name, name);
       if (nested != NULL) {
         set_obj(dst, MRBBC_CLS, nested);
         return;
@@ -4427,7 +4445,7 @@ static void getconst_lex_walk(MV *dst, const char *scope, const char *name) {
     }
   }
   /* the top level's read, then const_missing of this scope's class (CRuby's cref) when no scope has the constant */
-  miss_cref = scope[0] != '\0' ? find_full(scope) : NULL;
+  miss_cref = n > 0 ? find_joined(scope, n, NULL, 0) : NULL;
   mrbbc_getconst(dst, name);
 }
 
@@ -4494,11 +4512,7 @@ static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cre
    * (and `Integer` the core class beside a nested Integer); then, leniently, a nested class of that last name */
   MClass *c = find_full(name);
   if (c == NULL && strcmp(name, "Object") == 0) c = object_cls();
-  if (c == NULL && gem_const_hidden(name)) {
-    char msg[256];
-    snprintf(msg, sizeof msg, "uninitialized constant %s", name);
-    mrbbc_raise("NameError", msg);
-  }
+  if (c == NULL && gem_const_hidden(name)) raise_const("NameError", "uninitialized constant %s%s", name, "");
   if (c == NULL) c = core_class(name);
   if (c == NULL) c = find_class(name);
   if (c == NULL && sys_name(name)) c = sys_class(name);
@@ -4511,14 +4525,12 @@ static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cre
     for (i = cls_xr(o)->ninc - 1; i >= 0; i--) {
       MClass *m = cls_xr(o)->incs[i], *nested;
       MConst *k = const_find(m, name);
-      char full[512];
       if (k != NULL) {
         rc_fput(dst, k->val);
         ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
         return;
       }
-      if (snprintf(full, sizeof full, "%s::%s", m->name, name) >= (int)sizeof full) continue;
-      nested = find_full(full);
+      nested = find_nested(m->name, name);
       if (nested != NULL) {
         set_obj(dst, MRBBC_CLS, nested);
         ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
@@ -4531,17 +4543,9 @@ static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cre
     ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
     return;
   }
-  if (core_name(name)) {
-    char msg[256];
-    snprintf(msg, sizeof msg, "the core constant %s is not lowered yet", name);
-    mrbbc_raise("NotImplementedError", msg);
-  }
+  if (core_name(name)) raise_const("NotImplementedError", "the core constant %s%s is not lowered yet", name, "");
   if (const_missing_call(dst, cref != NULL ? cref : object_cls(), name)) return;
-  {
-    char msg[256];
-    snprintf(msg, sizeof msg, "uninitialized constant %s", name);
-    mrbbc_raise("NameError", msg);
-  }
+  raise_const("NameError", "uninitialized constant %s%s", name, "");
 }
 
 static long intern_copy(const char *name);
@@ -16508,6 +16512,101 @@ void mrbbc_call_any_blk(MV *ret, const MV *recv, MV *argv, long argc, const MV *
   mrbbc_yield(ret, recv, argv, argc);
 }
 
+/* mrbbc_yield of a Symbol block (&:name): argv[1] is the receiver. Out of line, so the yield of a block has a small frame. */
+static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) __attribute__((noinline));
+static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
+  const char *name = sym_of(sym);
+  int id, method = -1;
+  if (argc == 0) mrbbc_raise("ArgumentError", "no receiver given");
+  /* Symbol#to_proc uses funcall, including private Object methods, as mruby's generated proc does. */
+  id = user_method(&argv[1], name, argc - 1);
+  if (id < 0 && tag_of(&argv[1]) != MRBBC_OBJ && tag_of(&argv[1]) != MRBBC_CLS && class_of_value(&argv[1]) != NULL) {
+    /* a value of a core class (reject(&:blank?) on Strings): the program's method of its class (one the class reopens, or
+     * Object's), or for a builtin's name only the class's own override, as a send finds them */
+    MDef buf;
+    const MDef *d = builtin_name(name) ? core_override(&argv[1], name, &buf) : find_chain(class_of_value(&argv[1]), name, NULL, &buf);
+    if (d != NULL) id = check_arity(d, argc - 1, 0);
+  }
+  if (id >= 0) {
+    MV nil = nil_value();
+    mrbbc_user_call(id, ret, argv + 1, &nil, argc - 1);
+  } else {
+    /* the zero-argument builtins a Symbol block names (mrbbc_send0 by code) */
+    static const struct { const char *name; int code; } sym_methods[] = {
+      {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"__to_int", MRBBC_M_TO_INT}, {"__svalue", MRBBC_M_SVALUE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
+      {"b", MRBBC_M_BINARY}, {"last", MRBBC_M_LAST}, {"begin", MRBBC_M_RANGE_BEGIN}, {"end", MRBBC_M_RANGE_END},
+      {"exclude_end?", MRBBC_M_RANGE_EXCLUDE}, {"max", MRBBC_M_MAX}, {"length", MRBBC_M_LENGTH}, {"to_s", MRBBC_M_TO_S},
+      {"inspect", MRBBC_M_INSPECT}, {"!", MRBBC_M_NOT}, {"join", MRBBC_M_JOIN}, {"nil?", MRBBC_M_NIL_P},
+      {"empty?", MRBBC_M_EMPTY_P}, {"to_sym", MRBBC_M_TO_SYM}, {"intern", MRBBC_M_INTERN}, {"abs", MRBBC_M_ABS},
+      {"to_i", MRBBC_M_TO_I}, {"to_f", MRBBC_M_TO_F}, {"to_a", MRBBC_M_TO_A}, {"ord", MRBBC_M_ORD}, {"chr", MRBBC_M_CHR},
+      {"bit_length", MRBBC_M_BIT_LENGTH}, {"zero?", MRBBC_M_ZERO_P}, {"positive?", MRBBC_M_POSITIVE_P},
+      {"negative?", MRBBC_M_NEGATIVE_P}, {"even?", MRBBC_M_EVEN_P}, {"odd?", MRBBC_M_ODD_P}, {"min", MRBBC_M_MIN},
+      {"keys", MRBBC_M_KEYS}, {"values", MRBBC_M_VALUES}, {"sort", MRBBC_M_SORT}, {"uniq", MRBBC_M_UNIQ},
+      {"compact", MRBBC_M_COMPACT}, {"flatten", MRBBC_M_FLATTEN}, {"chars", MRBBC_M_CHARS}, {"bytes", MRBBC_M_BYTES},
+      {"reverse", MRBBC_M_REVERSE}, {"dup", MRBBC_M_DUP}, {"freeze", MRBBC_M_FREEZE}, {"class", MRBBC_M_CLASS},
+      {"name", MRBBC_M_NAME}, {"-@", MRBBC_M_UMINUS}, {"truncate", MRBBC_M_TRUNCATE}, {"tally", MRBBC_M_TALLY},
+      {"message", MRBBC_M_MESSAGE}, {"split", MRBBC_M_SPLIT}, {"succ", MRBBC_M_SUCC}, {"next", MRBBC_M_SUCC},
+      {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}};
+    /* the case mappings (a String's or a Symbol's) and the strips (a String's), mrbbc_str_mut by code */
+    static const struct { const char *name; int which; } sym_case[] = {
+      {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
+      {"swapcase", MRBBC_S_SWAPCASE}, {"strip", MRBBC_S_STRIP}, {"lstrip", MRBBC_S_LSTRIP}, {"rstrip", MRBBC_S_RSTRIP}};
+    size_t t;
+    for (t = 0; t < sizeof sym_methods / sizeof sym_methods[0] && method < 0; t++)
+      if (strcmp(name, sym_methods[t].name) == 0) method = sym_methods[t].code;
+    for (t = 0; t < sizeof sym_case / sizeof sym_case[0] && method < 0; t++) {
+      if (strcmp(name, sym_case[t].name) == 0 && argc == 1) {
+        mrbbc_str_mut(ret, &argv[1], sym_case[t].which);
+        return;
+      }
+    }
+    if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
+    mrbbc_send0(ret, &argv[1], method);
+  }
+}
+
+/* mrbbc_yield of a spreading block (its own frame, as yield_symbol's); given is mrbbc_yield's root of the given block. */
+static void yield_spread(MV *ret, const MV *blk, MV *given, MV *argv, long argc) __attribute__((noinline));
+static void yield_spread(MV *ret, const MV *blk, MV *given, MV *argv, long argc) {
+  /* the block of a call on an Enumerator's values that are several per element (enum_multi_block): the element's items
+   * are the arguments, as the Enumerator's yield of several values gives them (|x| takes the first, |*x| all) */
+  MV sargv[17];
+  MrbbcGCFrame sframe;
+  long k, n;
+  if (tag_of(given) != MRBBC_NIL) mrbbc_raise("NotImplementedError", "a block given to the call of this value is not lowered yet");
+  if (argc != 1 || tag_of(&argv[1]) != MRBBC_ARY) {
+    MV inner = clo_of(blk)->self;
+    mrbbc_yield(ret, &inner, argv, argc);
+    return;
+  }
+  n = ary_of(&argv[1])->len;
+  if (n > 16) mrbbc_raise("NotImplementedError", "an Enumerator's yield of more than 16 values is not lowered yet");
+  mrbbc_gc_enter(&sframe, sargv, 17);
+  rc_push_item(&sargv[0], argv[0]);
+  for (k = 0; k < n; k++) rc_push_item(&sargv[k + 1], ary_of(&argv[1])->items[k]);
+  for (k = n + 1; k < 17; k++) sargv[k] = nil_value();
+  rc_fput(given, clo_of(blk)->self);
+  mrbbc_yield(ret, given, sargv, n);
+  mrbbc_gc_leave(&sframe);
+}
+
+static void lambda_arity_error(const Clo *c, long argc) __attribute__((noreturn, noinline, cold));
+static void lambda_arity_error(const Clo *c, long argc) {
+  char msg[96];
+  if (c->lam_max == c->lam_min) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", argc, c->lam_min);
+  else if (c->lam_max < 0) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld+)", argc, c->lam_min);
+  else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", argc, c->lam_min, c->lam_max);
+  mrbbc_raise("ArgumentError", msg);
+}
+
+static void yield_type_error(const MV *blk) __attribute__((noreturn, noinline, cold));
+static void yield_type_error(const MV *blk) {
+  char message[128];
+  if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("LocalJumpError", "unexpected yield");
+  snprintf(message, sizeof message, "can't convert %s into Proc", class_name(blk));
+  mrbbc_raise("TypeError", message);
+}
+
 void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
   MV roots[2];
   MrbbcGCFrame frame;
@@ -16522,61 +16621,10 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       mrbbc_raise("NotImplementedError", "a block given to the call of this value is not lowered yet");
   }
   if (tag_of(&roots[0]) == MRBBC_SYM) {
-    const char *name = sym_of(&roots[0]);
-    int id, method = -1;
-    if (argc == 0) mrbbc_raise("ArgumentError", "no receiver given");
-    /* Symbol#to_proc uses funcall, including private Object methods, as mruby's generated proc does. */
-    id = user_method(&argv[1], name, argc - 1);
-    if (id < 0 && tag_of(&argv[1]) != MRBBC_OBJ && tag_of(&argv[1]) != MRBBC_CLS && class_of_value(&argv[1]) != NULL) {
-      /* a value of a core class (reject(&:blank?) on Strings): the program's method of its class (one the class reopens, or
-       * Object's), or for a builtin's name only the class's own override, as a send finds them */
-      MDef buf;
-      const MDef *d = builtin_name(name) ? core_override(&argv[1], name, &buf) : find_chain(class_of_value(&argv[1]), name, NULL, &buf);
-      if (d != NULL) id = check_arity(d, argc - 1, 0);
-    }
-    if (id >= 0) {
-      MV nil = nil_value();
-      mrbbc_user_call(id, ret, argv + 1, &nil, argc - 1);
-    } else {
-      /* the zero-argument builtins a Symbol block names (mrbbc_send0 by code) */
-      static const struct { const char *name; int code; } sym_methods[] = {
-        {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"__to_int", MRBBC_M_TO_INT}, {"__svalue", MRBBC_M_SVALUE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
-        {"b", MRBBC_M_BINARY}, {"last", MRBBC_M_LAST}, {"begin", MRBBC_M_RANGE_BEGIN}, {"end", MRBBC_M_RANGE_END},
-        {"exclude_end?", MRBBC_M_RANGE_EXCLUDE}, {"max", MRBBC_M_MAX}, {"length", MRBBC_M_LENGTH}, {"to_s", MRBBC_M_TO_S},
-        {"inspect", MRBBC_M_INSPECT}, {"!", MRBBC_M_NOT}, {"join", MRBBC_M_JOIN}, {"nil?", MRBBC_M_NIL_P},
-        {"empty?", MRBBC_M_EMPTY_P}, {"to_sym", MRBBC_M_TO_SYM}, {"intern", MRBBC_M_INTERN}, {"abs", MRBBC_M_ABS},
-        {"to_i", MRBBC_M_TO_I}, {"to_f", MRBBC_M_TO_F}, {"to_a", MRBBC_M_TO_A}, {"ord", MRBBC_M_ORD}, {"chr", MRBBC_M_CHR},
-        {"bit_length", MRBBC_M_BIT_LENGTH}, {"zero?", MRBBC_M_ZERO_P}, {"positive?", MRBBC_M_POSITIVE_P},
-        {"negative?", MRBBC_M_NEGATIVE_P}, {"even?", MRBBC_M_EVEN_P}, {"odd?", MRBBC_M_ODD_P}, {"min", MRBBC_M_MIN},
-        {"keys", MRBBC_M_KEYS}, {"values", MRBBC_M_VALUES}, {"sort", MRBBC_M_SORT}, {"uniq", MRBBC_M_UNIQ},
-        {"compact", MRBBC_M_COMPACT}, {"flatten", MRBBC_M_FLATTEN}, {"chars", MRBBC_M_CHARS}, {"bytes", MRBBC_M_BYTES},
-        {"reverse", MRBBC_M_REVERSE}, {"dup", MRBBC_M_DUP}, {"freeze", MRBBC_M_FREEZE}, {"class", MRBBC_M_CLASS},
-        {"name", MRBBC_M_NAME}, {"-@", MRBBC_M_UMINUS}, {"truncate", MRBBC_M_TRUNCATE}, {"tally", MRBBC_M_TALLY},
-        {"message", MRBBC_M_MESSAGE}, {"split", MRBBC_M_SPLIT}, {"succ", MRBBC_M_SUCC}, {"next", MRBBC_M_SUCC},
-        {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}};
-      /* the case mappings (a String's or a Symbol's) and the strips (a String's), mrbbc_str_mut by code */
-      static const struct { const char *name; int which; } sym_case[] = {
-        {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
-        {"swapcase", MRBBC_S_SWAPCASE}, {"strip", MRBBC_S_STRIP}, {"lstrip", MRBBC_S_LSTRIP}, {"rstrip", MRBBC_S_RSTRIP}};
-      size_t t;
-      for (t = 0; t < sizeof sym_methods / sizeof sym_methods[0] && method < 0; t++)
-        if (strcmp(name, sym_methods[t].name) == 0) method = sym_methods[t].code;
-      for (t = 0; t < sizeof sym_case / sizeof sym_case[0] && method < 0; t++) {
-        if (strcmp(name, sym_case[t].name) == 0 && argc == 1) {
-          mrbbc_str_mut(ret, &argv[1], sym_case[t].which);
-          mrbbc_gc_leave(&frame);
-          return;
-        }
-      }
-      if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
-      mrbbc_send0(ret, &argv[1], method);
-    }
+    yield_symbol(ret, &roots[0], argv, argc);
   } else {
     if (tag_of(&roots[0]) != MRBBC_BLK) {
-      char message[128];
-      if (tag_of(&roots[0]) == MRBBC_NIL) mrbbc_raise("LocalJumpError", "unexpected yield");
-      snprintf(message, sizeof message, "can't convert %s into Proc", class_name(&roots[0]));
-      mrbbc_raise("TypeError", message);
+      yield_type_error(&roots[0]);
     }
     if (clo_of(&roots[0])->collect) {
       /* the block of to_enum's call (mrbbc_to_enum): the yielded values are the Enumerator's elements */
@@ -16595,27 +16643,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
       return;
     }
     if (clo_of(&roots[0])->spread) {
-      /* the block of a call on an Enumerator's values that are several per element (enum_multi_block): the element's items
-       * are the arguments, as the Enumerator's yield of several values gives them (|x| takes the first, |*x| all) */
-      MV sargv[17];
-      MrbbcGCFrame sframe;
-      long k, n;
-      if (tag_of(&roots[1]) != MRBBC_NIL) mrbbc_raise("NotImplementedError", "a block given to the call of this value is not lowered yet");
-      if (argc != 1 || tag_of(&argv[1]) != MRBBC_ARY) {
-        MV inner = clo_of(&roots[0])->self;
-        mrbbc_yield(ret, &inner, argv, argc);
-        mrbbc_gc_leave(&frame);
-        return;
-      }
-      n = ary_of(&argv[1])->len;
-      if (n > 16) mrbbc_raise("NotImplementedError", "an Enumerator's yield of more than 16 values is not lowered yet");
-      mrbbc_gc_enter(&sframe, sargv, 17);
-      rc_push_item(&sargv[0], argv[0]);
-      for (k = 0; k < n; k++) rc_push_item(&sargv[k + 1], ary_of(&argv[1])->items[k]);
-      for (k = n + 1; k < 17; k++) sargv[k] = nil_value();
-      rc_fput(&roots[1], clo_of(&roots[0])->self);
-      mrbbc_yield(ret, &roots[1], sargv, n);
-      mrbbc_gc_leave(&sframe);
+      yield_spread(ret, &roots[0], &roots[1], argv, argc);
       mrbbc_gc_leave(&frame);
       return;
     }
@@ -16633,11 +16661,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
     }
     if (clo_of(&roots[0])->lambda &&
         (argc < clo_of(&roots[0])->lam_min || (clo_of(&roots[0])->lam_max >= 0 && argc > clo_of(&roots[0])->lam_max))) {
-      char msg[96];
-      if (clo_of(&roots[0])->lam_max == clo_of(&roots[0])->lam_min) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld)", argc, clo_of(&roots[0])->lam_min);
-      else if (clo_of(&roots[0])->lam_max < 0) snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld+)", argc, clo_of(&roots[0])->lam_min);
-      else snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected %ld..%ld)", argc, clo_of(&roots[0])->lam_min, clo_of(&roots[0])->lam_max);
-      mrbbc_raise("ArgumentError", msg);
+      lambda_arity_error(clo_of(&roots[0]), argc);
     }
     mrbbc_blk_args(argv, &roots[0]);
     block_param_next = roots[1];
@@ -20753,9 +20777,12 @@ static void host_error(int code) {
 
 /* A failed open of a File: CRuby names the call and the path ("No such file or directory @ rb_sysopen - PATH"). */
 static void host_open_error(int code, const char *path) {
-  char cls[96], message[4096];
+  /* sized by the path (at most the 4096 bytes it was): a rescued open's raise runs on the program's stack */
+  const char *text = host_errno_text(code);
+  size_t need = strlen(text) + strlen(path) + 32;
+  char cls[96], message[need < 4096 ? need : 4096];
   snprintf(cls, sizeof cls, "Errno::%s", mrbbc_uv_error_name(code));
-  snprintf(message, sizeof message, "%s @ rb_sysopen - %s", host_errno_text(code), path);
+  snprintf(message, sizeof message, "%s @ rb_sysopen - %s", text, path);
   host_class(cls);
   mrbbc_raise(cls, message);
 }
@@ -21526,9 +21553,12 @@ static void file_expand(MV *dst, const MV *args, long argc, int tilde) {
 #if MRBBC_LIBUV
 /* A failed call on a path: CRuby's message names its C function ("No such file or directory @ apply2files - PATH"). */
 static void host_error_at(int code, const char *func, const char *path) {
-  char cls[96], message[4200];
+  /* sized by its parts, as host_open_error's */
+  const char *text = host_errno_text(code);
+  size_t need = strlen(text) + strlen(func) + strlen(path) + 8;
+  char cls[96], message[need < 4200 ? need : 4200];
   snprintf(cls, sizeof cls, "Errno::%s", mrbbc_uv_error_name(code));
-  snprintf(message, sizeof message, "%s @ %s - %s", host_errno_text(code), func, path);
+  snprintf(message, sizeof message, "%s @ %s - %s", text, func, path);
   host_class(cls);
   mrbbc_raise(cls, message);
 }
