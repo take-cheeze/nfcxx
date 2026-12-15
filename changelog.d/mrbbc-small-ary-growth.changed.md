@@ -1,0 +1,1 @@
+- mrbbc: on a small target (`MRBBC_SMALL_SYMBOLS`) an Array's buffer grows by half again instead of doubling.
