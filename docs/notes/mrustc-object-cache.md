@@ -121,6 +121,26 @@ with prebuilt dependencies. The sample measures edits to the application
 only. It does not establish a benefit from enabling object caching or a
 change in runtime speed.
 
+## Why applications do not benefit
+
+A later paired run on the same host with the object cache on and off gave
+no visible difference for the application edits: clap took 2290 ms with
+objects and 2282 ms with the SSA cache alone, and the medians of three edits
+for the four applications overlapped between the two modes.
+
+The stats line shows the reason. For clap the object route reuses its
+fourteen split functions (`mrustc-objects hits=14 early=0`), but none of them
+before MIR translation. The early restore requires a weak exported function
+made only of supported scalar operations with no reference beyond the
+checked-arithmetic helper. Application and library code mostly calls other
+functions, so it rarely qualifies, while the synthetic benchmark is written
+with independent integer leaves on purpose. Without early hits the object
+route still pays for the split QBE and assembler runs and the partial link
+(on clap about 30 ms of QBE and 34 ms of assembly on a cold build, 4 ms for
+`ld -r`), so its benefit stays limited to workloads like the benchmark.
+Widening the accepted operations and references is what would let real
+code hit early.
+
 ## Results after moving the lookup earlier
 
 In one paired run on a shared Linux x86-64 host, each edit reused seven
