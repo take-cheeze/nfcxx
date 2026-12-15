@@ -397,10 +397,11 @@ static const std::array<TrampFn, kTramps> g_tramps = make_tramps(std::make_integ
 #if NFCAST_RB_STATIC_CALLS
 // A wasm host calls a function pointer with its exact signature, so the static build has trampolines of each signature a
 // module function given to C has on an ILP32 host: N word (i32) parameters, and no result or a word. A rescue or protected
-// body, void(void *), is most of them (NFCAST_RB_TRAMPOLINES); a module's dispatchers (mrbbc_user_call, _kw, _yield), when
-// one module runs alone (nfcast_rb_main.cpp), take a few of the others.
+// body, void(void *), is most of them (NFCAST_RB_TRAMPOLINES); each module's dispatchers (mrbbc_user_yield, mrbbc_user_call
+// and _kw: 4, 5 and 6 words, no result), which a World routes to, one each (a quarter as many); 16 of each other kind.
 using W32 = std::uint32_t;
-constexpr int kTrampsSmall = 16;
+constexpr int kTrampsSmall = kTramps / 4 > 16 ? kTramps / 4 : 16;
+static constexpr int tramps_of(int n, bool r) { return !r && n >= 4 ? kTrampsSmall : 16; }
 static Fn* g_tramp_small_fn[2][7][kTrampsSmall];
 static int g_tramps_small_used[2][7];
 template <int N, bool R, int K, std::size_t... I>
@@ -423,7 +424,8 @@ static std::array<void*, sizeof...(K)> make_tramps_w(std::integer_sequence<int, 
 }
 template <int N, bool R>
 static void* tramp_small(int k) {
-  static const std::array<void*, kTrampsSmall> t = make_tramps_w<N, R>(std::make_integer_sequence<int, kTrampsSmall>{});
+  static const std::array<void*, tramps_of(N, R)> t =
+      make_tramps_w<N, R>(std::make_integer_sequence<int, tramps_of(N, R)>{});
   return t[k];
 }
 static void* tramp_small_of(int n, bool r, int k) {
@@ -460,8 +462,8 @@ static void* tramp_of(Fn* fn) {
       return fn->tramp;
     }
     int& used = g_tramps_small_used[r][n];
-    if (used >= kTrampsSmall) {
-      std::fprintf(stderr, "nfcast-rb: more than %d functions of %s's signature are called from C\n", kTrampsSmall,
+    if (used >= tramps_of(n, r)) {
+      std::fprintf(stderr, "nfcast-rb: more than %d functions of %s's signature are called from C\n", tramps_of(n, r),
                    fn->name.c_str());
       std::abort();
     }
