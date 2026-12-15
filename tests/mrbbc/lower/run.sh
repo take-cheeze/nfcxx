@@ -69,7 +69,7 @@
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
 # def_table_rows_changed is CRuby's run (the pinned mruby has no mruby-metaprog or mruby-method).
-# private_constant, const_rom_chain, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
+# private_constant, const_rom_chain, const_rom_objects, const_rom_strings, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
 # sdef_send_cache is CRuby's run (the pinned mruby has no singleton_class).
@@ -243,21 +243,25 @@ fi
 "$dir/build_lower.sh" "$work/lower" &
 lower_pid=$!
 nfcast_pid=
-# Onigmo (the Regexp of mrbrt.c), built as a static library by onigmo.sh: its include directory and the archive
+# Naraku (the Regexp of mrbrt.c), built as a static library by naraku.sh: its include directory and the archive
 if [ "$TARGET" = armhf ]; then
-  onig_out=$(MRBBC_ONIGMO_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-armhf") || exit 1
+  onig_out=$(MRBBC_NARAKU_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/naraku.sh" "$root/build/mrbbc-naraku-armhf") || exit 1
 elif [ "$TARGET" = cortex-m4 ]; then
-  # without the Unicode property tables, which do not fit the 512 KiB flash
-  onig_out=$(MRBBC_ONIGMO_HOST=arm-none-eabi CFLAGS="$ARM_ARCH" LDFLAGS="--specs=nosys.specs" \
-    MRBBC_ONIGMO_NO_UNICODE_PROPERTIES=1 "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-m4f") || exit 1
+  # Naraku's compiler and Unicode tables exceed the 512 KiB flash, so cortex-m4 runs only the MRBBC_NO_REGEXP=1 subset
+  # (programs without a .regexp marker); skip building libnaraku.a and compile the unused fallback mrbrt.o without it.
+  onig_inc=$rt
+  onig_lib=
+  RT_CFLAGS="$RT_CFLAGS -DMRBBC_NO_REGEXP=1"
   # shellcheck disable=SC2086
   $CC $ARM_ARCH -std=c99 -Wall -Wextra -Werror -c -o "$work/startup.o" "$root/tests/mrbbc/cortex-m4/startup.c" || exit 1
   LFLAGS="--specs=rdimon.specs -nostartfiles -Wl,--wrap=_sbrk -T $root/tests/mrbbc/cortex-m4/cortex-m4.ld -Wl,--gc-sections $work/startup.o"
 else
-  onig_out=$("$rt/onigmo.sh") || exit 1
+  onig_out=$("$rt/naraku.sh") || exit 1
 fi
-onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
-onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
+if [ "$TARGET" != cortex-m4 ]; then
+  onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
+  onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
+fi
 if [[ " $RT_CFLAGS " == *" -DMRBBC_SEPARATE_GEMS=1 "* ]]; then
   # the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem parts"), then linked into the one
   # object the programs link (a relocatable link: each part's strong definitions take the place of mrbrt.c's weak ones)
@@ -313,7 +317,8 @@ build() {
     # shellcheck disable=SC2086
     $CC $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -c -o "$work/$base.o" \
       "$work/$base.c" 2> "$work/$base.err" || { echo "cc: $(head -n 5 "$work/$base.err")"; return 1; }
-    local rt_obj=$work/mrbrt.o rt_link=("$onig_lib")
+    local rt_obj=$work/mrbrt.o rt_link=()
+    [ -n "$onig_lib" ] && rt_link=("$onig_lib")
     if [ "$TARGET" = cortex-m4 ] && [ ! -f "${rb%.rb}.regexp" ]; then
       # the Wio's runtime, trimmed to this program (-DMRBBC_NO_REGEXP=1 and the builtin codes the program reaches, from
       # scripts/mrbbc-used-builtins.rb): no Onigmo in the link, so the flash holds the program and what it uses. A program
@@ -484,6 +489,7 @@ if [ -n "$mrbc_batch" ]; then
       *) base=$(basename "$rb" .rb) ;;
     esac
     [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
     printf '%s\t%s\n' "$rb" "$work/$base.rite" >> "$work/mrbc_batch.list"
   done
   batch_pids=()
@@ -502,6 +508,7 @@ val_res=()
 for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef"; do
   base=$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
   res=$work/res_val_$n
   val_res+=("$res")
   n=$((n + 1))
@@ -515,6 +522,7 @@ rterr_res=()
 for rb in "$dir"/rterr/*.rb; do
   base=rterr_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
   res=$work/res_rterr_$nr
   rterr_res+=("$res")
   nr=$((nr + 1))
@@ -528,6 +536,7 @@ err_res=()
 for rb in "$dir"/err/*.rb; do
   base=err_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
   res=$work/res_err_$ne
   err_res+=("$res")
   ne=$((ne + 1))

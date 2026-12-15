@@ -1,0 +1,4 @@
+(ir-module "calls" (layout (pointer 8) (int 4)))
+(call-effects "fill" (returns void) (nothrow) (noescape) (closed) (args (counted-init char 1) (value unsigned_long)))
+(function "fill" (ret void) (params (param %0 "p" (ptr char)) (param %1 "n" unsigned_long))
+(decl %0 param) (decl %1 param) (return))

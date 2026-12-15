@@ -801,14 +801,16 @@ globals += ir_forms.select { |f| head(f) == "data" }
 phase_lap("globals check")
 # The functions as the emitter takes them: the optimized ones (what reading PathbEgraph.optimize_forms's text gives), or with
 # --no-opt a copy of the converted ones.
-fns = ssa_forms.select { |f| head(f) == "ssa-function" }.flat_map do |form|
-  next reform(form) if no_opt
-
+def optimize_ssa_function(form)
   out, = PathbEgraph.optimize_fn(PathbEgraph.parse_fn(form))
   if $reform_check && reform(PathbEgraph.render_form(out)) != read_forms(PathbEgraph.render(out))
     error_exit("PathbEgraph.render_form differs from render: #{sx(form[1])}")
   end
   reform(PathbEgraph.render_form(out))
+end
+
+fns = ssa_forms.select { |f| head(f) == "ssa-function" }.flat_map do |form|
+  no_opt ? reform(form) : optimize_ssa_function(form)
 end
 phase_lap("egraph")
 unless no_prune

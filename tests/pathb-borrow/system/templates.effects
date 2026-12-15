@@ -1,0 +1,11 @@
+; system-effects fixture: Box<T>::get() returns memory the box owns, Box<T>::put(const T&) copies an element.
+(system-effects "_ZN3BoxI" "E3getEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZN3BoxI" "E3putERK" (returns) (nothrow) (args write read))
+; Box<T>::has(const K&) reads its key and keeps nothing (peek); Box<T>::take(const K&) keeps a copy of its argument
+; (copy): it is described for a scalar, a std::string or a Box, not for a struct that holds a pointer.
+(system-effects "_ZNK3BoxI" "E3hasERK" (returns) (nothrow) (args read peek))
+(system-effects "_ZN3BoxI" "E4takeERK" (returns) (nothrow) (args write copy))
+; Two contracts of one function: the first one the module can state is used. Err(const char*) initializes an Err where
+; the module has its layout, else takes only external memory (the exception object of a throw).
+(call-effects "_ZN3ErrC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "Err")) (cstr char)))
+(call-effects "_ZN3ErrC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "Err")) (cstr char)))

@@ -99,7 +99,7 @@ static inline struct mrb_context *nfcx_context_none(void);
 
 /* ---- values (nil, booleans, integers, symbols, strings, arrays, hashes) ---- */
 /* A value a runtime call wrote counted into a C local here, handed to native code: the arena's until the native method returns
- * or restores the arena (mrbbc_arena_keep; nothing without counting). */
+ * or restores the arena (mrbbc_arena_keep: a root under the precise collector; nothing under the conservative one). */
 static inline mrb_value nfcx_out(mrb_value v) {
   mrbbc_arena_keep(&v);
   return v;
@@ -110,7 +110,14 @@ static inline mrb_value mrb_false_value(void) { mrb_value v; mrbbc_set_bool(&v, 
 static inline int mrb_nil_p(mrb_value v) { return mrbbc_tag(&v) == MRBBC_NIL; }
 static inline int mrb_test(mrb_value v) { int t = mrbbc_tag(&v); return t != MRBBC_NIL && t != MRBBC_FALSE; }
 static inline mrb_value mrb_fixnum_value(mrb_int i) { mrb_value v; mrbbc_int_new(&v, (long long)i); return nfcx_out(v); }
-static inline mrb_int mrb_fixnum(mrb_value v) { int64_t i = 0; mrbbc_int_read(&v, &i); return (mrb_int)i; }
+static inline mrb_int mrb_fixnum(mrb_value v) {
+  int64_t i = 0;
+  mrbbc_int_read(&v, &i);
+#if defined(MRBBC_COMPAT_INT32) && MRBBC_COMPAT_INT32
+  if (i < NFCX_MRB_INT_MIN || i > NFCX_MRB_INT_MAX) mrbbc_raise("RangeError", "integer out of range");
+#endif
+  return (mrb_int)i;
+}
 static inline mrb_value mrb_symbol_value(mrb_sym s) { mrb_value v; mrbbc_sym(&v, nfcx_sym_name(s)); return v; }
 /* SYM_MEMO: the id of a runtime symbol, by its runtime index (the table only grows, so an index names one symbol for the
  * run). nfcx_intern compares every presym name, and natives convert the same few symbols over and over (Hash keys, fields). */
@@ -419,8 +426,8 @@ static inline void mrb_gc_protect(mrb_state *M, mrb_value v) { (void)M; (void)v;
 /* ---- helpers for the rest of milestone 2 (strings, hashes, types, pointers, constants) ---- */
 #define MRB_TT_ICLASS 100
 #define MRB_TT_FIXNUM MRB_TT_INTEGER
-#define MRB_INT_MAX INT64_MAX
-#define MRB_INT_MIN INT64_MIN
+#define MRB_INT_MAX NFCX_MRB_INT_MAX
+#define MRB_INT_MIN NFCX_MRB_INT_MIN
 static inline int mrb_string_p(mrb_value v) { return mrb_type(v) == MRB_TT_STRING; }
 static inline int mrb_fixnum_p(mrb_value v) { return mrb_type(v) == MRB_TT_INTEGER; }
 static inline mrb_sym mrb_intern(mrb_state *M, const char *s, size_t len) {

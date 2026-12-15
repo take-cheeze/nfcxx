@@ -1,5 +1,5 @@
 # RegexpError: Regexp.new of a pattern that does not compile raises it; rescue by the class, as a StandardError and in a
-# block rescue (the message is mruby-onig's, which mruby's and the runtime's share)
+# block rescue (the message is Naraku's, in regexp_error_rescue.want)
 def compiles?(src)
   Regexp.new(src)
   true

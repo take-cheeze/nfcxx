@@ -5,6 +5,23 @@
 cd "$(dirname "$0")/../.."
 root=$PWD
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+# --session treats successive fixtures as edits of one file. No object
+# cache is required, so every edit can exercise the same compiler parent.
+if [[ ${1:-} == --session ]]; then
+  touch "$tmp/main.rs"
+  coproc COMPILER { scripts/mrustc-session.rb "$tmp/main.rs" -o "$tmp/program"; }
+  compiler_pid=$COMPILER_PID
+  compile_test() {
+    local reply
+    cp "$1" "$tmp/main.rs" &&
+      echo build >&"${COMPILER[1]}" &&
+      read -r reply <&"${COMPILER[0]}" &&
+      [[ $reply == ok ]] && mv "$tmp/program" "$2"
+  }
+else
+  compile_test() { scripts/mrustc-monomir.sh "$1" -o "$2"; }
+fi
+
 pass=0; fail=0
 ok() { echo "ok   $1"; pass=$((pass + 1)); }
 bad() { echo "FAIL $1: $2"; fail=$((fail + 1)); }
@@ -12,7 +29,7 @@ bad() { echo "FAIL $1: $2"; fail=$((fail + 1)); }
 # check NAME SOURCE EXPECTED: the program builds with scripts/mrustc-monomir.sh, runs, and prints EXPECTED
 check() {
   local name=$1 src=$2 want=$3 got rc
-  if ! scripts/mrustc-monomir.sh "$src" -o "$tmp/$name" > "$tmp/$name.log" 2>&1; then
+  if ! compile_test "$src" "$tmp/$name" > "$tmp/$name.log" 2>&1; then
     bad "$name" "build: $(tail -3 "$tmp/$name.log" | tr '\n' ' ')"; return
   fi
   got=$("$tmp/$name" 2>&1); rc=$?
@@ -52,5 +69,10 @@ check dst tests/mrustc/dst.rs $'[104, 101, 108, 108, 111] "abc" 7 3\n8 2 8 4\n16
 check niche tests/mrustc/niche.rs $'Some(Some(true)) None Some(None) Some(Some(false))\ngroup 3 true alt 2 none\n[13, 110, 211, 0]'
 check spinrw tests/mrustc/spinrw.rs $'[Some(3), Some(0), Some(2), Some(0), Some(1), Some(0), None, Some(0)] None 0\n[Some(6), Some(5), Some(7), None, None] 0 0'
 
+if [[ -n ${compiler_pid:-} ]]; then
+  writer=${COMPILER[1]}
+  exec {writer}>&-
+  wait "$compiler_pid" || bad session "compiler exited unexpectedly"
+fi
 echo "pass $pass fail $fail"
 [ $fail -eq 0 ]

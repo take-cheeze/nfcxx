@@ -204,6 +204,8 @@ class Fn {
     // The main function is not called through a closure, so nothing has set the runtime's top of the stack above its frame
     // (sqbc_rt_call does that for a closure): its frame's end is recorded here, for the callbacks it calls.
     if (is_main_) line("(eval (call void &\"sqbc_rt_enter\" %1 " + c_int(p_.stacksize) + "))");
+    // The scratch values start as nothing (the runtime releases what a slot holds, and these are uninitialised here).
+    for (const char *name : {"kv", "rv"}) line("(eval (call void &\"sqbc_rt_null\" " + slot(name).obj + "))");
     for (std::size_t pc = 0; pc < ins.size(); ++pc) {
       pc_ = pc;
       line("(label " + label(pc) + ")");
@@ -280,14 +282,20 @@ class Fn {
     return v;
   }
 
+  // The runtime owns the reference counts of the frame (sqbcrt.c): a write releases the value it replaces, and a copy
+  // holds the value it copies. So every write of an SQV goes through a helper, and not through a raw store.
   void store(const Addr &d, std::uint32_t tag, const std::string &payload) {
-    line("(store unsigned_int " + d.tag + " " + c_tag(tag) + ")");
-    line("(store long " + d.pay + " " + payload + ")");
+    line("(eval (call void &\"sqbc_rt_put\" " + d.obj + " " + c_tag(tag) + " " + payload + "))");
   }
 
-  void store_val(const Addr &d, const Val &v) {
-    line("(store unsigned_int " + d.tag + " " + v.tag + ")");
-    line("(store long " + d.pay + " " + v.pay + ")");
+  // d = s (a copy: d holds the value too).
+  void store_val(const Addr &d, const Addr &s) {
+    line("(eval (call void &\"sqbc_rt_move\" " + d.obj + " " + s.obj + "))");
+  }
+
+  // d = scratch, and the scratch value gives up its holder (the rv of a Get).
+  void take_val(const Addr &d, const Addr &scratch) {
+    line("(eval (call void &\"sqbc_rt_take\" " + d.obj + " " + scratch.obj + "))");
   }
 
   // A boolean result: `cond` is a bool operand.
@@ -487,16 +495,16 @@ class Fn {
       case kOpMove: {
         Addr d = reg(in.arg0);
         Addr s = reg(in.arg1);
-        store_val(d, load(s));
+        store_val(d, s);
         break;
       }
       case kOpDMove: {
         Addr d0 = reg(in.arg0);
         Addr s0 = reg(in.arg1);
-        store_val(d0, load(s0));
+        store_val(d0, s0);
         Addr d1 = reg(in.arg2);
         Addr s1 = reg(in.arg3);
-        store_val(d1, load(s1));
+        store_val(d1, s1);
         break;
       }
       case kOpAdd: arith(in, kOpAdd, "wadd"); break;
@@ -550,7 +558,7 @@ class Fn {
         std::string f = falsy(s, v);
         std::string take = in.op == kOpAnd ? f : test("(not bool " + f + ")");
         line("(if " + take + " (then");
-        store_val(d, v);
+        store_val(d, s);
         line(goto_pc(static_cast<std::int64_t>(pc_) + 1 + in.arg1));
         line("))");
         break;
@@ -579,7 +587,7 @@ class Fn {
           store(d, kOtNull, c_long(0));
         } else {
           Addr s = reg(in.arg1);
-          store_val(d, load(s));
+          store_val(d, s);
         }
         line("(return)");
         break;
@@ -590,7 +598,7 @@ class Fn {
         Addr key = reg(in.arg2);
         Addr rv = get_into_rv(self, key.obj, in.arg1);
         Addr d = reg(in.arg0);
-        store_val(d, load(rv));
+        take_val(d, rv);
         break;
       }
       case kOpGetK: {
@@ -599,7 +607,7 @@ class Fn {
         Addr key = literal_key(in.arg1, in.op);
         Addr rv = get_into_rv(self, key.obj, in.arg2);
         Addr d = reg(in.arg0);
-        store_val(d, load(rv));
+        take_val(d, rv);
         break;
       }
       case kOpPrepCall:
@@ -610,9 +618,9 @@ class Fn {
         Addr key = is_k ? literal_key(in.arg1, in.op) : reg(in.arg1);
         Addr rv = get_into_rv(self, key.obj, in.arg2);
         Addr recv = reg(in.arg3);
-        store_val(recv, load(self));
+        store_val(recv, self);
         Addr d = reg(in.arg0);
-        store_val(d, load(rv));
+        take_val(d, rv);
         break;
       }
       case kOpSet: {
@@ -624,7 +632,7 @@ class Fn {
              c_int(in.arg1 == 0 ? 1 : 0) + "))");
         if (in.arg0 != kNoRegister) {
           Addr d = reg(in.arg0);
-          store_val(d, load(val));
+          store_val(d, val);
         }
         break;
       }
@@ -636,7 +644,7 @@ class Fn {
         line("(eval (call void &\"sqbc_rt_newslot\" " + self.obj + " " + key.obj + " " + val.obj + "))");
         if (in.arg0 != kNoRegister) {
           Addr d = reg(in.arg0);
-          store_val(d, load(val));
+          store_val(d, val);
         }
         break;
       }
@@ -759,7 +767,7 @@ class Fn {
         line("(eval (call void &\"sqbc_rt_setouter\" %2 " + c_int(in.arg1) + " " + val.obj + "))");
         if (in.arg0 != kNoRegister) {
           Addr d = reg(in.arg0);
-          store_val(d, load(val));
+          store_val(d, val);
         }
         break;
       }

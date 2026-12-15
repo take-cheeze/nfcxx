@@ -28,7 +28,7 @@ qbe_emit() {
 work=${TMPDIR:-/tmp}/mrbbc-mmtk-bench.$$
 mkdir -p "$work"
 if [ -n "${MRBBC_BENCH_KEEP:-}" ]; then echo "work: $work"; else trap 'rm -rf "$work"' EXIT; fi
-onig_out=$("$rt/onigmo.sh") || exit 1
+onig_out=$("$rt/naraku.sh") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 c++ -std=c++17 -O1 -I"$src" -o "$work/lower" "$src/mrb_rite.cpp" "$src/mrb_lower.cpp" "$src/mrbbc_lower_main.cpp" || exit 1

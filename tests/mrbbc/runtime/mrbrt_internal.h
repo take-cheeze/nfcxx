@@ -52,10 +52,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-/* Onigmo 6.2.0 (the static library of tests/mrbbc/runtime/onigmo.sh): the Ruby syntax of Regexp. MRBBC_NO_REGEXP=1 builds
- * the runtime without it, for a program that makes no Regexp: a String pattern (sub, gsub, scan, split) matches as the
- * literal it is, and compiling a Regexp raises NotImplementedError. URI's parser is Onigmo's, so URI goes too
- * (MRBBC_NO_URI). The region keeps the fields of Onigmo's that the runtime reads, for the one group of a literal. */
+/* Naraku (the static library of tests/mrbbc/runtime/naraku.sh, via naraku_onigmo.h): the Ruby syntax of Regexp.
+ * MRBBC_NO_REGEXP=1 builds the runtime without it, for a program that makes no Regexp: a String pattern (sub, gsub,
+ * scan, split) matches as the literal it is, and compiling a Regexp raises NotImplementedError. URI's parser is Naraku's,
+ * so URI goes too (MRBBC_NO_URI). The region keeps the fields of Onigmo's that the runtime reads, for the one group of
+ * a literal. */
 #ifndef MRBBC_NO_REGEXP
 #define MRBBC_NO_REGEXP 0
 #endif
@@ -63,13 +64,13 @@
 #define MRBBC_NO_URI MRBBC_NO_REGEXP
 #endif
 #if MRBBC_NO_REGEXP && !MRBBC_NO_URI
-#error "MRBBC_NO_REGEXP needs MRBBC_NO_URI (URI's parser is Onigmo's)"
+#error "MRBBC_NO_REGEXP needs MRBBC_NO_URI (URI's parser is Naraku's)"
 #endif
 #if MRBBC_NO_REGEXP
 typedef void *OnigRegex;
 typedef struct OnigRegion { int num_regs; long *beg, *end, beg0, end0; } OnigRegion;
 #else
-#include <onigmo.h>
+#include <naraku_onigmo.h>
 #endif
 
 /* sin, cos, atan2, hypot and pow, whose last bits a program prints (Complex.polar, Complex#abs and #arg, Float#**,
@@ -153,8 +154,16 @@ double mrbbc_crm_pow(double x, double y);
 #if MRBBC_RC_DEFERRED && !MRBBC_RC_FREEING
 #error "MRBBC_RC_DEFERRED needs MRBBC_RC"
 #endif
+/* GC_BITS: the conservative collector's pool keeps a live bit per object (POOL_BITS, mrbrt.c) and its set has the big ones,
+ * so the sweep finds every object there and the header needs no list link either. */
+#if MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) && \
+    !defined(__SANITIZE_ADDRESS__) && !defined(MRBBC_MALLOC_OBJECTS)
+#define MRBBC_GC_BITS 1
+#else
+#define MRBBC_GC_BITS 0
+#endif
 typedef struct GCHdr {
-#if !MRBBC_GC_WALK
+#if !MRBBC_GC_WALK && !MRBBC_GC_BITS
   struct GCHdr *next;  /* every object, newest first */
 #if MRBBC_RC_FREEING
   struct GCHdr *prev;  /* (a free by count unlinks the object) */
@@ -783,7 +792,9 @@ RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
 RT_SHARED int random_default_used(void);
 RT_SHARED long str_char_span(const MStr *s, long i);
+#if !defined(MRBBC_USED_MOD) || MRBBC_USED_MOD || MRBBC_SEPARATE_GEMS
 RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
+#endif
 RT_SHARED void str_store(MV *dst, MV *recv, const Buf *b, unsigned char enc);
 RT_SHARED void str_tr(MV *dst, const MV *recv, const MV *from, const MV *to, int squeeze, int bang);
 RT_SHARED const char *sym_of(const MV *v);

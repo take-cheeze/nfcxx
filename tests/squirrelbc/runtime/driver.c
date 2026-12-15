@@ -34,5 +34,8 @@ int main(void) {
     }
     default: printf("(not printed: tag 0x%08x)\n", (unsigned)ret.tag); break;
   }
+  sqbc_rt_clear(&ret);
+  sqbc_rt_shutdown();
+  free(base);
   return 0;
 }

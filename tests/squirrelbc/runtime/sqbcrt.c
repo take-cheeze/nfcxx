@@ -2,24 +2,42 @@
  * (squirrel/sqvm.cpp ARITH_OP, ArithMetaMethod, NEG_OP, ObjCmp, Get, Set, NewSlot, StartCall, CLOSURE_OP;
  * squirrel/sqdebug.cpp Raise_IdxError, Raise_CompareError, PrintObjVal).
  *
+ * Memory is reference counted (tools/common/nfc_rc.h, as PHP's and Lean's runtimes count holders). Every heap object begins
+ * with its count, `rc`, at offset 0: a string, a table, an array, a closure, a class, an instance, and an outer variable.
+ * A count is one holder. The holders are:
+ *   - a stack slot of a frame (a register, or the `this` of a call), until the frame returns;
+ *   - a table's key or value, an array's item, an instance's field, a class's member, metamethod or attributes, a
+ *     closure's environment, default value or outer variable, and the root table (g_root);
+ *   - the autorelease pool (g_pool): a value a helper made or returned, released when the outermost helper returns.
+ * A helper writes an owned slot with val_assign (one more holder for the new value, one fewer for the old) and clears one
+ * with val_clear. A C local is a borrowed copy: it is valid while its owner is not released, and the helpers that run a
+ * closure keep their inputs held (call_from_native copies the arguments into the callee's frame). Scratch values of the
+ * lowered code (rv, kv) are owned as well: rv is taken (moved and cleared) after its use, and a literal string is immortal.
+ *
  * Strings are interned, as the reference interns them: two equal strings are the same object, so equality is the raw
  * comparison the IR makes. Tables are open-addressing hash tables keyed by the raw value (a string by its object).
- * Nothing is freed. The methods of the subset are the ones sqbc_rt_get finds: `len` of a string or an array, `tostring` of a
- * number, a boolean, a string, an array or a table, `tofloat`, `tointeger` and `tochar` of a number or a boolean (`tofloat`
- * and `tointeger` of a string), `append`, `push`, `pop`, `reverse`, `slice`, `find`, `extend` and `insert` of an array,
- * `slice`, `find`, `tolower` and `toupper` of a string, `rawget`, `rawset`,
- * `rawin` of a class or an instance, `getbase` and `instance` of a class, `getclass` of an instance, and `print` in the root
- * table. `sort`, `map`, `apply`, `reduce` and `filter` of an array call a closure from inside the runtime (see
- * call_from_native). Any other method of a string, an array, a class or an instance is `unsupported ... method`; a table's
- * is "the index does not exist". */
+ * A cycle of objects (a closure that holds an outer variable holding the closure, a class whose member refers to an instance
+ * of it) is not released by the counts alone: the cycle collector (gc_collect) frees the objects that nothing outside the
+ * graph holds. It runs at the entry of the helpers that make an object or a call, when no native is running a closure, and
+ * at the shutdown. SQBC_GC=0 in the environment turns it off; a cycle is then not freed. The methods of the subset are the
+ * ones sqbc_rt_get finds: `len` of a string or an array, `tostring`
+ * of a number, a boolean, a string, an array or a table, `tofloat`, `tointeger` and `tochar` of a number or a boolean
+ * (`tofloat` and `tointeger` of a string), `append`, `push`, `pop`, `reverse`, `slice`, `find`, `extend` and `insert` of an
+ * array, `slice`, `find`, `tolower` and `toupper` of a string, `rawget`, `rawset`, `rawin` of a class or an instance,
+ * `getbase` and `instance` of a class, `getclass` of an instance, and `print` in the root table. `sort`, `map`, `apply`,
+ * `reduce` and `filter` of an array call a closure from inside the runtime (see call_from_native). Any other method of a
+ * string, an array, a class or an instance is `unsupported ... method`; a table's is "the index does not exist". */
 #include "sqbcrt.h"
 
 #include <ctype.h>
 #include <inttypes.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "../../../tools/common/nfc_rc.h"
 
 /* The metamethods of a class (sqobject.h MT_*, the order of the reference's _metamethods table). A class keeps the closure
  * of each one it has (SQClass::NewSlot), apart from its members. */
@@ -45,10 +63,79 @@ enum {
   MT_LAST
 };
 
+struct SqClass;
+struct SqOuter;
+
 static void call_from_native(const SQV *callee, SQV *ret, const SQV *args, int n);
 static const SQV *inst_mm(const SQV *self, int mm);
 static SQV make_null(void);
 static SQV make_bool(int b);
+
+/* The reference counts (see the header comment of this file). */
+static void val_hold(const SQV *v);
+static void val_drop(const SQV *v);
+static void val_assign(SQV *dst, const SQV *src);
+static void val_clear(SQV *dst);
+static void pool_push(const SQV *v);
+static void pool_adopt(const SQV *v);
+static size_t pool_mark(void);
+static void pool_release(size_t mark);
+static void class_hold(struct SqClass *c);
+static void class_drop(struct SqClass *c);
+static void outer_hold(struct SqOuter *p);
+static void outer_drop(struct SqOuter *p);
+
+static SQV *g_pool;
+static size_t g_pool_n;
+static size_t g_pool_cap;
+
+/* ---- the registry of the cycle collector ----------------------------------------------------------------------------- */
+
+/* Each object that can be part of a cycle (a table, an array, a closure, an outer variable, a class, an instance) begins with
+ * its count, and the GcHdr follows it (at offset 8, checked for each kind below). The registry is a ring of the headers. */
+typedef struct GcHdr {
+  struct GcHdr *prev, *next;
+  void *obj;
+  int kind;
+  int dead; /* a garbage object of the collection that is running: its holders are not dropped by the others */
+  int live; /* a collection: reached from a holder outside the graph */
+  int64_t tmp; /* a collection: the count, less the holders inside the graph */
+} GcHdr;
+
+enum { GC_TABLE = 1, GC_ARRAY, GC_CLOSURE, GC_OUTER, GC_CLASS, GC_INSTANCE };
+
+#define GC_MIN_THRESHOLD 4096 /* the objects made between two collections, at least */
+
+static GcHdr g_gc_head = {&g_gc_head, &g_gc_head, NULL, 0, 0, 0, 0};
+static size_t g_gc_nodes;     /* the objects in the registry */
+static size_t g_gc_since;     /* the objects made since the last collection */
+static size_t g_gc_threshold = GC_MIN_THRESHOLD;
+static int g_gc_enabled = 1;  /* SQBC_GC=0 turns the collector off */
+static int g_gc_running;
+static int g_c_depth;         /* the natives that run a closure (call_from_native): no collection while one does */
+
+static GcHdr *gc_of(void *obj) { return (GcHdr *)((char *)obj + sizeof(int64_t)); }
+
+static void gc_link(void *obj, int kind) {
+  GcHdr *h = gc_of(obj);
+  h->obj = obj;
+  h->kind = kind;
+  h->dead = 0;
+  h->live = 0;
+  h->tmp = 0;
+  h->prev = &g_gc_head;
+  h->next = g_gc_head.next;
+  g_gc_head.next->prev = h;
+  g_gc_head.next = h;
+  g_gc_nodes++;
+  g_gc_since++;
+}
+
+static void gc_unlink(GcHdr *h) {
+  h->prev->next = h->next;
+  h->next->prev = h->prev;
+  g_gc_nodes--;
+}
 
 /* ---- errors --------------------------------------------------------------------------------------------------------- */
 
@@ -78,8 +165,10 @@ static const char *type_name(uint32_t tag) {
 /* ---- strings -------------------------------------------------------------------------------------------------------- */
 
 typedef struct SqStr {
+  int64_t rc;
   size_t len;
   uint32_t hash;
+  int immortal;       /* a literal of the module: one count is held for good */
   struct SqStr *next; /* the intern chain */
   char chars[1];      /* len bytes and a NUL */
 } SqStr;
@@ -101,7 +190,7 @@ static SqStr *intern(const char *s, size_t n) {
   SqStr **head = &g_strings[h % STR_BUCKETS];
   for (SqStr *p = *head; p; p = p->next)
     if (p->len == n && p->hash == h && memcmp(p->chars, s, n) == 0) return p;
-  SqStr *p = malloc(offsetof(SqStr, chars) + n + 1);
+  SqStr *p = calloc(1, offsetof(SqStr, chars) + n + 1);
   if (!p) rt_error("out of memory");
   p->len = n;
   p->hash = h;
@@ -112,13 +201,16 @@ static SqStr *intern(const char *s, size_t n) {
   return p;
 }
 
-static SQV make_string(const char *s, size_t n) {
+static SQV str_val(SqStr *p) {
   SQV v;
   v.tag = SQBC_TAG_STRING;
   v.pad = 0;
-  v.i = (int64_t)(intptr_t)intern(s, n);
+  v.i = (int64_t)(intptr_t)p;
+  pool_push(&v);
   return v;
 }
+
+static SQV make_string(const char *s, size_t n) { return str_val(intern(s, n)); }
 
 static SqStr *str_of(const SQV *v) { return (SqStr *)(intptr_t)v->i; }
 
@@ -169,7 +261,7 @@ static size_t text_of(const SQV *v, char *buf, size_t bufsz, const char **out) {
       /* ToString (sqvm.cpp): the class's _tostring, called with the instance as `this`, must return a string. Any other
        * result makes the reference print the instance's address, which is not the same on every run. */
       const SQV *m = inst_mm(v, MT_TOSTRING);
-      SQV self = *v, r;
+      SQV self = *v, r = make_null();
       if (!m) rt_error("tostring of an instance without _tostring is not lowered (the reference prints its address)");
       SQV f = *m;
       call_from_native(&f, &r, &self, 1);
@@ -187,9 +279,16 @@ static size_t text_of(const SQV *v, char *buf, size_t bufsz, const char **out) {
 
 const char *sqbc_rt_text(const SQV *v) { return str_of(v)->chars; }
 
-void sqbc_rt_loadstr(SQV *dst, const char *s, int64_t len) {
-  SQV v = make_string(s, (size_t)len);
-  *dst = v;
+/* A literal of the module: interned, and held for good (the module's constant), so the scratch value that holds it may be
+ * overwritten at once. */
+static void loadstr_impl(SQV *dst, const char *s, int64_t len) {
+  SqStr *p = intern(s, (size_t)len);
+  if (!p->immortal) {
+    p->immortal = 1;
+    nfc_rc_retain(&p->rc);
+  }
+  SQV v = str_val(p);
+  val_assign(dst, &v);
 }
 
 /* PrintObjVal (sqdebug.cpp): a string as itself, an integer in decimal, anything else as its type name. */
@@ -215,6 +314,8 @@ typedef struct TNode {
 } TNode;
 
 typedef struct SqTable {
+  int64_t rc;
+  GcHdr gc;
   size_t count;
   size_t cap; /* a power of two; the load stays below one half */
   TNode *nodes;
@@ -233,6 +334,7 @@ static int key_eq(const SQV *a, const SQV *b) { return a->tag == b->tag && a->i 
 static SQV make_table_val(void) {
   SqTable *t = calloc(1, sizeof *t);
   if (!t) rt_error("out of memory");
+  gc_link(t, GC_TABLE);
   t->cap = 8;
   t->nodes = calloc(t->cap, sizeof(TNode));
   if (!t->nodes) rt_error("out of memory");
@@ -240,6 +342,7 @@ static SQV make_table_val(void) {
   v.tag = SQBC_TAG_TABLE;
   v.pad = 0;
   v.i = (int64_t)(intptr_t)t;
+  pool_push(&v);
   return v;
 }
 
@@ -263,7 +366,7 @@ static void table_grow(SqTable *t) {
     if (old[j].key.tag == 0) continue;
     size_t i = key_hash(&old[j].key) & mask;
     while (t->nodes[i].key.tag != 0) i = (i + 1) & mask;
-    t->nodes[i] = old[j];
+    t->nodes[i] = old[j]; /* the holders move with the node */
   }
   free(old);
 }
@@ -272,21 +375,23 @@ static void table_grow(SqTable *t) {
 static void table_newslot(SqTable *t, const SQV *k, const SQV *v) {
   TNode *n = table_find(t, k);
   if (n) {
-    n->val = *v;
+    val_assign(&n->val, v);
     return;
   }
   if ((t->count + 1) * 2 > t->cap) table_grow(t);
   size_t mask = t->cap - 1;
   size_t i = key_hash(k) & mask;
   while (t->nodes[i].key.tag != 0) i = (i + 1) & mask;
-  t->nodes[i].key = *k;
-  t->nodes[i].val = *v;
+  val_assign(&t->nodes[i].key, k);
+  val_assign(&t->nodes[i].val, v);
   t->count++;
 }
 
 /* ---- arrays --------------------------------------------------------------------------------------------------------- */
 
 typedef struct SqArray {
+  int64_t rc;
+  GcHdr gc;
   size_t count;
   size_t cap;
   SQV *items;
@@ -297,6 +402,7 @@ static SqArray *array_of(const SQV *v) { return (SqArray *)(intptr_t)v->i; }
 static SQV make_array_val(size_t reserve) {
   SqArray *a = calloc(1, sizeof *a);
   if (!a) rt_error("out of memory");
+  gc_link(a, GC_ARRAY);
   a->cap = reserve > 0 ? reserve : 4;
   a->items = calloc(a->cap, sizeof(SQV));
   if (!a->items) rt_error("out of memory");
@@ -304,12 +410,13 @@ static SQV make_array_val(size_t reserve) {
   v.tag = SQBC_TAG_ARRAY;
   v.pad = 0;
   v.i = (int64_t)(intptr_t)a;
+  pool_push(&v);
   return v;
 }
 
-void sqbc_rt_newarray(SQV *dst, int reserve) {
+static void newarray_impl(SQV *dst, int reserve) {
   SQV v = make_array_val(reserve > 0 ? (size_t)reserve : 0);
-  *dst = v;
+  val_assign(dst, &v);
 }
 
 void sqbc_rt_append(const SQV *self, const SQV *val) {
@@ -322,18 +429,22 @@ void sqbc_rt_append(const SQV *self, const SQV *val) {
     a->items = items;
     a->cap = cap;
   }
+  val_hold(&v);
   a->items[a->count++] = v;
 }
 
 /* ---- closures and natives ------------------------------------------------------------------------------------------- */
 
-/* An outer variable (sqobject.h SQOuter). While its local is live, valptr points into the stack; once closed (CLOSE, or the
- * return of the frame), the value moves into `value` and valptr points there. The open ones form a list by descending
- * valptr, as in the reference (FindOuter, CloseOuters). */
+/* An outer variable (sqobject.h SQOuter). While its local is live (open), valptr points into the stack; once closed (CLOSE,
+ * or the return of the frame), the value is held by the outer (`value`) and valptr points there. The open ones form a list
+ * by descending valptr, as in the reference (FindOuter, CloseOuters). An outer is held by each closure that has it. */
 typedef struct SqOuter {
+  int64_t rc;
+  GcHdr gc;
   SQV *valptr;
   SQV value;
   struct SqOuter *next;
+  int open;
 } SqOuter;
 
 static SqOuter *g_open_outers;
@@ -347,7 +458,9 @@ static SqOuter *find_outer(SQV *slot) {
   }
   p = calloc(1, sizeof *p);
   if (!p) rt_error("out of memory");
+  gc_link(p, GC_OUTER);
   p->valptr = slot;
+  p->open = 1;
   p->next = *pp;
   *pp = p;
   return p;
@@ -356,14 +469,17 @@ static SqOuter *find_outer(SQV *slot) {
 static void close_outers(SQV *from) {
   SqOuter *p;
   while ((p = g_open_outers) != NULL && p->valptr >= from) {
-    p->value = *p->valptr;
+    val_assign(&p->value, p->valptr);
     p->valptr = &p->value;
+    p->open = 0;
     g_open_outers = p->next;
     p->next = NULL;
   }
 }
 
 typedef struct SqClosure {
+  int64_t rc;
+  GcHdr gc;
   int fn;        /* the module's prototype index (sq_dispatch) */
   int nparams;   /* the prototype's parameters, `this` included */
   int stacksize; /* the prototype's frame size */
@@ -380,7 +496,7 @@ typedef struct SqClosure {
 /* A native of the base library or a delegate: its operation (NAT_*), the parameter count sqvm.cpp's CallNative checks (`this`
  * included: a positive count is exact, a negative one is a minimum), and the types of the parameters, one letter each
  * (sqstate.cpp CompileTypemask: 'n' an integer or a float, 'a' an array, 's' a string, 'x' an instance, 'y' a class, '.' any);
- * NULL when no parameter is checked. */
+ * NULL when no parameter is checked. A native is not an object of the heap: it is static. */
 typedef struct SqNative {
   int id;
   int nparams;
@@ -604,21 +720,35 @@ typedef struct SqMember {
 } SqMember;
 
 typedef struct SqClass {
+  int64_t rc;
+  GcHdr gc;
   SqMember *members;
   size_t count;
   size_t cap;
   int nfields;
   int locked; /* set by the first instance: the class can no longer get a field (SQClass::NewSlot) */
   int ctor;   /* the member index of `constructor`, or -1 */
-  struct SqClass *base; /* the class this one extends, or NULL */
+  struct SqClass *base; /* the class this one extends, or NULL (held) */
   SQV attrs;            /* the class's attributes (CLASS_OP), null when it has none */
   SQV mm[MT_LAST];      /* the metamethods (SQClass::_metamethods): a closure, or a tag 0 when there is none */
 } SqClass;
 
 typedef struct SqInstance {
-  SqClass *cls;
-  SQV *values; /* the class's nfields fields */
+  int64_t rc;
+  GcHdr gc;
+  SqClass *cls; /* held */
+  SQV *values;  /* the class's nfields fields */
+  int nvalues;
 } SqInstance;
+
+/* gc_of finds the header of each node at offset 8, after the count (the layout the collector relies on). */
+#define GC_LAYOUT(T) typedef char gc_layout_##T[offsetof(T, gc) == sizeof(int64_t) ? 1 : -1]
+GC_LAYOUT(SqTable);
+GC_LAYOUT(SqArray);
+GC_LAYOUT(SqOuter);
+GC_LAYOUT(SqClosure);
+GC_LAYOUT(SqClass);
+GC_LAYOUT(SqInstance);
 
 static SqClass *class_of(const SQV *v) { return (SqClass *)(intptr_t)v->i; }
 static SqInstance *inst_of(const SQV *v) { return (SqInstance *)(intptr_t)v->i; }
@@ -647,13 +777,12 @@ static SqMember *class_add(SqClass *c, const SQV *key, const SQV *val, int is_fi
     c->cap = cap;
   }
   SqMember *m = &c->members[c->count++];
-  m->key = *key;
-  m->val = *val;
+  memset(m, 0, sizeof *m);
+  val_assign(&m->key, key);
+  val_assign(&m->val, val);
   m->is_field = is_field;
   m->idx = is_field ? c->nfields++ : -1;
-  m->attrs.tag = SQBC_TAG_NULL;
-  m->attrs.pad = 0;
-  m->attrs.i = 0;
+  m->attrs = make_null();
   return m;
 }
 
@@ -665,14 +794,12 @@ static SQV class_val(SqClass *c) {
   return v;
 }
 
-void sqbc_rt_newclass(SQV *dst, const SQV *base, const SQV *attrs) {
+static void newclass_impl(SQV *dst, const SQV *base, const SQV *attrs) {
   SqClass *c = calloc(1, sizeof *c);
   if (!c) rt_error("out of memory");
+  gc_link(c, GC_CLASS);
   c->ctor = -1;
-  SQV attrs_val;
-  attrs_val.tag = SQBC_TAG_NULL;
-  attrs_val.pad = 0;
-  attrs_val.i = 0;
+  SQV attrs_val = make_null();
   if (attrs) attrs_val = *attrs; /* CLASS_OP: a class without attributes has null (not the base's) */
   if (base) {
     /* CLASS_OP (sqvm.cpp): the base must be a class; the new class has the base's members (SQClass::SQClass). */
@@ -683,30 +810,39 @@ void sqbc_rt_newclass(SQV *dst, const SQV *base, const SQV *attrs) {
     }
     SqClass *b = class_of(base);
     c->base = b;
+    class_hold(b);
     c->nfields = b->nfields;
     c->ctor = b->ctor;
     if (b->count > 0) {
       c->members = malloc(b->count * sizeof(SqMember));
       if (!c->members) rt_error("out of memory");
       memcpy(c->members, b->members, b->count * sizeof(SqMember));
+      for (size_t i = 0; i < b->count; i++) {
+        val_hold(&c->members[i].key);
+        val_hold(&c->members[i].val);
+        val_hold(&c->members[i].attrs);
+      }
       c->count = c->cap = b->count;
     }
     /* SQClass::SQClass copies the base's metamethods. */
     memcpy(c->mm, b->mm, sizeof c->mm);
+    for (int i = 0; i < MT_LAST; i++) val_hold(&c->mm[i]);
   }
   c->attrs = attrs_val; /* the reference sets the attributes after the _inherited call (CLASS_OP) */
+  val_hold(&c->attrs);
   SQV cv = class_val(c);
+  pool_push(&cv);
   if (base) {
     /* CLASS_OP: the new class is pushed and the base's _inherited metamethod is called with it as `this` and the class
      * attributes as its parameter. Its result is ignored. */
     const SQV *m = class_mm(c, MT_INHERITED);
     if (m) {
       SQV f = *m;
-      SQV args[2] = {cv, attrs_val}, r;
+      SQV args[2] = {cv, attrs_val}, r = make_null();
       call_from_native(&f, &r, args, 2);
     }
   }
-  *dst = cv;
+  val_assign(dst, &cv);
 }
 
 /* The metamethod named by key K (sqobject.h MM_*), or -1. Only a closure with one of these names is a metamethod. */
@@ -721,26 +857,36 @@ static int mm_index(const SQV *k) {
   return -1;
 }
 
-/* SQClass::NewSlot (sqclass.cpp), with the checks of SQVM::NewSlot: a closure or a static member is a shared member, any
- * other value is a field; a class with an instance takes only shared members; a name that is a method already is not
- * changed by a field of the same name (the reference's table keeps the method). */
 /* A closure of a class with a base is a copy of it that knows the base (SQClass::NewSlot: `_closure(theval)->_base`), for
- * GETBASE. The copy shares the outer variables of the original. */
+ * GETBASE. The copy shares the outer variables of the original (each one is held by the copy too). */
 static SQV closure_with_base(const SQV *v, SqClass *base) {
   SqClosure *src = (SqClosure *)(intptr_t)v->i; /* closure_of, defined further down */
   SqClosure *c = calloc(1, sizeof *c);
   if (!c) rt_error("out of memory");
   *c = *src;
+  c->rc = 0;
+  gc_link(c, GC_CLOSURE); /* the copy is a new object: its header is its own */
+  if (src->has_env) val_hold(&c->env);
   if (src->nouters > 0) {
     c->outers = calloc((size_t)src->nouters, sizeof(SqOuter *));
     if (!c->outers) rt_error("out of memory");
-    memcpy(c->outers, src->outers, (size_t)src->nouters * sizeof(SqOuter *));
+    for (int i = 0; i < src->nouters; i++) {
+      c->outers[i] = src->outers[i];
+      outer_hold(c->outers[i]);
+    }
+  }
+  if (src->ndef > 0) {
+    c->defs = calloc((size_t)src->ndef, sizeof *c->defs);
+    if (!c->defs) rt_error("out of memory");
+    for (int i = 0; i < src->ndef; i++) val_assign(&c->defs[i], &src->defs[i]);
   }
   c->base = base;
+  class_hold(base);
   SQV r;
   r.tag = SQBC_TAG_CLOSURE;
   r.pad = 0;
   r.i = (int64_t)(intptr_t)c;
+  pool_push(&r);
   return r;
 }
 
@@ -750,7 +896,7 @@ static int class_try_newslot(SqClass *c, const SQV *k, const SQV *v, int bstatic
   if (c->locked && !shared) return 0;
   SqMember *m = class_find(c, k);
   if (m && m->is_field) {
-    m->val = *v; /* a field's default value is replaced, shared or not */
+    val_assign(&m->val, v); /* a field's default value is replaced, shared or not */
     return 1;
   }
   if (!shared) {
@@ -761,13 +907,13 @@ static int class_try_newslot(SqClass *c, const SQV *k, const SQV *v, int bstatic
    * copy, no member). */
   int mmi = (v->tag == SQBC_TAG_CLOSURE || v->tag == SQBC_TAG_NATIVE) ? mm_index(k) : -1;
   if (mmi >= 0) {
-    c->mm[mmi] = *v;
+    val_assign(&c->mm[mmi], v);
     return 1;
   }
   SQV theval = *v;
   if (c->base && v->tag == SQBC_TAG_CLOSURE) theval = closure_with_base(v, c->base);
   if (m) {
-    m->val = theval;
+    val_assign(&m->val, &theval);
     return 1;
   }
   class_add(c, k, &theval, 0);
@@ -793,20 +939,25 @@ static int class_get(const SQV *self, const SQV *key, SQV *out) {
 static SQV make_instance(SqClass *c) {
   SqInstance *in = calloc(1, sizeof *in);
   if (!in) rt_error("out of memory");
+  gc_link(in, GC_INSTANCE);
+  in->rc = 0;
   in->cls = c;
-  in->values = calloc(c->nfields > 0 ? (size_t)c->nfields : 1, sizeof(SQV));
+  class_hold(c);
+  in->nvalues = c->nfields > 0 ? c->nfields : 1;
+  in->values = calloc((size_t)in->nvalues, sizeof(SQV));
   if (!in->values) rt_error("out of memory");
   for (size_t i = 0; i < c->count; i++)
-    if (c->members[i].is_field) in->values[c->members[i].idx] = c->members[i].val;
+    if (c->members[i].is_field) val_assign(&in->values[c->members[i].idx], &c->members[i].val);
   for (SqClass *b = c; b; b = b->base) b->locked = 1; /* SQClass::Lock locks the base too */
   SQV v;
   v.tag = SQBC_TAG_INSTANCE;
   v.pad = 0;
   v.i = (int64_t)(intptr_t)in;
+  pool_push(&v);
   return v;
 }
 
-void sqbc_rt_newslota(const SQV *self, const SQV *key, const SQV *val, int bstatic, const SQV *attrs) {
+static void newslota_impl(const SQV *self, const SQV *key, const SQV *val, int bstatic, const SQV *attrs) {
   SQV s = *self, k = *key, v = *val;
   if (s.tag != SQBC_TAG_CLASS) rt_error("object must be a class");
   /* sqvm.cpp NewSlotA (not raw): a class with a _newmember metamethod is called with the class as `this` and the key, the
@@ -814,7 +965,7 @@ void sqbc_rt_newslota(const SQV *self, const SQV *key, const SQV *val, int bstat
   const SQV *nm = class_mm(class_of(&s), MT_NEWMEMBER);
   if (nm) {
     SQV f = *nm;
-    SQV args[5], r;
+    SQV args[5], r = make_null();
     args[0] = s;
     args[1] = k;
     args[2] = v;
@@ -827,7 +978,7 @@ void sqbc_rt_newslota(const SQV *self, const SQV *key, const SQV *val, int bstat
   refuse_float_key(&k);
   class_newslot(class_of(&s), &k, &v, bstatic);
   /* sqvm.cpp NewSlotA: after the slot, the attributes are set on the member, unless they are null. */
-  if (attrs && attrs->tag != SQBC_TAG_NULL) class_find(class_of(&s), &k)->attrs = *attrs;
+  if (attrs && attrs->tag != SQBC_TAG_NULL) val_assign(&class_find(class_of(&s), &k)->attrs, attrs);
 }
 
 /* ---- the stack and the root table ----------------------------------------------------------------------------------- */
@@ -846,24 +997,28 @@ void sqbc_rt_enter(SQV *base, int stacksize) {
   g_top = base + stacksize;
 }
 
-void sqbc_rt_init(SQV *base, size_t nslots) {
+static void init_impl(SQV *base, size_t nslots) {
+  const char *gc = getenv("SQBC_GC");
+  g_gc_enabled = !(gc && gc[0] == '0' && gc[1] == '\0');
   g_stack_base = base;
   g_stack_end = base + nslots;
   g_top = base;
-  g_root = make_table_val();
+  SQV root = make_table_val();
+  val_assign(&g_root, &root); /* the root table is held for the run */
   /* The base library in the root table: print only (sqbaselib.cpp). */
   SQV key = make_string("print", 5);
   SQV fn = make_native(&g_nat_print);
   table_newslot(tbl(&g_root), &key, &fn);
-  base[0] = g_root;
+  val_assign(&base[0], &g_root);
 }
 
-void sqbc_rt_newtable(SQV *dst) {
+static void newtable_impl(SQV *dst) {
   SQV v = make_table_val();
-  *dst = v;
+  val_assign(dst, &v);
 }
 
-/* The default values of the closure being made, stashed by sqbc_rt_default_stash before sqbc_rt_closure takes them. */
+/* The default values of the closure being made, stashed by sqbc_rt_default_stash before sqbc_rt_closure takes them. The
+ * stash holds nothing: the registers that the values come from keep them until the closure is made. */
 #define SQBC_MAX_DEFAULTS 64
 static SQV g_defs_stash[SQBC_MAX_DEFAULTS];
 
@@ -872,9 +1027,11 @@ void sqbc_rt_default_stash(int i, const SQV *val) {
   g_defs_stash[i] = *val;
 }
 
-void sqbc_rt_closure(SQV *dst, int fn, int nparams, int stacksize, const SQV *env, int nouters, int varparams, int ndef) {
+static void closure_impl(SQV *dst, int fn, int nparams, int stacksize, const SQV *env, int nouters, int varparams,
+                         int ndef) {
   SqClosure *c = calloc(1, sizeof *c);
   if (!c) rt_error("out of memory");
+  gc_link(c, GC_CLOSURE);
   c->fn = fn;
   c->nparams = nparams;
   c->stacksize = stacksize;
@@ -885,7 +1042,7 @@ void sqbc_rt_closure(SQV *dst, int fn, int nparams, int stacksize, const SQV *en
     /* CLOSURE_OP: the defaults are the values of their registers when the closure is made (the stash). */
     c->defs = calloc((size_t)ndef, sizeof *c->defs);
     if (!c->defs) rt_error("out of memory");
-    for (int i = 0; i < ndef; i++) c->defs[i] = g_defs_stash[i];
+    for (int i = 0; i < ndef; i++) val_assign(&c->defs[i], &g_defs_stash[i]);
   }
   if (nouters > 0) {
     c->outers = calloc((size_t)nouters, sizeof(SqOuter *));
@@ -899,45 +1056,46 @@ void sqbc_rt_closure(SQV *dst, int fn, int nparams, int stacksize, const SQV *en
     }
     c->has_env = 1;
     c->env = *env;
+    val_hold(&c->env);
   }
   SQV v;
   v.tag = SQBC_TAG_CLOSURE;
   v.pad = 0;
   v.i = (int64_t)(intptr_t)c;
-  *dst = v;
+  pool_push(&v);
+  val_assign(dst, &v);
 }
 
 static SqClosure *closure_of(const SQV *v) { return (SqClosure *)(intptr_t)v->i; }
 
-
 void sqbc_rt_outer_local(SQV *dst, int idx, SQV *slot) {
-  closure_of(dst)->outers[idx] = find_outer(slot);
+  SqOuter *p = find_outer(slot);
+  outer_hold(p);
+  closure_of(dst)->outers[idx] = p;
 }
 
 void sqbc_rt_outer_outer(SQV *dst, int idx, const SQV *cur, int src) {
-  closure_of(dst)->outers[idx] = closure_of(cur)->outers[src];
+  SqOuter *p = closure_of(cur)->outers[src];
+  outer_hold(p);
+  closure_of(dst)->outers[idx] = p;
 }
 
 void sqbc_rt_getouter(SQV *dst, const SQV *clo, int idx) {
   SQV v = *closure_of(clo)->outers[idx]->valptr;
-  *dst = v;
+  val_assign(dst, &v);
 }
 
 void sqbc_rt_setouter(const SQV *clo, int idx, const SQV *val) {
   SQV v = *val;
-  *closure_of(clo)->outers[idx]->valptr = v;
+  val_assign(closure_of(clo)->outers[idx]->valptr, &v);
 }
 
 void sqbc_rt_close(SQV *from) { close_outers(from); }
 
-/* GETBASE: the class the running closure's class extends, or null (the main function has no closure). */
-void sqbc_rt_getbase(SQV *dst, const SQV *clo) {
-  SQV r;
-  r.tag = SQBC_TAG_NULL;
-  r.pad = 0;
-  r.i = 0;
+static void getbase_impl(SQV *dst, const SQV *clo) {
+  SQV r = make_null();
   if (clo && clo->tag == SQBC_TAG_CLOSURE && closure_of(clo)->base) r = class_val(closure_of(clo)->base);
-  *dst = r;
+  val_assign(dst, &r);
 }
 
 /* ---- Get, Set, NewSlot ---------------------------------------------------------------------------------------------- */
@@ -956,14 +1114,14 @@ static void refuse_float_key(const SQV *k) {
   if (k->tag == SQBC_TAG_FLOAT) rt_error("float keys are not lowered");
 }
 
-void sqbc_rt_get(SQV *dst, const SQV *self, const SQV *key, int root_fallback) {
-  SQV s = *self, k = *key, out;
+static void get_impl(SQV *dst, const SQV *self, const SQV *key, int root_fallback) {
+  SQV s = *self, k = *key, out = make_null();
   refuse_float_key(&k);
   if (s.tag == SQBC_TAG_TABLE) {
     TNode *n = table_find(tbl(&s), &k);
     if (n) {
       out = n->val;
-      *dst = out;
+      val_assign(dst, &out);
       return;
     }
   } else if (s.tag == SQBC_TAG_ARRAY && k.tag == SQBC_TAG_INTEGER) {
@@ -971,10 +1129,10 @@ void sqbc_rt_get(SQV *dst, const SQV *self, const SQV *key, int root_fallback) {
     SqArray *a = array_of(&s);
     if (k.i < 0 || (uint64_t)k.i >= (uint64_t)a->count) raise_idx(&k);
     out = a->items[k.i];
-    *dst = out;
+    val_assign(dst, &out);
     return;
   } else if ((s.tag == SQBC_TAG_CLASS || s.tag == SQBC_TAG_INSTANCE) && class_get(&s, &k, &out)) {
-    *dst = out;
+    val_assign(dst, &out);
     return;
   } else if (s.tag == SQBC_TAG_STRING && k.tag == SQBC_TAG_INTEGER) {
     /* sqvm.cpp Get: the byte at that position (negative counts from the end), as a signed integer. */
@@ -985,7 +1143,7 @@ void sqbc_rt_get(SQV *dst, const SQV *self, const SQV *key, int root_fallback) {
       out.tag = SQBC_TAG_INTEGER;
       out.pad = 0;
       out.i = (int64_t)(signed char)str->chars[n];
-      *dst = out;
+      val_assign(dst, &out);
       return;
     }
     raise_idx(&k);
@@ -997,19 +1155,19 @@ void sqbc_rt_get(SQV *dst, const SQV *self, const SQV *key, int root_fallback) {
     SQV f = *gm;
     SQV args[2] = {s, k};
     call_from_native(&f, &out, args, 2);
-    *dst = out;
+    val_assign(dst, &out);
     return;
   }
   /* The default delegate, then the root table (selfidx 0). */
   if (k.tag == SQBC_TAG_STRING && delegate_native(&s, &k, &out)) {
-    *dst = out;
+    val_assign(dst, &out);
     return;
   }
   if (root_fallback) {
     TNode *n = table_find(tbl(&g_root), &k);
     if (n) {
       out = n->val;
-      *dst = out;
+      val_assign(dst, &out);
       return;
     }
   }
@@ -1035,13 +1193,13 @@ void sqbc_rt_get(SQV *dst, const SQV *self, const SQV *key, int root_fallback) {
   raise_idx(&k);
 }
 
-void sqbc_rt_set(const SQV *self, const SQV *key, const SQV *val, int root_fallback) {
+static void set_impl(const SQV *self, const SQV *key, const SQV *val, int root_fallback) {
   SQV s = *self, k = *key, v = *val;
   refuse_float_key(&k);
   if (s.tag == SQBC_TAG_TABLE) {
     TNode *n = table_find(tbl(&s), &k);
     if (n) {
-      n->val = v;
+      val_assign(&n->val, &v);
       return;
     }
   } else if (s.tag == SQBC_TAG_ARRAY) {
@@ -1053,20 +1211,20 @@ void sqbc_rt_set(const SQV *self, const SQV *key, const SQV *val, int root_fallb
     }
     SqArray *a = array_of(&s);
     if (k.i < 0 || (uint64_t)k.i >= (uint64_t)a->count) raise_idx(&k);
-    a->items[k.i] = v;
+    val_assign(&a->items[k.i], &v);
     return;
   } else if (s.tag == SQBC_TAG_INSTANCE) {
     /* sqvm.cpp Set: a field of the instance; anything else goes to FallBackSet, the class's _set (called with the key and
      * the value; its result is not used), then the root fallback, then the index error. */
     SqMember *m = class_find(inst_of(&s)->cls, &k);
     if (m && m->is_field) {
-      inst_of(&s)->values[m->idx] = v;
+      val_assign(&inst_of(&s)->values[m->idx], &v);
       return;
     }
     const SQV *sm = inst_mm(&s, MT_SET);
     if (sm) {
       SQV f = *sm;
-      SQV args[3] = {s, k, v}, r;
+      SQV args[3] = {s, k, v}, r = make_null();
       call_from_native(&f, &r, args, 3);
       return;
     }
@@ -1079,14 +1237,14 @@ void sqbc_rt_set(const SQV *self, const SQV *key, const SQV *val, int root_fallb
   if (root_fallback) {
     TNode *n = table_find(tbl(&g_root), &k);
     if (n) {
-      n->val = v;
+      val_assign(&n->val, &v);
       return;
     }
   }
   raise_idx(&k);
 }
 
-void sqbc_rt_newslot(const SQV *self, const SQV *key, const SQV *val) {
+static void newslot_impl(const SQV *self, const SQV *key, const SQV *val) {
   SQV s = *self, k = *key, v = *val;
   if (k.tag == SQBC_TAG_NULL) rt_error("null cannot be used as index");
   refuse_float_key(&k);
@@ -1103,7 +1261,7 @@ void sqbc_rt_newslot(const SQV *self, const SQV *key, const SQV *val) {
     const SQV *nm = inst_mm(&s, MT_NEWSLOT);
     if (nm) {
       SQV f = *nm;
-      SQV args[3] = {s, k, v}, r;
+      SQV args[3] = {s, k, v}, r = make_null();
       call_from_native(&f, &r, args, 3);
       return;
     }
@@ -1171,7 +1329,7 @@ static int str_to_num(const char *text, int64_t base, SQV *res) {
   return 1;
 }
 
-/* array.reverse (sq_arrayreverse): the items in reverse order, in place. */
+/* array.reverse (sq_arrayreverse): the items in reverse order, in place (the holders stay with their items). */
 static void array_reverse_items(const SQV *self) {
   SqArray *a = array_of(self);
   for (size_t i = 0; i < a->count / 2; i++) {
@@ -1208,13 +1366,16 @@ static SQV array_slice_of(const SQV *self, const SQV *frame, int nargs) {
   return r;
 }
 
-/* array.insert (sqbaselib.cpp array_insert, SQArray::Insert): VAL goes before item IDX, which is at most the count. */
+/* array.insert (sqbaselib.cpp array_insert, SQArray::Insert): VAL goes before item IDX, which is at most the count. The
+ * items after IDX move up one; the value's new holder is the slot it is put in. */
 static void array_insert_at(const SQV *self, int64_t idx, const SQV *val) {
   SqArray *a = array_of(self);
   if (idx < 0 || idx > (int64_t)a->count) rt_error("index out of range");
   SQV v = *val;
-  sqbc_rt_append(self, &v);
+  SQV nul = make_null();
+  sqbc_rt_append(self, &nul);
   memmove(a->items + idx + 1, a->items + idx, (a->count - 1 - (size_t)idx) * sizeof(SQV));
+  val_hold(&v);
   a->items[idx] = v;
 }
 
@@ -1265,7 +1426,7 @@ static SQV array_find_of(const SQV *self, const SQV *val) {
 /* rawget and rawin of a class or an instance (sqbaselib.cpp container_rawget, container_rawexists; sqapi.cpp sq_rawget):
  * a member (a field or a shared member) by its key, with no metamethods. */
 static SQV raw_get_member(const SQV *self, const SQV *key) {
-  SQV out;
+  SQV out = make_null();
   refuse_float_key(key);
   if (!class_get(self, key, &out)) rt_error("the index doesn't exist");
   return out;
@@ -1288,7 +1449,7 @@ static void raw_set_member(const SQV *self, const SQV *key, const SQV *val) {
   }
   SqMember *m = class_find(inst_of(self)->cls, key);
   if (!m || !m->is_field) raise_idx(key);
-  inst_of(self)->values[m->idx] = *val;
+  val_assign(&inst_of(self)->values[m->idx], val);
 }
 
 /* ---- ObjCmp, and the array methods that call a closure -------------------------------------------------------------- */
@@ -1304,7 +1465,7 @@ static int64_t obj_cmp(const SQV *x, const SQV *y) {
     const SQV *cm = inst_mm(x, MT_CMP);
     if (cm) {
       SQV f = *cm;
-      SQV args[2] = {*x, *y}, res;
+      SQV args[2] = {*x, *y}, res = make_null();
       call_from_native(&f, &res, args, 2);
       if (res.tag != SQBC_TAG_INTEGER) rt_error("_cmp must return an integer");
       return res.i;
@@ -1342,13 +1503,23 @@ static int64_t obj_cmp(const SQV *x, const SQV *y) {
 
 /* Calls CALLEE with the N values of ARGS (`this` first) in a frame built above the running one, at g_top: the callee's
  * registers cannot overlap the registers of a frame that is still running (the caller's registers above its call are
- * dead, as the reference's StartCall makes them). RET takes the result. The callee's frame and its closed outers are
- * handled by sqbc_rt_call, as for a call from the lowered code, and g_top is the same again when this returns. */
+ * dead, as the reference's StartCall makes them). The frame takes its own holds of the arguments, which the callee's frame
+ * releases when it returns. RET takes the result as a borrowed value: the pool holds it until the helper that called this
+ * returns. The callee's frame and its closed outers are handled by sqbc_rt_call, as for a call from the lowered code, and
+ * g_top is the same again when this returns. */
 static void call_from_native(const SQV *callee, SQV *ret, const SQV *args, int n) {
   SQV *frame = g_top;
   if (frame + n > g_stack_end) rt_error("stack overflow");
-  for (int i = 0; i < n; i++) frame[i] = args[i];
-  sqbc_rt_call(callee, ret, frame, n);
+  SQV argv[64];
+  if (n > 64) rt_error("internal: too many arguments for a call from the runtime");
+  for (int i = 0; i < n; i++) argv[i] = args[i];
+  for (int i = 0; i < n; i++) val_assign(&frame[i], &argv[i]);
+  SQV tmp = make_null();
+  g_c_depth++;
+  sqbc_rt_call(callee, &tmp, frame, n);
+  g_c_depth--;
+  pool_adopt(&tmp); /* tmp's holder is the pool's now */
+  *ret = tmp;
 }
 
 /* The number of values __map_array (sqbaselib.cpp) pushes for FN: the parameter count of a closure, or of a native that
@@ -1400,12 +1571,12 @@ static void map_items(const SQV *src, const SQV *fn, SqArray *dst) {
       rt_error("callback with more than 63 parameters is not lowered");
     SQV win[MAX_CALLBACK_VALUES];
     for (int k = 0; k <= nargs; k++) win[k] = callee + k < 0 ? src[callee + k] : stk[callee + k];
-    SQV res;
+    SQV res = make_null();
     call_from_native(&win[0], &res, &win[1], nargs);
     /* The reference then writes the result over the callee below the frame, which is not modelled: refused here. */
     if (callee < 0) rt_error("callback with 6 or more parameters returned a value (the caller's stack is not modelled)");
     top -= nargs;
-    if (n < dst->count) dst->items[n] = res;
+    if (n < dst->count) val_assign(&dst->items[n], &res);
   }
 }
 
@@ -1441,7 +1612,7 @@ static SQV array_reduce_of(const SQV *self, const SQV *fn, int nargs, const SQV 
   for (size_t n = start; n < size; n++) {
     if (n < a->count) other = a->items[n];
     SQV args[3] = {*self, res, other};
-    SQV next;
+    SQV next = make_null();
     call_from_native(fn, &next, args, 3);
     res = next;
   }
@@ -1458,7 +1629,7 @@ static SQV array_filter_of(const SQV *self, const SQV *fn) {
   for (size_t n = 0; n < size; n++) {
     if (n < a->count) val = a->items[n];
     SQV args[3] = {*self, make_int((int64_t)n), val};
-    SQV keep;
+    SQV keep = make_null();
     call_from_native(fn, &keep, args, 3);
     if (!is_false(&keep)) sqbc_rt_append(&ret, &val);
   }
@@ -1470,7 +1641,7 @@ static SQV array_filter_of(const SQV *self, const SQV *fn) {
 static int64_t sort_compare(SqArray *a, int64_t i, int64_t j, const SQV *fn) {
   if (!fn) return obj_cmp(&a->items[i], &a->items[j]);
   SQV args[3] = {g_root, a->items[i], a->items[j]};
-  SQV res;
+  SQV res = make_null();
   size_t count = a->count;
   SQV *items = a->items;
   call_from_native(fn, &res, args, 3);
@@ -1523,12 +1694,19 @@ static void array_sort_items(SqArray *a, const SQV *fn) {
   }
 }
 
-void sqbc_rt_call(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
+/* A call: the callee's frame is FRAME (its arguments in it, NARGS of them). The callee's frame is released when it returns: its
+ * slots are cleared, and the outer variables it closes keep their values. A native consumes its arguments the same way. */
+static void call_impl(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
   SQV clo = *callee;
-  SQV scratch;
-  if (!ret) ret = &scratch;
+  SQV scratch = make_null();
+  int own_ret = 0;
+  if (!ret) {
+    ret = &scratch;
+    own_ret = 1;
+  }
   if (clo.tag == SQBC_TAG_CLOSURE) {
     SqClosure *c = (SqClosure *)(intptr_t)clo.i;
+    val_hold(&clo); /* the closure runs while it is held, even if its register is overwritten */
     /* StartCall (sqvm.cpp): a vararg function takes the parameters before its last one, and the extra arguments go into an
      * array that is that last parameter (the reference nulls the arguments it packed). Otherwise the arguments must be the
      * parameters, or the missing ones are the last default parameters, whose values the closure has. */
@@ -1543,9 +1721,9 @@ void sqbc_rt_call(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
       SQV arr = make_array_val((size_t)(nargs - fixed));
       for (int k = fixed; k < nargs; k++) {
         sqbc_rt_append(&arr, &frame[k]);
-        frame[k] = make_null();
+        val_clear(&frame[k]);
       }
-      frame[fixed] = arr;
+      val_assign(&frame[fixed], &arr);
     } else if (nargs != c->nparams) {
       int diff = c->nparams - nargs;
       if (!(nargs < c->nparams && c->ndef > 0 && diff <= c->ndef)) {
@@ -1554,18 +1732,25 @@ void sqbc_rt_call(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
         rt_error(msg);
       }
       if (frame + c->nparams > g_stack_end) rt_error("stack overflow");
-      for (int k = 0; k < diff; k++) frame[nargs + k] = c->defs[c->ndef - diff + k];
+      for (int k = 0; k < diff; k++) val_assign(&frame[nargs + k], &c->defs[c->ndef - diff + k]);
     }
     if (frame + c->stacksize > g_stack_end) rt_error("stack overflow");
-    if (c->has_env) frame[0] = c->env;
+    if (c->has_env) val_assign(&frame[0], &c->env);
     /* The callee's closure value is copied: the caller's register may not hold it for the whole call. */
     SQV running = clo;
+    SQV result = make_null();
     SQV *outer_top = g_top;
     g_top = frame + c->stacksize;
-    sq_dispatch(c->fn, ret, frame, &running);
+    sq_dispatch(c->fn, &result, frame, &running);
     g_top = outer_top;
-    /* LeaveFrame: the outer variables of the frame are closed (sqvm.cpp). */
+    /* LeaveFrame: the outer variables of the frame are closed (sqvm.cpp), then the frame's values are released. The
+     * result goes to the caller's slot after that: the slot may be one of the frame's values. */
     close_outers(frame);
+    for (int i = 0; i < c->stacksize; i++) val_clear(&frame[i]);
+    val_assign(ret, &result);
+    val_clear(&result);
+    val_drop(&clo);
+    if (own_ret) val_clear(&scratch);
     return;
   }
   if (clo.tag == SQBC_TAG_CLASS) {
@@ -1573,24 +1758,30 @@ void sqbc_rt_call(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
      * instance as `this` (the frame's first value). Without a constructor the arguments are not used. */
     SqClass *c = class_of(&clo);
     SQV inst = make_instance(c);
-    *ret = inst;
     if (c->ctor >= 0 && c->members[c->ctor].val.tag == SQBC_TAG_CLOSURE) {
-      frame[0] = inst;
+      val_assign(&frame[0], &inst);
       SQV ctor = c->members[c->ctor].val;
+      val_hold(&ctor); /* the class may be changed by the constructor: the closure runs while it is held */
       sqbc_rt_call(&ctor, NULL, frame, nargs);
+      val_drop(&ctor);
     }
+    val_assign(ret, &inst);
+    if (own_ret) val_clear(&scratch);
     return;
   }
   if (clo.tag == SQBC_TAG_INSTANCE && inst_mm(&clo, MT_CALL)) {
     /* sqvm.cpp _OP_CALL of an instance: the _call metamethod is called with the instance as `this`, and the call's nargs
      * values (the caller's `this` first) as its parameters. */
     SQV f = *inst_mm(&clo, MT_CALL);
+    SQV r = make_null();
     SQV *args = malloc(((size_t)nargs + 1) * sizeof *args);
     if (!args) rt_error("out of memory");
     args[0] = clo;
     for (int i = 0; i < nargs; i++) args[i + 1] = frame[i];
-    call_from_native(&f, ret, args, nargs + 1);
+    call_from_native(&f, &r, args, nargs + 1);
     free(args);
+    val_assign(ret, &r);
+    if (own_ret) val_clear(&scratch);
     return;
   }
   if (clo.tag == SQBC_TAG_NATIVE) {
@@ -1658,7 +1849,11 @@ void sqbc_rt_call(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
       case NAT_ARR_POP: {
         SqArray *a = array_of(frame);
         if (a->count == 0) rt_error("empty array");
-        r = a->items[--a->count];
+        SQV v = a->items[--a->count];
+        a->items[a->count] = make_null();
+        pool_push(&v); /* the pool takes the array's holder of the item */
+        val_drop(&v);
+        r = v;
         break;
       }
       case NAT_ARR_REVERSE:
@@ -1711,7 +1906,8 @@ void sqbc_rt_call(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
           slot = &m->attrs;
         }
         r = *slot;
-        if (nat->id == NAT_CLS_SETATTRIBUTES) *slot = frame[2];
+        pool_push(&r); /* the value before a set is kept while the slot is replaced */
+        if (nat->id == NAT_CLS_SETATTRIBUTES) val_assign(slot, &frame[2]);
         break;
       }
       case NAT_ARR_SORT:
@@ -1730,7 +1926,10 @@ void sqbc_rt_call(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
       default: rt_error("internal: bad native");
     }
     g_top = outer_top;
-    *ret = r;
+    pool_push(&r); /* the result may be one of the arguments: it is held while they are released */
+    for (int i = 0; i < nargs; i++) val_clear(&frame[i]);
+    val_assign(ret, &r);
+    if (own_ret) val_clear(&scratch);
     return;
   }
   char msg[96];
@@ -1754,7 +1953,7 @@ static int64_t int_mod(int64_t a, int64_t b) {
   return a % b;
 }
 
-void sqbc_rt_arith(int op, SQV *dst, SQV *a, SQV *b) {
+static void arith_impl(int op, SQV *dst, SQV *a, SQV *b) {
   /* Read both operands before dst is written: dst may be one of them. */
   SQV x = *a, y = *b;
   SQV r;
@@ -1770,7 +1969,8 @@ void sqbc_rt_arith(int op, SQV *dst, SQV *a, SQV *b) {
       case SQBC_OP_MOD: res = (float)fmod((double)f1, (double)f2); break;
       default: rt_error("internal: bad arithmetic operator");
     }
-    *dst = make_float(res);
+    r = make_float(res);
+    val_assign(dst, &r);
     return;
   }
   /* ArithMetaMethod (sqvm.cpp): an instance on the left has the operator's metamethod, called with the right operand as its
@@ -1784,9 +1984,9 @@ void sqbc_rt_arith(int op, SQV *dst, SQV *a, SQV *b) {
     const SQV *m = inst_mm(&x, mmi);
     if (m) {
       SQV f = *m;
-      SQV args[2] = {x, y}, res;
+      SQV args[2] = {x, y}, res = make_null();
       call_from_native(&f, &res, args, 2);
-      *dst = res;
+      val_assign(dst, &res);
       return;
     }
     if (op == SQBC_OP_MOD) return; /* no metamethod: the message is only recorded, as below */
@@ -1799,7 +1999,7 @@ void sqbc_rt_arith(int op, SQV *dst, SQV *a, SQV *b) {
     r.tag = SQBC_TAG_INTEGER;
     r.pad = 0;
     r.i = int_mod(x.i, y.i);
-    *dst = r;
+    val_assign(dst, &r);
     return;
   }
   if (x.tag == SQBC_TAG_INTEGER && y.tag == SQBC_TAG_INTEGER) {
@@ -1813,7 +2013,7 @@ void sqbc_rt_arith(int op, SQV *dst, SQV *a, SQV *b) {
       case SQBC_OP_DIV: r.i = int_div(x.i, y.i); break;
       default: rt_error("internal: bad arithmetic operator");
     }
-    *dst = r;
+    val_assign(dst, &r);
     return;
   }
   /* sqvm.cpp ARITH_OP: `+` with a string operand concatenates (StringCat, both sides through ToString). */
@@ -1828,7 +2028,7 @@ void sqbc_rt_arith(int op, SQV *dst, SQV *a, SQV *b) {
     memcpy(buf + n1, t2, n2);
     r = make_string(buf, n1 + n2);
     free(buf);
-    *dst = r;
+    val_assign(dst, &r);
     return;
   }
   /* sqvm.cpp ArithMetaMethod: no metamethod of the left operand. */
@@ -1841,27 +2041,28 @@ void sqbc_rt_arith(int op, SQV *dst, SQV *a, SQV *b) {
   }
 }
 
-void sqbc_rt_neg(SQV *dst, SQV *a) {
+static void neg_impl(SQV *dst, SQV *a) {
   SQV x = *a;
   if (x.tag == SQBC_TAG_INTEGER) {
     SQV r;
     r.tag = SQBC_TAG_INTEGER;
     r.pad = 0;
     r.i = (int64_t)(0u - (uint64_t)x.i);
-    *dst = r;
+    val_assign(dst, &r);
     return;
   }
   if (x.tag == SQBC_TAG_FLOAT) {
-    *dst = make_float(-float_of(&x));
+    SQV r = make_float(-float_of(&x));
+    val_assign(dst, &r);
     return;
   }
   /* NEG_OP: an instance's _unm metamethod, called with the instance as `this` and no parameter. */
   const SQV *um = inst_mm(&x, MT_UNM);
   if (um) {
     SQV f = *um;
-    SQV args[1] = {x}, r;
+    SQV args[1] = {x}, r = make_null();
     call_from_native(&f, &r, args, 1);
-    *dst = r;
+    val_assign(dst, &r);
     return;
   }
   {
@@ -1872,7 +2073,7 @@ void sqbc_rt_neg(SQV *dst, SQV *a) {
 }
 
 /* ObjCmp (sqvm.cpp), then CMP_OP's operator on its result. */
-int sqbc_rt_compare(int op, SQV *a, SQV *b) {
+static int compare_impl(int op, SQV *a, SQV *b) {
   int64_t r = obj_cmp(a, b);
   switch (op) {
     case SQBC_CMP_G: return r > 0;
@@ -1898,3 +2099,453 @@ int sqbc_rt_equal(const SQV *a, const SQV *b) {
 
 /* IsFalse of a float: 0.0 and -0.0 are false. The bits of a float that is not zero have a nonzero magnitude. */
 int sqbc_rt_float_zero(const SQV *v) { return float_of(v) == 0.0f; }
+
+/* ---- reference counts: the holders (see the header comment) --------------------------------------------------------- */
+
+static int is_heap(uint32_t tag) {
+  return tag == SQBC_TAG_STRING || tag == SQBC_TAG_TABLE || tag == SQBC_TAG_ARRAY || tag == SQBC_TAG_CLOSURE ||
+         tag == SQBC_TAG_CLASS || tag == SQBC_TAG_INSTANCE;
+}
+
+static void str_free(SqStr *p) {
+  SqStr **pp = &g_strings[p->hash % STR_BUCKETS];
+  while (*pp && *pp != p) pp = &(*pp)->next;
+  if (*pp) *pp = p->next;
+  free(p);
+}
+
+/* The objects that hold values and can be part of a cycle: the ones with a GcHdr. */
+static int is_node(uint32_t tag) {
+  return tag == SQBC_TAG_TABLE || tag == SQBC_TAG_ARRAY || tag == SQBC_TAG_CLOSURE || tag == SQBC_TAG_CLASS ||
+         tag == SQBC_TAG_INSTANCE;
+}
+
+static void *node_ptr(const SQV *v) { return (void *)(intptr_t)v->i; }
+
+/* The holders of an object, as one walk (for_each_held): the drops of a freed object (node_free), the holders inside the
+ * graph that the collector takes away (gc_collect), and the marking of the objects they reach. The walk of each kind lists
+ * what its free drops. */
+typedef struct Visit {
+  void (*val)(const SQV *v, void *ctx);
+  void (*outer)(SqOuter *p, void *ctx);
+  void (*cls)(SqClass *c, void *ctx);
+} Visit;
+
+static void for_each_held(const GcHdr *h, const Visit *f, void *ctx) {
+  switch (h->kind) {
+    case GC_TABLE: {
+      const SqTable *t = h->obj;
+      for (size_t i = 0; i < t->cap; i++) {
+        if (t->nodes[i].key.tag == 0) continue;
+        f->val(&t->nodes[i].key, ctx);
+        f->val(&t->nodes[i].val, ctx);
+      }
+      break;
+    }
+    case GC_ARRAY: {
+      const SqArray *a = h->obj;
+      for (size_t i = 0; i < a->count; i++) f->val(&a->items[i], ctx);
+      break;
+    }
+    case GC_CLOSURE: {
+      SqClosure *c = (SqClosure *)h->obj;
+      if (c->has_env) f->val(&c->env, ctx);
+      for (int i = 0; i < c->nouters; i++)
+        if (c->outers[i]) f->outer(c->outers[i], ctx);
+      if (c->base) f->cls(c->base, ctx);
+      for (int i = 0; i < c->ndef; i++) f->val(&c->defs[i], ctx);
+      break;
+    }
+    case GC_OUTER: {
+      SqOuter *p = (SqOuter *)h->obj;
+      if (!p->open) f->val(&p->value, ctx); /* an open outer holds nothing: its value is the stack's */
+      break;
+    }
+    case GC_CLASS: {
+      SqClass *c = (SqClass *)h->obj;
+      for (size_t i = 0; i < c->count; i++) {
+        f->val(&c->members[i].key, ctx);
+        f->val(&c->members[i].val, ctx);
+        f->val(&c->members[i].attrs, ctx);
+      }
+      f->val(&c->attrs, ctx);
+      for (int i = 0; i < MT_LAST; i++) f->val(&c->mm[i], ctx);
+      if (c->base) f->cls(c->base, ctx);
+      break;
+    }
+    case GC_INSTANCE: {
+      SqInstance *in = (SqInstance *)h->obj;
+      for (int i = 0; i < in->nvalues; i++) f->val(&in->values[i], ctx);
+      f->cls(in->cls, ctx);
+      break;
+    }
+    default: break;
+  }
+}
+
+static void drop_val(const SQV *v, void *ctx) {
+  (void)ctx;
+  val_drop(v);
+}
+static void drop_outer(SqOuter *p, void *ctx) {
+  (void)ctx;
+  outer_drop(p);
+}
+static void drop_cls(SqClass *c, void *ctx) {
+  (void)ctx;
+  class_drop(c);
+}
+static const Visit VISIT_DROP = {drop_val, drop_outer, drop_cls};
+
+/* The collector's walks: the count of an object less one for each holder inside the graph (sub), and the marking of the
+ * objects reached from a live one (mark, with the work list as the context). */
+typedef struct Work {
+  GcHdr **items;
+  size_t n;
+} Work;
+
+static void push_mark(GcHdr *h, Work *w) {
+  if (h->live) return;
+  h->live = 1;
+  w->items[w->n++] = h;
+}
+
+static void sub_val(const SQV *v, void *ctx) {
+  (void)ctx;
+  if (is_node(v->tag) && v->i) gc_of(node_ptr(v))->tmp--;
+}
+static void sub_outer(SqOuter *p, void *ctx) {
+  (void)ctx;
+  gc_of(p)->tmp--;
+}
+static void sub_cls(SqClass *c, void *ctx) {
+  (void)ctx;
+  gc_of(c)->tmp--;
+}
+static const Visit VISIT_SUB = {sub_val, sub_outer, sub_cls};
+
+static void mark_val(const SQV *v, void *ctx) {
+  if (is_node(v->tag) && v->i) push_mark(gc_of(node_ptr(v)), ctx);
+}
+static void mark_outer(SqOuter *p, void *ctx) { push_mark(gc_of(p), ctx); }
+static void mark_cls(SqClass *c, void *ctx) { push_mark(gc_of(c), ctx); }
+static const Visit VISIT_MARK = {mark_val, mark_outer, mark_cls};
+
+/* Takes the object out of the registry and frees its storage. Its holders are not dropped here: node_free does that, and
+ * the collector drops the holders of the garbage before it frees any of it. */
+static void node_unlink_storage(GcHdr *h) {
+  gc_unlink(h);
+  switch (h->kind) {
+    case GC_TABLE: {
+      SqTable *t = h->obj;
+      free(t->nodes);
+      free(t);
+      break;
+    }
+    case GC_ARRAY: {
+      SqArray *a = h->obj;
+      free(a->items);
+      free(a);
+      break;
+    }
+    case GC_CLOSURE: {
+      SqClosure *c = h->obj;
+      free(c->outers);
+      free(c->defs);
+      free(c);
+      break;
+    }
+    case GC_OUTER: {
+      SqOuter *p = h->obj;
+      if (p->open) {
+        /* an open outer is on the list of open outers until it is closed or freed */
+        SqOuter **pp = &g_open_outers;
+        while (*pp && *pp != p) pp = &(*pp)->next;
+        if (*pp) *pp = p->next;
+      }
+      free(p);
+      break;
+    }
+    case GC_CLASS: {
+      SqClass *c = h->obj;
+      free(c->members);
+      free(c);
+      break;
+    }
+    case GC_INSTANCE: {
+      SqInstance *in = h->obj;
+      free(in->values);
+      free(in);
+      break;
+    }
+    default: break;
+  }
+}
+
+/* The last holder of the object is gone: what it holds is dropped, and its storage freed. */
+static void node_free(GcHdr *h) {
+  for_each_held(h, &VISIT_DROP, NULL);
+  node_unlink_storage(h);
+}
+
+/* The last holder of the object is gone: it is freed, and so is what it holds. */
+static void val_free(const SQV *v) {
+  if (v->tag == SQBC_TAG_STRING) str_free(str_of(v));
+  else if (is_node(v->tag)) node_free(gc_of(node_ptr(v)));
+}
+
+/* Every heap object begins with its count, so the count of a value is at its payload. */
+static void val_hold(const SQV *v) {
+  if (is_heap(v->tag) && v->i != 0) nfc_rc_retain((int64_t *)(intptr_t)v->i);
+}
+
+static void val_drop(const SQV *v) {
+  if (!is_heap(v->tag) || v->i == 0) return;
+  /* A garbage object of a collection is freed by the collector, which drops its holders in its own order. */
+  if (is_node(v->tag) && gc_of(node_ptr(v))->dead) return;
+  if (nfc_rc_release((int64_t *)(intptr_t)v->i)) val_free(v);
+}
+
+/* dst takes a holder of src, and the value it had gives up its holder. */
+static void val_assign(SQV *dst, const SQV *src) {
+  SQV s = *src;
+  val_hold(&s);
+  SQV old = *dst;
+  *dst = s;
+  val_drop(&old);
+}
+
+static void val_clear(SQV *dst) {
+  SQV old = *dst;
+  *dst = make_null();
+  val_drop(&old);
+}
+
+static void class_hold(SqClass *c) { nfc_rc_retain(&c->rc); }
+
+static void class_drop(SqClass *c) {
+  if (gc_of(c)->dead) return;
+  if (nfc_rc_release(&c->rc)) node_free(gc_of(c));
+}
+
+static void outer_hold(SqOuter *p) { nfc_rc_retain(&p->rc); }
+
+/* An outer that is still open is unlinked from the open list before it goes; a closed one releases its value. */
+static void outer_drop(SqOuter *p) {
+  if (gc_of(p)->dead) return;
+  if (nfc_rc_release(&p->rc)) node_free(gc_of(p));
+}
+
+/* ---- the cycle collector -------------------------------------------------------------------------------------------- */
+
+/* The collection is a trial deletion over the whole registry. The count of each object is the holders of the object, and
+ * the holders inside the graph are taken away from it: what is left is held from outside the graph (a register of a frame,
+ * the pool, a root, a C local's holder). The objects reached from one of those are live, and the others are garbage: no
+ * holder of theirs is outside the graph, so no one can reach them. The garbage's holders are dropped, then its storage freed.
+ *
+ * It runs only at a safe point: at the entry of a lowered code's helper, when no native is running a closure (g_c_depth, so
+ * the C locals of a native are not held by any count), and never inside a collection. Every C local of the runtime that is
+ * not counted is therefore dead at the point, and the counts of the frames and of the pool are the only ones that are not
+ * inside the graph. */
+static void gc_collect(void) {
+  if (g_gc_running) return;
+  g_gc_running = 1;
+  GcHdr **work = malloc((g_gc_nodes ? g_gc_nodes : 1) * sizeof *work);
+  if (!work) rt_error("out of memory");
+  for (GcHdr *h = g_gc_head.next; h != &g_gc_head; h = h->next) {
+    h->tmp = *(int64_t *)h->obj;
+    h->live = 0;
+    h->dead = 0;
+  }
+  for (GcHdr *h = g_gc_head.next; h != &g_gc_head; h = h->next) for_each_held(h, &VISIT_SUB, NULL);
+  Work w = {work, 0};
+  for (GcHdr *h = g_gc_head.next; h != &g_gc_head; h = h->next) {
+    if (h->tmp < 0) rt_error("internal: an object's holders outnumber its count");
+    if (h->tmp > 0) push_mark(h, &w);
+  }
+  while (w.n > 0) for_each_held(work[--w.n], &VISIT_MARK, &w);
+  size_t ng = 0;
+  for (GcHdr *h = g_gc_head.next; h != &g_gc_head; h = h->next) {
+    if (h->live) continue;
+    h->dead = 1;
+    work[ng++] = h;
+  }
+  for (size_t i = 0; i < ng; i++) for_each_held(work[i], &VISIT_DROP, NULL);
+  for (size_t i = 0; i < ng; i++) node_unlink_storage(work[i]);
+  free(work);
+  g_gc_running = 0;
+  g_gc_since = 0;
+  g_gc_threshold = g_gc_nodes * 2 > GC_MIN_THRESHOLD ? g_gc_nodes * 2 : GC_MIN_THRESHOLD;
+}
+
+/* Called at the entry of the helpers the lowered code calls to make an object or a call. */
+static void gc_maybe(void) {
+  if (g_gc_enabled && g_c_depth == 0 && g_gc_since >= g_gc_threshold) gc_collect();
+}
+
+/* The autorelease pool: a holder of each value the helpers made or returned, released when the outermost helper returns. */
+static void pool_push(const SQV *v) {
+  if (g_pool_n == g_pool_cap) {
+    size_t cap = g_pool_cap ? g_pool_cap * 2 : 64;
+    SQV *p = realloc(g_pool, cap * sizeof *p);
+    if (!p) rt_error("out of memory");
+    g_pool = p;
+    g_pool_cap = cap;
+  }
+  val_hold(v);
+  g_pool[g_pool_n++] = *v;
+}
+
+/* Pushes a value whose holder the caller gives to the pool (no new holder). */
+static void pool_adopt(const SQV *v) {
+  pool_push(v);
+  val_drop(v);
+}
+
+static size_t pool_mark(void) { return g_pool_n; }
+
+static void pool_release(size_t mark) {
+  while (g_pool_n > mark) {
+    SQV v = g_pool[--g_pool_n];
+    g_pool[g_pool_n] = make_null(); /* no stale holder left in the pool's buffer */
+    val_drop(&v);
+  }
+}
+
+/* ---- the entry points of the lowered code (sqbcrt.h). Each one releases the pool's values made since its start. */
+
+void sqbc_rt_init(SQV *base, size_t nslots) {
+  size_t m = pool_mark();
+  init_impl(base, nslots);
+  pool_release(m);
+}
+
+void sqbc_rt_arith(int op, SQV *dst, SQV *a, SQV *b) {
+  size_t m = pool_mark();
+  arith_impl(op, dst, a, b);
+  pool_release(m);
+}
+
+void sqbc_rt_neg(SQV *dst, SQV *a) {
+  size_t m = pool_mark();
+  neg_impl(dst, a);
+  pool_release(m);
+}
+
+int sqbc_rt_compare(int op, SQV *a, SQV *b) {
+  size_t m = pool_mark();
+  int r = compare_impl(op, a, b);
+  pool_release(m);
+  return r;
+}
+
+void sqbc_rt_newclass(SQV *dst, const SQV *base, const SQV *attrs) {
+  gc_maybe();
+  size_t m = pool_mark();
+  newclass_impl(dst, base, attrs);
+  pool_release(m);
+}
+
+void sqbc_rt_newslota(const SQV *self, const SQV *key, const SQV *val, int bstatic, const SQV *attrs) {
+  size_t m = pool_mark();
+  newslota_impl(self, key, val, bstatic, attrs);
+  pool_release(m);
+}
+
+void sqbc_rt_getbase(SQV *dst, const SQV *clo) {
+  size_t m = pool_mark();
+  getbase_impl(dst, clo);
+  pool_release(m);
+}
+
+void sqbc_rt_loadstr(SQV *dst, const char *s, int64_t len) {
+  size_t m = pool_mark();
+  loadstr_impl(dst, s, len);
+  pool_release(m);
+}
+
+void sqbc_rt_newtable(SQV *dst) {
+  gc_maybe();
+  size_t m = pool_mark();
+  newtable_impl(dst);
+  pool_release(m);
+}
+
+void sqbc_rt_newarray(SQV *dst, int reserve) {
+  gc_maybe();
+  size_t m = pool_mark();
+  newarray_impl(dst, reserve);
+  pool_release(m);
+}
+
+void sqbc_rt_closure(SQV *dst, int fn, int nparams, int stacksize, const SQV *env, int nouters, int varparams, int ndef) {
+  gc_maybe();
+  size_t m = pool_mark();
+  closure_impl(dst, fn, nparams, stacksize, env, nouters, varparams, ndef);
+  pool_release(m);
+}
+
+void sqbc_rt_get(SQV *dst, const SQV *self, const SQV *key, int root_fallback) {
+  size_t m = pool_mark();
+  get_impl(dst, self, key, root_fallback);
+  pool_release(m);
+}
+
+void sqbc_rt_set(const SQV *self, const SQV *key, const SQV *val, int root_fallback) {
+  size_t m = pool_mark();
+  set_impl(self, key, val, root_fallback);
+  pool_release(m);
+}
+
+void sqbc_rt_newslot(const SQV *self, const SQV *key, const SQV *val) {
+  size_t m = pool_mark();
+  newslot_impl(self, key, val);
+  pool_release(m);
+}
+
+void sqbc_rt_call(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
+  gc_maybe();
+  size_t m = pool_mark();
+  call_impl(callee, ret, frame, nargs);
+  pool_release(m);
+}
+
+/* The lowered code's register writes: put (an immediate), move (a copy), take (a copy of a scratch value, which is cleared). */
+void sqbc_rt_put(SQV *dst, uint32_t tag, int64_t pay) {
+  SQV v;
+  v.tag = tag;
+  v.pad = 0;
+  v.i = pay;
+  val_assign(dst, &v);
+}
+
+void sqbc_rt_move(SQV *dst, const SQV *src) {
+  SQV v = *src;
+  val_assign(dst, &v);
+}
+
+void sqbc_rt_take(SQV *dst, SQV *src) {
+  SQV v = *src;
+  val_assign(dst, &v);
+  val_clear(src);
+}
+
+void sqbc_rt_clear(SQV *slot) { val_clear(slot); }
+
+/* A slot that holds nothing yet (the scratch values of a function, uninitialised on its entry): nothing is released. */
+void sqbc_rt_null(SQV *slot) {
+  slot->tag = SQBC_TAG_NULL;
+  slot->pad = 0;
+  slot->i = 0;
+}
+
+/* The end of the run: the stack and the root table are released, and the pool. Whatever is still held (a cycle of objects,
+ * see the header comment) is not freed. */
+void sqbc_rt_shutdown(void) {
+  if (g_stack_base)
+    for (SQV *p = g_stack_base; p < g_stack_end; p++) val_clear(p);
+  val_clear(&g_root);
+  pool_release(0);
+  /* Nothing is held from outside the graph now: the cycles are the garbage of a last collection. */
+  if (g_gc_enabled) gc_collect();
+}

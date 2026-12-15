@@ -62,6 +62,51 @@ for src in tests/pathb-borrow/emitted/*.cpp; do
     pass=$((pass + 1))
   done
 done
+# Reference members and external fields (docs/notes/pathb-borrowck.md, "Reference members", "External fields"): lowered
+# C++ checked as the build gate checks it (the runtime, libc, string, heap, stdio, container and stdlib effects). EXIT and
+# DIAG with --emitted-only, ALL the exit without it.
+members_effects="--effects scripts/pathb-runtime.effects --effects scripts/pathb-libc.effects --effects scripts/pathb-string.effects
+  --effects scripts/pathb-heap.effects --effects scripts/pathb-stdio.effects --effects scripts/pathb-containers.effects
+  --effects scripts/pathb-stdlib.effects"
+for src in tests/pathb-borrow/members/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  for options in "--emitted-only" ""; do
+    want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+    [ -n "$options" ] || { want=$(sed -n 's,^// ALL: ,,p' "$src"); pattern=""; }
+    rc=0
+    scripts/mrb.rb scripts/pathb-borrowck.rb $options --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+    if [ "$rc" != "$want" ] || ! grep -Fq -- "$pattern" "$tmp/out"; then
+      echo "FAIL $src (${options:-all functions}): expected exit $want, got $rc"
+      cat "$tmp/out"
+      exit 1
+    fi
+    echo "ok   $src (${options:-all functions})"
+    pass=$((pass + 1))
+  done
+done
+# Declared (held K OFF MODE) and (open) contracts, checked against their bodies (members/held_ok.cpp lowered, with the
+# contracts inference gives it, one made open), are parsed alike by the checker, the QBE emitter and its oracle; a held
+# form with another mode, or naming an argument that is not read or written, is malformed or refused by each.
+decl=tests/pathb-borrow/members/declared.ir
+rc=0; scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$decl" > "$tmp/out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { echo "FAIL $decl: the checker did not accept the declared held and open contracts"; cat "$tmp/out"; exit 1; }
+for emitter in scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  rc=0; scripts/mrb.rb "$emitter" --no-prune "$decl" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" = 0 ] || { echo "FAIL $emitter rejected $decl"; cat "$tmp/out"; exit 1; }
+done
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  for bad in 's/(held 0 0 write)/(held 0 0 modify)/;held contract form' \
+             's/(held 0 0 write)/(held 1 0 write)/;held effects require a read or write argument' \
+             's/(noescape) (open)/(noescape) (ajar)/;closed or open effects'; do
+    rc=0
+    sed "${bad%%;*}" "$decl" > "$tmp/held-bad.ir"
+    opt=--no-prune; [ "$emitter" != scripts/pathb-borrowck.rb ] || opt=--infer-loan-ends
+    scripts/mrb.rb "$emitter" $opt "$tmp/held-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && grep -Fq "${bad#*;}" "$tmp/out" || { echo "FAIL $emitter accepted a malformed contract ($bad)"; cat "$tmp/out"; exit 1; }
+  done
+  echo "ok   $emitter parses held and open contracts"
+  pass=$((pass + 1))
+done
 # Variadic calls: the printf contract (--effects scripts/pathb-stdio.effects) checks each tail argument. Lowered C++;
 # EXIT is the checker's status (3 is a refusal, 1 an error), DIAG a substring of its message.
 for src in tests/pathb-borrow/variadic/*.cpp; do
@@ -75,6 +120,25 @@ for src in tests/pathb-borrow/variadic/*.cpp; do
       cat "$tmp/out"
       exit 1
     fi
+    echo "ok   $src (${options:-explicit})"
+    pass=$((pass + 1))
+  done
+done
+# Success conditions ((success zero), (success arg K)): fread's and stat's outputs are initialized only where a test
+# of the result says the call succeeded.
+for src in tests/pathb-borrow/success/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir"
+  for options in "" "--infer-loan-ends"; do
+    want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+    rc=0
+    scripts/mrb.rb scripts/pathb-borrowck.rb --effects scripts/pathb-stdio.effects --effects scripts/pathb-libc.effects \
+      --effects scripts/pathb-string.effects --infer-summaries --emitted-only $options "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+    if [ "$rc" != "$want" ] || ! grep -Fq -- "$pattern" "$tmp/out"; then
+      echo "FAIL $src (${options:-explicit}): expected exit $want, got $rc"
+      cat "$tmp/out"
+      exit 1
+    fi
+    scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/source.ir" > /dev/null
     echo "ok   $src (${options:-explicit})"
     pass=$((pass + 1))
   done
@@ -375,6 +439,31 @@ for src in tests/pathb-borrow/destructors/*.cpp; do
   fi
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/dtor.ir" > "$tmp/dtor.qbe"
   echo "ok   $src"
+  pass=$((pass + 1))
+done
+# A conditional temporary's guard flag (conditional_temporary.cpp): the destruction under the flag's test is accepted
+# while the flag is 1 on just the paths that made the object, also when it is set before the object is made (EDG does
+# so for &&). Setting it in the arm that makes no object, or to 1 before the expression, or testing the condition
+# instead of the flag, is refused.
+NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir tests/pathb-borrow/destructors/conditional_temporary.cpp > "$tmp/cond.ir" 2>/dev/null
+grep -Fq '(store int $"tmp" (const int 1))' "$tmp/cond.ir" && grep -Eq '^    \(if %5$' "$tmp/cond.ir" ||
+  { echo "FAIL conditional_temporary.cpp: guard flag pattern changed"; exit 1; }
+perl -0pe 's/\(store int \$"tmp" \(const int 1\)\)\n\s*//; s/\(set %2 \(const int 0\)\)\)\)/(set %2 (const int 0)) (store int \$"tmp" (const int 1))))/' "$tmp/cond.ir" > "$tmp/cond_else.ir"
+perl -0pe 's/\(drop-live "tmp.1"\)\n(\s*)(\(eval \(call void &"_ZN1SC1Ei" \$"tmp.1" \(const int 1\)\)\)\n\s*)\(store int \$"tmp" \(const int 1\)\)/(store int \$"tmp" (const int 1))\n$1(drop-live "tmp.1")\n$1$2/' "$tmp/cond.ir" > "$tmp/cond_early.ir"
+sed 's/(store int \$"tmp" (const int 0))/(store int $"tmp" (const int 1))/' "$tmp/cond.ir" > "$tmp/cond_always.ir"
+sed 's/^    (if %5$/    (if %1/' "$tmp/cond.ir" > "$tmp/cond_test.ir"
+for name in cond_early cond_else cond_always cond_test; do
+  cmp -s "$tmp/cond.ir" "$tmp/$name.ir" && { echo "FAIL conditional_temporary.cpp $name: mutation not applied"; exit 1; }
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-summaries --infer-loan-ends "$tmp/$name.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$name" = cond_early ]; then
+    want=0; line='ok: local lifetime checks passed (supported subset only)'
+  else
+    want=3; line='refused: destructor of a C++ object not registered on every path'
+  fi
+  [ "$rc" = "$want" ] && grep -Fxq "$line" "$tmp/out" ||
+    { echo "FAIL conditional_temporary.cpp $name: expected exit $want, got $rc"; cat "$tmp/out"; exit 1; }
+  echo "ok   conditional_temporary.cpp $name"
   pass=$((pass + 1))
 done
 # Without the drop facts the dangling temporary goes unnoticed (its storage lasts for the whole function), and the QBE
@@ -799,6 +888,73 @@ done
 # Heap contracts: an external result (operator new), external and addr void arguments (operator delete, placement new),
 # and summary inference of both (an allocator's allocate and deallocate). Checked as the gate does, with inferred loan
 # ends and summaries; the accepted modules are emitted alike by the emitter and its oracle.
+# system-effects templates (tests/pathb-borrow/system/templates.effects) for (system) functions.
+for src in tests/pathb-borrow/system/*.ir; do
+  want=$(head -1 "${src%.ir}.expect")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends --infer-summaries --emitted-only \
+    --effects tests/pathb-borrow/system/templates.effects "$src" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! diff -u <(tail -n +2 "${src%.ir}.expect") "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    cat "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (system-effects templates)"
+  pass=$((pass + 1))
+done
+# Iterator contracts (docs/notes/pathb-borrowck.md, "Iterators"), on a toy vector Vec and iterator It: into, loaded and
+# uses sources, address-only (addr) owned loans and advance arguments.
+#   range_ok           begin/end, ==, *it written, ++ and it++: checked; begin's exclusive and end's addr loans coexist
+#   push_conflict      a push while begin's iterator is used: loan-conflict with begin's loan
+#   end_push_conflict  a push while the end iterator is still compared: loan-conflict with end's addr loan
+#   end_deref          a dereference through end's addr loan: refused
+#   scope_end          an iterator dereferenced after its vector's scope: inactive-loan
+#   ref_ok             iterating a reference parameter: the iterators hold the parameter's loan
+#   ref_stale_end      a push through the parameter's loan ends the iterators it gave; comparing one is inactive-loan
+#   ref_owned_push     the same for data()'s owned pointer (a mutation through a loan ends the owned pointers it gave)
+#   unknown_deref      a default-constructed iterator: its dereference is refused
+#   verify_body        a defined body is not checked against an iterator contract: refused
+#   into_not_pointer, loaded_init, into_exclusive_read  malformed sources: refused alike by the checker, the emitter
+#                      and its oracle
+# The emitter and its oracle parse every module alike (identical QBE, or the same refusal).
+for src in tests/pathb-borrow/iterators/*.ir; do
+  want=$(head -1 "${src%.ir}.expect")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$src" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! diff -u <(tail -n +2 "${src%.ir}.expect") "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    cat "$tmp/out"
+    exit 1
+  fi
+  erc=0; orc=0
+  scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/it.qbe" 2> "$tmp/it.err" || erc=$?
+  scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/it-oracle.qbe" 2> "$tmp/it-oracle.err" || orc=$?
+  case "$src" in */into_*|*/loaded_*) ewant=3 ;; *) ewant=0 ;; esac
+  if [ "$erc" != "$ewant" ] || [ "$orc" != "$ewant" ] || ! cmp -s "$tmp/it.qbe" "$tmp/it-oracle.qbe" || ! cmp -s "$tmp/it.err" "$tmp/it-oracle.err"; then
+    echo "FAIL $src: emitter exit $erc, oracle exit $orc (expected $ewant, identical output)"
+    cat "$tmp/it.err" "$tmp/it-oracle.err"
+    exit 1
+  fi
+  echo "ok   $src (iterator contracts)"
+  pass=$((pass + 1))
+done
+# The same through the C++ frontend and the gate's effects files (scripts/pathb-containers.effects): vector iterators
+# and range-based for. // EXIT: gives the exit status, // DIAG: a line of the output.
+for src in tests/pathb-borrow/iterators/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends \
+    --effects scripts/pathb-runtime.effects --effects scripts/pathb-libc.effects --effects scripts/pathb-string.effects \
+    --effects scripts/pathb-heap.effects --effects scripts/pathb-containers.effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (vector iterators)"
+  pass=$((pass + 1))
+done
 for src in tests/pathb-borrow/heap/*.ir; do
   want=$(head -1 "${src%.ir}.expect")
   rc=0
@@ -821,6 +977,21 @@ for src in tests/pathb-borrow/calls/cstr_*_ok.ir tests/pathb-borrow/calls/counte
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string-oracle.qbe"
   cmp "$tmp/string.qbe" "$tmp/string-oracle.qbe"
   echo "ok   $src (emitter and oracle accept the string contract)"
+  pass=$((pass + 1))
+done
+# Counted writes and unknown results ((counted-init T K), (counted-write T K), (returns (ptr T) (unknown))) are parsed alike
+# by the checker, the QBE emitter and its oracle: a counted write without its count, and an unknown result that is not
+# a pointer, are malformed for each.
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  for bad in 's/(counted-init unsigned_char 2)/(counted-init unsigned_char)/;call argument effect form' \
+             's/(returns (ptr void) (unknown))/(returns int (unknown))/;unknown result contract form'; do
+    rc=0
+    sed "${bad%%;*}" tests/pathb-borrow/calls/counted_init_const_ok.ir > "$tmp/counted-bad.ir"
+    opt=--no-prune; [ "$emitter" != scripts/pathb-borrowck.rb ] || opt=--infer-loan-ends
+    scripts/mrb.rb "$emitter" $opt "$tmp/counted-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && grep -Fq "${bad#*;}" "$tmp/out" || { echo "FAIL $emitter accepted a malformed counted write ($bad)"; cat "$tmp/out"; exit 1; }
+  done
+  echo "ok   $emitter rejects malformed counted writes and unknown results"
   pass=$((pass + 1))
 done
 echo "pass $pass fail 0"

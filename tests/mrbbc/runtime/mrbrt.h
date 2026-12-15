@@ -218,7 +218,8 @@ void mrbbc_rc_after_call(void *slot, MRBBC_WORD old);
 void mrbbc_rc_after_ret(void *slot, MRBBC_WORD old);
 #endif
 /* The arena of the native methods (mruby_compat, a counting runtime): keep takes the count a runtime call gave a value in a C
- * local; restore releases the values kept since save. Without counting they do nothing. */
+ * local; restore releases the values kept since save. Without counting, under the precise roots, a kept value is a root until
+ * the restore (mruby's GC arena); under the conservative collector they do nothing. */
 void mrbbc_arena_keep(const MV *v);
 long mrbbc_arena_save(void);
 void mrbbc_arena_restore(long n);
@@ -284,8 +285,8 @@ void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, lon
 /* Constants as nodes of the static data (the lowering's CONST_ROM): table holds n MConst records of the given stride and
  * field offsets (a runtime of another layout takes none of them), each linked in place by the set of its constant
  * (mrbbc_setconst_rom, the lit run's SETCONST_ROM ops) when the class's list is the one it follows and the value is its. */
-void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off);
-void mrbbc_setconst_rom(const MV *target, int name, const MV *val, long node);
+void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off, const long *layout);
+void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node);
 /* the opcodes of mrbbc_lit_run (the lowering's lit_run writes them) */
 enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL, MRBBC_LIT_TRUE, MRBBC_LIT_FALSE, MRBBC_LIT_STR,
        MRBBC_LIT_FSTR, MRBBC_LIT_MOVE, MRBBC_LIT_HASH, MRBBC_LIT_ARRAY, MRBBC_LIT_ARYPUSH, MRBBC_LIT_HASHADD,
@@ -298,6 +299,10 @@ void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min
 int mrbbc_find(const MV *self, const char *name, long argc, long kw);
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_send_self(const MV *self, const MV *recv, const char *name, long argc, long kw);
+/* A shared send site's lookup (--shared-dispatch without inline caches): finder 0 is mrbbc_find_any's of recv, 1
+ * mrbbc_find_send_self's, any other mrbbc_find's of self. name is the site's static string. -DMRBBC_SEND_CACHE=entries keeps
+ * each answer in a table of that many send inline caches keyed by the receiver's class and name (none by default). */
+int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_init(const MV *obj, long argc, long kw);
 /* SUPER: the method of the superclass of the class method number `method` is defined in, called on self (the name is
  * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
@@ -675,7 +680,7 @@ void mrbbc_loop(MV *dst, const MV *blk);
 void mrbbc_catch(MV *dst, const MV *tag, long n, const MV *blk);
 void mrbbc_throw(const MV *tag, long n, const MV *value);
 /* The metaprogramming declarations of the main program or a class body (mrbbc_metadef; the codes of mrb_lower.cpp). */
-enum mrbbc_metadef { MRBBC_S_META_ALIAS, MRBBC_S_META_MODULE_FUNC, MRBBC_S_META_PRIVATE_CLASS };
+enum mrbbc_metadef { MRBBC_S_META_ALIAS, MRBBC_S_META_MODULE_FUNC, MRBBC_S_META_PRIVATE_CLASS, MRBBC_S_META_REMOVE };
 void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which);
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
 enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
@@ -1067,6 +1072,7 @@ long mrbbc_hash_size(const MV *hash);
 void mrbbc_hash_key(MV *dst, const MV *hash, long i);
 void mrbbc_hash_val(MV *dst, const MV *hash, long i);
 void mrbbc_obj_class(MV *dst, const MV *v);
+int mrbbc_obj_is_a_name(const MV *v, const char *cls_name);
 const char *mrbbc_class_name(const MV *cls);
 /* the name of a value's type in an error message ("wrong argument type NAME (expected Integer)"): its class, or nil, true
  * and false for those */

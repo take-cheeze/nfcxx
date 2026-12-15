@@ -1,0 +1,3 @@
+1
+inner: uninitialized: x
+lib: write-through-shared-loan: *%0

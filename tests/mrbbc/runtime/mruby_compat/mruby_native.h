@@ -708,7 +708,7 @@ static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n
   mrb_value v;
   (void)M;
   mrbbc_str_new_static(&v, s, (long)n);  /* borrowed, as mruby's NOFREE String: the bytes are not copied */
-  return v;
+  return nfcx_out(v);
 }
 #ifndef mrb_str_new_lit
 #define mrb_str_new_lit(M, lit) mrb_str_new_static((M), (lit), sizeof(lit) - 1)
