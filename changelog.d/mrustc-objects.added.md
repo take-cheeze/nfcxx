@@ -1,0 +1,1 @@
+- Linux x86-64 Rust builds can opt into caching native objects for large exported functions with `NFCXX_SSA_OBJECT_CACHE=1` and `NFCXX_CACHE`.

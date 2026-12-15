@@ -15,6 +15,8 @@ together because upstream changed how it serializes MIR string literals. To use 
 
 ### Faster repeat builds
 
+For per-function native code reuse on Linux x86-64, see the [experimental object cache](mrustc-object-cache.md).
+
 Use the same local cache options as the nfcxx driver. For example, run this twice.
 
 ```sh

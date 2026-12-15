@@ -4,6 +4,7 @@
 # The program's own code and the monomorphised generics it uses go through QBE. The rest of the
 # standard library is the one mrustc built with gcc (its rlib objects), linked in unchanged.
 #   NFCXX_LD=lld       choose a linker as in nfcxx (default: system cc choice)
+#   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
 #   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
 #   scripts/mrustc-monomir.sh prog.rs -o prog [mrustc flags...]
 #   MRUSTC=<bin>      mrustc binary (default build/mrustc/src/bin/mrustc, from scripts/setup-mrustc.sh)
@@ -43,6 +44,11 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
   cache=$NFCXX_CACHE
   case $cache in /*) ;; *) cache=$start/$cache ;; esac
   case ${NFCXX_CACHE_LOG:-} in ""|/*) ;; *) export NFCXX_CACHE_LOG=$start/$NFCXX_CACHE_LOG ;; esac
+  if [[ ${NFCXX_SSA_OBJECT_CACHE:-} == 1 && $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && command -v ld >/dev/null; then
+    MRUSTC_AS=$(command -v as)
+    MRUSTC_PARTIAL_LD=$(command -v ld)
+    export MRUSTC_AS MRUSTC_PARTIAL_LD
+  fi
   cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$(command -v as)" "${extra[@]}")
   cache_state=$(ruby scripts/mrustc-cache.rb lookup "${cache_args[@]}") || cache_state=""
 fi
@@ -78,11 +84,19 @@ compile_backend() {
   if [ -n "$cache_state" ]; then
     export NFCXX_CACHE="$cache"
     ssa+=(-r"$root/scripts/pathb-function-cache.rb")
+    if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
+      ssa+=(-r"$root/scripts/pathb-object-cache.rb")
+    fi
   fi
   "${ssa[@]}" "$root/scripts/pathb-ssa-build" -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
   sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1   # Undo QBE escaping of hashed symbols.
   as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
+
+  if [ -d "$tmp/parts" ]; then
+    "$MRUSTC_PARTIAL_LD" -r "$tmp/prog.o" "$tmp"/parts/*.o -o "$tmp/combined.o" || exit 1
+    mv "$tmp/combined.o" "$tmp/prog.o" || exit 1
+  fi
 
   ruby -ne 'puts $1 + ".o" if /^crate "(.*)\.mir";$/ =~ $_' "$tmp/prog.mir" > "$tmp/crates" || exit 1
 }

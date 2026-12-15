@@ -1,0 +1,52 @@
+# Experimental Rust function object cache
+
+On Linux x86-64, use the following command to try native function reuse.
+The flag requires a cache directory. It also works with the Linux compiler
+session in place of the ordinary driver.
+
+```sh
+mkdir -p build
+NFCXX_SSA_OBJECT_CACHE=1 NFCXX_CACHE=build/cache NFCXX_CACHE_LOG=build/rust.log \
+  scripts/mrustc-monomir.sh tests/mrustc/speed.rs -o build/speed
+```
+
+Run the same command after editing the source. A line such as
+`mrustc-objects hits=7 misses=1` counts individually cached functions only.
+An unchanged source can hit the whole-program object cache first. Unset
+`NFCXX_SSA_OBJECT_CACHE` to return to the default backend.
+
+## Boundaries
+
+The driver still constructs the module and emits QBE input. It selects exported
+functions whose QBE text is at least 2048 bytes and which reference no local
+function or data symbol. Small functions, local definitions and shared data
+remain in the main object. The cutoff limits the startup cost of running QBE
+and the assembler for individual functions. A miss requires both processes.
+
+A cache entry under `$NFCXX_CACHE/mrustc/objects` holds one relocatable ELF object.
+Its key covers the function's QBE text, weak binding, module type definitions,
+cache implementation, QBE executable and assembler. A change in the type table
+can invalidate even unrelated functions. The driver uses `ld -r` to combine
+these objects with the remaining module before the usual final link. The
+whole-program cache also fingerprints the partial linker.
+
+Other targets, explicit QBE chunking and modules with unsupported assembly
+markers use the ordinary backend. The optimization is optional. It adds
+work on cold builds and a partial link on edits, so compare times on your own
+workload before using it for day-to-day builds.
+
+## Reproduce
+
+After building mrustc, QBE and the [Linux session helper](mrustc-monomir.md#persistent-compiler-session-on-linux),
+run the following with rustc and LLD installed.
+
+```sh
+NFCXX_LD=lld python3 tests/mrustc/run-object-cache.py --trials 5
+```
+
+The test runs two compiler sessions with separate initially empty caches.
+It generates eight large integer functions, then changes one function and
+the printed revision on each edit. It alternates build order, checks each
+executable against rustc and requires at least seven hits and one miss per
+edit. Times include compilation and linking. The reference build and program
+execution are outside the timed interval.
