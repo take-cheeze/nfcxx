@@ -29,7 +29,7 @@ if [ ! -f "$tree/build/libnaraku.a" ] || [ ! -d "$tree/include/naraku" ]; then
   make_args=(-C "$tree" -j"$(nproc 2>/dev/null || echo 2)" build/libnaraku.a)
   [ -n "$cc_arg" ] && make_args+=("CC=$cc_arg")
   [ -n "$ar_arg" ] && make_args+=("AR=$ar_arg")
-  export CFLAGS="${CFLAGS:-} -Wno-error"
+  export CFLAGS="${CFLAGS:-} -g0 -Wno-error"
   if ! make "${make_args[@]}" > "$dir/make.log" 2>&1; then
     echo "naraku: the build failed, see $dir/make.log" >&2
     tail -n 40 "$dir/make.log" >&2 || true
