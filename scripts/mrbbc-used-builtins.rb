@@ -163,3 +163,19 @@ ir.scan(/\(call \S+ &"mrbbc_binop(?:_at)?" /) do
 end
 puts "#define MRBBC_USED_POW #{pow_used ? 1 : 0}"
 puts "#define MRBBC_USED_MOD #{mod_used ? 1 : 0}"
+cpx_methods = %w[MRBBC_M_REAL MRBBC_M_IMAG MRBBC_M_CONJ MRBBC_M_ARG MRBBC_M_ABS2 MRBBC_M_RECT MRBBC_M_POLAR MRBBC_M_REAL_P]
+cpx_used = dynamic['mrbbc_send0'] ||
+           !(used['mrbbc_send0'] & cpx_methods).empty? ||
+           ir.include?('"Complex\\000"') ||
+           ir.include?('"to_c\\000"') ||
+           ir.include?('"i\\000"') ||
+           ir.include?('"mrbbc_kernel_complex"') ||
+           ir.include?('MRBBC_X_CPX_')
+time_used = ir.include?('"Time\\000"') ||
+            ir.include?('"mrbbc_time_send"') ||
+            ir.include?('"mtime\\000"') ||
+            ir.include?('"atime\\000"') ||
+            ir.include?('"ctime\\000"') ||
+            ir.include?('"birthtime\\000"')
+puts "#define MRBBC_USED_COMPLEX #{cpx_used ? 1 : 0}"
+puts "#define MRBBC_USED_TIME #{time_used ? 1 : 0}"
