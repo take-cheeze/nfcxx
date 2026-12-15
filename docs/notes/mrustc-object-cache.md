@@ -77,6 +77,46 @@ NFCXX_LD=lld python3 tests/mrustc/run-object-cache.py --trials 9 \
   --baseline ../nfcxx-original/scripts/mrustc-session.rb
 ```
 
+## Edits in applications with crate dependencies
+
+On a cache hit the Rust driver now reads optimized SSA and a summary of
+the original function's linkage and symbol references. This lets it decide
+which functions are reachable before optimization without parsing the
+original body again. The second reachability pass still uses optimized SSA.
+This change applies to the SSA cache with or without individual objects.
+
+To compare two checkouts after setting up mrustc and QBE, use absolute
+paths for the tools and standard library shared by both drivers.
+
+```sh
+git worktree add --detach ../rust-before ec25d8566
+NFCXX_LD=lld NFCXX_SSA_OBJECT_CACHE=1 MRUSTC_EDIT_TRIALS=3 \
+  MRUSTC_BASELINE="$PWD/../rust-before/scripts/mrustc-monomir.sh" \
+  tests/realworld/run_mrustc.sh --edits
+```
+
+Omit `MRUSTC_BASELINE` to time only the current driver. Each driver gets
+its own empty cache and builds the original source once. The harness then
+alternates driver order, changes one expression or literal per revision
+and checks the entire output after each build. Times include the frontend,
+code generation and linking. Dependency preparation and execution are
+outside the timer.
+
+Median of three edits per application on shared Linux x86-64 with LLD,
+using the experimental object cache in both checkouts.
+
+| Application | Before (ec25d8566) | With SSA summaries | Reduction |
+| --- | ---: | ---: | ---: |
+| 12-crate batch | 2481 ms | 2248 ms | 9.4% |
+| clap | 1998 ms | 1866 ms | 6.6% |
+| regex | 2124 ms | 1943 ms | 8.5% |
+| serde-json | 2677 ms | 2425 ms | 9.4% |
+
+All 32 executions matched expected output. These are small applications
+with prebuilt dependencies. The sample measures edits to the application
+only. It does not establish a benefit from enabling object caching or a
+change in runtime speed.
+
 ## Results after moving the lookup earlier
 
 In one paired run on a shared Linux x86-64 host, each edit reused seven
