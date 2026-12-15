@@ -2134,27 +2134,36 @@ run time with static ones.
 
 An object's instance variables are values in slots, not nodes: an `MIvar` node (name, value, next, symbol) costs four
 words or more, a slot one value. A class keeps a layout (`MClass.ivl`, `ivl_n` symbols, at most `IVL_MAX` = 255): slot
-`j` of its instances holds the instance variable named `ivl[j]`, or `IV_UNDEF` (the word 12 below `true`, which the
-collector and the counts skip) while it is not set. The layout learns a name the first time an instance of the class
-sets it (`ivl_slot`), and `obj_new` gives a new instance a slot for every name its class has learned. So the first
-instance of a class has no slots, and the instances after it need no allocation for their instance variables.
+`j` of its instances holds the instance variable named `ivl_sym(c, j)`, or `IV_UNDEF` (the word 12 below `true`, which
+the collector and the counts skip) while it is not set, and `obj_new` gives a new instance a slot for every name of it.
+
+A program class gets its layout before its body runs, so before it has instances (`mrbbc_ivl_static`, at the class body's
+EXEC): `ivar_layout_prepare` lists every name a SETIV or an attribute writer of the instance methods of the class, its
+modules and its superclasses sets, in the order a new instance most likely sets them (its `initialize`, through its self
+calls and `super`, first). Under `--sym-ids` the layout is the names' two-byte indexes in the ROM symbol table, const
+data of the lowered code (`mrbbc_ivl_static_k`, `ivl_rom`). A name the layout lacks (one a native sets, or a class the
+lowering does not see, as `Class.new`) is learned the first time an instance sets it (`ivl_slot`; a ROM layout is
+copied to RAM first). `--ivar-slot-hints` passes a method's ivar's slot in its class's layout (`mrbbc_getiv_s`, checked
+against the receiver's layout), at the cost of an argument at every site.
 
 An instance variable without a slot of its object (a name learned after the object was made, or past a full layout) is
 an entry of the object's list (`MObj.iv`, an `IvList` of symbol and value, a `GC_IVL` block that only its object refers
-to; the object marks its values). The variables are in the order they were set: the slots set rise in that order (`hi`
-is one past the highest), and every one of them comes before the list. A set that would break this (a name whose slot is
-below one set already, or any slot while the list has entries) spills the object (`obj_spill`): its slots move to the
-front of its list and every later variable goes to the list too, so the order stays exact for the compatibility layer's
-`instance_variables` and Marshal. Removing a variable clears its slot or entry.
+to; the object marks its values). The variables are in the order they were set: while the slots set rise in that order
+(`hi` is one past the highest) and come before the list, that is the order. A set that would break this (a name whose
+slot is below one set already, or any slot while the list has entries) makes the object ordered (`obj_order`): the
+list's order bytes (one a variable: its slot, or `IVO_LIST` for the next entry) say the order from then on, the values
+staying where they are, so it stays exact for the compatibility layer's `instance_variables` and Marshal. Removing a
+variable clears its slot or entry and its order byte.
 
 Classes and globals keep their `MIvar` lists. An inline cache keeps a pointer to the variable's value, which is the start
-of a slot, an entry and a node alike; anything that frees or moves one (a collection, a removal, a list that grows, a
-spill) bumps the ivar epoch.
+of a slot, an entry and a node alike; anything that frees or moves one (a collection, a removal, a list that grows) bumps
+the ivar epoch.
 
 `ivar_inline_slots.rb` covers objects with more instance variables than the slots, instance variables set after `new`,
 `remove_instance_variable` of a slot, `dup` and `clone` with `initialize_copy`, and values that must survive
 collections (with `MRBBC_GC_THRESHOLD=1`); `ivar_layout.rb` instances that set the same names in other orders, subclasses
-that add names, and more names than a layout holds; `gc_test.c` the order the compatibility layer sees.
+that add names, and more names than a layout holds; `ivar_static.rb` the layouts the lowering gives; `gc_test.c` the
+order the compatibility layer sees.
 
 #### Arrays that do not escape
 
