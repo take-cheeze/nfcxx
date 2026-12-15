@@ -591,7 +591,8 @@ void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from
 void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
  * const_defined? (the latter with the inherit flag when given). */
-enum mrbbc_mod_query { MRBBC_S_METHOD_DEFINED, MRBBC_S_CONST_DEFINED };
+enum mrbbc_mod_query { MRBBC_S_METHOD_DEFINED, MRBBC_S_CONST_DEFINED, MRBBC_S_PRIVATE_METHOD_DEFINED,
+                       MRBBC_S_PROTECTED_METHOD_DEFINED, MRBBC_S_PUBLIC_METHOD_DEFINED };
 void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which);
 /* tap (lower_send's tap): yields the receiver to the block and gives the receiver. */
 void mrbbc_tap(MV *dst, const MV *recv, const MV *blk);
