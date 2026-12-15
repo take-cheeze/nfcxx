@@ -50,3 +50,21 @@ the printed revision on each edit. It alternates build order, checks each
 executable against rustc and requires at least seven hits and one miss per
 edit. Times include compilation and linking. The reference build and program
 execution are outside the timed interval.
+
+## Initial measurements
+
+On a shared Linux x86-64 machine, every edit reused seven of eight objects.
+Both modes matched rustc on every revision. Median edit times varied between
+runs, including a change in which mode finished first.
+
+| Base revision | Edit pairs | SSA cache | SSA and object caches |
+| --- | ---: | ---: | ---: |
+| `ee6b63973` | 5 | 2184 ms | 2507 ms |
+| `917b1fddc` | 7 | 1820 ms | 1717 ms |
+
+Both modes in each run used the same base and LLD. The second base includes
+the whole-program MIR cache. Use `--trials 7` for the second workload.
+Timing differences between rows cannot be attributed to the base change
+alone. These runs establish reuse, but do not establish a consistent speedup.
+Keep this feature off by default while measuring QBE startup, object assembly,
+and partial linking separately.
