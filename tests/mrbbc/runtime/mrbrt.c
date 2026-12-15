@@ -3521,7 +3521,7 @@ static int const_rom_same(const MV *v, const MV *rom) {
   const GCHdr *r, *h;
   long i;
 #if MRBBC_VALUE == 16
-  (void)v, (void)rom, (void)r, (void)h, (void)i;
+  (void)v, (void)rom, (void)r, (void)h, (void)i, (void)const_rom_same_item;
   return 0; /* (the lowering makes no static objects without word values) */
 #else
   if (!crom_objs || (rom->w & 3) != 0 || rom->w <= MRBBC_W_TRUE || (v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return 0;
