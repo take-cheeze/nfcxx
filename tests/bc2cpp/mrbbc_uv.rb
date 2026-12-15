@@ -313,6 +313,23 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
                    File.exist?(ARGV[1]), File.file?(ARGV[1]), File.directory?(ARGV[1]), Dir.exist?(ARGV[1]),
                    File.file?(ARGV[2]), Dir.exist?(ARGV[2]), File.executable?(ARGV[2]), File.read(ARGV[2])].inspect)
   RUBY
+  # File.symlink? where the program also defines a File of its own in another module: the site's File is the host's
+  nested_file = fixture.call('nested_file', <<~'RUBY')
+    module Lib
+      class File
+        def initialize(path)
+          @path = path
+        end
+      end
+    end
+    module App
+      def self.links(paths)
+        paths.map { |path| File.symlink?(path) }
+      end
+    end
+    Lib::File.new("x")
+    $stdout.write(App.links(ARGV).inspect)
+  RUBY
   # optcarrot's ROM and battery I/O: File.binread (ASCII-8BIT), File.binwrite, File.readable? and IO.read
   binary = fixture.call('binary', <<~'RUBY')
     rom = File.readable?(ARGV[0]) ? File.binread(ARGV[0]) : nil
@@ -463,6 +480,7 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     end
     [[io, "streams#{value}", ["one", "two"]], [override, "override#{value}", []],
      [predicates, "predicates#{value}", [dir, File.join(dir, 'absent'), linked]],
+     [nested_file, "nested_file#{value}", [linked, plain, File.join(dir, 'absent')]],
      [binary, "binary#{value}", [rom_file, File.join(dir, "rom#{value}.sav"), File.join(dir, 'absent')]],
      [file_paths, "file_paths#{value}", [rom_file, File.join(dir, "日本語 path#{value}.dat")]],
      [open_io, "open_io#{value}", [rom_file]], [close_io, "close_io#{value}", [rom_file]],
