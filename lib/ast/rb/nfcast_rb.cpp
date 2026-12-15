@@ -37,6 +37,19 @@ namespace nfcast_rb {
 using u64 = std::uint64_t;
 using i64 = std::int64_t;
 
+// A symbol of the host: in the process's global scope, else in the image that links the interpreter (an Android app's
+// library is loaded RTLD_LOCAL, out of the global scope).
+static void* host_sym(const char* name) {
+  if (void* p = dlsym(RTLD_DEFAULT, name)) return p;
+  static void* const self = [] {
+    Dl_info info;
+    return dladdr(reinterpret_cast<void*>(&host_sym), &info) && info.dli_fname
+               ? dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD)
+               : nullptr;
+  }();
+  return self ? dlsym(self, name) : nullptr;
+}
+
 // ---- S-expressions ----
 
 struct Sx {
@@ -1326,14 +1339,14 @@ struct Builder {
         auto it = m.globals.find(x.text);
         if (it != m.globals.end()) return std::make_unique<Const>(reinterpret_cast<u64>(it->second));
         // a global the module does not declare is the host's (an undeclared extern, as the emitter takes it)
-        void* p = dlsym(RTLD_DEFAULT, x.text.c_str());
+        void* p = host_sym(x.text.c_str());
         if (!p) fail("unknown global " + x.text);
         m.globals[x.text] = p;
         return std::make_unique<Const>(reinterpret_cast<u64>(p));
       }
       if (x.prefix == '&') {
         if (Fn* f = module_fn(x.text)) return std::make_unique<FnAddr>(f);
-        void* p = dlsym(RTLD_DEFAULT, x.text.c_str());
+        void* p = host_sym(x.text.c_str());
         if (!p) fail("unresolved function " + x.text);
         return std::make_unique<Const>(reinterpret_cast<u64>(p));
       }
@@ -1534,7 +1547,7 @@ struct Builder {
       for (std::size_t i = 3; i < x.kids.size(); ++i) c->args.push_back(opnd(x.kids[i]));
       return c;
     }
-    void* p = dlsym(RTLD_DEFAULT, target.text.c_str());
+    void* p = host_sym(target.text.c_str());
     if (!p) fail("unresolved function " + target.text);
     if (any_dbl || t.rep == Rep::F64) {
       auto c = std::make_unique<CallExtF>();
@@ -1914,10 +1927,10 @@ static void fill_init(Module& m, Builder& b, const std::string& name, const Sx& 
       void* p = nullptr;
       if (target.prefix == '@') {
         auto it = m.globals.find(target.text);
-        p = it != m.globals.end() ? it->second : dlsym(RTLD_DEFAULT, target.text.c_str());
+        p = it != m.globals.end() ? it->second : host_sym(target.text.c_str());
       } else if (target.prefix == '&') {
         auto it = m.by_name.find(target.text);
-        p = it != m.by_name.end() ? tramp_of(it->second) : dlsym(RTLD_DEFAULT, target.text.c_str());
+        p = it != m.by_name.end() ? tramp_of(it->second) : host_sym(target.text.c_str());
       }
       if (!p) throw ParseError{"global " + name + ": unresolved address item " + target.text};
       put(off, 8, reinterpret_cast<u64>(static_cast<unsigned char*>(p) + add));
@@ -1952,7 +1965,7 @@ static std::unique_ptr<Module> build(const std::string& text, std::string* err, 
           bool is_extern = false;
           for (const Sx& k : x.kids) is_extern = is_extern || k.head() == "extern";
           if (is_extern) {  // a declaration: the object is the host's
-            void* p = dlsym(RTLD_DEFAULT, name.c_str());
+            void* p = host_sym(name.c_str());
             if (!p) throw ParseError{"unresolved global " + name};
             m->globals[name] = p;
             continue;

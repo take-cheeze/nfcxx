@@ -17,6 +17,18 @@
 #include <string_view>
 #include <vector>
 
+// [[nfcxx::external]] where the compiler knows it (nfcxx's front end; others report 0 and get nothing): the member holds
+// memory outside any checked frame only, here a heap object. nfcxx's borrow checker refuses to store a local's address
+// there, so a pointer loaded from it is known to outlive the frames that load it (docs/notes/pathb-borrowck.md).
+#if defined(__has_cpp_attribute)
+#if __has_cpp_attribute(nfcxx::external)
+#define NFCAST_EXTERNAL [[nfcxx::external]]
+#endif
+#endif
+#ifndef NFCAST_EXTERNAL
+#define NFCAST_EXTERNAL
+#endif
+
 namespace nfcast {
 
 struct State;
@@ -61,7 +73,7 @@ struct Value {
   union {
     std::int64_t i;
     double d;
-    GCObject* o;
+    NFCAST_EXTERNAL GCObject* o;
   };
   Value() : t(T_NIL), i(0) {}
   static Value boolean(bool b) {

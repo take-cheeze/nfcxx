@@ -19,7 +19,7 @@ module NfcastRbWorldBuild
     cap = ScriptWorldMrbbcBuild.method(:capture)
     cc = ENV.fetch('CC', 'cc')
     cxx = ENV.fetch('CXX', 'c++')
-    onig_inc, onig_lib = cap.call(File.join(ROOT, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
+    onig_inc, onig_lib = cap.call(File.join(ROOT, 'tests/mrbbc/runtime/naraku.sh')).lines.map(&:chomp)
     cflags = ['-std=c99', '-O2', '-DMRBBC_VALUE=8', '-DMRBBC_GC_CONSERVATIVE=1', "-I#{onig_inc}"]
     objects = MrbbcRuntimeCache.runtime_objects(cc, cflags)
     src = File.join(ROOT, 'lib/ast/rb')

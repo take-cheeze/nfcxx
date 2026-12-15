@@ -1,4 +1,5 @@
-; Trusted call-effects for the stdio output functions (opt-in: --effects scripts/pathb-stdio.effects).
+; Trusted call-effects for the stdio output functions (--effects scripts/pathb-stdio.effects; the driver's gate loads it,
+; docs/notes/pathb-borrowck.md, "Variadic calls", says why the scalar-tail trust is acceptable).
 ;
 ; printf's format is external-only: a literal or other external string, read through its NUL-terminated extent, which
 ; no contract here describes. Its tail is checked per argument (check_tail_argument in pathb-borrowck.rb): a pointer
@@ -6,3 +7,25 @@
 ; keeps no pointer. It accesses stdout's hidden state, which is external to every checked frame and holds no local
 ; address (the escape rule), so the summary is closed for the checker's purposes. See docs/notes/pathb-borrowck.md.
 (call-effects "printf" (returns int) (nothrow) (noescape) (closed) (args (external char) (variadic)))
+; fprintf to a stream: the FILE is external memory (stderr and stdout are loaded from globals, and fopen's result is
+; external), reached as void, since its layout is libc's. The format and tail are checked as printf's.
+(call-effects "fprintf" (returns int) (nothrow) (noescape) (closed) (args (external void) (external char) (variadic)))
+; snprintf writes at most n bytes of the buffer (counted-write: a weak update, so it initializes none of them; zero the
+; buffer first to read it). The format and tail are checked as printf's.
+(call-effects "snprintf" (returns int) (nothrow) (noescape) (closed) (args (counted-write char 1) (value unsigned_long) (external char) (variadic)))
+; Unformatted output. A string argument is read to its terminator (cstr).
+(call-effects "puts" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "fputs" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (external void)))
+(call-effects "putchar" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "fputc" (returns int) (nothrow) (noescape) (closed) (args (value int) (external void)))
+(call-effects "fflush" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "perror" (returns void) (nothrow) (noescape) (closed) (args (cstr char)))
+; A stream: fopen's FILE is external memory (libc's allocation), and fclose takes it back. A use after fclose is not
+; reported, as a use after free is not.
+(call-effects "fopen" (returns (ptr (struct "_IO_FILE")) (external)) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
+(call-effects "fclose" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+; fread writes size * n bytes when it reads all n items, which it returns: (success arg 2) makes the counted-init hold
+; only where the result equals n (a test fread(...) == n), elsewhere the bytes are as they were. fwrite reads exactly
+; size * n bytes. (counted T K M) counts the product of arguments K and M.
+(call-effects "fread" (returns unsigned_long (success arg 2)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 1 2) (value unsigned_long) (value unsigned_long) (external void)))
+(call-effects "fwrite" (returns unsigned_long) (nothrow) (noescape) (closed) (args (counted unsigned_char 1 2) (value unsigned_long) (value unsigned_long) (external void)))

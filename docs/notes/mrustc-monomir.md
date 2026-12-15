@@ -25,10 +25,56 @@ scripts/mrustc-monomir.sh --cache=build/cache --cache-log=build/rust-cache.log \
 `NFCXX_CACHE` and `NFCXX_CACHE_LOG` provide the same settings. Caching is opt-in. For a
 self-contained source, a hit skips mrustc, MIR translation, QBE and assembly. The key includes
 source and compiler contents, compile arguments, Rust library metadata and backend tools.
+After editing a self-contained source, mrustc runs again. If the resulting MIR is
+byte-identical to a cached version under the same source path, compiler, libraries,
+options and backend tools, the driver restores the object and crate list. For example,
+appending a comment can produce a `mrustc miss` followed by `mrustc-mir hit` in the log.
+The next unchanged build can hit the source cache directly.
+
 For modules, includes, environment macros, external crates and unfamiliar flags, the driver
 runs mrustc first and keys the backend object on the emitted MIR and dependency layouts.
 The linker always runs using the current crate objects. Requests to keep intermediates or
 report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
+
+On an object miss, the driver also looks up each reachable function in
+`$NFCXX_CACHE/mrustc/ssa`. A hit reuses the optimized SSA for the same Path B function,
+module layout, Ruby version and optimizer implementation. For example,
+`mrustc-ssa hits=107 misses=8` in the cache log means eight functions needed conversion
+and optimization. An object hit skips this step entirely.
+
+When the MIR changes and no object matches, the backend translates the dump again
+and recomputes reachability, global data, ABI layout and QBE output for the current
+module. The local cache has no eviction policy. Remove its `mrustc/ssa`
+subdirectory to reclaim the per-function storage.
+
+### Persistent compiler session on Linux
+
+Build the optional helper after `scripts/setup-mrustc.sh`. It uses GNU ld's
+`--wrap`, `nm` and the pinned compiler's build objects. Rebuild it whenever you
+rebuild mrustc. Start a session for one Rust 2021 program with
+
+```sh
+scripts/setup-mrustc-session.sh
+NFCXX_CACHE=build/cache NFCXX_LD=lld scripts/mrustc-session.rb main.rs -o build/main
+```
+
+Omit `NFCXX_LD=lld` if LLD is unavailable. Press Enter for the first build and
+again after each edit. Each line requests one build and prints `ok` or `failed`.
+Only run the output after `ok`. A failed build may leave the previous binary in
+place. End the session with Ctrl-D or close its input pipe.
+
+The parent preloads the serialized Rust metadata for core, alloc and std once.
+For a core library with no external dependencies it also resolves references
+inside core once, before the first request. The children skip only the two
+binding walks over that exact library. Other libraries and user code still
+go through binding on each compile. Run `tests/mrustc/run-monomir.sh --session`
+to compile the runtime fixtures as successive edits in a single session.
+
+On a cache miss it forks a child before parsing the current source. Each child
+uses private copies of the metadata and runs name resolution, type checking
+and MIR generation again. This isolates failed compiles from later edits.
+The session checks library metadata changes between requests. Restart after
+changing the toolchain. For other editions or extra flags use the ordinary driver.
 
 See [Rust compile and runtime measurements](mrustc-speed.md) for the comparison with Relax and rustc.
 

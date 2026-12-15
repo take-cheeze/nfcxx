@@ -1,7 +1,7 @@
-// EXIT: 3
-// DIAG: variadic pointer argument may name local storage
-// Limit: a pointer loaded from a global has unknown provenance to the checker, though no local address can be stored
-// there (the escape rule). Refused until loads through external memory are recorded as external.
+// EXIT: 0
+// DIAG: ok: local lifetime checks passed
+// A pointer loaded from a global is external memory: no local address can be stored there (the escape rule), so the
+// %s tail names no local storage.
 #include <stdio.h>
 static const char *msg = "hi";
 int main() {

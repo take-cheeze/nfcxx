@@ -48,6 +48,16 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
 fi
 
 compile_frontend() {
+  if [ -n "${NFCXX_MRUSTC_SESSION_DIR:-}" ]; then
+    local session=$NFCXX_MRUSTC_SESSION_DIR status
+    # The session passes its request and result pipes as descriptors 8 and 9.
+    if ! printf x >&8 || ! read -r status <&9 || [ "$status" != 0 ]; then
+      cat "$session/log" >&2
+      exit 1
+    fi
+    mv "$session/prog.mir" "$tmp/prog.mir"
+    return
+  fi
   # The program: mrustc writes the monomir dump (<out>.mir); the binary it also builds is not used.
   MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$tmp/prog" -L "$std" --edition 2021 \
     -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1 ||
@@ -64,7 +74,12 @@ compile_backend() {
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
   # the QBE text was before.
   sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1
-  "$root/scripts/pathb-ssa-build" -o "$tmp/prog.s" "$tmp/prog.ir" ||
+  local ssa=(ruby)
+  if [ -n "$cache_state" ]; then
+    export NFCXX_CACHE="$cache"
+    ssa+=(-r"$root/scripts/pathb-function-cache.rb")
+  fi
+  "${ssa[@]}" "$root/scripts/pathb-ssa-build" -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
   sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1   # Undo QBE escaping of hashed symbols.
   as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
@@ -76,6 +91,13 @@ if [ "$cache_state" != hit ]; then
   compile_frontend
   if [ "$cache_state" = frontend ]; then
     cache_state=$(ruby scripts/mrustc-cache.rb lookup "${cache_args[@]}") || cache_state=""
+  elif [ -n "$cache_state" ] && [ -f "$tmp/mir-context" ] &&
+       ruby --disable-gems scripts/mrustc-cache.rb probe "$cache" "$tmp"; then
+    if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
+      echo "mrustc-mir hit $cache_state $src" >>"$NFCXX_CACHE_LOG" || true
+    fi
+    ruby scripts/mrustc-cache.rb "$cache_state" "${cache_args[@]}" || true
+    cache_state=hit
   fi
 fi
 if [ "$cache_state" != hit ]; then

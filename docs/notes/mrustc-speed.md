@@ -1,5 +1,7 @@
 # Rust compile and runtime measurements
 
+See the [Rust and Relax roadmap](rust-relax-roadmap.md) for the remaining gaps and proposed targets.
+
 The workload in `tests/mrustc/speed.rs` runs unchanged through nfcxx, rustc and
 [Makepad Relax](https://github.com/makepad/relax/tree/044548143c2c52f8a9b96765ab65a630052bb6fc).
 It checks a dependent integer recurrence, a repeated slice reduction, and a dependent
@@ -79,3 +81,55 @@ The clearest build improvement was on repeated links with LLD. Relax still reach
 first line much sooner after edits. The native driver reloads and binds the standard library
 on each cache miss. Those phases and reuse across source edits are the next compile-time
 targets. The remaining slice gap makes vectorization worth testing separately.
+
+## Function reuse after edits
+
+A separate five-trial run used the default linker and commit `b6350ba50` as the
+`--baseline` above. Use these rows together since host load differed from the
+earlier run. Times are median milliseconds to first output.
+
+| Driver | Ready | Repeat | Edit |
+| --- | ---: | ---: | ---: |
+| Object cache only | 2051 | 256 | 2066 |
+| Object and function caches | 2089 | 313 | 1936 |
+| Relax | 300 | 26 | 65 |
+
+After the seed edit, 107 of 115 reachable functions reused optimized SSA. In four
+of five trials the edit finished sooner. The median fell by 6%. Cold and repeat
+medians increased in this sample. An unchanged object hit skips the function cache.
+
+To isolate backend work, retain both IR files with `MRUSTC_NFCC_KEEP=1`. For each
+pair, populate a fresh `NFCXX_CACHE` with the original IR and time the edited IR
+with and without the Ruby preload, alternating order. For example, with absolute
+paths to both retained files and `NFCXX_QBE` set to the built QBE executable, run
+
+```sh
+export NFCXX_CACHE=$(mktemp -d)
+ruby -r./scripts/pathb-function-cache.rb scripts/pathb-ssa-build -o original.s "$original"
+time ruby scripts/pathb-ssa-build -o clean.s "$edited"
+time ruby -r./scripts/pathb-function-cache.rb scripts/pathb-ssa-build -o incremental.s "$edited"
+cmp clean.s incremental.s
+```
+
+Across five pairs, median IR-to-assembly time fell from 514 to 447 ms (13%).
+All five assembly comparisons were byte-identical. This measurement excludes
+mrustc, MIR translation, the assembler and linking.
+
+## Persistent frontend
+
+After building the session helper, run the recovery test and benchmark with
+
+```sh
+NFCXX_LD=lld python3 tests/mrustc/run-session.py --trials 5
+```
+
+The script checks an unchanged build, recovery after a syntax error and an edit
+to an included file. It then warms independent caches with the same benchmark
+and alternates driver order over five seed edits. It times compilation through
+linking and checks all seven rounds of kernel results outside the timed region.
+
+On the shared Linux host the ordinary driver took a median 3279 ms and the
+session took 2529 ms (23% less). All five edits were faster in the session.
+Both drivers used LLD and function reuse. This comparison excludes the one-time
+session startup and preload. Host load varied between runs, so compare within
+this pair.

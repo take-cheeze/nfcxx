@@ -39,6 +39,9 @@ The C++ frontend also prints facts for storage that no declaration names:
 - A named local that no declaration statement introduces, such as a range-based for's variable,
   which the lowering initializes by assignment. It is declared at its first use and ends with
   that block.
+- The variable of an `if` or `switch` init-statement. EDG's lowering initializes it in a block of its
+  own that has no scope, so it ends with the enclosing block instead: it stays live through the
+  condition and every branch, and ends with the statement.
 - A variable-length array. EDG's lowering makes it an ordinary local pointer to storage from
   `__vla_alloc`, so it gets the facts of any local. Calls to `__vla_alloc` have no summary, so the
   function is still refused.
@@ -402,7 +405,8 @@ is derived from a loan of such a slot. Ranged pointers have these rules:
 - At a CFG join, different offsets from one array base widen to that base's ranged pointer. A
   pointer advanced in a loop, such as the iterators of a range-based `for`, therefore converges.
 
-Comparing pointers (`eq`, `ne`, `lt.u`, `le.u`, `gt.u`, `ge.u`) is allowed and yields no provenance.
+Comparing pointers (`eq`, `ne`, `lt.u`, `le.u`, `gt.u`, `ge.u`) is allowed and yields no provenance, and so is
+their element distance (`pdiff A B SIZE`), which reads no memory either (`tests/pathb-borrow/emitted/pdiff_*.cpp`).
 `(bounds IDX N)` evaluates its operands. The checker assumes a dynamic index stays inside its
 array: it proves temporal safety, not bounds. Path B's runtime `bounds` checks cover subscripts of
 arrays of known length, but not pointers advanced by other arithmetic. Pointer arithmetic on
@@ -655,7 +659,10 @@ destructor EDG's lowering calls an obligation of type `object`, which takes the 
   registered right after its `(decl)`. A temporary is registered right before the call that makes it: its
   complete-object constructor, or a function that returns a class through a first parameter (the
   lowering's form for a class with a non-trivial destructor). Whether a slot gets a destructor call is
-  known only at the end of the function, so the frontend keeps a registration only for slots that do.
+  known only at the end of the function, so the frontend keeps a registration only for slots that do. An object
+  that no call makes (a temporary whose constructor emits no code, such as the empty `allocator()` of a default
+  argument) is registered before its first use after each of its destructions, in the order of the text, so once
+  per loop iteration that destroys it. A use in a landing pad registers nothing: the pads only destroy live objects.
 
 The checker treats an object obligation as a C++ object's lifetime, not as Rust ownership:
 
@@ -663,9 +670,21 @@ The checker treats an object obligation as a C++ object's lifetime, not as Rust 
   no semantic layout is needed, and writes, aggregate copies, weak stores and dynamic-index stores into a
   live object do not change its state. Registering a live object is refused.
 - `drop-state` ends the object as an exclusive access, so a loan of it still live there is
-  `loan-conflict`. A destructor of a never-registered object, such as a temporary made on one branch of
-  `?:`, whose destructor EDG guards with a flag the checker does not correlate, is refused. A second
+  `loan-conflict`. A destructor that may run on a never-registered object is refused. A second
   destructor is `double-drop`.
+- A temporary made on one branch of `?:`, or in the right operand of `&&` or `||`, is destroyed after the
+  full expression only if it was made. EDG guards the destructor with an `int` flag: it stores 0 before the
+  expression, stores 1 in the arm that makes the temporary, and tests `(ne int (load int $F) 0)` around the
+  destructor. An `int` slot stored only with the constants 0 and 1, and named elsewhere only by loads, its
+  declaration and its scope end, is a guard flag. The checker tracks its value, and each arm of a test of it
+  knows that value. The flag's objects are the local slots named in the then arm of such a test. Where paths
+  with different values join, the checker keeps the objects' joined state and, beside it, their join over the
+  paths where the flag is 0 and over those where it is 1. The arm where the flag is v gets back the state of
+  the v paths. A statement or an unwind that changes the objects' state drops the two copies, and the arms
+  then see the joined state. The choice of objects affects only precision. The kept state is always that of
+  the paths with that value, so the destructor runs on an object made on every path where the flag is 1.
+  Setting the flag in an arm that makes nothing, setting it to 1 before the expression, or testing anything
+  but the flag is still refused.
 - After the destructor, the bytes read as dropped until the storage ends: a read through any pointer to
   the object is `use-after-drop`. A write is refused, because placement new could make a new object there
   and the checker cannot tell that from a store. A temporary made again in a loop reuses its storage: the
@@ -724,7 +743,12 @@ place. An argument that points only into external memory (a global, or a pointer
 checked without a summary, or a Rust string literal's static bytes) is accepted for `read`, `write` and `init`, as a load or store through it would be:
 that memory is not tracked and is not the caller's storage, so it overlaps no local argument, and `noescape`
 keeps argument pointers out of it. A returned alias into it is external memory. Under a verified summary it is
-`contract-not-closed`. `consume` and an argument that may be external or local are still refused
+`contract-not-closed`. A pointer loaded from external memory is external memory too (`stderr`, an entry of a global
+table, a pointer held where a pointer parameter points; `tests/pathb-borrow/calls/external_load_ok.ir`). This rests on
+the escape rule: checked code never stores a local's address into external memory (a store or copy of one is refused,
+`external_load_escape.ir`), and the contracts it calls are `noescape`. So the trust is the one external memory already
+carries: memory that unchecked code fills (libc's `stderr`, a caller's structure behind a parameter) holds no address of
+a checked frame's storage. A pointer loaded from local memory, an argument region or owned memory is not affected. `consume` and an argument that may be external or local are still refused
 (`calls/external_*.ir`). Read/read aliases are allowed; arguments
 whose ranges overlap and include mutation are refused before applying postconditions. Summaries do
 not prescribe ordering inside a callee, so an initializer cannot silently make a same-call reader
@@ -772,10 +796,23 @@ summary.
 
 A summary in an `--effects` file that the module cannot state, such as one over a `long double` in a module that
 never uses that type, is dropped. A call the module makes to such a function is refused at the call, as it would be
-with no file; a malformed file is still an error. A function that takes a pointer of unknown size (`memcpy`),
-is variadic (`printf`, which has a summary in `pathb-stdio.effects`, see "Variadic calls"), or keeps a pointer (`pthread_create`) has no such summary. Neither does one that returns
-storage of unknown provenance (`malloc`, `__errno_location`), since the checker cannot name what it returns. `sqrt` and the
-conversions are left out because they set `errno`, which is global. `strlen`, `strcmp`, `memcmp` and libstdc++'s
+with no file; a malformed file is still an error. A function that keeps a pointer (`pthread_create`), or takes one the
+contract forms cannot bound (`strtol`'s end pointer), has no summary. `fread` and `fwrite` count `size * n` bytes
+with `(counted-write T K M)` and `(counted T K M)` (see "Counted writes"). `time` writes
+through its argument unless it is null, so its argument is `(external long)`: a global or null is accepted, a local's
+address is not. A null pointer constant passes the memory-argument ABI check as a pointer. `exit` runs atexit
+handlers and static destructors, which reach only globals, so its summary is open. The guards of a function-local
+static (`__cxa_guard_acquire`, `__cxa_guard_release`, `__cxa_guard_abort`) take the guard, a global. `__cxa_atexit`
+registers a static object's destructor: the function, the object and the module handle must be external memory (a
+local's address is refused), and the summary is open, as the destructor runs at exit on globals. In the dynamic
+loader, `dlopen`, `dlsym`, `dlerror` and `dlclose` are open (`dlopen` runs the library's constructors), and their
+handles, symbol addresses and messages are external memory. `pathb-libc.effects` also describes scalar process and descriptor calls (`kill`, `getuid`, `close`, `dup2`),
+the `<ctype.h>` classifications and case mappings (which read the locale's constant tables, external memory),
+`clock_gettime` (an `init` of its `timespec`), the
+process and loader calls above, and `__errno_location` and `strerror`, whose results are external memory
+(`(external)`, as `operator new`'s: errno's thread-local slot and libc's message table hold no local address). `sqrt`
+and the conversions are left out because they set `errno`, which the checker does not model as a result of the call.
+Variadic functions (`printf`) have summaries in `pathb-stdio.effects` (see "Variadic calls"). `strlen`, `strcmp`, `strspn`, `strcspn`, `memcmp` and libstdc++'s
 throw helpers that take a `const char*` or no argument (`__throw_bad_array_new_length`, `__throw_bad_function_call`,
 `__throw_bad_cast`) have summaries in `scripts/pathb-string.effects`, under "String and counted reads" below. The
 driver's gate loads it with the runtime and libc files.
@@ -839,10 +876,180 @@ summary's `closed` is trusted for the state of the C++ runtime that they touch (
 Their argument is read as a string, and the exception keeps only a copy of it. This trust is the same as the trust in the
 `__cxa_*` calls the checker already recognizes, not a new kind.
 
-Not covered: `memcpy`, `strcpy` and other writes through an unknown extent, the variadic `printf` family, and a string read from a
+`pathb-string.effects` also describes `strncmp` and `memchr` (counted reads: every byte of the count must be initialized,
+though the callee may stop early), the searches `strchr`, `strrchr` and `strstr` (whose result is `(unknown)`, below),
+`atoi`, `atol`, `getenv` (an external result), and the system calls that read a path (`access`, `unlink`, `mkdir`,
+`open`), `read` and `write`. Byte copies and fills (`memcpy`, `memmove`, `memset`) are counted writes, below.
+
+Not covered: `strcpy`, `strcat` and other writes whose extent is not an argument, and a string read from a
 pointer the checker cannot name (a value returned by an uncontracted call). Those remain refused.
 
-### Variadic calls (`pathb-stdio.effects`)
+### System functions
+
+With `NFCXX_PATHB_BORROW=1` the C++ frontend marks a function declared in a system header (libstdc++, libc) with a
+`(system)` head. Such a function with a declared contract, the module's or an `--effects` file's, is trusted to
+keep it, as a callee without a body is: its body is not checked against the contract, no summary is inferred for
+it, and with `--emitted-only` the walk of emitted code does not enter it, so what only its body reaches is not
+checked either. A `(system)` function without a declared contract is inferred and checked as any other, and
+without `--emitted-only` every function is checked. First-party code never carries the head, so a contract never
+exempts its body (`tests/pathb-borrow/emitted/system_*.ir`).
+
+The point is libstdc++. Its bodies keep a pointer to the object's own inline buffer, walk external pointers and read
+pointers back from memory, which the checker does not model, so no summary can be verified for `std::string`'s
+constructors. What a program relies on is their contracts. `scripts/pathb-string.effects` states them for
+`std::string` (`__cxx11::basic_string<char>`): its constructors (and `operator+`, `substr` and `to_string`, which
+build their result through a leading pointer) initialize the whole object, the destructor and the mutators take it
+exclusively, the observers read it, `operator[]`, `c_str` and `data` return memory the object owns (an owned source),
+and `operator=`, `+=` and `append` return the object itself. A `std::string` program is then checked in full, and
+a `c_str()` pointer used after its string ends is `inactive-loan` (`tests/borrowck/cases/std_string*.cpp`). The
+trust is the contract's: a wrong contract of a system function is not detected.
+
+A class template's member has a symbol per `T`, so an `--effects` file may also hold templates:
+
+```text
+(system-effects "_ZNKSt6vectorI" "EixEm" (returns (owned 0 shared)) (nothrow) (args read value))
+```
+
+is the contract of every `(system)` function of the module whose name starts with the prefix and has the infix
+after it, with one mode per parameter and the function's own types: its result, a value parameter's type, a pointer
+parameter's pointee. An instance is a declared contract, trusted as any in the file is. A pointer argument after the
+first may be a copy the function keeps (a pushed element), so it must point to a scalar that is not a pointer, or be
+`external`; otherwise the function gets no contract from the template. `scripts/pathb-containers.effects` describes
+`std::vector<T>` (constructors, destructor, `size`, `empty`, `capacity`, `clear`, `reserve`, `resize`, `pop_back`,
+`push_back` of a scalar, and `operator[]`, `at`, `front`, `back` and `data`, which return memory the vector owns) and
+`std::unique_ptr<T>` (its constructor from a `new` result, which must be external, its destructor, and `get`,
+`operator->` and `operator*`, which return external memory: a use of the object after its `unique_ptr` ends is not
+detected). An element pointer used after a `push_back`, which may move the elements, is `loan-conflict`
+(`tests/borrowck/cases/vector_*.cpp`). An `external` argument may name a struct pointee: its bytes are not tracked.
+Vector iterators and a range-based `for` over a vector are described under "Iterators" below.
+
+Three template modes say more about an argument after the first:
+
+| Mode | Instance | Meaning |
+| --- | --- | --- |
+| `peek` | `read`, of any pointee | The function reads the argument and keeps nothing of it: a looked-up key. |
+| `copy` | `read` | The function keeps a copy of the argument's value: an inserted key, a copied container. |
+| `move` | `write` | The same, leaving the argument valid but unspecified: a moved-from key or container. |
+
+A `copy` or `move` argument is described only when the kept value holds no local address: a scalar that is not a
+pointer, a `std::string` (its copy owns its characters), or an object of the class itself (the first argument's type),
+whose contents get in only through these contracts and through its owned pointers, neither of which lets a local's
+address in. Any other pointee (a pointer key, a struct that holds one) gets no contract from the template, and its call
+is refused (`tests/pathb-borrow/system/template_{peek,copy_self,copy_pointer}.ir`).
+
+`scripts/pathb-stdlib.effects` uses them for `std::map`, `std::set`, `std::unordered_map` and `std::unordered_set`:
+constructors (default, copy, move), destructor, assignment, `size`, `empty`, `clear`, and `count`, `contains` and
+`erase` of a key (peek); `operator[]` (its key is a copy or a move) and `at` return the mapped value, a node the
+container owns (an owned source). A mapped-value pointer used after `clear` is `loan-conflict`, and after the map's
+scope `inactive-loan` (`tests/borrowck/cases/map_*.cpp`). The trust has two more parts than the vector's: the
+comparator, hasher and element members that these bodies run are not checked from here (libstdc++'s own on scalars and
+strings touch only the elements and the key; a user comparator that keeps a pointer to its key is outside the
+contract), and the tree's root node points back to the header inside the map object, which libstdc++ keeps right on a
+move. `find`, `lower_bound`, `begin`, `end`, `insert` and `emplace` return an iterator (or a pair holding one) by value,
+and have no contract here. The file also states `std::_Rb_tree_header`'s constructors and `_M_reset`,
+`char_traits<char>::length` and `compare` (std:: and `__gnu_cxx::`, as `strlen` and `memcmp`), and the exception
+classes of `<stdexcept>` (`runtime_error`, `logic_error` and their derived classes): a constructor from a `const char*`
+(cstr) or a `std::string` (read) initializes the object and keeps a copy of the characters, and the destructors (D1, and
+D2, which a derived class's destructor calls) release it. These live in `libstdc++.so`, so they are plain
+`call-effects`.
+
+An `--effects` file may hold several contracts of one function: the first one the module can state is used. Each
+exception constructor and destructor has two. The first takes the object as `init` (or `write`) of the class, which
+needs the class's layout; the frontend writes it only in a module that uses the class's members (one that derives a
+class from it, say). The second takes it as `external`, which a module without the layout can state: it accepts only
+memory no local reaches, which includes the exception object of a `throw` (`__cxa_allocate_exception`'s result, the
+runtime's storage, into which a store of a local address is refused). A local `std::runtime_error` is then refused in
+such a module (`tests/pathb-borrow/system/fallback_*.ir`).
+
+Not described: `std::function` (its constructor keeps a callable that may hold a local's address, a lambda capturing
+by reference, and `operator()` runs it with effects that no closed contract states) and `std::string_view` (its
+constructor keeps its pointer, and an `external` argument also takes memory a string owns, so `data()` could not
+honestly return external memory).
+
+A call argument that names the module's constant data directly (`(data "NAME" (const TYPE) ...)`, a string literal)
+is read without an access to external memory, so a body that passes a literal to a `cstr` argument still has a
+closed summary. Constant data holds no state a summary would have to describe
+(`tests/pathb-borrow/summaries/rodata_closed.ir`). A writable global stays external memory.
+
+### Counted writes
+
+Two argument effects describe bytes written through a pointer whose extent is the value of another argument:
+
+| Argument effect | Writes, through the pointer argument, without reading the old bytes |
+| --- | --- |
+| `(counted-init T K)` | exactly `n` elements of `T`, `n` being the value of argument `K` (`memcpy`, `memmove`, `memset`). |
+| `(counted-write T K)` | at most `n` elements, a prefix the checker does not know (`snprintf`, `read`). |
+
+`T` is a one-byte character type and `K` an integer `value` argument, as for `counted`. Any of the three counted
+forms may name two count arguments, `(counted T K M)`: the count is their product (`fread` writes at most `size * n`
+bytes, `fwrite` reads exactly that many). It is constant when both arguments are; otherwise it is dynamic. The extent is the one a `counted`
+read has: a constant count covers `n * sizeof(T)` bytes, which must lie within the object (a count past it is refused,
+`counted_init_overrun_refused.ir`), and a dynamic count covers the rest of the object or loan from the pointer. Every byte
+of the extent must allow a write: it must be live (`use-after-scope`), no active loan may overlap it (`loan-conflict`),
+and a shared loan grants none (`write-through-shared-loan`). Then:
+
+- A `counted-init` with a constant count initializes every byte of its width, padding included, as a store does: the
+  callee writes them all.
+- Any other counted write (a dynamic count, or a `counted-write`) is a weak update, as a store through a dynamic index
+  is: it initializes none of the bytes, since the checker cannot tell which ones the callee reached. Bytes already
+  initialized stay so. A read of one that was not is an `uninitialized` error (`counted_init_dynamic_weak.ir`,
+  `counted_write_uninit_error.ir`): write the buffer first (`char buf[64] = {}`), or use a constant count.
+- Either way the pointer values held in the extent become unknown: copied pointers keep no provenance.
+- A write over a drop obligation other than a C++ object is refused (`counted write into drop-obligated storage`,
+  `counted_init_drop_refused.ir`): it would replace or tear a value that is released later. A C++ object's bytes take
+  it as they take a store (EDG zeroes a value-initialized member with `memset` before its constructor runs), and a
+  write to a destroyed object is refused, as a store is. The checker does not keep a live object's invariants from raw
+  byte writes (`memset` over a `std::string` member), as it does not from a store through a cast pointer.
+- A destination that is a pointer into a dynamically indexed array, of unknown provenance, null, or several places is
+  refused. External and owned memory are accepted, as for `init`.
+
+The source of a copy is a `counted` read, so `memcpy` from bytes not all initialized is an `uninitialized` error
+(`counted_init_uninit_error.ir`, `tests/borrowck/cases/memcpy_uninit.cpp`), padding included. A copy whose ranges overlap
+is refused as any mutating call with overlapping arguments is, `memmove`'s included. When the destination is memory the
+checker does not track (external, owned, the exception object) or the caller's memory (an argument region), the call
+may copy what it reads there, so every pointer value held in the bytes a read argument covers must be external:
+otherwise the call is refused (`counted write into untracked memory may copy a local address`,
+`counted_init_escape_refused.ir`). That keeps the escape rule, on which external loads rely. A counted write is trusted
+at calls only: a module's definition is refused against it, as for `cstr` (`counted_init_defined_refused.ir`).
+
+`memcpy`, `memmove` and `memset` return their destination. The checker does not name that pointer again: an
+`(unknown)` result (the result type alone, then `(unknown)`) has unknown provenance, so it can be compared and stored in
+local memory, but an access through it, a store of it into external memory and a return of it are refused
+(`counted_init_result_refused.ir`). The searches use it as well: `strchr`'s result points into its argument at a
+position the checker does not know. Since an unknown result names no memory, only its pointer class is checked at a call,
+not its pointee (C++ declares `strchr` as returning `char*` or `const char*` by overload). A body is never checked
+against an `(unknown)` result. The checker, the QBE emitter and its oracle parse these forms alike
+(`tests/pathb-borrow/run.sh`).
+
+### Success conditions
+
+Some calls initialize their output only when they succeed: `stat` fills its struct when it returns 0, and `fread`
+writes `size * n` bytes when it reads all `n` items, the count it returns. A result source says when that is,
+as SAL's `_Success_` annotation does:
+
+| Result source | The call succeeded where |
+| --- | --- |
+| `(success zero)` | the integer result is 0 (`stat`, `lstat`, `fstat`) |
+| `(success arg K)` | the result equals integer value argument `K` (`fread`'s `n`) |
+
+The init and counted-init effects of such a call hold only where it succeeded. At the call, the bytes they
+initialized are put back as they were before it, the failure state, and the success state is kept aside. The call's
+result register then works like a guard flag (see "C++ destructors"): the flag `succ:%R` is unknown, and its two
+snapshots are the states of the success and failure paths. A test of the result, `(eq|ne T %R C)`, gives each arm its
+state. `C` is the constant 0 for `(success zero)`. For `(success arg K)` it is the same constant, or the same register,
+as the call's argument `K`. `fread(h, 1, 4, f) == 3` is not a success test, so the fourth byte stays unwritten
+(`success/fread_wrong_count.cpp`).
+
+`&&` and `||` lower to a register set in an arm, so a register keeps the success flags it implies where it is
+nonzero (`implies:%R`) and where it is zero (`impliesz:%R`). A constant 0 is never nonzero and a nonzero constant is
+never zero, so each implies anything there. A value set where a success flag is 1 implies that flag either way. A join
+keeps the flags both sides imply, and a side that is never so gives way. The then arm of a test of the register gets
+each flag implied where it is nonzero, and the else arm each flag implied where it is zero. After
+`if (stat(d, &st) != 0 || !S_ISDIR(st.st_mode)) return ...;` the struct is filled (`success/stat_or.cpp`). `fread(h, 1, n, f) == n && h[0] == 1` is checked, while the same read after `||`
+(`success/fread_or.cpp`) or with the result unused (`success/fread_unchecked.cpp`) is `uninitialized`. Any change to
+the snapshots' bytes drops them, as for a guard flag's object.
+
+### Variadic calls (`scripts/pathb-stdio.effects`)
 
 A variadic callee has a closed summary whose last argument is `(variadic)`, and whose fixed arguments are
 described as usual:
@@ -855,8 +1062,9 @@ described as usual:
 The call carries `(variadic N)` after its callee, N being its named arguments. N must equal the contract's
 fixed count (a mismatch is malformed IR), and a variadic contract needs the marker. `(external TYPE)` is a pointer
 the callee reads through whose extent the contract does not state, here printf's format. Only external memory
-qualifies: the pointer's origin must be exactly external (a literal, a global address, a parameter), so a local
-buffer, a pointer of unknown provenance, or one into an ended scope is refused. Its `TYPE` must be a scalar.
+qualifies: the pointer's origin must be exactly external (a literal, a global address, a parameter), or the exception
+object of a throw (the runtime's storage), so a local buffer, a pointer of unknown provenance, or one into an ended
+scope is refused. Its `TYPE` must be a scalar.
 
 Each tail argument (after the named ones) is checked by its IR type, which the frontend writes on the operand: a
 constant's `const` type, a register's `let` type, or a symbol's address, which is a pointer. The rule:
@@ -885,10 +1093,22 @@ access as `contract-not-closed`, so no closed summary is inferred for such a fun
 Trust assumption: a scalar tail is taken to hold no pointer. The checker does not model type punning through
 memory ("Typed loads, stores, and value transfers"), so an integer that a program reads from memory holding a
 local's address would escape the rule. A format that reads a scalar as a pointer is a type confusion, which the
-rule shares with every `value` contract. Whether that boundary is acceptable for printf is an open decision.
+rule shares with every `value` contract.
+
+The driver's gate loads `pathb-stdio.effects`. The scalar-tail assumption is the boundary every `value` contract
+already has, not a new kind of trust: reaching a local through a scalar takes both a pointer punned to an integer in
+memory and a format that disagrees with its argument, undefined behaviour that `-Wformat` reports for a literal format.
+Every other unsoundness is still refused: a local `%s` or `%n` tail, a local format. The file describes `printf`,
+`fprintf` (the stream is `(external void)`: `stderr` and `stdout` are loaded from globals, so they are external, see
+"Closed call-effect contracts"), `snprintf` (a `counted-write` of its buffer, see "Counted writes"; a buffer zeroed
+first stays initialized, `variadic/fprintf_stderr.cpp`, one that was not is an `uninitialized` read,
+`variadic/snprintf_uninit.cpp`, and a count past the buffer is refused, `variadic/snprintf_overrun.cpp`), `puts`,
+`fputs`, `putchar`, `fputc`, `fflush`, `perror`, `fopen` (an external result) and `fclose`. A use of a stream after
+`fclose` is not reported, as a use after `free` is not. A pointer loaded from a global is external, so it is accepted as
+a tail (`variadic/loaded_pointer.cpp`).
 
 Still refused: a defined variadic function (an `(ellipsis)` parameter), since its body reads a `va_list` the
-checker does not describe; a pointer loaded from memory, which is `unknown` even when it comes from a global; a
+checker does not describe; `vsnprintf` and the other `va_list` functions; a
 format held in a local buffer (the NUL-terminated extent needs the unsized-pointer contract, which is future
 work); a variadic callee reached through a pointer; and a variadic contract that returns an alias. A defined
 function is never checked against a variadic summary. An `external` argument of a defined function is external
@@ -910,7 +1130,8 @@ fresh allocation. At a call the result's provenance is external, so its accesses
 local's address into it is refused (the escape rule). `(external void)` takes only an external or null pointer, so
 deleting a local, or a pointer of unknown provenance, is refused at the call (`tests/pathb-borrow/heap/*.ir`). The
 heap itself is not modelled: a use after delete, a double delete and a leak are not reported. That is the trust the
-file carries. The gate loads it.
+file carries. The gate loads it. `malloc`, `calloc` and `realloc` return external memory with the same trust, and
+`free` and `realloc` take `(external void)`.
 
 A body checked against an `(external)` result must return only external pointers (`contract-return-mismatch:
 external memory`), so summary inference tries that result last for a pointer-returning function, and an allocator's
@@ -1013,6 +1234,11 @@ The bytes it reaches are not tracked, as for external memory: their initializati
 business. Pointer arithmetic stays in owned memory, a pointer loaded from it is unknown, and a store
 or copy of a pointer that is not external into it is refused, as it may escape a local address.
 A returned owned pointer whose owner is a local is `return-local-address` of the owner.
+An owned pointer may be passed to an `external` argument (a string's `_M_destroy` hands its buffer to
+`operator delete`): the owner's loan must be active, and exclusive for a `void` pointee, which the callee takes
+only to free. An owned pointer whose owner's scope or loan has ended is an error at the call
+(`tests/pathb-borrow/heap/owned_delete*.ir`). Summary inference offers `external` only for a scalar or `void`
+pointee, the only ones an external argument may name.
 
 A body checked against a contract with an owned source returns an owned pointer of that argument's
 region. A pointer the body loads from the region and did not store there would be unknown. For a
@@ -1020,9 +1246,244 @@ declared contract only (a module's or an `--effects` file's), it is taken as an 
 region instead: the contract states that the argument's stored pointers point into memory it owns,
 which is libstdc++'s invariant for `_M_p`. This is the trusted part of an owned contract. Summary
 inference never assumes it, since a pointer member may point anywhere, a local included
-(`tests/pathb-borrow/summaries/owned_field_not_inferred.ir`). `scripts/pathb-string.effects`
+(`tests/pathb-borrow/summaries/owned_field_not_inferred.ir`: the function gets no summary, so its caller is refused;
+checked without one, its parameter is external memory and the loaded pointer is external). `scripts/pathb-string.effects`
 declares `_M_data()` so. Inference then finds owned summaries for its callers that return its
 result, such as `data()` and `c_str()`, by verifying their bodies.
+
+### Iterators
+
+`std::vector<T>::begin()` returns a `__gnu_cxx::__normal_iterator`, a struct holding one pointer (`_M_current`) into
+the elements the vector owns, through the caller's buffer (`(sret ...)`). A returned alias names the result itself, so
+four forms describe where a pointer an argument holds points, and what a call does with it:
+
+```text
+(call-effects "begin" (returns void (into 0 0 (owned 1 exclusive))) (nothrow) (noescape) (closed)
+  (args (init (struct "It")) (addr (struct "Vec"))))
+(call-effects "end" (returns void (into 0 0 (owned 1 addr))) (nothrow) (noescape) (closed)
+  (args (init (struct "It")) (addr (struct "Vec"))))
+(call-effects "deref" (returns (ptr int) (loaded 0 0)) (nothrow) (noescape) (closed) (args (read (struct "It"))))
+(call-effects "next" (returns (ptr (struct "It")) (from-arg 0 0 exclusive)) (nothrow) (noescape) (closed)
+  (args (advance (struct "It"))))
+(call-effects "eq" (returns bool (uses 0 0) (uses 1 0)) (nothrow) (noescape) (closed)
+  (args (read (struct "It")) (read (struct "It"))))
+```
+
+- `(into K OFF SOURCE)`, after the result type of a void or scalar call: after the call, the pointer at byte `OFF`
+  of argument `K` (an `init`, `write` or `advance` argument whose type holds a pointer there, by its layout) points
+  into `SOURCE`. The pointer's provenance is set as a store of it would set it; into argument memory under a summary
+  it is `contract-escape`, as such a store is. `SOURCE` is an owned source of another argument, which takes a loan at
+  the call as an owned result does (an implicit loan `&CALLEE#N`), or a loaded one.
+- `(loaded K OFF)`, a result source or an `into` source: the object that the pointer stored at byte `OFF` of argument
+  `K` (a `read`, `write` or `advance` argument) points into, the pointer as it was before the call. It takes no loan:
+  the result keeps the stored pointer's own, so `*it` through an iterator from `begin()` keeps the vector's loan, needs
+  it live, and needs it exclusive to write. The pointer is moved within its object (C++ pointer arithmetic stays
+  there): external and owned memory stay so, a pointer into a local array becomes its ranged view, an unknown pointer
+  stays unknown, and any other local pointer is refused, as arithmetic on it is. A pointer stored in memory the checker
+  does not track is unknown. A loaded result has no other source.
+- `(uses K OFF)`, after the result type of a void or scalar call: the callee uses the pointer held at byte `OFF` of
+  argument `K` as a value (an iterator comparison compares it). It must not point into ended storage
+  (`use-after-scope`) or through an ended loan (`inactive-loan`), as a dereference must not, and its loans count as
+  used at the call. Nothing is accessed through it.
+- `(advance T)`, an argument effect: a `write` that moves each pointer wholly inside the value within the object it
+  points into, as `loaded` moves it (an iterator's `++`). The pointers keep their provenance instead of becoming
+  unknown, so the iterator still holds its vector's loan after `++`. It needs one place, as `init` does.
+- `(owned K addr)`, an owned source (of a result or of `into`) with an address-only kind. Its loan grants no access:
+  an access through a pointer of it is refused (`access through an address-only owned pointer`). Taking another loan
+  does not conflict with it, and taking it conflicts with nothing, but a mutation of its place (a `write` argument, a
+  store, a move, a destructor) conflicts with it while it is live, as with a shared loan.
+
+`scripts/pathb-containers.effects` gives `vector::begin()` and `cbegin()` an owned source under a shared loan for a
+const vector and an exclusive one otherwise, and `end()` and `cend()` an address-only one. A range-based `for` calls
+`begin()` and then `end()` on the same vector: an exclusive loan for each would conflict, and the end iterator is never
+dereferenced, only compared. With an address-only loan the pair coexists, a write through `*it` is checked against
+`begin()`'s exclusive loan, and a mutation of the vector while either iterator is still used (a `push_back` in the
+loop body) is `loan-conflict` (`tests/borrowck/cases/vector_iter_invalidate.cpp`). `*(v.end() - 1)` is refused;
+`back()` is the checked spelling. A non-const `begin()` and every `end()` take the vector as `addr` (they read only
+its `_M_start` or `_M_finish` pointer, which no loan of the elements excludes; an exclusive owned source needs an
+`addr` or `write` argument), so `end()` does not conflict with `begin()`'s exclusive loan either. The cost of `addr` is that an uninitialized vector is not reported there; a C++ vector is constructed before
+any call, and ended storage, a moved-out value and a destroyed object still are.
+
+The `__normal_iterator<P, C>` members get `operator*`, `operator->` and `operator[]` as loaded results, `++`, `--`,
+`+=` and `-=` as `advance`, the postfix forms, `+`, `-` and the constructors (from a pointer or another iterator) as
+`into` with a loaded source, `base()` as a shared alias of the iterator, and the comparisons and the difference of two
+iterators as `uses` of both. The comparisons are free function templates whose arguments are both iterators: a
+template's mode may be written `(MODE "PREFIX")`, which instantiates only for a pointee struct whose name starts with
+`PREFIX`. The author thereby states that the argument is such an object, which the function reads and does not keep,
+so it is not held to the rule for arguments after the first. An argument that a `loaded` source reads is not either:
+what the function keeps of it is described. A template's `(sret %N T)` parameter takes the mode `init`, and the rule's
+first argument is then the first other parameter.
+
+An implicit loan needs a direct place as its source. A range-based `for` reaches the vector through its `__range`
+temporary, a pointer slot stored once with `&v`; for an owned source, a register loaded from such a slot gets the loan
+of that place, and the call checks that the source is that place, refusing the call otherwise.
+
+Through a reference parameter (a region `*%N` with its loan) the call takes no loan of its own: the iterators hold
+`owned:*%N`, the parameter's loan. A mutation of the vector through that loan then could not conflict with it, so a
+mutation through a loan, or a child of it, ends the owned pointers that loan gave (they become pointers through an
+ended loan) when it overlaps the bytes of the owner they name. An owned pointer remembers that owner range, so
+`s.count++` inside a loop over `s.v` keeps the iterators; `s.v.push_back(1)` there ends them. A use of one afterwards is `inactive-loan`, and so is a comparison of one (`uses`). This also closes the
+same gap for every owned source, such as `data()` or `operator[]` through a reference: `int &a = v[0];
+v.push_back(1); return a;` in a function taking `std::vector<int> &v` was accepted before. The function gets no summary
+now, so its callers are refused (`tests/pathb-borrow/iterators/ref_owned_push.ir` reports it under a declared summary).
+
+These forms are trusted at calls only: a defined function is not checked against a contract with `into`, `loaded`,
+`uses`, `advance` or an address-only source, and summary inference never chooses them. The checker, the QBE emitter and
+its oracle parse them alike. Not covered: iterators of other containers (`std::string`'s `begin()` has no contract),
+`reverse_iterator`, the vector members that take iterators (`insert`, `erase`), and a first-party function that
+returns an iterator, which stores an owned pointer into its result buffer (`contract-escape`) and gets no summary.
+A comparison through an iterator held in memory the checker does not track (a heap object) is not checked.
+
+### Reference members
+
+A struct's reference member (`const std::vector<Tok> &t;` in a parser, `Unit &U;` in a code generator) is bound when the
+object is made and never rebound. With `NFCXX_PATHB_BORROW=1` the C++ frontend prints `(borrow-held (struct "N") OFF)`
+beside the struct's record for each one. A method then reaches what the member refers to. Without more, a pointer
+loaded from a member of `*this` has unknown provenance, and such a method gets no summary.
+
+A summary says which reference members a function reaches, and how:
+
+```
+(call-effects "_ZNK6Reader3eofEv" (returns bool (held 0 0 read)) (nothrow) (noescape) (closed)
+  (args (read (struct "Reader"))))
+```
+
+`(held K OFF MODE)`: the object that the reference member at byte OFF of argument K refers to is read (`read`) or
+written (`write`). Argument K must be a `read` or `write` argument whose type has a reference member at OFF, at any
+depth. A member of `const` type is only read.
+
+Under such a summary the object is a region of the body too, named `*%N@OFF`, like an argument's (see "Verified callee
+summaries"). It is the caller's memory, reached through a loan that lasts the whole call, shared for `read` and
+exclusive for `write`. A pointer loaded from the member is that loan. Accesses through it are checked as accesses to an
+argument region are. Its address cannot escape: a store of it into argument memory is `contract-escape`, and a return
+of it is `contract-return-mismatch`. The body never rebinds the member: a store, a copy or a counted write over a
+reference member of argument memory is refused.
+
+The caller checks the access at the call, as it checks an argument of that mode, through the pointer the member holds
+there:
+- a local place: its loan must be live (and exclusive for a write), and its bytes initialized;
+- memory a place owns (a vector's element): its owner's loan must be live, and exclusive for a write;
+- external memory: an access to external memory.
+
+The object takes part in the check for overlapping arguments, so `f(&g, &u)` with `g.U` bound to `u` is refused when
+either is mutated. A member whose pointer the checker does not know is refused: one bound in a constructor (an `init`
+argument), or a member of memory the checker does not track. A `write` call keeps the pointers the object's reference
+members hold, since the callee does not rebind them.
+
+Summary inference offers every reference member of a `read` or `write` argument: `read` for a `const` member, else
+`write`. After a body verifies, the summary keeps the members the body reaches, each `write` only if the body writes
+that object, and is verified again. Fixtures: `tests/pathb-borrow/members/held_*.cpp`, and `declared.ir`, which
+the checker, the QBE emitter and its oracle parse alike.
+
+A constructor binds them (see "Pointer members" below): its object is an `init` argument, whose reference members it
+may store, each to what an `into` effect of its summary names.
+
+Not covered: a function that returns a pointer into a member's object; a reference member of a member's object (only
+one level is a region); and access through a pointer member, which may be null or rebound.
+
+### Pointer members
+
+Three summary forms describe the pointer that a member holds, and are checked against bodies as well as trusted at
+calls (`tests/pathb-borrow/summaries/loaded_*.ir`, `tests/pathb-borrow/members/bind_*.cpp`):
+
+```
+(call-effects "get" (returns (ptr char) (loaded 0 0)) (nothrow) (noescape) (closed) (args (read (struct "Box"))))
+(call-effects "It::It(const It&)" (returns void (into 0 0 (loaded 1 0)) (into 0 8 (loaded 1 8))) (nothrow) (noescape)
+  (closed) (args (init (struct "It")) (read (struct "It"))))
+(call-effects "Reader::Reader(const Buf&)" (returns void (into 0 0 (from-arg 1 0 shared))) (nothrow) (noescape)
+  (closed) (args (init (struct "Reader")) (addr (struct "Buf"))))
+```
+
+- A getter returns the pointer an argument holds: `(loaded K OFF)` (see "Iterators"). The caller gets back what it
+  stored there, so a getter of a member bound to a local gives that local's address, and its use after the local's
+  scope is `use-after-scope`. A pointer member of a union is a loaded source too: a scalar stored over it leaves the
+  caller's pointer unknown.
+- A copy constructor copies the pointers: `(into K OFF (loaded J OFF))` for each pointer member. A container's
+  `begin()` copies those of the iterator it holds at byte BASE: `(into K OFF (loaded J BASE+OFF))`.
+- A constructor binds a member to an argument: `(into K OFF (from-arg J OFF2 KIND))`, the address of byte OFF2 of
+  argument J. The caller lends that place (an implicit loan, as for a returned alias) for as long as the object holds
+  the pointer: a write to the place while the object is still used is `loan-conflict`, as is an exclusive binding
+  while a shared one is in use. `KIND` is `exclusive`, or `shared` for a pointer to `const`. The member's pointee type
+  gives the loan's width.
+
+In the body, the object a loaded source points to is an address-only region named `*%N@OFF`: the pointer stored at
+the source on entry is its loan, and a store or a call that writes those bytes replaces it. A returned pointer that
+still carries the loan is the stored pointer, moved within its object; any other is `contract-return-mismatch`. The
+body may not access the object (`contract-address-only`), since the summary grants no access there. Passed on to
+another loaded source, the loan stays as it is: only which object it names is checked. On every return,
+the pointer at an into effect's destination must be the one it names (`contract-into-mismatch`), and storing it there
+is not `contract-escape`. An init argument's reference members may be stored, to what its into effects name; those of
+any other argument region are never rebound.
+
+A loaded source may be exact, `(loaded K OFF exact)`: the pointer itself, not moved within its object. This is like
+`__single` in Clang's `-fbounds-safety` or Checked C's `_Ptr<T>`. The body's pointer must carry the loaded region's
+loan, not a view of it that pointer arithmetic made (`summaries/loaded_moved_exact.ir`). The caller keeps the pointer
+it stored as it is, so it need not point into a local array (`members/exact_single.cpp`). A moved source makes it a
+ranged view, which needs one. Inference makes every loaded source of a verified summary exact if the body still
+verifies (`summaries/loaded_moved.ir` does not).
+
+Summary inference tries a loaded result for each pointer member of each argument, after the from-arg and owned
+sources. It tries into effects for a function returning no pointer whose body does not verify otherwise: every
+pointer member copied from another argument of the same type, or from an object of that type within one (an
+iterator's copy constructor, `deque::begin()`), then every member
+whose pointee is the type of exactly one other argument bound to it (a constructor). It also offers `external` for a
+struct pointee, so a function that stores its argument into an external field (`Value::object(Tag, GCObject *)`)
+takes that argument as external memory. That argument is blamed alone before others the same store makes fail (the
+result it is copied into). For two writable arguments of one struct type, it tries a swap: each
+takes the pointer members the other held on entry (`_Vector_impl_data::_M_swap_data`, `vector::swap`). The write to
+both arguments invalidates every pointer taken into either before the call, so the swapped owners cannot leave one
+behind. When the only errors left are `contract-into-mismatch`, the into effects whose destination
+held another pointer at a return are dropped and the rest tried again. A move constructor, for example, copies one
+member from its source and resets another. Those errors blame no argument's mode.
+
+Not covered: a constructor that binds a pointer member to an element (`It(int *p) : cur(p)`): its width is the
+element's, not the array's; and an into effect of an owned source is trusted at calls only. A constructor that leaves
+a member uninitialized (an implicit one, for a struct with an `int` and a member with a constructor) gets a `write`
+summary, not `init`, so its caller must initialize the object first (`Range r{3, It()}` does).
+
+### External fields
+
+`[[nfcxx::external]]` on a pointer member says the member holds external memory only: a garbage-collected object, a
+heap object no local owns. The EDG patch in `3rd/edg` takes the attribute on a nonstatic data member. The frontend
+prints `(borrow-external (struct "N") OFF)` beside the struct's record for the member, also for a member of a union
+member, at the union's offset:
+
+```cpp
+struct Value {
+  unsigned char t;
+  union { int64_t i; double d; [[nfcxx::external]] GCObject *o; };
+};
+```
+
+A pointer loaded from the field is external memory, also from argument memory. So `Value::s()`, which returns
+`reinterpret_cast<String *>(o)`, has the summary `(returns (ptr (struct "String")) (external))`. The checker enforces
+the mark on every write that can reach the field:
+- a pointer stored into the field must be external memory (or null); a local's address is `external-field`, and one of
+  unknown provenance is refused;
+- a copy into the field must come from memory the checker does not track (which holds no local address), from an
+  external field of the source's own type, or carry an external pointer;
+- a counted write (`memcpy`) over the field is refused.
+
+The mark goes by the storage's own type: a buffer of another type cast to the marked struct holds no external field.
+Scalar members of the union (the `int64_t`) can hold no local address either, since a pointer-to-integer conversion is
+refused. Fixtures: `tests/pathb-borrow/members/external_*.cpp`.
+
+Code that other compilers also build spells the attribute through a macro that `__has_cpp_attribute(nfcxx::external)`
+enables, so gcc and clang see nothing and warn about nothing (`NFCAST_EXTERNAL` on `Value::o` in `lib/ast/nfcast.hpp`).
+A function that stores its pointer argument into the field takes that argument as `external` (see "Pointer members"),
+and its callers can pass no local's address.
+
+### Open summaries
+
+A summary is `(closed)` or `(open)`. `(closed)` promises no access outside the argument regions. `(open)` allows
+accesses to external memory as well: globals, the objects that external pointers reach (`o->gctype` through an external
+field), and `stderr`'s buffer through `fprintf`.
+
+External memory holds no local address (the escape rule), and accesses to it are not tracked, so a caller checks an
+open callee as it checks a closed one. A closed summary's body reports any access to external memory as
+`contract-not-closed`. Summary inference retries such a body as `(open)`. The checker, the QBE emitter and its oracle
+accept both forms. The `closed` in the destructor reasoning under "Throwing calls" concerns local storage only, which an
+open destructor does not touch either.
 
 ## Verified callee summaries
 
@@ -1052,7 +1513,7 @@ argument does not track the drop obligations of its caller.
 
 The other promises are checked as follows:
 
-- `closed`: any load or store through external storage, such as a global, is `contract-not-closed`.
+- `closed`: any load or store through external storage, such as a global, is `contract-not-closed` (an `(open)` summary allows it, see "Open summaries").
   Pointer values loaded from argument memory have unknown provenance and are refused when used.
 - `noescape`: storing a local, argument, or loan-derived pointer into argument memory is
   `contract-escape`. Storing a pointer of unknown provenance there is refused. Returning an
@@ -1194,6 +1655,11 @@ inferred mode fell from 8416 to 6152, and to 759 among emitted functions. The le
 a call without a contract: mostly a module function that gets no summary, because a parameter points to a
 struct with no layout record (`std::string`, `void *`), it touches globals, or its body is refused.
 
+A `switch` is a branch to each of its `(case C)` and `(default)` markers, at any depth of its body's blocks (a
+nested switch's markers are its own), and to the statement after it when it has no default. The checker does not
+follow which case the value selects, so every entry is checked, as both arms of an `if` are. `break` leaves the
+switch, and a case without one falls through into the next (`tests/pathb-borrow/emitted/switch_*.cpp`).
+
 `(set %N OPERAND)`, which lowers `?:`, `&&` and `||`, reassigns a register. A pointer register
 assigned on each branch carries the union of their provenance. `(null PTR)` has no provenance, so
 it adds nothing at a join, and a value that can only be null cannot be dereferenced.
@@ -1225,7 +1691,7 @@ and external stores. Unknown instructions are
 refused. Escapes never establish initialization. Unannotated functions are refused rather than
 silently checked using function-wide storage lifetimes.
 
-Full Rust move semantics, container invalidation, interior mutability beyond state-preserving writes
+Full Rust move semantics, container invalidation beyond the vector contracts ("Iterators"), interior mutability beyond state-preserving writes
 ("Interior mutability") and cross-function region inference are not implemented. Exception handling is checked
 through EDG's `try` protocol ("try and catch"), not through cleanup edges of its own.
 `rref-arg` does not mean that an ordinary C++ moved-from value is dead. C++ destructors end objects
@@ -1312,7 +1778,9 @@ after its scope reports `use-after-scope`.
 loan ends: `raii_ok.cpp` (locals at exits, temporaries in a loop, a class result, a reference-bound
 temporary, a moved-from object, a caught throw) is accepted and runs natively; a pointer into a destroyed
 temporary, a loan live at a temporary's destruction, a read after an explicit destructor, a write after it,
-a conditional temporary, and a temporary live at a caught throw are reported or refused. Without the drop
+and a temporary live at a caught throw are reported or refused; a conditional temporary under its guard flag is
+accepted, also with the flag set before the object is made. Three mutations of its IR are refused: the flag set in
+the other arm, set to 1 before the expression, or the condition tested instead of the flag. Without the drop
 facts the dangling temporary is accepted, with identical QBE. The `drops/object_*.ir` fixtures and
 `throws/live_object_ok.ir` cover each rule of object obligations, and `tests/mruby/pathb-edge/object_drop_facts.ir`
 their erasure. The fixtures in `tests/pathb-borrow/eh` cover push and
@@ -1321,6 +1789,10 @@ scalar and escaping stores to globals.
 `contracts/const_alias.cpp` infers a shared summary for a `const int *` result. A variant that
 writes the source while holding the result reports `loan-conflict`. The fixtures
 `returned/const_*.ir` cover the shared, conflicting, and refused exclusive forms.
+Iterator fixtures in `tests/pathb-borrow/iterators` cover each form of "Iterators" on a toy vector, with the emitter
+and its oracle parsing every module alike, and lowered C++ through `scripts/pathb-containers.effects`: a range-based
+`for` (const and not) and iterator loops, a `push_back` in the loop, an iterator used after its vector's scope, and
+`*(end() - 1)`.
 Array-indexing fixtures in `tests/pathb-borrow/index` cover dynamic reads, weak writes, loans and
 shared loans of arrays, use after scope, and refusals. The C++ cases `cpp/array_*.cpp` check a
 range-based `for`, an indexed loop, an uninitialized element, and a dangling array pointer.
@@ -1337,7 +1809,7 @@ alongside the stage 1/2 tests.
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
-summaries, the runtime, libc, string and heap effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
+summaries, the runtime, libc, string, heap, stdio, container and stdlib effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
 exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
 user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
 `--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.
@@ -1359,4 +1831,4 @@ user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The 
   gcc unchecked), and `--cache`, which the driver refuses with the flag.
 
 `tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, unchecked-attribute
-and refusal-does-not-hide-error cases.
+and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`memcpy_ok.cpp`, `memcpy_uninit.cpp`).

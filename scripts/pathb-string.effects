@@ -1,11 +1,18 @@
 ; Trusted call-effects summaries of C string and memory functions, and of libstdc++'s noreturn helpers that take a
-; const char* or no argument (for scripts/pathb-borrowck.rb --effects). Each one reads through its pointer arguments only, and writes
-; none: strlen, strcmp and memcmp read a NUL-terminated string or a count of bytes, which the cstr and counted effects
-; describe (see docs/notes/pathb-borrowck.md, "String and counted reads"). The trust is in the extent: the callee
+; const char* or no argument (for scripts/pathb-borrowck.rb --effects). Each one reads through its pointer arguments only,
+; and writes only through a counted-init or counted-write argument (memcpy, memset; see the end): strlen, strcmp and
+; memcmp read a NUL-terminated string or a count of bytes, which the cstr and counted effects describe
+; (see docs/notes/pathb-borrowck.md, "String and counted reads"). The trust is in the extent: the callee
 ; stops at a terminator, or reads the count, that lies within the object the pointer names. The checker covers
 ; every byte that may be read, and does not verify that bound.
 (call-effects "strlen" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char)))
+; getenv reads its NUL-terminated name and returns a pointer into the environment, which is external memory: no checked
+; code stores a local address there (the escape rule; putenv has no summary). It reads environ, a hidden global, which
+; holds no local address for the same reason, so the summary is closed for the checker's purposes, as printf's is.
+(call-effects "getenv" (returns (ptr char) (external)) (nothrow) (noescape) (closed) (args (cstr char)))
 (call-effects "strcmp" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
+(call-effects "strspn" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
+(call-effects "strcspn" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
 (call-effects "memcmp" (returns int) (nothrow) (noescape) (closed) (args (counted unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
 ; libstdc++'s [[noreturn]] throwers. Each builds its exception from a copy of the string (not a pointer to it), so
 ; nothing it keeps aliases the argument. They throw, and touch the runtime's exception state, which the checker models
@@ -29,3 +36,102 @@
 ; or its heap allocation, so it keeps the string borrowed and its accesses are not tracked (an owned source). The body
 ; returns the stored _M_dataplus._M_p, which the checker trusts to point there: that is libstdc++'s invariant.
 (call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7_M_dataEv" (returns (ptr char) (owned 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+
+; std::string's API (libstdc++'s __cxx11::basic_string<char>), for the callers in a program. These functions are
+; declared in a system header, so the checker trusts these contracts instead of checking their bodies (the (system)
+; head; docs/notes/pathb-borrowck.md, "System functions"). The bodies keep a pointer to the object's own inline
+; buffer and walk external pointers, which the checker does not model. What a caller relies on:
+; - a constructor (C1/C2, and an operator+ or substr or to_string, which build their result through a leading
+;   pointer) initializes the whole object (init); its other string arguments are read, a moved-from one written;
+; - a destructor (D1/D2) and a mutator take the object exclusively (write); an observer reads it (read);
+; - operator[], c_str and data return a pointer into the buffer the object owns (owned 0), valid while the loan
+;   of the object lasts; operator=, += and append return the object itself (from-arg 0 0 exclusive);
+; - a const char* argument is read through its NUL (cstr), or its count (counted); nothing is kept (noescape).
+; The allocator argument is only passed on (addr). Allocation may throw (bad_alloc, length_error, out_of_range).
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1ERKS3_" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (addr (struct "_ZSaIcE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1IS3_EEPKcRKS3_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char) (addr (struct "_ZSaIcE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1ERKS4_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1EOS4_" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC2Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC2ERKS3_" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (addr (struct "_ZSaIcE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC2IS3_EEPKcRKS3_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char) (addr (struct "_ZSaIcE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC2ERKS4_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC2EOS4_" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEaSERKS4_" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEaSEOS4_" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEaSEPKc" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEpLERKS4_" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEpLEPKc" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEpLEc" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value char)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6appendERKS4_" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6appendEPKc" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6appendEPKcm" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (counted char 2) (value unsigned_long)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9push_backEc" (returns void) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value char)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE5clearEv" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7reserveEm" (returns void) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6resizeEm" (returns void) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6resizeEmc" (returns void) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long) (value char)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEixEm" (returns (ptr char) (owned 0 exclusive)) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long)))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEixEm" (returns (ptr (const char)) (owned 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long)))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4sizeEv" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6lengthEv" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE5emptyEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE5c_strEv" (returns (ptr (const char)) (owned 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4dataEv" (returns (ptr (const char)) (owned 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6substrEmm" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long) (value unsigned_long)))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEcm" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value char) (value unsigned_long)))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcm" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char) (value unsigned_long)))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findERKS4_m" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long)))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE5rfindEPKcm" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char) (value unsigned_long)))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE5rfindEcm" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value char) (value unsigned_long)))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareEPKc" (returns int) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char)))
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE7compareERKS4_" (returns int) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_RKS8_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EERKS8_PKS5_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char)))
+(call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EERKS8_SA_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZSteqIcSt11char_traitsIcESaIcEEbRKNSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char)))
+(call-effects "_ZNSt7__cxx119to_stringEi" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value int)))
+(call-effects "_ZNSt7__cxx119to_stringEj" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_int)))
+(call-effects "_ZNSt7__cxx119to_stringEl" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value long)))
+(call-effects "_ZNSt7__cxx119to_stringEm" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long)))
+(call-effects "_ZNSt7__cxx119to_stringEx" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value long_long)))
+(call-effects "_ZNSt7__cxx119to_stringEy" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long_long)))
+(call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EEOS8_PKS5_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char)))
+(call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EEOS8_RKS8_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EEOS8_S5_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value char)))
+(call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EEOS8_S9_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_OS8_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EERKS8_OS8_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EERKS8_S5_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value char)))
+; Byte copies and fills (docs/notes/pathb-borrowck.md, "Counted writes"). The destination is written, not read: memcpy,
+; memmove and memset write exactly n bytes (counted-init), and the source is read as n bytes (counted). A constant n
+; initializes the destination's bytes; a dynamic one is a weak update that initializes none. The result is the
+; destination pointer, which the checker does not name again: its provenance is unknown, so an access through it is
+; refused (use the destination). Overlapping local ranges are refused, memmove's included. The trust is the bound: the
+; callee writes and reads n bytes within the objects the pointers name.
+(call-effects "memcpy" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
+(call-effects "memmove" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
+(call-effects "memset" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 2) (value int) (value unsigned_long)))
+; Searches and bounded comparisons. They stop early (at a match, a difference or a terminator), so the checker covers
+; the whole count: every byte of it must be initialized. A search's result points into its argument at a position the
+; checker does not know, so it is unknown: it may be compared (with null), not accessed.
+(call-effects "strncmp" (returns int) (nothrow) (noescape) (closed) (args (counted char 2) (counted char 2) (value unsigned_long)))
+(call-effects "memchr" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted unsigned_char 2) (value int) (value unsigned_long)))
+(call-effects "strchr" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (cstr char) (value int)))
+(call-effects "strrchr" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (cstr char) (value int)))
+(call-effects "strstr" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
+; Conversions and system calls that read a path or a number as a NUL-terminated string. Each one touches the file
+; system or the environment, state outside every checked frame that holds no local address, so it is closed for the
+; checker's purposes (as printf's stdout is). (getenv is above.)
+(call-effects "atoi" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "atol" (returns long) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "access" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (value int)))
+(call-effects "unlink" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "mkdir" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (value unsigned_int)))
+(call-effects "open" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (value int) (variadic)))
+; read writes at most n bytes (counted-write: a weak update), write reads n.
+(call-effects "read" (returns long) (nothrow) (noescape) (closed) (args (value int) (counted-write unsigned_char 2) (value unsigned_long)))
+(call-effects "write" (returns long) (nothrow) (noescape) (closed) (args (value int) (counted unsigned_char 2) (value unsigned_long)))

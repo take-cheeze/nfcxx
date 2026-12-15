@@ -1,0 +1,15 @@
+(ir-module "loaded" (layout (pointer 8) (int 4)))
+; A getter of a pointer member returns the pointer the caller stored there: summary inference finds (loaded 0 0),
+; and the caller gets the address of its own array back.
+(borrow-layout (struct "Box") 16 8 (field "p" 0 (ptr char)) (field "q" 8 (ptr char)))
+(function "get" (ret (ptr char)) (params (param %0 "b" (ptr (struct "Box"))))
+(decl %0 param) (let %1 (ptr char) (load (ptr char) %0)) (return %1))
+(function "use" (ret char) (params)
+(slot "b" (struct "Box") 16 8) (slot "c" (array 4 char) 4 1)
+(decl $"b" val) (zero-fill 16 $"b")
+(decl $"c" val) (zero-fill 4 $"c")
+(store (ptr char) $"b" $"c")
+(let %0 (ptr char) (call (ptr char) &"get" $"b"))
+(let %1 char (load char %0))
+(scope-end $"c")
+(scope-end $"b") (return %1))

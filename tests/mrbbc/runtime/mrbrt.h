@@ -201,7 +201,8 @@ void mrbbc_rc_after_call(void *slot, MRBBC_WORD old);
 void mrbbc_rc_after_ret(void *slot, MRBBC_WORD old);
 #endif
 /* The arena of the native methods (mruby_compat, a counting runtime): keep takes the count a runtime call gave a value in a C
- * local; restore releases the values kept since save. Without counting they do nothing. */
+ * local; restore releases the values kept since save. Without counting, under the precise roots, a kept value is a root until
+ * the restore (mruby's GC arena); under the conservative collector they do nothing. */
 void mrbbc_arena_keep(const MV *v);
 long mrbbc_arena_save(void);
 void mrbbc_arena_restore(long n);
@@ -267,8 +268,8 @@ void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, lon
 /* Constants as nodes of the static data (the lowering's CONST_ROM): table holds n MConst records of the given stride and
  * field offsets (a runtime of another layout takes none of them), each linked in place by the set of its constant
  * (mrbbc_setconst_rom, the lit run's SETCONST_ROM ops) when the class's list is the one it follows and the value is its. */
-void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off);
-void mrbbc_setconst_rom(const MV *target, int name, const MV *val, long node);
+void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off, const long *layout);
+void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node);
 /* the opcodes of mrbbc_lit_run (the lowering's lit_run writes them) */
 enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL, MRBBC_LIT_TRUE, MRBBC_LIT_FALSE, MRBBC_LIT_STR,
        MRBBC_LIT_FSTR, MRBBC_LIT_MOVE, MRBBC_LIT_HASH, MRBBC_LIT_ARRAY, MRBBC_LIT_ARYPUSH, MRBBC_LIT_HASHADD,
@@ -281,6 +282,10 @@ void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min
 int mrbbc_find(const MV *self, const char *name, long argc, long kw);
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_send_self(const MV *self, const MV *recv, const char *name, long argc, long kw);
+/* A shared send site's lookup (--shared-dispatch without inline caches): finder 0 is mrbbc_find_any's of recv, 1
+ * mrbbc_find_send_self's, any other mrbbc_find's of self. name is the site's static string. -DMRBBC_SEND_CACHE=entries keeps
+ * each answer in a table of that many send inline caches keyed by the receiver's class and name (none by default). */
+int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_init(const MV *obj, long argc, long kw);
 /* SUPER: the method of the superclass of the class method number `method` is defined in, called on self (the name is
  * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
@@ -902,7 +907,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
  * tr_s and tr_s!, Array#zip and transpose, File.extname, File.basename, and sub! and gsub! with a String replacement; dig of
  * a Hash or an Array, Array#at, Hash#except, slice (a Hash's keys, an Array's or a String's [] of one or two), values_at,
  * !~, has_key? and member? of a Hash, Array#flatten! and compact!, Array#intersect?, one? and all? without a block,
- * Hash#to_hash, String#lines and ceil. A negative nargs is a splat: args[0] is the Array of the arguments. */
+ * Hash#to_hash, String#lines, ceil and reverse!. A negative nargs is a splat: args[0] is the Array of the arguments. */
 enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, MRBBC_X_UNSHIFT, MRBBC_X_UNSHIFT_SPLAT, MRBBC_X_TR,
                        MRBBC_X_TR_BANG, MRBBC_X_TR_S, MRBBC_X_TR_S_BANG, MRBBC_X_ZIP, MRBBC_X_TRANSPOSE, MRBBC_X_EXTNAME,
                        MRBBC_X_BASENAME, MRBBC_X_SUB_BANG, MRBBC_X_GSUB_BANG, MRBBC_X_GREP, MRBBC_X_GREP_V, MRBBC_X_FILL,
@@ -910,7 +915,7 @@ enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, 
                        MRBBC_X_STEP, MRBBC_X_INJECT, MRBBC_X_REDUCE, MRBBC_X_DIG, MRBBC_X_AT, MRBBC_X_EXCEPT, MRBBC_X_SLICE,
                        MRBBC_X_VALUES_AT, MRBBC_X_NOT_MATCH, MRBBC_X_HAS_KEY, MRBBC_X_MEMBER, MRBBC_X_FLATTEN_BANG,
                        MRBBC_X_COMPACT_BANG, MRBBC_X_INTERSECT_P, MRBBC_X_ONE_P, MRBBC_X_ALL_P, MRBBC_X_TO_HASH, MRBBC_X_LINES,
-                       MRBBC_X_CEIL, MRBBC_X_CONCAT, MRBBC_X_INSERT, MRBBC_X_PRODUCT };
+                       MRBBC_X_CEIL, MRBBC_X_CONCAT, MRBBC_X_INSERT, MRBBC_X_PRODUCT, MRBBC_X_REVERSE_BANG };
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 /* Kernel#Complex(a[, b]) of the arguments argv[1..argc] (argv[0] is self): a Complex of Integer or Float parts. */
 void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);

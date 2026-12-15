@@ -1,0 +1,7 @@
+(ir-module "loaded" (layout (pointer 8) (int 4)))
+; A declared exact loaded result, (loaded 0 0 exact), must be the stored pointer itself: this getter returns it moved
+; one element on, a view of the loan, so the body does not match its summary.
+(borrow-layout (struct "Box") 16 8 (field "p" 0 (ptr char)) (field "q" 8 (ptr char)))
+(call-effects "get" (returns (ptr char) (loaded 0 0 exact)) (nothrow) (noescape) (closed) (args (read (struct "Box"))))
+(function "get" (ret (ptr char)) (params (param %0 "b" (ptr (struct "Box"))))
+(decl %0 param) (let %1 (ptr char) (load (ptr char) %0)) (let %2 (ptr char) (offset %1 1)) (return %2))

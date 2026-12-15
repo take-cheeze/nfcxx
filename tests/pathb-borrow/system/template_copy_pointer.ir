@@ -1,0 +1,14 @@
+(ir-module "system" (layout (pointer 8) (int 4)))
+; take(const Pair&) keeps a copy of a Pair, which holds a pointer (a local's address here): the copy template gives it
+; no contract, so its call is refused.
+(borrow-layout (struct "BoxI") 8 8 (field "p" 0 (ptr int)))
+(borrow-layout (struct "Pair") 8 8 (field "q" 0 (ptr int)))
+(function "_ZN3BoxIiE4takeERK4Pair" (ret void) (params (param %0 "this" (ptr (struct "BoxI"))) (param %1 "v" (ptr (const (struct "Pair"))))) (weak) (system)
+(decl %0 param) (decl %1 param) (store (ptr (const (struct "Pair"))) %0 %1) (return))
+(function "main" (ret int) (params)
+(slot "b" (struct "BoxI") 8 8) (slot "y" int 4 4) (slot "k" (struct "Pair") 8 8)
+(decl $"b" val) (store (ptr int) $"b" (null (ptr int)))
+(decl $"y" val) (store int $"y" (const int 1))
+(decl $"k" val) (store (ptr int) $"k" $"y")
+(eval (call void &"_ZN3BoxIiE4takeERK4Pair" $"b" $"k"))
+(scope-end $"k") (scope-end $"y") (scope-end $"b") (return (const int 0)))

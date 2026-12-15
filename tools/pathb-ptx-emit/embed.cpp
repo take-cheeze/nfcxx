@@ -25,13 +25,13 @@ namespace {
 
 [[noreturn]] void refuse(const std::string &msg) {
   std::string text = "refused: " + msg + "\n";
-  std::fwrite(text.data(), 1, text.size(), stderr);
+  std::fwrite(text.c_str(), 1, text.size(), stderr);
   std::exit(3);
 }
 
 [[noreturn]] void fail(const std::string &msg) {
   std::string text = "pathb-ptx-emit --embed: " + msg + "\n";
-  std::fwrite(text.data(), 1, text.size(), stderr);
+  std::fwrite(text.c_str(), 1, text.size(), stderr);
   std::exit(1);
 }
 

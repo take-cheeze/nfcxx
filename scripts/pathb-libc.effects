@@ -1,8 +1,8 @@
-; Trusted call-effects summaries of C library functions that take and return scalars only, for
-; scripts/pathb-borrowck.rb --effects. Each one reads no program memory and writes none, and does not throw. They
-; are deliberately few: a function that takes a pointer of unknown size (memcpy), is variadic (printf), or keeps a
-; pointer (pthread_create, malloc's storage) has no closed summary the checker can state. The string functions (strlen,
-; strcmp, memcmp) are in scripts/pathb-string.effects. fabs, floor, ceil and
+; Trusted call-effects summaries of C library functions that take and return scalars (and the few at the end that
+; return external memory), for scripts/pathb-borrowck.rb --effects. Each one reads no program memory and writes none,
+; and does not throw. A function that keeps a pointer (pthread_create) has no closed summary the checker can state.
+; The string and memory functions (strlen, memcpy, getenv) are in scripts/pathb-string.effects, the variadic and stdio
+; ones (printf, fprintf, snprintf) in scripts/pathb-stdio.effects, and malloc and free in scripts/pathb-heap.effects. fabs, floor, ceil and
 ; trunc set no errno, and abs, labs and llabs have no overflow to report, unlike sqrt or the conversions.
 (call-effects "sched_yield" (returns int) (nothrow) (noescape) (closed) (args))
 (call-effects "getpid" (returns int) (nothrow) (noescape) (closed) (args))
@@ -28,3 +28,51 @@
 (call-effects "__issignalingl" (returns int) (nothrow) (noescape) (closed) (args (byval (struct "__nfcxx_ld"))))
 (call-effects "__iscanonicalf" (returns int) (nothrow) (noescape) (closed) (args (value float)))
 (call-effects "__iscanonical" (returns int) (nothrow) (noescape) (closed) (args (value double)))
+; Process and descriptor calls over scalars. They change kernel state, which no checked frame's memory holds.
+(call-effects "kill" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
+(call-effects "getuid" (returns unsigned_int) (nothrow) (noescape) (closed) (args))
+(call-effects "close" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "dup2" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
+; <ctype.h> classifications and case mappings. They read the locale's tables, constant external memory reached through
+; a thread-local pointer, which holds no local address: closed for the checker's purposes.
+(call-effects "isalnum" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isalpha" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isdigit" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isxdigit" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isspace" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isupper" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "islower" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isprint" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "ispunct" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "iscntrl" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "toupper" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "tolower" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+; errno's thread-local slot, and strerror's message (a table entry or a static buffer): external memory, which no
+; local storage reaches. A store to errno, or a read of the message, is an untracked access, as for a global.
+(call-effects "__errno_location" (returns (ptr int) (external)) (nothrow) (noescape) (closed) (args))
+(call-effects "strerror" (returns (ptr char) (external)) (nothrow) (noescape) (closed) (args (value int)))
+; clock_gettime initializes the struct it is given (dropped in a module without the timespec layout).
+(call-effects "clock_gettime" (returns int) (nothrow) (noescape) (closed) (args (value int) (init (struct "timespec"))))
+; exit ends the process after the atexit handlers and static destructors, which reach globals only (open): no caller
+; frame is resumed, so nothing after the call is reached.
+(call-effects "exit" (returns void) (nothrow) (noescape) (open) (args (value int)))
+; time stores the time through its argument too, unless it is null: only external memory (or null) is accepted there.
+(call-effects "time" (returns long) (nothrow) (noescape) (closed) (args (external long)))
+; A function-local static's guard (a global) taken and released around its one-time initialization.
+(call-effects "__cxa_guard_acquire" (returns int) (nothrow) (noescape) (closed) (args (external unsigned_long)))
+(call-effects "__cxa_guard_release" (returns void) (nothrow) (noescape) (closed) (args (external unsigned_long)))
+(call-effects "__cxa_guard_abort" (returns void) (nothrow) (noescape) (closed) (args (external unsigned_long)))
+; A static object's destructor registered for exit: the function, the object (a global) and the module handle are
+; external, and the destructor runs at exit on globals only (open). A local's address is not accepted.
+(call-effects "__cxa_atexit" (returns int) (nothrow) (noescape) (open) (args (external void) (external void) (external void)))
+; The dynamic loader: dlopen reads the path and runs the library's constructors (open: globals only), and its handle,
+; dlsym's symbol address and dlerror's message are external memory. dlsym reads the name.
+(call-effects "dlopen" (returns (ptr void) (external)) (nothrow) (noescape) (open) (args (cstr char) (value int)))
+(call-effects "dlsym" (returns (ptr void) (external)) (nothrow) (noescape) (open) (args (external void) (cstr char)))
+(call-effects "dlerror" (returns (ptr char) (external)) (nothrow) (noescape) (open) (args))
+(call-effects "dlclose" (returns int) (nothrow) (noescape) (open) (args (external void)))
+; stat, lstat and fstat fill the struct when they return 0 (success zero); on failure its bytes are as they were, so
+; a read of them is checked under a test of the result (dropped in a module without the stat layout).
+(call-effects "stat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (cstr char) (init (struct "stat"))))
+(call-effects "lstat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (cstr char) (init (struct "stat"))))
+(call-effects "fstat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (value int) (init (struct "stat"))))

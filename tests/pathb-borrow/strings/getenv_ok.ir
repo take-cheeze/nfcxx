@@ -1,0 +1,7 @@
+(ir-module "strings" (layout (pointer 8) (int 4)))
+(function "test" (ret char) (params )
+(slot "name" (array 4 char) 4 1)
+(decl $"name" val) (zero-fill 4 $"name") (store char $"name" (const char 72))
+(let %0 (ptr char) (call (ptr char) &"getenv" $"name"))
+(scope-end $"name")
+(let %1 char (load char %0)) (return %1))

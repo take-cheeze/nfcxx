@@ -53,7 +53,7 @@ File.open(File.join(out, '.lock'), File::RDWR | File::CREAT, 0o644) do |lock|
   end
 
   # Onigmo built position independent, for the shared library (the runtime's own build of it is not)
-  onig_inc, onig_lib = run.call(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'), File.join(out, 'onigmo'),
+  onig_inc, onig_lib = run.call(File.join(root, 'tests/mrbbc/runtime/naraku.sh'), File.join(out, 'naraku'),
                                 env: { 'CFLAGS' => '-O2 -fPIC' }).lines.map(&:chomp)
   # the runtime with the conservative collector: the host's C++ holds values in its locals across calls
   cflags = ['-std=c99', '-O2', '-fPIC', '-DMRBBC_VALUE=8', '-DMRBBC_GC_CONSERVATIVE=1', "-I#{onig_inc}"]

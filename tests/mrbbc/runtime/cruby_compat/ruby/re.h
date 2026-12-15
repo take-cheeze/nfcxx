@@ -10,7 +10,7 @@
 #ifndef USE_CAPTURE_HISTORY
 # define USE_CAPTURE_HISTORY
 #endif
-#include <onigmo.h>
+#include <naraku_onigmo.h>
 #ifdef __cplusplus
 extern "C" {
 #endif

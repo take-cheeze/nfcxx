@@ -87,7 +87,7 @@ module ScriptWorldMrbbcBuild
     abort 'run scripts/setup-qbe.sh first (or set QBE)' unless File.executable?(qbe)
     uv = MrbbcRuntimeCache.host_libraries(method(:capture))
     lower = ensure_lower
-    onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
+    onig_inc, onig_lib = capture(File.join(root, 'tests/mrbbc/runtime/naraku.sh')).lines.map(&:chomp)
     FileUtils.mkdir_p(output)
     Dir.mktmpdir(".#{target}-", output) do |dir|
       # the Ruby steps list the files they load (record_features.rb) when the caller wants the inputs

@@ -1,0 +1,1 @@
+- Linux Rust compiler sessions now resolve references inside a dependency-free core library once per session.
