@@ -234,10 +234,20 @@ void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned cha
 /* Both arrays have static lifetime. start and n count rows (one name and four info bytes per row). */
 void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsigned char *info, long start, long n,
                            const MV *mode, int how);
+/* A def table's rows as part of a run of the program's static data (the lowering's DEF_ROM, def_rom_data): node is the record
+ * of the group of tables the run holds, whose run (an MRun) starts MRBBC_ROM_HDR bytes in, behind the end of its GCHdr; off
+ * and n are this table's rows in it, vis the visibility of the body there as the lowering saw it. */
+#define MRBBC_ROM_HDR 8
+void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, long off, long n, int vis);
+/* Constants as nodes of the static data (the lowering's CONST_ROM): table holds n MConst records of the given stride and
+ * field offsets (a runtime of another layout takes none of them), each linked in place by the set of its constant
+ * (mrbbc_setconst_rom, the lit run's SETCONST_ROM ops) when the class's list is the one it follows and the value is its. */
+void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off);
+void mrbbc_setconst_rom(const MV *target, int name, const MV *val, long node);
 /* the opcodes of mrbbc_lit_run (the lowering's lit_run writes them) */
 enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL, MRBBC_LIT_TRUE, MRBBC_LIT_FALSE, MRBBC_LIT_STR,
        MRBBC_LIT_FSTR, MRBBC_LIT_MOVE, MRBBC_LIT_HASH, MRBBC_LIT_ARRAY, MRBBC_LIT_ARYPUSH, MRBBC_LIT_HASHADD,
-       MRBBC_LIT_SETCONST, MRBBC_LIT_SETCONST_OBJ };
+       MRBBC_LIT_SETCONST, MRBBC_LIT_SETCONST_OBJ, MRBBC_LIT_SETCONST_ROM, MRBBC_LIT_SETCONST_OBJ_ROM };
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp);
 void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);

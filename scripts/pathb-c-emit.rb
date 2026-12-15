@@ -335,7 +335,7 @@ class CEmit
     globals.each do |g|
       raise BadIR, "global name #{text_of(g[1])}" unless g[1].is_a?(IRStr)
       raise Refused, "a second definition of #{g[1]}" if @data.key?(g[1].to_s)
-      @data[g[1].to_s] = "g_" + mangle(g[1].to_s) + (address_table?(g) ? "" : ".b")
+      @data[g[1].to_s] = record?(g) ? "(&g_#{mangle(g[1].to_s)})" : "g_" + mangle(g[1].to_s) + (address_table?(g) ? "" : ".b")
     end
 
     o = @out
@@ -354,9 +354,10 @@ class CEmit
     body = []
     fns.each { |f| body << emit_function(f) }
     # the data items an address table that is used points to are used
-    globals.each do |g|
-      next unless @data_used[g[1].to_s] && address_table?(g)
-      g[6][1, g[6].length - 1].each { |it| @data_used[it[3].name] = true }
+    # (and those a used record points to, which may be records too: the IR has a record after the ones it points to)
+    globals.reverse_each do |g|
+      next unless @data_used[g[1].to_s] && (address_table?(g) || record?(g))
+      g[6][1, g[6].length - 1].each { |it| @data_used[it[3].name] = true if it[0] == "addr" }
     end
     datas.each { |d| o << emit_data(d) if @data_used[d[1].to_s] }
     globals.each { |g| o << emit_global(g) if @data_used[g[1].to_s] }
@@ -443,8 +444,68 @@ class CEmit
     "static const char *const g_#{mangle(g[1].to_s)}[#{items.length}] = {\n  #{items.each_slice(8).map { |s| s.join(", ") }.join(",\n  ")}};"
   end
 
+  # A constant record (the lowering's DEF_ROM nodes): (global "NAME" (const TYPE) SIZE ALIGN (static) (init ITEM...)) of
+  # scalar items (scalar OFF TYPE (const TYPE V)) or (scalar OFF (ptr char) (null)) and address items (addr OFF (ptr char)
+  # @"ITEM" ADD) of a data item, a table or a record before it (or itself), each at an offset its size aligns: a static const
+  # struct of those members, with char arrays for the gaps.
+  def record?(g)
+    return false if address_table?(g)
+    return false unless g.length == 7 && g[5] == ["static"] && g[2].is_a?(Array) && g[2][0] == "const"
+    init = g[6]
+    return false unless init.is_a?(Array) && init[0] == "init" && init.length > 1
+    init[1, init.length - 1].all? do |it|
+      next false unless it.is_a?(Array)
+      (it[0] == "addr" && it.length == 5 && it[2] == ["ptr", "char"] && it[3].is_a?(IRSym) && it[3].sig == "@") ||
+        (it[0] == "scalar" && it.length == 4 && it[3].is_a?(Array) && (it[3][0] == "const" || it[3] == ["null"]))
+    end
+  end
+
+  def emit_record(g)
+    name = "g_" + mangle(g[1].to_s)
+    size = g[3].to_i
+    raise Refused, "global #{g[1]}: size #{g[3]}" unless size > 0 && g[3] == size.to_s
+    items = g[6][1, g[6].length - 1].sort_by { |it| it[1].to_i }
+    members = []
+    values = []
+    pos = 0
+    items.each_with_index do |it, k|
+      off = it[1].to_i
+      ty = it[0] == "addr" || ptr_type?(it[2]) ? nil : @sc[it[2]]
+      raise Refused, "global #{g[1]}: item #{text_of(it)}" if it[0] == "scalar" && !ptr_type?(it[2]) && ty.nil?
+      bytes = ty ? ty[1] : @ptr_bytes
+      raise Refused, "global #{g[1]}: an item at #{off} overlaps or is not aligned to its #{bytes} bytes" if off < pos || off % bytes != 0
+      if off > pos
+        members << "unsigned char pad#{k}[#{off - pos}];"
+        values << "{0}"
+      end
+      if ty.nil?
+        members << "const void *m#{k};"
+        if it[0] == "scalar"
+          values << "0"
+        else
+          d = @data[it[3].name]
+          raise Refused, "global #{g[1]}: address of #{it[3].name}, which the IR does not define" unless d
+          values << "(const char *)#{d} + #{it[4].to_i}"
+        end
+      else
+        members << "#{ty[0]} m#{k};"
+        values << int_lit(it[2], it[3][2])
+      end
+      pos = off + bytes
+    end
+    raise Refused, "global #{g[1]}: items past its #{size} bytes" if pos > size
+    if size > pos
+      members << "unsigned char pad_end[#{size - pos}];"
+      values << "{0}"
+    end
+    "struct #{name}_t { #{members.join(" ")} };\n" \
+      "typedef char #{name}_size[sizeof(struct #{name}_t) == #{size} ? 1 : -1];\n" \
+      "static const struct #{name}_t #{name} = {#{values.join(", ")}};"
+  end
+
   def emit_global(g)
     return emit_address_table(g) if address_table?(g)
+    return emit_record(g) if record?(g)
     raise Refused, "global #{text_of(g)}" unless g.length == 7
     size = g[3].to_i
     align = g[4].to_i

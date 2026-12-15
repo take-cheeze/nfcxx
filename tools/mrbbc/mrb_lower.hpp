@@ -73,6 +73,8 @@ struct LowerOptions {
   bool no_flt_inline = false;
   bool no_enter_inline = false;    // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
   bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
+  bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
+  bool no_const_rom = false;       // CONST_ROM off: a constant's entry is made on the heap (mrbbc_setconst)
   // --no-rt-direct: RT_DIRECT off; the frame link and unlink, the pending-exit check and the cache epochs go through the
   // runtime's functions and the cells' pointers instead of the runtime's state by name (mrbbc_rt_*, mrbrt.h)
   bool no_rt_direct = false;

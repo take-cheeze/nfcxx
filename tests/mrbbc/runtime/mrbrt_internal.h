@@ -374,8 +374,11 @@ typedef struct IvList {
 
 /* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
 typedef struct MConst {
-  /* Symbol indices are nonnegative longs, leaving the sign bit for visibility. */
-  unsigned long sym : sizeof(long) * 8 - 1;
+  /* Symbol indices are nonnegative longs, leaving the top bits for visibility and rom. */
+  unsigned long sym : sizeof(long) * 8 - 2;
+  /* a node of the program's static data (the lowering's CONST_ROM, mrbbc_crom_init): sym is the name's static index, and
+   * nothing writes the node (const_own copies it first) */
+  unsigned long rom : 1;
   unsigned long priv : 1;  /* private_constant forbids an explicit A::B read */
   MV val;
   struct MConst *next;
