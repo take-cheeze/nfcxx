@@ -24686,13 +24686,16 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
 #ifndef MRBBC_FIBER_GUARD_PAGE
 #define MRBBC_FIBER_GUARD_PAGE 0
 #endif
-/* MRBBC_FIBER_ASM: 1 the x86-64 switch, 2 the Thumb-2 one, 0 swapcontext (MRBBC_FIBER_UCONTEXT) or no fibers (NONE) */
+/* MRBBC_FIBER_ASM: 1 the x86-64 switch, 2 the Thumb-2 one, 3 the AArch64 one, 0 swapcontext (MRBBC_FIBER_UCONTEXT) or no
+ * fibers (NONE) */
 #if defined(MRBBC_FIBER_UCONTEXT) && MRBBC_FIBER_UCONTEXT
 #define MRBBC_FIBER_ASM 0
 #elif defined(__x86_64__) && defined(__ELF__)
 #define MRBBC_FIBER_ASM 1
 #elif defined(__arm__) && defined(__thumb2__) && defined(__ELF__)
 #define MRBBC_FIBER_ASM 2
+#elif defined(__aarch64__) && defined(__ELF__)
+#define MRBBC_FIBER_ASM 3
 #else
 #define MRBBC_FIBER_ASM 0
 #endif
@@ -24981,6 +24984,53 @@ __asm__(".text\n"
         "mrbbc_ctx_start:\n"
         "  blx r4\n"
         "  udf #0\n"
+        ".size mrbbc_ctx_start, .-mrbbc_ctx_start\n");
+#elif MRBBC_FIBER_ASM == 3
+/* mrbbc_ctx_swap(save, to) on AArch64 (Android's bionic has no swapcontext): d8-d15, x19-x28, x29 and x30 are stored in a
+ * 160-byte frame, the stack pointer at *save, and the same are loaded from the frame at to, whose x30 continues it. A new
+ * stack starts in mrbbc_ctx_start with the entry function in x19 (fiber_ctx_init lays out its first frame). */
+void mrbbc_ctx_swap(void **save, void *to);
+void mrbbc_ctx_start(void);
+__asm__(".text\n"
+        ".p2align 2\n"
+        ".globl mrbbc_ctx_swap\n"
+        ".hidden mrbbc_ctx_swap\n"
+        ".type mrbbc_ctx_swap, %function\n"
+        "mrbbc_ctx_swap:\n"
+        "  sub sp, sp, #160\n"
+        "  stp d8, d9, [sp, #0]\n"
+        "  stp d10, d11, [sp, #16]\n"
+        "  stp d12, d13, [sp, #32]\n"
+        "  stp d14, d15, [sp, #48]\n"
+        "  stp x19, x20, [sp, #64]\n"
+        "  stp x21, x22, [sp, #80]\n"
+        "  stp x23, x24, [sp, #96]\n"
+        "  stp x25, x26, [sp, #112]\n"
+        "  stp x27, x28, [sp, #128]\n"
+        "  stp x29, x30, [sp, #144]\n"
+        "  mov x2, sp\n"
+        "  str x2, [x0]\n"
+        "  mov sp, x1\n"
+        "  ldp d8, d9, [sp, #0]\n"
+        "  ldp d10, d11, [sp, #16]\n"
+        "  ldp d12, d13, [sp, #32]\n"
+        "  ldp d14, d15, [sp, #48]\n"
+        "  ldp x19, x20, [sp, #64]\n"
+        "  ldp x21, x22, [sp, #80]\n"
+        "  ldp x23, x24, [sp, #96]\n"
+        "  ldp x25, x26, [sp, #112]\n"
+        "  ldp x27, x28, [sp, #128]\n"
+        "  ldp x29, x30, [sp, #144]\n"
+        "  add sp, sp, #160\n"
+        "  ret\n"
+        ".size mrbbc_ctx_swap, .-mrbbc_ctx_swap\n"
+        ".p2align 2\n"
+        ".globl mrbbc_ctx_start\n"
+        ".hidden mrbbc_ctx_start\n"
+        ".type mrbbc_ctx_start, %function\n"
+        "mrbbc_ctx_start:\n"
+        "  blr x19\n"
+        "  brk #0\n"
         ".size mrbbc_ctx_start, .-mrbbc_ctx_start\n");
 #endif
 
@@ -25310,6 +25360,18 @@ static void fiber_ctx_init(Fiber *f) {
     for (i = 0; i < WORDS; i++) sp[i] = 0;
     sp[VFP_WORDS + 1] = (uint32_t)(uintptr_t)fiber_main;
     sp[VFP_WORDS + 9] = (uint32_t)(uintptr_t)mrbbc_ctx_start;
+    f->ctx.sp = sp;
+  }
+#elif MRBBC_FIBER_ASM == 3
+  {
+    /* the frame mrbbc_ctx_swap loads: d8-d15, x19 (the entry), x20-x29 (zero) and x30 (the start). It ends at the
+     * 16-aligned top. */
+    uintptr_t top = (uintptr_t)(f->ctx.stack_lo + f->ctx.stack_size) & ~(uintptr_t)15;
+    void **sp = (void **)(top - 160);
+    int i;
+    for (i = 0; i < 20; i++) sp[i] = NULL;
+    sp[8] = (void *)(uintptr_t)fiber_main;
+    sp[19] = (void *)(uintptr_t)mrbbc_ctx_start;
     f->ctx.sp = sp;
   }
 #else
