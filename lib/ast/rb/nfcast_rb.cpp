@@ -17,6 +17,9 @@
 
 #include <alloca.h>
 #include <dlfcn.h>
+#if NFCAST_RB_STATIC_CALLS
+#include "nfcast_rb_static.hpp"
+#endif
 
 #include <array>
 #include <cctype>
@@ -289,6 +292,17 @@ struct Module {
 
 // ---- calls ----
 
+// The host's functions and objects by name: host_sym, or the static build's table (NFCAST_RB_STATIC_CALLS,
+// nfcast_rb_static.hpp), as a wasm host has no dynamic symbols
+static void* host_symbol(const std::string& name) {
+#if NFCAST_RB_STATIC_CALLS
+  const StaticSym* sym = static_symbol(name.c_str());
+  return sym ? sym->addr : nullptr;
+#else
+  return host_sym(name.c_str());
+#endif
+}
+
 static u64 call_native(void* p, const u64* a, int n) {
   using F = u64 (*)(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64);
   // Every argument is of the integer class (a pointer, an integer or a bool; the module has no floating-point argument), so
@@ -380,14 +394,86 @@ static constexpr std::array<TrampFn, sizeof...(K)> make_tramps(std::integer_sequ
 }
 static const std::array<TrampFn, kTramps> g_tramps = make_tramps(std::make_integer_sequence<int, kTramps>{});
 
+#if NFCAST_RB_STATIC_CALLS
+// A wasm host calls a function pointer with its exact signature, so the static build has trampolines of each signature a
+// module function given to C has on an ILP32 host: N word (i32) parameters, and no result or a word. A rescue or protected
+// body, void(void *), is most of them (NFCAST_RB_TRAMPOLINES); each module's dispatchers (mrbbc_user_yield, mrbbc_user_call
+// and _kw: 4, 5 and 6 words, no result), which a World routes to, one each (a quarter as many); 16 of each other kind.
+using W32 = std::uint32_t;
+constexpr int kTrampsSmall = kTramps / 4 > 16 ? kTramps / 4 : 16;
+static constexpr int tramps_of(int n, bool r) { return !r && n >= 4 ? kTrampsSmall : 16; }
+static Fn* g_tramp_small_fn[2][7][kTrampsSmall];
+static int g_tramps_small_used[2][7];
+template <int N, bool R, int K, std::size_t... I>
+static auto tramp_w_impl(std::index_sequence<I...>) {
+  return +[](typename std::conditional<true, W32, decltype(I)>::type... w) -> typename std::conditional<R, W32, void>::type {
+    const u64 a[N > 0 ? N : 1] = {static_cast<u64>(w)...};
+    Fn* fn = N == 1 && !R ? g_tramp_fn[K] : g_tramp_small_fn[R][N][K];
+    u64 v = call_fn(fn, a, N);
+    if constexpr (R) return static_cast<W32>(v);
+    else (void)v;
+  };
+}
+template <int N, bool R, int K>
+static void* tramp_w() {
+  return reinterpret_cast<void*>(tramp_w_impl<N, R, K>(std::make_index_sequence<N>{}));
+}
+template <int N, bool R, int... K>
+static std::array<void*, sizeof...(K)> make_tramps_w(std::integer_sequence<int, K...>) {
+  return {tramp_w<N, R, K>()...};
+}
+template <int N, bool R>
+static void* tramp_small(int k) {
+  static const std::array<void*, tramps_of(N, R)> t =
+      make_tramps_w<N, R>(std::make_integer_sequence<int, tramps_of(N, R)>{});
+  return t[k];
+}
+static void* tramp_small_of(int n, bool r, int k) {
+  static void* (*const table[2][7])(int) = {
+      {&tramp_small<0, false>, &tramp_small<1, false>, &tramp_small<2, false>, &tramp_small<3, false>,
+       &tramp_small<4, false>, &tramp_small<5, false>, &tramp_small<6, false>},
+      {&tramp_small<0, true>, &tramp_small<1, true>, &tramp_small<2, true>, &tramp_small<3, true>, &tramp_small<4, true>,
+       &tramp_small<5, true>, &tramp_small<6, true>}};
+  return table[r][n](k);
+}
+static const std::array<void*, kTramps> g_tramps_p = make_tramps_w<1, false>(std::make_integer_sequence<int, kTramps>{});
+#endif
+
 static void* tramp_of(Fn* fn) {
   if (fn->tramp) return fn->tramp;
   if (g_tramps_used >= kTramps) {
     std::fprintf(stderr, "nfcast-rb: more than %d functions are called from C\n", kTramps);
     std::abort();
   }
+#if NFCAST_RB_STATIC_CALLS
+  {
+    bool words = fn->params.size() <= 6 && (fn->ret.rep == Rep::Void || fn->ret.size <= 4);
+    for (const Ty& t : fn->params) words = words && t.size <= 4 && t.rep != Rep::F64;
+    if (!words) {
+      std::fprintf(stderr, "nfcast-rb: %s, whose address C takes, is not of word parameters (6 at most) and result\n",
+                   fn->name.c_str());
+      std::abort();
+    }
+    const int n = static_cast<int>(fn->params.size());
+    const bool r = fn->ret.rep != Rep::Void;
+    if (n == 1 && !r) {
+      g_tramp_fn[g_tramps_used] = fn;
+      fn->tramp = g_tramps_p[g_tramps_used++];
+      return fn->tramp;
+    }
+    int& used = g_tramps_small_used[r][n];
+    if (used >= tramps_of(n, r)) {
+      std::fprintf(stderr, "nfcast-rb: more than %d functions of %s's signature are called from C\n", tramps_of(n, r),
+                   fn->name.c_str());
+      std::abort();
+    }
+    g_tramp_small_fn[r][n][used] = fn;
+    fn->tramp = tramp_small_of(n, r, used++);
+  }
+#else
   g_tramp_fn[g_tramps_used] = fn;
   fn->tramp = reinterpret_cast<void*>(g_tramps[g_tramps_used++]);
+#endif
   return fn->tramp;
 }
 
@@ -773,6 +859,21 @@ struct CallExtF final : Expr {
   }
 };
 
+#if NFCAST_RB_STATIC_CALLS
+// A call of a host function through its thunk in the static table, which converts the words to its parameters' types and
+// its result back (doubles as their bits)
+struct CallThunk final : Expr {
+  u64 (*call)(const u64*);
+  Rep r;
+  std::vector<Opnd> args;
+  u64 eval(Frame& f) override {
+    u64 a[kMaxArgs > 0 ? kMaxArgs : 1];
+    for (std::size_t i = 0; i < args.size(); ++i) a[i] = args[i].get(f);  // in order: an argument can be a call
+    return norm(r, call(a));
+  }
+};
+#endif
+
 // ---- statement nodes ----
 //
 // The commonest statements are templates over the expression they evaluate, held by value (`E` is one of the final
@@ -1048,6 +1149,8 @@ struct Builder {
   std::unordered_map<std::string, std::size_t> slot_reg;
   std::unordered_map<std::string, Sx> const_reg;  // registers defined once by a constant expression: that expression
   std::unordered_map<std::string, bool> dbl_reg;  // the registers of type double (their lets)
+  // ILP32: the module's (layout ...) has 4-byte longs and pointers (mrbbc_lower --pointer=4, a wasm32 host)
+  bool ilp32 = false;
   explicit Builder(Module& mod) : m(mod) {}
 
   [[noreturn]] void fail(const std::string& what) { throw ParseError{fn ? fn->name + ": " + what : what}; }
@@ -1064,14 +1167,15 @@ struct Builder {
       if (s == "unsigned_short") return {Rep::U16, 2, 2};
       if (s == "int") return {Rep::S32, 4, 4};
       if (s == "unsigned_int" || s == "unsigned") return {Rep::U32, 4, 4};
+      if (ilp32 && s == "long") return {Rep::S32, 4, 4};
+      if (ilp32 && s == "unsigned_long") return {Rep::U32, 4, 4};
       if (s == "long" || s == "long_long" || s == "unsigned_long" || s == "unsigned_long_long") return {Rep::W64, 8, 8};
       if (s == "double") return {Rep::F64, 8, 8};
       fail("unsupported type " + s);
     }
     const std::string& h = t.head();
-    if (h == "ptr") return {Rep::W64, 8, 8};
+    if (h == "ptr" || h == "struct") return ilp32 ? Ty{Rep::U32, 4, 4} : Ty{Rep::W64, 8, 8};  // a struct (MV): by address only
     if (h == "const" && t.kids.size() == 2) return type(t.kids[1]);
-    if (h == "struct") return {Rep::W64, 8, 8};  // MV, by address only
     if (h == "array" && t.kids.size() == 3) {
       Ty e = type(t.kids[2]);
       std::uint32_t n = static_cast<std::uint32_t>(std::strtoul(t.kids[1].text.c_str(), nullptr, 10));
@@ -1339,14 +1443,14 @@ struct Builder {
         auto it = m.globals.find(x.text);
         if (it != m.globals.end()) return std::make_unique<Const>(reinterpret_cast<u64>(it->second));
         // a global the module does not declare is the host's (an undeclared extern, as the emitter takes it)
-        void* p = host_sym(x.text.c_str());
+        void* p = host_symbol(x.text);
         if (!p) fail("unknown global " + x.text);
         m.globals[x.text] = p;
         return std::make_unique<Const>(reinterpret_cast<u64>(p));
       }
       if (x.prefix == '&') {
         if (Fn* f = module_fn(x.text)) return std::make_unique<FnAddr>(f);
-        void* p = host_sym(x.text.c_str());
+        void* p = host_symbol(x.text);
         if (!p) fail("unresolved function " + x.text);
         return std::make_unique<Const>(reinterpret_cast<u64>(p));
       }
@@ -1547,7 +1651,18 @@ struct Builder {
       for (std::size_t i = 3; i < x.kids.size(); ++i) c->args.push_back(opnd(x.kids[i]));
       return c;
     }
-    void* p = host_sym(target.text.c_str());
+#if NFCAST_RB_STATIC_CALLS
+    {
+      const StaticSym* sym = static_symbol(target.text.c_str());
+      if (!sym || !sym->call) fail("unresolved function " + target.text);
+      auto c = std::make_unique<CallThunk>();
+      c->call = sym->call;
+      c->r = t.rep;
+      for (std::size_t i = 3; i < x.kids.size(); ++i) c->args.push_back(opnd(x.kids[i]));
+      return c;
+    }
+#endif
+    void* p = host_symbol(target.text);
     if (!p) fail("unresolved function " + target.text);
     if (any_dbl || t.rep == Rep::F64) {
       auto c = std::make_unique<CallExtF>();
@@ -1927,13 +2042,13 @@ static void fill_init(Module& m, Builder& b, const std::string& name, const Sx& 
       void* p = nullptr;
       if (target.prefix == '@') {
         auto it = m.globals.find(target.text);
-        p = it != m.globals.end() ? it->second : host_sym(target.text.c_str());
+        p = it != m.globals.end() ? it->second : host_symbol(target.text);
       } else if (target.prefix == '&') {
         auto it = m.by_name.find(target.text);
-        p = it != m.by_name.end() ? tramp_of(it->second) : host_sym(target.text.c_str());
+        p = it != m.by_name.end() ? tramp_of(it->second) : host_symbol(target.text);
       }
       if (!p) throw ParseError{"global " + name + ": unresolved address item " + target.text};
-      put(off, 8, reinterpret_cast<u64>(static_cast<unsigned char*>(p) + add));
+      put(off, sizeof(void*), reinterpret_cast<u64>(static_cast<unsigned char*>(p) + add));
       continue;
     }
     throw ParseError{"global " + name + ": an initializer item (" + h + ") the interpreter does not read"};
@@ -1965,7 +2080,7 @@ static std::unique_ptr<Module> build(const std::string& text, std::string* err, 
           bool is_extern = false;
           for (const Sx& k : x.kids) is_extern = is_extern || k.head() == "extern";
           if (is_extern) {  // a declaration: the object is the host's
-            void* p = host_sym(name.c_str());
+            void* p = host_symbol(name);
             if (!p) throw ParseError{"unresolved global " + name};
             m->globals[name] = p;
             continue;
@@ -1998,7 +2113,17 @@ static std::unique_ptr<Module> build(const std::string& text, std::string* err, 
         if (has_f) throw ParseError{f->name + ": a function of double parameters or result"};
         m->by_name[f->name] = f.get();
         m->fns.push_back(std::move(f));
-      } else if (h == "ir-module" || h == "producer" || h == "abi-type") {
+      } else if (h == "ir-module") {
+        for (const Sx& k : x.kids)
+          if (k.head() == "layout")
+            for (const Sx& e : k.kids)
+              if (e.kind == Sx::List && e.kids.size() == 2 && e.kids[0].text == "pointer") b.ilp32 = e.kids[1].text == "4";
+#if UINTPTR_MAX > 0xffffffffu
+        if (b.ilp32) throw ParseError{"a module lowered for 4-byte pointers on a 64-bit host"};
+#else
+        if (!b.ilp32) throw ParseError{"a module lowered for 8-byte pointers on a 32-bit host"};
+#endif
+      } else if (h == "producer" || h == "abi-type") {
         continue;
       } else {
         throw ParseError{"unsupported top-level form (" + h + ")"};
