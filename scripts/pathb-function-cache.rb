@@ -70,4 +70,21 @@ class PathbFunctionCache
   end
 end
 
-$pathb_function_cache = PathbFunctionCache.new
+# Extend only the Ruby driver's top-level receiver. The standalone mrbbc
+# build compiles that driver without loading this optional Ruby library.
+module PathbIncrementalBuild
+  def convert(forms, live, file)
+    @function_cache = PathbFunctionCache.new
+    super(@function_cache.prepare(forms, live), live, file)
+  end
+
+  def optimize_ssa_function(form)
+    return [form] if @function_cache.hit?(form)
+
+    result = super
+    @function_cache.store(form, result)
+    result
+  end
+end
+
+extend PathbIncrementalBuild
