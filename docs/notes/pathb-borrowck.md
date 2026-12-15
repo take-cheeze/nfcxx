@@ -1040,10 +1040,12 @@ state. `C` is the constant 0 for `(success zero)`. For `(success arg K)` it is t
 as the call's argument `K`. `fread(h, 1, 4, f) == 3` is not a success test, so the fourth byte stays unwritten
 (`success/fread_wrong_count.cpp`).
 
-`&&` and `||` lower to a register set in an arm, so a register keeps the success flags it implies (`implies:%R`). A
-constant 0 implies anything, being never nonzero. A value set where a success flag is 1 implies that flag. A join
-keeps the flags both sides imply, and a constant-0 side gives way. The then arm of a test of the register gets each
-implied flag's success state. `fread(h, 1, n, f) == n && h[0] == 1` is checked, while the same read after `||`
+`&&` and `||` lower to a register set in an arm, so a register keeps the success flags it implies where it is
+nonzero (`implies:%R`) and where it is zero (`impliesz:%R`). A constant 0 is never nonzero and a nonzero constant is
+never zero, so each implies anything there. A value set where a success flag is 1 implies that flag either way. A join
+keeps the flags both sides imply, and a side that is never so gives way. The then arm of a test of the register gets
+each flag implied where it is nonzero, and the else arm each flag implied where it is zero. After
+`if (stat(d, &st) != 0 || !S_ISDIR(st.st_mode)) return ...;` the struct is filled (`success/stat_or.cpp`). `fread(h, 1, n, f) == n && h[0] == 1` is checked, while the same read after `||`
 (`success/fread_or.cpp`) or with the result unused (`success/fread_unchecked.cpp`) is `uninitialized`. Any change to
 the snapshots' bytes drops them, as for a guard flag's object.
 

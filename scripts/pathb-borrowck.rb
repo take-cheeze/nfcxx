@@ -1871,19 +1871,23 @@ class LocalLifetime
   # implies:%R, for a register a let or set gives a value: the success flags that are 1 wherever it is nonzero. A
   # constant 0 is never nonzero (#false); any other value implies the flags that are 1 where it is set. A join keeps
   # those both sides imply, a #false side giving way (join_states).
+  # impliesz:%R likewise holds the flags that are 1 wherever it is zero, a nonzero constant being never zero.
   def success_implies(x, state)
-    key = 'implies:' + x[1]
-    if bh(x[-1]) == 'const' && constant_count(x[-1]) == 0
-      state[key] = ['#false']
-    else
-      flags = @guard_flags.keys.select { |g| g.start_with?('succ:') && state['flag:' + g] == ['1'] }
-      flags.empty? ? state.delete(key) : state[key] = flags
+    c = bh(x[-1]) == 'const' ? x[-1][2] : nil
+    flags = @guard_flags.keys.select { |g| g.start_with?('succ:') && state['flag:' + g] == ['1'] }
+    { 'implies:' => c && constant_count(x[-1]) == 0, 'impliesz:' => c && c =~ /\A(0x)?0*[1-9a-f]/ }.each do |pre, never|
+      key = pre + x[1]
+      if never
+        state[key] = ['#false']
+      else
+        flags.empty? ? state.delete(key) : state[key] = flags
+      end
     end
   end
 
   def join_implies(old, edge, merged)
     (old.keys | edge.keys).each do |k|
-      next unless k.start_with?('implies:')
+      next unless k.start_with?('implies:') || k.start_with?('impliesz:')
       a = old[k]
       b = edge[k]
       r = a == ['#false'] ? b : b == ['#false'] ? a : (a && b ? a & b : nil)
@@ -1970,8 +1974,10 @@ class LocalLifetime
             a = node(['assume-flag', t[0], t[1] ? '1' : '0'], [a])
             b = node(['assume-flag', t[0], t[1] ? '0' : '1'], [b])
           elsif !@success_calls.empty? && x[1].is_a?(String)
-            # A register that is nonzero only where calls succeeded (&&: success_implies) tells its then arm so.
+            # A register that is nonzero only where calls succeeded (&&: success_implies) tells its then arm so, and one
+            # that is zero only where they succeeded (||) its else arm.
             a = node(['assume-implied', x[1]], [a])
+            b = node(['assume-implied-zero', x[1]], [b])
           end
           follow = node(['condition', x[1]], [a, b])
         end
@@ -3469,8 +3475,8 @@ class LocalLifetime
       return drop_event(x, state)
     when 'assume-flag'
       guard_assume(x[1], x[2], state)
-    when 'assume-implied'
-      flags = state['implies:' + x[1]]
+    when 'assume-implied', 'assume-implied-zero'
+      flags = state[(bh(x) == 'assume-implied' ? 'implies:' : 'impliesz:') + x[1]]
       flags.each { |flag| guard_assume(flag, '1', state) } if flags && flags != ['#false']
     when 'join', 'unreachable', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer'
       # Locations are preserved in input; diagnostics currently identify functions and slots. The exception states of
