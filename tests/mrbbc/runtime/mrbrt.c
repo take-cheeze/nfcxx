@@ -753,7 +753,19 @@ static void *raw_alloc(size_t n, unsigned *block) {
     return p;
   }
   if ((size_t)(pool_end - pool_next) < sz) {
-    char *chunk = malloc(POOL_CHUNK);
+    char *chunk;
+    size_t j;
+    /* a bigger free cell before a new chunk: its rest goes to the list of its size */
+    for (j = k + 1; j <= POOL_SMALL / 16; j++) {
+      if (pool_free[j] != NULL) {
+        p = pool_free[j];
+        pool_free[j] = *(void **)p;
+        *(void **)((char *)p + sz) = pool_free[j - k];
+        pool_free[j - k] = (char *)p + sz;
+        return p;
+      }
+    }
+    chunk = malloc(POOL_CHUNK);
     if (chunk == NULL) return NULL;
 #if MRBBC_GC_CONSERVATIVE
     if (!pool_chunk_add(chunk)) {
@@ -783,6 +795,55 @@ static void raw_free(void *p, unsigned block) {
   *(void **)p = pool_free[block];
   pool_free[block] = p;
 }
+
+#if MRBBC_GC_CONSERVATIVE
+/* g granules at p onto the free lists, in cells of POOL_SMALL bytes at most */
+static void pool_put(char *p, size_t g) {
+  while (g > 0) {
+    size_t j = g > POOL_SMALL / 16 ? POOL_SMALL / 16 : g;
+    *(void **)p = pool_free[j];
+    pool_free[j] = p;
+    p += j * 16;
+    g -= j;
+  }
+}
+
+/* POOL_REBUILD: after a sweep, the free lists are made again from the chunks' live bits, so the free cells between two live
+ * objects are one run (a list's cells of one size no longer pin it), and a chunk with no live object goes back to malloc
+ * for the big objects and the program's own buffers. Every pooled cell in use has its bit (set_insert, mrbbc_flt_lit). */
+static void pool_rebuild(void) {
+  size_t i, k, out = 0;
+  for (k = 0; k <= POOL_SMALL / 16; k++) pool_free[k] = NULL;
+  for (i = 0; i < pool_nchunks; i++) {
+    PoolChunk c = pool_chunks[i];
+    char *base = (char *)c.base;
+    int current = pool_end == base + POOL_CHUNK;
+    size_t limit = current ? (size_t)(pool_next - base) / 16 : POOL_CHUNK / 16, g = 0, gap = 0;
+    int live = 0;
+    while (g < limit) {
+      if (c.used[g / 32] == 0 && g % 32 == 0) {
+        g += 32;
+        continue;
+      }
+      if ((c.used[g / 32] >> (g % 32) & 1) == 0) {
+        g++;
+        continue;
+      }
+      if (gap < g) pool_put(base + gap * 16, g - gap);
+      live = 1;
+      g += hdr_block((GCHdr *)(void *)(base + g * 16));
+      gap = g;
+    }
+    if (!live && !current) {
+      free(base);
+      continue;
+    }
+    if (gap < limit) pool_put(base + gap * 16, limit - gap);
+    pool_chunks[out++] = c;
+  }
+  pool_nchunks = out;
+}
+#endif
 #endif
 #endif
 
@@ -881,6 +942,9 @@ long mrbbc_flt_same(double a, double b) { return memcmp(&a, &b, sizeof a) == 0; 
  * references). The walking pool's sweep visits the chunk cells, so it skips a cell with the stack bit (the box is a cell
  * there, not a list member); without that the sweep cleared the mark and freed the box, and the cell was reused under the
  * literal's site. In the 16-byte layout a Float is no object, and this is mrbbc_flt_new. */
+#if MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
+static void set_insert(void *p);
+#endif
 void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
 #if MRBBC_VALUE == 16
   (void)cell;
@@ -897,6 +961,9 @@ void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
     h->marked = 1;
     h->stack = 1;
     memcpy(h + 1, &bits, sizeof(double));
+#if MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
+    set_insert(h + 1); /* its pool bit: a pooled cell in use (pool_rebuild) */
+#endif
     *cell = ptr_value(MRBBC_FLT, h + 1);
   }
   rc_fput(dst, *cell);
@@ -25593,6 +25660,9 @@ static void gc_collect(void) {
   if (!rc_pin_short) rc_drain_table(1);
 #endif
   sweep();
+#if MRBBC_GC_CONSERVATIVE && defined(POOL_SMALL) && !MRBBC_GC_WALK && !RC_ZCT_ON
+  pool_rebuild(); /* (not under RC_ZCT: the table keeps cell addresses across collections) */
+#endif
 #if RC_ZCT_ON
   gc_threshold = gc_forced ? rc_forced_threshold : auto_threshold();  /* (rc_zct_add may have lowered it) */
 #else
