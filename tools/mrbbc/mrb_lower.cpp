@@ -525,6 +525,7 @@ struct Shared {
     unsigned param;
     std::string cref;
     std::string pattern;  // '\x01' marks the parameter's position
+    std::string call;
   };
   std::vector<DmParamSite> dm_param_sites;
   struct CallArgLiterals {
@@ -4680,10 +4681,12 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
                 if (ch == '\x01') expanded += esc;
                 else expanded += ch;
               }
+              if (expanded.find('*') == std::string::npos && elem.find('*') == std::string::npos)
+                sh.dm_name_candidates.emplace_back(expanded, call);
               sh.dm_names.emplace_back(cref, std::move(expanded));
             }
           } else if (kind == Kind::Method) {
-            sh.dm_param_sites.push_back({&irep, dm_param, cref, pattern});
+            sh.dm_param_sites.push_back({&irep, dm_param, cref, pattern, call});
           } else {
             sh.dm_names.emplace_back(cref, "*");
           }
@@ -16822,7 +16825,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           singleton = true;
           sdef_recv = 0;
         }
-        if (kind != Kind::Main && kind != Kind::Class && !singleton && !class_block)
+        const bool block_def = kind == Kind::Block && !singleton;
+        if (kind != Kind::Main && kind != Kind::Class && !singleton && !block_def)
           refuse_method(name, "is defined in a method or a block (not lowered yet)");
         if (!plain_symbol(name) && !operator_symbol(name)) refuse_method(name, "has a name that is not plain (not lowered yet)");
         Params bp;
@@ -16838,7 +16842,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const bool sdef_run = in.op == mrb::OP_SDEF && idx > 0 && self_copy(insns[idx - 1], x[0]);
         if ((!singleton && in.op != mrb::OP_SDEF) || sdef_run) {
           // 4: `def self.name` (mrbbc_def_singleton on self, which the MOVE before each SDEF copies to R[a])
-          const int how = sdef_run ? 4 : class_block ? 3 : sh.sclass_bodies.count(&irep) != 0 ? 1 : kind == Kind::Class ? 0 : 2;
+          const int how = sdef_run ? 4 : block_def ? 3 : sh.sclass_bodies.count(&irep) != 0 ? 1 : kind == Kind::Class ? 0 : 2;
           std::vector<DefRow> rows{{name, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
                                     bp.rest != 0 ? -1L : bp.len(), flags}};
           const std::size_t j = in.op == mrb::OP_TDEF || sdef_run ? def_run(idx, rows) : idx + 1;
@@ -17440,7 +17444,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         if ((name == "private" || name == "public" || name == "protected") && k == 0 && n != 15) {
-          const bool scope = kind == Kind::Main || kind == Kind::Class || (kind == Kind::Block && sh.class_blocks.count(&irep) != 0);
+          const bool scope = kind == Kind::Main || kind == Kind::Class || kind == Kind::Block;
           if (n == 0 && !scope && sh.defined.count(name) == 0)
             refuse_method(name, "without names outside the main program, a class body or a Class.new block is not lowered yet");
           const CallArgs ca = emit_call_args(c, "visibility_argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
@@ -19217,8 +19221,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
     }
   }
-  // a class block (Shared::class_blocks) has a class body's default visibility, public at its start
-  if (kind == Kind::Block && sh.class_blocks.count(&irep) != 0) {
+  // a block (including class_blocks and Concern class_methods/included blocks) has public default visibility at its start
+  if (kind == Kind::Block) {
     c.add_slot("visibility", kV());
     store_int_const(c, "$\"visibility\"", 0);
   }
@@ -21334,6 +21338,8 @@ void collect_define_methods(Shared &sh) {
         if (ch == '\x01') expanded += esc;
         else expanded += ch;
       }
+      if (expanded.find('*') == std::string::npos && lit_val.find('*') == std::string::npos)
+        sh.dm_name_candidates.emplace_back(expanded, site.call);
       sh.dm_names.emplace_back(site.cref, std::move(expanded));
     }
   }
