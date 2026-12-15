@@ -324,7 +324,7 @@ module MonomirStd
       params.each_with_index do |t, i|
         t = t.strip
         case effects[i]
-        when :read, :write
+        when :read, :write, :addr
           return nil unless t =~ /\A&(mut |move )?(.+)\z/
           pointee = rust_type_to_pathb($2, types)
           return nil unless pointee.start_with?('(struct ') && !pointee.start_with?('(struct "&')
@@ -389,10 +389,11 @@ module MonomirStd
     [/\A<#{CELL}>::get_mut\z/, [:write], [:alias, 0, :exclusive]],
     [/\A<#{REFCELL}>::new\z/, [:value], :init],
     [/\A<#{REFCELL}>::replace\z/, [:write, :value], :scalar],
-    # A `&T` from a guard is modelled as a reference into the guard, with the loan of the guard that
-    # deref takes: the loan rustc gives it. The guard keeps the RefCell borrowed (GUARD_CALLS), so the
-    # reference cannot outlive either. Nothing writes through a `&T`, so the guard's bytes are only read.
+    # Scalar guard reborrows use the guard's first word as a proxy for T.
+    # An addr effect preserves the flag pointer while returning an exclusive
+    # alias. Writes through the alias affect only the proxy, never the flag.
     [/\A<core::cell::Ref<(?<t>\w+)> as core::ops::deref::Deref>::deref\z/, [:read], [:alias, 0, :shared]],
+    [/\A<core::cell::RefMut<(?<t>\w+)> as core::ops::deref::DerefMut>::deref_mut\z/, [:addr], [:alias, 0, :exclusive]],
     [/\A<core::cell::RefMut<(?<t>\w+)> as core::ops::deref::Deref>::deref\z/, [:read], [:alias, 0, :shared]]
   ].freeze
 
@@ -415,15 +416,11 @@ module MonomirStd
   # RefCell<T>::borrow and borrow_mut build a guard that keeps two references into the cell: to its value
   # and to its borrow flag. As for fmt::Arguments, the call becomes the stores of those references into the
   # guard, which the checker then tracks, so the guard keeps the RefCell borrowed while it is used. The flag
-  # update (the dynamic check) is a write of the flag through the shared reference. RefMut::deref_mut
-  # loads the value's reference back: a `&mut T` is written through, so it cannot point into the guard as
-  # the `&T` of deref does (CELL_SUMMARIES). It has the RefCell's loan, not one of the guard. The guard's
-  # drop glue reads and writes the flag through its reference, so a guard that outlives its RefCell is an
-  # error at its drop (E0597).
+  # update is a write through a shared reference. Drop glue reads and writes
+  # the flag through its reference, keeping the RefCell loan live until drop.
   GUARD_CALLS = [
     [/\A<#{REFCELL}>::borrow\z/, :borrow],
     [/\A<#{REFCELL}>::borrow_mut\z/, :borrow_mut],
-    [/\A<core::cell::RefMut<(?<t>\w+)> as core::ops::deref::DerefMut>::deref_mut\z/, :deref],
     [/\A<core::cell::Ref<(?<t>\w+)>>::#drop_glue\z/, :drop_ref],
     [/\A<core::cell::RefMut<(?<t>\w+)>>::#drop_glue\z/, :drop_ref_mut]
   ].freeze
@@ -483,6 +480,8 @@ module MonomirStd
       flag = find_field(cell, /\AZRG2cE9core0_0_04cell4Cell1g/, types)
       fields = guard_fields(ret, types)
       return nil unless value && flag && fields
+      # Deref summaries alias offset zero. Reserve that word for the scalar.
+      return nil unless fields[0] == 0 && fields[1] >= 8
       vt = rust_type_to_pathb(types[value[1]] && types[value[1]][:fields][0] ? types[value[1]][:fields][0][:type] : 'u8', types)
       fp = at.call(fields[2], args[0], flag[0])
       update_flag.call(fp, kind == :borrow ? 'wadd' : 'wsub')
@@ -490,13 +489,6 @@ module MonomirStd
       out << "(store (ptr #{vt}) #{at.call("(ptr (ptr #{vt}))", dest, fields[0])} #{vp})"
       out << "(store #{fields[2]} #{at.call("(ptr #{fields[2]})", dest, fields[1])} #{fp})"
       [out, regi, nil]
-    when :deref
-      return nil if dest || params.length != 1 || params[0].strip !~ /\A&(mut )?(.+)\z/
-      fields = guard_fields($2.strip, types)
-      return nil unless fields && ret.strip.start_with?('&')
-      rt = rust_type_to_pathb(ret, types)
-      result = reg.call(rt, "(load #{rt} #{at.call("(ptr #{rt})", args[0], fields[0])})")
-      [out, regi, result]
     when :drop_ref, :drop_ref_mut
       return nil unless params.length == 1 && params[0].strip =~ /\A&move (.+)\z/
       fields = guard_fields($1.strip, types)
