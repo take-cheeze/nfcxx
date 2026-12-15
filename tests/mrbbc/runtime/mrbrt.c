@@ -24198,6 +24198,8 @@ static void borrowed_cb(GCHdr *h, void *p) {
     if (f->domain == w->domain) w->foreign(f->data, w->ctx);
   }
 }
+int mrbbc_str_borrowed(const MV *v) { return tag_of(v) == MRBBC_STR && str_borrowed(str_of(v)); }
+
 void mrbbc_each_borrowed(void (*str)(const char *, long, void *), const void *domain, void (*foreign)(void *, void *),
                          void *ctx) {
   BorrowedWalk w;
