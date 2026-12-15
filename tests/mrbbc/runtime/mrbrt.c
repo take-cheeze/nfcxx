@@ -7125,7 +7125,8 @@ RT_SHARED void ary_reserve(MAry *a, long need) {
   if (need <= a->cap) return;
   long cap = a->cap ? a->cap : 4;
   MV *items;
-  while (cap < need) cap *= 2;
+  /* by half again on a small target (MRBBC_SMALL_SYMBOLS): a doubled buffer is a quarter unused on average */
+  while (cap < need) cap = MRBBC_SMALL_SYMBOLS ? cap + cap / 2 + 1 : cap * 2;
   if (ary_inline(a)) {
     items = malloc((size_t)cap * sizeof(MV));
     if (items != NULL && a->len > 0) memcpy(items, a->items, (size_t)a->len * sizeof(MV));
