@@ -376,9 +376,9 @@ class BorrowCallEffects
         # A string or counted read is through a pointer to a one-byte character type; its extent is not in the type.
         raise refused, 'string effects require a character argument' unless STRING_CHARACTERS.include?(ty)
       elsif arg[0] == 'external'
-        # The pointer's extent is not described, so only its pointee's scalar type is named.
-        unless ty == 'void' || (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty))
-          raise refused, 'external effects require scalar or void pointees'
+        # The pointer's extent is not described, and its bytes are not tracked: the pointee is named by type only.
+        unless ty == 'void' || (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)) || (ty.is_a?(Array) && ty[0] == 'struct')
+          raise refused, 'external effects require scalar, struct or void pointees'
         end
       elsif ty == 'void'
         # A void pointee has no bytes to describe: the callee may only take its address, or reach external memory.
@@ -3085,6 +3085,43 @@ end
 # (constructor)/(destructor) functions and alias targets, and what they refer to, transitively. A (weak) or (static)
 # definition nothing reaches is not emitted. Another translation unit that needs a weak (inline, template) definition
 # has its own copy, checked with that unit; the emitted program contains no other code.
+# (system-effects "PREFIX" "INFIX" (returns SOURCE...) (nothrow|may-throw) (args MODE...)) in an --effects file: the
+# contract of every (system) function of the module whose name starts with PREFIX and has INFIX after it, with one MODE
+# per parameter (a class template's members, std::vector<T>::size() for every T, have a symbol per T). The types are
+# the function's own: its result, a value parameter's type, a pointer parameter's pointee. The contract is a declared
+# one, trusted as any in the file is. An argument after the first (the object) may be a copy the function keeps (a
+# pushed element), so a pointer argument after the first must point to a scalar that is not a pointer, or be external
+# memory (which holds no local address): one that could hold a local's address is not described, and the function gets
+# no contract from the template.
+def system_effects_template(f, path)
+  ok = f.length == 6 && f[1].is_a?(IRStr) && f[2].is_a?(IRStr) && bh(f[3]) == 'returns' &&
+       f[4].is_a?(Array) && f[4].length == 1 && %w[nothrow may-throw].include?(f[4][0]) && bh(f[5]) == 'args' &&
+       f[5].drop(1).all? { |m| m.is_a?(String) }
+  raise BadIR, "#{path}: system-effects form" unless ok
+  {prefix: f[1].to_s, infix: f[2].to_s, returns: f[3].drop(1), throws: f[4], modes: f[5].drop(1)}
+end
+
+def system_effects_instance(templates, f)
+  name = f[1].to_s
+  params = f[3].drop(1)
+  templates.each do |t|
+    next unless name.start_with?(t[:prefix]) && name.index(t[:infix], t[:prefix].length)
+    next unless params.length == t[:modes].length && params.all? { |p| bh(p) == 'param' }
+    args = params.each_with_index.map do |p, i|
+      ty = unconst(p[3])
+      mode = t[:modes][i]
+      next [mode, ty] if mode == 'value'
+      break nil unless bh(ty) == 'ptr'
+      pointee = unconst(ty[1])
+      break nil if i > 0 && mode != 'external' && !(pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee))
+      [mode, pointee]
+    end
+    next unless args
+    return ['call-effects', IRStr.new(name.bytes), ['returns', f[2][1]] + t[:returns], t[:throws], ['noescape'], ['closed'], ['args'] + args]
+  end
+  nil
+end
+
 # TRUSTED: names of functions whose bodies are not checked (system functions with a declared contract): they are
 # emitted, but what only they refer to is not checked code, so the walk does not enter them.
 def emitted_functions(forms, trusted = {})
@@ -3180,14 +3217,26 @@ def main(argv)
   own = {}
   forms.each { |f| own[f[1].to_s] = true if bh(f) == 'call-effects' && f[1].is_a?(IRStr) }
   extra = []
+  templates = []
   effect_files.each do |path|
     text = File.read(path).split("\n").reject { |l| l.lstrip.start_with?(';') }.join("\n")
     parse_forms(tokenize(text)).each do |f|
-      raise BadIR, "#{path}: only call-effects forms are allowed" unless bh(f) == 'call-effects' && f[1].is_a?(IRStr)
+      if bh(f) == 'system-effects'
+        templates << system_effects_template(f, path)
+        next
+      end
+      raise BadIR, "#{path}: only call-effects and system-effects forms are allowed" unless bh(f) == 'call-effects' && f[1].is_a?(IRStr)
       next if own[f[1].to_s]
       own[f[1].to_s] = true
       extra << f
     end
+  end
+  forms.each do |f|
+    next unless bh(f) == 'function' && f[1].is_a?(IRStr) && !own[f[1].to_s] && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
+    form = system_effects_instance(templates, f)
+    next unless form
+    own[f[1].to_s] = true
+    extra << form
   end
   semantic_layouts = BorrowLayouts.new(forms, BadIR, BorrowRefused)
   BORROW_RODATA.clear

@@ -6,3 +6,6 @@
 - A call argument naming constant data (a string literal) no longer makes a summary not closed.
 - The frontend registers a C++ temporary that no call makes (an empty `allocator()` default argument) before its
   first use, which had refused every function constructing a `std::string` from a literal.
+- `system-effects` templates in an `--effects` file give a contract to every system function whose mangled name has a
+  prefix and an infix, with the function's own types. `scripts/pathb-containers.effects` (loaded by the gate) covers
+  `std::vector<T>`'s common members and `std::unique_ptr<T>`; an element pointer used after `push_back` fails the build.

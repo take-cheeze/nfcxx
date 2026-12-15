@@ -799,6 +799,20 @@ done
 # Heap contracts: an external result (operator new), external and addr void arguments (operator delete, placement new),
 # and summary inference of both (an allocator's allocate and deallocate). Checked as the gate does, with inferred loan
 # ends and summaries; the accepted modules are emitted alike by the emitter and its oracle.
+# system-effects templates (tests/pathb-borrow/system/templates.effects) for (system) functions.
+for src in tests/pathb-borrow/system/*.ir; do
+  want=$(head -1 "${src%.ir}.expect")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends --infer-summaries --emitted-only \
+    --effects tests/pathb-borrow/system/templates.effects "$src" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! diff -u <(tail -n +2 "${src%.ir}.expect") "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    cat "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (system-effects templates)"
+  pass=$((pass + 1))
+done
 for src in tests/pathb-borrow/heap/*.ir; do
   want=$(head -1 "${src%.ir}.expect")
   rc=0

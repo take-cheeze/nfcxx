@@ -1,0 +1,16 @@
+(ir-module "system" (layout (pointer 8) (int 4)))
+; put copies a Pair, which holds a pointer: the template gives it no contract (it could keep a local's address),
+; so its call is refused; get still has its contract.
+(borrow-layout (struct "BoxI") 8 8 (field "p" 0 (ptr int)))
+(borrow-layout (struct "Pair") 8 8 (field "q" 0 (ptr int)))
+(function "_ZN3BoxIiE3getEv" (ret (ptr int)) (params (param %0 "this" (ptr (struct "BoxI")))) (weak) (system)
+(decl %0 param) (let %1 (ptr int) (load (ptr int) %0)) (return %1))
+(function "_ZN3BoxIiE3putERK4Pair" (ret void) (params (param %0 "this" (ptr (struct "BoxI"))) (param %1 "v" (ptr (const (struct "Pair"))))) (weak) (system)
+(decl %0 param) (decl %1 param) (store (ptr (const int)) %0 %1) (return))
+(function "main" (ret int) (params)
+(slot "b" (struct "BoxI") 8 8) (slot "x" (struct "Pair") 8 8)
+(decl $"b" val) (store (ptr int) $"b" (null (ptr int)))
+(decl $"x" val) (store (ptr int) $"x" (null (ptr int)))
+(eval (call void &"_ZN3BoxIiE3putERK4Pair" $"b" $"x"))
+(let %0 (ptr int) (call (ptr int) &"_ZN3BoxIiE3getEv" $"b")) (store int %0 (const int 2))
+(scope-end $"x") (scope-end $"b") (return (const int 0)))

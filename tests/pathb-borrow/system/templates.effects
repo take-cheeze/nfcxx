@@ -1,0 +1,3 @@
+; system-effects fixture: Box<T>::get() returns memory the box owns, Box<T>::put(const T&) copies an element.
+(system-effects "_ZN3BoxI" "E3getEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZN3BoxI" "E3putERK" (returns) (nothrow) (args write read))

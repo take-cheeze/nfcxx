@@ -1,0 +1,46 @@
+; Trusted contracts of libstdc++'s std::vector<T> and std::unique_ptr<T> members, for scripts/pathb-borrowck.rb
+; --effects. A class template's member has a symbol per T, so these are system-effects templates (docs/notes/
+; pathb-borrowck.md, "System functions"): the contract of each (system) function of the module whose name starts with
+; the prefix and has the infix after it, with the function's own types and one mode per parameter. Like every contract
+; of a system function, the body is not checked against it.
+;
+; std::vector<T> (_ZNSt6vectorI / _ZNKSt6vectorI for the const members). The elements are memory the vector owns:
+; operator[], at, front, back and data return an owned pointer, valid while the loan of the vector lasts (a push_back
+; through another loan of it conflicts). A constructor initializes the object, the destructor and the mutators take it
+; exclusively, an observer reads it. push_back of an element is described for a scalar element only (see the rule for
+; arguments after the first): the vector keeps a copy, which must hold no pointer.
+(system-effects "_ZNSt6vectorI" "EC1Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt6vectorI" "EC2Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt6vectorI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt6vectorI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNKSt6vectorI" "E4sizeEv" (returns) (nothrow) (args read))
+(system-effects "_ZNKSt6vectorI" "E5emptyEv" (returns) (nothrow) (args read))
+(system-effects "_ZNKSt6vectorI" "E8capacityEv" (returns) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E5clearEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt6vectorI" "E7reserveEm" (returns) (may-throw) (args write value))
+(system-effects "_ZNSt6vectorI" "E6resizeEm" (returns) (may-throw) (args write value))
+(system-effects "_ZNSt6vectorI" "E8pop_backEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt6vectorI" "E9push_backERK" (returns) (may-throw) (args write read))
+(system-effects "_ZNSt6vectorI" "E9push_backEO" (returns) (may-throw) (args write write))
+(system-effects "_ZNKSt6vectorI" "EixEm" (returns (owned 0 shared)) (nothrow) (args read value))
+(system-effects "_ZNSt6vectorI" "EixEm" (returns (owned 0 exclusive)) (nothrow) (args write value))
+(system-effects "_ZNKSt6vectorI" "E2atEm" (returns (owned 0 shared)) (may-throw) (args read value))
+(system-effects "_ZNSt6vectorI" "E2atEm" (returns (owned 0 exclusive)) (may-throw) (args write value))
+(system-effects "_ZNKSt6vectorI" "E5frontEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E5frontEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZNKSt6vectorI" "E4backEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E4backEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZNKSt6vectorI" "E4dataEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E4dataEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+;
+; std::unique_ptr<T> (_ZNSt10unique_ptrI / _ZNKSt10unique_ptrI). The managed object is a heap allocation, which the
+; checker does not track: get, operator-> and operator* return external memory. The destructor and reset delete it,
+; and take the unique_ptr exclusively. A use of the object after its unique_ptr ends is not detected.
+(system-effects "_ZNKSt10unique_ptrI" "EptEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNKSt10unique_ptrI" "EdeEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNKSt10unique_ptrI" "E3getEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNSt10unique_ptrI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt10unique_ptrI" "ED2Ev" (returns) (nothrow) (args write))
+; unique_ptr(T *p): the object takes ownership of p, which must be external memory (a new expression's result), so a
+; local's address cannot be handed to it. (C1/C2 of the template constructor whose parameter is the pointer, PS0_.)
+(system-effects "_ZNSt10unique_ptrI" "vEEPS" (returns) (nothrow) (args init external))

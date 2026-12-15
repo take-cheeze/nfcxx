@@ -865,8 +865,25 @@ build their result through a leading pointer) initialize the whole object, the d
 exclusively, the observers read it, `operator[]`, `c_str` and `data` return memory the object owns (an owned source),
 and `operator=`, `+=` and `append` return the object itself. A `std::string` program is then checked in full, and
 a `c_str()` pointer used after its string ends is `inactive-loan` (`tests/borrowck/cases/std_string*.cpp`). The
-trust is the contract's: a wrong contract of a system function is not detected. `std::vector<T>` and
-`std::unique_ptr<T>` have a symbol per `T` and no contracts yet.
+trust is the contract's: a wrong contract of a system function is not detected.
+
+A class template's member has a symbol per `T`, so an `--effects` file may also hold templates:
+
+```text
+(system-effects "_ZNKSt6vectorI" "EixEm" (returns (owned 0 shared)) (nothrow) (args read value))
+```
+
+is the contract of every `(system)` function of the module whose name starts with the prefix and has the infix
+after it, with one mode per parameter and the function's own types: its result, a value parameter's type, a pointer
+parameter's pointee. An instance is a declared contract, trusted as any in the file is. A pointer argument after the
+first may be a copy the function keeps (a pushed element), so it must point to a scalar that is not a pointer, or be
+`external`; otherwise the function gets no contract from the template. `scripts/pathb-containers.effects` describes
+`std::vector<T>` (constructors, destructor, `size`, `empty`, `capacity`, `clear`, `reserve`, `resize`, `pop_back`,
+`push_back` of a scalar, and `operator[]`, `at`, `front`, `back` and `data`, which return memory the vector owns) and
+`std::unique_ptr<T>` (its constructor from a `new` result, which must be external, its destructor, and `get`,
+`operator->` and `operator*`, which return external memory: a use of the object after its `unique_ptr` ends is not
+detected). An element pointer used after a `push_back`, which may move the elements, is `loan-conflict`
+(`tests/borrowck/cases/vector_*.cpp`). An `external` argument may name a struct pointee: its bytes are not tracked.
 
 A call argument that names the module's constant data directly (`(data "NAME" (const TYPE) ...)`, a string literal)
 is read without an access to external memory, so a body that passes a literal to a `cstr` argument still has a
@@ -1378,7 +1395,7 @@ alongside the stage 1/2 tests.
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
-summaries, the runtime, libc, string and heap effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
+summaries, the runtime, libc, string, heap and container effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
 exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
 user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
 `--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.

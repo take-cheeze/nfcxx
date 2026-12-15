@@ -88,4 +88,14 @@ if $nfcxx -fborrowck "$cases/std_string_dangle.cpp" -o "$tmp/sdg" 2>"$tmp/err"; 
 elif grep -q 'inactive-loan: .*c_str' "$tmp/err"; then ok "a c_str() pointer used after its string ends fails the build"
 else bad "std_string_dangle.cpp: no diagnostic"; cat "$tmp/err"; fi
 
+# 14. std::vector<int> and std::unique_ptr through the templates of scripts/pathb-containers.effects; a pointer to an
+#     element used after a push_back (which may move the elements) fails the build.
+if $nfcxx -fborrowck "$cases/vector_ok.cpp" -o "$tmp/vok" 2>"$tmp/err" && "$tmp/vok"; then
+  if grep -q 'borrow check not run' "$tmp/err"; then bad "vector program: refused by the gate"; cat "$tmp/err"
+  else ok "a std::vector and std::unique_ptr program is checked through the container templates"; fi
+else bad "vector_ok.cpp did not build and run"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck "$cases/vector_invalidate.cpp" -o "$tmp/vinv" 2>"$tmp/err"; then bad "an invalidated element pointer was built"
+elif grep -q 'loan-conflict: xs' "$tmp/err"; then ok "an element pointer used after push_back fails the build"
+else bad "vector_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

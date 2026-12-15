@@ -632,8 +632,8 @@ class BorrowCallEffects
           # A string or counted read is through a pointer to a one-byte character type; its extent is not in the type.
           raise refused, 'string effects require a character argument' unless %w[char signed_char unsigned_char].include?(ty)
         elsif arg[0] == 'external'
-          unless ty == 'void' || (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty))
-            raise refused, 'external effects require scalar or void pointees'
+          unless ty == 'void' || (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)) || (ty.is_a?(Array) && ty[0] == 'struct')
+            raise refused, 'external effects require scalar, struct or void pointees'
           end
         elsif ty == 'void'
           # A void pointee has no bytes to describe: the callee may only take its address, or reach external memory.
