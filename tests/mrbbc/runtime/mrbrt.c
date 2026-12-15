@@ -1177,7 +1177,8 @@ static MV sym_string(const MV *v) {
  * String (MStr.ascii_len) until it changes */
 static int str_ascii_only(const MStr *s) {
   long k;
-  if (s->len > 0 && s->ascii_len == s->len) return 1;
+  if (s->len == 0) return 1; /* (with no write: a static String's cache is set already, and cannot be written) */
+  if (s->ascii_len == s->len) return 1;
   for (k = 0; k < s->len; k++)
     if ((unsigned char)s->p[k] >= 0x80) return 0;
   ((MStr *)s)->ascii_len = s->len;
@@ -2533,7 +2534,7 @@ void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, 
 /* A straight run of literal loads (the lowering's lit_run), on the frame's registers r as the VM does them; tmp is a GC-rooted
  * slot for a HASH or ARRAY being built; SETCONST sets a constant of self (r[0], a class body's) or of Object. code: an opcode byte (MRBBC_LIT_*) and its operands, registers as one byte, a names
  * index and a string length as little-endian 16-bit words, an int as 8 or 32 bits; names: the symbols and strings. */
-static int const_rom_link(MClass *c, const MV *val, long k);
+static int const_rom_link(MClass *c, MV *val, long k);
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp) {
   for (;;) {
     const int op = *code++;
@@ -3610,26 +3611,90 @@ static MConst *const_own(MConst **head, MConst *e) {
 /* CONST_ROM's table (mrbbc_crom_init) */
 static const unsigned char *crom;
 static long crom_n, crom_stride;
+static int crom_objs; /* the table's objects (frozen literals) have this runtime's layout */
 
-void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off) {
+void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off, const long *layout) {
+  static const long own[] = {(long)sizeof(MAry), (long)offsetof(MAry, items), (long)sizeof(MHash), (long)offsetof(MHash, keys),
+                             (long)offsetof(MHash, vals), (long)offsetof(MHash, dflt), (long)offsetof(MHash, dflt_val),
+                             (long)offsetof(MHash, has_dflt), (long)offsetof(MHash, ident), (long)offsetof(MHash, cls),
+                             (long)offsetof(MHash, idx), (long)offsetof(MHash, idx_off), (long)offsetof(MStr, p),
+                             (long)offsetof(MStr, enc), (long)offsetof(MStr, ascii_len), (long)offsetof(MStr, inline_buf)};
   if (stride != (long)sizeof(MConst) || val_off != (long)offsetof(MConst, val) || next_off != (long)offsetof(MConst, next))
     return;
   crom = table;
   crom_n = n;
   crom_stride = stride;
+  crom_objs = layout != NULL && memcmp(layout, own, sizeof own) == 0;
+}
+
+/* an item of a static object and the item of the literal it stands for: the same immediate, or a String of the same bytes,
+ * frozen as the static one is (a static String a constant holds that is not frozen is one the program never changes: the
+ * lowering's const_rom_strings_kept) */
+static int const_rom_same_item(const MV *v, const MV *rom) {
+#if MRBBC_VALUE == 16
+  return same_value(v, rom);
+#else
+  const GCHdr *r, *h;
+  const MStr *a, *b;
+  if (same_value(v, rom)) return 1;
+  if ((rom->w & 3) != 0 || rom->w <= MRBBC_W_TRUE || (v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return 0;
+  r = HDR(ptr_of(rom));
+  h = HDR(ptr_of(v));
+  if (!r->stack || r->kind != GC_STR || h->kind != GC_STR || h->stack || h->frozen != r->frozen) return 0;
+  a = ptr_of(v);
+  b = ptr_of(rom);
+  return a->len == b->len && a->enc == b->enc && memcmp(a->p, b->p, (size_t)a->len) == 0;
+#endif
+}
+
+/* Whether the static object rom (a CONST_ROM node's frozen literal) is what v is: an object of the heap of the same kind,
+ * frozen as it is, with the same items or bytes. */
+static int const_rom_same(const MV *v, const MV *rom) {
+  const GCHdr *r, *h;
+  long i;
+#if MRBBC_VALUE == 16
+  (void)v, (void)rom, (void)r, (void)h, (void)i;
+  return 0; /* (the lowering makes no static objects without word values) */
+#else
+  if (!crom_objs || (rom->w & 3) != 0 || rom->w <= MRBBC_W_TRUE || (v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return 0;
+  r = HDR(ptr_of(rom));
+  h = HDR(ptr_of(v));
+  if (!r->stack || h->stack || r->kind != h->kind || !h->frozen) return 0;
+  if (h->kind == GC_ARY) {
+    const MAry *a = ary_of(v), *b = ptr_of(rom);
+    if (a->len != b->len) return 0;
+    for (i = 0; i < a->len; i++)
+      if (!const_rom_same_item(&a->items[i], &b->items[i])) return 0;
+    return 1;
+  }
+  if (h->kind == GC_HASH) {
+    const MHash *a = ptr_of(v), *b = ptr_of(rom);
+    if (a->len != b->len || a->has_dflt || a->ident || a->cls != NULL || tag_of(&a->dflt) != MRBBC_NIL) return 0;
+    for (i = 0; i < a->len; i++)
+      if (!same_value(&a->keys[i], &b->keys[i]) || !const_rom_same_item(&a->vals[i], &b->vals[i])) return 0;
+    return 1;
+  }
+  if (h->kind == GC_STR) {
+    const MStr *a = ptr_of(v), *b = ptr_of(rom);
+    return a->len == b->len && a->enc == b->enc && memcmp(a->p, b->p, (size_t)a->len) == 0;
+  }
+  return 0;
+#endif
 }
 
 /* Links node k of the table as a constant of c when it is the constant the set makes: its name is the static symbol it
  * names, val is its value, and c's list has the static nodes it follows (none of its name, the lowering's chain says) after
  * entries of the heap that do not have its name either. It goes below those: a list holds a name once, so its order is
  * only an enumeration's. 1 when it did. */
-static int const_rom_link(MClass *c, const MV *val, long k) {
+static int const_rom_link(MClass *c, MV *val, long k) {
   const MConst *e;
   MConst **at = &c->consts;
   long sym;
+  int obj;
   if (crom == NULL || k < 0 || k >= crom_n) return 0;
   e = (const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride);
-  if (!e->rom || !same_value(val, &e->val) || (long)e->sym >= symtab_n) return 0;
+  obj = !same_value(val, &e->val);
+  if (!e->rom || (obj && !const_rom_same(val, &e->val)) || (long)e->sym >= symtab_n) return 0;
   sym = SYM_STATIC_BASE + (long)e->sym;
   if (sym_static_id((long)e->sym) != sym) return 0;
   for (; *at != NULL && !(*at)->rom; at = &(*at)->next)
@@ -3637,6 +3702,12 @@ static int const_rom_link(MClass *c, const MV *val, long k) {
   if (*at != e->next) return 0;
   *at = (MConst *)(uintptr_t)e;
   meth_epoch++; /* the constant cache */
+  if (obj) {
+    /* the register gets the static object too, so every reference is to the constant's (the literal had no other) */
+    const MV old = *val;
+    rc_fput(val, e->val);
+    rc_frelease(old);
+  }
   return 1;
 }
 static MConst *const_find(const MClass *c, const char *name) { return const_find_in(c->consts, name); }
@@ -4211,7 +4282,7 @@ void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) 
 }
 
 /* SETCONST of an immediate the lowering knows (CONST_ROM): node k of the table when it links, else mrbbc_setconst's */
-void mrbbc_setconst_rom(const MV *target, int name, const MV *val, long node) {
+void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node) {
   MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
   MV owner = ptr_value(MRBBC_CLS, c);
   check_mutable(&owner);
@@ -5032,6 +5103,7 @@ static long obj_ivar_count(MObj *o) {
  * ivar epoch: a SETIV site's cell is filled only after its check that self is mutable (mrbbc_setiv_ic), and the lowering
  * writes a hit with no further check (mrb_lower.cpp's emit_setiv), so no cell may keep a frozen object. */
 static void freeze_object(const MV *v) {
+  if (HDR(ptr_of(v))->frozen) return; /* (a static object is frozen already, and cannot be written) */
   HDR(ptr_of(v))->frozen = 1;
   if ((tag_of(v) == MRBBC_OBJ && obj_has_ivars(obj_of(v))) || (tag_of(v) == MRBBC_CLS && cls_of(v)->ivars != NULL))
     ivar_epoch++;
@@ -5892,7 +5964,7 @@ RT_SHARED void check_mutable(const MV *v) {
   if ((w & 3) == 0 && w > MRBBC_W_TRUE) {
     GCHdr *h = (GCHdr *)(uintptr_t)w - 1;
     int t = kind_tag(h->kind);
-    if (t != MRBBC_INT && t != MRBBC_FLT && !h->frozen) {
+    if (t != MRBBC_INT && t != MRBBC_FLT && !h->frozen && !h->stack) {
       if (h->kind == GC_STR) {
         MStr *s = (MStr *)(void *)(h + 1);
         s->ascii_len = 0;  /* the String is about to change (str_ascii_only) */
@@ -5903,6 +5975,8 @@ RT_SHARED void check_mutable(const MV *v) {
   }
 #endif
   if (value_frozen(v)) frozen_error(v);
+  /* a static String that is not frozen (CONST_ROM's: the lowering proved no write reaches it) */
+  if (tag_of(v) == MRBBC_STR && HDR(ptr_of(v))->stack) mrbbc_raise("RuntimeError", "a static String cannot change");
   if (tag_of(v) == MRBBC_STR) {
     str_of(v)->ascii_len = 0;  /* the String is about to change: str_ascii_only scans it again */
     if (str_borrowed(str_of(v))) str_unshare(str_of(v));
