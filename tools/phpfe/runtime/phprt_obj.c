@@ -84,6 +84,9 @@ void phprt_release(PV *slot) {
   memset(slot, 0, sizeof *slot);
 }
 
+
+int phprt_args_owned;
+
 void phprt_frame_release(PV *frame, int n) {
   for (int i = 0; i < n; i++)
     if (frame[i].tag == PHP_REFERENCE || frame[i].tag == PHP_ARRAY) phprt_release(&frame[i]);

@@ -87,6 +87,7 @@ void phprt_str(PV *dst, const char *bytes, int64_t len);
 void phprt_assign(PV *dst, const PV *src);
 /* The temporary DST gets the value of SRC (DST is overwritten, never written through). */
 void phprt_copy(PV *dst, const PV *src);
+void phprt_move(PV *dst, PV *src);  /* a temporary's value moves to dst; src is left undefined */
 
 /* References. phprt_assign_ref is `$dst = &$src` for the places DST and SRC (SRC becomes a reference when it is not;
  * DST stops being a holder of what it held). phprt_make_ref puts in the temporary SLOT a reference to the place TARGET
@@ -98,6 +99,8 @@ void phprt_assign_ref(PV *dst, PV *src);
 void phprt_make_ref(PV *slot, PV *target);
 void phprt_bind_param(PV *dst, PV *arg);
 void phprt_release(PV *slot);
+/* A direct call hands its arguments over: set just before the call, cleared by the callee (php_lower, prologue). */
+extern int phprt_args_owned;
 void phprt_frame_release(PV *frame, int n);
 /* `global $name` (the variable of the top-level code, registered by phprt_global_var) and `static $x` (STORAGE is a
  * 16-byte zeroed global of the module; phprt_static_fresh is 1 the first time, when the initializer runs). */

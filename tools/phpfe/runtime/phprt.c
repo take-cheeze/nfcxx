@@ -135,6 +135,17 @@ void phprt_assign(PV *dst, const PV *src) {
 
 void phprt_copy(PV *dst, const PV *src) { *dst = pv_copy(src); }
 
+/* A temporary used once: its value moves to DST, and the temporary is left undefined (nothing to release). A reference
+ * is copied: the value it names is what a parameter takes. */
+void phprt_move(PV *dst, PV *src) {
+  if (src->tag == PHP_REFERENCE) {
+    phprt_copy(dst, src);
+    return;
+  }
+  *dst = *src;
+  src->tag = PHP_UNDEF;
+}
+
 /* ---------------------------------------------------------------- arrays */
 
 static uint64_t hash_key(const PV *k) {

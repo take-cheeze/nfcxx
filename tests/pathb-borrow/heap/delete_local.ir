@@ -1,0 +1,7 @@
+(ir-module "heap" (layout (pointer 8) (int 4)))
+(call-effects "_Znwm" (returns (ptr void) (external)) (may-throw) (noescape) (closed) (args (value unsigned_long)))
+(call-effects "_ZdlPv" (returns void) (nothrow) (noescape) (closed) (args (external void)))
+(function "main" (ret int) (params)
+(slot "x" int 4 4)
+(decl $"x" val) (store int $"x" (const int 1))
+(let %0 (ptr void) (bitcast (ptr void) $"x")) (eval (call void &"_ZdlPv" %0)) (scope-end $"x") (return (const int 0)))
