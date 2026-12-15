@@ -53,4 +53,33 @@ check miss first
 check hit first
 printf second >text
 check miss second
+# A cached caller keeps a static callee live. Changing just the root
+# makes both dead, even when the cache still contains their SSA.
+cat >sample.ir <<'IR'
+(ir-module "sample" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(function "helper" (ret void) (params) (static) (return))
+(function "caller"
+  (ret void)
+  (params)
+  (static)
+  (eval (call void &"helper"))
+  (return)
+)
+(function "main" (ret int) (params) (eval (call void &"caller")) (return (const int 0)))
+IR
+compare_asm() {
+  ruby "$root/scripts/pathb-ssa-build" -o expected.s sample.ir
+  NFCXX_CACHE="$tmp/asm" NFCXX_CACHE_LOG="$tmp/asm.log" ruby -r"$root/scripts/pathb-function-cache.rb" \
+    "$root/scripts/pathb-ssa-build" -o actual.s sample.ir
+  cmp expected.s actual.s
+}
+compare_asm
+compare_asm
+grep -q '^mrustc-ssa hits=3 misses=0' asm.log
+sed -i.bak 's/ (eval (call void \&"caller"))//' sample.ir
+compare_asm
+grep -q '^mrustc-ssa hits=0 misses=1' asm.log
+# A truncated cache entry falls back to the original body.
+for entry in asm/mrustc/ssa/*/*; do printf truncated >"$entry"; done
+compare_asm
 echo "mrustc cache checks passed"

@@ -2715,6 +2715,7 @@ end
 # that only moves its enums is checked.
 enum_glue = $borrow ? types.values.select { |t| t[:tag] && t[:drop] }.map { |t| t[:drop] } : []
 
+leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 functions.each do |fn|
   header = fn[:header]
   name, params_str, ret = parse_fn_header(header)
@@ -2765,6 +2766,7 @@ functions.each do |fn|
     pathb_ret = "void"
   end
   body = fn[:body]
+  next if leaves && leaves.restore(name, header, body)
   $lit_slots = []
   $cur_ret = ret
   $agg_ret = agg_ret && !big_ret
@@ -4810,6 +4812,8 @@ functions.each do |fn|
   lines << func_text.join("\n")
 end
 
+
+leaves.finish if leaves
 
 if $borrow
   # Trusted summaries of the standard library functions the program calls (scripts/monomir-std.rb).

@@ -4,6 +4,7 @@
 # The program's own code and the monomorphised generics it uses go through QBE. The rest of the
 # standard library is the one mrustc built with gcc (its rlib objects), linked in unchanged.
 #   NFCXX_LD=lld       choose a linker as in nfcxx (default: system cc choice)
+#   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
 #   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
 #   scripts/mrustc-monomir.sh prog.rs -o prog [mrustc flags...]
 #   MRUSTC=<bin>      mrustc binary (default build/mrustc/src/bin/mrustc, from scripts/setup-mrustc.sh)
@@ -43,6 +44,11 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
   cache=$NFCXX_CACHE
   case $cache in /*) ;; *) cache=$start/$cache ;; esac
   case ${NFCXX_CACHE_LOG:-} in ""|/*) ;; *) export NFCXX_CACHE_LOG=$start/$NFCXX_CACHE_LOG ;; esac
+  if [[ ${NFCXX_SSA_OBJECT_CACHE:-} == 1 && $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && command -v ld >/dev/null; then
+    MRUSTC_AS=$(command -v as)
+    MRUSTC_PARTIAL_LD=$(command -v ld)
+    export MRUSTC_AS MRUSTC_PARTIAL_LD
+  fi
   cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$(command -v as)" "${extra[@]}")
   cache_state=$(ruby scripts/mrustc-cache.rb lookup "${cache_args[@]}") || cache_state=""
 fi
@@ -69,20 +75,40 @@ compile_backend() {
   # MRUSTC_MONOMIR_OWN=1: every function of the dump is defined here (static), not only the ones the gcc-built objects lack,
   # so that the translated standard library code runs too (the library crates of scripts/monomir-lib.sh are like that).
   own=(); [ -z "${MRUSTC_MONOMIR_OWN:-}" ] || own=(--linkage /dev/null)
-  ruby "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
+  local ssa=(ruby) translate=(ruby)
+  if [ -n "$cache_state" ]; then
+    export NFCXX_CACHE="$cache"
+    ssa+=(-r"$root/scripts/pathb-function-cache.rb")
+    if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
+      ssa+=(-r"$root/scripts/pathb-object-cache.rb")
+      if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
+        translate+=(-r"$root/scripts/pathb-object-cache.rb")
+      fi
+    fi
+  fi
+  "${translate[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: monomir-to-pathb failed" >&2; exit 1; }
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
   # the QBE text was before.
   sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1
-  local ssa=(ruby)
-  if [ -n "$cache_state" ]; then
-    export NFCXX_CACHE="$cache"
-    ssa+=(-r"$root/scripts/pathb-function-cache.rb")
-  fi
   "${ssa[@]}" "$root/scripts/pathb-ssa-build" -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
   sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1   # Undo QBE escaping of hashed symbols.
   as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
+
+  shopt -s nullglob
+  local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)
+  shopt -u nullglob
+  if [ ${#parts[@]} -gt 0 ]; then
+    # Report the partial link's share of the build next to the object counts.
+    local start=$EPOCHREALTIME
+    "$MRUSTC_PARTIAL_LD" -r "$tmp/prog.o" "${parts[@]}" -o "$tmp/combined.o" || exit 1
+    mv "$tmp/combined.o" "$tmp/prog.o" || exit 1
+    if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
+      local ms=$(( ( ${EPOCHREALTIME/./} - ${start/./} ) / 1000 ))
+      echo "mrustc-partial ${#parts[@]} objects ${ms}ms" >>"$NFCXX_CACHE_LOG"
+    fi
+  fi
 
   ruby -ne 'puts $1 + ".o" if /^crate "(.*)\.mir";$/ =~ $_' "$tmp/prog.mir" > "$tmp/crates" || exit 1
 }

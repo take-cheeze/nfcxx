@@ -6,37 +6,58 @@ require "fileutils"
 require "tempfile"
 
 class PathbFunctionCache
-  def prepare(forms, live)
+  # monomir-to-pathb prints each function on one line or with every
+  # interior line indented. Leave other layouts to the ordinary reader.
+  FUNCTION = /^\(function ("[^"\n]+")(?: .+\)$|\n(?:  [^\n]*\n)*\)$)/
+
+  def parse(text)
     version = Digest::SHA256.new
-    version << RUBY_DESCRIPTION << sx(forms.first)
+    version << RUBY_DESCRIPTION << text.each_line.first << atom_mode.to_s
     %w[pathb-ssa-build pathb-ssa.rb pathb-egraph.rb pathb-ssa-qbe.rb pathb-nothrow.rb pathb-function-cache.rb].each do |name|
       version << Digest::SHA256.file(File.join(__dir__, name)).digest
     end
     dir = File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "ssa", version.hexdigest)
-    FileUtils.mkdir_p(dir)
     @paths = {}
     @hits = {}
+    @cached = {}
+    @original = {}
+    FileUtils.mkdir_p(dir)
+    reduced = text.gsub(FUNCTION) do |body|
+      name = Regexp.last_match(1)
+      path = File.join(dir, Digest::SHA256.hexdigest(body))
+      @paths[name] = path
+      pair = read(path, name)
+      next body unless pair
+
+      @cached[name] = pair.last
+      sx(pair.first)
+    end
+    yield reduced
+  rescue SystemCallError
+    yield text
+  end
+
+  def prepare(forms, live)
+    misses = 0
     input = forms.map do |form|
       next form unless head(form) == "function"
       name = form[1].raw
       next form if live && !live.key?(name.delete('"'))
 
-      path = File.join(dir, Digest::SHA256.hexdigest(sx(form)))
-      @paths[name] = path
-      cached = read(path, name)
-      next form unless cached
-
-      @hits[name] = true
-      cached
+      if @cached[name]
+        @hits[name] = @cached[name]
+      else
+        misses += 1
+        @original[name] = form
+      end
     end
     log = ENV["NFCXX_CACHE_LOG"]
     if log && !log.empty?
-      File.open(log, "a") { |f| f.puts "mrustc-ssa hits=#{@hits.size} misses=#{@paths.size - @hits.size}" }
+      File.open(log, "a") { |f| f.puts "mrustc-ssa hits=#{@hits.size} misses=#{misses}" }
     end
     input
   rescue SystemCallError
-    @paths = @hits = {}
-    forms
+    input
   end
 
   def read(path, name)
@@ -44,21 +65,31 @@ class PathbFunctionCache
     return unless text && checksum == Digest::SHA256.hexdigest(text)
 
     forms = read_forms(text)
-    fn = forms.first
-    fn if forms.size == 1 && head(fn) == "ssa-function" && fn[1].raw == name
-  rescue SystemCallError, Fail
+    return unless forms.size == 2 && head(forms.first) == "function" && head(forms.last) == "ssa-function"
+
+    forms if forms.all? { |f| f[1].is_a?(Str) && f[1].raw == name }
+  rescue SystemCallError, Fail, ArgumentError
     nil
   end
 
   def hit?(form)
-    @hits[form[1].raw]
+    @hits[form[1].raw].equal?(form)
   end
 
   def store(form, result)
     path = @paths[form[1].raw]
     return unless path && result.size == 1
 
-    text = sx(result.first)
+    # Initial pruning must see even references eliminated by optimization.
+    # Preserve linkage, section and startup attributes for that same pass.
+    original = @original.fetch(form[1].raw)
+    attrs = original.drop(2).select do |part|
+      STARTUP_HEAD.key?(head(part)) || %w[static extern weak section].include?(head(part))
+    end
+    refs = {}
+    collect_symbol_refs(original, refs)
+    summary = original.take(2) + attrs + refs.keys.map { |n| Ref.new("@", %("#{n}")) }
+    text = sx(summary) + "\n" + sx(result.first)
     Tempfile.create(".ssa", File.dirname(path)) do |file|
       file.puts Digest::SHA256.hexdigest(text)
       file.write(text)
@@ -73,12 +104,28 @@ end
 # Extend only the Ruby driver's top-level receiver. The standalone mrbbc
 # build compiles that driver without loading this optional Ruby library.
 module PathbIncrementalBuild
-  def convert(forms, live, file)
+  def read_forms(text)
+    return super unless text.start_with?("(ir-module ")
+
     @function_cache = PathbFunctionCache.new
+    @function_cache.parse(text) { |input| super(input) }
+  end
+
+  def reform(form)
+    # A cache hit has already passed through the SSA text reader.
+    return [form] if head(form) == "ssa-function" && @function_cache&.hit?(form)
+
+    super
+  end
+
+  def convert(forms, live, file)
+    return super unless @function_cache
+
     super(@function_cache.prepare(forms, live), live, file)
   end
 
   def optimize_ssa_function(form)
+    return super unless @function_cache
     return [form] if @function_cache.hit?(form)
 
     result = super
