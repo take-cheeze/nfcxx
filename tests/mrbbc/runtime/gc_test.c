@@ -356,6 +356,26 @@ static void body(MV *ret) {
 
   ivar_order();
   ivar_static_order();
+
+#if !MRBBC_GC_CONSERVATIVE && !(defined(MRBBC_RC_COUNTING) && MRBBC_RC_COUNTING)
+  /* the natives' arena (mrbbc_arena_keep): a value only a C local holds survives collections until the arena is restored */
+  {
+    MV u = MRBBC_NIL_INIT;
+    long ai, base;
+    mrbbc_gc_collect();
+    base = mrbbc_gc_count();
+    ai = mrbbc_arena_save();
+    for (i = 0; i < 100; i++) {
+      item_str(&u, i);
+      mrbbc_arena_keep(&u);
+    }
+    mrbbc_gc_collect();
+    check(mrbbc_gc_count() >= base + 100, "the arena keeps its values", mrbbc_gc_count() - base);
+    mrbbc_arena_restore(ai);
+    mrbbc_gc_collect();
+    check(mrbbc_gc_count() <= base, "a restored arena lets them go", mrbbc_gc_count() - base);
+  }
+#endif
   mrbbc_gc_set_threshold(0);
   mrbbc_gc_leave(&gf);
 }

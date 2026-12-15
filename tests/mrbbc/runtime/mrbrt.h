@@ -201,7 +201,8 @@ void mrbbc_rc_after_call(void *slot, MRBBC_WORD old);
 void mrbbc_rc_after_ret(void *slot, MRBBC_WORD old);
 #endif
 /* The arena of the native methods (mruby_compat, a counting runtime): keep takes the count a runtime call gave a value in a C
- * local; restore releases the values kept since save. Without counting they do nothing. */
+ * local; restore releases the values kept since save. Without counting, under the precise roots, a kept value is a root until
+ * the restore (mruby's GC arena); under the conservative collector they do nothing. */
 void mrbbc_arena_keep(const MV *v);
 long mrbbc_arena_save(void);
 void mrbbc_arena_restore(long n);

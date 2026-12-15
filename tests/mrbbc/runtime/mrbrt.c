@@ -143,9 +143,30 @@ static inline void rc_push_item(MV *slot, MV v) {
   *slot = v;
 }
 #else
+#if !MRBBC_GC_CONSERVATIVE
+/* The natives' arena under the precise roots, which do not see their C locals: a value kept is a root until the native
+ * returns or restores the arena (mruby's GC arena). mrbbc_protect restores it when a raise leaves the native's frames. */
+static MV *rc_arena;
+static long rc_arena_n, rc_arena_cap;
+void mrbbc_arena_keep(const MV *v) {
+  if (rc_arena_n == rc_arena_cap) {
+    long cap = rc_arena_cap ? rc_arena_cap * 2 : 64;
+    MV *a = realloc(rc_arena, (size_t)cap * sizeof *a);
+    if (a == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    rc_arena = a;
+    rc_arena_cap = cap;
+  }
+  rc_arena[rc_arena_n++] = *v;
+}
+long mrbbc_arena_save(void) { return rc_arena_n; }
+void mrbbc_arena_restore(long n) {
+  if (rc_arena_n > n) rc_arena_n = n;
+}
+#else
 void mrbbc_arena_keep(const MV *v) { (void)v; }
 long mrbbc_arena_save(void) { return 0; }
 void mrbbc_arena_restore(long n) { (void)n; }
+#endif
 #define rc_inc_value(v) ((void)(v))
 #define rc_dec_value(v) ((void)(v))
 #define rc_set_item(slot, v) (*(slot) = (v))
@@ -24918,7 +24939,7 @@ static void mark_root_set(void) {
   mark_value(&child_status_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
-#if RC_COUNT_ON
+#if RC_COUNT_ON || !MRBBC_GC_CONSERVATIVE
   for (i = 0; i < (size_t)rc_arena_n; i++) mark_value(&rc_arena[i]);  /* (the natives' arena: what their C locals hold) */
 #endif
   if (entry_ret != NULL) mark_value(entry_ret);
@@ -26440,6 +26461,9 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   int previous_pending = unwind_pending, previous_break = unwind_break;
   MV *previous_home = unwind_home;
   long previous_errinfo_n;
+#if !RC_COUNT_ON && !MRBBC_GC_CONSERVATIVE
+  long previous_arena = rc_arena_n;
+#endif
   int failed;
   if (!body || !error) return 0;
   error->kind[0] = error->message[0] = '\0';
@@ -26473,6 +26497,9 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
    * completes (a return or a jump out of it) keeps what its body left: a body inside an enclosing clause pops that clause's
    * $! on its own exit edges (mrb_lower.cpp's pops), and restoring the start value here would undo those pops. */
   if (failed) {
+#if !RC_COUNT_ON && !MRBBC_GC_CONSERVATIVE
+    rc_arena_n = previous_arena; /* the native frames the raise left were the arena's users */
+#endif
     errinfo_n = previous_errinfo_n;
     errinfo_cur = saved_value[1];
     /* exit! in a run of mrbbc_run_status: each region inside the run passes it on at once, before its rescue or ensure code
@@ -26499,8 +26526,8 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
  *   - The switch: a few instructions (mrbbc_ctx_swap) on x86-64 ELF (the callee-saved registers, MXCSR and the x87 control
  *     word are pushed on the stack that is left, and popped from the one entered) and on 32-bit Arm in Thumb-2 (Armv7-M,
  *     Armv7E-M, Armv8-M mainline and Armv7-A/R: r4-r11 and lr, and s16-s31 with a hardware FPU); elsewhere, or with
- *     -DMRBBC_FIBER_UCONTEXT=1, swapcontext. A target with neither (no <ucontext.h>) builds without fibers: Fiber.new raises
- *     NotImplementedError.
+ *     -DMRBBC_FIBER_UCONTEXT=1, swapcontext. A target with neither (no <ucontext.h>, or Emscripten, whose swapcontext does
+ *     not switch) builds without fibers: Fiber.new raises NotImplementedError.
  *   - The state of the runtime that belongs to one stack is saved at each switch and loaded from the context entered
  *     (ExecCtx): the collector's frame chain (gc_top) and the helpers' protected values (each fiber has its own array), the
  *     innermost protected region (runtime_guard: a raise longjmps on its own stack only), the pending return or break, $!
@@ -26548,6 +26575,10 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
 #undef MRBBC_FIBER_NONE
 #define MRBBC_FIBER_NONE 1
 #endif
+#endif
+#if !MRBBC_FIBER_ASM && defined(__EMSCRIPTEN__)
+#undef MRBBC_FIBER_NONE
+#define MRBBC_FIBER_NONE 1
 #endif
 #define MRBBC_FIBER_UCONTEXT (!MRBBC_FIBER_ASM && !MRBBC_FIBER_NONE)
 #if MRBBC_FIBER_UCONTEXT
