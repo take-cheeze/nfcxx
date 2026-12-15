@@ -455,8 +455,17 @@ end
 # Argument effects that only read through the pointer (a string or counted read is a read of a prefix of its extent).
 READ_MODES = %w[read cstr counted].freeze
 
+# The module's constant data, (data "NAME" (const TYPE) ...): string literals and other immutable objects, filled by
+# the driver. Reading one is not a hidden effect, so a closed summary may read it through a call argument that names it.
+BORROW_RODATA = {}
+
 class LocalLifetime
   attr_reader :errors
+
+  # A call argument that names the module's constant data directly (see BORROW_RODATA).
+  def rodata?(x)
+    x.is_a?(IRSym) && x.sig == '@' && BORROW_RODATA.key?(x.name)
+  end
 
   # true when the body calls a callee that may throw (other than the function itself)
   attr_reader :throws
@@ -702,7 +711,7 @@ class LocalLifetime
       raise BadIR, "drop obligation #{r[:name]} collides with a contract argument" if @drops.key?(r[:name])
       @drops[r[:name]] = {root: r[:name], off: 0, width: r[:width], type: r[:type], required: r[:required]}
     end
-    body = f.drop(4).reject { |x| ['slot', 'static', 'weak', 'drop-obligation', 'constructor', 'destructor'].include?(bh(x)) || EH_TABLE_HEADER.include?(bh(x)) }
+    body = f.drop(4).reject { |x| ['slot', 'static', 'weak', 'drop-obligation', 'constructor', 'destructor', 'system'].include?(bh(x)) || EH_TABLE_HEADER.include?(bh(x)) }
     @try_stack = []
     @switch_stack = []
     @exc = {}
@@ -2168,8 +2177,7 @@ class LocalLifetime
         # The callee reads through the pointer, but its extent is not described (a NUL-terminated format string, say).
         # Only external memory qualifies: a local buffer would need its whole extent initialized, which no contract
         # here states. Local and unknown provenance are refused, and external memory is accessed as in the branch below.
-        dead = ->(p) { b = base_origin(p); b.start_with?('ended:') || b.start_with?('expired:') }
-        if !origins.empty? && origins.all? { |p| owned_loan(base_origin(p)) || dead.call(p) }
+        if !origins.empty? && origins.all? { |p| b = base_origin(p); owned_loan(b) || b.start_with?('ended:') || b.start_with?('expired:') }
           # Memory a place owns (a string's heap buffer), which is not the place's own storage: its owner's loan must
           # be live, and must be exclusive when the callee takes the pointer only (operator delete frees the buffer).
           # Its bytes are not tracked, as for any owned memory, so the callee's reads need no initialized bytes here.
@@ -2218,7 +2226,11 @@ class LocalLifetime
         # the callee stores no argument pointer into it. A returned alias into it is external memory.
         check_memory_argument_abi(arg)
         # Memory an owned pointer reaches is not tracked either, but the loan of its owner must allow the access.
-        origins.each { |p| access(p, state, READ_MODES.include?(mode)) } unless mode == 'addr'
+        # A read of constant data (a string literal) touches no state the summary would have to describe: it is not
+        # an access to external memory for a closed summary (see BORROW_RODATA).
+        unless mode == 'addr' || (READ_MODES.include?(mode) && rodata?(arg))
+          origins.each { |p| access(p, state, READ_MODES.include?(mode)) }
+        end
         resolved << [mode, ty, [], deep, true, origins]
         next
       end
@@ -3073,7 +3085,9 @@ end
 # (constructor)/(destructor) functions and alias targets, and what they refer to, transitively. A (weak) or (static)
 # definition nothing reaches is not emitted. Another translation unit that needs a weak (inline, template) definition
 # has its own copy, checked with that unit; the emitted program contains no other code.
-def emitted_functions(forms)
+# TRUSTED: names of functions whose bodies are not checked (system functions with a declared contract): they are
+# emitted, but what only they refer to is not checked code, so the walk does not enter them.
+def emitted_functions(forms, trusted = {})
   defs = {}
   forms.each { |f| defs[bname(f[1])] = f if %w[function global].include?(bh(f)) && f[1].is_a?(IRStr) }
   live = {}
@@ -3102,7 +3116,9 @@ def emitted_functions(forms)
   end
   until work.empty?
     out = []
-    refs.call(defs[work.pop], out)
+    name = work.pop
+    next if trusted.key?(name)
+    refs.call(defs[name], out)
     out.each do |r|
       # A long double function's own name is its x87 entry, which calls the __nfcxx_ldr_ function.
       r = '__nfcxx_ldr_' + r if !defs.key?(r) && defs.key?('__nfcxx_ldr_' + r)
@@ -3174,6 +3190,8 @@ def main(argv)
     end
   end
   semantic_layouts = BorrowLayouts.new(forms, BadIR, BorrowRefused)
+  BORROW_RODATA.clear
+  forms.each { |f| BORROW_RODATA[f[1].to_s] = true if bh(f) == 'data' && f[1].is_a?(IRStr) && bh(f[2]) == 'const' }
   semantic_layouts.interior = forms.select { |f| bh(f) == 'interior-mutable' }.map do |f|
     raise BadIR, 'interior-mutable form' unless f.length == 2 && bh(f[1]) == 'struct'
     raise BadIR, 'interior-mutable struct needs a semantic layout' unless semantic_layouts.lookup(f[1])
@@ -3188,7 +3206,20 @@ def main(argv)
     false
   end
   call_effects = BorrowCallEffects.new(forms + extra, semantic_layouts, BadIR, BorrowRefused)
-  functions = emitted_only ? emitted_functions(forms) : forms.select { |f| bh(f) == 'function' }
+  # A function of a system header (the (system) head: libstdc++, libc) with a declared contract (the module's or an
+  # --effects file's) is trusted to keep it, as a callee without a body is: its body is not checked against it, and
+  # with --emitted-only neither is what only its body reaches. libstdc++'s bodies store pointers to an object's own
+  # buffer and walk external pointers, which the checker does not model, while their callers' contracts
+  # (std::string's constructors, say) are what the program relies on. A system function without a declared contract
+  # is inferred and checked as any other, and a first-party function never takes this path.
+  trusted = {}
+  forms.each do |f|
+    next unless bh(f) == 'function' && f[1].is_a?(IRStr) && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
+    entry = call_effects.lookup(bname(f[1]))
+    trusted[bname(f[1])] = true if entry && entry[:declared]
+  end
+  functions = emitted_only ? emitted_functions(forms, trusted) : forms.select { |f| bh(f) == 'function' }
+  functions = functions.reject { |f| f[1].is_a?(IRStr) && trusted.key?(bname(f[1])) }
   raise BorrowRefused, 'no functions to analyze' if functions.empty?
   # (abi-type "N" SIZE ALIGN ...) gives the size of a by-value aggregate parameter.
   abi_sizes = {}

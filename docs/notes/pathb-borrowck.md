@@ -656,7 +656,10 @@ destructor EDG's lowering calls an obligation of type `object`, which takes the 
   registered right after its `(decl)`. A temporary is registered right before the call that makes it: its
   complete-object constructor, or a function that returns a class through a first parameter (the
   lowering's form for a class with a non-trivial destructor). Whether a slot gets a destructor call is
-  known only at the end of the function, so the frontend keeps a registration only for slots that do.
+  known only at the end of the function, so the frontend keeps a registration only for slots that do. An object
+  that no call makes (a temporary whose constructor emits no code, such as the empty `allocator()` of a default
+  argument) is registered before its first use after each of its destructions, in the order of the text, so once
+  per loop iteration that destroys it. A use in a landing pad registers nothing: the pads only destroy live objects.
 
 The checker treats an object obligation as a C++ object's lifetime, not as Rust ownership:
 
@@ -843,6 +846,32 @@ Their argument is read as a string, and the exception keeps only a copy of it. T
 
 Not covered: `memcpy`, `strcpy` and other writes through an unknown extent, the variadic `printf` family, and a string read from a
 pointer the checker cannot name (a value returned by an uncontracted call). Those remain refused.
+
+### System functions
+
+With `NFCXX_PATHB_BORROW=1` the C++ frontend marks a function declared in a system header (libstdc++, libc) with a
+`(system)` head. Such a function with a declared contract, the module's or an `--effects` file's, is trusted to
+keep it, as a callee without a body is: its body is not checked against the contract, no summary is inferred for
+it, and with `--emitted-only` the walk of emitted code does not enter it, so what only its body reaches is not
+checked either. A `(system)` function without a declared contract is inferred and checked as any other, and
+without `--emitted-only` every function is checked. First-party code never carries the head, so a contract never
+exempts its body (`tests/pathb-borrow/emitted/system_*.ir`).
+
+The point is libstdc++. Its bodies keep a pointer to the object's own inline buffer, walk external pointers and read
+pointers back from memory, which the checker does not model, so no summary can be verified for `std::string`'s
+constructors. What a program relies on is their contracts. `scripts/pathb-string.effects` states them for
+`std::string` (`__cxx11::basic_string<char>`): its constructors (and `operator+`, `substr` and `to_string`, which
+build their result through a leading pointer) initialize the whole object, the destructor and the mutators take it
+exclusively, the observers read it, `operator[]`, `c_str` and `data` return memory the object owns (an owned source),
+and `operator=`, `+=` and `append` return the object itself. A `std::string` program is then checked in full, and
+a `c_str()` pointer used after its string ends is `inactive-loan` (`tests/borrowck/cases/std_string*.cpp`). The
+trust is the contract's: a wrong contract of a system function is not detected. `std::vector<T>` and
+`std::unique_ptr<T>` have a symbol per `T` and no contracts yet.
+
+A call argument that names the module's constant data directly (`(data "NAME" (const TYPE) ...)`, a string literal)
+is read without an access to external memory, so a body that passes a literal to a `cstr` argument still has a
+closed summary. Constant data holds no state a summary would have to describe
+(`tests/pathb-borrow/summaries/rodata_closed.ir`). A writable global stays external memory.
 
 ### Variadic calls (`pathb-stdio.effects`)
 

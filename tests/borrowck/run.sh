@@ -78,4 +78,14 @@ if $nfcxx -fborrowck "$cases/temp_dangle.cpp" -o "$tmp/tdg" 2>"$tmp/err"; then b
 elif grep -q 'borrow check error' "$tmp/err"; then ok "a reference to a temporary kept past its full expression fails the build"
 else bad "temp_dangle.cpp: no diagnostic"; cat "$tmp/err"; fi
 
+# 13. std::string through the trusted contracts of its system-header functions: the program is checked in full (no
+#     refusal note), and a pointer into a string's buffer that outlives the string fails the build.
+if $nfcxx -fborrowck "$cases/std_string.cpp" -o "$tmp/sstr" 2>"$tmp/err" && "$tmp/sstr"; then
+  if grep -q 'borrow check not run' "$tmp/err"; then bad "std::string program: refused by the gate"; cat "$tmp/err"
+  else ok "a std::string program is checked through the string contracts"; fi
+else bad "std_string.cpp did not build and run"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck "$cases/std_string_dangle.cpp" -o "$tmp/sdg" 2>"$tmp/err"; then bad "a dangling c_str() was built"
+elif grep -q 'inactive-loan: .*c_str' "$tmp/err"; then ok "a c_str() pointer used after its string ends fails the build"
+else bad "std_string_dangle.cpp: no diagnostic"; cat "$tmp/err"; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi
