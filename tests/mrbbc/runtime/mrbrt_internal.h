@@ -792,7 +792,9 @@ RT_SHARED const char *op_method(int op);
 RT_SHARED void random_init(const MV *obj, long argc, long kw);
 RT_SHARED int random_default_used(void);
 RT_SHARED long str_char_span(const MStr *s, long i);
+#if !defined(MRBBC_USED_MOD) || MRBBC_USED_MOD || MRBBC_SEPARATE_GEMS
 RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
+#endif
 RT_SHARED void str_store(MV *dst, MV *recv, const Buf *b, unsigned char enc);
 RT_SHARED void str_tr(MV *dst, const MV *recv, const MV *from, const MV *to, int squeeze, int bang);
 RT_SHARED const char *sym_of(const MV *v);

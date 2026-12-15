@@ -1,0 +1,2 @@
+3
+refused: loaded sources require a pointer held by a read, write or advance argument

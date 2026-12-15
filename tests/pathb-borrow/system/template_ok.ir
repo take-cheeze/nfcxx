@@ -1,0 +1,15 @@
+(ir-module "system" (layout (pointer 8) (int 4)))
+; Box<int>::get and Box<int>::put get their contracts from the templates; their bodies (which would not verify) are
+; trusted. main writes through get's owned result while the box is live.
+(borrow-layout (struct "BoxI") 8 8 (field "p" 0 (ptr int)))
+(function "_ZN3BoxIiE3getEv" (ret (ptr int)) (params (param %0 "this" (ptr (struct "BoxI")))) (weak) (system)
+(decl %0 param) (let %1 (ptr int) (load (ptr int) %0)) (return %1))
+(function "_ZN3BoxIiE3putERKi" (ret void) (params (param %0 "this" (ptr (struct "BoxI"))) (param %1 "v" (ptr (const int)))) (weak) (system)
+(decl %0 param) (decl %1 param) (store (ptr (const int)) %0 %1) (return))
+(function "main" (ret int) (params)
+(slot "b" (struct "BoxI") 8 8) (slot "x" int 4 4)
+(decl $"b" val) (store (ptr int) $"b" (null (ptr int)))
+(decl $"x" val) (store int $"x" (const int 1))
+(eval (call void &"_ZN3BoxIiE3putERKi" $"b" $"x"))
+(let %0 (ptr int) (call (ptr int) &"_ZN3BoxIiE3getEv" $"b")) (store int %0 (const int 2))
+(scope-end $"x") (scope-end $"b") (return (const int 0)))

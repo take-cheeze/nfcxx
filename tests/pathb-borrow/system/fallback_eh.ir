@@ -1,0 +1,9 @@
+(ir-module "system" (layout (pointer 8) (int 4)))
+; The exception object of a throw (__cxa_allocate_exception) is the runtime's storage: an external argument takes it.
+(data "msg" (const (array 2 char)) 1 (bytes 120 0))
+(global "_ZTI3Err" (const (array 2 long)) 16 8 (extern))
+(function "main" (ret int) (params)
+(let %0 (ptr void) (call (ptr void) &"__cxa_allocate_exception" (const unsigned_long 8)))
+(eval (call void &"_ZN3ErrC1EPKc" %0 @"msg"))
+(eval (call void &"__cxa_throw" %0 @"_ZTI3Err" (null (ptr void))))
+(unreachable))

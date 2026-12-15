@@ -1,0 +1,11 @@
+(ir-module "system" (layout (pointer 8) (int 4)))
+; The module has Err's layout, so Err(const char*) gets the first of its two file contracts (init): a local Err is
+; constructed.
+(borrow-layout (struct "Err") 8 8 (field "n" 0 long))
+(data "msg" (const (array 2 char)) 1 (bytes 120 0))
+(function "main" (ret int) (params)
+(slot "e" (struct "Err") 8 8)
+(decl $"e" val)
+(eval (call void &"_ZN3ErrC1EPKc" $"e" @"msg"))
+(let %0 long (load long $"e"))
+(scope-end $"e") (return (const int 0)))

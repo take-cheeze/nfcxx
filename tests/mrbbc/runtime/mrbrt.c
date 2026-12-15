@@ -143,9 +143,30 @@ static inline void rc_push_item(MV *slot, MV v) {
   *slot = v;
 }
 #else
+#if !MRBBC_GC_CONSERVATIVE
+/* The natives' arena under the precise roots, which do not see their C locals: a value kept is a root until the native
+ * returns or restores the arena (mruby's GC arena). mrbbc_protect restores it when a raise leaves the native's frames. */
+static MV *rc_arena;
+static long rc_arena_n, rc_arena_cap;
+void mrbbc_arena_keep(const MV *v) {
+  if (rc_arena_n == rc_arena_cap) {
+    long cap = rc_arena_cap ? rc_arena_cap * 2 : 64;
+    MV *a = realloc(rc_arena, (size_t)cap * sizeof *a);
+    if (a == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    rc_arena = a;
+    rc_arena_cap = cap;
+  }
+  rc_arena[rc_arena_n++] = *v;
+}
+long mrbbc_arena_save(void) { return rc_arena_n; }
+void mrbbc_arena_restore(long n) {
+  if (rc_arena_n > n) rc_arena_n = n;
+}
+#else
 void mrbbc_arena_keep(const MV *v) { (void)v; }
 long mrbbc_arena_save(void) { return 0; }
 void mrbbc_arena_restore(long n) { (void)n; }
+#endif
 #define rc_inc_value(v) ((void)(v))
 #define rc_dec_value(v) ((void)(v))
 #define rc_set_item(slot, v) (*(slot) = (v))
@@ -241,7 +262,9 @@ RT_SHARED void buf_release(Buf *b) {
 RT_SHARED void inspect_value(Buf *b, const MV *v);
 static int is_encoding_object(const MV *v);
 RT_SHARED MV to_s_string(const MV *v);
+#if !defined(MRBBC_USED_MOD) || MRBBC_USED_MOD || MRBBC_SEPARATE_GEMS
 RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
+#endif
 static void not_a_name(const MV *v);
 static const char *name_cstr(const MV *v, char *buf, size_t size);
 static void join_value(MV *dst, const MV *recv);
@@ -1195,9 +1218,14 @@ static void sym_rehash(SymTable *table) {
  * unchanged for good, so a hit is right whatever the bytes at another address are (a buffer reused for other names never
  * matches, since its address is not one sym_names keeps). */
 #ifndef MRBBC_NO_SYM_CACHE
+#if MRBBC_SMALL_SYMBOLS
+#define SYM_CACHE_SIZE 32
+#else
+#define SYM_CACHE_SIZE 256
+#endif
 typedef struct SymCache { const char *name; long sym; } SymCache;
-static SymCache sym_cache[256];
-static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & 255]; }
+static SymCache sym_cache[SYM_CACHE_SIZE];
+static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & (SYM_CACHE_SIZE - 1)]; }
 #define SYM_CACHE_FILL(nm, id) do { SymCache *e_ = sym_cache_slot(nm); e_->name = (nm); e_->sym = (id); } while (0)
 #else
 #define SYM_CACHE_FILL(nm, id) ((void)0)
@@ -1300,7 +1328,8 @@ static MV sym_string(const MV *v) {
  * String (MStr.ascii_len) until it changes */
 static int str_ascii_only(const MStr *s) {
   long k;
-  if (s->len > 0 && s->ascii_len == s->len) return 1;
+  if (s->len == 0) return 1; /* (with no write: a static String's cache is set already, and cannot be written) */
+  if (s->ascii_len == s->len) return 1;
   for (k = 0; k < s->len; k++)
     if ((unsigned char)s->p[k] >= 0x80) return 0;
   ((MStr *)s)->ascii_len = s->len;
@@ -1807,6 +1836,9 @@ typedef struct MethCache { const void *cls; const char *name; MHit hit; struct M
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define IVAR_CACHE_SIZE 4096
 #define METH_CACHE_SIZE 4096
+#elif MRBBC_SMALL_SYMBOLS
+#define IVAR_CACHE_SIZE 32
+#define METH_CACHE_SIZE 32
 #else
 #define IVAR_CACHE_SIZE 64
 #define METH_CACHE_SIZE 64
@@ -2669,7 +2701,7 @@ void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, 
 /* A straight run of literal loads (the lowering's lit_run), on the frame's registers r as the VM does them; tmp is a GC-rooted
  * slot for a HASH or ARRAY being built; SETCONST sets a constant of self (r[0], a class body's) or of Object. code: an opcode byte (MRBBC_LIT_*) and its operands, registers as one byte, a names
  * index and a string length as little-endian 16-bit words, an int as 8 or 32 bits; names: the symbols and strings. */
-static int const_rom_link(MClass *c, const MV *val, long k);
+static int const_rom_link(MClass *c, MV *val, long k);
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp) {
   for (;;) {
     const int op = *code++;
@@ -3792,27 +3824,91 @@ static MConst *const_own(MConst **head, MConst *e) {
 /* CONST_ROM's table (mrbbc_crom_init) */
 static const unsigned char *crom;
 static long crom_n, crom_stride;
+static int crom_objs; /* the table's objects (frozen literals) have this runtime's layout */
 
-void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off) {
+void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off, const long *layout) {
+  static const long own[] = {(long)sizeof(MAry), (long)offsetof(MAry, items), (long)sizeof(MHash), (long)offsetof(MHash, keys),
+                             (long)offsetof(MHash, vals), (long)offsetof(MHash, dflt), (long)offsetof(MHash, dflt_val),
+                             (long)offsetof(MHash, has_dflt), (long)offsetof(MHash, ident), (long)offsetof(MHash, cls),
+                             (long)offsetof(MHash, idx), (long)offsetof(MHash, idx_off), (long)offsetof(MStr, p),
+                             (long)offsetof(MStr, enc), (long)offsetof(MStr, ascii_len), (long)offsetof(MStr, inline_buf)};
   if (stride != (long)sizeof(MConst) || val_off != (long)offsetof(MConst, val) || next_off != (long)offsetof(MConst, next))
     return;
   crom = table;
   crom_n = n;
   crom_stride = stride;
+  crom_objs = layout != NULL && memcmp(layout, own, sizeof own) == 0;
+}
+
+/* an item of a static object and the item of the literal it stands for: the same immediate, or a String of the same bytes,
+ * frozen as the static one is (a static String a constant holds that is not frozen is one the program never changes: the
+ * lowering's const_rom_strings_kept) */
+static int const_rom_same_item(const MV *v, const MV *rom) {
+#if MRBBC_VALUE == 16
+  return same_value(v, rom);
+#else
+  const GCHdr *r, *h;
+  const MStr *a, *b;
+  if (same_value(v, rom)) return 1;
+  if ((rom->w & 3) != 0 || rom->w <= MRBBC_W_TRUE || (v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return 0;
+  r = HDR(ptr_of(rom));
+  h = HDR(ptr_of(v));
+  if (!r->stack || r->kind != GC_STR || h->kind != GC_STR || h->stack || h->frozen != r->frozen) return 0;
+  a = ptr_of(v);
+  b = ptr_of(rom);
+  return a->len == b->len && a->enc == b->enc && memcmp(a->p, b->p, (size_t)a->len) == 0;
+#endif
+}
+
+/* Whether the static object rom (a CONST_ROM node's frozen literal) is what v is: an object of the heap of the same kind,
+ * frozen as it is, with the same items or bytes. */
+static int const_rom_same(const MV *v, const MV *rom) {
+  const GCHdr *r, *h;
+  long i;
+#if MRBBC_VALUE == 16
+  (void)v, (void)rom, (void)r, (void)h, (void)i, (void)const_rom_same_item;
+  return 0; /* (the lowering makes no static objects without word values) */
+#else
+  if (!crom_objs || (rom->w & 3) != 0 || rom->w <= MRBBC_W_TRUE || (v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return 0;
+  r = HDR(ptr_of(rom));
+  h = HDR(ptr_of(v));
+  if (!r->stack || h->stack || r->kind != h->kind || !h->frozen) return 0;
+  if (h->kind == GC_ARY) {
+    const MAry *a = ary_of(v), *b = ptr_of(rom);
+    if (a->len != b->len) return 0;
+    for (i = 0; i < a->len; i++)
+      if (!const_rom_same_item(&a->items[i], &b->items[i])) return 0;
+    return 1;
+  }
+  if (h->kind == GC_HASH) {
+    const MHash *a = ptr_of(v), *b = ptr_of(rom);
+    if (a->len != b->len || a->has_dflt || a->ident || a->cls != NULL || tag_of(&a->dflt) != MRBBC_NIL) return 0;
+    for (i = 0; i < a->len; i++)
+      if (!same_value(&a->keys[i], &b->keys[i]) || !const_rom_same_item(&a->vals[i], &b->vals[i])) return 0;
+    return 1;
+  }
+  if (h->kind == GC_STR) {
+    const MStr *a = ptr_of(v), *b = ptr_of(rom);
+    return a->len == b->len && a->enc == b->enc && memcmp(a->p, b->p, (size_t)a->len) == 0;
+  }
+  return 0;
+#endif
 }
 
 /* Links node k of the table as a constant of c when it is the constant the set makes: its name is the static symbol it
  * names, val is its value, and c's list has the static nodes it follows (none of its name, the lowering's chain says) after
  * entries of the heap that do not have its name either. It goes below those: a list holds a name once, so its order is
  * only an enumeration's. 1 when it did. */
-static int const_rom_link(MClass *c, const MV *val, long k) {
+static int const_rom_link(MClass *c, MV *val, long k) {
   const MConst *e;
   MConst **at = &c->consts;
   long sym;
+  int obj;
 #if !MRBBC_NO_SYMTAB
   if (crom == NULL || k < 0 || k >= crom_n) return 0;
   e = (const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride);
-  if (!e->rom || !same_value(val, &e->val) || (long)e->sym >= symtab_n) return 0;
+  obj = !same_value(val, &e->val);
+  if (!e->rom || (obj && !const_rom_same(val, &e->val)) || (long)e->sym >= symtab_n) return 0;
   sym = SYM_STATIC_BASE + (long)e->sym;
   if (sym_static_id((long)e->sym) != sym) return 0;
   for (; *at != NULL && !(*at)->rom; at = &(*at)->next)
@@ -3820,9 +3916,15 @@ static int const_rom_link(MClass *c, const MV *val, long k) {
   if (*at != e->next) return 0;
   *at = (MConst *)(uintptr_t)e;
   meth_epoch++; /* the constant cache */
+  if (obj) {
+    /* the register gets the static object too, so every reference is to the constant's (the literal had no other) */
+    const MV old = *val;
+    rc_fput(val, e->val);
+    rc_frelease(old);
+  }
   return 1;
 #else
-  (void)c; (void)val; (void)k; (void)e; (void)at; (void)sym;
+  (void)c; (void)val; (void)k; (void)e; (void)at; (void)sym; (void)obj; (void)const_rom_same;
   return 0;
 #endif
 }
@@ -4170,10 +4272,15 @@ static void private_const_error(const MClass *owner, const char *name) {
 /* The constant cache (see "lookup caches"): keyed by the site's scope, which is a scope string (mrbbc_getconst_lex), NULL
  * (mrbbc_getconst) or the class of an A::B read (mrbbc_getmcnst), and its name string (the lowered code's static strings).
  * Valid while meth_epoch holds (a constant set, a class made or named, an include, a superclass, and every collection bump
- * it). Only a found constant is cached; a NameError is raised each time. */
+ * it). Only a found constant is cached; a NameError is raised each time. Entries (a power of two): 4096 on a hosted target, 32
+ * elsewhere; -DMRBBC_CONST_CACHE=entries sets them (a frame of a game reads more constants than 32 entries hold). */
 typedef struct ConstCache { const void *scope; const char *name; MV val; unsigned long epoch; } ConstCache;
-#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#ifdef MRBBC_CONST_CACHE
+#define CONST_CACHE_SIZE (MRBBC_CONST_CACHE)
+#elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define CONST_CACHE_SIZE 4096
+#elif MRBBC_SMALL_SYMBOLS
+#define CONST_CACHE_SIZE 16
 #else
 #define CONST_CACHE_SIZE 32
 #endif
@@ -4395,7 +4502,7 @@ void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) 
 
 #if !MRBBC_NO_SYMTAB
 /* SETCONST of an immediate the lowering knows (CONST_ROM): node k of the table when it links, else mrbbc_setconst's */
-void mrbbc_setconst_rom(const MV *target, int name, const MV *val, long node) {
+void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node) {
   MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
   MV owner = ptr_value(MRBBC_CLS, c);
   check_mutable(&owner);
@@ -5210,6 +5317,7 @@ static long obj_ivar_count(MObj *o) {
  * ivar epoch: a SETIV site's cell is filled only after its check that self is mutable (mrbbc_setiv_ic), and the lowering
  * writes a hit with no further check (mrb_lower.cpp's emit_setiv), so no cell may keep a frozen object. */
 static void freeze_object(const MV *v) {
+  if (HDR(ptr_of(v))->frozen) return; /* (a static object is frozen already, and cannot be written) */
   HDR(ptr_of(v))->frozen = 1;
   if ((tag_of(v) == MRBBC_OBJ && obj_has_ivars(obj_of(v))) || (tag_of(v) == MRBBC_CLS && cls_of(v)->ivars != NULL))
     ivar_epoch++;
@@ -5433,7 +5541,11 @@ static MIvar *gvar_head = NULL;
 /* The globals a lookup has found, by the address of the name (the lowered code passes its symbol's string): an entry is
  * never removed from gvar_head, so a hit is one compare of the name rather than a walk of every global. */
 #ifndef MRBBC_NO_GVAR_CACHE
+#if MRBBC_SMALL_SYMBOLS
+#define GVAR_CACHE 16
+#else
 #define GVAR_CACHE 64
+#endif
 static struct { const char *name; MIvar *g; } gvar_cache[GVAR_CACHE];
 #endif
 static MIvar *gvar_find(const char *name) {
@@ -6072,7 +6184,7 @@ RT_SHARED void check_mutable(const MV *v) {
   if ((w & 3) == 0 && w > MRBBC_W_TRUE) {
     GCHdr *h = (GCHdr *)(uintptr_t)w - 1;
     int t = kind_tag(h->kind);
-    if (t != MRBBC_INT && t != MRBBC_FLT && !h->frozen) {
+    if (t != MRBBC_INT && t != MRBBC_FLT && !h->frozen && !h->stack) {
       if (h->kind == GC_STR) {
         MStr *s = (MStr *)(void *)(h + 1);
         s->ascii_len = 0;  /* the String is about to change (str_ascii_only) */
@@ -6083,6 +6195,8 @@ RT_SHARED void check_mutable(const MV *v) {
   }
 #endif
   if (value_frozen(v)) frozen_error(v);
+  /* a static String that is not frozen (CONST_ROM's: the lowering proved no write reaches it) */
+  if (tag_of(v) == MRBBC_STR && HDR(ptr_of(v))->stack) mrbbc_raise("RuntimeError", "a static String cannot change");
   if (tag_of(v) == MRBBC_STR) {
     str_of(v)->ascii_len = 0;  /* the String is about to change: str_ascii_only scans it again */
     if (str_borrowed(str_of(v))) str_unshare(str_of(v));
@@ -6565,7 +6679,11 @@ static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper) {
 }
 
 /* The arrays being inspected, so that an array that contains itself prints as mruby prints it ("[...]"). */
+#if MRBBC_SMALL_SYMBOLS
+#define INSPECT_DEPTH 32
+#else
 #define INSPECT_DEPTH 64
+#endif
 static const MAry *inspecting[INSPECT_DEPTH];
 static int inspect_depth;
 
@@ -7759,7 +7877,11 @@ static int key_eql(const MV *x, const MV *y) {
 
 /* the code of a key for the index, the same for keys that key_eql (an Array's from its elements); 0 when the key has no
  * code (its kind, or nesting past 8) */
+#if MRBBC_SMALL_SYMBOLS
+#define HASH_INDEX_MIN 32
+#else
 #define HASH_INDEX_MIN 16
+#endif
 static uint64_t mix64(uint64_t x) {
   x ^= x >> 33;
   x *= UINT64_C(0xff51afd7ed558ccd);
@@ -9277,10 +9399,17 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
     rc_fput(dst, int_value(result));
     return;
   }
+#ifndef MRBBC_USED_POW
+#define MRBBC_USED_POW 1
+#endif
   if (is_num(a) && is_num(b)) {
+#if MRBBC_USED_POW
     double x = num_double(a), y = num_double(b);
     rc_fput(dst, flt_value(rt_pow(x, y)));
     return;
+#else
+    mrbbc_raise("NotImplementedError", "Float ** is not in this build (MRBBC_USED_POW=0)");
+#endif
   }
   if (tag_of(a) == MRBBC_FLT) {
     if (tag_of(b) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Float");
@@ -9487,9 +9616,16 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     rc_fput(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
     return;
   }
+#ifndef MRBBC_USED_MOD
+#define MRBBC_USED_MOD 1
+#endif
   if (op == MRBBC_OP_MOD && tag_of(a) == MRBBC_STR) {
+#if MRBBC_USED_MOD
     str_format(dst, a, b);  /* String#% (sprintf) */
     return;
+#else
+    mrbbc_raise("NotImplementedError", "String#% is not in this build (MRBBC_USED_MOD=0)");
+#endif
   }
   if (op >= MRBBC_OP_MOD && tag_of(a) != MRBBC_INT &&
       !(op == MRBBC_OP_MOD && tag_of(a) == MRBBC_FLT) &&
@@ -12831,14 +12967,15 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
   long k;
   if (tag_of(recv) != MRBBC_CLS) {
     no_method(which == MRBBC_S_META_ALIAS ? "alias_method" :
-              which == MRBBC_S_META_MODULE_FUNC ? "module_function" : "private_class_method", recv);
+              which == MRBBC_S_META_MODULE_FUNC ? "module_function" :
+              which == MRBBC_S_META_REMOVE ? "remove_method" : "private_class_method", recv);
   }
   c = cls_of(recv);
   if (which == MRBBC_S_META_MODULE_FUNC) {
     if (!c->is_module) no_method("module_function", recv);
     check_mutable(recv);
   }
-  if (which == MRBBC_S_META_PRIVATE_CLASS) {
+  if (which == MRBBC_S_META_PRIVATE_CLASS || which == MRBBC_S_META_REMOVE) {
     MV owner = *recv;
     check_mutable(&owner);
   }
@@ -12882,6 +13019,17 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
         e = add_def(&c->sdefs, name, from.id, from.min, from.max, from.kd | (from.fast ? 2 : 0));
         e->ivar = from.ivar;
         dm_copy(e, &from);
+      }
+      continue;
+    }
+    if (which == MRBBC_S_META_REMOVE) {
+      const char *name;
+      char held[256];
+      name = name_cstr(&argv[k], held, sizeof held);
+      if (!remove_def(&c->defs, name)) {
+        char message[512];
+        snprintf(message, sizeof message, "method '%s' not defined in %s", name, c->name);
+        mrbbc_raise("NameError", message);
       }
       continue;
     }
@@ -13717,7 +13865,9 @@ static int def_plain(const MDef *d) {
 static void ic_fast(SendIC *ic, int finder, const MDef *d) {
   ic->eptr = &meth_epoch;
   ic->aptr = &pending_alias_owner;
-  ic->fast = finder != 1 && d != NULL && ic->checked != 0 && (ic->checked & 3) == 0 && def_plain(d);
+  /* an explicit receiver's call (finder 1) checks the visibility, which a public method passes for any caller */
+  ic->fast = (finder != 1 || (d != NULL && d->visibility == 0)) && d != NULL && ic->checked != 0 && (ic->checked & 3) == 0 &&
+             def_plain(d);
   ic->fid = d != NULL ? d->id : 0;
 }
 typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
@@ -13760,6 +13910,10 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     if (prim && ic->cls == class_of_value(recv)) return -1;
   } else if (ic->epoch == meth_epoch && plain && ic->cls == obj_of(recv)->cls) {
     ic->recv = *recv;
+    if (ic->fast && ic->checked == IC_CALL(argc, kw)) {
+      pending_alias_owner = NULL;
+      return ic->fid;
+    }
     return ic_hit(ic, finder, caller, recv, name, argc, kw);
   }
   id = finder == 0 ? mrbbc_find(recv, name, argc, kw) : finder == 1 ? find_send_from(caller, recv, name, argc, kw)
@@ -13861,6 +14015,39 @@ static void static_dyn_check(const char *key) {
 void mrbbc_static_names_init(const char *const *names, long n) {
   static_names = names;
   static_nnames = n;
+}
+
+/* SEND_CACHE: the inline caches of the shared send sites, one table for every site. An entry is a send cell of one name and
+ * finder (a site's name is its static string, so the pointer is the name); its receiver checks are find_ic_from's. */
+#if defined(MRBBC_SEND_CACHE) && MRBBC_SEND_CACHE > 0
+typedef struct SendCache { const char *name; long finder; SendIC ic; } SendCache;
+static SendCache send_cache[MRBBC_SEND_CACHE];
+#endif
+int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw) {
+  /* find_ic_from's finders: 0 mrbbc_find's (self), 1 an explicit receiver's, 2 mrbbc_find_any's */
+  int f = finder == 0 ? 2 : finder == 1 ? 1 : 0;
+  const MV *r = f == 0 ? self : recv;
+#if defined(MRBBC_SEND_CACHE) && MRBBC_SEND_CACHE > 0
+  int tag = tag_of(r);
+  const void *key = tag == MRBBC_OBJ ? (const void *)obj_of(r)->cls : tag == MRBBC_CLS ? (const void *)cls_of(r)
+                                                                                     : (const void *)(uintptr_t)tag;
+  SendCache *e = &send_cache[lookup_slot(key, name, MRBBC_SEND_CACHE)];
+  if (e->name != name || e->finder != f) {
+    memset(e, 0, sizeof *e);
+    e->name = name;
+    e->finder = f;
+  }
+  /* mrbbc_find_ic's hot path, for every finder (a fast method of an explicit receiver's call is public) */
+  if (e->ic.epoch == meth_epoch && e->ic.def != NULL && same_value(&e->ic.recv, r) && e->ic.checked == IC_CALL(argc, kw) &&
+      e->ic.fast) {
+    pending_alias_owner = NULL;
+    return e->ic.fid;
+  }
+  return find_ic_from(f, f == 1 ? self : NULL, r, name, argc, kw, &e->ic);
+#else
+  return f == 2 ? mrbbc_find_any(r, name, argc, kw) : f == 1 ? mrbbc_find_send_self(self, r, name, argc, kw)
+                                                     : mrbbc_find(r, name, argc, kw);
+#endif
 }
 
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) {
@@ -23712,6 +23899,8 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
 #define GC_MIN_THRESHOLD ((size_t)(MRBBC_GC_MIN_THRESHOLD))
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define GC_MIN_THRESHOLD ((size_t)16 << 20)
+#elif MRBBC_SMALL_SYMBOLS
+#define GC_MIN_THRESHOLD ((size_t)16 << 10)
 #else
 #define GC_MIN_THRESHOLD ((size_t)32 << 10)
 #endif
@@ -24952,7 +25141,7 @@ static void mark_root_set(void) {
   mark_value(&child_status_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
-#if RC_COUNT_ON
+#if RC_COUNT_ON || !MRBBC_GC_CONSERVATIVE
   for (i = 0; i < (size_t)rc_arena_n; i++) mark_value(&rc_arena[i]);  /* (the natives' arena: what their C locals hold) */
 #endif
   if (entry_ret != NULL) mark_value(entry_ret);
@@ -26153,7 +26342,9 @@ static MObj **stk_fwd(const MObj *o) { return (MObj **)(void *)((char *)(uintptr
 static unsigned long stk_made; /* objects made in a slot (MRBBC_GC_STATS=2) */
 static long stk_moves;         /* the moves to the heap: an owner compares the count across a call (mrbbc_stk_counter) */
 typedef struct StkLayout { const MObj *obj; const MClass *cls; const char *const *names; } StkLayout;
-#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#if MRBBC_SMALL_SYMBOLS
+#define STK_LAYOUTS 16
+#elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define STK_LAYOUTS 64
 #else
 #define STK_LAYOUTS 32 /* 12 bytes of static RAM each */
@@ -26478,6 +26669,9 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   int previous_pending = unwind_pending, previous_break = unwind_break;
   MV *previous_home = unwind_home;
   long previous_errinfo_n;
+#if !RC_COUNT_ON && !MRBBC_GC_CONSERVATIVE
+  long previous_arena = rc_arena_n;
+#endif
   int failed;
   if (!body || !error) return 0;
   error->kind[0] = error->message[0] = '\0';
@@ -26511,6 +26705,9 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
    * completes (a return or a jump out of it) keeps what its body left: a body inside an enclosing clause pops that clause's
    * $! on its own exit edges (mrb_lower.cpp's pops), and restoring the start value here would undo those pops. */
   if (failed) {
+#if !RC_COUNT_ON && !MRBBC_GC_CONSERVATIVE
+    rc_arena_n = previous_arena; /* the native frames the raise left were the arena's users */
+#endif
     errinfo_n = previous_errinfo_n;
     errinfo_cur = saved_value[1];
     /* exit! in a run of mrbbc_run_status: each region inside the run passes it on at once, before its rescue or ensure code

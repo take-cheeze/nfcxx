@@ -4570,6 +4570,11 @@ microcontroller), linked into the class's lists in place instead of being built 
   share a node; a later `private :name` (public, protected) of the body is folded into the node's visibility.
 - A constant set to a small Integer, nil, true or false (CONST_ROM, `mrbbc_setconst_rom`, the literal run's
   `SETCONST_ROM`) is a static `MConst`; it needs `--sym-ids` (the node names its constant by static symbol).
+- A constant set to a frozen literal Array or Hash (fewer than 16 keys) of immediates, or to a frozen String literal, is a
+  static object (the frozen flag set too); the Strings an Array or Hash literal holds may be static ones too when the
+  lowering proves (`const_rom_strings_kept`, a taint of the constant's reads over the closed world) that no write reaches
+  them. The literal is still made; `mrbbc_setconst_rom` takes the static object only when the two are the same, and gives
+  the register the static one, the literal's only other holder.
 
 Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
 them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,
