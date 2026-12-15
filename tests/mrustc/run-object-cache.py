@@ -12,6 +12,7 @@ import time
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--trials", type=int, default=1)
+parser.add_argument("--baseline", type=Path, help="also time an earlier mrustc-session.rb with objects enabled")
 args = parser.parse_args()
 if args.trials < 1:
     parser.error("expected at least one trial")
@@ -44,36 +45,48 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
     src.write_text(program(1))
     sessions = {}
     samples = {}
-    for mode in ("ssa", "objects"):
+    drivers = {"ssa": root / "scripts/mrustc-session.rb"}
+    if args.baseline:
+        drivers["original"] = args.baseline.resolve()
+    drivers["objects"] = drivers["ssa"]
+    for mode, driver in drivers.items():
         env = dict(os.environ, NFCXX_CACHE=str(folder / (mode + "-cache")),
                    NFCXX_CACHE_LOG=str(folder / (mode + ".log")),
-                   NFCXX_SSA_OBJECT_CACHE=str(int(mode == "objects")))
+                   NFCXX_SSA_OBJECT_CACHE=str(int(mode != "ssa")))
         sessions[mode] = stack.enter_context(subprocess.Popen(
-            [root / "scripts/mrustc-session.rb", src, "-o", folder / mode],
+            [driver, src, "-o", folder / mode],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
         samples[mode] = []
 
-    for revision in range(1, args.trials + 2):
-        src.write_text(program(revision))
+    for revision in range(1, args.trials + 3):
+        # Finish with only a data edit: no newly compiled leaf can supply
+        # the checked-shift helper required by the eight restored bodies.
+        data_only = revision == args.trials + 2
+        text = program(revision - 1).replace("revision ", "edited ") if data_only else program(revision)
+        src.write_text(text)
         subprocess.run(["rustc", "--edition=2021", src, "-o", folder / "reference"], check=True)
         expected = subprocess.check_output([folder / "reference"])
-        for mode in (list(sessions) if revision % 2 else reversed(sessions)):
+        order = list(sessions)
+        offset = revision % len(order)
+        for mode in order[offset:] + order[:offset]:
             p = sessions[mode]
             start = time.monotonic()
             print("build", file=p.stdin, flush=True)
             if p.stdout.readline().strip() != "ok":
                 raise RuntimeError(f"{mode} failed on revision {revision}")
-            samples[mode].append(round(1000 * (time.monotonic() - start)))
+            if not data_only:
+                samples[mode].append(round(1000 * (time.monotonic() - start)))
             if subprocess.check_output([folder / mode]) != expected:
                 raise RuntimeError(f"{mode} disagrees with rustc on revision {revision}")
         log = (folder / "objects.log").read_text()
-        counts = re.findall(r"^mrustc-objects hits=(\d+) misses=(\d+)", log, re.MULTILINE)
+        counts = re.findall(r"^mrustc-objects hits=(\d+) misses=(\d+) early=(\d+)", log, re.MULTILINE)
         if len(counts) != revision:
             raise RuntimeError(f"missing object cache statistics for revision {revision}")
-        hits, misses = map(int, counts[-1])
-        if not misses or (revision == 1 and hits) or (revision > 1 and hits < 7):
-            raise RuntimeError(f"unexpected cache counts {hits=} {misses=}")
-        print(f"revision {revision} {hits=} {misses=}", flush=True)
+        hits, misses, early = map(int, counts[-1])
+        expected_early = 8 if data_only else (0 if revision == 1 else 7)
+        if early != expected_early or (not data_only and not misses) or (revision == 1 and hits):
+            raise RuntimeError(f"unexpected cache counts {hits=} {misses=} {early=}")
+        print(f"revision {revision} {hits=} {misses=} {early=}", flush=True)
 
     for mode, p in sessions.items():
         p.stdin.close()
