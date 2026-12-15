@@ -159,12 +159,37 @@ static void str_encode_buf(Buf *out, const MV *recv, unsigned char from, unsigne
 
 /* encode(to, **opts) and encode!(to, **opts): the converted copy, or the receiver rewritten in place (encode!). opts may be
  * NULL (no options). */
+#ifndef MRBBC_ENC_MRUBY
+#define MRBBC_ENC_MRUBY 0
+#endif
+/* whether a String names an encoding the runtime has (encoding_arg's three and their aliases, any letter case) */
+static int enc_name_known(const MV *arg) {
+  static const char *const names[] = {"UTF-8", "ASCII-8BIT", "BINARY", "US-ASCII", "ASCII"};
+  size_t k;
+  long i;
+  if (tag_of(arg) != MRBBC_STR) return 1; /* an Encoding object, or encoding_arg's TypeError */
+  for (k = 0; k < sizeof names / sizeof names[0]; k++) {
+    if ((long)strlen(names[k]) != str_of(arg)->len) continue;
+    for (i = 0; i < str_of(arg)->len; i++) {
+      char c = str_of(arg)->p[i];
+      if ((c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c) != names[k][i]) break;
+    }
+    if (i == str_of(arg)->len) return 1;
+  }
+  return 0;
+}
+
 void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from_arg, const MV *opts, int bang) {
   Buf out = BUF_INIT;
   unsigned char from, to;
   int inv, undef;
   if (tag_of(recv) != MRBBC_STR) no_method(bang ? "encode!" : "encode", recv);
   if (bang) check_mutable(recv);
+  /* MRBBC_ENC_MRUBY: mruby has no transcoder, so an encoding it lacks (Shift_JIS) leaves the bytes as they are */
+  if (MRBBC_ENC_MRUBY && ((to_arg != NULL && !enc_name_known(to_arg)) || (from_arg != NULL && !enc_name_known(from_arg)))) {
+    *dst = bang ? *recv : new_str_enc(str_of(recv)->enc, str_of(recv)->p, str_of(recv)->len);
+    return;
+  }
   to = (to_arg == NULL || tag_of(to_arg) == MRBBC_NIL) ? MRBBC_ENC_UTF8 : encoding_arg(to_arg);
   from = (from_arg == NULL || tag_of(from_arg) == MRBBC_NIL) ? str_of(recv)->enc : encoding_arg(from_arg);
   inv = enc_replace_option(opts, "invalid");

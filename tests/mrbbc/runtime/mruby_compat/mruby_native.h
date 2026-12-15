@@ -186,10 +186,12 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   return 1;
 }
 
-/* installed by nfcx_state_init: the hook of the mrbbc runtime, and the state the C functions get */
+static inline int nfcx_dup_alloc(MV *made, const MV *recv);  /* below, with the data objects */
+/* installed by nfcx_state_init: the hooks of the mrbbc runtime, and the state the C functions get */
 static inline void nfcx_native_install(mrb_state *M) {
   nfcx_M = M;
   mrbbc_set_native_hook(nfcx_native_hook);
+  mrbbc_set_dup_alloc_hook(nfcx_dup_alloc);
 }
 
 /* the arity of an aspec, as the runtime's registration takes it (min, max; max -1 with a rest parameter) */
@@ -578,6 +580,21 @@ static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
   mrbbc_setiv(&v, nfcx_data_ivar, &box);
 }
 
+/* dup and clone of a C data object (mrbrt.c's dup alloc hook): the copy is a new instance with a data box of its own, empty,
+ * of the same type, as mruby's copy of an MRB_TT_DATA object has no data until its initialize_copy makes it. Sharing the
+ * original's box would make the copy an alias of the original's C struct. */
+static inline int nfcx_dup_alloc(MV *made, const MV *recv) {
+  nfcx_data_box *b;
+  MV cls;
+  if (mrbbc_tag(recv) != MRBBC_OBJ) return 0;
+  b = nfcx_data_box_of(*recv);
+  if (b == NULL) return 0;
+  mrbbc_obj_class(&cls, recv);
+  mrbbc_alloc(made, &cls);
+  mrb_data_init(*made, NULL, b->t);
+  return 1;
+}
+
 static inline RData *mrb_data_object_alloc(mrb_state *M, RClass *c, void *p, const mrb_data_type *t) {
   RObject *o = mrb_obj_alloc(M, MRB_TT_DATA, c);
   nfcx_data_box *b;
@@ -693,6 +710,9 @@ static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n
   mrbbc_str_new_static(&v, s, (long)n);  /* borrowed, as mruby's NOFREE String: the bytes are not copied */
   return nfcx_out(v);
 }
+#ifndef mrb_str_new_lit
+#define mrb_str_new_lit(M, lit) mrb_str_new_static((M), (lit), sizeof(lit) - 1)
+#endif
 static inline void mrb_str_cat_cstr(mrb_state *M, mrb_value s, const char *c) { mrb_str_buf_cat(M, s, c, strlen(c)); }
 static inline void mrb_str_cat(mrb_state *M, mrb_value s, const char *p, mrb_int n) { mrb_str_buf_cat(M, s, p, (size_t)n); }
 static inline char *mrb_str_to_cstr(mrb_state *M, mrb_value s) {
@@ -943,6 +963,9 @@ typedef struct mrb_method_t {
 } mrb_method_t;
 #define MRB_METHOD_FUNC_P(m) (((m).flags & MRB_METHOD_FUNC_FL) != 0)
 #define MRB_METHOD_FUNC(m) ((m).as.func)
+/* mruby's other names of the two */
+#define MRB_METHOD_CFUNC_P(m) MRB_METHOD_FUNC_P(m)
+#define MRB_METHOD_CFUNC(m) MRB_METHOD_FUNC(m)
 static inline mrb_value nfcx_array_sort_bang(mrb_state *M, mrb_value self) {
   mrb_value blk = mrb_nil_value();
   mrb_value ret = mrb_nil_value();
@@ -957,6 +980,22 @@ static inline mrb_method_t nfcx_method_search(mrb_state *M, RClass *c, mrb_sym s
   m.flags = 0;
   m.as.func = NULL;
   if (!c || !name) return m;
+  {
+    /* the runtime's lookup: a program method is a Ruby one (a proc), a native one the C function of its registry entry */
+    static RProc nfcx_ruby_method;
+    mrb_value t = nfcx_method_target(c);
+    int id = mrbbc_instance_method_id(&t, name);
+    if (id >= MRBBC_NATIVE_ID_BASE && id - MRBBC_NATIVE_ID_BASE < nfcx_native_ids) {
+      const nfcx_native *e = nfcx_native_at(id - MRBBC_NATIVE_ID_BASE);
+      m.flags = MRB_METHOD_FUNC_FL;
+      m.as.func = e->rows != NULL ? e->rows[id - MRBBC_NATIVE_ID_BASE - e->first].fn : e->fn;
+      return m;
+    }
+    if (id >= 0 && id < MRBBC_NATIVE_ID_BASE) {
+      m.as.proc = &nfcx_ruby_method;
+      return m;
+    }
+  }
   if (c->builtin && c->name && strcmp(c->name, "Array") == 0 && strcmp(name, "sort!") == 0) {
     m.flags = MRB_METHOD_FUNC_FL;
     m.as.func = nfcx_array_sort_bang;
