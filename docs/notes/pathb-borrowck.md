@@ -1013,6 +1013,11 @@ The bytes it reaches are not tracked, as for external memory: their initializati
 business. Pointer arithmetic stays in owned memory, a pointer loaded from it is unknown, and a store
 or copy of a pointer that is not external into it is refused, as it may escape a local address.
 A returned owned pointer whose owner is a local is `return-local-address` of the owner.
+An owned pointer may be passed to an `external` argument (a string's `_M_destroy` hands its buffer to
+`operator delete`): the owner's loan must be active, and exclusive for a `void` pointee, which the callee takes
+only to free. An owned pointer whose owner's scope or loan has ended is an error at the call
+(`tests/pathb-borrow/heap/owned_delete*.ir`). Summary inference offers `external` only for a scalar or `void`
+pointee, the only ones an external argument may name.
 
 A body checked against a contract with an owned source returns an owned pointer of that argument's
 region. A pointer the body loads from the region and did not store there would be unknown. For a
@@ -1193,6 +1198,11 @@ Every error stayed the same error. Counted with each function checked on its own
 inferred mode fell from 8416 to 6152, and to 759 among emitted functions. The leading program refusal is still
 a call without a contract: mostly a module function that gets no summary, because a parameter points to a
 struct with no layout record (`std::string`, `void *`), it touches globals, or its body is refused.
+
+A `switch` is a branch to each of its `(case C)` and `(default)` markers, at any depth of its body's blocks (a
+nested switch's markers are its own), and to the statement after it when it has no default. The checker does not
+follow which case the value selects, so every entry is checked, as both arms of an `if` are. `break` leaves the
+switch, and a case without one falls through into the next (`tests/pathb-borrow/emitted/switch_*.cpp`).
 
 `(set %N OPERAND)`, which lowers `?:`, `&&` and `||`, reassigns a register. A pointer register
 assigned on each branch carries the union of their provenance. `(null PTR)` has no provenance, so

@@ -704,6 +704,7 @@ class LocalLifetime
     end
     body = f.drop(4).reject { |x| ['slot', 'static', 'weak', 'drop-obligation'].include?(bh(x)) || EH_TABLE_HEADER.include?(bh(x)) }
     @try_stack = []
+    @switch_stack = []
     @exc = {}
     eh_tables_setup(f.drop(4).select { |x| bh(x) == 'eh-pad' }, body, f.drop(4).find { |x| bh(x) == 'eh-types' })
     body = body.reject { |x| bh(x) == 'eh-pad' }
@@ -1323,6 +1324,23 @@ class LocalLifetime
         entry = sequence(body ? body.drop(1) : [], step_entry, follow, step_entry)
         @nodes[header][1] = [entry]
         follow = header
+      when 'switch'
+        # (switch V (body ...)): the body's (case C) and (default) markers are its entries, at any depth of its blocks
+        # (not in a nested switch's). The value selects one of them, or the statement after the switch when there is
+        # no default. The checker does not follow which: every entry is a successor, as for the arms of an if.
+        raise BadIR, 'switch form' unless x.length == 3 && bh(x[2]) == 'body'
+        @switch_stack.push([])
+        sequence(x[2].drop(1), follow, follow, cont) # code before the first marker is not reached
+        cases = @switch_stack.pop
+        targets = cases.map { |_, n| n }
+        targets << follow unless cases.any? { |k, _| k == 'default' }
+        raise BadIR, 'switch without a case' if cases.empty?
+        follow = node(['condition', x[1]], targets.uniq)
+      when 'case', 'default'
+        raise BadIR, "#{h} outside a switch" if @switch_stack.empty?
+        raise BadIR, 'case form' unless (h == 'case' && x.length == 2) || (h == 'default' && x.length == 1)
+        follow = node(['join'], [follow])
+        @switch_stack.last << [h, follow]
       when 'break', 'continue'
         target = h == 'break' ? brk : cont
         raise BorrowRefused, "#{h} without a supported enclosing loop" if target.nil?
@@ -2150,6 +2168,17 @@ class LocalLifetime
         # The callee reads through the pointer, but its extent is not described (a NUL-terminated format string, say).
         # Only external memory qualifies: a local buffer would need its whole extent initialized, which no contract
         # here states. Local and unknown provenance are refused, and external memory is accessed as in the branch below.
+        dead = ->(p) { b = base_origin(p); b.start_with?('ended:') || b.start_with?('expired:') }
+        if !origins.empty? && origins.all? { |p| owned_loan(base_origin(p)) || dead.call(p) }
+          # Memory a place owns (a string's heap buffer), which is not the place's own storage: its owner's loan must
+          # be live, and must be exclusive when the callee takes the pointer only (operator delete frees the buffer).
+          # Its bytes are not tracked, as for any owned memory, so the callee's reads need no initialized bytes here.
+          # A pointer whose owner's scope or loan has ended is an error at the call, as for any other argument.
+          check_memory_argument_abi(arg)
+          origins.each { |p| access(p, state, ty != 'void') }
+          resolved << [mode, ty, [], deep, true]
+          next
+        end
         unless origins == ['external'] || origins.empty? # a null pointer qualifies
           # In a body checked against a summary, an argument region passed here names that argument, so summary
           # inference can make it external in turn (an allocator's deallocate passes its pointer to operator delete).
@@ -2980,8 +3009,11 @@ class SummaryInference
       elsif a
         # A pointer to non-const lets the caller write through the result.
         [%w[write exclusive], %w[read shared], %w[write shared]]
-      else
+      elsif ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
         [['read'], ['init'], ['write'], ['external']]
+      else
+        # An external argument names a scalar or void pointee only (BorrowCallEffects#parse).
+        [['read'], ['init'], ['write']]
       end
     end
     index = Array.new(slots.length, 0)
