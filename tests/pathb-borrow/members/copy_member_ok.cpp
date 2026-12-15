@@ -2,7 +2,7 @@
 // iterator a container holds: (into 0 0 (loaded 1 BASE)) from the object at BASE within it. The caller's copy holds the
 // pointer the source held.
 // EXIT: 0
-// DIAG: (returns void (into 0 0 (loaded 1 8)) (into 0 8 (loaded 1 16)))
+// DIAG: (returns void (into 0 0 (loaded 1 8 exact)) (into 0 8 (loaded 1 16 exact)))
 // ALL: 0
 struct It {
   int *cur;
