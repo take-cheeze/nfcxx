@@ -938,7 +938,17 @@ class Fn {
       out << "  (slot \"calls\" (array " << ncall_max_ << " (struct \"PV\")) " << ncall_max_ * 16 << " 8)\n";
     if (ub_scratch_)
       out << "  (slot \"ubscratch\" (array " << ub_scratch_ << " (struct \"PV\")) " << ub_scratch_ * 16 << " 8)\n";
-    out << "  (eval (call void &\"phprt_frame_init\" $\"frame\" " << c_int(n) << "))\n";
+    if (n <= kInlineFrameInitMax) {
+      // a small frame is zeroed by stores (its two words per slot): no call
+      for (int i = 0; i < n; ++i)
+        for (int w = 0; w < 2; ++w) {
+          std::string a = reg();
+          out << "  (let " << a << " (ptr long) (offset $\"frame\" " << i * 16 + w * 8 << "))\n";
+          out << "  (store long " << a << " (const long 0))\n";
+        }
+    } else {
+      out << "  (eval (call void &\"phprt_frame_init\" $\"frame\" " << c_int(n) << "))\n";
+    }
     std::string text = body_.str();
     const std::string fn = c_int(n);
     for (size_t at = text.find(kFrameN); at != std::string::npos; at = text.find(kFrameN, at + fn.size()))
@@ -1107,6 +1117,7 @@ class Fn {
   std::map<std::string, int> cv_;
   int ncv_ = 0;
   static constexpr const char *kFrameN = "@FRAME_N@";
+  static constexpr int kInlineFrameInitMax = 8;  // frames up to this many slots are zeroed inline
   static constexpr const char *kTempsN = "@TEMPS_N@";  // the temporaries of the frame, when the variables need no release
   int ntmp_cur_ = 0, ntmp_max_ = 0;
   int ntmp_hw_ = 0;  // the temporaries an expression statement used: [its start, ntmp_hw_)

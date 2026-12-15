@@ -155,6 +155,67 @@ def rust_type_to_pathb(ty, types)
   end
 end
 
+# A for loop normally calls Iterator::next and immediately switches on the
+# returned Option. Fuse that pair when the only other uses read Some. Keep
+# arbitrary iterators, escaped Options and zero-sized slice elements on the
+# normal call path. The layouts here are from the current mrustc dump.
+def emit_iterator_step(call, dest, switch, body, locals, types, paths, stmts, regi)
+  return unless dest.match?(/\Avar\d+\z/) && switch
+  arms = switch.strip.match(/\ASWITCH #{dest} \{ (\d+), (\d+) \}\z/)
+  return unless arms
+  m = call.match(/\A(\w+)\((var\d+), \)\z/)
+  return unless m
+  callee, receiver = m.captures
+  receiver_ty = locals.assoc(receiver)&.last
+  return unless receiver_ty&.start_with?("&mut ")
+  iter = receiver_ty.delete_prefix("&mut ")
+  fields = types.dig(iter, :fields)
+  option = locals.assoc(dest)&.last
+  variant = types.dig(option, :fields, 1)
+  payload = variant && types.dig(variant[:type], :fields, 0)
+  return unless fields && fields.length >= 2 && payload && option.start_with?("ZRG2cE9core0_0_06option6Option1g")
+  base, cur, end_addr, limit, more, after, out = (regi..regi+6).to_a
+  case paths[callee]
+  when /\A<core::ops::range::Range<(\w+)> as core::iter::range::RangeIteratorImpl>::spec_next\z/
+    t = $1
+    return unless payload[:type] == t
+    return unless %w[usize u32 u64 isize i32 i64].include?(t) && fields.map { |f| f[:type] } == [t, t]
+    op = t.start_with?("u") ? "lt.u" : "lt.s"
+    pt = rust_type_to_pathb(t, types)
+    advance = "(wadd #{pt} %#{cur} (const #{pt} 1))"
+  when /\A<core::slice::iter::Iter<(\w+)> as core::iter::traits::iterator::Iterator>::next\z/
+    t = $1
+    return unless payload[:type] == "&#{t}"
+    return unless %w[u8 i8 u16 i16 u32 i32 u64 i64 usize isize f32 f64].include?(t)
+    return unless fields[1][:type] == "*const #{t}" && types.dig(fields[0][:type], :fields, 0, :off) == 0
+    op = "ne"
+    pt = "(ptr #{rust_type_to_pathb(t, types)})"
+    advance = "(offset %#{cur} #{type_size_align(t, types).first})"
+  else
+    return
+  end
+  return unless fields[0][:off] == 0
+  uses = body.lines.grep(/\b#{dest}\b(?!@1 \.0)/).map(&:strip)
+  return unless uses.size == 3 && uses.include?(switch.strip)
+  return unless uses.any? { |ln| ln.start_with?("let #{dest}:") }
+
+  label = "next_#{regi}"
+  ptr = rust_type_to_pathb(receiver_ty, types)
+  stmts << "(let %#{base} #{ptr} (load #{ptr} $\"#{receiver}\"))"
+  stmts << "(let %#{cur} #{pt} (load #{pt} %#{base}))"
+  stmts << "(let %#{end_addr} (ptr #{pt}) (offset %#{base} #{fields[1][:off]}))"
+  stmts << "(let %#{limit} #{pt} (load #{pt} %#{end_addr}))"
+  stmts << "(let %#{more} bool (#{op} #{pt} %#{cur} %#{limit}))"
+  stmts << "(if %#{more} (then (goto #{label.inspect})) (else (goto #{arms[1].inspect})))"
+  stmts << "(label #{label.inspect})"
+  stmts << "(let %#{after} #{pt} #{advance})"
+  stmts << "(store #{pt} %#{base} %#{after})"
+  stmts << "(let %#{out} (ptr #{pt}) (offset $\"#{dest}\" #{variant[:off] + payload[:off]}))"
+  stmts << "(store #{pt} %#{out} %#{cur})"
+  stmts << "(goto #{arms[2].inspect})"
+  regi + 7
+end
+
 def parse_fn_header(header)
   header = header.strip
   m = header.match(/^(\S+?)\s*\((.*)\)\s*:\s*(.+)$/)
@@ -1350,17 +1411,88 @@ def borrow_loan(expr, place, types, locals, params, stmts, regi)
   ["%#{r}", regi]
 end
 
+# Match simple, top-level call statements in a unique function body. Require
+# one AST site per MIR call, in straight-line order. On ambiguous syntax keep
+# the conservative name-based exclusion for explicit mutable arguments.
+def ast_method_receivers(name, method, lines)
+  path = $fn_path_map.key(name)
+  return [] unless path && (m = path.match(/\A::"bin#"::(\w+)\z/))
+  bodies = $ast_src.scan(/^fn #{m[1]}\([^\n]*\n\{\n(.*?)^\}/m)
+  return [] unless bodies.size == 1
+  return [] if lines.any? { |ln| ln.match?(/^(?:IF|SWITCH|GOTO)/) }
+  sites = bodies[0][0].lines.grep(/\b#{method}\s*(?:\/\*.*?\*\/)?\(/)
+  calls = lines.grep(/^CALL .* = ZR\w*#{method.length}#{method}0g\(/)
+  return [] unless sites.size == calls.size
+  sites.zip(calls).filter_map do |site, call|
+    next unless site.match?(/^    \w+\/\*v:Var\(\d+\)\[[^*]*\]\*\/\.#{method}\(/)
+    next unless site.scan(/\b#{method}\b/).size == 1
+    call
+  end
+end
+
+# IndexMut takes its receiver exclusively before evaluating the index.
+# mrustc emits the receiver after the index. For a straight-line chain of
+# index temporaries, move the borrow back to the first input in that same
+# temporary scope. A separately bound index has a different scope.
+def mir_index_borrows(blocks)
+  return [] unless blocks.values.any? { |body| body.include?("9index_mut0g") }
+  exclusive = []
+  ends = {}
+  preds = Hash.new { |h, k| h[k] = [] }
+  blocks.each do |b, body|
+    mir_successors(body).each { |to| preds[to] << b }
+    body.each_line do |line|
+      next unless line.strip.start_with?("SCOPEEND ")
+      line.scan(/var\d+/).each { |v| ends[v] = line }
+    end
+  end
+  blocks.each do |b, body|
+    call = body.match(/CALL .* = ZR\w*8IndexMut\w*9index_mut0g\((var\d+), (var\d+), /)
+    next unless call
+    receiver, index = call.captures
+    scope = ends[receiver]
+    next unless scope && ends[index].equal?(scope)
+    borrow = body.lines.find { |l| l.strip.match?(/^ASSIGN #{receiver} = &mut var\d+;$/) }
+    next unless borrow
+    needed = [index]
+    seen = []
+    current = b
+    first = nil
+    while current && !seen.include?(current) && !needed.empty?
+      seen << current
+      blocks[current].lines.reverse_each do |line|
+        defn = line.match(/(?:CALL|ASSIGN) (var\d+) = (.*)/)
+        next unless defn && needed.delete(defn[1])
+        first = [current, line]
+        needed |= defn[2].scan(/\bvar\d+\b/).select { |v| ends[v].equal?(scope) }
+      end
+      break unless preds[current].one?
+      prev = preds[current].first
+      break unless blocks[prev].match?(/goto #{current} else /)
+      current = prev
+    end
+    next unless first && needed.empty?
+    at, line = first
+    # An explicit method call already evaluates its receiver first.
+    next if at == b && body.index(borrow) < body.index(line)
+    exclusive << receiver
+    blocks[b] = body.sub(borrow, "")
+    blocks[at] = blocks[at].sub(line) { borrow + line }
+  end
+  exclusive
+end
+
 # --borrow: the locals that hold a `&mut` of a place only to pass it as the first argument of a call,
 # local => the borrow. This is the shape of an autoref'd method receiver (`c.set(c.get() + 1)`) and of
 # an overloaded compound assignment's left side (`c += c.get()`), which rustc makes two-phase: the
 # local is assigned once, from `&mut PLACE`, and its one other mention is as the first argument of a
 # call to a path. A user's `&mut` variable does not match, since mrustc passes it as a reborrow
 # `&mut (*varN)`. An explicit `&mut x` first argument (`set(&mut c, ..)`) or receiver does match, and
-# rustc does not make it two-phase. The MIR and the HIR have lost the difference, so the callees of
-# the AST's explicit ones (ast_explicit_mut_callees) are left out: a call to a function of one of those
-# names never gets a two-phase receiver. The checker makes these loans two-phase: shared until the
+# rustc does not make it two-phase. The MIR and the HIR have lost the difference, so the AST identifies
+# explicit calls. Where individual sites cannot be matched, exclude all calls of that name.
+# The checker makes these loans two-phase: shared until the
 # call, exclusive from there.
-def mir_two_phase_locals(blocks)
+def mir_two_phase_locals(blocks, name, exclusive)
   return {} unless $ast_src
   $explicit_mut_callees ||= ast_explicit_mut_callees($ast_src)
   lines = blocks.values.flat_map { |c| c.lines.map(&:strip) }.reject { |l| l.empty? || l.start_with?("SCOPEEND") }
@@ -1375,7 +1507,9 @@ def mir_two_phase_locals(blocks)
     c = call.match(/^CALL [^=]+ = (ZR[^\s(]+)\(#{v}, /)
     next unless c && call.scan(/\b#{v}\b/).length == 1
     # mrustc's mangled paths spell a name as its length and its text (`3set`).
-    next if $explicit_mut_callees.any? { |n| c[1].include?("#{n.length}#{n}") }
+    next if exclusive.include?(v)
+    explicit = $explicit_mut_callees.find { |n| c[1].include?("#{n.length}#{n}") }
+    next if explicit && !ast_method_receivers(name, explicit, lines).include?(call)
     found[v] = m[2].strip
   end
   found
@@ -1947,6 +2081,11 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
           stmts << "(zero-fill #{sz - blen} %#{r})"
         end
       end
+    end
+    # Even without a discriminant, mrustc wraps a single variant in its own
+    # record. Its fields can be reordered, just as in a tagged enum.
+    if info && (info[:tag] || info[:fields][idx])
+      stmts << "(zero-fill #{sz} #{addr_root})" if vals.empty? && !info[:tag]
       unless vals.empty?
         vty = info[:fields][idx] ? info[:fields][idx][:type] : nil
         voff = info[:fields][idx] ? info[:fields][idx][:off] : 0
@@ -2399,7 +2538,7 @@ outpath = argv[1]
 src = File.read(input)
 $dump_src = src
 $mir_src = src
-require_relative "monomir-std" if $borrow
+require_relative "monomir-std"
 
 types = {}
 parse_type_records(src, types)
@@ -2411,10 +2550,10 @@ end
 $statics_names = statics.map { |st| st[:name] }
 $statics_types = {}
 statics.each { |st| $statics_types[st[:name]] = st[:type] }
-# Another crate's static read by field (`=NAME.1`): its type, and the layouts this dump lacks, come from that crate's
+# Another crate's static read by field or index (`=NAME.1`, `=NAME[var0]`): its type, and the layouts this dump lacks, come from that crate's
 # own dump, found by the `crate` lines or by name in MONOMIR_MIR_PATH (directories, colon-separated). Without it the
 # field's offset and type are unknown.
-foreign = src.scan(/(?<![A-Za-z0-9_$])(Z[A-Za-z0-9_$]+)\s*\.\s*\d/).flatten.uniq.reject { |n| $statics_types[n] }
+foreign = src.scan(/(?<![A-Za-z0-9_$])(Z[A-Za-z0-9_$]+)\s*(?:\.\s*\d|\[)/).flatten.uniq.reject { |n| $statics_types[n] }
 unless foreign.empty?
   dirs = ENV["MONOMIR_MIR_PATH"].to_s.split(":").reject(&:empty?)
   files = src.scan(/^crate "(.*)";$/).flatten.flat_map { |f| [f] + dirs.map { |d| File.join(d, File.basename(f)) } }
@@ -2437,9 +2576,11 @@ unless foreign.empty?
   end
 end
 
+iterator_paths = {}
 fn_path_map = {}
 src.scan(/\/\* (.+?) \*\/\nfn (\S+?)\(/) do |comment, fname|
   fn_path_map[comment.strip] = fname.strip
+  iterator_paths[fname] = MonomirStd.normalize(comment) if fname.end_with?("next0g")
 end
 $fn_path_map = fn_path_map
 
@@ -2459,6 +2600,14 @@ $array_types = {}
 
 functions = []
 src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
+  # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
+  # gives the element type. Collect these before lowering any function so
+  # comparisons in earlier functions also use the correct array stride.
+  body.scan(/^\s*ASSIGN (var\d+) = =(Z[\w$]+)\[\w+\];$/) do |dest, name|
+    next if static_type(name)
+    elem = body[/^\tlet #{dest}: (.+);$/, 1]
+    $statics_types[name] = "[#{elem}]" if elem
+  end
   functions << {header: header.strip, body: body}
 end
 MonomirStd.scan(src) if $borrow
@@ -2673,7 +2822,14 @@ functions.each do |fn|
     p = parse_place(place.strip.sub(/\A=/, ""))
     next false unless drops[p[:root]] && !p[:ops].empty?
     pid = ([p[:root]] + p[:ops].map { |w| w[:k] == :field ? w[:idx].to_s : "?" }).join(".")
-    drops[p[:root]].any? { |id, _, _| pid.start_with?(id + ".") }
+    unit = drops[p[:root]].find { |id, _, _| pid.start_with?(id + ".") }
+    # mir_move_copies has already excluded Copy fields. A user destructor
+    # must receive the complete value, even when the field spans all its bytes.
+    if unit && ($drop_impls || []).include?(bin_type_path(unit[2]))
+      warn "E0509: cannot move out of #{pid} because #{bin_type_path(unit[2])} implements Drop"
+      exit 5
+    end
+    !unit.nil?
   end
   param_lines = []
   param_reg = {}
@@ -2743,11 +2899,21 @@ functions.each do |fn|
   locals.each do |n, t|
     sz, _ = type_size_align(t, types)
     next if sz == 0 || sz > 1024
-    stmts << "(zero-fill #{sz} $\"#{n}\")"
+    # A zero-fill takes the address of the slot and blocks SSA promotion.
+    # Keep scalar initializers typed so dead stores and loop spills disappear.
+    pt = rust_type_to_pathb(t, types)
+    if pt.start_with?("(ptr ")
+      stmts << "(store #{pt} $\"#{n}\" (null #{pt}))"
+    elsif pt.start_with?("(") || pt == "void"
+      stmts << "(zero-fill #{sz} $\"#{n}\")"
+    else
+      stmts << "(store #{pt} $\"#{n}\" (const #{pt} 0))"
+    end
   end unless $borrow
   $loan_n = 0
+  exclusive = mir_index_borrows(blocks) if $borrow
   storage = $borrow ? mir_storage_starts(blocks, block_nums, locals) : nil
-  $two_phase = $borrow ? mir_two_phase_locals(blocks) : {}
+  $two_phase = $borrow ? mir_two_phase_locals(blocks, name, exclusive) : {}
   params.each_with_index do |t, i|
     r = param_reg[i]
     next if r.nil?
@@ -2956,6 +3122,11 @@ functions.each do |fn|
         call_expr = m[2].strip
         retblk = m[3]
         panicblk = m[4]
+        if !$borrow && call_expr.include?("next0g(") &&
+           (step = emit_iterator_step(call_expr, dest, blocks[retblk], body, locals, types, iterator_paths, stmts, regi))
+          regi = step
+          next
+        end
         s = call_expr.strip
         indirect_callee = nil
         fexpr = nil
@@ -3375,12 +3546,22 @@ functions.each do |fn|
               stmts << "(let %#{r} #{ty} (#{op} #{ty} #{arg_vals[0][0]} #{arg_vals[1][0]}))"
               store_dest.call("%#{r}")
             end
-          when "sqrtf32", "sqrtf64", "sinf32", "sinf64", "cosf32", "cosf64", "expf32", "expf64", "exp2f32", "exp2f64", "logf32", "logf64", "log2f32", "log2f64", "log10f32", "log10f64", "fabsf32", "fabsf64", "floorf32", "floorf64", "ceilf32", "ceilf64", "truncf32", "truncf64", "roundf32", "roundf64", "powf32", "powf64", "powif32", "powif64", "fmaf32", "fmaf64", "fmuladdf32", "fmuladdf64"
+          when "sqrtf32", "sqrtf64", "sinf32", "sinf64", "cosf32", "cosf64",
+               "expf32", "expf64", "exp2f32", "exp2f64", "logf32", "logf64",
+               "log2f32", "log2f64", "log10f32", "log10f64", "fabsf32", "fabsf64",
+               "floorf32", "floorf64", "ceilf32", "ceilf64", "truncf32", "truncf64",
+               "roundf32", "roundf64", "round_ties_even_f32", "round_ties_even_f64",
+               "powf32", "powf64", "powif32", "powif64", "fmaf32", "fmaf64", "fmuladdf32", "fmuladdf64"
             is32 = iname.end_with?("f32")
-            base = iname.sub(/f(32|64)$/, "")
-            base = "pow" if base == "powi"
-            base = "fma" if base == "fmuladd"
-            fn = is32 ? base + "f" : base
+            base = iname.sub(/_?f(32|64)$/, "")
+            # powi takes an i32 exponent. Keep it in an integer argument register for libgcc.
+            if base == "powi"
+              fn = is32 ? "__powisf2" : "__powidf2"
+            else
+              base = "roundeven" if base == "round_ties_even"
+              base = "fma" if base == "fmuladd"
+              fn = is32 ? base + "f" : base
+            end
             ty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "double"
             if arg_vals.size >= 1
               r = regi; regi += 1

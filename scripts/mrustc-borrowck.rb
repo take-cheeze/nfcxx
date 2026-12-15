@@ -80,6 +80,7 @@ def check(src, extra, mrustc, std, tmp, root)
   ok = system("ruby", File.join(root, "scripts/monomir-to-pathb.rb"), "--borrow",
               "--hir", File.join(tmp, "prog_2_hir.rs"), "--ast", File.join(tmp, "prog_1_ast.rs"),
               File.join(tmp, "prog.mir"), File.join(tmp, "prog.ir"))
+  return 1 if $?.exitstatus == 5 # Rust error diagnosed while lowering MIR
   fail_with("mrustc-borrowck: monomir-to-pathb failed", 4) unless ok
 
   run_checker(root, tmp)

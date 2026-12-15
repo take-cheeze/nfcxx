@@ -153,8 +153,16 @@ double mrbbc_crm_pow(double x, double y);
 #if MRBBC_RC_DEFERRED && !MRBBC_RC_FREEING
 #error "MRBBC_RC_DEFERRED needs MRBBC_RC"
 #endif
+/* GC_BITS: the conservative collector's pool keeps a live bit per object (POOL_BITS, mrbrt.c) and its set has the big ones,
+ * so the sweep finds every object there and the header needs no list link either. */
+#if MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) && \
+    !defined(__SANITIZE_ADDRESS__) && !defined(MRBBC_MALLOC_OBJECTS)
+#define MRBBC_GC_BITS 1
+#else
+#define MRBBC_GC_BITS 0
+#endif
 typedef struct GCHdr {
-#if !MRBBC_GC_WALK
+#if !MRBBC_GC_WALK && !MRBBC_GC_BITS
   struct GCHdr *next;  /* every object, newest first */
 #if MRBBC_RC_FREEING
   struct GCHdr *prev;  /* (a free by count unlinks the object) */
@@ -198,7 +206,9 @@ static inline void hdr_rc_dec(GCHdr *h) {
   if (rc != 0 && rc < HDR_RC_MAX) h->block = (uint16_t)(h->block - (1u << HDR_RC_SHIFT));
 }
 #define HDR(p) (((GCHdr *)(p)) - 1)
-enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
+/* MULTI_SUBCLASS: not an Enumerator's Array but an instance of a program's subclass of Array (ary_sub_new) */
+enum { MULTI_PAIRS = 1, MULTI_VALUES = 2, MULTI_SUBCLASS = 3 };
+#define ARY_MULTI(p) (HDR(p)->multi == MULTI_PAIRS || HDR(p)->multi == MULTI_VALUES)
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
        GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN, GC_NRUN, GC_IVL };

@@ -1,0 +1,1 @@
+["x/y", "g/h", NoMethodError, "c/d", NoMethodError, "Foo::File"]

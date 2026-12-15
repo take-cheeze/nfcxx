@@ -13,7 +13,7 @@ tests/mrustc-borrow/run.sh
 The pipeline is:
 
 1. **mrustc** with `MRUSTC_MMIR_SCOPE_END=1` and `-Z disable-mir-opt`, writing the monomir dump.
-   The pinned mrustc (`scripts/setup-mrustc.sh`, branch `nfcxx/borrowck-scope-end`) has two changes
+   The pinned mrustc (`scripts/setup-mrustc.sh`, rebased from `nfcxx/borrowck-scope-end`) has two changes
    for it. The MIR builder emits `ScopeEnd` statements again (their emission was disabled), and the
    dump prints them as `SCOPEEND var3 var4;`: the points where locals' storage ends. And
    `-Z disable-mir-opt` also turns off the inlining and optimisation after monomorphisation, which
@@ -41,10 +41,14 @@ The pipeline is:
      "Two-phase loans"). A `&mut` variable does not match, since mrustc passes it as a reborrow
      `&mut (*varN)`. An explicit `&mut x` first argument or receiver matches too, and the MIR and the
      final HIR (where method calls are already paths with their autorefs) cannot tell it from an
-     autoref. The expanded AST (`--ast`) still can: the functions it calls with a written `&mut` as
-     first argument are collected by name (a `&mut` elsewhere in an expression names every function
-     called on its line), and a call whose mangled callee holds one of those names gets no two-phase
-     borrow. Without `--ast`, none is two-phase.
+     autoref. For straight-line calls in a uniquely named top-level function, the translator
+     matches expanded AST statements to MIR calls in order. A method on a local can still get a
+     two-phase borrow when another call uses an explicit `&mut` with the same callee. Ambiguous
+     matches retain the conservative exclusion by callee name. Without `--ast`, none is two-phase.
+   - For `v[v.len() - 1] = 7`, mrustc evaluates the index before borrowing the receiver. For
+     borrow checking, the translator follows index temporaries back through straight-line blocks
+     in the same temporary scope and places the exclusive `IndexMut` borrow before them. A read
+     in a separate `let` statement finishes before the receiver is borrowed.
    - A move of a local place of a non-Copy type (a use, an aggregate's operand, or a call argument)
      is marked after the statement that reads it (pathb-borrowck.md, "Explicit value moves and
      copies"). The `copy` that an ASSIGN reads an aggregate with becomes `(move N DST SRC)`, which
@@ -70,9 +74,9 @@ The pipeline is:
      obligations becomes `drop-state` for each, under a flag `drop-state-if-live`, which consumes
      the paths where the value is still live; the checker does not correlate the flag with them, so
      this trusts mrustc's flags. The checker then rejects a use after the drop, a drop after a move,
-     a drop with a live loan of the value, and a return or storage end that leaves one owed. A value
-     that is moved out of in part is refused when it has an `impl Drop` (E0509, which mrustc does not
-     check), since its move stays a `copy` of part of the obligation.
+     a drop with a live loan of the value, and a return or storage end that leaves one owed. Before lowering a field
+     move to a byte copy, the translator reports E0509 if the enclosing obligation has a user
+     destructor. Reading a Copy field remains valid.
    - Enums get no obligation. They have no layout, and mrustc's drop elaboration does not drop a
      match scrutinee that one arm moves out of, on any arm (`match o { Some(v) if c => take(v), _ =>
      0 }` leaks `v` when `c` is false), so an obligation would report mrustc's leak. A DROP of an
@@ -178,9 +182,10 @@ scalars have summaries:
   and writes the flag through its reference, is such a use: a guard that outlives its RefCell is an
   error (E0597), and moving the RefCell while a guard is live is E0505. Two guards at once are left to
   RefCell's runtime check, as rustc does.
-- **`Ref::deref`** and **`RefMut::deref`** return `&T`, which is modelled as a reference into the guard,
-  with the loan of the guard that deref takes: the loan rustc gives it. **`RefMut::deref_mut`** loads the
-  value's reference from the guard, because a `&mut T` is written through; it keeps the RefCell's loan.
+- **`Ref::deref`**, **`RefMut::deref`** and **`RefMut::deref_mut`** return references tied to
+  the guard. The checker models the scalar as the first word of the guard. The exclusive alias
+  returned by `deref_mut` permits writes to that word while leaving the flag reference intact.
+  Using the alias after the guard drops is an error even if the RefCell is still alive.
 
 `try_borrow`, `Ref::map`, `Rc<RefCell<T>>`, atomics, and cells of anything but a primitive scalar have
 no summaries and are refused.
@@ -196,28 +201,15 @@ mrustc also rejects some programs itself, and the driver reports those as errors
 ## Results
 
 `tests/mrustc-borrow/cases` has one program per rule, each with rustc 1.99's verdict. The suite
-checks this pipeline's verdict, and compares rustc's when one is installed. 78 of the 82 cases agree
-with rustc:
+checks this pipeline's verdict, and compares rustc's when one is installed. All 86 cases agree with rustc.
 
 | Verdict | Cases |
 | --- | --- |
 | Accepted, as by rustc | scoped `&mut` then `&`, NLL last use, repeated `&mut` calls, disjoint field borrows, loop-body locals, returned field reference, conditional return of a borrow, two-phase receiver (`c.set(c.get() + 1)`, `v.push(v.len())`) and overloaded `+=` (`c += c.get()`), move after the borrow's last use, Copy value passed while borrowed, a result borrowing from either of two arguments, NLL problem case 3 (either of two fields), a write through a reference to either of two locals, println!/eprintln! with format specs, Vec push/pop/len/index/index_mut over a range loop, Box reads and writes; with drops, a Vec moved on one branch (a drop flag), a field of a struct moved on one branch, a struct with a Drop impl and a write to its field, the same struct holding a dangling reference without the impl, reassigning a live Vec, `mem::forget` and `mem::drop`, a Vec moved into and out of an enum variant; with cells, Cell set/get through two shared references, `&self` and `&Cell` functions that write a Cell, RefCell borrow_mut and borrow through `&self` methods, a Ref and a RefMut at once (runtime-checked); slices of a Vec and of an array (`iter`, `for x in &v`, `for x in s`, indexing, `first`, `as_mut_slice`, functions taking and returning `&[i32]`), a `Vec<&i32>` pushed, indexed, iterated and popped, then its referent assigned after its last use, `String` and `&str` (literals, `push_str`, `as_str`, a function taking `&str`) |
 | Rejected, as by rustc | E0499 two `&mut`, E0499 a borrow kept across loop iterations, E0502 (twice), E0505 move while borrowed, E0506 (three times: a plain borrow, and a write to the second argument or the second field of a two-source result), E0597 dangling (twice, once through a two-source result), E0381 and E0382 (mrustc), E0515 (mrustc); with a two-phase receiver, a write to its place (E0506) or another `&mut` receiver (E0499) in the arguments, and a shared borrow live at the call (E0502, also for `+=`); E0502 for an explicit `&mut c` first argument, receiver, or `AddAssign::add_assign(&mut c, ..)`, which are not two-phase; with std calls, E0502 push while an element is borrowed, `&mut v[0]` while `&v[1]` is live, println! while `&mut x` is live, E0506 a write through a borrowed Box and a held `format_args!`, E0597 an element reference that outlives its Vec; with drops, E0597 a reference into a dropped Box and a struct with a Drop impl that outlives a borrowed local, E0505 a conditional move and a `drop(v)` while borrowed, a whole-enum move and a move out of a variant while borrowed; with cells, E0505 a Cell moved and a RefCell moved while borrowed, E0506 a Cell assigned while borrowed, E0502 Cell::get_mut while borrowed, E0597 a Ref or RefMut guard that outlives its RefCell and a Ref's `&T` that outlives the guard; with slices and containers of references, E0502 a push while iterating the Vec, while a slice returned by a function is live, and to a String while its `as_str` is live, E0506 an assignment to a referent held by a `Vec<&i32>` (pushed first of two) and inside a loop over it, E0597 a slice that outlives its Vec and a `Vec<&i32>` used after a referent's scope |
-| Different | below |
 
-The differences are the known gaps:
-
-- **A callee also called with an explicit `&mut`** gets no two-phase receivers anywhere in the
-  program, since calls are matched to the AST only by name: `C::set(&mut c, 2); c.set(c.get())` is
-  rejected (`gap_two_phase_same_name`). This only rejects more.
-- **mrustc evaluates an index before IndexMut's `&mut v`**, where rustc takes the borrow first (it is
-  not two-phase), so `v[v.len() - 1] = 7` (E0502) is accepted (`gap_index_mut_order`). The index
-  only reads `v` before the borrow, so the program is still memory-safe.
-- **A `&mut` from `RefMut::deref_mut` kept past its guard** (E0597) is accepted. It has the RefCell's
-  loan, not one of the guard, so it stays within the RefCell's borrow and cannot dangle, but RefCell's
-  runtime check no longer covers it.
-- **A move out of a field of a struct with a Drop impl** (E0509) is refused rather than rejected.
-  mrustc does not check the rule, and the checker sees a part of a drop obligation copied.
+The tests include both call styles for the same method, index evaluation before and during
+assignment, scalar reborrows from a RefMut guard and moves versus copies from a type with Drop.
 
 With lifetimes erased, the translator cannot say that `pick<'a>(a: &'a i32, b: &'a i32) -> &'a i32`
 returns a borrow of either argument. Summary inference finds it instead: a summary may list several

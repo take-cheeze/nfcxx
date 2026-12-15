@@ -3,4 +3,5 @@
 43
 {"n":42,"name":"nfcxx","ok":true,"pi":3.5,"tags":["c","rust"]}
 true
+"a\n\"b\\c\t"
 error at line 1
