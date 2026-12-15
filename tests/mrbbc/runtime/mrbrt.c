@@ -27062,6 +27062,13 @@ void mrbbc_obj_class(MV *dst, const MV *v) {
   if (c == NULL) { rc_fput(dst, nil_value()); return; }
   set_obj(dst, MRBBC_CLS, c);
 }
+int mrbbc_obj_is_a_name(const MV *v, const char *cls_name) {
+  if (tag_of(v) != MRBBC_OBJ) return 0;
+  for (MClass *c = obj_of(v)->cls; c != NULL; c = c->super) {
+    if (c->name != NULL && strcmp(c->name, cls_name) == 0) return 1;
+  }
+  return 0;
+}
 const char *mrbbc_class_name(const MV *cls) { return cls_of(cls)->name; }
 const char *mrbbc_type_name(const MV *v) { return type_text(v); }
 

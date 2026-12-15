@@ -1043,6 +1043,7 @@ long mrbbc_hash_size(const MV *hash);
 void mrbbc_hash_key(MV *dst, const MV *hash, long i);
 void mrbbc_hash_val(MV *dst, const MV *hash, long i);
 void mrbbc_obj_class(MV *dst, const MV *v);
+int mrbbc_obj_is_a_name(const MV *v, const char *cls_name);
 const char *mrbbc_class_name(const MV *cls);
 /* the name of a value's type in an error message ("wrong argument type NAME (expected Integer)"): its class, or nil, true
  * and false for those */
