@@ -413,7 +413,7 @@ struct Shared {
     std::size_t pc;
     const mrb::Irep *block;
     int kind;
-    std::string receiver;  // Empty for self, otherwise a constant's name.
+    std::string receiver;  // Empty for self, "?" for a value known only at run time, otherwise a constant's name.
     std::string name;
     bool needs_class_self;
   };
@@ -4389,7 +4389,9 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       std::string erecv;
       const int ek = eval_block_site(irep, insns, i, eb, erecv);
       const bool class_body = kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0;
-      if (ek >= 0 && (erecv.empty() ? class_body || kind == Kind::Block : erecv != "?")) {
+      // a receiver of any other value too ("?": `m = Module.new; m.module_eval { def x; end }`): the block's self is the
+      // receiver at run time, which mrbbc_eval_blk checks is a class or a module
+      if (ek >= 0 && (erecv.empty() ? class_body || kind == Kind::Block : true)) {
         sh.eval_candidates.push_back({&irep, in.pc, eb, ek, erecv, sym_at(irep, in.args[1], in.pc),
                                       erecv.empty() && !class_body});
       }
@@ -21298,7 +21300,7 @@ void collect_define_methods(Shared &sh) {
   // class_eval and the others (eval_block_site) of a program that defines no method of the name, on self or a program type
   for (const auto &cand : sh.eval_candidates) {
     if (sh.defined.count(cand.name) != 0) continue;
-    if (!cand.receiver.empty() && sh.type_names.count(cand.receiver) == 0) continue;
+    if (!cand.receiver.empty() && cand.receiver != "?" && sh.type_names.count(cand.receiver) == 0) continue;
     if (cand.needs_class_self && sh.class_blocks.count(cand.caller) == 0) continue;
     if (sh.class_blocks.count(cand.block) != 0 || sh.dm_bodies.count(cand.block) != 0) continue;
     sh.eval_sites[{cand.caller, cand.pc}] = cand.kind;
