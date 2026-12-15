@@ -606,7 +606,8 @@ void mrbbc_str_encode2(MV *dst, const MV *recv, const MV *to_arg, const MV *from
 void mrbbc_str_setbyte(MV *dst, const MV *recv, const MV *at, const MV *value);
 /* The class-or-module reflection builtins (mrbbc_mod_query; the codes of mrb_lower.cpp): method_defined? and
  * const_defined? (the latter with the inherit flag when given). */
-enum mrbbc_mod_query { MRBBC_S_METHOD_DEFINED, MRBBC_S_CONST_DEFINED };
+enum mrbbc_mod_query { MRBBC_S_METHOD_DEFINED, MRBBC_S_CONST_DEFINED, MRBBC_S_PRIVATE_METHOD_DEFINED,
+                       MRBBC_S_PROTECTED_METHOD_DEFINED, MRBBC_S_PUBLIC_METHOD_DEFINED };
 void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which);
 /* tap (lower_send's tap): yields the receiver to the block and gives the receiver. */
 void mrbbc_tap(MV *dst, const MV *recv, const MV *blk);
@@ -933,6 +934,8 @@ void mrbbc_alloc_splat(MV *dst, const MV *cls);
 enum mrbbc_ivar_op { MRBBC_IVAR_GET, MRBBC_IVAR_SET, MRBBC_IVAR_DEFINED };
 int mrbbc_name_is(const MV *name, const char *s);
 int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw);
+/* the method number of an instance method of the class cls (a program or a native one), -1 for none */
+int mrbbc_instance_method_id(const MV *cls, const char *name);
 void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((noreturn));
 /* A call to a builtin of one class (String or Array) at a count outside its arity: ArgumentError for that class, NoMethodError for
  * any other receiver (mrbbc_arity_fail in mrbrt.c). */
@@ -1291,7 +1294,7 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
                         MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH,
                         MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE,
-                        MRBBC_CX_INSTANCE_VARIABLES };
+                        MRBBC_CX_INSTANCE_VARIABLES, MRBBC_CX_REMOVE_CONST };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);

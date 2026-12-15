@@ -103,7 +103,8 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxInstanceMethods = 16, kCxPublicInstanceMethods = 17, kCxLazy = 18, kCxForce = 19,
               kCxPrivateInstanceMethods = 20, kCxDeconstruct = 21, kCxDeconstructKeys = 22,
               kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25,
-              kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28;
+              kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28,
+              kCxRemoveConst = 29;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -122,6 +123,7 @@ int core_extra_method(const std::string &name, unsigned n) {
   if (n == 1 && name == "class_variable_defined?") return kCxCvarDefined;
   if (n <= 1 && name == "class_variables") return kCxCvars;
   if (n == 2 && name == "const_set") return kCxConstSet;
+  if (n == 1 && name == "remove_const") return kCxRemoveConst;
   if (n == 1 && name == "remove_instance_variable") return kCxRemoveIvar;
   if (n <= 1 && name == "instance_methods") return kCxInstanceMethods;
   if (n <= 1 && name == "public_instance_methods") return kCxPublicInstanceMethods;
@@ -171,7 +173,8 @@ constexpr int kMetaAlias = 0, kMetaModuleFunc = 1, kMetaPrivateClass = 2;
 // and module_exec (the block gets the call's arguments).
 constexpr int kEvalClass = 0, kEvalClassExec = 1;
 // The class-or-module reflection builtins (enum mrbbc_mod_query): method_defined? and const_defined?.
-constexpr int kModMethodDefined = 0, kModConstDefined = 1;
+constexpr int kModMethodDefined = 0, kModConstDefined = 1, kModPrivateMethodDefined = 2, kModProtectedMethodDefined = 3,
+              kModPublicMethodDefined = 4;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, respond_to? and instance_of?.
 constexpr int kRIsA = 0, kRRespondTo = 1, kRInstanceOf = 2;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
@@ -3067,6 +3070,9 @@ bool str_just_method(const std::string &name, int &which) {
 bool mod_query_method(const std::string &name, int &which) {
   if (name == "method_defined?") which = kModMethodDefined;
   else if (name == "const_defined?") which = kModConstDefined;
+  else if (name == "private_method_defined?") which = kModPrivateMethodDefined;
+  else if (name == "protected_method_defined?") which = kModProtectedMethodDefined;
+  else if (name == "public_method_defined?") which = kModPublicMethodDefined;
   else return false;
   return true;
 }
