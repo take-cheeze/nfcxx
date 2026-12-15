@@ -702,7 +702,7 @@ class LocalLifetime
       raise BadIR, "drop obligation #{r[:name]} collides with a contract argument" if @drops.key?(r[:name])
       @drops[r[:name]] = {root: r[:name], off: 0, width: r[:width], type: r[:type], required: r[:required]}
     end
-    body = f.drop(4).reject { |x| ['slot', 'static', 'weak', 'drop-obligation'].include?(bh(x)) || EH_TABLE_HEADER.include?(bh(x)) }
+    body = f.drop(4).reject { |x| ['slot', 'static', 'weak', 'drop-obligation', 'constructor', 'destructor'].include?(bh(x)) || EH_TABLE_HEADER.include?(bh(x)) }
     @try_stack = []
     @switch_stack = []
     @exc = {}

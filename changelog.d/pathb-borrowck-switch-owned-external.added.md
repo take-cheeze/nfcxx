@@ -4,3 +4,5 @@
   `void` pointee). Summary inference no longer offers `external` for a struct pointee, which had ended the search.
 - Path B borrow checker: pointer subtraction (`pdiff`) is checked like a pointer comparison: it reads no memory and
   yields an integer with no provenance.
+- Path B borrow checker: a `(constructor)` or `(destructor)` function head (a dynamic initializer) is no longer read
+  as a statement, which had refused the function.
