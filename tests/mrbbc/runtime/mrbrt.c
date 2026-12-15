@@ -6551,27 +6551,26 @@ static void obj_any_to_s(Buf *b, const MV *v) {
  * instance variables in the order they were set (the hidden ones, named without an @, left out) when its class keeps
  * Kernel#to_s, else (or with none) #<Class:0x...> */
 static void obj_default_inspect(Buf *b, const MV *v) {
-  MIvar *iv, *list[64];
-  int n = 0, k;
-  if (user_method(v, "to_s", 0) >= 0) {
-    obj_any_to_s(b, v);
-    return;
-  }
-  for (iv = obj_of(v)->ivars; iv != NULL && n < 64; iv = iv->next)
-    if (iv->name[0] == '@' && iv->name[1] != '@') list[n++] = iv;
-  if (n == 0) {
-    obj_any_to_s(b, v);
-    return;
-  }
-  obj_any_to_s(b, v);
-  b->n--; /* its '>', after the instance variables */
-  for (k = n - 1; k >= 0; k--) {
-    buf_str(b, k == n - 1 ? " " : ", ");
-    buf_str(b, list[k]->name);
-    buf_char(b, '=');
-    inspect_value(b, ivar_val(list[k]));
-  }
-  buf_char(b, '>');
+  long i, n = 0;
+  if (user_method(v, "to_s", 0) < 0)
+    for (i = mrbbc_ivar_count(v) - 1; i >= 0; i--) {
+      const char *name = mrbbc_ivar_name(v, i);
+      MV val = nil_value();
+      if (name[0] != '@' || name[1] == '@') continue;
+      if (n++ == 0) {
+        obj_any_to_s(b, v);
+        b->n--; /* its '>', after the instance variables */
+        buf_char(b, ' ');
+      } else {
+        buf_str(b, ", ");
+      }
+      buf_str(b, name);
+      buf_char(b, '=');
+      mrbbc_getiv(&val, v, name);
+      inspect_value(b, &val);
+    }
+  if (n == 0) obj_any_to_s(b, v);
+  else buf_char(b, '>');
 }
 
 static void data_inspect(Buf *b, const MV *v) {
