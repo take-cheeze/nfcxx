@@ -12618,14 +12618,15 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
   long k;
   if (tag_of(recv) != MRBBC_CLS) {
     no_method(which == MRBBC_S_META_ALIAS ? "alias_method" :
-              which == MRBBC_S_META_MODULE_FUNC ? "module_function" : "private_class_method", recv);
+              which == MRBBC_S_META_MODULE_FUNC ? "module_function" :
+              which == MRBBC_S_META_REMOVE ? "remove_method" : "private_class_method", recv);
   }
   c = cls_of(recv);
   if (which == MRBBC_S_META_MODULE_FUNC) {
     if (!c->is_module) no_method("module_function", recv);
     check_mutable(recv);
   }
-  if (which == MRBBC_S_META_PRIVATE_CLASS) {
+  if (which == MRBBC_S_META_PRIVATE_CLASS || which == MRBBC_S_META_REMOVE) {
     MV owner = *recv;
     check_mutable(&owner);
   }
@@ -12669,6 +12670,17 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
         e = add_def(&c->sdefs, name, from.id, from.min, from.max, from.kd | (from.fast ? 2 : 0));
         e->ivar = from.ivar;
         dm_copy(e, &from);
+      }
+      continue;
+    }
+    if (which == MRBBC_S_META_REMOVE) {
+      const char *name;
+      char held[256];
+      name = name_cstr(&argv[k], held, sizeof held);
+      if (!remove_def(&c->defs, name)) {
+        char message[512];
+        snprintf(message, sizeof message, "method '%s' not defined in %s", name, c->name);
+        mrbbc_raise("NameError", message);
       }
       continue;
     }

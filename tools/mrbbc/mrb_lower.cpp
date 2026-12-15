@@ -166,7 +166,7 @@ constexpr int kStrByteslice = 0, kStrIndex = 1, kStrRindex = 2, kStrFindIndex = 
 // center, ljust and rjust (enum mrbbc_str_just): one argument (the width) or two (the width and a pad String).
 constexpr int kStrCenter = 0, kStrLjust = 1, kStrRjust = 2;
 // The metaprogramming declarations (enum mrbbc_metadef): alias_method, module_function and private_class_method.
-constexpr int kMetaAlias = 0, kMetaModuleFunc = 1, kMetaPrivateClass = 2;
+constexpr int kMetaAlias = 0, kMetaModuleFunc = 1, kMetaPrivateClass = 2, kMetaRemove = 3;
 // The kinds of a class_eval site (mrbbc_eval_blk's kind): class_eval and module_eval (the block gets the receiver), class_exec
 // and module_exec (the block gets the call's arguments).
 constexpr int kEvalClass = 0, kEvalClassExec = 1;
@@ -3027,6 +3027,7 @@ bool metadef_method(const std::string &name, int &which) {
   if (name == "alias_method") which = kMetaAlias;
   else if (name == "module_function") which = kMetaModuleFunc;
   else if (name == "private_class_method") which = kMetaPrivateClass;
+  else if (name == "remove_method") which = kMetaRemove;
   else return false;
   return true;
 }
@@ -9138,6 +9139,7 @@ bool self_builtin(const std::string &name, unsigned n) {
   const int extra = core_extra_method(name, n);
   if (extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) return true;
   int which = 0;
+  if (name == "encode" || name == "encode!") return n <= 2;
   if (str1_method(name, which)) return n == 1;
   if (str_chomp_method(name, which)) return n <= 1;
   if (name == "chop" || name == "chop!") return n == 0;
@@ -17964,7 +17966,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         SendMode family_mode = SendMode::kDirect;
         const bool lift_family = send_family(name, family_mode) && owner_chain_clear(sh, home, name);
-        if ((sh.defined.count(name) == 0 || lift_family) && kind != Kind::Main && (k == 0 || send_family(name, family_mode)) &&
+        const bool allow_kw = send_family(name, family_mode) || name == "encode" || name == "encode!";
+        if ((sh.defined.count(name) == 0 || lift_family) && kind != Kind::Main && (k == 0 || allow_kw) &&
             self_builtin(name, n)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           SendMode mode = SendMode::kDirect;
