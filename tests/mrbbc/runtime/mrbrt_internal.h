@@ -153,8 +153,16 @@ double mrbbc_crm_pow(double x, double y);
 #if MRBBC_RC_DEFERRED && !MRBBC_RC_FREEING
 #error "MRBBC_RC_DEFERRED needs MRBBC_RC"
 #endif
+/* GC_BITS: the conservative collector's pool keeps a live bit per object (POOL_BITS, mrbrt.c) and its set has the big ones,
+ * so the sweep finds every object there and the header needs no list link either. */
+#if MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) && \
+    !defined(__SANITIZE_ADDRESS__) && !defined(MRBBC_MALLOC_OBJECTS)
+#define MRBBC_GC_BITS 1
+#else
+#define MRBBC_GC_BITS 0
+#endif
 typedef struct GCHdr {
-#if !MRBBC_GC_WALK
+#if !MRBBC_GC_WALK && !MRBBC_GC_BITS
   struct GCHdr *next;  /* every object, newest first */
 #if MRBBC_RC_FREEING
   struct GCHdr *prev;  /* (a free by count unlinks the object) */
@@ -198,7 +206,9 @@ static inline void hdr_rc_dec(GCHdr *h) {
   if (rc != 0 && rc < HDR_RC_MAX) h->block = (uint16_t)(h->block - (1u << HDR_RC_SHIFT));
 }
 #define HDR(p) (((GCHdr *)(p)) - 1)
-enum { MULTI_PAIRS = 1, MULTI_VALUES = 2 };
+/* MULTI_SUBCLASS: not an Enumerator's Array but an instance of a program's subclass of Array (ary_sub_new) */
+enum { MULTI_PAIRS = 1, MULTI_VALUES = 2, MULTI_SUBCLASS = 3 };
+#define ARY_MULTI(p) (HDR(p)->multi == MULTI_PAIRS || HDR(p)->multi == MULTI_VALUES)
 
 enum { GC_STR = 1, GC_ARY, GC_HASH, GC_VEC, GC_OBJ, GC_IVAR, GC_DEF, GC_CLS, GC_INT, GC_CLO, GC_FOREIGN, GC_FLT,
        GC_REGEX, GC_MATCH, GC_RANGE, GC_BIG, GC_CPX, GC_TIME, GC_RUN, GC_NRUN, GC_IVL };
@@ -399,21 +409,31 @@ typedef struct MIvar {
   struct MIvar *next;
   long sym;
 } MIvar;
-/* the instance variables of an object past its inline slots (or all of them, spilled), in the order they were set: a
- * collected block of kind GC_IVL that only its object refers to (marked through it) */
+/* The rarer parts of an object (MObj's iv): its instance variables that have no slot of it, in the order they were set, the
+ * order bytes of an ordered object (nord of them after e[cap]), its singleton methods and its extends. A collected block of
+ * kind GC_IVL that only its object refers to (marked through it). */
 typedef struct IvEnt {
   IVAR_FIELDS
   long sym;
 } IvEnt;
 typedef struct IvList {
   long n, cap;
+  uint16_t nord, ocap;
+  struct MDef *sdefs;  /* the singleton methods of the object (def obj.name, SDEF): called on this object only */
+  struct MClass *ext;  /* the modules the object extends (obj.extend(M)): a hidden class whose exts lists them, or NULL */
   IvEnt e[];
 } IvList;
+/* an order byte: a slot, or the next entry of the list */
+#define IVO_LIST 0xffu
+static inline unsigned char *iv_ord(IvList *l) { return (unsigned char *)(void *)(l->e + l->cap); }
 
 /* a constant of a class or module (Foo::X = 3, or a top-level X): its name and value, on the owner's list */
 typedef struct MConst {
-  /* Symbol indices are nonnegative longs, leaving the sign bit for visibility. */
-  unsigned long sym : sizeof(long) * 8 - 1;
+  /* Symbol indices are nonnegative longs, leaving the top bits for visibility and rom. */
+  unsigned long sym : sizeof(long) * 8 - 2;
+  /* a node of the program's static data (the lowering's CONST_ROM, mrbbc_crom_init): sym is the name's static index, and
+   * nothing writes the node (const_own copies it first) */
+  unsigned long rom : 1;
   unsigned long priv : 1;  /* private_constant forbids an explicit A::B read */
   MV val;
   struct MConst *next;
@@ -440,9 +460,11 @@ typedef struct MClass {
   MDef *defs;
   MDef *sdefs;          /* the singleton methods (def self.name, SDEF): called on the class itself, inherited by subclasses */
   MIvar *ivars;
-  /* the layout of its instances' inline slots: slot j holds the ivar of symbol ivl[j] (ivl_n of them, learned as its
-   * instances set new ones; a malloc'd buffer of the class) */
-  long *ivl;
+  /* the layout of its instances' inline slots: slot j holds the ivar of symbol ivl_sym(c, j), ivl_n of them. A program
+   * class's is given before it has instances (mrbbc_ivl_static: the names the lowering found its methods set); ivl_rom: the
+   * two-byte indexes of those names in the ROM symbol table, the lowered code's const data. A class learns the names its
+   * layout lacks as its instances set them (a malloc'd array of symbols, ivl_slot). */
+  const void *ivl;
   struct MClass *super; /* the superclass: Object for a class made without one, NULL for Object itself */
   struct MClass *next;
   MConst *consts;       /* the constants the class body (or the top level, for Object) sets */
@@ -452,6 +474,7 @@ typedef struct MClass {
   uint8_t is_struct : 1;        /* a class made by Struct.new: its instances keep the members in ivars smembers[0..nsmembers) */
   uint8_t anon : 1;             /* a Struct class not yet named by a constant */
   uint8_t is_data : 1;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
+  uint8_t ivl_rom : 1;          /* ivl is const two-byte symbol indexes (see ivl) */
   uint8_t ivl_n;
   uint8_t esc_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
@@ -471,20 +494,20 @@ static inline const MClassX *cls_xr(const MClass *c) {
   return c->x != NULL ? c->x : &none;
 }
 
-/* An object. Its instance variables are its inline slots, slot[j] the one cls->ivl[j] names (nslot of them, the layout of
+/* An object. Its instance variables are its inline slots, slot[j] the one ivl_sym(cls, j) names (nslot of them, the layout of
  * the class when it was made; an unset one holds the word IV_UNDEF), then the list at iv: one whose layout slot it does not
- * have, or that its class's layout has no room for. The slots set are in the order they were set (hi is 1 + the highest
- * one), all before the list, so the order of the variables is the slots' then the list's. A variable that would break that
- * spills the object (obj_spill): every variable moves to the list, which then holds all of them. */
+ * have, or that its class's layout has no room for. hi is 1 + the highest slot set. While the slots were set in the order of
+ * the slots, all before the list, that is the order of the variables; a set that would break it makes the object ordered
+ * (obj_order): the order bytes of its list say it from then on, the values staying where they are. */
 #define IVL_MAX 255
 typedef struct MObj {
   MClass *cls;
-  IvList *iv;
-  MDef *sdefs;  /* the singleton methods of this object (def obj.name, SDEF): called on this object only */
-  struct MClass *ext; /* the modules the object extends (obj.extend(M)): a hidden class whose exts lists them, or NULL */
-  unsigned char nslot, hi, spilled;
+  IvList *iv;  /* NULL while the object has none of its rarer parts */
+  unsigned char nslot, hi, ordered;
   IvSlot slot[];
 } MObj;
+static inline MDef *obj_sdefs(const MObj *o) { return o->iv != NULL ? o->iv->sdefs : NULL; }
+static inline struct MClass *obj_ext(const MObj *o) { return o->iv != NULL ? o->iv->ext : NULL; }
 
 /* The builtin classes that are not in the registry (Integer, String, Regexp, ...); see builtin_cls. */
 enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, BC_HASH, BC_SYMBOL, BC_PROC, BC_CLASS,

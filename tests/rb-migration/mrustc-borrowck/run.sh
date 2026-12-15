@@ -59,6 +59,8 @@ end
 File.write(ir, text)
 EOS
   chmod +x "$1/scripts/mrb.rb" "$1/scripts/monomir-to-pathb.rb"
+  # The historical shell driver used the extensionless launcher.
+  ln -s mrb.rb "$1/scripts/mrb"
 }
 
 rb_case "accepted" "printf '%s\n' '// VERDICT: accept' > prog.rs" prog.rs

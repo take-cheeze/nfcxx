@@ -88,7 +88,7 @@ if [ "$strict_types" -eq 1 ] && stale "$build/php_check" "$src"/php_tree.cpp "$s
     "$src"/php_check.cpp
   mv "$build/php_check.tmp.$$" "$build/php_check"
 fi
-rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt_obj.c "$src"/runtime/phprt.h "$src"/runtime/phprt_int.h \
+rt_srcs=("$src"/runtime/phprt.c "$src"/runtime/phprt_obj.c "$src"/runtime/phprt.h "$src"/runtime/phprt_int.h "$src"/../common/nfc_rc.h \
   "$src"/runtime/phprt_builtins_more.inc "$src"/runtime/phprt_builtins_sys.inc "$src"/runtime/phprt_builtins_pcre.inc "$src"/runtime/phprt_builtins_json.inc "$src"/runtime/phprt_builtins_lib.inc "$src"/runtime/phprt_gen.inc "$src"/runtime/phprt_fiber.inc "$src"/runtime/phprt_builtins_web.inc "$src"/runtime/phprt_reflect.inc "$src"/runtime/phprt_builtins_ext.inc "$src"/runtime/phprt_builtins_sqlite.inc "$src"/runtime/phprt_builtins_mysqli.inc "$src"/runtime/phprt_builtins_pdo_mysql.inc "$src"/runtime/phprt_builtins_fileinfo.inc "$src"/runtime/phprt_builtins_gd.inc "$src"/runtime/phprt_builtins_curl.inc "$src"/runtime/phprt_http.inc "$src"/runtime/phprt_session.inc "$src"/runtime/phprt_highlight.inc "$src"/runtime/phprt_builtins_openssl.inc "$src"/runtime/phprt_builtins_password.inc "$src"/php_builtins.inc "$src"/php_constants.inc)
 if stale "$build/phprt.o" "${rt_srcs[@]}"; then
   cc -std=c11 -O2 -c -o "$build/phprt_core.o.tmp.$$" "$src"/runtime/phprt.c

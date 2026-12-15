@@ -259,10 +259,20 @@ void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned cha
 /* Both arrays have static lifetime. start and n count rows (one name and four info bytes per row). */
 void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsigned char *info, long start, long n,
                            const MV *mode, int how);
+/* A def table's rows as part of a run of the program's static data (the lowering's DEF_ROM, def_rom_data): node is the record
+ * of the group of tables the run holds, whose run (an MRun) starts MRBBC_ROM_HDR bytes in, behind the end of its GCHdr; off
+ * and n are this table's rows in it, vis the visibility of the body there as the lowering saw it. */
+#define MRBBC_ROM_HDR 8
+void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, long off, long n, int vis);
+/* Constants as nodes of the static data (the lowering's CONST_ROM): table holds n MConst records of the given stride and
+ * field offsets (a runtime of another layout takes none of them), each linked in place by the set of its constant
+ * (mrbbc_setconst_rom, the lit run's SETCONST_ROM ops) when the class's list is the one it follows and the value is its. */
+void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off);
+void mrbbc_setconst_rom(const MV *target, int name, const MV *val, long node);
 /* the opcodes of mrbbc_lit_run (the lowering's lit_run writes them) */
 enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL, MRBBC_LIT_TRUE, MRBBC_LIT_FALSE, MRBBC_LIT_STR,
        MRBBC_LIT_FSTR, MRBBC_LIT_MOVE, MRBBC_LIT_HASH, MRBBC_LIT_ARRAY, MRBBC_LIT_ARYPUSH, MRBBC_LIT_HASHADD,
-       MRBBC_LIT_SETCONST, MRBBC_LIT_SETCONST_OBJ };
+       MRBBC_LIT_SETCONST, MRBBC_LIT_SETCONST_OBJ, MRBBC_LIT_SETCONST_ROM, MRBBC_LIT_SETCONST_OBJ_ROM };
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp);
 void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
@@ -751,6 +761,13 @@ void mrbbc_static_names_init(const char *const *names, long n);
 void mrbbc_sym_i(MV *dst, int name);
 void mrbbc_getiv_i(MV *dst, const MV *self, int name);
 void mrbbc_setiv_i(const MV *self, int name, const MV *v);
+/* the same where the lowering expects the name in slot j of self's class's layout (IVAR_LAYOUT) */
+void mrbbc_getiv_s(MV *dst, const MV *self, int name, int j);
+void mrbbc_setiv_s(const MV *self, int name, const MV *val, int j);
+/* IVAR_LAYOUT: the layout of a program class's instances, given before its body runs: the n names' strings, or (--sym-ids)
+ * their two-byte indexes in the module's symbol table */
+void mrbbc_ivl_static(const MV *cls, const char *const *names, long n);
+void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n);
 void mrbbc_getconst_i(MV *dst, int name);
 void mrbbc_getconst_lex_i(MV *dst, int scope, int name);
 void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name);
@@ -885,7 +902,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
  * tr_s and tr_s!, Array#zip and transpose, File.extname, File.basename, and sub! and gsub! with a String replacement; dig of
  * a Hash or an Array, Array#at, Hash#except, slice (a Hash's keys, an Array's or a String's [] of one or two), values_at,
  * !~, has_key? and member? of a Hash, Array#flatten! and compact!, Array#intersect?, one? and all? without a block,
- * Hash#to_hash, String#lines and ceil. A negative nargs is a splat: args[0] is the Array of the arguments. */
+ * Hash#to_hash, String#lines, ceil and reverse!. A negative nargs is a splat: args[0] is the Array of the arguments. */
 enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, MRBBC_X_UNSHIFT, MRBBC_X_UNSHIFT_SPLAT, MRBBC_X_TR,
                        MRBBC_X_TR_BANG, MRBBC_X_TR_S, MRBBC_X_TR_S_BANG, MRBBC_X_ZIP, MRBBC_X_TRANSPOSE, MRBBC_X_EXTNAME,
                        MRBBC_X_BASENAME, MRBBC_X_SUB_BANG, MRBBC_X_GSUB_BANG, MRBBC_X_GREP, MRBBC_X_GREP_V, MRBBC_X_FILL,
@@ -893,7 +910,7 @@ enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, 
                        MRBBC_X_STEP, MRBBC_X_INJECT, MRBBC_X_REDUCE, MRBBC_X_DIG, MRBBC_X_AT, MRBBC_X_EXCEPT, MRBBC_X_SLICE,
                        MRBBC_X_VALUES_AT, MRBBC_X_NOT_MATCH, MRBBC_X_HAS_KEY, MRBBC_X_MEMBER, MRBBC_X_FLATTEN_BANG,
                        MRBBC_X_COMPACT_BANG, MRBBC_X_INTERSECT_P, MRBBC_X_ONE_P, MRBBC_X_ALL_P, MRBBC_X_TO_HASH, MRBBC_X_LINES,
-                       MRBBC_X_CEIL, MRBBC_X_CONCAT, MRBBC_X_INSERT, MRBBC_X_PRODUCT };
+                       MRBBC_X_CEIL, MRBBC_X_CONCAT, MRBBC_X_INSERT, MRBBC_X_PRODUCT, MRBBC_X_REVERSE_BANG };
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 /* Kernel#Complex(a[, b]) of the arguments argv[1..argc] (argv[0] is self): a Complex of Integer or Float parts. */
 void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);
@@ -1293,7 +1310,8 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE,
                         MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
                         MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH,
-                        MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE };
+                        MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE,
+                        MRBBC_CX_INSTANCE_VARIABLES };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);

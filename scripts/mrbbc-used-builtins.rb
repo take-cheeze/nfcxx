@@ -82,7 +82,7 @@ end
 DISPATCHERS.each_key do |name|
   abort "#{ARGV[0]}: #{name} is taken as a value" if ir.scan(/&"#{name}"/).size != ir.scan(/\(call \S+ &"#{name}" /).size
 end
-# the symbols of the program: a Symbol block (&:name) of a zero-argument builtin is mrbbc_send0 by its name (mrbbc_yield)
+# the symbols of the program: a Symbol block (&:name) of a zero-argument builtin is mrbbc_send0 by its name (yield_symbol)
 symbols = ir.scan(/\(data "mrbbc_sym\d+" .*?\(string "(.*?)\\000"\)\)/).flatten
 
 srcs = Dir["#{rt}/mrbrt*.c"] + Dir["#{rt}/mruby_compat/*.{h,cpp}"]
@@ -111,9 +111,9 @@ srcs.sort.each do |path|
         used[name] << code
       elsif code =~ /\A[^?]*\?\s*([A-Z][A-Z0-9_]*)\s*:\s*([A-Z][A-Z0-9_]*)\z/
         used[name].push(Regexp.last_match(1), Regexp.last_match(2))
-      elsif name == 'mrbbc_send0' && fn == 'mrbbc_yield' && code == 'method'
+      elsif name == 'mrbbc_send0' && fn == 'yield_symbol' && code == 'method'
         # the Symbol block table: the names the program has as symbols
-        table = text[/sym_methods\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no sym_methods table in mrbbc_yield"
+        table = text[/sym_methods\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no sym_methods table in yield_symbol"
         table.scan(/\{"([^"]+)", (MRBBC_M_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
       elsif FORWARDS.include?([name, fn, code])
         next

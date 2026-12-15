@@ -94,5 +94,32 @@ for src in "$dir"/cases/*.swift; do
   fi
 done
 
+# The holder-count helpers in the prelude are a copy of tools/common/nfc_rc.h (the emitted C must stay self-contained):
+# the bodies of nfc_rc_retain and nfc_rc_release must match.
+if ! python3 - "$(dirname "$0")/../../common/nfc_rc.h" "$(dirname "$0")/../Sources/swiftfe/CEmit.swift" <<'PY'
+import re, sys
+
+def body(text, name):
+    i = text.index("nfc_rc_" + name + "(")
+    j = text.index("{", i)
+    depth = 0
+    for k in range(j, len(text)):
+        depth += (text[k] == "{") - (text[k] == "}")
+        if depth == 0:
+            return re.sub(r"\s+", "", text[i:k + 1])
+    raise SystemExit("unclosed body: " + name)
+
+header = open(sys.argv[1]).read()
+swift = open(sys.argv[2]).read()
+for name in ("retain", "release"):
+    if body(header, name) != body(swift, name):
+        print("shared holder count " + name + " differs between tools/common/nfc_rc.h and CEmit.swift")
+        raise SystemExit(1)
+PY
+then
+  echo "drift check failed"
+  fail=$((fail + 1))
+fi
+
 echo "$pass passed, $fail failed (sanitizer: $clean clean)"
 [ $fail -eq 0 ]

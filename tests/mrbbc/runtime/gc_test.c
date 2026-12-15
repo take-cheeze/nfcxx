@@ -78,7 +78,7 @@ static void ivar_order(void) {
   mrbbc_int_new(&fr[5], 3);
   mrbbc_setiv(&fr[1], "@c", &fr[5]);
   check(strcmp(ivar_names(&fr[1]), "@c @b @a") == 0, "the first instance's ivars in order", mrbbc_ivar_count(&fr[1]));
-  /* the next instance has slots for @a @b @c: @c then @a is not their order, so it spills */
+  /* the next instance has slots for @a @b @c: @c then @a is not their order, so it is ordered */
   mrbbc_alloc(&fr[2], &fr[0]);
   mrbbc_int_new(&fr[5], 30);
   mrbbc_setiv(&fr[2], "@c", &fr[5]);
@@ -86,8 +86,8 @@ static void ivar_order(void) {
   mrbbc_setiv(&fr[2], "@a", &fr[5]);
   mrbbc_int_new(&fr[5], 11);
   mrbbc_setiv(&fr[2], "@a", &fr[5]);
-  check(strcmp(ivar_names(&fr[2]), "@a @c") == 0, "a spilled instance keeps its order", mrbbc_ivar_count(&fr[2]));
-  check(ivar_is(&fr[2], "@a", 11) && ivar_is(&fr[2], "@c", 30), "a spilled instance keeps its values", 0);
+  check(strcmp(ivar_names(&fr[2]), "@a @c") == 0, "an ordered instance keeps its order", mrbbc_ivar_count(&fr[2]));
+  check(ivar_is(&fr[2], "@a", 11) && ivar_is(&fr[2], "@c", 30), "an ordered instance keeps its values", 0);
   /* slots, then one past them; a removal, and the removed name set again comes last */
   mrbbc_alloc(&fr[3], &fr[0]);
   for (i = 0; i < 4; i++) {
@@ -104,7 +104,7 @@ static void ivar_order(void) {
   check(ivar_is(&fr[3], "@a", 100) && ivar_is(&fr[3], "@b", 7) && ivar_is(&fr[3], "@d", 103), "the values stay", 0);
   /* copies keep the order and the values */
   mrbbc_send0(&fr[4], &fr[2], MRBBC_M_DUP);
-  check(strcmp(ivar_names(&fr[4]), "@a @c") == 0 && ivar_is(&fr[4], "@a", 11), "a copy of a spilled instance", 0);
+  check(strcmp(ivar_names(&fr[4]), "@a @c") == 0 && ivar_is(&fr[4], "@a", 11), "a copy of an ordered instance", 0);
   mrbbc_send0(&fr[4], &fr[3], MRBBC_M_DUP);
   check(strcmp(ivar_names(&fr[4]), "@b @d @c @a") == 0 && ivar_is(&fr[4], "@c", 102), "a copy past the slots", 0);
   mrbbc_gc_set_threshold(1L << 30);
@@ -125,6 +125,43 @@ static void ivar_order(void) {
       bad += !ivar_is(&fr[k], wide_names[i], i * k) || strcmp(mrbbc_ivar_name(&fr[k], 299 - i), wide_names[i]) != 0;
     check(bad == 0, "300 ivars in order with their values", bad);
   }
+  mrbbc_gc_leave(&gf);
+}
+
+/* A class given its layout before it has instances (IVAR_LAYOUT): the first instance has the slots, a name the layout lacks
+ * goes to the object's list, and the order of the sets is kept whichever holds them. */
+static void ivar_static_order(void) {
+  static const char *const names[] = {"@a", "@b", "@c"};
+  MV fr[4], nil = MRBBC_NIL_INIT;
+  MrbbcGCFrame gf;
+  mrbbc_gc_enter(&gf, fr, 4);
+  mrbbc_class(&fr[0], &nil, &nil, "IvarStatic", &nil);
+  mrbbc_ivl_static(&fr[0], names, 3);
+  mrbbc_gc_set_threshold(1);
+  mrbbc_alloc(&fr[1], &fr[0]);
+  mrbbc_int_new(&fr[3], 1);
+  mrbbc_setiv(&fr[1], "@a", &fr[3]);
+  mrbbc_int_new(&fr[3], 9);
+  mrbbc_setiv(&fr[1], "@z", &fr[3]);
+  mrbbc_int_new(&fr[3], 3);
+  mrbbc_setiv(&fr[1], "@c", &fr[3]);
+  check(strcmp(ivar_names(&fr[1]), "@c @z @a") == 0, "a name past the static layout keeps its place", mrbbc_ivar_count(&fr[1]));
+  check(ivar_is(&fr[1], "@a", 1) && ivar_is(&fr[1], "@z", 9) && ivar_is(&fr[1], "@c", 3), "and the values", 0);
+  mrbbc_alloc(&fr[2], &fr[0]);
+  mrbbc_int_new(&fr[3], 2);
+  mrbbc_setiv(&fr[2], "@b", &fr[3]);
+  mrbbc_int_new(&fr[3], 1);
+  mrbbc_setiv(&fr[2], "@a", &fr[3]);
+  check(strcmp(ivar_names(&fr[2]), "@a @b") == 0 && ivar_is(&fr[2], "@b", 2), "the static layout out of order", 0);
+  /* a class's layout is its first: a second one is ignored */
+  mrbbc_ivl_static(&fr[0], names + 1, 2);
+  mrbbc_alloc(&fr[2], &fr[0]);
+  mrbbc_int_new(&fr[3], 1);
+  mrbbc_setiv(&fr[2], "@a", &fr[3]);
+  mrbbc_int_new(&fr[3], 2);
+  mrbbc_setiv(&fr[2], "@b", &fr[3]);
+  check(strcmp(ivar_names(&fr[2]), "@b @a") == 0 && ivar_is(&fr[2], "@a", 1), "the first static layout stays", 0);
+  mrbbc_gc_set_threshold(1L << 30);
   mrbbc_gc_leave(&gf);
 }
 
@@ -318,6 +355,7 @@ static void body(MV *ret) {
   }
 
   ivar_order();
+  ivar_static_order();
   mrbbc_gc_set_threshold(0);
   mrbbc_gc_leave(&gf);
 }

@@ -1,8 +1,7 @@
 // rustc: E0502
 // nfcxx: error
 // diag: loan-conflict: var0
-// `+=` spelled as the call it stands for: the written `&mut c` is not two-phase. Calls to add_assign
-// elsewhere in the program lose their two-phase borrows too (gap_two_phase_same_name).
+// `+=` spelled as the call it stands for: the written `&mut c` is not two-phase.
 use std::ops::AddAssign;
 struct C {
     n: i32,
