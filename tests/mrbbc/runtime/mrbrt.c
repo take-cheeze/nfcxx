@@ -262,19 +262,48 @@ static int pending_dm_kind = 0;
 /* the keyword flag mrbbc_dm_call hands to a define_method block of keyword parameters (its prologue reads it, mrbbc_dm_kw) */
 static long dm_entry_kw = 0;
 /* Method numbers of the same lexical owner usually form contiguous ranges. */
+#if MRBBC_SMALL_SYMBOLS
+/* 8 bytes a range on a small target: the kind in the owner's low bits (a class record is word-aligned), the first number
+ * in 21 bits (below MRBBC_NATIVE_ID_BASE + 2^20) and the span in 11; a longer run is several ranges. */
+typedef struct OwnerRange {
+  uintptr_t owner_kind;
+  uint32_t first_span;
+} OwnerRange;
+#define OWNER_SPAN_MAX 2047
+static MClass *owner_cls(const OwnerRange *r) { return (MClass *)(r->owner_kind & ~(uintptr_t)3); }
+static int owner_kind(const OwnerRange *r) { return (int)(r->owner_kind & 3); }
+static int owner_first(const OwnerRange *r) { return (int)(r->first_span & 0x1fffff); }
+static int owner_last(const OwnerRange *r) { return owner_first(r) + (int)(r->first_span >> 21); }
+static OwnerRange owner_range(MClass *owner, int kind, int first, int last) {
+  OwnerRange r;
+  if (first < 0 || first > 0x1fffff) mrbbc_raise("NotImplementedError", "a method number past the owner table's 21 bits");
+  r.owner_kind = (uintptr_t)owner | (uintptr_t)kind;
+  r.first_span = (uint32_t)first | (uint32_t)(last - first) << 21;
+  return r;
+}
+#else
+/* World images limit method numbers to fewer than 24 bits. */
 typedef struct OwnerRange {
   MClass *owner;
   int first;
   uint32_t last_and_kind;
 } OwnerRange;
+#define OWNER_SPAN_MAX INT_MAX
+static MClass *owner_cls(const OwnerRange *r) { return r->owner; }
+static int owner_kind(const OwnerRange *r) { return (int)(r->last_and_kind >> 24); }
+static int owner_first(const OwnerRange *r) { return r->first; }
+static int owner_last(const OwnerRange *r) { return (int)(r->last_and_kind & UINT32_C(0xffffff)); }
+static OwnerRange owner_range(MClass *owner, int kind, int first, int last) {
+  OwnerRange r;
+  r.owner = owner;
+  r.first = first;
+  r.last_and_kind = (uint32_t)last | ((uint32_t)kind << 24);
+  return r;
+}
+#endif
 
 static OwnerRange *owner_ranges;
 static size_t owner_count, owner_capacity;
-
-/* World images limit method numbers to fewer than 24 bits. */
-static int owner_last(const OwnerRange *r) { return (int)(r->last_and_kind & UINT32_C(0xffffff)); }
-static int owner_kind(const OwnerRange *r) { return (int)(r->last_and_kind >> 24); }
-static uint32_t owner_end(int last, int kind) { return (uint32_t)last | ((uint32_t)kind << 24); }
 
 static size_t owner_position(int id) {
   size_t lo = 0, hi = owner_count;
@@ -287,33 +316,36 @@ static size_t owner_position(int id) {
 }
 
 static int owner_same(const OwnerRange *r, MClass *owner, int kind) {
-  return r->owner == owner && owner_kind(r) == kind;
+  return owner_cls(r) == owner && owner_kind(r) == kind;
 }
 
 static void set_owner(int id, MClass *owner, int kind) {
   size_t at = owner_position(id);
   OwnerRange items[3];
   size_t n = 0, remove = 0;
-  OwnerRange current = {owner, id, owner_end(id, kind)};
-  if (at < owner_count && owner_ranges[at].first <= id) {
+  OwnerRange current = owner_range(owner, kind, id, id);
+  if (at < owner_count && owner_first(&owner_ranges[at]) <= id) {
     OwnerRange old = owner_ranges[at];
     if (owner_same(&old, owner, kind)) return;
     remove = 1;
-    if (old.first < id) items[n++] = (OwnerRange){old.owner, old.first, owner_end(id - 1, owner_kind(&old))};
+    if (owner_first(&old) < id) items[n++] = owner_range(owner_cls(&old), owner_kind(&old), owner_first(&old), id - 1);
     items[n++] = current;
-    if (owner_last(&old) > id) items[n++] = (OwnerRange){old.owner, id + 1, old.last_and_kind};
-  } else if (at > 0 && id - owner_last(&owner_ranges[at - 1]) == 1 && owner_same(&owner_ranges[at - 1], owner, kind)) {
-    if (at < owner_count && owner_ranges[at].first - id == 1 &&
-        owner_same(&owner_ranges[at], owner, kind)) {
-      owner_ranges[at - 1].last_and_kind = owner_ranges[at].last_and_kind;
+    if (owner_last(&old) > id) items[n++] = owner_range(owner_cls(&old), owner_kind(&old), id + 1, owner_last(&old));
+  } else if (at > 0 && id - owner_last(&owner_ranges[at - 1]) == 1 && owner_same(&owner_ranges[at - 1], owner, kind) &&
+             id - owner_first(&owner_ranges[at - 1]) <= OWNER_SPAN_MAX) {
+    OwnerRange *prev = &owner_ranges[at - 1];
+    if (at < owner_count && owner_first(&owner_ranges[at]) - id == 1 && owner_same(&owner_ranges[at], owner, kind) &&
+        owner_last(&owner_ranges[at]) - owner_first(prev) <= OWNER_SPAN_MAX) {
+      *prev = owner_range(owner, kind, owner_first(prev), owner_last(&owner_ranges[at]));
       --owner_count;
       memmove(owner_ranges + at, owner_ranges + at + 1, (owner_count - at) * sizeof *owner_ranges);
     } else {
-      owner_ranges[at - 1].last_and_kind = owner_end(id, kind);
+      *prev = owner_range(owner, kind, owner_first(prev), id);
     }
     return;
-  } else if (at < owner_count && owner_ranges[at].first - id == 1 && owner_same(&owner_ranges[at], owner, kind)) {
-    owner_ranges[at].first = id;
+  } else if (at < owner_count && owner_first(&owner_ranges[at]) - id == 1 && owner_same(&owner_ranges[at], owner, kind) &&
+             owner_last(&owner_ranges[at]) - id <= OWNER_SPAN_MAX) {
+    owner_ranges[at] = owner_range(owner, kind, id, owner_last(&owner_ranges[at]));
     return;
   } else {
     items[n++] = current;
@@ -332,9 +364,9 @@ static void set_owner(int id, MClass *owner, int kind) {
 
 static MClass *owner_of(int id, int *kind) {
   size_t at = owner_position(id);
-  if (at < owner_count && owner_ranges[at].first <= id) {
+  if (at < owner_count && owner_first(&owner_ranges[at]) <= id) {
     *kind = owner_kind(&owner_ranges[at]);
-    return owner_ranges[at].owner;
+    return owner_cls(&owner_ranges[at]);
   }
   *kind = OWNER_INSTANCE;
   return NULL;
@@ -14717,16 +14749,16 @@ static int world_image_write(const char *path, int id, const MV *argv, const MV 
   n = 0;
   for (size_t j = 0; j < owner_count; ++j) {
     const OwnerRange *r = &owner_ranges[j];
-    if (r->owner != NULL) n += owner_last(r) - r->first + 1;
+    if (owner_cls(r) != NULL) n += owner_last(r) - owner_first(r) + 1;
   }
   wb_uv(&roots, (uint64_t)n);
   for (size_t j = 0; j < owner_count; ++j) {
     const OwnerRange *r = &owner_ranges[j];
-    if (r->owner == NULL) continue;
-    for (i = r->first; i <= owner_last(r); ++i) {
+    if (owner_cls(r) == NULL) continue;
+    for (i = owner_first(r); i <= owner_last(r); ++i) {
       wb_sv(&roots, i);
       wb_byte(&roots, owner_kind(r));
-      wi_ref(&w, &roots, r->owner);
+      wi_ref(&w, &roots, owner_cls(r));
     }
   }
   wb_uv(&roots, (uint64_t)gem_nhidden);
@@ -16401,7 +16433,8 @@ void mrbbc_each_method_name(void (*fn)(const char *name, void *data), void *data
     if (bcls[k] != NULL) each_def_name(bcls[k], fn, data);
 }
 
-static void method_invoke(MV *ret, const MV *m, MV *argv, long argc);
+/* out of line: its error buffers would be in the frame of every mrbbc_yield */
+static void method_invoke(MV *ret, const MV *m, MV *argv, long argc) __attribute__((noinline));
 
 static int frame_live(const MV *home);
 /* The block a call of a block value hands to it (`pr.call(args) { ... }`, mrbbc_call_any_blk): taken by the next yield, which
@@ -24497,7 +24530,7 @@ static void mark_roots(void) {
   mark_obj(object_cls()->ivars);
   mark_obj(gvar_head);
   mark_value(&main_value);
-  for (i = 0; i < owner_count; i++) mark_obj(owner_ranges[i].owner);
+  for (i = 0; i < owner_count; i++) mark_obj(owner_cls(&owner_ranges[i]));
   mark_value(&unwind_value);
   if (last_match_ready) mark_value(&last_match_v);
   if (errinfo_ready) mark_value(&errinfo_cur);
@@ -25056,7 +25089,11 @@ static MObj **stk_fwd(const MObj *o) { return (MObj **)(void *)((char *)(uintptr
 static unsigned long stk_made; /* objects made in a slot (MRBBC_GC_STATS=2) */
 static long stk_moves;         /* the moves to the heap: an owner compares the count across a call (mrbbc_stk_counter) */
 typedef struct StkLayout { const MObj *obj; const MClass *cls; const char *const *names; } StkLayout;
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define STK_LAYOUTS 64
+#else
+#define STK_LAYOUTS 32 /* 12 bytes of static RAM each */
+#endif
 static StkLayout stk_layouts[STK_LAYOUTS];
 static StkLayout *stk_layout(const MObj *o) {
   return &stk_layouts[(size_t)(((uint64_t)(uintptr_t)o * UINT64_C(0x9E3779B97F4A7C15)) >> 40) & (STK_LAYOUTS - 1)];
