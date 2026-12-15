@@ -28000,6 +28000,30 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       snprintf(check, sizeof check, "instance variable %s not defined", key);
       mrbbc_raise("NameError", check);
     }
+    case MRBBC_CX_INSTANCE_VARIABLES: {
+      /* the names of an object's (or a class's) instance variables, in the order they were first set (the list is newest
+       * first); a class's class variables share its list and are left out. A value with none has none. */
+      MIvar **head = ivars_of(recv), *v;
+      MV roots[2];
+      MrbbcGCFrame frame;
+      long i, j;
+      arity_range(nargs, 0, 0);
+      mrbbc_gc_enter(&frame, roots, 2);
+      rc_push_item(&roots[0], new_ary_value(4));
+      for (v = head != NULL ? *head : NULL; v != NULL; v = v->next) {
+        if (v->name[0] != '@' || v->name[1] == '@') continue;
+        rc_push_item(&roots[1], sym_value(intern(v->name)));
+        mrbbc_ary_push(&roots[0], &roots[1]);
+      }
+      for (i = 0, j = ary_of(&roots[0])->len - 1; i < j; i++, j--) {
+        MV t = ary_of(&roots[0])->items[i];
+        rc_set_item(&ary_of(&roots[0])->items[i], ary_of(&roots[0])->items[j]);
+        rc_set_item(&ary_of(&roots[0])->items[j], t);
+      }
+      rc_push_item(dst, roots[0]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
     case MRBBC_CX_INSTANCE_METHODS:
     case MRBBC_CX_PUBLIC_INSTANCE_METHODS:
     case MRBBC_CX_PRIVATE_INSTANCE_METHODS:
