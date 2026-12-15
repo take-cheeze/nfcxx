@@ -262,7 +262,9 @@ RT_SHARED void buf_release(Buf *b) {
 RT_SHARED void inspect_value(Buf *b, const MV *v);
 static int is_encoding_object(const MV *v);
 RT_SHARED MV to_s_string(const MV *v);
+#if !defined(MRBBC_USED_MOD) || MRBBC_USED_MOD || MRBBC_SEPARATE_GEMS
 RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
+#endif
 static void not_a_name(const MV *v);
 static const char *name_cstr(const MV *v, char *buf, size_t size);
 static void join_value(MV *dst, const MV *recv);
@@ -1834,6 +1836,9 @@ typedef struct MethCache { const void *cls; const char *name; MHit hit; struct M
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define IVAR_CACHE_SIZE 4096
 #define METH_CACHE_SIZE 4096
+#elif MRBBC_SMALL_SYMBOLS
+#define IVAR_CACHE_SIZE 32
+#define METH_CACHE_SIZE 32
 #else
 #define IVAR_CACHE_SIZE 64
 #define METH_CACHE_SIZE 64
@@ -7872,7 +7877,11 @@ static int key_eql(const MV *x, const MV *y) {
 
 /* the code of a key for the index, the same for keys that key_eql (an Array's from its elements); 0 when the key has no
  * code (its kind, or nesting past 8) */
+#if MRBBC_SMALL_SYMBOLS
+#define HASH_INDEX_MIN 32
+#else
 #define HASH_INDEX_MIN 16
+#endif
 static uint64_t mix64(uint64_t x) {
   x ^= x >> 33;
   x *= UINT64_C(0xff51afd7ed558ccd);
@@ -9607,9 +9616,16 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     rc_fput(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
     return;
   }
+#ifndef MRBBC_USED_MOD
+#define MRBBC_USED_MOD 1
+#endif
   if (op == MRBBC_OP_MOD && tag_of(a) == MRBBC_STR) {
+#if MRBBC_USED_MOD
     str_format(dst, a, b);  /* String#% (sprintf) */
     return;
+#else
+    mrbbc_raise("NotImplementedError", "String#% is not in this build (MRBBC_USED_MOD=0)");
+#endif
   }
   if (op >= MRBBC_OP_MOD && tag_of(a) != MRBBC_INT &&
       !(op == MRBBC_OP_MOD && tag_of(a) == MRBBC_FLT) &&
@@ -23871,6 +23887,8 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
 #define GC_MIN_THRESHOLD ((size_t)(MRBBC_GC_MIN_THRESHOLD))
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define GC_MIN_THRESHOLD ((size_t)16 << 20)
+#elif MRBBC_SMALL_SYMBOLS
+#define GC_MIN_THRESHOLD ((size_t)16 << 10)
 #else
 #define GC_MIN_THRESHOLD ((size_t)32 << 10)
 #endif

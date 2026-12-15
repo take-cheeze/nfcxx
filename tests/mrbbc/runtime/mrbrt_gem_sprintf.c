@@ -384,6 +384,7 @@ void mrbbc_format_argv(MV *dst, const MV *argv, long argc) {
 }
 
 /* String#%(arg): an Array's elements are the arguments, any other value is the one argument. */
+#if !defined(MRBBC_USED_MOD) || MRBBC_USED_MOD || MRBBC_SEPARATE_GEMS
 RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg) {
   if (tag_of(arg) == MRBBC_ARY) {
     MV copy = *arg;
@@ -392,3 +393,4 @@ RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg) {
     mrbbc_format(dst, fmt, arg);
   }
 }
+#endif
