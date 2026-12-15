@@ -105,6 +105,11 @@ struct LowerOptions {
   // argument: kTracedReflection in mrb_lower.cpp) reports the name it is called with to the runtime (mrbbc_world_site), which
   // the world dump lists under reflective_sites (docs/notes/mrbbc-world-dump.md). Only scripts/mrbbc-world-dump.rb sets it.
   bool trace_reflection = false;
+  // --source-positions: each function keeps the line it is at (the line of its last call) in a register of its own, and its
+  // record of the collector (MrbbcGCFrame, the runtime built with MRBBC_SOURCE_POSITIONS=1) names the file and that
+  // register, so the runtime can say where the program is (mrbbc_source_positions: caller, a native's location). Needs the
+  // program's debug information (mrbc -g). Off (the default), the output is unchanged.
+  bool source_positions = false;
 };
 
 // Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls

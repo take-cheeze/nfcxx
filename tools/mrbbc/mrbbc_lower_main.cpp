@@ -230,6 +230,8 @@ int main(int argc, char **argv) {
       options.no_rt_direct = true;
     } else if (arg == "--no-mul-inline") {
       options.no_mul_inline = true;
+    } else if (arg == "--source-positions") {
+      options.source_positions = true;
     } else if (arg == "--report-all") {
       report = true;
     } else if (arg == "--report-facts") {
