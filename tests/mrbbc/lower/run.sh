@@ -313,7 +313,8 @@ build() {
     # shellcheck disable=SC2086
     $CC $TFLAGS -std=c99 -Wall -Wextra -Werror $C_CFLAGS -DMRBBC_VALUE="$VALUE" $RT_CFLAGS -I"$rt" -c -o "$work/$base.o" \
       "$work/$base.c" 2> "$work/$base.err" || { echo "cc: $(head -n 5 "$work/$base.err")"; return 1; }
-    local rt_obj=$work/mrbrt.o rt_link=("$onig_lib")
+    local rt_obj=$work/mrbrt.o rt_link=()
+    [ -n "$onig_lib" ] && rt_link=("$onig_lib")
     if [ "$TARGET" = cortex-m4 ] && [ ! -f "${rb%.rb}.regexp" ]; then
       # the Wio's runtime, trimmed to this program (-DMRBBC_NO_REGEXP=1 and the builtin codes the program reaches, from
       # scripts/mrbbc-used-builtins.rb): no Onigmo in the link, so the flash holds the program and what it uses. A program
@@ -517,6 +518,7 @@ rterr_res=()
 for rb in "$dir"/rterr/*.rb; do
   base=rterr_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
   res=$work/res_rterr_$nr
   rterr_res+=("$res")
   nr=$((nr + 1))
@@ -530,6 +532,7 @@ err_res=()
 for rb in "$dir"/err/*.rb; do
   base=err_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
   res=$work/res_err_$ne
   err_res+=("$res")
   ne=$((ne + 1))

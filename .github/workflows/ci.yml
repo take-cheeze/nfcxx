@@ -241,7 +241,7 @@ jobs:
             build/mrbbc-scripts
             build/mrbbc/mrbbc_lower
             build/mrbbc/mrbbc_lower.stamp
-            build/mrbbc-naraku/naraku/include/naraku_onigmo.h
+            build/mrbbc-naraku/naraku/include
             build/mrbbc-naraku/naraku/build/libnaraku.a
           key: ${{ steps.mrbbc-key.outputs.key }}
 
@@ -1055,7 +1055,7 @@ jobs:
             build/mrbbc-scripts
             build/mrbbc/mrbbc_lower
             build/mrbbc/mrbbc_lower.stamp
-            build/mrbbc-naraku/naraku/include/naraku_onigmo.h
+            build/mrbbc-naraku/naraku/include
             build/mrbbc-naraku/naraku/build/libnaraku.a
           key: ${{ steps.mrbbc-key.outputs.key }}
 
@@ -1334,7 +1334,7 @@ jobs:
             build/mrbbc-scripts
             build/mrbbc/mrbbc_lower
             build/mrbbc/mrbbc_lower.stamp
-            build/mrbbc-naraku/naraku/include/naraku_onigmo.h
+            build/mrbbc-naraku/naraku/include
             build/mrbbc-naraku/naraku/build/libnaraku.a
           key: mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-none
           restore-keys: mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-
