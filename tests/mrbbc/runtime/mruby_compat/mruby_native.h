@@ -676,6 +676,9 @@ static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n
   mrbbc_str_new_static(&v, s, (long)n);  /* borrowed, as mruby's NOFREE String: the bytes are not copied */
   return v;
 }
+#ifndef mrb_str_new_lit
+#define mrb_str_new_lit(M, lit) mrb_str_new_static((M), (lit), sizeof(lit) - 1)
+#endif
 static inline void mrb_str_cat_cstr(mrb_state *M, mrb_value s, const char *c) { mrb_str_buf_cat(M, s, c, strlen(c)); }
 static inline void mrb_str_cat(mrb_state *M, mrb_value s, const char *p, mrb_int n) { mrb_str_buf_cat(M, s, p, (size_t)n); }
 static inline char *mrb_str_to_cstr(mrb_state *M, mrb_value s) {
@@ -925,6 +928,9 @@ typedef struct mrb_method_t {
 } mrb_method_t;
 #define MRB_METHOD_FUNC_P(m) (((m).flags & MRB_METHOD_FUNC_FL) != 0)
 #define MRB_METHOD_FUNC(m) ((m).as.func)
+/* mruby's other names of the two */
+#define MRB_METHOD_CFUNC_P(m) MRB_METHOD_FUNC_P(m)
+#define MRB_METHOD_CFUNC(m) MRB_METHOD_FUNC(m)
 static inline mrb_value nfcx_array_sort_bang(mrb_state *M, mrb_value self) {
   mrb_value blk = mrb_nil_value();
   mrb_value ret = mrb_nil_value();
