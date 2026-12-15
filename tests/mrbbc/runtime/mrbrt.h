@@ -1175,6 +1175,8 @@ void mrbbc_ary_index_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_ary_rindex_blk(MV *dst, const MV *recv, const MV *blk);
 /* Dir.foreach(path) { |entry| }: Dir.entries(path) yielded one at a time, then nil. argv is the receiver and the path. */
 void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk);
+/* Dir.glob(pattern) { |path| }: each match yielded; nil */
+void mrbbc_dir_glob_blk(MV *dst, MV *argv, const MV *blk);
 /* find_index { |x| } of an Array, a Hash (its pairs) or a Range of Integers. */
 void mrbbc_find_index_blk(MV *dst, const MV *recv, const MV *blk);
 /* String#each_line([sep][, chomp: bool]) { |line| } (and IO#each_line of a File.open's IO): args are the positional

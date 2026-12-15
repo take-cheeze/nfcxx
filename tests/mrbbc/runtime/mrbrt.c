@@ -19025,7 +19025,8 @@ void mrbbc_ary_rindex_blk(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
-void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk) {
+/* Dir.foreach(path) { } and Dir.glob(pattern) { }: each entry (the host's entries or glob of argv[1]) yielded; nil */
+static void dir_each_blk(MV *dst, MV *argv, const MV *blk, const char *host) {
   MV roots[5];
   MrbbcGCFrame frame;
   long i;
@@ -19033,7 +19034,7 @@ void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk) {
   mrbbc_gc_enter(&frame, roots, 5);
   rc_push_item(&roots[0], *blk);
   rc_push_item(&roots[1], nil_value());
-  mrbbc_host_const_send(&roots[1], argv, 1, "entries");
+  mrbbc_host_const_send(&roots[1], argv, 1, host);
   rc_push_item(&roots[2], nil_value());  /* argv[0] of a yield; the entry is roots[3] */
   for (i = 0; i < ary_of(&roots[1])->len; i++) {
     rc_push_item(&roots[3], ary_of(&roots[1])->items[i]);
@@ -19043,6 +19044,9 @@ void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk) {
   rc_push_item(dst, nil_value());
   mrbbc_gc_leave(&frame);
 }
+
+void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk) { dir_each_blk(dst, argv, blk, "entries"); }
+void mrbbc_dir_glob_blk(MV *dst, MV *argv, const MV *blk) { dir_each_blk(dst, argv, blk, "glob"); }
 
 /* Hash#delete(key) { |key| }: the removed value when the key is present; otherwise the block's value for the key. */
 void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk) {
