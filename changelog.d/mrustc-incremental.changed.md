@@ -1,0 +1,1 @@
+- Rust builds with `NFCXX_CACHE` or `--cache=DIR` reuse optimized SSA for unchanged functions after source edits. The cache log reports per-function hits and misses.

@@ -64,7 +64,12 @@ compile_backend() {
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
   # the QBE text was before.
   sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1
-  "$root/scripts/pathb-ssa-build" -o "$tmp/prog.s" "$tmp/prog.ir" ||
+  local ssa=(ruby)
+  if [ -n "$cache_state" ]; then
+    export NFCXX_CACHE="$cache"
+    ssa+=(-r"$root/scripts/pathb-function-cache.rb")
+  fi
+  "${ssa[@]}" "$root/scripts/pathb-ssa-build" -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
   sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1   # Undo QBE escaping of hashed symbols.
   as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }

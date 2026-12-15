@@ -30,6 +30,17 @@ runs mrustc first and keys the backend object on the emitted MIR and dependency 
 The linker always runs using the current crate objects. Requests to keep intermediates or
 report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
 
+On an object miss, the driver also looks up each reachable function in
+`$NFCXX_CACHE/mrustc/ssa`. A hit reuses the optimized SSA for the same Path B function,
+module layout, Ruby version and optimizer implementation. For example,
+`mrustc-ssa hits=107 misses=8` in the cache log means eight functions needed conversion
+and optimization. An object hit skips this step entirely.
+
+Source edits still run mrustc and MIR translation. The backend recomputes reachability,
+global data, ABI layout and QBE output for the current module. Only the function-local
+passes are incremental. The local cache has no eviction policy. Remove its `mrustc/ssa`
+subdirectory to reclaim the per-function storage.
+
 See [Rust compile and runtime measurements](mrustc-speed.md) for the comparison with Relax and rustc.
 
 ### Runtime coverage

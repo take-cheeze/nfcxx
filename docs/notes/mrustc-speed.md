@@ -79,3 +79,36 @@ The clearest build improvement was on repeated links with LLD. Relax still reach
 first line much sooner after edits. The native driver reloads and binds the standard library
 on each cache miss. Those phases and reuse across source edits are the next compile-time
 targets. The remaining slice gap makes vectorization worth testing separately.
+
+## Function reuse after edits
+
+A separate five-trial run used the default linker and commit `b6350ba50` as the
+`--baseline` above. Use these rows together since host load differed from the
+earlier run. Times are median milliseconds to first output.
+
+| Driver | Ready | Repeat | Edit |
+| --- | ---: | ---: | ---: |
+| Object cache only | 2051 | 256 | 2066 |
+| Object and function caches | 2089 | 313 | 1936 |
+| Relax | 300 | 26 | 65 |
+
+After the seed edit, 107 of 115 reachable functions reused optimized SSA. In four
+of five trials the edit finished sooner. The median fell by 6%. Cold and repeat
+medians increased in this sample. An unchanged object hit skips the function cache.
+
+To isolate backend work, retain both IR files with `MRUSTC_NFCC_KEEP=1`. For each
+pair, populate a fresh `NFCXX_CACHE` with the original IR and time the edited IR
+with and without the Ruby preload, alternating order. For example, with absolute
+paths to both retained files and `NFCXX_QBE` set to the built QBE executable, run
+
+```sh
+export NFCXX_CACHE=$(mktemp -d)
+ruby -r./scripts/pathb-function-cache.rb scripts/pathb-ssa-build -o original.s "$original"
+time ruby scripts/pathb-ssa-build -o clean.s "$edited"
+time ruby -r./scripts/pathb-function-cache.rb scripts/pathb-ssa-build -o incremental.s "$edited"
+cmp clean.s incremental.s
+```
+
+Across five pairs, median IR-to-assembly time fell from 514 to 447 ms (13%).
+All five assembly comparisons were byte-identical. This measurement excludes
+mrustc, MIR translation, the assembler and linking.

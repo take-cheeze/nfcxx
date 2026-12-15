@@ -782,7 +782,10 @@ $qbe_flags << "-A" if head_text
 # costs their time for no output (the STL route timed out on it, docs/notes/library-suite-results.md).
 live = no_prune ? nil : live_names(ir_forms)
 phase_lap("live names")
-ssa_forms = convert(ld_trap ? stub_long_double(ir_forms) : ir_forms, live, file)
+input_forms = ld_trap ? stub_long_double(ir_forms) : ir_forms
+fn_cache = $pathb_function_cache unless no_opt || $reform_check
+input_forms = fn_cache.prepare(input_forms, live) if fn_cache
+ssa_forms = convert(input_forms, live, file)
 phase_lap("SSA convert")
 x87_forms = ir_forms.select { |f| head(f) == "x87-thunk" }
 skipped = []
@@ -802,13 +805,16 @@ phase_lap("globals check")
 # The functions as the emitter takes them: the optimized ones (what reading PathbEgraph.optimize_forms's text gives), or with
 # --no-opt a copy of the converted ones.
 fns = ssa_forms.select { |f| head(f) == "ssa-function" }.flat_map do |form|
+  next [form] if fn_cache && fn_cache.hit?(form)
   next reform(form) if no_opt
 
   out, = PathbEgraph.optimize_fn(PathbEgraph.parse_fn(form))
   if $reform_check && reform(PathbEgraph.render_form(out)) != read_forms(PathbEgraph.render(out))
     error_exit("PathbEgraph.render_form differs from render: #{sx(form[1])}")
   end
-  reform(PathbEgraph.render_form(out))
+  result = reform(PathbEgraph.render_form(out))
+  fn_cache.store(form, result) if fn_cache
+  result
 end
 phase_lap("egraph")
 unless no_prune
