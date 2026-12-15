@@ -58,6 +58,12 @@ Only run the output after `ok`. A failed build may leave the previous binary in
 place. End the session with Ctrl-D or close its input pipe.
 
 The parent preloads the serialized Rust metadata for core, alloc and std once.
+For a core library with no external dependencies it also resolves references
+inside core once, before the first request. The children skip only the two
+binding walks over that exact library. Other libraries and user code still
+go through binding on each compile. Run `tests/mrustc/run-monomir.sh --session`
+to compile the runtime fixtures as successive edits in a single session.
+
 On a cache miss it forks a child before parsing the current source. Each child
 uses private copies of the metadata and runs name resolution, type checking
 and MIR generation again. This isolates failed compiles from later edits.
