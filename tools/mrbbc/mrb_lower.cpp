@@ -90,7 +90,8 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
               kXGsubBang = 14, kXGrep = 15, kXGrepV = 16, kXFill = 17, kXCpxPolar = 18, kXCpxRect = 19, kXStep = 20,
               kXInject = 21, kXReduce = 22, kXDig = 23, kXAt = 24, kXExcept = 25, kXSlice = 26, kXValuesAt = 27,
               kXNotMatch = 28, kXHasKey = 29, kXMember = 30, kXFlattenBang = 31, kXCompactBang = 32, kXIntersectP = 33,
-              kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39, kXInsert = 40, kXProduct = 41;
+              kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39, kXInsert = 40, kXProduct = 41,
+              kXReverseBang = 42;
 // The mruby core builtins of the Discourse census that no other helper takes (enum mrbbc_core_more): backtrace, exception,
 // a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block.
 constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
@@ -365,7 +366,7 @@ struct Shared {
     bool needs_class_self;
   };
   std::vector<EvalCandidate> eval_candidates;
-  std::set<const mrb::Irep *> hash_subclass_bodies;  // the bodies of `class X < Hash` (core_class_scope)
+  std::set<const mrb::Irep *> hash_subclass_bodies;  // the bodies of `class X < Hash` and `< Array` (core_class_scope)
   std::set<std::string> type_names;  // the classes and modules the program makes (CLASS, MODULE, and constants of the above)
   // obj.singleton_class.alias_method(new, old) and singleton_class.alias_method(new, old) (singleton_alias_site): the
   // singleton_class calls, which leave obj in their register, and the alias_method calls, an alias among obj's singleton
@@ -3417,10 +3418,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
       pending_cls[in.args[0]] = sym_at(irep, in.args[1], in.pc);
-      // `class X < Hash`: the superclass R[a+1] is GETCONST Hash, just before the CLASS
+      // `class X < Hash` (or `< Array`): the superclass R[a+1] is GETCONST Hash (Array), just before the CLASS
       const std::size_t sup = before(insns, i);
-      pending_hash_sub[in.args[0]] = in.op == mrb::OP_CLASS && sup < insns.size() && insns[sup].op == mrb::OP_GETCONST &&
-                                     insns[sup].args[0] == in.args[0] + 1 && sym_at(irep, insns[sup].args[1], insns[sup].pc) == "Hash";
+      const std::string sup_name = in.op == mrb::OP_CLASS && sup < insns.size() && insns[sup].op == mrb::OP_GETCONST &&
+                                   insns[sup].args[0] == in.args[0] + 1 ? sym_at(irep, insns[sup].args[1], insns[sup].pc) : "";
+      pending_hash_sub[in.args[0]] = sup_name == "Hash" || sup_name == "Array";
       // `class A::B` (or `class A::B::C`) at the top level: the base R[a] is a constant chain (GETCONST A, GETMCNST B), after
       // which only the superclass R[a+1] is loaded. The body's cref is the one class A::B, not A then B: the scope is written
       // "A|B" (`|` joins the names of one cref; the runtime reads it as `::` and never walks out to A).
@@ -5413,8 +5415,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // slice!, rotate and rotate!, unshift and prepend (a splat too), tr, tr!, tr_s and tr_s!, zip and transpose, File.extname
   // and File.basename, sub! and gsub! with a String replacement, grep and grep_v, fill, and Complex.polar and Complex.rect
   // (rectangular), dig, Array#at, Hash#except, slice (a Hash's keys, or an Array's or a String's []), values_at, !~,
-  // has_key? and member?, flatten! and compact!, intersect?, one? and all? without a block, to_hash, lines and ceil
-  // (mrbbc_send_more)
+  // has_key? and member?, flatten! and compact!, intersect?, one? and all? without a block, to_hash, lines, ceil and
+  // reverse! (mrbbc_send_more)
   // String#lines also when the program defines a lines of its own (an attr_reader of scripts/pathb-ssa-qbe.rb's emitter): a
   // String receiver has no program method, so the dispatch falls through to it
   const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || (n == 0 && name == "lines")))
@@ -5437,7 +5439,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "intersect?" ? kXIntersectP : n == 0 && name == "one?" ? kXOneP : n == 0 && name == "all?" ? kXAllP :
          n == 0 && name == "to_hash" ? kXToHash : n == 0 && name == "lines" ? kXLines : n == 0 && name == "ceil" ? kXCeil :
          n != 1 && name == "concat" ? kXConcat : n != 2 && name == "insert" ? kXInsert :
-         name == "product" ? kXProduct : -1)
+         name == "product" ? kXProduct : n == 0 && name == "reverse!" ? kXReverseBang : -1)
       : (!has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kXStep : -1;
   // Exception#backtrace and exception (of no argument or a message), reverse_each without a block, clamp(min, max) and
   // clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
@@ -6458,7 +6460,7 @@ bool core_class_scope(const Shared &sh, const mrb::Irep &irep) {
   for (const char *name : core) {
     if (it->second == name) return true;
   }
-  // a program's subclass of Hash (`class Enum < Hash`): its instances are Hashes (the runtime's Hash of the class)
+  // a program's subclass of Hash (`class Enum < Hash`) or Array: its instances are Hashes (Arrays) of the class
   for (const mrb::Irep *body : sh.hash_subclass_bodies) {
     auto b = sh.lexical.find(body);
     if (b != sh.lexical.end() && !b->second.empty() && b->second == it->second) return true;
