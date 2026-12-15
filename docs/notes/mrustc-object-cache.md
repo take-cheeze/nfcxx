@@ -11,8 +11,12 @@ NFCXX_SSA_OBJECT_CACHE=1 NFCXX_CACHE=build/cache NFCXX_CACHE_LOG=build/rust.log 
 ```
 
 Run the same command after editing the source. A line such as
-`mrustc-objects hits=7 misses=1 early=7` counts individually cached functions
-only. The early count is the subset of hits restored before MIR translation.
+`mrustc-objects hits=7 misses=1 early=7 qbe=1 as=2` counts individually cached
+functions only. The early count is the subset of hits restored before MIR
+translation. The trailing fields are milliseconds in that build: `split_qbe`
+and `as` are QBE and the assembler for the per-function objects (present only
+when one was compiled), `qbe` is the QBE run for the remaining module, and a
+following `mrustc-partial N objects Mms` line is the `ld -r` that combines them.
 An unchanged source can hit the whole-program object cache first. Unset
 `NFCXX_SSA_OBJECT_CACHE` to return to the default backend.
 
@@ -149,5 +153,24 @@ Both modes in each run used the same base and LLD. The second base includes
 the whole-program MIR cache. Use `--trials 7` for the second workload.
 Timing differences between rows cannot be attributed to the base change
 alone. These runs establish reuse, but do not establish a consistent speedup.
-Keep this feature off by default while measuring QBE startup, object assembly,
-and partial linking separately.
+
+## Where the time goes
+
+The stats line now reports the object route's parts, so they can be read
+directly instead of inferred. On `tests/mrustc/run-object-cache.py --trials 5`
+(Linux x86-64, LLD), milliseconds, consistent over four runs:
+
+| Build | split QBE | split `as` | QBE of rest | partial `ld -r` |
+| --- | ---: | ---: | ---: | ---: |
+| Cold (8 misses) | 16 | 13 | 1 | 3 |
+| Edit (7 early hits, 1 miss) | 3 | 2 | 1-2 | 2-4 |
+| Data-only edit (8 hits) | - | - | 2-3 | 3 |
+
+The eight separate QBE and assembler invocations cost about 29 ms on a cold
+build and 5 ms on an edit, and the partial link about 3 ms each time. Those
+are small next to the edit-time gain (roughly 100 ms in the same runs), so
+most of it comes from not translating, converting to SSA or emitting QBE for
+the seven restored bodies, not from these processes. The extra work they add
+explains part of the slower cold build. Optimizing them further would move
+a few milliseconds; the reuse of the body translation is what matters.
+The feature stays off by default until a broader workload shows the gain.

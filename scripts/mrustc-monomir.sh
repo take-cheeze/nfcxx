@@ -100,8 +100,14 @@ compile_backend() {
   local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)
   shopt -u nullglob
   if [ ${#parts[@]} -gt 0 ]; then
+    # Report the partial link's share of the build next to the object counts.
+    local start=$EPOCHREALTIME
     "$MRUSTC_PARTIAL_LD" -r "$tmp/prog.o" "${parts[@]}" -o "$tmp/combined.o" || exit 1
     mv "$tmp/combined.o" "$tmp/prog.o" || exit 1
+    if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
+      local ms=$(( ( ${EPOCHREALTIME/./} - ${start/./} ) / 1000 ))
+      echo "mrustc-partial ${#parts[@]} objects ${ms}ms" >>"$NFCXX_CACHE_LOG"
+    fi
   fi
 
   ruby -ne 'puts $1 + ".o" if /^crate "(.*)\.mir";$/ =~ $_' "$tmp/prog.mir" > "$tmp/crates" || exit 1

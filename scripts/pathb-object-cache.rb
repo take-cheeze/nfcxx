@@ -52,6 +52,22 @@ module PathbObjectCache
   MIN_BYTES = 2048
   FUNCTION = /^export function [^\n]*?\$([^\s(]+)\([^\n]*\) \{\n.*?^\}\n?/m
 
+  # Milliseconds spent in each part of a build, printed with the hit counts when
+  # a cache log is set. The object route runs QBE and `as` once per split
+  # function, so the counts alone do not show where its extra cold time goes.
+  def self.timed(phase)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    yield
+  ensure
+    (@timings ||= Hash.new(0.0))[phase] += Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  end
+
+  def self.timing_report
+    return "" unless @timings
+
+    @timings.map { |phase, seconds| " #{phase}=#{(seconds * 1000).round}" }.join
+  end
+
   def assemble_split(il, file)
     return super unless RUBY_PLATFORM.include?("linux") && qbe_target == "amd64_sysv"
     return super unless ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? && $qbe_flags.empty?
@@ -100,7 +116,7 @@ module PathbObjectCache
     return super if objects.empty? && early.zero?
 
     rest = rest.gsub(/^# pathb-weak (\S+)$/) { |line| objects.key?(Regexp.last_match(1)) ? "" : line }
-    asm, err, full = super(rest, file)
+    asm, err, full = PathbObjectCache.timed(:qbe) { super(rest, file) }
     return super unless asm
 
     # Publish the object directory only after every part is available. The driver
@@ -109,7 +125,7 @@ module PathbObjectCache
     tmp = Dir.mktmpdir("parts-", File.dirname(file))
     objects.each_value.with_index { |path, i| FileUtils.cp(path, File.join(tmp, format("%08d.o", i))) }
     log = ENV["NFCXX_CACHE_LOG"]
-    File.open(log, "a") { |f| f.puts "mrustc-objects hits=#{hits} misses=#{objects.size + early - hits} early=#{early}" } if log && !log.empty?
+    File.open(log, "a") { |f| f.puts "mrustc-objects hits=#{hits} misses=#{objects.size + early - hits} early=#{early}#{PathbObjectCache.timing_report}" } if log && !log.empty?
     File.rename(tmp, output) unless objects.empty?
     [asm, err, full]
   rescue SystemCallError
@@ -117,7 +133,7 @@ module PathbObjectCache
   end
 
   def compile_object(path, il, marker)
-    asm, = assemble(il)
+    asm, = PathbObjectCache.timed(:split_qbe) { assemble(il) }
     return false unless asm
 
     # When this leaf is reused before MIR translation, the module may no
@@ -127,8 +143,9 @@ module PathbObjectCache
     end
     Tempfile.create(".object", File.dirname(path)) do |tmp|
       tmp.close
-      _, diagnostic, status = Open3.capture3(ENV.fetch("MRUSTC_AS"), "-o", tmp.path, "-",
-                                            stdin_data: (asm + marker).gsub("_x24_", "$"))
+      _, diagnostic, status = PathbObjectCache.timed(:as) do
+        Open3.capture3(ENV.fetch("MRUSTC_AS"), "-o", tmp.path, "-", stdin_data: (asm + marker).gsub("_x24_", "$"))
+      end
       return false unless status.success? && diagnostic.empty?
 
       File.rename(tmp.path, path)
