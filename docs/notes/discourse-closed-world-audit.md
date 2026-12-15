@@ -183,7 +183,13 @@ the program, and the lowerer does not track which class a call's self belongs to
   new entries. The remaining 83 are the variable-named `define_method` calls (33 sites) and the superclasses that are
   expressions (`Struct.new`) or unresolved names.
 
-Next step: resolve the variable names of `define_method` in class scope (a block parameter of a literal `each`, or a method
-parameter whose call sites pass literals; `Discourse.filters` needs cross-file constant values), and the superclasses that are
-expressions. Other Object methods (`send`,
-`format`) still need their own lowering in self form; only `new` and `hash` have one today.
+- Variable `define_method` names and expression superclasses: `name_pattern` now tracks a block parameter of a literal
+  `each` (including constant arrays of literal symbols/strings) and a method parameter whose call sites pass literals,
+  expanding each concrete name into `dm_names`. `pending_super` records `Struct.new(...)` and `Data.define(...)` as
+  `Struct` and `Data` (external superclasses) rather than `?`.
+- Self Object methods: `owner_chain_clear` (closed world only; disabled in `--module` mode) now also lifts `send`,
+  `__send__`, `public_send`, `format`, `sprintf`, `method`, `nil?`, `object_id`, `equal?`, `eql?`, and `respond_to?`
+  alongside `new`, `hash`, `class`, `dup`, `clone`, `freeze`, `frozen?`, `is_a?`, `kind_of?`, and `instance_of?`. `eql?`
+  on self also lowers when undefined (including in `--module` mode).
+- Remaining: cross-file dynamic method-return lists (such as `Discourse.filters`) and general expression superclasses
+  beyond `Struct.new` / `Data.define`.
