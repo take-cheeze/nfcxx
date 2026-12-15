@@ -1324,9 +1324,54 @@ Summary inference offers every reference member of a `read` or `write` argument:
 that object, and is verified again. Fixtures: `tests/pathb-borrow/members/held_*.cpp`, and `declared.ir`, which
 the checker, the QBE emitter and its oracle parse alike.
 
-Not covered: a constructor that binds reference members (its object is an `init` argument, so the member stores
-escape into argument memory); a function that returns a pointer into a member's object; a reference member of a
-member's object (only one level is a region); and a pointer member, which may be null or rebound.
+A constructor binds them (see "Pointer members" below): its object is an `init` argument, whose reference members it
+may store, each to what an `into` effect of its summary names.
+
+Not covered: a function that returns a pointer into a member's object; a reference member of a member's object (only
+one level is a region); and access through a pointer member, which may be null or rebound.
+
+### Pointer members
+
+Three summary forms describe the pointer that a member holds, and are checked against bodies as well as trusted at
+calls (`tests/pathb-borrow/summaries/loaded_*.ir`, `tests/pathb-borrow/members/bind_*.cpp`):
+
+```
+(call-effects "get" (returns (ptr char) (loaded 0 0)) (nothrow) (noescape) (closed) (args (read (struct "Box"))))
+(call-effects "It::It(const It&)" (returns void (into 0 0 (loaded 1 0)) (into 0 8 (loaded 1 8))) (nothrow) (noescape)
+  (closed) (args (init (struct "It")) (read (struct "It"))))
+(call-effects "Reader::Reader(const Buf&)" (returns void (into 0 0 (from-arg 1 0 shared))) (nothrow) (noescape)
+  (closed) (args (init (struct "Reader")) (addr (struct "Buf"))))
+```
+
+- A getter returns the pointer an argument holds: `(loaded K OFF)` (see "Iterators"). The caller gets back what it
+  stored there, so a getter of a member bound to a local gives that local's address, and its use after the local's
+  scope is `use-after-scope`. A pointer member of a union is a loaded source too: a scalar stored over it leaves the
+  caller's pointer unknown.
+- A copy constructor copies the pointers: `(into K OFF (loaded J OFF))` for each pointer member.
+- A constructor binds a member to an argument: `(into K OFF (from-arg J OFF2 KIND))`, the address of byte OFF2 of
+  argument J. The caller lends that place (an implicit loan, as for a returned alias) for as long as the object holds
+  the pointer: a write to the place while the object is still used is `loan-conflict`, as is an exclusive binding
+  while a shared one is in use. `KIND` is `exclusive`, or `shared` for a pointer to `const`. The member's pointee type
+  gives the loan's width.
+
+In the body, the object a loaded source points to is an address-only region named `*%N@OFF`: the pointer stored at
+the source on entry is its loan, and a store or a call that writes those bytes replaces it. A returned pointer that
+still carries the loan is the stored pointer, moved within its object; any other is `contract-return-mismatch`. The
+body may not access the object (`contract-address-only`), since the summary grants no access there. On every return,
+the pointer at an into effect's destination must be the one it names (`contract-into-mismatch`), and storing it there
+is not `contract-escape`. An init argument's reference members may be stored, to what its into effects name; those of
+any other argument region are never rebound.
+
+Summary inference tries a loaded result for each pointer member of each argument, after the from-arg and owned
+sources. It tries into effects for a function returning no pointer whose body does not verify otherwise: every
+pointer member copied from another argument of the same type (an iterator's copy constructor), then every member
+whose pointee is the type of exactly one other argument bound to it (a constructor). It also offers `external` for a
+struct pointee, so a function that stores its argument into an external field (`Value::object(Tag, GCObject *)`)
+takes that argument as external memory. That argument is blamed alone before others the same store makes fail (the
+result it is copied into).
+
+Not covered: a constructor that binds a pointer member to an element (`It(int *p) : cur(p)`): its width is the
+element's, not the array's; and an into effect of an owned source is trusted at calls only.
 
 ### External fields
 
@@ -1354,6 +1399,11 @@ the mark on every write that can reach the field:
 The mark goes by the storage's own type: a buffer of another type cast to the marked struct holds no external field.
 Scalar members of the union (the `int64_t`) can hold no local address either, since a pointer-to-integer conversion is
 refused. Fixtures: `tests/pathb-borrow/members/external_*.cpp`.
+
+Code that other compilers also build spells the attribute through a macro that `__has_cpp_attribute(nfcxx::external)`
+enables, so gcc and clang see nothing and warn about nothing (`NFCAST_EXTERNAL` on `Value::o` in `lib/ast/nfcast.hpp`).
+A function that stores its pointer argument into the field takes that argument as `external` (see "Pointer members"),
+and its callers can pass no local's address.
 
 ### Open summaries
 

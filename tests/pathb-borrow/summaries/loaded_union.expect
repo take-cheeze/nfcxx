@@ -1,0 +1,4 @@
+0
+inferred: (call-effects "obj" (returns (ptr char) (loaded 0 8)) (nothrow) (noescape) (closed) (args (read (struct "Val"))))
+inferred: (call-effects "use" (returns char) (nothrow) (noescape) (closed) (args))
+ok: local lifetime checks passed (supported subset only)

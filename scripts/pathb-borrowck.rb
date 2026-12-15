@@ -271,6 +271,38 @@ class BorrowLayouts
     nil
   end
 
+  # The pointer members of a value of TY that a loaded source may name, at any depth, as {offset => pointee type}: its
+  # pointer fields and reference members, and the pointer members of its unions (union-of fields and union objects),
+  # whose bytes a scalar member may hold instead. Not elements of arrays.
+  def loaded_pointers(ty)
+    desc = begin
+      field_type(ty, [])
+    rescue @bad, @refused
+      nil
+    end
+    return {} unless desc
+    found = {}
+    pointee = ->(t) { head(t) == 'const' && t.length == 2 ? t[1] : t }
+    desc[:objects].each do |o, k|
+      next unless @raw[k]
+      @raw[k].drop(4).each do |field|
+        at = o + number(field[2])
+        t = field[3]
+        if head(t) == 'ptr' && t.length == 2
+          found[at] ||= pointee.call(t[1])
+        elsif head(t) == 'union-of'
+          t.drop(3).each { |alt| found[at] ||= pointee.call(alt[1]) if head(alt) == 'ptr' && alt.length == 2 }
+        end
+      end
+    end
+    found.select { |at, _| at % 8 == 0 && at + 8 <= desc[:size] }
+  end
+
+  # The pointee type of the pointer member at byte OFF of a value of TY that a loaded source may name, or nil.
+  def pointer_type(ty, off)
+    loaded_pointers(ty)[off]
+  end
+
   # The byte offsets of a value of TY that lie in an interior-mutable object, at any depth.
   def interior_bytes(ty)
     return [] if interior.empty?
@@ -500,7 +532,7 @@ class BorrowCallEffects
       offset = layouts.number(form[2])
       source = args[index]
       unless source && %w[read write advance].include?(source[0]) && source[1] != 'void' &&
-             layouts.field_type(source[1], [])[:pointers].include?(offset)
+             (layouts.field_type(source[1], [])[:pointers].include?(offset) || layouts.pointer_type(source[1], offset))
         raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
       end
       {arg: index, offset: offset, width: 0, loaded: true}
@@ -550,7 +582,7 @@ class BorrowCallEffects
     # iterator whose element pointer points into the elements the vector owns.
     raise refused, 'into effects describe a void or scalar call' unless into_forms.empty? || !(alias_result || external_result || unknown_result)
     into = into_forms.map do |form|
-      raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && form[3].length == 3
+      raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && [3, 4].include?(form[3].length)
       dest = layouts.number(form[1])
       offset = layouts.number(form[2])
       target = args[dest]
@@ -561,6 +593,22 @@ class BorrowCallEffects
       src = form[3]
       if src[0] == 'loaded'
         source = loaded_source.call(src)
+      elsif src[0] == 'from-arg'
+        # (from-arg J OFF2 KIND): the address of byte OFF2 of argument J itself (a constructor binding a reference member
+        # to its argument), the object the member points to; the caller lends that place for as long as the pointer lives.
+        raise bad, 'into contract form' unless src.length == 4 && %w[shared exclusive].include?(src[3])
+        index = layouts.number(src[1])
+        at = layouts.number(src[2])
+        arg = args[index]
+        raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write].include?(arg[0])
+        raise refused, 'exclusive returned aliases require an addr or write source argument' if src[3] == 'exclusive' && arg[0] == 'read'
+        pointee = layouts.pointer_type(target[1], offset)
+        raise refused, 'into effects require a pointer held by an init, write or advance argument' unless pointee
+        width = pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+        if arg[1] == 'void' || at + width > layouts.field_type(arg[1], [])[:size]
+          raise refused, 'returned alias range escapes its source argument'
+        end
+        source = {arg: index, offset: at, kind: src[3], width: width, owned: false, pointee: pointee}
       else
         raise bad, 'into contract form' unless src[0] == 'owned' && %w[shared exclusive addr].include?(src[2])
         index = layouts.number(src[1])
@@ -760,7 +808,7 @@ class LocalLifetime
             id = '&' + x[2].name + '#' + (@implicit_loans.length + 1).to_s
             id += '.' + (n + 1).to_s if sources.length > 1
             raise BadIR, "duplicate loan #{id}" if @loans.key?(id)
-            ty = a[:owned] ? unconst(summary[:args][a[:arg]][1]) : unconst(x[1][1])
+            ty = a[:owned] ? unconst(summary[:args][a[:arg]][1]) : (a[:pointee] ? unconst(a[:pointee]) : unconst(x[1][1]))
             @loans[id] = [place[0], a[:kind], nil, place[1] + a[:offset], ty, ty]
             site[j] = id
           end
@@ -852,6 +900,8 @@ class LocalLifetime
     @summary = @call_effects.lookup(@name)
     @regions = {}
     @held_regions = {} # [argument region, offset] => the held region of the reference member there
+    @loaded_regions = {} # the region of a loaded result source => [argument region, offset]
+    @into_loaded = [] # [argument region, offset, loaded region]: what an (into ...) effect puts there
     @held_used = {}
     @held_written = {}
     contract_regions if @summary
@@ -934,10 +984,11 @@ class LocalLifetime
     # An unknown result promises nothing about the pointer, so there is nothing to check a body's returns against; it
     # describes external callees (memcpy) only, as a string or counted argument does.
     raise BorrowRefused, 'unknown result contracts describe external callees only' if @summary[:unknown]
-    # An iterator's contract (into, loaded and address-only sources, advance arguments) is trusted at calls only: a
-    # body's pointer is not known to stay in its object, nor an iterator's in the elements of its vector.
-    if !@summary[:into].empty? || !@summary[:uses].empty? || @summary[:args].any? { |m| m[0] == 'advance' } ||
-       (@summary[:alias] || []).any? { |a| a[:loaded] || a[:kind] == 'addr' }
+    # An iterator's contract (into an owned source, address-only sources, advance arguments) is trusted at calls only: a
+    # body's pointer is not known to stay in its object, nor an iterator's in the elements of its vector. A loaded
+    # source, of the result or of an into effect, and an into effect from an argument are checked (see below).
+    if @summary[:into].any? { |t| t[:source][:owned] } || !@summary[:uses].empty? || @summary[:args].any? { |m| m[0] == 'advance' } ||
+       (@summary[:alias] || []).any? { |a| a[:kind] == 'addr' }
       raise BorrowRefused, 'iterator contracts are not checked against a defined function'
     end
     unless same_type?(@ret, @summary[:result])
@@ -1001,6 +1052,42 @@ class LocalLifetime
       @loans[name] = [name, h[:mode] == 'read' ? 'shared' : 'exclusive', nil, 0, ty, ty]
       @held_regions[[r[:name], h[:offset]]] = name
     end
+    # (loaded K OFF), a result source: the object the pointer stored at byte OFF of argument K points into, on entry, is
+    # a region too, named *%N@OFF (a reference member's, when the summary also reaches it as held). The body may not
+    # access it, as the summary grants no access there: it is address-only. The pointer stored there on entry is its
+    # loan (initial_state), which a store or a call that writes the bytes replaces, so a returned pointer that still
+    # carries the loan is the stored pointer, moved within its object (C++ pointer arithmetic stays there).
+    loaded = ((@summary[:alias] || []) + @summary[:into].map { |t| t[:source] }).select { |a| a[:loaded] }
+    loaded.each do |a|
+      reg = @params[a[:arg]] && @params[a[:arg]][0]
+      r = reg && @regions[reg]
+      raise BorrowRefused, 'loaded sources require a read or write argument' unless r && %w[read write].include?(r[:mode])
+      name = r[:name] + '@' + a[:offset].to_s
+      next @loaded_regions[name] = [r[:name], a[:offset]] if @regions.key?(name)
+      raise BadIR, "contract argument #{name} collides with a local name" if @slots[name] || @symbols[name] || @loans.key?(name)
+      ty = @layouts.pointer_type(r[:type], a[:offset])
+      ty = 'void' unless ty && ty != 'void' && (@layouts.lookup(ty) || BorrowLayouts::PRIMITIVES.key?(ty))
+      width = type_width(ty)
+      @slot_info[name] = [@slots.length, width, ty, ty == 'void' ? 1 : (@layouts.lookup(ty) ? @layouts.lookup(ty)[:align] : width)]
+      @slots[name] = true
+      @regions[name] = {name: name, mode: 'addr', type: ty, width: width, required: [], loaded: true}
+      @addr_regions[name] = true
+      @loans[name] = [name, 'shared', nil, 0, ty, ty]
+      @loaded_regions[name] = [r[:name], a[:offset]]
+    end
+    # (into K OFF (loaded J OFF2)), (into K OFF (from-arg J OFF2 KIND)): the pointer the body leaves at OFF of argument K
+    # (an init or write argument), into the loaded region, or the address OFF2 of argument J itself.
+    @summary[:into].each do |t|
+      src = @regions[@params[t[:source][:arg]][0]]
+      dest = @params[t[:arg]] && @regions[@params[t[:arg]][0]]
+      raise BorrowRefused, 'into effects require an init or write argument' unless dest && %w[init write].include?(dest[:mode])
+      raise BorrowRefused, 'into effects require a source argument region' unless src
+      if t[:source][:loaded]
+        @into_loaded << [dest[:name], t[:offset], src[:name] + '@' + t[:source][:offset].to_s]
+      else
+        @into_loaded << [dest[:name], t[:offset], src[:name], t[:source][:offset]]
+      end
+    end
   end
 
   # True when byte OFF of ROOT holds an external field's pointer ([[nfcxx::external]]): by the slot's own type, so a
@@ -1017,6 +1104,12 @@ class LocalLifetime
 
   def region?(root)
     @regions.values.any? { |r| r[:name] == root }
+  end
+
+  # An argument region whose reference members are bound already: any but an init argument (the object a constructor
+  # makes binds them, each to what an into effect of its summary names, see escape_ok?).
+  def bound_region?(root)
+    @regions.values.any? { |r| r[:name] == root && r[:mode] != 'init' }
   end
 
   # The pointer the reference member at byte OFF of ROOT holds: the one stored there, or, for an argument region, the
@@ -1038,6 +1131,27 @@ class LocalLifetime
       ok = r[:required].all? { |i| state[byte_key(r[:name], i)] == ['initialized'] }
       diagnostic('contract-output-uninitialized', r[:name]) unless ok
     end
+    # (into K OFF (loaded J OFF2)): on every return the pointer at OFF of argument K is the one argument J held at OFF2
+    # on entry, anywhere in its object (see loaded regions in contract_regions).
+    @into_loaded.each do |dest, off, name, at|
+      values = state[pointer_key(dest, off, 8)] || []
+      diagnostic('contract-into-mismatch', dest) if values.empty? || values.any? { |p| !into_value?(p, name, at) }
+    end
+  end
+
+  # True when pointer P may be stored at byte OFF of argument region ROOT: external memory, or the pointer that an
+  # (into ...) effect of the summary puts there.
+  def escape_ok?(root, off, p)
+    p == 'external' || @into_loaded.any? { |dest, o, name, at| dest == root && o == off && into_value?(p, name, at) }
+  end
+
+  # An into effect's pointer: anywhere in the loaded region NAME (AT nil), or exactly the address AT of argument region
+  # NAME, through its own loan (the caller lends that place, see the implicit loans of a call).
+  def into_value?(p, name, at)
+    return storage(p) == name if at.nil?
+    return false if ranged?(p)
+    a = address(p)
+    a && a[0] == name && a[1] == at && a[2] == name
   end
 
   # Every returned pointer must be one of the declared sources. A mismatch names the region of a source in the
@@ -1055,6 +1169,12 @@ class LocalLifetime
     return unless sources
     regions = sources.map { |a| @regions[@params[a[:arg]][0]][:name] }
     diagnostic('contract-return-mismatch', regions[0]) if refs.empty?
+    if sources.length == 1 && sources[0][:loaded]
+      # A loaded result: the pointer stored at the source on entry, anywhere in its object.
+      name = regions[0] + '@' + sources[0][:offset].to_s
+      refs.each { |p| diagnostic('contract-return-mismatch', regions[0]) unless storage(p) == name }
+      return
+    end
     refs.each do |p|
       next if base_origin(p).start_with?('expired:') || base_origin(p).start_with?('ended:')
       if (owner = owned_loan(base_origin(p)))
@@ -1352,7 +1472,7 @@ class LocalLifetime
       raise BorrowRefused, 'store through an aliased destination into drop-obligated storage' if @drops.values.any? { |d| !d[:object] && d[:root] == root }
       if provenance && @regions.values.any? { |r| r[:name] == root }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if provenance.include?('unknown')
-        diagnostic('contract-escape', root) if provenance.any? { |q| q != 'external' }
+        diagnostic('contract-escape', root) if provenance.any? { |q| !escape_ok?(root, off, q) }
       end
       key = pointer_key(root, off, width)
       old = state[key]
@@ -1383,11 +1503,18 @@ class LocalLifetime
   # field must be external memory (null is), and a reference member of an argument region is never rebound (its
   # object's members bind them when it is made; the caller keeps the pointer it knows).
   def check_marked_store(root, off, width, v)
-    raise BorrowRefused, 'store into a reference member of argument memory' if region?(root) && marked_overlap?(root, off, width)
+    raise BorrowRefused, 'store into a reference member of argument memory' if bound_region?(root) && marked_overlap?(root, off, width)
     return unless v && marked_overlap?(root, off, width, true)
     raise BorrowRefused, 'pointer store over part of an external field' unless width == 8 && external_field?(root, off)
     raise BorrowRefused, 'store of unknown pointer provenance into an external field' if v.include?('unknown')
-    diagnostic('external-field', root + '[' + off.to_s + ']') if v.any? { |p| p != 'external' }
+    # A pointer into an argument region names that argument, so summary inference can make it external in turn (a
+    # constructor of a tagged value stores its object pointer).
+    v.each do |p|
+      next if p == 'external'
+      region = @summary && @regions.values.find { |r| r[:name] == storage(p) && !r[:held] && !r[:loaded] }
+      next diagnostic('external-argument', region[:name]) if region
+      diagnostic('external-field', root + '[' + off.to_s + ']')
+    end
   end
 
   def reset_storage(root, state, status, clear_pointers = true)
@@ -2174,7 +2301,7 @@ class LocalLifetime
     a = access(dst[0], state, false, nil, n)
     return unless a
     root, off, = a
-    raise BorrowRefused, 'copy over a reference member of argument memory' if region?(root) && marked_overlap?(root, off, n)
+    raise BorrowRefused, 'copy over a reference member of argument memory' if bound_region?(root) && marked_overlap?(root, off, n)
     # An external field takes external memory only: a pointer the copy carries there must be one, and bytes without a
     # known pointer qualify when they come from memory the checker does not track (which holds no local address) or
     # from an external field of the source's own type.
@@ -2198,7 +2325,7 @@ class LocalLifetime
     end
     if @regions.values.any? { |r| r[:name] == root }
       raise BorrowRefused, 'copy of unknown pointer provenance into argument memory' if pointers.any? { |_o, _w, v| v.include?('unknown') }
-      diagnostic('contract-escape', root) if pointers.any? { |_o, _w, v| v.any? { |p| p != 'external' } }
+      diagnostic('contract-escape', root) if pointers.any? { |o, _w, v| v.any? { |p| !escape_ok?(root, off + o, p) } }
     end
     forget_pointer_values(root, off, n, state)
     n.times do |i|
@@ -2804,7 +2931,7 @@ class LocalLifetime
       values = a[:loaded] ? loaded[a.object_id] : source_values(a, resolved, state, implicit['into' + k.to_s])
       if @regions.values.any? { |r| r[:name] == root }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if values.include?('unknown')
-        diagnostic('contract-escape', root) if values.any? { |q| q != 'external' }
+        diagnostic('contract-escape', root) if values.any? { |q| !escape_ok?(root, off + t[:offset], q) }
       end
       state[pointer_key(root, off + t[:offset], 8)] = values
     end
@@ -2845,7 +2972,13 @@ class LocalLifetime
   # a loaded source's provenance. A pointer loaded from memory the checker does not track (external or owned) is unknown.
   def loaded_values(resolved, off, state)
     return ['unknown'] if resolved[4]
-    resolved[2].flat_map { |src| state[pointer_key(src[1], src[2] + off, 8)] || ['unknown'] }.map { |p| moved(p) }.uniq.sort
+    # The pointer a load of it would give: an external field's is external memory, a reference member's of an argument
+    # region its held region's loan, an owned object's (a string's) its owned memory.
+    resolved[2].flat_map do |src|
+      root, at = src[1], src[2] + off
+      next ['external'] if external_field?(root, at)
+      held_values(root, at, state) || owned_field(root) || ['unknown']
+    end.map { |p| moved(p) }.uniq.sort
   end
 
   # (uses K OFF): the pointers held at byte OFF of a call argument are used as values (compared), so they must not
@@ -3170,7 +3303,7 @@ class LocalLifetime
       check_marked_store(a[0], a[1], width, !zero && bh(x[1]) == 'ptr' ? v : nil)
       if v && @regions.values.any? { |r| r[:name] == a[0] }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if v.include?('unknown')
-        diagnostic('contract-escape', a[0]) if v.any? { |p| p != 'external' }
+        diagnostic('contract-escape', a[0]) if v.any? { |p| !escape_ok?(a[0], a[1], p) }
       end
       track_drop_write(a[0], a[1], width, state, zero ? nil : x[1])
       write_memory(a[0], a[1], width, state, !zero && bh(x[1]) == 'ptr' ? v : nil)
@@ -3243,6 +3376,7 @@ class LocalLifetime
         initial['loan:' + name] = ['active']
       end
     end
+    @loaded_regions.each { |name, (root, off)| initial[pointer_key(root, off, 8)] = ['loan:' + name] }
     initial
   end
 
@@ -3450,6 +3584,22 @@ end
 # its function is checked, so inference cannot make a body pass that fails.
 class SummaryInference
   attr_reader :effects, :inferred
+  # The pointer fields of each argument tried as a loaded result source, at most (a struct with many pointers).
+  LOADED_CANDIDATES = 8
+
+  def unconst_type(t)
+    t = t[1] while t.is_a?(Array) && t[0] == 'const' && t.length == 2
+    t
+  end
+
+  def same_type?(a, b)
+    return a.is_a?(IRStr) && b.is_a?(IRStr) && a.to_s == b.to_s if a.is_a?(IRStr) || b.is_a?(IRStr)
+    if a.is_a?(Array) || b.is_a?(Array)
+      return false unless a.is_a?(Array) && b.is_a?(Array) && a.length == b.length
+      return a.each_with_index.all? { |v, i| same_type?(v, b[i]) }
+    end
+    a == b
+  end
 
   def initialize(functions, layouts, effects, infer_loan_ends, abi_sizes = {})
     @abi_sizes = abi_sizes
@@ -3524,7 +3674,8 @@ class SummaryInference
         pointee = unconst(ty[1])
         desc = memory_type(pointee)
         return nil unless desc
-        slots << [p[1], pointee, desc, readonly.include?(p[1]) ? 'readonly' : nil]
+        # The fifth entry: a pointer to const (a const reference), which a member bound to it may not write through.
+        slots << [p[1], pointee, desc, readonly.include?(p[1]) ? 'readonly' : nil, bh(ty[1]) == 'const']
       elsif ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
         slots << [p[1], ty, nil]
       else
@@ -3545,6 +3696,11 @@ class SummaryInference
       end
       # Then memory an argument owns (a string's buffer), which no offset of it names.
       slots.each_with_index { |(_reg, _ty, desc), i| aliases << [i, 'owned', readonly] if desc && result[:size] != 0 && desc[:size] != 0 }
+      # Then the pointer an argument holds, as it was on entry (a getter of a pointer member): (loaded K OFF).
+      slots.each_with_index do |(_reg, ty, desc, kind), i|
+        next unless desc && kind != 'byval' && kind != 'sret'
+        @layouts.loaded_pointers(ty).keys.sort.first(LOADED_CANDIDATES).each { |off| aliases << [i, ['loaded', off], readonly] }
+      end
     elsif !(ret == 'void' || BorrowLayouts::PRIMITIVES.key?(ret))
       return nil
     end
@@ -3553,7 +3709,39 @@ class SummaryInference
       form = search_modes(f, name, ret, slots, a && [a], returned)
       return form if form
     end
-    return nil unless bh(ret) == 'ptr'
+    unless bh(ret) == 'ptr'
+      # A copy of pointer members from one argument into another of the same type (an iterator's copy constructor):
+      # each pointer the source held on entry, (into K OFF (loaded J OFF)).
+      slots.each_with_index do |(_r, ty, desc, kind), k|
+        next unless desc && kind != 'readonly' && kind != 'byval'
+        offs = @layouts.loaded_pointers(ty).keys.sort
+        next if offs.empty? || offs.length > LOADED_CANDIDATES
+        slots.each_with_index do |(_r2, ty2, desc2, kind2), j|
+          next unless j != k && desc2 && kind2 != 'byval' && kind2 != 'sret' && same_type?(ty, ty2)
+          form = search_modes(f, name, ret, slots, nil, [], offs.map { |o| [k, o, j, ['loaded', j.to_s, o.to_s]] })
+          return form if form
+        end
+      end
+      # A constructor binding pointer members (reference members) to its arguments: each member whose pointee is the
+      # type of exactly one other argument holds that argument's address, (into K OFF (from-arg J 0 KIND)), shared for
+      # a pointer to const, else exclusive.
+      slots.each_with_index do |(_r, ty, desc, kind), k|
+        next unless desc && kind != 'readonly' && kind != 'byval'
+        binds = @layouts.loaded_pointers(ty).sort.filter_map do |o, pointee|
+          js = slots.each_index.select do |j|
+            _r2, ty2, desc2, kind2 = slots[j]
+            j != k && desc2 && kind2 != 'byval' && kind2 != 'sret' && same_type?(unconst_type(ty2), unconst_type(pointee))
+          end
+          next nil unless js.length == 1
+          j = js[0]
+          [k, o, j, ['from-arg', j.to_s, '0', slots[j][3] == 'readonly' || slots[j][4] ? 'shared' : 'exclusive']]
+        end
+        next if binds.empty? || binds.length > LOADED_CANDIDATES
+        form = search_modes(f, name, ret, slots, nil, [], binds)
+        return form if form
+      end
+      return nil
+    end
     # No single source verifies: try the set of argument ranges the body was seen to return, growing it by what
     # each candidate returns. Every candidate is still verified, so the set only has to be found, not proven.
     set = []
@@ -3615,7 +3803,7 @@ class SummaryInference
   # arguments that diagnostics blame, until the body verifies or a choice runs out.
   # SOURCES: the [argument, offset, const result] ranges the result may point into, or nil; the offset 'owned' is
   # the memory the argument owns. RETURNED collects the [argument, offset] pairs that the candidates' bodies return.
-  def search_modes(f, name, ret, slots, sources, returned)
+  def search_modes(f, name, ret, slots, sources, returned, intos = [])
     choices = slots.each_with_index.map do |(_reg, ty, desc, kind), i|
       a = sources.is_a?(Array) && sources.find { |s| s[0] == i }
       if ty == 'void' && desc
@@ -3629,19 +3817,33 @@ class SummaryInference
         [['value']]
       elsif kind == 'readonly'
         a ? [%w[read shared]] : [['read']]
+      elsif a && a[1].is_a?(Array)
+        # A loaded result takes no loan of the argument: read it, or write it if the body does.
+        [%w[read shared], %w[write shared]]
       elsif a && a[2]
         # A pointer to const grants no writes through the result.
         [%w[read shared], %w[write shared]]
       elsif a
         # A pointer to non-const lets the caller write through the result.
         [%w[write exclusive], %w[read shared], %w[write shared]]
-      elsif ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
+      elsif (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)) || bh(ty) == 'struct'
+        # Last, external memory: an argument the body only passes on as external (stores into an external field).
         [['read'], ['init'], ['write'], ['external']]
       else
-        # An external argument names a scalar or void pointee only (BorrowCallEffects#parse).
+        # An external argument names a scalar, struct or void pointee only (BorrowCallEffects#parse).
         [['read'], ['init'], ['write']]
       end
     end
+    intos.each do |k, _o, j, src|
+      choices[k] = choices[k].select { |c| %w[init write].include?(c[0]) }
+      if src[0] == 'loaded'
+        choices[j] = choices[j].select { |c| %w[read write].include?(c[0]) }
+      else
+        # The member keeps the address only: the body need not access the argument.
+        choices[j] = ([['addr']] + choices[j]).select { |c| %w[addr read write].include?(c[0]) && (src[3] == 'shared' || c[0] != 'read') }.uniq
+      end
+    end
+    return nil if choices.any?(&:empty?)
     index = Array.new(slots.length, 0)
     open = false
     while true
@@ -3650,8 +3852,16 @@ class SummaryInference
       returns << ['external'] if sources == :external
       (sources.is_a?(Array) ? sources : []).each do |a|
         kind = choices[a[0]][index[a[0]]][1]
-        returns << (a[1] == 'owned' ? ['owned', a[0].to_s, kind] : ['from-arg', a[0].to_s, a[1].to_s, kind])
+        returns << if a[1] == 'owned'
+                     ['owned', a[0].to_s, kind]
+                   elsif a[1].is_a?(Array)
+                     ['loaded', a[0].to_s, a[1][1].to_s]
+                   else
+                     ['from-arg', a[0].to_s, a[1].to_s, kind]
+                   end
       end
+      # Into effects (see search): the destination initialized or written, the source read or written.
+      intos.each { |k, o, _j, src| returns << ['into', k.to_s, o.to_s, src] }
       # Each reference member of a read or write argument: its object is reachable, read (a const member) or written.
       # The body's run says which it reaches and writes, and the final summary keeps those only (see held_narrow).
       args.each_with_index do |(mode, ty), i|
@@ -3693,8 +3903,11 @@ class SummaryInference
         blamed << i unless blamed.include?(i)
         external << i if kind == 'external-argument'
       end
+      # An argument passed on as external memory can only be external: no other choice removes that diagnostic. Its
+      # pointer stored elsewhere (copied into the result) is blamed on that argument too, so move it alone first.
+      movable = external.select { |i| (j = choices[i].index(['external'])) && j > index[i] }
+      blamed = movable unless movable.empty?
       blamed.each do |i|
-        # An argument passed on as external memory can only be external: no other choice removes that diagnostic.
         j = choices[i].index(['external'])
         next index[i] = j if external.include?(i) && j && j > index[i]
         index[i] += 1

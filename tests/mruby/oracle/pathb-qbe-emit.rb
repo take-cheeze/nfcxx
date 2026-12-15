@@ -503,6 +503,38 @@ class BorrowLayouts
     k ? @resolved[k] : nil
   end
 
+  # The pointer members of a value of TY that a loaded source may name, at any depth, as {offset => pointee type}: its
+  # pointer fields and reference members, and the pointer members of its unions (union-of fields and union objects),
+  # whose bytes a scalar member may hold instead. Not elements of arrays.
+  def loaded_pointers(ty)
+    desc = begin
+      field_type(ty, [])
+    rescue @bad, @refused
+      nil
+    end
+    return {} unless desc
+    found = {}
+    pointee = ->(t) { head(t) == 'const' && t.length == 2 ? t[1] : t }
+    desc[:objects].each do |o, k|
+      next unless @raw[k]
+      @raw[k].drop(4).each do |field|
+        at = o + number(field[2])
+        t = field[3]
+        if head(t) == 'ptr' && t.length == 2
+          found[at] ||= pointee.call(t[1])
+        elsif head(t) == 'union-of'
+          t.drop(3).each { |alt| found[at] ||= pointee.call(alt[1]) if head(alt) == 'ptr' && alt.length == 2 }
+        end
+      end
+    end
+    found.select { |at, _| at % 8 == 0 && at + 8 <= desc[:size] }
+  end
+
+  # The pointee type of the pointer member at byte OFF of a value of TY that a loaded source may name, or nil.
+  def pointer_type(ty, off)
+    loaded_pointers(ty)[off]
+  end
+
   def field_type(ty, visiting)
     if ty.is_a?(String) && PRIMITIVES.key?(ty)
       n = PRIMITIVES[ty]
@@ -678,7 +710,7 @@ class BorrowCallEffects
         offset = layouts.number(form[2])
         source = args[index]
         unless source && %w[read write advance].include?(source[0]) && source[1] != 'void' &&
-               layouts.field_type(source[1], [])[:pointers].include?(offset)
+               (layouts.field_type(source[1], [])[:pointers].include?(offset) || layouts.pointer_type(source[1], offset))
           raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
         end
         {arg: index, offset: offset, width: 0, loaded: true}
@@ -728,7 +760,7 @@ class BorrowCallEffects
       # iterator whose element pointer points into the elements the vector owns.
       raise refused, 'into effects describe a void or scalar call' unless into_forms.empty? || !(alias_result || external_result || unknown_result)
       into = into_forms.map do |form|
-        raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && form[3].length == 3
+        raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && [3, 4].include?(form[3].length)
         dest = layouts.number(form[1])
         offset = layouts.number(form[2])
         target = args[dest]
@@ -739,6 +771,22 @@ class BorrowCallEffects
         src = form[3]
         if src[0] == 'loaded'
           source = loaded_source.call(src)
+        elsif src[0] == 'from-arg'
+          # (from-arg J OFF2 KIND): the address of byte OFF2 of argument J itself (a constructor binding a reference member
+          # to its argument), the object the member points to; the caller lends that place for as long as the pointer lives.
+          raise bad, 'into contract form' unless src.length == 4 && %w[shared exclusive].include?(src[3])
+          index = layouts.number(src[1])
+          at = layouts.number(src[2])
+          arg = args[index]
+          raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write].include?(arg[0])
+          raise refused, 'exclusive returned aliases require an addr or write source argument' if src[3] == 'exclusive' && arg[0] == 'read'
+          pointee = layouts.pointer_type(target[1], offset)
+          raise refused, 'into effects require a pointer held by an init, write or advance argument' unless pointee
+          width = pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+          if arg[1] == 'void' || at + width > layouts.field_type(arg[1], [])[:size]
+            raise refused, 'returned alias range escapes its source argument'
+          end
+          source = {arg: index, offset: at, kind: src[3], width: width, owned: false, pointee: pointee}
         else
           raise bad, 'into contract form' unless src[0] == 'owned' && %w[shared exclusive addr].include?(src[2])
           index = layouts.number(src[1])
