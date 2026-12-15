@@ -87,6 +87,10 @@ const char kPrelude[] =
     // builtins a send of a run-time name does not reach: lowered as plain sends here (World::send calls __nfcast_m_<name>)
     "def __nfcast_m_message(r) = r.message\n"
     "def __nfcast_m_backtrace(r) = r.backtrace\n"
+    // an IO's, which a native reads and writes a stream with (a Marshal dump to a File, a load from one)
+    "def __nfcast_m_getc(r) = r.getc\n"
+    "def __nfcast_m1_write(r, a) = r.write(a)\n"
+    "def __nfcast_m1_read(r, a) = r.read(a)\n"
     "class ScriptError < Exception; end\n"
     "class SyntaxError < ScriptError; end\n"
     "nil\n";
@@ -510,13 +514,13 @@ void World::send(const MV& recv, const char* name, long argc, const MV* args, co
     }
     char pname[160];
     MV* pv = roots + 2;
-    if (argc == 0 && !with_blk && std::strlen(name) < 100) {
-      // a builtin the prelude calls by its name: __nfcast_m_<name>(recv) on main
-      std::snprintf(pname, sizeof pname, "__nfcast_m_%s", name);
+    if (argc <= 1 && !with_blk && std::strlen(name) < 100) {
+      // a builtin the prelude calls by its name: __nfcast_m_<name>(recv) or __nfcast_m1_<name>(recv, arg) on main
+      std::snprintf(pname, sizeof pname, argc == 0 ? "__nfcast_m_%s" : "__nfcast_m1_%s", name);
       mrbbc_main_object(&pv[0]);
-      id = mrbbc_find_any(&pv[0], pname, 1, 0);
+      id = mrbbc_find_any(&pv[0], pname, argc + 1, 0);
       if (id >= 0) {
-        user_call(id, &roots[1], pv, &roots[0], 1, 0);
+        user_call(id, &roots[1], pv, &roots[0], argc + 1, 0);
         *ret = roots[1];
         mrbbc_gc_leave(&frame);
         return;
