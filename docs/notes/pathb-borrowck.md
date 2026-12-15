@@ -486,7 +486,12 @@ named `<unionN>` when the union is anonymous; this is how `std::string`'s inline
 `std::vector<T>::_Temporary_value`'s storage for a `T` are described. A struct with a virtual base, a
 bit-field, a `long double` member, an unnamed member other than a union, or two members of one name
 (a lambda's captured pack) gets none, and the checker keeps
-requiring all of its bytes. So does a base whose tail padding a derived member reuses (EDG's copy of
+requiring all of its bytes. A class from a system header with a virtual base, directly or through a
+base (`std::ostream`, `std::ostringstream`), gets an opaque record instead: one field `<bytes>`, an
+`unsigned_char` array over the whole object. The checker treats such a record as it treats a struct
+without one (its bytes are untyped, so its `std::ostream` base may be borrowed at offset 0 as its own
+type), but the struct now has a size, so a contract may name it (`scripts/pathb-stdio.effects`, "C++
+output streams"). A first-party class with a virtual base still gets no record. So does a base whose tail padding a derived member reuses (EDG's copy of
 the base without it), since that copy is not the base's own object. Distinct types that
 print under one name, such as a local struct in each instance of a function template, share a
 record when their records agree. Otherwise neither gets one, and neither does any struct that
@@ -1050,6 +1055,22 @@ each flag implied where it is nonzero, and the else arm each flag implied where 
 (`success/fread_or.cpp`) or with the result unused (`success/fread_unchecked.cpp`) is `uninitialized`. Any change to
 the snapshots' bytes drops them, as for a guard flag's object.
 
+### C++ output streams (`scripts/pathb-stdio.effects`)
+
+`std::ostringstream` is an object the caller owns: its constructor initializes it, its destructor takes it exclusively,
+and `str()` reads it into a new string through the caller's buffer. An inserter (`operator<<` of a `std::string`, a C
+string, a `char` or a number) writes the stream it is given and returns it (`(from-arg 0 0 exclusive)`), so a chain
+`os << a << b` writes one object under one loan; it keeps no pointer to its argument, whose bytes it copies into the
+stream's buffer. A C string is read to its terminator (`cstr`) and a number is a value, so an uninitialized one is
+reported at the call (`tests/pathb-borrow/streams/`).
+
+Both classes have a virtual base, `std::basic_ios`. The front end gives such a class from a system header an opaque
+layout (see "Semantic struct layouts"), so its contracts can name it, and the inserters' `std::ostream` argument is a
+borrow at offset 0 of the `ostringstream`'s untyped bytes. The complete-object constructor and destructor that
+lowering adds for a class with a virtual base carry the primary routine's `(system)` head, so their contracts are
+trusted and the walk of emitted code does not enter the `basic_ios` and `basic_streambuf` bodies behind them, which keep
+a pointer to the object's own buffer. The base-object versions (`C2`, `D2`) take a VTT argument and have no contract.
+
 ### Variadic calls (`scripts/pathb-stdio.effects`)
 
 A variadic callee has a closed summary whose last argument is `(variadic)`, and whose fixed arguments are
@@ -1304,6 +1325,10 @@ loop body) is `loan-conflict` (`tests/borrowck/cases/vector_iter_invalidate.cpp`
 its `_M_start` or `_M_finish` pointer, which no loan of the elements excludes; an exclusive owned source needs an
 `addr` or `write` argument), so `end()` does not conflict with `begin()`'s exclusive loan either. The cost of `addr` is that an uninitialized vector is not reported there; a C++ vector is constructed before
 any call, and ended storage, a moved-out value and a destroyed object still are.
+
+`std::string`'s iterators (`__cxx11::basic_string<C>::begin()`, `end()`, `cbegin()`, `cend()`) have the same
+contracts: the characters are memory the string owns, as `data()` and `operator[]` already say, so a range-based `for`
+over a string checks and a `push_back` inside it is `loan-conflict` (`tests/pathb-borrow/iterators/string_*.cpp`).
 
 The `__normal_iterator<P, C>` members get `operator*`, `operator->` and `operator[]` as loaded results, `++`, `--`,
 `+=` and `-=` as `advance`, the postfix forms, `+`, `-` and the constructors (from a pointer or another iterator) as

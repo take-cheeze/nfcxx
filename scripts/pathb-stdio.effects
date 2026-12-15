@@ -29,3 +29,27 @@
 ; size * n bytes. (counted T K M) counts the product of arguments K and M.
 (call-effects "fread" (returns unsigned_long (success arg 2)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 1 2) (value unsigned_long) (value unsigned_long) (external void)))
 (call-effects "fwrite" (returns unsigned_long) (nothrow) (noescape) (closed) (args (counted unsigned_char 1 2) (value unsigned_long) (value unsigned_long) (external void)))
+;
+; C++ output streams (libstdc++). An ostringstream is an object the caller owns: its constructor initializes it, its
+; destructor takes it exclusively, and str() reads it into a new string (through the caller's buffer). An inserter
+; (operator<<) writes the stream it is given, which may be any std::ostream (an ostringstream's base at offset 0, or
+; std::cout, external memory), and returns that stream (from-arg 0 0 exclusive), so a chain os << a << b writes the same
+; object under the same loan. It keeps no pointer to its argument: a string or a C string is read and copied into the
+; stream's own buffer. Both classes have a virtual base, so the front end gives them opaque layouts (an ostringstream's
+; bytes are untyped, and its std::ostream base is borrowed at offset 0 as its own type); the base-object constructor
+; and destructor (C2, D2) take a VTT argument and have no contract (docs/notes/pathb-borrowck.md, "C++ output streams").
+(call-effects "_ZNSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEEC1Ev" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEED1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNKRSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEE3strEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNKSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEE3strEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1119basic_ostringstreamIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZStlsIcSt11char_traitsIcESaIcEERSt13basic_ostreamIT_T0_ES7_RKNSt7__cxx1112basic_stringIS4_S5_T1_EE" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZStlsISt11char_traitsIcEERSt13basic_ostreamIcT_ES5_PKc" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (cstr char)))
+(call-effects "_ZStlsISt11char_traitsIcEERSt13basic_ostreamIcT_ES5_c" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (value char)))
+(call-effects "_ZNSolsEi" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (value int)))
+(call-effects "_ZNSolsEj" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (value unsigned_int)))
+(call-effects "_ZNSolsEl" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (value long)))
+(call-effects "_ZNSolsEm" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (value unsigned_long)))
+(call-effects "_ZNSolsEx" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (value long_long)))
+(call-effects "_ZNSolsEy" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (value unsigned_long_long)))
+(call-effects "_ZNSolsEd" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (value double)))
+(call-effects "_ZNSolsEb" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (value bool)))

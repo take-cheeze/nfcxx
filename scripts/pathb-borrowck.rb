@@ -398,7 +398,12 @@ class BorrowLayouts
       pointers.concat(desc[:pointers].map { |i| off + i })
       objects.concat(desc[:objects].map { |o, ty| [off + o, ty] })
     end
-    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort}
+    # An opaque record, one field <bytes> of unsigned_char over the whole object (be/nfcxx_ir.c ir_layout_opaque: a
+    # library class with a virtual base, std::ostream): its size is known, its bytes untyped, as for a root without a
+    # record (semantic_bytes), so a base class at its offset 0 may be borrowed as its own type.
+    fields = f.drop(4)
+    opaque = fields.length == 1 && fields[0][1].to_s == '<bytes>' && fields[0][2] == '0' && fields[0][3] == ['array', size.to_s, 'unsigned_char']
+    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort, opaque: opaque}
   end
 end
 
@@ -1319,6 +1324,7 @@ class LocalLifetime
     return nil unless desc
     root_type = @slot_info[root][2]
     root_desc = @layouts.lookup(root_type)
+    root_desc = nil if root_desc && root_desc[:opaque]
     # A byte array of the struct's exact size holds the same value (the frontend types a long double or __int128
     # value as a byte array, and passes it to a struct parameter). Its whole object is the struct's, so the struct's
     # significant bytes are the ones required.
