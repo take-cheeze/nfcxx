@@ -48,6 +48,16 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
 fi
 
 compile_frontend() {
+  if [ -n "${NFCXX_MRUSTC_SESSION_DIR:-}" ]; then
+    local session=$NFCXX_MRUSTC_SESSION_DIR status
+    # The session passes its request and result pipes as descriptors 8 and 9.
+    if ! printf x >&8 || ! read -r status <&9 || [ "$status" != 0 ]; then
+      cat "$session/log" >&2
+      exit 1
+    fi
+    mv "$session/prog.mir" "$tmp/prog.mir"
+    return
+  fi
   # The program: mrustc writes the monomir dump (<out>.mir); the binary it also builds is not used.
   MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$tmp/prog" -L "$std" --edition 2021 \
     -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1 ||

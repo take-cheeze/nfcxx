@@ -41,6 +41,29 @@ global data, ABI layout and QBE output for the current module. Only the function
 passes are incremental. The local cache has no eviction policy. Remove its `mrustc/ssa`
 subdirectory to reclaim the per-function storage.
 
+### Persistent compiler session on Linux
+
+Build the optional helper after `scripts/setup-mrustc.sh`. It uses GNU ld's
+`--wrap`, `nm` and the pinned compiler's build objects. Rebuild it whenever you
+rebuild mrustc. Start a session for one Rust 2021 program with
+
+```sh
+scripts/setup-mrustc-session.sh
+NFCXX_CACHE=build/cache NFCXX_LD=lld scripts/mrustc-session.rb main.rs -o build/main
+```
+
+Omit `NFCXX_LD=lld` if LLD is unavailable. Press Enter for the first build and
+again after each edit. Each line requests one build and prints `ok` or `failed`.
+Only run the output after `ok`. A failed build may leave the previous binary in
+place. End the session with Ctrl-D or close its input pipe.
+
+The parent preloads the serialized Rust metadata for core, alloc and std once.
+On a cache miss it forks a child before parsing the current source. Each child
+uses private copies of the metadata and runs name resolution, type checking
+and MIR generation again. This isolates failed compiles from later edits.
+The session checks library metadata changes between requests. Restart after
+changing the toolchain. For other editions or extra flags use the ordinary driver.
+
 See [Rust compile and runtime measurements](mrustc-speed.md) for the comparison with Relax and rustc.
 
 ### Runtime coverage

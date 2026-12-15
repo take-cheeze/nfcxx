@@ -112,3 +112,22 @@ cmp clean.s incremental.s
 Across five pairs, median IR-to-assembly time fell from 514 to 447 ms (13%).
 All five assembly comparisons were byte-identical. This measurement excludes
 mrustc, MIR translation, the assembler and linking.
+
+## Persistent frontend
+
+After building the session helper, run the recovery test and benchmark with
+
+```sh
+NFCXX_LD=lld python3 tests/mrustc/run-session.py --trials 5
+```
+
+The script checks an unchanged build, recovery after a syntax error and an edit
+to an included file. It then warms independent caches with the same benchmark
+and alternates driver order over five seed edits. It times compilation through
+linking and checks all seven rounds of kernel results outside the timed region.
+
+On the shared Linux host the ordinary driver took a median 3279 ms and the
+session took 2529 ms (23% less). All five edits were faster in the session.
+Both drivers used LLD and function reuse. This comparison excludes the one-time
+session startup and preload. Host load varied between runs, so compare within
+this pair.
