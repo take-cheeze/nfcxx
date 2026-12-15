@@ -1,11 +1,38 @@
 # Local object cache for mrustc-monomir.sh. Cache the link inputs together,
 # leaving the actual link (including the current crate objects) to the driver.
+require "digest"
+
+FILES = %w[prog.o crates].freeze
+
+def mir_entry(cache, tmp)
+  context = File.read(File.join(tmp, "mir-context"))
+  mir = Digest::SHA256.file(File.join(tmp, "prog.mir")).hexdigest
+  File.join(cache, "mrustc", "mir", context, mir)
+end
+
+def restore(entry, tmp)
+  return false unless FILES.all? { |name| File.size?(File.join(entry, name)) }
+
+  FILES.each { |name| IO.copy_stream(File.join(entry, name), File.join(tmp, name)) }
+  true
+end
+
+# On an edit, only hash the small MIR dump. The initial lookup already
+# fingerprinted the toolchain. The normal store rechecks it before publishing.
+if ARGV.first == "probe"
+  _, cache, tmp = ARGV
+  begin
+    exit restore(mir_entry(cache, tmp), tmp)
+  rescue SystemCallError
+    exit false
+  end
+end
+
 # OpenSSL can use hardware SHA acceleration for the compiler and crate files.
 begin
   require "openssl"
   SHA256 = OpenSSL::Digest::SHA256
 rescue LoadError
-  require "digest"
   SHA256 = Digest::SHA256
 end
 require "fileutils"
@@ -38,8 +65,9 @@ def key(tmp, src, compiler, std, assembler, args)
   files = [assembler, qbe, __FILE__, "scripts/mrustc-monomir.sh",
            "scripts/monomir-to-pathb.rb", "scripts/monomir-std.rb", "scripts/pathb-ssa-build"]
   files.concat(Dir["scripts/pathb-*.rb"])
-  if self_contained?(src, args)
-    files.concat([src, compiler])
+  standalone = self_contained?(src, args)
+  if standalone
+    files << compiler
     # The .rlib files may be empty markers. The serialized types and MIR are
     # separate files, and a new crate can change name resolution.
     files.concat(Dir.glob("*.rlib{,.hir,.mir}", base: std).map { |f| File.join(std, f) })
@@ -52,7 +80,29 @@ def key(tmp, src, compiler, std, assembler, args)
     files.concat(File.binread(mir).scan(/^crate "(.*)";$/).flatten.select { |f| File.file?(f) })
   end
   files.each { |f| digest << f << "\0" << SHA256.file(f).digest }
+  if standalone
+    # A second key replaces only the source contents with the exact MIR.
+    # Keep the path, toolchain, options and library metadata in both keys.
+    digest << src << "\0"
+    File.write(File.join(tmp, "mir-context"), digest.hexdigest)
+    digest << SHA256.file(src).digest
+  end
   digest.hexdigest
+end
+
+def publish(entry, from, link: false)
+  parent = File.dirname(entry)
+  FileUtils.mkdir_p(parent)
+  staging = Dir.mktmpdir(".store-", parent)
+  FILES.each do |name|
+    src = File.join(from, name)
+    link ? File.link(src, File.join(staging, name)) : FileUtils.cp(src, staging)
+  end
+  File.rename(staging, entry)
+rescue Errno::ENOTEMPTY, Errno::EEXIST
+  # Another compiler published the same immutable entry.
+ensure
+  FileUtils.rm_rf(staging) if staging && File.directory?(staging)
 end
 
 action, cache, tmp, src, compiler, std, assembler, *args = ARGV
@@ -64,25 +114,18 @@ begin
     exit
   end
   entry = File.join(cache, "mrustc", hash)
-  files = %w[prog.o crates]
   if action == "lookup"
-    hit = File.directory?(entry) && files.all? { |f| File.size?(File.join(entry, f)) }
-    if hit
-      files.each { |f| FileUtils.cp(File.join(entry, f), tmp) }
-    end
+    hit = restore(entry, tmp)
     puts(hit ? "hit" : hash)
     log = ENV["NFCXX_CACHE_LOG"]
     File.open(log, "a") { |f| f.puts "mrustc #{hit ? 'hit' : 'miss'} #{hash} #{src}" } if log && !log.empty?
   elsif action == hash
-    # Recheck inputs after compilation and publish only a complete pair.
-    parent = File.dirname(entry)
-    FileUtils.mkdir_p(parent)
-    staging = Dir.mktmpdir(".store-", parent)
-    files.each { |f| FileUtils.cp(File.join(tmp, f), staging) }
-    File.rename(staging, entry)
+    publish(entry, tmp)
+    if File.file?(File.join(tmp, "mir-context"))
+      mir = mir_entry(cache, tmp)
+      publish(mir, entry, link: true) unless File.directory?(mir)
+    end
   end
 rescue SystemCallError => e
-  warn "mrustc-cache: #{e.message}" unless e.is_a?(Errno::ENOTEMPTY) || e.is_a?(Errno::EEXIST)
-ensure
-  FileUtils.rm_rf(staging) if staging && File.directory?(staging)
+  warn "mrustc-cache: #{e.message}"
 end

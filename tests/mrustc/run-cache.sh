@@ -21,13 +21,21 @@ check miss one
 grep -Eq '^mrustc-ssa hits=0 misses=[1-9]' cache.log
 check hit one
 ! grep -q '^mrustc-ssa ' cache.log || exit 1
+# A comment changes the source key without changing the emitted MIR.
+echo '// edited' >>main.rs
+check miss one
+grep -q '^mrustc-mir hit ' cache.log
+! grep -q '^mrustc-ssa ' cache.log || exit 1
+check hit one
 echo 'fn main() { println!("two"); }' >main.rs
 check miss two
 # An edit to a literal can change only the data section.
 grep -Eq '^mrustc-ssa hits=[1-9]' cache.log
 check miss two -O
+! grep -q "^mrustc-mir hit " cache.log || exit 1
 check hit two -O
 MRUSTC_MONOMIR_OWN=1 check miss two
+! grep -q "^mrustc-mir hit " cache.log || exit 1
 # Change executable IR while retaining an unchanged caller and helper.
 for n in 3 7; do
   cat >main.rs <<EOF
