@@ -3290,7 +3290,19 @@ static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
   mrbbc_gc_leave(&frame);
 }
 
+static int find_init_rest(const MV *obj, long argc, long kw) __attribute__((noinline));
+/* Every new runs this: a program class's initialize is found here, in a small frame; the builtin initializers (whose
+ * inlined frames are kilobytes) are find_init_rest's. */
 int mrbbc_find_init(const MV *obj, long argc, long kw) {
+  if (tag_of(obj) == MRBBC_OBJ && obj_of(obj)->cls != builtin_cls(BC_RANDOM) && !obj_of(obj)->cls->is_data) {
+    MDef buf;
+    const MDef *d = find_chain(obj_of(obj)->cls, "initialize", NULL, &buf);
+    if (d != NULL) return check_arity(d, argc, kw);
+  }
+  return find_init_rest(obj, argc, kw);
+}
+
+static int find_init_rest(const MV *obj, long argc, long kw) {
   MDef buf;
   const MDef *d;
   if (tag_of(obj) == MRBBC_STR) {
