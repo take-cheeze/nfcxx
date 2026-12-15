@@ -1,7 +1,8 @@
 ; Trusted call-effects summaries of C string and memory functions, and of libstdc++'s noreturn helpers that take a
-; const char* or no argument (for scripts/pathb-borrowck.rb --effects). Each one reads through its pointer arguments only, and writes
-; none: strlen, strcmp and memcmp read a NUL-terminated string or a count of bytes, which the cstr and counted effects
-; describe (see docs/notes/pathb-borrowck.md, "String and counted reads"). The trust is in the extent: the callee
+; const char* or no argument (for scripts/pathb-borrowck.rb --effects). Each one reads through its pointer arguments only,
+; and writes only through a counted-init or counted-write argument (memcpy, memset; see the end): strlen, strcmp and
+; memcmp read a NUL-terminated string or a count of bytes, which the cstr and counted effects describe
+; (see docs/notes/pathb-borrowck.md, "String and counted reads"). The trust is in the extent: the callee
 ; stops at a terminator, or reads the count, that lies within the object the pointer names. The checker covers
 ; every byte that may be read, and does not verify that bound.
 (call-effects "strlen" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char)))
@@ -103,3 +104,32 @@
 (call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EEPKS5_OS8_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (cstr char) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
 (call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EERKS8_OS8_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
 (call-effects "_ZStplIcSt11char_traitsIcESaIcEENSt7__cxx1112basic_stringIT_T0_T1_EERKS8_S5_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value char)))
+; Byte copies and fills (docs/notes/pathb-borrowck.md, "Counted writes"). The destination is written, not read: memcpy,
+; memmove and memset write exactly n bytes (counted-init), and the source is read as n bytes (counted). A constant n
+; initializes the destination's bytes; a dynamic one is a weak update that initializes none. The result is the
+; destination pointer, which the checker does not name again: its provenance is unknown, so an access through it is
+; refused (use the destination). Overlapping local ranges are refused, memmove's included. The trust is the bound: the
+; callee writes and reads n bytes within the objects the pointers name.
+(call-effects "memcpy" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
+(call-effects "memmove" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
+(call-effects "memset" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 2) (value int) (value unsigned_long)))
+; Searches and bounded comparisons. They stop early (at a match, a difference or a terminator), so the checker covers
+; the whole count: every byte of it must be initialized. A search's result points into its argument at a position the
+; checker does not know, so it is unknown: it may be compared (with null), not accessed.
+(call-effects "strncmp" (returns int) (nothrow) (noescape) (closed) (args (counted char 2) (counted char 2) (value unsigned_long)))
+(call-effects "memchr" (returns (ptr void) (unknown)) (nothrow) (noescape) (closed) (args (counted unsigned_char 2) (value int) (value unsigned_long)))
+(call-effects "strchr" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (cstr char) (value int)))
+(call-effects "strrchr" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (cstr char) (value int)))
+(call-effects "strstr" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
+; Conversions and system calls that read a path or a number as a NUL-terminated string. Each one touches the file
+; system or the environment, state outside every checked frame that holds no local address, so it is closed for the
+; checker's purposes (as printf's stdout is). (getenv is above.)
+(call-effects "atoi" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "atol" (returns long) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "access" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (value int)))
+(call-effects "unlink" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "mkdir" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (value unsigned_int)))
+(call-effects "open" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (value int) (variadic)))
+; read writes at most n bytes (counted-write: a weak update), write reads n.
+(call-effects "read" (returns long) (nothrow) (noescape) (closed) (args (value int) (counted-write unsigned_char 2) (value unsigned_long)))
+(call-effects "write" (returns long) (nothrow) (noescape) (closed) (args (value int) (counted unsigned_char 2) (value unsigned_long)))

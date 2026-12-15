@@ -578,8 +578,14 @@ class BorrowCallEffects
         raise bad, 'external result contract form' unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
         alias_forms = []
       end
+      # (unknown) alone: a pointer the checker does not name (memcpy's copy of its destination).
+      unknown_result = alias_forms == [['unknown']]
+      if unknown_result
+        raise bad, 'unknown result contract form' unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+        alias_forms = []
+      end
       alias_result = alias_forms[0]
-      unless alias_result || external_result || result == 'void' || (result.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(result))
+      unless alias_result || external_result || unknown_result || result == 'void' || (result.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(result))
         raise refused, 'call effects support only void or scalar results'
       end
       args = f[6].drop(1)
@@ -588,8 +594,8 @@ class BorrowCallEffects
       args = args[0...-1] if variadic
       raise refused, 'variadic calls cannot return aliases' if variadic && f[2].length > 2
       args.each do |arg|
-        unless arg.is_a?(Array) && %w[value addr read write init consume byval byval-deep cstr counted external].include?(arg[0]) &&
-               arg.length == (arg[0] == 'counted' ? 3 : 2)
+        unless arg.is_a?(Array) && %w[value addr read write init consume byval byval-deep cstr counted counted-init counted-write external].include?(arg[0]) &&
+               arg.length == (%w[counted counted-init counted-write].include?(arg[0]) ? 3 : 2)
           raise bad, 'call argument effect form'
         end
         ty = arg[1]
@@ -597,8 +603,8 @@ class BorrowCallEffects
           unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
             raise refused, 'value effects require nonpointer scalar arguments'
           end
-        elsif %w[cstr counted].include?(arg[0])
-          # A string or counted read is through a pointer to a one-byte character type; its extent is not in the type.
+        elsif %w[cstr counted counted-init counted-write].include?(arg[0])
+          # A string or counted access is through a pointer to a one-byte character type; its extent is not in the type.
           raise refused, 'string effects require a character argument' unless %w[char signed_char unsigned_char].include?(ty)
         elsif arg[0] == 'external'
           unless ty == 'void' || (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)) || (ty.is_a?(Array) && ty[0] == 'struct')
@@ -615,14 +621,14 @@ class BorrowCallEffects
       end
       # A counted argument names the value argument that holds its element count, which must be an integer value.
       args = args.each_with_index.map do |arg, i|
-        next arg unless arg[0] == 'counted'
+        next arg unless %w[counted counted-init counted-write].include?(arg[0])
         index = layouts.number(arg[2])
         count = args[index]
         unless count && index != i && count[0] == 'value' &&
                %w[int unsigned_int long unsigned_long long_long unsigned_long_long].include?(count[1])
           raise refused, 'counted effects require an integer value argument for the count'
         end
-        ['counted', arg[1], index]
+        [arg[0], arg[1], index]
       end
       if alias_result
         alias_result = alias_forms.map do |form|
@@ -666,7 +672,7 @@ class BorrowCallEffects
             end
           end
         end
-      elsif result.is_a?(Array) && !external_result
+      elsif result.is_a?(Array) && !external_result && !unknown_result
         raise refused, 'call effects support only void or scalar results'
       end
       @entries[name] = {result: result, args: args, alias: alias_result}

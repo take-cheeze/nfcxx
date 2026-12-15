@@ -320,7 +320,7 @@ end
 # --borrow-gate (the driver's -fborrowck, docs/notes/pathb-borrowck.md): the local borrow checker on the IR the front end
 # writes with the borrow facts, then stop without an object. The driver runs this as its own step before the Path B
 # compile, so a lifetime error ends the build; the compile itself is unchanged. The checker runs in the mode the tally
-# measures (inferred loan ends and summaries, the runtime, libc, string, heap, container and stdlib effects, emitted functions only). Exit 1: a lifetime
+# measures (inferred loan ends and summaries, the runtime, libc, string, heap, stdio, container and stdlib effects, emitted functions only). Exit 1: a lifetime
 # error or malformed IR from the front end. Exit 0: the checks passed, or the construct is refused (a note: outside the
 # checked subset, so it is built unchecked).
 if borrow_gate == 1
@@ -336,6 +336,7 @@ if borrow_gate == 1
              "--effects", File.join(ROOT, "scripts", "pathb-heap.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-containers.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-stdlib.effects"),
+             "--effects", File.join(ROOT, "scripts", "pathb-stdio.effects"),
              "--emitted-only", bir]
   crc = status_of(*checker, out: checker_out, err: [:child, :out])
   report = File.file?(checker_out) ? File.read(checker_out) : ""

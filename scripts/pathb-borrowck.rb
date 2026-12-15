@@ -303,6 +303,8 @@ class BorrowCallEffects
   # The element types of a cstr or counted argument (its pointee is one byte), and the integer types of a count.
   STRING_CHARACTERS = %w[char signed_char unsigned_char].freeze
   STRING_COUNTS = %w[int unsigned_int long unsigned_long long_long unsigned_long_long].freeze
+  # (counted T K) reads K elements; (counted-init T K) writes exactly K, (counted-write T K) at most K (snprintf).
+  COUNTED_MODES = %w[counted counted-init counted-write].freeze
   def initialize(forms, layouts, bad, refused)
     @entries = {}
     @layouts = layouts
@@ -353,8 +355,14 @@ class BorrowCallEffects
       raise bad, 'external result contract form' unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
       alias_forms = []
     end
+    # (unknown) alone: a pointer the checker does not name (memcpy's copy of its destination): unknown provenance.
+    unknown_result = alias_forms == [['unknown']]
+    if unknown_result
+      raise bad, 'unknown result contract form' unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+      alias_forms = []
+    end
     alias_result = alias_forms[0]
-    unless alias_result || external_result || result == 'void' || (result.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(result))
+    unless alias_result || external_result || unknown_result || result == 'void' || (result.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(result))
       raise refused, 'call effects support only void or scalar results'
     end
     args = f[6].drop(1)
@@ -363,8 +371,8 @@ class BorrowCallEffects
     args = args[0...-1] if variadic
     raise refused, 'variadic calls cannot return aliases' if variadic && alias_result
     args.each do |arg|
-      unless arg.is_a?(Array) && %w[value addr read write init consume byval byval-deep cstr counted external].include?(arg[0]) &&
-             arg.length == (arg[0] == 'counted' ? 3 : 2)
+      unless arg.is_a?(Array) && %w[value addr read write init consume byval byval-deep cstr counted counted-init counted-write external].include?(arg[0]) &&
+             arg.length == (COUNTED_MODES.include?(arg[0]) ? 3 : 2)
         raise bad, 'call argument effect form'
       end
       ty = arg[1]
@@ -372,8 +380,8 @@ class BorrowCallEffects
         unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
           raise refused, 'value effects require nonpointer scalar arguments'
         end
-      elsif %w[cstr counted].include?(arg[0])
-        # A string or counted read is through a pointer to a one-byte character type; its extent is not in the type.
+      elsif arg[0] == 'cstr' || COUNTED_MODES.include?(arg[0])
+        # A string or counted access is through a pointer to a one-byte character type; its extent is not in the type.
         raise refused, 'string effects require a character argument' unless STRING_CHARACTERS.include?(ty)
       elsif arg[0] == 'external'
         # The pointer's extent is not described, and its bytes are not tracked: the pointee is named by type only.
@@ -391,13 +399,13 @@ class BorrowCallEffects
     end
     # A counted argument names the value argument that holds its element count, which must be an integer value.
     args = args.each_with_index.map do |arg, i|
-      next arg unless arg[0] == 'counted'
+      next arg unless COUNTED_MODES.include?(arg[0])
       index = layouts.number(arg[2])
       count = args[index]
       unless count && index != i && count[0] == 'value' && STRING_COUNTS.include?(count[1])
         raise refused, 'counted effects require an integer value argument for the count'
       end
-      ['counted', arg[1], index]
+      [arg[0], arg[1], index]
     end
     if alias_result
       alias_result = alias_forms.map do |form|
@@ -441,10 +449,11 @@ class BorrowCallEffects
           end
         end
       end
-    elsif result.is_a?(Array) && !external_result
+    elsif result.is_a?(Array) && !external_result && !unknown_result
       raise refused, 'call effects support only void or scalar results'
     end
-    [name, {result: result, args: args, alias: alias_result, external: external_result, throws: bh(f[3]) == 'may-throw', variadic: variadic}]
+    [name, {result: result, args: args, alias: alias_result, external: external_result, unknown: unknown_result,
+            throws: bh(f[3]) == 'may-throw', variadic: variadic}]
   end
 
   def lookup(name)
@@ -454,6 +463,8 @@ end
 
 # Argument effects that only read through the pointer (a string or counted read is a read of a prefix of its extent).
 READ_MODES = %w[read cstr counted].freeze
+# Argument effects that write bytes through the pointer without reading them, over a counted extent (memcpy's destination).
+COUNTED_WRITES = %w[counted-init counted-write].freeze
 
 # The module's constant data, (data "NAME" (const TYPE) ...): string literals and other immutable objects, filled by
 # the driver. Reading one is not a hidden effect, so a closed summary may read it through a call argument that names it.
@@ -742,6 +753,9 @@ class LocalLifetime
     if @summary[:variadic]
       raise BorrowRefused, 'variadic contracts describe external callees only'
     end
+    # An unknown result promises nothing about the pointer, so there is nothing to check a body's returns against; it
+    # describes external callees (memcpy) only, as a string or counted argument does.
+    raise BorrowRefused, 'unknown result contracts describe external callees only' if @summary[:unknown]
     unless same_type?(@ret, @summary[:result])
       raise BadIR, 'function return type disagrees with its effect contract'
     end
@@ -752,7 +766,7 @@ class LocalLifetime
       mode, ty = @summary[:args][i]
       # A string or counted contract is trusted at calls only: a body's pointer is not known to read a prefix of
       # its object, so the module's own body cannot be checked against it.
-      raise BorrowRefused, 'string or counted contracts are not checked against a defined function' if %w[cstr counted].include?(mode)
+      raise BorrowRefused, 'string or counted contracts are not checked against a defined function' if mode == 'cstr' || BorrowCallEffects::COUNTED_MODES.include?(mode)
       if mode == 'byval' || mode == 'byval-deep'
         # The parameter is the callee's own copy (the synthetic slot *%N).
         unless bh(pty) == 'byval' && same_type?(pty[1], ty)
@@ -2127,7 +2141,11 @@ class LocalLifetime
       refuse_live_drops(state)
       @throws = true
     end
-    raise BadIR, 'call return type disagrees with its effect contract' unless same_type?(x[1], summary[:result])
+    # An unknown result names no memory, so only its pointer class must agree: C++ declares strchr's result as char* or
+    # const char* by overload, and the C function has one contract.
+    unless same_type?(x[1], summary[:result]) || (summary[:unknown] && bh(x[1]) == 'ptr')
+      raise BadIR, 'call return type disagrees with its effect contract'
+    end
     args = x.drop(3)
     # (variadic N) after the callee: N named arguments, then the tail. Only a variadic contract takes it, and it must
     # name as many arguments as the contract (a frontend mismatch is malformed IR, as an arity mismatch is).
@@ -2142,6 +2160,8 @@ class LocalLifetime
     raise BadIR, 'call arity disagrees with its effect contract' unless args.length >= summary[:args].length
     raise BadIR, 'call arity disagrees with its effect contract' unless summary[:variadic] || args.length == summary[:args].length
     resolved = []
+    # Set when a counted write may reach memory the checker does not track (see the check after the arguments).
+    untracked_write = false
     args.each_with_index do |arg, i|
       if i >= summary[:args].length
         check_tail_argument(arg, state)
@@ -2220,6 +2240,7 @@ class LocalLifetime
         resolved << [mode, ty, []]
         next
       end
+      untracked_write ||= COUNTED_WRITES.include?(mode) && origins.any? { |p| %w[external eh].include?(p) || owned_loan(p) }
       if origins.include?('eh')
         # The exception object is the runtime's storage, which the checker does not track (its constructor, say).
         raise BorrowRefused, 'call argument that may be the exception object or a local place' unless origins == ['eh']
@@ -2240,9 +2261,9 @@ class LocalLifetime
         resolved << [mode, ty, [], deep, true, origins]
         next
       end
-      # A string or counted argument of a local place reads as far as its terminator or count goes, which the
-      # checker does not know: it may read any byte the object or loan has from that place on (see extent_width).
-      extent = %w[cstr counted].include?(mode)
+      # A string or counted argument of a local place reads (or writes) as far as its terminator or count goes, which
+      # the checker does not know: it may touch any byte the object or loan has from that place on (see extent_width).
+      extent = mode == 'cstr' || BorrowCallEffects::COUNTED_MODES.include?(mode)
       raise BorrowRefused, 'string or counted argument of unknown extent' if extent && origins.any? { |p| ranged?(p) }
       raise BorrowRefused, 'memory call arguments require known local provenance' if origins.empty? || origins.any? { |p| !address(p) }
       check_memory_argument_abi(arg)
@@ -2253,29 +2274,58 @@ class LocalLifetime
       # A counted argument with a constant count reads exactly that many elements; a dynamic one reads a prefix of
       # its extent, as does a string. The extent is then conservative: any byte of it that is not initialized may be
       # the one the callee reads, so the call is refused rather than reported as an error.
-      count = mode == 'counted' ? constant_count(args[summary[:args][i][2]]) : nil
-      unknown_extent = mode == 'cstr' || (mode == 'counted' && count.nil?)
+      counted = BorrowCallEffects::COUNTED_MODES.include?(mode)
+      count = counted ? constant_count(args[summary[:args][i][2]]) : nil
+      unknown_extent = mode == 'cstr' || (counted && count.nil?)
       places = origins.map do |p|
         root, off, own = address(p)
         width = if mode == 'cstr' || unknown_extent
                   extent_width(root, off, own)
-                elsif mode == 'counted'
+                elsif counted
                   count * type_width(ty, root, off)
                 else
                   type_width(ty, root, off)
                 end
         check_range(root, off, width)
         semantic_bytes(root, off, ty)
+        # A byte write over an owner's bytes would replace or tear the value the obligation later releases. It is
+        # refused, as a store through a dynamic index into one is. A C++ object's bytes take it as they take a store
+        # (EDG zeroes a member before its constructor runs); one already destroyed is refused in access.
+        if COUNTED_WRITES.include?(mode) && @drops.values.any? { |d| !d[:object] && d[:root] == root && overlaps(off, width, d[:off], d[:width]) }
+          raise BorrowRefused, 'counted write into drop-obligated storage'
+        end
+        # An argument region is the caller's memory: what is copied there outlives this frame, as in external memory.
+        untracked_write = true if COUNTED_WRITES.include?(mode) && @regions.values.any? { |r| r[:name] == root }
         # Ended storage is an error at the first byte, which access reports; any other byte the extent may reach
         # must be initialized, else the read may be an unknown-extent read of bytes that are not.
-        if unknown_extent && state[byte_key(root, off)] != ['dead']
+        if unknown_extent && READ_MODES.include?(mode) && state[byte_key(root, off)] != ['dead']
           (0...width).each do |k|
             raise BorrowRefused, 'string or counted argument may read bytes not known to be initialized' unless state[byte_key(root, off + k)] == ['initialized']
           end
         end
-        [p, root, off, width, own]
+        # Exact: a counted-init of a constant count writes every byte of its width; any other counted write may
+        # leave some of them as they were (a weak update).
+        [p, root, off, width, own, mode == 'counted-init' && !unknown_extent]
       end
       resolved << [mode, ty, places, deep]
+    end
+    # A counted write into memory the checker does not track (external memory, the exception object, an owned buffer)
+    # or into the caller's memory (an argument region) may copy what the call reads (memcpy's source) there. Untracked memory never holds a local's address (the escape
+    # rule: a store of one there is refused), so a pointer to local storage, or of unknown provenance, held in the bytes
+    # a read argument reaches would escape: refused.
+    if untracked_write
+      resolved.each do |mode, _ty, places|
+        next unless READ_MODES.include?(mode)
+        places.each do |_p, root, off, width|
+          prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
+          state.each do |key, values|
+            next unless key.start_with?(prefix)
+            parts = key.split(':')
+            next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
+            raise BorrowRefused, 'counted write into untracked memory may copy a local address' if values.any? { |v| v != 'external' }
+          end
+        end
+      end
     end
     # Summaries do not prescribe an evaluation order within the callee. Reject
     # overlapping mutation footprints before any postcondition can initialize,
@@ -2294,8 +2344,8 @@ class LocalLifetime
       end
     end
     resolved.each do |mode, ty, places, deep|
-      places.each do |origin, root, off, width, own|
-        activate_memory_loans(root, off, width, state) unless %w[init addr].include?(mode)
+      places.each do |origin, root, off, width, own, exact|
+        activate_memory_loans(root, off, width, state) unless %w[init addr counted-init counted-write].include?(mode)
         case mode
         when 'addr'
           # The callee takes the address only: the place must be live, and its bytes need not be initialized.
@@ -2326,6 +2376,17 @@ class LocalLifetime
           access(origin, state, false, nil, width, ty)
           track_drop_write(root, off, width, state)
           apply_call_output(root, off, width, ty, state, true)
+        when 'counted-init', 'counted-write'
+          # Untyped bytes written without reading the old ones (memcpy's or memset's destination, snprintf's buffer):
+          # the place must allow a write of every byte. An exact write initializes each byte, padding included, as a
+          # store does; any other is a weak update that initializes none, as a store through a dynamic index is (the
+          # checker cannot tell which bytes the callee reached). Either way the pointer values held there are unknown.
+          access(origin, state, false, nil, width)
+          if exact
+            write_memory(root, off, width, state)
+          else
+            forget_pointer_values(root, off, width, state)
+          end
         when 'consume'
           raise BorrowRefused, 'consume calls require an unborrowed owned place' if own
           match = @drops.find do |id, d|
@@ -2337,6 +2398,7 @@ class LocalLifetime
       end
     end
     return ['external'] if summary[:external] # a fresh allocation: no local storage reaches it
+    return ['unknown'] if summary[:unknown] # a pointer the checker does not name: no access through it is checked
     return [] unless summary[:alias]
     return returned_loan(summary[:alias][0], resolved, state, returned_id) if returned_id
     # The result may point into any of the sources, so its provenance is the union of theirs.
@@ -2477,6 +2539,9 @@ class LocalLifetime
       places.each { |p| access(p, state, true, nil, width) }
       if bh(x[1]) == 'ptr'
         record_loan_values(places.flat_map do |p|
+          # External memory holds no local address: checked code never stores one there (the escape rule), and the
+          # contracts it calls are noescape. A pointer loaded from it (stderr, a global table) is external memory too.
+          next ['external'] if p == 'external'
           a = address(p)
           a ? (state[pointer_key(a[0], a[1], width)] || owned_field(a[0]) || ['unknown']) : ['unknown']
         end.uniq)
