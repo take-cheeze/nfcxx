@@ -24,7 +24,8 @@
 ; reported, as a use after free is not.
 (call-effects "fopen" (returns (ptr (struct "_IO_FILE")) (external)) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
 (call-effects "fclose" (returns int) (nothrow) (noescape) (closed) (args (external void)))
-; fread writes at most size * n bytes (it may stop early, leaving the rest as they were: a counted write, not an
-; init), and fwrite reads exactly size * n: (counted T K M) counts the product of arguments K and M.
-(call-effects "fread" (returns unsigned_long) (nothrow) (noescape) (closed) (args (counted-write unsigned_char 1 2) (value unsigned_long) (value unsigned_long) (external void)))
+; fread writes size * n bytes when it reads all n items, which it returns: (success arg 2) makes the counted-init hold
+; only where the result equals n (a test fread(...) == n), elsewhere the bytes are as they were. fwrite reads exactly
+; size * n bytes. (counted T K M) counts the product of arguments K and M.
+(call-effects "fread" (returns unsigned_long (success arg 2)) (nothrow) (noescape) (closed) (args (counted-init unsigned_char 1 2) (value unsigned_long) (value unsigned_long) (external void)))
 (call-effects "fwrite" (returns unsigned_long) (nothrow) (noescape) (closed) (args (counted unsigned_char 1 2) (value unsigned_long) (value unsigned_long) (external void)))

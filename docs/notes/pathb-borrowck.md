@@ -1021,6 +1021,32 @@ not its pointee (C++ declares `strchr` as returning `char*` or `const char*` by 
 against an `(unknown)` result. The checker, the QBE emitter and its oracle parse these forms alike
 (`tests/pathb-borrow/run.sh`).
 
+### Success conditions
+
+Some calls initialize their output only when they succeed: `stat` fills its struct when it returns 0, and `fread`
+writes `size * n` bytes when it reads all `n` items, the count it returns. A result source says when that is,
+as SAL's `_Success_` annotation does:
+
+| Result source | The call succeeded where |
+| --- | --- |
+| `(success zero)` | the integer result is 0 (`stat`, `lstat`, `fstat`) |
+| `(success arg K)` | the result equals integer value argument `K` (`fread`'s `n`) |
+
+The init and counted-init effects of such a call hold only where it succeeded. At the call, the bytes they
+initialized are put back as they were before it, the failure state, and the success state is kept aside. The call's
+result register then works like a guard flag (see "C++ destructors"): the flag `succ:%R` is unknown, and its two
+snapshots are the states of the success and failure paths. A test of the result, `(eq|ne T %R C)`, gives each arm its
+state. `C` is the constant 0 for `(success zero)`. For `(success arg K)` it is the same constant, or the same register,
+as the call's argument `K`. `fread(h, 1, 4, f) == 3` is not a success test, so the fourth byte stays unwritten
+(`success/fread_wrong_count.cpp`).
+
+`&&` and `||` lower to a register set in an arm, so a register keeps the success flags it implies (`implies:%R`). A
+constant 0 implies anything, being never nonzero. A value set where a success flag is 1 implies that flag. A join
+keeps the flags both sides imply, and a constant-0 side gives way. The then arm of a test of the register gets each
+implied flag's success state. `fread(h, 1, n, f) == n && h[0] == 1` is checked, while the same read after `||`
+(`success/fread_or.cpp`) or with the result unused (`success/fread_unchecked.cpp`) is `uninitialized`. Any change to
+the snapshots' bytes drops them, as for a guard flag's object.
+
 ### Variadic calls (`scripts/pathb-stdio.effects`)
 
 A variadic callee has a closed summary whose last argument is `(variadic)`, and whose fixed arguments are
@@ -1386,6 +1412,13 @@ another loaded source, the loan stays as it is: only which object it names is ch
 the pointer at an into effect's destination must be the one it names (`contract-into-mismatch`), and storing it there
 is not `contract-escape`. An init argument's reference members may be stored, to what its into effects name; those of
 any other argument region are never rebound.
+
+A loaded source may be exact, `(loaded K OFF exact)`: the pointer itself, not moved within its object. This is like
+`__single` in Clang's `-fbounds-safety` or Checked C's `_Ptr<T>`. The body's pointer must carry the loaded region's
+loan, not a view of it that pointer arithmetic made (`summaries/loaded_moved_exact.ir`). The caller keeps the pointer
+it stored as it is, so it need not point into a local array (`members/exact_single.cpp`). A moved source makes it a
+ranged view, which needs one. Inference makes every loaded source of a verified summary exact if the body still
+verifies (`summaries/loaded_moved.ir` does not).
 
 Summary inference tries a loaded result for each pointer member of each argument, after the from-arg and owned
 sources. It tries into effects for a function returning no pointer whose body does not verify otherwise: every

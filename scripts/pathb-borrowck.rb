@@ -464,7 +464,12 @@ class BorrowCallEffects
     uses_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'uses' }
     # (held K OFF MODE): the callee reaches the object a reference member of argument K refers to (see below).
     held_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'held' }
-    alias_forms -= into_forms + uses_forms + held_forms
+    # (success zero), (success arg K): the call succeeded when its integer result is 0, or equals argument K (an int
+    # value argument): its init and counted-init effects hold only then (stat, fread; see apply_call).
+    success_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'success' }
+    alias_forms -= into_forms + uses_forms + held_forms + success_forms
+    raise bad, 'success contract form' unless success_forms.length <= 1 &&
+      success_forms.all? { |g| g == ['success', 'zero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
     # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
     external_result = alias_forms == [['external']]
     if external_result
@@ -530,7 +535,9 @@ class BorrowCallEffects
     # KIND) is a range of argument K; (owned K KIND) is memory argument K owns (see below), and its KIND may be addr, a
     # loan that grants no access; (loaded K OFF) is the object that the pointer stored at byte OFF of argument K points
     # into (the element an iterator holds a pointer to). A loaded source takes no loan: the pointer keeps its own.
+    # (loaded K OFF exact): the pointer itself, not moved within its object (a single object's pointer).
     loaded_source = lambda do |form|
+      raise bad, 'loaded source form' unless form.length == 3 || (form.length == 4 && form[3] == 'exact')
       index = layouts.number(form[1])
       offset = layouts.number(form[2])
       source = args[index]
@@ -538,12 +545,12 @@ class BorrowCallEffects
              (layouts.field_type(source[1], [])[:pointers].include?(offset) || layouts.pointer_type(source[1], offset))
         raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
       end
-      {arg: index, offset: offset, width: 0, loaded: true}
+      {arg: index, offset: offset, width: 0, loaded: true, exact: form.length == 4}
     end
     if alias_result
       alias_result = alias_forms.map do |form|
         owned = form.is_a?(Array) && form[0] == 'owned'
-        if form.is_a?(Array) && form[0] == 'loaded' && form.length == 3 && result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+        if form.is_a?(Array) && form[0] == 'loaded' && [3, 4].include?(form.length) && result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
           raise refused, 'a loaded result has no other source' unless alias_forms.length == 1
           next loaded_source.call(form)
         end
@@ -655,7 +662,13 @@ class BorrowCallEffects
         end
       end
     end
-    [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, open: f[5] == ['open'], external: external_result, unknown: unknown_result,
+    success = success_forms[0] && (success_forms[0][1] == 'zero' ? {kind: 'zero'} : {kind: 'arg', arg: layouts.number(success_forms[0][2])})
+    if success
+      raise refused, 'success contracts require an integer result' unless STRING_COUNTS.include?(result)
+      k = success[:arg]
+      raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
+    end
+    [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
             throws: bh(f[3]) == 'may-throw', variadic: variadic}]
   end
 
@@ -1088,7 +1101,7 @@ class LocalLifetime
       raise BorrowRefused, 'into effects require an init or write argument' unless dest && %w[init write].include?(dest[:mode])
       raise BorrowRefused, 'into effects require a source argument region' unless src
       if t[:source][:loaded]
-        @into_loaded << [dest[:name], t[:offset], src[:name] + '@' + t[:source][:offset].to_s]
+        @into_loaded << [dest[:name], t[:offset], src[:name] + '@' + t[:source][:offset].to_s, nil, t[:source][:exact]]
       else
         @into_loaded << [dest[:name], t[:offset], src[:name], t[:source][:offset]]
       end
@@ -1138,9 +1151,9 @@ class LocalLifetime
     end
     # (into K OFF (loaded J OFF2)): on every return the pointer at OFF of argument K is the one argument J held at OFF2
     # on entry, anywhere in its object (see loaded regions in contract_regions).
-    @into_loaded.each do |dest, off, name, at|
+    @into_loaded.each do |dest, off, name, at, exact|
       values = state[pointer_key(dest, off, 8)] || []
-      next unless values.empty? || values.any? { |p| !into_value?(p, name, at) }
+      next unless values.empty? || values.any? { |p| !into_value?(p, name, at, exact) }
       diagnostic('contract-into-mismatch', dest)
       @into_mismatch << [dest, off] if @report && !@into_mismatch.include?([dest, off])
     end
@@ -1149,13 +1162,14 @@ class LocalLifetime
   # True when pointer P may be stored at byte OFF of argument region ROOT: external memory, or the pointer that an
   # (into ...) effect of the summary puts there.
   def escape_ok?(root, off, p)
-    p == 'external' || @into_loaded.any? { |dest, o, name, at| dest == root && o == off && into_value?(p, name, at) }
+    p == 'external' || @into_loaded.any? { |dest, o, name, at, exact| dest == root && o == off && into_value?(p, name, at, exact) }
   end
 
   # An into effect's pointer: anywhere in the loaded region NAME (AT nil), or exactly the address AT of argument region
-  # NAME, through its own loan (the caller lends that place, see the implicit loans of a call).
-  def into_value?(p, name, at)
-    return storage(p) == name if at.nil?
+  # NAME, through its own loan (the caller lends that place, see the implicit loans of a call). An exact loaded source
+  # is the stored pointer itself: its loan, not a view of it that pointer arithmetic made.
+  def into_value?(p, name, at, exact = false)
+    return (exact ? p == 'loan:' + name : storage(p) == name) if at.nil?
     return false if ranged?(p)
     a = address(p)
     a && a[0] == name && a[1] == at && a[2] == name
@@ -1179,7 +1193,7 @@ class LocalLifetime
     if sources.length == 1 && sources[0][:loaded]
       # A loaded result: the pointer stored at the source on entry, anywhere in its object.
       name = regions[0] + '@' + sources[0][:offset].to_s
-      refs.each { |p| diagnostic('contract-return-mismatch', regions[0]) unless storage(p) == name }
+      refs.each { |p| diagnostic('contract-return-mismatch', regions[0]) unless into_value?(p, name, nil, sources[0][:exact]) }
       return
     end
     refs.each do |p|
@@ -1712,7 +1726,9 @@ class LocalLifetime
   # objects' entries drops the kept ones (guard_shadow_keep). Which objects a flag keeps affects only precision: the
   # kept entries are those of the paths with that value whichever they are.
   def guard_flags_setup(f)
-    @guard_flags = {} # F => [slot ...]
+    @guard_flags = {} # F => [slot ...]; a success flag succ:%R has none (success_record)
+    @success_calls = {} # %R => [the call, its contract's success condition]
+    @success_keys = {}
     @lets = {}
     flags = {}
     bad = {}
@@ -1728,6 +1744,11 @@ class LocalLifetime
           end
         when 'let'
           @lets[x[1]] = x[3] if x.length == 4 && x[1].is_a?(String)
+          if x.length == 4 && x[1].is_a?(String) && bh(x[3]) == 'call' && x[3][2].is_a?(IRSym) && x[3][2].sig == '&' &&
+             (c = @call_effects.lookup(x[3][2].name)) && c[:success]
+            @success_calls[x[1]] = [x[3], c[:success]]
+            @guard_flags['succ:' + x[1]] = []
+          end
         when 'if'
           arm = x.find { |y| y.is_a?(Array) && bh(y) == 'then' }
           body = arm ? arm.drop(1) : []
@@ -1780,6 +1801,7 @@ class LocalLifetime
 
   # The entries of a guard flag's objects: their storage's bytes and pointers, and the drop flags of their slots.
   def guard_object_keys(flag, state)
+    return @success_keys[flag] || [] if flag.start_with?('succ:')
     roots = @guard_flags[flag]
     pre = roots.flat_map { |root| ['byte:' + @slot_info[root][0].to_s + ':', 'pointer:' + @slot_info[root][0].to_s + ':'] }
     drops = @drops.select { |_, d| roots.include?(d[:root]) }.keys.map { |id| drop_key(id) }
@@ -1809,7 +1831,7 @@ class LocalLifetime
     @guard_flags.each_key do |flag|
       shadows = %w[0 1].map { |v| [v, guard_snapshot(flag, v, old), guard_snapshot(flag, v, edge)] }
       guard_shadow_drop(flag, merged)
-      next if (merged['flag:' + flag] || ['?']).length == 1 # a single value: X's entries are those of its paths
+      next if [['0'], ['1']].include?(merged['flag:' + flag]) # one value: X's entries are those of its paths
       shadows.each do |v, a, b|
         next if a == :top || b == :top || (a.nil? && b.nil?)
         a ||= b
@@ -1829,13 +1851,72 @@ class LocalLifetime
     snap.each { |k, a| state[k] = a } if snap.is_a?(Hash)
   end
 
+  # The result register R of a success call (apply_call): its flag succ:R is unknown, and the states of the paths where
+  # the call succeeded and failed are kept as the flag's two snapshots, for the arms of a test of R (success_test).
+  def success_record(reg, state)
+    flag = 'succ:' + reg
+    keys = (@success_keys[flag] ||= [])
+    @success_pending.each_key { |k| keys << k unless keys.include?(k) }
+    guard_shadow_drop(flag, state)
+    state['flag:' + flag] = ['?']
+    state['guard0:' + flag] = ['on']
+    state['guard1:' + flag] = ['on']
+    keys.each do |k|
+      state["guard0:#{flag}:#{k}"] = state[k] || ['unknown']
+      state["guard1:#{flag}:#{k}"] = @success_pending[k] || state[k] || ['unknown']
+    end
+    (@shadow_fresh ||= []) << flag
+  end
+
+  # implies:%R, for a register a let or set gives a value: the success flags that are 1 wherever it is nonzero. A
+  # constant 0 is never nonzero (#false); any other value implies the flags that are 1 where it is set. A join keeps
+  # those both sides imply, a #false side giving way (join_states).
+  def success_implies(x, state)
+    key = 'implies:' + x[1]
+    if bh(x[-1]) == 'const' && constant_count(x[-1]) == 0
+      state[key] = ['#false']
+    else
+      flags = @guard_flags.keys.select { |g| g.start_with?('succ:') && state['flag:' + g] == ['1'] }
+      flags.empty? ? state.delete(key) : state[key] = flags
+    end
+  end
+
+  def join_implies(old, edge, merged)
+    (old.keys | edge.keys).each do |k|
+      next unless k.start_with?('implies:')
+      a = old[k]
+      b = edge[k]
+      r = a == ['#false'] ? b : b == ['#false'] ? a : (a && b ? a & b : nil)
+      r.nil? || r.empty? ? merged.delete(k) : merged[k] = r
+    end
+  end
+
   # A statement that changes X's entries makes the snapshots stale: drop them.
   def guard_shadow_keep(before, after)
     @guard_flags.each_key do |flag|
       next unless after['guard0:' + flag] || after['guard1:' + flag]
+      next if @shadow_fresh && @shadow_fresh.include?(flag)
       keys = guard_object_keys(flag, before) | guard_object_keys(flag, after)
       guard_shadow_drop(flag, after) if keys.any? { |k| before[k] != after[k] }
     end
+  end
+
+  # A test of a success call's result (success_record): [its flag, whether the condition holds on success], or nil.
+  # (eq|ne T %R C): C is 0 for (success zero); for (success arg K), the same constant or register as the call's
+  # argument K.
+  def success_test(reg)
+    e = reg.is_a?(String) && @lets[reg]
+    return nil unless e && %w[eq ne].include?(bh(e)) && e.length == 4
+    r, o = @success_calls.key?(e[2]) ? [e[2], e[3]] : [e[3], e[2]]
+    return nil unless r.is_a?(String) && @success_calls.key?(r)
+    call, cond = @success_calls[r]
+    ok = if cond[:kind] == 'zero'
+           constant_count(o) == 0
+         else
+           arg = call.drop(3)[cond[:arg]]
+           (constant_count(o) && constant_count(o) == constant_count(arg)) || (o.is_a?(String) && o == arg)
+         end
+    ok ? ['succ:' + r, bh(e) == 'eq'] : nil
   end
 
   # The guard flag a condition register tests against zero, or nil: (ne int (load int $F) (const int 0)).
@@ -1884,6 +1965,13 @@ class LocalLifetime
             # Each arm of a guard flag's test knows its value (guard_flags_setup).
             a = node(['assume-flag', flag, '1'], [a])
             b = node(['assume-flag', flag, '0'], [b])
+          elsif (t = success_test(x[1]))
+            # Each arm of a test of a success call's result knows whether the call succeeded.
+            a = node(['assume-flag', t[0], t[1] ? '1' : '0'], [a])
+            b = node(['assume-flag', t[0], t[1] ? '0' : '1'], [b])
+          elsif !@success_calls.empty? && x[1].is_a?(String)
+            # A register that is nonzero only where calls succeeded (&&: success_implies) tells its then arm so.
+            a = node(['assume-implied', x[1]], [a])
           end
           follow = node(['condition', x[1]], [a, b])
         end
@@ -2734,7 +2822,25 @@ class LocalLifetime
     x[2].to_i
   end
 
+  # A call whose contract has a success condition ((success zero), (success arg K)): its init effects hold only when
+  # it succeeded. The bytes they initialized are put back as they were before the call (the failure state), and the
+  # initialized ones kept aside (@success_pending), for the register that takes the result (success_record).
   def apply_call(x, state, returned_id = nil)
+    summary = x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&' && @call_effects.lookup(x[2].name)
+    return apply_call_effects(x, state, returned_id) unless summary && summary[:success]
+    before = state.select { |k, _| k.start_with?('byte:') }
+    result = apply_call_effects(x, state, returned_id)
+    pending = {}
+    state.keys.each do |k|
+      next unless k.start_with?('byte:') && state[k] == ['initialized'] && before[k] != ['initialized']
+      pending[k] = state[k]
+      before.key?(k) ? state[k] = before[k] : state.delete(k)
+    end
+    @success_pending = pending
+    result
+  end
+
+  def apply_call_effects(x, state, returned_id = nil)
     unless x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
       raise BorrowRefused, 'contracted calls require direct function symbols'
     end
@@ -3005,7 +3111,7 @@ class LocalLifetime
     # A loaded source is the pointer an argument holds before the call (an iterator's, which its operator++ moves).
     loaded = {}
     ((summary[:alias] || []) + summary[:into].map { |t| t[:source] }).each do |a|
-      loaded[a.object_id] = loaded_values(resolved[a[:arg]], a[:offset], state) if a[:loaded]
+      loaded[a.object_id] = loaded_values(resolved[a[:arg]], a[:offset], state, a[:exact]) if a[:loaded]
     end
     summary[:uses].each { |a| use_held(resolved[a[:arg]], a[:offset], state) }
     resolved.each do |mode, ty, places, deep|
@@ -3131,7 +3237,7 @@ class LocalLifetime
 
   # The pointers held at byte OFF of a call argument (RESOLVED, an entry of apply_call's), each moved within its object:
   # a loaded source's provenance. A pointer loaded from memory the checker does not track (external or owned) is unknown.
-  def loaded_values(resolved, off, state)
+  def loaded_values(resolved, off, state, exact = false)
     return ['unknown'] if resolved[4]
     # The pointer a load of it would give: an external field's is external memory, a reference member's of an argument
     # region its held region's loan, an owned object's (a string's) its owned memory.
@@ -3139,7 +3245,7 @@ class LocalLifetime
       root, at = src[1], src[2] + off
       next ['external'] if external_field?(root, at)
       held_values(root, at, state) || owned_field(root) || ['unknown']
-    end.map { |p| moved(p) }.uniq.sort
+    end.map { |p| exact ? p : moved(p) }.uniq.sort
   end
 
   # (uses K OFF): the pointers held at byte OFF of a call argument are used as values (compared), so they must not
@@ -3363,6 +3469,9 @@ class LocalLifetime
       return drop_event(x, state)
     when 'assume-flag'
       guard_assume(x[1], x[2], state)
+    when 'assume-implied'
+      flags = state['implies:' + x[1]]
+      flags.each { |flag| guard_assume(flag, '1', state) } if flags && flags != ['#false']
     when 'join', 'unreachable', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer'
       # Locations are preserved in input; diagnostics currently identify functions and slots. The exception states of
       # the tables mode are read when the CFG is built (eh_tables_setup).
@@ -3420,9 +3529,13 @@ class LocalLifetime
     when 'let', 'set'
       # (set %N OPERAND) reassigns a register its (let ...) typed.
       borrow_scalar_type!(x[2]) if x.length == 4
+      @success_pending = nil
       v = value(x[-1], state)
       raise BadIR, 'register destination' unless x[1].is_a?(String) && x[1].start_with?('%')
       state['value:' + x[1]] = v
+      success_record(x[1], state) if @success_pending && bh(x) == 'let' && @success_calls.key?(x[1])
+      @success_pending = nil
+      success_implies(x, state) unless @success_calls.empty?
     when 'store', 'zero-fill'
       if bh(x) == 'store' && x[2].is_a?(IRSym) && x[2].sig == '$' && @guard_flags.key?(x[2].name)
         state['flag:' + x[2].name] = [x[3][2]] # a constant 0 or 1 (guard_flags_setup)
@@ -3573,6 +3686,7 @@ class LocalLifetime
     old.each { |k, a| merged[k] = join_values(k, a, edge[k] || ['unknown']) }
     edge.each { |k, b| merged[k] = join_values(k, ['unknown'], b) unless old.key?(k) }
     guard_shadow_join(old, edge, merged) unless @guard_flags.empty?
+    join_implies(old, edge, merged) unless @success_calls.empty?
     merged
   end
 
@@ -3670,6 +3784,7 @@ class LocalLifetime
     until pending.empty?
       rpo.each do |id|
         next unless pending.delete(id)
+        @shadow_fresh = nil
         out = transfer(@nodes[id][0], incoming[id].dup)
         guard_shadow_keep(incoming[id], out) unless @guard_flags.empty?
         @nodes[id][1].each do |succ|
@@ -3952,6 +4067,27 @@ class SummaryInference
 
   # A read or write argument whose bytes the verified body never accessed becomes addr, the weaker effect, if the body still
   # verifies with it: its callers then need not initialize what they pass (an address taken by std::addressof).
+  # A summary whose loaded sources all verify as exact, (loaded K OFF exact): the body returns or stores the pointer
+  # it loaded, not one it moved, so a caller keeps that pointer as it is (it need not point into an array). Checked
+  # again with every loaded source exact; else the summary stays as it was.
+  def exact_loaded(f, name, form)
+    exact = lambda { |src| bh(src) == 'loaded' && src.length == 3 ? src + ['exact'] : src }
+    returns = form[2].each_with_index.map do |g, i|
+      next g if i < 2 || !g.is_a?(Array)
+      bh(g) == 'into' && g.length == 4 ? g[0, 3] + [exact.call(g[3])] : exact.call(g)
+    end
+    return form if returns == form[2]
+    candidate = form.dup
+    candidate[2] = returns
+    begin
+      verified = LocalLifetime.new(f, @infer_loan_ends, @layouts, @effects.with(name, candidate), @abi_sizes)
+      verified.run
+    rescue BorrowRefused, BadIR
+      return form
+    end
+    verified.errors.empty? ? candidate : form
+  end
+
   def address_only(f, name, slots, form, checker)
     args = form[6].drop(1)
     weaker = args.each_with_index.map do |(mode, ty), i|
@@ -4079,7 +4215,7 @@ class SummaryInference
         form[3] = [checker.throws ? 'may-throw' : 'nothrow']
         form, checker = held_narrow(f, name, slots, form, checker)
         return nil unless form
-        return address_only(f, name, slots, form, checker)
+        return exact_loaded(f, name, address_only(f, name, slots, form, checker))
       end
       # Into effects whose destination held another pointer (a member the body sets otherwise, a string's buffer
       # pointer) are dropped, and the rest tried again.
@@ -4165,7 +4301,7 @@ def system_effects_instance(templates, f)
     loaded = []
     t[:returns].each do |r|
       r = r[3] if bh(r) == 'into' && r.length == 4
-      loaded << r[1].to_i if bh(r) == 'loaded' && r.length == 3 && r[1].is_a?(String)
+      loaded << r[1].to_i if bh(r) == 'loaded' && [3, 4].include?(r.length) && r[1].is_a?(String)
     end
     first = params.index { |p| bh(p) == 'param' }
     first_pointee = nil

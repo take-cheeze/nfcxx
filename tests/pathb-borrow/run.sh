@@ -124,6 +124,25 @@ for src in tests/pathb-borrow/variadic/*.cpp; do
     pass=$((pass + 1))
   done
 done
+# Success conditions ((success zero), (success arg K)): fread's and stat's outputs are initialized only where a test
+# of the result says the call succeeded.
+for src in tests/pathb-borrow/success/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir"
+  for options in "" "--infer-loan-ends"; do
+    want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+    rc=0
+    scripts/mrb.rb scripts/pathb-borrowck.rb --effects scripts/pathb-stdio.effects --effects scripts/pathb-libc.effects \
+      --effects scripts/pathb-string.effects --infer-summaries --emitted-only $options "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+    if [ "$rc" != "$want" ] || ! grep -Fq -- "$pattern" "$tmp/out"; then
+      echo "FAIL $src (${options:-explicit}): expected exit $want, got $rc"
+      cat "$tmp/out"
+      exit 1
+    fi
+    scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/source.ir" > /dev/null
+    echo "ok   $src (${options:-explicit})"
+    pass=$((pass + 1))
+  done
+done
 # Inference is opt-in: compare each fixture with exact expectations in both modes.
 for src in tests/pathb-borrow/inferred/*.ir; do
   for mode in explicit inferred; do

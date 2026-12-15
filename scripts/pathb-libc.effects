@@ -71,3 +71,8 @@
 (call-effects "dlsym" (returns (ptr void) (external)) (nothrow) (noescape) (open) (args (external void) (cstr char)))
 (call-effects "dlerror" (returns (ptr char) (external)) (nothrow) (noescape) (open) (args))
 (call-effects "dlclose" (returns int) (nothrow) (noescape) (open) (args (external void)))
+; stat, lstat and fstat fill the struct when they return 0 (success zero); on failure its bytes are as they were, so
+; a read of them is checked under a test of the result (dropped in a module without the stat layout).
+(call-effects "stat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (cstr char) (init (struct "stat"))))
+(call-effects "lstat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (cstr char) (init (struct "stat"))))
+(call-effects "fstat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (value int) (init (struct "stat"))))

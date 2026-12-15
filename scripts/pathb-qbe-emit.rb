@@ -611,7 +611,12 @@ class BorrowCallEffects
       into_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'into' }
       uses_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'uses' }
       held_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'held' }
-      alias_forms -= into_forms + uses_forms + held_forms
+      # (success zero), (success arg K): the call succeeded when its integer result is 0, or equals argument K (an int
+      # value argument): its init and counted-init effects hold only then (stat, fread; see apply_call).
+      success_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'success' }
+      alias_forms -= into_forms + uses_forms + held_forms + success_forms
+      raise bad, 'success contract form' unless success_forms.length <= 1 &&
+        success_forms.all? { |g| g == ['success', 'zero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
       # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
       external_result = alias_forms == [['external']]
       if external_result
@@ -676,7 +681,9 @@ class BorrowCallEffects
       # KIND) is a range of argument K; (owned K KIND) is memory argument K owns (see below), and its KIND may be addr, a
       # loan that grants no access; (loaded K OFF) is the object that the pointer stored at byte OFF of argument K points
       # into (the element an iterator holds a pointer to). A loaded source takes no loan: the pointer keeps its own.
+      # (loaded K OFF exact): the pointer itself, not moved within its object (a single object's pointer).
       loaded_source = lambda do |form|
+        raise bad, 'loaded source form' unless form.length == 3 || (form.length == 4 && form[3] == 'exact')
         index = layouts.number(form[1])
         offset = layouts.number(form[2])
         source = args[index]
@@ -684,12 +691,12 @@ class BorrowCallEffects
                (layouts.field_type(source[1], [])[:pointers].include?(offset) || layouts.pointer_type(source[1], offset))
           raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
         end
-        {arg: index, offset: offset, width: 0, loaded: true}
+        {arg: index, offset: offset, width: 0, loaded: true, exact: form.length == 4}
       end
       if alias_result
         alias_result = alias_forms.map do |form|
           owned = form.is_a?(Array) && form[0] == 'owned'
-          if form.is_a?(Array) && form[0] == 'loaded' && form.length == 3 && result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+          if form.is_a?(Array) && form[0] == 'loaded' && [3, 4].include?(form.length) && result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
             raise refused, 'a loaded result has no other source' unless alias_forms.length == 1
             next loaded_source.call(form)
           end
