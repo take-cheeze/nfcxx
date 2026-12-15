@@ -16356,7 +16356,7 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       if (tag == MRBBC_RANGE || tag == MRBBC_BIG || tag == MRBBC_MATCH || from->is_struct)
         mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
       ans = tag == MRBBC_ARY || tag == MRBBC_HASH || tag == MRBBC_STR || tag == MRBBC_SYM || tag == MRBBC_INT || is_set(&roots[0]);
-    } else if (strcmp(key, "force_encoding") == 0)
+    } else if (strcmp(key, "force_encoding") == 0 || strcmp(key, "b") == 0)  /* String's builtins */
       ans = tag_of(&roots[0]) == MRBBC_STR;
     else if (tag_of(&roots[0]) == MRBBC_HASH &&
              (strcmp(key, "string") == 0 || strcmp(key, "parameters") == 0))
@@ -17228,8 +17228,8 @@ static void ary_all(MV *dst, const MV *recv, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
-/* Hash#each_key and Hash#each_value { |x| ... }: the block gets each key (or value) in insertion order, from a count taken
- * first; the result is the Hash */
+/* Hash#each_key and Hash#each_value { |x| ... } (or &:name): the block gets each key (or value) in insertion order, from a
+ * count taken first; the result is the Hash */
 static void hash_each_side(MV *dst, const MV *recv, const MV *blk, int values) {
   MV roots[6];
   MrbbcGCFrame frame;
@@ -17625,7 +17625,8 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     mrbbc_gc_leave(&f2);
     return;
   }
-  if ((method == MRBBC_I_EACH_KEY || method == MRBBC_I_EACH_VALUE) && tag_of(recv) == MRBBC_HASH && tag_of(blk) == MRBBC_BLK) {
+  if ((method == MRBBC_I_EACH_KEY || method == MRBBC_I_EACH_VALUE) && tag_of(recv) == MRBBC_HASH &&
+      (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
     hash_each_side(dst, recv, blk, method == MRBBC_I_EACH_VALUE);
     return;
   }
