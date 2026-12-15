@@ -128,4 +128,15 @@ if $nfcxx -fborrowck "$cases/vector_iter_invalidate.cpp" -o "$tmp/vii" 2>"$tmp/e
 elif grep -q 'loan-conflict: xs (&.*5beginEv' "$tmp/err"; then ok "a push_back inside a range-based for over the vector fails the build"
 else bad "vector_iter_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
 
+# 18. Reference members and [[nfcxx::external]] fields (docs/notes/pathb-borrowck.md, "Reference members", "External
+#     fields"): methods that reach what their object's reference members refer to, and a method dereferencing an external
+#     field, are checked in full; a local's address stored into an external field fails the build.
+if $nfcxx -fborrowck "$cases/members_ok.cpp" -o "$tmp/mem" 2>"$tmp/err" && "$tmp/mem"; then
+  if grep -q 'borrow check not run' "$tmp/err"; then bad "reference members and external fields: refused by the gate"; cat "$tmp/err"
+  else ok "reference members and an external field are checked"; fi
+else bad "members_ok.cpp did not build and run"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck "$cases/members_external_local.cpp" -o "$tmp/mel" 2>"$tmp/err"; then bad "a local address in an external field was built"
+elif grep -q 'external-field: v' "$tmp/err"; then ok "a local address stored into an external field fails the build"
+else bad "members_external_local.cpp: no diagnostic"; cat "$tmp/err"; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

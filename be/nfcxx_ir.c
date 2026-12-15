@@ -1392,6 +1392,25 @@ typedef struct ir_layout_ent {
 
 static int ir_is_base_storage(a_class_type_supplement_ptr extra, a_field_ptr f);
 
+/* The marks the borrow checker reads beside a record (docs/notes/pathb-borrowck.md, "External fields" and "Reference
+   members"): (borrow-external (struct "N") OFF) for a pointer field marked [[nfcxx::external]], also as a member of a
+   union field (whose members lie at its offset), and (borrow-held (struct "N") OFF) for a reference member. */
+static char *ir_layout_marks(const char *name, a_type_ptr ft, unsigned long long off, int external, char *marks)
+{
+  a_type_ptr s = skip_typerefs(ft);
+  if (s->kind == tk_pointer) {
+    if (s->variant.pointer.is_reference) return ir_fmt("%s(borrow-held %s %llu)\n", marks, name, off);
+    if (external) return ir_fmt("%s(borrow-external %s %llu)\n", marks, name, off);
+    return marks;
+  }
+  if (s->kind == tk_union) {
+    a_field_ptr m;
+    for (m = s->variant.class_struct_union.field_list; m != NULL; m = m->next)
+      if (!m->is_bit_field) marks = ir_layout_marks(name, m->type, off + (unsigned long long)m->offset, m->nfcxx_external, marks);
+  }
+  return marks;
+}
+
 /* Add the record of struct s, or return 0 when it has none. A non-virtual direct base that takes bytes is a field named
    <baseN> at its offset, with its own record, as any struct field; an empty base takes no bytes and is not listed. A
    union is a (union-of ...) field (ir_layout_field_type), named <unionN> when it is anonymous: the checker requires
@@ -1402,7 +1421,7 @@ static int ir_is_base_storage(a_class_type_supplement_ptr extra, a_field_ptr f);
 static int ir_layout_record(a_type_ptr s)
 {
   a_class_type_supplement_ptr extra = s->variant.class_struct_union.extra_info;
-  char *name = ir_capture_type(s, 1), *fields = (char *)"", *ft;
+  char *name = ir_capture_type(s, 1), *fields = (char *)"", *ft, *marks = (char *)"";
   char *deps[256];
   ir_layout_ent ents[256];
   int ndeps = 0, nents = 0, nbase = 0, nunion = 0, i, j;
@@ -1447,6 +1466,7 @@ static int ir_layout_record(a_type_ptr s)
     ents[nents].name = fname;
     ents[nents].type = ft;
     nents++;
+    if (!ir_is_base_storage(extra, f)) marks = ir_layout_marks(name, f->type, off, f->nfcxx_external, marks);
     if (!ir_layout_deps(f->type, deps, &ndeps)) return 0;
   }
   /* Base storage comes out of declaration order: the fields are listed by offset. */
@@ -1469,7 +1489,7 @@ static int ir_layout_record(a_type_ptr s)
   }
   r = &ir_layout_recs[ir_layout_n++];
   r->name = name;
-  r->text = ir_fmt("(borrow-layout %s %llu %llu%s)\n", name, size, align, fields);
+  r->text = ir_fmt("(borrow-layout %s %llu %llu%s)\n%s", name, size, align, fields, marks);
   r->ndeps = ndeps;
   r->deps = (char **)malloc((size_t)(ndeps ? ndeps : 1) * sizeof *r->deps);
   if (r->deps == NULL) abort();

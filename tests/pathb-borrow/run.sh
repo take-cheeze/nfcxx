@@ -62,6 +62,51 @@ for src in tests/pathb-borrow/emitted/*.cpp; do
     pass=$((pass + 1))
   done
 done
+# Reference members and external fields (docs/notes/pathb-borrowck.md, "Reference members", "External fields"): lowered
+# C++ checked as the build gate checks it (the runtime, libc, string, heap, stdio, container and stdlib effects). EXIT and
+# DIAG with --emitted-only, ALL the exit without it.
+members_effects="--effects scripts/pathb-runtime.effects --effects scripts/pathb-libc.effects --effects scripts/pathb-string.effects
+  --effects scripts/pathb-heap.effects --effects scripts/pathb-stdio.effects --effects scripts/pathb-containers.effects
+  --effects scripts/pathb-stdlib.effects"
+for src in tests/pathb-borrow/members/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  for options in "--emitted-only" ""; do
+    want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+    [ -n "$options" ] || { want=$(sed -n 's,^// ALL: ,,p' "$src"); pattern=""; }
+    rc=0
+    scripts/mrb.rb scripts/pathb-borrowck.rb $options --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+    if [ "$rc" != "$want" ] || ! grep -Fq -- "$pattern" "$tmp/out"; then
+      echo "FAIL $src (${options:-all functions}): expected exit $want, got $rc"
+      cat "$tmp/out"
+      exit 1
+    fi
+    echo "ok   $src (${options:-all functions})"
+    pass=$((pass + 1))
+  done
+done
+# Declared (held K OFF MODE) and (open) contracts, checked against their bodies (members/held_ok.cpp lowered, with the
+# contracts inference gives it, one made open), are parsed alike by the checker, the QBE emitter and its oracle; a held
+# form with another mode, or naming an argument that is not read or written, is malformed or refused by each.
+decl=tests/pathb-borrow/members/declared.ir
+rc=0; scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$decl" > "$tmp/out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { echo "FAIL $decl: the checker did not accept the declared held and open contracts"; cat "$tmp/out"; exit 1; }
+for emitter in scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  rc=0; scripts/mrb.rb "$emitter" --no-prune "$decl" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" = 0 ] || { echo "FAIL $emitter rejected $decl"; cat "$tmp/out"; exit 1; }
+done
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  for bad in 's/(held 0 0 write)/(held 0 0 modify)/;held contract form' \
+             's/(held 0 0 write)/(held 1 0 write)/;held effects require a read or write argument' \
+             's/(noescape) (open)/(noescape) (ajar)/;closed or open effects'; do
+    rc=0
+    sed "${bad%%;*}" "$decl" > "$tmp/held-bad.ir"
+    opt=--no-prune; [ "$emitter" != scripts/pathb-borrowck.rb ] || opt=--infer-loan-ends
+    scripts/mrb.rb "$emitter" $opt "$tmp/held-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && grep -Fq "${bad#*;}" "$tmp/out" || { echo "FAIL $emitter accepted a malformed contract ($bad)"; cat "$tmp/out"; exit 1; }
+  done
+  echo "ok   $emitter parses held and open contracts"
+  pass=$((pass + 1))
+done
 # Variadic calls: the printf contract (--effects scripts/pathb-stdio.effects) checks each tail argument. Lowered C++;
 # EXIT is the checker's status (3 is a refusal, 1 an error), DIAG a substring of its message.
 for src in tests/pathb-borrow/variadic/*.cpp; do

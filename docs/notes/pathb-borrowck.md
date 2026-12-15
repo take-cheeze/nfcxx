@@ -947,7 +947,6 @@ is read without an access to external memory, so a body that passes a literal to
 closed summary. Constant data holds no state a summary would have to describe
 (`tests/pathb-borrow/summaries/rodata_closed.ir`). A writable global stays external memory.
 
-### Variadic calls (`pathb-stdio.effects`)
 ### Counted writes
 
 Two argument effects describe bytes written through a pointer whose extent is the value of another argument:
@@ -1281,6 +1280,90 @@ its oracle parse them alike. Not covered: iterators of other containers (`std::s
 returns an iterator, which stores an owned pointer into its result buffer (`contract-escape`) and gets no summary.
 A comparison through an iterator held in memory the checker does not track (a heap object) is not checked.
 
+### Reference members
+
+A struct's reference member (`const std::vector<Tok> &t;` in a parser, `Unit &U;` in a code generator) is bound when the
+object is made and never rebound. With `NFCXX_PATHB_BORROW=1` the C++ frontend prints `(borrow-held (struct "N") OFF)`
+beside the struct's record for each one. A method then reaches what the member refers to. Without more, a pointer
+loaded from a member of `*this` has unknown provenance, and such a method gets no summary.
+
+A summary says which reference members a function reaches, and how:
+
+```
+(call-effects "_ZNK6Reader3eofEv" (returns bool (held 0 0 read)) (nothrow) (noescape) (closed)
+  (args (read (struct "Reader"))))
+```
+
+`(held K OFF MODE)`: the object that the reference member at byte OFF of argument K refers to is read (`read`) or
+written (`write`). Argument K must be a `read` or `write` argument whose type has a reference member at OFF, at any
+depth. A member of `const` type is only read.
+
+Under such a summary the object is a region of the body too, named `*%N@OFF`, like an argument's (see "Verified callee
+summaries"). It is the caller's memory, reached through a loan that lasts the whole call, shared for `read` and
+exclusive for `write`. A pointer loaded from the member is that loan. Accesses through it are checked as accesses to an
+argument region are. Its address cannot escape: a store of it into argument memory is `contract-escape`, and a return
+of it is `contract-return-mismatch`. The body never rebinds the member: a store, a copy or a counted write over a
+reference member of argument memory is refused.
+
+The caller checks the access at the call, as it checks an argument of that mode, through the pointer the member holds
+there:
+- a local place: its loan must be live (and exclusive for a write), and its bytes initialized;
+- memory a place owns (a vector's element): its owner's loan must be live, and exclusive for a write;
+- external memory: an access to external memory.
+
+The object takes part in the check for overlapping arguments, so `f(&g, &u)` with `g.U` bound to `u` is refused when
+either is mutated. A member whose pointer the checker does not know is refused: one bound in a constructor (an `init`
+argument), or a member of memory the checker does not track. A `write` call keeps the pointers the object's reference
+members hold, since the callee does not rebind them.
+
+Summary inference offers every reference member of a `read` or `write` argument: `read` for a `const` member, else
+`write`. After a body verifies, the summary keeps the members the body reaches, each `write` only if the body writes
+that object, and is verified again. Fixtures: `tests/pathb-borrow/members/held_*.cpp`, and `declared.ir`, which
+the checker, the QBE emitter and its oracle parse alike.
+
+Not covered: a constructor that binds reference members (its object is an `init` argument, so the member stores
+escape into argument memory); a function that returns a pointer into a member's object; a reference member of a
+member's object (only one level is a region); and a pointer member, which may be null or rebound.
+
+### External fields
+
+`[[nfcxx::external]]` on a pointer member says the member holds external memory only: a garbage-collected object, a
+heap object no local owns. The EDG patch in `3rd/edg` takes the attribute on a nonstatic data member. The frontend
+prints `(borrow-external (struct "N") OFF)` beside the struct's record for the member, also for a member of a union
+member, at the union's offset:
+
+```cpp
+struct Value {
+  unsigned char t;
+  union { int64_t i; double d; [[nfcxx::external]] GCObject *o; };
+};
+```
+
+A pointer loaded from the field is external memory, also from argument memory. So `Value::s()`, which returns
+`reinterpret_cast<String *>(o)`, has the summary `(returns (ptr (struct "String")) (external))`. The checker enforces
+the mark on every write that can reach the field:
+- a pointer stored into the field must be external memory (or null); a local's address is `external-field`, and one of
+  unknown provenance is refused;
+- a copy into the field must come from memory the checker does not track (which holds no local address), from an
+  external field of the source's own type, or carry an external pointer;
+- a counted write (`memcpy`) over the field is refused.
+
+The mark goes by the storage's own type: a buffer of another type cast to the marked struct holds no external field.
+Scalar members of the union (the `int64_t`) can hold no local address either, since a pointer-to-integer conversion is
+refused. Fixtures: `tests/pathb-borrow/members/external_*.cpp`.
+
+### Open summaries
+
+A summary is `(closed)` or `(open)`. `(closed)` promises no access outside the argument regions. `(open)` allows
+accesses to external memory as well: globals, the objects that external pointers reach (`o->gctype` through an external
+field), and `stderr`'s buffer through `fprintf`.
+
+External memory holds no local address (the escape rule), and accesses to it are not tracked, so a caller checks an
+open callee as it checks a closed one. A closed summary's body reports any access to external memory as
+`contract-not-closed`. Summary inference retries such a body as `(open)`. The checker, the QBE emitter and its oracle
+accept both forms. The `closed` in the destructor reasoning under "Throwing calls" concerns local storage only, which an
+open destructor does not touch either.
+
 ## Verified callee summaries
 
 When a module defines a function and also declares `call-effects` for its name, the checker
@@ -1309,7 +1392,7 @@ argument does not track the drop obligations of its caller.
 
 The other promises are checked as follows:
 
-- `closed`: any load or store through external storage, such as a global, is `contract-not-closed`.
+- `closed`: any load or store through external storage, such as a global, is `contract-not-closed` (an `(open)` summary allows it, see "Open summaries").
   Pointer values loaded from argument memory have unknown provenance and are refused when used.
 - `noescape`: storing a local, argument, or loan-derived pointer into argument memory is
   `contract-escape`. Storing a pointer of unknown provenance there is refused. Returning an

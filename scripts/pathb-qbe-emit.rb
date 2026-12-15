@@ -569,8 +569,8 @@ class BorrowCallEffects
       end
       name = f[1].to_s
       raise bad, "duplicate call effects #{name}" if @entries.key?(name)
-      unless %w[nothrow may-throw].include?(f[3].is_a?(Array) ? f[3][0] : nil) && f[3].length == 1 && f[4] == ['noescape'] && f[5] == ['closed']
-        raise refused, 'call contracts require nothrow or may-throw, noescape, and closed effects'
+      unless %w[nothrow may-throw].include?(f[3].is_a?(Array) ? f[3][0] : nil) && f[3].length == 1 && f[4] == ['noescape'] && [['closed'], ['open']].include?(f[5])
+        raise refused, 'call contracts require nothrow or may-throw, noescape, and closed or open effects'
       end
       result = f[2][1]
       # One (from-arg ...) per source the returned pointer may borrow from.
@@ -578,7 +578,8 @@ class BorrowCallEffects
       # (into K OFF SOURCE) forms say where a pointer an argument holds after the call points (see below).
       into_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'into' }
       uses_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'uses' }
-      alias_forms -= into_forms + uses_forms
+      held_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'held' }
+      alias_forms -= into_forms + uses_forms + held_forms
       # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
       external_result = alias_forms == [['external']]
       if external_result
@@ -724,6 +725,15 @@ class BorrowCallEffects
       uses = uses_forms.map do |form|
         raise bad, 'uses contract form' unless form.length == 3
         loaded_source.call(form)
+      end
+      # (held K OFF MODE): the object a reference member of argument K refers to is read or written. The checker
+      # matches OFF against the member marks of its layouts; here the form and its argument are validated.
+      raise refused, 'variadic calls cannot reach reference members' if variadic && !held_forms.empty?
+      held_forms.each do |form|
+        raise bad, 'held contract form' unless form.length == 4 && %w[read write].include?(form[3])
+        layouts.number(form[2])
+        arg = args[layouts.number(form[1])]
+        raise refused, 'held effects require a read or write argument' unless arg && %w[read write].include?(arg[0])
       end
       # Sources in one argument must be disjoint ranges: a call takes a loan of each.
       taken = (alias_result || []) + into.map { |t| t[:source] }
@@ -4153,7 +4163,7 @@ def emit_module(text, do_prune = true, ld_trap = false)
     elsif h == "alias"
       name, target, kind, weak = alias_parts(f)
       mod.out << "#{ALIAS_MARK}#{kind} #{qsym(name)} #{qsym(target)}#{weak ? " weak" : ""}"
-    elsif h != "global" && h != "data" && h != "abi-type" && h != "declare" && h != "x87-thunk" && h != "borrow-layout" && h != "call-effects" &&
+    elsif h != "global" && h != "data" && h != "abi-type" && h != "declare" && h != "x87-thunk" && h != "borrow-layout" && h != "borrow-external" && h != "borrow-held" && h != "call-effects" &&
           h != "producer" &&   # which front end made the IR (docs/notes/pathb-stage2.md, section 1); no code
           h != "sycl-kernel-attr"   # a SYCL kernel's attributes, for the SPIR-V emitter
       raise Refused, "top-level form (#{h || "None"} ...)"
