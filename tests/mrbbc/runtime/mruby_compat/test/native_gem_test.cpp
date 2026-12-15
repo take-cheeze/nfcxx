@@ -454,6 +454,9 @@ static void entry(MV *ret) {
         &seen);
     check(seen.str == 1 && seen.data == 1, "nfcx_each_borrowed reports the borrowed String and the Box's data");
     check(RSTRING_PTR(b) == rom, "the walk leaves a borrowed String in place");
+    /* mruby's NOFREE: a borrowed String's bytes stay valid, so a native may keep a pointer into them (lcf's mapped views) */
+    check(RSTR_NOFREE_P(mrb_str_ptr(b)) && mrb_str_ptr(b)->as.heap.ptr == rom, "a borrowed String is NOFREE");
+    check(!RSTR_NOFREE_P(mrb_str_ptr(mrb_str_new_cstr(&M, "own"))), "a String with its own bytes is not NOFREE");
   }
   {
     mrb_value raw = mrb_obj_value(mrb_obj_alloc(&M, MRB_TT_DATA, box_cls));

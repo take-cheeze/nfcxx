@@ -24198,6 +24198,8 @@ static void borrowed_cb(GCHdr *h, void *p) {
     if (f->domain == w->domain) w->foreign(f->data, w->ctx);
   }
 }
+int mrbbc_str_borrowed(const MV *v) { return tag_of(v) == MRBBC_STR && str_borrowed(str_of(v)); }
+
 void mrbbc_each_borrowed(void (*str)(const char *, long, void *), const void *domain, void (*foreign)(void *, void *),
                          void *ctx) {
   BorrowedWalk w;
@@ -30257,8 +30259,8 @@ static void range_step_values(MV *dst, const MV *rv, const MV *by) {
   rc_push_item(&roots[0], *rv);
   r = (const MRange *)ptr_of(&roots[0]);
   if (tag_of(by) != MRBBC_INT && tag_of(by) != MRBBC_FLT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
-  if (tag_of(by) == MRBBC_INT ? int_of(by) < 0 : flt_of(by) < 0) mrbbc_raise("ArgumentError", "step can't be negative");
-  if (tag_of(by) == MRBBC_INT ? int_of(by) == 0 : flt_of(by) == 0) mrbbc_raise("ArgumentError", "step can't be 0");
+  if (num_double(by) < 0) mrbbc_raise("ArgumentError", "step can't be negative");
+  if (num_double(by) == 0) mrbbc_raise("ArgumentError", "step can't be 0");
   rc_push_item(&roots[1], new_ary_value(0));
   if ((tag_of(&r->first) == MRBBC_INT || tag_of(&r->first) == MRBBC_FLT) &&
       (tag_of(&r->last) == MRBBC_INT || tag_of(&r->last) == MRBBC_FLT)) {
@@ -30270,9 +30272,9 @@ static void range_step_values(MV *dst, const MV *rv, const MV *by) {
         if (v > INT64_MAX - int_of(by) || ary_of(&roots[1])->len >= (1L << 20)) break;
       }
     } else {
-      const double a = tag_of(&r->first) == MRBBC_INT ? (double)int_of(&r->first) : flt_of(&r->first);
-      const double b = tag_of(&r->last) == MRBBC_INT ? (double)int_of(&r->last) : flt_of(&r->last);
-      const double d = tag_of(by) == MRBBC_INT ? (double)int_of(by) : flt_of(by);
+      const double a = num_double(&r->first);
+      const double b = num_double(&r->last);
+      const double d = num_double(by);
       long i;
       /* as CRuby's ruby_float_step: the count first, then a + i * d */
       const double n = floor((b - a) / d + 1e-9);
