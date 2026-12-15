@@ -485,7 +485,8 @@ void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, 
  * caller's C frame (rec, MRBBC_BLK_REC_BYTES, not a root: the collector never marks or frees it), as mrbbc_block would fill a
  * heap one. mrbbc_blk_promote replaces such a record in *blk by a closure of the heap (owning the caller's heap frame, as
  * mrbbc_clo_own_top), for a call that may keep the block; any other block value is left as it is. */
-#define MRBBC_BLK_REC_BYTES 640
+/* (mrb_lower.cpp's blk_rec_bytes has the same sizes) */
+#define MRBBC_BLK_REC_BYTES (sizeof(void *) == 4 ? 320 : 640)
 void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home);
 void mrbbc_blk_promote(MV *blk);
 int mrbbc_blk_fwd_safe(int id, const MV *recv, int kind);

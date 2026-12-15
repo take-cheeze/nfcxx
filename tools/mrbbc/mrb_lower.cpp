@@ -276,7 +276,6 @@ struct PblkState {
   std::map<const mrb::Irep *, std::map<std::size_t, PblkSite>> fwd_sites;  // a second entry's calls that pass its block on
   int entry = -1;                       // the method whose second entry (mrb_m<n>_y) is being lowered
 };
-constexpr std::size_t kBlkRecBytes = 640;  // a record's slot (the runtime's MRBBC_BLK_REC_BYTES)
 // Methods specialized by argument types (spec_call, spec_lower_entries; docs/notes/mrbbc-pathb.md, "Methods specialized by
 // argument types"): a method's entries mrb_m<n>_t<k>, each its body lowered with the type facts (TyK) of its parameters
 // seeded, made for the facts a call site proves of its arguments.
@@ -697,6 +696,8 @@ int g_value_bytes = 8;
 // 64-bit integers of the lowering (a word of the 8-byte layout, the int64 of the 16-byte one) are long_long; long stays the
 // C long that the runtime's prototypes take (counts, statuses, the argc of a method).
 int g_pointer_bytes = 8;
+// A block record's slot: the runtime's MRBBC_BLK_REC_BYTES, a GCHdr and a Clo of the target's pointer size.
+std::size_t blk_rec_bytes() { return g_pointer_bytes == 4 ? 320 : 640; }
 bool g_no_ic = false;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
@@ -12533,8 +12534,10 @@ bool pblk_block(Ctx &c, std::size_t pc, unsigned dst) {
   for (const auto &e : it->second) {
     const PblkSite &s = e.second;
     if (s.block_pc != pc || s.reg != dst) continue;
-    const std::string rec = "pbrec" + std::to_string(pc);
-    c.raw_slots.emplace_back(rec, kBlkRecBytes);
+    // One record per function: a site's BLOCK is the instruction before its call, so no two of them are live at once.
+    const std::string rec = "pbrec";
+    if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == rec; }) == c.raw_slots.end())
+      c.raw_slots.emplace_back(rec, blk_rec_bytes());
     c.line("(eval (call void &\"mrbbc_block_rec\" " + c.reg(dst) + " $\"" + rec + "\" (const long " + num(s.bid) + ") " +
            c.reg(0) + " $\"frame\" $\"frame\"))");
     return true;
