@@ -391,6 +391,9 @@ struct Shared {
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
   // direct_static_prepare: what could subclass a class, or bind a name other than its one definition
   bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
+  bool visibility_all = false;                  // bare private/protected at top level or dynamic visibility call
+  std::set<std::string> visibility_scopes;      // class/module scopes that call bare private/protected/module_function
+  std::set<std::string> visibility_names;       // method names passed as symbols to private/protected/etc.
   std::set<std::string> direct_no_subclass;     // the last name of a superclass or a module (a class of it may have a subclass)
   std::set<std::string> direct_no_bind;         // a name an alias makes
   // The accessors attr_reader, attr_writer and attr_accessor define (attr_methods): a method number whose sh.methods entry
@@ -781,9 +784,11 @@ struct Ctx {
 
 // Objects that do not escape: the hooks of a call site (esc_send_hook, after the lookup) and of a new (esc_new_fast).
 void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n);
+bool esc_has_site(const Ctx &c);
 bool esc_new_fast(Ctx &c, unsigned a, unsigned n, unsigned k);
 // Objects kept on the stack: the hook of a call site (stk_send_hook, after the lookup) and the slot of a new (stk_new_rec).
 void stk_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n, const std::string &argv);
+bool stk_has_site(const Ctx &c);
 std::string stk_new_rec(Ctx &c, unsigned a, unsigned n);
 // Objects a callee makes in its caller's slot: the request of a branch that calls method m (sret_ask)
 std::string sret_ask(Ctx &c, int m, const std::string &name);
@@ -6723,10 +6728,48 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
         case mrb::OP_GETCONST:
           if (sym_at(*irep, in.args[1], in.pc) == "Class") class_const = true;
           break;
-        case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB: {
+        case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB:
+        case mrb::OP_SEND0: case mrb::OP_SSEND0: {
           const std::string name = sym_at(*irep, in.args[1], in.pc);
+          const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+          const unsigned n = zero ? 0 : (in.args[2] & 0x0f), k = zero ? 0 : (in.args[2] >> 4);
           if (disabling.count(name) != 0 && !raising_eval(in, name)) sh.direct_disabled = true;
-          if (name == "new" && in.args[2] != 0) new_with_arg = true;
+          if (name == "new" && !zero && in.args[2] != 0) new_with_arg = true;
+          if (name == "private" || name == "protected" || name == "module_function" || name == "private_class_method") {
+            if (n == 0 && k == 0 && (in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSEND)) {
+              const auto sc = sh.lexical.find(irep);
+              if (sc == sh.lexical.end() || sc->second.empty()) {
+                sh.visibility_all = true;
+              } else {
+                std::string scope = sc->second;
+                for (char &ch : scope) {
+                  if (ch == '|') ch = ':';
+                }
+                sh.visibility_scopes.insert(scope);
+              }
+            } else if (n >= 1 && n < 15 && k == 0) {
+              bool all_syms = true;
+              for (unsigned arg = 1; arg <= n && all_syms; ++arg) {
+                const unsigned reg = in.args[0] + arg;
+                bool found_sym = false;
+                for (std::size_t j = i; j-- > 0 && i - j <= 10;) {
+                  const mrb::Insn &w = insns[j];
+                  if (w.op == mrb::OP_JMP || w.op == mrb::OP_JMPIF || w.op == mrb::OP_JMPNOT || w.op == mrb::OP_JMPNIL ||
+                      w.op == mrb::OP_JMPUW) break;
+                  if (w.args.empty() || w.args[0] != reg) continue;
+                  if (w.op == mrb::OP_LOADSYM) {
+                    sh.visibility_names.insert(sym_at(*irep, w.args[1], w.pc));
+                    found_sym = true;
+                  }
+                  break;
+                }
+                if (!found_sym) all_syms = false;
+              }
+              if (!all_syms) sh.visibility_all = true;
+            } else {
+              sh.visibility_all = true;
+            }
+          }
           break;
         }
         default:
@@ -7471,7 +7514,7 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
   auto bindable = [&](int m) {
     const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
     return sh.accessors.count(m) == 0 && sh.pruned.count(body) == 0 && sh.instance_defs.count(body) != 0 &&
-           arity_takes(*body, n);
+           (n < 0 || arity_takes(*body, n));
   };
   // Ruby's ancestor order per class on the chain: its prepends (last first), the class itself, its includes (last
   // first). Two modules of one segment defining the name is order-ambiguous here (reopened bodies merge unordered),
@@ -7497,10 +7540,36 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
 // The method an explicit receiver's send binds to with no lookup (recv_direct_prepare): unique_method_on, for a name that is
 // not one Ruby calls implicitly private, in a program with no visibility keyword (g_visibility_used), so every def is public
 // and the explicit call finds it as the lookup would.
+// When every class in the program is in g_class_chain (!g_subclass_unknown && !g_chain_unknown_global) and scope's
+// subclasses are all known, return the method m if scope and every subclass of scope resolve name to the exact same m.
+int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
+  if (g_chain_unknown_global || g_subclass_unknown || g_reopened.count(scope) != 0) return -1;
+  if (sh.top.count(name) != 0) return -1;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return -1;
+  for (const int m2 : named->second) {
+    if (m2 < 0 || static_cast<std::size_t>(m2) >= sh.methods.size() || sh.accessors.count(m2) != 0) return -1;
+    const mrb::Irep *b2 = sh.methods[static_cast<std::size_t>(m2)];
+    if (b2 == nullptr || sh.instance_defs.count(b2) == 0) return -1;
+  }
+  const int m = chain_method_on(sh, scope, name, n);
+  if (m < 0) return -1;
+  for (const auto &entry : g_class_chain) {
+    if (entry.first == scope) continue;
+    if (std::find(entry.second.begin(), entry.second.end(), scope) != entry.second.end()) {
+      if (chain_method_on(sh, entry.first, name, n) != m) return -1;
+    }
+  }
+  return m;
+}
+
 int recv_direct_target(const Shared &sh, const std::string &scope, const std::string &name, long n) {
   if (g_visibility_used) return -1;
   if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return -1;
-  return unique_method_on(sh, scope, name, n);
+  const int u = unique_method_on(sh, scope, name, n);
+  if (u >= 0) return u;
+  if (sh.direct_no_subclass.count(last_name_segment(scope)) != 0) return -1;
+  return subclass_uniform_method_on(sh, scope, name, n);
 }
 
 // recv_direct_prepare (--direct-static-sends): the send's binding, for the instruction being lowered (Ctx::recv_pc, new_pc).
@@ -7526,7 +7595,8 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const st
   if (name == "new" && ty_is_cls(rf->second)) {
     if (!g_new_safe) return;
     const std::string &scope = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj - 1) / 2));
-    const int m = unique_method_on(sh, scope, "initialize", n);
+    int m = unique_method_on(sh, scope, "initialize", n);
+    if (m < 0) m = chain_method_on(sh, scope, "initialize", n);
     if (m < 0) return;
     c.new_pc = in.pc;
     c.new_m = m;
@@ -7688,6 +7758,68 @@ bool on_caller_chain(const Shared &sh, const std::string &caller, const std::str
   return std::find(chain.begin(), chain.end(), home) != chain.end();
 }
 
+bool may_inherit(const Shared &sh, const std::string &start, const std::string &owner);
+std::string body_cref(const Shared &sh, const mrb::Irep *body);
+
+int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, const std::string &name) {
+  if (kCoreSuper.count(caller_scope) != 0 || caller_scope == "Object" || caller_scope == "BasicObject" || caller_scope == "Kernel") return -1;
+  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
+  if (sh.top.count(name) != 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return -1;
+  }
+  for (const auto &acc : sh.accessors) {
+    std::string base = acc.second.first;
+    if (!base.empty() && base[0] == '@') base.erase(0, 1);
+    if (acc.second.second ? base + "=" == name : base == name) return -1;
+  }
+  std::vector<std::string> chain;
+  if (!class_chain(sh, caller_scope, chain)) return -1;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return -1;
+  auto home_of = [&](int m) {
+    if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return std::string();
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    if (body == nullptr) return std::string();
+    const auto home = sh.lexical.find(body);
+    if (home == sh.lexical.end()) return std::string();
+    std::string where = home->second;
+    for (char &ch : where) {
+      if (ch == '|') ch = ':';
+    }
+    return where;
+  };
+  int win_m = -1;
+  for (const std::string &cls : chain) {
+    int found = -2;
+    for (const int m : named->second) {
+      if (home_of(m) != cls) continue;
+      if (found != -2) return -1;
+      found = m;
+    }
+    if (found == -2) continue;
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(found)];
+    if (sh.accessors.count(found) != 0 || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
+    win_m = found;
+    break;
+  }
+  if (win_m < 0) return -1;
+  for (const int m2 : named->second) {
+    if (m2 == win_m) continue;
+    if (m2 < 0 || static_cast<std::size_t>(m2) >= sh.methods.size()) return -1;
+    const mrb::Irep *body2 = sh.methods[static_cast<std::size_t>(m2)];
+    if (body2 == nullptr || sh.instance_defs.count(body2) == 0) return -1;
+    const std::string home2 = home_of(m2);
+    if (home2.empty() || home2 == "?") return -1;
+    if (std::find(chain.begin(), chain.end(), home2) != chain.end()) continue;
+    for (const mrb::Irep *mb : sh.module_bodies) {
+      if (body_cref(sh, mb) == home2) return -1;
+    }
+    if (may_inherit(sh, home2, caller_scope)) return -1;
+  }
+  return win_m;
+}
+
 // The method number a self call of name in the caller binds to with no lookup, under the proof given by disabled,
 // no_subclass and no_bind (direct_static_prepare's fields), or -1.
 int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name, bool disabled,
@@ -7737,7 +7869,18 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
     }
   }
   if (sh.dm_id >= 0) ids.insert(sh.dm_id);
-  if (ids.size() != 1) return -1;
+  if (ids.size() != 1) {
+    if (ids.size() > 1 && !sh.direct_disabled) {
+      std::string scope = caller->second;
+      for (char &ch : scope) {
+        if (ch == '|') ch = ':';
+      }
+      int m = subclass_uniform_method_on(sh, scope, name, -1);
+      if (m < 0) m = self_uniform_method_on(sh, scope, name);
+      if (m >= 0) return m;
+    }
+    return -1;
+  }
   const int m = *ids.begin();
   if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || m == sh.dm_id || sh.accessors.count(m) != 0) return -1;
   const mrb::Irep *body = sh.methods[m];
@@ -7748,6 +7891,72 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
   if (home == sh.lexical.end()) return -1;
   if (home->second != caller->second && !on_caller_chain(sh, caller->second, home->second)) return -1;
   return m;
+}
+
+// Multi-arm inline dispatch (owner_call): when a send has no single direct target, but all program definitions of
+// `name` are 2..3 non-module instance methods with known class names and no native/dynamic/alias/accessor/method_missing
+// ambiguity, return (method_id, class_name) sorted with subclasses before superclasses.
+std::vector<std::pair<int, std::string>> owner_call_arms(const Shared &sh, const Ctx &c, SendMode mode,
+                                                         const std::string &name, unsigned n, unsigned k, bool has_blk,
+                                                         bool native) {
+  if (native || g_module_mode || sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return {};
+  if ((mode != SendMode::kDirect && mode != SendMode::kSelf) || has_blk || k != 0 || n == 15) return {};
+  if (mode == SendMode::kDirect && (sh.visibility_all || sh.visibility_names.count(name) != 0)) return {};
+  if (c.kind == Kind::Class || c.kind == Kind::Block) return {};
+  if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return {};
+  if (mruby_builtin_name(name)) return {};
+  if (sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0 || sh.top.count(name) != 0) return {};
+  if (sh.methods_named.count("method_missing") != 0 || sh.native_names.count("method_missing") != 0) return {};
+  if (file_io_read(name)) return {};
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return {};
+  }
+  for (const auto &acc : sh.accessors) {
+    std::string base = acc.second.first;
+    if (!base.empty() && base[0] == '@') base.erase(0, 1);
+    if (acc.second.second ? base + "=" == name : base == name) return {};
+  }
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return {};
+  std::set<int> uniq(named->second.begin(), named->second.end());
+  if (uniq.size() < 2 || uniq.size() > 3) return {};
+  std::vector<std::pair<int, std::string>> arms;
+  std::set<std::string> seen_homes;
+  for (const int m : uniq) {
+    if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return {};
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return {};
+    Params bp;
+    if (!body_params(*body, bp) || bp.kd != 0 || bp.kdict) return {};
+    if (!arity_takes(*body, n)) return {};
+    const auto home_it = sh.lexical.find(body);
+    if (home_it == sh.lexical.end() || home_it->second.empty()) return {};
+    std::string home = home_it->second;
+    for (char &ch : home) {
+      if (ch == '|') ch = ':';
+    }
+    if (home == "?" || kCoreSuper.count(home) != 0 || home == "Object" || home == "BasicObject" || home == "Kernel") return {};
+    if (mode == SendMode::kDirect && sh.visibility_scopes.count(home) != 0) return {};
+    for (const mrb::Irep *mb : sh.module_bodies) {
+      if (body_cref(sh, mb) == home) return {};
+    }
+    if (!seen_homes.insert(home).second) return {};
+    arms.push_back({m, home});
+  }
+  for (std::size_t i = 0; i < arms.size(); ++i) {
+    for (std::size_t j = i + 1; j < arms.size(); ++j) {
+      const bool ij = may_inherit(sh, arms[i].second, arms[j].second);
+      const bool ji = may_inherit(sh, arms[j].second, arms[i].second);
+      if (ij && ji) return {};
+    }
+  }
+  std::sort(arms.begin(), arms.end(), [&](const auto &a, const auto &b) {
+    const bool ab = may_inherit(sh, a.second, b.second);
+    const bool ba = may_inherit(sh, b.second, a.second);
+    if (ab != ba) return ab;
+    return a.first < b.first;
+  });
+  return arms;
 }
 
 int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name) {
@@ -8706,6 +8915,30 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch && direct_m >= 0 && mode != SendMode::kSend && !has_blk && k == 0 && n != 15 &&
       (c.esc == nullptr || !esc_blocked(*c.esc, c.pc)) && !c.fret_meth && !c.fret_acc && c.spec_name != name &&
       emit_inline_call(c, sh, direct_m, name, a, mode == SendMode::kSelf ? 0u : a, n, in)) {
+    emit_unwind_check(c);
+    return;
+  }
+  const std::vector<std::pair<int, std::string>> owner_arms =
+      (dispatch && direct_m < 0 && c.vcall == nullptr && !esc_has_site(c) && !stk_has_site(c) &&
+       !c.fret_meth && !c.fret_acc && c.spec_name != name)
+          ? owner_call_arms(sh, c, mode, name, n, k, has_blk, native)
+          : std::vector<std::pair<int, std::string>>{};
+  if (!owner_arms.empty()) {
+    const CallArgs ca = emit_call_args(c, "argv" + pc, c.reg(a), a, n, k, true);
+    const std::string blk = nil_block(c, "nil" + pc);
+    for (std::size_t i = 0; i < owner_arms.size(); ++i) {
+      const int om = owner_arms[i].first;
+      const std::string &ocls = owner_arms[i].second;
+      const std::string is_a = c.fresh(), hit = c.fresh();
+      c.line("(let " + is_a + " int (call int &\"mrbbc_obj_is_a_name\" " + c.reg(a) + " @\"" +
+             symbol_data(sh, ocls) + "\"))");
+      c.line("(let " + hit + " bool (ne int " + is_a + " (const int 0)))");
+      c.line("(if " + hit + " (then");
+      c.line("  " + sret_ask(c, om, name) + method_call(sh, om, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+      c.line(") (else");
+    }
+    c.line("  (eval (call void &\"mrbbc_no_method\" " + ca.argv + " @\"" + symbol_data(sh, name) + "\"))");
+    for (std::size_t i = 0; i < owner_arms.size(); ++i) c.line("))");
     emit_unwind_check(c);
     return;
   }
@@ -15066,6 +15299,8 @@ EscPlan esc_plan(Shared &sh, const mrb::Irep &irep, Ctx &oc) {
 
 // The hook of a guarded call site (lower_send's dispatch, a self send's), after the lookup gave the method number id: the
 // site's safe bool says whether it is a method that keeps nothing it is passed, prod whether it hands back what it owns.
+bool esc_has_site(const Ctx &c) { return c.esc != nullptr && c.esc->sites.count(c.pc) != 0; }
+
 void esc_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n) {
   if (c.esc == nullptr) return;
   const auto it = c.esc->sites.find(c.pc);
@@ -15537,6 +15772,8 @@ void stk_pre(Ctx &c, std::size_t idx) {
 // The hook of a guarded call site (lower_send's dispatch, a self send's), after the lookup gave the method number id: a
 // method of the site's safe ones keeps the stack objects it is passed, any other gets them escaped (and the argument vector
 // argv the copies).
+bool stk_has_site(const Ctx &c) { return c.stk != nullptr && c.stk->sites.count(c.pc) != 0; }
+
 void stk_send_hook(Ctx &c, const std::string &id, const std::string &name, unsigned a, unsigned n, const std::string &argv) {
   if (c.stk == nullptr) return;
   const auto it = c.stk->sites.find(c.pc);
