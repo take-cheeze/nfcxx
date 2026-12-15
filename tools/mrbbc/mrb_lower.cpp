@@ -5394,7 +5394,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool blk_fallback = zip_fallback || name == "count" || name == "none?" || name == "delete_if" || name == "sort" ||
                             name == "sort!" || name == "each_cons" || name == "each_slice" || name == "step" ||
                             name == "sub" || name == "gsub" || name == "sub!" || name == "gsub!" || name == "scan" ||
-                            (n == 0 && name == "each_line");
+                            (n == 0 && (name == "each_line" || name == "uniq" || name == "uniq!"));
   const int blk_misc = (has_blk && k == 0 && (!dispatch || blk_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
@@ -5475,8 +5475,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool int_to_s_base = !has_blk && n == 1 && k == 0 && name == "to_s";
   // Array#first(n) and last(n): a new Array of the first or last n elements (mrbbc_ary_first, mrbbc_ary_last)
   const bool first_n = !has_blk && n == 1 && k == 0 && (name == "first" || name == "last");
-  // Hash#key(value): the first key whose value is == value, else nil (mrbbc_hash_key_of)
-  const bool key_of = !has_blk && n == 1 && k == 0 && name == "key" && !dispatch;
+  // Hash#key(value): the first key whose value is == value, else nil (mrbbc_hash_key_of; also beside a program method of
+  // the name, as insert below)
+  const bool key_of = !has_blk && n == 1 && k == 0 && name == "key";
   // Array#insert(index, value): the value goes before index (a negative index counts from the end, after the last
   // element; an index past the end pads with nil) (mrbbc_ary_insert)
   // (also beside a program method of the name: it answers its own receivers, and this a receiver that has none)
