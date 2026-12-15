@@ -120,8 +120,16 @@ double mrbbc_crm_pow(double x, double y);
 #else
 #define MRBBC_GC_WALK 1
 #endif
+/* GC_BITS: the conservative collector's pool keeps a live bit per object (POOL_BITS, mrbrt.c) and its set has the big ones,
+ * so the sweep finds every object there and the header needs no list link either. */
+#if MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) && \
+    !defined(__SANITIZE_ADDRESS__) && !defined(MRBBC_MALLOC_OBJECTS)
+#define MRBBC_GC_BITS 1
+#else
+#define MRBBC_GC_BITS 0
+#endif
 typedef struct GCHdr {
-#if !MRBBC_GC_WALK
+#if !MRBBC_GC_WALK && !MRBBC_GC_BITS
   struct GCHdr *next;  /* every object, newest first */
 #endif
   uint32_t size;
