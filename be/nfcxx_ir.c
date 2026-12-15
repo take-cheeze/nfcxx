@@ -1953,6 +1953,14 @@ static void ir_fact_close_all(int d)
 /* The labels of a function, with the open-local count at each (flag only). A block restores the count at its end, as
    ir_fact_close_to does when lowering it. A label inside an expression (a statement expression) is not seen: its jumps
    close nothing, as before. */
+/* A block the lowering made without a scope of its own (lower_il.c puts the dynamic initialization of an if or switch
+   init-statement in one) leaves its locals to the enclosing block, the condition's scope: they live through the condition
+   and both branches. */
+static int ir_block_leaves_locals(a_statement_ptr s)
+{
+  return s->compiler_generated && (s->variant.block.extra_info == NULL || s->variant.block.extra_info->assoc_scope == NULL);
+}
+
 static void ir_lbl_add(void *lbl, int depth)
 {
   ir_lbl_depth *r = (ir_lbl_depth *)malloc(sizeof *r);
@@ -1979,7 +1987,7 @@ static void ir_scan_labels(a_statement_ptr s, int *n)
     case stmk_block: {
       int saved = *n;
       for (t = s->variant.block.statements; t != NULL; t = t->next) ir_scan_labels(t, n);
-      *n = saved;
+      if (!ir_block_leaves_locals(s)) *n = saved;
       return;
     }
     case stmk_decl:
@@ -9079,7 +9087,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       ir_line(d, "(block");
       ir_stmt_list(s->variant.block.statements, d + 1);
       ir_cu_close(cu_mark, d + 1, !ir_ends_in_return(s));
-      ir_fact_close_to(mark, d + 1, !ir_ends_in_return(s));
+      if (!ir_block_leaves_locals(s)) ir_fact_close_to(mark, d + 1, !ir_ends_in_return(s));
       ir_cl_leave(cl_scope, d + 1, !ir_ends_in_return(s));
       ir_close(1);
       return;

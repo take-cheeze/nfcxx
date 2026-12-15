@@ -39,6 +39,9 @@ The C++ frontend also prints facts for storage that no declaration names:
 - A named local that no declaration statement introduces, such as a range-based for's variable,
   which the lowering initializes by assignment. It is declared at its first use and ends with
   that block.
+- The variable of an `if` or `switch` init-statement. EDG's lowering initializes it in a block of its
+  own that has no scope, so it ends with the enclosing block instead: it stays live through the
+  condition and every branch, and ends with the statement.
 - A variable-length array. EDG's lowering makes it an ordinary local pointer to storage from
   `__vla_alloc`, so it gets the facts of any local. Calls to `__vla_alloc` have no summary, so the
   function is still refused.
