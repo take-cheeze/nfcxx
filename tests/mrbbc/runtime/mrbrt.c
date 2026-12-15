@@ -5809,20 +5809,14 @@ static void obj_any_to_s(Buf *b, const MV *v) {
   buf_char(b, '>');
 }
 
-/* mruby's Kernel#inspect of an object with no inspect of its own (mrb_obj_inspect): its to_s when its class has one, else
- * #<Class:0x... @a=1, @b=2> with its instance variables in the order they were set (the hidden ones, named without an @,
- * left out), or the to_s form without any */
+/* mruby's Kernel#inspect of an object with no inspect of its own (mrb_obj_inspect): #<Class:0x... @a=1, @b=2> with its
+ * instance variables in the order they were set (the hidden ones, named without an @, left out) when its class keeps
+ * Kernel#to_s, else (or with none) #<Class:0x...> */
 static void obj_default_inspect(Buf *b, const MV *v) {
   MIvar *iv, *list[64];
-  int n = 0, k, ts = user_method(v, "to_s", 0);
-  if (ts >= 0) {
-    MV r = nil_value(), s;
-    int pm;
-    call_user(&r, ts, v, NULL);
-    pm = gc_protect(&r);
-    s = to_s_string(&r);
-    gc_unprotect(pm);
-    buf_put(b, str_of(&s)->p, (size_t)str_of(&s)->len);
+  int n = 0, k;
+  if (user_method(v, "to_s", 0) >= 0) {
+    obj_any_to_s(b, v);
     return;
   }
   for (iv = obj_of(v)->ivars; iv != NULL && n < 64; iv = iv->next)
