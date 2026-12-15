@@ -1286,6 +1286,8 @@ class LocalLifetime
     d = @register_defs[x]
     return nil unless d && d.length == 1 && bh(d[0]) == 'let' && d[0].length == 4
     e = d[0][3]
+    # A pointer-to-const conversion of it (a const member called on the range: std::set's begin()).
+    return ref_place(e[2]) if bh(e) == 'bitcast' && e.length == 3 && bh(e[1]) == 'ptr'
     return nil unless bh(e) == 'load' && e.length == 3 && bh(e[1]) == 'ptr' && e[2].is_a?(IRSym) && e[2].sig == '$'
     stores = @slot_stores[e[2].name]
     return nil unless stores && stores.length == 1
@@ -4296,9 +4298,9 @@ end
 #   copy  the function keeps a copy of its value (an inserted key, a copied container): read;
 #   move  the same, leaving the argument valid but unspecified (a moved-from key or container): write.
 # A copy or move is described only when the kept value holds no local address: a scalar that is not a pointer, a
-# std::string (whose copy owns its characters), or an object of the class itself (the first argument's type), whose
+# std::string (whose copy owns its characters), an object of the class itself (the first argument's type), whose
 # contents get in only through these contracts and through its owned pointers, neither of which lets a local's address
-# in. Each is trusted as the rest of the template is.
+# in, or a struct the module's (borrow-layout ...) forms show holds only such values (a map's key-value pair). Each is trusted as the rest of the template is.
 def system_effects_template(f, path)
   ok = f.length == 6 && f[1].is_a?(IRStr) && f[2].is_a?(IRStr) && bh(f[3]) == 'returns' &&
        f[4].is_a?(Array) && f[4].length == 1 && %w[nothrow may-throw].include?(f[4][0]) && bh(f[5]) == 'args' &&
@@ -4307,7 +4309,22 @@ def system_effects_template(f, path)
   {prefix: f[1].to_s, infix: f[2].to_s, returns: f[3].drop(1), throws: f[4], modes: f[5].drop(1)}
 end
 
-def system_effects_instance(templates, f)
+# Whether the struct holds only scalars that are not pointers, std::strings and structs of those, by the module's
+# (borrow-layout ...) forms: a copy of one holds no local address. A struct without a layout is not plain.
+def system_effects_plain(layouts, name, depth = 0)
+  fields = layouts[name]
+  return false if fields.nil? || depth > 4
+  fields.each do |ty|
+    ty = unconst(ty)
+    next if ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
+    kept = system_effects_struct(ty)
+    next if kept == SYSTEM_EFFECTS_STRING
+    return false unless kept && system_effects_plain(layouts, kept, depth + 1)
+  end
+  true
+end
+
+def system_effects_instance(templates, f, layouts = {})
   name = f[1].to_s
   params = f[3].drop(1)
   templates.each do |t|
@@ -4344,7 +4361,8 @@ def system_effects_instance(templates, f)
         next ['read', pointee] if mode == 'peek'
         if mode == 'copy' || mode == 'move'
           kept = system_effects_struct(pointee)
-          break nil unless i != first && (scalar || kept == SYSTEM_EFFECTS_STRING || (kept && kept == system_effects_struct(first_pointee)))
+          break nil unless i != first && (scalar || kept == SYSTEM_EFFECTS_STRING || (kept && kept == system_effects_struct(first_pointee)) ||
+                                    (kept && system_effects_plain(layouts, kept)))
           next [mode == 'copy' ? 'read' : 'write', pointee]
         end
         break nil if i != first && mode != 'external' && !scalar && !loaded.include?(i)
@@ -4467,9 +4485,14 @@ def main(argv)
       extra << f
     end
   end
+  struct_fields = {}
+  forms.each do |f|
+    next unless bh(f) == 'borrow-layout' && f.length >= 4 && bh(f[1]) == 'struct' && f[1][1].is_a?(IRStr)
+    struct_fields[f[1][1].to_s] = f.drop(4).select { |x| bh(x) == 'field' && x.length >= 4 }.map { |x| x[3] }
+  end
   forms.each do |f|
     next unless bh(f) == 'function' && f[1].is_a?(IRStr) && !own[f[1].to_s] && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
-    form = system_effects_instance(templates, f)
+    form = system_effects_instance(templates, f, struct_fields)
     next unless form
     own[f[1].to_s] = true
     extra << form
