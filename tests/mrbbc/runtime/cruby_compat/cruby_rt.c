@@ -3492,10 +3492,7 @@ int rb_reg_region_copy(struct re_registers *to, const struct re_registers *from)
   onig_region_copy(to, from);
   return 0;
 }
-/* onig_region_memsize (strscan's ObjectSpace size, a HAVE_ONIG_REGION_MEMSIZE function of CRuby's Onigmo) */
-size_t onig_region_memsize(const struct re_registers *regs) {
-  return sizeof *regs + (size_t)regs->allocated * 2 * sizeof regs->beg[0];
-}
+/* onig_region_memsize is provided by Naraku (src/onigmo/api.c) */
 
 /* ---- IO (ruby/io.h): its Ruby methods ---- */
 int rb_io_descriptor(VALUE io) { return NUM2INT(rb_funcall(io, rb_intern("fileno"), 0)); }

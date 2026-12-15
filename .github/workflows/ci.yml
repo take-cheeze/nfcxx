@@ -1153,6 +1153,15 @@ jobs:
             build/mrbbc/mrbbc_lower.stamp
           key: mrbbc-lower-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/mrbbc/*', 'scripts/setup-mrbbc.sh') }}
 
+      - name: Restore Naraku
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/mrbbc-naraku/naraku/include
+            build/mrbbc-naraku/naraku/build/libnaraku.a
+          key: mrbbc-naraku-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/mrbbc/runtime/naraku.sh', '.git/modules/3rd/naraku/HEAD') }}
+          restore-keys: mrbbc-naraku-${{ runner.os }}-${{ runner.arch }}-
+
       - name: mrbbc backend lowering and runtime
         run: |
           sudo apt-get install -y -qq libuv1-dev pkg-config
@@ -1450,6 +1459,14 @@ jobs:
           path: build/mrbbc/rt-cache
           key: mrbbc-rt-cache-${{ runner.os }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
           restore-keys: mrbbc-rt-cache-${{ runner.os }}-
+      - name: Restore Naraku
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/mrbbc-naraku/naraku/include
+            build/mrbbc-naraku/naraku/build/libnaraku.a
+          key: mrbbc-naraku-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/mrbbc/runtime/naraku.sh', '.git/modules/3rd/naraku/HEAD') }}
+          restore-keys: mrbbc-naraku-${{ runner.os }}-${{ runner.arch }}-
       - name: Build native bc2cpp via mrbbc
         run: |
           git submodule update --init --depth 1 3rd/qbe 3rd/naraku 3rd/mruby-onig-regexp
