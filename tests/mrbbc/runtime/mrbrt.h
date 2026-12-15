@@ -184,6 +184,10 @@ typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 72 ? 1 : -1];
 /* Where the program is, innermost first: the file and line of each lowered frame that keeps one (a program lowered with
  * --source-positions), at most max of them. */
 long mrbbc_source_positions(const char **files, long *lines, long max);
+/* The frame records differ in size with the flag, so the runtime and the lowered code must agree on it: the top level of a
+ * program lowered with --source-positions calls this name instead of mrbbc_main_object, and a runtime with the flag
+ * defines only this one, so a mismatch fails to link (or to resolve, for nfcast-rb) rather than corrupting the stack. */
+#define mrbbc_main_object mrbbc_main_object_srcpos
 #endif
 /* Keep error records alive across allocations until their owning frame leaves. */
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error);
