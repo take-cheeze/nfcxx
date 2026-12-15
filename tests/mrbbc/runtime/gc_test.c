@@ -356,6 +356,30 @@ static void body(MV *ret) {
 
   ivar_order();
   ivar_static_order();
+
+#if !MRBBC_GC_CONSERVATIVE
+  /* GC_ARENA: with the arena on, new objects that only a C local holds (no root) survive collections until it is
+   * restored; one made with it off is kept once pushed */
+  {
+    MV u = MRBBC_NIL_INIT;
+    int ai, on;
+    long base;
+    mrbbc_gc_collect();
+    base = mrbbc_gc_count();
+    ai = mrbbc_gc_arena_save();
+    on = mrbbc_gc_arena_auto(1);
+    for (i = 0; i < 100; i++) item_str(&u, i);
+    mrbbc_gc_arena_auto(on);
+    item_str(&u, 100);
+    mrbbc_gc_arena_push(&u);
+    mrbbc_gc_collect();
+    check(mrbbc_gc_count() >= base + 101, "the arena keeps its objects", mrbbc_gc_count() - base);
+    mrbbc_gc_arena_restore(ai);
+    mrbbc_gc_collect();
+    check(mrbbc_gc_count() <= base, "a restored arena lets them go", mrbbc_gc_count() - base);
+  }
+#endif
+
   mrbbc_gc_set_threshold(0);
   mrbbc_gc_leave(&gf);
 }
