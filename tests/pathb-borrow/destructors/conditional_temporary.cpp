@@ -1,7 +1,7 @@
-// A temporary made on one branch of ?: is destroyed under EDG's flag test after the expression. The checker does not
-// correlate the flag with the branch, so the destructor may run on an object never made: refused.
-// EXIT: 3
-// OUT: refused: destructor of a C++ object not registered on every path
+// A temporary made on one branch of ?: is destroyed under EDG's flag test after the expression. The flag is 1 on just
+// the paths that made it, so the destructor runs on a made object: accepted (mutations of it in run.sh are refused).
+// EXIT: 0
+// OUT: ok: local lifetime checks passed (supported subset only)
 struct S {
   int v;
   S(int x) : v(x) {}

@@ -139,4 +139,15 @@ if $nfcxx -fborrowck "$cases/members_external_local.cpp" -o "$tmp/mel" 2>"$tmp/e
 elif grep -q 'external-field: v' "$tmp/err"; then ok "a local address stored into an external field fails the build"
 else bad "members_external_local.cpp: no diagnostic"; cat "$tmp/err"; fi
 
+# 19. Pointer members and process calls (docs/notes/pathb-borrowck.md, "Pointer members"; scripts/pathb-libc.effects):
+#     constructors binding reference members and a copy constructor are inferred, and time, the dynamic loader, exit
+#     and a function-local static have contracts, and temporaries of ?: and && are destroyed under tracked guard
+#     flags, so the programs are checked in full.
+for c in bind_ok libc_process conditional_temporaries; do
+  if $nfcxx -fborrowck "$cases/$c.cpp" -o "$tmp/$c" 2>"$tmp/err" && "$tmp/$c"; then
+    if grep -q 'borrow check not run' "$tmp/err"; then bad "$c.cpp: refused by the gate"; cat "$tmp/err"
+    else ok "$c.cpp is checked"; fi
+  else bad "$c.cpp did not build and run"; cat "$tmp/err"; fi
+done
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

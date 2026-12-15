@@ -688,7 +688,7 @@ class LocalLifetime
   attr_reader :touched
   # The held regions (see contract_regions) that the body reaches, and those it writes: summary inference keeps
   # only those, with the modes they need.
-  attr_reader :held_used, :held_written
+  attr_reader :held_used, :held_written, :into_mismatch
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {})
     @infer_loan_ends = infer_loan_ends
@@ -902,6 +902,7 @@ class LocalLifetime
     @held_regions = {} # [argument region, offset] => the held region of the reference member there
     @loaded_regions = {} # the region of a loaded result source => [argument region, offset]
     @into_loaded = [] # [argument region, offset, loaded region]: what an (into ...) effect puts there
+    @into_mismatch = [] # [region, offset] of into effects whose destination held another pointer at a return
     @held_used = {}
     @held_written = {}
     contract_regions if @summary
@@ -956,6 +957,7 @@ class LocalLifetime
     @exc = {}
     eh_tables_setup(f.drop(4).select { |x| bh(x) == 'eh-pad' }, body, f.drop(4).find { |x| bh(x) == 'eh-types' })
     body = body.reject { |x| bh(x) == 'eh-pad' }
+    guard_flags_setup(f)
     @entry = sequence(body, node(['function-exit'], []), nil, nil)
     eh_tables_edges
     @nodes.each do |n|
@@ -1135,7 +1137,9 @@ class LocalLifetime
     # on entry, anywhere in its object (see loaded regions in contract_regions).
     @into_loaded.each do |dest, off, name, at|
       values = state[pointer_key(dest, off, 8)] || []
-      diagnostic('contract-into-mismatch', dest) if values.empty? || values.any? { |p| !into_value?(p, name, at) }
+      next unless values.empty? || values.any? { |p| !into_value?(p, name, at) }
+      diagnostic('contract-into-mismatch', dest)
+      @into_mismatch << [dest, off] if @report && !@into_mismatch.include?([dest, off])
     end
   end
 
@@ -1693,6 +1697,153 @@ class LocalLifetime
     state
   end
 
+  # The lowering's guard of a conditional temporary (a C++ object made in one arm of ?:, or of && and ||, destroyed
+  # after the full expression only if it was made): an int flag F stored 0 before the expression and 1 in the arm that
+  # makes X, and (if (ne int (load int $F) 0) ...) around X's destruction. F is a guard flag when it is stored only with
+  # the constants 0 and 1 and nothing else names it but loads (and its decl and scope-end): its value is tracked
+  # (flag:F), and each arm of a test of it knows it. Its objects are the local slots the then arm of a test of it names
+  # (a destructor's argument, a drop-state's object). A join of paths where F differs keeps, beside the objects' joined
+  # entries, their join over the paths where
+  # F is 0 and over those where F is 1 (guard_shadow_join); the arm of the test where F is v gets back those of v
+  # (guard_assume), so the destructor there runs on an object made on every path where F is 1. Any change to the
+  # objects' entries drops the kept ones (guard_shadow_keep). Which objects a flag keeps affects only precision: the
+  # kept entries are those of the paths with that value whichever they are.
+  def guard_flags_setup(f)
+    @guard_flags = {} # F => [slot ...]
+    @lets = {}
+    flags = {}
+    bad = {}
+    tests = [] # [condition register, [slot ...]]
+    walk = lambda do |xs|
+      xs.each do |x|
+        next unless x.is_a?(Array)
+        case bh(x)
+        when 'store'
+          if x.length == 4 && x[2].is_a?(IRSym) && x[2].sig == '$'
+            v = bh(x[3]) == 'const' && x[3].length == 3 && x[1] == 'int' ? x[3][2] : nil
+            %w[0 1].include?(v) ? flags[x[2].name] = true : bad[x[2].name] = true
+          end
+        when 'let'
+          @lets[x[1]] = x[3] if x.length == 4 && x[1].is_a?(String)
+        when 'if'
+          arm = x.find { |y| y.is_a?(Array) && bh(y) == 'then' }
+          body = arm ? arm.drop(1) : []
+          roots = []
+          names = lambda do |y|
+            if y.is_a?(IRSym) && y.sig == '$'
+              roots << y.name
+            elsif y.is_a?(Array)
+              roots << @drops[bname(y[1])][:root] if bh(y) == 'drop-state' && @drops[bname(y[1])]
+              y.each { |z| names.call(z) }
+            end
+          end
+          body.each { |y| names.call(y) }
+          tests << [x[1], roots.uniq] unless roots.empty?
+        end
+        if bh(x) == 'block'
+          walk.call(x.drop(1))
+        else
+          x.each { |y| walk.call(y.drop(1)) if y.is_a?(Array) && %w[then else body step].include?(bh(y)) }
+        end
+      end
+    end
+    walk.call(f)
+    # Any other occurrence of $F (an address taken, a copy), but its decl and scope-end, disqualifies it.
+    uses = Hash.new(0)
+    count = lambda do |x|
+      return unless x.is_a?(Array)
+      ok = (bh(x) == 'store' && x.length == 4 && x[2].is_a?(IRSym)) ? x[2] : nil
+      ok ||= (bh(x) == 'load' && x.length == 3 && x[1] == 'int' && x[2].is_a?(IRSym)) ? x[2] : nil
+      ok ||= (%w[decl scope-end].include?(bh(x)) && x[1].is_a?(IRSym)) ? x[1] : nil # its storage facts
+      x.each do |y|
+        if y.is_a?(IRSym) && y.sig == '$' && !y.equal?(ok)
+          uses[y.name] += 1
+        elsif y.is_a?(Array)
+          count.call(y)
+        end
+      end
+    end
+    count.call(f)
+    ok = flags.keys.select do |flag|
+      !bad[flag] && uses[flag] == 0 && @slots[flag] && @slot_info[flag] && @slot_info[flag][2] == 'int'
+    end
+    tests.each do |reg, xs|
+      flag = guard_test(reg, ok)
+      next unless flag
+      xs = xs.select { |root| @slot_info[root] } - [flag]
+      (@guard_flags[flag] ||= []).concat(xs - @guard_flags[flag].to_a)
+    end
+  end
+
+  # The entries of a guard flag's objects: their storage's bytes and pointers, and the drop flags of their slots.
+  def guard_object_keys(flag, state)
+    roots = @guard_flags[flag]
+    pre = roots.flat_map { |root| ['byte:' + @slot_info[root][0].to_s + ':', 'pointer:' + @slot_info[root][0].to_s + ':'] }
+    drops = @drops.select { |_, d| roots.include?(d[:root]) }.keys.map { |id| drop_key(id) }
+    state.keys.select { |k| pre.any? { |p| k.start_with?(p) } } | drops
+  end
+
+  # The snapshot of X's entries over a state's paths where F is v: nil when there are none, :top when unknown.
+  def guard_snapshot(flag, v, state)
+    f = state['flag:' + flag] || ['?']
+    return nil unless f.include?(v) || f.include?('?')
+    if f == [v]
+      return guard_object_keys(flag, state).to_h { |k| [k, state[k] || ['unknown']] }
+    end
+    pre = "guard#{v}:#{flag}:"
+    return :top unless state[pre.chomp(':')]
+    state.each_with_object({}) { |(k, a), h| h[k[pre.length..]] = a if k.start_with?(pre) }
+  end
+
+  def guard_shadow_drop(flag, state)
+    %w[0 1].each do |v|
+      pre = "guard#{v}:#{flag}"
+      state.delete_if { |k, _| k == pre || k.start_with?(pre + ':') }
+    end
+  end
+
+  def guard_shadow_join(old, edge, merged)
+    @guard_flags.each_key do |flag|
+      shadows = %w[0 1].map { |v| [v, guard_snapshot(flag, v, old), guard_snapshot(flag, v, edge)] }
+      guard_shadow_drop(flag, merged)
+      next if (merged['flag:' + flag] || ['?']).length == 1 # a single value: X's entries are those of its paths
+      shadows.each do |v, a, b|
+        next if a == :top || b == :top || (a.nil? && b.nil?)
+        a ||= b
+        b ||= a
+        pre = "guard#{v}:#{flag}"
+        merged[pre] = ['on']
+        (a.keys | b.keys).each { |k| merged[pre + ':' + k] = join_values(k, a[k] || ['unknown'], b[k] || ['unknown']) }
+      end
+    end
+  end
+
+  # The arm of a test of F where F is v: X's entries are those of the paths where F is v.
+  def guard_assume(flag, v, state)
+    snap = guard_snapshot(flag, v, state)
+    guard_shadow_drop(flag, state)
+    state['flag:' + flag] = [v]
+    snap.each { |k, a| state[k] = a } if snap.is_a?(Hash)
+  end
+
+  # A statement that changes X's entries makes the snapshots stale: drop them.
+  def guard_shadow_keep(before, after)
+    @guard_flags.each_key do |flag|
+      next unless after['guard0:' + flag] || after['guard1:' + flag]
+      keys = guard_object_keys(flag, before) | guard_object_keys(flag, after)
+      guard_shadow_drop(flag, after) if keys.any? { |k| before[k] != after[k] }
+    end
+  end
+
+  # The guard flag a condition register tests against zero, or nil: (ne int (load int $F) (const int 0)).
+  def guard_test(reg, flags = @guard_flags.keys)
+    e = reg.is_a?(String) && @lets[reg]
+    return nil unless e && bh(e) == 'ne' && e.length == 4 && e[1] == 'int' && bh(e[3]) == 'const' && e[3][2] == '0'
+    l = e[2].is_a?(String) ? @lets[e[2]] : e[2]
+    return nil unless l && bh(l) == 'load' && l[2].is_a?(IRSym) && l[2].sig == '$' && flags.include?(l[2].name)
+    l[2].name
+  end
+
   def node(x, edges)
     id = @nodes.length
     @nodes << [x, edges.compact]
@@ -1726,6 +1877,11 @@ class LocalLifetime
         else
           a = sequence(x[2].drop(1), follow, brk, cont)
           b = x[3] ? sequence(x[3].drop(1), follow, brk, cont) : follow
+          if (flag = guard_test(x[1]))
+            # Each arm of a guard flag's test knows its value (guard_flags_setup).
+            a = node(['assume-flag', flag, '1'], [a])
+            b = node(['assume-flag', flag, '0'], [b])
+          end
           follow = node(['condition', x[1]], [a, b])
         end
       when 'loop'
@@ -2337,7 +2493,7 @@ class LocalLifetime
 
   def invalidate_pointers(state, from, to)
     state.keys.each do |entry|
-      if entry.start_with?('value:') || entry.start_with?('pointer:')
+      if entry.start_with?('value:') || entry.start_with?('pointer:') || (entry.start_with?('guard') && entry.include?(':pointer:'))
         state[entry] = state[entry].map do |p|
           b = base_origin(p)
           from.include?(b) || (owned_loan(b) && from.include?('loan:' + owned_loan(b))) ? to : p
@@ -2420,6 +2576,7 @@ class LocalLifetime
 
   def check_memory_argument_abi(arg)
     return if arg.is_a?(IRSym)
+    return if bh(arg) == 'null' && arg.length == 2 && bh(arg[1]) == 'ptr' # a null pointer constant: pointer class
     return check_memory_argument_abi(arg[1]) if bh(arg) == 'offset'
     actual = @register_types[arg] || []
     unless !actual.empty? && actual.all? { |t| bh(t) == 'ptr' || scalar_abi_class(t) == 'l' }
@@ -3200,6 +3357,8 @@ class LocalLifetime
       check_pending_drops(state)
     when 'drop-live', 'drop-state', 'drop-state-if-live'
       return drop_event(x, state)
+    when 'assume-flag'
+      guard_assume(x[1], x[2], state)
     when 'join', 'unreachable', 'loc', 'eh-state', 'eh-inline-begin', 'eh-inline-end', 'eh-state-outer'
       # Locations are preserved in input; diagnostics currently identify functions and slots. The exception states of
       # the tables mode are read when the CFG is built (eh_tables_setup).
@@ -3261,6 +3420,10 @@ class LocalLifetime
       raise BadIR, 'register destination' unless x[1].is_a?(String) && x[1].start_with?('%')
       state['value:' + x[1]] = v
     when 'store', 'zero-fill'
+      if bh(x) == 'store' && x[2].is_a?(IRSym) && x[2].sig == '$' && @guard_flags.key?(x[2].name)
+        state['flag:' + x[2].name] = [x[3][2]] # a constant 0 or 1 (guard_flags_setup)
+        guard_shadow_drop(x[2].name, state)
+      end
       zero = bh(x) == 'zero-fill'
       borrow_scalar_type!(x[1]) unless zero
       width = zero ? constant_offset(x[1]) : type_width(x[1])
@@ -3381,6 +3544,7 @@ class LocalLifetime
       end
     end
     @loaded_regions.each { |name, (root, off)| initial[pointer_key(root, off, 8)] = ['loan:' + name] }
+    @guard_flags.each_key { |flag| initial['flag:' + flag] = ['?'] }
     initial
   end
 
@@ -3404,6 +3568,7 @@ class LocalLifetime
     # one predecessor. Slot entries exist on every path.
     old.each { |k, a| merged[k] = join_values(k, a, edge[k] || ['unknown']) }
     edge.each { |k, b| merged[k] = join_values(k, ['unknown'], b) unless old.key?(k) }
+    guard_shadow_join(old, edge, merged) unless @guard_flags.empty?
     merged
   end
 
@@ -3502,11 +3667,14 @@ class LocalLifetime
       rpo.each do |id|
         next unless pending.delete(id)
         out = transfer(@nodes[id][0], incoming[id].dup)
+        guard_shadow_keep(incoming[id], out) unless @guard_flags.empty?
         @nodes[id][1].each do |succ|
           flow.call(succ, expire ? expire_dead_loans(out.dup, @needed[succ]) : out)
         end
         (@exc[id] || []).each do |handler, frame, slots|
-          edge = unwind_to(join_states(incoming[id], out), frame, slots)
+          joined = join_states(incoming[id], out)
+          edge = unwind_to(joined, frame, slots)
+          guard_shadow_keep(joined, edge) unless @guard_flags.empty?
           flow.call(handler, expire ? expire_dead_loans(edge, @needed[handler]) : edge)
         end
       end
@@ -3896,6 +4064,14 @@ class SummaryInference
         return nil unless form
         return address_only(f, name, slots, form, checker)
       end
+      # Into effects whose destination held another pointer (a member the body sets otherwise, a string's buffer
+      # pointer) are dropped, and the rest tried again.
+      if !intos.empty? && !checker.into_mismatch.empty? &&
+         checker.errors.all? { |e| e.split(': ', 3)[1] == 'contract-into-mismatch' }
+        intos = intos.reject { |k, o, _j, _src| checker.into_mismatch.include?(['*' + slots[k][0], o]) }
+        return nil if intos.empty?
+        next
+      end
       # A body that touches external memory (a global, an object an external pointer reaches) has an open summary.
       if form[5] == ['closed'] && checker.errors.any? { |e| e.split(': ', 3)[1] == 'contract-not-closed' }
         open = true
@@ -3905,6 +4081,8 @@ class SummaryInference
       external = []
       checker.errors.each do |e|
         _fn, kind, place = e.split(': ', 3)
+        # An into effect's mismatch is narrowed away above once the other diagnostics are gone: it blames no mode.
+        next if kind == 'contract-into-mismatch' && !intos.empty?
         reg = place && place.start_with?('*%') ? register_name(place[1..-1]) : nil
         i = reg ? slots.index { |slot| slot[0] == reg } : nil
         return nil unless i

@@ -670,9 +670,21 @@ The checker treats an object obligation as a C++ object's lifetime, not as Rust 
   no semantic layout is needed, and writes, aggregate copies, weak stores and dynamic-index stores into a
   live object do not change its state. Registering a live object is refused.
 - `drop-state` ends the object as an exclusive access, so a loan of it still live there is
-  `loan-conflict`. A destructor of a never-registered object, such as a temporary made on one branch of
-  `?:`, whose destructor EDG guards with a flag the checker does not correlate, is refused. A second
+  `loan-conflict`. A destructor that may run on a never-registered object is refused. A second
   destructor is `double-drop`.
+- A temporary made on one branch of `?:`, or in the right operand of `&&` or `||`, is destroyed after the
+  full expression only if it was made. EDG guards the destructor with an `int` flag: it stores 0 before the
+  expression, stores 1 in the arm that makes the temporary, and tests `(ne int (load int $F) 0)` around the
+  destructor. An `int` slot stored only with the constants 0 and 1, and named elsewhere only by loads, its
+  declaration and its scope end, is a guard flag. The checker tracks its value, and each arm of a test of it
+  knows that value. The flag's objects are the local slots named in the then arm of such a test. Where paths
+  with different values join, the checker keeps the objects' joined state and, beside it, their join over the
+  paths where the flag is 0 and over those where it is 1. The arm where the flag is v gets back the state of
+  the v paths. A statement or an unwind that changes the objects' state drops the two copies, and the arms
+  then see the joined state. The choice of objects affects only precision. The kept state is always that of
+  the paths with that value, so the destructor runs on an object made on every path where the flag is 1.
+  Setting the flag in an arm that makes nothing, setting it to 1 before the expression, or testing anything
+  but the flag is still refused.
 - After the destructor, the bytes read as dropped until the storage ends: a read through any pointer to
   the object is `use-after-drop`. A write is refused, because placement new could make a new object there
   and the checker cannot tell that from a store. A temporary made again in a loop reuses its storage: the
@@ -785,13 +797,19 @@ summary.
 A summary in an `--effects` file that the module cannot state, such as one over a `long double` in a module that
 never uses that type, is dropped. A call the module makes to such a function is refused at the call, as it would be
 with no file; a malformed file is still an error. A function that keeps a pointer (`pthread_create`), or takes one the
-contract forms cannot bound (`fwrite`'s `size * n` bytes, `strtol`'s end pointer, `time`'s optional output), has no
-summary. `pathb-libc.effects` also describes scalar process and descriptor calls (`kill`, `getuid`, `close`, `dup2`),
+contract forms cannot bound (`fwrite`'s `size * n` bytes, `strtol`'s end pointer), has no summary. `time` writes
+through its argument unless it is null, so its argument is `(external long)`: a global or null is accepted, a local's
+address is not. A null pointer constant passes the memory-argument ABI check as a pointer. `exit` runs atexit
+handlers and static destructors, which reach only globals, so its summary is open. The guards of a function-local
+static (`__cxa_guard_acquire`, `__cxa_guard_release`, `__cxa_guard_abort`) take the guard, a global. In the dynamic
+loader, `dlopen`, `dlsym`, `dlerror` and `dlclose` are open (`dlopen` runs the library's constructors), and their
+handles, symbol addresses and messages are external memory. `pathb-libc.effects` also describes scalar process and descriptor calls (`kill`, `getuid`, `close`, `dup2`),
 the `<ctype.h>` classifications and case mappings (which read the locale's constant tables, external memory),
-`clock_gettime` (an `init` of its `timespec`), and `__errno_location` and `strerror`, whose results are external memory
+`clock_gettime` (an `init` of its `timespec`), the
+process and loader calls above, and `__errno_location` and `strerror`, whose results are external memory
 (`(external)`, as `operator new`'s: errno's thread-local slot and libc's message table hold no local address). `sqrt`
 and the conversions are left out because they set `errno`, which the checker does not model as a result of the call.
-Variadic functions (`printf`) have summaries in `pathb-stdio.effects` (see "Variadic calls"). `strlen`, `strcmp`, `memcmp` and libstdc++'s
+Variadic functions (`printf`) have summaries in `pathb-stdio.effects` (see "Variadic calls"). `strlen`, `strcmp`, `strspn`, `strcspn`, `memcmp` and libstdc++'s
 throw helpers that take a `const char*` or no argument (`__throw_bad_array_new_length`, `__throw_bad_function_call`,
 `__throw_bad_cast`) have summaries in `scripts/pathb-string.effects`, under "String and counted reads" below. The
 driver's gate loads it with the runtime and libc files.
@@ -1371,7 +1389,9 @@ iterator's copy constructor, `deque::begin()`), then every member
 whose pointee is the type of exactly one other argument bound to it (a constructor). It also offers `external` for a
 struct pointee, so a function that stores its argument into an external field (`Value::object(Tag, GCObject *)`)
 takes that argument as external memory. That argument is blamed alone before others the same store makes fail (the
-result it is copied into).
+result it is copied into). When the only errors left are `contract-into-mismatch`, the into effects whose destination
+held another pointer at a return are dropped and the rest tried again. A move constructor, for example, copies one
+member from its source and resets another. Those errors blame no argument's mode.
 
 Not covered: a constructor that binds a pointer member to an element (`It(int *p) : cur(p)`): its width is the
 element's, not the array's; and an into effect of an owned source is trusted at calls only. A constructor that leaves
@@ -1715,7 +1735,9 @@ after its scope reports `use-after-scope`.
 loan ends: `raii_ok.cpp` (locals at exits, temporaries in a loop, a class result, a reference-bound
 temporary, a moved-from object, a caught throw) is accepted and runs natively; a pointer into a destroyed
 temporary, a loan live at a temporary's destruction, a read after an explicit destructor, a write after it,
-a conditional temporary, and a temporary live at a caught throw are reported or refused. Without the drop
+and a temporary live at a caught throw are reported or refused; a conditional temporary under its guard flag is
+accepted, also with the flag set before the object is made. Three mutations of its IR are refused: the flag set in
+the other arm, set to 1 before the expression, or the condition tested instead of the flag. Without the drop
 facts the dangling temporary is accepted, with identical QBE. The `drops/object_*.ir` fixtures and
 `throws/live_object_ok.ir` cover each rule of object obligations, and `tests/mruby/pathb-edge/object_drop_facts.ir`
 their erasure. The fixtures in `tests/pathb-borrow/eh` cover push and

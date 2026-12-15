@@ -53,3 +53,18 @@
 (call-effects "strerror" (returns (ptr char) (external)) (nothrow) (noescape) (closed) (args (value int)))
 ; clock_gettime initializes the struct it is given (dropped in a module without the timespec layout).
 (call-effects "clock_gettime" (returns int) (nothrow) (noescape) (closed) (args (value int) (init (struct "timespec"))))
+; exit ends the process after the atexit handlers and static destructors, which reach globals only (open): no caller
+; frame is resumed, so nothing after the call is reached.
+(call-effects "exit" (returns void) (nothrow) (noescape) (open) (args (value int)))
+; time stores the time through its argument too, unless it is null: only external memory (or null) is accepted there.
+(call-effects "time" (returns long) (nothrow) (noescape) (closed) (args (external long)))
+; A function-local static's guard (a global) taken and released around its one-time initialization.
+(call-effects "__cxa_guard_acquire" (returns int) (nothrow) (noescape) (closed) (args (external unsigned_long)))
+(call-effects "__cxa_guard_release" (returns void) (nothrow) (noescape) (closed) (args (external unsigned_long)))
+(call-effects "__cxa_guard_abort" (returns void) (nothrow) (noescape) (closed) (args (external unsigned_long)))
+; The dynamic loader: dlopen reads the path and runs the library's constructors (open: globals only), and its handle,
+; dlsym's symbol address and dlerror's message are external memory. dlsym reads the name.
+(call-effects "dlopen" (returns (ptr void) (external)) (nothrow) (noescape) (open) (args (cstr char) (value int)))
+(call-effects "dlsym" (returns (ptr void) (external)) (nothrow) (noescape) (open) (args (external void) (cstr char)))
+(call-effects "dlerror" (returns (ptr char) (external)) (nothrow) (noescape) (open) (args))
+(call-effects "dlclose" (returns int) (nothrow) (noescape) (open) (args (external void)))

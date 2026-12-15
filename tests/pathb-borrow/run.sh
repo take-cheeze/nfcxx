@@ -422,6 +422,31 @@ for src in tests/pathb-borrow/destructors/*.cpp; do
   echo "ok   $src"
   pass=$((pass + 1))
 done
+# A conditional temporary's guard flag (conditional_temporary.cpp): the destruction under the flag's test is accepted
+# while the flag is 1 on just the paths that made the object, also when it is set before the object is made (EDG does
+# so for &&). Setting it in the arm that makes no object, or to 1 before the expression, or testing the condition
+# instead of the flag, is refused.
+NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir tests/pathb-borrow/destructors/conditional_temporary.cpp > "$tmp/cond.ir" 2>/dev/null
+grep -Fq '(store int $"tmp" (const int 1))' "$tmp/cond.ir" && grep -Eq '^    \(if %5$' "$tmp/cond.ir" ||
+  { echo "FAIL conditional_temporary.cpp: guard flag pattern changed"; exit 1; }
+perl -0pe 's/\(store int \$"tmp" \(const int 1\)\)\n\s*//; s/\(set %2 \(const int 0\)\)\)\)/(set %2 (const int 0)) (store int \$"tmp" (const int 1))))/' "$tmp/cond.ir" > "$tmp/cond_else.ir"
+perl -0pe 's/\(drop-live "tmp.1"\)\n(\s*)(\(eval \(call void &"_ZN1SC1Ei" \$"tmp.1" \(const int 1\)\)\)\n\s*)\(store int \$"tmp" \(const int 1\)\)/(store int \$"tmp" (const int 1))\n$1(drop-live "tmp.1")\n$1$2/' "$tmp/cond.ir" > "$tmp/cond_early.ir"
+sed 's/(store int \$"tmp" (const int 0))/(store int $"tmp" (const int 1))/' "$tmp/cond.ir" > "$tmp/cond_always.ir"
+sed 's/^    (if %5$/    (if %1/' "$tmp/cond.ir" > "$tmp/cond_test.ir"
+for name in cond_early cond_else cond_always cond_test; do
+  cmp -s "$tmp/cond.ir" "$tmp/$name.ir" && { echo "FAIL conditional_temporary.cpp $name: mutation not applied"; exit 1; }
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-summaries --infer-loan-ends "$tmp/$name.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$name" = cond_early ]; then
+    want=0; line='ok: local lifetime checks passed (supported subset only)'
+  else
+    want=3; line='refused: destructor of a C++ object not registered on every path'
+  fi
+  [ "$rc" = "$want" ] && grep -Fxq "$line" "$tmp/out" ||
+    { echo "FAIL conditional_temporary.cpp $name: expected exit $want, got $rc"; cat "$tmp/out"; exit 1; }
+  echo "ok   conditional_temporary.cpp $name"
+  pass=$((pass + 1))
+done
 # Without the drop facts the dangling temporary goes unnoticed (its storage lasts for the whole function), and the QBE
 # is the same. The accepted program runs natively.
 NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir tests/pathb-borrow/destructors/temporary_dangling.cpp > "$tmp/dtor.ir"
