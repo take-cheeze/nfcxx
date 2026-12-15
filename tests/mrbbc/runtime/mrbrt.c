@@ -31706,7 +31706,7 @@ static void slice_bang1(MV *dst, const MV *recv, const MV *arg) {
   mrbbc_gc_leave(&frame);
 }
 
-#if !MRBBC_SEPARATE_GEMS
+#if !MRBBC_SEPARATE_GEMS && (!defined(MRBBC_USED_COMPLEX) || MRBBC_USED_COMPLEX)
 #include "mrbrt_gem_complex.c"
 #endif
 
@@ -33812,7 +33812,7 @@ void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name) {
 }
 #endif /* MRBBC_NO_URI */
 
-#if !MRBBC_SEPARATE_GEMS
+#if !MRBBC_SEPARATE_GEMS && (!defined(MRBBC_USED_TIME) || MRBBC_USED_TIME)
 #include "mrbrt_gem_time.c"
 #endif
 
@@ -34644,7 +34644,7 @@ static void set_mutate(MV *dst, const MV *set, const MV *blk, int kind, int nil_
   mrbbc_gc_leave(&frame);
 }
 
-#if MRBBC_SEPARATE_GEMS
+#if MRBBC_SEPARATE_GEMS || (defined(MRBBC_USED_COMPLEX) && !MRBBC_USED_COMPLEX) || (defined(MRBBC_USED_TIME) && !MRBBC_USED_TIME)
 /* ---- the gem parts' stand-ins ----
  * With MRBBC_SEPARATE_GEMS, a build without a gem leaves its object (mrbrt_gem_*.c) out of the link: these weak definitions
  * take the place of the functions the rest of the runtime, or the lowered code, calls in it. A predicate answers no (nothing
@@ -34659,9 +34659,15 @@ static void gem_absent(const char *gem) {
   snprintf(msg, sizeof msg, "%s is not in this build of the runtime", gem);
   mrbbc_raise("NotImplementedError", msg);
 }
+#if MRBBC_SEPARATE_GEMS
 #define RT_ABSENT __attribute__((weak)) RT_SHARED
+#define RT_ABSENT_EXT __attribute__((weak))
+#else
+#define RT_ABSENT RT_SHARED
+#define RT_ABSENT_EXT
+#endif
+#if MRBBC_SEPARATE_GEMS || (defined(MRBBC_USED_COMPLEX) && !MRBBC_USED_COMPLEX)
 #define CPX_ABSENT gem_absent("mruby-complex")
-#define TIME_ABSENT gem_absent("mruby-time")
 RT_ABSENT void cpx_binop(int op, MV *dst, const MV *a, const MV *b) { (void)op, (void)dst, (void)a, (void)b; CPX_ABSENT; }
 RT_ABSENT int cpx_send0(MV *dst, const MV *recv, int m) { (void)dst, (void)recv, (void)m; CPX_ABSENT; }
 RT_ABSENT void cpx_format(Buf *b, const MV *v) { (void)b, (void)v; CPX_ABSENT; }
@@ -34671,6 +34677,10 @@ RT_ABSENT void cpx_class_new(MV *dst, const MV *recv, const MV *args, long nargs
   (void)dst, (void)recv, (void)args, (void)nargs, (void)polar;
   CPX_ABSENT;
 }
+RT_ABSENT_EXT void mrbbc_kernel_complex(MV *dst, MV *argv, long argc) { (void)dst, (void)argv, (void)argc; CPX_ABSENT; }
+#endif
+#if MRBBC_SEPARATE_GEMS || (defined(MRBBC_USED_TIME) && !MRBBC_USED_TIME)
+#define TIME_ABSENT gem_absent("mruby-time")
 RT_ABSENT int time_send_gem(MV *dst, const MV *argv, long argc, long kw, const char *name) {
   (void)dst, (void)argv, (void)argc, (void)kw, (void)name;
   return 0; /* mrbbc_time_send answers eql?, Process.clock_gettime and File::Stat#ctime without it */
@@ -34690,9 +34700,10 @@ RT_ABSENT void time_floor_ceil(MV *dst, const MV *recv, int mode) { (void)dst, (
 RT_ABSENT MV time_from_ns(int64_t sec, int32_t nsec) { (void)sec, (void)nsec; TIME_ABSENT; }
 RT_ABSENT double time_arg_seconds(const MV *v) { (void)v; TIME_ABSENT; }
 #endif
+#endif
+#if MRBBC_SEPARATE_GEMS
 /* the entries the lowered code calls (mrbrt.h): each send site of a removed gem's method has a guard first
  * (mrbbc_gem_guard), whose NoMethodError comes before the call for every receiver the gem's builtin would serve */
-__attribute__((weak)) void mrbbc_kernel_complex(MV *dst, MV *argv, long argc) { (void)dst, (void)argv, (void)argc; CPX_ABSENT; }
 __attribute__((weak)) void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV *key, const MV *val,
                                         int which) {
   (void)dst, (void)recv, (void)args, (void)nargs, (void)key, (void)val, (void)which;
@@ -34753,4 +34764,5 @@ RT_ABSENT void hash_transform_values(MV *dst, const MV *recv, const MV *blk) { (
 __attribute__((weak)) void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt) { (void)dst, (void)fmt; mrbbc_no_method(recv, "pack"); }
 __attribute__((weak)) void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt) { (void)dst, (void)fmt; mrbbc_no_method(recv, "unpack"); }
 __attribute__((weak)) void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt) { (void)dst, (void)fmt; mrbbc_no_method(recv, "unpack1"); }
+#endif
 #endif
