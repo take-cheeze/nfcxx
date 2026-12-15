@@ -104,7 +104,7 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxInstanceMethods = 16, kCxPublicInstanceMethods = 17, kCxLazy = 18, kCxForce = 19,
               kCxPrivateInstanceMethods = 20, kCxDeconstruct = 21, kCxDeconstructKeys = 22,
               kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25,
-              kCxRegexpUnion = 26, kCxRegexpEscape = 27;
+              kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -142,6 +142,7 @@ int core_extra_method(const std::string &name, unsigned n) {
   // Regexp.union(pattern, ...) or union(array) and Regexp.escape/quote(string) (any other receiver is NoMethodError)
   if (n <= 14 && name == "union") return kCxRegexpUnion;
   if (n == 1 && (name == "escape" || name == "quote")) return kCxRegexpEscape;
+  if (n == 0 && name == "instance_variables") return kCxInstanceVariables;
   return -1;
 }
 // The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
@@ -8903,7 +8904,7 @@ bool self_builtin(const std::string &name, unsigned n) {
   if (name == "message") return n == 0;
   // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
   const int extra = core_extra_method(name, n);
-  if (extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) return true;
+  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxInstanceVariables) return true;
   int which = 0;
   if (str1_method(name, which)) return n == 1;
   if (str_chomp_method(name, which)) return n <= 1;
@@ -17780,6 +17781,17 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // puts or print that the program defines on some class (a $stdout wrapper's): self's method of the name when it has
         // one (mrbbc_find_any), else Kernel's (lower_send's self call of puts, mrbbc_puts)
         if ((name == "puts" || name == "print") && k == 0 && in.op != mrb::OP_SSENDB) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
+          break;
+        }
+        // an Object method that the program also defines on some class (`def class` in one class, `self.class` in another):
+        // self's method of the name when it has one, else the builtin, as an explicit call on self (lower_send). Kernel's
+        // functions stay refused: their builtins are not methods of a receiver.
+        if (object_method(name) && sh.defined.count(name) != 0 && in.op != mrb::OP_SSENDB && n != 15 && k == 0 &&
+            !(name == "p" || name == "puts" || name == "print" || name == "raise" || name == "new" || name == "format" ||
+              name == "sprintf" || name == "loop" || name == "lambda" || name == "proc" || name == "block_given?" ||
+              name == "require" || name == "initialize" || name == "send")) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;
