@@ -4685,6 +4685,18 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   const auto &acc = sh.accessors.at(m);
   const std::string sym = "@\"" + symbol_data(sh, acc.first) + "\"";
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
+  if (g_no_ic) {
+    const std::string name = sym_arg(sh, acc.first);
+    if (acc.second) {
+      const std::string v = c.fresh();
+      c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+      c.line("(eval (call void &\"" + sym_fn("mrbbc_setiv") + "\" " + argv + " " + name + " " + v + "))");
+      c.line("(copy " + vsize() + " " + ret + " " + v + ")");
+      return;
+    }
+    c.line("(eval (call void &\"" + sym_fn("mrbbc_getiv") + "\" " + ret + " " + argv + " " + name + "))");
+    return;
+  }
   if (acc.second) {
     const std::string v = c.fresh();
     c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
@@ -7097,14 +7109,24 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
                sym_arg(sh, sym_at(body, x[1], q.pc)) + "))");
         break;
       case mrb::OP_GETIV: {
-        const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
-        const std::string ic = ivar_ic(sh);
-        emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
+        if (g_no_ic) {
+          c.line("(eval (call void &\"" + sym_fn("mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
+                 sym_arg(sh, sym_at(body, x[1], q.pc)) + "))");
+        } else {
+          const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
+          const std::string ic = ivar_ic(sh);
+          emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
+        }
         break;
       }
       case mrb::OP_SETIV: {
-        const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
-        emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
+        if (g_no_ic) {
+          c.line("(eval (call void &\"" + sym_fn("mrbbc_setiv") + "\" " + c.reg(0) + " " +
+                 sym_arg(sh, sym_at(body, x[1], q.pc)) + " " + c.reg(x[0]) + "))");
+        } else {
+          const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
+          emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
+        }
         break;
       }
       case mrb::OP_GETIDX:
