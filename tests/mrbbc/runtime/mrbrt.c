@@ -11971,10 +11971,8 @@ static void send0_full(MV *dst, const MV *recv, int m) {
  * digits decimal places (a Float when there are more than 0, an Integer when there are none, or a Float when the Integer would
  * not fit 64 bits); a Float digits argument is truncated. dst may alias recv. */
 /* half: 0 rounds a half away from zero (the default), 1 to the even neighbour, 2 toward zero */
+static void round_num(MV *dst, const MV *recv, long n, const MV *digits, int half);
 static void round_impl(MV *dst, const MV *recv, long n, const MV *digits, int half) {
-  MV self = *recv;
-  int64_t nd = 0, i;
-  double number, f;
   if (tag_of(recv) == MRBBC_TIME) {
     MV v[2];
     if (half) mrbbc_raise("ArgumentError", "unknown keyword: :half");
@@ -11983,6 +11981,13 @@ static void round_impl(MV *dst, const MV *recv, long n, const MV *digits, int ha
     mrbbc_time_send(dst, v, n > 0 ? 1 : 0, 0, "round");
     return;
   }
+  round_num(dst, recv, n, digits, half);
+}
+/* round_impl of a Number: yield_symbol's map(&:round) calls it directly, so a program without Time links no Time code */
+static void round_num(MV *dst, const MV *recv, long n, const MV *digits, int half) {
+  MV self = *recv;
+  int64_t nd = 0, i;
+  double number, f;
   if (n > 0) {
     if (tag_of(digits) == MRBBC_INT) {
       nd = int_of(digits);
@@ -16809,7 +16814,7 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
     /* round of an Integer or a Float (map(&:round)) */
     if (method < 0 && argc == 1 && strcmp(name, "round") == 0 &&
         (tag_of(&argv[1]) == MRBBC_INT || tag_of(&argv[1]) == MRBBC_FLT)) {
-      mrbbc_round(ret, &argv[1], 0, &argv[1]);
+      round_num(ret, &argv[1], 0, &argv[1], 0);
       return;
     }
     if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
