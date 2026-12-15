@@ -137,7 +137,8 @@ int dump_gem_layer(const std::string &layer) {
     out += m.singleton ? ",\"singleton\":true}" : ",\"singleton\":false}";
   }
   out += "]}\n";
-  std::fwrite(out.data(), 1, out.size(), stdout);
+  const std::size_t out_size = out.size();  // before data(): its exclusive loan of out conflicts with a later size()
+  std::fwrite(out.data(), 1, out_size, stdout);
   return 0;
 }
 
@@ -396,7 +397,8 @@ int main(int argc, char **argv) {
       return lines.empty() ? 0 : 3;
     }
     std::string ir = mrbbc::lower_module(m, path, options);
-    std::fwrite(ir.data(), 1, ir.size(), stdout);
+    const std::size_t ir_size = ir.size();  // before data(): its exclusive loan of ir conflicts with a later size()
+    std::fwrite(ir.data(), 1, ir_size, stdout);
   } catch (const mrbbc::Refused &e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 3;

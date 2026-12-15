@@ -337,6 +337,7 @@ if borrow_gate == 1
              "--effects", File.join(ROOT, "scripts", "pathb-containers.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-stdlib.effects"),
              "--effects", File.join(ROOT, "scripts", "pathb-stdio.effects"),
+             "--effects", File.join(ROOT, "scripts", "pathb-sqlite.effects"),
              "--emitted-only", bir]
   crc = status_of(*checker, out: checker_out, err: [:child, :out])
   report = File.file?(checker_out) ? File.read(checker_out) : ""

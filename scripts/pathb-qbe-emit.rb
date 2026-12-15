@@ -500,6 +500,14 @@ class BorrowLayouts
     loaded_pointers(ty)[off]
   end
 
+  def out_pointer_type(ty, off)
+    if head(ty) == 'ptr' && ty.length == 2
+      return nil unless off == 0
+      return head(ty[1]) == 'const' && ty[1].length == 2 ? ty[1][1] : ty[1]
+    end
+    pointer_type(ty, off)
+  end
+
   def field_type(ty, visiting)
     if ty.is_a?(String) && PRIMITIVES.key?(ty)
       n = PRIMITIVES[ty]
@@ -638,6 +646,12 @@ class BorrowCallEffects
       variadic = args.last.is_a?(Array) && args.last.length == 1 && (args.last[0] == 'variadic')
       args = args[0...-1] if variadic
       raise refused, 'variadic calls cannot return aliases' if variadic && f[2].length > 2
+      # (init-opt T) is an init argument that may also be null; (transient void) takes only SQLITE_TRANSIENT (see the checker).
+      args = args.each_with_index.map do |arg, i|
+        next ['addr', 'void'] if arg.is_a?(Array) && arg == ['transient', 'void']
+        next arg unless arg.is_a?(Array) && arg[0] == 'init-opt' && arg.length == 2
+        ['init', arg[1]]
+      end
       args.each do |arg|
         unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr counted counted-init counted-write external].include?(arg[0]) &&
                (%w[counted counted-init counted-write].include?(arg[0]) ? [3, 4] : [2]).include?(arg.length)
@@ -738,7 +752,7 @@ class BorrowCallEffects
       # iterator whose element pointer points into the elements the vector owns.
       raise refused, 'into effects describe a void or scalar call' unless into_forms.empty? || !(alias_result || external_result || unknown_result)
       into = into_forms.map do |form|
-        raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && [3, 4].include?(form[3].length)
+        raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && [1, 3, 4].include?(form[3].length)
         dest = layouts.number(form[1])
         offset = layouts.number(form[2])
         target = args[dest]
@@ -747,7 +761,10 @@ class BorrowCallEffects
           raise refused, 'into effects require a pointer held by an init, write or advance argument'
         end
         src = form[3]
-        if src[0] == 'loaded'
+        if src == ['external']
+          raise refused, 'into effects require a pointer held by an init, write or advance argument' unless layouts.out_pointer_type(target[1], offset)
+          source = {arg: nil, offset: 0, kind: 'shared', width: 0, owned: false, external: true}
+        elsif src[0] == 'loaded'
           source = loaded_source.call(src)
         elsif src[0] == 'from-arg'
           # (from-arg J OFF2 KIND): the address of byte OFF2 of argument J itself (a constructor binding a reference member
@@ -756,9 +773,9 @@ class BorrowCallEffects
           index = layouts.number(src[1])
           at = layouts.number(src[2])
           arg = args[index]
-          raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write].include?(arg[0])
-          raise refused, 'exclusive returned aliases require an addr or write source argument' if src[3] == 'exclusive' && arg[0] == 'read'
-          pointee = layouts.pointer_type(target[1], offset)
+          raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write cstr].include?(arg[0])
+          raise refused, 'exclusive returned aliases require an addr or write source argument' if src[3] == 'exclusive' && %w[read cstr].include?(arg[0])
+          pointee = layouts.out_pointer_type(target[1], offset)
           raise refused, 'into effects require a pointer held by an init, write or advance argument' unless pointee
           width = pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
           if arg[1] == 'void' || at + width > layouts.field_type(arg[1], [])[:size]
