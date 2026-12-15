@@ -13,6 +13,25 @@ for bounds such as `Iterator<Item = impl AsRef<[u8]>>`. The compiler and library
 together because upstream changed how it serializes MIR string literals. To use another build, set
 `MRUSTC` to its compiler and `MRUSTC_STD` to its matching `output-1.90.0` directory.
 
+### Faster repeat builds
+
+Use the same local cache options as the nfcxx driver. For example, run this twice.
+
+```sh
+scripts/mrustc-monomir.sh --cache=build/cache --cache-log=build/rust-cache.log \
+  tests/mrustc/vec_sum.rs -o build/vec_sum
+```
+
+`NFCXX_CACHE` and `NFCXX_CACHE_LOG` provide the same settings. Caching is opt-in. For a
+self-contained source, a hit skips mrustc, MIR translation, QBE and assembly. The key includes
+source and compiler contents, compile arguments, Rust library metadata and backend tools.
+For modules, includes, environment macros, external crates and unfamiliar flags, the driver
+runs mrustc first and keys the backend object on the emitted MIR and dependency layouts.
+The linker always runs using the current crate objects. Requests to keep intermediates or
+report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
+
+### Runtime coverage
+
 Run `tests/mrustc/run-monomir.sh` for the 26 runtime programs. They cover const generic enum
 constructors, associated type bounds, ties-to-even rounding, pointer atomics, integer matches,
 threads, 128-bit arithmetic, bit intrinsics, string matches, unsized values, enum niches and drop flags.
