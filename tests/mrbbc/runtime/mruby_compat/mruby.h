@@ -326,6 +326,11 @@ static inline bool nfcx_builtin(mrb_state *M, mrb_value recv, const char *name, 
     *out = mrbbc_responds_value(recv, nfcx_sym_name(mrb_symbol(argv[0])));
     return true;
   }
+  /* dup and clone (mrb_obj_dup): the runtime's, which runs initialize_copy */
+  if (argc == 0 && (strcmp(name, "dup") == 0 || strcmp(name, "clone") == 0)) {
+    mrbbc_send0(out, &recv, strcmp(name, "dup") == 0 ? MRBBC_M_DUP : MRBBC_M_CLONE);
+    return true;
+  }
   /* Class#allocate (mruby-marshal's load of a marshal_load class): an instance with no initialize run */
   if (argc == 0 && t == MRB_TT_CLASS && strcmp(name, "allocate") == 0) {
     mrbbc_alloc(out, &recv);
