@@ -95,3 +95,48 @@
 ; unique_ptr(T *p): the object takes ownership of p, which must be external memory (a new expression's result), so a
 ; local's address cannot be handed to it. (C1/C2 of the template constructor whose parameter is the pointer, PS0_.)
 (system-effects "_ZNSt10unique_ptrI" "vEEPS" (returns) (nothrow) (args init external))
+
+; std::initializer_list<T>: a pointer to the backing array (_M_array) and a length (_M_len), 16 bytes. begin() and end()
+; return a pointer into the backing array, which lives as long as the list object it was made for: an owned source of
+; the list (owned 0 shared for begin; address-only for end, as vector::end(), so the pair coexists and end is never
+; dereferenced), valid while the list lives, so a pointer used after the list's scope ends is inactive-loan. size()
+; reads the length. Only a list that is a local of the checked function gets this: the list a function receives by
+; value (a parameter) is a byval region with no borrowable place, so begin() and end() on it are refused (owned returned
+; alias requires a borrowed source), and so is a range-based for over a braced list, which reaches the list through
+; a temporary. size() works on both. The array is constant: the pointers are to const T.
+(system-effects "_ZNKSt16initializer_listI" "E5beginEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNKSt16initializer_listI" "E3endEv" (returns (owned 0 addr)) (nothrow) (args read))
+(system-effects "_ZNKSt16initializer_listI" "E4sizeEv" (returns) (nothrow) (args read))
+
+; std::function<R(Args...)> (_ZNSt8functionI / _ZNKSt8functionI). The object holds a callable, which may be a lambda that
+; captures a local by reference, so what these contracts rely on is that no local address ever gets into a function
+; object that checked code can reach. The constructor from a callable (F&&, a function pointer) and the assignment from
+; one have NO contract: the template rule refuses an argument that could hold a local address (a captured pointer or
+; reference), so a program that builds a std::function from a lambda is refused at that call. What remains are the
+; function objects that arrive from outside the checked frame (a parameter, whose callable the caller built) and copies
+; of them, which contain whatever the caller put there, none of it a local of this frame. Given that:
+; - the default constructor (empty), the copy constructor and the move constructor initialize the object, and a copy or
+;   move is the class itself (the same rule as a container's copy: contents come only through these contracts);
+; - the destructor and assignment from another function take the object exclusively, and assignment returns itself;
+; - operator bool and operator() read the object. operator() runs the callable: it may throw (bad_function_call, or what
+;   the callable throws) and may touch memory outside the checked frame, which holds no local address (the escape rule),
+;   and it can reach no local of this frame, since none was ever captured. The arguments are passed by value (value mode:
+;   a nonpointer scalar), so a pointer or reference argument, which the callable could keep, is not described and the
+;   call is refused. The result is a scalar or void; a pointer result is refused (it would need a provenance).
+; The object itself may be modified by a mutable callable through the const operator(): the checker treats the callable's
+; state as untracked memory the object owns, not as bytes a caller reads back.
+(system-effects "_ZNSt8functionI" "EC1Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt8functionI" "EC2Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt8functionI" "EC1ERK" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt8functionI" "EC2ERK" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt8functionI" "EC1EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt8functionI" "EC2EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt8functionI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt8functionI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt8functionI" "EaSERK" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt8functionI" "EaSEO" (returns (from-arg 0 0 exclusive)) (nothrow) (args write move))
+(system-effects "_ZNKSt8functionI" "EcvbEv" (returns) (nothrow) (args read))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value value value))
