@@ -169,6 +169,7 @@ static int range_span(const MV *rv, long len, long *start, long *count);
 static int is_set(const MV *v);
 static void hash_init(const MV *hash, const MV *argv, long argc, long kw);
 static int hash_subclass(MClass *c);
+static int ary_subclass(MClass *c);
 static int set_eq(const MV *a, const MV *b);
 static int set_binop(int op, MV *dst, const MV *a, const MV *b);
 static void set_inspect(Buf *b, const MV *v);
@@ -2816,9 +2817,13 @@ static const MDef *core_override(const MV *recv, const char *name, MDef *buf) {
   MClass *c = class_of_value(recv);
   const MDef *d = NULL;
   if (c == NULL || c == object_cls()) return NULL;
-  /* an instance of a program subclass of Hash (`class Enum < Hash`): the subclasses' own methods, then Hash's */
+  /* an instance of a program subclass of Hash (`class Enum < Hash`) or Array: the subclasses' own methods, then the core's */
   if (tag_of(recv) == MRBBC_HASH) {
     for (; c != NULL && c != builtin_cls(BC_HASH) && d == NULL; c = c->super) d = find_def(c->defs, name, buf);
+    if (d != NULL || c == NULL) return d;
+  }
+  if (tag_of(recv) == MRBBC_ARY) {
+    for (; c != NULL && c != builtin_cls(BC_ARRAY) && d == NULL; c = c->super) d = find_def(c->defs, name, buf);
     if (d != NULL || c == NULL) return d;
   }
   return find_def(c->defs, name, buf);
@@ -3189,6 +3194,13 @@ int mrbbc_find_init(const MV *obj, long argc, long kw) {
     time_init(obj, argc, kw);
     return -1;
   }
+  if (tag_of(obj) == MRBBC_ARY) {
+    /* an instance of a program subclass of Array: the program's initialize, else Array#initialize of no argument */
+    d = find_chain(ary_of(obj)->cls, "initialize", NULL, &buf);
+    if (d != NULL) return check_arity(d, argc, kw);
+    if (argc + (kw == 1) != 0) mrbbc_raise("NotImplementedError", "Array#initialize of arguments is not lowered yet");
+    return -1;
+  }
   if (tag_of(obj) == MRBBC_HASH) {
     /* an instance of a program subclass of Hash: the program's initialize, else Hash#initialize([default]) */
     d = find_chain(hash_of(obj)->cls, "initialize", NULL, &buf);
@@ -3339,8 +3351,6 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
       mrbbc_raise("TypeError", msg);
     }
     sup = cls_of(super);
-    if (sup == builtin_cls(BC_ARRAY))
-      mrbbc_raise("NotImplementedError", "subclassing core Array is not lowered yet");
     if (sup == builtin_cls(BC_RANGE))
       mrbbc_raise("NotImplementedError", "subclassing core Range is not lowered yet");
     if (sup == builtin_cls(BC_STRING))
@@ -4267,6 +4277,16 @@ static int exception_class(MClass *c) {
   return 0;
 }
 
+/* whether c is a program's subclass of Array (Array itself is not) */
+static int ary_subclass(MClass *c) {
+  MClass *a = builtin_cls(BC_ARRAY);
+  if (c == NULL || c == a) return 0;
+  for (c = c->super; c != NULL; c = c->super) {
+    if (c == a) return 1;
+  }
+  return 0;
+}
+
 /* whether c is a program's subclass of Hash (Hash itself is not) */
 static int hash_subclass(MClass *c) {
   MClass *h = builtin_cls(BC_HASH);
@@ -4302,6 +4322,12 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     mrbbc_raise("NotImplementedError", "Hash.new without a block is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_RANGE))
     mrbbc_raise("NotImplementedError", "constructing core Range is not lowered; use a literal");
+  if (ary_subclass(cls_of(cls))) {
+    /* a program subclass of Array: an empty Array of the class, which its initialize (mrbbc_find_init) may fill */
+    mrbbc_ary_new(dst, 0);
+    ary_of(dst)->cls = cls_of(cls);
+    return;
+  }
   if (hash_subclass(cls_of(cls))) {
     /* a program subclass of Hash: a Hash of the class, which its initialize (or Hash's, mrbbc_find_init) sets up */
     mrbbc_hash_new(dst, 0);
@@ -5096,7 +5122,7 @@ RT_SHARED const char *class_name(const MV *v) {
     case MRBBC_TRUE: return "TrueClass";
     case MRBBC_FALSE: return "FalseClass";
     case MRBBC_STR: return "String";
-    case MRBBC_ARY: return "Array";
+    case MRBBC_ARY: return ary_of(v)->cls != NULL ? ary_of(v)->cls->name : "Array";
     case MRBBC_HASH: return hash_of(v)->cls != NULL ? hash_of(v)->cls->name : "Hash";
     case MRBBC_SYM: return "Symbol";
     case MRBBC_OBJ: return obj_of(v)->cls->name;
@@ -5454,7 +5480,8 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
 }
 
 /* The program's method of the name for an instance, found on its class and the superclasses (-1 when there is none, and
- * for any other value: only an instance of a program class, or of a program's subclass of Hash, has methods of the program).
+ * for any other value: only an instance of a program class, or of a program's subclass of Hash or Array, has methods of the
+ * program).
  * A wrong count is an ArgumentError. */
 static int user_method(const MV *recv, const char *name, long argc) {
   MDef buf;
@@ -5463,6 +5490,11 @@ static int user_method(const MV *recv, const char *name, long argc) {
     /* the subclasses' methods (Hash's builtin of the name precedes Object's) */
     MClass *c;
     for (c = hash_of(recv)->cls, d = NULL; c != NULL && c != builtin_cls(BC_HASH) && d == NULL; c = c->super) d = find_def(c->defs, name, &buf);
+    return d == NULL ? -1 : check_arity(d, argc, 0);
+  }
+  if (tag_of(recv) == MRBBC_ARY && ary_of(recv)->cls != NULL) {
+    MClass *c;
+    for (c = ary_of(recv)->cls, d = NULL; c != NULL && c != builtin_cls(BC_ARRAY) && d == NULL; c = c->super) d = find_def(c->defs, name, &buf);
     return d == NULL ? -1 : check_arity(d, argc, 0);
   }
   if (tag_of(recv) != MRBBC_OBJ) return -1;
@@ -9998,7 +10030,7 @@ static MClass *class_of_value(const MV *v) {
     case MRBBC_BIG: return builtin_cls(BC_INTEGER);
     case MRBBC_FLT: return builtin_cls(BC_FLOAT);
     case MRBBC_STR: return builtin_cls(BC_STRING);
-    case MRBBC_ARY: return builtin_cls(BC_ARRAY);
+    case MRBBC_ARY: return ary_of(v)->cls != NULL ? ary_of(v)->cls : builtin_cls(BC_ARRAY);
     case MRBBC_HASH: return hash_of(v)->cls != NULL ? hash_of(v)->cls : builtin_cls(BC_HASH);
     case MRBBC_SYM: return builtin_cls(BC_SYMBOL);
     case MRBBC_BLK: return builtin_cls(clo_of(v)->meth ? BC_METHOD : BC_PROC);
@@ -10888,6 +10920,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         copy = new_ary_value(ary_of(recv)->len);
         mark = gc_protect(&copy);
         for (k = 0; k < ary_of(recv)->len; k++) mrbbc_ary_push(&copy, &ary_of(recv)->items[k]);
+        ary_of(&copy)->cls = ary_of(recv)->cls;  /* a subclass's copy is of the subclass, as a Hash's */
         gc_unprotect(mark);
       } else if (tag_of(recv) == MRBBC_HASH) {
         MHash *h = hash_of(recv), *n;
@@ -15410,7 +15443,7 @@ static inline MClass *class_of_quick(const MV *v) {
   switch (tag_of(v)) {
     case MRBBC_OBJ: return obj_of(v)->cls;
     case MRBBC_STR: c = bcls[BC_STRING]; break;
-    case MRBBC_ARY: c = bcls[BC_ARRAY]; break;
+    case MRBBC_ARY: c = ary_of(v)->cls != NULL ? ary_of(v)->cls : bcls[BC_ARRAY]; break;
     case MRBBC_INT: c = bcls[BC_INTEGER]; break;
     case MRBBC_SYM: c = bcls[BC_SYMBOL]; break;
     case MRBBC_NIL: c = bcls[BC_NIL]; break;
@@ -15424,8 +15457,9 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
     /* is_a?(SomeClass), the common form (x.is_a?(Array)), in a small frame: the superclass chain only, nothing allocated
      * (the receiver and the argument are the caller's registers) */
     MClass *t = cls_of(arg), *c, *object;
-    /* a String or an Array (once builtin_cls has made its class): its ancestor classes are its class, Object and BasicObject */
-    c = is_str(recv) ? bcls[BC_STRING] : tag_of(recv) == MRBBC_ARY ? bcls[BC_ARRAY] : NULL;
+    /* a String or an Array (once builtin_cls has made its class; not of a program subclass): its ancestor classes are its
+     * class, Object and BasicObject */
+    c = is_str(recv) ? bcls[BC_STRING] : tag_of(recv) == MRBBC_ARY && ary_of(recv)->cls == NULL ? bcls[BC_ARRAY] : NULL;
     if (c != NULL) {
       rc_push_item(dst, bool_value(t == c || t == object_cls() || t == basic_cls));
       return;
@@ -22014,6 +22048,11 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
       fd = mrbbc_uv_open(path, 1);
       if (fd < 0) host_open_error(fd, path);
       host_write(dst, fd, &roots[2], 1);
+    } else if (is_file && argc == 1 && strcmp(name, "symlink?") == 0) {
+      /* File.symlink? where File is not known to be the host's at the site (a nested File of the program's): lstat's kind */
+      long long size = 0;
+      int kind = 0;
+      rc_push_item(dst, bool_value(mrbbc_uv_stat(path, 0, &size, &kind) == 0 && kind == MRBBC_UV_LINK));
     } else if (argc == 1 && strcmp(cls, "IO") != 0 && (strcmp(name, "exist?") == 0 ||
                (is_file && (strcmp(name, "file?") == 0 || strcmp(name, "directory?") == 0 || strcmp(name, "executable?") == 0 ||
                             strcmp(name, "readable?") == 0)))) {
@@ -24106,7 +24145,7 @@ static int new_plain(MClass *c) {
       c == builtin_cls(BC_REGEXP) || c == builtin_cls(BC_MATCH) || c == builtin_cls(BC_TIME) || c == builtin_cls(BC_FIBER) ||
       c == builtin_cls(BC_STRUCT) || c == builtin_cls(BC_DATA) || c == builtin_cls(BC_RANDOM))
     return 0;
-  if (hash_subclass(c) || exception_class(c)) return 0;
+  if (hash_subclass(c) || ary_subclass(c) || exception_class(c)) return 0;
   return strcmp(c->name, "IO") != 0 && strcmp(c->name, "File") != 0 && strcmp(c->name, "Dir") != 0;
 }
 
@@ -27101,6 +27140,32 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       for (i = 0; i < n; i++) rc_set_item(&ary_of(recv)->items[i], ary_of(&out)->items[i]);
       ary_of(recv)->len = n;
       gc_unprotect(mark);
+      rc_push_item(dst, *recv);
+      return;
+    }
+    case MRBBC_X_REVERSE_BANG: {
+      /* Array#reverse! and String#reverse!: the receiver reversed in place */
+      long lo, hi;
+      if (tag_of(recv) == MRBBC_STR) {
+        Buf out = BUF_INIT;
+        MV rev;
+        int mark;
+        check_mutable(recv);
+        rev = str_reverse(recv);
+        mark = gc_protect(&rev);
+        if (str_of(&rev)->len > 0) buf_put(&out, str_of(&rev)->p, (size_t)str_of(&rev)->len);
+        str_store(dst, (MV *)recv, &out, str_of(recv)->enc);
+        buf_release(&out);
+        gc_unprotect(mark);
+        return;
+      }
+      if (tag_of(recv) != MRBBC_ARY) no_method("reverse!", recv);
+      check_mutable(recv);
+      for (lo = 0, hi = ary_of(recv)->len - 1; lo < hi; lo++, hi--) {
+        MV t = ary_of(recv)->items[lo];
+        ary_of(recv)->items[lo] = ary_of(recv)->items[hi];
+        ary_of(recv)->items[hi] = t;
+      }
       rc_push_item(dst, *recv);
       return;
     }

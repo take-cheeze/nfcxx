@@ -239,6 +239,7 @@ typedef struct MAry {
   /* the doubles of the items the lowered code keeps unboxed (an item is then the word MRBBC_W_FLTIV), while the header's
    * fitems bit is set; NULL until the first such item (mrbbc_ary_fd), freed when the runtime first reads the Array */
   double *fd;
+  struct MClass *cls; /* the program's subclass of Array the array is an instance of (`class PySet < Array`), NULL for Array */
 } MAry;
 
 /* A hash of the program: pairs of keys and values in order (a key set again keeps its place). */
