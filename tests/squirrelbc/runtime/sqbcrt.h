@@ -1,7 +1,7 @@
 /* The values of the Squirrel 3.2 subset the lowered IR (tools/squirrelbc/sq_lower.cpp) computes on, and the helpers the IR
  * calls for the slow paths. The layout is the IR's: 16 bytes, the tag (a Squirrel object type word, sqobject.h) at offset 0
  * and the payload at offset 8. An integer or a boolean is its value; a string, table or closure is a pointer to its object
- * (sqbcrt.c). Objects are never freed: the runtime is a test harness, not a collector. */
+ * (sqbcrt.c). Objects are reference counted (sqbcrt.c's header comment). */
 #ifndef NFCXX_SQBCRT_H
 #define NFCXX_SQBCRT_H
 
@@ -91,5 +91,16 @@ void sqbc_rt_call(const SQV *callee, SQV *ret, SQV *frame, int nargs);
 
 /* The text of a string value (NUL-terminated, the bytes of the Squirrel string). */
 const char *sqbc_rt_text(const SQV *v);
+
+/* The lowered code's register writes (sqbcrt.c, the reference counts): PUT stores an immediate (a tag and a payload) into DST,
+ * MOVE copies SRC into DST, TAKE moves SRC (a scratch value, the rv of a Get) into DST and clears SRC, CLEAR releases a
+ * slot. Each one gives DST its own holder of the value and releases the one it had. */
+void sqbc_rt_put(SQV *dst, uint32_t tag, int64_t pay);
+void sqbc_rt_move(SQV *dst, const SQV *src);
+void sqbc_rt_take(SQV *dst, SQV *src);
+void sqbc_rt_clear(SQV *slot);
+void sqbc_rt_null(SQV *slot);
+/* The end of a run: the stack, the root table and the pool are released (a cycle of objects is not freed). */
+void sqbc_rt_shutdown(void);
 
 #endif /* NFCXX_SQBCRT_H */
