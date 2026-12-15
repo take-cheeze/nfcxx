@@ -13,8 +13,8 @@ work=${TMPDIR:-/tmp}/mrbbc-runtime.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
 
-# Onigmo (the Regexp of mrbrt.c), built as a static library by onigmo.sh: its include directory and the archive
-onig_out=$("$rt/onigmo.sh") || exit 1
+# Naraku (the Regexp of mrbrt.c), built as a static library by naraku.sh: its include directory and the archive
+onig_out=$("$rt/naraku.sh") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 

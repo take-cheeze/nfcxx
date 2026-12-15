@@ -52,10 +52,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-/* Onigmo 6.2.0 (the static library of tests/mrbbc/runtime/onigmo.sh): the Ruby syntax of Regexp. MRBBC_NO_REGEXP=1 builds
- * the runtime without it, for a program that makes no Regexp: a String pattern (sub, gsub, scan, split) matches as the
- * literal it is, and compiling a Regexp raises NotImplementedError. URI's parser is Onigmo's, so URI goes too
- * (MRBBC_NO_URI). The region keeps the fields of Onigmo's that the runtime reads, for the one group of a literal. */
+/* Naraku (the static library of tests/mrbbc/runtime/naraku.sh, via naraku_onigmo.h): the Ruby syntax of Regexp.
+ * MRBBC_NO_REGEXP=1 builds the runtime without it, for a program that makes no Regexp: a String pattern (sub, gsub,
+ * scan, split) matches as the literal it is, and compiling a Regexp raises NotImplementedError. URI's parser is Naraku's,
+ * so URI goes too (MRBBC_NO_URI). The region keeps the fields of Onigmo's that the runtime reads, for the one group of
+ * a literal. */
 #ifndef MRBBC_NO_REGEXP
 #define MRBBC_NO_REGEXP 0
 #endif
@@ -63,13 +64,13 @@
 #define MRBBC_NO_URI MRBBC_NO_REGEXP
 #endif
 #if MRBBC_NO_REGEXP && !MRBBC_NO_URI
-#error "MRBBC_NO_REGEXP needs MRBBC_NO_URI (URI's parser is Onigmo's)"
+#error "MRBBC_NO_REGEXP needs MRBBC_NO_URI (URI's parser is Naraku's)"
 #endif
 #if MRBBC_NO_REGEXP
 typedef void *OnigRegex;
 typedef struct OnigRegion { int num_regs; long *beg, *end, beg0, end0; } OnigRegion;
 #else
-#include <onigmo.h>
+#include <naraku_onigmo.h>
 #endif
 
 /* sin, cos, atan2, hypot and pow, whose last bits a program prints (Complex.polar, Complex#abs and #arg, Float#**,

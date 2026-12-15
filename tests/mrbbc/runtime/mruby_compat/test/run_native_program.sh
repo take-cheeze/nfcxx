@@ -15,7 +15,7 @@ case "$value" in 8|4|16) ;; *) echo 'MRBBC_VALUE must be 8, 4 or 16' >&2; exit 2
 cd "$root"
 scripts/setup-mrbbc.sh >/dev/null
 scripts/setup-qbe.sh >/dev/null
-onig_out=$("$rt/onigmo.sh") || exit 1
+onig_out=$("$rt/naraku.sh") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 work=${TMPDIR:-/tmp}/native-program.$$

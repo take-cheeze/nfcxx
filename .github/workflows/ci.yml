@@ -103,7 +103,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: build/poly-rb
-          key: nfcpoly-rb-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-rb.sh', 'scripts/setup-poly-rb.rb', 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb', 'tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc', 'tests/mrbbc/runtime/onigmo.sh', 'lib/ast/rb/**', 'tools/mrbbc/**') }}-${{ steps.key.outputs.host }}
+          key: nfcpoly-rb-${{ runner.os }}-${{ hashFiles('scripts/setup-poly-rb.sh', 'scripts/setup-poly-rb.rb', 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb', 'tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc', 'tests/mrbbc/runtime/naraku.sh', 'lib/ast/rb/**', 'tools/mrbbc/**') }}-${{ steps.key.outputs.host }}
 
       # The Go library (scripts/setup-poly-go.sh: yaegi in a cgo library, built by the host's Go and gcc, shared by both back ends).
       - name: Restore the nfcpoly Go library
@@ -241,8 +241,8 @@ jobs:
             build/mrbbc-scripts
             build/mrbbc/mrbbc_lower
             build/mrbbc/mrbbc_lower.stamp
-            build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
-            build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
+            build/mrbbc-naraku/naraku/include/naraku_onigmo.h
+            build/mrbbc-naraku/naraku/build/libnaraku.a
           key: ${{ steps.mrbbc-key.outputs.key }}
 
       - uses: ruby/setup-ruby@v1
@@ -536,6 +536,7 @@ jobs:
             - "nfcxx"
             - "scripts/pathb-qbe-emit.rb"
             - "scripts/mrb.rb"
+            - "3rd/naraku"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
             - "scripts/setup-qbe.sh"
@@ -578,6 +579,7 @@ jobs:
             - "scripts/mruby-tool-config.rb"
             - "scripts/mruby-ninja.rb"
             - "tests/mruby-ninja/**"
+            - "3rd/naraku"
             - "3rd/mruby-onig-regexp"
             - "3rd/mruby-json"
             - "scripts/setup-qbe.sh"
@@ -1053,8 +1055,8 @@ jobs:
             build/mrbbc-scripts
             build/mrbbc/mrbbc_lower
             build/mrbbc/mrbbc_lower.stamp
-            build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
-            build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
+            build/mrbbc-naraku/naraku/include/naraku_onigmo.h
+            build/mrbbc-naraku/naraku/build/libnaraku.a
           key: ${{ steps.mrbbc-key.outputs.key }}
 
       - name: Native QBE and C emitters
@@ -1154,14 +1156,14 @@ jobs:
       - name: mrbbc backend lowering and runtime
         run: |
           sudo apt-get install -y -qq libuv1-dev pkg-config
-          git submodule update --init --depth 1 3rd/mruby-onig-regexp
+          git submodule update --init --depth 1 3rd/naraku
           # a restored lowerer is older than the checkout's sources, which would make every build that runs it (ensure_lower in
           # bc2cpp/tools/script_world/mrbbc_build.rb) run setup-mrbbc.sh again; nothing built before it here lists it
           [ ! -f build/mrbbc/mrbbc_lower ] || touch build/mrbbc/mrbbc_lower
           scripts/setup-mrbbc.sh
           scripts/setup-slot-bytecode.sh
           scripts/setup-qbe.sh
-          bash tests/mrbbc/runtime/onigmo.sh > /dev/null  # build the Onigmo library once, before the parallel tests
+          bash tests/mrbbc/runtime/naraku.sh > /dev/null  # build the Onigmo library once, before the parallel tests
           # the driver's helpers and scripts/mrb.rb's native builds (tests/mrb-mrbbc, below: the most-run scripts;
           # worlds-mrbbc.list covers the rest), built at once (one process per helper, as many as processors)
           bundle exec ruby scripts/setup-mrbbc-scripts.rb --all --script=pathb-wasm-emit --script=pathb-wgsl-emit \
@@ -1332,8 +1334,8 @@ jobs:
             build/mrbbc-scripts
             build/mrbbc/mrbbc_lower
             build/mrbbc/mrbbc_lower.stamp
-            build/mrbbc-onigmo/onigmo-6.2.0/onigmo.h
-            build/mrbbc-onigmo/onigmo-6.2.0/.libs/libonigmo.a
+            build/mrbbc-naraku/naraku/include/naraku_onigmo.h
+            build/mrbbc-naraku/naraku/build/libnaraku.a
           key: mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-none
           restore-keys: mrbbc-scripts-${{ runner.os }}-${{ runner.arch }}-
 
@@ -1341,13 +1343,13 @@ jobs:
       # scripts/ci/rebalance_worlds.rb) first; the log ends with each world's time.
       - name: Native mrbbc worlds (4 at a time)
         run: |
-          git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp
+          git submodule update --init --depth 1 3rd/qbe 3rd/naraku
           rm -rf build/mrbbc-scripts
           scripts/setup-mrbbc.sh
           # up to date by its stamp: newer than the checkout's sources, so a world's build does not ask setup-mrbbc.sh again
           touch build/mrbbc/mrbbc_lower
           scripts/setup-qbe.sh
-          bash tests/mrbbc/runtime/onigmo.sh > /dev/null
+          bash tests/mrbbc/runtime/naraku.sh > /dev/null
           bundle exec ruby tests/bc2cpp/run_worlds.rb --jobs 4
 
   # mrbc-snapshot: the oracle-free verification. bc2cpp/tools/mrbc_rb/snapshot.txt (and snapshot_world.txt for the inputs of the pinned
@@ -1450,10 +1452,10 @@ jobs:
           restore-keys: mrbbc-rt-cache-${{ runner.os }}-
       - name: Build native bc2cpp via mrbbc
         run: |
-          git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp
+          git submodule update --init --depth 1 3rd/qbe 3rd/naraku
           scripts/setup-mrbbc.sh
           scripts/setup-qbe.sh
-          bash tests/mrbbc/runtime/onigmo.sh > /dev/null
+          bash tests/mrbbc/runtime/naraku.sh > /dev/null
           bundle exec scripts/setup-bc2cpp-native.sh
       - name: Verify native bc2cpp parity
         run: |

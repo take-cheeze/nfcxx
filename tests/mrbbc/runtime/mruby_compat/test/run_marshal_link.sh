@@ -6,7 +6,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/../../../../.." && pwd)
 rt=$root/tests/mrbbc/runtime
-onig_out=$("$rt/onigmo.sh") || exit 1
+onig_out=$("$rt/naraku.sh") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 mr=$root/3rd/mruby-marshal

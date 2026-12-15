@@ -1,0 +1,9 @@
+(unclosed: RegexpError: '(unclosed' is an invalid regular expression because unterminated group.
+[z-a]: RegexpError: '[z-a]' is an invalid regular expression because character class range out of order.
+a{2,1}: RegexpError: 'a{2,1}' is an invalid regular expression because numbers in quantifier are out of order.
+a): RegexpError: 'a)' is an invalid regular expression because unmatched close parenthesis.
+[false, true, false, false, false, true]
+stop at *b true
+false
+RegexpError StandardError true
+false

@@ -18,7 +18,7 @@ libs="$lib -lpthread -ldl -lm -latomic"
 work=${TMPDIR:-/tmp}/mrbbc-mmtk.$$
 mkdir -p "$work"
 trap 'rm -rf "$work"' EXIT
-onig_out=$("$rt/onigmo.sh") || exit 1
+onig_out=$("$rt/naraku.sh") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 flags="-std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE=${MRBBC_VALUE:-8} -DMRBBC_GC_MMTK=1 -I$onig_inc"

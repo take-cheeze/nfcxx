@@ -17,7 +17,7 @@ require_relative 'nfcxx-mrbbc-build'
 
 # a superset of what any helper's build reads (the stamp has the exact list): the cache key of build/mrbbc-scripts in CI
 CACHE_KEY_FILES = %w[bc2cpp/tools/bc2cpp/**/*.rb bc2cpp/tools/mrbc_rb/**/*.rb bc2cpp/tools/script_world/*.rb tools/mrbbc/*
-                     tests/mrbbc/runtime/*.{c,h,inc} tests/mrbbc/runtime/onigmo.sh scripts/nfcxx-mrbbc.rb scripts/nfcxx-mrbbc-build.rb
+                     tests/mrbbc/runtime/*.{c,h,inc} tests/mrbbc/runtime/naraku.sh scripts/nfcxx-mrbbc.rb scripts/nfcxx-mrbbc-build.rb
                      scripts/setup-mrbbc-scripts.rb scripts/setup-mrbbc-scripts.sh scripts/setup-mrbbc.sh scripts/pathb-qbe-emit.rb
                      Gemfile.lock].freeze
 
@@ -79,7 +79,7 @@ if builds.any? { |_, helper| helper }
   # and Onigmo, which builds running at once must not both write. Either one remade is an input of every stamp, so the helpers
   # are checked again. (The runtime's objects are safe to share: MrbbcRuntimeCache locks each.)
   ScriptWorldMrbbcBuild.ensure_lower
-  ScriptWorldMrbbcBuild.capture(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
+  ScriptWorldMrbbcBuild.capture(File.join(root, 'tests/mrbbc/runtime/naraku.sh'))
   builds = plan.call
 end
 

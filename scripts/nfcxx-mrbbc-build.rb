@@ -23,7 +23,7 @@ module NfcxxMrbbcBuild
   def settings(what)
     [*what, "value #{ENV.fetch('MRBBC_VALUE', '8')}", "cc #{cc}", "cc-version #{cc_version}",
      "rt-cflags #{ENV.fetch('RT_CFLAGS', '')}", "qbe #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.qbe)}",
-     "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "onigmo #{ENV.fetch('MRBBC_ONIGMO_DIR', '')}"]
+     "lower #{NfcxxMrbbc.stamp_name(ScriptWorldMrbbcBuild.lower)}", "naraku #{ENV.fetch('MRBBC_NARAKU_DIR', '')}"]
   end
 
   # the stamp's inputs out of PATHS: files of the repository (gems installed under it excluded: Gemfile.lock stands for them),

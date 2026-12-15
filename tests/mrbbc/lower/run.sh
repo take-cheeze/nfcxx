@@ -239,18 +239,16 @@ fi
 "$dir/build_lower.sh" "$work/lower" &
 lower_pid=$!
 nfcast_pid=
-# Onigmo (the Regexp of mrbrt.c), built as a static library by onigmo.sh: its include directory and the archive
+# Naraku (the Regexp of mrbrt.c), built as a static library by naraku.sh: its include directory and the archive
 if [ "$TARGET" = armhf ]; then
-  onig_out=$(MRBBC_ONIGMO_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-armhf") || exit 1
+  onig_out=$(MRBBC_NARAKU_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/naraku.sh" "$root/build/mrbbc-naraku-armhf") || exit 1
 elif [ "$TARGET" = cortex-m4 ]; then
-  # without the Unicode property tables, which do not fit the 512 KiB flash
-  onig_out=$(MRBBC_ONIGMO_HOST=arm-none-eabi CFLAGS="$ARM_ARCH" LDFLAGS="--specs=nosys.specs" \
-    MRBBC_ONIGMO_NO_UNICODE_PROPERTIES=1 "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-m4f") || exit 1
+  onig_out=$(MRBBC_NARAKU_HOST=arm-none-eabi CFLAGS="$ARM_ARCH" "$rt/naraku.sh" "$root/build/mrbbc-naraku-m4f") || exit 1
   # shellcheck disable=SC2086
   $CC $ARM_ARCH -std=c99 -Wall -Wextra -Werror -c -o "$work/startup.o" "$root/tests/mrbbc/cortex-m4/startup.c" || exit 1
   LFLAGS="--specs=rdimon.specs -nostartfiles -Wl,--wrap=_sbrk -T $root/tests/mrbbc/cortex-m4/cortex-m4.ld -Wl,--gc-sections $work/startup.o"
 else
-  onig_out=$("$rt/onigmo.sh") || exit 1
+  onig_out=$("$rt/naraku.sh") || exit 1
 fi
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
