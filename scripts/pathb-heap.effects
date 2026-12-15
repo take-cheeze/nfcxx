@@ -17,3 +17,9 @@
 (call-effects "_ZdaPvSt11align_val_t" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long)))
 (call-effects "_ZdlPvmSt11align_val_t" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value unsigned_long)))
 (call-effects "_ZdaPvmSt11align_val_t" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value unsigned_long)))
+; The C allocator, with the same trust: malloc, calloc and realloc return external memory (or null), and free and
+; realloc take only an external or null pointer. A use after free and a double free are not reported.
+(call-effects "malloc" (returns (ptr void) (external)) (nothrow) (noescape) (closed) (args (value unsigned_long)))
+(call-effects "calloc" (returns (ptr void) (external)) (nothrow) (noescape) (closed) (args (value unsigned_long) (value unsigned_long)))
+(call-effects "realloc" (returns (ptr void) (external)) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long)))
+(call-effects "free" (returns void) (nothrow) (noescape) (closed) (args (external void)))

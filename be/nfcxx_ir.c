@@ -1392,6 +1392,25 @@ typedef struct ir_layout_ent {
 
 static int ir_is_base_storage(a_class_type_supplement_ptr extra, a_field_ptr f);
 
+/* The marks the borrow checker reads beside a record (docs/notes/pathb-borrowck.md, "External fields" and "Reference
+   members"): (borrow-external (struct "N") OFF) for a pointer field marked [[nfcxx::external]], also as a member of a
+   union field (whose members lie at its offset), and (borrow-held (struct "N") OFF) for a reference member. */
+static char *ir_layout_marks(const char *name, a_type_ptr ft, unsigned long long off, int external, char *marks)
+{
+  a_type_ptr s = skip_typerefs(ft);
+  if (s->kind == tk_pointer) {
+    if (s->variant.pointer.is_reference) return ir_fmt("%s(borrow-held %s %llu)\n", marks, name, off);
+    if (external) return ir_fmt("%s(borrow-external %s %llu)\n", marks, name, off);
+    return marks;
+  }
+  if (s->kind == tk_union) {
+    a_field_ptr m;
+    for (m = s->variant.class_struct_union.field_list; m != NULL; m = m->next)
+      if (!m->is_bit_field) marks = ir_layout_marks(name, m->type, off + (unsigned long long)m->offset, m->nfcxx_external, marks);
+  }
+  return marks;
+}
+
 /* Add the record of struct s, or return 0 when it has none. A non-virtual direct base that takes bytes is a field named
    <baseN> at its offset, with its own record, as any struct field; an empty base takes no bytes and is not listed. A
    union is a (union-of ...) field (ir_layout_field_type), named <unionN> when it is anonymous: the checker requires
@@ -1402,7 +1421,7 @@ static int ir_is_base_storage(a_class_type_supplement_ptr extra, a_field_ptr f);
 static int ir_layout_record(a_type_ptr s)
 {
   a_class_type_supplement_ptr extra = s->variant.class_struct_union.extra_info;
-  char *name = ir_capture_type(s, 1), *fields = (char *)"", *ft;
+  char *name = ir_capture_type(s, 1), *fields = (char *)"", *ft, *marks = (char *)"";
   char *deps[256];
   ir_layout_ent ents[256];
   int ndeps = 0, nents = 0, nbase = 0, nunion = 0, i, j;
@@ -1447,6 +1466,7 @@ static int ir_layout_record(a_type_ptr s)
     ents[nents].name = fname;
     ents[nents].type = ft;
     nents++;
+    if (!ir_is_base_storage(extra, f)) marks = ir_layout_marks(name, f->type, off, f->nfcxx_external, marks);
     if (!ir_layout_deps(f->type, deps, &ndeps)) return 0;
   }
   /* Base storage comes out of declaration order: the fields are listed by offset. */
@@ -1469,7 +1489,7 @@ static int ir_layout_record(a_type_ptr s)
   }
   r = &ir_layout_recs[ir_layout_n++];
   r->name = name;
-  r->text = ir_fmt("(borrow-layout %s %llu %llu%s)\n", name, size, align, fields);
+  r->text = ir_fmt("(borrow-layout %s %llu %llu%s)\n%s", name, size, align, fields, marks);
   r->ndeps = ndeps;
   r->deps = (char **)malloc((size_t)(ndeps ? ndeps : 1) * sizeof *r->deps);
   if (r->deps == NULL) abort();
@@ -1933,6 +1953,14 @@ static void ir_fact_close_all(int d)
 /* The labels of a function, with the open-local count at each (flag only). A block restores the count at its end, as
    ir_fact_close_to does when lowering it. A label inside an expression (a statement expression) is not seen: its jumps
    close nothing, as before. */
+/* A block the lowering made without a scope of its own (lower_il.c puts the dynamic initialization of an if or switch
+   init-statement in one) leaves its locals to the enclosing block, the condition's scope: they live through the condition
+   and both branches. */
+static int ir_block_leaves_locals(a_statement_ptr s)
+{
+  return s->compiler_generated && (s->variant.block.extra_info == NULL || s->variant.block.extra_info->assoc_scope == NULL);
+}
+
 static void ir_lbl_add(void *lbl, int depth)
 {
   ir_lbl_depth *r = (ir_lbl_depth *)malloc(sizeof *r);
@@ -1959,7 +1987,7 @@ static void ir_scan_labels(a_statement_ptr s, int *n)
     case stmk_block: {
       int saved = *n;
       for (t = s->variant.block.statements; t != NULL; t = t->next) ir_scan_labels(t, n);
-      *n = saved;
+      if (!ir_block_leaves_locals(s)) *n = saved;
       return;
     }
     case stmk_decl:
@@ -2123,16 +2151,126 @@ static void ir_tmp_mark(int d, int entry)
   if (ir_borrow) ir_line(d, entry ? "\004" : "\003");
 }
 
+/* The lowering splits one C++ full expression into statements linked by pointer temporaries: `return {j + 1, gt};` stores the
+   address of the materialized `j + 1` in a pointer temporary, in a full expression of its own, and passes the pointer to the
+   constructor in the next. The C++ temporary lives to the end of the whole full expression, so a temporary whose address is
+   stored in a temporary kept for the function (uses -1) is kept for the function too (to a fixed point). */
+static void ir_tmp_widen(const char *data, size_t len)
+{
+  int changed = 1;
+  while (changed) {
+    size_t i = 0;
+    changed = 0;
+    while (i < len) {
+      size_t eol = i, p, e, vb, db;
+      while (eol < len && data[eol] != '\n') eol++;
+      p = i;
+      while (p < eol && data[p] == ' ') p++;
+      i = eol + 1;
+      /* (store (ptr ...) DEST VALUE): VALUE and DEST are the last two tokens */
+      if (eol - p < 12 || strncmp(data + p, "(store (ptr ", 12) != 0 || data[eol - 1] != ')') continue;
+      e = eol - 1;
+      vb = e;
+      while (vb > p && data[vb - 1] != ' ') vb--;
+      if (vb <= p + 1) continue;
+      db = vb - 1;
+      while (db > p && data[db - 1] != ' ') db--;
+      {
+        ir_tmp_use *val = NULL, *dst = NULL, *u;
+        for (u = ir_tmp_uses; u != NULL; u = u->next) {
+          size_t n = strlen(u->op);
+          if (n == e - vb && strncmp(data + vb, u->op, n) == 0) val = u;
+          if (n == vb - 1 - db && strncmp(data + db, u->op, n) == 0) dst = u;
+        }
+        if (val != NULL && dst != NULL && dst->uses == -1 && val->uses != -1) {
+          val->uses = -1;
+          changed = 1;
+        }
+      }
+    }
+  }
+}
+
 /* Write the function body text with its temporary facts resolved (above), and forget the function's temporaries. Text
    that followed a dropped line on the same line (a closing parenthesis) is kept, joined to the line before. */
+static void ir_tmp_widen(const char *data, size_t len);
+
+/* An object no call registers (a temporary whose constructor makes no code: the empty allocator() of a default argument,
+   `const _Alloc& __a = _Alloc()`) is registered before its first use after each of its destructions, in the order of the
+   text: at its first use, and again in each loop iteration that destroys it. The landing pads only destroy objects that
+   are live, so a use there registers nothing; they follow the body, and the scan stops at the first. */
+typedef struct ir_reg_at {
+  size_t at;
+  const char *op;
+} ir_reg_at;
+
+static int ir_line_mentions(const char *data, size_t p, size_t eol, const char *op)
+{
+  size_t n = strlen(op), k;
+  for (k = p; k + n <= eol; k++)
+    if (memcmp(data + k, op, n) == 0) return 1;
+  return 0;
+}
+
+static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
+{
+  ir_reg_at *regs = NULL;
+  int n = 0, cap = 0, j;
+  *count = 0;
+  if (!ir_borrow) return NULL;
+  for (j = 0; j < ir_obl_n; j++) {
+    const char *op = ir_obl[j];
+    char *mark = ir_fmt("\005%s\002", op), *drop = ir_fmt("(drop-state %s)", op + 1);
+    size_t i = 0;
+    int live = 0;
+    if (ir_line_mentions(data, 0, len, mark)) continue; /* registered by a constructor call or a declaration */
+    while (i < len) {
+      size_t eol = i, p;
+      while (eol < len && data[eol] != '\n') eol++;
+      p = i;
+      while (p < eol && data[p] == ' ') p++;
+      if (eol - p >= 8 && strncmp(data + p, "(eh-pad ", 8) == 0) break;
+      if (ir_line_mentions(data, p, eol, drop)) {
+        live = 0;
+      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' &&
+                 strncmp(data + p, "(decl ", 6) != 0 && strncmp(data + p, "(scope-end ", 11) != 0 &&
+                 ir_line_mentions(data, p, eol, op)) {
+        if (n == cap) {
+          cap = cap == 0 ? 4 : cap * 2;
+          regs = (ir_reg_at *)realloc(regs, (size_t)cap * sizeof *regs);
+          if (regs == NULL) abort();
+        }
+        regs[n].at = i;
+        regs[n].op = op;
+        n++;
+        live = 1;
+      }
+      i = eol + 1;
+    }
+  }
+  *count = n;
+  return regs;
+}
+
 static void ir_tmp_write(const char *data, size_t len, FILE *out)
 {
   size_t i = 0;
   ir_tmp_use *u, *v;
+  int nregs, r;
+  ir_reg_at *regs;
+  ir_tmp_widen(data, len);
+  regs = ir_implicit_regs(data, len, &nregs);
   while (i < len) {
     size_t eol = i, p, rest;
     while (eol < len && data[eol] != '\n') eol++;
     p = i;
+    for (r = 0; r < nregs; r++) {
+      size_t k;
+      if (regs[r].at != i) continue;
+      fputc('\n', out);
+      for (k = i; k < len && data[k] == ' '; k++) fputc(' ', out);
+      fprintf(out, "(drop-live %s)", regs[r].op + 1);
+    }
     while (p < eol && data[p] == ' ') p++;
     if (p < eol && data[p] == '\001') {
       size_t op = p + 1, fact, end;
@@ -2192,6 +2330,7 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
   }
   ir_tmp_uses = NULL;
   ir_tmp_uses_end = &ir_tmp_uses;
+  free(regs);
 }
 
 /* The function body with the marked temporary facts of ir_cl_use resolved (NFCXX_IR_SCOPES=1 without the borrow facts). A
@@ -8948,7 +9087,7 @@ static void ir_stmt(a_statement_ptr s, int d)
       ir_line(d, "(block");
       ir_stmt_list(s->variant.block.statements, d + 1);
       ir_cu_close(cu_mark, d + 1, !ir_ends_in_return(s));
-      ir_fact_close_to(mark, d + 1, !ir_ends_in_return(s));
+      if (!ir_block_leaves_locals(s)) ir_fact_close_to(mark, d + 1, !ir_ends_in_return(s));
       ir_cl_leave(cl_scope, d + 1, !ir_ends_in_return(s));
       ir_close(1);
       return;
@@ -9551,6 +9690,10 @@ static void ir_function(a_routine_ptr rout)
   ir_buf_write(&params, nf_out);
   fputs(")", nf_out);
   if (rout->nfcxx_unchecked) fputs("\n  (unchecked)", nf_out); /* [[nfcxx::unchecked]]: the borrow checker does not check this function */
+  /* (system): the function is declared in a system header (libstdc++, libc). The borrow checker trusts a declared contract of
+     such a function instead of checking its body against it (docs/notes/pathb-borrowck.md, "System functions"). */
+  if (ir_borrow && rout->source_corresp.decl_position.seq != 0 && seq_is_in_system_header(rout->source_corresp.decl_position.seq))
+    fputs("\n  (system)", nf_out);
 #if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
   if (ir_noinline_attr && rout->never_inline) fputs("\n  (noinline)", nf_out); /* __attribute__((noinline)) */
   /* __attribute__((used)): kept though nothing refers to it (a static function the kernel's asm-offsets.c only uses for its asm

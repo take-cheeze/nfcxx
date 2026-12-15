@@ -1,0 +1,14 @@
+(ir-module "loaded" (layout (pointer 8) (int 4)))
+; A pointer member of a union is a loaded source too: the caller gets back what it stored there, while a scalar stored
+; over it makes the result unknown (loaded_union_scalar.ir).
+(borrow-layout (struct "Val") 16 8 (field "t" 0 int) (field "<union0>" 8 (union-of 8 8 long (ptr char))))
+(function "obj" (ret (ptr char)) (params (param %0 "v" (ptr (struct "Val"))))
+(decl %0 param) (let %1 (ptr char) (load (ptr char) (offset %0 8))) (return %1))
+(function "use" (ret char) (params)
+(slot "v" (struct "Val") 16 8) (slot "c" (array 4 char) 4 1)
+(decl $"v" val) (zero-fill 16 $"v")
+(decl $"c" val) (zero-fill 4 $"c")
+(store (ptr char) (offset $"v" 8) $"c")
+(let %0 (ptr char) (call (ptr char) &"obj" $"v"))
+(let %1 char (load char %0))
+(scope-end $"c") (scope-end $"v") (return %1))

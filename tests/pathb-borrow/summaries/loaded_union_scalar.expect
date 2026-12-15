@@ -1,0 +1,3 @@
+3
+refused: unknown pointer provenance
+inferred: (call-effects "obj" (returns (ptr char) (loaded 0 8 exact)) (nothrow) (noescape) (closed) (args (read (struct "Val"))))

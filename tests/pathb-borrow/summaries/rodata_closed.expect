@@ -1,0 +1,4 @@
+0
+inferred: (call-effects "n" (returns unsigned_long) (nothrow) (noescape) (closed) (args))
+inferred: (call-effects "m" (returns unsigned_long) (nothrow) (noescape) (open) (args))
+ok: local lifetime checks passed (supported subset only)

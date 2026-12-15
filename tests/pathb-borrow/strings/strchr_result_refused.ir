@@ -1,0 +1,7 @@
+(ir-module "strings" (layout (pointer 8) (int 4)))
+(function "test" (ret char) (params )
+(slot "a" (array 8 char) 8 1)
+(decl $"a" val) (zero-fill 8 $"a")
+(let %1 (ptr char) (call (ptr char) &"strchr" $"a" (const int 47)))
+(let %2 char (load char %1))
+(scope-end $"a") (return %2))

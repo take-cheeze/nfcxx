@@ -1,0 +1,97 @@
+; Trusted contracts of libstdc++'s std::vector<T> and std::unique_ptr<T> members, for scripts/pathb-borrowck.rb
+; --effects. A class template's member has a symbol per T, so these are system-effects templates (docs/notes/
+; pathb-borrowck.md, "System functions"): the contract of each (system) function of the module whose name starts with
+; the prefix and has the infix after it, with the function's own types and one mode per parameter. Like every contract
+; of a system function, the body is not checked against it.
+;
+; std::vector<T> (_ZNSt6vectorI / _ZNKSt6vectorI for the const members). The elements are memory the vector owns:
+; operator[], at, front, back and data return an owned pointer, valid while the loan of the vector lasts (a push_back
+; through another loan of it conflicts). A constructor initializes the object, the destructor and the mutators take it
+; exclusively, an observer reads it. push_back of an element is described for a scalar element only (see the rule for
+; arguments after the first): the vector keeps a copy, which must hold no pointer.
+(system-effects "_ZNSt6vectorI" "EC1Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt6vectorI" "EC2Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt6vectorI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt6vectorI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNKSt6vectorI" "E4sizeEv" (returns) (nothrow) (args read))
+(system-effects "_ZNKSt6vectorI" "E5emptyEv" (returns) (nothrow) (args read))
+(system-effects "_ZNKSt6vectorI" "E8capacityEv" (returns) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E5clearEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt6vectorI" "E7reserveEm" (returns) (may-throw) (args write value))
+(system-effects "_ZNSt6vectorI" "E6resizeEm" (returns) (may-throw) (args write value))
+(system-effects "_ZNSt6vectorI" "E8pop_backEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt6vectorI" "E9push_backERK" (returns) (may-throw) (args write read))
+(system-effects "_ZNSt6vectorI" "E9push_backEO" (returns) (may-throw) (args write write))
+(system-effects "_ZNKSt6vectorI" "EixEm" (returns (owned 0 shared)) (nothrow) (args read value))
+(system-effects "_ZNSt6vectorI" "EixEm" (returns (owned 0 exclusive)) (nothrow) (args write value))
+(system-effects "_ZNKSt6vectorI" "E2atEm" (returns (owned 0 shared)) (may-throw) (args read value))
+(system-effects "_ZNSt6vectorI" "E2atEm" (returns (owned 0 exclusive)) (may-throw) (args write value))
+(system-effects "_ZNKSt6vectorI" "E5frontEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E5frontEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZNKSt6vectorI" "E4backEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E4backEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZNKSt6vectorI" "E4dataEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E4dataEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+;
+; Iterators (docs/notes/pathb-borrowck.md, "Iterators"). begin() and cbegin() return, through the caller's buffer, a
+; __normal_iterator whose element pointer points into the elements the vector owns: (into 0 0 (owned 1 KIND)) gives it
+; the provenance of an owned result, under a loan of the vector, shared for a const vector and exclusive otherwise. end()
+; and cend() take an address-only (addr) loan: it does not conflict with begin()'s exclusive one, so a range-based for
+; over a vector checks, while a mutation of the vector still conflicts with it while the end iterator is live; an access
+; through it is refused, since past the end there is no element. The non-const begin() and end() take the vector's
+; address only (addr: they read its start or finish pointer, which no loan of the elements excludes), so neither
+; conflicts with the other's loan.
+(system-effects "_ZNKSt6vectorI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt6vectorI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNSt6vectorI" "E5beginEv" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args init addr))
+(system-effects "_ZNKSt6vectorI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt6vectorI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt6vectorI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+;
+; __gnu_cxx::__normal_iterator<P, C> (vector's and string's iterator), a struct holding one pointer, _M_current, at
+; offset 0. operator*, operator-> and operator[] return a pointer into the object that pointer points into (loaded): an
+; owned element pointer keeps its vector's loan, so a use needs the loan live (and exclusive to write). operator++,
+; operator--, += and -= move it within that object (advance); the postfix forms and + and - also build an iterator
+; holding the moved pointer, as do the constructors from a pointer or another iterator (into ... (loaded 1 0)). base()
+; returns the address of _M_current. The comparisons and the difference read both iterators and keep nothing; they use both
+; element pointers (uses), so a pointer whose vector has ended or been mutated through its loan is reported there.
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "EixEl" (returns (loaded 0 0)) (nothrow) (args read value))
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "E4baseEv" (returns (from-arg 0 0 shared)) (nothrow) (args read))
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "EplEl" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value))
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "EmiEl" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EmmEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EmmEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EpLEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EmIEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EC1" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EC2" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZN9__gnu_cxxeqI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxneI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxltI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxgtI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxleI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxgeI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxmiI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+;
+; std::unique_ptr<T> (_ZNSt10unique_ptrI / _ZNKSt10unique_ptrI). The managed object is a heap allocation, which the
+; checker does not track: get, operator-> and operator* return external memory. The destructor and reset delete it,
+; and take the unique_ptr exclusively. A use of the object after its unique_ptr ends is not detected.
+(system-effects "_ZNKSt10unique_ptrI" "EptEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNKSt10unique_ptrI" "EdeEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNKSt10unique_ptrI" "E3getEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNSt10unique_ptrI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt10unique_ptrI" "ED2Ev" (returns) (nothrow) (args write))
+; unique_ptr(T *p): the object takes ownership of p, which must be external memory (a new expression's result), so a
+; local's address cannot be handed to it. (C1/C2 of the template constructor whose parameter is the pointer, PS0_.)
+(system-effects "_ZNSt10unique_ptrI" "vEEPS" (returns) (nothrow) (args init external))
