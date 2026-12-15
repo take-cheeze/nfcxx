@@ -1437,7 +1437,7 @@ jobs:
           restore-keys: mrbbc-rt-cache-${{ runner.os }}-
       - name: Build native bc2cpp via mrbbc
         run: |
-          git submodule update --init --depth 1 3rd/qbe 3rd/naraku
+          git submodule update --init --depth 1 3rd/qbe 3rd/naraku 3rd/mruby-onig-regexp
           scripts/setup-mrbbc.sh
           scripts/setup-qbe.sh
           bash tests/mrbbc/runtime/naraku.sh > /dev/null
