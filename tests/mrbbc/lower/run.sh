@@ -247,15 +247,21 @@ nfcast_pid=
 if [ "$TARGET" = armhf ]; then
   onig_out=$(MRBBC_NARAKU_HOST=arm-linux-gnueabihf CFLAGS="-O2 $ARM_ARCH" "$rt/naraku.sh" "$root/build/mrbbc-naraku-armhf") || exit 1
 elif [ "$TARGET" = cortex-m4 ]; then
-  onig_out=$(MRBBC_NARAKU_HOST=arm-none-eabi CFLAGS="$ARM_ARCH" "$rt/naraku.sh" "$root/build/mrbbc-naraku-m4f") || exit 1
+  # Naraku's compiler and Unicode tables exceed the 512 KiB flash, so cortex-m4 runs only the MRBBC_NO_REGEXP=1 subset
+  # (programs without a .regexp marker); skip building libnaraku.a and compile the unused fallback mrbrt.o without it.
+  onig_inc=$root/3rd/naraku/include
+  onig_lib=
+  RT_CFLAGS="$RT_CFLAGS -DMRBBC_NO_REGEXP=1"
   # shellcheck disable=SC2086
   $CC $ARM_ARCH -std=c99 -Wall -Wextra -Werror -c -o "$work/startup.o" "$root/tests/mrbbc/cortex-m4/startup.c" || exit 1
   LFLAGS="--specs=rdimon.specs -nostartfiles -Wl,--wrap=_sbrk -T $root/tests/mrbbc/cortex-m4/cortex-m4.ld -Wl,--gc-sections $work/startup.o"
 else
   onig_out=$("$rt/naraku.sh") || exit 1
 fi
-onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
-onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
+if [ "$TARGET" != cortex-m4 ]; then
+  onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
+  onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
+fi
 if [[ " $RT_CFLAGS " == *" -DMRBBC_SEPARATE_GEMS=1 "* ]]; then
   # the runtime's gem parts compiled apart (docs/notes/mrbbc-pathb.md, "The runtime's gem parts"), then linked into the one
   # object the programs link (a relocatable link: each part's strong definitions take the place of mrbrt.c's weak ones)
@@ -482,6 +488,7 @@ if [ -n "$mrbc_batch" ]; then
       *) base=$(basename "$rb" .rb) ;;
     esac
     [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
     printf '%s\t%s\n' "$rb" "$work/$base.rite" >> "$work/mrbc_batch.list"
   done
   batch_pids=()
@@ -500,6 +507,7 @@ val_res=()
 for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef"; do
   base=$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
+  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
   res=$work/res_val_$n
   val_res+=("$res")
   n=$((n + 1))
