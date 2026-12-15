@@ -2997,7 +2997,11 @@ class LocalLifetime
       # the one the callee reads, so the call is refused rather than reported as an error.
       counted = BorrowCallEffects::COUNTED_MODES.include?(mode)
       counts = counted ? summary[:args][i].drop(2).map { |k| constant_count(args[k]) } : []
-      count = counted && counts.none?(&:nil?) ? counts.inject(:*) : nil
+      count = nil
+      if counted && counts.all? { |c| c }
+        count = 1
+        counts.each { |c| count *= c }
+      end
       unknown_extent = mode == 'cstr' || (counted && count.nil?)
       places = origins.map do |p|
         root, off, own = address(p)
