@@ -1005,7 +1005,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Submodules (QBE and the mruby tool's gems)
-        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json
+        run: git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp 3rd/mruby-json 3rd/naraku
 
       # mrbc_rb (tests/mrbbc/lower/run.sh's compiler) needs the root Gemfile's Prism 1.9.0, so the suite runs under bundle exec.
       - uses: ruby/setup-ruby@v1
