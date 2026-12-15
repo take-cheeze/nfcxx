@@ -9312,7 +9312,7 @@ bool owner_chain_clear(const Shared &sh, const mrb::Irep *method, const std::str
   return true;
 }
 
-bool self_builtin(const std::string &name, unsigned n) {
+bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   SendMode mode = SendMode::kDirect;
   if (send_family(name, mode)) return n >= 1;
   if (name == "instance_variable_get" || name == "instance_variable_defined?" || name == "const_get") return n == 1;
@@ -9341,6 +9341,15 @@ bool self_builtin(const std::string &name, unsigned n) {
       name == "mon_owned?" || name == "mon_try_enter")
     return n == 0;
   if (name == "synchronize" || name == "mon_synchronize") return n == 0;
+  if (has_blk && n == 0) {
+    static const std::set<std::string> iter_names = {
+        "map", "collect", "find", "each", "reject", "map!", "filter", "group_by", "transform_values",
+        "to_h", "all?", "take_while", "each_key", "each_value", "each_index", "reject!", "transform_values!",
+        "flat_map", "filter_map", "select", "each_byte", "each_char", "any?", "detect", "find_all",
+        "transform_keys", "drop_while", "slice_when", "chunk", "reverse_each"};
+    if (iter_names.count(name) != 0) return true;
+  }
+  if (has_blk && n == 1 && (name == "each_with_object" || name == "find" || name == "detect")) return true;
   return (name == "start_with?" || name == "end_with?");
 }
 
@@ -18148,16 +18157,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // new(...) of self, a name the program does not define: Class#new of self (a class method's `new(list, repeat: true)`)
         // as an explicit call on self, keywords and a splat included. For a self that is not a class, mrbbc_alloc raises the
         // NoMethodError.
-        if (name == "new" && (sh.defined.count(name) == 0 || lift) && in.op != mrb::OP_SSENDB) {
+        if (name == "new" && (sh.defined.count(name) == 0 || lift)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
-          lower_send(c, sh, in, name, x[0], n, k, false);
+          lower_send(c, sh, in, name, x[0], n, k, self_blk);
           break;
         }
         SendMode family_mode = SendMode::kDirect;
         const bool lift_family = send_family(name, family_mode) && owner_chain_clear(sh, home, name);
         const bool allow_kw = send_family(name, family_mode) || name == "encode" || name == "encode!";
         if ((sh.defined.count(name) == 0 || lift_family) && kind != Kind::Main && (k == 0 || allow_kw) &&
-            self_builtin(name, n)) {
+            self_builtin(name, n, self_blk)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           SendMode mode = SendMode::kDirect;
           if (send_family(name, mode)) {
