@@ -224,6 +224,9 @@ static const char *enc_compat_name(unsigned char enc) {
 #ifndef MRBBC_ENC_MRUBY
 #define MRBBC_ENC_MRUBY 0
 #endif
+#ifndef MRBBC_ENV_WRITABLE
+#define MRBBC_ENV_WRITABLE 0
+#endif
 static void raise_incompatible(unsigned char a, unsigned char b) {
   char msg[128];
   if (MRBBC_ENC_MRUBY) return;
@@ -3406,13 +3409,54 @@ RT_SHARED const char *type_text(const MV *v);
 static int exception_class(MClass *c);
 static int exception_value(const MV *v);
 
+/* SystemCallError.new(message = nil) and Errno::NAME.new(message = nil): the text of the error ("No such file or directory"
+ * for Errno::ENOENT; "unknown error" for another class), then " - message" with one, as CRuby's message */
+static void system_call_error_init(const MV *obj, const MV *arg, long given) {
+  static const struct { const char *name, *text; } texts[] = {
+      {"ENOENT", "No such file or directory"}, {"EACCES", "Permission denied"}, {"EEXIST", "File exists"},
+      {"EINVAL", "Invalid argument"}, {"EISDIR", "Is a directory"}, {"ENOTDIR", "Not a directory"},
+      {"ENOTEMPTY", "Directory not empty"}, {"EPERM", "Operation not permitted"}, {"EBADF", "Bad file descriptor"},
+      {"ENOSPC", "No space left on device"}, {"EAGAIN", "Resource temporarily unavailable"}, {"EPIPE", "Broken pipe"}};
+  const char *cls = obj_of(obj)->cls->name, *base = cls != NULL ? strrchr(cls, ':') : NULL, *text = "unknown error";
+  MV roots[2];
+  MrbbcGCFrame frame;
+  size_t k;
+  Buf b = BUF_INIT;
+  if (given > 1) {
+    char msg[128];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..1)", given);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  base = base != NULL ? base + 1 : cls;
+  for (k = 0; base != NULL && k < sizeof texts / sizeof texts[0]; k++)
+    if (strcmp(base, texts[k].name) == 0) text = texts[k].text;
+  buf_str(&b, text);
+  if (given == 1 && tag_of(arg) != MRBBC_NIL) {
+    MV s = to_s_string(arg);
+    if (str_of(&s)->len > 0) {
+      buf_str(&b, " - ");
+      buf_put(&b, str_of(&s)->p, (size_t)str_of(&s)->len);
+    }
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  rc_push_item(&roots[0], *obj);
+  mrbbc_str_new(&roots[1], b.p != NULL ? b.p : "", (long)b.n);
+  buf_release(&b);
+  mrbbc_setiv(&roots[0], "mesg", &roots[1]);
+  mrbbc_gc_leave(&frame);
+}
+
 static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
   MClass *c;
   long given = argc + (kw == 1);
   MV roots[2];
   MrbbcGCFrame frame;
   for (c = obj_of(obj)->cls; c != NULL; c = c->super) {
-    if (c == builtin_cls(BC_NAME_ERROR) || c == builtin_cls(BC_SYSTEM_CALL_ERROR))
+    if (c == builtin_cls(BC_SYSTEM_CALL_ERROR)) {
+      system_call_error_init(obj, arg, argc + (kw == 1));
+      return;
+    }
+    if (c == builtin_cls(BC_NAME_ERROR))
       mrbbc_raise("NotImplementedError", "specialized exception initializer is not lowered yet");
   }
   if (given > 1) {
@@ -9385,6 +9429,43 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     else rc_fput(dst, int_value(bytes_cmp_enc(str_of(a)->p, str_of(a)->len, str_of(a)->enc, str_of(b)->p, str_of(b)->len, str_of(b)->enc)));
     return;
   }
+  if (op == MRBBC_OP_CMP && tag_of(a) == MRBBC_FLT) {
+    /* Float#<=>: -1, 0 or 1 against an Integer or a Float, nil against NaN or another operand */
+    const double x = flt_of(a);
+    double y;
+    if (tag_of(b) == MRBBC_FLT) y = flt_of(b);
+    else if (tag_of(b) == MRBBC_INT) y = (double)int_of(b);
+    else {
+      rc_push_item(dst, nil_value());
+      return;
+    }
+    if (x != x || y != y) rc_push_item(dst, nil_value());
+    else rc_push_item(dst, int_value(x < y ? -1 : x > y));
+    return;
+  }
+  if (op == MRBBC_OP_CMP && tag_of(a) == MRBBC_ARY) {
+    /* Array#<=>: the first elements that differ decide, else the lengths; nil against another operand or when two elements
+     * do not compare */
+    long k, la, lb;
+    MV c, x, y;
+    if (tag_of(b) != MRBBC_ARY) {
+      rc_push_item(dst, nil_value());
+      return;
+    }
+    la = ary_of(a)->len;
+    lb = ary_of(b)->len;
+    for (k = 0; k < la && k < lb; k++) {
+      x = ary_of(a)->items[k];
+      y = ary_of(b)->items[k];
+      mrbbc_binop(MRBBC_OP_CMP, &c, &x, &y);
+      if (tag_of(&c) != MRBBC_INT || int_of(&c) != 0) {
+        rc_push_item(dst, c);
+        return;
+      }
+    }
+    rc_push_item(dst, int_value(la < lb ? -1 : la > lb));
+    return;
+  }
   if (op == MRBBC_OP_CMP) {
     /* Integer <=> Integer is -1, 0 or 1; against another operand it is nil (mruby's Integer#<=>). Other receivers are not
      * lowered for <=> yet. */
@@ -12430,13 +12511,30 @@ void mrbbc_str_grapheme_clusters(MV *dst, const MV *recv) {
  * (any visibility, as mruby answers it), or the constant (the inherit flag counts, when given; a name that is no
  * constant is a NameError). */
 int mrbbc_const_defined(const char *name);
+static int object_method_name(const char *name);
+/* Kernel's functions among Object's methods (puts, raise, ...): private, as module_function makes them */
+static int kernel_function_name(const char *key) {
+  static const char *const names[] = {
+      "puts", "print", "p", "pp", "raise", "fail", "format", "sprintf", "printf", "putc", "loop", "lambda", "proc",
+      "require", "require_relative", "load", "block_given?", "sleep", "rand", "srand", "catch", "throw", "exit", "exit!",
+      "abort", "gets", "warn", "Integer", "Float", "String", "Array", "Hash", "Rational", "Complex", "at_exit", "caller",
+      "binding", "eval", "system", "open", "trap", "local_variables", "global_variables", "iterator?", "__method__",
+      "initialize", "initialize_copy", "method_missing", "respond_to_missing?", NULL};
+  int m;
+  for (m = 0; names[m] != NULL; m++)
+    if (strcmp(key, names[m]) == 0) return 1;
+  return 0;
+}
+
 void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *second, int which) {
   MDef buf;
   const char *name;
   char held[256];
   MClass *c;
   if (tag_of(recv) != MRBBC_CLS) {
-    no_method(which == MRBBC_S_METHOD_DEFINED ? "method_defined?" : "const_defined?", recv);
+    static const char *const names[] = {"method_defined?", "const_defined?", "private_method_defined?",
+                                        "protected_method_defined?", "public_method_defined?"};
+    no_method(names[which], recv);
   }
   c = cls_of(recv);
   if (tag_of(arg) == MRBBC_SYM) name = sym_of(arg);
@@ -12444,6 +12542,15 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
   else not_a_name(arg);
   if (which == MRBBC_S_METHOD_DEFINED) {
     rc_fput(dst, bool_value(find_chain(c, name, NULL, &buf) != NULL));
+    return;
+  }
+  if (which != MRBBC_S_CONST_DEFINED) {
+    /* private_, protected_ and public_method_defined?: an instance method of that visibility */
+    const MDef *d = find_chain(c, name, NULL, &buf);
+    const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
+    /* Object's and Kernel's builtins: Kernel's functions are private, the rest public */
+    if (d == NULL && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
+    else rc_fput(dst, bool_value(d != NULL && (int)d->visibility == want));
     return;
   }
   if (!(name[0] >= 'A' && name[0] <= 'Z')) {
@@ -16540,14 +16647,7 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
     /* Object's and Kernel's methods, which every value has; Kernel's functions are private, so only respond_to?(name, true)
      * (defined?(puts)) answers them */
     else if (object_method_name(key)) {
-      static const char *const kernel_functions[] = {
-          "puts", "print", "p", "pp", "raise", "fail", "format", "sprintf", "printf", "putc", "loop", "lambda", "proc",
-          "require", "require_relative", "load", "block_given?", "sleep", "rand", "srand", "catch", "throw", "exit", "exit!",
-          "abort", "gets", "warn", "Integer", "Float", "String", "Array", "Hash", "Rational", "Complex", "at_exit", "caller",
-          "binding", "eval", "system", "open", "trap", "local_variables", "global_variables", "iterator?", "__method__",
-          "initialize", "initialize_copy", "method_missing", "respond_to_missing?", NULL};
-      int m, priv = 0;
-      for (m = 0; kernel_functions[m] != NULL && !priv; m++) priv = strcmp(key, kernel_functions[m]) == 0;
+      const int priv = kernel_function_name(key);
       ans = !priv || (respond_all_on && tag_of(&respond_all) != MRBBC_NIL && tag_of(&respond_all) != MRBBC_FALSE);
     }
     else if (builtin_name(key) && !plain_program_object(&roots[0]))
@@ -20839,7 +20939,7 @@ static int host_constant(MV *dst, const char *name) {
   }
 #endif
   /* ENV (libuv runtime): the process's environment when the program first reads ENV, as a frozen Hash of frozen Strings
-   * (NAME => value). Reads (ENV["X"], fetch, key?, to_h, each) are Hash's; a write raises FrozenError where CRuby's ENV would
+   * (NAME => value; not frozen with MRBBC_ENV_WRITABLE). Reads (ENV["X"], fetch, key?, to_h, each) are Hash's; a write raises FrozenError where CRuby's ENV would
    * change the process's environment, which the runtime does not model. Child processes get the real environment. */
   if (strcmp(name, "ENV") == 0) {
 #if MRBBC_LIBUV
@@ -20862,7 +20962,9 @@ static int host_constant(MV *dst, const char *name) {
         if (hash_index(hash_of(&roots[0]), &roots[1]) < 0) mrbbc_hash_set(&roots[0], &roots[1], &roots[2]);
       }
       mrbbc_uv_env_free(items);
-      HDR(ptr_of(&roots[0]))->frozen = 1;
+      /* MRBBC_ENV_WRITABLE=1: the Hash takes writes, as mruby-env's ENV does, for the program's own reads (a child process
+       * still gets the process's environment) */
+      if (!MRBBC_ENV_WRITABLE) HDR(ptr_of(&roots[0]))->frozen = 1;
       host_env = roots[0];
       mrbbc_gc_leave(&frame);
     }

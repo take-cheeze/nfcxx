@@ -175,7 +175,8 @@ constexpr int kMetaAlias = 0, kMetaModuleFunc = 1, kMetaPrivateClass = 2;
 // and module_exec (the block gets the call's arguments).
 constexpr int kEvalClass = 0, kEvalClassExec = 1;
 // The class-or-module reflection builtins (enum mrbbc_mod_query): method_defined? and const_defined?.
-constexpr int kModMethodDefined = 0, kModConstDefined = 1;
+constexpr int kModMethodDefined = 0, kModConstDefined = 1, kModPrivateMethodDefined = 2, kModProtectedMethodDefined = 3,
+              kModPublicMethodDefined = 4;
 // The one-argument reflection methods (enum mrbbc_reflection): is_a? and kind_of?, respond_to? and instance_of?.
 constexpr int kRIsA = 0, kRRespondTo = 1, kRInstanceOf = 2;
 // The one-argument methods of a Regexp or a MatchData (enum mrbbc_regex): =~, ===, match? and match.
@@ -3046,6 +3047,9 @@ bool str_just_method(const std::string &name, int &which) {
 bool mod_query_method(const std::string &name, int &which) {
   if (name == "method_defined?") which = kModMethodDefined;
   else if (name == "const_defined?") which = kModConstDefined;
+  else if (name == "private_method_defined?") which = kModPrivateMethodDefined;
+  else if (name == "protected_method_defined?") which = kModProtectedMethodDefined;
+  else if (name == "public_method_defined?") which = kModPublicMethodDefined;
   else return false;
   return true;
 }
