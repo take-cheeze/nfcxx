@@ -17520,6 +17520,17 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;
         }
+        // an Object method that the program also defines on some class (`def class` in one class, `self.class` in another):
+        // self's method of the name when it has one, else the builtin, as an explicit call on self (lower_send). Kernel's
+        // functions stay refused: their builtins are not methods of a receiver.
+        if (object_method(name) && sh.defined.count(name) != 0 && in.op != mrb::OP_SSENDB && n != 15 && k == 0 &&
+            !(name == "p" || name == "puts" || name == "print" || name == "raise" || name == "new" || name == "format" ||
+              name == "sprintf" || name == "loop" || name == "lambda" || name == "proc" || name == "block_given?" ||
+              name == "require" || name == "initialize" || name == "send")) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
+          break;
+        }
         if (object_method(name)) refuse_method(name, "is an Object method, which a self call is not lowered for");
         const int direct_m = direct_self_target(sh, c, name, n, k, in.op == mrb::OP_SSENDB);
         // CALL_INLINE: a straight-line callee is lowered as its body (no lookup, no call, no frame of its own)
