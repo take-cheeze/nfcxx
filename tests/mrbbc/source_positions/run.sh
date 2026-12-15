@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Source positions (mrbbc_lower --source-positions with a runtime built with MRBBC_SOURCE_POSITIONS=1): a two-file program
 # compiled with its debug information (mrbc -g) asks caller and caller_locations where it is, in methods, a block and a
-# rescue clause, and an exception's backtrace; the output is compared with want (CRuby's positions without its labels, and without the frames of
-# builtin methods, which keep none). The C backend: QBE is not needed.
+# rescue clause, and reads an exception's backtrace; the output is compared with want (CRuby's positions without its
+# labels, and without the frames of builtin methods, which keep none). A program and a runtime that disagree on the flag
+# must fail to link. The C backend: QBE is not needed.
 #
 #   tests/mrbbc/source_positions/run.sh
 set -eu
@@ -31,4 +32,19 @@ if [ "$got" != "$want" ]; then
   printf 'source positions: got\n%s\nwant\n%s\n' "$got" "$want" >&2
   exit 1
 fi
+# a runtime and lowered code that disagree on the flag (frame records of different sizes) must not link
+"$work/lower" "$work/p.rite" > "$work/off.ir"
+ruby "$root/scripts/pathb-c-emit.rb" "$work/off.ir" > "$work/off.c"
+$cc -std=c99 -O1 -w -DMRBBC_VALUE=8 -I"$rt" -c "$work/off.c" -o "$work/off.o"
+$cc -std=gnu99 -O1 -w -DMRBBC_VALUE=8 -I"$rt" -I"$onig_inc" -c "$rt/mrbrt.c" -o "$work/rt_off.o"
+$cc -std=gnu99 -O1 -w -DMRBBC_VALUE=8 -I"$rt" -c "$rt/driver.c" -o "$work/drv_off.o"
+$cc -o "$work/off" "$work/off.o" "$work/rt_off.o" "$work/drv_off.o" "$onig_lib" -lm # the matching pair links
+for pair in "off.o rt.o drv.o" "p.o rt_off.o drv_off.o"; do
+  set -- $pair
+  if $cc -o "$work/mixed" "$work/$1" "$work/$2" "$work/$3" "$onig_lib" -lm 2> "$work/mixed.log"; then
+    echo "source positions: $1 linked with $2" >&2
+    exit 1
+  fi
+  grep -q mrbbc_main_object "$work/mixed.log" || { cat "$work/mixed.log" >&2; exit 1; }
+done
 echo "source positions: ok"
