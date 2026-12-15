@@ -1,2 +1,2 @@
 3
-refused: return with unknown pointer provenance
+refused: calls require lifetime/effect contracts

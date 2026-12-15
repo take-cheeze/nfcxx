@@ -724,7 +724,12 @@ place. An argument that points only into external memory (a global, or a pointer
 checked without a summary, or a Rust string literal's static bytes) is accepted for `read`, `write` and `init`, as a load or store through it would be:
 that memory is not tracked and is not the caller's storage, so it overlaps no local argument, and `noescape`
 keeps argument pointers out of it. A returned alias into it is external memory. Under a verified summary it is
-`contract-not-closed`. `consume` and an argument that may be external or local are still refused
+`contract-not-closed`. A pointer loaded from external memory is external memory too (`stderr`, an entry of a global
+table, a pointer held where a pointer parameter points; `tests/pathb-borrow/calls/external_load_ok.ir`). This rests on
+the escape rule: checked code never stores a local's address into external memory (a store or copy of one is refused,
+`external_load_escape.ir`), and the contracts it calls are `noescape`. So the trust is the one external memory already
+carries: memory that unchecked code fills (libc's `stderr`, a caller's structure behind a parameter) holds no address of
+a checked frame's storage. A pointer loaded from local memory, an argument region or owned memory is not affected. `consume` and an argument that may be external or local are still refused
 (`calls/external_*.ir`). Read/read aliases are allowed; arguments
 whose ranges overlap and include mutation are refused before applying postconditions. Summaries do
 not prescribe ordering inside a callee, so an initializer cannot silently make a same-call reader
@@ -772,10 +777,14 @@ summary.
 
 A summary in an `--effects` file that the module cannot state, such as one over a `long double` in a module that
 never uses that type, is dropped. A call the module makes to such a function is refused at the call, as it would be
-with no file; a malformed file is still an error. A function that takes a pointer of unknown size (`memcpy`),
-is variadic (`printf`, which has a summary in `pathb-stdio.effects`, see "Variadic calls"), or keeps a pointer (`pthread_create`) has no such summary. Neither does one that returns
-storage of unknown provenance (`malloc`, `__errno_location`), since the checker cannot name what it returns. `sqrt` and the
-conversions are left out because they set `errno`, which is global. `strlen`, `strcmp`, `memcmp` and libstdc++'s
+with no file; a malformed file is still an error. A function that keeps a pointer (`pthread_create`), or takes one the
+contract forms cannot bound (`fwrite`'s `size * n` bytes, `strtol`'s end pointer, `time`'s optional output), has no
+summary. `pathb-libc.effects` also describes scalar process and descriptor calls (`kill`, `getuid`, `close`, `dup2`),
+the `<ctype.h>` classifications and case mappings (which read the locale's constant tables, external memory),
+`clock_gettime` (an `init` of its `timespec`), and `__errno_location` and `strerror`, whose results are external memory
+(`(external)`, as `operator new`'s: errno's thread-local slot and libc's message table hold no local address). `sqrt`
+and the conversions are left out because they set `errno`, which the checker does not model as a result of the call.
+Variadic functions (`printf`) have summaries in `pathb-stdio.effects` (see "Variadic calls"). `strlen`, `strcmp`, `memcmp` and libstdc++'s
 throw helpers that take a `const char*` or no argument (`__throw_bad_array_new_length`, `__throw_bad_function_call`,
 `__throw_bad_cast`) have summaries in `scripts/pathb-string.effects`, under "String and counted reads" below. The
 driver's gate loads it with the runtime and libc files.
@@ -839,10 +848,63 @@ summary's `closed` is trusted for the state of the C++ runtime that they touch (
 Their argument is read as a string, and the exception keeps only a copy of it. This trust is the same as the trust in the
 `__cxa_*` calls the checker already recognizes, not a new kind.
 
-Not covered: `memcpy`, `strcpy` and other writes through an unknown extent, the variadic `printf` family, and a string read from a
+`pathb-string.effects` also describes `strncmp` and `memchr` (counted reads: every byte of the count must be initialized,
+though the callee may stop early), the searches `strchr`, `strrchr` and `strstr` (whose result is `(unknown)`, below),
+`atoi`, `atol`, `getenv` (an external result), and the system calls that read a path (`access`, `unlink`, `mkdir`,
+`open`), `read` and `write`. Byte copies and fills (`memcpy`, `memmove`, `memset`) are counted writes, below.
+
+Not covered: `strcpy`, `strcat` and other writes whose extent is not an argument, and a string read from a
 pointer the checker cannot name (a value returned by an uncontracted call). Those remain refused.
 
-### Variadic calls (`pathb-stdio.effects`)
+### Counted writes
+
+Two argument effects describe bytes written through a pointer whose extent is the value of another argument:
+
+| Argument effect | Writes, through the pointer argument, without reading the old bytes |
+| --- | --- |
+| `(counted-init T K)` | exactly `n` elements of `T`, `n` being the value of argument `K` (`memcpy`, `memmove`, `memset`). |
+| `(counted-write T K)` | at most `n` elements, a prefix the checker does not know (`snprintf`, `read`). |
+
+`T` is a one-byte character type and `K` an integer `value` argument, as for `counted`. The extent is the one a `counted`
+read has: a constant count covers `n * sizeof(T)` bytes, which must lie within the object (a count past it is refused,
+`counted_init_overrun_refused.ir`), and a dynamic count covers the rest of the object or loan from the pointer. Every byte
+of the extent must allow a write: it must be live (`use-after-scope`), no active loan may overlap it (`loan-conflict`),
+and a shared loan grants none (`write-through-shared-loan`). Then:
+
+- A `counted-init` with a constant count initializes every byte of its width, padding included, as a store does: the
+  callee writes them all.
+- Any other counted write (a dynamic count, or a `counted-write`) is a weak update, as a store through a dynamic index
+  is: it initializes none of the bytes, since the checker cannot tell which ones the callee reached. Bytes already
+  initialized stay so. A read of one that was not is an `uninitialized` error (`counted_init_dynamic_weak.ir`,
+  `counted_write_uninit_error.ir`): write the buffer first (`char buf[64] = {}`), or use a constant count.
+- Either way the pointer values held in the extent become unknown: copied pointers keep no provenance.
+- A write over a drop obligation other than a C++ object is refused (`counted write into drop-obligated storage`,
+  `counted_init_drop_refused.ir`): it would replace or tear a value that is released later. A C++ object's bytes take
+  it as they take a store (EDG zeroes a value-initialized member with `memset` before its constructor runs), and a
+  write to a destroyed object is refused, as a store is. The checker does not keep a live object's invariants from raw
+  byte writes (`memset` over a `std::string` member), as it does not from a store through a cast pointer.
+- A destination that is a pointer into a dynamically indexed array, of unknown provenance, null, or several places is
+  refused. External and owned memory are accepted, as for `init`.
+
+The source of a copy is a `counted` read, so `memcpy` from bytes not all initialized is an `uninitialized` error
+(`counted_init_uninit_error.ir`, `tests/borrowck/cases/memcpy_uninit.cpp`), padding included. A copy whose ranges overlap
+is refused as any mutating call with overlapping arguments is, `memmove`'s included. When the destination is memory the
+checker does not track (external, owned, the exception object) or the caller's memory (an argument region), the call
+may copy what it reads there, so every pointer value held in the bytes a read argument covers must be external:
+otherwise the call is refused (`counted write into untracked memory may copy a local address`,
+`counted_init_escape_refused.ir`). That keeps the escape rule, on which external loads rely. A counted write is trusted
+at calls only: a module's definition is refused against it, as for `cstr` (`counted_init_defined_refused.ir`).
+
+`memcpy`, `memmove` and `memset` return their destination. The checker does not name that pointer again: an
+`(unknown)` result (the result type alone, then `(unknown)`) has unknown provenance, so it can be compared and stored in
+local memory, but an access through it, a store of it into external memory and a return of it are refused
+(`counted_init_result_refused.ir`). The searches use it as well: `strchr`'s result points into its argument at a
+position the checker does not know. Since an unknown result names no memory, only its pointer class is checked at a call,
+not its pointee (C++ declares `strchr` as returning `char*` or `const char*` by overload). A body is never checked
+against an `(unknown)` result. The checker, the QBE emitter and its oracle parse these forms alike
+(`tests/pathb-borrow/run.sh`).
+
+### Variadic calls (`scripts/pathb-stdio.effects`)
 
 A variadic callee has a closed summary whose last argument is `(variadic)`, and whose fixed arguments are
 described as usual:
@@ -885,10 +947,22 @@ access as `contract-not-closed`, so no closed summary is inferred for such a fun
 Trust assumption: a scalar tail is taken to hold no pointer. The checker does not model type punning through
 memory ("Typed loads, stores, and value transfers"), so an integer that a program reads from memory holding a
 local's address would escape the rule. A format that reads a scalar as a pointer is a type confusion, which the
-rule shares with every `value` contract. Whether that boundary is acceptable for printf is an open decision.
+rule shares with every `value` contract.
+
+The driver's gate loads `pathb-stdio.effects`. The scalar-tail assumption is the boundary every `value` contract
+already has, not a new kind of trust: reaching a local through a scalar takes both a pointer punned to an integer in
+memory and a format that disagrees with its argument, undefined behaviour that `-Wformat` reports for a literal format.
+Every other unsoundness is still refused: a local `%s` or `%n` tail, a local format. The file describes `printf`,
+`fprintf` (the stream is `(external void)`: `stderr` and `stdout` are loaded from globals, so they are external, see
+"Closed call-effect contracts"), `snprintf` (a `counted-write` of its buffer, see "Counted writes"; a buffer zeroed
+first stays initialized, `variadic/fprintf_stderr.cpp`, one that was not is an `uninitialized` read,
+`variadic/snprintf_uninit.cpp`, and a count past the buffer is refused, `variadic/snprintf_overrun.cpp`), `puts`,
+`fputs`, `putchar`, `fputc`, `fflush`, `perror`, `fopen` (an external result) and `fclose`. A use of a stream after
+`fclose` is not reported, as a use after `free` is not. A pointer loaded from a global is external, so it is accepted as
+a tail (`variadic/loaded_pointer.cpp`).
 
 Still refused: a defined variadic function (an `(ellipsis)` parameter), since its body reads a `va_list` the
-checker does not describe; a pointer loaded from memory, which is `unknown` even when it comes from a global; a
+checker does not describe; `vsnprintf` and the other `va_list` functions; a
 format held in a local buffer (the NUL-terminated extent needs the unsized-pointer contract, which is future
 work); a variadic callee reached through a pointer; and a variadic contract that returns an alias. A defined
 function is never checked against a variadic summary. An `external` argument of a defined function is external
@@ -910,7 +984,8 @@ fresh allocation. At a call the result's provenance is external, so its accesses
 local's address into it is refused (the escape rule). `(external void)` takes only an external or null pointer, so
 deleting a local, or a pointer of unknown provenance, is refused at the call (`tests/pathb-borrow/heap/*.ir`). The
 heap itself is not modelled: a use after delete, a double delete and a leak are not reported. That is the trust the
-file carries. The gate loads it.
+file carries. The gate loads it. `malloc`, `calloc` and `realloc` return external memory with the same trust, and
+`free` and `realloc` take `(external void)`.
 
 A body checked against an `(external)` result must return only external pointers (`contract-return-mismatch:
 external memory`), so summary inference tries that result last for a pointer-returning function, and an allocator's
@@ -1020,7 +1095,8 @@ declared contract only (a module's or an `--effects` file's), it is taken as an 
 region instead: the contract states that the argument's stored pointers point into memory it owns,
 which is libstdc++'s invariant for `_M_p`. This is the trusted part of an owned contract. Summary
 inference never assumes it, since a pointer member may point anywhere, a local included
-(`tests/pathb-borrow/summaries/owned_field_not_inferred.ir`). `scripts/pathb-string.effects`
+(`tests/pathb-borrow/summaries/owned_field_not_inferred.ir`: the function gets no summary, so its caller is refused;
+checked without one, its parameter is external memory and the loaded pointer is external). `scripts/pathb-string.effects`
 declares `_M_data()` so. Inference then finds owned summaries for its callers that return its
 result, such as `data()` and `c_str()`, by verifying their bodies.
 
@@ -1337,7 +1413,7 @@ alongside the stage 1/2 tests.
 ## Driver
 
 `nfcxx -fborrowck` runs the checker on each Path B compile, in the mode the tally measures (inferred loan ends and
-summaries, the runtime, libc, string and heap effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
+summaries, the runtime, libc, string, heap and stdio effects, emitted functions only). The driver takes the flag in `scripts/nfcxx.rb` and
 exports `NFCXX_BORROWCK=1`. The Path B plan (`scripts/nfcxx-pathb.rb`) then puts a gate step before each compile of a
 user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The gate runs the front end once more with
 `--borrow --ir-loc` and the checker on that IR. The object is built from the normal IR, so codegen is unchanged.
@@ -1359,4 +1435,4 @@ user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The 
   gcc unchecked), and `--cache`, which the driver refuses with the flag.
 
 `tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, unchecked-attribute
-and refusal-does-not-hide-error cases.
+and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`memcpy_ok.cpp`, `memcpy_uninit.cpp`).

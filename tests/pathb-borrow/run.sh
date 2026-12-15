@@ -823,4 +823,19 @@ for src in tests/pathb-borrow/calls/cstr_*_ok.ir tests/pathb-borrow/calls/counte
   echo "ok   $src (emitter and oracle accept the string contract)"
   pass=$((pass + 1))
 done
+# Counted writes and unknown results ((counted-init T K), (counted-write T K), (returns (ptr T) (unknown))) are parsed alike
+# by the checker, the QBE emitter and its oracle: a counted write without its count, and an unknown result that is not
+# a pointer, are malformed for each.
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  for bad in 's/(counted-init unsigned_char 2)/(counted-init unsigned_char)/;call argument effect form' \
+             's/(returns (ptr void) (unknown))/(returns int (unknown))/;unknown result contract form'; do
+    rc=0
+    sed "${bad%%;*}" tests/pathb-borrow/calls/counted_init_const_ok.ir > "$tmp/counted-bad.ir"
+    opt=--no-prune; [ "$emitter" != scripts/pathb-borrowck.rb ] || opt=--infer-loan-ends
+    scripts/mrb.rb "$emitter" $opt "$tmp/counted-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && grep -Fq "${bad#*;}" "$tmp/out" || { echo "FAIL $emitter accepted a malformed counted write ($bad)"; cat "$tmp/out"; exit 1; }
+  done
+  echo "ok   $emitter rejects malformed counted writes and unknown results"
+  pass=$((pass + 1))
+done
 echo "pass $pass fail 0"

@@ -69,4 +69,14 @@ if $nfcxx -fborrowck "$cases/string_effects.cpp" -o "$tmp/strfx" 2>"$tmp/err" &&
   else ok "strlen is checked with the string summaries"; fi
 else bad "string_effects.cpp did not build and run"; cat "$tmp/err"; fi
 
+# 12. Counted writes and stdio (scripts/pathb-string.effects, scripts/pathb-stdio.effects): memcpy initializes a local
+#     buffer, snprintf and fprintf(stderr, ...) are checked, not refused; memcpy from a partly written source is an
+#     uninitialized read that fails the build.
+if $nfcxx -fborrowck "$cases/memcpy_ok.cpp" -o "$tmp/memok" 2>"$tmp/err" && "$tmp/memok" 2>/dev/null; then
+  if grep -q 'borrow check not run' "$tmp/err"; then bad "memcpy/snprintf/fprintf: refused by the gate"; cat "$tmp/err"
+  else ok "memcpy, snprintf and fprintf(stderr) are checked"; fi
+else bad "memcpy_ok.cpp did not build and run"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck "$cases/memcpy_uninit.cpp" -o "$tmp/memun" 2>"$tmp/err"; then bad "memcpy of an uninitialized source was built"
+elif grep -q 'uninitialized: src' "$tmp/err"; then ok "memcpy of an uninitialized source fails the build"; else bad "memcpy uninit: no diagnostic"; cat "$tmp/err"; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi

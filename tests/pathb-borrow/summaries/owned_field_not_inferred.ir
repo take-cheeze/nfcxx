@@ -2,3 +2,8 @@
 (borrow-layout (struct "Str") 16 8 (field "p" 0 (ptr char)) (field "n" 8 int))
 (function "data" (ret (ptr char)) (params (param %0 "p" (ptr (struct "Str"))))
 (decl %0 param) (let %1 (ptr char) (load (ptr char) %0)) (return %1))
+(function "use" (ret char) (params )
+(slot "s" (struct "Str") 16 8)
+(decl $"s" val) (zero-fill 16 $"s")
+(let %0 (ptr char) (call (ptr char) &"data" $"s"))
+(scope-end $"s") (return (const char 0)))
