@@ -4,15 +4,28 @@ Status: **native QBE route implemented; library crates too.** `scripts/mrustc-mo
 `-C codegen-type=monomir` output through `scripts/monomir-to-pathb.rb`, Path B IR and QBE (the SSA route,
 `scripts/pathb-ssa-build`). The program and its reachable generic functions use this route; the remaining crate
 functions link against mrustc's gcc-built objects. With `MRUSTC_MONOMIR_OWN=1` every function of the dump is
-translated (static), so the standard library code the program reaches runs through QBE too. The C route
-(`scripts/mrustc-nfcc.sh`, see `mrustc-frontend.md`) remains available.
+translated (static), so the standard library code the program reaches runs through QBE too. The [C route](mrustc-frontend.md) documents the earlier cproc pipeline.
 
-Run `tests/mrustc/run-monomir.sh` for the runtime suite (21 programs: integer matches, atomics, threads, 128-bit
-arithmetic, bit intrinsics, string matches, unsized values, enum niches, drop flags, ...); it passes with and without `MRUSTC_MONOMIR_OWN=1`. Run real crates
-with `tests/realworld/run_mrustc.sh --monomir [case...]`; the driver reads the dump's `crate` records to find
-dependency objects, including crates supplied through `--extern`. (Last checked before the library-crate work:
-the regex and batch cases pass; Serde JSON prints the first three expected lines and then aborts during serialization,
-its `State::eq` receiving an invalid state byte.) A type's `#type_id`, which the dump does not have, is the address of
+Run `scripts/setup-mrustc.sh` to build Rust 1.90.0. Setup replays the changes from
+`take-cheeze/mrustc` at `6c360afd` on `thepowersgang/mrustc` at `a183c7b4`. It verifies the resulting
+Git tree before checkout. This keeps the fork's scope markers for borrow checking and adds support
+for bounds such as `Iterator<Item = impl AsRef<[u8]>>`. The compiler and library must be rebuilt
+together because upstream changed how it serializes MIR string literals. To use another build, set
+`MRUSTC` to its compiler and `MRUSTC_STD` to its matching `output-1.90.0` directory.
+
+Run `tests/mrustc/run-monomir.sh` for the 26 runtime programs. They cover const generic enum
+constructors, associated type bounds, ties-to-even rounding, pointer atomics, integer matches,
+threads, 128-bit arithmetic, bit intrinsics, string matches, unsized values, enum niches and drop flags.
+The suite runs with and without `MRUSTC_MONOMIR_OWN=1`. The floating-point intrinsics use libm's
+`roundeven` and `roundevenf` and libgcc's integer-exponent power helpers.
+
+Run real crates with `tests/realworld/run_mrustc.sh [case...]`. The driver reads the dump's `crate` records to find
+dependency objects, including crates supplied through `--extern`. The batch, clap, regex and Serde JSON
+cases pass. Serde JSON exercises two layout details. A single-variant enum still has a nested
+variant record with its own field offsets. An indexed read from a static in another crate needs
+the element size, which a direct copy into a typed local supplies when the dependency has no MIR dump.
+
+A type's `#type_id`, which the dump does not have, is the address of
 a weak one-byte object `__typeid_<type>` defined by each object naming it, as in mrustc's C. A type whose
 symbol is cut (over 128 characters, ending in `$<hash>`) cannot be given the C name; its TypeId is a weak object of
 the cut name, so it differs from the C route's.

@@ -1947,6 +1947,11 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
           stmts << "(zero-fill #{sz - blen} %#{r})"
         end
       end
+    end
+    # Even without a discriminant, mrustc wraps a single variant in its own
+    # record. Its fields can be reordered, just as in a tagged enum.
+    if info && (info[:tag] || info[:fields][idx])
+      stmts << "(zero-fill #{sz} #{addr_root})" if vals.empty? && !info[:tag]
       unless vals.empty?
         vty = info[:fields][idx] ? info[:fields][idx][:type] : nil
         voff = info[:fields][idx] ? info[:fields][idx][:off] : 0
@@ -2411,10 +2416,10 @@ end
 $statics_names = statics.map { |st| st[:name] }
 $statics_types = {}
 statics.each { |st| $statics_types[st[:name]] = st[:type] }
-# Another crate's static read by field (`=NAME.1`): its type, and the layouts this dump lacks, come from that crate's
+# Another crate's static read by field or index (`=NAME.1`, `=NAME[var0]`): its type, and the layouts this dump lacks, come from that crate's
 # own dump, found by the `crate` lines or by name in MONOMIR_MIR_PATH (directories, colon-separated). Without it the
 # field's offset and type are unknown.
-foreign = src.scan(/(?<![A-Za-z0-9_$])(Z[A-Za-z0-9_$]+)\s*\.\s*\d/).flatten.uniq.reject { |n| $statics_types[n] }
+foreign = src.scan(/(?<![A-Za-z0-9_$])(Z[A-Za-z0-9_$]+)\s*(?:\.\s*\d|\[)/).flatten.uniq.reject { |n| $statics_types[n] }
 unless foreign.empty?
   dirs = ENV["MONOMIR_MIR_PATH"].to_s.split(":").reject(&:empty?)
   files = src.scan(/^crate "(.*)";$/).flatten.flat_map { |f| [f] + dirs.map { |d| File.join(d, File.basename(f)) } }
@@ -2459,6 +2464,14 @@ $array_types = {}
 
 functions = []
 src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
+  # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
+  # gives the element type. Collect these before lowering any function so
+  # comparisons in earlier functions also use the correct array stride.
+  body.scan(/^\s*ASSIGN (var\d+) = =(Z[\w$]+)\[\w+\];$/) do |dest, name|
+    next if static_type(name)
+    elem = body[/^\tlet #{dest}: (.+);$/, 1]
+    $statics_types[name] = "[#{elem}]" if elem
+  end
   functions << {header: header.strip, body: body}
 end
 MonomirStd.scan(src) if $borrow
@@ -3375,12 +3388,22 @@ functions.each do |fn|
               stmts << "(let %#{r} #{ty} (#{op} #{ty} #{arg_vals[0][0]} #{arg_vals[1][0]}))"
               store_dest.call("%#{r}")
             end
-          when "sqrtf32", "sqrtf64", "sinf32", "sinf64", "cosf32", "cosf64", "expf32", "expf64", "exp2f32", "exp2f64", "logf32", "logf64", "log2f32", "log2f64", "log10f32", "log10f64", "fabsf32", "fabsf64", "floorf32", "floorf64", "ceilf32", "ceilf64", "truncf32", "truncf64", "roundf32", "roundf64", "powf32", "powf64", "powif32", "powif64", "fmaf32", "fmaf64", "fmuladdf32", "fmuladdf64"
+          when "sqrtf32", "sqrtf64", "sinf32", "sinf64", "cosf32", "cosf64",
+               "expf32", "expf64", "exp2f32", "exp2f64", "logf32", "logf64",
+               "log2f32", "log2f64", "log10f32", "log10f64", "fabsf32", "fabsf64",
+               "floorf32", "floorf64", "ceilf32", "ceilf64", "truncf32", "truncf64",
+               "roundf32", "roundf64", "round_ties_even_f32", "round_ties_even_f64",
+               "powf32", "powf64", "powif32", "powif64", "fmaf32", "fmaf64", "fmuladdf32", "fmuladdf64"
             is32 = iname.end_with?("f32")
-            base = iname.sub(/f(32|64)$/, "")
-            base = "pow" if base == "powi"
-            base = "fma" if base == "fmuladd"
-            fn = is32 ? base + "f" : base
+            base = iname.sub(/_?f(32|64)$/, "")
+            # powi takes an i32 exponent. Keep it in an integer argument register for libgcc.
+            if base == "powi"
+              fn = is32 ? "__powisf2" : "__powidf2"
+            else
+              base = "roundeven" if base == "round_ties_even"
+              base = "fma" if base == "fmuladd"
+              fn = is32 ? base + "f" : base
+            end
             ty = dest_ty ? rust_type_to_pathb(dest_ty, types) : "double"
             if arg_vals.size >= 1
               r = regi; regi += 1
