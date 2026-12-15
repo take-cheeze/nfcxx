@@ -973,6 +973,24 @@ for src in tests/pathb-borrow/streams/*.cpp; do
   echo "ok   $src (streams)"
   pass=$((pass + 1))
 done
+# std::string members, std::function and std::initializer_list through the C++ frontend (scripts/pathb-string.effects,
+# scripts/pathb-containers.effects). // EXIT: gives the exit status, // DIAG: a line of the output.
+for src in tests/pathb-borrow/strings/*.cpp tests/pathb-borrow/functions/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends \
+    --effects scripts/pathb-runtime.effects --effects scripts/pathb-libc.effects --effects scripts/pathb-string.effects \
+    --effects scripts/pathb-heap.effects --effects scripts/pathb-containers.effects --effects scripts/pathb-stdlib.effects \
+    --effects scripts/pathb-stdio.effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (string and function contracts)"
+  pass=$((pass + 1))
+done
 for src in tests/pathb-borrow/heap/*.ir; do
   want=$(head -1 "${src%.ir}.expect")
   rc=0

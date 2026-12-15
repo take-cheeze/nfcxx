@@ -966,10 +966,42 @@ memory no local reaches, which includes the exception object of a `throw` (`__cx
 runtime's storage, into which a store of a local address is refused). A local `std::runtime_error` is then refused in
 such a module (`tests/pathb-borrow/system/fallback_*.ir`).
 
-Not described: `std::function` (its constructor keeps a callable that may hold a local's address, a lambda capturing
-by reference, and `operator()` runs it with effects that no closed contract states) and `std::string_view` (its
-constructor keeps its pointer, and an `external` argument also takes memory a string owns, so `data()` could not
-honestly return external memory).
+More of `std::string` (`scripts/pathb-string.effects`, `tests/pathb-borrow/strings/`): the positional `compare` overloads,
+`find_first_of`, `find_last_of`, `find_first_not_of` and `find_last_not_of` (a `const char*`, a `char` or a string),
+`rfind(string)`, `back`, `front` and `at` (an owned pointer, exclusive for a non-const string), `insert`, `erase`,
+`replace`, `assign` and `append(str, pos, n)` (they write the string and return it), `swap` (both strings are written),
+`pop_back`, `shrink_to_fit`, `capacity`, `max_size`, `copy` (a counted write), `to_string` of a `double` or `float`, and
+`std::stoi`, `stol`, `stoul`, `stoll`, `stoull`, `stod` and `stof`. These read the string and may throw (`invalid_argument`,
+`out_of_range`) and set `errno`, which holds no local address. Their index out-parameter (`std::stoi(s, &pos)`) is
+`external` only, since it may be null: a local `pos` is refused (`external-only call argument may name local storage`).
+A pointer from `c_str`, `data`, `back` or `operator[]` used after an `insert`, `erase` or `swap` of the string is
+`loan-conflict`. Refused: the `std::string_view` conversion and constructors (a view keeps its pointer), `begin`/`end`
+and the reverse iterators, iterator overloads of `insert` and `erase`, and the (`const char*`, `n`) overloads of `insert`
+and `replace`.
+
+`std::initializer_list<T>` (`scripts/pathb-containers.effects`): `size` reads the list, `begin` returns an owned pointer
+into the backing array under a shared loan of the list and `end` an address-only one, as a vector's. For a list that is a
+local of the checked function a pointer used after the list's scope is `inactive-loan`. A list received by value (a
+parameter) has no borrowable place, so `begin` and `end` on it are refused, and so is a range-based `for` over a list
+(`tests/pathb-borrow/functions/initlist_*.cpp`); `size` works anywhere.
+
+`std::function<R(Args...)>`: the constructor from a callable (a lambda, a function pointer) and the assignment from one
+have no contract, so building a `std::function` from a lambda is refused at the call. The reason is the callable's
+capture: a lambda capturing a local by reference holds its address, and the object keeps it, so describing the
+constructor would let a local address into memory the checker does not track (`functions/capture_refused.cpp`). With that
+refused, a `std::function` that checked code reaches is empty, a copy of one, or a parameter, whose callable the caller
+built and which holds no local of the callee's frame. The contracts rely on exactly that: the default, copy and move
+constructors, the destructor and assignment from another `std::function` (`copy` and `move` modes, the class itself),
+`operator bool`, and `operator()` (read) with arguments passed by value, which must be nonpointer scalars. `operator()`
+runs the callable, so it is `may-throw` (`bad_function_call`, or what the callable throws) and may touch external memory,
+which holds no local address (the escape rule); it can reach no local of the frame, since none was ever captured. A
+pointer or reference argument, which the callable could keep, is not described and the call is refused
+(`functions/pointer_arg_refused.cpp`), as is a pointer or struct-returning-by-pointer result without a source. The trust
+is the one stated: no checked code builds a `std::function` that holds a local's address.
+
+`std::pair` and `std::tuple` of scalars (the fields, `std::make_pair`, `std::get`) need no contract. `std::optional` is
+refused: the frontend emits no borrow layout for it (its payload is a union beneath a base class), so a contract over the
+object cannot be stated (`functions/optional_refused.cpp`). `std::string_view` is not described for the reason above.
 
 A call argument that names the module's constant data directly (`(data "NAME" (const TYPE) ...)`, a string literal)
 is read without an access to external memory, so a body that passes a literal to a `cstr` argument still has a
