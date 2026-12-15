@@ -7528,6 +7528,7 @@ bool may_inherit(const Shared &sh, const std::string &start, const std::string &
 std::string body_cref(const Shared &sh, const mrb::Irep *body);
 
 int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, const std::string &name) {
+  if (kCoreSuper.count(caller_scope) != 0 || caller_scope == "Object" || caller_scope == "BasicObject" || caller_scope == "Kernel") return -1;
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   if (sh.top.count(name) != 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
   for (const auto &al : sh.aliases) {
@@ -7700,7 +7701,7 @@ std::vector<std::pair<int, std::string>> owner_call_arms(const Shared &sh, const
     for (char &ch : home) {
       if (ch == '|') ch = ':';
     }
-    if (home == "?") return {};
+    if (home == "?" || kCoreSuper.count(home) != 0 || home == "Object" || home == "BasicObject" || home == "Kernel") return {};
     if (mode == SendMode::kDirect && sh.visibility_scopes.count(home) != 0) return {};
     for (const mrb::Irep *mb : sh.module_bodies) {
       if (body_cref(sh, mb) == home) return {};
