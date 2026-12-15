@@ -43,7 +43,7 @@
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
-# float_to_s, module_function_mode, def_table_runs, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
+# float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 # (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
 # regex_block_forms is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no
@@ -69,7 +69,7 @@
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
 # def_table_rows_changed is CRuby's run (the pinned mruby has no mruby-metaprog or mruby-method).
-# private_constant, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
+# private_constant, const_rom_chain, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
 # sdef_send_cache is CRuby's run (the pinned mruby has no singleton_class).
@@ -627,9 +627,10 @@ else
 fi
 
 # A self send whose name is one of two literals on every path binds each name's direct call (the
-# static_names_branch program); the method with a parameter name keeps its lookup.
+# static_names_branch program); the method with a parameter name keeps its lookup. --no-inline-calls: CALL_INLINE would
+# lower the straight-line callees as their bodies, with no call left to count (also in the direct flag check below).
 if mrbc -o "$work/static_names.rite" "$dir/static_names_branch.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-inline-calls \
     "$work/static_names.rite" > "$work/static_names.ir" &&
   awk '/^\(function / { fn = $2 }
        fn ~ /^"mrb_[mk][0-9]+"/ && /call void &"mrb_m[0-9]+"/ { direct[fn]++ }
@@ -680,7 +681,7 @@ fi
 # A method's function returns the unwind flag, and a direct call tests it: no call of mrbbc_unwinding follows one.
 printf 'class C\n  def f(x) = x + 1\n  def g(x) = f(x) * 2\nend\nC.new.g(1)\n' > "$work/dflag.rb"
 if "$MRBC" -o "$work/dflag.rite" "$work/dflag.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-rt-direct "$work/dflag.rite" > "$work/dflag.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-rt-direct --no-inline-calls "$work/dflag.rite" > "$work/dflag.ir" &&
   awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(ret int)")) ints++; direct_fn = 0 }
        /^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
        body && /call int &"mrb_m[0-9]+"/ { direct++ }
@@ -693,11 +694,11 @@ else
 fi
 
 # --sym-ids: a def table's rows name their methods by symbol-table index (the info's two more bytes), with no table of
-# name addresses (mrbbc_defn): the slice gets no names table.
+# name addresses (mrbbc_defn): the static run (DEF_ROM) has no names table.
 printf 'class C\n  def a = 1\n  def b = 2\nend\nC.new.a + C.new.b\n' > "$work/defidx.rb"
 if "$MRBC" -o "$work/defidx.rite" "$work/defidx.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/defidx.rite" > "$work/defidx.ir" &&
-  ! grep -q '"mrbbc_defn"' "$work/defidx.ir" && grep -q 'mrbbc_def_table_slice" %[0-9]* (const long 0) @"mrbbc_defi"' "$work/defidx.ir"; then
+  ! grep -q '"mrbbc_defn"' "$work/defidx.ir" && grep -q '"mrbbc_drom[0-9]*" .* (scalar [0-9]* (ptr char) (null)) (addr [0-9]* (ptr char) @"mrbbc_defi"' "$work/defidx.ir"; then
   :
 else
   echo "FAIL def index: expected the def rows to name their methods by symbol-table index under --sym-ids"

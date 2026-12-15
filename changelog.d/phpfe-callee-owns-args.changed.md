@@ -1,0 +1,1 @@
+phpfe: a direct call of a function hands its arguments over. The callee's by-value parameters take the values by moving them (no copy, no release), and the arguments are emptied; a function that reads its arguments as an array (func_get_args) keeps copying. Untyped and array arguments of direct calls are 7% faster; int and float parameters were already inline.

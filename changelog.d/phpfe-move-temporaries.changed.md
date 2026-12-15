@@ -1,0 +1,1 @@
+phpfe: a temporary of a call's argument moves into the argument instead of being copied, and a function whose variables all hold scalars releases only its temporaries on return. A direct call with an arithmetic argument runs about 5% fewer instructions (the fib benchmark).

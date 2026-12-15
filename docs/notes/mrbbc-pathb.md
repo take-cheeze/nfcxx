@@ -4560,6 +4560,23 @@ same way: the cbase is nil there too, so the class is defined under the body's s
   nil without the host, which starts no process.
 - A class prints its name, as `p` does. The printing of instances is in "Operators, to_s and inspect" below.
 
+### Class data in static storage
+
+The methods and constants a class body defines once at boot are records of the program's static data (flash on a
+microcontroller), linked into the class's lists in place instead of being built on the heap:
+
+- A def table's rows (DEF_ROM, `mrbbc_def_rom`) are a run node with the tail of a GC header (the flags marked and stack,
+  so the collector and the counts never write it). Consecutive tables of one body with nothing between them that runs code
+  share a node; a later `private :name` (public, protected) of the body is folded into the node's visibility.
+- A constant set to a small Integer, nil, true or false (CONST_ROM, `mrbbc_setconst_rom`, the literal run's
+  `SETCONST_ROM`) is a static `MConst`; it needs `--sym-ids` (the node names its constant by static symbol).
+
+Each node's `next` is the node the lowering expects before it on the same list (the class bodies in the order the boot runs
+them). The runtime links a node only when the list's static part is that node and the list has none of the node's names,
+and for a constant only when the value is the node's; anything else takes the heap path, so a program the guess does not
+fit runs as before. A change to a static entry (a redefinition, a visibility change, `private_constant`, a set of the
+constant) copies the static nodes in front of it to the heap first. `--no-def-rom` and `--no-const-rom` turn them off.
+
 ### Super
 
 `SUPER a b` (`super` in a method): R[a] = the method of the superclass of the class the current method is defined in,

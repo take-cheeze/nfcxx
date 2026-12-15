@@ -1697,6 +1697,9 @@ static size_t lookup_slot(const void *a, const char *b, size_t size) {
 
 
 static int is_run(const MDef *d) { return HDR(d)->kind == GC_RUN || HDR(d)->kind == GC_NRUN; }
+/* a run of the program's static data (mrbbc_def_rom): the stack bit is no list node's otherwise. Its next is static too, so a
+ * list is its nodes of the heap, then the static ones. */
+static int rom_run(const MDef *d) { return HDR(d)->stack; }
 
 /* a run's row count and the name of its row i (a def table's MRun or a native table's MNRun) */
 static int run_len(const MDef *d) { return HDR(d)->kind == GC_RUN ? ((const MRun *)d)->n : ((const MNRun *)d)->n; }
@@ -1881,6 +1884,33 @@ static void run_cut(MDef *d, int i, MDef *m) {
   }
 }
 
+/* node, a node of the list at head, as a node of the heap the caller may change: the static runs from head to node get
+ * copies on the heap in their place (they cannot change, nor can the next that a static node before node has). */
+static MDef *list_own(MDef **head, MDef *node) {
+  MDef **at = head;
+  for (;;) {
+    MDef *d = *at;
+    if (rom_run(d)) {
+      const MRun *r = (const MRun *)d;
+      MRun *m = gc_alloc(GC_RUN, sizeof *m);
+      m->names = r->names;
+      m->info = r->info;
+      m->n = r->n;
+      m->split = r->split;
+      m->vis = r->vis;
+      m->vis2 = r->vis2;
+      m->next = r->next;
+      *at = (MDef *)m;
+      d = (MDef *)m;
+      meth_epoch++;
+      if ((const MDef *)r == node) return d;
+    } else if (d == node) {
+      return d;
+    }
+    at = &d->next;
+  }
+}
+
 /* Defines the name on the list (a redefinition takes the place of the name's entry, a run's row included, so the list holds
  * a name once) and returns the entry, which the caller may change further. */
 static MDef *add_def(MDef **head, const char *name, int id, long min, long max, int flags) {
@@ -1897,6 +1927,7 @@ static MDef *add_def(MDef **head, const char *name, int id, long min, long max, 
   if (h.node != NULL && h.row < 0) {
     d = h.node;
   } else {
+    if (h.node != NULL && rom_run(h.node)) h.node = list_own(head, h.node);
     d = gc_alloc(GC_DEF, sizeof *d);
     if (h.node != NULL) {
       run_cut(h.node, h.row, d);
@@ -1955,6 +1986,7 @@ static MDef *own_def(MDef **head, const char *name) {
   MDef *d;
   if (h.row < 0) return h.node;
   meth_epoch++;
+  if (rom_run(h.node)) h.node = list_own(head, h.node);
 #if !MRBBC_SMALL_SYMBOLS
   long id = intern(hit_name(h)); /* before gc_alloc: nothing holds d until run_cut links it */
 #endif
@@ -2231,7 +2263,7 @@ void mrbbc_def_in_mode(const MV *cls, const char *name, int id, long min, long m
 static void add_run(MDef **head, const char *const *names, const unsigned char *info, long start, long n, int vis) {
   MRun *r;
   /* Compare starts inside the new slice's backing arrays. Adjacent independent arrays cannot be traversed as one. */
-  if (*head != NULL && HDR(*head)->kind == GC_RUN) {
+  if (*head != NULL && HDR(*head)->kind == GC_RUN && !rom_run(*head)) {
     r = (MRun *)*head;
     /* a second visibility (rows past split) when the run has one so far */
     if (r->n > 0 && r->n <= start && (r->vis2 == vis || (r->split == 0 && r->n <= UINT16_MAX)) && n <= INT_MAX - r->n &&
@@ -2330,6 +2362,118 @@ void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned cha
   mrbbc_def_table_slice(cls, names, info, 0, n, mode, how);
 }
 
+/* A static run of DEF_ROM (the lowering's def_rom_data): the run, and the index of its first row in its tables. */
+typedef struct MRunRom {
+  MRun r;
+  uint16_t start;
+  uint8_t mode; /* the body's visibility the rows were defined in (the run's own may differ: the lowering's def_rom_fold) */
+} MRunRom;
+
+/* Whether a name of the rows is a name of the nodes of d before end (a list's nodes of the heap) */
+static int def_rows_seen(const MDef *d, const MDef *end, const MRun *rows) {
+  int i, k;
+  for (; d != end; d = d->next) {
+    for (i = 0; i < rows->n; i++) {
+      const char *name = mrun_name(rows, i);
+      if (!is_run(d)) {
+        if (strcmp(d->name, name) == 0) return 1;
+        continue;
+      }
+      for (k = run_len(d); k-- > 0;)
+        if (strcmp(run_name(d, k), name) == 0) return 1;
+    }
+  }
+  return 0;
+}
+
+/* The rows of a static run (DEF_ROM): the run itself joins the list in place when the list's static nodes are the ones it
+ * follows (its next: the run of the def table the boot runs before it on the same list, which the lowering found, and which
+ * has none of its names). It goes below the list's nodes of the heap, which must not have its names either: a list holds a
+ * name once, so its order is only an enumeration's. The visibility must be the run's, and a module_function mode (which
+ * defines the rows twice) takes the table call, as any other list does. */
+static void def_rom_part(const MV *cls, const void *node, const MV *mode, int how, long off, long n, int vis);
+void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, long off, long n, int vis) {
+  const MRunRom *rr = (const MRunRom *)(const void *)((const char *)node + MRBBC_ROM_HDR);
+  const MRun *r = &rr->r;
+  MDef **list = NULL, **at;
+  MClass *owner = NULL;
+  int kind = OWNER_INSTANCE;
+  long i;
+  const size_t rb = drow_bytes(r->names);
+  MV top = ptr_value(MRBBC_CLS, object_cls());
+  const MV *target = how == 2 ? &top : cls;
+  if (HDR(r)->kind != GC_RUN || !rom_run((const MDef *)r)) mrbbc_raise("TypeError", "mrbbc_def_rom of no static run");
+  if (off != 0) {
+    def_rom_part(cls, node, mode, how, off, n, vis);
+    return;
+  }
+  (void)vis;
+  if (how == 0 || how == 2 || how == 3) {
+    if (tag_of(target) == MRBBC_CLS) {
+      owner = cls_of(target);
+      list = &owner->defs;
+    }
+  } else if (tag_of(cls) == MRBBC_CLS) {
+    owner = cls_of(cls);
+    kind = OWNER_CLASS_SINGLETON;
+    list = &owner->sdefs;
+  } else if (tag_of(cls) == MRBBC_OBJ) {
+    kind = OWNER_OBJECT_SINGLETON;
+    list = &obj_x(obj_of(cls))->sdefs;
+  }
+  at = list;
+  while (at != NULL && *at != NULL && !rom_run(*at)) at = &(*at)->next;
+  /* (the table call raises what a definition on a value that takes none raises) */
+  if (list == NULL || *at != r->next ||
+      (how != 4 && (mode_visibility(mode) != rr->mode || (tag_of(mode) == MRBBC_INT && int_of(mode) == 3))) ||
+      def_rows_seen(*list, *at, r)) {
+    mrbbc_def_table_slice(cls, r->names != NULL ? r->names - rr->start : NULL, r->info - rb * (size_t)rr->start, rr->start, n, mode,
+                          how);
+    return;
+  }
+  check_mutable(target);
+  meth_epoch++;
+  *at = (MDef *)(uintptr_t)r;
+  for (i = 0; i < r->n; i++) set_owner((r->info[rb * (size_t)i] | r->info[rb * (size_t)i + 1] << 8) & 0x3fff, owner, kind);
+}
+
+/* A def table of a group past its first (the lowering's def_rom_data): rows off..off + n of the static run node, which the
+ * group's first table linked unless it took the table call. Linked, the rows are there with the visibility vis (the lowering's
+ * guess of this body's mode: under another mode each row gets its own entry); else the table call defines them. */
+static void def_rom_part(const MV *cls, const void *node, const MV *mode, int how, long off, long n, int vis) {
+  const MRunRom *rr = (const MRunRom *)(const void *)((const char *)node + MRBBC_ROM_HDR);
+  const MRun *r = &rr->r;
+  const size_t rb = drow_bytes(r->names);
+  MDef **list = NULL, *d;
+  long i;
+  if (how == 0 || how == 2 || how == 3) {
+    MV top = ptr_value(MRBBC_CLS, object_cls());
+    const MV *target = how == 2 ? &top : cls;
+    if (tag_of(target) == MRBBC_CLS) list = &cls_of(target)->defs;
+  } else if (tag_of(cls) == MRBBC_CLS) {
+    list = &cls_of(cls)->sdefs;
+  } else if (tag_of(cls) == MRBBC_OBJ) {
+    list = &obj_x(obj_of(cls))->sdefs;
+  }
+  for (d = list != NULL ? *list : NULL; d != NULL && d != (const MDef *)r; d = d->next) {}
+  if (d == NULL) {
+    mrbbc_def_table_slice(cls, r->names != NULL ? r->names - rr->start : NULL, r->info - rb * (size_t)rr->start, rr->start + off,
+                          n, mode, how);
+    return;
+  }
+  if (how == 4 || (mode_visibility(mode) == vis && !(tag_of(mode) == MRBBC_INT && int_of(mode) == 3))) return;
+  for (i = off; i < off + n; i++) {
+    const char *name = mrun_name(r, (int)i);
+    if (private_name(name)) continue;
+    own_def(list, name)->visibility = mode_visibility(mode);
+    if ((how == 0 || how == 3) && tag_of(cls) == MRBBC_CLS && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) {
+      MDef row;
+      run_row(&row, (const MDef *)r, (int)i);
+      add_def(&cls_of(cls)->sdefs, name, row.id, row.min, row.max, row.kd | (row.fast ? 2 : 0));
+    }
+  }
+}
+
 void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, const void *rows, long n, int id_base) {
   const char *row = rows;
   MDef **list;
@@ -2389,6 +2533,7 @@ void mrbbc_def_rows(const MV *target, int singleton, const MrbbcRowFormat *fmt, 
 /* A straight run of literal loads (the lowering's lit_run), on the frame's registers r as the VM does them; tmp is a GC-rooted
  * slot for a HASH or ARRAY being built; SETCONST sets a constant of self (r[0], a class body's) or of Object. code: an opcode byte (MRBBC_LIT_*) and its operands, registers as one byte, a names
  * index and a string length as little-endian 16-bit words, an int as 8 or 32 bits; names: the symbols and strings. */
+static int const_rom_link(MClass *c, const MV *val, long k);
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp) {
   for (;;) {
     const int op = *code++;
@@ -2443,10 +2588,21 @@ void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, M
         else mrbbc_setconst_object(names[code[1] | code[2] << 8], d);
         code += 3;
         break;
+      case MRBBC_LIT_SETCONST_ROM:
+      case MRBBC_LIT_SETCONST_OBJ_ROM: {
+        /* the name, then CONST_ROM's node: as mrbbc_setconst_rom */
+        MClass *c = op == MRBBC_LIT_SETCONST_ROM && tag_of(&r[0]) == MRBBC_CLS ? cls_of(&r[0]) : object_cls();
+        MV owner = ptr_value(MRBBC_CLS, c);
+        check_mutable(&owner);
+        if (!const_rom_link(c, d, code[3] | code[4] << 8)) mrbbc_setconst(&owner, names[code[1] | code[2] << 8], d);
+        code += 5;
+        break;
+      }
       default: mrbbc_raise("RuntimeError", "a literal run with a bad opcode");
     }
     /* every op but these wrote d counted, the same word too (a MOVE of what the register held) */
-    if (op != MRBBC_LIT_ARYPUSH && op != MRBBC_LIT_HASHADD && op != MRBBC_LIT_SETCONST && op != MRBBC_LIT_SETCONST_OBJ)
+    if (op != MRBBC_LIT_ARYPUSH && op != MRBBC_LIT_HASHADD && op != MRBBC_LIT_SETCONST && op != MRBBC_LIT_SETCONST_OBJ &&
+        op != MRBBC_LIT_SETCONST_ROM && op != MRBBC_LIT_SETCONST_OBJ_ROM)
       rc_frelease(old);
   }
 }
@@ -2517,6 +2673,7 @@ static int remove_def(MDef **head, const char *name) {
   if (h.node == NULL) return 0;
   meth_epoch++;
   if (h.row >= 0) {
+    if (rom_run(h.node)) h.node = list_own(head, h.node);
     run_cut(h.node, h.row, NULL);
     return 1;
   }
@@ -3412,15 +3569,75 @@ static MConst *const_alloc(void) {
 #endif
 }
 
+/* the symbol of a constant's name (a static node has the name's static index: mrbbc_setconst_rom links it only when that is
+ * the name's symbol) */
+static long const_sym(const MConst *e) { return e->rom ? SYM_STATIC_BASE + (long)e->sym : (long)e->sym; }
+
 static MConst *const_find_in(MConst *list, const char *name) {
   MConst *e;
   if (!list) return NULL;
   long sym = intern_lookup(name);
   if (sym < 0) return NULL;
   for (e = list; e != NULL; e = e->next) {
-    if (e->sym == sym) return e;
+    if (const_sym(e) == sym) return e;
   }
   return NULL;
+}
+
+/* e, an entry of the list at head, as one of the heap the caller may change: the static nodes from head to e get copies in
+ * their place (as list_own does for runs) */
+static MConst *const_own(MConst **head, MConst *e) {
+  MConst **at = head;
+  for (;;) {
+    MConst *d = *at;
+    if (d->rom) {
+      MConst *m = const_alloc();
+      m->sym = (unsigned long)const_sym(d);
+      m->rom = 0;
+      m->priv = d->priv;
+      m->val = d->val; /* (an immediate: no count) */
+      m->next = d->next;
+      *at = m;
+      if (d == e) return m;
+      d = m;
+    } else if (d == e) {
+      return d;
+    }
+    at = &d->next;
+  }
+}
+
+/* CONST_ROM's table (mrbbc_crom_init) */
+static const unsigned char *crom;
+static long crom_n, crom_stride;
+
+void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off) {
+  if (stride != (long)sizeof(MConst) || val_off != (long)offsetof(MConst, val) || next_off != (long)offsetof(MConst, next))
+    return;
+  crom = table;
+  crom_n = n;
+  crom_stride = stride;
+}
+
+/* Links node k of the table as a constant of c when it is the constant the set makes: its name is the static symbol it
+ * names, val is its value, and c's list has the static nodes it follows (none of its name, the lowering's chain says) after
+ * entries of the heap that do not have its name either. It goes below those: a list holds a name once, so its order is
+ * only an enumeration's. 1 when it did. */
+static int const_rom_link(MClass *c, const MV *val, long k) {
+  const MConst *e;
+  MConst **at = &c->consts;
+  long sym;
+  if (crom == NULL || k < 0 || k >= crom_n) return 0;
+  e = (const MConst *)(const void *)(crom + (size_t)k * (size_t)crom_stride);
+  if (!e->rom || !same_value(val, &e->val) || (long)e->sym >= symtab_n) return 0;
+  sym = SYM_STATIC_BASE + (long)e->sym;
+  if (sym_static_id((long)e->sym) != sym) return 0;
+  for (; *at != NULL && !(*at)->rom; at = &(*at)->next)
+    if (const_sym(*at) == sym) return 0;
+  if (*at != e->next) return 0;
+  *at = (MConst *)(uintptr_t)e;
+  meth_epoch++; /* the constant cache */
+  return 1;
 }
 static MConst *const_find(const MClass *c, const char *name) { return const_find_in(c->consts, name); }
 
@@ -3897,10 +4114,12 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
   check_mutable(&owner);
   MConst *e = const_find(c, name);
   meth_epoch++; /* the constant cache (and a class this names) */
+  if (e != NULL && e->rom) e = const_own(&c->consts, e);
   if (e == NULL) {
     e = const_alloc();
     e->sym = intern(name);
     e->priv = 0;
+    e->rom = 0;
     e->val = nil_value();  /* a new entry holds no value yet (alloc does not clear it): rc_set_item releases the old one */
     e->next = c->consts;
     c->consts = e;
@@ -3942,6 +4161,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
     e = const_alloc();
     e->sym = intern(name);
     e->priv = 0;
+    e->rom = 0;
     e->val = nil_value();  /* as a constant's entry: alloc does not clear it */
     e->next = cls_xr(c)->sconsts;
     cls_x(c)->sconsts = e;
@@ -3984,9 +4204,18 @@ void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) 
       e = const_find(c, name);
     }
     meth_epoch++;
+    if (e->rom) e = const_own(&c->consts, e);
     e->priv = 1;
   }
   rc_fput(dst, *recv);
+}
+
+/* SETCONST of an immediate the lowering knows (CONST_ROM): node k of the table when it links, else mrbbc_setconst's */
+void mrbbc_setconst_rom(const MV *target, int name, const MV *val, long node) {
+  MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
+  MV owner = ptr_value(MRBBC_CLS, c);
+  check_mutable(&owner);
+  if (!const_rom_link(c, val, node)) mrbbc_setconst(&owner, symtab[name], val);
 }
 
 void mrbbc_setconst_object(const char *name, const MV *val) {
@@ -5766,6 +5995,8 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
         snprintf(msg, sizeof msg, "undefined method '%s' for class %s", name, c->name);
         mrbbc_raise("NameError", msg);
       }
+      /* a row of c's own list with the visibility already: nothing changes (a static run's row stays in place) */
+      if (where == c && found == &buf && found->visibility == visibility) continue;
       saved = *found;
       d = add_def(&c->defs, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
       dm_copy(d, &saved);
@@ -12090,7 +12321,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     for (at = c; at != NULL; at = super_cls(at)) {
       MConst *e;
       for (e = at->consts; e != NULL; e = e->next) {
-        if (strcmp(SYM_NAME(e->sym), name) == 0) {
+        if (strcmp(SYM_NAME(const_sym(e)), name) == 0) {
           rc_fput(dst, bool_value(1));
           return;
         }
@@ -13683,7 +13914,7 @@ static void world_consts(FILE *f, WorldSet *s, MConst *k) {
     if (!first) fputc(',', f);
     first = 0;
     fputs("{\"name\":", f);
-    world_str(f, SYM_NAME(k->sym));
+    world_str(f, SYM_NAME(const_sym(k)));
     fprintf(f, ",\"private\":%s,\"value\":", k->priv ? "true" : "false");
     world_value(f, s, &k->val);
     fputc('}', f);
@@ -14179,7 +14410,7 @@ static void wi_consts(WImg *w, WBuf *b, const MConst *k) {
   for (e = k; e != NULL; e = e->next) n++;
   wb_uv(b, (uint64_t)n);
   for (e = k; e != NULL; e = e->next) {
-    wb_str(b, SYM_NAME(e->sym));
+    wb_str(b, SYM_NAME(const_sym(e)));
     wb_byte(b, e->priv);
     wi_value(w, b, &e->val);
   }

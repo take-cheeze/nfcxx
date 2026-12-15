@@ -217,7 +217,9 @@ module MrbbcWorldDump
     ir = File.join(work, 'program.ir')
     mrbc = ENV['MRBC'] || File.join(ROOT, 'bc2cpp/tools/mrbc_rb/bin/mrbc_rb')
     run!(mrbc, '-o', rite, script)
-    File.write(ir, run!(lower, *flags, '--trace-reflection', rite))
+    # --no-inline-calls: the run records each method it enters and stops when the entry starts; a callee lowered as its
+    # body (CALL_INLINE) is entered nowhere
+    File.write(ir, run!(lower, *flags, '--trace-reflection', '--no-inline-calls', rite))
     app_path = File.join(out, 'app.json')
     File.delete(app_path) if File.exist?(app_path)
     env = { 'MRBBC_WORLD_DUMP' => File.expand_path(app_path), 'MRBBC_WORLD_DUMP_AT' => entry || 'exit',

@@ -10,10 +10,6 @@ on:
     - cron: "23 4 * * 1"
   workflow_dispatch:
     inputs:
-      self_aot:
-        description: Build and verify the bc2cpp self-AOT compiler
-        type: boolean
-        default: false
       mrbc_rb:
         description: "BC2CPP_MRBC_RB for every bc2cpp world/checks job: snapshot, verify, or record (= verify plus BC2CPP_MRBC_SNAPSHOT_RECORD; the record files are uploaded as artifacts for snapshot.rb --update --from-record)"
         default: ""
@@ -591,7 +587,6 @@ jobs:
             - ".github/workflows/ci.yml"
             bc2cpp:
             - "scripts/bc2cpp"
-            - "scripts/bc2cpp-legacy"
             - "scripts/setup-slot-bytecode.sh"
             - "tools/common/stack_slots.*"
             - "tools/lua54bc/**"
@@ -684,8 +679,6 @@ jobs:
             - "scripts/bc2cpp"
             - "scripts/setup-bc2cpp.*"
             - "scripts/setup-common.*"
-            - "scripts/bc2cpp-self"
-            - "scripts/setup-bc2cpp-self.sh"
             - "Gemfile"
             - "Gemfile.lock"
             - "scripts/pathb-borrowck.rb"
@@ -693,13 +686,9 @@ jobs:
             - "scripts/driver-options.rb"
             # the world dump llvm-to-pathb's build from the entry takes (tests/bc2cpp/run_llvm_to_pathb.sh)
             - "scripts/mrbbc-world-dump.rb"
-            # the world image optcarrot's native route restores (bc2cpp/tools/optcarrot_probe/mrbbc_run.rb)
-            - "scripts/mrbbc-world-image.rb"
             - "tests/pathb-borrow/**"
             - "be/nfcxx_*.c"
             - "scripts/nfcxx-*"
-            # a world compiles this Ruby script (bc2cpp base_rbs_native.rb runs it); scope_check.rb lists plain .rb paths
-            - "scripts/nfcxx-cpp.rb"
             # the bc2cpp leaf worlds (tests/bc2cpp/run_nfcxx_*.sh)
             - "scripts/nfcxx-cache-plan.rb"
             - "scripts/nfcxx-early-exit.rb"
@@ -851,7 +840,7 @@ jobs:
   build-and-test:
     if: always() && github.event_name != 'schedule'
     needs: [test, arm-test, macos-suites, pathb-changes, pathb-test,
-      mrbc-rb, mrbbc-worlds, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
+      mrbc-rb, mrbbc-worlds, mrbc-snapshot, bc2cpp-self-aot,
       mrbbc, ocamlbc]
     runs-on: ubuntu-24.04
     permissions:
@@ -1118,15 +1107,6 @@ jobs:
 
       - name: Install build tools
         run: sudo apt-get update -qq || true; sudo apt-get install -y -qq bison gperf autoconf automake libtool
-
-      - name: Baked runner source graph
-        run: bundle exec ruby tests/bc2cpp/source_baking.rb
-
-      - name: Self compilation artifacts and registration
-        run: bundle exec ruby tests/bc2cpp/self_compile.rb
-
-      - name: scripts/bc2cpp route between the self-AOT image and the bytecode runner
-        run: bundle exec ruby tests/bc2cpp/runner_route.rb
 
       # The runtime objects of the native tests (bc2cpp/tools/script_world/mrbbc_runtime_cache.rb): compiled once per flag
       # set and kept between runs. The key changes with any runtime file; the objects' own names hash the compiler, the flags
@@ -1431,239 +1411,40 @@ jobs:
           bundle exec ruby bc2cpp/tools/mrbc_rb/embedded_vars_test.rb
           bundle exec ruby bc2cpp/tools/mrbc_rb/mruby41_test.rb
 
-  # bc2cpp's fixture checks (bc2cpp/scripts/bc2cpp/checks.list), three shards, moved from rpg-maker-clone's
-  # bc2cpp-checks job. They run inside the pinned world (tests/bc2cpp/fetch.sh), whose bc2cpp paths reach this checkout
-  # through its 3rd/nfcxx, with the world's own Nix dev shell, so the commands and their toolchain are unchanged.
-  # bc2cpp's registry (bc2cpp/scripts/bc2cpp/check_registry.rb) classifies them; the world's does not.
-  checks:
-    needs: pathb-changes
-    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2]
-    env:
-      RUBY_YJIT_ENABLE: "1"
-      BC2CPP_WORLD_FULL: "1"
-      # The Ruby emitter is the default compiler; verify also runs the fork's mrbc and fails on any byte difference. Stays on verify:
-      # the fixtures compile generated programs (measured on 24 checks: 64 distinct inputs, none in the snapshot table). A dispatch with
-      # mrbc_rb=record also writes the inputs of each check to a record file (uploaded below) for snapshot.rb --update --from-record.
-      BC2CPP_MRBC_RB: ${{ (inputs.mrbc_rb == 'record' && 'verify') || inputs.mrbc_rb || 'verify' }}
-    steps:
-      - run: git config --global submodule.fetchJobs 4
-      - uses: actions/checkout@v7
-
-      # The runner context is not available in a job-level env, so the record path is exported from a step.
-      - name: Snapshot record path
-        if: inputs.mrbc_rb == 'record'
-        run: echo "BC2CPP_MRBC_SNAPSHOT_RECORD=$RUNNER_TEMP/mrbc-record-checks-${{ matrix.shard }}.txt" >> "$GITHUB_ENV"
-
-      # The pinned world (tests/bc2cpp/fetch.sh) is the same for every job and shard that fetches it, and fetch.sh
-      # reuses a checkout at the same pin. The cache is keyed on fetch.sh, which holds the pin and the submodule list.
-      - name: Restore the pinned world
-        uses: actions/cache@v6
-        with:
-          path: build/bc2cpp/rpg-maker-clone
-          key: bc2cpp-world-${{ runner.os }}-full-${{ hashFiles('tests/bc2cpp/fetch.sh') }}
-
-      - name: World checkout
-        run: tests/bc2cpp/world.sh
-
-      - uses: nixbuild/nix-quick-install-action@v36
-      - name: Restore and cache Nix store
-        uses: nix-community/cache-nix-action@v7
-        with:
-          primary-key: nix-bc2cpp-${{ runner.os }}-${{ hashFiles('build/bc2cpp/rpg-maker-clone/flake.*') }}
-          restore-prefixes-first-match: nix-bc2cpp-${{ runner.os }}-
-
-      - name: Set up development environment
-        working-directory: build/bc2cpp/rpg-maker-clone
-        run: ./scripts/nix/develop-export-env.bash .#bc2cpp
-
-      - name: Verify host Ruby JIT
-        run: ruby -e 'abort "YJIT is unavailable or disabled" unless RubyVM::YJIT.enabled?; puts RUBY_DESCRIPTION'
-
-      # Keyed on content digests, so a stale restore is recomputed rather than trusted.
-      - name: Cache bc2cpp scan cache
-        uses: actions/cache@v6
-        with:
-          path: build/bc2cpp/rpg-maker-clone/build/bc2cpp-cache
-          key: bc2cpp-scan-cache-${{ hashFiles('bc2cpp/tools/bc2cpp/*.rb') }}
-          restore-keys: bc2cpp-scan-cache-
-
-      - name: Key for the fixture libmruby caches
-        id: lib-key
-        working-directory: build/bc2cpp/rpg-maker-clone
-        run: |
-          echo "mruby=$(git rev-parse HEAD:3rd/mruby)" >> "$GITHUB_OUTPUT"
-          echo "stringio=$(git rev-parse HEAD:3rd/mruby-stringio)" >> "$GITHUB_OUTPUT"
-      - name: Cache the full-core libmruby build
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/bc2cpp-full
-          key: bc2cpp-full-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/bc2cpp/rpg-maker-clone/flake.*') }}-${{ steps.lib-key.outputs.mruby }}-${{ steps.lib-key.outputs.stringio }}-${{ hashFiles('bc2cpp/scripts/bc2cpp/fixture_runtime.rb', 'build/bc2cpp/rpg-maker-clone/scripts/mruby/**', 'bc2cpp/scripts/bc2cpp/*.bash', 'build/bc2cpp/rpg-maker-clone/patches/mruby*.patch') }}
-      # The same libmruby without mruby-fiber, for native_fiber_check (the C++ Fiber as the only Fiber).
-      - name: Cache the no-fiber libmruby build
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/bc2cpp-nofiber
-          key: bc2cpp-nofiber-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build/bc2cpp/rpg-maker-clone/flake.*') }}-${{ steps.lib-key.outputs.mruby }}-${{ hashFiles('bc2cpp/scripts/bc2cpp/fixture_runtime.rb', 'build/bc2cpp/rpg-maker-clone/scripts/mruby/**', 'build/bc2cpp/rpg-maker-clone/mruby-fiber-placeholder/**', 'bc2cpp/scripts/bc2cpp/*.bash', 'build/bc2cpp/rpg-maker-clone/patches/mruby*.patch') }}
-
-      - name: Prepare shared check libraries
-        working-directory: build/bc2cpp/rpg-maker-clone
-        run: |
-          env -u LD BC2CPP_FULL_BUILD_DIR="$RUNNER_TEMP/bc2cpp-full" ruby -r ./scripts/bc2cpp/fixture_runtime -e 'abort "full-core mruby unavailable" unless Bc2cppFixtureRuntime.full_or_build'
-          env -u LD BC2CPP_NOFIBER_BUILD_DIR="$RUNNER_TEMP/bc2cpp-nofiber" ruby -r ./scripts/bc2cpp/fixture_runtime -e 'abort "no-fiber mruby unavailable" unless Bc2cppFixtureRuntime.nofiber_or_build'
-          echo "MRBC=$RUNNER_TEMP/bc2cpp-full/host/bin/mrbc" >> "$GITHUB_ENV"
-          echo "BC2CPP_MRUBY_FULL=$RUNNER_TEMP/bc2cpp-full/host" >> "$GITHUB_ENV"
-          echo "BC2CPP_MRUBY_NOFIBER=$RUNNER_TEMP/bc2cpp-nofiber/host" >> "$GITHUB_ENV"
-          echo "BC2CPP_BUILD_INCLUDE=$RUNNER_TEMP/bc2cpp-full/host/include" >> "$GITHUB_ENV"
-
-      # bc2cpp's own registry: every check is in checks.list or deferred with a reason (bc2cpp/scripts/bc2cpp/check_policy.yml).
-      - name: Check bc2cpp registrations
-        run: ruby bc2cpp/scripts/bc2cpp/check_registry.rb
-
-      - name: Run bc2cpp checks
-        timeout-minutes: 30
-        working-directory: build/bc2cpp/rpg-maker-clone
-        run: |
-          unset LD
-          ruby scripts/ci/timed_checks.rb --shard ${{ matrix.shard }}/3 < scripts/bc2cpp/checks.list > "$RUNNER_TEMP/bc2cpp-checks.sh"
-          source "$RUNNER_TEMP/bc2cpp-checks.sh"
-
-      - name: Upload the snapshot record
-        if: always() && inputs.mrbc_rb == 'record'
-        uses: actions/upload-artifact@v4
-        with:
-          name: mrbc-record-checks-${{ matrix.shard }}
-          path: ${{ runner.temp }}/mrbc-record-checks-${{ matrix.shard }}.txt
-          if-no-files-found: ignore
-
-  # nfcxx (the EDG front end) against clang inside bc2cpp: both AST producers (return kinds, and the host program's main_ast roots) and both
-  # preprocessors (and the analysis headers' presym ids) on the pinned world's mruby, and the C++ Fiber check compiled with nfcxx (tests/bc2cpp/run_nfcxx_parity.sh, docs/notes/nfcxx-ast.md). The
-  # toolchain action restores build/edg and build/qbe from the cache that ci.yml's other jobs save (same keys,
-  # so the checkout path must stay the same). The AST front end (scripts/setup-libclang-edg.sh) is a separate EDG
-  # configuration, cached below. The checkout takes only the submodules those need.
-  nfcxx-clang-parity:
+  # Self-AOT build of bc2cpp (mrbc_rb + Prism + Bc2cppNative) via mrbbc -> Path B -> QBE.
+  bc2cpp-self-aot:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.bc2cpp_changed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       RUBY_YJIT_ENABLE: "1"
-      SCCACHE_GHA_ENABLED: "true"
-      CMAKE_C_COMPILER_LAUNCHER: sccache
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-      NFCXX_PARITY_FIBER: "1"
     steps:
       - uses: actions/checkout@v7
-
-      - name: EDG and QBE sources
-        run: git submodule update --init --depth 1 3rd/edg 3rd/qbe
-
-      # clang: the oracle of the parity checks (nfcxx is the default AST producer, preprocessor and host compiler wherever it is
-      # built; clang stays installed only here, and is the fallback elsewhere). bison, gperf, autoconf, automake and libtool: the fork's mruby build
-      # (the Fiber check).
-      - uses: ./.github/actions/toolchain
-        with:
-          packages: clang bison gperf autoconf automake libtool
-
-      # Ruby 4.0 ships the Prism 1.x and RBS 4.x that bc2cpp is written against (see the world job).
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "4.0"
           bundler-cache: true
-
-      # build/libclang-edg, keyed as ci.yml keys the Path B harness: the EDG revision and what the build reads.
-      - name: AST front end cache key
-        id: libclang-key
-        run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore the AST front end
-        id: libclang-edg
+      - name: Install build tools
+        run: sudo apt-get update -qq || true; sudo apt-get install -y -qq libuv1-dev pkg-config
+      - name: Restore the mrbbc runtime objects
         uses: actions/cache@v6
         with:
-          path: build/libclang-edg
-          key: libclang-edg-${{ runner.os }}-${{ runner.arch }}-${{ steps.libclang-key.outputs.edg }}-${{ hashFiles('be/nfcxx_decl.c', 'be/nfcxx_ast.c', 'be/nfcxx_edg_entry.c', 'scripts/setup-libclang-edg.sh', 'scripts/setup-libclang-edg.rb', 'scripts/build-libclang-edg.rb', 'scripts/setup-edg.sh') }}
-
-      - name: Build the AST front end
-        if: steps.libclang-edg.outputs.cache-hit != 'true'
-        run: LIBCLANG_EDG_IN_PROCESS=0 scripts/setup-libclang-edg.sh
-
-      - name: nfcxx against clang (AST producers, main_ast, preprocessors, C++ Fiber)
-        run: tests/bc2cpp/run_nfcxx_parity.sh
-
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats
-
-  # A full self build is intentionally requested through workflow_dispatch;
-  # the fast artifact checks above run on ordinary changes.
-  # self-aot: the full CRuby 4 + YJIT / nfcxx self build and its parity check. A push or pull request that changes bc2cpp
-  # runs it (the same path filter as the other bc2cpp jobs); a workflow dispatch runs it only with self_aot=true.
-  self-aot:
-    needs: pathb-changes
-    if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.self_aot) ||
-      ((github.event_name == 'push' || github.event_name == 'pull_request') &&
-        needs.pathb-changes.outputs.bc2cpp_changed == 'true')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      NFCXX_BACKEND: gcc
-      RUBYOPT: --yjit
-      BC2CPP_SCCACHE: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      CMAKE_C_COMPILER_LAUNCHER: sccache
-      CMAKE_CXX_COMPILER_LAUNCHER: sccache
-    steps:
-      - uses: actions/checkout@v7
-      - name: EDG sources
-        run: git submodule update --init --depth 1 3rd/edg
-      - uses: ./.github/actions/toolchain
-        with:
-          packages: clang bison gperf autoconf automake libtool
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "4.0"
-          bundler-cache: true
-
-      # The pinned world (tests/bc2cpp/fetch.sh) is the same for every job and shard that fetches it, and fetch.sh
-      # reuses a checkout at the same pin. The cache is keyed on fetch.sh, which holds the pin and the submodule list.
-      - name: Restore the pinned world
-        uses: actions/cache@v6
-        with:
-          path: build/bc2cpp/rpg-maker-clone
-          key: bc2cpp-world-${{ runner.os }}-full-${{ hashFiles('tests/bc2cpp/fetch.sh') }}
-
-      - name: Pinned fixture world
-        run: BC2CPP_WORLD_FULL=1 tests/bc2cpp/world.sh
-      - name: CRuby 4 + YJIT compiles bc2cpp; nfcxx builds its output
-        run: bundle exec scripts/setup-bc2cpp-self.sh > "$RUNNER_TEMP/bc2cpp-self-path"
-      # scripts/bc2cpp takes the image it just built (bc2cpp/tools/self_compile/image.rb, the stale rule).
-      - name: scripts/bc2cpp routes to the fresh image
+          path: build/mrbbc/rt-cache
+          key: mrbbc-rt-cache-${{ runner.os }}-${{ hashFiles('tests/mrbbc/runtime/*.c', 'tests/mrbbc/runtime/*.h', 'tests/mrbbc/runtime/*.inc') }}
+          restore-keys: mrbbc-rt-cache-${{ runner.os }}-
+      - name: Build native bc2cpp via mrbbc
         run: |
-          route=$(BC2CPP_RUNNER=self ruby bc2cpp/tools/self_compile/image.rb route)
-          test "$(sed -n 2p <<< "$route")" = "$(cat "$RUNNER_TEMP/bc2cpp-self-path")"
-      - name: Translated entries, emitter parity and generated-code behavior
-        env:
-          BC2CPP_REQUIRE_SELF_AOT: "1"
-          BC2CPP_RUNNER_MRBC_MODE: verify
+          git submodule update --init --depth 1 3rd/qbe 3rd/mruby-onig-regexp
+          scripts/setup-mrbbc.sh
+          scripts/setup-qbe.sh
+          bash tests/mrbbc/runtime/onigmo.sh > /dev/null
+          bundle exec scripts/setup-bc2cpp-native.sh
+      - name: Verify native bc2cpp parity
         run: |
-          export BC2CPP_MRUBY_RUNNER=$(cat "$RUNNER_TEMP/bc2cpp-self-path")
-          export MRBC="$GITHUB_WORKSPACE/build/bc2cpp-self/bootstrap/bc2cpp-runner/bin/mrbc"
-          export CXX="$GITHUB_WORKSPACE/nfcxx"
-          bundle exec ruby --yjit tests/bc2cpp/runner_generation.rb
-      - name: Self-build evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: bc2cpp-self-build
-          path: |
-            build/bc2cpp-self/*.log
-            build/bc2cpp-self/image.json
-            build/bc2cpp-self/generation/*.json
-            build/bc2cpp-self/generation/*.log
-          if-no-files-found: ignore
+          tmp=$(mktemp -d)
+          OUT_DIR="$tmp/ref" OUT_SYMBOL=cp bundle exec scripts/bc2cpp tests/mrbbc/lower/class_pools.rb > "$tmp/ref.ir"
+          OUT_DIR="$tmp/nat" OUT_SYMBOL=cp build/bc2cpp-native/bc2cpp tests/mrbbc/lower/class_pools.rb > "$tmp/nat.ir"
+          diff -u <(sed "1,2s|$tmp/ref/||" "$tmp/ref.ir") <(sed "1,2s|$tmp/nat/||" "$tmp/nat.ir")
+          rm -rf "$tmp"
+

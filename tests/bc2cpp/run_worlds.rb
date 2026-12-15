@@ -4,8 +4,8 @@
 # Runs bc2cpp worlds (tests/bc2cpp/run_<world>.sh) one after another in one process tree, so a CI job pays for the checkout, Ruby
 # and the build tools once for several worlds instead of once per world (.github/workflows/ci.yml shards the list).
 #
-#   ruby tests/bc2cpp/run_worlds.rb [--backend cpp|mrbbc] [--shard N/M] [--jobs N] [--list FILE] [--print] [WORLD...]
-#     --backend   mrbbc (default) uses worlds-mrbbc.list and rejects skipped worlds; cpp uses worlds.list
+#   ruby tests/bc2cpp/run_worlds.rb [--backend mrbbc] [--shard N/M] [--jobs N] [--list FILE] [--print] [WORLD...]
+#     --backend   mrbbc (only supported backend; uses worlds-mrbbc.list and rejects skipped worlds)
 #     --shard N/M  run shard N of M (0-based): the worlds of tests/bc2cpp/worlds.list balanced by their weights (the heaviest
 #                  first, each to the lightest shard so far), so a world's shard depends only on the list
 #     --jobs N     (mrbbc) run the selected worlds N at a time (0: one per processor) from one queue, the heaviest by weight
@@ -26,19 +26,16 @@ require 'fileutils'
 require 'open3'
 
 ROOT = File.expand_path('../..', __dir__)
-WORLD_BUILD = File.join(ROOT, 'build/bc2cpp/rpg-maker-clone/3rd/mruby/build')
-STALE_DIRS = %w[scriptcompiled scriptinterpreted].freeze
 
 options = { backend: 'mrbbc' }
 OptionParser.new do |o|
-  o.on('--backend NAME', %w[cpp mrbbc]) { |v| options[:backend] = v }
+  o.on('--backend NAME', %w[mrbbc]) { |v| options[:backend] = v }
   o.on('--shard N/M') { |v| options[:shard] = v }
   o.on('--list FILE') { |v| options[:list] = v }
   o.on('--print') { options[:print] = true }
   o.on('--jobs N', Integer) { |v| options[:jobs] = v.positive? ? v : Etc.nprocessors }
 end.parse!
-abort '--jobs: the cpp worlds share one mruby build; run them one at a time' if options[:jobs] && options[:backend] == 'cpp'
-options[:list] ||= File.join(ROOT, options[:backend] == 'mrbbc' ? 'tests/bc2cpp/worlds-mrbbc.list' : 'tests/bc2cpp/worlds.list')
+options[:list] ||= File.join(ROOT, 'tests/bc2cpp/worlds-mrbbc.list')
 
 # World => [weight, mode].
 def read_list(path)
@@ -94,34 +91,20 @@ run_world = lambda do |world, out|
     next [:missing, 0.0]
   end
 
-  STALE_DIRS.each { |d| FileUtils.rm_rf(File.join(WORLD_BUILD, d)) } if options[:backend] == 'cpp'
-  mode = override.empty? ? (list[world][1] || 'verify') : override
-  env = { 'SCRIPT_WORLD_BACKEND' => options[:backend] }
-  if options[:backend] == 'mrbbc'
-    # This route uses the Ruby bytecode emitter without a native mrbc oracle.
-    mode = nil
-    env['BC2CPP_MRBC_RB'] = nil
-    env['BC2CPP_MRBC_SNAPSHOT_RECORD'] = nil
-  end
-  env['BC2CPP_MRBC_RB'] = mode == 'record' ? 'verify' : mode if mode
-  env['BC2CPP_MRBC_SNAPSHOT_RECORD'] = File.join(record_dir, "mrbc-record-#{world}.txt") if mode == 'record' && !record_dir.empty?
+  env = { 'SCRIPT_WORLD_BACKEND' => 'mrbbc', 'BC2CPP_MRBC_RB' => nil, 'BC2CPP_MRBC_SNAPSHOT_RECORD' => nil }
 
-  out << "::group::bc2cpp world #{world} (#{options[:backend]})#{" (mrbc_rb #{mode})" if mode}\n"
+  out << "::group::bc2cpp world #{world} (mrbbc)\n"
   out.flush if out.respond_to?(:flush)
   started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
   ok = false
-  if options[:backend] == 'mrbbc'
-    skipped = false
-    Open3.popen2e(env, script, chdir: ROOT) do |input, output, wait|
-      input.close
-      output.each_line do |line|
-        skipped ||= line.start_with?('SKIP')
-        out << line
-      end
-      ok = wait.value.success? && !skipped
+  skipped = false
+  Open3.popen2e(env, script, chdir: ROOT) do |input, output, wait|
+    input.close
+    output.each_line do |line|
+      skipped ||= line.start_with?('SKIP')
+      out << line
     end
-  else
-    ok = system(env, script, chdir: ROOT)
+    ok = wait.value.success? && !skipped
   end
   seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
   out << "::endgroup::\n"

@@ -1,0 +1,19 @@
+; Trusted call-effects summaries of the C++ global allocation functions, for scripts/pathb-borrowck.rb --effects.
+; operator new returns external memory: a fresh allocation, which no local storage reaches. Accesses through it are
+; not tracked, as for any external memory, and storing a local's address into it is refused (the escape rule).
+; operator delete takes only an external pointer: deleting a local's storage, or a pointer of unknown provenance, is
+; refused at the call. The heap itself is not modelled, so a use after delete or a double delete is not reported:
+; that is the trust these summaries carry. The allocating forms may throw std::bad_alloc; the nothrow forms return
+; null instead. std::align_val_t is passed as its underlying unsigned long.
+(call-effects "_Znwm" (returns (ptr void) (external)) (may-throw) (noescape) (closed) (args (value unsigned_long)))
+(call-effects "_Znam" (returns (ptr void) (external)) (may-throw) (noescape) (closed) (args (value unsigned_long)))
+(call-effects "_ZnwmSt11align_val_t" (returns (ptr void) (external)) (may-throw) (noescape) (closed) (args (value unsigned_long) (value unsigned_long)))
+(call-effects "_ZnamSt11align_val_t" (returns (ptr void) (external)) (may-throw) (noescape) (closed) (args (value unsigned_long) (value unsigned_long)))
+(call-effects "_ZdlPv" (returns void) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "_ZdaPv" (returns void) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "_ZdlPvm" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long)))
+(call-effects "_ZdaPvm" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long)))
+(call-effects "_ZdlPvSt11align_val_t" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long)))
+(call-effects "_ZdaPvSt11align_val_t" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long)))
+(call-effects "_ZdlPvmSt11align_val_t" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value unsigned_long)))
+(call-effects "_ZdaPvmSt11align_val_t" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value unsigned_long)))

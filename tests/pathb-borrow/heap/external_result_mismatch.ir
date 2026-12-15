@@ -1,0 +1,6 @@
+(ir-module "heap" (layout (pointer 8) (int 4)))
+(call-effects "_Znwm" (returns (ptr void) (external)) (may-throw) (noescape) (closed) (args (value unsigned_long)))
+(call-effects "_ZdlPv" (returns void) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "fresh" (returns (ptr int) (external)) (nothrow) (noescape) (closed) (args (read int)))
+(function "fresh" (ret (ptr int)) (params (param %0 "p" (ptr int)))
+(decl %0 param) (return %0))

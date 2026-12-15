@@ -232,7 +232,7 @@ class BorrowLayouts
     end
     if head(ty) == 'union-of'
       # (union-of SIZE ALIGN ALT...): zero or more alternatives overlapping at offset 0. No byte is required (the active member
-      # is not known statically, so the bytes are padding to a whole-object borrow), but each alternative's
+      # is not known statically, so the bytes are padding to a whole-object borrow, except as below), but each alternative's
       # subobjects may be borrowed, and such a borrow requires that alternative's own fields.
       raise @bad, 'semantic union field type' unless ty.length >= 3
       size = number(ty[1])
@@ -241,13 +241,17 @@ class BorrowLayouts
         raise @bad, 'invalid semantic union size/alignment'
       end
       objects = []
+      scalar = ty.length > 3
       ty.drop(3).each do |alt|
         desc = field_type(alt, visiting)
         raise @bad, 'semantic union member exceeds its union' if desc[:size] > size
         raise @refused, 'unaligned semantic fields are unsupported' if align < desc[:align]
         objects.concat(desc[:objects])
+        scalar &&= (alt.is_a?(String) || head(alt) == 'ptr') && desc[:size] == size
       end
-      return {size: size, align: align, used: [], objects: objects}
+      # When every alternative is a scalar that fills the union (an int64_t, a double and a pointer), whichever member is
+      # active holds every byte, so the bytes are required as a scalar field's are.
+      return {size: size, align: align, used: scalar ? (0...size).to_a : [], objects: objects}
     end
     k = key(ty)
     raise @refused, 'unsupported semantic field type' unless k
@@ -343,8 +347,14 @@ class BorrowCallEffects
     result = f[2][1]
     # One (from-arg ...) per source the returned pointer may borrow from.
     alias_forms = f[2].drop(2)
+    # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
+    external_result = alias_forms == [['external']]
+    if external_result
+      raise bad, 'external result contract form' unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+      alias_forms = []
+    end
     alias_result = alias_forms[0]
-    unless alias_result || result == 'void' || (result.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(result))
+    unless alias_result || external_result || result == 'void' || (result.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(result))
       raise refused, 'call effects support only void or scalar results'
     end
     args = f[6].drop(1)
@@ -367,9 +377,12 @@ class BorrowCallEffects
         raise refused, 'string effects require a character argument' unless STRING_CHARACTERS.include?(ty)
       elsif arg[0] == 'external'
         # The pointer's extent is not described, so only its pointee's scalar type is named.
-        unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
-          raise refused, 'external effects require scalar pointees'
+        unless ty == 'void' || (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty))
+          raise refused, 'external effects require scalar or void pointees'
         end
+      elsif ty == 'void'
+        # A void pointee has no bytes to describe: the callee may only take its address, or reach external memory.
+        raise refused, 'void effects require an addr or external argument' unless arg[0] == 'addr'
       elsif ty.is_a?(Array) && ty[0] == 'struct' && !layouts.lookup(ty)
         raise refused, 'call aggregate effects require semantic layouts'
       else
@@ -411,11 +424,11 @@ class BorrowCallEffects
         if !pointee.equal?(result[1]) && form[-1] != 'shared'
           raise refused, 'returned aliases of const pointees must be shared'
         end
-        width = layouts.field_type(pointee, [])[:size]
+        width = (pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size])
         # An owned source is memory that argument K owns, such as a string's buffer (inline or on the heap). The
         # result keeps the whole argument borrowed, and accesses through it are not tracked, as for external memory.
-        width = layouts.field_type(source[1], [])[:size] if owned
-        if offset + width > layouts.field_type(source[1], [])[:size]
+        width = (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size]) if owned
+        if offset + width > (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size])
           raise refused, 'returned alias range escapes its source argument'
         end
         {arg: index, offset: offset, kind: form[-1], width: width, owned: owned}
@@ -428,10 +441,10 @@ class BorrowCallEffects
           end
         end
       end
-    elsif result.is_a?(Array)
+    elsif result.is_a?(Array) && !external_result
       raise refused, 'call effects support only void or scalar results'
     end
-    [name, {result: result, args: args, alias: alias_result, throws: bh(f[3]) == 'may-throw', variadic: variadic}]
+    [name, {result: result, args: args, alias: alias_result, external: external_result, throws: bh(f[3]) == 'may-throw', variadic: variadic}]
   end
 
   def lookup(name)
@@ -546,6 +559,8 @@ class LocalLifetime
         if sources && x.length - 3 == summary[:args].length && bh(x[1]) == 'ptr'
           site = {}
           sources.each_with_index do |a, j|
+            # A void source has no bytes to borrow: the result is the argument pointer itself (placement new).
+            next if summary[:args][a[:arg]][1] == 'void'
             place = cast_place(x[3 + a[:arg]])
             next unless place
             id = '&' + x[2].name + '#' + (@implicit_loans.length + 1).to_s
@@ -711,9 +726,11 @@ class LocalLifetime
   # arguments are reached through a loan of that name lasting the whole call;
   # consume arguments are owned places with a live obligation of that name.
   def contract_regions
-    # A variadic or external-only contract describes an external callee (printf); a body cannot be checked against it.
-    if @summary[:variadic] || @summary[:args].any? { |mode, _ty| mode == 'external' }
-      raise BorrowRefused, 'variadic and external-only contracts describe external callees only'
+    # A variadic contract describes an external callee (printf): a body cannot be checked against it, since it reads a
+    # va_list. An external argument is external memory in the body (see below), and an external result is checked at
+    # each return (check_contract_return).
+    if @summary[:variadic]
+      raise BorrowRefused, 'variadic contracts describe external callees only'
     end
     unless same_type?(@ret, @summary[:result])
       raise BadIR, 'function return type disagrees with its effect contract'
@@ -740,6 +757,9 @@ class LocalLifetime
         next
       end
       raise BadIR, 'function parameter disagrees with its effect contract' unless pointer
+      # An external argument is external memory to the body, as any pointer parameter is without a region: its value
+      # is external, and an access through it is contract-not-closed. The caller passes only external memory.
+      next if mode == 'external'
       name = '*' + reg
       if @slots[name] || @symbols[name] || @loans.key?(name)
         raise BadIR, "contract argument #{name} collides with a local name"
@@ -768,6 +788,14 @@ class LocalLifetime
   # Every returned pointer must be one of the declared sources. A mismatch names the region of a source in the
   # same argument if there is one, else the first source's, so summary inference knows which argument to change.
   def check_contract_return(refs)
+    if @summary[:external]
+      # An external result: every returned pointer is external memory, which no caller's local reaches.
+      refs.each do |p|
+        next if base_origin(p).start_with?('expired:') || base_origin(p).start_with?('ended:')
+        diagnostic('contract-return-mismatch', 'external memory') unless p == 'external'
+      end
+      return
+    end
     sources = @summary[:alias]
     return unless sources
     regions = sources.map { |a| @regions[@params[a[:arg]][0]][:name] }
@@ -857,6 +885,7 @@ class LocalLifetime
   end
 
   def type_width(ty, root = nil, off = 0)
+    return 0 if ty == 'void' # an addr or external argument's pointee: no bytes
     desc = @layouts.lookup(ty)
     return desc[:size] if desc
     return 8 if bh(ty) == 'ptr'
@@ -887,6 +916,9 @@ class LocalLifetime
     end
     # A root without a layout of its own (a Rust enum, whose variants overlap) has only untyped bytes, so a
     # described value may lie at any offset inside it: a variant's payload.
+    # An empty class (no fields: an allocator, a comparator) holds no state, so a borrow of it needs no byte and names
+    # no subobject's state. EDG lays an empty base out at no offset of its own, and the record omits it.
+    return [] if desc[:used].empty? && desc[:objects] == [[0, @layouts.key(ty)]]
     if root_desc && !root_desc[:objects].include?([off, @layouts.key(ty)])
       raise BorrowRefused, 'semantic aggregate borrow does not match a declared subobject'
     end
@@ -2118,10 +2150,23 @@ class LocalLifetime
         # The callee reads through the pointer, but its extent is not described (a NUL-terminated format string, say).
         # Only external memory qualifies: a local buffer would need its whole extent initialized, which no contract
         # here states. Local and unknown provenance are refused, and external memory is accessed as in the branch below.
-        raise BorrowRefused, 'external-only call argument may name local storage' unless origins == ['external']
+        unless origins == ['external'] || origins.empty? # a null pointer qualifies
+          # In a body checked against a summary, an argument region passed here names that argument, so summary
+          # inference can make it external in turn (an allocator's deallocate passes its pointer to operator delete).
+          region = origins.length == 1 && @regions.values.find { |r| r[:name] == storage(origins[0]) }
+          raise BorrowRefused, 'external-only call argument may name local storage' unless @summary && region
+          diagnostic('external-argument', region[:name])
+        end
         check_memory_argument_abi(arg)
-        access('external', state, true)
+        # A void pointee has no bytes to read: operator delete takes the pointer only. An inferred external argument is
+        # one the callee's body only passes on (an access there is contract-not-closed), so it reads nothing either.
+        access('external', state, true) unless ty == 'void' || !summary[:declared] || origins.empty?
         resolved << [mode, ty, [], deep, true]
+        next
+      end
+      if mode == 'addr' && origins.empty?
+        # A null pointer (an allocator's unused hint): there is no place, and the callee does not access it.
+        resolved << [mode, ty, []]
         next
       end
       # A pointer to ended storage or through an ended loan is an error at the call.
@@ -2244,6 +2289,7 @@ class LocalLifetime
         end
       end
     end
+    return ['external'] if summary[:external] # a fresh allocation: no local storage reaches it
     return [] unless summary[:alias]
     return returned_loan(summary[:alias][0], resolved, state, returned_id) if returned_id
     # The result may point into any of the sources, so its provenance is the union of theirs.
@@ -2812,8 +2858,11 @@ class SummaryInference
   end
 
   # Width and alignment of a memory argument type, or nil if no contract can name it.
+  # A void pointee has no bytes: such an argument can only be addr (see address_only).
+  VOID_TYPE = {size: 0, align: 1, used: [], objects: []}.freeze
+
   def memory_type(ty)
-    return nil if ty == 'void'
+    return VOID_TYPE if ty == 'void'
     return nil if bh(ty) == 'struct' && !@layouts.lookup(ty)
     return nil unless BorrowLayouts::PRIMITIVES.key?(ty) || bh(ty) == 'ptr' || bh(ty) == 'struct' || bh(ty) == 'array'
     @layouts.field_type(ty, [])
@@ -2858,10 +2907,12 @@ class SummaryInference
       aliases = []
       slots.each_with_index do |(_reg, _ty, desc), i|
         next unless desc
+        # A void result is the pointer of a void argument (placement new), not an offset into a described one.
+        next if result[:size] == 0 && desc[:size] != 0
         0.step(desc[:size] - result[:size], result[:align]) { |off| aliases << [i, off, readonly] }
       end
       # Then memory an argument owns (a string's buffer), which no offset of it names.
-      slots.each_with_index { |(_reg, _ty, desc), i| aliases << [i, 'owned', readonly] if desc }
+      slots.each_with_index { |(_reg, _ty, desc), i| aliases << [i, 'owned', readonly] if desc && result[:size] != 0 && desc[:size] != 0 }
     elsif !(ret == 'void' || BorrowLayouts::PRIMITIVES.key?(ret))
       return nil
     end
@@ -2882,7 +2933,8 @@ class SummaryInference
       form = search_modes(f, name, ret, slots, set, returned)
       return form if form
     end
-    nil
+    # Last, a result in external memory only: a fresh allocation the body returns (an allocator's allocate).
+    search_modes(f, name, ret, slots, :external, [])
   end
 
   # A read or write argument whose bytes the verified body never accessed becomes addr, the weaker effect, if the body still
@@ -2909,9 +2961,12 @@ class SummaryInference
   # SOURCES: the [argument, offset, const result] ranges the result may point into, or nil; the offset 'owned' is
   # the memory the argument owns. RETURNED collects the [argument, offset] pairs that the candidates' bodies return.
   def search_modes(f, name, ret, slots, sources, returned)
-    choices = slots.each_with_index.map do |(_reg, _ty, desc, kind), i|
-      a = sources && sources.find { |s| s[0] == i }
-      if kind == 'byval'
+    choices = slots.each_with_index.map do |(_reg, ty, desc, kind), i|
+      a = sources.is_a?(Array) && sources.find { |s| s[0] == i }
+      if ty == 'void' && desc
+        # A void pointer's callee can only take the address (placement new returns it).
+        a ? (a[2] || kind == 'readonly' ? [%w[addr shared]] : [%w[addr exclusive], %w[addr shared]]) : [['addr'], ['external']]
+      elsif kind == 'byval'
         [['byval']]
       elsif kind == 'sret'
         [['init']]
@@ -2926,14 +2981,15 @@ class SummaryInference
         # A pointer to non-const lets the caller write through the result.
         [%w[write exclusive], %w[read shared], %w[write shared]]
       else
-        [['read'], ['init'], ['write']]
+        [['read'], ['init'], ['write'], ['external']]
       end
     end
     index = Array.new(slots.length, 0)
     while true
       returns = ['returns', ret]
       args = slots.each_with_index.map { |(_reg, ty, _desc), i| [choices[i][index[i]][0], ty] }
-      (sources || []).each do |a|
+      returns << ['external'] if sources == :external
+      (sources.is_a?(Array) ? sources : []).each do |a|
         kind = choices[a[0]][index[a[0]]][1]
         returns << (a[1] == 'owned' ? ['owned', a[0].to_s, kind] : ['from-arg', a[0].to_s, a[1].to_s, kind])
       end
@@ -2953,14 +3009,19 @@ class SummaryInference
         return address_only(f, name, slots, form, checker)
       end
       blamed = []
+      external = []
       checker.errors.each do |e|
-        place = e.split(': ', 3)[2]
+        _fn, kind, place = e.split(': ', 3)
         reg = place && place.start_with?('*%') ? register_name(place[1..-1]) : nil
         i = reg ? slots.index { |slot| slot[0] == reg } : nil
         return nil unless i
         blamed << i unless blamed.include?(i)
+        external << i if kind == 'external-argument'
       end
       blamed.each do |i|
+        # An argument passed on as external memory can only be external: no other choice removes that diagnostic.
+        j = choices[i].index(['external'])
+        next index[i] = j if external.include?(i) && j && j > index[i]
         index[i] += 1
         return nil if index[i] >= choices[i].length
       end
