@@ -12,10 +12,12 @@
 #ifndef NFCAST_RB_STATIC_HPP
 #define NFCAST_RB_STATIC_HPP
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace nfcast_rb {
 
@@ -78,16 +80,26 @@ struct StaticThunk<F> {
 
 }  // namespace nfcast_rb
 
-#define NFCAST_RB_STATIC_FN(n) {#n, reinterpret_cast<void*>(&n), &::nfcast_rb::StaticThunk<&n>::call},
-#define NFCAST_RB_STATIC_OBJ(n) {#n, reinterpret_cast<void*>(&n), nullptr},
-// static_symbol over a table sorted by name (gen_static_table.rb writes it so)
+// the names as linked: a header macro may rename a function (mrbrt.h's mrbbc_main_object under MRBBC_SOURCE_POSITIONS)
+#define NFCAST_RB_STATIC_NAME(n) NFCAST_RB_STATIC_NAME_(n)
+#define NFCAST_RB_STATIC_NAME_(n) #n
+#define NFCAST_RB_STATIC_FN(n) {NFCAST_RB_STATIC_NAME(n), reinterpret_cast<void*>(&n), &::nfcast_rb::StaticThunk<&n>::call},
+#define NFCAST_RB_STATIC_OBJ(n) {NFCAST_RB_STATIC_NAME(n), reinterpret_cast<void*>(&n), nullptr},
+// static_symbol over the table sorted by those names once (a rename can move an entry from where the header's name sorts)
 #define NFCAST_RB_STATIC_LOOKUP(table)                                                                          \
   const ::nfcast_rb::StaticSym* ::nfcast_rb::static_symbol(const char* name) {                                   \
-    std::size_t lo = 0, hi = sizeof(table) / sizeof(table[0]);                                                   \
+    constexpr std::size_t n = sizeof(table) / sizeof(table[0]);                                                  \
+    static const std::vector<const ::nfcast_rb::StaticSym*> sorted = [] {                                        \
+      std::vector<const ::nfcast_rb::StaticSym*> v;                                                              \
+      for (const auto& e : table) v.push_back(&e);                                                               \
+      std::sort(v.begin(), v.end(), [](auto* x, auto* y) { return std::strcmp(x->name, y->name) < 0; });       \
+      return v;                                                                                                  \
+    }();                                                                                                         \
+    std::size_t lo = 0, hi = n;                                                                                  \
     while (lo < hi) {                                                                                            \
       std::size_t mid = (lo + hi) / 2;                                                                           \
-      int c = std::strcmp(table[mid].name, name);                                                                \
-      if (c == 0) return &table[mid];                                                                            \
+      int c = std::strcmp(sorted[mid]->name, name);                                                              \
+      if (c == 0) return sorted[mid];                                                                            \
       if (c < 0) lo = mid + 1;                                                                                   \
       else hi = mid;                                                                                             \
     }                                                                                                            \
