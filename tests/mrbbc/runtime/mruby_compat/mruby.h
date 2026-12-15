@@ -570,6 +570,19 @@ static inline void mrb_str_resize(mrb_state *M, mrb_value s, mrb_int n) { (void)
 typedef bool (*nfcx_funcall_hook_fn)(mrb_state *M, mrb_value recv, const char *name, mrb_int argc, const mrb_value *argv,
                                      mrb_value blk, mrb_value *out);
 inline nfcx_funcall_hook_fn nfcx_funcall_hook = NULL;
+/* Under the precise roots a C function's locals are nobody's roots, so its new objects are kept by the runtime's arena
+ * (GC_ARENA in mrbrt.h) while it runs, as mruby's arena keeps them: on in a native method (nfcx_native_hook), off while it
+ * runs Ruby (nfcx_ruby_enter), whose result it then keeps. The conservative collector finds them on the C stack instead. */
+#if MRBBC_GC_CONSERVATIVE
+#define nfcx_ruby_enter() 0
+#define nfcx_ruby_leave(on, v) ((void)(on), (void)(v))
+#else
+static inline int nfcx_ruby_enter(void) { return mrbbc_gc_arena_auto(0); }
+static inline void nfcx_ruby_leave(int on, const MV *v) {
+  mrbbc_gc_arena_auto(on);
+  if (on) mrbbc_gc_arena_push(v);
+}
+#endif
 /* a call with a block (blk: a block value, or a Symbol as &:name gives, or nil for none) */
 static inline mrb_value nfcx_funcall_raw(mrb_state *M, mrb_value recv, mrb_sym sym, mrb_int argc, const mrb_value *argv, mrb_value blk) {
   const char *name = nfcx_sym_name(sym);
@@ -589,7 +602,11 @@ static inline mrb_value nfcx_funcall_raw(mrb_state *M, mrb_value recv, mrb_sym s
     if (nfcx_funcall_hook != NULL && nfcx_funcall_hook(M, recv, name, argc, argv, blk, &out)) return out;
     mrbbc_no_method(&recv, name);
   }
-  mrbbc_user_call(id, &ret, vec, &blk, (long)argc);
+  {
+    int on = nfcx_ruby_enter();
+    mrbbc_user_call(id, &ret, vec, &blk, (long)argc);
+    nfcx_ruby_leave(on, &ret);
+  }
   if (vec != small) free(vec);
   return ret;
 }
@@ -687,9 +704,15 @@ inline mrb_value mrb_funcall(mrb_state *M, mrb_value recv, const char *name, mrb
   va_end(ap);
 }
 
-/* GC arena and assertions: the runtime's collector is precise on its own frames, so the arena is a no-op here */
+/* GC arena and assertions: the runtime's arena under the precise roots (nfcx_ruby_enter); the conservative collector scans
+ * the C stack, so there it is a no-op */
+#if MRBBC_GC_CONSERVATIVE
 static inline int mrb_gc_arena_save(mrb_state *M) { (void)M; return 0; }
 static inline void mrb_gc_arena_restore(mrb_state *M, int idx) { (void)M; (void)idx; }
+#else
+static inline int mrb_gc_arena_save(mrb_state *M) { (void)M; return mrbbc_gc_arena_save(); }
+static inline void mrb_gc_arena_restore(mrb_state *M, int idx) { (void)M; mrbbc_gc_arena_restore(idx); }
+#endif
 #define mrb_assert(x) ((void)0)
 
 /* identity */

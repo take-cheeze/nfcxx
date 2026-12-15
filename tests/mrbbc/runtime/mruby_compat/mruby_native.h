@@ -143,6 +143,11 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   f.blk = buf[argc + 1];
   f.proc = e->proc;
   nfcx_frames[nfcx_frame_n++] = f;
+#if !MRBBC_GC_CONSERVATIVE
+  /* the C function's new objects are kept until it returns (nfcx_ruby_enter); a raise out of it restores both in the
+   * mrbbc_protect it reaches */
+  int arena = mrbbc_gc_arena_save(), arena_on = mrbbc_gc_arena_auto(1);
+#endif
 #ifdef NFCX_MRUBY_CXX_EXCEPTION
   /* the C function runs as C++ code; what it throws is raised here, after the C++ frames are gone (NFCX_MRUBY_CXX_EXCEPTION) */
   {
@@ -165,6 +170,10 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   nfcx_frame_n--;
   mrbbc_gc_leave(&gc);
   free(buf);
+#endif
+#if !MRBBC_GC_CONSERVATIVE
+  mrbbc_gc_arena_auto(arena_on);
+  mrbbc_gc_arena_restore(arena);
 #endif
   *ret = r;
   return 1;
@@ -457,7 +466,11 @@ static inline mrb_value nfcx_yield_raw(mrb_value blk, mrb_int argc, const mrb_va
   if (vec == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   vec[0] = mrb_nil_value();
   for (k = 0; k < argc; k++) vec[k + 1] = argv[k];
-  mrbbc_yield(&ret, &blk, vec, (long)argc);
+  {
+    int on = nfcx_ruby_enter();
+    mrbbc_yield(&ret, &blk, vec, (long)argc);
+    nfcx_ruby_leave(on, &ret);
+  }
   if (vec != small) free(vec);
   return ret;
 }

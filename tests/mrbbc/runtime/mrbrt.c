@@ -23250,6 +23250,20 @@ static void gc_account(void) {
   if (gc_live + gc_allocated > gc_peak) gc_peak = gc_live + gc_allocated;
 }
 
+/* GC_ARENA (mrbrt.h): the objects the arena roots, in the order they were made or pushed */
+static const void **gc_arena;
+static int gc_arena_n, gc_arena_cap, gc_arena_on;
+static __attribute__((noinline)) void gc_arena_add(const void *p) {
+  if (gc_arena_n == gc_arena_cap) {
+    int cap = gc_arena_cap ? gc_arena_cap * 2 : 64;
+    const void **q = realloc((void *)gc_arena, (size_t)cap * sizeof *q);
+    if (q == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    gc_arena = q;
+    gc_arena_cap = cap;
+  }
+  gc_arena[gc_arena_n++] = p;
+}
+
 /* Puts the fresh block h (block: its size class) of an object of kind with size bytes in the list of every object. */
 static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, unsigned block) {
   h->block = (uint16_t)block;
@@ -23277,6 +23291,7 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
 #if MRBBC_GC_CONSERVATIVE
   set_insert(h + 1);
 #endif
+  if (__builtin_expect(gc_arena_on, 0)) gc_arena_add(h + 1);
   gc_count++;
   if (kind < GC_KIND_LIMIT) kind_allocs[kind]++;
   gc_allocated += need;
@@ -23803,6 +23818,7 @@ static void mark_roots(void) {
   mark_value(&child_status_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
+  for (i = 0; i < (size_t)gc_arena_n; i++) mark_obj(gc_arena[i]);
   if (entry_ret != NULL) mark_value(entry_ret);
   /* the objects of a world image being restored (and the frame of the values it is setting) */
   for (i = 0; world_tab != NULL && i <= (size_t)world_tab_n; i++) mark_obj(world_tab[i]);
@@ -24055,6 +24071,19 @@ static void gc_collect(void) {
   gc_busy = 0;
 }
 #endif
+
+int mrbbc_gc_arena_save(void) { return gc_arena_n; }
+void mrbbc_gc_arena_restore(int idx) {
+  if (idx >= 0 && idx < gc_arena_n) gc_arena_n = idx;
+}
+void mrbbc_gc_arena_push(const MV *v) {
+  if (weak_is_heap(v)) gc_arena_add(ptr_of(v));
+}
+int mrbbc_gc_arena_auto(int on) {
+  int was = gc_arena_on;
+  gc_arena_on = on;
+  return was;
+}
 
 void mrbbc_gc_register(const MV *v) {
   if (gc_registered_n == gc_registered_cap) {
@@ -24595,6 +24624,7 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   int previous_pending = unwind_pending, previous_break = unwind_break;
   MV *previous_home = unwind_home;
   long previous_errinfo_n;
+  int previous_arena = gc_arena_n, previous_arena_on = gc_arena_on;
   int failed;
   if (!body || !error) return 0;
   error->kind[0] = error->message[0] = '\0';
@@ -24628,6 +24658,9 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
    * completes (a return or a jump out of it) keeps what its body left: a body inside an enclosing clause pops that clause's
    * $! on its own exit edges (mrb_lower.cpp's pops), and restoring the start value here would undo those pops. */
   if (failed) {
+    /* the C frames the raise left were the arena's users */
+    gc_arena_n = previous_arena;
+    gc_arena_on = previous_arena_on;
     errinfo_n = previous_errinfo_n;
     errinfo_cur = saved_value[1];
     /* exit! in a run of mrbbc_run_status: each region inside the run passes it on at once, before its rescue or ensure code
@@ -24654,8 +24687,8 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
  *   - The switch: a few instructions (mrbbc_ctx_swap) on x86-64 ELF (the callee-saved registers, MXCSR and the x87 control
  *     word are pushed on the stack that is left, and popped from the one entered) and on 32-bit Arm in Thumb-2 (Armv7-M,
  *     Armv7E-M, Armv8-M mainline and Armv7-A/R: r4-r11 and lr, and s16-s31 with a hardware FPU); elsewhere, or with
- *     -DMRBBC_FIBER_UCONTEXT=1, swapcontext. A target with neither (no <ucontext.h>) builds without fibers: Fiber.new raises
- *     NotImplementedError.
+ *     -DMRBBC_FIBER_UCONTEXT=1, swapcontext. A target with neither (no <ucontext.h>, or Emscripten, whose swapcontext does
+ *     not switch) builds without fibers: Fiber.new raises NotImplementedError.
  *   - The state of the runtime that belongs to one stack is saved at each switch and loaded from the context entered
  *     (ExecCtx): the collector's frame chain (gc_top) and the helpers' protected values (each fiber has its own array), the
  *     innermost protected region (runtime_guard: a raise longjmps on its own stack only), the pending return or break, $!
@@ -24703,6 +24736,10 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
 #undef MRBBC_FIBER_NONE
 #define MRBBC_FIBER_NONE 1
 #endif
+#endif
+#if !MRBBC_FIBER_ASM && defined(__EMSCRIPTEN__)
+#undef MRBBC_FIBER_NONE
+#define MRBBC_FIBER_NONE 1
 #endif
 #define MRBBC_FIBER_UCONTEXT (!MRBBC_FIBER_ASM && !MRBBC_FIBER_NONE)
 #if MRBBC_FIBER_UCONTEXT

@@ -974,6 +974,14 @@ long mrbbc_gc_count(void);
 void mrbbc_gc_set_threshold(long bytes);
 void mrbbc_gc_register(const MV *v);
 void mrbbc_gc_unregister(const MV *v);
+/* GC_ARENA: mruby's GC arena, for C code that keeps values in its locals under the precise roots (the mruby compatibility
+ * layer's native methods). While mrbbc_gc_arena_auto is on, every object allocated is a root until the arena is restored
+ * to an index saved before it (mrbbc_gc_arena_save); mrbbc_gc_arena_push adds a value made with it off. mrbbc_protect
+ * restores both when a raise leaves its body. _auto returns the setting it replaces. */
+int mrbbc_gc_arena_save(void);
+void mrbbc_gc_arena_restore(int idx);
+void mrbbc_gc_arena_push(const MV *v);
+int mrbbc_gc_arena_auto(int on);
 
 #ifdef __cplusplus
 }
