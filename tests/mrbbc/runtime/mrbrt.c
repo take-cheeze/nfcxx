@@ -29290,9 +29290,14 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       key = name_cstr(&args[0], buf, sizeof buf);
       sym = intern_lookup(key);
       for (pp = &cls_of(recv)->consts; sym >= 0 && *pp != NULL; pp = &(*pp)->next) {
-        if ((long)(*pp)->sym == sym) {
+        if (const_sym(*pp) == sym) {
+          MConst *e;
           check_mutable(recv);
-          rc_push_item(dst, (*pp)->val);
+          /* a static node's predecessors are static too: unlinking it needs the run up to it on the heap */
+          e = const_own(&cls_of(recv)->consts, *pp);
+          for (pp = &cls_of(recv)->consts; *pp != e; pp = &(*pp)->next) {
+          }
+          rc_push_item(dst, e->val);
           *pp = (*pp)->next;
           meth_epoch++; /* the constant caches */
           return;
