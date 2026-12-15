@@ -14,7 +14,7 @@
 #define MT_N 624
 #define MT_M 397
 typedef struct MtState { uint32_t s[MT_N]; int i; } MtState;
-static MtState mt_default;
+static MtState *mt_default;
 static int64_t mt_default_seed;
 static int mt_default_ready;
 
@@ -106,13 +106,17 @@ static double mt_real_incl(MtState *m) {
 }
 
 static MtState *mt_of_default(void) {
+  if (!mt_default) {
+    mt_default = (MtState *)calloc(1, sizeof *mt_default);
+    if (!mt_default) mrbbc_raise("NoMemoryError", "out of memory");
+  }
   if (!mt_default_ready) {
-    mt_default_seed = (int64_t)time(NULL) ^ ((int64_t)clock() << 20) ^ (int64_t)(uintptr_t)&mt_default;
+    mt_default_seed = (int64_t)time(NULL) ^ ((int64_t)clock() << 20) ^ (int64_t)(uintptr_t)mt_default;
     if (mt_default_seed < 0) mt_default_seed = -mt_default_seed;
-    mt_seed(&mt_default, mt_default_seed);
+    mt_seed(mt_default, mt_default_seed);
     mt_default_ready = 1;
   }
-  return &mt_default;
+  return mt_default;
 }
 
 /* whether the default generator has been seeded (the world image refuses a boot that drew from it or seeded it) */
@@ -301,10 +305,10 @@ void mrbbc_random(MV *dst, const MV *recv, const MV *args, long nargs, const MV 
       }
       if (which == MRBBC_RND_SRAND && !(tag_of(recv) == MRBBC_CLS && (cls_of(recv) == builtin_cls(BC_RANDOM) || cls_of(recv) == kernel_module())))
         no_method("srand", recv);
-      mt_of_default();
+      MtState *m = mt_of_default();
       old = mt_default_seed;
-      mt_default_seed = nargs == 1 ? seed_arg(&args[0]) : (int64_t)mt_limited(&mt_default, ((uint64_t)1 << 62) - 1);
-      mt_seed(&mt_default, mt_default_seed);
+      mt_default_seed = nargs == 1 ? seed_arg(&args[0]) : (int64_t)mt_limited(m, ((uint64_t)1 << 62) - 1);
+      mt_seed(m, mt_default_seed);
       mv_fstore(dst, int_value(old));
       return;
     }

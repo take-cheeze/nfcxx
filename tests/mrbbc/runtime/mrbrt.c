@@ -262,7 +262,9 @@ RT_SHARED void buf_release(Buf *b) {
 RT_SHARED void inspect_value(Buf *b, const MV *v);
 static int is_encoding_object(const MV *v);
 RT_SHARED MV to_s_string(const MV *v);
+#if !defined(MRBBC_USED_MOD) || MRBBC_USED_MOD || MRBBC_SEPARATE_GEMS
 RT_SHARED void str_format(MV *dst, const MV *fmt, const MV *arg);
+#endif
 static void not_a_name(const MV *v);
 static const char *name_cstr(const MV *v, char *buf, size_t size);
 static void join_value(MV *dst, const MV *recv);
@@ -1216,9 +1218,14 @@ static void sym_rehash(SymTable *table) {
  * unchanged for good, so a hit is right whatever the bytes at another address are (a buffer reused for other names never
  * matches, since its address is not one sym_names keeps). */
 #ifndef MRBBC_NO_SYM_CACHE
+#if MRBBC_SMALL_SYMBOLS
+#define SYM_CACHE_SIZE 32
+#else
+#define SYM_CACHE_SIZE 256
+#endif
 typedef struct SymCache { const char *name; long sym; } SymCache;
-static SymCache sym_cache[256];
-static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & 255]; }
+static SymCache sym_cache[SYM_CACHE_SIZE];
+static SymCache *sym_cache_slot(const char *name) { return &sym_cache[((uintptr_t)name >> 3) & (SYM_CACHE_SIZE - 1)]; }
 #define SYM_CACHE_FILL(nm, id) do { SymCache *e_ = sym_cache_slot(nm); e_->name = (nm); e_->sym = (id); } while (0)
 #else
 #define SYM_CACHE_FILL(nm, id) ((void)0)
@@ -1829,6 +1836,9 @@ typedef struct MethCache { const void *cls; const char *name; MHit hit; struct M
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define IVAR_CACHE_SIZE 4096
 #define METH_CACHE_SIZE 4096
+#elif MRBBC_SMALL_SYMBOLS
+#define IVAR_CACHE_SIZE 32
+#define METH_CACHE_SIZE 32
 #else
 #define IVAR_CACHE_SIZE 64
 #define METH_CACHE_SIZE 64
@@ -4269,6 +4279,8 @@ typedef struct ConstCache { const void *scope; const char *name; MV val; unsigne
 #define CONST_CACHE_SIZE (MRBBC_CONST_CACHE)
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define CONST_CACHE_SIZE 4096
+#elif MRBBC_SMALL_SYMBOLS
+#define CONST_CACHE_SIZE 16
 #else
 #define CONST_CACHE_SIZE 32
 #endif
@@ -5529,7 +5541,11 @@ static MIvar *gvar_head = NULL;
 /* The globals a lookup has found, by the address of the name (the lowered code passes its symbol's string): an entry is
  * never removed from gvar_head, so a hit is one compare of the name rather than a walk of every global. */
 #ifndef MRBBC_NO_GVAR_CACHE
+#if MRBBC_SMALL_SYMBOLS
+#define GVAR_CACHE 16
+#else
 #define GVAR_CACHE 64
+#endif
 static struct { const char *name; MIvar *g; } gvar_cache[GVAR_CACHE];
 #endif
 static MIvar *gvar_find(const char *name) {
@@ -6663,7 +6679,11 @@ static void inspect_bytes_hex(Buf *b, const char *s, long n, int upper) {
 }
 
 /* The arrays being inspected, so that an array that contains itself prints as mruby prints it ("[...]"). */
+#if MRBBC_SMALL_SYMBOLS
+#define INSPECT_DEPTH 32
+#else
 #define INSPECT_DEPTH 64
+#endif
 static const MAry *inspecting[INSPECT_DEPTH];
 static int inspect_depth;
 
@@ -7857,7 +7877,11 @@ static int key_eql(const MV *x, const MV *y) {
 
 /* the code of a key for the index, the same for keys that key_eql (an Array's from its elements); 0 when the key has no
  * code (its kind, or nesting past 8) */
+#if MRBBC_SMALL_SYMBOLS
+#define HASH_INDEX_MIN 32
+#else
 #define HASH_INDEX_MIN 16
+#endif
 static uint64_t mix64(uint64_t x) {
   x ^= x >> 33;
   x *= UINT64_C(0xff51afd7ed558ccd);
@@ -9375,10 +9399,17 @@ static void pow_op(MV *dst, const MV *a, const MV *b) {
     rc_fput(dst, int_value(result));
     return;
   }
+#ifndef MRBBC_USED_POW
+#define MRBBC_USED_POW 1
+#endif
   if (is_num(a) && is_num(b)) {
+#if MRBBC_USED_POW
     double x = num_double(a), y = num_double(b);
     rc_fput(dst, flt_value(rt_pow(x, y)));
     return;
+#else
+    mrbbc_raise("NotImplementedError", "Float ** is not in this build (MRBBC_USED_POW=0)");
+#endif
   }
   if (tag_of(a) == MRBBC_FLT) {
     if (tag_of(b) == MRBBC_NIL) mrbbc_raise("TypeError", "can't convert nil into Float");
@@ -9585,9 +9616,16 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     rc_fput(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
     return;
   }
+#ifndef MRBBC_USED_MOD
+#define MRBBC_USED_MOD 1
+#endif
   if (op == MRBBC_OP_MOD && tag_of(a) == MRBBC_STR) {
+#if MRBBC_USED_MOD
     str_format(dst, a, b);  /* String#% (sprintf) */
     return;
+#else
+    mrbbc_raise("NotImplementedError", "String#% is not in this build (MRBBC_USED_MOD=0)");
+#endif
   }
   if (op >= MRBBC_OP_MOD && tag_of(a) != MRBBC_INT &&
       !(op == MRBBC_OP_MOD && tag_of(a) == MRBBC_FLT) &&
@@ -23849,6 +23887,8 @@ void mrbbc_process_send(MV *dst, const MV *argv, long argc, long kw, const char 
 #define GC_MIN_THRESHOLD ((size_t)(MRBBC_GC_MIN_THRESHOLD))
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define GC_MIN_THRESHOLD ((size_t)16 << 20)
+#elif MRBBC_SMALL_SYMBOLS
+#define GC_MIN_THRESHOLD ((size_t)16 << 10)
 #else
 #define GC_MIN_THRESHOLD ((size_t)32 << 10)
 #endif
@@ -26290,7 +26330,9 @@ static MObj **stk_fwd(const MObj *o) { return (MObj **)(void *)((char *)(uintptr
 static unsigned long stk_made; /* objects made in a slot (MRBBC_GC_STATS=2) */
 static long stk_moves;         /* the moves to the heap: an owner compares the count across a call (mrbbc_stk_counter) */
 typedef struct StkLayout { const MObj *obj; const MClass *cls; const char *const *names; } StkLayout;
-#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#if MRBBC_SMALL_SYMBOLS
+#define STK_LAYOUTS 16
+#elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define STK_LAYOUTS 64
 #else
 #define STK_LAYOUTS 32 /* 12 bytes of static RAM each */
