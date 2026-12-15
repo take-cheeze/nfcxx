@@ -1,5 +1,7 @@
 # Rust compile and runtime measurements
 
+See the [Rust and Relax roadmap](rust-relax-roadmap.md) for the remaining gaps and proposed targets.
+
 The workload in `tests/mrustc/speed.rs` runs unchanged through nfcxx, rustc and
 [Makepad Relax](https://github.com/makepad/relax/tree/044548143c2c52f8a9b96765ab65a630052bb6fc).
 It checks a dependent integer recurrence, a repeated slice reduction, and a dependent
