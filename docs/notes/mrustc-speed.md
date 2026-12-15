@@ -133,3 +133,24 @@ session took 2529 ms (23% less). All five edits were faster in the session.
 Both drivers used LLD and function reuse. This comparison excludes the one-time
 session startup and preload. Host load varied between runs, so compare within
 this pair.
+
+### Binary crates with dependencies
+
+The session can also run the binary crate flags used by the
+[real-world fixtures](mrustc-monomir.md). On shared Linux x86-64 with
+LLD and separate SSA caches, the median compile and link times over
+three edits per application were as follows.
+
+| Application | Ordinary driver | Session | Reduction |
+| --- | ---: | ---: | ---: |
+| 12-crate batch | 3556 ms | 3198 ms | 10.1% |
+| clap | 2731 ms | 2313 ms | 15.3% |
+| regex | 2667 ms | 2374 ms | 11.0% |
+| serde-json | 3183 ms | 2934 ms | 7.8% |
+
+Both drivers compiled the original source once before timing. Driver order
+alternated on each edit. The edits changed the itoa input, count multiplier,
+release year and JSON integer offset respectively. All 32 runs matched the
+expected output for their revision. These timings exclude dependency builds,
+session startup and application execution. The session preloads core, alloc
+and std. Third-party crates still load in each child.

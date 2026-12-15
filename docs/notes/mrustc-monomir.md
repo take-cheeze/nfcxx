@@ -73,8 +73,32 @@ to compile the runtime fixtures as successive edits in a single session.
 On a cache miss it forks a child before parsing the current source. Each child
 uses private copies of the metadata and runs name resolution, type checking
 and MIR generation again. This isolates failed compiles from later edits.
-The session checks library metadata changes between requests. Restart after
-changing the toolchain. For other editions or extra flags use the ordinary driver.
+The session watches the library directory between requests. After replacing
+a dependency, finish writing its files before requesting another build.
+Changes to rlib markers, metadata, MIR or objects restart the compiler parent
+automatically and the pending build runs against the new libraries. Restart
+the session yourself after changing the toolchain or command line.
+
+For a binary with prebuilt dependencies, point `MRUSTC_STD` at a minicargo
+output directory containing both the standard library and the dependencies.
+For example, after running `tests/realworld/run_mrustc.sh clap` with the
+same standard library, try
+
+```sh
+std=${MRUSTC_STD:-build/mrustc/src/output-1.90.0}
+libs=build/mrustc/realworld/clap/out-$(git hash-object "$std/libstd.rlib.hir")
+clap=$(ls "$libs"/libclap-*.rlib | head -1)
+MRUSTC_STD="$libs" NFCXX_CACHE=build/cache scripts/mrustc-session.rb \
+  tests/realworld/mrustc/clap/src/main.rs -o build/clapapp \
+  --crate-name clapapp --crate-type bin --crate-tag 0_1_0 \
+  --extern "clap=$clap" --cfg debug_assertions -O
+```
+
+These are the supported session flags. Repeat `--extern name=path.rlib`
+for additional libraries in that directory. Paths are relative to the
+invoking directory. Use the ordinary driver for other editions or options.
+Run `python3 tests/mrustc/run-session-crates.py` to check source edits and
+replacement of a dependency in a live session.
 
 See [Rust compile and runtime measurements](mrustc-speed.md) for the comparison with Relax and rustc.
 
