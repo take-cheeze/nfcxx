@@ -30,9 +30,11 @@ runs mrustc first and keys the backend object on the emitted MIR and dependency 
 The linker always runs using the current crate objects. Requests to keep intermediates or
 report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
 
+See [Rust compile and runtime measurements](mrustc-speed.md) for the comparison with Relax and rustc.
+
 ### Runtime coverage
 
-Run `tests/mrustc/run-monomir.sh` for the 26 runtime programs. They cover const generic enum
+Run `tests/mrustc/run-monomir.sh` for the 27 runtime programs. They cover const generic enum
 constructors, associated type bounds, ties-to-even rounding, pointer atomics, integer matches,
 threads, 128-bit arithmetic, bit intrinsics, string matches, unsized values, enum niches and drop flags.
 The suite runs with and without `MRUSTC_MONOMIR_OWN=1`. The floating-point intrinsics use libm's

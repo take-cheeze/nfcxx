@@ -3,6 +3,7 @@
 # (monomir-to-pathb.rb -> pathb-ssa-build, the SSA route -> QBE; the system cc links).
 # The program's own code and the monomorphised generics it uses go through QBE. The rest of the
 # standard library is the one mrustc built with gcc (its rlib objects), linked in unchanged.
+#   NFCXX_LD=lld       choose a linker as in nfcxx (default: system cc choice)
 #   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
 #   scripts/mrustc-monomir.sh prog.rs -o prog [mrustc flags...]
 #   MRUSTC=<bin>      mrustc binary (default build/mrustc/src/bin/mrustc, from scripts/setup-mrustc.sh)
@@ -103,5 +104,5 @@ while IFS= read -r crate; do
   crate_objs+=("$crate")
 done < "$tmp/crates"
 [ ${#crate_objs[@]} -gt 0 ] || { echo "mrustc-monomir: no crate dependencies in mir" >&2; exit 1; }
-cc -o "$out" "$tmp/prog.o" "${crate_objs[@]}" \
+cc ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} -o "$out" "$tmp/prog.o" "${crate_objs[@]}" \
   -lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic

@@ -1,6 +1,13 @@
 # Local object cache for mrustc-monomir.sh. Cache the link inputs together,
 # leaving the actual link (including the current crate objects) to the driver.
-require "digest"
+# OpenSSL can use hardware SHA acceleration for the compiler and crate files.
+begin
+  require "openssl"
+  SHA256 = OpenSSL::Digest::SHA256
+rescue LoadError
+  require "digest"
+  SHA256 = Digest::SHA256
+end
 require "fileutils"
 require "tmpdir"
 
@@ -26,10 +33,10 @@ def key(tmp, src, compiler, std, assembler, args)
   qbe = ENV.fetch("NFCXX_QBE", "build/qbe/qbe")
   return unless File.executable?(qbe)
   env = ENV.select { |k, _| k.start_with?("MRUSTC_", "PATHB_", "RUBY", "NFCXX_SSA_") }
-  digest = Digest::SHA256.new
+  digest = SHA256.new
   digest << Marshal.dump([RUBY_DESCRIPTION, Dir.pwd, args, env.sort])
   files = [assembler, qbe, __FILE__, "scripts/mrustc-monomir.sh",
-           "scripts/monomir-to-pathb.rb", "scripts/pathb-ssa-build"]
+           "scripts/monomir-to-pathb.rb", "scripts/monomir-std.rb", "scripts/pathb-ssa-build"]
   files.concat(Dir["scripts/pathb-*.rb"])
   if self_contained?(src, args)
     files.concat([src, compiler])
@@ -41,10 +48,10 @@ def key(tmp, src, compiler, std, assembler, args)
     # resulting MIR and any crate layout dumps are the backend's inputs.
     mir = File.join(tmp, "prog.mir")
     return "frontend" unless File.file?(mir)
-    digest << Digest::SHA256.file(mir).digest
+    digest << SHA256.file(mir).digest
     files.concat(File.binread(mir).scan(/^crate "(.*)";$/).flatten.select { |f| File.file?(f) })
   end
-  files.each { |f| digest << f << "\0" << Digest::SHA256.file(f).digest }
+  files.each { |f| digest << f << "\0" << SHA256.file(f).digest }
   digest.hexdigest
 end
 

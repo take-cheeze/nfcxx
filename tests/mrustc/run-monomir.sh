@@ -33,6 +33,7 @@ check proc tests/mrustc/proc.rs $'0 "from child\\n"'
 check hashing tests/mrustc/hashing.rs "1000 332833500 Some(961)"
 check single_variant tests/mrustc/single_variant.rs "11"
 check const_enum tests/mrustc/const_enum.rs "2 3 0"
+check iterator_steps tests/mrustc/iterator_steps.rs "8 Some(3)"
 check iterator_bound tests/mrustc/iterator_bound.rs $'9\n4\n[0a, 0f, ff]'
 check rounding tests/mrustc/rounding.rs $'2 2 3 3\n4 4 4 4\n-2 -2 -3 -3\n-4 -4 -4 -4\n0.125 0.125'
 check floats tests/mrustc/floats.rs $'0.3333333333333333 10 0.30000000000000004 1.23456789e5\n3.142 1.4142135623730951'

@@ -155,6 +155,67 @@ def rust_type_to_pathb(ty, types)
   end
 end
 
+# A for loop normally calls Iterator::next and immediately switches on the
+# returned Option. Fuse that pair when the only other uses read Some. Keep
+# arbitrary iterators, escaped Options and zero-sized slice elements on the
+# normal call path. The layouts here are from the current mrustc dump.
+def emit_iterator_step(call, dest, switch, body, locals, types, paths, stmts, regi)
+  return unless dest.match?(/\Avar\d+\z/) && switch
+  arms = switch.strip.match(/\ASWITCH #{dest} \{ (\d+), (\d+) \}\z/)
+  return unless arms
+  m = call.match(/\A(\w+)\((var\d+), \)\z/)
+  return unless m
+  callee, receiver = m.captures
+  receiver_ty = locals.assoc(receiver)&.last
+  return unless receiver_ty&.start_with?("&mut ")
+  iter = receiver_ty.delete_prefix("&mut ")
+  fields = types.dig(iter, :fields)
+  option = locals.assoc(dest)&.last
+  variant = types.dig(option, :fields, 1)
+  payload = variant && types.dig(variant[:type], :fields, 0)
+  return unless fields && fields.length >= 2 && payload && option.start_with?("ZRG2cE9core0_0_06option6Option1g")
+  base, cur, end_addr, limit, more, after, out = (regi..regi+6).to_a
+  case paths[callee]
+  when /\A<core::ops::range::Range<(\w+)> as core::iter::range::RangeIteratorImpl>::spec_next\z/
+    t = $1
+    return unless payload[:type] == t
+    return unless %w[usize u32 u64 isize i32 i64].include?(t) && fields.map { |f| f[:type] } == [t, t]
+    op = t.start_with?("u") ? "lt.u" : "lt.s"
+    pt = rust_type_to_pathb(t, types)
+    advance = "(wadd #{pt} %#{cur} (const #{pt} 1))"
+  when /\A<core::slice::iter::Iter<(\w+)> as core::iter::traits::iterator::Iterator>::next\z/
+    t = $1
+    return unless payload[:type] == "&#{t}"
+    return unless %w[u8 i8 u16 i16 u32 i32 u64 i64 usize isize f32 f64].include?(t)
+    return unless fields[1][:type] == "*const #{t}" && types.dig(fields[0][:type], :fields, 0, :off) == 0
+    op = "ne"
+    pt = "(ptr #{rust_type_to_pathb(t, types)})"
+    advance = "(offset %#{cur} #{type_size_align(t, types).first})"
+  else
+    return
+  end
+  return unless fields[0][:off] == 0
+  uses = body.lines.grep(/\b#{dest}\b(?!@1 \.0)/).map(&:strip)
+  return unless uses.size == 3 && uses.include?(switch.strip)
+  return unless uses.any? { |ln| ln.start_with?("let #{dest}:") }
+
+  label = "next_#{regi}"
+  ptr = rust_type_to_pathb(receiver_ty, types)
+  stmts << "(let %#{base} #{ptr} (load #{ptr} $\"#{receiver}\"))"
+  stmts << "(let %#{cur} #{pt} (load #{pt} %#{base}))"
+  stmts << "(let %#{end_addr} (ptr #{pt}) (offset %#{base} #{fields[1][:off]}))"
+  stmts << "(let %#{limit} #{pt} (load #{pt} %#{end_addr}))"
+  stmts << "(let %#{more} bool (#{op} #{pt} %#{cur} %#{limit}))"
+  stmts << "(if %#{more} (then (goto #{label.inspect})) (else (goto #{arms[1].inspect})))"
+  stmts << "(label #{label.inspect})"
+  stmts << "(let %#{after} #{pt} #{advance})"
+  stmts << "(store #{pt} %#{base} %#{after})"
+  stmts << "(let %#{out} (ptr #{pt}) (offset $\"#{dest}\" #{variant[:off] + payload[:off]}))"
+  stmts << "(store #{pt} %#{out} %#{cur})"
+  stmts << "(goto #{arms[2].inspect})"
+  regi + 7
+end
+
 def parse_fn_header(header)
   header = header.strip
   m = header.match(/^(\S+?)\s*\((.*)\)\s*:\s*(.+)$/)
@@ -2477,7 +2538,7 @@ outpath = argv[1]
 src = File.read(input)
 $dump_src = src
 $mir_src = src
-require_relative "monomir-std" if $borrow
+require_relative "monomir-std"
 
 types = {}
 parse_type_records(src, types)
@@ -2515,9 +2576,11 @@ unless foreign.empty?
   end
 end
 
+iterator_paths = {}
 fn_path_map = {}
 src.scan(/\/\* (.+?) \*\/\nfn (\S+?)\(/) do |comment, fname|
   fn_path_map[comment.strip] = fname.strip
+  iterator_paths[fname] = MonomirStd.normalize(comment) if fname.end_with?("next0g")
 end
 $fn_path_map = fn_path_map
 
@@ -2836,7 +2899,16 @@ functions.each do |fn|
   locals.each do |n, t|
     sz, _ = type_size_align(t, types)
     next if sz == 0 || sz > 1024
-    stmts << "(zero-fill #{sz} $\"#{n}\")"
+    # A zero-fill takes the address of the slot and blocks SSA promotion.
+    # Keep scalar initializers typed so dead stores and loop spills disappear.
+    pt = rust_type_to_pathb(t, types)
+    if pt.start_with?("(ptr ")
+      stmts << "(store #{pt} $\"#{n}\" (null #{pt}))"
+    elsif pt.start_with?("(") || pt == "void"
+      stmts << "(zero-fill #{sz} $\"#{n}\")"
+    else
+      stmts << "(store #{pt} $\"#{n}\" (const #{pt} 0))"
+    end
   end unless $borrow
   $loan_n = 0
   exclusive = mir_index_borrows(blocks) if $borrow
@@ -3050,6 +3122,11 @@ functions.each do |fn|
         call_expr = m[2].strip
         retblk = m[3]
         panicblk = m[4]
+        if !$borrow && call_expr.include?("next0g(") &&
+           (step = emit_iterator_step(call_expr, dest, blocks[retblk], body, locals, types, iterator_paths, stmts, regi))
+          regi = step
+          next
+        end
         s = call_expr.strip
         indirect_callee = nil
         fexpr = nil
