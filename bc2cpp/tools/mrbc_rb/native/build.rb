@@ -135,7 +135,7 @@ module MrbcRbNative
     lower = ScriptWorldMrbbcBuild.ensure_lower
     cap = ScriptWorldMrbbcBuild.method(:capture)
     uv = MrbbcRuntimeCache.host_libraries(cap)
-    onig_inc, onig_lib = cap.call(File.join(ROOT, 'tests/mrbbc/runtime/onigmo.sh')).lines.map(&:chomp)
+    onig_inc, onig_lib = cap.call(File.join(ROOT, 'tests/mrbbc/runtime/naraku.sh')).lines.map(&:chomp)
     output = File.expand_path(output)
     FileUtils.mkdir_p(File.dirname(output))
     work = keep ? File.expand_path(keep) : Dir.mktmpdir('.mrbc-rb-native-', File.dirname(output))
