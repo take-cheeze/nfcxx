@@ -43,7 +43,7 @@
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
-# float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
+# float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, respond_b, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 # (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
 # regex_block_forms is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no
@@ -99,7 +99,7 @@
 # error passed through an ensure clause, and a `next` that an ensure inside a rescue in a while loop holds ends its method with
 # nil there (the rest of their values is the pinned mruby's too). sclass_class is CRuby's run: the
 # pinned mruby has no Module#name (CRuby names a class of a singleton class "#<Class:0x...>::Name"; the test normalizes the address).
-# file_path_methods and rterr/file_join_type, rterr/file_join_recursive, rterr/file_dirname_level and
+# file_path_methods, file_shadowed_const and rterr/file_join_type, rterr/file_join_recursive, rterr/file_dirname_level and
 # rterr/file_exists_removed are CRuby's value and errors (the pinned mruby has no File; the .want of an error message with a
 # colon holds what follows its last ": ", as the comparison takes it); rterr/dir_glob_unhosted is the closed world's
 # NotImplementedError (Dir needs the libuv runtime; tests/bc2cpp/mrbbc_uv.rb runs it hosted).

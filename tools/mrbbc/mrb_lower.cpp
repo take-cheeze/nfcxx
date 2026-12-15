@@ -482,6 +482,7 @@ struct Shared {
   std::set<std::string> const_names;             // the constants the program defines (CLASS, MODULE, SETCONST, SETMCNST)
   std::size_t unknown_const_recv = SIZE_MAX;     // the pc of a send whose receiver is a constant the program never defines
   std::string host_const_recv;                  // the host constant (File, Dir, IO, FileUtils, Process, Open3) the send's receiver is, or ""
+  std::string host_const_shadowed;              // that constant's name when the program also defines one of the name (LCF::File)
   std::set<std::string> in_class;                // the names a TDEF defines in a class body (a method of a class)
   std::set<std::string> top;                     // the names a TDEF defines at the top level (methods of Object)
   std::map<std::string, std::vector<const mrb::Irep *>> top_methods;
@@ -5241,9 +5242,10 @@ bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vec
 // The host constant (File, Dir, IO, FileUtils, Process or Open3) that R[reg] holds at insns[idx], or "": the instruction that last wrote
 // R[reg], found back in the same straight-line code as unknown_const_value finds it, is a GETCONST of that name (which the
 // program does not define) or a GETMCNST of it on an OCLASS (`::File`). A send on it of a class method the runtime has
-// (host_class_method) is lowered as the host's call (mrbbc_host_const_send).
+// (host_class_method) is lowered as the host's call (mrbbc_host_const_send). With `shadowed`, a name the program defines a
+// constant of too (in any scope) is given, as the value may then be either.
 std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx,
-                            std::uint32_t reg) {
+                            std::uint32_t reg, bool shadowed = false) {
   std::size_t j = idx;
   while (j > 0) {
     const mrb::Insn &w = insns[--j];
@@ -5262,7 +5264,7 @@ std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::
     if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils" && name != "Process" && name != "Open3" &&
         name != "Base64" && name != "SecureRandom")
       return "";
-    if (sh.const_names.count(name) != 0) return "";
+    if ((sh.const_names.count(name) != 0) != shadowed) return "";
     if (w.op == mrb::OP_GETMCNST) {
       // `::File`: the OCLASS right before it put Object in the same register
       if (j == 0 || insns[j - 1].op != mrb::OP_OCLASS || insns[j - 1].args.empty() || insns[j - 1].args[0] != reg) return "";
@@ -6818,8 +6820,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // arguments' conversions run no program code (a path is a String), so there is no unwind check. The program's instance
   // methods of the name (dispatch) do not take it: the class's own singleton method comes first in the lookup (Prism's
   // Location#join next to File.join), nor a native gem's (StringIO#size next to File.size).
-  if (!has_blk && k <= 1 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
-      host_class_method(sh.host_const_recv, name, n, k)) {
+  // A constant of the name the program defines too (LCF::File, read as File in its scope) may be the value: the host's call
+  // then runs only for a name no program method has, where any other receiver is a NoMethodError either way, as the host's
+  // call raises for a class that is not the host's.
+  const std::string &host_recv = !sh.host_const_recv.empty() ? sh.host_const_recv : dispatch ? sh.host_const_recv
+                                                                                              : sh.host_const_shadowed;
+  if (!has_blk && k <= 1 && mode == SendMode::kDirect && !host_recv.empty() && host_class_method(host_recv, name, n, k)) {
     const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
     sh.shadow.insert(name);
     if (k == 0) {
@@ -7158,8 +7164,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Integer#upto(limit) and downto(limit) with a block: the block gets each integer in turn (mrbbc_int_step)
   const bool int_step = has_blk && n == 1 && k == 0 && (name == "upto" || name == "downto");
   const bool fetch_dflt = !has_blk && n == 2 && k == 0 && name == "fetch";
-  // [x].pack(fmt), str.unpack(fmt) and str.unpack1(fmt) for the directives mrbbc_pack and mrbbc_unpack* handle
-  const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack" || name == "unpack1") && !dispatch;
+  // [x].pack(fmt), str.unpack(fmt) and str.unpack1(fmt) for the directives mrbbc_pack and mrbbc_unpack* handle; with a
+  // program method of the name (dispatch), on the receivers its lookup finds none for
+  const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack" || name == "unpack1");
   // concat(other) of one argument on an Array or a String (mrbbc_concat)
   const bool concat_one = !has_blk && n == 1 && k == 0 && name == "concat" && !dispatch;
   // Integer#times { |i| ... } (mrbbc_int_times)
@@ -15529,6 +15536,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     sh.unknown_const_recv = unknown_const_recv(sh, irep, insns, idx) ? in.pc : SIZE_MAX;
     sh.host_const_recv = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB)
                              ? host_const_name(sh, irep, insns, idx, in.args.at(0)) : std::string();
+    sh.host_const_shadowed = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB)
+                                 ? host_const_name(sh, irep, insns, idx, in.args.at(0), true) : std::string();
     // (with a host the check is in the host, right after the clause's RAISEIF: the exit may be past the host's end)
     const bool pend_check_here = host == nullptr && pend_leave != 0 && in.pc == pend_leave &&
                                  (!pend_targets.empty() || (ensure_end != 0 && pend_leave != ensure_end));
