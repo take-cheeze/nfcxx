@@ -6890,7 +6890,11 @@ static int method_eq(const MV *a, const MV *b) {
  * worked out further out, so that a recursive structure compares: a pair met again is taken as equal, as mruby 4.1 and
  * CRuby do (`a = [1]; a << a; a == a.dup` is true). Past EQ_DEPTH nested containers no pair is recorded. A rescue
  * restores the depth (mrbbc_protect), as it does inspect_depth. */
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define EQ_DEPTH 256
+#else
+#define EQ_DEPTH 32 /* 12 bytes a pair of static RAM: a microcontroller's 192 KB hold no 256-deep comparison anyway */
+#endif
 static struct { const void *x, *y; int kind; } eq_pairs[EQ_DEPTH];
 static int eq_depth;
 static int eq_seen(const void *x, const void *y, int kind) {
