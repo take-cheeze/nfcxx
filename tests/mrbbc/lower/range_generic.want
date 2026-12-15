@@ -1,0 +1,1 @@
+[["v1", "v2", "v3"], false, false, "v1", "v3", "v1..v3", 3, [TypeError, "can't iterate from Float", "bad value for range", TypeError]]

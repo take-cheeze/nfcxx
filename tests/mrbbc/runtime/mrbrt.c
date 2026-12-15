@@ -1614,9 +1614,13 @@ void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end) 
   MV roots[2];
   MrbbcGCFrame frame;
   MRange *range;
-  if ((tag_of(first) != MRBBC_INT && tag_of(first) != MRBBC_NIL) ||
-      (tag_of(last) != MRBBC_INT && tag_of(last) != MRBBC_NIL))
-    mrbbc_raise("NotImplementedError", "only Integer/nil Range bounds are lowered");
+  if (tag_of(first) != MRBBC_NIL && tag_of(last) != MRBBC_NIL &&
+      !(tag_of(first) == MRBBC_INT && tag_of(last) == MRBBC_INT)) {
+    /* other bounds must compare (CRuby's range_init): 1.."a" is ArgumentError */
+    MV c;
+    mrbbc_binop(MRBBC_OP_CMP, &c, first, last);
+    if (tag_of(&c) == MRBBC_NIL) mrbbc_raise("ArgumentError", "bad value for range");
+  }
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], *first);
   rc_fput(&roots[1], *last);
@@ -1625,6 +1629,156 @@ void mrbbc_range_new(MV *dst, const MV *first, const MV *last, int exclude_end) 
   rc_push_item(&range->last, roots[1]);
   range->exclude = exclude_end != 0;
   rc_fput(dst, ptr_value(MRBBC_RANGE, range));
+  mrbbc_gc_leave(&frame);
+}
+
+
+static int user_method(const MV *recv, const char *name, long argc);
+static void call_user(MV *ret, int id, const MV *recv, const MV *arg);
+RT_SHARED const char *class_name(const MV *v);
+static void range_step_values(MV *dst, const MV *rv, const MV *by);
+static void range_values(MV *dst, const MV *recv);
+
+/* ---- Ranges of other bounds (Strings, Floats, a program's Comparable objects) ----
+ * Most builtins take Integer bounds; these give the rest what CRuby does: iteration by succ (a String's as String#upto),
+ * membership by <=>, and a TypeError where a builtin reads the bounds as Integers. */
+
+/* whether both bounds are Integers or nil */
+RT_SHARED int range_int_bounds(const MV *rv) {
+  const MRange *r = (const MRange *)ptr_of(rv);
+  return (tag_of(&r->first) == MRBBC_INT || tag_of(&r->first) == MRBBC_NIL) &&
+         (tag_of(&r->last) == MRBBC_INT || tag_of(&r->last) == MRBBC_NIL);
+}
+
+/* a builtin that reads the bounds as Integers (an index, fill): CRuby's TypeError for any other bound */
+RT_SHARED void range_need_int_bounds(const MV *rv) {
+  const MRange *r = (const MRange *)ptr_of(rv);
+  const MV *bad = tag_of(&r->first) != MRBBC_INT && tag_of(&r->first) != MRBBC_NIL ? &r->first : &r->last;
+  char msg[160];
+  if (range_int_bounds(rv)) return;
+  snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", class_name(bad));
+  mrbbc_raise("TypeError", msg);
+}
+
+/* a <=> b as -1, 0 or 1, or 2 when they do not compare */
+static int range_cmp(const MV *a, const MV *b) {
+  MV c;
+  mrbbc_binop(MRBBC_OP_CMP, &c, a, b);
+  if (tag_of(&c) != MRBBC_INT) return 2;
+  return int_of(&c) < 0 ? -1 : int_of(&c) > 0;
+}
+
+/* Range#=== (include?, member?, cover?) of any bounds: first <= v and v < last (v <= last for ..); nil is open */
+RT_SHARED int range_covers(const MV *rv, const MV *v) {
+  const MRange *r = (const MRange *)ptr_of(rv);
+  int c;
+  if (tag_of(&r->first) != MRBBC_NIL) {
+    c = range_cmp(&r->first, v);
+    if (c == 2 || c > 0) return 0;
+  }
+  if (tag_of(&r->last) != MRBBC_NIL) {
+    c = range_cmp(v, &r->last);
+    if (c == 2 || c > 0 || (c == 0 && r->exclude)) return 0;
+  }
+  return 1;
+}
+
+/* Range#include? and member?: cover?'s answer, but for String bounds CRuby's: one ASCII character each, the argument a
+ * character between them; otherwise one of the values succ gives (Enumerable#include?) */
+RT_SHARED int range_include(const MV *rv, const MV *v) {
+  const MRange *r = (const MRange *)ptr_of(rv);
+  if (tag_of(&r->first) == MRBBC_STR && tag_of(&r->last) == MRBBC_STR) {
+    const MStr *a = str_of(&r->first), *b = str_of(&r->last);
+    MV vals;
+    int mark, hit = 0;
+    long i;
+    if (a->len == 1 && b->len == 1 && (unsigned char)a->p[0] < 0x80 && (unsigned char)b->p[0] < 0x80) {
+      unsigned char c;
+      if (tag_of(v) != MRBBC_STR || str_of(v)->len != 1) return 0;
+      c = (unsigned char)str_of(v)->p[0];
+      return c >= (unsigned char)a->p[0] && (r->exclude ? c < (unsigned char)b->p[0] : c <= (unsigned char)b->p[0]);
+    }
+    vals = nil_value();
+    mark = gc_protect(&vals);
+    range_other_values(&vals, rv);
+    for (i = 0; i < ary_of(&vals)->len && !hit; i++) hit = value_eq(&ary_of(&vals)->items[i], v);
+    gc_unprotect(mark);
+    return hit;
+  }
+  if ((tag_of(&r->first) == MRBBC_OBJ || tag_of(&r->last) == MRBBC_OBJ) && tag_of(&r->first) != MRBBC_NIL &&
+      tag_of(&r->last) != MRBBC_NIL) {
+    /* a program's bounds: Enumerable#include?, a value == to v */
+    MV vals = nil_value(), eq;
+    int mark = gc_protect(&vals), hit = 0;
+    long i;
+    range_other_values(&vals, rv);
+    for (i = 0; i < ary_of(&vals)->len && !hit; i++) {
+      mrbbc_binop(MRBBC_OP_EQ, &eq, &ary_of(&vals)->items[i], v);
+      hit = tag_of(&eq) != MRBBC_NIL && tag_of(&eq) != MRBBC_FALSE;
+    }
+    gc_unprotect(mark);
+    return hit;
+  }
+  return range_covers(rv, v);
+}
+
+/* the successor of v (String#succ, or a program object's succ) into dst */
+static void range_succ(MV *dst, const MV *v) {
+  if (tag_of(v) == MRBBC_STR) {
+    mrbbc_send0(dst, v, MRBBC_M_SUCC);
+    return;
+  }
+  {
+    int id = tag_of(v) == MRBBC_OBJ ? user_method(v, "succ", 0) : -1;
+    char msg[160];
+    if (id < 0) {
+      snprintf(msg, sizeof msg, "can't iterate from %s", class_name(v));
+      mrbbc_raise("TypeError", msg);
+    }
+    call_user(dst, id, v, NULL);
+  }
+}
+
+/* The values of a Range of other bounds as an Array (bounded): a String Range as String#upto (it stops when the value
+ * passes the last's length), another by succ while it compares below the last; an endless one is RangeError */
+RT_SHARED void range_other_values(MV *dst, const MV *rv) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  const MRange *r;
+  long n = 0;
+  mrbbc_gc_enter(&frame, roots, 4);
+  rc_push_item(&roots[0], *rv);
+  r = (const MRange *)ptr_of(&roots[0]);
+  if (tag_of(&r->last) == MRBBC_NIL) mrbbc_raise("RangeError", "cannot convert endless range to an array");
+  if (tag_of(&r->first) == MRBBC_NIL) mrbbc_raise("TypeError", "can't iterate from NilClass");
+  if (tag_of(&r->first) == MRBBC_FLT) mrbbc_raise("TypeError", "can't iterate from Float");
+  rc_push_item(&roots[1], new_ary_value(0));
+  rc_push_item(&roots[2], r->first);
+  if (tag_of(&r->first) == MRBBC_STR && tag_of(&r->last) == MRBBC_STR) {
+    const long last_len = str_of(&r->last)->len;
+    const int c = range_cmp(&r->first, &r->last);
+    if (!(c > 0 || (r->exclude && c == 0))) {
+      for (;;) {
+        const int at_last = value_eq(&roots[2], &r->last);
+        if (r->exclude && at_last) break;
+        mrbbc_ary_push(&roots[1], &roots[2]);
+        if (at_last || ++n >= (1L << 20)) break;
+        range_succ(&roots[3], &roots[2]);
+        rc_push_item(&roots[2], roots[3]);
+        if (str_of(&roots[2])->len > last_len || str_of(&roots[2])->len == 0) break;
+      }
+    }
+  } else {
+    for (;;) {
+      const int c = range_cmp(&roots[2], &r->last);
+      if (c == 2 || c > 0 || (c == 0 && r->exclude)) break;
+      mrbbc_ary_push(&roots[1], &roots[2]);
+      if (c == 0 || ++n >= (1L << 20)) break;
+      range_succ(&roots[3], &roots[2]);
+      rc_push_item(&roots[2], roots[3]);
+    }
+  }
+  rc_push_item(dst, roots[1]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -6420,9 +6574,42 @@ static int stat_read(MV *dst, const MV *recv, const char *name);
 static MV explicit_cause = MRBBC_NIL_INIT;
 static int explicit_cause_set, cause_busy;
 
+#if MRBBC_SOURCE_POSITIONS
+/* Exception#backtrace with source positions: where the last new raise was (raise_new), made the exception's "bt" (an Array
+ * of "file:line") once its object exists: at once for a raise of an object, at its rescue for an error the runtime raised
+ * by class (mrbbc_rescue_class) */
+static const char *raise_files[64];
+static long raise_lines[64], raise_n = -1;
+
+static void raise_bt_set(const MV *exc) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  long i;
+  if (raise_n < 0 || tag_of(exc) != MRBBC_OBJ || ivar_defined(exc, "bt")) return;
+  mrbbc_gc_enter(&frame, roots, 2);
+  rc_push_item(&roots[0], new_ary_value(raise_n));
+  for (i = 0; i < raise_n; i++) {
+    char text[512];
+    snprintf(text, sizeof text, "%s:%ld", raise_files[i], raise_lines[i]);
+    rc_push_item(&roots[1], new_str_value(text, (long)strlen(text)));
+    mrbbc_ary_push(&roots[0], &roots[1]);
+  }
+  raise_n = -1;
+  mrbbc_setiv(exc, "bt", &roots[0]);
+  mrbbc_setiv(exc, "btl", &roots[0]); /* backtrace_locations', which set_backtrace leaves */
+  mrbbc_gc_leave(&frame);
+}
+#endif
+
 static void raise_new(const char *cls, const char *message, const MV *exception) {
   MV cause;
   int given = explicit_cause_set;
+#if MRBBC_SOURCE_POSITIONS
+  if (strcmp(cls, THROW_KIND) != 0 && strcmp(cls, "NoMemoryError") != 0) {
+    raise_n = mrbbc_source_positions(raise_files, raise_lines, 64);
+    if (exception != NULL) raise_bt_set(exception);
+  }
+#endif
   errinfo_setup();
   explicit_cause_set = 0;
   cause = given ? explicit_cause : errinfo_cur;
@@ -10126,6 +10313,11 @@ static void regex_send_full(MV *dst, const MV *recv, const MV *arg, int which, l
   if (tag_of(recv) == MRBBC_RANGE && which == MRBBC_RX_EQQ) {
     const MRange *range = (const MRange *)ptr_of(recv);
     int64_t value;
+    if (!range_int_bounds(recv)) {
+      /* other bounds: by <=> (range_covers) */
+      rc_push_item(dst, bool_value(range_covers(recv, arg)));
+      return;
+    }
     if (tag_of(arg) == MRBBC_FLT) {
       /* a Float against the Integer bounds (cover?); NaN is outside */
       double f = flt_of(arg);
@@ -10708,6 +10900,7 @@ static void range_slice(MV *dst, const MV *recv, const MV *index) {
   rc_fput(&roots[0], *recv);
   rc_fput(&roots[1], *index);
   range = (const MRange *)ptr_of(&roots[1]);
+  range_need_int_bounds(&roots[1]);
   /* The pinned mruby's integer conversion rejects the minimum signed-64 endpoint. */
   if ((tag_of(&range->first) == MRBBC_INT && int_of(&range->first) == INT64_MIN) ||
       (tag_of(&range->last) == MRBBC_INT && int_of(&range->last) == INT64_MIN))
@@ -11512,6 +11705,66 @@ void mrbbc_send0(MV *dst, const MV *recv, int m) {
   send0_full(dst, recv, m);
 }
 
+/* Range#first, last, min, max, size and count with no argument and no block, of any bounds (as CRuby's: first and last
+ * are the bounds, min and max the ends a nonempty Range reaches, size the count of an Integer Range and nil for another,
+ * which count iterates); 0 for another method */
+static int range_send0(MV *dst, const MV *recv, int m) {
+  const MRange *r = (const MRange *)ptr_of(recv);
+  const int ints = tag_of(&r->first) == MRBBC_INT && tag_of(&r->last) == MRBBC_INT;
+  int c;
+  switch (m) {
+    case MRBBC_M_FIRST:
+      if (tag_of(&r->first) == MRBBC_NIL) mrbbc_raise("RangeError", "cannot get the first element of beginless range");
+      rc_push_item(dst, r->first);
+      return 1;
+    case MRBBC_M_LAST:
+      if (tag_of(&r->last) == MRBBC_NIL) mrbbc_raise("RangeError", "cannot get the last element of endless range");
+      rc_push_item(dst, r->last);
+      return 1;
+    case MRBBC_M_MIN:
+    case MRBBC_M_MAX:
+      if (tag_of(&r->first) == MRBBC_NIL || tag_of(&r->last) == MRBBC_NIL) return 0;
+      c = range_cmp(&r->first, &r->last);
+      if (c == 2 || c > 0 || (c == 0 && r->exclude)) {
+        rc_push_item(dst, nil_value());
+        return 1;
+      }
+      if (m == MRBBC_M_MIN) {
+        rc_push_item(dst, r->first);
+      } else if (!r->exclude) {
+        rc_push_item(dst, r->last);
+      } else if (ints) {
+        rc_push_item(dst, int_value(int_of(&r->last) - 1));
+      } else {
+        mrbbc_raise("TypeError", "cannot exclude non Integer end value");
+      }
+      return 1;
+    case MRBBC_M_SIZE:
+    case MRBBC_M_COUNT:
+      if (ints) {
+        const int64_t n = int_of(&r->last) - int_of(&r->first) + (r->exclude ? 0 : 1);
+        rc_push_item(dst, int_value(n > 0 ? n : 0));
+        return 1;
+      }
+      if (tag_of(&r->first) == MRBBC_NIL || tag_of(&r->last) == MRBBC_NIL) return 0;
+      if (m == MRBBC_M_SIZE) {
+        if (tag_of(&r->first) == MRBBC_FLT || tag_of(&r->first) == MRBBC_INT) return 0;
+        rc_push_item(dst, nil_value());
+        return 1;
+      }
+      {
+        MV vals = nil_value();
+        int mark = gc_protect(&vals);
+        range_other_values(&vals, recv);
+        rc_push_item(dst, int_value(ary_of(&vals)->len));
+        gc_unprotect(mark);
+      }
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 static void send0_full(MV *dst, const MV *recv, int m) {
   MV r;
 #ifdef MRBBC_USED_SEND0
@@ -11519,6 +11772,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
 #endif
   if (tag_of(recv) == MRBBC_CPX && cpx_send0(dst, recv, m)) return;
   if (tag_of(recv) == MRBBC_TIME && time_send0(dst, recv, m)) return;
+  if (tag_of(recv) == MRBBC_RANGE && range_send0(dst, recv, m)) return;
   if (tag_of(recv) == MRBBC_OBJ && is_set(recv) && set_send0(dst, recv, m)) return;
   if (m >= MRBBC_M_CHR) {
     send0_more(dst, recv, m);
@@ -11676,6 +11930,27 @@ static void send0_full(MV *dst, const MV *recv, int m) {
           char buf[24], *end = buf + sizeof buf;
           char *p = int_digits(end, int_of(recv));
           r = new_str_value(p, (long)(end - p));
+          break;
+        }
+        case MRBBC_RANGE: {
+          /* Range#to_s: its bounds' to_s around .. or ... */
+          const MRange *range = (const MRange *)ptr_of(recv);
+          MV part;
+          Buf b = BUF_INIT;
+          int mark;
+          if (tag_of(&range->first) != MRBBC_NIL) {
+            part = to_s_string(&range->first);
+            buf_put(&b, str_of(&part)->p, (size_t)str_of(&part)->len);
+          }
+          buf_str(&b, range->exclude ? "..." : "..");
+          if (tag_of(&range->last) != MRBBC_NIL) {
+            part = to_s_string(&range->last);
+            buf_put(&b, str_of(&part)->p, (size_t)str_of(&part)->len);
+          }
+          r = new_str_value(b.p ? b.p : "", (long)b.n);
+          mark = gc_protect(&r);
+          buf_release(&b);
+          gc_unprotect(mark);
           break;
         }
         default: {  /* Array#to_s is inspect */
@@ -11988,8 +12263,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         int64_t from, to, k;
         if (tag_of(&range->first) == MRBBC_INT && tag_of(&range->last) == MRBBC_NIL)
           mrbbc_raise("RangeError", "cannot convert endless range to an array");
-        if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
-          mrbbc_raise("NotImplementedError", "Range#to_a over non-Integer bounds is not lowered yet");
+        if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT) {
+          range_other_values(dst, recv);
+          return;
+        }
         from = int_of(&range->first);
         to = int_of(&range->last) - (range->exclude ? 1 : 0);
         if (to >= from && to - from >= (1LL << 24))
@@ -12237,18 +12514,11 @@ static void send0_full(MV *dst, const MV *recv, int m) {
  * digits decimal places (a Float when there are more than 0, an Integer when there are none, or a Float when the Integer would
  * not fit 64 bits); a Float digits argument is truncated. dst may alias recv. */
 /* half: 0 rounds a half away from zero (the default), 1 to the even neighbour, 2 toward zero */
-static void round_impl(MV *dst, const MV *recv, long n, const MV *digits, int half) {
+/* round_num: the round of a number, without Time's (a caller that sees only numbers does not link Time) */
+static void round_num(MV *dst, const MV *recv, long n, const MV *digits, int half) {
   MV self = *recv;
   int64_t nd = 0, i;
   double number, f;
-  if (tag_of(recv) == MRBBC_TIME) {
-    MV v[2];
-    if (half) mrbbc_raise("ArgumentError", "unknown keyword: :half");
-    mv_store_counted(&v[0], *recv);
-    mv_store_counted(&v[1], n > 0 ? *digits : nil_value());
-    mrbbc_time_send(dst, v, n > 0 ? 1 : 0, 0, "round");
-    return;
-  }
   if (n > 0) {
     if (tag_of(digits) == MRBBC_INT) {
       nd = int_of(digits);
@@ -12311,6 +12581,17 @@ static void round_impl(MV *dst, const MV *recv, long n, const MV *digits, int ha
   }
   if (number >= -9223372036854775808.0 && number < 9223372036854775808.0) rc_fput(dst, int_value((int64_t)number));
   else rc_fput(dst, flt_value(number));
+}
+static void round_impl(MV *dst, const MV *recv, long n, const MV *digits, int half) {
+  if (tag_of(recv) == MRBBC_TIME) {
+    MV v[2];
+    if (half) mrbbc_raise("ArgumentError", "unknown keyword: :half");
+    mv_store_counted(&v[0], *recv);
+    mv_store_counted(&v[1], n > 0 ? *digits : nil_value());
+    mrbbc_time_send(dst, v, n > 0 ? 1 : 0, 0, "round");
+    return;
+  }
+  round_num(dst, recv, n, digits, half);
 }
 void mrbbc_round(MV *dst, const MV *recv, long n, const MV *digits) { round_impl(dst, recv, n, digits, 0); }
 void mrbbc_round_half(MV *dst, const MV *recv, long n, const MV *digits, const MV *key, const MV *mode) {
@@ -12559,6 +12840,10 @@ static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) {
       mrbbc_raise("TypeError", msg);
     }
     rc_fput(dst, bool_value(cls_of(recv) != cls_of(arg) && has_ancestor(cls_of(recv), cls_of(arg))));
+    return;
+  }
+  if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_RANGE) {
+    rc_push_item(dst, bool_value(range_include(recv, arg)));
     return;
   }
   if (which == MRBBC_S_INCLUDE && tag_of(recv) == MRBBC_HASH) {
@@ -17162,7 +17447,7 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
     /* round of an Integer or a Float (map(&:round)) */
     if (method < 0 && argc == 1 && strcmp(name, "round") == 0 &&
         (tag_of(&argv[1]) == MRBBC_INT || tag_of(&argv[1]) == MRBBC_FLT)) {
-      mrbbc_round(ret, &argv[1], 0, &argv[1]);
+      round_num(ret, &argv[1], 0, &argv[1], 0);
       return;
     }
     if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
@@ -18041,15 +18326,23 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
     }
     return;
   }
-  if (tag_of(recv) == MRBBC_RANGE && tag_of(blk) == MRBBC_BLK) {
+  if (tag_of(recv) == MRBBC_RANGE && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
     /* A block method over a Range of Integers (each, all?, any?, map, select, ...): the values are made as an Array (bounded)
      * and the Array's method runs on them; each gives the Range itself. */
     const MRange *range = (const MRange *)ptr_of(recv);
     MV vals[2];
     MrbbcGCFrame rframe;
     int64_t from, to, k;
-    if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
-      mrbbc_raise("NotImplementedError", "Range#each over non-Integer bounds is not lowered yet");
+    if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT) {
+      /* other bounds: their values by succ (range_other_values) */
+      mrbbc_gc_enter(&rframe, vals, 2);
+      rc_push_item(&vals[0], *recv);
+      range_other_values(&vals[1], &vals[0]);
+      mrbbc_iter(dst, &vals[1], blk, method);
+      if (method == MRBBC_I_EACH) rc_push_item(dst, vals[0]);
+      mrbbc_gc_leave(&rframe);
+      return;
+    }
     from = int_of(&range->first);
     to = int_of(&range->last) - (range->exclude ? 1 : 0);
     if (to >= from && to - from >= (1LL << 20))
@@ -18383,8 +18676,10 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
 static void range_values(MV *dst, const MV *recv) {
   const MRange *range = (const MRange *)ptr_of(recv);
   int64_t from, to, k;
-  if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
-    mrbbc_raise("NotImplementedError", "Range#each over non-Integer bounds is not lowered yet");
+  if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT) {
+    range_other_values(dst, recv);
+    return;
+  }
   from = int_of(&range->first);
   to = int_of(&range->last) - (range->exclude ? 1 : 0);
   if (to >= from && to - from >= (1LL << 20))
@@ -19566,6 +19861,7 @@ int mrbbc_is_class_new(const MV *recv) {
 int mrbbc_new_kind(const MV *recv, long argc) {
   if (tag_of(recv) != MRBBC_CLS) return 0;
   if (cls_of(recv) == builtin_cls(BC_CLASS)) return argc <= 1 ? 1 : 0;
+  if (argc == 0 && cls_of(recv) == builtin_cls(BC_MODULE)) return 1; /* Module.new (mrbbc_class_new) */
   if (argc == 1 && cls_of(recv) == builtin_cls(BC_WEAKREF)) return 1;
   if (argc == 1 && cls_of(recv) == builtin_cls(BC_HASH)) return 2;
   if (argc <= 2 && cls_of(recv) == builtin_cls(BC_ARRAY)) return 3;
@@ -19627,6 +19923,18 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_WEAKREF)) {
     /* WeakRef.new(target): mrbbc_new_kind takes it only with one argument, which is the target here */
     mrbbc_weakref_make(dst, superclass);
+    return;
+  }
+  if (argc == 0 && tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_MODULE)) {
+    /* Module.new: an anonymous module (named by the constant that first holds it) */
+    c = gc_alloc(GC_CLS, sizeof *c);
+    c->key = c->name = "Module";
+    c->is_module = 1;
+    c->anon = 1;
+    meth_epoch++;
+    c->next = class_registry;
+    class_registry = c;
+    set_obj(dst, MRBBC_CLS, c);
     return;
   }
   if (argc == 1) {
@@ -20387,10 +20695,38 @@ void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value) {
   mrbbc_gc_leave(&frame);
 }
 
+/* Range#first(n) and last(n): those of its values (an endless Integer Range's first n are counted out) */
+static int range_first_last(MV *dst, const MV *recv, const MV *count, int last) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  const MRange *r;
+  if (tag_of(recv) != MRBBC_RANGE) return 0;
+  r = (const MRange *)ptr_of(recv);
+  mrbbc_gc_enter(&frame, roots, 2);
+  rc_push_item(&roots[0], *recv);
+  if (!last && tag_of(&r->first) == MRBBC_INT && tag_of(&r->last) == MRBBC_NIL && tag_of(count) == MRBBC_INT) {
+    int64_t k, n = int_of(count);
+    if (n < 0) mrbbc_raise("ArgumentError", "negative array size (or size too big)");
+    rc_push_item(&roots[1], new_ary_value((long)n));
+    for (k = 0; k < n; k++) {
+      MV v = int_value(int_of(&r->first) + k);
+      mrbbc_ary_push(&roots[1], &v);
+    }
+    rc_push_item(dst, roots[1]);
+  } else {
+    range_values(&roots[1], &roots[0]);
+    if (last) mrbbc_ary_last(dst, &roots[1], count);
+    else mrbbc_ary_first(dst, &roots[1], count);
+  }
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count) {
   MV roots[3];
   MrbbcGCFrame frame;
   int64_t n, i;
+  if (range_first_last(dst, recv, count, 0)) return;
   if (lazy_value(recv) && tag_of(count) == MRBBC_INT) {
     if (int_of(count) < 0) mrbbc_raise("ArgumentError", "attempt to take negative size");
     lazy_force(dst, recv, (long)int_of(count), NULL, 0);
@@ -20420,6 +20756,7 @@ void mrbbc_ary_last(MV *dst, const MV *recv, const MV *count) {
   MV roots[3];
   MrbbcGCFrame frame;
   int64_t n, i, len;
+  if (range_first_last(dst, recv, count, 1)) return;
   if (is_set(recv)) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_last(dst, set_ary_, count));
     return;
@@ -24225,6 +24562,8 @@ static void borrowed_cb(GCHdr *h, void *p) {
     if (f->domain == w->domain) w->foreign(f->data, w->ctx);
   }
 }
+int mrbbc_str_borrowed(const MV *v) { return tag_of(v) == MRBBC_STR && str_borrowed(str_of(v)); }
+
 void mrbbc_each_borrowed(void (*str)(const char *, long, void *), const void *domain, void (*foreign)(void *, void *),
                          void *ctx) {
   BorrowedWalk w;
@@ -24246,6 +24585,10 @@ static inline void gc_enter_set(MrbbcGCFrame *f, MV *frame, long n) {
   f->own = NULL;
   f->clo = NULL;
   f->error = f->saved_error = NULL;
+#if MRBBC_SOURCE_POSITIONS
+  f->pos_file = NULL;
+  f->pos_line = NULL;
+#endif
   gc_top = f;
 }
 
@@ -24294,6 +24637,14 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
     f->own = NULL;
     f->clo = NULL;
     f->error = f->saved_error = NULL;
+#if MRBBC_SOURCE_POSITIONS
+    f->pos_file = NULL;
+    f->pos_line = NULL;
+#endif
+#if MRBBC_SOURCE_POSITIONS
+  f->pos_file = NULL;
+  f->pos_line = NULL;
+#endif
     gc_top = f;
     return 0;
   }
@@ -24326,8 +24677,33 @@ void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
   f->own = NULL;
   f->clo = NULL;
   f->error = f->saved_error = NULL;
+#if MRBBC_SOURCE_POSITIONS
+  f->pos_file = NULL;
+  f->pos_line = NULL;
+#endif
   gc_top = f;
 }
+
+#if MRBBC_SOURCE_POSITIONS
+long mrbbc_source_positions(const char **files, long *lines, long max) {
+  long n = 0;
+  MrbbcGCFrame *f;
+  for (f = gc_top; f != NULL && n < max; f = f->prev) {
+    {
+      /* pos_file: the module's file names, NUL-separated; the line register: the file's index above the line's 20 bits */
+      const char *file;
+      int64_t v, k;
+      if (f->pos_file == NULL || f->pos_line == NULL || tag_of(f->pos_line) != MRBBC_INT) continue;
+      v = int_of(f->pos_line);
+      for (file = f->pos_file, k = v >> 20; k > 0; k--) file += strlen(file) + 1;
+      files[n] = file;
+      lines[n] = (long)(v & 0xfffff);
+      n++;
+    }
+  }
+  return n;
+}
+#endif
 
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {
   error->exception = saved_error->exception = nil_value();
@@ -24533,6 +24909,9 @@ void mrbbc_rescue_class(MV *dst, MrbbcCallError *error) {
   mrbbc_str_new(&msg, error->message, (long)strlen(error->message));
   mrbbc_setiv(dst, "mesg", &msg);
   gc_unprotect(mark);
+#if MRBBC_SOURCE_POSITIONS
+  raise_bt_set(dst);
+#endif
 }
 
 void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass) {
@@ -29060,9 +29439,7 @@ static void ary_zip(MV *dst, const MV *recv, const MV *args, long nargs, const M
 static int range_span(const MV *rv, long len, long *start, long *count) {
   const MRange *r = (const MRange *)ptr_of(rv);
   int64_t first, end;
-  if ((tag_of(&r->first) != MRBBC_INT && tag_of(&r->first) != MRBBC_NIL) ||
-      (tag_of(&r->last) != MRBBC_INT && tag_of(&r->last) != MRBBC_NIL))
-    mrbbc_raise("NotImplementedError", "a Range of this kind as an index is not lowered yet");
+  range_need_int_bounds(rv);
   first = tag_of(&r->first) == MRBBC_NIL ? 0 : int_of(&r->first);
   if (first < 0) first += len;
   if (first < 0 || first > len) return 0;
@@ -29423,7 +29800,11 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
     }
     case MRBBC_X_HAS_KEY:
     case MRBBC_X_MEMBER:
-      /* Hash#has_key? and member?, key?'s other names */
+      /* Hash#has_key? and member?, key?'s other names; Range#member? */
+      if (which == MRBBC_X_MEMBER && tag_of(recv) == MRBBC_RANGE && nargs == 1) {
+        rc_push_item(dst, bool_value(range_include(recv, &args[0])));
+        return;
+      }
       if (tag_of(recv) != MRBBC_HASH) no_method(which == MRBBC_X_HAS_KEY ? "has_key?" : "member?", recv);
       if (nargs != 1) {
         snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", nargs);
@@ -29713,6 +30094,10 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
       int64_t from, to, by = 1, v;
       MV out;
       int mark;
+      if (tag_of(recv) == MRBBC_RANGE && nargs == 1) {
+        range_step_values(dst, recv, &args[0]);
+        return;
+      }
       if (tag_of(recv) != MRBBC_INT) no_method("step", recv);
       if (nargs < 1 || nargs > 2 || tag_of(&args[0]) != MRBBC_INT || (nargs == 2 && tag_of(&args[1]) != MRBBC_INT))
         mrbbc_raise("NotImplementedError", "Integer#step of a limit or a step of this kind is not lowered yet");
@@ -30266,6 +30651,36 @@ static void caller_list(MV *dst, const MV *args, long nargs, int locations) {
     }
     if (int_of(&args[1]) == 0) len = 0;
   }
+#if MRBBC_SOURCE_POSITIONS
+  {
+    /* with source positions: "file:line" of each frame from start (1: the caller of the method that asks), at most len */
+    const char *files[64];
+    long lines[64], n = mrbbc_source_positions(files, lines, 64), at, start = nargs >= 1 ? (long)int_of(&args[0]) : 1;
+    long want = nargs == 2 && tag_of(&args[1]) == MRBBC_INT ? (long)int_of(&args[1]) : 64;
+    if (n > 0) {
+      mrbbc_gc_enter(&frame, roots, 2);
+      rc_push_item(&roots[0], new_ary_value(n));
+      for (at = start; at < n && want > 0; at++, want--) {
+        char text[512];
+        snprintf(text, sizeof text, "%s:%ld", files[at], lines[at]);
+        if (locations) {
+          MV path, lineno;
+          location_new(&roots[1]);
+          path = new_str_value(files[at], (long)strlen(files[at]));
+          mrbbc_setiv(&roots[1], "@path", &path);
+          lineno = int_value(lines[at]);
+          mrbbc_setiv(&roots[1], "@lineno", &lineno);
+        } else {
+          roots[1] = new_str_value(text, (long)strlen(text));
+        }
+        mrbbc_ary_push(&roots[0], &roots[1]);
+      }
+      rc_push_item(dst, roots[0]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+  }
+#endif
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], new_ary_value(1));
   if (len > 0) {
@@ -30433,6 +30848,36 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       /* the stand-in of the raise's location (see location_new), as backtrace's one String */
       if (!exception_value(recv)) no_method("backtrace_locations", recv);
       arity_range(nargs, 0, 0);
+#if MRBBC_SOURCE_POSITIONS
+      {
+        /* with source positions: a location of each "file:line" of the raise (raise_bt_set) */
+        MV roots[4];
+        MrbbcGCFrame frame;
+        long i;
+        mrbbc_gc_enter(&frame, roots, 4);
+        if (ivar_defined(recv, "btl")) mrbbc_getiv(&roots[0], recv, "btl");
+        else rc_push_item(&roots[0], nil_value());
+        if (tag_of(&roots[0]) == MRBBC_ARY && ary_of(&roots[0])->len > 0) {
+          rc_push_item(&roots[1], new_ary_value(ary_of(&roots[0])->len));
+          for (i = 0; i < ary_of(&roots[0])->len; i++) {
+            const MV *item = &ary_of(&roots[0])->items[i];
+            const char *colon;
+            if (tag_of(item) != MRBBC_STR) continue;
+            colon = strrchr(str_of(item)->p, ':');
+            location_new(&roots[2]);
+            rc_push_item(&roots[3], new_str_value(str_of(item)->p, colon != NULL ? (long)(colon - str_of(item)->p) : str_of(item)->len));
+            mrbbc_setiv(&roots[2], "@path", &roots[3]);
+            rc_push_item(&roots[3], int_value(colon != NULL ? strtol(colon + 1, NULL, 10) : 0));
+            mrbbc_setiv(&roots[2], "@lineno", &roots[3]);
+            mrbbc_ary_push(&roots[1], &roots[2]);
+          }
+          rc_push_item(dst, roots[1]);
+          mrbbc_gc_leave(&frame);
+          return;
+        }
+        mrbbc_gc_leave(&frame);
+      }
+#endif
       caller_list(dst, args, 0, 1);
       return;
     case MRBBC_CX_FULL_MESSAGE: {
@@ -30492,6 +30937,11 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       if (tag_of(recv) != MRBBC_OBJ || obj_of(recv)->cls != builtin_cls(BC_LOCATION))
         no_method(names[which - MRBBC_CX_LINENO], recv);
       arity_range(nargs, 0, 0);
+#if MRBBC_SOURCE_POSITIONS
+      /* a location with source positions has its line (caller_list) */
+      if (which == MRBBC_CX_LINENO && ivar_defined(recv, "@lineno")) mrbbc_getiv(dst, recv, "@lineno");
+      else
+#endif
       if (which == MRBBC_CX_LINENO) rc_fput(dst, int_value(0));
       else mrbbc_getiv(dst, recv, which == MRBBC_CX_ABSOLUTE_PATH ? "@path" : "@label");
       return;
@@ -30965,6 +31415,53 @@ static void blk_misc_more(MV *dst, const MV *recv, const MV *blk, int which, con
   mrbbc_gc_leave(&frame);
 }
 
+/* Range#step(n)'s values: a numeric Range's by adding n (Integers while every part is one, else Floats) up to the end, any
+ * other's every n-th of its values (n an Integer); a zero or negative step is ArgumentError, as CRuby's */
+static void range_step_values(MV *dst, const MV *rv, const MV *by) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  const MRange *r;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_push_item(&roots[0], *rv);
+  r = (const MRange *)ptr_of(&roots[0]);
+  if (tag_of(by) != MRBBC_INT && tag_of(by) != MRBBC_FLT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+  if (num_double(by) < 0) mrbbc_raise("ArgumentError", "step can't be negative");
+  if (num_double(by) == 0) mrbbc_raise("ArgumentError", "step can't be 0");
+  rc_push_item(&roots[1], new_ary_value(0));
+  if ((tag_of(&r->first) == MRBBC_INT || tag_of(&r->first) == MRBBC_FLT) &&
+      (tag_of(&r->last) == MRBBC_INT || tag_of(&r->last) == MRBBC_FLT)) {
+    if (tag_of(&r->first) == MRBBC_INT && tag_of(&r->last) == MRBBC_INT && tag_of(by) == MRBBC_INT) {
+      int64_t v;
+      for (v = int_of(&r->first); r->exclude ? v < int_of(&r->last) : v <= int_of(&r->last); v += int_of(by)) {
+        rc_push_item(&roots[2], int_value(v));
+        mrbbc_ary_push(&roots[1], &roots[2]);
+        if (v > INT64_MAX - int_of(by) || ary_of(&roots[1])->len >= (1L << 20)) break;
+      }
+    } else {
+      const double a = num_double(&r->first);
+      const double b = num_double(&r->last);
+      const double d = num_double(by);
+      long i;
+      /* as CRuby's ruby_float_step: the count first, then a + i * d */
+      const double n = floor((b - a) / d + 1e-9);
+      for (i = 0; i <= (long)n && i < (1L << 20); i++) {
+        const double v = a + (double)i * d;
+        if (r->exclude && v >= b) break;
+        rc_push_item(&roots[2], flt_value(v));
+        mrbbc_ary_push(&roots[1], &roots[2]);
+      }
+    }
+  } else {
+    long i, k;
+    if (tag_of(by) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion of Float into Integer");
+    k = (long)int_of(by);
+    range_values(&roots[2], &roots[0]);
+    for (i = 0; i < ary_of(&roots[2])->len; i += k) mrbbc_ary_push(&roots[1], &ary_of(&roots[2])->items[i]);
+  }
+  rc_push_item(dst, roots[1]);
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
 #ifdef MRBBC_USED_BLK_MISC
   BUILTIN_USED(MRBBC_USED_BLK_MISC, "mrbbc_blk_misc", which);
@@ -31040,7 +31537,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     snprintf(msg, sizeof msg, "%s with a block of this kind is not lowered yet", names[which]);
     mrbbc_raise("NotImplementedError", msg);
   }
-  if (which == MRBBC_B_STEP ? tag_of(recv) != MRBBC_INT
+  if (which == MRBBC_B_STEP ? tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_RANGE
                             : tag_of(recv) != MRBBC_ARY && !(which == MRBBC_B_DELETE_IF && tag_of(recv) == MRBBC_HASH))
     no_method(names[which], recv);
   mrbbc_gc_enter(&frame, roots, 10);
@@ -31188,7 +31685,20 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     case MRBBC_B_STEP: {
       /* Integer#step(limit, step = 1) { |i| } of Integers: up to the limit for a positive step, down to it for a negative
        * one; the receiver */
-      int64_t from = int_of(&roots[0]), to, by = 1, v;
+      int64_t from, to, by = 1, v;
+      if (tag_of(&roots[0]) == MRBBC_RANGE && nargs == 1) {
+        /* Range#step(n) { |v| }: its values (range_step_values) yielded; the Range */
+        rc_push_item(&roots[7], nil_value());
+        range_step_values(&roots[7], &roots[0], &args[0]);
+        for (i = 0; i < ary_of(&roots[7])->len; i++) {
+          rc_push_item(&roots[5], ary_of(&roots[7])->items[i]);
+          mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+          if (mrbbc_unwinding()) break;
+        }
+        rc_push_item(&roots[2], roots[0]);
+        break;
+      }
+      from = int_of(&roots[0]);
       if (tag_of(&args[0]) != MRBBC_INT || (nargs == 2 && tag_of(&args[1]) != MRBBC_INT))
         mrbbc_raise("NotImplementedError", "Integer#step of a limit or a step of this kind is not lowered yet");
       to = int_of(&args[0]);
@@ -31738,16 +32248,18 @@ static MV enum_elements(const MV *recv, const char *name) {
   } else {
     const MRange *range = (const MRange *)ptr_of(&roots[0]);
     int64_t from, to, k;
-    if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
-      mrbbc_raise("NotImplementedError", "iterating a Range of non-Integer bounds is not lowered yet");
-    from = int_of(&range->first);
-    to = int_of(&range->last) - (range->exclude ? 1 : 0);
-    if (to >= from && to - from >= (1LL << 20))
-      mrbbc_raise("NotImplementedError", "iterating a Range of more than 2**20 values is not lowered yet");
-    rc_fput(&roots[1], new_ary_value(to >= from ? (long)(to - from + 1) : 0));
-    for (k = from; k <= to; k++) {
-      rc_fput(&roots[2], int_value(k));
-      mrbbc_ary_push(&roots[1], &roots[2]);
+    if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT) {
+      range_other_values(&roots[1], &roots[0]);
+    } else {
+      from = int_of(&range->first);
+      to = int_of(&range->last) - (range->exclude ? 1 : 0);
+      if (to >= from && to - from >= (1LL << 20))
+        mrbbc_raise("NotImplementedError", "iterating a Range of more than 2**20 values is not lowered yet");
+      rc_fput(&roots[1], new_ary_value(to >= from ? (long)(to - from + 1) : 0));
+      for (k = from; k <= to; k++) {
+        rc_fput(&roots[2], int_value(k));
+        mrbbc_ary_push(&roots[1], &roots[2]);
+      }
     }
   }
   {

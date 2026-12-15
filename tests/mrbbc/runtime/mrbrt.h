@@ -168,9 +168,26 @@ typedef struct MrbbcGCFrame {
   void *own;         /* the heap frame's owner (mrbbc_gc_enter_heap), NULL for a frame on the stack */
   void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */
   MrbbcCallError *error, *saved_error; /* exception objects held by protected regions */
+#if MRBBC_SOURCE_POSITIONS
+  /* a lowered function's module's file names (NUL-separated) and the register holding its last call's file index and
+   * line (mrbbc_lower --source-positions, see mrbbc_source_positions); NULL for any other record */
+  const char *pos_file;
+  MV *pos_line;
+#endif
 } MrbbcGCFrame;
-/* mrb_lower.cpp (gc_frame_slot) reserves nine pointer-sized words for this record */
+/* mrb_lower.cpp (gc_frame_slot) reserves nine pointer-sized words for this record (eleven with source positions) */
+#if MRBBC_SOURCE_POSITIONS
+typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) == 11 * sizeof(void *) ? 1 : -1];
+/* Where the program is, innermost first: the file and line of each lowered frame that keeps one (a program lowered with
+ * --source-positions), at most max of them. */
+long mrbbc_source_positions(const char **files, long *lines, long max);
+/* The frame records differ in size with the flag, so the runtime and the lowered code must agree on it: the top level of a
+ * program lowered with --source-positions calls this name instead of mrbbc_main_object, and a runtime with the flag
+ * defines only this one, so a mismatch fails to link (or to resolve, for nfcast-rb) rather than corrupting the stack. */
+#define mrbbc_main_object mrbbc_main_object_srcpos
+#else
 typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) == 9 * sizeof(void *) ? 1 : -1];
+#endif
 /* where a frame of mrbbc_method_enter_bind4 starts after its record (mrb_lower.cpp gcf_frame_offset) */
 #define MRBBC_GCF_FRAME_OFFSET ((sizeof(MrbbcGCFrame) + sizeof(MV) - 1) / sizeof(MV) * sizeof(MV))
 /* Keep error records alive across allocations until their owning frame leaves. */
@@ -715,6 +732,9 @@ void mrbbc_str_new(MV *dst, const char *p, long n);
 /* dst = a String of the n bytes at p, which it does not copy: p must stay valid and unchanged (ROM, a mapped file). Its first
  * mutation copies the bytes. */
 void mrbbc_str_new_static(MV *dst, const char *p, long n);
+/* whether v is a String that borrows its bytes (mrbbc_str_new_static and the long slices of one): mruby's NOFREE, bytes
+ * that stay valid for the run, which a native may keep a pointer into */
+int mrbbc_str_borrowed(const MV *v);
 /* BORROWED_WALK: after a collection (none outside mrbbc_run, so dead objects may be reported too), str(p, n, ctx) for each
  * String that borrows bytes (mrbbc_str_new_static and the long slices of one), and foreign(data, ctx) for each foreign value
  * of domain, whose borrowed bytes only its owner knows. What a platform asks before it reuses the memory under a borrow. */

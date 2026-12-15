@@ -211,13 +211,18 @@ void skip_debug_record(Reader &r, Irep &irep, std::size_t flen_names, int depth)
     const std::uint32_t start_pos = r.u32("DBG start position");
     const std::uint16_t name = r.u16("DBG file name index");
     if (name >= flen_names) throw ReadError("DBG file name index " + std::to_string(name) + " out of range");
-    irep.dbg_files.push_back({start_pos, name});
+    irep.dbg_files.push_back({start_pos, name, 0, {}});
     const std::uint32_t count = r.u32("DBG line entry count");
     const std::uint8_t type = r.u8("DBG line type");
+    irep.dbg_files.back().type = type;
     switch (type) {
       case 0: r.need(static_cast<std::size_t>(count) * 2, "DBG line array"); r.p += static_cast<std::size_t>(count) * 2; break;
       case 1: r.need(static_cast<std::size_t>(count) * 6, "DBG line flat map"); r.p += static_cast<std::size_t>(count) * 6; break;
-      case 2: r.need(count, "DBG packed line map"); r.p += count; break;
+      case 2:
+        r.need(count, "DBG packed line map");
+        irep.dbg_files.back().packed.assign(r.d + r.p, r.d + r.p + count);
+        r.p += count;
+        break;
       default: throw ReadError("unknown DBG line type " + std::to_string(type));
     }
   }
@@ -385,6 +390,36 @@ std::vector<Insn> decode_iseq(const Irep &irep) {
   }
   if (pending_ext != 0) throw ReadError("EXT prefix not followed by an instruction");
   return out;
+}
+
+int dbg_line(const Irep &irep, std::size_t pc, std::uint16_t *name_idx) {
+  const DbgFile *f = nullptr;
+  for (const DbgFile &d : irep.dbg_files) {
+    if (d.start_pos <= pc) f = &d;
+  }
+  if (f == nullptr || f->type != 2) return -1;
+  if (name_idx != nullptr) *name_idx = f->name_idx;
+  // debug.c's debug_get_line over the packed map: (pos delta, line delta) pairs, the line of the last pos <= pc
+  std::size_t i = 0;
+  std::uint32_t pos = 0, line = 0;
+  auto varint = [&]() {
+    std::uint32_t v = 0;
+    unsigned shift = 0;
+    while (i < f->packed.size()) {
+      const std::uint8_t b = f->packed[i++];
+      v |= static_cast<std::uint32_t>(b & 0x7f) << shift;
+      shift += 7;
+      if ((b & 0x80) == 0 || shift >= 32) break;
+    }
+    return v;
+  };
+  while (i < f->packed.size()) {
+    pos += varint();
+    const std::uint32_t diff = varint();
+    if (pc < pos) break;
+    line += diff;
+  }
+  return static_cast<int>(line);
 }
 
 }  // namespace mrb

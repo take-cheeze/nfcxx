@@ -27,6 +27,7 @@ RT_SHARED void ary_fill(MV *dst, const MV *recv, const MV *args, long nargs, con
     /* rb_range_beg_len with err 1: a start before the first element is RangeError; the end is not clamped */
     const MRange *range = (const MRange *)ptr_of(&rest[0]);
     int64_t e;
+    range_need_int_bounds(&rest[0]);
     beg = tag_of(&range->first) == MRBBC_NIL ? 0 : int_of(&range->first);
     e = tag_of(&range->last) == MRBBC_NIL ? -1 : int_of(&range->last);
     if (beg < 0) {

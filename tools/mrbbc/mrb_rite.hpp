@@ -52,7 +52,10 @@ struct Catch {
 struct DbgFile {
   std::uint32_t start_pos = 0;
   std::uint16_t name_idx = 0;
+  std::uint8_t type = 0;              // 2: a packed map (mrbc's); 0 and 1 carry no lines here
+  std::vector<std::uint8_t> packed;   // the packed map's bytes: (pc delta, line delta) varint pairs
 };
+
 
 struct Irep {
   std::uint16_t nlocals = 0, nregs = 0;
@@ -75,6 +78,10 @@ struct Module {
   std::vector<std::string> dbg_filenames;
   Irep root;                     // the top-level irep (the main program is irep 0)
 };
+
+// The line of the instruction at pc (debug.c's debug_get_line of the file the pc is in), and that file's index in the
+// module's file table; -1 without debug information.
+int dbg_line(const Irep &irep, std::size_t pc, std::uint16_t *name_idx);
 
 // Reads a whole RITE file. Throws ReadError with the reason (a message that names the offset) for anything malformed.
 Module read_module(const std::uint8_t *data, std::size_t size);
