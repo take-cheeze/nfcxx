@@ -105,7 +105,8 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxInstanceMethods = 16, kCxPublicInstanceMethods = 17, kCxLazy = 18, kCxForce = 19,
               kCxPrivateInstanceMethods = 20, kCxDeconstruct = 21, kCxDeconstructKeys = 22,
               kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25,
-              kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28;
+              kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28,
+              kCxRemoveConst = 29;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -124,6 +125,7 @@ int core_extra_method(const std::string &name, unsigned n) {
   if (n == 1 && name == "class_variable_defined?") return kCxCvarDefined;
   if (n <= 1 && name == "class_variables") return kCxCvars;
   if (n == 2 && name == "const_set") return kCxConstSet;
+  if (n == 1 && name == "remove_const") return kCxRemoveConst;
   if (n == 1 && name == "remove_instance_variable") return kCxRemoveIvar;
   if (n <= 1 && name == "instance_methods") return kCxInstanceMethods;
   if (n <= 1 && name == "public_instance_methods") return kCxPublicInstanceMethods;

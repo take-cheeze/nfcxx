@@ -219,8 +219,14 @@ RT_SHARED const char *enc_conv_name(unsigned char enc) {
 static const char *enc_compat_name(unsigned char enc) {
   return enc == MRBBC_ENC_BINARY ? "BINARY (ASCII-8BIT)" : enc == MRBBC_ENC_USASCII ? "US-ASCII" : "UTF-8";
 }
+/* MRBBC_ENC_MRUBY=1: mruby's strings, which have no encoding to be incompatible: joining non-ASCII bytes of two encodings
+ * raises nothing, and the result keeps the receiver's (the first piece's) encoding. The callers go on when this returns. */
+#ifndef MRBBC_ENC_MRUBY
+#define MRBBC_ENC_MRUBY 0
+#endif
 static void raise_incompatible(unsigned char a, unsigned char b) {
   char msg[128];
+  if (MRBBC_ENC_MRUBY) return;
   snprintf(msg, sizeof msg, "incompatible character encodings: %s and %s", enc_compat_name(a), enc_compat_name(b));
   mrbbc_raise("Encoding::CompatibilityError", msg);
 }
@@ -3702,7 +3708,7 @@ static int core_name(const char *name) {
       "NoMethodError", "ArgumentError", "TypeError", "ZeroDivisionError", "IndexError", "RuntimeError",
       "LocalJumpError", "NotImplementedError", "SystemCallError", "Math", "Struct", "Time", "File", "IO", "Dir", "Regexp", "MatchData",
       "EncodingError", "Fiber", "FiberError", "Complex", "UncaughtThrowError", "Random",
-      "NoMatchingPatternError", "RangeError", "WeakRef", "WeakRef::RefError"};
+      "NoMatchingPatternError", "RangeError", "FloatDomainError", "WeakRef", "WeakRef::RefError"};
   size_t i;
   for (i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcmp(names[i], name) == 0) return 1;
@@ -3977,6 +3983,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "IOError") == 0) return builtin_cls(BC_IO_ERROR);
   if (strcmp(name, "EOFError") == 0) return builtin_cls(BC_EOF_ERROR);
   if (strcmp(name, "RangeError") == 0) return builtin_cls(BC_RANGE_ERROR);
+  if (strcmp(name, "FloatDomainError") == 0) return builtin_cls(BC_FLOAT_DOMAIN_ERROR);
   if (strcmp(name, "Random") == 0) return builtin_cls(BC_RANDOM);
   if (strcmp(name, "WeakRef") == 0) return builtin_cls(BC_WEAKREF);
   if (strcmp(name, "WeakRef::RefError") == 0) return builtin_cls(BC_WEAKREF_REF_ERROR);
@@ -6259,6 +6266,16 @@ static int user_method(const MV *recv, const char *name, long argc) {
   return d == NULL ? -1 : check_arity(d, argc, 0);
 }
 
+/* The method number of the instance method name of the class or module cls (its own, its modules', its superclasses'), a
+ * program method or a native one (from MRBBC_NATIVE_ID_BASE); -1 when it has none. mruby_compat's mrb_method_search. */
+int mrbbc_instance_method_id(const MV *cls, const char *name) {
+  MDef buf;
+  const MDef *d;
+  if (tag_of(cls) != MRBBC_CLS) return -1;
+  d = find_chain(cls_of(cls), name, NULL, &buf);
+  return d == NULL ? -1 : d->id;
+}
+
 /* Calls the program's method id on recv, with the argument arg (none when arg is NULL). The result goes to ret, which may
  * be recv's own slot: the arguments are copied first. */
 static void call_user(MV *ret, int id, const MV *recv, const MV *arg) {
@@ -6520,6 +6537,49 @@ static void struct_inspect(Buf *b, const MV *v) {
 }
 
 /* Data#inspect (and to_s): #<data Name a=1, b="x"> (no name for a class no constant names yet) */
+/* mruby's Kernel#to_s of an object (mrb_any_to_s): #<Class:0x...> */
+static void obj_any_to_s(Buf *b, const MV *v) {
+  char addr[4 + 2 * sizeof(unsigned long) + 1];
+  buf_str(b, "#<");
+  buf_str(b, obj_of(v)->cls != NULL && obj_of(v)->cls->name != NULL ? obj_of(v)->cls->name : "Object");
+  snprintf(addr, sizeof addr, ":0x%0*lx", (int)(2 * sizeof(unsigned long)), (unsigned long)(uintptr_t)ptr_of(v));
+  buf_str(b, addr);
+  buf_char(b, '>');
+}
+
+/* mruby's Kernel#inspect of an object with no inspect of its own (mrb_obj_inspect): its to_s when its class has one, else
+ * #<Class:0x... @a=1, @b=2> with its instance variables in the order they were set (the hidden ones, named without an @,
+ * left out), or the to_s form without any */
+static void obj_default_inspect(Buf *b, const MV *v) {
+  MIvar *iv, *list[64];
+  int n = 0, k, ts = user_method(v, "to_s", 0);
+  if (ts >= 0) {
+    MV r = nil_value(), s;
+    int pm;
+    call_user(&r, ts, v, NULL);
+    pm = gc_protect(&r);
+    s = to_s_string(&r);
+    gc_unprotect(pm);
+    buf_put(b, str_of(&s)->p, (size_t)str_of(&s)->len);
+    return;
+  }
+  for (iv = obj_of(v)->ivars; iv != NULL && n < 64; iv = iv->next)
+    if (iv->name[0] == '@' && iv->name[1] != '@') list[n++] = iv;
+  if (n == 0) {
+    obj_any_to_s(b, v);
+    return;
+  }
+  obj_any_to_s(b, v);
+  b->n--; /* its '>', after the instance variables */
+  for (k = n - 1; k >= 0; k--) {
+    buf_str(b, k == n - 1 ? " " : ", ");
+    buf_str(b, list[k]->name);
+    buf_char(b, '=');
+    inspect_value(b, ivar_val(list[k]));
+  }
+  buf_char(b, '>');
+}
+
 static void data_inspect(Buf *b, const MV *v) {
   const MClass *c = obj_of(v)->cls;
   long i;
@@ -6632,7 +6692,10 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
         data_inspect(b, v);
         break;
       }
-      if (id < 0) mrbbc_raise("NotImplementedError", "inspect of an instance is not lowered yet");
+      if (id < 0) {
+        obj_default_inspect(b, v);
+        break;
+      }
       call_user(&r, id, v, NULL);
       pm = gc_protect(&r); /* to_s_string may allocate */
       s = to_s_string(&r);
@@ -8879,7 +8942,10 @@ static void str_op(int op, MV *dst, const MV *a, const MV *b) {
     if (str_of(a)->enc == str_of(b)->enc) enc = str_of(a)->enc;
     else if (str_ascii_only(str_of(b))) enc = str_of(a)->enc;
     else if (str_ascii_only(str_of(a))) enc = str_of(b)->enc;
-    else raise_incompatible(str_of(a)->enc, str_of(b)->enc);
+    else {
+      raise_incompatible(str_of(a)->enc, str_of(b)->enc);
+      enc = str_of(a)->enc;
+    }
     la = str_of(a)->len;
     lb = str_of(b)->len;
     if (lb > LONG_MAX - la) mrbbc_raise("ArgumentError", "argument too big");
@@ -9331,7 +9397,12 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
      * lowered for <=> yet. */
     if (tag_of(a) != MRBBC_INT) no_method(op_method(op), a);
     if (tag_of(b) == MRBBC_INT) rc_fput(dst, int_value(int_of(a) < int_of(b) ? -1 : int_of(a) > int_of(b)));
-    else if (tag_of(b) == MRBBC_FLT) mrbbc_raise("NotImplementedError", "Integer <=> Float is not lowered yet");
+    else if (tag_of(b) == MRBBC_FLT) {
+      /* as Float <=> Integer: nil against NaN */
+      const double x = (double)int_of(a), y = flt_of(b);
+      if (y != y) rc_push_item(dst, nil_value());
+      else rc_push_item(dst, int_value(x < y ? -1 : x > y));
+    }
     else rc_fput(dst, nil_value());
     return;
   }
@@ -10602,7 +10673,7 @@ static void strcat_bytes(MStr *s, const char *p, long n, unsigned char penc, int
       if ((unsigned char)p[k] >= 0x80) break;
     if (k < n) {
       if (!str_ascii_only(s)) raise_incompatible(s->enc, penc);
-      s->enc = penc;
+      else s->enc = penc;
     }
   }
   s->ascii_len = 0; /* the String changes (str_ascii_only) */
@@ -10662,7 +10733,7 @@ void mrbbc_strcat(MV *dst, const MV *src) {
     enc = str_of(&roots[0])->enc;
     if (str_of(&roots[2])->enc != enc && !str_ascii_only(str_of(&roots[2]))) {
       if (!str_ascii_only(str_of(&roots[0]))) raise_incompatible(enc, str_of(&roots[2])->enc);
-      enc = str_of(&roots[2])->enc;
+      else enc = str_of(&roots[2])->enc;
     }
     buf_put(&b, str_of(&roots[0])->p, (size_t)str_of(&roots[0])->len);
     buf_put(&b, str_of(&roots[2])->p, (size_t)str_of(&roots[2])->len);
@@ -10751,7 +10822,8 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "MonitorMixin", "ThreadError", "UncaughtThrowError",
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
-                                                "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError"};
+                                                "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
+                                                "FloatDomainError"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -10778,6 +10850,8 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_IO_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   if (k == BC_EOF_ERROR) sup = builtin_cls(BC_IO_ERROR);
   if (k == BC_RANGE_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
+  /* a Float with no Integer (NaN or an infinity to_i, a Float past 64 bits) */
+  if (k == BC_FLOAT_DOMAIN_ERROR) sup = builtin_cls(BC_RANGE_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
   c->key = c->name = names[k];
@@ -11224,9 +11298,11 @@ static void send0_full(MV *dst, const MV *recv, int m) {
             break;
           }
           if (id < 0) {
-            char msg[256];
-            snprintf(msg, sizeof msg, "to_s of an instance of %.150s is not lowered yet", obj_of(recv)->cls->name);
-            mrbbc_raise("NotImplementedError", msg);
+            Buf b = BUF_INIT;
+            obj_any_to_s(&b, recv);
+            r = new_str_value(b.p ? b.p : "", (long)b.n);
+            buf_release(&b);
+            break;
           }
           call_user(&out, id, recv, NULL);
           r = out;
@@ -16468,7 +16544,20 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       ans = tag_of(&roots[0]) == MRBBC_BLK;
     /* a builtin method of mruby may answer true: refused, as the lowering does not run builtins by name; an instance of a
      * plain program class has Object's, Kernel's and BasicObject's only, so any other builtin name is false for it */
-    else if (builtin_name(key) && (!plain_program_object(&roots[0]) || object_method_name(key)))
+    /* Object's and Kernel's methods, which every value has; Kernel's functions are private, so only respond_to?(name, true)
+     * (defined?(puts)) answers them */
+    else if (object_method_name(key)) {
+      static const char *const kernel_functions[] = {
+          "puts", "print", "p", "pp", "raise", "fail", "format", "sprintf", "printf", "putc", "loop", "lambda", "proc",
+          "require", "require_relative", "load", "block_given?", "sleep", "rand", "srand", "catch", "throw", "exit", "exit!",
+          "abort", "gets", "warn", "Integer", "Float", "String", "Array", "Hash", "Rational", "Complex", "at_exit", "caller",
+          "binding", "eval", "system", "open", "trap", "local_variables", "global_variables", "iterator?", "__method__",
+          "initialize", "initialize_copy", "method_missing", "respond_to_missing?", NULL};
+      int m, priv = 0;
+      for (m = 0; kernel_functions[m] != NULL && !priv; m++) priv = strcmp(key, kernel_functions[m]) == 0;
+      ans = !priv || (respond_all_on && tag_of(&respond_all) != MRBBC_NIL && tag_of(&respond_all) != MRBBC_FALSE);
+    }
+    else if (builtin_name(key) && !plain_program_object(&roots[0]))
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
     /* any other name the program does not define: false */
   }
@@ -16632,6 +16721,12 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
         mrbbc_str_mut(ret, &argv[1], sym_case[t].which);
         return;
       }
+    }
+    /* round of an Integer or a Float (map(&:round)) */
+    if (method < 0 && argc == 1 && strcmp(name, "round") == 0 &&
+        (tag_of(&argv[1]) == MRBBC_INT || tag_of(&argv[1]) == MRBBC_FLT)) {
+      mrbbc_round(ret, &argv[1], 0, &argv[1]);
+      return;
     }
     if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
     mrbbc_send0(ret, &argv[1], method);
@@ -20554,7 +20649,7 @@ static __attribute__((noinline)) void append_full(MV *dst, const MV *recv, const
    * bytes of its own is incompatible (String#<< as CRuby's rb_str_append checks it) */
   if (!integer && n > 0 && str_of(&roots[1])->enc != s->enc && !str_ascii_only(str_of(&roots[1]))) {
     if (!str_ascii_only(s)) raise_incompatible(s->enc, str_of(&roots[1])->enc);
-    s->enc = str_of(&roots[1])->enc;
+    else s->enc = str_of(&roots[1])->enc;
   }
   if (n > LONG_MAX - s->len) mrbbc_raise("ArgumentError", "argument too big");
   str_reserve(s, (size_t)(s->len + n) + 1);
@@ -20592,7 +20687,7 @@ static void join_enc_piece(JoinEnc *je, const MStr *piece) {
   if (!piece_hi) return;
   if (piece->enc != je->enc) {
     if (je->hi) raise_incompatible(je->enc, piece->enc);
-    je->enc = piece->enc;
+    else je->enc = piece->enc;
   }
   je->hi = 1;
 }
@@ -29775,6 +29870,28 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       rc_fput(dst, val);
       gc_unprotect(mark);
       return;
+    }
+    case MRBBC_CX_REMOVE_CONST: {
+      /* remove_const(name) of a class or module: the value of the constant it held, now gone; NameError when it holds none */
+      MConst **pp;
+      const char *key;
+      long sym;
+      char msg[300];
+      if (tag_of(recv) != MRBBC_CLS) no_method("remove_const", recv);
+      arity_range(nargs, 1, 1);
+      key = name_cstr(&args[0], buf, sizeof buf);
+      sym = intern_lookup(key);
+      for (pp = &cls_of(recv)->consts; sym >= 0 && *pp != NULL; pp = &(*pp)->next) {
+        if ((long)(*pp)->sym == sym) {
+          check_mutable(recv);
+          rc_push_item(dst, (*pp)->val);
+          *pp = (*pp)->next;
+          meth_epoch++; /* the constant caches */
+          return;
+        }
+      }
+      snprintf(msg, sizeof msg, "constant %s::%s not defined", cls_of(recv)->name, key);
+      mrbbc_raise("NameError", msg);
     }
     case MRBBC_CX_REMOVE_IVAR: {
       /* remove_instance_variable(name): the value of the removed variable; NameError when it is not set */
