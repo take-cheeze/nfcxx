@@ -33,12 +33,12 @@ qbe=${QBE:-$root/build/qbe/qbe}
 command -v "${CC:-cc}" >/dev/null 2>&1 || skip "no C compiler (${CC:-cc})"
 command -v "${CXX:-c++}" >/dev/null 2>&1 || [ -x "$root/build/mrbbc/mrbbc_lower" ] || skip "no C++ compiler for mrbbc_lower (${CXX:-c++})"
 command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libuv || skip "no libuv development files (pkg-config libuv; e.g. apt install libuv1-dev pkg-config)"
-[ -f "${MRBBC_ONIGMO_TAR:-$root/3rd/mruby-onig-regexp/onigmo-6.2.0.tar.gz}" ] || [ -f "${MRBBC_ONIGMO_DIR:-$root/build/mrbbc-onigmo}/onigmo-6.2.0/.libs/libonigmo.a" ] ||
-  skip "no Onigmo (git submodule update --init 3rd/mruby-onig-regexp)"
+[ -f "${MRBBC_NARAKU_SRC:-$root/3rd/naraku}/Makefile" ] || [ -f "${MRBBC_NARAKU_DIR:-$root/build/mrbbc-naraku}/naraku/build/libnaraku.a" ] ||
+  skip "no Naraku (git submodule update --init 3rd/naraku)"
 command -v bundle >/dev/null 2>&1 || skip "no bundler (gem install bundler, then bundle install)"
 (cd "$root" && bundle check >/dev/null 2>&1) || skip "the Gemfile's gems are not installed (bundle install)"
 
-bash "$root/tests/mrbbc/runtime/onigmo.sh" >/dev/null || skip "the Onigmo build failed (see build/mrbbc-onigmo)"
+bash "$root/tests/mrbbc/runtime/naraku.sh" >/dev/null || skip "the Naraku build failed (see build/mrbbc-naraku)"
 echo "setup-mrbbc-scripts: building the compiled helpers (about a minute)"
 if ! (cd "$root" && bundle exec "$ruby" scripts/setup-mrbbc-scripts.rb --all); then
   echo "setup-mrbbc-scripts: the build failed (above); the driver runs its Ruby helpers" >&2

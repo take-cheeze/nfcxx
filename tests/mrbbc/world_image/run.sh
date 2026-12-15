@@ -41,7 +41,7 @@ X=$work/nfcast-rb
 export MRBBC_LOWER=$work/lower NFCAST_RB=$X MRBBC_WORLD_CACHE=$work/cache
 unset MRBBC_WORLD_DUMP MRBBC_WORLD_DUMP_AT MRBBC_WORLD_IMAGE MRBBC_WORLD_RESTORE MRBBC_WORLD_RESTORE_PROGRAM \
   MRBBC_WORLD_IMAGE_PROGRAM MRBBC_GC_THRESHOLD NFCAST_RB_TIER NFCAST_RB_SO NFCAST_RB_SO_AFTER
-onig_out=$("$rt/onigmo.sh") || exit 1
+onig_out=$("$rt/naraku.sh") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 image="$root/scripts/mrbbc-world-image.rb"

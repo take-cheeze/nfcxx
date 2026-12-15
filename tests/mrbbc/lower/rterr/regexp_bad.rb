@@ -1,2 +1,2 @@
-# An invalid pattern raises RegexpError with mruby's message.
+# An invalid pattern raises RegexpError with Naraku's message (regexp_bad.want).
 Regexp.new("(")
