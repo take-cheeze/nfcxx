@@ -1347,7 +1347,8 @@ calls (`tests/pathb-borrow/summaries/loaded_*.ir`, `tests/pathb-borrow/members/b
   stored there, so a getter of a member bound to a local gives that local's address, and its use after the local's
   scope is `use-after-scope`. A pointer member of a union is a loaded source too: a scalar stored over it leaves the
   caller's pointer unknown.
-- A copy constructor copies the pointers: `(into K OFF (loaded J OFF))` for each pointer member.
+- A copy constructor copies the pointers: `(into K OFF (loaded J OFF))` for each pointer member. A container's
+  `begin()` copies those of the iterator it holds at byte BASE: `(into K OFF (loaded J BASE+OFF))`.
 - A constructor binds a member to an argument: `(into K OFF (from-arg J OFF2 KIND))`, the address of byte OFF2 of
   argument J. The caller lends that place (an implicit loan, as for a returned alias) for as long as the object holds
   the pointer: a write to the place while the object is still used is `loan-conflict`, as is an exclusive binding
@@ -1357,21 +1358,25 @@ calls (`tests/pathb-borrow/summaries/loaded_*.ir`, `tests/pathb-borrow/members/b
 In the body, the object a loaded source points to is an address-only region named `*%N@OFF`: the pointer stored at
 the source on entry is its loan, and a store or a call that writes those bytes replaces it. A returned pointer that
 still carries the loan is the stored pointer, moved within its object; any other is `contract-return-mismatch`. The
-body may not access the object (`contract-address-only`), since the summary grants no access there. On every return,
+body may not access the object (`contract-address-only`), since the summary grants no access there. Passed on to
+another loaded source, the loan stays as it is: only which object it names is checked. On every return,
 the pointer at an into effect's destination must be the one it names (`contract-into-mismatch`), and storing it there
 is not `contract-escape`. An init argument's reference members may be stored, to what its into effects name; those of
 any other argument region are never rebound.
 
 Summary inference tries a loaded result for each pointer member of each argument, after the from-arg and owned
 sources. It tries into effects for a function returning no pointer whose body does not verify otherwise: every
-pointer member copied from another argument of the same type (an iterator's copy constructor), then every member
+pointer member copied from another argument of the same type, or from an object of that type within one (an
+iterator's copy constructor, `deque::begin()`), then every member
 whose pointee is the type of exactly one other argument bound to it (a constructor). It also offers `external` for a
 struct pointee, so a function that stores its argument into an external field (`Value::object(Tag, GCObject *)`)
 takes that argument as external memory. That argument is blamed alone before others the same store makes fail (the
 result it is copied into).
 
 Not covered: a constructor that binds a pointer member to an element (`It(int *p) : cur(p)`): its width is the
-element's, not the array's; and an into effect of an owned source is trusted at calls only.
+element's, not the array's; and an into effect of an owned source is trusted at calls only. A constructor that leaves
+a member uninitialized (an implicit one, for a struct with an `int` and a member with a constructor) gets a `write`
+summary, not `init`, so its caller must initialize the object first (`Range r{3, It()}` does).
 
 ### External fields
 

@@ -3005,7 +3005,11 @@ class LocalLifetime
   # external and owned memory stay so, a pointer into a local array becomes its ranged view (see ranged), and an
   # unknown pointer stays unknown. Any other local pointer is refused, as pointer arithmetic on it is.
   def moved(p)
-    p == 'unknown' ? p : ranged(p)
+    return p if p == 'unknown'
+    # A loaded region's loan (contract_regions): nothing accesses the object, and only which object it is is checked,
+    # so the pointer stays as it is.
+    return p if @loaded_regions.key?(storage(p).to_s)
+    ranged(p)
   end
 
   # The loan a call creates for a returned alias whose source is a local place: named by call-borrow, or implicit.
@@ -3710,16 +3714,20 @@ class SummaryInference
       return form if form
     end
     unless bh(ret) == 'ptr'
-      # A copy of pointer members from one argument into another of the same type (an iterator's copy constructor):
-      # each pointer the source held on entry, (into K OFF (loaded J OFF)).
+      # A copy of pointer members from one argument, or an object of the same type within it, into another (an
+      # iterator's copy constructor, a container's begin()): each pointer the source held on entry, (into K OFF (loaded
+      # J BASE+OFF)).
       slots.each_with_index do |(_r, ty, desc, kind), k|
         next unless desc && kind != 'readonly' && kind != 'byval'
         offs = @layouts.loaded_pointers(ty).keys.sort
-        next if offs.empty? || offs.length > LOADED_CANDIDATES
-        slots.each_with_index do |(_r2, ty2, desc2, kind2), j|
-          next unless j != k && desc2 && kind2 != 'byval' && kind2 != 'sret' && same_type?(ty, ty2)
-          form = search_modes(f, name, ret, slots, nil, [], offs.map { |o| [k, o, j, ['loaded', j.to_s, o.to_s]] })
-          return form if form
+        tkey = bh(ty) == 'struct' ? @layouts.key(ty) : nil
+        next if offs.empty? || offs.length > LOADED_CANDIDATES || tkey.nil?
+        slots.each_with_index do |(_r2, _ty2, desc2, kind2), j|
+          next unless j != k && desc2 && kind2 != 'byval' && kind2 != 'sret' && desc2[:objects]
+          desc2[:objects].select { |_o, key| key == tkey }.map(&:first).uniq.first(LOADED_CANDIDATES).each do |base|
+            form = search_modes(f, name, ret, slots, nil, [], offs.map { |o| [k, o, j, ['loaded', j.to_s, (base + o).to_s]] })
+            return form if form
+          end
         end
       end
       # A constructor binding pointer members (reference members) to its arguments: each member whose pointee is the
