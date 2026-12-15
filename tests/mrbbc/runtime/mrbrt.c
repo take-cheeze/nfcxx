@@ -13446,14 +13446,15 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
   if (tag_of(recv) != MRBBC_CLS) {
     no_method(which == MRBBC_S_META_ALIAS ? "alias_method" :
               which == MRBBC_S_META_MODULE_FUNC ? "module_function" :
-              which == MRBBC_S_META_REMOVE ? "remove_method" : "private_class_method", recv);
+              which == MRBBC_S_META_REMOVE ? "remove_method" :
+              which == MRBBC_S_META_UNDEF ? "undef_method" : "private_class_method", recv);
   }
   c = cls_of(recv);
   if (which == MRBBC_S_META_MODULE_FUNC) {
     if (!c->is_module) no_method("module_function", recv);
     check_mutable(recv);
   }
-  if (which == MRBBC_S_META_PRIVATE_CLASS || which == MRBBC_S_META_REMOVE) {
+  if (which == MRBBC_S_META_PRIVATE_CLASS || which == MRBBC_S_META_REMOVE || which == MRBBC_S_META_UNDEF) {
     MV owner = *recv;
     check_mutable(&owner);
   }
@@ -13509,6 +13510,20 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
         snprintf(message, sizeof message, "method '%s' not defined in %s", name, c->name);
         mrbbc_raise("NameError", message);
       }
+      continue;
+    }
+    if (which == MRBBC_S_META_UNDEF) {
+      const char *name;
+      char held[256];
+      const MDef *found;
+      name = name_cstr(&argv[k], held, sizeof held);
+      found = find_chain(c, name, NULL, &buf);
+      if (found == NULL || found->id < 0) {
+        char message[512];
+        snprintf(message, sizeof message, "undefined method '%s' for class %s", name, c->name);
+        mrbbc_raise("NameError", message);
+      }
+      add_def(&c->defs, persist_name(name), -1, 0, 0, 0);
       continue;
     }
     /* private_class_method works on the singleton methods (the class methods): an inherited one is copied locally */
@@ -17197,7 +17212,10 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       buf_release(&b);
       mrbbc_raise("TypeError", msg);
     }
-    ans = find_chain(from, key, &where, &buf) != NULL;
+    {
+      const MDef *found_m = find_chain(from, key, &where, &buf);
+      ans = found_m != NULL && found_m->id >= 0;
+    }
     /* an object also answers its own singleton methods (def obj.name, define_singleton_method) */
     if (!ans && tag_of(&roots[0]) == MRBBC_OBJ) ans = find_def(obj_sdefs(obj_of(&roots[0])), key, &buf) != NULL;
     /* a class or module also answers its singleton methods (its own and its superclasses') */
@@ -20574,6 +20592,54 @@ void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk
   rc_fput(&roots[5], roots[1]);  /* argv[1]: the key; argv[0] (roots[4]) is the block's self */
   mrbbc_yield(&roots[3], &roots[0], &roots[4], 1);
   rc_fput(dst, roots[3]);
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_hash_merge_blk(MV *dst, const MV *recv, const MV *other, const MV *blk, int bang) {
+  MV roots[8], val;
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(recv) != MRBBC_HASH) mrbbc_no_method(recv, bang ? "merge!" : "merge");
+  if (tag_of(other) != MRBBC_HASH) mrbbc_raise("NotImplementedError", "Hash#merge of a non-Hash is not lowered yet");
+  if (bang) {
+    MV r = *recv;
+    check_mutable(&r);
+  }
+  mrbbc_gc_enter(&frame, roots, 8);
+  rc_push_item(&roots[0], *recv);
+  rc_push_item(&roots[1], *other);
+  rc_push_item(&roots[3], *blk);
+  if (bang) {
+    rc_push_item(&roots[2], roots[0]);
+  } else {
+    mrbbc_hash_new(&roots[2], hash_of(&roots[0])->len);
+    rc_set_item(&hash_of(&roots[2])->dflt, hash_of(&roots[0])->dflt);
+    rc_set_item(&hash_of(&roots[2])->dflt_val, hash_of(&roots[0])->dflt_val);
+    hash_of(&roots[2])->has_dflt = hash_of(&roots[0])->has_dflt;
+    hash_of(&roots[2])->cls = hash_of(&roots[0])->cls;
+    for (i = 0; i < hash_of(&roots[0])->len; i++) {
+      rc_push_item(&roots[5], hash_of(&roots[0])->keys[i]);
+      mrbbc_hash_set(&roots[2], &roots[5], &hash_of(&roots[0])->vals[i]);
+    }
+  }
+  for (i = 0; i < hash_of(&roots[1])->len; i++) {
+    long pos;
+    rc_push_item(&roots[5], hash_of(&roots[1])->keys[i]);
+    rc_push_item(&roots[7], hash_of(&roots[1])->vals[i]);
+    pos = hash_index(hash_of(&roots[2]), &roots[5]);
+    if (pos >= 0) {
+      rc_push_item(&roots[4], roots[3]);
+      rc_push_item(&roots[6], hash_of(&roots[2])->vals[pos]);
+      val = nil_value();
+      mrbbc_blk_call(&val, &roots[4], 3);
+      if (mrbbc_unwinding()) break;
+      rc_push_item(&roots[7], val);
+      mrbbc_hash_set(&roots[2], &roots[5], &roots[7]);
+    } else {
+      mrbbc_hash_set(&roots[2], &roots[5], &roots[7]);
+    }
+  }
+  rc_push_item(dst, roots[2]);
   mrbbc_gc_leave(&frame);
 }
 
