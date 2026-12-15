@@ -402,7 +402,8 @@ is derived from a loan of such a slot. Ranged pointers have these rules:
 - At a CFG join, different offsets from one array base widen to that base's ranged pointer. A
   pointer advanced in a loop, such as the iterators of a range-based `for`, therefore converges.
 
-Comparing pointers (`eq`, `ne`, `lt.u`, `le.u`, `gt.u`, `ge.u`) is allowed and yields no provenance.
+Comparing pointers (`eq`, `ne`, `lt.u`, `le.u`, `gt.u`, `ge.u`) is allowed and yields no provenance, and so is
+their element distance (`pdiff A B SIZE`), which reads no memory either (`tests/pathb-borrow/emitted/pdiff_*.cpp`).
 `(bounds IDX N)` evaluates its operands. The checker assumes a dynamic index stays inside its
 array: it proves temporal safety, not bounds. Path B's runtime `bounds` checks cover subscripts of
 arrays of known length, but not pointers advanced by other arithmetic. Pointer arithmetic on

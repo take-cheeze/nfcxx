@@ -2481,6 +2481,14 @@ class LocalLifetime
       # trap on NaN or an out-of-range value; a trap is not a memory access, so it is not modeled here.
       allowed = %w[wadd wsub wmul wneg cadd csub cmul cdiv crem cshl cshr wshl cneg and or xor not eq ne lt.s lt.u le.s le.u gt.s gt.u ge.s ge.u
                    fadd fsub fmul fdiv fneg lt.f le.f gt.f ge.f iconv cf2i i2f u2f fconv]
+      if bh(x) == 'pdiff'
+        # (pdiff A B SIZE): the element distance of two pointers. Like a comparison it reads no memory, and its result
+        # is an integer with no provenance; the operands are uses of the pointers (their loans must be live then).
+        raise BadIR, 'pdiff form' unless x.length == 4
+        x[1, 2].each { |v| value(v, state) }
+        raise BorrowRefused, 'pdiff size carries pointer provenance' unless value(x[3], state).empty?
+        return []
+      end
       raise BorrowRefused, "expression #{bh(x)}" unless allowed.include?(bh(x))
       # Comparing addresses reads no memory and its result has no provenance.
       if bh(x[1]) == 'ptr' && %w[eq ne lt.u le.u gt.u ge.u].include?(bh(x))
