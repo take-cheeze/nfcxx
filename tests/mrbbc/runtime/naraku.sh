@@ -14,7 +14,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 dir=${1:-${MRBBC_NARAKU_DIR:-$root/build/mrbbc-naraku}}
 src=${MRBBC_NARAKU_SRC:-$root/3rd/naraku}
 tree=$dir/naraku
-if [ ! -f "$tree/build/libnaraku.a" ]; then
+if [ ! -f "$tree/build/libnaraku.a" ] || [ ! -d "$tree/include/naraku" ]; then
   rm -rf "$tree"
   mkdir -p "$tree"
   tar -C "$src" --exclude=.git --exclude=build -cf - . | tar -C "$tree" -xf -
