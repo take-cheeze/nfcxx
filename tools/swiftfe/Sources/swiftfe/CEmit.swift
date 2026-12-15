@@ -104,19 +104,29 @@ enum CEmit {
     }
     """
 
-  static let preludeARC = """
+  /// The holder-count helpers, a copy of tools/common/nfc_rc.h (the PHP runtime includes that file; the emitted C must
+  /// stay self-contained for emit-c and the browser). tests/run.sh checks that the two match.
+  static let preludeSharedRC = """
+    static __attribute__((unused)) inline void nfc_rc_retain(int64_t *rc) { ++*rc; }
+    static __attribute__((unused)) inline int nfc_rc_release(int64_t *rc) {
+      if (*rc <= 0) return 0;
+      return --*rc == 0;
+    }
+    """
+
+  static let preludeARC = preludeSharedRC + """
     typedef struct sw_obj {
       int64_t rc;
       void (*destroy)(void *);
     } sw_obj;
     static __attribute__((unused)) void *sw_retain(void *p) {
-      if (p) ((sw_obj *)p)->rc++;
+      if (p) nfc_rc_retain(&((sw_obj *)p)->rc);
       return p;
     }
     static __attribute__((unused)) void sw_release(void *p) {
       if (!p) return;
       sw_obj *o = p;
-      if (--o->rc == 0) {
+      if (nfc_rc_release(&o->rc)) {
         o->rc = 1;  // deinit may retain and release self; the count must not reach 0 again
         o->destroy(p);
       }
