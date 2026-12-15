@@ -63,14 +63,24 @@ Dir.mktmpdir('mrbbc-range-slices') do |dir|
     out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
     raise "Range membership layout=#{value}: #{out.inspect} #{err}" unless status.success? && err.empty? && out == want
     checks += 1
-    { 'string' => '("a".."z")', 'float' => '(1.0..2.0)', 'constructor' => 'Range.new(1, 2)',
-      'subclass' => 'class RangeChild < Range; end',
+    # Ranges of Strings and Floats: CRuby's answers
+    others = File.join(dir, 'others.rb')
+    File.write(others, <<~'RUBY_SOURCE')
+      puts [("a".."z"), (1.0..2.0), ("a"..."c")].inspect
+      puts [("a".."c").to_a, ("a".."z").size, ("y".."ab").to_a, ("a"..."c").include?("b"), ("a".."c") === "bb"].inspect
+      puts [(1.0..2.0).include?(1.5), (1.0..2.0).min, (1.0...2.0).cover?(2.0)].inspect
+    RUBY_SOURCE
+    want, = Open3.capture2(RbConfig.ruby, others)
+    exe = ScriptWorldMrbbcBuild.build(sources: [others], output: File.join(dir, "others-#{value}"), value: value)
+    out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
+    raise "Range of other bounds layout=#{value}: #{out.inspect}, want #{want.inspect} #{err}" unless status.success? && err.empty? && out == want
+    checks += 1
+    # still refused: Range.new and a subclass of Range (NotImplementedError), and a bound past the 64-bit range (RangeError)
+    { 'constructor' => 'Range.new(1, 2)', 'subclass' => 'class RangeChild < Range; end',
       'min_begin' => '"abcd"[(-9223372036854775808)..2]',
-      'min_end' => '[0, 1][0..(-9223372036854775808)]',
-      'enumeration' => '("a".."c").to_a' }.each do |name, body|
+      'min_end' => '[0, 1][0..(-9223372036854775808)]' }.each do |name, body|
       test = File.join(dir, "#{name}.rb")
       File.write(test, body + "\n")
-      # `to_a` compiles for any receiver and dispatches at run time; a Range of Strings is not lowered, so ("a".."c").to_a raises
       exe = ScriptWorldMrbbcBuild.build(sources: [test], output: File.join(dir, "#{name}-#{value}"), value: value)
       out, err, status = Open3.capture3({ 'MRBBC_GC_THRESHOLD' => '1' }, exe)
       raise "Range #{name}: #{out.inspect} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?(name.start_with?('min_') ? '(RangeError)' : '(NotImplementedError)')
