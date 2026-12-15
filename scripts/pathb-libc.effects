@@ -62,6 +62,9 @@
 (call-effects "__cxa_guard_acquire" (returns int) (nothrow) (noescape) (closed) (args (external unsigned_long)))
 (call-effects "__cxa_guard_release" (returns void) (nothrow) (noescape) (closed) (args (external unsigned_long)))
 (call-effects "__cxa_guard_abort" (returns void) (nothrow) (noescape) (closed) (args (external unsigned_long)))
+; A static object's destructor registered for exit: the function, the object (a global) and the module handle are
+; external, and the destructor runs at exit on globals only (open). A local's address is not accepted.
+(call-effects "__cxa_atexit" (returns int) (nothrow) (noescape) (open) (args (external void) (external void) (external void)))
 ; The dynamic loader: dlopen reads the path and runs the library's constructors (open: globals only), and its handle,
 ; dlsym's symbol address and dlerror's message are external memory. dlsym reads the name.
 (call-effects "dlopen" (returns (ptr void) (external)) (nothrow) (noescape) (open) (args (cstr char) (value int)))

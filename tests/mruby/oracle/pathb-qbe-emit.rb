@@ -666,7 +666,7 @@ class BorrowCallEffects
       args = f[6].drop(1)
       args.each do |arg|
         unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr counted counted-init counted-write external].include?(arg[0]) &&
-               arg.length == (%w[counted counted-init counted-write].include?(arg[0]) ? 3 : 2)
+               (%w[counted counted-init counted-write].include?(arg[0]) ? [3, 4] : [2]).include?(arg.length)
           raise bad, 'call argument effect form'
         end
         ty = arg[1]
@@ -693,13 +693,15 @@ class BorrowCallEffects
       # A counted argument names the value argument that holds its element count, which must be an integer value.
       args = args.each_with_index.map do |arg, i|
         next arg unless %w[counted counted-init counted-write].include?(arg[0])
-        index = layouts.number(arg[2])
-        count = args[index]
-        unless count && index != i && count[0] == 'value' &&
-               %w[int unsigned_int long unsigned_long long_long unsigned_long_long].include?(count[1])
-          raise refused, 'counted effects require an integer value argument for the count'
+        indices = arg.drop(2).map { |k| layouts.number(k) }
+        indices.each do |index|
+          count = args[index]
+          unless count && index != i && count[0] == 'value' &&
+                 %w[int unsigned_int long unsigned_long long_long unsigned_long_long].include?(count[1])
+            raise refused, 'counted effects require an integer value argument for the count'
+          end
         end
-        [arg[0], arg[1], index]
+        [arg[0], arg[1], *indices]
       end
       # A source of a returned pointer, or of a pointer an argument holds after the call (into, below): (from-arg K OFF
       # KIND) is a range of argument K; (owned K KIND) is memory argument K owns (see below), and its KIND may be addr, a

@@ -488,7 +488,7 @@ class BorrowCallEffects
     raise refused, 'variadic calls cannot return aliases' if variadic && (alias_result || !into_forms.empty? || !uses_forms.empty?)
     args.each do |arg|
       unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr counted counted-init counted-write external].include?(arg[0]) &&
-             arg.length == (COUNTED_MODES.include?(arg[0]) ? 3 : 2)
+             (COUNTED_MODES.include?(arg[0]) ? [3, 4] : [2]).include?(arg.length)
         raise bad, 'call argument effect form'
       end
       ty = arg[1]
@@ -513,15 +513,18 @@ class BorrowCallEffects
         layouts.field_type(ty, [])
       end
     end
-    # A counted argument names the value argument that holds its element count, which must be an integer value.
+    # A counted argument names the value argument that holds its element count, which must be an integer value, or
+    # two whose product is the count ((counted T K M): fread's and fwrite's size and number of items).
     args = args.each_with_index.map do |arg, i|
       next arg unless COUNTED_MODES.include?(arg[0])
-      index = layouts.number(arg[2])
-      count = args[index]
-      unless count && index != i && count[0] == 'value' && STRING_COUNTS.include?(count[1])
-        raise refused, 'counted effects require an integer value argument for the count'
+      indices = arg.drop(2).map { |k| layouts.number(k) }
+      indices.each do |index|
+        count = args[index]
+        unless count && index != i && count[0] == 'value' && STRING_COUNTS.include?(count[1])
+          raise refused, 'counted effects require an integer value argument for the count'
+        end
       end
-      [arg[0], arg[1], index]
+      [arg[0], arg[1], *indices]
     end
     # A source of a returned pointer, or of a pointer an argument holds after the call (into, below): (from-arg K OFF
     # KIND) is a range of argument K; (owned K KIND) is memory argument K owns (see below), and its KIND may be addr, a
@@ -2881,7 +2884,8 @@ class LocalLifetime
       # its extent, as does a string. The extent is then conservative: any byte of it that is not initialized may be
       # the one the callee reads, so the call is refused rather than reported as an error.
       counted = BorrowCallEffects::COUNTED_MODES.include?(mode)
-      count = counted ? constant_count(args[summary[:args][i][2]]) : nil
+      counts = counted ? summary[:args][i].drop(2).map { |k| constant_count(args[k]) } : []
+      count = counted && counts.none?(&:nil?) ? counts.inject(:*) : nil
       unknown_extent = mode == 'cstr' || (counted && count.nil?)
       places = origins.map do |p|
         root, off, own = address(p)
@@ -3896,6 +3900,19 @@ class SummaryInference
             form = search_modes(f, name, ret, slots, nil, [], offs.map { |o| [k, o, j, ['loaded', j.to_s, (base + o).to_s]] })
             return form if form
           end
+        end
+      end
+      # A swap of two objects of one type (a container's _M_swap_data): each takes the pointer members the other held
+      # on entry, (into K OFF (loaded J OFF)) and (into J OFF (loaded K OFF)).
+      slots.each_with_index do |(_r, ty, desc, kind), k|
+        next unless desc && kind != 'readonly' && kind != 'byval' && kind != 'sret' && bh(ty) == 'struct'
+        offs = @layouts.loaded_pointers(ty).keys.sort
+        next if offs.empty? || offs.length > LOADED_CANDIDATES
+        slots.each_with_index do |(_r2, ty2, desc2, kind2), j|
+          next unless j > k && desc2 && kind2 != 'readonly' && kind2 != 'byval' && kind2 != 'sret' && same_type?(ty, ty2)
+          swap = offs.map { |o| [k, o, j, ['loaded', j.to_s, o.to_s]] } + offs.map { |o| [j, o, k, ['loaded', k.to_s, o.to_s]] }
+          form = search_modes(f, name, ret, slots, nil, [], swap)
+          return form if form
         end
       end
       # A constructor binding pointer members (reference members) to its arguments: each member whose pointee is the

@@ -797,11 +797,14 @@ summary.
 A summary in an `--effects` file that the module cannot state, such as one over a `long double` in a module that
 never uses that type, is dropped. A call the module makes to such a function is refused at the call, as it would be
 with no file; a malformed file is still an error. A function that keeps a pointer (`pthread_create`), or takes one the
-contract forms cannot bound (`fwrite`'s `size * n` bytes, `strtol`'s end pointer), has no summary. `time` writes
+contract forms cannot bound (`strtol`'s end pointer), has no summary. `fread` and `fwrite` count `size * n` bytes
+with `(counted-write T K M)` and `(counted T K M)` (see "Counted writes"). `time` writes
 through its argument unless it is null, so its argument is `(external long)`: a global or null is accepted, a local's
 address is not. A null pointer constant passes the memory-argument ABI check as a pointer. `exit` runs atexit
 handlers and static destructors, which reach only globals, so its summary is open. The guards of a function-local
-static (`__cxa_guard_acquire`, `__cxa_guard_release`, `__cxa_guard_abort`) take the guard, a global. In the dynamic
+static (`__cxa_guard_acquire`, `__cxa_guard_release`, `__cxa_guard_abort`) take the guard, a global. `__cxa_atexit`
+registers a static object's destructor: the function, the object and the module handle must be external memory (a
+local's address is refused), and the summary is open, as the destructor runs at exit on globals. In the dynamic
 loader, `dlopen`, `dlsym`, `dlerror` and `dlclose` are open (`dlopen` runs the library's constructors), and their
 handles, symbol addresses and messages are external memory. `pathb-libc.effects` also describes scalar process and descriptor calls (`kill`, `getuid`, `close`, `dup2`),
 the `<ctype.h>` classifications and case mappings (which read the locale's constant tables, external memory),
@@ -977,7 +980,9 @@ Two argument effects describe bytes written through a pointer whose extent is th
 | `(counted-init T K)` | exactly `n` elements of `T`, `n` being the value of argument `K` (`memcpy`, `memmove`, `memset`). |
 | `(counted-write T K)` | at most `n` elements, a prefix the checker does not know (`snprintf`, `read`). |
 
-`T` is a one-byte character type and `K` an integer `value` argument, as for `counted`. The extent is the one a `counted`
+`T` is a one-byte character type and `K` an integer `value` argument, as for `counted`. Any of the three counted
+forms may name two count arguments, `(counted T K M)`: the count is their product (`fread` writes at most `size * n`
+bytes, `fwrite` reads exactly that many). It is constant when both arguments are; otherwise it is dynamic. The extent is the one a `counted`
 read has: a constant count covers `n * sizeof(T)` bytes, which must lie within the object (a count past it is refused,
 `counted_init_overrun_refused.ir`), and a dynamic count covers the rest of the object or loan from the pointer. Every byte
 of the extent must allow a write: it must be live (`use-after-scope`), no active loan may overlap it (`loan-conflict`),
@@ -1389,7 +1394,10 @@ iterator's copy constructor, `deque::begin()`), then every member
 whose pointee is the type of exactly one other argument bound to it (a constructor). It also offers `external` for a
 struct pointee, so a function that stores its argument into an external field (`Value::object(Tag, GCObject *)`)
 takes that argument as external memory. That argument is blamed alone before others the same store makes fail (the
-result it is copied into). When the only errors left are `contract-into-mismatch`, the into effects whose destination
+result it is copied into). For two writable arguments of one struct type, it tries a swap: each
+takes the pointer members the other held on entry (`_Vector_impl_data::_M_swap_data`, `vector::swap`). The write to
+both arguments invalidates every pointer taken into either before the call, so the swapped owners cannot leave one
+behind. When the only errors left are `contract-into-mismatch`, the into effects whose destination
 held another pointer at a return are dropped and the rest tried again. A move constructor, for example, copies one
 member from its source and resets another. Those errors blame no argument's mode.
 
