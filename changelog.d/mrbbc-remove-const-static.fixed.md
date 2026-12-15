@@ -1,0 +1,1 @@
+- mrbbc: `remove_const` finds and removes a constant held in a class body's static data.
