@@ -1,6 +1,6 @@
 (ir-module "rodata" (layout (pointer 8) (int 4)))
 ; A body that reads a string literal through a cstr argument still has a closed summary: constant data is no hidden
-; state. A writable global named the same way is external memory, and leaves its reader without a summary.
+; state. A writable global named the same way is external memory: its reader gets an open summary.
 (call-effects "strlen" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char)))
 (data "lit" (const (array 4 (const char))) (string "abc\000"))
 (data "buf" (array 4 char) (string "abc\000"))
