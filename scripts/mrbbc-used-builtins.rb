@@ -67,11 +67,24 @@ rt = ARGV[1] || File.expand_path('../tests/mrbbc/runtime', __dir__)
 
 used = Hash.new { |h, k| h[k] = [] }
 dynamic = {}
-ir.scan(/\(call \S+ &"(mrbbc_[a-z0-9_]+)" /) do
+nb_send0_forward = /\(function "mrbbc_find_and_call_nb" .*?\(let %19 long \(cshr long %0 \(const int 12\)\)\)\s*\(eval \(call void &"mrbbc_send0" %2 %2 %19\)\)/m
+ir_for_scan = ir.sub(nb_send0_forward) { |m| m.sub('(call void &"mrbbc_send0" %2 %2 %19)', '(nop)') }
+ir_for_scan.scan(/\(call \S+ &"(mrbbc_[a-z0-9_]+)" /) do
   name = Regexp.last_match(1)
+  if name == 'mrbbc_find_and_call_nb' && ir_for_scan != ir
+    args, = split_args(ir_for_scan, Regexp.last_match.begin(0), ' ')
+    meta = args[3]
+    if meta =~ /\A\(const (?:int|long) (-?\d+)\)\z/
+      m = Regexp.last_match(1).to_i
+      used['mrbbc_send0'] << (m >> 12) if (m & 2048) != 0
+    else
+      dynamic['mrbbc_send0'] = true
+    end
+    next
+  end
   next unless DISPATCHERS.key?(name)
 
-  args, = split_args(ir, Regexp.last_match.begin(0), ' ')
+  args, = split_args(ir_for_scan, Regexp.last_match.begin(0), ' ')
   arg = args[DISPATCHERS[name][0] + 3] # after call, the type and the callee
   if arg =~ /\A\(const (?:int|long) (-?\d+)\)\z/
     used[name] << Regexp.last_match(1).to_i
@@ -133,3 +146,20 @@ DISPATCHERS.each do |name, (_, macro)|
   body = codes.empty? ? '0' : codes.map { |c| "(c) == #{c}" }.join(' || ')
   puts "#define MRBBC_USED_#{macro}(c) (#{body})"
 end
+
+pow_used = ir.include?('"**\\000"')
+mod_used = ir.include?('"%\\000"')
+ir.scan(/\(call \S+ &"mrbbc_binop(?:_at)?" /) do
+  args, = split_args(ir, Regexp.last_match.begin(0), ' ')
+  op_arg = args[3]
+  if op_arg !~ /\A\(const (?:int|long) (-?\d+)\)\z/
+    pow_used = true
+    mod_used = true
+    break
+  end
+  code = Regexp.last_match(1).to_i
+  pow_used = true if code == 10
+  mod_used = true if code == 11
+end
+puts "#define MRBBC_USED_POW #{pow_used ? 1 : 0}"
+puts "#define MRBBC_USED_MOD #{mod_used ? 1 : 0}"

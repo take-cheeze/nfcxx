@@ -20,6 +20,11 @@ if [ ! -f "$tree/.libs/libonigmo.a" ]; then
   rm -rf "$tree"
   mkdir -p "$dir"
   gzip -dc "$tar_gz" | tar -xf - -C "$dir"
+  # st_foreach calls its callback with four arguments (st.c's st_general_foreach); regparse.c's take three, a signature
+  # mismatch that traps on wasm (a named group's regexp, at its compile or free). They take the fourth.
+  sed -i -E 's/^(i_(print_name_entry|free_name_entry|names|renumber_name)\(UChar\* key( ARG_UNUSED)?, NameEntry\* e, [A-Za-z]+\* (arg|map)( ARG_UNUSED)?)\)$/\1, int error_p ARG_UNUSED)/' \
+    "$tree/regparse.c"
+  [ "$(grep -c '^i_[a-z_]*(.*int error_p ARG_UNUSED)$' "$tree/regparse.c")" = 4 ] || { echo "onigmo: regparse.c's st_foreach callbacks did not patch" >&2; exit 1; }
   if [ "${MRBBC_ONIGMO_NO_UNICODE_PROPERTIES:-0}" = 1 ]; then
     sed -i -e 's|^#define USE_UNICODE_PROPERTIES$|/* #undef USE_UNICODE_PROPERTIES */|' \
       -e 's|^#define USE_UNICODE_AGE_PROPERTIES$|/* #undef USE_UNICODE_AGE_PROPERTIES */|' "$tree/regenc.h"
