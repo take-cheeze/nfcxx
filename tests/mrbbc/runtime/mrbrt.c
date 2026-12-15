@@ -3652,9 +3652,12 @@ static void private_const_error(const MClass *owner, const char *name) {
 /* The constant cache (see "lookup caches"): keyed by the site's scope, which is a scope string (mrbbc_getconst_lex), NULL
  * (mrbbc_getconst) or the class of an A::B read (mrbbc_getmcnst), and its name string (the lowered code's static strings).
  * Valid while meth_epoch holds (a constant set, a class made or named, an include, a superclass, and every collection bump
- * it). Only a found constant is cached; a NameError is raised each time. */
+ * it). Only a found constant is cached; a NameError is raised each time. Entries (a power of two): 4096 on a hosted target, 32
+ * elsewhere; -DMRBBC_CONST_CACHE=entries sets them (a frame of a game reads more constants than 32 entries hold). */
 typedef struct ConstCache { const void *scope; const char *name; MV val; unsigned long epoch; } ConstCache;
-#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#ifdef MRBBC_CONST_CACHE
+#define CONST_CACHE_SIZE (MRBBC_CONST_CACHE)
+#elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define CONST_CACHE_SIZE 4096
 #else
 #define CONST_CACHE_SIZE 32
