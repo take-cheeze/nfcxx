@@ -897,6 +897,7 @@ first may be a copy the function keeps (a pushed element), so it must point to a
 `operator->` and `operator*`, which return external memory: a use of the object after its `unique_ptr` ends is not
 detected). An element pointer used after a `push_back`, which may move the elements, is `loan-conflict`
 (`tests/borrowck/cases/vector_*.cpp`). An `external` argument may name a struct pointee: its bytes are not tracked.
+Vector iterators and a range-based `for` over a vector are described under "Iterators" below.
 
 Three template modes say more about an argument after the first:
 
@@ -1197,6 +1198,89 @@ checked without one, its parameter is external memory and the loaded pointer is 
 declares `_M_data()` so. Inference then finds owned summaries for its callers that return its
 result, such as `data()` and `c_str()`, by verifying their bodies.
 
+### Iterators
+
+`std::vector<T>::begin()` returns a `__gnu_cxx::__normal_iterator`, a struct holding one pointer (`_M_current`) into
+the elements the vector owns, through the caller's buffer (`(sret ...)`). A returned alias names the result itself, so
+four forms describe where a pointer an argument holds points, and what a call does with it:
+
+```text
+(call-effects "begin" (returns void (into 0 0 (owned 1 exclusive))) (nothrow) (noescape) (closed)
+  (args (init (struct "It")) (addr (struct "Vec"))))
+(call-effects "end" (returns void (into 0 0 (owned 1 addr))) (nothrow) (noescape) (closed)
+  (args (init (struct "It")) (addr (struct "Vec"))))
+(call-effects "deref" (returns (ptr int) (loaded 0 0)) (nothrow) (noescape) (closed) (args (read (struct "It"))))
+(call-effects "next" (returns (ptr (struct "It")) (from-arg 0 0 exclusive)) (nothrow) (noescape) (closed)
+  (args (advance (struct "It"))))
+(call-effects "eq" (returns bool (uses 0 0) (uses 1 0)) (nothrow) (noescape) (closed)
+  (args (read (struct "It")) (read (struct "It"))))
+```
+
+- `(into K OFF SOURCE)`, after the result type of a void or scalar call: after the call, the pointer at byte `OFF`
+  of argument `K` (an `init`, `write` or `advance` argument whose type holds a pointer there, by its layout) points
+  into `SOURCE`. The pointer's provenance is set as a store of it would set it; into argument memory under a summary
+  it is `contract-escape`, as such a store is. `SOURCE` is an owned source of another argument, which takes a loan at
+  the call as an owned result does (an implicit loan `&CALLEE#N`), or a loaded one.
+- `(loaded K OFF)`, a result source or an `into` source: the object that the pointer stored at byte `OFF` of argument
+  `K` (a `read`, `write` or `advance` argument) points into, the pointer as it was before the call. It takes no loan:
+  the result keeps the stored pointer's own, so `*it` through an iterator from `begin()` keeps the vector's loan, needs
+  it live, and needs it exclusive to write. The pointer is moved within its object (C++ pointer arithmetic stays
+  there): external and owned memory stay so, a pointer into a local array becomes its ranged view, an unknown pointer
+  stays unknown, and any other local pointer is refused, as arithmetic on it is. A pointer stored in memory the checker
+  does not track is unknown. A loaded result has no other source.
+- `(uses K OFF)`, after the result type of a void or scalar call: the callee uses the pointer held at byte `OFF` of
+  argument `K` as a value (an iterator comparison compares it). It must not point into ended storage
+  (`use-after-scope`) or through an ended loan (`inactive-loan`), as a dereference must not, and its loans count as
+  used at the call. Nothing is accessed through it.
+- `(advance T)`, an argument effect: a `write` that moves each pointer wholly inside the value within the object it
+  points into, as `loaded` moves it (an iterator's `++`). The pointers keep their provenance instead of becoming
+  unknown, so the iterator still holds its vector's loan after `++`. It needs one place, as `init` does.
+- `(owned K addr)`, an owned source (of a result or of `into`) with an address-only kind. Its loan grants no access:
+  an access through a pointer of it is refused (`access through an address-only owned pointer`). Taking another loan
+  does not conflict with it, and taking it conflicts with nothing, but a mutation of its place (a `write` argument, a
+  store, a move, a destructor) conflicts with it while it is live, as with a shared loan.
+
+`scripts/pathb-containers.effects` gives `vector::begin()` and `cbegin()` an owned source under a shared loan for a
+const vector and an exclusive one otherwise, and `end()` and `cend()` an address-only one. A range-based `for` calls
+`begin()` and then `end()` on the same vector: an exclusive loan for each would conflict, and the end iterator is never
+dereferenced, only compared. With an address-only loan the pair coexists, a write through `*it` is checked against
+`begin()`'s exclusive loan, and a mutation of the vector while either iterator is still used (a `push_back` in the
+loop body) is `loan-conflict` (`tests/borrowck/cases/vector_iter_invalidate.cpp`). `*(v.end() - 1)` is refused;
+`back()` is the checked spelling. A non-const `begin()` and every `end()` take the vector as `addr` (they read only
+its `_M_start` or `_M_finish` pointer, which no loan of the elements excludes; an exclusive owned source needs an
+`addr` or `write` argument), so `end()` does not conflict with `begin()`'s exclusive loan either. The cost of `addr` is that an uninitialized vector is not reported there; a C++ vector is constructed before
+any call, and ended storage, a moved-out value and a destroyed object still are.
+
+The `__normal_iterator<P, C>` members get `operator*`, `operator->` and `operator[]` as loaded results, `++`, `--`,
+`+=` and `-=` as `advance`, the postfix forms, `+`, `-` and the constructors (from a pointer or another iterator) as
+`into` with a loaded source, `base()` as a shared alias of the iterator, and the comparisons and the difference of two
+iterators as `uses` of both. The comparisons are free function templates whose arguments are both iterators: a
+template's mode may be written `(MODE "PREFIX")`, which instantiates only for a pointee struct whose name starts with
+`PREFIX`. The author thereby states that the argument is such an object, which the function reads and does not keep,
+so it is not held to the rule for arguments after the first. An argument that a `loaded` source reads is not either:
+what the function keeps of it is described. A template's `(sret %N T)` parameter takes the mode `init`, and the rule's
+first argument is then the first other parameter.
+
+An implicit loan needs a direct place as its source. A range-based `for` reaches the vector through its `__range`
+temporary, a pointer slot stored once with `&v`; for an owned source, a register loaded from such a slot gets the loan
+of that place, and the call checks that the source is that place, refusing the call otherwise.
+
+Through a reference parameter (a region `*%N` with its loan) the call takes no loan of its own: the iterators hold
+`owned:*%N`, the parameter's loan. A mutation of the vector through that loan then could not conflict with it, so a
+mutation through a loan, or a child of it, ends the owned pointers that loan gave (they become pointers through an
+ended loan) when it overlaps the bytes of the owner they name. An owned pointer remembers that owner range, so
+`s.count++` inside a loop over `s.v` keeps the iterators; `s.v.push_back(1)` there ends them. A use of one afterwards is `inactive-loan`, and so is a comparison of one (`uses`). This also closes the
+same gap for every owned source, such as `data()` or `operator[]` through a reference: `int &a = v[0];
+v.push_back(1); return a;` in a function taking `std::vector<int> &v` was accepted before. The function gets no summary
+now, so its callers are refused (`tests/pathb-borrow/iterators/ref_owned_push.ir` reports it under a declared summary).
+
+These forms are trusted at calls only: a defined function is not checked against a contract with `into`, `loaded`,
+`uses`, `advance` or an address-only source, and summary inference never chooses them. The checker, the QBE emitter and
+its oracle parse them alike. Not covered: iterators of other containers (`std::string`'s `begin()` has no contract),
+`reverse_iterator`, the vector members that take iterators (`insert`, `erase`), and a first-party function that
+returns an iterator, which stores an owned pointer into its result buffer (`contract-escape`) and gets no summary.
+A comparison through an iterator held in memory the checker does not track (a heap object) is not checked.
+
 ## Verified callee summaries
 
 When a module defines a function and also declares `call-effects` for its name, the checker
@@ -1403,7 +1487,7 @@ and external stores. Unknown instructions are
 refused. Escapes never establish initialization. Unannotated functions are refused rather than
 silently checked using function-wide storage lifetimes.
 
-Full Rust move semantics, container invalidation, interior mutability beyond state-preserving writes
+Full Rust move semantics, container invalidation beyond the vector contracts ("Iterators"), interior mutability beyond state-preserving writes
 ("Interior mutability") and cross-function region inference are not implemented. Exception handling is checked
 through EDG's `try` protocol ("try and catch"), not through cleanup edges of its own.
 `rref-arg` does not mean that an ordinary C++ moved-from value is dead. C++ destructors end objects
@@ -1499,6 +1583,10 @@ scalar and escaping stores to globals.
 `contracts/const_alias.cpp` infers a shared summary for a `const int *` result. A variant that
 writes the source while holding the result reports `loan-conflict`. The fixtures
 `returned/const_*.ir` cover the shared, conflicting, and refused exclusive forms.
+Iterator fixtures in `tests/pathb-borrow/iterators` cover each form of "Iterators" on a toy vector, with the emitter
+and its oracle parsing every module alike, and lowered C++ through `scripts/pathb-containers.effects`: a range-based
+`for` (const and not) and iterator loops, a `push_back` in the loop, an iterator used after its vector's scope, and
+`*(end() - 1)`.
 Array-indexing fixtures in `tests/pathb-borrow/index` cover dynamic reads, weak writes, loans and
 shared loans of arrays, use after scope, and refusals. The C++ cases `cpp/array_*.cpp` check a
 range-based `for`, an indexed loop, an uninitialized element, and a dangling array pointer.
