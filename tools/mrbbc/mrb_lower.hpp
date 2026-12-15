@@ -73,11 +73,16 @@ struct LowerOptions {
   bool no_flt_inline = false;
   bool no_enter_inline = false;    // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
   bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
+  bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
+  bool no_const_rom = false;       // CONST_ROM off: a constant's entry is made on the heap (mrbbc_setconst)
   // --no-rt-direct: RT_DIRECT off; the frame link and unlink, the pending-exit check and the cache epochs go through the
   // runtime's functions and the cells' pointers instead of the runtime's state by name (mrbbc_rt_*, mrbrt.h)
   bool no_rt_direct = false;
   // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
   bool no_mul_inline = false;
+  // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a class passes the name's slot in the class's
+  // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash).
+  bool ivar_slot_hints = false;
   // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
   // runtime calls) instead of addresses of their strings: an immediate in place of a literal-pool word on Thumb.
   bool sym_ids = false;

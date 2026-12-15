@@ -234,10 +234,20 @@ void mrbbc_def_table(const MV *cls, const char *const *names, const unsigned cha
 /* Both arrays have static lifetime. start and n count rows (one name and four info bytes per row). */
 void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsigned char *info, long start, long n,
                            const MV *mode, int how);
+/* A def table's rows as part of a run of the program's static data (the lowering's DEF_ROM, def_rom_data): node is the record
+ * of the group of tables the run holds, whose run (an MRun) starts MRBBC_ROM_HDR bytes in, behind the end of its GCHdr; off
+ * and n are this table's rows in it, vis the visibility of the body there as the lowering saw it. */
+#define MRBBC_ROM_HDR 8
+void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, long off, long n, int vis);
+/* Constants as nodes of the static data (the lowering's CONST_ROM): table holds n MConst records of the given stride and
+ * field offsets (a runtime of another layout takes none of them), each linked in place by the set of its constant
+ * (mrbbc_setconst_rom, the lit run's SETCONST_ROM ops) when the class's list is the one it follows and the value is its. */
+void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off, const long *layout);
+void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node);
 /* the opcodes of mrbbc_lit_run (the lowering's lit_run writes them) */
 enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL, MRBBC_LIT_TRUE, MRBBC_LIT_FALSE, MRBBC_LIT_STR,
        MRBBC_LIT_FSTR, MRBBC_LIT_MOVE, MRBBC_LIT_HASH, MRBBC_LIT_ARRAY, MRBBC_LIT_ARYPUSH, MRBBC_LIT_HASHADD,
-       MRBBC_LIT_SETCONST, MRBBC_LIT_SETCONST_OBJ };
+       MRBBC_LIT_SETCONST, MRBBC_LIT_SETCONST_OBJ, MRBBC_LIT_SETCONST_ROM, MRBBC_LIT_SETCONST_OBJ_ROM };
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp);
 void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
@@ -475,7 +485,8 @@ void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, 
  * caller's C frame (rec, MRBBC_BLK_REC_BYTES, not a root: the collector never marks or frees it), as mrbbc_block would fill a
  * heap one. mrbbc_blk_promote replaces such a record in *blk by a closure of the heap (owning the caller's heap frame, as
  * mrbbc_clo_own_top), for a call that may keep the block; any other block value is left as it is. */
-#define MRBBC_BLK_REC_BYTES 640
+/* (mrb_lower.cpp's blk_rec_bytes has the same sizes) */
+#define MRBBC_BLK_REC_BYTES (sizeof(void *) == 4 ? 320 : 640)
 void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home);
 void mrbbc_blk_promote(MV *blk);
 int mrbbc_blk_fwd_safe(int id, const MV *recv, int kind);
@@ -721,6 +732,13 @@ void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *so
 void mrbbc_sym_i(MV *dst, int name);
 void mrbbc_getiv_i(MV *dst, const MV *self, int name);
 void mrbbc_setiv_i(const MV *self, int name, const MV *v);
+/* the same where the lowering expects the name in slot j of self's class's layout (IVAR_LAYOUT) */
+void mrbbc_getiv_s(MV *dst, const MV *self, int name, int j);
+void mrbbc_setiv_s(const MV *self, int name, const MV *val, int j);
+/* IVAR_LAYOUT: the layout of a program class's instances, given before its body runs: the n names' strings, or (--sym-ids)
+ * their two-byte indexes in the module's symbol table */
+void mrbbc_ivl_static(const MV *cls, const char *const *names, long n);
+void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n);
 void mrbbc_getconst_i(MV *dst, int name);
 void mrbbc_getconst_lex_i(MV *dst, int scope, int name);
 void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name);

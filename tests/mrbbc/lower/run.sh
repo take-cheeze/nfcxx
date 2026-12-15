@@ -43,7 +43,7 @@
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
-# float_to_s, module_function_mode, def_table_runs, builtins_qbe, sym_block_more, struct_inspect, pack_hex, respond_b, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
+# float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, respond_b, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 # (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
 # regex_block_forms is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no
@@ -69,7 +69,7 @@
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
 # def_table_rows_changed is CRuby's run (the pinned mruby has no mruby-metaprog or mruby-method).
-# private_constant, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
+# private_constant, const_rom_chain, const_rom_objects, const_rom_strings, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
 # sdef_send_cache is CRuby's run (the pinned mruby has no singleton_class).
@@ -553,11 +553,16 @@ if [ -z "$small" ] || [ -z "$big" ] || [ "$small" -eq 0 ] || [ $((big * 10 / sma
 fi
 
 # --sym-ids: the name calls take indexes into mrbbc_symtab (no name's address), the most used name is index 0, and
-# mrb_irep_0 hands the table over first, with its count and its name-sorted index (the ROM symbols). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
+# mrb_irep_0 hands the table over first, with its count and its name-sorted index (the ROM symbols). A class's layout is
+# the indexes of its names (mrbbc_ivl_static_k); with --ivar-slot-hints a method's own ivar names its slot there too
+# (mrbbc_getiv_s: @b is slot 1). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
 if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
   if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 0))' "$work/symids.ir" ||
+    ! grep -q '&"mrbbc_ivl_static_k" %[0-9]* @"mrbbc_ivl0" (const long 2))' "$work/symids.ir" ||
+    ! "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/symids.rite" |
+      grep -q '&"mrbbc_getiv_s" %[0-9]* %[0-9]* (const int 0) (const int 1))' ||
     ! grep -q '&"mrbbc_sym_i" %[0-9]* (const int [0-9]*))' "$work/symids.ir" ||
     grep -q '&"mrbbc_\(getiv\|setiv\|sym\)" ' "$work/symids.ir" ||
     ! sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1 |
