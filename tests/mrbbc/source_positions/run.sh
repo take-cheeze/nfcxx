@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Source positions (mrbbc_lower --source-positions with a runtime built with MRBBC_SOURCE_POSITIONS=1): a two-file program
+# compiled with its debug information (mrbc -g) asks caller and caller_locations where it is, in methods, a block and a
+# rescue clause, and an exception's backtrace; the output is compared with want (CRuby's positions without its labels, and without the frames of
+# builtin methods, which keep none). The C backend: QBE is not needed.
+#
+#   tests/mrbbc/source_positions/run.sh
+set -eu
+dir=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$dir/../../.." && pwd)
+rt=$root/tests/mrbbc/runtime
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+onig_out=$("$rt/onigmo.sh")
+onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
+onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
+"$root/tests/mrbbc/lower/build_lower.sh" "$work/lower"
+cc=${CC:-cc}
+flags="-DMRBBC_VALUE=8 -DMRBBC_SOURCE_POSITIONS=1"
+# relative names, as the program is compiled from its own directory
+(cd "$dir" && "$root/bc2cpp/tools/mrbc_rb/bin/mrbc_rb" -g -o "$work/p.rite" a.rb b.rb)
+"$work/lower" --source-positions "$work/p.rite" > "$work/p.ir"
+ruby "$root/scripts/pathb-c-emit.rb" "$work/p.ir" > "$work/p.c"
+$cc -std=gnu99 -O1 -w $flags -I"$rt" -I"$onig_inc" -c "$rt/mrbrt.c" -o "$work/rt.o"
+$cc -std=gnu99 -O1 -w $flags -I"$rt" -c "$rt/driver.c" -o "$work/drv.o"
+$cc -std=c99 -O1 -w $flags -I"$rt" -c "$work/p.c" -o "$work/p.o"
+$cc -o "$work/p" "$work/p.o" "$work/rt.o" "$work/drv.o" "$onig_lib" -lm
+got=$("$work/p")
+want=$(cat "$dir/want")
+if [ "$got" != "$want" ]; then
+  printf 'source positions: got\n%s\nwant\n%s\n' "$got" "$want" >&2
+  exit 1
+fi
+echo "source positions: ok"

@@ -168,9 +168,22 @@ typedef struct MrbbcGCFrame {
   void *own;         /* the heap frame's owner (mrbbc_gc_enter_heap), NULL for a frame on the stack */
   void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */
   MrbbcCallError *error, *saved_error; /* exception objects held by protected regions */
+#if MRBBC_SOURCE_POSITIONS
+  /* a lowered function's module's file names (NUL-separated) and the register holding its last call's file index and
+   * line (mrbbc_lower --source-positions, see mrbbc_source_positions); NULL for any other record */
+  const char *pos_file;
+  MV *pos_line;
+#endif
 } MrbbcGCFrame;
-/* mrb_lower.cpp (gc_frame_slot) reserves nine pointer-sized words for this record */
+/* mrb_lower.cpp (gc_frame_slot) reserves nine pointer-sized words for this record (eleven with source positions) */
+#if MRBBC_SOURCE_POSITIONS
+typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) == 11 * sizeof(void *) ? 1 : -1];
+/* Where the program is, innermost first: the file and line of each lowered frame that keeps one (a program lowered with
+ * --source-positions), at most max of them. */
+long mrbbc_source_positions(const char **files, long *lines, long max);
+#else
 typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) == 9 * sizeof(void *) ? 1 : -1];
+#endif
 /* where a frame of mrbbc_method_enter_bind4 starts after its record (mrb_lower.cpp gcf_frame_offset) */
 #define MRBBC_GCF_FRAME_OFFSET ((sizeof(MrbbcGCFrame) + sizeof(MV) - 1) / sizeof(MV) * sizeof(MV))
 /* Keep error records alive across allocations until their owning frame leaves. */

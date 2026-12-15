@@ -6311,9 +6311,42 @@ static int stat_read(MV *dst, const MV *recv, const char *name);
 static MV explicit_cause = MRBBC_NIL_INIT;
 static int explicit_cause_set, cause_busy;
 
+#if MRBBC_SOURCE_POSITIONS
+/* Exception#backtrace with source positions: where the last new raise was (raise_new), made the exception's "bt" (an Array
+ * of "file:line") once its object exists: at once for a raise of an object, at its rescue for an error the runtime raised
+ * by class (mrbbc_rescue_class) */
+static const char *raise_files[64];
+static long raise_lines[64], raise_n = -1;
+
+static void raise_bt_set(const MV *exc) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  long i;
+  if (raise_n < 0 || tag_of(exc) != MRBBC_OBJ || ivar_defined(exc, "bt")) return;
+  mrbbc_gc_enter(&frame, roots, 2);
+  rc_push_item(&roots[0], new_ary_value(raise_n));
+  for (i = 0; i < raise_n; i++) {
+    char text[512];
+    snprintf(text, sizeof text, "%s:%ld", raise_files[i], raise_lines[i]);
+    rc_push_item(&roots[1], new_str_value(text, (long)strlen(text)));
+    mrbbc_ary_push(&roots[0], &roots[1]);
+  }
+  raise_n = -1;
+  mrbbc_setiv(exc, "bt", &roots[0]);
+  mrbbc_setiv(exc, "btl", &roots[0]); /* backtrace_locations', which set_backtrace leaves */
+  mrbbc_gc_leave(&frame);
+}
+#endif
+
 static void raise_new(const char *cls, const char *message, const MV *exception) {
   MV cause;
   int given = explicit_cause_set;
+#if MRBBC_SOURCE_POSITIONS
+  if (strcmp(cls, THROW_KIND) != 0 && strcmp(cls, "NoMemoryError") != 0) {
+    raise_n = mrbbc_source_positions(raise_files, raise_lines, 64);
+    if (exception != NULL) raise_bt_set(exception);
+  }
+#endif
   errinfo_setup();
   explicit_cause_set = 0;
   cause = given ? explicit_cause : errinfo_cur;
@@ -24194,6 +24227,10 @@ static inline void gc_enter_set(MrbbcGCFrame *f, MV *frame, long n) {
   f->own = NULL;
   f->clo = NULL;
   f->error = f->saved_error = NULL;
+#if MRBBC_SOURCE_POSITIONS
+  f->pos_file = NULL;
+  f->pos_line = NULL;
+#endif
   gc_top = f;
 }
 
@@ -24242,6 +24279,14 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
     f->own = NULL;
     f->clo = NULL;
     f->error = f->saved_error = NULL;
+#if MRBBC_SOURCE_POSITIONS
+    f->pos_file = NULL;
+    f->pos_line = NULL;
+#endif
+#if MRBBC_SOURCE_POSITIONS
+  f->pos_file = NULL;
+  f->pos_line = NULL;
+#endif
     gc_top = f;
     return 0;
   }
@@ -24274,8 +24319,33 @@ void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
   f->own = NULL;
   f->clo = NULL;
   f->error = f->saved_error = NULL;
+#if MRBBC_SOURCE_POSITIONS
+  f->pos_file = NULL;
+  f->pos_line = NULL;
+#endif
   gc_top = f;
 }
+
+#if MRBBC_SOURCE_POSITIONS
+long mrbbc_source_positions(const char **files, long *lines, long max) {
+  long n = 0;
+  MrbbcGCFrame *f;
+  for (f = gc_top; f != NULL && n < max; f = f->prev) {
+    {
+      /* pos_file: the module's file names, NUL-separated; the line register: the file's index above the line's 20 bits */
+      const char *file;
+      int64_t v, k;
+      if (f->pos_file == NULL || f->pos_line == NULL || tag_of(f->pos_line) != MRBBC_INT) continue;
+      v = int_of(f->pos_line);
+      for (file = f->pos_file, k = v >> 20; k > 0; k--) file += strlen(file) + 1;
+      files[n] = file;
+      lines[n] = (long)(v & 0xfffff);
+      n++;
+    }
+  }
+  return n;
+}
+#endif
 
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {
   error->exception = saved_error->exception = nil_value();
@@ -24481,6 +24551,9 @@ void mrbbc_rescue_class(MV *dst, MrbbcCallError *error) {
   mrbbc_str_new(&msg, error->message, (long)strlen(error->message));
   mrbbc_setiv(dst, "mesg", &msg);
   gc_unprotect(mark);
+#if MRBBC_SOURCE_POSITIONS
+  raise_bt_set(dst);
+#endif
 }
 
 void mrbbc_rescue_match(MV *dst, const MV *exc_class, const MV *klass) {
@@ -29972,6 +30045,36 @@ static void caller_list(MV *dst, const MV *args, long nargs, int locations) {
     }
     if (int_of(&args[1]) == 0) len = 0;
   }
+#if MRBBC_SOURCE_POSITIONS
+  {
+    /* with source positions: "file:line" of each frame from start (1: the caller of the method that asks), at most len */
+    const char *files[64];
+    long lines[64], n = mrbbc_source_positions(files, lines, 64), at, start = nargs >= 1 ? (long)int_of(&args[0]) : 1;
+    long want = nargs == 2 && tag_of(&args[1]) == MRBBC_INT ? (long)int_of(&args[1]) : 64;
+    if (n > 0) {
+      mrbbc_gc_enter(&frame, roots, 2);
+      rc_push_item(&roots[0], new_ary_value(n));
+      for (at = start; at < n && want > 0; at++, want--) {
+        char text[512];
+        snprintf(text, sizeof text, "%s:%ld", files[at], lines[at]);
+        if (locations) {
+          MV path, lineno;
+          location_new(&roots[1]);
+          path = new_str_value(files[at], (long)strlen(files[at]));
+          mrbbc_setiv(&roots[1], "@path", &path);
+          lineno = int_value(lines[at]);
+          mrbbc_setiv(&roots[1], "@lineno", &lineno);
+        } else {
+          roots[1] = new_str_value(text, (long)strlen(text));
+        }
+        mrbbc_ary_push(&roots[0], &roots[1]);
+      }
+      rc_push_item(dst, roots[0]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+  }
+#endif
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], new_ary_value(1));
   if (len > 0) {
@@ -30139,6 +30242,36 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       /* the stand-in of the raise's location (see location_new), as backtrace's one String */
       if (!exception_value(recv)) no_method("backtrace_locations", recv);
       arity_range(nargs, 0, 0);
+#if MRBBC_SOURCE_POSITIONS
+      {
+        /* with source positions: a location of each "file:line" of the raise (raise_bt_set) */
+        MV roots[4];
+        MrbbcGCFrame frame;
+        long i;
+        mrbbc_gc_enter(&frame, roots, 4);
+        if (ivar_defined(recv, "btl")) mrbbc_getiv(&roots[0], recv, "btl");
+        else rc_push_item(&roots[0], nil_value());
+        if (tag_of(&roots[0]) == MRBBC_ARY && ary_of(&roots[0])->len > 0) {
+          rc_push_item(&roots[1], new_ary_value(ary_of(&roots[0])->len));
+          for (i = 0; i < ary_of(&roots[0])->len; i++) {
+            const MV *item = &ary_of(&roots[0])->items[i];
+            const char *colon;
+            if (tag_of(item) != MRBBC_STR) continue;
+            colon = strrchr(str_of(item)->p, ':');
+            location_new(&roots[2]);
+            rc_push_item(&roots[3], new_str_value(str_of(item)->p, colon != NULL ? (long)(colon - str_of(item)->p) : str_of(item)->len));
+            mrbbc_setiv(&roots[2], "@path", &roots[3]);
+            rc_push_item(&roots[3], int_value(colon != NULL ? strtol(colon + 1, NULL, 10) : 0));
+            mrbbc_setiv(&roots[2], "@lineno", &roots[3]);
+            mrbbc_ary_push(&roots[1], &roots[2]);
+          }
+          rc_push_item(dst, roots[1]);
+          mrbbc_gc_leave(&frame);
+          return;
+        }
+        mrbbc_gc_leave(&frame);
+      }
+#endif
       caller_list(dst, args, 0, 1);
       return;
     case MRBBC_CX_FULL_MESSAGE: {
@@ -30198,6 +30331,11 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       if (tag_of(recv) != MRBBC_OBJ || obj_of(recv)->cls != builtin_cls(BC_LOCATION))
         no_method(names[which - MRBBC_CX_LINENO], recv);
       arity_range(nargs, 0, 0);
+#if MRBBC_SOURCE_POSITIONS
+      /* a location with source positions has its line (caller_list) */
+      if (which == MRBBC_CX_LINENO && ivar_defined(recv, "@lineno")) mrbbc_getiv(dst, recv, "@lineno");
+      else
+#endif
       if (which == MRBBC_CX_LINENO) rc_fput(dst, int_value(0));
       else mrbbc_getiv(dst, recv, which == MRBBC_CX_ABSOLUTE_PATH ? "@path" : "@label");
       return;

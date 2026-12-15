@@ -105,6 +105,15 @@ namespace {
 // nodes and walk them: calls to the runtime instead load twice as fast and run method-heavy code faster. (Not
 // --shared-dispatch or --flat-dispatch: a shared dispatcher interprets slower.)
 const char* const interpreted_flags = " --no-ic --no-flt-inline --no-enter-inline --no-send-ic-inline";
+// a runtime with source positions (MRBBC_SOURCE_POSITIONS, whose frame records are larger) runs modules lowered with them,
+// from the source's debug information
+#if MRBBC_SOURCE_POSITIONS
+const char* const position_flags = " --source-positions";
+const char* const mrbc_position_flags = " -g";
+#else
+const char* const position_flags = "";
+const char* const mrbc_position_flags = "";
+#endif
 
 // ---- IR_CACHE (PipelineCompiler) ----
 
@@ -174,7 +183,7 @@ PipelineCompiler::PipelineCompiler(std::string mrbc_command, std::string lower_p
   const char* dir = std::getenv("NFCAST_RB_IR_CACHE");
   if (dir && *dir && own_dir(dir)) {
     cache_ = dir;
-    tools_ = tool_identity(mrbc_, lower_) + interpreted_flags;
+    tools_ = tool_identity(mrbc_, lower_) + interpreted_flags + position_flags;
   }
 }
 
@@ -213,7 +222,7 @@ bool PipelineCompiler::compile(const CompileRequest& req, std::string* ir, std::
   auto cleanup = [&] {
     for (const std::string& p : {rb, rite, names, out, log}) std::remove(p.c_str());
   };
-  std::string cmd = mrbc_ + " -o " + quote(rite) + " " + quote(rb) + " > " + quote(log) + " 2>&1";
+  std::string cmd = mrbc_ + mrbc_position_flags + " -o " + quote(rite) + " " + quote(rb) + " > " + quote(log) + " 2>&1";
   int st = std::system(cmd.c_str());
   if (st != 0) {
     std::string msg;
@@ -227,7 +236,7 @@ bool PipelineCompiler::compile(const CompileRequest& req, std::string* ir, std::
     cleanup();
     return false;
   }
-  cmd = quote(lower_) + interpreted_flags + " --module=" + std::to_string(req.method_base) + "," + std::to_string(req.block_base) +
+  cmd = quote(lower_) + interpreted_flags + position_flags + " --module=" + std::to_string(req.method_base) + "," + std::to_string(req.block_base) +
         " --native-methods=" + quote(names) + " " + quote(rite) + " > " + quote(out) + " 2> " + quote(log);
   st = std::system(cmd.c_str());
   if (st != 0 || !read_file(out, ir)) {
@@ -239,6 +248,15 @@ bool PipelineCompiler::compile(const CompileRequest& req, std::string* ir, std::
     return false;
   }
   cleanup();
+  if (*position_flags != '\0') {
+    // the positions name the source as the caller does, not the temporary file it was compiled from
+    std::string name;
+    for (const char ch : req.filename) {
+      if (ch == '"' || ch == '\\') name += '\\';
+      name += ch;
+    }
+    for (std::size_t p = 0; (p = ir->find(rb, p)) != std::string::npos; p += name.size()) ir->replace(p, rb.size(), name);
+  }
   if (!entry.empty()) {
     // renamed into place, so a reader sees a whole entry or none; a failed write only loses the cache
     const std::string part_path = entry + "." + std::to_string(getpid());
