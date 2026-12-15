@@ -2123,12 +2123,55 @@ static void ir_tmp_mark(int d, int entry)
   if (ir_borrow) ir_line(d, entry ? "\004" : "\003");
 }
 
+/* The lowering splits one C++ full expression into statements linked by pointer temporaries: `return {j + 1, gt};` stores the
+   address of the materialized `j + 1` in a pointer temporary, in a full expression of its own, and passes the pointer to the
+   constructor in the next. The C++ temporary lives to the end of the whole full expression, so a temporary whose address is
+   stored in a temporary kept for the function (uses -1) is kept for the function too (to a fixed point). */
+static void ir_tmp_widen(const char *data, size_t len)
+{
+  int changed = 1;
+  while (changed) {
+    size_t i = 0;
+    changed = 0;
+    while (i < len) {
+      size_t eol = i, p, e, vb, db;
+      while (eol < len && data[eol] != '\n') eol++;
+      p = i;
+      while (p < eol && data[p] == ' ') p++;
+      i = eol + 1;
+      /* (store (ptr ...) DEST VALUE): VALUE and DEST are the last two tokens */
+      if (eol - p < 12 || strncmp(data + p, "(store (ptr ", 12) != 0 || data[eol - 1] != ')') continue;
+      e = eol - 1;
+      vb = e;
+      while (vb > p && data[vb - 1] != ' ') vb--;
+      if (vb <= p + 1) continue;
+      db = vb - 1;
+      while (db > p && data[db - 1] != ' ') db--;
+      {
+        ir_tmp_use *val = NULL, *dst = NULL, *u;
+        for (u = ir_tmp_uses; u != NULL; u = u->next) {
+          size_t n = strlen(u->op);
+          if (n == e - vb && strncmp(data + vb, u->op, n) == 0) val = u;
+          if (n == vb - 1 - db && strncmp(data + db, u->op, n) == 0) dst = u;
+        }
+        if (val != NULL && dst != NULL && dst->uses == -1 && val->uses != -1) {
+          val->uses = -1;
+          changed = 1;
+        }
+      }
+    }
+  }
+}
+
 /* Write the function body text with its temporary facts resolved (above), and forget the function's temporaries. Text
    that followed a dropped line on the same line (a closing parenthesis) is kept, joined to the line before. */
+static void ir_tmp_widen(const char *data, size_t len);
+
 static void ir_tmp_write(const char *data, size_t len, FILE *out)
 {
   size_t i = 0;
   ir_tmp_use *u, *v;
+  ir_tmp_widen(data, len);
   while (i < len) {
     size_t eol = i, p, rest;
     while (eol < len && data[eol] != '\n') eol++;

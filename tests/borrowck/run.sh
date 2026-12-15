@@ -69,4 +69,13 @@ if $nfcxx -fborrowck "$cases/string_effects.cpp" -o "$tmp/strfx" 2>"$tmp/err" &&
   else ok "strlen is checked with the string summaries"; fi
 else bad "string_effects.cpp did not build and run"; cat "$tmp/err"; fi
 
+# 12. A temporary the lowering passes on through a pointer temporary lives to the end of its C++ full expression;
+#     a reference to a temporary kept past it still dangles.
+if $nfcxx -fborrowck "$cases/temp_full_expr.cpp" -o "$tmp/tfe" 2>"$tmp/err" && "$tmp/tfe"; then
+  ok "a temporary passed on through a pointer temporary lives to the end of the full expression"
+else bad "temp_full_expr.cpp did not build and run"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck "$cases/temp_dangle.cpp" -o "$tmp/tdg" 2>"$tmp/err"; then bad "a dangling reference to a temporary was built"
+elif grep -q 'borrow check error' "$tmp/err"; then ok "a reference to a temporary kept past its full expression fails the build"
+else bad "temp_dangle.cpp: no diagnostic"; cat "$tmp/err"; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi
