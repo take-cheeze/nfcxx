@@ -303,6 +303,16 @@ class BorrowLayouts
     loaded_pointers(ty)[off]
   end
 
+  # The same for an argument effect's type, which may be a pointer itself (an out parameter: strtol's end pointer, whose
+  # one pointer is at byte 0). Only contracts name such a type: summary inference never tries into effects for one.
+  def out_pointer_type(ty, off)
+    if head(ty) == 'ptr' && ty.length == 2
+      return nil unless off == 0
+      return head(ty[1]) == 'const' && ty[1].length == 2 ? ty[1][1] : ty[1]
+    end
+    pointer_type(ty, off)
+  end
+
   # The byte offsets of a value of TY that lie in an interior-mutable object, at any depth.
   def interior_bytes(ty)
     return [] if interior.empty?
@@ -491,6 +501,19 @@ class BorrowCallEffects
     variadic = args.last.is_a?(Array) && args.last.length == 1 && bh(args.last) == 'variadic'
     args = args[0...-1] if variadic
     raise refused, 'variadic calls cannot return aliases' if variadic && (alias_result || !into_forms.empty? || !uses_forms.empty?)
+    # (init-opt T) is an init argument that may also be a null pointer, which the callee then does not write (strtol's end
+    # pointer): checked as init, and a null pointer is no place (apply_call).
+    optional = []
+    transient = []
+    args = args.each_with_index.map do |arg, i|
+      if arg.is_a?(Array) && arg[0] == 'transient' && arg == ['transient', 'void']
+        transient << i
+        next ['addr', 'void']
+      end
+      next arg unless arg.is_a?(Array) && arg[0] == 'init-opt' && arg.length == 2
+      optional << i
+      ['init', arg[1]]
+    end
     args.each do |arg|
       unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr counted counted-init counted-write external].include?(arg[0]) &&
              (COUNTED_MODES.include?(arg[0]) ? [3, 4] : [2]).include?(arg.length)
@@ -592,7 +615,7 @@ class BorrowCallEffects
     # iterator whose element pointer points into the elements the vector owns.
     raise refused, 'into effects describe a void or scalar call' unless into_forms.empty? || !(alias_result || external_result || unknown_result)
     into = into_forms.map do |form|
-      raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && [3, 4].include?(form[3].length)
+      raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && [1, 3, 4].include?(form[3].length)
       dest = layouts.number(form[1])
       offset = layouts.number(form[2])
       target = args[dest]
@@ -601,7 +624,12 @@ class BorrowCallEffects
         raise refused, 'into effects require a pointer held by an init, write or advance argument'
       end
       src = form[3]
-      if src[0] == 'loaded'
+      if src == ['external']
+        # (into K OFF (external)): the callee leaves a pointer to memory no local storage reaches (sqlite3_open_v2's
+        # handle, strtol-style results that name library memory). Trusted at calls only.
+        raise refused, 'into effects require a pointer held by an init, write or advance argument' unless layouts.out_pointer_type(target[1], offset)
+        source = {arg: nil, offset: 0, kind: 'shared', width: 0, owned: false, external: true}
+      elsif src[0] == 'loaded'
         source = loaded_source.call(src)
       elsif src[0] == 'from-arg'
         # (from-arg J OFF2 KIND): the address of byte OFF2 of argument J itself (a constructor binding a reference member
@@ -610,9 +638,9 @@ class BorrowCallEffects
         index = layouts.number(src[1])
         at = layouts.number(src[2])
         arg = args[index]
-        raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write].include?(arg[0])
-        raise refused, 'exclusive returned aliases require an addr or write source argument' if src[3] == 'exclusive' && arg[0] == 'read'
-        pointee = layouts.pointer_type(target[1], offset)
+        raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write cstr].include?(arg[0])
+        raise refused, 'exclusive returned aliases require an addr or write source argument' if src[3] == 'exclusive' && %w[read cstr].include?(arg[0])
+        pointee = layouts.out_pointer_type(target[1], offset)
         raise refused, 'into effects require a pointer held by an init, write or advance argument' unless pointee
         width = pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
         if arg[1] == 'void' || at + width > layouts.field_type(arg[1], [])[:size]
@@ -669,7 +697,7 @@ class BorrowCallEffects
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
     [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
-            throws: bh(f[3]) == 'may-throw', variadic: variadic}]
+            throws: bh(f[3]) == 'may-throw', variadic: variadic, optional: optional, transient: transient}]
   end
 
   def lookup(name)
@@ -811,7 +839,7 @@ class LocalLifetime
         if summary && x.length - 3 == summary[:args].length
           (summary[:alias] || []).each_with_index { |a, j| sources << [j, a] } if bh(x[1]) == 'ptr'
           summary[:into].each_with_index { |t, k| sources << ['into' + k.to_s, t[:source]] }
-          sources = sources.reject { |_j, a| a[:loaded] }
+          sources = sources.reject { |_j, a| a[:loaded] || a[:external] }
         end
         unless sources.empty?
           site = {}
@@ -1096,6 +1124,7 @@ class LocalLifetime
     # (into K OFF (loaded J OFF2)), (into K OFF (from-arg J OFF2 KIND)): the pointer the body leaves at OFF of argument K
     # (an init or write argument), into the loaded region, or the address OFF2 of argument J itself.
     @summary[:into].each do |t|
+      raise BorrowRefused, 'an external into effect is trusted at calls only' if t[:source][:external]
       src = @regions[@params[t[:source][:arg]][0]]
       dest = @params[t[:arg]] && @regions[@params[t[:arg]][0]]
       raise BorrowRefused, 'into effects require an init or write argument' unless dest && %w[init write].include?(dest[:mode])
@@ -2908,6 +2937,16 @@ class LocalLifetime
         raise BadIR, 'by-value contract argument passed by address'
       end
       origins = value(arg, state)
+      if summary[:transient].include?(i)
+        # (transient void): sqlite3's destructor argument, SQLITE_TRANSIENT (the pointer constant -1): the library copies
+        # the bytes the call reads, so it keeps no pointer. SQLITE_STATIC (null) and a function keep or free the
+        # caller's pointer, which a noescape contract cannot state: any other argument is refused.
+        unless arg.is_a?(Array) && arg[0] == 'const' && arg.length == 3 && bh(arg[1]) == 'ptr' && arg[2] == '18446744073709551615'
+          raise BorrowRefused, 'transient call argument must be the constant SQLITE_TRANSIENT'
+        end
+        resolved << ['addr', 'void', []]
+        next
+      end
       if mode == 'value'
         raise BorrowRefused, 'value call argument carries pointer provenance' unless origins.empty?
         check_value_argument(arg, ty)
@@ -2948,8 +2987,8 @@ class LocalLifetime
         resolved << [mode, ty, [], deep, true]
         next
       end
-      if mode == 'addr' && origins.empty?
-        # A null pointer (an allocator's unused hint): there is no place, and the callee does not access it.
+      if (mode == 'addr' || (mode == 'init' && summary[:optional].include?(i))) && origins.empty?
+        # A null pointer (an allocator's unused hint, strtol's absent end pointer): there is no place, and the callee does not access it.
         resolved << [mode, ty, []]
         next
       end
@@ -3205,7 +3244,7 @@ class LocalLifetime
       next if dest[2].empty? # ended storage, already diagnosed
       root, off = dest[2][0][1], dest[2][0][2]
       a = t[:source]
-      values = a[:loaded] ? loaded[a.object_id] : source_values(a, resolved, state, implicit['into' + k.to_s])
+      values = a[:external] ? ['external'] : a[:loaded] ? loaded[a.object_id] : source_values(a, resolved, state, implicit['into' + k.to_s])
       if @regions.values.any? { |r| r[:name] == root }
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if values.include?('unknown')
         diagnostic('contract-escape', root) if values.any? { |q| !escape_ok?(root, off + t[:offset], q) }

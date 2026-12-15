@@ -76,3 +76,31 @@
 (call-effects "stat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (cstr char) (init (struct "stat"))))
 (call-effects "lstat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (cstr char) (init (struct "stat"))))
 (call-effects "fstat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (value int) (init (struct "stat"))))
+; Process, memory and string-conversion calls that need more than scalars (see docs/notes/pathb-borrowck.md, "Library
+; contracts for libc and SQLite").
+; waitpid stores the child's status through its pointer when it reports a child (a positive result), which no (success ...)
+; form says exactly, so the status is a write argument: it must be initialized already (int st = 0). A null status is refused.
+(call-effects "waitpid" (returns int) (nothrow) (noescape) (closed) (args (value int) (write int) (value int)))
+; mmap maps memory no local storage reaches (or fails with -1, MAP_FAILED, a value no access goes through): an external
+; result. Its address hint is null or external (a MAP_FIXED request over local memory is refused). munmap takes it back.
+(call-effects "mmap" (returns (ptr void) (external)) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int) (value int) (value int) (value long)))
+(call-effects "munmap" (returns int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long)))
+; fgets writes at most n - 1 characters and a NUL (counted-write: a weak update, zero the buffer first). Its result is the
+; buffer or null: unknown provenance, so it can be tested but not dereferenced.
+(call-effects "fgets" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (counted-write char 1) (value int) (external void)))
+; realpath writes the resolved path (at most PATH_MAX = 4096 bytes) into the buffer it is given: a write argument of that
+; size, so a smaller buffer is refused and an uninitialized one is an error. A null buffer (malloc'd result) is refused.
+(call-effects "realpath" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (cstr char) (write (array 4096 char))))
+; The strto* conversions read the NUL-terminated string and store a pointer into it through the end pointer (init-opt: a
+; null end pointer is allowed and writes nothing): the pointer borrows the string as a returned alias does, so a use after
+; the string is gone or changed is reported. errno is a thread-local slot no checked frame holds.
+(call-effects "strtol" (returns long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "__isoc23_strtol" (returns long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "strtoll" (returns long_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "__isoc23_strtoll" (returns long_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "strtoul" (returns unsigned_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "__isoc23_strtoul" (returns unsigned_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "strtoull" (returns unsigned_long_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "__isoc23_strtoull" (returns unsigned_long_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "strtod" (returns double (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char))))
+(call-effects "strtof" (returns float (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char))))

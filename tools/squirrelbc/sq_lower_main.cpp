@@ -26,7 +26,8 @@ int main(int argc, char **argv) {
   try {
     squirrel::Chunk chunk = squirrel::load(bytes.data(), bytes.size());
     std::string ir = squirrel::lower_module(chunk, argv[1]);
-    std::fwrite(ir.data(), 1, ir.size(), stdout);
+    const size_t ir_size = ir.size();  // before data(): its exclusive loan of ir conflicts with a later size()
+    std::fwrite(ir.data(), 1, ir_size, stdout);
   } catch (const squirrel::Refused &e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 3;

@@ -143,7 +143,7 @@ else bad "members_external_local.cpp: no diagnostic"; cat "$tmp/err"; fi
 #     constructors binding reference members and a copy constructor are inferred, and time, the dynamic loader, exit
 #     and a function-local static have contracts, and temporaries of ?: and && are destroyed under tracked guard
 #     flags, so the programs are checked in full.
-for c in bind_ok libc_process conditional_temporaries; do
+for c in bind_ok libc_process conditional_temporaries libc_convert; do
   if $nfcxx -fborrowck "$cases/$c.cpp" -o "$tmp/$c" 2>"$tmp/err" && "$tmp/$c"; then
     if grep -q 'borrow check not run' "$tmp/err"; then bad "$c.cpp: refused by the gate"; cat "$tmp/err"
     else ok "$c.cpp is checked"; fi

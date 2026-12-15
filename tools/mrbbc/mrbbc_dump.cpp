@@ -101,7 +101,8 @@ int main(int argc, char **argv) {
     std::size_t ninsn = 0;
     dump_irep(m.root, 0, 0, ninsn, out);
     out += "decoded " + std::to_string(ninsn) + " instructions\n";
-    std::fwrite(out.data(), 1, out.size(), stdout);
+    const std::size_t out_size = out.size();  // before data(): its exclusive loan of out conflicts with a later size()
+    std::fwrite(out.data(), 1, out_size, stdout);
   } catch (const mrb::ReadError &e) {
     std::fprintf(stderr, "%s: %s\n", argv[1], e.what());
     return 1;

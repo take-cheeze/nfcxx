@@ -1,0 +1,49 @@
+; Trusted call-effects for the part of the SQLite C API that lib/sqlcache/sqlcache.cpp uses (--effects
+; scripts/pathb-sqlite.effects; docs/notes/pathb-borrowck.md, "Library contracts for libc and SQLite"). Like the stdio
+; file it is loaded by the driver's gate next to the others, and it describes nothing of the library's own state: a
+; connection (sqlite3 *) and a statement (sqlite3_stmt *) are memory the library allocates and owns, reached here as
+; external memory, so a handle is accepted only where it is external (a pointer sqlite3_open_v2 or sqlite3_prepare_v2
+; wrote through an `into ... (external)` effect, or a field marked [[nfcxx::external]]) and no local address is ever
+; stored in one. The calls are nothrow and keep no pointer of the caller's (noescape), except where said below.
+;
+; Strings the library reads: a filename or SQL text is read to its NUL (cstr). sqlite3_bind_text and sqlite3_bind_blob64
+; read exactly the byte count they are given (counted), and their destructor argument must be the constant
+; SQLITE_TRANSIENT, the pointer -1 (`(transient void)`): the library then copies the bytes during the call. SQLITE_STATIC
+; (null) or a destructor function would make the statement keep the caller's pointer past the call, which `noescape`
+; cannot state, so such a call is refused. A text length of -1 (read to the NUL) is not described: pass the length.
+;
+; Results: sqlite3_errmsg and sqlite3_column_* return memory the library owns (valid until the next call on the
+; connection or statement), reached as external memory. The checker does not track that lifetime: a returned pointer
+; used after sqlite3_reset or sqlite3_step is not reported (as a use after free is not).
+;
+; Out parameters: the handle sqlite3_open_v2 and sqlite3_prepare_v2 write is `(into K 0 (external))`: the pointer the
+; caller's variable then holds is external memory. sqlite3_prepare_v2's tail pointer, when not null, points into the SQL
+; text (from-arg 1). sqlite3_exec's error message (sqlite3_malloc memory, freed with sqlite3_free) is external, and its
+; callback and context arguments must be null or external (the callback runs unchecked code, so no local's address may
+; reach it).
+(call-effects "sqlite3_open_v2" (returns int (into 1 0 (external))) (nothrow) (noescape) (closed) (args (cstr char) (init (ptr void)) (value int) (external char)))
+(call-effects "sqlite3_close" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "sqlite3_prepare_v2" (returns int (into 3 0 (external)) (into 4 0 (from-arg 1 0 shared))) (nothrow) (noescape) (closed) (args (external void) (cstr char) (value int) (init (ptr void)) (init-opt (ptr char))))
+(call-effects "sqlite3_exec" (returns int (into 4 0 (external))) (nothrow) (noescape) (closed) (args (external void) (cstr char) (external void) (external void) (init-opt (ptr char))))
+(call-effects "sqlite3_free" (returns void) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "sqlite3_step" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "sqlite3_reset" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "sqlite3_clear_bindings" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "sqlite3_finalize" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "sqlite3_changes" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "sqlite3_errmsg" (returns (ptr (const char)) (external)) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "sqlite3_bind_int" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int) (value int)))
+(call-effects "sqlite3_bind_int64" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int) (value long_long)))
+(call-effects "sqlite3_bind_double" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int) (value double)))
+(call-effects "sqlite3_bind_null" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "sqlite3_bind_text" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int) (counted char 3) (value int) (transient void)))
+(call-effects "sqlite3_bind_blob" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int) (counted char 3) (value int) (transient void)))
+(call-effects "sqlite3_bind_blob64" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int) (counted char 3) (value unsigned_long_long) (transient void)))
+(call-effects "sqlite3_column_count" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "sqlite3_column_type" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "sqlite3_column_bytes" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "sqlite3_column_int" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "sqlite3_column_int64" (returns long_long) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "sqlite3_column_double" (returns double) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "sqlite3_column_blob" (returns (ptr (const void)) (external)) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "sqlite3_column_text" (returns (ptr (const unsigned_char)) (external)) (nothrow) (noescape) (closed) (args (external void) (value int)))

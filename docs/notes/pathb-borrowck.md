@@ -1116,6 +1116,47 @@ memory in its body: any access through it is `contract-not-closed`, so an inferr
 body only passes on, and a call to such a summary reads nothing through it. `TYPE` may be `void` (nothing is read),
 and a null pointer qualifies (see "Heap allocation").
 
+### Library contracts for libc and SQLite
+
+`scripts/pathb-libc.effects` and `scripts/pathb-sqlite.effects` describe the calls first-party code makes that take a
+pointer to write through, or return library memory. Three contract forms were added for them (the checker, the QBE
+emitter and its oracle parse them alike):
+
+- `(init-opt T)` is an `init` argument that may also be a null pointer, which is then no place and written by no one
+  (`strtoul`'s end pointer, `sqlite3_prepare_v2`'s tail, `sqlite3_exec`'s error message). Any other `init` argument
+  refuses a null pointer.
+- `(into K OFF (external))` says the pointer the callee leaves at byte OFF of argument K points to memory no local
+  storage reaches (`sqlite3_open_v2`'s connection, `sqlite3_prepare_v2`'s statement). The caller's variable then holds
+  external memory, which `(external void)` arguments accept. Trusted at calls only: a module's definition is refused.
+- `(transient void)` is an argument that must be the constant `SQLITE_TRANSIENT` (the pointer `-1`). `SQLITE_STATIC`
+  (null) or a function would make a statement keep the caller's bound pointer, which `noescape` cannot state, so
+  such a call is refused (`libc2/sqlite_static_refused.cpp`).
+
+An `into` effect with a `from-arg` source may also name a `cstr` argument and a destination that is itself a pointer
+(`(init-opt (ptr char))`): `strtol`, `strtoul`, `strtoll`, `strtoull` (and glibc's `__isoc23_` names) and `strtod`,
+`strtof` read a NUL-terminated string and store a pointer into it through the end pointer, so the end pointer borrows
+the string as a returned alias does. A use of it after the string's scope ends is `use-after-scope`
+(`libc2/strtol_end_dangle.cpp`), after the string is changed `loan-conflict` (`libc2/strtol_end_string.cpp`), and
+`*end` of a live one is checked (`strtol_ok.cpp`). A null end pointer is accepted (`strtol_ok.cpp`).
+
+| Function | Contract |
+| --- | --- |
+| `waitpid` | the status is a `write int`: it must already be initialized (`int st = 0`), since the call writes it only for a reported child, which no `(success ...)` form states exactly (`libc2/waitpid_uninit.cpp`). A null status is refused. |
+| `mmap`, `munmap` | the result and the unmapped address are external memory; an address hint is null or external. A local buffer to `munmap` is refused (`libc2/mmap_local.cpp`). |
+| `fgets` | `counted-write` of the buffer (a weak update: zero it first) and an `(unknown)` result: the buffer or null, which can be tested but not dereferenced. A count past the buffer is refused (`libc2/fgets_overrun.cpp`). |
+| `realpath` | the buffer is a `write (array 4096 char)` (`PATH_MAX`): a smaller one is refused, an uninitialized one is an error (`libc2/realpath_small.cpp`, `realpath_uninit.cpp`). The result is `(unknown)`; a null buffer (a `malloc`'d result) is refused. |
+| `sqlite3_*` | a connection or statement is an external `void` pointer. `open_v2` and `prepare_v2` write theirs through `into ... (external)`; `prepare_v2`'s tail points into the SQL text. `bind_text`, `bind_blob`, `bind_blob64` read their byte count (`counted`) and need `SQLITE_TRANSIENT`; a length of -1 is not described. `errmsg` and `column_*` return external memory, whose lifetime (until the next call on the statement) is not tracked, as a use after `free` is not. `exec`'s callback and context are external or null. |
+
+Still refused: `waitpid` with a null status, `realpath` with a null buffer, `sqlite3_bind_text` with `SQLITE_STATIC`, and
+any caller whose other calls (`std::ifstream`) have no contract. `lib/sqlcache/sqlcache.cpp` is still refused as a whole,
+by `return with unknown pointer provenance` in its libstdc++ instantiations, not by a SQLite call.
+
+First-party code: a `data()` call on a local non-const `std::vector` or `std::string` is an exclusive loan, so
+`fwrite(v.data(), 1, v.size(), f)` is `loan-conflict` (the later `size()` reads the object). Binding the size first
+(`const size_t n = v.size();`), or a `const` reference, ends the conflict without changing behaviour; `tools/bundle`,
+`tools/mrbbc`, `tools/mpy`, `tools/squirrelbc` and `tools/pathb-ptx-emit` were changed so. A parameter or a member reached
+through a pointer is not reported. `tests/pathb-borrow/libc2/*.cpp` cover the contracts: `// EXIT:` and `// DIAG:`.
+
 ### Heap allocation (`scripts/pathb-heap.effects`)
 
 The global `operator new` forms return external memory, and the `operator delete` forms take it:
