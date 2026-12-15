@@ -4451,11 +4451,41 @@ static MIvar *ivar_node(MIvar **head, const char *name) {
   return NULL;
 }
 
+/* IVAR_SLOT: the instances of a class mostly set their instance variables in one order, so the inline slot a name took in
+ * one of them is where to look first in another. Kept per class and name under the ivar epoch; a hit is the slot of the name
+ * on the object itself (a removed variable's slot loses its name, see MRBBC_CX_REMOVE_IVAR). */
+#ifndef MRBBC_NO_IVAR_CACHE
+typedef struct IvarSlotCache { const MClass *cls; const char *name; unsigned long epoch; int idx; } IvarSlotCache;
+static IvarSlotCache ivar_slot_cache[IVAR_CACHE_SIZE];
+#endif
+static MIvar *obj_ivar(MObj *o, const char *name) {
+#ifndef MRBBC_NO_IVAR_CACHE
+  IvarSlotCache *e = &ivar_slot_cache[lookup_slot(o->cls, name, IVAR_CACHE_SIZE)];
+  MIvar *v;
+  if (e->cls == o->cls && e->name == name && e->epoch == ivar_epoch && e->idx < o->nused && o->slot[e->idx].name == name)
+    return &o->slot[e->idx];
+  v = ivar_node(&o->ivars, name);
+  if (v != NULL && obj_slot(o, v)) {
+    e->cls = o->cls;
+    e->name = name;
+    e->epoch = ivar_epoch;
+    e->idx = (int)(v - o->slot);
+  }
+  return v;
+#else
+  return ivar_node(&o->ivars, name);
+#endif
+}
+
 void mrbbc_getiv(MV *dst, const MV *self, const char *name) {
-  MIvar **head = ivars_of(self), *v;
+  MIvar **head, *v;
   MV out;
   out = nil_value();
-  if (head != NULL && (v = ivar_node(head, name)) != NULL) out = *ivar_val(v);
+  if (tag_of(self) == MRBBC_OBJ) {
+    if ((v = obj_ivar(obj_of(self), name)) != NULL) out = *ivar_val(v);
+  } else if ((head = ivars_of(self)) != NULL && (v = ivar_node(head, name)) != NULL) {
+    out = *ivar_val(v);
+  }
   rc_push_item(dst, out);
 }
 
@@ -4678,7 +4708,7 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *val) {
   check_mutable(self);
   MIvar **head = ivars_of(self), *v;
   if (head == NULL) mrbbc_raise("NotImplementedError", "an instance variable of this value is not lowered yet");
-  if ((v = ivar_node(head, name)) != NULL) {
+  if ((v = tag_of(self) == MRBBC_OBJ ? obj_ivar(obj_of(self), name) : ivar_node(head, name)) != NULL) {
     rc_set_item(&v->val, *val);
     return;
   }
@@ -28116,8 +28146,10 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       for (pp = head; pp != NULL && *pp != NULL; pp = &(*pp)->next) {
         if (strcmp((*pp)->name, key) == 0) {
           check_mutable(recv);
-          rc_push_item(dst, *ivar_val(*pp));
-          *pp = (*pp)->next;
+          MIvar *gone = *pp;
+          rc_push_item(dst, *ivar_val(gone));
+          *pp = gone->next;
+          gone->name = ""; /* an inline slot stays in the object: IVAR_SLOT must not find it */
           ivar_epoch++; /* the instance variable caches may hold the node */
           return;
         }
