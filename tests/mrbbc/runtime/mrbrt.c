@@ -12821,7 +12821,9 @@ static int def_plain(const MDef *d) {
 static void ic_fast(SendIC *ic, int finder, const MDef *d) {
   ic->eptr = &meth_epoch;
   ic->aptr = &pending_alias_owner;
-  ic->fast = finder != 1 && d != NULL && ic->checked != 0 && (ic->checked & 3) == 0 && def_plain(d);
+  /* an explicit receiver's call (finder 1) checks the visibility, which a public method passes for any caller */
+  ic->fast = (finder != 1 || (d != NULL && d->visibility == 0)) && d != NULL && ic->checked != 0 && (ic->checked & 3) == 0 &&
+             def_plain(d);
   ic->fid = d != NULL ? d->id : 0;
 }
 typedef char send_ic_fits[sizeof(SendIC) <= MRBBC_SEND_IC_BYTES ? 1 : -1];
@@ -12864,6 +12866,10 @@ static __attribute__((noinline)) int find_ic_from(int finder, const MV *caller, 
     if (prim && ic->cls == class_of_value(recv)) return -1;
   } else if (ic->epoch == meth_epoch && plain && ic->cls == obj_of(recv)->cls) {
     ic->recv = *recv;
+    if (ic->fast && ic->checked == IC_CALL(argc, kw)) {
+      pending_alias_owner = NULL;
+      return ic->fid;
+    }
     return ic_hit(ic, finder, caller, recv, name, argc, kw);
   }
   id = finder == 0 ? mrbbc_find(recv, name, argc, kw) : finder == 1 ? find_send_from(caller, recv, name, argc, kw)
@@ -12933,6 +12939,39 @@ int mrbbc_find_ic(int finder, const MV *recv, const char *name, long argc, long 
 
 int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long argc, long kw, void *cell) {
   return find_ic_from(1, self, recv, name, argc, kw, cell);
+}
+
+/* SEND_CACHE: the inline caches of the shared send sites, one table for every site. An entry is a send cell of one name and
+ * finder (a site's name is its static string, so the pointer is the name); its receiver checks are find_ic_from's. */
+#if defined(MRBBC_SEND_CACHE) && MRBBC_SEND_CACHE > 0
+typedef struct SendCache { const char *name; long finder; SendIC ic; } SendCache;
+static SendCache send_cache[MRBBC_SEND_CACHE];
+#endif
+int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw) {
+  /* find_ic_from's finders: 0 mrbbc_find's (self), 1 an explicit receiver's, 2 mrbbc_find_any's */
+  int f = finder == 0 ? 2 : finder == 1 ? 1 : 0;
+  const MV *r = f == 0 ? self : recv;
+#if defined(MRBBC_SEND_CACHE) && MRBBC_SEND_CACHE > 0
+  int tag = tag_of(r);
+  const void *key = tag == MRBBC_OBJ ? (const void *)obj_of(r)->cls : tag == MRBBC_CLS ? (const void *)cls_of(r)
+                                                                                     : (const void *)(uintptr_t)tag;
+  SendCache *e = &send_cache[lookup_slot(key, name, MRBBC_SEND_CACHE)];
+  if (e->name != name || e->finder != f) {
+    memset(e, 0, sizeof *e);
+    e->name = name;
+    e->finder = f;
+  }
+  /* mrbbc_find_ic's hot path, for every finder (a fast method of an explicit receiver's call is public) */
+  if (e->ic.epoch == meth_epoch && e->ic.def != NULL && same_value(&e->ic.recv, r) && e->ic.checked == IC_CALL(argc, kw) &&
+      e->ic.fast) {
+    pending_alias_owner = NULL;
+    return e->ic.fid;
+  }
+  return find_ic_from(f, f == 1 ? self : NULL, r, name, argc, kw, &e->ic);
+#else
+  return f == 2 ? mrbbc_find_any(r, name, argc, kw) : f == 1 ? mrbbc_find_send_self(self, r, name, argc, kw)
+                                                     : mrbbc_find(r, name, argc, kw);
+#endif
 }
 
 int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub) {

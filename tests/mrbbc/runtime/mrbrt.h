@@ -246,6 +246,10 @@ void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min
 int mrbbc_find(const MV *self, const char *name, long argc, long kw);
 int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_send_self(const MV *self, const MV *recv, const char *name, long argc, long kw);
+/* A shared send site's lookup (--shared-dispatch without inline caches): finder 0 is mrbbc_find_any's of recv, 1
+ * mrbbc_find_send_self's, any other mrbbc_find's of self. name is the site's static string. -DMRBBC_SEND_CACHE=entries keeps
+ * each answer in a table of that many send inline caches keyed by the receiver's class and name (none by default). */
+int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw);
 int mrbbc_find_init(const MV *obj, long argc, long kw);
 /* SUPER: the method of the superclass of the class method number `method` is defined in, called on self (the name is
  * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
