@@ -12,7 +12,7 @@ root=$(cd "$dir/../../.." && pwd)
 rt=$root/tests/mrbbc/runtime
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-onig_out=$("$rt/onigmo.sh")
+onig_out=$("$rt/naraku.sh") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 "$root/tests/mrbbc/lower/build_lower.sh" "$work/lower"
