@@ -1092,10 +1092,18 @@ typedef struct RString {
 } RString;
 #define RSTR_EMBED_P(s) (((s)->flags & 1u) != 0)
 #define RSTR_NOFREE_P(s) (((s)->flags & 2u) != 0)
+/* The header of the String: NOFREE when it borrows its bytes (mrbbc_str_borrowed), so a native that keeps a pointer into a
+ * mapped file's bytes (lcf's ShortArray view) does so here too; never EMBED. A static copy: read it before the next call. */
 static inline RString *mrb_str_ptr(mrb_value v) {
-  static RString copy_header;  /* flags 0: an owned copy, not NOFREE */
-  copy_header.value = v;
-  return &copy_header;
+  static RString header;
+  const char *p = NULL;
+  long n = 0;
+  header.value = v;
+  header.flags = mrbbc_str_borrowed(&v) ? 2u : 0u;
+  mrbbc_str_view(&v, &p, &n);
+  header.as.heap.ptr = (char *)p;
+  header.as.heap.len = (mrb_int)n;
+  return &header;
 }
 typedef int (*mrb_each_obj_fn)(mrb_state *M, RBasic *obj, void *data);
 static inline void mrb_objspace_each_objects(mrb_state *M, mrb_each_obj_fn fn, void *data) { (void)M; (void)fn; (void)data; }
