@@ -4,15 +4,95 @@ Status: **native QBE route implemented; library crates too.** `scripts/mrustc-mo
 `-C codegen-type=monomir` output through `scripts/monomir-to-pathb.rb`, Path B IR and QBE (the SSA route,
 `scripts/pathb-ssa-build`). The program and its reachable generic functions use this route; the remaining crate
 functions link against mrustc's gcc-built objects. With `MRUSTC_MONOMIR_OWN=1` every function of the dump is
-translated (static), so the standard library code the program reaches runs through QBE too. The C route
-(`scripts/mrustc-nfcc.sh`, see `mrustc-frontend.md`) remains available.
+translated (static), so the standard library code the program reaches runs through QBE too. The [C route](mrustc-frontend.md) documents the earlier cproc pipeline.
 
-Run `tests/mrustc/run-monomir.sh` for the runtime suite (21 programs: integer matches, atomics, threads, 128-bit
-arithmetic, bit intrinsics, string matches, unsized values, enum niches, drop flags, ...); it passes with and without `MRUSTC_MONOMIR_OWN=1`. Run real crates
-with `tests/realworld/run_mrustc.sh --monomir [case...]`; the driver reads the dump's `crate` records to find
-dependency objects, including crates supplied through `--extern`. (Last checked before the library-crate work:
-the regex and batch cases pass; Serde JSON prints the first three expected lines and then aborts during serialization,
-its `State::eq` receiving an invalid state byte.) A type's `#type_id`, which the dump does not have, is the address of
+Run `scripts/setup-mrustc.sh` to build Rust 1.90.0. Setup replays the changes from
+`take-cheeze/mrustc` at `6c360afd` on `thepowersgang/mrustc` at `a183c7b4`. It verifies the resulting
+Git tree before checkout. This keeps the fork's scope markers for borrow checking and adds support
+for bounds such as `Iterator<Item = impl AsRef<[u8]>>`. The compiler and library must be rebuilt
+together because upstream changed how it serializes MIR string literals. To use another build, set
+`MRUSTC` to its compiler and `MRUSTC_STD` to its matching `output-1.90.0` directory.
+
+### Faster repeat builds
+
+Use the same local cache options as the nfcxx driver. For example, run this twice.
+
+```sh
+scripts/mrustc-monomir.sh --cache=build/cache --cache-log=build/rust-cache.log \
+  tests/mrustc/vec_sum.rs -o build/vec_sum
+```
+
+`NFCXX_CACHE` and `NFCXX_CACHE_LOG` provide the same settings. Caching is opt-in. For a
+self-contained source, a hit skips mrustc, MIR translation, QBE and assembly. The key includes
+source and compiler contents, compile arguments, Rust library metadata and backend tools.
+After editing a self-contained source, mrustc runs again. If the resulting MIR is
+byte-identical to a cached version under the same source path, compiler, libraries,
+options and backend tools, the driver restores the object and crate list. For example,
+appending a comment can produce a `mrustc miss` followed by `mrustc-mir hit` in the log.
+The next unchanged build can hit the source cache directly.
+
+For modules, includes, environment macros, external crates and unfamiliar flags, the driver
+runs mrustc first and keys the backend object on the emitted MIR and dependency layouts.
+The linker always runs using the current crate objects. Requests to keep intermediates or
+report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
+
+On an object miss, the driver also looks up each reachable function in
+`$NFCXX_CACHE/mrustc/ssa`. A hit reuses the optimized SSA for the same Path B function,
+module layout, Ruby version and optimizer implementation. For example,
+`mrustc-ssa hits=107 misses=8` in the cache log means eight functions needed conversion
+and optimization. An object hit skips this step entirely.
+
+When the MIR changes and no object matches, the backend translates the dump again
+and recomputes reachability, global data, ABI layout and QBE output for the current
+module. The local cache has no eviction policy. Remove its `mrustc/ssa`
+subdirectory to reclaim the per-function storage.
+
+### Persistent compiler session on Linux
+
+Build the optional helper after `scripts/setup-mrustc.sh`. It uses GNU ld's
+`--wrap`, `nm` and the pinned compiler's build objects. Rebuild it whenever you
+rebuild mrustc. Start a session for one Rust 2021 program with
+
+```sh
+scripts/setup-mrustc-session.sh
+NFCXX_CACHE=build/cache NFCXX_LD=lld scripts/mrustc-session.rb main.rs -o build/main
+```
+
+Omit `NFCXX_LD=lld` if LLD is unavailable. Press Enter for the first build and
+again after each edit. Each line requests one build and prints `ok` or `failed`.
+Only run the output after `ok`. A failed build may leave the previous binary in
+place. End the session with Ctrl-D or close its input pipe.
+
+The parent preloads the serialized Rust metadata for core, alloc and std once.
+For a core library with no external dependencies it also resolves references
+inside core once, before the first request. The children skip only the two
+binding walks over that exact library. Other libraries and user code still
+go through binding on each compile. Run `tests/mrustc/run-monomir.sh --session`
+to compile the runtime fixtures as successive edits in a single session.
+
+On a cache miss it forks a child before parsing the current source. Each child
+uses private copies of the metadata and runs name resolution, type checking
+and MIR generation again. This isolates failed compiles from later edits.
+The session checks library metadata changes between requests. Restart after
+changing the toolchain. For other editions or extra flags use the ordinary driver.
+
+See [Rust compile and runtime measurements](mrustc-speed.md) for the comparison with Relax and rustc.
+
+### Runtime coverage
+
+Run `tests/mrustc/run-monomir.sh` for the 27 runtime programs. They cover const generic enum
+constructors, associated type bounds, ties-to-even rounding, pointer atomics, integer matches,
+threads, 128-bit arithmetic, bit intrinsics, string matches, unsized values, enum niches and drop flags.
+The suite runs with and without `MRUSTC_MONOMIR_OWN=1`. The floating-point intrinsics use libm's
+`roundeven` and `roundevenf` and libgcc's integer-exponent power helpers.
+
+Run real crates with `tests/realworld/run_mrustc.sh [case...]`. The driver reads the dump's `crate` records to find
+dependency objects, including crates supplied through `--extern`. The batch, clap, regex and Serde JSON
+cases pass. Serde JSON exercises two layout details. A single-variant enum still has a nested
+variant record with its own field offsets. An indexed read from a static in another crate needs
+the element size, which a direct copy into a typed local supplies when the dependency has no MIR dump.
+
+A type's `#type_id`, which the dump does not have, is the address of
 a weak one-byte object `__typeid_<type>` defined by each object naming it, as in mrustc's C. A type whose
 symbol is cut (over 128 characters, ending in `$<hash>`) cannot be given the C name; its TypeId is a weak object of
 the cut name, so it differs from the C route's.

@@ -902,7 +902,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
  * tr_s and tr_s!, Array#zip and transpose, File.extname, File.basename, and sub! and gsub! with a String replacement; dig of
  * a Hash or an Array, Array#at, Hash#except, slice (a Hash's keys, an Array's or a String's [] of one or two), values_at,
  * !~, has_key? and member? of a Hash, Array#flatten! and compact!, Array#intersect?, one? and all? without a block,
- * Hash#to_hash, String#lines and ceil. A negative nargs is a splat: args[0] is the Array of the arguments. */
+ * Hash#to_hash, String#lines, ceil and reverse!. A negative nargs is a splat: args[0] is the Array of the arguments. */
 enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, MRBBC_X_UNSHIFT, MRBBC_X_UNSHIFT_SPLAT, MRBBC_X_TR,
                        MRBBC_X_TR_BANG, MRBBC_X_TR_S, MRBBC_X_TR_S_BANG, MRBBC_X_ZIP, MRBBC_X_TRANSPOSE, MRBBC_X_EXTNAME,
                        MRBBC_X_BASENAME, MRBBC_X_SUB_BANG, MRBBC_X_GSUB_BANG, MRBBC_X_GREP, MRBBC_X_GREP_V, MRBBC_X_FILL,
@@ -910,7 +910,7 @@ enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, 
                        MRBBC_X_STEP, MRBBC_X_INJECT, MRBBC_X_REDUCE, MRBBC_X_DIG, MRBBC_X_AT, MRBBC_X_EXCEPT, MRBBC_X_SLICE,
                        MRBBC_X_VALUES_AT, MRBBC_X_NOT_MATCH, MRBBC_X_HAS_KEY, MRBBC_X_MEMBER, MRBBC_X_FLATTEN_BANG,
                        MRBBC_X_COMPACT_BANG, MRBBC_X_INTERSECT_P, MRBBC_X_ONE_P, MRBBC_X_ALL_P, MRBBC_X_TO_HASH, MRBBC_X_LINES,
-                       MRBBC_X_CEIL, MRBBC_X_CONCAT, MRBBC_X_INSERT, MRBBC_X_PRODUCT };
+                       MRBBC_X_CEIL, MRBBC_X_CONCAT, MRBBC_X_INSERT, MRBBC_X_PRODUCT, MRBBC_X_REVERSE_BANG };
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 /* Kernel#Complex(a[, b]) of the arguments argv[1..argc] (argv[0] is self): a Complex of Integer or Float parts. */
 void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);
@@ -1310,7 +1310,8 @@ enum mrbbc_core_extra { MRBBC_CX_CAUSE, MRBBC_CX_SET_BACKTRACE, MRBBC_CX_BACKTRA
                         MRBBC_CX_PUBLIC_INSTANCE_METHODS, MRBBC_CX_LAZY, MRBBC_CX_FORCE,
                         MRBBC_CX_PRIVATE_INSTANCE_METHODS, MRBBC_CX_DECONSTRUCT, MRBBC_CX_DECONSTRUCT_KEYS,
                         MRBBC_CX_PAT_VALUES, MRBBC_CX_EXCEPT, MRBBC_CX_LAST_MATCH,
-                        MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE };
+                        MRBBC_CX_REGEXP_UNION, MRBBC_CX_REGEXP_ESCAPE,
+                        MRBBC_CX_INSTANCE_VARIABLES };
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* MATCHERR: NoMatchingPatternError "pattern not matched" (mruby 4.1's message) unless v is truthy */
 void mrbbc_matcherr(const MV *v);

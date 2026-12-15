@@ -1,0 +1,41 @@
+# Prepare the pinned mrustc source checkout without publishing a fork or vendoring its diff.
+require "open3"
+require "tmpdir"
+
+src, url, tree = ARGV
+fork = "6c360afd9c45c8fdec0f14b559def94dddff8352"
+base = "d85e86b199e2522d74bee19efa6ebf3af596270f"
+upstream = "a183c7b4726bbc1af1a853172ee52cf107b6af63"
+
+# Use a temporary index so a failed replay leaves the checkout untouched.
+def git_output(*args, env: {}, input: "")
+  out, status = Open3.capture2(env, "git", *args, stdin_data: input)
+  exit(status.exitstatus || 1) unless status.success?
+  out
+end
+
+Dir.chdir(src) do
+  abort "setup-mrustc: local changes in #{src}, please save them first" unless system("git", "diff", "--quiet", "HEAD")
+  unless system("git", "cat-file", "-e", fork)
+    git_output("fetch", url, fork)
+  end
+  unless system("git", "cat-file", "-e", upstream)
+    git_output("fetch", "https://github.com/thepowersgang/mrustc", upstream)
+  end
+  unless git_output("rev-parse", "HEAD^{tree}").strip == tree
+    patch = git_output("diff", "--no-renames", "-U1", base, fork)
+    # Upstream moved the unique_ptr from the module entry to the individual HIR item.
+    patch.sub!("vi.second->publicity.is_global()", "vi.second.publicity.is_global()")
+    patch.sub!("return e->m_params;", "return (*e)->m_params;")
+    Dir.mktmpdir do |dir|
+      index = { "GIT_INDEX_FILE" => "#{dir}/index" }
+      git_output("read-tree", upstream, env: index)
+      git_output("apply", "--cached", "-", env: index, input: patch)
+      actual = git_output("write-tree", env: index).strip
+      abort "setup-mrustc: unexpected source tree #{actual}" unless actual == tree
+    end
+    commit = git_output("-c", "user.name=nfcxx", "-c", "user.email=nfcxx@localhost",
+                        "commit-tree", tree, "-p", upstream, "-m", "Replay mrustc #{fork} on #{upstream}")
+    git_output("checkout", "--quiet", "--detach", commit.strip)
+  end
+end

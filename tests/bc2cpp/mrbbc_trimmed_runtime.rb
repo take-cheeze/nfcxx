@@ -32,8 +32,8 @@ check = lambda do |ok, what|
   checks += 1
 end
 
-onig, onig_status = Open3.capture2(File.join(rt, 'onigmo.sh'))
-abort 'onigmo.sh failed' unless onig_status.success?
+onig, onig_status = Open3.capture2(File.join(rt, 'naraku.sh'))
+abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
 
 Dir.mktmpdir('mrbbc-trimmed') do |work|

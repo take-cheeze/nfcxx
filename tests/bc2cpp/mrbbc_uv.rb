@@ -11,8 +11,8 @@ require_relative '../../bc2cpp/tools/script_world/mrbbc_runtime_cache'
 require_relative '../../bc2cpp/tools/script_world/reference_ruby'
 
 root = File.expand_path('../..', __dir__)
-onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/onigmo.sh'))
-abort 'onigmo.sh failed' unless onig_status.success?
+onig, onig_status = Open3.capture2(File.join(root, 'tests/mrbbc/runtime/naraku.sh'))
+abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
 lower = File.join(root, 'build/mrbbc/mrbbc_lower')
 qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))

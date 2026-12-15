@@ -1,6 +1,9 @@
 # Rust programs through mrustc and nfcxx's C pipeline
 
-Status: **Rust programs run with every crate they link compiled by nfcxx.** `MRUSTC_NFCC_CRATES=all` compiles each
+This note records the former cproc pipeline. For the current compiler pin and runtime tests, see
+[the monomir route](mrustc-monomir.md).
+
+Historical status: **Rust programs run with every crate they link compiled by nfcxx.** `MRUSTC_NFCC_CRATES=all` compiles each
 rlib of mrustc's link command (13 for a program that uses `Vec`, iterators and `format!`: `core`, `alloc`, `std`,
 `compiler_builtins`, `libc`, `hashbrown`, `std_detect`, ...) through the same pipeline as the program. The programs
 print the expected output, `std::env::args` sees its arguments, and a panic prints its message and aborts as mrustc's
@@ -25,7 +28,7 @@ the program, and each crate of MRUSTC_NFCC_CRATES (cached as build/mrustc/nfcxx/
 
 `scripts/mrustc-nfcc.sh prog.rs -o prog` builds the program. `MRUSTC_NFCC_CRATES` names the crates to compile through
 nfcxx (`core alloc std`, or `all`); `MRUSTC_NFCC_CORE=1` is `core` alone. A crate is rebuilt when its C file or the
-rewrite scripts are newer than its object. `scripts/setup-mrustc.sh` builds mrustc and the 1.90 standard library into
+rewrite scripts are newer than its object. `scripts/setup-mrustc.sh` built mrustc and the 1.90 standard library into
 `build/mrustc/src` (pinned commit `2945c54b` on take-cheeze/mrustc branch `nfcxx/mold3-followups`: upstream `d85e86b` plus the
 fixes in that branch's `NFCXX-FIXES.md`, rows 22 to 41 being the ones mold 3 needed, section 7; from the mrustc
 `build-1.90.0.sh` steps, with `MRUSTC_REPO` to override the repository). The census and the rewrites were re-run on this

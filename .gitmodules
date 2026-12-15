@@ -34,3 +34,6 @@
 [submodule "3rd/sljit"]
 	path = 3rd/sljit
 	url = https://github.com/zherczeg/sljit
+[submodule "3rd/naraku"]
+	path = 3rd/naraku
+	url = https://github.com/makenowjust/naraku

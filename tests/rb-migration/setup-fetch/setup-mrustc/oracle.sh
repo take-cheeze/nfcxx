@@ -8,29 +8,25 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD; work=$root/build/mrustc; src=$work/src
-# take-cheeze/mrustc, branch nfcxx/mold3-followups: nfcxx/patches (the tracking branch: nfcxx/fixes, upstream
-# thepowersgang/mrustc d85e86b plus nfcxx's fixes, plus the open bug PRs, with the fixes that build mold 3: bugs 22 to 41
-# of NFCXX-FIXES.md, one commit each), bug 41 redone so that lifted statics stay private (nfcxx/lifted-private), the
-# emulated 128-bit multiply from 64-bit halves, and minicargo's OUT_DIR laid out as cargo's. On top of that, branch
-# nfcxx/borrowck-scope-end: scope ends in the monomir dump for scripts/mrustc-borrowck.rb (MRUSTC_MMIR_SCOPE_END=1),
-# and -Z disable-mir-opt also without inlining after monomorphisation. MRUSTC_REPO overrides the repository.
 url=${MRUSTC_REPO:-https://github.com/take-cheeze/mrustc}
-pin=6c360afd
+tree=6c7bd11a3aedac5d6865f7422a7b0060a0599e4e
 jobs=${PARLEVEL:-$(nproc 2>/dev/null || sysctl -n hw.ncpu)}
 
-if [ "${FORCE:-}" != 1 ] && [ -x "$src/bin/mrustc" ] && [ -f "$src/output-1.90.0/libstd.rlib.o" ]; then
+if [ "${FORCE:-}" != 1 ] && [ "$(cat "$work/built-tree" 2>/dev/null)" = "$tree" ] && [ -x "$src/bin/mrustc" ] && [ -f "$src/output-1.90.0/libstd.rlib.o" ]; then
   exit 0
 fi
-if [ ! -d "$src/.git" ]; then
+if [ ! -e "$src/.git" ]; then
   mkdir -p "$work"
   rm -rf "$src"
   git clone --quiet "$url" "$src"
 fi
-git -C "$src" checkout --quiet "$pin"
+ruby scripts/mrustc-source.rb "$src" "$url" "$tree"
+rm -f "$work/built-tree"
 
 # The steps of mrustc's build-1.90.0.sh: the compiler, the rustc source, then the libraries (core, alloc, std, ...).
 export RUSTC_VERSION=1.90.0 MRUSTC_TARGET_VER=1.90 OUTDIR_SUF=-1.90.0 MINICARGO_DEFER_CODEGEN=1 PARLEVEL=$jobs
 make -C "$src" -j"$jobs"
 make -C "$src" RUSTCSRC
 make -C "$src" -f minicargo.mk LIBS
+echo "$tree" > "$work/built-tree"
 echo "setup-mrustc: $src/bin/mrustc and $src/output-1.90.0 built"

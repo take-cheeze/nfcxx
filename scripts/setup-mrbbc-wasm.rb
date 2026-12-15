@@ -41,10 +41,10 @@ rescue SystemCallError
 end
 lower = ScriptWorldMrbbcBuild.lower
 run!({}, File.join(ROOT, 'scripts/setup-mrbbc.sh')) unless File.executable?(lower)
-onig_dir = File.join(ROOT, 'build/mrbbc-onigmo-wasm')
+onig_dir = File.join(ROOT, 'build/mrbbc-naraku-wasm')
 onig_inc, onig_lib = run!({ 'CC' => emcc, 'AR' => 'emar', 'RANLIB' => 'emranlib',
-                            'MRBBC_ONIGMO_HOST' => 'wasm32-unknown-emscripten' },
-                          File.join(ROOT, 'tests/mrbbc/runtime/onigmo.sh'), onig_dir).lines.map(&:chomp)
+                            'MRBBC_NARAKU_HOST' => 'wasm32-unknown-emscripten' },
+                          File.join(ROOT, 'tests/mrbbc/runtime/naraku.sh'), onig_dir).lines.map(&:chomp)
 runtime = File.join(ROOT, 'tests/mrbbc/runtime')
 rt_flags = ['-std=c99', '-O2', "-DMRBBC_VALUE=#{VALUE}", '-DMRBBC_LIBUV=1', "-I#{onig_inc}"]
 # every file a build reads (a superset): the stamp's digest

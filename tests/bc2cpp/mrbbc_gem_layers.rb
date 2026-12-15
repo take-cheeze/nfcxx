@@ -27,8 +27,8 @@ rt = File.join(root, 'tests/mrbbc/runtime')
 qbe = ENV.fetch('QBE', File.join(root, 'build/qbe/qbe'))
 lower = File.join(root, 'build/mrbbc/mrbbc_lower')
 abort 'run scripts/setup-mrbbc.sh and scripts/setup-qbe.sh first' unless [lower, qbe].all? { |p| File.executable?(p) }
-onig, onig_status = Open3.capture2(File.join(rt, 'onigmo.sh'))
-abort 'onigmo.sh failed' unless onig_status.success?
+onig, onig_status = Open3.capture2(File.join(rt, 'naraku.sh'))
+abort 'naraku.sh failed' unless onig_status.success?
 onig_inc, onig_lib = onig.split("\n")
 cc = ENV.fetch('CC', 'cc')
 extra = Shellwords.split(ENV.fetch('RT_CFLAGS', ''))

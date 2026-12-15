@@ -92,7 +92,8 @@ constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kX
               kXGsubBang = 14, kXGrep = 15, kXGrepV = 16, kXFill = 17, kXCpxPolar = 18, kXCpxRect = 19, kXStep = 20,
               kXInject = 21, kXReduce = 22, kXDig = 23, kXAt = 24, kXExcept = 25, kXSlice = 26, kXValuesAt = 27,
               kXNotMatch = 28, kXHasKey = 29, kXMember = 30, kXFlattenBang = 31, kXCompactBang = 32, kXIntersectP = 33,
-              kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39, kXInsert = 40, kXProduct = 41;
+              kXOneP = 34, kXAllP = 35, kXToHash = 36, kXLines = 37, kXCeil = 38, kXConcat = 39, kXInsert = 40, kXProduct = 41,
+              kXReverseBang = 42;
 // The mruby core builtins of the Discourse census that no other helper takes (enum mrbbc_core_more): backtrace, exception,
 // a blockless reverse_each, clamp, truncate with digits, and select!, keep_if and filter! with a block.
 constexpr int kCmBacktrace = 0, kCmException = 1, kCmReverseEach = 2, kCmClamp = 3, kCmTruncate = 4, kCmSelectBang = 5,
@@ -104,7 +105,7 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxInstanceMethods = 16, kCxPublicInstanceMethods = 17, kCxLazy = 18, kCxForce = 19,
               kCxPrivateInstanceMethods = 20, kCxDeconstruct = 21, kCxDeconstructKeys = 22,
               kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25,
-              kCxRegexpUnion = 26, kCxRegexpEscape = 27;
+              kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -142,6 +143,7 @@ int core_extra_method(const std::string &name, unsigned n) {
   // Regexp.union(pattern, ...) or union(array) and Regexp.escape/quote(string) (any other receiver is NoMethodError)
   if (n <= 14 && name == "union") return kCxRegexpUnion;
   if (n == 1 && (name == "escape" || name == "quote")) return kCxRegexpEscape;
+  if (n == 0 && name == "instance_variables") return kCxInstanceVariables;
   return -1;
 }
 // The blockless calls a fused with_index or each_with_index follows (enum mrbbc_with_index; with_index_kind).
@@ -431,7 +433,7 @@ struct Shared {
     bool needs_class_self;
   };
   std::vector<EvalCandidate> eval_candidates;
-  std::set<const mrb::Irep *> hash_subclass_bodies;  // the bodies of `class X < Hash` (core_class_scope)
+  std::set<const mrb::Irep *> hash_subclass_bodies;  // the bodies of `class X < Hash` and `< Array` (core_class_scope)
   // Owner facts recorded by collect, for report_refusals' owner lines (--report-owners): the class body whose TDEF gives each
   // method body, and each class body's superclass ("" for none, "?" when it is not a constant or nil)
   std::map<const mrb::Irep *, const mrb::Irep *> method_class;
@@ -500,6 +502,12 @@ struct Shared {
   std::set<std::string> const_names;             // the constants the program defines (CLASS, MODULE, SETCONST, SETMCNST)
   std::size_t unknown_const_recv = SIZE_MAX;     // the pc of a send whose receiver is a constant the program never defines
   std::string host_const_recv;                  // the host constant (File, Dir, IO, FileUtils, Process, Open3) the send's receiver is, or ""
+  std::string host_const_maybe;                 // a host constant's name the receiver is read by, when the program may define it too
+  // const_scope_prepare: where the program defines each constant (by last name: the full names, "?" for a place not known),
+  // and the last names of the constants that may be an ancestor (a superclass, an include or prepend argument)
+  std::map<std::string, std::set<std::string>> const_defs;
+  std::set<std::string> ancestor_names;
+  bool ancestors_unknown = false;                // a superclass or mixin argument that is not a constant path
   std::set<std::string> in_class;                // the names a TDEF defines in a class body (a method of a class)
   std::set<std::string> top;                     // the names a TDEF defines at the top level (methods of Object)
   std::map<std::string, std::vector<const mrb::Irep *>> top_methods;
@@ -4449,10 +4457,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       if (in.op == mrb::OP_MODULE) pending_module.insert(in.args[0]);
       else pending_module.erase(in.args[0]);
       pending_cls[in.args[0]] = sym_at(irep, in.args[1], in.pc);
-      // `class X < Hash`: the superclass R[a+1] is GETCONST Hash, just before the CLASS
+      // `class X < Hash` (or `< Array`): the superclass R[a+1] is GETCONST Hash (Array), just before the CLASS
       const std::size_t sup = before(insns, i);
-      pending_hash_sub[in.args[0]] = in.op == mrb::OP_CLASS && sup < insns.size() && insns[sup].op == mrb::OP_GETCONST &&
-                                     insns[sup].args[0] == in.args[0] + 1 && sym_at(irep, insns[sup].args[1], insns[sup].pc) == "Hash";
+      const std::string sup_name = in.op == mrb::OP_CLASS && sup < insns.size() && insns[sup].op == mrb::OP_GETCONST &&
+                                   insns[sup].args[0] == in.args[0] + 1 ? sym_at(irep, insns[sup].args[1], insns[sup].pc) : "";
+      pending_hash_sub[in.args[0]] = sup_name == "Hash" || sup_name == "Array";
       if (in.op == mrb::OP_CLASS && sup < insns.size() && insns[sup].args[0] == in.args[0] + 1) {
         // a constant (GETCONST), or a constant path: GETCONST of the base into the register, then GETMCNST of each further name
         // into it (the names joined by "::", as written); anything else is "?"
@@ -4909,6 +4918,18 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   const auto &acc = sh.accessors.at(m);
   const std::string sym = "@\"" + symbol_data(sh, acc.first) + "\"";
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
+  if (g_no_ic) {
+    const std::string name = sym_arg(sh, acc.first);
+    if (acc.second) {
+      const std::string v = c.fresh();
+      c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
+      c.line("(eval (call void &\"" + sym_fn("mrbbc_setiv") + "\" " + argv + " " + name + " " + v + "))");
+      c.line("(copy " + vsize() + " " + ret + " " + v + ")");
+      return;
+    }
+    c.line("(eval (call void &\"" + sym_fn("mrbbc_getiv") + "\" " + ret + " " + argv + " " + name + "))");
+    return;
+  }
   if (acc.second) {
     const std::string v = c.fresh();
     c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
@@ -5822,6 +5843,137 @@ bool unknown_const_local(const Shared &sh, const mrb::Irep &irep, const std::vec
   return any;
 }
 
+// The constants each body may read from the program, for const_may_be_program (Ruby's lookup: the lexical crefs innermost
+// first, then the ancestors of the innermost, then Object). A definition's full name is its body's cref and the name; one
+// whose place the scan does not know (`A::B = x`, a `class A::B` in a class body, a singleton class body) is "?".
+void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
+  auto full_scope = [&](const mrb::Irep &irep) {
+    const auto lx = sh.lexical.find(&irep);
+    std::string scope = lx == sh.lexical.end() ? std::string() : lx->second;
+    std::string out;
+    for (char ch : scope) {
+      if (ch == '|') out += "::";
+      else out += ch;
+    }
+    return out;
+  };
+  // the instruction before insns[i] that last wrote R[reg] in straight-line code, or insns.size()
+  auto writer = [](const std::vector<mrb::Insn> &insns, std::size_t i, std::uint32_t reg) {
+    for (std::size_t j = before(insns, i); j < insns.size(); j = before(insns, j)) {
+      const mrb::Insn &w = insns[j];
+      if (is_jump_op(w.op)) return insns.size();
+      if (w.args.empty() || w.args[0] != reg) continue;
+      return j;
+    }
+    return insns.size();
+  };
+  auto const_last = [&](const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t w) -> std::string {
+    if (w >= insns.size() || (insns[w].op != mrb::OP_GETCONST && insns[w].op != mrb::OP_GETMCNST)) return std::string();
+    return sym_at(irep, insns[w].args.at(1), insns[w].pc);
+  };
+  std::function<void(const mrb::Irep &)> walk = [&](const mrb::Irep &irep) {
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+    const std::string scope = full_scope(irep);
+    const bool sclass = scope.find("<<") != std::string::npos;
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
+        const std::string name = sym_at(irep, in.args.at(1), in.pc);
+        // the base R[a]: nil is the cref; at the top level a constant path names the class (its body's scope is "A|B")
+        std::size_t b = writer(insns, i, in.args[0]);
+        while (b < insns.size() && insns[b].op == mrb::OP_GETMCNST && insns[b].args[0] == in.args[0]) b = writer(insns, b, in.args[0]);
+        std::string full = "?";
+        if (!sclass && b < insns.size() && insns[b].op == mrb::OP_LOADNIL) full = scope.empty() ? name : scope + "::" + name;
+        else if (!sclass && scope.empty() && b < insns.size() && insns[b].op == mrb::OP_GETCONST) {
+          for (std::size_t e = i + 1; e < insns.size(); ++e) {
+            if (insns[e].op != mrb::OP_EXEC || insns[e].args[0] != in.args[0]) continue;
+            full = full_scope(irep.reps.at(insns[e].args[1]));
+            break;
+          }
+        }
+        sh.const_defs[name].insert(full);
+        if (in.op == mrb::OP_CLASS) {
+          // the superclass R[a+1]: none, a constant, or an anonymous class (Struct.new, Class.new, Data.define), which has no
+          // constants of the program's
+          const std::size_t w = writer(insns, i, in.args[0] + 1);
+          const std::string sup = const_last(irep, insns, w);
+          if (!sup.empty()) sh.ancestor_names.insert(sup);
+          else if (w < insns.size() && insns[w].op == mrb::OP_LOADNIL) {
+          } else if (w < insns.size() && (insns[w].op == mrb::OP_SEND || insns[w].op == mrb::OP_SENDB) &&
+                     (sym_at(irep, insns[w].args.at(1), insns[w].pc) == "new" ||
+                      sym_at(irep, insns[w].args.at(1), insns[w].pc) == "define")) {
+            const std::string recv = const_last(irep, insns, writer(insns, w, insns[w].args[0]));
+            if (recv != "Struct" && recv != "Class" && recv != "Data") sh.ancestors_unknown = true;
+          } else {
+            sh.ancestors_unknown = true;
+          }
+        }
+      } else if (in.op == mrb::OP_SETCONST) {
+        const std::string name = sym_at(irep, in.args.at(1), in.pc);
+        sh.const_defs[name].insert(sclass ? std::string("?") : scope.empty() ? name : scope + "::" + name);
+      } else if (in.op == mrb::OP_SETMCNST) {
+        sh.const_defs[sym_at(irep, in.args.at(1), in.pc)].insert("?");
+      } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
+                 in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) {
+        const std::string call = sym_at(irep, in.args.at(1), in.pc);
+        if (call != "include" && call != "prepend") continue;
+        const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+        const unsigned n = zero ? 0 : (in.args.at(2) & 0x0fu), k = zero ? 0 : (in.args.at(2) >> 4);
+        if (n == 15 || k != 0) {
+          sh.ancestors_unknown = true;
+          continue;
+        }
+        for (unsigned m = 1; m <= n; ++m) {
+          const std::string arg = const_last(irep, insns, writer(insns, i, in.args[0] + m));
+          if (arg.empty()) sh.ancestors_unknown = true;
+          else sh.ancestor_names.insert(arg);
+        }
+      }
+    }
+    for (const mrb::Irep &child : irep.reps) walk(child);
+  };
+  walk(root);
+}
+
+// Whether a GETCONST of `name` in `irep` may read a constant of the program (const_scope_prepare): one defined in a lexical
+// cref of the body or at the top level, one whose place is not known, or one defined in a class or module that may be an
+// ancestor. A name the program defines only elsewhere (LCF::File, read as File outside module LCF) is the core's.
+// `top_only`: a `::name` read (Object's constant).
+bool const_may_be_program(const Shared &sh, const mrb::Irep &irep, const std::string &name, bool top_only = false) {
+  // a module's code runs with other modules' constants this lowering does not see
+  if (g_module_mode) return sh.const_names.count(name) != 0;
+  const auto d = sh.const_defs.find(name);
+  if (d == sh.const_defs.end()) return false;
+  const auto lx = sh.lexical.find(&irep);
+  const std::string scope = lx == sh.lexical.end() ? std::string() : lx->second;
+  if (!top_only && scope.find("<<") != std::string::npos) return true;
+  // the crefs, innermost last: "A::B|C" is A, then the one class A::B::C
+  std::set<std::string> crefs;
+  if (!top_only) {
+    std::string cref;
+    std::size_t at = 0;
+    while (at < scope.size()) {
+      std::size_t sep = scope.find("::", at);
+      if (sep == std::string::npos) sep = scope.size();
+      std::string seg = scope.substr(at, sep - at);
+      for (std::size_t bar = seg.find('|'); bar != std::string::npos; bar = seg.find('|')) seg.replace(bar, 1, "::");
+      cref = cref.empty() ? seg : cref + "::" + seg;
+      crefs.insert(cref);
+      at = sep + 2;
+    }
+  }
+  for (const std::string &full : d->second) {
+    if (full == "?") return true;
+    const std::string base = full.size() > name.size() + 2 ? full.substr(0, full.size() - name.size() - 2) : std::string();
+    if (base.empty() || base == "Object") return true;
+    if (top_only) continue;
+    if (crefs.count(base) != 0 || sh.ancestors_unknown) return true;
+    const std::size_t p = base.rfind("::");
+    if (sh.ancestor_names.count(p == std::string::npos ? base : base.substr(p + 2)) != 0) return true;
+  }
+  return false;
+}
+
 // Whether R[reg] at insns[idx] holds a value that a GETCONST of a constant the program never defines (CLASS, MODULE,
 // SETCONST or SETMCNST of the name) gives, directly, through a nested constant of it (`Zlib::Inflate`, GETMCNST), as the
 // receiver of a chain of sends (`Rails.logger.warn(...)`), or through a local variable that only such values are assigned
@@ -5860,7 +6012,7 @@ bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vec
 // program does not define) or a GETMCNST of it on an OCLASS (`::File`). A send on it of a class method the runtime has
 // (host_class_method) is lowered as the host's call (mrbbc_host_const_send).
 std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t idx,
-                            std::uint32_t reg) {
+                            std::uint32_t reg, std::string *maybe = nullptr) {
   std::size_t j = idx;
   while (j > 0) {
     const mrb::Insn &w = insns[--j];
@@ -5879,10 +6031,13 @@ std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::
     if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils" && name != "Process" && name != "Open3" &&
         name != "Base64" && name != "SecureRandom")
       return "";
-    if (sh.const_names.count(name) != 0) return "";
     if (w.op == mrb::OP_GETMCNST) {
       // `::File`: the OCLASS right before it put Object in the same register
       if (j == 0 || insns[j - 1].op != mrb::OP_OCLASS || insns[j - 1].args.empty() || insns[j - 1].args[0] != reg) return "";
+    }
+    if (const_may_be_program(sh, irep, name, w.op == mrb::OP_GETMCNST)) {
+      if (maybe != nullptr) *maybe = name;
+      return "";
     }
     return name;
   }
@@ -7570,14 +7725,24 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
                sym_arg(sh, sym_at(body, x[1], q.pc)) + "))");
         break;
       case mrb::OP_GETIV: {
-        const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
-        const std::string ic = ivar_ic(sh);
-        emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
+        if (g_no_ic) {
+          c.line("(eval (call void &\"" + sym_fn("mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
+                 sym_arg(sh, sym_at(body, x[1], q.pc)) + "))");
+        } else {
+          const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
+          const std::string ic = ivar_ic(sh);
+          emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
+        }
         break;
       }
       case mrb::OP_SETIV: {
-        const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
-        emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
+        if (g_no_ic) {
+          c.line("(eval (call void &\"" + sym_fn("mrbbc_setiv") + "\" " + c.reg(0) + " " +
+                 sym_arg(sh, sym_at(body, x[1], q.pc)) + " " + c.reg(x[0]) + "))");
+        } else {
+          const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
+          emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
+        }
         break;
       }
       case mrb::OP_GETIDX:
@@ -7700,6 +7865,21 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Location#join next to File.join), nor a native gem's (StringIO#size next to File.size).
   if (!has_blk && k <= 1 && mode == SendMode::kDirect && !sh.host_const_recv.empty() &&
       host_class_method(sh.host_const_recv, name, n, k)) {
+    const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+    sh.shadow.insert(name);
+    if (k == 0) {
+      c.line("(eval (call void &\"mrbbc_host_const_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" +
+             symbol_data(sh, name) + "\"))");
+    } else {
+      c.line("(eval (call void &\"mrbbc_host_const_send_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
+             c.reg(a + n + 1) + " " + c.reg(a + n + 2) + " @\"" + symbol_data(sh, name) + "\"))");
+    }
+    return;
+  }
+  // the same call on a constant of the name the program may define too (const_may_be_program), with no program method of
+  // the name: the host's call still, which runs it for the core's class and raises NoMethodError for the program's
+  if (!dispatch && !has_blk && k <= 1 && mode == SendMode::kDirect && sh.host_const_recv.empty() &&
+      !sh.host_const_maybe.empty() && host_class_method(sh.host_const_maybe, name, n, k)) {
     const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
     sh.shadow.insert(name);
     if (k == 0) {
@@ -8038,8 +8218,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Integer#upto(limit) and downto(limit) with a block: the block gets each integer in turn (mrbbc_int_step)
   const bool int_step = has_blk && n == 1 && k == 0 && (name == "upto" || name == "downto");
   const bool fetch_dflt = !has_blk && n == 2 && k == 0 && name == "fetch";
-  // [x].pack(fmt), str.unpack(fmt) and str.unpack1(fmt) for the directives mrbbc_pack and mrbbc_unpack* handle
-  const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack" || name == "unpack1") && !dispatch;
+  // [x].pack(fmt), str.unpack(fmt) and str.unpack1(fmt) for the directives mrbbc_pack and mrbbc_unpack* handle; with a
+  // program method of the name (dispatch), on the receivers its lookup finds none for
+  const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack" || name == "unpack1");
   // concat(other) of one argument on an Array or a String (mrbbc_concat)
   const bool concat_one = !has_blk && n == 1 && k == 0 && name == "concat" && !dispatch;
   // Integer#times { |i| ... } (mrbbc_int_times)
@@ -8077,7 +8258,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool blk_fallback = zip_fallback || name == "count" || name == "none?" || name == "delete_if" || name == "sort" ||
                             name == "sort!" || name == "each_cons" || name == "each_slice" || name == "step" ||
                             name == "sub" || name == "gsub" || name == "sub!" || name == "gsub!" || name == "scan" ||
-                            (n == 0 && name == "each_line");
+                            (n == 0 && (name == "each_line" || name == "uniq" || name == "uniq!"));
   const int blk_misc = (has_blk && k == 0 && (!dispatch || blk_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
@@ -8098,8 +8279,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // slice!, rotate and rotate!, unshift and prepend (a splat too), tr, tr!, tr_s and tr_s!, zip and transpose, File.extname
   // and File.basename, sub! and gsub! with a String replacement, grep and grep_v, fill, and Complex.polar and Complex.rect
   // (rectangular), dig, Array#at, Hash#except, slice (a Hash's keys, or an Array's or a String's []), values_at, !~,
-  // has_key? and member?, flatten! and compact!, intersect?, one? and all? without a block, to_hash, lines and ceil
-  // (mrbbc_send_more)
+  // has_key? and member?, flatten! and compact!, intersect?, one? and all? without a block, to_hash, lines, ceil and
+  // reverse! (mrbbc_send_more)
   // String#lines also when the program defines a lines of its own (an attr_reader of scripts/pathb-ssa-qbe.rb's emitter): a
   // String receiver has no program method, so the dispatch falls through to it
   const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || (n == 0 && name == "lines")))
@@ -8122,7 +8303,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "intersect?" ? kXIntersectP : n == 0 && name == "one?" ? kXOneP : n == 0 && name == "all?" ? kXAllP :
          n == 0 && name == "to_hash" ? kXToHash : n == 0 && name == "lines" ? kXLines : n == 0 && name == "ceil" ? kXCeil :
          n != 1 && name == "concat" ? kXConcat : n != 2 && name == "insert" ? kXInsert :
-         name == "product" ? kXProduct : -1)
+         name == "product" ? kXProduct : n == 0 && name == "reverse!" ? kXReverseBang : -1)
       : (!has_blk && k == 0 && (n == 1 || n == 2) && name == "step") ? kXStep : -1;
   // Exception#backtrace and exception (of no argument or a message), reverse_each without a block, clamp(min, max) and
   // clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
@@ -8158,8 +8339,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool int_to_s_base = !has_blk && n == 1 && k == 0 && name == "to_s";
   // Array#first(n) and last(n): a new Array of the first or last n elements (mrbbc_ary_first, mrbbc_ary_last)
   const bool first_n = !has_blk && n == 1 && k == 0 && (name == "first" || name == "last");
-  // Hash#key(value): the first key whose value is == value, else nil (mrbbc_hash_key_of)
-  const bool key_of = !has_blk && n == 1 && k == 0 && name == "key" && !dispatch;
+  // Hash#key(value): the first key whose value is == value, else nil (mrbbc_hash_key_of; also beside a program method of
+  // the name, as insert below)
+  const bool key_of = !has_blk && n == 1 && k == 0 && name == "key";
   // Array#insert(index, value): the value goes before index (a negative index counts from the end, after the last
   // element; an index past the end pads with nil) (mrbbc_ary_insert)
   // (also beside a program method of the name: it answers its own receivers, and this a receiver that has none)
@@ -9202,7 +9384,7 @@ bool core_class_scope(const Shared &sh, const mrb::Irep &irep) {
   for (const char *name : core) {
     if (it->second == name) return true;
   }
-  // a program's subclass of Hash (`class Enum < Hash`): its instances are Hashes (the runtime's Hash of the class)
+  // a program's subclass of Hash (`class Enum < Hash`) or Array: its instances are Hashes (Arrays) of the class
   for (const mrb::Irep *body : sh.hash_subclass_bodies) {
     auto b = sh.lexical.find(body);
     if (b != sh.lexical.end() && !b->second.empty() && b->second == it->second) return true;
@@ -9519,7 +9701,7 @@ bool self_builtin(const std::string &name, unsigned n) {
   if (name == "message") return n == 0;
   // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
   const int extra = core_extra_method(name, n);
-  if (extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) return true;
+  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxInstanceVariables) return true;
   int which = 0;
   if (str1_method(name, which)) return n == 1;
   if (str_chomp_method(name, which)) return n <= 1;
@@ -15597,8 +15779,10 @@ bool pblk_block(Ctx &c, std::size_t pc, unsigned dst) {
   for (const auto &e : it->second) {
     const PblkSite &s = e.second;
     if (s.block_pc != pc || s.reg != dst) continue;
-    const std::string rec = "pbrec" + std::to_string(pc);
-    c.raw_slots.emplace_back(rec, blk_rec_bytes());
+    // One record per function: a site's BLOCK is the instruction before its call, so no two of them are live at once.
+    const std::string rec = "pbrec";
+    if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == rec; }) == c.raw_slots.end())
+      c.raw_slots.emplace_back(rec, blk_rec_bytes());
     c.line("(eval (call void &\"mrbbc_block_rec\" " + c.reg(dst) + " $\"" + rec + "\" (const long " + num(s.bid) + ") " +
            c.reg(0) + " $\"frame\" $\"frame\"))");
     return true;
@@ -16407,8 +16591,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     const mrb::Insn &in = insns[idx];
     const auto &blk_holds = block_registers(blk_flow, in.pc).must;
     sh.unknown_const_recv = unknown_const_recv(sh, irep, insns, idx) ? in.pc : SIZE_MAX;
+    sh.host_const_maybe.clear();
     sh.host_const_recv = (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB)
-                             ? host_const_name(sh, irep, insns, idx, in.args.at(0)) : std::string();
+                             ? host_const_name(sh, irep, insns, idx, in.args.at(0), &sh.host_const_maybe) : std::string();
     // (with a host the check is in the host, right after the clause's RAISEIF: the exit may be past the host's end)
     const bool pend_check_here = host == nullptr && pend_leave != 0 && in.pc == pend_leave &&
                                  (!pend_targets.empty() || (ensure_end != 0 && pend_leave != ensure_end));
@@ -18396,6 +18581,17 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // puts or print that the program defines on some class (a $stdout wrapper's): self's method of the name when it has
         // one (mrbbc_find_any), else Kernel's (lower_send's self call of puts, mrbbc_puts)
         if ((name == "puts" || name == "print") && k == 0 && in.op != mrb::OP_SSENDB) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
+          break;
+        }
+        // an Object method that the program also defines on some class (`def class` in one class, `self.class` in another):
+        // self's method of the name when it has one, else the builtin, as an explicit call on self (lower_send). Kernel's
+        // functions stay refused: their builtins are not methods of a receiver.
+        if (object_method(name) && sh.defined.count(name) != 0 && in.op != mrb::OP_SSENDB && n != 15 && k == 0 &&
+            !(name == "p" || name == "puts" || name == "print" || name == "raise" || name == "new" || name == "format" ||
+              name == "sprintf" || name == "loop" || name == "lambda" || name == "proc" || name == "block_given?" ||
+              name == "require" || name == "initialize" || name == "send")) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;
@@ -22200,6 +22396,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
@@ -22295,6 +22492,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
@@ -22748,6 +22946,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);

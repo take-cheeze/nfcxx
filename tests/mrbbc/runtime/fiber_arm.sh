@@ -25,8 +25,8 @@ trap 'rm -rf "$work"' EXIT
 arch="-mthumb -march=armv7-a+fp -mfloat-abi=hard"
 warn="-std=c99 -Wall -Wextra -Werror -O2"
 
-# Onigmo (the Regexp the runtime links), cross-built once for armhf
-onig_out=$(MRBBC_ONIGMO_HOST=arm-linux-gnueabihf CFLAGS="-O2 $arch" "$rt/onigmo.sh" "$root/build/mrbbc-onigmo-armhf") || exit 1
+# Naraku (the Regexp the runtime links), cross-built once for armhf
+onig_out=$(MRBBC_NARAKU_HOST=arm-linux-gnueabihf CFLAGS="-O2 $arch" "$rt/naraku.sh" "$root/build/mrbbc-naraku-armhf") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 

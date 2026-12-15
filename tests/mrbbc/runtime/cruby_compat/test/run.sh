@@ -17,7 +17,7 @@ cruby=${CRUBY:-ruby}
 cd "$root"
 scripts/setup-mrbbc.sh >/dev/null
 scripts/setup-qbe.sh >/dev/null
-onig_out=$("$rt/onigmo.sh") || exit 1
+onig_out=$("$rt/naraku.sh") || exit 1
 onig_inc=$(printf '%s\n' "$onig_out" | sed -n 1p)
 onig_lib=$(printf '%s\n' "$onig_out" | sed -n 2p)
 work=${TMPDIR:-/tmp}/cruby-compat.$$

@@ -9,6 +9,8 @@ fn main() {
     println!("{}", s);
     let back: Value = serde_json::from_str(&s).unwrap();
     println!("{}", back == v);
+    // Exercise both literal and escaped entries of serde_json's byte table.
+    println!("{}", serde_json::to_string("a\n\"b\\c\t").unwrap());
     let bad = serde_json::from_str::<Value>("{").unwrap_err();
     println!("error at line {}", bad.line());
 }

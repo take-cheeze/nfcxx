@@ -220,9 +220,9 @@ mrbbc_built_by = { 'build/mruby-tool' => %w[scripts/setup-mruby.sh scripts/mruby
                    'build/qbe' => %w[scripts/setup-qbe.sh 3rd/qbe],
                    # the bc2cpp world (tests/mrbbc/world_dump/run.sh checks bc2cpp's side of a trace when it is fetched)
                    'build/bc2cpp' => %w[tests/bc2cpp/fetch.sh],
-                   # the Onigmo cross builds of the C backend's targets (armhf, the Wio's Cortex-M4F)
-                   'build/mrbbc-onigmo-armhf' => %w[tests/mrbbc/runtime/onigmo.sh 3rd/mruby-onig-regexp],
-                   'build/mrbbc-onigmo-m4f' => %w[tests/mrbbc/runtime/onigmo.sh 3rd/mruby-onig-regexp] }
+                   # the Naraku cross builds of the C backend's targets (armhf, the Wio's Cortex-M4F)
+                   'build/mrbbc-naraku-armhf' => %w[tests/mrbbc/runtime/naraku.sh 3rd/naraku],
+                   'build/mrbbc-naraku-m4f' => %w[tests/mrbbc/runtime/naraku.sh 3rd/naraku] }
 # tests/nfcast-rb/run.sh runs in the mrbbc job too (nfcast-rb's tier over the lowering suite's programs)
 mrbbc_runs = (Dir[File.join(repo, 'tests/mrbbc/*/run.sh')] + [File.join(repo, 'tests/nfcast-rb/run.sh')]).sort
 mrbbc_read = mrbbc_runs.flat_map { |file| File.read(file).scan(%r{\$root/([\w./-]+)}).flatten }.uniq.flat_map do |path|
