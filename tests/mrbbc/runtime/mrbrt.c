@@ -1629,6 +1629,7 @@ void mrbbc_getconst_i(MV *dst, int name) { mrbbc_getconst(dst, symtab[name]); }
 void mrbbc_getconst_lex_i(MV *dst, int scope, int name) { mrbbc_getconst_lex(dst, symtab[scope], symtab[name]); }
 void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name) { mrbbc_getmcnst(dst, cbase, symtab[name]); }
 void mrbbc_setconst_i(const MV *target, int name, const MV *val) { mrbbc_setconst(target, symtab[name], val); }
+void mrbbc_setmcnst_i(const MV *target, int name, const MV *val) { mrbbc_setmcnst(target, symtab[name], val); }
 void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode) {
   mrbbc_def_in_mode(cls, symtab[name], id, min, max, flags, mode);
 }
@@ -4233,6 +4234,12 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
 /* X = v in a `class << self` body of a class body (target is the class): a constant of the class's singleton class
  * (MClass.sconsts), which the body and the methods and blocks lexically in it read (their scope ends in "::<<",
  * getconst_lex_walk); A::X does not see it. Another target (a `class << obj` of an object) is not lowered. */
+/* R[a+1]::name = val (SETMCNST): the target must be a class or a module, as mruby's TypeError says */
+void mrbbc_setmcnst(const MV *target, const char *name, const MV *val) {
+  if (tag_of(target) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
+  mrbbc_setconst(target, name, val);
+}
+
 void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val) {
   MClass *c;
   MConst *e;
@@ -5358,6 +5365,16 @@ void mrbbc_setglobal(const char *name, const MV *val) {
     gvar_head = g;
   }
   rc_set_item(&g->val, *val);
+}
+
+/* Kernel#global_variables: an Array of the names of the globals the program has set */
+void mrbbc_global_variables(MV *dst) {
+  MIvar *g;
+  mrbbc_ary_new(dst, 0);
+  for (g = gvar_head; g != NULL; g = g->next) {
+    MV name = sym_value(g->sym);
+    mrbbc_ary_push(dst, &name);
+  }
 }
 
 /* The main object: self of the top level, an instance of Object that prints as "main" (its to_s and inspect). The lowered entry
@@ -26637,6 +26654,9 @@ static void send0_more(MV *dst, const MV *recv, int m) {
     case MRBBC_M_UNIQ_BANG:
       ary_uniq_by(dst, recv, NULL, 1);
       return;
+    case MRBBC_M_START:
+      sys_send0(dst, recv, m);
+      return;
     case MRBBC_M_CURRENT:
     case MRBBC_M_STAT:
       if (tag_of(recv) == MRBBC_OBJ && (ivar_defined(recv, "file_fd") || ivar_defined(recv, "file_data"))) {
@@ -29917,6 +29937,13 @@ static void thread_aset(const MV *key, const MV *v) {
 #endif
 
 static void sys_send0(MV *dst, const MV *recv, int m) {
+  if (m == MRBBC_M_START) {
+    /* GC.start: a full collection now */
+    if (!sys_is(recv, "GC")) no_method("start", recv);
+    gc_collect();
+    rc_push_item(dst, nil_value());
+    return;
+  }
   if (m == MRBBC_M_CURRENT) {
     if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_FIBER)) {
       fiber_current(dst);
