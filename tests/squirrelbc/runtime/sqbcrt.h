@@ -100,7 +100,8 @@ void sqbc_rt_move(SQV *dst, const SQV *src);
 void sqbc_rt_take(SQV *dst, SQV *src);
 void sqbc_rt_clear(SQV *slot);
 void sqbc_rt_null(SQV *slot);
-/* The end of a run: the stack, the root table and the pool are released (a cycle of objects is not freed). */
+/* The end of a run: the stack, the root table and the pool are released, then the cycle collector frees the cycles left
+ * (SQBC_GC=0 turns the collector off). */
 void sqbc_rt_shutdown(void);
 
 #endif /* NFCXX_SQBCRT_H */

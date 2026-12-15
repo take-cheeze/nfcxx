@@ -16,8 +16,11 @@
  *
  * Strings are interned, as the reference interns them: two equal strings are the same object, so equality is the raw
  * comparison the IR makes. Tables are open-addressing hash tables keyed by the raw value (a string by its object).
- * Not freed: a cycle of objects (a closure that holds an outer variable holding the closure, a class whose member refers to
- * an instance of it). The methods of the subset are the ones sqbc_rt_get finds: `len` of a string or an array, `tostring`
+ * A cycle of objects (a closure that holds an outer variable holding the closure, a class whose member refers to an instance
+ * of it) is not released by the counts alone: the cycle collector (gc_collect) frees the objects that nothing outside the
+ * graph holds. It runs at the entry of the helpers that make an object or a call, when no native is running a closure, and
+ * at the shutdown. SQBC_GC=0 in the environment turns it off; a cycle is then not freed. The methods of the subset are the
+ * ones sqbc_rt_get finds: `len` of a string or an array, `tostring`
  * of a number, a boolean, a string, an array or a table, `tofloat`, `tointeger` and `tochar` of a number or a boolean
  * (`tofloat` and `tointeger` of a string), `append`, `push`, `pop`, `reverse`, `slice`, `find`, `extend` and `insert` of an
  * array, `slice`, `find`, `tolower` and `toupper` of a string, `rawget`, `rawset`, `rawin` of a class or an instance,
@@ -29,6 +32,7 @@
 #include <ctype.h>
 #include <inttypes.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,6 +88,54 @@ static void outer_drop(struct SqOuter *p);
 static SQV *g_pool;
 static size_t g_pool_n;
 static size_t g_pool_cap;
+
+/* ---- the registry of the cycle collector ----------------------------------------------------------------------------- */
+
+/* Each object that can be part of a cycle (a table, an array, a closure, an outer variable, a class, an instance) begins with
+ * its count, and the GcHdr follows it (at offset 8, checked for each kind below). The registry is a ring of the headers. */
+typedef struct GcHdr {
+  struct GcHdr *prev, *next;
+  void *obj;
+  int kind;
+  int dead; /* a garbage object of the collection that is running: its holders are not dropped by the others */
+  int live; /* a collection: reached from a holder outside the graph */
+  int64_t tmp; /* a collection: the count, less the holders inside the graph */
+} GcHdr;
+
+enum { GC_TABLE = 1, GC_ARRAY, GC_CLOSURE, GC_OUTER, GC_CLASS, GC_INSTANCE };
+
+#define GC_MIN_THRESHOLD 4096 /* the objects made between two collections, at least */
+
+static GcHdr g_gc_head = {&g_gc_head, &g_gc_head, NULL, 0, 0, 0, 0};
+static size_t g_gc_nodes;     /* the objects in the registry */
+static size_t g_gc_since;     /* the objects made since the last collection */
+static size_t g_gc_threshold = GC_MIN_THRESHOLD;
+static int g_gc_enabled = 1;  /* SQBC_GC=0 turns the collector off */
+static int g_gc_running;
+static int g_c_depth;         /* the natives that run a closure (call_from_native): no collection while one does */
+
+static GcHdr *gc_of(void *obj) { return (GcHdr *)((char *)obj + sizeof(int64_t)); }
+
+static void gc_link(void *obj, int kind) {
+  GcHdr *h = gc_of(obj);
+  h->obj = obj;
+  h->kind = kind;
+  h->dead = 0;
+  h->live = 0;
+  h->tmp = 0;
+  h->prev = &g_gc_head;
+  h->next = g_gc_head.next;
+  g_gc_head.next->prev = h;
+  g_gc_head.next = h;
+  g_gc_nodes++;
+  g_gc_since++;
+}
+
+static void gc_unlink(GcHdr *h) {
+  h->prev->next = h->next;
+  h->next->prev = h->prev;
+  g_gc_nodes--;
+}
 
 /* ---- errors --------------------------------------------------------------------------------------------------------- */
 
@@ -263,6 +315,7 @@ typedef struct TNode {
 
 typedef struct SqTable {
   int64_t rc;
+  GcHdr gc;
   size_t count;
   size_t cap; /* a power of two; the load stays below one half */
   TNode *nodes;
@@ -281,6 +334,7 @@ static int key_eq(const SQV *a, const SQV *b) { return a->tag == b->tag && a->i 
 static SQV make_table_val(void) {
   SqTable *t = calloc(1, sizeof *t);
   if (!t) rt_error("out of memory");
+  gc_link(t, GC_TABLE);
   t->cap = 8;
   t->nodes = calloc(t->cap, sizeof(TNode));
   if (!t->nodes) rt_error("out of memory");
@@ -337,6 +391,7 @@ static void table_newslot(SqTable *t, const SQV *k, const SQV *v) {
 
 typedef struct SqArray {
   int64_t rc;
+  GcHdr gc;
   size_t count;
   size_t cap;
   SQV *items;
@@ -347,6 +402,7 @@ static SqArray *array_of(const SQV *v) { return (SqArray *)(intptr_t)v->i; }
 static SQV make_array_val(size_t reserve) {
   SqArray *a = calloc(1, sizeof *a);
   if (!a) rt_error("out of memory");
+  gc_link(a, GC_ARRAY);
   a->cap = reserve > 0 ? reserve : 4;
   a->items = calloc(a->cap, sizeof(SQV));
   if (!a->items) rt_error("out of memory");
@@ -384,6 +440,7 @@ void sqbc_rt_append(const SQV *self, const SQV *val) {
  * by descending valptr, as in the reference (FindOuter, CloseOuters). An outer is held by each closure that has it. */
 typedef struct SqOuter {
   int64_t rc;
+  GcHdr gc;
   SQV *valptr;
   SQV value;
   struct SqOuter *next;
@@ -401,6 +458,7 @@ static SqOuter *find_outer(SQV *slot) {
   }
   p = calloc(1, sizeof *p);
   if (!p) rt_error("out of memory");
+  gc_link(p, GC_OUTER);
   p->valptr = slot;
   p->open = 1;
   p->next = *pp;
@@ -421,6 +479,7 @@ static void close_outers(SQV *from) {
 
 typedef struct SqClosure {
   int64_t rc;
+  GcHdr gc;
   int fn;        /* the module's prototype index (sq_dispatch) */
   int nparams;   /* the prototype's parameters, `this` included */
   int stacksize; /* the prototype's frame size */
@@ -662,6 +721,7 @@ typedef struct SqMember {
 
 typedef struct SqClass {
   int64_t rc;
+  GcHdr gc;
   SqMember *members;
   size_t count;
   size_t cap;
@@ -675,10 +735,20 @@ typedef struct SqClass {
 
 typedef struct SqInstance {
   int64_t rc;
+  GcHdr gc;
   SqClass *cls; /* held */
   SQV *values;  /* the class's nfields fields */
   int nvalues;
 } SqInstance;
+
+/* gc_of finds the header of each node at offset 8, after the count (the layout the collector relies on). */
+#define GC_LAYOUT(T) typedef char gc_layout_##T[offsetof(T, gc) == sizeof(int64_t) ? 1 : -1]
+GC_LAYOUT(SqTable);
+GC_LAYOUT(SqArray);
+GC_LAYOUT(SqOuter);
+GC_LAYOUT(SqClosure);
+GC_LAYOUT(SqClass);
+GC_LAYOUT(SqInstance);
 
 static SqClass *class_of(const SQV *v) { return (SqClass *)(intptr_t)v->i; }
 static SqInstance *inst_of(const SQV *v) { return (SqInstance *)(intptr_t)v->i; }
@@ -727,6 +797,7 @@ static SQV class_val(SqClass *c) {
 static void newclass_impl(SQV *dst, const SQV *base, const SQV *attrs) {
   SqClass *c = calloc(1, sizeof *c);
   if (!c) rt_error("out of memory");
+  gc_link(c, GC_CLASS);
   c->ctor = -1;
   SQV attrs_val = make_null();
   if (attrs) attrs_val = *attrs; /* CLASS_OP: a class without attributes has null (not the base's) */
@@ -794,6 +865,7 @@ static SQV closure_with_base(const SQV *v, SqClass *base) {
   if (!c) rt_error("out of memory");
   *c = *src;
   c->rc = 0;
+  gc_link(c, GC_CLOSURE); /* the copy is a new object: its header is its own */
   if (src->has_env) val_hold(&c->env);
   if (src->nouters > 0) {
     c->outers = calloc((size_t)src->nouters, sizeof(SqOuter *));
@@ -867,6 +939,7 @@ static int class_get(const SQV *self, const SQV *key, SQV *out) {
 static SQV make_instance(SqClass *c) {
   SqInstance *in = calloc(1, sizeof *in);
   if (!in) rt_error("out of memory");
+  gc_link(in, GC_INSTANCE);
   in->rc = 0;
   in->cls = c;
   class_hold(c);
@@ -925,6 +998,8 @@ void sqbc_rt_enter(SQV *base, int stacksize) {
 }
 
 static void init_impl(SQV *base, size_t nslots) {
+  const char *gc = getenv("SQBC_GC");
+  g_gc_enabled = !(gc && gc[0] == '0' && gc[1] == '\0');
   g_stack_base = base;
   g_stack_end = base + nslots;
   g_top = base;
@@ -956,6 +1031,7 @@ static void closure_impl(SQV *dst, int fn, int nparams, int stacksize, const SQV
                          int ndef) {
   SqClosure *c = calloc(1, sizeof *c);
   if (!c) rt_error("out of memory");
+  gc_link(c, GC_CLOSURE);
   c->fn = fn;
   c->nparams = nparams;
   c->stacksize = stacksize;
@@ -1439,7 +1515,9 @@ static void call_from_native(const SQV *callee, SQV *ret, const SQV *args, int n
   for (int i = 0; i < n; i++) argv[i] = args[i];
   for (int i = 0; i < n; i++) val_assign(&frame[i], &argv[i]);
   SQV tmp = make_null();
+  g_c_depth++;
   sqbc_rt_call(callee, &tmp, frame, n);
+  g_c_depth--;
   pool_adopt(&tmp); /* tmp's holder is the pool's now */
   *ret = tmp;
 }
@@ -1683,7 +1761,9 @@ static void call_impl(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
     if (c->ctor >= 0 && c->members[c->ctor].val.tag == SQBC_TAG_CLOSURE) {
       val_assign(&frame[0], &inst);
       SQV ctor = c->members[c->ctor].val;
+      val_hold(&ctor); /* the class may be changed by the constructor: the closure runs while it is held */
       sqbc_rt_call(&ctor, NULL, frame, nargs);
+      val_drop(&ctor);
     }
     val_assign(ret, &inst);
     if (own_ret) val_clear(&scratch);
@@ -2027,11 +2107,6 @@ static int is_heap(uint32_t tag) {
          tag == SQBC_TAG_CLASS || tag == SQBC_TAG_INSTANCE;
 }
 
-/* Every heap object begins with its count, so the count of a value is at its payload. */
-static void val_hold(const SQV *v) {
-  if (is_heap(v->tag) && v->i != 0) nfc_rc_retain((int64_t *)(intptr_t)v->i);
-}
-
 static void str_free(SqStr *p) {
   SqStr **pp = &g_strings[p->hash % STR_BUCKETS];
   while (*pp && *pp != p) pp = &(*pp)->next;
@@ -2039,68 +2114,196 @@ static void str_free(SqStr *p) {
   free(p);
 }
 
-static void table_free(SqTable *t) {
-  for (size_t i = 0; i < t->cap; i++) {
-    if (t->nodes[i].key.tag == 0) continue;
-    val_drop(&t->nodes[i].key);
-    val_drop(&t->nodes[i].val);
-  }
-  free(t->nodes);
-  free(t);
+/* The objects that hold values and can be part of a cycle: the ones with a GcHdr. */
+static int is_node(uint32_t tag) {
+  return tag == SQBC_TAG_TABLE || tag == SQBC_TAG_ARRAY || tag == SQBC_TAG_CLOSURE || tag == SQBC_TAG_CLASS ||
+         tag == SQBC_TAG_INSTANCE;
 }
 
-static void array_free(SqArray *a) {
-  for (size_t i = 0; i < a->count; i++) val_drop(&a->items[i]);
-  free(a->items);
-  free(a);
-}
+static void *node_ptr(const SQV *v) { return (void *)(intptr_t)v->i; }
 
-static void closure_free(SqClosure *c) {
-  for (int i = 0; i < c->nouters; i++)
-    if (c->outers[i]) outer_drop(c->outers[i]);
-  free(c->outers);
-  if (c->has_env) val_drop(&c->env);
-  for (int i = 0; i < c->ndef; i++) val_drop(&c->defs[i]);
-  free(c->defs);
-  if (c->base) class_drop(c->base);
-  free(c);
-}
+/* The holders of an object, as one walk (for_each_held): the drops of a freed object (node_free), the holders inside the
+ * graph that the collector takes away (gc_collect), and the marking of the objects they reach. The walk of each kind lists
+ * what its free drops. */
+typedef struct Visit {
+  void (*val)(const SQV *v, void *ctx);
+  void (*outer)(SqOuter *p, void *ctx);
+  void (*cls)(SqClass *c, void *ctx);
+} Visit;
 
-static void class_free(SqClass *c) {
-  for (size_t i = 0; i < c->count; i++) {
-    val_drop(&c->members[i].key);
-    val_drop(&c->members[i].val);
-    val_drop(&c->members[i].attrs);
-  }
-  free(c->members);
-  val_drop(&c->attrs);
-  for (int i = 0; i < MT_LAST; i++) val_drop(&c->mm[i]);
-  if (c->base) class_drop(c->base);
-  free(c);
-}
-
-static void instance_free(SqInstance *in) {
-  for (int i = 0; i < in->nvalues; i++) val_drop(&in->values[i]);
-  free(in->values);
-  class_drop(in->cls);
-  free(in);
-}
-
-/* The last holder of the object is gone: it is freed, and so is what it holds. */
-static void val_free(const SQV *v) {
-  switch (v->tag) {
-    case SQBC_TAG_STRING: str_free(str_of(v)); break;
-    case SQBC_TAG_TABLE: table_free(tbl(v)); break;
-    case SQBC_TAG_ARRAY: array_free(array_of(v)); break;
-    case SQBC_TAG_CLOSURE: closure_free(closure_of(v)); break;
-    case SQBC_TAG_CLASS: class_free(class_of(v)); break;
-    case SQBC_TAG_INSTANCE: instance_free(inst_of(v)); break;
+static void for_each_held(const GcHdr *h, const Visit *f, void *ctx) {
+  switch (h->kind) {
+    case GC_TABLE: {
+      const SqTable *t = h->obj;
+      for (size_t i = 0; i < t->cap; i++) {
+        if (t->nodes[i].key.tag == 0) continue;
+        f->val(&t->nodes[i].key, ctx);
+        f->val(&t->nodes[i].val, ctx);
+      }
+      break;
+    }
+    case GC_ARRAY: {
+      const SqArray *a = h->obj;
+      for (size_t i = 0; i < a->count; i++) f->val(&a->items[i], ctx);
+      break;
+    }
+    case GC_CLOSURE: {
+      SqClosure *c = (SqClosure *)h->obj;
+      if (c->has_env) f->val(&c->env, ctx);
+      for (int i = 0; i < c->nouters; i++)
+        if (c->outers[i]) f->outer(c->outers[i], ctx);
+      if (c->base) f->cls(c->base, ctx);
+      for (int i = 0; i < c->ndef; i++) f->val(&c->defs[i], ctx);
+      break;
+    }
+    case GC_OUTER: {
+      SqOuter *p = (SqOuter *)h->obj;
+      if (!p->open) f->val(&p->value, ctx); /* an open outer holds nothing: its value is the stack's */
+      break;
+    }
+    case GC_CLASS: {
+      SqClass *c = (SqClass *)h->obj;
+      for (size_t i = 0; i < c->count; i++) {
+        f->val(&c->members[i].key, ctx);
+        f->val(&c->members[i].val, ctx);
+        f->val(&c->members[i].attrs, ctx);
+      }
+      f->val(&c->attrs, ctx);
+      for (int i = 0; i < MT_LAST; i++) f->val(&c->mm[i], ctx);
+      if (c->base) f->cls(c->base, ctx);
+      break;
+    }
+    case GC_INSTANCE: {
+      SqInstance *in = (SqInstance *)h->obj;
+      for (int i = 0; i < in->nvalues; i++) f->val(&in->values[i], ctx);
+      f->cls(in->cls, ctx);
+      break;
+    }
     default: break;
   }
 }
 
+static void drop_val(const SQV *v, void *ctx) {
+  (void)ctx;
+  val_drop(v);
+}
+static void drop_outer(SqOuter *p, void *ctx) {
+  (void)ctx;
+  outer_drop(p);
+}
+static void drop_cls(SqClass *c, void *ctx) {
+  (void)ctx;
+  class_drop(c);
+}
+static const Visit VISIT_DROP = {drop_val, drop_outer, drop_cls};
+
+/* The collector's walks: the count of an object less one for each holder inside the graph (sub), and the marking of the
+ * objects reached from a live one (mark, with the work list as the context). */
+typedef struct Work {
+  GcHdr **items;
+  size_t n;
+} Work;
+
+static void push_mark(GcHdr *h, Work *w) {
+  if (h->live) return;
+  h->live = 1;
+  w->items[w->n++] = h;
+}
+
+static void sub_val(const SQV *v, void *ctx) {
+  (void)ctx;
+  if (is_node(v->tag) && v->i) gc_of(node_ptr(v))->tmp--;
+}
+static void sub_outer(SqOuter *p, void *ctx) {
+  (void)ctx;
+  gc_of(p)->tmp--;
+}
+static void sub_cls(SqClass *c, void *ctx) {
+  (void)ctx;
+  gc_of(c)->tmp--;
+}
+static const Visit VISIT_SUB = {sub_val, sub_outer, sub_cls};
+
+static void mark_val(const SQV *v, void *ctx) {
+  if (is_node(v->tag) && v->i) push_mark(gc_of(node_ptr(v)), ctx);
+}
+static void mark_outer(SqOuter *p, void *ctx) { push_mark(gc_of(p), ctx); }
+static void mark_cls(SqClass *c, void *ctx) { push_mark(gc_of(c), ctx); }
+static const Visit VISIT_MARK = {mark_val, mark_outer, mark_cls};
+
+/* Takes the object out of the registry and frees its storage. Its holders are not dropped here: node_free does that, and
+ * the collector drops the holders of the garbage before it frees any of it. */
+static void node_unlink_storage(GcHdr *h) {
+  gc_unlink(h);
+  switch (h->kind) {
+    case GC_TABLE: {
+      SqTable *t = h->obj;
+      free(t->nodes);
+      free(t);
+      break;
+    }
+    case GC_ARRAY: {
+      SqArray *a = h->obj;
+      free(a->items);
+      free(a);
+      break;
+    }
+    case GC_CLOSURE: {
+      SqClosure *c = h->obj;
+      free(c->outers);
+      free(c->defs);
+      free(c);
+      break;
+    }
+    case GC_OUTER: {
+      SqOuter *p = h->obj;
+      if (p->open) {
+        /* an open outer is on the list of open outers until it is closed or freed */
+        SqOuter **pp = &g_open_outers;
+        while (*pp && *pp != p) pp = &(*pp)->next;
+        if (*pp) *pp = p->next;
+      }
+      free(p);
+      break;
+    }
+    case GC_CLASS: {
+      SqClass *c = h->obj;
+      free(c->members);
+      free(c);
+      break;
+    }
+    case GC_INSTANCE: {
+      SqInstance *in = h->obj;
+      free(in->values);
+      free(in);
+      break;
+    }
+    default: break;
+  }
+}
+
+/* The last holder of the object is gone: what it holds is dropped, and its storage freed. */
+static void node_free(GcHdr *h) {
+  for_each_held(h, &VISIT_DROP, NULL);
+  node_unlink_storage(h);
+}
+
+/* The last holder of the object is gone: it is freed, and so is what it holds. */
+static void val_free(const SQV *v) {
+  if (v->tag == SQBC_TAG_STRING) str_free(str_of(v));
+  else if (is_node(v->tag)) node_free(gc_of(node_ptr(v)));
+}
+
+/* Every heap object begins with its count, so the count of a value is at its payload. */
+static void val_hold(const SQV *v) {
+  if (is_heap(v->tag) && v->i != 0) nfc_rc_retain((int64_t *)(intptr_t)v->i);
+}
+
 static void val_drop(const SQV *v) {
-  if (is_heap(v->tag) && v->i != 0 && nfc_rc_release((int64_t *)(intptr_t)v->i)) val_free(v);
+  if (!is_heap(v->tag) || v->i == 0) return;
+  /* A garbage object of a collection is freed by the collector, which drops its holders in its own order. */
+  if (is_node(v->tag) && gc_of(node_ptr(v))->dead) return;
+  if (nfc_rc_release((int64_t *)(intptr_t)v->i)) val_free(v);
 }
 
 /* dst takes a holder of src, and the value it had gives up its holder. */
@@ -2121,22 +2324,63 @@ static void val_clear(SQV *dst) {
 static void class_hold(SqClass *c) { nfc_rc_retain(&c->rc); }
 
 static void class_drop(SqClass *c) {
-  if (nfc_rc_release(&c->rc)) class_free(c);
+  if (gc_of(c)->dead) return;
+  if (nfc_rc_release(&c->rc)) node_free(gc_of(c));
 }
 
 static void outer_hold(SqOuter *p) { nfc_rc_retain(&p->rc); }
 
 /* An outer that is still open is unlinked from the open list before it goes; a closed one releases its value. */
 static void outer_drop(SqOuter *p) {
-  if (!nfc_rc_release(&p->rc)) return;
-  if (p->open) {
-    SqOuter **pp = &g_open_outers;
-    while (*pp && *pp != p) pp = &(*pp)->next;
-    if (*pp) *pp = p->next;
-  } else {
-    val_drop(&p->value);
+  if (gc_of(p)->dead) return;
+  if (nfc_rc_release(&p->rc)) node_free(gc_of(p));
+}
+
+/* ---- the cycle collector -------------------------------------------------------------------------------------------- */
+
+/* The collection is a trial deletion over the whole registry. The count of each object is the holders of the object, and
+ * the holders inside the graph are taken away from it: what is left is held from outside the graph (a register of a frame,
+ * the pool, a root, a C local's holder). The objects reached from one of those are live, and the others are garbage: no
+ * holder of theirs is outside the graph, so no one can reach them. The garbage's holders are dropped, then its storage freed.
+ *
+ * It runs only at a safe point: at the entry of a lowered code's helper, when no native is running a closure (g_c_depth, so
+ * the C locals of a native are not held by any count), and never inside a collection. Every C local of the runtime that is
+ * not counted is therefore dead at the point, and the counts of the frames and of the pool are the only ones that are not
+ * inside the graph. */
+static void gc_collect(void) {
+  if (g_gc_running) return;
+  g_gc_running = 1;
+  GcHdr **work = malloc((g_gc_nodes ? g_gc_nodes : 1) * sizeof *work);
+  if (!work) rt_error("out of memory");
+  for (GcHdr *h = g_gc_head.next; h != &g_gc_head; h = h->next) {
+    h->tmp = *(int64_t *)h->obj;
+    h->live = 0;
+    h->dead = 0;
   }
-  free(p);
+  for (GcHdr *h = g_gc_head.next; h != &g_gc_head; h = h->next) for_each_held(h, &VISIT_SUB, NULL);
+  Work w = {work, 0};
+  for (GcHdr *h = g_gc_head.next; h != &g_gc_head; h = h->next) {
+    if (h->tmp < 0) rt_error("internal: an object's holders outnumber its count");
+    if (h->tmp > 0) push_mark(h, &w);
+  }
+  while (w.n > 0) for_each_held(work[--w.n], &VISIT_MARK, &w);
+  size_t ng = 0;
+  for (GcHdr *h = g_gc_head.next; h != &g_gc_head; h = h->next) {
+    if (h->live) continue;
+    h->dead = 1;
+    work[ng++] = h;
+  }
+  for (size_t i = 0; i < ng; i++) for_each_held(work[i], &VISIT_DROP, NULL);
+  for (size_t i = 0; i < ng; i++) node_unlink_storage(work[i]);
+  free(work);
+  g_gc_running = 0;
+  g_gc_since = 0;
+  g_gc_threshold = g_gc_nodes * 2 > GC_MIN_THRESHOLD ? g_gc_nodes * 2 : GC_MIN_THRESHOLD;
+}
+
+/* Called at the entry of the helpers the lowered code calls to make an object or a call. */
+static void gc_maybe(void) {
+  if (g_gc_enabled && g_c_depth == 0 && g_gc_since >= g_gc_threshold) gc_collect();
 }
 
 /* The autorelease pool: a holder of each value the helpers made or returned, released when the outermost helper returns. */
@@ -2196,6 +2440,7 @@ int sqbc_rt_compare(int op, SQV *a, SQV *b) {
 }
 
 void sqbc_rt_newclass(SQV *dst, const SQV *base, const SQV *attrs) {
+  gc_maybe();
   size_t m = pool_mark();
   newclass_impl(dst, base, attrs);
   pool_release(m);
@@ -2220,18 +2465,21 @@ void sqbc_rt_loadstr(SQV *dst, const char *s, int64_t len) {
 }
 
 void sqbc_rt_newtable(SQV *dst) {
+  gc_maybe();
   size_t m = pool_mark();
   newtable_impl(dst);
   pool_release(m);
 }
 
 void sqbc_rt_newarray(SQV *dst, int reserve) {
+  gc_maybe();
   size_t m = pool_mark();
   newarray_impl(dst, reserve);
   pool_release(m);
 }
 
 void sqbc_rt_closure(SQV *dst, int fn, int nparams, int stacksize, const SQV *env, int nouters, int varparams, int ndef) {
+  gc_maybe();
   size_t m = pool_mark();
   closure_impl(dst, fn, nparams, stacksize, env, nouters, varparams, ndef);
   pool_release(m);
@@ -2256,6 +2504,7 @@ void sqbc_rt_newslot(const SQV *self, const SQV *key, const SQV *val) {
 }
 
 void sqbc_rt_call(const SQV *callee, SQV *ret, SQV *frame, int nargs) {
+  gc_maybe();
   size_t m = pool_mark();
   call_impl(callee, ret, frame, nargs);
   pool_release(m);
@@ -2297,4 +2546,6 @@ void sqbc_rt_shutdown(void) {
     for (SQV *p = g_stack_base; p < g_stack_end; p++) val_clear(p);
   val_clear(&g_root);
   pool_release(0);
+  /* Nothing is held from outside the graph now: the cycles are the garbage of a last collection. */
+  if (g_gc_enabled) gc_collect();
 }
