@@ -5,6 +5,10 @@
 ; stops at a terminator, or reads the count, that lies within the object the pointer names. The checker covers
 ; every byte that may be read, and does not verify that bound.
 (call-effects "strlen" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char)))
+; getenv reads its NUL-terminated name and returns a pointer into the environment, which is external memory: no checked
+; code stores a local address there (the escape rule; putenv has no summary). It reads environ, a hidden global, which
+; holds no local address for the same reason, so the summary is closed for the checker's purposes, as printf's is.
+(call-effects "getenv" (returns (ptr char) (external)) (nothrow) (noescape) (closed) (args (cstr char)))
 (call-effects "strcmp" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
 (call-effects "memcmp" (returns int) (nothrow) (noescape) (closed) (args (counted unsigned_char 2) (counted unsigned_char 2) (value unsigned_long)))
 ; libstdc++'s [[noreturn]] throwers. Each builds its exception from a copy of the string (not a pointer to it), so

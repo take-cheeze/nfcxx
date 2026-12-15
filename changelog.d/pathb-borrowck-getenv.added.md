@@ -1,0 +1,1 @@
+- `scripts/pathb-string.effects` describes `getenv`: it reads its NUL-terminated name and returns external memory.

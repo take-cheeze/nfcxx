@@ -776,7 +776,8 @@ never uses that type, is dropped. A call the module makes to such a function is 
 with no file; a malformed file is still an error. A function that takes a pointer of unknown size (`memcpy`),
 is variadic (`printf`, which has a summary in `pathb-stdio.effects`, see "Variadic calls"), or keeps a pointer (`pthread_create`) has no such summary. Neither does one that returns
 storage of unknown provenance (`malloc`, `__errno_location`), since the checker cannot name what it returns. `sqrt` and the
-conversions are left out because they set `errno`, which is global. `strlen`, `strcmp`, `memcmp` and libstdc++'s
+conversions are left out because they set `errno`, which is global. `strlen`, `strcmp`, `memcmp`, `getenv` (whose result is
+external memory, the environment) and libstdc++'s
 throw helpers that take a `const char*` or no argument (`__throw_bad_array_new_length`, `__throw_bad_function_call`,
 `__throw_bad_cast`) have summaries in `scripts/pathb-string.effects`, under "String and counted reads" below. The
 driver's gate loads it with the runtime and libc files.
