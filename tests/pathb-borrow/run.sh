@@ -991,6 +991,25 @@ for src in tests/pathb-borrow/strings/*.cpp tests/pathb-borrow/functions/*.cpp; 
   echo "ok   $src (string and function contracts)"
   pass=$((pass + 1))
 done
+# std::map, std::set, std::unordered_map and std::unordered_set members that first-party code calls (find, begin, end,
+# insert, emplace, erase, range-based for, iterator operations: scripts/pathb-stdlib.effects), checked as the build gate
+# checks them. // EXIT: gives the exit status, // DIAG: a line of the output.
+for src in tests/pathb-borrow/containers/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends \
+    --effects scripts/pathb-runtime.effects --effects scripts/pathb-libc.effects --effects scripts/pathb-string.effects \
+    --effects scripts/pathb-heap.effects --effects scripts/pathb-containers.effects --effects scripts/pathb-stdio.effects \
+    --effects scripts/pathb-stdlib.effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (associative containers)"
+  pass=$((pass + 1))
+done
 # libc and SQLite contracts (scripts/pathb-libc.effects, scripts/pathb-sqlite.effects) through the C++ frontend and the gate's
 # effects files: // EXIT: gives the exit status, // DIAG: a line of the output.
 for src in tests/pathb-borrow/libc2/*.cpp; do

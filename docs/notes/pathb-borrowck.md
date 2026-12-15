@@ -937,9 +937,10 @@ Three template modes say more about an argument after the first:
 | `move` | `write` | The same, leaving the argument valid but unspecified: a moved-from key or container. |
 
 A `copy` or `move` argument is described only when the kept value holds no local address: a scalar that is not a
-pointer, a `std::string` (its copy owns its characters), or an object of the class itself (the first argument's type),
+pointer, a `std::string` (its copy owns its characters), an object of the class itself (the first argument's type),
 whose contents get in only through these contracts and through its owned pointers, neither of which lets a local's
-address in. Any other pointee (a pointer key, a struct that holds one) gets no contract from the template, and its call
+address in, or a struct whose `(borrow-layout ...)` fields are all such values (a map's key-value pair). Any other
+pointee (a pointer key, a struct that holds one) gets no contract from the template, and its call
 is refused (`tests/pathb-borrow/system/template_{peek,copy_self,copy_pointer}.ir`).
 
 `scripts/pathb-stdlib.effects` uses them for `std::map`, `std::set`, `std::unordered_map` and `std::unordered_set`:
@@ -950,8 +951,8 @@ scope `inactive-loan` (`tests/borrowck/cases/map_*.cpp`). The trust has two more
 comparator, hasher and element members that these bodies run are not checked from here (libstdc++'s own on scalars and
 strings touch only the elements and the key; a user comparator that keeps a pointer to its key is outside the
 contract), and the tree's root node points back to the header inside the map object, which libstdc++ keeps right on a
-move. `find`, `lower_bound`, `begin`, `end`, `insert` and `emplace` return an iterator (or a pair holding one) by value,
-and have no contract here. The file also states `std::_Rb_tree_header`'s constructors and `_M_reset`,
+move. `find`, `lower_bound`, `begin`, `end`, `insert` and `emplace` return an iterator (or a pair holding one) by value;
+they are described under "Associative container iterators" below. The file also states `std::_Rb_tree_header`'s constructors and `_M_reset`,
 `char_traits<char>::length` and `compare` (std:: and `__gnu_cxx::`, as `strlen` and `memcmp`), and the exception
 classes of `<stdexcept>` (`runtime_error`, `logic_error` and their derived classes): a constructor from a `const char*`
 (cstr) or a `std::string` (read) initializes the object and keeps a copy of the characters, and the destructors (D1, and
@@ -1431,6 +1432,48 @@ its oracle parse them alike. Not covered: iterators of other containers (`std::s
 `reverse_iterator`, the vector members that take iterators (`insert`, `erase`), and a first-party function that
 returns an iterator, which stores an owned pointer into its result buffer (`contract-escape`) and gets no summary.
 A comparison through an iterator held in memory the checker does not track (a heap object) is not checked.
+
+### Associative container iterators
+
+`std::map`, `std::set`, `std::unordered_map` and `std::unordered_set` members that return an iterator, or a pair holding
+one, are described in `scripts/pathb-stdlib.effects` with the forms of "Iterators". A tree iterator
+(`_Rb_tree_iterator<T>`, `_Rb_tree_const_iterator<T>`) and a hash table's (`__detail::_Node_iterator`,
+`_Node_const_iterator`) is a struct whose one pointer, at offset 0, names a node the container owns (or, for `end()`,
+the header inside the container object). Unlike `__normal_iterator` the pointer is a node, not an element, but the
+contract needs nothing more: the node is owned memory of the container, so `(into 0 0 (owned 1 KIND))` gives it the
+provenance of an owned result, `operator*` and `operator->` return `(loaded 0 0)` (a pointer into the same node,
+keeping the container's loan), `++` and `--` are `advance` (they move to a neighbouring node of the same container,
+which stays within its owned memory), and the comparisons `uses` both iterators.
+
+| Member | Result | Loan of the container |
+| --- | --- | --- |
+| `begin`, `find`, `lower_bound`, `upper_bound` (non-const `map`, `unordered_map`) | iterator into the nodes | exclusive (an element can be written through it) |
+| the const versions, `cbegin`, and every `std::set` / `std::unordered_set` one | iterator into the nodes | shared (the elements are const) |
+| `end`, `cend` | iterator holding an address | address-only (`addr`): no access, no conflict with `begin`'s or `find`'s loan |
+| `insert`, `emplace`, `try_emplace` | `pair<iterator, bool>`, the iterator at offset 0 | exclusive |
+
+A looked-up key is `peek`ed. An inserted value (`insert`, `emplace`, `try_emplace`) is a copy or a moved-from
+argument (`copy`, `move`), and the template accepts it only when the kept value holds no local address: a scalar that
+is not a pointer, a `std::string`, an object of the class itself, or now a struct the module's `(borrow-layout ...)`
+forms show holds only such values, which is a map's `std::pair<const K, V>`. A map of pointers (`std::map<int, int *>`)
+or a `emplace("literal", 1)` (a reference to a `char` array is not a scalar) gets no contract, and the function that
+calls it is refused (`tests/pathb-borrow/containers/map_pointer_value.cpp`).
+
+What is reported follows from the loans, as for a vector: `erase(key)`, `insert`, `emplace`, `clear` or `operator[]`
+while an iterator or an element reference is still used is `loan-conflict` (`map_erase_iter.cpp` erases inside a
+range-based `for`, `map_find_clear.cpp`, `map_elem_insert.cpp`, `set_insert_iter.cpp`, `unordered_insert_iter.cpp`), and
+an iterator used after its container's scope ended is `inactive-loan` (`map_scope.cpp`). A function that takes the
+container by reference and keeps an iterator across a mutation through it gets no closed summary, so its caller is
+refused (`map_param_erase.cpp`), as for a vector. Two non-const `find`s (or a `find` and a `begin`) alive at once
+conflict, because each takes the container exclusively; take the second after the first iterator's last use, or use a
+const reference. A range-based `for` over a non-const `std::set` calls the const `begin()` on a register that is a
+pointer-to-const conversion of the `__range` slot; the implicit loan sees through that conversion (`ref_place`).
+
+Not described, so a function that calls them is refused: `erase(iterator)` and `erase(first, last)` (the argument
+iterator's own loan is live at the call, and the erased node is not tracked), `equal_range`, `emplace_hint`, `insert`
+with a hint or an initializer list, `insert_or_assign`, `extract`, `merge`, `rbegin`/`rend`, an unordered container's
+bucket interface and `unordered_set::emplace` with a non-scalar argument. The trust is the contract's: the
+comparator, hasher and node constructors are not entered, as for the other members in `scripts/pathb-stdlib.effects`.
 
 ### Reference members
 

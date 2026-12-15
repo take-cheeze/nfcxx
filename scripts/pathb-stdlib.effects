@@ -23,8 +23,8 @@
 ;   on a move. The checker sees the node memory as owned, so it never reads that pointer.
 ; - Allocation, a comparator and an element constructor may throw: every member that may allocate, compare or
 ;   construct is may-throw; a destructor, size, empty and clear are nothrow.
-; Not covered: find, lower_bound, upper_bound, begin, end, insert, emplace and erase(iterator), which return an
-; iterator (or a pair holding one) by value, and the initializer_list constructor.
+; Their iterator-returning members (find, begin, end, insert, emplace...) are described in the last sections of this
+; file. Not covered: erase(iterator) and the initializer_list constructor.
 (system-effects "_ZNSt3mapI" "EC1Ev" (returns) (may-throw) (args init))
 (system-effects "_ZNSt3mapI" "EC2Ev" (returns) (may-throw) (args init))
 (system-effects "_ZNSt3mapI" "ED1Ev" (returns) (nothrow) (args write))
@@ -239,3 +239,121 @@
 ; captures by reference, and operator() runs it with effects no closed contract states) and std::string_view (its
 ; constructor keeps its pointer, and an external argument also takes memory a std::string owns, so data() could not
 ; honestly return external memory).
+;
+; Iterators of std::map and std::set (docs/notes/pathb-borrowck.md, "Associative container iterators"). A tree
+; iterator (std::_Rb_tree_iterator<T>, _Rb_tree_const_iterator<T>) is a struct holding one pointer, _M_node, at offset
+; 0, to a node the container owns, or to the header inside the container object (end()). A call that returns one
+; (through the caller's buffer) gives that pointer the provenance of an owned result (into 0 0 (owned 1 KIND)), under a
+; loan of the container: shared for a const container (and for std::set, whose elements are const) and exclusive for a
+; non-const std::map's, since the element can be written through it. A mutator (insert, emplace, erase, clear,
+; operator[], the destructor) takes the container exclusively, so it conflicts with an iterator or an element
+; reference that is still used: erase while iterating, or an iterator used after clear(), is reported. end() takes an
+; address-only loan (it grants no access, and does not conflict with begin()'s or find()'s), as vector's does. The
+; looked-up key is peeked: nothing of it is kept. An inserted element is a copy (copy) or a moved-from value (move),
+; accepted for a scalar, a std::string, or a pair of those (a key-value pair the module's layouts show holds no
+; pointer); a pointer key or value gets no contract from these templates, and its call is refused.
+; Not covered: erase(iterator) (the argument iterator's own loan is live at the call, and the erased node is not
+; tracked), equal_range, emplace_hint, insert with a hint or an initializer_list, rbegin/rend, extract and merge.
+(system-effects "_ZNSt3mapI" "E5beginEv" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args init addr))
+(system-effects "_ZNKSt3mapI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt3mapI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNSt3mapI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt3mapI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt3mapI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt3mapI" "E4findER" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init addr peek))
+(system-effects "_ZNKSt3mapI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3mapI" "E11lower_boundER" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init addr peek))
+(system-effects "_ZNKSt3mapI" "E11lower_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3mapI" "E11upper_boundER" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init addr peek))
+(system-effects "_ZNKSt3mapI" "E11upper_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3mapI" "E6insertEO" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+(system-effects "_ZNSt3mapI" "E6insertERK" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt3mapI" "E7emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+(system-effects "_ZNSt3mapI" "E7emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move move))
+(system-effects "_ZNSt3mapI" "E11try_emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt3mapI" "E11try_emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy move))
+(system-effects "_ZNKSt3setI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt3setI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt3setI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt3setI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt3setI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNKSt3setI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3setI" "E11lower_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNKSt3setI" "E11lower_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3setI" "E11upper_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNKSt3setI" "E11upper_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3setI" "E6insertEO" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+(system-effects "_ZNSt3setI" "E6insertERK" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt3setI" "E7emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+;
+; The iterators' own members. operator* and operator-> return a pointer into the node the iterator points to (loaded:
+; the result keeps the iterator pointer's loan of the container, so it needs the loan live, and exclusive to write);
+; ++ and -- move the pointer to a neighbouring node of the same container (advance: the iterator keeps its provenance),
+; the postfix forms and the conversion of an iterator to a const_iterator build a new iterator from the old pointer,
+; and the comparisons read both iterators and keep nothing (uses: a stale iterator is reported there).
+(system-effects "_ZNKSt17_Rb_tree_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt17_Rb_tree_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt17_Rb_tree_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt17_Rb_tree_iteratorI" "EmmEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt17_Rb_tree_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt17_Rb_tree_iteratorI" "EmmEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNKSt23_Rb_tree_const_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt23_Rb_tree_const_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EmmEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EmmEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EC1ERKSt17_Rb_tree_iteratorI" (returns (into 0 0 (loaded 1 0))) (nothrow)
+  (args init (read "_ZSt17_Rb_tree_iteratorI")))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EC2ERKSt17_Rb_tree_iteratorI" (returns (into 0 0 (loaded 1 0))) (nothrow)
+  (args init (read "_ZSt17_Rb_tree_iteratorI")))
+(system-effects "_ZSteqRKSt17_Rb_tree_iteratorI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt17_Rb_tree_iteratorI") (read "_ZSt17_Rb_tree_iteratorI")))
+(system-effects "_ZStneRKSt17_Rb_tree_iteratorI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt17_Rb_tree_iteratorI") (read "_ZSt17_Rb_tree_iteratorI")))
+(system-effects "_ZSteqRKSt23_Rb_tree_const_iteratorI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt23_Rb_tree_const_iteratorI") (read "_ZSt23_Rb_tree_const_iteratorI")))
+(system-effects "_ZStneRKSt23_Rb_tree_const_iteratorI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt23_Rb_tree_const_iteratorI") (read "_ZSt23_Rb_tree_const_iteratorI")))
+;
+; std::unordered_map and std::unordered_set: the same, with the hash table's node iterators (std::__detail::_Node_iterator<V, C, H>
+; and _Node_const_iterator, a struct whose base holds one pointer, _M_cur, at offset 0). A rehash invalidates every
+; iterator, which the exclusive loan of a mutator reports. Not covered: erase(iterator), equal_range and the bucket interface.
+(system-effects "_ZNSt13unordered_mapI" "E5beginEv" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args init addr))
+(system-effects "_ZNSt13unordered_mapI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt13unordered_mapI" "E4findER" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init addr peek))
+(system-effects "_ZNKSt13unordered_mapI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt13unordered_mapI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt13unordered_mapI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt13unordered_mapI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt13unordered_mapI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt13unordered_mapI" "E6insertEO" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+(system-effects "_ZNSt13unordered_mapI" "E6insertERK" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt13unordered_mapI" "E7emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move move))
+(system-effects "_ZNSt13unordered_mapI" "E11try_emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt13unordered_mapI" "E11try_emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy move))
+(system-effects "_ZNSt13unordered_setI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNSt13unordered_setI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt13unordered_setI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNKSt13unordered_setI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt13unordered_setI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt13unordered_setI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt13unordered_setI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt13unordered_setI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt13unordered_setI" "E6insertEO" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+(system-effects "_ZNSt13unordered_setI" "E6insertERK" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt13unordered_setI" "E7emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+;
+; The node iterators' own members, as the tree iterators' above.
+(system-effects "_ZNKSt8__detail14_Node_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt8__detail14_Node_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt8__detail14_Node_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt8__detail14_Node_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNKSt8__detail20_Node_const_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt8__detail20_Node_const_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt8__detail20_Node_const_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt8__detail20_Node_const_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt8__detaileqRKNS_19_Node_iterator_baseI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt8__detail19_Node_iterator_baseI") (read "_ZSt8__detail19_Node_iterator_baseI")))
+(system-effects "_ZNSt8__detailneRKNS_19_Node_iterator_baseI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt8__detail19_Node_iterator_baseI") (read "_ZSt8__detail19_Node_iterator_baseI")))
