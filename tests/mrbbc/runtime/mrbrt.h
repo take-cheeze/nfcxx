@@ -242,8 +242,8 @@ void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, lon
 /* Constants as nodes of the static data (the lowering's CONST_ROM): table holds n MConst records of the given stride and
  * field offsets (a runtime of another layout takes none of them), each linked in place by the set of its constant
  * (mrbbc_setconst_rom, the lit run's SETCONST_ROM ops) when the class's list is the one it follows and the value is its. */
-void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off);
-void mrbbc_setconst_rom(const MV *target, int name, const MV *val, long node);
+void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off, const long *layout);
+void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node);
 /* the opcodes of mrbbc_lit_run (the lowering's lit_run writes them) */
 enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL, MRBBC_LIT_TRUE, MRBBC_LIT_FALSE, MRBBC_LIT_STR,
        MRBBC_LIT_FSTR, MRBBC_LIT_MOVE, MRBBC_LIT_HASH, MRBBC_LIT_ARRAY, MRBBC_LIT_ARYPUSH, MRBBC_LIT_HASHADD,
