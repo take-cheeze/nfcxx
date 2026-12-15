@@ -415,7 +415,7 @@ struct Shared {
     std::size_t pc;
     const mrb::Irep *block;
     int kind;
-    std::string receiver;  // Empty for self, otherwise a constant's name.
+    std::string receiver;  // Empty for self, "?" for a value known only at run time, otherwise a constant's name.
     std::string name;
     bool needs_class_self;
   };
@@ -557,6 +557,9 @@ struct Shared {
 // (mrbbc_native_user_call). A closed program has both bases 0.
 bool g_module_mode = false;
 int g_method_base = 0, g_block_base = 0;
+// --source-positions (LowerOptions::source_positions): each function's last register holds the line of its last call, and
+// its record of the collector the file and that register's address (MrbbcGCFrame's pos_file and pos_line)
+bool g_source_positions = false;
 // The number of the next method or block body (its function is mrb_m<number> or mrb_b<number>), and the body of a number.
 int next_method_id(const Shared &sh) { return g_method_base + static_cast<int>(sh.methods.size()); }
 int next_block_id(const Shared &sh) { return g_block_base + static_cast<int>(sh.blocks.size()); }
@@ -564,6 +567,7 @@ int method_end(const Shared &sh) { return next_method_id(sh); }
 const mrb::Irep *method_body(const Shared &sh, int id) { return sh.methods[static_cast<std::size_t>(id - g_method_base)]; }
 void set_module_options(const LowerOptions &options) {
   g_module_mode = options.module_mode;
+  g_source_positions = options.source_positions;
   g_method_base = options.module_mode ? options.method_base : 0;
   g_block_base = options.module_mode ? options.block_base : 0;
   if (g_method_base < 0 || g_block_base < 0 || g_method_base >= 16384)
@@ -580,8 +584,10 @@ constexpr int kFirstReg = 6;
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
 constexpr long kMaxDepth = 16;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
-// The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame, including alias dispatch context).
+// The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame, including alias dispatch context; with source
+// positions, the file and the line register's address too).
 constexpr std::size_t kGcFrameBytes = 72;
+std::size_t gc_frame_bytes() { return g_source_positions ? kGcFrameBytes + 16 : kGcFrameBytes; }
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
 // Float arguments passed unboxed (spec_farg_*): an argument R[a+pos] of the call being lowered that an operator or a MOVE of
@@ -4196,7 +4202,15 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       std::string erecv;
       const int ek = eval_block_site(irep, insns, i, eb, erecv);
       const bool class_body = kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0;
-      if (ek >= 0 && (erecv.empty() ? class_body || kind == Kind::Block : erecv != "?")) {
+      // a receiver of any other value too ("?": `m = Module.new; m.module_eval { def x; end }`): the block's self is the
+      // receiver at run time, which mrbbc_eval_blk checks is a class or a module
+      // (not `x.singleton_class.class_eval`, whose defs are x's singleton methods: singleton_alias_site's kSclEval)
+      bool scl_eval = false;
+      for (std::size_t k = 0; k < i && erecv == "?" && !scl_eval; ++k) {
+        int sk = 0;
+        scl_eval = singleton_alias_site(irep, insns, k, &sk) == i && sk == kSclEval;
+      }
+      if (ek >= 0 && !scl_eval && (erecv.empty() ? class_body || kind == Kind::Block : true)) {
         sh.eval_candidates.push_back({&irep, in.pc, eb, ek, erecv, sym_at(irep, in.args[1], in.pc),
                                       erecv.empty() && !class_body});
       }
@@ -6629,6 +6643,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Dir.foreach(path) { |entry| } on the constant Dir (mrbbc_dir_foreach)
   const bool dir_foreach = has_blk && n == 1 && k == 0 && name == "foreach" && !native && mode == SendMode::kDirect &&
                            sh.host_const_recv == "Dir";
+  // Dir.glob(pattern) { |path| } on the constant Dir (mrbbc_dir_glob_blk): each match yielded, nil
+  const bool dir_glob_blk = has_blk && n == 1 && k == 0 && name == "glob" && !native && mode == SendMode::kDirect &&
+                            (sh.host_const_recv == "Dir" || sh.host_const_maybe == "Dir");
   // find_index with a block, of an Array, a Hash or a Range (mrbbc_find_index_blk)
   const bool find_index_blk = has_blk && n == 0 && k == 0 && name == "find_index" && !dispatch;
   // String#each_line([sep][, chomp: bool]) { |line| } and IO#each_line (mrbbc_each_line): the keyword pair, when there is
@@ -6872,7 +6889,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && !allocate_call && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send)
   {
@@ -7352,6 +7369,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_delete_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
            c.reg(blk_reg) + "))");
     emit_unwind_check(c);
+  } else if (dir_glob_blk) {
+    const CallArgs ca = emit_call_args(c, "dgargv" + pc, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_dir_glob_blk\" " + c.reg(a) + " " + ca.argv + " " + c.reg(blk_reg) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (dir_foreach) {
     const CallArgs ca = emit_call_args(c, "dfargv" + pc, c.reg(a), a, n, 0);
     c.line("(eval (call void &\"mrbbc_dir_foreach\" " + c.reg(a) + " " + ca.argv + " " + c.reg(blk_reg) + "))");
@@ -7875,7 +7896,7 @@ std::string frame_link_ir(Ctx &c, unsigned long n) {
   o << "    (store long " << f3 << " (const long 0))\n";
   o << "    (let " << f4 << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 4 * P << "))\n";
   o << "    (store (ptr unsigned_char) " << f4 << " " << ao << ")\n";
-  for (int k = 5; k <= 8; ++k) {
+  for (int k = 5; k <= (g_source_positions ? 10 : 8); ++k) {  // with source positions, pos_file and pos_line too
     const std::string fk = field(k);
     o << "    (store long " << fk << " (const long 0))\n";
   }
@@ -7997,6 +8018,22 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     out << "  (eval (call void &\"mrbbc_gc_enter\" $\"gcf\" $\"frame\" (const long " << frame_regs + slot_values(c) << ")))\n";
     if (errors) {
       out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
+    }
+  }
+  if (g_source_positions && region_data.empty()) {
+    // the module's file names, NUL-separated, and the function's line register (mrbrt.h, MrbbcGCFrame's pos_file and
+    // pos_line), for mrbbc_source_positions; a region's record keeps them NULL, as the runtime set them. A call's store
+    // says which file (the SEND case).
+    std::string file;
+    if (c.sh.dbg_filenames != nullptr)
+      for (const std::string &f : *c.sh.dbg_filenames) file += f + std::string(1, '\0');
+    if (!file.empty() && mrb::dbg_line(c.irep, 0, nullptr) >= 0) {
+      const std::string pf = c.fresh(), pl = c.fresh(), lr = c.fresh();
+      out << "  (let " << pf << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << kGcFrameBytes << "))\n";
+      out << "  (store (ptr unsigned_char) " << pf << " @\"" << symbol_data(c.sh, file) << "\")\n";
+      out << "  (let " << lr << " (ptr unsigned_char) (offset " << base << " " << kV() * (frame_regs - 1) << "))\n";
+      out << "  (let " << pl << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << kGcFrameBytes + 8 << "))\n";
+      out << "  (store (ptr unsigned_char) " << pl << " " << lr << ")\n";
     }
   }
   std::istringstream in(body);
@@ -14195,6 +14232,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // a rest parameter that does not escape (vrest_plan): its elements and a call vector's scratch in registers past the others
   VrestPlan vrest = vrest_plan(sh, irep, kind, pr);
   if (vrest.on) vrest.ext = frame_regs, frame_regs += kVrestMax + 2;
+  // --source-positions: the line of the function's last call, in a register past the others (its regions write it too)
+  if (g_source_positions) frame_regs += 1;
 
   Ctx c(sh, irep, kind, frame_regs);
   c.vrest_ext = vrest.ext;
@@ -15907,6 +15946,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // for the operands whose class has no operator of its own (nil, a Symbol, an object of a class of the program)
     // an EXT prefix only widens the operands of the next instruction, which the decoder has read in full
     if (ext_prefix(in)) continue;
+    if (g_source_positions) {
+      // the line of a call, in the function's line register (see root_frame), before the callee can ask where it is
+      const int op = in.op;
+      if (op == mrb::OP_SEND || op == mrb::OP_SENDB || op == mrb::OP_SSEND || op == mrb::OP_SSENDB || op == mrb::OP_SEND0 ||
+          op == mrb::OP_SSEND0 || op == mrb::OP_SUPER) {
+        // the file's index in the module's table (root_frame) above the line's 20 bits
+        std::uint16_t file = 0;
+        const int line = mrb::dbg_line(irep, in.pc, &file);
+        if (line > 0 && line < (1 << 20)) store_int_const(c, c.reg(c.nregs - 1), (static_cast<long long>(file) << 20) | line);
+      }
+    }
     const std::vector<std::uint32_t> &x = in.args;
     // Unboxed Float locals (above): box what this instruction may read
     if (!flt_local.empty()) {
@@ -18913,7 +18963,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
   }
   fn << ")\n";
   if (!c.heap) fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
-  fn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+  fn << "  (slot \"gcf\" (struct \"MV\") " << gc_frame_bytes() << " 8)\n";
   for (const auto &s : c.raw_slots) fn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
   if (rescue) {
     // the record mrbbc_protect's region reads and writes (96 bytes: status, the frame, ret, argv, then the kind's words: blk,
@@ -18981,7 +19031,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     std::ostringstream rfn;
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
-    rfn << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+    rfn << "  (slot \"gcf\" (struct \"MV\") " << gc_frame_bytes() << " 8)\n";
     if (nest || mixed) {
       for (const Region *ch : regions) {
         if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
@@ -19139,7 +19189,7 @@ void emit_i64_exports(Shared &sh, const LowerOptions &options) {
     out << "(function \"mrbbc_i64_" << name << "\" (ret long_long) (params";
     for (long i = 0; i < arity; i++) out << " (param %" << i << " \"a" << i << "\" long_long)";
     out << ")\n  (slot \"boxed\" (struct \"MV\") " << (arity + 3) * kV() << " " << kAlign() << ")\n"
-        << "  (slot \"gcf\" (struct \"MV\") " << kGcFrameBytes << " 8)\n";
+        << "  (slot \"gcf\" (struct \"MV\") " << gc_frame_bytes() << " 8)\n";
     long next = arity;
     auto fresh = [&]() { return "%" + std::to_string(next++); };
     const std::string blk = fresh(), ret = fresh();
@@ -19302,7 +19352,7 @@ void collect_define_methods(Shared &sh) {
   // class_eval and the others (eval_block_site) of a program that defines no method of the name, on self or a program type
   for (const auto &cand : sh.eval_candidates) {
     if (sh.defined.count(cand.name) != 0) continue;
-    if (!cand.receiver.empty() && sh.type_names.count(cand.receiver) == 0) continue;
+    if (!cand.receiver.empty() && cand.receiver != "?" && sh.type_names.count(cand.receiver) == 0) continue;
     if (cand.needs_class_self && sh.class_blocks.count(cand.caller) == 0) continue;
     if (sh.class_blocks.count(cand.block) != 0 || sh.dm_bodies.count(cand.block) != 0) continue;
     sh.eval_sites[{cand.caller, cand.pc}] = cand.kind;

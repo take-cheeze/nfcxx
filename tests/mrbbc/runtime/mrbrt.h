@@ -168,8 +168,23 @@ typedef struct MrbbcGCFrame {
   void *own;         /* the heap frame's owner (mrbbc_gc_enter_heap), NULL for a frame on the stack */
   void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */
   MrbbcCallError *error, *saved_error; /* exception objects held by protected regions */
+#if MRBBC_SOURCE_POSITIONS
+  /* a lowered function's module's file names (NUL-separated) and the register holding its last call's file index and
+   * line (mrbbc_lower --source-positions, see mrbbc_source_positions); NULL for any other record */
+  const char *pos_file;
+  MV *pos_line;
+#endif
 } MrbbcGCFrame;
+#if MRBBC_SOURCE_POSITIONS
+typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 88 ? 1 : -1];
+#else
 typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 72 ? 1 : -1];
+#endif
+#if MRBBC_SOURCE_POSITIONS
+/* Where the program is, innermost first: the file and line of each lowered frame that keeps one (a program lowered with
+ * --source-positions), at most max of them. */
+long mrbbc_source_positions(const char **files, long *lines, long max);
+#endif
 /* Keep error records alive across allocations until their owning frame leaves. */
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error);
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
@@ -1205,6 +1220,8 @@ void mrbbc_ary_index_blk(MV *dst, const MV *recv, const MV *blk);
 void mrbbc_ary_rindex_blk(MV *dst, const MV *recv, const MV *blk);
 /* Dir.foreach(path) { |entry| }: Dir.entries(path) yielded one at a time, then nil. argv is the receiver and the path. */
 void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk);
+/* Dir.glob(pattern) { |path| }: each match yielded; nil */
+void mrbbc_dir_glob_blk(MV *dst, MV *argv, const MV *blk);
 /* find_index { |x| } of an Array, a Hash (its pairs) or a Range of Integers. */
 void mrbbc_find_index_blk(MV *dst, const MV *recv, const MV *blk);
 /* String#each_line([sep][, chomp: bool]) { |line| } (and IO#each_line of a File.open's IO): args are the positional

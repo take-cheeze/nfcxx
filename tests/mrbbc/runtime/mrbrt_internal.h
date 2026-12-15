@@ -766,5 +766,11 @@ RT_SHARED int64_t utf8_decode(const unsigned char *p, long n, long *pos);
 RT_SHARED int utf8_encode(unsigned char *out, int64_t cp);
 RT_SHARED long utf8_span(const char *p, long len);
 RT_SHARED int value_eq(const MV *a, const MV *b);
+/* Ranges of other than Integer bounds (mrbrt.c's "Ranges of other bounds") */
+RT_SHARED int range_int_bounds(const MV *rv);
+RT_SHARED void range_need_int_bounds(const MV *rv);
+RT_SHARED int range_covers(const MV *rv, const MV *v);
+RT_SHARED int range_include(const MV *rv, const MV *v);
+RT_SHARED void range_other_values(MV *dst, const MV *rv);
 
 #endif /* MRBRT_INTERNAL_H */
