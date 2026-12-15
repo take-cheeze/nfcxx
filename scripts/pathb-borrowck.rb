@@ -214,11 +214,11 @@ class BorrowLayouts
   def field_type(ty, visiting)
     if ty.is_a?(String) && PRIMITIVES.key?(ty)
       n = PRIMITIVES[ty]
-      return {size: n, align: n, used: (0...n).to_a, objects: []}
+      return {size: n, align: n, used: (0...n).to_a, objects: [], pointers: []}
     end
     if head(ty) == 'ptr'
       raise @bad, 'semantic pointer field type' unless ty.length == 2
-      return {size: 8, align: 8, used: (0...8).to_a, objects: []}
+      return {size: 8, align: 8, used: (0...8).to_a, objects: [], pointers: [0]}
     end
     if head(ty) == 'array'
       raise @bad, 'semantic array field type' unless ty.length == 3
@@ -228,7 +228,8 @@ class BorrowLayouts
       raise @refused, 'semantic arrays need 1 to 4096 bytes' unless count > 0 && count * n <= 4096
       return {size: count * n, align: elem[:align],
               used: (0...count).flat_map { |i| elem[:used].map { |b| i * n + b } },
-              objects: (0...count).flat_map { |i| elem[:objects].map { |o, t| [i * n + o, t] } }}
+              objects: (0...count).flat_map { |i| elem[:objects].map { |o, t| [i * n + o, t] } },
+              pointers: (0...count).flat_map { |i| elem[:pointers].map { |o| i * n + o } }}
     end
     if head(ty) == 'union-of'
       # (union-of SIZE ALIGN ALT...): zero or more alternatives overlapping at offset 0. No byte is required (the active member
@@ -251,7 +252,7 @@ class BorrowLayouts
       end
       # When every alternative is a scalar that fills the union (an int64_t, a double and a pointer), whichever member is
       # active holds every byte, so the bytes are required as a scalar field's are.
-      return {size: size, align: align, used: scalar ? (0...size).to_a : [], objects: objects}
+      return {size: size, align: align, used: scalar ? (0...size).to_a : [], objects: objects, pointers: []}
     end
     k = key(ty)
     raise @refused, 'unsupported semantic field type' unless k
@@ -271,6 +272,7 @@ class BorrowLayouts
     names = {}
     ranges = []
     used = []
+    pointers = []
     objects = [[0, k]]
     f.drop(4).each do |field|
       unless head(field) == 'field' && field.length == 4 && field[1].is_a?(IRStr) && !field[1].to_s.empty?
@@ -289,9 +291,10 @@ class BorrowLayouts
       end
       ranges << [off, n]
       used.concat(desc[:used].map { |i| off + i })
+      pointers.concat(desc[:pointers].map { |i| off + i })
       objects.concat(desc[:objects].map { |o, ty| [off + o, ty] })
     end
-    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects}
+    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort}
   end
 end
 
@@ -347,6 +350,10 @@ class BorrowCallEffects
     result = f[2][1]
     # One (from-arg ...) per source the returned pointer may borrow from.
     alias_forms = f[2].drop(2)
+    # (into K OFF SOURCE) forms say where a pointer an argument holds after the call points (see below).
+    into_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'into' }
+    uses_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'uses' }
+    alias_forms -= into_forms + uses_forms
     # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
     external_result = alias_forms == [['external']]
     if external_result
@@ -361,9 +368,9 @@ class BorrowCallEffects
     # (variadic) last: the calls' arguments after the named ones take the tail rule (BorrowCallEffects, apply_call).
     variadic = args.last.is_a?(Array) && args.last.length == 1 && bh(args.last) == 'variadic'
     args = args[0...-1] if variadic
-    raise refused, 'variadic calls cannot return aliases' if variadic && alias_result
+    raise refused, 'variadic calls cannot return aliases' if variadic && (alias_result || !into_forms.empty? || !uses_forms.empty?)
     args.each do |arg|
-      unless arg.is_a?(Array) && %w[value addr read write init consume byval byval-deep cstr counted external].include?(arg[0]) &&
+      unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr counted external].include?(arg[0]) &&
              arg.length == (arg[0] == 'counted' ? 3 : 2)
         raise bad, 'call argument effect form'
       end
@@ -399,29 +406,46 @@ class BorrowCallEffects
       end
       ['counted', arg[1], index]
     end
+    # A source of a returned pointer, or of a pointer an argument holds after the call (into, below): (from-arg K OFF
+    # KIND) is a range of argument K; (owned K KIND) is memory argument K owns (see below), and its KIND may be addr, a
+    # loan that grants no access; (loaded K OFF) is the object that the pointer stored at byte OFF of argument K points
+    # into (the element an iterator holds a pointer to). A loaded source takes no loan: the pointer keeps its own.
+    loaded_source = lambda do |form|
+      index = layouts.number(form[1])
+      offset = layouts.number(form[2])
+      source = args[index]
+      unless source && %w[read write advance].include?(source[0]) && source[1] != 'void' &&
+             layouts.field_type(source[1], [])[:pointers].include?(offset)
+        raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
+      end
+      {arg: index, offset: offset, width: 0, loaded: true}
+    end
     if alias_result
       alias_result = alias_forms.map do |form|
-        # (from-arg K OFF KIND) is a range of argument K; (owned K KIND) is memory argument K owns (see below).
         owned = form.is_a?(Array) && form[0] == 'owned'
+        if form.is_a?(Array) && form[0] == 'loaded' && form.length == 3 && result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+          raise refused, 'a loaded result has no other source' unless alias_forms.length == 1
+          next loaded_source.call(form)
+        end
         unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2 && form.is_a?(Array) &&
                (owned ? form.length == 3 : form.length == 4 && form[0] == 'from-arg') &&
-               %w[shared exclusive].include?(form[-1])
+               (%w[shared exclusive].include?(form[-1]) || (owned && form[-1] == 'addr'))
           raise bad, 'returned alias contract form'
         end
         index = layouts.number(form[1])
         offset = owned ? 0 : layouts.number(form[2])
         source = args[index]
-        unless source && %w[addr read write].include?(source[0])
+        unless source && %w[addr read write advance].include?(source[0])
           raise refused, 'returned aliases require an addr, read or write source argument'
         end
         # An address-only source grants what the caller's place grants: the callee does not access it.
-        if form[-1] == 'exclusive' && !%w[addr write].include?(source[0])
+        if form[-1] == 'exclusive' && !%w[addr write advance].include?(source[0])
           raise refused, 'exclusive returned aliases require an addr or write source argument'
         end
         # A pointer to const grants no writes, so its alias is shared.
         pointee = result[1]
         pointee = pointee[1] while pointee.is_a?(Array) && pointee[0] == 'const' && pointee.length == 2
-        if !pointee.equal?(result[1]) && form[-1] != 'shared'
+        if !pointee.equal?(result[1]) && !%w[shared addr].include?(form[-1])
           raise refused, 'returned aliases of const pointees must be shared'
         end
         width = (pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size])
@@ -433,18 +457,53 @@ class BorrowCallEffects
         end
         {arg: index, offset: offset, kind: form[-1], width: width, owned: owned}
       end
-      # Sources in one argument must be disjoint ranges: a call takes a loan of each.
-      alias_result.each_with_index do |s, i|
-        alias_result.drop(i + 1).each do |t|
-          if s[:arg] == t[:arg] && s[:offset] < t[:offset] + t[:width] && t[:offset] < s[:offset] + s[:width]
-            raise refused, 'returned alias sources overlap'
-          end
-        end
-      end
     elsif result.is_a?(Array) && !external_result
       raise refused, 'call effects support only void or scalar results'
     end
-    [name, {result: result, args: args, alias: alias_result, external: external_result, throws: bh(f[3]) == 'may-throw', variadic: variadic}]
+    # (into K OFF SOURCE): after the call, the pointer at byte OFF of argument K (an init, write or advance argument
+    # whose type holds a pointer there) points into SOURCE, an owned or loaded source: vector::begin() initializes an
+    # iterator whose element pointer points into the elements the vector owns.
+    raise refused, 'into effects describe a void or scalar call' unless into_forms.empty? || !(alias_result || external_result)
+    into = into_forms.map do |form|
+      raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && form[3].length == 3
+      dest = layouts.number(form[1])
+      offset = layouts.number(form[2])
+      target = args[dest]
+      unless target && %w[init write advance].include?(target[0]) && target[1] != 'void' &&
+             layouts.field_type(target[1], [])[:pointers].include?(offset)
+        raise refused, 'into effects require a pointer held by an init, write or advance argument'
+      end
+      src = form[3]
+      if src[0] == 'loaded'
+        source = loaded_source.call(src)
+      else
+        raise bad, 'into contract form' unless src[0] == 'owned' && %w[shared exclusive addr].include?(src[2])
+        index = layouts.number(src[1])
+        arg = args[index]
+        raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write].include?(arg[0])
+        raise refused, 'exclusive returned aliases require an addr or write source argument' if src[2] == 'exclusive' && arg[0] == 'read'
+        source = {arg: index, offset: 0, kind: src[2], width: (arg[1] == 'void' ? 0 : layouts.field_type(arg[1], [])[:size]), owned: true}
+      end
+      raise refused, 'into effects take their source from another argument' if source[:arg] == dest
+      {arg: dest, offset: offset, source: source}
+    end
+# (uses K OFF): the callee uses the pointer held at byte OFF of argument K, a read, write or advance argument (an
+# iterator comparison compares it), so it must not point into ended storage or through an ended loan.
+raise refused, 'uses effects describe a void or scalar call' unless uses_forms.empty? || !(alias_result || external_result)
+uses = uses_forms.map do |form|
+  raise bad, 'uses contract form' unless form.length == 3
+  loaded_source.call(form)
+end
+    # Sources in one argument must be disjoint ranges: a call takes a loan of each.
+    taken = (alias_result || []) + into.map { |t| t[:source] }
+    taken.each_with_index do |s, i|
+      taken.drop(i + 1).each do |t|
+        if s[:arg] == t[:arg] && s[:offset] < t[:offset] + t[:width] && t[:offset] < s[:offset] + s[:width]
+          raise refused, 'returned alias sources overlap'
+        end
+      end
+    end
+    [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, external: external_result, throws: bh(f[3]) == 'may-throw', variadic: variadic}]
   end
 
   def lookup(name)
@@ -478,6 +537,7 @@ class LocalLifetime
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {})
     @infer_loan_ends = infer_loan_ends
+    @creating_loan = false
     @returned_sources = []
     @touched = {}
     @addr_regions = {}
@@ -504,10 +564,19 @@ class LocalLifetime
     @implicit_loans = {}
     @byval = {}
     @register_defs = {}
+    @slot_stores = {}
     defs = lambda do |x|
       next unless x.is_a?(Array)
       if %w[param let set].include?(bh(x)) && x.length >= 3 && x[1].is_a?(String)
         (@register_defs[x[1]] ||= []) << x
+      end
+      # The values stored into each slot (ref_place); any other write of the slot counts as an unknown store.
+      if %w[store copy move zero-fill].include?(bh(x)) && x.length >= 4
+        dest = x[2]
+        dest = dest[1] while bh(dest) == 'offset' && dest.length == 3
+        if dest.is_a?(IRSym) && dest.sig == '$'
+          (@slot_stores[dest.name] ||= []) << (bh(x) == 'store' && x[2].equal?(dest) ? x[3] : nil)
+        end
       end
       x.each { |y| defs.call(y) }
     end
@@ -544,6 +613,8 @@ class LocalLifetime
         raise BorrowRefused, 'call-borrow requires a returned alias with one source' unless summary[:alias].length == 1
         a = summary[:alias][0]
         raise BorrowRefused, 'call-borrow of an owned returned alias' if a[:owned]
+        raise BorrowRefused, 'call-borrow of a loaded returned alias' if a[:loaded]
+        raise BorrowRefused, 'call-borrow of a call with into effects' unless summary[:into].empty?
         source = x[5 + a[:arg]]
         raise BadIR, 'call arity disagrees with its effect contract' unless x.length - 5 == summary[:args].length
         id = bname(x[2])
@@ -561,19 +632,26 @@ class LocalLifetime
       # A plain call to a returned-alias contract whose source is a direct place
       # gets an implicit root loan for this call site, so lowered C++ needs no
       # call-borrow form. Its end must come from last-use inference. A summary with several sources gets one loan
-      # per source that is such a place, named &CALLEE#N.K for the K-th source.
+      # per source that is such a place, named &CALLEE#N.K for the K-th source. The owned sources of into effects
+      # (vector::begin()'s iterator) are sources too, after the result's; a loaded source takes no loan.
       if bh(x) == 'call' && x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
         summary = @call_effects.lookup(x[2].name)
-        sources = summary && summary[:alias]
-        if sources && x.length - 3 == summary[:args].length && bh(x[1]) == 'ptr'
+        sources = []
+        if summary && x.length - 3 == summary[:args].length
+          (summary[:alias] || []).each_with_index { |a, j| sources << [j, a] } if bh(x[1]) == 'ptr'
+          summary[:into].each_with_index { |t, k| sources << ['into' + k.to_s, t[:source]] }
+          sources = sources.reject { |_j, a| a[:loaded] }
+        end
+        unless sources.empty?
           site = {}
-          sources.each_with_index do |a, j|
+          sources.each_with_index do |(j, a), n|
             # A void source has no bytes to borrow: the result is the argument pointer itself (placement new).
             next if summary[:args][a[:arg]][1] == 'void'
             place = cast_place(x[3 + a[:arg]])
+            place ||= ref_place(x[3 + a[:arg]]) if a[:owned]
             next unless place
             id = '&' + x[2].name + '#' + (@implicit_loans.length + 1).to_s
-            id += '.' + (j + 1).to_s if sources.length > 1
+            id += '.' + (n + 1).to_s if sources.length > 1
             raise BadIR, "duplicate loan #{id}" if @loans.key?(id)
             ty = a[:owned] ? unconst(summary[:args][a[:arg]][1]) : unconst(x[1][1])
             @loans[id] = [place[0], a[:kind], nil, place[1] + a[:offset], ty, ty]
@@ -672,6 +750,7 @@ class LocalLifetime
     @loans.each_value do |loan|
       raise BadIR, "loan refers to unknown slot #{loan[0]}" unless @slots[loan[0]]
     end
+    @owned_seen = false # an owned pointer given through a loan the call did not take exists (expire_owned)
     f.drop(4).each do |part|
       next unless bh(part) == 'drop-obligation'
       unless [4, 5].include?(part.length) && part[1].is_a?(IRStr) && !part[1].to_s.empty? && (part.length == 4 || part[4] == 'deep')
@@ -741,6 +820,12 @@ class LocalLifetime
     # each return (check_contract_return).
     if @summary[:variadic]
       raise BorrowRefused, 'variadic contracts describe external callees only'
+    end
+    # An iterator's contract (into, loaded and address-only sources, advance arguments) is trusted at calls only: a
+    # body's pointer is not known to stay in its object, nor an iterator's in the elements of its vector.
+    if !@summary[:into].empty? || !@summary[:uses].empty? || @summary[:args].any? { |m| m[0] == 'advance' } ||
+       (@summary[:alias] || []).any? { |a| a[:loaded] || a[:kind] == 'addr' }
+      raise BorrowRefused, 'iterator contracts are not checked against a defined function'
     end
     unless same_type?(@ret, @summary[:result])
       raise BadIR, 'function return type disagrees with its effect contract'
@@ -887,6 +972,20 @@ class LocalLifetime
     direct_place(e[2])
   end
 
+  # A register loaded from a pointer slot that the function stores once, with a direct place: the reference
+  # temporary of a range-based for (__range = &v). It is a guess, for an owned source's implicit loan only: the
+  # call checks that the source is that place (returned_loan), and refuses the call otherwise.
+  def ref_place(x)
+    return nil unless x.is_a?(String) && x.start_with?('%')
+    d = @register_defs[x]
+    return nil unless d && d.length == 1 && bh(d[0]) == 'let' && d[0].length == 4
+    e = d[0][3]
+    return nil unless bh(e) == 'load' && e.length == 3 && bh(e[1]) == 'ptr' && e[2].is_a?(IRSym) && e[2].sig == '$'
+    stores = @slot_stores[e[2].name]
+    return nil unless stores && stores.length == 1
+    direct_place(stores[0])
+  end
+
   def direct_place(x)
     return [x.name, 0] if x.is_a?(IRSym) && x.sig == '$'
     return nil unless bh(x) == 'offset' && x.length == 3
@@ -953,8 +1052,13 @@ class LocalLifetime
   end
 
   # owned:ID is a pointer into memory that the place loan ID borrows owns (a string's buffer): see owned_loan.
+  # An owned pointer given through a loan the call did not take (a reference parameter's) also names the owner's bytes
+  # in that loan's slot, owned:ID @OFF+WIDTH, so that a mutation of other bytes through the loan leaves it (see
+  # expire_owned); the loan is ID all the same.
   def owned_loan(origin)
-    origin.start_with?('owned:') ? origin[6..-1] : nil
+    return nil unless origin.start_with?('owned:')
+    i = origin.index(' @')
+    i ? origin[6...i] : origin[6..-1]
   end
 
   # A pointer that a body checked against a declared contract loads from the memory of an argument with an owned
@@ -965,6 +1069,7 @@ class LocalLifetime
     return nil unless @summary && @summary[:declared] && @summary[:alias]
     i = @params.index { |q| @regions[q[0]] && @regions[q[0]][:name] == root }
     return nil unless i && @summary[:alias].any? { |a| a[:owned] && a[:arg] == i }
+    @owned_seen = true
     ['owned:' + root]
   end
 
@@ -1606,6 +1711,9 @@ class LocalLifetime
       return
     end
     if (own = owned_loan(base))
+      # An address-only loan (a vector's end()) grants no access: past the end there is no element, and before it the
+      # loan does not exclude a writer of the elements (begin()'s), so a read through it could see their memory freed.
+      raise BorrowRefused, 'access through an address-only owned pointer (an end iterator)' if @loans[own][1] == 'addr'
       # Memory the loan's place owns: the loan must be live, and it grants writes only if it is exclusive. The
       # bytes are not tracked (a heap buffer, or the place's own buffer, which the owner's code manages).
       ([own] + @ancestors[own]).each do |id|
@@ -1646,6 +1754,10 @@ class LocalLifetime
       end
       diagnostic('write-through-shared-loan', own) if !read && loan[1] == 'shared'
       activate_loans([own] + @ancestors[own], state)
+      # A mutation of the place through the loan (a vector's push_back through a reference to it) may free the memory
+      # the place owns: the owned pointers given through this loan or an ancestor end here. Their loan conflicts
+      # with no access through itself, so a later use of one is inactive-loan.
+      expire_owned([own] + @ancestors[own], off, width, state) if (!read || borrowing == 'exclusive') && !@creating_loan
     end
     label = off == 0 && width == @slot_info[name][1] ? name : name + '[' + off.to_s + '..' + (off + width).to_s + ']'
     @touched[name] = true
@@ -1664,9 +1776,31 @@ class LocalLifetime
     @loans.each do |id, loan|
       next if id == own || (own && @ancestors[own].include?(id)) || loan[0] != name || !(state['loan:' + id] || []).include?('active')
       next unless overlaps(off, width, loan[3], loan[4])
+      # An address-only loan grants no access, so taking a loan neither conflicts with one nor is one; a mutation of
+      # its place still conflicts with it while it is live.
+      next if @creating_loan && (borrowing == 'addr' || loan_kind(id, state) == 'addr')
       diagnostic('loan-conflict', label + ' (' + id + ')') if loan_kind(id, state) == 'exclusive' || !read || borrowing == 'exclusive'
     end
     [name, off, width]
+  end
+
+  # The owned pointers given through one of the loans IDS become pointers through an ended loan, unless they name an
+  # owner outside the mutated bytes [OFF, OFF + WIDTH) of the loans' slot.
+  def expire_owned(ids, off, width, state)
+    return unless @owned_seen
+    hit = lambda do |p|
+      id = owned_loan(p)
+      next false unless id && ids.include?(id)
+      i = p.index(' @')
+      next true unless i
+      o, w = p[i + 2..-1].split('+')
+      overlaps(off, width, o.to_i, w.to_i)
+    end
+    state.keys.each do |entry|
+      next unless entry.start_with?('value:') || entry.start_with?('pointer:')
+      next unless state[entry].any? { |p| hit.call(p) }
+      state[entry] = state[entry].map { |p| hit.call(p) ? 'expired:' + owned_loan(p) : p }.uniq.sort
+    end
   end
 
   # A write into a C++ object after its destructor ran is undefined, unless placement new makes a new object there,
@@ -1688,6 +1822,7 @@ class LocalLifetime
       end
       diagnostic('write-through-shared-loan', own) if !read && @loans[own][1] == 'shared'
       activate_loans([own] + @ancestors[own], state)
+      expire_owned([own] + @ancestors[own], lo, n, state) unless read # see access
     end
     label = lo == 0 && n == @slot_info[name][1] ? name : name + '[' + lo.to_s + '..' + (lo + n).to_s + ']'
     status = (0...n).flat_map { |i| state[byte_key(name, lo + i)] || ['dead'] }.uniq
@@ -1742,6 +1877,7 @@ class LocalLifetime
         next if other == id || @ancestors[id].include?(other) || @ancestors[other].include?(id)
         next unless l[0] == loan[0] && (state['loan:' + other] || []).include?('active')
         next unless overlaps(loan[3], loan[4], l[3], l[4])
+        next if l[1] == 'addr' # an address-only loan grants no access: see access
         label = loan[3] == 0 && loan[4] == @slot_info[loan[0]][1] ? loan[0] : loan[0] + '[' + loan[3].to_s + '..' + (loan[3] + loan[4]).to_s + ']'
         diagnostic('loan-conflict', label + ' (' + other + ')')
       end
@@ -2287,6 +2423,12 @@ class LocalLifetime
         end
       end
     end
+    # A loaded source is the pointer an argument holds before the call (an iterator's, which its operator++ moves).
+    loaded = {}
+    ((summary[:alias] || []) + summary[:into].map { |t| t[:source] }).each do |a|
+      loaded[a.object_id] = loaded_values(resolved[a[:arg]], a[:offset], state) if a[:loaded]
+    end
+    summary[:uses].each { |a| use_held(resolved[a[:arg]], a[:offset], state) }
     resolved.each do |mode, ty, places, deep|
       places.each do |origin, root, off, width, own|
         activate_memory_loans(root, off, width, state) unless %w[init addr].include?(mode)
@@ -2316,6 +2458,21 @@ class LocalLifetime
             diagnostic('write-through-shared-loan', own)
           end
           apply_call_output(root, off, width, ty, state, false, places.length > 1)
+        when 'advance'
+          # A mutation that moves each pointer the value holds within the object it points into (an iterator's
+          # operator++): a write, after which the pointers wholly inside the value keep their objects (see moved).
+          prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
+          held = {}
+          state.each do |key, values|
+            next unless key.start_with?(prefix)
+            parts = key.split(':')
+            held[key] = values if parts[2].to_i >= off && parts[2].to_i + parts[3].to_i <= off + width
+          end
+          access(origin, state, true, 'exclusive', width, ty)
+          record_memory_loan_values(root, off, width, state)
+          diagnostic('write-through-shared-loan', own) if own && @loans[own][1] == 'shared'
+          apply_call_output(root, off, width, ty, state, false)
+          held.each { |key, values| state[key] = values.map { |p| moved(p) }.uniq.sort }
         when 'init'
           access(origin, state, false, nil, width, ty)
           track_drop_write(root, off, width, state)
@@ -2330,28 +2487,86 @@ class LocalLifetime
         end
       end
     end
+    implicit = @implicit_loans[x.object_id] || {}
+    # (into K OFF SOURCE): the pointer at OFF of argument K's one place now points into the source. It is a store of
+    # that pointer: into argument memory under a summary it is an escape, as a store there is (weak_store).
+    summary[:into].each_with_index do |t, k|
+      dest = resolved[t[:arg]]
+      raise BorrowRefused, 'into effects require one known local place' if dest[4] || dest[2].length > 1
+      next if dest[2].empty? # ended storage, already diagnosed
+      root, off = dest[2][0][1], dest[2][0][2]
+      a = t[:source]
+      values = a[:loaded] ? loaded[a.object_id] : source_values(a, resolved, state, implicit['into' + k.to_s])
+      if @regions.values.any? { |r| r[:name] == root }
+        raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if values.include?('unknown')
+        diagnostic('contract-escape', root) if values.any? { |q| q != 'external' }
+      end
+      state[pointer_key(root, off + t[:offset], 8)] = values
+    end
     return ['external'] if summary[:external] # a fresh allocation: no local storage reaches it
     return [] unless summary[:alias]
     return returned_loan(summary[:alias][0], resolved, state, returned_id) if returned_id
     # The result may point into any of the sources, so its provenance is the union of theirs.
-    implicit = @implicit_loans[x.object_id] || {}
     summary[:alias].each_with_index.flat_map do |a, j|
-      next returned_loan(a, resolved, state, implicit[j]) if implicit[j]
-      # The source is a pointer value, not a local place the call site could name (Rust passes a reference it
-      # already holds): the result is that pointer, moved by the alias offset. It keeps the source's loans and
-      # storage, so its uses need them live, as for a copy of the pointer.
-      sources = resolved[a[:arg]][2]
-      next resolved[a[:arg]][5] if resolved[a[:arg]][4] # already external or owned memory: see project
-      raise BorrowRefused, 'returned alias requires a known source place' if sources.empty?
-      next sources.map { |src| project(src[0], a[:offset]) } unless a[:owned]
-      # Memory owned by the place the source pointer borrows: it is reached through that loan, which must stay live.
-      sources.map do |src|
-        b = base_origin(src[0])
-        next b if b.start_with?('ended:') || b.start_with?('expired:') || owned_loan(b)
-        raise BorrowRefused, 'owned returned alias requires a borrowed source' unless b.start_with?('loan:')
-        'owned:' + b[5..-1]
-      end
+      a[:loaded] ? loaded[a.object_id] : source_values(a, resolved, state, implicit[j])
     end.uniq
+  end
+
+  # The provenance a source (a returned alias's, or an into effect's owned one) gives at a call.
+  def source_values(a, resolved, state, implicit_id)
+    return returned_loan(a, resolved, state, implicit_id) if implicit_id
+    # The source is a pointer value, not a local place the call site could name (Rust passes a reference it
+    # already holds): the result is that pointer, moved by the alias offset. It keeps the source's loans and
+    # storage, so its uses need them live, as for a copy of the pointer.
+    sources = resolved[a[:arg]][2]
+    return resolved[a[:arg]][5] if resolved[a[:arg]][4] # already external or owned memory: see project
+    raise BorrowRefused, 'returned alias requires a known source place' if sources.empty?
+    return sources.map { |src| project(src[0], a[:offset]) } unless a[:owned]
+    # Memory owned by the place the source pointer borrows: it is reached through that loan, which must stay live.
+    # (An address-only source gives the loan's own owned pointer here: a mutation through that loan invalidates it,
+    # see access, and a dereference of it is as safe as of any pointer the loan's owned memory gives.)
+    sources.map do |src|
+      b = base_origin(src[0])
+      next b if b.start_with?('ended:') || b.start_with?('expired:') || owned_loan(b)
+      raise BorrowRefused, 'owned returned alias requires a borrowed source' unless b.start_with?('loan:')
+      @owned_seen = true
+      place = ranged?(src[0]) ? nil : address(src[0])
+      place ? 'owned:' + b[5..-1] + ' @' + place[1].to_s + '+' + a[:width].to_s : 'owned:' + b[5..-1]
+    end
+  end
+
+  # The pointers held at byte OFF of a call argument (RESOLVED, an entry of apply_call's), each moved within its object:
+  # a loaded source's provenance. A pointer loaded from memory the checker does not track (external or owned) is unknown.
+  def loaded_values(resolved, off, state)
+    return ['unknown'] if resolved[4]
+    resolved[2].flat_map { |src| state[pointer_key(src[1], src[2] + off, 8)] || ['unknown'] }.map { |p| moved(p) }.uniq.sort
+  end
+
+  # (uses K OFF): the pointers held at byte OFF of a call argument are used as values (compared), so they must not
+  # point into ended storage or through an ended loan, as a dereference must not; nothing is accessed through them.
+  def use_held(resolved, off, state)
+    return if resolved[4] # held in memory the checker does not track: unknown, compared without an access
+    resolved[2].each do |src|
+      values = state[pointer_key(src[1], src[2] + off, 8)] || []
+      record_loan_values(values)
+      values.each do |p|
+        b = base_origin(p)
+        if b.start_with?('ended:')
+          diagnostic('use-after-scope', b[6..-1])
+        elsif b.start_with?('expired:')
+          diagnostic('inactive-loan', b[8..-1])
+        elsif (id = owned_loan(b) || (b.start_with?('loan:') ? b[5..-1] : nil))
+          ([id] + @ancestors[id]).each { |l| diagnostic('inactive-loan', l) unless state['loan:' + l].include?('active') }
+        end
+      end
+    end
+  end
+
+  # A pointer moved by an unknown amount within the object it points into (C++ pointer arithmetic stays there):
+  # external and owned memory stay so, a pointer into a local array becomes its ranged view (see ranged), and an
+  # unknown pointer stays unknown. Any other local pointer is refused, as pointer arithmetic on it is.
+  def moved(p)
+    p == 'unknown' ? p : ranged(p)
   end
 
   # The loan a call creates for a returned alias whose source is a local place: named by call-borrow, or implicit.
@@ -2373,7 +2588,9 @@ class LocalLifetime
     diagnostic('loan-already-active', returned_id) if state['loan:' + returned_id].include?('active')
     diagnostic('exclusive-reborrow-of-shared', returned_id) if parent && loan[1] == 'exclusive' && @loans[parent][1] == 'shared'
     # A loan of an addr source needs no initialized bytes: what the caller reads through it is checked then.
+    @creating_loan = true
     access(projected, state, true, loan[1], loan[4], loan[5], resolved[a[:arg]][0] == 'addr')
+    @creating_loan = false
     state['loan:' + returned_id] = ['active']
     [(a[:owned] ? 'owned:' : 'loan:') + returned_id]
   end
@@ -2421,7 +2638,9 @@ class LocalLifetime
       loan = @loans[id]
       record_loan_definition(id)
       diagnostic('loan-already-active', id) if state['loan:' + id].include?('active')
+      @creating_loan = true
       access(project('local:' + loan[0], loan[3]), state, true, loan[1], loan[4], loan[5])
+      @creating_loan = false
       state['loan:' + id] = ['active']
       state['phase:' + id] = ['reserved'] if loan[1] == 'two-phase'
       ['loan:' + id]
@@ -2439,7 +2658,9 @@ class LocalLifetime
         raise BorrowRefused, 'reborrow through a dynamic index' if ranged?(p)
         a = address(p)
         raise BorrowRefused, 'reborrow source offset does not match its declared range' if a && a[1] != loan[3]
+        @creating_loan = true
         access(p, state, true, loan[1], loan[4], loan[5])
+        @creating_loan = false
       end
       state['loan:' + id] = ['active']
       ['loan:' + id]
@@ -2727,15 +2948,22 @@ class LocalLifetime
 
   def join_states(old, edge)
     merged = edge.dup
-    (old.keys + edge.keys).uniq.each do |k|
-      # Missing register definitions cannot acquire provenance from just
-      # one predecessor. Slot entries exist on every path.
-      a = old[k] || ['unknown']
-      b = edge[k] || ['unknown']
-      merged[k] = (a + b).uniq.sort
-      merged[k] = widen(merged[k]) if k.start_with?('value:') || k.start_with?('pointer:')
-    end
+    # Missing register definitions cannot acquire provenance from just
+    # one predecessor. Slot entries exist on every path.
+    old.each { |k, a| merged[k] = join_values(k, a, edge[k] || ['unknown']) }
+    edge.each { |k, b| merged[k] = join_values(k, ['unknown'], b) unless old.key?(k) }
     merged
+  end
+
+  # The join of one entry. Most entries hold one value that both sides agree on, or a join's result (frozen) that
+  # the edge passed on unchanged: those need no sorting or widening again (a large function, such as a loop over
+  # iterators, has hundreds of entries joined at every edge).
+  def join_values(k, a, b)
+    return a if a.length == 1 && b.length == 1 && a[0] == b[0]
+    return a if a.frozen? && (a.equal?(b) || a == b)
+    values = (a + b).uniq.sort
+    values = widen(values) if k.start_with?('value:') || k.start_with?('pointer:')
+    values.freeze
   end
 
   # The state at a handler's entry, from the states before and after a throwing call: the callee may have applied
@@ -2770,29 +2998,70 @@ class LocalLifetime
     state
   end
 
+  # The nodes reachable from the entry in reverse postorder (the order the fixpoint visits them in: a node after its
+  # forward predecessors, so a loop settles in few rounds) and in breadth-first order (the order of the states solve
+  # returns, which the final pass reports in).
+  def flow_orders
+    return @flow_orders if @flow_orders
+    succs = lambda { |id| @nodes[id][1] + (@exc[id] || []).map(&:first) }
+    post = []
+    seen = { @entry => true }
+    stack = [[@entry, succs.call(@entry), 0]]
+    until stack.empty?
+      top = stack[-1]
+      if top[2] < top[1].length
+        succ = top[1][top[2]]
+        top[2] += 1
+        next if seen[succ]
+        seen[succ] = true
+        stack << [succ, succs.call(succ), 0]
+      else
+        post << top[0]
+        stack.pop
+      end
+    end
+    bfs = [@entry]
+    found = { @entry => true }
+    i = 0
+    while i < bfs.length
+      succs.call(bfs[i]).each do |succ|
+        next if found[succ]
+        found[succ] = true
+        bfs << succ
+      end
+      i += 1
+    end
+    @flow_orders = [post.reverse, bfs]
+  end
+
   def solve(expire = false)
+    rpo, bfs = flow_orders
     incoming = { @entry => initial_state }
-    queue = [@entry]
+    pending = { @entry => true }
     flow = lambda do |succ, edge|
       old = incoming[succ]
       merged = old ? join_states(old, edge) : edge.dup
       if old != merged
         incoming[succ] = merged
-        queue << succ unless queue.include?(succ)
+        pending[succ] = true
       end
     end
-    until queue.empty?
-      id = queue.shift
-      out = transfer(@nodes[id][0], incoming[id].dup)
-      @nodes[id][1].each do |succ|
-        flow.call(succ, expire ? expire_dead_loans(out.dup, @needed[succ]) : out)
-      end
-      (@exc[id] || []).each do |handler, frame, slots|
-        edge = unwind_to(join_states(incoming[id], out), frame, slots)
-        flow.call(handler, expire ? expire_dead_loans(edge, @needed[handler]) : edge)
+    until pending.empty?
+      rpo.each do |id|
+        next unless pending.delete(id)
+        out = transfer(@nodes[id][0], incoming[id].dup)
+        @nodes[id][1].each do |succ|
+          flow.call(succ, expire ? expire_dead_loans(out.dup, @needed[succ]) : out)
+        end
+        (@exc[id] || []).each do |handler, frame, slots|
+          edge = unwind_to(join_states(incoming[id], out), frame, slots)
+          flow.call(handler, expire ? expire_dead_loans(edge, @needed[handler]) : edge)
+        end
       end
     end
-    incoming
+    result = {}
+    bfs.each { |id| result[id] = incoming[id] if incoming.key?(id) }
+    result
   end
 
   # Recover uses from converged provenance first, without shrinking lifetimes.
@@ -3096,7 +3365,7 @@ end
 def system_effects_template(f, path)
   ok = f.length == 6 && f[1].is_a?(IRStr) && f[2].is_a?(IRStr) && bh(f[3]) == 'returns' &&
        f[4].is_a?(Array) && f[4].length == 1 && %w[nothrow may-throw].include?(f[4][0]) && bh(f[5]) == 'args' &&
-       f[5].drop(1).all? { |m| m.is_a?(String) }
+       f[5].drop(1).all? { |m| m.is_a?(String) || (m.is_a?(Array) && m.length == 2 && m[0].is_a?(String) && m[1].is_a?(IRStr)) }
   raise BadIR, "#{path}: system-effects form" unless ok
   {prefix: f[1].to_s, infix: f[2].to_s, returns: f[3].drop(1), throws: f[4], modes: f[5].drop(1)}
 end
@@ -3106,14 +3375,34 @@ def system_effects_instance(templates, f)
   params = f[3].drop(1)
   templates.each do |t|
     next unless name.start_with?(t[:prefix]) && name.index(t[:infix], t[:prefix].length)
-    next unless params.length == t[:modes].length && params.all? { |p| bh(p) == 'param' }
+    next unless params.length == t[:modes].length && params.all? { |p| bh(p) == 'param' || (bh(p) == 'sret' && p.length == 3) }
+    # The arguments a (loaded ...) source reads a pointer from: what the function keeps of them is described.
+    loaded = []
+    t[:returns].each do |r|
+      r = r[3] if bh(r) == 'into' && r.length == 4
+      loaded << r[1].to_i if bh(r) == 'loaded' && r.length == 3 && r[1].is_a?(String)
+    end
+    first = params.index { |p| bh(p) == 'param' }
     args = params.each_with_index.map do |p, i|
-      ty = unconst(p[3])
       mode = t[:modes][i]
-      next [mode, ty] if mode == 'value'
+      # (MODE "PREFIX"): the pointee is a struct whose name starts with PREFIX, such as another iterator of the same
+      # template, which the author states the function does not keep.
+      kind = mode.is_a?(Array) ? mode[1].to_s : nil
+      mode = mode[0] if mode.is_a?(Array)
+      # (sret %N T): the caller's buffer for an aggregate result, which the function initializes.
+      if bh(p) == 'sret'
+        break nil unless mode == 'init' && kind.nil?
+        next [mode, p[2]]
+      end
+      ty = unconst(p[3])
+      next [mode, ty] if mode == 'value' && kind.nil?
       break nil unless bh(ty) == 'ptr'
       pointee = unconst(ty[1])
-      break nil if i > 0 && mode != 'external' && !(pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee))
+      if kind
+        break nil unless bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)
+      elsif i != first && mode != 'external' && !loaded.include?(i)
+        break nil unless pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)
+      end
       [mode, pointee]
     end
     next unless args

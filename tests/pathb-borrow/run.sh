@@ -813,6 +813,59 @@ for src in tests/pathb-borrow/system/*.ir; do
   echo "ok   $src (system-effects templates)"
   pass=$((pass + 1))
 done
+# Iterator contracts (docs/notes/pathb-borrowck.md, "Iterators"), on a toy vector Vec and iterator It: into, loaded and
+# uses sources, address-only (addr) owned loans and advance arguments.
+#   range_ok           begin/end, ==, *it written, ++ and it++: checked; begin's exclusive and end's addr loans coexist
+#   push_conflict      a push while begin's iterator is used: loan-conflict with begin's loan
+#   end_push_conflict  a push while the end iterator is still compared: loan-conflict with end's addr loan
+#   end_deref          a dereference through end's addr loan: refused
+#   scope_end          an iterator dereferenced after its vector's scope: inactive-loan
+#   ref_ok             iterating a reference parameter: the iterators hold the parameter's loan
+#   ref_stale_end      a push through the parameter's loan ends the iterators it gave; comparing one is inactive-loan
+#   ref_owned_push     the same for data()'s owned pointer (a mutation through a loan ends the owned pointers it gave)
+#   unknown_deref      a default-constructed iterator: its dereference is refused
+#   verify_body        a defined body is not checked against an iterator contract: refused
+#   into_not_pointer, loaded_init, into_exclusive_read  malformed sources: refused alike by the checker, the emitter
+#                      and its oracle
+# The emitter and its oracle parse every module alike (identical QBE, or the same refusal).
+for src in tests/pathb-borrow/iterators/*.ir; do
+  want=$(head -1 "${src%.ir}.expect")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$src" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! diff -u <(tail -n +2 "${src%.ir}.expect") "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    cat "$tmp/out"
+    exit 1
+  fi
+  erc=0; orc=0
+  scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/it.qbe" 2> "$tmp/it.err" || erc=$?
+  scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/it-oracle.qbe" 2> "$tmp/it-oracle.err" || orc=$?
+  case "$src" in */into_*|*/loaded_*) ewant=3 ;; *) ewant=0 ;; esac
+  if [ "$erc" != "$ewant" ] || [ "$orc" != "$ewant" ] || ! cmp -s "$tmp/it.qbe" "$tmp/it-oracle.qbe" || ! cmp -s "$tmp/it.err" "$tmp/it-oracle.err"; then
+    echo "FAIL $src: emitter exit $erc, oracle exit $orc (expected $ewant, identical output)"
+    cat "$tmp/it.err" "$tmp/it-oracle.err"
+    exit 1
+  fi
+  echo "ok   $src (iterator contracts)"
+  pass=$((pass + 1))
+done
+# The same through the C++ frontend and the gate's effects files (scripts/pathb-containers.effects): vector iterators
+# and range-based for. // EXIT: gives the exit status, // DIAG: a line of the output.
+for src in tests/pathb-borrow/iterators/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends \
+    --effects scripts/pathb-runtime.effects --effects scripts/pathb-libc.effects --effects scripts/pathb-string.effects \
+    --effects scripts/pathb-heap.effects --effects scripts/pathb-containers.effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (vector iterators)"
+  pass=$((pass + 1))
+done
 for src in tests/pathb-borrow/heap/*.ir; do
   want=$(head -1 "${src%.ir}.expect")
   rc=0

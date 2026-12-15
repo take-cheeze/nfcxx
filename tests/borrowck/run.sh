@@ -98,4 +98,14 @@ if $nfcxx -fborrowck "$cases/vector_invalidate.cpp" -o "$tmp/vinv" 2>"$tmp/err";
 elif grep -q 'loan-conflict: xs' "$tmp/err"; then ok "an element pointer used after push_back fails the build"
 else bad "vector_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
 
+# 15. std::vector iterators through the iterator contracts of scripts/pathb-containers.effects: a range-based for and an
+#     iterator loop are checked in full, and a push_back inside a range-based for over the same vector fails the build.
+if $nfcxx -fborrowck "$cases/vector_range_for.cpp" -o "$tmp/vrf" 2>"$tmp/err" && "$tmp/vrf"; then
+  if grep -q 'borrow check not run' "$tmp/err"; then bad "range-based for over a vector: refused by the gate"; cat "$tmp/err"
+  else ok "a range-based for over a std::vector is checked through the iterator contracts"; fi
+else bad "vector_range_for.cpp did not build and run"; cat "$tmp/err"; fi
+if $nfcxx -fborrowck "$cases/vector_iter_invalidate.cpp" -o "$tmp/vii" 2>"$tmp/err"; then bad "an invalidated iterator was built"
+elif grep -q 'loan-conflict: xs (&.*5beginEv' "$tmp/err"; then ok "a push_back inside a range-based for over the vector fails the build"
+else bad "vector_iter_invalidate.cpp: no diagnostic"; cat "$tmp/err"; fi
+
 if [ "$fail" = 0 ]; then echo "borrowck: all checks passed"; else echo "borrowck: FAILED"; exit 1; fi
