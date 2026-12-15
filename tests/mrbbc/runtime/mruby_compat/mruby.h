@@ -326,6 +326,17 @@ static inline bool nfcx_builtin(mrb_state *M, mrb_value recv, const char *name, 
     *out = mrbbc_responds_value(recv, nfcx_sym_name(mrb_symbol(argv[0])));
     return true;
   }
+  /* Class#allocate (mruby-marshal's load of a marshal_load class): an instance with no initialize run */
+  if (argc == 0 && t == MRB_TT_CLASS && strcmp(name, "allocate") == 0) {
+    mrbbc_alloc(out, &recv);
+    return true;
+  }
+  /* to_s and inspect of nil, true, false, an Integer or a Float: the runtime's (mrb_obj_as_string of a number) */
+  if (argc == 0 && (t == MRB_TT_FALSE || t == MRB_TT_TRUE || t == MRB_TT_INTEGER || t == MRB_TT_FLOAT) &&
+      (strcmp(name, "to_s") == 0 || strcmp(name, "inspect") == 0)) {
+    mrbbc_send0(out, &recv, strcmp(name, "to_s") == 0 ? MRBBC_M_TO_S : MRBBC_M_INSPECT);
+    return true;
+  }
   switch (t) {
     case MRB_TT_ARRAY:
       if (strcmp(name, "size") == 0 || strcmp(name, "length") == 0) { *out = mrb_fixnum_value(nfcx_ary_len(recv)); return true; }
