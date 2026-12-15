@@ -7684,7 +7684,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // new with arguments and a block (`NavigationDestination.new(id: :x, ...) { |guardian| ... }`): the block goes to the
   // program class's initialize (emit_new; mrbbc_new_blk_check refuses a builtin class's at run time). A Struct.new site with
   // a block stays refused here (struct_sites), and the zero-argument form is zero_new_blk's.
-  const bool new_blk_args = name == "new" && has_blk && !dispatch && (n != 0 || k != 0) && n != 15 &&
+  const bool new_blk_args = name == "new" && has_blk && !dispatch && (n != 0 || k != 0) &&
                             sh.struct_sites.count({&c.irep, in.pc}) == 0;
   const bool is_new = (name == "new" && !has_blk) || is_compile || new_blk_args;
   // a zero-argument builtin takes no block (mruby's ignores one given), so a block is passed and not used
@@ -9212,7 +9212,7 @@ std::string sclass_base(const std::string &cref) {
 bool object_builtin_lift(const std::string &name) {
   static const std::set<std::string> names = {"class",        "dup",     "clone",   "freeze", "frozen?",
                                               "is_a?",        "kind_of?", "instance_of?", "nil?", "object_id",
-                                              "equal?",       "eql?",    "respond_to?"};
+                                              "equal?",       "eql?",    "respond_to?", "to_s", "inspect"};
   return names.count(name) != 0;
 }
 
@@ -9339,6 +9339,8 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
       name == "mon_owned?" || name == "mon_try_enter")
     return n == 0;
   if (name == "synchronize" || name == "mon_synchronize") return n == 0;
+  if (!has_blk && name == "===") return n == 1;
+  if (!has_blk && (name == "backtrace" || name == "lazy")) return n == 0;
   if (has_blk && n == 0) {
     static const std::set<std::string> iter_names = {
         "map", "collect", "find", "each", "reject", "map!", "filter", "group_by", "transform_values",
@@ -17722,7 +17724,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         int code = 0, which = 0;
         const bool self_zero = n == 0 && (name == "class" || name == "frozen?" || name == "freeze" || name == "nil?" ||
                                               name == "empty?" || name == "to_sym" || name == "intern" || name == "ord" ||
-                                              name == "object_id") && zero_arg_method(name, code);
+                                              name == "object_id" || name == "encoding" || name == "valid_encoding?" ||
+                                              name == "size" || name == "to_a") && zero_arg_method(name, code);
         const bool self_one = n == 1 && reflection_method(name, which);
         const bool reflect_self = sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB && k == 0;
         if (reflect_self && (self_zero || self_one)) {
@@ -18094,7 +18097,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // An Object builtin of self (object_builtin_lift) a program that does not define it on self's chain: the explicit call on
         // self finds Object's builtin, with the arguments the call has (none is a splat or a block).
-        if (object_builtin_lift(name) && (sh.defined.count(name) == 0 || lift) && k == 0 && in.op != mrb::OP_SSENDB) {
+        if (object_builtin_lift(name) && !(kind == Kind::Main && (name == "to_s" || name == "inspect")) &&
+            (sh.defined.count(name) == 0 || lift) && k == 0 && in.op != mrb::OP_SSENDB) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false);
           break;
