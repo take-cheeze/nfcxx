@@ -2,6 +2,9 @@
  * pinned mruby 4.0.0 (probed with build/mruby-tool/bin/mruby; docs/notes/mrbbc-pathb.md, "Runtime errors"). */
 #define MRBBC_RT_CORE 1
 #include "mrbrt_internal.h"
+#if defined(__unix__) || defined(__APPLE__)
+#include <signal.h>
+#endif
 
 /* The reference counts (MRBBC_RC_COUNTING: MRBBC_RC or MRBBC_RC_VERIFY, the word layouts: value 8 or 4). Array item stores go
  * through rc_set_item, which keeps each heap item's count. The verifier (MRBBC_RC_VERIFY) checks at a collection every counted
@@ -362,6 +365,7 @@ static int gem_const_hidden(const char *name); /* mrbgem layers: a class of a re
 static int host_argc;
 static char **host_argv;
 static MV host_args = MRBBC_NIL_INIT, host_streams[3] = {MRBBC_NIL_INIT, MRBBC_NIL_INIT, MRBBC_NIL_INIT};
+static MV signal_handlers_v = MRBBC_NIL_INIT;
 static MV host_env = MRBBC_NIL_INIT; /* ENV: the environment as a frozen Hash, made at its first read (host_constant) */
 static MV thread_current_v = MRBBC_NIL_INIT, thread_locals_v = MRBBC_NIL_INIT; /* Thread.current and its fiber-local variables (sys_send0) */
 static MV child_status_v = MRBBC_NIL_INIT; /* $?: the Process::Status of the last child waited for (nil before any); see "Child processes" */
@@ -4432,6 +4436,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Monitor") == 0) return builtin_cls(BC_MONITOR);
   if (strcmp(name, "MonitorMixin") == 0) return builtin_cls(BC_MONITOR_MIXIN);
   if (strcmp(name, "ThreadError") == 0) return builtin_cls(BC_THREAD_ERROR);
+  if (strcmp(name, "Signal") == 0) return builtin_cls(BC_SIGNAL);
   return NULL;
 }
 
@@ -11383,7 +11388,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
-                                                "FloatDomainError"};
+                                                "FloatDomainError", "Signal"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -11417,7 +11422,7 @@ RT_SHARED MClass *builtin_cls(int k) {
   c->key = c->name = names[k];
   c->super = sup;
   meth_epoch++;
-  if (k == BC_MONITOR_MIXIN) c->is_module = 1;
+  if (k == BC_MONITOR_MIXIN || k == BC_SIGNAL) c->is_module = 1;
   bcls[k] = c;
   if (k == BC_ENCODING) init_encodings(c);
   return c;
@@ -25904,6 +25909,7 @@ static void mark_root_set(void) {
   mark_value(&thread_current_v);
   mark_value(&thread_locals_v);
   mark_value(&child_status_v);
+  mark_value(&signal_handlers_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
 #if RC_COUNT_ON || !MRBBC_GC_CONSERVATIVE
@@ -32290,6 +32296,198 @@ static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id) {
  * whole seconds it took, as mruby-sleep gives, measured on the monotonic clock and rounded down: time(NULL) of the start and
  * the end (mruby-sleep's and CRuby's) counts a second for a sleep(0) that straddles a second's boundary. A target without the
  * POSIX clocks has no sleep. */
+static const struct { const char *name; int num; } mrbbc_signals[] = {
+  {"EXIT", 0},
+#ifdef SIGHUP
+  {"HUP", SIGHUP},
+#endif
+#ifdef SIGINT
+  {"INT", SIGINT},
+#endif
+#ifdef SIGQUIT
+  {"QUIT", SIGQUIT},
+#endif
+#ifdef SIGILL
+  {"ILL", SIGILL},
+#endif
+#ifdef SIGABRT
+  {"ABRT", SIGABRT},
+#endif
+#ifdef SIGFPE
+  {"FPE", SIGFPE},
+#endif
+#ifdef SIGKILL
+  {"KILL", SIGKILL},
+#endif
+#ifdef SIGSEGV
+  {"SEGV", SIGSEGV},
+#endif
+#ifdef SIGPIPE
+  {"PIPE", SIGPIPE},
+#endif
+#ifdef SIGALRM
+  {"ALRM", SIGALRM},
+#endif
+#ifdef SIGTERM
+  {"TERM", SIGTERM},
+#endif
+#ifdef SIGUSR1
+  {"USR1", SIGUSR1},
+#endif
+#ifdef SIGUSR2
+  {"USR2", SIGUSR2},
+#endif
+#ifdef SIGCHLD
+  {"CHLD", SIGCHLD},
+  {"CLD", SIGCHLD},
+#endif
+#ifdef SIGCONT
+  {"CONT", SIGCONT},
+#endif
+#ifdef SIGSTOP
+  {"STOP", SIGSTOP},
+#endif
+#ifdef SIGTSTP
+  {"TSTP", SIGTSTP},
+#endif
+#ifdef SIGTTIN
+  {"TTIN", SIGTTIN},
+#endif
+#ifdef SIGTTOU
+  {"TTOU", SIGTTOU},
+#endif
+#ifdef SIGBUS
+  {"BUS", SIGBUS},
+#endif
+#ifdef SIGWINCH
+  {"WINCH", SIGWINCH},
+#endif
+  {NULL, 0}
+};
+
+#if (defined(__unix__) || defined(__APPLE__)) && defined(SIGINT)
+static volatile sig_atomic_t mrbbc_sig_pending[64];
+static void mrbbc_sig_handler(int sig) {
+  if (sig >= 0 && sig < 64) mrbbc_sig_pending[sig] = 1;
+}
+#endif
+
+static int parse_signal_num(const MV *v) {
+  const char *s = NULL;
+  long len = 0;
+  int i;
+  if (tag_of(v) == MRBBC_INT) {
+    int n = (int)int_of(v);
+    for (i = 0; mrbbc_signals[i].name != NULL; i++) {
+      if (mrbbc_signals[i].num == n) return n;
+    }
+    if (n >= 0 && n < 64) return n;
+    mrbbc_raise("ArgumentError", "invalid signal number");
+  }
+  if (tag_of(v) == MRBBC_SYM) {
+    s = sym_of(v);
+    len = (long)strlen(s);
+  } else if (tag_of(v) == MRBBC_STR) {
+    s = str_of(v)->p;
+    len = str_of(v)->len;
+  } else {
+    char msg[160];
+    snprintf(msg, sizeof msg, "bad signal type %s", type_text(v));
+    mrbbc_raise("TypeError", msg);
+  }
+  if (len > 3 && strncmp(s, "SIG", 3) == 0) { s += 3; len -= 3; }
+  for (i = 0; mrbbc_signals[i].name != NULL; i++) {
+    if ((long)strlen(mrbbc_signals[i].name) == len && memcmp(mrbbc_signals[i].name, s, (size_t)len) == 0)
+      return mrbbc_signals[i].num;
+  }
+  {
+    char msg[200];
+    snprintf(msg, sizeof msg, "unsupported signal `SIG%.*s'", (int)(len > 64 ? 64 : len), s);
+    mrbbc_raise("ArgumentError", msg);
+  }
+}
+
+void mrbbc_kernel_trap(MV *dst, MV *argv, long argc, const MV *blk) {
+  int sig, has_blk = blk != NULL && tag_of(blk) != MRBBC_NIL;
+  MV handler = nil_value(), prev = new_str_value("DEFAULT", 7);
+  if (argc < 1 || argc > 2) mrbbc_raise("ArgumentError", "wrong number of arguments");
+  if (argc == 1 && !has_blk) mrbbc_raise("ArgumentError", "wrong number of arguments (given 1, expected 2)");
+  sig = parse_signal_num(&argv[1]);
+  if (argc == 2) handler = argv[2];
+  else handler = *blk;
+  if (tag_of(&signal_handlers_v) != MRBBC_HASH) mrbbc_hash_new(&signal_handlers_v, 8);
+  {
+    MV k = int_value(sig);
+    long idx = hash_index(hash_of(&signal_handlers_v), &k);
+    if (idx >= 0) prev = hash_of(&signal_handlers_v)->vals[idx];
+  }
+#if (defined(__unix__) || defined(__APPLE__)) && defined(SIGINT)
+  if (sig > 0 && sig < 64) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sigemptyset(&sa.sa_mask);
+    if (tag_of(&handler) == MRBBC_NIL) {
+      sa.sa_handler = SIG_IGN;
+    } else if (tag_of(&handler) == MRBBC_STR) {
+      const MStr *hs = str_of(&handler);
+      if ((hs->len == 6 && memcmp(hs->p, "IGNORE", 6) == 0) || (hs->len == 3 && memcmp(hs->p, "IGN", 3) == 0))
+        sa.sa_handler = SIG_IGN;
+      else if ((hs->len == 7 && memcmp(hs->p, "DEFAULT", 7) == 0) || (hs->len == 3 && memcmp(hs->p, "DFL", 3) == 0) ||
+               (hs->len == 14 && memcmp(hs->p, "SYSTEM_DEFAULT", 14) == 0))
+        sa.sa_handler = SIG_DFL;
+      else
+        sa.sa_handler = mrbbc_sig_handler;
+    } else {
+      sa.sa_handler = mrbbc_sig_handler;
+    }
+    if (sigaction(sig, &sa, NULL) < 0) mrbbc_raise("SystemCallError", "sigaction failed");
+  }
+#endif
+  {
+    MV roots[2];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, roots, 2);
+    roots[0] = int_value(sig);
+    rc_fput(&roots[1], handler);
+    mrbbc_hash_set(&signal_handlers_v, &roots[0], &roots[1]);
+    mrbbc_gc_leave(&frame);
+  }
+  rc_fput(dst, prev);
+}
+
+void mrbbc_signal_send(MV *dst, MV *argv, long argc, const MV *blk, const char *name) {
+  if (tag_of(&argv[0]) != MRBBC_CLS || cls_of(&argv[0]) != builtin_cls(BC_SIGNAL)) no_method(name, &argv[0]);
+  if (strcmp(name, "trap") == 0) {
+    mrbbc_kernel_trap(dst, argv, argc, blk);
+  } else if (strcmp(name, "list") == 0 && argc == 0) {
+    MV roots[3];
+    MrbbcGCFrame frame;
+    int i;
+    mrbbc_gc_enter(&frame, roots, 3);
+    mrbbc_hash_new(&roots[0], 24);
+    for (i = 0; mrbbc_signals[i].name != NULL; i++) {
+      rc_fput(&roots[1], new_str_value(mrbbc_signals[i].name, (long)strlen(mrbbc_signals[i].name)));
+      roots[2] = int_value(mrbbc_signals[i].num);
+      mrbbc_hash_set(&roots[0], &roots[1], &roots[2]);
+    }
+    rc_fput(dst, roots[0]);
+    mrbbc_gc_leave(&frame);
+  } else if (strcmp(name, "signame") == 0 && argc == 1) {
+    int n, i;
+    if (tag_of(&argv[1]) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+    n = (int)int_of(&argv[1]);
+    for (i = 0; mrbbc_signals[i].name != NULL; i++) {
+      if (mrbbc_signals[i].num == n) {
+        rc_fput(dst, new_str_value(mrbbc_signals[i].name, (long)strlen(mrbbc_signals[i].name)));
+        return;
+      }
+    }
+    rc_fput(dst, nil_value());
+  } else {
+    no_method(name, &argv[0]);
+  }
+}
+
 void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc) {
   const MV *v;
   double secs;
