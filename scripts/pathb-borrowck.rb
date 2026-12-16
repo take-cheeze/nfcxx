@@ -4565,6 +4565,19 @@ def system_effects_instance(templates, f, layouts = {})
   templates.each do |t|
     next unless name.start_with?(t[:prefix]) && name.index(t[:infix], t[:prefix].length)
     next unless params.length == t[:modes].length && params.all? { |p| bh(p) == 'param' || (bh(p) == 'sret' && p.length == 3) }
+    # A template without `result` or `(init "PREFIX")` names the object as its first argument. When the first argument is not of the
+    # template's class (a std::function's operator() declares `std::string *` first) and the second is, the first is the
+    # caller's buffer for an aggregate result: only a `result` template describes it (reading it would be a use of
+    # bytes the callee has yet to initialize).
+    if params.length >= 2 && t[:modes].none? { |m| m == 'result' || (m.is_a?(Array) && m[0] == 'init') } && bh(params[0]) == 'param' && bh(params[1]) == 'param'
+      cls = t[:prefix].start_with?('_ZNK') ? t[:prefix][4..-1] : t[:prefix][3..-1]
+      cls_of = lambda do |p|
+        ty = unconst(p[3])
+        pt = bh(ty) == 'ptr' ? unconst(ty[1]) : nil
+        pt && bh(pt) == 'struct' && pt[1].is_a?(IRStr) && pt[1].to_s.start_with?('_Z' + cls)
+      end
+      next if t[:prefix].start_with?('_ZN') && !cls_of.call(params[0]) && cls_of.call(params[1])
+    end
     # The arguments a (loaded ...) source reads a pointer from: what the function keeps of them is described.
     loaded = []
     t[:returns].each do |r|

@@ -1011,8 +1011,12 @@ is a pointer argument whose address cannot be shown external (`functions/pointer
 refuses a first-party caller that hands a local to a function whose summary takes the argument `external`. An aggregate result
 (a `std::string`, a `std::vector`, a struct) comes back through a leading result buffer, the call's first argument, which
 the template mode `result` states (an `init` argument that is not the object): its bytes are initialized with no pointer
-provenance, since the callable can reach nothing of this frame (`fstreams/function_aggregate_ok.cpp`). A pointer result is
-still refused. The trust is the one stated: no checked code builds a `std::function` that holds a local's address.
+provenance, since the callable can reach nothing of this frame (`fstreams/function_aggregate_ok.cpp`). The result buffer of a
+local (`std::string low = reg(), odd = reg();`) reaches the call as a plain first pointer, not an `sret` parameter, and
+`read external` would also fit its shape (the buffer as the object): a template without `result` therefore does not apply
+when the first argument's struct is not of the template's class (the prefix without `_ZN`/`_ZNK`) and the second's is, so
+only the `result` templates describe the call and the local counts as initialized (`functions/function_aggregate_local_ok.cpp`;
+before, `uninitialized: low` at every such declaration). A pointer result is still refused. The trust is the one stated: no checked code builds a `std::function` that holds a local's address.
 
 `std::pair` and `std::tuple` of scalars (the fields, `std::make_pair`, `std::get`) need no contract. `std::optional` is
 refused: the frontend emits no borrow layout for it (its payload is a union beneath a base class), so a contract over the
@@ -2164,3 +2168,16 @@ user source: `scripts/pathb-cc.rb --borrow-gate`, followed by `CHECK exit`. The 
 
 `tests/borrowck/run.sh` covers the clean, dangling, uninitialized, refused, `-c`, default-off, cache, unchecked-attribute
 and refusal-does-not-hide-error cases, and the counted writes and stdio calls (`memcpy_ok.cpp`, `memcpy_uninit.cpp`).
+
+## Census triage: first-party errors
+
+A census of first-party files reported `uninitialized` errors that were not lifetime bugs:
+
+- `std::function` result into a local (tools/lean/lean_lower.cpp, 21 errors): a checker bug, fixed as above (the contract
+  order let `read external` claim the result buffer).
+- `std::int64_t i; if (str_to_int(s, &i)) ... use(i)` (lib/ast/nfcast_core.cpp `string_to_number`) and `FreeVar f;` followed
+  by member assignments (lib/ast/nfcast_tier.cpp `Builder::free_index`): the checker is conservative, not wrong. A callee that
+  writes its out-parameter on some paths only has the inferred mode `write` (the object must already be initialized), and an
+  implicit constructor that leaves scalar members unset likewise; it has no path-sensitive "written when it returns true" nor a
+  partial initialization. The sources initialize the object (`= 0`, brace initialization of every member), which changes no
+  behaviour. Both were refused before, and showed once the string and container contracts let the checker reach them.

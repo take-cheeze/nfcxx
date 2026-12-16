@@ -613,12 +613,7 @@ struct Builder {
   int free_index(int kind, int idx, const std::string& name, Ty ty) {
     for (std::size_t i = 0; i < P.fvs.size(); ++i)
       if (P.fvs[i].kind == kind && P.fvs[i].idx == idx && P.fvs[i].name == name) return static_cast<int>(i);
-    FreeVar f;
-    f.kind = kind;
-    f.idx = idx;
-    f.name = name;
-    f.ty = ty;
-    f.written = false;
+    FreeVar f{kind, idx, name, ty, false};  // every member at once (a default-initialized FreeVar leaves kind, idx and ty unset)
     P.fvs.push_back(f);
     return static_cast<int>(P.fvs.size()) - 1;
   }
