@@ -1,0 +1,3 @@
+1
+inferred: (call-effects "spin" (returns void) (nothrow) (noescape) (closed) (args (value bool)))
+pick: uninitialized: x

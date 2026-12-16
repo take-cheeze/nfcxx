@@ -1,0 +1,4 @@
+(ir-module "noreturn" (layout (pointer 8) (int 4)))
+(call-effects "liar" (returns void) (nothrow noreturn) (noescape) (closed) (args))
+(function "liar" (ret void) (params)
+(return))
