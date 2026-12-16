@@ -4013,17 +4013,21 @@ static MConst *const_alloc(void) {
 
 /* the symbol of a constant's name (a static node has the name's static index: mrbbc_setconst_rom links it only when that is
  * the name's symbol) */
-static long const_sym(const MConst *e) { return e->rom ? SYM_STATIC_BASE + (long)e->sym : (long)e->sym; }
+static inline long const_sym(const MConst *e) { return e->rom ? SYM_STATIC_BASE + (long)e->sym : (long)e->sym; }
 
-static MConst *const_find_in(MConst *list, const char *name) {
+/* the entry of the symbol sym (intern_lookup's, -1 for a name no symbol has) in list */
+static MConst *const_find_sym(MConst *list, long sym) {
   MConst *e;
-  if (!list) return NULL;
-  long sym = intern_lookup(name);
   if (sym < 0) return NULL;
   for (e = list; e != NULL; e = e->next) {
     if (const_sym(e) == sym) return e;
   }
   return NULL;
+}
+
+static MConst *const_find_in(MConst *list, const char *name) {
+  if (!list) return NULL;
+  return const_find_sym(list, intern_lookup(name));
 }
 
 /* e, an entry of the list at head, as one of the heap the caller may change: the static nodes from head to e get copies in
@@ -4464,12 +4468,14 @@ static int anc_const_entry(MV *dst, MClass *c, const char *name, MConst **entry,
   long n = 0, i;
   MClass **mro;
   int hit = 0;
+  long sym;
   if (c == NULL || ((c->super == NULL || c->super == object_cls()) && cls_xr(c)->ninc == 0)) return 0;
+  sym = intern_lookup(name);
   mro = mro_of(c, &n);
   for (i = 1; i < n && !hit; i++) {
     MConst *e;
     if (mro[i] == object_cls()) break;
-    e = const_find(mro[i], name);
+    e = const_find_sym(mro[i]->consts, sym);
     if (e != NULL) {
       rc_fput(dst, e->val);
       if (entry != NULL) *entry = e;
@@ -4890,13 +4896,36 @@ void mrbbc_setconst_lex(const char *scope, const char *name, const MV *val) {
   mrbbc_setconst(&owner, name, val);
 }
 
+/* The class named scope[0..n) (a lexical scope: a static string, which keys the memo), as find_joined finds it. A walk asks for
+ * the same few scopes at every miss, and each find_joined is a pass over the class registry; the memo (dropped when the epoch
+ * moves, which a class made or named does) holds the last SCOPE_MEMO of them. */
+#define SCOPE_MEMO 16
+typedef struct ScopeMemo { const char *path; size_t n; MClass *cls; } ScopeMemo;
+static ScopeMemo scope_memo[SCOPE_MEMO];
+static unsigned long scope_memo_epoch;
+static MClass *scope_find(const char *scope, size_t n) {
+  ScopeMemo *m;
+  if (scope_memo_epoch != meth_epoch) {
+    memset(scope_memo, 0, sizeof scope_memo);
+    scope_memo_epoch = meth_epoch;
+  }
+  m = &scope_memo[(((uintptr_t)scope >> 2) + n * 7) & (SCOPE_MEMO - 1)];
+  if (m->path != scope || m->n != n) {
+    m->cls = find_joined(scope, n, NULL, 0);
+    m->path = scope;
+    m->n = n;
+  }
+  return m->cls;
+}
+
 /* The lexical scopes of path[0..n), innermost first ("A::B", then "A"): a constant of each, or a class or module defined in
  * it. 1 when one has the name (in dst). */
 static int lex_scopes(MV *dst, const char *path, size_t n, const char *name) {
   size_t m = strlen(name);
+  long sym = intern_lookup(name);
   while (n > 0) {
-    MClass *c = find_joined(path, n, NULL, 0);
-    MConst *k = c != NULL ? const_find(c, name) : NULL;
+    MClass *c = scope_find(path, n);
+    MConst *k = c != NULL ? const_find_sym(c->consts, sym) : NULL;
     size_t outer;
     if (k != NULL) {
       rc_fput(dst, k->val);
@@ -4973,11 +5002,11 @@ static void getconst_lex_walk(MV *dst, const char *scope, size_t n, const char *
   }
   if (lex_scopes(dst, path, n, name)) return;
   /* then the ancestors of the innermost class (its superclasses and the modules they include), Object's constants last */
-  if (anc_const(dst, find_joined(scope, n, NULL, 0), name)) return;
+  if (anc_const(dst, scope_find(scope, n), name)) return;
   /* then the superclasses of the innermost class (Object's constants are the top level's, below): `MAPPER_DB[4] = self` in
    * `class MMC3 < ROM` reads ROM's constant, as CRuby's cref lookup does after the lexical scopes */
   {
-    MClass *c = n > 0 ? find_joined(scope, n, NULL, 0) : NULL;
+    MClass *c = n > 0 ? scope_find(scope, n) : NULL;
     for (c = c != NULL ? c->super : NULL; c != NULL && c != object_cls(); c = c->super) {
       MConst *k = const_find(c, name);
       MClass *nested;
@@ -4993,7 +5022,7 @@ static void getconst_lex_walk(MV *dst, const char *scope, size_t n, const char *
     }
   }
   /* the top level's read, then const_missing of this scope's class (CRuby's cref) when no scope has the constant */
-  miss_cref = n > 0 ? find_joined(scope, n, NULL, 0) : NULL;
+  miss_cref = n > 0 ? scope_find(scope, n) : NULL;
   mrbbc_getconst(dst, name);
 }
 
