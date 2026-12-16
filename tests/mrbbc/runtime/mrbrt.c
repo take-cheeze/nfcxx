@@ -4454,6 +4454,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "ThreadError") == 0) return builtin_cls(BC_THREAD_ERROR);
   if (strcmp(name, "Signal") == 0) return builtin_cls(BC_SIGNAL);
   if (strcmp(name, "Pathname") == 0) return builtin_cls(BC_PATHNAME);
+  if (strcmp(name, "Queue") == 0 || strcmp(name, "Thread::Queue") == 0) return builtin_cls(BC_QUEUE);
   return NULL;
 }
 
@@ -7479,6 +7480,11 @@ static int eq_push(const void *x, const void *y, int kind) {
   eq_depth++;
   return 1;
 }
+static int is_queue(const MV *v);
+static void queue_new(MV *dst, long argc, const MV *arg);
+static void queue_push(MV *dst, const MV *q, const MV *val);
+static void queue_pop(MV *dst, const MV *q, int non_block);
+
 static int is_pathname(const MV *v);
 static void pathname_new(MV *dst, const MV *arg);
 
@@ -11422,6 +11428,69 @@ static int is_encoding_object(const MV *v) {
   return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_ENCODING);
 }
 
+static int is_queue(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && bcls[BC_QUEUE] != NULL && has_ancestor(obj_of(v)->cls, bcls[BC_QUEUE]);
+}
+
+static void queue_new(MV *dst, long argc, const MV *arg) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MObj *o;
+  mrbbc_gc_enter(&frame, roots, 3);
+  o = obj_new(builtin_cls(BC_QUEUE));
+  set_obj(&roots[0], MRBBC_OBJ, o);
+  rc_fput(&roots[1], new_ary_value(0));
+  if (argc == 1) {
+    if (tag_of(arg) == MRBBC_ARY) {
+      long i;
+      for (i = 0; i < ary_of(arg)->len; i++) {
+        rc_fput(&roots[2], ary_of(arg)->items[i]);
+        mrbbc_ary_push(&roots[1], &roots[2]);
+      }
+    } else {
+      mrbbc_send0(&roots[2], arg, MRBBC_M_TO_A);
+      if (tag_of(&roots[2]) == MRBBC_ARY) {
+        long i;
+        for (i = 0; i < ary_of(&roots[2])->len; i++) mrbbc_ary_push(&roots[1], &ary_of(&roots[2])->items[i]);
+      }
+    }
+  }
+  mrbbc_setiv(&roots[0], "queue_items", &roots[1]);
+  roots[2] = bool_value(0);
+  mrbbc_setiv(&roots[0], "queue_closed", &roots[2]);
+  rc_fput(dst, roots[0]);
+  mrbbc_gc_leave(&frame);
+}
+
+static void queue_push(MV *dst, const MV *q, const MV *val) {
+  MV closed, items;
+  mrbbc_getiv(&closed, q, "queue_closed");
+  if (tag_of(&closed) == MRBBC_TRUE) mrbbc_raise("ThreadError", "queue closed");
+  mrbbc_getiv(&items, q, "queue_items");
+  mrbbc_ary_push(&items, val);
+  rc_fput(dst, *q);
+}
+
+static void queue_pop(MV *dst, const MV *q, int non_block) {
+  MV items, closed;
+  MAry *a;
+  (void)non_block;
+  mrbbc_getiv(&items, q, "queue_items");
+  a = ary_of(&items);
+  if (a->len == 0) {
+    mrbbc_getiv(&closed, q, "queue_closed");
+    if (tag_of(&closed) == MRBBC_TRUE) {
+      rc_fput(dst, nil_value());
+      return;
+    }
+    mrbbc_raise("ThreadError", "queue empty");
+  }
+  rc_fput(dst, a->items[0]);
+  rc_dec_value(a->items[0]);
+  memmove(a->items, a->items + 1, (size_t)(a->len - 1) * sizeof a->items[0]);
+  a->len--;
+}
+
 static int is_pathname(const MV *v) {
   return tag_of(v) == MRBBC_OBJ && bcls[BC_PATHNAME] != NULL && obj_of(v)->cls == builtin_cls(BC_PATHNAME);
 }
@@ -11439,7 +11508,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
-                                                "FloatDomainError", "Signal", "Pathname"};
+                                                "FloatDomainError", "Signal", "Pathname", "Thread::Queue"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -11894,6 +11963,12 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       r = bool_value(tag_of(recv) == MRBBC_NIL);
       break;
     case MRBBC_M_EMPTY_P:
+      if (is_queue(recv)) {
+        MV items;
+        mrbbc_getiv(&items, recv, "queue_items");
+        r = bool_value(ary_of(&items)->len == 0);
+        break;
+      }
       switch (tag_of(recv)) {
         case MRBBC_STR: r = bool_value(str_of(recv)->len == 0); break;
         case MRBBC_ARY: r = bool_value(ary_of(recv)->len == 0); break;
@@ -12052,6 +12127,12 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       return;
     case MRBBC_M_SIZE:
     case MRBBC_M_LENGTH:
+      if (is_queue(recv)) {
+        MV items;
+        mrbbc_getiv(&items, recv, "queue_items");
+        r = int_value(ary_of(&items)->len);
+        break;
+      }
       if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
       else if (tag_of(recv) == MRBBC_ARY) r = int_value(ary_of(recv)->len);
       else if (tag_of(recv) == MRBBC_HASH) r = int_value(hash_of(recv)->len);
@@ -12212,6 +12293,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       break;
     }
     case MRBBC_M_SHIFT:
+      if (is_queue(recv)) {
+        queue_pop(&r, recv, 0);
+        break;
+      }
       /* Array#shift (no argument): the first element, which is removed (nil for an empty Array); the others move down */
       if (tag_of(recv) != MRBBC_ARY) no_method("shift", recv);
       if (ary_of(recv)->len == 0) {
@@ -12225,6 +12310,13 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       }
       break;
     case MRBBC_M_CLEAR:
+      if (is_queue(recv)) {
+        MV items;
+        mrbbc_getiv(&items, recv, "queue_items");
+        ary_of(&items)->len = 0;
+        r = *recv;
+        break;
+      }
       /* Array#clear and Hash#clear: empty, and the receiver is the result */
       if (tag_of(recv) == MRBBC_ARY) ary_of(recv)->len = 0;
       else if (tag_of(recv) == MRBBC_HASH) {
@@ -12440,6 +12532,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       r = ary_of(recv)->len ? ary_of(recv)->items[ary_of(recv)->len - 1] : nil_value();
       break;
     case MRBBC_M_POP:
+      if (is_queue(recv)) {
+        queue_pop(&r, recv, 0);
+        break;
+      }
       if (tag_of(recv) != MRBBC_ARY) no_method("pop", recv);
       check_mutable(recv);
       r = ary_of(recv)->len ? ary_of(recv)->items[--ary_of(recv)->len] : nil_value();
@@ -20015,6 +20111,7 @@ int mrbbc_new_kind(const MV *recv, long argc) {
   if (argc == 0 && cls_of(recv) == builtin_cls(BC_MODULE)) return 1; /* Module.new (mrbbc_class_new) */
   if (argc == 1 && cls_of(recv) == builtin_cls(BC_WEAKREF)) return 1;
   if (argc == 1 && cls_of(recv) == builtin_cls(BC_PATHNAME)) return 1;
+  if (argc <= 1 && cls_of(recv) == builtin_cls(BC_QUEUE)) return 1;
   if (argc == 1 && cls_of(recv) == builtin_cls(BC_HASH)) return 2;
   if (argc <= 2 && cls_of(recv) == builtin_cls(BC_ARRAY)) return 3;
   return 0;
@@ -20079,6 +20176,10 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   }
   if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_PATHNAME)) {
     pathname_new(dst, superclass);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_QUEUE)) {
+    queue_new(dst, argc, superclass);
     return;
   }
   if (argc == 0 && tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_MODULE)) {
@@ -21521,6 +21622,10 @@ static void str_reserve(MStr *s, size_t need) {
 
 /* recv.push(value): an Array's push (mrbbc_append of an array); any other receiver has no push, so it is a NoMethodError. */
 void mrbbc_push(MV *dst, const MV *recv, const MV *value) {
+  if (is_queue(recv)) {
+    queue_push(dst, recv, value);
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) no_method("push", recv);
   mrbbc_append(dst, recv, value);
 }
@@ -21555,6 +21660,10 @@ static int stream_append(MV *dst, const MV *recv, const MV *value);
 static __attribute__((noinline)) void append_full(MV *dst, const MV *recv, const MV *value);
 /* <<: its common cases here, in a small frame (no roots, no message buffers), and every other one in append_full */
 void mrbbc_append(MV *dst, const MV *recv, const MV *value) {
+  if (is_queue(recv)) {
+    queue_push(dst, recv, value);
+    return;
+  }
   if (tag_of(recv) == MRBBC_ARY) {
     /* Array#<<, the common case: a push allocates no object, so it needs no frame */
     MV ary = *recv;
@@ -24082,6 +24191,19 @@ void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
   if (is_pathname(&argv[0])) {
     mrbbc_pathname_send(dst, argv, argc, name);
     return;
+  }
+  if (is_queue(&argv[0])) {
+    if (argc == 0 && strcmp(name, "close") == 0) {
+      MV cl = bool_value(1);
+      mrbbc_setiv(&argv[0], "queue_closed", &cl);
+      rc_fput(dst, argv[0]);
+      return;
+    }
+    if (argc == 0 && strcmp(name, "closed?") == 0) {
+      mrbbc_getiv(dst, &argv[0], "queue_closed");
+      return;
+    }
+    no_method(name, &argv[0]);
   }
   fd = host_stream_fd(&argv[0]);
 #if MRBBC_LIBUV
@@ -29380,6 +29502,10 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       /* Array#pop(n): the last n elements (all of them when the array is shorter), removed, as a new array */
       MV out;
       long take, from;
+      if (is_queue(recv)) {
+        queue_pop(dst, recv, tag_of(arg) != MRBBC_NIL && tag_of(arg) != MRBBC_FALSE);
+        return;
+      }
       if (tag_of(recv) != MRBBC_ARY) no_method("pop", recv);
       if (tag_of(arg) != MRBBC_INT) {
         snprintf(msg, sizeof msg, "no implicit conversion of %s into Integer", type_text(arg));
@@ -35789,6 +35915,24 @@ void mrbbc_set_send(MV *dst, MV *argv, long argc, const MV *blk, const char *nam
     set_arity(argc, 1, 1);
     rc_fput(dst, bool_value(key_eql(recv, &argv[1])));
     return;
+  }
+  if (is_queue(recv)) {
+    if (strcmp(name, "enq") == 0) {
+      set_arity(argc, 1, 1);
+      queue_push(dst, recv, &argv[1]);
+      return;
+    }
+    if (strcmp(name, "deq") == 0) {
+      set_arity(argc, 0, 1);
+      queue_pop(dst, recv, argc == 1 && tag_of(&argv[1]) != MRBBC_NIL && tag_of(&argv[1]) != MRBBC_FALSE);
+      return;
+    }
+    if (strcmp(name, "num_waiting") == 0) {
+      set_arity(argc, 0, 0);
+      rc_fput(dst, int_value(0));
+      return;
+    }
+    no_method(name, recv);
   }
   if (set_name_is(name, lock_names)) {
     int mutex = mutex_obj(recv), monitor = !mutex && monitor_obj(recv);

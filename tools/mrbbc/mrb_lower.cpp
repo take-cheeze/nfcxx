@@ -6569,8 +6569,10 @@ bool set_send_method(const std::string &name, unsigned n, unsigned k, bool has_b
   if (has_blk) return name == "to_set" && n == 0;
   if (name == "to_set" || name == "lock" || name == "unlock" || name == "try_lock" || name == "locked?" ||
       name == "owned?" || name == "mon_enter" || name == "mon_exit" || name == "mon_try_enter" || name == "mon_locked?" ||
-      name == "mon_owned?" || name == "mon_initialize")
+      name == "mon_owned?" || name == "mon_initialize" || name == "num_waiting")
     return n == 0;
+  if (name == "enq") return n == 1;
+  if (name == "deq") return n <= 1;
   if (name == "add" || name == "add?" || name == "delete?" || name == "subset?" || name == "superset?" ||
       name == "proper_subset?" || name == "proper_superset?" || name == "disjoint?" || name == "subtract" ||
       name == "eql?")
