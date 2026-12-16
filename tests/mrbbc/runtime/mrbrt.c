@@ -5140,7 +5140,7 @@ void mrbbc_getconst_ds0(MV *dst, int slot, const char *name) { (void)slot; mrbbc
 void mrbbc_getconst_ds_i(MV *dst, int slot, int scope, int name) { (void)slot; mrbbc_getconst_lex(dst, symtab[scope], symtab[name]); }
 void mrbbc_getconst_ds0_i(MV *dst, int slot, int name) { (void)slot; mrbbc_getconst(dst, symtab[name]); }
 void mrbbc_getmcnst_ds(MV *dst, int slot, const char *name) { (void)slot; mrbbc_getmcnst(dst, dst, name); }
-void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name) { mrbbc_getmcnst(dst, dst, symtab[name]); }
+void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name) { (void)slot; mrbbc_getmcnst(dst, dst, symtab[name]); }
 #endif
 
 static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cref) __attribute__((noinline));
