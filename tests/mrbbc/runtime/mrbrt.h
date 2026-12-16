@@ -407,6 +407,8 @@ void mrbbc_getglobal(MV *dst, const char *name);
  * stdio, or libuv with MRBBC_LIBUV=1), and the optional hosted adapter's File, Dir and IO calls and $stdin.read
  * (MRBBC_LIBUV=1; without it they raise NotImplementedError, never silently use libc file I/O). */
 void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name);
+void mrbbc_pathname_send(MV *dst, MV *argv, long argc, const char *name);
+void mrbbc_kernel_pathname(MV *dst, MV *argv, long argc);
 /* argv[0].name(argv[1..argc]) of File, Dir, FileUtils, Base64 or SecureRandom itself (the lowering's host_class_method names). */
 void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name);
 void mrbbc_host_const_send_kw(MV *dst, MV *argv, long argc, const MV *kw_key, const MV *kw_val, const char *name);
