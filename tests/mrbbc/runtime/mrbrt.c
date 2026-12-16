@@ -4292,9 +4292,9 @@ static void private_const_error(const MClass *owner, const char *name) {
 /* The constant cache (see "lookup caches"): keyed by the site's scope, which is a scope string (mrbbc_getconst_lex), NULL
  * (mrbbc_getconst) or the class of an A::B read (mrbbc_getmcnst), and its name string (the lowered code's static strings).
  * Valid while meth_epoch holds (a constant set, a class made or named, an include, a superclass, and every collection bump
- * it). Only a found constant is cached; a NameError is raised each time. Entries (a power of two): 4096 on a hosted target, 32
- * elsewhere; -DMRBBC_CONST_CACHE=entries sets them (a frame of a game reads more constants than 32 entries hold). */
-typedef struct ConstCache { const void *scope; const char *name; MV val; unsigned long epoch; } ConstCache;
+ * it, but see MRBBC_STABLE_LOOKUP). Only a found constant is cached; a NameError is raised each time. Entries (a power of two,
+ * two ways a set): 4096 on a hosted target, 32 elsewhere; -DMRBBC_CONST_CACHE=entries sets them (a frame of a game reads more
+ * constants than 32 entries hold, and a miss walks the class registry). */
 #ifdef MRBBC_CONST_CACHE
 #define CONST_CACHE_SIZE (MRBBC_CONST_CACHE)
 #elif defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
@@ -4302,7 +4302,62 @@ typedef struct ConstCache { const void *scope; const char *name; MV val; unsigne
 #else
 #define CONST_CACHE_SIZE 32
 #endif
+/* A table of up to 256 entries (a microcontroller's) has one epoch and is dropped whole when it moves, so an entry is 12 bytes,
+ * not 16; a larger one stamps each entry. */
+#if CONST_CACHE_SIZE <= 256
+#define CONST_CACHE_ONE_EPOCH 1
+#else
+#define CONST_CACHE_ONE_EPOCH 0
+#endif
+typedef struct ConstCache {
+  const void *scope;
+  const char *name;
+  MV val;
+#if !CONST_CACHE_ONE_EPOCH
+  unsigned long epoch;
+#endif
+} ConstCache;
 static ConstCache const_cache[CONST_CACHE_SIZE];
+static void mark_value(const MV *v);
+#if CONST_CACHE_ONE_EPOCH
+static unsigned long const_cache_epoch;
+/* the entry of (a, b), the table dropped first when the epoch has moved; cc_live and cc_stamp are then no-ops */
+static ConstCache *cc_set(const void *a, const char *b);
+static ConstCache *cc_slot(const void *a, const char *b) {
+  if (const_cache_epoch != meth_epoch) {
+    memset(const_cache, 0, sizeof const_cache);
+    const_cache_epoch = meth_epoch;
+  }
+  return cc_set(a, b);
+}
+static inline int cc_live(const ConstCache *e) { (void)e; return 1; }
+static inline void cc_stamp(ConstCache *e) { (void)e; }
+#else
+static ConstCache *cc_set(const void *a, const char *b);
+static ConstCache *cc_slot(const void *a, const char *b) { return cc_set(a, b); }
+static inline int cc_live(const ConstCache *e) { return e->epoch == meth_epoch; }
+static inline void cc_stamp(ConstCache *e) { e->epoch = meth_epoch; }
+#endif
+/* The entry of (a, b) if the table has it, else the one to fill: the table is 2-way (a pair of sites whose keys share a set would
+ * otherwise evict each other at every read, and each miss walks the registry), a free way first, else alternately. */
+static ConstCache *cc_set(const void *a, const char *b) {
+  static unsigned cc_flip;
+  ConstCache *w = &const_cache[lookup_slot(a, b, CONST_CACHE_SIZE / 2) * 2];
+  if (w[0].scope == a && w[0].name == b) return &w[0];
+  if (w[1].scope == a && w[1].name == b) return &w[1];
+  if (w[0].name == NULL) return &w[0];
+  if (w[1].name == NULL) return &w[1];
+  return &w[cc_flip++ & 1];
+}
+/* The values of the live entries are roots, as a collection that keeps the table (MRBBC_STABLE_LOOKUP) must not free them. */
+static void cc_mark(void) {
+  size_t i;
+#if CONST_CACHE_ONE_EPOCH
+  if (const_cache_epoch != meth_epoch) return;
+#endif
+  for (i = 0; i < CONST_CACHE_SIZE; i++)
+    if (const_cache[i].name != NULL && cc_live(&const_cache[i])) mark_value(&const_cache[i].val);
+}
 
 /* A constant no scope has is the value of the program's `def self.const_missing(name)` on the class it is read from (CRuby
  * calls it on the cref class of a lexical read, and on the class of an A::B read or const_get). Its value is not cached:
@@ -4331,8 +4386,8 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
   ConstCache *e;
   MV v;
   if (tag_of(cbase) != MRBBC_CLS) mrbbc_raise("TypeError", "not a class/module");
-  e = &const_cache[lookup_slot(cls_of(cbase), name, CONST_CACHE_SIZE)];
-  if (e->scope == cls_of(cbase) && e->name == name && e->epoch == meth_epoch) {
+  e = cc_slot(cls_of(cbase), name);
+  if (e->scope == cls_of(cbase) && e->name == name && cc_live(e)) {
     rc_push_item(dst, e->val);
     return;
   }
@@ -4346,7 +4401,7 @@ void mrbbc_getmcnst(MV *dst, const MV *cbase, const char *name) {
   e->scope = cls_of(cbase);
   e->name = name;
   e->val = v;
-  e->epoch = meth_epoch;
+  cc_stamp(e);
   rc_push_item(dst, v);
 }
 
@@ -4544,9 +4599,9 @@ void mrbbc_object_class(MV *dst) { set_obj(dst, MRBBC_CLS, object_cls()); }
 static void getconst_lex_walk(MV *dst, const char *scope, size_t n, const char *name);
 
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
-  ConstCache *e = &const_cache[lookup_slot(scope, name, CONST_CACHE_SIZE)];
+  ConstCache *e = cc_slot(scope, name);
   MV v;
-  if (e->scope == scope && e->name == name && e->epoch == meth_epoch) {
+  if (e->scope == scope && e->name == name && cc_live(e)) {
     rc_push_item(dst, e->val);
     return;
   }
@@ -4559,7 +4614,7 @@ void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name) {
   e->scope = scope;
   e->name = name;
   e->val = v;
-  e->epoch = meth_epoch;
+  cc_stamp(e);
   rc_push_item(dst, v);
 }
 
@@ -4765,9 +4820,9 @@ static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cre
 /* a cached constant here, in a small frame; the lookup is getconst_miss's */
 void mrbbc_getconst(MV *dst, const char *name) {
   MClass *cref = miss_cref;
-  ConstCache *ce = &const_cache[lookup_slot(NULL, name, CONST_CACHE_SIZE)];
+  ConstCache *ce = cc_slot(NULL, name);
   miss_cref = NULL;
-  if (ce->scope == NULL && ce->name == name && ce->epoch == meth_epoch) {
+  if (ce->scope == NULL && ce->name == name && cc_live(ce)) {
     rc_push_item(dst, ce->val);
     return;
   }
@@ -4778,11 +4833,11 @@ static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cre
   MConst *top = const_find(object_cls(), name);
   if (top != NULL) {
     rc_push_item(dst, top->val);
-    ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
+    ce->scope = NULL; ce->name = name; ce->val = *dst; cc_stamp(ce);
     return;
   }
   if (host_constant(dst, name)) {
-    ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
+    ce->scope = NULL; ce->name = name; ce->val = *dst; cc_stamp(ce);
     return;
   }
   /* a top-level class of the name first: `Enum` is ::Enum even when the program also defines ThemeSettingsManager::Enum
@@ -4804,20 +4859,20 @@ static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cre
       MConst *k = const_find(m, name);
       if (k != NULL) {
         rc_push_item(dst, k->val);
-        ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
+        ce->scope = NULL; ce->name = name; ce->val = *dst; cc_stamp(ce);
         return;
       }
       nested = find_nested(m->name, name);
       if (nested != NULL) {
         set_obj(dst, MRBBC_CLS, nested);
-        ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
+        ce->scope = NULL; ce->name = name; ce->val = *dst; cc_stamp(ce);
         return;
       }
     }
   }
   if (c != NULL) {
     set_obj(dst, MRBBC_CLS, c);
-    ce->scope = NULL; ce->name = name; ce->val = *dst; ce->epoch = meth_epoch;
+    ce->scope = NULL; ce->name = name; ce->val = *dst; cc_stamp(ce);
     return;
   }
   if (core_name(name)) raise_const("NotImplementedError", "the core constant %s%s is not lowered yet", name, "");
@@ -25311,6 +25366,7 @@ static void mark_roots(void) {
   /* the objects of a world image being restored (and the frame of the values it is setting) */
   for (i = 0; world_tab != NULL && i <= (size_t)world_tab_n; i++) mark_obj(world_tab[i]);
   mark_error_roots(gc_top);
+  cc_mark();
 #if MRBBC_GC_CONSERVATIVE
   scan_c_stack();
 #else
@@ -25581,19 +25637,38 @@ static void rc_free_candidates(void) {
   }
 }
 #endif
+/* MRBBC_STABLE_LOOKUP: for a build in which no cache holds an object by address (the lowering's --no-ic, MRBBC_NO_IVAR_CACHE, no
+ * MRBBC_SEND_CACHE; the Wio's). A collection then drops the constant and method caches only when it freed a class or a
+ * method record (their pointees), and a stack record taking a new address (new_stack) drops nothing. */
+#ifndef MRBBC_STABLE_LOOKUP
+#define MRBBC_STABLE_LOOKUP 0
+#endif
+#if MRBBC_STABLE_LOOKUP && MRBBC_GC_MMTK
+#error "MRBBC_STABLE_LOOKUP needs the runtime's own collector"
+#endif
 static void gc_collect(void) {
+#if MRBBC_STABLE_LOOKUP
+  size_t stable_freed;
+#endif
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
   gc_runs++;
   gc_account();
+#if MRBBC_STABLE_LOOKUP
+  stable_freed = kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN];
+#else
   ivar_epoch++; /* the collection may free objects, ivar nodes and classes the lookup caches point to */
   meth_epoch++;
+#endif
   gray_n = 0;
   mark_roots();
 #if RC_FREE_ON
   rc_free_candidates();
 #endif
   sweep();
+#if MRBBC_STABLE_LOOKUP
+  if (stable_freed != kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN]) meth_epoch++;
+#endif
 #if MRBBC_GC_CONSERVATIVE && defined(POOL_SMALL) && !MRBBC_GC_WALK
   pool_rebuild();
 #endif
@@ -25863,6 +25938,7 @@ typedef char stk_rec_fits[STK_SLOTS >= SINIT_MAX ? 1 : -1];
 static MObj **stk_fwd(const MObj *o) { return (MObj **)(void *)((char *)(uintptr_t)o - STK_OBJ_OFF); }
 static unsigned long stk_made; /* objects made in a slot (MRBBC_GC_STATS=2) */
 static long stk_moves;         /* the moves to the heap: an owner compares the count across a call (mrbbc_stk_counter) */
+#if !MRBBC_STABLE_LOOKUP
 typedef struct StkLayout { const MObj *obj; const MClass *cls; const char *const *names; } StkLayout;
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
 #define STK_LAYOUTS 64
@@ -25877,6 +25953,9 @@ static void stk_forget(const MObj *o) {
   StkLayout *e = stk_layout(o);
   if (e->obj == o) e->obj = NULL;
 }
+#else
+static void stk_forget(const MObj *o) { (void)o; }
+#endif
 
 static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp, const char *const *table, long fmask,
                      void *rec) {
@@ -25884,7 +25963,9 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   MClass *c;
   MObj *o = (MObj *)(void *)((char *)rec + STK_OBJ_OFF);
   GCHdr *h = HDR(o);
+#if !MRBBC_STABLE_LOOKUP
   StkLayout *e;
+#endif
   long i, slots;
 #if MRBBC_GC_MMTK
   /* not under MMTk: its tracer takes only its own cells, and an object in a slot would have to be traversed in place by
@@ -25901,6 +25982,7 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   /* the names in rising slots the record has (else the simple new, whose setiv orders them) */
   if (!cell->rising || (cell->count > 0 && cell->slot[cell->count - 1] >= STK_SLOTS))
     return new_simple(dst, cls, args, n, cellp, table, fmask);
+#if !MRBBC_STABLE_LOOKUP
   e = stk_layout(o);
   if (e->obj != o || e->cls != c || e->names != cell->names) {
     ivar_epoch++;
@@ -25909,6 +25991,7 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
     e->cls = c;
     e->names = cell->names;
   }
+#endif
   slots = c->ivl_n < (long)STK_SLOTS ? c->ivl_n : (long)STK_SLOTS;
   *stk_fwd(o) = NULL;
   memset(h, 0, sizeof(GCHdr));
