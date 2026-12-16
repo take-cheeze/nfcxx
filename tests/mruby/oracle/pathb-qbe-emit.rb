@@ -644,7 +644,7 @@ class BorrowCallEffects
       end
       name = f[1].to_s
       raise bad, "duplicate call effects #{name}" if @entries.key?(name)
-      unless %w[nothrow may-throw].include?(f[3].is_a?(Array) ? f[3][0] : nil) && f[3].length == 1 && f[4] == ['noescape'] && [['closed'], ['open']].include?(f[5])
+      unless %w[nothrow may-throw].include?(f[3].is_a?(Array) ? f[3][0] : nil) && (f[3].length == 1 || (f[3].length == 2 && f[3][1] == 'noreturn')) && f[4] == ['noescape'] && [['closed'], ['open']].include?(f[5])
         raise refused, 'call contracts require nothrow or may-throw, noescape, and closed or open effects'
       end
       result = f[2][1]
