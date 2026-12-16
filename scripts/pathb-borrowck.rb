@@ -477,7 +477,7 @@ class BorrowCallEffects
     # (closed): the callee touches no memory but its arguments'. (open): it may also touch external memory (globals, the
     # heap objects external pointers reach), which holds no local address (the escape rule), so a caller's locals stay
     # out of reach either way; only a summary says which (docs/notes/pathb-borrowck.md, "Open summaries").
-    unless %w[nothrow may-throw].include?(bh(f[3])) && f[3].length == 1 && f[4] == ['noescape'] && [['closed'], ['open']].include?(f[5])
+    unless %w[nothrow may-throw].include?(bh(f[3])) && (f[3].length == 1 || (f[3].length == 2 && f[3][1] == 'noreturn')) && f[4] == ['noescape'] && [['closed'], ['open']].include?(f[5])
       raise refused, 'call contracts require nothrow or may-throw, noescape, and closed or open effects'
     end
     result = f[2][1]
@@ -739,7 +739,7 @@ class BorrowCallEffects
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
     [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
-            throws: bh(f[3]) == 'may-throw', variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, manipulator: manipulator}]
+            throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, manipulator: manipulator}]
   end
 
   def lookup(name)
@@ -770,7 +770,7 @@ class LocalLifetime
   end
 
   # true when the body calls a callee that may throw (other than the function itself)
-  attr_reader :throws
+  attr_reader :throws, :returned
 
   # [argument index, offset] of the argument pointers the body returns, checked against its summary's sources
   attr_reader :returned_sources
@@ -2379,8 +2379,17 @@ class LocalLifetime
     x.any? { |y| throw_point?(y) }
   end
 
+  # A call that never completes normally: the runtime's throw and terminate entries, or a callee whose summary says
+  # (noreturn) (declared, or inferred from a body that no normal return reaches). The call's own effects, its unwinding
+  # edges and the may-throw obligations still apply: only the normal edge to the next statement is gone. A function's own
+  # name is not trusted by its own summary (a recursive call is not evidence).
   def eh_noreturn?(x)
-    bh(x) == 'eval' && (EH_THROWS.include?(direct_callee(x[1])) || EH_NORETURN.include?(direct_callee(x[1])))
+    return false unless bh(x) == 'eval'
+    name = direct_callee(x[1])
+    return true if EH_THROWS.include?(name) || EH_NORETURN.include?(name)
+    return false unless name && name != @name
+    summary = @call_effects.lookup(name)
+    summary ? summary[:noreturn] == true : false
   end
 
   # The frame slot of a try block, when cond is (eq int R (const int 0)) with R the result of _setjmp on a pointer
@@ -3956,6 +3965,7 @@ class LocalLifetime
       track_drop_write(a[0], a[1], width, state, zero ? nil : x[1])
       write_memory(a[0], a[1], width, state, !zero && bh(x[1]) == 'ptr' ? v : nil)
     when 'return'
+      @returned = true
       check_eh_stack(state)
       refs = x[1] ? value(x[1], state) : []
       raise BorrowRefused, 'return with unknown pointer provenance' if refs.include?('unknown')
@@ -4216,6 +4226,8 @@ class LocalLifetime
     incoming.each { |id, s| transfer(@nodes[id][0], s.dup) }
     # A summary that says nothrow must not describe a body that calls a throwing callee.
     diagnostic('contract-may-throw', @name) if @summary && @throws && !@summary[:throws]
+    # A summary that says noreturn must not describe a body with a reachable normal return.
+    diagnostic('contract-noreturn-returns', @name) if @summary && @summary[:noreturn] && @returned
   end
 end
 
@@ -4591,6 +4603,8 @@ class SummaryInference
       checker.returned_sources.each { |s| returned << s unless returned.include?(s) }
       if checker.errors.empty?
         form[3] = [checker.throws ? 'may-throw' : 'nothrow']
+        # No normal return is reachable: every path ends in a throw, a terminate or a noreturn callee, or never ends.
+        form[3] << 'noreturn' unless checker.returned
         form, checker = held_narrow(f, name, slots, form, checker)
         return nil unless form
         return exact_loaded(f, name, address_only(f, name, slots, form, checker))
