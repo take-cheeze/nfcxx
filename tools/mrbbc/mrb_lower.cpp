@@ -872,6 +872,7 @@ bool g_rt_direct = true;
 constexpr unsigned long kEnterInlineMax = 64;
 bool g_no_mul_inline = false;
 bool g_sym_ids = false;
+bool g_strip_symtab = false;
 bool g_ivar_slot_hints = false;  // LowerOptions::ivar_slot_hints
 bool g_def_rom = true;  // DEF_ROM (LowerOptions::no_def_rom)
 bool g_const_rom = true;  // CONST_ROM (LowerOptions::no_const_rom; --sym-ids only: a node's name is a static symbol)
@@ -2161,6 +2162,15 @@ std::string symbol_data(Shared &sh, const std::string &name) {
 // mrbbc_symtab. The index is a marker here (\001 never appears in IR text, ir_bytes escapes it); number_sym_ids renumbers
 // the markers by use count, so the most used names get the smallest indexes (a 16-bit Thumb movs below 256).
 std::string sym_arg(Shared &sh, const std::string &name) {
+  if (g_strip_symtab) {
+    if (!name.empty() && name[0] != '@') symbol_data(sh, name);
+    auto it = sh.sym_ids.find(name);
+    if (it == sh.sym_ids.end()) {
+      it = sh.sym_ids.emplace(name, static_cast<int>(sh.sym_id_items.size())).first;
+      sh.sym_id_items.push_back(name);
+    }
+    return "(const int \001" + std::to_string(it->second) + "\001)";
+  }
   const std::string item = symbol_data(sh, name);
   if (!g_sym_ids) return "@\"" + item + "\"";
   auto it = sh.sym_ids.find(name);
@@ -2173,6 +2183,12 @@ std::string sym_arg(Shared &sh, const std::string &name) {
 
 // The runtime call that takes sym_arg's names.
 std::string sym_fn(const std::string &fn) { return g_sym_ids ? fn + "_i" : fn; }
+
+// String-only name argument and call for ops that still need the C string under --strip-symtab (constants, globals, defs).
+std::string sym_str_arg(Shared &sh, const std::string &name) {
+  return g_strip_symtab ? "@\"" + symbol_data(sh, name) + "\"" : sym_arg(sh, name);
+}
+std::string sym_str_fn(const std::string &fn) { return (g_sym_ids && !g_strip_symtab) ? fn + "_i" : fn; }
 
 // A string literal's bytes as a data item, shared by every literal with the same bytes (the runtime copies or freezes it).
 std::string string_data(Shared &sh, const std::string &bytes) {
@@ -2286,7 +2302,7 @@ bool const_rom_word(long long v, bool is_int, std::uint64_t &w) {
 // Whether a SETCONST in this body can take a static node (CONST_ROM): the constants of a class body (not a `class << self`
 // one) or of the top level, under --sym-ids (the node names its constant by static symbol) and not in module mode.
 bool const_rom_body(const Shared &sh, const mrb::Irep &irep, Kind kind) {
-  if (!g_const_rom || !g_sym_ids || g_module_mode || !word_layout()) return false;
+  if (!g_const_rom || !g_sym_ids || g_strip_symtab || g_module_mode || !word_layout()) return false;
   if (kind == Kind::Main) return true;
   return kind == Kind::Class && sh.sclass_self.count(&irep) == 0 && sh.sclass_bodies.count(&irep) == 0;
 }
@@ -6697,7 +6713,7 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
     const std::vector<DefRow> rows{{mname, number_of(sh.method_ids, body, "method"), bp.req + bp.post,
                                     bp.rest != 0 ? -1L : bp.len(), static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)}};
     c.line(def_rows_call(c, sh, 0, rows, "$\"visibility\""));
-    c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(a) + " " + sym_arg(sh, mname) + "))");
+    c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(a) + " " + sym_str_arg(sh, mname) + "))");
     return;
   }
   if (sh.dm_id < 0) throw std::runtime_error("malformed: define_method without its body (pc " + std::to_string(in.pc) + ")");
@@ -7483,7 +7499,10 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
 std::string ivar_layout_table(Shared &sh, const std::string &cref) {
   auto it = g_ivar_tables.find(cref);
   if (it != g_ivar_tables.end()) return it->second;
-  for (const std::string &n : g_ivar_layout.at(cref)) symbol_data(sh, n);
+  for (const std::string &n : g_ivar_layout.at(cref)) {
+    if (g_strip_symtab) sym_arg(sh, n);
+    else symbol_data(sh, n);
+  }
   const std::string item = "mrbbc_ivl" + std::to_string(g_ivar_tables.size());
   g_ivar_tables.emplace(cref, item);
   return item;
@@ -7495,7 +7514,13 @@ void ivar_layout_tables(Shared &sh) {
   if (g_ivar_tables.empty()) return;
   bool idx = !g_module_mode && !sh.symtab_at.empty() && sh.symtab_at.size() <= 65535;
   for (const auto &[cref, item] : g_ivar_tables) {
-    for (const std::string &n : g_ivar_layout.at(cref)) idx = idx && sh.symtab_at.count(sh.symbols.at(n)) != 0;
+    for (const std::string &n : g_ivar_layout.at(cref)) {
+      if (g_strip_symtab) {
+        idx = idx && sh.symtab_at.count(n) != 0;
+      } else {
+        idx = idx && sh.symtab_at.count(sh.symbols.at(n)) != 0;
+      }
+    }
   }
   const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
   for (const auto &[cref, item] : g_ivar_tables) {
@@ -7503,7 +7528,7 @@ void ivar_layout_tables(Shared &sh) {
     if (idx) {
       std::string bytes;
       for (const std::string &n : names) {
-        const std::size_t k = sh.symtab_at.at(sh.symbols.at(n));
+        const std::size_t k = g_strip_symtab ? sh.symtab_at.at(n) : sh.symtab_at.at(sh.symbols.at(n));
         bytes += static_cast<char>(k & 0xff);
         bytes += static_cast<char>(k >> 8);
       }
@@ -7512,7 +7537,7 @@ void ivar_layout_tables(Shared &sh) {
     }
     sh.data << "(global \"" << item << "\" (const (array " << names.size() << " (ptr char))) " << names.size() * pb << " " << pb
             << " (static) (init";
-    for (std::size_t i = 0; i < names.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << sh.symbols.at(names[i]) << "\" 0)";
+    for (std::size_t i = 0; i < names.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << symbol_data(sh, names[i]) << "\" 0)";
     sh.data << "))\n";
   }
   if (!idx) return;
@@ -8303,8 +8328,8 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         break;
       }
       case mrb::OP_LOADSYM:
-        c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " +
-               sym_arg(sh, sym_at(body, x[1], q.pc)) + "))");
+        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " +
+               sym_str_arg(sh, sym_at(body, x[1], q.pc)) + "))");
         break;
       case mrb::OP_GETIV: {
         if (g_no_ic) {
@@ -17654,7 +17679,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (name.find('\0') != std::string::npos) {
           throw Refused("refused: " + std::string(in.name) + " of a symbol with a NUL byte is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
-        c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_arg(sh, name) + "))");
+        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
       }
       case mrb::OP_INTERN:
@@ -18126,7 +18151,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (def_row_fits(rows[0])) {
             c.line(def_rows_call(c, sh, how, rows, how == 4 ? c.reg(0) : std::string("$\"visibility\"")));
             if (!reg_overwritten(j, x[0]))
-              c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_arg(sh, rows.back().name) + "))");
+              c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, rows.back().name) + "))");
             def_run_end = j;
             break;
           }
@@ -18144,11 +18169,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_def_singleton_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id +
                  " $\"visibility\"))");
         } else if (kind == Kind::Class) {
-          c.line("(eval (call void &\"" + sym_fn("mrbbc_def_in_mode") + "\" " + c.reg(0) + " " + sym_arg(sh, name) + " " + id + " $\"visibility\"))");
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_def_in_mode") + "\" " + c.reg(0) + " " + sym_str_arg(sh, name) + " " + id + " $\"visibility\"))");
         } else {
           c.line("(eval (call void &\"mrbbc_def_mode\" @\"" + symbol_data(sh, name) + "\" " + id + " $\"visibility\"))");
         }
-        if (!reg_overwritten(idx + 1, x[0])) c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_arg(sh, name) + "))");
+        if (!reg_overwritten(idx + 1, x[0])) c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
       }
       case mrb::OP_LAMBDA:
@@ -18711,7 +18736,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (sclass_call(sh, irep, insns, idx, first) && alias_method_names(irep, insns, idx, fresh, old)) {
             c.line("(eval (call void &\"mrbbc_alias_singleton\" " + c.reg(0) + " @\"" + symbol_data(sh, fresh) + "\" @\"" +
                    symbol_data(sh, old) + "\"))");
-            c.line("(eval (call void &\"" + sym_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_arg(sh, fresh) + "))");
+            c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, fresh) + "))");
             break;
           }
         }
@@ -18784,7 +18809,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
               continue;
             }
             // the body's visibility (private, public or protected, as set before the call), as a def of the body has
-            c.line("(eval (call void &\"" + sym_fn("mrbbc_def_in_mode") + "\" " + c.reg(0) + " " + sym_arg(sh, std::get<0>(m)) + " (const int " +
+            c.line("(eval (call void &\"" + sym_str_fn("mrbbc_def_in_mode") + "\" " + c.reg(0) + " " + sym_str_arg(sh, std::get<0>(m)) + " (const int " +
                    num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2) $\"visibility\"))");
           }
           store_tag(c, c.reg(x[0]), kTagNil);
@@ -19788,7 +19813,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$0" &&
             name != "$PROGRAM_NAME")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        c.line("(eval (call void &\"" + sym_fn("mrbbc_getglobal") + "\" " + c.reg(x[0]) + " " + sym_arg(sh, name) + "))");
+        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getglobal") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
       }
       case mrb::OP_SETGV: {
@@ -19807,23 +19832,23 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         // R[a] = the constant Syms[b]: read in the lexical scopes of the body (innermost first; mrbbc_getconst_lex), then as
         // mrbbc_getconst does for the top level
         const auto scope = sh.lexical.find(&irep);
-        const std::string name = sym_arg(sh, sym_at(irep, x[1], in.pc));
+        const std::string name = sym_str_arg(sh, sym_at(irep, x[1], in.pc));
         if (scope == sh.lexical.end() || scope->second.empty()) {
-          c.line("(eval (call void &\"" + sym_fn("mrbbc_getconst") + "\" " + c.reg(x[0]) + " " + name + "))");
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + c.reg(x[0]) + " " + name + "))");
         } else {
-          c.line("(eval (call void &\"" + sym_fn("mrbbc_getconst_lex") + "\" " + c.reg(x[0]) + " " + sym_arg(sh, scope->second) + " " + name + "))");
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst_lex") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, scope->second) + " " + name + "))");
         }
         break;
       }
       case mrb::OP_GETMCNST:
         // R[a] = R[a]::Syms[b]: a constant of the class (or module) R[a] names, else a class of the full name (mrbbc_getmcnst)
-        c.line("(eval (call void &\"" + sym_fn("mrbbc_getmcnst") + "\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " +
-               sym_arg(sh, sym_at(irep, x[1], in.pc)) + "))");
+        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getmcnst") + "\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " +
+               sym_str_arg(sh, sym_at(irep, x[1], in.pc)) + "))");
         break;
       case mrb::OP_SETMCNST:
         // R[a+1]::Syms[b] = R[a] (`Mod::X = v`, `::X = v`): a constant of the class or module R[a+1] (mrbbc_setmcnst)
-        c.line("(eval (call void &\"" + sym_fn("mrbbc_setmcnst") + "\" " + c.reg(x[0] + 1) + " " +
-               sym_arg(sh, sym_at(irep, x[1], in.pc)) + " " + c.reg(x[0]) + "))");
+        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_setmcnst") + "\" " + c.reg(x[0] + 1) + " " +
+               sym_str_arg(sh, sym_at(irep, x[1], in.pc)) + " " + c.reg(x[0]) + "))");
         break;
       case mrb::OP_SETCONST: {
         // Syms[b] = R[a] in the class body (self is the class), or at the top level (the object's constants)
@@ -19846,7 +19871,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             const std::string cname = sym_at(irep, x[1], in.pc);
             const std::size_t node = is_obj ? const_rom_obj_site(sh, irep, kind, in.pc, cname, std::move(obj))
                                             : const_rom_site(sh, irep, kind, in.pc, cname, w);
-            c.line("(eval (call void &\"mrbbc_setconst_rom\" " + c.reg(0) + " " + sym_arg(sh, cname) + " " + c.reg(x[0]) +
+            c.line("(eval (call void &\"mrbbc_setconst_rom\" " + c.reg(0) + " " + sym_str_arg(sh, cname) + " " + c.reg(x[0]) +
                    " (const long " + std::to_string(node) + ")))");
             break;
           }
@@ -19859,7 +19884,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           c.line("(eval (call void &\"mrbbc_setconst_singleton\" " + c.reg(0) + " @\"" +
                  symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(x[0]) + "))");
         } else if (kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0) {
-          c.line("(eval (call void &\"" + sym_fn("mrbbc_setconst") + "\" " + c.reg(0) + " " + sym_arg(sh, sym_at(irep, x[1], in.pc)) +
+          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_setconst") + "\" " + c.reg(0) + " " + sym_str_arg(sh, sym_at(irep, x[1], in.pc)) +
                  " " + c.reg(x[0]) + "))");
         } else if (kind == Kind::Class) {
           throw Refused("refused: SETCONST in the class << body of a value other than a class body's self is not lowered yet (pc " +
@@ -23162,6 +23187,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
+  g_strip_symtab = options.strip_symtab;
   g_ivar_slot_hints = options.ivar_slot_hints;
   g_def_rom = !options.no_def_rom;
   g_const_rom = !options.no_const_rom;
@@ -23265,6 +23291,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_sym_ids = options.sym_ids;
+  g_strip_symtab = options.strip_symtab;
   g_ivar_slot_hints = options.ivar_slot_hints;
   set_module_options(options);
   Shared sh;
@@ -23406,6 +23433,13 @@ void number_sym_ids(Shared &sh) {
   if (body == std::string::npos) throw std::runtime_error("--sym-ids: the module has no mrb_irep_0");
   body = out.find('\n', body) + 1;
   while (out.compare(body, 8, "  (slot ") == 0) body = out.find('\n', body) + 1;
+  if (g_strip_symtab) {
+    out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" (const long 0) (const long " +
+                         std::to_string(n) + ") (const long 0)))\n");
+    text = std::move(out);
+    for (std::size_t k = 0; k < n; ++k) sh.symtab_at.emplace(sh.sym_id_items[order[k]], k);
+    return;
+  }
   // The table is every symbol name of the module (the ones sym_arg indexes first), so the runtime keeps them in ROM
   // (mrbrt.c's ROM symbols) with a name-sorted index to find them by; past 65535 names there is no index.
   std::map<std::string, std::string> name_of;
@@ -23732,6 +23766,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
   g_sym_ids = options.sym_ids;
+  g_strip_symtab = options.strip_symtab;
   g_ivar_slot_hints = options.ivar_slot_hints;
   set_module_options(options);
   const mrb::Irep &root = module.root;

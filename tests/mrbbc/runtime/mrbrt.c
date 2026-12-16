@@ -1160,11 +1160,13 @@ static SymAlias *sym_alias;
 static long sym_alias_n;
 
 static int sym_static_p(long id) { return id >= SYM_STATIC_BASE && id < SYM_STATIC_BASE + symtab_n; }
-static const char *sym_name(long id) { return sym_static_p(id) ? symtab[id - SYM_STATIC_BASE] : DYN_NAME(id); }
+static const char *sym_name(long id) {
+  return sym_static_p(id) ? (symtab != NULL ? symtab[id - SYM_STATIC_BASE] : "<sym>") : DYN_NAME(id);
+}
 #define SYM_NAME(id) sym_name(id)
 static int name_ascii_only(const char *s);
 static unsigned char sym_encoding(long id) {
-  if (sym_static_p(id)) return name_ascii_only(symtab[id - SYM_STATIC_BASE]) ? MRBBC_ENC_USASCII : MRBBC_ENC_UTF8;
+  if (sym_static_p(id)) return symtab != NULL && !name_ascii_only(symtab[id - SYM_STATIC_BASE]) ? MRBBC_ENC_UTF8 : MRBBC_ENC_USASCII;
   return dyn_encoding(id);
 }
 
@@ -1937,6 +1939,11 @@ void mrbbc_sym(MV *dst, const char *name) { rc_fput(dst, sym_value(intern(name))
 void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted) {
   long j, m = 0;
   symtab = names;
+  if (names == NULL) {
+    symtab_sorted = NULL;
+    symtab_n = n > 0 && n <= UINT16_MAX ? n : 0;
+    return;
+  }
   if (sorted == NULL || n <= 0 || n > UINT16_MAX) return;
   for (j = 0; j < sym_count; j++) {
     if (dyn_encoding(j) == MRBBC_ENC_BINARY) continue;
@@ -1963,7 +1970,7 @@ void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *so
   }
 }
 void mrbbc_sym_i(MV *dst, int name) {
-  if (symtab_sorted != NULL) rc_push_item(dst, sym_value(sym_static_id(name)));
+  if (symtab_sorted != NULL || symtab == NULL) rc_push_item(dst, sym_value(sym_static_id(name)));
   else mrbbc_sym(dst, symtab[name]);
 }
 void mrbbc_getconst_i(MV *dst, int name) { mrbbc_getconst(dst, symtab[name]); }
@@ -5332,7 +5339,7 @@ void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n) {
   long *l, j;
   if (c == NULL || n <= 0) return;
   if (n > IVL_MAX) n = IVL_MAX;
-  if (symtab_sorted != NULL) {
+  if (symtab_sorted != NULL || symtab == NULL) {
     c->ivl = keys;
     c->ivl_n = (uint8_t)n;
     c->ivl_rom = 1;
@@ -5858,15 +5865,22 @@ static void ivar_set(const MV *self, const char *name, long sym, const MV *val) 
     if (sym < 0) sym = intern(name);
     v = j >= 0 ? obj_ivar_add_at(self, sym, j) : obj_ivar_add(self, sym);
   } else if (tag_of(self) == MRBBC_CLS) {
-    MIvar *n = ivar_node(&cls_of(self)->ivars, name);
     MClass *c = cls_of(self);
+    MIvar *n = NULL;
+    if (name != NULL) {
+      n = ivar_node(&c->ivars, name);
+    } else {
+      for (n = c->ivars; n != NULL; n = n->next) {
+        if (n->sym == sym) break;
+      }
+    }
     if (n != NULL) {
       rc_set_item(&n->val, *val);
       return;
     }
     n = gc_alloc(GC_IVAR, sizeof(MIvar));
     n->name = name;
-    n->sym = intern(name);
+    n->sym = sym >= 0 ? sym : intern(name);
     n->next = c->ivars;
     c->ivars = n;
     v = &n->val;
@@ -5880,15 +5894,26 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *val) { ivar_set(sel
 /* (--sym-ids: name is the index of the program's symbol table; with its ROM table, the symbol is known without a lookup) */
 void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
   MV *v;
-  if (symtab_sorted == NULL || tag_of(self) != MRBBC_OBJ) {
+  if (symtab_sorted == NULL && symtab != NULL) {
     mrbbc_getiv(dst, self, symtab[name]);
+    return;
+  }
+  if (tag_of(self) == MRBBC_CLS && symtab == NULL) {
+    MIvar *iv = cls_of(self)->ivars;
+    long sym = sym_static_id(name);
+    while (iv != NULL && iv->sym != sym) iv = iv->next;
+    rc_fput(dst, iv != NULL ? iv->val : nil_value());
+    return;
+  }
+  if (tag_of(self) != MRBBC_OBJ) {
+    mrbbc_getiv(dst, self, sym_name(sym_static_id(name)));
     return;
   }
   v = obj_ivar(obj_of(self), sym_static_id(name));
   rc_fput(dst, v != NULL ? *ivar_val(v) : nil_value());
 }
 void mrbbc_setiv_i(const MV *self, int name, const MV *v) {
-  ivar_set(self, symtab[name], symtab_sorted != NULL ? sym_static_id(name) : -1, v);
+  ivar_set(self, symtab != NULL ? symtab[name] : NULL, (symtab_sorted != NULL || symtab == NULL) ? sym_static_id(name) : -1, v);
 }
 #endif
 /* IVAR_LAYOUT: the same, at a site where the lowering expects the name in slot j of self's class's layout (a method of
