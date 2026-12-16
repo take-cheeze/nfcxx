@@ -9619,9 +9619,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_signal_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + blk + " @\"" +
            symbol_data(sh, name) + "\"))");
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
-  } else if (pathname_send) {
-    const CallArgs ca = emit_call_args(c, "pnargv" + pc, c.reg(a), a, n, 0);
-    c.line("(eval (call void &\"mrbbc_pathname_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" + symbol_data(sh, name) + "\"))");
   } else if (uri) {
     // encode_www_form's to_s of a key or a value may be the program's: the unwind check follows. Its keyword pairs are its
     // Hash, built in a slot (as merge's) and passed as the one argument (R[a+1], the first pair's key, is free then)
@@ -9640,6 +9637,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const CallArgs ca = emit_call_args(c, "uargv" + pc, c.reg(a), a, k != 0 ? 1 : n, 0);
     c.line("(eval (call void &\"mrbbc_uri_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" + symbol_data(sh, name) + "\"))");
     emit_unwind_check(c);
+  } else if (pathname_send) {
+    const CallArgs ca = emit_call_args(c, "pnargv" + pc, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_pathname_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" + symbol_data(sh, name) + "\"))");
   } else if (host) {
     // a stream's to_s of an argument may be the program's: the unwind check follows
     const CallArgs ca = emit_call_args(c, "hargv" + pc, c.reg(a), a, n, 0);

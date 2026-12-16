@@ -35027,6 +35027,10 @@ static void uri_object_send(MV *dst, const MV *u, const MV *args, long argc, con
 void mrbbc_uri_send(MV *dst, MV *argv, long argc, const char *name) {
   const MV *recv = &argv[0];
   int k;
+  if (is_pathname(recv)) {
+    mrbbc_pathname_send(dst, argv, argc, name);
+    return;
+  }
   if (tag_of(recv) == MRBBC_CLS && strncmp(cls_of(recv)->name, "URI", 3) == 0) uri_init();
   if (tag_of(recv) == MRBBC_CLS && uri_ready && cls_of(recv) == uri_cls[UC_URI]) {
     if (uri_module_send(dst, &argv[1], argc, name, 0)) return;
