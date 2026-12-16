@@ -22419,6 +22419,14 @@ void lower_accessor(Shared &sh, int id) {
   if (acc.second) {
     fn << "  (let %6 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
        << "  (eval (call void &\"" << sym_fn("mrbbc_setiv") << "\" %1 " << ivar << " %6))\n";
+    if (!g_rc_counts && (kV() == 4 || kV() == 8)) {
+      const std::string ty = kV() == 4 ? "int" : "long";
+      fn << "  (let %7 " << ty << " (load " << ty << " %6))\n"
+         << "  (store " << ty << " %0 %7)\n"
+         << "  (return (const int 0)))\n";
+      sh.functions += fn.str();
+      return;
+    }
   }
   fn << "  (eval (call void &\"" << sym_fn("mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n"
      << "  (return (const int 0)))\n";
