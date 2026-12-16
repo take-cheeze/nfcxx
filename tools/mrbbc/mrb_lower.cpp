@@ -23231,11 +23231,17 @@ namespace {
 void static_names_table(Shared &sh) {
   for (const std::string &name : sh.defined) symbol_data(sh, name);  // a def's name is a static name too
   for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
-  if (sh.symbols.empty()) return;
-  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes), n = sh.symbols.size();
+  std::vector<std::string> names;
+  for (const auto &entry : sh.symbols) {
+    // ivar/cvar names (@x, @@x) can never be method names in mrbbc_find_dyn.
+    if (!entry.first.empty() && entry.first[0] == '@') continue;
+    names.push_back(entry.second);
+  }
+  if (names.empty()) return;
+  const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes), n = names.size();
   sh.data << "(global \"mrbbc_static_names\" (const (array " << n << " (ptr char))) " << n * pb << " " << pb << " (static) (init";
   std::size_t k = 0;
-  for (const auto &entry : sh.symbols) sh.data << " (addr " << k++ * pb << " (ptr char) @\"" << entry.second << "\" 0)";
+  for (const std::string &sym : names) sh.data << " (addr " << k++ * pb << " (ptr char) @\"" << sym << "\" 0)";
   sh.data << "))\n";
   std::string &text = sh.functions;
   std::size_t body = text.find("(function \"mrb_irep_0\" ");
