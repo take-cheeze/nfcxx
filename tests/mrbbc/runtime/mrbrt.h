@@ -275,7 +275,8 @@ void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node);
 /* the opcodes of mrbbc_lit_run (the lowering's lit_run writes them) */
 enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL, MRBBC_LIT_TRUE, MRBBC_LIT_FALSE, MRBBC_LIT_STR,
        MRBBC_LIT_FSTR, MRBBC_LIT_MOVE, MRBBC_LIT_HASH, MRBBC_LIT_ARRAY, MRBBC_LIT_ARYPUSH, MRBBC_LIT_HASHADD,
-       MRBBC_LIT_SETCONST, MRBBC_LIT_SETCONST_OBJ, MRBBC_LIT_SETCONST_ROM, MRBBC_LIT_SETCONST_OBJ_ROM };
+       MRBBC_LIT_SETCONST, MRBBC_LIT_SETCONST_OBJ, MRBBC_LIT_SETCONST_ROM, MRBBC_LIT_SETCONST_OBJ_ROM,
+       MRBBC_LIT_CSLOT /* the constant slot (mrbbc_cslot_set) of the SETCONST before */ };
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp);
 void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
@@ -407,6 +408,14 @@ void mrbbc_object_class(MV *dst);
 void mrbbc_getconst(MV *dst, const char *name);
 /* A constant read in a lexical scope ("Outer::Inner", "" at the top level), innermost first, then as mrbbc_getconst. */
 void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name);
+/* STATIC_CONST (the lowering's --static-const): the slots of the constants the program defines (mrbbc_cslots_init, n of them,
+ * zeroed), a CLASS, MODULE or SETCONST writing its constant's (mrbbc_cslot_set), and the reads of a slot (mrbbc_getconst_ds
+ * in a lexical scope, _ds0 at the top level): a slot with no value takes the read through mrbbc_getconst_lex or mrbbc_getconst. */
+void mrbbc_cslots_init(MV *slots, int n);
+void mrbbc_cslot_set(int slot, const MV *val);
+void mrbbc_getconst_ds(MV *dst, int slot, const char *scope, const char *name);
+void mrbbc_getconst_ds0(MV *dst, int slot, const char *name);
+void mrbbc_getmcnst_ds(MV *dst, int slot, const char *name); /* GETMCNST of a constant the program proves is the slot's */
 void mrbbc_setconst_lex(const char *scope, const char *name, const MV *val);
 void mrbbc_alloc(MV *dst, const MV *cls);
 /* Regexp.compile (the form a regex literal is compiled to): the receiver must be the builtin Regexp, else NoMethodError. */
@@ -777,6 +786,9 @@ void mrbbc_ivl_static(const MV *cls, const char *const *names, long n);
 void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n);
 void mrbbc_getconst_i(MV *dst, int name);
 void mrbbc_getconst_lex_i(MV *dst, int scope, int name);
+void mrbbc_getconst_ds_i(MV *dst, int slot, int scope, int name);
+void mrbbc_getconst_ds0_i(MV *dst, int slot, int name);
+void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name);
 void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name);
 void mrbbc_setconst_i(const MV *target, int name, const MV *val);
 void mrbbc_setmcnst_i(const MV *target, int name, const MV *val);
