@@ -23289,8 +23289,11 @@ void static_names_table(Shared &sh) {
   for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
   std::vector<std::string> names;
   for (const auto &entry : sh.symbols) {
-    // ivar/cvar names (@x, @@x) can never be method names in mrbbc_find_dyn.
+    // ivar/cvar names (@x, @@x) and strings with "::" or whitespace/slashes can never be method names in mrbbc_find_dyn.
     if (!entry.first.empty() && entry.first[0] == '@') continue;
+    if (entry.first.find("::") != std::string::npos ||
+        entry.first.find_first_of(" \t\r\n/\\") != std::string::npos)
+      continue;
     names.push_back(entry.second);
   }
   if (names.empty()) return;
