@@ -6,7 +6,9 @@
 ;
 ; std::vector<T> (_ZNSt6vectorI / _ZNKSt6vectorI for the const members). The elements are memory the vector owns:
 ; operator[], at, front, back and data return an owned pointer, valid while the loan of the vector lasts (a push_back
-; through another loan of it conflicts). A constructor initializes the object, the destructor and the mutators take it
+; through another loan of it conflicts). operator[] and at (index N) and front (elem 0) say which element they return, so
+; references to provably different elements of one container are live together (docs/notes/pathb-borrowck.md, "Disjoint
+; element references"). A constructor initializes the object, the destructor and the mutators take it
 ; exclusively, an observer reads it. push_back of an element is described for a scalar element only (see the rule for
 ; arguments after the first): the vector keeps a copy, which must hold no pointer.
 (system-effects "_ZNSt6vectorI" "EC1Ev" (returns) (nothrow) (args init))
@@ -25,12 +27,12 @@
 (system-effects "_ZNSt6vectorI" "E12emplace_backIJRK" (returns (owned 0 exclusive)) (may-throw) (args write copy))
 (system-effects "_ZNSt6vectorI" "E12emplace_backIJR" (returns (owned 0 exclusive)) (may-throw) (args write copy))
 (system-effects "_ZNSt6vectorI" "E12emplace_backIJ" (returns (owned 0 exclusive)) (may-throw) (args write move))
-(system-effects "_ZNKSt6vectorI" "EixEm" (returns (owned 0 shared)) (nothrow) (args read value))
-(system-effects "_ZNSt6vectorI" "EixEm" (returns (owned 0 exclusive)) (nothrow) (args write value))
-(system-effects "_ZNKSt6vectorI" "E2atEm" (returns (owned 0 shared)) (may-throw) (args read value))
-(system-effects "_ZNSt6vectorI" "E2atEm" (returns (owned 0 exclusive)) (may-throw) (args write value))
-(system-effects "_ZNKSt6vectorI" "E5frontEv" (returns (owned 0 shared)) (nothrow) (args read))
-(system-effects "_ZNSt6vectorI" "E5frontEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZNKSt6vectorI" "EixEm" (returns (owned 0 shared (index 1))) (nothrow) (args read value))
+(system-effects "_ZNSt6vectorI" "EixEm" (returns (owned 0 exclusive (index 1))) (nothrow) (args write value))
+(system-effects "_ZNKSt6vectorI" "E2atEm" (returns (owned 0 shared (index 1))) (may-throw) (args read value))
+(system-effects "_ZNSt6vectorI" "E2atEm" (returns (owned 0 exclusive (index 1))) (may-throw) (args write value))
+(system-effects "_ZNKSt6vectorI" "E5frontEv" (returns (owned 0 shared (elem 0))) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E5frontEv" (returns (owned 0 exclusive (elem 0))) (nothrow) (args write))
 (system-effects "_ZNKSt6vectorI" "E4backEv" (returns (owned 0 shared)) (nothrow) (args read))
 (system-effects "_ZNSt6vectorI" "E4backEv" (returns (owned 0 exclusive)) (nothrow) (args write))
 (system-effects "_ZNKSt6vectorI" "E4dataEv" (returns (owned 0 shared)) (nothrow) (args read))
@@ -138,12 +140,12 @@
 (system-effects "_ZNSt5dequeI" "E13emplace_frontIJRK" (returns (owned 0 exclusive)) (may-throw) (args write copy))
 (system-effects "_ZNSt5dequeI" "E13emplace_frontIJR" (returns (owned 0 exclusive)) (may-throw) (args write copy))
 (system-effects "_ZNSt5dequeI" "E13emplace_frontIJ" (returns (owned 0 exclusive)) (may-throw) (args write move))
-(system-effects "_ZNKSt5dequeI" "EixEm" (returns (owned 0 shared)) (nothrow) (args read value))
-(system-effects "_ZNSt5dequeI" "EixEm" (returns (owned 0 exclusive)) (nothrow) (args write value))
-(system-effects "_ZNKSt5dequeI" "E2atEm" (returns (owned 0 shared)) (may-throw) (args read value))
-(system-effects "_ZNSt5dequeI" "E2atEm" (returns (owned 0 exclusive)) (may-throw) (args write value))
-(system-effects "_ZNKSt5dequeI" "E5frontEv" (returns (owned 0 shared)) (nothrow) (args read))
-(system-effects "_ZNSt5dequeI" "E5frontEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZNKSt5dequeI" "EixEm" (returns (owned 0 shared (index 1))) (nothrow) (args read value))
+(system-effects "_ZNSt5dequeI" "EixEm" (returns (owned 0 exclusive (index 1))) (nothrow) (args write value))
+(system-effects "_ZNKSt5dequeI" "E2atEm" (returns (owned 0 shared (index 1))) (may-throw) (args read value))
+(system-effects "_ZNSt5dequeI" "E2atEm" (returns (owned 0 exclusive (index 1))) (may-throw) (args write value))
+(system-effects "_ZNKSt5dequeI" "E5frontEv" (returns (owned 0 shared (elem 0))) (nothrow) (args read))
+(system-effects "_ZNSt5dequeI" "E5frontEv" (returns (owned 0 exclusive (elem 0))) (nothrow) (args write))
 (system-effects "_ZNKSt5dequeI" "E4backEv" (returns (owned 0 shared)) (nothrow) (args read))
 (system-effects "_ZNSt5dequeI" "E4backEv" (returns (owned 0 exclusive)) (nothrow) (args write))
 (system-effects "_ZNKSt5dequeI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") read))
