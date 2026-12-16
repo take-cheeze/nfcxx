@@ -1,9 +1,13 @@
 /* The collector's test (tests/mrbbc/runtime/run.sh): objects that die in a loop are swept and the count drops after a
  * collection; with the threshold at 1 the count stays small; and the live objects survive (an array's elements, a hash's
  * values, an instance's instance variables). It runs under mrbbc_run, as the program does. */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "mrbrt.h"
 
@@ -234,6 +238,74 @@ static void owned_frames(void) {
   mrbbc_gc_leave(&gf);
 }
 
+#if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
+/* The conservative pool returns a chunk whose cells are all free to malloc after a collection: a burst of small objects
+ * grows the malloc'd bytes, and once only the first tenth survives the heap falls back toward the survivors, which still read
+ * back whole. (The chunks are the pool's, so only the glibc total is a view of them.) */
+static size_t heap_bytes(void) { return mallinfo2().uordblks; }
+
+/* overwrites the dead stack below the caller, where a finished call's pointers would be read as roots */
+static void __attribute__((noinline)) scrub_stack(void) {
+  volatile char pad[32 * 1024];
+  size_t i;
+  for (i = 0; i < sizeof pad; i += 8) pad[i] = 0;
+}
+
+static void __attribute__((noinline)) fill_strings(MV *dst, MV *keep, long n) {
+  MV str = MRBBC_NIL_INIT;
+  long i;
+  for (i = 0; i < n; i++) {
+    item_str(&str, i);
+    mrbbc_ary_push(dst, &str);
+    if (i < n / 10) mrbbc_ary_push(keep, &str);
+  }
+}
+
+static void pool_release(void) {
+  MV fr[3], val = MRBBC_NIL_INIT;
+  MrbbcGCFrame gf;
+  size_t base, grown, shrunk;
+  long i, bad = 0;
+  mrbbc_gc_enter(&gf, fr, 3);
+  mrbbc_gc_set_threshold(1L << 30);
+  mrbbc_gc_collect();
+  base = heap_bytes();
+  mrbbc_ary_new(&fr[0], 0);
+  mrbbc_ary_new(&fr[1], 0);
+  fill_strings(&fr[0], &fr[1], 4000);
+  grown = heap_bytes();
+  check(grown > base + 64 * 1024, "the burst of strings grows the heap", (long)(grown - base));
+  mrbbc_gc_collect();
+  grown = heap_bytes();
+  scrub_stack();
+  mrbbc_ary_new(&fr[0], 0); /* drop the last nine in ten, which nothing else holds */
+  mrbbc_gc_collect();
+  shrunk = heap_bytes();
+  check(shrunk + 32 * 1024 < grown, "emptied pool chunks go back to malloc", (long)shrunk - (long)grown);
+  check(shrunk < base + (size_t)(grown - base) / 2, "the heap falls back toward the survivors", (long)shrunk - (long)base);
+  for (i = 0; i < mrbbc_ary_len(&fr[1]); i++) {
+    char want[32];
+    mrbbc_aref(&val, &fr[1], i);
+    snprintf(want, sizeof want, "item%ld", i);
+    bad += strcmp(mrbbc_str_cstr_inplace(&val), want) != 0;
+  }
+  check(bad == 0 && mrbbc_ary_len(&fr[1]) == 400, "the survivors read back whole", bad);
+  /* the freed chunks' addresses are not found by a later scan, and the pool still allocates */
+  mrbbc_ary_new(&fr[2], 0);
+  fill_strings(&fr[2], &fr[1], 2000);
+  mrbbc_gc_collect();
+  for (i = 0; i < 2000; i++) {
+    char want[32];
+    mrbbc_aref(&val, &fr[2], i);
+    snprintf(want, sizeof want, "item%ld", i);
+    bad += strcmp(mrbbc_str_cstr_inplace(&val), want) != 0;
+  }
+  check(bad == 0, "strings made after the release read back whole", bad);
+  mrbbc_gc_set_threshold(0);
+  mrbbc_gc_leave(&gf);
+}
+#endif
+
 static void body(MV *ret) {
   MV fr[10];
   MrbbcGCFrame gf;
@@ -356,6 +428,9 @@ static void body(MV *ret) {
 
   ivar_order();
   ivar_static_order();
+#if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
+  pool_release();
+#endif
 
 #if !MRBBC_GC_CONSERVATIVE && !(defined(MRBBC_RC_COUNTING) && MRBBC_RC_COUNTING)
   /* the natives' arena (mrbbc_arena_keep): a value only a C local holds survives collections until the arena is restored */
