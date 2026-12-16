@@ -232,6 +232,7 @@ static int value_frozen(const MV *v);
 static void freeze_object(const MV *v);
 
 static void str_reserve(MStr *s, size_t need);
+static MV str_part(const MStr *s, long off, long n);
 /* The names CRuby 4.0 puts in encoding error messages: a conversion names BINARY as ASCII-8BIT, an incompatibility as
  * "BINARY (ASCII-8BIT)". */
 RT_SHARED const char *enc_conv_name(unsigned char enc) {
@@ -1333,15 +1334,30 @@ static MV sym_string(const MV *v) {
 }
 
 
+/* STR_VIEW: a String that shares the bytes of another String's buffer. It is borrowed (cap 0, so every write copies the
+ * bytes first: str_unshare) and tagged by the header's multi bit (unused for a String otherwise); ascii_len holds the
+ * owner (an MStr that owns the buffer, never given to a program) for the collector to keep alive (traverse). A heap String
+ * becomes the view of a fresh owner when it is first sliced (str_part). Not with reference counting, or MMTk, which would
+ * have to count or trace that edge. */
+#if !MRBBC_RC_FREEING && !MRBBC_GC_MMTK && !RC_VERIFY_ON && !RC_COUNT_ON
+#define STR_VIEW_ON 1
+#else
+#define STR_VIEW_ON 0
+#endif
+#define STR_VIEW_MIN 128  /* a shorter slice is copied: a view of a String that is then appended to copies the whole String */
+typedef char str_view_word_check[sizeof(long) >= sizeof(void *) ? 1 : -1];
+static inline int str_is_view(const MStr *s) { return STR_VIEW_ON && HDR(s)->kind == GC_STR && HDR(s)->multi == 1; }
+static inline MStr *str_view_owner(const MStr *s) { return (MStr *)(uintptr_t)s->ascii_len; }
+
 /* whether every byte of the String is ASCII (the bytes of any encoding here are ASCII-compatible); a yes is cached in the
  * String (MStr.ascii_len) until it changes */
 static int str_ascii_only(const MStr *s) {
   long k;
   if (s->len == 0) return 1; /* (with no write: a static String's cache is set already, and cannot be written) */
-  if (s->ascii_len == s->len) return 1;
+  if (!str_is_view(s) && s->ascii_len == s->len) return 1;
   for (k = 0; k < s->len; k++)
     if ((unsigned char)s->p[k] >= 0x80) return 0;
-  ((MStr *)s)->ascii_len = s->len;
+  if (!str_is_view(s)) ((MStr *)s)->ascii_len = s->len;  /* (a view keeps its owner there) */
   return 1;
 }
 
@@ -6399,6 +6415,8 @@ static void str_unshare(MStr *s) {
   s->p = p;
   gc_grow(s, (size_t)s->len + 1);
   s->cap = (size_t)s->len + 1;
+  if (str_is_view(s)) HDR(s)->multi = 0;
+  s->ascii_len = 0;  /* (a view's owner was kept there) */
 }
 
 RT_SHARED void check_mutable(const MV *v) {
@@ -8594,7 +8612,7 @@ void mrbbc_acc_fn(MV *dst, const MV *recv, const MV *args, long argc, int which)
       for (; at < t->len && chars < start + count; chars++) at += utf8_step(t->p + at, t->p + t->len);
       to = at;
     }
-    rc_fput(dst, new_str_enc(t->enc, t->p + from, to - from));
+    rc_fput(dst, str_part(t, from, to - from));
     return;
   }
   if (which == MRBBC_A_SLICE && argc == 2 && tag_of(recv) == MRBBC_STR && tag_of(&args[0]) == MRBBC_REGEXP) {
@@ -10920,7 +10938,7 @@ static void range_slice(MV *dst, const MV *recv, const MV *index) {
       else if (!range->exclude) end++;
     }
     if (end < first) end = first;
-    if (tag_of(&roots[0]) == MRBBC_STR) mv_fstore(&roots[2], new_str_enc(str_of(&roots[0])->enc, str_of(&roots[0])->p + first, (long)(end - first)));
+    if (tag_of(&roots[0]) == MRBBC_STR) mv_fstore(&roots[2], str_part(str_of(&roots[0]), (long)first, (long)(end - first)));
     else {
       rc_fput(&roots[2], new_ary_value((long)(end - first)));
       for (i = (long)first; i < end; i++) mrbbc_ary_push(&roots[2], &ary_of(&roots[0])->items[i]);
@@ -11258,7 +11276,7 @@ void mrbbc_strcat(MV *dst, const MV *src) {
     MStr *s = str_of(dst);
     if (is_str(src)) {
       const MStr *o = str_of(src);
-      strcat_bytes(s, o->p, o->len, o->enc, o->enc == s->enc || (o->len > 0 && o->ascii_len == o->len));
+      strcat_bytes(s, o->p, o->len, o->enc, o->enc == s->enc || (o->len > 0 && !str_is_view(o) && o->ascii_len == o->len));
       return;
     }
     switch (tag_of(src)) {
@@ -14029,7 +14047,37 @@ void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const M
 /* n bytes of s from off, tagged as s: a slice of a borrowed String borrows the same bytes (they never change or go away),
  * unless it is short enough for an inline String, which costs less than the borrowed one's own record */
 static MV str_part(const MStr *s, long off, long n) {
-  if (str_borrowed(s) && n >= MRBBC_STR_INLINE) {
+#if STR_VIEW_ON
+  if (n >= STR_VIEW_MIN && (str_is_view(s) || (!str_borrowed(s) && s->p != s->inline_buf && !HDR(s)->stack))) {
+    MV v = new_str_static_value(s->p + off, n);  /* the view first: the owner's allocation may collect */
+    int mark = gc_protect(&v);
+    MStr *view = str_of(&v), *parent = (MStr *)s;
+    HDR(view)->multi = 1;
+    view->ascii_len = 0;
+    view->enc = s->enc;
+    if (!str_is_view(s)) {
+      /* the parent gives its buffer to a new owner and becomes a view of it */
+      MStr *owner = gc_alloc_dirty(GC_STR, sizeof(MStr));
+      owner->enc = s->enc;
+      owner->ascii_len = 0;
+      owner->cap = parent->cap;
+      owner->p = parent->p;
+      owner->len = parent->len;
+      HDR(owner)->multi = 0;
+      if (HDR(parent)->size >= parent->cap) {  /* (the buffer's bytes count for its owner now) */
+        HDR(owner)->size += (uint32_t)parent->cap;
+        HDR(parent)->size -= (uint32_t)parent->cap;
+      }
+      parent->cap = 0;
+      parent->ascii_len = (long)(uintptr_t)owner;
+      HDR(parent)->multi = 1;
+    }
+    view->ascii_len = (long)(uintptr_t)str_view_owner(s);
+    gc_unprotect(mark);
+    return v;
+  }
+#endif
+  if (str_borrowed(s) && !str_is_view(s) && n >= MRBBC_STR_INLINE) {
     MV v = new_str_static_value(s->p + off, n);
     str_of(&v)->enc = s->enc;
     return v;
@@ -24731,13 +24779,13 @@ static void borrowed_cb(GCHdr *h, void *p) {
   const BorrowedWalk *w = p;
   if (h->kind == GC_STR) {
     const MStr *s = (const MStr *)(void *)(h + 1);
-    if (str_borrowed(s) && w->str != NULL) w->str(s->p, s->len, w->ctx);
+    if (str_borrowed(s) && !str_is_view(s) && w->str != NULL) w->str(s->p, s->len, w->ctx);
   } else if (h->kind == GC_FOREIGN && w->foreign != NULL) {
     const MForeign *f = (const MForeign *)(void *)(h + 1);
     if (f->domain == w->domain) w->foreign(f->data, w->ctx);
   }
 }
-int mrbbc_str_borrowed(const MV *v) { return tag_of(v) == MRBBC_STR && str_borrowed(str_of(v)); }
+int mrbbc_str_borrowed(const MV *v) { return tag_of(v) == MRBBC_STR && str_borrowed(str_of(v)) && !str_is_view(str_of(v)); }
 
 void mrbbc_each_borrowed(void (*str)(const char *, long, void *), const void *domain, void (*foreign)(void *, void *),
                          void *ctx) {
@@ -25735,6 +25783,9 @@ static void traverse(const void *p) {
       break;
     }
     case GC_MATCH: mark_value(&((const MMatch *)p)->str); break;
+    case GC_STR:
+      if (str_is_view(p)) mark_obj(str_view_owner(p));
+      break;
     default: break;  /* a string, a Regexp or a boxed integer: its bytes are all of it */
   }
 }

@@ -61,6 +61,8 @@ cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/weak_test" "$rt/weak_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 # borrowed Strings (str_borrow_test.c): mrbbc_str_new_static's bytes in place, borrowed slices, a copy before a change, the walk of the live borrows
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/str_borrow_test" "$rt/str_borrow_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
+# String views (str_view_test.c): a long slice shares the parent's bytes; a write on either side copies first
+cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/str_view_test" "$rt/str_view_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 # the reference-count verifier (rc_test.c): a runtime built with MRBBC_RC_VERIFY=1 checks the counts of Hash and object
 # values against the heap edges of each collection; it covers the walking pool with value size 8 only
 if [ "${MRBBC_VALUE:-8}" = 8 ]; then
@@ -135,6 +137,14 @@ if ! got=$("$work/str_borrow_test" 2>&1); then
 else
   echo "$got"
 fi
+for th in "" 1; do
+  if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/str_view_test" 2>&1); then
+    echo "FAIL str_view_test (threshold ${th:-default}): $got"
+    fail=1
+  else
+    echo "$got (threshold ${th:-default})"
+  fi
+done
 # WeakRef (weak_test.c): the references see their objects collected, and the strong ones hold immediates (docs/notes/mrbbc-weakref.md)
 for th in "" 1; do
   label=${th:-default}
