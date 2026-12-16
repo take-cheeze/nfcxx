@@ -83,6 +83,7 @@ struct LowerOptions {
   // --closed-consts: the closed world's constants are resolved when lowering (an Integer, nil, true or false constant is inlined, a
   // class or a value is one global its definition writes), with no lookup, no check and no cache; word layouts only
   bool closed_consts = false;
+  std::string closed_host;    // --closed-host=FILE: the host's constants (set before RPG2k#initialize runs), read once at its start
   std::string closed_native;  // --closed-native=FILE: the core and host constants (one per line) read once at the start of the program
   std::string static_const_only;  // --static-const-only=FILE: only the constants it lists (full names, one per line) get a slot
   std::string static_const_list;  // --static-const-list=FILE

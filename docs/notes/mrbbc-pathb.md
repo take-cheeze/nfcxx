@@ -4606,10 +4606,13 @@ class or module (only `class`/`module` define it) and any other single assignmen
 writes and the read loads, with no check and no cache. A definition counts only when each of its sites is in the main program or a
 class body that runs once, unconditionally; a read in such a body must come after the first definition in the load order (a
 read in a method or a block is assumed to run after the load). A read that cannot be shown stays a lookup, and raises NameError
-where it did: the names the program defines at a place not known (`A::B = v`, `class << x`), assigns twice, defines in a
-block, native and host constants (`--closed-native=FILE` lists those that exist at the start: each is read once there), and every
-`A::B` in a program that calls `private_constant`. A program that calls `const_set`, `remove_const`, `const_get`, `autoload` or
-`eval`, or defines `const_missing`, has no closed constants. `--static-const-report` counts the reads by outcome and lists the
+where it did: a name assigned twice or defined in a block, a read while loading of a host constant, and every `A::B` in a program
+that calls `private_constant`. A core or host constant that exists at the start is read once there into a global
+(`--closed-native=FILE`, "NAME" or "NAME PATH" such as `Rect RGSS::Rect`; the members of those and of the program's classes the
+program does not define are too); the host's constants set before the entry runs (`--closed-host=FILE`) are read once at the start
+of `RPG2k#initialize`. A constant of a `class << x` body is `Outer::<<::NAME` and read in its scopes. A program that calls
+`const_set`, `remove_const`, `const_get`, `autoload` or `eval`, or defines `const_missing`, has no closed constants.
+`--static-const-report` counts the reads by outcome and lists the
 names that stay lookups. Not valid where a read before an `include` or a definition in a method must raise.
 
 ### Super
