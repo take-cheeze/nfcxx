@@ -2869,9 +2869,12 @@ static int const_rom_link(MClass *c, MV *val, long k);
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp) {
   for (;;) {
     const int op = *code++;
-    MV *d = &r[code[0]];
-    const MV old = *d;  /* (a register: what an op writes over is released after it) */
+    MV *d;
+    MV old;
     long i, n;
+    if (op == MRBBC_LIT_END) return;
+    d = &r[code[0]];
+    old = *d;  /* (a register: what an op writes over is released after it) */
     switch (op) {
       case MRBBC_LIT_END: return;
       case MRBBC_LIT_SYM: mrbbc_sym(d, names[code[1] | code[2] << 8]); code += 3; break;
@@ -30790,6 +30793,38 @@ static const char *cvar_name(const MV *name, char *buf, size_t size) {
 
 /* class_variables: the names (Symbols) of c's class variables, then (inherit) its superclasses', each once, in the order they
  * were set (the ivar lists hold the newest first) */
+static void const_names(MV *dst, MClass *c, int inherit) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 2);
+  rc_fput(&roots[0], new_ary_value(4));
+  for (; c != NULL; c = inherit ? c->super : NULL) {
+    MConst *e;
+    long start = ary_of(&roots[0])->len, i, j;
+    for (e = c->consts; e != NULL; e = e->next) {
+      int seen = 0;
+      const char *nm;
+      MV sv;
+      long esym;
+      if (e->priv) continue;
+      esym = const_sym(e);
+      sv = sym_value(esym);
+      nm = sym_of(&sv);
+      for (i = 0; i < start && !seen; i++) seen = strcmp(sym_of(&ary_of(&roots[0])->items[i]), nm) == 0;
+      if (seen) continue;
+      rc_fput(&roots[1], sym_value(esym));
+      mrbbc_ary_push(&roots[0], &roots[1]);
+    }
+    for (i = start, j = ary_of(&roots[0])->len - 1; i < j; i++, j--) {
+      MV t = ary_of(&roots[0])->items[i];
+      rc_set_item(&ary_of(&roots[0])->items[i], ary_of(&roots[0])->items[j]);
+      rc_set_item(&ary_of(&roots[0])->items[j], t);
+    }
+  }
+  rc_fput(dst, roots[0]);
+  mrbbc_gc_leave(&frame);
+}
+
 static void cvar_names(MV *dst, MClass *c, int inherit) {
   MV roots[2];
   MrbbcGCFrame frame;
@@ -31049,6 +31084,11 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       if (tag_of(recv) != MRBBC_CLS) no_method("class_variables", recv);
       arity_range(nargs, 0, 1);
       cvar_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]));
+      return;
+    case MRBBC_CX_CONSTANTS:
+      if (tag_of(recv) != MRBBC_CLS) no_method("constants", recv);
+      arity_range(nargs, 0, 1);
+      const_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]));
       return;
     case MRBBC_CX_CONST_SET: {
       /* const_set(name, value) of a class or module: a constant name (an upper-case letter first, then an identifier),
