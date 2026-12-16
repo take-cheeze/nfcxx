@@ -1611,16 +1611,28 @@ static void go_child_print_stderr(const char* mode, int status, const std::strin
   if (lines.empty()) std::printf("    (no output)\n");
 }
 
+// True when libasan is loaded into this process (the build is -fsanitize=address). Not a macro test: nfcxx preprocesses with its
+// own front end, which does not define __SANITIZE_ADDRESS__, and only gcc sees the instrumented C.
+static bool under_asan() {
+  static const bool asan = [] {
+    std::ifstream maps("/proc/self/maps");
+    for (std::string line; std::getline(maps, line);)
+      if (line.find("libasan") != std::string::npos) return true;
+    return false;
+  }();
+  return asan;
+}
+
 // Runs the child of `mode` and returns its exit status. `expected` says whether a status is the one the mode is meant to end
 // with (0 for every mode but afterfunc, which exits by design with the runtime's fatal panic: 2, or 128 + SIGABRT). When it is
 // not, the last lines of the child's stderr are printed, so a failed check says what the child died of.
 //
 // Under -fsanitize=address a child can die of libasan itself: the Go runtime starts its threads through cgo while the
-// sanitizer's thread registry is being updated, and gcc 13's libasan races (a `CHECK failed: sanitizer_thread_registry.cpp` or
-// `sanitizer_common.h` abort, or a crash in the registry that prints nothing). About one child in a thousand, whatever the mode;
-// tests/poly/asan-go.sh retries the same race for the host itself. Such a death is retried, up to three runs in all, and only
-// then: a child that a sanitizer reported on ("ERROR: AddressSanitizer", "ERROR: LeakSanitizer": a finding in the code under
-// test) or one that died any other way is not.
+// sanitizer's thread registry is being updated, and gcc 13's libasan races (an `AddressSanitizer: CHECK failed:` abort in
+// sanitizer_thread_registry.cpp or sanitizer_common.h, or a crash in the registry that prints nothing). About one child in a
+// thousand, whatever the mode; tests/poly/asan-go.sh retries the same race for the host itself. Such a death is retried, up to
+// three runs in all, and only then: a child that a sanitizer reported on ("ERROR: AddressSanitizer", "ERROR: LeakSanitizer": a
+// finding in the code under test) or one that died any other way is not.
 static int go_child_status(const char* mode) {
   const bool by_design = std::string(mode) == "afterfunc";
   auto expected = [&](int status) { return by_design ? (status == 2 || status == 128 + SIGABRT) : status == 0; };
@@ -1629,16 +1641,12 @@ static int go_child_status(const char* mode) {
   for (int attempt = 1; attempt <= 3; attempt++) {
     status = go_child_once(mode, err);
     if (expected(status) || status < 0) break;
-#ifdef __SANITIZE_ADDRESS__
     const bool finding = err.find("ERROR: AddressSanitizer") != std::string::npos || err.find("ERROR: LeakSanitizer") != std::string::npos;
-    const bool libasan_race = !finding && (err.find("AddressSanitizer: CHECK failed") != std::string::npos ||
-                                           (err.empty() && status == 128 + SIGSEGV));
-    if (libasan_race && attempt < 3) {
-      std::printf("  go child \"%s\" died of libasan's thread-registry race (status %d): run %d of 3 again\n", mode, status, attempt);
-      continue;
-    }
-#endif
-    break;
+    const bool libasan_race = under_asan() && !finding &&
+                              (err.find("AddressSanitizer: CHECK failed: sanitizer_") != std::string::npos ||
+                               (err.empty() && status == 128 + SIGSEGV));
+    if (!libasan_race || attempt == 3) break;
+    std::printf("  go child \"%s\" died of libasan's thread-registry race (status %d): run %d of 3 again\n", mode, status, attempt + 1);
   }
   if (!expected(status)) go_child_print_stderr(mode, status, err);
   return status;
