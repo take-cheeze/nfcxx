@@ -22,9 +22,15 @@ for rb in "$here"/*.rb; do
   name=$(basename "$rb" .rb)
   "$MRBC" -o "$work/$name.rite" "$rb" > /dev/null 2>&1 || { echo "FAIL $name: mrbc_rb could not compile it"; fail=1; continue; }
   flags=$(cat "$here/$name.flags" 2> /dev/null || true)  # NAME.flags: more mrbbc_lower options
+  off=$(cat "$here/$name.off" 2> /dev/null || true)  # NAME.off: rules the lowering turns off
+  case ",$off," in
+    *,call_facts,*) flags="$flags --no-call-facts" ;;
+  esac
+  case ",$off," in
+    *,static_dynamic_sends,*) flags="$flags --no-static-dynamic-sends" ;;
+  esac
   # shellcheck disable=SC2086
-  off=$(cat "$here/$name.off" 2> /dev/null || true)  # NAME.off: rules the lowering turns off (MRBBC_LOWER_TEST_OFF)
-  if ! MRBBC_LOWER_TEST_OFF=$off "$work/mrbbc_lower" --report-facts $flags "$work/$name.rite" > "$work/$name.out" 2> "$work/$name.err"; then
+  if ! "$work/mrbbc_lower" --report-facts $flags "$work/$name.rite" > "$work/$name.out" 2> "$work/$name.err"; then
     echo "FAIL $name: --report-facts exited with an error"; cat "$work/$name.err"; fail=1; continue
   fi
   if ! diff -u "$here/$name.facts" "$work/$name.out"; then
