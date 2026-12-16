@@ -106,7 +106,7 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxPrivateInstanceMethods = 20, kCxDeconstruct = 21, kCxDeconstructKeys = 22,
               kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25,
               kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28,
-              kCxRemoveConst = 29;
+              kCxRemoveConst = 29, kCxConstants = 30;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -124,6 +124,7 @@ int core_extra_method(const std::string &name, unsigned n) {
   if (n == 2 && name == "class_variable_set") return kCxCvarSet;
   if (n == 1 && name == "class_variable_defined?") return kCxCvarDefined;
   if (n <= 1 && name == "class_variables") return kCxCvars;
+  if (n <= 1 && name == "constants") return kCxConstants;
   if (n == 2 && name == "const_set") return kCxConstSet;
   if (n == 1 && name == "remove_const") return kCxRemoveConst;
   if (n == 1 && name == "remove_instance_variable") return kCxRemoveIvar;
@@ -8546,7 +8547,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
   // push / append of one or more arguments (mrbbc_push pushes each in turn, so the array is the receiver of each push)
-  const bool push = !has_blk && k == 0 && n >= 1 && n <= 14 && (name == "push" || name == "append");
+  const bool push = !has_blk && n <= 14 && (k == 0 ? n >= 1 : !dispatch) && (name == "push" || name == "append");
   // include and extend of modules on the receiver (mrbbc_include; a splat too): the value is the receiver
   const bool include_call = !has_blk && k == 0 && n >= 1 && (name == "include" || name == "extend");
   int which = 0;
@@ -8926,7 +8927,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !round_half && !each_line && random_fn < 0 && !time_send && !proc_send && !uri) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && random_fn < 0 && !time_send && !proc_send && !uri) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice, values_at, concat, insert and product take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
                           send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
@@ -9087,6 +9088,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     for (unsigned i = 1; i <= n; ++i) {
       if (c.exact_arr_pc == in.pc) c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(a) + " " + c.reg(a + i) + "))");
       else c.line("(eval (call void &\"mrbbc_push\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + i) + "))");
+    }
+    if (k == 15) {
+      if (c.exact_arr_pc == in.pc) c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(a) + " " + c.reg(a + n + 1) + "))");
+      else c.line("(eval (call void &\"mrbbc_push\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + n + 1) + "))");
+    } else if (k > 0) {
+      const std::string h = "pushkw" + pc;
+      c.add_slot(h, kV());
+      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + h + "\" (const long " + num(k) + ")))");
+      for (unsigned i = 0; i < k; ++i) {
+        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + h + "\" " + c.reg(a + n + 1 + 2 * i) + " " +
+               c.reg(a + n + 1 + 2 * i + 1) + "))");
+      }
+      if (c.exact_arr_pc == in.pc) c.line("(eval (call void &\"mrbbc_ary_push\" " + c.reg(a) + " $\"" + h + "\"))");
+      else c.line("(eval (call void &\"mrbbc_push\" " + c.reg(a) + " " + c.reg(a) + " $\"" + h + "\"))");
     }
   } else if (reflect && name == "respond_to?") {
     // respond_to?(name) of R[a] (mrbbc_respond_to: CRuby's answer, false for a private or protected method)
@@ -10211,7 +10226,9 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   if (name == "message") return n == 0;
   // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
   const int extra = core_extra_method(name, n);
-  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxInstanceVariables) return true;
+  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxInstanceVariables ||
+      extra == kCxConstants)
+    return true;
   int which = 0;
   if (name == "encode" || name == "encode!") return n <= 2;
   if (str1_method(name, which)) return n == 1;
