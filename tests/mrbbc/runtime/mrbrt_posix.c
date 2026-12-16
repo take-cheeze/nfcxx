@@ -114,12 +114,22 @@ int mrbbc_uv_stat_times(const char *path, int follow, long long *size, int *kind
   if ((follow ? stat(path, &st) : lstat(path, &st)) != 0) return FAIL();
   *size = (long long)st.st_size;
   *kind = kind_of(st.st_mode);
+#ifdef __PSP__
+  /* newlib's struct stat has whole-second times only */
+  times[0] = (long long)st.st_atime;
+  times[1] = 0;
+  times[2] = (long long)st.st_mtime;
+  times[3] = 0;
+  times[4] = (long long)st.st_ctime;
+  times[5] = 0;
+#else
   times[0] = (long long)st.st_atim.tv_sec;
   times[1] = (long long)st.st_atim.tv_nsec;
   times[2] = (long long)st.st_mtim.tv_sec;
   times[3] = (long long)st.st_mtim.tv_nsec;
   times[4] = (long long)st.st_ctim.tv_sec;
   times[5] = (long long)st.st_ctim.tv_nsec;
+#endif
   if (meta != NULL) {
     meta[0] = (long long)st.st_dev;
     meta[1] = (long long)st.st_ino;
