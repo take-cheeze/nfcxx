@@ -24,6 +24,19 @@
 ; reported, as a use after free is not.
 (call-effects "fopen" (returns (ptr (struct "_IO_FILE")) (external)) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
 (call-effects "fclose" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+; Single-character and position calls on a stream (external memory, as fputc's): they read and write the library's hidden
+; buffer state only, take scalars, and return a scalar. getchar reads stdin. rewind and clearerr return nothing.
+(call-effects "fgetc" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "getc" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "getchar" (returns int) (nothrow) (noescape) (closed) (args))
+(call-effects "ungetc" (returns int) (nothrow) (noescape) (closed) (args (value int) (external void)))
+(call-effects "feof" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "ferror" (returns int) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "clearerr" (returns void) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "fseek" (returns int) (nothrow) (noescape) (closed) (args (external void) (value long) (value int)))
+(call-effects "ftell" (returns long) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "rewind" (returns void) (nothrow) (noescape) (closed) (args (external void)))
+(call-effects "fileno" (returns int) (nothrow) (noescape) (closed) (args (external void)))
 ; fread writes size * n bytes when it reads all n items, which it returns: (success arg 2) makes the counted-init hold
 ; only where the result equals n (a test fread(...) == n), elsewhere the bytes are as they were. fwrite reads exactly
 ; size * n bytes. (counted T K M) counts the product of arguments K and M.
@@ -148,3 +161,21 @@
 (call-effects "_ZNKSt14basic_ifstreamIcSt11char_traitsIcEE5rdbufEv" (returns (ptr (struct "_ZSt13basic_filebufIcSt11char_traitsIcEE")) (from-arg 0 0 exclusive)) (nothrow) (noescape) (closed) (args (write (struct "_ZSt14basic_ifstreamIcSt11char_traitsIcEE"))))
 (call-effects "_ZNSolsEPSt15basic_streambufIcSt11char_traitsIcEE" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (write (struct "_ZSt13basic_filebufIcSt11char_traitsIcEE"))))
 (call-effects "_ZNSt7__cxx1119basic_istringstreamIcSt11char_traitsIcESaIcEE3strEONS_12basic_stringIcS2_S3_EE" (returns void) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1119basic_istringstreamIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+; std::istreambuf_iterator<char> (docs/notes/pathb-borrowck.md, "C++ input and file streams"): a 16-byte value, the stream's
+; streambuf pointer at offset 0 and a cached character after it. The constructor from an std::istream& stores the stream's
+; buffer, which the stream owns, so the iterator holds an exclusive loan of the stream (the same source as rdbuf() of a file
+; stream, which also moves the position); the end iterator (the default constructor) holds no pointer. A copy keeps the
+; pointer (loaded). operator* and the comparisons read through the streambuf the pointer names, so they use the pointer (a
+; stream that ended, or was read through another loan since, is reported at the use); operator++ advances the same
+; iterator. All of them read or consume the stream's buffer, which the library owns and no checked frame holds, and may
+; throw (the stream's exceptions mask). The postfix operator++ returns a proxy and is refused. The range constructors of
+; std::string and std::vector that take two of them read both pointers at the call (an iterator pair is a use).
+(call-effects "_ZNSt19istreambuf_iteratorIcSt11char_traitsIcEEC1ERSi" (returns void (into 0 0 (owned 1 exclusive))) (nothrow) (noescape) (closed) (args (init (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE")) (write (struct "_ZSi"))))
+(call-effects "_ZNSt19istreambuf_iteratorIcSt11char_traitsIcEEC1Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))
+(call-effects "_ZNSt19istreambuf_iteratorIcSt11char_traitsIcEEC1ERKS2_" (returns void (into 0 0 (loaded 1 0))) (nothrow) (noescape) (closed) (args (init (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE")) (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))
+(call-effects "_ZNSt19istreambuf_iteratorIcSt11char_traitsIcEEED1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))
+(call-effects "_ZNKSt19istreambuf_iteratorIcSt11char_traitsIcEEdeEv" (returns char (uses 0 0)) (may-throw) (noescape) (closed) (args (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))
+(call-effects "_ZNSt19istreambuf_iteratorIcSt11char_traitsIcEEppEv" (returns (ptr (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (advance (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))
+(call-effects "_ZNKSt19istreambuf_iteratorIcSt11char_traitsIcEE5equalERKS2_" (returns bool (uses 0 0) (uses 1 0)) (may-throw) (noescape) (closed) (args (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE")) (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))
+(call-effects "_ZSteqIcSt11char_traitsIcEEbRKSt19istreambuf_iteratorIT_T0_ES7_" (returns bool (uses 0 0) (uses 1 0)) (may-throw) (noescape) (closed) (args (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE")) (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))
+(call-effects "_ZStneIcSt11char_traitsIcEEbRKSt19istreambuf_iteratorIT_T0_ES7_" (returns bool (uses 0 0) (uses 1 0)) (may-throw) (noescape) (closed) (args (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE")) (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))

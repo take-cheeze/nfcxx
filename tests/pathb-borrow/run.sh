@@ -1059,6 +1059,22 @@ for src in tests/pathb-borrow/fstreams/*.cpp; do
   echo "ok   $src (stream, string_view, function and libc contracts)"
   pass=$((pass + 1))
 done
+# Library contracts of the third batch (tests/pathb-borrow/library3/*.cpp): unique_ptr with a deleter, string and
+# istreambuf_iterator ranges, vector and string comparisons, std::filesystem::path and the libc process and stdio calls
+# (// EXIT: the exit status, // DIAG: a line of the output).
+for src in tests/pathb-borrow/library3/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (library contracts, third batch)"
+  pass=$((pass + 1))
+done
 for src in tests/pathb-borrow/heap/*.ir; do
   want=$(head -1 "${src%.ir}.expect")
   rc=0

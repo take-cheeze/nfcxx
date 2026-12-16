@@ -357,3 +357,73 @@
   (args (read "_ZSt8__detail19_Node_iterator_baseI") (read "_ZSt8__detail19_Node_iterator_baseI")))
 (system-effects "_ZNSt8__detailneRKNS_19_Node_iterator_baseI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
   (args (read "_ZSt8__detail19_Node_iterator_baseI") (read "_ZSt8__detail19_Node_iterator_baseI")))
+; std::filesystem::path (libstdc++'s __cxx11 path, 40 bytes: the pathname std::string at offset 0 and the component list, a
+; unique_ptr, at 32; docs/notes/pathb-borrowck.md, "std::filesystem"). A path is an object the caller owns whose constructors
+; initialize it (the component list starts empty), whose destructor and mutators take it exclusively, and whose observers read it.
+; Every conversion to or from a std::string copies the characters, so a path keeps nothing of its argument; only c_str() and
+; native() borrow from the path itself, as the string's c_str() does, so a pointer from them used after the path is mutated or
+; ends is reported. A function that returns a path or a string (parent_path, filename, extension, string, operator/,
+; current_path) builds it through the caller's leading buffer. The filesystem operations read the paths they are given, never
+; keep them, throw std::filesystem::error_code errors as filesystem_error, and touch only the file system, which no checked
+; frame holds. The overloads that take a std::error_code& (kept out: a local error_code is a struct the library writes), the
+; std::string_view and wide-character conversions, iteration over the components (begin/end) and the directory iterators are not
+; described and stay refused.
+(call-effects "_ZNSt10filesystem7__cxx114pathC1Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC1ERKS1_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC1EOS1_" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC1INSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES1_EERKT_NS1_6formatE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_char)))
+(call-effects "_ZNSt10filesystem7__cxx114pathC2Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC2ERKS1_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC2EOS1_" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC2INSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES1_EERKT_NS1_6formatE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_char)))
+(call-effects "_ZNSt10filesystem7__cxx114pathD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathaSERKS1_" (returns (ptr (struct "_ZNSt10filesystem7__cxx114pathE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathaSEOS1_" (returns (ptr (struct "_ZNSt10filesystem7__cxx114pathE")) (from-arg 0 0 exclusive)) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE")) (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathdVERKS1_" (returns (ptr (struct "_ZNSt10filesystem7__cxx114pathE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathdVINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEEERNSt9enable_ifIL_ZNS0_8__detail13__is_path_srcEES1_E4typeERKT_" (returns (ptr (struct "_ZNSt10filesystem7__cxx114pathE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt10filesystem7__cxx114path5clearEv" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx11dvERKNS0_4pathES3_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path11parent_pathEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path8filenameEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path9extensionEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path9root_pathEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path4stemEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path13relative_pathEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path9root_nameEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path14root_directoryEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path6stringEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path6stringIcSt11char_traitsIcESaIcEEENSt7__cxx1112basic_stringIT_T0_T1_EERKSA_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt10filesystem7__cxx114pathE")) (addr (struct "_ZSaIcE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path14generic_stringEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path5c_strEv" (returns (ptr (const char)) (owned 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path6nativeEv" (returns (ptr (const (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))) (from-arg 0 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path5emptyEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path11is_absoluteEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path11is_relativeEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path18has_root_directoryEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path13has_root_pathEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path8has_stemEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path12has_filenameEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path13has_extensionEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path15has_parent_pathEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path12has_root_nameEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path17has_relative_pathEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx11eqERKNS0_4pathES3_" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem6existsERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem12is_directoryERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem6removeERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem18create_directoriesERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem16create_directoryERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem15is_regular_fileERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem10is_symlinkERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem8is_emptyERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem9file_sizeERKNS_7__cxx114pathE" (returns unsigned_long) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem10remove_allERKNS_7__cxx114pathE" (returns unsigned_long) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem6renameERKNS_7__cxx114pathES3_" (returns void) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem9copy_fileERKNS_7__cxx114pathES3_NS_12copy_optionsE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE")) (value unsigned_short)))
+(call-effects "_ZNSt10filesystem12current_pathB5cxx11Ev" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE"))))
+; A path from a string literal (the template instance over char[N]): the characters are read to their NUL and copied.
+(system-effects "_ZNSt10filesystem7__cxx114pathC1IA" "S1_EERKT_NS1_6formatE" (returns) (may-throw) (args init cstr value))
+(system-effects "_ZNSt10filesystem7__cxx114pathC2IA" "S1_EERKT_NS1_6formatE" (returns) (may-throw) (args init cstr value))
+; path /= "literal" (the template instance over char[N]).
+(system-effects "_ZNSt10filesystem7__cxx114pathdVIA" "EERNSt9enable_if" (returns (from-arg 0 0 exclusive)) (may-throw) (args write cstr))

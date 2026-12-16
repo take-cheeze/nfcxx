@@ -75,6 +75,31 @@
 (system-effects "_ZNKSt6vectorI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
 (system-effects "_ZNKSt6vectorI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
 (system-effects "_ZNSt6vectorI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+; operator== and operator!= of two vectors (std::operator==<T, A>(const vector<T, A>&, const vector<T, A>&)): both vectors are
+; read, nothing is kept, and the element comparison runs (may-throw: an element's operator== may). Trust: the elements'
+; operator== is a comparison that keeps no pointer to its arguments (the std::less/std::hash trust of the associative
+; containers). operator<=> (which `<`, `<=`, `>` and `>=` use in C++20) returns a std::strong_ordering (a one-byte object, with no
+; pointer) through the caller's buffer, which it initializes.
+(system-effects "_ZSteqI" "EbRKSt6vectorIT_T0_E" (returns) (may-throw) (args (read "_ZSt6vectorI") (read "_ZSt6vectorI")))
+(system-effects "_ZStneI" "EbRKSt6vectorIT_T0_E" (returns) (may-throw) (args (read "_ZSt6vectorI") (read "_ZSt6vectorI")))
+(system-effects "_ZStssI" "ERKSt6vectorIS" (returns) (may-throw) (args init (read "_ZSt6vectorI") (read "_ZSt6vectorI")))
+; Algorithms over a pair of vector (or string) iterators, with no callback: sort, reverse, fill, find, accumulate and copy of
+; __normal_iterator ranges (docs/notes/pathb-borrowck.md, "Iterators"). The iterators are passed by value (byval): a range's two
+; pointers are used at the call (`uses`: an iterator of a vector that ended or was mutated through another loan is reported
+; there), the elements they reach are memory the vector owns, which the checker does not track, so sort, reverse, fill and copy
+; permute or write them without a local address getting in. find returns an iterator moved within the same elements (loaded),
+; and copy returns its output iterator the same way. fill's value and find's value are a `copy` and a `peek`: a filled value
+; holds no local address (a scalar, a std::string or a plain struct). Not described, so still refused: the comparator and
+; predicate overloads (sort(first, last, comp), find_if, count_if, transform, for_each: the callable is code with captures the
+; checker cannot see through), a range of raw pointers (std::copy(int*, int*, int*): its extent is not named), and
+; std::sort and std::reverse over deque or reverse iterators. Trust: the element type's operator<, operator== and assignment
+; keep no pointer to their arguments, as for the associative containers' comparators.
+(system-effects "_ZSt4sortIN9__gnu_cxx17__normal_iteratorI" "EEEvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZSt7reverseIN9__gnu_cxx17__normal_iteratorI" "EEEvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZSt4fillIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") copy))
+(system-effects "_ZSt4findIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") peek))
+(system-effects "_ZSt10accumulateIN9__gnu_cxx17__normal_iteratorI" "ET0_T_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") value))
+(system-effects "_ZSt4copyIN9__gnu_cxx17__normal_iteratorI" "ET0_T_S" (returns (into 0 0 (loaded 3 0)) (uses 1 0) (uses 2 0) (uses 3 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI")))
 ; std::deque<T> (_ZNSt5dequeI / _ZNKSt5dequeI). The elements live in separate chunks, so they are NOT contiguous, and a
 ; push at either end keeps the references to the elements but invalidates the iterators, while an insert or erase in the
 ; middle invalidates everything. The checker has no loan that says "references stay valid, iterators do not", so every
@@ -214,6 +239,21 @@
 ; unique_ptr(T *p): the object takes ownership of p, which must be external memory (a new expression's result), so a
 ; local's address cannot be handed to it. (C1/C2 of the template constructor whose parameter is the pointer, PS0_.)
 (system-effects "_ZNSt10unique_ptrI" "vEEPS" (returns) (nothrow) (args init external))
+; The rest of unique_ptr<T, D>, for any deleter: operator bool reads the object, reset(p) and release() take it exclusively
+; (reset deletes the old object through the deleter, release hands the pointer back as external memory, as get() does), and
+; the move constructor and move assignment move the pointer and the deleter between two objects of the class itself (move
+; mode), assignment returning the object. A converting move (from another unique_ptr<U, E>) is a different class, so the
+; template rule refuses it. The constructor from a pointer and a deleter (a function pointer or an empty functor, passed as an
+; rvalue) takes the pointer as external memory and keeps a copy of the deleter, which must be a function address or another
+; value holding no local address (copy mode: refused otherwise). The deleter runs only on the managed pointer, which is
+; external memory by the rule above, so it can reach no local of the frame.
+(system-effects "_ZNKSt10unique_ptrI" "EcvbEv" (returns) (nothrow) (args read))
+(system-effects "_ZNSt10unique_ptrI" "E5resetE" (returns) (nothrow) (args write external))
+(system-effects "_ZNSt10unique_ptrI" "E7releaseEv" (returns (external)) (nothrow) (args write))
+(system-effects "_ZNSt10unique_ptrI" "EC1EOS" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt10unique_ptrI" "EC2EOS" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt10unique_ptrI" "EaSEOS" (returns (from-arg 0 0 exclusive)) (nothrow) (args write move))
+(system-effects "_ZNSt10unique_ptrI" "NSt9enable_ifIXntsr3std19is_lvalue_referenceIT_EE5valueE" (returns) (nothrow) (args init external copy))
 
 ; std::initializer_list<T>: a pointer to the backing array (_M_array) and a length (_M_len), 16 bytes. begin() and end()
 ; return a pointer into the backing array, which lives as long as the list object it was made for: an owned source of
