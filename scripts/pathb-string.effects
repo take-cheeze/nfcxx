@@ -17,21 +17,21 @@
 ; libstdc++'s [[noreturn]] throwers. Each builds its exception from a copy of the string (not a pointer to it), so
 ; nothing it keeps aliases the argument. They throw, and touch the runtime's exception state, which the checker models
 ; only through the __cxa_* calls it recognizes. The closed promise is trusted for that state, as it is for those calls.
-(call-effects "_ZSt19__throw_logic_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
-(call-effects "_ZSt19__throw_range_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
-(call-effects "_ZSt20__throw_domain_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
-(call-effects "_ZSt20__throw_length_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
-(call-effects "_ZSt20__throw_out_of_rangePKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
-(call-effects "_ZSt21__throw_runtime_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
-(call-effects "_ZSt22__throw_overflow_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
-(call-effects "_ZSt23__throw_underflow_errorPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
-(call-effects "_ZSt24__throw_invalid_argumentPKc" (returns void) (may-throw) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt19__throw_logic_errorPKc" (returns void) (may-throw noreturn) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt19__throw_range_errorPKc" (returns void) (may-throw noreturn) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt20__throw_domain_errorPKc" (returns void) (may-throw noreturn) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt20__throw_length_errorPKc" (returns void) (may-throw noreturn) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt20__throw_out_of_rangePKc" (returns void) (may-throw noreturn) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt21__throw_runtime_errorPKc" (returns void) (may-throw noreturn) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt22__throw_overflow_errorPKc" (returns void) (may-throw noreturn) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt23__throw_underflow_errorPKc" (returns void) (may-throw noreturn) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt24__throw_invalid_argumentPKc" (returns void) (may-throw noreturn) (noescape) (closed) (args (cstr char)))
 ; libstdc++'s [[noreturn]] throwers without an argument: each builds its exception from nothing the caller passes,
 ; and throws it, with the same trust in the runtime's exception state as the throwers above.
-(call-effects "_ZSt17__throw_bad_allocv" (returns void) (may-throw) (noescape) (closed) (args))
-(call-effects "_ZSt16__throw_bad_castv" (returns void) (may-throw) (noescape) (closed) (args))
-(call-effects "_ZSt25__throw_bad_function_callv" (returns void) (may-throw) (noescape) (closed) (args))
-(call-effects "_ZSt28__throw_bad_array_new_lengthv" (returns void) (may-throw) (noescape) (closed) (args))
+(call-effects "_ZSt17__throw_bad_allocv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
+(call-effects "_ZSt16__throw_bad_castv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
+(call-effects "_ZSt25__throw_bad_function_callv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
+(call-effects "_ZSt28__throw_bad_array_new_lengthv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
 ; std::string's buffer pointer (libstdc++'s _M_data): the result points into memory the string owns, its inline buffer
 ; or its heap allocation, so it keeps the string borrowed and its accesses are not tracked (an owned source). The body
 ; returns the stored _M_dataplus._M_p, which the checker trusts to point there: that is libstdc++'s invariant.

@@ -78,7 +78,7 @@
 (call-effects "clock_gettime" (returns int) (nothrow) (noescape) (closed) (args (value int) (init (struct "timespec"))))
 ; exit ends the process after the atexit handlers and static destructors, which reach globals only (open): no caller
 ; frame is resumed, so nothing after the call is reached.
-(call-effects "exit" (returns void) (nothrow) (noescape) (open) (args (value int)))
+(call-effects "exit" (returns void) (nothrow noreturn) (noescape) (open) (args (value int)))
 ; time stores the time through its argument too, unless it is null: only external memory (or null) is accepted there.
 (call-effects "time" (returns long) (nothrow) (noescape) (closed) (args (external long)))
 ; A function-local static's guard (a global) taken and released around its one-time initialization.
@@ -151,4 +151,8 @@
 (call-effects "setenv" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (cstr char) (value int)))
 (call-effects "unsetenv" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
 ; _exit ends the process at once, with no handler or destructor: no caller frame is resumed.
-(call-effects "_exit" (returns void) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "_exit" (returns void) (nothrow noreturn) (noescape) (closed) (args (value int)))
+; abort and _Exit end the process at once; quick_exit runs the at_quick_exit handlers first (global state only, open).
+(call-effects "abort" (returns void) (nothrow noreturn) (noescape) (closed) (args))
+(call-effects "_Exit" (returns void) (nothrow noreturn) (noescape) (closed) (args (value int)))
+(call-effects "quick_exit" (returns void) (nothrow noreturn) (noescape) (open) (args (value int)))

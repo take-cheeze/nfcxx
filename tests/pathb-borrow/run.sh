@@ -1131,4 +1131,44 @@ scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$tmp/str-bad.ir" > "
 [ "$rc" = 3 ] && grep -Fq 'a string write holds unconditionally' "$tmp/out" || { echo "FAIL a counted-write-str with a success condition was accepted"; cat "$tmp/out"; exit 1; }
 echo "ok   a counted-write-str has no success condition"
 pass=$((pass + 1))
+# noreturn (docs/notes/pathb-borrowck.md, "noreturn"): a (noreturn) summary, declared or inferred from a body that no normal
+# return reaches, ends the path at a call; each fixture runs with summary inference and inferred loan ends.
+for src in tests/pathb-borrow/noreturn/*.ir; do
+  expected=${src%.ir}.expect
+  want=$(head -1 "$expected")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-summaries --infer-loan-ends "$src" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! diff -u <(tail -n +2 "$expected") "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    exit 1
+  fi
+  echo "ok   $src"
+  pass=$((pass + 1))
+done
+# The three parsers accept (nothrow noreturn) and reject other second words.
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  opt=--no-prune; [ "$emitter" != scripts/pathb-borrowck.rb ] || opt=--infer-loan-ends
+  scripts/mrb.rb "$emitter" $opt tests/pathb-borrow/noreturn/declared_ok.ir > "$tmp/out" 2>&1 || { echo "FAIL $emitter rejected (nothrow noreturn)"; cat "$tmp/out"; exit 1; }
+  rc=0
+  sed 's/(nothrow noreturn)/(nothrow never)/' tests/pathb-borrow/noreturn/declared_ok.ir > "$tmp/nr-bad.ir"
+  scripts/mrb.rb "$emitter" $opt "$tmp/nr-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" != 0 ] || { echo "FAIL $emitter accepted (nothrow never)"; exit 1; }
+  echo "ok   $emitter noreturn contract form"
+  pass=$((pass + 1))
+done
+# Lowered C++ with a [[noreturn]] helper (`fail`): the helper's summary is inferred noreturn, so the path after a call to it is
+# dead. EXIT and DIAG with --emitted-only (the std::string effects cover the helper, not the whole library).
+for src in tests/pathb-borrow/noreturn/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "$pattern" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    cat "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src"
+  pass=$((pass + 1))
+done
 echo "pass $pass fail 0"

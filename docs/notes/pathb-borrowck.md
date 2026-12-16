@@ -2055,6 +2055,46 @@ end to end with no annotations. `tests/pathb-borrow/contracts/aliases.cpp`
 passes `bump(second(&s))` through an implicit exclusive loan. A variant that writes `s.b` while it
 still holds the alias reports `loan-conflict`.
 
+## noreturn
+
+A call that never completes normally ends its path. The checker knows three kinds of such call:
+
+- The runtime's own: `__throw`, `__rethrow`, `__cxa_throw`, `__cxa_rethrow`, `std::terminate`, `__cxa_call_unexpected`
+  (the lists `EH_THROWS` and `EH_NORETURN`).
+- A callee whose summary carries `noreturn` as a second word of its throw form: `(nothrow noreturn)` or
+  `(may-throw noreturn)`. A declared contract says so for the libc functions that end the process (`exit`, `_exit`,
+  `_Exit`, `quick_exit`, `abort`: `scripts/pathb-libc.effects`) and for the `std::__throw_*` helpers
+  (`scripts/pathb-string.effects`, `may-throw noreturn`). The three parsers (`scripts/pathb-borrowck.rb`,
+  `scripts/pathb-qbe-emit.rb`, `tests/mruby/oracle/pathb-qbe-emit.rb`) accept the form and no other second word.
+- A first-party function whose inferred summary carries it. `--infer-summaries` marks a candidate that verifies
+  `noreturn` when no `return` statement of the body is reachable: every path ends in a call of the first two kinds, in
+  `(unreachable)`, or in a loop that never exits. `FnLower::fail`-style helpers (`[[noreturn]] void fail(...) { throw ...; }`)
+  and the functions that only call them get it with no attribute from the front end: the attribute is not read, the body
+  is the evidence. (A front end `(noreturn)` fact would help a function declared `[[noreturn]]` with its body in another
+  translation unit; the checker takes none yet, so such a callee has no summary and stays a refusal.)
+
+At a call of such a callee (an `(eval (call ...))` of a direct symbol) the statement has no normal successor: the state
+after it is bottom, so the code after the call, and the function exit it would reach with an `sret` buffer or an output
+argument uninitialized, are not checked on that path. What is kept:
+
+- The call's own checks run: its arguments are read and checked as for any call, so an uninitialized read before the call,
+  or at it, is still reported.
+- The exceptional edges are independent of the normal edge. A `may-throw noreturn` callee still counts as a throw point:
+  `refuse_live_drops` refuses a live drop obligation there, an enclosing `try` still gets its handler edge, and the
+  function's own summary becomes `may-throw`. A `nothrow noreturn` callee (`abort`, `exit`) leaves no unwinding path, so
+  a live obligation needs no cleanup before it: the process ends.
+- A function's own name is not trusted by its own summary: a recursive call that never returns is not evidence that the
+  function does not return (the candidate verifies without it, and the body then has a reachable return).
+
+Soundness. Inference requires every path dead: the checker's reachability over-approximates the real one (a branch
+condition it cannot decide goes both ways), so `no reachable return` implies no execution returns. The reachable set is
+computed with the callee summaries as they are, so a callee marked noreturn must itself have passed the same test (or be a
+declared contract the file's author vouches for, as every declared effect is trusted). A summary that claims `noreturn`
+and is checked against a body with a reachable `return` is the diagnostic `contract-noreturn-returns`. Nothing marks a
+function noreturn from an attribute alone; nothing marks one from a path the checker refused to follow (a refusal ends the
+whole function with no summary). The cost of a wrong declared `noreturn` is a hidden error on the normal path of the call, as
+for any wrong declared contract.
+
 ## Refusals and limits
 
 Exit status is 0 for supported local checks passing, 1 for a detected lifetime/initialization
@@ -2149,13 +2189,12 @@ given where they differ, and "now" says what the checker does after the changes 
 | `contracted calls require direct function symbols` | 3 | A call through a function pointer or `std::function` (`jit::release`'s table, `ProfCall`'s destructor, `arg_error`): no contract can name the callee. Left refused. |
 | `into effects require one known local place` | first census: 18 | A struct holding a `nfcast::Value` (external union pointer) failed to form its move constructor's `into` effects (fixed in the first round, see "External fields"); `std::construct_at` and `__copy_move` instances over such types construct into a vector's own memory, which no `into` effect names: left refused. |
 
-A finding behind several of the leftover refusals: a `[[noreturn]]` function is not modeled. The IR has no `noreturn` fact,
-so the path after a call to `fail(...)` (a function that always throws) continues to the function's end. A function that
-returns an aggregate through its result buffer and ends with such a call (`FnLower::constant_jv`: a `switch` over an enum
-whose last statement is `fail("unknown")`) then reaches its exit with the buffer uninitialized, which is
-`contract-output-uninitialized` for its only choice, the buffer's `init`, and no summary is found. Two fixes would work: the
-frontend emitting `(unreachable)` after a call to a function declared `[[noreturn]]`, or an inferred `noreturn` fact (a
-body with no reachable normal return) that ends the path at its callers. Neither is implemented.
+A finding behind several of the leftover refusals was that a `[[noreturn]]` function was not modeled: the path after a call
+to `fail(...)` (a function that always throws) continued to the function's end, and a function that returns an aggregate
+through its result buffer and ends with such a call (`FnLower::constant_jv`: a `switch` over an enum whose last statement is
+`fail("unknown")`) reached its exit with the buffer uninitialized, so no summary was found. Fixed: see "noreturn". `fail`
+gets an inferred `(nothrow noreturn)`/`(may-throw noreturn)` summary and the path after a call to it is dead. The
+measured effect on `tools/lean/lean_lower.cpp` is in the changelog fragment and below.
 
 These are refusals, not missed errors: the checker reports no diagnostic for such a function and says so.
 
