@@ -22,6 +22,8 @@ HOST_DEFAULT int mrbbc_uv_open_flags(const char *path, int flags, int perm) {
   return mrbbc_uv_open(path, (flags & O_ACCMODE) != O_RDONLY);
 }
 HOST_DEFAULT int mrbbc_uv_close(int fd) { (void)fd; return NO; }
+HOST_DEFAULT int mrbbc_uv_dup(int fd) { (void)fd; return NO; }
+HOST_DEFAULT int mrbbc_uv_dup2(int oldfd, int newfd) { (void)oldfd; (void)newfd; return NO; }
 HOST_DEFAULT long mrbbc_uv_read(int fd, char *data, unsigned int size) { (void)fd; (void)data; (void)size; return NO; }
 HOST_DEFAULT long mrbbc_uv_write(int fd, const char *data, unsigned int size) { (void)fd; (void)data; (void)size; return NO; }
 HOST_DEFAULT int mrbbc_uv_test(const char *path, const char *method) { (void)path; (void)method; return 0; }

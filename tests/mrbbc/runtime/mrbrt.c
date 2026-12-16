@@ -12455,6 +12455,32 @@ static void send0_full(MV *dst, const MV *recv, int m) {
           w = obj_ivar_add(&copy, sym);
           rc_push_item(w, *v);
         }
+#if MRBBC_LIBUV
+        {
+          int sfd = host_stream_fd(recv);
+          if (sfd < 0 && ivar_defined(recv, "file_fd")) {
+            MV fv, cv;
+            mrbbc_getiv(&cv, recv, "file_closed");
+            if (tag_of(&cv) != MRBBC_TRUE) {
+              mrbbc_getiv(&fv, recv, "file_fd");
+              sfd = (int)int_of(&fv);
+            }
+          }
+          if (sfd >= 0) {
+            int nfd = mrbbc_uv_dup(sfd);
+            if (nfd >= 0) {
+              MV fv = int_value(nfd);
+              mrbbc_setiv(&copy, "file_fd", &fv);
+              if (!ivar_defined(&copy, "file_access")) {
+                fv = int_value(sfd == 0 ? 1 : 2);
+                mrbbc_setiv(&copy, "file_access", &fv);
+                fv = bool_value(0);
+                mrbbc_setiv(&copy, "file_closed", &fv);
+              }
+            }
+          }
+        }
+#endif
         gc_unprotect(mark);
       }
       if (clone && value_frozen(recv)) HDR(ptr_of(&copy))->frozen = 1;
@@ -17387,7 +17413,7 @@ void mrbbc_each_method_name(void (*fn)(const char *name, void *data), void *data
 }
 
 /* out of line: its error buffers would be in the frame of every mrbbc_yield */
-static void method_invoke(MV *ret, const MV *m, MV *argv, long argc) __attribute__((noinline));
+static void method_invoke(MV *ret, const MV *m, const MV *blk, MV *argv, long argc) __attribute__((noinline));
 
 static int frame_live(const MV *home);
 /* The block a call of a block value hands to it (`pr.call(args) { ... }`, mrbbc_call_any_blk): taken by the next yield, which
@@ -17525,7 +17551,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
     rc_fput(&roots[1], yield_given);
     yield_given_on = 0;
     yield_given = nil_value();
-    if (tag_of(&roots[1]) != MRBBC_NIL && (tag_of(&roots[0]) != MRBBC_BLK || clo_of(&roots[0])->meth || clo_of(&roots[0])->collect))
+    if (tag_of(&roots[1]) != MRBBC_NIL && (tag_of(&roots[0]) != MRBBC_BLK || clo_of(&roots[0])->collect))
       mrbbc_raise("NotImplementedError", "a block given to the call of this value is not lowered yet");
   }
   if (tag_of(&roots[0]) == MRBBC_SYM) {
@@ -17563,7 +17589,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
     }
     if (clo_of(&roots[0])->meth) {
       /* a Method given as a block (&m), or called (call, [], .()): the method runs with the arguments */
-      method_invoke(ret, &roots[0], argv, argc);
+      method_invoke(ret, &roots[0], &roots[1], argv, argc);
       mrbbc_gc_leave(&frame);
       return;
     }
@@ -17760,16 +17786,18 @@ static void method_def(const Clo *c, MDef *d) {
   d->dm_kind = c->mdm_kind;
 }
 
-static void method_invoke(MV *ret, const MV *m, MV *argv, long argc) {
+static void method_invoke(MV *ret, const MV *m, const MV *blk, MV *argv, long argc) {
   const Clo *c = clo_of(m);
   rc_push_item(&argv[0], c->self);
   if (c->mid >= 0) {
     MDef d;
-    MV blk = nil_value();
+    MV b = blk != NULL ? *blk : nil_value();
     method_def(c, &d);
-    mrbbc_user_call(check_arity(&d, argc, 0), ret, argv, &blk, argc);
+    mrbbc_user_call(check_arity(&d, argc, 0), ret, argv, &b, argc);
     return;
   }
+  if (blk != NULL && tag_of(blk) != MRBBC_NIL)
+    mrbbc_raise("NotImplementedError", "a block given to the call of this value is not lowered yet");
   {
     long lo = method_builtins[c->mbuiltin].min, hi = method_builtins[c->mbuiltin].max;
     if (argc < lo || argc > hi) {
@@ -21095,6 +21123,18 @@ void mrbbc_blk_call(MV *dst, MV *argv, long argc) {
   mrbbc_yield(dst, &argv[0], argv, argc);
 }
 
+void mrbbc_blk_call_blk(MV *dst, MV *argv, long argc, const MV *blk) {
+  if (tag_of(&argv[0]) == MRBBC_SYM) {
+    if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_NIL)
+      mrbbc_raise("NotImplementedError", "a block given to the call of this value is not lowered yet");
+    yield_given = *blk;
+    yield_given_on = 1;
+    mrbbc_yield(dst, &argv[0], argv, argc);
+    return;
+  }
+  mrbbc_call_any_blk(dst, &argv[0], argv, argc, blk);
+}
+
 /* any? without a block: a truthy element of an Array, or a non-empty Hash (its pairs are truthy). */
 void mrbbc_any(MV *dst, const MV *recv) {
   long i;
@@ -21942,6 +21982,74 @@ static void fd_file_close(const MV *io) {
   mrbbc_uv_close((int)int_of(&v));
 }
 
+static int host_mode_flags(const MV *mode) {
+  const MStr *m = host_path_arg(mode);
+  long i;
+  int plus = 0;
+  int flags = m->len > 0 ? mrbbc_uv_mode_flags(m->p[0], 0) : -1;
+  for (i = 1; i < m->len && m->p[i] != ':' && flags >= 0; i++) {
+    if (m->p[i] == '+') plus = 1;
+    else if (m->p[i] != 'b' && m->p[i] != 't') flags = -1;
+  }
+  if (flags < 0) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "invalid access mode %.100s", m->p);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  return mrbbc_uv_mode_flags(m->p[0], plus);
+}
+
+static void io_reopen_fd(MV *dst, MV *recv, int target_fd, MV *argv, long argc, int is_file_obj) {
+  int other_fd = argc == 1 ? host_stream_fd(&argv[1]) : -1;
+  int other_acc = -1, r;
+  if (other_fd < 0 && argc == 1 && tag_of(&argv[1]) == MRBBC_OBJ && ivar_defined(&argv[1], "file_fd")) {
+    MV v;
+    mrbbc_getiv(&v, &argv[1], "file_closed");
+    if (tag_of(&v) == MRBBC_TRUE) mrbbc_raise("IOError", "closed stream");
+    mrbbc_getiv(&v, &argv[1], "file_fd");
+    other_fd = (int)int_of(&v);
+    mrbbc_getiv(&v, &argv[1], "file_access");
+    other_acc = (int)int_of(&v);
+  }
+  if (other_fd >= 0) {
+    if (target_fd == 1) fflush(stdout);
+    else if (target_fd == 2) fflush(stderr);
+    r = mrbbc_uv_dup2(other_fd, target_fd);
+    if (r < 0) host_error(r);
+    if (is_file_obj && other_acc >= 0) {
+      MV v = int_value(other_acc);
+      mrbbc_setiv(recv, "file_access", &v);
+    }
+    rc_fput(dst, *recv);
+    return;
+  }
+  {
+    const char *path = host_string(&argv[1], 1);
+    int flags = argc == 2 && tag_of(&argv[2]) != MRBBC_NIL
+        ? (tag_of(&argv[2]) == MRBBC_INT ? (int)int_of(&argv[2]) : host_mode_flags(&argv[2]))
+        : mrbbc_uv_mode_flags('r', 0);
+    int new_fd = mrbbc_uv_open_flags(path, flags, 0666);
+    if (new_fd < 0) host_open_error(new_fd, path);
+    if (target_fd == 1) fflush(stdout);
+    else if (target_fd == 2) fflush(stderr);
+    r = mrbbc_uv_dup2(new_fd, target_fd);
+    if (new_fd != target_fd) mrbbc_uv_close(new_fd);
+    if (r < 0) host_error(r);
+    if (is_file_obj) {
+      MV roots[2];
+      MrbbcGCFrame frame;
+      MV v = int_value(mrbbc_uv_flags_access(flags));
+      mrbbc_setiv(recv, "file_access", &v);
+      mrbbc_gc_enter(&frame, roots, 2);
+      rc_fput(&roots[0], *recv);
+      rc_fput(&roots[1], new_str_enc(str_of(&argv[1])->enc, str_of(&argv[1])->p, str_of(&argv[1])->len));
+      mrbbc_setiv(&roots[0], "@path", &roots[1]);
+      mrbbc_gc_leave(&frame);
+    }
+    rc_fput(dst, *recv);
+  }
+}
+
 static void fd_file_open(MV *dst, const MV *args, long n, const MV *blk) {
   MV roots[2];
   MrbbcGCFrame frame;
@@ -21952,20 +22060,7 @@ static void fd_file_open(MV *dst, const MV *args, long n, const MV *blk) {
   if (tag_of(&args[1]) == MRBBC_INT) {
     flags = (int)int_of(&args[1]);
   } else {
-    const MStr *m = host_path_arg(&args[1]);
-    long i;
-    int plus = 0;
-    flags = m->len > 0 ? mrbbc_uv_mode_flags(m->p[0], 0) : -1;
-    for (i = 1; i < m->len && m->p[i] != ':' && flags >= 0; i++) {
-      if (m->p[i] == '+') plus = 1;
-      else if (m->p[i] != 'b' && m->p[i] != 't') flags = -1;
-    }
-    if (flags < 0) {
-      char msg[200];
-      snprintf(msg, sizeof msg, "invalid access mode %.100s", m->p);
-      mrbbc_raise("ArgumentError", msg);
-    }
-    flags = mrbbc_uv_mode_flags(m->p[0], plus);
+    flags = host_mode_flags(&args[1]);
   }
   if (n == 3 && tag_of(&args[2]) != MRBBC_NIL) perm = (int)host_int_arg(&args[2]);
   fd = mrbbc_uv_open_flags(path, flags, perm);
@@ -22027,6 +22122,10 @@ static void fd_file_send(MV *dst, MV *argv, long argc, const char *name) {
   fd = (int)int_of(&v);
   mrbbc_getiv(&v, &argv[0], "file_access");
   access = (int)int_of(&v);
+  if (strcmp(name, "reopen") == 0 && (argc == 1 || argc == 2)) {
+    io_reopen_fd(dst, &argv[0], fd, argv, argc, 1);
+    return;
+  }
   if (strcmp(name, "write") == 0 || strcmp(name, "print") == 0 || strcmp(name, "puts") == 0) {
     long total = 0;
     if (!(access & 2)) mrbbc_raise("IOError", "not opened for writing");
@@ -23755,6 +23854,13 @@ static void stream_send(MV *dst, int fd, MV *argv, long argc, const char *name) 
     rc_fput(dst, argv[1]);
   } else if (strcmp(name, "fileno") == 0 && argc == 0) {
     rc_fput(dst, int_value(fd));
+  } else if (strcmp(name, "reopen") == 0 && (argc == 1 || argc == 2)) {
+#if MRBBC_LIBUV
+    io_reopen_fd(dst, &argv[0], fd, argv, argc, 0);
+#else
+    (void)dst;
+    mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
+#endif
   } else if (strcmp(name, "flock") == 0 || strcmp(name, "fsync") == 0 || strcmp(name, "chmod") == 0 ||
              strcmp(name, "readline") == 0) {
     char msg[96];
@@ -32145,10 +32251,21 @@ static void sys_clock_gettime(MV *dst, const MV *recv, const MV *id) {
  * the end (mruby-sleep's and CRuby's) counts a second for a sleep(0) that straddles a second's boundary. A target without the
  * POSIX clocks has no sleep. */
 void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc) {
-  const MV *v = &argv[1];
+  const MV *v;
   double secs;
   char msg[160];
-  (void)argc;
+  if (argc == 0) {
+#if MRBBC_HAS_CLOCK_GETTIME
+    for (;;) {
+      struct timespec ts = {3600, 0};
+      nanosleep(&ts, NULL);
+    }
+#else
+    (void)dst;
+    mrbbc_raise("NotImplementedError", "sleep is not available on this target");
+#endif
+  }
+  v = &argv[1];
   if (tag_of(v) == MRBBC_INT) secs = (double)int_of(v);
   else if (tag_of(v) == MRBBC_FLT) secs = flt_of(v);
   else {
