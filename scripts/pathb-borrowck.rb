@@ -614,11 +614,16 @@ class BorrowCallEffects
           raise refused, 'a loaded result has no other source' unless alias_forms.length == 1
           next loaded_source.call(form)
         end
+        # (owned K KIND (index N)) and (owned K KIND (elem N)): the element of memory argument K owns that the value
+        # argument N selects, or element N itself (front()); trusted at calls, see "Disjoint element references".
+        pick = owned && form.length == 4 ? form[3] : nil
         unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2 && form.is_a?(Array) &&
-               (owned ? form.length == 3 : form.length == 4 && form[0] == 'from-arg') &&
-               (%w[shared exclusive].include?(form[-1]) || (owned && form[-1] == 'addr'))
+               (owned ? (form.length == 3 || (form.length == 4 && pick.is_a?(Array) && pick.length == 2 && %w[index elem].include?(pick[0]) && form[2] != 'addr')) :
+                        form.length == 4 && form[0] == 'from-arg') &&
+               (%w[shared exclusive].include?(owned ? form[2] : form[-1]) || (owned && form[2] == 'addr'))
           raise bad, 'returned alias contract form'
         end
+        kind = owned ? form[2] : form[-1]
         index = layouts.number(form[1])
         offset = owned ? 0 : layouts.number(form[2])
         source = args[index]
@@ -626,13 +631,13 @@ class BorrowCallEffects
           raise refused, 'returned aliases require an addr, read or write source argument'
         end
         # An address-only source grants what the caller's place grants: the callee does not access it.
-        if form[-1] == 'exclusive' && !%w[addr write advance].include?(source[0])
+        if kind == 'exclusive' && !%w[addr write advance].include?(source[0])
           raise refused, 'exclusive returned aliases require an addr or write source argument'
         end
         # A pointer to const grants no writes, so its alias is shared.
         pointee = result[1]
         pointee = pointee[1] while pointee.is_a?(Array) && pointee[0] == 'const' && pointee.length == 2
-        if !pointee.equal?(result[1]) && !%w[shared addr].include?(form[-1])
+        if !pointee.equal?(result[1]) && !%w[shared addr].include?(kind)
           raise refused, 'returned aliases of const pointees must be shared'
         end
         width = (pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size])
@@ -642,7 +647,17 @@ class BorrowCallEffects
         if offset + width > (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size])
           raise refused, 'returned alias range escapes its source argument'
         end
-        {arg: index, offset: offset, kind: form[-1], width: width, owned: owned}
+        picked = {}
+        if pick
+          pointee_size = pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+          raise refused, 'element sources require a sized pointee' unless pointee_size > 0
+          at = layouts.number(pick[1])
+          if pick[0] == 'index'
+            raise refused, 'element sources take a value argument for the index' unless at != index && args[at] && args[at][0] == 'value'
+          end
+          picked = pick[0] == 'index' ? {index: at, elem_size: pointee_size} : {elem: at, elem_size: pointee_size}
+        end
+        {arg: index, offset: offset, kind: kind, width: width, owned: owned}.merge(picked)
       end
     elsif result.is_a?(Array) && !external_result && !unknown_result
       raise refused, 'call effects support only void or scalar results'
@@ -781,6 +796,10 @@ class LocalLifetime
     @infer_loan_ends = infer_loan_ends
     @creating_loan = false
     @returned_sources = []
+    @elem_demoted = {} # loan ID => true: a pointer of the element loan was moved past its element somewhere (elem_move)
+    @elem_new = nil # the element descriptor of the element call being applied (see elem_disjoint?)
+    @track_syms = false # the function has an element call with a dynamic index: integer values are tracked (sym_value)
+    @tok_seen = {}
     @touched = {}
     @addr_regions = {}
     @layouts = semantic_layouts || BorrowLayouts.new([], BadIR, BorrowRefused)
@@ -882,6 +901,7 @@ class LocalLifetime
         summary = @call_effects.lookup(x[2].name)
         sources = []
         if summary && x.length - 3 == summary[:args].length
+          @track_syms = true if (summary[:alias] || []).any? { |a| a[:index] }
           (summary[:alias] || []).each_with_index { |a, j| sources << [j, a] } if bh(x[1]) == 'ptr'
           summary[:into].each_with_index { |t, k| sources << ['into' + k.to_s, t[:source]] }
           sources = sources.reject { |_j, a| a[:loaded] || a[:external] }
@@ -1484,8 +1504,69 @@ class LocalLifetime
   # expire_owned); the loan is ID all the same.
   def owned_loan(origin)
     return nil unless origin.start_with?('owned:')
-    i = origin.index(' @')
+    i = origin.index(' @') || origin.index(' #')
     i ? origin[6...i] : origin[6..-1]
+  end
+
+  # Disjoint element references (docs/notes/pathb-borrowck.md, "Disjoint element references"). An owned pointer that
+  # an element source ((owned K KIND (index N)) or (elem N)) gave carries ' #DESC@D' after its range: DESC names the
+  # element of the owner's memory that the call selected, D is how far into that element the pointer has moved. DESC is
+  # "c|INDEX|SIZE" for a constant index, "s|SYM|SIZE" for an index known as a symbolic value (see sym_value); SIZE is
+  # the element size from the call's result type. A pointer without a tag may reach any element.
+  def elem_tag(origin)
+    i = origin.index(' #')
+    return nil unless i
+    desc, delta = origin[i + 2..-1].split('@')
+    [desc, delta.to_i]
+  end
+
+  def elem_strip(origin)
+    i = origin.index(' #')
+    i ? origin[0...i] : origin
+  end
+
+  # An owned pointer moved by DELTA bytes (a field's address, an element address through a constant index). It stays
+  # within its element only when the whole displacement does; any other movement (a dynamic index, a displacement past
+  # the element or before it) may reach the other elements, so the pointer loses its tag and its loan may reach
+  # them too (the loan's element is dropped for the whole function: elem_demoted).
+  def elem_move(origin, delta)
+    tag = elem_tag(origin)
+    return origin unless tag
+    size = tag[0].split('|')[2].to_i
+    at = tag[1] + delta
+    return elem_strip(origin) + ' #' + tag[0] + '@' + at.to_s if at >= 0 && at < size
+    elem_lose(origin)
+  end
+
+  def elem_lose(origin)
+    id = owned_loan(origin)
+    @elem_demoted[id] = true if id
+    elem_strip(origin)
+  end
+
+  # Whether the elements DESC1 and DESC2 (element descriptors) are provably different elements of one container, so
+  # that their byte ranges of the owner's memory cannot overlap. Constants differ as indices of one element size;
+  # symbolic indices are the same value plus different constants (see sym_value).
+  def elem_disjoint?(desc1, desc2)
+    return false unless desc1 && desc2
+    a = desc1.split('|')
+    b = desc2.split('|')
+    return false unless a.length == 3 && b.length == 3 && a[0] == b[0] && a[2] == b[2] && a[2].to_i > 0
+    if a[0] == 'c'
+      size = a[2].to_i
+      return !overlaps(a[1].to_i * size, size, b[1].to_i * size, size)
+    end
+    x = a[1].split(',')
+    y = b[1].split(',')
+    return false unless x.length == 5 && y.length == 5 && x[0] == y[0] && x[1] == y[1] && x[3] == y[3]
+    # value = conv(token + K0) + K1: one of the two constants differs and the other is the same
+    (x[2] != y[2]) != (x[4] != y[4])
+  end
+
+  # An element of one of the elements the loan ID's pointers reach is being selected by the call in progress
+  # (@elem_new): the owned pointers and loans of the same container that provably select another element stay.
+  def elem_apart?(desc)
+    @elem_new && desc && elem_disjoint?(desc, @elem_new)
   end
 
   # A pointer that a body checked against a declared contract loads from the memory of an argument with an owned
@@ -1597,7 +1678,8 @@ class LocalLifetime
   def ranged(origin)
     base = base_origin(origin)
     return base if base.start_with?('expired:') || base.start_with?('ended:')
-    return base if base == 'external' || owned_loan(base) # see project
+    return base if base == 'external' # see project
+    return elem_lose(base) if owned_loan(base)
     unless array_range(base) || region_view?(base)
       note_span_hint(base)
       raise BorrowRefused, 'pointer arithmetic requires a local array object'
@@ -1632,7 +1714,8 @@ class LocalLifetime
     # A place inside external memory is external memory: pointer arithmetic stays within the object it
     # started in, which is not this frame's storage (no local address reaches external memory, see the
     # stores), and accesses to external memory are not tracked.
-    return base if base == 'external' || owned_loan(base)
+    return base if base == 'external'
+    return elem_move(base, offset) if owned_loan(base)
     return origin if ranged?(origin)
     old = origin.start_with?('view:') ? @views[origin[5..-1].to_i][1] : 0
     # A span argument's pointer moved past its element is a view of the rest of the object (see span_view?).
@@ -1806,6 +1889,7 @@ class LocalLifetime
 
   def reset_storage(root, state, status, clear_pointers = true)
     drop_all_str_windows(root, state)
+    forget_sym(root, 0, @slot_info[root][1], state) if @track_syms
     @slot_info[root][1].times { |i| state[byte_key(root, i)] = [status] }
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
     state.keys.each { |key| state[key] = ['unknown'] if key.start_with?(prefix) } if clear_pointers
@@ -2610,6 +2694,7 @@ class LocalLifetime
     end
     label = off == 0 && width == @slot_info[name][1] ? name : name + '[' + off.to_s + '..' + (off + width).to_s + ']'
     @touched[name] = true
+    forget_sym(name, off, width, state) if @track_syms && (!read || borrowing == 'exclusive')
     # A held region the body writes (an exclusive borrow is a write: a write argument of a call) needs a write mode.
     @held_written[name] = true if (!read || borrowing == "exclusive") && @regions.key?(name)
     # An addr argument's callee takes its address only: an access to its bytes breaks the contract.
@@ -2633,6 +2718,8 @@ class LocalLifetime
       # An address-only loan grants no access, so taking a loan neither conflicts with one nor is one; a mutation of
       # its place still conflicts with it while it is live.
       next if @creating_loan && (borrowing == 'addr' || loan_kind(id, state) == 'addr')
+      # The loan of an element, against the call that selects another element of the same container (@elem_new).
+      next if @elem_new && !@elem_demoted[id] && state['elem:' + id] && state['elem:' + id].length == 1 && elem_apart?(state['elem:' + id][0])
       diagnostic('loan-conflict', label + ' (' + id + ')') if loan_kind(id, state) == 'exclusive' || !read || borrowing == 'exclusive'
     end
     [name, off, width]
@@ -2645,6 +2732,9 @@ class LocalLifetime
     hit = lambda do |p|
       id = owned_loan(p)
       next false unless id && ids.include?(id)
+      # A call that selects another element of the same container leaves a pointer that provably selects a different one.
+      tag = @elem_new ? elem_tag(p) : nil
+      next false if tag && elem_apart?(tag[0])
       i = p.index(' @')
       next true unless i
       o, w = p[i + 2..-1].split('+')
@@ -2679,6 +2769,7 @@ class LocalLifetime
       expire_owned([own] + @ancestors[own], lo, n, state) unless read # see access
     end
     label = lo == 0 && n == @slot_info[name][1] ? name : name + '[' + lo.to_s + '..' + (lo + n).to_s + ']'
+    forget_sym(name, lo, n, state) if @track_syms && !read
     status = (0...n).flat_map { |i| state[byte_key(name, lo + i)] || ['dead'] }.uniq
     diagnostic('use-after-scope', label) if status.include?('dead')
     refuse_destroyed_write(name) if !read && status.include?('dropped')
@@ -3168,6 +3259,12 @@ class LocalLifetime
   # it succeeded. The bytes they initialized are put back as they were before the call (the failure state), and the
   # initialized ones kept aside (@success_pending), for the register that takes the result (success_record).
   def apply_call(x, state, returned_id = nil)
+    result = apply_call_summary(x, state, returned_id)
+    @elem_new = nil
+    result
+  end
+
+  def apply_call_summary(x, state, returned_id = nil)
     summary = x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&' && @call_effects.lookup(x[2].name)
     return apply_call_effects(x, state, returned_id) unless summary && summary[:success]
     before = state.select { |k, _| k.start_with?('byte:') }
@@ -3560,6 +3657,9 @@ class LocalLifetime
         end
       end
     end
+    # An element call (a contract with an (index N) or (elem N) source): the loans and owned pointers of the same container
+    # that provably select another element do not conflict with it (see elem_disjoint?).
+    @elem_new = elem_desc_for(summary, args, state)
     resolved.each_with_index do |(mode, ty, places, deep), index|
       places.each do |origin, root, off, width, own, exact, str_read, str_write|
         activate_memory_loans(root, off, width, state) unless %w[init addr counted-init counted-write counted-write-str].include?(mode) || positions.include?(index)
@@ -3718,7 +3818,7 @@ class LocalLifetime
       raise BorrowRefused, 'owned returned alias requires a borrowed source' unless b.start_with?('loan:')
       @owned_seen = true
       place = ranged?(src[0]) ? nil : address(src[0])
-      place ? 'owned:' + b[5..-1] + ' @' + place[1].to_s + '+' + a[:width].to_s : 'owned:' + b[5..-1]
+      place ? 'owned:' + b[5..-1] + ' @' + place[1].to_s + '+' + a[:width].to_s + elem_suffix(a) : 'owned:' + b[5..-1]
     end
   end
 
@@ -3793,7 +3893,205 @@ class LocalLifetime
     access(projected, state, true, loan[1], loan[4], loan[5], resolved[a[:arg]][0] == 'addr')
     @creating_loan = false
     state['loan:' + returned_id] = ['active']
-    [(a[:owned] ? 'owned:' : 'loan:') + returned_id]
+    if a[:owned] && (a[:index] || a[:elem])
+      @elem_new ? state['elem:' + returned_id] = [@elem_new] : state.delete('elem:' + returned_id)
+    end
+    [(a[:owned] ? 'owned:' : 'loan:') + returned_id + elem_suffix(a)]
+  end
+
+  def elem_suffix(a)
+    a[:owned] && @elem_new && (a[:index] || a[:elem]) ? ' #' + @elem_new + '@0' : ''
+  end
+
+  # The element an element source selects at a call, as an element descriptor (see elem_tag), or nil for any element:
+  # a constant index (or (elem N)) names its byte range, [I * SIZE, (I + 1) * SIZE) of the owner's memory, and a symbolic
+  # one names its value (sym_value). An index of 2^40 or more is not tracked: an element that far is out of any real
+  # container, which is undefined anyway, but its range must not be able to wrap into another element's.
+  def elem_desc_for(summary, args, state)
+    return nil unless summary[:alias] && summary[:alias].length == 1
+    a = summary[:alias][0]
+    return nil unless a[:owned] && (a[:index] || a[:elem]) && a[:elem_size] && a[:elem_size] > 0
+    size = a[:elem_size].to_s
+    return (a[:elem] < (1 << 40) ? 'c|' + a[:elem].to_s + '|' + size : nil) if a[:elem]
+    sym = sym_value(args[a[:index]], state)
+    return nil unless sym
+    parts = sym.split(',')
+    if parts[0] == 'c'
+      n = parts[2].to_i
+      return n >= 0 && n < (1 << 40) ? 'c|' + n.to_s + '|' + size : nil
+    end
+    's|' + parts.drop(1).join(',') + '|' + size
+  end
+
+  # Integer values the checker can compare, for the indices of element calls (only in a function that has one with a
+  # non-constant index, @track_syms). A value is a string: "c,T,N" is the constant N of integer type T (as an unsigned
+  # residue), and "v,TOK,T0,K0,CHAIN,K1" is conv(TOK + K0) + K1: TOK names the value a load of a local variable gave
+  # (every load of one variable between two writes of it gives the same token), T0 is its type, CHAIN the widening
+  # conversions applied after, as T1>T2..., and K0 and K1 constants added before and after them. Two values with the same
+  # token, type and chain are different when exactly one of K0 and K1 differs: an addition of a constant and a widening
+  # conversion are injective, so the same value never gives the same result for two different constants.
+  SYM_INTS = {'char'=>[8, true], 'signed_char'=>[8, true], 'unsigned_char'=>[8, false], 'short'=>[16, true],
+              'unsigned_short'=>[16, false], 'int'=>[32, true], 'unsigned_int'=>[32, false], 'long'=>[64, true],
+              'unsigned_long'=>[64, false], 'long_long'=>[64, true], 'unsigned_long_long'=>[64, false]}.freeze
+
+  def sym_const(ty, n)
+    info = SYM_INTS[ty]
+    return nil unless info
+    if info[0] == 64
+      return nil if n < 0 || n >= (1 << 62) # stays inside the interpreter's integers: such an index is not tracked
+      return 'c,' + ty + ',' + n.to_s
+    end
+    'c,' + ty + ',' + (n % (1 << info[0])).to_s
+  end
+
+  # The constant K as a number of the type of its sym, in the signed reading.
+  def sym_signed(sym)
+    parts = sym.split(',')
+    info = SYM_INTS[parts[1]]
+    n = parts[2].to_i
+    info[1] && n >= (1 << (info[0] - 1)) ? n - (1 << info[0]) : n
+  end
+
+  def sym_final_type(sym)
+    parts = sym.split(',')
+    return parts[1] if parts[0] == 'c'
+    parts[4].empty? ? parts[2] : parts[4].split('>').last
+  end
+
+  def sym_norm(k, ty)
+    bits = SYM_INTS[ty][0]
+    return (k > -(1 << 31) && k < (1 << 31) ? k : nil) if bits == 64
+    k % (1 << bits)
+  end
+
+  def sym_add(sym, k)
+    return nil unless sym
+    parts = sym.split(',')
+    return sym_const(parts[1], parts[2].to_i + k) if parts[0] == 'c'
+    at = parts[4].empty? ? 3 : 5
+    nk = sym_norm(parts[at].to_i + k, at == 3 ? parts[2] : sym_final_type(sym))
+    return nil unless nk
+    parts[at] = nk.to_s
+    parts.join(',')
+  end
+
+  def sym_conv(sym, ty)
+    info = SYM_INTS[ty]
+    return nil unless sym && info
+    parts = sym.split(',')
+    return sym_const(ty, sym_signed(sym)) if parts[0] == 'c'
+    final = SYM_INTS[sym_final_type(sym)]
+    # Only a widening conversion (or one of the same width) is injective; a constant added after one is not representable.
+    return nil unless final && info[0] >= final[0] && parts[5] == '0'
+    parts[4] = parts[4].empty? ? ty : parts[4] + '>' + ty
+    parts.join(',')
+  end
+
+  def int_text(t)
+    return nil unless t.is_a?(String) && !t.empty? && t.length <= 18
+    digits = t.start_with?('-') ? t[1..-1] : t
+    return nil if digits.empty? || digits.bytes.any? { |c| c < 48 || c > 57 }
+    t.to_i
+  end
+
+  def sym_value(x, state)
+    if x.is_a?(String)
+      v = x.start_with?('%') ? state['sym:' + x] : nil
+      return v && v.length == 1 ? v[0] : nil
+    end
+    return nil unless x.is_a?(Array)
+    case bh(x)
+    when 'const'
+      n = x.length == 3 ? int_text(x[2]) : nil
+      n ? sym_const(x[1], n) : nil
+    when 'iconv'
+      x.length == 3 ? sym_conv(sym_value(x[2], state), x[1]) : nil
+    when 'wadd', 'cadd', 'wsub', 'csub'
+      return nil unless x.length == 4 && SYM_INTS[x[1]]
+      l = sym_value(x[2], state)
+      r = sym_value(x[3], state)
+      return nil unless l && r && sym_final_type(l) == x[1] && sym_final_type(r) == x[1]
+      sub = bh(x) == 'wsub' || bh(x) == 'csub'
+      return sym_add(l, sub ? -sym_signed(r) : sym_signed(r)) if r.start_with?('c,')
+      return sym_add(r, sym_signed(l)) if l.start_with?('c,') && !sub
+      nil
+    when 'load'
+      sym_load(x, state)
+    end
+  end
+
+  def sval_slot(x)
+    place = direct_place(x)
+    return nil unless place && @slots[place[0]] && !@regions.values.any? { |r| r[:name] == place[0] }
+    place
+  end
+
+  def sval_key(name, off, width)
+    'sval:' + @slot_info[name][0].to_s + ':' + off.to_s + ':' + width.to_s
+  end
+
+  # A load of an integer local: the value its variable holds, when it is known (a store of a known value, or an earlier
+  # load that no write of the variable followed), else a new token, which names this load's value from here on. The same
+  # load in the next iteration of a loop gets the same token for a different value, so what was known of the old one
+  # is forgotten first (purge_token).
+  def sym_load(x, state)
+    return nil unless x.length == 3 && SYM_INTS[x[1]]
+    place = sval_slot(x[2])
+    return nil unless place
+    key = sval_key(place[0], place[1], type_width(x[1]))
+    cur = state[key]
+    return cur[0] if cur && cur.length == 1 && cur[0] != 'unknown' && sym_final_type(cur[0]) == x[1]
+    tok = 'L' + x.object_id.to_s
+    purge_token(tok, state) if @tok_seen[tok]
+    @tok_seen[tok] = true
+    sym = ['v', tok, x[1], '0', '', '0'].join(',')
+    state[key] = [sym]
+    sym
+  end
+
+  def purge_token(tok, state)
+    sym_pre = 'v,' + tok + ','
+    tag_pre = 's|' + tok + ','
+    state.keys.each do |k|
+      if k.start_with?('sym:') || k.start_with?('sval:')
+        state.delete(k) if state[k].any? { |v| v.start_with?(sym_pre) }
+      elsif k.start_with?('elem:')
+        state.delete(k) if state[k].any? { |v| v.start_with?(tag_pre) }
+      elsif k.start_with?('value:') || k.start_with?('pointer:')
+        next unless state[k].any? { |v| v.include?(' #' + tag_pre) }
+        state[k] = state[k].map { |v| v.include?(' #' + tag_pre) ? elem_strip(v) : v }.uniq.sort
+      end
+    end
+  end
+
+  # The state an edge brings to the head of a loop: the integer value of each local is a new token there, named by the
+  # head and the variable, whatever the edge knew of it. A loop's first and later iterations then see the same facts at
+  # the head (not a constant in the first and a join of values after), and what was known of the value a variable held
+  # in the iteration before (other values made from its token, pointers to the elements it indexed) is forgotten.
+  def generalize_syms(edge, head)
+    out = edge.dup
+    edge.each_key do |k|
+      next unless k.start_with?('sval:')
+      cur = edge[k]
+      if cur.length != 1 || cur[0] == 'unknown'
+        out.delete(k)
+        next
+      end
+      tok = 'J' + head.to_s + '_' + k.split(':').drop(1).join('_')
+      purge_token(tok, out)
+      out[k] = [['v', tok, sym_final_type(cur[0]), '0', '', '0'].join(',')]
+    end
+    out
+  end
+
+  # Writes of the bytes [OFF, OFF + WIDTH) of a local forget what was known of its integer value.
+  def forget_sym(name, off, width, state)
+    prefix = 'sval:' + @slot_info[name][0].to_s + ':'
+    state.keys.each do |k|
+      next unless k.start_with?(prefix)
+      parts = k.split(':')
+      state.delete(k) if overlaps(off, width, parts[2].to_i, parts[3].to_i)
+    end
   end
 
   def value(x, state)
@@ -4040,6 +4338,10 @@ class LocalLifetime
       v = value(x[-1], state)
       raise BadIR, 'register destination' unless x[1].is_a?(String) && x[1].start_with?('%')
       state['value:' + x[1]] = v
+      if @track_syms
+        sym = sym_value(x[-1], state)
+        sym ? state['sym:' + x[1]] = [sym] : state.delete('sym:' + x[1])
+      end
       success_record(x[1], state) if @success_pending && bh(x) == 'let' && @success_calls.key?(x[1])
       @success_pending = nil
       success_implies(x, state) unless @success_calls.empty?
@@ -4053,6 +4355,7 @@ class LocalLifetime
       width = zero ? constant_offset(x[1]) : type_width(x[1])
       raise BadIR, 'negative zero-fill length' if width < 0
       v = zero ? nil : value(x[3], state)
+      stored_sym = @track_syms && !zero && SYM_INTS[x[1]] ? sym_value(x[3], state) : nil
       return state if eh_region?(x[2]) && !zero
       if !zero && eh_top?(x[2]) && bh(x[1]) == 'ptr'
         # Pushing or popping a frame of EDG's exception-handling stack.
@@ -4099,6 +4402,8 @@ class LocalLifetime
       end
       track_drop_write(a[0], a[1], width, state, zero ? nil : x[1])
       write_memory(a[0], a[1], width, state, !zero && bh(x[1]) == 'ptr' ? v : nil)
+      # the variable holds the stored value, when it is a known one (sym_value), until the next write of it
+      state[sval_key(a[0], a[1], width)] = [stored_sym] if stored_sym && sval_slot(x[2]) == [a[0], a[1]]
     when 'return'
       @returned = true
       check_eh_stack(state)
@@ -4287,7 +4592,16 @@ class LocalLifetime
     rpo, bfs = flow_orders
     incoming = { @entry => initial_state }
     pending = { @entry => true }
+    heads = {}
+    if @track_syms
+      pos = {}
+      rpo.each_with_index { |id, i| pos[id] = i }
+      rpo.each do |id|
+        (@nodes[id][1] + (@exc[id] || []).map(&:first)).each { |t| heads[t] = true if pos[t] && pos[t] <= pos[id] }
+      end
+    end
     flow = lambda do |succ, edge|
+      edge = generalize_syms(edge, succ) if heads[succ]
       old = incoming[succ]
       merged = old ? join_states(old, edge) : edge.dup
       if old != merged
