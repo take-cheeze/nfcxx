@@ -8179,9 +8179,14 @@ void mrbbc_hash_new(MV *dst, long cap) {
   h->dflt_val = nil_value();
   h->has_dflt = 0;
   h->cap = cap > 0 ? cap : 0;
-  h->keys = alloc((size_t)(h->cap + 1) * sizeof(MV));
-  h->vals = alloc((size_t)(h->cap + 1) * sizeof(MV));
-  gc_grow(h, (size_t)(h->cap + 1) * 2 * sizeof(MV));
+  /* HASH_EMPTY: a hash of no room has no key and value arrays; hash_grow makes them at the first store. */
+  if (h->cap > 0) {
+    h->keys = alloc((size_t)(h->cap + 1) * sizeof(MV));
+    h->vals = alloc((size_t)(h->cap + 1) * sizeof(MV));
+    gc_grow(h, (size_t)(h->cap + 1) * 2 * sizeof(MV));
+  } else {
+    h->keys = h->vals = NULL;
+  }
   set_obj(&v, MRBBC_HASH, h);
   rc_push_item(dst, v);
 }
