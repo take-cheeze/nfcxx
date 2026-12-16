@@ -1075,6 +1075,29 @@ for src in tests/pathb-borrow/library3/*.cpp; do
   echo "ok   $src (library contracts, third batch)"
   pass=$((pass + 1))
 done
+# A declared (span T) contract (docs/notes/pathb-borrowck.md, "Spans"): the checker verifies the body against it, the QBE
+# emitter and its oracle parse it, a non-scalar pointee is refused by each, and a body that writes through the pointer it
+# moved is refused.
+span=tests/pathb-borrow/members/span_declared.ir
+rc=0; scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$span" > "$tmp/out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { echo "FAIL $span: the checker did not accept the declared span contract"; cat "$tmp/out"; exit 1; }
+for emitter in scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  rc=0; scripts/mrb.rb "$emitter" --no-prune "$span" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" = 0 ] || { echo "FAIL $emitter rejected $span"; cat "$tmp/out"; exit 1; }
+done
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  rc=0
+  sed 's/(span int)/(span (struct "X"))/' "$span" > "$tmp/span-bad.ir"
+  scripts/mrb.rb "$emitter" "$tmp/span-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" != 0 ] && grep -Fq 'span effects require a scalar argument' "$tmp/out" || { echo "FAIL $emitter accepted a span of a struct"; cat "$tmp/out"; exit 1; }
+  echo "ok   $emitter parses span contracts"
+  pass=$((pass + 1))
+done
+sed 's/(let %4 int (load int %3))/(store int %3 (const int 1)) (let %4 int (const int 0))/' "$span" > "$tmp/span-write.ir"
+rc=0; scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$tmp/span-write.ir" > "$tmp/out" 2>&1 || rc=$?
+[ "$rc" = 3 ] && grep -Fq 'store through a dynamic index into memory of unknown extent' "$tmp/out" || { echo "FAIL a span body that writes was not refused"; cat "$tmp/out"; exit 1; }
+echo "ok   a span body that writes through its pointer is refused"
+pass=$((pass + 1))
 for src in tests/pathb-borrow/heap/*.ir; do
   want=$(head -1 "${src%.ir}.expect")
   rc=0

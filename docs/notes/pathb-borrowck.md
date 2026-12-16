@@ -71,6 +71,12 @@ so the stack top is still tracked as a value on the normal paths:
 - At every `return` and function exit the top must be the caller's frames again. A frame still
   pushed, or one whose scope ended while pushed, reports `eh-frame-not-popped`.
 
+A pointer of external memory converted to an integer, `(p2i unsigned_long %p)` (a hash or ordering of a GC object's address:
+`reinterpret_cast<std::uintptr_t>(v.o)` through an external field, `std::less<T *>`), gives a scalar with no provenance. A
+pointer to a local, a pointer parameter and one of unknown provenance are still refused (`expression p2i`): an integer that
+carries a local's address is what the scalar rule keeps out of the state, and no `i2p` is accepted, so no integer becomes a
+pointer again. Fixtures: `members/p2i_external_ok.cpp`, `p2i_param_refused.cpp`, `variadic/int_cast.cpp`.
+
 Stores into other external memory, such as globals, are allowed when the stored value is a
 scalar or an external pointer. Only a local address can escape that way, and that is still
 refused. A verified summary still reports any such access as `contract-not-closed`. Writes to
@@ -394,7 +400,7 @@ recent `loc` above it in the text. Without `loc` statements the messages are unc
 `(index P I SIZE)` with a constant `I` is the constant offset `I * SIZE`. With a dynamic `I`, the
 result is a *ranged* pointer: it points somewhere inside the array that `P` names. That is the
 whole slot when `P` is derived from a local slot of `(array N T)` type, or the loan's range when `P`
-is derived from a loan of such a slot. Ranged pointers have these rules:
+is derived from a loan of such a slot. Ranged pointers have these rules (a `const` array, such as a range-for's `const T parts[N]`, is an array here too):
 
 - A read through one requires every byte of that range to be initialized, unmoved, and alive.
 - A write is a *weak update*. It must be allowed on every byte, and live loans over any part of the
@@ -894,6 +900,40 @@ though the callee may stop early), the searches `strchr`, `strrchr` and `strstr`
 
 Not covered: `strcpy`, `strcat` and other writes whose extent is not an argument, and a string read from a
 pointer the checker cannot name (a value returned by an uncontracted call). Those remain refused.
+
+#### Spans (`(span T)`)
+
+A loop over a pointer and a length, `for (i < n) h ^= s[i]`, or one that walks to a terminator, reads some prefix of the
+rest of the object the pointer names, and the checker tracks no scalar, so it cannot prove `i < n`. `(span T)` states what
+is true without that bound: the callee reads elements of scalar type `T` anywhere from the pointer to the end of the object
+the pointer names, reads only, and keeps nothing.
+
+```text
+(call-effects "hash_bytes" (returns unsigned_int) (nothrow) (noescape) (closed) (args (span char) (value unsigned_long)))
+```
+
+- *At a call*, a `span` argument is a `cstr` argument without a terminator: a local place is read as the rest of its object
+  or loan from the pointer, every byte of which must be initialized (else the call is refused, `string or counted argument
+  may read bytes not known to be initialized`, as for a string), and the rest is conflict-checked as any read. Unlike `cstr`,
+  a string window (`counted-write-str`) does not bound it: the callee is not known to stop at a terminator. External and owned
+  memory are accepted as for `read`. Passing the callee's own moved pointer on to a `cstr`, `counted` or `span` argument is
+  refused (`string or counted argument of unknown extent`). The count does not enter the call: a count too large for a
+  buffer is not reported, and neither is a buffer whose tail is uninitialized: the first is the callee's own bound, the second
+  a refusal.
+- *In a body* checked against `(span T)`, the argument is the usual `read` region (a shared loan that lasts the call) and its
+  pointer may also be moved, by a dynamic index or by any offset (`s[i]`, `s + 1`, `*s++` in a loop). The moved pointer is a
+  ranged view of the region: a read through it is allowed, with no bound and no initialization check, since the caller
+  checked the whole rest; a write through it is `write-through-shared-loan` or a refusal; a returned view matches no source
+  (`contract-return-mismatch`); and the view is the argument's own pointer, so it cannot reach another object. Stores of the
+  pointer into argument memory remain `contract-escape`, as for a `read` argument.
+- *Inference* tries `span` for a scalar pointer argument when its `read` candidate is refused for pointer arithmetic on that
+  argument (the `pointer arithmetic requires a local array object` and `local access is outside its storage range` refusals
+  name the argument's region). The summary is then verified like any other. A function that writes through such a pointer,
+  or returns it moved, gets no summary.
+
+The parameter is trusted for the one fact the checker cannot verify, the one every pointer parameter relies on: the callee's
+reads stay inside the object the caller's pointer points into. Fixtures: `tests/pathb-borrow/members/span_*.cpp`. The
+checker, the QBE emitter and its oracle parse the form alike (`pathb-qbe-emit.rb`, `tests/mruby/oracle/pathb-qbe-emit.rb`).
 
 ### System functions
 
@@ -1471,6 +1511,12 @@ or escape the checked function as a local address. Existing `loan-end` and opt-i
 apply to the returned loan and its ancestors. Field-range results protect only their returned range
 after the call, while call preconditions still cover the complete argument effect region.
 
+A returned pointer with no provenance, `return nullptr` on a not-found path, aliases nothing and needs no source, so a getter
+with such a path keeps its summary (`members/alias_null_return_ok.cpp`). A returned pointer to external memory (a string
+literal: `return strtab && off < strsz ? strtab + off : ""`) matches any source too, since it is no local's address and never
+dangles; the caller reads it as the safe over-approximation, a pointer into the source. A function whose results are external
+memory on every path keeps its `(external)` summary instead, so a caller may keep the result past its arguments.
+
 These contracts remain trusted: the checker does not inspect the callee to prove where its pointer
 actually points. Retained borrows, generic lifetime signatures, and Rust frontend emission remain
 unsupported; memory an argument owns is an owned source (below). The emitter erases `call-borrow` to an ordinary call. A native C identity helper verifies the actual pointer return,
@@ -1550,6 +1596,31 @@ inference never assumes it, since a pointer member may point anywhere, a local i
 checked without one, its parameter is external memory and the loaded pointer is external). `scripts/pathb-string.effects`
 declares `_M_data()` so. Inference then finds owned summaries for its callers that return its
 result, such as `data()` and `c_str()`, by verifying their bodies.
+
+#### Trailing storage, and objects a reference member refers to
+
+Two more kinds of memory an argument owns are matched by the same `(owned K KIND)` source, so inference finds them with no
+new form:
+
+- *Storage that follows the object.* `reinterpret_cast<const char *>(this + 1)` (a GC string's header followed by its
+  characters in one allocation, `nfcast::String::data()`) is a pointer one past the argument's region, which no `from-arg`
+  offset names. A returned pointer that lies at or past the end of a non-empty argument region matches that argument's owned
+  source: the caller keeps the whole argument borrowed for as long as the result lives (a write to the object while the
+  result is live is `loan-conflict`, the object's end leaves it `inactive-loan`), and the bytes are not tracked, as for a
+  string's buffer. This rests on the assumption that C++ pointer arithmetic stays inside the object it started in, which
+  here means the allocation the header lives in: a read of the byte after a local header is out of bounds in C++ too.
+  Fixtures: `tests/pathb-borrow/members/getter_trailing_*.cpp`.
+- *Memory an object a reference member refers to owns.* `Parser::peek()` (`return t[p]` with `const std::vector<Tok> &t`) and
+  `Gen::inst()` (`return in.insts[i]`, a `std::deque` in the object the reference refers to) return memory that the object the
+  member refers to owns. The body reaches the member as `(held K OFF MODE)` (see "Reference members"), the container's
+  `operator[]` returns an owned pointer through the held region's loan, and that loan's owner is the held region of the
+  argument: the pointer matches the argument's owned source, which then comes with its `held` entries,
+  `(returns (ptr (const (struct "Tok"))) (owned 0 shared) (held 0 0 read))`. At a call the result carries the owned pointer
+  of the loan the member holds, in addition to the argument's own, so the member's referent stays borrowed: pushing to the
+  vector while the result is used is `loan-conflict` (`getter_held_conflict.cpp`), and the vector's scope ending leaves the
+  result `inactive-loan` (`getter_held_expired.cpp`). A member that holds a plain pointer to a local with no loan (an
+  aggregate-initialized `Parser ps{toks, 0}`, where no constructor's `into` effect lent it) names no loan to keep, and the
+  call is refused (`owned result of a reference member that names no loan`); a constructor-bound member has the loan.
 
 ### Iterators
 
@@ -1774,8 +1845,11 @@ the checker, the QBE emitter and its oracle parse alike.
 A constructor binds them (see "Pointer members" below): its object is an `init` argument, whose reference members it
 may store, each to what an `into` effect of its summary names.
 
-Not covered: a function that returns a pointer into a member's object; a reference member of a member's object (only
-one level is a region); and access through a pointer member, which may be null or rebound.
+Not covered: a function that returns a pointer into the bytes of a member's object itself (`b.toks[p]` with `toks` an array
+inside the referent: the pointer is the held loan moved by a dynamic index, which names no source; one into memory the
+object owns, a vector's or deque's element, is covered, see "Trailing storage, and objects a reference member refers to");
+a reference member of a member's object (only one level is a region); and access through a pointer member, which may be
+null or rebound.
 
 A method that reads through a reference member and also writes a field of its own object (`int next() { int r = t[p];
 p++; return r; }`) is a `write` argument whose member is only `read`: `(args (write (struct "Cursor")))` with
@@ -1791,7 +1865,8 @@ What stays refused for its own sake:
 
 - a constructor that binds a member to something reached through another member or an element (`f_(m.bc.fns[k])`):
   `from-arg` names the address of an argument's own bytes, not of an object an argument refers to;
-- a method that returns a pointer into a member's object (`const Tok &peek() { return t[p]; }`, listed above);
+- a method that returns a pointer into the bytes of a member's object itself (an array member of it, indexed at run time:
+  `b.toks[p]`); `peek()` over a `std::vector` the member refers to is covered since the second round;
 - a lambda whose captures are reference members when one of the functions it calls has no summary.
 
 ### Pointer members
@@ -1840,6 +1915,12 @@ is accepted (`members/init_pointers_ok.cpp`). The destination holds the same mar
 `write` argument may keep a pointer it held before the call (a local's address), so those stay as they were.
 A constructor that binds a pointer member to a local still has its `into` effect, which is applied after, so its
 pointer is the local's address and `members/init_pointers_escape.cpp` stays refused.
+
+A getter may move the stored pointer by a dynamic offset (`strtab + off`, `Obj::str(off)`): the moved pointer is a ranged view
+of the loaded region, which keeps the region's loan, so a returned view still names the stored pointer's object and matches
+the loaded source (`members/getter_loaded_index_ok.cpp`; a use of it after the object it points into has gone out of scope is
+`use-after-scope`, `getter_loaded_index_dangling.cpp`). A read or write through the view is `contract-address-only`, as
+through the region itself.
 
 A loaded source may be exact, `(loaded K OFF exact)`: the pointer itself, not moved within its object. This is like
 `__single` in Clang's `-fbounds-safety` or Checked C's `_Ptr<T>`. The body's pointer must carry the loaded region's
@@ -2189,6 +2270,57 @@ given where they differ, and "now" says what the checker does after the changes 
 | `contracted calls require direct function symbols` | 3 | A call through a function pointer or `std::function` (`jit::release`'s table, `ProfCall`'s destructor, `arg_error`): no contract can name the callee. Left refused. |
 | `into effects require one known local place` | first census: 18 | A struct holding a `nfcast::Value` (external union pointer) failed to form its move constructor's `into` effects (fixed in the first round, see "External fields"); `std::construct_at` and `__copy_move` instances over such types construct into a vector's own memory, which no `into` effect names: left refused. |
 
+#### Third round: small functions with no summary
+
+The largest group left in the third census was a first-party callee that is small and has no summary, so each of its callers
+is refused with `calls require lifetime/effect contracts: CALLEE`. The per-function driver names why inference failed, and
+the causes fall into a few kinds:
+
+| Callee (census count) | Why inference found nothing | Now |
+| --- | --- | --- |
+| `nfcast::String::data()` (3 refused callers, then `str_equal`, `raw_equal`, `key_equal`, `Table::find_str`, `String::view`) | returns `reinterpret_cast<const char *>(this + 1)`: a pointer one past the argument's region, which no `from-arg` offset names (`contract-return-mismatch`) | owned result: the storage that follows the object ("Trailing storage"). `str_equal` and its callers verify |
+| `Gen::inst()` (10, then `ty`, `proto`, `enter`, ...), `Parser::peek` | returns `in.insts[i]`: memory the object a reference member refers to owns; the owned pointer came through the member's held loan, which matched no source | owned result with a `(held K OFF MODE)` entry ("Trailing storage, and objects a reference member refers to"). The callers that reach more than `inst()` still need their own summaries, see below |
+| `Obj::str(off)` (4) | `strtab + off`, a pointer member moved by a dynamic offset: `pointer arithmetic requires a local array object`; its not-found path returns `""` | loaded result: the moved pointer is a view of the loaded region. A string literal on a path is external memory and matches any source |
+| `Obj::at(va, n)` (nfcbundle, 722 candidate refusals) | `return nullptr` on the not-found path: a return with no provenance was `contract-return-mismatch` | a null return aliases nothing. `at` gets `(loaded 0 96)`; its caller `rd64` is then refused for the unknown provenance of the mapped pointer `Bytes::p`, see below |
+| `hash_value` (core) | `reinterpret_cast<std::uintptr_t>(v.o)`: `expression p2i` | `p2i` of external memory is a scalar. `find_node`, `Table::get_int_hash`, `Table::next` verify |
+| `hash_bytes(const char *, size_t)` | `s[i]` for `i < n` through an argument's pointer: `pointer arithmetic requires a local array object`. A bound would need `i < n` known for each access, and the checker tracks no scalar | `(span char)`, a read of the rest of the object ("Spans"). Its caller `State::str(std::string_view)` still stops at `memory call arguments require known local provenance` (below) |
+| `check_limit`, `out_of_memory`, `die`, `fail` | end in a `[[noreturn]]` call or call a function that does | not changed here (the noreturn work is separate) |
+| `nfcast::tier_view(Node *, TierView &)` (5), other-unit callees | defined in another translation unit: no body to infer from | no summary without a declared contract; left |
+| `put(std::vector<unsigned char> &, size_t, const void *, size_t)` (10) | `memcpy(b.data() + off, p, n)` reads `n` bytes through a `const void *` parameter: a void argument can only be `addr` or `external`, and a counted read through its (empty) region is `string or counted argument at the end of its object` | left: it would need a typed `(span unsigned_char)` for a `void *` source, which no parameter type names |
+| `tier_site(serial, p)` (then `Gen::site_of`, `enter`, `leave`) | `for (x : parts)` over a local `const std::uint64_t parts[2]`: the slot's type is `(const (array 2 ...))`, which the dynamic-index view did not see as an array (`local access is outside its storage range`) | a const array is an array; every range-for over a `const` local array is checked (`members/const_array_loop_ok.cpp`) |
+| `FnCtx::fresh(const std::string &)` (8) | no summary found; the class has a vtable pointer and nested containers. Not diagnosed to a single cause | left |
+
+What stays refused for its own sake:
+
+- A getter whose pointer is the held loan moved by a dynamic index inside the referent's own bytes (`b.toks[p]`).
+- A pointer loaded from argument memory with no `[[nfcxx::external]]` mark (`Bytes::p`, the address of a mapped file): its
+  provenance is unknown, so `memcpy(&v, d.data() + off, 8)` in `Obj::rd64` has no known source. The member holds external
+  memory by construction; an annotation on `Bytes::p` would say so, as `NFCAST_EXTERNAL` does for `Value::o`.
+- A by-value `std::string_view` parameter's data pointer (`State::str`): see the `memory call arguments require known local
+  provenance` row above.
+
+- An out-parameter written on some paths only (`float_to_integer(d, &k) && k == a.i`: the inferred mode is `write`, so the
+  object must be initialized by the caller). A summary form that says "initialized when the result is nonzero" would need
+  the `(success ...)` conditions extended to bool and a path test of the returned value in the verifier. With the leaf
+  functions summarized, `raw_equal` reached this and reported `uninitialized: k`, as the earlier first-party census triage
+  describes; its source now initializes `k` (`lib/ast/nfcast_core.cpp`), as `str_to_int`'s callers do.
+
+Measured on the third census's per-function run (`--emitted-only --infer-summaries --infer-loan-ends`, every effects file),
+refused functions before and after, with the first-party ones in parentheses (library instantiations excluded by name):
+
+| File | refused | summaries inferred | errors |
+| --- | --- | --- | --- |
+| `lib/ast/nfcast_core.cpp` | 59 (44) -> 52 (37) | 71 -> 77 | 0 -> 1 (`raw_equal`, fixed in the source) |
+| `lib/ast/nfcast_tier.cpp` | 298 (88) -> 289 (79) | 400 -> 410 | 0 -> 0 |
+| `tools/bundle/nfcbundle.cpp` | 216 (18) -> 215 (17) | 419 -> 421 | 0 -> 0 |
+
+A finding behind several of the leftover refusals: a `[[noreturn]]` function is not modeled. The IR has no `noreturn` fact,
+so the path after a call to `fail(...)` (a function that always throws) continues to the function's end. A function that
+returns an aggregate through its result buffer and ends with such a call (`FnLower::constant_jv`: a `switch` over an enum
+whose last statement is `fail("unknown")`) then reaches its exit with the buffer uninitialized, which is
+`contract-output-uninitialized` for its only choice, the buffer's `init`, and no summary is found. Two fixes would work: the
+frontend emitting `(unreachable)` after a call to a function declared `[[noreturn]]`, or an inferred `noreturn` fact (a
+body with no reachable normal return) that ends the path at its callers. Neither is implemented.
 A finding behind several of the leftover refusals was that a `[[noreturn]]` function was not modeled: the path after a call
 to `fail(...)` (a function that always throws) continued to the function's end, and a function that returns an aggregate
 through its result buffer and ends with such a call (`FnLower::constant_jv`: a `switch` over an enum whose last statement is

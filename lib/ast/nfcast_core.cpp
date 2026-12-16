@@ -53,7 +53,7 @@ bool str_equal(const String* a, const String* b) {
 
 bool raw_equal(const Value& a, const Value& b) {
   if (a.t != b.t) {
-    std::int64_t k;
+    std::int64_t k = 0;  // set only when the conversion succeeds: the borrow checker wants it initialized (nfcxx -fborrowck)
     if (a.t == T_INT && b.t == T_FLT) return float_to_integer(b.d, &k) && k == a.i;
     if (a.t == T_FLT && b.t == T_INT) return float_to_integer(a.d, &k) && k == b.i;
     return false;
