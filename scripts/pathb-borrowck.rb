@@ -510,6 +510,7 @@ class BorrowCallEffects
     # pointer): checked as init, and a null pointer is no place (apply_call).
     optional = []
     transient = []
+    manipulator = []
     kept = []
     positions = []
     args = args.each_with_index.map do |arg, i|
@@ -532,6 +533,12 @@ class BorrowCallEffects
       end
       if arg.is_a?(Array) && arg[0] == 'transient' && arg == ['transient', 'void']
         transient << i
+        next ['addr', 'void']
+      end
+      # (manipulator void): the function pointer of an iostream manipulator (operator<<(ostream& (*)(ostream&))), which must
+      # be the address of a library function named in the call (apply_call).
+      if arg.is_a?(Array) && arg[0] == 'manipulator' && arg == ['manipulator', 'void']
+        manipulator << i
         next ['addr', 'void']
       end
       next arg unless arg.is_a?(Array) && arg[0] == 'init-opt' && arg.length == 2
@@ -721,7 +728,7 @@ class BorrowCallEffects
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
     [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
-            throws: bh(f[3]) == 'may-throw', variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions}]
+            throws: bh(f[3]) == 'may-throw', variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, manipulator: manipulator}]
   end
 
   def lookup(name)
@@ -731,6 +738,8 @@ end
 
 # Argument effects that only read through the pointer (a string or counted read is a read of a prefix of its extent).
 READ_MODES = %w[read cstr counted].freeze
+# The names of the module's (system) functions, set by main: a manipulator argument names one of them.
+SYSTEM_FUNCTIONS = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
@@ -1538,6 +1547,25 @@ class LocalLifetime
       @views << pair
     end
     @view_ids[pair]
+  end
+
+  # A virtual base of a library class (std::basic_ios of an ifstream, an istringstream) is found through the object's
+  # vtable: the front end loads the base's offset from it and adds it to the object's address, an index the checker
+  # cannot know. The object has an opaque record (one untyped byte array over the whole object, set up as a whole by
+  # the class's constructor contract and touched only through contracts), so the base lies inside it and a borrow of it
+  # is modeled at the object's first byte: whichever bytes it names are untyped, initialized together and exclusive
+  # together. Only the start of a local object with an opaque record is such a base; any other dynamic index stays a
+  # ranged view of an array (docs/notes/pathb-borrowck.md, "C++ input and file streams").
+  def virtual_base_projection(origin)
+    a = address(origin)
+    return nil unless a && a[1] == 0 && @slot_info[a[0]] && !@regions.values.any? { |r| r[:name] == a[0] }
+    return nil unless opaque_root?(a[0])
+    project(origin, 0)
+  end
+
+  def opaque_root?(root)
+    desc = @slot_info[root] && @layouts.lookup(@slot_info[root][2])
+    desc && desc[:opaque]
   end
 
   def forget_pointer_values(root, off, width, state)
@@ -2829,9 +2857,14 @@ class LocalLifetime
     update = lambda do |key, to|
       state[key] = state[key].flat_map { |v| v == 'dead' ? [v] : (weak ? [v, to] : [to]) }.uniq.sort
     end
+    # An opaque record (a library class with a virtual base) has no padding: every byte of its object is meaningful and
+    # the callee's mutation of a base of it leaves the others as they were, so none becomes uninitialized.
+    opaque = opaque_root?(root)
     width.times do |i|
       key = byte_key(root, off + i)
       if mask[i]
+        update.call(key, 'initialized') if initialize
+      elsif opaque
         update.call(key, 'initialized') if initialize
       else
         # A typed mutation/construction does not promise to preserve or define
@@ -3010,6 +3043,17 @@ class LocalLifetime
         raise BadIR, 'by-value contract argument passed by address'
       end
       origins = value(arg, state)
+      if summary[:manipulator].include?(i)
+        # An iostream manipulator is called with the stream and nothing else (std::endl, std::flush). The library's own
+        # are trusted to keep no pointer to the stream; a program's own function, or a pointer loaded from memory, could
+        # keep it (a global's value), which a noescape contract cannot state: only a library function's address, named
+        # right in the call, is accepted.
+        unless arg.is_a?(IRSym) && arg.sig == '&' && SYSTEM_FUNCTIONS.key?(arg.name)
+          raise BorrowRefused, 'manipulator argument must name a library function directly'
+        end
+        resolved << ['addr', 'void', []]
+        next
+      end
       if summary[:transient].include?(i)
         # (transient void): sqlite3's destructor argument, SQLITE_TRANSIENT (the pointer constant -1): the library copies
         # the bytes the call reads, so it keeps no pointer. SQLITE_STATIC (null) and a function keep or free the
@@ -3583,7 +3627,7 @@ class LocalLifetime
         bases.map { |p| project(p, delta) }.uniq
       else
         raise BorrowRefused, 'pointer-valued index' unless value(x[2], state).empty?
-        bases.map { |p| ranged(p) }.uniq
+        bases.map { |p| virtual_base_projection(p) || ranged(p) }.uniq
       end
     when 'load'
       borrow_scalar_type!(x[1])
@@ -3602,6 +3646,9 @@ class LocalLifetime
           next ranged_pointer_values(p, state) if width == 8 && ranged?(p)
           a = address(p)
           next ['unknown'] unless a
+          # The vtable pointer of a library class with an opaque record, at its first byte, points to constant data
+          # the library owns (external memory): the front end loads it to find a virtual base (virtual_base_projection).
+          next ['external'] if a[1] == 0 && width == 8 && x[1] == ['ptr', ['const', 'long']] && opaque_root?(a[0]) && !@regions.values.any? { |r| r[:name] == a[0] }
           # An external field holds external memory only: every store into it is checked (below), and a byte write over
           # it is refused. A reference member of an argument region is its held region's loan (contract_regions).
           next ['external'] if width == 8 && external_field?(a[0], a[1])
@@ -4529,7 +4576,7 @@ def system_effects_instance(templates, f, layouts = {})
     first = nil
     params.each_with_index do |p, i|
       next if first || bh(p) != 'param'
-      first = i unless t[:modes][i].is_a?(Array) && t[:modes][i][0] == 'init'
+      first = i unless t[:modes][i] == 'result' || (t[:modes][i].is_a?(Array) && t[:modes][i][0] == 'init')
     end
     first_pointee = nil
     args = params.each_with_index.map do |p, i|
@@ -4544,7 +4591,9 @@ def system_effects_instance(templates, f, layouts = {})
         next [mode, p[2]]
       end
       ty = unconst(p[3])
-      next [mode, ty] if mode == 'value' && kind.nil?
+      # A pointer parameter is not a `value` one (the next template that gives it another mode is tried).
+      next [mode, ty] if mode == 'value' && kind.nil? && bh(ty) != 'ptr'
+      break nil if mode == 'value'
       # (position "PREFIX"): a struct passed by value (a vector's iterator), whose name starts with PREFIX, that names a position
       # in a container: the callee's own copy, which it does not read through and keeps nothing of.
       if mode == 'position' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
@@ -4552,6 +4601,12 @@ def system_effects_instance(templates, f, layouts = {})
       end
       break nil unless bh(ty) == 'ptr'
       pointee = unconst(ty[1])
+      # `result`: the leading pointer parameter is the buffer of an aggregate result (a std::string), which the function
+      # initializes: an `init` argument, not the object (the first parameter that is not one).
+      if mode == 'result'
+        break nil unless kind.nil? && i == 0 && bh(pointee) == 'struct'
+        next ['init', pointee]
+      end
       # (position "PREFIX") on a pointer: the same position struct (a deque's iterator), read through the caller's copy.
       if mode == 'position' && kind && bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)
         next ['position-ref', pointee]
@@ -4570,7 +4625,7 @@ def system_effects_instance(templates, f, layouts = {})
                                     (kept && system_effects_plain(layouts, kept)))
           next [mode == 'copy' ? 'read' : 'write', pointee]
         end
-        break nil if i != first && mode != 'external' && !scalar && !loaded.include?(i)
+        break nil if i != first && mode != 'external' && !(mode == 'result') && !scalar && !loaded.include?(i)
       end
       [mode, pointee]
     end
@@ -4733,6 +4788,7 @@ def main(argv)
   trusted = {}
   forms.each do |f|
     next unless bh(f) == 'function' && f[1].is_a?(IRStr) && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
+    SYSTEM_FUNCTIONS[bname(f[1])] = true
     entry = call_effects.lookup(bname(f[1]))
     trusted[bname(f[1])] = true if entry && entry[:declared]
   end

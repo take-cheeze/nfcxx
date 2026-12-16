@@ -982,7 +982,7 @@ More of `std::string` (`scripts/pathb-string.effects`, `tests/pathb-borrow/strin
 `out_of_range`) and set `errno`, which holds no local address. Their index out-parameter (`std::stoi(s, &pos)`) is
 `external` only, since it may be null: a local `pos` is refused (`external-only call argument may name local storage`).
 A pointer from `c_str`, `data`, `back` or `operator[]` used after an `insert`, `erase` or `swap` of the string is
-`loan-conflict`. Refused: the `std::string_view` conversion and constructors (a view keeps its pointer), `begin`/`end`
+`loan-conflict`. Refused: the `std::string_view` comparisons and searches, `begin`/`end`
 and the reverse iterators, iterator overloads of `insert` and `erase`, and the (`const char*`, `n`) overloads of `insert`
 and `replace`.
 
@@ -999,16 +999,24 @@ constructor would let a local address into memory the checker does not track (`f
 refused, a `std::function` that checked code reaches is empty, a copy of one, or a parameter, whose callable the caller
 built and which holds no local of the callee's frame. The contracts rely on exactly that: the default, copy and move
 constructors, the destructor and assignment from another `std::function` (`copy` and `move` modes, the class itself),
-`operator bool`, and `operator()` (read) with arguments passed by value, which must be nonpointer scalars. `operator()`
-runs the callable, so it is `may-throw` (`bad_function_call`, or what the callable throws) and may touch external memory,
-which holds no local address (the escape rule); it can reach no local of the frame, since none was ever captured. A
-pointer or reference argument, which the callable could keep, is not described and the call is refused
-(`functions/pointer_arg_refused.cpp`), as is a pointer or struct-returning-by-pointer result without a source. The trust
-is the one stated: no checked code builds a `std::function` that holds a local's address.
+`operator bool`, and `operator()` (read) with arguments that are nonpointer scalars (value mode) or pointers and references
+to external memory only (`external` mode). `operator()` runs the callable, so it is `may-throw` (`bad_function_call`, or what
+the callable throws) and may touch external memory, which holds no local address (the escape rule); it can reach no local of
+the frame, since none was ever captured. A reference argument is the part to argue: the callable is code the frame did not
+build and may keep the address it is given (in its own captured state or a global). That is harmless for memory that is not a
+local of this frame, which is why the call is accepted for a `const std::vector<T>&` (or any reference or pointer) that is
+itself a parameter, a global or a literal, the same condition `(external T)` puts on any external callee. A local of the
+frame is refused (`external-only call argument may name local storage`, `fstreams/function_local_ref_refused.cpp`), and so
+is a pointer argument whose address cannot be shown external (`functions/pointer_arg_refused.cpp`). The checker then also
+refuses a first-party caller that hands a local to a function whose summary takes the argument `external`. An aggregate result
+(a `std::string`, a `std::vector`, a struct) comes back through a leading result buffer, the call's first argument, which
+the template mode `result` states (an `init` argument that is not the object): its bytes are initialized with no pointer
+provenance, since the callable can reach nothing of this frame (`fstreams/function_aggregate_ok.cpp`). A pointer result is
+still refused. The trust is the one stated: no checked code builds a `std::function` that holds a local's address.
 
 `std::pair` and `std::tuple` of scalars (the fields, `std::make_pair`, `std::get`) need no contract. `std::optional` is
 refused: the frontend emits no borrow layout for it (its payload is a union beneath a base class), so a contract over the
-object cannot be stated (`functions/optional_refused.cpp`). `std::string_view` is not described for the reason above.
+object cannot be stated (`functions/optional_refused.cpp`). `std::string_view` is described under "`std::string_view`" below.
 
 A call argument that names the module's constant data directly (`(data "NAME" (const TYPE) ...)`, a string literal)
 is read without an access to external memory, so a body that passes a literal to a `cstr` argument still has a
@@ -1109,6 +1117,64 @@ lowering adds for a class with a virtual base carry the primary routine's `(syst
 trusted and the walk of emitted code does not enter the `basic_ios` and `basic_streambuf` bodies behind them, which keep
 a pointer to the object's own buffer. The base-object versions (`C2`, `D2`) take a VTT argument and have no contract.
 
+### C++ input and file streams (`scripts/pathb-stdio.effects`)
+
+`std::ifstream`, `std::ofstream`, `std::fstream` and `std::istringstream` (char) follow the `std::ostringstream` model:
+an object the caller owns, with an opaque layout, its complete-object constructors initializing it (`init`), its
+destructor taking it (`write`). The constructors from a path (`const char*` as a `cstr`, or `const std::string&` read,
+plus the open mode, a value) copy the path, so the stream keeps nothing of the argument; `open`, `close` and `is_open`
+are contracted likewise. The operations are those of the bases at the object's start: `std::istream` (`read` and
+`getline(char*, n)` write a counted buffer, a weak update, so zero the buffer first; `gcount`, `get`, `peek`, `ignore`,
+`seekg`, `tellg`, and the extractions `>>` into a number, a `char` or a `std::string`, which are `write` arguments and so
+must be initialized: `int n = 0; in >> n;`, as `waitpid`'s status must, because the number is stored only when the stream
+is good) and `std::ostream` (`write` reads its buffer as a counted read, `flush`, `put`, `seekp`, `tellp`, and the
+inserters of the preceding section). `std::getline(istream&, string&)` (with or without a delimiter) rewrites the string
+(`write`), so a `c_str()` pointer taken earlier is `loan-conflict` (`fstreams/getline_conflict.cpp`). `tellg` and `tellp`
+return a `std::fpos` through a result buffer, which `seekg` and `seekp` take by value. `std::cout`, `std::cerr` and
+`std::clog` are external memory and take the same operators. `rdbuf()` of an `ifstream` is an exclusive borrow of the
+stream (the filebuf is a member), and `operator<<(streambuf*)` of a filebuf copies from it (`fstreams/rdbuf_ok.cpp`).
+
+The state queries (`good`, `fail`, `eof`, `bad`, `rdstate`, `operator bool`, `operator!`, `clear`, `setstate`) are
+members of `std::basic_ios`, the virtual base, which the front end reaches through the object's vtable: it loads the
+vtable pointer from the object's first byte, loads the base's offset from it, and adds that to the object's address. The
+checker models exactly that sequence: the vtable pointer a class with an opaque record holds at offset 0 is a pointer
+into external memory (constant data the library owns), and a dynamic index applied to the start of a local object with an
+opaque record, which could otherwise only be a ranged view of an array, is the virtual base, modeled at the object's first
+byte (`virtual_base_projection`). The approximation is sound for an opaque record: its bytes are untyped, the class's
+constructor contract initializes them all together, and every access goes through a contract, so which of them a base names
+changes no diagnostic; a typed call over a base of an opaque record also leaves its other bytes as they were instead of
+making the padding of the base's type uninitialized (an opaque record has none). The `fstream`'s `std::ostream` base,
+after its `std::istream` at offset 0, is a borrow at its own offset as before.
+
+An iostream manipulator passed to `operator<<(ostream& (*)(ostream&))` (`std::endl`, `std::flush`) is the contract form
+`(manipulator void)`, new in the three parsers (the checker, the QBE emitter and its oracle, as `(transient void)` is):
+the argument must be the address of a library function, written as a function symbol right in the call (a `(system)`
+function of the module). `std::endl` and `std::flush` themselves have contracts. A manipulator of the program's own, or a
+pointer to one loaded from a variable, could keep the stream's address, which `noescape` cannot state, so such a call is
+refused (`fstreams/manipulator_own_refused.cpp`, `manipulator_pointer_refused.cpp`).
+
+Still refused: `std::stringstream` and its string buffer, `stringbuf` and `std::cin` reads other than the operators above,
+`std::ws`, a state query (`good`, `operator bool`, `fail`) on a stream received as a `std::istream&` or `std::ostream&`
+parameter (the virtual base is found through the vtable of an object the checker does not name; `read`, `seekg`, `gcount` and
+`write` on such a parameter are accepted, since the base is at offset 0), wide streams, `std::getline(istream&, string&)` into a string that a
+view or iterator borrows (a mutator conflict), and stream callbacks (`register_callback`, `imbue`, `rdbuf(streambuf*)`).
+
+### `std::string_view` (`scripts/pathb-string.effects`)
+
+A `std::string_view` is a 16-byte value, `_M_len` at 0 and `_M_str` at 8, and it keeps a pointer into the characters
+it was made from, so it is modeled as an iterator is. The conversion from a `std::string` stores the string's owned buffer
+pointer in the result under a shared loan of the string (`(into 0 8 (owned 1 shared))`), so a view used after the
+string ends is `inactive-loan` and after the string is appended to or otherwise mutated `loan-conflict`
+(`fstreams/string_view_dangle.cpp`, `string_view_stale.cpp`). The constructor from a pointer and a length stores its pointer
+argument under the loan of the place it names (`(into 0 8 (from-arg 1 0 shared))`). `size`, `length` and `empty` read the
+view; `data` and `operator[]` return a pointer loaded from the view, the string's own, so using it needs the loan live
+(`(loaded 0 8)`); `remove_prefix` and `remove_suffix` move the pointer within the same buffer (`advance`); `substr` builds a view
+of the same buffer; and `std::string`'s constructor from a view reads it through the held pointer (`(uses 1 8)`), so a view
+of an ended string is reported there. A first-party function taking a view by value is checked and summarized as any
+function; one that reads characters through its own view parameter is still refused (`unknown pointer provenance`: a
+by-value parameter's pointer has no named place, as an iterator parameter's). Not described: the comparisons, `find` and the
+other searches, `begin`/`end`, the conversion to a `std::string` other than the constructor, and wide views.
+
 ### Variadic calls (`scripts/pathb-stdio.effects`)
 
 A variadic callee has a closed summary whose last argument is `(variadic)`, and whose fixed arguments are
@@ -1207,8 +1273,21 @@ the string as a returned alias does. A use of it after the string's scope ends i
 | `realpath` | the buffer is a `write (array 4096 char)` (`PATH_MAX`): a smaller one is refused, an uninitialized one is an error (`libc2/realpath_small.cpp`, `realpath_uninit.cpp`). The result is `(unknown)`; a null buffer (a `malloc`'d result) is refused. |
 | `sqlite3_*` | a connection or statement is an external `void` pointer. `open_v2` and `prepare_v2` write theirs through `into ... (external)`; `prepare_v2`'s tail points into the SQL text. `bind_text`, `bind_blob`, `bind_blob64` read their byte count (`counted`) and need `SQLITE_TRANSIENT`; a length of -1 is not described. `errmsg` and `column_*` return external memory, whose lifetime (until the next call on the statement) is not tracked, as a use after `free` is not. `exec`'s callback and context are external or null. |
 
+`scripts/pathb-libc.effects` also holds the sleep, path and process calls (`tests/pathb-borrow/fstreams/libc_*.cpp`):
+`nanosleep` (its remainder is null or external memory only, since it is stored only when the sleep is interrupted: a local
+`rem` is refused), `usleep`, `sleep`, `chdir`, `rmdir`, `rename` (paths are `cstr`), `lseek`, `dup`, `fork`, `_exit`,
+`setenv` and `unsetenv` (the name and value are copied, nothing is kept), `getcwd` (a `counted-write` of the buffer, an
+`(unknown)` result: the buffer or null, to be tested and not dereferenced) and `pipe` (`(success zero)`: both descriptors
+are initialized only on the zero result, `fds[0]` read without the test is `uninitialized`). With `getenv`, `access`, `mkdir`,
+`unlink`, `open`, `close`, `read`, `write`, `dup2`, `kill`, `getpid` and `clock_gettime` (already described), the process and
+file-descriptor calls of first-party code are covered. Left refused, and why: `execvp` (its `argv` is an array of pointers
+read to a null element, an extent no form states, and its strings are read through them); `qsort` and `bsearch` (the
+comparison callback is code the contract cannot see, called with pointers into the array, which it may keep in a global:
+a local array's address would escape); `setenv`'s relatives `putenv` (it keeps the pointer it is given) and `popen`/`system`
+(they run arbitrary programs, whose effects on this process's files the checker does not model, though they touch no local).
+
 Still refused: `waitpid` with a null status, `realpath` with a null buffer, `sqlite3_bind_text` with `SQLITE_STATIC`, and
-any caller whose other calls (`std::ifstream`) have no contract. `lib/sqlcache/sqlcache.cpp` is still refused as a whole,
+any caller whose other calls have no contract. `lib/sqlcache/sqlcache.cpp` is still refused as a whole,
 by `return with unknown pointer provenance` in its libstdc++ instantiations, not by a SQLite call.
 
 First-party code: a `data()` call on a local non-const `std::vector` or `std::string` is an exclusive loan, so

@@ -682,7 +682,7 @@ class BorrowCallEffects
         next ['read', arg[1]] if arg.is_a?(Array) && arg[0] == 'position-ref' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
         next ['byval', arg[1]] if arg.is_a?(Array) && arg[0] == 'position' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
         next ['read', arg[1]] if arg.is_a?(Array) && arg[0] == 'keep' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'ptr'
-        next ['addr', 'void'] if arg.is_a?(Array) && arg == ['transient', 'void']
+        next ['addr', 'void'] if arg.is_a?(Array) && (arg == ['transient', 'void'] || arg == ['manipulator', 'void'])
         next arg unless arg.is_a?(Array) && arg[0] == 'init-opt' && arg.length == 2
         ['init', arg[1]]
       end

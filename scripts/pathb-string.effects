@@ -201,3 +201,23 @@
 ; read writes at most n bytes (counted-write: a weak update), write reads n.
 (call-effects "read" (returns long) (nothrow) (noescape) (closed) (args (value int) (counted-write unsigned_char 2) (value unsigned_long)))
 (call-effects "write" (returns long) (nothrow) (noescape) (closed) (args (value int) (counted unsigned_char 2) (value unsigned_long)))
+; std::string_view (char): a 16-byte value, _M_len at 0 and the pointer _M_str at 8. The view keeps a pointer into the characters
+; it was made from, so it is modeled as an iterator is: the conversion from a std::string stores the string's owned buffer
+; pointer under a shared loan of the string (a use after the string ends or changes is inactive-loan or loan-conflict), the
+; (const char *, n) constructor stores its pointer argument as given, and the accessors return a pointer loaded from the
+; view (the string's, so the same loan). Reading characters back through the view (operator[], data) needs the loan live;
+; a copy of the string made from the view (basic_string's constructor from a view) uses the held pointer (uses 1 8).
+; remove_prefix and remove_suffix move the pointer within the same buffer (advance). substr builds a view of the same buffer.
+; Not described: the comparisons, find and the other searches, begin/end, and a view of a wide string.
+(call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEcvSt17basic_string_viewIcS2_EEv" (returns void (into 0 8 (owned 1 shared))) (nothrow) (noescape) (closed) (args (init (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1EPKcm" (returns void (into 0 8 (from-arg 1 0 shared))) (nothrow) (noescape) (closed) (args (init (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (addr char) (value unsigned_long)))
+(call-effects "_ZNSt17basic_string_viewIcSt11char_traitsIcEEC1Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE"))))
+(call-effects "_ZNKSt17basic_string_viewIcSt11char_traitsIcEE4sizeEv" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE"))))
+(call-effects "_ZNKSt17basic_string_viewIcSt11char_traitsIcEE6lengthEv" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE"))))
+(call-effects "_ZNKSt17basic_string_viewIcSt11char_traitsIcEE5emptyEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE"))))
+(call-effects "_ZNKSt17basic_string_viewIcSt11char_traitsIcEE4dataEv" (returns (ptr (const char)) (loaded 0 8)) (nothrow) (noescape) (closed) (args (read (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE"))))
+(call-effects "_ZNKSt17basic_string_viewIcSt11char_traitsIcEEixEm" (returns (ptr (const char)) (loaded 0 8)) (nothrow) (noescape) (closed) (args (read (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (value unsigned_long)))
+(call-effects "_ZNSt17basic_string_viewIcSt11char_traitsIcEE13remove_prefixEm" (returns void) (nothrow) (noescape) (closed) (args (advance (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (value unsigned_long)))
+(call-effects "_ZNSt17basic_string_viewIcSt11char_traitsIcEE13remove_suffixEm" (returns void) (nothrow) (noescape) (closed) (args (advance (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (value unsigned_long)))
+(call-effects "_ZNKSt17basic_string_viewIcSt11char_traitsIcEE6substrEmm" (returns void (into 0 8 (loaded 1 8))) (may-throw) (noescape) (closed) (args (init (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (read (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (value unsigned_long) (value unsigned_long)))
+(call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEC1ISt17basic_string_viewIcS2_EvEERKT_RKS3_" (returns void (uses 1 8)) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE")) (addr (struct "_ZSaIcE"))))
