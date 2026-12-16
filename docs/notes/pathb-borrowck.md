@@ -1652,7 +1652,8 @@ and `_M_data()` returns that pointer. No `from-arg` offset names that memory. An
   (nothrow) (noescape) (closed) (args (read (struct "Str"))))
 ```
 
-`(owned K KIND)` takes the argument index and `shared` or `exclusive`, with the same rules on the
+`(owned K KIND)` (also `(owned K KIND (index N))` and `(owned K KIND (elem N))`, which select one element: see "Disjoint element
+references") takes the argument index and `shared` or `exclusive`, with the same rules on the
 source's mode and on `const` pointees as `from-arg`. Its range is the whole argument, so it overlaps
 any other source in that argument and cannot be combined with one. The checker, the QBE emitter and
 the emitter oracle parse it alike. At a call:
@@ -1712,6 +1713,108 @@ new form:
   result `inactive-loan` (`getter_held_expired.cpp`). A member that holds a plain pointer to a local with no loan (an
   aggregate-initialized `Parser ps{toks, 0}`, where no constructor's `into` effect lent it) names no loan to keep, and the
   call is refused (`owned result of a reference member that names no loan`); a constructor-bound member has the loan.
+
+### Disjoint element references
+
+`std::vector<T>::operator[]` takes the vector exclusively and returns an exclusive owned pointer, so two element references
+of one vector were `loan-conflict`, as two `&mut` of one `Vec` are: `auto &a = v[0]; auto &b = v[1]; use(a, b);` and
+`swap(v[i], v[j])` with different indices are valid C++. An owned source may now say which element of the owner's memory a call
+selects, and two references to provably different elements of one container are live together
+(`tests/pathb-borrow/elements/`).
+
+```text
+(call-effects "at" (returns (ptr int) (owned 0 exclusive (index 1))) (nothrow) (noescape) (closed)
+  (args (write (struct "Vec")) (value long)))
+(call-effects "front" (returns (ptr int) (owned 0 exclusive (elem 0))) (nothrow) (noescape) (closed)
+  (args (write (struct "Vec"))))
+```
+
+`(owned K KIND (index N))`: the result is the element that the `value` argument N selects of the memory argument K owns:
+address `base + N * sizeof(T)`, `T` the result's pointee (a `void` or unsized pointee is refused, since the range needs the
+element size; `KIND` is `shared` or `exclusive`, not `addr`). `(owned K KIND (elem N))`: element N itself (`front()` is element
+0). Both are trusted at calls, like every owned contract, and not checked against a defined body (`std::string`'s
+`operator[]` has a body that is). `scripts/pathb-containers.effects` and `scripts/pathb-string.effects` give `operator[]` and
+`at` of `std::vector`, `std::deque` and `std::string` the index form (const and non-const), and `front` the element form.
+`back()`, `data()`, `begin()`, `end()` and every mutator keep the plain form: the whole range. The three copies of the
+call-effects parser (`scripts/pathb-borrowck.rb`, `scripts/pathb-qbe-emit.rb`, `tests/mruby/oracle/pathb-qbe-emit.rb`) accept
+the same forms and refuse the same malformed ones (`tests/pathb-borrow/elements/form_*.ir`).
+
+**What a loan and a pointer carry.** At such a call the checker names the element as a descriptor:
+
+- `c|INDEX|SIZE`, for a constant index (the argument is a constant, or a register or local variable the checker knows to hold
+  one), the byte range `[INDEX * SIZE, (INDEX + 1) * SIZE)` of the owner's memory, with `SIZE` the element size of the result
+  type. An index of 2^40 or more is not tracked (the element is out of any real container, but its range must not be able to
+  wrap into another).
+- `s|SYM|SIZE`, for an index that is a symbolic value (below).
+- Nothing, for any other index: the whole range, as before.
+
+The implicit loan of a local vector (`&CALLEE#N`, as for any owned source) records the descriptor in the state
+(`elem:ID`), and the owned pointer it gives carries it as a tag after its range, `owned:ID @OFF+WIDTH #DESC@D`; a pointer given
+through a reference parameter's loan (no loan of its own) carries the same tag. `D` is how far into the element the pointer
+has moved. The call being applied (`@elem_new`) is compared with each live loan and each owned pointer of the same container
+at the two places where a call conflicts with them: an access to the vector's bytes (the argument of the call, whose loop over
+the live loans of the place skips a loan whose descriptor is provably different from the call's) and the end of the owned
+pointers a mutation through a loan gives (`expire_owned`, which keeps a tagged pointer whose descriptor is different from the
+call's). Every other access to the vector, a call without an element source in particular, has no descriptor and conflicts
+with every live loan and pointer exactly as before: `push_back`, `emplace_back`, `insert`, `erase`, `resize`, `reserve`,
+`clear`, `assign`, `swap`, `operator=`, a move, a destructor, a non-const `begin()` and `data()` take the vector exclusively,
+so a live element reference conflicts with them, and an element reference taken while an iterator or a `data()` pointer is
+live conflicts with theirs (`neg_mutators_*.cpp`, `neg_iterator_local.cpp`). A reference that outlives the vector is
+`inactive-loan` as before (`neg_scope.cpp`). Const references are shared loans: any number of them are live together, of the
+same element too (`pos_const.cpp`).
+
+**When two descriptors are different.** Both must name an element of the same size, and
+
+- two constants differ (their byte ranges `[I * SIZE, (I + 1) * SIZE)` do not overlap), or
+- two symbolic values are `conv(TOKEN + K0) + K1` of the same token, type and conversions, with exactly one of `K0` and `K1`
+  different: an addition of a constant and a widening conversion are injective, so the same value cannot give the same index
+  for two different constants.
+
+A constant against a symbolic value, two symbolic values of different tokens or shapes (`v[i]`, `v[j]`) and a symbolic pair
+whose two constants both differ are not provably different, and conflict.
+
+**Symbolic values** are tracked only in a function that calls an element source with an index that is not a constant, and only
+for integer locals that are plain slots (an argument region, whose memory the caller may alias, is not one). A symbolic value is
+a string, `c,T,N` for a constant and `v,TOKEN,T0,K0,CHAIN,K1` for `conv(TOKEN + K0) + K1`, that a register (`sym:%N`) or a
+variable (`sval:SLOT:OFF:WIDTH`) holds in the state. `iconv` to a type of the same width or wider (`CHAIN`), `wadd`, `cadd`,
+`wsub` and `csub` of a constant make the values; any other operation, a narrowing conversion included, makes none.
+
+- A load of a variable gives the value known for it (its last store of a known value, or an earlier load) or, when none is,
+  a new token named by the load. Every write of the variable's bytes forgets the value: a store, a call that takes its address,
+  a store through a pointer to it (the writes all pass through `access`, which looks at the slot the place resolves to).
+- The same load in the next iteration of a loop would give the same token to another value, so a load that makes a token that
+  the state may already name forgets every value, element descriptor and pointer tag made from it (`purge_token`).
+- A loop head gives each integer variable a new token, named by the head and the variable (`generalize_syms`), on its
+  entry edge and its back edge alike, and forgets what was known of the old one. The first and the later iterations then agree,
+  and what a pointer kept across iterations says of the old value (`neg_loop_carried.cpp`) is not related to the new one.
+- A join of two different values of a variable has no value: the next load makes a token.
+
+**Pointer arithmetic.** A pointer into an element may move: a field's address is a constant displacement, and `&v[0] + 1` reaches
+the next element. A tagged pointer moved by a constant stays within its element while `0 <= D + displacement < SIZE`, and keeps
+its tag; any other movement (a dynamic index, a displacement out of the element, `moved` for an iterator) drops the tag, and the
+loan it came from is treated as a whole-range loan for the rest of the function (`@elem_demoted`: the flag is set while the
+fixpoint visits the pointer arithmetic and the report pass reads it, so it holds at every conflict that is reported). `neg_arith.cpp`
+checks that `int *p = &v[0]; int *q = p + 1;` against `v[1]` is still `loan-conflict`.
+
+**Soundness.** A call without an element source behaves as before, and so does an element call against everything that has no
+descriptor, so the only new acceptance is two element calls on one container, with provably different descriptors. The
+contract says that call's result is the element at `base + index * sizeof(T)` and that it changes nothing, so the loans of the
+two calls cover different bytes, unless an index is out of range. A constant index is checked against a bound (and the byte
+ranges compared with the real element size from the call's result type, an unknown size being no element source at all), so
+a large constant cannot wrap into another element; a symbolic index is in range, as in the real call: an index out of
+the container is undefined behaviour whatever the checker says, and the range of an out-of-range index of a symbolic value
+could alias an element only through a wrap of `index * SIZE` that no in-range index makes. The checker keeps the
+other cases of aliasing it did not have to prove: a pointer's displacement, a value it cannot name, and the join and the loop
+that forget a value. The symbolic values are must-facts: a value is dropped by any write the checker sees, so a pointer that
+is made from one is never compared with the variable's later value, and every token a loop could reuse is regenerated.
+Bounds are not tracked.
+
+**Not covered.** Through a reference parameter, an element reference and a non-const `begin()` iterator are both owned pointers of
+the parameter's loan, which a call that only takes the address (`begin()`) does not mutate, so they coexist (this was so before; a
+local vector conflicts). `std::array` still has no contract. A read of the whole vector (`v.size()`, `v.empty()`) while an exclusive element reference is live is `loan-conflict`
+as before: the call reads only the vector's header, which no element reference reaches, but the contract has no way to say so yet.
+The same index twice in one expression (`lines[i] = f(lines[i])`) is the same element and still conflicts. An element reference alive across a call of an element source with an
+index of another shape is still `loan-conflict`: write the two indices as one variable plus constants.
 
 ### Iterators
 
@@ -2575,3 +2678,68 @@ A census of first-party files reported `uninitialized` errors that were not life
   Update: the out-parameter case (`string_to_number`'s `i`, and `raw_equal`'s `k`) is now accepted without the initializer
   ("Out-parameters written on success"); `free_index`'s `FreeVar f` is a partial initialization, not an out-parameter, and
   keeps its brace initialization.
+
+## Broad census of first-party sources
+
+`scripts/pathb-borrowck-census.sh [-j JOBS] [-t SECONDS] [-o OUTDIR] [-l LIST | FILE.cpp...]` runs the whole census in one
+command. It takes every `lib/`, `tools/` and `src/` C++ file and top-level `*.cpp` from `git ls-files` (not `3rd/`, `tests/`,
+`build/` or `.claude/`), smallest first, four at a time. Each file is lowered (`NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir`,
+with `CENSUS_INC`'s include directories) and checked in the gate view, each function on its own (`--emitted-only
+--infer-summaries --infer-loan-ends` and every `--effects` file; a copy of the checker prints `FNDONE`, `FNREFUSED` and
+`FNERROR` lines). The IR is deleted as soon as the line for the file is recorded, so the disk use stays small (`OUTDIR` keeps
+`summary.tsv`, one `NAME.err` per file and `totals.txt`). An ERROR (gate exit 1) is what a default borrow checker would turn
+into a failed build; a refusal (exit 3) only skips the check. Exit 2 (malformed IR) or any status but 0, 1 and 3 is a bug in
+the checker or the front end.
+
+Result of the final round (152 files; the files whose first-round result changed with a fix were checked again with the
+final checker, the others keep their first-round line):
+
+| | |
+| --- | --- |
+| files | 152 |
+| not lowered | 17: 12 need headers that are not in the checkout (`aie_api/aie.hpp`: the 4 files of `tools/xdna-llm/kernels`; `fused-gemm.hpp`; `Python.h`, `lauxlib.h`, `quickjs.h`, the embedded runtimes of `lib/poly/nfcpoly_{python,lua,js,php}.cpp`; `QObject`: `lib/pathb/call_qt.cpp`; `remote_transport.h`, a submodule: the 2 `tools/onnx-remote-workers` files), 5 make the front end exit 1 without a message (`tools/gc7000/glsl.cpp`, `tools/pathb-amdgpu-emit/main.cpp`, `tools/phpfe/php_lower.cpp`, `tools/mrbbc/mrb_lower.cpp`, `lib/ast/rb/nfcast_rb.cpp`; the stage 1 dump fails too, so it is the front end, not the checker) |
+| checked | 135 files: gate exit 0 for 8, exit 3 (some function refused) for 126, timeout (15 minutes in the first round, 25 in the last) for 1 (`lib/uop/nfcuop_cgen.cpp`), exit 1 or 2 for none |
+| functions | 26680 checked (summaries inferred for 23814), 22622 refused, **0 errors** |
+
+The first round (before the fixes below) had 6 errors in 5 files, 18 files that exited 2 (17 for the layout below, 1 for `stdout.cpp`; they also hid 8 more errors in 3
+files until they were checked) and 1 that crashed the checker; every one is triaged here.
+
+### Errors and checker defects found, with their triage
+
+False positives of the checker (fixed in `scripts/pathb-borrowck.rb`, regression tests in `tests/pathb-borrow/members/`):
+
+- `missing-drop` of a returned `std::string` in `tools/weak-symbols/weak_symbols.cpp` `strip_attributes` and
+  `tools/pathb-ptx-emit/ir.cpp` `read_string`: a function body that ends in `while (true) { ... return out; ... }`. EDG lowers the
+  loop test as `(ne int (const int 1) (const int 0))` with the `else` arm a `break`, and the checker followed that arm to the end
+  of the function, where `out` is live. `sequence` now follows only the taken arm of an `if` whose condition compares two integer
+  constants (`constant_condition`). Sound: a path that cannot run is dropped, and every loop exit that exists (a `break`, a
+  `return`) is still a path (`members/loop_forever_ok.cpp`; `loop_forever_dangling.cpp` shows an error inside such a loop is
+  still reported).
+- Exit 2 (`unknown semantic layout`) on 17 files with a `std::vector<S>` whose `S` has a `std::optional<std::string>` member
+  (`tools/lua54bc/lua54_chunk.cpp`, ...): the front end states a contract for `vector<S>::operator[]` but prints no
+  `borrow-layout` for `S` (the layout of `std::optional<std::string>` is not described). The contract table treated that as
+  malformed IR for the whole program. A contract naming a struct without a layout is now dropped, so the callee has no contract
+  and the function calling it is refused (`members/optional_string_vector.cpp`). Sound: no contract means refusal at the call.
+  The front end gap itself is left (a layout for `std::optional`).
+- A checker crash (`NoMethodError`, exit 1 without a diagnostic; `tools/gc7000/codegen.cpp`): a call whose write argument is an
+  element of a local array at a dynamic index (`x[i] = std::move(src)` with a non-trivial `operator=`) has no constant offset.
+  Refused (`memory call arguments at a dynamic index are not supported`, `members/call_dynamic_index.cpp`).
+
+Conservative cases fixed in the sources (no behaviour change), as in "Census triage: first-party errors":
+
+- `tools/gc7000/sim.cpp` `Machine::src`: `uint32_t tmp[4]` filled by a loop and read back: a store at a dynamic index is a weak
+  update, so the array never becomes initialized. `= {}`.
+- `lib/uop/nfcuop_onnx_import.cpp` `need_dtype` (`DType d; if (!dtype_of(t, d)) throw ...`), `lib/poly/nfcpoly.cpp`
+  `pb_parse_timestamp` (`long long y, mo, d, h, mi, se;` written by `pb_digits(...) && ...`), `lib/ast/py/nfcast_py_compile.cpp`
+  `Lexer::push` (`Tok k;` whose implicit constructor leaves `t` and `line` unset): the out-parameter and partial-initialization
+  patterns of the earlier triage. Initialized.
+- `loan-conflict` in `tools/pathb-ptx-emit/emit_fn.cpp` (`const std::string &d = ops[0]; ... ops[1]`) and
+  `tools/cuda-rewrite/cuda_rewrite.cpp` `unroll_markers` (`lines[i] = lines[i].substr(0, lines[i].find('#'))`): the non-const
+  `std::vector::operator[]` takes the vector exclusively and returns an exclusive owned alias (`scripts/pathb-containers.effects`),
+  so two element references of a local vector live at once conflict, as two `&mut` of one `Vec` would in Rust. Valid C++, left
+  as a known limitation of the contract (the first-party cases copy the element); `at`, `front`, `back` and `data` behave alike.
+- `tools/wasm-explorer/examples/stdout.cpp` declared `int write(...)`: the libc contract's result is `long` (`ssize_t`), and a
+  call whose declared result type disagrees with its contract is malformed IR (exit 2). Declared `long`.
+
+Not fixed: `nfcuop_cgen.cpp` is checked within 25 minutes by no round (the per-function view of its IR is the slowest in the
+tree); the five files that the front end does not lower.

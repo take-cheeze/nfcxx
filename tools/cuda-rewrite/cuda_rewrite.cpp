@@ -5184,7 +5184,9 @@ std::string unroll_markers(const std::string &text) {
     while (j < lines.size() && blank(lines[j])) j++;
     bool before_for = j < lines.size() && trimmed(lines[j]).compare(0, 3, "for") == 0 &&
                       (trimmed(lines[j]).size() == 3 || !ident_c((unsigned char)trimmed(lines[j])[3]));
-    lines[i] = before_for ? lines[i].substr(0, lines[i].find('#')) + "__nfcxx_unroll();" : std::string();
+    // (a copy: two lines[i] in one expression are two exclusive borrows of the vector to the borrow checker)
+    const std::string cur = lines[i];
+    lines[i] = before_for ? cur.substr(0, cur.find('#')) + "__nfcxx_unroll();" : std::string();
   }
   std::string out;
   for (size_t i = 0; i < lines.size(); i++) {

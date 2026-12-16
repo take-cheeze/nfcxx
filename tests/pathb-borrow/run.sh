@@ -1075,6 +1075,55 @@ for src in tests/pathb-borrow/library3/*.cpp; do
   echo "ok   $src (library contracts, third batch)"
   pass=$((pass + 1))
 done
+# Disjoint element references (docs/notes/pathb-borrowck.md, "Disjoint element references"): the (owned K KIND (index N)) and
+# (owned K KIND (elem N)) sources through the C++ frontend and the gate's effects files, and on a toy vector. In a .cpp,
+# // EXIT: is the exit status, each // DIAG: line a line the output must contain (all of them), and each // CONTRACT: line a
+# declared call-effects form appended to the module (a function that takes the vector by reference is checked against it:
+# an inferred summary of one that only passes the vector on is external, which checks nothing).
+for src in tests/pathb-borrow/elements/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  sed -n 's,^// CONTRACT: ,,p' "$src" >> "$tmp/source.ir"
+  want=$(sed -n 's,^// EXIT: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ]; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  sed -n 's,^// DIAG: ,,p' "$src" > "$tmp/diags"
+  while IFS= read -r line; do
+    grep -Fq -- "$line" "$tmp/out" || { echo "FAIL $src: no line '$line' in the output"; grep -v '^inferred:' "$tmp/out"; exit 1; }
+  done < "$tmp/diags"
+  echo "ok   $src (disjoint element references)"
+  pass=$((pass + 1))
+done
+# The same sources on a toy Vec: the checker's verdict, and the emitter and its oracle agreeing on every module (identical
+# QBE or the same refusal).
+#   form_two_consts, form_elem  indices 0 and 1, and (elem 0) against index 1: both live, checked
+#   form_same_const, form_push  the same index twice, and a push, while an element reference is live
+#   form_index_not_value, form_index_addr, form_elem_void  malformed sources: refused or rejected alike by all three parsers
+for src in tests/pathb-borrow/elements/*.ir; do
+  want=$(head -1 "${src%.ir}.expect")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$src" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! diff -u <(tail -n +2 "${src%.ir}.expect") "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    cat "$tmp/out"
+    exit 1
+  fi
+  erc=0; orc=0
+  scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/it.qbe" 2> "$tmp/it.err" || erc=$?
+  scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/it-oracle.qbe" 2> "$tmp/it-oracle.err" || orc=$?
+  case "$src" in */form_index_not_value*|*/form_elem_void*) ewant=3 ;; */form_index_addr*) ewant=1 ;; *) ewant=0 ;; esac
+  if [ "$erc" != "$ewant" ] || [ "$orc" != "$ewant" ] || ! cmp -s "$tmp/it.qbe" "$tmp/it-oracle.qbe" || ! cmp -s "$tmp/it.err" "$tmp/it-oracle.err"; then
+    echo "FAIL $src: emitter exit $erc, oracle exit $orc (expected $ewant, identical output)"
+    cat "$tmp/it.err" "$tmp/it-oracle.err"
+    exit 1
+  fi
+  echo "ok   $src (element sources)"
+  pass=$((pass + 1))
+done
 # A declared (span T) contract (docs/notes/pathb-borrowck.md, "Spans"): the checker verifies the body against it, the QBE
 # emitter and its oracle parse it, a non-scalar pointee is refused by each, and a body that writes through the pointer it
 # moved is refused.
