@@ -588,10 +588,6 @@ constexpr int kFirstReg = 6;
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
 constexpr long kMaxDepth = 16;
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
-// The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame, including alias dispatch context; with source
-// positions, the file and the line register's address too).
-constexpr std::size_t kGcFrameBytes = 72;
-std::size_t gc_frame_bytes() { return g_source_positions ? kGcFrameBytes + 16 : kGcFrameBytes; }
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
 // Float arguments passed unboxed (spec_farg_*): an argument R[a+pos] of the call being lowered that an operator or a MOVE of
@@ -735,6 +731,10 @@ int g_value_bytes = 8;
 // 64-bit integers of the lowering (a word of the 8-byte layout, the int64 of the 16-byte one) are long_long; long stays the
 // C long that the runtime's prototypes take (counts, statuses, the argc of a method).
 int g_pointer_bytes = 8;
+// The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame: nine pointer-sized words, including the alias dispatch
+// context; with source positions, the file and the line register's address too).
+constexpr std::size_t kGcFrameWords = 9;
+std::size_t gc_frame_bytes() { return (g_source_positions ? kGcFrameWords + 2 : kGcFrameWords) * static_cast<std::size_t>(g_pointer_bytes); }
 // A block record's slot: the runtime's MRBBC_BLK_REC_BYTES, a GCHdr and a Clo of the target's pointer size.
 std::size_t blk_rec_bytes() { return g_pointer_bytes == 4 ? 320 : 640; }
 bool g_no_ic = false;
@@ -7950,7 +7950,7 @@ std::string frame_unlink_ir(Ctx &c) {
 // The collector's roots (mrbrt.h, mrbbc_gc_enter): the slots of the function are placed in its frame after the registers,
 // so the frame is every value the function holds, and the function registers it on entry (the runtime sets it to nil) and
 // takes it off before it returns. A use of a slot `$"name"` in the body becomes an address in the frame; every `(return)`
-// jumps to the one exit, which calls mrbbc_gc_leave. The register record is the slot "gcf" (kGcFrameBytes).
+// jumps to the one exit, which calls mrbbc_gc_leave. The register record is the slot "gcf" (gc_frame_bytes).
 std::string spec_farg_leave(const Ctx &c);
 bool spec_bind(const Ctx &c);
 std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, const std::string &region_data = "", bool errors = false, const std::string &saved_error = "rerr") {
@@ -8064,10 +8064,10 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       for (const std::string &f : *c.sh.dbg_filenames) file += f + std::string(1, '\0');
     if (!file.empty() && mrb::dbg_line(c.irep, 0, nullptr) >= 0) {
       const std::string pf = c.fresh(), pl = c.fresh(), lr = c.fresh();
-      out << "  (let " << pf << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << kGcFrameBytes << "))\n";
+      out << "  (let " << pf << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << kGcFrameWords * static_cast<std::size_t>(g_pointer_bytes) << "))\n";
       out << "  (store (ptr unsigned_char) " << pf << " @\"" << symbol_data(c.sh, file) << "\")\n";
       out << "  (let " << lr << " (ptr unsigned_char) (offset " << base << " " << kV() * (frame_regs - 1) << "))\n";
-      out << "  (let " << pl << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << kGcFrameBytes + 8 << "))\n";
+      out << "  (let " << pl << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << (kGcFrameWords + 1) * static_cast<std::size_t>(g_pointer_bytes) << "))\n";
       out << "  (store (ptr unsigned_char) " << pl << " " << lr << ")\n";
     }
   }

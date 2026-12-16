@@ -154,7 +154,7 @@ int mrbbc_tag(const MV *v);
 /* The collector's roots (precise, the default; -DMRBBC_GC_CONSERVATIVE=1 scans the C stack instead). Every lowered function
  * registers its frame, the n values that are its registers and its slots, on entry (mrbbc_gc_enter sets them to nil) and
  * takes it off before it returns (mrbbc_gc_leave). The record is a slot of the function (MRBBC_GCFRAME_BYTES, the
- * lowering's kGcFrameBytes); pin is the argument vector of the frame's last splat call. Code outside the lowering that holds
+ * lowering's gc_frame_bytes); pin is the argument vector of the frame's last splat call. Code outside the lowering that holds
  * values across an allocation registers them the same way (runtime/gc_test.c). */
 #ifndef MRBBC_GC_CONSERVATIVE
 #define MRBBC_GC_CONSERVATIVE 0
@@ -183,10 +183,11 @@ typedef struct MrbbcGCFrame {
   MV *pos_line;
 #endif
 } MrbbcGCFrame;
+/* the lowering gives each frame nine pointer-sized words (eleven with source positions), mrb_lower.cpp's gc_frame_bytes */
 #if MRBBC_SOURCE_POSITIONS
-typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 88 ? 1 : -1];
+typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 11 * sizeof(void *) ? 1 : -1];
 #else
-typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 72 ? 1 : -1];
+typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 9 * sizeof(void *) ? 1 : -1];
 #endif
 #if MRBBC_SOURCE_POSITIONS
 /* Where the program is, innermost first: the file and line of each lowered frame that keeps one (a program lowered with
