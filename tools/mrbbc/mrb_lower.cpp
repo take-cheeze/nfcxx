@@ -318,7 +318,8 @@ struct Shared {
   std::map<std::string, std::vector<std::string>> world_chain;
   bool has_world = false;
   std::set<const mrb::Irep *> pruned;            // the method bodies --prune-uncalled leaves out (prune_uncalled_bodies)
-  std::set<std::string> native_names;            // the native methods' names (LowerOptions::native_methods)
+  std::set<std::string> native_names;
+  std::set<std::string> keep_names;            // the native methods' names (LowerOptions::native_methods)
   std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
   std::set<std::string> program_syms;            // every symbol of the module's ireps (gem layers: names for dynamic sends)
   const std::vector<std::string> *dbg_filenames = nullptr;
@@ -2189,6 +2190,12 @@ std::string sym_str_arg(Shared &sh, const std::string &name) {
   return g_strip_symtab ? "@\"" + symbol_data(sh, name) + "\"" : sym_arg(sh, name);
 }
 std::string sym_str_fn(const std::string &fn) { return (g_sym_ids && !g_strip_symtab) ? fn + "_i" : fn; }
+std::string sym_iv_arg(Shared &sh, const std::string &name) {
+  return (g_strip_symtab && sh.keep_names.count(name) != 0) ? sym_str_arg(sh, name) : sym_arg(sh, name);
+}
+std::string sym_iv_fn(const Shared &sh, const std::string &name, const std::string &fn) {
+  return (g_strip_symtab && sh.keep_names.count(name) != 0) ? fn : sym_fn(fn);
+}
 
 // A string literal's bytes as a data item, shared by every literal with the same bytes (the runtime copies or freezes it).
 std::string string_data(Shared &sh, const std::string &bytes) {
@@ -5238,15 +5245,15 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   const std::string sym = "@\"" + symbol_data(sh, acc.first) + "\"";
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
   if (g_no_ic) {
-    const std::string name = sym_arg(sh, acc.first);
+    const std::string name = sym_iv_arg(sh, acc.first);
     if (acc.second) {
       const std::string v = c.fresh();
       c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
-      c.line("(eval (call void &\"" + sym_fn("mrbbc_setiv") + "\" " + argv + " " + name + " " + v + "))");
+      c.line("(eval (call void &\"" + sym_iv_fn(sh, acc.first, "mrbbc_setiv") + "\" " + argv + " " + name + " " + v + "))");
       c.line("(copy " + vsize() + " " + ret + " " + v + ")");
       return;
     }
-    c.line("(eval (call void &\"" + sym_fn("mrbbc_getiv") + "\" " + ret + " " + argv + " " + name + "))");
+    c.line("(eval (call void &\"" + sym_iv_fn(sh, acc.first, "mrbbc_getiv") + "\" " + ret + " " + argv + " " + name + "))");
     return;
   }
   if (acc.second) {
@@ -7516,7 +7523,7 @@ void ivar_layout_tables(Shared &sh) {
   for (const auto &[cref, item] : g_ivar_tables) {
     for (const std::string &n : g_ivar_layout.at(cref)) {
       if (g_strip_symtab) {
-        idx = idx && sh.symtab_at.count(n) != 0;
+        idx = idx && sh.keep_names.count(n) == 0 && sh.symtab_at.count(n) != 0;
       } else {
         idx = idx && sh.symtab_at.count(sh.symbols.at(n)) != 0;
       }
@@ -8333,8 +8340,9 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
         break;
       case mrb::OP_GETIV: {
         if (g_no_ic) {
-          c.line("(eval (call void &\"" + sym_fn("mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
-                 sym_arg(sh, sym_at(body, x[1], q.pc)) + "))");
+          const std::string raw = sym_at(body, x[1], q.pc);
+          c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
+                 sym_iv_arg(sh, raw) + "))");
         } else {
           const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
           const std::string ic = ivar_ic(sh);
@@ -8344,8 +8352,9 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       }
       case mrb::OP_SETIV: {
         if (g_no_ic) {
-          c.line("(eval (call void &\"" + sym_fn("mrbbc_setiv") + "\" " + c.reg(0) + " " +
-                 sym_arg(sh, sym_at(body, x[1], q.pc)) + " " + c.reg(x[0]) + "))");
+          const std::string raw = sym_at(body, x[1], q.pc);
+          c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_setiv") + "\" " + c.reg(0) + " " +
+                 sym_iv_arg(sh, raw) + " " + c.reg(x[0]) + "))");
         } else {
           const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
           emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
@@ -19738,15 +19747,16 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         // R[a] = self.@Syms[b] (GETIV), or self.@Syms[b] = R[a] (SETIV); self is R(0): the main object at the top level
         const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
         if (g_no_ic) {
-          const std::string name = sym_arg(sh, sym_at(irep, x[1], in.pc));
+          const std::string raw = sym_at(irep, x[1], in.pc);
+          const std::string name = sym_iv_arg(sh, raw);
           // IVAR_LAYOUT (--ivar-slot-hints): self is an instance of the class the body is a method of, or of a subclass,
           // whose layout most likely has the name where the class's does (mrbbc_getiv_s checks it)
           long slot = -1;
-          if (g_sym_ids && g_ivar_slot_hints) {
+          if (g_sym_ids && g_ivar_slot_hints && !(g_strip_symtab && sh.keep_names.count(raw) != 0)) {
             const auto self_cls = g_ivar_self.find(&irep);
             const auto lay = self_cls == g_ivar_self.end() ? g_ivar_layout.end() : g_ivar_layout.find(self_cls->second);
             if (lay != g_ivar_layout.end()) {
-              const auto at = std::find(lay->second.begin(), lay->second.end(), sym_at(irep, x[1], in.pc));
+              const auto at = std::find(lay->second.begin(), lay->second.end(), raw);
               if (at != lay->second.end()) slot = at - lay->second.begin();
             }
           }
@@ -19757,9 +19767,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             else
               c.line("(eval (call void &\"mrbbc_setiv_s\" " + c.reg(0) + " " + name + " " + c.reg(x[0]) + " " + j + "))");
           } else if (in.op == mrb::OP_GETIV) {
-            c.line("(eval (call void &\"" + sym_fn("mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " + name + "))");
+            c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " + name + "))");
           } else {
-            c.line("(eval (call void &\"" + sym_fn("mrbbc_setiv") + "\" " + c.reg(0) + " " + name + " " + c.reg(x[0]) + "))");
+            c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_setiv") + "\" " + c.reg(0) + " " + name + " " + c.reg(x[0]) + "))");
           }
         } else {
           const std::string ic = ivar_ic(sh);
@@ -22436,16 +22446,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
 // lookup (mrbbc_def_in's 0 or 1), and the values are in the caller's frame, so the accessor needs no frame of its own.
 void lower_accessor(Shared &sh, int id) {
   const auto &acc = sh.accessors.at(id);
-  const std::string ivar = sym_arg(sh, acc.first);
+  const std::string ivar = sym_iv_arg(sh, acc.first);
   std::ostringstream fn;
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
   if (acc.second) {
     fn << "  (let %6 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
-       << "  (eval (call void &\"" << sym_fn("mrbbc_setiv") << "\" %1 " << ivar << " %6))\n";
+       << "  (eval (call void &\"" << sym_iv_fn(sh, acc.first, "mrbbc_setiv") << "\" %1 " << ivar << " %6))\n";
   }
-  fn << "  (eval (call void &\"" << sym_fn("mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n"
+  fn << "  (eval (call void &\"" << sym_iv_fn(sh, acc.first, "mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n"
      << "  (return (const int 0)))\n";
   sh.functions += fn.str();
 }
@@ -23201,6 +23211,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  sh.keep_names.insert(options.keep_names.begin(), options.keep_names.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
@@ -23298,6 +23309,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  sh.keep_names.insert(options.keep_names.begin(), options.keep_names.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
@@ -23775,6 +23787,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   load_world(sh, options);
   sh.dbg_filenames = &module.dbg_filenames;
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
+  sh.keep_names.insert(options.keep_names.begin(), options.keep_names.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
