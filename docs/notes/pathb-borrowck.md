@@ -1439,6 +1439,56 @@ its oracle parse them alike. Not covered: iterators of other containers (`std::s
 returns an iterator, which stores an owned pointer into its result buffer (`contract-escape`) and gets no summary.
 A comparison through an iterator held in memory the checker does not track (a heap object) is not checked.
 
+### Deques, and the vector members that keep or move elements
+
+`scripts/pathb-containers.effects`, `tests/pathb-borrow/deques/`.
+
+**Pointer elements** (`vector<GCObject *>`, `vector<const char *>`, `deque<T *>`). `push_back` and `emplace_back` now use
+the `copy` and `move` modes, which also give a `std::vector<std::string>` and a vector of plain structs their
+`push_back`/`emplace_back` (the `_M_realloc_insert` internals are never reached: the public member has the contract).
+A pointer pointee in such a mode becomes a `(keep (ptr T))` argument, a `read` that records the argument index (in the
+three copies of the call-effects parser). The vector keeps a copy of the pointer in memory the checker does not
+track, which by the escape rule holds no local address, so at the call the pointer slot's provenance must be
+`external` or null. A pointer to a local, into memory a place owns (`s.c_str()`, an element reference) or of unknown
+provenance is refused (`a pointer kept by a call may hold a local address` / `has unknown provenance`):
+`vec_ptr_ok.cpp` (a parameter's pointer, `new`, `nullptr`, a string literal) against `vec_ptr_local.cpp`. A function that
+pushes its own pointer parameter has no closed noescape summary, so its callers are refused; the same function checks.
+
+**Constructors and assignment.** `vector(n)`, `vector(n, value)`, the copy and move constructors, copy and move
+assignment, `assign(n, value)` and `resize(n, value)` (the allocator is `peek`ed, the value `copy`ed). A copy or move
+of the vector is the class itself, as for `std::function`.
+
+**insert and erase** of a vector take the vector exclusively (they move elements, and invalidate the iterators at and
+after the position, all of them on reallocation) and return an owned iterator under that exclusive loan. The position
+arguments are `(position "PREFIX")`: a `__normal_iterator` passed by value, or a `_Deque_iterator` the ABI passes by
+address, which is not a use of the loan its pointer holds, since the callee reads no pointer through it. The loans
+that pointer holds, and the container's loans that only temporaries hold (`v.begin() + 1` computes from a `begin()`
+temporary), end at the call: every pointer that held one, a copy of the iterator the caller keeps included, is a pointer
+through an ended loan, so a use afterwards is `inactive-loan` (`vec_erase_stale.cpp`). A loan a named variable holds
+(another iterator, a reference to an element) stays, and conflicts with the write: `vec_erase_other.cpp`. The classic
+`it = v.erase(it)` loop checks. Two `begin()` calls alive at once (`v.erase(v.begin(), v.begin() + 2)`) conflict as two
+non-const `begin`s do; write `v.begin() + 2` against `end()` or one `begin()` at a time. `insert` of a range, of an
+initializer list and `emplace(pos, ...)` are not described.
+
+**std::deque<T>.** The elements sit in separate chunks (not contiguous). In C++ a push at either end keeps the references
+to elements and invalidates the iterators, and an insert or erase in the middle invalidates everything. The checker has
+no loan that says "references stay, iterators do not", so every mutator takes the deque exclusively, exactly as a
+vector's does: it is sound, strictly stricter than C++ for a reference across `push_front`/`push_back`
+(`deque_ref_push.cpp` reports it; `deque_iter_push.cpp` and `deque_pop_loop.cpp` are the true invalidations). Described:
+the default, copy, move and `(n, value)` constructors, the destructor, assignment, `swap`, `size`, `empty`, `clear`,
+`resize(n)`, `push_back`, `push_front`, `emplace_back`, `emplace_front`, `pop_back`, `pop_front`, `operator[]`, `at`,
+`front`, `back` (an owned pointer, shared for a const deque, exclusive otherwise), `insert(pos, value)`, `erase(pos)`,
+`erase(first, last)`, and `begin`/`end`/`cbegin`/`cend` with the iterator's members (`*`, `->`, `[]`, `++`, `--`, `+=`,
+`-=`, `+`, `-`, `==`, `!=`). A `_Deque_iterator` is four pointers (current element, chunk bounds, map node); only the
+current one, at offset 0, gets a provenance, and the others are never dereferenced by the checker. The iterator buffer
+that the ABI passes as an ordinary pointer (32 bytes, not an `sret`) is written `(init "PREFIX")` in a template: it is
+the result buffer, not the object. Not described: `<`, `>`, `<=`, `>=` and the difference of two deque iterators,
+`shrink_to_fit`, `assign`, `emplace(pos, ...)`, the range and initializer-list constructors, `rbegin`/`rend`.
+
+**std::array<T, N>** stays refused (`array_refused.cpp`). Its elements are the object's own bytes, and a `from-arg`
+source names one offset, not the one an index selects, so a contract would give every element the offset of the first
+(initialization and range tracking would be wrong). No first-party file in the sample uses it.
+
 ### Associative container iterators
 
 `std::map`, `std::set`, `std::unordered_map` and `std::unordered_set` members that return an iterator, or a pair holding
@@ -1475,8 +1525,8 @@ conflict, because each takes the container exclusively; take the second after th
 const reference. A range-based `for` over a non-const `std::set` calls the const `begin()` on a register that is a
 pointer-to-const conversion of the `__range` slot; the implicit loan sees through that conversion (`ref_place`).
 
-Not described, so a function that calls them is refused: `erase(iterator)` and `erase(first, last)` (the argument
-iterator's own loan is live at the call, and the erased node is not tracked), `equal_range`, `emplace_hint`, `insert`
+Not described, so a function that calls them is refused: `erase(iterator)` and `erase(first, last)` of the associative containers (the argument
+iterator's own loan is live at the call, and the erased node is not tracked; a vector's and a deque's are described by the `position` arguments above), `equal_range`, `emplace_hint`, `insert`
 with a hint or an initializer list, `insert_or_assign`, `extract`, `merge`, `rbegin`/`rend`, an unordered container's
 bucket interface and `unordered_set::emplace` with a non-scalar argument. The trust is the contract's: the
 comparator, hasher and node constructors are not entered, as for the other members in `scripts/pathb-stdlib.effects`.
