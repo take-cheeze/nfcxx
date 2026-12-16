@@ -753,7 +753,7 @@ static bool str_to_int(const std::string& s, std::int64_t* out) {
 bool string_to_number(std::string_view sv, Value* out) {
   std::string s(sv);
   if (s.find('\0') != std::string::npos) return false;
-  std::int64_t i;
+  std::int64_t i = 0;  // set by str_to_int only when it returns true
   if (str_to_int(s, &i)) {
     *out = Value::integer(i);
     return true;
