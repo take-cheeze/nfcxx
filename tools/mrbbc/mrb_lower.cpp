@@ -309,6 +309,7 @@ struct Shared {
   };
   std::map<int, InlCallee> inl_ok;
   std::set<int> inl_no;
+  std::map<int, bool> no_unwind_cache;
   // --world-methods: the instance ancestors the boot recorded for each named class (the class first, in method-resolution order).
   // has_world says the table was given; then the chain of an owner is this one, not the program's superclasses.
   std::set<const mrb::Irep *> singleton_bodies;  // the method bodies of def self.name (SDEF): self is the class, not an instance
@@ -8026,6 +8027,40 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
 constexpr int kInlineCallMaxInsns = 24;
 bool esc_blocked(const EscPlan &p, std::size_t pc);  // defined after EscPlan
 
+// Accessors and leaf methods with no calls, closures, or block-return/break opcodes cannot trigger unwind_pending.
+bool method_cannot_unwind(Shared &sh, int m) {
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return false;
+  if (sh.accessors.count(m) != 0) return true;
+  if (const auto it = sh.no_unwind_cache.find(m); it != sh.no_unwind_cache.end()) return it->second;
+  auto cache = [&](bool v) { return sh.no_unwind_cache[m] = v; };
+  const mrb::Irep *body = method_body(sh, m);
+  if (body == nullptr || sh.pruned.count(body) != 0 || !body->reps.empty()) return cache(false);
+  std::vector<mrb::Insn> insns;
+  try {
+    insns = mrb::decode_iseq(*body);
+  } catch (const std::exception &) {
+    return cache(false);
+  }
+  for (const auto &in : insns) {
+    switch (in.op) {
+      case mrb::OP_SEND:
+      case mrb::OP_SEND0:
+      case mrb::OP_SENDB:
+      case mrb::OP_SSEND:
+      case mrb::OP_SSEND0:
+      case mrb::OP_SSENDB:
+      case mrb::OP_SUPER:
+      case mrb::OP_CALL:
+      case mrb::OP_RETURN_BLK:
+      case mrb::OP_BREAK:
+        return cache(false);
+      default:
+        break;
+    }
+  }
+  return cache(true);
+}
+
 // The eligible, decoded body of a method number m, or nullptr. Cached: the decode and the check are done once per method.
 const Shared::InlCallee *inline_callee(Shared &sh, int m) {
   if (sh.inl_no.count(m) != 0) return nullptr;
@@ -8944,7 +8979,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch && direct_m >= 0 && mode != SendMode::kSend && !has_blk && k == 0 && n != 15 &&
       (c.esc == nullptr || !esc_blocked(*c.esc, c.pc)) && !c.fret_meth && !c.fret_acc && c.spec_name != name &&
       emit_inline_call(c, sh, direct_m, name, a, mode == SendMode::kSelf ? 0u : a, n, in)) {
-    emit_unwind_check(c);
     return;
   }
   const std::vector<std::pair<int, std::string>> owner_arms =
@@ -9015,13 +9049,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       stk_send_hook(c, id, name, a, n, ca.argv);
       const VargsCall *va = std::exchange(c.vcall, nullptr);
       c.vcall_taken = va != nullptr;
+      const std::set<int> *only = c.cf_insn == &in ? &c.cf_keep : nullptr;
+      std::set<int> direct_only;
+      if (!only && direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode) {
+        direct_only.insert(direct_m);
+        only = &direct_only;
+      }
       const bool shared_handled = emit_method_branches(c, sh, name, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, nullptr, "", va,
-                                                       c.cf_insn == &in ? &c.cf_keep : nullptr);
+                                                       only);
       // a native method's id is not a program method's: the hook runs it (it ignores the program's ids, as the branches above do)
       if ((native || file_io_read(name) || g_module_mode) && !shared_handled) emit_native_call(c, id, c.reg(a), ca.argv, blk, ca.argc, ca.kw, k);
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
-      } else {
+      } else if (!(direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode &&
+                   method_cannot_unwind(sh, direct_m))) {
         emit_unwind_check(c);
       }
       const std::string neg = c.fresh();
@@ -9589,7 +9630,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval " + call + ")");
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
-      } else {
+      } else if (!(direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode &&
+                   method_cannot_unwind(sh, direct_m))) {
         emit_unwind_check(c);
       }
     } else if (nb_found) {
@@ -9605,7 +9647,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(let " + sd_id + " int " + call + ")");
       if (has_blk) {
         emit_block_site(c, c.reg(a), in.pc + in.len);
-      } else {
+      } else if (!(direct_m >= 0 && !native && !file_io_read(name) && !g_module_mode &&
+                   method_cannot_unwind(sh, direct_m))) {
         emit_unwind_check(c);
       }
       const std::string neg = c.fresh();
@@ -19180,7 +19223,6 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if ((c.esc == nullptr || !esc_blocked(*c.esc, c.pc)) && k == 0 && n != 15 && in.op != mrb::OP_SSENDB &&
             !c.fret_meth && !c.fret_acc && c.spec_name != name &&
             emit_inline_call(c, sh, direct_m, name, x[0], /* recv */ 0, n, in)) {
-          emit_unwind_check(c);
           break;
         }
         const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k, true);
@@ -22247,7 +22289,8 @@ void lower_accessor(Shared &sh, int id) {
     fn << "  (let %6 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
        << "  (eval (call void &\"" << sym_fn("mrbbc_setiv") << "\" %1 " << ivar << " %6))\n";
   }
-  fn << "  (eval (call void &\"" << sym_fn("mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n" << kMethodFlag;
+  fn << "  (eval (call void &\"" << sym_fn("mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n"
+     << "  (return (const int 0)))\n";
   sh.functions += fn.str();
 }
 
@@ -22258,7 +22301,8 @@ void lower_dyn_accessor(Shared &sh, int id, bool writer) {
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
-  fn << "  (eval (call void &\"mrbbc_dyn_attr_call\" %0 %1 (const int " << (writer ? 1 : 0) << ")))\n" << kMethodFlag;
+  fn << "  (eval (call void &\"mrbbc_dyn_attr_call\" %0 %1 (const int " << (writer ? 1 : 0) << ")))\n"
+     << "  (return (const int 0)))\n";
   sh.functions += fn.str();
 }
 
