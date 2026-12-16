@@ -39,6 +39,7 @@
 #include <unistd.h>
 
 #include <fstream>
+#include <iterator>
 #include <thread>
 
 #include "nfcpoly_go.hpp"
@@ -1561,11 +1562,11 @@ struct Late {  // registered after a function that mentions it (go_tests)
 #ifdef TEST_GO
 static const char* g_self = "/proc/self/exe";  // this binary, for the child process of the goroutine test (main sets it from argv[0])
 
-// Runs `go_child` (below) in a child process of this binary and returns its exit status (-1, -2: the spawn or the wait failed,
-// 128 + the signal when a signal ended it). The child's stderr goes to a temporary file: the Go runtime prints a fatal panic and
-// a trace there, and a sanitizer reports there too. When the child does not exit with 0 (the afterfunc mode exits by design),
-// the last lines of that file are printed, so a failed check says what the child died of.
-static int go_child_status(const char* mode) {
+// Runs `go_child` (below) once in a child process of this binary and returns its exit status (-1, -2: the spawn or the wait
+// failed, 128 + the signal when a signal ended it). The child's stderr goes to a temporary file, whose contents are returned in
+// `err`: the Go runtime prints a fatal panic and a trace there, and a sanitizer reports there too.
+static int go_child_once(const char* mode, std::string& err) {
+  err.clear();
   char errpath[] = "/tmp/nfcpoly-go-child-XXXXXX";
   int errfd = mkstemp(errpath);
   if (errfd < 0) return -1;
@@ -1588,16 +1589,66 @@ static int go_child_status(const char* mode) {
     return -2;
   }
   const int status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
-  if (status != 0 && std::string(mode) != "afterfunc") {
-    std::printf("  go child \"%s\" exited with %d; its stderr (last lines):\n", mode, status);
-    std::ifstream in(errpath);
-    std::vector<std::string> lines;
-    for (std::string line; std::getline(in, line);) lines.push_back(line);
-    const size_t from = lines.size() > 40 ? lines.size() - 40 : 0;
-    for (size_t i = from; i < lines.size(); i++) std::printf("    %s\n", lines[i].c_str());
-    if (lines.empty()) std::printf("    (no output)\n");
-  }
+  std::ifstream in(errpath);
+  err.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   unlink(errpath);
+  return status;
+}
+
+// The tail of a child's stderr, for a failed check: the last lines of `err`, or a note that there was none.
+static void go_child_print_stderr(const char* mode, int status, const std::string& err) {
+  std::printf("  go child \"%s\" exited with %d; its stderr (last lines):\n", mode, status);
+  std::vector<std::string> lines;
+  size_t from = 0;
+  while (from < err.size()) {
+    size_t to = err.find('\n', from);
+    if (to == std::string::npos) to = err.size();
+    lines.push_back(err.substr(from, to - from));
+    from = to + 1;
+  }
+  const size_t first = lines.size() > 40 ? lines.size() - 40 : 0;
+  for (size_t i = first; i < lines.size(); i++) std::printf("    %s\n", lines[i].c_str());
+  if (lines.empty()) std::printf("    (no output)\n");
+}
+
+// True when libasan is loaded into this process (the build is -fsanitize=address). Not a macro test: nfcxx preprocesses with its
+// own front end, which does not define __SANITIZE_ADDRESS__, and only gcc sees the instrumented C.
+static bool under_asan() {
+  static const bool asan = [] {
+    std::ifstream maps("/proc/self/maps");
+    for (std::string line; std::getline(maps, line);)
+      if (line.find("libasan") != std::string::npos) return true;
+    return false;
+  }();
+  return asan;
+}
+
+// Runs the child of `mode` and returns its exit status. `expected` says whether a status is the one the mode is meant to end
+// with (0 for every mode but afterfunc, which exits by design with the runtime's fatal panic: 2, or 128 + SIGABRT). When it is
+// not, the last lines of the child's stderr are printed, so a failed check says what the child died of.
+//
+// Under -fsanitize=address a child can die of libasan itself: the Go runtime starts its threads through cgo while the
+// sanitizer's thread registry is being updated, and gcc 13's libasan races (an `AddressSanitizer: CHECK failed:` abort in
+// sanitizer_thread_registry.cpp or sanitizer_common.h, or a crash in the registry that prints nothing). About one child in a
+// thousand, whatever the mode; tests/poly/asan-go.sh retries the same race for the host itself. Such a death is retried, up to
+// three runs in all, and only then: a child that a sanitizer reported on ("ERROR: AddressSanitizer", "ERROR: LeakSanitizer": a
+// finding in the code under test) or one that died any other way is not.
+static int go_child_status(const char* mode) {
+  const bool by_design = std::string(mode) == "afterfunc";
+  auto expected = [&](int status) { return by_design ? (status == 2 || status == 128 + SIGABRT) : status == 0; };
+  int status = 0;
+  std::string err;
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    status = go_child_once(mode, err);
+    if (expected(status) || status < 0) break;
+    const bool finding = err.find("ERROR: AddressSanitizer") != std::string::npos || err.find("ERROR: LeakSanitizer") != std::string::npos;
+    const bool libasan_race = under_asan() && !finding &&
+                              (err.find("AddressSanitizer: CHECK failed: sanitizer_") != std::string::npos ||
+                               (err.empty() && status == 128 + SIGSEGV));
+    if (!libasan_race || attempt == 3) break;
+    std::printf("  go child \"%s\" died of libasan's thread-registry race (status %d): run %d of 3 again\n", mode, status, attempt + 1);
+  }
+  if (!expected(status)) go_child_print_stderr(mode, status, err);
   return status;
 }
 
@@ -1987,7 +2038,6 @@ outer:
   CHECK(go_child_status("guarded") == 0);  // the same panic inside nfc.Go: reported, and the child ran on
   {
     const int bare = go_child_status("afterfunc");  // not contained: the process ends with the runtime's fatal panic
-    if (!(bare == 2 || bare == 128 + SIGABRT)) std::printf("  afterfunc child status: %d (expected 2 or %d)\n", bare, 128 + SIGABRT);
     CHECK(bare == 2 || bare == 128 + SIGABRT);
   }
 
