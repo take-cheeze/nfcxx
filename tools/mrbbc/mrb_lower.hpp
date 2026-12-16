@@ -80,6 +80,10 @@ struct LowerOptions {
   // --static-const: a GETCONST of a constant the program defines at a site the lowering knows reads a slot that the site's
   // CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while the slot holds no value; word layouts only
   bool static_const = false;
+  // --closed-consts: the closed world's constants are resolved when lowering (an Integer, nil, true or false constant is inlined, a
+  // class or a value is one global its definition writes), with no lookup, no check and no cache; word layouts only
+  bool closed_consts = false;
+  std::string closed_native;  // --closed-native=FILE: the core and host constants (one per line) read once at the start of the program
   std::string static_const_only;  // --static-const-only=FILE: only the constants it lists (full names, one per line) get a slot
   std::string static_const_list;  // --static-const-list=FILE
   bool static_const_report = false;  // --static-const-report: the GETCONST sites by how statically they resolve, to stderr
