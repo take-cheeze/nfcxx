@@ -191,13 +191,6 @@ bool read_typed_natives(const std::string &file, std::vector<mrbbc::TypedNative>
 
 int main(int argc, char **argv) {
   mrbbc::LowerOptions options;
-  // MRBBC_LOWER_TEST_OFF=call_facts,static_dynamic_sends (a comma list): the test runner turns a rule off for a negative case (facts/run.sh). Not an
-  // option: no user build sets it.
-  if (const char *off = std::getenv("MRBBC_LOWER_TEST_OFF")) {
-    const std::string names = off;
-    if (names.find("call_facts") != std::string::npos) options.call_facts = false;
-    if (names.find("static_dynamic_sends") != std::string::npos) options.static_dynamic_sends = false;
-  }
   const char *path = nullptr;
   bool usage = false, report = false, owners_only = false, report_facts = false, list_gems = false, unused_gems = false, without_unused = false;
   std::string dump_layer;
@@ -231,6 +224,10 @@ int main(int argc, char **argv) {
       options.direct_static_sends = true;  // (the default; kept so existing command lines still work)
     } else if (arg == "--no-direct-static-sends") {
       options.direct_static_sends = false;
+    } else if (arg == "--no-call-facts") {
+      options.call_facts = false;
+    } else if (arg == "--no-static-dynamic-sends") {
+      options.static_dynamic_sends = false;
     } else if (arg == "--world-enter") {
       options.world_enter = true;
     } else if (arg == "--trace-reflection") {

@@ -76,10 +76,10 @@ struct LowerOptions {
   // goes to stderr.
   bool direct_static_sends = true;
   // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
-  // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On for the closed world; no flag.
+  // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On by default; --no-call-facts disables it.
   bool call_facts = true;
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
-  // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. Test-only off: MRBBC_LOWER_TEST_OFF.
+  // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
   // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
