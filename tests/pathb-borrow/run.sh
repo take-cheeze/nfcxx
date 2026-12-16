@@ -1154,6 +1154,31 @@ scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$tmp/str-bad.ir" > "
 [ "$rc" = 3 ] && grep -Fq 'a string write holds unconditionally' "$tmp/out" || { echo "FAIL a counted-write-str with a success condition was accepted"; cat "$tmp/out"; exit 1; }
 echo "ok   a counted-write-str has no success condition"
 pass=$((pass + 1))
+# (success nonzero) (docs/notes/pathb-borrowck.md, "Out-parameters written on success"): a bool or integer result is nonzero
+# where the call succeeded. It takes no operand and is parsed alike by the checker, the QBE emitter and its oracle; the
+# checker also refuses it on a result that is not an int, long or bool.
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  opt=--no-prune; [ "$emitter" != scripts/pathb-borrowck.rb ] || opt=--infer-loan-ends
+  for bad in 's/"fill" (returns int)/"fill" (returns int (success nonzero extra))/' 's/"fill" (returns int)/"fill" (returns int (success maybe))/' \
+             's/"fill" (returns int)/"fill" (returns int (success nonzero) (success zero))/'; do
+    rc=0
+    sed "$bad" tests/pathb-borrow/calls/str_write_ok.ir > "$tmp/succ-bad.ir"
+    scripts/mrb.rb "$emitter" $opt "$tmp/succ-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+    [ "$rc" != 0 ] && grep -Fq 'success contract form' "$tmp/out" || { echo "FAIL $emitter accepted a malformed success form ($bad)"; cat "$tmp/out"; exit 1; }
+  done
+  rc=0
+  sed 's/"fill" (returns int)/"fill" (returns int (success nonzero))/' tests/pathb-borrow/calls/str_write_ok.ir > "$tmp/succ-ok.ir"
+  scripts/mrb.rb "$emitter" $opt "$tmp/succ-ok.ir" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" = 0 ] || { echo "FAIL $emitter rejected (success nonzero)"; cat "$tmp/out"; exit 1; }
+  echo "ok   $emitter accepts (success nonzero) and rejects malformed success forms"
+  pass=$((pass + 1))
+done
+rc=0
+sed 's/"fill" (returns int)/"fill" (returns short (success nonzero))/' tests/pathb-borrow/calls/str_write_ok.ir > "$tmp/succ-short.ir"
+scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$tmp/succ-short.ir" > "$tmp/out" 2>&1 || rc=$?
+[ "$rc" = 3 ] && grep -Fq 'success contracts require an integer result' "$tmp/out" || { echo "FAIL (success nonzero) on a short result was accepted"; cat "$tmp/out"; exit 1; }
+echo "ok   (success nonzero) needs an int, long or bool result"
+pass=$((pass + 1))
 # noreturn (docs/notes/pathb-borrowck.md, "noreturn"): a (noreturn) summary, declared or inferred from a body that no normal
 # return reaches, ends the path at a call; each fixture runs with summary inference and inferred loan ends.
 for src in tests/pathb-borrow/noreturn/*.ir; do
