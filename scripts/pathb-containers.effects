@@ -20,8 +20,11 @@
 (system-effects "_ZNSt6vectorI" "E7reserveEm" (returns) (may-throw) (args write value))
 (system-effects "_ZNSt6vectorI" "E6resizeEm" (returns) (may-throw) (args write value))
 (system-effects "_ZNSt6vectorI" "E8pop_backEv" (returns) (nothrow) (args write))
-(system-effects "_ZNSt6vectorI" "E9push_backERK" (returns) (may-throw) (args write read))
-(system-effects "_ZNSt6vectorI" "E9push_backEO" (returns) (may-throw) (args write write))
+(system-effects "_ZNSt6vectorI" "E9push_backERK" (returns) (may-throw) (args write copy))
+(system-effects "_ZNSt6vectorI" "E9push_backEO" (returns) (may-throw) (args write move))
+(system-effects "_ZNSt6vectorI" "E12emplace_backIJRK" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt6vectorI" "E12emplace_backIJR" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt6vectorI" "E12emplace_backIJ" (returns (owned 0 exclusive)) (may-throw) (args write move))
 (system-effects "_ZNKSt6vectorI" "EixEm" (returns (owned 0 shared)) (nothrow) (args read value))
 (system-effects "_ZNSt6vectorI" "EixEm" (returns (owned 0 exclusive)) (nothrow) (args write value))
 (system-effects "_ZNKSt6vectorI" "E2atEm" (returns (owned 0 shared)) (may-throw) (args read value))
@@ -32,6 +35,31 @@
 (system-effects "_ZNSt6vectorI" "E4backEv" (returns (owned 0 exclusive)) (nothrow) (args write))
 (system-effects "_ZNKSt6vectorI" "E4dataEv" (returns (owned 0 shared)) (nothrow) (args read))
 (system-effects "_ZNSt6vectorI" "E4dataEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+; Constructors, assignment and the mutators that take an element or an iterator. A copied or moved element is kept by the
+; vector, in memory it owns and the checker does not track: a copy or move mode accepts a scalar, a std::string, a plain
+; struct or the vector's own class, and a pointer element only when the pointer is external or null (keep: a pointer to a
+; local, or into memory a place owns, is refused). The allocator argument is an empty class, read and not kept (peek).
+; insert and erase move elements and invalidate the iterators and references at and after the position (all of them when
+; insert reallocates), so they take the vector exclusively, as push_back does; their result iterator is an owned pointer
+; under that exclusive loan. The iterator arguments are passed by value (byval) and not kept.
+(system-effects "_ZNSt6vectorI" "EC1EmRK" (returns) (may-throw) (args init value copy peek))
+(system-effects "_ZNSt6vectorI" "EC2EmRK" (returns) (may-throw) (args init value copy peek))
+(system-effects "_ZNSt6vectorI" "EC1EmRK" (returns) (may-throw) (args init value peek))
+(system-effects "_ZNSt6vectorI" "EC2EmRK" (returns) (may-throw) (args init value peek))
+(system-effects "_ZNSt6vectorI" "EC1ERK" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt6vectorI" "EC2ERK" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt6vectorI" "EC1EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt6vectorI" "EC2EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt6vectorI" "EaSERK" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt6vectorI" "EaSEO" (returns (from-arg 0 0 exclusive)) (nothrow) (args write move))
+(system-effects "_ZNSt6vectorI" "E6assignEmRK" (returns) (may-throw) (args write value copy))
+(system-effects "_ZNSt6vectorI" "E6resizeEmRK" (returns) (may-throw) (args write value copy))
+(system-effects "_ZNSt6vectorI" "E6insertEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args init write (position "_ZN9__gnu_cxx17__normal_iteratorI") copy))
+(system-effects "_ZNSt6vectorI" "E5eraseEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args init write (position "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZNSt6vectorI" "E5eraseEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args init write (position "_ZN9__gnu_cxx17__normal_iteratorI") (position "_ZN9__gnu_cxx17__normal_iteratorI")))
 ;
 ; Iterators (docs/notes/pathb-borrowck.md, "Iterators"). begin() and cbegin() return, through the caller's buffer, a
 ; __normal_iterator whose element pointer points into the elements the vector owns: (into 0 0 (owned 1 KIND)) gives it
@@ -47,6 +75,87 @@
 (system-effects "_ZNKSt6vectorI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
 (system-effects "_ZNKSt6vectorI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
 (system-effects "_ZNSt6vectorI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+; std::deque<T> (_ZNSt5dequeI / _ZNKSt5dequeI). The elements live in separate chunks, so they are NOT contiguous, and a
+; push at either end keeps the references to the elements but invalidates the iterators, while an insert or erase in the
+; middle invalidates everything. The checker has no loan that says "references stay valid, iterators do not", so every
+; mutator takes the deque exclusively, as a vector's does: a reference or iterator that is still used after any push,
+; pop, insert, erase or clear is reported, which is stricter than the C++ rules for the ends and exact for the middle. The
+; element access, the element rules (copy, move, keep: a pointer element must be external or null) and the iterators
+; (the 4-pointer _Deque_iterator, whose current-element pointer is at offset 0) are the vector's.
+(system-effects "_ZNSt5dequeI" "EC1Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt5dequeI" "EC2Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt5dequeI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt5dequeI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt5dequeI" "EC1EmRK" (returns) (may-throw) (args init value copy peek))
+(system-effects "_ZNSt5dequeI" "EC2EmRK" (returns) (may-throw) (args init value copy peek))
+(system-effects "_ZNSt5dequeI" "EC1EmRK" (returns) (may-throw) (args init value peek))
+(system-effects "_ZNSt5dequeI" "EC2EmRK" (returns) (may-throw) (args init value peek))
+(system-effects "_ZNSt5dequeI" "EC1ERK" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt5dequeI" "EC2ERK" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt5dequeI" "EC1EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt5dequeI" "EC2EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt5dequeI" "EaSERK" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "EaSEO" (returns (from-arg 0 0 exclusive)) (nothrow) (args write move))
+(system-effects "_ZNKSt5dequeI" "E4sizeEv" (returns) (nothrow) (args read))
+(system-effects "_ZNKSt5dequeI" "E5emptyEv" (returns) (nothrow) (args read))
+(system-effects "_ZNSt5dequeI" "E4swapERS" (returns) (nothrow) (args write (write "_ZSt5dequeI")))
+(system-effects "_ZNSt5dequeI" "E5clearEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt5dequeI" "E6resizeEm" (returns) (may-throw) (args write value))
+(system-effects "_ZNSt5dequeI" "E8pop_backEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt5dequeI" "E9pop_frontEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt5dequeI" "E9push_backERK" (returns) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E9push_backEO" (returns) (may-throw) (args write move))
+(system-effects "_ZNSt5dequeI" "E10push_frontERK" (returns) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E10push_frontEO" (returns) (may-throw) (args write move))
+(system-effects "_ZNSt5dequeI" "E12emplace_backIJRK" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E12emplace_backIJR" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E12emplace_backIJ" (returns (owned 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNSt5dequeI" "E13emplace_frontIJRK" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E13emplace_frontIJR" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E13emplace_frontIJ" (returns (owned 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNKSt5dequeI" "EixEm" (returns (owned 0 shared)) (nothrow) (args read value))
+(system-effects "_ZNSt5dequeI" "EixEm" (returns (owned 0 exclusive)) (nothrow) (args write value))
+(system-effects "_ZNKSt5dequeI" "E2atEm" (returns (owned 0 shared)) (may-throw) (args read value))
+(system-effects "_ZNSt5dequeI" "E2atEm" (returns (owned 0 exclusive)) (may-throw) (args write value))
+(system-effects "_ZNKSt5dequeI" "E5frontEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt5dequeI" "E5frontEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZNKSt5dequeI" "E4backEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt5dequeI" "E4backEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZNKSt5dequeI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") read))
+(system-effects "_ZNKSt5dequeI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") read))
+(system-effects "_ZNSt5dequeI" "E5beginEv" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") addr))
+(system-effects "_ZNKSt5dequeI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") addr))
+(system-effects "_ZNKSt5dequeI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") addr))
+(system-effects "_ZNSt5dequeI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") addr))
+(system-effects "_ZNSt5dequeI" "E6insertESt15_Deque_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args (init "_ZSt15_Deque_iteratorI") write (position "_ZSt15_Deque_iteratorI") copy))
+(system-effects "_ZNSt5dequeI" "E5eraseESt15_Deque_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args (init "_ZSt15_Deque_iteratorI") write (position "_ZSt15_Deque_iteratorI")))
+(system-effects "_ZNSt5dequeI" "E5eraseESt15_Deque_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args (init "_ZSt15_Deque_iteratorI") write (position "_ZSt15_Deque_iteratorI") (position "_ZSt15_Deque_iteratorI")))
+;
+; std::_Deque_iterator<T, Ref, Ptr>: _M_cur (the element), _M_first and _M_last (its chunk) and _M_node (the chunk's slot in
+; the map), at offsets 0, 8, 16 and 24. Only _M_cur is given a provenance (the element pointer, owned); the chunk
+; pointers are never dereferenced by the checker. The members are the __normal_iterator's.
+(system-effects "_ZNKSt15_Deque_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt15_Deque_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt15_Deque_iteratorI" "EixEl" (returns (loaded 0 0)) (nothrow) (args read value))
+(system-effects "_ZNKSt15_Deque_iteratorI" "EplEl" (returns (into 0 0 (loaded 1 0))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") read value))
+(system-effects "_ZNKSt15_Deque_iteratorI" "EmiEl" (returns (into 0 0 (loaded 1 0))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") read value))
+(system-effects "_ZNSt15_Deque_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt15_Deque_iteratorI" "EmmEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt15_Deque_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") advance value))
+(system-effects "_ZNSt15_Deque_iteratorI" "EmmEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") advance value))
+(system-effects "_ZNSt15_Deque_iteratorI" "EpLEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt15_Deque_iteratorI" "EmIEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt15_Deque_iteratorI" "EC1ERKS" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZNSt15_Deque_iteratorI" "EC2ERKS" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZNSt15_Deque_iteratorI" "EC1IS_" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZNSt15_Deque_iteratorI" "EC2IS_" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZStneRKSt15_Deque_iteratorI" "" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt15_Deque_iteratorI") (read "_ZSt15_Deque_iteratorI")))
+(system-effects "_ZSteqRKSt15_Deque_iteratorI" "" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt15_Deque_iteratorI") (read "_ZSt15_Deque_iteratorI")))
 ;
 ; std::basic_string's iterators (__cxx11::basic_string<C>), the same way: the characters are memory the string owns
 ; (its local buffer or the heap; data() and operator[] give them the same provenance, scripts/pathb-string.effects), so

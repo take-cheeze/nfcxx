@@ -511,7 +511,26 @@ class BorrowCallEffects
     optional = []
     transient = []
     manipulator = []
+    kept = []
+    positions = []
     args = args.each_with_index.map do |arg, i|
+      # (position T): a struct passed by value that names a position in a container (an iterator): the callee reads no
+      # pointer through it, and the call is no use of the loan the pointer it holds keeps (apply_call_effects).
+      if arg.is_a?(Array) && arg[0] == 'position' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
+        positions << i
+        next ['byval', arg[1]]
+      end
+      # (position-ref T): the same for one the ABI passes by address (a read of the caller's copy).
+      if arg.is_a?(Array) && arg[0] == 'position-ref' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
+        positions << i
+        next ['read', arg[1]]
+      end
+      # (keep T): a read of a pointer the callee keeps a copy of (a pushed element of pointer type): the pointer it
+      # holds must be external or null (apply_call_effects).
+      if arg.is_a?(Array) && arg[0] == 'keep' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'ptr'
+        kept << i
+        next ['read', arg[1]]
+      end
       if arg.is_a?(Array) && arg[0] == 'transient' && arg == ['transient', 'void']
         transient << i
         next ['addr', 'void']
@@ -709,7 +728,7 @@ class BorrowCallEffects
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
     [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
-            throws: bh(f[3]) == 'may-throw', variadic: variadic, optional: optional, transient: transient, manipulator: manipulator}]
+            throws: bh(f[3]) == 'may-throw', variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, manipulator: manipulator}]
   end
 
   def lookup(name)
@@ -3177,6 +3196,24 @@ class LocalLifetime
       end
       resolved << [mode, ty, places, deep]
     end
+    # (keep T) arguments: the callee keeps a copy of the pointer an argument holds (a pushed element of pointer type), in
+    # memory the checker does not track, where no local address may be (the escape rule). The pointer must therefore be
+    # external or null: a pointer to a local, into memory a place owns, or of unknown provenance is refused. A slot
+    # of untracked memory (external or owned) holds only such pointers already.
+    (summary[:kept] || []).each do |i|
+      resolved[i][2].each do |_p, root, off, width|
+        prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
+        seen = false
+        state.each do |key, values|
+          next unless key.start_with?(prefix)
+          parts = key.split(':')
+          next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
+          seen = true
+          raise BorrowRefused, 'a pointer kept by a call may hold a local address' if values.any? { |v| v != 'external' }
+        end
+        raise BorrowRefused, 'a pointer kept by a call has unknown provenance' unless seen
+      end
+    end
     # A counted write into memory the checker does not track (external memory, the exception object, an owned buffer)
     # or into the caller's memory (an argument region) may copy what the call reads (memcpy's source) there. Untracked memory never holds a local's address (the escape
     # rule: a store of one there is refused), so a pointer to local storage, or of unknown provenance, held in the bytes
@@ -3261,9 +3298,59 @@ class LocalLifetime
       loaded[a.object_id] = loaded_values(resolved[a[:arg]], a[:offset], state, a[:exact], raw) if a[:loaded]
     end
     summary[:uses].each { |a| use_held(resolved[a[:arg]], a[:offset], state) }
-    resolved.each do |mode, ty, places, deep|
+    positions = summary[:positions] || []
+    # A position argument (a vector's iterator) names where the callee inserts or erases. The loans its pointers hold
+    # (begin()'s exclusive loan of the container) would conflict with the call's own write of the container, though
+    # the call is their last use. They end here instead: every pointer that holds one, a copy of the iterator the
+    # caller keeps included, is a pointer through an ended loan afterwards (inactive-loan on a use), which is the
+    # rule for an iterator after a mutation. So do the loans of the container that only temporaries hold (the receiver
+    # of `v.begin() + 2`, whose pointer the argument was computed from). A loan that a named variable holds (another
+    # iterator, an element reference) stays and conflicts with the write as usual.
+    unless positions.empty?
+      temp_ids = {}
+      @temps.each_key { |n| temp_ids[@slot_info[n][0].to_s] = true if @slot_info[n] }
+      ended = []
+      positions.each do |index|
+        resolved[index][2].each do |_origin, root, off, width|
+          prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
+          state.each do |key, values|
+            next unless key.start_with?(prefix)
+            parts = key.split(':')
+            next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
+            values.each do |v|
+              id = owned_loan(base_origin(v))
+              ended << id if id
+            end
+          end
+        end
+      end
+      named = {}
+      state.each do |key, values|
+        next unless key.start_with?('pointer:')
+        next if temp_ids[key.split(':')[1]]
+        values.each do |v|
+          id = owned_loan(base_origin(v))
+          named[id] = true if id
+        end
+      end
+      roots = {}
+      resolved.each { |m, _t, places| places.each { |pl| roots[pl[1]] = true } if m == 'write' }
+      @loans.each do |id, loan|
+        next unless roots[loan[0]] && loan[1] != 'addr' && !named[id] && (state['loan:' + id] || []).include?('active')
+        ended << id
+      end
+      ended.uniq.each do |id|
+        next if contract_loan?(id)
+        ([id] + @ancestors[id]).each do |l|
+          next if contract_loan?(l) || !(state['loan:' + l] || []).include?('active')
+          state['loan:' + l] = state['loan:' + l].map { |t| t == 'active' ? 'inferred-ended' : t }.uniq.sort
+          invalidate_pointers(state, ['loan:' + l], 'expired:' + l)
+        end
+      end
+    end
+    resolved.each_with_index do |(mode, ty, places, deep), index|
       places.each do |origin, root, off, width, own, exact|
-        activate_memory_loans(root, off, width, state) unless %w[init addr counted-init counted-write].include?(mode)
+        activate_memory_loans(root, off, width, state) unless %w[init addr counted-init counted-write].include?(mode) || positions.include?(index)
         case mode
         when 'addr'
           # The callee takes the address only: the place must be live, and its bytes need not be initialized.
@@ -4441,6 +4528,8 @@ end
 #   peek  the function reads it and keeps nothing of it (a looked-up key): read, whatever its type;
 #   copy  the function keeps a copy of its value (an inserted key, a copied container): read;
 #   move  the same, leaving the argument valid but unspecified (a moved-from key or container): write.
+# A copy or move of a pointer (a vector<T *>'s element) is a (keep (ptr T)) argument: the pointer held must be external
+# or null, since untracked memory holds no local address (checked at the call, apply_call_effects).
 # A copy or move is described only when the kept value holds no local address: a scalar that is not a pointer, a
 # std::string (whose copy owns its characters), an object of the class itself (the first argument's type), whose
 # contents get in only through these contracts and through its owned pointers, neither of which lets a local's address
@@ -4480,11 +4569,12 @@ def system_effects_instance(templates, f, layouts = {})
       r = r[3] if bh(r) == 'into' && r.length == 4
       loaded << r[1].to_i if bh(r) == 'loaded' && [3, 4].include?(r.length) && r[1].is_a?(String)
     end
-    # The object is the first parameter that is not the aggregate result's buffer, which a function returning a std::string
-    # (not a small struct) takes as an ordinary leading pointer, an `init` mode.
+    # The first argument is the object, unless it is the caller's buffer for an aggregate result that the ABI passes as a
+    # plain pointer: (init "PREFIX"), the buffer of a struct whose name starts with PREFIX (a deque's iterator).
     first = nil
     params.each_with_index do |p, i|
-      first = i if first.nil? && bh(p) == 'param' && t[:modes][i] != 'result'
+      next if first || bh(p) != 'param'
+      first = i unless t[:modes][i] == 'result' || (t[:modes][i].is_a?(Array) && t[:modes][i][0] == 'init')
     end
     first_pointee = nil
     args = params.each_with_index.map do |p, i|
@@ -4502,6 +4592,11 @@ def system_effects_instance(templates, f, layouts = {})
       # A pointer parameter is not a `value` one (the next template that gives it another mode is tried).
       next [mode, ty] if mode == 'value' && kind.nil? && bh(ty) != 'ptr'
       break nil if mode == 'value'
+      # (position "PREFIX"): a struct passed by value (a vector's iterator), whose name starts with PREFIX, that names a position
+      # in a container: the callee's own copy, which it does not read through and keeps nothing of.
+      if mode == 'position' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
+        next ['position', ty[1]]
+      end
       break nil unless bh(ty) == 'ptr'
       pointee = unconst(ty[1])
       # `result`: the leading pointer parameter is the buffer of an aggregate result (a std::string), which the function
@@ -4510,12 +4605,18 @@ def system_effects_instance(templates, f, layouts = {})
         break nil unless kind.nil? && i == 0 && bh(pointee) == 'struct'
         next ['init', pointee]
       end
+      # (position "PREFIX") on a pointer: the same position struct (a deque's iterator), read through the caller's copy.
+      if mode == 'position' && kind && bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)
+        next ['position-ref', pointee]
+      end
       first_pointee = pointee if i == first
       scalar = pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)
       if kind
         break nil unless bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)
       else
         next ['read', pointee] if mode == 'peek'
+        # A pointer element: the call keeps a copy of the pointer, which must be external or null (apply_call_effects).
+        next ['keep', pointee] if (mode == 'copy' || mode == 'move') && i != first && bh(pointee) == 'ptr'
         if mode == 'copy' || mode == 'move'
           kept = system_effects_struct(pointee)
           break nil unless i != first && (scalar || kept == SYSTEM_EFFECTS_STRING || (kept && kept == system_effects_struct(first_pointee)) ||
