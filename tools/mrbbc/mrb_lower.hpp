@@ -59,6 +59,9 @@ struct LowerOptions {
   // Omit per-site send/ivar inline-cache globals (direct mrbbc_find*/getiv/setiv calls) and the simple new's cells (a new
   // calls initialize) to save static SRAM on MCUs.
   bool no_ic = false;
+  // The size of the runtime's MrbbcCallError's two buffers (MRBBC_ERROR_KIND_BYTES + MRBBC_ERROR_MESSAGE_BYTES, mrbrt.h): the
+  // record a function with a rescue keeps in its frame.
+  int call_error_bytes = 352;
   // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
   // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
   bool live_roots = true;

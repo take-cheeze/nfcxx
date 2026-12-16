@@ -114,8 +114,16 @@ void mrbbc_gc_type_counts(size_t *live, size_t *allocs);
 int mrbbc_int_read(const MV *value, int64_t *out);
 long long mrbbc_int_require(const MV *value);
 /* Host call boundary; ordinary Ruby execution still reports uncaught errors and exits. */
-typedef struct MrbbcCallError { char kind[96], message[256]; MV exception; } MrbbcCallError;
-typedef char mrbbc_call_error_size[sizeof(MrbbcCallError) == 352 + MRBBC_VALUE ? 1 : -1];
+/* The record sits in the frame of every function with a rescue, and in the stack of each protect: a small target shrinks the
+ * two buffers (a longer class name or message is cut) and tells the lowering their sum, --call-error-bytes. */
+#ifndef MRBBC_ERROR_KIND_BYTES
+#define MRBBC_ERROR_KIND_BYTES 96
+#endif
+#ifndef MRBBC_ERROR_MESSAGE_BYTES
+#define MRBBC_ERROR_MESSAGE_BYTES 256
+#endif
+typedef struct MrbbcCallError { char kind[MRBBC_ERROR_KIND_BYTES], message[MRBBC_ERROR_MESSAGE_BYTES]; MV exception; } MrbbcCallError;
+typedef char mrbbc_call_error_size[sizeof(MrbbcCallError) == MRBBC_ERROR_KIND_BYTES + MRBBC_ERROR_MESSAGE_BYTES + MRBBC_VALUE ? 1 : -1];
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error);
 /* Method-level rescue (the lowering's protected region, mrb_lower.cpp): EXCEPT loads the class of the error mrbbc_protect
  * recorded into dst; RESCUE sets dst to true when exc_class is klass or one of its subclasses (both are class values; a
