@@ -23314,6 +23314,11 @@ static int stat_read(MV *dst, const MV *recv, const char *name) {
  * (stat_read); a File's (File#mtime, ...) is not lowered (NotImplementedError); anything else has no such method. */
 void mrbbc_stat_send(MV *dst, const MV *recv, const char *name) {
   char msg[160];
+  if (is_pathname(recv)) {
+    MV pv = *recv;
+    mrbbc_pathname_send(dst, &pv, 0, name);
+    return;
+  }
   if (stat_read(dst, recv, name)) return;
   if (tag_of(recv) == MRBBC_OBJ && obj_of(recv)->cls != NULL && strcmp(obj_of(recv)->cls->name, "File") == 0) {
     snprintf(msg, sizeof msg, "File#%s is not lowered yet", name);
@@ -30047,7 +30052,10 @@ void mrbbc_pathname_send(MV *dst, MV *argv, long argc, const char *name) {
   MV roots[3];
   MrbbcGCFrame frame;
   const MStr *s;
-  if (!is_pathname(&argv[0])) no_method(name, &argv[0]);
+  if (!is_pathname(&argv[0])) {
+    mrbbc_arity_fail(&argv[0], name, argc);
+    return;
+  }
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], argv[0]);
   mrbbc_getiv(&roots[1], &roots[0], "@path");

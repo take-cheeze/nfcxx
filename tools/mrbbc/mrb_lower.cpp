@@ -6584,7 +6584,7 @@ bool set_send_method(const std::string &name, unsigned n, unsigned k, bool has_b
 bool pathname_send_method(const std::string &name, unsigned n, unsigned k, bool has_blk) {
   if (has_blk || k != 0 || n == 15) return false;
   if (name == "dirname" || name == "parent" || name == "extname" || name == "realpath" || name == "cleanpath" ||
-      name == "to_path" || name == "exist?" || name == "file?" || name == "directory?" || name == "readable?" ||
+      name == "to_path" || name == "exist?" || name == "readable?" ||
       name == "executable?" || name == "delete" || name == "unlink" || name == "mkpath" || name == "absolute?" ||
       name == "relative?" || name == "root?")
     return n == 0;
