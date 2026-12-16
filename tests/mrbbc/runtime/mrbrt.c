@@ -1184,8 +1184,8 @@ static MV sym_string(const MV *v) {
  * bytes first: str_unshare) and tagged by the header's multi bit (unused for a String otherwise); ascii_len holds the
  * owner (an MStr that owns the buffer, never given to a program) for the collector to keep alive (traverse). A heap String
  * becomes the view of a fresh owner when it is first sliced (str_part). Not with reference counting, or MMTk, which would
- * have to count or trace that edge. */
-#if !MRBBC_RC_FREEING && !MRBBC_GC_MMTK && !RC_VERIFY_ON && !RC_COUNT_ON
+ * have to count or trace that edge. -DMRBBC_NO_STR_VIEW turns it off (a small target that measures a copy against it). */
+#if !MRBBC_RC_FREEING && !MRBBC_GC_MMTK && !RC_VERIFY_ON && !RC_COUNT_ON && !defined(MRBBC_NO_STR_VIEW)
 #define STR_VIEW_ON 1
 #else
 #define STR_VIEW_ON 0

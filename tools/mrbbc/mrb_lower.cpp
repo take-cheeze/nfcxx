@@ -468,6 +468,10 @@ struct Shared {
   std::map<const mrb::Irep *, const mrb::Irep *> frame_owner;  // a block body -> the body whose frame is its %4 (the home: the
                                                  // method, main program or class body its chain of blocks starts in)
   std::set<std::string> defined;                 // the names a TDEF of the program defines
+  // `freeze` defined by a class body (def_rom_inert: a literal's freeze is the core's unless one of these is Array, Hash or String's)
+  // or by anything else (an alias, an accessor, a top-level def)
+  std::set<const mrb::Irep *> freeze_bodies;
+  bool freeze_other = false;
   bool fitems = false;  // some function may store an operator's Float in an Array unboxed (Float items of Arrays: fitem_scan)
   std::set<std::string> const_names;             // the constants the program defines (CLASS, MODULE, SETCONST, SETMCNST)
   std::size_t unknown_const_recv = SIZE_MAX;     // the pc of a send whose receiver is a constant the program never defines
@@ -734,6 +738,7 @@ int g_pointer_bytes = 8;
 // A block record's slot: the runtime's MRBBC_BLK_REC_BYTES, a GCHdr and a Clo of the target's pointer size.
 std::size_t blk_rec_bytes() { return g_pointer_bytes == 4 ? 320 : 640; }
 bool g_no_ic = false;
+int g_call_error_bytes = 352;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
 bool g_shared_dispatch = false;
 bool g_direct_static_sends = false;  // --direct-static-sends (direct_static_target)
@@ -2382,10 +2387,23 @@ bool def_rom_inert(const Shared &sh, const mrb::Irep &irep, std::size_t from, st
   auto it = decoded.find(&irep);
   if (it == decoded.end()) it = decoded.emplace(&irep, mrb::decode_iseq(irep)).first;
   // a freeze of a literal Array, Hash or String (a constant's value) is the core's when the program reopens none of them
-  bool core_freeze = true;
-  for (const auto &[body, scope] : sh.lexical)
-    core_freeze = core_freeze && scope != "Array" && scope != "Hash" && scope != "String";
+  bool core_freeze = !sh.freeze_other;
+  for (const mrb::Irep *body : sh.freeze_bodies) {
+    const auto lx = sh.lexical.find(body);
+    const std::string scope = lx == sh.lexical.end() ? std::string() : lx->second;
+    core_freeze = core_freeze && scope != "Array" && scope != "Hash" && scope != "String" && scope != "Object" && scope != "Kernel" &&
+                  scope != "BasicObject" && scope != "Comparable" && scope != "Enumerable" && !scope.empty();
+  }
   std::set<std::uint32_t> literal;  // the registers a literal Array, Hash or String was made in
+  // The registers holding a constant, by its name: `Color.new(0, 0, 0)` of a native value class (a type of the C++ runtime that
+  // no Ruby body reopens) runs no Ruby code.
+  std::map<std::uint32_t, std::string> consts;
+  auto native_value_class = [&](const std::string &name) {
+    if (name != "Color" && name != "Rect" && name != "Tone") return false;
+    for (const auto &[body, scope] : sh.lexical)
+      if (scope == name || (scope.size() > name.size() + 2 && scope.compare(scope.size() - name.size() - 2, std::string::npos, "::" + name) == 0)) return false;
+    return true;
+  };
   for (const mrb::Insn &in : it->second) {
     if (in.pc <= from || in.pc >= to) continue;
     const bool makes = in.op == mrb::OP_ARRAY || in.op == mrb::OP_ARRAY2 || in.op == mrb::OP_HASH || in.op == mrb::OP_STRING ||
@@ -2394,10 +2412,15 @@ bool def_rom_inert(const Shared &sh, const mrb::Irep &irep, std::size_t from, st
       case mrb::OP_NOP: case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI__1: case mrb::OP_LOADI_0:
       case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4: case mrb::OP_LOADI_5:
       case mrb::OP_LOADI_6: case mrb::OP_LOADI_7: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADL:
-      case mrb::OP_LOADSYM: case mrb::OP_LOADNIL: case mrb::OP_LOADSELF: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
+      case mrb::OP_LOADSYM: case mrb::OP_SYMBOL: case mrb::OP_LOADNIL: case mrb::OP_LOADSELF: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
       case mrb::OP_MOVE: case mrb::OP_STRING: case mrb::OP_FSTRING: case mrb::OP_ARRAY: case mrb::OP_ARRAY2: case mrb::OP_HASH:
       case mrb::OP_SETCONST: case mrb::OP_TCLASS: case mrb::OP_METHOD: case mrb::OP_DEF: case mrb::OP_TDEF: case mrb::OP_SDEF:
       case mrb::OP_EXT1: case mrb::OP_EXT2: case mrb::OP_EXT3: case mrb::OP_DEBUG:
+        break;
+      // a constant's arithmetic (`SIZE = TILE * 3`) is the core's when the program defines no operator and no coercion
+      case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_ADDI: case mrb::OP_SUBI:
+        for (const char *name : {"+", "-", "*", "/", "coerce", "to_int", "to_str", "to_ary"})
+          if (sh.defined.count(name) != 0) return false;
         break;
       case mrb::OP_GETCONST: case mrb::OP_GETMCNST:  // (code runs only in a const_missing)
         if (sh.defined.count("const_missing") != 0) return false;
@@ -2406,7 +2429,8 @@ bool def_rom_inert(const Shared &sh, const mrb::Irep &irep, std::size_t from, st
         const std::string name = sym_at(irep, in.args[1], in.pc);
         const bool frozen_literal = name == "freeze" && (in.op == mrb::OP_SEND0 || (in.op == mrb::OP_SEND && in.args[2] == 0)) &&
                                     core_freeze && literal.count(in.args[0]) != 0;
-        if (!frozen_literal && (calls.count(name) == 0 || sh.defined.count(name) != 0)) return false;
+        const bool native_new = name == "new" && consts.count(in.args[0]) != 0 && native_value_class(consts[in.args[0]]);
+        if (!frozen_literal && !native_new && (calls.count(name) == 0 || sh.defined.count(name) != 0)) return false;
         break;
       }
       default:
@@ -2415,6 +2439,8 @@ bool def_rom_inert(const Shared &sh, const mrb::Irep &irep, std::size_t from, st
     if (!in.args.empty() && in.op != mrb::OP_SETCONST && in.op != mrb::OP_EXT1 && in.op != mrb::OP_EXT2 && in.op != mrb::OP_EXT3) {
       if (makes) literal.insert(in.args[0]);
       else literal.erase(in.args[0]);
+      consts.erase(in.args[0]);
+      if (in.op == mrb::OP_GETCONST) consts[in.args[0]] = sym_at(irep, in.args[1], in.pc);
     }
   }
   return true;
@@ -4047,6 +4073,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     const std::string name = sym_at(irep, sym, pc);
     sh.defined.insert(name);
+    if (name == "freeze" && !singleton) {
+      if (kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0) sh.freeze_bodies.insert(&irep);
+      else if (kind != Kind::Class) sh.freeze_other = true;  // (a class << self body's is a singleton's)
+    }
     sh.method_names[body] = name;
     if (!singleton && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0)
       sh.instance_defs.insert(body);
@@ -4109,6 +4139,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       const std::string name = sym_at(irep, in.args[0], in.pc);
       sh.aliases.emplace_back(name, sym_at(irep, in.args[1], in.pc));
       sh.defined.insert(name);
+      if (name == "freeze") sh.freeze_other = true;
       if (kind == Kind::Main) sh.top.insert(name);
       else sh.in_class.insert(name);
     }
@@ -4121,6 +4152,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       if (alias_method_names(irep, insns, i, fresh, old)) {
         sh.aliases.emplace_back(fresh, old);
         sh.defined.insert(fresh);
+        if (fresh == "freeze") sh.freeze_other = true;
         if (kind == Kind::Main) sh.top.insert(fresh);
         else sh.in_class.insert(fresh);
       } else {
@@ -4139,6 +4171,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           sh.accessors[id] = {"@" + attr, writer};
           site.emplace_back(mname, id, writer);
           sh.defined.insert(mname);
+          if (mname == "freeze") sh.freeze_other = true;
           sh.in_class.insert(mname);
         }
       }
@@ -4192,6 +4225,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         sh.accessors[get] = {m, false};
         site.emplace_back(m, get);
         sh.defined.insert(m);
+        if (m == "freeze") sh.freeze_other = true;
         sh.in_class.insert(m);
       }
       if (in.op == mrb::OP_SENDB) sh.class_blocks.insert(&child_at(irep, insns[i - 1].args[1], insns[i - 1].pc));
@@ -4239,6 +4273,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           sh.accessors[set] = {"@" + m, true};
           site.emplace_back(m, get, set);
           sh.defined.insert(m);
+          if (m == "freeze") sh.freeze_other = true;
           sh.defined.insert(m + "=");
           sh.in_class.insert(m);
           sh.in_class.insert(m + "=");
@@ -18972,20 +19007,20 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     // argc, kw for a method; argc, frame, home, disp and the addresses of retval and rethome for a block) and the error
     // mrbbc_protect records (MrbbcCallError, 96 + 256 bytes and one value); rsave keeps the body's error while the rescue clause runs
     fn << "  (slot \"rdata\" (struct \"MV\") 96 8)\n";
-    fn << "  (slot \"rerr\" (struct \"MV\") " << 352 + kV() << " 8)\n";
+    fn << "  (slot \"rerr\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
     if (ensure) fn << "  (slot \"retpend\" (struct \"MV\") 8 8)\n";
-    if (two) fn << "  (slot \"rsave\" (struct \"MV\") " << 352 + kV() << " 8)\n";
+    if (two) fn << "  (slot \"rsave\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
     fn << "  (slot \"rethome\" (struct \"MV\") 8 8)\n";
   }
   if (nest) {
-    fn << "  (slot \"rerr\" (struct \"MV\") " << 352 + kV() << " 8)\n";
+    fn << "  (slot \"rerr\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
     fn << "  (slot \"rethome\" (struct \"MV\") 8 8)\n";
   }
-  if (mixed && !two) fn << "  (slot \"nerr\" (struct \"MV\") " << 352 + kV() << " 8)\n";
+  if (mixed && !two) fn << "  (slot \"nerr\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
   if (nest || mixed) {
     for (const Region *ch : regions) {
       if (ch->parent == nullptr && !ch->rec.empty()) fn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
-      if (ch->parent == nullptr && ch->ens) fn << "  (slot \"esave_" << ch->tag << "\" (struct \"MV\") " << 352 + kV() << " 8)\n";
+      if (ch->parent == nullptr && ch->ens) fn << "  (slot \"esave_" << ch->tag << "\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
     }
   }
   fn << body << ")\n";
@@ -19037,7 +19072,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     if (nest || mixed) {
       for (const Region *ch : regions) {
         if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
-        if (ch->parent == r && ch->ens) rfn << "  (slot \"esave_" << ch->tag << "\" (struct \"MV\") " << 352 + kV() << " 8)\n";
+        if (ch->parent == r && ch->ens) rfn << "  (slot \"esave_" << ch->tag << "\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
       }
     }
     rfn << pre.str();
@@ -19750,6 +19785,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
+  g_call_error_bytes = options.call_error_bytes;
   g_rc_counts = options.rc_counts;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
@@ -20037,6 +20073,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_value_bytes = options.value_bytes;
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
+  g_call_error_bytes = options.call_error_bytes;
   g_rc_counts = options.rc_counts;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
