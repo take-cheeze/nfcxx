@@ -656,7 +656,7 @@ class BorrowCallEffects
         ['init', arg[1]]
       end
       args.each do |arg|
-        unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr counted counted-init counted-write counted-write-str external].include?(arg[0]) &&
+        unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr span counted counted-init counted-write counted-write-str external].include?(arg[0]) &&
                (%w[counted counted-init counted-write counted-write-str].include?(arg[0]) ? [3, 4] : [2]).include?(arg.length)
           raise bad, 'call argument effect form'
         end
@@ -669,6 +669,8 @@ class BorrowCallEffects
         elsif %w[cstr counted counted-init counted-write counted-write-str].include?(arg[0])
           # A string or counted access is through a pointer to a one-byte character type; its extent is not in the type.
           raise refused, 'string effects require a character argument' unless %w[char signed_char unsigned_char].include?(ty)
+        elsif arg[0] == 'span'
+          raise refused, 'span effects require a scalar argument' unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
         elsif arg[0] == 'external'
           unless ty == 'void' || (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)) || (ty.is_a?(Array) && ty[0] == 'struct')
             raise refused, 'external effects require scalar, struct or void pointees'
