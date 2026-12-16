@@ -4,7 +4,7 @@
 extern "C" {
 int putchar(int c);
 int puts(const char* s);
-int write(int fd, const void* buf, unsigned long n);
+long write(int fd, const void* buf, unsigned long n);  // ssize_t, as libc declares it
 int fflush(void* stream);
 }
 

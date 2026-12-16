@@ -22,9 +22,9 @@ namespace {
 enum TokT { TK_NAME, TK_INT, TK_FLOAT, TK_STR, TK_FSTR, TK_OP, TK_NEWLINE, TK_INDENT, TK_DEDENT, TK_END };
 
 struct Tok {
-  TokT t;
+  TokT t{};
   std::string s;  // name, operator, string contents (escapes done; an f-string's raw body)
-  int line;
+  int line = 0;
   std::int64_t iv = 0;
   double fv = 0;
   bool raw = false;  // f-string: r prefix
