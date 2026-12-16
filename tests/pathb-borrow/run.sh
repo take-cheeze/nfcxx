@@ -1092,7 +1092,7 @@ for src in tests/pathb-borrow/heap/*.ir; do
   echo "ok   $src"
   pass=$((pass + 1))
 done
-for src in tests/pathb-borrow/calls/cstr_*_ok.ir tests/pathb-borrow/calls/counted_*_ok.ir tests/pathb-borrow/calls/throw_external_ok.ir; do
+for src in tests/pathb-borrow/calls/cstr_*_ok.ir tests/pathb-borrow/calls/counted_*_ok.ir tests/pathb-borrow/calls/str_*_ok.ir tests/pathb-borrow/calls/throw_external_ok.ir; do
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string.qbe"
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/string-oracle.qbe"
   cmp "$tmp/string.qbe" "$tmp/string-oracle.qbe"
@@ -1114,4 +1114,21 @@ for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/o
   echo "ok   $emitter rejects malformed counted writes and unknown results"
   pass=$((pass + 1))
 done
+# (counted-write-str T K) takes exactly one count, in the checker, the QBE emitter and its oracle; a (success ...) result
+# with it is refused by the checker.
+for emitter in scripts/pathb-borrowck.rb scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  rc=0
+  sed 's/(counted-write-str char 1)/(counted-write-str char 1 1)/' tests/pathb-borrow/calls/str_write_ok.ir > "$tmp/str-bad.ir"
+  opt=--no-prune; [ "$emitter" != scripts/pathb-borrowck.rb ] || opt=--infer-loan-ends
+  scripts/mrb.rb "$emitter" $opt "$tmp/str-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" != 0 ] && grep -Fq 'call argument effect form' "$tmp/out" || { echo "FAIL $emitter accepted a counted-write-str with two counts"; cat "$tmp/out"; exit 1; }
+  echo "ok   $emitter rejects a counted-write-str with two counts"
+  pass=$((pass + 1))
+done
+rc=0
+sed 's/(returns int)/(returns int (success zero))/' tests/pathb-borrow/calls/str_write_ok.ir > "$tmp/str-bad.ir"
+scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$tmp/str-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+[ "$rc" = 3 ] && grep -Fq 'a string write holds unconditionally' "$tmp/out" || { echo "FAIL a counted-write-str with a success condition was accepted"; cat "$tmp/out"; exit 1; }
+echo "ok   a counted-write-str has no success condition"
+pass=$((pass + 1))
 echo "pass $pass fail 0"
