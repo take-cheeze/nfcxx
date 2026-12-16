@@ -139,7 +139,7 @@ struct Machine {
     } else {
       return fail("register group " + std::to_string(grp) + " is not modelled");
     }
-    uint32_t tmp[4];
+    uint32_t tmp[4] = {};  // filled below: the checker treats a loop store to an array as a weak update
     for (int i = 0; i < 4; i++) tmp[i] = r[(sw >> (2 * i)) & 3];
     bool neg = (sw >> 8) & 1, abs = (sw >> 9) & 1;
     for (int i = 0; i < 4; i++) {

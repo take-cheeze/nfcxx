@@ -1380,7 +1380,7 @@ void Fn::drop_frame_null_checks() {
       }
     }
     if (ops.empty()) return;
-    const std::string &d = ops[0];
+    const std::string d = ops[0];  // a copy: a reference to ops[0] would conflict with the later ops[1] (non-const operator[] borrows ops exclusively)
     if ((op == "mov.u64" || op == "mov.b64") && ops.size() == 2 && ops[1].compare(0, 3, "%rd") == 0) {
       from[d].push_back(ops[1]);
     } else if ((op == "add.u64" || op == "add.s64") && ops.size() == 3 && ops[1].compare(0, 3, "%rd") == 0 && is_imm(ops[2])) {

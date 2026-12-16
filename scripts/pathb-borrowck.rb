@@ -435,7 +435,15 @@ class BorrowCallEffects
     @refused = refused
     forms.each do |f|
       next unless f.is_a?(Array) && f[0] == 'call-effects'
-      name, entry = parse(f)
+      begin
+        name, entry = parse(f)
+      rescue StandardError => e
+        # A contract that names a struct the front end described no layout for (a std::optional<std::string> member's
+        # struct) cannot be formed: the callee has no contract, so a call to it is refused where it is made, not the
+        # whole program rejected as malformed.
+        raise e unless e.is_a?(bad) && e.message.start_with?('unknown semantic layout ')
+        next
+      end
       raise bad, "duplicate call effects #{name}" if @entries.key?(name)
       # A declared contract, not a candidate of summary inference (see owned_field).
       entry[:declared] = true
@@ -2201,6 +2209,19 @@ class LocalLifetime
     l[2].name
   end
 
+  # The constant truth value of a condition register that compares two integer constants, as EDG lowers `while (true)`
+  # and `for (;;)` ((ne int (const int 1) (const int 0))), else nil. The arm it does not take is no path.
+  def constant_condition(reg)
+    e = reg.is_a?(String) && @lets[reg]
+    return nil unless e && %w[eq ne].include?(bh(e)) && e.length == 4 && e[1] == 'int'
+    a = e[2]
+    b = e[3]
+    return nil unless a.is_a?(Array) && b.is_a?(Array) && bh(a) == 'const' && bh(b) == 'const' && a[1] == 'int' && b[1] == 'int'
+    return nil unless a[2].is_a?(String) && b[2].is_a?(String) && a[2] =~ /\A-?[0-9]+\z/ && b[2] =~ /\A-?[0-9]+\z/
+    same = a[2].to_i == b[2].to_i
+    bh(e) == 'eq' ? same : !same
+  end
+
   def node(x, edges)
     id = @nodes.length
     @nodes << [x, edges.compact]
@@ -2248,7 +2269,8 @@ class LocalLifetime
             a = node(['assume-implied', x[1]], [a])
             b = node(['assume-implied-zero', x[1]], [b])
           end
-          follow = node(['condition', x[1]], [a, b])
+          cc = constant_condition(x[1])
+          follow = node(['condition', x[1]], cc.nil? ? [a, b] : [cc ? a : b])
         end
       when 'loop'
         raise BadIR, 'loop form' unless x.drop(1).all? { |p| ['body', 'step'].include?(bh(p)) }
@@ -3359,6 +3381,9 @@ class LocalLifetime
         count = 1
         counts.each { |c| count *= c }
       end
+      unknown_extent = mode == 'cstr' || (counted && count.nil?)
+      # An argument at a dynamic index of an array (a ranged view) has no offset to check: refused, not a crash.
+      raise BorrowRefused, 'memory call arguments at a dynamic index are not supported' if origins.any? { |p| ranged?(p) }
       unknown_extent = mode == 'cstr' || mode == 'span' || (counted && count.nil?)
       places = origins.map do |p|
         root, off, own = address(p)
