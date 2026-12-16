@@ -311,6 +311,7 @@ struct Shared {
   std::map<int, InlCallee> inl_ok;
   std::set<int> inl_no;
   std::map<int, bool> no_unwind_cache;
+  std::map<int, std::string> acc_owners;
   // --world-methods: the instance ancestors the boot recorded for each named class (the class first, in method-resolution order).
   // has_world says the table was given; then the chain of an owner is this one, not the program's superclasses.
   std::set<const mrb::Irep *> singleton_bodies;  // the method bodies of def self.name (SDEF): self is the class, not an instance
@@ -4754,7 +4755,11 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           site.emplace_back(mname, id, writer);
           sh.defined.insert(mname);
           sh.in_class.insert(mname);
-          if (sh.sclass_bodies.count(&irep) == 0) sh.class_defined[&irep].insert(mname);
+          if (sh.sclass_bodies.count(&irep) == 0) {
+            sh.class_defined[&irep].insert(mname);
+            if (const auto it = sh.lexical.find(&irep); it != sh.lexical.end() && !it->second.empty())
+              sh.acc_owners[id] = it->second;
+          }
         }
       }
       if (site.empty()) sh.attr_sites.erase({&irep, in.pc});
@@ -7028,13 +7033,24 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         if (ok) ch.insert(ch.end(), up->begin(), up->end());
       }
       if (ok) out = ch;
-    } else if (class_full.count(name) != 0 && module_full.count(name) == 0 && decls.size() == 1 && *decls.begin() != "?") {
-      const std::string up_name = decls.begin()->empty() ? std::string("Object") : *decls.begin();
-      const Chain up = chain_of(up_name);
-      if (up) {
-        std::vector<std::string> ch{name};
-        ch.insert(ch.end(), up->begin(), up->end());
-        out = ch;
+    } else if (class_full.count(name) != 0 && module_full.count(name) == 0 && !decls.empty()) {
+      std::string non_empty;
+      bool ok = true;
+      for (const std::string &d : decls) {
+        if (d == "?") { ok = false; break; }
+        if (!d.empty()) {
+          if (!non_empty.empty() && non_empty != d) { ok = false; break; }
+          non_empty = d;
+        }
+      }
+      if (ok) {
+        const std::string up_name = non_empty.empty() ? std::string("Object") : non_empty;
+        const Chain up = chain_of(up_name);
+        if (up) {
+          std::vector<std::string> ch{name};
+          ch.insert(ch.end(), up->begin(), up->end());
+          out = ch;
+        }
       }
     }
     busy.erase(name);
@@ -7459,8 +7475,32 @@ void ivar_layout_tables(Shared &sh) {
 
 bool on_caller_chain(const Shared &sh, const std::string &caller, const std::string &home);
 
+std::string method_home_raw(const Shared &sh, int m) {
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return {};
+  if (sh.accessors.count(m) != 0) {
+    const auto it = sh.acc_owners.find(m);
+    return it != sh.acc_owners.end() ? it->second : std::string();
+  }
+  const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+  if (body == nullptr || sh.instance_defs.count(body) == 0) return {};
+  const auto home = sh.lexical.find(body);
+  return home != sh.lexical.end() ? home->second : std::string();
+}
+
+bool method_bindable(const Shared &sh, int m, long n) {
+  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return false;
+  if (sh.accessors.count(m) != 0) {
+    if (sh.acc_owners.count(m) == 0) return false;
+    const long want = sh.accessors.at(m).second ? 1 : 0;
+    return n < 0 || n == want;
+  }
+  const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+  return body != nullptr && sh.pruned.count(body) == 0 && sh.instance_defs.count(body) != 0 &&
+         (n < 0 || arity_takes(*body, n));
+}
+
 // unique_method_on: the one program method of the name a class's instances (scope, as the facts name it) find with no lookup,
-// or -1. The name must be the table's alone (no alias, dynamic definition, native or accessor of it), the method a class
+// or -1. The name must be the table's alone (no alias, dynamic definition, or native of it), the method a class
 // body's instance method on the scope's chain (the scope itself, or an ancestor: a subclass that overrides the name would add a
 // second method, which refuses this).
 int unique_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
@@ -7476,37 +7516,26 @@ int unique_method_on(const Shared &sh, const std::string &scope, const std::stri
   if (named != sh.methods_named.end()) ids.insert(named->second.begin(), named->second.end());
   if (ids.size() != 1) return -1;
   const int m = *ids.begin();
-  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || sh.accessors.count(m) != 0) return -1;
-  const mrb::Irep *body = sh.methods[m];
-  if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
-  if (!arity_takes(*body, n)) return -1;
-  const auto home = sh.lexical.find(body);
-  if (home == sh.lexical.end()) return -1;
-  std::string where = home->second;
+  if (!method_bindable(sh, m, n)) return -1;
+  const std::string home_raw = method_home_raw(sh, m);
+  if (home_raw.empty()) return -1;
+  std::string where = home_raw;
   for (char &ch : where) {
     if (ch == '|') ch = ':';
   }
-  if (where != scope && !on_caller_chain(sh, scope, home->second)) return -1;
+  if (where != scope && !on_caller_chain(sh, scope, home_raw)) return -1;
   return m;
 }
 
 // The method an exact receiver's send binds to with no lookup: the first definition of the name walking scope's chain
 // (scope, then its superclasses), or -1. Unlike unique_method_on the name may be defined by other classes off the
-// chain; an exact instance of scope never reaches them, and a second definition on the winning home (a redefinition)
-// refuses. The other gates are unique_method_on's.
+// chain; an exact instance of scope never reaches them, and a second definition on the winning home (a redefinition,
+// including an accessor replaced by an explicit def) refuses. The other gates are unique_method_on's.
 int chain_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   if (sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return -1;
-  }
-  // An accessor of the name anywhere is a second, time-varying definition of it (attr_reader, then an explicit def
-  // replacing it): binding the explicit def at the earlier sites would run it before it exists (obj_stack). Accessors
-  // are stored by their ivar name ("@x", and whether the writer), so compare against the method name they define.
-  for (const auto &acc : sh.accessors) {
-    std::string base = acc.second.first;
-    if (!base.empty() && base[0] == '@') base.erase(0, 1);
-    if (acc.second.second ? base + "=" == name : base == name) return -1;
   }
   if (g_chain_unknown_global || g_reopened.count(scope) != 0) return -1;
   const auto chain = g_class_chain.find(scope);
@@ -7514,11 +7543,7 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
   const auto named = sh.methods_named.find(name);
   if (named == sh.methods_named.end()) return -1;
   auto home_of = [&](int m) {
-    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
-    if (body == nullptr) return std::string();
-    const auto home = sh.lexical.find(body);
-    if (home == sh.lexical.end()) return std::string();
-    std::string where = home->second;
+    std::string where = method_home_raw(sh, m);
     for (char &ch : where) {
       if (ch == '|') ch = ':';
     }
@@ -7535,11 +7560,7 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
     }
     return found;
   };
-  auto bindable = [&](int m) {
-    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
-    return sh.accessors.count(m) == 0 && sh.pruned.count(body) == 0 && sh.instance_defs.count(body) != 0 &&
-           (n < 0 || arity_takes(*body, n));
-  };
+  auto bindable = [&](int m) { return method_bindable(sh, m, n); };
   // Ruby's ancestor order per class on the chain: its prepends (last first), the class itself, its includes (last
   // first). Two modules of one segment defining the name is order-ambiguous here (reopened bodies merge unordered),
   // so def_at's redefinition refusal covers it.
@@ -7572,9 +7593,7 @@ int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const
   const auto named = sh.methods_named.find(name);
   if (named == sh.methods_named.end()) return -1;
   for (const int m2 : named->second) {
-    if (m2 < 0 || static_cast<std::size_t>(m2) >= sh.methods.size() || sh.accessors.count(m2) != 0) return -1;
-    const mrb::Irep *b2 = sh.methods[static_cast<std::size_t>(m2)];
-    if (b2 == nullptr || sh.instance_defs.count(b2) == 0) return -1;
+    if (!method_bindable(sh, m2, -1)) return -1;
   }
   const int m = chain_method_on(sh, scope, name, n);
   if (m < 0) return -1;
@@ -7587,8 +7606,20 @@ int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const
   return m;
 }
 
+bool direct_visibility_blocked(const Shared &sh, const std::string &scope, const std::string &name) {
+  if (sh.visibility_all || sh.visibility_names.count(name) != 0) return true;
+  if (sh.visibility_scopes.empty()) return false;
+  if (sh.visibility_scopes.count(scope) != 0) return true;
+  if (const auto ch = g_class_chain.find(scope); ch != g_class_chain.end()) {
+    for (const std::string &anc : ch->second) {
+      if (sh.visibility_scopes.count(anc) != 0) return true;
+    }
+  }
+  return false;
+}
+
 int recv_direct_target(const Shared &sh, const std::string &scope, const std::string &name, long n) {
-  if (g_visibility_used) return -1;
+  if (direct_visibility_blocked(sh, scope, name)) return -1;
   if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0) return -1;
   const int u = unique_method_on(sh, scope, name, n);
   if (u >= 0) return u;
@@ -7631,10 +7662,11 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const st
   if (ty_is_inst_x(rf->second)) {
       if (name == "new" || name == "method_missing" || name == "respond_to_missing?" || name.rfind("initialize", 0) == 0)
       return;
-    if (g_visibility_used) return;
     const int id = inst_x_id(rf->second);
     if (id < 0 || static_cast<std::size_t>(id) >= g_fact_classes.size()) return;
-    const int m = chain_method_on(sh, g_fact_classes[static_cast<std::size_t>(id)], name, n);
+    const std::string &scope = g_fact_classes[static_cast<std::size_t>(id)];
+    if (direct_visibility_blocked(sh, scope, name)) return;
+    const int m = chain_method_on(sh, scope, name, n);
     if (m < 0) return;
     c.recv_pc = in.pc;
     c.recv_m = m;
@@ -7906,14 +7938,10 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
     return -1;
   }
   const int m = *ids.begin();
-  if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size() || m == sh.dm_id || sh.accessors.count(m) != 0) return -1;
-  const mrb::Irep *body = sh.methods[m];
-  if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
-  // the method is the caller's own class's or one of its ancestors' (the one method of the name, so no class on the chain
-  // overrides it for any receiver of the caller's class or a subclass of it)
-  const auto home = sh.lexical.find(body);
-  if (home == sh.lexical.end()) return -1;
-  if (home->second != caller->second && !on_caller_chain(sh, caller->second, home->second)) return -1;
+  if (m == sh.dm_id || !method_bindable(sh, m, -1)) return -1;
+  const std::string home_raw = method_home_raw(sh, m);
+  if (home_raw.empty()) return -1;
+  if (home_raw != caller->second && !on_caller_chain(sh, caller->second, home_raw)) return -1;
   return m;
 }
 
@@ -8012,6 +8040,11 @@ int direct_self_target(const Shared &sh, const Ctx &c, const std::string &name, 
   const int m = g_direct_static_sends ? direct_static_target(sh, c, name)
                                       : direct_target_under(sh, c, name, p.disabled, p.no_subclass, p.no_bind);
   if (m < 0) return -1;
+  if (sh.accessors.count(m) != 0) {
+    const unsigned want = sh.accessors.at(m).second ? 1u : 0u;
+    if (n != want || has_blk || !g_direct_static_sends) return -1;
+    return m;
+  }
   Params bp;
   if (!body_params(*sh.methods[m], bp) || bp.kd != 0 || bp.kdict) return -1;
   if (static_cast<long>(n) < bp.req + bp.post || (bp.rest == 0 && static_cast<long>(n) > bp.len())) return -1;
