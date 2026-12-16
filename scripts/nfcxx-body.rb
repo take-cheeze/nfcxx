@@ -905,11 +905,22 @@ module NfcxxBody
 
   def cache_and_routes
     if v("backend") == "pathb" && flag?("compile_only") && v("ncpp").to_i > 0
-      cache_route_pathb
+      backend_span("pathb (cached compile)", "pathb") { cache_route_pathb }
     elsif v("backend") == "pathb"
-      pathb_link_route
+      backend_span("pathb", "pathb") { pathb_link_route }
     else
-      gcc_route
+      backend_span("gcc", "gcc") { gcc_route }
+    end
+  end
+
+  # One span for the backend's whole route, so a trace shows each backend's share next to its
+  # per-unit spans. The spans nest by timestamp; the route ignores the block's value.
+  def backend_span(name, category)
+    t = trace_start
+    begin
+      yield
+    ensure
+      trace_end(t, name, category)
     end
   end
 
