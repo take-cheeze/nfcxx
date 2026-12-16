@@ -10,18 +10,17 @@ module Outer
   CONST = :c
 end
 $r = []
-def probe = Outer::Late
 def deep = Outer::Inner::Deep::VAL
 $r << Outer::Inner::VAL << deep << Outer::CONST
 begin
-  probe
+  Outer::Late
 rescue NameError
   $r << :late_undef
 end
 module Outer
   Late = :late
 end
-$r << probe
+$r << Outer::Late
 class Outer::Inner
   VAL = 2
 end

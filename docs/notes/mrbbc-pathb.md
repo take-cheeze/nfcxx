@@ -4597,6 +4597,21 @@ defines `const_missing`, has no slots. The slots are no roots (the class's const
 `--static-const-only=FILE` limits the slots to the constants it names (a RAM-bound target's hot ones); `--static-const-list=FILE`
 and `-DMRBBC_CSLOT_PROFILE` (read counts per slot) make that list; `--static-const-report` counts the GETCONST sites by kind.
 
+### Closed constants (`--closed-consts`)
+
+For a closed program whose constants do not change after their definitions have run, a read is resolved when lowering
+(`closed_const`, `closed_mcnst`): the cref chain, then the ancestors of the innermost cref from the program's own superclass and
+`include` declarations, then Object. A constant that one `X = <Integer, nil, true or false>` defines is inlined at each read; a
+class or module (only `class`/`module` define it) and any other single assignment is one global (`mrbbc_cslots`) its definition
+writes and the read loads, with no check and no cache. A definition counts only when each of its sites is in the main program or a
+class body that runs once, unconditionally; a read in such a body must come after the first definition in the load order (a
+read in a method or a block is assumed to run after the load). A read that cannot be shown stays a lookup, and raises NameError
+where it did: the names the program defines at a place not known (`A::B = v`, `class << x`), assigns twice, defines in a
+block, native and host constants (`--closed-native=FILE` lists those that exist at the start: each is read once there), and every
+`A::B` in a program that calls `private_constant`. A program that calls `const_set`, `remove_const`, `const_get`, `autoload` or
+`eval`, or defines `const_missing`, has no closed constants. `--static-const-report` counts the reads by outcome and lists the
+names that stay lookups. Not valid where a read before an `include` or a definition in a method must raise.
+
 ### Super
 
 `SUPER a b` (`super` in a method): R[a] = the method of the superclass of the class the current method is defined in,
