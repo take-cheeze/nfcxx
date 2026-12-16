@@ -555,7 +555,7 @@ class BorrowCallEffects
       ['init', arg[1]]
     end
     args.each do |arg|
-      unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr counted counted-init counted-write counted-write-str external].include?(arg[0]) &&
+      unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr span counted counted-init counted-write counted-write-str external].include?(arg[0]) &&
              (COUNTED_MODES.include?(arg[0]) ? [3, 4] : [2]).include?(arg.length)
         raise bad, 'call argument effect form'
       end
@@ -568,6 +568,10 @@ class BorrowCallEffects
       elsif arg[0] == 'cstr' || COUNTED_MODES.include?(arg[0])
         # A string or counted access is through a pointer to a one-byte character type; its extent is not in the type.
         raise refused, 'string effects require a character argument' unless STRING_CHARACTERS.include?(ty)
+      elsif arg[0] == 'span'
+        # A read of a scalar array of unknown extent (a hash or checksum loop over a pointer and a length): any element of the
+        # rest of the object from the pointer. Unlike cstr, no terminator ends it, so a string window does not bound it.
+        raise refused, 'span effects require a scalar argument' unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
       elsif arg[0] == 'external'
         # The pointer's extent is not described, and its bytes are not tracked: the pointee is named by type only.
         unless ty == 'void' || (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)) || (ty.is_a?(Array) && ty[0] == 'struct')
@@ -748,7 +752,7 @@ class BorrowCallEffects
 end
 
 # Argument effects that only read through the pointer (a string or counted read is a read of a prefix of its extent).
-READ_MODES = %w[read cstr counted].freeze
+READ_MODES = %w[read cstr span counted].freeze
 # The names of the module's (system) functions, set by main: a manipulator argument names one of them.
 SYSTEM_FUNCTIONS = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
@@ -779,7 +783,7 @@ class LocalLifetime
   attr_reader :touched
   # The held regions (see contract_regions) that the body reaches, and those it writes: summary inference keeps
   # only those, with the modes they need.
-  attr_reader :held_used, :held_written, :into_mismatch
+  attr_reader :held_used, :held_written, :into_mismatch, :span_hint
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {})
     @infer_loan_ends = infer_loan_ends
@@ -1097,6 +1101,11 @@ class LocalLifetime
       # A string or counted contract is trusted at calls only: a body's pointer is not known to read a prefix of
       # its object, so the module's own body cannot be checked against it.
       raise BorrowRefused, 'string or counted contracts are not checked against a defined function' if mode == 'cstr' || BorrowCallEffects::COUNTED_MODES.include?(mode)
+      # (span T): a read of the rest of the object from the pointer, of any extent. The body is checked as for a read
+      # argument whose pointer may also be moved by a dynamic index (see span_view?); what it reads there is the
+      # caller's, who checked the whole rest at the call, so no byte needs a bound here.
+      span = mode == 'span'
+      mode = 'read' if span
       if mode == 'byval' || mode == 'byval-deep'
         # The parameter is the callee's own copy (the synthetic slot *%N).
         unless bh(pty) == 'byval' && same_type?(pty[1], ty)
@@ -1123,7 +1132,7 @@ class LocalLifetime
       @slot_info[name] = [@slots.length, width, ty, desc ? desc[:align] : width]
       @slots[name] = true
       required = semantic_bytes(name, 0, ty) || (0...width).to_a
-      @regions[reg] = {name: name, mode: mode, type: ty, width: width, required: required}
+      @regions[reg] = {name: name, mode: mode, type: ty, width: width, required: required, span: span}
       @addr_regions[name] = true if mode == 'addr'
       @loans[name] = [name, mode == 'read' ? 'shared' : 'exclusive', nil, 0, ty, ty] unless mode == 'consume'
     end
@@ -1267,18 +1276,32 @@ class LocalLifetime
     sources = @summary[:alias]
     return unless sources
     regions = sources.map { |a| @regions[@params[a[:arg]][0]][:name] }
-    diagnostic('contract-return-mismatch', regions[0]) if refs.empty?
+    # A return with no provenance (a null pointer: `return nullptr` on the not-found path) aliases nothing, so it needs
+    # no source; a pointer that does carry one is checked below. A summary's source is what a non-null result points into.
     if sources.length == 1 && sources[0][:loaded]
       # A loaded result: the pointer stored at the source on entry, anywhere in its object.
       name = regions[0] + '@' + sources[0][:offset].to_s
-      refs.each { |p| diagnostic('contract-return-mismatch', regions[0]) unless into_value?(p, name, nil, sources[0][:exact]) }
+      # A pointer to external memory (a string literal on the not-found path: `return "";`) is no local's address and
+      # never dangles; the caller still treats the result as a pointer into the source, which is the safe reading.
+      # A function that returns external pointers only keeps its (external) result form (see run).
+      refs.each do |p|
+        next @ret_external = true if p == 'external'
+        @ret_source = true
+        diagnostic('contract-return-mismatch', regions[0]) unless into_value?(p, name, nil, sources[0][:exact])
+      end
       return
     end
     refs.each do |p|
       next if base_origin(p).start_with?('expired:') || base_origin(p).start_with?('ended:')
+      next @ret_external = true if p == 'external'
+      @ret_source = true
       if (owner = owned_loan(base_origin(p)))
         # Memory owned by an argument: it matches an owned source of that argument.
         root = @loans[owner][0]
+        # Memory owned by the object a reference member of the argument refers to (a getter of `in.insts[i]`, held
+        # region *%N@OFF) is the argument's: the summary reaches that member as (held K OFF MODE), and a caller keeps its
+        # referent borrowed for as long as the result lives (see held_owned_values).
+        root = held_parent(root) || root
         i = @params.index { |q| @regions[q[0]] && @regions[q[0]][:name] == root }
         @returned_sources << [i, 'owned'] if @report && i && !@returned_sources.include?([i, 'owned'])
         exact = sources.each_with_index.any? do |a, j|
@@ -1288,7 +1311,28 @@ class LocalLifetime
         diagnostic('contract-return-mismatch', regions.include?(root) ? root : regions[0]) unless exact
         next
       end
+      if ranged?(p) && base_origin(p).start_with?('loan:')
+        # A pointer moved by a dynamic index names no one offset of a source (`while (*s == ' ') s++; return s;`).
+        st = storage(p)
+        diagnostic('contract-return-mismatch', regions.include?(st) ? st : regions[0])
+        next
+      end
       root, off, own = address(p)
+      # The storage that follows the argument's object (`reinterpret_cast<char *>(this + 1)`: a header followed by its
+      # characters in one allocation) is memory the argument owns, as a string's buffer is: the pointer lies one past
+      # the region, which no from-arg offset names, and it matches an owned source of that argument. The object's own
+      # region ends at its type's width, so the caller's loan of the whole argument is the one the result keeps.
+      region = own && !ranged?(p) && @regions.values.find { |r| r[:name] == root }
+      if region && region[:width] > 0 && off >= region[:width]
+        i = @params.index { |q| @regions[q[0]] && @regions[q[0]][:name] == root }
+        @returned_sources << [i, 'owned'] if @report && i && !@returned_sources.include?([i, 'owned'])
+        exact = sources.each_with_index.any? do |a, j|
+          a[:owned] && root == regions[j] &&
+            (a[:kind] == 'shared' || ([own] + @ancestors[own]).all? { |id| @loans[id][1] != 'shared' })
+        end
+        diagnostic('contract-return-mismatch', regions.include?(root) ? root : regions[0]) unless exact
+        next
+      end
       # The (argument, offset) pairs returned under the candidate, which summary inference collects.
       if @report && own && !ranged?(p)
         i = @params.index { |q| @regions[q[0]] && @regions[q[0]][:name] == root }
@@ -1300,6 +1344,12 @@ class LocalLifetime
       end
       diagnostic('contract-return-mismatch', regions.include?(root) ? root : regions[0]) unless exact
     end
+  end
+
+  # The argument region whose reference member the held region ROOT is (`*%0@8` of `*%0`), or nil.
+  def held_parent(root)
+    @held_regions.each { |(r, _o), name| return r if name == root }
+    nil
   end
 
   def resolve_loan(id, visiting)
@@ -1466,6 +1516,8 @@ class LocalLifetime
     delta = 0
     if origin.start_with?('view:')
       origin, delta = @views[origin[5..-1].to_i]
+      # A ranged view of a loan has no one offset (a loan's range, or a span or loaded argument's region).
+      return nil if delta.nil? && origin.start_with?('loan:')
     end
     return [origin[6..-1], delta, nil] if origin.start_with?('local:')
     if origin.start_with?('loan:')
@@ -1482,6 +1534,39 @@ class LocalLifetime
     origin.start_with?('view:') && @views[origin[5..-1].to_i][1].nil?
   end
 
+  # A pointer into the object a (loaded K OFF) source names, moved by a dynamic index (`strtab + off`): C++ pointer
+  # arithmetic stays within the object the stored pointer pointed into, which is the loaded region. The view keeps the
+  # region's loan, so the returned pointer still names the stored pointer's object; the region is address-only, so any
+  # access through the view is contract-address-only (see access).
+  def loaded_view?(base)
+    base.start_with?('loan:') && @loans[base[5..-1]] && @regions.values.any? { |r| r[:loaded] && r[:name] == @loans[base[5..-1]][0] } &&
+      @loans[base[5..-1]][0] == base[5..-1]
+  end
+
+  # The pointer of a (span T) argument, moved by a dynamic index or past its declared element (`s[i]`, `s + 1`, `p++`
+  # in a loop): the rest of the object it points into, where the caller's contract puts the read. Only the region's own
+  # loan, which lasts the whole call: a pointer that went through another loan keeps its own bounds.
+  def span_view?(base)
+    base.start_with?('loan:') && @loans[base[5..-1]] && base[5..-1] == @loans[base[5..-1]][0] &&
+      @regions.values.any? { |r| r[:span] && r[:name] == base[5..-1] }
+  end
+
+  # A refusal for pointer arithmetic on a scalar argument's pointer: summary inference then tries (span T) for that
+  # argument (the region name, in span_hint), whose pointer may be moved anywhere in the rest of its object.
+  def note_span_hint(base)
+    return unless base.start_with?('loan:') && @loans[base[5..-1]]
+    note_span_region(@loans[base[5..-1]][0])
+  end
+
+  def note_span_region(root)
+    r = @regions.values.find { |q| q[:name] == root }
+    @span_hint = root if r && !r[:loaded] && !r[:held] && !r[:span] && r[:type].is_a?(String) && BorrowLayouts::PRIMITIVES.key?(r[:type])
+  end
+
+  def region_view?(base)
+    loaded_view?(base) || span_view?(base)
+  end
+
   def array_range(base)
     if base.start_with?('local:')
       root = base[6..-1]
@@ -1492,7 +1577,8 @@ class LocalLifetime
     else
       return nil
     end
-    return nil unless @slot_info[root] && bh(@slot_info[root][2]) == 'array'
+    # A const array (`const std::uint64_t parts[2]`, a range-for's range) is an array all the same.
+    return nil unless @slot_info[root] && bh(unconst(@slot_info[root][2])) == 'array'
     return nil if @regions.values.any? { |r| r[:name] == root }
     [root, lo, n, own]
   end
@@ -1505,7 +1591,7 @@ class LocalLifetime
     range = array_range(base_origin(origin))
     return ['unknown'] unless range
     root, lo, n, = range
-    element = @slot_info[root][2][2]
+    element = unconst(@slot_info[root][2])[2]
     return ['unknown'] unless bh(element) == 'ptr' && lo % 8 == 0 && n % 8 == 0 && n > 0
     values = []
     (lo / 8...(lo + n) / 8).each do |i|
@@ -1520,7 +1606,10 @@ class LocalLifetime
     base = base_origin(origin)
     return base if base.start_with?('expired:') || base.start_with?('ended:')
     return base if base == 'external' || owned_loan(base) # see project
-    raise BorrowRefused, 'pointer arithmetic requires a local array object' unless array_range(base)
+    unless array_range(base) || region_view?(base)
+      note_span_hint(base)
+      raise BorrowRefused, 'pointer arithmetic requires a local array object'
+    end
     pair = [base, nil]
     unless @view_ids.key?(pair)
       @view_ids[pair] = 'view:' + @views.length.to_s
@@ -1539,7 +1628,7 @@ class LocalLifetime
       (groups[base] ||= []) << p
     end
     groups.each do |base, ps|
-      next if ps.length < 2 || !array_range(base)
+      next if ps.length < 2 || !(array_range(base) || region_view?(base))
       values = (values - ps + [ranged(base)]).uniq.sort
     end
     values
@@ -1554,9 +1643,16 @@ class LocalLifetime
     return base if base == 'external' || owned_loan(base)
     return origin if ranged?(origin)
     old = origin.start_with?('view:') ? @views[origin[5..-1].to_i][1] : 0
+    # A span argument's pointer moved past its element is a view of the rest of the object (see span_view?).
+    return ranged(origin) if span_view?(base) && (old + offset != 0 || (address(origin) && address(origin)[1] + offset != 0))
     raise BorrowRefused, 'projection requires known local pointer provenance' unless address(origin)
     a = address(origin)
-    check_range(a[0], a[1] + offset, 0)
+    begin
+      check_range(a[0], a[1] + offset, 0)
+    rescue BorrowRefused
+      note_span_hint(base)
+      raise
+    end
     pair = [base, old + offset]
     unless @view_ids.key?(pair)
       @view_ids[pair] = 'view:' + @views.length.to_s
@@ -2492,6 +2588,18 @@ class LocalLifetime
     end
     if ranged?(place)
       range = array_range(base_origin(place))
+      unless range
+        # A view of a loaded region (see loaded_view?): the summary grants no access to the object. One of a span
+        # argument's region is read as far as the object goes, which the caller checked; it cannot be written.
+        if span_view?(base)
+          diagnostic('write-through-shared-loan', base[5..-1]) unless read
+          diagnostic('inactive-loan', base[5..-1]) unless state['loan:' + base[5..-1]].include?('active')
+          @touched[base[5..-1]] = true
+        else
+          diagnostic('contract-address-only', @loans[base[5..-1]][0])
+        end
+        return
+      end
       if range
         @touched[range[0]] = true
         @held_written[range[0]] = true if !read && @regions.key?(range[0])
@@ -2503,7 +2611,12 @@ class LocalLifetime
     raise BorrowRefused, 'unknown pointer provenance' unless a
     name, off, own = a
     width ||= @slot_info[name][1]
-    check_range(name, off, width)
+    begin
+      check_range(name, off, width)
+    rescue BorrowRefused
+      note_span_region(name)
+      raise
+    end
     if own
       loan = @loans[own]
       raise BorrowRefused, 'access escapes its loan range' unless off >= loan[3] && off + width <= loan[3] + loan[4]
@@ -2813,7 +2926,10 @@ class LocalLifetime
 
   def storage(place)
     return @loans[owned_loan(place)][0] if owned_loan(place)
-    return array_range(base_origin(place))[0] if ranged?(place)
+    if ranged?(place)
+      range = array_range(base_origin(place))
+      return range ? range[0] : @loans[base_origin(place)[5..-1]][0]
+    end
     a = address(place)
     a ? a[0] : nil
   end
@@ -3247,7 +3363,7 @@ class LocalLifetime
       end
       # A string or counted argument of a local place reads (or writes) as far as its terminator or count goes, which
       # the checker does not know: it may touch any byte the object or loan has from that place on (see extent_width).
-      extent = mode == 'cstr' || BorrowCallEffects::COUNTED_MODES.include?(mode)
+      extent = mode == 'cstr' || mode == 'span' || BorrowCallEffects::COUNTED_MODES.include?(mode)
       raise BorrowRefused, 'string or counted argument of unknown extent' if extent && origins.any? { |p| ranged?(p) }
       raise BorrowRefused, 'memory call arguments require known local provenance' if origins.empty? || origins.any? { |p| !address(p) }
       check_memory_argument_abi(arg)
@@ -3268,6 +3384,7 @@ class LocalLifetime
       unknown_extent = mode == 'cstr' || (counted && count.nil?)
       # An argument at a dynamic index of an array (a ranged view) has no offset to check: refused, not a crash.
       raise BorrowRefused, 'memory call arguments at a dynamic index are not supported' if origins.any? { |p| ranged?(p) }
+      unknown_extent = mode == 'cstr' || mode == 'span' || (counted && count.nil?)
       places = origins.map do |p|
         root, off, own = address(p)
         width = if mode == 'cstr' || unknown_extent
@@ -3478,7 +3595,7 @@ class LocalLifetime
             diagnostic('inactive-loan', id) unless state['loan:' + id].include?('active')
           end
           diagnostic('use-after-scope', root) if (0...width).any? { |k| (state[byte_key(root, off + k)] || ['dead']).include?('dead') }
-        when 'read', 'cstr', 'counted'
+        when 'read', 'cstr', 'span', 'counted'
           @bytes_unchecked = str_read
           access(origin, state, true, nil, width, ty)
           @bytes_unchecked = false
@@ -3572,8 +3689,39 @@ class LocalLifetime
     return returned_loan(summary[:alias][0], resolved, state, returned_id) if returned_id
     # The result may point into any of the sources, so its provenance is the union of theirs.
     summary[:alias].each_with_index.flat_map do |a, j|
-      a[:loaded] ? loaded[a.object_id] : source_values(a, resolved, state, implicit[j])
+      next loaded[a.object_id] if a[:loaded]
+      values = source_values(a, resolved, state, implicit[j])
+      a[:owned] ? values + held_owned_values(a, summary, resolved, state) : values
     end.uniq
+  end
+
+  # An owned source of an argument whose summary also reaches reference members of it, (held K OFF MODE): the result
+  # points into memory the argument owns, or that an object one of those members refers to owns (a getter's
+  # `in.insts[i]`). The member's referent is borrowed for as long as the result lives, as the argument is: the
+  # result carries the owned pointer of each loan the member holds there.
+  def held_owned_values(a, summary, resolved, state)
+    out = []
+    (summary[:held] || []).each do |h|
+      next unless h[:arg] == a[:arg]
+      arg = resolved[a[:arg]]
+      raise BorrowRefused, 'reference member of untracked memory' if arg[4]
+      arg[2].each do |src|
+        values = held_values(src[1], src[2] + h[:offset], state)
+        raise BorrowRefused, 'reference member of unknown pointer provenance' if values.nil? || values.empty? || values.include?('unknown')
+        values.each do |p|
+          b = base_origin(p)
+          if p == 'external' || b.start_with?('ended:') || b.start_with?('expired:') || owned_loan(b)
+            out << b
+          elsif b.start_with?('loan:') && !ranged?(p)
+            @owned_seen = true
+            out << 'owned:' + b[5..-1]
+          else
+            raise BorrowRefused, 'owned result of a reference member that names no loan'
+          end
+        end
+      end
+    end
+    out
   end
 
   # The provenance a source (a returned alias's, or an into effect's owned one) gives at a call.
@@ -3812,6 +3960,17 @@ class LocalLifetime
         raise BorrowRefused, 'pdiff size carries pointer provenance' unless value(x[3], state).empty?
         return []
       end
+      if bh(x) == 'p2i'
+        # (p2i TYPE PTR): the address of external memory as an integer (a hash or an ordering of a GC object's pointer).
+        # A scalar carries no provenance, and no i2p is accepted, so an integer never becomes a pointer again here; but
+        # the integer of a local's address stored where unchecked code reads it back is exactly what the escape rule
+        # keeps out of external memory. Only external memory, and a pointer with no provenance (null), converts.
+        raise BadIR, 'p2i form' unless x.length == 3
+        value(x[2], state).each do |p|
+          raise BorrowRefused, 'expression p2i' unless p == 'external'
+        end
+        return []
+      end
       raise BorrowRefused, "expression #{bh(x)}" unless allowed.include?(bh(x))
       # Comparing addresses reads no memory and its result has no provenance.
       if bh(x[1]) == 'ptr' && %w[eq ne lt.u le.u gt.u ge.u].include?(bh(x))
@@ -3950,6 +4109,7 @@ class LocalLifetime
       return weak_store(dest, width, !zero && bh(x[1]) == 'ptr' ? v : nil, state) if dest.length > 1
       if ranged?(dest[0])
         raise BorrowRefused, 'pointer store through a dynamic index' if !zero && bh(x[1]) == 'ptr'
+        raise BorrowRefused, 'store through a dynamic index into memory of unknown extent' unless array_range(base_origin(dest[0]))
         root, lo, n, = array_range(base_origin(dest[0]))
         raise BorrowRefused, 'store through a dynamic index into drop-obligated storage' if @drops.values.any? { |d| !d[:object] && d[:root] == root }
         forget_pointer_values(root, lo, n, state)
@@ -4226,6 +4386,9 @@ class LocalLifetime
     incoming.each { |id, s| transfer(@nodes[id][0], s.dup) }
     # A summary that says nothrow must not describe a body that calls a throwing callee.
     diagnostic('contract-may-throw', @name) if @summary && @throws && !@summary[:throws]
+    # A result that is only ever external memory is not a pointer into any argument: its summary is (external), tried
+    # after the sources, so a caller may keep it past the arguments' lifetimes.
+    diagnostic('contract-return-mismatch', 'external memory') if @summary && @summary[:alias] && @ret_external && !@ret_source
     # A summary that says noreturn must not describe a body with a reachable normal return.
     diagnostic('contract-noreturn-returns', @name) if @summary && @summary[:noreturn] && @returned
   end
@@ -4540,7 +4703,7 @@ class SummaryInference
         [%w[write exclusive], %w[read shared], %w[write shared]]
       elsif (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)) || bh(ty) == 'struct'
         # Last, external memory: an argument the body only passes on as external (stores into an external field).
-        [['read'], ['init'], ['write'], ['external']]
+        [['read'], ['init'], ['write'], ['external']] + (ty.is_a?(String) ? [['span']] : [])
       else
         # An external argument names a scalar, struct or void pointee only (BorrowCallEffects#parse).
         [['read'], ['init'], ['write']]
@@ -4586,6 +4749,7 @@ class SummaryInference
       # Verified as may-throw, so a throwing body is not a contract violation. The final form says what the
       # body does: may-throw when it calls a throwing callee (other than itself), else nothrow.
       form = ['call-effects', IRStr.new(name.bytes), returns, ['may-throw'], ['noescape'], [open ? 'open' : 'closed'], ['args'] + args]
+      checker = nil
       begin
         candidate = @effects.with(name, form)
         checker = LocalLifetime.new(f, @infer_loan_ends, @layouts, candidate, @abi_sizes)
@@ -4595,6 +4759,16 @@ class SummaryInference
         # members refuses at the first use of a member (the object is unbound: the member holds no known pointer),
         # which another mode of that argument (write, which has them bound) does not, so that argument moves on.
         # The summary found this way is verified like any other.
+        # Pointer arithmetic on a scalar argument's pointer (a loop over `s[i]`): the argument is a (span T), a read of the
+        # rest of its object, which the caller checks as a whole.
+        if e.is_a?(BorrowRefused) && checker && checker.span_hint
+          k = slots.index { |slot| slot[0] == register_name(checker.span_hint[1..-1]) }
+          j = k && choices[k].index(['span'])
+          if j && index[k] != j
+            index[k] = j
+            next
+          end
+        end
         i = e.is_a?(BorrowRefused) ? slots.each_index.find { |k| index[k] + 1 < choices[k].length && choices[k][index[k]][0] == 'init' && !@layouts.held_offsets(slots[k][1]).empty? } : nil
         return nil unless i
         index[i] += 1
