@@ -2664,3 +2664,25 @@ Conservative cases fixed in the sources (no behaviour change), as in "Census tri
 
 Not fixed: `nfcuop_cgen.cpp` is checked within 25 minutes by no round (the per-function view of its IR is the slowest in the
 tree); the five files that the front end does not lower.
+
+### Census of the files that use `std::optional` (before the optional layout merged)
+
+The `std::optional<T>` layout ("Semantic struct layouts") gives more structs a record, so more contracts are usable and more
+functions are checked. The census was run over the 34 first-party `.cpp` files that use `std::optional` directly or include a
+header that does (the known unlowerable files left out; 15 minutes per step), once without the layout and once with it:
+
+| | without | with |
+| --- | --- | --- |
+| files | 34 | 34 |
+| gate exit | 3 for 32, 1 for 1 (`nfcuop_hir.cpp`), timeout for 1 (`nfcuop_cgen.cpp`) | the same |
+| functions | 11852 checked (10377 inferred), 9840 refused, 1 error | 11907 checked (10743 inferred), 9380 refused, 1 error |
+
+The layout adds no error and no crash: 22 files gain checked functions or lose refusals, and the one error (`missing-drop: tmp.2` in
+`nfcuop::hir::Node::attr_ints`, `a ? a->ints : std::vector<int64_t>{}`) is the same on both sides. The layout did expose one
+checker defect: `tools/pathb-ptx-emit/emit_fn.cpp` and `module_decls.cpp` exited 2 (`returned alias contract form`). `std::vector<bool>`
+now has a layout (its bit-reference structs are described), so the `std::vector<T>::operator[] const` system-effects template
+(`(returns (owned 0 shared (index 1)))`) was applied to `std::vector<bool>::operator[] const`, which returns a `bool` by value, and a
+returned alias on a non-pointer result is malformed. A system-effects template whose `returns` names an alias (`owned`, `from-arg`,
+`loaded`) is now skipped for a function whose result is not a pointer. Sound: no contract means the call is refused, and such a
+template could never have been applied to a function with that result (exit 2); a pointer result is matched as before
+(`members/vector_bool_value_result.cpp`).
