@@ -16,7 +16,17 @@ VM. Keeping the VM as the cold tier and promoting hot methods would cut compile 
 optcarrot. Caveat: `docs/notes/bc2cpp-epoch-method-table.md` argues against one specific lookup optimization; it does
 not rule out tiering.
 
-Status: not started. Needs a hot-method profile and a way to swap a method's implementation at run time.
+Status: not started as run-time tiering, and the profile half is done. The current optcarrot route is mrbbc
+(`tests/bc2cpp/run_optcarrot.sh`), and a callgrind profile of its executable (3 frames, `Lan_Master.nes`) ranks the
+hot path by instructions: the PPU's `render_pixel` (`mrb_b49`) is 27.6%, then `mrbbc_getidx` 9.3%, `mrbbc_gc_enter`
+7.2%, the iterator's `it_src_next` 6.3%, `mrbbc_bind` 4.4% and `mrbbc_it_next` 4.3%. `render_pixel` is a tiny method
+called 2.1 million times, so most of its cost is per-call work (a `gc_enter` and a `bind` each call) plus Hash and
+Array indexing, not the emulation itself. That gives the hot-owner list the build-time tier needs (`Optcarrot::PPU`
+first), and points at the call path and `getidx` as the runtime work, not at more owners. Run-time swapping stays
+impossible in bc2cpp's sealed binary (docs/notes/bc2cpp-tiered-selection.md).
+
+The probes that measured the old bc2cpp tier were removed with the legacy C++ backend, so a re-measurement of the
+build-time tier needs them restored (or measured through mrbbc's own build).
 
 ### 2. Per-function (or per-shard) optimization level (bc2cpp)
 
