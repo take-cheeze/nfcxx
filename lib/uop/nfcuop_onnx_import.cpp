@@ -106,7 +106,7 @@ std::string onnx_type_name(int64_t t) {
   return t >= 0 && t < 17 ? names[t] : "type " + std::to_string(t);
 }
 DType need_dtype(int64_t t, const std::string& what) {
-  DType d;
+  DType d{};  // dtype_of writes it on its true paths only
   if (!dtype_of(t, d))
     throw Error("onnx import: " + what + " has element type " + onnx_type_name(t) + "; only FLOAT, DOUBLE, INT8, INT32, INT64 and BOOL are supported" +
                 (t == 2 ? " (nfcuop has no uint8 dtype, so uint8 quantization is not supported: quantize to int8)" : ""));

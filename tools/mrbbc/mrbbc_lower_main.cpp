@@ -224,8 +224,12 @@ int main(int argc, char **argv) {
       options.ver_regions = false;
     } else if (arg == "--sym-ids") {
       options.sym_ids = true;
+    } else if (arg == "--strip-symtab") {
+      options.sym_ids = true;
+      options.strip_symtab = true;
     } else if (arg == "--no-symtab") {
       options.sym_ids = false;
+      options.strip_symtab = false;
     } else if (arg == "--shared-dispatch") {
       options.shared_dispatch = true;
     } else if (arg == "--flat-dispatch") {
