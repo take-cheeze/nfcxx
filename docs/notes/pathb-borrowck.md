@@ -405,6 +405,12 @@ is derived from a loan of such a slot. Ranged pointers have these rules:
 - At a CFG join, different offsets from one array base widen to that base's ranged pointer. A
   pointer advanced in a loop, such as the iterators of a range-based `for`, therefore converges.
 
+A pointer loaded through a dynamic index from a local array of pointers is one of the pointers stored in the array: the
+union of every element's. Every element must hold a pointer the checker knows (one stored as a pointer and not made
+unknown since), else the result stays of unknown provenance. A table of string literals indexed at run time, passed to
+`strlen` or `operator+`, is then accepted, and one element pointing into storage that has ended is a `use-after-scope`
+at the call (`members/ranged_pointer_table_ok.cpp`, `ranged_pointer_table_dangling.cpp`).
+
 Comparing pointers (`eq`, `ne`, `lt.u`, `le.u`, `gt.u`, `ge.u`) is allowed and yields no provenance, and so is
 their element distance (`pdiff A B SIZE`), which reads no memory either (`tests/pathb-borrow/emitted/pdiff_*.cpp`).
 `(bounds IDX N)` evaluates its operands. The checker assumes a dynamic index stays inside its
@@ -1522,6 +1528,23 @@ may store, each to what an `into` effect of its summary names.
 Not covered: a function that returns a pointer into a member's object; a reference member of a member's object (only
 one level is a region); and access through a pointer member, which may be null or rebound.
 
+A method that reads through a reference member and also writes a field of its own object (`int next() { int r = t[p];
+p++; return r; }`) is a `write` argument whose member is only `read`: `(args (write (struct "Cursor")))` with
+`(held 0 0 read)`. Summary inference tries `init` before `write`, and an `init` object has its members unbound, so the
+first use of one refuses; the search then moves that argument on to `write` instead of giving up (see "Inferred
+summaries"). The summary found is verified as every inferred one is, and the caller's check of the member's object is
+unchanged: `members/held_write_mixed_conflict.cpp` is a loan conflict on the vector the member is bound to.
+
+The census of first-party code (`FNREFUSED` lines, see "Refusals on first-party code") shows that most
+`reference member of untracked memory` refusals are the final check of a method whose own summary was not found, so its
+`this` is external memory and a callee's `held` effect has nothing to follow; the cause is whatever refused the search.
+What stays refused for its own sake:
+
+- a constructor that binds a member to something reached through another member or an element (`f_(m.bc.fns[k])`):
+  `from-arg` names the address of an argument's own bytes, not of an object an argument refers to;
+- a method that returns a pointer into a member's object (`const Tok &peek() { return t[p]; }`, listed above);
+- a lambda whose captures are reference members when one of the functions it calls has no summary.
+
 ### Pointer members
 
 Three summary forms describe the pointer that a member holds, and are checked against bodies as well as trusted at
@@ -1555,6 +1578,19 @@ another loaded source, the loan stays as it is: only which object it names is ch
 the pointer at an into effect's destination must be the one it names (`contract-into-mismatch`), and storing it there
 is not `contract-escape`. An init argument's reference members may be stored, to what its into effects name; those of
 any other argument region are never rebound.
+
+The pointers an `init` argument holds after a call, other than the ones its `into` effects name, point to memory no
+local reaches: a summary that stores no address of its arguments (a verified one cannot: such a store is
+`contract-escape`, and a store of a pointer read from other argument memory is refused) and a declared contract that is
+`noescape` leave only pointers to a heap object, a global or null. The state keeps such a pointer as `unknown:init`.
+A load gives it as unknown, as before, so no access through it is allowed: it may be null or singular
+(`iterators/unknown_deref.ir`, `calls/init_pointer_unknown.ir`). A transfer takes it as external memory: an `into`
+effect's loaded source, `(into 0 0 (loaded 1 0))`, and an aggregate copy into the caller's buffer or argument memory
+no longer refuse it as unknown, so a returned local `Buf b; ...; return b;` whose move constructor copies the pointer
+is accepted (`members/init_pointers_ok.cpp`). The destination holds the same marker. Only `init` arguments get it: a
+`write` argument may keep a pointer it held before the call (a local's address), so those stay as they were.
+A constructor that binds a pointer member to a local still has its `into` effect, which is applied after, so its
+pointer is the local's address and `members/init_pointers_escape.cpp` stays refused.
 
 A loaded source may be exact, `(loaded K OFF exact)`: the pointer itself, not moved within its object. This is like
 `__single` in Clang's `-fbounds-safety` or Checked C's `_Ptr<T>`. The body's pointer must carry the loaded region's
@@ -1613,6 +1649,12 @@ Code that other compilers also build spells the attribute through a macro that `
 enables, so gcc and clang see nothing and warn about nothing (`NFCAST_EXTERNAL` on `Value::o` in `lib/ast/nfcast.hpp`).
 A function that stores its pointer argument into the field takes that argument as `external` (see "Pointer members"),
 and its callers can pass no local's address.
+
+Summary inference leaves an external field out of the `into` effects it tries for a copy or move constructor, a
+`begin()` and a swap: its pointer holds external memory only, so copying its bytes needs no effect, and an `into`
+effect cannot name a union member. A struct with a plain pointer, an external union pointer (`nfcast::Value`) and a
+`std::string` therefore gets a move constructor summary naming the plain pointer, as it would without the union
+(`members/external_union_move.cpp`). Before, the search formed an effect for the union member and failed on it.
 
 ### Open summaries
 
@@ -1696,7 +1738,10 @@ The search is a verification loop, not a separate analysis:
 1. Functions are visited callees first. A self-recursive call uses the candidate under test.
 2. Scalar parameters become `value`. Each pointer parameter starts at `read` and moves to `init`,
    then `write`, only when a diagnostic names its region `*%N`. A diagnostic that names no argument
-   region, or a refusal, ends the search with no summary. A parameter with a `(readonly %N)` fact
+   region, or a refusal, ends the search with no summary. One refusal is not final: a candidate that
+   makes an `init` argument of a struct with reference members refuses at the first use of a member (an
+   `init` object's members are unbound, see "Reference members"), so that argument moves on to `write`
+   and the search goes on (`members/held_write_mixed_ok.cpp`). A parameter with a `(readonly %N)` fact
    (a Rust `&T`, from the monomir translator) is only ever `read`, and as a result's source only
    `read`/`shared`.
 3. A pointer result tries each argument region and each aligned offset in turn. Its source
@@ -1837,6 +1882,23 @@ Full Rust move semantics, container invalidation beyond the vector contracts ("I
 through EDG's `try` protocol ("try and catch"), not through cleanup edges of its own.
 `rref-arg` does not mean that an ordinary C++ moved-from value is dead. C++ destructors end objects
 only as described in "C++ destructors"; placement new and storage reuse by the program are refused.
+
+### Refusals on first-party code
+
+A census of 15 first-party C++ files (checked with `--emitted-only --infer-summaries --infer-loan-ends` and every
+`--effects` file, each function on its own, so one refusal does not hide the next) found these reasons among
+the first-party functions, with the root causes behind them. Counts are the census's.
+
+| Reason | Count | Root causes |
+| --- | --- | --- |
+| `reference member of untracked memory` | 30 | Mostly a symptom: the method's own summary was not found, so the final check sees `this` as external and a callee's `held` effect has nothing to follow. Fixed: `init` tried before `write` for a method that reads a member and writes its own fields (`Parser::expect_lpar`, `atom`, `str`, `Gen`, `Infer`, `Builder` methods). Left refused: a pointer returned into a member's object (`Parser::peek`), a member bound through another member or an element (`FnLower(Module &, k)`: `f_(m.bc.fns[k])`), and lambdas that call such functions. |
+| `into effects require one known local place` | 18 | `Thrown`, `Op`, `Fun`, `Pat::any/op/cval/cvar` and their moves: a struct holding a `nfcast::Value` (external union pointer) failed to form its move constructor's `into` effects (fixed, see "External fields"), and a returned local whose constructor call left its pointers unknown could not be moved into the caller's buffer (fixed, see "Pointer members"). The `std::construct_at` and `__copy_move` instances over such types construct into a vector's own memory, which no `into` effect names: left refused. |
+| `memory call arguments require known local provenance` | 14 | A table of string literals indexed at run time (`FnCtx::sra_word`'s range-for over `{"f32", "s32", "u32"}`): an array indexed dynamically is fixed (see "Array indexing"), but EDG's lowering ends the braced list's backing array before the loop (`scope-end $"tmp.1"`) so the range-for over a braced list is still refused. `std::string_view` parameters (`SqlCache::get/put/erase`): the pointer inside a by-value struct is the caller's, which only `(byval-deep T)` would check. The rest are libstdc++ algorithm instances over first-party iterators (`__relocate_a_1`, `__do_uninit_copy`, heap functions), whose iterators are by-value aggregates. |
+| `string or counted argument may read bytes not known to be initialized` | 13 | `char b[32]; snprintf(b, sizeof b, ...); return b;` (`hex`, `number_to_string`, `ir_escape`, `dbl_lit`, `hash_hex`, `expand_origin`) and `fread` into a buffer read back as a string (`read_file`). A `counted-write` is a weak update that initializes nothing, and a string read goes to a terminator the checker cannot place. A sound rule needs a state of its own, "NUL-terminated string starting here", set by a snprintf-like contract and cleared by any write to the buffer; it is not implemented. Zeroing the buffer first (`char b[32] = {}`) is accepted today. |
+| `return with unknown pointer provenance` | 6 | `std::__niter_base` and `char_traits::copy` instances: a pointer loaded from a by-value iterator aggregate has no provenance. Not first-party code. |
+| `contracted calls require direct function symbols` | 3 | A call through a function pointer or `std::function` (`jit::release`'s table, `ProfCall`'s destructor, `arg_error`): no contract can name the callee. Left refused. |
+
+These are refusals, not missed errors: the checker reports no diagnostic for such a function and says so.
 
 ## Rust frontend boundary
 
