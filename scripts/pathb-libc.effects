@@ -33,6 +33,29 @@
 (call-effects "getuid" (returns unsigned_int) (nothrow) (noescape) (closed) (args))
 (call-effects "close" (returns int) (nothrow) (noescape) (closed) (args (value int)))
 (call-effects "dup2" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
+; Process-group, session and identity calls over scalars (setpgid, getpgid, setsid, getppid, getgid, geteuid, getegid, getpgrp,
+; tcgetpgrp, tcsetpgrp), and descriptor and timer calls over scalars (isatty, fsync, fdatasync, ftruncate, alarm, raise, umask).
+; They change kernel state or read it, and take and return integers. Not described: ioctl and fcntl (variadic: the third argument
+; is a pointer or an integer by request, which no fixed contract states), poll and select (an array of descriptors the kernel
+; writes, whose extent is a count argument and whose callers' structs vary), and signal and sigaction (they keep a handler
+; function that the checker cannot summarise).
+(call-effects "setpgid" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
+(call-effects "getpgid" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "setsid" (returns int) (nothrow) (noescape) (closed) (args))
+(call-effects "getppid" (returns int) (nothrow) (noescape) (closed) (args))
+(call-effects "getgid" (returns unsigned_int) (nothrow) (noescape) (closed) (args))
+(call-effects "geteuid" (returns unsigned_int) (nothrow) (noescape) (closed) (args))
+(call-effects "getegid" (returns unsigned_int) (nothrow) (noescape) (closed) (args))
+(call-effects "getpgrp" (returns int) (nothrow) (noescape) (closed) (args))
+(call-effects "tcgetpgrp" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "tcsetpgrp" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
+(call-effects "isatty" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "fsync" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "fdatasync" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "ftruncate" (returns int) (nothrow) (noescape) (closed) (args (value int) (value long)))
+(call-effects "alarm" (returns unsigned_int) (nothrow) (noescape) (closed) (args (value unsigned_int)))
+(call-effects "raise" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "umask" (returns unsigned_int) (nothrow) (noescape) (closed) (args (value unsigned_int)))
 ; <ctype.h> classifications and case mappings. They read the locale's tables, constant external memory reached through
 ; a thread-local pointer, which holds no local address: closed for the checker's purposes.
 (call-effects "isalnum" (returns int) (nothrow) (noescape) (closed) (args (value int)))

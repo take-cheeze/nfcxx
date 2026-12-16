@@ -595,7 +595,7 @@ class BorrowCallEffects
       index = layouts.number(form[1])
       offset = layouts.number(form[2])
       source = args[index]
-      unless source && %w[read write advance].include?(source[0]) && source[1] != 'void' &&
+      unless source && %w[read write advance byval].include?(source[0]) && source[1] != 'void' &&
              (layouts.field_type(source[1], [])[:pointers].include?(offset) || layouts.pointer_type(source[1], offset))
         raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
       end
@@ -4599,8 +4599,18 @@ def system_effects_instance(templates, f, layouts = {})
       if mode == 'position' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
         next ['position', ty[1]]
       end
+      # (byval "PREFIX"): the same by-value struct as a plain byval argument: a range's iterator, whose pointer the contract's
+      # (uses ...) form names, so a stale or ended one is reported at the call.
+      if mode == 'byval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
+        next ['byval', ty[1]]
+      end
       break nil unless bh(ty) == 'ptr'
       pointee = unconst(ty[1])
+      # `cstr` on a reference to a character array (a string literal bound to `const T &` with T = char[N]): the string read
+      # to its NUL, as `const char *` is.
+      if mode == 'cstr' && kind.nil? && bh(pointee) == 'array' && pointee.length == 3 && unconst(pointee[2]) == 'char'
+        next ['cstr', 'char']
+      end
       # `result`: the leading pointer parameter is the buffer of an aggregate result (a std::string), which the function
       # initializes: an `init` argument, not the object (the first parameter that is not one).
       if mode == 'result'

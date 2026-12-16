@@ -735,7 +735,7 @@ class BorrowCallEffects
         index = layouts.number(form[1])
         offset = layouts.number(form[2])
         source = args[index]
-        unless source && %w[read write advance].include?(source[0]) && source[1] != 'void' &&
+        unless source && %w[read write advance byval].include?(source[0]) && source[1] != 'void' &&
                (layouts.field_type(source[1], [])[:pointers].include?(offset) || layouts.pointer_type(source[1], offset))
           raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
         end

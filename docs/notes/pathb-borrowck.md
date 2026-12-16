@@ -1296,6 +1296,81 @@ First-party code: a `data()` call on a local non-const `std::vector` or `std::st
 `tools/mrbbc`, `tools/mpy`, `tools/squirrelbc` and `tools/pathb-ptx-emit` were changed so. A parameter or a member reached
 through a pointer is not reported. `tests/pathb-borrow/libc2/*.cpp` cover the contracts: `// EXIT:` and `// DIAG:`.
 
+### Library contracts, third batch (`tests/pathb-borrow/library3/`)
+
+The census of first-party code (`FNREFUSED` lines) named these callees without a contract. Each has a positive test and, where
+the call can go wrong, a negative one (`// EXIT:` and `// DIAG:`).
+
+**Two template forms** (the checker only; the QBE emitter never sees `system-effects`):
+
+- `(byval "PREFIX")` is a `system-effects` mode for a struct passed by value whose name starts with `PREFIX` (a vector's or string's
+  `__normal_iterator`, an `istreambuf_iterator`). It yields the plain `(byval T)` argument. The call-effects validators (the checker,
+  the QBE emitter, its oracle) now also accept a `byval` argument as the holder of a `loaded` or `uses` pointer (`(uses 1 0)`,
+  `(into 0 0 (loaded 1 0))`): at the call the by-value copy is a read of the caller's object, and the pointer it holds is used
+  (`inactive-loan` for a stale one) or moved within its object.
+- `cstr` on a reference to a character array (`const T &` with `T = char[N]`, a string literal) reads the string to its NUL, as a
+  `const char *` argument does (`std::filesystem::path("lit")`, `path /= "x"`).
+
+**std::unique_ptr<T, D>** (`pathb-containers.effects`), for any deleter: `operator bool`, `reset(p)` (the pointer must be external or
+null: `reset(&local)` is `external-only call argument may name local storage`, `unique_ptr_reset_local_refused.cpp`), `release()`
+(external result), the move constructor and `operator=(&&)` (the class itself; a converting move is another class and gets no
+contract), and the constructor from a pointer and a deleter, which takes the pointer as external and keeps a copy of the deleter
+(`copy` mode: a function address or an empty functor is accepted, a deleter that holds a pointer to a local is refused,
+`unique_ptr_deleter_local_refused.cpp`). `unique_ptr<void, void (*)(void *)>` works. The deleter runs only on the managed pointer,
+which is external memory.
+
+**std::istreambuf_iterator<char>** (`pathb-stdio.effects`, `pathb-string.effects`): the constructor from an `std::istream&` stores the
+stream's buffer pointer under an exclusive loan of the stream, so reading the stream while the iterator is still used is
+`loan-conflict` (`istreambuf_iterator_conflict.cpp`); the default constructor (the end iterator) holds no pointer, a copy keeps the
+pointer, `operator*` and the comparisons use it, `operator++` advances it, and `std::string(first, last)` uses both. The postfix `++` is
+refused. Caveat: assigning one iterator to another is a `memcpy` of 12 bytes, which drops the destination's provenance, so a
+dereference after the stream's scope is only reported for an iterator that was constructed in place.
+
+**std::string constructors** (`pathb-string.effects`): `(str, pos, n)` (`out_of_range` is may-throw), `(const char *, n)` (a counted read), `(n, c)`, and
+`(first, last)` over two `__normal_iterator`s of a string or a vector (`string_ranges_ok.cpp`; pushing to the vector while the iterators
+are still used is `loan-conflict`, `string_range_stale.cpp`). A range of raw pointers (`std::string(p, p + n)`) stays refused: the
+extent is a pointer difference no form names.
+
+**Vector comparisons** (`pathb-containers.effects`): `operator==`, `!=` and `<=>` (so `<`, `<=`, `>`, `>=`) of two vectors read both vectors
+(a live non-const `begin()` iterator is `loan-conflict`, `vector_compare_conflict.cpp`). The `<=>` result is a one-byte
+`std::strong_ordering` through the caller's buffer. The elements' own `operator==` and `operator<` are trusted to keep no pointer to
+their arguments. `std::pair` and `std::string` comparisons needed no contract.
+
+**Algorithms** (`pathb-containers.effects`): `std::sort`, `reverse`, `fill`, `find`, `accumulate` and `copy` over `__normal_iterator`
+ranges, without a callback. The iterators are by-value arguments whose pointers are `uses` at the call; the elements are memory the
+vector owns. `find` and `copy` return an iterator moved within the same elements (`loaded`). `sort` through `begin()`'s exclusive
+loan is `loan-conflict` against a reference to an element that is still used (`algorithms_sort_ref_conflict.cpp`). Still refused: every
+overload that takes a comparator or predicate (`sort(f, l, comp)`, `find_if`, `count_if`, `transform`, `for_each`: a lambda capturing a
+local by reference writes through it where the checker cannot see, and the call would not take that loan), ranges of raw pointers, and
+deque or reverse iterators.
+
+**std::filesystem::path** (`pathb-stdlib.effects`, `filesystem_path_ok.cpp`): the 40-byte object (the pathname string at offset 0, the
+component list at 32) is initialized by its constructors (default, copy, move, from a `std::string` and from a literal), taken
+exclusively by the destructor, assignment, `/=` and `clear`, and read by the observers. `string()`, `generic_string()`, `parent_path()`,
+`filename()`, `extension()`, `stem()`, `root_*`, `relative_path()` and `operator/` build their result through the caller's buffer;
+`c_str()` is an owned pointer and `native()` an alias of the path, so a pointer used after `p /= "x"` or after the path ends is reported
+(`filesystem_path_cstr_conflict.cpp`). The filesystem calls `exists`, `is_directory`, `is_regular_file`, `is_symlink`, `is_empty`,
+`remove`, `remove_all`, `create_directory`, `create_directories`, `file_size`, `rename`, `copy_file` and `current_path` read their paths
+and keep nothing (may-throw: `filesystem_error`). Not described: the `std::error_code&` overloads, `std::string_view` and wide
+conversions, `begin()`/`end()` over the components, the directory iterators, `status` and `file_status`.
+
+**libc** (`pathb-libc.effects`, `pathb-stdio.effects`, `libc_process_ok.cpp`): `setpgid`, `getpgid`, `setsid`, `getppid`, `getgid`,
+`geteuid`, `getegid`, `getpgrp`, `tcgetpgrp`, `tcsetpgrp`, `isatty`, `fsync`, `fdatasync`, `ftruncate`, `alarm`, `raise`, `umask`, and the
+stream calls `fgetc`, `getc`, `getchar`, `ungetc`, `feof`, `ferror`, `clearerr`, `fseek`, `ftell`, `rewind`, `fileno` (the `FILE` is external memory, as
+for `fputc`). Left refused, and why: `ioctl` and `fcntl` (variadic, the third argument is an int or a pointer by request, and no
+fixed contract says which), `poll` and `select` (the kernel writes an array of structs whose extent is a count argument), and `signal`
+and `sigaction` (they keep a handler function and a `sigaction` struct: a handler is code that runs later with the program's
+globals, which no `noescape` contract can state).
+
+**`std::string_view` parameters of first-party functions.** The "Refusals on first-party code" table blamed the by-value struct. Checked
+again: a function that takes a `std::string_view` and passes it to `std::string(v)`, `v.size()` or `v.empty()` is already summarised and
+accepted (`nfcast::State::str`'s own refusal is its call to `hash_bytes(const char *, size_t)`). What stays refused is a function that
+reads characters through the view's pointer itself (`v[0]`, or a loop over `(const char *s, size_t n)`): the by-value parameter's
+pointer has no named place, and the checker has no summary form for "reads at most n bytes of the caller's buffer through a loop
+bound". `(byval-deep T)` would check the caller's side only (the pointers a value holds are read at the call); summary inference does
+not choose it, and choosing it for a view would need the body to be proven to stay within the view's length, which is the same missing
+analysis. Not changed: a `byval-deep` view argument would report a stale view at the call but accept a body that reads past the length.
+
 ### Heap allocation (`scripts/pathb-heap.effects`)
 
 The global `operator new` forms return external memory, and the `operator delete` forms take it:
