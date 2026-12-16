@@ -4453,6 +4453,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "MonitorMixin") == 0) return builtin_cls(BC_MONITOR_MIXIN);
   if (strcmp(name, "ThreadError") == 0) return builtin_cls(BC_THREAD_ERROR);
   if (strcmp(name, "Signal") == 0) return builtin_cls(BC_SIGNAL);
+  if (strcmp(name, "Pathname") == 0) return builtin_cls(BC_PATHNAME);
   return NULL;
 }
 
@@ -7478,6 +7479,9 @@ static int eq_push(const void *x, const void *y, int kind) {
   eq_depth++;
   return 1;
 }
+static int is_pathname(const MV *v);
+static void pathname_new(MV *dst, const MV *arg);
+
 RT_SHARED int value_eq(const MV *a, const MV *b) {
   if (is_str(a) && is_str(b)) {
     /* two Strings (the MRBBC_STR case below, ahead of the other tests): an include? of a list of words */
@@ -7498,6 +7502,13 @@ RT_SHARED int value_eq(const MV *a, const MV *b) {
       return value_eq(b, &raw);
     }
     if (id < 0 && is_set(a)) return set_eq(a, b);
+    if (id < 0 && is_pathname(a)) {
+      MV pa, pb;
+      if (!is_pathname(b)) return 0;
+      mrbbc_getiv(&pa, a, "@path");
+      mrbbc_getiv(&pb, b, "@path");
+      return str_of(&pa)->len == str_of(&pb)->len && memcmp(str_of(&pa)->p, str_of(&pb)->p, (size_t)str_of(&pa)->len) == 0;
+    }
     /* a Struct instance without a program == (Struct#==): the same class, and every member equal */
     if (id < 0) {
       long i;
@@ -8181,6 +8192,12 @@ static int key_eql(const MV *x, const MV *y) {
       return key_eql(&((const MCpx *)ptr_of(x))->re, &((const MCpx *)ptr_of(y))->re) &&
              key_eql(&((const MCpx *)ptr_of(x))->im, &((const MCpx *)ptr_of(y))->im);
     case MRBBC_OBJ:
+      if (is_pathname(x) && is_pathname(y)) {
+        MV px, py;
+        mrbbc_getiv(&px, x, "@path");
+        mrbbc_getiv(&py, y, "@path");
+        return str_of(&px)->len == str_of(&py)->len && memcmp(str_of(&px)->p, str_of(&py)->p, (size_t)str_of(&px)->len) == 0;
+      }
       /* an instance whose class has a program eql? or hash: their hashes equal and eql?, as CRuby compares keys (the
        * program's methods run) */
       if (user_method(x, "eql?", 1) >= 0 || user_method(x, "hash", 0) >= 0) return user_key_eql(x, y);
@@ -9663,6 +9680,13 @@ static void obj_op(int op, MV *dst, const MV *a, const MV *b) {
     return;
   }
   if (op == MRBBC_OP_ADD && uri_hook(dst, a, b, "+")) return;  /* URI::Generic#+ (merge) */
+  if (op == MRBBC_OP_ADD && is_pathname(a)) {
+    MV args[2];
+    args[0] = *a;
+    args[1] = *b;
+    mrbbc_pathname_send(dst, args, 1, "join");
+    return;
+  }
   no_method(op_method(op), a);
 }
 
@@ -11393,6 +11417,10 @@ static int is_encoding_object(const MV *v) {
   return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls == builtin_cls(BC_ENCODING);
 }
 
+static int is_pathname(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && bcls[BC_PATHNAME] != NULL && obj_of(v)->cls == builtin_cls(BC_PATHNAME);
+}
+
 RT_SHARED MClass *builtin_cls(int k) {
   static const char *const names[BC_COUNT] = {"Integer", "Numeric", "NilClass", "TrueClass", "FalseClass", "String",
                                                "Array",   "Hash",    "Symbol",  "Proc",       "Class",      "Module",
@@ -11406,7 +11434,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
-                                                "FloatDomainError", "Signal"};
+                                                "FloatDomainError", "Signal", "Pathname"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -11887,6 +11915,12 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         mrbbc_getiv(&r, recv, "@name");
         break;
       }
+      if (is_pathname(recv)) {
+        MV pv;
+        mrbbc_getiv(&pv, recv, "@path");
+        r = new_str_enc(str_of(&pv)->enc, str_of(&pv)->p, str_of(&pv)->len);
+        break;
+      }
       switch (tag_of(recv)) {
         case MRBBC_STR: r = *recv; break;
         case MRBBC_NIL: r = new_str_value("", 0); break;
@@ -12026,6 +12060,16 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       break;
     case MRBBC_M_INSPECT: {
       Buf b = BUF_INIT;
+      if (is_pathname(recv)) {
+        MV pv;
+        mrbbc_getiv(&pv, recv, "@path");
+        buf_put(&b, "#<Pathname:", 11);
+        buf_put(&b, str_of(&pv)->p, (size_t)str_of(&pv)->len);
+        buf_char(&b, '>');
+        r = new_str_value(b.p ? b.p : "", (long)b.n);
+        buf_release(&b);
+        break;
+      }
       inspect_value(&b, recv);
       r = new_str_value(b.p ? b.p : "", (long)b.n);
       buf_release(&b);
@@ -19965,6 +20009,7 @@ int mrbbc_new_kind(const MV *recv, long argc) {
   if (cls_of(recv) == builtin_cls(BC_CLASS)) return argc <= 1 ? 1 : 0;
   if (argc == 0 && cls_of(recv) == builtin_cls(BC_MODULE)) return 1; /* Module.new (mrbbc_class_new) */
   if (argc == 1 && cls_of(recv) == builtin_cls(BC_WEAKREF)) return 1;
+  if (argc == 1 && cls_of(recv) == builtin_cls(BC_PATHNAME)) return 1;
   if (argc == 1 && cls_of(recv) == builtin_cls(BC_HASH)) return 2;
   if (argc <= 2 && cls_of(recv) == builtin_cls(BC_ARRAY)) return 3;
   return 0;
@@ -20025,6 +20070,10 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_WEAKREF)) {
     /* WeakRef.new(target): mrbbc_new_kind takes it only with one argument, which is the target here */
     mrbbc_weakref_make(dst, superclass);
+    return;
+  }
+  if (tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_PATHNAME)) {
+    pathname_new(dst, superclass);
     return;
   }
   if (argc == 0 && tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_MODULE)) {
@@ -21689,6 +21738,17 @@ void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
   const MStr *s = NULL;
   JoinEnc je = {MRBBC_ENC_USASCII, 0, 0};
   if (tag_of(recv) != MRBBC_ARY && uri_hook(dst, recv, sep, "join")) return;  /* URI.join(str) */
+  if (is_pathname(recv)) {
+    if (tag_of(sep) == MRBBC_NIL) {
+      rc_fput(dst, *recv);
+    } else {
+      MV args[2];
+      args[0] = *recv;
+      args[1] = *sep;
+      mrbbc_pathname_send(dst, args, 1, "join");
+    }
+    return;
+  }
   if (is_set(recv)) {
     SET_AS_ARRAY(recv, 0, mrbbc_join(dst, set_ary_, sep));
     return;
@@ -22534,6 +22594,11 @@ static void file_path_fn(MV *dst, const MV *recv, const MV *path, int ext);
 /* A path argument: the String (no to_str or to_path conversion). */
 static const MStr *host_path_arg(const MV *v) {
   char msg[160];
+  if (is_pathname(v)) {
+    MV pv;
+    mrbbc_getiv(&pv, v, "@path");
+    return str_of(&pv);
+  }
   if (tag_of(v) != MRBBC_STR) {
     snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(v));
     mrbbc_raise("TypeError", msg);
@@ -24003,7 +24068,12 @@ static void host_close(MV *dst, const MV *io, const char *name) {
 }
 
 void mrbbc_host_send(MV *dst, MV *argv, long argc, const char *name) {
-  int fd = host_stream_fd(&argv[0]);
+  int fd;
+  if (is_pathname(&argv[0])) {
+    mrbbc_pathname_send(dst, argv, argc, name);
+    return;
+  }
+  fd = host_stream_fd(&argv[0]);
 #if MRBBC_LIBUV
   if (tag_of(&argv[0]) == MRBBC_OBJ && ivar_defined(&argv[0], "file_fd")) {
     fd_file_send(dst, argv, argc, name);
@@ -29837,16 +29907,8 @@ static void ary_reverse_range(MV *items, long lo, long hi) {
 #endif
 
 /* File.extname and File.basename of a path (Strings; / separates). */
-static void file_path_fn(MV *dst, const MV *recv, const MV *path, int ext) {
-  const MStr *s;
+static void path_basename_or_ext(MV *dst, const MStr *s, int ext) {
   long end, start, i;
-  char msg[160];
-  if (tag_of(recv) != MRBBC_CLS || strcmp(cls_of(recv)->name, "File") != 0) no_method(ext ? "extname" : "basename", recv);
-  if (tag_of(path) != MRBBC_STR) {
-    snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(path));
-    mrbbc_raise("TypeError", msg);
-  }
-  s = str_of(path);
   end = s->len;
   while (end > 1 && s->p[end - 1] == '/') end--;  /* trailing separators (a path of only / keeps one) */
   start = end;
@@ -29861,6 +29923,226 @@ static void file_path_fn(MV *dst, const MV *recv, const MV *path, int ext) {
   for (i = end - 1; i >= start && s->p[i] != '.'; i--) {}
   if (i < start) rc_fput(dst, new_str_enc(s->enc, "", 0));
   else rc_fput(dst, new_str_enc(s->enc, s->p + i, end - i));
+}
+
+static void file_path_fn(MV *dst, const MV *recv, const MV *path, int ext) {
+  if (tag_of(recv) != MRBBC_CLS || strcmp(cls_of(recv)->name, "File") != 0) no_method(ext ? "extname" : "basename", recv);
+  path_basename_or_ext(dst, host_path_arg(path), ext);
+}
+
+static void pathname_new(MV *dst, const MV *arg) {
+  const MStr *s = host_path_arg(arg);
+  MV roots[2];
+  MrbbcGCFrame frame;
+  MObj *o;
+  if (memchr(s->p, '\0', (size_t)s->len) != NULL) mrbbc_raise("ArgumentError", "string contains null byte");
+  mrbbc_gc_enter(&frame, roots, 2);
+  o = obj_new(builtin_cls(BC_PATHNAME));
+  set_obj(&roots[0], MRBBC_OBJ, o);
+  rc_fput(&roots[1], new_str_enc(s->enc, s->p, s->len));
+  mrbbc_setiv(&roots[0], "@path", &roots[1]);
+  rc_fput(dst, roots[0]);
+  mrbbc_gc_leave(&frame);
+}
+
+void mrbbc_kernel_pathname(MV *dst, MV *argv, long argc) {
+  (void)argc;
+  pathname_new(dst, &argv[1]);
+}
+
+static void pathname_clean(Buf *out, const MStr *s) {
+  const char *p = s->p;
+  long len = s->len, i = 0;
+  int abs = len > 0 && p[0] == '/';
+  long seg_start[256], seg_len[256];
+  int nseg = 0, j;
+  while (i < len) {
+    long st, sl;
+    while (i < len && p[i] == '/') i++;
+    if (i >= len) break;
+    st = i;
+    while (i < len && p[i] != '/') i++;
+    sl = i - st;
+    if (sl == 1 && p[st] == '.') continue;
+    if (sl == 2 && p[st] == '.' && p[st + 1] == '.') {
+      if (nseg > 0 && !(seg_len[nseg - 1] == 2 && p[seg_start[nseg - 1]] == '.' && p[seg_start[nseg - 1] + 1] == '.')) {
+        nseg--;
+        continue;
+      }
+      if (abs) continue;
+    }
+    if (nseg < 256) {
+      seg_start[nseg] = st;
+      seg_len[nseg] = sl;
+      nseg++;
+    }
+  }
+  if (abs) buf_char(out, '/');
+  for (j = 0; j < nseg; j++) {
+    if (j > 0) buf_char(out, '/');
+    buf_put(out, p + seg_start[j], (size_t)seg_len[j]);
+  }
+  if (out->n == 0) buf_char(out, '.');
+}
+
+static void pathname_rel_from(MV *dst, const MStr *self_s, const MStr *base_s) {
+  Buf ca = BUF_INIT, cb = BUF_INIT, out = BUF_INIT;
+  int abs_a, abs_b;
+  const char *as, *bs;
+  long alen, blen, ai = 0, bi = 0, i;
+  const char *asegs[256], *bsegs[256];
+  long alens[256], blens[256];
+  int na = 0, nb = 0, common = 0;
+  pathname_clean(&ca, self_s);
+  pathname_clean(&cb, base_s);
+  as = ca.p ? ca.p : ""; alen = (long)ca.n;
+  bs = cb.p ? cb.p : ""; blen = (long)cb.n;
+  abs_a = alen > 0 && as[0] == '/';
+  abs_b = blen > 0 && bs[0] == '/';
+  if (abs_a != abs_b) {
+    buf_release(&ca);
+    buf_release(&cb);
+    mrbbc_raise("ArgumentError", "different prefix");
+  }
+  while (ai < alen) {
+    long st;
+    while (ai < alen && as[ai] == '/') ai++;
+    if (ai >= alen) break;
+    st = ai;
+    while (ai < alen && as[ai] != '/') ai++;
+    if (!(ai - st == 1 && as[st] == '.') && na < 256) { asegs[na] = as + st; alens[na] = ai - st; na++; }
+  }
+  while (bi < blen) {
+    long st;
+    while (bi < blen && bs[bi] == '/') bi++;
+    if (bi >= blen) break;
+    st = bi;
+    while (bi < blen && bs[bi] != '/') bi++;
+    if (!(bi - st == 1 && bs[st] == '.') && nb < 256) { bsegs[nb] = bs + st; blens[nb] = bi - st; nb++; }
+  }
+  while (common < na && common < nb && alens[common] == blens[common] &&
+         memcmp(asegs[common], bsegs[common], (size_t)alens[common]) == 0)
+    common++;
+  for (i = common; i < nb; i++) {
+    if (out.n > 0) buf_char(&out, '/');
+    buf_put(&out, "..", 2);
+  }
+  for (i = common; i < na; i++) {
+    if (out.n > 0) buf_char(&out, '/');
+    buf_put(&out, asegs[i], (size_t)alens[i]);
+  }
+  if (out.n == 0) buf_char(&out, '.');
+  {
+    MV tmp = new_str_enc(self_s->enc, out.p, (long)out.n);
+    int mark = gc_protect(&tmp);
+    pathname_new(dst, &tmp);
+    gc_unprotect(mark);
+  }
+  buf_release(&ca);
+  buf_release(&cb);
+  buf_release(&out);
+}
+
+void mrbbc_pathname_send(MV *dst, MV *argv, long argc, const char *name) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  const MStr *s;
+  if (!is_pathname(&argv[0])) no_method(name, &argv[0]);
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], argv[0]);
+  mrbbc_getiv(&roots[1], &roots[0], "@path");
+  roots[2] = nil_value();
+  s = str_of(&roots[1]);
+  if ((strcmp(name, "to_s") == 0 || strcmp(name, "to_path") == 0) && argc == 0) {
+    rc_fput(dst, new_str_enc(s->enc, s->p, s->len));
+  } else if ((strcmp(name, "dirname") == 0 || strcmp(name, "parent") == 0) && argc == 0) {
+    file_dirname(&roots[2], s, 1);
+    pathname_new(dst, &roots[2]);
+  } else if (strcmp(name, "basename") == 0 && argc <= 1) {
+    if (argc == 1) file_basename2(&roots[2], s, host_path_arg(&argv[1]));
+    else path_basename_or_ext(&roots[2], s, 0);
+    pathname_new(dst, &roots[2]);
+  } else if (strcmp(name, "extname") == 0 && argc == 0) {
+    path_basename_or_ext(dst, s, 1);
+  } else if (strcmp(name, "cleanpath") == 0 && argc == 0) {
+    Buf b = BUF_INIT;
+    pathname_clean(&b, s);
+    rc_fput(&roots[2], new_str_enc(s->enc, b.p ? b.p : ".", (long)b.n));
+    buf_release(&b);
+    pathname_new(dst, &roots[2]);
+  } else if (strcmp(name, "absolute?") == 0 && argc == 0) {
+    rc_fput(dst, bool_value(s->len > 0 && s->p[0] == '/'));
+  } else if (strcmp(name, "relative?") == 0 && argc == 0) {
+    rc_fput(dst, bool_value(!(s->len > 0 && s->p[0] == '/')));
+  } else if (strcmp(name, "root?") == 0 && argc == 0) {
+    long k;
+    int all_slash = s->len > 0;
+    for (k = 0; k < s->len; k++) if (s->p[k] != '/') { all_slash = 0; break; }
+    rc_fput(dst, bool_value(all_slash));
+  } else if (strcmp(name, "join") == 0 && argc >= 1) {
+    MV jargs[17];
+    long k;
+    if (argc > 16) mrbbc_raise("NotImplementedError", "Pathname#join of more than 16 arguments is not lowered yet");
+    jargs[0] = roots[1];
+    for (k = 0; k < argc; k++) jargs[k + 1] = argv[k + 1];
+    file_join(&roots[2], jargs, argc + 1);
+    pathname_new(dst, &roots[2]);
+  } else if (strcmp(name, "expand_path") == 0 && argc <= 1) {
+    MV eargs[2];
+    eargs[0] = roots[1];
+    if (argc == 1) eargs[1] = argv[1];
+    file_expand(&roots[2], eargs, argc + 1, 1);
+    pathname_new(dst, &roots[2]);
+  } else if (strcmp(name, "relative_path_from") == 0 && argc == 1) {
+    pathname_rel_from(dst, s, host_path_arg(&argv[1]));
+  } else if (strcmp(name, "exist?") == 0 || strcmp(name, "file?") == 0 || strcmp(name, "directory?") == 0 ||
+             strcmp(name, "readable?") == 0 || strcmp(name, "executable?") == 0 || strcmp(name, "read") == 0 ||
+             strcmp(name, "write") == 0 || strcmp(name, "delete") == 0 || strcmp(name, "unlink") == 0 ||
+             strcmp(name, "mkpath") == 0 || strcmp(name, "realpath") == 0) {
+#if MRBBC_LIBUV
+    const char *path = host_string(&roots[1], 1);
+    if (argc == 0 && (strcmp(name, "exist?") == 0 || strcmp(name, "file?") == 0 || strcmp(name, "directory?") == 0 ||
+                      strcmp(name, "readable?") == 0 || strcmp(name, "executable?") == 0)) {
+      rc_fput(dst, bool_value(mrbbc_uv_test(path, name)));
+    } else if (strcmp(name, "read") == 0 && argc <= 1) {
+      int fd = mrbbc_uv_open(path, 0);
+      if (fd < 0) host_open_error(fd, path);
+      host_read(dst, fd, 1);
+    } else if (strcmp(name, "write") == 0 && argc == 1) {
+      int fd;
+      host_string(&argv[1], 0);
+      fd = mrbbc_uv_open(path, 1);
+      if (fd < 0) host_open_error(fd, path);
+      host_write(dst, fd, &argv[1], 1);
+    } else if ((strcmp(name, "delete") == 0 || strcmp(name, "unlink") == 0) && argc == 0) {
+      int r = mrbbc_uv_unlink(path);
+      if (r == -EISDIR || r == -EPERM) {
+        int r2 = mrbbc_uv_rmdir(path);
+        if (r2 == 0) r = 0;
+      }
+      if (r < 0) host_open_error(r, path);
+      rc_fput(dst, int_value(1));
+    } else if (strcmp(name, "mkpath") == 0 && argc == 0) {
+      host_mkdir_p(path);
+      rc_fput(dst, roots[0]);
+    } else if (strcmp(name, "realpath") == 0 && argc == 0) {
+      char *out = NULL;
+      int r = mrbbc_uv_realpath(path, &out);
+      if (r < 0) host_open_error(r, path);
+      rc_fput(&roots[2], new_str_value(out, (long)strlen(out)));
+      free(out);
+      pathname_new(dst, &roots[2]);
+    } else {
+      no_method(name, &roots[0]);
+    }
+#else
+    (void)dst;
+    mrbbc_raise("NotImplementedError", "host I/O requires a host layer (MRBBC_HOST_IO=1)");
+#endif
+  } else {
+    no_method(name, &roots[0]);
+  }
+  mrbbc_gc_leave(&frame);
 }
 
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which) {
@@ -30463,6 +30745,13 @@ void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int wh
     case MRBBC_X_EXTNAME:
     case MRBBC_X_BASENAME:
       if (nargs != 1) mrbbc_raise("NotImplementedError", "this File path call form is not lowered yet");
+      if (which == MRBBC_X_BASENAME && is_pathname(recv)) {
+        MV pv[2];
+        pv[0] = *recv;
+        pv[1] = args[0];
+        mrbbc_pathname_send(dst, pv, 1, "basename");
+        return;
+      }
       file_path_fn(dst, recv, &args[0], which == MRBBC_X_EXTNAME);
       return;
     case MRBBC_X_SUB_BANG:
