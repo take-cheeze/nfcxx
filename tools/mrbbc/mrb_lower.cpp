@@ -522,6 +522,13 @@ struct Shared {
   std::map<std::string, std::set<std::string>> const_defs;
   std::set<std::string> ancestor_names;
   bool ancestors_unknown = false;                // a superclass or mixin argument that is not a constant path
+  // const_scope_prepare: the full name of the constant each CLASS, MODULE or SETCONST (body, pc) defines ("?": not known), and
+  // how many such sites define each full name
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::string> def_site;
+  std::map<std::string, int> def_count;
+  bool private_constants = false;  // the program calls private_constant: an A::B read must check it
+  std::set<std::string> def_nonclass;  // the constants a SETCONST defines (a CLASS or MODULE only gives a name one class)
+  std::map<std::string, int> cslot_id;  // static_const_prepare: the constant (its full name) -> its slot, for the Lexical and Top reads
   std::set<std::string> in_class;                // the names a TDEF defines in a class body (a method of a class)
   std::set<std::string> top;                     // the names a TDEF defines at the top level (methods of Object)
   std::map<std::string, std::vector<const mrb::Irep *>> top_methods;
@@ -626,6 +633,10 @@ struct Shared {
 // finds outside its own is another module's (or a native method's), which the runtime's dispatch runs
 // (mrbbc_native_user_call). A closed program has both bases 0.
 bool g_module_mode = false;
+bool g_const_census_on = false;  // --static-const-report
+bool g_static_const = false;     // --static-const (static_const_prepare)
+std::set<std::string> g_static_const_only;  // --static-const-only=FILE: the constants (full names) that get a slot, when given
+std::string g_static_const_list;  // --static-const-list=FILE: the slot numbers and their constants, one per line
 int g_method_base = 0, g_block_base = 0;
 // --source-positions (LowerOptions::source_positions): each function's last register holds the line of its last call, and
 // its record of the collector the file and that register's address (MrbbcGCFrame's pos_file and pos_line)
@@ -636,6 +647,17 @@ int next_block_id(const Shared &sh) { return g_block_base + static_cast<int>(sh.
 int method_end(const Shared &sh) { return next_method_id(sh); }
 const mrb::Irep *method_body(const Shared &sh, int id) { return sh.methods[static_cast<std::size_t>(id - g_method_base)]; }
 void set_module_options(const LowerOptions &options) {
+  g_const_census_on = options.static_const_report;
+  g_static_const = options.static_const;
+  g_static_const_list = options.static_const_list;
+  g_static_const_only.clear();
+  if (!options.static_const_only.empty()) {
+    std::ifstream in(options.static_const_only);
+    if (!in) throw std::runtime_error("cannot read " + options.static_const_only);
+    for (std::string line; std::getline(in, line);) {
+      if (!line.empty() && line[0] != '#') g_static_const_only.insert(line);
+    }
+  }
   g_module_mode = options.module_mode;
   g_source_positions = options.source_positions;
   g_method_base = options.module_mode ? options.method_base : 0;
@@ -2198,7 +2220,7 @@ int lit_name(Shared &sh, const std::string &item) {
 enum LitOp {
   MRBBC_LIT_END_, MRBBC_LIT_SYM_, MRBBC_LIT_I8_, MRBBC_LIT_I32_, MRBBC_LIT_NIL_, MRBBC_LIT_TRUE_, MRBBC_LIT_FALSE_, MRBBC_LIT_STR_,
   MRBBC_LIT_FSTR_, MRBBC_LIT_MOVE_, MRBBC_LIT_HASH_, MRBBC_LIT_ARRAY_, MRBBC_LIT_ARYPUSH_, MRBBC_LIT_HASHADD_,
-  MRBBC_LIT_SETCONST_, MRBBC_LIT_SETCONST_OBJ_, MRBBC_LIT_SETCONST_ROM_, MRBBC_LIT_SETCONST_OBJ_ROM_
+  MRBBC_LIT_SETCONST_, MRBBC_LIT_SETCONST_OBJ_, MRBBC_LIT_SETCONST_ROM_, MRBBC_LIT_SETCONST_OBJ_ROM_, MRBBC_LIT_CSLOT_
 };
 
 // One def of a class body in a table call (mrbbc_def_table): its name, method number, argument counts and flags.
@@ -6149,6 +6171,8 @@ bool unknown_const_local(const Shared &sh, const mrb::Irep &irep, const std::vec
 // The constants each body may read from the program, for const_may_be_program (Ruby's lookup: the lexical crefs innermost
 // first, then the ancestors of the innermost, then Object). A definition's full name is its body's cref and the name; one
 // whose place the scan does not know (`A::B = x`, a `class A::B` in a class body, a singleton class body) is "?".
+std::set<std::size_t> landing_pcs(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns);
+void static_const_prepare_hook(Shared &sh, const mrb::Irep &root);
 void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
   auto full_scope = [&](const mrb::Irep &irep) {
     const auto lx = sh.lexical.find(&irep);
@@ -6195,6 +6219,8 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
           }
         }
         sh.const_defs[name].insert(full);
+        sh.def_site[{&irep, in.pc}] = full;
+        ++sh.def_count[full];
         if (in.op == mrb::OP_CLASS) {
           // the superclass R[a+1]: none, a constant, or an anonymous class (Struct.new, Class.new, Data.define), which has no
           // constants of the program's
@@ -6213,9 +6239,14 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
         }
       } else if (in.op == mrb::OP_SETCONST) {
         const std::string name = sym_at(irep, in.args.at(1), in.pc);
-        sh.const_defs[name].insert(sclass ? std::string("?") : scope.empty() ? name : scope + "::" + name);
+        const std::string full = sclass ? std::string("?") : scope.empty() ? name : scope + "::" + name;
+        sh.def_nonclass.insert(full);
+        sh.const_defs[name].insert(full);
+        sh.def_site[{&irep, in.pc}] = full;
+        ++sh.def_count[full];
       } else if (in.op == mrb::OP_SETMCNST) {
         sh.const_defs[sym_at(irep, in.args.at(1), in.pc)].insert("?");
+        sh.def_site[{&irep, in.pc}] = "?";
       } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
                  in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) {
         const std::string call = sym_at(irep, in.args.at(1), in.pc);
@@ -6236,6 +6267,7 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
     for (const mrb::Irep &child : irep.reps) walk(child);
   };
   walk(root);
+  static_const_prepare_hook(sh, root);
 }
 
 // Whether a GETCONST of `name` in `irep` may read a constant of the program (const_scope_prepare): one defined in a lexical
@@ -6276,6 +6308,204 @@ bool const_may_be_program(const Shared &sh, const mrb::Irep &irep, const std::st
   }
   return false;
 }
+
+// STATIC_CONST (LowerOptions::static_const): where the constant a GETCONST of `name` in `irep` reads comes from, by the
+// program's whole definitions (const_scope_prepare). Ruby's order is the lexical crefs innermost first, then the ancestors of
+// the innermost cref, then Object.
+//  - Lexical: a cref defines it, at the sites const_scope_prepare found; no place the scan does not know defines the name.
+//  - Top: no cref does, no ancestor can, and the program defines it at the top level.
+//  - Native: the program never defines the name; the core's or a gem's.
+//  - Ancestor: an ancestor of a cref may define it (a superclass or an included module of the program), or one is not known.
+//  - Dynamic: a definition's place is not known ("?"), or the read is in a `class << x` body.
+//  - Lenient: defined elsewhere only; the runtime may read it by its last name (mrbbc_getconst), which can change.
+enum class CKind { Native, Lexical, Top, Ancestor, Dynamic, Lenient };
+struct CRes {
+  CKind kind = CKind::Dynamic;
+  std::string def;  // the full name of the defining constant, for Lexical and Top
+};
+const char *const kCKindNames[] = {"native", "lexical", "top", "ancestor", "dynamic", "lenient"};
+
+CRes const_resolve(const Shared &sh, const mrb::Irep &irep, const std::string &name) {
+  CRes r;
+  if (g_module_mode) return r;
+  const auto lx = sh.lexical.find(&irep);
+  const std::string scope = lx == sh.lexical.end() ? std::string() : lx->second;
+  if (scope.find("<<") != std::string::npos) return r;
+  const auto d = sh.const_defs.find(name);
+  if (d == sh.const_defs.end()) {
+    r.kind = CKind::Native;
+    return r;
+  }
+  if (d->second.count("?") != 0) return r;
+  // the crefs, outermost first: "A::B|C" is A, then the one class A::B::C
+  std::vector<std::string> crefs;
+  {
+    std::string cref;
+    std::size_t at = 0;
+    while (at < scope.size()) {
+      std::size_t sep = scope.find("::", at);
+      if (sep == std::string::npos) sep = scope.size();
+      std::string seg = scope.substr(at, sep - at);
+      for (std::size_t bar = seg.find('|'); bar != std::string::npos; bar = seg.find('|')) seg.replace(bar, 1, "::");
+      cref = cref.empty() ? seg : cref + "::" + seg;
+      crefs.push_back(cref);
+      at = sep + 2;
+    }
+  }
+  for (std::size_t i = crefs.size(); i-- > 0;) {
+    const std::string full = crefs[i] + "::" + name;
+    if (d->second.count(full) != 0) {
+      r.kind = CKind::Lexical;
+      r.def = full;
+      return r;
+    }
+  }
+  bool anc = sh.ancestors_unknown;
+  bool top = false;
+  for (const std::string &full : d->second) {
+    const std::string base = full.size() > name.size() + 2 ? full.substr(0, full.size() - name.size() - 2) : std::string();
+    if (base.empty() || base == "Object") {
+      top = true;
+      continue;
+    }
+    const std::size_t p = base.rfind("::");
+    if (sh.ancestor_names.count(p == std::string::npos ? base : base.substr(p + 2)) != 0) anc = true;
+  }
+  if (anc) r.kind = CKind::Ancestor;
+  else if (top) {
+    r.kind = CKind::Top;
+    r.def = name;
+  } else r.kind = CKind::Lenient;
+  return r;
+}
+
+// STATIC_CONST: the constant `A::B` (a GETMCNST at insns[i]) reads when the program proves its receiver is the class of a constant
+// it defines only by CLASS or MODULE (so the class never changes), through the GETCONST or the GETMCNST just before: the full
+// name of B's definition, else "". A name some site defines at a place not known ("?") is not read so.
+std::string mcnst_static_def(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                             const std::set<std::size_t> &landing, std::size_t i, int depth = 0) {
+  if (depth > 8 || g_module_mode || sh.private_constants || i == 0 || insns[i].op != mrb::OP_GETMCNST || insns[i].ext != 0) return std::string();
+  const mrb::Insn &in = insns[i], &prev = insns[i - 1];
+  if (prev.ext != 0 || prev.args.empty() || prev.args[0] != in.args[0] || landing.count(in.pc) != 0) return std::string();
+  const std::string name = sym_at(irep, in.args.at(1), in.pc);
+  const auto d = sh.const_defs.find(name);
+  if (d == sh.const_defs.end() || d->second.count("?") != 0) return std::string();
+  std::string recv;
+  if (prev.op == mrb::OP_GETCONST) {
+    const CRes r = const_resolve(sh, irep, sym_at(irep, prev.args.at(1), prev.pc));
+    if (r.kind != CKind::Lexical && r.kind != CKind::Top) return std::string();
+    recv = r.def;
+  } else if (prev.op == mrb::OP_GETMCNST) {
+    recv = mcnst_static_def(sh, irep, insns, landing, i - 1, depth + 1);
+  }
+  if (recv.empty() || sh.def_count.count(recv) == 0 || sh.def_nonclass.count(recv) != 0) return std::string();
+  const std::string target = recv + "::" + name;
+  return d->second.count(target) != 0 ? target : std::string();
+}
+
+// --static-const-report: the GETCONST sites by kind, printed to stderr when the lowering ends
+struct ConstCensus {
+  std::map<std::string, int> sites;                              // kind -> GETCONST sites
+  std::map<std::string, std::set<std::string>> keys;             // kind -> distinct (scope, name)
+  std::map<std::string, std::map<std::string, int>> names;       // kind -> name -> sites
+  std::set<std::string> defs;                                    // the constants a Lexical or Top read resolves to
+  std::set<int> slots_set;                                       // the slots some emitted site writes
+  std::string extra;  // the facts the report adds (copied at the first site: the Shared is gone by the report)
+  ~ConstCensus() {
+    if (!g_const_census_on) return;
+    int total = 0;
+    for (const auto &[k, n] : sites) total += n;
+    std::fprintf(stderr, "static-const census: %d GETCONST sites\n", total);
+    for (const auto &[k, n] : sites)
+      std::fprintf(stderr, "  %-9s %6d sites  %5zu distinct (scope,name)  %4zu distinct names\n", k.c_str(), n, keys[k].size(), names[k].size());
+    std::fprintf(stderr, "  slots for lexical/top definitions: %zu\n", defs.size());
+    for (const char *k : {"ancestor", "dynamic", "lenient"}) {
+      std::vector<std::pair<int, std::string>> v;
+      for (const auto &[nm, n] : names[k]) v.push_back({-n, nm});
+      std::sort(v.begin(), v.end());
+      std::fprintf(stderr, "  %s names:", k);
+      for (std::size_t i = 0; i < v.size() && i < 25; ++i) std::fprintf(stderr, " %s(%d)", v[i].second.c_str(), -v[i].first);
+      std::fprintf(stderr, "\n");
+    }
+    std::fprintf(stderr, "  slots written by an emitted site: %zu\n", slots_set.size());
+    std::fputs(extra.c_str(), stderr);
+  }
+} g_const_census;
+
+// STATIC_CONST: a slot (mrbbc_getconst_ds) for each constant the Lexical and Top reads of the program's bodies resolve to, in the
+// order they are first read. Off for a program that can change a constant other than by a CLASS, MODULE, SETCONST or SETMCNST
+// site, or hand a lookup to a hook (const_missing).
+// the slot of constant `def`, made at its first use (-1: none: the list --static-const-only names does not have it, or the slots are full)
+int cslot_make(Shared &sh, const std::string &def) {
+  const auto it = sh.cslot_id.find(def);
+  if (it != sh.cslot_id.end()) return it->second;
+  if (!g_static_const_only.empty() && g_static_const_only.count(def) == 0) return -1;
+  const int id = static_cast<int>(sh.cslot_id.size());
+  if (id > 0xfffe) return -1;  // (a lit run's op holds 16 bits)
+  sh.cslot_id[def] = id;
+  return id;
+}
+
+void static_const_prepare(Shared &sh, const mrb::Irep &root) {
+  sh.cslot_id.clear();
+  if (!g_static_const || g_module_mode || !word_layout()) return;
+  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get", "eval"};
+  for (const char *hook : {"const_missing", "remove_const", "const_set"}) {
+    if (sh.defined.count(hook) != 0 || sh.in_class.count(hook) != 0 || sh.top.count(hook) != 0) {
+      std::fprintf(stderr, "static_const: off (the program defines %s)\n", hook);
+      return;
+    }
+  }
+  std::vector<const mrb::Irep *> todo{&root};
+  // private_constant makes `A::B` raise where the lexical read of B does not: A::B stays a lookup then
+  for (std::size_t q = 0; q < todo.size(); ++q) {
+    const mrb::Irep *irep = todo[q];
+    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+      if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
+           in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) &&
+          sym_at(*irep, in.args.at(1), in.pc) == "private_constant")
+        sh.private_constants = true;
+    }
+    for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
+  }
+  todo.assign(1, &root);
+  while (!todo.empty()) {
+    const mrb::Irep *irep = todo.back();
+    todo.pop_back();
+    if (sh.pruned.count(irep) != 0) continue;
+    const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+    std::set<std::size_t> landing;
+    bool have_landing = false;
+    for (std::size_t i = 0; i < insns.size(); ++i) {
+      const mrb::Insn &in = insns[i];
+      if (in.op == mrb::OP_GETMCNST) {
+        if (!have_landing) landing = landing_pcs(*irep, insns), have_landing = true;
+        const std::string def = mcnst_static_def(sh, *irep, insns, landing, i);
+        if (!def.empty()) cslot_make(sh, def);
+      } else if (in.op == mrb::OP_GETCONST) {
+        const std::string name = sym_at(*irep, in.args.at(1), in.pc);
+        const CRes r = const_resolve(sh, *irep, name);
+        if (r.kind == CKind::Lexical || r.kind == CKind::Top) cslot_make(sh, r.def);
+      } else if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
+                  in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) &&
+                 banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0) {
+        sh.cslot_id.clear();
+        std::fprintf(stderr, "static_const: off (the program calls %s)\n", sym_at(*irep, in.args.at(1), in.pc).c_str());
+        return;
+      }
+    }
+    for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
+  }
+  if (!g_static_const_list.empty()) {
+    if (std::FILE *f = std::fopen(g_static_const_list.c_str(), "w")) {
+      std::vector<const std::string *> by_id(sh.cslot_id.size());
+      for (const auto &[def, id] : sh.cslot_id) by_id[static_cast<std::size_t>(id)] = &def;
+      for (std::size_t i = 0; i < by_id.size(); ++i) std::fprintf(f, "%zu %s\n", i, by_id[i]->c_str());
+      std::fclose(f);
+    }
+  }
+}
+void static_const_prepare_hook(Shared &sh, const mrb::Irep &root) { static_const_prepare(sh, root); }
 
 // Whether R[reg] at insns[idx] holds a value that a GETCONST of a constant the program never defines (CLASS, MODULE,
 // SETCONST or SETMCNST of the name) gives, directly, through a nested constant of it (`Zlib::Inflate`, GETMCNST), as the
@@ -19807,7 +20037,35 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         // R[a] = the constant Syms[b]: read in the lexical scopes of the body (innermost first; mrbbc_getconst_lex), then as
         // mrbbc_getconst does for the top level
         const auto scope = sh.lexical.find(&irep);
+        if (g_const_census_on) {
+          if (g_const_census.extra.empty()) {
+            std::string e = "  ancestor_names:";
+            for (const std::string &a : sh.ancestor_names) e += " " + a;
+            g_const_census.extra = e + std::string("\n  ancestors_unknown=") + (sh.ancestors_unknown ? "1" : "0") + "\n";
+          }
+          const std::string cn = sym_at(irep, x[1], in.pc);
+          const CRes res = const_resolve(sh, irep, cn);
+          const std::string k = kCKindNames[static_cast<int>(res.kind)];
+          ++g_const_census.sites[k];
+          g_const_census.keys[k].insert((scope == sh.lexical.end() ? std::string() : scope->second) + "\x1f" + cn);
+          ++g_const_census.names[k][cn];
+          if (!res.def.empty()) g_const_census.defs.insert(res.def);
+        }
         const std::string name = sym_arg(sh, sym_at(irep, x[1], in.pc));
+        if (!sh.cslot_id.empty()) {
+          const CRes res = const_resolve(sh, irep, sym_at(irep, x[1], in.pc));
+          const auto slot = (res.kind == CKind::Lexical || res.kind == CKind::Top) ? sh.cslot_id.find(res.def) : sh.cslot_id.end();
+          if (slot != sh.cslot_id.end()) {
+            const std::string id = "(const int " + std::to_string(slot->second) + ")";
+            if (scope == sh.lexical.end() || scope->second.empty()) {
+              c.line("(eval (call void &\"" + sym_fn("mrbbc_getconst_ds0") + "\" " + c.reg(x[0]) + " " + id + " " + name + "))");
+            } else {
+              c.line("(eval (call void &\"" + sym_fn("mrbbc_getconst_ds") + "\" " + c.reg(x[0]) + " " + id + " " +
+                     sym_arg(sh, scope->second) + " " + name + "))");
+            }
+            break;
+          }
+        }
         if (scope == sh.lexical.end() || scope->second.empty()) {
           c.line("(eval (call void &\"" + sym_fn("mrbbc_getconst") + "\" " + c.reg(x[0]) + " " + name + "))");
         } else {
@@ -19817,6 +20075,20 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       }
       case mrb::OP_GETMCNST:
         // R[a] = R[a]::Syms[b]: a constant of the class (or module) R[a] names, else a class of the full name (mrbbc_getmcnst)
+        if (!sh.cslot_id.empty() || g_const_census_on) {
+          const std::set<std::size_t> gl = landing_pcs(irep, insns);
+          const std::string def = mcnst_static_def(sh, irep, insns, gl, idx);
+          const auto slot = def.empty() ? sh.cslot_id.end() : sh.cslot_id.find(def);
+          if (g_const_census_on) {
+            ++g_const_census.sites[slot != sh.cslot_id.end() ? "A::B static" : "A::B dynamic"];
+            ++g_const_census.names[slot != sh.cslot_id.end() ? "A::B static" : "A::B dynamic"][sym_at(irep, x[1], in.pc)];
+          }
+          if (slot != sh.cslot_id.end()) {
+            c.line("(eval (call void &\"" + sym_fn("mrbbc_getmcnst_ds") + "\" " + c.reg(x[0]) + " (const int " + std::to_string(slot->second) +
+                   ") " + sym_arg(sh, sym_at(irep, x[1], in.pc)) + "))");
+            break;
+          }
+        }
         c.line("(eval (call void &\"" + sym_fn("mrbbc_getmcnst") + "\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " +
                sym_arg(sh, sym_at(irep, x[1], in.pc)) + "))");
         break;
@@ -20211,6 +20483,14 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         throw Refused("refused: opcode " + std::string(in.name) + " is not lowered yet (pc " + std::to_string(in.pc) +
                       ")");
     }
+    // STATIC_CONST: the constant a CLASS, MODULE or SETCONST has just defined goes to its slot (mrbbc_getconst_ds)
+    if (!sh.cslot_id.empty() && !lit_skip && (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE || in.op == mrb::OP_SETCONST)) {
+      const auto site = sh.def_site.find({&irep, in.pc});
+      const auto slot = site == sh.def_site.end() ? sh.cslot_id.end() : sh.cslot_id.find(site->second);
+      if (slot != sh.cslot_id.end()) g_const_census.slots_set.insert(slot->second);
+      if (slot != sh.cslot_id.end())
+        c.line("(eval (call void &\"mrbbc_cslot_set\" (const int " + std::to_string(slot->second) + ") " + c.reg(x[0]) + "))");
+    }
     if (!fnew_done.empty()) c.line("(label " + fnew_done + ")");
     emit_vargs_fallback(c, vsites, idx, vmark, vtaken);  // a fused call another path lowered (vargs_sites)
     spec_farg_fallback(c, vmark);  // and unboxed arguments no branch took (Float arguments passed unboxed)
@@ -20516,6 +20796,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     // the name says whether the frame records hold source positions (mrbrt.h): a runtime of the other kind does not link
     c.line(std::string("(eval (call void &\"") + (g_source_positions ? "mrbbc_main_object_srcpos" : "mrbbc_main_object") +
            "\" " + c.reg(0) + "))");
+    if (!sh.cslot_id.empty()) {
+      // STATIC_CONST: the slots of the constants (mrbbc_getconst_ds), zeroed: nothing is defined yet
+      const std::string bytes = std::to_string(sh.cslot_id.size() * static_cast<std::size_t>(g_value_bytes));
+      sh.data << "(global \"mrbbc_cslots\" (array " << bytes << " char) " << bytes << " 8 (static) (init (zero 0 " << bytes << ")))\n";
+      c.line("(eval (call void &\"mrbbc_cslots_init\" @\"mrbbc_cslots\" (const int " + std::to_string(sh.cslot_id.size()) + ")))");
+    }
     // mrbgem layers: the classes of the removed gems (their constants NameError), and the methods of the removed gems a
     // dynamic send or respond_to? of a program symbol may name, with their tokens: static tables (gem_name_table), sorted
     // by name, handed to the runtime in one call (mrbbc_gem_tables)
@@ -21289,6 +21575,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   std::map<std::uint32_t, std::uint64_t> lit_words;
   const bool const_rom = const_rom_body(sh, irep, kind);
   const std::set<std::size_t> rom_landing = const_rom ? landing_pcs(irep, insns) : std::set<std::size_t>();
+  // STATIC_CONST: the SETCONST d just coded also sets its constant's slot (mrbbc_getconst_ds)
+  auto lit_cslot = [&](std::string &code, const mrb::Insn &d) {
+    const auto site = sh.def_site.find({&irep, d.pc});
+    const auto slot = site == sh.def_site.end() ? sh.cslot_id.end() : sh.cslot_id.find(site->second);
+    if (slot == sh.cslot_id.end()) return;
+    g_const_census.slots_set.insert(slot->second);
+    code += static_cast<char>(MRBBC_LIT_CSLOT_);
+    code += static_cast<char>(d.args[0]);
+    code += static_cast<char>(slot->second & 0xff);
+    code += static_cast<char>(slot->second >> 8);
+  };
   auto lit_code = [&](const mrb::Insn &d, std::string &code) {
     if (d.ext != 0) return false;
     const std::vector<std::uint32_t> &y = d.args;
@@ -21397,11 +21694,13 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
           u16(static_cast<unsigned>(k));
           u16(static_cast<unsigned>(is_obj ? const_rom_obj_site(sh, irep, kind, d.pc, cname, std::move(obj))
                                            : const_rom_site(sh, irep, kind, d.pc, cname, w->second)));
+          lit_cslot(code, d);
           return true;
         }
         code += static_cast<char>(main ? MRBBC_LIT_SETCONST_OBJ_ : MRBBC_LIT_SETCONST_);
         code += static_cast<char>(y[0]);
         u16(static_cast<unsigned>(k));
+        lit_cslot(code, d);
         return true;
       }
       case mrb::OP_ARYPUSH: case mrb::OP_HASHADD:
