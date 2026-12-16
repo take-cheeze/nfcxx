@@ -3508,7 +3508,9 @@ class LocalLifetime
   # external and owned memory stay so, a pointer into a local array becomes its ranged view (see ranged), and an
   # unknown pointer stays unknown. Any other local pointer is refused, as pointer arithmetic on it is.
   def moved(p)
-    return p if p == 'unknown'
+    # INIT_POINTER (what an init call stored, apply_call_output) stays so: moving an unknown pointer within its object
+    # gives an unknown one (a deque iterator's _M_first, _M_last and _M_node after operator++).
+    return p if p == 'unknown' || p == INIT_POINTER
     # A loaded region's loan (contract_regions): nothing accesses the object, and only which object it is is checked,
     # so the pointer stays as it is.
     return p if @loaded_regions.key?(storage(p).to_s)
