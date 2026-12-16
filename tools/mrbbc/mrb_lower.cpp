@@ -8716,7 +8716,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // call (and .()) with positional arguments, or a splat of them (`callable.call(*values)`, n 15: emit_call_args spreads the
   // Array), on a block or lambda value: mrbbc_blk_call yields it (a program's own call is dispatched)
   // (when the program defines call too, this runs in the branch for a receiver none of its classes answers: a block value)
-  const bool blk_call = !has_blk && k == 0 && name == "call" && n <= 15;
+  const bool blk_call = k == 0 && name == "call" && n <= 15;
   // Hash#fetch(key) { |key| ... } (the block when the key is missing) and Hash#fetch(key, default)
   const bool fetch_blk = has_blk && n == 1 && k == 0 && name == "fetch";
   // Integer#upto(limit) and downto(limit) with a block: the block gets each integer in turn (mrbbc_int_step)
@@ -8930,6 +8930,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        (name == "sync=" && n == 1) || (n == 0 && (name == "close" || name == "closed?" || name == "rewind")) ||
        // an open File's flock(op), fsync, fileno, stat, lstat and chmod(mode), and readline of a File.open's IO (not Kernel#readline)
        (name == "flock" && n == 1) || (n == 0 && (name == "fsync" || name == "fileno" || name == "stat" || name == "lstat")) || (name == "chmod" && n == 1) ||
+       (name == "reopen" && (n == 1 || n == 2) && mode != SendMode::kSelf) ||
        (name == "readline" && n == 0 && mode != SendMode::kSelf));
   // a builtin of one class at a count outside its arity (String's bytesize, Array's pop, ...): mrbbc_arity_fail raises the
   // ArgumentError for the receiver's class, and NoMethodError for any other receiver (the name has no other builtin)
@@ -8967,7 +8968,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
                           send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
   // (the child process calls take a splat's elements as their arguments, its keyword hash as their options)
-  if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send && !str_any)
+  if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send && !str_any && !blk_call)
     refuse("with a splat of arguments is not lowered yet");
   if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send) refuse("with a splat and keyword arguments is not lowered yet");
 
@@ -9466,7 +9467,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_fetch_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
   } else if (blk_call) {
     const CallArgs ca = emit_call_args(c, "bargv" + pc, c.reg(a), a, n, k);
-    c.line("(eval (call void &\"mrbbc_blk_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+    if (has_blk) {
+      c.line("(eval (call void &\"mrbbc_blk_call_blk\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + c.reg(blk_reg) + "))");
+      emit_block_site(c, c.reg(a), in.pc + in.len);
+    } else {
+      c.line("(eval (call void &\"mrbbc_blk_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+    }
   } else if (any_plain) {
     c.line("(eval (call void &\"mrbbc_any\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (enum_pairs) {
@@ -19010,7 +19016,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // Kernel#sleep of a time (mrbbc_kernel_sleep); sleep with no argument would sleep for ever (not lowered)
-        if (name == "sleep" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+        if (name == "sleep" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_kernel_sleep\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;

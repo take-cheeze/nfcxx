@@ -394,6 +394,11 @@ int mrbbc_uv_writable_dir(const char *path) {
   return stat(path, &st) == 0 && S_ISDIR(st.st_mode) && access(path, W_OK) == 0;
 }
 int mrbbc_uv_mkdtemp(char *tmpl) { return mkdtemp(tmpl) != NULL ? 0 : FAIL(); }
+int mrbbc_uv_dup(int fd) {
+  int r = dup(fd);
+  return r < 0 ? FAIL() : r;
+}
+int mrbbc_uv_dup2(int oldfd, int newfd) { return dup2(oldfd, newfd) < 0 ? FAIL() : 0; }
 int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) {
   if (opts->cwd != NULL && chdir(opts->cwd) != 0) return -errno;
   if (opts->out_fd != 1 && dup2(opts->out_fd, 1) < 0) return -errno;

@@ -6,6 +6,8 @@
 #include <stddef.h>
 int mrbbc_uv_open(const char *path, int writing);
 int mrbbc_uv_close(int fd);
+int mrbbc_uv_dup(int fd);
+int mrbbc_uv_dup2(int oldfd, int newfd);
 long mrbbc_uv_read(int fd, char *data, unsigned int size);
 long mrbbc_uv_write(int fd, const char *data, unsigned int size);
 int mrbbc_uv_test(const char *path, const char *method);

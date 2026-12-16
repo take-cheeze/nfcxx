@@ -1158,6 +1158,7 @@ void mrbbc_ary_to_h(MV *dst, const MV *recv);
 void mrbbc_any(MV *dst, const MV *recv);
 /* recv.call(args) on a block or lambda: argv[0] is the receiver, argv[1..argc] the arguments */
 void mrbbc_blk_call(MV *dst, MV *argv, long argc);
+void mrbbc_blk_call_blk(MV *dst, MV *argv, long argc, const MV *blk);
 void mrbbc_hash_fetch_blk(MV *dst, const MV *recv, const MV *key, const MV *blk);
 void mrbbc_hash_fetch_dflt(MV *dst, const MV *recv, const MV *key, const MV *dflt);
 /* Integer#upto (up != 0) and Integer#downto: the block gets each integer from the receiver to the limit; the result is the receiver */
