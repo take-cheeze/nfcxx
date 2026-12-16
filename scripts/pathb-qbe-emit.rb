@@ -648,7 +648,7 @@ class BorrowCallEffects
       raise refused, 'variadic calls cannot return aliases' if variadic && f[2].length > 2
       # (init-opt T) is an init argument that may also be null; (transient void) takes only SQLITE_TRANSIENT (see the checker).
       args = args.each_with_index.map do |arg, i|
-        next ['addr', 'void'] if arg.is_a?(Array) && arg == ['transient', 'void']
+        next ['addr', 'void'] if arg.is_a?(Array) && (arg == ['transient', 'void'] || arg == ['manipulator', 'void'])
         next arg unless arg.is_a?(Array) && arg[0] == 'init-opt' && arg.length == 2
         ['init', arg[1]]
       end

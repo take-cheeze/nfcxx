@@ -104,3 +104,28 @@
 (call-effects "__isoc23_strtoull" (returns unsigned_long_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
 (call-effects "strtod" (returns double (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char))))
 (call-effects "strtof" (returns float (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char))))
+; Sleeping and process-environment calls (docs/notes/pathb-borrowck.md, "Library contracts for libc and SQLite").
+; nanosleep reads the requested timespec (dropped in a module without the timespec layout) and stores the remaining time
+; through its second argument only when interrupted, which no (success ...) form states: that argument is null or
+; external memory, so a local struct there is refused rather than guessed at.
+(call-effects "nanosleep" (returns int) (nothrow) (noescape) (closed) (args (read (struct "timespec")) (external void)))
+(call-effects "usleep" (returns int) (nothrow) (noescape) (closed) (args (value unsigned_int)))
+(call-effects "sleep" (returns unsigned_int) (nothrow) (noescape) (closed) (args (value unsigned_int)))
+; Filesystem and descriptor calls over paths and scalars. A path is read to its NUL (cstr). They change kernel state.
+(call-effects "chdir" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "rmdir" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "rename" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
+(call-effects "lseek" (returns long) (nothrow) (noescape) (closed) (args (value int) (value long) (value int)))
+(call-effects "dup" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+; fork duplicates the process: both continue with the same memory, which no checked frame's contract changes.
+(call-effects "fork" (returns int) (nothrow) (noescape) (closed) (args))
+; pipe fills both descriptors when it returns 0.
+(call-effects "pipe" (returns int (success zero)) (nothrow) (noescape) (closed) (args (init (array 2 int))))
+; getcwd writes at most size bytes of the buffer, a NUL-terminated path (counted-write: a weak update, zero it first).
+; The result is the buffer or null: unknown provenance, to be tested and not dereferenced.
+(call-effects "getcwd" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (counted-write char 1) (value unsigned_long)))
+; setenv and unsetenv copy the name and the value into the environment: nothing the arguments point to is kept.
+(call-effects "setenv" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (cstr char) (value int)))
+(call-effects "unsetenv" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+; _exit ends the process at once, with no handler or destructor: no caller frame is resumed.
+(call-effects "_exit" (returns void) (nothrow) (noescape) (closed) (args (value int)))

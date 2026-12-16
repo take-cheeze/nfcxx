@@ -130,9 +130,10 @@
 ; - the destructor and assignment from another function take the object exclusively, and assignment returns itself;
 ; - operator bool and operator() read the object. operator() runs the callable: it may throw (bad_function_call, or what
 ;   the callable throws) and may touch memory outside the checked frame, which holds no local address (the escape rule),
-;   and it can reach no local of this frame, since none was ever captured. The arguments are passed by value (value mode:
-;   a nonpointer scalar), so a pointer or reference argument, which the callable could keep, is not described and the
-;   call is refused. The result is a scalar or void; a pointer result is refused (it would need a provenance).
+;   and it can reach no local of this frame, since none was ever captured. An argument is a nonpointer scalar (value mode)
+;   or a pointer or reference to external memory only (external mode: a global, a pointer parameter the caller owns, never
+;   a local of this frame, since the callable may keep the address). The result is a scalar, void or an aggregate returned
+;   through a leading buffer (result mode, the lines at the end); a pointer result is refused (it would need a provenance).
 ; The object itself may be modified by a mutable callable through the const operator(): the checker treats the callable's
 ; state as untracked memory the object owns, not as bytes a caller reads back.
 (system-effects "_ZNSt8functionI" "EC1Ev" (returns) (nothrow) (args init))
@@ -150,3 +151,36 @@
 (system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value))
 (system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value value))
 (system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value value value))
+; operator() of a function whose result is an aggregate (a std::string, a std::vector, a struct): the result comes back through a
+; leading buffer the callee initializes (sret), the call's first argument, which an `init` mode states. An aggregate result of
+; the callable holds only what it could reach, nothing of this frame (its arguments are scalars or external, below), so its bytes
+; are initialized with no pointer provenance. A reference or pointer argument is described only as `external`: the callable
+; is code this frame did not build and may keep the address of what it is given, so only memory that is no local of this frame
+; qualifies (a global, a literal, a pointer parameter, which the caller owns); a local's address is refused (the escape rule,
+; as for any external callee), and that is why a `std::vector<T> const &` parameter can be passed on and a local vector cannot.
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external external external))
