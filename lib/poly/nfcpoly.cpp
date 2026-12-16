@@ -2336,7 +2336,7 @@ long long pb_frac_nanos(const std::string& s, std::size_t& p, bool& ok) {  // af
 }
 void pb_parse_timestamp(const std::string& s, long long& secs, long long& nanos) {
   std::size_t p = 0;
-  long long y, mo, d, h, mi, se;
+  long long y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;  // pb_digits writes them on its true paths only
   bool ok = pb_digits(s, p, 4, y) && p < s.size() && s[p++] == '-' && pb_digits(s, p, 2, mo) && p < s.size() && s[p++] == '-' &&
             pb_digits(s, p, 2, d) && p < s.size() && (s[p] == 'T' || s[p] == 't') && ++p && pb_digits(s, p, 2, h) && p < s.size() &&
             s[p++] == ':' && pb_digits(s, p, 2, mi) && p < s.size() && s[p++] == ':' && pb_digits(s, p, 2, se);
@@ -2347,7 +2347,7 @@ void pb_parse_timestamp(const std::string& s, long long& secs, long long& nanos)
     ++p;
   } else if (ok && p < s.size() && (s[p] == '+' || s[p] == '-')) {
     int sign = s[p++] == '-' ? -1 : 1;
-    long long oh, om;
+    long long oh = 0, om = 0;
     ok = pb_digits(s, p, 2, oh) && p < s.size() && s[p++] == ':' && pb_digits(s, p, 2, om);
     off = sign * (oh * 3600 + om * 60);
   } else {

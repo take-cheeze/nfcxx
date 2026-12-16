@@ -2310,3 +2310,68 @@ A census of first-party files reported `uninitialized` errors that were not life
   implicit constructor that leaves scalar members unset likewise; it has no path-sensitive "written when it returns true" nor a
   partial initialization. The sources initialize the object (`= 0`, brace initialization of every member), which changes no
   behaviour. Both were refused before, and showed once the string and container contracts let the checker reach them.
+
+## Broad census of first-party sources
+
+`scripts/pathb-borrowck-census.sh [-j JOBS] [-t SECONDS] [-o OUTDIR] [-l LIST | FILE.cpp...]` runs the whole census in one
+command. It takes every `lib/`, `tools/` and `src/` C++ file and top-level `*.cpp` from `git ls-files` (not `3rd/`, `tests/`,
+`build/` or `.claude/`), smallest first, four at a time. Each file is lowered (`NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir`,
+with `CENSUS_INC`'s include directories) and checked in the gate view, each function on its own (`--emitted-only
+--infer-summaries --infer-loan-ends` and every `--effects` file; a copy of the checker prints `FNDONE`, `FNREFUSED` and
+`FNERROR` lines). The IR is deleted as soon as the line for the file is recorded, so the disk use stays small (`OUTDIR` keeps
+`summary.tsv`, one `NAME.err` per file and `totals.txt`). An ERROR (gate exit 1) is what a default borrow checker would turn
+into a failed build; a refusal (exit 3) only skips the check. Exit 2 (malformed IR) or any status but 0, 1 and 3 is a bug in
+the checker or the front end.
+
+Result of the final round (152 files; the files whose first-round result changed with a fix were checked again with the
+final checker, the others keep their first-round line):
+
+| | |
+| --- | --- |
+| files | 152 |
+| not lowered | 17: 12 need headers that are not in the checkout (`aie_api/aie.hpp`: the 4 files of `tools/xdna-llm/kernels`; `fused-gemm.hpp`; `Python.h`, `lauxlib.h`, `quickjs.h`, the embedded runtimes of `lib/poly/nfcpoly_{python,lua,js,php}.cpp`; `QObject`: `lib/pathb/call_qt.cpp`; `remote_transport.h`, a submodule: the 2 `tools/onnx-remote-workers` files), 5 make the front end exit 1 without a message (`tools/gc7000/glsl.cpp`, `tools/pathb-amdgpu-emit/main.cpp`, `tools/phpfe/php_lower.cpp`, `tools/mrbbc/mrb_lower.cpp`, `lib/ast/rb/nfcast_rb.cpp`; the stage 1 dump fails too, so it is the front end, not the checker) |
+| checked | 135 files: gate exit 0 for 8, exit 3 (some function refused) for 126, timeout (15 minutes in the first round, 25 in the last) for 1 (`lib/uop/nfcuop_cgen.cpp`), exit 1 or 2 for none |
+| functions | 26680 checked (summaries inferred for 23814), 22622 refused, **0 errors** |
+
+The first round (before the fixes below) had 6 errors in 5 files, 18 files that exited 2 (17 for the layout below, 1 for `stdout.cpp`; they also hid 8 more errors in 3
+files until they were checked) and 1 that crashed the checker; every one is triaged here.
+
+### Errors and checker defects found, with their triage
+
+False positives of the checker (fixed in `scripts/pathb-borrowck.rb`, regression tests in `tests/pathb-borrow/members/`):
+
+- `missing-drop` of a returned `std::string` in `tools/weak-symbols/weak_symbols.cpp` `strip_attributes` and
+  `tools/pathb-ptx-emit/ir.cpp` `read_string`: a function body that ends in `while (true) { ... return out; ... }`. EDG lowers the
+  loop test as `(ne int (const int 1) (const int 0))` with the `else` arm a `break`, and the checker followed that arm to the end
+  of the function, where `out` is live. `sequence` now follows only the taken arm of an `if` whose condition compares two integer
+  constants (`constant_condition`). Sound: a path that cannot run is dropped, and every loop exit that exists (a `break`, a
+  `return`) is still a path (`members/loop_forever_ok.cpp`; `loop_forever_dangling.cpp` shows an error inside such a loop is
+  still reported).
+- Exit 2 (`unknown semantic layout`) on 17 files with a `std::vector<S>` whose `S` has a `std::optional<std::string>` member
+  (`tools/lua54bc/lua54_chunk.cpp`, ...): the front end states a contract for `vector<S>::operator[]` but prints no
+  `borrow-layout` for `S` (the layout of `std::optional<std::string>` is not described). The contract table treated that as
+  malformed IR for the whole program. A contract naming a struct without a layout is now dropped, so the callee has no contract
+  and the function calling it is refused (`members/optional_string_vector.cpp`). Sound: no contract means refusal at the call.
+  The front end gap itself is left (a layout for `std::optional`).
+- A checker crash (`NoMethodError`, exit 1 without a diagnostic; `tools/gc7000/codegen.cpp`): a call whose write argument is an
+  element of a local array at a dynamic index (`x[i] = std::move(src)` with a non-trivial `operator=`) has no constant offset.
+  Refused (`memory call arguments at a dynamic index are not supported`, `members/call_dynamic_index.cpp`).
+
+Conservative cases fixed in the sources (no behaviour change), as in "Census triage: first-party errors":
+
+- `tools/gc7000/sim.cpp` `Machine::src`: `uint32_t tmp[4]` filled by a loop and read back: a store at a dynamic index is a weak
+  update, so the array never becomes initialized. `= {}`.
+- `lib/uop/nfcuop_onnx_import.cpp` `need_dtype` (`DType d; if (!dtype_of(t, d)) throw ...`), `lib/poly/nfcpoly.cpp`
+  `pb_parse_timestamp` (`long long y, mo, d, h, mi, se;` written by `pb_digits(...) && ...`), `lib/ast/py/nfcast_py_compile.cpp`
+  `Lexer::push` (`Tok k;` whose implicit constructor leaves `t` and `line` unset): the out-parameter and partial-initialization
+  patterns of the earlier triage. Initialized.
+- `loan-conflict` in `tools/pathb-ptx-emit/emit_fn.cpp` (`const std::string &d = ops[0]; ... ops[1]`) and
+  `tools/cuda-rewrite/cuda_rewrite.cpp` `unroll_markers` (`lines[i] = lines[i].substr(0, lines[i].find('#'))`): the non-const
+  `std::vector::operator[]` takes the vector exclusively and returns an exclusive owned alias (`scripts/pathb-containers.effects`),
+  so two element references of a local vector live at once conflict, as two `&mut` of one `Vec` would in Rust. Valid C++, left
+  as a known limitation of the contract (the first-party cases copy the element); `at`, `front`, `back` and `data` behave alike.
+- `tools/wasm-explorer/examples/stdout.cpp` declared `int write(...)`: the libc contract's result is `long` (`ssize_t`), and a
+  call whose declared result type disagrees with its contract is malformed IR (exit 2). Declared `long`.
+
+Not fixed: `nfcuop_cgen.cpp` is checked within 25 minutes by no round (the per-function view of its IR is the slowest in the
+tree); the five files that the front end does not lower.
