@@ -10,9 +10,10 @@
 ; fprintf to a stream: the FILE is external memory (stderr and stdout are loaded from globals, and fopen's result is
 ; external), reached as void, since its layout is libc's. The format and tail are checked as printf's.
 (call-effects "fprintf" (returns int) (nothrow) (noescape) (closed) (args (external void) (external char) (variadic)))
-; snprintf writes at most n bytes of the buffer (counted-write: a weak update, so it initializes none of them; zero the
-; buffer first to read it). The format and tail are checked as printf's.
-(call-effects "snprintf" (returns int) (nothrow) (noescape) (closed) (args (counted-write char 1) (value unsigned_long) (external char) (variadic)))
+; snprintf writes at most n bytes of the buffer, a NUL-terminated string when n > 0 (counted-write-str: a weak update, so
+; it initializes none of the bytes, but with a constant n > 0 a string starts at the buffer: a read of it as a string
+; (cstr) needs no zeroed buffer; reading its bytes one by one still does). The format and tail are checked as printf's.
+(call-effects "snprintf" (returns int) (nothrow) (noescape) (closed) (args (counted-write-str char 1) (value unsigned_long) (external char) (variadic)))
 ; Unformatted output. A string argument is read to its terminator (cstr).
 (call-effects "puts" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
 (call-effects "fputs" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (external void)))

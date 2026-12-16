@@ -425,8 +425,9 @@ class BorrowCallEffects
   # The element types of a cstr or counted argument (its pointee is one byte), and the integer types of a count.
   STRING_CHARACTERS = %w[char signed_char unsigned_char].freeze
   STRING_COUNTS = %w[int unsigned_int long unsigned_long long_long unsigned_long_long].freeze
-  # (counted T K) reads K elements; (counted-init T K) writes exactly K, (counted-write T K) at most K (snprintf).
-  COUNTED_MODES = %w[counted counted-init counted-write].freeze
+  # (counted T K) reads K elements; (counted-init T K) writes exactly K, (counted-write T K) at most K (fread), and
+  # (counted-write-str T K) writes a NUL-terminated string within the first K (snprintf, for K > 0).
+  COUNTED_MODES = %w[counted counted-init counted-write counted-write-str].freeze
   def initialize(forms, layouts, bad, refused)
     @entries = {}
     @layouts = layouts
@@ -546,10 +547,11 @@ class BorrowCallEffects
       ['init', arg[1]]
     end
     args.each do |arg|
-      unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr counted counted-init counted-write external].include?(arg[0]) &&
+      unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr counted counted-init counted-write counted-write-str external].include?(arg[0]) &&
              (COUNTED_MODES.include?(arg[0]) ? [3, 4] : [2]).include?(arg.length)
         raise bad, 'call argument effect form'
       end
+      raise bad, 'call argument effect form' if arg[0] == 'counted-write-str' && arg.length != 3
       ty = arg[1]
       if arg[0] == 'value'
         unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
@@ -724,6 +726,7 @@ class BorrowCallEffects
     success = success_forms[0] && (success_forms[0][1] == 'zero' ? {kind: 'zero'} : {kind: 'arg', arg: layouts.number(success_forms[0][2])})
     if success
       raise refused, 'success contracts require an integer result' unless STRING_COUNTS.include?(result)
+      raise refused, 'a string write holds unconditionally' if args.any? { |a| a[0] == 'counted-write-str' }
       k = success[:arg]
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
@@ -744,7 +747,7 @@ SYSTEM_FUNCTIONS = {}
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
 # Argument effects that write bytes through the pointer without reading them, over a counted extent (memcpy's destination).
-COUNTED_WRITES = %w[counted-init counted-write].freeze
+COUNTED_WRITES = %w[counted-init counted-write counted-write-str].freeze
 
 # The module's constant data, (data "NAME" (const TYPE) ...): string literals and other immutable objects, filled by
 # the driver. Reading one is not a hidden effect, so a closed summary may read it through a call argument that names it.
@@ -798,6 +801,8 @@ class LocalLifetime
     @symbols = {}
     @implicit_loans = {}
     @byval = {}
+    @byval_regs = {} # the by-value parameters' registers, known before the scan (see cast_place)
+    f[3].drop(1).each { |p| @byval_regs[p[1]] = '*' + p[1] if bh(p) == 'param' && p.length == 4 && p[1].is_a?(String) && bh(p[3]) == 'byval' }
     @register_defs = {}
     @slot_stores = {}
     defs = lambda do |x|
@@ -1331,10 +1336,13 @@ class LocalLifetime
   def cast_place(x)
     place = direct_place(x)
     return place if place || !(x.is_a?(String) && x.start_with?('%'))
+    # A by-value parameter's register is the address of the callee's own copy of it (a by-value initializer_list).
+    return [@byval_regs[x], 0] if @byval_regs[x]
     d = @register_defs[x]
     return nil unless d && d.length == 1 && bh(d[0]) == 'let' && d[0].length == 4
     e = d[0][3]
     return nil unless bh(e) == 'bitcast' && e.length == 3 && bh(e[1]) == 'ptr'
+    return [@byval_regs[e[2]], 0] if e[2].is_a?(String) && @byval_regs[e[2]]
     direct_place(e[2])
   end
 
@@ -1569,6 +1577,8 @@ class LocalLifetime
   end
 
   def forget_pointer_values(root, off, width, state)
+    # Every caller is a write that may reach these bytes, which may end a string in them (see strz_key).
+    drop_str_windows(root, off, width, state)
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
     state.keys.each do |key|
       next unless key.start_with?(prefix)
@@ -1577,7 +1587,60 @@ class LocalLifetime
     end
   end
 
+  # A NUL-terminated string known to start at OFF of ROOT, within its first N bytes (counted-write-str): the entry
+  # strz:SLOT:OFF holds N. It is a must fact. A join with a state that lacks it holds two values, which no check
+  # accepts, and any write that may reach a byte of the window removes it.
+  def strz_key(root, off)
+    'strz:' + @slot_info[root][0].to_s + ':' + off.to_s
+  end
+
+  def drop_str_windows(root, off, width, state)
+    prefix = 'strz:' + @slot_info[root][0].to_s + ':'
+    state.keys.each do |k|
+      next unless k.start_with?(prefix)
+      v = state[k]
+      state.delete(k) if v.length != 1 || overlaps(off, width, k.split(':')[2].to_i, v[0].to_i)
+    end
+  end
+
+  def drop_all_str_windows(root, state)
+    drop_str_windows(root, 0, @slot_info[root][1], state)
+  end
+
+  # The window length of the string that starts at OFF of ROOT, or nil.
+  def string_window(root, off, state)
+    v = state[strz_key(root, off)]
+    return nil unless v && v.length == 1
+    n = v[0].to_i
+    return nil unless n > 0 && off + n <= @slot_info[root][1]
+    (0...n).each do |k|
+      b = state[byte_key(root, off + k)]
+      return nil unless b && !b.include?('dead') && !b.include?('moved') && !b.include?('dropped')
+    end
+    n
+  end
+
+  # Every byte of [OFF, OFF + WIDTH) of ROOT that may be uninitialized lies in a string window: a string write may
+  # have initialized it (it wrote up to its terminator, which is not known), so a read of it is refused, not an error.
+  def str_window_cover?(root, off, width, state)
+    windows = []
+    prefix = 'strz:' + @slot_info[root][0].to_s + ':'
+    state.keys.each do |k|
+      next unless k.start_with?(prefix)
+      woff = k.split(':')[2].to_i
+      n = string_window(root, woff, state)
+      windows << [woff, n] if n
+    end
+    return false if windows.empty?
+    (0...width).each do |i|
+      next unless (state[byte_key(root, off + i)] || []).include?('uninitialized')
+      return false unless windows.any? { |w, n| off + i >= w && off + i < w + n }
+    end
+    true
+  end
+
   def write_memory(root, off, width, state, provenance = nil)
+    drop_str_windows(root, off, width, state)
     forget_pointer_values(root, off, width, state)
     width.times do |i|
       key = byte_key(root, off + i)
@@ -1601,6 +1664,7 @@ class LocalLifetime
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if provenance.include?('unknown')
         diagnostic('contract-escape', root) if provenance.any? { |q| !escape_ok?(root, off, q) }
       end
+      drop_str_windows(root, off, width, state)
       key = pointer_key(root, off, width)
       old = state[key]
       unless old || !provenance
@@ -1645,6 +1709,7 @@ class LocalLifetime
   end
 
   def reset_storage(root, state, status, clear_pointers = true)
+    drop_all_str_windows(root, state)
     @slot_info[root][1].times { |i| state[byte_key(root, i)] = [status] }
     prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
     state.keys.each { |key| state[key] = ['unknown'] if key.start_with?(prefix) } if clear_pointers
@@ -1765,6 +1830,7 @@ class LocalLifetime
     record_memory_loan_values(root, off, width, state)
     # A deep obligation's cleanup (a Rust Drop impl) may use what the value's pointers reach.
     read_through(root, off, width, state, []) if d[:deep]
+    drop_str_windows(root, off, width, state)
     width.times do |i|
       key = byte_key(root, off + i)
       state[key] = if flags == ['live']
@@ -1787,6 +1853,7 @@ class LocalLifetime
     flags = state[drop_key(id)]
     root, width = d[:root], d[:width]
     keys = (0...width).map { |i| byte_key(root, i) }
+    drop_all_str_windows(root, state)
     if bh(x) == 'drop-live'
       diagnostic('drop-outside-storage', id) if flags.include?('dead')
       raise BorrowRefused, 'construction of a C++ object over a live one' if flags.include?('live')
@@ -1909,7 +1976,7 @@ class LocalLifetime
   def guard_object_keys(flag, state)
     return @success_keys[flag] || [] if flag.start_with?('succ:')
     roots = @guard_flags[flag]
-    pre = roots.flat_map { |root| ['byte:' + @slot_info[root][0].to_s + ':', 'pointer:' + @slot_info[root][0].to_s + ':'] }
+    pre = roots.flat_map { |root| ['byte:' + @slot_info[root][0].to_s + ':', 'pointer:' + @slot_info[root][0].to_s + ':', 'strz:' + @slot_info[root][0].to_s + ':'] }
     drops = @drops.select { |_, d| roots.include?(d[:root]) }.keys.map { |id| drop_key(id) }
     state.keys.select { |k| pre.any? { |p| k.start_with?(p) } } | drops
   end
@@ -2432,7 +2499,10 @@ class LocalLifetime
     if required
       status = required.flat_map { |i| state[byte_key(name, off + i)] || ['dead'] }.uniq
     end
-    diagnostic('uninitialized', label) if read && !copying && status.include?('uninitialized')
+    if read && !copying && !@bytes_unchecked && status.include?('uninitialized')
+      raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(name, off, width, state)
+      diagnostic('uninitialized', label)
+    end
     diagnostic('use-after-move', label) if read && status.include?('moved')
     diagnostic('use-after-drop', label) if read && status.include?('dropped')
     @loans.each do |id, loan|
@@ -2490,7 +2560,10 @@ class LocalLifetime
     status = (0...n).flat_map { |i| state[byte_key(name, lo + i)] || ['dead'] }.uniq
     diagnostic('use-after-scope', label) if status.include?('dead')
     refuse_destroyed_write(name) if !read && status.include?('dropped')
-    diagnostic('uninitialized', label) if read && status.include?('uninitialized')
+    if read && status.include?('uninitialized')
+      raise BorrowRefused, 'read of bytes a string write may not have initialized' if str_window_cover?(name, lo, n, state)
+      diagnostic('uninitialized', label)
+    end
     diagnostic('use-after-move', label) if read && status.include?('moved')
     diagnostic('use-after-drop', label) if read && status.include?('dropped')
     @loans.each do |id, loan|
@@ -2643,6 +2716,7 @@ class LocalLifetime
         pointers << [o - off, w, v] if o >= off && o + w <= off + n
       end
       if moving
+        drop_str_windows(root, off, n, state)
         n.times do |i|
           key = byte_key(root, off + i)
           state[key] = (state[key] || ['dead']).map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort
@@ -2687,6 +2761,7 @@ class LocalLifetime
       diagnostic('contract-escape', root) if pointers.any? { |o, _w, v| pointer_transfer(v).any? { |p| !escape_ok?(root, off + o, p) } }
     end
     forget_pointer_values(root, off, n, state)
+    drop_str_windows(root, off, n, state)
     n.times do |i|
       key = byte_key(root, off + i)
       state[key] = bytes[i] unless (state[key] || ['dead']).include?('dead')
@@ -2845,6 +2920,7 @@ class LocalLifetime
   # weak: the argument may name this place or another one, so the place may also keep its old bytes.
   def apply_call_output(root, off, width, ty, state, initialize, weak = false)
     required = semantic_bytes(root, off, ty) || (0...width).to_a
+    drop_str_windows(root, off, width, state)
     mask = {}
     required.each { |i| mask[i] = true }
     forget_pointer_values(root, off, width, state)
@@ -3185,14 +3261,25 @@ class LocalLifetime
         untracked_write = true if COUNTED_WRITES.include?(mode) && @regions.values.any? { |r| r[:name] == root }
         # Ended storage is an error at the first byte, which access reports; any other byte the extent may reach
         # must be initialized, else the read may be an unknown-extent read of bytes that are not.
+        str_read = false
         if unknown_extent && READ_MODES.include?(mode) && state[byte_key(root, off)] != ['dead']
-          (0...width).each do |k|
-            raise BorrowRefused, 'string or counted argument may read bytes not known to be initialized' unless state[byte_key(root, off + k)] == ['initialized']
+          # A string that starts where a counted-write-str put one ends within its window, whose bytes need not be
+          # initialized: the read is as long as the window at most.
+          window = mode == 'cstr' ? string_window(root, off, state) : nil
+          if window && window <= width
+            width = window
+            str_read = true
+          else
+            (0...width).each do |k|
+              raise BorrowRefused, 'string or counted argument may read bytes not known to be initialized' unless state[byte_key(root, off + k)] == ['initialized']
+            end
           end
         end
         # Exact: a counted-init of a constant count writes every byte of its width; any other counted write may
-        # leave some of them as they were (a weak update).
-        [p, root, off, width, own, mode == 'counted-init' && !unknown_extent]
+        # leave some of them as they were (a weak update). A counted-write-str of a positive constant count to the
+        # one local place starts a string window there (last element).
+        str_write = mode == 'counted-write-str' && !unknown_extent && count > 0 && origins.length == 1 && !region?(root)
+        [p, root, off, width, own, mode == 'counted-init' && !unknown_extent, str_read, str_write]
       end
       resolved << [mode, ty, places, deep]
     end
@@ -3349,8 +3436,8 @@ class LocalLifetime
       end
     end
     resolved.each_with_index do |(mode, ty, places, deep), index|
-      places.each do |origin, root, off, width, own, exact|
-        activate_memory_loans(root, off, width, state) unless %w[init addr counted-init counted-write].include?(mode) || positions.include?(index)
+      places.each do |origin, root, off, width, own, exact, str_read, str_write|
+        activate_memory_loans(root, off, width, state) unless %w[init addr counted-init counted-write counted-write-str].include?(mode) || positions.include?(index)
         case mode
         when 'addr'
           # The callee takes the address only: the place must be live, and its bytes need not be initialized.
@@ -3359,7 +3446,9 @@ class LocalLifetime
           end
           diagnostic('use-after-scope', root) if (0...width).any? { |k| (state[byte_key(root, off + k)] || ['dead']).include?('dead') }
         when 'read', 'cstr', 'counted'
+          @bytes_unchecked = str_read
           access(origin, state, true, nil, width, ty)
+          @bytes_unchecked = false
           record_memory_loan_values(root, off, width, state)
           read_through(root, off, width, state, []) if deep
         when 'write'
@@ -3399,7 +3488,7 @@ class LocalLifetime
           access(origin, state, false, nil, width, ty)
           track_drop_write(root, off, width, state)
           apply_call_output(root, off, width, ty, state, true)
-        when 'counted-init', 'counted-write'
+        when 'counted-init', 'counted-write', 'counted-write-str'
           # Untyped bytes written without reading the old ones (memcpy's or memset's destination, snprintf's buffer):
           # the place must allow a write of every byte. An exact write initializes each byte, padding included, as a
           # store does; any other is a weak update that initializes none, as a store through a dynamic index is (the
@@ -3409,6 +3498,14 @@ class LocalLifetime
             write_memory(root, off, width, state)
           else
             forget_pointer_values(root, off, width, state)
+            drop_str_windows(root, off, width, state)
+          end
+          # snprintf with a positive size ends its output with a NUL within the first K bytes: the string starts
+          # here, and its first byte is a character or that NUL. It is not known how long the string is, so the other
+          # bytes stay as they were.
+          if str_write
+            write_memory(root, off, 1, state)
+            state[strz_key(root, off)] = [width.to_s]
           end
         when 'consume'
           raise BorrowRefused, 'consume calls require an unborrowed owned place' if own
@@ -3575,6 +3672,7 @@ class LocalLifetime
       access(project('local:' + name, off), state, true, moving ? 'exclusive' : nil, width)
       result = bh(x[1]) == 'ptr' ? record_loan_values(pointer_loaded(state[pointer_key(name, off, width)] || ['unknown'])) : []
       if moving
+        drop_str_windows(name, off, width, state)
         width.times do |i|
           key = byte_key(name, off + i)
           state[key] = (state[key] || ['dead']).map { |s| s == 'initialized' ? 'moved' : s }.uniq.sort
@@ -3846,6 +3944,11 @@ class LocalLifetime
         raise BorrowRefused, 'returning the address of an exception object' if p == 'eh'
         # Argument pointers are checked against the returned alias contract.
         next if @regions.values.any? { |r| r[:name] == storage(p) }
+        # Memory a by-value parameter's copy refers to (an initializer_list's backing array) belongs to the caller, so
+        # a pointer to it may outlive the copy: not an error, and not checked.
+        own = owned_loan(p)
+        raise BorrowRefused, 'returning memory that a by-value parameter refers to' if own && @loans[own] && @byval_regs.values.include?(@loans[own][0].to_s)
+        raise BorrowRefused, 'returning memory that a by-value parameter refers to' if p.start_with?('expired:') && @loans[p[8..-1]] && @byval_regs.values.include?(@loans[p[8..-1]][0].to_s)
         if p.start_with?('expired:')
           diagnostic('inactive-loan', p[8..-1])
         else

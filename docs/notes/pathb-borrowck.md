@@ -989,8 +989,12 @@ and `replace`.
 `std::initializer_list<T>` (`scripts/pathb-containers.effects`): `size` reads the list, `begin` returns an owned pointer
 into the backing array under a shared loan of the list and `end` an address-only one, as a vector's. For a list that is a
 local of the checked function a pointer used after the list's scope is `inactive-loan`. A list received by value (a
-parameter) has no borrowable place, so `begin` and `end` on it are refused, and so is a range-based `for` over a list
-(`tests/pathb-borrow/functions/initlist_*.cpp`); `size` works anywhere.
+parameter) is the callee's own copy, a synthetic slot (see "Aggregate copies"), and `begin` and `end` on it borrow that slot
+like any local: the pointer is checked while the copy lives (`initlist_param_begin_ok.cpp`), which is what
+`std::vector`'s constructor from a list does. Its backing array is the caller's, which outlives the call, so a pointer
+that the function returns is not a local address and is not checked either: the function is refused
+(`returning memory that a by-value parameter refers to`, `initlist_param_return_refused.cpp`). A range-based `for` over
+a list is still refused (`initlist_*.cpp`); `size` works anywhere.
 
 `std::function<R(Args...)>`: the constructor from a callable (a lambda, a function pointer) and the assignment from one
 have no contract, so building a `std::function` from a lambda is refused at the call. The reason is the callable's
@@ -1025,12 +1029,13 @@ closed summary. Constant data holds no state a summary would have to describe
 
 ### Counted writes
 
-Two argument effects describe bytes written through a pointer whose extent is the value of another argument:
+Three argument effects describe bytes written through a pointer whose extent is the value of another argument:
 
 | Argument effect | Writes, through the pointer argument, without reading the old bytes |
 | --- | --- |
 | `(counted-init T K)` | exactly `n` elements of `T`, `n` being the value of argument `K` (`memcpy`, `memmove`, `memset`). |
-| `(counted-write T K)` | at most `n` elements, a prefix the checker does not know (`snprintf`, `read`). |
+| `(counted-write T K)` | at most `n` elements, a prefix the checker does not know (`read`). |
+| `(counted-write-str T K)` | a NUL-terminated string that ends within the first `n` elements, when `n > 0` (`snprintf`); see "String windows" below. |
 
 `T` is a one-byte character type and `K` an integer `value` argument, as for `counted`. Any of the three counted
 forms may name two count arguments, `(counted T K M)`: the count is their product (`fread` writes at most `size * n`
@@ -1072,6 +1077,41 @@ position the checker does not know. Since an unknown result names no memory, onl
 not its pointee (C++ declares `strchr` as returning `char*` or `const char*` by overload). A body is never checked
 against an `(unknown)` result. The checker, the QBE emitter and its oracle parse these forms alike
 (`tests/pathb-borrow/run.sh`).
+
+#### String windows
+
+`(counted-write-str char K)` is a `counted-write` (a weak update: the bytes it may have reached are not known) that also
+says what a string read of the buffer may rely on. C's `snprintf` with a positive size writes at most `n - 1` characters
+and then a NUL, so the first `n` bytes of the buffer hold a NUL-terminated string, and byte 0 is always written (a
+character, or the NUL). The contract is trusted as every contract is, and it assumes the C library's behavior of
+terminating the buffer whatever the return value: glibc does, though the standard does not promise it when the call
+fails on an encoding error (a `%ls` argument). With a constant count `n > 0` and one known local place (a slot or a
+loan's range; not argument memory), the checker records a *string window*: a state entry `strz:SLOT:OFF` holding `n`,
+and byte `OFF` becomes initialized. Then:
+
+- A `(cstr char)` read from exactly `OFF` is accepted without the rest of the buffer being initialized. It reads at most
+  the window's `n` bytes, and the bytes of the window need not be initialized, since the string ends at the NUL inside it
+  (`tests/pathb-borrow/calls/str_write_ok.ir`, `strings/snprintf_string_ok.cpp`: `char b[32]; snprintf(b, sizeof b, ...);
+  return b;`). The window must still be live, and within a loan's range if the pointer comes from a loan.
+- The entry is a must fact. Any write that may reach a byte of the window removes it: a store, a copy or move, a call's
+  `write`, `init` or counted effect, a store through a dynamic index (which initializes nothing, so it was the case a
+  byte-state marker would have missed), the end of the storage and the construction or destruction of an object over it.
+  A later `snprintf` replaces it. At a join the entry survives only if both sides hold it with the same count (a
+  missing entry joins as `unknown`, so the value is not exact), and a guard flag's snapshot includes it.
+- A count of zero, or one that is not a constant, records no window: the call is the ordinary weak update, and a string
+  read of the buffer is refused as before (`str_zero_size_refused.ir`, `str_dynamic_size_refused.ir`). A string read of the
+  window after a store into it (`str_store_in_window_refused.ir`), on only one branch (`str_branch_refused.ir`) or
+  after a counted write over it (`str_counted_write_over_refused.ir`) is refused. A store past the window does not
+  clear it (`str_store_past_window_ok.ir`).
+- A read of the other bytes of the window one by one (`b[3]`, a dynamic index) is refused as
+  `read of bytes a string write may not have initialized`, not an `uninitialized` error: the string may or may not
+  reach them. A byte past the window is never written, so reading it stays an error (`str_beyond_window_error.ir`).
+  Byte 0 reads as initialized.
+
+`fgets`, `getcwd`, `realpath`, `read` and `strftime` stay `counted-write` or `write`: they leave the buffer unspecified
+when they fail (a null result, a zero), and the result is not a condition the success forms can test, so the string
+state cannot be claimed. `strncpy` writes exactly `n` bytes, which `counted-init` already states. The form is parsed
+alike by the checker, the emitter and its oracle, and takes exactly one count argument.
 
 ### Success conditions
 
@@ -1226,9 +1266,10 @@ already has, not a new kind of trust: reaching a local through a scalar takes bo
 memory and a format that disagrees with its argument, undefined behaviour that `-Wformat` reports for a literal format.
 Every other unsoundness is still refused: a local `%s` or `%n` tail, a local format. The file describes `printf`,
 `fprintf` (the stream is `(external void)`: `stderr` and `stdout` are loaded from globals, so they are external, see
-"Closed call-effect contracts"), `snprintf` (a `counted-write` of its buffer, see "Counted writes"; a buffer zeroed
-first stays initialized, `variadic/fprintf_stderr.cpp`, one that was not is an `uninitialized` read,
-`variadic/snprintf_uninit.cpp`, and a count past the buffer is refused, `variadic/snprintf_overrun.cpp`), `puts`,
+"Closed call-effect contracts"), `snprintf` (a `counted-write-str` of its buffer, see "String windows"; a buffer zeroed
+first stays initialized, `variadic/fprintf_stderr.cpp`, a byte past the count that was not is an `uninitialized` read,
+`variadic/snprintf_uninit.cpp`, a count past the buffer is refused, `variadic/snprintf_overrun.cpp`, and the first byte
+reads as initialized, `variadic/snprintf_first_byte_ok.cpp`), `puts`,
 `fputs`, `putchar`, `fputc`, `fflush`, `perror`, `fopen` (an external result) and `fclose`. A use of a stream after
 `fclose` is not reported, as a use after `free` is not. A pointer loaded from a global is external, so it is accepted as
 a tail (`variadic/loaded_pointer.cpp`).
@@ -2014,18 +2055,28 @@ only as described in "C++ destructors"; placement new and storage reuse by the p
 
 ### Refusals on first-party code
 
-A census of 15 first-party C++ files (checked with `--emitted-only --infer-summaries --infer-loan-ends` and every
-`--effects` file, each function on its own, so one refusal does not hide the next) found these reasons among
-the first-party functions, with the root causes behind them. Counts are the census's.
+Two censuses of first-party C++ files (checked with `--emitted-only --infer-summaries --infer-loan-ends` and every
+`--effects` file, each function on its own, so one refusal does not hide the next) found these reasons among the
+first-party functions, with the root causes behind them. Counts are the second census's (16 files); the first's are
+given where they differ, and "now" says what the checker does after the changes described here.
 
 | Reason | Count | Root causes |
 | --- | --- | --- |
-| `reference member of untracked memory` | 30 | Mostly a symptom: the method's own summary was not found, so the final check sees `this` as external and a callee's `held` effect has nothing to follow. Fixed: `init` tried before `write` for a method that reads a member and writes its own fields (`Parser::expect_lpar`, `atom`, `str`, `Gen`, `Infer`, `Builder` methods). Left refused: a pointer returned into a member's object (`Parser::peek`), a member bound through another member or an element (`FnLower(Module &, k)`: `f_(m.bc.fns[k])`), and lambdas that call such functions. |
-| `into effects require one known local place` | 18 | `Thrown`, `Op`, `Fun`, `Pat::any/op/cval/cvar` and their moves: a struct holding a `nfcast::Value` (external union pointer) failed to form its move constructor's `into` effects (fixed, see "External fields"), and a returned local whose constructor call left its pointers unknown could not be moved into the caller's buffer (fixed, see "Pointer members"). The `std::construct_at` and `__copy_move` instances over such types construct into a vector's own memory, which no `into` effect names: left refused. |
-| `memory call arguments require known local provenance` | 14 | A table of string literals indexed at run time (`FnCtx::sra_word`'s range-for over `{"f32", "s32", "u32"}`): an array indexed dynamically is fixed (see "Array indexing"), but EDG's lowering ends the braced list's backing array before the loop (`scope-end $"tmp.1"`) so the range-for over a braced list is still refused. `std::string_view` parameters (`SqlCache::get/put/erase`): the pointer inside a by-value struct is the caller's, which only `(byval-deep T)` would check. The rest are libstdc++ algorithm instances over first-party iterators (`__relocate_a_1`, `__do_uninit_copy`, heap functions), whose iterators are by-value aggregates. |
-| `string or counted argument may read bytes not known to be initialized` | 13 | `char b[32]; snprintf(b, sizeof b, ...); return b;` (`hex`, `number_to_string`, `ir_escape`, `dbl_lit`, `hash_hex`, `expand_origin`) and `fread` into a buffer read back as a string (`read_file`). A `counted-write` is a weak update that initializes nothing, and a string read goes to a terminator the checker cannot place. A sound rule needs a state of its own, "NUL-terminated string starting here", set by a snprintf-like contract and cleared by any write to the buffer; it is not implemented. Zeroing the buffer first (`char b[32] = {}`) is accepted today. |
-| `return with unknown pointer provenance` | 6 | `std::__niter_base` and `char_traits::copy` instances: a pointer loaded from a by-value iterator aggregate has no provenance. Not first-party code. |
+| `reference member of untracked memory` | 25 (first: 30) | Mostly a symptom: the method's own summary was not found, so the final check sees `this` as external and a callee's `held` effect has nothing to follow. Fixed in the first round: `init` tried before `write` for a method that reads a member and writes its own fields. Left refused, each for its own reason: a method that returns a pointer into a member's object (`Gen::inst()`, `Parser::peek`: `in.insts[i]` reached through a reference member); a member bound through another member or an element (`FnLower(Module &, k)`: `f_(m.bc.fns[k])`); lambdas whose captures are reference members when a function they call has no summary (the `lean_lower` lambdas); methods of such a class that call a std container without a contract (`FnLower::edge`, `get_global`: a `std::map<size_t, std::vector<Kind>>` and a `std::deque`); and `[[noreturn]]` helpers, below. |
+| `string or counted argument may read bytes not known to be initialized` | 13 | `char b[32]; snprintf(b, sizeof b, ...); return b;` (`hex`, `ir_escape`, `dbl_lit`, `hash_hex`, and the like): fixed by `(counted-write-str char K)` ("String windows"). Left refused: `fgets` (`read_ldso_conf`), `realpath` (`expand_origin`, `stubs_path`), `getcwd`: they write a string only when they succeed (a non-null result), which the success conditions cannot test, since those compare an integer result; `fread` into a buffer that `out.append(buf, n)` reads back, where `n` is its result (`read_file`): the bytes `[0, n)` are initialized, a fact about a register's value that the state does not hold; `number_to_string`: `buf[strspn(buf, ...)]` is a dynamically indexed read of the window, now refused as `read of bytes a string write may not have initialized` (it was a refusal at the `strspn` call before), and `strcat` has no contract. |
+| `memory call arguments require known local provenance` | 9 | Three patterns. A null pointer passed to a parameter whose inferred mode is `read` (`Engine::Impl::Impl()`: `build::default_driver(__FILE__)` leaves `compiled_in = nullptr`, which the body guards with `compiled_in && ...`; a summary has no mode for "read if not null"). A pointer read from a by-value aggregate parameter (`SqlCache::get/put/erase(std::string_view)`, the comparison and iterator functors of `std::sort`): it points into the caller's memory, which no place names, and calling it external would let the shallow `(byval T)` check at the caller pass a dangling view that the body then reads, so the parameter would need `byval-deep` and a pointer class of its own; left refused. A table of structs holding string literals indexed at run time (`jit::api`'s `entries[]`, and `FnCtx::sra_word`'s range-for over a braced list, whose backing array EDG's lowering ends before the loop). The rest are libstdc++ algorithm instances over by-value iterators (`__relocate_a_1`, `__do_uninit_copy`, the heap functions): library contracts. |
+| `owned returned alias requires a borrowed source` | 4 | `begin()` and `end()` on a by-value `std::initializer_list` parameter, in libstdc++'s `vector(initializer_list)`, `vector::operator=(initializer_list)` and `map(initializer_list)` bodies (first-party code reaches them through `std::vector<T> v = {...}`). The register held the address of the callee's own copy of the list, which the implicit loan of an owned source did not recognize (`cast_place`). Fixed: it names the synthetic slot, so the pointer is borrowed from the copy; a pointer to the list's backing array that the function returns is refused (see "std::initializer_list"). The constructors then stop at the next missing contract (`std::copy`, `uninitialized_copy` over pointers). |
+| `return with unknown pointer provenance` | 2 | `std::__niter_base` and `char_traits::copy` instances: a pointer loaded from a by-value iterator aggregate has no provenance. Not first-party code. |
 | `contracted calls require direct function symbols` | 3 | A call through a function pointer or `std::function` (`jit::release`'s table, `ProfCall`'s destructor, `arg_error`): no contract can name the callee. Left refused. |
+| `into effects require one known local place` | first census: 18 | A struct holding a `nfcast::Value` (external union pointer) failed to form its move constructor's `into` effects (fixed in the first round, see "External fields"); `std::construct_at` and `__copy_move` instances over such types construct into a vector's own memory, which no `into` effect names: left refused. |
+
+A finding behind several of the leftover refusals: a `[[noreturn]]` function is not modeled. The IR has no `noreturn` fact,
+so the path after a call to `fail(...)` (a function that always throws) continues to the function's end. A function that
+returns an aggregate through its result buffer and ends with such a call (`FnLower::constant_jv`: a `switch` over an enum
+whose last statement is `fail("unknown")`) then reaches its exit with the buffer uninitialized, which is
+`contract-output-uninitialized` for its only choice, the buffer's `init`, and no summary is found. Two fixes would work: the
+frontend emitting `(unreachable)` after a call to a function declared `[[noreturn]]`, or an inferred `noreturn` fact (a
+body with no reachable normal return) that ends the path at its callers. Neither is implemented.
 
 These are refusals, not missed errors: the checker reports no diagnostic for such a function and says so.
 
@@ -2065,6 +2116,9 @@ registration, field ownership, typed transfers, reconstruction, and live-loan co
 after the move, an unregistered destination, an overwrite, a live loan, a moved-out read, a
 conditional move, and a partial move; `deep_dangling` and `shallow_dangling` a held pointer to
 ended storage at the cleanup of a deep obligation and of a plain one.
+`calls/str_*.ir`, `strings/snprintf_*.cpp` and `variadic/snprintf_*.cpp` cover string windows: a string read after
+`snprintf`, a count of zero or a dynamic one, a store into or past the window, a counted write over it, a join, and the
+reads of single bytes.
 Call fixtures cover preconditions, aliasing, scalar signatures, initialization, ownership
 consumption, stored-pointer lifetimes, and padding/provenance invalidation. Returned-loan fixtures
 cover root/parent identities, field ranges, permissions, scope and parent expiry, malformed
