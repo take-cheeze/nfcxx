@@ -593,12 +593,12 @@ else
   fail=1
 fi
 
-if mrbc -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
+if "$MRBC" -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
     "$work/direct_self.rite" > "$work/direct_self.ir" &&
   awk '/^\(function / { body = ($2 ~ /^"mrb_k[0-9]+"/) }
        body && /call void &"mrb_m[0-9]+"/ { direct++ }
-       body && /call int &"mrbbc_find_and_call_nb"/ { indirect++ }
+       body && /call int &"mrbbc_find_and_call_nb4?"/ { indirect++ }
        END { exit !(direct == 2 && indirect == 1) }' "$work/direct_self.ir"; then
   :
 else
@@ -611,7 +611,7 @@ fi
 printf 'class C\n  def f(a, b) = a + b\nend\ndef g(c) = c.f(1, 2)\ng(C.new)\n' > "$work/argv_reg.rb"
 if "$MRBC" -o "$work/argv_reg.rite" "$work/argv_reg.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argv_reg.rite" > "$work/argv_reg.ir" &&
-  awk '/call int &"mrbbc_find_and_call_nb"/ { n++; if (match($0, / %[0-9]+ %[0-9]+ (@|\(const int)/)) { split(substr($0, RSTART + 1, RLENGTH - 2), o, " "); if (o[1] == o[2]) same++ } }
+  awk '/call int &"mrbbc_find_and_call_nb4"/ { n++; same++; next } /call int &"mrbbc_find_and_call_nb"/ && / %[0-9]+ %[0-9]+ (@|\(const int)/ { n++; if (match($0, / %[0-9]+ %[0-9]+ (@|\(const int)/)) { split(substr($0, RSTART + 1, RLENGTH - 2), o, " "); if (o[1] == o[2]) same++ } }
        END { exit !(n >= 1 && same == n) }' "$work/argv_reg.ir"; then
   :
 else
@@ -625,7 +625,7 @@ printf 'class C\n  def size = 1\nend\ndef f(x) = x.size\n[f(C.new), f([1, 2])]\n
 if "$MRBC" -o "$work/nb_found.rite" "$work/nb_found.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/nb_found.rite" > "$work/nb_found.ir" &&
   awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
-       body && /call int &"mrbbc_find_and_call_nb" \(const long [0-9]+\)/ {
+       body && /call int &"mrbbc_find_and_call_nb4?" \(const long [0-9]+\)/ {
          m = $0; sub(/.*\(const long /, "", m); sub(/\).*/, "", m); if (int(m / 1024) % 2 == 1 && int(m / 4096) % 2 == 1) found++ }
        body && /call bool &"mrbbc_unwinding"/ { checks++ }
        END { exit !(found >= 1 && checks == 0) }' "$work/nb_found.ir"; then

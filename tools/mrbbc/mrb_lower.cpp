@@ -882,6 +882,7 @@ struct Shared {
   mutable bool user_call_kw = false;
   mutable bool find_and_call = false;
   mutable bool find_and_call_nb = false;
+  mutable bool find_and_call_nb4 = false;
   mutable bool find_and_call_blk = false;
   bool shared_init = false;
   // a Proc#arity, parameters or lambda? (or Method#arity, parameters) call: the
@@ -14600,9 +14601,17 @@ void lower_send(Ctx& c,
         const long m = meta | (nb_unwind || nb_found ? 1L << 10 : 0) |
                        (send0 >= 0 ? (1L << 11) | (send0 << 12) : 0) |
                        (nb_found ? 1L << 12 : 0);
-        call = "(call int &\"mrbbc_find_and_call_nb\" (const long " +
-               std::to_string(m) + ") " + c.reg(0) + " " + c.reg(a) + " " +
-               sd_argv + " " + sym_ns_arg(sh, name) + ")";
+        const std::string dst_reg = c.reg(a);
+        if (sd_argv == dst_reg) {
+          sh.find_and_call_nb4 = true;
+          call = "(call int &\"mrbbc_find_and_call_nb4\" (const long " +
+                 std::to_string(m) + ") " + c.reg(0) + " " + dst_reg + " " +
+                 sym_ns_arg(sh, name) + ")";
+        } else {
+          call = "(call int &\"mrbbc_find_and_call_nb\" (const long " +
+                 std::to_string(m) + ") " + c.reg(0) + " " + dst_reg + " " +
+                 sd_argv + " " + sym_ns_arg(sh, name) + ")";
+        }
       } else {
         sh.find_and_call_blk = true;
         call = "(call int &\"mrbbc_find_and_call_blk\" (const long " +
@@ -28474,11 +28483,20 @@ void lower_insn(std::tuple<P&...> plans, std::size_t idx) {
                 sh.find_and_call_nb = true;
                 // NB_UNWIND (see lower_send): the result is the unwind flag
                 nb_unwind = !(c.kind == Kind::Main && !sh.top_return);
-                const std::string call =
-                    "(call int &\"mrbbc_find_and_call_nb\" (const long " +
-                    std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) + ") " +
-                    c.reg(0) + " " + c.reg(x[0]) + " " + ca.argv + " " +
-                    sym_ns_arg(sh, name) + ")";
+                const std::string dst_reg = c.reg(x[0]);
+                std::string call;
+                if (ca.argv == dst_reg) {
+                  sh.find_and_call_nb4 = true;
+                  call = "(call int &\"mrbbc_find_and_call_nb4\" (const long " +
+                         std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) +
+                         ") " + c.reg(0) + " " + dst_reg + " " +
+                         sym_ns_arg(sh, name) + ")";
+                } else {
+                  call = "(call int &\"mrbbc_find_and_call_nb\" (const long " +
+                         std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) +
+                         ") " + c.reg(0) + " " + dst_reg + " " + ca.argv + " " +
+                         sym_ns_arg(sh, name) + ")";
+                }
                 if (nb_unwind) {
                   const std::string r = c.fresh(), p = c.fresh();
                   c.line("(let " + r + " int " + call + ")");
@@ -35187,6 +35205,19 @@ std::string lower_module(const mrb::Module& module,
        << "      (if %21 (then (if %22 (then (set %14 %24)))))))\n"
        << "    (return %14)))\n"
        << "  (return %10))\n";
+    sh.functions += fc.str();
+  }
+  if (sh.find_and_call_nb4) {
+    const std::string sym_ty = g_no_sym_names ? "int" : "(ptr (const char))";
+    std::ostringstream fc;
+    fc << "(function \"mrbbc_find_and_call_nb4\" (ret int) (params (param %0 "
+          "\"meta\" long)"
+       << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr "
+          "(struct \"MV\")))"
+       << " (param %3 \"sym\" " << sym_ty << "))\n"
+       << "  (let %4 int (call int &\"mrbbc_find_and_call_nb\" %0 %1 %2 %2 "
+          "%3))\n"
+       << "  (return %4))\n";
     sh.functions += fc.str();
   }
   if (sh.find_and_call_blk) {
