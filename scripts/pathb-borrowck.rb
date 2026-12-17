@@ -4371,6 +4371,10 @@ class LocalLifetime
     when 'drop-live', 'drop-state', 'drop-state-if-live'
       return drop_event(x, state)
     when 'assume-flag'
+      # A flag known to hold the other constant on every path (a conditional temporary made on every path, stored 1 just
+      # before its guarded destructor): this arm is no path, so nothing flows into it.
+      known = state['flag:' + x[1]]
+      return nil if known && known.length == 1 && %w[0 1].include?(known[0]) && known[0] != x[2]
       guard_assume(x[1], x[2], state)
     when 'assume-implied', 'assume-implied-zero'
       flags = state[(bh(x) == 'assume-implied' ? 'implies:' : 'impliesz:') + x[1]]
@@ -4712,6 +4716,7 @@ class LocalLifetime
         next unless pending.delete(id)
         @shadow_fresh = nil
         out = transfer(@nodes[id][0], incoming[id].dup)
+        next if out.nil? # an arm no path reaches (assume-flag)
         guard_shadow_keep(incoming[id], out) unless @guard_flags.empty?
         @nodes[id][1].each do |succ|
           flow.call(succ, expire ? expire_dead_loans(out.dup, @needed[succ]) : out)

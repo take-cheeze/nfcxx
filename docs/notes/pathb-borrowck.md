@@ -2766,6 +2766,21 @@ Conservative cases fixed in the sources (no behaviour change), as in "Census tri
 Not fixed: `nfcuop_cgen.cpp` is checked within 25 minutes by no round (the per-function view of its IR is the slowest in the
 tree); the five files that the front end does not lower.
 
+### Census on a later main: one error
+
+The census over 152 files (`-t 1500`): 17 not lowered (the same 12 missing headers and 5 front-end exits as above), 135 lowered;
+gate exit 0 for 8, 3 for 125, 1 for 1 (`lib/ast/nfcast_nodes.cpp`), timeout for 1 (`lib/uop/nfcuop_cgen.cpp`), exit 2 for none.
+26768 functions checked (summaries inferred for 24524), 21559 refused, 1 error:
+
+- `missing-drop` in `Cloner::make<SubstConst, ...>` (`lib/ast/nfcast_inline.inc`): `new T(v, name)` with a by-value
+  `std::string` parameter. EDG guards the argument temporary's destructor with an int flag (stored 0 before the expression, 1
+  once the temporary is made), as for a conditional temporary, and the destructor runs under `(if (ne int (load int $F) 0))`.
+  The flag is 1 on every path that reaches the test, but the checker followed the else arm anyway, with the temporary still live.
+  An `assume-flag` for a value the flag's tracked value excludes is now no path (`transfer` returns nil, the flow skips it).
+  Sound: a flag is a guard flag only when it is stored the constants 0 and 1 and nothing else, so a known single value holds on
+  every path; the other arm cannot run. Tests `members/new_by_value_arg_ok.cpp`, `new_by_value_arg_dangling.cpp` (an error in
+  such a function is still reported).
+
 ### Census of the files that use `std::optional` (before the optional layout merged)
 
 The `std::optional<T>` layout ("Semantic struct layouts") gives more structs a record, so more contracts are usable and more
