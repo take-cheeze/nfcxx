@@ -240,6 +240,12 @@ int main(int argc, char** argv) {
       options.value_bytes = std::stoi(arg.substr(8));
     } else if (arg == "--pointer=8" || arg == "--pointer=4") {
       options.pointer_bytes = std::stoi(arg.substr(10));
+    } else if (arg.rfind("--closed-host=", 0) == 0) {
+      options.closed_host = arg.substr(14);
+    } else if (arg.rfind("--closed-native=", 0) == 0) {
+      options.closed_native = arg.substr(16);
+    } else if (arg == "--closed-consts") {
+      options.closed_consts = true;
     } else if (arg == "--static-const") {
       options.static_const = true;
     } else if (arg.rfind("--static-const-only=", 0) == 0) {
@@ -252,6 +258,8 @@ int main(int argc, char** argv) {
       options.no_ic = true;
     } else if (arg.rfind("--call-error-bytes=", 0) == 0) {
       options.call_error_bytes = std::stoi(arg.substr(19));
+    } else if (arg.rfind("--max-depth=", 0) == 0) {
+      options.max_depth = std::stol(arg.substr(12));
     } else if (arg == "--rc-counts") {
       options.rc_counts = true;
     } else if (arg == "--rc-heap-counts") {

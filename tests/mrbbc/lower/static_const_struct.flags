@@ -1,1 +1,1 @@
---static-const --sym-names
+--closed-consts --sym-names

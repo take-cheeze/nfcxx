@@ -4571,7 +4571,9 @@ microcontroller), linked into the class's lists in place instead of being built 
 - A constant set to a small Integer, nil, true or false (CONST_ROM, `mrbbc_setconst_rom`, the literal run's
   `SETCONST_ROM`) is a static `MConst`; it needs `--sym-ids` (the node names its constant by static symbol).
 - A constant set to a frozen literal Array or Hash (fewer than 16 keys) of immediates, or to a frozen String literal, is a
-  static object (the frozen flag set too); the Strings an Array or Hash literal holds may be static ones too when the
+  static object (the frozen flag set too). Its items may also be frozen Arrays and Hashes of such items (any depth up to 4;
+  a Hash's keys too), frozen Strings, constants the program defines once as an immediate (`A::B`) and sums, differences and
+  products of those Integers (ROM_LIT, `rom_lit_object`). The Strings an Array or Hash literal holds may be static ones too when the
   lowering proves (`const_rom_strings_kept`, a taint of the constant's reads over the closed world) that no write reaches
   them. The literal is still made; `mrbbc_setconst_rom` takes the static object only when the two are the same, and gives
   the register the static one, the literal's only other holder.
@@ -4596,6 +4598,24 @@ defines `const_missing`, has no slots. The slots are no roots (the class's const
 (`MRBBC_GC_MMTK`) and the 16-byte layout have none.
 `--static-const-only=FILE` limits the slots to the constants it names (a RAM-bound target's hot ones); `--static-const-list=FILE`
 and `-DMRBBC_CSLOT_PROFILE` (read counts per slot) make that list; `--static-const-report` counts the GETCONST sites by kind.
+
+### Closed constants (`--closed-consts`)
+
+For a closed program whose constants do not change after their definitions have run, a read is resolved when lowering
+(`closed_const`, `closed_mcnst`): the cref chain, then the ancestors of the innermost cref from the program's own superclass and
+`include` declarations, then Object. A constant that one `X = <Integer, nil, true or false>` defines is inlined at each read; a
+class or module (only `class`/`module` define it) and any other single assignment is one global (`mrbbc_cslots`) its definition
+writes and the read loads, with no check and no cache. A definition counts only when each of its sites is in the main program or a
+class body that runs once, unconditionally; a read in such a body must come after the first definition in the load order (a
+read in a method or a block is assumed to run after the load). A read that cannot be shown stays a lookup, and raises NameError
+where it did: a name assigned twice or defined in a block, a read while loading of a host constant, and every `A::B` in a program
+that calls `private_constant`. A core or host constant that exists at the start is read once there into a global
+(`--closed-native=FILE`, "NAME" or "NAME PATH" such as `Rect RGSS::Rect`; the members of those and of the program's classes the
+program does not define are too); the host's constants set before the entry runs (`--closed-host=FILE`) are read once at the start
+of `RPG2k#initialize`. A constant of a `class << x` body is `Outer::<<::NAME` and read in its scopes. A program that calls
+`const_set`, `remove_const`, `const_get`, `autoload` or `eval`, or defines `const_missing`, has no closed constants.
+`--static-const-report` counts the reads by outcome and lists the
+names that stay lookups. Not valid where a read before an `include` or a definition in a method must raise.
 
 ### Super
 

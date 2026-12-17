@@ -833,6 +833,67 @@ jobs:
         if: always()
         run: sccache --show-stats
 
+  # The borrow checker's regression gate (docs/notes/pathb-borrowck.md, "CI gate"): the first-party C++ files that the change
+  # touches are lowered and checked (scripts/pathb-borrowck-gate.sh); a lifetime error, malformed IR or a checker crash fails
+  # the job, a refusal or a file the front end cannot lower is a note. A change that touches no such file ends in seconds.
+  # It runs with the general suites (full_ci), since first-party code lives outside the Path B scripts filter (tools/).
+  borrowck-gate:
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
+    needs: pathb-changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+    steps:
+      # fetch-depth 0: the gate diffs against the base commit, which a shallow clone does not have.
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Files to check
+        id: files
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ -z "${BASE//0/}" ]; then base=; else base=$BASE; fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if [ -z "$base" ] || [ -z "$(git diff --name-only --diff-filter=ACMR "$base"...HEAD -- 'lib/*.cpp' 'lib/*.cc' 'lib/*.cxx' 'tools/*.cpp' 'tools/*.cc' 'tools/*.cxx' 'src/*.cpp' 'src/*.cc' 'src/*.cxx' '*.cpp' '*.cc' '*.cxx')" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: ./.github/actions/toolchain
+        if: steps.files.outputs.run == 'true'
+        with:
+          packages: python3 ruby rake
+
+      - name: Path B harness cache key
+        if: steps.files.outputs.run == 'true'
+        id: key
+        run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Path B harness
+        if: steps.files.outputs.run == 'true'
+        id: harness
+        uses: actions/cache@v6
+        with:
+          path: build/pathb
+          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+
+      - name: Build the Path B harness
+        if: steps.files.outputs.run == 'true' && steps.harness.outputs.cache-hit != 'true'
+        env:
+          PATHB_JOBS: "4"
+        run: scripts/setup-pathb.sh
+
+      - name: Borrow checker gate on the changed first-party files
+        if: steps.files.outputs.run == 'true'
+        run: scripts/pathb-borrowck-gate.sh "${{ steps.files.outputs.base }}"
+
   # Keep the required build-and-test check on every PR. Only an explicit successful
   # selection can authorize skipped suites; every selected suite must succeed.
   # if: always() also validates failed/cancelled selectors and dependencies.
@@ -841,7 +902,7 @@ jobs:
   # lost a leg). The run's jobs are listed first for that (JOBS_FILE); a run whose list is missing does not pass.
   build-and-test:
     if: always() && github.event_name != 'schedule'
-    needs: [test, arm-test, macos-suites, pathb-changes, pathb-test,
+    needs: [test, arm-test, macos-suites, pathb-changes, pathb-test, borrowck-gate,
       mrbc-rb, mrbbc-worlds, mrbc-snapshot, bc2cpp-self-aot,
       mrbbc, ocamlbc]
     runs-on: ubuntu-24.04
