@@ -12188,15 +12188,13 @@ bool rom_eval(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &i
         v.item.str_frozen = v.frozen = w.op == mrb::OP_FSTRING;
         out = v;
         return true;
-      case mrb::OP_SYMBOL: {  // (a String literal's Symbol: %i[...], :"...")
-        RomVal str;
-        if (!rom_eval(sh, irep, insns, landing, i, reg, depth + 1, str) || str.kind != RomVal::Str || str.item.bytes.empty())
+      case mrb::OP_SYMBOL:  // (the Symbol of a pooled String literal: %i[...], :"...")
+        if (w.args.at(1) >= irep.pool.size() || irep.pool[w.args[1]].kind != mrb::Pool::Kind::Str || irep.pool[w.args[1]].s.empty())
           return false;
-        v.item.sym = str.item.bytes;
+        v.item.sym = irep.pool[w.args[1]].s;
         symbol_data(sh, v.item.sym);
         out = v;
         return true;
-      }
       case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_ADDI: case mrb::OP_SUBI: {
         RomVal a, b;
         if (!rom_eval(sh, irep, insns, landing, i, reg, depth + 1, a) || a.kind != RomVal::Imm || !a.is_int) return false;
