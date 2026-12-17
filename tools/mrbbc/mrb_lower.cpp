@@ -76,7 +76,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMHash = 68, kMEachIndex = 69, kMBitLength = 70, kMSplit = 71, kMAncestors = 72, kMHashInvert = 73, kMUniqBang = 74,
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
     kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89, kMTimesAry = 90,
-    kMSucc = 91, kMId2name = 92, kMStart = 93;
+    kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
@@ -3393,6 +3393,9 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "compare_by_identity") code = kMCompareByIdentity;
   else if (name == "sum") code = kMSum;               // String#sum (16 bits) and Array#sum of Integers
   else if (name == "__times_ary") code = kMTimesAry;  // a blockless Integer#times a map, each, ... consumes (OP_SEND0)
+  else if (name == "to_r") code = kMToR;
+  else if (name == "numerator") code = kMNumerator;
+  else if (name == "denominator") code = kMDenominator;
   else return false;
   return true;
 }
@@ -9519,6 +9522,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (wi != sh.with_index_sites.end()) wi_kind = wi->second;
   }
   const bool each_with_index = has_blk && n == 0 && k == 0 && name == "each_with_index" && wi_kind < 0;
+  const bool with_index_enum = has_blk && k == 0 && n <= 1 && name == "with_index" && wi_kind < 0;
+  const bool with_object = has_blk && k == 0 && n == 1 && name == "with_object";
   // key? of a Hash with its key (mrbbc_hash_has_key)
   const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
   // Zero-argument new with a block dispatches by class at runtime.
@@ -9795,7 +9800,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !const_get && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !hash_merge_blk && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && !allocate_call && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
-      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !time_send && !stat_send && !proc_send && !uri && !set_send && !signal_send && !pathname_send)
+      !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !signal_send && !pathname_send)
   {
     if (sh.unknown_const_recv == in.pc && !g_module_mode) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -10172,11 +10177,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval (call void &\"mrbbc_str_sub\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
              " (const int " + num(name == "gsub" ? 1 : 0) + ")))");
     }
-  } else if (wi_kind >= 0) {
-    // recv.map.with_index(offset) { |x, i| } and the other fused forms: the offset is R[a+1] (nil when there is none)
+  } else if (wi_kind >= 0 || with_index_enum) {
+    // recv.map.with_index(offset) { |x, i| } and Enumerator#with_index(offset) { |x, i| }: offset is R[a+1] (nil when none)
+    const int kind = wi_kind >= 0 ? wi_kind : 1;  // MRBBC_WI_EACH
     const std::string off = n == 1 ? c.reg(a + 1) : nil_block(c, "wioff" + pc);
     c.line("(eval (call void &\"mrbbc_with_index\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " + off +
-           " (const int " + num(wi_kind) + ")))");
+           " (const int " + num(kind) + ")))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (with_object) {
+    c.line("(eval (call void &\"mrbbc_with_object\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) + "))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (iterate) {
     const int method = (name == "map" || name == "collect") ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
@@ -11137,7 +11146,7 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
   const int extra = core_extra_method(name, n);
   if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxInstanceVariables ||
-      extra == kCxConstants)
+      extra == kCxConstants || extra == kCxSetBacktrace)
     return true;
   int which = 0;
   if (name == "encode" || name == "encode!") return n <= 2;
@@ -19740,10 +19749,20 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // private_constant(names...) of a class or module body (not a `class << obj` one): the named constants of self become
         // private (mrbbc_private_constant; CRuby's, the pinned mruby has none). The value is self.
         if (name == "private_constant" && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
-            sh.defined.count(name) == 0 && k == 0 && n != 15 && in.op != mrb::OP_SSENDB) {
+            k == 0 && n != 15 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "pconstargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          if (sh.defined.count(name) != 0) {
+            const std::string id = c.fresh(), neg = c.fresh();
+            c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+            const std::string blk = nil_block(c, "pconst_nil" + std::to_string(in.pc));
+            emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+            emit_unwind_check(c);
+            c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
+            c.line("(if " + neg + " (then");
+          }
           c.line("(eval (call void &\"mrbbc_private_constant\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
                  "))");
+          if (sh.defined.count(name) != 0) c.line("))");
           break;
         }
         if ((name == "private" || name == "public" || name == "protected") && k == 0 && n != 15) {
@@ -20207,6 +20226,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (name == "Complex" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_kernel_complex\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          break;
+        }
+        // Kernel#Rational(x[, y]) (mrbbc_kernel_rational)
+        if (name == "Rational" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_kernel_rational\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
         // Kernel#URI of one argument (mrbbc_kernel_uri): a URI itself, or a String parsed (CRuby's uri library)
