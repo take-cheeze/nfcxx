@@ -522,6 +522,7 @@ class BorrowCallEffects
     manipulator = []
     kept = []
     positions = []
+    headers = []
     args = args.each_with_index.map do |arg, i|
       # (position T): a struct passed by value that names a position in a container (an iterator): the callee reads no
       # pointer through it, and the call is no use of the loan the pointer it holds keeps (apply_call_effects).
@@ -532,6 +533,14 @@ class BorrowCallEffects
       # (position-ref T): the same for one the ABI passes by address (a read of the caller's copy).
       if arg.is_a?(Array) && arg[0] == 'position-ref' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
         positions << i
+        next ['read', arg[1]]
+      end
+      # (header T): a read of the header of a container (a vector's, string's or deque's begin, end and capacity pointers or
+      # size fields), not of the element storage the header points to: it conflicts with a write or a mutable loan of the
+      # container's own bytes, but not with a live reference to an element (docs/notes/pathb-borrowck.md, "Header reads").
+      # Trusted at calls: a defined function's body is not checked against it. Otherwise a read.
+      if arg.is_a?(Array) && arg[0] == 'header' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
+        headers << i
         next ['read', arg[1]]
       end
       # (keep T): a read of a pointer the callee keeps a copy of (a pushed element of pointer type): the pointer it
@@ -758,7 +767,7 @@ class BorrowCallEffects
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
     [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
-            throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, manipulator: manipulator}]
+            throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, headers: headers, manipulator: manipulator}]
   end
 
   def lookup(name)
@@ -831,6 +840,7 @@ class LocalLifetime
     @register_types = {}
     @symbols = {}
     @implicit_loans = {}
+    @owned_src_loans = {} # implicit loans of an owned source: they grant the memory the container owns, not its header
     @byval = {}
     @byval_regs = {} # the by-value parameters' registers, known before the scan (see cast_place)
     f[3].drop(1).each { |p| @byval_regs[p[1]] = '*' + p[1] if bh(p) == 'param' && p.length == 4 && p[1].is_a?(String) && bh(p[3]) == 'byval' }
@@ -927,6 +937,7 @@ class LocalLifetime
             raise BadIR, "duplicate loan #{id}" if @loans.key?(id)
             ty = a[:owned] ? unconst(summary[:args][a[:arg]][1]) : (a[:pointee] ? unconst(a[:pointee]) : unconst(x[1][1]))
             @loans[id] = [place[0], a[:kind], nil, place[1] + a[:offset], ty, ty]
+            @owned_src_loans[id] = true if a[:owned]
             site[j] = id
           end
           @implicit_loans[x.object_id] = site unless site.empty?
@@ -1121,6 +1132,7 @@ class LocalLifetime
       # A string or counted contract is trusted at calls only: a body's pointer is not known to read a prefix of
       # its object, so the module's own body cannot be checked against it.
       raise BorrowRefused, 'string or counted contracts are not checked against a defined function' if mode == 'cstr' || BorrowCallEffects::COUNTED_MODES.include?(mode)
+      raise BorrowRefused, 'header contracts are not checked against a defined function' if (@summary[:headers] || []).include?(i)
       # (span T): a read of the rest of the object from the pointer, of any extent. The body is checked as for a read
       # argument whose pointer may also be moved by a dynamic index (see span_view?); what it reads there is the
       # caller's, who checked the whole rest at the call, so no byte needs a bound here.
@@ -2815,6 +2827,10 @@ class LocalLifetime
       next if @creating_loan && (borrowing == 'addr' || loan_kind(id, state) == 'addr')
       # The loan of an element, against the call that selects another element of the same container (@elem_new).
       next if @elem_new && !@elem_demoted[id] && state['elem:' + id] && state['elem:' + id].length == 1 && elem_apart?(state['elem:' + id][0])
+      # A read of the container's header only (a (header T) argument): the loan an owned source took grants the element memory the
+      # container owns, which the header read does not touch. Any other loan of the bytes (a reference to the container itself,
+      # a returned alias of it) is a borrow of the header, and conflicts as before.
+      next if @header_read && read && @owned_src_loans[id]
       diagnostic('loan-conflict', label + ' (' + id + ')') if loan_kind(id, state) == 'exclusive' || !read || borrowing == 'exclusive'
     end
     [name, off, width]
@@ -3770,7 +3786,11 @@ class LocalLifetime
           diagnostic('use-after-scope', root) if (0...width).any? { |k| (state[byte_key(root, off + k)] || ['dead']).include?('dead') }
         when 'read', 'cstr', 'span', 'counted'
           @bytes_unchecked = str_read
+          # A (header T) argument reads the container's header only: the loans an owned source took of the container (the
+          # element references and iterators) do not conflict with it (see access).
+          @header_read = mode == 'read' && (summary[:headers] || []).include?(index)
           access(origin, state, true, nil, width, ty)
+          @header_read = false
           @bytes_unchecked = false
           record_memory_loan_values(root, off, width, state)
           read_through(root, off, width, state, []) if deep
