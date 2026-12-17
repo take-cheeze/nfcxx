@@ -8678,19 +8678,37 @@ static void hash_dirty(MHash *h) {
   h->idx = NULL;
   h->idx_cap = h->idx_n = 0;
   h->fl.idx_off = 0;
+  h->fl.idx32 = 0;
 }
+
+/* The index's slots hold k + 1: 16 bits while the hash has at most 65535 keys, 32 after (fl.idx32). */
+static inline unsigned long idx_at(const MHash *h, size_t i) {
+  return h->fl.idx32 ? ((const uint32_t *)h->idx)[i] : ((const uint16_t *)h->idx)[i];
+}
+static inline void idx_put(MHash *h, size_t i, unsigned long v) {
+  if (h->fl.idx32) ((uint32_t *)h->idx)[i] = (uint32_t)v;
+  else ((uint16_t *)h->idx)[i] = (uint16_t)v;
+}
+
+/* The index's load: slots per key at a rebuild. A small target's heap cannot spare four slots a key. */
+#if MRBBC_SMALL_SYMBOLS
+#define HASH_IDX_SLOTS 2
+#else
+#define HASH_IDX_SLOTS 4
+#endif
 
 /* index keys[idx_n, len): 0 when a key has no code (the index is then off) */
 static int hash_index_sync(MHash *h) {
   long k;
   if (h->fl.idx_off) return 0;
   if (h->idx_n == h->len && h->idx) return 1;
-  if (h->idx_cap < 2 * h->len) {
+  if (h->idx_cap < 2 * h->len || (h->len > 0xffff && !h->fl.idx32)) {
     /* at most half full; rebuilt from the first key at twice the size */
     long cap = 64;
-    while (cap < 4 * h->len) cap *= 2;
+    while (cap < HASH_IDX_SLOTS * h->len) cap *= 2;
     free(h->idx);
-    h->idx = calloc((size_t)cap, sizeof(long));
+    h->fl.idx32 = h->len > 0xffff;
+    h->idx = calloc((size_t)cap, h->fl.idx32 ? sizeof(uint32_t) : sizeof(uint16_t));
     if (h->idx == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     h->idx_cap = cap;
     h->idx_n = 0;
@@ -8703,8 +8721,8 @@ static int hash_index_sync(MHash *h) {
       h->fl.idx_off = 1;
       return 0;
     }
-    for (i = (size_t)c & m; h->idx[i] != 0; i = (i + 1) & m) {}
-    h->idx[i] = k + 1;
+    for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {}
+    idx_put(h, i, (unsigned long)(k + 1));
   }
   h->idx_n = h->len;
   return 1;
@@ -8718,8 +8736,8 @@ RT_SHARED long hash_index(const MHash *ch, const MV *key) {
     size_t m = (size_t)h->idx_cap - 1, i;
     /* a key with no code equals none of the keys, which all have one */
     if (!key_code(key, &c, 0)) return -1;
-    for (i = (size_t)c & m; h->idx[i] != 0; i = (i + 1) & m) {
-      long k = h->idx[i] - 1;
+    for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
+      long k = (long)idx_at(h, i) - 1;
       if (key_eql(&h->keys[k], key)) return k;
     }
     return -1;

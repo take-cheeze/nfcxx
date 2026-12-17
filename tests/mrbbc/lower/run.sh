@@ -491,7 +491,7 @@ if [ -n "$mrbc_batch" ]; then
       *) base=$(basename "$rb" .rb) ;;
     esac
     [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
+  [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
     printf '%s\t%s\n' "$rb" "$work/$base.rite" >> "$work/mrbc_batch.list"
   done
   batch_pids=()
@@ -510,7 +510,7 @@ val_res=()
 for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef"; do
   base=$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
+  [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_val_$n
   val_res+=("$res")
   n=$((n + 1))
@@ -524,7 +524,7 @@ rterr_res=()
 for rb in "$dir"/rterr/*.rb; do
   base=rterr_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
+  [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_rterr_$nr
   rterr_res+=("$res")
   nr=$((nr + 1))
@@ -538,7 +538,7 @@ err_res=()
 for rb in "$dir"/err/*.rb; do
   base=err_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
+  [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_err_$ne
   err_res+=("$res")
   ne=$((ne + 1))
