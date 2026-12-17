@@ -3888,9 +3888,8 @@ static int crom_objs; /* the table's objects (frozen literals) have this runtime
 
 void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off, const long *layout) {
   static const long own[] = {(long)sizeof(MAry), (long)offsetof(MAry, items), (long)sizeof(MHash), (long)offsetof(MHash, keys),
-                             (long)offsetof(MHash, vals), (long)offsetof(MHash, dflt), (long)offsetof(MHash, dflt_val),
-                             (long)offsetof(MHash, has_dflt), (long)offsetof(MHash, ident), (long)offsetof(MHash, cls),
-                             (long)offsetof(MHash, idx), (long)offsetof(MHash, idx_off), (long)offsetof(MStr, p),
+                             (long)offsetof(MHash, vals), (long)offsetof(MHash, dflt), (long)offsetof(MHash, cls),
+                             (long)offsetof(MHash, idx), (long)offsetof(MHash, fl), (long)offsetof(MStr, p),
                              (long)offsetof(MStr, enc), (long)offsetof(MStr, ascii_len), (long)offsetof(MStr, inline_buf)};
   if (stride != (long)sizeof(MConst) || val_off != (long)offsetof(MConst, val) || next_off != (long)offsetof(MConst, next))
     return;
@@ -3900,9 +3899,11 @@ void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long 
   crom_objs = layout != NULL && memcmp(layout, own, sizeof own) == 0;
 }
 
-/* an item of a static object and the item of the literal it stands for: the same immediate, or a String of the same bytes,
+static int const_rom_same_obj(const MV *v, const MV *rom, int top);
+
+/* an item of a static object and the item of the literal it stands for: the same immediate, a String of the same bytes,
  * frozen as the static one is (a static String a constant holds that is not frozen is one the program never changes: the
- * lowering's const_rom_strings_kept) */
+ * lowering's const_rom_strings_kept), or an Array or Hash of such items (the lowering froze the static one: ROM_LIT) */
 static int const_rom_same_item(const MV *v, const MV *rom) {
 #if MRBBC_VALUE == 16
   return same_value(v, rom);
@@ -3913,6 +3914,8 @@ static int const_rom_same_item(const MV *v, const MV *rom) {
   if ((rom->w & 3) != 0 || rom->w <= MRBBC_W_TRUE || (v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return 0;
   r = HDR(ptr_of(rom));
   h = HDR(ptr_of(v));
+  if (r->stack && !h->stack && r->kind == h->kind && (r->kind == GC_ARY || r->kind == GC_HASH))
+    return const_rom_same_obj(v, rom, 0);
   if (!r->stack || r->kind != GC_STR || h->kind != GC_STR || h->stack || h->frozen != r->frozen) return 0;
   a = ptr_of(v);
   b = ptr_of(rom);
@@ -3920,19 +3923,20 @@ static int const_rom_same_item(const MV *v, const MV *rom) {
 #endif
 }
 
-/* Whether the static object rom (a CONST_ROM node's frozen literal) is what v is: an object of the heap of the same kind,
- * frozen as it is, with the same items or bytes. */
-static int const_rom_same(const MV *v, const MV *rom) {
+/* Whether the static object rom (a CONST_ROM node's frozen literal, or one of its items: top 0) is what v is: an object of
+ * the heap of the same kind, frozen as it is (an item of the literal need not be: the static one is), with the same items
+ * or bytes. */
+static int const_rom_same_obj(const MV *v, const MV *rom, int top) {
   const GCHdr *r, *h;
   long i;
 #if MRBBC_VALUE == 16
-  (void)v, (void)rom, (void)r, (void)h, (void)i, (void)const_rom_same_item;
+  (void)v, (void)rom, (void)r, (void)h, (void)i, (void)top, (void)const_rom_same_item;
   return 0; /* (the lowering makes no static objects without word values) */
 #else
   if (!crom_objs || (rom->w & 3) != 0 || rom->w <= MRBBC_W_TRUE || (v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return 0;
   r = HDR(ptr_of(rom));
   h = HDR(ptr_of(v));
-  if (!r->stack || h->stack || r->kind != h->kind || !h->frozen) return 0;
+  if (!r->stack || h->stack || r->kind != h->kind || (top && !h->frozen)) return 0;
   if (h->kind == GC_ARY) {
     const MAry *a = ary_of(v), *b = ptr_of(rom);
     if (a->len != b->len) return 0;
@@ -3942,9 +3946,9 @@ static int const_rom_same(const MV *v, const MV *rom) {
   }
   if (h->kind == GC_HASH) {
     const MHash *a = ptr_of(v), *b = ptr_of(rom);
-    if (a->len != b->len || a->has_dflt || a->ident || a->cls != NULL || tag_of(&a->dflt) != MRBBC_NIL) return 0;
+    if (a->len != b->len || a->fl.has_dflt || a->fl.ident || a->cls != NULL || tag_of(&a->dflt) != MRBBC_NIL) return 0;
     for (i = 0; i < a->len; i++)
-      if (!same_value(&a->keys[i], &b->keys[i]) || !const_rom_same_item(&a->vals[i], &b->vals[i])) return 0;
+      if (!const_rom_same_item(&a->keys[i], &b->keys[i]) || !const_rom_same_item(&a->vals[i], &b->vals[i])) return 0;
     return 1;
   }
   if (h->kind == GC_STR) {
@@ -3954,6 +3958,7 @@ static int const_rom_same(const MV *v, const MV *rom) {
   return 0;
 #endif
 }
+static int const_rom_same(const MV *v, const MV *rom) { return const_rom_same_obj(v, rom, 1); }
 
 /* Links node k of the table as a constant of c when it is the constant the set makes: its name is the static symbol it
  * names, val is its value, and c's list has the static nodes it follows (none of its name, the lowering's chain says) after
@@ -5126,9 +5131,8 @@ static void hash_init(const MV *hash, const MV *argv, long argc, long kw) {
     mrbbc_raise("ArgumentError", msg);
   }
   check_mutable(hash);
-  hash_of(hash)->dflt = nil_value();
-  hash_of(hash)->dflt_val = given == 1 ? argv[0] : nil_value();
-  hash_of(hash)->has_dflt = given == 1;
+  hash_of(hash)->dflt = given == 1 ? argv[0] : nil_value();
+  hash_of(hash)->fl.has_dflt = given == 1;
 }
 
 void mrbbc_alloc(MV *dst, const MV *cls) {
@@ -8207,13 +8211,13 @@ static void hash_dirty(MHash *h) {
   free(h->idx);
   h->idx = NULL;
   h->idx_cap = h->idx_n = 0;
-  h->idx_off = 0;
+  h->fl.idx_off = 0;
 }
 
 /* index keys[idx_n, len): 0 when a key has no code (the index is then off) */
 static int hash_index_sync(MHash *h) {
   long k;
-  if (h->idx_off) return 0;
+  if (h->fl.idx_off) return 0;
   if (h->idx_n == h->len && h->idx) return 1;
   if (h->idx_cap < 2 * h->len) {
     /* at most half full; rebuilt from the first key at twice the size */
@@ -8230,7 +8234,7 @@ static int hash_index_sync(MHash *h) {
     size_t m = (size_t)h->idx_cap - 1, i;
     if (!key_code(&h->keys[k], &c, 0)) {
       hash_dirty(h);
-      h->idx_off = 1;
+      h->fl.idx_off = 1;
       return 0;
     }
     for (i = (size_t)c & m; h->idx[i] != 0; i = (i + 1) & m) {}
@@ -8243,7 +8247,7 @@ static int hash_index_sync(MHash *h) {
 static long hash_index_linear(const MHash *h, const MV *key);
 RT_SHARED long hash_index(const MHash *ch, const MV *key) {
   MHash *h = (MHash *)ch;
-  if (!h->ident && h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
+  if (!h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
     /* a key with no code equals none of the keys, which all have one */
@@ -8259,7 +8263,7 @@ RT_SHARED long hash_index(const MHash *ch, const MV *key) {
 
 static long hash_index_linear(const MHash *h, const MV *key) {
   long k;
-  if (h->ident) {
+  if (h->fl.ident) {
     for (k = 0; k < h->len; k++) {
       if (same_value(&h->keys[k], key)) return k;
     }
@@ -8363,8 +8367,7 @@ void mrbbc_hash_new(MV *dst, long cap) {
   MV v;
   h->len = 0;
   h->dflt = nil_value();
-  h->dflt_val = nil_value();
-  h->has_dflt = 0;
+  h->fl.has_dflt = 0;
   h->cap = cap > 0 ? cap : 0;
   /* HASH_EMPTY: a hash of no room has no key and value arrays; hash_grow makes them at the first store. */
   if (h->cap > 0) {
@@ -8412,7 +8415,7 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
   if (k < 0) {
     /* mruby snapshots a String key. Mutating the caller's alias must not rename an entry. A
      * compare_by_identity hash keeps the very key, as both Rubies do. */
-    if (tag_of(&roots[1]) == MRBBC_STR && !value_frozen(&roots[1]) && !h->ident) {
+    if (tag_of(&roots[1]) == MRBBC_STR && !value_frozen(&roots[1]) && !h->fl.ident) {
       rc_push_item(&roots[3], new_str_enc(str_of(&roots[1])->enc, str_of(&roots[1])->p, str_of(&roots[1])->len));
       HDR(ptr_of(&roots[3]))->frozen = 1;
     } else roots[3] = roots[1];
@@ -10949,7 +10952,7 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
       rc_push_item(dst, h->vals[k]);
       return;
     }
-    if (!h->has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
+    if (!h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
       rc_push_item(dst, nil_value());
       return;
     }
@@ -10995,12 +10998,12 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_HASH) {
     const MHash *h = hash_of(recv);
     long k = hash_index(h, idx);
-    if (k < 0 && tag_of(&h->dflt) == MRBBC_BLK) {
+    if (k < 0 && !h->fl.has_dflt && tag_of(&h->dflt) == MRBBC_BLK) {
       hash_default(dst, recv, idx);
       return;
     }
-    if (k < 0 && h->has_dflt) {
-      rc_push_item(dst, h->dflt_val);
+    if (k < 0 && h->fl.has_dflt) {
+      rc_push_item(dst, h->dflt);
       return;
     }
     rc_push_item(dst, k < 0 ? r : h->vals[k]);
@@ -12368,8 +12371,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         n = gc_alloc(GC_HASH, sizeof *n);
         n->len = h->len;
         n->dflt = h->dflt;
-        n->dflt_val = h->dflt_val;
-        n->has_dflt = h->has_dflt;
+        n->fl.has_dflt = h->fl.has_dflt;
         n->cls = h->cls;
         n->cap = h->len;
         n->keys = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
@@ -15401,11 +15403,15 @@ static void wi_record(WImg *w, WBuf *out, long k) {
         kind = WI_K_HASH;
         wb_byte(&b, flags);
         wb_uv(&b, (uint64_t)hs->len);
-        wb_byte(&b, hs->ident);
-        wb_byte(&b, hs->has_dflt);
+        wb_byte(&b, hs->fl.ident);
+        wb_byte(&b, hs->fl.has_dflt);
         wi_ref(w, &b, hs->cls);
-        wi_value(w, &b, &hs->dflt);
-        wi_value(w, &b, &hs->dflt_val);
+        {
+          /* the format keeps the default proc and the default value apart */
+          const MV nil = nil_value();
+          wi_value(w, &b, hs->fl.has_dflt ? &nil : &hs->dflt);
+          wi_value(w, &b, hs->fl.has_dflt ? &hs->dflt : &nil);
+        }
         for (j = 0; j < hs->len; j++) {
           wi_value(w, &b, &hs->keys[j]);
           wi_value(w, &b, &hs->vals[j]);
@@ -16126,11 +16132,14 @@ static void ri_fill(RImg *r, int kind, long k) {
       long n, j;
       flags = ri_byte(r);
       n = (long)ri_uv(r);
-      h->ident = ri_byte(r);
-      h->has_dflt = ri_byte(r);
+      h->fl.ident = ri_byte(r);
+      h->fl.has_dflt = ri_byte(r);
       h->cls = ri_cls(r);
       h->dflt = ri_value(r);
-      h->dflt_val = ri_value(r);
+      {
+        const MV dv = ri_value(r);
+        if (h->fl.has_dflt) h->dflt = dv;
+      }
       for (j = 0; j < n && r->error == NULL; j++) {
         rc_push_item(&h->keys[j], ri_value(r));
         rc_push_item(&h->vals[j], ri_value(r));
@@ -19800,8 +19809,8 @@ void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val) {
   mrbbc_gc_enter(&frame, roots, 2);
   rc_push_item(&roots[0], *val);
   mrbbc_hash_new(&roots[1], 0);
-  hash_of(&roots[1])->dflt_val = roots[0];
-  hash_of(&roots[1])->has_dflt = 1;
+  hash_of(&roots[1])->dflt = roots[0];
+  hash_of(&roots[1])->fl.has_dflt = 1;
   rc_push_item(dst, roots[1]);
   mrbbc_gc_leave(&frame);
 }
@@ -20484,8 +20493,7 @@ void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other) {
   rc_push_item(&roots[1], *other);
   mrbbc_hash_new(&roots[2], hash_of(&roots[0])->len);
   hash_of(&roots[2])->dflt = hash_of(&roots[0])->dflt;
-  hash_of(&roots[2])->dflt_val = hash_of(&roots[0])->dflt_val;
-  hash_of(&roots[2])->has_dflt = hash_of(&roots[0])->has_dflt;
+  hash_of(&roots[2])->fl.has_dflt = hash_of(&roots[0])->fl.has_dflt;
   hash_of(&roots[2])->cls = hash_of(&roots[0])->cls;  /* a subclass's merge is of the subclass, as dup's */
   for (i = 0; i < hash_of(&roots[0])->len; i++) {
     rc_push_item(&roots[3], hash_of(&roots[0])->keys[i]);
@@ -25274,7 +25282,6 @@ static void traverse(const void *p) {
       rc_scope_obj = 0;  /* the default value and the class are not counted: only the keys and values are */
 #endif
       mark_value(&h->dflt);
-      mark_value(&h->dflt_val);
       mark_obj(h->cls);
 #if RC_VERIFY_ON
       rc_scope_obj = 1;
@@ -27747,7 +27754,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       /* Hash#compare_by_identity: the receiver, whose keys are compared by identity from now on (its existing keys stay) */
       if (tag_of(recv) != MRBBC_HASH) no_method("compare_by_identity", recv);
       check_mutable(recv);
-      hash_of(recv)->ident = 1;
+      hash_of(recv)->fl.ident = 1;
       hash_dirty(hash_of(recv));
       rc_push_item(dst, *recv);
       return;
@@ -28236,9 +28243,8 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
     case MRBBC_S1_HASH_DEFAULT_EQ: {
       if (tag_of(recv) != MRBBC_HASH) no_method("default=", recv);
       check_mutable(recv);
-      hash_of(recv)->dflt = nil_value();
-      hash_of(recv)->dflt_val = *arg;
-      hash_of(recv)->has_dflt = 1;
+      hash_of(recv)->dflt = *arg;
+      hash_of(recv)->fl.has_dflt = 1;
       rc_push_item(dst, *arg);
       return;
     }
@@ -28253,8 +28259,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       }
       check_mutable(recv);
       hash_of(recv)->dflt = *arg;
-      hash_of(recv)->dflt_val = nil_value();
-      hash_of(recv)->has_dflt = 0;
+      hash_of(recv)->fl.has_dflt = 0;
       rc_push_item(dst, *arg);
       return;
     }
