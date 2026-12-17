@@ -20073,7 +20073,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                 : kind == Kind::Block && sh.block_method.count(&irep) != 0 ? sh.block_method.at(&irep)
                                                                                            : nullptr;
         // Kernel#format and sprintf(fmt, *args) of a program that defines neither (or when owner_chain_clear lifts it, or runtime fallback)
-        if ((name == "format" || name == "sprintf") && !dm_blocked(name) && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB) {
+        if ((name == "format" || name == "sprintf") && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB) {
           const bool sd = !owner_chain_clear(sh, home, name) &&
                           self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           const CallArgs ca = emit_call_args(c, "fargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
@@ -20082,7 +20082,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // method(name) of a program that does not define method (or when owner_chain_clear lifts it, or runtime fallback): a Method of self (mrbbc_method_new)
-        if (name == "method" && !dm_blocked(name) && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+        if (name == "method" && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
           const bool sd = !owner_chain_clear(sh, home, name) &&
                           self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + "))");
@@ -20175,7 +20175,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         if (name == "p" && k == 0 && n <= 15 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "pargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
-          const bool dispatch = sh.defined.count(name) != 0;
+          const bool dispatch = sh.defined.count(name) != 0 || dm_blocked(name);
           if (dispatch) {
             const std::string id = c.fresh();
             if (g_no_ic) {
@@ -20343,7 +20343,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // new(...) of self, a name the program does not define: Class#new of self (a class method's `new(list, repeat: true)`)
         // as an explicit call on self, keywords and a splat included. For a self that is not a class, mrbbc_alloc raises the
         // NoMethodError.
-        if (name == "new" && !dm_blocked(name)) {
+        if (name == "new") {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, self_blk, SendMode::kSelf);
           break;
@@ -20354,7 +20354,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                    sh.class_defined.at(sh.method_class.at(home)).count(name) != 0;
         const bool lift_family = send_family(name, family_mode) &&
                                  (owner_chain_clear(sh, home, name) ||
-                                  (!own_def_early && !dm_blocked(name) && (name == "send" || name == "__send__")));
+                                  (!own_def_early && (name == "send" || name == "__send__")));
         const bool allow_kw = send_family(name, family_mode) || name == "encode" || name == "encode!";
         if ((sh.defined.count(name) == 0 || lift_family) && kind != Kind::Main && (k == 0 || allow_kw) &&
             self_builtin(name, n, self_blk)) {
