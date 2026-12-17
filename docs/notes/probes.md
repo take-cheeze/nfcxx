@@ -98,7 +98,7 @@ The A/B script reconstructs nfcxx's loop instruction for instruction (A reproduc
 print the same sum. So on this machine the missing zeroing idiom accounts for about a factor of two on a loop of this shape;
 the gap to gcc is that one instruction. (Times are noisy on this virtualized Xeon: take the minimum.)
 
-## The fix (tried; a patch for take-cheeze/qbe, not applied upstream)
+## The fix (applied: take-cheeze/qbe `claude/amd64-zero-cvt-dest`, `3rd/qbe` bumped to it)
 
 `docs/notes/qbe-upstream/0001-amd64-zero-the-destination-of-cvtsi2ss-sd-cvtss2sd-a.patch`: in `amd64/emit.c`, `emitins` emits
 `xorps %dst, %dst` before `cvtsi2ss`/`cvtsi2sd` and before `cvtss2sd`/`cvtsd2ss` when the destination is not the source (then the
@@ -114,9 +114,10 @@ and its branch, and the renamer treats it as a zeroing idiom. Nine lines.
 | `make check` in 3rd/qbe | all fine | all fine |
 | `tests/run.sh` (pathb), `tests/vectorize/run.sh` | | all ok |
 
-The patch is kept here because `3rd/qbe` is a submodule of another repository: apply it there (`git -C 3rd/qbe am
-../../docs/notes/qbe-upstream/0001-*.patch`), rebuild with `scripts/setup-qbe.sh`, and bump the submodule. It was checked to
-apply to the pinned commit (973c56f). Cost: one extra instruction (no uop) per conversion, 3 bytes of code. Not measured: a
+The commit is `cbd9348` on branch `claude/amd64-zero-cvt-dest` of take-cheeze/qbe, on top of the commit `3rd/qbe` already pinned
+(973c56f, the tip of `claude/arm64-epilogue-ins-an5m`, not of qbe's `main`), so the bump brings in only this change. The branch must
+stay in qbe until it is merged there (a submodule pointer to a deleted branch's commit cannot be fetched by a fresh clone). The patch
+file stays in `docs/notes/qbe-upstream/` for the record; it applies to 973c56f and to a checkout of the branch alike. Cost: one extra instruction (no uop) per conversion, 3 bytes of code. Not measured: a
 conversion-heavy loop whose destination is not on a dependence chain, where the `xorps` should be free but has not been timed;
 nor `--compile` on a corpus beyond the one above.
 
