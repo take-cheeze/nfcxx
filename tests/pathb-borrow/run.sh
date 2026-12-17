@@ -1090,6 +1090,36 @@ for src in tests/pathb-borrow/library3/*.cpp; do
   echo "ok   $src (library contracts, third batch)"
   pass=$((pass + 1))
 done
+# Library contracts of the fourth batch (docs/notes/pathb-borrowck.md, "Library contracts, fourth batch"): the libstdc++ internals the
+# broad census named most often (std::function's storage, destroy and construct, raw node storage, vector storage and relocation,
+# optional's flag, shared_ptr, the atomic builtins, the stream sub-objects). library4/*.cpp: lowered C++ checked as the gate checks it
+# (// EXIT: the exit status, // DIAG: a line of the output); library4/*.ir: toy modules whose (system) functions take their contracts
+# from the real effects files, checked with every effects file (NAME.expect: the exit status, then the output).
+for src in tests/pathb-borrow/library4/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (library contracts, fourth batch)"
+  pass=$((pass + 1))
+done
+for src in tests/pathb-borrow/library4/*.ir; do
+  want=$(head -1 "${src%.ir}.expect")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends --infer-summaries --emitted-only $members_effects "$src" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! diff -u <(tail -n +2 "${src%.ir}.expect") "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    cat "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (library contracts, fourth batch)"
+  pass=$((pass + 1))
+done
 # Header reads (tests/pathb-borrow/header, "Header reads") run in the same two loops: a (header T) argument (size, empty, capacity of a
 # container) beside a live element reference or iterator is accepted, every call that may reallocate still conflicts, and so does a header
 # read while the container itself is borrowed; form_header*.ir are the contract form accepted, and a non-struct (header int) rejected,

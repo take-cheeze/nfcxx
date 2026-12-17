@@ -156,3 +156,18 @@
 (call-effects "abort" (returns void) (nothrow noreturn) (noescape) (closed) (args))
 (call-effects "_Exit" (returns void) (nothrow noreturn) (noescape) (closed) (args (value int)))
 (call-effects "quick_exit" (returns void) (nothrow noreturn) (noescape) (open) (args (value int)))
+; GCC's sized atomic builtins on a counter in memory the caller does not keep as a local: libstdc++'s reference counts and
+; std::atomic members. The pointer is external memory (a global, a heap object) or memory a place owns, taken exclusively
+; (a read-modify-write, a store), so a local's address is refused; they take and return scalars, keep no pointer and do not throw.
+(call-effects "__atomic_fetch_add_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_fetch_sub_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_fetch_add_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_load_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "__atomic_load_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "__atomic_store_4" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+; libstdc++'s reference-count helpers over the builtins above (<ext/atomicity.h>). The counter is external memory or memory a place
+; owns, taken exclusively. The dispatch forms test whether the program is multi-threaded (a global the library keeps), so they are open.
+(call-effects "_ZN9__gnu_cxx18__exchange_and_addEPVii" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "_ZN9__gnu_cxx12__atomic_addEPVii" (returns void) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "_ZN9__gnu_cxx27__exchange_and_add_dispatchEPii" (returns int) (nothrow) (noescape) (open) (args (external void) (value int)))
+(call-effects "_ZN9__gnu_cxx21__atomic_add_dispatchEPii" (returns void) (nothrow) (noescape) (open) (args (external void) (value int)))

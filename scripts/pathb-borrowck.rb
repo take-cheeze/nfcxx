@@ -657,10 +657,17 @@ class BorrowCallEffects
         if !pointee.equal?(result[1]) && !%w[shared addr].include?(kind)
           raise refused, 'returned aliases of const pointees must be shared'
         end
-        width = (pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size])
+        # An owned result needs no layout of its pointee (a lambda's closure type has none): the alias is the whole argument.
         # An owned source is memory that argument K owns, such as a string's buffer (inline or on the heap). The
         # result keeps the whole argument borrowed, and accesses through it are not tracked, as for external memory.
-        width = (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size]) if owned
+        # An address-only void source (an opaque object: a union, raw node storage) has no extent to check the range against.
+        width = if owned
+          source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size]
+        elsif source == ['addr', 'void']
+          0
+        else
+          pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+        end
         if offset + width > (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size])
           raise refused, 'returned alias range escapes its source argument'
         end
@@ -5304,6 +5311,21 @@ def system_effects_plain(layouts, name, depth = 0)
   true
 end
 
+# Whether two types are the same, by the structure of their forms (a struct is named by its symbol).
+def same_system_type?(a, b)
+  return a.to_s == b.to_s if a.is_a?(IRStr) || b.is_a?(IRStr)
+  if a.is_a?(Array) || b.is_a?(Array)
+    return false unless a.is_a?(Array) && b.is_a?(Array) && a.length == b.length
+    i = 0
+    while i < a.length
+      return false unless same_system_type?(a[i], b[i])
+      i += 1
+    end
+    return true
+  end
+  a == b
+end
+
 def system_effects_instance(templates, f, layouts = {})
   name = f[1].to_s
   params = f[3].drop(1)
@@ -5388,6 +5410,34 @@ def system_effects_instance(templates, f, layouts = {})
         next ['position-ref', pointee]
       end
       first_pointee = pointee if i == first
+      # `addr` takes the object's address only: a union, or a struct the module has no layout for (a node's raw storage), is named
+      # as `void`, which has no bytes to describe. A struct with a layout keeps its type (the (owned K ...) sources need it).
+      if mode == 'addr' && kind.nil? && (bh(pointee) == 'union' || (bh(pointee) == 'struct' && !layouts.key?(pointee[1].to_s)))
+        next ['addr', 'void']
+      end
+      # An address-only argument after the object keeps nothing of what it points to (an empty allocator): no copy to bound.
+      next ['addr', pointee] if mode == 'addr' && kind.nil? && i != first
+      # `heap`: the pointer names memory the callee destroys, constructs into or releases (std::destroy_at, a construct that
+      # places an object): external memory, or memory a place owns under an exclusive loan, as `operator delete` takes it. A
+      # local is refused, whatever the pointee (its destructor or constructor would not be seen by the drop obligations).
+      next ['external', 'void'] if mode == 'heap' && kind.nil?
+      # `ccopy` and `cmove` (an argument after the object and the memory it is built in): the constructor's argument is a value of
+      # the type being constructed (the pointee of the `heap` parameter), so the kept copy is that type's own: a copy of a scalar,
+      # a std::string or a plain struct holds no local address, and a pointer must be external or null. Any other argument
+      # (a std::string_view built from a std::string keeps its address) gets no contract from the template.
+      if (mode == 'ccopy' || mode == 'cmove') && kind.nil?
+        j = t[:modes].index('heap')
+        built = j && bh(params[j]) == 'param' && bh(unconst(params[j][3])) == 'ptr' ? unconst(unconst(params[j][3])[1]) : nil
+        break nil unless j && i > j && built
+        # A scalar holds no address, but only a by-value copy of it into the same scalar type is that (a built struct holding a pointer
+        # or a reference_wrapper could keep the address of the argument's referent): the type must match below.
+        break nil unless same_system_type?(built, pointee)
+        next ['keep', pointee] if bh(pointee) == 'ptr'
+        kept = system_effects_struct(pointee)
+        break nil unless (pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)) || kept == SYSTEM_EFFECTS_STRING ||
+                         (kept && system_effects_plain(layouts, kept))
+        next [mode == 'ccopy' ? 'read' : 'write', pointee]
+      end
       scalar = pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)
       if kind
         break nil unless bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)

@@ -1,0 +1,12 @@
+(ir-module "library4" (layout (pointer 8) (int 4)))
+; std::_Any_data::_M_access() returns the address of the function object's storage: an owned pointer of the object (from the
+; scripts/pathb-containers.effects template; the body is trusted). The union has no layout (an addr argument names it void). The pointer is
+; written after the object's scope ended.
+(function "_ZNSt9_Any_data9_M_accessEv" (ret (ptr void)) (params (param %0 "this" (ptr (union "_ZSt9_Any_data")))) (weak) (system)
+(decl %0 param) (let %1 (ptr void) (bitcast (ptr void) %0)) (return %1))
+(function "main" (ret int) (params)
+(slot "d" (union "_ZSt9_Any_data") 16 8)
+(decl $"d" val)
+(let %0 (ptr void) (call (ptr void) &"_ZNSt9_Any_data9_M_accessEv" $"d"))
+(let %1 (ptr int) (bitcast (ptr int) %0))
+(scope-end $"d") (store int %1 (const int 7)) (return (const int 0)))
