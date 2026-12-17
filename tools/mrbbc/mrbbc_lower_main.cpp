@@ -256,9 +256,16 @@ int main(int argc, char** argv) {
       options.ver_regions = false;
     } else if (arg == "--sym-ids") {
       options.sym_ids = true;
+      options.strip_symtab = false;
+      options.no_sym_names = false;
     } else if (arg == "--strip-symtab") {
       options.sym_ids = true;
       options.strip_symtab = true;
+      options.no_sym_names = false;
+    } else if (arg == "--sym-names") {
+      options.sym_ids = true;
+      options.strip_symtab = false;
+      options.no_sym_names = false;
     } else if (arg == "--no-sym-names") {
       options.sym_ids = true;
       options.strip_symtab = true;
@@ -413,7 +420,9 @@ int main(int argc, char** argv) {
         "[--no-direct-static-sends] [--no-flt-inline] [--no-enter-inline] "
         "[--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] "
         "[--no-const-rom] [--no-rt-direct] [--no-mul-inline] "
-        "[--ivar-slot-hints] [--sym-ids] [--world-enter] [--export-i64=NAME "
+        "[--ivar-slot-hints] "
+        "[--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] "
+        "[--world-enter] [--export-i64=NAME "
         "...] [--native-method=NAME ...] [--native-methods=FILE] "
         "[--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] "
         "[--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] "

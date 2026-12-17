@@ -33950,9 +33950,9 @@ std::vector<std::string> report_refusals(const mrb::Module& module,
   g_inline_calls = !options.no_inline_calls;
   g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
-  g_sym_ids = options.sym_ids;
-  g_strip_symtab = options.strip_symtab;
-  g_no_sym_names = options.no_sym_names;
+  g_sym_ids = options.sym_ids && !options.module_mode;
+  g_strip_symtab = options.strip_symtab && !options.module_mode;
+  g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
   g_def_rom = !options.no_def_rom;
   g_const_rom = !options.no_const_rom;
@@ -34096,9 +34096,9 @@ std::vector<std::string> report_facts(const mrb::Module& module,
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
-  g_sym_ids = options.sym_ids;
-  g_strip_symtab = options.strip_symtab;
-  g_no_sym_names = options.no_sym_names;
+  g_sym_ids = options.sym_ids && !options.module_mode;
+  g_strip_symtab = options.strip_symtab && !options.module_mode;
+  g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
   set_module_options(options);
   Shared sh;
@@ -34291,7 +34291,12 @@ void number_sym_ids(Shared& sh) {
         sh.keep_names.count(name) != 0 || sh.dyn_scopes.count(name) != 0)
       return true;
     return name == "initialize" || name == "initialize_copy" ||
-           name == "respond_to_missing?" || name == "method_missing";
+           name == "respond_to_missing?" || name == "method_missing" ||
+           name == "to_hash" || name == "to_ary" || name == "to_str" ||
+           name == "to_int" || name == "to_f" || name == "to_a" ||
+           name == "to_s" || name == "inspect" || name == "hash" ||
+           name == "eql?" || name == "==" || name == "<=>" || name == "each" ||
+           name == "call" || name == "coerce";
   };
   std::vector<std::size_t> order(n);
   for (std::size_t i = 0; i < n; ++i)
@@ -34815,9 +34820,9 @@ std::string lower_module(const mrb::Module& module,
   g_inline_calls = !options.no_inline_calls;
   g_rt_direct = !options.no_rt_direct;
   g_no_mul_inline = options.no_mul_inline;
-  g_sym_ids = options.sym_ids;
-  g_strip_symtab = options.strip_symtab;
-  g_no_sym_names = options.no_sym_names;
+  g_sym_ids = options.sym_ids && !options.module_mode;
+  g_strip_symtab = options.strip_symtab && !options.module_mode;
+  g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
   set_module_options(options);
   const mrb::Irep& root = module.root;
