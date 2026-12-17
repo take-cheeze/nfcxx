@@ -125,6 +125,11 @@ long long mrbbc_int_require(const MV *value);
 typedef struct MrbbcCallError { char kind[MRBBC_ERROR_KIND_BYTES], message[MRBBC_ERROR_MESSAGE_BYTES]; MV exception; } MrbbcCallError;
 typedef char mrbbc_call_error_size[sizeof(MrbbcCallError) == MRBBC_ERROR_KIND_BYTES + MRBBC_ERROR_MESSAGE_BYTES + MRBBC_VALUE ? 1 : -1];
 int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error);
+/* The lowering's rescue on a target with split records (mrb_lower.cpp's err_slot): the record is a slot of one pointer, NULL
+ * until a raise gives it a malloc'd record that the frame's exit (or a raise past it) frees. */
+int mrbbc_protect_p(void (*body)(void *), void *data, MrbbcCallError **slot);
+void mrbbc_rescue_class_p(MV *dst, MrbbcCallError **slot);
+void mrbbc_reraise_p(MrbbcCallError **slot) __attribute__((noreturn));
 /* Method-level rescue (the lowering's protected region, mrb_lower.cpp): EXCEPT loads the class of the error mrbbc_protect
  * recorded into dst; RESCUE sets dst to true when exc_class is klass or one of its subclasses (both are class values; a
  * non-class is no match); RAISEIF raises the recorded error again. */
@@ -167,28 +172,47 @@ int mrbbc_tag(const MV *v);
 #if MRBBC_GC_MMTK && MRBBC_GC_CONSERVATIVE
 #error "MRBBC_GC_MMTK needs the precise roots (MRBBC_GC_CONSERVATIVE 0)"
 #endif
-typedef struct MrbbcGCFrame {
-  struct MrbbcGCFrame *prev;
-  MV *base;
-  long n;
-  void *pin;
+#define MRBBC_GCF_HEAD                                                                                           \
+  struct MrbbcGCFrame *prev;                                                                                     \
+  MV *base;                                                                                                      \
+  long n;                                                                                                        \
+  void *pin;                                                                                                     \
   void *alias_owner; /* lookup class of an aliased invocation; NULL for an ordinary definition */
-  void *own;         /* the heap frame's owner (mrbbc_gc_enter_heap), NULL for a frame on the stack */
-  void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */
+#define MRBBC_GCF_TAIL_FIELDS                                                                                    \
+  void *own;         /* the heap frame's owner (mrbbc_gc_enter_heap), NULL for a frame on the stack */            \
+  void *clo;         /* a block's closure, kept while its heap frame runs (mrbbc_gc_enter_block), NULL otherwise */ \
   MrbbcCallError *error, *saved_error; /* exception objects held by protected regions */
 #if MRBBC_SOURCE_POSITIONS
-  /* a lowered function's module's file names (NUL-separated) and the register holding its last call's file index and
-   * line (mrbbc_lower --source-positions, see mrbbc_source_positions); NULL for any other record */
+/* with source positions every record is whole, and has a file names pointer and the register holding its last call's file index
+ * and line after the tail (mrbbc_lower --source-positions, see mrbbc_source_positions); NULL for any other record */
+typedef struct MrbbcGCFrame {
+  MRBBC_GCF_HEAD
+  MRBBC_GCF_TAIL_FIELDS
   const char *pos_file;
   MV *pos_line;
-#endif
 } MrbbcGCFrame;
-/* the lowering gives each frame nine pointer-sized words (eleven with source positions), mrb_lower.cpp's gc_frame_bytes */
-#if MRBBC_SOURCE_POSITIONS
-typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 11 * sizeof(void *) ? 1 : -1];
+typedef MrbbcGCFrame MrbbcGCFrameFull;
 #else
-typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrame) <= 9 * sizeof(void *) ? 1 : -1];
+typedef struct MrbbcGCFrame {
+  MRBBC_GCF_HEAD
+} MrbbcGCFrame;
+typedef struct MrbbcGCFrameFull {
+  MrbbcGCFrame head;
+  MRBBC_GCF_TAIL_FIELDS
+} MrbbcGCFrameFull;
 #endif
+/* A MrbbcGCFrame is five words (prev .. alias_owner); only a frame with a heap frame, an open closure list or a rescue has the
+ * tail after them (MrbbcGCFrameFull: own .. saved_error), and n says so (MRBBC_GCF_TAIL; mrbbc_gc_enter_heap and
+ * mrbbc_error_roots set it). The lowering gives the others five words (mrb_lower.cpp's gc_frame_bytes); a record that code
+ * outside the lowering makes and gives to one of those calls is a MrbbcGCFrameFull. */
+#define MRBBC_GCF_TAIL (1L << 30)
+#if MRBBC_SOURCE_POSITIONS
+typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrameFull) <= 11 * sizeof(void *) ? 1 : -1];
+#else
+typedef char mrbbc_gc_frame_size[sizeof(MrbbcGCFrameFull) <= 9 * sizeof(void *) ? 1 : -1];
+#endif
+/* The record has its tail (own, clo, error, saved_error): all NULL. Its slot is the full size, see mrb_lower.cpp's frame_needs_tail. */
+void mrbbc_gc_tail(MrbbcGCFrame *f);
 #if MRBBC_SOURCE_POSITIONS
 /* Where the program is, innermost first: the file and line of each lowered frame that keeps one (a program lowered with
  * --source-positions), at most max of them. */
@@ -200,6 +224,7 @@ long mrbbc_source_positions(const char **files, long *lines, long max);
 #endif
 /* Keep error records alive across allocations until their owning frame leaves. */
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error);
+void mrbbc_error_roots_p(MrbbcGCFrame *f, MrbbcCallError **slot, MrbbcCallError **saved_slot);
 void mrbbc_gc_enter(MrbbcGCFrame *f, MV *frame, long n);
 /* A frame on the heap of n values, nil-filled: it is registered like mrbbc_gc_enter and its owner is kept by the record, so a
  * closure made in it (mrbbc_clo_own_top) can outlive the call. Returns the frame. */
@@ -517,7 +542,9 @@ void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post);
  * of the heap; the slot clo that the lowering passes is not used. A block made by a block (mrbbc_block_nested) gets the frames of
  * its creators: outer is the creator's %3 and pdisp its disp, of nd entries; mrbbc_blk_disp is a block's disp array, and
  * mrbbc_upframe(disp, k) the frame at upvar level k+1 of a block with that disp. */
+#ifndef MRBBC_MAX_DEPTH
 #define MRBBC_MAX_DEPTH 16
+#endif
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home);
 void mrbbc_clo_recycle(MV *slot);
 void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
@@ -526,8 +553,8 @@ void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, 
  * caller's C frame (rec, MRBBC_BLK_REC_BYTES, not a root: the collector never marks or frees it), as mrbbc_block would fill a
  * heap one. mrbbc_blk_promote replaces such a record in *blk by a closure of the heap (owning the caller's heap frame, as
  * mrbbc_clo_own_top), for a call that may keep the block; any other block value is left as it is. */
-/* (mrb_lower.cpp's blk_rec_bytes has the same sizes) */
-#define MRBBC_BLK_REC_BYTES (sizeof(void *) == 4 ? 320 : 640)
+/* (mrb_lower.cpp's blk_rec_bytes has the same sizes, and --max-depth is MRBBC_MAX_DEPTH) */
+#define MRBBC_BLK_REC_BYTES (sizeof(void *) == 4 ? 192 + 8 * MRBBC_MAX_DEPTH : 384 + 16 * MRBBC_MAX_DEPTH)
 void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home);
 void mrbbc_blk_promote(MV *blk);
 int mrbbc_blk_fwd_safe(int id, const MV *recv, int kind);
