@@ -1317,4 +1317,23 @@ for src in tests/pathb-borrow/noreturn/*.cpp; do
   echo "ok   $src"
   pass=$((pass + 1))
 done
+# Reference members reached by value and through pointers (docs/notes/pathb-borrowck.md, "Reference members", "By-value and
+# external objects"): a closure passed by value, an object in external memory, and the must-reject cases (a local struct
+# bound to a local, returned, escaping, or used after either dies). EXIT and DIAG with --emitted-only, ALL without it.
+for src in tests/pathb-borrow/refmembers/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  for options in "--emitted-only" ""; do
+    want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+    [ -n "$options" ] || { want=$(sed -n 's,^// ALL: ,,p' "$src"); pattern=""; }
+    rc=0
+    scripts/mrb.rb scripts/pathb-borrowck.rb $options --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+    if [ "$rc" != "$want" ] || ! grep -Fq -- "$pattern" "$tmp/out"; then
+      echo "FAIL $src (${options:-all functions}): expected exit $want, got $rc"
+      cat "$tmp/out"
+      exit 1
+    fi
+    echo "ok   $src (${options:-all functions})"
+    pass=$((pass + 1))
+  done
+done
 echo "pass $pass fail 0"
