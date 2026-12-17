@@ -1037,6 +1037,7 @@ void mrbbc_round_half(MV *dst, const MV *recv, long n, const MV *digits, const M
 /* print of the main object: each argument's to_s, no separator, no newline (or $stdout's print once the program set it;
  * argv[0] is replaced by it) */
 void mrbbc_kernel_print(MV *argv, long argc);
+void mrbbc_kernel_p(MV *dst, MV *argv, long argc);
 
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);

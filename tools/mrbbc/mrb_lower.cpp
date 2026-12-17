@@ -4294,7 +4294,7 @@ bool sclass_call(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
       (plain_symbol(old) || operator_symbol(old)))
     return true;
   const bool bare = in.op == mrb::OP_SSEND0 || in.args[2] == 0;
-  return bare && (name == "private" || name == "public" || name == "protected") && sh.defined.count(name) == 0;
+  return bare && (name == "private" || name == "public" || name == "protected");
 }
 
 // Whether an instruction reads or acts on self, which a `class << obj` body (and a block it makes) has as the object, not as
@@ -19689,7 +19689,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // singleton defs and accessors that follow, which is the body's visibility slot (the mode they take). The call is nil
         // (CRuby's value; the pinned mruby gives the singleton class, which the lowering does not make).
         if (sh.sclass_bodies.count(&irep) != 0 && (name == "private" || name == "public" || name == "protected") && n == 0 &&
-            k == 0 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+            k == 0 && in.op != mrb::OP_SSENDB) {
           store_int_const(c, "$\"visibility\"", name == "private" ? 1 : name == "protected" ? 2 : 0);
           store_tag(c, c.reg(x[0]), kTagNil);
           break;
@@ -20105,6 +20105,42 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (name == "sleep" && sh.defined.count(name) == 0 && k == 0 && n <= 1 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_kernel_sleep\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          break;
+        }
+        if ((name == "__method__" || name == "__callee__") && sh.defined.count(name) == 0 && k == 0 && n == 0 &&
+            in.op != mrb::OP_SSENDB) {
+          const mrb::Irep *h = kind == Kind::Method ? &irep
+                               : (kind == Kind::Block && sh.block_method.count(&irep) != 0 ? sh.block_method.at(&irep) : nullptr);
+          if (h != nullptr && sh.method_names.count(h) != 0) {
+            c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " +
+                   sym_str_arg(sh, sh.method_names.at(h)) + "))");
+          } else {
+            store_tag(c, c.reg(x[0]), kTagNil);
+          }
+          break;
+        }
+        if (name == "p" && k == 0 && n <= 15 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "pargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          const bool dispatch = sh.defined.count(name) != 0;
+          if (dispatch) {
+            const std::string id = c.fresh();
+            if (g_no_ic) {
+              c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(0) + " @\"" +
+                     symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+            } else {
+              c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(0) + " @\"" +
+                     symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+            }
+            emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, nil_block(c, "pnil" + std::to_string(in.pc)),
+                                 ca.argc, ca.kw);
+            emit_unwind_check(c);
+            const std::string missing = c.fresh();
+            c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
+            c.line("(if " + missing + " (then");
+          }
+          c.line("(eval (call void &\"mrbbc_kernel_p\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          emit_unwind_check(c);
+          if (dispatch) c.line("))");
           break;
         }
         // Kernel#__dir__: directory of the enclosing file from the DBG table (nil when compiled without -g or from -e/-)
