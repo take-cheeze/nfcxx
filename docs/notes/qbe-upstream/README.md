@@ -1,7 +1,7 @@
 # Patches for take-cheeze/qbe (3rd/qbe)
 
-`3rd/qbe` is a submodule of another repository, so a change to it is kept here as a patch (`git am`) until it is applied there and
-the submodule pointer is bumped.
+`3rd/qbe` is a submodule of another repository, so a change to it is kept here as a patch (`git am`) as well as a commit there.
+0001 is applied: take-cheeze/qbe branch `claude/amd64-zero-cvt-dest` (cbd9348, on top of the pinned 973c56f), and `3rd/qbe` points at it.
 
 | patch | what | measured in |
 |---|---|---|
