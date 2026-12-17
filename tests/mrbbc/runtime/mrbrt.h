@@ -490,6 +490,8 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 #define MRBBC_IVAR_IC_BYTES 48
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *ic);
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
+void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *ic);
+void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *v, void *ic);
 /* mrbbc_find (finder 0), mrbbc_find_send (1) or mrbbc_find_any (2) at a send site with an inline cache, ic: a zeroed static
  * cell of MRBBC_SEND_IC_BYTES the site owns (the class of the last object receiver and the method found on it, while no
  * method table has changed). name is the site's own name string. */
@@ -893,6 +895,8 @@ void mrbbc_pvf_expose(MV *v);
 /* Floats kept unboxed in instance variables (mrb_lower.cpp's "Floats across calls") */
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
 void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);
+void mrbbc_setiv_flt_i(const MV *self, int sym, double d, void *cell);
+void mrbbc_getiv_ic_give_i(MV *dst, const MV *self, int sym, void *cell);
 void mrbbc_flt_stage(long i, double d);
 /* Float items of Arrays kept unboxed (mrb_lower.cpp's emit_ary_get and emit_ary_set_flt) */
 double *mrbbc_ary_fd(void *p);

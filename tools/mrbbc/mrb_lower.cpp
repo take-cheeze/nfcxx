@@ -3160,8 +3160,9 @@ void emit_ivar_epoch_check(Ctx &c, const std::string &ic, long epoch_off, long e
 // read by the runtime's path, which boxes the Float into the node first.
 void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std::string &self, const std::string &sym,
                 bool give = false) {
-  const std::string call = "(eval (call void &\"" + std::string(give && flt_inline() ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") +
-                           "\" " + dst + " " + self + " " + sym + " " + ic + "))";
+  const std::string call = "(eval (call void &\"" +
+                           sym_ns_fn(give && flt_inline() ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " + dst + " " +
+                           self + " " + sym + " " + ic + "))";
   if (!word_layout()) {
     c.line(call);
     return;
@@ -3210,7 +3211,7 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
 // check, and the runtime bumps the epoch when it freezes an object that has instance variables (freeze_object). Anything
 // else, and the 16-byte layout, calls.
 void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const std::string &sym, const std::string &val) {
-  const std::string call = "(eval (call void &\"mrbbc_setiv_ic\" " + self + " " + sym + " " + val + " " + ic + "))";
+  const std::string call = "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + self + " " + sym + " " + val + " " + ic + "))";
   if (!word_layout()) {
     c.line(call);
     return;
@@ -5412,7 +5413,7 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
 // accessor's mrbbc_method_frame (an alias's owner taken) still runs.
 void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, const std::string &argv, bool give = false) {
   const auto &acc = sh.accessors.at(m);
-  const std::string sym = "@\"" + symbol_data(sh, acc.first) + "\"";
+  const std::string sym = sym_ns_arg(sh, acc.first);
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
   if (g_no_ic) {
     const std::string name = sym_iv_arg(sh, acc.first);
@@ -5429,7 +5430,7 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   if (acc.second) {
     const std::string v = c.fresh();
     c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
-    c.line("(eval (call void &\"mrbbc_setiv_ic\" " + argv + " " + sym + " " + v + " " + ivar_ic(sh) + "))");
+    c.line("(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + argv + " " + sym + " " + v + " " + ivar_ic(sh) + "))");
     c.line("(copy " + vsize() + " " + ret + " " + v + ")");
     return;
   }
@@ -9125,7 +9126,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
           c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
                  sym_iv_arg(sh, raw) + "))");
         } else {
-          const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
+          const std::string sym = sym_ns_arg(sh, sym_at(body, x[1], q.pc));
           const std::string ic = ivar_ic(sh);
           emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
         }
@@ -9137,7 +9138,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
           c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_setiv") + "\" " + c.reg(0) + " " +
                  sym_iv_arg(sh, raw) + " " + c.reg(x[0]) + "))");
         } else {
-          const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
+          const std::string sym = sym_ns_arg(sh, sym_at(body, x[1], q.pc));
           emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
         }
         break;
@@ -9338,9 +9339,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (site != sh.struct_sites.end() && site->second.size() == n) {
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
       for (const auto &m : site->second) {
-        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " @\"" + symbol_data(sh, std::get<0>(m)) +
-               "\" @\"" + symbol_data(sh, std::get<0>(m) + "=") + "\" @\"" + symbol_data(sh, "@" + std::get<0>(m)) +
-               "\" (const long " + num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
+        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
+               sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
+               num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
       c.line("(eval (call void &\"mrbbc_class_exec\" " + c.reg(a) + " " + c.reg(breg) + "))");
     } else {
@@ -9979,9 +9980,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
       for (const auto &m : site->second) {
-        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " @\"" + symbol_data(sh, std::get<0>(m)) +
-               "\" @\"" + symbol_data(sh, std::get<0>(m) + "=") + "\" @\"" + symbol_data(sh, "@" + std::get<0>(m)) +
-               "\" (const long " + num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
+        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
+               sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
+               num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
     } else {
       emit_new(c, sh, a, n, k, pc, has_blk ? c.reg(block_reg(a, n, k)) : "");
@@ -16297,12 +16298,18 @@ void esc_prepare(Shared &sh) {
 void esc_sinit_data(Shared &sh) {
   std::vector<std::string> items;
   for (const auto &e : sh.sinits) {
-    std::string d = std::to_string(e.first) + " " + std::to_string(e.second.names.size());
-    for (unsigned i : e.second.idx) d += " " + std::to_string(i);
+    const std::size_t n = e.second.names.size();
+    std::string d = std::to_string(e.first) + " " + std::to_string(g_no_sym_names ? -static_cast<long>(n) : static_cast<long>(n));
+    for (std::size_t i = 0; i < n; ++i) {
+      d += " " + std::to_string(e.second.idx[i]);
+      if (g_no_sym_names) d += " " + std::to_string(sh.symtab_at.at(e.second.names[i]));
+    }
     const std::string item = "mrbbc_sinitd" + std::to_string(e.first);
     add_data(sh, item, d);
     items.push_back(item);
-    for (const std::string &name : e.second.names) items.push_back(symbol_data(sh, name));
+    if (!g_no_sym_names) {
+      for (const std::string &name : e.second.names) items.push_back(symbol_data(sh, name));
+    }
   }
   add_data(sh, "mrbbc_sinitend", "");
   items.push_back("mrbbc_sinitend");
@@ -19600,11 +19607,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const CallArgs ca = emit_call_args(c, "sargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const std::string id = c.fresh();
           if (g_no_ic) {
-            c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(0) + " @\"" +
-                   symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+            c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(0) + " " +
+                   sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
           } else {
-            c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(0) + " @\"" +
-                   symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+            c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 2) " + c.reg(0) + " " +
+                   sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
           }
           emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
           if (emit_blk_site) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
@@ -20852,9 +20859,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       case mrb::OP_GETIV:
       case mrb::OP_SETIV: {
         // R[a] = self.@Syms[b] (GETIV), or self.@Syms[b] = R[a] (SETIV); self is R(0): the main object at the top level
-        const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
+        const std::string raw = sym_at(irep, x[1], in.pc);
+        const std::string sym = sym_ns_arg(sh, raw);
         if (g_no_ic) {
-          const std::string raw = sym_at(irep, x[1], in.pc);
           const std::string name = sym_iv_arg(sh, raw);
           // IVAR_LAYOUT (--ivar-slot-hints): self is an instance of the class the body is a method of, or of a subclass,
           // whose layout most likely has the name where the class's does (mrbbc_getiv_s checks it)
@@ -20884,9 +20891,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             if (!emit_reader_getiv(c, ic, c.reg(x[0]), sym)) emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym, getiv_here);
           } else if (const auto u = unboxed.find(x[0]); u != unboxed.end()) {
             // an operator's unboxed result: the node keeps the double (Floats across calls)
-            c.line("(if " + u->second.flag + " (then (eval (call void &\"mrbbc_setiv_flt\" " + c.reg(0) + " " + sym + " " +
-                   u->second.d + " " + ic + "))) (else (eval (call void &\"mrbbc_setiv_ic\" " + c.reg(0) + " " + sym + " " +
-                   c.reg(x[0]) + " " + ic + "))))");
+            c.line("(if " + u->second.flag + " (then (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_flt") + "\" " + c.reg(0) +
+                   " " + sym + " " + u->second.d + " " + ic + "))) (else (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") +
+                   "\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + " " + ic + "))))");
             unboxed.erase(u);
           } else {
             emit_setiv(c, ic, c.reg(0), sym, c.reg(x[0]));
@@ -24695,7 +24702,7 @@ void number_sym_ids(Shared &sh) {
         "included", "extended", "prepended", "method_added", "singleton_method_added",
         "puts", "print", "write", "result"};
     for (const char *op : kProtocolNames) {
-      if (sh.sym_ids.count(op) != 0 && sh.defined.count(op) != 0) {
+      if (sh.sym_ids.count(op) != 0) {
         symbol_data(sh, op);
         sh.str_sym_names.insert(op);
       }
@@ -25361,10 +25368,15 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     add_data(sh, "mrbbc_dyn_shadow", names);
   }
   if (sh.param_shapes) param_shapes_data(sh);
-  if (sh.sinit_used) esc_sinit_data(sh);
+  if (sh.sinit_used && g_no_sym_names) {
+    for (const auto &e : sh.sinits) {
+      for (const std::string &name : e.second.names) sym_id_register(sh, name);
+    }
+  }
   // (static names first: the def names it adds become ROM symbols too; number_sym_ids's call still goes first in mrb_irep_0)
   if (g_static_dyn_sends && !g_no_sym_names) static_names_table(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
+  if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.symtab_at.empty()) const_rom_data(sh, root);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
   def_rom_fold(sh);

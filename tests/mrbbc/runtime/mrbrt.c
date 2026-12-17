@@ -6044,6 +6044,109 @@ void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell) {
 #endif
 }
 
+#if !MRBBC_NO_SYMTAB
+static void ivar_set(const MV *self, const char *name, long sym, const MV *val);
+static MV *ivar_ref_i(const MV *self, int sym) {
+  long sid = sym_static_id(sym);
+  if (tag_of(self) == MRBBC_OBJ) return obj_ivar(obj_of(self), sid);
+  if (tag_of(self) == MRBBC_CLS) {
+    MIvar *v;
+    for (v = cls_of(self)->ivars; v != NULL; v = v->next) {
+      if (v->sym == sid) return &v->val;
+    }
+    return NULL;
+  }
+  return NULL;
+}
+
+void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *cell) {
+  IvarIC *ic = cell;
+  MV *v;
+  if (symtab_sorted == NULL && symtab != NULL && sym < symtab_n) {
+    mrbbc_getiv_ic(dst, self, symtab[sym], cell);
+    return;
+  }
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
+    rc_fput(dst, *ivar_val(ic->node));
+    return;
+  }
+  if ((v = ivar_ref_i(self, sym)) != NULL) {
+    ivar_ic_fill(ic, self, v);
+    rc_fput(dst, *ivar_val(v));
+    return;
+  }
+  rc_fput(dst, nil_value());
+}
+
+void mrbbc_getiv_ic_give_i(MV *dst, const MV *self, int sym, void *cell) {
+#if MRBBC_IVAR_FLT
+  IvarIC *ic = cell;
+  MV *v = NULL;
+  if (symtab_sorted == NULL && symtab != NULL && sym < symtab_n) {
+    mrbbc_getiv_ic_give(dst, self, symtab[sym], cell);
+    return;
+  }
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
+    v = ic->node;
+  } else if ((v = ivar_ref_i(self, sym)) != NULL) {
+    ivar_ic_fill(ic, self, v);
+  }
+  if (v != NULL && v->w == MRBBC_W_FLTIV) {
+    mrbbc_fret_give(*ivar_d(v));
+    return;
+  }
+#endif
+  mrbbc_getiv_ic_i(dst, self, sym, cell);
+}
+
+void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
+  IvarIC *ic = cell;
+  MV *v;
+  if (symtab_sorted == NULL && symtab != NULL && sym < symtab_n) {
+    mrbbc_setiv_ic(self, symtab[sym], val, cell);
+    return;
+  }
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
+    rc_set_item(ic->node, *val);
+    return;
+  }
+  check_mutable(self);
+  ivar_set(self, symtab != NULL && sym < symtab_n ? symtab[sym] : NULL, sym_static_id(sym), val);
+  if ((v = ivar_ref_i(self, sym)) != NULL) ivar_ic_fill(ic, self, v);
+}
+
+void mrbbc_setiv_flt_i(const MV *self, int sym, double d, void *cell) {
+#if MRBBC_IVAR_FLT
+  IvarIC *ic = cell;
+  MV *v;
+  MV nil = nil_value();
+  if (symtab_sorted == NULL && symtab != NULL && sym < symtab_n) {
+    mrbbc_setiv_flt(self, symtab[sym], d, cell);
+    return;
+  }
+  if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
+    v = ic->node;
+  } else {
+    mrbbc_setiv_ic_i(self, sym, &nil, cell);
+    if ((v = ivar_ref_i(self, sym)) == NULL) return;
+  }
+  rc_set_item(v, nil);
+  *ivar_d(v) = d;
+  v->w = MRBBC_W_FLTIV;
+#else
+  MV b = flt_value(d);
+  int mark = gc_protect(&b);
+  mrbbc_setiv_ic_i(self, sym, &b, cell);
+  gc_unprotect(mark);
+#endif
+}
+#else
+void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *cell) { (void)self; (void)sym; (void)cell; rc_fput(dst, nil_value()); }
+void mrbbc_getiv_ic_give_i(MV *dst, const MV *self, int sym, void *cell) { (void)self; (void)sym; (void)cell; rc_fput(dst, nil_value()); }
+void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) { (void)self; (void)sym; (void)val; (void)cell; }
+void mrbbc_setiv_flt_i(const MV *self, int sym, double d, void *cell) { (void)self; (void)sym; (void)d; (void)cell; }
+#endif
+
 /* Class variables (@@name). A class variable is stored as a node on the class's ivars list under its name (the @@ is part of
  * it, so it never clashes with an instance variable). The scope is self: a class, or an object, whose class it is then. A method reads
  * and writes its own class's variables and its superclasses' (the lowering takes self as the scope; a method of a subclass
@@ -6177,8 +6280,10 @@ static void ivar_set(const MV *self, const char *name, long sym, const MV *val) 
   if (tag_of(self) == MRBBC_OBJ) {
     MObj *o = obj_of(self);
     long j = -1;
-    if (sym >= 0) v = obj_ivar(o, sym);
-    else v = obj_ivar_find(o, name, &sym, &j);
+    if (sym >= 0) {
+      if (o->nslot > 0) j = ivl_find(o->cls, sym);
+      v = obj_ivar_at(o, j, sym);
+    } else v = obj_ivar_find(o, name, &sym, &j);
     if (v != NULL) {
       rc_set_item(v, *val);
       return;
@@ -27860,7 +27965,9 @@ static void sinit_fill(SInitCell *cell, MClass *c, long n, const char *const *ta
   if (d == NULL || d->has_proc || d->ivar != NULL || d->kd || d->min != n || d->max != n) return;
   while (*table != NULL && **table != '\0') {
     char *end;
-    const long id = strtol(table[0], &end, 10), count = strtol(end, &end, 10);
+    const long id = strtol(table[0], &end, 10), raw_count = strtol(end, &end, 10);
+    const int by_id = raw_count < 0;
+    const long count = by_id ? -raw_count : raw_count;
     long i;
     if (id == d->id) {
       if (count > SINIT_MAX) return;
@@ -27868,16 +27975,26 @@ static void sinit_fill(SInitCell *cell, MClass *c, long n, const char *const *ta
       for (i = 0; i < count; i++) {
         long j;
         cell->idx[i] = (unsigned char)strtol(end, &end, 10);
-        cell->sym[i] = intern(table[1 + i]);
+        if (by_id) {
+#if !MRBBC_NO_SYMTAB
+          long si = strtol(end, &end, 10);
+          cell->sym[i] = (symtab_sorted == NULL && symtab != NULL && si < symtab_n) ? intern(symtab[si]) : sym_static_id(si);
+#else
+          (void)strtol(end, &end, 10);
+          cell->sym[i] = -1;
+#endif
+        } else {
+          cell->sym[i] = intern(table[1 + i]);
+        }
         j = ivl_slot(c, cell->sym[i]);
         if (j < 0 || (i > 0 && j <= cell->slot[i - 1])) cell->rising = 0;
         cell->slot[i] = (unsigned char)(j < 0 ? 0 : j);
       }
-      cell->names = table + 1;
+      cell->names = by_id ? table : table + 1;
       cell->count = count;
       return;
     }
-    table += 1 + count;
+    table += 1 + (by_id ? 0 : count);
   }
 }
 
@@ -27942,10 +28059,10 @@ static int new_simple(MV *dst, const MV *cls, const MV *args, long n, void *cell
     const unsigned idx = cell->idx[i];
     if ((fmask >> idx) & 1) {
       MV nil = nil_value(), *v;
-      mrbbc_setiv(dst, cell->names[i], &nil);
-      if ((v = ivar_ref(dst, cell->names[i])) != NULL) sinit_set(v, args, idx, fmask);
+      ivar_set(dst, NULL, cell->sym[i], &nil);
+      if ((v = obj_ivar(obj_of(dst), cell->sym[i])) != NULL) sinit_set(v, args, idx, fmask);
     } else {
-      mrbbc_setiv(dst, cell->names[i], &args[idx]);
+      ivar_set(dst, NULL, cell->sym[i], &args[idx]);
     }
   }
   return 1;
