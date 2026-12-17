@@ -548,9 +548,68 @@ end
 def promotable_slots(fn)
   types = fn.slots.to_h { |s| ["$#{s[1].raw}", s[2]] }
   bad = {}
+  @field_accesses = Hash.new { |h, k| h[k] = [] }
   # the landing pads' code too (fn.pads): a slot whose address a pad takes stays in memory
   twice = (fn.body + (fn.pads || [])).map { |s| scan_slot_uses(s, types, bad) }.any?
-  [types.select { |k, t| !bad[k] && scalar_type?(t) }, twice]
+  promoted = types.select { |k, t| !bad[k] && scalar_type?(t) }
+  # A slot never used bare but only through constant field paths is promoted leaf by leaf (see
+  # docs/notes/pathb-ssa-sroa.md): each leaf is a scalar pseudo-slot "slotvar#NAME.PATH".
+  @field_accesses.each do |key, paths|
+    next if bad[key] || promoted.key?(key)
+    # Every access must be a whole access of one maximal path: a path that is also read or written
+    # whole, or in part, cannot be split into independent scalars.
+    leaves = paths.to_h { |path, _kind, t| [path, t] }
+    next if leaves.empty?
+    next if leaves.keys.any? { |path| leaves.keys.any? { |other| other.size > path.size && other[0, path.size] == path } }
+    # All of the slot's leaves or none: a promoted leaf beside memory the slot still has could
+    # read a stale value.
+    next unless leaves.values.all? { |t| t && scalar_type?(t) }
+    leaves.each { |path, t| promoted["slotvar##{key[1..]}.#{path.join('.')}"] = t }
+  end
+  [promoted, twice]
+end
+
+# The IR type at PATH (constant field indices) in the slot type T, or nil.
+def slot_type_at(t, path)
+  path.each do |idx|
+    return nil unless t.is_a?(Array)
+    case head(t)
+    when "struct", "union" then t = t[idx + 2]
+    when "array" then t = t[2]
+    else return nil
+    end
+  end
+  t
+end
+
+# A slot's constant field path in X: the slot's key, the field indices, and the type there. An access
+# through a non-constant index, a loaded pointer or any other wrapper gives nil.
+def slot_path(x, types, base = nil)
+  return nil unless x.is_a?(Array)
+  case head(x)
+  when "load"
+    p = slot_path(x[2], types, base)
+    p && [p[0], p[1], p[2], :load]
+  when "store"
+    p = slot_path(x[2], types, base)
+    p && [p[0], p[1], p[2], :store]
+  when "field"
+    p = slot_path(x[1], types, base)
+    return nil unless p && p[2].is_a?(Array)
+    t = head(p[2]) == "struct" || head(p[2]) == "union" ? p[2][x[2].to_i + 2] : (head(p[2]) == "array" ? p[2][2] : nil)
+    p && [p[0], p[1] + [x[2].to_i], t, nil]
+  when "offset"
+    p = slot_path(x[1], types, base)
+    return nil unless p && p[2].is_a?(Array) && x[2].is_a?(Integer)
+    # an offset into a struct: the first field at that offset
+    fields = head(p[2]) == "struct" ? p[2][3..] : []
+    idx = fields.index { |f| f.is_a?(Integer) && f == x[2] }
+    return nil if idx.nil?
+    [p[0], p[1] + [idx], fields[idx + 1], nil]
+  else
+    k = slot_key(x)
+    k && [k, [], types[k], nil]
+  end
 end
 
 # Marks slots used any other way; returns true when the code calls a function that returns twice.
@@ -582,6 +641,11 @@ def scan_slot_uses(x, types, bad)
       twice = scan_slot_uses(y, types, bad) || twice   # not ||=: every use must be scanned, whatever was found before
     end
     i += 1
+  end
+  # A constant field path of a slot (a load or store of it) is recorded for field promotion; any
+  # other use of the slot is marked bad above.
+  if (h == "load" || h == "store") && (sp = slot_path(x, types))
+    @field_accesses[sp[0]] << [sp[1], sp[3], sp[2]]
   end
   twice
 end
@@ -952,7 +1016,13 @@ class Converter
     return nil unless head(rv) == "load"
 
     k = slot_key(rv[2])
-    @promoted.key?(k) ? k : nil
+    return k if k && @promoted.key?(k)
+    # a leaf of a split aggregate ("slotvar#NAME.PATH")
+    @slot_types ||= @fn.slots.to_h { |s| ["$#{s[1].raw}", s[2]] }
+    sp = slot_path(rv, @slot_types)
+    return nil unless sp
+    leaf = "slotvar##{sp[0][1..]}.#{sp[1].join('.')}"
+    @promoted.key?(leaf) ? leaf : nil
   end
 
   # The renaming walk over the dominator tree from b: a block's statements are renamed before its children, in order, and
@@ -1017,6 +1087,9 @@ class Converter
       k = slot_key(i[2])
       if k && @promoted.key?(k)
         push(k, rw(i[3]), pushed)
+      elsif (sp = slot_path(i, @slot_types ||= @fn.slots.to_h { |s| ["$#{s[1].raw}", s[2]] })) &&
+            @promoted.key?(leaf = "slotvar##{sp[0][1..]}.#{sp[1].join('.')}")
+        push(leaf, rw(i[3]), pushed)
       else
         out << rw(i)
       end

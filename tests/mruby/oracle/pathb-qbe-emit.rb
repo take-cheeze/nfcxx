@@ -680,6 +680,8 @@ class BorrowCallEffects
       # (init-opt T) is an init argument that may also be null; (keep (ptr T)) is a read of a pointer the callee keeps; (transient void) takes only SQLITE_TRANSIENT (see the checker).
       args = args.each_with_index.map do |arg, i|
         next ['read', arg[1]] if arg.is_a?(Array) && arg[0] == 'position-ref' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
+        # (header T): a read of the object's header only (the checker's meaning, scripts/pathb-borrowck.rb); here a read.
+        next ['read', arg[1]] if arg.is_a?(Array) && arg[0] == 'header' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
         next ['byval', arg[1]] if arg.is_a?(Array) && arg[0] == 'position' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
         next ['read', arg[1]] if arg.is_a?(Array) && arg[0] == 'keep' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'ptr'
         next ['addr', 'void'] if arg.is_a?(Array) && (arg == ['transient', 'void'] || arg == ['manipulator', 'void'])
@@ -777,10 +779,17 @@ class BorrowCallEffects
           if !pointee.equal?(result[1]) && !%w[shared addr].include?(kind)
             raise refused, 'returned aliases of const pointees must be shared'
           end
-          width = (pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size])
+          # An owned result needs no layout of its pointee (a lambda's closure type has none): the alias is the whole argument.
           # An owned source is memory that argument K owns, such as a string's buffer (inline or on the heap). The
           # result keeps the whole argument borrowed, and accesses through it are not tracked, as for external memory.
-          width = (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size]) if owned
+          # An address-only void source (an opaque object: a union, raw node storage) has no extent to check the range against.
+          width = if owned
+            source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size]
+          elsif source == ['addr', 'void']
+            0
+          else
+            pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+          end
           if offset + width > (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size])
             raise refused, 'returned alias range escapes its source argument'
           end

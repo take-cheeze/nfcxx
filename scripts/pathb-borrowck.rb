@@ -522,6 +522,7 @@ class BorrowCallEffects
     manipulator = []
     kept = []
     positions = []
+    headers = []
     args = args.each_with_index.map do |arg, i|
       # (position T): a struct passed by value that names a position in a container (an iterator): the callee reads no
       # pointer through it, and the call is no use of the loan the pointer it holds keeps (apply_call_effects).
@@ -532,6 +533,14 @@ class BorrowCallEffects
       # (position-ref T): the same for one the ABI passes by address (a read of the caller's copy).
       if arg.is_a?(Array) && arg[0] == 'position-ref' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
         positions << i
+        next ['read', arg[1]]
+      end
+      # (header T): a read of the header of a container (a vector's, string's or deque's begin, end and capacity pointers or
+      # size fields), not of the element storage the header points to: it conflicts with a write or a mutable loan of the
+      # container's own bytes, but not with a live reference to an element (docs/notes/pathb-borrowck.md, "Header reads").
+      # Trusted at calls: a defined function's body is not checked against it. Otherwise a read.
+      if arg.is_a?(Array) && arg[0] == 'header' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
+        headers << i
         next ['read', arg[1]]
       end
       # (keep T): a read of a pointer the callee keeps a copy of (a pushed element of pointer type): the pointer it
@@ -648,10 +657,17 @@ class BorrowCallEffects
         if !pointee.equal?(result[1]) && !%w[shared addr].include?(kind)
           raise refused, 'returned aliases of const pointees must be shared'
         end
-        width = (pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size])
+        # An owned result needs no layout of its pointee (a lambda's closure type has none): the alias is the whole argument.
         # An owned source is memory that argument K owns, such as a string's buffer (inline or on the heap). The
         # result keeps the whole argument borrowed, and accesses through it are not tracked, as for external memory.
-        width = (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size]) if owned
+        # An address-only void source (an opaque object: a union, raw node storage) has no extent to check the range against.
+        width = if owned
+          source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size]
+        elsif source == ['addr', 'void']
+          0
+        else
+          pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+        end
         if offset + width > (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size])
           raise refused, 'returned alias range escapes its source argument'
         end
@@ -758,7 +774,7 @@ class BorrowCallEffects
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
     [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
-            throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, manipulator: manipulator}]
+            throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, headers: headers, manipulator: manipulator}]
   end
 
   def lookup(name)
@@ -831,6 +847,7 @@ class LocalLifetime
     @register_types = {}
     @symbols = {}
     @implicit_loans = {}
+    @owned_src_loans = {} # implicit loans of an owned source: they grant the memory the container owns, not its header
     @byval = {}
     @byval_regs = {} # the by-value parameters' registers, known before the scan (see cast_place)
     f[3].drop(1).each { |p| @byval_regs[p[1]] = '*' + p[1] if bh(p) == 'param' && p.length == 4 && p[1].is_a?(String) && bh(p[3]) == 'byval' }
@@ -927,6 +944,7 @@ class LocalLifetime
             raise BadIR, "duplicate loan #{id}" if @loans.key?(id)
             ty = a[:owned] ? unconst(summary[:args][a[:arg]][1]) : (a[:pointee] ? unconst(a[:pointee]) : unconst(x[1][1]))
             @loans[id] = [place[0], a[:kind], nil, place[1] + a[:offset], ty, ty]
+            @owned_src_loans[id] = true if a[:owned]
             site[j] = id
           end
           @implicit_loans[x.object_id] = site unless site.empty?
@@ -1121,6 +1139,7 @@ class LocalLifetime
       # A string or counted contract is trusted at calls only: a body's pointer is not known to read a prefix of
       # its object, so the module's own body cannot be checked against it.
       raise BorrowRefused, 'string or counted contracts are not checked against a defined function' if mode == 'cstr' || BorrowCallEffects::COUNTED_MODES.include?(mode)
+      raise BorrowRefused, 'header contracts are not checked against a defined function' if (@summary[:headers] || []).include?(i)
       # (span T): a read of the rest of the object from the pointer, of any extent. The body is checked as for a read
       # argument whose pointer may also be moved by a dynamic index (see span_view?); what it reads there is the
       # caller's, who checked the whole rest at the call, so no byte needs a bound here.
@@ -2815,6 +2834,10 @@ class LocalLifetime
       next if @creating_loan && (borrowing == 'addr' || loan_kind(id, state) == 'addr')
       # The loan of an element, against the call that selects another element of the same container (@elem_new).
       next if @elem_new && !@elem_demoted[id] && state['elem:' + id] && state['elem:' + id].length == 1 && elem_apart?(state['elem:' + id][0])
+      # A read of the container's header only (a (header T) argument): the loan an owned source took grants the element memory the
+      # container owns, which the header read does not touch. Any other loan of the bytes (a reference to the container itself,
+      # a returned alias of it) is a borrow of the header, and conflicts as before.
+      next if @header_read && read && @owned_src_loans[id]
       diagnostic('loan-conflict', label + ' (' + id + ')') if loan_kind(id, state) == 'exclusive' || !read || borrowing == 'exclusive'
     end
     [name, off, width]
@@ -3770,7 +3793,11 @@ class LocalLifetime
           diagnostic('use-after-scope', root) if (0...width).any? { |k| (state[byte_key(root, off + k)] || ['dead']).include?('dead') }
         when 'read', 'cstr', 'span', 'counted'
           @bytes_unchecked = str_read
+          # A (header T) argument reads the container's header only: the loans an owned source took of the container (the
+          # element references and iterators) do not conflict with it (see access).
+          @header_read = mode == 'read' && (summary[:headers] || []).include?(index)
           access(origin, state, true, nil, width, ty)
+          @header_read = false
           @bytes_unchecked = false
           record_memory_loan_values(root, off, width, state)
           read_through(root, off, width, state, []) if deep
@@ -4371,6 +4398,10 @@ class LocalLifetime
     when 'drop-live', 'drop-state', 'drop-state-if-live'
       return drop_event(x, state)
     when 'assume-flag'
+      # A flag known to hold the other constant on every path (a conditional temporary made on every path, stored 1 just
+      # before its guarded destructor): this arm is no path, so nothing flows into it.
+      known = state['flag:' + x[1]]
+      return nil if known && known.length == 1 && %w[0 1].include?(known[0]) && known[0] != x[2]
       guard_assume(x[1], x[2], state)
     when 'assume-implied', 'assume-implied-zero'
       flags = state[(bh(x) == 'assume-implied' ? 'implies:' : 'impliesz:') + x[1]]
@@ -4712,6 +4743,7 @@ class LocalLifetime
         next unless pending.delete(id)
         @shadow_fresh = nil
         out = transfer(@nodes[id][0], incoming[id].dup)
+        next if out.nil? # an arm no path reaches (assume-flag)
         guard_shadow_keep(incoming[id], out) unless @guard_flags.empty?
         @nodes[id][1].each do |succ|
           flow.call(succ, expire ? expire_dead_loans(out.dup, @needed[succ]) : out)
@@ -5279,6 +5311,21 @@ def system_effects_plain(layouts, name, depth = 0)
   true
 end
 
+# Whether two types are the same, by the structure of their forms (a struct is named by its symbol).
+def same_system_type?(a, b)
+  return a.to_s == b.to_s if a.is_a?(IRStr) || b.is_a?(IRStr)
+  if a.is_a?(Array) || b.is_a?(Array)
+    return false unless a.is_a?(Array) && b.is_a?(Array) && a.length == b.length
+    i = 0
+    while i < a.length
+      return false unless same_system_type?(a[i], b[i])
+      i += 1
+    end
+    return true
+  end
+  a == b
+end
+
 def system_effects_instance(templates, f, layouts = {})
   name = f[1].to_s
   params = f[3].drop(1)
@@ -5363,6 +5410,34 @@ def system_effects_instance(templates, f, layouts = {})
         next ['position-ref', pointee]
       end
       first_pointee = pointee if i == first
+      # `addr` takes the object's address only: a union, or a struct the module has no layout for (a node's raw storage), is named
+      # as `void`, which has no bytes to describe. A struct with a layout keeps its type (the (owned K ...) sources need it).
+      if mode == 'addr' && kind.nil? && (bh(pointee) == 'union' || (bh(pointee) == 'struct' && !layouts.key?(pointee[1].to_s)))
+        next ['addr', 'void']
+      end
+      # An address-only argument after the object keeps nothing of what it points to (an empty allocator): no copy to bound.
+      next ['addr', pointee] if mode == 'addr' && kind.nil? && i != first
+      # `heap`: the pointer names memory the callee destroys, constructs into or releases (std::destroy_at, a construct that
+      # places an object): external memory, or memory a place owns under an exclusive loan, as `operator delete` takes it. A
+      # local is refused, whatever the pointee (its destructor or constructor would not be seen by the drop obligations).
+      next ['external', 'void'] if mode == 'heap' && kind.nil?
+      # `ccopy` and `cmove` (an argument after the object and the memory it is built in): the constructor's argument is a value of
+      # the type being constructed (the pointee of the `heap` parameter), so the kept copy is that type's own: a copy of a scalar,
+      # a std::string or a plain struct holds no local address, and a pointer must be external or null. Any other argument
+      # (a std::string_view built from a std::string keeps its address) gets no contract from the template.
+      if (mode == 'ccopy' || mode == 'cmove') && kind.nil?
+        j = t[:modes].index('heap')
+        built = j && bh(params[j]) == 'param' && bh(unconst(params[j][3])) == 'ptr' ? unconst(unconst(params[j][3])[1]) : nil
+        break nil unless j && i > j && built
+        # A scalar holds no address, but only a by-value copy of it into the same scalar type is that (a built struct holding a pointer
+        # or a reference_wrapper could keep the address of the argument's referent): the type must match below.
+        break nil unless same_system_type?(built, pointee)
+        next ['keep', pointee] if bh(pointee) == 'ptr'
+        kept = system_effects_struct(pointee)
+        break nil unless (pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)) || kept == SYSTEM_EFFECTS_STRING ||
+                         (kept && system_effects_plain(layouts, kept))
+        next [mode == 'ccopy' ? 'read' : 'write', pointee]
+      end
       scalar = pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)
       if kind
         break nil unless bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)

@@ -1,0 +1,1 @@
+[[[:other_raise, 1], [:other_require, "a"], [:other_format, "x", 2], [:other_proc, 6], [:other_lambda, 12], [:other_method, :foo], [:other_send, :bar], [:other_new, 9]], ["boom", false, "n:7", 6, 7, "hi world", "hi mrbbc", 42]]

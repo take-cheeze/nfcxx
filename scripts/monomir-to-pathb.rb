@@ -166,6 +166,27 @@ def clear_stores(addr, ty, types, offset: 0, regs: nil, depth: 0)
   out
 end
 
+# Clear a small aligned local with word stores instead of spilling live
+# registers around a memset call.
+def clear_words(stmts, addr, sz, types, regs, start = 0)
+  (start...sz).step(8) do |off|
+    stmts.concat(clear_stores(addr, "u64", types, offset: off, regs: regs))
+  end
+end
+
+# The statements that clear SZ bytes at ADDR of Rust type TY: typed stores where the layout is known
+# (clear_stores), else one zero-fill. A zero-fill takes ADDR's address, which stops QBE from promoting
+# a slot that is only loaded and stored, so the stores are preferred. REGS is the function's register
+# counter (unique names over the function).
+def clear_or_zero_fill(stmts, addr, ty, sz, types, regs)
+  stores = ty ? clear_stores(addr, ty, types, regs: regs) : nil
+  if stores.nil?
+    stmts << "(zero-fill #{sz} #{addr})"
+  else
+    stmts.concat(stores)
+  end
+end
+
 def rust_type_to_pathb(ty, types)
   ty = ty.strip
   case ty
@@ -882,7 +903,7 @@ end
 # [Path B type, size in bytes] of an atomic intrinsic's element type: an integer, a bool or a (thin) pointer.
 def atomic_scalar(ety, types)
   pt = rust_type_to_pathb(ety, types)
-  pt = "unsigned_long" if pt.start_with?("(")
+  pt = "unsigned_long" if pt.start_with?("(") && !pt.start_with?("(ptr ")
   sz, _ = type_size_align(ety, types)
   sz = 8 unless [1, 2, 4, 8].include?(sz)
   [pt, sz]
@@ -1967,7 +1988,7 @@ def split_i128(val, signed)
   [v & ((1 << 64) - 1), (v >> 64) & ((1 << 64) - 1)]
 end
 
-def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret)
+def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret, clear_regs = nil)
   dst_root = parse_place(dst_place)[:root] rescue dst_place.split(/[^A-Za-z0-9_]/).first
   mc = rhs.strip.match(/^([+-]?\d+)\s+(i128|u128)$/)
   if mc
@@ -1986,7 +2007,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
     ret_active = pathb_ret != "void" || $agg_ret
     composite = rhs.start_with?("ENUM") || rhs.start_with?("{") || rhs.start_with?("UNION") || rhs.start_with?('"') || rhs.start_with?("MAKEDST") || rhs.start_with?("CAST") || rhs.start_with?("DSTPTR") || rhs.start_with?("DSTMETA") || (rhs.start_with?("(") && rhs.include?(",")) || (rhs.start_with?("[") && rhs.end_with?("]"))
     if composite && ret_active
-      regi = store_rvalue("$\"retval\"", rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret)
+      regi = store_rvalue("$\"retval\"", rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret, clear_regs)
       unless $agg_ret
         r = regi; regi += 1
         stmts << "(let %#{r} #{pathb_ret} (load #{pathb_ret} $\"retval\"))"
@@ -2124,7 +2145,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
       end
       taddr = toff == 0 ? addr_root : begin r = regi; regi += 1; stmts << "(let %#{r} (ptr #{fpt}) (offset #{addr_root} #{toff}))"; "%#{r}"; end
       if arm.nil? || arm[:val] == "*"
-        stmts << "(zero-fill #{sz} #{addr_root})"
+        clear_or_zero_fill(stmts, addr_root, fty, sz, types, clear_regs)
       else
         lit = arm[:val]
         blen = 0
@@ -2137,8 +2158,22 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
           end
           blen += 1
         end
-        stmts << "(store #{fpt} #{taddr} (const #{fpt} #{bval}))"
-        if blen < sz && toff == 0
+        # A short discriminant at offset zero leaves an unaligned tail.
+        # Clear the aligned local before storing its tag, so no memset
+        # call has to spill the live payload registers.
+        local_words = !$borrow && toff == 0 && blen.between?(1, 7) &&
+                      dst_place.match?(/\Avar\d+\z/) && info[:align] >= 8 &&
+                      sz.between?(8, 64) && sz % 8 == 0
+        if local_words
+          # The dump encodes the tag little-endian. Store its zero-padded
+          # first word once, then clear only the remaining unused words.
+          start = MonomirScalarize.enum_clear_start(info, idx, vals, dst_place, locals, types)
+          stmts << "(store unsigned_long #{addr_root} (const unsigned_long #{bval}))"
+          clear_words(stmts, addr_root, sz, types, clear_regs, start)
+        else
+          stmts << "(store #{fpt} #{taddr} (const #{fpt} #{bval}))"
+        end
+        if !local_words && blen < sz && toff == 0
           r = regi; regi += 1
           stmts << "(let %#{r} (ptr unsigned_char) (offset #{addr_root} #{blen}))"
           stmts << "(zero-fill #{sz - blen} %#{r})"
@@ -2661,6 +2696,7 @@ end
 $abi_table = {}
 $array_types = {}
 
+require_relative "monomir-scalarize" unless $borrow
 functions = []
 src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
   # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
@@ -2830,6 +2866,10 @@ functions.each do |fn|
   end
   body = fn[:body]
   next if leaves && leaves.restore(name, header, body)
+  unless $borrow
+    body = MonomirScalarize.fold_linear_arrays(body, params)
+    body = MonomirScalarize.scalarize_enums(body, types)
+  end
   $lit_slots = []
   $cur_ret = ret
   $agg_ret = agg_ret && !big_ret
@@ -2840,6 +2880,16 @@ functions.each do |fn|
   $ret_reg = nil
   locals = []
   body.scan(/^\tlet (.+?): (.+);$/) { |n, t| locals << [n.strip, t.strip] }
+  blocks = {}
+  body.scan(/^\t(\d+): \{\n(.*?)\n\t\}/m) do |num, content|
+    blocks[num] = content
+  end
+  block_nums = body.scan(/^\t(\d+): \{\s*$/).flatten.sort_by(&:to_i)
+
+  unless $borrow
+    successors = MonomirScalarize.successors_for(blocks)
+    MonomirScalarize.spill_final_borrows(blocks, locals, successors)
+  end
   slot_lines = []
   if pathb_ret != "void" || agg_ret
     rsz, ral = type_size_align(ret, types)
@@ -2948,12 +2998,6 @@ functions.each do |fn|
     slot_lines << "(slot \"arg#{i}\" #{pt} #{sz} #{al})"
   end
 
-  blocks = {}
-  body.scan(/^\t(\d+): \{\n(.*?)\n\t\}/m) do |num, content|
-    blocks[num] = content
-  end
-  block_nums = body.scan(/^\t(\d+): \{\s*$/).flatten.sort_by(&:to_i)
-
   regi = 100
   stmts = []
   # A flag starts at its `let dfN = V;` value (1 for a value that may be moved on some paths only).
@@ -2962,16 +3006,26 @@ functions.each do |fn|
     stmts << "(store bool $\"df#{d}\" (const bool #{dfinit.fetch(d, 0) != 0 ? 1 : 0}))"
   end
   clear_regs = [0]   # the next number of clear_stores' temporary registers, unique over the function
+  clear_sites = MonomirScalarize.clear_sites(blocks, successors) unless $borrow
+  overwritten = MonomirScalarize.overwritten_enums(blocks, successors, locals, types) unless $borrow
+  deferred_clears = Hash.new { |h, k| h[k] = [] }
   locals.each do |n, t|
-    sz, _ = type_size_align(t, types)
+    sz, align = type_size_align(t, types)
     next if sz == 0 || sz > 1024
-    # A zero-fill takes the address of the slot and blocks SSA promotion.
-    # Keep scalar initializers typed so dead stores and loop spills disappear.
-    stores = clear_stores("$\"#{n}\"", t, types, regs: clear_regs)
-    if stores.nil?
-      stmts << "(zero-fill #{sz} $\"#{n}\")"
+    next if overwritten[n]
+    site = clear_sites[n]
+    next if t.start_with?("[") && MonomirScalarize.full_array_write?(blocks[site || "0"], n, t)
+    output = site ? deferred_clears[site] : stmts
+    addr = "$#{n.inspect}"
+    stores = clear_stores(addr, t, types, regs: clear_regs)
+    if stores
+      output.concat(stores)
+    elsif align >= 8 && sz <= 64 && sz % 8 == 0
+      # Opaque locals (including formatting arguments on panic paths) still need
+      # every byte cleared. Bound the expansion to eight aligned word stores.
+      clear_words(output, addr, sz, types, clear_regs)
     else
-      stmts.concat(stores)
+      output << "(zero-fill #{sz} #{addr})"
     end
   end unless $borrow
   $loan_n = 0
@@ -3002,6 +3056,7 @@ functions.each do |fn|
   block_nums.each do |bn|
     content = blocks[bn] || ""
     stmts << "(label #{bn.inspect})"
+    stmts.concat(deferred_clears[bn]) if deferred_clears.key?(bn)
     live = storage && storage[:in][bn].dup
     # mrustc ends a temporary's storage before the terminator that reads it (`SCOPEEND var13;`
     # then `IF var13 goto ...`). Those ends are emitted after the terminator's reads instead.
@@ -3042,7 +3097,7 @@ functions.each do |fn|
         # its local slots have a byte (the C ABI's), which a store through the pointer must not touch.
         unless !$borrow && place.include?("*") && rhs.start_with?("=") &&
                is_zst_ty((place_type(place, types, locals, params) rescue nil), types)
-          regi = store_rvalue(place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret)
+          regi = store_rvalue(place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret, clear_regs)
         end
         if $borrow
           mir_move_copies(stmts, from, mir_moved_operands(rhs), types, locals, params, drop_inside)
@@ -3418,7 +3473,7 @@ functions.each do |fn|
                 dsz, _ = type_size_align(dty, types)
                 if dsz > 0
                   daddr = dest == "RETURN" ? "$\"retval\"" : place_addr(dest, types, locals, params, param_reg, stmts, regi)[0]
-                  stmts << "(zero-fill #{dsz} #{daddr})"
+                  clear_or_zero_fill(stmts, daddr, dty, dsz, types, clear_regs)
                 end
               end
             end
@@ -3435,7 +3490,7 @@ functions.each do |fn|
               dsz, _ = type_size_align(dest_ty, types)
               if dsz > 0
                 daddr = dest == "RETURN" ? "$\"retval\"" : place_addr(dest, types, locals, params, param_reg, stmts, regi)[0]
-                stmts << "(zero-fill #{dsz} #{daddr})"
+                clear_or_zero_fill(stmts, daddr, dest_ty, dsz, types, clear_regs)
               end
             end
           when "transmute", "transmute_unchecked"
@@ -4105,7 +4160,10 @@ functions.each do |fn|
             end
             if arg_vals.size >= 1
               x = arg_vals[0][0]
-              xty = arg_vals[0][1] ? rust_type_to_pathb(arg_vals[0][1], types) : "unsigned_long"
+              # Inlining can replace a place with a literal, which carries
+              # no place type. The intrinsic still specifies the input width.
+              input_ty = iparams[0] || arg_vals[0][1]
+              xty = input_ty ? rust_type_to_pathb(input_ty, types) : "unsigned_long"
               xty = "unsigned_long" if xty.start_with?("(")
               bits = xty.include?("char") || xty == "bool" ? 8 : (xty.include?("short") ? 16 : (xty == "int" || xty == "unsigned_int" || xty == "float" ? 32 : 64))
               ty = xty
@@ -4138,7 +4196,7 @@ functions.each do |fn|
                 stmts << "(let %#{r6b} #{ty} (wmul #{ty} %#{r6} (const #{ty} #{h01})))"
                 stmts << "(let %#{out} #{ty} (cshr #{ty} %#{r6b} (const #{ty} #{bits - 8})))"
               end
-              wide = %w[u128 i128].include?(arg_vals[0][1].to_s.strip)
+              wide = %w[u128 i128].include?(input_ty.to_s.strip)
               if wide
                 # 128-bit: the count of each 64-bit half (a zero half counts 64), combined: ctpop adds them, ctlz adds
                 # the low half's count when the high half is zero, cttz the high half's when the low half is zero.
@@ -4830,6 +4888,10 @@ functions.each do |fn|
     end
   end
 
+  if $agg_ret && !$borrow
+    forwarded = MonomirScalarize.forward_return(stmts, rsz0, body, ret)
+    slot_lines.reject! { |slot| slot.start_with?("(slot #{forwarded.inspect} ") } if forwarded
+  end
   func_text = []
   func_text << "(function #{name.inspect}"
   func_text << "  (ret #{$fat_ret ? "(ptr #{$fat_ret})" : pathb_ret})"

@@ -1,0 +1,14 @@
+(ir-module "library4" (layout (pointer 8) (int 4)))
+; std::_Function_base::~_Function_base() runs the stored callable's destructor through a function pointer (an indirect call no
+; contract could name): the contract of scripts/pathb-containers.effects takes the object exclusively (write), so an initialized one is
+; destroyed. (The body is trusted.)
+(borrow-layout (struct "_ZSt14_Function_base") 16 8 (field "m" 0 (ptr int)) (field "n" 8 (ptr int)))
+(function "_ZNSt14_Function_baseD2Ev" (ret void) (params (param %0 "this" (ptr (struct "_ZSt14_Function_base")))) (weak) (system)
+(decl %0 param) (return))
+(function "main" (ret int) (params)
+(slot "f" (struct "_ZSt14_Function_base") 16 8)
+(decl $"f" val)
+(store (ptr int) $"f" (null (ptr int)))
+(store (ptr int) (offset $"f" 8) (null (ptr int)))
+(eval (call void &"_ZNSt14_Function_baseD2Ev" $"f"))
+(scope-end $"f") (return (const int 0)))

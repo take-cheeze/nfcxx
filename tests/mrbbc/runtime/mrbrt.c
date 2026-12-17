@@ -4,6 +4,7 @@
 #include "mrbrt_internal.h"
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
+#include <unistd.h>
 #endif
 
 /* The reference counts (MRBBC_RC_COUNTING: MRBBC_RC or MRBBC_RC_VERIFY, the word layouts: value 8 or 4). Array item stores go
@@ -367,6 +368,7 @@ static int host_argc;
 static char **host_argv;
 static MV host_args = MRBBC_NIL_INIT, host_streams[3] = {MRBBC_NIL_INIT, MRBBC_NIL_INIT, MRBBC_NIL_INIT};
 static MV signal_handlers_v = MRBBC_NIL_INIT;
+static MV load_path_v = MRBBC_NIL_INIT, loaded_features_v = MRBBC_NIL_INIT;
 static MV host_env = MRBBC_NIL_INIT; /* ENV: the environment as a frozen Hash, made at its first read (host_constant) */
 static MV thread_current_v = MRBBC_NIL_INIT, thread_locals_v = MRBBC_NIL_INIT; /* Thread.current and its fiber-local variables (sys_send0) */
 static MV child_status_v = MRBBC_NIL_INIT; /* $?: the Process::Status of the last child waited for (nil before any); see "Child processes" */
@@ -526,12 +528,24 @@ static void run_at_exit(void);
 static void raise_record(const char *cls, const char *message, const MV *exception) __attribute__((noreturn));
 static void flt_seen_abort(void);
 static void uncaught_exit(const char *cls, const char *message) __attribute__((noreturn, noinline, cold));
+/* what a raise records into when no record is left to malloc (a NoMemoryError must still reach its rescue) */
+static long err_slot_frames;
+static MrbbcCallError emergency_error = {"", "", MRBBC_NIL_INIT};
+static MrbbcCallError *guard_error(RuntimeGuard *g) {
+  if (g->error != NULL) return g->error;
+  if (*g->slot == NULL) {
+    MrbbcCallError *e = malloc(sizeof *e);
+    *g->slot = e != NULL ? e : &emergency_error;
+  }
+  return *g->slot;
+}
 static void raise_record(const char *cls, const char *message, const MV *exception) {
   flt_seen_abort();
   if (runtime_guard) {
-    snprintf(runtime_guard->error->kind, sizeof runtime_guard->error->kind, "%s", cls);
-    snprintf(runtime_guard->error->message, sizeof runtime_guard->error->message, "%s", message);
-    runtime_guard->error->exception = exception != NULL ? *exception : nil_value();
+    MrbbcCallError *record = guard_error(runtime_guard);
+    snprintf(record->kind, sizeof record->kind, "%s", cls);
+    snprintf(record->message, sizeof record->message, "%s", message);
+    record->exception = exception != NULL ? *exception : nil_value();
     /* Free live temporary buffers before longjmp invalidates the stack records that own them. */
     while (runtime_guard->buffers) buf_release(runtime_guard->buffers);
     frames_close_to(runtime_guard->gc);
@@ -608,6 +622,15 @@ static void builtin_dropped(const char *dispatcher, int code) {
  * Passing the base here keeps it live until this point, so a collection in between cannot free what the derived one reads. */
 static void keep_alive(const void *p) { __asm__ volatile("" : : "g"(p) : "memory"); }
 
+/* the size class' unit, in bytes: 16, or 8 for the conservative pool (-DMRBBC_POOL_GRAN=8), whose cells then waste half as much */
+#ifndef MRBBC_POOL_GRAN
+#define MRBBC_POOL_GRAN 16
+#endif
+#define POOL_G ((size_t)MRBBC_POOL_GRAN)
+#if MRBBC_POOL_GRAN != 16 && (!MRBBC_GC_CONSERVATIVE || MRBBC_GC_WALK)
+#error "MRBBC_POOL_GRAN other than 16 is for the conservative collector's pool"
+#endif
+
 /* Memory for the objects. Under the 4-byte layout on a 64-bit host (MRBBC_VALUE 4 on x86-64), a value holds a 32-bit
  * address, so the objects come from an arena mapped below 2 GB (MAP_32BIT), with free lists by size class; everywhere else
  * they come from malloc. gc_alloc and free_object call these. */
@@ -676,10 +699,13 @@ static void raw_free(void *p, unsigned block) {
 }
 #else
 /* The small objects (the header and up to POOL_SMALL bytes, most of a program's: strings, arrays, closures, frames) come
- * from free lists by size class of 16 bytes, refilled from slabs carved off malloc'd chunks; a sweep puts them back on their
+ * from free lists by size class of POOL_G bytes, refilled from slabs carved off malloc'd chunks; a sweep puts them back on their
  * list. A malloc and a free per object were a quarter of the time of an allocating program (scripts/pathb-ir-opt.rb, see
  * docs/notes/mrbbc-pathb-speed.md). The bigger ones are malloc's (block 0). */
-#define POOL_SMALL 512
+#ifndef MRBBC_POOL_SMALL
+#define MRBBC_POOL_SMALL 512
+#endif
+#define POOL_SMALL MRBBC_POOL_SMALL
 /* the chunk: 64 KiB on a hosted system, 4 KiB on a bare-metal part (the Wio Terminal's 192 KiB SRAM also holds the fiber
  * stacks, which a 64 KiB chunk left no room for); -DMRBBC_POOL_CHUNK sets it */
 #ifndef MRBBC_POOL_CHUNK
@@ -690,7 +716,7 @@ static void raw_free(void *p, unsigned block) {
 #endif
 #endif
 #define POOL_CHUNK ((size_t)MRBBC_POOL_CHUNK)
-static void *pool_free[POOL_SMALL / 16 + 1];
+static void *pool_free[POOL_SMALL / POOL_G + 1];
 static char *pool_next, *pool_end;
 
 #if MRBBC_GC_WALK
@@ -730,8 +756,8 @@ static void *raw_alloc(size_t n, unsigned *block) {
     *block = 0;
     return base + sizeof(BigLink);
   }
-  k = (n + 15) / 16;
-  sz = k * 16;
+  k = (n + POOL_G - 1) / POOL_G;
+  sz = k * POOL_G;
   *block = (unsigned)k;
   if (pool_free[k] != NULL) {
     p = pool_free[k];
@@ -746,14 +772,14 @@ static void *raw_alloc(size_t n, unsigned *block) {
       return NULL;
     }
     /* the rest of the old chunk: free cells (kind 0, their size in block) of the sizes it holds, the biggest first */
-    while (pool_end - pool_next >= 16) {
-      size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
+    while ((size_t)(pool_end - pool_next) >= POOL_G) {
+      size_t left = (size_t)(pool_end - pool_next) / POOL_G, j = left > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : left;
       GCHdr *cell = (GCHdr *)(void *)pool_next;
       memset(cell, 0, sizeof(GCHdr));
       cell->block = (uint16_t)j;
       *(void **)((char *)cell + POOL_LINK_OFF) = pool_free[j];
       pool_free[j] = cell;
-      pool_next += j * 16;
+      pool_next += j * POOL_G;
     }
     pool_next = chunk;
     pool_end = chunk + POOL_CHUNK;
@@ -774,10 +800,10 @@ static void raw_free(void *p, unsigned block) {
 }
 #else
 #if MRBBC_GC_CONSERVATIVE
-/* POOL_BITS: the collector's test of whether a stack word is a pooled object is a bit per 16-byte granule of each chunk, set
+/* POOL_BITS: the collector's test of whether a stack word is a pooled object is a bit per POOL_G-byte granule of each chunk, set
  * where a live object's block starts, so the object set holds only the malloc'd ones (a hash slot per object took a large
  * part of a microcontroller's heap). Sorted by base. */
-typedef struct PoolChunk { uintptr_t base; uint32_t used[(POOL_CHUNK / 16 + 31) / 32]; } PoolChunk;
+typedef struct PoolChunk { uintptr_t base; uint32_t used[(POOL_CHUNK / POOL_G + 31) / 32]; } PoolChunk;
 static PoolChunk *pool_chunks;
 static size_t pool_nchunks, pool_chunk_cap;
 
@@ -822,8 +848,8 @@ static void *raw_alloc(size_t n, unsigned *block) {
     *block = 0;
     return malloc(n);
   }
-  k = (n + 15) / 16;
-  sz = k * 16;
+  k = (n + POOL_G - 1) / POOL_G;
+  sz = k * POOL_G;
   *block = (unsigned)k;
   if (pool_free[k] != NULL) {
     p = pool_free[k];
@@ -834,7 +860,7 @@ static void *raw_alloc(size_t n, unsigned *block) {
     char *chunk;
     size_t j;
     /* a bigger free cell before a new chunk: its rest goes to the list of its size */
-    for (j = k + 1; j <= POOL_SMALL / 16; j++) {
+    for (j = k + 1; j <= POOL_SMALL / POOL_G; j++) {
       if (pool_free[j] != NULL) {
         p = pool_free[j];
         pool_free[j] = *(void **)p;
@@ -852,11 +878,11 @@ static void *raw_alloc(size_t n, unsigned *block) {
     }
 #endif
     /* the rest of the old chunk goes to the free lists of the sizes it holds, the biggest first */
-    while (pool_end - pool_next >= 16) {
-      size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
+    while ((size_t)(pool_end - pool_next) >= POOL_G) {
+      size_t left = (size_t)(pool_end - pool_next) / POOL_G, j = left > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : left;
       *(void **)pool_next = pool_free[j];
       pool_free[j] = pool_next;
-      pool_next += j * 16;
+      pool_next += j * POOL_G;
     }
     pool_next = chunk;
     pool_end = chunk + POOL_CHUNK;
@@ -878,10 +904,10 @@ static void raw_free(void *p, unsigned block) {
 /* g granules at p onto the free lists, in cells of POOL_SMALL bytes at most */
 static void pool_put(char *p, size_t g) {
   while (g > 0) {
-    size_t j = g > POOL_SMALL / 16 ? POOL_SMALL / 16 : g;
+    size_t j = g > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : g;
     *(void **)p = pool_free[j];
     pool_free[j] = p;
-    p += j * 16;
+    p += j * POOL_G;
     g -= j;
   }
 }
@@ -891,12 +917,12 @@ static void pool_put(char *p, size_t g) {
  * for the big objects and the program's own buffers. Every pooled cell in use has its bit (set_insert, mrbbc_flt_lit). */
 static void pool_rebuild(void) {
   size_t i, k, out = 0;
-  for (k = 0; k <= POOL_SMALL / 16; k++) pool_free[k] = NULL;
+  for (k = 0; k <= POOL_SMALL / POOL_G; k++) pool_free[k] = NULL;
   for (i = 0; i < pool_nchunks; i++) {
     PoolChunk c = pool_chunks[i];
     char *base = (char *)c.base;
     int current = pool_end == base + POOL_CHUNK;
-    size_t limit = current ? (size_t)(pool_next - base) / 16 : POOL_CHUNK / 16, g = 0, gap = 0;
+    size_t limit = current ? (size_t)(pool_next - base) / POOL_G : POOL_CHUNK / POOL_G, g = 0, gap = 0;
     int live = 0;
     while (g < limit) {
       if (c.used[g / 32] == 0 && g % 32 == 0) {
@@ -907,16 +933,16 @@ static void pool_rebuild(void) {
         g++;
         continue;
       }
-      if (gap < g) pool_put(base + gap * 16, g - gap);
+      if (gap < g) pool_put(base + gap * POOL_G, g - gap);
       live = 1;
-      g += hdr_block((GCHdr *)(void *)(base + g * 16));
+      g += hdr_block((GCHdr *)(void *)(base + g * POOL_G));
       gap = g;
     }
     if (!live && !current) {
       free(base);
       continue;
     }
-    if (gap < limit) pool_put(base + gap * 16, limit - gap);
+    if (gap < limit) pool_put(base + gap * POOL_G, limit - gap);
     pool_chunks[out++] = c;
   }
   pool_nchunks = out;
@@ -924,7 +950,32 @@ static void pool_rebuild(void) {
 #endif
 #endif
 #endif
-
+#if defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK
+/* POOL_STATS: out[0] chunks, [1] free bytes on the lists, [2] the unused rest of the current chunk, [3] the biggest free cell,
+ * [4..9] free bytes by cell size: up to 16, 32, 64, 128, 256, 512 bytes */
+void mrbbc_pool_stats(size_t *out) {
+  size_t k;
+  void *p;
+  memset(out, 0, 12 * sizeof *out);
+  out[0] = pool_nchunks;
+  for (k = 1; k <= POOL_SMALL / POOL_G; k++) {
+    size_t n = 0, by = k * POOL_G, b = by <= 16 ? 4 : by <= 32 ? 5 : by <= 64 ? 6 : by <= 128 ? 7 : by <= 256 ? 8 : 9;
+    for (p = pool_free[k]; p != NULL; p = *(void **)p) n++;
+    out[1] += n * k * POOL_G;
+    if (n != 0 && k * POOL_G > out[3]) out[3] = k * POOL_G;
+    out[b] += n * k * POOL_G;
+  }
+  out[2] = (size_t)(pool_end - pool_next);
+}
+#else
+/* no conservative pool: nothing to report */
+void mrbbc_pool_stats(size_t *out) { memset(out, 0, 12 * sizeof *out); }
+#endif
+#if !(defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK)
+/* no conservative pool: every program block is malloc's */
+void *mrbbc_pool_native_alloc(size_t n) { (void)n; return NULL; }
+int mrbbc_pool_native_free(void *p) { (void)p; return 0; }
+#endif
 
 
 void mrbbc_int_new(MV *dst, long long i) { rc_fput(dst, int_value((int64_t)i)); }
@@ -1380,9 +1431,9 @@ static MStr *new_str_storage(long n) {
   /* a String that fits the inline buffer here, in a frame small enough for a leaf; the others in new_str_storage_big */
   size_t cap;
   if ((unsigned long)n >= MRBBC_STR_INLINE) return new_str_storage_big(n);
-  /* the inline buffer: the bytes and the NUL, rounded up to fill the allocator's 16-byte block (a one-byte String of
+  /* the inline buffer: the bytes and the NUL, rounded up to fill the allocator's block (POOL_G) (a one-byte String of
    * s[i] takes a 64-byte block, not the 96 a fixed 32-byte buffer took) */
-  cap = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)n + 1 + 15) & ~(size_t)15) - sizeof(GCHdr) - sizeof(MStr);
+  cap = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)n + 1 + POOL_G - 1) & ~(POOL_G - 1)) - sizeof(GCHdr) - sizeof(MStr);
   /* every field is set here (the inline buffer's bytes past n are never read) */
   s = gc_alloc_dirty(GC_STR, sizeof(MStr) + cap);
   s->enc = MRBBC_ENC_UTF8;
@@ -6343,9 +6394,9 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
   c->home = home;
   c->stack = 1;
   /* the owner of the caller's heap frame, which a promotion's closure keeps (as mrbbc_clo_own_top sets it) */
-  if (gc_top != NULL && gc_top->own != NULL && frame == gc_top->base) {
-    c->frame_o = gc_top->own;
-    c->home_o = gc_top->own;
+  if (gc_top != NULL && gcf_has_tail(gc_top) && GCF_TAIL(gc_top)->own != NULL && frame == gc_top->base) {
+    c->frame_o = GCF_TAIL(gc_top)->own;
+    c->home_o = GCF_TAIL(gc_top)->own;
   }
   set_obj(dst, MRBBC_BLK, c);
 }
@@ -7735,6 +7786,38 @@ void mrbbc_kernel_print(MV *argv, long argc) {
     if (mrbbc_unwinding()) return;
     fwrite(str_of(&s)->p, 1, (size_t)str_of(&s)->len, stdout);
   }
+}
+
+void mrbbc_kernel_p(MV *dst, MV *argv, long argc) {
+  long i;
+  MV roots[2];
+  MrbbcGCFrame frame;
+  if (argc == 0) {
+    rc_fput(dst, nil_value());
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = nil_value();
+  roots[1] = nil_value();
+  for (i = 1; i <= argc; i++) {
+    mrbbc_send0(&roots[0], &argv[i], MRBBC_M_INSPECT);
+    if (mrbbc_unwinding()) {
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    if (tag_of(&roots[0]) == MRBBC_STR) {
+      fwrite(str_of(&roots[0])->p, 1, (size_t)str_of(&roots[0])->len, stdout);
+      fputc('\n', stdout);
+    }
+  }
+  if (argc == 1) {
+    rc_fput(dst, argv[1]);
+  } else {
+    rc_fput(&roots[1], new_ary_value(argc));
+    for (i = 1; i <= argc; i++) mrbbc_ary_push(&roots[1], &argv[i]);
+    rc_fput(dst, roots[1]);
+  }
+  mrbbc_gc_leave(&frame);
 }
 
 static MRegex *rx_of(const MV *v) { return (MRegex *)ptr_of(v); }
@@ -13817,12 +13900,12 @@ static void loop_body(void *data) {
 
 void mrbbc_loop(MV *dst, const MV *blk) {
   LoopCall call;
-  MrbbcGCFrame frame;
+  MrbbcGCFrameFull frame;
   MrbbcCallError error;
   MClass *stop, *from;
   int id;
-  mrbbc_gc_enter(&frame, call.roots, 5);
-  mrbbc_error_roots(&frame, &error, &error);
+  mrbbc_gc_enter((MrbbcGCFrame *)&frame, call.roots, 5);
+  mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
   mv_fstore(&call.roots[0], *blk);
   call.status = 0;
   call.home = NULL;
@@ -13839,7 +13922,7 @@ void mrbbc_loop(MV *dst, const MV *blk) {
     if (id < 0) no_method("result", &call.roots[4]);
     call_user(dst, id, &call.roots[4], NULL);
   }
-  mrbbc_gc_leave(&frame);
+  mrbbc_gc_leave((MrbbcGCFrame *)&frame);
 }
 
 /* ---- catch and throw ----
@@ -13870,12 +13953,12 @@ static void catch_body(void *data) {
 void mrbbc_catch(MV *dst, const MV *tag, long n, const MV *blk) {
   CatchCall call;
   CatchRec rec;
-  MrbbcGCFrame frame;
+  MrbbcGCFrameFull frame;
   MrbbcCallError error;
   int ok;
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("LocalJumpError", "no block given");
-  mrbbc_gc_enter(&frame, call.roots, 5);
-  mrbbc_error_roots(&frame, &error, &error);
+  mrbbc_gc_enter((MrbbcGCFrame *)&frame, call.roots, 5);
+  mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
   mv_fstore(&call.roots[0], *blk);
   call.status = 0;
   call.home = NULL;
@@ -13901,7 +13984,7 @@ void mrbbc_catch(MV *dst, const MV *tag, long n, const MV *blk) {
   } else {
     mrbbc_reraise(&error);
   }
-  mrbbc_gc_leave(&frame);
+  mrbbc_gc_leave((MrbbcGCFrame *)&frame);
 }
 
 void mrbbc_throw(const MV *tag, long n, const MV *value) {
@@ -17000,7 +17083,7 @@ static void world_restore_main(MV *ret) {
   MClass *head = NULL, **tail = &head, *c;
   MIvar *gtail = NULL;
   MV *call;
-  MrbbcGCFrame frame;
+  MrbbcGCFrameFull frame;
   int k;
   r.p = restore_image;
   r.end = restore_image + restore_size;
@@ -17127,7 +17210,7 @@ static void world_restore_main(MV *ret) {
   id = (long)ri_sv(&r);
   argc = ri_len(&r, 1u << 16);
   if (r.error != NULL) world_restore_fail(r.error);
-  call = mrbbc_gc_enter_heap(&frame, argc + 2);
+  call = mrbbc_gc_enter_heap((MrbbcGCFrame *)&frame, argc + 2);
   for (i = 0; i <= argc && r.error == NULL; i++) call[i] = ri_value(&r);
   call[argc + 1] = ri_value(&r);
   if (r.error != NULL) world_restore_fail(r.error);
@@ -17140,7 +17223,7 @@ static void world_restore_main(MV *ret) {
   meth_epoch++;
   ivar_epoch++;
   mrbbc_user_call((int)id, ret, call, &call[argc + 1], argc);
-  mrbbc_gc_leave(&frame);
+  mrbbc_gc_leave((MrbbcGCFrame *)&frame);
 }
 
 /* Run the program from the world image (len bytes at image; name names it in an error): the image is restored and the entry
@@ -17547,7 +17630,7 @@ static MV dm_marker(void) {
 }
 static int is_dm_record(const MrbbcGCFrame *f) {
   MV m;
-  if (f == NULL || f->n != DM_ROOTS || dm_marker_sym < 0) return 0;
+  if (f == NULL || gcf_n(f) != DM_ROOTS || dm_marker_sym < 0) return 0;
   m = dm_marker();
   return tag_of(&f->base[1]) == MRBBC_SYM && sym_of(&f->base[1]) == sym_of(&m);
 }
@@ -22425,6 +22508,26 @@ void mrbbc_getglobal(MV *dst, const char *name) {
   int fd;
   MIvar *g;
   fd = -1;
+  if (strcmp(name, "$$") == 0) {
+#if MRBBC_LIBUV
+    rc_fput(dst, int_value(mrbbc_uv_getpid()));
+#elif defined(__unix__) || defined(__APPLE__)
+    rc_fput(dst, int_value((int64_t)getpid()));
+#else
+    rc_fput(dst, int_value(0));
+#endif
+    return;
+  }
+  if (strcmp(name, "$LOAD_PATH") == 0 || strcmp(name, "$:") == 0) {
+    if (tag_of(&load_path_v) != MRBBC_ARY) rc_fput(&load_path_v, new_ary_value(0));
+    rc_fput(dst, load_path_v);
+    return;
+  }
+  if (strcmp(name, "$LOADED_FEATURES") == 0 || strcmp(name, "$\"") == 0) {
+    if (tag_of(&loaded_features_v) != MRBBC_ARY) rc_fput(&loaded_features_v, new_ary_value(0));
+    rc_fput(dst, loaded_features_v);
+    return;
+  }
   if (name[0] == '$' && (name[1] == '0' || name[1] == 'P' || name[1] == 's')) {
     if (strcmp(name, "$0") == 0 || strcmp(name, "$PROGRAM_NAME") == 0) {
       rc_fput(dst, new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname)));
@@ -22435,6 +22538,10 @@ void mrbbc_getglobal(MV *dst, const char *name) {
   g = gvar_find(name);
   if (g != NULL) {
     rc_fput(dst, g->val);
+    return;
+  }
+  if (strcmp(name, "$VERBOSE") == 0 || strcmp(name, "$DEBUG") == 0) {
+    rc_fput(dst, bool_value(0));
     return;
   }
   if (fd < 0) {
@@ -22707,10 +22814,10 @@ static void fd_file_open(MV *dst, const MV *args, long n, const MV *blk) {
     rc_fput(dst, roots[0]);
   } else {
     FdYield y;
-    MrbbcGCFrame yframe;
+    MrbbcGCFrameFull yframe;
     MrbbcCallError error;
-    mrbbc_gc_enter(&yframe, y.roots, 5);
-    mrbbc_error_roots(&yframe, &error, &error);
+    mrbbc_gc_enter((MrbbcGCFrame *)&yframe, y.roots, 5);
+    mrbbc_error_roots((MrbbcGCFrame *)&yframe, &error, &error);
     mv_fstore(&y.roots[0], *blk);
     y.roots[1] = nil_value();  /* argv[0], the block's self slot; the file is argv[1] */
     mv_fstore(&y.roots[2], roots[0]);
@@ -22724,7 +22831,7 @@ static void fd_file_open(MV *dst, const MV *args, long n, const MV *blk) {
       fd_file_close(&roots[0]);
       mrbbc_reraise(&error);
     }
-    mrbbc_gc_leave(&yframe);
+    mrbbc_gc_leave((MrbbcGCFrame *)&yframe);
   }
   mrbbc_gc_leave(&frame);
 }
@@ -25409,9 +25516,7 @@ static inline void gc_enter_set(MrbbcGCFrame *f, MV *frame, long n) {
   f->n = n;
   f->pin = NULL;
   f->alias_owner = NULL;
-  f->own = NULL;
-  f->clo = NULL;
-  f->error = f->saved_error = NULL;
+  gcf_tail_reset(f);
 #if MRBBC_SOURCE_POSITIONS
   f->pos_file = NULL;
   f->pos_line = NULL;
@@ -25461,9 +25566,7 @@ long mrbbc_method_enter_bind(MrbbcGCFrame *f, MV *frame, const MV *argv, long ar
     f->pin = NULL;
     f->alias_owner = pending_alias_owner;
     pending_alias_owner = NULL;
-    f->own = NULL;
-    f->clo = NULL;
-    f->error = f->saved_error = NULL;
+    gcf_tail_reset(f);
 #if MRBBC_SOURCE_POSITIONS
     f->pos_file = NULL;
     f->pos_line = NULL;
@@ -25488,10 +25591,10 @@ long mrbbc_method_enter_bind4(MrbbcGCFrame *f, const MV *argv, long argc_kw, lon
 typedef char gc_frame_words[offsetof(MrbbcGCFrame, base) == sizeof(void *) && offsetof(MrbbcGCFrame, n) == 2 * sizeof(void *) &&
                                     offsetof(MrbbcGCFrame, pin) == 3 * sizeof(void *) &&
                                     offsetof(MrbbcGCFrame, alias_owner) == 4 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrame, own) == 5 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrame, clo) == 6 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrame, error) == 7 * sizeof(void *) &&
-                                    offsetof(MrbbcGCFrame, saved_error) == 8 * sizeof(void *) && sizeof(long) == sizeof(void *)
+                                    offsetof(MrbbcGCFrameFull, own) == 5 * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrameFull, clo) == 6 * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrameFull, error) == 7 * sizeof(void *) &&
+                                    offsetof(MrbbcGCFrameFull, saved_error) == 8 * sizeof(void *) && sizeof(long) == sizeof(void *)
                                 ? 1
                                 : -1];
 void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
@@ -25501,9 +25604,7 @@ void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
   f->pin = NULL;
   f->alias_owner = pending_alias_owner;
   pending_alias_owner = NULL;
-  f->own = NULL;
-  f->clo = NULL;
-  f->error = f->saved_error = NULL;
+  gcf_tail_reset(f);
 #if MRBBC_SOURCE_POSITIONS
   f->pos_file = NULL;
   f->pos_line = NULL;
@@ -25536,25 +25637,38 @@ void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *s
   error->exception = saved_error->exception = nil_value();
   error->kind[0] = error->message[0] = '\0';
   saved_error->kind[0] = saved_error->message[0] = '\0';
-  f->error = error;
-  f->saved_error = saved_error;
+  if (!gcf_has_tail(f)) gcf_tail_init(f);
+  GCF_TAIL(f)->error = error;
+  GCF_TAIL(f)->saved_error = saved_error;
+}
+
+void mrbbc_gc_tail(MrbbcGCFrame *f) { gcf_tail_init(f); }
+
+void mrbbc_error_roots_p(MrbbcGCFrame *f, MrbbcCallError **slot, MrbbcCallError **saved_slot) {
+  *slot = *saved_slot = NULL;
+  if (!gcf_has_tail(f)) gcf_tail_init(f);
+  GCF_TAIL(f)->error = (MrbbcCallError *)slot;
+  GCF_TAIL(f)->saved_error = (MrbbcCallError *)saved_slot;
+  f->n |= MRBBC_GCF_ERRSLOT;
+  err_slot_frames++;
 }
 
 MV *mrbbc_gc_enter_heap(MrbbcGCFrame *f, long n) {
   MV *fr = (MV *)mrbbc_frame_alloc(n);  /* every value nil */
   gc_enter_set(f, fr, n);
-  f->own = fr;
+  gcf_tail_init(f);
+  GCF_TAIL(f)->own = fr;
   return fr;
 }
 
 void mrbbc_clo_own_top(const MV *blk) {
   Clo *c;
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
-  if (gc_top == NULL || gc_top->own == NULL) return;
+  if (gc_top == NULL || !gcf_has_tail(gc_top) || GCF_TAIL(gc_top)->own == NULL) return;
   c = clo_of(blk);
   if (c->frame != gc_top->base) return;
-  own_store(&c->frame_o, gc_top->own);
-  own_store(&c->home_o, gc_top->own);
+  own_store(&c->frame_o, GCF_TAIL(gc_top)->own);
+  own_store(&c->home_o, GCF_TAIL(gc_top)->own);
 }
 
 void mrbbc_blk_enter(const MV *blk) {
@@ -25564,7 +25678,7 @@ void mrbbc_blk_enter(const MV *blk) {
 
 MV *mrbbc_gc_enter_block(MrbbcGCFrame *f, long n) {
   MV *fr = mrbbc_gc_enter_heap(f, n);
-  f->clo = entering_clo;
+  GCF_TAIL(f)->clo = entering_clo;
   entering_clo = NULL;
   return fr;
 }
@@ -25575,11 +25689,11 @@ void mrbbc_clo_own_nested(const MV *blk, long nd) {
   long k;
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("LocalJumpError", "unexpected yield");
   if (nd < 0 || nd + 1 > MRBBC_MAX_DEPTH) mrbbc_raise("ArgumentError", "a block's disp is out of range");
-  if (f == NULL || f->own == NULL || f->clo == NULL) return;
+  if (f == NULL || !gcf_has_tail(f) || GCF_TAIL(f)->own == NULL || GCF_TAIL(f)->clo == NULL) return;
   c = clo_of(blk);
   if (c->frame != f->base) return;
-  run = (Clo *)f->clo;
-  own_store(&c->frame_o, f->own);
+  run = (Clo *)GCF_TAIL(f)->clo;
+  own_store(&c->frame_o, GCF_TAIL(f)->own);
   own_store(&c->home_o, run->home_o);
   own_store(&c->disp_o[0], run->frame_o);
   for (k = 0; k < nd; k++) own_store(&c->disp_o[k + 1], run->disp_o[k]);
@@ -25593,24 +25707,36 @@ void mrbbc_clo_own_nested(const MV *blk, long nd) {
 #if RC_COUNT_ON
 void mrbbc_rc_leave(MrbbcGCFrame *f, long keep) {
   long k;
-  if (f->own == NULL) {
-    if (f->clo != NULL) return;
+  if (GCF_TAIL(f)->own == NULL) {
+    if (GCF_TAIL(f)->clo != NULL) return;
     keep = 0;
   }
   if (keep > f->n) keep = f->n;
   for (k = keep; k < f->n; k++) {
     rc_dec_value(f->base[k]);
-    if (f->own != NULL) f->base[k] = nil_value();
+    if (GCF_TAIL(f)->own != NULL) f->base[k] = nil_value();
   }
   f->n = keep;  /* (released once: mrbbc_gc_leave after it finds nothing left) */
 }
 #endif
+static void err_slots_free(MrbbcGCFrame *f) {
+  MrbbcCallError **a = (MrbbcCallError **)GCF_TAIL(f)->error, **b = (MrbbcCallError **)GCF_TAIL(f)->saved_error;
+  if (*a != &emergency_error) free(*a);
+  *a = NULL;
+  if (b != a) {
+    if (*b != &emergency_error) free(*b);
+    *b = NULL;
+  }
+  f->n &= ~MRBBC_GCF_ERRSLOT;
+  err_slot_frames--;
+}
 void mrbbc_gc_leave(MrbbcGCFrame *f) {
 #if RC_COUNT_ON
 #if !RC_DEFERRED_ON
-  if (f->own == NULL) mrbbc_rc_leave(f, 0);
+  if (GCF_TAIL(f)->own == NULL) mrbbc_rc_leave(f, 0);
 #endif
 #endif
+  if (f->n & MRBBC_GCF_ERRSLOT) err_slots_free(f);
   gc_top = f->prev;
 }
 int mrbbc_gc_leave_u(MrbbcGCFrame *f) {
@@ -25646,13 +25772,15 @@ void mrbbc_clo_open(const MV *blk, const MV *recv) {
   /* the record of the closure's frame (its home is the same frame): the outermost one of that base */
   for (f = gc_top; f != NULL; f = f->prev)
     if (f->base == clo_of(blk)->frame) rec = f;
-  if (rec == NULL || rec->own != NULL) return;
-  if (rec->clo == NULL) {
+  if (rec == NULL) return;
+  gcf_need_tail(rec);
+  if (GCF_TAIL(rec)->own != NULL) return;
+  if (GCF_TAIL(rec)->clo == NULL) {
     list = new_ary_value(2);
-    rec->clo = ptr_of(&list);
+    GCF_TAIL(rec)->clo = ptr_of(&list);
     open_frames++;
   } else {
-    list = ptr_value(MRBBC_ARY, rec->clo);
+    list = ptr_value(MRBBC_ARY, GCF_TAIL(rec)->clo);
   }
   mrbbc_ary_push(&list, blk);
 }
@@ -25662,10 +25790,10 @@ void mrbbc_clo_open(const MV *blk, const MV *recv) {
 static void frame_close(MrbbcGCFrame *f) {
   MV list, *heap, *base = f->base;
   long i, k;
-  if (f->clo == NULL || f->own != NULL) return;
-  heap = (MV *)mrbbc_frame_alloc(f->n);
-  memcpy(heap, base, (size_t)f->n * sizeof(MV));
-  list = ptr_value(MRBBC_ARY, f->clo);
+  if (!gcf_has_tail(f) || GCF_TAIL(f)->clo == NULL || GCF_TAIL(f)->own != NULL) return;
+  heap = (MV *)mrbbc_frame_alloc(gcf_n(f));
+  memcpy(heap, base, (size_t)gcf_n(f) * sizeof(MV));
+  list = ptr_value(MRBBC_ARY, GCF_TAIL(f)->clo);
   for (i = 0; i < ary_of(&list)->len; i++) {
     Clo *c = clo_of(&ary_of(&list)->items[i]);
     if (c->frame == base) {
@@ -25683,7 +25811,7 @@ static void frame_close(MrbbcGCFrame *f) {
       }
     }
   }
-  f->clo = NULL;
+  GCF_TAIL(f)->clo = NULL;
   open_frames--;
 }
 
@@ -25691,13 +25819,16 @@ static void frame_close(MrbbcGCFrame *f) {
  * closed first. */
 static void frames_close_to(MrbbcGCFrame *stop) {
   MrbbcGCFrame *f;
-  if (open_frames == 0) return;
-  for (f = gc_top; f != NULL && f != stop; f = f->prev) frame_close(f);
+  if (open_frames == 0 && err_slot_frames == 0) return;
+  for (f = gc_top; f != NULL && f != stop; f = f->prev) {
+    frame_close(f);
+    if (f->n & MRBBC_GCF_ERRSLOT) err_slots_free(f);
+  }
 }
 
 void mrbbc_gc_leave_open(MrbbcGCFrame *f) {
   frame_close(f);
-  gc_top = f->prev;
+  mrbbc_gc_leave(f);
 }
 void mrbbc_method_frame(MrbbcGCFrame *f) {
   if (f != NULL) f->alias_owner = pending_alias_owner;
@@ -25762,6 +25893,19 @@ void mrbbc_reraise(const MrbbcCallError *error) {
   raise_record(copy.kind, copy.message, &copy.exception);
 }
 
+/* a slot with no record is no error: no class, as an empty record's */
+void mrbbc_rescue_class_p(MV *dst, MrbbcCallError **slot) {
+  if (*slot == NULL) rc_fput(dst, nil_value());
+  else mrbbc_rescue_class(dst, *slot);
+}
+void mrbbc_reraise_p(MrbbcCallError **slot) {
+  MrbbcCallError none;
+  if (*slot != NULL) mrbbc_reraise(*slot);
+  none.kind[0] = none.message[0] = '\0';
+  none.exception = nil_value();
+  mrbbc_reraise(&none);
+}
+
 /* The ensure clause of the lowering (mrb_lower.cpp): EXCEPT loads true when the protected body raised (its error is in
  * rerr, which mrbbc_protect sets only then) and nil when the body completed; RAISEIF re-raises that error when it is set. */
 void mrbbc_ensure_flag(MV *dst, const MrbbcCallError *error) {
@@ -25812,7 +25956,7 @@ static size_t set_hash(const void *p) { return (size_t)((uintptr_t)p >> 4) * (si
 #ifdef POOL_SMALL
 /* the bit of the pooled object at p, which is in chunk c */
 static void pool_bit(PoolChunk *c, const void *p, int on) {
-  size_t g = ((uintptr_t)p - sizeof(GCHdr) - c->base) / 16;
+  size_t g = ((uintptr_t)p - sizeof(GCHdr) - c->base) / POOL_G;
   if (on) c->used[g / 32] |= (uint32_t)1 << (g % 32);
   else c->used[g / 32] &= ~((uint32_t)1 << (g % 32));
 }
@@ -25825,7 +25969,7 @@ static int set_has(const void *p) {
   PoolChunk *c = pool_chunk_of(at);
   if (c != NULL) {
     size_t off = at - c->base;
-    return off % 16 == 0 && (c->used[off / 16 / 32] >> (off / 16 % 32) & 1) != 0;
+    return off % POOL_G == 0 && (c->used[off / POOL_G / 32] >> (off / POOL_G % 32) & 1) != 0;
   }
 #endif
   if (obj_cap == 0) return 0;
@@ -25893,6 +26037,45 @@ static void set_remove(const void *p) {
     }
   }
 }
+
+#if defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
+/* POOL_NATIVE: a block for the program's own (non-object) allocation, from a free cell of the pool when malloc has none: a
+ * pool in use is mostly free cells between live objects, which malloc cannot reach. The cell is marked as a Float literal's
+ * box is (mrbbc_flt_lit): its bit keeps pool_rebuild off it, the stack bit keeps the sweep off it. */
+void *mrbbc_pool_native_alloc(size_t n) {
+  size_t k = (n + sizeof(GCHdr) + POOL_G - 1) / POOL_G, j;
+  char *p;
+  GCHdr *h;
+  if (k > POOL_SMALL / POOL_G) return NULL;
+  for (j = k; j <= POOL_SMALL / POOL_G && pool_free[j] == NULL; j++) {}
+  if (j > POOL_SMALL / POOL_G) return NULL;
+  p = pool_free[j];
+  pool_free[j] = *(void **)p;
+  if (j > k) {
+    *(void **)(p + k * POOL_G) = pool_free[j - k];
+    pool_free[j - k] = p + k * POOL_G;
+  }
+  h = (GCHdr *)(void *)p;
+  memset(h, 0, sizeof(GCHdr));
+  h->block = (uint16_t)k;
+  h->kind = GC_FLT;
+  h->size = (uint32_t)n;
+  h->marked = 1;
+  h->stack = 1;
+  set_insert(h + 1);
+  return h + 1;
+}
+
+/* 1 when p was a pool cell of mrbbc_pool_native_alloc (now free), 0 for malloc's */
+int mrbbc_pool_native_free(void *p) {
+  GCHdr *h;
+  if (pool_chunk_of((uintptr_t)p - sizeof(GCHdr)) == NULL) return 0;
+  h = HDR(p);
+  set_remove(p);
+  raw_free(h, hdr_block(h));
+  return 1;
+}
+#endif
 
 #endif
 
@@ -26494,13 +26677,14 @@ static void scan_frames(const MrbbcGCFrame *top, const MV *const *prot, int prot
 #if RC_ROOTS_ON
     rc_scope_obj = 1;  /* a frame's references are counted too (MRBBC_RC_ROOTS): the verifier checks them as edges */
 #endif
-    for (k = 0; k < f->n; k++) mark_value(&f->base[k]);
+    for (k = 0; k < gcf_n(f); k++) mark_value(&f->base[k]);
 #if RC_ROOTS_ON
     rc_scope_obj = 0;
 #endif
     if (f->pin != NULL) mark_obj(f->pin);
-    if (f->own != NULL) mark_obj(f->own);
-    if (f->clo != NULL) mark_obj(f->clo);
+    if (!gcf_has_tail(f)) continue;
+    if (GCF_TAIL(f)->own != NULL) mark_obj(GCF_TAIL(f)->own);
+    if (GCF_TAIL(f)->clo != NULL) mark_obj(GCF_TAIL(f)->clo);
   }
   for (i = 0; i < prot_n; i++) mark_value(prot[i]);
 }
@@ -26525,8 +26709,15 @@ void mrbbc_gc_mark_maybe(uintptr_t w) {
 static void mark_error_roots(const MrbbcGCFrame *top) {
   const MrbbcGCFrame *f;
   for (f = top; f != NULL; f = f->prev) {
-    if (f->error != NULL) mark_value(&f->error->exception);
-    if (f->saved_error != NULL) mark_value(&f->saved_error->exception);
+    if (!gcf_has_tail(f)) continue;
+    if (f->n & MRBBC_GCF_ERRSLOT) {
+      MrbbcCallError *e = *(MrbbcCallError **)GCF_TAIL(f)->error, *sv = *(MrbbcCallError **)GCF_TAIL(f)->saved_error;
+      if (e != NULL) mark_value(&e->exception);
+      if (sv != NULL) mark_value(&sv->exception);
+      continue;
+    }
+    if (GCF_TAIL(f)->error != NULL) mark_value(&GCF_TAIL(f)->error->exception);
+    if (GCF_TAIL(f)->saved_error != NULL) mark_value(&GCF_TAIL(f)->saved_error->exception);
   }
 }
 
@@ -26566,6 +26757,8 @@ static void mark_root_set(void) {
   mark_value(&thread_locals_v);
   mark_value(&child_status_v);
   mark_value(&signal_handlers_v);
+  mark_value(&load_path_v);
+  mark_value(&loaded_features_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
 #if RC_COUNT_ON || !MRBBC_GC_CONSERVATIVE
@@ -26725,13 +26918,13 @@ static void bits_each(void (*fn)(GCHdr *, void *), void *ctx) {
   for (i = 0; i < pool_nchunks; i++) {
     PoolChunk *c = &pool_chunks[i];
     char *base = (char *)c->base;
-    size_t limit = pool_end == base + POOL_CHUNK ? (size_t)(pool_next - base) / 16 : POOL_CHUNK / 16;
+    size_t limit = pool_end == base + POOL_CHUNK ? (size_t)(pool_next - base) / POOL_G : POOL_CHUNK / POOL_G;
     for (w = 0; w * 32 < limit; w++) {
       uint32_t bits = c->used[w];
       while (bits != 0) {
         size_t g = w * 32 + (size_t)__builtin_ctz(bits);
         bits &= bits - 1;
-        if (g < limit) fn((GCHdr *)(void *)(base + g * 16), ctx);
+        if (g < limit) fn((GCHdr *)(void *)(base + g * POOL_G), ctx);
       }
     }
   }
@@ -28113,7 +28306,7 @@ int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error) {
   return error != NULL ? run_status(entry, ret, error) : run_status_without_error(entry, ret);
 }
 
-int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
+static __attribute__((noinline)) int protect_run(void (*body)(void *), void *data, MrbbcCallError *error, MrbbcCallError **slot) {
   RuntimeGuard guard;
   RuntimeGuard *previous = runtime_guard;
   MrbbcGCFrame saved_frame, *previous_gc = gc_top;
@@ -28122,20 +28315,26 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   int previous_protect = protect_n, previous_inspect = inspect_depth, previous_eq = eq_depth;
   int previous_pending = unwind_pending, previous_break = unwind_break;
   MV *previous_home = unwind_home;
-  long previous_errinfo_n;
+  volatile long previous_errinfo_n;
 #if !RC_COUNT_ON && !MRBBC_GC_CONSERVATIVE
-  long previous_arena = rc_arena_n;
+  volatile long previous_arena = rc_arena_n;
 #endif
   int failed;
-  if (!body || !error) return 0;
-  error->kind[0] = error->message[0] = '\0';
-  error->exception = nil_value();
+  if (!body) return 0;
+  {
+    MrbbcCallError *old = error != NULL ? error : slot != NULL ? *slot : NULL;
+    if (old != NULL) {
+      old->kind[0] = old->message[0] = '\0';
+      old->exception = nil_value();
+    }
+  }
   errinfo_setup();
   mrbbc_gc_enter(&saved_frame, saved_value, 2);
   rc_fput(&saved_value[0], unwind_value);
   rc_fput(&saved_value[1], errinfo_cur);
   previous_errinfo_n = errinfo_n;
-  guard.error = error;
+  guard.error = slot != NULL ? NULL : error;
+  guard.slot = slot;
   guard.buffers = NULL;
   guard.gc = gc_top;
   runtime_guard = &guard;
@@ -28166,12 +28365,20 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
     errinfo_cur = saved_value[1];
     /* exit! in a run of mrbbc_run_status: each region inside the run passes it on at once, before its rescue or ensure code
      * runs (a fiber's outermost region, whose previous is NULL, hands it to the resume, which raises it on in the resumer) */
-    if (exit_bang && run_status_depth > 0 && previous != NULL && previous != run_status_guard &&
-        strcmp(error->kind, "SystemExit") == 0)
-      mrbbc_reraise(error);
+    MrbbcCallError *raised = slot != NULL ? *slot : error;
+    if (exit_bang && run_status_depth > 0 && previous != NULL && previous != run_status_guard && raised != NULL &&
+        strcmp(raised->kind, "SystemExit") == 0)
+      mrbbc_reraise(raised);
   }
   return !failed;
 }
+
+int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
+  if (error == NULL) return 0;
+  return protect_run(body, data, error, NULL);
+}
+
+int mrbbc_protect_p(void (*body)(void *), void *data, MrbbcCallError **slot) { return protect_run(body, data, NULL, slot); }
 
 /* ---- Fiber ----
  * Fiber.new { }, Fiber#resume, Fiber.yield (from any depth of calls), Fiber#transfer, Fiber.current and Fiber#alive?, as
@@ -28406,14 +28613,15 @@ static void *clo_open_frame(const MV *blk, MV *p) {
   if (p == NULL) return NULL;
   rec = frame_record(p);
   if (rec == NULL) return p;
-  if (rec->own != NULL) return rec->own;
-  if (rec->clo == NULL) {
+  gcf_need_tail(rec);
+  if (GCF_TAIL(rec)->own != NULL) return GCF_TAIL(rec)->own;
+  if (GCF_TAIL(rec)->clo == NULL) {
     list = new_ary_value(2);
-    rec->clo = ptr_of(&list);
+    GCF_TAIL(rec)->clo = ptr_of(&list);
     open_frames++;
   } else {
     MAry *a;
-    list = ptr_value(MRBBC_ARY, rec->clo);
+    list = ptr_value(MRBBC_ARY, GCF_TAIL(rec)->clo);
     a = ary_of(&list);
     if (a->len > 0 && ptr_of(&a->items[a->len - 1]) == ptr_of(blk)) return NULL; /* listed for another of its frames */
   }
@@ -36269,12 +36477,12 @@ static void sync_body(void *data) {
  * a break or a return out of it, a raise); the value is the block's */
 static void lock_synchronize(MV *dst, const MV *lock, const MV *blk) {
   SyncCall call;
-  MrbbcGCFrame frame;
+  MrbbcGCFrameFull frame;
   MrbbcCallError error;
   int ok;
   if (tag_of(blk) != MRBBC_BLK) mrbbc_raise("ThreadError", "must be called with a block");
-  mrbbc_gc_enter(&frame, call.roots, 5);
-  mrbbc_error_roots(&frame, &error, &error);
+  mrbbc_gc_enter((MrbbcGCFrame *)&frame, call.roots, 5);
+  mrbbc_error_roots((MrbbcGCFrame *)&frame, &error, &error);
   mv_fstore(&call.roots[0], *blk);
   mv_fstore(&call.roots[4], *lock);
   call.status = 0;
@@ -36286,7 +36494,7 @@ static void lock_synchronize(MV *dst, const MV *lock, const MV *blk) {
   if (!ok) mrbbc_reraise(&error);
   if (call.status != 0) mrbbc_unwind_release(call.status, &call.roots[3], &call.home);
   rc_fput(dst, call.roots[2]);
-  mrbbc_gc_leave(&frame);
+  mrbbc_gc_leave((MrbbcGCFrame *)&frame);
 }
 
 static int set_name_is(const char *name, const char *const *names) {
