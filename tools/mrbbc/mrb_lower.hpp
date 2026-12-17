@@ -62,6 +62,8 @@ struct LowerOptions {
   // The size of the runtime's MrbbcCallError's two buffers (MRBBC_ERROR_KIND_BYTES + MRBBC_ERROR_MESSAGE_BYTES, mrbrt.h): the
   // record a function with a rescue keeps in its frame.
   int call_error_bytes = 352;
+  // The deepest block nesting the lowering takes: the runtime's MRBBC_MAX_DEPTH, which sizes every closure.
+  long max_depth = 16;
   // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
   // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
   bool live_roots = true;
@@ -96,6 +98,11 @@ struct LowerOptions {
   // --static-const: a GETCONST of a constant the program defines at a site the lowering knows reads a slot that the site's
   // CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while the slot holds no value; word layouts only
   bool static_const = false;
+  // --closed-consts: the closed world's constants are resolved when lowering (an Integer, nil, true or false constant is inlined, a
+  // class or a value is one global its definition writes), with no lookup, no check and no cache; word layouts only
+  bool closed_consts = false;
+  std::string closed_host;    // --closed-host=FILE: the host's constants (set before RPG2k#initialize runs), read once at its start
+  std::string closed_native;  // --closed-native=FILE: the core and host constants (one per line) read once at the start of the program
   std::string static_const_only;  // --static-const-only=FILE: only the constants it lists (full names, one per line) get a slot
   std::string static_const_list;  // --static-const-list=FILE
   bool static_const_report = false;  // --static-const-report: the GETCONST sites by how statically they resolve, to stderr

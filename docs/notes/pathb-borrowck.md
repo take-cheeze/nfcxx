@@ -1838,6 +1838,49 @@ as before: the call reads only the vector's header, which no element reference r
 The same index twice in one expression (`lines[i] = f(lines[i])`) is the same element and still conflicts. An element reference alive across a call of an element source with an
 index of another shape is still `loan-conflict`: write the two indices as one variable plus constants.
 
+### Header reads
+
+`v.size()`, `v.empty()` and `v.capacity()` read the container object's header (the begin, end and capacity pointers, or a
+length and a capacity), never the element storage the header points to. A mutable element reference (`auto &x = v[i]`,
+an iterator from `begin()`) holds an exclusive loan of the whole vector, so a plain `read` argument made `v.size()` a
+`loan-conflict` while `x` was live, though no element is touched. The argument effect `(header T)` (T a struct) says
+the call reads the header only:
+
+```text
+(call-effects "size" (returns unsigned_long) (nothrow) (noescape) (closed) (args (header (struct "Vec"))))
+(system-effects "_ZNKSt6vectorI" "E4sizeEv" (returns) (nothrow) (args header))
+```
+
+At a call the argument is a read of the container's bytes, with one loan set aside: the loans that an *owned source*
+took (`(owned K KIND ...)`: `operator[]`, `at`, `front`, `back`, `data`, `begin`, as `&CALLEE#N`, recorded in
+`@owned_src_loans`). Such a loan grants the memory the container owns, which a header read does not touch; it is skipped
+in the loop over the live loans of the place (`access`, `@header_read`). Everything else is checked as for `read`:
+
+- A loan that is not an owned source's still conflicts with the read when it is exclusive: a reference to the container
+  itself (`auto &r = (v = w); v.size(); r.push_back(1);` is `loan-conflict`, `neg_header_borrowed.cpp`), a returned alias
+  `(from-arg ...)` of it.
+- Every call that may reallocate, move, free or hand out the elements is unchanged, and takes the container with `write`
+  (`push_back`, `emplace_back`, `insert`, `erase`, `resize`, `reserve`, `clear`, `assign`, `swap`, `operator=`, `append`,
+  a non-const `data()` and `begin()`): the live element reference conflicts with it whether or not a `size()` came
+  before it (`neg_header_mutators.cpp`, `neg_mutators_*.cpp`). A header read is never what ends or expires an owned
+  pointer, since it is a read.
+- A header read through an owned pointer (the inner vector of a `vector<vector<int>>`) is the usual access through that
+  loan: the loan must be live.
+- A `(header T)` is trusted at calls and is not checked against a defined function's body (refused); a function that
+  only calls `size()` gets an inferred plain `read` of its argument, so a caller holding an element reference still
+  conflicts with a call of it (conservative).
+
+Why this is sound: the checker's element model already treats the owned pointers as pointing outside the container
+object's bytes, whose reads and writes it does not track (a write through `x` is not a write of `v`'s header). The
+elements never alias the header bytes: a `std::string`'s inline buffer is in the object, but `size()`, `length()`,
+`empty()`, `capacity()` and `max_size()` read its length and capacity fields, which only the (`write`) mutators change.
+Contracts that use `(header T)`: `size`, `empty`, `capacity`, `max_size` of `std::vector`, `size`, `empty`, `max_size` of
+`std::deque`, the five of `std::string`, `size` and `empty` of `std::map`, `std::set`, `std::unordered_map` and
+`std::unordered_set` (their node count). `c_str()`, `data()`, `begin()`, `end()`, `front()`, `back()` and `operator[]`
+are not header reads: they read, or hand out, the element pointer. A new contract author states this about the function,
+as for every trusted contract. The three copies of the call-effects parser accept the same form and reject a non-struct
+`(header int)` alike (`tests/pathb-borrow/header/form_header*.ir`); the emitters read it as `read`.
+
 ### Iterators
 
 `std::vector<T>::begin()` returns a `__gnu_cxx::__normal_iterator`, a struct holding one pointer (`_M_current`) into
@@ -2780,6 +2823,32 @@ gate exit 0 for 8, 3 for 125, 1 for 1 (`lib/ast/nfcast_nodes.cpp`), timeout for 
   Sound: a flag is a guard flag only when it is stored the constants 0 and 1 and nothing else, so a known single value holds on
   every path; the other arm cannot run. Tests `members/new_by_value_arg_ok.cpp`, `new_by_value_arg_dangling.cpp` (an error in
   such a function is still reported).
+
+## CI gate
+
+The census takes about 2 hours, so CI checks only what a change touches: `scripts/pathb-borrowck-gate.sh [-t SECONDS]
+[-j JOBS] [-f FILE]... [BASE]` (default BASE `origin/main`) takes `git diff --name-only --diff-filter=ACMR BASE...HEAD`,
+keeps the first-party C++ sources (`lib/`, `tools/`, `src/` and top-level `*.cpp`, `*.cc`, `*.cxx`; not `3rd/`, `tests/`,
+`build/`), and runs them through `scripts/pathb-borrowck-census.sh` (lowered with the borrow facts, checked function by
+function in the gate view, the IR deleted at once). It prints one line per file (`PASS`, `NOTE`, `FAIL`) and, for a `FAIL`, the
+checker's diagnostics (`FNERROR` lines, or the backtrace of a crash).
+
+| census status | gate |
+| --- | --- |
+| check exit 0 (checked), 3 (a function refused: a note only) | pass |
+| check exit 1 (lifetime error), 2 (malformed IR), any other status (a crash) | **fail**, exit 1 |
+| the file does not lower (a missing header, or the front end exits 1: the census's known-unlowerable list is in the script) | note, skipped |
+| a timeout (`-t`, default 600 s per step; the checker is quadratic on huge files) | note, skipped |
+| no changed first-party file | "nothing to check", exit 0 |
+
+The `borrowck-gate` job of `.github/workflows/ci.yml` runs it on every PR the general suites run on (`full_ci`; it is in
+the `build-and-test` gate's `needs` and in `CiScope::FULL_JOBS`, so a selected run must have it succeed). It restores
+`build/pathb` as the `pathb-test` job does (and runs `scripts/setup-pathb.sh` on a miss), but only when a first-party C++ file
+changed; otherwise it ends after the diff. A PR confined to the isolated trees (`tools/ocamlbc/`, `bc2cpp/`, docs) runs no
+general suites and is not gated.
+
+Local check before pushing: `scripts/pathb-borrowck-gate.sh` (needs `build/pathb`). A deliberately dangling local
+(`int* p; { int x = 0; p = &x; } return *p;`) in a touched file fails with `main: use-after-scope: x`.
 
 ### Census of the files that use `std::optional` (before the optional layout merged)
 

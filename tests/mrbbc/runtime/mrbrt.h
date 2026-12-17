@@ -544,7 +544,9 @@ void mrbbc_apost_rest(MV *dst, const MV *src, long pre, long post);
  * of the heap; the slot clo that the lowering passes is not used. A block made by a block (mrbbc_block_nested) gets the frames of
  * its creators: outer is the creator's %3 and pdisp its disp, of nd entries; mrbbc_blk_disp is a block's disp array, and
  * mrbbc_upframe(disp, k) the frame at upvar level k+1 of a block with that disp. */
+#ifndef MRBBC_MAX_DEPTH
 #define MRBBC_MAX_DEPTH 16
+#endif
 void mrbbc_block(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home);
 void mrbbc_clo_recycle(MV *slot);
 void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, MV *home, MV *outer, const MV *pdisp,
@@ -553,8 +555,8 @@ void mrbbc_block_nested(MV *dst, void *clo, long id, const MV *self, MV *frame, 
  * caller's C frame (rec, MRBBC_BLK_REC_BYTES, not a root: the collector never marks or frees it), as mrbbc_block would fill a
  * heap one. mrbbc_blk_promote replaces such a record in *blk by a closure of the heap (owning the caller's heap frame, as
  * mrbbc_clo_own_top), for a call that may keep the block; any other block value is left as it is. */
-/* 80 pointer-sized words, as mrb_lower.cpp's blk_rec_bytes reserves */
-#define MRBBC_BLK_REC_BYTES (80 * sizeof(void *))
+/* 80 pointer-sized words at the default depth, as mrb_lower.cpp's blk_rec_bytes reserves (--max-depth is MRBBC_MAX_DEPTH) */
+#define MRBBC_BLK_REC_BYTES ((48 + 2 * MRBBC_MAX_DEPTH) * sizeof(void *))
 void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV *home);
 void mrbbc_blk_promote(MV *blk);
 int mrbbc_blk_fwd_safe(int id, const MV *recv, int kind);
@@ -1035,6 +1037,7 @@ void mrbbc_round_half(MV *dst, const MV *recv, long n, const MV *digits, const M
 /* print of the main object: each argument's to_s, no separator, no newline (or $stdout's print once the program set it;
  * argv[0] is replaced by it) */
 void mrbbc_kernel_print(MV *argv, long argc);
+void mrbbc_kernel_p(MV *dst, MV *argv, long argc);
 
 /* Writes a boolean to dst (the producer uses it for the result of a comparison). */
 void mrbbc_set_bool(MV *dst, int truth);
@@ -1073,6 +1076,13 @@ void mrbbc_run(void (*entry)(MV *ret), MV *ret);
 int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error);
 int mrbbc_run_exit_status(void);
 void mrbbc_gc_collect(void);
+/* The conservative collector's pool (MRBBC_GC_CONSERVATIVE, not the walking one): a block of n bytes from one of its free cells,
+ * for a program's allocation that malloc could not serve, or NULL; and its free (1 when p was such a block, 0 for malloc's). */
+void *mrbbc_pool_native_alloc(size_t n);
+int mrbbc_pool_native_free(void *p);
+/* The pool's free cells, for a heap probe: out[0] chunks, [1] free bytes on the lists, [2] the unused rest of the current
+ * chunk, [3] the biggest free cell, [4..9] free bytes by cell size (to 16, 32, 64, 128, 256, 512 bytes). */
+void mrbbc_pool_stats(size_t *out);
 long mrbbc_gc_count(void);
 void mrbbc_gc_set_threshold(long bytes);
 void mrbbc_gc_register(const MV *v);

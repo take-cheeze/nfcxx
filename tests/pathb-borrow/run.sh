@@ -1090,12 +1090,16 @@ for src in tests/pathb-borrow/library3/*.cpp; do
   echo "ok   $src (library contracts, third batch)"
   pass=$((pass + 1))
 done
+# Header reads (tests/pathb-borrow/header, "Header reads") run in the same two loops: a (header T) argument (size, empty, capacity of a
+# container) beside a live element reference or iterator is accepted, every call that may reallocate still conflicts, and so does a header
+# read while the container itself is borrowed; form_header*.ir are the contract form accepted, and a non-struct (header int) rejected,
+# by all three parsers.
 # Disjoint element references (docs/notes/pathb-borrowck.md, "Disjoint element references"): the (owned K KIND (index N)) and
 # (owned K KIND (elem N)) sources through the C++ frontend and the gate's effects files, and on a toy vector. In a .cpp,
 # // EXIT: is the exit status, each // DIAG: line a line the output must contain (all of them), and each // CONTRACT: line a
 # declared call-effects form appended to the module (a function that takes the vector by reference is checked against it:
 # an inferred summary of one that only passes the vector on is external, which checks nothing).
-for src in tests/pathb-borrow/elements/*.cpp; do
+for src in tests/pathb-borrow/elements/*.cpp tests/pathb-borrow/header/*.cpp; do
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   sed -n 's,^// CONTRACT: ,,p' "$src" >> "$tmp/source.ir"
   want=$(sed -n 's,^// EXIT: ,,p' "$src")
@@ -1118,7 +1122,7 @@ done
 #   form_two_consts, form_elem  indices 0 and 1, and (elem 0) against index 1: both live, checked
 #   form_same_const, form_push  the same index twice, and a push, while an element reference is live
 #   form_index_not_value, form_index_addr, form_elem_void  malformed sources: refused or rejected alike by all three parsers
-for src in tests/pathb-borrow/elements/*.ir; do
+for src in tests/pathb-borrow/elements/*.ir tests/pathb-borrow/header/*.ir; do
   want=$(head -1 "${src%.ir}.expect")
   rc=0
   scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$src" > "$tmp/out" 2>&1 || rc=$?
@@ -1130,7 +1134,7 @@ for src in tests/pathb-borrow/elements/*.ir; do
   erc=0; orc=0
   scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/it.qbe" 2> "$tmp/it.err" || erc=$?
   scripts/mrb.rb tests/mruby/oracle/pathb-qbe-emit.rb --no-prune "$src" > "$tmp/it-oracle.qbe" 2> "$tmp/it-oracle.err" || orc=$?
-  case "$src" in */form_index_not_value*|*/form_elem_void*) ewant=3 ;; */form_index_addr*) ewant=1 ;; *) ewant=0 ;; esac
+  case "$src" in */form_index_not_value*|*/form_elem_void*) ewant=3 ;; */form_index_addr*|*/form_header_scalar*) ewant=1 ;; *) ewant=0 ;; esac
   if [ "$erc" != "$ewant" ] || [ "$orc" != "$ewant" ] || ! cmp -s "$tmp/it.qbe" "$tmp/it-oracle.qbe" || ! cmp -s "$tmp/it.err" "$tmp/it-oracle.err"; then
     echo "FAIL $src: emitter exit $erc, oracle exit $orc (expected $ewant, identical output)"
     cat "$tmp/it.err" "$tmp/it-oracle.err"

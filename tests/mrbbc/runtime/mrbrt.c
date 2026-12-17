@@ -535,7 +535,7 @@ static void raise_record(const char *cls, const char *message, const MV *excepti
     /* Free live temporary buffers before longjmp invalidates the stack records that own them. */
     while (runtime_guard->buffers) buf_release(runtime_guard->buffers);
     frames_close_to(runtime_guard->gc);
-    longjmp(runtime_guard->jump, 1);
+    MRBBC_LONGJMP(runtime_guard->jump);
   }
   uncaught_exit(cls, message);
 }
@@ -608,6 +608,15 @@ static void builtin_dropped(const char *dispatcher, int code) {
  * Passing the base here keeps it live until this point, so a collection in between cannot free what the derived one reads. */
 static void keep_alive(const void *p) { __asm__ volatile("" : : "g"(p) : "memory"); }
 
+/* the size class' unit, in bytes: 16, or 8 for the conservative pool (-DMRBBC_POOL_GRAN=8), whose cells then waste half as much */
+#ifndef MRBBC_POOL_GRAN
+#define MRBBC_POOL_GRAN 16
+#endif
+#define POOL_G ((size_t)MRBBC_POOL_GRAN)
+#if MRBBC_POOL_GRAN != 16 && (!MRBBC_GC_CONSERVATIVE || MRBBC_GC_WALK)
+#error "MRBBC_POOL_GRAN other than 16 is for the conservative collector's pool"
+#endif
+
 /* Memory for the objects. Under the 4-byte layout on a 64-bit host (MRBBC_VALUE 4 on x86-64), a value holds a 32-bit
  * address, so the objects come from an arena mapped below 2 GB (MAP_32BIT), with free lists by size class; everywhere else
  * they come from malloc. gc_alloc and free_object call these. */
@@ -676,10 +685,13 @@ static void raw_free(void *p, unsigned block) {
 }
 #else
 /* The small objects (the header and up to POOL_SMALL bytes, most of a program's: strings, arrays, closures, frames) come
- * from free lists by size class of 16 bytes, refilled from slabs carved off malloc'd chunks; a sweep puts them back on their
+ * from free lists by size class of POOL_G bytes, refilled from slabs carved off malloc'd chunks; a sweep puts them back on their
  * list. A malloc and a free per object were a quarter of the time of an allocating program (scripts/pathb-ir-opt.rb, see
  * docs/notes/mrbbc-pathb-speed.md). The bigger ones are malloc's (block 0). */
-#define POOL_SMALL 512
+#ifndef MRBBC_POOL_SMALL
+#define MRBBC_POOL_SMALL 512
+#endif
+#define POOL_SMALL MRBBC_POOL_SMALL
 /* the chunk: 64 KiB on a hosted system, 4 KiB on a bare-metal part (the Wio Terminal's 192 KiB SRAM also holds the fiber
  * stacks, which a 64 KiB chunk left no room for); -DMRBBC_POOL_CHUNK sets it */
 #ifndef MRBBC_POOL_CHUNK
@@ -690,7 +702,7 @@ static void raw_free(void *p, unsigned block) {
 #endif
 #endif
 #define POOL_CHUNK ((size_t)MRBBC_POOL_CHUNK)
-static void *pool_free[POOL_SMALL / 16 + 1];
+static void *pool_free[POOL_SMALL / POOL_G + 1];
 static char *pool_next, *pool_end;
 
 #if MRBBC_GC_WALK
@@ -730,8 +742,8 @@ static void *raw_alloc(size_t n, unsigned *block) {
     *block = 0;
     return base + sizeof(BigLink);
   }
-  k = (n + 15) / 16;
-  sz = k * 16;
+  k = (n + POOL_G - 1) / POOL_G;
+  sz = k * POOL_G;
   *block = (unsigned)k;
   if (pool_free[k] != NULL) {
     p = pool_free[k];
@@ -746,14 +758,14 @@ static void *raw_alloc(size_t n, unsigned *block) {
       return NULL;
     }
     /* the rest of the old chunk: free cells (kind 0, their size in block) of the sizes it holds, the biggest first */
-    while (pool_end - pool_next >= 16) {
-      size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
+    while ((size_t)(pool_end - pool_next) >= POOL_G) {
+      size_t left = (size_t)(pool_end - pool_next) / POOL_G, j = left > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : left;
       GCHdr *cell = (GCHdr *)(void *)pool_next;
       memset(cell, 0, sizeof(GCHdr));
       cell->block = (uint16_t)j;
       *(void **)((char *)cell + POOL_LINK_OFF) = pool_free[j];
       pool_free[j] = cell;
-      pool_next += j * 16;
+      pool_next += j * POOL_G;
     }
     pool_next = chunk;
     pool_end = chunk + POOL_CHUNK;
@@ -774,10 +786,10 @@ static void raw_free(void *p, unsigned block) {
 }
 #else
 #if MRBBC_GC_CONSERVATIVE
-/* POOL_BITS: the collector's test of whether a stack word is a pooled object is a bit per 16-byte granule of each chunk, set
+/* POOL_BITS: the collector's test of whether a stack word is a pooled object is a bit per POOL_G-byte granule of each chunk, set
  * where a live object's block starts, so the object set holds only the malloc'd ones (a hash slot per object took a large
  * part of a microcontroller's heap). Sorted by base. */
-typedef struct PoolChunk { uintptr_t base; uint32_t used[(POOL_CHUNK / 16 + 31) / 32]; } PoolChunk;
+typedef struct PoolChunk { uintptr_t base; uint32_t used[(POOL_CHUNK / POOL_G + 31) / 32]; } PoolChunk;
 static PoolChunk *pool_chunks;
 static size_t pool_nchunks, pool_chunk_cap;
 
@@ -822,8 +834,8 @@ static void *raw_alloc(size_t n, unsigned *block) {
     *block = 0;
     return malloc(n);
   }
-  k = (n + 15) / 16;
-  sz = k * 16;
+  k = (n + POOL_G - 1) / POOL_G;
+  sz = k * POOL_G;
   *block = (unsigned)k;
   if (pool_free[k] != NULL) {
     p = pool_free[k];
@@ -834,7 +846,7 @@ static void *raw_alloc(size_t n, unsigned *block) {
     char *chunk;
     size_t j;
     /* a bigger free cell before a new chunk: its rest goes to the list of its size */
-    for (j = k + 1; j <= POOL_SMALL / 16; j++) {
+    for (j = k + 1; j <= POOL_SMALL / POOL_G; j++) {
       if (pool_free[j] != NULL) {
         p = pool_free[j];
         pool_free[j] = *(void **)p;
@@ -852,11 +864,11 @@ static void *raw_alloc(size_t n, unsigned *block) {
     }
 #endif
     /* the rest of the old chunk goes to the free lists of the sizes it holds, the biggest first */
-    while (pool_end - pool_next >= 16) {
-      size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
+    while ((size_t)(pool_end - pool_next) >= POOL_G) {
+      size_t left = (size_t)(pool_end - pool_next) / POOL_G, j = left > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : left;
       *(void **)pool_next = pool_free[j];
       pool_free[j] = pool_next;
-      pool_next += j * 16;
+      pool_next += j * POOL_G;
     }
     pool_next = chunk;
     pool_end = chunk + POOL_CHUNK;
@@ -878,10 +890,10 @@ static void raw_free(void *p, unsigned block) {
 /* g granules at p onto the free lists, in cells of POOL_SMALL bytes at most */
 static void pool_put(char *p, size_t g) {
   while (g > 0) {
-    size_t j = g > POOL_SMALL / 16 ? POOL_SMALL / 16 : g;
+    size_t j = g > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : g;
     *(void **)p = pool_free[j];
     pool_free[j] = p;
-    p += j * 16;
+    p += j * POOL_G;
     g -= j;
   }
 }
@@ -891,12 +903,12 @@ static void pool_put(char *p, size_t g) {
  * for the big objects and the program's own buffers. Every pooled cell in use has its bit (set_insert, mrbbc_flt_lit). */
 static void pool_rebuild(void) {
   size_t i, k, out = 0;
-  for (k = 0; k <= POOL_SMALL / 16; k++) pool_free[k] = NULL;
+  for (k = 0; k <= POOL_SMALL / POOL_G; k++) pool_free[k] = NULL;
   for (i = 0; i < pool_nchunks; i++) {
     PoolChunk c = pool_chunks[i];
     char *base = (char *)c.base;
     int current = pool_end == base + POOL_CHUNK;
-    size_t limit = current ? (size_t)(pool_next - base) / 16 : POOL_CHUNK / 16, g = 0, gap = 0;
+    size_t limit = current ? (size_t)(pool_next - base) / POOL_G : POOL_CHUNK / POOL_G, g = 0, gap = 0;
     int live = 0;
     while (g < limit) {
       if (c.used[g / 32] == 0 && g % 32 == 0) {
@@ -907,16 +919,16 @@ static void pool_rebuild(void) {
         g++;
         continue;
       }
-      if (gap < g) pool_put(base + gap * 16, g - gap);
+      if (gap < g) pool_put(base + gap * POOL_G, g - gap);
       live = 1;
-      g += hdr_block((GCHdr *)(void *)(base + g * 16));
+      g += hdr_block((GCHdr *)(void *)(base + g * POOL_G));
       gap = g;
     }
     if (!live && !current) {
       free(base);
       continue;
     }
-    if (gap < limit) pool_put(base + gap * 16, limit - gap);
+    if (gap < limit) pool_put(base + gap * POOL_G, limit - gap);
     pool_chunks[out++] = c;
   }
   pool_nchunks = out;
@@ -924,7 +936,32 @@ static void pool_rebuild(void) {
 #endif
 #endif
 #endif
-
+#if defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK
+/* POOL_STATS: out[0] chunks, [1] free bytes on the lists, [2] the unused rest of the current chunk, [3] the biggest free cell,
+ * [4..9] free bytes by cell size: up to 16, 32, 64, 128, 256, 512 bytes */
+void mrbbc_pool_stats(size_t *out) {
+  size_t k;
+  void *p;
+  memset(out, 0, 12 * sizeof *out);
+  out[0] = pool_nchunks;
+  for (k = 1; k <= POOL_SMALL / POOL_G; k++) {
+    size_t n = 0, by = k * POOL_G, b = by <= 16 ? 4 : by <= 32 ? 5 : by <= 64 ? 6 : by <= 128 ? 7 : by <= 256 ? 8 : 9;
+    for (p = pool_free[k]; p != NULL; p = *(void **)p) n++;
+    out[1] += n * k * POOL_G;
+    if (n != 0 && k * POOL_G > out[3]) out[3] = k * POOL_G;
+    out[b] += n * k * POOL_G;
+  }
+  out[2] = (size_t)(pool_end - pool_next);
+}
+#else
+/* no conservative pool: nothing to report */
+void mrbbc_pool_stats(size_t *out) { memset(out, 0, 12 * sizeof *out); }
+#endif
+#if !(defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK)
+/* no conservative pool: every program block is malloc's */
+void *mrbbc_pool_native_alloc(size_t n) { (void)n; return NULL; }
+int mrbbc_pool_native_free(void *p) { (void)p; return 0; }
+#endif
 
 
 void mrbbc_int_new(MV *dst, long long i) { rc_fput(dst, int_value((int64_t)i)); }
@@ -1373,9 +1410,9 @@ static MStr *new_str_storage(long n) {
   /* a String that fits the inline buffer here, in a frame small enough for a leaf; the others in new_str_storage_big */
   size_t cap;
   if ((unsigned long)n >= MRBBC_STR_INLINE) return new_str_storage_big(n);
-  /* the inline buffer: the bytes and the NUL, rounded up to fill the allocator's 16-byte block (a one-byte String of
+  /* the inline buffer: the bytes and the NUL, rounded up to fill the allocator's block (POOL_G) (a one-byte String of
    * s[i] takes a 64-byte block, not the 96 a fixed 32-byte buffer took) */
-  cap = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)n + 1 + 15) & ~(size_t)15) - sizeof(GCHdr) - sizeof(MStr);
+  cap = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)n + 1 + POOL_G - 1) & ~(POOL_G - 1)) - sizeof(GCHdr) - sizeof(MStr);
   /* every field is set here (the inline buffer's bytes past n are never read) */
   s = gc_alloc_dirty(GC_STR, sizeof(MStr) + cap);
   s->enc = MRBBC_ENC_UTF8;
@@ -4068,9 +4105,8 @@ static int crom_objs; /* the table's objects (frozen literals) have this runtime
 
 void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long next_off, const long *layout) {
   static const long own[] = {(long)sizeof(MAry), (long)offsetof(MAry, items), (long)sizeof(MHash), (long)offsetof(MHash, keys),
-                             (long)offsetof(MHash, vals), (long)offsetof(MHash, dflt), (long)offsetof(MHash, dflt_val),
-                             (long)offsetof(MHash, has_dflt), (long)offsetof(MHash, ident), (long)offsetof(MHash, cls),
-                             (long)offsetof(MHash, idx), (long)offsetof(MHash, idx_off), (long)offsetof(MStr, p),
+                             (long)offsetof(MHash, vals), (long)offsetof(MHash, dflt), (long)offsetof(MHash, cls),
+                             (long)offsetof(MHash, idx), (long)offsetof(MHash, fl), (long)offsetof(MStr, p),
                              (long)offsetof(MStr, enc), (long)offsetof(MStr, ascii_len), (long)offsetof(MStr, inline_buf)};
   if (stride != (long)sizeof(MConst) || val_off != (long)offsetof(MConst, val) || next_off != (long)offsetof(MConst, next))
     return;
@@ -4080,9 +4116,11 @@ void mrbbc_crom_init(const void *table, long n, long stride, long val_off, long 
   crom_objs = layout != NULL && memcmp(layout, own, sizeof own) == 0;
 }
 
-/* an item of a static object and the item of the literal it stands for: the same immediate, or a String of the same bytes,
+static int const_rom_same_obj(const MV *v, const MV *rom, int top);
+
+/* an item of a static object and the item of the literal it stands for: the same immediate, a String of the same bytes,
  * frozen as the static one is (a static String a constant holds that is not frozen is one the program never changes: the
- * lowering's const_rom_strings_kept) */
+ * lowering's const_rom_strings_kept), or an Array or Hash of such items (the lowering froze the static one: ROM_LIT) */
 static int const_rom_same_item(const MV *v, const MV *rom) {
 #if MRBBC_VALUE == 16
   return same_value(v, rom);
@@ -4093,6 +4131,8 @@ static int const_rom_same_item(const MV *v, const MV *rom) {
   if ((rom->w & 3) != 0 || rom->w <= MRBBC_W_TRUE || (v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return 0;
   r = HDR(ptr_of(rom));
   h = HDR(ptr_of(v));
+  if (r->stack && !h->stack && r->kind == h->kind && (r->kind == GC_ARY || r->kind == GC_HASH))
+    return const_rom_same_obj(v, rom, 0);
   if (!r->stack || r->kind != GC_STR || h->kind != GC_STR || h->stack || h->frozen != r->frozen) return 0;
   a = ptr_of(v);
   b = ptr_of(rom);
@@ -4100,19 +4140,20 @@ static int const_rom_same_item(const MV *v, const MV *rom) {
 #endif
 }
 
-/* Whether the static object rom (a CONST_ROM node's frozen literal) is what v is: an object of the heap of the same kind,
- * frozen as it is, with the same items or bytes. */
-static int const_rom_same(const MV *v, const MV *rom) {
+/* Whether the static object rom (a CONST_ROM node's frozen literal, or one of its items: top 0) is what v is: an object of
+ * the heap of the same kind, frozen as it is (an item of the literal need not be: the static one is), with the same items
+ * or bytes. */
+static int const_rom_same_obj(const MV *v, const MV *rom, int top) {
   const GCHdr *r, *h;
   long i;
 #if MRBBC_VALUE == 16
-  (void)v, (void)rom, (void)r, (void)h, (void)i, (void)const_rom_same_item;
+  (void)v, (void)rom, (void)r, (void)h, (void)i, (void)top, (void)const_rom_same_item;
   return 0; /* (the lowering makes no static objects without word values) */
 #else
   if (!crom_objs || (rom->w & 3) != 0 || rom->w <= MRBBC_W_TRUE || (v->w & 3) != 0 || v->w <= MRBBC_W_TRUE) return 0;
   r = HDR(ptr_of(rom));
   h = HDR(ptr_of(v));
-  if (!r->stack || h->stack || r->kind != h->kind || !h->frozen) return 0;
+  if (!r->stack || h->stack || r->kind != h->kind || (top && !h->frozen)) return 0;
   if (h->kind == GC_ARY) {
     const MAry *a = ary_of(v), *b = ptr_of(rom);
     if (a->len != b->len) return 0;
@@ -4122,9 +4163,9 @@ static int const_rom_same(const MV *v, const MV *rom) {
   }
   if (h->kind == GC_HASH) {
     const MHash *a = ptr_of(v), *b = ptr_of(rom);
-    if (a->len != b->len || a->has_dflt || a->ident || a->cls != NULL || tag_of(&a->dflt) != MRBBC_NIL) return 0;
+    if (a->len != b->len || a->fl.has_dflt || a->fl.ident || a->cls != NULL || tag_of(&a->dflt) != MRBBC_NIL) return 0;
     for (i = 0; i < a->len; i++)
-      if (!same_value(&a->keys[i], &b->keys[i]) || !const_rom_same_item(&a->vals[i], &b->vals[i])) return 0;
+      if (!const_rom_same_item(&a->keys[i], &b->keys[i]) || !const_rom_same_item(&a->vals[i], &b->vals[i])) return 0;
     return 1;
   }
   if (h->kind == GC_STR) {
@@ -4134,6 +4175,7 @@ static int const_rom_same(const MV *v, const MV *rom) {
   return 0;
 #endif
 }
+static int const_rom_same(const MV *v, const MV *rom) { return const_rom_same_obj(v, rom, 1); }
 
 /* Links node k of the table as a constant of c when it is the constant the set makes: its name is the static symbol it
  * names, val is its value, and c's list has the static nodes it follows (none of its name, the lowering's chain says) after
@@ -5321,9 +5363,8 @@ static void hash_init(const MV *hash, const MV *argv, long argc, long kw) {
     mrbbc_raise("ArgumentError", msg);
   }
   check_mutable(hash);
-  rc_set_item(&hash_of(hash)->dflt, nil_value());
-  rc_set_item(&hash_of(hash)->dflt_val, given == 1 ? argv[0] : nil_value());
-  hash_of(hash)->has_dflt = given == 1;
+  rc_set_item(&hash_of(hash)->dflt, given == 1 ? argv[0] : nil_value());
+  hash_of(hash)->fl.has_dflt = given == 1;
 }
 
 void mrbbc_alloc(MV *dst, const MV *cls) {
@@ -7624,6 +7665,38 @@ void mrbbc_kernel_print(MV *argv, long argc) {
   }
 }
 
+void mrbbc_kernel_p(MV *dst, MV *argv, long argc) {
+  long i;
+  MV roots[2];
+  MrbbcGCFrame frame;
+  if (argc == 0) {
+    rc_fput(dst, nil_value());
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = nil_value();
+  roots[1] = nil_value();
+  for (i = 1; i <= argc; i++) {
+    mrbbc_send0(&roots[0], &argv[i], MRBBC_M_INSPECT);
+    if (mrbbc_unwinding()) {
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    if (tag_of(&roots[0]) == MRBBC_STR) {
+      fwrite(str_of(&roots[0])->p, 1, (size_t)str_of(&roots[0])->len, stdout);
+      fputc('\n', stdout);
+    }
+  }
+  if (argc == 1) {
+    rc_fput(dst, argv[1]);
+  } else {
+    rc_fput(&roots[1], new_ary_value(argc));
+    for (i = 1; i <= argc; i++) mrbbc_ary_push(&roots[1], &argv[i]);
+    rc_fput(dst, roots[1]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
 static MRegex *rx_of(const MV *v) { return (MRegex *)ptr_of(v); }
 static MMatch *match_of(const MV *v) { return (MMatch *)ptr_of(v); }
 
@@ -8481,13 +8554,13 @@ static void hash_dirty(MHash *h) {
   free(h->idx);
   h->idx = NULL;
   h->idx_cap = h->idx_n = 0;
-  h->idx_off = 0;
+  h->fl.idx_off = 0;
 }
 
 /* index keys[idx_n, len): 0 when a key has no code (the index is then off) */
 static int hash_index_sync(MHash *h) {
   long k;
-  if (h->idx_off) return 0;
+  if (h->fl.idx_off) return 0;
   if (h->idx_n == h->len && h->idx) return 1;
   if (h->idx_cap < 2 * h->len) {
     /* at most half full; rebuilt from the first key at twice the size */
@@ -8504,7 +8577,7 @@ static int hash_index_sync(MHash *h) {
     size_t m = (size_t)h->idx_cap - 1, i;
     if (!key_code(&h->keys[k], &c, 0)) {
       hash_dirty(h);
-      h->idx_off = 1;
+      h->fl.idx_off = 1;
       return 0;
     }
     for (i = (size_t)c & m; h->idx[i] != 0; i = (i + 1) & m) {}
@@ -8517,7 +8590,7 @@ static int hash_index_sync(MHash *h) {
 static long hash_index_linear(const MHash *h, const MV *key);
 RT_SHARED long hash_index(const MHash *ch, const MV *key) {
   MHash *h = (MHash *)ch;
-  if (!h->ident && h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
+  if (!h->fl.ident && h->len >= HASH_INDEX_MIN && hash_index_sync(h)) {
     uint64_t c;
     size_t m = (size_t)h->idx_cap - 1, i;
     /* a key with no code equals none of the keys, which all have one */
@@ -8533,7 +8606,7 @@ RT_SHARED long hash_index(const MHash *ch, const MV *key) {
 
 static long hash_index_linear(const MHash *h, const MV *key) {
   long k;
-  if (h->ident) {
+  if (h->fl.ident) {
     for (k = 0; k < h->len; k++) {
       if (same_value(&h->keys[k], key)) return k;
     }
@@ -8637,8 +8710,7 @@ void mrbbc_hash_new(MV *dst, long cap) {
   MV v;
   h->len = 0;
   h->dflt = nil_value();
-  h->dflt_val = nil_value();
-  h->has_dflt = 0;
+  h->fl.has_dflt = 0;
   h->cap = cap > 0 ? cap : 0;
   /* HASH_EMPTY: a hash of no room has no key and value arrays; hash_grow makes them at the first store. */
   if (h->cap > 0) {
@@ -8686,7 +8758,7 @@ void mrbbc_hash_set(MV *hash, const MV *key, const MV *value) {
   if (k < 0) {
     /* mruby snapshots a String key. Mutating the caller's alias must not rename an entry. A
      * compare_by_identity hash keeps the very key, as both Rubies do. */
-    if (tag_of(&roots[1]) == MRBBC_STR && !value_frozen(&roots[1]) && !h->ident) {
+    if (tag_of(&roots[1]) == MRBBC_STR && !value_frozen(&roots[1]) && !h->fl.ident) {
       rc_fput(&roots[3], new_str_enc(str_of(&roots[1])->enc, str_of(&roots[1])->p, str_of(&roots[1])->len));
       HDR(ptr_of(&roots[3]))->frozen = 1;
     } else mv_fstore(&roots[3], roots[1]);
@@ -11248,7 +11320,7 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
       rc_fput(dst, h->vals[k]);
       return;
     }
-    if (!h->has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
+    if (!h->fl.has_dflt && tag_of(&h->dflt) != MRBBC_BLK) {
       rc_fput(dst, nil_value());
       return;
     }
@@ -11294,12 +11366,12 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
   if (tag_of(recv) == MRBBC_HASH) {
     const MHash *h = hash_of(recv);
     long k = hash_index(h, idx);
-    if (k < 0 && tag_of(&h->dflt) == MRBBC_BLK) {
+    if (k < 0 && !h->fl.has_dflt && tag_of(&h->dflt) == MRBBC_BLK) {
       hash_default(dst, recv, idx);
       return;
     }
-    if (k < 0 && h->has_dflt) {
-      rc_fput(dst, h->dflt_val);
+    if (k < 0 && h->fl.has_dflt) {
+      rc_fput(dst, h->dflt);
       return;
     }
     rc_fput(dst, k < 0 ? r : h->vals[k]);
@@ -12777,8 +12849,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         n = gc_alloc(GC_HASH, sizeof *n);
         n->len = h->len;
         rc_push_item(&n->dflt, h->dflt);
-        rc_push_item(&n->dflt_val, h->dflt_val);
-        n->has_dflt = h->has_dflt;
+        n->fl.has_dflt = h->fl.has_dflt;
         n->cls = h->cls;
         n->cap = h->len;
         n->keys = alloc(sizeof(MV) * (size_t)(h->len ? h->len : 1));
@@ -15911,11 +15982,15 @@ static void wi_record(WImg *w, WBuf *out, long k) {
         kind = WI_K_HASH;
         wb_byte(&b, flags);
         wb_uv(&b, (uint64_t)hs->len);
-        wb_byte(&b, hs->ident);
-        wb_byte(&b, hs->has_dflt);
+        wb_byte(&b, hs->fl.ident);
+        wb_byte(&b, hs->fl.has_dflt);
         wi_ref(w, &b, hs->cls);
-        wi_value(w, &b, &hs->dflt);
-        wi_value(w, &b, &hs->dflt_val);
+        {
+          /* the format keeps the default proc and the default value apart */
+          const MV nil = nil_value();
+          wi_value(w, &b, hs->fl.has_dflt ? &nil : &hs->dflt);
+          wi_value(w, &b, hs->fl.has_dflt ? &hs->dflt : &nil);
+        }
         for (j = 0; j < hs->len; j++) {
           wi_value(w, &b, &hs->keys[j]);
           wi_value(w, &b, &hs->vals[j]);
@@ -16640,11 +16715,13 @@ static void ri_fill(RImg *r, int kind, long k) {
       long n, j;
       flags = ri_byte(r);
       n = (long)ri_uv(r);
-      h->ident = ri_byte(r);
-      h->has_dflt = ri_byte(r);
+      h->fl.ident = ri_byte(r);
+      h->fl.has_dflt = ri_byte(r);
       h->cls = ri_cls(r);
-      rc_push_item(&h->dflt, ri_value(r));
-      rc_push_item(&h->dflt_val, ri_value(r));
+      {
+        const MV dp = ri_value(r), dv = ri_value(r);
+        rc_push_item(&h->dflt, h->fl.has_dflt ? dv : dp);
+      }
       for (j = 0; j < n && r->error == NULL; j++) {
         rc_push_item(&h->keys[j], ri_value(r));
         rc_push_item(&h->vals[j], ri_value(r));
@@ -20343,8 +20420,8 @@ void mrbbc_hash_new_dflt(MV *dst, const MV *cls, const MV *val) {
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], *val);
   mrbbc_hash_new(&roots[1], 0);
-  rc_set_item(&hash_of(&roots[1])->dflt_val, roots[0]);
-  hash_of(&roots[1])->has_dflt = 1;
+  rc_set_item(&hash_of(&roots[1])->dflt, roots[0]);
+  hash_of(&roots[1])->fl.has_dflt = 1;
   rc_fput(dst, roots[1]);
   mrbbc_gc_leave(&frame);
 }
@@ -21035,8 +21112,7 @@ void mrbbc_hash_merge_blk(MV *dst, const MV *recv, const MV *other, const MV *bl
   } else {
     mrbbc_hash_new(&roots[2], hash_of(&roots[0])->len);
     rc_set_item(&hash_of(&roots[2])->dflt, hash_of(&roots[0])->dflt);
-    rc_set_item(&hash_of(&roots[2])->dflt_val, hash_of(&roots[0])->dflt_val);
-    hash_of(&roots[2])->has_dflt = hash_of(&roots[0])->has_dflt;
+    hash_of(&roots[2])->fl.has_dflt = hash_of(&roots[0])->fl.has_dflt;
     hash_of(&roots[2])->cls = hash_of(&roots[0])->cls;
     for (i = 0; i < hash_of(&roots[0])->len; i++) {
       rc_push_item(&roots[5], hash_of(&roots[0])->keys[i]);
@@ -21083,8 +21159,7 @@ void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other) {
   rc_fput(&roots[1], *other);
   mrbbc_hash_new(&roots[2], hash_of(&roots[0])->len);
   rc_set_item(&hash_of(&roots[2])->dflt, hash_of(&roots[0])->dflt);
-  rc_set_item(&hash_of(&roots[2])->dflt_val, hash_of(&roots[0])->dflt_val);
-  hash_of(&roots[2])->has_dflt = hash_of(&roots[0])->has_dflt;
+  hash_of(&roots[2])->fl.has_dflt = hash_of(&roots[0])->fl.has_dflt;
   hash_of(&roots[2])->cls = hash_of(&roots[0])->cls;  /* a subclass's merge is of the subclass, as dup's */
   for (i = 0; i < hash_of(&roots[0])->len; i++) {
     rc_fput(&roots[3], hash_of(&roots[0])->keys[i]);
@@ -25597,7 +25672,7 @@ static size_t set_hash(const void *p) { return (size_t)((uintptr_t)p >> 4) * (si
 #ifdef POOL_SMALL
 /* the bit of the pooled object at p, which is in chunk c */
 static void pool_bit(PoolChunk *c, const void *p, int on) {
-  size_t g = ((uintptr_t)p - sizeof(GCHdr) - c->base) / 16;
+  size_t g = ((uintptr_t)p - sizeof(GCHdr) - c->base) / POOL_G;
   if (on) c->used[g / 32] |= (uint32_t)1 << (g % 32);
   else c->used[g / 32] &= ~((uint32_t)1 << (g % 32));
 }
@@ -25610,7 +25685,7 @@ static int set_has(const void *p) {
   PoolChunk *c = pool_chunk_of(at);
   if (c != NULL) {
     size_t off = at - c->base;
-    return off % 16 == 0 && (c->used[off / 16 / 32] >> (off / 16 % 32) & 1) != 0;
+    return off % POOL_G == 0 && (c->used[off / POOL_G / 32] >> (off / POOL_G % 32) & 1) != 0;
   }
 #endif
   if (obj_cap == 0) return 0;
@@ -25678,6 +25753,45 @@ static void set_remove(const void *p) {
     }
   }
 }
+
+#if defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
+/* POOL_NATIVE: a block for the program's own (non-object) allocation, from a free cell of the pool when malloc has none: a
+ * pool in use is mostly free cells between live objects, which malloc cannot reach. The cell is marked as a Float literal's
+ * box is (mrbbc_flt_lit): its bit keeps pool_rebuild off it, the stack bit keeps the sweep off it. */
+void *mrbbc_pool_native_alloc(size_t n) {
+  size_t k = (n + sizeof(GCHdr) + POOL_G - 1) / POOL_G, j;
+  char *p;
+  GCHdr *h;
+  if (k > POOL_SMALL / POOL_G) return NULL;
+  for (j = k; j <= POOL_SMALL / POOL_G && pool_free[j] == NULL; j++) {}
+  if (j > POOL_SMALL / POOL_G) return NULL;
+  p = pool_free[j];
+  pool_free[j] = *(void **)p;
+  if (j > k) {
+    *(void **)(p + k * POOL_G) = pool_free[j - k];
+    pool_free[j - k] = p + k * POOL_G;
+  }
+  h = (GCHdr *)(void *)p;
+  memset(h, 0, sizeof(GCHdr));
+  h->block = (uint16_t)k;
+  h->kind = GC_FLT;
+  h->size = (uint32_t)n;
+  h->marked = 1;
+  h->stack = 1;
+  set_insert(h + 1);
+  return h + 1;
+}
+
+/* 1 when p was a pool cell of mrbbc_pool_native_alloc (now free), 0 for malloc's */
+int mrbbc_pool_native_free(void *p) {
+  GCHdr *h;
+  if (pool_chunk_of((uintptr_t)p - sizeof(GCHdr)) == NULL) return 0;
+  h = HDR(p);
+  set_remove(p);
+  raw_free(h, hdr_block(h));
+  return 1;
+}
+#endif
 
 #endif
 
@@ -26041,7 +26155,6 @@ static void traverse(const void *p) {
       const MHash *h = p;
       long k;
       mark_value(&h->dflt);
-      mark_value(&h->dflt_val);
 #if RC_VERIFY_ON
       rc_scope_obj = 0;  /* the class is not counted: the default, the keys and the values are */
 #endif
@@ -26229,6 +26342,12 @@ MRBBC_NO_ASAN static void scan_range(uintptr_t lo, uintptr_t hi) {
  * is found too. */
 static void *fiber_stack_hi(void);
 MRBBC_NO_ASAN static void scan_c_stack(void) {
+#if MRBBC_BUILTIN_SETJMP
+  volatile int here = 0;
+  uintptr_t lo;
+  __builtin_unwind_init();
+  lo = (uintptr_t)&here;
+#else
   jmp_buf regs;
   volatile int here = 0;
   uintptr_t lo;
@@ -26236,6 +26355,7 @@ MRBBC_NO_ASAN static void scan_c_stack(void) {
   setjmp(regs);
   lo = (uintptr_t)&here;
   if ((uintptr_t)&regs < lo) lo = (uintptr_t)&regs;
+#endif
   scan_range(lo, (uintptr_t)fiber_stack_hi());
   (void)here;
 }
@@ -26504,13 +26624,13 @@ static void bits_each(void (*fn)(GCHdr *, void *), void *ctx) {
   for (i = 0; i < pool_nchunks; i++) {
     PoolChunk *c = &pool_chunks[i];
     char *base = (char *)c->base;
-    size_t limit = pool_end == base + POOL_CHUNK ? (size_t)(pool_next - base) / 16 : POOL_CHUNK / 16;
+    size_t limit = pool_end == base + POOL_CHUNK ? (size_t)(pool_next - base) / POOL_G : POOL_CHUNK / POOL_G;
     for (w = 0; w * 32 < limit; w++) {
       uint32_t bits = c->used[w];
       while (bits != 0) {
         size_t g = w * 32 + (size_t)__builtin_ctz(bits);
         bits &= bits - 1;
-        if (g < limit) fn((GCHdr *)(void *)(base + g * 16), ctx);
+        if (g < limit) fn((GCHdr *)(void *)(base + g * POOL_G), ctx);
       }
     }
   }
@@ -26749,7 +26869,6 @@ static void rc_free_one(GCHdr *h, void *p) {
         rc_dec_value(hs->vals[k]);
       }
       rc_dec_value(hs->dflt);
-      rc_dec_value(hs->dflt_val);
       break;
     }
     case GC_OBJ: {
@@ -27056,7 +27175,6 @@ static void cyc_children(const void *p) {
         cyc_edge(&((const MHash *)p)->vals[k], "{}");
       }
       cyc_edge(&((const MHash *)p)->dflt, "default");
-      cyc_edge(&((const MHash *)p)->dflt_val, "default");
       break;
     case GC_VEC: {
       size_t i, n = HDR(p)->size / sizeof(MV);
@@ -27920,7 +28038,7 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   guard.buffers = NULL;
   guard.gc = gc_top;
   runtime_guard = &guard;
-  failed = setjmp(guard.jump);
+  failed = MRBBC_SETJMP(guard.jump);
   if (!failed) {
     body(data);
     while (guard.buffers) buf_release(guard.buffers);
@@ -29243,7 +29361,7 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       /* Hash#compare_by_identity: the receiver, whose keys are compared by identity from now on (its existing keys stay) */
       if (tag_of(recv) != MRBBC_HASH) no_method("compare_by_identity", recv);
       check_mutable(recv);
-      hash_of(recv)->ident = 1;
+      hash_of(recv)->fl.ident = 1;
       hash_dirty(hash_of(recv));
       rc_fput(dst, *recv);
       return;
@@ -29736,9 +29854,8 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
     case MRBBC_S1_HASH_DEFAULT_EQ: {
       if (tag_of(recv) != MRBBC_HASH) no_method("default=", recv);
       check_mutable(recv);
-      rc_set_item(&hash_of(recv)->dflt, nil_value());
-      rc_set_item(&hash_of(recv)->dflt_val, *arg);
-      hash_of(recv)->has_dflt = 1;
+      rc_set_item(&hash_of(recv)->dflt, *arg);
+      hash_of(recv)->fl.has_dflt = 1;
       rc_fput(dst, *arg);
       return;
     }
@@ -29753,8 +29870,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
       }
       check_mutable(recv);
       rc_set_item(&hash_of(recv)->dflt, *arg);
-      rc_set_item(&hash_of(recv)->dflt_val, nil_value());
-      hash_of(recv)->has_dflt = 0;
+      hash_of(recv)->fl.has_dflt = 0;
       rc_fput(dst, *arg);
       return;
     }
