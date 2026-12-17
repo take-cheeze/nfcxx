@@ -7628,6 +7628,38 @@ void mrbbc_kernel_print(MV *argv, long argc) {
   }
 }
 
+void mrbbc_kernel_p(MV *dst, MV *argv, long argc) {
+  long i;
+  MV roots[2];
+  MrbbcGCFrame frame;
+  if (argc == 0) {
+    rc_fput(dst, nil_value());
+    return;
+  }
+  mrbbc_gc_enter(&frame, roots, 2);
+  roots[0] = nil_value();
+  roots[1] = nil_value();
+  for (i = 1; i <= argc; i++) {
+    mrbbc_send0(&roots[0], &argv[i], MRBBC_M_INSPECT);
+    if (mrbbc_unwinding()) {
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    if (tag_of(&roots[0]) == MRBBC_STR) {
+      fwrite(str_of(&roots[0])->p, 1, (size_t)str_of(&roots[0])->len, stdout);
+      fputc('\n', stdout);
+    }
+  }
+  if (argc == 1) {
+    rc_fput(dst, argv[1]);
+  } else {
+    rc_fput(&roots[1], new_ary_value(argc));
+    for (i = 1; i <= argc; i++) mrbbc_ary_push(&roots[1], &argv[i]);
+    rc_fput(dst, roots[1]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
 static MRegex *rx_of(const MV *v) { return (MRegex *)ptr_of(v); }
 static MMatch *match_of(const MV *v) { return (MMatch *)ptr_of(v); }
 
