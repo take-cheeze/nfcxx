@@ -238,6 +238,50 @@ static void owned_frames(void) {
   mrbbc_gc_leave(&gf);
 }
 
+/* The error slots of a rescue on a split-record target (mrbbc_protect_p): a raise gives the slot a record, the frame's exit
+ * frees it, and so does a raise that passes the frame. */
+static void slot_raises(void *data) {
+  (void)data;
+  mrbbc_raise("ArgumentError", "boom");
+}
+static void slot_quiet(void *data) { (void)data; }
+static void slot_inner(void *data) {
+  MV fr[1];
+  MrbbcGCFrameFull gf;
+  MrbbcCallError *slot = NULL;
+  (void)data;
+  mrbbc_gc_enter((MrbbcGCFrame *)&gf, fr, 1);
+  mrbbc_error_roots_p((MrbbcGCFrame *)&gf, &slot, &slot);
+  check(mrbbc_protect_p(slot_raises, NULL, &slot) == 0 && slot != NULL, "the inner raise gave its slot a record", 0);
+  mrbbc_reraise_p(&slot); /* leaves the frame: the record is freed with it */
+}
+static void error_slots(void) {
+  MV fr[2];
+  MrbbcGCFrameFull gf;
+  MrbbcGCFrameFull outer;
+  MrbbcCallError *slot = NULL, *first;
+  mrbbc_gc_enter((MrbbcGCFrame *)&gf, fr, 2);
+  mrbbc_error_roots_p((MrbbcGCFrame *)&gf, &slot, &slot);
+  check(mrbbc_protect_p(slot_quiet, NULL, &slot) == 1 && slot == NULL, "a body that does not raise leaves no record", 0);
+  check(mrbbc_protect_p(slot_raises, NULL, &slot) == 0 && slot != NULL && strcmp(slot->kind, "ArgumentError") == 0 &&
+            strcmp(slot->message, "boom") == 0,
+        "a raise gives the slot its record", 0);
+  first = slot;
+  mrbbc_rescue_class_p(&fr[0], &slot);
+  check(mrbbc_protect_p(slot_raises, NULL, &slot) == 0 && slot == first, "a second raise reuses the record", 0);
+  /* a raise out of a frame with a slot, to the protect around it */
+  {
+    MrbbcCallError *outer_slot = NULL;
+    mrbbc_gc_enter((MrbbcGCFrame *)&outer, fr, 2);
+    mrbbc_error_roots_p((MrbbcGCFrame *)&outer, &outer_slot, &outer_slot);
+    check(mrbbc_protect_p(slot_inner, NULL, &outer_slot) == 0 && outer_slot != NULL &&
+              strcmp(outer_slot->kind, "ArgumentError") == 0,
+          "a raise past a frame with a slot reaches the protect", 0);
+    mrbbc_gc_leave((MrbbcGCFrame *)&outer);
+  }
+  mrbbc_gc_leave((MrbbcGCFrame *)&gf);
+}
+
 #if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
 /* The conservative pool returns a chunk whose cells are all free to malloc after a collection: a burst of small objects
  * grows the malloc'd bytes, and once only the first tenth survives the heap falls back toward the survivors, which still read
@@ -304,6 +348,49 @@ static void pool_release(void) {
   mrbbc_gc_set_threshold(0);
   mrbbc_gc_leave(&gf);
 }
+
+/* POOL_NATIVE: a program's own block carved from a free pool cell survives collections until freed, and a malloc'd pointer
+ * is not the pool's */
+static void pool_native(void) {
+  MV fr[2];
+  MrbbcGCFrame gf;
+  unsigned char *blocks[64];
+  int i, served = 0, whole_n = 0, freed_n = 0;
+  void *plain = malloc(32);
+  mrbbc_gc_enter(&gf, fr, 2);
+  mrbbc_gc_set_threshold(1L << 30);
+  mrbbc_ary_new(&fr[0], 0);
+  mrbbc_ary_new(&fr[1], 0);
+  fill_strings(&fr[0], &fr[1], 4000);
+  scrub_stack();
+  mrbbc_ary_new(&fr[0], 0); /* the nine in ten that nothing holds: free cells between the survivors */
+  mrbbc_gc_collect();
+  for (i = 0; i < 64; i++) {
+    blocks[i] = mrbbc_pool_native_alloc(40 + (size_t)i * 4);
+    if (blocks[i] != NULL) {
+      memset(blocks[i], i + 1, 40 + (size_t)i * 4);
+      served++;
+    }
+  }
+  check(served >= 8, "free pool cells serve small program blocks", served);
+  mrbbc_gc_collect();
+  mrbbc_gc_collect();
+  for (i = 0; i < 64; i++) {
+    size_t j, n = 40 + (size_t)i * 4;
+    int whole = blocks[i] != NULL;
+    for (j = 0; whole && j < n; j++) whole = blocks[i][j] == i + 1;
+    whole_n += whole;
+  }
+  check(whole_n == served, "the blocks survive collections whole", whole_n);
+  for (i = 0; i < 64; i++) freed_n += blocks[i] != NULL && mrbbc_pool_native_free(blocks[i]);
+  check(freed_n == served, "each block is the pool's to free", freed_n);
+  check(mrbbc_pool_native_free(plain) == 0, "a malloc'd block is not the pool's", 0);
+  free(plain);
+  check(mrbbc_pool_native_alloc(100000) == NULL, "a block past the pool's cells is refused", 0);
+  mrbbc_gc_collect();
+  mrbbc_gc_set_threshold(0);
+  mrbbc_gc_leave(&gf);
+}
 #endif
 
 static void body(MV *ret) {
@@ -312,6 +399,7 @@ static void body(MV *ret) {
   long i, before, after, peak = 0;
 
   (void)ret;
+  error_slots();
   mrbbc_gc_enter(&gf, fr, 10);
   /* 1. The garbage of a loop is counted until a collection, and the collection sweeps it. The last string and array stay
    * reachable from the locals. */
@@ -430,6 +518,7 @@ static void body(MV *ret) {
   ivar_static_order();
 #if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
   pool_release();
+  pool_native();
 #endif
 
 #if !MRBBC_GC_CONSERVATIVE && !(defined(MRBBC_RC_COUNTING) && MRBBC_RC_COUNTING)

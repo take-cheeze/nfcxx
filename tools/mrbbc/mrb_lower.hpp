@@ -64,6 +64,9 @@ struct LowerOptions {
   int call_error_bytes = 352;
   // The deepest block nesting the lowering takes: the runtime's MRBBC_MAX_DEPTH, which sizes every closure.
   long max_depth = 16;
+  // A frame record is five words unless the frame has a heap frame, an open closure list or a rescue (the runtime's MRBBC_GC_SPLIT);
+  // needs no_rt_direct.
+  bool gc_split = false;
   // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
   // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
   bool live_roots = true;
