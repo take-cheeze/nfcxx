@@ -164,22 +164,24 @@ if opt[:compile]
   tot = Hash.new(0)
   puts format("%-44s %6s %7s %5s %7s %8s %6s", "file", "chains", "merges", "open", "chained", "renamed", "zeroed")
   ARGV.each do |f|
-    text = nil
+    text = nil; dump = false
     if f.end_with?(".s", ".S")
       text = File.read(f)
     else
+      # compile to an object and read the disassembly: every compiler has -c, and not every one has -S (nfcxx has not)
       Dir.mktmpdir("probes-cc") do |d|
-        out = File.join(d, "out.s")
-        o, st = Open3.capture2e("#{cxx} #{opt[:cxxflags]} -S -o #{out} #{f}")
-        if st.success? && File.exist?(out)
-          text = File.read(out)
+        obj = f.end_with?(".o") ? f : File.join(d, "out.o")
+        o, st = f.end_with?(".o") ? ["", Struct.new(:success?).new(true)] : Open3.capture2e("#{cxx} #{opt[:cxxflags]} -c -o #{obj} #{f}")
+        if st.success? && File.exist?(obj)
+          text, st2 = Open3.capture2e("objdump", "-d", "--no-show-raw-insn", obj)
+          if st2.success? then dump = true else text = nil; puts format("%-44s objdump failed", f) end
         else
           puts format("%-44s compile failed: %s", f, o.lines.first.to_s.strip)
         end
       end
     end
     next unless text
-    findings, = AsmScan.scan(text)
+    findings, = AsmScan.scan(text, objdump: dump)
     s = AsmScan.summarize(findings)
     puts format("%-44s %6d %7d %5d %7d %8d %6d", f, s[:chains], s[:merges], s[:open], s[:chained], s[:renamed], s[:zeroed])
     s.each { |k, v| tot[k] += v }

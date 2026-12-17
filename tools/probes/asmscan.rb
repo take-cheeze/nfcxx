@@ -57,6 +57,33 @@ module AsmScan
     funcs
   end
 
+  # `objdump -d --no-show-raw-insn` output (AT&T): what any compiler's object gives, QBE's included. A function starts at
+  # `addr <name>:`, a basic block at each branch target (the addresses are in the jump operands) and after each jump.
+  def self.parse_objdump(text)
+    targets = {}
+    text.scan(/^\s*[0-9a-f]+:\s+(?:j\w+|loop\w*)\s+([0-9a-f]+)\s/) { |m| targets[m[0].to_i(16)] = true }
+    funcs = []; name = "?"; blocks = [[]]
+    flush = -> { funcs << [name, blocks.reject(&:empty?)] unless blocks.all?(&:empty?) }
+    text.each_line.with_index(1) do |raw, no|
+      raw = raw.chomp
+      if raw =~ /\A[0-9a-f]+ <(.+)>:\s*\z/
+        flush.call; name = Regexp.last_match(1); blocks = [[]]
+        next
+      end
+      next unless raw =~ /\A\s*([0-9a-f]+):\t(.+)\z/
+      addr = Regexp.last_match(1).to_i(16)
+      l = Regexp.last_match(2).sub(/#.*$/, "").sub(/\s+<[^>]*>\s*\z/, "").strip
+      next if l.empty?
+      blocks << [] if targets[addr]
+      op, rest = l.split(/\s+/, 2)
+      insn = Insn.new(op.downcase, split_args(rest.to_s), l, no)
+      blocks.last << insn
+      blocks << [] if insn.op =~ BREAKS
+    end
+    flush.call
+    funcs
+  end
+
   def self.reg(a) = a[/\A%(\w+)\z/, 1]
   def self.mentions(insn, r) = insn.args.any? { |a| a =~ /(?<![\w])%#{r}(?!\w)/ }
 
@@ -108,9 +135,9 @@ module AsmScan
     out
   end
 
-  def self.scan(text, min_chain: 4)
+  def self.scan(text, min_chain: 4, objdump: false)
     findings = []; n_merge = 0
-    parse(text).each do |func, blocks|
+    (objdump ? parse_objdump(text) : parse(text)).each do |func, blocks|
       blocks.each do |b|
         findings.concat(scan_chains(func, b, min_chain))
         m = scan_merges(func, b)

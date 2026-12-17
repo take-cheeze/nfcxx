@@ -55,12 +55,13 @@ hardware runs it 2.5-3.5x faster. A modeled answer is a filter, not a verdict.
 ## Compiler mode
 
 ```
-ruby tools/probes/probe.rb --compile a.cpp b.cpp                 # c++ -O2 -S, or ./nfcxx when build/edg exists
+ruby tools/probes/probe.rb --compile a.cpp b.cpp                 # c++ -O2 -c + objdump, or ./nfcxx when build/edg exists
 ruby tools/probes/probe.rb --compile --cxx="./nfcxx --backend=pathb" -v src/*.cpp
 ruby tools/probes/probe.rb --compile some.s                      # an asm file as it is
 ```
 
-`tools/probes/asmscan.rb` reads the emitted AT&T asm (gcc, clang, QBE) one basic block at a time and counts the two forms
+`tools/probes/asmscan.rb` reads the emitted AT&T asm one basic block at a time. A `.cpp` is compiled with `-c` and read from
+`objdump -d` (the driver has no `-S`; a block starts at each branch target); a `.s` is read as text. It counts and counts the two forms
 the probes measured as costing time: **chains** (f1: four or more `op src, %dst` of one associative opcode into one register,
 where a tree is shallower) and **merges** (x1: `cvtsi2sd`, `cvtss2sd`, `sqrtsd`, `roundsd`... into a destination that is not
 zeroed first; split into `open`, the last writer is outside the block, so possibly a loop-carried false dependence;
@@ -68,16 +69,45 @@ zeroed first; split into `open`, the last writer is outside the block, so possib
 finding is a candidate: it costs cycles only on a critical path, which the probes measure and the scan does not. `-v` lists
 the findings. `tests/probes/asm/forms.s` pins the counts.
 
-What the host compilers do: gcc and clang rebalance a five-term vector XOR chain into a tree (f1 is not missed), gcc puts a
-`pxor` before `cvtsi2sd` and clang an `xorps` in loops, but clang `-O2` leaves `cvtsi2sd %edi, %xmm1` in a straight-line
-function unzeroed (one `open` finding). Over `tests/cases/*.cpp` (front-end tests, little numeric code) gcc and clang report
-0-1 chains and 1 merge each, so that corpus says nothing yet. The numbers that matter are the ones for `./nfcxx` on numeric
-programs; those have not been taken.
+## Scan of nfcxx output (Path B, QBE 973c56f9; gcc and clang for comparison, all -O2 or the Path B default)
+
+Corpus: `tests/bench/backend/*.cpp`, `tests/vectorize/*.cpp` and the `tests/cases/*.cpp` that mention `double`/`float`/`sqrt`
+(the ones that compile with each compiler; 3 fail with nfcxx, 10 with gcc, 12 with clang, on GNU/Clang-only builtins).
+
+| compiler | chains | merges | open | chained | renamed | zeroed |
+|---|---|---|---|---|---|---|
+| gcc | 0 | 9 | 0 | 0 | 0 | 9 |
+| clang | 0 | 8 | 3 | 0 | 0 | 5 |
+| nfcxx (Path B) | 1 | 11 | 9 | 2 | 0 | 0 |
+
+gcc and clang rebalance an XOR chain into a tree and put a `pxor`/`xorps` before most `cvtsi2sd`; **QBE's amd64 emit never
+does**: all 11 of nfcxx's merging conversions are `open` or `chained`. The one chain is four `add`s into `%eax` in
+`qbe_builtins_libc.cpp`, depth 4 against 3, not worth a pass.
+
+Most findings sit in one-time setup (the `main` of each bench), where they cost nothing. The costly shape is a conversion in a
+loop whose destination was last written by the previous iteration's result, the `chained` case of x1. `tools/probes/cases/fill.cpp`
+(`o[i] = (float)(i % 97) * 0.5f`, 16K elements x 20000) is such a loop:
+
+| build | time |
+|---|---|
+| nfcxx, Path B | 0.94-0.97 s |
+| gcc -O2 / clang -O2 (vectorizer off) | 0.41-0.49 s |
+| nfcxx's loop as asm, plus `xorps %xmm0,%xmm0` before the `cvtsi2ss` (`tools/probes/cases/fill-ab.sh`) | 0.38-0.58 s |
+
+The A/B script reconstructs nfcxx's loop instruction for instruction (A reproduces its 0.95 s) and adds the one `xorps` (B); both
+print the same sum. So on this machine the missing zeroing idiom accounts for about a factor of two on a loop of this shape;
+the gap to gcc is that one instruction. (Times are noisy on this virtualized Xeon: take the minimum.)
+
+A fix would be in 3rd/qbe's amd64 emission (`amd64/emit.c` or an `amd64/isel.c` rewrite): emit `xorps r, r` (`pxor`) before
+`cvtsi2ss`/`cvtsi2sd`/`cvtss2sd`/`cvtsd2ss`/`sqrtss`/`sqrtsd` when the destination is not also a source, and that is a different
+repository (take-cheeze/qbe). Not done here.
 
 ## Not done
 
-- `./nfcxx` has not been run through `--compile`: the EDG build is not in this checkout, so the driver's asm flag (`-S`) is an
-  assumption, and QBE's asm may need extra parsing (directives, `.L` labels are skipped, other label styles are not tried).
+- The QBE change above. The scan counts candidates in whole files, not frequencies weighted by loop depth; a profile
+  (`nfcgrind`, `--profile-ir`) would say which findings are hot.
+- The corpus is small and mostly tests; a numeric program set (the repo's own benchmarks beyond `tests/bench/backend`) would give
+  a better count.
 - No pass is changed. A finding becomes a QBE rule only if the pattern is in hot loops of real programs and the gain survives
   a benchmark gate (`nfcgrind` Ir counts are deterministic) and `tests/run.sh`.
 - One machine, TSC ticks. A run on bare metal with `perf stat` and on other cores (`--mca-cpu`) would tell how far the
