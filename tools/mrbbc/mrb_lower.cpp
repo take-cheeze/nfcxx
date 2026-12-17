@@ -18805,6 +18805,25 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             if (on) sh.shadow.insert(name);
           }
         } shadow_name{sh, name, sh.defined.count(name) == 0};
+        auto self_dispatch_open = [&](const std::string &blk, bool emit_blk_site) -> bool {
+          if (sh.defined.count(name) == 0) return false;
+          const CallArgs ca = emit_call_args(c, "sargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          const std::string id = c.fresh();
+          if (g_no_ic) {
+            c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(0) + " @\"" +
+                   symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+          } else {
+            c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(0) + " @\"" +
+                   symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+          }
+          emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+          if (emit_blk_site) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+          else emit_unwind_check(c);
+          const std::string missing = c.fresh();
+          c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
+          c.line("(if " + missing + " (then");
+          return true;
+        };
         // class_eval { } and the others on self (Shared::eval_sites), and members, with and to_h of a program that defines
         // none of them (a Data's, or a Struct's: mrbbc_data_members, mrbbc_data_with, mrbbc_ary_to_h): the receiver's call
         // with self copied into R[a]
@@ -18948,7 +18967,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // proc { ... } of a program that does not define proc: the literal block, as it is (a block; a return in it leaves its
         // home, as a block's does). A break in its body is refused (CRuby's LocalJumpError, which the lowering does not make).
-        if (name == "proc" && in.op == mrb::OP_SSENDB && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+        if (name == "proc" && in.op == mrb::OP_SSENDB && n == 0 && k == 0) {
           const unsigned breg = block_reg(x[0], n, k);
           const std::size_t prev = before(insns, idx);
           if (prev >= insns.size() || insns[prev].op != mrb::OP_BLOCK || insns[prev].args[0] != breg)
@@ -18956,7 +18975,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           for (const mrb::Insn &b : mrb::decode_iseq(child_at(irep, insns[prev].args[1], insns[prev].pc))) {
             if (b.op == mrb::OP_BREAK) refuse_method(name, "with a break in its body is not lowered yet");
           }
+          const bool sd = self_dispatch_open(c.reg(breg), true);
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(breg) + ")");
+          if (sd) c.line("))");
           break;
         }
         // private, public or protected with no arguments in a `class << obj` body (sclass_call): the default visibility of the
@@ -19170,19 +19191,22 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           return false;
         };
-        if ((name == "raise" || name == "fail") && sh.defined.count(name) == 0 && k == 1 && n <= 2 && in.op != mrb::OP_SSENDB &&
+        if ((name == "raise" || name == "fail") && k == 1 && n <= 2 && in.op != mrb::OP_SSENDB &&
             cause_key()) {
+          const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           const std::string first = n >= 1 ? c.reg(x[0] + 1) : c.reg(x[0]);
           const std::string second = n == 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
           c.line("(eval (call void &\"mrbbc_raise_cause\" " + first + " (const long " + num(n) + ") " + second + " " +
                  c.reg(x[0] + n + 1) + " " + c.reg(x[0] + n + 2) + "))");
+          if (sd) c.line("))");
           break;
         }
         // raise and fail of a self call the program does not define: an uncaught exception, which always leaves the
         // program (no rescue is lowered yet, so the call never returns). 0-2 positional arguments, no keywords, splat
         // or block (mrbbc_raise_call): a String raises RuntimeError with its bytes, a class raises "exception object
         // expected" (no program class can be an exception), and any other first argument is a TypeError.
-        if ((name == "raise" || name == "fail") && sh.defined.count(name) == 0) {
+        if ((name == "raise" || name == "fail") &&
+            (sh.defined.count(name) == 0 || (k == 0 && n <= 2 && in.op != mrb::OP_SSENDB))) {
           if (k != 0) refuse_method(name, "with keyword arguments is not lowered yet");
           if (n == 15) refuse_method(name, "with a splat of arguments is not lowered yet");
           if (in.op == mrb::OP_SSENDB) refuse_method(name, "with a block is not lowered yet");
@@ -19204,12 +19228,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                 })) {
               refuse_method(name, "in a rescue clause of a rescue inside an ensure, with another rescue in the clause, is not lowered yet");
             }
+            const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
             c.line("(eval (call void &\"mrbbc_reraise\" $\"" + std::string(two ? "rsave" : "rerr") + "\"))");
+            if (sd) c.line("))");
             break;
           }
+          const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           const std::string first = n >= 1 ? c.reg(x[0] + 1) : c.reg(x[0]);
           const std::string second = n == 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
           c.line("(eval (call void &\"mrbbc_raise_call\" " + first + " (const long " + num(n) + ") " + second + "))");
+          if (sd) c.line("))");
           break;
         }
         // equal? of a self call the program does not define: identity, which holds for the main object too (unlike the
@@ -19267,7 +19295,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // an explicit call with self copied into the receiver's register (the register itself is the call's result, and
         // no argument)
         // lambda { ... } of a program that does not define lambda: the block, as it is (its arguments are checked as a block's)
-        if (name == "lambda" && in.op == mrb::OP_SSENDB && n == 0 && k == 0 && sh.defined.count(name) == 0) {
+        if (name == "lambda" && in.op == mrb::OP_SSENDB && n == 0 && k == 0) {
           // A return in the lambda's body (or in a block within it) leaves the lambda, not its creator: the closure is
           // marked (mrbbc_lambda_returns) so that the yield that runs it takes the return of its home as its value. That
           // needs the literal block (a BLOCK just before the call); a break in the body itself is refused.
@@ -19285,28 +19313,33 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           } else if (returns) {
             throw Refused("refused: lambda with a block that is not a literal is not lowered yet (pc " + std::to_string(in.pc) + ")");
           }
+          const bool sd = self_dispatch_open(c.reg(breg), true);
           if (returns) {
             c.line("(eval (call void &\"mrbbc_lambda_returns\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
           } else {
             c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(breg) + ")");
           }
+          if (sd) c.line("))");
           break;
         }
         const mrb::Irep *home = kind == Kind::Method ? &irep
                                 : kind == Kind::Block && sh.block_method.count(&irep) != 0 ? sh.block_method.at(&irep)
                                                                                            : nullptr;
-        // Kernel#format and sprintf(fmt, *args) of a program that defines neither (or when owner_chain_clear lifts it)
-        if ((name == "format" || name == "sprintf") &&
-            (sh.defined.count(name) == 0 || owner_chain_clear(sh, home, name)) && k == 0 && n >= 1 &&
-            in.op != mrb::OP_SSENDB) {
+        // Kernel#format and sprintf(fmt, *args) of a program that defines neither (or when owner_chain_clear lifts it, or runtime fallback)
+        if ((name == "format" || name == "sprintf") && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB) {
+          const bool sd = !owner_chain_clear(sh, home, name) &&
+                          self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           const CallArgs ca = emit_call_args(c, "fargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
           c.line("(eval (call void &\"mrbbc_format_argv\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          if (sd) c.line("))");
           break;
         }
-        // method(name) of a program that does not define method (or when owner_chain_clear lifts it): a Method of self (mrbbc_method_new)
-        if (name == "method" && (sh.defined.count(name) == 0 || owner_chain_clear(sh, home, name)) && k == 0 && n == 1 &&
-            in.op != mrb::OP_SSENDB) {
+        // method(name) of a program that does not define method (or when owner_chain_clear lifts it, or runtime fallback): a Method of self (mrbbc_method_new)
+        if (name == "method" && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+          const bool sd = !owner_chain_clear(sh, home, name) &&
+                          self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + "))");
+          if (sd) c.line("))");
           break;
         }
         // to_enum(:m, args).each { ... } (enum_each_site) of a program that defines neither: the each calls m with its block
@@ -19495,9 +19528,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // compiled in, so a load is a no-op whose value is false (the feature is loaded already, or, when the program does
         // not have it, the constants it would define are NameErrors where they are read). The name must be a String
         // (mrbbc_require: TypeError otherwise, as CRuby's).
-        if ((name == "require" || name == "require_relative") && sh.defined.count(name) == 0 && k == 0 && n == 1 &&
-            in.op != mrb::OP_SSENDB) {
+        if ((name == "require" || name == "require_relative") && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+          const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           c.line("(eval (call void &\"mrbbc_require\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
+          if (sd) c.line("))");
           break;
         }
         // Kernel#eval(string[, binding[, file[, line]]]) of a program that does not define eval: a closed world compiles no
@@ -19526,23 +19560,23 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // new(...) of self, a name the program does not define: Class#new of self (a class method's `new(list, repeat: true)`)
         // as an explicit call on self, keywords and a splat included. For a self that is not a class, mrbbc_alloc raises the
         // NoMethodError.
-        auto dm_undef = [&](const std::string &nm) {
-          if (sh.defined.count(nm) != 0) return false;
-          for (const auto &site : sh.dm_names) {
-            if (glob_match(site.second, nm)) return false;
-          }
-          return true;
-        };
-        if (name == "new" && (dm_undef(name) || lift)) {
+        if (name == "new") {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
-          lower_send(c, sh, in, name, x[0], n, k, self_blk);
+          lower_send(c, sh, in, name, x[0], n, k, self_blk, SendMode::kSelf);
           break;
         }
         SendMode family_mode = SendMode::kDirect;
-        const bool lift_family = send_family(name, family_mode) && owner_chain_clear(sh, home, name);
+        const bool own_def_early = home != nullptr && sh.method_class.count(home) != 0 &&
+                                   sh.class_defined.count(sh.method_class.at(home)) != 0 &&
+                                   sh.class_defined.at(sh.method_class.at(home)).count(name) != 0;
+        const bool lift_family = send_family(name, family_mode) &&
+                                 (owner_chain_clear(sh, home, name) || (!own_def_early && (name == "send" || name == "__send__")));
         const bool allow_kw = send_family(name, family_mode) || name == "encode" || name == "encode!";
         if ((sh.defined.count(name) == 0 || lift_family) && kind != Kind::Main && (k == 0 || allow_kw) &&
             self_builtin(name, n, self_blk)) {
+          const bool sd = (name == "send" || name == "__send__") && !owner_chain_clear(sh, home, name) &&
+                          self_dispatch_open(self_blk ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "sdnil" + std::to_string(in.pc)),
+                                             self_blk);
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           SendMode mode = SendMode::kDirect;
           if (send_family(name, mode)) {
@@ -19550,6 +19584,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           } else {
             lower_send(c, sh, in, name, x[0], n, k, self_blk);
           }
+          if (sd) c.line("))");
           break;
         }
         // a name the program defines nowhere, that a run-time accessor may answer (attr_* of names known at run time):
@@ -20053,7 +20088,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           break;
         }
         if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$0" &&
-            name != "$PROGRAM_NAME")
+            name != "$PROGRAM_NAME" && name != "$VERBOSE" && name != "$DEBUG" && name != "$$" &&
+            name != "$LOAD_PATH" && name != "$:" && name != "$LOADED_FEATURES" && name != "$\"")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
         c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getglobal") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
@@ -20062,7 +20098,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         // $Syms[b] = R[a]: a program's global, or $stdin, $stdout and $stderr (a value of the program's in place of the
         // stream, mrbbc_getglobal); $0 and mruby's special globals are refused (plain_global)
         const std::string name = sym_at(irep, x[1], in.pc);
-        if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr") throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
+        if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$VERBOSE" &&
+            name != "$DEBUG")
+          throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
         c.line("(eval (call void &\"mrbbc_setglobal\" @\"" + symbol_data(sh, name) + "\" " + c.reg(x[0]) + "))");
         break;
       }
