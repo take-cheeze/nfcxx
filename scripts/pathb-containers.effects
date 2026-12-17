@@ -338,6 +338,26 @@
 (system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external external value))
 (system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external external external))
 
+; ---- std::function from a callable (docs/notes/pathb-borrowck.md, "std::function from a lambda"). The constructor template
+; function(F &&) and the assignment function::operator=(F &&) keep a copy of the callable F in the object (the heap or the inline
+; buffer, via _M_init_functor, _M_create and _M_manager, which are not walked). `functor` describes the call only when the callable's
+; closure keeps no local address, by its (borrow-layout ...): every field a scalar that is not a data pointer, a function pointer, a
+; std::string, a std::vector or std::function of such, or a struct of those. A [&] or [&x] capture, a captured pointer, a std::string_view,
+; a std::span and a functor with a pointer member are not plain: the call is refused (calls require lifetime/effect contracts).
+(system-effects "_ZNSt8functionI" "EC1I" (returns) (may-throw) (args init functor))
+(system-effects "_ZNSt8functionI" "EC2I" (returns) (may-throw) (args init functor))
+(system-effects "_ZNSt8functionI" "EaSI" (returns (from-arg 0 0 exclusive)) (may-throw) (args write functor))
+
+; std::make_shared<T>(args...) (up to four arguments, each forwarded by reference to T's constructor). Described only when T keeps
+; no address at all (the `forward` mode: T holds only scalars that are not pointers, strings, vectors of those, function pointers,
+; or structs of those), so whatever its constructor does with an argument no local address survives in the object, and every
+; argument is a scalar, a string literal or such a value. A T with a pointer, reference or std::string_view member is refused.
+(system-effects "_ZSt11make_sharedI" "ESt10shared_ptrI" (returns) (may-throw) (args result))
+(system-effects "_ZSt11make_sharedI" "ESt10shared_ptrI" (returns) (may-throw) (args result forward))
+(system-effects "_ZSt11make_sharedI" "ESt10shared_ptrI" (returns) (may-throw) (args result forward forward))
+(system-effects "_ZSt11make_sharedI" "ESt10shared_ptrI" (returns) (may-throw) (args result forward forward forward))
+(system-effects "_ZSt11make_sharedI" "ESt10shared_ptrI" (returns) (may-throw) (args result forward forward forward forward))
+
 ; ---- Library batch 4: the internals the broad census names most often (docs/notes/pathb-borrowck.md, "Library contracts, fourth batch").
 ; std::function's storage. _Any_data is a union of the inline buffer and a pointer to a heap functor: _M_access() and _M_access<T>()
 ; return the address of that storage, a pointer into the object (from-arg 0 0: an alias of the object under a loan of it), and

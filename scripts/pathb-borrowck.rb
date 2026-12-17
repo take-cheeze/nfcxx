@@ -786,6 +786,10 @@ end
 READ_MODES = %w[read cstr span counted].freeze
 # The names of the module's (system) functions, set by main: a manipulator argument names one of them.
 SYSTEM_FUNCTIONS = {}
+# The trusted functions whose contract forwards a callable or constructor arguments to code of the program (`functor` and `forward`
+# modes of system_effects_instance): the functions of the program that only they reach (a lambda's operator(), a constructor of
+# the object make_shared builds) are checked, since the contract does not describe what that code does.
+SYSTEM_ENTER = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
@@ -5311,6 +5315,68 @@ def system_effects_plain(layouts, name, depth = 0)
   true
 end
 
+# Whether a std::vector<E> or std::function's fields hold only values a copy owns: the vector's element type (the pointee of
+# the first pointer in its layout: the vector's begin) must be a scalar that is not a pointer, a std::string or a plain struct;
+# a std::function's contents get in only through the contracts of its constructors (a closure that passed `functor` below).
+def system_effects_owned_class(layouts, name, depth)
+  return true if name.start_with?('_ZSt8functionI')
+  return false unless name.start_with?('_ZSt6vectorI')
+  cur = name
+  tries = 0
+  while tries < 4
+    tries += 1
+    fields = layouts[cur]
+    return false if fields.nil? || fields.empty?
+    first = unconst(fields[0])
+    if bh(first) == 'ptr'
+      elem = unconst(first[1])
+      return true if elem.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(elem)
+      kept = system_effects_struct(elem)
+      return !kept.nil? && (kept == SYSTEM_EFFECTS_STRING || system_effects_plain(layouts, kept, depth + 1))
+    end
+    cur = system_effects_struct(first)
+    return false if cur.nil?
+  end
+  false
+end
+
+# The pointee of the first pointer a class holds (its first fields drilled into): the T of a std::shared_ptr<T>, the element of a
+# std::vector<T>. nil when the first field chain does not reach a pointer.
+def system_effects_pointee_of(layouts, name, depth)
+  cur = name
+  tries = 0
+  while tries < 5
+    tries += 1
+    fields = layouts[cur]
+    return nil if fields.nil? || fields.empty?
+    first = unconst(fields[0])
+    return unconst(first[1]) if bh(first) == 'ptr'
+    cur = system_effects_struct(first)
+    return nil if cur.nil?
+  end
+  nil
+end
+
+# Whether a callable's closure (a lambda's struct, or a functor object) keeps nothing that could be a local's address, by the
+# module's (borrow-layout ...) forms: every field is a scalar that is not a data pointer (a function pointer is a code address),
+# a std::string, a std::vector or std::function of such, or a struct of those. A reference capture (lowered as a pointer
+# field), a captured pointer, a std::string_view, a std::span or a std::shared_ptr is not plain: the std::function built from it
+# would keep the address (`functor` mode in system_effects_instance). A lambda with no captures has a layout without fields.
+def system_effects_closure(layouts, name, depth = 0)
+  fields = layouts[name]
+  return false if fields.nil? || depth > 4
+  fields.each do |ty|
+    ty = unconst(ty)
+    next if ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
+    next if bh(ty) == 'ptr' && bh(unconst(ty[1])) == 'fn'
+    kept = system_effects_struct(ty)
+    return false if kept.nil?
+    next if kept == SYSTEM_EFFECTS_STRING || system_effects_owned_class(layouts, kept, depth)
+    return false unless system_effects_closure(layouts, kept, depth + 1)
+  end
+  true
+end
+
 # Whether two types are the same, by the structure of their forms (a struct is named by its symbol).
 def same_system_type?(a, b)
   return a.to_s == b.to_s if a.is_a?(IRStr) || b.is_a?(IRStr)
@@ -5367,6 +5433,8 @@ def system_effects_instance(templates, f, layouts = {})
       first = i unless t[:modes][i] == 'result' || (t[:modes][i].is_a?(Array) && t[:modes][i][0] == 'init')
     end
     first_pointee = nil
+    result_type = nil
+    enters = false
     args = params.each_with_index.map do |p, i|
       mode = t[:modes][i]
       # (MODE "PREFIX"): the pointee is a struct whose name starts with PREFIX, such as another iterator of the same
@@ -5403,6 +5471,8 @@ def system_effects_instance(templates, f, layouts = {})
       # initializes: an `init` argument, not the object (the first parameter that is not one).
       if mode == 'result'
         break nil unless kind.nil? && i == 0 && bh(pointee) == 'struct'
+        result_type = pointee
+        enters = true if t[:prefix] == '_ZSt11make_sharedI'
         next ['init', pointee]
       end
       # (position "PREFIX") on a pointer: the same position struct (a deque's iterator), read through the caller's copy.
@@ -5438,6 +5508,35 @@ def system_effects_instance(templates, f, layouts = {})
                          (kept && system_effects_plain(layouts, kept))
         next [mode == 'ccopy' ? 'read' : 'write', pointee]
       end
+      # `functor` (an argument after the object): the callable a std::function is built from or assigned. The object keeps a copy
+      # of it, so it is described only when the callable keeps no local address (system_effects_closure): a closure of plain
+      # captures. A reference capture, a captured pointer or view is not, and the call gets no contract from the template.
+      if mode == 'functor' && kind.nil?
+        kept = system_effects_struct(pointee)
+        break nil unless i != first && kept && system_effects_closure(layouts, kept)
+        enters = true
+        next ['read', pointee]
+      end
+      # `forward` (after a `result` buffer that is a std::shared_ptr<T>): an argument std::make_shared forwards to T's constructor.
+      # The call is described only when T keeps no address at all (a closure-plain type: scalars that are not pointers, strings,
+      # vectors of those, function pointers) whatever its constructor does with the argument, and the argument is itself a
+      # value that holds none: a scalar, a character array (a string literal) or a closure-plain struct. A pointer argument, or a
+      # T with a pointer, reference or view member (which could keep the address of an argument), is refused.
+      if mode == 'forward' && kind.nil?
+        built = result_type && system_effects_struct(result_type) ? system_effects_pointee_of(layouts, system_effects_struct(result_type), 0) : nil
+        built_ok = built && ((built.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(built)) ||
+                             (system_effects_struct(built) && (system_effects_struct(built) == SYSTEM_EFFECTS_STRING ||
+                              system_effects_owned_class(layouts, system_effects_struct(built), 0) || system_effects_closure(layouts, system_effects_struct(built)))))
+        break nil unless built_ok
+        kept = system_effects_struct(pointee)
+        ok = (pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)) ||
+             (bh(pointee) == 'array' && pointee.length == 3 && unconst(pointee[2]) == 'char') ||
+             (kept && (kept == SYSTEM_EFFECTS_STRING || system_effects_owned_class(layouts, kept, 0) || system_effects_closure(layouts, kept)))
+        break nil unless ok
+        enters = true
+        next ['cstr', 'char'] if bh(pointee) == 'array'
+        next ['read', pointee]
+      end
       scalar = pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)
       if kind
         break nil unless bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)
@@ -5456,6 +5555,7 @@ def system_effects_instance(templates, f, layouts = {})
       [mode, pointee]
     end
     next unless args
+    SYSTEM_ENTER[name] = true if enters
     return ['call-effects', IRStr.new(name.bytes), ['returns', f[2][1]] + t[:returns], t[:throws], ['noescape'], ['closed'], ['args'] + args]
   end
   nil
@@ -5493,7 +5593,29 @@ def emitted_functions(forms, trusted = {})
   until work.empty?
     out = []
     name = work.pop
-    next if trusted.key?(name)
+    if trusted.key?(name)
+      # A contract that hands a callable or arguments to the program's code (SYSTEM_ENTER) does not check that code: it stays
+      # live, found through the bodies of the system functions between (which are not checked themselves).
+      if SYSTEM_ENTER.key?(name)
+        seen = {name => true}
+        scan = [name]
+        until scan.empty?
+          sub = []
+          refs.call(defs[scan.pop], sub)
+          sub.each do |r|
+            next if seen.key?(r) || !defs.key?(r)
+            seen[r] = true
+            if SYSTEM_FUNCTIONS.key?(r)
+              scan << r
+            elsif !live.key?(r)
+              live[r] = true
+              work << r
+            end
+          end
+        end
+      end
+      next
+    end
     refs.call(defs[name], out)
     out.each do |r|
       # A long double function's own name is its x87 entry, which calls the __nfcxx_ldr_ function.
