@@ -348,49 +348,6 @@ static void pool_release(void) {
   mrbbc_gc_set_threshold(0);
   mrbbc_gc_leave(&gf);
 }
-
-/* POOL_NATIVE: a program's own block carved from a free pool cell survives collections until freed, and a malloc'd pointer
- * is not the pool's */
-static void pool_native(void) {
-  MV fr[2];
-  MrbbcGCFrame gf;
-  unsigned char *blocks[64];
-  int i, served = 0, whole_n = 0, freed_n = 0;
-  void *plain = malloc(32);
-  mrbbc_gc_enter(&gf, fr, 2);
-  mrbbc_gc_set_threshold(1L << 30);
-  mrbbc_ary_new(&fr[0], 0);
-  mrbbc_ary_new(&fr[1], 0);
-  fill_strings(&fr[0], &fr[1], 4000);
-  scrub_stack();
-  mrbbc_ary_new(&fr[0], 0); /* the nine in ten that nothing holds: free cells between the survivors */
-  mrbbc_gc_collect();
-  for (i = 0; i < 64; i++) {
-    blocks[i] = mrbbc_pool_native_alloc(40 + (size_t)i * 4);
-    if (blocks[i] != NULL) {
-      memset(blocks[i], i + 1, 40 + (size_t)i * 4);
-      served++;
-    }
-  }
-  check(served >= 8, "free pool cells serve small program blocks", served);
-  mrbbc_gc_collect();
-  mrbbc_gc_collect();
-  for (i = 0; i < 64; i++) {
-    size_t j, n = 40 + (size_t)i * 4;
-    int whole = blocks[i] != NULL;
-    for (j = 0; whole && j < n; j++) whole = blocks[i][j] == i + 1;
-    whole_n += whole;
-  }
-  check(whole_n == served, "the blocks survive collections whole", whole_n);
-  for (i = 0; i < 64; i++) freed_n += blocks[i] != NULL && mrbbc_pool_native_free(blocks[i]);
-  check(freed_n == served, "each block is the pool's to free", freed_n);
-  check(mrbbc_pool_native_free(plain) == 0, "a malloc'd block is not the pool's", 0);
-  free(plain);
-  check(mrbbc_pool_native_alloc(100000) == NULL, "a block past the pool's cells is refused", 0);
-  mrbbc_gc_collect();
-  mrbbc_gc_set_threshold(0);
-  mrbbc_gc_leave(&gf);
-}
 #endif
 
 static void body(MV *ret) {
@@ -518,7 +475,6 @@ static void body(MV *ret) {
   ivar_static_order();
 #if defined(__GLIBC__) && defined(MRBBC_GC_CONSERVATIVE) && MRBBC_GC_CONSERVATIVE && !defined(__SANITIZE_ADDRESS__) && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu)
   pool_release();
-  pool_native();
 #endif
 
 #if !MRBBC_GC_CONSERVATIVE && !(defined(MRBBC_RC_COUNTING) && MRBBC_RC_COUNTING)

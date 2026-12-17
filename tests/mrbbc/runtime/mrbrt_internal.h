@@ -294,7 +294,7 @@ static inline void gcf_need_tail(const MrbbcGCFrame *f) {
 static inline void gcf_tail_init(MrbbcGCFrame *f) { (void)f; }
 #define gcf_tail_reset(f) ((f)->own = (f)->clo = NULL, (f)->error = (f)->saved_error = NULL)
 #define MRBBC_GCF_ERRSLOT (1L << 29)
-static inline long gcf_n(const MrbbcGCFrame *f) { return f->n; }
+static inline long gcf_n(const MrbbcGCFrame *f) { return f->n & ~MRBBC_GCF_ERRSLOT; }
 static inline int gcf_has_tail(const MrbbcGCFrame *f) { (void)f; return 1; }
 static inline void gcf_need_tail(const MrbbcGCFrame *f) { (void)f; }
 #endif
