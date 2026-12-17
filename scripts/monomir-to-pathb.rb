@@ -168,8 +168,8 @@ end
 
 # Clear a small aligned local with word stores instead of spilling live
 # registers around a memset call.
-def clear_words(stmts, addr, sz, types, regs)
-  (0...sz).step(8) do |off|
+def clear_words(stmts, addr, sz, types, regs, start = 0)
+  (start...sz).step(8) do |off|
     stmts.concat(clear_stores(addr, "u64", types, offset: off, regs: regs))
   end
 end
@@ -2164,8 +2164,15 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
         local_words = !$borrow && toff == 0 && blen.between?(1, 7) &&
                       dst_place.match?(/\Avar\d+\z/) && info[:align] >= 8 &&
                       sz.between?(8, 64) && sz % 8 == 0
-        clear_words(stmts, addr_root, sz, types, clear_regs) if local_words
-        stmts << "(store #{fpt} #{taddr} (const #{fpt} #{bval}))"
+        if local_words
+          # The dump encodes the tag little-endian. Store its zero-padded
+          # first word once, then clear only the remaining unused words.
+          start = MonomirScalarize.enum_clear_start(info, idx, vals, dst_place, locals, types)
+          stmts << "(store unsigned_long #{addr_root} (const unsigned_long #{bval}))"
+          clear_words(stmts, addr_root, sz, types, clear_regs, start)
+        else
+          stmts << "(store #{fpt} #{taddr} (const #{fpt} #{bval}))"
+        end
         if !local_words && blen < sz && toff == 0
           r = regi; regi += 1
           stmts << "(let %#{r} (ptr unsigned_char) (offset #{addr_root} #{blen}))"
@@ -3000,10 +3007,12 @@ functions.each do |fn|
   end
   clear_regs = [0]   # the next number of clear_stores' temporary registers, unique over the function
   clear_sites = MonomirScalarize.clear_sites(blocks, successors) unless $borrow
+  overwritten = MonomirScalarize.overwritten_enums(blocks, successors, locals, types) unless $borrow
   deferred_clears = Hash.new { |h, k| h[k] = [] }
   locals.each do |n, t|
     sz, align = type_size_align(t, types)
     next if sz == 0 || sz > 1024
+    next if overwritten[n]
     site = clear_sites[n]
     next if t.start_with?("[") && MonomirScalarize.full_array_write?(blocks[site || "0"], n, t)
     output = site ? deferred_clears[site] : stmts

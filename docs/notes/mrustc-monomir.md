@@ -33,7 +33,13 @@ For functions with up to 256 blocks, the lowerer can defer a local's initial cle
 use block. It checks that the block cannot execute twice and that all other uses follow it through
 unique incoming edges. This keeps clears of panic-only buffers off successful paths. An integer
 array whose first use at the clear site is a complete literal of other locals or arguments needs
-no initial clear. Borrow checking uses the original MIR.
+no initial clear. The same holds for an integer transmuted into a full array of equal size.
+For enums with a direct tag at offset zero and no drop glue, the lowerer follows all paths up to
+the first use. It omits the initial clear only if every such path starts with a full constructor
+or a copy of the same type. Borrow checking uses the original MIR.
+For small aligned locals, one word store writes the little-endian tag and zeroes its padding.
+When a record copied from a distinct local starts at byte eight, only the complete words it
+overwrites can skip clearing. Partial words and unused variant space still get cleared.
 
 When the only borrow of an integer occurs after a loop, the lowerer can keep the value in SSA
 until the borrow. It checks that no subsequent path reads the original local or repeats the borrow.

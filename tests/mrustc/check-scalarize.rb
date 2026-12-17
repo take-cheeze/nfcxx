@@ -142,3 +142,42 @@ ir = copy.dup.insert(1, "(label \"1\")")
 MonomirScalarize.forward_return(ir, 32, result, "Entry")
 abort "cross-block return forwarded" unless ir.size == 4
 puts "ok   return buffers"
+
+enum_types = { "E" => { fields: [{ off: 0 }], tag: { field: 0, sub: "", arms: [{ val: '"\\x00"' }] } } }
+enum_locals = [["var0", "E"], ["var1", "E"]]
+cfg = {
+  "0" => "IF arg0 goto 1 else 2",
+  "1" => "ASSIGN var0 = ENUM E 0 { };\nGOTO 3",
+  "2" => "DROP var0 IF df0;\nASSIGN var0 = =var1;\nGOTO 3",
+  "3" => "ASSIGN RETURN = =var0;\nRETURN"
+}
+dead = lambda do |blocks, types|
+  succ = MonomirScalarize.successors_for(blocks)
+  MonomirScalarize.overwritten_enums(blocks, succ, enum_locals, types).keys
+end
+abort "missed branch writes" unless dead.call(cfg, enum_types) == ["var0"]
+["GOTO 3", "ASSIGN var0 = =var0;\nGOTO 3", "ASSIGN var2 = &var0;\nGOTO 3"].each do |other|
+  abort "unsafe enum clear removal" unless dead.call(cfg.merge("2" => other), enum_types).empty?
+end
+with_drop = { "E" => enum_types["E"].merge(drop: "drop_entry") }
+abort "ignored drop glue" unless dead.call(cfg, with_drop).empty?
+niche = { "E" => enum_types["E"].merge(tag: enum_types["E"][:tag].merge(arms: [{ val: "*" }])) }
+abort "ignored niche" unless dead.call(cfg, niche).empty?
+puts "ok   tagged local initialization"
+
+cast = 'CALL var0 = "transmute"<u64,[u8; 8],>(arg1, ) goto 1 else 2'
+abort "missed full transmute" unless MonomirScalarize.full_array_write?(cast, "var0", "[u8; 8]")
+abort "wrong transmute width" if MonomirScalarize.full_array_write?(cast.sub("u64", "u32"), "var0", "[u8; 8]")
+puts "ok   array transmute"
+
+entry = { fields: [{ type: "Variant", off: 0 }] }
+layout = { "Variant" => { fields: [{ type: "Payload", off: 8 }] }, "Payload" => { size: 19 } }
+start = lambda do |args|
+  MonomirScalarize.enum_clear_start(entry, 0, args, "var0", [["var1", "Payload"]], layout)
+end
+abort "partial payload word skipped" unless start.call(["var1"]) == 24
+abort "self copy" unless start.call(["var0"]) == 8
+abort "multiple operands" unless start.call(["var1", "var2"]) == 8
+layout["Variant"][:fields][0][:off] = 16
+abort "gap before payload" unless start.call(["var1"]) == 8
+puts "ok   enum payload clears"
