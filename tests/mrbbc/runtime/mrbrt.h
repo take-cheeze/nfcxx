@@ -979,7 +979,7 @@ enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SO
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
                       MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG, MRBBC_B_REDUCE,
                       MRBBC_B_PARTITION, MRBBC_B_SORT_BY_BANG, MRBBC_B_MAX_BY, MRBBC_B_MIN_BY, MRBBC_B_EACH_PAIR, MRBBC_B_SUM,
-                      MRBBC_B_EACH_LINE };
+                      MRBBC_B_EACH_LINE, MRBBC_B_BSEARCH };
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* The builtins of any argument count of mrbbc_send_more, by code (args are R[a+1] on, nargs their count): slice! of a String
  * or an Array, Array#rotate and rotate!, unshift and prepend (UNSHIFT_SPLAT: args[0] is the Array of a splat), tr, tr!,
@@ -1160,6 +1160,7 @@ void mrbbc_global_variables(MV *dst);
 void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val);
 /* CLASS (is_module 0) and MODULE (1) in a `class << self` body: a class of the singleton class of the class target */
 void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, long is_module);
+void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name);
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);

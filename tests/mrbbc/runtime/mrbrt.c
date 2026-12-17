@@ -3051,6 +3051,10 @@ static void cls_list_add(MClass ***v, long *n, MClass *m);
 void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc) {
   long k, i;
   MObj *o;
+  if (tag_of(&argv[0]) == MRBBC_CLS) {
+    mrbbc_include(dst, &argv[0], argv, argc, 1);
+    return;
+  }
   if (tag_of(&argv[0]) != MRBBC_OBJ)
     mrbbc_raise("NotImplementedError", "singleton_class.prepend of a value that is not an object is not lowered yet");
   if (argc == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
@@ -4826,6 +4830,33 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
  * nested in recv counts, and gets an entry of its own here). The constant becomes private: an explicit scope's read
  * (A::X, mrbbc_getmcnst) raises NameError, while an unqualified read keeps working. The value is recv. The pinned mruby has
  * no private_constant; this is CRuby's. */
+void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name_arg) {
+  MClass *c;
+  char held[256];
+  const char *name;
+  long sym;
+  MConst **pp;
+  if (tag_of(recv) != MRBBC_CLS) no_method("remove_const", recv);
+  c = cls_of(recv);
+  check_mutable(recv);
+  name = name_cstr(name_arg, held, sizeof held);
+  sym = intern(name);
+  for (pp = &c->consts; *pp != NULL; pp = &(*pp)->next) {
+    if ((*pp)->sym == sym) {
+      MConst *e = *pp;
+      *pp = e->next;
+      meth_epoch++;
+      rc_fput(dst, e->val);
+      return;
+    }
+  }
+  {
+    char msg[512];
+    snprintf(msg, sizeof msg, "constant %s::%s not defined", c->name, name);
+    mrbbc_raise("NameError", msg);
+  }
+}
+
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) {
   MClass *c;
   long k;
@@ -32671,13 +32702,59 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   static const char *const names[] = {"count", "none?", "delete_if", "sort", "sort!", "inject", "each_cons", "step",
                                       "each_slice", "sub", "gsub", "sub!", "gsub!", "scan", "zip", "grep", "grep_v", "fill",
                                       "uniq", "uniq!", "reduce", "partition", "sort_by!", "max_by", "min_by", "each_pair",
-                                      "sum", "each_line"};
+                                      "sum", "each_line", "bsearch"};
   MV roots[10];
   MrbbcGCFrame frame;
   long i, n;
   int stop = 0;
   if (which == MRBBC_B_EACH_LINE) {
     mrbbc_each_line(dst, recv, blk, NULL, 0, NULL, 0);
+    return;
+  }
+  if (which == MRBBC_B_BSEARCH) {
+    int is_ary = tag_of(recv) == MRBBC_ARY;
+    int64_t lo, hi;
+    iter_block_check(blk);
+    if (!is_ary && tag_of(recv) != MRBBC_RANGE) no_method("bsearch", recv);
+    if (!is_ary) {
+      const MRange *range = (const MRange *)ptr_of(recv);
+      if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
+        mrbbc_raise("NotImplementedError", "bsearch of a non-Integer Range is not lowered yet");
+      lo = int_of(&range->first);
+      hi = int_of(&range->last) + (range->exclude ? 0 : 1);
+    } else {
+      lo = 0;
+      hi = ary_of(recv)->len;
+    }
+    mrbbc_gc_enter(&frame, roots, 5);
+    rc_fput(&roots[0], *recv);
+    rc_fput(&roots[1], *blk);
+    rc_fput(&roots[2], nil_value());
+    rc_fput(&roots[4], nil_value());
+    while (lo < hi) {
+      int64_t mid = lo + (hi - lo) / 2;
+      MV cand = is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid);
+      rc_fput(&roots[3], cand);
+      mrbbc_yield(&roots[3], &roots[1], &roots[2], 1);
+      if (mrbbc_unwinding()) break;
+      if (tag_of(&roots[3]) == MRBBC_INT || tag_of(&roots[3]) == MRBBC_FLT) {
+        double v = tag_of(&roots[3]) == MRBBC_INT ? (double)int_of(&roots[3]) : flt_of(&roots[3]);
+        if (v == 0.0) { rc_fput(&roots[4], is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid)); break; }
+        if (v < 0.0) hi = mid;
+        else lo = mid + 1;
+      } else if (tag_of(&roots[3]) == MRBBC_NIL || tag_of(&roots[3]) == MRBBC_FALSE) {
+        lo = mid + 1;
+      } else if (tag_of(&roots[3]) == MRBBC_TRUE) {
+        rc_fput(&roots[4], is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid));
+        hi = mid;
+      } else {
+        char msg[160];
+        snprintf(msg, sizeof msg, "wrong argument type %s (must be numeric, true, false or nil)", type_text(&roots[3]));
+        mrbbc_raise("TypeError", msg);
+      }
+    }
+    rc_fput(dst, roots[4]);
+    mrbbc_gc_leave(&frame);
     return;
   }
   if (is_set(recv)) {
