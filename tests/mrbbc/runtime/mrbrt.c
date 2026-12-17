@@ -4,6 +4,7 @@
 #include "mrbrt_internal.h"
 #if defined(__unix__) || defined(__APPLE__)
 #include <signal.h>
+#include <unistd.h>
 #endif
 
 /* The reference counts (MRBBC_RC_COUNTING: MRBBC_RC or MRBBC_RC_VERIFY, the word layouts: value 8 or 4). Array item stores go
@@ -367,6 +368,7 @@ static int host_argc;
 static char **host_argv;
 static MV host_args = MRBBC_NIL_INIT, host_streams[3] = {MRBBC_NIL_INIT, MRBBC_NIL_INIT, MRBBC_NIL_INIT};
 static MV signal_handlers_v = MRBBC_NIL_INIT;
+static MV load_path_v = MRBBC_NIL_INIT, loaded_features_v = MRBBC_NIL_INIT;
 static MV host_env = MRBBC_NIL_INIT; /* ENV: the environment as a frozen Hash, made at its first read (host_constant) */
 static MV thread_current_v = MRBBC_NIL_INIT, thread_locals_v = MRBBC_NIL_INIT; /* Thread.current and its fiber-local variables (sys_send0) */
 static MV child_status_v = MRBBC_NIL_INIT; /* $?: the Process::Status of the last child waited for (nil before any); see "Child processes" */
@@ -22285,6 +22287,26 @@ void mrbbc_getglobal(MV *dst, const char *name) {
   int fd;
   MIvar *g;
   fd = -1;
+  if (strcmp(name, "$$") == 0) {
+#if MRBBC_LIBUV
+    rc_fput(dst, int_value(mrbbc_uv_getpid()));
+#elif defined(__unix__) || defined(__APPLE__)
+    rc_fput(dst, int_value((int64_t)getpid()));
+#else
+    rc_fput(dst, int_value(0));
+#endif
+    return;
+  }
+  if (strcmp(name, "$LOAD_PATH") == 0 || strcmp(name, "$:") == 0) {
+    if (tag_of(&load_path_v) != MRBBC_ARY) rc_fput(&load_path_v, new_ary_value(0));
+    rc_fput(dst, load_path_v);
+    return;
+  }
+  if (strcmp(name, "$LOADED_FEATURES") == 0 || strcmp(name, "$\"") == 0) {
+    if (tag_of(&loaded_features_v) != MRBBC_ARY) rc_fput(&loaded_features_v, new_ary_value(0));
+    rc_fput(dst, loaded_features_v);
+    return;
+  }
   if (name[0] == '$' && (name[1] == '0' || name[1] == 'P' || name[1] == 's')) {
     if (strcmp(name, "$0") == 0 || strcmp(name, "$PROGRAM_NAME") == 0) {
       rc_fput(dst, new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname)));
@@ -22295,6 +22317,10 @@ void mrbbc_getglobal(MV *dst, const char *name) {
   g = gvar_find(name);
   if (g != NULL) {
     rc_fput(dst, g->val);
+    return;
+  }
+  if (strcmp(name, "$VERBOSE") == 0 || strcmp(name, "$DEBUG") == 0) {
+    rc_fput(dst, bool_value(0));
     return;
   }
   if (fd < 0) {
@@ -26465,6 +26491,8 @@ static void mark_root_set(void) {
   mark_value(&thread_locals_v);
   mark_value(&child_status_v);
   mark_value(&signal_handlers_v);
+  mark_value(&load_path_v);
+  mark_value(&loaded_features_v);
   for (i = 0; i < (size_t)inspect_depth; i++) mark_obj(inspecting[i]);
   for (i = 0; i < gc_registered_n; i++) mark_value(&gc_registered[i]);
 #if RC_COUNT_ON || !MRBBC_GC_CONSERVATIVE
