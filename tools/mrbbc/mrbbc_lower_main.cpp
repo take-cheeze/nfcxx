@@ -200,6 +200,8 @@ int main(int argc, char **argv) {
       options.value_bytes = std::stoi(arg.substr(8));
     } else if (arg == "--pointer=8" || arg == "--pointer=4") {
       options.pointer_bytes = std::stoi(arg.substr(10));
+    } else if (arg.rfind("--closed-host=", 0) == 0) {
+      options.closed_host = arg.substr(14);
     } else if (arg.rfind("--closed-native=", 0) == 0) {
       options.closed_native = arg.substr(16);
     } else if (arg == "--closed-consts") {

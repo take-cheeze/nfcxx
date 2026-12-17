@@ -665,7 +665,8 @@ bool g_module_mode = false;
 bool g_const_census_on = false;  // --static-const-report
 bool g_static_const = false;     // --static-const (static_const_prepare)
 bool g_closed_consts = false;    // --closed-consts (closed_const_prepare)
-std::set<std::string> g_closed_native;  // --closed-native=FILE: the core and host constants that exist when the program starts
+std::set<std::string> g_closed_host;  // --closed-host=FILE: the host's constants, set after the load and before RPG2k#initialize runs
+std::map<std::string, std::string> g_closed_native;  // --closed-native=FILE: a core or host constant that exists when the program starts -> its path ("Rect" is "RGSS::Rect")
 struct ClosedRes {
   int kind = 0;  // 0 a lookup, 1 an immediate, 2 a global
   int imm_kind = 0;
@@ -689,11 +690,21 @@ void set_module_options(const LowerOptions &options) {
   g_static_const = options.static_const;
   g_closed_consts = options.closed_consts;
   g_closed_native.clear();
+  g_closed_host.clear();
+  if (!options.closed_host.empty()) {
+    std::ifstream in(options.closed_host);
+    if (!in) throw std::runtime_error("cannot read " + options.closed_host);
+    for (std::string line; std::getline(in, line);) {
+      if (!line.empty() && line[0] != '#') g_closed_host.insert(line);
+    }
+  }
   if (!options.closed_native.empty()) {
     std::ifstream in(options.closed_native);
     if (!in) throw std::runtime_error("cannot read " + options.closed_native);
     for (std::string line; std::getline(in, line);) {
-      if (!line.empty() && line[0] != '#') g_closed_native.insert(line);
+      if (line.empty() || line[0] == '#') continue;
+      const std::size_t sp = line.find(' ');
+      g_closed_native[line.substr(0, sp)] = sp == std::string::npos ? line : line.substr(sp + 1);
     }
   }
   g_static_const_list = options.static_const_list;
@@ -6339,7 +6350,7 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
         }
       } else if (in.op == mrb::OP_SETCONST) {
         const std::string name = sym_at(irep, in.args.at(1), in.pc);
-        const std::string full = sclass ? std::string("?") : scope.empty() ? name : scope + "::" + name;
+        const std::string full = (sclass && !g_closed_consts) ? std::string("?") : scope.empty() ? name : scope + "::" + name;
         sh.def_nonclass.insert(full);
         sh.const_defs[name].insert(full);
         sh.def_site[{&irep, in.pc}] = full;
@@ -6441,7 +6452,7 @@ CRes const_resolve(const Shared &sh, const mrb::Irep &irep, const std::string &n
   if (g_module_mode) return r;
   const auto lx = sh.lexical.find(&irep);
   const std::string scope = lx == sh.lexical.end() ? std::string() : lx->second;
-  if (scope.find("<<") != std::string::npos) return r;
+  if (!g_closed_consts && scope.find("<<") != std::string::npos) return r;
   const auto d = sh.const_defs.find(name);
   if (d == sh.const_defs.end()) {
     r.kind = CKind::Native;
@@ -6555,9 +6566,11 @@ std::string closed_ancestor_def(const Shared &sh, const mrb::Irep &irep, const s
 // name of B's definition, else "". A name some site defines at a place not known ("?") is not read so.
 std::string mcnst_static_def(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                              const std::set<std::size_t> &landing, std::size_t i, int depth = 0) {
-  if (depth > 8 || g_module_mode || sh.private_constants || i == 0 || insns[i].op != mrb::OP_GETMCNST || insns[i].ext != 0) return std::string();
-  const mrb::Insn &in = insns[i], &prev = insns[i - 1];
-  if (prev.ext != 0 || prev.args.empty() || prev.args[0] != in.args[0] || landing.count(in.pc) != 0) return std::string();
+  if (depth > 8 || g_module_mode || sh.private_constants || i == 0 || insns[i].op != mrb::OP_GETMCNST) return std::string();
+  const std::size_t pi = (insns[i].ext != 0 && i > 1) ? i - 2 : i - 1;  // (an EXT prefix is an instruction of its own)
+  const mrb::Insn &in = insns[i], &prev = insns[pi];
+  if (prev.args.empty() || prev.args[0] != in.args[0] || landing.count(in.pc) != 0 || (pi + 1 != i && landing.count(insns[i - 1].pc) != 0))
+    return std::string();
   const std::string name = sym_at(irep, in.args.at(1), in.pc);
   const auto d = sh.const_defs.find(name);
   if (d == sh.const_defs.end() || d->second.count("?") != 0) return std::string();
@@ -6571,7 +6584,7 @@ std::string mcnst_static_def(const Shared &sh, const mrb::Irep &irep, const std:
       recv = closed_ancestor_def(sh, irep, rname, why);
     } else return std::string();
   } else if (prev.op == mrb::OP_GETMCNST) {
-    recv = mcnst_static_def(sh, irep, insns, landing, i - 1, depth + 1);
+    recv = mcnst_static_def(sh, irep, insns, landing, pi, depth + 1);
   }
   if (recv.empty() || sh.def_count.count(recv) == 0 || sh.def_nonclass.count(recv) != 0) return std::string();
   const std::string target = recv + "::" + name;
@@ -6748,9 +6761,22 @@ ClosedRes closed_const(Shared &sh, const mrb::Irep &irep, std::size_t pc, const 
   std::string def;
   ClosedRes none;
   switch (r.kind) {
-    case CKind::Lexical: case CKind::Top: def = r.def; break;
+    case CKind::Lexical: def = r.def; break;
+    case CKind::Top:
+      // a core class the program reopens is read from the start's global, not from the reopening
+      def = g_closed_native.count(name) != 0 ? "\x01native:" + name : r.def;
+      break;
     case CKind::Ancestor: def = closed_ancestor_def(sh, irep, name, none.why); break;
     case CKind::Native:
+      if (g_closed_host.count(name) != 0) {
+        // a read that runs while the program loads is before the host defines it
+        if (sh.load_seq.count({&irep, pc}) != 0) {
+          none.why = "stays a lookup: host constant read while loading";
+          break;
+        }
+        def = "\x01host:" + name;
+        break;
+      }
       if (g_closed_native.count(name) != 0) {
         // read once at the start of the program (closed_native_init), by the name: the same global for every scope
         def = "\x01native:" + name;
@@ -6759,15 +6785,72 @@ ClosedRes closed_const(Shared &sh, const mrb::Irep &irep, std::size_t pc, const 
       none.why = "stays a lookup: native constant";
       break;
     case CKind::Dynamic: none.why = "stays a lookup: defined at an unknown place"; break;
-    case CKind::Lenient: none.why = "stays a lookup: read by its last name"; break;
+    case CKind::Lenient:
+      if (g_closed_native.count(name) != 0) {
+        def = "\x01native:" + name;
+        break;
+      }
+      none.why = "stays a lookup: read by its last name";
+      break;
   }
   if (def.empty()) return none;
   return closed_for_def(sh, irep, pc, def);
 }
 
+// The path of a constant `A::B` (a GETMCNST at insns[i]) whose receiver is a core or host constant of --closed-native or a class the
+// program defines, and that the program does not define itself (a native member): read once at the start, like a closed native.
+std::string closed_native_path(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                               const std::set<std::size_t> &landing, std::size_t i, int depth = 0) {
+  if (depth > 8 || i == 0 || insns[i].op != mrb::OP_GETMCNST) return std::string();
+  const std::size_t pi = (insns[i].ext != 0 && i > 1) ? i - 2 : i - 1;
+  const mrb::Insn &in = insns[i], &prev = insns[pi];
+  if (prev.args.empty() || prev.args[0] != in.args[0] || landing.count(in.pc) != 0 || (pi + 1 != i && landing.count(insns[i - 1].pc) != 0))
+    return std::string();
+  const std::string name = sym_at(irep, in.args.at(1), in.pc);
+  std::string recv;
+  if (prev.op == mrb::OP_GETCONST) {
+    const std::string rname = sym_at(irep, prev.args.at(1), prev.pc);
+    const CRes r = const_resolve(sh, irep, rname);
+    const auto nat = g_closed_native.find(rname);
+    if (nat != g_closed_native.end() && (r.kind == CKind::Native || r.kind == CKind::Lenient || r.kind == CKind::Top)) recv = nat->second;
+    else if (r.kind == CKind::Lexical || r.kind == CKind::Top) recv = r.def;
+    else if (r.kind == CKind::Ancestor) {
+      std::string why;
+      recv = closed_ancestor_def(sh, irep, rname, why);
+    }
+    if (!recv.empty() && sh.def_nonclass.count(recv) != 0) return std::string();
+  } else if (prev.op == mrb::OP_GETMCNST) {
+    recv = mcnst_static_def(sh, irep, insns, landing, pi);
+    if (recv.empty()) recv = closed_native_path(sh, irep, insns, landing, pi, depth + 1);
+    if (!recv.empty() && sh.def_nonclass.count(recv) != 0) return std::string();
+  }
+  if (recv.empty()) return std::string();
+  const std::string target = recv + "::" + name;
+  const auto d = sh.const_defs.find(name);
+  if (d != sh.const_defs.end() && (d->second.count(target) != 0 || d->second.count("?") != 0)) return std::string();
+  return target;
+}
+
 ClosedRes closed_mcnst(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing,
                        std::size_t i) {
-  const std::string def = mcnst_static_def(sh, irep, insns, landing, i);
+  std::string def = mcnst_static_def(sh, irep, insns, landing, i);
+  {
+    // `::Name`: the top level's constant
+    const std::size_t pi = (insns[i].ext != 0 && i > 1) ? i - 2 : i - 1;
+    if (def.empty() && i > 0 && insns[pi].op == mrb::OP_OCLASS && insns[pi].args[0] == insns[i].args[0] && landing.count(insns[i].pc) == 0) {
+      const std::string name = sym_at(irep, insns[i].args.at(1), insns[i].pc);
+      const auto d = sh.const_defs.find(name);
+      if (g_closed_native.count(name) != 0) def = "\x01native:" + name;
+      else if (d != sh.const_defs.end() && d->second.count("?") == 0 && d->second.count(name) != 0) def = name;
+    }
+  }
+  if (def.empty() && !g_closed_native.empty()) {
+    const std::string path = closed_native_path(sh, irep, insns, landing, i);
+    if (!path.empty()) {
+      g_closed_native.emplace(path, path);
+      def = "\x01native:" + path;
+    }
+  }
   if (def.empty()) {
     ClosedRes r;
     r.why = "stays a lookup: A::B of a receiver not proven";
@@ -21253,10 +21336,21 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       c.line("(eval (call void &\"mrbbc_cslots_init\" @\"mrbbc_cslots\" (const int " + std::to_string(sh.cslot_id.size()) + ")))");
       // --closed-native: the core and host constants the program reads by name, each one global read once now
       for (const auto &[key, id] : sh.cslot_id) {
-        if (key[0] != '\x01') continue;
+        if (key.compare(0, 8, "\x01native:") != 0) continue;
         const std::string p = c.fresh();
         c.line("(let " + p + " (ptr unsigned_char) (offset @\"mrbbc_cslots\" " + std::to_string(static_cast<long>(id) * g_value_bytes) + "))");
-        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + p + " " + sym_str_arg(sh, key.substr(8)) + "))");
+        const std::string path = g_closed_native.at(key.substr(8));
+        std::size_t at = 0;
+        bool first = true;
+        while (at <= path.size()) {
+          std::size_t sep = path.find("::", at);
+          if (sep == std::string::npos) sep = path.size();
+          const std::string seg = path.substr(at, sep - at);
+          if (first) c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + p + " " + sym_str_arg(sh, seg) + "))");
+          else c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getmcnst") + "\" " + p + " " + p + " " + sym_str_arg(sh, seg) + "))");
+          first = false;
+          at = sep + 2;
+        }
       }
     }
     // mrbgem layers: the classes of the removed gems (their constants NameError), and the methods of the removed gems a
@@ -21292,6 +21386,19 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     }
   }
   // a block (including class_blocks and Concern class_methods/included blocks) has public default visibility at its start
+  if (g_closed_consts && kind == Kind::Method && !g_closed_host.empty()) {
+    // --closed-host: the host's constants exist now (the entry runs after it sets them), each one global read once
+    const auto mn = sh.method_names.find(&irep);
+    const auto lx = sh.lexical.find(&irep);
+    if (mn != sh.method_names.end() && mn->second == "initialize" && lx != sh.lexical.end() && lx->second == "RPG2k") {
+      for (const auto &[key, id] : sh.cslot_id) {
+        if (key.compare(0, 6, "\x01host:") != 0) continue;
+        const std::string p = c.fresh();
+        c.line("(let " + p + " (ptr unsigned_char) (offset @\"mrbbc_cslots\" " + std::to_string(static_cast<long>(id) * g_value_bytes) + "))");
+        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getconst") + "\" " + p + " " + sym_str_arg(sh, key.substr(6)) + "))");
+      }
+    }
+  }
   if (kind == Kind::Block) {
     c.add_slot("visibility", kV());
     store_int_const(c, "$\"visibility\"", 0);
