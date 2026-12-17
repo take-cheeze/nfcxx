@@ -492,27 +492,14 @@
 (system-effects "_ZNSt7forwardI" "EEOT_RNSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
 (system-effects "_ZNSt7forwardI" "EEOT_ONSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
 (system-effects "_ZSt9addressofI" "EPT_RS" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
-; erase(iterator) of std::map, std::set, std::unordered_map and std::unordered_set (the single-position overloads): the container is taken
-; exclusively, as insert and erase(key) do, and the position is a `position` argument, as for a vector's erase: the loans its pointer
-; holds (and the temporaries' loans of the container) end at the call, so a copy of the erased iterator that is used afterwards is
-; `inactive-loan`, and a reference to an element that is used afterwards is `loan-conflict`. The result (the following element) is an
-; iterator into the nodes the container owns. The erased node's destructor runs unseen (the values are those the insert contracts
-; accepted, which hold no local address). The range overload erase(first, last) is not described.
-(system-effects "_ZNSt3mapI" "E5eraseB5cxx11ESt17_Rb_tree_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZSt17_Rb_tree_iteratorI")))
-(system-effects "_ZNSt3mapI" "E5eraseESt23_Rb_tree_const_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZSt23_Rb_tree_const_iteratorI")))
-(system-effects "_ZNSt3mapI" "E5eraseB5cxx11ESt23_Rb_tree_const_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZSt23_Rb_tree_const_iteratorI")))
-(system-effects "_ZNSt3setI" "E5eraseB5cxx11ESt23_Rb_tree_const_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZSt23_Rb_tree_const_iteratorI")))
-(system-effects "_ZNSt3setI" "E5eraseESt23_Rb_tree_const_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZSt23_Rb_tree_const_iteratorI")))
-(system-effects "_ZNSt13unordered_mapI" "E5eraseENSt8__detail14_Node_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZNSt8__detail14_Node_iteratorI")))
-(system-effects "_ZNSt13unordered_mapI" "E5eraseENSt8__detail20_Node_const_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZNSt8__detail20_Node_const_iteratorI")))
-(system-effects "_ZNSt13unordered_setI" "E5eraseENSt8__detail14_Node_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZNSt8__detail14_Node_iteratorI")))
-(system-effects "_ZNSt13unordered_setI" "E5eraseENSt8__detail20_Node_const_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZNSt8__detail20_Node_const_iteratorI")))
-; std::string::erase(const_iterator), erase(first, last) and insert(const_iterator, char): the string is taken exclusively (a pointer or
-; iterator into its characters is invalidated, as the vector's insert and erase), the positions are `position` arguments (their loans end
-; at the call), and the result is an iterator into the characters the string owns. A char is a scalar: nothing it keeps is an address.
-(system-effects "_ZNSt7__cxx1112basic_stringI" "E5eraseEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZN9__gnu_cxx17__normal_iteratorI")))
-(system-effects "_ZNSt7__cxx1112basic_stringI" "E5eraseEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZN9__gnu_cxx17__normal_iteratorI") (position "_ZN9__gnu_cxx17__normal_iteratorI")))
-(system-effects "_ZNSt7__cxx1112basic_stringI" "E6insertEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (position "_ZN9__gnu_cxx17__normal_iteratorI") value))
+; erase(iterator) of std::map, std::set, std::unordered_map, std::unordered_set and std::string, and erase(first, last) of the string, are NOT
+; described: the iterator must be dereferenceable (not end(), not of an empty container, not of another container), which the checker cannot prove
+; (g.erase(m.end()), s.erase(s.find(missing)) and a.erase(b.begin()) are undefined; library6/erase_*_refused.cpp).
+; std::string::insert(const_iterator, char): the string is taken exclusively (a pointer or iterator into its characters is invalidated, as the
+; vector's insert), and the position is an `ownpos` argument: a `position` (its loans end at the call) that must be exactly begin() or end() of
+; THIS string, unmoved. An iterator of another string, or one moved by an unknown amount (begin() + 90), names no position of this one and is
+; refused (`position is not the container's own begin() or end()`). A char is a scalar: nothing it keeps is an address.
+(system-effects "_ZNSt7__cxx1112basic_stringI" "E6insertEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (ownpos "_ZN9__gnu_cxx17__normal_iteratorI") value))
 ; Algorithms over a range of a vector's or string's scalar elements (`sbyval`: a __normal_iterator whose element is a scalar that is not a
 ; pointer; `scalar`/`svalue`: the value searched for or written is a scalar too), with no callback: count, max_element, min_element, remove,
 ; unique, iota, lower_bound, upper_bound and binary_search. Only built-in operations run on the elements, so no code of the program runs inside
