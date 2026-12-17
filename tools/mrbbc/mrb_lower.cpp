@@ -4304,8 +4304,12 @@ bool sclass_call(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
       alias_method_names(irep, insns, i, fresh, old) && (plain_symbol(fresh) || operator_symbol(fresh)) &&
       (plain_symbol(old) || operator_symbol(old)))
     return true;
+  if (name == "include" && sh.defined.count(name) == 0 && in.op == mrb::OP_SSEND && in.args[2] >= 1 &&
+      in.args[2] != 15 && (in.args[2] >> 4) == 0)
+    return true;
   const bool bare = in.op == mrb::OP_SSEND0 || in.args[2] == 0;
-  return bare && (name == "private" || name == "public" || name == "protected");
+  return (bare || (in.op == mrb::OP_SSEND && (in.args[2] >> 4) == 0 && (in.args[2] & 0x0f) != 15)) &&
+         sh.defined.count(name) == 0 && (name == "private" || name == "public" || name == "protected");
 }
 
 // Whether an instruction reads or acts on self, which a `class << obj` body (and a block it makes) has as the object, not as
@@ -19064,6 +19068,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                symbol_data(sh, old) + "\"))");
         break;
       }
+      case mrb::OP_UNDEF: {
+        if (kind != Kind::Main && kind != Kind::Class)
+          throw Refused("refused: UNDEF outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
+        const std::string name = sym_at(irep, x[0], in.pc);
+        const int singleton = sh.sclass_bodies.count(&irep) != 0 ? 1 : 0;
+        c.line("(eval (call void &\"mrbbc_undef\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" (const int " +
+               num(singleton) + ")))");
+        break;
+      }
       case mrb::OP_METHOD:
         // the body of a wide def (wide_def): the DEF after it defines it, and R[a] is not read past that DEF
         if (wide_def(insns, idx) == nullptr) {
@@ -19727,13 +19740,19 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (sd) c.line("))");
           break;
         }
-        // private, public or protected with no arguments in a `class << obj` body (sclass_call): the default visibility of the
-        // singleton defs and accessors that follow, which is the body's visibility slot (the mode they take). The call is nil
-        // (CRuby's value; the pinned mruby gives the singleton class, which the lowering does not make).
-        if (sh.sclass_bodies.count(&irep) != 0 && (name == "private" || name == "public" || name == "protected") && n == 0 &&
-            k == 0 && in.op != mrb::OP_SSENDB) {
-          store_int_const(c, "$\"visibility\"", name == "private" ? 1 : name == "protected" ? 2 : 0);
-          store_tag(c, c.reg(x[0]), kTagNil);
+        // private, public or protected in a `class << obj` body (sclass_call): bare sets default visibility, with names
+        // sets visibility of singleton methods.
+        if (sh.sclass_bodies.count(&irep) != 0 && (name == "private" || name == "public" || name == "protected") &&
+            k == 0 && n != 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+          const int visibility = name == "private" ? 1 : name == "protected" ? 2 : 0;
+          if (n == 0) {
+            store_int_const(c, "$\"visibility\"", visibility);
+            store_tag(c, c.reg(x[0]), kTagNil);
+          } else {
+            const CallArgs ca = emit_call_args(c, "svis_argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+            c.line("(eval (call void &\"mrbbc_visibility_singleton\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv +
+                   " " + ca.argc + " (const int " + num(visibility) + ")))");
+          }
           break;
         }
         // alias_method of two literal names in a `class << obj` body (sclass_call): an alias among the singleton methods of
@@ -20268,6 +20287,21 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_kernel_putc\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
           break;
         }
+        // Kernel#__method__: the current method's name as a Symbol, or nil outside a method
+        if (name == "__method__" && sh.defined.count(name) == 0 && k == 0 && n == 0 && in.op != mrb::OP_SSENDB) {
+          const mrb::Irep *home = kind == Kind::Method ? &irep : nullptr;
+          if (kind == Kind::Block) {
+            auto it = sh.block_method.find(&irep);
+            if (it != sh.block_method.end()) home = it->second;
+          }
+          if (home != nullptr && sh.method_names.count(home) != 0) {
+            c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " +
+                   sym_str_arg(sh, sh.method_names.at(home)) + "))");
+          } else {
+            store_tag(c, c.reg(x[0]), kTagNil);
+          }
+          break;
+        }
         // new and hash of self, a name the program defines on some class that is not self's owner's chain (owner_chain_clear):
         // the explicit call on self finds Object's method, as CRuby's lookup does
         const bool lift = (name == "new" || name == "hash" || object_builtin_lift(name)) && owner_chain_clear(sh, home, name);
@@ -20291,11 +20325,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // program's Object), extend in self's singleton.
         if ((name == "include" || name == "extend") && sh.defined.count(name) == 0 && k == 0 && n >= 1 &&
             in.op != mrb::OP_SSENDB) {
-          // in a `class << obj` body self is obj, while the include would be of its singleton class (not lowered)
-          if (sh.sclass_bodies.count(&irep) != 0) refuse_method(name, "in a singleton class body is not lowered yet");
+          const int mode = (name == "extend" || (name == "include" && sh.sclass_bodies.count(&irep) != 0)) ? 1 : 0;
           const CallArgs ca = emit_call_args(c, "incargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_include\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
-                 " (const int " + num(name == "include" ? 0 : 1) + ")))");
+                 " (const int " + num(mode) + ")))");
           break;
         }
         // prepend of modules in a class or module body (mrbbc_prepend): the modules go in a vector of their own, self first (a
@@ -21449,7 +21482,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if ((in.op == mrb::OP_SSENDB || in.op == mrb::OP_SSEND) && sh.defined.count("define_method") == 0 &&
           sym_at(irep, in.args[1], in.pc) == "define_method")
         continue;
-      if (kind == Kind::Class && in.op == mrb::OP_ALIAS) continue;
+      if (kind == Kind::Class && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) continue;
       if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
       // a class or module opened in a `class << self` body of a class (CLASS or MODULE, then the EXEC of its body unless the
       // body is empty): one of the singleton class (mrbbc_class_singleton)

@@ -6742,6 +6742,84 @@ RT_SHARED void no_method(const char *name, const MV *recv) {
 
 /* The Module visibility declarations (private/public/protected) are private methods; lowering calls this for a self call.
  * Named inherited methods are copied locally, preserving the body and its lookup context. */
+void mrbbc_undef(const MV *target, const char *name, int singleton) {
+  MDef buf, **list = NULL;
+  const MDef *found = NULL;
+  const char *cname = NULL;
+  if (singleton) {
+    if (tag_of(target) == MRBBC_CLS) {
+      found = find_sdef_chain(cls_of(target), name, &buf);
+      list = &cls_of(target)->sdefs;
+      cname = cls_of(target)->name;
+    } else if (tag_of(target) == MRBBC_OBJ) {
+      found = find_obj_sdef(target, name, &buf);
+      list = &obj_x(obj_of(target))->sdefs;
+      cname = class_name(target);
+    } else {
+      mrbbc_raise("NotImplementedError", "undef in the singleton class of this value is not lowered yet");
+    }
+    check_mutable(target);
+    if (found == NULL || found->id < 0) {
+      char message[512];
+      snprintf(message, sizeof message, "undefined method '%s' for class #<Class:%s>", name, cname);
+      mrbbc_raise("NameError", message);
+    }
+  } else {
+    MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
+    MV owner = ptr_value(MRBBC_CLS, c);
+    check_mutable(&owner);
+    found = find_chain(c, name, NULL, &buf);
+    list = &c->defs;
+    if (found == NULL || found->id < 0) {
+      char message[512];
+      snprintf(message, sizeof message, "undefined method '%s' for class %s", name, c->name);
+      mrbbc_raise("NameError", message);
+    }
+  }
+  add_def(list, persist_name(name), -1, 0, 0, 0);
+}
+
+void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, int visibility) {
+  MDef buf, **list = NULL;
+  long i;
+  if (tag_of(self) == MRBBC_CLS) list = &cls_of(self)->sdefs;
+  else if (tag_of(self) == MRBBC_OBJ) list = &obj_x(obj_of(self))->sdefs;
+  else no_method(visibility == 1 ? "private" : visibility == 2 ? "protected" : "public", self);
+  check_mutable(self);
+  for (i = 1; i <= argc; i++) {
+    const char *name;
+    const MDef *found;
+    MDef saved, *d;
+    if (tag_of(&argv[i]) != MRBBC_SYM) {
+      char msg[256];
+      const char *type = tag_of(&argv[i]) == MRBBC_CLS && cls_of(&argv[i])->is_module ? "Module" : type_text(&argv[i]);
+      snprintf(msg, sizeof msg, "wrong argument type %s (expected Symbol)", type);
+      mrbbc_raise("TypeError", msg);
+    }
+    name = sym_of(&argv[i]);
+    found = tag_of(self) == MRBBC_CLS ? find_sdef_chain(cls_of(self), name, &buf) : find_obj_sdef(self, name, &buf);
+    if (found == NULL) {
+      char msg[512];
+      if (builtin_name(name)) mrbbc_raise("NotImplementedError", "visibility of a builtin method is not lowered yet");
+      snprintf(msg, sizeof msg, "undefined method '%s' for class #<Class:%s>", name,
+               tag_of(self) == MRBBC_CLS ? cls_of(self)->name : class_name(self));
+      mrbbc_raise("NameError", msg);
+    }
+    saved = *found;
+    d = add_def(list, name, saved.id, saved.min, saved.max, saved.kd | (saved.fast ? 2 : 0));
+    dm_copy(d, &saved);
+    d->visibility = visibility;
+    d->alias_owner = tag_of(self) == MRBBC_CLS ? cls_of(self) : obj_of(self)->cls;
+  }
+  if (argc == 1) {
+    rc_fput(dst, argv[1]);
+  } else {
+    MV out = new_ary_value(argc);
+    for (i = 1; i <= argc; i++) mrbbc_ary_push(&out, &argv[i]);
+    rc_fput(dst, out);
+  }
+}
+
 void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility) {
   MDef buf;
   MClass *c;
