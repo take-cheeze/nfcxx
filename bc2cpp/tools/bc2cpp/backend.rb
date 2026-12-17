@@ -124,7 +124,7 @@ module Bc2cppBackend
 
     # BC2CPP_MRBBC_NATIVE=name,name: methods a native mrbgem provides (the lowerer's --native-method)
     natives = (ENV.fetch('BC2CPP_MRBBC_NATIVE', '').split(',').reject(&:empty?) | cli_natives)
-    lower_args = ["--value=#{options.fetch(:value, '8')}"]
+    lower_args = ["--value=#{options.fetch(:value, '8')}", '--sym-names']
     lower_args << "--pointer=#{options[:pointer]}" if options[:pointer]
     lower_args << '--no-ic' if options[:no_ic]
     # a counting runtime (RT_CFLAGS, mrbbc_build.rb: the verifier or MRBBC_RC) counts the register copies too
