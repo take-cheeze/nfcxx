@@ -257,8 +257,23 @@ typedef struct Buf {
 } Buf;
 #define BUF_INIT {NULL, 0, 0, NULL, NULL}
 
+/* MRBBC_BUILTIN_SETJMP=1 (GCC): a raise returns to its protected region through __builtin_setjmp, whose buffer is five words
+ * where a hard-float Cortex-M4's jmp_buf is 160 bytes, and a nested region's frame sits on the deepest stacks. */
+#ifndef MRBBC_BUILTIN_SETJMP
+#define MRBBC_BUILTIN_SETJMP 0
+#endif
+#if MRBBC_BUILTIN_SETJMP
+typedef void *MrbbcJump[5];
+#define MRBBC_SETJMP(b) __builtin_setjmp(b)
+#define MRBBC_LONGJMP(b) __builtin_longjmp((b), 1)
+#else
+typedef jmp_buf MrbbcJump;
+#define MRBBC_SETJMP(b) setjmp(b)
+#define MRBBC_LONGJMP(b) longjmp((b), 1)
+#endif
+
 typedef struct RuntimeGuard {
-  jmp_buf jump;
+  MrbbcJump jump;
   MrbbcCallError *error;
   Buf *buffers;
   MrbbcGCFrame *gc; /* gc_top under the guarded body (a raise closes the opened frames above it: frames_close_to) */

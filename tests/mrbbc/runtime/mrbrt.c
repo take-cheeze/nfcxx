@@ -535,7 +535,7 @@ static void raise_record(const char *cls, const char *message, const MV *excepti
     /* Free live temporary buffers before longjmp invalidates the stack records that own them. */
     while (runtime_guard->buffers) buf_release(runtime_guard->buffers);
     frames_close_to(runtime_guard->gc);
-    longjmp(runtime_guard->jump, 1);
+    MRBBC_LONGJMP(runtime_guard->jump);
   }
   uncaught_exit(cls, message);
 }
@@ -26155,6 +26155,12 @@ MRBBC_NO_ASAN static void scan_range(uintptr_t lo, uintptr_t hi) {
  * is found too. */
 static void *fiber_stack_hi(void);
 MRBBC_NO_ASAN static void scan_c_stack(void) {
+#if MRBBC_BUILTIN_SETJMP
+  volatile int here = 0;
+  uintptr_t lo;
+  __builtin_unwind_init();
+  lo = (uintptr_t)&here;
+#else
   jmp_buf regs;
   volatile int here = 0;
   uintptr_t lo;
@@ -26162,6 +26168,7 @@ MRBBC_NO_ASAN static void scan_c_stack(void) {
   setjmp(regs);
   lo = (uintptr_t)&here;
   if ((uintptr_t)&regs < lo) lo = (uintptr_t)&regs;
+#endif
   scan_range(lo, (uintptr_t)fiber_stack_hi());
   (void)here;
 }
@@ -27846,7 +27853,7 @@ int mrbbc_protect(void (*body)(void *), void *data, MrbbcCallError *error) {
   guard.buffers = NULL;
   guard.gc = gc_top;
   runtime_guard = &guard;
-  failed = setjmp(guard.jump);
+  failed = MRBBC_SETJMP(guard.jump);
   if (!failed) {
     body(data);
     while (guard.buffers) buf_release(guard.buffers);
