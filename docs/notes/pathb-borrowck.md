@@ -2869,6 +2869,15 @@ by-value comparator).
 own, which `byval_into_external_ok.cpp` and `into_external_ok.cpp` keep accepting for heap pointers. A function that dereferences a pointer
 a by-value argument holds gets no summary, so its caller is refused (`byval_deref_refused.cpp`).
 
+Measured on the per-function census (`--emitted-only --infer-summaries --infer-loan-ends`, every effects file, 115 first-party
+files that dump; the same flags before and after): the five refusals fell from 472 functions to 19 (`memory call arguments require
+known local provenance` 253 -> 18, `return with unknown pointer provenance` 59 -> 0, `into effects require one known local
+place` 71 -> 0, `memory call argument does not have a pointer ABI class` 67 -> 0, `projection requires known local pointer
+provenance` 22 -> 1); refused functions 6563 -> 6159, checked 10505 -> 10909, errors 0 -> 0, no checker crash, no file gained a
+refusal, and every file keeps its exit status. Most of the functions that left the five went on to `calls require lifetime/effect
+contracts` or were accepted. The census stopped at 115 of the 154 first-party files (the largest ones, whose checks take most
+of an hour each under load, were not reached).
+
 Known gaps: a by-value struct with no semantic layout record (only an `abi-type`) gives no pointer offsets, so its pointers stay
 unknown; a moved loaded result (`return id(c.q)`) is a ranged view, which a caller refuses on a scalar local ("pointer arithmetic
 requires a local array object"); a null pointer passed to a parameter whose inferred mode is `read` or `write`
