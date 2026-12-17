@@ -466,6 +466,21 @@ for name in cond_early cond_else cond_always cond_test; do
   echo "ok   conditional_temporary.cpp $name"
   pass=$((pass + 1))
 done
+# A zero-filled conditional temporary (conditional_zero_temporary.cpp) is registered in the arm that makes it. The checker
+# still reports a real missing drop on it: the destructor under the flag removed, or the object registered at the zero-fill
+# before the expression (as the lowering once did), so that the arm that makes none leaves it live.
+NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir tests/pathb-borrow/destructors/conditional_zero_temporary.cpp > "$tmp/zero.ir" 2>/dev/null
+perl -0pe 's/\n\s*\(eval \(call void &"_ZN1VD1Ev" (\$"tmp(?:\.\d+)?")\)\)\n\s*\(drop-state "tmp(?:\.\d+)?"\)\)\)\)\)/))))/' "$tmp/zero.ir" > "$tmp/zero_nodrop.ir"
+perl -0pe 's/\n(\s*)\(drop-live "(tmp(?:\.\d+)?)"\)(\n\s*\(let %\d+ \(ptr \(const \(struct "V"\)\)\) \(bitcast)/$3/; s/\n(\s*)\(store \(ptr long\) \$("tmp(?:\.\d+)?") \(null/\n$1(drop-live $2)\n$1(store (ptr long) \$$2 (null/' "$tmp/zero.ir" > "$tmp/zero_early.ir"
+for name in zero_nodrop zero_early; do
+  cmp -s "$tmp/zero.ir" "$tmp/$name.ir" && { echo "FAIL conditional_zero_temporary.cpp $name: mutation not applied"; exit 1; }
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-summaries --infer-loan-ends "$tmp/$name.ir" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" = 1 ] && grep -Eq ': missing-drop: tmp' "$tmp/out" ||
+    { echo "FAIL conditional_zero_temporary.cpp $name: expected a missing-drop, got exit $rc"; cat "$tmp/out"; exit 1; }
+  echo "ok   conditional_zero_temporary.cpp $name"
+  pass=$((pass + 1))
+done
 # Without the drop facts the dangling temporary goes unnoticed (its storage lasts for the whole function), and the QBE
 # is the same. The accepted program runs natively.
 NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir tests/pathb-borrow/destructors/temporary_dangling.cpp > "$tmp/dtor.ir"

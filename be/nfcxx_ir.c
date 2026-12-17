@@ -1006,11 +1006,16 @@ static void ir_weak_decl(a_routine_ptr r)
   ir_buf_close(&g);
 }
 
+/* Set while the zeroing of a declared object is lowered (ir_decl_zero): with the borrow facts its lines are marked \007, so
+   ir_implicit_regs does not take the zero stores for the object's construction (see there). ir_tmp_write drops the mark. */
+static int ir_zero_marking;
+
 static void ir_line(int d, const char *text)
 {
   int i;
   fputc('\n', nf_out);
   for (i = 0; i < d; i++) fputs("  ", nf_out);
+  if (ir_zero_marking) fputc('\007', nf_out);
   fputs(text, nf_out);
 }
 
@@ -2249,7 +2254,12 @@ static void ir_tmp_widen(const char *data, size_t len);
 /* An object no call registers (a temporary whose constructor makes no code: the empty allocator() of a default argument,
    `const _Alloc& __a = _Alloc()`) is registered before its first use after each of its destructions, in the order of the
    text: at its first use, and again in each loop iteration that destroys it. The landing pads only destroy objects that
-   are live, so a use there registers nothing; they follow the body, and the scan stops at the first. */
+   are live, so a use there registers nothing; they follow the body, and the scan stops at the first. The zeroing of a
+   declared temporary (ir_decl_zero, lines marked \007) is not a use: EDG zero-initializes a temporary whose
+   initializer is all zero (`std::vector<int64_t>{}`) at the declaration, before the full expression, and calls no
+   constructor; a conditional temporary of ?: is destroyed only under its guard flag, so registering it at the zeroing
+   would leave it live on the path that never made it (a missing-drop that is not one). It is registered at the first
+   real use, in the arm that makes it. */
 typedef struct ir_reg_at {
   size_t at;
   const char *op;
@@ -2283,7 +2293,7 @@ static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
       if (eol - p >= 8 && strncmp(data + p, "(eh-pad ", 8) == 0) break;
       if (ir_line_mentions(data, p, eol, drop)) {
         live = 0;
-      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' &&
+      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' &&
                  strncmp(data + p, "(decl ", 6) != 0 && strncmp(data + p, "(scope-end ", 11) != 0 &&
                  ir_line_mentions(data, p, eol, op)) {
         if (n == cap) {
@@ -2364,6 +2374,12 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
         fputs(ir_fmt(entry ? "(decl %s temp)" : "(scope-end %s)", u->op), out);
       }
       rest = p + 1;
+    } else if (p < eol && data[p] == '\007') { /* a declaration's zeroing: the line itself */
+      if (i > 0) fputc('\n', out);
+      fwrite(data + i, 1, p - i, out);
+      fwrite(data + p + 1, 1, eol - p - 1, out);
+      i = eol + 1;
+      continue;
     } else {
       if (i > 0) fputc('\n', out);
       fwrite(data + i, 1, eol - i, out);
@@ -8960,8 +8976,11 @@ static void ir_decl_zero(a_statement_ptr s)
     get_variable_initializer(var, ir_cur_scope, &kind, &ini);
     if ((kind == initk_zero ||
          (kind == initk_dynamic && var->initializer.dynamic != NULL && var->initializer.dynamic->is_partially_initialized)) &&
-        !ir_init_follows(s, var))
+        !ir_init_follows(s, var)) {
+      ir_zero_marking = ir_borrow && ir_is_class_type(var->type);
       ir_zero_object(ir_var_addr(var, var->type, ir_is_volatile(var->type)), var->type);
+      ir_zero_marking = 0;
+    }
     /* -ftrivial-auto-var-init=zero: an automatic variable with no initializer is all-bits-zero from its declaration (padding
        too, as gcc's), each time the declaration is reached. A jump past the declaration skips the zeroing, as in gcc. A
        variable-length array has a stmk_vla_decl, not this; a reference has an initializer by the language. */
@@ -9417,7 +9436,9 @@ static void ir_stmt_init(a_statement_ptr s, int d)
   }
   if (init->kind == dik_constant) {
     ir_val dst = ir_var_addr(init->variable, init->variable->type, ir_is_volatile(init->variable->type));
+    ir_zero_marking = ir_borrow && ir_is_class_type(init->variable->type);
     ir_init_constant(dst, init->variant.constant.ptr, init->variable->type);
+    ir_zero_marking = 0;
     return;
   }
   if (init->kind == dik_expression) {

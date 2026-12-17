@@ -717,6 +717,13 @@ The checker treats an object obligation as a C++ object's lifetime, not as Rust 
   the paths with that value, so the destructor runs on an object made on every path where the flag is 1.
   Setting the flag in an arm that makes nothing, setting it to 1 before the expression, or testing anything
   but the flag is still refused.
+- A conditional temporary whose initializer is all zero (`std::vector<int64_t>{}` in `a ? a->ints : std::vector<int64_t>{}`) has
+  no constructor call: EDG declares it zero-initialized and the lowering zero-fills it before the expression, outside
+  the arms. That zero-fill is not its construction (`ir_decl_zero` and a constant `stmk_init` of a class object mark
+  their lines, and `ir_implicit_regs` skips them), so `drop-live` goes to the arm's first real use, as for an empty
+  `allocator()`. The checker was right to report `missing-drop` for an object registered before the flag test, and
+  the bug was the registration: the other arm made nothing yet held a live object. `conditional_zero_temporary.cpp`
+  is accepted; with the destructor removed, or the object registered at the zero-fill, it is `missing-drop`.
 - After the destructor, the bytes read as dropped until the storage ends: a read through any pointer to
   the object is `use-after-drop`. A write is refused, because placement new could make a new object there
   and the checker cannot tell that from a store. A temporary made again in a loop reuses its storage: the
