@@ -166,6 +166,19 @@ def clear_stores(addr, ty, types, offset: 0, regs: nil, depth: 0)
   out
 end
 
+# The statements that clear SZ bytes at ADDR of Rust type TY: typed stores where the layout is known
+# (clear_stores), else one zero-fill. A zero-fill takes ADDR's address, which stops QBE from promoting
+# a slot that is only loaded and stored, so the stores are preferred. REGS is the function's register
+# counter (unique names over the function).
+def clear_or_zero_fill(stmts, addr, ty, sz, types, regs)
+  stores = ty ? clear_stores(addr, ty, types, regs: regs) : nil
+  if stores.nil?
+    stmts << "(zero-fill #{sz} #{addr})"
+  else
+    stmts.concat(stores)
+  end
+end
+
 def rust_type_to_pathb(ty, types)
   ty = ty.strip
   case ty
@@ -1967,7 +1980,7 @@ def split_i128(val, signed)
   [v & ((1 << 64) - 1), (v >> 64) & ((1 << 64) - 1)]
 end
 
-def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret)
+def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret, clear_regs = nil)
   dst_root = parse_place(dst_place)[:root] rescue dst_place.split(/[^A-Za-z0-9_]/).first
   mc = rhs.strip.match(/^([+-]?\d+)\s+(i128|u128)$/)
   if mc
@@ -1986,7 +1999,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
     ret_active = pathb_ret != "void" || $agg_ret
     composite = rhs.start_with?("ENUM") || rhs.start_with?("{") || rhs.start_with?("UNION") || rhs.start_with?('"') || rhs.start_with?("MAKEDST") || rhs.start_with?("CAST") || rhs.start_with?("DSTPTR") || rhs.start_with?("DSTMETA") || (rhs.start_with?("(") && rhs.include?(",")) || (rhs.start_with?("[") && rhs.end_with?("]"))
     if composite && ret_active
-      regi = store_rvalue("$\"retval\"", rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret)
+      regi = store_rvalue("$\"retval\"", rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret, clear_regs)
       unless $agg_ret
         r = regi; regi += 1
         stmts << "(let %#{r} #{pathb_ret} (load #{pathb_ret} $\"retval\"))"
@@ -2124,7 +2137,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
       end
       taddr = toff == 0 ? addr_root : begin r = regi; regi += 1; stmts << "(let %#{r} (ptr #{fpt}) (offset #{addr_root} #{toff}))"; "%#{r}"; end
       if arm.nil? || arm[:val] == "*"
-        stmts << "(zero-fill #{sz} #{addr_root})"
+        clear_or_zero_fill(stmts, addr_root, fty, sz, types, clear_regs)
       else
         lit = arm[:val]
         blen = 0
@@ -3042,7 +3055,7 @@ functions.each do |fn|
         # its local slots have a byte (the C ABI's), which a store through the pointer must not touch.
         unless !$borrow && place.include?("*") && rhs.start_with?("=") &&
                is_zst_ty((place_type(place, types, locals, params) rescue nil), types)
-          regi = store_rvalue(place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret)
+          regi = store_rvalue(place, rhs, types, locals, params, param_reg, stmts, regi, lines, pathb_ret, clear_regs)
         end
         if $borrow
           mir_move_copies(stmts, from, mir_moved_operands(rhs), types, locals, params, drop_inside)
@@ -3418,7 +3431,7 @@ functions.each do |fn|
                 dsz, _ = type_size_align(dty, types)
                 if dsz > 0
                   daddr = dest == "RETURN" ? "$\"retval\"" : place_addr(dest, types, locals, params, param_reg, stmts, regi)[0]
-                  stmts << "(zero-fill #{dsz} #{daddr})"
+                  clear_or_zero_fill(stmts, daddr, dty, dsz, types, clear_regs)
                 end
               end
             end
@@ -3435,7 +3448,7 @@ functions.each do |fn|
               dsz, _ = type_size_align(dest_ty, types)
               if dsz > 0
                 daddr = dest == "RETURN" ? "$\"retval\"" : place_addr(dest, types, locals, params, param_reg, stmts, regi)[0]
-                stmts << "(zero-fill #{dsz} #{daddr})"
+                clear_or_zero_fill(stmts, daddr, dest_ty, dsz, types, clear_regs)
               end
             end
           when "transmute", "transmute_unchecked"
