@@ -1697,7 +1697,7 @@ allocation. Template modes (the checker only: `system-effects` is never seen by 
   element, a `std::string_view`, and a source of another type (a `reference_wrapper<const long>` built from a `const long *`) get no
   contract (`vector_ptr_ilist_refused.cpp`, `vector_ptr_range_refused.cpp`, `vector_string_view_range_refused.cpp`,
   `vector_refwrapper_range_refused.cpp`). A struct is plain when its members are, **and** no copy or move constructor or assignment
-  defined in the module does more than copy members (`SYSTEM_EFFECTS_BAD_COPIERS`: a body that refers to global data, or calls a
+  defined in the module does more than copy members (`SYSTEM_EFFECTS_BAD_COPIERS`, for any constructor or assignment of the module that takes the struct itself first, by reference or by value, with any further parameters: `S(const S &, int = 0)`, `S(S &&, int = 0)`, `operator=(S)`; `copyctor_defarg_refused.cpp`, `copyctor_defarg_n_refused.cpp`, `movector_defarg_refused.cpp`, `assign_byval_refused.cpp`; the harmless `copyctor_defarg_ok.cpp` stays accepted: a body that refers to global data, or calls a
   function that is not a copy/move/assignment/destructor that is itself such, makes the struct non-plain), since the library copies
   through it unseen (`copyctor_leak_refused.cpp`, `copyctor_ilist_refused.cpp`, and `copyctor_pushback_refused.cpp`, which `push_back`
   on main accepted too: the same rule fixes it).

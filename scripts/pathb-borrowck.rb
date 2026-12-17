@@ -5313,12 +5313,13 @@ def system_effects_template(f, path)
   {prefix: f[1].to_s, infix: f[2].to_s, returns: f[3].drop(1), throws: f[4], modes: f[5].drop(1)}
 end
 
-# Structs whose copy or move constructor or assignment, defined in the module, may do more than copy its members: a library function
+# Structs whose constructor or assignment that takes the struct itself (by reference or by value, with any further parameters: a copy or
+# move constructor, operator=, S(const S &, int = 0)), defined in the module, may do more than copy its members: a library function
 # that copies an element (a contracted vector constructor or push_back) calls it unseen, so a struct with one is not plain.
 SYSTEM_EFFECTS_BAD_COPIERS = {}
 
 def system_effects_copier_name?(n)
-  %w[C1ERK C2ERK C1EO C2EO aSERK aSEO].any? { |k| n.include?(k) }
+  %w[C1E C2E aSE].any? { |k| n.include?(k) }
 end
 
 # Whether the defined function `name` only copies, moves, assigns and destroys members, as an implicitly defined one does: its body
@@ -5365,7 +5366,11 @@ def system_effects_note_copiers(forms)
     sname = system_effects_struct(t)
     next unless sname
     # a copy or move constructor or an assignment: the one other parameter is a reference to the same struct
-    next unless ps.length == 2 && bh(ps[1]) == 'param' && bh(unconst(ps[1][3])) == 'ptr' && system_effects_struct(unconst(unconst(ps[1][3])[1])) == sname
+    # (any further parameters, defaulted or not, are allowed: S(const S &, int = 0), operator=(S) by value, ...)
+    next unless ps.length >= 2 && bh(ps[1]) == 'param'
+    t1 = unconst(ps[1][3])
+    t1 = unconst(t1[1]) if bh(t1) == 'ptr' || bh(t1) == 'byval'
+    next unless system_effects_struct(t1) == sname
     SYSTEM_EFFECTS_BAD_COPIERS[sname] = true unless system_effects_implicit_like?(defs, name, {})
   end
 end
