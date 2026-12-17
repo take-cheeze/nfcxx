@@ -670,7 +670,7 @@ void set_module_options(const LowerOptions &options) {
 constexpr int kFirstReg = 6;
 // The deepest block the lowering takes (the runtime's MRBBC_MAX_DEPTH: a closure keeps that many frames), and a block's
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
-constexpr long kMaxDepth = 16;
+long g_max_depth = 16;  // LowerOptions::max_depth
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
@@ -818,9 +818,9 @@ int g_pointer_bytes = 8;
 // The size of the collector's record of a frame (mrbrt.h, MrbbcGCFrame: nine pointer-sized words, including the alias dispatch
 // context; with source positions, the file and the line register's address too).
 constexpr std::size_t kGcFrameWords = 9;
-std::size_t gc_frame_bytes() { return (g_source_positions ? kGcFrameWords + 2 : kGcFrameWords) * static_cast<std::size_t>(g_pointer_bytes); }
+constexpr std::size_t kGcHeaderWords = 5;
 // A block record's slot: the runtime's MRBBC_BLK_REC_BYTES, a GCHdr and a Clo of the target's pointer size.
-std::size_t blk_rec_bytes() { return g_pointer_bytes == 4 ? 320 : 640; }
+std::size_t blk_rec_bytes() { return static_cast<std::size_t>(g_pointer_bytes == 4 ? 192 + 8 * g_max_depth : 384 + 16 * g_max_depth); }
 bool g_no_ic = false;
 int g_call_error_bytes = 352;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
@@ -837,6 +837,22 @@ bool g_send_ic_inline = true;
 // frame is linked (ENTER_INLINE) and unlinked (root_frame) in place, a pending exit is a load (emit_unwind_check), and the
 // ivar and send cells compare the epoch itself, which starts at 1 so that a zeroed cell never matches
 bool g_rt_direct = true;
+// The record of a frame without a heap frame, an open closure list or a rescue is its first five words (mrbrt.h,
+// MRBBC_GCF_TAIL); the others carry the tail. RT_DIRECT writes the whole record in place, and source positions keep their words
+// after it, so both give every frame all of it.
+bool gc_frame_split() { return !g_rt_direct && !g_source_positions; }
+std::size_t gc_frame_bytes(bool tail = true) {
+  const std::size_t words = !tail && gc_frame_split() ? kGcHeaderWords : g_source_positions ? kGcFrameWords + 2 : kGcFrameWords;
+  return words * static_cast<std::size_t>(g_pointer_bytes);
+}
+// Whether a function's body (root_frame's output) uses the record's tail: a heap frame keeps its owner there, an open frame its
+// closures, a rescue its errors.
+bool frame_needs_tail(const std::string &body) {
+  for (const char *call : {"mrbbc_gc_enter_heap", "mrbbc_gc_enter_block", "mrbbc_error_roots", "mrbbc_gc_tail", "mrbbc_gc_leave_open"}) {
+    if (body.find(call) != std::string::npos) return true;
+  }
+  return false;
+}
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
 constexpr unsigned long kEnterInlineMax = 64;
 bool g_no_mul_inline = false;
@@ -8787,6 +8803,7 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
       out << "  (eval (call void &\"mrbbc_error_roots\" $\"gcf\" $\"rerr\" $\"" << saved_error << "\"))\n";
     }
   }
+  if (c.open_frame && region_data.empty() && !c.heap) out << "  (eval (call void &\"mrbbc_gc_tail\" $\"gcf\"))\n";
   if (g_source_positions && region_data.empty()) {
     // the module's file names, NUL-separated, and the function's line register (mrbrt.h, MrbbcGCFrame's pos_file and
     // pos_line), for mrbbc_source_positions; a region's record keeps them NULL, as the runtime set them. A call's store
@@ -9186,7 +9203,7 @@ bool iter_open_whole(const Shared &sh, const mrb::Irep &body);
 bool iter_block_ok(const Shared &sh, const mrb::Irep &body) {
   if (sh.lambda_bodies.count(&body) != 0 || sh.dm_bodies.count(&body) != 0) return false;
   const auto d = sh.depth.find(&body);
-  if (d == sh.depth.end() || d->second < 1 || d->second > kMaxDepth) return false;
+  if (d == sh.depth.end() || d->second < 1 || d->second > g_max_depth) return false;
   if (makes_frame_closure(body) && !iter_stack_frame(body, iter_inline_sites(sh, body, mrb::decode_iseq(body), Kind::Block)) &&
       !iter_open_whole(sh, body))
     return false;
@@ -9578,7 +9595,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   if (s.disp) {
     const std::string d = "itd" + std::to_string(s.block_pc);
     if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == d; }) == c.raw_slots.end())
-      c.raw_slots.emplace_back(d, 8 * kMaxDepth);
+      c.raw_slots.emplace_back(d, static_cast<std::size_t>(g_pointer_bytes * g_max_depth));
     disp = "$\"" + d + "\"";
     c.line("(eval (call void &\"mrbbc_it_disp\" " + disp + " %3 %5 (const long " + num(sh.depth.at(&c.irep) - 1) + ")))");
   }
@@ -15190,6 +15207,9 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   // which the handler starts before. The ensure clause is at ens (for an ensure alone, ens is the handler, rt).
   const bool rescue = two || ensure_mixed || rescue_region(irep, kind);
   const bool ensure = two || ensure_mixed || ensure_region(irep, kind);
+  // a plain rescue (no ensure, nested or second region) on a target with split records keeps its error in a slot of one pointer
+  // that a raise fills (mrbbc_protect_p) instead of a whole record on the stack: the deepest stacks hold rescues
+  const bool err_slot = gc_frame_split() && rescue && !ensure && !two && !nest && !mixed;
   std::size_t rb = 0, re = 0, rt = 0, ens = 0;
   if (two) {
     rb = two_pcs.rb;
@@ -17830,8 +17850,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         }
         const std::string clo = "clo" + std::to_string(in.pc);
         c.add_slot(clo, kV());  // unused by the runtime, which makes the closure (Clo) on the heap
-        if (sh.depth.at(&body) > kMaxDepth) {
-          throw Refused("refused: a block nested more than " + std::to_string(kMaxDepth) + " levels is not lowered yet (pc " +
+        if (sh.depth.at(&body) > g_max_depth) {
+          throw Refused("refused: a block nested more than " + std::to_string(g_max_depth) + " levels is not lowered yet (pc " +
                         std::to_string(in.pc) + ")");
         }
         // the home of the block: this frame for a method or the main program, the block's own home for a block
@@ -20060,7 +20080,13 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
 
   const std::size_t frame_values = static_cast<std::size_t>(frame_regs) + slot_values(c);
   close_unwind_exit(c);
-  const std::string body = expand_copies(c, root_frame(c, frame_regs, c.body.str(), "", rescue || nest, two ? "rsave" : mixed ? "nerr" : "rerr"));
+  std::string body = expand_copies(c, root_frame(c, frame_regs, c.body.str(), "", rescue || nest, two ? "rsave" : mixed ? "nerr" : "rerr"));
+  if (err_slot) {
+    for (const char *call : {"mrbbc_error_roots", "mrbbc_protect", "mrbbc_rescue_class", "mrbbc_reraise"}) {
+      const std::string from = std::string("&\"") + call + "\"", to = std::string("&\"") + call + "_p\"";
+      for (std::size_t at = body.find(from); at != std::string::npos; at = body.find(from, at + to.size())) body.replace(at, from.size(), to);
+    }
+  }
   std::ostringstream fn;
   fn << "(function \"" << fname << "\" (ret void) (params (param %0 \"ret\" (ptr (struct \"MV\")))";
   if (kind == Kind::Method) {
@@ -20074,14 +20100,14 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
   }
   fn << ")\n";
   if (!c.heap) fn << "  (slot \"frame\" (struct \"MV\") " << kV() * frame_values << " " << kAlign() << ")\n";
-  fn << "  (slot \"gcf\" (struct \"MV\") " << gc_frame_bytes() << " 8)\n";
+  fn << "  (slot \"gcf\" (struct \"MV\") " << gc_frame_bytes(frame_needs_tail(body)) << " 8)\n";
   for (const auto &s : c.raw_slots) fn << "  (slot \"" << s.first << "\" (struct \"MV\") " << s.second << " 8)\n";
   if (rescue) {
     // the record mrbbc_protect's region reads and writes (96 bytes: status, the frame, ret, argv, then the kind's words: blk,
     // argc, kw for a method; argc, frame, home, disp and the addresses of retval and rethome for a block) and the error
     // mrbbc_protect records (MrbbcCallError, 96 + 256 bytes and one value); rsave keeps the body's error while the rescue clause runs
     fn << "  (slot \"rdata\" (struct \"MV\") 96 8)\n";
-    fn << "  (slot \"rerr\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
+    fn << "  (slot \"rerr\" (struct \"MV\") " << (err_slot ? static_cast<std::size_t>(g_pointer_bytes) : g_call_error_bytes + kV()) << " 8)\n";
     if (ensure) fn << "  (slot \"retpend\" (struct \"MV\") 8 8)\n";
     if (two) fn << "  (slot \"rsave\" (struct \"MV\") " << g_call_error_bytes + kV() << " 8)\n";
     fn << "  (slot \"rethome\" (struct \"MV\") 8 8)\n";
@@ -20142,7 +20168,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     std::ostringstream rfn;
     rfn << "(function \"" << r->fn << "\" (ret void) (params (param " << kData << " \"data\" (ptr unsigned_char)))\n";
     rfn << "  (slot \"frame\" (struct \"MV\") " << kV() * std::max<std::size_t>(region_values, 1) << " " << kAlign() << ")\n";
-    rfn << "  (slot \"gcf\" (struct \"MV\") " << gc_frame_bytes() << " 8)\n";
+    rfn << "  (slot \"gcf\" (struct \"MV\") @@GCF@@ 8)\n";
     if (nest || mixed) {
       for (const Region *ch : regions) {
         if (ch->parent == r && !ch->rec.empty()) rfn << "  (slot \"" << ch->rec << "\" (struct \"MV\") " << (carriers.count(ch) != 0 ? 120 : 96) << " 8)\n";
@@ -20189,8 +20215,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         }
       }
     }
-    rfn << expand_copies(rc, root_frame(rc, 0, rbody, kData)) << ")\n";
-    sh.functions += rfn.str();
+    const std::string rframe = expand_copies(rc, root_frame(rc, 0, rbody, kData));
+    rfn << rframe << ")\n";
+    std::string rtext = rfn.str();
+    const std::string gcf_token = "@@GCF@@";
+    rtext.replace(rtext.find(gcf_token), gcf_token.size(), std::to_string(gc_frame_bytes(frame_needs_tail(rframe))));
+    sh.functions += rtext;
   }
 }
 
@@ -20300,7 +20330,7 @@ void emit_i64_exports(Shared &sh, const LowerOptions &options) {
     out << "(function \"mrbbc_i64_" << name << "\" (ret long_long) (params";
     for (long i = 0; i < arity; i++) out << " (param %" << i << " \"a" << i << "\" long_long)";
     out << ")\n  (slot \"boxed\" (struct \"MV\") " << (arity + 3) * kV() << " " << kAlign() << ")\n"
-        << "  (slot \"gcf\" (struct \"MV\") " << gc_frame_bytes() << " 8)\n";
+        << "  (slot \"gcf\" (struct \"MV\") " << gc_frame_bytes(false) << " 8)\n";
     long next = arity;
     auto fresh = [&]() { return "%" + std::to_string(next++); };
     const std::string blk = fresh(), ret = fresh();
@@ -20860,6 +20890,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
   g_call_error_bytes = options.call_error_bytes;
+  g_max_depth = options.max_depth;
   g_rc_counts = options.rc_counts;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
@@ -21148,6 +21179,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
   g_call_error_bytes = options.call_error_bytes;
+  g_max_depth = options.max_depth;
   g_rc_counts = options.rc_counts;
   g_live_roots = options.live_roots;
   g_ver_loops = options.ver_loops;
