@@ -41,9 +41,9 @@ Dir.mktmpdir('mrbbc-world-runner') do |dir|
   File.write(wrong, 'exit 7')
   out, err, status = Open3.capture3(*args, '--reference-script', wrong)
   check.call("mismatch must fail: #{out}#{err}", !status.success? && out.include?('cases: 0/2'))
-  # an opcode the lowering does not take (UNDEF in a class body). A self call of an undefined name no longer stands for an
+  # an opcode the lowering does not take (UNDEF in a method body). A self call of an undefined name no longer stands for an
   # unsupported world: it is a NoMethodError at run time, as CRuby's.
-  File.write(source, "class C\n  def f = 0\n  undef f\nend\ndef main(args) = 0\nexit main(ARGV)\n")
+  File.write(source, "def g\n  undef f\nend\ndef main(args) = 0\nexit main(ARGV)\n")
   out, err, status = Open3.capture3(*args)
   check.call("unsupported world must fail lowering: #{out}#{err}", !status.success? && err.include?('refused:'))
   File.write(cases, "# no cases\n")

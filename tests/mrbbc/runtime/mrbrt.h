@@ -333,6 +333,8 @@ enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL,
        MRBBC_LIT_CSLOT /* the constant slot (mrbbc_cslot_set) of the SETCONST before */ };
 void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp);
 void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
+void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, int visibility);
+void mrbbc_undef(const MV *target, const char *name, int singleton);
 void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
 void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags); /* def recv.name (SDEF) */
 void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min, long max, int flags, const MV *mode); /* a def in a class << body */
