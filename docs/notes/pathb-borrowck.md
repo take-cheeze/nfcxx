@@ -2262,7 +2262,13 @@ as a pointer member, no new state:
   its member, storing the struct where it escapes, or reading it after either dies is still an error), and memory a
   place owns (a vector's element) stays refused, as its members may hold a local address.
 
-Fixtures: `tests/pathb-borrow/refmembers/` (`byval_*`, `ext_ok`, and the must-reject `bad_*`).
+A held effect that reaches external (or owned) memory names no place, so the overlap check cannot compare it with another
+argument: such a write is refused when another argument reaches external memory (`a reference member reaches external memory
+that another argument may reach`), and a by-value closure's write through a member bound to memory the caller owns (an argument
+or held region) is refused when another argument reaches caller memory too (`a closure writes memory the caller owns that
+another argument may reach`): the caller cannot see that two external pointers alias (`hole_*`).
+
+Fixtures: `tests/pathb-borrow/refmembers/` (`byval_*`, `ext_ok`, and the must-reject `bad_*` and `hole_*`).
 
 Census effect (the 11 files that showed the refusals; `reference member of untracked memory` or `of unknown pointer
 provenance`, then no refusal of either; no new error, check exit 3 as before): `tools/pathb-ptx-emit/emit_fn.cpp` 18 to 0,

@@ -1,0 +1,13 @@
+// A closure parameter passed by value with a vector parameter.
+// EXIT: 3
+// DIAG: refused:
+// ALL: 3
+#include <vector>
+template <class F>
+static std::vector<unsigned> map1(const std::vector<unsigned> &a, F f) {
+  std::vector<unsigned> r(a.size());
+  for (unsigned long i = 0; i < a.size(); i++) r[i] = f(a[i]);
+  return r;
+}
+struct W { std::vector<unsigned> &v; unsigned operator()(unsigned x) const { v.push_back(x); return x; } };
+ int f(const std::vector<unsigned> &a, W w) { return (int)map1(a, w).size(); }
