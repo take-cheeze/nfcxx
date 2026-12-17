@@ -2766,6 +2766,32 @@ Conservative cases fixed in the sources (no behaviour change), as in "Census tri
 Not fixed: `nfcuop_cgen.cpp` is checked within 25 minutes by no round (the per-function view of its IR is the slowest in the
 tree); the five files that the front end does not lower.
 
+## CI gate
+
+The census takes about 2 hours, so CI checks only what a change touches: `scripts/pathb-borrowck-gate.sh [-t SECONDS]
+[-j JOBS] [-f FILE]... [BASE]` (default BASE `origin/main`) takes `git diff --name-only --diff-filter=ACMR BASE...HEAD`,
+keeps the first-party C++ sources (`lib/`, `tools/`, `src/` and top-level `*.cpp`, `*.cc`, `*.cxx`; not `3rd/`, `tests/`,
+`build/`), and runs them through `scripts/pathb-borrowck-census.sh` (lowered with the borrow facts, checked function by
+function in the gate view, the IR deleted at once). It prints one line per file (`PASS`, `NOTE`, `FAIL`) and, for a `FAIL`, the
+checker's diagnostics (`FNERROR` lines, or the backtrace of a crash).
+
+| census status | gate |
+| --- | --- |
+| check exit 0 (checked), 3 (a function refused: a note only) | pass |
+| check exit 1 (lifetime error), 2 (malformed IR), any other status (a crash) | **fail**, exit 1 |
+| the file does not lower (a missing header, or the front end exits 1: the census's known-unlowerable list is in the script) | note, skipped |
+| a timeout (`-t`, default 600 s per step; the checker is quadratic on huge files) | note, skipped |
+| no changed first-party file | "nothing to check", exit 0 |
+
+The `borrowck-gate` job of `.github/workflows/ci.yml` runs it on every PR the general suites run on (`full_ci`; it is in
+the `build-and-test` gate's `needs` and in `CiScope::FULL_JOBS`, so a selected run must have it succeed). It restores
+`build/pathb` as the `pathb-test` job does (and runs `scripts/setup-pathb.sh` on a miss), but only when a first-party C++ file
+changed; otherwise it ends after the diff. A PR confined to the isolated trees (`tools/ocamlbc/`, `bc2cpp/`, docs) runs no
+general suites and is not gated.
+
+Local check before pushing: `scripts/pathb-borrowck-gate.sh` (needs `build/pathb`). A deliberately dangling local
+(`int* p; { int x = 0; p = &x; } return *p;`) in a touched file fails with `main: use-after-scope: x`.
+
 ### Census of the files that use `std::optional` (before the optional layout merged)
 
 The `std::optional<T>` layout ("Semantic struct layouts") gives more structs a record, so more contracts are usable and more

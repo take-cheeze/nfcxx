@@ -1,0 +1,1 @@
+`scripts/pathb-borrowck-gate.sh` and the `borrowck-gate` CI job check the first-party C++ files a PR touches with the Path B borrow checker, and fail on a lifetime error, malformed IR or a checker crash (a refusal or an unlowerable file is a note).
