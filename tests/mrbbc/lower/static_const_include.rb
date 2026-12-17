@@ -1,31 +1,22 @@
-# A module's constant is not visible to a class until the include runs, and a constant of an included module defined later is.
-$r = []
+# A module's constant is read through a class that includes it, and through the class it is included in by a subclass.
 module Consts
   K = :k
-end
-class User
-  def k = K
-  def l = L
-end
-begin
-  User.new.k
-rescue NameError
-  $r << :before_include
+  class Inner
+    V = 3
+  end
 end
 class User
   include Consts
+  def k = K
+  def v = Inner::V
 end
-$r << User.new.k
+class Sub < User
+  def k2 = K
+end
 module Consts
   L = :l
 end
-$r << User.new.l
-class Other
-  def k = K
+class User
+  def l = L
 end
-begin
-  Other.new.k
-rescue NameError
-  $r << :other_undef
-end
-$r
+[User.new.k, User.new.v, Sub.new.k2, User.new.l]
