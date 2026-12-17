@@ -627,6 +627,7 @@ module Qbe
       allocs
       escape_slots if returns_twice?(@blocks)
       plan_phis
+      moved, late = late_increments
       @prof_pad_used = false
       @prof_pass_through = Qbe.prof && Qbe.cxx && @form.drop(2).none? { |p| p.is_a?(Array) && %w[eh-noexcept eh-spec].include?(head(p)) }
       @blocks.each do |b|
@@ -647,7 +648,10 @@ module Qbe
         # instruction after hlt, so the block is cut there.
         halt = items.index { |it| %w[trap unreachable].include?(head(it)) }
         items = items[0..halt] if halt
-        items[0...-1].each { |item| item_lines(item) }
+        items[0...-1].each do |item|
+          item_lines(item) unless head(item) == "let" && moved[item[1]]
+        end
+        late[@cur]&.each { |item| item_lines(item) } unless halt
         pending_phi_operands(@cur)
         item_lines(items.last) if items.any?
       end
@@ -1252,9 +1256,9 @@ end
       return unless head(item) == "let" && !Qbe.ptr32
 
       _, r, t, rv = item
-      # A byte/halfword load can extend directly to a long. QBE also
+      # An integer load can extend directly to a long. QBE also
       # accepts the low word of that long at any original word uses.
-      if head(rv) == "load" && t == rv[1] && %w[unsigned_char unsigned_short].include?(t)
+      if head(rv) == "load" && t == rv[1] && t != "bool" && Qbe::INT_W.include?(t)
         @narrow_loads[r] = true
       elsif head(rv) == "iconv" && Qbe.cls(t) == "l"
         @wide_loads[rv[2]] = true
@@ -1456,6 +1460,39 @@ end
         walk.call(@form)
         counts
       end
+    end
+
+    # If the only use of i + constant is the incoming value of i on
+    # an unconditional back edge, compute it just before that jump.
+    # This lets QBE update i in place after the body's last read.
+    def late_increments
+      edges = {}
+      @blocks.each do |b|
+        b[2..].each do |phi|
+          next unless head(phi) == "phi"
+          phi[3..].each do |pred, val|
+            next unless val.is_a?(String)
+            src = @block_by_num[pred.to_s]
+            next unless src && head(src.last) == "br" && src.last[1].to_s == b[1].to_s
+            edges[val] = [phi[1], src[1].to_s]
+          end
+        end
+      end
+      moved = {}
+      late = {}
+      return moved, late if edges.empty?
+
+      @blocks.each do |b|
+        b[2..].each do |it|
+          next unless head(it) == "let" && (edge = edges[it[1]])
+          rv = it[3]
+          next unless head(rv) == "wadd" && rv[2] == edge[0] && head(rv[3]) == "const"
+          next unless reg_uses[it[1]] == 2
+          moved[it[1]] = true
+          (late[edge[1]] ||= []) << it
+        end
+      end
+      [moved, late]
     end
 
     def block_label(num) = "b#{num}"

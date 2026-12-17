@@ -3,6 +3,74 @@
 module MonomirScalarize
   module_function
 
+  # A wrapper constructs either variant, then a shared block moves the
+  # result and immediately matches it. Copy that short block onto known
+  # incoming edges so each can jump straight to the selected arm.
+  def thread_enum_moves(blocks, locals)
+    blocks.each do |pred, block|
+      next unless block.include?(" = ENUM ")
+      ctor = block.match(/^\t\tASSIGN (var\d+) = ENUM (\S+) ([01]) \{ [^;\n]*\};\n(?:\t\tSETFLAG df\d+ = [01];\n)?\t\tGOTO (\d+)\z/)
+      next unless ctor
+      src, ty, variant, target = ctor.captures
+      text = blocks[target]
+      next unless text && text.include?("SWITCH ")
+
+      # Only a move and an optional integer default may precede the
+      # switch. An intervening write to the result invalidates the tag.
+      join = text.match(/\A\t\tASSIGN (var\d+) = =#{src};\n(?:\t\tASSIGN (var\d+) = -?\d+ [ui](?:8|16|32|64|size);\n)?\t\tSWITCH \1 \{ (\d+), (\d+) \}\z/)
+      next unless join
+      dst, extra, left, right = join.captures
+      next if src == dst || extra == dst
+      next unless locals.assoc(src)&.last == ty && locals.assoc(dst)&.last == ty
+
+      moves = text[0...text.index("\t\tSWITCH ")]
+      arm = variant == "0" ? left : right
+      blocks[pred] = block.sub(/\t\tGOTO #{target}\z/) { moves + "\t\tGOTO #{arm}" }
+    end
+  end
+
+  # Split a pair of integer fields when its only borrow is used for
+  # field reads and an in-place increment. Reuse the reference local for
+  # the second field so SSA can keep a loop's bound invariant.
+  def scalarize_pairs(body, types)
+    return body unless body.include?(" = &mut var") && body.include?(" = { ")
+
+    locals = body.scan(/^\tlet (var\d+): (.+);$/).to_h
+    body.scan(/^\t\tASSIGN (var\d+) = &mut (var\d+);$/) do |ref, pair|
+      ty = locals[pair]
+      next unless ty && locals[ref] == "&mut #{ty}"
+      info = types[ty]
+      next unless info && !info[:tag] && !info[:drop] && info[:fields]&.size == 2
+      a, b = info[:fields]
+      int = a[:type]
+      next unless int == b[:type] && int.match?(/\A[ui](?:8|16|32|64|size)\z/)
+      next unless a[:off] == 0 && b[:off] > 0
+
+      uses = body.lines.grep(/\b(?:#{pair}|#{ref})\b/)
+      init = uses.grep(/^\t\tASSIGN #{pair} = /)
+      next unless init.size == 1
+      atom = /(?:-?\d+ #{int}|(?:var|arg)\d+)/
+      m = init.first.match(/\A\t\tASSIGN #{pair} = \{ (#{atom}), (#{atom}), \}: #{Regexp.escape(ty)};\n\z/)
+      next unless m && m.captures.none? { |v| v == pair || v == ref }
+      decl = "\tlet #{pair}: #{ty};\n"
+      ptr = "\tlet #{ref}: &mut #{ty};\n"
+      borrow = "\t\tASSIGN #{ref} = &mut #{pair};\n"
+      drop = "\t\tDROP #{ref};\n"
+      accesses = uses - [decl, ptr, borrow, drop, "\t\tDROP #{pair};\n", init.first]
+      next unless accesses.all? do |line|
+        line.scan(/\b(?:#{pair}|#{ref})\b/).size == 1 &&
+          (line.match?(/\A\t\tASSIGN var\d+ = =\(\*#{ref}\)\.[01];\n\z/) ||
+           line.match?(/\A\t\tCALL \(\*#{ref}\)\.0 = "unchecked_add"<#{int},>\(var\d+, 1 #{int}, \) goto \d+ else \d+\n\z/))
+      end
+
+      body = body.sub(decl, "\tlet #{pair}: #{int};\n").sub(ptr, "\tlet #{ref}: #{int};\n")
+      body = body.gsub(borrow, "").gsub(drop, "").gsub("(*#{ref}).0", pair).gsub("(*#{ref}).1", ref)
+      values = m.captures.map { |v| v.start_with?("var", "arg") ? "=#{v}" : v }
+      body = body.sub(init.first, "\t\tASSIGN #{pair} = #{values[0]};\n\t\tASSIGN #{ref} = #{values[1]};\n")
+    end
+    body
+  end
+
   # The first word holds the tag and padding. A single record copied
   # from a different local can cover more complete words immediately
   # after it. Keep clears for partial words and inactive variant space.

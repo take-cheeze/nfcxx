@@ -19,7 +19,10 @@ together because upstream changed how it serializes MIR string literals. To use 
 After monomorphisation the inliner considers small functions with up to 20 blocks and a budget of
 56 statements. Intrinsics and direct calls whose continuation diverges do not add to that cost.
 One other direct call may cost 12 statements if a conditional branch can skip it and rejoin at its
-continuation. This lets a vector push inline while growth stays out of line. A visible
+continuation. This lets a vector push inline while growth stays out of line. For monomir the same budget
+also covers a call in one arm of an initial two-way switch, or an entry call whose result
+the continuation switches on in a wrapper of at most eight blocks. This exposes both
+`HashMap::entry` and `Entry::or_insert` at their call site. A visible
 `#[inline(never)]` prevents post-monomorphisation expansion. Only the monomir backend requests the
 extra field records, since the C backend already defines those types.
 
@@ -28,6 +31,10 @@ flow straight to a move and switch. The move can be shared or repeated on both i
 For a single integer or shared integer reference with simple reads, each constructor transfers
 control directly to its arm. The payload stays in a scalar local. Reference drops are preserved.
 Other uses, including address escapes, keep the aggregate.
+
+When a block constructs a known variant before jumping to a move and a two-way switch,
+the lowerer can copy the move and an optional integer default onto that edge and jump
+directly to the matching arm. The original switch remains available to other predecessors.
 
 For functions with up to 256 blocks, the lowerer can defer a local's initial clear to its first
 use block. It checks that the block cannot execute twice and that all other uses follow it through
@@ -40,6 +47,11 @@ or a copy of the same type. Borrow checking uses the original MIR.
 For small aligned locals, one word store writes the little-endian tag and zeroes its padding.
 When a record copied from a distinct local starts at byte eight, only the complete words it
 overwrites can skip clearing. Partial words and unused variant space still get cleared.
+
+For a pair of equal integer types such as a range, the lowerer can reuse the pair and its
+mutable reference as two scalar locals. It checks all uses for field reads and an in-place
+increment of the first field. An escaping reference or a destructor keeps the pair intact.
+This lets SSA keep a constant upper bound out of the loop.
 
 When the only borrow of an integer occurs after a loop, the lowerer can keep the value in SSA
 until the borrow. It checks that no subsequent path reads the original local or repeats the borrow.
