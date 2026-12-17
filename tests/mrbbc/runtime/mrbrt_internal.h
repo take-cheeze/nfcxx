@@ -341,12 +341,13 @@ typedef struct MHash {
   /* the index of a hash with many keys (hash_index): open addressing of k + 1 by the keys' codes, over keys[0, idx_n);
    * built when looked up, extended by appends, dropped (hash_dirty) when a key is removed or moved. idx_off: a key has no
    * code (an object, a bignum, ...), so the hash is searched in order until it changes. */
-  long *idx;
+  void *idx; /* slots of 16 bits, or 32 with fl.idx32 */
   long idx_cap, idx_n;
   struct {
     unsigned has_dflt : 1;
     unsigned ident : 1; /* compare_by_identity: the keys are compared by identity, not by eql? */
     unsigned idx_off : 1;
+    unsigned idx32 : 1;
   } fl;
 } MHash;
 
