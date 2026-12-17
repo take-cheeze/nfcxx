@@ -63,6 +63,24 @@ For aggregate results the lowerer combines adjacent full-size copies through the
 temporary. When the source is a matching write-only local with no escaping address, the function
 can construct the value directly in its result buffer.
 
+### Closure calls and byte loops
+
+For a mutable closure with a single integer or boolean argument, the lowerer can
+resolve a local trait object through the method relocation at its vtable field offset.
+It checks the receiver, argument tuple and result types before inlining. When the
+object goes directly to a helper as the last argument, the lowerer makes a private
+copy of that helper for the known table. Other callers retain dynamic dispatch.
+The closure body must fit within 8 KiB of MIR and use simple control flow.
+
+The byte-loop pass matches the pinned library's inlined slice iterator, including
+its end pointer, unit stride and nonescaping temporaries. For a local array of
+two to eight bytes and a short loop body ending in a call, it emits one copy per
+element with a constant index. A different iterator implementation, runtime length
+or stride leaves the loop intact. Both passes run only for code generation.
+
+Run `ruby tests/mrustc/check-loops.rb` after setup to check the emitted IR and the
+fallbacks for missing vtable entries, mismatched lengths and non-unit strides.
+
 Run `ruby tests/mrustc/check-scalarize.rb` to check the rewrite and its fallback cases.
 Run `COMPARE_RUSTC=1 tests/mrustc/bench/run.sh` with Linux perf access to compare retired user
 instructions for optimized binaries. Each program runs three times and every result is checked.
@@ -161,7 +179,7 @@ See [Rust compile and runtime measurements](mrustc-speed.md) for the comparison 
 
 ### Runtime coverage
 
-Run `tests/mrustc/run-monomir.sh` for the 27 runtime programs. They cover const generic enum
+Run `tests/mrustc/run-monomir.sh` for the runtime programs. They cover const generic enum
 constructors, associated type bounds, ties-to-even rounding, pointer atomics, integer matches,
 threads, 128-bit arithmetic, bit intrinsics, string matches, unsized values, enum niches and drop flags.
 The suite runs with and without `MRUSTC_MONOMIR_OWN=1`. The floating-point intrinsics use libm's

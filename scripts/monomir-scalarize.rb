@@ -97,7 +97,7 @@ module MonomirScalarize
               when /\A(?:RETURN|DIVERGE)\z/ then []
               when /\A(?:GOTO|PANIC) (\d+)\z/ then [$1]
               when /\A(?:CALL|IF) .* goto (\d+) else (\d+)\z/ then [$1, $2]
-              when /\ASWITCH var\d+ \{ ([\d, ]+) \}\z/ then $1.scan(/\d+/)
+              when /\ASWITCH var\d+(?:@\d+ \.\d+)? \{ ([\d, ]+) \}\z/ then $1.scan(/\d+/)
               else return {}
               end
       return {} unless edges.all? { |target| blocks.key?(target) }

@@ -2162,7 +2162,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
         # Clear the aligned local before storing its tag, so no memset
         # call has to spill the live payload registers.
         local_words = !$borrow && toff == 0 && blen.between?(1, 7) &&
-                      dst_place.match?(/\Avar\d+\z/) && info[:align] >= 8 &&
+                      (dst_place == '$"retval"' || dst_place.match?(/\Avar\d+\z/)) && info[:align] >= 8 &&
                       sz.between?(8, 64) && sz % 8 == 0
         if local_words
           # The dump encodes the tag little-endian. Store its zero-padded
@@ -2493,6 +2493,15 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
     fsz, _ = fty ? type_size_align(fty, types) : [1,1]
     fpt = fty ? rust_type_to_pathb(fty, types) : "unsigned_char"
     addr, regi = place_addr(dst_place, types, locals, params, param_reg, stmts, regi)
+    # Splat a byte into a word for a local [u8; 8]. Table probes
+    # immediately reinterpret this array as an integer.
+    if !$borrow && n == 8 && fty == "u8" && dst_place.match?(/\Avar\d+\z/) && locals.assoc(dst_place)&.last == "[u8; 8]"
+      stmts << "(let %#{regi} unsigned_long (iconv unsigned_long #{fv}))"
+      mask = 0x0101_0101_0101_0101
+      stmts << "(let %#{regi + 1} unsigned_long (wmul unsigned_long %#{regi} (const unsigned_long #{mask})))"
+      stmts << "(store unsigned_long #{addr} %#{regi + 1})"
+      return regi + 2
+    end
     n.times do |k|
       off = k * fsz
       fa = off == 0 ? addr : begin r = regi; regi += 1; stmts << "(let %#{r} (ptr #{fpt}) (offset #{addr} #{off}))"; "%#{r}"; end
@@ -2697,6 +2706,7 @@ $abi_table = {}
 $array_types = {}
 
 require_relative "monomir-scalarize" unless $borrow
+require_relative "monomir-loops" unless $borrow
 functions = []
 src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
   # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
@@ -2814,6 +2824,7 @@ end
 # that only moves its enums is checked.
 enum_glue = $borrow ? types.values.select { |t| t[:tag] && t[:drop] }.map { |t| t[:drop] } : []
 
+MonomirLoops.specialize(functions, statics, types) unless $borrow
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 functions.each do |fn|
   header = fn[:header]
@@ -2865,6 +2876,7 @@ functions.each do |fn|
     pathb_ret = "void"
   end
   body = fn[:body]
+  specialized = fn[:specialized]
   next if leaves && leaves.restore(name, header, body)
   unless $borrow
     body = MonomirScalarize.fold_linear_arrays(body, params)
@@ -2885,13 +2897,14 @@ functions.each do |fn|
   body.scan(/^\t(\d+): \{\n(.*?)\n\t\}/m) do |num, content|
     blocks[num] = content
   end
-  block_nums = body.scan(/^\t(\d+): \{\s*$/).flatten.sort_by(&:to_i)
 
   unless $borrow
+    blocks.merge!(MonomirLoops.unroll_bytes(blocks, locals))
     MonomirScalarize.thread_enum_moves(blocks, locals)
     successors = MonomirScalarize.successors_for(blocks)
     MonomirScalarize.spill_final_borrows(blocks, locals, successors)
   end
+  block_nums = blocks.keys.sort_by(&:to_i)
   slot_lines = []
   if pathb_ret != "void" || agg_ret
     rsz, ral = type_size_align(ret, types)
@@ -2910,6 +2923,7 @@ functions.each do |fn|
     end
     al = 1 if al == 0
     sz = 1 if sz == 0
+    al = 8 if !$borrow && t == "[u8; 8]" # a repeated byte can use a word store
     slot_lines << "(slot #{n.inspect} #{rust_type_to_pathb(t, types)} #{sz} #{al})"
   end
   # --borrow: the drop obligations of the locals and by-value parameters with drop glue
@@ -4902,7 +4916,7 @@ functions.each do |fn|
   # rlib objects (linked for the functions the dump lacks); the strong
   # definitions there win, and only this program's own functions bind here.
   # The bin main and its closures are unique to the dump either way. --linkage: as in the C route's object.
-  func_text << "  #{linkage_attr(name)}"
+  func_text << "  #{specialized ? '(static)' : linkage_attr(name)}"
   slot_lines.each { |s| func_text << "  #{s}" }
   ($lit_slots || []).each { |s| func_text << "  #{s}" }
   # A value with an `impl Drop` is a deep obligation: its drop may use the references it holds, so

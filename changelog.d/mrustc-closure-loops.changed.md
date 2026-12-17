@@ -1,0 +1,1 @@
+- Reduce HashMap lookup instructions by specializing known closure calls and unrolling short fixed-size byte loops in the Rust monomir backend.

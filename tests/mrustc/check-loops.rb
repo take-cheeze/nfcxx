@@ -1,0 +1,39 @@
+#!/usr/bin/env ruby
+# Verify the rewrites against the pinned compiler's MIR, including bailouts.
+require "tmpdir"
+require "rbconfig"
+
+Dir.chdir(File.expand_path("../..", __dir__))
+compiler = ENV.fetch("MRUSTC", "build/mrustc/src/bin/mrustc")
+std = ENV.fetch("MRUSTC_STD", "build/mrustc/src/output-1.90.0")
+Dir.mktmpdir do |dir|
+  out = "#{dir}/prog"
+  system({"MRUSTC_TARGET_VER" => "1.90"}, compiler, "tests/mrustc/loop_ops.rs", "-o", out,
+         "-L", std, "--edition", "2021", "-C", "codegen-type=monomir", "-O", out: File::NULL, exception: true)
+  mir = File.read("#{out}.mir")
+  translate = lambda do |text|
+    File.write("#{out}.mir", text)
+    system(RbConfig.ruby, "scripts/monomir-to-pathb.rb", "#{out}.mir", "#{out}.ir", exception: true)
+    File.read("#{out}.ir")
+  end
+  ir = translate.call(mir)
+  fn = ->(text, name) { text[/^\(function "ZRG1cD3bin#{name.length}#{name}0g".*?^\)/m] or abort "missing #{name}" }
+  indirect = /\(call unsigned_long %/
+  abort "local dispatch" if fn.call(ir, "dispatch").match?(indirect)
+  abort "generic consumer was changed" unless fn.call(ir, "apply").match?(indirect)
+  clones = ir.scan(/^\(function "ZRclosure_.*?^\)/m)
+  abort "expected two private consumers" unless clones.size == 2 && clones.all? { |s| s.include?("(static)") && !s.match?(indirect) }
+  abort "missing indexed loads" unless fn.call(ir, "fold").match?(/\(offset \$"var\d+" 7\)/)
+
+  # Only change the MIR passed to the translator. No altered program runs.
+  missing = mir.gsub(/@24\+8 = [\w$]+8call_mut0g,/, "")
+  fallback = translate.call(missing)
+  abort "missing relocation" unless fn.call(fallback, "dispatch").match?(indirect) && !fallback.include?("ZRclosure_")
+  [mir.gsub(/(MAKEDST var\d+, )8 usize;/) { "#{$1}7 usize;" },
+   mir.gsub(" = 1 usize;", " = 2 usize;")].each do |changed|
+    abort "test did not edit MIR" if changed == mir
+    original = fn.call(translate.call(changed), "fold")
+    abort "unexpected unrolling" unless original.scan("(wmul unsigned_long").size == 1
+  end
+end
+puts "ok   closure dispatch and byte loops"
