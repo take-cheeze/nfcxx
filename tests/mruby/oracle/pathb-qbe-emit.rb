@@ -654,12 +654,12 @@ class BorrowCallEffects
       into_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'into' }
       uses_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'uses' }
       held_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'held' }
-      # (success zero), (success arg K): the call succeeded when its integer result is 0, or equals argument K (an int
-      # value argument): its init and counted-init effects hold only then (stat, fread; see apply_call).
+      # (success zero), (success arg K), (success nonzero): the call succeeded when its integer result is 0, or equals argument K
+      # (an int value argument), or its integer or bool result is nonzero: its init and counted-init effects hold only then (stat, fread; see apply_call).
       success_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'success' }
       alias_forms -= into_forms + uses_forms + held_forms + success_forms
       raise bad, 'success contract form' unless success_forms.length <= 1 &&
-        success_forms.all? { |g| g == ['success', 'zero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
+        success_forms.all? { |g| g == ['success', 'zero'] || g == ['success', 'nonzero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
       # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
       external_result = alias_forms == [['external']]
       if external_result

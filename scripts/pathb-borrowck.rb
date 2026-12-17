@@ -488,12 +488,12 @@ class BorrowCallEffects
     uses_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'uses' }
     # (held K OFF MODE): the callee reaches the object a reference member of argument K refers to (see below).
     held_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'held' }
-    # (success zero), (success arg K): the call succeeded when its integer result is 0, or equals argument K (an int
-    # value argument): its init and counted-init effects hold only then (stat, fread; see apply_call).
+    # (success zero), (success arg K), (success nonzero): the call succeeded when its integer result is 0, or equals argument K
+    # (an int value argument), or its integer or bool result is nonzero: its init and counted-init effects hold only then (stat, fread; see apply_call).
     success_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'success' }
     alias_forms -= into_forms + uses_forms + held_forms + success_forms
     raise bad, 'success contract form' unless success_forms.length <= 1 &&
-      success_forms.all? { |g| g == ['success', 'zero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
+      success_forms.all? { |g| g == ['success', 'zero'] || g == ['success', 'nonzero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
     # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
     external_result = alias_forms == [['external']]
     if external_result
@@ -750,9 +750,9 @@ class BorrowCallEffects
         end
       end
     end
-    success = success_forms[0] && (success_forms[0][1] == 'zero' ? {kind: 'zero'} : {kind: 'arg', arg: layouts.number(success_forms[0][2])})
+    success = success_forms[0] && (success_forms[0][1] == 'arg' ? {kind: 'arg', arg: layouts.number(success_forms[0][2])} : {kind: success_forms[0][1]})
     if success
-      raise refused, 'success contracts require an integer result' unless STRING_COUNTS.include?(result)
+      raise refused, 'success contracts require an integer result' unless STRING_COUNTS.include?(result) || (success[:kind] == 'nonzero' && result == 'bool')
       raise refused, 'a string write holds unconditionally' if args.any? { |a| a[0] == 'counted-write-str' }
       k = success[:arg]
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
@@ -1250,10 +1250,17 @@ class LocalLifetime
 
   # Write and init promise defined fields on every normal return; consume
   # obligations are checked with the other pending drops.
-  def check_contract_exit(state)
+  # A summary with a success condition ((success zero|nonzero), verified as inferred summaries are) needs its init
+  # arguments written only where the function returns a success value: at a `return` VALUE (REACHED: the value is the
+  # operand, which may be nil for a void return), success_exit_state. Falling off the end reaches no value, so it needs
+  # them as an unconditional summary does.
+  def check_contract_exit(state, reached = false, value = nil)
+    succ_state = @summary[:success] && reached ? success_exit_state(value, state) : state
     @regions.each_value do |r|
       next unless %w[write init].include?(r[:mode])
-      ok = r[:required].all? { |i| state[byte_key(r[:name], i)] == ['initialized'] }
+      st = r[:mode] == 'init' ? succ_state : state
+      next if st.nil?
+      ok = r[:required].all? { |i| st[byte_key(r[:name], i)] == ['initialized'] }
       diagnostic('contract-output-uninitialized', r[:name]) unless ok
     end
     # (into K OFF (loaded J OFF2)): on every return the pointer at OFF of argument K is the one argument J held at OFF2
@@ -2094,6 +2101,7 @@ class LocalLifetime
     flags = {}
     bad = {}
     tests = [] # [condition register, [slot ...]]
+    reassigned = {} # registers a (set ...) gives another value: a success call's result is no longer the call's
     walk = lambda do |xs|
       xs.each do |x|
         next unless x.is_a?(Array)
@@ -2103,6 +2111,8 @@ class LocalLifetime
             v = bh(x[3]) == 'const' && x[3].length == 3 && x[1] == 'int' ? x[3][2] : nil
             %w[0 1].include?(v) ? flags[x[2].name] = true : bad[x[2].name] = true
           end
+        when 'set'
+          reassigned[x[1]] = true
         when 'let'
           @lets[x[1]] = x[3] if x.length == 4 && x[1].is_a?(String)
           if x.length == 4 && x[1].is_a?(String) && bh(x[3]) == 'call' && x[3][2].is_a?(IRSym) && x[3][2].sig == '&' &&
@@ -2133,6 +2143,10 @@ class LocalLifetime
       end
     end
     walk.call(f)
+    reassigned.each_key do |reg|
+      @success_calls.delete(reg)
+      @guard_flags.delete('succ:' + reg)
+    end
     # Any other occurrence of $F (an address taken, a copy), but its decl and scope-end, disqualifies it.
     uses = Hash.new(0)
     count = lambda do |x|
@@ -2268,20 +2282,79 @@ class LocalLifetime
 
   # A test of a success call's result (success_record): [its flag, whether the condition holds on success], or nil.
   # (eq|ne T %R C): C is 0 for (success zero); for (success arg K), the same constant or register as the call's
-  # argument K.
+  # argument K. For (success nonzero) the register R itself is the test (`if (f(x, &u))`), and so are (ne R 0) and (eq R 0).
   def success_test(reg)
+    return ['succ:' + reg, true] if reg.is_a?(String) && @success_calls.key?(reg) && @success_calls[reg][1][:kind] == 'nonzero'
     e = reg.is_a?(String) && @lets[reg]
     return nil unless e && %w[eq ne].include?(bh(e)) && e.length == 4
     r, o = @success_calls.key?(e[2]) ? [e[2], e[3]] : [e[3], e[2]]
     return nil unless r.is_a?(String) && @success_calls.key?(r)
     call, cond = @success_calls[r]
+    holds = bh(e) == 'eq'
     ok = if cond[:kind] == 'zero'
            constant_count(o) == 0
+         elsif cond[:kind] == 'nonzero'
+           holds = !holds # R is nonzero where (ne R 0) holds
+           const_int(o) == 0
          else
            arg = call.drop(3)[cond[:arg]]
            (constant_count(o) && constant_count(o) == constant_count(arg)) || (o.is_a?(String) && o == arg)
          end
-    ok ? ['succ:' + r, bh(e) == 'eq'] : nil
+    ok ? ['succ:' + r, holds] : nil
+  end
+
+  # The integer value of a (const T V) operand (decimal or 0x hexadecimal, optionally negative), or nil.
+  def const_int(x)
+    return nil unless bh(x) == 'const' && x.length == 3 && x[2].is_a?(String)
+    t = x[2]
+    neg = t.start_with?('-')
+    t = t[1..-1] if neg
+    hex = t.start_with?('0x')
+    t = t[2..-1] if hex
+    base = hex ? 16 : 10
+    return nil if t.nil? || t.empty?
+    v = 0
+    i = 0
+    while i < t.length
+      d = '0123456789abcdef'.index(t[i].downcase)
+      return nil if d.nil? || d >= base
+      v = v * base + d
+      i += 1
+    end
+    neg ? -v : v
+  end
+
+  # The state of the paths of a `return VALUE` where the result is a success value of the summary's (success KIND)
+  # (zero: 0, nonzero: any other), or nil when it never is (a constant of the other kind). The states of the failure
+  # paths promise nothing. A constant is decided by its value. A register that tests a success call's result, or
+  # forwards it, or was set where such tests held (&& and ||: implies:%R, impliesz:%R), is true or zero only where the
+  # flags it implies are 1 (the arms of an `if` on it get the same states, sequence). Any other value may be a success
+  # value, so the state stands as it is.
+  def success_exit_state(value, state)
+    kind = @summary[:success][:kind]
+    return state unless %w[zero nonzero].include?(kind) && value
+    nonzero = kind == 'nonzero'
+    if bh(value) == 'const'
+      c = const_int(value)
+      return state if c.nil?
+      return (c != 0) == nonzero ? state : nil
+    end
+    return state unless value.is_a?(String)
+    st = state.dup
+    if @success_calls.key?(value)
+      # A result forwarded from a call with the same condition.
+      guard_assume('succ:' + value, '1', st) if @success_calls[value][1][:kind] == kind
+    elsif (t = success_test(value))
+      # value is nonzero where the test holds, so the flag is 1 where it holds on success (t[1]) and 0 where it does not.
+      v = t[1] ? '1' : '0'
+      v = v == '1' ? '0' : '1' unless nonzero
+      guard_assume(t[0], v, st)
+    else
+      flags = state[(nonzero ? 'implies:' : 'impliesz:') + value]
+      return nil if flags == ['#false']
+      flags.each { |flag| guard_assume(flag, '1', st) } if flags
+    end
+    st
   end
 
   # The guard flag a condition register tests against zero, or nil: (ne int (load int $F) (const int 0)).
@@ -4436,7 +4509,7 @@ class LocalLifetime
       raise BorrowRefused, 'return with unknown pointer provenance' if refs.include?('unknown')
       if @summary
         check_contract_return(refs)
-        check_contract_exit(state)
+        check_contract_exit(state, true, x[1])
       end
       refs.each do |p|
         next if p == 'external'
@@ -5035,6 +5108,11 @@ class SummaryInference
     return nil if choices.any?(&:empty?)
     index = Array.new(slots.length, 0)
     open = false
+    # The success conditions to try when an init argument is not written on every path ("Out-parameters written on
+    # success"): a bool or integer result is a success value where it is nonzero (or, for an integer, zero), and the init
+    # arguments need to be written only there. SUCC indexes KINDS, -1 for none: the unconditional summary is preferred.
+    kinds = ret == 'bool' ? ['nonzero'] : BorrowCallEffects::STRING_COUNTS.include?(ret) ? %w[nonzero zero] : []
+    succ = -1
     while true
       returns = ['returns', ret]
       args = slots.each_with_index.map { |(_reg, ty, _desc), i| [choices[i][index[i]][0], ty] }
@@ -5051,6 +5129,7 @@ class SummaryInference
       end
       # Into effects (see search): the destination initialized or written, the source read or written.
       intos.each { |k, o, _j, src| returns << ['into', k.to_s, o.to_s, src] }
+      returns << ['success', kinds[succ]] if succ >= 0
       # Each reference member of a read or write argument: its object is reachable, read (a const member) or written.
       # The body's run says which it reaches and writes, and the final summary keeps those only (see held_narrow).
       args.each_with_index do |(mode, ty), i|
@@ -5093,6 +5172,8 @@ class SummaryInference
         form[3] = [checker.throws ? 'may-throw' : 'nothrow']
         # No normal return is reachable: every path ends in a throw, a terminate or a noreturn callee, or never ends.
         form[3] << 'noreturn' unless checker.returned
+        # A success condition with no init argument says nothing.
+        returns.delete(['success', kinds[succ]]) if succ >= 0 && !args.any? { |mode, _ty| mode == 'init' }
         form, checker = held_narrow(f, name, slots, form, checker)
         return nil unless form
         return exact_loaded(f, name, address_only(f, name, slots, form, checker))
@@ -5126,6 +5207,16 @@ class SummaryInference
       # pointer stored elsewhere (copied into the result) is blamed on that argument too, so move it alone first.
       movable = external.select { |i| (j = choices[i].index(['external'])) && j > index[i] }
       blamed = movable unless movable.empty?
+      # An init argument some return does not write: the function may write it only where it succeeds. Each success
+      # condition is tried before the argument moves on to write (and the search for the others starts over).
+      if !kinds.empty? && external.empty? && checker.errors.all? { |e| e.split(': ', 3)[1] == 'contract-output-uninitialized' } &&
+         blamed.any? { |i| choices[i][index[i]][0] == 'init' }
+        if succ + 1 < kinds.length
+          succ += 1
+          next
+        end
+        succ = -1
+      end
       blamed.each do |i|
         j = choices[i].index(['external'])
         next index[i] = j if external.include?(i) && j && j > index[i]
