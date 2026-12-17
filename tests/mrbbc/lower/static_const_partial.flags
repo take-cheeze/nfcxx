@@ -1,0 +1,1 @@
+--static-const --static-const-only=tests/mrbbc/lower/static_const_partial.only
