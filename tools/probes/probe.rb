@@ -15,6 +15,7 @@ require "open3"
 require "optparse"
 require "tmpdir"
 require "fileutils"
+require_relative "asmscan"
 
 Probe = Struct.new(:name, :title, :kind, :live, :a, :b, :expect, keyword_init: true)
 
@@ -137,7 +138,7 @@ end
 
 # --- main ---------------------------------------------------------------------------------------------------------------
 
-opt = { iters: 4_000_000, reps: 9, cc: ENV["CC"] || "cc", mca_cpu: "native", mca: true, only: nil, keep: nil, list: false, tol: 3.0 }
+opt = { cxx: nil, cxxflags: "-O2", compile: false, verbose: false, iters: 4_000_000, reps: 9, cc: ENV["CC"] || "cc", mca_cpu: "native", mca: true, only: nil, keep: nil, list: false, tol: 3.0 }
 OptionParser.new do |o|
   o.on("--only=LIST") { |v| opt[:only] = v.split(",") }
   o.on("--iters=N", Integer) { |v| opt[:iters] = v }
@@ -148,7 +149,50 @@ OptionParser.new do |o|
   o.on("--tolerance=PCT", Float) { |v| opt[:tol] = v }
   o.on("--keep=DIR") { |v| opt[:keep] = v }
   o.on("--list") { opt[:list] = true }
+  o.on("--compile", "scan the asm that a compiler emits for FILES (.cpp, .c or .s) for the forms the probes found slow") { opt[:compile] = true }
+  o.on("--cxx=CMD", "compiler command for --compile (default: ./nfcxx if built, else c++)") { |v| opt[:cxx] = v }
+  o.on("--cxxflags=FLAGS") { |v| opt[:cxxflags] = v }
+  o.on("-v", "--verbose") { opt[:verbose] = true }
 end.parse!
+
+# --- compiler mode ------------------------------------------------------------------------------------------------------
+# Compile each file to asm and count the code forms that the probes measured as slower: a chain of >= 4 associative ops where
+# a tree is shallower (f1), and a merging conversion or sqrt whose destination is not zeroed first (x1).
+if opt[:compile]
+  abort "probes: --compile needs files" if ARGV.empty?
+  cxx = opt[:cxx] || (File.exist?(File.join(__dir__, "../../build/edg")) ? File.expand_path("../../nfcxx", __dir__) : "c++")
+  tot = Hash.new(0)
+  puts format("%-44s %6s %7s %5s %7s %8s %6s", "file", "chains", "merges", "open", "chained", "renamed", "zeroed")
+  ARGV.each do |f|
+    text = nil
+    if f.end_with?(".s", ".S")
+      text = File.read(f)
+    else
+      Dir.mktmpdir("probes-cc") do |d|
+        out = File.join(d, "out.s")
+        o, st = Open3.capture2e("#{cxx} #{opt[:cxxflags]} -S -o #{out} #{f}")
+        if st.success? && File.exist?(out)
+          text = File.read(out)
+        else
+          puts format("%-44s compile failed: %s", f, o.lines.first.to_s.strip)
+        end
+      end
+    end
+    next unless text
+    findings, = AsmScan.scan(text)
+    s = AsmScan.summarize(findings)
+    puts format("%-44s %6d %7d %5d %7d %8d %6d", f, s[:chains], s[:merges], s[:open], s[:chained], s[:renamed], s[:zeroed])
+    s.each { |k, v| tot[k] += v }
+    if opt[:verbose]
+      findings.reject { |x| x.kind == :merge && x.detail =~ /\A(zeroed|renamed)/ }.each do |x|
+        puts "    #{x.func}:#{x.line}: #{x.text}\n        #{x.detail}"
+      end
+    end
+  end
+  puts format("%-44s %6d %7d %5d %7d %8d %6d", "total", tot[:chains], tot[:merges], tot[:open], tot[:chained], tot[:renamed], tot[:zeroed])
+  puts "(a chain is f1's loser and open/chained merges are x1's, when on a critical path; zeroed/renamed merges are fine; compiler: #{cxx} #{opt[:cxxflags]})"
+  exit 0
+end
 
 if opt[:list]
   PROBES.each { |p| puts "#{p.name}  #{p.title}\n    expected: #{p.expect}" }

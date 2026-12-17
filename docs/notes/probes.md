@@ -52,11 +52,32 @@ dependence chain) and x1 (breaking a false dependence) do matter.
 x1 is where the model misleads: `llvm-mca` does not model the `cvtsi2sd` merge dependence, and calls B slower, while the
 hardware runs it 2.5-3.5x faster. A modeled answer is a filter, not a verdict.
 
+## Compiler mode
+
+```
+ruby tools/probes/probe.rb --compile a.cpp b.cpp                 # c++ -O2 -S, or ./nfcxx when build/edg exists
+ruby tools/probes/probe.rb --compile --cxx="./nfcxx --backend=pathb" -v src/*.cpp
+ruby tools/probes/probe.rb --compile some.s                      # an asm file as it is
+```
+
+`tools/probes/asmscan.rb` reads the emitted AT&T asm (gcc, clang, QBE) one basic block at a time and counts the two forms
+the probes measured as costing time: **chains** (f1: four or more `op src, %dst` of one associative opcode into one register,
+where a tree is shallower) and **merges** (x1: `cvtsi2sd`, `cvtss2sd`, `sqrtsd`, `roundsd`... into a destination that is not
+zeroed first; split into `open`, the last writer is outside the block, so possibly a loop-carried false dependence;
+`chained`, last written by an arithmetic instruction; `renamed`, by a full-register move; `zeroed`, by `xorps`/`pxor`). A
+finding is a candidate: it costs cycles only on a critical path, which the probes measure and the scan does not. `-v` lists
+the findings. `tests/probes/asm/forms.s` pins the counts.
+
+What the host compilers do: gcc and clang rebalance a five-term vector XOR chain into a tree (f1 is not missed), gcc puts a
+`pxor` before `cvtsi2sd` and clang an `xorps` in loops, but clang `-O2` leaves `cvtsi2sd %edi, %xmm1` in a straight-line
+function unzeroed (one `open` finding). Over `tests/cases/*.cpp` (front-end tests, little numeric code) gcc and clang report
+0-1 chains and 1 merge each, so that corpus says nothing yet. The numbers that matter are the ones for `./nfcxx` on numeric
+programs; those have not been taken.
+
 ## Not done
 
-- No probe of compiler output yet: nothing here runs `./nfcxx` (the EDG build is not in every checkout). The next step is to
-  compile the patterns as C++, check the asm still differs the way the probe says (the validity control), and count how often
-  the faster form is missed in `tests/vectorize/loops.cpp`.
+- `./nfcxx` has not been run through `--compile`: the EDG build is not in this checkout, so the driver's asm flag (`-S`) is an
+  assumption, and QBE's asm may need extra parsing (directives, `.L` labels are skipped, other label styles are not tried).
 - No pass is changed. A finding becomes a QBE rule only if the pattern is in hot loops of real programs and the gain survives
   a benchmark gate (`nfcgrind` Ir counts are deterministic) and `tests/run.sh`.
 - One machine, TSC ticks. A run on bare metal with `perf stat` and on other cores (`--mca-cpu`) would tell how far the
