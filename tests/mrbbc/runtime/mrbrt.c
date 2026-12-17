@@ -3955,14 +3955,12 @@ void mrbbc_lit_run(MV* r,
         code += 5;
         break;
       }
-      default:
-        mrbbc_raise("RuntimeError", "a literal run with a bad opcode");
+      case MRBBC_LIT_CSLOT: mrbbc_cslot_set(code[1] | code[2] << 8, d); code += 3; break;
+      default: mrbbc_raise("RuntimeError", "a literal run with a bad opcode");
     }
-    /* every op but these wrote d counted, the same word too (a MOVE of what the
-     * register held) */
-    if (op != MRBBC_LIT_ARYPUSH && op != MRBBC_LIT_HASHADD &&
-        op != MRBBC_LIT_SETCONST && op != MRBBC_LIT_SETCONST_OBJ &&
-        op != MRBBC_LIT_SETCONST_ROM && op != MRBBC_LIT_SETCONST_OBJ_ROM)
+    /* every op but these wrote d counted, the same word too (a MOVE of what the register held) */
+    if (op != MRBBC_LIT_ARYPUSH && op != MRBBC_LIT_HASHADD && op != MRBBC_LIT_SETCONST && op != MRBBC_LIT_SETCONST_OBJ &&
+        op != MRBBC_LIT_SETCONST_ROM && op != MRBBC_LIT_SETCONST_OBJ_ROM && op != MRBBC_LIT_CSLOT)
       rc_frelease(old);
   }
 }
@@ -6843,10 +6841,80 @@ static int gem_const_hidden(const char* name) {
   return gem_find(gem_hidden_consts, gem_nhidden, name) >= 0;
 }
 
-static void getconst_miss(MV* dst,
-                          const char* name,
-                          ConstCache* ce,
-                          MClass* cref) __attribute__((noinline));
+/* STATIC_CONST (the lowering's --static-const): a constant whose defining site the program proves is read from a slot of its own,
+ * written at each CLASS, MODULE or SETCONST that defines it (mrbbc_cslot_set). A slot that holds no value (the zero word: not
+ * yet defined, or false) takes the read through the lookup, which raises the NameError or finds the false. A slot holds the value
+ * its constant holds (the class's constant list keeps it alive), so it is no root and no epoch applies. */
+#if MRBBC_VALUE != 16 && !MRBBC_GC_MMTK /* (the word layouts: the zero word is no value; a moving collector would leave a slot stale) */
+static MV *cslots;
+static int cslots_n;
+#ifdef MRBBC_CSLOT_PROFILE
+static unsigned short cslot_hits[1280];
+#define CS_HIT(s) (cslot_hits[s] += cslot_hits[s] != 0xffff)
+unsigned mrbbc_cslot_hit_count(int s) { return s < cslots_n ? cslot_hits[s] : 0; }
+int mrbbc_cslot_count(void) { return cslots_n; }
+#else
+#define CS_HIT(s) ((void)0)
+#endif
+void mrbbc_cslots_init(MV *slots, int n) {
+  cslots = slots;
+  cslots_n = n;
+}
+void mrbbc_cslot_set(int slot, const MV *val) { rc_set_item(&cslots[slot], *val); }
+void mrbbc_getconst_ds(MV *dst, int slot, const char *scope, const char *name) {
+  CS_HIT(slot);
+  if (cslots[slot].w != 0) {
+    rc_push_item(dst, cslots[slot]);
+    return;
+  }
+  mrbbc_getconst_lex(dst, scope, name);
+}
+void mrbbc_getconst_ds0(MV *dst, int slot, const char *name) {
+  CS_HIT(slot);
+  if (cslots[slot].w != 0) {
+    rc_push_item(dst, cslots[slot]);
+    return;
+  }
+  mrbbc_getconst(dst, name);
+}
+void mrbbc_getconst_ds_i(MV *dst, int slot, int scope, int name) {
+  CS_HIT(slot);
+  if (cslots[slot].w != 0) {
+    rc_push_item(dst, cslots[slot]);
+    return;
+  }
+  mrbbc_getconst_lex(dst, symtab[scope], symtab[name]);
+}
+void mrbbc_getconst_ds0_i(MV *dst, int slot, int name) {
+  CS_HIT(slot);
+  if (cslots[slot].w != 0) {
+    rc_push_item(dst, cslots[slot]);
+    return;
+  }
+  mrbbc_getconst(dst, symtab[name]);
+}
+/* R[a] = R[a]::name, a constant the program proves is the slot's (mrbbc_getmcnst otherwise) */
+void mrbbc_getmcnst_ds(MV *dst, int slot, const char *name) {
+  CS_HIT(slot);
+  if (cslots[slot].w != 0) {
+    rc_push_item(dst, cslots[slot]);
+    return;
+  }
+  mrbbc_getmcnst(dst, dst, name);
+}
+void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name) { mrbbc_getmcnst_ds(dst, slot, symtab[name]); }
+#else
+void mrbbc_cslots_init(MV *slots, int n) { (void)slots; (void)n; }
+void mrbbc_cslot_set(int slot, const MV *val) { (void)slot; (void)val; }
+void mrbbc_getconst_ds(MV *dst, int slot, const char *scope, const char *name) { (void)slot; mrbbc_getconst_lex(dst, scope, name); }
+void mrbbc_getconst_ds0(MV *dst, int slot, const char *name) { (void)slot; mrbbc_getconst(dst, name); }
+void mrbbc_getconst_ds_i(MV *dst, int slot, int scope, int name) { (void)slot; mrbbc_getconst_lex(dst, symtab[scope], symtab[name]); }
+void mrbbc_getconst_ds0_i(MV *dst, int slot, int name) { (void)slot; mrbbc_getconst(dst, symtab[name]); }
+void mrbbc_getmcnst_ds(MV *dst, int slot, const char *name) { (void)slot; mrbbc_getmcnst(dst, dst, name); }
+void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name) { (void)slot; mrbbc_getmcnst(dst, dst, symtab[name]); }
+#endif
+
+static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cref) __attribute__((noinline));
 /* a cached constant here, in a small frame; the lookup is getconst_miss's */
 void mrbbc_getconst(MV* dst, const char* name) {
   MClass* cref = miss_cref;

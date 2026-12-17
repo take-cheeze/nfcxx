@@ -240,6 +240,14 @@ int main(int argc, char** argv) {
       options.value_bytes = std::stoi(arg.substr(8));
     } else if (arg == "--pointer=8" || arg == "--pointer=4") {
       options.pointer_bytes = std::stoi(arg.substr(10));
+    } else if (arg == "--static-const") {
+      options.static_const = true;
+    } else if (arg.rfind("--static-const-only=", 0) == 0) {
+      options.static_const_only = arg.substr(20);
+    } else if (arg.rfind("--static-const-list=", 0) == 0) {
+      options.static_const_list = arg.substr(20);
+    } else if (arg == "--static-const-report") {
+      options.static_const_report = true;
     } else if (arg == "--no-ic") {
       options.no_ic = true;
     } else if (arg.rfind("--call-error-bytes=", 0) == 0) {
@@ -412,28 +420,10 @@ int main(int argc, char** argv) {
   if (!dump_layer.empty() && !usage)
     return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(
-        stderr,
-        "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] "
-        "[--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] "
-        "[--no-ver-regions] [--shared-dispatch] [--flat-dispatch] "
-        "[--no-direct-static-sends] [--no-flt-inline] [--no-enter-inline] "
-        "[--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] "
-        "[--no-const-rom] [--no-rt-direct] [--no-mul-inline] "
-        "[--ivar-slot-hints] "
-        "[--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] "
-        "[--world-enter] [--export-i64=NAME "
-        "...] [--native-method=NAME ...] [--native-methods=FILE] "
-        "[--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] "
-        "[--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] "
-        "[--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] "
-        "[--without-unused-gems] [--trace-reflection] "
-        "[--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
-        "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
-        "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | "
-        "--without-unused-gems --list-gems) program.rite\n"
-        "       %s --dump-layer=core|GEM\n",
-        argv[0], argv[0], argv[0], argv[0]);
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--ivar-slot-hints] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+                 "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
+                 "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
+                 "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);
     return 2;
   }
   std::ifstream in(path, std::ios::binary);

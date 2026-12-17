@@ -437,86 +437,28 @@ void mrbbc_crom_init(const void* table,
                      const long* layout);
 void mrbbc_setconst_rom(const MV* target, int name, MV* val, long node);
 /* the opcodes of mrbbc_lit_run (the lowering's lit_run writes them) */
-enum {
-  MRBBC_LIT_END,
-  MRBBC_LIT_SYM,
-  MRBBC_LIT_I8,
-  MRBBC_LIT_I32,
-  MRBBC_LIT_NIL,
-  MRBBC_LIT_TRUE,
-  MRBBC_LIT_FALSE,
-  MRBBC_LIT_STR,
-  MRBBC_LIT_FSTR,
-  MRBBC_LIT_MOVE,
-  MRBBC_LIT_HASH,
-  MRBBC_LIT_ARRAY,
-  MRBBC_LIT_ARYPUSH,
-  MRBBC_LIT_HASHADD,
-  MRBBC_LIT_SETCONST,
-  MRBBC_LIT_SETCONST_OBJ,
-  MRBBC_LIT_SETCONST_ROM,
-  MRBBC_LIT_SETCONST_OBJ_ROM
-};
-void mrbbc_lit_run(MV* r,
-                   const unsigned char* code,
-                   const char* const* names,
-                   MV* tmp);
-void mrbbc_visibility(MV* dst,
-                      const MV* self,
-                      MV* mode,
-                      MV* argv,
-                      long argc,
-                      int visibility);
-void mrbbc_def_in(const MV* cls,
-                  const char* name,
-                  int id,
-                  long min,
-                  long max,
-                  int flags);
-void mrbbc_def_singleton(const MV* recv,
-                         const char* name,
-                         int id,
-                         long min,
-                         long max,
-                         int flags); /* def recv.name (SDEF) */
-void mrbbc_def_singleton_mode(const MV* recv,
-                              const char* name,
-                              int id,
-                              long min,
-                              long max,
-                              int flags,
-                              const MV* mode); /* a def in a class << body */
-int mrbbc_find(const MV* self, const char* name, long argc, long kw);
-int mrbbc_find_send(const MV* recv, const char* name, long argc, long kw);
-int mrbbc_find_send_self(const MV* self,
-                         const MV* recv,
-                         const char* name,
-                         long argc,
-                         long kw);
-/* A shared send site's lookup (--shared-dispatch without inline caches): finder
- * 0 is mrbbc_find_any's of recv, 1 mrbbc_find_send_self's, any other
- * mrbbc_find's of self. name is the site's static string.
- * -DMRBBC_SEND_CACHE=entries keeps each answer in a table of that many send
- * inline caches keyed by the receiver's class and name (none by default). */
-int mrbbc_find_shared(long finder,
-                      const MV* self,
-                      const MV* recv,
-                      const char* name,
-                      long argc,
-                      long kw);
-int mrbbc_find_init(const MV* obj, long argc, long kw);
-/* SUPER: the method of the superclass of the class method number `method` is
- * defined in, called on self (the name is the one the TDEF gave). home
- * identifies the defining invocation, also for a SUPER in its block; an alias
- * uses that invocation's installing class. It returns -1 for the builtin
- * initialize, which mrbbc_super_nil answers with nil. */
-int mrbbc_find_super(const MV* self,
-                     int method,
-                     const char* name,
-                     long argc,
-                     long kw,
-                     const MV* home);
-void mrbbc_super_nil(MV* dst);
+enum { MRBBC_LIT_END, MRBBC_LIT_SYM, MRBBC_LIT_I8, MRBBC_LIT_I32, MRBBC_LIT_NIL, MRBBC_LIT_TRUE, MRBBC_LIT_FALSE, MRBBC_LIT_STR,
+       MRBBC_LIT_FSTR, MRBBC_LIT_MOVE, MRBBC_LIT_HASH, MRBBC_LIT_ARRAY, MRBBC_LIT_ARYPUSH, MRBBC_LIT_HASHADD,
+       MRBBC_LIT_SETCONST, MRBBC_LIT_SETCONST_OBJ, MRBBC_LIT_SETCONST_ROM, MRBBC_LIT_SETCONST_OBJ_ROM,
+       MRBBC_LIT_CSLOT /* the constant slot (mrbbc_cslot_set) of the SETCONST before */ };
+void mrbbc_lit_run(MV *r, const unsigned char *code, const char *const *names, MV *tmp);
+void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, int visibility);
+void mrbbc_def_in(const MV *cls, const char *name, int id, long min, long max, int flags);
+void mrbbc_def_singleton(const MV *recv, const char *name, int id, long min, long max, int flags); /* def recv.name (SDEF) */
+void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min, long max, int flags, const MV *mode); /* a def in a class << body */
+int mrbbc_find(const MV *self, const char *name, long argc, long kw);
+int mrbbc_find_send(const MV *recv, const char *name, long argc, long kw);
+int mrbbc_find_send_self(const MV *self, const MV *recv, const char *name, long argc, long kw);
+/* A shared send site's lookup (--shared-dispatch without inline caches): finder 0 is mrbbc_find_any's of recv, 1
+ * mrbbc_find_send_self's, any other mrbbc_find's of self. name is the site's static string. -DMRBBC_SEND_CACHE=entries keeps
+ * each answer in a table of that many send inline caches keyed by the receiver's class and name (none by default). */
+int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw);
+int mrbbc_find_init(const MV *obj, long argc, long kw);
+/* SUPER: the method of the superclass of the class method number `method` is defined in, called on self (the name is
+ * the one the TDEF gave). home identifies the defining invocation, also for a SUPER in its block; an alias uses that
+ * invocation's installing class. It returns -1 for the builtin initialize, which mrbbc_super_nil answers with nil. */
+int mrbbc_find_super(const MV *self, int method, const char *name, long argc, long kw, const MV *home);
+void mrbbc_super_nil(MV *dst);
 void mrbbc_no_super(void) __attribute__((noreturn));
 
 /* A call of the program's method number id from the runtime (the operators,
@@ -693,62 +635,43 @@ void mrbbc_host_const_send_kw(MV* dst,
 void mrbbc_kernel_uri(MV* dst, MV* argv, long argc);
 void mrbbc_uri_send(MV* dst, MV* argv, long argc, const char* name);
 
-/* Classes (CLASS, EXEC's class body, TCLASS, GETCONST) and objects. mrbbc_class
- * defines the class name (a nil superclass only) under cbase when it is a
- * class, else under target when that is a class, else Object; an existing class
- * of the name is reopened. mrbbc_object_class is Object (TCLASS at the top
- * level). mrbbc_getconst reads a class by its name, or raises NameError.
- * mrbbc_alloc makes an instance of cls (new). mrbbc_getiv and mrbbc_setiv read
- * and write an instance variable of self (an object or a class; nil for another
- * value). */
-void mrbbc_class(MV* dst,
-                 const MV* cbase,
-                 const MV* super,
-                 const char* name,
-                 const MV* target);
-/* mrbbc_class and mrbbc_module with the lowering's guess of the full name
- * (A::B, a static string): a new class whose outer scope's name makes that full
- * name keeps the string instead of building its own */
-void mrbbc_class_in(MV* dst,
-                    const MV* cbase,
-                    const MV* super,
-                    const char* name,
-                    const MV* target,
-                    const char* full);
-void mrbbc_module_in(MV* dst,
-                     const MV* cbase,
-                     const char* name,
-                     const MV* target,
-                     const char* full);
-void mrbbc_native_class(MV* dst,
-                        const MV* cbase,
-                        const MV* super,
-                        const char* name,
-                        const MV* target);
-/* A superclass must be a class (TypeError otherwise), and a reopened class must
- * have the superclass it was made with. */
-void mrbbc_object_class(MV* dst);
-void mrbbc_getconst(MV* dst, const char* name);
-/* A constant read in a lexical scope ("Outer::Inner", "" at the top level),
- * innermost first, then as mrbbc_getconst. */
-void mrbbc_getconst_lex(MV* dst, const char* scope, const char* name);
-void mrbbc_setconst_lex(const char* scope, const char* name, const MV* val);
-void mrbbc_alloc(MV* dst, const MV* cls);
-/* Regexp.compile (the form a regex literal is compiled to): the receiver must
- * be the builtin Regexp, else NoMethodError. */
-void mrbbc_regexp_compile_check(const MV* cls);
-void mrbbc_getiv(MV* dst, const MV* self, const char* name);
-/* dst = the main object (self of the top level), which the lowered entry takes
- * as R(0). */
-void mrbbc_main_object(MV* dst);
-/* a global of the program ($name, unset globals read as nil); mrbbc_getglobal
- * also reads $stdin, $stdout, $stderr, $0 */
-void mrbbc_setglobal(const char* name, const MV* val);
-void mrbbc_setiv(const MV* self, const char* name, const MV* v);
-/* The same at a site of the lowered code with an inline cache, ic: a zeroed
- * static cell of MRBBC_IVAR_IC_BYTES the site owns (it holds the ivar list and
- * the node the last lookup found there, while no collection has run since).
- * name is the site's own name string. */
+/* Classes (CLASS, EXEC's class body, TCLASS, GETCONST) and objects. mrbbc_class defines the class name (a nil superclass
+ * only) under cbase when it is a class, else under target when that is a class, else Object; an existing class of the
+ * name is reopened. mrbbc_object_class is Object (TCLASS at the top level). mrbbc_getconst reads a class by its name, or
+ * raises NameError. mrbbc_alloc makes an instance of cls (new). mrbbc_getiv and mrbbc_setiv read and write an instance
+ * variable of self (an object or a class; nil for another value). */
+void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
+/* mrbbc_class and mrbbc_module with the lowering's guess of the full name (A::B, a static string): a new class whose outer
+ * scope's name makes that full name keeps the string instead of building its own */
+void mrbbc_class_in(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, const char *full);
+void mrbbc_module_in(MV *dst, const MV *cbase, const char *name, const MV *target, const char *full);
+void mrbbc_native_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
+/* A superclass must be a class (TypeError otherwise), and a reopened class must have the superclass it was made with. */
+void mrbbc_object_class(MV *dst);
+void mrbbc_getconst(MV *dst, const char *name);
+/* A constant read in a lexical scope ("Outer::Inner", "" at the top level), innermost first, then as mrbbc_getconst. */
+void mrbbc_getconst_lex(MV *dst, const char *scope, const char *name);
+/* STATIC_CONST (the lowering's --static-const): the slots of the constants the program defines (mrbbc_cslots_init, n of them,
+ * zeroed), a CLASS, MODULE or SETCONST writing its constant's (mrbbc_cslot_set), and the reads of a slot (mrbbc_getconst_ds
+ * in a lexical scope, _ds0 at the top level): a slot with no value takes the read through mrbbc_getconst_lex or mrbbc_getconst. */
+void mrbbc_cslots_init(MV *slots, int n);
+void mrbbc_cslot_set(int slot, const MV *val);
+void mrbbc_getconst_ds(MV *dst, int slot, const char *scope, const char *name);
+void mrbbc_getconst_ds0(MV *dst, int slot, const char *name);
+void mrbbc_getmcnst_ds(MV *dst, int slot, const char *name); /* GETMCNST of a constant the program proves is the slot's */
+void mrbbc_setconst_lex(const char *scope, const char *name, const MV *val);
+void mrbbc_alloc(MV *dst, const MV *cls);
+/* Regexp.compile (the form a regex literal is compiled to): the receiver must be the builtin Regexp, else NoMethodError. */
+void mrbbc_regexp_compile_check(const MV *cls);
+void mrbbc_getiv(MV *dst, const MV *self, const char *name);
+/* dst = the main object (self of the top level), which the lowered entry takes as R(0). */
+void mrbbc_main_object(MV *dst);
+/* a global of the program ($name, unset globals read as nil); mrbbc_getglobal also reads $stdin, $stdout, $stderr, $0 */
+void mrbbc_setglobal(const char *name, const MV *val);
+void mrbbc_setiv(const MV *self, const char *name, const MV *v);
+/* The same at a site of the lowered code with an inline cache, ic: a zeroed static cell of MRBBC_IVAR_IC_BYTES the site
+ * owns (it holds the ivar list and the node the last lookup found there, while no collection has run since). name is the
+ * site's own name string. */
 #define MRBBC_IVAR_IC_BYTES 48
 void mrbbc_getiv_ic(MV* dst, const MV* self, const char* name, void* ic);
 void mrbbc_setiv_ic(const MV* self, const char* name, const MV* v, void* ic);
@@ -1465,72 +1388,45 @@ void mrbbc_weakref_alive_p(MV* dst, const MV* recv);
  * collector's test; nothing under precise roots) */
 void mrbbc_gc_mark_maybe(uintptr_t w);
 
-/* dst = the symbol with the name p (static storage; the pointer is the symbol's
- * identity). */
-void mrbbc_sym(MV* dst, const char* name);
-/* The same calls with the name as an index into the module's name table
- * (mrbbc_lower --sym-ids), which the module hands over with mrbbc_symtab_init
- * before its other code runs: a small index is an immediate at the call site
- * where a name's address takes a literal-pool word. */
-/* n names; sorted: their indexes in byte order of the names, as little-endian
- * 16-bit numbers (NULL: no ROM symbols, every name is interned at run time) */
-void mrbbc_symtab_init(const char* const* names,
-                       long n,
-                       const unsigned char* sorted);
+/* dst = the symbol with the name p (static storage; the pointer is the symbol's identity). */
+void mrbbc_sym(MV *dst, const char *name);
+/* The same calls with the name as an index into the module's name table (mrbbc_lower --sym-ids), which the module
+ * hands over with mrbbc_symtab_init before its other code runs: a small index is an immediate at the call site where a
+ * name's address takes a literal-pool word. */
+/* n names; sorted: their indexes in byte order of the names, as little-endian 16-bit numbers (NULL: no ROM symbols, every
+ * name is interned at run time) */
+void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted);
 void mrbbc_symtab_extra(long total);
-/* the module's static names (sorted), handed over before its other code runs;
- * see mrbbc_find_dyn */
-void mrbbc_static_names_init(const char* const* names, long n);
-int mrbbc_find_shared_i(long finder,
-                        const MV* self,
-                        const MV* recv,
-                        int sym,
-                        long argc,
-                        long kw);
-int mrbbc_find_any_i(const MV* self, int sym, long argc, long kw);
-int mrbbc_find_ic_i(int finder,
-                    const MV* recv,
-                    int sym,
-                    long argc,
-                    long kw,
-                    void* ic);
-int mrbbc_find_ic_self_i(const MV* self,
-                         const MV* recv,
-                         int sym,
-                         long argc,
-                         long kw,
-                         void* ic);
-void mrbbc_no_method_i(const MV* recv, int sym) __attribute__((noreturn));
-void mrbbc_send_fail_i(const MV* recv, int sym, int pub)
-    __attribute__((noreturn));
-void mrbbc_sym_i(MV* dst, int name);
-void mrbbc_getiv_i(MV* dst, const MV* self, int name);
-void mrbbc_setiv_i(const MV* self, int name, const MV* v);
-/* the same where the lowering expects the name in slot j of self's class's
- * layout (IVAR_LAYOUT) */
-void mrbbc_getiv_s(MV* dst, const MV* self, int name, int j);
-void mrbbc_setiv_s(const MV* self, int name, const MV* val, int j);
-/* IVAR_LAYOUT: the layout of a program class's instances, given before its body
- * runs: the n names' strings, or (--sym-ids) their two-byte indexes in the
- * module's symbol table */
-void mrbbc_ivl_static(const MV* cls, const char* const* names, long n);
-void mrbbc_ivl_static_k(const MV* cls, const unsigned char* keys, long n);
-void mrbbc_getconst_i(MV* dst, int name);
-void mrbbc_getconst_lex_i(MV* dst, int scope, int name);
-void mrbbc_getmcnst_i(MV* dst, const MV* cbase, int name);
-void mrbbc_setconst_i(const MV* target, int name, const MV* val);
-void mrbbc_setmcnst_i(const MV* target, int name, const MV* val);
-void mrbbc_def_in_mode_i(const MV* cls,
-                         int name,
-                         int id,
-                         long min,
-                         long max,
-                         int flags,
-                         const MV* mode);
-void mrbbc_getglobal_i(MV* dst, int name);
-/* Intern an owned copy of a String name; NUL-bearing names are explicitly
- * refused. */
-void mrbbc_intern(MV* dst, const MV* string);
+int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw);
+int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw);
+int mrbbc_find_ic_i(int finder, const MV *recv, int sym, long argc, long kw, void *cell);
+int mrbbc_find_ic_self_i(const MV *self, const MV *recv, int sym, long argc, long kw, void *cell);
+void mrbbc_no_method_i(const MV *recv, int sym) __attribute__((noreturn));
+void mrbbc_send_fail_i(const MV *recv, int sym, int pub) __attribute__((noreturn));
+/* the module's static names (sorted), handed over before its other code runs; see mrbbc_find_dyn */
+void mrbbc_static_names_init(const char *const *names, long n);
+void mrbbc_sym_i(MV *dst, int name);
+void mrbbc_getiv_i(MV *dst, const MV *self, int name);
+void mrbbc_setiv_i(const MV *self, int name, const MV *v);
+/* the same where the lowering expects the name in slot j of self's class's layout (IVAR_LAYOUT) */
+void mrbbc_getiv_s(MV *dst, const MV *self, int name, int j);
+void mrbbc_setiv_s(const MV *self, int name, const MV *val, int j);
+/* IVAR_LAYOUT: the layout of a program class's instances, given before its body runs: the n names' strings, or (--sym-ids)
+ * their two-byte indexes in the module's symbol table */
+void mrbbc_ivl_static(const MV *cls, const char *const *names, long n);
+void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n);
+void mrbbc_getconst_i(MV *dst, int name);
+void mrbbc_getconst_lex_i(MV *dst, int scope, int name);
+void mrbbc_getconst_ds_i(MV *dst, int slot, int scope, int name);
+void mrbbc_getconst_ds0_i(MV *dst, int slot, int name);
+void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name);
+void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name);
+void mrbbc_setconst_i(const MV *target, int name, const MV *val);
+void mrbbc_setmcnst_i(const MV *target, int name, const MV *val);
+void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode);
+void mrbbc_getglobal_i(MV *dst, int name);
+/* Intern an owned copy of a String name; NUL-bearing names are explicitly refused. */
+void mrbbc_intern(MV *dst, const MV *string);
 
 /* dst = a new empty array with room for cap elements. */
 void mrbbc_ary_new(MV* dst, long cap);

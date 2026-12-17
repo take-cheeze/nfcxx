@@ -1006,11 +1006,16 @@ static void ir_weak_decl(a_routine_ptr r)
   ir_buf_close(&g);
 }
 
+/* Set while the zeroing of a declared object is lowered (ir_decl_zero): with the borrow facts its lines are marked \007, so
+   ir_implicit_regs does not take the zero stores for the object's construction (see there). ir_tmp_write drops the mark. */
+static int ir_zero_marking;
+
 static void ir_line(int d, const char *text)
 {
   int i;
   fputc('\n', nf_out);
   for (i = 0; i < d; i++) fputs("  ", nf_out);
+  if (ir_zero_marking) fputc('\007', nf_out);
   fputs(text, nf_out);
 }
 
@@ -1456,6 +1461,7 @@ static int ir_layout_opaque(a_type_ptr s, char *name, unsigned long long size, u
   return 1;
 }
 
+#define IR_NO(l) (getenv("NFCXX_LAYOUT_DEBUG") ? (fprintf(stderr, "layout-reject %s line %d\n", name, (l)), 0) : 0)
 static int ir_layout_record(a_type_ptr s)
 {
   a_class_type_supplement_ptr extra = s->variant.class_struct_union.extra_info;
@@ -1466,7 +1472,7 @@ static int ir_layout_record(a_type_ptr s)
   unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0;
   a_field_ptr f;
   ir_layout_rec *r;
-  if (strncmp(name, "(struct \"", 9) != 0 || size == 0 || size > 4096 || align == 0 || size % align != 0) return 0;
+  if (strncmp(name, "(struct \"", 9) != 0 || size == 0 || size > 4096 || align == 0 || size % align != 0) return IR_NO(__LINE__);
   if (extra != NULL) {
     a_base_class_ptr b;
     for (b = extra->direct_base_classes; b != NULL; b = b->next_direct)
@@ -1477,28 +1483,39 @@ static int ir_layout_record(a_type_ptr s)
     unsigned long long off = (unsigned long long)f->offset, fa, fsz;
     a_type_ptr fs = skip_typerefs(f->type);
     const char *fname;
-    if (f->is_bit_field) return 0;
+    a_type_ptr ftype = f->type;
+    if (f->is_bit_field) return IR_NO(__LINE__);
     if (f->is_optimized_empty_class) continue;
     if (ir_is_base_storage(extra, f)) {
       a_base_class_ptr b;
-      int same = 0;
+      a_type_ptr real = NULL;
       for (b = extra->direct_base_classes; b != NULL; b = b->next_direct)
-        if (!b->is_virtual && b->offset == f->offset && skip_typerefs(b->type) == fs) same = 1;
-      if (!same) return 0;
+        if (!b->is_virtual && b->offset == f->offset && real == NULL) {
+          if (skip_typerefs(b->type) == fs) {
+            real = fs;
+          } else if (ir_size_of(fs) < ir_size_of(b->type)) {
+            /* EDG's copy of a non-POD base "without its tail padding" (__b_N). The base's own object is described, as
+               it is the same storage; if a derived member reuses the padding it overlaps the field, which the check
+               below refuses. */
+            real = skip_typerefs(b->type);
+          }
+        }
+      if (real == NULL) return IR_NO(__LINE__);
+      ftype = real;
       fname = ir_fmt("<base%d>", nbase++);
     } else if (f->source_corresp.name == NULL || f->source_corresp.name[0] == '\0') {
-      if (fs->kind != tk_union) return 0;
+      if (fs->kind != tk_union) return IR_NO(__LINE__);
       fname = ir_fmt("<union%d>", nunion++);
     } else {
       fname = f->source_corresp.name;
     }
     /* the members of a lambda's captured pack share one name */
     for (i = 0; i < nents; i++)
-      if (strcmp(ents[i].name, fname) == 0) return 0;
-    if (nents >= 256) return 0;
-    if ((ft = ir_layout_field_type(f->type)) == NULL) return 0;
-    fa = ir_align_of(f->type);
-    fsz = ir_size_of(f->type);
+      if (strcmp(ents[i].name, fname) == 0) return IR_NO(__LINE__);
+    if (nents >= 256) return IR_NO(__LINE__);
+    if ((ft = ir_layout_field_type(ftype)) == NULL) return IR_NO(__LINE__);
+    fa = ir_align_of(ftype);
+    fsz = ir_size_of(ftype);
     ents[nents].off = off;
     ents[nents].size = fsz;
     ents[nents].align = fa;
@@ -1506,7 +1523,7 @@ static int ir_layout_record(a_type_ptr s)
     ents[nents].type = ft;
     nents++;
     if (!ir_is_base_storage(extra, f)) marks = ir_layout_marks(name, f->type, off, f->nfcxx_external, marks);
-    if (!ir_layout_deps(f->type, deps, &ndeps)) return 0;
+    if (!ir_layout_deps(ftype, deps, &ndeps)) return IR_NO(__LINE__);
   }
   /* Base storage comes out of declaration order: the fields are listed by offset. */
   for (i = 1; i < nents; i++)
@@ -1517,7 +1534,7 @@ static int ir_layout_record(a_type_ptr s)
     }
   for (i = 0; i < nents; i++) {
     unsigned long long off = ents[i].off, fa = ents[i].align;
-    if (off < end || off % fa != 0 || align < fa || off + ents[i].size > size) return 0;
+    if (off < end || off % fa != 0 || align < fa || off + ents[i].size > size) return IR_NO(__LINE__);
     end = off + ents[i].size;
     fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
   }
@@ -2237,7 +2254,12 @@ static void ir_tmp_widen(const char *data, size_t len);
 /* An object no call registers (a temporary whose constructor makes no code: the empty allocator() of a default argument,
    `const _Alloc& __a = _Alloc()`) is registered before its first use after each of its destructions, in the order of the
    text: at its first use, and again in each loop iteration that destroys it. The landing pads only destroy objects that
-   are live, so a use there registers nothing; they follow the body, and the scan stops at the first. */
+   are live, so a use there registers nothing; they follow the body, and the scan stops at the first. The zeroing of a
+   declared temporary (ir_decl_zero, lines marked \007) is not a use: EDG zero-initializes a temporary whose
+   initializer is all zero (`std::vector<int64_t>{}`) at the declaration, before the full expression, and calls no
+   constructor; a conditional temporary of ?: is destroyed only under its guard flag, so registering it at the zeroing
+   would leave it live on the path that never made it (a missing-drop that is not one). It is registered at the first
+   real use, in the arm that makes it. */
 typedef struct ir_reg_at {
   size_t at;
   const char *op;
@@ -2271,7 +2293,7 @@ static ir_reg_at *ir_implicit_regs(const char *data, size_t len, int *count)
       if (eol - p >= 8 && strncmp(data + p, "(eh-pad ", 8) == 0) break;
       if (ir_line_mentions(data, p, eol, drop)) {
         live = 0;
-      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' &&
+      } else if (!live && p < eol && data[p] != '\001' && data[p] != '\003' && data[p] != '\004' && data[p] != '\007' &&
                  strncmp(data + p, "(decl ", 6) != 0 && strncmp(data + p, "(scope-end ", 11) != 0 &&
                  ir_line_mentions(data, p, eol, op)) {
         if (n == cap) {
@@ -2352,6 +2374,12 @@ static void ir_tmp_write(const char *data, size_t len, FILE *out)
         fputs(ir_fmt(entry ? "(decl %s temp)" : "(scope-end %s)", u->op), out);
       }
       rest = p + 1;
+    } else if (p < eol && data[p] == '\007') { /* a declaration's zeroing: the line itself */
+      if (i > 0) fputc('\n', out);
+      fwrite(data + i, 1, p - i, out);
+      fwrite(data + p + 1, 1, eol - p - 1, out);
+      i = eol + 1;
+      continue;
     } else {
       if (i > 0) fputc('\n', out);
       fwrite(data + i, 1, eol - i, out);
@@ -8948,8 +8976,11 @@ static void ir_decl_zero(a_statement_ptr s)
     get_variable_initializer(var, ir_cur_scope, &kind, &ini);
     if ((kind == initk_zero ||
          (kind == initk_dynamic && var->initializer.dynamic != NULL && var->initializer.dynamic->is_partially_initialized)) &&
-        !ir_init_follows(s, var))
+        !ir_init_follows(s, var)) {
+      ir_zero_marking = ir_borrow && ir_is_class_type(var->type);
       ir_zero_object(ir_var_addr(var, var->type, ir_is_volatile(var->type)), var->type);
+      ir_zero_marking = 0;
+    }
     /* -ftrivial-auto-var-init=zero: an automatic variable with no initializer is all-bits-zero from its declaration (padding
        too, as gcc's), each time the declaration is reached. A jump past the declaration skips the zeroing, as in gcc. A
        variable-length array has a stmk_vla_decl, not this; a reference has an initializer by the language. */
@@ -9405,7 +9436,9 @@ static void ir_stmt_init(a_statement_ptr s, int d)
   }
   if (init->kind == dik_constant) {
     ir_val dst = ir_var_addr(init->variable, init->variable->type, ir_is_volatile(init->variable->type));
+    ir_zero_marking = ir_borrow && ir_is_class_type(init->variable->type);
     ir_init_constant(dst, init->variant.constant.ptr, init->variable->type);
+    ir_zero_marking = 0;
     return;
   }
   if (init->kind == dik_expression) {
