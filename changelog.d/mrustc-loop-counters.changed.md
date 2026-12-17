@@ -1,0 +1,1 @@
+- Reduce instructions in Rust range loops by splitting integer pairs, scheduling increments after the last read and widening integer loads directly.

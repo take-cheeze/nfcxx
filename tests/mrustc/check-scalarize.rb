@@ -181,3 +181,35 @@ abort "multiple operands" unless start.call(["var1", "var2"]) == 8
 layout["Variant"][:fields][0][:off] = 16
 abort "gap before payload" unless start.call(["var1"]) == 8
 puts "ok   enum payload clears"
+
+pair_types = { "Pair" => { fields: [{ type: "u64", off: 0 }, { type: "u64", off: 8 }] } }
+pair = <<~MIR.gsub(/^  /, "\t").gsub(/^/, "\t")
+    let var1: Pair;
+    let var2: &mut Pair;
+    let var3: u64;
+    0: {
+      ASSIGN var1 = { arg0, 42 u64, }: Pair;
+      ASSIGN var2 = &mut var1;
+      ASSIGN var3 = =(*var2).0;
+      CALL (*var2).0 = "unchecked_add"<u64,>(var3, 1 u64, ) goto 1 else 2
+    }
+    1: {
+      ASSIGN var3 = =(*var2).1;
+      DROP var2;
+      DROP var1;
+      RETURN
+    }
+    2: {
+      DIVERGE
+    }
+MIR
+split = MonomirScalarize.scalarize_pairs(pair, pair_types)
+abort "pair initialization" unless split.include?("ASSIGN var1 = =arg0;\n\t\tASSIGN var2 = 42 u64;")
+abort "pair accesses" unless split.include?("CALL var1 =") && split.include?("ASSIGN var3 = =var2;") && !split.include?("(*var2)")
+["ASSIGN var4 = &var1;", "ASSIGN var4 = =var2;", "ASSIGN (*var2).1 = =var3;"].each do |use|
+  escaped = pair.sub("DROP var2;", use)
+  abort "unsafe pair rewrite" unless MonomirScalarize.scalarize_pairs(escaped, pair_types) == escaped
+end
+pair_types["Pair"][:drop] = "drop_pair"
+abort "pair with drop" unless MonomirScalarize.scalarize_pairs(pair, pair_types) == pair
+puts "ok   integer pairs"

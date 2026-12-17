@@ -2869,6 +2869,7 @@ functions.each do |fn|
   unless $borrow
     body = MonomirScalarize.fold_linear_arrays(body, params)
     body = MonomirScalarize.scalarize_enums(body, types)
+    body = MonomirScalarize.scalarize_pairs(body, types)
   end
   $lit_slots = []
   $cur_ret = ret

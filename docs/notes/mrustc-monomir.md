@@ -41,6 +41,11 @@ For small aligned locals, one word store writes the little-endian tag and zeroes
 When a record copied from a distinct local starts at byte eight, only the complete words it
 overwrites can skip clearing. Partial words and unused variant space still get cleared.
 
+For a pair of equal integer types such as a range, the lowerer can reuse the pair and its
+mutable reference as two scalar locals. It checks all uses for field reads and an in-place
+increment of the first field. An escaping reference or a destructor keeps the pair intact.
+This lets SSA keep a constant upper bound out of the loop.
+
 When the only borrow of an integer occurs after a loop, the lowerer can keep the value in SSA
 until the borrow. It checks that no subsequent path reads the original local or repeats the borrow.
 For straight-line code it also folds an indexed array of consecutive unsigned words into an addition

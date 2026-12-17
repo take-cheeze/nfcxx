@@ -3,6 +3,48 @@
 module MonomirScalarize
   module_function
 
+  # Split a pair of integer fields when its only borrow is used for
+  # field reads and an in-place increment. Reuse the reference local for
+  # the second field so SSA can keep a loop's bound invariant.
+  def scalarize_pairs(body, types)
+    return body unless body.include?(" = &mut var") && body.include?(" = { ")
+
+    locals = body.scan(/^\tlet (var\d+): (.+);$/).to_h
+    body.scan(/^\t\tASSIGN (var\d+) = &mut (var\d+);$/) do |ref, pair|
+      ty = locals[pair]
+      next unless ty && locals[ref] == "&mut #{ty}"
+      info = types[ty]
+      next unless info && !info[:tag] && !info[:drop] && info[:fields]&.size == 2
+      a, b = info[:fields]
+      int = a[:type]
+      next unless int == b[:type] && int.match?(/\A[ui](?:8|16|32|64|size)\z/)
+      next unless a[:off] == 0 && b[:off] > 0
+
+      uses = body.lines.grep(/\b(?:#{pair}|#{ref})\b/)
+      init = uses.grep(/^\t\tASSIGN #{pair} = /)
+      next unless init.size == 1
+      atom = /(?:-?\d+ #{int}|(?:var|arg)\d+)/
+      m = init.first.match(/\A\t\tASSIGN #{pair} = \{ (#{atom}), (#{atom}), \}: #{Regexp.escape(ty)};\n\z/)
+      next unless m && m.captures.none? { |v| v == pair || v == ref }
+      decl = "\tlet #{pair}: #{ty};\n"
+      ptr = "\tlet #{ref}: &mut #{ty};\n"
+      borrow = "\t\tASSIGN #{ref} = &mut #{pair};\n"
+      drop = "\t\tDROP #{ref};\n"
+      accesses = uses - [decl, ptr, borrow, drop, "\t\tDROP #{pair};\n", init.first]
+      next unless accesses.all? do |line|
+        line.scan(/\b(?:#{pair}|#{ref})\b/).size == 1 &&
+          (line.match?(/\A\t\tASSIGN var\d+ = =\(\*#{ref}\)\.[01];\n\z/) ||
+           line.match?(/\A\t\tCALL \(\*#{ref}\)\.0 = "unchecked_add"<#{int},>\(var\d+, 1 #{int}, \) goto \d+ else \d+\n\z/))
+      end
+
+      body = body.sub(decl, "\tlet #{pair}: #{int};\n").sub(ptr, "\tlet #{ref}: #{int};\n")
+      body = body.gsub(borrow, "").gsub(drop, "").gsub("(*#{ref}).0", pair).gsub("(*#{ref}).1", ref)
+      values = m.captures.map { |v| v.start_with?("var", "arg") ? "=#{v}" : v }
+      body = body.sub(init.first, "\t\tASSIGN #{pair} = #{values[0]};\n\t\tASSIGN #{ref} = #{values[1]};\n")
+    end
+    body
+  end
+
   # The first word holds the tag and padding. A single record copied
   # from a different local can cover more complete words immediately
   # after it. Keep clears for partial words and inactive variant space.
