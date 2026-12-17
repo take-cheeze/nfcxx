@@ -608,6 +608,15 @@ static void builtin_dropped(const char *dispatcher, int code) {
  * Passing the base here keeps it live until this point, so a collection in between cannot free what the derived one reads. */
 static void keep_alive(const void *p) { __asm__ volatile("" : : "g"(p) : "memory"); }
 
+/* the size class' unit, in bytes: 16, or 8 for the conservative pool (-DMRBBC_POOL_GRAN=8), whose cells then waste half as much */
+#ifndef MRBBC_POOL_GRAN
+#define MRBBC_POOL_GRAN 16
+#endif
+#define POOL_G ((size_t)MRBBC_POOL_GRAN)
+#if MRBBC_POOL_GRAN != 16 && (!MRBBC_GC_CONSERVATIVE || MRBBC_GC_WALK)
+#error "MRBBC_POOL_GRAN other than 16 is for the conservative collector's pool"
+#endif
+
 /* Memory for the objects. Under the 4-byte layout on a 64-bit host (MRBBC_VALUE 4 on x86-64), a value holds a 32-bit
  * address, so the objects come from an arena mapped below 2 GB (MAP_32BIT), with free lists by size class; everywhere else
  * they come from malloc. gc_alloc and free_object call these. */
@@ -676,10 +685,13 @@ static void raw_free(void *p, unsigned block) {
 }
 #else
 /* The small objects (the header and up to POOL_SMALL bytes, most of a program's: strings, arrays, closures, frames) come
- * from free lists by size class of 16 bytes, refilled from slabs carved off malloc'd chunks; a sweep puts them back on their
+ * from free lists by size class of POOL_G bytes, refilled from slabs carved off malloc'd chunks; a sweep puts them back on their
  * list. A malloc and a free per object were a quarter of the time of an allocating program (scripts/pathb-ir-opt.rb, see
  * docs/notes/mrbbc-pathb-speed.md). The bigger ones are malloc's (block 0). */
-#define POOL_SMALL 512
+#ifndef MRBBC_POOL_SMALL
+#define MRBBC_POOL_SMALL 512
+#endif
+#define POOL_SMALL MRBBC_POOL_SMALL
 /* the chunk: 64 KiB on a hosted system, 4 KiB on a bare-metal part (the Wio Terminal's 192 KiB SRAM also holds the fiber
  * stacks, which a 64 KiB chunk left no room for); -DMRBBC_POOL_CHUNK sets it */
 #ifndef MRBBC_POOL_CHUNK
@@ -690,7 +702,7 @@ static void raw_free(void *p, unsigned block) {
 #endif
 #endif
 #define POOL_CHUNK ((size_t)MRBBC_POOL_CHUNK)
-static void *pool_free[POOL_SMALL / 16 + 1];
+static void *pool_free[POOL_SMALL / POOL_G + 1];
 static char *pool_next, *pool_end;
 
 #if MRBBC_GC_WALK
@@ -730,8 +742,8 @@ static void *raw_alloc(size_t n, unsigned *block) {
     *block = 0;
     return base + sizeof(BigLink);
   }
-  k = (n + 15) / 16;
-  sz = k * 16;
+  k = (n + POOL_G - 1) / POOL_G;
+  sz = k * POOL_G;
   *block = (unsigned)k;
   if (pool_free[k] != NULL) {
     p = pool_free[k];
@@ -746,14 +758,14 @@ static void *raw_alloc(size_t n, unsigned *block) {
       return NULL;
     }
     /* the rest of the old chunk: free cells (kind 0, their size in block) of the sizes it holds, the biggest first */
-    while (pool_end - pool_next >= 16) {
-      size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
+    while ((size_t)(pool_end - pool_next) >= POOL_G) {
+      size_t left = (size_t)(pool_end - pool_next) / POOL_G, j = left > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : left;
       GCHdr *cell = (GCHdr *)(void *)pool_next;
       memset(cell, 0, sizeof(GCHdr));
       cell->block = (uint16_t)j;
       *(void **)((char *)cell + POOL_LINK_OFF) = pool_free[j];
       pool_free[j] = cell;
-      pool_next += j * 16;
+      pool_next += j * POOL_G;
     }
     pool_next = chunk;
     pool_end = chunk + POOL_CHUNK;
@@ -774,10 +786,10 @@ static void raw_free(void *p, unsigned block) {
 }
 #else
 #if MRBBC_GC_CONSERVATIVE
-/* POOL_BITS: the collector's test of whether a stack word is a pooled object is a bit per 16-byte granule of each chunk, set
+/* POOL_BITS: the collector's test of whether a stack word is a pooled object is a bit per POOL_G-byte granule of each chunk, set
  * where a live object's block starts, so the object set holds only the malloc'd ones (a hash slot per object took a large
  * part of a microcontroller's heap). Sorted by base. */
-typedef struct PoolChunk { uintptr_t base; uint32_t used[(POOL_CHUNK / 16 + 31) / 32]; } PoolChunk;
+typedef struct PoolChunk { uintptr_t base; uint32_t used[(POOL_CHUNK / POOL_G + 31) / 32]; } PoolChunk;
 static PoolChunk *pool_chunks;
 static size_t pool_nchunks, pool_chunk_cap;
 
@@ -822,8 +834,8 @@ static void *raw_alloc(size_t n, unsigned *block) {
     *block = 0;
     return malloc(n);
   }
-  k = (n + 15) / 16;
-  sz = k * 16;
+  k = (n + POOL_G - 1) / POOL_G;
+  sz = k * POOL_G;
   *block = (unsigned)k;
   if (pool_free[k] != NULL) {
     p = pool_free[k];
@@ -834,7 +846,7 @@ static void *raw_alloc(size_t n, unsigned *block) {
     char *chunk;
     size_t j;
     /* a bigger free cell before a new chunk: its rest goes to the list of its size */
-    for (j = k + 1; j <= POOL_SMALL / 16; j++) {
+    for (j = k + 1; j <= POOL_SMALL / POOL_G; j++) {
       if (pool_free[j] != NULL) {
         p = pool_free[j];
         pool_free[j] = *(void **)p;
@@ -852,11 +864,11 @@ static void *raw_alloc(size_t n, unsigned *block) {
     }
 #endif
     /* the rest of the old chunk goes to the free lists of the sizes it holds, the biggest first */
-    while (pool_end - pool_next >= 16) {
-      size_t left = (size_t)(pool_end - pool_next) / 16, j = left > POOL_SMALL / 16 ? POOL_SMALL / 16 : left;
+    while ((size_t)(pool_end - pool_next) >= POOL_G) {
+      size_t left = (size_t)(pool_end - pool_next) / POOL_G, j = left > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : left;
       *(void **)pool_next = pool_free[j];
       pool_free[j] = pool_next;
-      pool_next += j * 16;
+      pool_next += j * POOL_G;
     }
     pool_next = chunk;
     pool_end = chunk + POOL_CHUNK;
@@ -878,10 +890,10 @@ static void raw_free(void *p, unsigned block) {
 /* g granules at p onto the free lists, in cells of POOL_SMALL bytes at most */
 static void pool_put(char *p, size_t g) {
   while (g > 0) {
-    size_t j = g > POOL_SMALL / 16 ? POOL_SMALL / 16 : g;
+    size_t j = g > POOL_SMALL / POOL_G ? POOL_SMALL / POOL_G : g;
     *(void **)p = pool_free[j];
     pool_free[j] = p;
-    p += j * 16;
+    p += j * POOL_G;
     g -= j;
   }
 }
@@ -891,12 +903,12 @@ static void pool_put(char *p, size_t g) {
  * for the big objects and the program's own buffers. Every pooled cell in use has its bit (set_insert, mrbbc_flt_lit). */
 static void pool_rebuild(void) {
   size_t i, k, out = 0;
-  for (k = 0; k <= POOL_SMALL / 16; k++) pool_free[k] = NULL;
+  for (k = 0; k <= POOL_SMALL / POOL_G; k++) pool_free[k] = NULL;
   for (i = 0; i < pool_nchunks; i++) {
     PoolChunk c = pool_chunks[i];
     char *base = (char *)c.base;
     int current = pool_end == base + POOL_CHUNK;
-    size_t limit = current ? (size_t)(pool_next - base) / 16 : POOL_CHUNK / 16, g = 0, gap = 0;
+    size_t limit = current ? (size_t)(pool_next - base) / POOL_G : POOL_CHUNK / POOL_G, g = 0, gap = 0;
     int live = 0;
     while (g < limit) {
       if (c.used[g / 32] == 0 && g % 32 == 0) {
@@ -907,16 +919,16 @@ static void pool_rebuild(void) {
         g++;
         continue;
       }
-      if (gap < g) pool_put(base + gap * 16, g - gap);
+      if (gap < g) pool_put(base + gap * POOL_G, g - gap);
       live = 1;
-      g += hdr_block((GCHdr *)(void *)(base + g * 16));
+      g += hdr_block((GCHdr *)(void *)(base + g * POOL_G));
       gap = g;
     }
     if (!live && !current) {
       free(base);
       continue;
     }
-    if (gap < limit) pool_put(base + gap * 16, limit - gap);
+    if (gap < limit) pool_put(base + gap * POOL_G, limit - gap);
     pool_chunks[out++] = c;
   }
   pool_nchunks = out;
@@ -924,7 +936,24 @@ static void pool_rebuild(void) {
 #endif
 #endif
 #endif
-
+#if defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK
+/* POOL_STATS: out[0] chunks, [1] free bytes on the lists, [2] the unused rest of the current chunk, [3] the biggest free cell,
+ * [4..9] free bytes by cell size: up to 16, 32, 64, 128, 256, 512 bytes */
+void mrbbc_pool_stats(size_t *out) {
+  size_t k;
+  void *p;
+  memset(out, 0, 12 * sizeof *out);
+  out[0] = pool_nchunks;
+  for (k = 1; k <= POOL_SMALL / POOL_G; k++) {
+    size_t n = 0, by = k * POOL_G, b = by <= 16 ? 4 : by <= 32 ? 5 : by <= 64 ? 6 : by <= 128 ? 7 : by <= 256 ? 8 : 9;
+    for (p = pool_free[k]; p != NULL; p = *(void **)p) n++;
+    out[1] += n * k * POOL_G;
+    if (n != 0 && k * POOL_G > out[3]) out[3] = k * POOL_G;
+    out[b] += n * k * POOL_G;
+  }
+  out[2] = (size_t)(pool_end - pool_next);
+}
+#endif
 
 
 void mrbbc_int_new(MV *dst, long long i) { rc_fput(dst, int_value((int64_t)i)); }
@@ -1373,9 +1402,9 @@ static MStr *new_str_storage(long n) {
   /* a String that fits the inline buffer here, in a frame small enough for a leaf; the others in new_str_storage_big */
   size_t cap;
   if ((unsigned long)n >= MRBBC_STR_INLINE) return new_str_storage_big(n);
-  /* the inline buffer: the bytes and the NUL, rounded up to fill the allocator's 16-byte block (a one-byte String of
+  /* the inline buffer: the bytes and the NUL, rounded up to fill the allocator's block (POOL_G) (a one-byte String of
    * s[i] takes a 64-byte block, not the 96 a fixed 32-byte buffer took) */
-  cap = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)n + 1 + 15) & ~(size_t)15) - sizeof(GCHdr) - sizeof(MStr);
+  cap = ((sizeof(GCHdr) + sizeof(MStr) + (size_t)n + 1 + POOL_G - 1) & ~(POOL_G - 1)) - sizeof(GCHdr) - sizeof(MStr);
   /* every field is set here (the inline buffer's bytes past n are never read) */
   s = gc_alloc_dirty(GC_STR, sizeof(MStr) + cap);
   s->enc = MRBBC_ENC_UTF8;
@@ -25597,7 +25626,7 @@ static size_t set_hash(const void *p) { return (size_t)((uintptr_t)p >> 4) * (si
 #ifdef POOL_SMALL
 /* the bit of the pooled object at p, which is in chunk c */
 static void pool_bit(PoolChunk *c, const void *p, int on) {
-  size_t g = ((uintptr_t)p - sizeof(GCHdr) - c->base) / 16;
+  size_t g = ((uintptr_t)p - sizeof(GCHdr) - c->base) / POOL_G;
   if (on) c->used[g / 32] |= (uint32_t)1 << (g % 32);
   else c->used[g / 32] &= ~((uint32_t)1 << (g % 32));
 }
@@ -25610,7 +25639,7 @@ static int set_has(const void *p) {
   PoolChunk *c = pool_chunk_of(at);
   if (c != NULL) {
     size_t off = at - c->base;
-    return off % 16 == 0 && (c->used[off / 16 / 32] >> (off / 16 % 32) & 1) != 0;
+    return off % POOL_G == 0 && (c->used[off / POOL_G / 32] >> (off / POOL_G % 32) & 1) != 0;
   }
 #endif
   if (obj_cap == 0) return 0;
@@ -25678,6 +25707,45 @@ static void set_remove(const void *p) {
     }
   }
 }
+
+#if defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
+/* POOL_NATIVE: a block for the program's own (non-object) allocation, from a free cell of the pool when malloc has none: a
+ * pool in use is mostly free cells between live objects, which malloc cannot reach. The cell is marked as a Float literal's
+ * box is (mrbbc_flt_lit): its bit keeps pool_rebuild off it, the stack bit keeps the sweep off it. */
+void *mrbbc_pool_native_alloc(size_t n) {
+  size_t k = (n + sizeof(GCHdr) + POOL_G - 1) / POOL_G, j;
+  char *p;
+  GCHdr *h;
+  if (k > POOL_SMALL / POOL_G) return NULL;
+  for (j = k; j <= POOL_SMALL / POOL_G && pool_free[j] == NULL; j++) {}
+  if (j > POOL_SMALL / POOL_G) return NULL;
+  p = pool_free[j];
+  pool_free[j] = *(void **)p;
+  if (j > k) {
+    *(void **)(p + k * POOL_G) = pool_free[j - k];
+    pool_free[j - k] = p + k * POOL_G;
+  }
+  h = (GCHdr *)(void *)p;
+  memset(h, 0, sizeof(GCHdr));
+  h->block = (uint16_t)k;
+  h->kind = GC_FLT;
+  h->size = (uint32_t)n;
+  h->marked = 1;
+  h->stack = 1;
+  set_insert(h + 1);
+  return h + 1;
+}
+
+/* 1 when p was a pool cell of mrbbc_pool_native_alloc (now free), 0 for malloc's */
+int mrbbc_pool_native_free(void *p) {
+  GCHdr *h;
+  if (pool_chunk_of((uintptr_t)p - sizeof(GCHdr)) == NULL) return 0;
+  h = HDR(p);
+  set_remove(p);
+  raw_free(h, hdr_block(h));
+  return 1;
+}
+#endif
 
 #endif
 
@@ -26504,13 +26572,13 @@ static void bits_each(void (*fn)(GCHdr *, void *), void *ctx) {
   for (i = 0; i < pool_nchunks; i++) {
     PoolChunk *c = &pool_chunks[i];
     char *base = (char *)c->base;
-    size_t limit = pool_end == base + POOL_CHUNK ? (size_t)(pool_next - base) / 16 : POOL_CHUNK / 16;
+    size_t limit = pool_end == base + POOL_CHUNK ? (size_t)(pool_next - base) / POOL_G : POOL_CHUNK / POOL_G;
     for (w = 0; w * 32 < limit; w++) {
       uint32_t bits = c->used[w];
       while (bits != 0) {
         size_t g = w * 32 + (size_t)__builtin_ctz(bits);
         bits &= bits - 1;
-        if (g < limit) fn((GCHdr *)(void *)(base + g * 16), ctx);
+        if (g < limit) fn((GCHdr *)(void *)(base + g * POOL_G), ctx);
       }
     }
   }

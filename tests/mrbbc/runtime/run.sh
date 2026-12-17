@@ -52,6 +52,11 @@ crmath_pid=$!
 cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" \
   -o "$work/gc_test_cons" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
 cons_pid=$!
+# and with the Wio's pool: 8-byte cells, 1 KiB chunks, cells up to 256 bytes
+cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_GC_CONSERVATIVE=1 -DMRBBC_POOL_GRAN=8 \
+  -DMRBBC_POOL_CHUNK=1024 -DMRBBC_POOL_SMALL=256 -I"$onig_inc" \
+  -o "$work/gc_test_cons8" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
+cons8_pid=$!
 # gc_test with the symbol table of a small heap (MRBBC_SMALL_SYMBOLS, a microcontroller build's)
 cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_SMALL_SYMBOLS=1 -I"$onig_inc" \
   -o "$work/gc_test_small" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
@@ -206,6 +211,15 @@ else
       echo "gc_test (conservative, threshold ${th:-default}): $got"
     fi
   done
+fi
+if ! wait "$cons8_pid"; then
+  echo "FAIL gc_test (conservative, 8-byte cells): the build failed"
+  fail=1
+elif ! got=$("$work/gc_test_cons8" 2>&1); then
+  echo "FAIL gc_test (conservative, 8-byte cells): $got"
+  fail=1
+else
+  echo "gc_test (conservative, 8-byte cells): $got"
 fi
 if ! wait "$small_pid"; then
   echo "FAIL gc_test (small symbol table): the build failed"
