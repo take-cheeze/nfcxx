@@ -98,13 +98,31 @@ The A/B script reconstructs nfcxx's loop instruction for instruction (A reproduc
 print the same sum. So on this machine the missing zeroing idiom accounts for about a factor of two on a loop of this shape;
 the gap to gcc is that one instruction. (Times are noisy on this virtualized Xeon: take the minimum.)
 
-A fix would be in 3rd/qbe's amd64 emission (`amd64/emit.c` or an `amd64/isel.c` rewrite): emit `xorps r, r` (`pxor`) before
-`cvtsi2ss`/`cvtsi2sd`/`cvtss2sd`/`cvtsd2ss`/`sqrtss`/`sqrtsd` when the destination is not also a source, and that is a different
-repository (take-cheeze/qbe). Not done here.
+## The fix (tried; a patch for take-cheeze/qbe, not applied upstream)
+
+`docs/notes/qbe-upstream/0001-amd64-zero-the-destination-of-cvtsi2ss-sd-cvtss2sd-a.patch`: in `amd64/emit.c`, `emitins` emits
+`xorps %dst, %dst` before `cvtsi2ss`/`cvtsi2sd` and before `cvtss2sd`/`cvtsd2ss` when the destination is not the source (then the
+dependence is a true one, and zeroing would destroy the input). `xorps` leaves the flags alone, so it is safe between a compare
+and its branch, and the renamer treats it as a zeroing idiom. Nine lines.
+
+| check | before | after |
+|---|---|---|
+| scan of the corpus above, nfcxx: merges zeroed / open / chained | 0 / 9 / 2 | 11 / 0 / 0 |
+| `fill.cpp`, nfcxx (4 runs, same host, noisy) | 0.95-0.97 s | 0.46-0.66 s |
+| `fill.cpp`, gcc -O2 / clang -O2, same runs | | 0.40-0.61 s / 0.44-0.73 s |
+| output of `fill.cpp` | 393018.0 | 393018.0 |
+| `make check` in 3rd/qbe | all fine | all fine |
+| `tests/run.sh` (pathb), `tests/vectorize/run.sh` | | all ok |
+
+The patch is kept here because `3rd/qbe` is a submodule of another repository: apply it there (`git -C 3rd/qbe am
+../../docs/notes/qbe-upstream/0001-*.patch`), rebuild with `scripts/setup-qbe.sh`, and bump the submodule. It was checked to
+apply to the pinned commit (973c56f). Cost: one extra instruction (no uop) per conversion, 3 bytes of code. Not measured: a
+conversion-heavy loop whose destination is not on a dependence chain, where the `xorps` should be free but has not been timed;
+nor `--compile` on a corpus beyond the one above.
 
 ## Not done
 
-- The QBE change above. The scan counts candidates in whole files, not frequencies weighted by loop depth; a profile
+- The scan counts candidates in whole files, not frequencies weighted by loop depth; a profile
   (`nfcgrind`, `--profile-ir`) would say which findings are hot.
 - The corpus is small and mostly tests; a numeric program set (the repo's own benchmarks beyond `tests/bench/backend`) would give
   a better count.
