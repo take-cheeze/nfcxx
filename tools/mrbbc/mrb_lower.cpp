@@ -12080,7 +12080,7 @@ bool loadi_value(const mrb::Insn &in, long long &v) {
 
 // ROM_LIT: the frozen Array and Hash literals const_rom_object_simple does not take, as static objects (const_rom_data). The
 // value a SETCONST sets is found back through the straight-line code before it, as that function does, but its items may also
-// be nested Arrays and Hashes, constants the program defines once as an immediate (A::B) and the sum, difference and product
+// be nested Arrays and Hashes, constants the program defines once as an immediate (A::B) and the sum, difference, product and quotient
 // of such Integers. The runtime compares the object it is given with the static one (const_rom_same), so a wrong guess costs
 // only the heap object it was.
 struct RomVal {
@@ -12188,7 +12188,16 @@ bool rom_eval(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &i
         v.item.str_frozen = v.frozen = w.op == mrb::OP_FSTRING;
         out = v;
         return true;
-      case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_ADDI: case mrb::OP_SUBI: {
+      case mrb::OP_SYMBOL: {  // (a String literal's Symbol: %i[...], :"...")
+        RomVal str;
+        if (!rom_eval(sh, irep, insns, landing, i, reg, depth + 1, str) || str.kind != RomVal::Str || str.item.bytes.empty())
+          return false;
+        v.item.sym = str.item.bytes;
+        symbol_data(sh, v.item.sym);
+        out = v;
+        return true;
+      }
+      case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_ADDI: case mrb::OP_SUBI: {
         RomVal a, b;
         if (!rom_eval(sh, irep, insns, landing, i, reg, depth + 1, a) || a.kind != RomVal::Imm || !a.is_int) return false;
         if (w.op == mrb::OP_ADDI || w.op == mrb::OP_SUBI) {
@@ -12196,6 +12205,12 @@ bool rom_eval(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &i
           b.iv = w.args.at(1);
         } else if (!rom_eval(sh, irep, insns, landing, i, reg + 1, depth + 1, b) || b.kind != RomVal::Imm || !b.is_int) {
           return false;
+        }
+        if (w.op == mrb::OP_DIV) {  // (Integer#/ rounds toward minus infinity)
+          if (b.iv == 0) return false;
+          long long q = a.iv / b.iv;
+          if (a.iv % b.iv != 0 && ((a.iv < 0) != (b.iv < 0))) --q;
+          return imm_int(q);
         }
         const bool mul = w.op == mrb::OP_MUL, add = w.op == mrb::OP_ADD || w.op == mrb::OP_ADDI;
         if (mul && (a.iv > 0x7fffffffLL || a.iv < -0x7fffffffLL || b.iv > 0x7fffffffLL || b.iv < -0x7fffffffLL)) return false;
