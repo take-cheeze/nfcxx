@@ -19,7 +19,7 @@ together because upstream changed how it serializes MIR string literals. To use 
 After monomorphisation the inliner considers small functions with up to 20 blocks and a budget of
 56 statements. Intrinsics and direct calls whose continuation diverges do not add to that cost.
 One other direct call may cost 12 statements if a conditional branch can skip it and rejoin at its
-continuation. This lets a vector push inline while growth stays out of line. The same budget
+continuation. This lets a vector push inline while growth stays out of line. For monomir the same budget
 also covers a call in one arm of an initial two-way switch, or an entry call whose result
 the continuation switches on in a wrapper of at most eight blocks. This exposes both
 `HashMap::entry` and `Entry::or_insert` at their call site. A visible
