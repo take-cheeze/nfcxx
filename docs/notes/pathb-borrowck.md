@@ -2869,6 +2869,18 @@ by-value comparator).
 own, which `byval_into_external_ok.cpp` and `into_external_ok.cpp` keep accepting for heap pointers. A function that dereferences a pointer
 a by-value argument holds gets no summary, so its caller is refused (`byval_deref_refused.cpp`).
 
+**Copies of caller pointers (review fix).** A pointer an argument's pointee (a `write` or `read` region) or a by-value parameter's
+copy holds on entry has no entry in the state unless a `(loaded K OFF)` source names it, so an aggregate copy out of it carried
+nothing: `void sw(S &a, S &b) { S t = a; a = b; b = t; }`, `std::swap`, `std::exchange`, a move assignment and a swap of a global
+and a by-value argument got summaries with no `into` effect, and a caller's local address moved into a heap object or a global
+without the caller seeing it (stack-use-after-scope at run time; the first batches of this checker accepted them too). A copy
+whose source is such memory now carries each pointer of the copied range that has no state as `unknown`: stored into another
+argument's memory, external memory or a field it is a refusal (`copy of unknown pointer provenance into argument memory`, `into
+effects require one known local place`), and swap inference still finds `(into K OFF (loaded J OFF))` where the body really
+swaps them. A scalar read of the bytes of a pointer that is not external (the integer member of a union:
+`h->l = c.l`) is `integer read of the bytes of a pointer`. Fixtures `reject_*.cpp` (ten programs, all exit 3).
+Gap: a by-value struct with no semantic layout record has no pointer offsets, so a copy out of it still carries nothing.
+
 Measured on the per-function census (`--emitted-only --infer-summaries --infer-loan-ends`, every effects file, 115 first-party
 files that dump; the same flags before and after): the five refusals fell from 472 functions to 19 (`memory call arguments require
 known local provenance` 253 -> 18, `return with unknown pointer provenance` 59 -> 0, `into effects require one known local

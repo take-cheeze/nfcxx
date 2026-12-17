@@ -3059,6 +3059,27 @@ class LocalLifetime
   # covers is refused. Those DST overlaps are written, so a live one is an overwrite, and they need a
   # new drop-live. (move N SRC) moves the value out to storage the function does not see, a by-value
   # call argument that the call has already read.
+  def scalar_read_of_pointer(place, width, state)
+    return if ranged?(place) || place == 'external' || place == 'eh'
+    a = address(place)
+    return unless a
+    root, off = a
+    return unless @slot_info[root]
+    prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
+    state.each do |key, v|
+      next unless key.start_with?(prefix)
+      parts = key.split(':')
+      next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
+      raise BorrowRefused, 'integer read of the bytes of a pointer' if pointer_transfer(v).any? { |q| q != 'external' }
+    end
+    if @regions.values.any? { |r| r[:name] == root } || @byval.values.include?(root)
+      initialized_pointers(@slot_info[root][2]).each do |o|
+        next unless overlaps(off, width, o, 8) && !state[pointer_key(root, o, 8)]
+        raise BorrowRefused, 'integer read of the bytes of a pointer'
+      end
+    end
+  end
+
   def copy_memory(x, state, moving = false)
     # (copy N DST SRC ALIGN): the alignment is the last item, not the source (the byte states do not depend on it)
     x = x[0, 4] if x.length == 5
@@ -3104,6 +3125,15 @@ class LocalLifetime
         parts = key.split(':')
         o, w = parts[2].to_i, parts[3].to_i
         pointers << [o - off, w, v] if o >= off && o + w <= off + n
+      end
+      # The pointers an argument's pointee (or a by-value parameter's copy) holds on entry are the caller's, and no state
+      # names them unless a loaded source does: a copy out of it carries them, with a provenance the body does not know.
+      # Without this a swap of two arguments' pointees moved a caller's pointer into another argument's memory unseen.
+      if @regions.values.any? { |r| r[:name] == root } || @byval.values.include?(root)
+        initialized_pointers(@slot_info[root][2]).each do |o|
+          next unless o >= off && o + 8 <= off + n && !pointers.any? { |po, pw, _v| po == o - off && pw == 8 }
+          pointers << [o - off, 8, ['unknown']]
+        end
       end
       if moving
         drop_str_windows(root, off, n, state)
@@ -4455,6 +4485,9 @@ class LocalLifetime
           (width == 8 ? held_values(a[0], a[1], state) : (state[pointer_key(a[0], a[1], width)] && pointer_loaded(state[pointer_key(a[0], a[1], width)]))) || owned_field(a[0]) || ['unknown']
         end.uniq)
       else
+        # A scalar read of bytes that hold a pointer (the integer member of a union) would carry the pointer without its
+        # provenance: refused unless the pointer is external memory.
+        places.each { |p| scalar_read_of_pointer(p, width, state) }
         []
       end
     when 'bitcast'
