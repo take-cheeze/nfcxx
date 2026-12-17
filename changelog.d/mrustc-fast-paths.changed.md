@@ -1,0 +1,1 @@
+- Inline small Rust functions with conditional helpers and reduce temporary copies and stack initialization in iterator loops on the mrustc monomir route.

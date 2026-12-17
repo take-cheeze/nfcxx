@@ -895,7 +895,7 @@ end
 # [Path B type, size in bytes] of an atomic intrinsic's element type: an integer, a bool or a (thin) pointer.
 def atomic_scalar(ety, types)
   pt = rust_type_to_pathb(ety, types)
-  pt = "unsigned_long" if pt.start_with?("(")
+  pt = "unsigned_long" if pt.start_with?("(") && !pt.start_with?("(ptr ")
   sz, _ = type_size_align(ety, types)
   sz = 8 unless [1, 2, 4, 8].include?(sz)
   [pt, sz]
@@ -2674,6 +2674,7 @@ end
 $abi_table = {}
 $array_types = {}
 
+require_relative "monomir-scalarize" unless $borrow
 functions = []
 src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
   # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
@@ -2843,6 +2844,7 @@ functions.each do |fn|
   end
   body = fn[:body]
   next if leaves && leaves.restore(name, header, body)
+  body = MonomirScalarize.run(body, types) unless $borrow
   $lit_slots = []
   $cur_ret = ret
   $agg_ret = agg_ret && !big_ret
@@ -2975,16 +2977,26 @@ functions.each do |fn|
     stmts << "(store bool $\"df#{d}\" (const bool #{dfinit.fetch(d, 0) != 0 ? 1 : 0}))"
   end
   clear_regs = [0]   # the next number of clear_stores' temporary registers, unique over the function
+  clear_sites = MonomirScalarize.clear_sites(blocks) unless $borrow
+  deferred_clears = Hash.new { |h, k| h[k] = [] }
   locals.each do |n, t|
-    sz, _ = type_size_align(t, types)
+    sz, align = type_size_align(t, types)
     next if sz == 0 || sz > 1024
-    # A zero-fill takes the address of the slot and blocks SSA promotion.
-    # Keep scalar initializers typed so dead stores and loop spills disappear.
-    stores = clear_stores("$\"#{n}\"", t, types, regs: clear_regs)
-    if stores.nil?
-      stmts << "(zero-fill #{sz} $\"#{n}\")"
+    site = clear_sites[n]
+    next if t.start_with?("[") && MonomirScalarize.full_array_write?(blocks[site || "0"], n, t)
+    output = site ? deferred_clears[site] : stmts
+    addr = "$#{n.inspect}"
+    stores = clear_stores(addr, t, types, regs: clear_regs)
+    if stores
+      output.concat(stores)
+    elsif align >= 8 && sz <= 64 && sz % 8 == 0
+      # Opaque locals (including formatting arguments on panic paths) still need
+      # every byte cleared. Bound the expansion to eight aligned word stores.
+      (0...sz).step(8) do |off|
+        output.concat(clear_stores(addr, "u64", types, offset: off, regs: clear_regs))
+      end
     else
-      stmts.concat(stores)
+      output << "(zero-fill #{sz} #{addr})"
     end
   end unless $borrow
   $loan_n = 0
@@ -3015,6 +3027,7 @@ functions.each do |fn|
   block_nums.each do |bn|
     content = blocks[bn] || ""
     stmts << "(label #{bn.inspect})"
+    stmts.concat(deferred_clears[bn]) if deferred_clears.key?(bn)
     live = storage && storage[:in][bn].dup
     # mrustc ends a temporary's storage before the terminator that reads it (`SCOPEEND var13;`
     # then `IF var13 goto ...`). Those ends are emitted after the terminator's reads instead.
@@ -4118,7 +4131,10 @@ functions.each do |fn|
             end
             if arg_vals.size >= 1
               x = arg_vals[0][0]
-              xty = arg_vals[0][1] ? rust_type_to_pathb(arg_vals[0][1], types) : "unsigned_long"
+              # Inlining can replace a place with a literal, which carries
+              # no place type. The intrinsic still specifies the input width.
+              input_ty = iparams[0] || arg_vals[0][1]
+              xty = input_ty ? rust_type_to_pathb(input_ty, types) : "unsigned_long"
               xty = "unsigned_long" if xty.start_with?("(")
               bits = xty.include?("char") || xty == "bool" ? 8 : (xty.include?("short") ? 16 : (xty == "int" || xty == "unsigned_int" || xty == "float" ? 32 : 64))
               ty = xty
@@ -4151,7 +4167,7 @@ functions.each do |fn|
                 stmts << "(let %#{r6b} #{ty} (wmul #{ty} %#{r6} (const #{ty} #{h01})))"
                 stmts << "(let %#{out} #{ty} (cshr #{ty} %#{r6b} (const #{ty} #{bits - 8})))"
               end
-              wide = %w[u128 i128].include?(arg_vals[0][1].to_s.strip)
+              wide = %w[u128 i128].include?(input_ty.to_s.strip)
               if wide
                 # 128-bit: the count of each 64-bit half (a zero half counts 64), combined: ctpop adds them, ctlz adds
                 # the low half's count when the high half is zero, cttz the high half's when the low half is zero.
