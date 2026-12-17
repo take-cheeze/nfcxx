@@ -1689,7 +1689,7 @@ that the object is safe **iff everything the callable (or the built `T`) keeps c
 the three parsers of the effects forms are unchanged):
 
 - `functor` (an argument after the object): the argument is a pointer to the callable's closure struct, accepted when
-  `system_effects_closure` holds: every field is a scalar that is not a data pointer, a pointer to a function (a code address), a
+  `system_effects_closure` holds: every field is a scalar that is not a data pointer, a
   `std::string`, a `std::vector<E>` or `std::function` of such (a vector's element type is the pointee of the first pointer of its
   layout), or a struct of those (depth 4). A lambda without captures has a layout without fields. A `[&]`/`[&x]` capture is
   lowered as a pointer field, so it is not plain, and neither are a captured pointer, `this`, a `std::string_view`, a `std::span`, a
@@ -1715,6 +1715,19 @@ holds no address of anything (scalars, code addresses, strings and vectors that 
 contents came in only through these contracts), so no local's address is in the object, whatever the program does with it afterwards
 (returning it, moving it, assigning it, calling it). A callable that is not plain gets no contract, so a call that would keep a
 reference is refused, never accepted. The same holds for `make_shared` since a `T` that is plain cannot keep an argument's address.
+
+**Review fixes (three holes).** (1) A function-pointer field is no longer plain: a cast can put a data address in one
+(`reinterpret_cast<int(*)()>(&x)`), and the layout does not show where it came from (`fnptr_cast_refused.cpp`,
+`fnptr_via_voidptr_refused.cpp`, `make_shared_fnptr_member_refused.cpp`). A lambda that captures a function pointer is refused.
+(2) `forward` has no escape effect, so a user type's constructor could store the address of a forwarded argument (`int &`, `const int &`,
+a struct) in a global (`make_shared_ctor_leaks_*_refused.cpp`). `make_shared<T>(args)` with arguments is therefore described only when
+`T` is a scalar, a `std::string`, a `std::vector` or a `std::function` (library code, no such constructor); a user type is described
+with no arguments only. (3) The control block's vtable reaches `~T` and `T`'s constructors through `_M_dispose`, which no
+body-walk saw. The scan for program code below a `functor`/`forward` contract now also passes through globals (the vtable), so
+`~T` is checked (`make_shared_dtor_error.cpp`); the constructor from a raw pointer, `shared_ptr<T>(new T)`, has the same
+scan (`shared_ptr_new_dtor_error.cpp`; its unchecked destructor was already so on main before this branch, the contract being the
+fourth batch's). The constructor from a pointer to a type whose destructor leaks remains unchecked in every other path
+(`unique_ptr` and the deleter forms are not covered).
 
 **Not added, and why.**
 

@@ -1,5 +1,6 @@
-// EXIT: 0
-// The shared object of plain data outlives the function that made it.
+// EXIT: 3
+// DIAG: refused: calls require lifetime/effect contracts
+// Same: a user type built with arguments is refused, whether or not the object is returned.
 #include <memory>
 #include <string>
 struct Q { std::string s; int n; Q(const std::string &s_, int n_) : s(s_), n(n_) {} };

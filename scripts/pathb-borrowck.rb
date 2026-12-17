@@ -5358,7 +5358,8 @@ def system_effects_pointee_of(layouts, name, depth)
 end
 
 # Whether a callable's closure (a lambda's struct, or a functor object) keeps nothing that could be a local's address, by the
-# module's (borrow-layout ...) forms: every field is a scalar that is not a data pointer (a function pointer is a code address),
+# module's (borrow-layout ...) forms: every field is a scalar that is not a pointer (a function pointer is not plain either: a
+# pointer cast can put a data address in one, and the layout does not show where it came from),
 # a std::string, a std::vector or std::function of such, or a struct of those. A reference capture (lowered as a pointer
 # field), a captured pointer, a std::string_view, a std::span or a std::shared_ptr is not plain: the std::function built from it
 # would keep the address (`functor` mode in system_effects_instance). A lambda with no captures has a layout without fields.
@@ -5368,7 +5369,6 @@ def system_effects_closure(layouts, name, depth = 0)
   fields.each do |ty|
     ty = unconst(ty)
     next if ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
-    next if bh(ty) == 'ptr' && bh(unconst(ty[1])) == 'fn'
     kept = system_effects_struct(ty)
     return false if kept.nil?
     next if kept == SYSTEM_EFFECTS_STRING || system_effects_owned_class(layouts, kept, depth)
@@ -5519,11 +5519,17 @@ def system_effects_instance(templates, f, layouts = {})
       end
       # `forward` (after a `result` buffer that is a std::shared_ptr<T>): an argument std::make_shared forwards to T's constructor.
       # The call is described only when T keeps no address at all (a closure-plain type: scalars that are not pointers, strings,
-      # vectors of those, function pointers) whatever its constructor does with the argument, and the argument is itself a
+      # vectors of those, function pointers excluded) whatever its constructor does with the argument, and the argument is itself a
       # value that holds none: a scalar, a character array (a string literal) or a closure-plain struct. A pointer argument, or a
       # T with a pointer, reference or view member (which could keep the address of an argument), is refused.
       if mode == 'forward' && kind.nil?
         built = result_type && system_effects_struct(result_type) ? system_effects_pointee_of(layouts, system_effects_struct(result_type), 0) : nil
+        # A user type (a struct with a constructor the contract cannot see into) takes no arguments: its constructor could store the
+        # address of a forwarded argument in a global. A scalar, a std::string, a std::vector or a std::function has no such code.
+        std_built = built && ((built.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(built)) ||
+                              (system_effects_struct(built) && (system_effects_struct(built) == SYSTEM_EFFECTS_STRING ||
+                               system_effects_owned_class(layouts, system_effects_struct(built), 0))))
+        break nil unless std_built
         built_ok = built && ((built.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(built)) ||
                              (system_effects_struct(built) && (system_effects_struct(built) == SYSTEM_EFFECTS_STRING ||
                               system_effects_owned_class(layouts, system_effects_struct(built), 0) || system_effects_closure(layouts, system_effects_struct(built)))))
@@ -5555,6 +5561,8 @@ def system_effects_instance(templates, f, layouts = {})
       [mode, pointee]
     end
     next unless args
+    # The constructor from a raw pointer makes a control block whose disposal runs the destructor of the managed object.
+    enters = true if t[:infix] == 'vEEPT_' && t[:prefix].include?('shared_ptrI')
     SYSTEM_ENTER[name] = true if enters
     return ['call-effects', IRStr.new(name.bytes), ['returns', f[2][1]] + t[:returns], t[:throws], ['noescape'], ['closed'], ['args'] + args]
   end
@@ -5605,7 +5613,7 @@ def emitted_functions(forms, trusted = {})
           sub.each do |r|
             next if seen.key?(r) || !defs.key?(r)
             seen[r] = true
-            if SYSTEM_FUNCTIONS.key?(r)
+            if SYSTEM_FUNCTIONS.key?(r) || bh(defs[r]) == 'global'
               scan << r
             elsif !live.key?(r)
               live[r] = true
