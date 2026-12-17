@@ -319,6 +319,7 @@ struct Shared {
   bool has_world = false;
   std::set<const mrb::Irep *> pruned;            // the method bodies --prune-uncalled leaves out (prune_uncalled_bodies)
   std::set<std::string> native_names;
+  std::set<std::string> str_sym_names;         // --no-sym-names: names whose C string mrbbc_symtab still keeps
   std::set<std::string> keep_names;            // the native methods' names (LowerOptions::native_methods)
   std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
   std::set<std::string> program_syms;            // every symbol of the module's ireps (gem layers: names for dynamic sends)
@@ -623,6 +624,7 @@ struct Shared {
   mutable bool user_call_kw = false;
   mutable bool find_and_call = false;
   mutable bool find_and_call_nb = false;
+  mutable bool find_and_call_nb4 = false;
   mutable bool find_and_call_blk = false;
   bool shared_init = false;
   // a Proc#arity, parameters or lambda? (or Method#arity, parameters) call: the parameter lists of the blocks and the methods
@@ -968,6 +970,7 @@ constexpr unsigned long kEnterInlineMax = 64;
 bool g_no_mul_inline = false;
 bool g_sym_ids = false;
 bool g_strip_symtab = false;
+bool g_no_sym_names = false;
 bool g_ivar_slot_hints = false;  // LowerOptions::ivar_slot_hints
 bool g_def_rom = true;  // DEF_ROM (LowerOptions::no_def_rom)
 bool g_const_rom = true;  // CONST_ROM (LowerOptions::no_const_rom; --sym-ids only: a node's name is a static symbol)
@@ -2276,21 +2279,8 @@ std::string symbol_data(Shared &sh, const std::string &name) {
   return item;
 }
 
-// A name argument of a call that has a *_i form (sym_fn): the address of its string, or under --sym-ids its index into
-// mrbbc_symtab. The index is a marker here (\001 never appears in IR text, ir_bytes escapes it); number_sym_ids renumbers
-// the markers by use count, so the most used names get the smallest indexes (a 16-bit Thumb movs below 256).
-std::string sym_arg(Shared &sh, const std::string &name) {
-  if (g_strip_symtab) {
-    if (!name.empty() && name[0] != '@') symbol_data(sh, name);
-    auto it = sh.sym_ids.find(name);
-    if (it == sh.sym_ids.end()) {
-      it = sh.sym_ids.emplace(name, static_cast<int>(sh.sym_id_items.size())).first;
-      sh.sym_id_items.push_back(name);
-    }
-    return "(const int \001" + std::to_string(it->second) + "\001)";
-  }
-  const std::string item = symbol_data(sh, name);
-  if (!g_sym_ids) return "@\"" + item + "\"";
+std::string sym_id_register(Shared &sh, const std::string &name) {
+  const std::string item = g_strip_symtab ? name : symbol_data(sh, name);
   auto it = sh.sym_ids.find(name);
   if (it == sh.sym_ids.end()) {
     it = sh.sym_ids.emplace(name, static_cast<int>(sh.sym_id_items.size())).first;
@@ -2299,14 +2289,42 @@ std::string sym_arg(Shared &sh, const std::string &name) {
   return "(const int \001" + std::to_string(it->second) + "\001)";
 }
 
+// A name argument of a call that has a *_i form (sym_fn): the address of its string, or under --sym-ids its index into
+// mrbbc_symtab. The index is a marker here (\001 never appears in IR text, ir_bytes escapes it); number_sym_ids renumbers
+// the markers by use count, so the most used names get the smallest indexes (a 16-bit Thumb movs below 256).
+std::string sym_arg(Shared &sh, const std::string &name) {
+  if (g_strip_symtab) {
+    if (!g_no_sym_names && !name.empty() && name[0] != '@') symbol_data(sh, name);
+    return sym_id_register(sh, name);
+  }
+  const std::string item = symbol_data(sh, name);
+  if (!g_sym_ids) return "@\"" + item + "\"";
+  return sym_id_register(sh, name);
+}
+
 // The runtime call that takes sym_arg's names.
 std::string sym_fn(const std::string &fn) { return g_sym_ids ? fn + "_i" : fn; }
+std::string sym_ns_arg(Shared &sh, const std::string &name) {
+  return g_no_sym_names ? sym_arg(sh, name) : "@\"" + symbol_data(sh, name) + "\"";
+}
+std::string sym_ns_fn(const std::string &fn) { return g_no_sym_names ? fn + "_i" : fn; }
 
 // String-only name argument and call for ops that still need the C string under --strip-symtab (constants, globals, defs).
 std::string sym_str_arg(Shared &sh, const std::string &name) {
+  if (g_no_sym_names) {
+    symbol_data(sh, name);
+    sh.str_sym_names.insert(name);
+    return sym_arg(sh, name);
+  }
   return g_strip_symtab ? "@\"" + symbol_data(sh, name) + "\"" : sym_arg(sh, name);
 }
-std::string sym_str_fn(const std::string &fn) { return (g_sym_ids && !g_strip_symtab) ? fn + "_i" : fn; }
+std::string sym_str_fn(const std::string &fn) {
+  return (g_sym_ids && (!g_strip_symtab || g_no_sym_names)) ? fn + "_i" : fn;
+}
+std::string sym_cstr(Shared &sh, const std::string &name) {
+  if (g_no_sym_names) sh.str_sym_names.insert(name);
+  return "@\"" + symbol_data(sh, name) + "\"";
+}
 std::string sym_iv_arg(Shared &sh, const std::string &name) {
   return (g_strip_symtab && sh.keep_names.count(name) != 0) ? sym_str_arg(sh, name) : sym_arg(sh, name);
 }
@@ -2356,7 +2374,12 @@ bool def_row_fits(const DefRow &r) {
 std::string def_table(Shared &sh, const std::vector<DefRow> &rows) {
   const std::size_t start = sh.def_names.size();
   for (const DefRow &r : rows) {
-    sh.def_names.push_back(symbol_data(sh, r.name));
+    if (g_no_sym_names) {
+      sym_id_register(sh, r.name);
+      sh.def_names.push_back(r.name);
+    } else {
+      sh.def_names.push_back(symbol_data(sh, r.name));
+    }
     const unsigned w = static_cast<unsigned>(r.id) | static_cast<unsigned>(r.flags) << 14;
     sh.def_info += static_cast<char>(w & 0xff);
     sh.def_info += static_cast<char>(w >> 8);
@@ -2441,6 +2464,8 @@ std::size_t const_rom_site(Shared &sh, const mrb::Irep &irep, Kind kind, std::si
                                                           : lx->second;
   }
   symbol_data(sh, name);
+  if (g_sym_ids) sym_id_register(sh, name);
+  if (g_no_sym_names) sh.str_sym_names.insert(name);
   sh.const_rom_sites.push_back({&irep, pc, chain, name, word});
   return sh.const_rom_sites.size() - 1;
 }
@@ -2449,8 +2474,10 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname);  // (below)
 
 // o and the objects its items are, the items' first (a record points only at ones before it); o's index
 long rom_obj_push(Shared &sh, Shared::RomObj &o) {
-  for (Shared::RomItem &it : o.items)
+  for (Shared::RomItem &it : o.items) {
     if (it.sub >= 0) it.sub = rom_obj_push(sh, o.subs[static_cast<std::size_t>(it.sub)]);
+    if (!it.sym.empty() && g_sym_ids) sym_id_register(sh, it.sym);
+  }
   o.subs.clear();
   sh.rom_objs.push_back(std::move(o));
   return static_cast<long>(sh.rom_objs.size()) - 1;
@@ -2681,7 +2708,8 @@ std::vector<long> const_rom_objects(Shared &sh) {
       }
       std::uint64_t w = obj.items[i].word;
       if (!obj.items[i].sym.empty()) {
-        const auto k = sh.symtab_at.find(symbol_data(sh, obj.items[i].sym));
+        const auto k = g_strip_symtab ? sh.symtab_at.find(obj.items[i].sym)
+                                      : sh.symtab_at.find(symbol_data(sh, obj.items[i].sym));
         w = k == sh.symtab_at.end() ? 0 : ((base + k->second) << 2) | 2;
       }
       scalar(head + slot * V, vty, wv(w));
@@ -2723,7 +2751,8 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
   for (std::size_t i = 0; i < n; ++i) {
     const Shared::ConstRomSite &site = sh.const_rom_sites[i];
     const long base = static_cast<long>(i) * stride;
-    const auto k = sh.symtab_at.find(symbol_data(sh, site.name));
+    const auto k = g_strip_symtab ? sh.symtab_at.find(site.name)
+                                  : sh.symtab_at.find(symbol_data(sh, site.name));
     // (a name with no static index gets an index past the table: the runtime takes the node for no constant)
     const unsigned long long idx = k == sh.symtab_at.end() ? 0xffffu : k->second;
     const long long word0 = static_cast<long long>(idx | (1ULL << (8 * L - 2)));
@@ -2835,9 +2864,14 @@ void def_rom_fold(Shared &sh) {
   for (const Shared::VisRomSite &v : sh.vis_rom_sites) {
     for (const std::string &name : v.names) {
       if (calls[{v.irep, name}] != 1) continue;
-      const auto sym = sh.symbols.find(name);
-      if (sym == sh.symbols.end()) continue;
-      const std::string &item = sym->second;
+      std::string item;
+      if (g_no_sym_names) {
+        item = name;
+      } else {
+        const auto sym = sh.symbols.find(name);
+        if (sym == sh.symbols.end()) continue;
+        item = sym->second;
+      }
       long site = -1, row = -1;
       for (std::size_t i = 0; i < sh.def_rom_sites.size(); ++i) {
         const Shared::DefRomSite &d = sh.def_rom_sites[i];
@@ -3032,7 +3066,8 @@ std::string send_ic(Shared &sh) {
 // owner, as def_pending does. Anything else calls mrbbc_find_ic. --no-send-ic-inline calls it always.
 void emit_find_ic(Ctx &c, const std::string &id, const std::string &recv, const std::string &name, const std::string &argc,
                   const std::string &kw, const std::string &ic, int finder = 2) {
-  const std::string call = "(call int &\"mrbbc_find_ic\" (const int " + std::to_string(finder) + ") " + recv + " " + name + " " + argc + " " + kw + " " + ic + ")";
+  const std::string call = "(call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int " + std::to_string(finder) + ") " +
+                           recv + " " + name + " " + argc + " " + kw + " " + ic + ")";
   if (!g_send_ic_inline || !word_layout() || g_pointer_bytes != 8 || argc.rfind("(const ", 0) != 0 || kw != "(const long 0)") {
     c.line("(let " + id + " int " + call + ")");
     return;
@@ -3125,8 +3160,9 @@ void emit_ivar_epoch_check(Ctx &c, const std::string &ic, long epoch_off, long e
 // read by the runtime's path, which boxes the Float into the node first.
 void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std::string &self, const std::string &sym,
                 bool give = false) {
-  const std::string call = "(eval (call void &\"" + std::string(give && flt_inline() ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") +
-                           "\" " + dst + " " + self + " " + sym + " " + ic + "))";
+  const std::string call = "(eval (call void &\"" +
+                           sym_ns_fn(give && flt_inline() ? "mrbbc_getiv_ic_give" : "mrbbc_getiv_ic") + "\" " + dst + " " +
+                           self + " " + sym + " " + ic + "))";
   if (!word_layout()) {
     c.line(call);
     return;
@@ -3175,7 +3211,7 @@ void emit_getiv(Ctx &c, const std::string &ic, const std::string &dst, const std
 // check, and the runtime bumps the epoch when it freezes an object that has instance variables (freeze_object). Anything
 // else, and the 16-byte layout, calls.
 void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const std::string &sym, const std::string &val) {
-  const std::string call = "(eval (call void &\"mrbbc_setiv_ic\" " + self + " " + sym + " " + val + " " + ic + "))";
+  const std::string call = "(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + self + " " + sym + " " + val + " " + ic + "))";
   if (!word_layout()) {
     c.line(call);
     return;
@@ -5385,7 +5421,7 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
 // accessor's mrbbc_method_frame (an alias's owner taken) still runs.
 void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, const std::string &argv, bool give = false) {
   const auto &acc = sh.accessors.at(m);
-  const std::string sym = "@\"" + symbol_data(sh, acc.first) + "\"";
+  const std::string sym = sym_ns_arg(sh, acc.first);
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
   if (g_no_ic) {
     const std::string name = sym_iv_arg(sh, acc.first);
@@ -5402,7 +5438,7 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   if (acc.second) {
     const std::string v = c.fresh();
     c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
-    c.line("(eval (call void &\"mrbbc_setiv_ic\" " + argv + " " + sym + " " + v + " " + ivar_ic(sh) + "))");
+    c.line("(eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") + "\" " + argv + " " + sym + " " + v + " " + ivar_ic(sh) + "))");
     c.line("(copy " + vsize() + " " + ret + " " + v + ")");
     return;
   }
@@ -5414,8 +5450,10 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
 // The call of method number m with the IR arguments args (ret argv blk argc kw): its function, or for a body --prune-uncalled
 // left out, NoMethodError on the receiver argv[0] (PRUNE_UNCALLED: only a send of a computed name gets there).
 std::string method_call(Shared &sh, int m, const std::string &argv, const std::string &args) {
-  if (m >= g_method_base && m < method_end(sh) && method_body(sh, m) != nullptr && sh.pruned.count(method_body(sh, m)) != 0)
+  if (m >= g_method_base && m < method_end(sh) && method_body(sh, m) != nullptr && sh.pruned.count(method_body(sh, m)) != 0) {
+    if (g_no_sym_names) return "(eval (call void &\"mrbbc_no_method_i\" " + argv + " (const int -1)))";
     return "(eval (call void &\"mrbbc_no_method\" " + argv + " @\"" + symbol_data(sh, sh.method_names.at(method_body(sh, m))) + "\"))";
+  }
   return "(eval (call void &\"mrb_m" + std::to_string(m) + "\" " + args + "))";
 }
 
@@ -9096,7 +9134,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
           c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
                  sym_iv_arg(sh, raw) + "))");
         } else {
-          const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
+          const std::string sym = sym_ns_arg(sh, sym_at(body, x[1], q.pc));
           const std::string ic = ivar_ic(sh);
           emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym);
         }
@@ -9108,7 +9146,7 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
           c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_setiv") + "\" " + c.reg(0) + " " +
                  sym_iv_arg(sh, raw) + " " + c.reg(x[0]) + "))");
         } else {
-          const std::string sym = "@\"" + symbol_data(sh, sym_at(body, x[1], q.pc)) + "\"";
+          const std::string sym = sym_ns_arg(sh, sym_at(body, x[1], q.pc));
           emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
         }
         break;
@@ -9309,9 +9347,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (site != sh.struct_sites.end() && site->second.size() == n) {
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
       for (const auto &m : site->second) {
-        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " @\"" + symbol_data(sh, std::get<0>(m)) +
-               "\" @\"" + symbol_data(sh, std::get<0>(m) + "=") + "\" @\"" + symbol_data(sh, "@" + std::get<0>(m)) +
-               "\" (const long " + num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
+        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
+               sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
+               num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
       c.line("(eval (call void &\"mrbbc_class_exec\" " + c.reg(a) + " " + c.reg(breg) + "))");
     } else {
@@ -9905,20 +9943,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         g_direct_sites.insert({&c.irep, in.pc});
       } else if (g_no_ic) {
         if (mode == SendMode::kSend || mode == SendMode::kSelf) {
-          c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(a) + " @\"" +
-                 symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+          c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(a) + " " +
+                 sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
         } else {
-          c.line("(let " + id + " int (call int &\"mrbbc_find_send_self\" " + c.reg(0) + " " + c.reg(a) + " @\"" +
-                 symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+          c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_send_self") + "\" " + c.reg(0) + " " + c.reg(a) +
+                 " " + sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
         }
       } else {
         // the finder (mrbbc_find_ic): 2 is mrbbc_find_any (send and self calls), 1 mrbbc_find_send
         // an explicit receiver's lookup also takes the caller's self (R0), which a protected method is checked against
         if (mode == SendMode::kSend || mode == SendMode::kSelf) {
-          emit_find_ic(c, id, c.reg(a), "@\"" + symbol_data(sh, name) + "\"", ca.argc, ca.kw, send_ic(sh));
+          emit_find_ic(c, id, c.reg(a), sym_ns_arg(sh, name), ca.argc, ca.kw, send_ic(sh));
         } else {
-          c.line("(let " + id + " int (call int &\"mrbbc_find_ic_self\" " + c.reg(0) + " " + c.reg(a) + " @\"" +
-                 symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+          c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic_self") + "\" " + c.reg(0) + " " + c.reg(a) +
+                 " " + sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
         }
       }
       esc_send_hook(c, id, name, a, n);
@@ -9953,9 +9991,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       // Struct.new of the literal members: the class, then each member's reader and writer (mrbbc_struct_member)
       c.line("(eval (call void &\"mrbbc_struct_new\" " + c.reg(a) + "))");
       for (const auto &m : site->second) {
-        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " @\"" + symbol_data(sh, std::get<0>(m)) +
-               "\" @\"" + symbol_data(sh, std::get<0>(m) + "=") + "\" @\"" + symbol_data(sh, "@" + std::get<0>(m)) +
-               "\" (const long " + num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
+        c.line("(eval (call void &\"mrbbc_struct_member\" " + c.reg(a) + " " + sym_cstr(sh, std::get<0>(m)) + " " +
+               sym_cstr(sh, std::get<0>(m) + "=") + " " + sym_cstr(sh, "@" + std::get<0>(m)) + " (const long " +
+               num(std::get<1>(m)) + ") (const long " + num(std::get<2>(m)) + ")))");
       }
     } else {
       emit_new(c, sh, a, n, k, pc, has_blk ? c.reg(block_reg(a, n, k)) : "");
@@ -10519,17 +10557,23 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         nb_found = !nb_unwind && fail_kind == 0 && checks;
         const long m = meta | (nb_unwind || nb_found ? 1L << 10 : 0) | (send0 >= 0 ? (1L << 11) | (send0 << 12) : 0) |
                        (nb_found ? 1L << 12 : 0);
-        call = "(call int &\"mrbbc_find_and_call_nb\" (const long " + std::to_string(m) + ") " +
-               c.reg(0) + " " +
-               c.reg(a) + " " + sd_argv + " @\"" + symbol_data(sh, name) + "\")";
+        if (sd_argv == c.reg(a)) {
+          sh.find_and_call_nb4 = true;
+          call = "(call int &\"mrbbc_find_and_call_nb4\" (const long " + std::to_string(m) + ") " +
+                 c.reg(0) + " " + sd_argv + " " + sym_ns_arg(sh, name) + ")";
+        } else {
+          call = "(call int &\"mrbbc_find_and_call_nb\" (const long " + std::to_string(m) + ") " +
+                 c.reg(0) + " " +
+                 c.reg(a) + " " + sd_argv + " " + sym_ns_arg(sh, name) + ")";
+        }
       } else {
         sh.find_and_call_blk = true;
         call = "(call int &\"mrbbc_find_and_call_blk\" (const long " + std::to_string(meta) + ") " + c.reg(0) + " " +
-               c.reg(a) + " " + sd_argv + " " + sd_blk + " @\"" + symbol_data(sh, name) + "\")";
+               c.reg(a) + " " + sd_argv + " " + sd_blk + " " + sym_ns_arg(sh, name) + ")";
       }
     } else {
       call = "(call int &\"mrbbc_find_and_call\" (const long " + std::to_string(f_arg) + ") " + c.reg(0) + " " +
-             c.reg(a) + " " + sd_argv + " " + sd_blk + " @\"" + symbol_data(sh, name) + "\" " + sd_argc + " " + sd_kw + ")";
+             c.reg(a) + " " + sd_argv + " " + sd_blk + " " + sym_ns_arg(sh, name) + " " + sd_argc + " " + sd_kw + ")";
     }
     if (nb_unwind) {
       const std::string r = c.fresh(), p = c.fresh();
@@ -16273,12 +16317,18 @@ void esc_prepare(Shared &sh) {
 void esc_sinit_data(Shared &sh) {
   std::vector<std::string> items;
   for (const auto &e : sh.sinits) {
-    std::string d = std::to_string(e.first) + " " + std::to_string(e.second.names.size());
-    for (unsigned i : e.second.idx) d += " " + std::to_string(i);
+    const std::size_t n = e.second.names.size();
+    std::string d = std::to_string(e.first) + " " + std::to_string(g_no_sym_names ? -static_cast<long>(n) : static_cast<long>(n));
+    for (std::size_t i = 0; i < n; ++i) {
+      d += " " + std::to_string(e.second.idx[i]);
+      if (g_no_sym_names) d += " " + std::to_string(sh.symtab_at.at(e.second.names[i]));
+    }
     const std::string item = "mrbbc_sinitd" + std::to_string(e.first);
     add_data(sh, item, d);
     items.push_back(item);
-    for (const std::string &name : e.second.names) items.push_back(symbol_data(sh, name));
+    if (!g_no_sym_names) {
+      for (const std::string &name : e.second.names) items.push_back(symbol_data(sh, name));
+    }
   }
   add_data(sh, "mrbbc_sinitend", "");
   items.push_back("mrbbc_sinitend");
@@ -19079,8 +19129,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           throw Refused("refused: ALIAS of a name that is not plain or an operator (pc " + std::to_string(in.pc) + ")");
         // in a `class << obj` body (self is obj): an alias among obj's singleton methods
         const char *fn = sh.sclass_bodies.count(&irep) != 0 ? "mrbbc_alias_singleton" : "mrbbc_alias";
-        c.line("(eval (call void &\"" + std::string(fn) + "\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" @\"" +
-               symbol_data(sh, old) + "\"))");
+        c.line("(eval (call void &\"" + std::string(fn) + "\" " + c.reg(0) + " " + sym_cstr(sh, name) + " " +
+               sym_cstr(sh, old) + "))");
         break;
       }
       case mrb::OP_UNDEF: {
@@ -19167,18 +19217,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                num(bp.req + bp.post) + ") (const long " + (bp.rest != 0 ? std::string("-1") : num(bp.len())) +
                                ") (const int " + num(flags) + ")";
         if (singleton) {
-          c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(sdef_recv) + " @\"" + symbol_data(sh, name) + "\" " + id + "))");
+          c.line("(eval (call void &\"mrbbc_def_singleton\" " + c.reg(sdef_recv) + " " + sym_cstr(sh, name) + " " + id + "))");
         } else if (class_block) {
-          c.line("(eval (call void &\"mrbbc_def_in_block\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id +
+          c.line("(eval (call void &\"mrbbc_def_in_block\" " + c.reg(0) + " " + sym_cstr(sh, name) + " " + id +
                  " $\"visibility\"))");
         } else if (sh.sclass_bodies.count(&irep) != 0) {
           // a def in a `class << self` body: a singleton method of self (R0), public or private as the body's visibility says
-          c.line("(eval (call void &\"mrbbc_def_singleton_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " + id +
+          c.line("(eval (call void &\"mrbbc_def_singleton_mode\" " + c.reg(0) + " " + sym_cstr(sh, name) + " " + id +
                  " $\"visibility\"))");
         } else if (kind == Kind::Class) {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_def_in_mode") + "\" " + c.reg(0) + " " + sym_str_arg(sh, name) + " " + id + " $\"visibility\"))");
         } else {
-          c.line("(eval (call void &\"mrbbc_def_mode\" @\"" + symbol_data(sh, name) + "\" " + id + " $\"visibility\"))");
+          c.line("(eval (call void &\"mrbbc_def_mode\" " + sym_cstr(sh, name) + " " + id + " $\"visibility\"))");
         }
         if (!reg_overwritten(idx + 1, x[0])) c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
@@ -19530,7 +19580,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // the superclass method's number, or -1 for the builtin initialize (BasicObject#initialize, which gives nil)
         const std::string id = c.fresh();
         c.line("(let " + id + " int (call int &\"mrbbc_find_super\" " + c.reg(0) + " (const int " +
-               num(number_of(sh.method_ids, *home, "method")) + ") @\"" + symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw +
+               num(number_of(sh.method_ids, *home, "method")) + ") " + sym_cstr(sh, name) + " " + ca.argc + " " + ca.kw +
                " " + (kind == Kind::Block ? std::string("%4") : std::string("$\"frame\"")) + "))");
         emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw);
         // a module: the superclass's method may be another module's (or a native one), which the runtime's dispatch runs
@@ -19585,11 +19635,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const CallArgs ca = emit_call_args(c, "sargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           const std::string id = c.fresh();
           if (g_no_ic) {
-            c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(0) + " @\"" +
-                   symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+            c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(0) + " " +
+                   sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
           } else {
-            c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(0) + " @\"" +
-                   symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+            c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 2) " + c.reg(0) + " " +
+                   sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
           }
           emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
           if (emit_blk_site) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
@@ -19777,8 +19827,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           std::size_t first = idx;
           std::string fresh, old;
           if (sclass_call(sh, irep, insns, idx, first) && alias_method_names(irep, insns, idx, fresh, old)) {
-            c.line("(eval (call void &\"mrbbc_alias_singleton\" " + c.reg(0) + " @\"" + symbol_data(sh, fresh) + "\" @\"" +
-                   symbol_data(sh, old) + "\"))");
+            c.line("(eval (call void &\"mrbbc_alias_singleton\" " + c.reg(0) + " " + sym_cstr(sh, fresh) + " " +
+                   sym_cstr(sh, old) + "))");
             c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, fresh) + "))");
             break;
           }
@@ -19863,7 +19913,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           for (const auto &m : attr->second) {
             const std::string arity = std::get<2>(m) ? "1" : "0";
             if (singleton) {
-              c.line("(eval (call void &\"mrbbc_def_singleton_mode\" " + c.reg(0) + " @\"" + symbol_data(sh, std::get<0>(m)) + "\" (const int " +
+              c.line("(eval (call void &\"mrbbc_def_singleton_mode\" " + c.reg(0) + " " + sym_cstr(sh, std::get<0>(m)) + " (const int " +
                      num(std::get<1>(m)) + ") (const long " + arity + ") (const long " + arity + ") (const int 2) $\"visibility\"))");
               continue;
             }
@@ -19928,11 +19978,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (dispatch) {
             const std::string id = c.fresh();
             if (g_no_ic) {
-              c.line("(let " + id + " int (call int &\"mrbbc_find_any\" " + c.reg(0) + " @\"" +
-                     symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(0) + " " +
+                     sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
             } else {
-              c.line("(let " + id + " int (call int &\"mrbbc_find_ic\" (const int 2) " + c.reg(0) + " @\"" +
-                     symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 2) " + c.reg(0) + " " +
+                     sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
             }
             emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, nil_block(c, "outnil" + std::to_string(in.pc)), ca.argc, ca.kw);
             emit_unwind_check(c);
@@ -20529,15 +20579,23 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             if (in.op == mrb::OP_SSENDB) {
               sh.find_and_call_blk = true;
               c.line("(eval (call int &\"mrbbc_find_and_call_blk\" (const long " + std::to_string(meta) + ") " + c.reg(0) +
-                     " " + c.reg(x[0]) + " " + ca.argv + " " + c.reg(block_reg(x[0], n, k)) + " @\"" +
-                     symbol_data(sh, name) + "\"))");
+                     " " + c.reg(x[0]) + " " + ca.argv + " " + c.reg(block_reg(x[0], n, k)) + " " +
+                     sym_ns_arg(sh, name) + "))");
             } else {
               sh.find_and_call_nb = true;
               // NB_UNWIND (see lower_send): the result is the unwind flag
               nb_unwind = !(c.kind == Kind::Main && !sh.top_return);
-              const std::string call = "(call int &\"mrbbc_find_and_call_nb\" (const long " +
-                                       std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) + ") " + c.reg(0) + " " +
-                                       c.reg(x[0]) + " " + ca.argv + " @\"" + symbol_data(sh, name) + "\")";
+              std::string call;
+              if (ca.argv == c.reg(x[0])) {
+                sh.find_and_call_nb4 = true;
+                call = "(call int &\"mrbbc_find_and_call_nb4\" (const long " +
+                       std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) + ") " + c.reg(0) + " " +
+                       ca.argv + " " + sym_ns_arg(sh, name) + ")";
+              } else {
+                call = "(call int &\"mrbbc_find_and_call_nb\" (const long " +
+                       std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) + ") " + c.reg(0) + " " +
+                       c.reg(x[0]) + " " + ca.argv + " " + sym_ns_arg(sh, name) + ")";
+              }
               if (nb_unwind) {
                 const std::string r = c.fresh(), p = c.fresh();
                 c.line("(let " + r + " int " + call + ")");
@@ -20551,7 +20609,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             const std::string blk =
                 in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "nil" + std::to_string(in.pc));
             c.line("(eval (call int &\"mrbbc_find_and_call\" (const long 8) " + c.reg(0) + " " + c.reg(x[0]) + " " +
-                   ca.argv + " " + blk + " @\"" + symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw + "))");
+                   ca.argv + " " + blk + " " + sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
           }
         } else {
           const std::string id = c.fresh();
@@ -20562,10 +20620,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(let " + id + " int (const int " + num(direct_m) + "))");
             g_direct_sites.insert({&c.irep, in.pc});
           } else if (g_no_ic) {
-            c.line("(let " + id + " int (call int &\"mrbbc_find\" " + c.reg(0) + " @\"" + symbol_data(sh, name) +
-                   "\" " + ca.argc + " " + ca.kw + "))");
+            if (g_no_sym_names) {
+              c.line("(let " + id + " int (call int &\"mrbbc_find_shared_i\" (const long 8) " + c.reg(0) + " " + c.reg(0) +
+                     " " + sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
+            } else {
+              c.line("(let " + id + " int (call int &\"mrbbc_find\" " + c.reg(0) + " @\"" + symbol_data(sh, name) +
+                     "\" " + ca.argc + " " + ca.kw + "))");
+            }
           } else {
-            emit_find_ic(c, id, c.reg(0), "@\"" + symbol_data(sh, name) + "\"", ca.argc, ca.kw, send_ic(sh), 0);
+            emit_find_ic(c, id, c.reg(0), sym_ns_arg(sh, name), ca.argc, ca.kw, send_ic(sh), 0);
           }
           // the values of a multi_ret method destructured right after (mret_site): spread tells whether the method gave
           // them in R[a] .. R[a+n-1]; any other value is destructured there by mrbbc_aref_spread
@@ -20872,9 +20935,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       case mrb::OP_GETIV:
       case mrb::OP_SETIV: {
         // R[a] = self.@Syms[b] (GETIV), or self.@Syms[b] = R[a] (SETIV); self is R(0): the main object at the top level
-        const std::string sym = "@\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\"";
+        const std::string raw = sym_at(irep, x[1], in.pc);
+        const std::string sym = sym_ns_arg(sh, raw);
         if (g_no_ic) {
-          const std::string raw = sym_at(irep, x[1], in.pc);
           const std::string name = sym_iv_arg(sh, raw);
           // IVAR_LAYOUT (--ivar-slot-hints): self is an instance of the class the body is a method of, or of a subclass,
           // whose layout most likely has the name where the class's does (mrbbc_getiv_s checks it)
@@ -20904,9 +20967,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             if (!emit_reader_getiv(c, ic, c.reg(x[0]), sym)) emit_getiv(c, ic, c.reg(x[0]), c.reg(0), sym, getiv_here);
           } else if (const auto u = unboxed.find(x[0]); u != unboxed.end()) {
             // an operator's unboxed result: the node keeps the double (Floats across calls)
-            c.line("(if " + u->second.flag + " (then (eval (call void &\"mrbbc_setiv_flt\" " + c.reg(0) + " " + sym + " " +
-                   u->second.d + " " + ic + "))) (else (eval (call void &\"mrbbc_setiv_ic\" " + c.reg(0) + " " + sym + " " +
-                   c.reg(x[0]) + " " + ic + "))))");
+            c.line("(if " + u->second.flag + " (then (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_flt") + "\" " + c.reg(0) +
+                   " " + sym + " " + u->second.d + " " + ic + "))) (else (eval (call void &\"" + sym_ns_fn("mrbbc_setiv_ic") +
+                   "\" " + c.reg(0) + " " + sym + " " + c.reg(x[0]) + " " + ic + "))))");
             unboxed.erase(u);
           } else {
             emit_setiv(c, ic, c.reg(0), sym, c.reg(x[0]));
@@ -21076,12 +21139,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           }
         }
         if (kind == Kind::Main) {
-          c.line("(eval (call void &\"mrbbc_setconst_object\" @\"" + symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " +
+          c.line("(eval (call void &\"mrbbc_setconst_object\" " + sym_cstr(sh, sym_at(irep, x[1], in.pc)) + " " +
                  c.reg(x[0]) + "))");
         } else if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
           // in a `class << self` body of a class: a constant of the class's singleton class (self, R0, is the class)
-          c.line("(eval (call void &\"mrbbc_setconst_singleton\" " + c.reg(0) + " @\"" +
-                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + c.reg(x[0]) + "))");
+          c.line("(eval (call void &\"mrbbc_setconst_singleton\" " + c.reg(0) + " " +
+                 sym_cstr(sh, sym_at(irep, x[1], in.pc)) + " " + c.reg(x[0]) + "))");
         } else if (kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0) {
           c.line("(eval (call void &\"" + sym_str_fn("mrbbc_setconst") + "\" " + c.reg(0) + " " + sym_str_arg(sh, sym_at(irep, x[1], in.pc)) +
                  " " + c.reg(x[0]) + "))");
@@ -24471,8 +24534,9 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_rt_direct = !options.no_rt_direct;
   if (g_gc_split && (g_rt_direct || g_source_positions)) throw std::runtime_error("--gc-split needs --no-rt-direct and no source positions");
   g_no_mul_inline = options.no_mul_inline;
-  g_sym_ids = options.sym_ids;
-  g_strip_symtab = options.strip_symtab;
+  g_sym_ids = options.sym_ids && !options.module_mode;
+  g_strip_symtab = options.strip_symtab && !options.module_mode;
+  g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
   g_def_rom = !options.no_def_rom;
   g_const_rom = !options.no_const_rom;
@@ -24576,8 +24640,9 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_typed_natives = &options.typed_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
-  g_sym_ids = options.sym_ids;
-  g_strip_symtab = options.strip_symtab;
+  g_sym_ids = options.sym_ids && !options.module_mode;
+  g_strip_symtab = options.strip_symtab && !options.module_mode;
+  g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
   set_module_options(options);
   Shared sh;
@@ -24703,6 +24768,26 @@ void number_sym_ids(Shared &sh) {
   std::vector<std::size_t> order(n);
   for (std::size_t i = 0; i < n; ++i) order[i] = i;
   std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return uses[a] > uses[b]; });
+  std::size_t n_named = n;
+  if (g_strip_symtab && g_no_sym_names) {
+    // Runtime C helpers (mrbbc_binop, Hash, puts, to_enum, etc.) look up these protocol/operator names by C string.
+    static const char *const kProtocolNames[] = {
+        "+", "-", "*", "/", "<", "<=", ">", ">=", "==", "===", "!=", "**", "%", "&", "|", "^", "<=>", ">>", "<<",
+        "[]", "[]=", "each", "succ", "to_s", "to_i", "to_f", "to_a", "to_h", "to_sym", "hash", "eql?",
+        "initialize", "initialize_copy", "method_missing", "respond_to_missing?", "const_missing",
+        "included", "extended", "prepended", "method_added", "singleton_method_added",
+        "puts", "print", "write", "result"};
+    for (const char *op : kProtocolNames) {
+      if (sh.sym_ids.count(op) != 0) {
+        symbol_data(sh, op);
+        sh.str_sym_names.insert(op);
+      }
+    }
+    auto it = std::stable_partition(order.begin(), order.end(), [&](std::size_t idx) {
+      return sh.str_sym_names.count(sh.sym_id_items[idx]) != 0;
+    });
+    n_named = static_cast<std::size_t>(it - order.begin());
+  }
   std::vector<std::size_t> index(n);
   for (std::size_t k = 0; k < n; ++k) index[order[k]] = k;
   std::string out;
@@ -24721,8 +24806,20 @@ void number_sym_ids(Shared &sh) {
   body = out.find('\n', body) + 1;
   while (out.compare(body, 8, "  (slot ") == 0) body = out.find('\n', body) + 1;
   if (g_strip_symtab) {
-    out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" (const long 0) (const long " +
-                         std::to_string(n) + ") (const long 0)))\n");
+    if (g_no_sym_names && n_named > 0) {
+      std::vector<std::string> named_items;
+      named_items.reserve(n_named);
+      for (std::size_t k = 0; k < n_named; ++k) named_items.push_back(sh.symbols.at(sh.sym_id_items[order[k]]));
+      emit_name_items(sh, "mrbbc_symtab", named_items);
+      if (n > n_named) {
+        out.insert(body, "  (eval (call void &\"mrbbc_symtab_extra\" (const long " + std::to_string(n) + ")))\n");
+      }
+      out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" @\"mrbbc_symtab\" (const long " +
+                           std::to_string(n_named) + ") (const long 0)))\n");
+    } else {
+      out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" (const long 0) (const long " +
+                           std::to_string(n) + ") (const long 0)))\n");
+    }
     text = std::move(out);
     for (std::size_t k = 0; k < n; ++k) sh.symtab_at.emplace(sh.sym_id_items[order[k]], k);
     return;
@@ -25055,8 +25152,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_rt_direct = !options.no_rt_direct;
   if (g_gc_split && (g_rt_direct || g_source_positions)) throw std::runtime_error("--gc-split needs --no-rt-direct and no source positions");
   g_no_mul_inline = options.no_mul_inline;
-  g_sym_ids = options.sym_ids;
-  g_strip_symtab = options.strip_symtab;
+  g_sym_ids = options.sym_ids && !options.module_mode;
+  g_strip_symtab = options.strip_symtab && !options.module_mode;
+  g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
   set_module_options(options);
   const mrb::Irep &root = module.root;
@@ -25249,26 +25347,27 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
         << "  (return %7))\n";
     sh.functions += out.str();
   }
+  const std::string fc_sym_ty = g_no_sym_names ? "int" : "(ptr (const char))";
   if (sh.find_and_call) {
     std::ostringstream fc;
     fc << "(function \"mrbbc_find_and_call\" (ret int) (params (param %0 \"finder\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"blk\" (ptr (struct \"MV\")))"
-       << " (param %5 \"sym\" (ptr (const char))) (param %6 \"argc\" long) (param %7 \"kw\" long))\n"
+       << " (param %5 \"sym\" " << fc_sym_ty << ") (param %6 \"argc\" long) (param %7 \"kw\" long))\n"
        // the finder (0 any, 1 an explicit receiver's, else self's) through the runtime's send cache (mrbbc_find_shared)
        << "  (let %8 long (and long %0 (const long 9)))\n"
-       << "  (let %10 int (call int &\"mrbbc_find_shared\" %8 %1 %3 %5 %6 %7))\n"
+       << "  (let %10 int (call int &\"" << sym_ns_fn("mrbbc_find_shared") << "\" %8 %1 %3 %5 %6 %7))\n"
        << "  (let %13 bool (ne int %10 (const int -1)))\n"
        << "  (if %13 (then\n"
        << "    (eval (call void &\"mrbbc_user_call_kw\" %10 %2 %3 %4 %6 %7))\n"
        << "  ) (else\n"
        << "    (let %14 long (and long %0 (const long 6)))\n"
        << "    (let %15 bool (eq long %14 (const long 2)))\n"
-       << "    (if %15 (then (eval (call void &\"mrbbc_no_method\" %2 %5))))\n"
+       << "    (if %15 (then (eval (call void &\"" << sym_ns_fn("mrbbc_no_method") << "\" %2 %5))))\n"
        << "    (let %16 bool (eq long %14 (const long 4)))\n"
-       << "    (if %16 (then (eval (call void &\"mrbbc_send_fail\" %2 %5 (const int 0)))))\n"
+       << "    (if %16 (then (eval (call void &\"" << sym_ns_fn("mrbbc_send_fail") << "\" %2 %5 (const int 0)))))\n"
        << "    (let %17 bool (eq long %14 (const long 6)))\n"
-       << "    (if %17 (then (eval (call void &\"mrbbc_send_fail\" %2 %5 (const int 1)))))\n"
+       << "    (if %17 (then (eval (call void &\"" << sym_ns_fn("mrbbc_send_fail") << "\" %2 %5 (const int 1)))))\n"
        << "  ))\n"
        << "  (return %10))\n";
     sh.functions += fc.str();
@@ -25277,7 +25376,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     std::ostringstream fc;
     fc << "(function \"mrbbc_find_and_call_nb\" (ret int) (params (param %0 \"meta\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
-       << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"sym\" (ptr (const char))))\n"
+       << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"sym\" " << fc_sym_ty << "))\n"
        << "  (slot \"nilb\" (struct \"MV\") " << kV() << " " << kV() << ")\n"
        // nil: the word of nil in the word layouts (of the layout's width), the tag byte kTagNil in the 16-byte one
        << (word_layout() ? "  (store " + wty() + " $\"nilb\" " + wconst(word_of_tag(kTagNil)) + ")\n"
@@ -25314,12 +25413,21 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (return %10))\n";
     sh.functions += fc.str();
   }
+  if (sh.find_and_call_nb4) {
+    std::ostringstream fc;
+    fc << "(function \"mrbbc_find_and_call_nb4\" (ret int) (params (param %0 \"meta\" long)"
+       << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
+       << " (param %3 \"sym\" " << fc_sym_ty << "))\n"
+       << "  (let %4 int (call int &\"mrbbc_find_and_call_nb\" %0 %1 %2 %2 %3))\n"
+       << "  (return %4))\n";
+    sh.functions += fc.str();
+  }
   if (sh.find_and_call_blk) {
     std::ostringstream fc;
     fc << "(function \"mrbbc_find_and_call_blk\" (ret int) (params (param %0 \"meta\" long)"
        << " (param %1 \"self\" (ptr (struct \"MV\"))) (param %2 \"dst\" (ptr (struct \"MV\")))"
        << " (param %3 \"argv\" (ptr (struct \"MV\"))) (param %4 \"blk\" (ptr (struct \"MV\")))"
-       << " (param %5 \"sym\" (ptr (const char))))\n"
+       << " (param %5 \"sym\" " << fc_sym_ty << "))\n"
        << "  (let %6 long (and long %0 (const long 15)))\n"
        << "  (let %8 long (cshr long %0 (const int 6)))\n"
        << "  (let %9 long (cshr long %0 (const int 4)))\n"
@@ -25336,10 +25444,15 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     add_data(sh, "mrbbc_dyn_shadow", names);
   }
   if (sh.param_shapes) param_shapes_data(sh);
-  if (sh.sinit_used) esc_sinit_data(sh);
+  if (sh.sinit_used && g_no_sym_names) {
+    for (const auto &e : sh.sinits) {
+      for (const std::string &name : e.second.names) sym_id_register(sh, name);
+    }
+  }
   // (static names first: the def names it adds become ROM symbols too; number_sym_ids's call still goes first in mrb_irep_0)
-  if (g_static_dyn_sends) static_names_table(sh);
+  if (g_static_dyn_sends && !g_no_sym_names) static_names_table(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
+  if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.symtab_at.empty()) const_rom_data(sh, root);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
   def_rom_fold(sh);
