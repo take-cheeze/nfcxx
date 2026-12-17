@@ -5614,7 +5614,10 @@ void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n) {
   }
   l = malloc((size_t)(n + 3) / 4 * 4 * sizeof *l);
   if (l == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
-  for (j = 0; j < n; j++) l[j] = intern(symtab[(long)keys[2 * j] | (long)keys[2 * j + 1] << 8]);
+  for (j = 0; j < n; j++) {
+    long k = (long)keys[2 * j] | (long)keys[2 * j + 1] << 8;
+    l[j] = k < symtab_n ? intern(symtab[k]) : sym_static_id(k);
+  }
   c->ivl = l;
   c->ivl_n = (uint8_t)n;
 }

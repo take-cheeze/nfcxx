@@ -19091,8 +19091,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           throw Refused("refused: ALIAS of a name that is not plain or an operator (pc " + std::to_string(in.pc) + ")");
         // in a `class << obj` body (self is obj): an alias among obj's singleton methods
         const char *fn = sh.sclass_bodies.count(&irep) != 0 ? "mrbbc_alias_singleton" : "mrbbc_alias";
-        c.line("(eval (call void &\"" + std::string(fn) + "\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" @\"" +
-               symbol_data(sh, old) + "\"))");
+        c.line("(eval (call void &\"" + std::string(fn) + "\" " + c.reg(0) + " " + sym_cstr(sh, name) + " " +
+               sym_cstr(sh, old) + "))");
         break;
       }
       case mrb::OP_METHOD:
@@ -19744,8 +19744,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           std::size_t first = idx;
           std::string fresh, old;
           if (sclass_call(sh, irep, insns, idx, first) && alias_method_names(irep, insns, idx, fresh, old)) {
-            c.line("(eval (call void &\"mrbbc_alias_singleton\" " + c.reg(0) + " @\"" + symbol_data(sh, fresh) + "\" @\"" +
-                   symbol_data(sh, old) + "\"))");
+            c.line("(eval (call void &\"mrbbc_alias_singleton\" " + c.reg(0) + " " + sym_cstr(sh, fresh) + " " +
+                   sym_cstr(sh, old) + "))");
             c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, fresh) + "))");
             break;
           }
@@ -24572,6 +24572,17 @@ void number_sym_ids(Shared &sh) {
   std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return uses[a] > uses[b]; });
   std::size_t n_named = n;
   if (g_strip_symtab && g_no_sym_names) {
+    // Runtime C helpers (mrbbc_binop, Hash, puts, to_enum, etc.) look up these protocol/operator names by C string.
+    static const char *const kProtocolNames[] = {
+        "+", "-", "*", "/", "<", "<=", ">", ">=", "==", "===", "!=", "**", "%", "&", "|", "^", "<=>", ">>", "<<",
+        "[]", "[]=", "each", "to_s", "to_i", "to_f", "to_a", "to_h", "to_sym", "hash", "eql?",
+        "initialize", "initialize_copy", "respond_to_missing?", "puts", "write"};
+    for (const char *op : kProtocolNames) {
+      if (sh.sym_ids.count(op) != 0 && sh.defined.count(op) != 0) {
+        symbol_data(sh, op);
+        sh.str_sym_names.insert(op);
+      }
+    }
     auto it = std::stable_partition(order.begin(), order.end(), [&](std::size_t idx) {
       return sh.str_sym_names.count(sh.sym_id_items[idx]) != 0;
     });
