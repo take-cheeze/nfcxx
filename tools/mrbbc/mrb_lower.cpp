@@ -683,7 +683,7 @@ constexpr const char *kMethodFlag = "  (let %90001 int (call int &\"mrbbc_unwind
 constexpr const char *kMethodCount = "  (let %3 long (cshr long %5 (const int 2)))\n  (let %4 long (and long %5 (const long 3)))\n";
 // The deepest block the lowering takes (the runtime's MRBBC_MAX_DEPTH: a closure keeps that many frames), and a block's
 // function has %5 the disp array of its closure (the frames of its creators past the first, see mrbbc_block_nested).
-constexpr long kMaxDepth = 16;
+long g_max_depth = 16;  // LowerOptions::max_depth
 // The slot a BLOCK passes as its closure: unused, the runtime makes the closure on the heap (mrbbc_block).
 // The registers past an irep's nregs that a frame keeps (see lower_irep).
 constexpr unsigned kRegSlack = 3;
@@ -864,8 +864,8 @@ std::string gc_frame_slot(std::size_t frame_bytes = 0) {
   }
   return "  (slot \"gcf\" (struct \"MV\") " + std::to_string(gc_frame_words() * g_pointer_bytes) + " " + std::to_string(g_pointer_bytes) + ")\n";
 }
-// blk_rec_bytes: a block record's slot in its caller's frame (pblk_sites; mrbrt.h's MRBBC_BLK_REC_BYTES, 80 words).
-std::size_t blk_rec_bytes() { return 80 * static_cast<std::size_t>(g_pointer_bytes); }
+// blk_rec_bytes: a block record's slot in its caller's frame (pblk_sites; mrbrt.h's MRBBC_BLK_REC_BYTES, 80 words at --max-depth=16).
+std::size_t blk_rec_bytes() { return static_cast<std::size_t>(48 + 2 * g_max_depth) * static_cast<std::size_t>(g_pointer_bytes); }
 bool g_no_ic = false;
 int g_call_error_bytes = 352;
 bool g_rc_counts = false;  // LowerOptions::rc_counts: a register copy counts the word it stores
@@ -11442,7 +11442,7 @@ bool iter_open_whole(const Shared &sh, const mrb::Irep &body);
 bool iter_block_ok(const Shared &sh, const mrb::Irep &body) {
   if (sh.lambda_bodies.count(&body) != 0 || sh.dm_bodies.count(&body) != 0) return false;
   const auto d = sh.depth.find(&body);
-  if (d == sh.depth.end() || d->second < 1 || d->second > kMaxDepth) return false;
+  if (d == sh.depth.end() || d->second < 1 || d->second > g_max_depth) return false;
   if (makes_frame_closure(body) && !iter_stack_frame(body, iter_inline_sites(sh, body, mrb::decode_iseq(body), Kind::Block)) &&
       !iter_open_whole(sh, body))
     return false;
@@ -11834,7 +11834,7 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   if (s.disp) {
     const std::string d = "itd" + std::to_string(s.block_pc);
     if (std::find_if(c.raw_slots.begin(), c.raw_slots.end(), [&](const auto &r) { return r.first == d; }) == c.raw_slots.end())
-      c.raw_slots.emplace_back(d, 8 * kMaxDepth);
+      c.raw_slots.emplace_back(d, static_cast<std::size_t>(g_pointer_bytes * g_max_depth));
     disp = "$\"" + d + "\"";
     c.line("(eval (call void &\"mrbbc_it_disp\" " + disp + " %3 %5 (const long " + num(sh.depth.at(&c.irep) - 1) + ")))");
   }
@@ -18459,8 +18459,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         const std::string clo = "clo" + std::to_string(in.pc);
         c.add_slot(clo, kV());  // unused by the runtime, which makes the closure (Clo) on the heap
-        if (sh.depth.at(&body) > kMaxDepth) {
-          throw Refused("refused: a block nested more than " + std::to_string(kMaxDepth) + " levels is not lowered yet (pc " +
+        if (sh.depth.at(&body) > g_max_depth) {
+          throw Refused("refused: a block nested more than " + std::to_string(g_max_depth) + " levels is not lowered yet (pc " +
                         std::to_string(in.pc) + ")");
         }
         // the home of the block: this frame for a method or the main program, the block's own home for a block
@@ -23488,6 +23488,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
   g_call_error_bytes = options.call_error_bytes;
+  g_max_depth = options.max_depth;
   g_rc_counts = options.rc_counts;
   g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
@@ -24069,6 +24070,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_pointer_bytes = options.pointer_bytes;
   g_no_ic = options.no_ic;
   g_call_error_bytes = options.call_error_bytes;
+  g_max_depth = options.max_depth;
   g_rc_counts = options.rc_counts;
   g_rc_heap = options.rc_counts || options.rc_heap_counts;
   g_live_roots = options.live_roots;
