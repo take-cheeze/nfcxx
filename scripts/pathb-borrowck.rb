@@ -5808,8 +5808,22 @@ class Devirtualizer
     struct_name.length.to_s + struct_name
   end
 
+  # A class in an anonymous namespace: one of the namespace or class components of its own mangled name (`_ZN` then
+  # <length><identifier> components) other than the last, the class's own, is the anonymous namespace's `_GLOBAL__N_...`.
+  # A name inside an identifier, a template argument or a substitution does not count.
   def self.anonymous?(struct_name)
-    struct_name.start_with?('_ZN') && struct_name.include?('_GLOBAL__N_')
+    return false unless struct_name.start_with?('_ZN')
+    i = 3
+    names = []
+    while i < struct_name.length && struct_name[i] >= '0' && struct_name[i] <= '9'
+      j = i
+      j += 1 while j < struct_name.length && struct_name[j] >= '0' && struct_name[j] <= '9'
+      len = struct_name[i, j - i].to_i
+      return false if len == 0 || j + len > struct_name.length
+      names << struct_name[j, len]
+      i = j + len
+    end
+    names.length >= 2 && names[0, names.length - 1].any? { |n| n.start_with?('_GLOBAL__N_') }
   end
 
   # The vtable entry of class RESTNAME (the part after _ZTV) for SLOT, the function's name; nil when there is none to take
@@ -5829,7 +5843,7 @@ class Devirtualizer
   def candidates(struct_name, slot, dynamic)
     rest_name = Devirtualizer.rest(struct_name)
     ti = @typeinfo['_ZTI' + rest_name]
-    return nil unless ti && ti[0] != 'other'
+    return nil unless ti && (ti[0] == 'plain' || ti[0] == 'single')
     if dynamic
       drest = Devirtualizer.rest(dynamic)
       cur = '_ZTI' + drest
@@ -5890,6 +5904,10 @@ class Devirtualizer
     slots = {}
     uses = {}
     stores = {}
+    @slot_bad = {}
+    @reg_bad = {}
+    @var_loads = {}
+    @alias_of = {}
     f.each do |x|
       next unless bh(x) == 'params'
       x.drop(1).each { |p| regs[p[1]] = [p[3], nil] if bh(p) == 'param' && p[1].is_a?(String) }
@@ -5904,12 +5922,55 @@ class Devirtualizer
         slots[x[1].to_s] = x[2]
       end
       x.each_with_index do |y, i|
+        # (let R T (bitcast T $"d")) and (let R T (offset $"d" N)), N >= 8: R is an alias of the object that may only be stored
+        # into a pointer variable (a cast) or be the address of a load or store (a field at an offset past the vptr).
+        if i == 3 && bh(x) == 'let' && x.length == 4 && (bh(y) == 'bitcast' || bh(y) == 'offset') && y.length >= 3
+          o = bh(y) == 'bitcast' ? y[2] : y[1]
+          if o.is_a?(IRSym) && o.sig == '$'
+            if bh(y) == 'bitcast' || (digits?(y[2]) && y[2].to_i >= 8)
+              @alias_of[x[1]] = [o.name, bh(y)]
+            else
+              @slot_bad[o.name] = true
+            end
+            next
+          end
+        end
         if y.is_a?(IRSym) && y.sig == '$'
           ok = (i == 2 && (bh(x) == 'load' || bh(x) == 'store')) || (i == 1 && (bh(x) == 'decl' || bh(x) == 'scope-end'))
           uses[y.name] = true unless ok
           (stores[y.name] ||= []) << x[3] if ok && bh(x) == 'store'
+          # An object's own storage may be named only as a method's receiver, by a read of its vtable pointer, by the
+          # declaration, by the store of its own class's vtable (an inlined constructor), as the value stored into a pointer
+          # variable, and through the aliases above: any other use (a cast, a copy, a projection) can change its vptr
+          # (see known_class).
+          vstore = false
+          if i == 2 && bh(x) == 'store' && x[1] == ['ptr', ['const', 'long']] && x[3].is_a?(String) && regs[x[3]] && bh(slots[y.name]) == 'struct' && slots[y.name][1].is_a?(IRStr)
+            e = regs[x[3]][1]
+            vstore = bh(e) == 'offset' && e.length == 3 && e[1].is_a?(IRSym) && e[1].sig == '@' && e[2] == '16' &&
+                     e[1].name == '_ZTV' + Devirtualizer.rest(slots[y.name][1].to_s)
+          end
+          obj_ok = vstore || (i == 3 && bh(x) == 'drop-obligation') ||
+                   (i == 1 && (bh(x) == 'decl' || bh(x) == 'scope-end')) ||
+                   (i == 3 && bh(x) == 'call' && x[2].is_a?(IRSym) && x[2].sig == '&') ||
+                   (i == 3 && bh(x) == 'store' && x[2].is_a?(IRSym) && x[2].sig == '$' && bh(slots[x[2].name]) == 'ptr') ||
+                   (i == 2 && bh(x) == 'load' && x[1] == ['ptr', ['const', 'long']])
+          @slot_bad[y.name] = true unless obj_ok
+        elsif y.is_a?(String) && y.start_with?('%')
+          reg_ok = (i == 1 && (bh(x) == 'let' || bh(x) == 'decl' || bh(x) == 'nonnull')) ||
+                   (i == 2 && bh(x) == 'load' && x[1] == ['ptr', ['const', 'long']]) ||
+                   (i == 3 && bh(x) == 'call')
+          @reg_bad[y] = true unless reg_ok
+          al = @alias_of[y]
+          if al
+            al_ok = (al[1] == 'bitcast' && i == 3 && bh(x) == 'store' && x[2].is_a?(IRSym) && x[2].sig == '$' && bh(slots[x[2].name]) == 'ptr') ||
+                    (al[1] == 'offset' && i == 2 && (bh(x) == 'load' || bh(x) == 'store'))
+            @slot_bad[al[0]] = true unless al_ok
+          end
         end
         scan.call(y)
+      end
+      if bh(x) == 'let' && x.length == 4 && bh(x[3]) == 'load' && x[3].length == 3 && x[3][2].is_a?(IRSym) && x[3][2].sig == '$'
+        (@var_loads[x[3][2].name] ||= []) << x[1]
       end
     end
     scan.call(f)
@@ -5964,22 +6025,28 @@ class Devirtualizer
   end
 
   # The class of the local variable whose address X is (the object's dynamic type), or nil.
+  # The class of the local variable whose address X is (the object's dynamic type), or nil. The object's storage must not be
+  # used in a way that could rewrite its vtable pointer: it, and every pointer loaded from the variable that holds its
+  # address, appear only as receivers, vptr reads and the stored-once address (a cast, a copy or a store through either could
+  # make the object another class).
   def known_class(x, regs, slots, uses, stores, depth)
     return nil if depth > 6
     if x.is_a?(IRSym)
       ty = x.sig == '$' ? slots[x.name] : nil
+      return nil if @slot_bad[x.name]
       return (bh(ty) == 'struct' && ty[1].is_a?(IRStr)) ? ty[1].to_s : nil
     end
     return nil unless x.is_a?(String) && regs[x]
     e = regs[x][1]
-    if bh(e) == 'bitcast' && e.length == 3
-      return known_class(e[2], regs, slots, uses, stores, depth + 1)
-    end
     return nil unless bh(e) == 'load' && e.length == 3 && e[2].is_a?(IRSym) && e[2].sig == '$'
     var = e[2].name
+    return nil unless (@var_loads[var] || []).all? { |r| !@reg_bad[r] }
     s = stores[var]
     return nil if uses[var] || s.nil? || s.length != 1
-    known_class(s[0], regs, slots, uses, stores, depth + 1)
+    v = s[0]
+    al = v.is_a?(String) ? @alias_of[v] : nil
+    v = IRSym.new('$', al[0]) if al && al[1] == 'bitcast'
+    known_class(v, regs, slots, uses, stores, depth + 1)
   end
 end
 

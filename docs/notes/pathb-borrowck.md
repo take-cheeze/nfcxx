@@ -2752,10 +2752,18 @@ direct call), in two cases:
 
 - **A local object of known class.** The object pointer is the address of a local variable of class `D`, or a load of a pointer
   variable that is stored exactly once, with such an address, and is used only by loads and that store (its address is never
-  taken, so nothing can rebind it). The dynamic type of a local variable is its declared class, so the call is the direct call of
+  taken, so nothing can rebind it). Nothing may be able to rewrite the object's vtable pointer either: the object's storage is named
+  only by the declaration, as a method's receiver, by a read of its vptr, by the store of its own class's vtable (an inlined
+  constructor), by a field access at an offset of 8 or more, and as the value stored into that pointer variable (directly or
+  through a cast); every pointer loaded from the variable is only a receiver or a vptr read. A punned store through `&a` or through
+  the pointer (`*reinterpret_cast<void **>(&a) = ...`), a copy or a projection at offset 0 leaves the call refused
+  (`local_vptr_punned_refused.cpp`, `local_vptr_punned_ptr_refused.cpp`). A receiver may still be a method that does the same to
+  `this`; that is not tracked. The dynamic type of a local variable is its declared class, so the call is the direct call of
   `D`'s vtable entry. `Animal &a = dog; a.speak(1)` is accepted when the class is open; a pointer assigned in two places
   (`p = &b; if (c) p = &d;`) is not known and the call is refused (`local_object_ok.cpp`, `local_rebound_refused.cpp`).
-- **A class of an anonymous namespace** (a struct name that mangles `_GLOBAL__N_`). No other translation unit can name it, so
+- **A class of an anonymous namespace** (a component of its mangled name other than the last, the class's own, is the anonymous
+  namespace's `_GLOBAL__N_...`; the text inside an identifier, a template argument or a substitution does not count,
+  `not_anonymous_name_refused.cpp`). No other translation unit can name it, so
   it cannot be derived from there: the classes derived from it in this module, read from the type_info graph
   (`__si_class_type_info` base pointers), are all there are, and the call reaches one entry of their vtables. A class that has
   no vtable here has no objects. A pure virtual entry (`__cxa_pure_virtual`) terminates and is left out. One remaining function is
@@ -2763,10 +2771,10 @@ direct call), in two cases:
   linkage, not `final`) is never resolved this way: another translation unit may derive from it. (`final` classes and methods were
   already direct calls: the front end devirtualizes them.)
 
-Only single inheritance is resolved: the classes involved (the static class, every class derived from it, a dynamic class)
+Only single inheritance is resolved: the classes involved (the static class in both cases, every class derived from it, a dynamic class)
 must have a type_info of kind `__class_type_info` or `__si_class_type_info`, so every object's vtable pointer points 16 bytes
 into its class's table and a slot is at the same offset in every table. A virtual base or multiple inheritance anywhere in the
-derived set refuses (`anon_multiple_inheritance_refused.cpp`). A vtable defined here whose type_info is not defined here also
+derived set refuses (`anon_multiple_inheritance_refused.cpp`; a static class with a virtual base, `anon_virtual_base_refused.cpp`: its table has a vbase-offset word before the slots). A vtable defined here whose type_info is not defined here also
 refuses (the derived classes could not be listed).
 
 The join (`BorrowCallEffects#join_entries`) is deliberately narrow. Every candidate must have a summary (declared, or inferred:
