@@ -1,12 +1,12 @@
 --- a/src/mir/optimise.cpp
 +++ b/src/mir/optimise.cpp
-@@ -1154,6 +1154,49 @@
+@@ -1154,6 +1154,63 @@
                  return val.is_Constant() && !val.as_Constant().is_Const();
              }
          }
 +        // A small monomorphised routine can have many blocks just because
 +        // each intrinsic ends a block. Allow calls on diverging paths and
-+        // one conditional helper that rejoins the fast path (e.g. growth).
++        // one helper around a conditional branch or a two-way switch.
 +        static bool small_fast_path(const ::HIR::Path& path, const ::MIR::Function& fcn)
 +        {
 +            const auto& blocks = fcn.blocks;
@@ -40,6 +40,20 @@
 +                        }
 +                    }
 +                }
++                // An enum consumer may call out in just one arm.
++                if( const auto* sw = blocks[0].terminator.opt_Switch() )
++                {
++                    if( sw->targets.size() == 2 && sw->targets[0] != sw->targets[1]
++                     && (sw->targets[0] == i || sw->targets[1] == i) )
++                        guarded = true;
++                }
++                // Also expose a small wrapper that dispatches immediately
++                // on the result of its first call.
++                if( !guarded && i == 0 && blocks.size() <= 8 )
++                {
++                    if( const auto* sw = blocks.at(call->ret_block).terminator.opt_Switch() )
++                        guarded = sw->targets.size() == 2 && sw->val == call->ret_val;
++                }
 +                cost += 12;
 +                if( !guarded || cost > 56 )
 +                    return false;
@@ -50,7 +64,7 @@
          static bool can_inline(const ::HIR::Path& path, const ::MIR::Function& fcn, const std::vector<::MIR::Param>& params, bool minimal)
          {
              // TODO: If the function is marked as `inline(always)`, then inline it regardless of the contents
-@@ -1446,7 +1489,10 @@
+@@ -1446,7 +1503,10 @@
                      count += bb.statements.size();
                  by_hint = count < 100;
              }

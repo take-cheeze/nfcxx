@@ -3,6 +3,32 @@
 module MonomirScalarize
   module_function
 
+  # A wrapper constructs either variant, then a shared block moves the
+  # result and immediately matches it. Copy that short block onto known
+  # incoming edges so each can jump straight to the selected arm.
+  def thread_enum_moves(blocks, locals)
+    blocks.each do |pred, block|
+      next unless block.include?(" = ENUM ")
+      ctor = block.match(/^\t\tASSIGN (var\d+) = ENUM (\S+) ([01]) \{ [^;\n]*\};\n(?:\t\tSETFLAG df\d+ = [01];\n)?\t\tGOTO (\d+)\z/)
+      next unless ctor
+      src, ty, variant, target = ctor.captures
+      text = blocks[target]
+      next unless text && text.include?("SWITCH ")
+
+      # Only a move and an optional integer default may precede the
+      # switch. An intervening write to the result invalidates the tag.
+      join = text.match(/\A\t\tASSIGN (var\d+) = =#{src};\n(?:\t\tASSIGN (var\d+) = -?\d+ [ui](?:8|16|32|64|size);\n)?\t\tSWITCH \1 \{ (\d+), (\d+) \}\z/)
+      next unless join
+      dst, extra, left, right = join.captures
+      next if src == dst || extra == dst
+      next unless locals.assoc(src)&.last == ty && locals.assoc(dst)&.last == ty
+
+      moves = text[0...text.index("\t\tSWITCH ")]
+      arm = variant == "0" ? left : right
+      blocks[pred] = block.sub(/\t\tGOTO #{target}\z/) { moves + "\t\tGOTO #{arm}" }
+    end
+  end
+
   # Split a pair of integer fields when its only borrow is used for
   # field reads and an in-place increment. Reuse the reference local for
   # the second field so SSA can keep a loop's bound invariant.

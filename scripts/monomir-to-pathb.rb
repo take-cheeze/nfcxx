@@ -2888,6 +2888,7 @@ functions.each do |fn|
   block_nums = body.scan(/^\t(\d+): \{\s*$/).flatten.sort_by(&:to_i)
 
   unless $borrow
+    MonomirScalarize.thread_enum_moves(blocks, locals)
     successors = MonomirScalarize.successors_for(blocks)
     MonomirScalarize.spill_final_borrows(blocks, locals, successors)
   end
