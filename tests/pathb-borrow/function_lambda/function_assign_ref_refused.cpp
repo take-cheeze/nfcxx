@@ -1,0 +1,11 @@
+// EXIT: 3
+// DIAG: refused: calls require lifetime/effect contracts
+// Assignment from a lambda that captures a local by reference is refused as the constructor is.
+#include <functional>
+static int f() {
+  std::function<int()> g;
+  int x = 5;
+  g = [&x]() { return x; };
+  return g();
+}
+int main() { return f(); }
