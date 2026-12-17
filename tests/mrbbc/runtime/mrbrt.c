@@ -21487,6 +21487,12 @@ void mrbbc_floor(MV *dst, const MV *recv) {
   double f;
   if (tag_of(recv) == MRBBC_INT) { rc_fput(dst, *recv); return; }
   if (tag_of(recv) == MRBBC_TIME) { time_floor_ceil(dst, recv, 1); return; }
+  if (is_rational(recv)) {
+    MV num, den;
+    rat_parts(recv, &num, &den);
+    mrbbc_binop(MRBBC_OP_DIV, dst, &num, &den);
+    return;
+  }
   if (tag_of(recv) != MRBBC_FLT) mrbbc_no_method(recv, "floor");
   f = floor(flt_of(recv));
   if (f != f || f >= 9223372036854775808.0 || f < -9223372036854775808.0) mrbbc_raise("FloatDomainError", "float out of range of integer");
@@ -36989,6 +36995,11 @@ static int rat_binop(int op, MV *dst, const MV *a, const MV *b) {
   switch (op) {
     case MRBBC_OP_ADD:
     case MRBBC_OP_SUB:
+    case MRBBC_OP_MOD:
+      if (op == MRBBC_OP_MOD) {
+        mrbbc_binop(MRBBC_OP_EQ, &r[4], &r[2], &zero);
+        if (mrbbc_truthy_ptr(&r[4])) mrbbc_raise("ZeroDivisionError", "divided by 0");
+      }
       mrbbc_binop(MRBBC_OP_MUL, &r[4], &r[0], &r[3]);
       mrbbc_binop(MRBBC_OP_MUL, &r[5], &r[2], &r[1]);
       mrbbc_binop(op, &r[4], &r[4], &r[5]);

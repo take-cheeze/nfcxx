@@ -9701,8 +9701,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool set_send = set_send_method(name, n, k, has_blk);
   // Hash#merge! with keyword pairs and no positional argument (h.merge!(a: 1)): the pairs form the other Hash, as merge's
   const bool merge_bang_kw = !has_blk && n == 0 && k != 0 && name == "merge!";
-  // Float#floor and Integer#floor with no argument (mrbbc_floor)
-  const bool floor_plain = !has_blk && n == 0 && k == 0 && name == "floor" && !dispatch;
+  // Float#floor, Integer#floor, Time#floor and Rational#floor with no argument (mrbbc_floor)
+  const bool floor_plain = !has_blk && n == 0 && k == 0 && name == "floor";
   // Integer#to_s(base) (mrbbc_int_to_s_base): the digits of an Integer in base 2 to 36
   const bool int_to_s_base = !has_blk && n == 1 && k == 0 && name == "to_s";
   // Array#first(n) and last(n): a new Array of the first or last n elements (mrbbc_ary_first, mrbbc_ary_last)
@@ -20241,9 +20241,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           break;
         }
         // Kernel#Rational(x[, y]) (mrbbc_kernel_rational)
-        if (name == "Rational" && sh.defined.count(name) == 0 && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
+        if (name == "Rational" && k == 0 && (n == 1 || n == 2) && in.op != mrb::OP_SSENDB) {
+          const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_kernel_rational\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          if (sd) c.line("))");
           break;
         }
         // Kernel#URI of one argument (mrbbc_kernel_uri): a URI itself, or a String parsed (CRuby's uri library)
