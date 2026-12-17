@@ -1,0 +1,1 @@
+--closed-consts --closed-native=tests/mrbbc/lower/static_const_native.only
