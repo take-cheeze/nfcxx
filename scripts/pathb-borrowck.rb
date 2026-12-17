@@ -521,6 +521,7 @@ class BorrowCallEffects
     transient = []
     manipulator = []
     kept = []
+    rends = []
     positions = []
     headers = []
     args = args.each_with_index.map do |arg, i|
@@ -558,6 +559,12 @@ class BorrowCallEffects
       if arg.is_a?(Array) && arg[0] == 'manipulator' && arg == ['manipulator', 'void']
         manipulator << i
         next ['addr', 'void']
+      end
+      # (rend T K): the end of the range whose first element argument K points to (a template mode of the library contracts): an
+      # address only, and at a call it must name the same local object as argument K, at or after it (apply_call_effects).
+      if arg.is_a?(Array) && arg[0] == 'rend' && arg.length == 3 && arg[2].is_a?(String) && arg[2].to_i < i
+        rends << [i, arg[2].to_i]
+        next ['addr', arg[1]]
       end
       next arg unless arg.is_a?(Array) && arg[0] == 'init-opt' && arg.length == 2
       optional << i
@@ -774,7 +781,7 @@ class BorrowCallEffects
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
     [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
-            throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, headers: headers, manipulator: manipulator}]
+            throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, headers: headers, manipulator: manipulator, rends: rends}]
   end
 
   def lookup(name)
@@ -3626,6 +3633,16 @@ class LocalLifetime
       end
       resolved << [mode, ty, places, deep]
     end
+    # (rend T K) arguments: the end of a range must be provably the end of the range that begins at argument K, so both name one
+    # local object (never external memory, memory a place owns, or a parameter: a pointer of unknown extent) and the end is not before
+    # the beginning. Anything else is refused (a range over two objects, a reversed one, or one that reads past its object).
+    (summary[:rends] || []).each do |i, k|
+      b = resolved[k][2]
+      e = resolved[i][2]
+      unless b.length == 1 && e.length == 1 && b[0][1] == e[0][1] && e[0][2] >= b[0][2] && !region?(b[0][1])
+        raise BorrowRefused, 'range end is not tied to its begin'
+      end
+    end
     # (keep T) arguments: the callee keeps a copy of the pointer an argument holds (a pushed element of pointer type), in
     # memory the checker does not track, where no local address may be (the escape rule). The pointer must therefore be
     # external or null: a pointer to a local, into memory a place owns, or of unknown provenance is refused. A slot
@@ -5296,11 +5313,68 @@ def system_effects_template(f, path)
   {prefix: f[1].to_s, infix: f[2].to_s, returns: f[3].drop(1), throws: f[4], modes: f[5].drop(1)}
 end
 
+# Structs whose copy or move constructor or assignment, defined in the module, may do more than copy its members: a library function
+# that copies an element (a contracted vector constructor or push_back) calls it unseen, so a struct with one is not plain.
+SYSTEM_EFFECTS_BAD_COPIERS = {}
+
+def system_effects_copier_name?(n)
+  %w[C1ERK C2ERK C1EO C2EO aSERK aSEO].any? { |k| n.include?(k) }
+end
+
+# Whether the defined function `name` only copies, moves, assigns and destroys members, as an implicitly defined one does: its body
+# refers to no global data, and to no function but a constructor, assignment or destructor that is itself such (or a library function).
+def system_effects_implicit_like?(defs, name, seen)
+  return true if seen[name]
+  seen[name] = true
+  f = defs[name]
+  return false unless f
+  return true if f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
+  ok = true
+  walk = lambda do |x|
+    if x.is_a?(IRSym)
+      if x.sig == '@'
+        ok = false
+      elsif x.sig == '&' && x.name != name
+        n = x.name
+        if n == '_ZSt9terminatev' || n == 'memcpy' || n == 'memmove'
+          # fine
+        else
+          fine = system_effects_copier_name?(n) || n.include?('D1Ev') || n.include?('D2Ev')
+          ok = false unless fine && system_effects_implicit_like?(defs, n, seen)
+        end
+      end
+    elsif x.is_a?(Array)
+      x.each { |y| walk.call(y) }
+    end
+  end
+  walk.call(f.drop(2))
+  ok
+end
+
+def system_effects_note_copiers(forms)
+  SYSTEM_EFFECTS_BAD_COPIERS.clear
+  defs = {}
+  forms.each { |f| defs[bname(f[1])] = f if bh(f) == 'function' && f[1].is_a?(IRStr) }
+  defs.each do |name, f|
+    next unless system_effects_copier_name?(name)
+    next if f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
+    ps = f[3].is_a?(Array) ? f[3].drop(1) : []
+    next unless ps.length >= 1 && bh(ps[0]) == 'param'
+    t = unconst(ps[0][3])
+    t = unconst(t[1]) if bh(t) == 'ptr'
+    sname = system_effects_struct(t)
+    next unless sname
+    # a copy or move constructor or an assignment: the one other parameter is a reference to the same struct
+    next unless ps.length == 2 && bh(ps[1]) == 'param' && bh(unconst(ps[1][3])) == 'ptr' && system_effects_struct(unconst(unconst(ps[1][3])[1])) == sname
+    SYSTEM_EFFECTS_BAD_COPIERS[sname] = true unless system_effects_implicit_like?(defs, name, {})
+  end
+end
+
 # Whether the struct holds only scalars that are not pointers, std::strings and structs of those, by the module's
 # (borrow-layout ...) forms: a copy of one holds no local address. A struct without a layout is not plain.
 def system_effects_plain(layouts, name, depth = 0)
   fields = layouts[name]
-  return false if fields.nil? || depth > 4
+  return false if fields.nil? || depth > 4 || SYSTEM_EFFECTS_BAD_COPIERS[name]
   # A std::vector of such values owns its elements on the heap: a copy is a deep copy and a move takes the buffer, so a vector of
   # scalars, strings, plain structs or such vectors holds no local address either.
   if name.start_with?('_ZSt6vectorI')
@@ -5332,9 +5406,36 @@ def same_system_type?(a, b)
   a == b
 end
 
+# Whether a std::vector class name is vector<T, std::allocator<T>>: `_ZSt6vectorI` + T + `SaI` + U + `EE`, U being T again or a
+# substitution (`S5_`, `S_`).
+def system_effects_default_allocator?(name)
+  head = '_ZSt6vectorI'
+  return false unless name.start_with?(head) && name.length > head.length + 5 && name[-2, 2] == 'EE'
+  r = name[head.length, name.length - head.length - 2]
+  i = 1
+  while i + 3 <= r.length
+    if r[i, 3] == 'SaI'
+      t = r[0, i]
+      u = r[i + 3, r.length - i - 3]
+      return true if u == t
+      if u.length >= 2 && u[0] == 'S' && u[-1] == '_'
+        mid = u[1, u.length - 2]
+        j = 0
+        j += 1 while j < mid.length && ((mid[j] >= '0' && mid[j] <= '9') || (mid[j] >= 'A' && mid[j] <= 'Z'))
+        return true if j == mid.length
+      end
+    end
+    i += 1
+  end
+  false
+end
+
 # The element type of a std::vector class, by the module's (borrow-layout ...) forms: the pointee of the first pointer of its
 # storage struct (the object's first field, down to the struct that begins with `T *_M_start`). nil if a layout is missing.
 def system_effects_vector_element(layouts, name)
+  # Only std::vector<T, std::allocator<T>> (the mangled class is `_ZSt6vectorI` T `SaI` T-or-a-substitution `EE`): a stateful allocator
+  # is copied into the vector and may hold a local address, whatever the elements are.
+  return nil unless system_effects_default_allocator?(name)
   depth = 0
   while name && depth < 8
     fields = layouts[name]
@@ -5419,6 +5520,12 @@ def system_effects_instance(templates, f, layouts = {})
       # (uses ...) form names, so a stale or ended one is reported at the call.
       # `ilist`: a std::initializer_list passed by value, to a constructor that copies its elements into the vector that is the object: the
       # backing array is the caller's temporary, read and not kept; the element type is the vector's and must keep no local address.
+      # `rend`: the end of the range that the preceding `crange` argument begins.
+      if mode == 'rend' && kind.nil? && bh(ty) == 'ptr'
+        j = t[:modes][0, i].rindex('crange')
+        break nil unless j
+        next ['rend', unconst(ty[1]), j.to_s]
+      end
       if mode == 'ilist' && kind.nil? && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?('_ZSt16initializer_list')
         arr = layouts[ty[1][1].to_s]
         elem = arr && arr.length == 2 && bh(unconst(arr[0])) == 'ptr' ? unconst(unconst(arr[0])[1]) : nil
@@ -5481,12 +5588,7 @@ def system_effects_instance(templates, f, layouts = {})
       # std::reference_wrapper<const long>, or a std::string from a std::string_view, would keep the source's). The callee reads
       # the range from this pointer on: a scalar is a `span`, a string or struct a read of the first element.
       if mode == 'crange' && kind.nil?
-        j = t[:modes].index('heap')
-        built = if j && bh(params[j]) == 'param' && bh(unconst(params[j][3])) == 'ptr'
-                  unconst(unconst(params[j][3])[1])
-                elsif first_pointee && bh(first_pointee) == 'struct'
-                  system_effects_vector_element(layouts, first_pointee[1].to_s)
-                end
+        built = first_pointee && bh(first_pointee) == 'struct' ? system_effects_vector_element(layouts, first_pointee[1].to_s) : nil
         break nil unless built && same_system_type?(built, pointee) && system_effects_copyable(layouts, pointee)
         next [pointee.is_a?(String) ? 'span' : 'read', pointee]
       end
@@ -5628,6 +5730,7 @@ def main(argv)
     next unless bh(f) == 'borrow-layout' && f.length >= 4 && bh(f[1]) == 'struct' && f[1][1].is_a?(IRStr)
     struct_fields[f[1][1].to_s] = f.drop(4).select { |x| bh(x) == 'field' && x.length >= 4 }.map { |x| x[3] }
   end
+  system_effects_note_copiers(forms)
   forms.each do |f|
     next unless bh(f) == 'function' && f[1].is_a?(IRStr) && !own[f[1].to_s] && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
     form = system_effects_instance(templates, f, struct_fields)

@@ -10,11 +10,8 @@ static int f() {
   std::vector<Pair> w{{1, 2}, {3, 4}};
   const long a[3] = {4, 5, 6};
   std::vector<long> r(a, a + 2);
-  std::vector<std::string> s;
-  s.push_back("a");
-  s.push_back("b");
-  const std::string *p = s.data();
-  std::vector<std::string> u(p, p + 2);
+  const Pair c[3] = {{1, 2}, {3, 4}, {5, 6}};
+  std::vector<Pair> u(c, c + 2);
   return (int)(v.size() + w.size() + r.size() + u.size());
 }
 int main() { return f() > 100; }

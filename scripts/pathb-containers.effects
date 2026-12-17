@@ -462,20 +462,19 @@
 ; Two type_info objects are compared by name: both are constant objects the compiler emits, external memory.
 (call-effects "_ZNKSt9type_infoeqERKS_" (returns bool) (nothrow) (noescape) (open) (args (external void) (external void)))
 
-; Fifth batch: copying a range into a vector's storage (docs/notes/pathb-borrowck.md, "Library contracts, fifth batch"). The callee copies
-; elements from a source range (`crange`, a pointer to the first element: a `span` for a scalar, a read for a std::string or a plain
-; struct) into raw storage the vector owns (`heap`), and keeps nothing of the source. The copies are values of the one type the
-; destination holds, and that type is a scalar that is not a pointer, a std::string or a plain struct, which the template enforces: a
-; pointer element, a std::string_view, a std::reference_wrapper<const T> built from a `const T *` source keeps the source's address, so
-; those ranges get no contract here (the call stays refused). The end of the source range is only an address (`addr`). A range of
-; iterators other than raw pointers (`__normal_iterator`, `std::move_iterator`) is passed as a struct and is not matched.
+; Fifth batch: copying a range into a vector's own new storage (docs/notes/pathb-borrowck.md, "Library contracts, fifth batch"). The callee
+; copies elements from a source range (`crange`, a pointer to the first element: a `span` for a scalar, a read for a std::string or a
+; plain struct) into storage it allocates, and keeps nothing of the source. The vector must be vector<T, std::allocator<T>> (a stateful
+; allocator is copied into the vector and may hold a local address), and the elements are values of the vector's own type T: a scalar
+; that is not a pointer, a std::string or a plain struct (no pointer or reference member, no user-written copy or move constructor,
+; which the library would call unseen). A pointer, std::string_view or std::reference_wrapper element, or a source of another type,
+; gets no contract and the call stays refused. The end of the range (`rend`) must be, at the call, a pointer to the same local object as
+; the beginning and not before it (apply_call_effects): a range of unknown extent (a parameter, a vector's data()) is refused.
+; The free-standing std::uninitialized_copy family has no contract: its destination is raw memory whose extent and liveness this language
+; cannot state. A range of iterators other than raw pointers (`__normal_iterator`, `std::move_iterator`) is not matched.
 (system-effects "_ZNSt6vectorI" "EC1ESt16initializer_listI" (returns) (may-throw) (args init ilist addr))
 (system-effects "_ZNSt6vectorI" "EC2ESt16initializer_listI" (returns) (may-throw) (args init ilist addr))
-(system-effects "_ZNSt6vectorI" "E19_M_range_initializeIP" (returns) (may-throw) (args write crange addr (byval "_ZSt20forward_iterator_tag")))
-(system-effects "_ZSt22__uninitialized_copy_aIP" "" (returns (external)) (may-throw) (args crange addr heap addr))
-(system-effects "_ZSt18uninitialized_copyIP" "" (returns (external)) (may-throw) (args crange addr heap))
-(system-effects "_ZSt16__do_uninit_copyIP" "" (returns (external)) (may-throw) (args crange addr heap))
-(system-effects "_ZNSt20__uninitialized_copyILb" "EE13__uninit_copyIP" (returns (external)) (may-throw) (args crange addr heap))
-; The constructor from a pointer range: the range is copied by the functions above (the end of the range is only an address).
-(system-effects "_ZNSt6vectorI" "EC1IP" (returns) (may-throw) (args init crange addr addr))
-(system-effects "_ZNSt6vectorI" "EC2IP" (returns) (may-throw) (args init crange addr addr))
+(system-effects "_ZNSt6vectorI" "E19_M_range_initializeIP" (returns) (may-throw) (args write crange rend (byval "_ZSt20forward_iterator_tag")))
+; The constructor from a pointer range (the allocator argument is only an address).
+(system-effects "_ZNSt6vectorI" "EC1IP" (returns) (may-throw) (args init crange rend addr))
+(system-effects "_ZNSt6vectorI" "EC2IP" (returns) (may-throw) (args init crange rend addr))

@@ -1,7 +1,6 @@
 // EXIT: 3
-// DIAG: refused: external-only call argument may name local storage
-// The destination of an uninitialized copy is raw storage that is external or owned by a place: a local buffer is refused (the
-// objects built there would not be seen by the drop obligations).
+// DIAG: refused: calls require lifetime/effect contracts
+// The free-standing uninitialized copy has no contract (any destination, local or heap, is refused); a local buffer was the first case rejected.
 #include <memory>
 static int f() {
   const long a[2] = {1, 2};
