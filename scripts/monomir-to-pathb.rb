@@ -2869,6 +2869,7 @@ functions.each do |fn|
   unless $borrow
     body = MonomirScalarize.fold_linear_arrays(body, params)
     body = MonomirScalarize.scalarize_enums(body, types)
+    body = MonomirScalarize.scalarize_pairs(body, types)
   end
   $lit_slots = []
   $cur_ret = ret
@@ -2887,6 +2888,7 @@ functions.each do |fn|
   block_nums = body.scan(/^\t(\d+): \{\s*$/).flatten.sort_by(&:to_i)
 
   unless $borrow
+    MonomirScalarize.thread_enum_moves(blocks, locals)
     successors = MonomirScalarize.successors_for(blocks)
     MonomirScalarize.spill_final_borrows(blocks, locals, successors)
   end

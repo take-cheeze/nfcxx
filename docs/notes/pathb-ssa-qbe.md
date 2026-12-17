@@ -17,8 +17,11 @@ with the interpreter. Cases the emitter or the interpreter does not cover are re
   integers and pointers.
 - Operations: `wadd`, `wsub`, `wmul`, `wneg`, `and`, `or`, `xor`; comparisons `eq ne lt.s lt.u le.s le.u`; integer
   conversions (`iconv`); `load` and `store` of scalar objects; `phi`, `br`, `condbr`, `ret`, `unreachable` (as `hlt`).
-- On 64-bit targets, an unsigned byte or halfword load used by a widening conversion can
-  extend directly to a long. Word consumers use the low 32 bits of the same register.
+- When a wrapping increment feeds only its own loop counter's phi through an unconditional
+  jump, the emitter places it just before the jump. QBE can then reuse the counter register
+  after the last read of the old value.
+- On 64-bit targets, a widening conversion can fold into a signed or unsigned 8-, 16- or 32-bit
+  load. Word consumers use the low 32 bits of the same register.
 - On 64-bit targets, copies of 8, 16, 24 or 32 bytes use explicit word loads and stores. This
   lets QBE forward loads before it lowers `blit`. All loads precede the first store so an overlapping
   destination cannot change a later read. The same rule applies to aggregate call results.
