@@ -103,6 +103,58 @@ def type_size_align(ty, types)
   [8,8]
 end
 
+# The statements that clear the object at ADDR of Rust type TY to zero with typed stores, or nil when
+# its layout is not known well enough (then the caller uses a zero-fill). A struct is cleared field by
+# field at its offsets (padding is left as it was, which no Rust program can read), a fat pointer as its
+# pointer and length, and a scalar or a thin pointer as one store. OFFSET is the address's offset in TY.
+def clear_stores(addr, ty, types, offset: 0, regs: nil, depth: 0)
+  return nil if depth > 8
+
+  regs ||= [0]
+  pt = rust_type_to_pathb(ty, types)
+  scalars = %w[signed_char unsigned_char short unsigned_short int unsigned_int long unsigned_long bool float double]
+  if scalars.include?(pt)
+    return ["(store #{pt} #{addr} (const #{pt} 0))"] if offset == 0
+    r = "cz#{regs[0]}"
+    regs[0] += 1
+    return ["(let %#{r} (ptr #{pt}) (offset #{addr} #{offset}))",
+            "(store #{pt} %#{r} (const #{pt} 0))"]
+  end
+  if pt.start_with?("(ptr ")
+    return ["(store #{pt} #{addr} (null #{pt}))"] if offset == 0
+    r = "cz#{regs[0]}"
+    regs[0] += 1
+    return ["(let %#{r} (ptr #{pt}) (offset #{addr} #{offset}))", "(store #{pt} %#{r} (null #{pt}))"]
+  end
+  if ty.strip.start_with?("&") && type_size_align(ty, types) == [16, 8]
+    # a fat pointer (&[T], &str, &dyn Trait): its pointer, then its length
+    out = []
+    if offset == 0
+      out << "(store (ptr unsigned_char) #{addr} (null (ptr unsigned_char)))"
+    else
+      r = "cz#{regs[0]}"
+      regs[0] += 1
+      out << "(let %#{r} (ptr unsigned_char) (offset #{addr} #{offset}))"
+      out << "(store (ptr unsigned_char) %#{r} (null (ptr unsigned_char)))"
+    end
+    l = "cz#{regs[0]}"
+    regs[0] += 1
+    out << "(let %#{l} (ptr unsigned_long) (offset #{addr} #{offset + 8}))"
+    out << "(store unsigned_long %#{l} (const unsigned_long 0))"
+    return out
+  end
+  return nil unless types.key?(ty)
+
+  out = []
+  types[ty][:fields].each do |f|
+    next if f[:off].nil?
+    field = clear_stores(addr, f[:type], types, offset: offset + f[:off], regs: regs, depth: depth + 1)
+    return nil if field.nil?
+    out.concat(field)
+  end
+  out
+end
+
 def rust_type_to_pathb(ty, types)
   ty = ty.strip
   case ty
@@ -2898,18 +2950,17 @@ functions.each do |fn|
   dfidx.each do |d|
     stmts << "(store bool $\"df#{d}\" (const bool #{dfinit.fetch(d, 0) != 0 ? 1 : 0}))"
   end
+  clear_regs = [0]   # the next number of clear_stores' temporary registers, unique over the function
   locals.each do |n, t|
     sz, _ = type_size_align(t, types)
     next if sz == 0 || sz > 1024
     # A zero-fill takes the address of the slot and blocks SSA promotion.
     # Keep scalar initializers typed so dead stores and loop spills disappear.
-    pt = rust_type_to_pathb(t, types)
-    if pt.start_with?("(ptr ")
-      stmts << "(store #{pt} $\"#{n}\" (null #{pt}))"
-    elsif pt.start_with?("(") || pt == "void"
+    stores = clear_stores("$\"#{n}\"", t, types, regs: clear_regs)
+    if stores.nil?
       stmts << "(zero-fill #{sz} $\"#{n}\")"
     else
-      stmts << "(store #{pt} $\"#{n}\" (const #{pt} 0))"
+      stmts.concat(stores)
     end
   end unless $borrow
   $loan_n = 0
