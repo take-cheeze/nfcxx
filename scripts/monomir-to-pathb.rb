@@ -143,6 +143,17 @@ def clear_stores(addr, ty, types, offset: 0, regs: nil, depth: 0)
     out << "(store unsigned_long %#{l} (const unsigned_long 0))"
     return out
   end
+  # An array of a known length: each element at its offset.
+  if (ap = array_parts(ty)) && ap[1]
+    es, _ = type_size_align(ap[0], types)
+    out = []
+    ap[1].to_i.times do |i|
+      elem = clear_stores(addr, ap[0], types, offset: offset + i * es, regs: regs, depth: depth + 1)
+      return nil if elem.nil?
+      out.concat(elem)
+    end
+    return out
+  end
   return nil unless types.key?(ty)
 
   out = []
