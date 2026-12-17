@@ -4308,8 +4308,9 @@ bool sclass_call(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
       in.args[2] != 15 && (in.args[2] >> 4) == 0)
     return true;
   const bool bare = in.op == mrb::OP_SSEND0 || in.args[2] == 0;
-  return (bare || (in.op == mrb::OP_SSEND && (in.args[2] >> 4) == 0 && (in.args[2] & 0x0f) != 15)) &&
-         sh.defined.count(name) == 0 && (name == "private" || name == "public" || name == "protected");
+  return (bare || (in.op == mrb::OP_SSEND && (in.args[2] >> 4) == 0 && (in.args[2] & 0x0f) != 15 &&
+                   sh.defined.count(name) == 0)) &&
+         (name == "private" || name == "public" || name == "protected");
 }
 
 // Whether an instruction reads or acts on self, which a `class << obj` body (and a block it makes) has as the object, not as
@@ -19743,7 +19744,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // private, public or protected in a `class << obj` body (sclass_call): bare sets default visibility, with names
         // sets visibility of singleton methods.
         if (sh.sclass_bodies.count(&irep) != 0 && (name == "private" || name == "public" || name == "protected") &&
-            k == 0 && n != 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+            k == 0 && n != 15 && in.op != mrb::OP_SSENDB && (n == 0 || sh.defined.count(name) == 0)) {
           const int visibility = name == "private" ? 1 : name == "protected" ? 2 : 0;
           if (n == 0) {
             store_int_const(c, "$\"visibility\"", visibility);
