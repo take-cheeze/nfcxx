@@ -26489,7 +26489,7 @@ static __attribute__((noinline)) int protect_run(void (*body)(void *), void *dat
   int previous_protect = protect_n, previous_inspect = inspect_depth, previous_eq = eq_depth;
   int previous_pending = unwind_pending, previous_break = unwind_break;
   MV *previous_home = unwind_home;
-  long previous_errinfo_n;
+  volatile long previous_errinfo_n;
   int previous_arena = gc_arena_n, previous_arena_on = gc_arena_on;
   int failed;
   if (!body) return 0;
