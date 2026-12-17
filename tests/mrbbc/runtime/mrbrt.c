@@ -953,6 +953,14 @@ void mrbbc_pool_stats(size_t *out) {
   }
   out[2] = (size_t)(pool_end - pool_next);
 }
+#else
+/* no conservative pool: nothing to report */
+void mrbbc_pool_stats(size_t *out) { memset(out, 0, 12 * sizeof *out); }
+#endif
+#if !(defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK)
+/* no conservative pool: every program block is malloc's */
+void *mrbbc_pool_native_alloc(size_t n) { (void)n; return NULL; }
+int mrbbc_pool_native_free(void *p) { (void)p; return 0; }
 #endif
 
 
