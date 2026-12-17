@@ -1842,7 +1842,7 @@ eight effects files, `-j 2 -t 900`, the 90 first-party files that finished befor
 checked 4784 -> 4275 (the functions with a contract are no longer walked), 0 errors before and after, no check exit 1, 2 or crash, every
 file keeps its exit status (75 exit 3, 8 exit 0), and no file gained a refusal. (Before the review fixes the drop was 59: `erase(iterator)` and the offset-tolerant algorithms were accepted.) Most of the census's top callees are left (above); the drop is
 `std::forward`/`std::move` of first-party structs and the `std::unique_ptr` moves. `tests/pathb-borrow/run.sh` passes
-1792, `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh` pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the
+1797, `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh` pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the
 same stdout, stderr and status as CRuby (the other is the `no_such_file.ir` stderr difference).
 
 **Not added, and why.** The big groups of the census are left on purpose: the free `std::copy`/`__copy_move*`/`uninitialized_copy` family and
