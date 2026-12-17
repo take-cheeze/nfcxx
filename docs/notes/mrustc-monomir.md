@@ -7,11 +7,54 @@ functions link against mrustc's gcc-built objects. With `MRUSTC_MONOMIR_OWN=1` e
 translated (static), so the standard library code the program reaches runs through QBE too. The [C route](mrustc-frontend.md) documents the earlier cproc pipeline.
 
 Run `scripts/setup-mrustc.sh` to build Rust 1.90.0. Setup replays the changes from
-`take-cheeze/mrustc` at `6c360afd` on `thepowersgang/mrustc` at `a183c7b4`. It verifies the resulting
-Git tree before checkout. This keeps the fork's scope markers for borrow checking and adds support
+`take-cheeze/mrustc` at `6c360afd` on `thepowersgang/mrustc` at `a183c7b4`. It then applies the inline metadata and
+field layout changes through `faadb37e` and the local `scripts/mrustc-inline.patch`. It verifies the
+resulting Git tree before checkout. This keeps the fork's scope markers for borrow checking and adds support
 for bounds such as `Iterator<Item = impl AsRef<[u8]>>`. The compiler and library must be rebuilt
 together because upstream changed how it serializes MIR string literals. To use another build, set
 `MRUSTC` to its compiler and `MRUSTC_STD` to its matching `output-1.90.0` directory.
+
+### Iterator loops
+
+After monomorphisation the inliner considers small functions with up to 20 blocks and a budget of
+56 statements. Intrinsics and direct calls whose continuation diverges do not add to that cost.
+One other direct call may cost 12 statements if a conditional branch can skip it and rejoin at its
+continuation. This lets a vector push inline while growth stays out of line. A visible
+`#[inline(never)]` prevents post-monomorphisation expansion. Only the monomir backend requests the
+extra field records, since the C backend already defines those types.
+
+Before lowering to Path B, `scripts/monomir-scalarize.rb` recognizes a two-arm enum whose constructors
+flow straight to a move and switch. The move can be shared or repeated on both incoming edges.
+For a single integer or shared integer reference with simple reads, each constructor transfers
+control directly to its arm. The payload stays in a scalar local. Reference drops are preserved.
+Other uses, including address escapes, keep the aggregate.
+
+For functions with up to 256 blocks, the lowerer can defer a local's initial clear to its first
+use block. It checks that the block cannot execute twice and that all other uses follow it through
+unique incoming edges. This keeps clears of panic-only buffers off successful paths. An integer
+array whose first use at the clear site is a complete literal of other locals or arguments needs
+no initial clear. The same holds for an integer transmuted into a full array of equal size.
+For enums with a direct tag at offset zero and no drop glue, the lowerer follows all paths up to
+the first use. It omits the initial clear only if every such path starts with a full constructor
+or a copy of the same type. Borrow checking uses the original MIR.
+For small aligned locals, one word store writes the little-endian tag and zeroes its padding.
+When a record copied from a distinct local starts at byte eight, only the complete words it
+overwrites can skip clearing. Partial words and unused variant space still get cleared.
+
+When the only borrow of an integer occurs after a loop, the lowerer can keep the value in SSA
+until the borrow. It checks that no subsequent path reads the original local or repeats the borrow.
+For straight-line code it also folds an indexed array of consecutive unsigned words into an addition
+when a remainder proves the index is in bounds. This leaves the enclosing function's inlining
+policy unchanged.
+
+For aggregate results the lowerer combines adjacent full-size copies through the private return
+temporary. When the source is a matching write-only local with no escaping address, the function
+can construct the value directly in its result buffer.
+
+Run `ruby tests/mrustc/check-scalarize.rb` to check the rewrite and its fallback cases.
+Run `COMPARE_RUSTC=1 tests/mrustc/bench/run.sh` with Linux perf access to compare retired user
+instructions for optimized binaries. Each program runs three times and every result is checked.
+The installed rustc may use a different standard library version.
 
 ### Faster repeat builds
 

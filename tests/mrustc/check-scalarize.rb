@@ -1,0 +1,183 @@
+#!/usr/bin/env ruby
+require_relative "../../scripts/monomir-scalarize"
+
+types = {
+  "Choice" => { tag: true, fields: [{ type: "()" }, { type: "Item" }] },
+  "Item" => { fields: [{ type: "u64" }] }
+}
+body = <<~MIR.gsub(/^  /, "\t").gsub(/^/, "\t")
+    let var0: Choice;
+    let var1: Choice;
+    let var2: u64;
+    let var3: &mut Range;
+    let var4: u64;
+    0: {
+      IF arg0 goto 1 else 2
+    }
+    1: {
+      ASSIGN var2 = 42 u64;
+      ASSIGN var0 = ENUM Choice 1 { var2, };
+      GOTO 3
+    }
+    2: {
+      ASSIGN var0 = ENUM Choice 0 { };
+      GOTO 3
+    }
+    3: {
+      DROP var3;
+      ASSIGN var1 = =var0;
+      SWITCH var1 { 4, 5 }
+    }
+    4: {
+      RETURN
+    }
+    5: {
+      ASSIGN var4 = =var1@1 .0;
+      RETURN
+    }
+MIR
+out = MonomirScalarize.scalarize_enums(body, types)
+abort "aggregate left in loop" if out.match?(/ENUM|SWITCH|@1/)
+abort "payload lost" unless out.include?("ASSIGN var1 = =var2;") && out.include?("ASSIGN var4 = =var1;")
+%w[4 5].each do |arm|
+  abort "missing direct edge" unless out.include?("DROP var3;\n\t\tGOTO #{arm}\n")
+end
+
+# An escape, intervening read, or nontrivial drop prevents threading.
+[body.sub("=var1@1 .0", "&var1"),
+ body.sub("GOTO 3", "ASSIGN var4 = =var1@1 .0;\n\t\tGOTO 3"),
+ body.sub("&mut Range", "Guard"),
+ body.sub("=var1@1 .0", "=var1")].each do |unsafe|
+  abort "unsafe scalar replacement" unless MonomirScalarize.scalarize_enums(unsafe, types) == unsafe
+end
+puts "ok   enum scalar replacement"
+
+# For slice iteration the copy occurs on each incoming edge and the
+# payload is a reference. The dereference must survive scalar replacement.
+edges = body.sub("let var2: u64", "let var2: &u64")
+            .sub("var2 = 42 u64", "var2 = &arg1")
+            .sub("=var1@1 .0", "=(*var1@1 .0)")
+            .sub("\t\tDROP var3;\n\t\tASSIGN var1 = =var0;\n", "")
+            .gsub("GOTO 3", "DROP var3;\n\t\tASSIGN var1 = =var0;\n\t\tGOTO 3")
+refs = types.merge("Item" => { fields: [{ type: "&u64" }] })
+out = MonomirScalarize.scalarize_enums(edges, refs)
+abort "reference copy left" if out.match?(/ENUM|SWITCH|@1/)
+abort "reference read lost" unless out.include?("let var1: &u64;") && out.include?("=(*var1);")
+abort "edge drops lost" unless out.scan("DROP var3;").size == 2
+unsafe = edges.sub("DROP var3;", "DROP var4;")
+abort "moved across drop" unless MonomirScalarize.scalarize_enums(unsafe, refs) == unsafe
+puts "ok   slice iteration"
+
+blocks = {
+  "0" => "IF arg0 goto 1 else 3",
+  "1" => "ASSIGN var1 = 1 u64;\nGOTO 2",
+  "2" => "CALL var2 = panic(var1, ) goto 4 else 4",
+  "3" => "ASSIGN var3 = 1 u64;\nIF arg1 goto 3 else 4",
+  "4" => "DROP var3;\nRETURN"
+}
+sites = MonomirScalarize.clear_sites(blocks)
+abort "wrong clear sites" unless sites == { "var1" => "1", "var2" => "2" }
+[
+  blocks.merge("0" => "ASSIGN var5 = &var1;\nIF arg0 goto 1 else 3"),
+  blocks.merge("3" => "GOTO 2"),
+  blocks.merge("3" => "UNKNOWN"),
+  blocks.merge("4" => "GOTO 1")
+].each do |cfg|
+  abort "unsafe deferred clear" if MonomirScalarize.clear_sites(cfg).key?("var1")
+end
+puts "ok   deferred local initialization"
+
+literal = "ASSIGN var0 = [ arg0, var1, ];\nRETURN"
+abort "dead array clear kept" unless MonomirScalarize.full_array_write?(literal, "var0", "[u64; 2]")
+[literal.sub("var1", "var0"), literal.sub("var1, ", ""), "ASSIGN var2 = &var0;\n#{literal}"].each do |text|
+  abort "live array clear lost" if MonomirScalarize.full_array_write?(text, "var0", "[u64; 2]")
+end
+puts "ok   full array initialization"
+
+linear = <<~MIR.gsub(/^  /, "\t").gsub(/^/, "\t")
+  let var0: [u64; 2];
+  let var1: u64;
+  let var2: usize;
+  0: {
+    ASSIGN var1 = BINOP arg0 + 1 u64;
+    ASSIGN var0 = [ arg0, var1, ];
+    ASSIGN var2 = BINOP arg1 % 2 usize;
+    ASSIGN RETURN = =var0[var2];
+    RETURN
+  }
+MIR
+args = %w[u64 usize]
+folded = MonomirScalarize.fold_linear_arrays(linear, args)
+abort "array not folded" unless folded.include?("RETURN = BINOP arg0 + var2;") && !folded.include?("var0")
+[linear.sub("% 2", "% 3"), linear.sub("+ 1", "+ 7"),
+ linear.sub("RETURN = =", "RETURN = &"), linear.sub("arg0, var1", "var1, arg0")].each do |other|
+  abort "unsafe array fold" unless MonomirScalarize.fold_linear_arrays(other, args) == other
+end
+puts "ok   bounded linear array"
+
+def spill(cfg)
+  locals = [["var0", "u64"], ["var1", "&u64"]]
+  MonomirScalarize.spill_final_borrows(cfg, locals, MonomirScalarize.successors_for(cfg))
+  cfg
+end
+borrow = "\t\tASSIGN var1 = &var0;\n"
+loop_cfg = { "0" => "IF arg0 goto 0 else 1", "1" => borrow + "GOTO 2", "2" => "RETURN" }
+abort "final borrow not split" unless spill(loop_cfg.dup)["1"].include?("ASSIGN var2 = =var0;")
+[loop_cfg.merge("2" => "GOTO 1"), loop_cfg.merge("2" => "ASSIGN RETURN = =var0;\nRETURN"),
+ loop_cfg.merge("0" => borrow + "GOTO 1")].each do |cfg|
+  abort "unsafe spill" unless spill(cfg.dup) == cfg
+end
+puts "ok   final shared borrow"
+
+copy = ['(copy 32 $"retval" $"var2")', '(copy 32 %0 $"retval")', '(return)']
+result = "\tlet var2: Entry;\n\t\tASSIGN var2 = ENUM Entry 0 { var1, };\n\t\tASSIGN RETURN = =var2;\n"
+write = '(store unsigned_char $"var2" (const unsigned_char 0))'
+ir = [write] + copy
+MonomirScalarize.forward_return(ir, 32, result, "Entry")
+abort "return buffer not forwarded" unless ir == [write.sub('$"var2"', "%0"), "(return)"]
+ir = [write] + copy
+MonomirScalarize.forward_return(ir, 32, result + "\t\tASSIGN var3 = &var2;\n", "Entry")
+abort "escaped source forwarded" unless ir == [write, '(copy 32 %0 $"var2")', "(return)"]
+ir = copy.dup.insert(1, "(label \"1\")")
+MonomirScalarize.forward_return(ir, 32, result, "Entry")
+abort "cross-block return forwarded" unless ir.size == 4
+puts "ok   return buffers"
+
+enum_types = { "E" => { fields: [{ off: 0 }], tag: { field: 0, sub: "", arms: [{ val: '"\\x00"' }] } } }
+enum_locals = [["var0", "E"], ["var1", "E"]]
+cfg = {
+  "0" => "IF arg0 goto 1 else 2",
+  "1" => "ASSIGN var0 = ENUM E 0 { };\nGOTO 3",
+  "2" => "DROP var0 IF df0;\nASSIGN var0 = =var1;\nGOTO 3",
+  "3" => "ASSIGN RETURN = =var0;\nRETURN"
+}
+dead = lambda do |blocks, types|
+  succ = MonomirScalarize.successors_for(blocks)
+  MonomirScalarize.overwritten_enums(blocks, succ, enum_locals, types).keys
+end
+abort "missed branch writes" unless dead.call(cfg, enum_types) == ["var0"]
+["GOTO 3", "ASSIGN var0 = =var0;\nGOTO 3", "ASSIGN var2 = &var0;\nGOTO 3"].each do |other|
+  abort "unsafe enum clear removal" unless dead.call(cfg.merge("2" => other), enum_types).empty?
+end
+with_drop = { "E" => enum_types["E"].merge(drop: "drop_entry") }
+abort "ignored drop glue" unless dead.call(cfg, with_drop).empty?
+niche = { "E" => enum_types["E"].merge(tag: enum_types["E"][:tag].merge(arms: [{ val: "*" }])) }
+abort "ignored niche" unless dead.call(cfg, niche).empty?
+puts "ok   tagged local initialization"
+
+cast = 'CALL var0 = "transmute"<u64,[u8; 8],>(arg1, ) goto 1 else 2'
+abort "missed full transmute" unless MonomirScalarize.full_array_write?(cast, "var0", "[u8; 8]")
+abort "wrong transmute width" if MonomirScalarize.full_array_write?(cast.sub("u64", "u32"), "var0", "[u8; 8]")
+puts "ok   array transmute"
+
+entry = { fields: [{ type: "Variant", off: 0 }] }
+layout = { "Variant" => { fields: [{ type: "Payload", off: 8 }] }, "Payload" => { size: 19 } }
+start = lambda do |args|
+  MonomirScalarize.enum_clear_start(entry, 0, args, "var0", [["var1", "Payload"]], layout)
+end
+abort "partial payload word skipped" unless start.call(["var1"]) == 24
+abort "self copy" unless start.call(["var0"]) == 8
+abort "multiple operands" unless start.call(["var1", "var2"]) == 8
+layout["Variant"][:fields][0][:off] = 16
+abort "gap before payload" unless start.call(["var1"]) == 8
+puts "ok   enum payload clears"

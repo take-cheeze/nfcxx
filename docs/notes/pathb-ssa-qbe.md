@@ -17,6 +17,11 @@ with the interpreter. Cases the emitter or the interpreter does not cover are re
   integers and pointers.
 - Operations: `wadd`, `wsub`, `wmul`, `wneg`, `and`, `or`, `xor`; comparisons `eq ne lt.s lt.u le.s le.u`; integer
   conversions (`iconv`); `load` and `store` of scalar objects; `phi`, `br`, `condbr`, `ret`, `unreachable` (as `hlt`).
+- On 64-bit targets, an unsigned byte or halfword load used by a widening conversion can
+  extend directly to a long. Word consumers use the low 32 bits of the same register.
+- On 64-bit targets, copies of 8, 16, 24 or 32 bytes use explicit word loads and stores. This
+  lets QBE forward loads before it lowers `blit`. All loads precede the first store so an overlapping
+  destination cannot change a later read. The same rule applies to aggregate call results.
 - Objects: a slot that the converter did not promote is allocated on the stack at entry (`alloc4`/`alloc8`). Address
   operands are `$slot`; a parameter `%k` is `%pk`; a register `%N` is `%vN`.
 - `switch`: a chain of `jnz` tests (QBE has no switch). The first test is in the switch block; each later test has its

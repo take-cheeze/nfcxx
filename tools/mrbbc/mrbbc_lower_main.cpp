@@ -218,6 +218,8 @@ int main(int argc, char **argv) {
       options.no_ic = true;
     } else if (arg.rfind("--call-error-bytes=", 0) == 0) {
       options.call_error_bytes = std::stoi(arg.substr(19));
+    } else if (arg == "--gc-split") {
+      options.gc_split = true;
     } else if (arg.rfind("--max-depth=", 0) == 0) {
       options.max_depth = std::stol(arg.substr(12));
     } else if (arg == "--rc-counts") {
