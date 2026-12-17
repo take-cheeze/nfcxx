@@ -2786,7 +2786,7 @@ reference parameter or a field. These need a contract for what every override in
 the ones this module has.
 
 The census's largest group of these refusals, `Callable::min_arity` calling the virtual `arity()` in each `FnCallable<...>` of
-`nfcpoly.hpp` (15 of 38 in the first-party files checked, 12 more functions of `nfcpoly_sql.cpp` once resolved), was a class that
+`nfcpoly.hpp` (the largest group among the first-party refusals of this kind; 12 more functions of `nfcpoly_sql.cpp` verify once it is resolved), was a class that
 nothing derives from: it is now `final`, which the front end devirtualizes. Marking a leaf class `final` is the source-level fix
 for a virtual call on an open class. `tests/pathb-borrow/indirect/ir/*.ir` are frozen lowerings of five fixtures, so that the
 bc2cpp world (`tests/bc2cpp/run_pathb_borrowck.sh`) runs the resolution compiled as well.
