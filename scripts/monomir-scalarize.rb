@@ -3,6 +3,20 @@
 module MonomirScalarize
   module_function
 
+  # The first word holds the tag and padding. A single record copied
+  # from a different local can cover more complete words immediately
+  # after it. Keep clears for partial words and inactive variant space.
+  def enum_clear_start(info, idx, vals, dst, locals, types)
+    return 8 unless vals.size == 1 && vals.first != dst && vals.first.match?(/\Avar\d+\z/)
+    arm = info[:fields][idx]
+    return 8 unless arm && arm[:off] == 0
+    variant = types[arm[:type]]
+    field = variant && variant[:fields][0]
+    return 8 unless field && field[:off] == 8 && locals.assoc(vals.first)&.last == field[:type]
+    size = types.dig(field[:type], :size)
+    size ? 8 + (size / 8) * 8 : 8
+  end
+
   def successors_for(blocks)
     return {} unless blocks.size.between?(2, 256) && blocks.key?("0")
 

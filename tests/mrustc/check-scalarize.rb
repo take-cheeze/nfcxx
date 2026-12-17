@@ -169,3 +169,15 @@ cast = 'CALL var0 = "transmute"<u64,[u8; 8],>(arg1, ) goto 1 else 2'
 abort "missed full transmute" unless MonomirScalarize.full_array_write?(cast, "var0", "[u8; 8]")
 abort "wrong transmute width" if MonomirScalarize.full_array_write?(cast.sub("u64", "u32"), "var0", "[u8; 8]")
 puts "ok   array transmute"
+
+entry = { fields: [{ type: "Variant", off: 0 }] }
+layout = { "Variant" => { fields: [{ type: "Payload", off: 8 }] }, "Payload" => { size: 19 } }
+start = lambda do |args|
+  MonomirScalarize.enum_clear_start(entry, 0, args, "var0", [["var1", "Payload"]], layout)
+end
+abort "partial payload word skipped" unless start.call(["var1"]) == 24
+abort "self copy" unless start.call(["var0"]) == 8
+abort "multiple operands" unless start.call(["var1", "var2"]) == 8
+layout["Variant"][:fields][0][:off] = 16
+abort "gap before payload" unless start.call(["var1"]) == 8
+puts "ok   enum payload clears"

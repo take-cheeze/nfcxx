@@ -604,6 +604,8 @@ module Qbe
       @zeroed = {}     # a local slot that a bit-field access reads before any store: zeroed (see zero_slot_once)
       @temps = 0
       @types = {}
+      @narrow_loads = {}
+      @wide_loads = {}
       @params_set = {}
       @f16_params = [] # the numbers of the _Float16 parameters (they arrive in an SSE register)
       @slot = {}
@@ -1247,6 +1249,16 @@ end
 
     def note_type(item)
       @types[item[1]] = item[2] if %w[let phi].include?(head(item))
+      return unless head(item) == "let" && !Qbe.ptr32
+
+      _, r, t, rv = item
+      # A byte/halfword load can extend directly to a long. QBE also
+      # accepts the low word of that long at any original word uses.
+      if head(rv) == "load" && t == rv[1] && %w[unsigned_char unsigned_short].include?(t)
+        @narrow_loads[r] = true
+      elsif head(rv) == "iconv" && Qbe.cls(t) == "l"
+        @wide_loads[rv[2]] = true
+      end
     end
 
     # The location a failed check reports: the file (its data name, see Qbe.ubfile_data) and the line of the last
@@ -2404,6 +2416,7 @@ end
           @lines << "  #{raw} =w loadub #{a}"
           @lines << "  #{dst} =w cnew #{raw}, 0"
         else
+          c = "l" if @wide_loads[r] && @narrow_loads[r]
           @lines << "  #{dst} =#{c} #{Qbe.load_op(rv[1])} #{a}"
         end
       when "const", "null", nil
@@ -2442,7 +2455,9 @@ end
         end
         return
       end
-      if dc == "l" && sc == "w"
+      if dc == "l" && @wide_loads[x] && @narrow_loads[x]
+        @lines << "  #{dst} =l copy #{xo}"
+      elsif dc == "l" && sc == "w"
         @lines << "  #{dst} =l #{Qbe.signed?(src) ? 'extsw' : 'extuw'} #{xo}"
       elsif dc == "w" && sc == "l" && t != "bool" && !Qbe::EXT.key?(t)
         @lines << "  #{dst} =w copy #{xo}"
