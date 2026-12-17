@@ -1569,6 +1569,100 @@ bound". `(byval-deep T)` would check the caller's side only (the pointers a valu
 not choose it, and choosing it for a view would need the body to be proven to stay within the view's length, which is the same missing
 analysis. Not changed: a `byval-deep` view argument would report a stale view at the call but accept a body that reads past the length.
 
+### Library contracts, fourth batch (`tests/pathb-borrow/library4/`)
+
+The broad census (21.5k refusals, 20k "calls require lifetime/effect contracts") named the libstdc++ internals below as the callees
+most often without a contract. Each is a function of a system header, so a declared contract is trusted and its body is neither
+checked nor walked: what only it reaches leaves the census too (the refused count of a file drops with it). Every contract has a
+positive test and a must-reject mutation in `tests/pathb-borrow/library4/` (`// EXIT:`/`// DIAG:` in the `.cpp` files, `NAME.expect`
+for the toy `.ir` modules, whose `(system)` functions take the real contracts from the effects files).
+
+**Two template modes and one relaxed range rule** (the checker only: `system-effects` is never seen by the QBE emitter):
+
+- `addr` names its pointee `void` when the parameter points to a union (`std::_Any_data`) or to a struct the module has no layout for
+  (an empty CRTP base): it needs no `(borrow-layout ...)`. A struct with a layout keeps its type, as before (`vector::begin()`'s
+  `(owned 1 ...)` source needs it). The function takes the object's address only.
+- `heap` is the argument of `operator delete` for any pointee: external memory, or memory a place owns under an exclusive loan (a
+  vector's element, a node), or null; a local is refused (`external-only call argument may name local storage`). It is what
+  `std::destroy_at`, `std::_Destroy`, construction into raw storage, the vector's storage functions and the shared control block's
+  count operations take. A reference to an element that is live while the element is destroyed is `loan-conflict`
+  (`destroy_element_conflict.cpp`).
+- `ccopy` and `cmove` (after a `heap` argument) are `copy` and `move` for a constructor's argument: it is accepted when it is a
+  scalar that is not a pointer (whatever is built from it, it holds no address), or a value of the type being built (the pointee of
+  the `heap` argument: a `std::string`, a plain struct, or a pointer that is external or null). A `std::string_view` built from a
+  `std::string` keeps its address, so the template gives it no contract: the call is refused.
+- `(returns (from-arg K 0 KIND))` over an `(addr void)` source (an opaque object) no longer needs the result's pointee to have a
+  layout or to fit in the source: the source has no extent. The three parsers (the checker, `scripts/pathb-qbe-emit.rb`, its oracle)
+  were changed alike. The result is a pointer into the object's own bytes, which are untracked.
+
+**std::function's storage** (`pathb-containers.effects`): `_Any_data::_M_access()` and `_M_access<T>()` (const and not) return the
+address of the storage inside the object (`from-arg 0 0`, so a use after the `std::function` ends is `use-after-scope`,
+`any_data_dangle.ir`); a store of a pointer that is not external into it is refused, so no local address gets in (the argument the
+`std::function` contracts rest on). `_Base_manager<F>::_M_get_pointer` returns the functor the same way, `~_Function_base` takes the
+object exclusively (an uninitialized one is an error, `function_base_uninit.ir`), and `type_info::name()`/`operator==` read constant,
+external objects. Still refused: `_M_init_functor`, `_M_create`, `_M_manager` and the constructor from a callable, because a lambda
+may capture a local by reference and the object keeps it (the reason the constructor has no contract).
+
+**Destroy and construct** (`std::destroy_at`, `std::_Destroy` in its one, two and allocator forms, `_Destroy_aux<false>::__destroy`,
+`allocator_traits::construct`, `std::_Construct`): `heap` for the object or range, `addr` for the end of a range and the empty
+allocator, `ccopy`/`cmove`/nothing for what is built. A local object is refused. `std::construct_at` is not described: its result
+type is `decltype(...)` and it is only reached from constexpr paths.
+
+**Vector storage** (`_Vector_base`): the destructor takes the object, `_M_allocate` returns external memory (or null),
+`_M_deallocate` takes a pointer to storage the vector owns (`heap`), and the relocation functions (`vector::_S_relocate`,
+`std::__relocate_a`, `__relocate_a_1`, `__relocate_object_a`) move the elements of a range into raw storage and destroy the sources
+(`heap addr heap addr`, result external). Relocation is sound for any element type, since nothing enters the vector that was not in it
+(`storage_ok.ir`; a destination that is a local is refused, `relocate_local_refused.ir`).
+
+**Raw node storage and std::optional** (`pathb-containers.effects`): `__aligned_membuf<T>`/`__aligned_buffer<T>::_M_addr()` and
+`_M_ptr()`, `_Rb_tree_node<V>::_M_valptr()` and `_Rb_tree::_S_key(node)` return the address of the value inside the object
+(`from-arg 0 0`, and `0 32` for the tree node, whose value follows the 32-byte `_Rb_tree_node_base`, so the range must fit the node's
+layout; a use after the node ended is `inactive-loan`, `node_valptr_dangle.ir`). `_Optional_base_impl::_M_is_engaged()` reads the flag
+through the empty CRTP base (address only: a pointer to an optional that ended is `use-after-scope`, `optional_dead_flag.cpp`),
+`_M_get()` of the base and of `_Optional_payload_base` is the address of the payload, and the payload's default constructor
+initializes the struct. Not described: the payload's `_M_construct`, `_M_reset` and `_M_destroy` and the destructor chain, which
+destroy a value that may hold a local address; a local `std::optional<std::string>` is therefore still refused where it ends
+(its destructor reaches `std::destroy_at` of a field of the object, which `heap` refuses).
+
+**std::shared_ptr** (`pathb-containers.effects`, `shared_ptr_ok.cpp`): `__shared_count` (default, copy and move constructors, copy
+assignment, destructor, and the one from a pointer, whose pointer must be external: `shared_ptr<int> p(&local)` is refused,
+`shared_ptr_local_refused.cpp`), `_Sp_counted_base::_M_release`, `_M_add_ref_copy`, `_M_release_last_use(_cold)`, `_M_destroy` (the
+control block is `heap`), `_Sp_counted_ptr` and `_Sp_counted_ptr_inplace` disposal, and `__shared_ptr`/`__shared_ptr_access`
+`get`, `operator->`, `operator*`, `operator bool`, `use_count`, `reset` and the constructor from a pointer. The managed object is
+external memory, as for `unique_ptr::get`: a use after the last owner ends is not detected. A pointer to a `shared_ptr` that ended is
+`use-after-scope` at `reset()` (`shared_ptr_dead_conflict.cpp`). `std::make_shared` is not described (the allocator tag and the
+in-place constructor take the arguments by forwarding reference).
+
+**Atomics** (`pathb-libc.effects`, `atomic_counter_ok.cpp`): `__atomic_fetch_add_4/8`, `__atomic_fetch_sub_4`, `__atomic_load_4/8`,
+`__atomic_store_4` and libstdc++'s `__exchange_and_add`, `__atomic_add` and their `_dispatch` forms take the counter as `(external
+void)`: external memory (a global, a heap object) or memory a place owns, exclusively, so a stale pointer into a vector's elements is
+`loan-conflict` (`atomic_stale_element.cpp`) and a local atomic is refused (`atomic_local_refused.cpp`). The dispatch forms read the
+global thread flag, so they are open.
+
+**Streams** (`pathb-stdio.effects`, `stringstream_ok.cpp`): the sub-objects every stream is built from (`std::locale`, `ios_base`,
+`basic_ios<char>`, `basic_streambuf<char>`: constructors initialize, destructors take the object) and `std::stringstream` (constructors,
+destructor, `str()`, `str(s)`), as `ostringstream` and `istringstream` have. A stringstream that ended is `use-after-scope` at `str()`
+(`stringstream_dead.cpp`).
+
+**Not added, and why.** `_M_realloc_insert`, `_M_range_initialize`, `__uninitialized_copy_a`, `std::uninitialized_copy` and
+`__do_uninit_copy`: they copy values from the arguments into the vector, so a contract is sound only when the kept values hold no local
+address, which the template can state for scalars, strings and plain structs (the entry points `push_back`, `emplace_back` and
+`insert` already do) but not for the element types that remain (a struct with a `std::vector` or a pointer member, a `std::variant`):
+the same refusal would just move down one level. The ranges of the iterator constructors (`vector(first, last)`) also need the source's
+element type to be the destination's (a `std::string_view` built from a `std::string` keeps its address). `std::make_shared`,
+`_M_init_functor`/`_M_create`/`_M_manager` (above), `std::forward<T>` of a struct with no layout (no range to name), and the string
+internals (`_M_mutate`, `_S_copy`, `char_traits::copy/move`, `_M_check`) are left.
+
+Census (`scripts/pathb-borrowck-census.sh`, the gate view with the eight effects files, `-t 900`): 43 first-party files, 25 chosen for
+using `std::function`, `std::optional`, `std::shared_ptr`, `std::map`, string streams or `std::vector` of non-trivial elements and
+18 more taken from the smaller files. Refused functions: 1763 -> 1011 and 1253 -> 995 (3016 -> 2006 in all; the largest drops are
+`tools/gc7000/check.cpp` 37 -> 2, `etna.cpp` 37 -> 2, `tools/phpfe/nfcast/nfcast_php_main.cpp` 37 -> 2, `tools/gc7000/main.cpp` 47 -> 8,
+`lib/ast/rb/nfcast_rb_main.cpp` 48 -> 13, `tools/cpython/cpy_marshal.cpp` 86 -> 33). The checked count falls too (4894 -> 3647) because
+the functions with a contract are no longer walked; no file gained a refusal. 0 errors, every file exits 3 (a refusal), no exit 2 and
+no crash, before and after. The 20k "calls require contracts" refusals of the whole tree are dominated by the callers of the
+callees left above (a vector of a struct with a pointer or `std::variant` member, `emplace` into a map, `make_shared`, a lambda
+stored in a `std::function`), so the contracts here remove the library internals from the count but not those entry points.
+
 ### Heap allocation (`scripts/pathb-heap.effects`)
 
 The global `operator new` forms return external memory, and the `operator delete` forms take it:

@@ -180,3 +180,31 @@
 (call-effects "_ZNKSt19istreambuf_iteratorIcSt11char_traitsIcEE5equalERKS2_" (returns bool (uses 0 0) (uses 1 0)) (may-throw) (noescape) (closed) (args (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE")) (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))
 (call-effects "_ZSteqIcSt11char_traitsIcEEbRKSt19istreambuf_iteratorIT_T0_ES7_" (returns bool (uses 0 0) (uses 1 0)) (may-throw) (noescape) (closed) (args (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE")) (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))
 (call-effects "_ZStneIcSt11char_traitsIcEEbRKSt19istreambuf_iteratorIT_T0_ES7_" (returns bool (uses 0 0) (uses 1 0)) (may-throw) (noescape) (closed) (args (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE")) (read (struct "_ZSt19istreambuf_iteratorIcSt11char_traitsIcEE"))))
+; The sub-objects every stream above is built from (libstdc++.so): std::locale (one pointer to a shared, reference counted
+; implementation), ios_base, basic_ios and basic_streambuf. Each constructor initializes the whole object and each destructor takes it
+; exclusively; the locale ones touch the shared implementation's count, global memory that holds no local address (open). The
+; constructors of ios_base and basic_streambuf may allocate or register nothing that throws, as the stream constructors that call them
+; are themselves contracted may-throw.
+(call-effects "_ZNSt6localeC1Ev" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt6locale"))))
+(call-effects "_ZNSt6localeD1Ev" (returns void) (nothrow) (noescape) (open) (args (write (struct "_ZSt6locale"))))
+(call-effects "_ZNSt8ios_baseC2Ev" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt8ios_base"))))
+(call-effects "_ZNSt8ios_baseD2Ev" (returns void) (nothrow) (noescape) (open) (args (write (struct "_ZSt8ios_base"))))
+(call-effects "_ZNSt9basic_iosIcSt11char_traitsIcEEC1Ev" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt9basic_iosIcSt11char_traitsIcEE"))))
+(call-effects "_ZNSt9basic_iosIcSt11char_traitsIcEEC2Ev" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt9basic_iosIcSt11char_traitsIcEE"))))
+(call-effects "_ZNSt9basic_iosIcSt11char_traitsIcEED1Ev" (returns void) (nothrow) (noescape) (open) (args (write (struct "_ZSt9basic_iosIcSt11char_traitsIcEE"))))
+(call-effects "_ZNSt9basic_iosIcSt11char_traitsIcEED2Ev" (returns void) (nothrow) (noescape) (open) (args (write (struct "_ZSt9basic_iosIcSt11char_traitsIcEE"))))
+(call-effects "_ZNSt15basic_streambufIcSt11char_traitsIcEEC1Ev" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt15basic_streambufIcSt11char_traitsIcEE"))))
+(call-effects "_ZNSt15basic_streambufIcSt11char_traitsIcEEC2Ev" (returns void) (nothrow) (noescape) (open) (args (init (struct "_ZSt15basic_streambufIcSt11char_traitsIcEE"))))
+(call-effects "_ZNSt15basic_streambufIcSt11char_traitsIcEED1Ev" (returns void) (nothrow) (noescape) (open) (args (write (struct "_ZSt15basic_streambufIcSt11char_traitsIcEE"))))
+(call-effects "_ZNSt15basic_streambufIcSt11char_traitsIcEED2Ev" (returns void) (nothrow) (noescape) (open) (args (write (struct "_ZSt15basic_streambufIcSt11char_traitsIcEE"))))
+; std::stringstream (an istream at offset 0 and an ostream at offset 16, over the same stringbuf, and a virtual basic_ios): the
+; contracts of ostringstream and istringstream above. Its constructors initialize the whole object (a string argument is copied into the
+; buffer), the destructor takes it exclusively, str() reads it into a new string, and str(s) resets the buffer from a copy of s. The
+; inserters and extractors reach the object through its ostream and istream bases, as for those classes.
+(call-effects "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEC1Ev" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEC1ESt13_Ios_Openmode" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE")) (value int)))
+(call-effects "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEC1ERKNS_12basic_stringIcS2_S3_EESt13_Ios_Openmode" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value int)))
+(call-effects "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEED1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNKRSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEE3strEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNKSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEE3strEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEE3strERKNS_12basic_stringIcS2_S3_EE" (returns void) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
