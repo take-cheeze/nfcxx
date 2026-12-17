@@ -166,6 +166,14 @@ def clear_stores(addr, ty, types, offset: 0, regs: nil, depth: 0)
   out
 end
 
+# Clear a small aligned local with word stores instead of spilling live
+# registers around a memset call.
+def clear_words(stmts, addr, sz, types, regs)
+  (0...sz).step(8) do |off|
+    stmts.concat(clear_stores(addr, "u64", types, offset: off, regs: regs))
+  end
+end
+
 # The statements that clear SZ bytes at ADDR of Rust type TY: typed stores where the layout is known
 # (clear_stores), else one zero-fill. A zero-fill takes ADDR's address, which stops QBE from promoting
 # a slot that is only loaded and stored, so the stores are preferred. REGS is the function's register
@@ -2150,8 +2158,15 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
           end
           blen += 1
         end
+        # A short discriminant at offset zero leaves an unaligned tail.
+        # Clear the aligned local before storing its tag, so no memset
+        # call has to spill the live payload registers.
+        local_words = !$borrow && toff == 0 && blen.between?(1, 7) &&
+                      dst_place.match?(/\Avar\d+\z/) && info[:align] >= 8 &&
+                      sz.between?(8, 64) && sz % 8 == 0
+        clear_words(stmts, addr_root, sz, types, clear_regs) if local_words
         stmts << "(store #{fpt} #{taddr} (const #{fpt} #{bval}))"
-        if blen < sz && toff == 0
+        if !local_words && blen < sz && toff == 0
           r = regi; regi += 1
           stmts << "(let %#{r} (ptr unsigned_char) (offset #{addr_root} #{blen}))"
           stmts << "(zero-fill #{sz - blen} %#{r})"
@@ -2844,7 +2859,10 @@ functions.each do |fn|
   end
   body = fn[:body]
   next if leaves && leaves.restore(name, header, body)
-  body = MonomirScalarize.run(body, types) unless $borrow
+  unless $borrow
+    body = MonomirScalarize.fold_linear_arrays(body, params)
+    body = MonomirScalarize.scalarize_enums(body, types)
+  end
   $lit_slots = []
   $cur_ret = ret
   $agg_ret = agg_ret && !big_ret
@@ -2855,6 +2873,16 @@ functions.each do |fn|
   $ret_reg = nil
   locals = []
   body.scan(/^\tlet (.+?): (.+);$/) { |n, t| locals << [n.strip, t.strip] }
+  blocks = {}
+  body.scan(/^\t(\d+): \{\n(.*?)\n\t\}/m) do |num, content|
+    blocks[num] = content
+  end
+  block_nums = body.scan(/^\t(\d+): \{\s*$/).flatten.sort_by(&:to_i)
+
+  unless $borrow
+    successors = MonomirScalarize.successors_for(blocks)
+    MonomirScalarize.spill_final_borrows(blocks, locals, successors)
+  end
   slot_lines = []
   if pathb_ret != "void" || agg_ret
     rsz, ral = type_size_align(ret, types)
@@ -2963,12 +2991,6 @@ functions.each do |fn|
     slot_lines << "(slot \"arg#{i}\" #{pt} #{sz} #{al})"
   end
 
-  blocks = {}
-  body.scan(/^\t(\d+): \{\n(.*?)\n\t\}/m) do |num, content|
-    blocks[num] = content
-  end
-  block_nums = body.scan(/^\t(\d+): \{\s*$/).flatten.sort_by(&:to_i)
-
   regi = 100
   stmts = []
   # A flag starts at its `let dfN = V;` value (1 for a value that may be moved on some paths only).
@@ -2977,7 +2999,7 @@ functions.each do |fn|
     stmts << "(store bool $\"df#{d}\" (const bool #{dfinit.fetch(d, 0) != 0 ? 1 : 0}))"
   end
   clear_regs = [0]   # the next number of clear_stores' temporary registers, unique over the function
-  clear_sites = MonomirScalarize.clear_sites(blocks) unless $borrow
+  clear_sites = MonomirScalarize.clear_sites(blocks, successors) unless $borrow
   deferred_clears = Hash.new { |h, k| h[k] = [] }
   locals.each do |n, t|
     sz, align = type_size_align(t, types)
@@ -2992,9 +3014,7 @@ functions.each do |fn|
     elsif align >= 8 && sz <= 64 && sz % 8 == 0
       # Opaque locals (including formatting arguments on panic paths) still need
       # every byte cleared. Bound the expansion to eight aligned word stores.
-      (0...sz).step(8) do |off|
-        output.concat(clear_stores(addr, "u64", types, offset: off, regs: clear_regs))
-      end
+      clear_words(output, addr, sz, types, clear_regs)
     else
       output << "(zero-fill #{sz} #{addr})"
     end
@@ -4859,6 +4879,10 @@ functions.each do |fn|
     end
   end
 
+  if $agg_ret && !$borrow
+    forwarded = MonomirScalarize.forward_return(stmts, rsz0, body, ret)
+    slot_lines.reject! { |slot| slot.start_with?("(slot #{forwarded.inspect} ") } if forwarded
+  end
   func_text = []
   func_text << "(function #{name.inspect}"
   func_text << "  (ret #{$fat_ret ? "(ptr #{$fat_ret})" : pathb_ret})"

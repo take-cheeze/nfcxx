@@ -35,6 +35,16 @@ unique incoming edges. This keeps clears of panic-only buffers off successful pa
 array whose first use at the clear site is a complete literal of other locals or arguments needs
 no initial clear. Borrow checking uses the original MIR.
 
+When the only borrow of an integer occurs after a loop, the lowerer can keep the value in SSA
+until the borrow. It checks that no subsequent path reads the original local or repeats the borrow.
+For straight-line code it also folds an indexed array of consecutive unsigned words into an addition
+when a remainder proves the index is in bounds. This leaves the enclosing function's inlining
+policy unchanged.
+
+For aggregate results the lowerer combines adjacent full-size copies through the private return
+temporary. When the source is a matching write-only local with no escaping address, the function
+can construct the value directly in its result buffer.
+
 Run `ruby tests/mrustc/check-scalarize.rb` to check the rewrite and its fallback cases.
 Run `COMPARE_RUSTC=1 tests/mrustc/bench/run.sh` with Linux perf access to compare retired user
 instructions for optimized binaries. Each program runs three times and every result is checked.

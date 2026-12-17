@@ -36,7 +36,7 @@ body = <<~MIR.gsub(/^  /, "\t").gsub(/^/, "\t")
       RETURN
     }
 MIR
-out = MonomirScalarize.run(body, types)
+out = MonomirScalarize.scalarize_enums(body, types)
 abort "aggregate left in loop" if out.match?(/ENUM|SWITCH|@1/)
 abort "payload lost" unless out.include?("ASSIGN var1 = =var2;") && out.include?("ASSIGN var4 = =var1;")
 %w[4 5].each do |arm|
@@ -48,7 +48,7 @@ end
  body.sub("GOTO 3", "ASSIGN var4 = =var1@1 .0;\n\t\tGOTO 3"),
  body.sub("&mut Range", "Guard"),
  body.sub("=var1@1 .0", "=var1")].each do |unsafe|
-  abort "unsafe scalar replacement" unless MonomirScalarize.run(unsafe, types) == unsafe
+  abort "unsafe scalar replacement" unless MonomirScalarize.scalarize_enums(unsafe, types) == unsafe
 end
 puts "ok   enum scalar replacement"
 
@@ -60,12 +60,12 @@ edges = body.sub("let var2: u64", "let var2: &u64")
             .sub("\t\tDROP var3;\n\t\tASSIGN var1 = =var0;\n", "")
             .gsub("GOTO 3", "DROP var3;\n\t\tASSIGN var1 = =var0;\n\t\tGOTO 3")
 refs = types.merge("Item" => { fields: [{ type: "&u64" }] })
-out = MonomirScalarize.run(edges, refs)
+out = MonomirScalarize.scalarize_enums(edges, refs)
 abort "reference copy left" if out.match?(/ENUM|SWITCH|@1/)
 abort "reference read lost" unless out.include?("let var1: &u64;") && out.include?("=(*var1);")
 abort "edge drops lost" unless out.scan("DROP var3;").size == 2
 unsafe = edges.sub("DROP var3;", "DROP var4;")
-abort "moved across drop" unless MonomirScalarize.run(unsafe, refs) == unsafe
+abort "moved across drop" unless MonomirScalarize.scalarize_enums(unsafe, refs) == unsafe
 puts "ok   slice iteration"
 
 blocks = {
@@ -93,3 +93,52 @@ abort "dead array clear kept" unless MonomirScalarize.full_array_write?(literal,
   abort "live array clear lost" if MonomirScalarize.full_array_write?(text, "var0", "[u64; 2]")
 end
 puts "ok   full array initialization"
+
+linear = <<~MIR.gsub(/^  /, "\t").gsub(/^/, "\t")
+  let var0: [u64; 2];
+  let var1: u64;
+  let var2: usize;
+  0: {
+    ASSIGN var1 = BINOP arg0 + 1 u64;
+    ASSIGN var0 = [ arg0, var1, ];
+    ASSIGN var2 = BINOP arg1 % 2 usize;
+    ASSIGN RETURN = =var0[var2];
+    RETURN
+  }
+MIR
+args = %w[u64 usize]
+folded = MonomirScalarize.fold_linear_arrays(linear, args)
+abort "array not folded" unless folded.include?("RETURN = BINOP arg0 + var2;") && !folded.include?("var0")
+[linear.sub("% 2", "% 3"), linear.sub("+ 1", "+ 7"),
+ linear.sub("RETURN = =", "RETURN = &"), linear.sub("arg0, var1", "var1, arg0")].each do |other|
+  abort "unsafe array fold" unless MonomirScalarize.fold_linear_arrays(other, args) == other
+end
+puts "ok   bounded linear array"
+
+def spill(cfg)
+  locals = [["var0", "u64"], ["var1", "&u64"]]
+  MonomirScalarize.spill_final_borrows(cfg, locals, MonomirScalarize.successors_for(cfg))
+  cfg
+end
+borrow = "\t\tASSIGN var1 = &var0;\n"
+loop_cfg = { "0" => "IF arg0 goto 0 else 1", "1" => borrow + "GOTO 2", "2" => "RETURN" }
+abort "final borrow not split" unless spill(loop_cfg.dup)["1"].include?("ASSIGN var2 = =var0;")
+[loop_cfg.merge("2" => "GOTO 1"), loop_cfg.merge("2" => "ASSIGN RETURN = =var0;\nRETURN"),
+ loop_cfg.merge("0" => borrow + "GOTO 1")].each do |cfg|
+  abort "unsafe spill" unless spill(cfg.dup) == cfg
+end
+puts "ok   final shared borrow"
+
+copy = ['(copy 32 $"retval" $"var2")', '(copy 32 %0 $"retval")', '(return)']
+result = "\tlet var2: Entry;\n\t\tASSIGN var2 = ENUM Entry 0 { var1, };\n\t\tASSIGN RETURN = =var2;\n"
+write = '(store unsigned_char $"var2" (const unsigned_char 0))'
+ir = [write] + copy
+MonomirScalarize.forward_return(ir, 32, result, "Entry")
+abort "return buffer not forwarded" unless ir == [write.sub('$"var2"', "%0"), "(return)"]
+ir = [write] + copy
+MonomirScalarize.forward_return(ir, 32, result + "\t\tASSIGN var3 = &var2;\n", "Entry")
+abort "escaped source forwarded" unless ir == [write, '(copy 32 %0 $"var2")', "(return)"]
+ir = copy.dup.insert(1, "(label \"1\")")
+MonomirScalarize.forward_return(ir, 32, result, "Entry")
+abort "cross-block return forwarded" unless ir.size == 4
+puts "ok   return buffers"

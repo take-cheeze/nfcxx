@@ -1,19 +1,12 @@
-# Scalarize a two-arm enum constructed by an inlined iterator and immediately
-# matched. Keep the discriminant and the payload in separate scalar locals.
-# Only the dump's simple local-to-local moves and scalar reads are eligible.
+# Local optimizations of monomorphised MIR before Path B SSA.
+# Borrow checking always sees the unmodified program.
 module MonomirScalarize
   module_function
 
-  # Move initial clears out of the prologue when the first mention of a
-  # local dominates all its uses and cannot be re-entered. Include address
-  # formation as a use. This keeps panic-only formatting buffers off the
-  # success path without resetting a loop-carried value.
-  def clear_sites(blocks)
+  def successors_for(blocks)
     return {} unless blocks.size.between?(2, 256) && blocks.key?("0")
 
-    uses = Hash.new { |h, name| h[name] = [] }
     successors = {}
-    predecessors = Hash.new { |h, n| h[n] = [] }
     blocks.each do |n, text|
       term = text.lines.last.to_s.strip
       # An unrecognized terminator could hide a back edge. Do not use
@@ -27,6 +20,57 @@ module MonomirScalarize
               end
       return {} unless edges.all? { |target| blocks.key?(target) }
       successors[n] = edges.uniq
+    end
+    successors
+  end
+
+  # Nonempty paths only, so a block reaches itself exactly on a cycle.
+  def reachable(successors, start)
+    seen = {}
+    work = successors.fetch(start).dup
+    until work.empty?
+      n = work.pop
+      next if seen[n]
+      seen[n] = true
+      work.concat(successors.fetch(n))
+    end
+    seen.keys
+  end
+
+  # A scalar used only by value until its final shared borrow can remain
+  # in SSA up to that point. Materialize it once in an addressable slot.
+  # Reject repeated borrows, aliases, cycles and subsequent direct uses.
+  def spill_final_borrows(blocks, locals, successors)
+    return if successors.empty?
+    types = locals.to_h
+    fresh = types.keys.map { |v| v.delete_prefix("var").to_i }.max.to_i + 1
+    blocks.each do |n, text|
+      text.scan(/^\t\tASSIGN (var\d+) = &(var\d+);$/) do |dst, src|
+        next unless types[src]&.match?(/\A[ui](?:8|16|32|64|size)\z/)
+        next unless types[dst] == "&#{types[src]}"
+        borrow = "\t\tASSIGN #{dst} = &#{src};"
+        uses = /\b#{src}\b/
+        refs = blocks.values.flat_map { |b| b.lines.grep(uses) }
+        next unless refs.count { |line| line.include?("&") } == 1
+        next if blocks[n].partition(borrow).last.match?(uses)
+        next if reachable(successors, n).any? { |k| blocks[k].match?(uses) }
+        tmp = "var#{fresh}"
+        fresh += 1
+        locals << [tmp, types[src]]
+        blocks[n] = blocks[n].sub(borrow, "\t\tASSIGN #{tmp} = =#{src};\n\t\tASSIGN #{dst} = &#{tmp};")
+      end
+    end
+  end
+
+  # Move initial clears out of the prologue when the first mention of a
+  # local dominates all its uses and cannot be re-entered. Include address
+  # formation as a use. This keeps panic-only formatting buffers off the
+  # success path without resetting a loop-carried value.
+  def clear_sites(blocks, successors = successors_for(blocks))
+    return {} if successors.empty?
+    uses = Hash.new { |h, name| h[name] = [] }
+    predecessors = Hash.new { |h, n| h[n] = [] }
+    blocks.each do |n, text|
       successors[n].each { |to| predecessors[to] << n }
       text.scan(/\bvar\d+\b/).uniq.each { |v| uses[v] << n }
     end
@@ -46,17 +90,7 @@ module MonomirScalarize
         end
         n == first
       end
-      unless once.key?(first)
-        work = successors[first].dup
-        seen = {}
-        until work.empty?
-          n = work.pop
-          next if seen[n]
-          seen[n] = true
-          work.concat(successors.fetch(n))
-        end
-        once[first] = !seen[first]
-      end
+      once[first] = !reachable(successors, first).include?(first) unless once.key?(first)
       sites[v] = first if once[first]
     end
     sites
@@ -74,7 +108,74 @@ module MonomirScalarize
     fields && fields.count(",") == array[1].to_i && !fields.match?(/\b#{name}\b/)
   end
 
-  def run(body, types)
+  # A literal [base, base + 1, ...] indexed by a bounded value can be
+  # evaluated as base + index. Limit this to straight-line code with
+  # immutable inputs. Never discard a bounds check or an escaping array.
+  def fold_linear_arrays(body, params)
+    return body unless body.include?(" = [ ") && body.include?("[var")
+    return body unless body.scan(/^\t\d+: \{$/).size == 1
+    return body if body.match?(/^\t\t(?!ASSIGN (?:var\d+|RETURN) = |RETURN$)/) || body.include?("&")
+
+    types = body.scan(/^\tlet (var\d+): (.+);$/).to_h
+    params.each_with_index { |ty, i| types["arg#{i}"] = ty }
+    defs = {}
+    body.scan(/^\t\tASSIGN (var\d+|RETURN) = (.+);$/) do |dst, rhs|
+      return body if defs.key?(dst)
+      defs[dst] = rhs
+    end
+    defs.each do |name, literal|
+      array = types[name]&.match(/\A\[(u64|usize); (\d+)\]\z/)
+      next unless array && literal.match?(/\A\[ (?:(?:arg|var)\d+, )+\]\z/)
+      items = literal.scan(/(?:arg|var)\d+/)
+      base = items.first
+      next unless items.size == array[2].to_i && types[base] == array[1]
+      next unless items.each_with_index.all? do |v, i|
+        i.zero? || defs[v] == "BINOP #{base} + #{i} #{array[1]}"
+      end
+      next unless body.scan(/\b#{name}\b/).size == 3
+      read = body.match(/^\t\tASSIGN (var\d+|RETURN) = =#{name}\[(var\d+)\];$/)
+      next unless read && types[read[2]] == "usize"
+      index = defs[read[2]]
+      index = defs[$1] if index =~ /\ACAST (var\d+) as usize\z/
+      bound = index&.match(/\ABINOP (?:var|arg)\d+ % (\d+) (?:u64|usize)\z/)
+      next unless bound && bound[1].to_i.between?(1, items.size)
+
+      body = body.sub("\tlet #{name}: #{types[name]};\n", "")
+                 .sub("\t\tASSIGN #{name} = #{literal};\n", "")
+                 .sub(read[0], "\t\tASSIGN #{read[1]} = BINOP #{base} + #{read[2]};")
+    end
+    body
+  end
+
+  # Fold adjacent, full-width copies through a private return temporary.
+  # A second read, an escaped address or an intervening operation keeps it.
+  def forward_return(stmts, size, body, ret)
+    tmp = '$"retval"'
+    uses = stmts.each_index.select { |i| stmts[i].include?(tmp) }
+    return unless uses.size == 2 && uses[1] == uses[0] + 1
+    first, last = uses
+    return unless stmts[last] == "(copy #{size} %0 #{tmp})" && stmts[last + 1] == "(return)"
+    src = stmts[first][/\A\(copy #{size} \$"retval" (\$"var\d+")\)\z/, 1]
+    return unless src
+    stmts[first, 2] = ["(copy #{size} %0 #{src})"]
+
+    # QBE supplies a private sret buffer. Construct the result there if
+    # this local never escapes and is otherwise only written, not read.
+    name = src[2...-1]
+    return unless body.include?("\tlet #{name}: #{ret};\n")
+    return if stmts.each_with_index.any? { |st, i| i != first && st.match?(/%0\b/) }
+    return unless body.lines.grep(/\b#{name}\b/).all? do |line|
+      line.match?(/^\tlet #{name}: |^\t\tASSIGN RETURN = =#{name};$|^\t\tDROP #{name}(?: IF df\d+)?;$/) ||
+        (line.match?(/^\t\tASSIGN #{name} = (?:ENUM |=(?:var|arg)\d+;)/) &&
+         line.scan(/\b#{name}\b/).size == 1)
+    end
+    return if stmts.any? { |st| st.include?(src) && st.include?("(call ") }
+    stmts.delete_at(first)
+    stmts.map! { |st| st.gsub(src, "%0") }
+    name
+  end
+
+  def scalarize_enums(body, types)
     return body unless body.include?("SWITCH ") && body.include?(" = ENUM ")
 
     locals = body.scan(/^\tlet (var\d+): (.+);$/).to_h
