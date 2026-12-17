@@ -686,7 +686,7 @@ static PoolChunk *pool_chunk_of(uintptr_t p) {
 static int pool_chunk_add(const char *chunk) {
   size_t i;
   if (pool_nchunks == pool_chunk_cap) {
-    size_t cap = pool_chunk_cap + 8 + pool_chunk_cap / 2;
+    size_t cap = pool_chunk_cap + 8 + pool_chunk_cap / 4;
     PoolChunk *c = realloc(pool_chunks, cap * sizeof *c);
     if (c == NULL) return 0;
     pool_chunks = c;
@@ -26013,6 +26013,10 @@ void mrbbc_esc_bump(void) {
 /* v (owned by a frame that started at epoch e0) is dead: nothing refers to it but dead registers and argument vectors. Only
  * a plain instance with no singleton methods, extensions or freeze goes to the pool, once. */
 void mrbbc_obj_dead(const MV *v, long e0) {
+#ifdef MRBBC_NO_ESC_POOL
+  (void)v;
+  (void)e0;
+#else
   MObj *o;
   MClass *c;
   int i;
@@ -26028,6 +26032,7 @@ void mrbbc_obj_dead(const MV *v, long e0) {
     if (c->esc_pool[i] == o) return;
   }
   if (c->esc_n < (int)(sizeof c->esc_pool / sizeof c->esc_pool[0])) c->esc_pool[c->esc_n++] = o;
+#endif
 }
 
 /* A method's return: v is the value, own whether the method owns it (then its caller may, mrbbc_esc_take). Every return of a
@@ -26110,6 +26115,11 @@ static void sinit_fill(SInitCell *cell, MClass *c, long n, const char *const *ta
  * with the values set in place, what a new instance with the initialize run is; the caches that name its variables stay
  * right) */
 static MObj *esc_pop(MClass *c, const SInitCell *cell) {
+#ifdef MRBBC_NO_ESC_POOL
+  (void)c;
+  (void)cell;
+  return NULL;
+#else
   if (!cell->rising) return NULL;
   while (c->esc_gen == gc_runs && c->esc_n > 0) {
     MObj *o = c->esc_pool[--c->esc_n];
@@ -26122,6 +26132,7 @@ static MObj *esc_pop(MClass *c, const SInitCell *cell) {
     if (i == cell->count && set == cell->count) return o;
   }
   return NULL;
+#endif
 }
 
 /* R[a] = cls.new(args[0] .. args[n-1]) when cls's initialize is the program's simple one the table lists (only instance
