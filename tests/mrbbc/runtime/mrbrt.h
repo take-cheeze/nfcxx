@@ -492,6 +492,8 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 #define MRBBC_IVAR_IC_BYTES 48
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *ic);
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
+void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *ic);
+void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *v, void *ic);
 /* mrbbc_find (finder 0), mrbbc_find_send (1) or mrbbc_find_any (2) at a send site with an inline cache, ic: a zeroed static
  * cell of MRBBC_SEND_IC_BYTES the site owns (the class of the last object receiver and the method found on it, while no
  * method table has changed). name is the site's own name string. */
@@ -837,8 +839,16 @@ void mrbbc_sym(MV *dst, const char *name);
 /* n names; sorted: their indexes in byte order of the names, as little-endian 16-bit numbers (NULL: no ROM symbols, every
  * name is interned at run time) */
 void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted);
+void mrbbc_symtab_extra(long total);
 /* the module's static names (sorted), handed over before its other code runs; see mrbbc_find_dyn */
 void mrbbc_static_names_init(const char *const *names, long n);
+int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw);
+int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw);
+int mrbbc_find_send_self_i(const MV *self, const MV *recv, int sym, long argc, long kw);
+int mrbbc_find_ic_i(int finder, const MV *recv, int sym, long argc, long kw, void *ic);
+int mrbbc_find_ic_self_i(const MV *self, const MV *recv, int sym, long argc, long kw, void *ic);
+void mrbbc_no_method_i(const MV *recv, int sym) __attribute__((noreturn));
+void mrbbc_send_fail_i(const MV *recv, int sym, int pub) __attribute__((noreturn));
 void mrbbc_sym_i(MV *dst, int name);
 void mrbbc_getiv_i(MV *dst, const MV *self, int name);
 void mrbbc_setiv_i(const MV *self, int name, const MV *v);
@@ -888,6 +898,8 @@ void mrbbc_pvf_expose(MV *v);
 /* Floats kept unboxed in instance variables (mrb_lower.cpp's "Floats across calls") */
 void mrbbc_setiv_flt(const MV *self, const char *name, double d, void *cell);
 void mrbbc_getiv_ic_give(MV *dst, const MV *self, const char *name, void *cell);
+void mrbbc_setiv_flt_i(const MV *self, int sym, double d, void *cell);
+void mrbbc_getiv_ic_give_i(MV *dst, const MV *self, int sym, void *cell);
 void mrbbc_flt_stage(long i, double d);
 /* Float items of Arrays kept unboxed (mrb_lower.cpp's emit_ary_get and emit_ary_set_flt) */
 double *mrbbc_ary_fd(void *p);

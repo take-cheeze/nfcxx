@@ -181,3 +181,59 @@ abort "multiple operands" unless start.call(["var1", "var2"]) == 8
 layout["Variant"][:fields][0][:off] = 16
 abort "gap before payload" unless start.call(["var1"]) == 8
 puts "ok   enum payload clears"
+
+pair_types = { "Pair" => { fields: [{ type: "u64", off: 0 }, { type: "u64", off: 8 }] } }
+pair = <<~MIR.gsub(/^  /, "\t").gsub(/^/, "\t")
+    let var1: Pair;
+    let var2: &mut Pair;
+    let var3: u64;
+    0: {
+      ASSIGN var1 = { arg0, 42 u64, }: Pair;
+      ASSIGN var2 = &mut var1;
+      ASSIGN var3 = =(*var2).0;
+      CALL (*var2).0 = "unchecked_add"<u64,>(var3, 1 u64, ) goto 1 else 2
+    }
+    1: {
+      ASSIGN var3 = =(*var2).1;
+      DROP var2;
+      DROP var1;
+      RETURN
+    }
+    2: {
+      DIVERGE
+    }
+MIR
+split = MonomirScalarize.scalarize_pairs(pair, pair_types)
+abort "pair initialization" unless split.include?("ASSIGN var1 = =arg0;\n\t\tASSIGN var2 = 42 u64;")
+abort "pair accesses" unless split.include?("CALL var1 =") && split.include?("ASSIGN var3 = =var2;") && !split.include?("(*var2)")
+["ASSIGN var4 = &var1;", "ASSIGN var4 = =var2;", "ASSIGN (*var2).1 = =var3;"].each do |use|
+  escaped = pair.sub("DROP var2;", use)
+  abort "unsafe pair rewrite" unless MonomirScalarize.scalarize_pairs(escaped, pair_types) == escaped
+end
+pair_types["Pair"][:drop] = "drop_pair"
+abort "pair with drop" unless MonomirScalarize.scalarize_pairs(pair, pair_types) == pair
+puts "ok   integer pairs"
+
+locals = [["var1", "Choice"], ["var2", "Choice"], ["var3", "u64"]]
+moves = "\t\tASSIGN var2 = =var1;\n\t\tASSIGN var3 = 0 u64;\n"
+join = moves + "\t\tSWITCH var2 { 4, 5 }"
+arms = {
+  "0" => "\t\tASSIGN var1 = ENUM Choice 0 { };\n\t\tGOTO 3",
+  "1" => "\t\tASSIGN var1 = ENUM Choice 1 { var3, };\n\t\tSETFLAG df0 = 1;\n\t\tGOTO 3",
+  "2" => "\t\tGOTO 3",
+  "3" => join
+}
+threaded = arms.dup
+MonomirScalarize.thread_enum_moves(threaded, locals)
+%w[0 1].each do |arm|
+  want = arms[arm].sub("\t\tGOTO 3", moves + "\t\tGOTO #{4 + arm.to_i}")
+  abort "wrong enum edge" unless threaded[arm] == want
+end
+abort "unknown predecessor" unless threaded["2"] == arms["2"] && threaded["3"] == join
+[join.sub("var3", "var2"), join.sub("SWITCH var2", "SWITCH var1"),
+ join.sub("ASSIGN var3 = 0 u64;", "DROP var2;")].each do |changed|
+  blocks = arms.merge("3" => changed)
+  MonomirScalarize.thread_enum_moves(blocks, locals)
+  abort "unsafe enum edge" unless blocks == arms.merge("3" => changed)
+end
+puts "ok   enum move edges"

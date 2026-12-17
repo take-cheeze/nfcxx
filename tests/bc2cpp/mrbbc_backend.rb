@@ -69,11 +69,11 @@ Dir.mktmpdir('bc2cpp-mrbbc') do |dir|
   %w[8 4 16].each do |value|
     output, error, status = run.call(["--mrbbc-value=#{value}", source])
     check.call("lowering failed: #{error}", status.success? && output.start_with?('(ir-module '))
-    direct, error, status = Open3.capture3(lower, "--value=#{value}", File.join(dir, 'fixture.mrb'))
+    direct, error, status = Open3.capture3(lower, "--value=#{value}", '--sym-names', File.join(dir, 'fixture.mrb'))
     check.call("adapter differs from mrbbc: #{error}", status.success? && direct == output)
     check.call("wrong result for layout #{value}", build_and_run.call(output, value, "method#{value}") == "42\n")
   end
-  direct, error, status = Open3.capture3(lower, '--value=16', File.join(dir, 'fixture.mrb'))
+  direct, error, status = Open3.capture3(lower, '--value=16', '--sym-names', File.join(dir, 'fixture.mrb'))
   check.call("direct RITE lowering failed: #{error}", status.success?)
   output, error, status = run.call(['--mrbbc-value=16', File.join(dir, 'fixture.mrb')])
   check.call("RITE input differs from direct lowering: #{error}", status.success? && output == direct)

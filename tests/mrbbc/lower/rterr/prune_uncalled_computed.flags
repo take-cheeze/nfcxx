@@ -1,1 +1,1 @@
---prune-uncalled
+--prune-uncalled --sym-names
