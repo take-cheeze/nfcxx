@@ -790,6 +790,11 @@ SYSTEM_FUNCTIONS = {}
 # modes of system_effects_instance): the functions of the program that only they reach (a lambda's operator(), a constructor of
 # the object make_shared builds) are checked, since the contract does not describe what that code does.
 SYSTEM_ENTER = {}
+# The functions whose range arguments (`sbyval` modes of system_effects_instance) must be tied to one object: name => the indices of
+# the by-value iterators. At the call each iterator's pointer must be an owned pointer under a loan of the same local or argument
+# object, else the call is refused (`range is not tied to one object`): begin() and end() of two vectors, or an end that is a pointer
+# of unknown provenance, name no range.
+SYSTEM_TIED = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
@@ -3773,6 +3778,8 @@ class LocalLifetime
     ((summary[:alias] || []).map { |a| [a, false] } + summary[:into].map { |t| [t[:source], true] }).each do |a, raw|
       loaded[a.object_id] = loaded_values(resolved[a[:arg]], a[:offset], state, a[:exact], raw) if a[:loaded]
     end
+    tied = SYSTEM_TIED[x[2].name]
+    check_tied_range(resolved, tied, state) if tied
     summary[:uses].each { |a| use_held(resolved[a[:arg]], a[:offset], state) }
     positions = summary[:positions] || []
     # A position argument (a vector's iterator) names where the callee inserts or erases. The loans its pointers hold
@@ -4015,6 +4022,26 @@ class LocalLifetime
       next ['external'] if external_field?(root, at)
       held_values(root, at, state, raw) || owned_field(root) || ['unknown']
     end.map { |p| exact || p == INIT_POINTER ? p : moved(p) }.uniq.sort
+  end
+
+  # The by-value iterators at INDICES of a call (the ends of one range) hold owned pointers under loans of one object: begin() and end()
+  # of one vector (or of one parameter's vector). Anything else (two objects, a pointer of unknown or external provenance, a pointer
+  # that may be several) is refused: the range's extent is then not the object's.
+  def check_tied_range(resolved, indices, state)
+    roots = indices.map do |k|
+      r = resolved[k]
+      raise BorrowRefused, 'range is not tied to one object' unless r && r[2].length == 1 && !r[4]
+      values = state[pointer_key(r[2][0][1], r[2][0][2], 8)] || []
+      raise BorrowRefused, 'range is not tied to one object' unless values.length == 1
+      b = base_origin(values[0])
+      id = owned_loan(b)
+      raise BorrowRefused, 'range is not tied to one object' unless id && @loans[id] && @loans[id][0]
+      # A pointer that an element source selected (vv[0].begin(): the iterator carries the element's tag) belongs to an element of the
+      # owner, not to the owner: two elements of one outer vector are two objects.
+      raise BorrowRefused, 'range is not tied to one object' if elem_tag(b)
+      @loans[id][0]
+    end
+    raise BorrowRefused, 'range is not tied to one object' unless roots.uniq.length == 1
   end
 
   # (uses K OFF): the pointers held at byte OFF of a call argument are used as values (compared), so they must not
@@ -5428,6 +5455,36 @@ def system_effects_closure(layouts, name, depth = 0)
   true
 end
 
+# Whether the struct is a std::unique_ptr whose only data is its one pointer, by the module's (borrow-layout ...) forms (the chain of
+# single-field bases down to the pointer: a deleter with state would add a second field): a unique_ptr gets its pointer only from the
+# contracts of its constructor from a pointer, reset and release, which take external memory, so a copy (a move) of one holds no local
+# address, and an empty deleter holds none either.
+def system_effects_unique_ptr?(layouts, name)
+  return false unless name.start_with?('_ZSt10unique_ptrI')
+  cur = name
+  8.times do
+    fields = layouts[cur]
+    return false unless fields && fields.length == 1
+    f = unconst(fields[0])
+    return true if bh(f) == 'ptr'
+    cur = system_effects_struct(f)
+    return false unless cur
+  end
+  false
+end
+
+# Whether a by-value iterator struct (a vector's or string's __normal_iterator) holds one pointer to a scalar that is not a pointer, by
+# the module's (borrow-layout ...) forms: the elements an algorithm compares or moves are built-in values whose operations run no code of
+# the program (no user operator<, operator== or assignment inside the library body).
+def system_effects_scalar_iterator?(layouts, name)
+  fields = layouts[name]
+  return false unless fields && fields.length == 1
+  first = unconst(fields[0])
+  return false unless bh(first) == 'ptr' && first.length == 2
+  elem = unconst(first[1])
+  elem.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(elem)
+end
+
 # Whether two types are the same, by the structure of their forms (a struct is named by its symbol).
 def same_system_type?(a, b)
   return a.to_s == b.to_s if a.is_a?(IRStr) || b.is_a?(IRStr)
@@ -5443,11 +5500,25 @@ def same_system_type?(a, b)
   a == b
 end
 
+# The name a template is matched against: EDG mangles a function template of a type with internal linkage (a struct of an anonymous
+# namespace, std::forward<Rec>) as `_ZN<n>_INTERNAL_<tu>St7forwardI...EE...`, a nested name whose first component is the unit's private
+# marker. The marker is dropped (`_ZNSt7forwardI...`), which is the form a library template's contract is written in.
+def system_effects_lookup_name(name)
+  return name unless name.start_with?('_ZN') && name.length > 14
+  i = 3
+  i += 1 while i < name.length && name[i] >= '0' && name[i] <= '9'
+  return name if i == 3 || name[i, 10] != '_INTERNAL_'
+  n = name[3, i - 3].to_i
+  return name if i + n >= name.length
+  '_ZN' + name[(i + n)..-1]
+end
+
 def system_effects_instance(templates, f, layouts = {})
   name = f[1].to_s
+  lname = system_effects_lookup_name(name)
   params = f[3].drop(1)
   templates.each do |t|
-    next unless name.start_with?(t[:prefix]) && name.index(t[:infix], t[:prefix].length)
+    next unless lname.start_with?(t[:prefix]) && lname.index(t[:infix], t[:prefix].length)
     next unless params.length == t[:modes].length && params.all? { |p| bh(p) == 'param' || (bh(p) == 'sret' && p.length == 3) }
     # A template without `result` or `(init "PREFIX")` names the object as its first argument. When the first argument is not of the
     # template's class (a std::function's operator() declares `std::string *` first) and the second is, the first is the
@@ -5511,6 +5582,15 @@ def system_effects_instance(templates, f, layouts = {})
       if mode == 'byval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
         next ['byval', ty[1]]
       end
+      # (sbyval "PREFIX"): the same, and the iterator's element is a scalar that is not a pointer (system_effects_scalar_iterator?): an
+      # algorithm over such a range runs only built-in operations on the elements.
+      if mode == 'sbyval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind) &&
+         system_effects_scalar_iterator?(layouts, ty[1][1].to_s)
+        next ['byval', ty[1]]
+      end
+      # `svalue`: a scalar (not a pointer) passed by value, the algorithm's value (std::iota's start).
+      next ['value', ty] if mode == 'svalue' && kind.nil? && ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
+      break nil if mode == 'svalue' || mode == 'sbyval'
       break nil unless bh(ty) == 'ptr'
       pointee = unconst(ty[1])
       # `cstr` on a reference to a character array (a string literal bound to `const T &` with T = char[N]): the string read
@@ -5529,6 +5609,11 @@ def system_effects_instance(templates, f, layouts = {})
       # (position "PREFIX") on a pointer: the same position struct (a deque's iterator), read through the caller's copy.
       if mode == 'position' && kind && bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)
         next ['position-ref', pointee]
+      end
+      # `scalar`: a reference to a scalar that is not a pointer, read and not kept (the value an algorithm searches for or removes).
+      if mode == 'scalar' && kind.nil?
+        break nil unless pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)
+        next ['read', pointee]
       end
       first_pointee = pointee if i == first
       # `addr` takes the object's address only: a union, or a struct the module has no layout for (a node's raw storage), is named
@@ -5604,7 +5689,7 @@ def system_effects_instance(templates, f, layouts = {})
         if mode == 'copy' || mode == 'move'
           kept = system_effects_struct(pointee)
           break nil unless i != first && (scalar || kept == SYSTEM_EFFECTS_STRING || (kept && kept == system_effects_struct(first_pointee)) ||
-                                    (kept && system_effects_plain(layouts, kept)))
+                                    (kept && system_effects_plain(layouts, kept)) || (kept && mode == 'move' && system_effects_unique_ptr?(layouts, kept)))
           next [mode == 'copy' ? 'read' : 'write', pointee]
         end
         break nil if i != first && mode != 'external' && !(mode == 'result') && !scalar && !loaded.include?(i)
@@ -5615,7 +5700,17 @@ def system_effects_instance(templates, f, layouts = {})
     # The constructor from a raw pointer makes a control block whose disposal runs the destructor of the managed object.
     enters = true if t[:infix] == 'vEEPT_' && t[:prefix].include?('shared_ptrI')
     SYSTEM_ENTER[name] = true if enters
-    return ['call-effects', IRStr.new(name.bytes), ['returns', f[2][1]] + t[:returns], t[:throws], ['noescape'], ['closed'], ['args'] + args]
+    tied = []
+    t[:modes].each_with_index { |m, i| tied << i if m.is_a?(Array) && m[0] == 'sbyval' }
+    SYSTEM_TIED[name] = tied if tied.length >= 2
+    # (from-arg K 0 auto): the alias is shared when the argument points to a const object (std::forward<const T &>), else exclusive.
+    rets = t[:returns].map do |r|
+      next r unless bh(r) == 'from-arg' && r.length == 4 && r[3].to_s == 'auto'
+      pk = params[r[1].to_i]
+      ty = pk && bh(pk) == 'param' ? unconst(pk[3]) : nil
+      r[0, 3] + [ty && bh(ty) == 'ptr' && bh(ty[1]) == 'const' ? 'shared' : 'exclusive']
+    end
+    return ['call-effects', IRStr.new(name.bytes), ['returns', f[2][1]] + rets, t[:throws], ['noescape'], ['closed'], ['args'] + args]
   end
   nil
 end

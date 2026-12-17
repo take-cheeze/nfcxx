@@ -208,3 +208,7 @@
 (call-effects "_ZNKRSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEE3strEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE"))))
 (call-effects "_ZNKSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEE3strEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE"))))
 (call-effects "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEE3strERKNS_12basic_stringIcS2_S3_EE" (returns void) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+; --- Library contracts, sixth batch ---
+; std::istringstream(std::string &&, openmode) (C++20): the stream takes the string's characters; the string is moved from (written), so a pointer
+; into it (c_str(), a view) that is used afterwards conflicts. The stream keeps no pointer to the caller's string.
+(call-effects "_ZNSt7__cxx1119basic_istringstreamIcSt11char_traitsIcESaIcEEC1EONS_12basic_stringIcS2_S3_EESt13_Ios_Openmode" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1119basic_istringstreamIcSt11char_traitsIcESaIcEEE")) (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value int)))
