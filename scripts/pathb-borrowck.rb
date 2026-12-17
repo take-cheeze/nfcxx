@@ -5298,6 +5298,14 @@ def system_effects_instance(templates, f, layouts = {})
       end
       next if t[:prefix].start_with?('_ZN') && !cls_of.call(params[0]) && cls_of.call(params[1])
     end
+    # A returned alias (owned, from-arg, loaded) describes a pointer result: a function the template's name pattern also matches
+    # that returns a value (std::vector<bool>::operator[] const returns a bool, not an element) is not described by it.
+    result = f[2][1]
+    unless bh(result) == 'ptr'
+      aliased = false
+      t[:returns].each { |r| aliased = true if %w[owned from-arg loaded].include?(bh(r)) }
+      next if aliased
+    end
     # The arguments a (loaded ...) source reads a pointer from: what the function keeps of them is described.
     loaded = []
     t[:returns].each do |r|

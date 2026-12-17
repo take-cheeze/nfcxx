@@ -503,8 +503,23 @@ base (`std::ostream`, `std::ostringstream`), gets an opaque record instead: one 
 `unsigned_char` array over the whole object. The checker treats such a record as it treats a struct
 without one (its bytes are untyped, so its `std::ostream` base may be borrowed at offset 0 as its own
 type), but the struct now has a size, so a contract may name it (`scripts/pathb-stdio.effects`, "C++
-output streams"). A first-party class with a virtual base still gets no record. So does a base whose tail padding a derived member reuses (EDG's copy of
-the base without it), since that copy is not the base's own object. Distinct types that
+output streams"). A first-party class with a virtual base still gets no record. So does a class whose own member reuses the tail padding of a non-POD base. A non-POD
+base (one with a user-provided constructor or destructor, such as `std::_Optional_payload_base<T>`) is stored by EDG as a
+field of a copy of the base "without its tail padding" (`__b_N`), a type of its own and smaller than the base. When no
+member of the derived class reuses that padding, the base's real object fits in its place, so the record lists the real
+base type at that offset (`<baseN>`); if a member does reuse it, that member overlaps the base's field and the class gets
+no record (`tests/pathb-ir/borrow/optional_layout.cpp`, `Reuse`). This is what gives `std::optional<T>`, its bases
+`_Optional_base` and `_Optional_payload`, and any struct that holds one a record: `_Optional_payload_base<T>` is
+`(field "_M_payload" 0 (union-of ...)) (field "_M_engaged" N bool)`. The union's alternatives are an empty struct and `T`, so
+it is never the scalar-only union whose bytes are required: the payload is padding to a whole-object borrow, and the
+engaged flag is the only required byte. The layout therefore never claims an optional's value is initialized. Reading it
+(`operator*`, `value()`, `value_or`) still needs a contract, and there are none: those calls are refused
+(`functions/optional_refused.cpp`). Constructing, destroying, copying or moving an optional member also still ends in
+refusal, because the inferred summaries of its members take the object as an external argument, which a local
+cannot pass (`external-only call argument may name local storage`); a contract for `std::optional` is separate work.
+What the layout buys is that every contract naming a struct that holds an optional can be stated, so a
+`std::vector<S>`'s construction, destruction, `operator[]` and `resize` check. `NFCXX_LAYOUT_DEBUG=1` prints, on standard
+error, the source line of `ir_layout_record` that rejected each struct (`layout-reject (struct "N") line L`). Distinct types that
 print under one name, such as a local struct in each instance of a function template, share a
 record when their records agree. Otherwise neither gets one, and neither does any struct that
 holds one. A record the frontend prints therefore never makes the checker refuse. Before bases and
@@ -2743,3 +2758,25 @@ Conservative cases fixed in the sources (no behaviour change), as in "Census tri
 
 Not fixed: `nfcuop_cgen.cpp` is checked within 25 minutes by no round (the per-function view of its IR is the slowest in the
 tree); the five files that the front end does not lower.
+
+### Census of the files that use `std::optional` (before the optional layout merged)
+
+The `std::optional<T>` layout ("Semantic struct layouts") gives more structs a record, so more contracts are usable and more
+functions are checked. The census was run over the 34 first-party `.cpp` files that use `std::optional` directly or include a
+header that does (the known unlowerable files left out; 15 minutes per step), once without the layout and once with it:
+
+| | without | with |
+| --- | --- | --- |
+| files | 34 | 34 |
+| gate exit | 3 for 32, 1 for 1 (`nfcuop_hir.cpp`), timeout for 1 (`nfcuop_cgen.cpp`) | the same |
+| functions | 11852 checked (10377 inferred), 9840 refused, 1 error | 11907 checked (10743 inferred), 9380 refused, 1 error |
+
+The layout adds no error and no crash: 22 files gain checked functions or lose refusals, and the one error (`missing-drop: tmp.2` in
+`nfcuop::hir::Node::attr_ints`, `a ? a->ints : std::vector<int64_t>{}`) is the same on both sides. The layout did expose one
+checker defect: `tools/pathb-ptx-emit/emit_fn.cpp` and `module_decls.cpp` exited 2 (`returned alias contract form`). `std::vector<bool>`
+now has a layout (its bit-reference structs are described), so the `std::vector<T>::operator[] const` system-effects template
+(`(returns (owned 0 shared (index 1)))`) was applied to `std::vector<bool>::operator[] const`, which returns a `bool` by value, and a
+returned alias on a non-pointer result is malformed. A system-effects template whose `returns` names an alias (`owned`, `from-arg`,
+`loaded`) is now skipped for a function whose result is not a pointer. Sound: no contract means the call is refused, and such a
+template could never have been applied to a function with that result (exit 2); a pointer result is matched as before
+(`members/vector_bool_value_result.cpp`).

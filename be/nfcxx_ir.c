@@ -1456,6 +1456,7 @@ static int ir_layout_opaque(a_type_ptr s, char *name, unsigned long long size, u
   return 1;
 }
 
+#define IR_NO(l) (getenv("NFCXX_LAYOUT_DEBUG") ? (fprintf(stderr, "layout-reject %s line %d\n", name, (l)), 0) : 0)
 static int ir_layout_record(a_type_ptr s)
 {
   a_class_type_supplement_ptr extra = s->variant.class_struct_union.extra_info;
@@ -1466,7 +1467,7 @@ static int ir_layout_record(a_type_ptr s)
   unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0;
   a_field_ptr f;
   ir_layout_rec *r;
-  if (strncmp(name, "(struct \"", 9) != 0 || size == 0 || size > 4096 || align == 0 || size % align != 0) return 0;
+  if (strncmp(name, "(struct \"", 9) != 0 || size == 0 || size > 4096 || align == 0 || size % align != 0) return IR_NO(__LINE__);
   if (extra != NULL) {
     a_base_class_ptr b;
     for (b = extra->direct_base_classes; b != NULL; b = b->next_direct)
@@ -1477,28 +1478,39 @@ static int ir_layout_record(a_type_ptr s)
     unsigned long long off = (unsigned long long)f->offset, fa, fsz;
     a_type_ptr fs = skip_typerefs(f->type);
     const char *fname;
-    if (f->is_bit_field) return 0;
+    a_type_ptr ftype = f->type;
+    if (f->is_bit_field) return IR_NO(__LINE__);
     if (f->is_optimized_empty_class) continue;
     if (ir_is_base_storage(extra, f)) {
       a_base_class_ptr b;
-      int same = 0;
+      a_type_ptr real = NULL;
       for (b = extra->direct_base_classes; b != NULL; b = b->next_direct)
-        if (!b->is_virtual && b->offset == f->offset && skip_typerefs(b->type) == fs) same = 1;
-      if (!same) return 0;
+        if (!b->is_virtual && b->offset == f->offset && real == NULL) {
+          if (skip_typerefs(b->type) == fs) {
+            real = fs;
+          } else if (ir_size_of(fs) < ir_size_of(b->type)) {
+            /* EDG's copy of a non-POD base "without its tail padding" (__b_N). The base's own object is described, as
+               it is the same storage; if a derived member reuses the padding it overlaps the field, which the check
+               below refuses. */
+            real = skip_typerefs(b->type);
+          }
+        }
+      if (real == NULL) return IR_NO(__LINE__);
+      ftype = real;
       fname = ir_fmt("<base%d>", nbase++);
     } else if (f->source_corresp.name == NULL || f->source_corresp.name[0] == '\0') {
-      if (fs->kind != tk_union) return 0;
+      if (fs->kind != tk_union) return IR_NO(__LINE__);
       fname = ir_fmt("<union%d>", nunion++);
     } else {
       fname = f->source_corresp.name;
     }
     /* the members of a lambda's captured pack share one name */
     for (i = 0; i < nents; i++)
-      if (strcmp(ents[i].name, fname) == 0) return 0;
-    if (nents >= 256) return 0;
-    if ((ft = ir_layout_field_type(f->type)) == NULL) return 0;
-    fa = ir_align_of(f->type);
-    fsz = ir_size_of(f->type);
+      if (strcmp(ents[i].name, fname) == 0) return IR_NO(__LINE__);
+    if (nents >= 256) return IR_NO(__LINE__);
+    if ((ft = ir_layout_field_type(ftype)) == NULL) return IR_NO(__LINE__);
+    fa = ir_align_of(ftype);
+    fsz = ir_size_of(ftype);
     ents[nents].off = off;
     ents[nents].size = fsz;
     ents[nents].align = fa;
@@ -1506,7 +1518,7 @@ static int ir_layout_record(a_type_ptr s)
     ents[nents].type = ft;
     nents++;
     if (!ir_is_base_storage(extra, f)) marks = ir_layout_marks(name, f->type, off, f->nfcxx_external, marks);
-    if (!ir_layout_deps(f->type, deps, &ndeps)) return 0;
+    if (!ir_layout_deps(ftype, deps, &ndeps)) return IR_NO(__LINE__);
   }
   /* Base storage comes out of declaration order: the fields are listed by offset. */
   for (i = 1; i < nents; i++)
@@ -1517,7 +1529,7 @@ static int ir_layout_record(a_type_ptr s)
     }
   for (i = 0; i < nents; i++) {
     unsigned long long off = ents[i].off, fa = ents[i].align;
-    if (off < end || off % fa != 0 || align < fa || off + ents[i].size > size) return 0;
+    if (off < end || off % fa != 0 || align < fa || off + ents[i].size > size) return IR_NO(__LINE__);
     end = off + ents[i].size;
     fields = ir_fmt("%s (field \"%s\" %llu %s)", fields, ents[i].name, off, ents[i].type);
   }
