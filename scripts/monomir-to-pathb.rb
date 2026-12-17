@@ -3000,10 +3000,12 @@ functions.each do |fn|
   end
   clear_regs = [0]   # the next number of clear_stores' temporary registers, unique over the function
   clear_sites = MonomirScalarize.clear_sites(blocks, successors) unless $borrow
+  overwritten = MonomirScalarize.overwritten_enums(blocks, successors, locals, types) unless $borrow
   deferred_clears = Hash.new { |h, k| h[k] = [] }
   locals.each do |n, t|
     sz, align = type_size_align(t, types)
     next if sz == 0 || sz > 1024
+    next if overwritten[n]
     site = clear_sites[n]
     next if t.start_with?("[") && MonomirScalarize.full_array_write?(blocks[site || "0"], n, t)
     output = site ? deferred_clears[site] : stmts

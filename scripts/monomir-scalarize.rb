@@ -96,16 +96,66 @@ module MonomirScalarize
     sites
   end
 
+  # Follow every path up to the first reference to a tagged local. Only a
+  # full copy or a constructor that clears the entire representation kills
+  # the entry clear. A read, partial assignment or address escape keeps it.
+  def overwritten_enums(blocks, successors, locals, types)
+    return {} if successors.empty?
+    local_types = locals.to_h
+    candidates = {}
+    locals.each do |name, ty|
+      info = types[ty]
+      tag = info && info[:tag]
+      next unless tag && !info[:drop] && tag[:sub].empty?
+      next unless info[:fields].dig(tag[:field], :off) == 0
+      next if tag[:arms].empty?
+      next unless tag[:arms].all? { |arm| arm[:val] && arm[:val] != "*" }
+      candidates[name] = ty
+    end
+    return {} if candidates.empty?
+
+    first = Hash.new { |h, v| h[v] = {} }
+    blocks.each do |n, text|
+      text.each_line do |line|
+        line.scan(/\bvar\d+\b/).each do |v|
+          next unless candidates[v] && !first[v].key?(n)
+          next if line.strip.match?(/\ADROP #{v}(?: IF df\d+)?;\z/)
+          rhs = line.strip[/\AASSIGN #{v} = (.+);\z/, 1]
+          first[v][n] = rhs && !rhs.match?(/\b#{v}\b/) &&
+                        (rhs.start_with?("ENUM #{candidates[v]} ") ||
+                         (rhs.start_with?("=") && local_types[rhs[1..]] == candidates[v]))
+        end
+      end
+    end
+    candidates.select do |v, _|
+      mentions = first[v]
+      next false unless mentions.value?(true)
+      work = ["0"]
+      visited = {}
+      until work.empty?
+        n = work.pop
+        next if visited[n]
+        visited[n] = true
+        work.concat(successors.fetch(n)) unless mentions.key?(n)
+      end
+      visited.keys.all? { |n| !mentions.key?(n) || mentions[n] }
+    end
+  end
+
   # An explicit integer array literal writes every byte. Only discard the
   # clear when this is the first mention in the block chosen for it. A
   # prior address escape, a self read, or a partial initializer keeps it.
   def full_array_write?(block, name, ty)
-    array = ty.match(/\A\[[ui](?:8|16|32|64|size);\s*(\d+)\]\z/)
+    array = ty.match(/\A\[[ui](8|16|32|64|size);\s*(\d+)\]\z/)
     return false unless array && block
+    width, count = array.captures
     first = block.each_line.find { |line| line.match?(/\b#{name}\b/) }
     return false unless first
+    # A transmute from an integer of the same width is one complete store.
+    cast = first.strip.match(/\ACALL #{name} = "transmute"<[ui](8|16|32|64),#{Regexp.escape(ty)},>\(((?:arg|var)\d+), \) goto \d+ else \d+\z/)
+    return cast[2] != name && width.to_i * count.to_i == cast[1].to_i if cast
     fields = first.strip[/\AASSIGN #{name} = \[ ((?:(?:arg|var)\d+, )+)\];\z/, 1]
-    fields && fields.count(",") == array[1].to_i && !fields.match?(/\b#{name}\b/)
+    fields && fields.count(",") == count.to_i && !fields.match?(/\b#{name}\b/)
   end
 
   # A literal [base, base + 1, ...] indexed by a bounded value can be
