@@ -1,0 +1,40 @@
+From 91e84c704f255fc65d1345de75a412ee70312cfb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 10:36:38 +0000
+Subject: [PATCH] amd64: zero the destination of cvtsi2ss/sd, cvtss2sd and
+ cvtsd2ss first
+
+These conversions write only the low lane of their destination and read the rest, so
+they wait for the register's last writer: in a loop, for the previous iteration's
+result. xorps r, r breaks that false dependence (it keeps the flags, and is a
+zeroing idiom: no uop). Not emitted when the destination is the source, which is a
+true dependence.
+
+On a hot (float)(i % 97) * 0.5f loop this halves the time (0.95 s to 0.45-0.6 s).
+---
+ amd64/emit.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/amd64/emit.c b/amd64/emit.c
+index 897d66b..5fe22f1 100644
+--- a/amd64/emit.c
++++ b/amd64/emit.c
+@@ -556,6 +556,15 @@ emitins(Ins i, E *e)
+ 		    && (isreg(i.to) || rtype(i.to) == RSlot)
+ 		    && (isreg(i.arg[0]) || rtype(i.arg[0]) == RSlot));
+ 
++	/* cvtsi2ss/sd, cvtss2sd and cvtsd2ss write only the low lane of the destination and read the rest of it, so they
++	 * wait for whatever wrote that register last: in a loop, for the previous iteration's result. A zeroing idiom
++	 * (xorps r, r; it leaves the flags alone and is recognized by the renamer, no uop) breaks that false dependence.
++	 * Not when the destination is also the source (cvtss2sd %xmm0, %xmm0): that dependence is a true one. */
++	if (isreg(i.to) && KBASE(i.cls) == 1
++	&& (i.op == Oswtof || i.op == Osltof
++	    || ((i.op == Oexts || i.op == Otruncd) && !req(i.to, i.arg[0]))))
++		emitf("xorps %=, %=", &i, e);
++
+ 	switch (i.op) {
+ 	default:
+ 		if (isxsel(i.op))
+-- 
+2.43.0
+
