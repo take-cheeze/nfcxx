@@ -503,8 +503,23 @@ base (`std::ostream`, `std::ostringstream`), gets an opaque record instead: one 
 `unsigned_char` array over the whole object. The checker treats such a record as it treats a struct
 without one (its bytes are untyped, so its `std::ostream` base may be borrowed at offset 0 as its own
 type), but the struct now has a size, so a contract may name it (`scripts/pathb-stdio.effects`, "C++
-output streams"). A first-party class with a virtual base still gets no record. So does a base whose tail padding a derived member reuses (EDG's copy of
-the base without it), since that copy is not the base's own object. Distinct types that
+output streams"). A first-party class with a virtual base still gets no record. So does a class whose own member reuses the tail padding of a non-POD base. A non-POD
+base (one with a user-provided constructor or destructor, such as `std::_Optional_payload_base<T>`) is stored by EDG as a
+field of a copy of the base "without its tail padding" (`__b_N`), a type of its own and smaller than the base. When no
+member of the derived class reuses that padding, the base's real object fits in its place, so the record lists the real
+base type at that offset (`<baseN>`); if a member does reuse it, that member overlaps the base's field and the class gets
+no record (`tests/pathb-ir/borrow/optional_layout.cpp`, `Reuse`). This is what gives `std::optional<T>`, its bases
+`_Optional_base` and `_Optional_payload`, and any struct that holds one a record: `_Optional_payload_base<T>` is
+`(field "_M_payload" 0 (union-of ...)) (field "_M_engaged" N bool)`. The union's alternatives are an empty struct and `T`, so
+it is never the scalar-only union whose bytes are required: the payload is padding to a whole-object borrow, and the
+engaged flag is the only required byte. The layout therefore never claims an optional's value is initialized. Reading it
+(`operator*`, `value()`, `value_or`) still needs a contract, and there are none: those calls are refused
+(`functions/optional_refused.cpp`). Constructing, destroying, copying or moving an optional member also still ends in
+refusal, because the inferred summaries of its members take the object as an external argument, which a local
+cannot pass (`external-only call argument may name local storage`); a contract for `std::optional` is separate work.
+What the layout buys is that every contract naming a struct that holds an optional can be stated, so a
+`std::vector<S>`'s construction, destruction, `operator[]` and `resize` check. `NFCXX_LAYOUT_DEBUG=1` prints, on standard
+error, the source line of `ir_layout_record` that rejected each struct (`layout-reject (struct "N") line L`). Distinct types that
 print under one name, such as a local struct in each instance of a function template, share a
 record when their records agree. Otherwise neither gets one, and neither does any struct that
 holds one. A record the frontend prints therefore never makes the checker refuse. Before bases and
@@ -1167,6 +1182,7 @@ as SAL's `_Success_` annotation does:
 | --- | --- |
 | `(success zero)` | the integer result is 0 (`stat`, `lstat`, `fstat`) |
 | `(success arg K)` | the result equals integer value argument `K` (`fread`'s `n`) |
+| `(success nonzero)` | the `bool` or integer result is nonzero (inferred for out-parameters, "Out-parameters written on success") |
 
 The init and counted-init effects of such a call hold only where it succeeded. At the call, the bytes they
 initialized are put back as they were before it, the failure state, and the success state is kept aside. The call's
@@ -1184,6 +1200,96 @@ each flag implied where it is nonzero, and the else arm each flag implied where 
 `if (stat(d, &st) != 0 || !S_ISDIR(st.st_mode)) return ...;` the struct is filled (`success/stat_or.cpp`). `fread(h, 1, n, f) == n && h[0] == 1` is checked, while the same read after `||`
 (`success/fread_or.cpp`) or with the result unused (`success/fread_unchecked.cpp`) is `uninitialized`. Any change to
 the snapshots' bytes drops them, as for a guard flag's object.
+
+### Out-parameters written on success
+
+First-party code is full of `bool f(const T &in, U *out)` and `int f(..., U *out)` that write `*out` only on the path that
+returns the success value: `U u; if (f(in, &u)) use(u);`. The inferred mode of `out` used to be `write` (the callee needs an
+initialized object), so every caller had to initialize `u` first. A third result source says it:
+
+| Result source | The call succeeded where |
+| --- | --- |
+| `(success nonzero)` | the `bool` or integer result is nonzero |
+
+It joins `(success zero)` and `(success arg K)`, and is parsed alike by the checker, the QBE emitter and its oracle (one
+operand-less form, any other `(success ...)` shape is `success contract form`; the checker refuses it on a result that is not
+an `int`, `long` or `bool`). At a call, the init effects hold only where the result is nonzero, as for `stat`.
+
+**Caller side.** Everything is the existing flag machinery (`succ:%R`, `implies:`, `impliesz:`). The test of the result for
+`(success nonzero)` is the register itself (`if (f(in, &u))`), `(ne R 0)` and `(eq R 0)` (`!f(in, &u)`). `&&` and `||`
+need nothing new. So:
+
+| Shape | Result |
+| --- | --- |
+| `if (f(in, &u)) use(u);` | checked |
+| `if (!f(in, &u)) return; use(u);` | checked (the fallthrough is the arm where the call succeeded) |
+| `if (f(in, &u) && u.a > 3) ...`, `if (!f(in, &u) \|\| u.a < 0) return; use(u);` | checked |
+| `f(in, &u); use(u);` (result ignored) | `uninitialized` |
+| `if (f(in, &u)) {...} else use(u);` | `uninitialized` |
+| `if (f(in, &u) \|\| c) use(u);`, a read after the `if` joins | `uninitialized` |
+| `bool ok = f(in, &u); if (ok) use(u);` | `uninitialized`, see below |
+| `int` result with `(success zero)` read under `if (f(&u))` or `!= 0` | `uninitialized` (those arms are the failure) |
+
+A register that a `(set ...)` reassigns is no success call's result any more: the success state of its call is dropped.
+
+**Callee side: the inference and its verification.** `search_modes` starts every pointer argument at `read` and advances the
+ones a diagnostic names. When `contract-output-uninitialized` names an `init` argument (some return leaves it unwritten), the
+search first tries a success condition with the argument still `init`, before moving it to `write`: `nonzero` for a `bool`
+result, `nonzero` then `zero` for an integer result (`int f(...)` that returns 1 on success, or 0 on success, as in POSIX).
+Each candidate is the same verification run as any: the body's states at `return` nodes. So the unconditional `init`/`write`
+form is always preferred when it verifies: a function that writes `*out` on failure too keeps plain `init`, and a caller
+may ignore its result (`success/out_unconditional.cpp`). If no success condition verifies, the argument moves on to `write`
+as before, and the search starts over from the unconditional form for the other arguments. A success condition on a summary
+that ends with no `init` argument is dropped. Several `init` out-parameters all fall under the one condition; an argument the
+body writes on every path is also conditional then, which is weaker for the caller but sound.
+
+The verification (`check_contract_exit`, `success_exit_state`): a summary with a success condition requires an `init`
+argument's bytes only at the `return` statements where the result may be a success value. The CFG has one node per `return`,
+and its state is the join of the paths that reach it, so the check is path-sensitive without any new analysis:
+
+- `return` of a constant: decided by its value. `return false`/`return 0` (nonzero kind) or `return -1`/`return 2`
+  (zero kind) is a failure return and requires nothing; `return true`, `return 1`, `return 0` (zero kind) requires the
+  argument written.
+- `return %R` where `%R` tests a success call's result, forwards one, or was set by `&&`/`||` where such tests held
+  (`return inner(in, out)`, `return inner(in, out) && out->a > 2`): the state at the return is taken in the arm where `%R` is
+  nonzero (zero), exactly the state `if (%R)` would give its then arm. The flags `implies:%R`/`impliesz:%R` say which calls
+  succeeded there. A register that was set only to the failure constant is never a success.
+- any other value (a load of a local that `ok = true` set, `return x > 5`, a call of a function with no success condition,
+  `return inner(...) || c`): it may be a success value on every path, so the argument is required there as in an unconditional
+  summary, which usually makes the candidate fail: **no success summary, the old `write` summary is what remains**.
+- falling off the end (`function-exit`) is required unconditionally.
+- exceptions: an exceptional exit is not a return. The caller's object is as the call found it, the failure state (the
+  caller's handler that reads it reports `uninitialized`: `success/out_catch_reads.cpp`).
+
+**Soundness.** The summary says: whenever the call returns normally with a success value, every byte of every `init`
+argument is initialized. The verification covers every normal exit (each `return` node, each fall off the end) and, at each,
+either the result is a constant failure value (nothing is claimed) or the claim is checked in a state that is a superset of
+the paths where the result is a success value: a constant success value gives the node's whole state; a register's value is
+only used to *narrow* the state through the same implications the checker already trusts for `if` arms (`implies:`,
+`success_test`); anything else is not narrowed. A path that returns a failure value but did write is harmless: the caller's
+failure state puts the bytes back as unwritten, which is never more initialized than the truth. At the call, the init effects
+are reverted on the failure state exactly as for `stat`, so `f(in, &u); use(u);` and a failure arm still report. The caller
+trusts the success flag only where it tests the call's own register: the register itself or a comparison of it against 0; a
+comparison with another value or a copy of the result into a local gives it nothing.
+
+**Left refused (reported as `uninitialized`, never accepted).**
+
+- `bool ok = f(in, &u); if (ok) use(u);`: the success flag is followed through registers only. A local `ok` holds the result
+  across statements, and the flag of the call would have to be tied to the local slot on every path that reaches the test (a
+  loop, a store between the call and the test, a second store). Tracking it would need its own soundness argument about the
+  slot's single definition and the snapshots; not implemented. The flag is also not followed through `iconv` (`f() == true`).
+- `(success nonzero)` can also be written in a declared contract (and a defined function with one is verified as above);
+  inference is only the way first-party code gets it.
+- a function that returns a computed value whose truth implies the write (`return n > 0` after `if (n > 0) *out = ...`):
+  the checker does not track the scalar, so the candidate fails.
+- the success flag is per call, not per argument: a function that writes one out-parameter always and another on success
+  gets both as conditional.
+
+The shipped first-party sources: `lib/ast/nfcast_core.cpp`'s `string_to_number` (`std::int64_t i;` for `str_to_int`, whose
+inferred summary is now `(returns bool (success nonzero)) ... (init long)`) and `raw_equal` (`std::int64_t k;` for
+`float_to_integer`, which returns `nfcr_f2i(d, out) != 0` where `nfcr_f2i` is `(returns int (success nonzero))`) no longer
+need their `= 0` initializers, and are reverted. `Builder::free_index`'s `FreeVar f{...}` is not an out-parameter case (an
+implicit constructor leaves scalar members unset, a partial initialization the checker does not model), and stays.
 
 ### C++ output streams (`scripts/pathb-stdio.effects`)
 
@@ -1561,7 +1667,8 @@ and `_M_data()` returns that pointer. No `from-arg` offset names that memory. An
   (nothrow) (noescape) (closed) (args (read (struct "Str"))))
 ```
 
-`(owned K KIND)` takes the argument index and `shared` or `exclusive`, with the same rules on the
+`(owned K KIND)` (also `(owned K KIND (index N))` and `(owned K KIND (elem N))`, which select one element: see "Disjoint element
+references") takes the argument index and `shared` or `exclusive`, with the same rules on the
 source's mode and on `const` pointees as `from-arg`. Its range is the whole argument, so it overlaps
 any other source in that argument and cannot be combined with one. The checker, the QBE emitter and
 the emitter oracle parse it alike. At a call:
@@ -1621,6 +1728,108 @@ new form:
   result `inactive-loan` (`getter_held_expired.cpp`). A member that holds a plain pointer to a local with no loan (an
   aggregate-initialized `Parser ps{toks, 0}`, where no constructor's `into` effect lent it) names no loan to keep, and the
   call is refused (`owned result of a reference member that names no loan`); a constructor-bound member has the loan.
+
+### Disjoint element references
+
+`std::vector<T>::operator[]` takes the vector exclusively and returns an exclusive owned pointer, so two element references
+of one vector were `loan-conflict`, as two `&mut` of one `Vec` are: `auto &a = v[0]; auto &b = v[1]; use(a, b);` and
+`swap(v[i], v[j])` with different indices are valid C++. An owned source may now say which element of the owner's memory a call
+selects, and two references to provably different elements of one container are live together
+(`tests/pathb-borrow/elements/`).
+
+```text
+(call-effects "at" (returns (ptr int) (owned 0 exclusive (index 1))) (nothrow) (noescape) (closed)
+  (args (write (struct "Vec")) (value long)))
+(call-effects "front" (returns (ptr int) (owned 0 exclusive (elem 0))) (nothrow) (noescape) (closed)
+  (args (write (struct "Vec"))))
+```
+
+`(owned K KIND (index N))`: the result is the element that the `value` argument N selects of the memory argument K owns:
+address `base + N * sizeof(T)`, `T` the result's pointee (a `void` or unsized pointee is refused, since the range needs the
+element size; `KIND` is `shared` or `exclusive`, not `addr`). `(owned K KIND (elem N))`: element N itself (`front()` is element
+0). Both are trusted at calls, like every owned contract, and not checked against a defined body (`std::string`'s
+`operator[]` has a body that is). `scripts/pathb-containers.effects` and `scripts/pathb-string.effects` give `operator[]` and
+`at` of `std::vector`, `std::deque` and `std::string` the index form (const and non-const), and `front` the element form.
+`back()`, `data()`, `begin()`, `end()` and every mutator keep the plain form: the whole range. The three copies of the
+call-effects parser (`scripts/pathb-borrowck.rb`, `scripts/pathb-qbe-emit.rb`, `tests/mruby/oracle/pathb-qbe-emit.rb`) accept
+the same forms and refuse the same malformed ones (`tests/pathb-borrow/elements/form_*.ir`).
+
+**What a loan and a pointer carry.** At such a call the checker names the element as a descriptor:
+
+- `c|INDEX|SIZE`, for a constant index (the argument is a constant, or a register or local variable the checker knows to hold
+  one), the byte range `[INDEX * SIZE, (INDEX + 1) * SIZE)` of the owner's memory, with `SIZE` the element size of the result
+  type. An index of 2^40 or more is not tracked (the element is out of any real container, but its range must not be able to
+  wrap into another).
+- `s|SYM|SIZE`, for an index that is a symbolic value (below).
+- Nothing, for any other index: the whole range, as before.
+
+The implicit loan of a local vector (`&CALLEE#N`, as for any owned source) records the descriptor in the state
+(`elem:ID`), and the owned pointer it gives carries it as a tag after its range, `owned:ID @OFF+WIDTH #DESC@D`; a pointer given
+through a reference parameter's loan (no loan of its own) carries the same tag. `D` is how far into the element the pointer
+has moved. The call being applied (`@elem_new`) is compared with each live loan and each owned pointer of the same container
+at the two places where a call conflicts with them: an access to the vector's bytes (the argument of the call, whose loop over
+the live loans of the place skips a loan whose descriptor is provably different from the call's) and the end of the owned
+pointers a mutation through a loan gives (`expire_owned`, which keeps a tagged pointer whose descriptor is different from the
+call's). Every other access to the vector, a call without an element source in particular, has no descriptor and conflicts
+with every live loan and pointer exactly as before: `push_back`, `emplace_back`, `insert`, `erase`, `resize`, `reserve`,
+`clear`, `assign`, `swap`, `operator=`, a move, a destructor, a non-const `begin()` and `data()` take the vector exclusively,
+so a live element reference conflicts with them, and an element reference taken while an iterator or a `data()` pointer is
+live conflicts with theirs (`neg_mutators_*.cpp`, `neg_iterator_local.cpp`). A reference that outlives the vector is
+`inactive-loan` as before (`neg_scope.cpp`). Const references are shared loans: any number of them are live together, of the
+same element too (`pos_const.cpp`).
+
+**When two descriptors are different.** Both must name an element of the same size, and
+
+- two constants differ (their byte ranges `[I * SIZE, (I + 1) * SIZE)` do not overlap), or
+- two symbolic values are `conv(TOKEN + K0) + K1` of the same token, type and conversions, with exactly one of `K0` and `K1`
+  different: an addition of a constant and a widening conversion are injective, so the same value cannot give the same index
+  for two different constants.
+
+A constant against a symbolic value, two symbolic values of different tokens or shapes (`v[i]`, `v[j]`) and a symbolic pair
+whose two constants both differ are not provably different, and conflict.
+
+**Symbolic values** are tracked only in a function that calls an element source with an index that is not a constant, and only
+for integer locals that are plain slots (an argument region, whose memory the caller may alias, is not one). A symbolic value is
+a string, `c,T,N` for a constant and `v,TOKEN,T0,K0,CHAIN,K1` for `conv(TOKEN + K0) + K1`, that a register (`sym:%N`) or a
+variable (`sval:SLOT:OFF:WIDTH`) holds in the state. `iconv` to a type of the same width or wider (`CHAIN`), `wadd`, `cadd`,
+`wsub` and `csub` of a constant make the values; any other operation, a narrowing conversion included, makes none.
+
+- A load of a variable gives the value known for it (its last store of a known value, or an earlier load) or, when none is,
+  a new token named by the load. Every write of the variable's bytes forgets the value: a store, a call that takes its address,
+  a store through a pointer to it (the writes all pass through `access`, which looks at the slot the place resolves to).
+- The same load in the next iteration of a loop would give the same token to another value, so a load that makes a token that
+  the state may already name forgets every value, element descriptor and pointer tag made from it (`purge_token`).
+- A loop head gives each integer variable a new token, named by the head and the variable (`generalize_syms`), on its
+  entry edge and its back edge alike, and forgets what was known of the old one. The first and the later iterations then agree,
+  and what a pointer kept across iterations says of the old value (`neg_loop_carried.cpp`) is not related to the new one.
+- A join of two different values of a variable has no value: the next load makes a token.
+
+**Pointer arithmetic.** A pointer into an element may move: a field's address is a constant displacement, and `&v[0] + 1` reaches
+the next element. A tagged pointer moved by a constant stays within its element while `0 <= D + displacement < SIZE`, and keeps
+its tag; any other movement (a dynamic index, a displacement out of the element, `moved` for an iterator) drops the tag, and the
+loan it came from is treated as a whole-range loan for the rest of the function (`@elem_demoted`: the flag is set while the
+fixpoint visits the pointer arithmetic and the report pass reads it, so it holds at every conflict that is reported). `neg_arith.cpp`
+checks that `int *p = &v[0]; int *q = p + 1;` against `v[1]` is still `loan-conflict`.
+
+**Soundness.** A call without an element source behaves as before, and so does an element call against everything that has no
+descriptor, so the only new acceptance is two element calls on one container, with provably different descriptors. The
+contract says that call's result is the element at `base + index * sizeof(T)` and that it changes nothing, so the loans of the
+two calls cover different bytes, unless an index is out of range. A constant index is checked against a bound (and the byte
+ranges compared with the real element size from the call's result type, an unknown size being no element source at all), so
+a large constant cannot wrap into another element; a symbolic index is in range, as in the real call: an index out of
+the container is undefined behaviour whatever the checker says, and the range of an out-of-range index of a symbolic value
+could alias an element only through a wrap of `index * SIZE` that no in-range index makes. The checker keeps the
+other cases of aliasing it did not have to prove: a pointer's displacement, a value it cannot name, and the join and the loop
+that forget a value. The symbolic values are must-facts: a value is dropped by any write the checker sees, so a pointer that
+is made from one is never compared with the variable's later value, and every token a loop could reuse is regenerated.
+Bounds are not tracked.
+
+**Not covered.** Through a reference parameter, an element reference and a non-const `begin()` iterator are both owned pointers of
+the parameter's loan, which a call that only takes the address (`begin()`) does not mutate, so they coexist (this was so before; a
+local vector conflicts). `std::array` still has no contract. A read of the whole vector (`v.size()`, `v.empty()`) while an exclusive element reference is live is `loan-conflict`
+as before: the call reads only the vector's header, which no element reference reaches, but the contract has no way to say so yet.
+The same index twice in one expression (`lines[i] = f(lines[i])`) is the same element and still conflicts. An element reference alive across a call of an element source with an
+index of another shape is still `loan-conflict`: write the two indices as one variable plus constants.
 
 ### Iterators
 
@@ -2074,6 +2283,8 @@ The search is a verification loop, not a separate analysis:
    and the search goes on (`members/held_write_mixed_ok.cpp`). A parameter with a `(readonly %N)` fact
    (a Rust `&T`, from the monomir translator) is only ever `read`, and as a result's source only
    `read`/`shared`.
+   An `init` argument that some return leaves unwritten first tries a success condition (`(success nonzero)`, for an integer
+   result also `(success zero)`) before it moves to `write`: "Out-parameters written on success".
 3. A pointer result tries each argument region and each aligned offset in turn. Its source
    argument tries `write`/`exclusive` first, because a pointer to non-`const` lets the caller
    write through it. It then tries `read`/`shared`, then `write`/`shared`.
@@ -2299,11 +2510,9 @@ What stays refused for its own sake:
 - A by-value `std::string_view` parameter's data pointer (`State::str`): see the `memory call arguments require known local
   provenance` row above.
 
-- An out-parameter written on some paths only (`float_to_integer(d, &k) && k == a.i`: the inferred mode is `write`, so the
-  object must be initialized by the caller). A summary form that says "initialized when the result is nonzero" would need
-  the `(success ...)` conditions extended to bool and a path test of the returned value in the verifier. With the leaf
-  functions summarized, `raw_equal` reached this and reported `uninitialized: k`, as the earlier first-party census triage
-  describes; its source now initializes `k` (`lib/ast/nfcast_core.cpp`), as `str_to_int`'s callers do.
+- An out-parameter written on some paths only (`float_to_integer(d, &k) && k == a.i`: the inferred mode was `write`, so the
+  object had to be initialized by the caller). Fixed: "Out-parameters written on success" (`(success nonzero)`, verified at
+  each `return`); the initializers of `raw_equal`'s `k` and `string_to_number`'s `i` are reverted.
 
 Measured on the third census's per-function run (`--emitted-only --infer-summaries --infer-loan-ends`, every effects file),
 refused functions before and after, with the first-party ones in parentheses (library instantiations excluded by name):
@@ -2481,6 +2690,9 @@ A census of first-party files reported `uninitialized` errors that were not life
   implicit constructor that leaves scalar members unset likewise; it has no path-sensitive "written when it returns true" nor a
   partial initialization. The sources initialize the object (`= 0`, brace initialization of every member), which changes no
   behaviour. Both were refused before, and showed once the string and container contracts let the checker reach them.
+  Update: the out-parameter case (`string_to_number`'s `i`, and `raw_equal`'s `k`) is now accepted without the initializer
+  ("Out-parameters written on success"); `free_index`'s `FreeVar f` is a partial initialization, not an out-parameter, and
+  keeps its brace initialization.
 
 ## Broad census of first-party sources
 
@@ -2572,3 +2784,25 @@ general suites and is not gated.
 
 Local check before pushing: `scripts/pathb-borrowck-gate.sh` (needs `build/pathb`). A deliberately dangling local
 (`int* p; { int x = 0; p = &x; } return *p;`) in a touched file fails with `main: use-after-scope: x`.
+
+### Census of the files that use `std::optional` (before the optional layout merged)
+
+The `std::optional<T>` layout ("Semantic struct layouts") gives more structs a record, so more contracts are usable and more
+functions are checked. The census was run over the 34 first-party `.cpp` files that use `std::optional` directly or include a
+header that does (the known unlowerable files left out; 15 minutes per step), once without the layout and once with it:
+
+| | without | with |
+| --- | --- | --- |
+| files | 34 | 34 |
+| gate exit | 3 for 32, 1 for 1 (`nfcuop_hir.cpp`), timeout for 1 (`nfcuop_cgen.cpp`) | the same |
+| functions | 11852 checked (10377 inferred), 9840 refused, 1 error | 11907 checked (10743 inferred), 9380 refused, 1 error |
+
+The layout adds no error and no crash: 22 files gain checked functions or lose refusals, and the one error (`missing-drop: tmp.2` in
+`nfcuop::hir::Node::attr_ints`, `a ? a->ints : std::vector<int64_t>{}`) is the same on both sides. The layout did expose one
+checker defect: `tools/pathb-ptx-emit/emit_fn.cpp` and `module_decls.cpp` exited 2 (`returned alias contract form`). `std::vector<bool>`
+now has a layout (its bit-reference structs are described), so the `std::vector<T>::operator[] const` system-effects template
+(`(returns (owned 0 shared (index 1)))`) was applied to `std::vector<bool>::operator[] const`, which returns a `bool` by value, and a
+returned alias on a non-pointer result is malformed. A system-effects template whose `returns` names an alias (`owned`, `from-arg`,
+`loaded`) is now skipped for a function whose result is not a pointer. Sound: no contract means the call is refused, and such a
+template could never have been applied to a function with that result (exit 2); a pointer result is matched as before
+(`members/vector_bool_value_result.cpp`).

@@ -654,12 +654,12 @@ class BorrowCallEffects
       into_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'into' }
       uses_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'uses' }
       held_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'held' }
-      # (success zero), (success arg K): the call succeeded when its integer result is 0, or equals argument K (an int
-      # value argument): its init and counted-init effects hold only then (stat, fread; see apply_call).
+      # (success zero), (success arg K), (success nonzero): the call succeeded when its integer result is 0, or equals argument K
+      # (an int value argument), or its integer or bool result is nonzero: its init and counted-init effects hold only then (stat, fread; see apply_call).
       success_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'success' }
       alias_forms -= into_forms + uses_forms + held_forms + success_forms
       raise bad, 'success contract form' unless success_forms.length <= 1 &&
-        success_forms.all? { |g| g == ['success', 'zero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
+        success_forms.all? { |g| g == ['success', 'zero'] || g == ['success', 'nonzero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
       # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
       external_result = alias_forms == [['external']]
       if external_result
@@ -751,11 +751,16 @@ class BorrowCallEffects
             raise refused, 'a loaded result has no other source' unless alias_forms.length == 1
             next loaded_source.call(form)
           end
+          # (owned K KIND (index N)) and (owned K KIND (elem N)): the element of memory argument K owns that the value
+          # argument N selects, or element N itself (front()); trusted at calls, see "Disjoint element references".
+          pick = owned && form.length == 4 ? form[3] : nil
           unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2 && form.is_a?(Array) &&
-                 (owned ? form.length == 3 : form.length == 4 && form[0] == 'from-arg') &&
-                 (%w[shared exclusive].include?(form[-1]) || (owned && form[-1] == 'addr'))
+                 (owned ? (form.length == 3 || (form.length == 4 && pick.is_a?(Array) && pick.length == 2 && %w[index elem].include?(pick[0]) && form[2] != 'addr')) :
+                          form.length == 4 && form[0] == 'from-arg') &&
+                 (%w[shared exclusive].include?(owned ? form[2] : form[-1]) || (owned && form[2] == 'addr'))
             raise bad, 'returned alias contract form'
           end
+          kind = owned ? form[2] : form[-1]
           index = layouts.number(form[1])
           offset = owned ? 0 : layouts.number(form[2])
           source = args[index]
@@ -763,13 +768,13 @@ class BorrowCallEffects
             raise refused, 'returned aliases require an addr, read or write source argument'
           end
           # An address-only source grants what the caller's place grants: the callee does not access it.
-          if form[-1] == 'exclusive' && !%w[addr write advance].include?(source[0])
+          if kind == 'exclusive' && !%w[addr write advance].include?(source[0])
             raise refused, 'exclusive returned aliases require an addr or write source argument'
           end
           # A pointer to const grants no writes, so its alias is shared.
           pointee = result[1]
           pointee = pointee[1] while pointee.is_a?(Array) && pointee[0] == 'const' && pointee.length == 2
-          if !pointee.equal?(result[1]) && !%w[shared addr].include?(form[-1])
+          if !pointee.equal?(result[1]) && !%w[shared addr].include?(kind)
             raise refused, 'returned aliases of const pointees must be shared'
           end
           width = (pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size])
@@ -779,7 +784,17 @@ class BorrowCallEffects
           if offset + width > (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size])
             raise refused, 'returned alias range escapes its source argument'
           end
-          {arg: index, offset: offset, kind: form[-1], width: width, owned: owned}
+          picked = {}
+          if pick
+            pointee_size = pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+            raise refused, 'element sources require a sized pointee' unless pointee_size > 0
+            at = layouts.number(pick[1])
+            if pick[0] == 'index'
+              raise refused, 'element sources take a value argument for the index' unless at != index && args[at] && args[at][0] == 'value'
+            end
+            picked = pick[0] == 'index' ? {index: at, elem_size: pointee_size} : {elem: at, elem_size: pointee_size}
+          end
+          {arg: index, offset: offset, kind: kind, width: width, owned: owned}.merge(picked)
         end
       elsif result.is_a?(Array) && !external_result && !unknown_result
         raise refused, 'call effects support only void or scalar results'
