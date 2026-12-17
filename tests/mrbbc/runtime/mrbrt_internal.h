@@ -341,12 +341,13 @@ typedef struct MHash {
   /* the index of a hash with many keys (hash_index): open addressing of k + 1 by the keys' codes, over keys[0, idx_n);
    * built when looked up, extended by appends, dropped (hash_dirty) when a key is removed or moved. idx_off: a key has no
    * code (an object, a bignum, ...), so the hash is searched in order until it changes. */
-  long *idx;
+  void *idx; /* slots of 16 bits, or 32 with fl.idx32 */
   long idx_cap, idx_n;
   struct {
     unsigned has_dflt : 1;
     unsigned ident : 1; /* compare_by_identity: the keys are compared by identity, not by eql? */
     unsigned idx_off : 1;
+    unsigned idx32 : 1;
   } fl;
 } MHash;
 
@@ -563,7 +564,7 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
        BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
-       BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE,
+       BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE, BC_RATIONAL,
        BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain

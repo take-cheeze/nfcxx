@@ -659,7 +659,8 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     /* the Complex (and Numeric) parts: real, imaginary, conjugate, arg, abs2, rectangular, polar, real? */
                     MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
                     MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
-                    MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY, MRBBC_M_SUCC, MRBBC_M_ID2NAME, MRBBC_M_START };
+                    MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY, MRBBC_M_SUCC, MRBBC_M_ID2NAME, MRBBC_M_START,
+                    MRBBC_M_TO_R, MRBBC_M_NUMERATOR, MRBBC_M_DENOMINATOR };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -979,7 +980,7 @@ enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SO
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
                       MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG, MRBBC_B_REDUCE,
                       MRBBC_B_PARTITION, MRBBC_B_SORT_BY_BANG, MRBBC_B_MAX_BY, MRBBC_B_MIN_BY, MRBBC_B_EACH_PAIR, MRBBC_B_SUM,
-                      MRBBC_B_EACH_LINE };
+                      MRBBC_B_EACH_LINE, MRBBC_B_BSEARCH };
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* The builtins of any argument count of mrbbc_send_more, by code (args are R[a+1] on, nargs their count): slice! of a String
  * or an Array, Array#rotate and rotate!, unshift and prepend (UNSHIFT_SPLAT: args[0] is the Array of a splat), tr, tr!,
@@ -998,11 +999,14 @@ enum mrbbc_send_more { MRBBC_X_SLICE_BANG, MRBBC_X_ROTATE, MRBBC_X_ROTATE_BANG, 
 void mrbbc_send_more(MV *dst, const MV *recv, const MV *args, long nargs, int which);
 /* Kernel#Complex(a[, b]) of the arguments argv[1..argc] (argv[0] is self): a Complex of Integer or Float parts. */
 void mrbbc_kernel_complex(MV *dst, MV *argv, long argc);
+/* Kernel#Rational(x[, y]) of the arguments argv[1..argc] (argv[0] is self). */
+void mrbbc_kernel_rational(MV *dst, MV *argv, long argc);
 /* recv.KIND.with_index(offset) { |x, i| } and recv.KIND.each_with_index { |x, i| } of a blockless map, each, select,
  * filter, reject, filter_map or flat_map (the lowering fuses the two calls; no Enumerator is made): the block gets each
  * element of an Array (a Hash's [key, value] pairs, a Range's Integers) and its index plus the offset (nil: 0). */
 enum mrbbc_with_index { MRBBC_WI_MAP, MRBBC_WI_EACH, MRBBC_WI_SELECT, MRBBC_WI_REJECT, MRBBC_WI_FILTER_MAP, MRBBC_WI_FLAT_MAP, MRBBC_WI_EACH_LINE };
 void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, int kind);
+void mrbbc_with_object(MV *dst, const MV *recv, const MV *obj, const MV *blk);
 /* The last match of a Regexp ($~ and the globals made from it), which =~, match, ===, and the block forms of sub, gsub,
  * sub!, gsub! and scan set (one state for the program, as mruby-onig-regexp's globals are, not one per frame as CRuby's):
  * which is a group number 0..9 ($& is 0), or one of enum mrbbc_match_global. */
@@ -1160,6 +1164,7 @@ void mrbbc_global_variables(MV *dst);
 void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val);
 /* CLASS (is_module 0) and MODULE (1) in a `class << self` body: a class of the singleton class of the class target */
 void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, long is_module);
+void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name);
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);

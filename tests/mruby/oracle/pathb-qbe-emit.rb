@@ -867,7 +867,7 @@ class BorrowCallEffects
         raise bad, 'held contract form' unless form.length == 4 && %w[read write].include?(form[3])
         layouts.number(form[2])
         arg = args[layouts.number(form[1])]
-        raise refused, 'held effects require a read or write argument' unless arg && %w[read write].include?(arg[0])
+        raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval].include?(arg[0])
       end
       # Sources in one argument must be disjoint ranges: a call takes a loan of each.
       taken = (alias_result || []) + into.map { |t| t[:source] }

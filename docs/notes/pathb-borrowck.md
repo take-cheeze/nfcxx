@@ -1601,8 +1601,7 @@ address of the storage inside the object (`from-arg 0 0`, so a use after the `st
 `any_data_dangle.ir`); a store of a pointer that is not external into it is refused, so no local address gets in (the argument the
 `std::function` contracts rest on). `_Base_manager<F>::_M_get_pointer` returns the functor the same way, `~_Function_base` takes the
 object exclusively (an uninitialized one is an error, `function_base_uninit.ir`), and `type_info::name()`/`operator==` read constant,
-external objects. Still refused: `_M_init_functor`, `_M_create`, `_M_manager` and the constructor from a callable, because a lambda
-may capture a local by reference and the object keeps it (the reason the constructor has no contract).
+external objects. The constructor from a callable is described only for plain closures ("std::function from a lambda" below).
 
 **Destroy and construct** (`std::destroy_at`, `std::_Destroy` in its one, two and allocator forms, `_Destroy_aux<false>::__destroy`,
 `allocator_traits::construct`, `std::_Construct`): `heap` for the object or range, `addr` for the end of a range and the empty
@@ -1634,8 +1633,8 @@ control block is `heap`), `_Sp_counted_ptr` and `_Sp_counted_ptr_inplace` dispos
 return it as external memory, so the pointer is `external` (a member of the owner's managed object, a global); a local's address is
 refused (`shared_ptr_alias_get_local_refused.cpp`, `shared_ptr_alias_deref_local_refused.cpp`; `shared_ptr_alias_ok.cpp`). The managed object is
 external memory, as for `unique_ptr::get`: a use after the last owner ends is not detected. A pointer to a `shared_ptr` that ended is
-`use-after-scope` at `reset()` (`shared_ptr_dead_conflict.cpp`). `std::make_shared` is not described (the allocator tag and the
-in-place constructor take the arguments by forwarding reference).
+`use-after-scope` at `reset()` (`shared_ptr_dead_conflict.cpp`). `std::make_shared` is described in "std::function from a lambda, and
+std::make_shared" below.
 
 **Known limitations of this batch** (not regressions; each has a test of the current behaviour, `known_*.cpp`):
 
@@ -1778,6 +1777,85 @@ the 35 files that finished in both runs). No file gained a refusal, 0 errors, ev
 - The census's top callees are first-party functions (`nfcpoly::detail::Var`'s constructors, `TypeDesc::operator=`, `Context::impl`,
   `from_var`, `arg_from`): they are checked code whose bodies are refused further down (a `std::function` or `std::variant` member, a
   `void *` provenance), not library contracts.
+
+### std::function from a lambda, and std::make_shared (`tests/pathb-borrow/function_lambda/`)
+
+The fourth batch left the constructor of a `std::function` from a callable (and its assignment, `_M_init_functor`, `_M_create`,
+`_M_manager`) and `std::make_shared` without contracts, because the object keeps what it is built from: a lambda that captures a local
+by reference, or a struct that keeps a pointer or `std::string_view` of an argument, would hold a local's address. The rule is now
+that the object is safe **iff everything the callable (or the built `T`) keeps cannot hold a local address**, decided from the
+`(borrow-layout ...)` forms of the module. Two new template modes (checker only; `system-effects` is never read by the QBE emitter, so
+the three parsers of the effects forms are unchanged):
+
+- `functor` (an argument after the object): the argument is a pointer to the callable's closure struct, accepted when
+  `system_effects_closure` holds: every field is a scalar that is not a data pointer, a
+  `std::string`, a `std::vector<E>` or `std::function` of such (a vector's element type is the pointee of the first pointer of its
+  layout), or a struct of those (depth 4). A lambda without captures has a layout without fields. A `[&]`/`[&x]` capture is
+  lowered as a pointer field, so it is not plain, and neither are a captured pointer, `this`, a `std::string_view`, a `std::span`, a
+  `std::shared_ptr` or a struct holding one. The call is then refused as before (`calls require lifetime/effect contracts`). Used by
+  `function(F &&)` (`EC1I`, `EC2I`) and `operator=(F &&)` (`EaSI`). The function object's own contracts rely on "no local address
+  ever gets in", and this is the only way a callable enters, so they stay sound.
+- `forward` (after a `result` buffer that is a `std::shared_ptr<T>`): the arguments `std::make_shared<T>(args...)` forwards by
+  reference to `T`'s constructor (up to four). `T` is read from the first pointer of the result's layout (`_M_ptr`) and must itself be
+  closure-plain, so it keeps no address whatever its constructor does with an argument (a struct with a pointer, reference or
+  `std::string_view` member is refused, which is what makes `make_shared<H>(&local)` and `make_shared<R>(x)` with a `const int &`
+  member refused); each argument must be a scalar, a string literal (`cstr`) or a plain value of the closure kind. A pointer
+  argument (a `const char *` for a `std::string`) is refused.
+
+The program's own code that only these trusted functions reach (the lambda's `operator()`, `T`'s constructors, the closure's
+copy constructor) used to leave the checked set with them. The functions with a `functor` or `forward` contract (`SYSTEM_ENTER`)
+are now scanned through the bodies of the system functions below them (not checked themselves) for the program's own functions, which
+are live and checked: a lifetime error in a lambda body is an error (`lambda_body_error.cpp`), and a body the checker cannot yet
+handle (an indirect call through a captured function pointer, `contracted calls require direct function symbols`) is refused instead of
+silently accepted.
+
+**Soundness argument.** The `std::function`/`shared_ptr` object holds a copy of the callable. A copy of a closure-plain closure
+holds no address of anything (scalars, code addresses, strings and vectors that own their characters, nested function objects whose
+contents came in only through these contracts), so no local's address is in the object, whatever the program does with it afterwards
+(returning it, moving it, assigning it, calling it). A callable that is not plain gets no contract, so a call that would keep a
+reference is refused, never accepted. The same holds for `make_shared` since a `T` that is plain cannot keep an argument's address.
+
+**Review fixes (three holes).** (1) A function-pointer field is no longer plain: a cast can put a data address in one
+(`reinterpret_cast<int(*)()>(&x)`), and the layout does not show where it came from (`fnptr_cast_refused.cpp`,
+`fnptr_via_voidptr_refused.cpp`, `make_shared_fnptr_member_refused.cpp`). A lambda that captures a function pointer is refused.
+(2) `forward` has no escape effect, so a user type's constructor could store the address of a forwarded argument (`int &`, `const int &`,
+a struct) in a global (`make_shared_ctor_leaks_*_refused.cpp`). `make_shared<T>(args)` with arguments is therefore described only when
+`T` is a scalar, a `std::string`, a `std::vector` or a `std::function` (library code, no such constructor); a user type is described
+with no arguments only. (3) The control block's vtable reaches `~T` and `T`'s constructors through `_M_dispose`, which no
+body-walk saw. The scan for program code below a `functor`/`forward` contract now also passes through globals (the vtable), so
+`~T` is checked (`make_shared_dtor_error.cpp`); the constructor from a raw pointer, `shared_ptr<T>(new T)`, has the same
+scan (`shared_ptr_new_dtor_error.cpp`; its unchecked destructor was already so on main before this branch, the contract being the
+fourth batch's). The constructor from a pointer to a type whose destructor leaks remains unchecked in every other path
+(`unique_ptr` and the deleter forms are not covered).
+
+**Not added, and why.**
+
+- Carrying the loan. A `[&x]` lambda in a `std::function` that stays inside the frame is safe, and common (`[&]` is the usual
+  capture of first-party code), but accepting it needs the function object to hold loans of its captured locals and `operator()` to
+  use them, a new kind of pointer-holding object. It is refused, as is the same capture returned (`lambda_ref_return_refused.cpp`
+  is the must-reject; no dangling function is ever accepted).
+- A callable passed as a function pointer or a `std::reference_wrapper`/`std::ref`/`std::bind` with references: a `reference_wrapper` is
+  a pointer field, so it is refused; `std::bind` of plain values has a closure of plain `_Tuple_impl` structs and would pass if its
+  own contracts existed (no census file uses `std::bind`, so none were added). `std::allocate_shared` and `std::make_unique`
+  appear in none of the census files and are not described.
+- A `std::function` captured by value is accepted by its name (its contents came in only through these contracts); a captured
+  `std::shared_ptr`/`std::unique_ptr` is refused.
+- `make_shared` with a user type whose constructor leaks the address of an argument through a global or an out parameter
+  (`G(const int &x) { gp = &x; }`): the constructor is checked as program code now, but the call's `(noescape)` claim is not tested
+  against its summary. `vector::emplace_back` of the same type is accepted the same way (`known` gap of the earlier batches).
+- Indirect calls in a lambda body (`p(2)` through a captured function pointer) make the lambda body, now checked, refused.
+
+**Census** (`scripts/pathb-borrowck-census.sh`, the gate view with the eight effects files, `-j 2 -t 900`, the 29 first-party files
+under 100 kB that mention `std::function` or `make_shared`; the callee-naming patch, `calls require lifetime/effect contracts: CALLEE`,
+was applied locally and not committed). Refused functions before -> after: `lib/ast/cmake/nfcast_cmake_vm.cpp` 421 -> 391,
+`tools/cpython/cpy_marshal.cpp` 33 -> 21, `tools/phpfe/php_tree.cpp` 24 -> 18, `lib/poly/nfcpoly_cmake.cpp` 129 -> 122,
+`lib/ast/rb/nfcast_rb_world.cpp` 61 -> 55, `lib/ffi/nfcffi_poly.cpp` 133 -> 127, `lib/ast/cmake/nfcast_cmake_graph.cpp` 147 -> 141,
+`tools/pathb-ptx-emit/emit_module.cpp` 238 -> 232, `lib/ast/nfcast_lib.cpp` 236 -> 230; the other 20 files are unchanged. Total 3929 ->
+3844 refused (-85), checked 6133 -> 5894 (the functions with a contract are not walked), 0 errors, no exit 1 or 2 and no crash, no
+file gained a refusal (`lib/ffi/nfcffi.cpp` times out before and after; `tools/pathb-amdgpu-emit/main.cpp` does not dump). By callee,
+refused functions naming the `std::function` constructor or assignment from a callable 27 -> 23, `std::make_shared` 5 -> 1,
+`_M_init_functor` 113 -> 105, `_M_create` 95 -> 87. What remains is almost entirely `[&]`/`[this]` captures (first-party lambdas
+capture by reference) and function objects built from them, which stay refused by design.
 
 ### Heap allocation (`scripts/pathb-heap.effects`)
 
@@ -2337,6 +2415,45 @@ What stays refused for its own sake:
 - a method that returns a pointer into the bytes of a member's object itself (an array member of it, indexed at run time:
   `b.toks[p]`); `peek()` over a `std::vector` the member refers to is covered since the second round;
 - a lambda whose captures are reference members when one of the functions it calls has no summary.
+
+#### By-value and external objects
+
+Two more places a reference member is reached are tracked with the same field-level provenance (the pointer the member holds)
+as a pointer member, no new state:
+
+- *An object passed by value* (a lambda `[&]`-capturing locals, `map1(a, [&](unsigned v) { return v + k; })`: the closure's
+  captures are reference members). The callee's parameter is its own copy, the synthetic slot `*%N`; its members hold what
+  the caller's copy held, memory that outlives the call. A summary names them as it does for a `read` or `write` argument,
+  `(held K OFF MODE)`, with K a `(byval T)` argument: the body gets the region `*%N@OFF` for each, a pointer loaded from the
+  member is its loan, and a copy of the parameter keeps that loan. The caller checks each access at the call through the
+  pointer its own copy's member holds there (`(byval T PLACE)`: the local's stored pointer), exactly as for a read or
+  write argument: the loan must be live (exclusive for a write) and the referent must not have ended, and the object takes
+  part in the overlap check, so a closure that writes a vector another argument reads is refused. Inference offers every
+  member of a `byval` argument and keeps the ones the body reaches.
+- *An object in external memory* (a struct reached through a pointer parameter of a function that has no summary, or
+  loaded from external memory): a `held` effect of a callee on it reaches external memory, an access to external memory.
+  This is the rule for every pointer loaded from external memory (checked code never stores a local address there, the
+  escape rule, and a member is never rebound), so a reference member of a struct the function does not own refers to memory
+  that outlives it. It applies only when every origin of the argument is external: an argument that may be a local place
+  is checked through the pointer its member holds (a local struct bound to a local keeps that local's loan, so returning
+  its member, storing the struct where it escapes, or reading it after either dies is still an error), and memory a
+  place owns (a vector's element) stays refused, as its members may hold a local address.
+
+A held effect that reaches external (or owned) memory names no place, so the overlap check cannot compare it with another
+argument: such a write is refused when another argument reaches external memory (`a reference member reaches external memory
+that another argument may reach`), and a by-value closure's write through a member bound to memory the caller owns (an argument
+or held region) is refused when another argument reaches caller memory too (`a closure writes memory the caller owns that
+another argument may reach`): the caller cannot see that two external pointers alias (`hole_*`).
+
+Fixtures: `tests/pathb-borrow/refmembers/` (`byval_*`, `ext_ok`, and the must-reject `bad_*` and `hole_*`).
+
+Census effect (the 11 files that showed the refusals; `reference member of untracked memory` or `of unknown pointer
+provenance`, then no refusal of either; no new error, check exit 3 as before): `tools/pathb-ptx-emit/emit_fn.cpp` 18 to 0,
+`tools/gc7000/interp.cpp` 17 to 0 (a `map1`/`map2` instance per lambda), `tools/mpy/mpy_lower.cpp` 7 to 0,
+`lib/ast/cmake/nfcast_cmake_cmds.cpp` 7 to 0, `lib/ast/cmake/nfcast_cmake_vm.cpp` 6 to 0, `lib/poly/nfcpoly.cpp` 4 to 0,
+`lib/ast/cmake/nfcast_cmake_parse.cpp` 2 to 0, `lib/uop/nfcuop_hir.cpp` 2 to 0, `tools/yarvbc/yarv_lower.cpp`,
+`lib/ast/cmake/nfcast_cmake_graph.cpp` and `tools/pathb-spirv-emit/emit.cpp` 1 to 0 each: 66 to 0, 54 more functions checked.
+Most of those functions are refused for another reason too (a callee without a contract), so the refused count drops less.
 
 ### Pointer members
 

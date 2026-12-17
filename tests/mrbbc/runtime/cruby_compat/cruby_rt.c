@@ -1482,7 +1482,18 @@ VALUE rb_time_nano_new(time_t sec, long nsec) {
 /* Rational: the runtime has no Rational class of its own, so it is the program's: Kernel#Rational (the test's app.rb defines
  * a stand-in before it requires the extension, as CRuby's Rational is what CRuby's side uses) */
 VALUE rb_Rational(VALUE num, VALUE den) {
-  return rb_funcall(rb_mKernel, rb_intern("Rational"), 2, num, den);
+  MV dst, args[3];
+  MrbbcGCFrame frame;
+  if (rb_respond_to(rb_mKernel, rb_intern("Rational"))) {
+    return rb_funcall(rb_mKernel, rb_intern("Rational"), 2, num, den);
+  }
+  mrbbc_gc_enter(&frame, args, 3);
+  args[0] = mv(rb_mKernel);
+  args[1] = mv(num);
+  args[2] = mv(den);
+  mrbbc_kernel_rational(&dst, args, 2);
+  mrbbc_gc_leave(&frame);
+  return val(dst);
 }
 VALUE rb_rational_new(VALUE num, VALUE den) { return rb_Rational(num, den); }
 VALUE rb_complex_new(VALUE real, VALUE imag) {
@@ -1508,6 +1519,7 @@ static const struct { const char *name; int code; } cx_send0_names[] = {
   {"max", MRBBC_M_MAX}, {"b", MRBBC_M_BINARY}, {"begin", MRBBC_M_RANGE_BEGIN}, {"end", MRBBC_M_RANGE_END},
   {"exclude_end?", MRBBC_M_RANGE_EXCLUDE}, {"last", MRBBC_M_LAST}, {"reverse", MRBBC_M_REVERSE},
   {"message", MRBBC_M_MESSAGE}, {"positive?", MRBBC_M_POSITIVE_P}, {"negative?", MRBBC_M_NEGATIVE_P},
+  {"to_r", MRBBC_M_TO_R}, {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR},
   {"nonzero?", MRBBC_M_NONZERO_P}, {"to_a", MRBBC_M_TO_A}, {"valid_encoding?", MRBBC_M_VALID_ENCODING_P},
   {"encoding", MRBBC_M_ENCODING}, {"zero?", MRBBC_M_ZERO_P}, {"to_f", MRBBC_M_TO_F}, {"infinite?", MRBBC_M_INFINITE_P},
   {"-@", MRBBC_M_UMINUS}, {"nan?", MRBBC_M_NAN_P}, {"truncate", MRBBC_M_TRUNCATE}, {"clear", MRBBC_M_CLEAR},
@@ -1573,6 +1585,15 @@ static int cx_builtin(VALUE recv, const char *name, int argc, const VALUE *argv,
     return 1;
   }
   if (argc == 0) {
+    if (strcmp(name, "floor") == 0) {
+      VALUE rat_cls = rb_const_get(rb_cObject, rb_intern("Rational"));
+      if (FIXNUM_P(recv) || tag(recv) == MRBBC_BIG || tag(recv) == MRBBC_FLT || tag(recv) == MRBBC_TIME ||
+          rb_obj_is_kind_of(recv, rat_cls)) {
+        mrbbc_floor(&dst, &r);
+        *out = val(dst);
+        return 1;
+      }
+    }
     for (i = 0; i < sizeof cx_send0_names / sizeof cx_send0_names[0]; i++)
       if (strcmp(name, cx_send0_names[i].name) == 0) {
         mrbbc_send0(&dst, &r, cx_send0_names[i].code);
@@ -1583,6 +1604,36 @@ static int cx_builtin(VALUE recv, const char *name, int argc, const VALUE *argv,
   }
   if (argc == 1) {
     MV a = mv(argv[0]);
+    if (strcmp(name, "quo") == 0) {
+      VALUE rat_cls = rb_const_get(rb_cObject, rb_intern("Rational"));
+      if (rb_obj_is_kind_of(recv, rat_cls)) {
+        mrbbc_binop(MRBBC_OP_DIV, &dst, &r, &a);
+        *out = val(dst);
+        return 1;
+      }
+      if (FIXNUM_P(recv) || tag(recv) == MRBBC_BIG || tag(recv) == MRBBC_FLT) {
+        *out = rb_Rational(recv, argv[0]);
+        return 1;
+      }
+    }
+    if (strcmp(name, "coerce") == 0) {
+      VALUE rat_cls = rb_const_get(rb_cObject, rb_intern("Rational"));
+      if (rb_obj_is_kind_of(recv, rat_cls)) {
+        VALUE pair[2] = {rb_Rational(argv[0], INT2FIX(1)), recv};
+        *out = rb_ary_new_from_values(2, pair);
+        return 1;
+      }
+    }
+    if (strcmp(name, "div") == 0) {
+      VALUE rat_cls = rb_const_get(rb_cObject, rb_intern("Rational"));
+      if (rb_obj_is_kind_of(recv, rat_cls)) {
+        MV q;
+        mrbbc_binop(MRBBC_OP_DIV, &q, &r, &a);
+        mrbbc_floor(&dst, &q);
+        *out = val(dst);
+        return 1;
+      }
+    }
     for (i = 0; i < sizeof cx_binop_names / sizeof cx_binop_names[0]; i++)
       if (strcmp(name, cx_binop_names[i].name) == 0) {
         if ((tag(recv) == MRBBC_INT || tag(recv) == MRBBC_FLT) && tag(argv[0]) == MRBBC_OBJ) {

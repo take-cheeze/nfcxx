@@ -3051,6 +3051,10 @@ static void cls_list_add(MClass ***v, long *n, MClass *m);
 void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc) {
   long k, i;
   MObj *o;
+  if (tag_of(&argv[0]) == MRBBC_CLS) {
+    mrbbc_include(dst, &argv[0], argv, argc, 1);
+    return;
+  }
   if (tag_of(&argv[0]) != MRBBC_OBJ)
     mrbbc_raise("NotImplementedError", "singleton_class.prepend of a value that is not an object is not lowered yet");
   if (argc == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
@@ -4523,6 +4527,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Signal") == 0) return builtin_cls(BC_SIGNAL);
   if (strcmp(name, "Pathname") == 0) return builtin_cls(BC_PATHNAME);
   if (strcmp(name, "Queue") == 0 || strcmp(name, "Thread::Queue") == 0) return builtin_cls(BC_QUEUE);
+  if (strcmp(name, "Rational") == 0) return builtin_cls(BC_RATIONAL);
   return NULL;
 }
 
@@ -4826,6 +4831,33 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
  * nested in recv counts, and gets an entry of its own here). The constant becomes private: an explicit scope's read
  * (A::X, mrbbc_getmcnst) raises NameError, while an unqualified read keeps working. The value is recv. The pinned mruby has
  * no private_constant; this is CRuby's. */
+void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name_arg) {
+  MClass *c;
+  char held[256];
+  const char *name;
+  long sym;
+  MConst **pp;
+  if (tag_of(recv) != MRBBC_CLS) no_method("remove_const", recv);
+  c = cls_of(recv);
+  check_mutable(recv);
+  name = name_cstr(name_arg, held, sizeof held);
+  sym = intern(name);
+  for (pp = &c->consts; *pp != NULL; pp = &(*pp)->next) {
+    if ((*pp)->sym == sym) {
+      MConst *e = *pp;
+      *pp = e->next;
+      meth_epoch++;
+      rc_fput(dst, e->val);
+      return;
+    }
+  }
+  {
+    char msg[512];
+    snprintf(msg, sizeof msg, "constant %s::%s not defined", c->name, name);
+    mrbbc_raise("NameError", msg);
+  }
+}
+
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) {
   MClass *c;
   long k;
@@ -7833,6 +7865,12 @@ static void queue_push(MV *dst, const MV *q, const MV *val);
 static void queue_pop(MV *dst, const MV *q, int non_block);
 
 static int is_pathname(const MV *v);
+static int is_rational(const MV *v);
+static int rat_eq(const MV *a, const MV *b);
+static int rat_binop(int op, MV *dst, const MV *a, const MV *b);
+static int rat_send0(MV *dst, const MV *recv, int m);
+static void rat_to_r(MV *dst, const MV *v, int allow_nil);
+static void rat_parts(const MV *v, MV *num, MV *den);
 static void pathname_new(MV *dst, const MV *arg);
 
 RT_SHARED int value_eq(const MV *a, const MV *b) {
@@ -7842,6 +7880,7 @@ RT_SHARED int value_eq(const MV *a, const MV *b) {
     return x->len == y->len && (x->len == 0 || (x->p[0] == y->p[0] && memcmp(x->p, y->p, (size_t)x->len) == 0));
   }
   if ((tag_of(a) == MRBBC_CPX || tag_of(b) == MRBBC_CPX) && tag_of(a) != MRBBC_OBJ) return cpx_eq(a, b);
+  if (tag_of(a) != MRBBC_OBJ && is_rational(b)) return rat_eq(b, a);
   if (tag_of(a) == MRBBC_TIME) return time_eq_values(a, b);
   if (tag_of(a) == MRBBC_OBJ) {
     MV r = nil_value();
@@ -7855,6 +7894,7 @@ RT_SHARED int value_eq(const MV *a, const MV *b) {
       return value_eq(b, &raw);
     }
     if (id < 0 && is_set(a)) return set_eq(a, b);
+    if (id < 0 && is_rational(a)) return rat_eq(a, b);
     if (id < 0 && is_pathname(a)) {
       MV pa, pb;
       if (!is_pathname(b)) return 0;
@@ -8545,6 +8585,7 @@ static int key_eql(const MV *x, const MV *y) {
       return key_eql(&((const MCpx *)ptr_of(x))->re, &((const MCpx *)ptr_of(y))->re) &&
              key_eql(&((const MCpx *)ptr_of(x))->im, &((const MCpx *)ptr_of(y))->im);
     case MRBBC_OBJ:
+      if (is_rational(x) && is_rational(y)) return rat_eq(x, y);
       if (is_pathname(x) && is_pathname(y)) {
         MV px, py;
         mrbbc_getiv(&px, x, "@path");
@@ -8647,19 +8688,37 @@ static void hash_dirty(MHash *h) {
   h->idx = NULL;
   h->idx_cap = h->idx_n = 0;
   h->fl.idx_off = 0;
+  h->fl.idx32 = 0;
 }
+
+/* The index's slots hold k + 1: 16 bits while the hash has at most 65535 keys, 32 after (fl.idx32). */
+static inline unsigned long idx_at(const MHash *h, size_t i) {
+  return h->fl.idx32 ? ((const uint32_t *)h->idx)[i] : ((const uint16_t *)h->idx)[i];
+}
+static inline void idx_put(MHash *h, size_t i, unsigned long v) {
+  if (h->fl.idx32) ((uint32_t *)h->idx)[i] = (uint32_t)v;
+  else ((uint16_t *)h->idx)[i] = (uint16_t)v;
+}
+
+/* The index's load: slots per key at a rebuild. A small target's heap cannot spare four slots a key. */
+#if MRBBC_SMALL_SYMBOLS
+#define HASH_IDX_SLOTS 2
+#else
+#define HASH_IDX_SLOTS 4
+#endif
 
 /* index keys[idx_n, len): 0 when a key has no code (the index is then off) */
 static int hash_index_sync(MHash *h) {
   long k;
   if (h->fl.idx_off) return 0;
   if (h->idx_n == h->len && h->idx) return 1;
-  if (h->idx_cap < 2 * h->len) {
+  if (h->idx_cap < 2 * h->len || (h->len > 0xffff && !h->fl.idx32)) {
     /* at most half full; rebuilt from the first key at twice the size */
     long cap = 64;
-    while (cap < 4 * h->len) cap *= 2;
+    while (cap < HASH_IDX_SLOTS * h->len) cap *= 2;
     free(h->idx);
-    h->idx = calloc((size_t)cap, sizeof(long));
+    h->fl.idx32 = h->len > 0xffff;
+    h->idx = calloc((size_t)cap, h->fl.idx32 ? sizeof(uint32_t) : sizeof(uint16_t));
     if (h->idx == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
     h->idx_cap = cap;
     h->idx_n = 0;
@@ -8672,8 +8731,8 @@ static int hash_index_sync(MHash *h) {
       h->fl.idx_off = 1;
       return 0;
     }
-    for (i = (size_t)c & m; h->idx[i] != 0; i = (i + 1) & m) {}
-    h->idx[i] = k + 1;
+    for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {}
+    idx_put(h, i, (unsigned long)(k + 1));
   }
   h->idx_n = h->len;
   return 1;
@@ -8687,8 +8746,8 @@ RT_SHARED long hash_index(const MHash *ch, const MV *key) {
     size_t m = (size_t)h->idx_cap - 1, i;
     /* a key with no code equals none of the keys, which all have one */
     if (!key_code(key, &c, 0)) return -1;
-    for (i = (size_t)c & m; h->idx[i] != 0; i = (i + 1) & m) {
-      long k = h->idx[i] - 1;
+    for (i = (size_t)c & m; idx_at(h, i) != 0; i = (i + 1) & m) {
+      long k = (long)idx_at(h, i) - 1;
       if (key_eql(&h->keys[k], key)) return k;
     }
     return -1;
@@ -10254,6 +10313,10 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
   if ((tag_of(a) == MRBBC_CPX || tag_of(b) == MRBBC_CPX) && tag_of(a) != MRBBC_OBJ &&
       (tag_of(a) == MRBBC_CPX || tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT || tag_of(a) == MRBBC_BIG)) {
     cpx_binop(op, dst, a, b);
+    return;
+  }
+  if ((is_rational(a) || is_rational(b)) && (tag_of(a) != MRBBC_OBJ || user_method(a, op_method(op), 1) < 0) &&
+      rat_binop(op, dst, a, b)) {
     return;
   }
   /* the operators of an Integer or a Float that coerce the object on the right (CRuby's coerce_bin and coerce_relop; & | ^
@@ -11854,10 +11917,10 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
-                                                "FloatDomainError", "Signal", "Pathname", "Thread::Queue"};
+                                                "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
-  sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
+  sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX || k == BC_RATIONAL ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
   if (k == BC_STANDARD_ERROR) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_RUNTIME_ERROR || k == BC_ARGUMENT_ERROR || k == BC_TYPE_ERROR || k == BC_SYSTEM_CALL_ERROR ||
       k == BC_NAME_ERROR || k == BC_ZERO_DIVISION_ERROR || k == BC_INDEX_ERROR || k == BC_FIBER_ERROR ||
@@ -12248,6 +12311,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
   if (tag_of(recv) == MRBBC_TIME && time_send0(dst, recv, m)) return;
   if (tag_of(recv) == MRBBC_RANGE && range_send0(dst, recv, m)) return;
   if (tag_of(recv) == MRBBC_OBJ && is_set(recv) && set_send0(dst, recv, m)) return;
+  if (is_rational(recv) && rat_send0(dst, recv, m)) return;
   if (m >= MRBBC_M_CHR) {
     send0_more(dst, recv, m);
     return;
@@ -18026,7 +18090,8 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
       {"reverse", MRBBC_M_REVERSE}, {"dup", MRBBC_M_DUP}, {"freeze", MRBBC_M_FREEZE}, {"class", MRBBC_M_CLASS},
       {"name", MRBBC_M_NAME}, {"-@", MRBBC_M_UMINUS}, {"truncate", MRBBC_M_TRUNCATE}, {"tally", MRBBC_M_TALLY},
       {"message", MRBBC_M_MESSAGE}, {"split", MRBBC_M_SPLIT}, {"succ", MRBBC_M_SUCC}, {"next", MRBBC_M_SUCC},
-      {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}};
+      {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}, {"to_r", MRBBC_M_TO_R},
+      {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR}};
     /* the case mappings (a String's or a Symbol's) and the strips (a String's), mrbbc_str_mut by code */
     static const struct { const char *name; int which; } sym_case[] = {
       {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
@@ -21549,6 +21614,12 @@ void mrbbc_floor(MV *dst, const MV *recv) {
   double f;
   if (tag_of(recv) == MRBBC_INT) { rc_fput(dst, *recv); return; }
   if (tag_of(recv) == MRBBC_TIME) { time_floor_ceil(dst, recv, 1); return; }
+  if (is_rational(recv)) {
+    MV num, den;
+    rat_parts(recv, &num, &den);
+    mrbbc_binop(MRBBC_OP_DIV, dst, &num, &den);
+    return;
+  }
   if (tag_of(recv) != MRBBC_FLT) mrbbc_no_method(recv, "floor");
   f = floor(flt_of(recv));
   if (f != f || f >= 9223372036854775808.0 || f < -9223372036854775808.0) mrbbc_raise("FloatDomainError", "float out of range of integer");
@@ -29514,6 +29585,26 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       rc_fput(dst, out);
       return;
     }
+    case MRBBC_M_TO_R:
+      rat_to_r(dst, recv, 1);
+      return;
+    case MRBBC_M_NUMERATOR:
+    case MRBBC_M_DENOMINATOR: {
+      MV r;
+      if (tag_of(recv) == MRBBC_INT || tag_of(recv) == MRBBC_BIG) {
+        rc_fput(dst, m == MRBBC_M_NUMERATOR ? *recv : int_value(1));
+        return;
+      }
+      if (tag_of(recv) == MRBBC_FLT) {
+        MV n, d;
+        rat_to_r(&r, recv, 0);
+        rat_parts(&r, &n, &d);
+        rc_fput(dst, m == MRBBC_M_NUMERATOR ? n : d);
+        return;
+      }
+      no_method(m == MRBBC_M_NUMERATOR ? "numerator" : "denominator", recv);
+      return;
+    }
     case MRBBC_M_EACH_INDEX: {
       /* each_index without a block: the Array of the indices (the approximation of the Enumerator, as each_char's is) */
       MV out;
@@ -32671,13 +32762,59 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   static const char *const names[] = {"count", "none?", "delete_if", "sort", "sort!", "inject", "each_cons", "step",
                                       "each_slice", "sub", "gsub", "sub!", "gsub!", "scan", "zip", "grep", "grep_v", "fill",
                                       "uniq", "uniq!", "reduce", "partition", "sort_by!", "max_by", "min_by", "each_pair",
-                                      "sum", "each_line"};
+                                      "sum", "each_line", "bsearch"};
   MV roots[10];
   MrbbcGCFrame frame;
   long i, n;
   int stop = 0;
   if (which == MRBBC_B_EACH_LINE) {
     mrbbc_each_line(dst, recv, blk, NULL, 0, NULL, 0);
+    return;
+  }
+  if (which == MRBBC_B_BSEARCH) {
+    int is_ary = tag_of(recv) == MRBBC_ARY;
+    int64_t lo, hi;
+    iter_block_check(blk);
+    if (!is_ary && tag_of(recv) != MRBBC_RANGE) no_method("bsearch", recv);
+    if (!is_ary) {
+      const MRange *range = (const MRange *)ptr_of(recv);
+      if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
+        mrbbc_raise("NotImplementedError", "bsearch of a non-Integer Range is not lowered yet");
+      lo = int_of(&range->first);
+      hi = int_of(&range->last) + (range->exclude ? 0 : 1);
+    } else {
+      lo = 0;
+      hi = ary_of(recv)->len;
+    }
+    mrbbc_gc_enter(&frame, roots, 5);
+    rc_fput(&roots[0], *recv);
+    rc_fput(&roots[1], *blk);
+    rc_fput(&roots[2], nil_value());
+    rc_fput(&roots[4], nil_value());
+    while (lo < hi) {
+      int64_t mid = lo + (hi - lo) / 2;
+      MV cand = is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid);
+      rc_fput(&roots[3], cand);
+      mrbbc_yield(&roots[3], &roots[1], &roots[2], 1);
+      if (mrbbc_unwinding()) break;
+      if (tag_of(&roots[3]) == MRBBC_INT || tag_of(&roots[3]) == MRBBC_FLT) {
+        double v = tag_of(&roots[3]) == MRBBC_INT ? (double)int_of(&roots[3]) : flt_of(&roots[3]);
+        if (v == 0.0) { rc_fput(&roots[4], is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid)); break; }
+        if (v < 0.0) hi = mid;
+        else lo = mid + 1;
+      } else if (tag_of(&roots[3]) == MRBBC_NIL || tag_of(&roots[3]) == MRBBC_FALSE) {
+        lo = mid + 1;
+      } else if (tag_of(&roots[3]) == MRBBC_TRUE) {
+        rc_fput(&roots[4], is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid));
+        hi = mid;
+      } else {
+        char msg[160];
+        snprintf(msg, sizeof msg, "wrong argument type %s (must be numeric, true, false or nil)", type_text(&roots[3]));
+        mrbbc_raise("TypeError", msg);
+      }
+    }
+    rc_fput(dst, roots[4]);
+    mrbbc_gc_leave(&frame);
     return;
   }
   if (is_set(recv)) {
@@ -33634,6 +33771,11 @@ static MV enum_elements(const MV *recv, const char *name) {
   MrbbcGCFrame frame;
   long i;
   if (tag_of(recv) == MRBBC_ARY) return *recv;
+  if (lazy_value(recv)) {
+    MV out;
+    lazy_force(&out, recv, -1, NULL, 0);
+    return out;
+  }
   if (is_set(recv)) {
     MV out;
     set_elements(&out, recv);
@@ -33830,6 +33972,28 @@ void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, 
     }
   }
   rc_fput(dst, kind == MRBBC_WI_EACH || kind == MRBBC_WI_EACH_LINE ? r[0] : r[3]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* Enumerator#with_object(obj) { |elem, obj| ... }: yields each element and obj, returning obj. */
+void mrbbc_with_object(MV *dst, const MV *recv, const MV *obj, const MV *blk) {
+  MV r[8];
+  MrbbcGCFrame frame;
+  long i;
+  iter_block_check(blk);
+  mrbbc_gc_enter(&frame, r, 8);
+  rc_fput(&r[0], *recv);
+  rc_fput(&r[1], *blk);
+  rc_fput(&r[2], enum_elements(&r[0], "with_object"));
+  rc_fput(&r[3], *obj);
+  rc_fput(&r[4], nil_value()); /* argv[0] of a yield; the element is r[5], obj is r[6] */
+  for (i = 0; i < ary_of(&r[2])->len; i++) {
+    rc_fput(&r[5], ary_of(&r[2])->items[i]);
+    rc_fput(&r[6], r[3]);
+    mrbbc_yield(&r[7], &r[1], &r[4], 2);
+    if (mrbbc_unwinding()) break;
+  }
+  rc_fput(dst, r[3]);
   mrbbc_gc_leave(&frame);
 }
 
@@ -36705,3 +36869,429 @@ __attribute__((weak)) void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt) 
 __attribute__((weak)) void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt) { (void)dst, (void)fmt; mrbbc_no_method(recv, "unpack1"); }
 #endif
 #endif
+
+static int is_rational(const MV *v) {
+  return tag_of(v) == MRBBC_OBJ && bcls[BC_RATIONAL] != NULL && obj_of(v)->cls == builtin_cls(BC_RATIONAL);
+}
+
+static void rat_parts(const MV *v, MV *num, MV *den) {
+  mrbbc_getiv(num, v, "@num");
+  mrbbc_getiv(den, v, "@den");
+}
+
+static int64_t rat_gcd64(int64_t a, int64_t b) {
+  uint64_t ua = a < 0 ? (uint64_t)(-(a + 1)) + 1 : (uint64_t)a;
+  uint64_t ub = b < 0 ? (uint64_t)(-(b + 1)) + 1 : (uint64_t)b;
+  while (ub != 0) {
+    uint64_t t = ua % ub;
+    ua = ub;
+    ub = t;
+  }
+  return (int64_t)ua;
+}
+
+static void rat_big_gcd(MV *dst, const MV *a, const MV *b) {
+  MV r[3], zero = int_value(0);
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, r, 3);
+  rc_fput(&r[0], *a);
+  rc_fput(&r[1], *b);
+  mrbbc_binop(MRBBC_OP_LT, &r[2], &r[0], &zero);
+  if (mrbbc_truthy_ptr(&r[2])) mrbbc_binop(MRBBC_OP_SUB, &r[0], &zero, &r[0]);
+  mrbbc_binop(MRBBC_OP_LT, &r[2], &r[1], &zero);
+  if (mrbbc_truthy_ptr(&r[2])) mrbbc_binop(MRBBC_OP_SUB, &r[1], &zero, &r[1]);
+  for (;;) {
+    mrbbc_binop(MRBBC_OP_EQ, &r[2], &r[1], &zero);
+    if (mrbbc_truthy_ptr(&r[2])) break;
+    mrbbc_binop(MRBBC_OP_MOD, &r[2], &r[0], &r[1]);
+    rc_fput(&r[0], r[1]);
+    rc_fput(&r[1], r[2]);
+  }
+  rc_fput(dst, r[0]);
+  mrbbc_gc_leave(&frame);
+}
+
+static void rat_make(MV *dst, const MV *num, const MV *den) {
+  MV r[4], zero = int_value(0);
+  MrbbcGCFrame frame;
+  MObj *o;
+  if (tag_of(den) == MRBBC_INT && int_of(den) == 0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+  if (tag_of(den) == MRBBC_BIG && big_cmp_mv(den, &zero) == 0) mrbbc_raise("ZeroDivisionError", "divided by 0");
+  mrbbc_gc_enter(&frame, r, 4);
+  if (tag_of(num) == MRBBC_INT && tag_of(den) == MRBBC_INT && int_of(num) != INT64_MIN && int_of(den) != INT64_MIN) {
+    int64_t n = int_of(num), d = int_of(den), g;
+    if (d < 0) {
+      n = -n;
+      d = -d;
+    }
+    g = rat_gcd64(n, d);
+    rc_fput(&r[0], int_value(n / g));
+    rc_fput(&r[1], int_value(d / g));
+  } else {
+    rc_fput(&r[0], *num);
+    rc_fput(&r[1], *den);
+    mrbbc_binop(MRBBC_OP_LT, &r[2], &r[1], &zero);
+    if (mrbbc_truthy_ptr(&r[2])) {
+      mrbbc_binop(MRBBC_OP_SUB, &r[0], &zero, &r[0]);
+      mrbbc_binop(MRBBC_OP_SUB, &r[1], &zero, &r[1]);
+    }
+    rat_big_gcd(&r[2], &r[0], &r[1]);
+    mrbbc_binop(MRBBC_OP_DIV, &r[0], &r[0], &r[2]);
+    mrbbc_binop(MRBBC_OP_DIV, &r[1], &r[1], &r[2]);
+  }
+  o = obj_new(builtin_cls(BC_RATIONAL));
+  rc_fput(&r[3], ptr_value(MRBBC_OBJ, o));
+  mrbbc_setiv(&r[3], "@num", &r[0]);
+  mrbbc_setiv(&r[3], "@den", &r[1]);
+  rc_fput(dst, r[3]);
+  mrbbc_gc_leave(&frame);
+}
+
+static void flt_to_r(MV *dst, double d) {
+  int exp, shift;
+  double m;
+  int64_t mant;
+  MV r[2];
+  MrbbcGCFrame frame;
+  if (isnan(d)) mrbbc_raise("FloatDomainError", "NaN");
+  if (isinf(d)) mrbbc_raise("FloatDomainError", d < 0 ? "-Infinity" : "Infinity");
+  if (d == 0.0) {
+    MV z = int_value(0), one = int_value(1);
+    rat_make(dst, &z, &one);
+    return;
+  }
+  m = frexp(d, &exp);
+  mant = (int64_t)ldexp(m, 53);
+  shift = exp - 53;
+  while ((mant & 1) == 0 && shift < 0) {
+    mant >>= 1;
+    shift++;
+  }
+  mrbbc_gc_enter(&frame, r, 2);
+  if (shift >= 0) {
+    rc_fput(&r[0], int_value(mant));
+    if (shift > 0) {
+      MV sh = int_value(shift);
+      int_shift(&r[0], &r[0], &sh, 1);
+    }
+    rc_fput(&r[1], int_value(1));
+  } else {
+    rc_fput(&r[0], int_value(mant));
+    rc_fput(&r[1], int_value(1));
+    {
+      MV sh = int_value(-shift);
+      int_shift(&r[1], &r[1], &sh, 1);
+    }
+  }
+  rat_make(dst, &r[0], &r[1]);
+  mrbbc_gc_leave(&frame);
+}
+
+static void str_to_r(MV *dst, const MStr *s) {
+  const char *p = s->p, *end = s->p + s->len;
+  int neg = 0;
+  MV num, den;
+  while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v')) p++;
+  if (p < end && (*p == '+' || *p == '-')) {
+    neg = *p == '-';
+    p++;
+  }
+  if (p >= end || *p < '0' || *p > '9') mrbbc_raise("ArgumentError", "invalid value for Rational()");
+  {
+    int64_t n = 0;
+    while (p < end && ((*p >= '0' && *p <= '9') || *p == '_')) {
+      if (*p != '_') {
+        if (n > (INT64_MAX - 9) / 10) mrbbc_raise("ArgumentError", "invalid value for Rational()");
+        n = n * 10 + (*p - '0');
+      }
+      p++;
+    }
+    if (p < end && *p == '.') {
+      int64_t d = 1;
+      p++;
+      if (p >= end || *p < '0' || *p > '9') mrbbc_raise("ArgumentError", "invalid value for Rational()");
+      while (p < end && ((*p >= '0' && *p <= '9') || *p == '_')) {
+        if (*p != '_') {
+          if (n > (INT64_MAX - 9) / 10 || d > INT64_MAX / 10) mrbbc_raise("ArgumentError", "invalid value for Rational()");
+          n = n * 10 + (*p - '0');
+          d *= 10;
+        }
+        p++;
+      }
+      num = int_value(neg ? -n : n);
+      den = int_value(d);
+    } else if (p < end && *p == '/') {
+      int dneg = 0;
+      int64_t d = 0;
+      p++;
+      if (p < end && (*p == '+' || *p == '-')) {
+        dneg = *p == '-';
+        p++;
+      }
+      if (p >= end || *p < '0' || *p > '9') mrbbc_raise("ArgumentError", "invalid value for Rational()");
+      while (p < end && ((*p >= '0' && *p <= '9') || *p == '_')) {
+        if (*p != '_') {
+          if (d > (INT64_MAX - 9) / 10) mrbbc_raise("ArgumentError", "invalid value for Rational()");
+          d = d * 10 + (*p - '0');
+        }
+        p++;
+      }
+      num = int_value(neg ? -n : n);
+      den = int_value(dneg ? -d : d);
+    } else {
+      num = int_value(neg ? -n : n);
+      den = int_value(1);
+    }
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v')) p++;
+    if (p != end) mrbbc_raise("ArgumentError", "invalid value for Rational()");
+    rat_make(dst, &num, &den);
+  }
+}
+
+static void rat_to_r(MV *dst, const MV *v, int allow_nil) {
+  if (is_rational(v)) {
+    rc_fput(dst, *v);
+  } else if (tag_of(v) == MRBBC_INT || tag_of(v) == MRBBC_BIG) {
+    MV one = int_value(1);
+    rat_make(dst, v, &one);
+  } else if (tag_of(v) == MRBBC_FLT) {
+    flt_to_r(dst, flt_of(v));
+  } else if (tag_of(v) == MRBBC_STR) {
+    str_to_r(dst, str_of(v));
+  } else if (allow_nil && tag_of(v) == MRBBC_NIL) {
+    MV z = int_value(0), one = int_value(1);
+    rat_make(dst, &z, &one);
+  } else if (tag_of(v) == MRBBC_OBJ && user_method(v, "to_r", 0) >= 0) {
+    MV r[2];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, r, 2);
+    rc_fput(&r[0], *v);
+    call_user(&r[1], user_method(v, "to_r", 0), &r[0], NULL);
+    rc_fput(dst, r[1]);
+    mrbbc_gc_leave(&frame);
+  } else {
+    char msg[160];
+    snprintf(msg, sizeof msg, "can't convert %s into Rational", type_text(v));
+    mrbbc_raise("TypeError", msg);
+  }
+}
+
+void mrbbc_kernel_rational(MV *dst, MV *argv, long argc) {
+  if (argc == 1) {
+    rat_to_r(dst, &argv[1], 0);
+    return;
+  }
+  if ((tag_of(&argv[1]) == MRBBC_INT || tag_of(&argv[1]) == MRBBC_BIG) &&
+      (tag_of(&argv[2]) == MRBBC_INT || tag_of(&argv[2]) == MRBBC_BIG)) {
+    rat_make(dst, &argv[1], &argv[2]);
+    return;
+  }
+  {
+    MV r[2];
+    MrbbcGCFrame frame;
+    mrbbc_gc_enter(&frame, r, 2);
+    rat_to_r(&r[0], &argv[1], 0);
+    rat_to_r(&r[1], &argv[2], 0);
+    rat_binop(MRBBC_OP_DIV, dst, &r[0], &r[1]);
+    mrbbc_gc_leave(&frame);
+  }
+}
+
+static double rat_num_dbl(const MV *v) {
+  return tag_of(v) == MRBBC_INT ? (double)int_of(v) : big_double_mv(v);
+}
+
+static double rat_to_double(const MV *v) {
+  MV num, den;
+  rat_parts(v, &num, &den);
+  return rat_num_dbl(&num) / rat_num_dbl(&den);
+}
+
+static int rat_eq(const MV *a, const MV *b) {
+  MV an, ad, bn, bd;
+  if (is_rational(b)) {
+    rat_parts(a, &an, &ad);
+    rat_parts(b, &bn, &bd);
+    return value_eq(&an, &bn) && value_eq(&ad, &bd);
+  }
+  if (tag_of(b) == MRBBC_INT || tag_of(b) == MRBBC_BIG) {
+    MV one = int_value(1);
+    rat_parts(a, &an, &ad);
+    return value_eq(&ad, &one) && value_eq(&an, b);
+  }
+  if (tag_of(b) == MRBBC_FLT) return rat_to_double(a) == flt_of(b);
+  return 0;
+}
+
+static int rat_binop(int op, MV *dst, const MV *a, const MV *b) {
+  MV r[6], an, ad, bn, bd, zero = int_value(0), one = int_value(1);
+  MrbbcGCFrame frame;
+  if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) {
+    int eq = is_rational(a) ? rat_eq(a, b) : rat_eq(b, a);
+    rc_fput(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
+    return 1;
+  }
+  if (tag_of(a) == MRBBC_FLT || tag_of(b) == MRBBC_FLT) {
+    double x = is_rational(a) ? rat_to_double(a) : tag_of(a) == MRBBC_FLT ? flt_of(a) : rat_num_dbl(a);
+    double y = is_rational(b) ? rat_to_double(b) : tag_of(b) == MRBBC_FLT ? flt_of(b) : rat_num_dbl(b);
+    if (op == MRBBC_OP_CMP) {
+      rc_fput(dst, (isnan(x) || isnan(y)) ? nil_value() : int_value(x < y ? -1 : x > y ? 1 : 0));
+      return 1;
+    }
+    dbl_op(op, dst, x, y);
+    return 1;
+  }
+  if (!(is_rational(a) || tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_BIG) ||
+      !(is_rational(b) || tag_of(b) == MRBBC_INT || tag_of(b) == MRBBC_BIG)) {
+    if (op == MRBBC_OP_CMP) {
+      rc_fput(dst, nil_value());
+      return 1;
+    }
+    return 0;
+  }
+  mrbbc_gc_enter(&frame, r, 6);
+  if (is_rational(a)) rat_parts(a, &an, &ad);
+  else { an = *a; ad = one; }
+  if (is_rational(b)) rat_parts(b, &bn, &bd);
+  else { bn = *b; bd = one; }
+  rc_fput(&r[0], an);
+  rc_fput(&r[1], ad);
+  rc_fput(&r[2], bn);
+  rc_fput(&r[3], bd);
+  if (op == MRBBC_OP_CMP || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE)) {
+    mrbbc_binop(MRBBC_OP_MUL, &r[4], &r[0], &r[3]);
+    mrbbc_binop(MRBBC_OP_MUL, &r[5], &r[2], &r[1]);
+    mrbbc_binop(op, dst, &r[4], &r[5]);
+    mrbbc_gc_leave(&frame);
+    return 1;
+  }
+  switch (op) {
+    case MRBBC_OP_ADD:
+    case MRBBC_OP_SUB:
+    case MRBBC_OP_MOD:
+      if (op == MRBBC_OP_MOD) {
+        mrbbc_binop(MRBBC_OP_EQ, &r[4], &r[2], &zero);
+        if (mrbbc_truthy_ptr(&r[4])) mrbbc_raise("ZeroDivisionError", "divided by 0");
+      }
+      mrbbc_binop(MRBBC_OP_MUL, &r[4], &r[0], &r[3]);
+      mrbbc_binop(MRBBC_OP_MUL, &r[5], &r[2], &r[1]);
+      mrbbc_binop(op, &r[4], &r[4], &r[5]);
+      mrbbc_binop(MRBBC_OP_MUL, &r[5], &r[1], &r[3]);
+      rat_make(dst, &r[4], &r[5]);
+      mrbbc_gc_leave(&frame);
+      return 1;
+    case MRBBC_OP_MUL:
+      mrbbc_binop(MRBBC_OP_MUL, &r[4], &r[0], &r[2]);
+      mrbbc_binop(MRBBC_OP_MUL, &r[5], &r[1], &r[3]);
+      rat_make(dst, &r[4], &r[5]);
+      mrbbc_gc_leave(&frame);
+      return 1;
+    case MRBBC_OP_DIV:
+      mrbbc_binop(MRBBC_OP_EQ, &r[4], &r[2], &zero);
+      if (mrbbc_truthy_ptr(&r[4])) mrbbc_raise("ZeroDivisionError", "divided by 0");
+      mrbbc_binop(MRBBC_OP_MUL, &r[4], &r[0], &r[3]);
+      mrbbc_binop(MRBBC_OP_MUL, &r[5], &r[1], &r[2]);
+      rat_make(dst, &r[4], &r[5]);
+      mrbbc_gc_leave(&frame);
+      return 1;
+    default:
+      mrbbc_gc_leave(&frame);
+      return 0;
+  }
+}
+
+static void rat_format(Buf *b, const MV *v, int inspect) {
+  MV num, den, s;
+  rat_parts(v, &num, &den);
+  if (inspect) buf_char(b, '(');
+  mrbbc_send0(&s, &num, MRBBC_M_TO_S);
+  buf_put(b, str_of(&s)->p, (size_t)str_of(&s)->len);
+  buf_char(b, '/');
+  mrbbc_send0(&s, &den, MRBBC_M_TO_S);
+  buf_put(b, str_of(&s)->p, (size_t)str_of(&s)->len);
+  if (inspect) buf_char(b, ')');
+}
+
+static int rat_send0(MV *dst, const MV *recv, int m) {
+  MV num, den, r[3];
+  MrbbcGCFrame frame;
+  rat_parts(recv, &num, &den);
+  switch (m) {
+    case MRBBC_M_NUMERATOR: rc_fput(dst, num); return 1;
+    case MRBBC_M_DENOMINATOR: rc_fput(dst, den); return 1;
+    case MRBBC_M_TO_R:
+    case MRBBC_M_REAL:
+    case MRBBC_M_CONJ:
+      rc_fput(dst, *recv);
+      return 1;
+    case MRBBC_M_IMAG:
+      rc_fput(dst, int_value(0));
+      return 1;
+    case MRBBC_M_REAL_P:
+      rc_fput(dst, bool_value(1));
+      return 1;
+    case MRBBC_M_TO_F:
+      rc_fput(dst, flt_value(rat_to_double(recv)));
+      return 1;
+    case MRBBC_M_TO_I: {
+      if (tag_of(&num) == MRBBC_INT && tag_of(&den) == MRBBC_INT) {
+        rc_fput(dst, int_value(int_of(&num) / int_of(&den)));
+        return 1;
+      }
+      mrbbc_gc_enter(&frame, r, 3);
+      rc_fput(&r[0], num);
+      rc_fput(&r[1], den);
+      {
+        MV zero = int_value(0);
+        int neg = 0;
+        mrbbc_binop(MRBBC_OP_LT, &r[2], &r[0], &zero);
+        if (mrbbc_truthy_ptr(&r[2])) {
+          neg = 1;
+          mrbbc_binop(MRBBC_OP_SUB, &r[0], &zero, &r[0]);
+        }
+        mrbbc_binop(MRBBC_OP_DIV, &r[2], &r[0], &r[1]);
+        if (neg) mrbbc_binop(MRBBC_OP_SUB, &r[2], &zero, &r[2]);
+        rc_fput(dst, r[2]);
+      }
+      mrbbc_gc_leave(&frame);
+      return 1;
+    }
+    case MRBBC_M_ABS:
+    case MRBBC_M_UMINUS: {
+      mrbbc_gc_enter(&frame, r, 2);
+      rc_fput(&r[0], num);
+      rc_fput(&r[1], den);
+      mrbbc_send0(&r[0], &r[0], m);
+      rat_make(dst, &r[0], &r[1]);
+      mrbbc_gc_leave(&frame);
+      return 1;
+    }
+    case MRBBC_M_ABS2:
+      rat_binop(MRBBC_OP_MUL, dst, recv, recv);
+      return 1;
+    case MRBBC_M_ZERO_P:
+    case MRBBC_M_POSITIVE_P:
+    case MRBBC_M_NEGATIVE_P:
+    case MRBBC_M_NONZERO_P: {
+      MV res;
+      mrbbc_send0(&res, &num, m);
+      rc_fput(dst, m == MRBBC_M_NONZERO_P && mrbbc_truthy_ptr(&res) ? *recv : res);
+      return 1;
+    }
+    case MRBBC_M_TO_S:
+    case MRBBC_M_INSPECT: {
+      Buf b = BUF_INIT;
+      rat_format(&b, recv, m == MRBBC_M_INSPECT);
+      rc_fput(dst, new_str_value(b.p ? b.p : "", (long)b.n));
+      buf_release(&b);
+      return 1;
+    }
+    case MRBBC_M_HASH: {
+      uint64_t h = value_hash(&num, 0) * UINT64_C(0x9e3779b97f4a7c15) ^ value_hash(&den, 0);
+      rc_fput(dst, int_value((int64_t)(h >> 2)));
+      return 1;
+    }
+    default:
+      return 0;
+  }
+}

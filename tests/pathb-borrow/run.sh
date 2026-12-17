@@ -1138,6 +1138,23 @@ for src in tests/pathb-borrow/library5/*.cpp; do
   echo "ok   $src (library contracts, fifth batch)"
   pass=$((pass + 1))
 done
+# std::function from a lambda or functor and std::make_shared (docs/notes/pathb-borrowck.md, "std::function from a lambda"):
+# function_lambda/*.cpp, lowered C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output). The
+# accepted ones capture only plain data; the refused ones keep a local's address (a reference or pointer capture, a view, a
+# pointer or reference member of the object make_shared builds).
+for src in tests/pathb-borrow/function_lambda/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (std::function from a lambda, make_shared)"
+  pass=$((pass + 1))
+done
 # Header reads (tests/pathb-borrow/header, "Header reads") run in the same two loops: a (header T) argument (size, empty, capacity of a
 # container) beside a live element reference or iterator is accepted, every call that may reallocate still conflicts, and so does a header
 # read while the container itself is borrowed; form_header*.ir are the contract form accepted, and a non-struct (header int) rejected,
@@ -1334,5 +1351,24 @@ for src in tests/pathb-borrow/noreturn/*.cpp; do
   fi
   echo "ok   $src"
   pass=$((pass + 1))
+done
+# Reference members reached by value and through pointers (docs/notes/pathb-borrowck.md, "Reference members", "By-value and
+# external objects"): a closure passed by value, an object in external memory, and the must-reject cases (a local struct
+# bound to a local, returned, escaping, or used after either dies). EXIT and DIAG with --emitted-only, ALL without it.
+for src in tests/pathb-borrow/refmembers/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  for options in "--emitted-only" ""; do
+    want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+    [ -n "$options" ] || { want=$(sed -n 's,^// ALL: ,,p' "$src"); pattern=""; }
+    rc=0
+    scripts/mrb.rb scripts/pathb-borrowck.rb $options --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+    if [ "$rc" != "$want" ] || ! grep -Fq -- "$pattern" "$tmp/out"; then
+      echo "FAIL $src (${options:-all functions}): expected exit $want, got $rc"
+      cat "$tmp/out"
+      exit 1
+    fi
+    echo "ok   $src (${options:-all functions})"
+    pass=$((pass + 1))
+  done
 done
 echo "pass $pass fail 0"
