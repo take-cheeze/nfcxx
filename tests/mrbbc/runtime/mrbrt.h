@@ -1075,6 +1075,13 @@ void mrbbc_run(void (*entry)(MV *ret), MV *ret);
 int mrbbc_run_status(void (*entry)(MV *ret), MV *ret, MrbbcCallError *error);
 int mrbbc_run_exit_status(void);
 void mrbbc_gc_collect(void);
+/* The conservative collector's pool (MRBBC_GC_CONSERVATIVE, not the walking one): a block of n bytes from one of its free cells,
+ * for a program's allocation that malloc could not serve, or NULL; and its free (1 when p was such a block, 0 for malloc's). */
+void *mrbbc_pool_native_alloc(size_t n);
+int mrbbc_pool_native_free(void *p);
+/* The pool's free cells, for a heap probe: out[0] chunks, [1] free bytes on the lists, [2] the unused rest of the current
+ * chunk, [3] the biggest free cell, [4..9] free bytes by cell size (to 16, 32, 64, 128, 256, 512 bytes). */
+void mrbbc_pool_stats(size_t *out);
 long mrbbc_gc_count(void);
 void mrbbc_gc_set_threshold(long bytes);
 void mrbbc_gc_register(const MV *v);
