@@ -1,0 +1,75 @@
+--- a/src/mir/optimise.cpp
++++ b/src/mir/optimise.cpp
+@@ -1154,6 +1154,49 @@
+                 return val.is_Constant() && !val.as_Constant().is_Const();
+             }
+         }
++        // A small monomorphised routine can have many blocks just because
++        // each intrinsic ends a block. Allow calls on diverging paths and
++        // one conditional helper that rejoins the fast path (e.g. growth).
++        static bool small_fast_path(const ::HIR::Path& path, const ::MIR::Function& fcn)
++        {
++            const auto& blocks = fcn.blocks;
++            if( blocks.size() > 20 )
++                return false;
++            size_t cost = 0;
++            bool guarded = false;
++            for(size_t i = 0; i < blocks.size(); ++i)
++            {
++                cost += blocks[i].statements.size();
++                if( cost > 56 )
++                    return false;
++                const auto* call = blocks[i].terminator.opt_Call();
++                if( !call || call->fcn.is_Intrinsic() )
++                    continue ;
++                if( !call->fcn.is_Path() || call->fcn.as_Path() == path )
++                    return false;
++                if( blocks.at(call->ret_block).terminator.is_Diverge() )
++                    continue ;
++                if( guarded )
++                    return false;
++                for(const auto& pred : blocks)
++                {
++                    if(const auto* branch = pred.terminator.opt_If())
++                    {
++                        if( (branch->bb_true == i && branch->bb_false == call->ret_block)
++                         || (branch->bb_false == i && branch->bb_true == call->ret_block) )
++                        {
++                            guarded = true;
++                            break;
++                        }
++                    }
++                }
++                cost += 12;
++                if( !guarded || cost > 56 )
++                    return false;
++            }
++            return true;
++        }
++
+         static bool can_inline(const ::HIR::Path& path, const ::MIR::Function& fcn, const std::vector<::MIR::Param>& params, bool minimal)
+         {
+             // TODO: If the function is marked as `inline(always)`, then inline it regardless of the contents
+@@ -1446,7 +1489,10 @@
+                     count += bb.statements.size();
+                 by_hint = count < 100;
+             }
+-            if( !by_hint && ! H::can_inline(path, *called_mir, te->args, minimal) )
++            if( list && inline_hint == ::HIR::Function::Markings::Inline::Never )
++                continue ;
++            if( !by_hint && !H::can_inline(path, *called_mir, te->args, minimal)
++                && !(list && !minimal && H::small_fast_path(path, *called_mir)) )
+             {
+                 DEBUG("Can't inline " << path);
+                 continue ;
+--- a/src/trans/codegen.cpp
++++ b/src/trans/codegen.cpp
+@@ -37,6 +37,8 @@
+     // 1. Emit structure/type definitions.
+     // - The field types of the aggregates first: a field of a struct is not always a type the list
+     //   names on its own, and the code generators need its layout (the monomir dump's type records).
++    // C already emits definitions in dependency order and cannot repeat them.
++    if( opt.mode == "monomir" )
+     {
+         ::StaticTraitResolve resolve { *crate_ptr };
+         ::std::set< ::HIR::TypeRef> seen;

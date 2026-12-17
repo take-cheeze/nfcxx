@@ -13,10 +13,10 @@ Dir.chdir(root)
 work = "#{root}/build/mrustc"
 src = "#{work}/src"
 # Replay the fork's fixes (including the borrow checker's scope ends) on upstream.
-# Check the resulting tree against the independently rebased nfcxx/rebase-190 branch.
+# Verify the complete tree including the inline metadata and leaf inliner.
 url = ENV["MRUSTC_REPO"]
 url = "https://github.com/take-cheeze/mrustc" if url.nil? || url.empty?
-tree = "6c7bd11a3aedac5d6865f7422a7b0060a0599e4e"
+tree = "0b5d4ef0b5128b46d795d195ab433912ddb3f2a3"
 stamp = "#{work}/built-tree"
 jobs = ENV["PARLEVEL"]
 jobs = Etc.nprocessors.to_s if jobs.nil? || jobs.empty?

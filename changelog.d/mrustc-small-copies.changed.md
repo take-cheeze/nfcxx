@@ -1,0 +1,1 @@
+- Reduce instructions in Rust collection loops by removing redundant local initialization and exposing short aggregate copies to QBE's load forwarding.

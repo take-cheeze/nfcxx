@@ -272,9 +272,37 @@ typedef jmp_buf MrbbcJump;
 #define MRBBC_LONGJMP(b) longjmp((b), 1)
 #endif
 
+#if MRBBC_GC_SPLIT
+#define GCF_TAIL(f) ((MrbbcGCFrameFull *)(f))
+static inline void gcf_tail_init(MrbbcGCFrame *f) {
+  f->n |= MRBBC_GCF_TAIL;
+  GCF_TAIL(f)->own = NULL;
+  GCF_TAIL(f)->clo = NULL;
+  GCF_TAIL(f)->error = GCF_TAIL(f)->saved_error = NULL;
+}
+/* a record that is entered has no tail (its n is set whole) */
+#define gcf_tail_reset(f) ((void)0)
+#define MRBBC_GCF_ERRSLOT (1L << 29)
+static inline long gcf_n(const MrbbcGCFrame *f) { return f->n & ~(MRBBC_GCF_TAIL | MRBBC_GCF_ERRSLOT); }
+static inline int gcf_has_tail(const MrbbcGCFrame *f) { return (f->n & MRBBC_GCF_TAIL) != 0; }
+/* a frame the lowering left without a tail cannot list a closure or hold an error: that is a lowering fault, not a program's */
+static inline void gcf_need_tail(const MrbbcGCFrame *f) {
+  if (!gcf_has_tail(f)) mrbbc_raise("RuntimeError", "internal: a frame record without its tail was asked for one");
+}
+#else
+#define GCF_TAIL(f) (f)
+static inline void gcf_tail_init(MrbbcGCFrame *f) { (void)f; }
+#define gcf_tail_reset(f) ((f)->own = (f)->clo = NULL, (f)->error = (f)->saved_error = NULL)
+#define MRBBC_GCF_ERRSLOT (1L << 29)
+static inline long gcf_n(const MrbbcGCFrame *f) { return f->n & ~MRBBC_GCF_ERRSLOT; }
+static inline int gcf_has_tail(const MrbbcGCFrame *f) { (void)f; return 1; }
+static inline void gcf_need_tail(const MrbbcGCFrame *f) { (void)f; }
+#endif
+
 typedef struct RuntimeGuard {
   MrbbcJump jump;
   MrbbcCallError *error;
+  MrbbcCallError **slot; /* the error's slot, when error is NULL (mrbbc_protect_p) */
   Buf *buffers;
   MrbbcGCFrame *gc; /* gc_top under the guarded body (a raise closes the opened frames above it: frames_close_to) */
 } RuntimeGuard;

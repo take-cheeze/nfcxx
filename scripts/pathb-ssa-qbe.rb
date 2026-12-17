@@ -604,6 +604,8 @@ module Qbe
       @zeroed = {}     # a local slot that a bit-field access reads before any store: zeroed (see zero_slot_once)
       @temps = 0
       @types = {}
+      @narrow_loads = {}
+      @wide_loads = {}
       @params_set = {}
       @f16_params = [] # the numbers of the _Float16 parameters (they arrive in an SSE register)
       @slot = {}
@@ -1247,6 +1249,16 @@ end
 
     def note_type(item)
       @types[item[1]] = item[2] if %w[let phi].include?(head(item))
+      return unless head(item) == "let" && !Qbe.ptr32
+
+      _, r, t, rv = item
+      # A byte/halfword load can extend directly to a long. QBE also
+      # accepts the low word of that long at any original word uses.
+      if head(rv) == "load" && t == rv[1] && %w[unsigned_char unsigned_short].include?(t)
+        @narrow_loads[r] = true
+      elsif head(rv) == "iconv" && Qbe.cls(t) == "l"
+        @wide_loads[rv[2]] = true
+      end
     end
 
     # The location a failed check reports: the file (its data name, see Qbe.ubfile_data) and the line of the last
@@ -2043,7 +2055,7 @@ end
         asan_check(item[2], a, Qbe.size(item[1]), "store")
         @lines << "  #{Qbe.store_op(item[1])} #{v}, #{a}"
       when "store.v" then volatile_store_lines(item)
-      # `(copy N DST SRC)`: N bytes from SRC to DST (the interpreter's copy_cells). QBE's blit copies a byte count.
+      # `(copy N DST SRC)`: N bytes from SRC to DST (the interpreter's copy_cells).
       when "copy"
         # The addresses of a copy are pointers. A register holding a by-value aggregate (a byval parameter) is not one:
         # that ABI case is refused, not emitted.
@@ -2061,7 +2073,7 @@ end
         safe_check(item[3], src, n)
         asan_check(item[3], src, n, "load")
         asan_check(item[2], dst, n, "store")
-        @lines << "  blit #{src}, #{dst}, #{n}"
+        copy_lines(src, dst, n)
       # `(zero-fill N DST)`: clear N bytes at DST (be/nfcxx_ir.c emits it for a zero-initialised object of more than 128
       # stores, as the QBE emitter does: one call of memset).
       when "zero-fill"
@@ -2116,10 +2128,12 @@ end
           # The callee returns the aggregate in its own buffer; it is copied to the destination the caller named.
           t = fresh
           @lines << "  #{t} =#{sret.tn} call #{sym}(#{args.join(', ')})"
-          # A blit, not a call: QBE reads a blit's operands as loads and stores, so the slot that held the result is not
-          # an escaping address and slots of calls in different blocks share one frame location (QuickJS's JS_CallInternal
-          # had 800 of them, a 14 KB frame). The result and the destination are distinct objects.
-          @lines << (sret.size.to_i <= 4096 ? "  blit #{t}, #{dest}, #{sret.size}" : "  call $memmove(#{Qbe.kp} #{dest}, #{Qbe.kp} #{t}, #{Qbe.kp} #{sret.size})")
+          # Keeping the address local lets QBE share result slots across calls.
+          if sret.size.to_i <= 4096
+            copy_lines(t, dest, sret.size)
+          else
+            @lines << "  call $memmove(#{Qbe.kp} #{dest}, #{Qbe.kp} #{t}, #{Qbe.kp} #{sret.size})"
+          end
         end
       when "condbr"
         cond = op(item[1])
@@ -2402,6 +2416,7 @@ end
           @lines << "  #{raw} =w loadub #{a}"
           @lines << "  #{dst} =w cnew #{raw}, 0"
         else
+          c = "l" if @wide_loads[r] && @narrow_loads[r]
           @lines << "  #{dst} =#{c} #{Qbe.load_op(rv[1])} #{a}"
         end
       when "const", "null", nil
@@ -2440,7 +2455,9 @@ end
         end
         return
       end
-      if dc == "l" && sc == "w"
+      if dc == "l" && @wide_loads[x] && @narrow_loads[x]
+        @lines << "  #{dst} =l copy #{xo}"
+      elsif dc == "l" && sc == "w"
         @lines << "  #{dst} =l #{Qbe.signed?(src) ? 'extsw' : 'extuw'} #{xo}"
       elsif dc == "w" && sc == "l" && t != "bool" && !Qbe::EXT.key?(t)
         @lines << "  #{dst} =w copy #{xo}"
@@ -2451,6 +2468,35 @@ end
       else
         @lines << "  #{dst} =#{dc} copy #{xo}"
       end
+    end
+
+    # Expose short copies to QBE's load forwarding before it lowers blit.
+    # Fetch every word before writing any of them, even for overlapping
+    # ranges. Keep the original byte count for partial words and large copies.
+    def copy_lines(src, dst, size)
+      n = size.to_i
+      if Qbe.ptr32 || n < 8 || n > 32 || n % 8 != 0
+        @lines << "  blit #{src}, #{dst}, #{size}"
+        return
+      end
+      words = []
+      (n / 8).times do |i|
+        addr = copy_address(src, i)
+        value = fresh
+        @lines << "  #{value} =l loadl #{addr}"
+        words << value
+      end
+      words.each_with_index do |value, i|
+        addr = copy_address(dst, i)
+        @lines << "  storel #{value}, #{addr}"
+      end
+    end
+
+    def copy_address(base, i)
+      return base if i == 0
+      addr = fresh
+      @lines << "  #{addr} =l add #{base}, #{i * 8}"
+      addr
     end
 
     # The checks of the interpreter (pathb-ssa.rb, Machine#eval_rv; pathb-egraph.rb, CheckedMachine for the shifts).
