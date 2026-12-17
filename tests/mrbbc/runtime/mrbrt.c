@@ -15091,6 +15091,19 @@ int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw) {
 #endif
 }
 
+int mrbbc_find_send_self_i(const MV *self, const MV *recv, int sym, long argc, long kw) {
+#if !MRBBC_NO_SYMTAB
+  if (symtab == NULL || sym >= symtab_n) {
+    find_sym_override = SYM_STATIC_BASE + sym;
+    return mrbbc_find_send_self(self, recv, NULL, argc, kw);
+  }
+  return mrbbc_find_send_self(self, recv, symtab[sym], argc, kw);
+#else
+  (void)self; (void)recv; (void)sym; (void)argc; (void)kw;
+  return -1;
+#endif
+}
+
 int mrbbc_find_ic_i(int finder, const MV *recv, int sym, long argc, long kw, void *cell) {
 #if !MRBBC_NO_SYMTAB
   if (symtab == NULL || sym >= symtab_n) {
@@ -18024,9 +18037,16 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
   const char *name = sym_of(sym);
   int id, method = -1;
   if (argc == 0) mrbbc_raise("ArgumentError", "no receiver given");
+#if !MRBBC_NO_SYMTAB
+  if (sym_static_p(sym_index(sym)) && sym_index(sym) >= SYM_STATIC_BASE + symtab_n) {
+    find_sym_override = sym_index(sym);
+    name = NULL;
+  }
+#endif
   /* Symbol#to_proc uses funcall, including private Object methods, as mruby's generated proc does. */
   id = user_method(&argv[1], name, argc - 1);
-  if (id < 0 && tag_of(&argv[1]) != MRBBC_OBJ && tag_of(&argv[1]) != MRBBC_CLS && class_of_value(&argv[1]) != NULL) {
+  if (id < 0 && name != NULL && tag_of(&argv[1]) != MRBBC_OBJ && tag_of(&argv[1]) != MRBBC_CLS &&
+      class_of_value(&argv[1]) != NULL) {
     /* a value of a core class (reject(&:blank?) on Strings): the program's method of its class (one the class reopens, or
      * Object's), or for a builtin's name only the class's own override, as a send finds them */
     MDef buf;
@@ -18058,19 +18078,21 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
       {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
       {"swapcase", MRBBC_S_SWAPCASE}, {"strip", MRBBC_S_STRIP}, {"lstrip", MRBBC_S_LSTRIP}, {"rstrip", MRBBC_S_RSTRIP}};
     size_t t;
-    for (t = 0; t < sizeof sym_methods / sizeof sym_methods[0] && method < 0; t++)
-      if (strcmp(name, sym_methods[t].name) == 0) method = sym_methods[t].code;
-    for (t = 0; t < sizeof sym_case / sizeof sym_case[0] && method < 0; t++) {
-      if (strcmp(name, sym_case[t].name) == 0 && argc == 1) {
-        mrbbc_str_mut(ret, &argv[1], sym_case[t].which);
+    if (name != NULL) {
+      for (t = 0; t < sizeof sym_methods / sizeof sym_methods[0] && method < 0; t++)
+        if (strcmp(name, sym_methods[t].name) == 0) method = sym_methods[t].code;
+      for (t = 0; t < sizeof sym_case / sizeof sym_case[0] && method < 0; t++) {
+        if (strcmp(name, sym_case[t].name) == 0 && argc == 1) {
+          mrbbc_str_mut(ret, &argv[1], sym_case[t].which);
+          return;
+        }
+      }
+      /* round of an Integer or a Float (map(&:round)) */
+      if (method < 0 && argc == 1 && strcmp(name, "round") == 0 &&
+          (tag_of(&argv[1]) == MRBBC_INT || tag_of(&argv[1]) == MRBBC_FLT)) {
+        round_num(ret, &argv[1], 0, &argv[1], 0);
         return;
       }
-    }
-    /* round of an Integer or a Float (map(&:round)) */
-    if (method < 0 && argc == 1 && strcmp(name, "round") == 0 &&
-        (tag_of(&argv[1]) == MRBBC_INT || tag_of(&argv[1]) == MRBBC_FLT)) {
-      round_num(ret, &argv[1], 0, &argv[1], 0);
-      return;
     }
     if (method < 0 || argc != 1) mrbbc_raise("NotImplementedError", "this Symbol block call is not lowered yet");
     mrbbc_send0(ret, &argv[1], method);

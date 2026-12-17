@@ -19533,7 +19533,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // the superclass method's number, or -1 for the builtin initialize (BasicObject#initialize, which gives nil)
         const std::string id = c.fresh();
         c.line("(let " + id + " int (call int &\"mrbbc_find_super\" " + c.reg(0) + " (const int " +
-               num(number_of(sh.method_ids, *home, "method")) + ") @\"" + symbol_data(sh, name) + "\" " + ca.argc + " " + ca.kw +
+               num(number_of(sh.method_ids, *home, "method")) + ") " + sym_cstr(sh, name) + " " + ca.argc + " " + ca.kw +
                " " + (kind == Kind::Block ? std::string("%4") : std::string("$\"frame\"")) + "))");
         emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, c.reg(blk), ca.argc, ca.kw);
         // a module: the superclass's method may be another module's (or a native one), which the runtime's dispatch runs
@@ -24575,8 +24575,10 @@ void number_sym_ids(Shared &sh) {
     // Runtime C helpers (mrbbc_binop, Hash, puts, to_enum, etc.) look up these protocol/operator names by C string.
     static const char *const kProtocolNames[] = {
         "+", "-", "*", "/", "<", "<=", ">", ">=", "==", "===", "!=", "**", "%", "&", "|", "^", "<=>", ">>", "<<",
-        "[]", "[]=", "each", "to_s", "to_i", "to_f", "to_a", "to_h", "to_sym", "hash", "eql?",
-        "initialize", "initialize_copy", "respond_to_missing?", "puts", "write"};
+        "[]", "[]=", "each", "succ", "to_s", "to_i", "to_f", "to_a", "to_h", "to_sym", "hash", "eql?",
+        "initialize", "initialize_copy", "method_missing", "respond_to_missing?", "const_missing",
+        "included", "extended", "prepended", "method_added", "singleton_method_added",
+        "puts", "print", "write", "result"};
     for (const char *op : kProtocolNames) {
       if (sh.sym_ids.count(op) != 0 && sh.defined.count(op) != 0) {
         symbol_data(sh, op);

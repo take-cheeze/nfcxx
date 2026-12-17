@@ -808,6 +808,7 @@ void mrbbc_symtab_extra(long total);
 void mrbbc_static_names_init(const char *const *names, long n);
 int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw);
 int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw);
+int mrbbc_find_send_self_i(const MV *self, const MV *recv, int sym, long argc, long kw);
 int mrbbc_find_ic_i(int finder, const MV *recv, int sym, long argc, long kw, void *ic);
 int mrbbc_find_ic_self_i(const MV *self, const MV *recv, int sym, long argc, long kw, void *ic);
 void mrbbc_no_method_i(const MV *recv, int sym) __attribute__((noreturn));
