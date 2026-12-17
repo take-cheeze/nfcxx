@@ -102,7 +102,7 @@ got=$(MRBBC_WORLD_RESTORE=$work/app.img "$work/app8" two three | grep '^argv')
 
 # each layout: the image the compiled program lowered with --world-enter takes, restored into the program lowered without it
 for v in 8 4 16; do
-  lowered "$app" $v "$work/t$v.ir" --world-enter && lowered "$app" $v "$work/p$v.ir" || { bad "lowering for $v"; continue; }
+  lowered "$app" $v "$work/t$v.ir" --world-enter --no-symtab && lowered "$app" $v "$work/p$v.ir" --no-symtab || { bad "lowering for $v"; continue; }
   program "$work/t$v.ir" $v "$work/take$v" && program "$work/p$v.ir" $v "$work/prog$v" || { bad "the programs of $v"; continue; }
   full=$("$work/prog$v" one)
   # (the image records the digest nfcast-rb's image does, so that the two images of layout 8 can be compared)

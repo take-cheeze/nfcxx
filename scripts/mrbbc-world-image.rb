@@ -71,7 +71,7 @@ module MrbbcWorldImage
 
     dump = MrbbcWorldDump
     lower = dump.lower_tool
-    flags = dump.gem_flags(gems, without)
+    flags = ['--no-symtab', *dump.gem_flags(gems, without)]
     work = "#{out}.work"
     FileUtils.mkdir_p(work)
     rite = File.join(work, 'program.rite')

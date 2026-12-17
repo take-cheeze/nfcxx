@@ -375,6 +375,9 @@ typedef struct MDef {
   uint8_t fast : 1;
   uint8_t has_proc : 1;
   uint8_t dm_kind : 2;
+#if !MRBBC_NO_SYMTAB
+  uint16_t sym_id; /* static symbol index when name == sym_placeholder */
+#endif
 #else
   long sym;
   long min;  /* the required and post parameters: the fewest arguments */

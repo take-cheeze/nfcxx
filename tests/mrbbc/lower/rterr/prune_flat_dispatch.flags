@@ -1,1 +1,1 @@
---prune-uncalled --flat-dispatch --shared-dispatch --no-ic
+--prune-uncalled --flat-dispatch --shared-dispatch --no-ic --sym-names
