@@ -751,7 +751,7 @@ class BorrowCallEffects
       k = layouts.number(form[1])
       off = layouts.number(form[2])
       arg = args[k]
-      raise refused, 'held effects require a read or write argument' unless arg && %w[read write].include?(arg[0])
+      raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval].include?(arg[0])
       t = layouts.held_type(arg[1], off)
       raise refused, 'held effects name a reference member of the argument' unless t
       raise refused, 'the object a const reference member refers to is only read' if t[1] && form[3] == 'write'
@@ -1186,6 +1186,10 @@ class LocalLifetime
     (@summary[:held] || []).each do |h|
       reg = @params[h[:arg]] && @params[h[:arg]][0]
       r = reg && @regions[reg]
+      # A by-value argument (a lambda's closure) is the callee's own copy, the synthetic slot *%N: its reference
+      # members are the caller's copy's, bound to places that outlive the call, so they are held regions as an
+      # argument's are.
+      r = {name: @byval[reg], mode: 'read'} if r.nil? && reg && @byval[reg]
       next unless r && %w[read write].include?(r[:mode])
       ty = h[:type]
       name = r[:name] + '@' + h[:offset].to_s
@@ -3670,8 +3674,17 @@ class LocalLifetime
     # is, through the pointer the member holds at the call: a local place's (its loan must be live, and exclusive for a
     # write), or external memory. A member whose pointer the checker does not know, or of memory it does not track (an
     # element of a vector), is refused.
+    ext_held = [] # the modes of held effects that reach external or owned memory, which no place names
     held_resolved = (summary[:held] || []).map do |h|
       arg = resolved[h[:arg]]
+      # An object in external memory (a struct reached through a pointer the function was given, or loaded from external
+      # memory) refers, through its reference members, to external memory too: checked code never stores a local
+      # address there (the escape rule), and a member is never rebound, so the referent outlives the call.
+      if arg[4] && external_only?(arg[5])
+        access('external', state, h[:mode] == 'read')
+        ext_held << [h[:mode], h[:arg]]
+        next [h[:mode], h[:type], [], false]
+      end
       raise BorrowRefused, 'reference member of untracked memory' if arg[4]
       places = arg[2].flat_map do |src|
         values = held_values(src[1], src[2] + h[:offset], state)
@@ -3686,6 +3699,7 @@ class LocalLifetime
           b = base_origin(p)
           if p == 'external'
             access(p, state, h[:mode] == 'read')
+            ext_held << [h[:mode], h[:arg]]
             next nil
           end
           if b.start_with?('ended:') || b.start_with?('expired:')
@@ -3695,6 +3709,7 @@ class LocalLifetime
           if owned_loan(b)
             # Memory a place owns (a vector's element): not tracked, but its owner's loan must be live, and exclusive for a write.
             access(p, state, h[:mode] == 'read')
+            ext_held << [h[:mode], h[:arg]]
             next nil
           end
           raise BorrowRefused, 'reference member of untracked memory' if b == 'eh' || ranged?(p)
@@ -3708,6 +3723,33 @@ class LocalLifetime
       end
       raise BorrowRefused, 'a written reference member may name several places' if h[:mode] == 'write' && places.length > 1
       [h[:mode], h[:type], places, false]
+    end
+    # An object reached in external (or owned) memory is no place, so the overlap check below cannot compare it: it may be
+    # the memory another argument reaches (`f(*a, w)` with w's member bound to *b, a == b). A write of it, or any access
+    # when another argument that reaches external memory is mutated, is refused.
+    unless ext_held.empty?
+      resolved.each_with_index do |r, k|
+        next unless r[4] && !%w[addr value].include?(r[0])
+        ext_held.each do |mode, owner|
+          next if owner == k # the object whose member it is
+          raise BorrowRefused, 'a reference member reaches external memory that another argument may reach' if mode == 'write' || !READ_MODES.include?(r[0])
+        end
+      end
+    end
+    # A by-value closure that writes through a member bound to memory the caller owns (an argument region, or a held
+    # region: the object a parameter's member refers to) may write what another such argument reaches, when the caller
+    # passes both the same memory; the caller's check names places only, so it cannot see two external pointers alias.
+    # The closure's own body is checked against the summary, which the caller must satisfy: refuse here.
+    summary[:held].each_with_index do |h, j|
+      next unless h[:mode] == 'write' && summary[:args][h[:arg]][0] == 'byval'
+      hr = held_resolved[j]
+      next unless hr[2].any? { |pl| region?(pl[1]) } || ext_held.any? { |mode, owner| mode == 'write' && owner == h[:arg] }
+      resolved.each_with_index do |r, k|
+        next if k == h[:arg] || k >= summary[:args].length || %w[addr value].include?(r[0])
+        if r[4] || r[2].any? { |pl| region?(pl[1]) }
+          raise BorrowRefused, 'a closure writes memory the caller owns that another argument may reach'
+        end
+      end
     end
     resolved += held_resolved
     # Summaries do not prescribe an evaluation order within the callee. Reject
@@ -3899,6 +3941,11 @@ class LocalLifetime
     end.uniq
   end
 
+  # True when every origin in ORIGINS (the pointers of a call argument that names external or owned memory) is external.
+  def external_only?(origins)
+    !origins.nil? && !origins.empty? && origins.all? { |p| p == 'external' }
+  end
+
   # An owned source of an argument whose summary also reaches reference members of it, (held K OFF MODE): the result
   # points into memory the argument owns, or that an object one of those members refers to owns (a getter's
   # `in.insts[i]`). The member's referent is borrowed for as long as the result lives, as the argument is: the
@@ -3908,6 +3955,10 @@ class LocalLifetime
     (summary[:held] || []).each do |h|
       next unless h[:arg] == a[:arg]
       arg = resolved[a[:arg]]
+      if arg[4] && external_only?(arg[5])
+        out << 'external'
+        next
+      end
       raise BorrowRefused, 'reference member of untracked memory' if arg[4]
       arg[2].each do |src|
         values = held_values(src[1], src[2] + h[:offset], state)
@@ -5169,7 +5220,7 @@ class SummaryInference
       # Each reference member of a read or write argument: its object is reachable, read (a const member) or written.
       # The body's run says which it reaches and writes, and the final summary keeps those only (see held_narrow).
       args.each_with_index do |(mode, ty), i|
-        next unless %w[read write].include?(mode)
+        next unless %w[read write byval].include?(mode)
         @layouts.held_offsets(ty).each do |off|
           t = @layouts.held_type(ty, off)
           returns << ['held', i.to_s, off.to_s, t && t[1] ? 'read' : 'write'] if t

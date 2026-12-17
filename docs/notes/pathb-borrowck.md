@@ -2317,6 +2317,45 @@ What stays refused for its own sake:
   `b.toks[p]`); `peek()` over a `std::vector` the member refers to is covered since the second round;
 - a lambda whose captures are reference members when one of the functions it calls has no summary.
 
+#### By-value and external objects
+
+Two more places a reference member is reached are tracked with the same field-level provenance (the pointer the member holds)
+as a pointer member, no new state:
+
+- *An object passed by value* (a lambda `[&]`-capturing locals, `map1(a, [&](unsigned v) { return v + k; })`: the closure's
+  captures are reference members). The callee's parameter is its own copy, the synthetic slot `*%N`; its members hold what
+  the caller's copy held, memory that outlives the call. A summary names them as it does for a `read` or `write` argument,
+  `(held K OFF MODE)`, with K a `(byval T)` argument: the body gets the region `*%N@OFF` for each, a pointer loaded from the
+  member is its loan, and a copy of the parameter keeps that loan. The caller checks each access at the call through the
+  pointer its own copy's member holds there (`(byval T PLACE)`: the local's stored pointer), exactly as for a read or
+  write argument: the loan must be live (exclusive for a write) and the referent must not have ended, and the object takes
+  part in the overlap check, so a closure that writes a vector another argument reads is refused. Inference offers every
+  member of a `byval` argument and keeps the ones the body reaches.
+- *An object in external memory* (a struct reached through a pointer parameter of a function that has no summary, or
+  loaded from external memory): a `held` effect of a callee on it reaches external memory, an access to external memory.
+  This is the rule for every pointer loaded from external memory (checked code never stores a local address there, the
+  escape rule, and a member is never rebound), so a reference member of a struct the function does not own refers to memory
+  that outlives it. It applies only when every origin of the argument is external: an argument that may be a local place
+  is checked through the pointer its member holds (a local struct bound to a local keeps that local's loan, so returning
+  its member, storing the struct where it escapes, or reading it after either dies is still an error), and memory a
+  place owns (a vector's element) stays refused, as its members may hold a local address.
+
+A held effect that reaches external (or owned) memory names no place, so the overlap check cannot compare it with another
+argument: such a write is refused when another argument reaches external memory (`a reference member reaches external memory
+that another argument may reach`), and a by-value closure's write through a member bound to memory the caller owns (an argument
+or held region) is refused when another argument reaches caller memory too (`a closure writes memory the caller owns that
+another argument may reach`): the caller cannot see that two external pointers alias (`hole_*`).
+
+Fixtures: `tests/pathb-borrow/refmembers/` (`byval_*`, `ext_ok`, and the must-reject `bad_*` and `hole_*`).
+
+Census effect (the 11 files that showed the refusals; `reference member of untracked memory` or `of unknown pointer
+provenance`, then no refusal of either; no new error, check exit 3 as before): `tools/pathb-ptx-emit/emit_fn.cpp` 18 to 0,
+`tools/gc7000/interp.cpp` 17 to 0 (a `map1`/`map2` instance per lambda), `tools/mpy/mpy_lower.cpp` 7 to 0,
+`lib/ast/cmake/nfcast_cmake_cmds.cpp` 7 to 0, `lib/ast/cmake/nfcast_cmake_vm.cpp` 6 to 0, `lib/poly/nfcpoly.cpp` 4 to 0,
+`lib/ast/cmake/nfcast_cmake_parse.cpp` 2 to 0, `lib/uop/nfcuop_hir.cpp` 2 to 0, `tools/yarvbc/yarv_lower.cpp`,
+`lib/ast/cmake/nfcast_cmake_graph.cpp` and `tools/pathb-spirv-emit/emit.cpp` 1 to 0 each: 66 to 0, 54 more functions checked.
+Most of those functions are refused for another reason too (a callee without a contract), so the refused count drops less.
+
 ### Pointer members
 
 Three summary forms describe the pointer that a member holds, and are checked against bodies as well as trusted at
