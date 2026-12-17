@@ -1,40 +1,56 @@
-// mrbbc_lower: prints the Path B IR module of an mruby 4.0 RITE file on stdout (tools/mrbbc/mrb_lower.hpp).
+// mrbbc_lower: prints the Path B IR module of an mruby 4.0 RITE file on stdout
+// (tools/mrbbc/mrb_lower.hpp).
 //
-//   mrbbc_lower [--value=8|4|16] [--pointer=8|4] [--export-i64=NAME ...] program.rite > program.ir
-//   mrbbc_lower --report-all program.rite
+//   mrbbc_lower [--value=8|4|16] [--pointer=8|4] [--export-i64=NAME ...]
+//   program.rite > program.ir mrbbc_lower --report-all program.rite
 //
-// --value is the layout of a register (mrb_lower.hpp, LowerOptions); the runtime is built with the same MRBBC_VALUE.
-// --pointer=4 lowers for an ILP32 target (LowerOptions::pointer_bytes; the C emitter, scripts/pathb-c-emit.rb).
+// --value is the layout of a register (mrb_lower.hpp, LowerOptions); the
+// runtime is built with the same MRBBC_VALUE.
+// --pointer=4 lowers for an ILP32 target (LowerOptions::pointer_bytes; the C
+// emitter, scripts/pathb-c-emit.rb).
 //
-// --prune-uncalled[=strict] leaves out the bodies of the methods nothing can call (mrb_lower.hpp, LowerOptions); --keep-name
-// and --keep-names=FILE (one name a line) add names the natives or the runtime call by name.
+// --prune-uncalled[=strict] leaves out the bodies of the methods nothing can
+// call (mrb_lower.hpp, LowerOptions); --keep-name and --keep-names=FILE (one
+// name a line) add names the natives or the runtime call by name.
 //
-// --module=METHOD_BASE,BLOCK_BASE lowers an open-world module, one of several loaded into one runtime (nfcast-rb's World;
-// LowerOptions::module_mode); --native-method=NAME and --native-methods=FILE (one name a line) name the methods defined
-// outside the module (by the modules before it, or in C), which its sends look up at run time.
+// --module=METHOD_BASE,BLOCK_BASE lowers an open-world module, one of several
+// loaded into one runtime (nfcast-rb's World; LowerOptions::module_mode);
+// --native-method=NAME and --native-methods=FILE (one name a line) name the
+// methods defined outside the module (by the modules before it, or in C), which
+// its sends look up at run time.
 //
-// --gems=GEM,... (the build's gems, with their dependencies) and --without-gem=GEM (a gem taken out, with the gems that depend
-// on it) set the mrbgem layers (mrb_gems.hpp): the builtins and classes of a gem that is out raise NoMethodError and
-// NameError in the program. --list-gems prints the gems those options keep, a removed one with a leading "-".
-// --unused-gems program.rite prints the gems of those options the program can leave out, one per line (mrb_lower.hpp,
-// unused_gems; with the reason on stderr when it may name any method); --without-unused-gems takes them out, for the
-// lowering and for --list-gems given the program.
+// --gems=GEM,... (the build's gems, with their dependencies) and
+// --without-gem=GEM (a gem taken out, with the gems that depend on it) set the
+// mrbgem layers (mrb_gems.hpp): the builtins and classes of a gem that is out
+// raise NoMethodError and NameError in the program. --list-gems prints the gems
+// those options keep, a removed one with a leading "-".
+// --unused-gems program.rite prints the gems of those options the program can
+// leave out, one per line (mrb_lower.hpp, unused_gems; with the reason on
+// stderr when it may name any method); --without-unused-gems takes them out,
+// for the lowering and for --list-gems given the program.
 //
-// --world-enter makes each method body report its start to the runtime, so that the compiled program can take the world image
-// at its entry (docs/notes/mrbbc-world-image.md): MRBBC_WORLD_IMAGE=FILE MRBBC_WORLD_DUMP_AT=ENTRY ./program.
+// --world-enter makes each method body report its start to the runtime, so that
+// the compiled program can take the world image at its entry
+// (docs/notes/mrbbc-world-image.md): MRBBC_WORLD_IMAGE=FILE
+// MRBBC_WORLD_DUMP_AT=ENTRY ./program.
 //
-// --trace-reflection makes each reflective call site of a method body report the names it is called with (the world dump's
-// reflective_sites; docs/notes/mrbbc-world-dump.md).
+// --trace-reflection makes each reflective call site of a method body report
+// the names it is called with (the world dump's reflective_sites;
+// docs/notes/mrbbc-world-dump.md).
 //
-// --dump-layer=LAYER prints one layer of the world dump (docs/notes/mrbbc-world-dump.md) as JSON: "core" (the classes and
-// methods of mruby's core) or a gem (the classes and methods it adds, and the gems it depends on), from the gem table. The
-// layers under a program's app layer (the dump its run writes) are the core and the gems of its build (--list-gems).
+// --dump-layer=LAYER prints one layer of the world dump
+// (docs/notes/mrbbc-world-dump.md) as JSON: "core" (the classes and methods of
+// mruby's core) or a gem (the classes and methods it adds, and the gems it
+// depends on), from the gem table. The layers under a program's app layer (the
+// dump its run writes) are the core and the gems of its build (--list-gems).
 //
-// Exit status: 0 with the IR written; 3 with "refused: ..." on stderr when the program uses something not lowered yet
-// (nothing is written to stdout); 1 for a file that does not read (the reader's message on stderr); 2 for usage.
-// --report-all writes no IR: it prints every refusal on stdout, one per line (mrb_lower.hpp, report_refusals), and on
-// stderr the number of functions scanned and of those with a refusal; it exits 3 when there is any refusal, 0 when the
-// program would lower.
+// Exit status: 0 with the IR written; 3 with "refused: ..." on stderr when the
+// program uses something not lowered yet (nothing is written to stdout); 1 for
+// a file that does not read (the reader's message on stderr); 2 for usage.
+// --report-all writes no IR: it prints every refusal on stdout, one per line
+// (mrb_lower.hpp, report_refusals), and on stderr the number of functions
+// scanned and of those with a refusal; it exits 3 when there is any refusal, 0
+// when the program would lower.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -51,38 +67,45 @@
 
 namespace {
 
-void json_str(std::string &out, const char *s) {
+void json_str(std::string& out, const char* s) {
   out += '"';
   for (; *s; ++s) {
-    if (*s == '"' || *s == '\\') out += '\\';
+    if (*s == '"' || *s == '\\')
+      out += '\\';
     out += *s;
   }
   out += '"';
 }
 
-// --dump-layer: one layer of the gem table as JSON (the world dump's layers under the app's). Exit 2 for an unknown layer.
-int dump_gem_layer(const std::string &layer) {
+// --dump-layer: one layer of the gem table as JSON (the world dump's layers
+// under the app's). Exit 2 for an unknown layer.
+int dump_gem_layer(const std::string& layer) {
   using namespace mrbbc::gem_table;
   const int ngems = static_cast<int>(sizeof kGemSpecs / sizeof kGemSpecs[0]);
   int gem = -2;
-  if (layer == "core") gem = -1;
+  if (layer == "core")
+    gem = -1;
   for (int g = 0; g < ngems; ++g) {
     const std::string name = kGemSpecs[g].name;
-    if (layer == name || "mruby-" + layer == name) gem = g;
+    if (layer == name || "mruby-" + layer == name)
+      gem = g;
   }
   if (gem == -2) {
-    std::fprintf(stderr, "unknown layer %s (core or a gem of --list-gems)\n", layer.c_str());
+    std::fprintf(stderr, "unknown layer %s (core or a gem of --list-gems)\n",
+                 layer.c_str());
     return 2;
   }
   std::set<std::string> gem_classes, classes;
-  for (const GemClass &c : kGemClasses) {
+  for (const GemClass& c : kGemClasses) {
     gem_classes.insert(c.name);
-    if (c.gem == gem) classes.insert(c.name);
+    if (c.gem == gem)
+      classes.insert(c.name);
   }
   if (gem < 0) {
     // the core's classes: those of the ancestor table that no gem defines
-    for (const GemAncestors &a : kGemAncestors) {
-      if (!gem_classes.count(a.owner)) classes.insert(a.owner);
+    for (const GemAncestors& a : kGemAncestors) {
+      if (!gem_classes.count(a.owner))
+        classes.insert(a.owner);
     }
   }
   std::string out = "{\"format\":1,\"kind\":\"mrbbc-world\",\"layer\":";
@@ -93,17 +116,19 @@ int dump_gem_layer(const std::string &layer) {
     std::string d;
     bool first = true;
     while (deps >> d) {
-      if (!first) out += ',';
+      if (!first)
+        out += ',';
       first = false;
       json_str(out, d.c_str());
     }
   }
   out += "],\n\"classes\":[";
   bool first = true;
-  for (const std::string &c : classes) {
-    const GemAncestors *anc = nullptr;
-    for (const GemAncestors &a : kGemAncestors) {
-      if (c == a.owner) anc = &a;
+  for (const std::string& c : classes) {
+    const GemAncestors* anc = nullptr;
+    for (const GemAncestors& a : kGemAncestors) {
+      if (c == a.owner)
+        anc = &a;
     }
     out += first ? "\n " : ",\n ";
     first = false;
@@ -117,7 +142,8 @@ int dump_gem_layer(const std::string &layer) {
       std::string a;
       bool f = true;
       while (chain >> a) {
-        if (!f) out += ',';
+        if (!f)
+          out += ',';
         f = false;
         json_str(out, a.c_str());
       }
@@ -126,8 +152,9 @@ int dump_gem_layer(const std::string &layer) {
   }
   out += "],\n\"methods\":[";
   first = true;
-  for (const GemMethod &m : kGemMethods) {
-    if (m.gem != gem) continue;
+  for (const GemMethod& m : kGemMethods) {
+    if (m.gem != gem)
+      continue;
     out += first ? "\n " : ",\n ";
     first = false;
     out += "{\"owner\":";
@@ -137,14 +164,19 @@ int dump_gem_layer(const std::string &layer) {
     out += m.singleton ? ",\"singleton\":true}" : ",\"singleton\":false}";
   }
   out += "]}\n";
-  const std::size_t out_size = out.size();  // before data(): its exclusive loan of out conflicts with a later size()
+  const std::size_t out_size =
+      out.size();  // before data(): its exclusive loan of out conflicts with a
+                   // later size()
   std::fwrite(out.data(), 1, out_size, stdout);
   return 0;
 }
 
-// The table of gen_typed_natives.rb: owner, method, symbol, params (comma-separated C types, empty for none); '#' lines are
-// comments. A duplicate owner and method is an error (the generator refuses it too).
-bool read_typed_natives(const std::string &file, std::vector<mrbbc::TypedNative> &out, std::string &error) {
+// The table of gen_typed_natives.rb: owner, method, symbol, params
+// (comma-separated C types, empty for none); '#' lines are comments. A
+// duplicate owner and method is an error (the generator refuses it too).
+bool read_typed_natives(const std::string& file,
+                        std::vector<mrbbc::TypedNative>& out,
+                        std::string& error) {
   std::ifstream in(file);
   if (!in) {
     error = file + ": cannot open";
@@ -152,16 +184,22 @@ bool read_typed_natives(const std::string &file, std::vector<mrbbc::TypedNative>
   }
   std::set<std::pair<std::string, std::string>> seen;
   for (std::string line; std::getline(in, line);) {
-    if (line.empty() || line[0] == '#') continue;
+    if (line.empty() || line[0] == '#')
+      continue;
     std::vector<std::string> cols;
     for (std::size_t at = 0;;) {
       const std::size_t tab = line.find('\t', at);
-      cols.push_back(line.substr(at, tab == std::string::npos ? std::string::npos : tab - at));
-      if (tab == std::string::npos) break;
+      cols.push_back(line.substr(
+          at, tab == std::string::npos ? std::string::npos : tab - at));
+      if (tab == std::string::npos)
+        break;
       at = tab + 1;
     }
     if (cols.size() != 4 || cols[2].empty()) {
-      error = file + ": a row needs owner, method, symbol and params (tab-separated): " + line;
+      error =
+          file +
+          ": a row needs owner, method, symbol and params (tab-separated): " +
+          line;
       return false;
     }
     mrbbc::TypedNative t;
@@ -171,9 +209,10 @@ bool read_typed_natives(const std::string &file, std::vector<mrbbc::TypedNative>
     for (std::size_t at = 0; at < cols[3].size();) {
       const std::size_t comma = std::min(cols[3].find(',', at), cols[3].size());
       t.params.push_back(cols[3].substr(at, comma - at));
-      const std::string &type = t.params.back();
+      const std::string& type = t.params.back();
       if (type != "int64_t" && type != "double" && type != "bool") {
-        error = file + ": " + t.owner + "#" + t.method + ": parameter type " + type + " is not int64_t, double or bool";
+        error = file + ": " + t.owner + "#" + t.method + ": parameter type " +
+                type + " is not int64_t, double or bool";
         return false;
       }
       at = comma + 1;
@@ -189,10 +228,11 @@ bool read_typed_natives(const std::string &file, std::vector<mrbbc::TypedNative>
 
 }  // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
   mrbbc::LowerOptions options;
-  const char *path = nullptr;
-  bool usage = false, report = false, owners_only = false, report_facts = false, list_gems = false, unused_gems = false, without_unused = false;
+  const char* path = nullptr;
+  bool usage = false, report = false, owners_only = false, report_facts = false,
+       list_gems = false, unused_gems = false, without_unused = false;
   std::string dump_layer;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -219,15 +259,21 @@ int main(int argc, char **argv) {
     } else if (arg == "--strip-symtab") {
       options.sym_ids = true;
       options.strip_symtab = true;
+    } else if (arg == "--no-sym-names") {
+      options.sym_ids = true;
+      options.strip_symtab = true;
+      options.no_sym_names = true;
     } else if (arg == "--no-symtab") {
       options.sym_ids = false;
       options.strip_symtab = false;
+      options.no_sym_names = false;
     } else if (arg == "--shared-dispatch") {
       options.shared_dispatch = true;
     } else if (arg == "--flat-dispatch") {
       options.flat_dispatch = true;
     } else if (arg == "--direct-static-sends") {
-      options.direct_static_sends = true;  // (the default; kept so existing command lines still work)
+      options.direct_static_sends =
+          true;  // (the default; kept so existing command lines still work)
     } else if (arg == "--no-direct-static-sends") {
       options.direct_static_sends = false;
     } else if (arg == "--no-call-facts") {
@@ -273,7 +319,8 @@ int main(int argc, char **argv) {
       std::string list = arg.substr(7);
       for (std::size_t at = 0; at <= list.size();) {
         const std::size_t comma = std::min(list.find(',', at), list.size());
-        if (comma > at) options.gems.push_back(list.substr(at, comma - at));
+        if (comma > at)
+          options.gems.push_back(list.substr(at, comma - at));
         at = comma + 1;
       }
     } else if (arg == "--list-gems") {
@@ -301,7 +348,8 @@ int main(int argc, char **argv) {
         return 1;
       }
       for (std::string line; std::getline(names, line);)
-        if (!line.empty()) options.keep_names.push_back(line);
+        if (!line.empty())
+          options.keep_names.push_back(line);
     } else if (arg.compare(0, 16, "--native-method=") == 0) {
       options.native_methods.push_back(arg.substr(16));
     } else if (arg.compare(0, 17, "--native-methods=") == 0) {
@@ -312,7 +360,8 @@ int main(int argc, char **argv) {
         return 1;
       }
       for (std::string line; std::getline(names, line);)
-        if (!line.empty()) options.native_methods.push_back(line);
+        if (!line.empty())
+          options.native_methods.push_back(line);
     } else if (arg.compare(0, 16, "--typed-natives=") == 0) {
       std::string error;
       if (!read_typed_natives(arg.substr(16), options.typed_natives, error)) {
@@ -320,10 +369,12 @@ int main(int argc, char **argv) {
         return 1;
       }
     } else if (arg.compare(0, 9, "--module=") == 0) {
-      // METHOD_BASE,BLOCK_BASE: an open-world module (mrb_lower.hpp, LowerOptions::module_mode)
+      // METHOD_BASE,BLOCK_BASE: an open-world module (mrb_lower.hpp,
+      // LowerOptions::module_mode)
       int mb = -1, bb = -1;
       char tail = 0;
-      if (std::sscanf(arg.c_str() + 9, "%d,%d%c", &mb, &bb, &tail) != 2 || mb < 0 || bb < 0 || mb >= 16384) {
+      if (std::sscanf(arg.c_str() + 9, "%d,%d%c", &mb, &bb, &tail) != 2 ||
+          mb < 0 || bb < 0 || mb >= 16384) {
         usage = true;
       } else {
         options.module_mode = true;
@@ -337,22 +388,43 @@ int main(int argc, char **argv) {
     }
   }
   if (list_gems && !usage && !(without_unused && path != nullptr)) {
-    // the gems of the build the options describe, one per line, a removed one with a leading "-"
+    // the gems of the build the options describe, one per line, a removed one
+    // with a leading "-"
     try {
-      for (const std::string &g : mrbbc::GemLayers(options.gems, options.gems_set, options.without_gems).listing())
+      for (const std::string& g :
+           mrbbc::GemLayers(options.gems, options.gems_set,
+                            options.without_gems)
+               .listing())
         std::printf("%s\n", g.c_str());
-    } catch (const std::exception &e) {
+    } catch (const std::exception& e) {
       std::fprintf(stderr, "%s\n", e.what());
       return 2;
     }
     return 0;
   }
-  if (!dump_layer.empty() && !usage) return dump_gem_layer(dump_layer);
+  if (!dump_layer.empty() && !usage)
+    return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--ivar-slot-hints] [--sym-ids] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
-                 "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
-                 "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
-                 "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);
+    std::fprintf(
+        stderr,
+        "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] "
+        "[--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] "
+        "[--no-ver-regions] [--shared-dispatch] [--flat-dispatch] "
+        "[--no-direct-static-sends] [--no-flt-inline] [--no-enter-inline] "
+        "[--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] "
+        "[--no-const-rom] [--no-rt-direct] [--no-mul-inline] "
+        "[--ivar-slot-hints] [--sym-ids] [--world-enter] [--export-i64=NAME "
+        "...] [--native-method=NAME ...] [--native-methods=FILE] "
+        "[--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] "
+        "[--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] "
+        "[--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] "
+        "[--without-unused-gems] [--trace-reflection] "
+        "[--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+        "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
+        "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | "
+        "--without-unused-gems --list-gems) program.rite\n"
+        "       %s --dump-layer=core|GEM\n",
+        argv[0], argv[0], argv[0], argv[0]);
     return 2;
   }
   std::ifstream in(path, std::ios::binary);
@@ -360,52 +432,65 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "%s: cannot open\n", path);
     return 1;
   }
-  std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                  std::istreambuf_iterator<char>());
   try {
     mrb::Module m = mrb::read_module(bytes.data(), bytes.size());
     mrbbc::kernel_calls_as_self_calls(m);
     if (unused_gems || without_unused) {
       std::string why;
       const std::vector<std::string> out = mrbbc::unused_gems(m, options, &why);
-      if (!why.empty()) std::fprintf(stderr, "mrbbc_lower: every gem kept: %s\n", why.c_str());
+      if (!why.empty())
+        std::fprintf(stderr, "mrbbc_lower: every gem kept: %s\n", why.c_str());
       if (unused_gems) {
-        for (const std::string &g : out) std::printf("%s\n", g.c_str());
+        for (const std::string& g : out)
+          std::printf("%s\n", g.c_str());
         return 0;
       }
-      options.without_gems.insert(options.without_gems.end(), out.begin(), out.end());
+      options.without_gems.insert(options.without_gems.end(), out.begin(),
+                                  out.end());
       if (list_gems) {
-        for (const std::string &g : mrbbc::GemLayers(options.gems, options.gems_set, options.without_gems).listing())
+        for (const std::string& g :
+             mrbbc::GemLayers(options.gems, options.gems_set,
+                              options.without_gems)
+                 .listing())
           std::printf("%s\n", g.c_str());
         return 0;
       }
     }
     if (report_facts) {
-      for (const std::string &line : mrbbc::report_facts(m, options)) std::printf("%s\n", line.c_str());
+      for (const std::string& line : mrbbc::report_facts(m, options))
+        std::printf("%s\n", line.c_str());
       return 0;
     }
     if (report) {
       std::size_t functions = 0;
       std::vector<std::string> owners;
-      const std::vector<std::string> lines = mrbbc::report_refusals(m, options, &functions, &owners);
+      const std::vector<std::string> lines =
+          mrbbc::report_refusals(m, options, &functions, &owners);
       if (owners_only) {
-        for (const std::string &line : owners) std::printf("%s\n", line.c_str());
+        for (const std::string& line : owners)
+          std::printf("%s\n", line.c_str());
         return 0;
       }
       std::set<std::string> refused;
-      for (const std::string &line : lines) {
+      for (const std::string& line : lines) {
         std::printf("%s\n", line.c_str());
         refused.insert(line.substr(0, line.find_first_of(" :")));
       }
-      std::fprintf(stderr, "report: %zu refusals in %zu of %zu functions\n", lines.size(), refused.size(), functions);
+      std::fprintf(stderr, "report: %zu refusals in %zu of %zu functions\n",
+                   lines.size(), refused.size(), functions);
       return lines.empty() ? 0 : 3;
     }
     std::string ir = mrbbc::lower_module(m, path, options);
-    const std::size_t ir_size = ir.size();  // before data(): its exclusive loan of ir conflicts with a later size()
+    const std::size_t ir_size =
+        ir.size();  // before data(): its exclusive loan of ir conflicts with a
+                    // later size()
     std::fwrite(ir.data(), 1, ir_size, stdout);
-  } catch (const mrbbc::Refused &e) {
+  } catch (const mrbbc::Refused& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 3;
-  } catch (const std::exception &e) {
+  } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
   }

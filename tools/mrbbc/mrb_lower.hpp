@@ -1,4 +1,5 @@
-// mruby 4.0 RITE -> Path B mid-level IR text (tools/mrbbc/mrb_lower.cpp; docs/notes/mrbbc-pathb.md).
+// mruby 4.0 RITE -> Path B mid-level IR text (tools/mrbbc/mrb_lower.cpp;
+// docs/notes/mrbbc-pathb.md).
 #ifndef NFCXX_MRBBC_LOWER_HPP
 #define NFCXX_MRBBC_LOWER_HPP
 
@@ -10,164 +11,236 @@
 
 namespace mrbbc {
 
-// A program the producer does not lower (an opcode, an operand form or a table it does not handle yet). Such a
-// program is refused with exit status 3 and no IR is written.
+// A program the producer does not lower (an opcode, an operand form or a table
+// it does not handle yet). Such a program is refused with exit status 3 and no
+// IR is written.
 struct Refused : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-// A typed native (tests/mrbbc/runtime/mruby_compat/gen_typed_natives.rb writes the table): the Ruby owner and method it
-// defines, the C symbol of its typed body (nfcx_typed_<symbol>), and its parameter types (int64_t, double, bool).
+// A typed native (tests/mrbbc/runtime/mruby_compat/gen_typed_natives.rb writes
+// the table): the Ruby owner and method it defines, the C symbol of its typed
+// body (nfcx_typed_<symbol>), and its parameter types (int64_t, double, bool).
 struct TypedNative {
   std::string owner, method, symbol;
   std::vector<std::string> params;
 };
 
-// The value layout of the registers: value_bytes 8 (a 64-bit tagged word, the default), 4 (a 32-bit word) or 16 (a tag
-// byte and an int64). The runtime must be built with the same MRBBC_VALUE (tests/mrbbc/runtime/mrbrt.h).
+// The value layout of the registers: value_bytes 8 (a 64-bit tagged word, the
+// default), 4 (a 32-bit word) or 16 (a tag byte and an int64). The runtime must
+// be built with the same MRBBC_VALUE (tests/mrbbc/runtime/mrbrt.h).
 struct LowerOptions {
   int value_bytes = 8;
-  // --typed-natives=FILE: the table of typed natives (gen_typed_natives.rb). Read and checked. A send the facts prove calls a
-  // row's C entry point directly (typed_direct_prepare), so the program must link nfcx_shim_<symbol> (--shims).
+  // --typed-natives=FILE: the table of typed natives (gen_typed_natives.rb).
+  // Read and checked. A send the facts prove calls a row's C entry point
+  // directly (typed_direct_prepare), so the program must link
+  // nfcx_shim_<symbol> (--shims).
   std::vector<TypedNative> typed_natives;
-  // --world-methods=FILE: the method table of the world the boot recorded (tools/world/world_methods.rb writes it from a
-  // manifest). Read only to annotate the census: a "not defined by the program" refusal says whether the world defines its
-  // name along its owner's chain. Nothing is lowered differently.
+  // --world-methods=FILE: the method table of the world the boot recorded
+  // (tools/world/world_methods.rb writes it from a manifest). Read only to
+  // annotate the census: a "not defined by the program" refusal says whether
+  // the world defines its name along its owner's chain. Nothing is lowered
+  // differently.
   std::string world_methods;
-  // Count the heap values a register copy stores (the runtime built with MRBBC_RC_VERIFY, the walking pool, value size 8):
-  // each copy calls mrbbc_rc_inc_word on the word it stores, so the reference counts of the frame's values are kept.
+  // Count the heap values a register copy stores (the runtime built with
+  // MRBBC_RC_VERIFY, the walking pool, value size 8): each copy calls
+  // mrbbc_rc_inc_word on the word it stores, so the reference counts of the
+  // frame's values are kept.
   bool rc_counts = false;
-  // Count only the stores into heap objects the lowered code makes itself (the inline SETIV): a runtime that frees by count
-  // with uncounted frames (MRBBC_RC_DEFERRED) pins the frames instead. --rc-counts implies it.
+  // Count only the stores into heap objects the lowered code makes itself (the
+  // inline SETIV): a runtime that frees by count with uncounted frames
+  // (MRBBC_RC_DEFERRED) pins the frames instead. --rc-counts implies it.
   bool rc_heap_counts = false;
-  // The data model of the target: 8 for LP64 (long and pointers 8 bytes, the default; the QBE route), 4 for ILP32 (long and
-  // pointers 4 bytes: 32-bit Arm through scripts/pathb-c-emit.rb). The IR's (layout ...) header says which. A
-  // value word of the 8-byte layout and the int64 of the 16-byte one are then long_long, and long keeps the C long of the
-  // runtime's prototypes (argument counts, statuses).
+  // The data model of the target: 8 for LP64 (long and pointers 8 bytes, the
+  // default; the QBE route), 4 for ILP32 (long and pointers 4 bytes: 32-bit Arm
+  // through scripts/pathb-c-emit.rb). The IR's (layout ...) header says which.
+  // A value word of the 8-byte layout and the int64 of the 16-byte one are then
+  // long_long, and long keeps the C long of the runtime's prototypes (argument
+  // counts, statuses).
   int pointer_bytes = 8;
   std::vector<std::string> i64_exports;
-  // Methods a native mrbgem provides (mrb_define_method in the embedding, see tests/mrbbc/runtime/mruby_compat): a send of one
-  // of these names is lowered like a program method's, with the native hook as its fallback (mrbbc_native_user_call).
-  // "initialize" is one too: a `new` of a class calls its native initialize only when it is listed here.
+  // Methods a native mrbgem provides (mrb_define_method in the embedding, see
+  // tests/mrbbc/runtime/mruby_compat): a send of one of these names is lowered
+  // like a program method's, with the native hook as its fallback
+  // (mrbbc_native_user_call). "initialize" is one too: a `new` of a class calls
+  // its native initialize only when it is listed here.
   std::vector<std::string> native_methods;
-  // mrbgem layers (mrb_gems.hpp): the gems of the program's mruby build. gems_set: only the gems in gems (and their
-  // dependencies); without_gems: gems taken out (and the gems that depend on them). The builtins and classes of a gem that
-  // is out are not there for the program: a call of one is NoMethodError, a constant of one NameError. Default: every gem.
+  // mrbgem layers (mrb_gems.hpp): the gems of the program's mruby build.
+  // gems_set: only the gems in gems (and their dependencies); without_gems:
+  // gems taken out (and the gems that depend on them). The builtins and classes
+  // of a gem that is out are not there for the program: a call of one is
+  // NoMethodError, a constant of one NameError. Default: every gem.
   std::vector<std::string> gems;
   bool gems_set = false;
   std::vector<std::string> without_gems;
-  // Omit per-site send/ivar inline-cache globals (direct mrbbc_find*/getiv/setiv calls) and the simple new's cells (a new
-  // calls initialize) to save static SRAM on MCUs.
+  // Omit per-site send/ivar inline-cache globals (direct
+  // mrbbc_find*/getiv/setiv calls) and the simple new's cells (a new calls
+  // initialize) to save static SRAM on MCUs.
   bool no_ic = false;
-  // The size of the runtime's MrbbcCallError's two buffers (MRBBC_ERROR_KIND_BYTES + MRBBC_ERROR_MESSAGE_BYTES, mrbrt.h): the
-  // record a function with a rescue keeps in its frame.
+  // The size of the runtime's MrbbcCallError's two buffers
+  // (MRBBC_ERROR_KIND_BYTES + MRBBC_ERROR_MESSAGE_BYTES, mrbrt.h): the record a
+  // function with a rescue keeps in its frame.
   int call_error_bytes = 352;
-  // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
-  // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
+  // Store nil into registers that are dead, on a few edges of each function's
+  // control flow, so the collector does not keep their objects (live roots,
+  // mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
   bool live_roots = true;
-  // Run a small innermost loop of integer arithmetic in a second copy when its operands are small integers at its entry (mrb_lower.cpp's
-  // ver_loops). --no-ver-loops keeps one copy.
+  // Run a small innermost loop of integer arithmetic in a second copy when its
+  // operands are small integers at its entry (mrb_lower.cpp's ver_loops).
+  // --no-ver-loops keeps one copy.
   bool ver_loops = true;
-  // Run a run of arithmetic in a copy when the registers it reads hold what a guard before it tests (mrb_lower.cpp's
-  // ver_regions). --no-ver-regions keeps one copy.
+  // Run a run of arithmetic in a copy when the registers it reads hold what a
+  // guard before it tests (mrb_lower.cpp's ver_regions). --no-ver-regions keeps
+  // one copy.
   bool ver_regions = true;
-  // Route multi-target sends through mrbbc_user_call_kw instead of inlining a dispatch tree at every call site.
+  // Route multi-target sends through mrbbc_user_call_kw instead of inlining a
+  // dispatch tree at every call site.
   bool shared_dispatch = false;
-  // Direct static sends (on by default; --no-direct-static-sends turns it off): a self call of a name the program defines
-  // once, in its class or an ancestor, binds to that method with no lookup (direct_static_target's proof in mrb_lower.cpp), and
-  // so does an explicit receiver the type facts prove an instance of its class (recv_direct_prepare). The count of such sends
-  // goes to stderr.
+  // Direct static sends (on by default; --no-direct-static-sends turns it off):
+  // a self call of a name the program defines once, in its class or an
+  // ancestor, binds to that method with no lookup (direct_static_target's proof
+  // in mrb_lower.cpp), and so does an explicit receiver the type facts prove an
+  // instance of its class (recv_direct_prepare). The count of such sends goes
+  // to stderr.
   bool direct_static_sends = true;
-  // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
-  // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On by default; --no-call-facts disables it.
+  // Call facts: after x.m1 returns, x is an instance of m1's one class, so a
+  // later x.m2 keeps the arms of that class's chain (call_facts_prepare,
+  // call_facts_send_prepare; codegen_call_facts.rb). On by default;
+  // --no-call-facts disables it.
   bool call_facts = true;
-  // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
-  // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
+  // A computed send of a name the program does not use statically (send,
+  // __send__ or public_send) is not a rebinding site for the facts: the runtime
+  // (mrbbc_find_dyn) refuses such a name before its lookup.
+  // --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;
-  // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
-  // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
+  // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of
+  // tests instead of a halving tree: a C compiler makes the chain a jump table,
+  // a few bytes per id, where the tree costs a compare and a branch per id.
   bool flat_dispatch = false;
-  // --no-flt-inline: a Float operand of + - * / and the comparisons goes to the runtime (mrbbc_binop) instead of a fast path
-  // inlined at each operator site, which a flash-bound target cannot afford.
+  // --no-flt-inline: a Float operand of + - * / and the comparisons goes to the
+  // runtime (mrbbc_binop) instead of a fast path inlined at each operator site,
+  // which a flash-bound target cannot afford.
   bool no_flt_inline = false;
-  bool no_enter_inline = false;    // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
-  bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
-  bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
-  bool no_const_rom = false;       // CONST_ROM off: a constant's entry is made on the heap (mrbbc_setconst)
-  // --no-inline-calls: a direct-bound call of a straight-line method (CALL_INLINE) is lowered as a call, not inlined into the
-  // caller's frame
+  bool no_enter_inline = false;  // ENTER_INLINE off: every method entry calls
+                                 // mrbbc_method_enter_bind
+  bool no_send_ic_inline =
+      false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
+  bool no_def_rom = false;    // DEF_ROM off: a def table's run is made on the
+                              // heap (mrbbc_def_table_slice)
+  bool no_const_rom = false;  // CONST_ROM off: a constant's entry is made on
+                              // the heap (mrbbc_setconst)
+  // --no-inline-calls: a direct-bound call of a straight-line method
+  // (CALL_INLINE) is lowered as a call, not inlined into the caller's frame
   bool no_inline_calls = false;
-  // --no-rt-direct: RT_DIRECT off; the frame link and unlink, the pending-exit check and the cache epochs go through the
-  // runtime's functions and the cells' pointers instead of the runtime's state by name (mrbbc_rt_*, mrbrt.h)
+  // --no-rt-direct: RT_DIRECT off; the frame link and unlink, the pending-exit
+  // check and the cache epochs go through the runtime's functions and the
+  // cells' pointers instead of the runtime's state by name (mrbbc_rt_*,
+  // mrbrt.h)
   bool no_rt_direct = false;
-  // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
+  // --no-mul-inline: an Integer * goes to the runtime too; its inline path
+  // (four range checks) is the longest of the operators.
   bool no_mul_inline = false;
-  // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a class passes the name's slot in the class's
-  // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash).
+  // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a
+  // class passes the name's slot in the class's layout (mrbbc_getiv_s): no scan
+  // of the layout, for one more argument at each site (flash).
   bool ivar_slot_hints = false;
-  // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
-  // runtime calls) instead of addresses of their strings: an immediate in place of a literal-pool word on Thumb.
+  // Pass the names of the symbol, ivar, constant and global calls as indexes
+  // into one table (mrbbc_symtab, the *_i runtime calls) instead of addresses
+  // of their strings: an immediate in place of a literal-pool word on Thumb.
   bool sym_ids = false;
   bool strip_symtab = false;
-  // --prune-uncalled: the bodies of the methods whose name nothing can call are left out (prune_uncalled_bodies in
-  // mrb_lower.cpp says when that is sound). keep_names are names called from outside the program (the natives' mrb_funcall,
-  // MRB_SYM, the runtime's calls by name); prune_strict also refuses to prune when a send-like call has a non-literal name.
+  bool no_sym_names = false;
+  // --prune-uncalled: the bodies of the methods whose name nothing can call are
+  // left out (prune_uncalled_bodies in mrb_lower.cpp says when that is sound).
+  // keep_names are names called from outside the program (the natives'
+  // mrb_funcall, MRB_SYM, the runtime's calls by name); prune_strict also
+  // refuses to prune when a send-like call has a non-literal name.
   bool prune_uncalled = false;
   bool prune_strict = false;
-  // --world-enter: each method body mrb_mN reports its start, with its call, to the runtime (mrbbc_world_enter_call) first,
-  // so that a compiled program can take the world image (docs/notes/mrbbc-world-image.md) at its entry, as nfcast-rb's
-  // interpreter does for any program. The method and block numbers are those of the program lowered without it.
+  // --world-enter: each method body mrb_mN reports its start, with its call, to
+  // the runtime (mrbbc_world_enter_call) first, so that a compiled program can
+  // take the world image (docs/notes/mrbbc-world-image.md) at its entry, as
+  // nfcast-rb's interpreter does for any program. The method and block numbers
+  // are those of the program lowered without it.
   bool world_enter = false;
   std::vector<std::string> keep_names;
-  std::vector<std::string> entry_points;  // Owner#method roots with guarded native entries
-  // --module=METHOD_BASE,BLOCK_BASE: an open-world module, one of several lowered apart and loaded into one runtime
-  // (nfcast-rb's World; docs/notes/nfcast-rb.md, "Several modules and run-time definitions"). Its method numbers start at
-  // method_base and its block numbers at block_base (past the numbers of the modules loaded before it); a send of a name it
-  // does not define is looked up at run time (another module's or a native method, or NoMethodError) instead of refused;
-  // `initialize` is always looked up so; and a method the lookup finds outside the module's own numbers is run by the
-  // runtime's dispatch (mrbbc_native_user_call, which hands it to the module that has it). The names other modules define
-  // are given as native_methods. Off (the default), the output is the closed program's, unchanged.
+  std::vector<std::string>
+      entry_points;  // Owner#method roots with guarded native entries
+  // --module=METHOD_BASE,BLOCK_BASE: an open-world module, one of several
+  // lowered apart and loaded into one runtime (nfcast-rb's World;
+  // docs/notes/nfcast-rb.md, "Several modules and run-time definitions"). Its
+  // method numbers start at method_base and its block numbers at block_base
+  // (past the numbers of the modules loaded before it); a send of a name it
+  // does not define is looked up at run time (another module's or a native
+  // method, or NoMethodError) instead of refused; `initialize` is always looked
+  // up so; and a method the lookup finds outside the module's own numbers is
+  // run by the runtime's dispatch (mrbbc_native_user_call, which hands it to
+  // the module that has it). The names other modules define are given as
+  // native_methods. Off (the default), the output is the closed program's,
+  // unchanged.
   bool module_mode = false;
   int method_base = 0, block_base = 0;
-  // --trace-reflection: each reflective call site of a method body (a send, __send__, public_send, method, ... with a name
-  // argument: kTracedReflection in mrb_lower.cpp) reports the name it is called with to the runtime (mrbbc_world_site), which
-  // the world dump lists under reflective_sites (docs/notes/mrbbc-world-dump.md). Only scripts/mrbbc-world-dump.rb sets it.
+  // --trace-reflection: each reflective call site of a method body (a send,
+  // __send__, public_send, method, ... with a name argument: kTracedReflection
+  // in mrb_lower.cpp) reports the name it is called with to the runtime
+  // (mrbbc_world_site), which the world dump lists under reflective_sites
+  // (docs/notes/mrbbc-world-dump.md). Only scripts/mrbbc-world-dump.rb sets it.
   bool trace_reflection = false;
-  // --source-positions: each function keeps the line it is at (the line of its last call) in a register of its own, and its
-  // record of the collector (MrbbcGCFrame, the runtime built with MRBBC_SOURCE_POSITIONS=1) names the file and that
-  // register, so the runtime can say where the program is (mrbbc_source_positions: caller, a native's location). Needs the
-  // program's debug information (mrbc -g). Off (the default), the output is unchanged.
+  // --source-positions: each function keeps the line it is at (the line of its
+  // last call) in a register of its own, and its record of the collector
+  // (MrbbcGCFrame, the runtime built with MRBBC_SOURCE_POSITIONS=1) names the
+  // file and that register, so the runtime can say where the program is
+  // (mrbbc_source_positions: caller, a native's location). Needs the program's
+  // debug information (mrbc -g). Off (the default), the output is unchanged.
   bool source_positions = false;
 };
 
-// Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls
-// (SEND -> SSEND, the same operands): mruby 4.1 and CRuby run Kernel's function, which the lowering already lowers as a
-// self call of a name the program does not define. Rewritten only where that is the same call: the receiver register was
-// last written by a GETCONST of Kernel in straight-line code, the program never makes or assigns the constant Kernel,
-// and no def, singleton def or alias of the program has the name. Returns the number of calls rewritten.
-std::size_t kernel_calls_as_self_calls(mrb::Module &module);
+// Kernel's module functions called on the Kernel constant (`Kernel.puts x`,
+// `Kernel.format(...)`) become self calls (SEND -> SSEND, the same operands):
+// mruby 4.1 and CRuby run Kernel's function, which the lowering already lowers
+// as a self call of a name the program does not define. Rewritten only where
+// that is the same call: the receiver register was last written by a GETCONST
+// of Kernel in straight-line code, the program never makes or assigns the
+// constant Kernel, and no def, singleton def or alias of the program has the
+// name. Returns the number of calls rewritten.
+std::size_t kernel_calls_as_self_calls(mrb::Module& module);
 
-// The gems of the build (options.gems, gems_set, without_gems) the module can leave out: taken out together (with the
-// gems that depend on them, which are listed too), they hide no method or class the program can name, so its lowering is
-// the same without them. Empty, with *why set, when the program may name any method (it makes Symbols at run time and
-// calls methods by name, or it is one --module of several). --unused-gems prints them; --without-unused-gems takes them
-// out (docs/notes/mrbbc-pathb.md).
-std::vector<std::string> unused_gems(const mrb::Module &module, const LowerOptions &options = {}, std::string *why = nullptr);
+// The gems of the build (options.gems, gems_set, without_gems) the module can
+// leave out: taken out together (with the gems that depend on them, which are
+// listed too), they hide no method or class the program can name, so its
+// lowering is the same without them. Empty, with *why set, when the program may
+// name any method (it makes Symbols at run time and calls methods by name, or
+// it is one --module of several). --unused-gems prints them;
+// --without-unused-gems takes them out (docs/notes/mrbbc-pathb.md).
+std::vector<std::string> unused_gems(const mrb::Module& module,
+                                     const LowerOptions& options = {},
+                                     std::string* why = nullptr);
 
-// The IR module of the main program (the root irep). Throws Refused, or std::runtime_error for a malformed irep.
-std::string lower_module(const mrb::Module &module, const std::string &source_name, const LowerOptions &options = {});
+// The IR module of the main program (the root irep). Throws Refused, or
+// std::runtime_error for a malformed irep.
+std::string lower_module(const mrb::Module& module,
+                         const std::string& source_name,
+                         const LowerOptions& options = {});
 
-// Every refusal of the module, one line each ("<function> (<method name>): refused: ..."), instead of stopping at the
-// first: a census of what the lowering still lacks. No IR is produced. A body whose scan cannot go on past a refused
-// instruction is reported as "stopped:" and the other bodies are still scanned. *functions, when given, is set to the
-// number of functions scanned.
-// *owners, when given, receives one line per method body: "method <name> owner=<cref> super=<superclass>" (--report-owners),
-// the owner the method is defined in and the superclass of that class ("-" when the method is not in a class, "?" when the
-// superclass is not a constant). Only the collection runs for it; the refusals are still computed.
-std::vector<std::string> report_refusals(const mrb::Module &module, const LowerOptions &options = {},
-                                         std::size_t *functions = nullptr, std::vector<std::string> *owners = nullptr);
-// --report-facts: the receiver facts of each send (one line per send; the analysis of the type facts, no output of IR).
-std::vector<std::string> report_facts(const mrb::Module &module, const LowerOptions &options = {});
+// Every refusal of the module, one line each ("<function> (<method name>):
+// refused: ..."), instead of stopping at the first: a census of what the
+// lowering still lacks. No IR is produced. A body whose scan cannot go on past
+// a refused instruction is reported as "stopped:" and the other bodies are
+// still scanned. *functions, when given, is set to the number of functions
+// scanned. *owners, when given, receives one line per method body: "method
+// <name> owner=<cref> super=<superclass>" (--report-owners), the owner the
+// method is defined in and the superclass of that class ("-" when the method is
+// not in a class, "?" when the superclass is not a constant). Only the
+// collection runs for it; the refusals are still computed.
+std::vector<std::string> report_refusals(
+    const mrb::Module& module,
+    const LowerOptions& options = {},
+    std::size_t* functions = nullptr,
+    std::vector<std::string>* owners = nullptr);
+// --report-facts: the receiver facts of each send (one line per send; the
+// analysis of the type facts, no output of IR).
+std::vector<std::string> report_facts(const mrb::Module& module,
+                                      const LowerOptions& options = {});
 
 }  // namespace mrbbc
 
