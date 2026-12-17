@@ -5534,7 +5534,6 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
         sh.const_defs[name].insert(full);
         sh.def_site[{&irep, in.pc}] = full;
         ++sh.def_count[full];
-        if (full == "?" && std::getenv("MRBBC_UNKNOWN_DEFS")) std::fprintf(stderr, "unknown-place def: %s %s in scope '%s'\n", in.op == mrb::OP_CLASS ? "class" : "module", name.c_str(), scope.c_str());
         if (in.op == mrb::OP_CLASS) {
           // the superclass R[a+1]: none, a constant, or an anonymous class (Struct.new, Class.new, Data.define), which has no
           // constants of the program's
@@ -5563,14 +5562,12 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
         const std::string name = sym_at(irep, in.args.at(1), in.pc);
         const std::string full = (sclass && !g_closed_consts) ? std::string("?") : scope.empty() ? name : scope + "::" + name;
         sh.def_nonclass.insert(full);
-        if (full == "?" && std::getenv("MRBBC_UNKNOWN_DEFS")) std::fprintf(stderr, "unknown-place def: %s = (SETCONST in a class << body) in scope '%s'\n", name.c_str(), scope.c_str());
         sh.const_defs[name].insert(full);
         sh.def_site[{&irep, in.pc}] = full;
         ++sh.def_count[full];
       } else if (in.op == mrb::OP_SETMCNST) {
         sh.const_defs[sym_at(irep, in.args.at(1), in.pc)].insert("?");
         sh.def_site[{&irep, in.pc}] = "?";
-        if (std::getenv("MRBBC_UNKNOWN_DEFS")) std::fprintf(stderr, "unknown-place def: %s::= (SETMCNST) in scope '%s'\n", sym_at(irep, in.args.at(1), in.pc).c_str(), scope.c_str());
       } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
                  in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) {
         const std::string call = sym_at(irep, in.args.at(1), in.pc);
@@ -19189,10 +19186,6 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             break;
           }
           if (g_const_census_on) ++g_const_census.closed_out["A::B " + cr.why], ++g_const_census.closed_names["A::B " + cr.why][sym_at(irep, x[1], in.pc)];
-          if (std::getenv("MRBBC_UNKNOWN_DEFS") && idx > 0)
-            std::fprintf(stderr, "A::B lookup: %s after %s (%s) landing=%d ext=%d\n", sym_at(irep, x[1], in.pc).c_str(), insns[idx - 1].name.c_str(),
-                         insns[idx - 1].op == mrb::OP_GETCONST ? sym_at(irep, insns[idx - 1].args.at(1), insns[idx - 1].pc).c_str() : "-",
-                         static_cast<int>(landing_pcs(irep, insns).count(in.pc)), in.ext);
         }
         if (!g_closed_consts && (!sh.cslot_id.empty() || g_const_census_on)) {
           const std::set<std::size_t> gl = landing_pcs(irep, insns);
