@@ -465,6 +465,7 @@ struct Shared {
   std::set<const mrb::Irep*> pruned;  // the method bodies --prune-uncalled
                                       // leaves out (prune_uncalled_bodies)
   std::set<std::string> native_names;
+  std::set<std::string> str_sym_names;
   std::set<std::string>
       keep_names;  // the native methods' names (LowerOptions::native_methods)
   std::unique_ptr<GemLayers>
@@ -3185,11 +3186,15 @@ std::string sym_ns_fn(const std::string& fn) {
 // String-only name argument and call for ops that still need the C string under
 // --strip-symtab (constants, globals, defs).
 std::string sym_str_arg(Shared& sh, const std::string& name) {
+  if (g_no_sym_names) {
+    sh.str_sym_names.insert(name);
+    return sym_arg(sh, name);
+  }
   return g_strip_symtab ? "@\"" + symbol_data(sh, name) + "\""
                         : sym_arg(sh, name);
 }
 std::string sym_str_fn(const std::string& fn) {
-  return (g_sym_ids && !g_strip_symtab) ? fn + "_i" : fn;
+  return (g_sym_ids && (!g_strip_symtab || g_no_sym_names)) ? fn + "_i" : fn;
 }
 std::string sym_iv_arg(Shared& sh, const std::string& name) {
   return (g_strip_symtab && sh.keep_names.count(name) != 0)
@@ -10100,8 +10105,11 @@ void lower_define_method(Ctx& c,
          bp.rest != 0 ? -1L : bp.len(),
          static_cast<int>(bp.kd) | (fast_params(bp) ? 2 : 0)}};
     c.line(def_rows_call(c, sh, 0, rows, "$\"visibility\""));
-    c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(a) +
-           " " + sym_str_arg(sh, mname) + "))");
+    c.line("(eval (call void &\"" +
+           (g_no_sym_names ? sym_fn("mrbbc_sym") : sym_str_fn("mrbbc_sym")) +
+           "\" " + c.reg(a) + " " +
+           (g_no_sym_names ? sym_arg(sh, mname) : sym_str_arg(sh, mname)) +
+           "))");
     return;
   }
   if (sh.dm_id < 0)
@@ -12408,11 +12416,15 @@ bool emit_inline_call(Ctx& c,
         store_int_const(c, c.reg(x[0]), value);
         break;
       }
-      case mrb::OP_LOADSYM:
-        c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " +
-               c.reg(x[0]) + " " + sym_str_arg(sh, sym_at(body, x[1], q.pc)) +
-               "))");
+      case mrb::OP_LOADSYM: {
+        const std::string sn = sym_at(body, x[1], q.pc);
+        c.line(
+            "(eval (call void &\"" +
+            (g_no_sym_names ? sym_fn("mrbbc_sym") : sym_str_fn("mrbbc_sym")) +
+            "\" " + c.reg(x[0]) + " " +
+            (g_no_sym_names ? sym_arg(sh, sn) : sym_str_arg(sh, sn)) + "))");
         break;
+      }
       case mrb::OP_GETIV: {
         if (g_no_ic) {
           const std::string raw = sym_at(body, x[1], q.pc);
@@ -25804,8 +25816,12 @@ void lower_insn(std::tuple<P&...> plans, std::size_t idx) {
                 " of a symbol with a NUL byte is not lowered yet (pc " +
                 std::to_string(in.pc) + ")");
           }
-          c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " +
-                 c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
+          c.line(
+              "(eval (call void &\"" +
+              (g_no_sym_names ? sym_fn("mrbbc_sym") : sym_str_fn("mrbbc_sym")) +
+              "\" " + c.reg(x[0]) + " " +
+              (g_no_sym_names ? sym_arg(sh, name) : sym_str_arg(sh, name)) +
+              "))");
           break;
         }
         case mrb::OP_INTERN:
@@ -27405,8 +27421,13 @@ void lower_insn(std::tuple<P&...> plans, std::size_t idx) {
               c.line("(eval (call void &\"mrbbc_alias_singleton\" " + c.reg(0) +
                      " @\"" + symbol_data(sh, fresh) + "\" @\"" +
                      symbol_data(sh, old) + "\"))");
-              c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " +
-                     c.reg(x[0]) + " " + sym_str_arg(sh, fresh) + "))");
+              c.line("(eval (call void &\"" +
+                     (g_no_sym_names ? sym_fn("mrbbc_sym")
+                                     : sym_str_fn("mrbbc_sym")) +
+                     "\" " + c.reg(x[0]) + " " +
+                     (g_no_sym_names ? sym_arg(sh, fresh)
+                                     : sym_str_arg(sh, fresh)) +
+                     "))");
               break;
             }
           }
@@ -34283,7 +34304,7 @@ void number_sym_ids(Shared& sh) {
     }
   }
   auto sym_needs_string = [&](const std::string& name) -> bool {
-    if (sh.symbols.count(name) != 0)
+    if (sh.symbols.count(name) != 0 || sh.str_sym_names.count(name) != 0)
       return true;
     if (mruby_builtin_name(name))
       return true;
