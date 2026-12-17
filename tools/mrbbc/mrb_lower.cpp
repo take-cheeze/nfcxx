@@ -368,6 +368,7 @@ struct Shared {
     bool str = false;  // a String of bytes: frozen, or one const_rom_strings_kept proves the program leaves as it is
     bool str_frozen = false;
     std::string bytes;
+    long sub = -1;  // an Array or a Hash: the item is the object subs[sub] of its parent (ROM_LIT), then rom_objs[sub]
   };
   const mrb::Irep *root = nullptr;                // the program (CONST_ROM's const_rom_strings_kept walks it)
   std::map<std::string, bool> strings_kept;       // const_rom_strings_kept's answers by constant name
@@ -375,8 +376,11 @@ struct Shared {
     int kind;  // 0 Array, 1 Hash (keys and values alternate in items), 2 String
     std::vector<RomItem> items;
     std::string bytes;
+    std::vector<RomObj> subs;  // the Arrays and Hashes the items are (ROM_LIT)
   };
   std::vector<RomObj> rom_objs;
+  int rom_consts_ok = -1;  // ROM_LIT: whether no constant changes but by its definition (rom_consts_stable), -1 not known yet
+  std::map<std::string, std::pair<const mrb::Irep *, std::size_t>> rom_def_at;  // ROM_LIT: a constant's one SETCONST
   std::ostringstream data;                       // (data ...) items, written before the functions
   std::map<std::string, std::string> symbols;    // symbol name -> the data item holding its name
   std::map<std::string, int> sym_ids;            // LowerOptions::sym_ids: a name -> its number of first use (sym_arg)
@@ -2432,12 +2436,20 @@ std::size_t const_rom_site(Shared &sh, const mrb::Irep &irep, Kind kind, std::si
 
 bool const_rom_strings_kept(Shared &sh, const std::string &cname);  // (below)
 
+// o and the objects its items are, the items' first (a record points only at ones before it); o's index
+long rom_obj_push(Shared &sh, Shared::RomObj &o) {
+  for (Shared::RomItem &it : o.items)
+    if (it.sub >= 0) it.sub = rom_obj_push(sh, o.subs[static_cast<std::size_t>(it.sub)]);
+  o.subs.clear();
+  sh.rom_objs.push_back(std::move(o));
+  return static_cast<long>(sh.rom_objs.size()) - 1;
+}
+
 // A CONST_ROM node whose value is the static object o
 std::size_t const_rom_obj_site(Shared &sh, const mrb::Irep &irep, Kind kind, std::size_t pc, const std::string &name,
                                Shared::RomObj o) {
   const std::size_t node = const_rom_site(sh, irep, kind, pc, name, 0);
-  sh.const_rom_sites[node].obj = static_cast<long>(sh.rom_objs.size());
-  sh.rom_objs.push_back(std::move(o));
+  sh.const_rom_sites[node].obj = rom_obj_push(sh, o);
   return node;
 }
 
@@ -2445,8 +2457,8 @@ std::size_t const_rom_obj_site(Shared &sh, const mrb::Irep &irep, Kind kind, std
 // HASH of R[a] followed by `R[a].freeze`, or an FSTRING, whose items are the immediates their registers were loaded with
 // (an Integer, nil, true, false or a Symbol, found back to the register's load with nothing in between that calls). The
 // guess is the runtime's to check (mrbbc_setconst_rom compares the object it is given).
-bool const_rom_object(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
-                      const std::set<std::size_t> &landing, std::size_t idx, Shared::RomObj &out) {
+bool const_rom_object_simple(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                             const std::set<std::size_t> &landing, std::size_t idx, Shared::RomObj &out) {
   const std::string cname = sym_at(irep, insns[idx].args[1], insns[idx].pc);
   if (!word_layout() || g_value_bytes != g_pointer_bytes || idx < 1) return false;
   const std::uint32_t r = insns[idx].args[0];
@@ -2536,6 +2548,14 @@ bool const_rom_object(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::
   return true;
 }
 
+bool rom_lit_object(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                    const std::set<std::size_t> &landing, std::size_t idx, Shared::RomObj &out);  // (ROM_LIT, below)
+
+bool const_rom_object(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                      const std::set<std::size_t> &landing, std::size_t idx, Shared::RomObj &out) {
+  return const_rom_object_simple(sh, irep, insns, landing, idx, out) || rom_lit_object(sh, irep, insns, landing, idx, out);
+}
+
 // The order the boot runs the sites of a body in: the bodies the EXECs of the class bodies run, in pc order from the top level,
 // then the sites of the bodies it does not reach (blocks), in the order given. at: a site's body and pc, its index.
 std::vector<std::size_t> boot_order(const mrb::Irep &root, std::size_t n,
@@ -2570,10 +2590,9 @@ std::vector<long> const_rom_objects(Shared &sh) {
   const long amax = std::max(L, std::max(P, V));
   // MAry {len, cap, items, fd}
   const long a_items = 2 * L, a_fd = a_items + P, a_size = up(a_fd + P, amax);
-  // MHash {len, cap, keys, vals, dflt, dflt_val, has_dflt, ident, cls, idx, idx_cap, idx_n, idx_off}
-  const long h_keys = 2 * L, h_vals = h_keys + P, h_dflt = up(h_vals + P, V), h_dval = h_dflt + V, h_has = up(h_dval + V, 4),
-             h_ident = h_has + 4, h_cls = up(h_ident + 4, P), h_idx = h_cls + P, h_icap = up(h_idx + P, L), h_in = h_icap + L,
-             h_ioff = h_in + L, h_size = up(h_ioff + 4, amax);
+  // MHash {len, cap, keys, vals, dflt, cls, idx, idx_cap, idx_n, fl (has_dflt, ident, idx_off)}
+  const long h_keys = 2 * L, h_vals = h_keys + P, h_dflt = up(h_vals + P, V), h_cls = up(h_dflt + V, P), h_idx = h_cls + P,
+             h_icap = up(h_idx + P, L), h_in = h_icap + L, h_fl = up(h_in + L, 4), h_size = up(h_fl + 4, amax);
   // MStr {len, cap, p, enc, ascii_len, inline_buf}
   const long s_cap = L, s_p = up(s_cap + P, P), s_enc = s_p + P, s_alen = up(s_enc + 1, L), s_buf = s_alen + L;
   const unsigned long long base = P == 4 ? 0x8000ULL : 0x10000000ULL;
@@ -2637,13 +2656,16 @@ std::vector<long> const_rom_objects(Shared &sh) {
       addr(h_keys, name, head);
       addr(h_vals, name, head + half * V);
       scalar(h_dflt, vty, 4);
-      scalar(h_dval, vty, 4);
     }
     for (std::size_t i = 0; i < obj.items.size(); ++i) {
       // (a Hash's items alternate key and value: the keys go first, then the values)
       const long slot = obj.kind == 1 ? (i % 2 == 0 ? 0 : half) + static_cast<long>(i / 2) : static_cast<long>(i);
       if (obj.items[i].str) {
         addr(head + slot * V, name + "_" + std::to_string(i), 0);
+        continue;
+      }
+      if (obj.items[i].sub >= 0) {
+        addr(head + slot * V, "mrbbc_cobj" + std::to_string(obj.items[i].sub), 0);
         continue;
       }
       std::uint64_t w = obj.items[i].word;
@@ -2656,7 +2678,7 @@ std::vector<long> const_rom_objects(Shared &sh) {
     g << "))\n";
     sh.data << g.str();
   }
-  return {a_size, a_items, h_size, h_keys, h_vals, h_dflt, h_dval, h_has, h_ident, h_cls, h_idx, h_ioff, s_p, s_enc, s_alen, s_buf};
+  return {a_size, a_items, h_size, h_keys, h_vals, h_dflt, h_cls, h_idx, h_fl, s_p, s_enc, s_alen, s_buf};
 }
 
 // CONST_ROM's nodes: mrbbc_crom, mrbrt.c's MConst records one after another (the name's static symbol index with the rom
@@ -6021,7 +6043,7 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
                   for (int id : sh.methods_named.at(name == "new" ? "initialize" : name)) {
                     const mrb::Irep *body = sh.methods.at(static_cast<std::size_t>(id));
                     Params bp;
-                    if (!body_params(*body, bp) || bp.rest != 0 || bp.kd != 0 || bp.len() < static_cast<long>(n)) {
+                    if (body == nullptr || !body_params(*body, bp) || bp.rest != 0 || bp.kd != 0 || bp.len() < static_cast<long>(n)) {
                       ok = false;
                       break;
                     }
@@ -12533,6 +12555,231 @@ bool loadi_value(const mrb::Insn &in, long long &v) {
     default: return false;
   }
   return !word_layout() || (small_min() <= v && v <= small_max());
+}
+
+// ROM_LIT: the frozen Array and Hash literals const_rom_object_simple does not take, as static objects (const_rom_data). The
+// value a SETCONST sets is found back through the straight-line code before it, as that function does, but its items may also
+// be nested Arrays and Hashes, constants the program defines once as an immediate (A::B) and the sum, difference, product and quotient
+// of such Integers. The runtime compares the object it is given with the static one (const_rom_same), so a wrong guess costs
+// only the heap object it was.
+struct RomVal {
+  enum Kind { Imm, Str, Ary, Hsh } kind = Imm;
+  bool is_int = false;
+  long long iv = 0;
+  Shared::RomItem item;  // Imm, Str
+  bool frozen = false;   // frozen by the literal (a Str: an FSTRING) or an explicit freeze
+  std::vector<RomVal> items;
+};
+
+// Whether no constant changes but by its definition (the checks static_const_prepare makes), so a read of one the program
+// defines once is that definition's value (rom_def_at).
+bool rom_consts_stable(Shared &sh) {
+  if (sh.rom_consts_ok >= 0) return sh.rom_consts_ok != 0;
+  static const std::set<std::string> banned = {"const_set", "remove_const", "const_missing", "autoload", "const_get", "eval"};
+  bool ok = sh.root != nullptr && !g_module_mode && !sh.private_constants;
+  for (const char *hook : {"const_missing", "remove_const", "const_set"})
+    if (sh.defined.count(hook) != 0 || sh.in_class.count(hook) != 0 || sh.top.count(hook) != 0) ok = false;
+  std::vector<const mrb::Irep *> todo;
+  if (sh.root != nullptr) todo.push_back(sh.root);
+  while (ok && !todo.empty()) {
+    const mrb::Irep *irep = todo.back();
+    todo.pop_back();
+    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+      if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
+           in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) &&
+          banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0)
+        ok = false;
+    }
+    for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
+  }
+  if (ok) {
+    for (const auto &[site, full] : sh.def_site)
+      if (full != "?" && sh.def_nonclass.count(full) != 0 && sh.def_count[full] == 1) sh.rom_def_at[full] = site;
+  }
+  sh.rom_consts_ok = ok ? 1 : 0;
+  return ok;
+}
+
+// The literal register reg holds before insns[at], found back through at most 1024 instructions of straight-line code that
+// calls nothing but freeze.
+bool rom_eval(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, const std::set<std::size_t> &landing,
+              std::size_t at, std::uint32_t reg, int depth, RomVal &out) {
+  if (depth > 12) return false;
+  for (std::size_t i = at; i-- > 0 && at - i <= 1024;) {
+    const mrb::Insn &w = insns[i];
+    if (landing.count(insns[i + 1].pc) != 0) return false;
+    const bool freeze = (w.op == mrb::OP_SEND0 || (w.op == mrb::OP_SEND && w.args.size() > 2 && w.args[2] == 0)) &&
+                        sym_at(irep, w.args.at(1), w.pc) == "freeze";
+    switch (w.op) {
+      case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB:
+      case mrb::OP_SUPER: case mrb::OP_BLKCALL: case mrb::OP_EXEC: case mrb::OP_JMP: case mrb::OP_JMPIF: case mrb::OP_JMPNOT:
+      case mrb::OP_JMPNIL: case mrb::OP_APOST: case mrb::OP_ARGARY: case mrb::OP_ENTER:
+        if (!freeze) return false;
+        break;
+      case mrb::OP_SETCONST: case mrb::OP_SETMCNST: case mrb::OP_SETGV: case mrb::OP_SETIV: case mrb::OP_SETCV: case mrb::OP_SETSV:
+      case mrb::OP_SETUPVAR:
+        continue;  // (they write no register)
+      default:
+        break;
+    }
+    if (w.args.empty() || w.args[0] != reg) continue;
+    if (freeze) {
+      if (!rom_eval(sh, irep, insns, landing, i, reg, depth + 1, out)) return false;
+      out.frozen = true;
+      return true;
+    }
+    RomVal v;
+    long long n = 0;
+    std::uint64_t word = 0;
+    auto imm_int = [&](long long x) {
+      if (!const_rom_word(x, true, word)) return false;
+      v.is_int = true;
+      v.iv = x;
+      v.item.word = word;
+      out = v;
+      return true;
+    };
+    auto imm_word = [&](long long x) {
+      if (!const_rom_word(x, false, word)) return false;
+      v.item.word = word;
+      out = v;
+      return true;
+    };
+    if (loadi_value(w, n)) return imm_int(n);
+    switch (w.op) {
+      case mrb::OP_LOADL:
+        if (w.args.at(1) >= irep.pool.size() || irep.pool[w.args[1]].kind != mrb::Pool::Kind::Int) return false;
+        return imm_int(irep.pool[w.args[1]].i);
+      case mrb::OP_LOADNIL: return imm_word(4);
+      case mrb::OP_LOADTRUE: return imm_word(20);
+      case mrb::OP_LOADFALSE: return imm_word(0);
+      case mrb::OP_LOADSYM:
+        v.item.sym = sym_at(irep, w.args.at(1), w.pc);
+        symbol_data(sh, v.item.sym);
+        out = v;
+        return true;
+      case mrb::OP_MOVE: return rom_eval(sh, irep, insns, landing, i, w.args.at(1), depth + 1, out);
+      case mrb::OP_STRING: case mrb::OP_FSTRING:
+        if (w.args.at(1) >= irep.pool.size() || irep.pool[w.args[1]].kind != mrb::Pool::Kind::Str) return false;
+        v.kind = RomVal::Str;
+        v.item.str = true;
+        v.item.bytes = irep.pool[w.args[1]].s;
+        v.item.str_frozen = v.frozen = w.op == mrb::OP_FSTRING;
+        out = v;
+        return true;
+      case mrb::OP_SYMBOL:  // (the Symbol of a pooled String literal: %i[...], :"...")
+        if (w.args.at(1) >= irep.pool.size() || irep.pool[w.args[1]].kind != mrb::Pool::Kind::Str || irep.pool[w.args[1]].s.empty())
+          return false;
+        v.item.sym = irep.pool[w.args[1]].s;
+        symbol_data(sh, v.item.sym);
+        out = v;
+        return true;
+      case mrb::OP_ADD: case mrb::OP_SUB: case mrb::OP_MUL: case mrb::OP_DIV: case mrb::OP_ADDI: case mrb::OP_SUBI: {
+        RomVal a, b;
+        if (!rom_eval(sh, irep, insns, landing, i, reg, depth + 1, a) || a.kind != RomVal::Imm || !a.is_int) return false;
+        if (w.op == mrb::OP_ADDI || w.op == mrb::OP_SUBI) {
+          b.is_int = true;
+          b.iv = w.args.at(1);
+        } else if (!rom_eval(sh, irep, insns, landing, i, reg + 1, depth + 1, b) || b.kind != RomVal::Imm || !b.is_int) {
+          return false;
+        }
+        if (w.op == mrb::OP_DIV) {  // (Integer#/ rounds toward minus infinity)
+          if (b.iv == 0) return false;
+          long long q = a.iv / b.iv;
+          if (a.iv % b.iv != 0 && ((a.iv < 0) != (b.iv < 0))) --q;
+          return imm_int(q);
+        }
+        const bool mul = w.op == mrb::OP_MUL, add = w.op == mrb::OP_ADD || w.op == mrb::OP_ADDI;
+        if (mul && (a.iv > 0x7fffffffLL || a.iv < -0x7fffffffLL || b.iv > 0x7fffffffLL || b.iv < -0x7fffffffLL)) return false;
+        return imm_int(mul ? a.iv * b.iv : add ? a.iv + b.iv : a.iv - b.iv);
+      }
+      case mrb::OP_ARRAY: case mrb::OP_ARRAY2: case mrb::OP_HASH: {
+        const bool hash = w.op == mrb::OP_HASH;
+        const std::uint32_t src = w.op == mrb::OP_ARRAY2 ? w.args.at(1) : w.args.at(0);
+        const std::uint32_t cnt = w.op == mrb::OP_ARRAY ? w.args.at(1) : w.op == mrb::OP_ARRAY2 ? w.args.at(2) : 2 * w.args.at(1);
+        if (cnt > 255) return false;
+        v.kind = hash ? RomVal::Hsh : RomVal::Ary;
+        for (std::uint32_t j = 0; j < cnt; ++j) {
+          RomVal item;
+          if (!rom_eval(sh, irep, insns, landing, i, src + j, depth + 1, item)) return false;
+          v.items.push_back(std::move(item));
+        }
+        out = std::move(v);
+        return true;
+      }
+      case mrb::OP_GETCONST: case mrb::OP_GETMCNST: {
+        if (!rom_consts_stable(sh)) return false;
+        std::string def;
+        if (w.op == mrb::OP_GETMCNST) {
+          def = mcnst_static_def(sh, irep, insns, landing, i);
+        } else {
+          const CRes r = const_resolve(sh, irep, sym_at(irep, w.args.at(1), w.pc));
+          if (r.kind == CKind::Lexical || r.kind == CKind::Top) def = r.def;
+        }
+        const auto site = sh.rom_def_at.find(def);
+        if (def.empty() || site == sh.rom_def_at.end()) return false;
+        const mrb::Irep &direp = *site->second.first;
+        const std::vector<mrb::Insn> dins = mrb::decode_iseq(direp);
+        std::size_t k = 0;
+        while (k < dins.size() && dins[k].pc != site->second.second) ++k;
+        if (k >= dins.size() || dins[k].op != mrb::OP_SETCONST) return false;
+        if (!rom_eval(sh, direp, dins, landing_pcs(direp, dins), k, dins[k].args.at(0), depth + 1, v) || v.kind != RomVal::Imm)
+          return false;
+        out = std::move(v);
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
+// The static object of the Array or Hash c, its items at depth d (0: the constant's own): Integers, nil, true, false and Symbols;
+// Strings that are frozen (or, at depth 0, that the program leaves as they are); Arrays and Hashes of those that are frozen.
+bool rom_build(Shared &sh, const std::string &cname, const RomVal &c, int d, Shared::RomObj &o) {
+  const bool hash = c.kind == RomVal::Hsh;
+  if (hash && (c.items.size() >= 32 || c.items.size() % 2 != 0)) return false;  // (16 keys index themselves on a lookup)
+  o.kind = hash ? 1 : 0;
+  std::set<std::string> keys;
+  for (std::size_t j = 0; j < c.items.size(); ++j) {
+    const RomVal &x = c.items[j];
+    Shared::RomItem it;
+    if (x.kind == RomVal::Imm) {
+      it = x.item;
+    } else if (hash && j % 2 == 0 && x.kind == RomVal::Str) {
+      return false;  // (a String key is a frozen copy of the literal)
+    } else if (x.kind == RomVal::Str) {
+      if (!x.frozen && !(d == 0 && const_rom_strings_kept(sh, cname))) return false;
+      it = x.item;
+      it.str_frozen = x.frozen;
+    } else {
+      if (d > 3 || !x.frozen) return false;
+      Shared::RomObj sub;
+      if (!rom_build(sh, cname, x, d + 1, sub)) return false;
+      it.sub = static_cast<long>(o.subs.size());
+      o.subs.push_back(std::move(sub));
+    }
+    // (a duplicate key of an Array or Hash is the runtime's to see: the literal's Hash has fewer keys, so it is not the static one)
+    if (hash && j % 2 == 0 && it.sub < 0 && !keys.insert(it.sym.empty() ? "i" + std::to_string(it.word) : "s" + it.sym).second)
+      return false;
+    o.items.push_back(std::move(it));
+  }
+  return true;
+}
+
+bool rom_lit_object(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                    const std::set<std::size_t> &landing, std::size_t idx, Shared::RomObj &out) {
+  if (!word_layout() || g_value_bytes != g_pointer_bytes || idx < 1 || insns[idx].ext != 0 || landing.count(insns[idx].pc) != 0)
+    return false;
+  RomVal v;
+  if (!rom_eval(sh, irep, insns, landing, idx, insns[idx].args[0], 0, v) || !v.frozen) return false;
+  if (v.kind != RomVal::Ary && v.kind != RomVal::Hsh) return false;
+  const std::string cname = sym_at(irep, insns[idx].args[1], insns[idx].pc);
+  Shared::RomObj o;
+  if (!rom_build(sh, cname, v, 0, o)) return false;
+  out = std::move(o);
+  return true;
 }
 
 // KnownInts (above): for each instruction index, the registers with a known small integer before it runs.
