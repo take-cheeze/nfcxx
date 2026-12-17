@@ -219,9 +219,47 @@ typedef struct Buf {
 } Buf;
 #define BUF_INIT {NULL, 0, 0, NULL, NULL}
 
+/* MRBBC_BUILTIN_SETJMP=1 (GCC): a raise returns to its protected region through __builtin_setjmp, whose buffer is five words
+ * where a hard-float Cortex-M4's jmp_buf is 160 bytes, and a nested region's frame sits on the deepest stacks. */
+#ifndef MRBBC_BUILTIN_SETJMP
+#define MRBBC_BUILTIN_SETJMP 0
+#endif
+#if MRBBC_BUILTIN_SETJMP
+typedef void *MrbbcJump[5];
+#define MRBBC_SETJMP(b) __builtin_setjmp(b)
+#define MRBBC_LONGJMP(b) __builtin_longjmp((b), 1)
+#else
+typedef jmp_buf MrbbcJump;
+#define MRBBC_SETJMP(b) setjmp(b)
+#define MRBBC_LONGJMP(b) longjmp((b), 1)
+#endif
+
+#if MRBBC_SOURCE_POSITIONS
+#define GCF_TAIL(f) (f)
+#else
+#define GCF_TAIL(f) ((MrbbcGCFrameFull *)(f))
+#endif
+static inline void gcf_tail_init(MrbbcGCFrame *f) {
+  f->n |= MRBBC_GCF_TAIL;
+  GCF_TAIL(f)->own = NULL;
+  GCF_TAIL(f)->clo = NULL;
+  GCF_TAIL(f)->error = GCF_TAIL(f)->saved_error = NULL;
+}
+/* the frame's error and saved_error are the addresses of slots that hold a record or NULL (mrbbc_error_roots_p), which a raise
+ * mallocs and the frame's exit frees: the stack of a rescue holds a pointer, not a record */
+#define MRBBC_GCF_ERRSLOT (1L << 29)
+static inline long gcf_n(const MrbbcGCFrame *f) { return f->n & ~(MRBBC_GCF_TAIL | MRBBC_GCF_ERRSLOT); }
+static inline int gcf_has_tail(const MrbbcGCFrame *f) { return (f->n & MRBBC_GCF_TAIL) != 0; }
+/* a frame the lowering left without a tail cannot list a closure or hold an error: that is a lowering fault, not a program's */
+static inline void gcf_need_tail(const MrbbcGCFrame *f) {
+  if (!gcf_has_tail(f)) mrbbc_raise("RuntimeError", "internal: a frame record without its tail was asked for one");
+}
+
+
 typedef struct RuntimeGuard {
-  jmp_buf jump;
+  MrbbcJump jump;
   MrbbcCallError *error;
+  MrbbcCallError **slot; /* the error's slot, when error is NULL (mrbbc_protect_p) */
   Buf *buffers;
   MrbbcGCFrame *gc; /* gc_top under the guarded body (a raise closes the opened frames above it: frames_close_to) */
 } RuntimeGuard;
