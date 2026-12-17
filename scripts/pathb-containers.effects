@@ -439,6 +439,13 @@
 (system-effects "_ZNSt14__shared_countI" "EC1IP" (returns) (may-throw) (args init external (byval "_ZSt17integral_constantI")))
 (system-effects "_ZNSt12__shared_ptrI" "vEEPT_" (returns) (may-throw) (args init external))
 (system-effects "_ZNSt10shared_ptrI" "vEEPT_" (returns) (may-throw) (args init external))
+; The aliasing constructors (an owner and a pointer): the new pointer is stored as is and get(), operator* and operator-> return it
+; as external memory, so it must be external too (a member of the owner's managed object, a global): a local's address would be
+; returned by those with nothing to refuse it. The owner is read, its count shared.
+(system-effects "_ZNSt12__shared_ptrI" "EERKS_IT_LS" (returns) (nothrow) (args init peek external))
+(system-effects "_ZNSt12__shared_ptrI" "EEOS_IT_LS" (returns) (nothrow) (args init peek external))
+(system-effects "_ZNSt10shared_ptrI" "EERKS_IT_EP" (returns) (nothrow) (args init peek external))
+(system-effects "_ZNSt10shared_ptrI" "EEOS_IT_EP" (returns) (nothrow) (args init peek external))
 (system-effects "_ZNSt15_Sp_counted_ptrI" "10_M_disposeEv" (returns) (nothrow) (args heap))
 (system-effects "_ZNSt15_Sp_counted_ptrI" "10_M_destroyEv" (returns) (nothrow) (args heap))
 (system-effects "_ZNSt23_Sp_counted_ptr_inplaceI" "10_M_disposeEv" (returns) (nothrow) (args heap))

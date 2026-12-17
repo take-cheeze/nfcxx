@@ -5424,8 +5424,8 @@ def system_effects_instance(templates, f, layouts = {})
         j = t[:modes].index('heap')
         built = j && bh(params[j]) == 'param' && bh(unconst(params[j][3])) == 'ptr' ? unconst(unconst(params[j][3])[1]) : nil
         break nil unless j && i > j && built
-        # A scalar that is not a pointer holds no address whatever is built from it.
-        next [mode == 'ccopy' ? 'read' : 'write', pointee] if pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)
+        # A scalar holds no address, but only a by-value copy of it into the same scalar type is that (a built struct holding a pointer
+        # or a reference_wrapper could keep the address of the argument's referent): the type must match below.
         break nil unless same_system_type?(built, pointee)
         next ['keep', pointee] if bh(pointee) == 'ptr'
         kept = system_effects_struct(pointee)

@@ -1587,9 +1587,10 @@ for the toy `.ir` modules, whose `(system)` functions take the real contracts fr
   `std::destroy_at`, `std::_Destroy`, construction into raw storage, the vector's storage functions and the shared control block's
   count operations take. A reference to an element that is live while the element is destroyed is `loan-conflict`
   (`destroy_element_conflict.cpp`).
-- `ccopy` and `cmove` (after a `heap` argument) are `copy` and `move` for a constructor's argument: it is accepted when it is a
-  scalar that is not a pointer (whatever is built from it, it holds no address), or a value of the type being built (the pointee of
-  the `heap` argument: a `std::string`, a plain struct, or a pointer that is external or null). A `std::string_view` built from a
+- `ccopy` and `cmove` (after a `heap` argument) are `copy` and `move` for a constructor's argument: it is accepted only when it is a
+  value of the type being built (the pointee of the `heap` argument: a scalar, a `std::string`, a plain struct, or a pointer that is
+  external or null). A scalar argument is *not* accepted whatever is built from it: a `const int &` argument lowered as a pointer to
+  `int` can be kept by a built `std::reference_wrapper<int>` (`reference_wrapper_construct_refused.cpp`). A `std::string_view` built from a
   `std::string` keeps its address, so the template gives it no contract: the call is refused.
 - `(returns (from-arg K 0 KIND))` over an `(addr void)` source (an opaque object) no longer needs the result's pointee to have a
   layout or to fit in the source: the source has no extent. The three parsers (the checker, `scripts/pathb-qbe-emit.rb`, its oracle)
@@ -1628,10 +1629,26 @@ destroy a value that may hold a local address; a local `std::optional<std::strin
 assignment, destructor, and the one from a pointer, whose pointer must be external: `shared_ptr<int> p(&local)` is refused,
 `shared_ptr_local_refused.cpp`), `_Sp_counted_base::_M_release`, `_M_add_ref_copy`, `_M_release_last_use(_cold)`, `_M_destroy` (the
 control block is `heap`), `_Sp_counted_ptr` and `_Sp_counted_ptr_inplace` disposal, and `__shared_ptr`/`__shared_ptr_access`
-`get`, `operator->`, `operator*`, `operator bool`, `use_count`, `reset` and the constructor from a pointer. The managed object is
+`get`, `operator->`, `operator*`, `operator bool`, `use_count`, `reset` and the constructor from a pointer. The aliasing constructors
+(`shared_ptr<T>(const shared_ptr<Y> &, T *)`, copy and move owner) store their pointer as is and `get`, `operator*` and `operator->`
+return it as external memory, so the pointer is `external` (a member of the owner's managed object, a global); a local's address is
+refused (`shared_ptr_alias_get_local_refused.cpp`, `shared_ptr_alias_deref_local_refused.cpp`; `shared_ptr_alias_ok.cpp`). The managed object is
 external memory, as for `unique_ptr::get`: a use after the last owner ends is not detected. A pointer to a `shared_ptr` that ended is
 `use-after-scope` at `reset()` (`shared_ptr_dead_conflict.cpp`). `std::make_shared` is not described (the allocator tag and the
 in-place constructor take the arguments by forwarding reference).
+
+**Known limitations of this batch** (not regressions; each has a test of the current behaviour, `known_*.cpp`):
+
+- `std::destroy_at` / `_Destroy` of a heap element (`heap`) do not record that the element is destroyed, so a second destroy of the
+  same element is accepted (`known_double_destroy_accepted.cpp`).
+- External memory is not lifetime tracked: `delete p; *p`, `shared_ptr<int>(&global)` (the deleter would delete a global) and
+  `shared_ptr(v.data())` are accepted, as `unique_ptr` is on main (`known_external_untracked_accepted.cpp`).
+- `_Rb_tree_node::_M_valptr()` and `_S_key()` assume the value starts 32 bytes into the node, which holds for
+  `alignof(value_type) <= 32`. The contract language cannot test `alignof`, so an over-aligned value type is accepted unchecked
+  (`known_overaligned_node_accepted.cpp`).
+- The optional payload's default constructor marks the whole union initialized. Reading a disengaged `optional` is not accepted
+  through it only because `operator*` / `value()` have no contract and the call is refused (`optional_disengaged_deref_refused.cpp`);
+  a future contract for them must test the engaged flag.
 
 **Atomics** (`pathb-libc.effects`, `atomic_counter_ok.cpp`): `__atomic_fetch_add_4/8`, `__atomic_fetch_sub_4`, `__atomic_load_4/8`,
 `__atomic_store_4` and libstdc++'s `__exchange_and_add`, `__atomic_add` and their `_dispatch` forms take the counter as `(external
