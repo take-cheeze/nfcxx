@@ -5301,6 +5301,12 @@ end
 def system_effects_plain(layouts, name, depth = 0)
   fields = layouts[name]
   return false if fields.nil? || depth > 4
+  # A std::vector of such values owns its elements on the heap: a copy is a deep copy and a move takes the buffer, so a vector of
+  # scalars, strings, plain structs or such vectors holds no local address either.
+  if name.start_with?('_ZSt6vectorI')
+    elem = system_effects_vector_element(layouts, name)
+    return !elem.nil? && system_effects_copyable(layouts, elem, depth + 1)
+  end
   fields.each do |ty|
     ty = unconst(ty)
     next if ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
@@ -5324,6 +5330,28 @@ def same_system_type?(a, b)
     return true
   end
   a == b
+end
+
+# The element type of a std::vector class, by the module's (borrow-layout ...) forms: the pointee of the first pointer of its
+# storage struct (the object's first field, down to the struct that begins with `T *_M_start`). nil if a layout is missing.
+def system_effects_vector_element(layouts, name)
+  depth = 0
+  while name && depth < 8
+    fields = layouts[name]
+    return nil if fields.nil? || fields.empty?
+    first = unconst(fields[0])
+    return unconst(first[1]) if bh(first) == 'ptr'
+    name = system_effects_struct(first)
+    depth += 1
+  end
+  nil
+end
+
+# Whether copying a value of type `ty` keeps no local address: a scalar that is not a pointer, a std::string, or a plain struct.
+def system_effects_copyable(layouts, ty, depth = 0)
+  return true if ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
+  kept = system_effects_struct(ty)
+  kept && (kept == SYSTEM_EFFECTS_STRING || system_effects_plain(layouts, kept, depth))
 end
 
 def system_effects_instance(templates, f, layouts = {})
@@ -5389,6 +5417,15 @@ def system_effects_instance(templates, f, layouts = {})
       end
       # (byval "PREFIX"): the same by-value struct as a plain byval argument: a range's iterator, whose pointer the contract's
       # (uses ...) form names, so a stale or ended one is reported at the call.
+      # `ilist`: a std::initializer_list passed by value, to a constructor that copies its elements into the vector that is the object: the
+      # backing array is the caller's temporary, read and not kept; the element type is the vector's and must keep no local address.
+      if mode == 'ilist' && kind.nil? && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?('_ZSt16initializer_list')
+        arr = layouts[ty[1][1].to_s]
+        elem = arr && arr.length == 2 && bh(unconst(arr[0])) == 'ptr' ? unconst(unconst(arr[0])[1]) : nil
+        built = first_pointee && bh(first_pointee) == 'struct' ? system_effects_vector_element(layouts, first_pointee[1].to_s) : nil
+        break nil unless elem && built && same_system_type?(built, elem) && system_effects_copyable(layouts, elem)
+        next ['byval', ty[1]]
+      end
       if mode == 'byval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
         next ['byval', ty[1]]
       end
@@ -5437,6 +5474,21 @@ def system_effects_instance(templates, f, layouts = {})
         break nil unless (pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)) || kept == SYSTEM_EFFECTS_STRING ||
                          (kept && system_effects_plain(layouts, kept))
         next [mode == 'ccopy' ? 'read' : 'write', pointee]
+      end
+      # `crange` (a pointer to the first of a range the callee copies into storage it keeps): the elements are copied, as values of the
+      # one type the destination holds (the pointee of the `heap` argument, or the element of the vector that is the object), and
+      # that type is a scalar that is not a pointer, a std::string or a plain struct, so the copies hold no local address (a built
+      # std::reference_wrapper<const long>, or a std::string from a std::string_view, would keep the source's). The callee reads
+      # the range from this pointer on: a scalar is a `span`, a string or struct a read of the first element.
+      if mode == 'crange' && kind.nil?
+        j = t[:modes].index('heap')
+        built = if j && bh(params[j]) == 'param' && bh(unconst(params[j][3])) == 'ptr'
+                  unconst(unconst(params[j][3])[1])
+                elsif first_pointee && bh(first_pointee) == 'struct'
+                  system_effects_vector_element(layouts, first_pointee[1].to_s)
+                end
+        break nil unless built && same_system_type?(built, pointee) && system_effects_copyable(layouts, pointee)
+        next [pointee.is_a?(String) ? 'span' : 'read', pointee]
       end
       scalar = pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)
       if kind

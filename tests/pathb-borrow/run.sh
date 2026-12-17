@@ -1120,6 +1120,24 @@ for src in tests/pathb-borrow/library4/*.ir; do
   echo "ok   $src (library contracts, fourth batch)"
   pass=$((pass + 1))
 done
+# Library contracts of the fifth batch (docs/notes/pathb-borrowck.md, "Library contracts, fifth batch"): ranges copied into a vector's storage
+# (initializer_list and pointer-range constructors, _M_range_initialize, the uninitialized copies) for element types that hold no local
+# address, std::exception_ptr's count operations, and a vector of plain vectors. library5/*.cpp: lowered
+# C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output); a *_refused.cpp is the must-reject mutation of
+# the contract beside it (a pointer, std::string_view or std::reference_wrapper element, a local destination).
+for src in tests/pathb-borrow/library5/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (library contracts, fifth batch)"
+  pass=$((pass + 1))
+done
 # Header reads (tests/pathb-borrow/header, "Header reads") run in the same two loops: a (header T) argument (size, empty, capacity of a
 # container) beside a live element reference or iterator is accepted, every call that may reallocate still conflicts, and so does a header
 # read while the container itself is borrowed; form_header*.ir are the contract form accepted, and a non-struct (header int) rejected,
