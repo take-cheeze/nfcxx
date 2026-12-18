@@ -123,6 +123,31 @@ static ERTS_INLINE Eterm *bc_catch_end(Process *c_p, Eterm *reg, Eterm *E)
     return E;
 }
 
+/* The pairs of a map instruction in key order, as the loader sorts those whose keys are all constants (a pair with a register key
+ * comes alone). ops: n pairs of key, value, each a loader-tagged register or a term. */
+static ERTS_INLINE Eterm bc_term(const Eterm *reg, const Eterm *E, Eterm t)
+{
+    switch (loader_tag(t)) {
+    case LOADER_X_REG: return reg[loader_x_reg_index(t)];
+    case LOADER_Y_REG: return E[loader_y_reg_index(t) + 1];
+    default: return t;
+    }
+}
+static ERTS_INLINE void bc_sort_pairs(const Eterm *reg, const Eterm *E, Eterm *ops, int n)
+{
+    int i, j;
+    for (i = 1; i < n; i++) {
+        Eterm k = ops[2 * i], v = ops[2 * i + 1];
+        Eterm kt = bc_term(reg, E, k);
+        for (j = i - 1; j >= 0 && erts_cmp_flatmap_keys(bc_term(reg, E, ops[2 * j]), kt) > 0; j--) {
+            ops[2 * j + 2] = ops[2 * j];
+            ops[2 * j + 3] = ops[2 * j + 1];
+        }
+        ops[2 * j + 2] = k;
+        ops[2 * j + 3] = v;
+    }
+}
+
 static ERTS_INLINE Eterm bc_dispatch_addr(Export *ep) { return (Eterm) ep->dispatch.addresses[erts_active_code_ix()]; }
 
 #endif

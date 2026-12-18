@@ -1,5 +1,5 @@
 -module(lw).
--export([b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
+-export([n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
 never() -> erlang:load_nif("x", 0).    %% the loader pads functions of a module that may load a NIF
 fib(N) when N < 2 -> N;
 fib(N) -> fib(N-1) + fib(N-2).
@@ -34,4 +34,13 @@ t3(F) -> catch F().
 t4(X) -> try X + 1 catch error:{badarith, _} -> bad; error:badarith -> bad2 end.
 t5(F) -> try F() catch C:R:S -> {C, R, length(S) > 0} end.
 b1(X) -> {is_binary(X), is_bitstring(X), is_reference(X), is_port(X)}.
+m1(K) -> #{a => 1, b => K, c => [K]}.
+m2(M) -> M#{a => 10, z => 26}.
+m3(M, K) -> M#{K => v}.
+m4(#{a := A, b := B}) -> {A, B}; m4(#{c := C}) -> C; m4(_) -> none.
+m5(M) -> M#{a := changed}.
+-record(r, {a, b, c, d}).
+r1(R) -> R#r{b = new, d = 4}.
+n1(L) -> length(L) + 1.
+n2(X) -> X + 100000000000000000000.
 run() -> ok.

@@ -21,8 +21,14 @@ calls() ->
      {t2, [fun() -> error(other) end]}, {t3, [fun() -> 7 end]}, {t3, [fun() -> throw(thrown) end]}, {t3, [fun() -> error(e) end]},
      {t3, [fun() -> exit(x) end]}, {t4, [1]}, {t4, [a]}, {t5, [fun() -> error(z) end]}, {t5, [fun() -> hd([]) end]},
      {b1, [<<1, 2>>]}, {b1, [<<1:3>>]}, {b1, [make_ref()]}, {b1, [hd(erlang:ports() ++ [none])]}, {b1, [a]},
+     {m1, [5]}, {m2, [#{}]}, {m2, [#{a => 1, q => 2}]}, {m3, [#{x => 1}, k]}, {m3, [#{}, 1]}, {m3, [#{k => old}, k]},
+     {m4, [#{a => 1, b => 2}]}, {m4, [#{c => 3}]}, {m4, [#{}]}, {m4, [x]}, {m5, [#{a => 1}]}, {m5, [#{}]}, {m5, [x]},
+     {r1, [{r, 1, 2, 3, 4}]}, {r1, [{r, 1, 2, 3, 4}]}, {m2, [maps:from_list([{I, I} || I <- lists:seq(1, 100)])]},
+     {m3, [maps:from_list([{I, I} || I <- lists:seq(1, 100)]), 50]},
+     {n1, [[]]}, {n1, [lists:seq(1, 10)]}, {n1, [lists:seq(1, 300000)]}, {n2, [5]}, {n2, [-(1 bsl 80)]}, {n2, [1.5]},
+     {t5, [fun() -> error(z) end]}, {g1, [[1, 2, 3]]}, {l2, [100000000000000000000]},
      %% errors: the class and the reason must match
-     {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}, {f2, [notfun, 1]}, {f2, [fun(A, B) -> A + B end, 1]}].
+     {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}, {n1, [[a | b]]}, {n1, [x]}, {f2, [notfun, 1]}, {f2, [fun(A, B) -> A + B end, 1]}].
 
 run(Calls) -> [norm(one(F, A)) || {F, A} <- Calls].
 

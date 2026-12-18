@@ -50,6 +50,8 @@ module Beambc
       end
       @locals = []
       @catches = []
+      @big = {}
+      @bigbytes = {}
       bf.functions.each_with_index do |f, idx|
         begin
           code, nres = lower_function(f, idx)
@@ -70,10 +72,12 @@ module Beambc
       locs = @locals.map { |n, a| "{#{cstr(bf.atom_name(n))}, #{a}}" }
       head << "static const BcLocal #{@p}locals[] = {#{locs.empty? ? '{0, 0}' : locs.join(', ')}};"
       head << "static ErtsCodePtr #{@p}loc[#{[@locals.size, 1].max}];"
-      lits = bf.literals.each_with_index.map { |bytes, i| "static const unsigned char #{@p}lit#{i}[] = {#{bytes.bytes.join(',')}};" }
+      all_lits = bf.literals.map { |b| b.bytes }
+      (@bigbytes || {}).sort.each { |i, bytes| all_lits[i] = bytes }
+      lits = all_lits.each_with_index.map { |bytes, i| "static const unsigned char #{@p}lit#{i}[] = {#{bytes.join(',')}};" }
       head.concat(lits)
-      head << "static const BcLit #{@p}lits[] = {#{bf.literals.empty? ? '{0, 0}' : bf.literals.each_with_index.map { |b, i| "{#{@p}lit#{i}, #{b.bytesize}}" }.join(', ')}};"
-      head << "static Eterm #{@p}lit[#{[bf.literals.size, 1].max}];"
+      head << "static const BcLit #{@p}lits[] = {#{all_lits.empty? ? '{0, 0}' : all_lits.each_with_index.map { |b, i| "{#{@p}lit#{i}, #{b.size}}" }.join(', ')}};"
+      head << "static Eterm #{@p}lit[#{[all_lits.size, 1].max}];"
       funs = bf.funs.map { |f| "{#{f[5]}, #{f[3]}, #{f[1] - f[4]}}" } # old uniq, index, arity less the free variables
       head << "static const BcFun #{@p}funs[] = {#{funs.empty? ? '{0, 0, 0}' : funs.join(', ')}};"
       head << "static const ErlFunEntry *#{@p}fe[#{[bf.funs.size, 1].max}];"
@@ -100,7 +104,7 @@ module Beambc
       funcs.each_with_index { |(idx, _f, _n), i| pos[idx] = i }
       cs = @catches.select { |ci, _| pos[ci] }.map { |ci, k| "{#{pos[ci]}, #{k}}" }
       tail << "static const BcCatch #{@p}catches[] = {#{cs.empty? ? '{0, 0}' : cs.join(', ')}};"
-      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{bf.funs.size}, #{@p}funs, #{@p}fe, #{cs.size}, #{@p}catches, #{@p}catch, #{bf.literals.size}, #{@p}lits, #{@p}lit, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
+      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{bf.funs.size}, #{@p}funs, #{@p}fe, #{cs.size}, #{@p}catches, #{@p}catch, #{all_lits.size}, #{@p}lits, #{@p}lit, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
       (head + decl + out + tail).join("\n") + "\n"
     end
 
@@ -123,11 +127,30 @@ module Beambc
       when :a then o[1].zero? ? "NIL" : "#{@p}atoms[#{o[1]}]"
       when :lit then "#{@p}lit[#{o[1]}]"
       when :i
-        raise Unsupported, "integer #{o[1]} is not a small" unless o[1].between?(SMALL_MIN, SMALL_MAX)
+        return "#{@p}lit[#{big_literal(o[1])}]" unless o[1].between?(SMALL_MIN, SMALL_MAX)
 
         "make_small(#{o[1]}L)"
       else raise Unsupported, "operand #{o[0]}"
       end
+    end
+
+    # An integer that is not a small is a literal of the module, in external term format after the ones of the file.
+    def big_literal(v)
+      @big ||= {}
+      @bigbytes ||= {}
+      return @big[v] if @big[v]
+
+      idx = @bf.literals.size + @big.size
+      @big[v] = idx
+      @bigbytes[idx] = bytes_of(v)
+      idx
+    end
+
+    def bytes_of(v)
+      digits = []
+      a = v.abs
+      (digits << (a & 0xff); a >>= 8) while a > 0
+      (digits.size < 256 ? [131, 110, digits.size, v.negative? ? 1 : 0] : [131, 111] + [digits.size].pack("N").bytes + [v.negative? ? 1 : 0]) + digits
     end
 
     def dst(o)
@@ -135,6 +158,16 @@ module Beambc
       when :x, :xt then "reg[#{o[1]}]"
       when :y, :yt then "E[#{o[1] + 1}]"
       else raise Unsupported, "destination #{o[0]}"
+      end
+    end
+
+    # an operand as erts's map functions want it, reading registers after any garbage collection themselves: a register by its
+    # loader tag, anything else by its value
+    def ldr(o)
+      case o[0]
+      when :x, :xt then "make_loader_x_reg(#{o[1]})"
+      when :y, :yt then "make_loader_y_reg(#{o[1]})"
+      else val(o)
       end
     end
 
@@ -199,7 +232,22 @@ module Beambc
     # result a term or THE_NON_VALUE with freason set. A failure jumps to the label, or, in a body, raises the BIF's own error with
     # its arguments. gc_bif and bif differ only in the register count the emulator gives the garbage collector; these BIFs do not
     # collect (they allocate in heap fragments), so the count is not needed.
-    NO_GENERIC = %w[length].freeze
+    NO_GENERIC = [].freeze
+
+    # erlang:length/1 of a long list yields (erts_trapping_length_1 returns with freason TRAP and its state in x(Live)..x(Live+2)):
+    # the loop is a resume point whose stub is the address the emulator continues from after the context switch.
+    def length_loop(ops, imp_idx)
+      live = num(ops[1])
+      k = resume_point
+      @entry_target[k] = "LN#{k}"
+      fail_code = ops[0][1].zero? ? "BC_BIF_ERROR_ARGS(BIF_TRAP_EXPORT(BIF_length_1), #{errstub}, 1, (&reg[#{live + 2}]));" : fail_to(ops[0])
+      ["reg[#{live}] = #{val(ops[3])}; reg[#{live + 1}] = make_small(0); reg[#{live + 2}] = reg[#{live}];",
+       "LN#{k}:;",
+       "{ Eterm r; c_p->stop = E; r = erts_trapping_length_1(c_p, reg + #{live}); E = c_p->stop;",
+       "  if (is_value(r)) { #{dst(ops[4])} = r; }",
+       "  else if (c_p->freason == TRAP) { c_p->stop = E; c_p->i = (ErtsCodePtr) #{@p}sa#{@idx}[#{k}]; c_p->arity = #{live + 3}; c_p->freason = TRAP; return THE_NON_VALUE; }",
+       "  else { #{fail_code} } }"]
+    end
 
     def generic_bif(fail, imp_idx, args, dest)
       m, f, ar = @bf.imports.fetch(imp_idx)
@@ -419,7 +467,11 @@ module Beambc
       when "bif0" then generic_bif(nil, num(ops[0]), [], ops[1])
       when "bif1" then generic_bif(ops[0], num(ops[1]), [ops[2]], ops[3])
       when "bif2" then generic_bif(ops[0], num(ops[1]), [ops[2], ops[3]], ops[4])
-      when "gc_bif1" then generic_bif(ops[0], num(ops[2]), [ops[3]], ops[4])
+      when "gc_bif1"
+        imp = @bf.imports.fetch(num(ops[2]))
+        return length_loop(ops, num(ops[2])) if @bf.atom_name(imp[0]) == "erlang" && @bf.atom_name(imp[1]) == "length"
+
+        generic_bif(ops[0], num(ops[2]), [ops[3]], ops[4])
       when "gc_bif3" then generic_bif(ops[0], num(ops[2]), [ops[3], ops[4], ops[5]], ops[6])
 
       when "gc_bif2"
@@ -444,6 +496,41 @@ module Beambc
           "      #{dst(ops[5])} = r; }",
           "  } while (0); }"
         ]
+
+      # maps and records
+      when "put_map_assoc", "put_map_exact"
+        pairs = ops[4][1].each_slice(2).to_a
+        live = num(ops[3])
+        exact = name == "put_map_exact"
+        l = ["{ Eterm ops[#{[pairs.size * 2, 1].max}]; Eterm res;"]
+        pairs.each_with_index { |(k, v), i| l << "  ops[#{2 * i}] = #{ldr(k)}; ops[#{2 * i + 1}] = #{ldr(v)};" }
+        l << "  bc_sort_pairs(reg, E, ops, #{pairs.size});" if pairs.size > 1
+        l << "  reg[#{live}] = #{val(ops[1])}; c_p->stop = E;"
+        l << "  res = erts_gc_update_map_#{exact ? 'exact' : 'assoc'}(c_p, reg, #{live}, #{pairs.size * 2}, ops); E = c_p->stop;"
+        if exact
+          l << "  if (is_non_value(res)) { #{ops[0][1].zero? ? "c_p->current = NULL; BC_MARK(E, #{errstub}); c_p->stop = E; return THE_NON_VALUE;" : fail_to(ops[0])} }"
+        end
+        l << "  #{dst(ops[2])} = res; }"
+        l
+      when "get_map_elements"
+        pairs = ops[2][1].each_slice(2).to_a
+        l = ["{ Eterm map = #{val(ops[1])}; Eterm r[#{pairs.size}];"]
+        pairs.each_with_index { |(k, _d), i| l << "  r[#{i}] = get_map_element(map, #{val(k)}); if (is_non_value(r[#{i}])) #{fail_to(ops[0])}" }
+        pairs.each_with_index { |(_k, d), i| l << "  #{dst(d)} = r[#{i}];" }
+        l << "}"
+        l
+      when "has_map_fields"
+        keys = ops[2][1]
+        ["{ Eterm map = #{val(ops[1])};"] + keys.map { |k| "  if (is_non_value(get_map_element(map, #{val(k)}))) #{fail_to(ops[0])}" } + ["}"]
+      when "update_record"
+        size = num(ops[1])
+        ups = ops[4][1].each_slice(2).to_a
+        l = ["{ Eterm *src = tuple_val(#{val(ops[2])}); Eterm *hp = bc_hp(c_p, #{size + 1}); Eterm nv[#{[ups.size, 1].max}];"]
+        ups.each_with_index { |(_i, v), k| l << "  nv[#{k}] = #{val(v)};" }
+        l << "  sys_memcpy(hp, src, #{size + 1} * sizeof(Eterm));"
+        ups.each_with_index { |(i, _v), k| l << "  hp[#{num(i)}] = nv[#{k}];" }
+        l << "  #{dst(ops[3])} = make_tuple(hp); }"
+        l
 
       # exceptions
       when "try", "catch" then ["#{dst(ops[0])} = #{catch_tag(ops[1])}; c_p->catches++;"]

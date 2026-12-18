@@ -4,7 +4,7 @@ Status: **started.** The reader (M1) is done and tested; the first slice of the 
 own `lists` (175 functions) are lowered to C, attached to the loaded modules in a patched erts and give the interpreter's
 results, errors included, with the compiler and `io:format` running on the lowered `lists` ("M2 results"). It beats the interpreter on `fib` and is level on list building, loses on deep non-tail recursion (direct calls between lowered
 functions, a trap to the emulator every 64 levels), takes only a subset of
-the instructions (no `receive`, binaries, map and record instructions, floats), and is not wired into the driver. The
+the instructions (no `receive`, binaries, `apply`, floats), and is not wired into the driver. The
 statements about erts below were read from OTP-29.2's source, or checked by the M0 spike (`tools/beambc/spike/`, not built
 by the repo's build or CI) and the M2 runs, or are marked unchecked. The repo has no `./nfcxx prog.erl` yet.
 
@@ -318,10 +318,18 @@ instruction set is covered and the macros have a table.
   `try_case_end`, `catch`, `catch_end`, `raise`, `raw_raise`, `build_stacktrace`; `is_binary`, `is_bitstr`, `is_reference`,
   `is_port`; `badmatch`, `case_end`, `if_end`, `badrecord`. A function with any other instruction, or an integer that is not a
   small, is left to the interpreter whole, and the lowering prints which and why. `--census` counts the reasons over a set of
-  beams: of the 15,650 functions of OTP-29's stdlib and kernel, 12,888 (82%) lower. What is left, by the number of functions it
-  stops: the map instructions (`get_map_elements` 515, `put_map_assoc` 238, `has_map_fields`, `put_map_exact`), the record
-  instructions of OTP 29 (`update_record` 410, `badrecord`), `erlang:length/1` (239; it traps), the `bs_*` binary instructions
-  (about 500), `apply` and `apply_last` (224), and the receive family (`send`, `loop_rec`, `wait`...; about 300).
+  beams: of the 15,650 functions of OTP-29's stdlib and kernel, 14,264 (91%) lower. What is left, by the number of functions it
+  stops: the receive family (`send` 206, `loop_rec` 166, `recv_marker_*`, `wait`...), the `bs_*` binary instructions (about
+  580), `apply` and `apply_last` (276), floats (`fconv`, `fmove`), `bs_init_writable`, and the native-record instructions.
+- **Maps and records.** `put_map_assoc` and `put_map_exact` call erts's `erts_gc_update_map_*` with the keys and values as the
+  loader-tagged register references those functions expect (they read the registers again after a collection, so values copied
+  into an array would go stale), the pairs sorted at run time into the loader's key order (`erts_cmp_flatmap_keys`; only a single
+  pair may have a register key), `get_map_elements` and `has_map_fields` through `get_map_element`, `update_record` as a copy of
+  the tuple with the updates (the `reuse` hint is ignored: the copy is always correct). Flat and hash maps, empty maps and
+  100-key maps are in the test.
+- **`erlang:length/1`** of a long list yields: the loop is a resume point of its own, `erts_trapping_length_1` returns with its
+  state in `x(Live)..x(Live + 2)`, the function traps to its own stub, and the loop goes on after the context switch (a
+  300,000-element list in the test). Integers that are not smalls are literals the lowering adds to the module's table.
 - **Exceptions.** A `try` or `catch` makes a catch tag, a row of erts's catch table naming a stub, and the stub's resume point
   jumps to the handler label; the emulator's `handle_error` finds the tag on the stack, unwinds to its frame and enters the
   stub like any return address. Making the rows needs the code-index staging the loader uses, so `beambc_attach` takes the
