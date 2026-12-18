@@ -1154,6 +1154,8 @@ module MayFree
   # one) is not a scalar element.
   OWNER_SET = %w[vector array pair tuple allocator].each_with_object({}) { |t, h| h[t] = true }.freeze
   ELEM_OK = %w[pair array allocator].each_with_object({}) { |t, h| h[t] = true }.freeze
+  FUNCTOR_IDS = %w[less greater equal_to not_equal_to less_equal greater_equal hash plus minus multiplies divides modulus negate logical_and logical_or logical_not].each_with_object({}) { |t, h| h[t] = true }.freeze
+  KEYED = %w[map set multimap multiset unordered_map unordered_set unordered_multimap unordered_multiset].each_with_object({}) { |t, h| h[t] = true }.freeze
   BUILTIN = 'bcahstijlmxynofdegw'
   OPS = %w[nw na dl da ps ng ad de co pl mi ml dv rm an or eo aS pL mI mL dV rM aN oR eO ls rs lS rS eq ne lt gt le ge ss nt aa oo pp mm cm pm pt cl ix qu].freeze
 
@@ -1213,7 +1215,16 @@ module MayFree
   def self.parse_args_of(id, allow_v = false)
     @owners.push(id)
     r = parse_args(allow_v)
+    inner = @arg0[@owners.length]
     @owners.pop
+    # A comparison or hash functor over a class is only the container's own (map<string, V> with less<string>): over any other class type its calls build
+    # temporaries (less<std::string> over const char* keys) through operator new, outside the call graph.
+    if FUNCTOR_IDS[id]
+      enc = @owners.last
+      key = KEYED[enc] ? @arg0[@owners.length] : nil
+      ok = inner.nil? || inner =~ /\A[PKrV]*[bcahstijlmxynofdegwv]\z/ || (inner == 'Ss' && key == 'Ss')
+      @bad_functor = true unless ok
+    end
     r
   end
 
@@ -1302,6 +1313,8 @@ module MayFree
     deny unless pk == 'I'
     @i += 1
     saw = false
+    idx = 0
+    depth = @owners.length
     loop do
       c = pk
       deny unless c
@@ -1327,8 +1340,11 @@ module MayFree
           parse_type(false)
         end
       else
+        t0 = @i
         parse_type(false)
+        @arg0[depth] = @s[t0...@i] if idx == 0
       end
+      idx += 1
     end
   end
 
@@ -1454,12 +1470,15 @@ module MayFree
     @i = 0
     @ids = []
     @owners = []
+    @arg0 = {}
+    @bad_functor = false
     @nonscalar = false
     @fname = @fclass = nil
     deny unless name.start_with?('_Z')
     @i = 2
     parse_name(true)
     parse_type(true) while @i < @s.length
+    return false if @bad_functor
     nonalloc?
   rescue NameDeny
     false
@@ -1550,7 +1569,7 @@ module MayFree
     return [true, deps] unless used.uniq.all? { |c| (@closure_refs[c] || []).all? { |t| s.include?('P' + t) || s.include?('PK' + t) } }
     # A closure with two class parameters (a two-range algorithm's comparison) is accepted only when both are the same class and the call spells at most one
     # iterator type: otherwise the second parameter may be matched by the first range's element while the second range converts.
-    return [true, deps] unless used.uniq.all? { |c| r = @closure_refs[c] || []; r.length < 2 || (r.uniq.length == 1 && s.scan('__normal_iterator').length <= 1) }
+    return [true, deps] unless used.uniq.all? { |c| r = @closure_refs[c] || []; r.length < 2 || (r.uniq.length == 1 && toplevel_arg_count(s) <= 1) }
     lib = s.start_with?('_ZSt') || s.start_with?('_ZNSt') || s.start_with?('_ZNKSt') || s.start_with?('_ZN9__gnu_cxx') || s.start_with?('_ZNK9__gnu_cxx')
     return [false, deps] if lib && plain_name?(s)
     [true, deps]
@@ -1585,6 +1604,25 @@ module MayFree
       end
     end
     texts
+  end
+
+  # The number of top-level template arguments of a free library function's name (the closure types already cut out): 1 for a single-range algorithm
+  # (sort(first, last, comp)), more for two ranges or a value type (equal, mismatch, lower_bound with a value), where a back-reference may hide that the iterator types
+  # differ. A name that is not that shape counts as many.
+  def self.toplevel_arg_count(s)
+    m = s.match(/\A_ZSt([0-9]+)/)
+    return 99 unless m
+    i = m[0].length + m[1].to_i
+    return 99 unless s[i] == 'I'
+    str = s[(i + 1)..]
+    @pi = 0
+    n = 0
+    while str[@pi] && str[@pi] != 'E'
+      loose_type(str, true)
+      n += 1
+      return 99 if n > 8
+    end
+    n
   end
 
   # Skips one type of a parameter list; false when it is a class type by value.

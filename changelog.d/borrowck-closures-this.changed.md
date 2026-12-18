@@ -3,3 +3,5 @@
   over such a closure and a local closure of a member function are checked instead of refused. A `std::function` that holds `this`
   still cannot be returned, stored in a member, a global, a container, the heap or an exception, or passed to a callee that may
   keep it (`tests/pathb-borrow/closures2/`).
+  A frame that makes such a closure is now guarded by `MayFree`: it refuses calls that may allocate, free, destroy or call program code (the program may replace `operator new`/`delete`),
+  by default and with a structural check of the library call's mangled name; see "A callee that frees the object" in `docs/notes/pathb-borrowck.md`.

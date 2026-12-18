@@ -2103,6 +2103,13 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
 - **Signals and traps (assumed, not modeled).** A handler for an asynchronous signal, or for a trap that the frame's own code does not raise through a call, is assumed not to free objects that the
   frame still uses. In particular floating-point traps (`feenableexcept` with a `SIGFPE` handler that deletes the object and masks the trap) would make plain float arithmetic, `sqrt` and division run program code;
   that is not modeled (refusing float arithmetic in such a frame is not worth its cost). The calls that raise a signal explicitly (`raise`, `kill`, `abort`, `alarm`) and `signal`/`sigaction` are not on the C list.
+- **Comparison and hash functors over a class.** `std::less`, `greater`, `equal_to`, `hash` and the arithmetic functors are plain over scalars and pointers; over a class (`std::string`) they are plain only
+  as the container's own functor (`map<std::string, V>` with `less<std::string>`: the abbreviation `Ss` spelled as both the first template argument and the functor's). Over any other type (`map<const char*, V, less<std::string>>`,
+  `unordered_set<const char*, hash<std::string>, equal_to<std::string>>`, a pair key) every comparison or hash builds a temporary through `operator new`, in library code that the call graph never walks:
+  `plain_name?` refuses the name (`this_functor_key_conv_*_refused.cpp`; `this_functor_own_key_ok.cpp`). A key passed to `find`/`count` that needs a conversion is a separate constructor call, which is refused.
+- **Two class parameters.** A closure with two class-reference parameters (a two-range algorithm's comparison) needs both to be the same class and the algorithm to have exactly one top-level template argument besides the closure
+  (`toplevel_arg_count`): Itanium substitution can hide a second, different iterator type behind `S1_`, so `equal`, `mismatch`, `lexicographical_compare` with a predicate and `lower_bound` with a value and a comparison are refused
+  (`this_equal_t_equal_conv*.cpp`; they are also missing a contract today).
 - **Two-range algorithms.** A closure with two class-reference parameters (`equal`, `mismatch`, `lexicographical_compare` with a predicate) is accepted only when both are the same class and
   the call spells at most one iterator type: matching each parameter against "some" element type in the name could accept a second range that converts. (`std::get`, `tie`, `optional`,
   `bitset`, `variant` and pointer-to-member closures are not on any list: `this_other_std_types_refused.cpp`.)
