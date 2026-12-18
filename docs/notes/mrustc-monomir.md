@@ -26,7 +26,7 @@ compare against Ruby or `mrbbc` to require the executable regardless of size. Bu
 active per-function cache hooks always use Ruby for SSA. The MIR translator continues to
 use Ruby's bytecode cache in either mode.
 
-For IR larger than 1 MiB, the Ruby SSA driver can distribute function optimization
+For IR of at least 256 KiB with enough uncached work, the Ruby SSA driver can distribute function optimization
 across up to four processes on systems with fork. Set `NFCXX_SSA_JOBS=1` for serial
 execution or choose a different process limit. Cached functions bypass optimization.
 The parent retains module order and handles pruning, layout and QBE emission.
@@ -241,7 +241,9 @@ The next unchanged build can hit the source cache directly.
 
 For modules, includes, environment macros, external crates and unfamiliar flags, the driver
 runs mrustc first and keys the backend object on the emitted MIR and dependency layouts.
-The linker always runs using the current crate objects. On Linux x86-64 the
+The linker always runs using the current crate objects. After a clean build, the
+driver rechecks the cache key and saves the link inputs while the linker runs.
+It waits for both jobs and returns the linker's exit status. On Linux x86-64 the
 driver selects LLD when available. Set `NFCXX_LD=` to keep the system compiler's
 default linker or set `NFCXX_LD` to an explicit linker name. Requests to keep intermediates or
 report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
@@ -250,7 +252,10 @@ On an object miss, the driver also looks up each reachable function in
 `$NFCXX_CACHE/mrustc/ssa`. A hit reuses the optimized SSA for the same Path B function,
 module layout, Ruby version and optimizer implementation. For example,
 `mrustc-ssa hits=107 misses=8` in the cache log means eight functions needed conversion
-and optimization. An object hit skips this step entirely.
+and optimization. An object hit skips this step entirely. When Ruby's JSON
+library is available, the function cache stores nested arrays of normalized
+tokens so a hit skips tokenization. Ruby installations without JSON use a
+separate cache of textual SSA.
 
 When the MIR changes and no object matches, the backend translates the dump again
 and recomputes reachability, global data, ABI layout and QBE output for the current

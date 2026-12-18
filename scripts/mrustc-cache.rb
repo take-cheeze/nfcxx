@@ -30,13 +30,13 @@ end
 
 # OpenSSL can use hardware SHA acceleration for the compiler and crate files.
 begin
-  require "openssl"
+  # Load just the native digest bindings on the lookup path.
+  require "openssl.so"
+  require "openssl/digest"
   SHA256 = OpenSSL::Digest::SHA256
 rescue LoadError
   SHA256 = Digest::SHA256
 end
-require "fileutils"
-require "tmpdir"
 
 def self_contained?(src, args)
   # mrustc's depfile does not list include! inputs. Restrict the fast path to
@@ -124,6 +124,8 @@ begin
     log = ENV["NFCXX_CACHE_LOG"]
     File.open(log, "a") { |f| f.puts "mrustc #{hit ? 'hit' : 'miss'} #{hash} #{src}" } if log && !log.empty?
   elsif action == hash
+    require "fileutils"
+    require "tmpdir"
     publish(entry, tmp)
     if File.file?(File.join(tmp, "mir-context"))
       mir = mir_entry(cache, tmp)

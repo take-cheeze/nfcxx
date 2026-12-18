@@ -96,7 +96,8 @@ run_ssa() {
       return 1
     fi
   fi
-  if [ "$bytes" -gt 1048576 ] && [ "${NFCXX_SSA_JOBS:-}" != 1 ]; then
+  # The parallel pass also checks the amount of uncached SSA work.
+  if [ "$bytes" -ge 262144 ] && [ "${NFCXX_SSA_JOBS:-}" != 1 ]; then
     ssa+=(-r"$root/scripts/pathb-ssa-parallel.rb")
   fi
   "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@"
@@ -155,6 +156,7 @@ compile_backend() {
   sed -n 's/^crate "\(.*\)\.mir";$/\1.o/p' "$tmp/prog.mir" > "$tmp/crates" || exit 1
 }
 
+store_key=""
 if [ "$cache_state" != hit ]; then
   compile_frontend
   if [ "$cache_state" = frontend ]; then
@@ -164,7 +166,7 @@ if [ "$cache_state" != hit ]; then
     if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
       echo "mrustc-mir hit $cache_state $src" >>"$NFCXX_CACHE_LOG" || true
     fi
-    ruby --disable-gems scripts/mrustc-cache.rb "$cache_state" "${cache_args[@]}" || true
+    store_key=$cache_state
     cache_state=hit
   fi
 fi
@@ -179,7 +181,7 @@ if [ "$cache_state" != hit ]; then
     if [ -s "$tmp/backend.log" ]; then
       cat "$tmp/backend.log" >&2
     else
-      ruby --disable-gems scripts/mrustc-cache.rb "$cache_state" "${cache_args[@]}" || true
+      store_key=$cache_state
     fi
   else
     compile_backend
@@ -197,5 +199,17 @@ done < "$tmp/crates"
 if [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 && -z ${NFCXX_LD+x} ]] && command -v ld.lld >/dev/null; then
   NFCXX_LD=lld
 fi
+# Cache publication rechecks the toolchain and copies the link inputs.
+# Both consumers only read these files. Wait for both before cleaning up,
+# even on a link failure, and preserve the linker's status.
+if [ -n "$store_key" ]; then
+  ruby --disable-gems scripts/mrustc-cache.rb "$store_key" "${cache_args[@]}" &
+  store_pid=$!
+fi
+link_status=0
 cc ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} -o "$out" "$tmp/prog.o" "${crate_objs[@]}" \
-  -lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic
+  -lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic || link_status=$?
+if [ -n "$store_key" ]; then
+  wait "$store_pid" || true
+fi
+exit "$link_status"

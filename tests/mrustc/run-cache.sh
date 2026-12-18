@@ -53,6 +53,16 @@ check miss first
 check hit first
 printf second >text
 check miss second
+# A linker failure must reach the caller even if the concurrent cache
+# writer succeeds. The same link inputs can be reused on the retry.
+mkdir fake-bin
+printf '%s\n' '#!/bin/sh' 'exit 71' >fake-bin/cc
+chmod +x fake-bin/cc
+echo 'fn main() { println!("retry"); }' >main.rs
+status=0
+PATH="$PWD/fake-bin:$PATH" "$driver" --cache=objects main.rs -o program || status=$?
+[[ $status == 71 ]]
+check hit retry
 # A cached caller keeps a static callee live. Changing just the root
 # makes both dead, even when the cache still contains their SSA.
 cat >sample.ir <<'IR'
@@ -82,4 +92,8 @@ grep -q '^mrustc-ssa hits=0 misses=1' asm.log
 # A truncated cache entry falls back to the original body.
 for entry in asm/mrustc/ssa/*/*; do printf truncated >"$entry"; done
 compare_asm
+# Even a checksum-valid entry must decode to the expected pair of forms.
+ruby -rdigest -e 'ARGV.each { |path| File.write(path, Digest::SHA256.hexdigest("[") + "\n[") }' asm/mrustc/ssa/*/*
+compare_asm
+grep -q '^mrustc-ssa hits=0 misses=1' asm.log
 echo "mrustc cache checks passed"

@@ -190,3 +190,26 @@ pair. The measurement ends before Ruby translation, SSA construction and linking
 On the Ryzen AI Max+ 395, the single-byte metadata reader reduced the median
 for `speed.rs` from 755.9 to 694.0 ms over seven pairs against the previous
 tree `7d1d6f60`. The compiler binaries shared the same Rust 1.90 library files.
+
+## Parallel SSA and cached token arrays
+
+Five rotated trials on Linux x86-64 with `--optimized`, Relax 044548143,
+rustc 1.99.0 and the same mrustc, standard library and QBE for both drivers.
+The standalone drivers used separate object caches and LLD. Times are
+medians in milliseconds on a shared host.
+
+| Tool | First output | Repeat | Edit | Integer | Slice | Float |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| nfcxx 0fa2018cc | 1353.22 | 79.98 | 1144.68 | 6.107 | 0.315 | 3.661 |
+| nfcxx with parallel SSA from 256 KiB | 1216.29 | 72.39 | 1079.43 | 6.163 | 0.310 | 3.700 |
+| rustc | 87.02 | 87.18 | 87.92 | 6.104 | 0.441 | 3.608 |
+| Relax | 249.02 | 22.31 | 56.43 | 6.137 | 1.011 | 3.635 |
+
+Checksums matched on every pass. Relax can defer compilation until after the
+first output. The standalone nfcxx edit includes a fresh mrustc frontend
+and link. Even a full object hit still validates inputs and links.
+
+In a separate `run-object-cache.py --trials 3` comparison, a one-function
+edit in a persistent session with the experimental object cache went from
+547 to 487 ms. Seven of eight large integer functions reused machine code.
+That workload and compiler lifetime differ from the standalone comparison.

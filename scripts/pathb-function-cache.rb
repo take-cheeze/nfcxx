@@ -6,12 +6,21 @@ require "fileutils"
 require "tempfile"
 
 class PathbFunctionCache
+  # Some minimal Ruby installations omit JSON. Keep the text reader there.
+  JSON_ERRORS = begin
+    require "json"
+    [JSON::JSONError]
+  rescue LoadError
+    []
+  end
+
   # monomir-to-pathb prints each function on one line or with every
   # interior line indented. Leave other layouts to the ordinary reader.
   FUNCTION = /^\(function ("[^"\n]+")(?: .+\)$|\n(?:  [^\n]*\n)*\)$)/
 
   def parse(text)
     version = Digest::SHA256.new
+    version << (JSON_ERRORS.empty? ? "text" : "json")
     version << RUBY_DESCRIPTION << text.each_line.first << atom_mode.to_s
     %w[pathb-ssa-build pathb-ssa.rb pathb-egraph.rb pathb-ssa-qbe.rb pathb-nothrow.rb pathb-function-cache.rb].each do |name|
       version << Digest::SHA256.file(File.join(__dir__, name)).digest
@@ -60,15 +69,46 @@ class PathbFunctionCache
     input
   end
 
+  # Store the already normalized SSA as nested token arrays. JSON preserves
+  # boundaries without re-scanning every parenthesis on a cache hit. Reuse
+  # the module reader's atom table for strings and quoted references.
+  def encode(array)
+    array.map do |item|
+      case item
+      when Array then encode(item)
+      when Ref then item.sigil + item.raw
+      when Str then item.raw
+      else item
+      end
+    end
+  end
+
+  def decode(array)
+    array.map! do |item|
+      case item
+      when Array then decode(item)
+      when String then ($read_atoms_mode == atom_mode && $read_atoms[item]) || read_atom(item)
+      else raise Fail, "invalid SSA cache token"
+      end
+    end
+  end
+
   def read(path, name)
     checksum, text = File.read(path).split("\n", 2)
     return unless text && checksum == Digest::SHA256.hexdigest(text)
 
-    forms = read_forms(text)
+    if JSON_ERRORS.empty?
+      forms = read_forms(text)
+    else
+      forms = JSON.parse(text, max_nesting: 512)
+      return unless forms.is_a?(Array)
+
+      decode(forms)
+    end
     return unless forms.size == 2 && head(forms.first) == "function" && head(forms.last) == "ssa-function"
 
     forms if forms.all? { |f| f[1].is_a?(Str) && f[1].raw == name }
-  rescue SystemCallError, Fail, ArgumentError
+  rescue SystemCallError, Fail, ArgumentError, *JSON_ERRORS
     nil
   end
 
@@ -89,14 +129,18 @@ class PathbFunctionCache
     refs = {}
     collect_symbol_refs(original, refs)
     summary = original.take(2) + attrs + refs.keys.map { |n| Ref.new("@", %("#{n}")) }
-    text = sx(summary) + "\n" + sx(result.first)
+    text = if JSON_ERRORS.empty?
+             sx(summary) + "\n" + sx(result.first)
+           else
+             JSON.generate(encode([summary, result.first]), max_nesting: 512)
+           end
     Tempfile.create(".ssa", File.dirname(path)) do |file|
       file.puts Digest::SHA256.hexdigest(text)
       file.write(text)
       file.close
       File.rename(file.path, path)
     end
-  rescue SystemCallError
+  rescue SystemCallError, *JSON_ERRORS
     nil
   end
 end
