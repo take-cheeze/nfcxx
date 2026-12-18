@@ -312,8 +312,15 @@ static void pattern_eqq(MV *dst, const MV *pat, const MV *x);
 static int range_span(const MV *rv, long len, long *start, long *count);
 /* Set, Mutex and Monitor (the section at the end) */
 static int is_set(const MV *v);
-static int enumobj_value(const MV *v);
 static void enumobj_collect(MV *dst, const MV *e);
+static void enumobj_next(MV *dst, const MV *e, int peek);
+static void enumobj_rewind(const MV *e);
+static void enumobj_early(MV *dst, const MV *e, int mode, long n, const MV *blk, const MV *target, int one);
+static void enumobj_take_n(MV *dst, const MV *e, const MV *count, const char *what);
+static void enumobj_derive(MV *dst, const MV *e, const char *name, const MV *args, long nargs);
+static int enumbi_known(const MV *recv, const char *key, long nargs);
+static void enumbi_run(MV *dst, const MV *recv, const char *key, const MV *args, long nargs, const MV *blk);
+static void enumobj_new(MV *dst, MV *argv, long argc);
 static int enumobj_send0(MV *dst, const MV *recv, int m);
 static void hash_init(const MV *hash, const MV *argv, long argc, long kw);
 static int hash_subclass(MClass *c);
@@ -12143,7 +12150,7 @@ void mrbbc_strcat(MV *dst, const MV *src) {
  * Their superclass chain is mruby's: Integer < Numeric < Object, and Class < Module < Object; Object's superclass is BasicObject (super_cls). */
 static MClass *bcls[BC_COUNT];
 
-static int enumobj_value(const MV *v) { return tag_of(v) == MRBBC_OBJ && bcls[BC_ENUMERATOR] != NULL && obj_of(v)->cls == bcls[BC_ENUMERATOR]; }
+RT_SHARED int enumobj_value(const MV *v) { return tag_of(v) == MRBBC_OBJ && bcls[BC_ENUMERATOR] != NULL && obj_of(v)->cls == bcls[BC_ENUMERATOR]; }
 static MClass *basic_cls;
 
 static MClass *basic_object_cls(void) {
@@ -13821,7 +13828,7 @@ static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) {
     return;
   }
   if (which == MRBBC_S_INCLUDE && enumobj_value(recv)) {
-    SET_AS_ARRAY(recv, 0, str_one_rest(dst, set_ary_, arg, which));
+    enumobj_early(dst, recv, 3, 0, NULL, arg, 0);
     return;
   }
   if (which == MRBBC_S_INCLUDE && is_set(recv)) {
@@ -18640,7 +18647,7 @@ static const struct { const char *name; int code; } sym_methods[] = {
   {"name", MRBBC_M_NAME}, {"-@", MRBBC_M_UMINUS}, {"truncate", MRBBC_M_TRUNCATE}, {"tally", MRBBC_M_TALLY},
   {"message", MRBBC_M_MESSAGE}, {"split", MRBBC_M_SPLIT}, {"succ", MRBBC_M_SUCC}, {"next", MRBBC_M_SUCC},
   {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}, {"to_r", MRBBC_M_TO_R},
-  {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR}};
+  {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR}, {"peek", MRBBC_M_PEEK}, {"rewind", MRBBC_M_REWIND}, {"each", MRBBC_M_EACH}};
 /* the case mappings (a String's or a Symbol's) and the strips (a String's), mrbbc_str_mut by code */
 static const struct { const char *name; int which; } sym_case[] = {
   {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
@@ -19167,34 +19174,411 @@ static void enumobj_collect(MV *dst, const MV *e) {
   mrbbc_gc_leave(&frame);
 }
 
+/* ---- walking an Enumerator's producer (to_enum): the values one at a time, the producer left early ----
+ * enumobj_walk runs the method with a block made of a C function that hands each value to w->fn. When fn answers 1 the block
+ * breaks out of the producer (the pending break's home is w->home, taken here), so the producer's ensure clauses run, as
+ * CRuby's first(n), take(n), find and include? leave an endless producer. */
+static void enumobj_walk_cfun(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed) {
+  MV item = MRBBC_NIL_INIT;
+  MrbbcGCFrame frame;
+  EnumWalk *w = (EnumWalk *)(intptr_t)int_of(&clo_of(blk)->cdata);
+  int rc;
+  long k;
+  (void)passed;
+  mrbbc_gc_enter(&frame, &item, 1);
+  if (argc == 0) {
+    rc_fput(&item, nil_value());
+  } else if (argc == 1) {
+    rc_fput(&item, argv[1]);
+  } else {
+    mrbbc_ary_new(&item, argc);
+    for (k = 1; k <= argc; k++) mrbbc_ary_push(&item, &argv[k]);
+  }
+  rc = w->fn(w, &item);
+  if (rc == 1) {
+    MV none = nil_value();
+    mrbbc_break(&none, &w->home);
+    w->stopped = 1;
+  }
+  rc_fput(ret, nil_value());
+  mrbbc_gc_leave(&frame);
+}
+
+RT_SHARED void enumobj_walk(MV *dst, const MV *e, EnumWalk *w) {
+  MV roots[4];
+  MV data = int_value((int64_t)(intptr_t)w);
+  MrbbcGCFrame frame, live;
+  w->home = nil_value();
+  w->stopped = 0;
+  mrbbc_gc_enter(&frame, roots, 4);
+  mrbbc_gc_enter(&live, &w->home, 0);  /* frame_live of the break's home */
+  rc_fput(&roots[0], *e);
+  mrbbc_getiv(&roots[1], &roots[0], "argv");
+  mrbbc_cblock(&roots[2], enumobj_walk_cfun, &data, 0);
+  roots[3] = nil_value();
+  mrbbc_enum_each(&roots[3], ary_of(&roots[1])->items, ary_of(&roots[1])->len - 1, &roots[2]);
+  if (w->stopped && mrbbc_unwinding()) {
+    MV taken;
+    if (mrbbc_break_take(&taken, &w->home)) rc_fput(&roots[3], nil_value());
+  }
+  mrbbc_gc_leave(&live);
+  if (!mrbbc_unwinding()) rc_fput(dst, roots[3]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* the block (or Symbol block) called with one value of the producer */
+static int enumobj_call_blk(MV *out, const MV *blk, const MV *item) {
+  MV argv[2];
+  int mark;
+  if (tag_of(blk) == MRBBC_BLK) mrbbc_blk_args(argv, blk);
+  else argv[0] = nil_value();
+  mv_store_counted(&argv[1], *item);
+  mark = gc_protect(&argv[1]);
+  gc_protect(&argv[0]);
+  mrbbc_yield(out, blk, argv, 1);
+  gc_unprotect(mark);
+  return mrbbc_unwinding();
+}
+
+typedef struct EnumTake {
+  MV *out;      /* the Array of the values so far (rooted by the caller) */
+  long n;       /* how many to take */
+  const MV *blk; /* take_while: the block (n is -1) */
+  const MV *target; /* include?: the value looked for */
+  int mode;     /* 0 take, 1 find, 2 take_while, 3 include?, 4 any?, 5 all? */
+  MV found;     /* find's value, rooted by the caller through out[1] */
+  int hit;
+} EnumTake;
+
+static int enum_take_fn(EnumWalk *w, const MV *item) {
+  EnumTake *t = w->ctx;
+  MV r = MRBBC_NIL_INIT;
+  MrbbcGCFrame frame;
+  int rc = 0;
+  mrbbc_gc_enter(&frame, &r, 1);
+  switch (t->mode) {
+    case 0:
+      mrbbc_ary_push(&t->out[0], item);
+      rc = ary_of(&t->out[0])->len >= t->n;
+      break;
+    case 1:
+    case 2:
+    case 4:
+    case 5:
+      if (enumobj_call_blk(&r, t->blk, item)) { rc = 2; break; }
+      if (t->mode == 2) {
+        if (mrbbc_truthy_ptr(&r)) mrbbc_ary_push(&t->out[0], item);
+        else { t->hit = 1; rc = 1; }
+      } else if (t->mode == 5) {
+        if (!mrbbc_truthy_ptr(&r)) { t->hit = 1; rc = 1; }
+      } else if (mrbbc_truthy_ptr(&r)) {
+        if (t->mode == 1) rc_fput(&t->out[1], *item);
+        t->hit = 1;
+        rc = 1;
+      }
+      break;
+    case 3: {
+      MV one = nil_value();
+      MrbbcGCFrame f2;
+      mrbbc_gc_enter(&f2, &one, 1);
+      mrbbc_ary_new(&one, 1);
+      mrbbc_ary_push(&one, item);
+      mrbbc_str_one(&r, &one, t->target, MRBBC_S_INCLUDE);
+      mrbbc_gc_leave(&f2);
+      if (mrbbc_unwinding()) { rc = 2; break; }
+      if (mrbbc_truthy_ptr(&r)) { t->hit = 1; rc = 1; }
+      break;
+    }
+  }
+  mrbbc_gc_leave(&frame);
+  return rc;
+}
+
+/* The values an Enumerator yields, stopped early: mode 0 the first n as an Array (n = 1 with one: the value or nil), 1 the
+ * first value the block finds (nil if none), 2 the values while the block is truthy, 3 include?(target), 4 any? and 5 all?
+ * with a block. dst gets the answer; the caller roots e. */
+static void enumobj_early(MV *dst, const MV *e, int mode, long n, const MV *blk, const MV *target, int one) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  EnumTake t;
+  EnumWalk w;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], new_ary_value(0));
+  rc_fput(&roots[1], nil_value());
+  t.out = roots;
+  t.n = n;
+  t.blk = blk;
+  t.target = target;
+  t.mode = mode;
+  t.hit = 0;
+  w.fn = enum_take_fn;
+  w.ctx = &t;
+  if (!(mode == 0 && n == 0)) enumobj_walk(&roots[2], e, &w);
+  if (!mrbbc_unwinding()) {
+    if (mode == 0 && one) rc_fput(dst, ary_of(&roots[0])->len > 0 ? ary_of(&roots[0])->items[0] : nil_value());
+    else if (mode == 1) rc_fput(dst, roots[1]);
+    else if (mode == 3 || mode == 4) rc_fput(dst, bool_value(t.hit));
+    else if (mode == 5) rc_fput(dst, bool_value(!t.hit));
+    else rc_fput(dst, roots[0]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+/* first(n) and take(n) of an Enumerator (the count checked as Array's): the producer stops after the n-th value */
+static void enumobj_take_n(MV *dst, const MV *e, const MV *count, const char *what) {
+  if (tag_of(count) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+  if (int_of(count) < 0) mrbbc_raise("ArgumentError", what[0] == 'f' ? "attempt to take negative size" : "attempt to take negative size");
+  enumobj_early(dst, e, 0, (long)int_of(count), NULL, NULL, 0);
+}
+
+/* ---- a builtin method as the producer: [1].to_enum(:each_slice, 2), each_with_index / with_index(off) / with_object(o) /
+ * each_slice(n) / each_cons(n) of an Enumerator, "abc".to_enum(:each_char), 3.to_enum(:times) ----
+ * The values come from the receiver (an Array, a Hash's pairs, a Range of Integers, a Set, a String's characters, bytes or
+ * lines, an Integer's times) or, for another Enumerator, from its own producer as they are made (enumobj_walk). */
+enum { EB_EACH, EB_EWI, EB_WI, EB_WO, EB_SLICE, EB_CONS };
+typedef struct EnumBi {
+  int kind;
+  const MV *blk;
+  long n;
+  int64_t off, idx;
+  MV *st; /* st[0] the slice or window, st[1] the object of with_object, st[2] the result of the block */
+} EnumBi;
+
+static int enumbi_kind(const char *key, long nargs) {
+  if (nargs == 0 && (strcmp(key, "each") == 0 || strcmp(key, "each_entry") == 0 || strcmp(key, "reverse_each") == 0 ||
+                     strcmp(key, "each_index") == 0 || strcmp(key, "each_char") == 0 || strcmp(key, "each_byte") == 0 ||
+                     strcmp(key, "each_line") == 0 || strcmp(key, "each_pair") == 0 || strcmp(key, "each_key") == 0 ||
+                     strcmp(key, "each_value") == 0 || strcmp(key, "times") == 0))
+    return EB_EACH;
+  if (nargs == 0 && strcmp(key, "each_with_index") == 0) return EB_EWI;
+  if (nargs <= 1 && strcmp(key, "with_index") == 0) return EB_WI;
+  if (nargs == 1 && (strcmp(key, "with_object") == 0 || strcmp(key, "each_with_object") == 0)) return EB_WO;
+  if (nargs == 1 && strcmp(key, "each_slice") == 0) return EB_SLICE;
+  if (nargs == 1 && strcmp(key, "each_cons") == 0) return EB_CONS;
+  return -1;
+}
+
+/* does the receiver have this builtin method as a producer (the method names above, on the receivers listed) */
+static int enumbi_known(const MV *recv, const char *key, long nargs) {
+  int kind = enumbi_kind(key, nargs);
+  if (kind < 0) return 0;
+  if (tag_of(recv) == MRBBC_STR) return strcmp(key, "each_char") == 0 || strcmp(key, "each_byte") == 0 || strcmp(key, "each_line") == 0;
+  if (tag_of(recv) == MRBBC_INT) return strcmp(key, "times") == 0;
+  if (strcmp(key, "each_char") == 0 || strcmp(key, "each_byte") == 0 || strcmp(key, "each_line") == 0 || strcmp(key, "times") == 0)
+    return 0;
+  if (strcmp(key, "each_key") == 0 || strcmp(key, "each_value") == 0 || strcmp(key, "each_pair") == 0) return tag_of(recv) == MRBBC_HASH;
+  if (strcmp(key, "each_index") == 0) return tag_of(recv) == MRBBC_ARY;
+  if (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_HASH || tag_of(recv) == MRBBC_RANGE || is_set(recv)) return 1;
+  return enumobj_value(recv) && strcmp(key, "reverse_each") != 0;
+}
+
+/* the values of a non-Enumerator receiver for the method, as a new Array */
+static void enumbi_elements(MV *dst, const MV *recv, const char *key) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], *recv);
+  if (tag_of(recv) == MRBBC_STR) {
+    if (strcmp(key, "each_char") == 0) mrbbc_send0(&roots[1], &roots[0], MRBBC_M_CHARS);
+    else if (strcmp(key, "each_byte") == 0) mrbbc_send0(&roots[1], &roots[0], MRBBC_M_BYTES);
+    else mrbbc_str_lines(&roots[1], &roots[0]);
+  } else if (tag_of(recv) == MRBBC_INT) {
+    rc_fput(&roots[1], new_ary_value(0));
+    for (i = 0; i < int_of(recv); i++) {
+      roots[2] = int_value(i);
+      mrbbc_ary_push(&roots[1], &roots[2]);
+    }
+  } else if (strcmp(key, "each_key") == 0 || strcmp(key, "each_value") == 0) {
+    int keys = strcmp(key, "each_key") == 0;
+    rc_fput(&roots[1], new_ary_value(0));
+    for (i = 0; i < hash_of(&roots[0])->len; i++) mrbbc_ary_push(&roots[1], keys ? &hash_of(&roots[0])->keys[i] : &hash_of(&roots[0])->vals[i]);
+  } else if (strcmp(key, "each_index") == 0) {
+    rc_fput(&roots[1], new_ary_value(0));
+    for (i = 0; i < ary_of(&roots[0])->len; i++) {
+      roots[2] = int_value(i);
+      mrbbc_ary_push(&roots[1], &roots[2]);
+    }
+  } else {
+    rc_fput(&roots[1], new_ary_value(0));
+    rc_fput(&roots[2], enum_elements(&roots[0], key));
+    if (strcmp(key, "reverse_each") == 0) {
+      for (i = ary_of(&roots[2])->len - 1; i >= 0; i--) mrbbc_ary_push(&roots[1], &ary_of(&roots[2])->items[i]);
+    } else {
+      for (i = 0; i < ary_of(&roots[2])->len; i++) mrbbc_ary_push(&roots[1], &ary_of(&roots[2])->items[i]);
+    }
+  }
+  rc_fput(dst, roots[1]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* the block called with one or two values (argc 1 or 2); its value in out. Answers whether an exit is pending. */
+static int enumbi_call(MV *out, const MV *blk, const MV *a, const MV *b, int argc) {
+  MV r[4];
+  MrbbcGCFrame frame;
+  int pending;
+  mrbbc_gc_enter(&frame, r, 4);
+  r[0] = nil_value();
+  rc_fput(&r[1], *a);
+  rc_fput(&r[2], argc > 1 ? *b : nil_value());
+  r[3] = nil_value();
+  mrbbc_yield(&r[3], blk, r, argc);
+  pending = mrbbc_unwinding();
+  if (!pending) rc_fput(out, r[3]);
+  mrbbc_gc_leave(&frame);
+  return pending;
+}
+
+/* one value of the producer to the block, as the method hands it over: 0 go on, 2 an exit is pending */
+static int enumbi_emit(EnumBi *b, const MV *item) {
+  MV count;
+  switch (b->kind) {
+    case EB_EACH:
+      return enumbi_call(&b->st[2], b->blk, item, NULL, 1) ? 2 : 0;
+    case EB_EWI:
+    case EB_WI:
+      count = int_value(b->off + b->idx++);
+      return enumbi_call(&b->st[2], b->blk, item, &count, 2) ? 2 : 0;
+    case EB_WO:
+      return enumbi_call(&b->st[2], b->blk, item, &b->st[1], 2) ? 2 : 0;
+    case EB_SLICE:
+      mrbbc_ary_push(&b->st[0], item);
+      if (ary_of(&b->st[0])->len >= b->n) {
+        MV slice = b->st[0];
+        int pending;
+        rc_fput(&b->st[3], slice);
+        mrbbc_ary_new(&b->st[0], 0);
+        pending = enumbi_call(&b->st[2], b->blk, &b->st[3], NULL, 1);
+        return pending ? 2 : 0;
+      }
+      return 0;
+    case EB_CONS:
+      mrbbc_ary_push(&b->st[0], item);
+      if (ary_of(&b->st[0])->len > b->n) {
+        MAry *a = ary_of(&b->st[0]);
+        long k;
+        for (k = 1; k < a->len; k++) rc_set_item(&a->items[k - 1], a->items[k]);
+        a->len--;
+      }
+      if (ary_of(&b->st[0])->len == b->n) {
+        long k;
+        MV win = nil_value();
+        MrbbcGCFrame f2;
+        int pending;
+        mrbbc_gc_enter(&f2, &win, 1);
+        mrbbc_ary_new(&win, b->n);
+        for (k = 0; k < ary_of(&b->st[0])->len; k++) mrbbc_ary_push(&win, &ary_of(&b->st[0])->items[k]);
+        pending = enumbi_call(&b->st[2], b->blk, &win, NULL, 1);
+        mrbbc_gc_leave(&f2);
+        return pending ? 2 : 0;
+      }
+      return 0;
+  }
+  return 0;
+}
+
+static int enumbi_walk_fn(EnumWalk *w, const MV *item) { return enumbi_emit(w->ctx, item); }
+
+/* recv.key(*args) { block }, for a known builtin producer (enumbi_known). dst is the method's value. */
+static void enumbi_run(MV *dst, const MV *recv, const char *key, const MV *args, long nargs, const MV *blk) {
+  MV roots[8];
+  MrbbcGCFrame frame;
+  EnumBi b;
+  int kind = enumbi_kind(key, nargs);
+  long i;
+  mrbbc_gc_enter(&frame, roots, 8);
+  rc_fput(&roots[0], *recv);
+  rc_fput(&roots[1], new_ary_value(0));          /* st[0] */
+  rc_fput(&roots[2], nargs > 0 ? args[0] : nil_value()); /* st[1] the object */
+  rc_fput(&roots[3], nil_value());               /* st[2] */
+  rc_fput(&roots[4], nil_value());               /* st[3] */
+  rc_fput(&roots[5], nil_value());
+  b.kind = kind;
+  b.blk = blk;
+  b.n = 0;
+  b.off = 0;
+  b.idx = 0;
+  b.st = &roots[1];
+  if (kind == EB_SLICE || kind == EB_CONS) {
+    if (tag_of(&args[0]) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+    b.n = (long)int_of(&args[0]);
+    if (b.n <= 0) mrbbc_raise("ArgumentError", kind == EB_SLICE ? "invalid slice size" : "invalid size");
+  }
+  if (kind == EB_WI && nargs == 1 && tag_of(&args[0]) != MRBBC_NIL) {
+    if (tag_of(&args[0]) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+    b.off = int_of(&args[0]);
+  }
+  if (enumobj_value(&roots[0])) {
+    EnumWalk w;
+    w.fn = enumbi_walk_fn;
+    w.ctx = &b;
+    enumobj_walk(&roots[5], &roots[0], &w);
+  } else {
+    enumbi_elements(&roots[5], &roots[0], key);
+    rc_fput(&roots[6], roots[5]);
+    for (i = 0; i < ary_of(&roots[6])->len; i++) {
+      MV item = ary_of(&roots[6])->items[i];
+      MV rooted = nil_value();
+      MrbbcGCFrame f2;
+      int rc;
+      mrbbc_gc_enter(&f2, &rooted, 1);
+      rc_fput(&rooted, item);
+      rc = enumbi_emit(&b, &rooted);
+      mrbbc_gc_leave(&f2);
+      if (rc) break;
+    }
+    rc_fput(&roots[5], roots[0]);
+  }
+  if (!mrbbc_unwinding() && kind == EB_SLICE && ary_of(&roots[1])->len > 0) {
+    rc_fput(&roots[4], roots[1]);
+    enumbi_call(&roots[3], blk, &roots[4], NULL, 1);
+  }
+  if (!mrbbc_unwinding()) {
+    if (kind == EB_WO) rc_fput(dst, roots[2]);
+    else rc_fput(dst, roots[5]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+/* a new Enumerator over e's method (each_with_index, with_index(off), with_object(o), each_slice(n), each_cons(n)): another
+ * object that runs it when consumed */
+static void enumobj_derive(MV *dst, const MV *e, const char *name, const MV *args, long nargs) {
+  MV loc[18];
+  MrbbcGCFrame frame;
+  long k;
+  mrbbc_gc_enter(&frame, loc, 18);
+  rc_fput(&loc[0], *e);
+  loc[1] = sym_value(intern(name));
+  for (k = 0; k < nargs; k++) rc_fput(&loc[2 + k], args[k]);
+  enumobj_new(&loc[17], loc, nargs + 1);
+  rc_fput(dst, loc[17]);
+  mrbbc_gc_leave(&frame);
+}
+
 /* the zero-argument methods of an Enumerator the runtime object answers (each and map are mrbbc_iter's): next steps through the
  * values (collected at the first call), size is nil and count the number of values, the Enumerable ones of Array's run on them */
 static int enumobj_send0(MV *dst, const MV *recv, int m) {
   MV roots[4];
   MrbbcGCFrame frame;
-  if (m == MRBBC_M_SUCC) {
-    long pos;
+  if (m == MRBBC_M_SUCC || m == MRBBC_M_PEEK) {
+    /* external iteration: the producer runs in a Fiber, one value at a time (enumobj_next) */
     mrbbc_gc_enter(&frame, roots, 4);
     rc_fput(&roots[0], *recv);
-    mrbbc_getiv(&roots[1], &roots[0], "buf");
-    if (tag_of(&roots[1]) != MRBBC_ARY) {
-      enumobj_collect(&roots[1], &roots[0]);
-      if (mrbbc_unwinding()) {
-        mrbbc_gc_leave(&frame);
-        return 1;
-      }
-      mrbbc_setiv(&roots[0], "buf", &roots[1]);
-    }
-    mrbbc_getiv(&roots[2], &roots[0], "pos");
-    pos = (long)int_of(&roots[2]);
-    if (pos >= ary_of(&roots[1])->len) {
-      mrbbc_gc_leave(&frame);
-      mrbbc_raise("StopIteration", "iteration reached an end");
-      return 1;
-    }
-    roots[3] = int_value(pos + 1);
-    mrbbc_setiv(&roots[0], "pos", &roots[3]);
-    rc_fput(dst, ary_of(&roots[1])->items[pos]);
+    enumobj_next(&roots[1], &roots[0], m == MRBBC_M_PEEK);
+    if (!mrbbc_unwinding()) rc_fput(dst, roots[1]);
+    mrbbc_gc_leave(&frame);
+    return 1;
+  }
+  if (m == MRBBC_M_REWIND) {
+    enumobj_rewind(recv);
+    rc_fput(dst, *recv);
+    return 1;
+  }
+  if (m == MRBBC_M_FIRST) {
+    mrbbc_gc_enter(&frame, roots, 4);
+    rc_fput(&roots[0], *recv);
+    enumobj_early(&roots[1], &roots[0], 0, 1, NULL, NULL, 1);
+    if (!mrbbc_unwinding()) rc_fput(dst, roots[1]);
     mrbbc_gc_leave(&frame);
     return 1;
   }
@@ -19203,7 +19587,7 @@ static int enumobj_send0(MV *dst, const MV *recv, int m) {
     rc_fput(dst, nil_value());
     return 1;
   }
-  if (m != MRBBC_M_TO_A && m != MRBBC_M_COUNT && m != MRBBC_M_FIRST && m != MRBBC_M_MIN && m != MRBBC_M_MAX &&
+  if (m != MRBBC_M_TO_A && m != MRBBC_M_COUNT && m != MRBBC_M_MIN && m != MRBBC_M_MAX &&
       m != MRBBC_M_MINMAX && m != MRBBC_M_SORT && m != MRBBC_M_SUM && m != MRBBC_M_TALLY && m != MRBBC_M_UNIQ)
     return 0;
   mrbbc_gc_enter(&frame, roots, 4);
@@ -19240,7 +19624,7 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
   }
   if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
   id = user_method(&argv[0], key, n);
-  if (id < 0 && !(argc == 2 && tag_of(&argv[0]) == MRBBC_STR && strcmp(key, "scan") == 0)) {
+  if (id < 0 && !(argc == 2 && tag_of(&argv[0]) == MRBBC_STR && strcmp(key, "scan") == 0) && !enumbi_known(&argv[0], key, n)) {
     char msg[320];
     snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object, or a String's scan)", key);
     mrbbc_raise("NotImplementedError", msg);
@@ -19270,6 +19654,10 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
     return;
   }
   id = user_method(&argv[0], key, n);
+  if (id < 0 && enumbi_known(&argv[0], key, n)) {
+    enumbi_run(ret, &argv[0], key, &argv[2], n, blk);
+    return;
+  }
   if (id < 0) {
     char msg[320];
     snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object)", key);
@@ -20076,6 +20464,18 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
       mrbbc_gc_leave(&ef);
       return;
     }
+    if ((method == MRBBC_I_FIND || method == MRBBC_I_DETECT || method == MRBBC_I_TAKE_WHILE || method == MRBBC_I_ANY ||
+         method == MRBBC_I_ALL) && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
+      /* the producer stops at the first value that decides these (an endless one too) */
+      MV er[1];
+      MrbbcGCFrame ef;
+      mrbbc_gc_enter(&ef, er, 1);
+      rc_fput(&er[0], *recv);
+      enumobj_early(dst, &er[0], method == MRBBC_I_TAKE_WHILE ? 2 : method == MRBBC_I_ANY ? 4 : method == MRBBC_I_ALL ? 5 : 1,
+                    0, blk, NULL, 0);
+      mrbbc_gc_leave(&ef);
+      return;
+    }
     SET_AS_ARRAY(recv, 0, mrbbc_iter(dst, set_ary_, blk, method));
     return;
   }
@@ -20591,6 +20991,17 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk) {
   MrbbcGCFrame frame;
   long i;
   iter_block_check(blk);
+  if (enumobj_value(recv)) {
+    /* the producer's values reach the block as they are made */
+    MV er[2];
+    MrbbcGCFrame ef;
+    mrbbc_gc_enter(&ef, er, 2);
+    rc_fput(&er[0], *recv);
+    enumbi_run(&er[1], &er[0], "each_with_index", NULL, 0, blk);
+    if (!mrbbc_unwinding()) rc_fput(dst, er[0]);
+    mrbbc_gc_leave(&ef);
+    return;
+  }
   if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 1, mrbbc_each_with_index(dst, set_ary_, blk));
     return;
@@ -22500,6 +22911,10 @@ void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count) {
     lazy_force(dst, recv, (long)int_of(count), NULL, 0);
     return;
   }
+  if (enumobj_value(recv)) {
+    enumobj_take_n(dst, recv, count, "first");
+    return;
+  }
   if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_first(dst, set_ary_, count));
     return;
@@ -22994,6 +23409,15 @@ void mrbbc_ary_each_with_index(MV *dst, const MV *recv) {
   MV roots[4];
   MrbbcGCFrame frame;
   long i;
+  if (lazy_value(recv)) {
+    MV nil = nil_value();
+    lazy_add(dst, recv, LZ_WITH_INDEX, &nil);
+    return;
+  }
+  if (enumobj_value(recv)) {
+    enumobj_derive(dst, recv, "each_with_index", NULL, 0);
+    return;
+  }
   if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_each_with_index(dst, set_ary_));
     return;
@@ -30356,6 +30780,93 @@ static void fiber_current(MV *dst) {
   else fiber_make(dst, NULL);
 }
 
+/* ---- the external iteration of a to_enum Enumerator (next, peek, rewind) ----
+ * The producer runs in a Fiber (kept in the Enumerator's "fib"): each next resumes it, and the block it is given yields the
+ * value out (Fiber.yield). Its end is the fiber's: the producer's value is kept in "fin" and raised as StopIteration, now and
+ * on every next after it. "pk" holds a peeked value (an Array of one) until the next consumes it. rewind drops all three. */
+static void enum_fiber_yield_cfun(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed) {
+  MV loc[16];
+  long k;
+  (void)blk, (void)passed;
+  set_obj(&loc[0], MRBBC_CLS, builtin_cls(BC_FIBER));
+  for (k = 1; k <= argc && k < 16; k++) loc[k] = argv[k];
+  mrbbc_fiber_yield(ret, loc, argc);
+}
+
+static void enum_fiber_body_cfun(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  (void)argv, (void)argc, (void)passed;
+  mrbbc_gc_enter(&frame, roots, 4);
+  rc_fput(&roots[0], clo_of(blk)->cdata);
+  mrbbc_getiv(&roots[1], &roots[0], "argv");
+  roots[3] = nil_value();
+  mrbbc_cblock(&roots[2], enum_fiber_yield_cfun, &roots[3], 0);
+  roots[3] = nil_value();
+  mrbbc_enum_each(&roots[3], ary_of(&roots[1])->items, ary_of(&roots[1])->len - 1, &roots[2]);
+  if (!mrbbc_unwinding()) rc_fput(ret, roots[3]);
+  mrbbc_gc_leave(&frame);
+}
+
+static void enumobj_rewind(const MV *e) {
+  MV nil = nil_value();
+  mrbbc_setiv(e, "fib", &nil);
+  mrbbc_setiv(e, "pk", &nil);
+  mrbbc_setiv(e, "fin", &nil);
+}
+
+static void enumobj_next(MV *dst, const MV *e, int peek) {
+  MV roots[5];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 5);
+  rc_fput(&roots[0], *e);
+  mrbbc_getiv(&roots[1], &roots[0], "pk");
+  if (tag_of(&roots[1]) == MRBBC_ARY) {
+    rc_fput(&roots[2], ary_of(&roots[1])->items[0]);
+    if (!peek) {
+      MV nil = nil_value();
+      mrbbc_setiv(&roots[0], "pk", &nil);
+    }
+    rc_fput(dst, roots[2]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  mrbbc_getiv(&roots[1], &roots[0], "fin");
+  if (tag_of(&roots[1]) != MRBBC_ARY) {
+    mrbbc_getiv(&roots[1], &roots[0], "fib");
+    if (tag_of(&roots[1]) == MRBBC_NIL) {
+      mrbbc_cblock(&roots[2], enum_fiber_body_cfun, &roots[0], 0);
+      fiber_new(&roots[1], &roots[2]);
+      mrbbc_setiv(&roots[0], "fib", &roots[1]);
+    }
+    roots[3] = roots[1];
+    mrbbc_fiber_resume(&roots[2], &roots[3], 0);
+    if (mrbbc_unwinding()) {
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    if (fiber_ctx(fiber_of(&roots[1], "resume"))->state != FIBER_TERMINATED) {
+      if (peek) {
+        mrbbc_ary_new(&roots[3], 1);
+        mrbbc_ary_push(&roots[3], &roots[2]);
+        mrbbc_setiv(&roots[0], "pk", &roots[3]);
+      }
+      rc_fput(dst, roots[2]);
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    mrbbc_ary_new(&roots[3], 1);
+    mrbbc_ary_push(&roots[3], &roots[2]);
+    mrbbc_setiv(&roots[0], "fin", &roots[3]);
+    {
+      MV nil = nil_value();
+      mrbbc_setiv(&roots[0], "fib", &nil);
+    }
+  }
+  mrbbc_gc_leave(&frame);
+  mrbbc_raise("StopIteration", "iteration reached an end");
+}
+
 /* ---- accessors for the mruby compatibility header (mruby_compat/mruby.h) ---- */
 long mrbbc_sym_index(const MV *v) { return sym_index(v); }
 const char *mrbbc_sym_name(long index) { return SYM_NAME(index); }
@@ -30674,6 +31185,20 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       rc_fput(dst, out);
       return;
     }
+    case MRBBC_M_EACH:
+      /* each without a block: an Enumerator is itself; an Array, a Hash's pairs, a Range's values and a Set's elements stand
+       * for their Enumerator as the Array of them */
+      if (enumobj_value(recv) || lazy_value(recv) || tag_of(recv) == MRBBC_ARY) {
+        rc_fput(dst, *recv);
+        return;
+      }
+      if (tag_of(recv) != MRBBC_HASH && tag_of(recv) != MRBBC_RANGE && !is_set(recv)) no_method("each", recv);
+      rc_fput(dst, enum_elements(recv, "each"));
+      return;
+    case MRBBC_M_PEEK:
+      no_method("peek", recv);
+    case MRBBC_M_REWIND:
+      no_method("rewind", recv);
     case MRBBC_M_TO_R:
       rat_to_r(dst, recv, 1);
       return;
@@ -30958,6 +31483,14 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
 #endif
   char msg[160];
   long i, n;
+  if (enumobj_value(recv) && which == MRBBC_S1_TAKE) {
+    enumobj_take_n(dst, recv, arg, "take");
+    return;
+  }
+  if (enumobj_value(recv) && (which == MRBBC_S1_EACH_SLICE || which == MRBBC_S1_EACH_CONS)) {
+    enumobj_derive(dst, recv, which == MRBBC_S1_EACH_SLICE ? "each_slice" : "each_cons", arg, 1);
+    return;
+  }
   if ((is_set(recv) || enumobj_value(recv)) && (which == MRBBC_S1_COUNT || which == MRBBC_S1_TAKE || which == MRBBC_S1_EACH_SLICE)) {
     /* Enumerable's count(x), take(n) and each_slice(n) */
     SET_AS_ARRAY(recv, 0, mrbbc_send1_more(dst, set_ary_, arg, which));
@@ -33893,6 +34426,14 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   MrbbcGCFrame frame;
   long i, n;
   int stop = 0;
+  if (enumobj_value(recv) && (which == MRBBC_B_EACH_SLICE || which == MRBBC_B_EACH_CONS) && nargs == 1 && tag_of(blk) == MRBBC_BLK) {
+    mrbbc_gc_enter(&frame, roots, 2);
+    rc_fput(&roots[0], *recv);
+    enumbi_run(&roots[1], &roots[0], which == MRBBC_B_EACH_SLICE ? "each_slice" : "each_cons", args, 1, blk);
+    if (!mrbbc_unwinding()) rc_fput(dst, roots[0]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (which == MRBBC_B_EACH_LINE) {
     mrbbc_each_line(dst, recv, blk, NULL, 0, NULL, 0);
     return;
@@ -35122,6 +35663,37 @@ void mrbbc_with_index(MV *dst, const MV *recv, const MV *blk, const MV *offset, 
     }
     off = int_of(offset);
   }
+  if (kind == MRBBC_WI_EACH && (enumobj_value(recv) || tag_of(blk) == MRBBC_NIL)) {
+    /* Enumerator#with_index(offset): an Enumerator's streams the producer into the block, without a block it is another
+     * Enumerator (a Lazy gets a stage; an Array stands for its Enumerator: the Array of [value, index] pairs) */
+    mrbbc_gc_enter(&frame, r, 4);
+    rc_fput(&r[0], *recv);
+    rc_fput(&r[1], *offset);
+    if (lazy_value(&r[0]) && tag_of(blk) == MRBBC_NIL) {
+      lazy_add(dst, &r[0], LZ_WITH_INDEX, &r[1]);
+    } else if (enumobj_value(&r[0]) && tag_of(blk) == MRBBC_NIL) {
+      enumobj_derive(dst, &r[0], "with_index", &r[1], tag_of(&r[1]) == MRBBC_NIL ? 0 : 1);
+    } else if (enumobj_value(&r[0])) {
+      enumbi_run(&r[2], &r[0], "with_index", &r[1], tag_of(&r[1]) == MRBBC_NIL ? 0 : 1, blk);
+      if (!mrbbc_unwinding()) rc_fput(dst, r[2]);
+    } else {
+      rc_fput(&r[2], enum_elements(&r[0], "with_index"));
+      rc_fput(&r[3], new_ary_value(0));
+      for (i = 0; i < ary_of(&r[2])->len; i++) {
+        MV pair = nil_value(), n = int_value(off + i);
+        MrbbcGCFrame pf;
+        mrbbc_gc_enter(&pf, &pair, 1);
+        mrbbc_ary_new(&pair, 2);
+        mrbbc_ary_push(&pair, &ary_of(&r[2])->items[i]);
+        mrbbc_ary_push(&pair, &n);
+        mrbbc_ary_push(&r[3], &pair);
+        mrbbc_gc_leave(&pf);
+      }
+      rc_fput(dst, r[3]);
+    }
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   iter_block_check(blk);
   mrbbc_gc_enter(&frame, r, 9);
   rc_fput(&r[0], *recv);
@@ -35179,6 +35751,34 @@ void mrbbc_with_object(MV *dst, const MV *recv, const MV *obj, const MV *blk) {
   MV r[8];
   MrbbcGCFrame frame;
   long i;
+  if (enumobj_value(recv)) {
+    mrbbc_gc_enter(&frame, r, 3);
+    rc_fput(&r[0], *recv);
+    rc_fput(&r[1], *obj);
+    if (tag_of(blk) == MRBBC_NIL) {
+      enumobj_derive(dst, &r[0], "with_object", &r[1], 1);
+    } else {
+      enumbi_run(&r[2], &r[0], "with_object", &r[1], 1, blk);
+      if (!mrbbc_unwinding()) rc_fput(dst, r[2]);
+    }
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  if (tag_of(blk) == MRBBC_NIL) {
+    /* an Array stands for its Enumerator: the pairs [value, obj] */
+    mrbbc_gc_enter(&frame, r, 4);
+    rc_fput(&r[0], enum_elements(recv, "with_object"));
+    rc_fput(&r[1], new_ary_value(0));
+    for (i = 0; i < ary_of(&r[0])->len; i++) {
+      mrbbc_ary_new(&r[2], 2);
+      mrbbc_ary_push(&r[2], &ary_of(&r[0])->items[i]);
+      mrbbc_ary_push(&r[2], obj);
+      mrbbc_ary_push(&r[1], &r[2]);
+    }
+    rc_fput(dst, r[1]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   iter_block_check(blk);
   mrbbc_gc_enter(&frame, r, 8);
   rc_fput(&r[0], *recv);

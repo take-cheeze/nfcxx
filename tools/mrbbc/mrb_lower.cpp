@@ -76,7 +76,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMHash = 68, kMEachIndex = 69, kMBitLength = 70, kMSplit = 71, kMAncestors = 72, kMHashInvert = 73, kMUniqBang = 74,
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
     kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89, kMTimesAry = 90,
-    kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96;
+    kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96, kMPeek = 97, kMRewind = 98, kMEach = 99;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
@@ -3398,7 +3398,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "positive?") code = kMPositiveP;
   else if (name == "negative?") code = kMNegativeP;
   else if (name == "nonzero?") code = kMNonzeroP;
-  else if (name == "to_a") code = kMToA;
+  else if (name == "to_a" || name == "entries") code = kMToA;
   else if (name == "valid_encoding?") code = kMValidEncoding;
   else if (name == "ascii_only?") code = kMAsciiOnly;
   else if (name == "succ" || name == "next") code = kMSucc;
@@ -3454,6 +3454,9 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "to_r") code = kMToR;
   else if (name == "numerator") code = kMNumerator;
   else if (name == "denominator") code = kMDenominator;
+  else if (name == "peek") code = kMPeek;       // Enumerator#peek (to_enum's object)
+  else if (name == "rewind") code = kMRewind;   // Enumerator#rewind
+  else if (name == "each") code = kMEach;       // each without a block: the Enumerator (an Array stands for it)
   else return false;
   return true;
 }
@@ -9711,7 +9714,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a block decides the result of these (max, min, sort, uniq, count; chars and bytes yield), so a call with one is not
   // the zero-argument builtin: it is lowered by its block form below, or refused
   const bool blk_matters = name == "max" || name == "min" || name == "minmax" || name == "sort" || name == "uniq" || name == "count" ||
-                           name == "chars" || name == "bytes" || name == "each_index" || name == "split" || name == "uniq!" || name == "sum";
+                           name == "chars" || name == "bytes" || name == "each_index" || name == "split" || name == "uniq!" || name == "sum" ||
+                           name == "each";
   const bool zero = n == 0 && (k == 0 || first_kw) && zero_arg_method(name, code) && (!blk_matters || !has_blk);
   const bool binary = !has_blk && n == 1 && k == 0 && binary_method(name, op);
   const bool append = !has_blk && n == 1 && k == 0 && name == "<<";
@@ -9805,8 +9809,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (wi != sh.with_index_sites.end()) wi_kind = wi->second;
   }
   const bool each_with_index = has_blk && n == 0 && k == 0 && name == "each_with_index" && wi_kind < 0;
-  const bool with_index_enum = has_blk && k == 0 && n <= 1 && name == "with_index" && wi_kind < 0;
-  const bool with_object = has_blk && k == 0 && n == 1 && name == "with_object";
+  // (without a block too: an Enumerator's with_index(offset) / with_object(obj) is another Enumerator, mrbbc_with_index's nil block)
+  const bool with_index_enum = k == 0 && n <= 1 && name == "with_index" && wi_kind < 0 && (has_blk || !dispatch);
+  const bool with_object = k == 0 && n == 1 && name == "with_object" && (has_blk || !dispatch);
   // key? of a Hash with its key (mrbbc_hash_has_key)
   const bool has_key = !has_blk && n == 1 && k == 0 && name == "key?";
   // Zero-argument new with a block dispatches by class at runtime.
@@ -10491,12 +10496,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // recv.map.with_index(offset) { |x, i| } and Enumerator#with_index(offset) { |x, i| }: offset is R[a+1] (nil when none)
     const int kind = wi_kind >= 0 ? wi_kind : 1;  // MRBBC_WI_EACH
     const std::string off = n == 1 ? c.reg(a + 1) : nil_block(c, "wioff" + pc);
-    c.line("(eval (call void &\"mrbbc_with_index\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " + off +
-           " (const int " + num(kind) + ")))");
-    emit_block_site(c, c.reg(a), in.pc + in.len);
+    c.line("(eval (call void &\"mrbbc_with_index\" " + c.reg(a) + " " + c.reg(a) + " " +
+           (has_blk ? c.reg(blk_reg) : nil_block(c, "wiblk" + pc)) + " " + off + " (const int " + num(kind) + ")))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (with_object) {
-    c.line("(eval (call void &\"mrbbc_with_object\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(blk_reg) + "))");
-    emit_block_site(c, c.reg(a), in.pc + in.len);
+    c.line("(eval (call void &\"mrbbc_with_object\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
+           (has_blk ? c.reg(blk_reg) : nil_block(c, "woblk" + pc)) + "))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (iterate) {
     const int method = (name == "map" || name == "collect") ? 0 : name == "find" ? 1 : name == "each" ? 2 : name == "reject" ? 3 : name == "map!" ? 4 :
                        name == "filter" ? 5 : name == "flat_map" ? 6 : name == "filter_map" ? 7 : name == "each_byte" ? 8 : name == "each_char" ? 10 : name == "any?" ? 12 :
