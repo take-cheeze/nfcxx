@@ -99,14 +99,14 @@ module Beambc
       end
       tail << "static BcFunc #{@p}funcs[] = {"
       funcs.each do |idx, f, nres|
-        tail << "    {#{cstr(bf.atom_name(f[:name]))}, #{f[:arity]}, #{@p}e#{idx}, #{nres + 1}, #{@p}sf#{idx}, #{@p}sa#{idx}, &#{@p}att[#{idx}], &#{@p}mfa[#{idx}]},"
+        tail << "    {#{cstr(bf.atom_name(f[:name]))}, #{f[:arity]}, #{@p}e#{idx}, #{nres + 1}, #{@p}sf#{idx}, #{@p}sa#{idx}, &#{@p}att[#{idx}], &#{@p}mfa[#{idx}], 0},"
       end
-      tail << "    {0, 0, 0, 0, 0, 0, 0, 0}};"
+      tail << "    {0, 0, 0, 0, 0, 0, 0, 0, 0}};"
       pos = {}
       funcs.each_with_index { |(idx, _f, _n), i| pos[idx] = i }
       cs = @catches.select { |ci, _| pos[ci] }.map { |ci, k| "{#{pos[ci]}, #{k}}" }
       tail << "static const BcCatch #{@p}catches[] = {#{cs.empty? ? '{0, 0}' : cs.join(', ')}};"
-      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{bf.funs.size}, #{@p}funs, #{@p}fe, #{cs.size}, #{@p}catches, #{@p}catch, #{all_lits.size}, #{@p}lits, #{@p}lit, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
+      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{bf.funs.size}, #{@p}funs, #{@p}fe, #{cs.size}, #{@p}catches, #{@p}catch, #{all_lits.size}, #{@p}lits, #{@p}lit, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs, 0};"
       (head + decl + out + tail).join("\n") + "\n"
     end
 
@@ -225,7 +225,7 @@ module Beambc
       code << "L#{fi}:; c_p->freason = EXC_FUNCTION_CLAUSE; c_p->current = #{@p}mfa[#{idx}]; BC_MARK(E, #{errstub}); c_p->stop = E; return THE_NON_VALUE;" if used_labels[fi]
       code << "    c_p->freason = EXC_FUNCTION_CLAUSE; BC_MARK(E, #{errstub}); c_p->stop = E; return THE_NON_VALUE; /* fell off the end */"
       code << "}"
-      code << "static Eterm #{@p}e#{idx}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, 0, 0); }"
+      code << "static Eterm #{@p}e#{idx}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, 0, bc_tls_depth); }"
       (1..@nres).each { |k| code << "static Eterm #{@p}e#{idx}_r#{k}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, #{k}, 0); }" }
       [code.join("\n"), @nres]
     end
@@ -294,6 +294,24 @@ module Beambc
        "  reg[0] = r; E = c_p->stop; E[0] = NIL; goto R#{k}; }"]
     end
 
+    # A call through an export (or a fun's code address): a C call when the target is a native entry, else the trap.
+    def native_call(addr, arity, k)
+      ["{ ErtsCodePtr a = #{addr};",
+       "  if (bc_native(a) && depth < BC_MAX_DEPTH && c_p->fcalls > 0) {",
+       "    Eterm r; c_p->fcalls--; c_p->stop = E; r = bc_native_call(c_p, reg, a, depth + 1);",
+       "    if (is_non_value(r)) return r;",
+       "    reg[0] = r; E = c_p->stop; E[0] = NIL; goto R#{k}; }",
+       "  #{trap('a', arity)} }",
+       "R#{k}:;"]
+    end
+
+    def native_tail(addr, arity)
+      ["{ ErtsCodePtr a = #{addr};",
+       "  if (bc_native(a) && depth < BC_MAX_DEPTH && c_p->fcalls > 0) {",
+       "    c_p->fcalls--; c_p->stop = E; return bc_native_call(c_p, reg, a, depth + 1); }",
+       "  #{trap('a', arity)} }"]
+    end
+
     def direct_tail(l, arity)
       gi = direct_target(l) or return []
       if gi == @self
@@ -349,11 +367,11 @@ module Beambc
         direct_call(ops[1], num(ops[0]), k) + [trap(local_target(ops[1]), num(ops[0])), "R#{k}:;"]
       when "call_ext"
         k = resume_point
-        ["E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];", trap(ext_target(ops[1]), num(ops[0])), "R#{k}:;"]
+        ["E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];"] + native_call(ext_target(ops[1]), num(ops[0]), k)
       when "call_only" then direct_tail(ops[1], num(ops[0])) + [trap(local_target(ops[1]), num(ops[0]))]
-      when "call_ext_only" then [trap(ext_target(ops[1]), num(ops[0]))]
+      when "call_ext_only" then native_tail(ext_target(ops[1]), num(ops[0]))
       when "call_last" then ["E += #{num(ops[2]) + 1};"] + direct_tail(ops[1], num(ops[0])) + [trap(local_target(ops[1]), num(ops[0]))]
-      when "call_ext_last" then ["E += #{num(ops[2]) + 1};", trap(ext_target(ops[1]), num(ops[0]))]
+      when "call_ext_last" then ["E += #{num(ops[2]) + 1};"] + native_tail(ext_target(ops[1]), num(ops[0]))
 
       # the stack frame and the heap
       when "allocate" then ["E = bc_allocate(c_p, reg, E, #{num(ops[0])}, 0, #{num(ops[1])});"]
@@ -403,9 +421,12 @@ module Beambc
       # funs
       when "is_function" then ["if (!is_any_fun(#{val(ops[1])})) #{fail_to(ops[0])}"]
       when "is_function2"
-        raise Unsupported, "is_function2 with a register arity" unless %i[u i].include?(ops[2][0])
-
-        ["if (!is_function2(#{val(ops[1])}, #{ops[2][1]})) #{fail_to(ops[0])}"]
+        if %i[u i].include?(ops[2][0])
+          ["if (!is_function2(#{val(ops[1])}, #{ops[2][1]})) #{fail_to(ops[0])}"]
+        else
+          # the arity is a term (a register): erl_is_function answers true, false, or badarg for one that is not a small integer
+          ["{ Eterm r; c_p->stop = E; r = erl_is_function(c_p, #{val(ops[1])}, #{val(ops[2])}); E = c_p->stop; if (r != am_true) #{fail_to(ops[0])} }"]
+        end
       when "make_fun3"
         i = num(ops[0])
         fe = @bf.funs.fetch(i)
@@ -432,6 +453,10 @@ module Beambc
                "{ ErtsCodePtr next; Uint nf = is_any_fun(reg[#{arity}]) ? fun_num_free((ErlFunThing *) fun_val(reg[#{arity}])) : 0; /* call_fun puts the environment over reg[#{arity}], the fun itself */",
                "  c_p->stop = E; next = call_fun(c_p, #{arity}, reg, THE_NON_VALUE); E = c_p->stop;",
                "  if (next == NULL) { c_p->stop = E; return THE_NON_VALUE; }",
+               "  if (bc_native(next) && depth < BC_MAX_DEPTH && c_p->fcalls > 0) {",
+               "    Eterm r; c_p->fcalls--; c_p->stop = E; r = bc_native_call(c_p, reg, next, depth + 1);",
+               "    if (is_non_value(r)) return r;",
+               "    reg[0] = r; E = c_p->stop; E[0] = NIL; goto R#{k}; }",
                "  c_p->stop = E; c_p->i = next; c_p->arity = #{arity} + nf; c_p->freason = TRAP; return THE_NON_VALUE; }",
                "R#{k}:;"]
 
