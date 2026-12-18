@@ -112,10 +112,12 @@ static inline int nfcx_native_call_cxx(mrb_func_t fn, mrb_value self, mrb_value 
 #endif
 
 /* the runtime's hook: runs the native method id (0 when id is not one of ours). argv[0] is self, argv[1..argc] the arguments. */
+/* a native call's self, arguments and block stay on the stack up to this many, without a heap block per call */
+#define NFCX_LOCAL_ARGS 6
 static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc) {
   int k = id - MRBBC_NATIVE_ID_BASE;
   nfcx_frame f;
-  MV *buf;
+  MV *buf, local[NFCX_LOCAL_ARGS];
   MrbbcGCFrame gc;
   mrb_value r;
   const nfcx_native *e;
@@ -132,7 +134,7 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   }
   /* the call's values live in a buffer the collector scans while the method runs: self, the arguments, then the block. The
    * buffer is filled after mrbbc_gc_enter, which clears the slots it roots. */
-  buf = (MV *)malloc(sizeof(MV) * (size_t)(argc + 2));
+  buf = argc + 2 <= NFCX_LOCAL_ARGS ? local : (MV *)malloc(sizeof(MV) * (size_t)(argc + 2));
   if (buf == NULL) (mrbbc_raise)("NoMemoryError", "failed to allocate memory");
   mrbbc_gc_enter(&gc, buf, argc + 2);
   for (long j = 0; j <= argc; j++) buf[j] = argv[j];
@@ -158,7 +160,7 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
     nfcx_runtime_zone = saved;
     nfcx_frame_n--;
     mrbbc_gc_leave(&gc);
-    free(buf);
+    if (buf != local) free(buf);
     if (failed == 1) {
       mrb_value none = mrb_nil_value();
       mrbbc_raise_call(&exc, 1, &none);
@@ -169,7 +171,7 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   r = fn(nfcx_M, f.self);
   nfcx_frame_n--;
   mrbbc_gc_leave(&gc);
-  free(buf);
+  if (buf != local) free(buf);
 #endif
 #if !MRBBC_GC_CONSERVATIVE
   mrbbc_gc_arena_auto(arena_on);

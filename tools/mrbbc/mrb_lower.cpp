@@ -383,7 +383,11 @@ struct Shared {
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
   // --direct-static-sends (direct_static_prepare): what could subclass a class, or bind a name other than its one definition
   bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
-  std::set<std::string> direct_no_subclass;     // the last name of a superclass or a module (a class of it may have a subclass)
+  std::set<std::string> direct_modules;         // the last name of a module (its methods' self is any includer)
+  std::map<std::string, std::string> direct_super;  // a class body's scope -> its program superclass's
+  std::multimap<std::string, std::string> direct_subs;  // a superclass's last name -> a class's that names it
+  std::set<std::string> direct_including;           // the last name of a class or module that includes a module
+  bool direct_include_any = false;                  // an include on another object, or :include taken as a value
   std::set<std::string> direct_no_bind;         // a name an alias makes
   // The accessors attr_reader, attr_writer and attr_accessor define (attr_methods): a method number whose sh.methods entry
   // is nullptr -> its instance variable and whether it is the writer; and the methods each such call defines, by its site
@@ -6612,13 +6616,14 @@ bool file_io_read(const std::string &name) {
 // --direct-static-sends. A self call of a name in a method of a class binds to the one method of that name in the program
 // with no lookup, when every condition below holds (the proof; the code is the caller's `id` set to the method's number):
 //  - the caller is an instance method of a class body (not a block, which may run under instance_eval), and the target is
-//    an instance method of the same class body (lexical scope equal), not pruned;
-//  - the name has no other definition: methods_named, a run-time attr (dyn_*) and define_method (dm_id) give one number;
-//  - no class or module of the same last name may be a subclass or include point (direct_no_subclass): a superclass
-//    expression that is not a constant is a refusal of the flag, and so is any Class.new with an argument;
+//    an instance method of that class or of a superclass of it the program names (direct_super), not pruned;
+//  - the name has no other definition: methods_named, a run-time attr (dyn_*) and define_method (dm_id) give one number, so
+//    no subclass or module between self's class and the target can override it;
+//  - the caller's class is not a module (direct_modules): an includer may have a builtin of the name ahead of it. No
+//    module included by a subclass, or between the two classes, can put one there either (direct_include_between). A
+//    superclass expression that is not a constant is a refusal of the flag, and so is any Class.new with an argument;
 //  - no alias of the name (direct_no_bind), and the program has no refinement, prepend, extend, eval or method removal
-//    (direct_disabled), so the lookup from self (its class or the class's instances) reaches the method first.
-// The receiver of a self call in a method is an instance of its class: nothing else can be between it and the method.
+//    (direct_disabled), so the lookup from self (its class or a subclass's instances) reaches the method first.
 std::string last_name_segment(const std::string &scope) {
   const std::size_t p = scope.find_last_of(":|");
   return p == std::string::npos ? scope : scope.substr(p + 1);
@@ -6630,6 +6635,13 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
                                                   "undef_method",  "alias_method", "singleton_class"};
   std::vector<const mrb::Irep *> todo{&root};
   bool class_const = false, new_with_arg = false;
+  auto cref = [](std::string s) {
+    for (std::size_t p = s.find('|'); p != std::string::npos; p = s.find('|', p + 2)) s.replace(p, 1, "::");
+    return s;
+  };
+  // a class name -> the scopes of its bodies (one that is not a plain class of the program poisons the name with "?")
+  std::map<std::string, std::set<std::string>> class_scopes;
+  std::vector<std::pair<std::string, std::string>> stated;  // a class body's scope, the superclass path it names
   while (!todo.empty()) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
@@ -6642,46 +6654,78 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           // the superclass R[a+1]: LOADNIL (none), or a constant whose last name a subclass would name
           const unsigned sup = in.args[0] + 1;
           bool known = false;
+          std::string path;  // the superclass as written (A::B), empty when there is none or it is not only constants
           for (std::size_t j = i; j-- > 0 && i - j <= 6 && !known;) {
             const mrb::Insn &w = insns[j];
             if (w.args.empty() || w.args[0] != sup) continue;
             known = true;
             if (w.op == mrb::OP_LOADNIL) break;
             if (w.op == mrb::OP_GETCONST || w.op == mrb::OP_GETMCNST) {
-              sh.direct_no_subclass.insert(sym_at(*irep, w.args[1], w.pc));
+              for (std::size_t k = j + 1; k-- > 0 && j - k <= 6;) {
+                const mrb::Insn &v = insns[k];
+                if (v.args.empty() || v.args[0] != sup || (v.op != mrb::OP_GETCONST && v.op != mrb::OP_GETMCNST)) break;
+                path = sym_at(*irep, v.args[1], v.pc) + (path.empty() ? "" : "::" + path);
+                if (v.op == mrb::OP_GETCONST) break;
+              }
             } else {
               sh.direct_disabled = true;
             }
           }
           if (!known) sh.direct_disabled = true;
+          const std::string cname = sym_at(*irep, in.args[1], in.pc);
+          std::string scope;
+          for (std::size_t j = i + 1; j < insns.size() && j <= i + 2 && scope.empty(); ++j) {
+            const mrb::Insn &w = insns[j];
+            if (w.op != mrb::OP_EXEC || w.args[0] != in.args[0]) continue;
+            const auto lx = sh.lexical.find(&irep->reps.at(w.args[1]));
+            if (lx != sh.lexical.end()) scope = cref(lx->second);
+          }
+          if (!scope.empty()) {
+            class_scopes[cname].insert(scope);
+            if (!path.empty()) stated.push_back({scope, path});
+          } else {
+            class_scopes[cname].insert("?");
+          }
+          // an empty body has no EXEC: the subclass is still one
+          if (!path.empty()) {
+            const std::size_t at = path.rfind("::");
+            sh.direct_subs.insert({at == std::string::npos ? path : path.substr(at + 2), cname});
+          }
           break;
         }
-        case mrb::OP_MODULE:
-          sh.direct_no_subclass.insert(sym_at(*irep, in.args[1], in.pc));
+        case mrb::OP_MODULE: {
+          const std::string name = sym_at(*irep, in.args[1], in.pc);
+          sh.direct_modules.insert(name);
+          class_scopes[name].insert("?");
           break;
+        }
         case mrb::OP_ALIAS:
           sh.direct_no_bind.insert(sym_at(*irep, in.args[0], in.pc));
           break;
         case mrb::OP_UNDEF:
           sh.direct_disabled = true;
           break;
-        case mrb::OP_SETCONST: case mrb::OP_SETMCNST: {
-          // a constant bound to another class (C = D): a subclass through C is a subclass of D, so D's name is poisoned
-          for (std::size_t j = i; j-- > 0 && i - j <= 6;) {
-            if (insns[j].args.empty() || insns[j].args[0] != in.args[0]) continue;
-            if (insns[j].op == mrb::OP_GETCONST || insns[j].op == mrb::OP_GETMCNST)
-              sh.direct_no_subclass.insert(sym_at(*irep, insns[j].args[1], insns[j].pc));
-            break;
-          }
+        case mrb::OP_SETCONST: case mrb::OP_SETMCNST:
+          // an assigned constant of a class's name: the name may then be another class
+          class_scopes[sym_at(*irep, in.args[1], in.pc)].insert("?");
           break;
-        }
         case mrb::OP_GETCONST:
           if (sym_at(*irep, in.args[1], in.pc) == "Class") class_const = true;
+          break;
+        case mrb::OP_LOADSYM:
+          if (sym_at(*irep, in.args[1], in.pc) == "include") sh.direct_include_any = true;
           break;
         case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB: {
           const std::string name = sym_at(*irep, in.args[1], in.pc);
           if (disabling.count(name) != 0) sh.direct_disabled = true;
           if (name == "new" && in.args[2] != 0) new_with_arg = true;
+          if (name == "include") {
+            if (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB) {
+              sh.direct_include_any = true;
+            } else if (const auto lx = sh.lexical.find(irep); lx != sh.lexical.end() && !lx->second.empty()) {
+              sh.direct_including.insert(last_name_segment(cref(lx->second)));
+            }
+          }
           break;
         }
         default:
@@ -6690,6 +6734,20 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
     }
   }
   if (class_const && new_with_arg) sh.direct_disabled = true;  // Class.new(superclass): a subclass of any class
+  // a superclass is known when its name is one class of the program, and the path written reaches it from the subclass
+  for (const auto &[scope, path] : stated) {
+    const std::size_t at = path.rfind("::");
+    const auto it = class_scopes.find(at == std::string::npos ? path : path.substr(at + 2));
+    if (it == class_scopes.end() || it->second.size() != 1 || *it->second.begin() == "?") continue;
+    const std::string &sup = *it->second.begin();
+    bool reached = false;
+    for (std::string outer = scope; !reached && !outer.empty();) {
+      const std::size_t p = outer.rfind("::");
+      outer = p == std::string::npos ? std::string() : outer.substr(0, p);
+      reached = sup == (outer.empty() ? path : outer + "::" + path);
+    }
+    if (reached) sh.direct_super[scope] = sup;
+  }
 }
 
 // Receiver-class facts (type_facts): the sites the program proves to hold a class's instance or class object. The proofs:
@@ -7047,13 +7105,38 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
 }
 
 // The method number a self call of name in the caller binds to with no lookup (see direct_static_prepare), or -1.
+// Whether a module a class includes could put a method of its own ahead of a self call's target: a subclass of the
+// caller's class (a subclass's modules come before the class), or a class between the caller's and the target's.
+bool direct_include_between(const Shared &sh, const std::string &caller, const std::string &home) {
+  std::vector<std::string> todo{last_name_segment(caller)};
+  std::set<std::string> seen;
+  bool subclassed = false;
+  while (!todo.empty()) {
+    const std::string cls = todo.back();
+    todo.pop_back();
+    const auto range = sh.direct_subs.equal_range(cls);
+    for (auto it = range.first; it != range.second; ++it) {
+      subclassed = true;
+      if (sh.direct_including.count(it->second) != 0) return true;
+      if (seen.insert(it->second).second) todo.push_back(it->second);
+    }
+  }
+  for (std::string at = caller; at != home;) {
+    if (sh.direct_including.count(last_name_segment(at)) != 0) return true;
+    const auto s = sh.direct_super.find(at);
+    if (s == sh.direct_super.end() || s->second == caller) break;
+    at = s->second;
+  }
+  return sh.direct_include_any && (subclassed || caller != home);
+}
+
 int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name, unsigned n, unsigned k) {
   if (n == 15 || k != 0) return -1;
   if (!g_direct_static_sends || sh.direct_disabled || c.kind != Kind::Method || g_module_mode) return -1;
   if (sh.instance_defs.count(&c.irep) == 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
   const auto caller = sh.lexical.find(&c.irep);
   if (caller == sh.lexical.end() || caller->second.empty()) return -1;
-  if (sh.direct_no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
+  if (sh.direct_modules.count(last_name_segment(caller->second)) != 0) return -1;
   // the numbers emit_method_branches tests for the name
   std::set<int> ids;
   const auto named = sh.methods_named.find(name);
@@ -7070,7 +7153,19 @@ int direct_static_target(const Shared &sh, const Ctx &c, const std::string &name
   const mrb::Irep *body = sh.methods[m];
   if (body == nullptr || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
   const auto home = sh.lexical.find(body);
-  if (home == sh.lexical.end() || home->second != caller->second) return -1;
+  if (home == sh.lexical.end()) return -1;
+  std::string from = caller->second, want = home->second;
+  for (std::string *path : {&from, &want}) {
+    for (std::size_t p = path->find('|'); p != std::string::npos; p = path->find('|', p + 2)) path->replace(p, 1, "::");
+  }
+  std::string at = from;
+  // (a superclass chain cannot be longer than the number of classes: a cycle would be a broken program)
+  for (std::size_t steps = 0; at != want; ++steps) {
+    const auto s = sh.direct_super.find(at);
+    if (s == sh.direct_super.end() || steps > sh.direct_super.size()) return -1;
+    at = s->second;
+  }
+  if (direct_include_between(sh, from, want)) return -1;
   // The lookup being elided would check arity before entering the method.
   Params p;
   if (!body_params(*body, p) || p.kd || p.kdict || n < p.req + p.post || (!p.rest && n > p.len())) return -1;

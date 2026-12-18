@@ -14522,10 +14522,87 @@ int mrbbc_find_ic_self(const MV *self, const MV *recv, const char *name, long ar
 typedef struct SendCache { const char *name; long finder; SendIC ic; } SendCache;
 static SendCache send_cache[MRBBC_SEND_CACHE];
 #endif
+/* MRBBC_FAST_SEND=entries (a power of two, 0 for none): the answers of the shared send sites' lookups, keyed by the site's
+ * name string, the finder and what the answer depends on: the class of a plain object (no singleton method, no extend), a
+ * class or module receiver itself, or a core value's class. A miss (the builtin runs) is kept too. An entry holds under its method
+ * epoch, which every change of a method list, include list or superclass bumps, as does freeing a class or a method record.
+ * Only a method whose call needs no pending state but a cleared alias owner is kept (def_plain), for the argument count it
+ * was checked with, and a visible one for an explicit receiver's call. */
+#ifndef MRBBC_FAST_SEND
+#define MRBBC_FAST_SEND 0
+#endif
+#if MRBBC_FAST_SEND > 0
+typedef struct FastSend { const char *name; uintptr_t key; unsigned long epoch; int fid; unsigned short call; unsigned char finder; } FastSend;
+static FastSend fast_send[MRBBC_FAST_SEND];
+/* the key of the receiver, or 0 when no answer for it is kept */
+static inline uintptr_t fast_send_key(const MV *r) {
+  switch (tag_of(r)) {
+    case MRBBC_OBJ: return obj_sdefs(obj_of(r)) == NULL && obj_ext(obj_of(r)) == NULL ? (uintptr_t)obj_of(r)->cls : 0;
+    case MRBBC_CLS: return (uintptr_t)cls_of(r) | 1;
+    case MRBBC_FOREIGN: return 0;
+    default: {
+      MClass *c = class_of_value(r);
+      return c != NULL ? (uintptr_t)c | 2 : 0;
+    }
+  }
+}
+/* the answer of the slow lookup (id) for the receiver of the key, kept when it is one an entry may give */
+static void fast_send_fill(FastSend *set, int f, uintptr_t key, const MV *r, const char *name, long argc, long kw, int id) {
+  MDef buf;
+  const MDef *d = NULL;
+  if (id < 0) { /* no method of the program answers: the same for every receiver of the key */
+  } else if (key & 2) {
+    return;
+  } else {
+    MHit h;
+    if (key & 1) {
+      h = find_sdef_cached(cls_of(r), name);
+      if (h.node == NULL) h = find_chain_hit(object_cls(), name, NULL);
+    } else {
+      h = find_chain_hit(obj_of(r)->cls, name, NULL);
+    }
+    d = hit_def(h, &buf);
+    if (d == NULL || d->id != id || !def_plain(d) || (f == 1 && d->visibility != 0)) return;
+  }
+  set[1] = set[0];
+  set->name = name;
+  set->key = key;
+  set->epoch = meth_epoch;
+  set->fid = id;
+  set->call = (unsigned short)IC_CALL(argc, kw);
+  set->finder = (unsigned char)f;
+}
+#endif
+
+static int find_shared_slow(int f, const MV *self, const MV *r, const char *name, long argc, long kw);
+
 int mrbbc_find_shared(long finder, const MV *self, const MV *recv, const char *name, long argc, long kw) {
   /* find_ic_from's finders: 0 mrbbc_find's (self), 1 an explicit receiver's, 2 mrbbc_find_any's */
   int f = finder == 0 ? 2 : finder == 1 ? 1 : 0;
   const MV *r = f == 0 ? self : recv;
+#if MRBBC_FAST_SEND > 0
+  uintptr_t key = fast_send_key(r);
+  if (key != 0 && (unsigned long)argc < 0x3fff) {
+    uint32_t h = ((uint32_t)key ^ (uint32_t)(uintptr_t)name * 31u) * UINT32_C(0x9E3779B1);
+    FastSend *set = &fast_send[(h >> 16) & (MRBBC_FAST_SEND - 2)];
+    int way, id;
+    for (way = 0; way < 2; way++) {
+      const FastSend *e = &set[way];
+      if (e->name == name && e->key == key && e->epoch == meth_epoch && e->finder == f &&
+          (e->fid < 0 || e->call == IC_CALL(argc, kw))) {
+        if (e->fid >= 0) pending_alias_owner = NULL;
+        return e->fid;
+      }
+    }
+    id = find_shared_slow(f, self, r, name, argc, kw);
+    fast_send_fill(set, f, key, r, name, argc, kw, id);
+    return id;
+  }
+#endif
+  return find_shared_slow(f, self, r, name, argc, kw);
+}
+
+static int find_shared_slow(int f, const MV *self, const MV *r, const char *name, long argc, long kw) {
 #if defined(MRBBC_SEND_CACHE) && MRBBC_SEND_CACHE > 0
   int tag = tag_of(r);
   const void *key = tag == MRBBC_OBJ ? (const void *)obj_of(r)->cls : tag == MRBBC_CLS ? (const void *)cls_of(r)
