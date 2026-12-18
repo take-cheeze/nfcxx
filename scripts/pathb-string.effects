@@ -301,9 +301,8 @@
 (call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6assignEmc" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long) (value char)))
 (call-effects "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6assignERKS4_mm" (returns (ptr (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_long) (value unsigned_long)))
 (call-effects "_ZNKSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE4findEPKcmm" (returns unsigned_long) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (counted char 3) (value unsigned_long) (value unsigned_long)))
-; libstdc++'s printf-style thrower (std::array::at, vector::_M_range_check, basic_string::_M_check): the format is a literal and the tail
+; (No contract for the printf-style thrower __throw_out_of_range_fmt: its format is not checked against its arguments.) Was: libstdc++'s thrower (std::array::at, vector::_M_range_check, basic_string::_M_check): the format is a literal and the tail
 ; are size_t values, checked as printf's; the exception holds a copy of the formatted text.
-(call-effects "_ZSt24__throw_out_of_range_fmtPKcz" (returns void) (may-throw noreturn) (noescape) (closed) (args (external char) (variadic)))
 ; std::char_traits<char>::find(s, n, const char &c) searches the n characters at s (all of them must be initialized, as memchr's) and returns
 ; a pointer into them, or null: unknown, which may be compared and not accessed.
 (call-effects "_ZNSt11char_traitsIcE4findEPKcmRS1_" (returns (ptr (const char)) (unknown)) (nothrow) (noescape) (closed) (args (counted char 1) (value unsigned_long) (read char)))

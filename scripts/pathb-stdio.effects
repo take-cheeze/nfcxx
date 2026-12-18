@@ -215,12 +215,11 @@
 ;
 ; Library batch 7 (docs/notes/pathb-borrowck.md, "Library contracts, seventh batch"). An address printed by operator<<(const void *) is
 ; formatted into the stream's own buffer: the pointer is read as a number and kept nowhere, so any live place qualifies (addr void: no
-; byte of it is read, but the place must be live and its loans active). std::string_view's inserter reads the characters its pointer
-; names, at the view's own length; the view's pointer is used at the call (a view of a string that ended or was appended to is reported).
+; byte of it is read, but the place must be live and its loans active). std::string_view's inserter has NO contract: a byval-deep read does not
+; check that the viewed bytes are initialized or that the length fits (review finding), so it stays refused.
 ; An ios_base manipulator (std::hex, std::fixed, std::boolalpha) is called with the stream's ios_base and nothing else, and is a library
 ; function named in the call, as std::endl is (manipulator void).
 (call-effects "_ZNSolsEPKv" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (addr void)))
-(call-effects "_ZStlsIcSt11char_traitsIcEERSt13basic_ostreamIT_T0_ES6_St17basic_string_viewIS3_S4_E" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (byval-deep (struct "_ZSt17basic_string_viewIcSt11char_traitsIcEE"))))
 (call-effects "_ZNSolsEPFRSt8ios_baseS0_E" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (manipulator void)))
 (call-effects "_ZNSirsEPFRSt8ios_baseS0_E" (returns (ptr (struct "_ZSi")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSi")) (manipulator void)))
 ; The <iomanip> manipulators with an argument (setw, setprecision, setfill, setiosflags, resetiosflags, setbase): the argument is a one-field struct of

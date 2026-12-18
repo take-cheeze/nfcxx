@@ -1969,9 +1969,9 @@ raise floating-point status flags, which the checker does not model. The ones th
 
 **Stream inserters** (`pathb-stdio.effects`): `operator<<(const void *)` takes the pointer as `(addr void)` (the place must be live and its loans
 active: a pointer to an object that ended is `use-after-scope`, `ostream_pointer_dead_refused.cpp`; no byte is read and nothing is kept);
-`operator<<(std::string_view)` takes the view as `byval-deep`, so the characters its pointer reaches are read at the call: a view of a string
-that ended is `inactive-loan` and one of a string appended to is `loan-conflict` (`ostream_string_view_*_refused.cpp`; a view parameter is external).
-The `<iomanip>` manipulators with an argument (`setw`, `setprecision`, `setfill`, `setiosflags`, `resetiosflags`, `setbase`) store a one-field
+`operator<<(std::string_view)` has **no contract** (a first version used `byval-deep`, and a review showed it accepts a view of
+uninitialized bytes and one longer than its buffer: the deep read checks neither): `ostream_string_view_*_refused.cpp`. Not
+detected-and-refused any more means refused outright. The `<iomanip>` manipulators with an argument (`setw`, `setprecision`, `setfill`, `setiosflags`, `resetiosflags`, `setbase`) store a one-field
 struct of scalars into the stream's `ios_base`, which an inferred body cannot reach (it goes through the virtual base's offset in the vtable),
 so the inserter has a contract (`iomanip_ok.cpp`). The `ios_base` manipulators (`std::hex`, `std::fixed`, `std::boolalpha`, `std::left`, ...) are
 passed to `operator<<(ios_base &(*)(ios_base &))` and `operator>>` with the existing `(manipulator void)` mode: only a library function
@@ -1985,8 +1985,8 @@ const `find(const char *, pos, n)` (`counted`, so a count past a local array, `s
 characters, `string_insert_uninit_refused.cpp`, are reported; a pointer into the string that is used after the write is `loan-conflict`,
 `string_insert_stale_pointer_refused.cpp`). `std::char_traits<char>::copy` and `move` (std:: and `__gnu_cxx::`; the sixth batch left them out) are `memcpy` and `memmove`
 (`char_traits_ok.cpp`, `char_traits_past_refused.cpp`, `char_traits_uninit_source_refused.cpp`), `char_traits<char>::find` reads its count like
-`memchr` and returns an unknown pointer, and `std::__throw_out_of_range_fmt(const char *, ...)` (what `_M_check`, `array::at` and `vector::_M_range_check`
-call) is `may-throw noreturn` with the `printf` tail rule (`throw_fmt_local_refused.cpp`).
+`memchr` and returns an unknown pointer, and `std::__throw_out_of_range_fmt(const char *, ...)` is NOT described (a first version used the `printf` tail rule, which accepts `"%s"` with an int
+and a format with missing arguments: `throw_fmt_*_refused.cpp`).
 
 **std::less<T *>, error categories** (`pathb-stdlib.effects`): `std::less<P *>::operator()` (`(system-effects "_ZNKSt4lessIP" "EclE" ... addr addr addr)`:
 only pointer instantiations, whose comparison is built in) orders two pointer values and reads neither object (`less_pointer_ok.cpp`; a dead
@@ -2003,9 +2003,10 @@ and a `std::string_view` (`map_assign_view_refused.cpp`) get no contract, and a 
 
 **Known gaps** (each is the current behaviour, not a contract):
 
-- A function that prints a by-value `std::string_view` parameter is checked but gets no inferred summary (a `byval-deep` parameter has no summary
-  mode, and the parameter's pointer is external in a function checked on its own), so its caller is refused
-  (`known_string_view_param_caller_refused.cpp`); a view made and printed in the same function is accepted (`ostream_string_view_ok.cpp`).
+- `insert_or_assign`'s hint overload `(const_iterator, key, value)` has four parameters, the contract three: it is not matched and stays refused
+  (`map_assign_hint_refused.cpp`).
+- `std::char_traits<char>::copy(&s[0], p, n)` into an owned string with `n` past its size is accepted (the destination has no extent), and so is
+  `s.insert(0, p, n)` / `replace` with a local pointer `p` whose `n` bytes are read from an owned or external region of unknown extent.
 - A `counted` read through a pointer into an owned buffer has no extent: `s.insert(0, t.c_str(), 1000)` and `s.find(t.c_str(), 0, 1000)` are accepted, as
   `s.append(t.c_str(), 1000)` is on main (the count is checked against a local array only). A `std::string_view` built with
   `string_view(ptr, n)` and printed has the same hole (the view constructor does not tie `n` to the buffer, sixth batch).
@@ -2021,7 +2022,7 @@ and a `std::string_view` (`map_assign_view_refused.cpp`) get no contract, and a 
 eight effects files, `-j 2 -t 900`; origin/main with the fifth batch (before #2730) against this branch, the 99 first-party files, of 154, that both runs finished,
 91 dumped). Refused functions 2983 -> 2876 (-107), checked 4845 -> 4861, 0 errors before and after, no check exit 1, 2 or crash, every file keeps
 its exit status (83 exit 3, 8 exit 0), and no file gained a refusal. The drop is the `<math.h>` calls, the stream inserters, `std::less<const char *>`
-(`std::string::_M_disjunct`) and the error categories. `tests/pathb-borrow/run.sh` passes 1919 (after merging #2730), `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh`
+(`std::string::_M_disjunct`) and the error categories. `tests/pathb-borrow/run.sh` passes 1922 (after merging #2730), `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh`
 pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the
 `no_such_file.ir` stderr difference).
 

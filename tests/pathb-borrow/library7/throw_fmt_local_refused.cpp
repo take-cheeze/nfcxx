@@ -1,6 +1,6 @@
 // EXIT: 3
-// DIAG: refused: variadic pointer argument may name local storage
-// The tail of libstdc++'s printf-style thrower is checked as printf's: a pointer to a local is refused.
+// DIAG: refused: calls require lifetime/effect contracts
+// __throw_out_of_range_fmt has no contract (pointer tail case).
 #include <bits/functexcept.h>
 static int f() {
   int x = 1;
