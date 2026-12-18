@@ -1032,8 +1032,8 @@ static void cx_include(VALUE klass, VALUE module, int which) {
   mrbbc_include(&dst, &recv, argv, 1, which);
 }
 void rb_include_module(VALUE klass, VALUE module) {
-  /* a module the runtime has no value for (Comparable: a core module the program cannot define, so its constant is nil) is not
-   * included; the program's stand-in gives the operators (test/date/app.rb) */
+  /* a module the runtime has no value for is not included (Comparable is the runtime's: its operators, between? and clamp
+   * read the class's <=>, native or the program's) */
   if (NIL_P(module)) return;
   VALUE att = cx_attached(klass);
   if (att != Qundef) cx_include(att, module, 1);  /* include into a singleton class: extend */

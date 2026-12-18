@@ -25,6 +25,7 @@ DISPATCHERS = {
 # function that called this one with it) was given, so the code is already one of the dispatcher's
 FORWARDS = [
   %w[mrbbc_send0 set_send0 m], # mrbbc_send0's own m (a Set's Enumerable methods)
+  %w[mrbbc_send0 enumobj_send0 m], # mrbbc_send0's own m (a to_enum Enumerator's Array methods)
   %w[mrbbc_send0 cpx_send0 m], # mrbbc_send0's own m (Complex's parts)
   %w[mrbbc_send0 rat_send0 m], # mrbbc_send0's own m (Rational's parts)
   %w[mrbbc_send_more mrbbc_send_more which],

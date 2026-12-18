@@ -219,16 +219,30 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
 - Fixed: `recv.to_enum(:m, args).map { }` and `.each { }` (the Enumerator is consumed at once by that call, which the lowering
   checks) runs `m` with the block, so `str.to_enum(:scan, re).map { Regexp.last_match.dup }` sees `$~` of each match;
   `map` collects the block's values (`mrbbc_enum_map`), also for a program method that yields several values.
-  `MatchData#dup` copies the match. A to_enum value kept in a variable, or consumed by another method, is still the eager
-  Array (a program method) or a refusal (a builtin such as `scan`). `PlaintextMentions` is in the batch now.
+  `MatchData#dup` copies the match. `PlaintextMentions` is in the batch now.
+- Fixed: a `to_enum` / `enum_for` value kept in a variable or passed on is an Enumerator object of the runtime (builtin class
+  `Enumerator`, `enumobj_new` in `mrbrt.c`; the program's own Enumerator class, when it defines one, is still used). It keeps
+  the receiver, the name and the arguments, and runs the method when consumed: `each` and `map` call it with the block as the
+  immediate form does (so `$~` is each match's and side effects interleave with the block, also on a second `each`), and
+  the other Enumerable methods (`to_a`, `first`, `take`, `select`, `each_with_index`, `with_index(1) { }`, `inject`, `zip`,
+  `include?`, `Array(e)`, `[*e]`, ...) run on the Array of the values, the method run to its end first (`enumobj_collect`).
+  Still open: `next` collects all the values at the first call (no Fiber), so a producer's side effects happen up front
+  and an endless one never returns; `first`/`take`/`find` on an endless producer likewise; `size` is nil as CRuby's and
+  `count` the number; `peek`, `rewind`, blockless `each`/`with_index`/`entries`, `lazy`, `each_cons`, `to_set` and
+  `with_object` of such an Enumerator are not lowered. A builtin other than a String's `scan` (`[1].to_enum(:each_slice, 2)`)
+  is still refused at the `to_enum`.
 
 ## Build time of the dynamic-name paths
 
 A dynamic-name `send` or a `method_missing` guard used to lower a branch per builtin name at every site (about 1,650 IR lines a
-site; 41 sites took 4.3 s to build, 0.85 s with none). Name tables in the runtime replace those branches (`mrbbc_send_zero_dyn`,
-`mrbbc_enum_named`): 41 sites now take 3.2 s. Still lowered per site: the names of one argument (`include?`, `key?`, `fetch`,
-`[]`, `is_a?`, the comparison operators, ...), because their builtins have no one runtime entry point to table. The next step
-is that table (an operator code, a reflection code, or a `mrbbc_send1_more` code for each name), after which a site is one call.
+site; 41 sites took 4.3 s to build, 0.85 s with none). Name tables in the runtime replace those branches: the zero-argument
+names (`mrbbc_send_zero_dyn`), the one-argument names (`mrbbc_send1_dyn`: operators, reflection, the String and Array builtins
+of `mrbbc_str_one`, accessors, `push`, `<<`, `join`, `start_with?`, `key?`, `count`, `take` and the predicates, each through the
+runtime function the lowering calls for it) and an Array's iterators (`mrbbc_enum_named`: `map`, `each`, `select`, `reject`,
+`find`, `any?`, `all?`, `count`, `flat_map`, `filter_map`, `partition`, `each_with_index`, `sort_by`, `group_by`, `min_by`,
+`max_by`). 41 sites: 70,859 IR lines and 4.3 s before, 9,249 lines and 1.6 s now. Still lowered per site: a Hash's, Range's and
+Set's `map`, `each`, `select` and `reject` with a block (four branches). `sort_by` is stable here; CRuby's is not (its order for
+equal keys is unspecified).
 
 ## String eval from compiled units (prototype)
 
@@ -237,19 +251,57 @@ with interpolated names (ActiveRecord's association builders, ActiveSupport's co
 strings ahead of time and has `class_eval(String)` look them up.
 
 ```
-bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb                      # accessors, nested, miss: 19 checks
+bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb                      # accessors, nested, miss, chain, singleton, anon: 42 checks
 ruby scripts/mrbbc-eval-units.rb discover program.rb -o units.json     # run under CRuby, record (class, source)
+ruby scripts/mrbbc-eval-units.rb discover --interp program.rb -o units.json   # the same in nfcast-rb: no CRuby
 ruby scripts/mrbbc-eval-units.rb generate units.json -o units.rb       # MRBBC_EVAL_UNITS: "Class\0source" => lambda
 # compile units.rb before program.rb
 ```
 
-- `generate` writes each source as a class block of its class (`Model.class_eval { def a; end }`). The lowering sees the defs
-  as the program's own, so calls of methods that only exist after the eval (`m.name = ...`) lower, which they could not before.
-- `class_eval`, `module_eval` of a String (with `file`, `line` too) look the pair (class name, source) up in
-  `MRBBC_EVAL_UNITS` (`mrbbc_eval_string`) and run the lambda; the call's value is the block's. A source with no unit is the old
-  `NotImplementedError`, with a note naming the class when the table exists.
-- Not yet: the discovery runs the program under CRuby (not in the build-time interpreter `nfcast-rb`), so it needs the program
-  to run there; an anonymous class has no name to key on; `instance_eval` and `eval` of a String, a source that reads the
-  caller's locals or its own file and line, and a source made after the boot are not units; a unit is found by exact text, so a
-  boot that makes different strings from run to run misses.
+- `generate` writes each source as a block of its class (`Model.class_eval { def a; end }`, and `Model.instance_eval { }` for
+  instance_eval). The lowering sees the defs as the program's own, so calls of methods that only exist after the eval
+  (`m.name = ...`) lower, which they could not before. The lambda takes the receiver class (`|k|`).
+- `class_eval`, `module_eval` (with `file`, `line` too) and `instance_eval` of a class look the pair (key, source) up in
+  `MRBBC_EVAL_UNITS` (`mrbbc_eval_string`) and run the lambda; the call's value is the block's. The key is the class's name,
+  `s:Name` for instance_eval (a unit that defines class methods), and `#<anon:N>` for an anonymous class (Class.new, Module.new,
+  Struct.new, Data.define): N is the order the program made its anonymous classes in (`MClass.anon_id`), which a boot repeats.
+  Its unit is `k.class_eval { }` on the lambda's argument, as no constant names the class. A source with no unit is the old
+  `NotImplementedError`, with a note naming the key when the table exists.
+- **Discovery without CRuby** (`discover --interp`): the runtime, with `MRBBC_EVAL_RECORD=FILE` set (nfcast-rb is the runtime
+  linked into a host, so the hook is the runtime's), writes each string without a unit to FILE and answers nil, and the run goes
+  on. The driver iterates to a fixed point: generate the units of the strings so far, lower them with the program, run it in
+  nfcast-rb (tier off), add the new strings; stop when a run records nothing. A string reached only after an earlier one
+  defined a method (`chain.rb`: the second is under `if method_defined?(:first)`, the third calls the second) is found on a
+  later round, one per round at worst; 20 rounds at most. The lowering of a round that does not have every string yet would
+  refuse the program's calls of the methods the strings define, so the driver sets `MRBBC_LOWER_UNKNOWN_SENDS=1`: such a
+  call is looked up at run time (NoMethodError) and the next round, which has the methods, lowers it. The program must exit
+  cleanly in the last round. Each round costs a lowering and an interpreted run (about a second for a small program).
+- Not yet: the strings are not compiled at build time by the interpreter itself (the driver generates source and re-lowers; an
+  in-process "compile this String" in nfcast-rb would avoid the rounds, but the lowering and the interpreter's module are
+  whole-program, so a string cannot be added to a running module); `eval` of a String, `instance_eval` of an object that is not a
+  class, a source that reads the caller's locals or its own file and line, and a source made after the boot are not units; a unit
+  is found by exact text, so a boot that makes different strings from run to run misses; an anonymous class's key depends on the
+  order of the program's anonymous classes (a boot that makes them in another order misses, safely); `discover --interp` of
+  an anonymous class also needs the program to behave the same when the first rounds' evals answer nil.
+
+### Baking the evals at build time (world image)
+
+The evals need not run at start-up. The boot runs once, at build time, in `nfcast-rb` with the units in the program; the
+world image taken when the entry method starts holds the classes and the methods the strings defined, and the compiled program
+restores it and starts at the entry, so no `class_eval` call and no lookup of `MRBBC_EVAL_UNITS` runs at start-up. The unit
+bodies are still compiled into the program (the image refers to them by id), so the strings must still be found first.
+
+```
+ruby scripts/mrbbc-eval-units.rb discover --interp app.rb -o units.json && ruby scripts/mrbbc-eval-units.rb generate units.json -o units.rb
+cat units.rb app.rb > combined.rb
+bundle exec ruby scripts/mrbbc-world-image.rb combined.rb -o app.img --entry run --ir app.ir --embed app_img.c
+# build the program from app.ir with app_img.c linked in
+```
+
+`tests/bc2cpp/mrbbc_eval_bake.rb` does this for a boot that prints a line, evaluates generated accessors with `class_eval`, and
+evaluates a string inside `Class.new { }`: the baked program prints what CRuby prints without the boot's own line, and the
+same program built without the image prints it too. Limits: the image is taken in value layout 8 (another layout takes it from
+the compiled program, `scripts/mrbbc-world-image.rb`); the program needs an entry method (`run`) that the boot ends by calling;
+what a world image cannot hold (the runtime refuses it, with a reason) cannot be baked; and it is tried only on a small program,
+not on Rails.
 

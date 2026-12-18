@@ -420,6 +420,22 @@ instruction set is covered and the macros have a table.
   `x(Arity)`, and returns the code address or sets the error), then trap to it with a resume stub; `is_function` and
   `is_function2` with a constant arity. The real `lists` now lowers 239 functions, `map`, `filter` and `foldl` included.
 
+### Binary matching, and the stock JIT as a baseline
+
+The match family is lowered against the new `ErlSubBits` match context: `bs_start_match3/4`, `bs_match` (`ensure_*`, `skip`, `integer`, `binary`, `get_tail`, `=:=`), `bs_get_binary2`, `bs_get_integer2`, `bs_skip_bits2`, `bs_get_utf8`/`bs_skip_utf8`, `bs_get_tail`, `bs_get/set_position`, `bs_test_tail2`, `bs_test_unit`. Heap needs follow `GC_TEST_PRESERVE` (the context is kept in `reg[live]` across a collection). 93.7% of compiler, stdlib and kernel functions now lower (19,737 of 21,067). Still interpreted: `bs_create_bin` (244 functions), `send`, `apply`/`apply_last`, `loop_rec` and the other receive instructions, `bs_init_writable`.
+
+With the family in, the lowered compiler still compiles OTP's 261 sources identically (0 differ): 14,949 functions attached.
+
+Compiling the 261 sources, two runs each, against a stock OTP-29.2 built with the JIT (gcc):
+
+| Build | Run 1 | Run 2 |
+| --- | --- | --- |
+| gcc interpreter | 72.6 s | 72.1 s |
+| gcc interpreter + lowered C (gcc) | 54.8 s | 51.9 s |
+| stock JIT | 43.8 s | 43.7 s |
+
+The lowered C is about 1.4x faster than the interpreter and about 1.2x slower than the JIT, with the receive, send, `apply` and `bs_create_bin` functions still interpreted and about 60% of the time in erts C functions both builds share. 20,000 processes: 2.7 s lowered, 3.0 s JIT; idle process 2.7 KB in both.
+
 ## Limits (expected)
 
 - **Closed world.** No hot code loading, no `code:load_file` of modules outside the program, no `-on_load` that loads

@@ -21,6 +21,7 @@
 #include "beam_common.h"
 #include "erl_utils.h"
 #include "erl_fun.h"
+#include "erl_bits.h"
 
 typedef Eterm (*BcFn)(Process *c_p, Eterm *reg, ErtsCodePtr I);
 
@@ -172,6 +173,101 @@ static ERTS_INLINE Eterm bc_native_call(Process *c_p, Eterm *reg, ErtsCodePtr a,
     if (ERTS_LIKELY(is_value(r)) && ERTS_UNLIKELY(ERTS_IS_GC_AFTER_BIF_DESIRED(c_p)))
         r = erts_gc_after_bif_call_lhf(c_p, live_hf_end, r, reg, mfa->arity);
     return r;
+}
+
+/* ---- binary matching (the instructions of the emulator's bs_instrs.tab, on the match context, an ErlSubBits) ---- */
+#define BC_SB(CTX) ((ErlSubBits *) bitstring_val(CTX))
+
+/* GC_TEST_PRESERVE: room for need words of heap, a term kept alive across a collection. Returns the stack top (the stack moves). */
+static ERTS_INLINE Eterm *bc_gc_preserve(Process *c_p, Eterm *reg, Eterm *E, Uint need, Uint live, Eterm *term)
+{
+    if (ERTS_UNLIKELY((E - c_p->htop) < (need + S_RESERVED))) {
+        c_p->stop = E;
+        reg[live] = *term;
+        c_p->fcalls -= erts_garbage_collect_nobump(c_p, need, reg, live + 1, c_p->fcalls);
+        *term = reg[live];
+        E = c_p->stop;
+    }
+    return E;
+}
+
+/* BS_GET_FIELD_SIZE: Size (a term) times Unit, in bits; 0 when it is not a non-negative small or overflows */
+static ERTS_INLINE int bc_field_bits(Eterm size, Uint unit, Uint *bits)
+{
+    Sint s;
+    if (!is_small(size))
+        return 0;
+    s = signed_val(size);
+    if (s < 0)
+        return 0;
+    return !__builtin_mul_overflow((Uint) s, unit, bits);
+}
+
+/* bs_start_match3/4: a binary or a match context to match on. 0 when it is neither; else the context in *dst. May collect. */
+static ERTS_INLINE int bc_start_match(Process *c_p, Eterm *reg, Eterm **Ep, Uint live, Eterm src, Eterm *dst)
+{
+    Eterm header;
+    ErlSubBits *sb;
+    int reuse = 0;
+
+    if (!is_boxed(src))
+        return 0;
+    header = *boxed_val(src);
+    if (!is_bitstring_header(header))
+        return 0;
+    if (header == HEADER_SUB_BITS) {
+        sb = (ErlSubBits *) bitstring_val(src);
+        reuse = erl_sub_bits_is_match_context(sb);
+    }
+    if (!reuse) {
+        *Ep = bc_gc_preserve(c_p, reg, *Ep, ERL_SUB_BITS_SIZE, live, &src);
+        c_p->stop = *Ep;
+        sb = erts_bs_start_match_3(c_p, src);
+        src = make_bitstring(sb);
+    }
+    *dst = src;
+    return 1;
+}
+
+/* a sub bitstring of the match context's binary, from bit start, size bits; heap space already reserved */
+static ERTS_INLINE Eterm bc_sub_bits(Process *c_p, ErlSubBits *sb, Uint start, Uint size)
+{
+    Eterm *htop = c_p->htop;
+    Eterm bin = erts_build_sub_bitstring(&htop, sb->orig & TAG_PTR_MASK__, (BinRef *) boxed_val(sb->orig),
+                                         erl_sub_bits_get_base(sb), start, size);
+    c_p->htop = htop;
+    return bin;
+}
+
+/* the next size (at most 64) bits as a number, without moving the position */
+static ERTS_INLINE Uint bc_peek_bits(const ErlSubBits *sb, Uint size)
+{
+    const byte *p = erl_sub_bits_get_base(sb);
+    Uint v = 0, i;
+    for (i = 0; i < size; i++) {
+        Uint at = sb->start + i;
+        v = (v << 1) | ((p[at >> 3] >> (7 - (at & 7))) & 1);
+    }
+    return v;
+}
+
+static ERTS_INLINE Eterm bc_get_utf8(ErlSubBits *sb)
+{
+    Eterm result;
+    if (sb->end - sb->start < 8)
+        return THE_NON_VALUE;
+    if (BIT_OFFSET(sb->start) != 0) {
+        result = erts_bs_get_utf8(sb);
+    } else {
+        byte b = *(erl_sub_bits_get_base(sb) + BYTE_OFFSET(sb->start));
+        if (b < 128) {
+            result = make_small(b);
+            sb->start += 8;
+        } else {
+            result = erts_bs_get_utf8(sb);
+        }
+    }
+    return result;
 }
 
 static ERTS_INLINE Eterm bc_dispatch_addr(Export *ep) { return (Eterm) ep->dispatch.addresses[erts_active_code_ix()]; }
