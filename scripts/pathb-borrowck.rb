@@ -326,6 +326,8 @@ class BorrowLayouts
   end
 
   def field_type(ty, visiting)
+    # A const-qualified element or member (the `const char` of a string literal's `const char [4]`) has the layout of its type.
+    return field_type(ty[1], visiting) if head(ty) == 'const' && ty.length == 2
     if ty.is_a?(String) && PRIMITIVES.key?(ty)
       n = PRIMITIVES[ty]
       return {size: n, align: n, used: (0...n).to_a, objects: [], pointers: []}
@@ -486,7 +488,8 @@ class BorrowCallEffects
     alias_forms = f[2].drop(2)
     # (into K OFF SOURCE) forms say where a pointer an argument holds after the call points (see below).
     into_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'into' }
-    uses_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'uses' }
+    # (derefs K OFF): as (uses K OFF), and the callee reads or writes through the pointer, so a pointer of unknown provenance is refused (checker only).
+    uses_forms = alias_forms.select { |g| g.is_a?(Array) && (g[0] == 'uses' || g[0] == 'derefs') }
     # (held K OFF MODE): the callee reaches the object a reference member of argument K refers to (see below).
     held_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'held' }
     # (success zero), (success arg K), (success nonzero): the call succeeded when its integer result is 0, or equals argument K
@@ -748,10 +751,9 @@ class BorrowCallEffects
     end
     # (uses K OFF): the callee uses the pointer held at byte OFF of argument K, a read, write or advance argument (an
     # iterator comparison compares it), so it must not point into ended storage or through an ended loan.
-    raise refused, 'uses effects describe a void or scalar call' unless uses_forms.empty? || !(alias_result || external_result || unknown_result)
     uses = uses_forms.map do |form|
       raise bad, 'uses contract form' unless form.length == 3
-      loaded_source.call(form)
+      form[0] == 'derefs' ? loaded_source.call(form).merge(strict: true) : loaded_source.call(form)
     end
     # (held K OFF MODE): the callee reads (or writes) the object that the reference member at byte OFF of argument K
     # refers to, a read or write argument (a method reaches what its object's reference members refer to). The caller
@@ -1007,6 +1009,10 @@ SYSTEM_TIED = {}
 # The functions with an `ownpos` argument (system_effects_instance): name => the argument index of a position that must be exactly
 # begin() or end() of the call's own object (check_own_position).
 SYSTEM_OWNPOS = {}
+# name => the argument indices that must be string literals (a character array a container builds an element from: no NUL is checked, so only constant data qualifies)
+SYSTEM_LITERAL = {}
+# name => the argument indices (two iterators) whose pointers must be owned pointers under loans of one object (std::vector<bool>'s iterator comparison and difference)
+SYSTEM_SAME = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
@@ -4136,12 +4142,18 @@ class LocalLifetime
         raise BadIR, 'by-value contract argument passed by address'
       end
       origins = value(arg, state)
+      if (SYSTEM_LITERAL[x[2].name] || []).include?(i) && !rodata?(arg)
+        raise BorrowRefused, 'a character array argument must be a string literal'
+      end
       if summary[:manipulator].include?(i)
         # An iostream manipulator is called with the stream and nothing else (std::endl, std::flush). The library's own
         # are trusted to keep no pointer to the stream; a program's own function, or a pointer loaded from memory, could
         # keep it (a global's value), which a noescape contract cannot state: only a library function's address, named
         # right in the call, is accepted.
-        unless arg.is_a?(IRSym) && arg.sig == '&' && SYSTEM_FUNCTIONS.key?(arg.name)
+        # A function of namespace std that the module only declares (std::ws, an instantiation libstdc++.so holds) is the library's too, when an
+        # --effects file gives it a contract.
+        library = arg.is_a?(IRSym) && arg.sig == '&' && arg.name.start_with?('_ZSt') && !@call_effects.lookup(arg.name).nil? && @call_effects.lookup(arg.name)[:declared]
+        unless arg.is_a?(IRSym) && arg.sig == '&' && (SYSTEM_FUNCTIONS.key?(arg.name) || library)
           raise BorrowRefused, 'manipulator argument must name a library function directly'
         end
         resolved << ['addr', 'void', []]
@@ -4458,7 +4470,9 @@ class LocalLifetime
     check_tied_range(resolved, tied, state, args) if tied
     own = SYSTEM_OWNPOS[x[2].name]
     check_own_position(resolved, own, state, args) if own
-    summary[:uses].each { |a| use_held(resolved[a[:arg]], a[:offset], state) }
+    same = SYSTEM_SAME[x[2].name]
+    check_same_object(resolved, same, state) if same
+    summary[:uses].each { |a| use_held(resolved[a[:arg]], a[:offset], state, a[:strict]) }
     positions = summary[:positions] || []
     # A position argument (a vector's iterator) names where the callee inserts or erases. The loans its pointers hold
     # (begin()'s exclusive loan of the container) would conflict with the call's own write of the container, though
@@ -4786,6 +4800,25 @@ class LocalLifetime
     raise BorrowRefused, message unless owners.length == 2 && owners[0][0] == owners[1][0]
   end
 
+  # Two iterators that a call compares or subtracts: each pointer must be an owned pointer under a loan of one object (the vector they walk), else the
+  # distance or the order of two unrelated places is asked, which names no range: refused (an iterator of unknown provenance, one of another vector).
+  def check_same_object(resolved, indices, state)
+    message = 'iterators are not tied to one object'
+    places = []
+    indices.each do |k|
+      r = resolved[k]
+      raise BorrowRefused, message unless r && r[2].length == 1 && !r[4]
+      values = state[pointer_key(r[2][0][1], r[2][0][2], 8)] || []
+      raise BorrowRefused, message if values.empty?
+      values.each do |v|
+        id = owned_loan(base_origin(v))
+        raise BorrowRefused, message unless id && @loans[id] && @loans[id][0]
+        places << @loans[id][0]
+      end
+    end
+    raise BorrowRefused, message unless places.uniq.length == 1
+  end
+
   # The `ownpos` argument K of a call: exactly begin() or end() of the object argument 0 names, a temporary of the call.
   def check_own_position(resolved, k, state, args)
     message = "position is not the container's own begin() or end()"
@@ -4796,11 +4829,21 @@ class LocalLifetime
 
   # (uses K OFF): the pointers held at byte OFF of a call argument are used as values (compared), so they must not
   # point into ended storage or through an ended loan, as a dereference must not; nothing is accessed through them.
-  def use_held(resolved, off, state)
+  def use_held(resolved, off, state, strict = false)
+    # (derefs): the callee accesses memory through the pointer, as a dereference does: one of unknown provenance (held in memory the checker
+    # does not track, or stored by a call that named no source) is refused, as a load through it is.
+    raise BorrowRefused, 'unknown pointer provenance' if strict && resolved[4]
     return if resolved[4] # held in memory the checker does not track: unknown, compared without an access
     resolved[2].each do |src|
       values = state[pointer_key(src[1], src[2] + off, 8)] || []
+      raise BorrowRefused, 'unknown pointer provenance' if strict && (values.empty? || values.include?('unknown') || values.include?(INIT_POINTER))
       record_loan_values(values)
+      if strict
+        # The callee reads or writes the memory behind the pointer: an access of the object the pointer is into, so a summary reads the argument
+        # (the caller's overlap rule then sees `f(v, v)` where one parameter's bit iterator is used after the other is resized).
+        values.each { |p| access(p, state, true) }
+        next
+      end
       values.each do |p|
         b = base_origin(p)
         if b.start_with?('ended:')
@@ -6491,6 +6534,7 @@ def system_effects_instance(templates, f, layouts = {})
     result_type = nil
     enters = false
     callables = []
+    literals = []
     lfunctor = nil
     args = params.each_with_index.map do |p, i|
       mode = t[:modes][i]
@@ -6583,7 +6627,7 @@ def system_effects_instance(templates, f, layouts = {})
       first_pointee = pointee if i == first
       # `addr` takes the object's address only: a union, or a struct the module has no layout for (a node's raw storage), is named
       # as `void`, which has no bytes to describe. A struct with a layout keeps its type (the (owned K ...) sources need it).
-      if mode == 'addr' && kind.nil? && (bh(pointee) == 'union' || (bh(pointee) == 'struct' && !layouts.key?(pointee[1].to_s)))
+      if mode == 'addr' && kind.nil? && (bh(pointee) == 'union' || bh(pointee) == 'array' || (bh(pointee) == 'struct' && !layouts.key?(pointee[1].to_s)))
         next ['addr', 'void']
       end
       # An address-only argument after the object keeps nothing of what it points to (an empty allocator): no copy to bound.
@@ -6667,6 +6711,13 @@ def system_effects_instance(templates, f, layouts = {})
         next ['read', pointee] if mode == 'peek'
         # A pointer element: the call keeps a copy of the pointer, which must be external or null (apply_call_effects).
         next ['keep', pointee] if (mode == 'copy' || mode == 'move') && i != first && bh(pointee) == 'ptr'
+        # A character array (a string literal forwarded to the key or value's constructor: `m.emplace("k", 1)`): the library builds
+        # the element from it and may keep its address (a std::string_view) or copy its characters (a std::string), so the array must
+        # be a string literal (constant data: no NUL is checked, so a global or heap array of unknown content is refused too, SYSTEM_LITERAL).
+        if (mode == 'copy' || mode == 'move') && i != first && bh(pointee) == 'array' && pointee.length == 3 && unconst(pointee[2]) == 'char'
+          literals << i
+          next ['external', 'void']
+        end
         if mode == 'copy' || mode == 'move'
           kept = system_effects_struct(pointee)
           break nil unless i != first && (scalar || kept == SYSTEM_EFFECTS_STRING || (kept && kept == system_effects_struct(first_pointee)) ||
@@ -6682,6 +6733,8 @@ def system_effects_instance(templates, f, layouts = {})
     enters = true if t[:infix] == 'vEEPT_' && t[:prefix].include?('shared_ptrI')
     SYSTEM_ENTER[name] = true if enters
     SYSTEM_CALLABLE[name] = callables unless callables.empty?
+    SYSTEM_LITERAL[name] = literals unless literals.empty?
+    SYSTEM_SAME[name] = [0, 1] if t[:prefix].include?('Bit_iterator_base') && params.length == 2
     SYSTEM_LFUNCTOR[name] = lfunctor if lfunctor
     tied = []
     t[:modes].each_with_index do |m, i|
@@ -7158,6 +7211,8 @@ def main(argv)
   SYSTEM_HELD_OFFSETS.clear
   CLOSURE_OPS.clear
   SYSTEM_CALLABLE.clear
+  SYSTEM_LITERAL.clear
+  SYSTEM_SAME.clear
   SYSTEM_LFUNCTOR.clear
   forms.each do |f|
     if bh(f) == 'borrow-held' && f.length == 3 && bh(f[1]) == 'struct' && f[1][1].is_a?(IRStr) && f[2].is_a?(String)

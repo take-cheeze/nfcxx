@@ -7,6 +7,18 @@
 
 #define BC_STUB_WORDS 5   /* [mfa x3] [call_bif] [function pointer] */
 
+/* for gdb: the top of the process's stack, word by word */
+void bc_dump(void)
+{
+    Process *p = erts_get_scheduler_data()->current_process;
+    Eterm *e;
+    int n = 0;
+    for (e = p->stop; e < STACK_START(p) && n < 60; e++, n++) {
+        const char *k = is_catch(*e) ? "catch" : is_CP(*e) ? "CP" : is_nil(*e) ? "nil" : "term";
+        erts_fprintf(stderr, "%3d %p %016lx %s\n", n, (void *) e, (unsigned long) *e, k);
+    }
+}
+
 static const ErtsCodeInfo *bc_find(const BeamCodeHeader *h, Eterm f, unsigned arity, int *ix)
 {
     int i;
@@ -115,6 +127,7 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
     const BeamCodeHeader *h;
     Module *modp;
     unsigned i, k, attached = 0, skipped = 0;
+    unsigned range_lo = 0, range_hi = (unsigned) -1;
     Eterm modatom;
     Eterm *hp;
 
@@ -148,9 +161,17 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
         m->loc[i] = ci ? erts_codeinfo_to_code(ci) : NULL;
     }
 
+    /* BEAMBC_RANGE=lo-hi: attach only the functions lo..hi-1 of each module (in the order of the generated table), to find the
+     * one that misbehaves. */
+    {
+        const char *r = getenv("BEAMBC_RANGE");
+        if (r) { range_lo = (unsigned) strtoul(r, (char **) &r, 10); if (*r == '-') range_hi = (unsigned) strtoul(r + 1, NULL, 10); }
+    }
     for (i = 0; i < m->nfuncs; i++) {
         BcFunc *f = &m->funcs[i];
         int ix;
+
+        if (i < range_lo || i >= range_hi) { skipped++; continue; }
         const ErtsCodeInfo *ci = bc_find(h, bc_atom(f->name), f->arity, &ix);
         BeamInstr *code, *end, *s;
 

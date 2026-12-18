@@ -1,5 +1,5 @@
 -module(lw).
--export([n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
+-export([u0/1, u1/1, u2/1, pf/3, m6/3, m7/3, n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
 never() -> erlang:load_nif("x", 0).    %% the loader pads functions of a module that may load a NIF
 fib(N) when N < 2 -> N;
 fib(N) -> fib(N-1) + fib(N-2).
@@ -43,4 +43,35 @@ m5(M) -> M#{a := changed}.
 r1(R) -> R#r{b = new, d = 4}.
 n1(L) -> length(L) + 1.
 n2(X) -> X + 100000000000000000000.
+m6(M, K, F) -> M#{K := F(K)}.
+m7(M, K, F) -> M#{K => F(K)}.
+%% a frame that is trimmed, a try around a recursive call, and a throw that passes through several frames of the same function
+pf([L | Ls], Blocks, Tried0) ->
+    Blk = maps:get(L, Blocks),
+    case Blk > 5 of
+        true ->
+            {Frames, Tried} = pf_do(L, Blocks, Tried0),
+            {F2, T2} = pf(Ls, Blocks, Tried),
+            {Frames + F2, T2};
+        false ->
+            try
+                pf(Ls, Blocks, Tried0)
+            catch
+                throw:{need, For, Tried1} = Reason ->
+                    case For > 3 of
+                        true ->
+                            {Frames, Tried} = pf_do(L, Blocks, Tried1),
+                            {F3, T3} = pf(Ls, Blocks, Tried),
+                            {Frames + F3, T3};
+                        false -> throw(Reason)
+                    end
+            end
+    end;
+pf([], _, Tried) -> throw({need, length(Tried), Tried}).
+pf_do(L, Blocks, Tried) -> {L + maps:size(Blocks), [L | Tried]}.
+%% u0 registers a catch handler and then has an instruction the lowering does not take (a receive): it stays interpreted, and the
+%% catch table of the module must not keep a row for it, or the handlers of u1 and u2 would get the wrong tags
+u0(F) -> try F() catch _:_ -> ok end, receive after 0 -> done end.
+u1(F) -> try F() catch error:R -> {err, R} end.
+u2(F) -> try F() catch throw:T -> {thrown, T}; error:R -> {error, R} end.
 run() -> ok.
