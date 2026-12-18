@@ -790,6 +790,14 @@ SYSTEM_FUNCTIONS = {}
 # modes of system_effects_instance): the functions of the program that only they reach (a lambda's operator(), a constructor of
 # the object make_shared builds) are checked, since the contract does not describe what that code does.
 SYSTEM_ENTER = {}
+# The functions whose range arguments (`sbyval` modes of system_effects_instance) must be tied to one object: name => the indices of
+# the by-value iterators. At the call each iterator's pointer must be an owned pointer under a loan of the same local or argument
+# object, else the call is refused (`range is not tied to one object`): begin() and end() of two vectors, or an end that is a pointer
+# of unknown provenance, name no range.
+SYSTEM_TIED = {}
+# The functions with an `ownpos` argument (system_effects_instance): name => the argument index of a position that must be exactly
+# begin() or end() of the call's own object (check_own_position).
+SYSTEM_OWNPOS = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
@@ -873,6 +881,54 @@ class LocalLifetime
       x.each { |y| defs.call(y) }
     end
     f.each { |x| defs.call(x) }
+    # The slots an iterator argument can be a temporary of: how often each slot is named in the function, and the callee of the call whose
+    # (sret T SLOT) argument writes it (exact_iterator_owner).
+    @slot_other = {}
+    @slot_writers = {}
+    slot_sym = lambda { |y| y.is_a?(IRSym) && y.sig == '$' ? y.name : nil }
+    @reg_slot = {}
+    @reg_mentions = {}
+    mentions = lambda do |x|
+      if x.is_a?(IRSym)
+        @slot_other[x.name] = (@slot_other[x.name] || 0) + 1 if x.sig == '$'
+      elsif x.is_a?(Array)
+        h = bh(x)
+        x.each { |y| @reg_mentions[y] = (@reg_mentions[y] || 0) + 1 if y.is_a?(String) && y.start_with?('%') }
+        # (let %R T (bitcast T2 $slot)): the slot's address in a register, which only the converting constructor of an iterator may use
+        # (std::vector's iterator to const_iterator): see the writer below.
+        if h == 'let' && x.length == 4 && bh(x[3]) == 'bitcast' && x[3].length == 3 && slot_sym.call(x[3][2]) && x[1].is_a?(String)
+          @reg_slot[x[1]] = slot_sym.call(x[3][2])
+          next
+        end
+        if h == 'call' && x.length == 5 && x[2].is_a?(IRSym) && x[2].sig == '&' && x[2].name.start_with?('_ZN9__gnu_cxx17__normal_iteratorI') &&
+           x[2].name.include?('EC1I') && slot_sym.call(x[3]) && x[4].is_a?(String) && @reg_slot[x[4]]
+          (@slot_writers[slot_sym.call(x[3])] ||= []) << ['conv', @reg_slot[x[4]], x[4]]
+          next
+        end
+        if (h == 'decl' || h == 'scope-end') && x.length >= 2 && slot_sym.call(x[1])
+          x.drop(2).each { |y| mentions.call(y) }
+          next
+        end
+        if h == 'copy' && x.length == 5 && slot_sym.call(x[2]) && slot_sym.call(x[3])
+          (@slot_writers[slot_sym.call(x[2])] ||= []) << ['copy', slot_sym.call(x[3])]
+          next
+        end
+        if h == 'byval' && x.length == 3 && slot_sym.call(x[2])
+          next
+        end
+        if h == 'sret' && x.length == 3 && slot_sym.call(x[2])
+          next
+        end
+        if h == 'call' && x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
+          x.drop(3).each do |arg|
+            next unless bh(arg) == 'sret' && arg.length == 3 && slot_sym.call(arg[2])
+            (@slot_writers[slot_sym.call(arg[2])] ||= []) << ['call', x[2].name]
+          end
+        end
+        x.each { |y| mentions.call(y) }
+      end
+    end
+    f.each { |x| mentions.call(x) }
     scan = lambda do |x|
       @symbols[x.name] = true if x.is_a?(IRSym) && x.sig == '$'
       return unless x.is_a?(Array)
@@ -3773,6 +3829,10 @@ class LocalLifetime
     ((summary[:alias] || []).map { |a| [a, false] } + summary[:into].map { |t| [t[:source], true] }).each do |a, raw|
       loaded[a.object_id] = loaded_values(resolved[a[:arg]], a[:offset], state, a[:exact], raw) if a[:loaded]
     end
+    tied = SYSTEM_TIED[x[2].name]
+    check_tied_range(resolved, tied, state, args) if tied
+    own = SYSTEM_OWNPOS[x[2].name]
+    check_own_position(resolved, own, state, args) if own
     summary[:uses].each { |a| use_held(resolved[a[:arg]], a[:offset], state) }
     positions = summary[:positions] || []
     # A position argument (a vector's iterator) names where the callee inserts or erases. The loans its pointers hold
@@ -4015,6 +4075,67 @@ class LocalLifetime
       next ['external'] if external_field?(root, at)
       held_values(root, at, state, raw) || owned_field(root) || ['unknown']
     end.map { |p| exact || p == INIT_POINTER ? p : moved(p) }.uniq.sort
+  end
+
+  # The owner place and loan of the pointer a by-value iterator argument holds: exactly one owned pointer that nothing moved (a pointer moved by
+  # arithmetic demotes its loan, see ranged/elem_lose, so begin() + k, ++it and the result of find() are not "exactly begin() or end()") and
+  # that no element source selected (vv[0].begin() is an element of the owner, not the owner). Raises the refusal MESSAGE otherwise.
+  # The library functions whose (sret T SLOT) calls write the slot (a temporary's name is reused by later statements), through plain whole-slot
+  # copies of it, when nothing else names the slot (no address taken, no other write: a named iterator that was incremented or assigned has
+  # more mentions). nil when any writer is not such a call.
+  def slot_origin_callees(slot, depth)
+    return nil if depth > 3 || (@slot_other[slot] || 0) > 0
+    writers = @slot_writers[slot]
+    return nil unless writers && !writers.empty?
+    out = []
+    writers.each do |w|
+      if w[0] == 'call'
+        out << w[1]
+      else
+        return nil if w[0] == 'conv' && @reg_mentions.fetch(w[2], 0) != 2
+        inner = slot_origin_callees(w[1], depth + 1)
+        return nil unless inner
+        out.concat(inner)
+      end
+    end
+    out
+  end
+
+  def exact_iterator_owner(r, state, message, role, arg)
+    # The argument must be a temporary of this very call: (byval T $tmp) where $tmp is named twice in the function, by the (sret T $tmp) of one
+    # call of a library begin() (cbegin, rbegin excluded) or end() and by this argument. A named iterator, one moved by `+`, `++` or the
+    # result of find() has other mentions or another writer.
+    place = bh(arg) == 'byval' && arg.length == 3 ? arg[2] : nil
+    callees = place.is_a?(IRSym) && place.sig == '$' ? slot_origin_callees(place.name, 0) : nil
+    raise BorrowRefused, message unless callees && !callees.empty? && callees.all? { |c| SYSTEM_FUNCTIONS.key?(c) }
+    kinds = callees.map do |c|
+      c.end_with?('5beginEv') || c.end_with?('6cbeginEv') ? 'begin' : c.end_with?('3endEv') || c.end_with?('4cendEv') ? 'end' : nil
+    end
+    raise BorrowRefused, message unless kinds.all? { |k| k && (role == 'any' || role == k) }
+    raise BorrowRefused, message unless r && r[2].length == 1 && !r[4]
+    values = state[pointer_key(r[2][0][1], r[2][0][2], 8)] || []
+    raise BorrowRefused, message unless values.length == 1
+    b = base_origin(values[0])
+    id = owned_loan(b)
+    raise BorrowRefused, message unless id && @loans[id] && @loans[id][0]
+    raise BorrowRefused, message if elem_tag(b)
+    [@loans[id][0], @loans[id][1]]
+  end
+
+  # The by-value iterators at INDICES of a call (first, last): exactly begin() and end() of one object, as temporaries of the call. An offset
+  # (begin() + k), a reversed pair, a named iterator or an end taken first names a range whose extent the checker does not know: refused.
+  def check_tied_range(resolved, indices, state, args)
+    message = 'range is not tied to one object'
+    owners = indices.each_with_index.map { |k, n| exact_iterator_owner(resolved[k], state, message, n == 0 ? 'begin' : 'end', args[k]) }
+    raise BorrowRefused, message unless owners.length == 2 && owners[0][0] == owners[1][0]
+  end
+
+  # The `ownpos` argument K of a call: exactly begin() or end() of the object argument 0 names, a temporary of the call.
+  def check_own_position(resolved, k, state, args)
+    message = "position is not the container's own begin() or end()"
+    owner = exact_iterator_owner(resolved[k], state, message, 'any', args[k])
+    object = resolved.find { |q| q[0] != 'init' }
+    raise BorrowRefused, message unless object && object[2].length == 1 && object[2][0][1] == owner[0]
   end
 
   # (uses K OFF): the pointers held at byte OFF of a call argument are used as values (compared), so they must not
@@ -5428,6 +5549,58 @@ def system_effects_closure(layouts, name, depth = 0)
   true
 end
 
+# Whether the struct is a std::unique_ptr whose only data is its one pointer, by the module's (borrow-layout ...) forms (the chain of
+# single-field bases down to the pointer: a deleter with state would add a second field): a unique_ptr gets its pointer only from the
+# contracts of its constructor from a pointer, reset and release, which take external memory, so a copy (a move) of one holds no local
+# address, and an empty deleter holds none either.
+def system_effects_unique_ptr?(layouts, name)
+  return false unless name.start_with?('_ZSt10unique_ptrI')
+  cur = name
+  8.times do
+    fields = layouts[cur]
+    return false unless fields && fields.length == 1
+    f = unconst(fields[0])
+    return true if bh(f) == 'ptr'
+    cur = system_effects_struct(f)
+    return false unless cur
+  end
+  false
+end
+
+# The Itanium letters of the builtin arithmetic types the algorithms accept: bool, char, signed/unsigned char, short, unsigned short, int,
+# unsigned, long, unsigned long, long long, unsigned long long, float, double.
+SYSTEM_BUILTIN_LETTERS = 'bcahstijlmxyfd'
+
+# Whether a function template's name has a builtin type as its value argument T (`...EEiE...`: the end of the iterator type, T, the end of the
+# argument list): an enum or class T is a name, and its operator== or conversion may be program code.
+def system_effects_builtin_targ?(name)
+  i = 0
+  while i + 3 < name.length
+    return true if name[i] == 'E' && name[i + 1] == 'E' && SYSTEM_BUILTIN_LETTERS.include?(name[i + 2]) && name[i + 3] == 'E'
+    i += 1
+  end
+  false
+end
+
+# Whether a by-value iterator struct (a vector's or string's __normal_iterator) holds one pointer to a scalar that is not a pointer, by
+# the module's (borrow-layout ...) forms: the elements an algorithm compares or moves are built-in values whose operations run no code of
+# the program (no user operator<, operator== or assignment inside the library body).
+def system_effects_scalar_iterator?(layouts, name)
+  # The element is named in the symbol: a builtin type is one letter (`Pi`, `PKc`), an enum or class is a name or a substitution. The layout
+  # alone cannot tell an enum from an int, and a program-defined operator== or operator< of an enum runs inside the algorithm.
+  pre = '_ZN9__gnu_cxx17__normal_iteratorIP'
+  return false unless name.start_with?(pre)
+  at = pre.length
+  at += 1 if name[at] == 'K'
+  return false unless name[at] && SYSTEM_BUILTIN_LETTERS.include?(name[at]) && %w[S N].include?(name[at + 1])
+  fields = layouts[name]
+  return false unless fields && fields.length == 1
+  first = unconst(fields[0])
+  return false unless bh(first) == 'ptr' && first.length == 2
+  elem = unconst(first[1])
+  elem.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(elem)
+end
+
 # Whether two types are the same, by the structure of their forms (a struct is named by its symbol).
 def same_system_type?(a, b)
   return a.to_s == b.to_s if a.is_a?(IRStr) || b.is_a?(IRStr)
@@ -5443,11 +5616,25 @@ def same_system_type?(a, b)
   a == b
 end
 
+# The name a template is matched against: EDG mangles a function template of a type with internal linkage (a struct of an anonymous
+# namespace, std::forward<Rec>) as `_ZN<n>_INTERNAL_<tu>St7forwardI...EE...`, a nested name whose first component is the unit's private
+# marker. The marker is dropped (`_ZNSt7forwardI...`), which is the form a library template's contract is written in.
+def system_effects_lookup_name(name)
+  return name unless name.start_with?('_ZN') && name.length > 14
+  i = 3
+  i += 1 while i < name.length && name[i] >= '0' && name[i] <= '9'
+  return name if i == 3 || name[i, 10] != '_INTERNAL_'
+  n = name[3, i - 3].to_i
+  return name if i + n >= name.length
+  '_ZN' + name[(i + n)..-1]
+end
+
 def system_effects_instance(templates, f, layouts = {})
   name = f[1].to_s
+  lname = system_effects_lookup_name(name)
   params = f[3].drop(1)
   templates.each do |t|
-    next unless name.start_with?(t[:prefix]) && name.index(t[:infix], t[:prefix].length)
+    next unless lname.start_with?(t[:prefix]) && lname.index(t[:infix], t[:prefix].length)
     next unless params.length == t[:modes].length && params.all? { |p| bh(p) == 'param' || (bh(p) == 'sret' && p.length == 3) }
     # A template without `result` or `(init "PREFIX")` names the object as its first argument. When the first argument is not of the
     # template's class (a std::function's operator() declares `std::string *` first) and the second is, the first is the
@@ -5503,7 +5690,7 @@ def system_effects_instance(templates, f, layouts = {})
       break nil if mode == 'value'
       # (position "PREFIX"): a struct passed by value (a vector's iterator), whose name starts with PREFIX, that names a position
       # in a container: the callee's own copy, which it does not read through and keeps nothing of.
-      if mode == 'position' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
+      if (mode == 'position' || mode == 'ownpos') && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
         next ['position', ty[1]]
       end
       # (byval "PREFIX"): the same by-value struct as a plain byval argument: a range's iterator, whose pointer the contract's
@@ -5511,6 +5698,15 @@ def system_effects_instance(templates, f, layouts = {})
       if mode == 'byval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
         next ['byval', ty[1]]
       end
+      # (sbyval "PREFIX"): the same, and the iterator's element is a scalar that is not a pointer (system_effects_scalar_iterator?): an
+      # algorithm over such a range runs only built-in operations on the elements.
+      if mode == 'sbyval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind) &&
+         system_effects_scalar_iterator?(layouts, ty[1][1].to_s)
+        next ['byval', ty[1]]
+      end
+      # `svalue`: a scalar (not a pointer) passed by value, the algorithm's value (std::iota's start).
+      next ['value', ty] if mode == 'svalue' && kind.nil? && ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty) && system_effects_builtin_targ?(lname)
+      break nil if mode == 'svalue' || mode == 'sbyval'
       break nil unless bh(ty) == 'ptr'
       pointee = unconst(ty[1])
       # `cstr` on a reference to a character array (a string literal bound to `const T &` with T = char[N]): the string read
@@ -5529,6 +5725,11 @@ def system_effects_instance(templates, f, layouts = {})
       # (position "PREFIX") on a pointer: the same position struct (a deque's iterator), read through the caller's copy.
       if mode == 'position' && kind && bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)
         next ['position-ref', pointee]
+      end
+      # `scalar`: a reference to a scalar that is not a pointer, read and not kept (the value an algorithm searches for or removes).
+      if mode == 'scalar' && kind.nil?
+        break nil unless pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee) && system_effects_builtin_targ?(lname)
+        next ['read', pointee]
       end
       first_pointee = pointee if i == first
       # `addr` takes the object's address only: a union, or a struct the module has no layout for (a node's raw storage), is named
@@ -5604,7 +5805,7 @@ def system_effects_instance(templates, f, layouts = {})
         if mode == 'copy' || mode == 'move'
           kept = system_effects_struct(pointee)
           break nil unless i != first && (scalar || kept == SYSTEM_EFFECTS_STRING || (kept && kept == system_effects_struct(first_pointee)) ||
-                                    (kept && system_effects_plain(layouts, kept)))
+                                    (kept && system_effects_plain(layouts, kept)) || (kept && mode == 'move' && system_effects_unique_ptr?(layouts, kept)))
           next [mode == 'copy' ? 'read' : 'write', pointee]
         end
         break nil if i != first && mode != 'external' && !(mode == 'result') && !scalar && !loaded.include?(i)
@@ -5615,7 +5816,20 @@ def system_effects_instance(templates, f, layouts = {})
     # The constructor from a raw pointer makes a control block whose disposal runs the destructor of the managed object.
     enters = true if t[:infix] == 'vEEPT_' && t[:prefix].include?('shared_ptrI')
     SYSTEM_ENTER[name] = true if enters
-    return ['call-effects', IRStr.new(name.bytes), ['returns', f[2][1]] + t[:returns], t[:throws], ['noescape'], ['closed'], ['args'] + args]
+    tied = []
+    t[:modes].each_with_index do |m, i|
+      tied << i if m.is_a?(Array) && m[0] == 'sbyval'
+      SYSTEM_OWNPOS[name] = i if m.is_a?(Array) && m[0] == 'ownpos'
+    end
+    SYSTEM_TIED[name] = tied if tied.length >= 2
+    # (from-arg K 0 auto): the alias is shared when the argument points to a const object (std::forward<const T &>), else exclusive.
+    rets = t[:returns].map do |r|
+      next r unless bh(r) == 'from-arg' && r.length == 4 && r[3].to_s == 'auto'
+      pk = params[r[1].to_i]
+      ty = pk && bh(pk) == 'param' ? unconst(pk[3]) : nil
+      r[0, 3] + [ty && bh(ty) == 'ptr' && bh(ty[1]) == 'const' ? 'shared' : 'exclusive']
+    end
+    return ['call-effects', IRStr.new(name.bytes), ['returns', f[2][1]] + rets, t[:throws], ['noescape'], ['closed'], ['args'] + args]
   end
   nil
 end

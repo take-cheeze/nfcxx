@@ -241,8 +241,8 @@
 (system-effects "_ZNSt10unique_ptrI" "ED1Ev" (returns) (nothrow) (args write))
 (system-effects "_ZNSt10unique_ptrI" "ED2Ev" (returns) (nothrow) (args write))
 ; unique_ptr(T *p): the object takes ownership of p, which must be external memory (a new expression's result), so a
-; local's address cannot be handed to it. (C1/C2 of the template constructor whose parameter is the pointer, PS0_.)
-(system-effects "_ZNSt10unique_ptrI" "vEEPS" (returns) (nothrow) (args init external))
+; local's address cannot be handed to it. (C1/C2 of the template constructor whose parameter is the pointer: `PS0_` for a class, `Pi` for a scalar, so the infix names only `P`; sixth batch: a scalar pointee used to slip past.)
+(system-effects "_ZNSt10unique_ptrI" "vEEP" (returns) (nothrow) (args init external))
 ; The rest of unique_ptr<T, D>, for any deleter: operator bool reads the object, reset(p) and release() take it exclusively
 ; (reset deletes the old object through the deleter, release hands the pointer back as external memory, as get() does), and
 ; the move constructor and move assignment move the pointer and the deleter between two objects of the class itself (move
@@ -481,3 +481,39 @@
 (system-effects "_ZSt7forwardIRA" "EOT_RNSt16remove_referenceIS" (returns (from-arg 0 0 shared)) (nothrow) (args read))
 ; Two type_info objects are compared by name: both are constant objects the compiler emits, external memory.
 (call-effects "_ZNKSt9type_infoeqERKS_" (returns bool) (nothrow) (noescape) (open) (args (external void) (external void)))
+; --- Library contracts, sixth batch (docs/notes/pathb-borrowck.md, "Library contracts, sixth batch") ---
+; std::move<T>(T &), std::forward<T>(remove_reference_t<T> &) and (&&), std::addressof(T &): a cast (or the address) of the argument,
+; the same address back, whatever T is (no code of T runs): the result aliases the argument, shared for a const object (`auto`), else
+; exclusive. A type without a layout (a struct with a member the checker has no model for) is named `void` by `addr`: the result then needs
+; no range. EDG's name for the instance with a type of internal linkage (`_ZN<n>_INTERNAL_...St7forward...`) is matched without the marker.
+(system-effects "_ZSt4moveI" "EONSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+(system-effects "_ZSt7forwardI" "EOT_RNSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+(system-effects "_ZSt7forwardI" "EOT_ONSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+(system-effects "_ZNSt7forwardI" "EEOT_RNSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+(system-effects "_ZNSt7forwardI" "EEOT_ONSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+(system-effects "_ZSt9addressofI" "EPT_RS" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+; erase(iterator) of std::map, std::set, std::unordered_map, std::unordered_set and std::string, and erase(first, last) of the string, are NOT
+; described: the iterator must be dereferenceable (not end(), not of an empty container, not of another container), which the checker cannot prove
+; (g.erase(m.end()), s.erase(s.find(missing)) and a.erase(b.begin()) are undefined; library6/erase_*_refused.cpp).
+; std::string::insert(const_iterator, char): the string is taken exclusively (a pointer or iterator into its characters is invalidated, as the
+; vector's insert), and the position is an `ownpos` argument: a `position` (its loans end at the call) that must be exactly begin() or end() of
+; THIS string, unmoved. An iterator of another string, or one moved by an unknown amount (begin() + 90), names no position of this one and is
+; refused (`position is not the container's own begin() or end()`). A char is a scalar: nothing it keeps is an address.
+(system-effects "_ZNSt7__cxx1112basic_stringI" "E6insertEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (ownpos "_ZN9__gnu_cxx17__normal_iteratorI") value))
+; Algorithms over a range of a vector's or string's scalar elements (`sbyval`: a __normal_iterator whose element is a scalar that is not a
+; pointer; `scalar`/`svalue`: the value searched for or written is a scalar too), with no callback: count, max_element, min_element, remove,
+; unique, iota, lower_bound, upper_bound and binary_search. Only built-in operations run on the elements, so no code of the program runs inside
+; the library body (unlike sort/find above, whose element's operators are trusted). The iterators are used at the call (`uses`: an iterator of a
+; vector that ended or was mutated through another loan is reported there), the elements are memory the vector owns, and an iterator result
+; is moved within the same elements (`loaded`). The iterator must come from one container: that is the caller's contract, as for sort.
+(system-effects "_ZSt5countIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
+(system-effects "_ZSt11max_elementIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZSt11min_elementIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZSt6removeIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
+(system-effects "_ZSt6uniqueIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZSt4iotaIN9__gnu_cxx17__normal_iteratorI" "EvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") svalue))
+(system-effects "_ZSt11lower_boundIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
+(system-effects "_ZSt11upper_boundIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
+(system-effects "_ZSt13binary_searchIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
+; vector::shrink_to_fit(): reallocates to the size, relocating the elements as reserve() does (the same trust: nothing enters the vector).
+(system-effects "_ZNSt6vectorI" "E13shrink_to_fitEv" (returns) (may-throw) (args write))
