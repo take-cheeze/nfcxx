@@ -3628,9 +3628,8 @@ function (one per call that can fail, hundreds in `Renderer::cl_matmul`'s lambda
 state, and then for the entries to drop with a second scan. The scans are now one native `grep` of the state per join (`guard_index`,
 made when a flag first needs it), and the shadows to drop come from that list. `join_values` returns a frozen (already sorted, widened)
 join result when the other side adds nothing, and `widen` returns a list with fewer than two members as it is. The results are
-unchanged (`tests/pathb-borrow`, `tests/borrowck`, and the checker's output on this file compared with the old checker's). The
-file's check takes about 14 minutes of CPU on a quiet machine (several times that before: the old checker was still in the same
-function after 40 minutes); a single lambda of `cl_matmul` still takes about 3 minutes. The rest is the number of `solve` rounds times the
+unchanged (`tests/pathb-borrow`, `tests/borrowck`; and on this file the whole standard output and standard error of the old and the new checker are
+byte-identical). The file's check takes 14 minutes of CPU on a quiet machine (the old checker: 32 minutes); a single lambda of `cl_matmul` still takes about 3 minutes. The rest is the number of `solve` rounds times the
 size of the state (`join_states`), which only a change of representation (a persistent state) would cut.
 
 ### Objects with uninitialized members
