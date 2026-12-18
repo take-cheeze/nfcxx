@@ -22,6 +22,7 @@
 #include "erl_utils.h"
 #include "erl_fun.h"
 #include "erl_bits.h"
+#include "big.h"
 
 typedef Eterm (*BcFn)(Process *c_p, Eterm *reg, ErtsCodePtr I);
 
@@ -97,6 +98,10 @@ static ERTS_INLINE Eterm *bc_hp(Process *c_p, Uint n)
  * there. In a frame E[0] is NIL (the slot is the callee's continuation pointer); the function's reserved stub stands in. */
 #define BC_MARK(E, STUB) do { if ((E)[0] == NIL) (E)[0] = (STUB); } while (0)
 #define BC_RAISE(R, STUB) do { c_p->freason = (R); c_p->current = NULL; BC_MARK(E, STUB); c_p->stop = E; return THE_NON_VALUE; } while (0)
+static const ErtsCodeMFA bc_apply3_mfa = {am_erlang, am_apply, 3};
+/* a failed apply/3: the error is erlang:apply/3's, with reg[0..2] = module, function, arguments (as fixed_apply left them) */
+#define BC_APPLY_ERROR(STUB) do { c_p->current = &bc_apply3_mfa; BC_MARK(E, STUB); c_p->stop = E; return THE_NON_VALUE; } while (0)
+#define BC_FAIL(STUB) do { c_p->current = NULL; BC_MARK(E, STUB); c_p->stop = E; return THE_NON_VALUE; } while (0)
 /* a failed arithmetic or comparison BIF in a body: the error is the BIF's, with its arguments (as handle_error wants them) */
 #define BC_BIF_ERROR(EP, A, B, STUB) do { reg[0] = (A); reg[1] = (B); BC_MARK(E, STUB); c_p->stop = E; c_p->current = &(EP)->info.mfa; return THE_NON_VALUE; } while (0)
 
@@ -191,6 +196,23 @@ static ERTS_INLINE Eterm *bc_gc_preserve(Process *c_p, Eterm *reg, Eterm *E, Uin
     return E;
 }
 
+/* the flags of a matched field, from the literal list of the loader's translation (little, native, signed) */
+static ERTS_INLINE Uint bc_match_flags(Eterm list)
+{
+    Uint flags = 0;
+    while (is_list(list)) {
+        Eterm *cons = list_val(list);
+        if (CAR(cons) == am_little) flags |= BSF_LITTLE;
+        else if (CAR(cons) == am_native) flags |= BSF_NATIVE;
+        else if (CAR(cons) == am_signed) flags |= BSF_SIGNED;
+        list = CDR(cons);
+    }
+#ifndef WORDS_BIGENDIAN
+    if (flags & BSF_NATIVE) flags |= BSF_LITTLE;
+#endif
+    return flags;
+}
+
 /* BS_GET_FIELD_SIZE: Size (a term) times Unit, in bits; 0 when it is not a non-negative small or overflows */
 static ERTS_INLINE int bc_field_bits(Eterm size, Uint unit, Uint *bits)
 {
@@ -269,6 +291,40 @@ static ERTS_INLINE Eterm bc_get_utf8(ErlSubBits *sb)
     }
     return result;
 }
+
+/* ---- select_val on many atoms: the atoms' terms sorted, each with the index of its pair ---- */
+typedef struct { Eterm key; int tgt; } BcSel;
+static ERTS_INLINE void bc_sel_build(BcSel *sel, const Eterm *keys, int n)
+{
+    int i, j;
+    for (i = 0; i < n; i++) {
+        BcSel x = {keys[i], i};
+        for (j = i; j > 0 && sel[j - 1].key > x.key; j--) sel[j] = sel[j - 1];
+        sel[j] = x;
+    }
+}
+static ERTS_INLINE int bc_sel_find(const BcSel *sel, int n, Eterm v)
+{
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (sel[mid].key == v) return sel[mid].tgt;
+        if (sel[mid].key < v) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+
+/* ---- bs_create_bin: the segments are described once, statically; the operands are resolved here, after any garbage collection ---- */
+enum { BC_O_X, BC_O_Y, BC_O_LIT, BC_O_IMM, BC_O_ATOM };
+#define BC_OPND(KIND, N) ((((Uint) (Sint) (N)) << 3) | (KIND))
+typedef struct {
+    BeamInstr p[5];       /* what erts_prepare_bs_construct_fail_info reads: [0] the BSC_ type, [1] the unit, [2] segment << 3 */
+    Uint src, size;       /* BC_OPND codes: the source and the size operand */
+    Sint flags_lit;       /* the literal that holds the flags list, or -1 */
+    Uint fixed;           /* the size in bits (bytes for a string) of a fixed-size segment */
+    const byte *str;      /* the bytes of a string segment */
+} BcSeg;
+int bc_create_bin(Process *c_p, Eterm *reg, Eterm **Ep, Uint alloc, Uint live, int n, const BcSeg *seg, const Eterm *lit, const Eterm *atoms, Eterm *dst);
 
 static ERTS_INLINE Eterm bc_dispatch_addr(Export *ep) { return (Eterm) ep->dispatch.addresses[erts_active_code_ix()]; }
 

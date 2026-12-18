@@ -139,7 +139,33 @@ module Beambc
     # bs_match: the commands run in order on the match context; the first that does not hold jumps to the fail label.
     def bs_match(fail, ctx, cmds)
       ctx_s = val(ctx)
-      l = ["{ ErlSubBits *sb = BC_SB(#{ctx_s});"]
+      # the heap the extracted fields need, reserved once up front as the loader's generator does
+      words = []
+      live = nil
+      j = 0
+      arity = { "ensure_at_least" => 2, "ensure_exactly" => 1, "skip" => 1, "get_tail" => 3, "binary" => 5, "integer" => 5, "=:=" => 3 }
+      while j < cmds.size
+        nm = @bf.atom_name(cmds[j][1])
+        n = arity[nm] or raise Unsupported, "bs_match command #{nm}"
+        a = cmds[j + 1, n]
+        case nm
+        when "get_tail" then words << "BUILD_SUB_BITSTRING_HEAP_NEED"; live ||= a[0]
+        when "binary" then words << "erts_extracted_bitstring_size(#{num_val(a[2])} * #{num_val(a[3])})"; live ||= a[0]
+        when "integer"
+          if num_val(a[2]).to_i * num_val(a[3]).to_i >= 60
+            words << "BIG_NEED_FOR_BITS(#{num_val(a[2])} * #{num_val(a[3])})"
+            live ||= a[0]
+          end
+        end
+        j += n + 1
+      end
+      l = ["{ Eterm ctx = #{ctx_s}; ErlSubBits *sb;"]
+      unless words.empty?
+        raise Unsupported, "bs_match live operand" unless live && live[0] == :u
+
+        l << "  E = bc_gc_preserve(c_p, reg, E, #{words.join(' + ')}, #{live[1]}, &ctx);"
+      end
+      l << "  sb = BC_SB(ctx);"
       i = 0
       while i < cmds.size
         c = cmds[i]
@@ -170,7 +196,7 @@ module Beambc
           l << "  { Eterm b = bc_sub_bits(c_p, sb, sb->start, #{bits}); sb->start += #{bits}; #{dst(dest)} = b; }"
         when "integer"
           _live, flags, size, unit, dest = take.call(5)
-          l << "  { Eterm r; c_p->stop = E; r = erts_bs_get_integer_2(c_p, #{num_val(size)} * #{num_val(unit)}, #{num_val(flags)}, sb); #{dst(dest)} = r; }"
+          l << "  { Eterm r; c_p->stop = E; r = erts_bs_get_integer_2(c_p, #{num_val(size)} * #{num_val(unit)}, #{flags_expr(flags)}, sb); #{dst(dest)} = r; }"
         when "=:="
           _live, size, value = take.call(3)
           l << "  { if (bc_peek_bits(sb, #{num_val(size)}) != #{num_val(value)}UL) #{fail_to(fail)} sb->start += #{num_val(size)}; }"
@@ -180,6 +206,134 @@ module Beambc
       end
       l << "}"
       l
+    end
+
+    # bs_create_bin Fail Alloc Live Unit Dst {list, Segments}: the segments are described by a static table after the loader's
+    # create_bin generator (the type that a fixed size makes, the flags), and bc_create_bin does the emulator's work.
+    BSC = { "append" => 0, "private_append" => 1, "binary" => 2, "binary_fixed" => 3, "binary_all" => 4, "float" => 5, "float_fixed" => 6,
+            "integer" => 7, "integer_fixed" => 8, "string" => 9, "utf8" => 10, "utf16" => 11, "utf32" => 12 }.freeze
+
+    def bs_opnd(o)
+      case o[0]
+      when :x, :xt then "BC_OPND(BC_O_X, #{o[1]})"
+      when :y, :yt then "BC_OPND(BC_O_Y, #{o[1] + 1})"
+      when :lit then "BC_OPND(BC_O_LIT, #{o[1]})"
+      when :a then "BC_OPND(BC_O_ATOM, #{o[1]})"
+      when :i
+        o[1].between?(-(1 << 40), 1 << 40) && o[1].between?(SMALL_MIN, SMALL_MAX) ? "BC_OPND(BC_O_IMM, #{o[1]}L)" : "BC_OPND(BC_O_LIT, #{big_literal(o[1])})"
+      else raise Unsupported, "bs_create_bin operand #{o[0]}"
+      end
+    end
+
+    def bs_create_bin(ops)
+      raise Unsupported, "bs_create_bin with a fail label" unless ops[0][0] == :f && ops[0][1].zero?
+
+      segs = ops[5][1].each_slice(6).to_a
+      raise Unsupported, "bs_create_bin segments" if segs.empty? || segs.any? { |g| g.size != 6 }
+
+      rows = []
+      strs = []
+      segs.each_with_index do |(nm, sn, un, fl, src, size), k|
+        name = @bf.atom_name(nm[1])
+        unit = num(un)
+        fixed = 0
+        str = "0"
+        sizecode = "0"
+        fixed_ok = ->(sz) { sz[0] == :i && sz[1] >= 0 && sz[1] * unit < (1 << 56) }
+        type =
+          case name
+          when "append" then 0
+          when "private_append" then 1
+          when "binary"
+            if size[0] == :a && @bf.atom_name(size[1]) == "all" then 4
+            elsif fixed_ok.call(size) then fixed = size[1] * unit; unit = 0; 3
+            else 2
+            end
+          when "float", "integer"
+            if fixed_ok.call(size) then fixed = size[1] * unit; unit = 0; name == "float" ? 6 : 8
+            else name == "float" ? 5 : 7
+            end
+          when "string"
+            raise Unsupported, "bs_create_bin string operand" unless src[0] == :u && size[0] == :i
+
+            fixed = size[1]
+            unit = 0
+            strs << [k, @bf.strings.byteslice(src[1], size[1]).bytes]
+            str = "bcstr#{k}"
+            9
+          when "utf8" then 10
+          when "utf16" then 11
+          when "utf32" then fixed = 32; 12
+          else raise Unsupported, "bs_create_bin segment #{name}"
+          end
+        srccode = type == 9 ? "0" : bs_opnd(src)
+        sizecode = bs_opnd(size) if [2, 5, 7].include?(type)
+        flit = fl[0] == :lit ? fl[1] : -1
+        rows << "{ {#{type}, #{unit}, #{num(sn) << 3}, 0, 0}, #{srccode}, #{sizecode}, #{flit}, #{fixed}, #{str} }"
+      end
+      l = ["{"]
+      strs.each { |k, bytes| l << "  static const byte bcstr#{k}[] = {#{bytes.empty? ? '0' : bytes.join(', ')}};" }
+      l << "  static const BcSeg bcs[] = {"
+      rows.each { |r| l << "    #{r}," }
+      l << "  };"
+      l << "  Eterm out;"
+      l << "  if (!bc_create_bin(c_p, reg, &E, #{heap_words(ops[1])}, #{num(ops[2])}, #{segs.size}, bcs, #{@p}lit, #{@p}atoms, &out)) BC_FAIL(#{errstub});"
+      l << "  #{dst(ops[4])} = out;"
+      l << "}"
+      l
+    end
+
+    # select_val: a few values are compared in turn; many small integers are a switch; many atoms are looked up in a table sorted by
+    # the atom's term, built the first time the instruction runs (atoms are numbered by the VM, so the order is known only then) -- until
+    # then, or while another scheduler is building it, the comparisons are made in turn
+    def select_val(ops)
+      pairs = ops[2][1].each_slice(2).to_a
+      chain = lambda do
+        pairs.map { |v, f| v[0] == :lit ? "if (EQ(v, #{val(v)})) #{fail_to(f)}" : "if (v == #{val(v)}) #{fail_to(f)}" } + [fail_to(ops[1])]
+      end
+      l = ["{ Eterm v = #{val(ops[0])};"]
+      kinds = pairs.map { |v, _| v[0] }.uniq
+      if pairs.size >= 6 && kinds == [:i] && pairs.all? { |v, _| v[1].between?(SMALL_MIN, SMALL_MAX) }
+        l << "  switch (v) {"
+        pairs.each { |v, f| l << "  case #{val(v)}: #{fail_to(f)}" }
+        l << "  default: #{fail_to(ops[1])} }"
+      elsif pairs.size >= 8 && kinds == [:a]
+        n = pairs.size
+        l << "  static BcSel sel[#{n}]; static int st;"
+        l << "  if (__atomic_load_n(&st, __ATOMIC_ACQUIRE) != 2) {"
+        l << "    int e = 0;"
+        l << "    if (__atomic_compare_exchange_n(&st, &e, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {"
+        l << "      Eterm ks[#{n}] = {#{pairs.map { |v, _| val(v) }.join(', ')}};"
+        l << "      bc_sel_build(sel, ks, #{n}); __atomic_store_n(&st, 2, __ATOMIC_RELEASE); } }"
+        l << "  if (__atomic_load_n(&st, __ATOMIC_ACQUIRE) == 2) {"
+        l << "    switch (bc_sel_find(sel, #{n}, v)) {"
+        pairs.each_with_index { |(_v, f), i| l << "    case #{i}: #{fail_to(f)}" }
+        l << "    default: #{fail_to(ops[1])} } }"
+        chain.call.each { |c| l << "  #{c}" }
+      else
+        chain.call.each { |c| l << "  #{c}" }
+      end
+      l << "}"
+      l
+    end
+
+    # a lookup in a map of a key: a literal key is hashed once (a hash map would hash it on every lookup)
+    def map_get(k, i) = map_get_expr(k, "map", val(k), i)
+
+    def map_get_expr(k, map, key, i)
+      return "get_map_element(#{map}, #{key})" unless %i[a lit i].include?(k[0])
+
+      "({ static erts_ihash_t hx#{i}; static int hr#{i}; if (!hr#{i}) { hx#{i} = erts_map_hash(#{key}); hr#{i} = 1; } get_map_element_hash(#{map}, #{key}, hx#{i}); })"
+    end
+
+    # the flags operand of a matched field: nil, a literal list or a number
+    def flags_expr(o)
+      case o[0]
+      when :a then "0"
+      when :lit then "bc_match_flags(#{@p}lit[#{o[1]}])"
+      when :u then o[1].to_s
+      else raise Unsupported, "flags operand #{o[0]}"
+      end
     end
 
     def num_val(o)
@@ -311,10 +465,18 @@ module Beambc
       raise Unsupported, "bif #{mod}:#{fun}/#{ar} traps" if mod == "erlang" && NO_GENERIC.include?(fun)
 
       fail_code = fail.nil? || fail[1].zero? ? "BC_BIF_ERROR_ARGS(#{@p}imp[#{imp_idx}], #{errstub}, #{args.size}, args);" : fail_to(fail)
-      l = ["{ Eterm args[3] = {0, 0, 0}; Eterm r;"]
+      l = ["{ Eterm args[3] = {0, 0, 0}; Eterm r = THE_NON_VALUE;"]
       args.each_with_index { |a, i| l << "  args[#{i}] = #{val(a)};" }
+      # map_get/2 and is_map_key/2 on a map are the lookup itself; anything else (no map, no key) is the BIF's to report
+      if mod == "erlang" && ar == 2 && %w[map_get is_map_key].include?(fun)
+        get = "({ Eterm map = args[1], key = args[0]; is_map(map) ? #{map_get_expr(args[0], 'map', 'key', 0)} : THE_NON_VALUE; })"
+        l << (fun == "map_get" ? "  r = #{get};" : "  { Eterm v = #{get}; if (is_value(v)) r = am_true; else if (is_map(args[1])) r = am_false; }")
+        l << "  if (is_non_value(r)) {"
+      else
+        l << "  {"
+      end
       l << "  c_p->stop = E; r = #{@p}bif[#{imp_idx}](c_p, args, (ErtsCodePtr) #{@p}bif); E = c_p->stop;"
-      l << "  if (is_non_value(r)) { #{fail_code} }"
+      l << "  if (is_non_value(r)) { #{fail_code} } }"
       l << "  #{dst(dest)} = r; }"
       l
     end
@@ -493,6 +655,24 @@ module Beambc
         env.each_index { |k| l << "  funp->env[#{k}] = env[#{k}];" }
         l << "  f = make_fun(funp); #{dst(ops[1])} = f; }"
         l
+      when "send"
+        k = resume_point
+        ["E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];",
+         "{ Eterm r; c_p->stop = E; c_p->fcalls--; r = erl_send(c_p, reg[0], reg[1]); E = c_p->stop;",
+         "  if (is_non_value(r)) { if (c_p->freason != TRAP) { c_p->current = NULL; BC_MARK(E, #{errstub}); } c_p->stop = E; return THE_NON_VALUE; }",
+         "  reg[0] = r; E[0] = NIL; }",
+         "R#{k}:;"]
+      when "apply", "apply_last"
+        arity = num(ops[0])
+        k = resume_point if name == "apply"
+        l = []
+        l << "E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];" if k
+        l << "{ const Export *ep; c_p->stop = E; ep = fixed_apply(c_p, reg, #{arity}, NULL, 0); E = c_p->stop;"
+        l << "  if (ep == NULL) BC_APPLY_ERROR(#{errstub});"
+        l << "  #{name == 'apply_last' ? "E += #{num(ops[1]) + 1};" : ''}"
+        l.concat((k ? native_call("ep->dispatch.addresses[erts_active_code_ix()]", arity, k) : native_tail("ep->dispatch.addresses[erts_active_code_ix()]", arity)).map { |x| "  #{x}" })
+        l << "}"
+        l
       when "call_fun", "call_fun2"
         k = resume_point
         if name == "call_fun2"
@@ -515,16 +695,19 @@ module Beambc
 
       # selection
       when "select_val"
-        pairs = ops[2][1].each_slice(2).to_a
-        l = ["{ Eterm v = #{val(ops[0])};"]
-        pairs.each { |v, f| l << (v[0] == :lit ? "  if (EQ(v, #{val(v)})) #{fail_to(f)}" : "  if (v == #{val(v)}) #{fail_to(f)}") }
-        l << "  #{fail_to(ops[1])} }"
-        l
+        select_val(ops)
       when "select_tuple_arity"
         pairs = ops[2][1].each_slice(2).to_a
         l = ["{ Eterm v = #{val(ops[0])}; Uint ar = arityval(*tuple_val(v));"]
-        pairs.each { |v, f| l << "  if (ar == #{num(v)}) #{fail_to(f)}" }
-        l << "  #{fail_to(ops[1])} }"
+        if pairs.size >= 3
+          l << "  switch (ar) {"
+          pairs.each { |v, f| l << "  case #{num(v)}: #{fail_to(f)}" }
+          l << "  default: #{fail_to(ops[1])} }"
+        else
+          pairs.each { |v, f| l << "  if (ar == #{num(v)}) #{fail_to(f)}" }
+          l << "  #{fail_to(ops[1])}"
+        end
+        l << "}"
         l
 
       # data
@@ -625,7 +808,7 @@ module Beambc
         l
       when "bs_get_integer2"
         live = num(ops[2])
-        ["{ Eterm ctx = #{val(ops[1])}; Eterm r; Uint bits; Uint flags = #{num(ops[5])};",
+        ["{ Eterm ctx = #{val(ops[1])}; Eterm r; Uint bits; Uint flags = #{flags_expr(ops[5])};",
          "  if (!bc_field_bits(#{val(ops[3])}, #{num(ops[4])}, &bits)) #{fail_to(ops[0])}",
          "  if (bits >= SMALL_BITS) {",
          "    ErlSubBits *sb = BC_SB(ctx);",
@@ -639,6 +822,8 @@ module Beambc
         dest = name == "bs_get_utf8" ? ops[4] : nil
         ["{ Eterm r = bc_get_utf8(BC_SB(#{val(ops[1])})); if (is_non_value(r)) #{fail_to(ops[0])}#{dest ? " #{dst(dest)} = r;" : ""} }"]
       when "bs_match" then bs_match(ops[0], ops[1], ops[2][1])
+      when "bs_create_bin" then bs_create_bin(ops)
+      when "bs_init_writable" then ["c_p->stop = E; reg[0] = erts_bs_init_writable(c_p, reg[0]); E = c_p->stop;"]
 
       # maps and records
       when "put_map_assoc", "put_map_exact"
@@ -658,13 +843,13 @@ module Beambc
       when "get_map_elements"
         pairs = ops[2][1].each_slice(2).to_a
         l = ["{ Eterm map = #{val(ops[1])}; Eterm r[#{pairs.size}];"]
-        pairs.each_with_index { |(k, _d), i| l << "  r[#{i}] = get_map_element(map, #{val(k)}); if (is_non_value(r[#{i}])) #{fail_to(ops[0])}" }
+        pairs.each_with_index { |(k, _d), i| l << "  r[#{i}] = #{map_get(k, i)}; if (is_non_value(r[#{i}])) #{fail_to(ops[0])}" }
         pairs.each_with_index { |(_k, d), i| l << "  #{dst(d)} = r[#{i}];" }
         l << "}"
         l
       when "has_map_fields"
         keys = ops[2][1]
-        ["{ Eterm map = #{val(ops[1])};"] + keys.map { |k| "  if (is_non_value(get_map_element(map, #{val(k)}))) #{fail_to(ops[0])}" } + ["}"]
+        ["{ Eterm map = #{val(ops[1])};"] + keys.each_with_index.map { |k, i| "  if (is_non_value(#{map_get(k, i)})) #{fail_to(ops[0])}" } + ["}"]
       when "update_record"
         size = num(ops[1])
         ups = ops[4][1].each_slice(2).to_a
