@@ -3,6 +3,69 @@
 module MonomirScalarize
   module_function
 
+  # A mask iterator needs the byte containing the first set bit. Fold
+  # the division into the lookup only when both temporaries are private.
+  def byte_scans(blocks)
+    scans = {}
+    blocks.each do |id, text|
+      next unless text.include?('"cttz_nonzero"')
+      call = text.match(/^\t\tCALL (var\d+) = "cttz_nonzero"<(?:u64|usize),>\(var\d+, \) goto (\d+) else \d+\z/)
+      next unless call
+      bits, target = call.captures
+      tail = blocks[target]
+      next unless tail && target != "0"
+      div = tail.match(/\A\t\tASSIGN (var\d+) = CAST #{bits} as usize;\n\t\tASSIGN var\d+ = BINOP \1 \/ 8 usize;/)
+      next unless div
+      uses ||= blocks.values.join("\n").scan(/\bvar\d+\b/).tally
+      next unless uses[bits] == 2 && uses[div[1]] == 2
+      edges ||= successors_for(blocks)
+      next unless edges.select { |_, targets| targets.include?(target) }.keys == [id]
+      blocks[target] = tail.sub(div[0], div[0].sub("BINOP #{div[1]} / 8 usize", "=#{div[1]}"))
+      scans[id] = true
+    end
+    scans
+  end
+
+  FORMAT_CALL = "ZRQG2cF10alloc0_0_03fmtH15closureformat_00g3cE9core0_0_03ops8function6FnOnce1gT09call_once0g"
+
+  # Verify the pinned map_or_else implementation. Its drop flag is
+  # initially clear and the None arm only forwards the closure result.
+  def format_wrappers(functions)
+    wrappers = {}
+    functions.each do |fn|
+      next unless fn[:header].start_with?("ZRIG2cE9core0_0_06option6Option1gBsCy11map_or_else3g")
+      body = fn[:body]
+      next unless body && body.include?(FORMAT_CALL) && body.include?("\tlet df0 = 0;\n")
+      cfg = body.scan(/^\t(\d+): \{\n(.*?)\n\t\}/m).to_h
+      next unless cfg["0"] == "\t\tSWITCH arg0 { 1, 3 }"
+      next unless cfg["1"] == "\t\tASSIGN var1 = ( );\n\t\tCALL var2 = #{FORMAT_CALL}(arg1, var1, ) goto 2 else 6"
+      next unless cfg["2"] == "\t\tDROP var0 IF df0;\n\t\tASSIGN var0 = =var2;\n\t\tSETFLAG df0 = 1;\n\t\tGOTO 5"
+      next unless cfg["5"] == "\t\tASSIGN RETURN = =var0;\n\t\tRETURN" && cfg["6"] == "\t\tDIVERGE"
+      wrappers[fn[:header].split("(").first] = FORMAT_CALL
+    end
+    wrappers
+  end
+
+  # On the None edge of Arguments::as_str, format() always invokes
+  # its default closure. Keep the original join for literal strings.
+  def direct_format(blocks, locals, wrappers)
+    return if wrappers.empty?
+    blocks.each do |id, text|
+      next unless text.include?("Option1gBsCy 0")
+      edge = text.match(/^\t\tASSIGN (var\d+) = ENUM ZRG2cE9core0_0_06option6Option1gBsCy 0 \{ \};\n\t\tASSIGN (var\d+) = =\1;\n\t\tGOTO (\d+)\z/)
+      next unless edge
+      join = blocks[edge[3]]
+      next unless join
+      call = join.match(/\A(\t\tASSIGN (var\d+) = &var\d+;\n\t\tASSIGN (var\d+) = \{ \2, \}: ZRG2cF10alloc0_0_03fmtH15closureformat_00g;\n)\t\tCALL (var\d+) = (\S+)\(#{edge[2]}, \3, fn <str as ::"alloc-0_0_0"::borrow::ToOwned>::to_owned<'static,>, \)( goto \d+ else \d+)\z/)
+      next unless call && wrappers[call[5]] && ![call[2], call[3]].include?(edge[2])
+      unit = "var#{locals.map { |n, _| n[3..].to_i }.max + 1}"
+      locals << [unit, "()"]
+      blocks[id] = text.sub(/\t\tGOTO \d+\z/) do
+        "#{call[1]}\t\tASSIGN #{unit} = ( );\n\t\tCALL #{call[4]} = #{wrappers[call[5]]}(#{call[3]}, #{unit}, )#{call[6]}"
+      end
+    end
+  end
+
   # Keep the assignment for subsequent uses. Branch on the original
   # boolean so a comparison can feed the jump without materializing !x.
   def branch_on_input(blocks, locals)

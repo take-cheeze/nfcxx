@@ -46,5 +46,19 @@ Dir.mktmpdir do |dir|
   changed = slice.gsub(" = 1 usize;", " = 2 usize;")
   fallback = fn.call(translate.call(changed), "reduce")
   abort "unrolled non-unit stride" unless fallback.scan("(wadd unsigned_long").size == 1
+
+  hash = compile.call("bench/hash")
+  entry = hash[/^fn ZRG1cD3bin4main0g\(.*?^\}/m] or abort "missing hash main"
+  %w[4find1g 7reserve1g].each do |method|
+    abort "missing inlined lookup #{method}" unless entry.match?(/^\t\tCALL .*8RawTable.*#{method}/)
+  end
+
+  fmt = compile.call("bench/format")
+  closure = "3fmtH15closureformat_00g3cE9core0_0_03ops8function6FnOnce1gT09call_once0g"
+  main = fn.call(translate.call(fmt), "main")
+  abort "missing direct format call" unless main.include?(closure)
+  abort "lost literal path" unless main.include?("11map_or_else")
+  changed = fmt.sub(/(CALL var2 = [^ ]+#{closure}.* goto 2 else )6/) { "#{$1}3" }
+  abort "unexpected format specialization" if fn.call(translate.call(changed), "main").include?(closure)
 end
-puts "ok   closure dispatch, byte loops and slice sums"
+puts "ok   closure dispatch, byte loops, slice sums, lookup inlining and formatting"

@@ -1,15 +1,62 @@
+--- a/src/expand/format_args.cpp
++++ b/src/expand/format_args.cpp
+@@ -862,2 +862,4 @@ namespace {
+                             flags |= 1 << Flag::Alternate;
++                        if(frag.args.zero_pad)
++                            flags |= 1 << Flag::SignAwareZeroPad;
+                         switch(frag.args.debug_ty)
 --- a/src/mir/optimise.cpp
 +++ b/src/mir/optimise.cpp
-@@ -1154,6 +1154,68 @@
+@@ -1154,6 +1154,108 @@
                  return val.is_Constant() && !val.as_Constant().is_Const();
              }
          }
++        // A lookup followed by a two-way match may call a second
++        // helper on one arm (e.g. reserve on a vacant entry). Require
++        // both arms to rejoin immediately after building their results.
++        static bool lookup_with_fallback(const ::HIR::Path& path, const ::MIR::Function& fcn)
++        {
++            const auto& blocks = fcn.blocks;
++            if( blocks.size() > 24 )
++                return false;
++            size_t statements = 0;
++            size_t calls[2], n = 0;
++            for(size_t i = 0; i < blocks.size(); ++i)
++            {
++                statements += blocks[i].statements.size();
++                if( statements > 64 )
++                    return false;
++                const auto* call = blocks[i].terminator.opt_Call();
++                if( !call || call->fcn.is_Intrinsic() )
++                    continue ;
++                if( n == 2 || !call->fcn.is_Path() || call->fcn.as_Path() == path )
++                    return false;
++                calls[n++] = i;
++            }
++            if( n != 2 )
++                return false;
++            const auto& lookup = blocks[calls[0]].terminator.as_Call();
++            const auto& test = blocks.at(lookup.ret_block);
++            const auto* sw = test.terminator.opt_Switch();
++            if( !test.statements.empty() || !sw || sw->val != lookup.ret_val || sw->targets.size() != 2 )
++                return false;
++            if( sw->targets[0] != calls[1] && sw->targets[1] != calls[1] )
++                return false;
++            const auto fast = sw->targets[0] == calls[1] ? sw->targets[1] : sw->targets[0];
++            const auto slow = blocks[calls[1]].terminator.as_Call().ret_block;
++            const auto* a = blocks.at(fast).terminator.opt_Goto();
++            const auto* b = blocks.at(slow).terminator.opt_Goto();
++            return a && b && *a == *b && blocks.at(*a).terminator.is_Return();
++        }
++
 +        // A small monomorphised routine can have many blocks just because
 +        // each intrinsic ends a block. Allow calls on diverging paths and
 +        // one helper around a conditional branch or a two-way switch.
 +        static bool small_fast_path(const ::HIR::Path& path, const ::MIR::Function& fcn, bool monomir)
 +        {
 +            const auto& blocks = fcn.blocks;
++            if( monomir && lookup_with_fallback(path, fcn) )
++                return true;
 +            if( blocks.size() > 20 )
 +                return false;
 +            size_t cost = 0;
@@ -69,7 +116,7 @@
          static bool can_inline(const ::HIR::Path& path, const ::MIR::Function& fcn, const std::vector<::MIR::Param>& params, bool minimal)
          {
              // TODO: If the function is marked as `inline(always)`, then inline it regardless of the contents
-@@ -1446,7 +1508,10 @@
+@@ -1446,7 +1548,10 @@
                      count += bb.statements.size();
                  by_hint = count < 100;
              }
