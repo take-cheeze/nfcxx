@@ -62,5 +62,31 @@ Dir.mktmpdir('mrbbc-eval-units') do |dir|
     raise "miss with an unseen source: #{out}#{err}" unless st.success? && out == "known\nNotImplementedError\n"
     checks += 1
   end
+
+  # a SOURCES LIST (a .txt, the closed world prelude first, the program last) is a program too: both discoveries find the
+  # program's units (the CRuby one runs only the last file: CRuby's core needs no prelude), and the build compiles the list
+  prelude = File.join(root, 'tests/mrbbc/runtime/closed_world_prelude.rb')
+  program = File.join(dir_programs, 'accessors.rb')
+  list = File.join(dir, 'list.txt')
+  File.write(list, "#{prelude}\n#{program}\n")
+  plain = File.join(dir, 'accessors-plain.json')
+  _, err, st = Open3.capture3(RbConfig.ruby, tool, 'discover', '--interp', program, '-o', plain)
+  raise "discover --interp accessors: #{err}" unless st.success?
+  %w[--interp].push(nil).each do |mode|
+    out = File.join(dir, "list-#{mode || 'cruby'}.json")
+    _, err, st = Open3.capture3(RbConfig.ruby, tool, 'discover', *mode, list, '-o', out)
+    raise "discover #{mode} of a sources list: #{err}" unless st.success?
+    key = ->(file) { JSON.parse(File.read(file)).map { |u| [u['kind'], u['class'], u['code']] }.sort }
+    raise "a sources list's units differ (#{mode || 'cruby'})" unless key.(out) == key.(plain)
+    checks += 1
+  end
+  list_rb = File.join(dir, 'list_units.rb')
+  _, err, st = Open3.capture3(RbConfig.ruby, tool, 'generate', plain, '-o', list_rb)
+  raise "generate: #{err}" unless st.success?
+  exe = ScriptWorldMrbbcBuild.build(sources: [list_rb, prelude, program], output: File.join(dir, 'accessors-list'))
+  out, err, st = Open3.capture3(exe)
+  expected = Open3.capture3(RbConfig.ruby, program)
+  raise "the prelude and the program: #{out}#{err}" unless st.success? && out == expected[0]
+  checks += 1
 end
 puts "class_eval of a String from compiled units: #{checks} checks passed (accessors, nested, miss, chain, singleton, anon; 3 layouts, default/stress GC)"

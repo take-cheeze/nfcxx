@@ -1,0 +1,1 @@
+[UnboundMethod, -2, [[:req, :a], [:opt, :b]], :bar, Foo, [5, 1, Sub], [7, 8, Foo], :baz, :hidden, [3, :mixed], UnboundMethod, [1, 1, Sub], NameError, NameError, TypeError, [2, 1, Foo], :baz]

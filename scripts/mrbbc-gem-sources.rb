@@ -3,7 +3,7 @@
 
 # The closed-world SOURCE LIST of a gem boot.
 #
-#   mrbbc-gem-sources.rb ENTRY.rb [--gem-home DIR] [-o sources.txt] [--ruby RUBY] [--report]
+#   mrbbc-gem-sources.rb ENTRY.rb [--gem-home DIR] [-o sources.txt] [--ruby RUBY] [--report] [--no-prelude]
 #
 # mrbbc compiles a closed program: every file the program loads is compiled in, in load order, and `require` /
 # `require_relative` are no-ops of the compiled program (mrbbc_require; the name is not looked up, so `$0`, `__FILE__` and
@@ -12,7 +12,8 @@
 # This runs ENTRY under CRuby (a subprocess; with --gem-home, GEM_HOME and GEM_PATH are DIR, so the gems of a
 # `gem install --install-dir DIR` are found), records the delta of $LOADED_FEATURES the run adds and writes the `.rb` files of
 # it in the order CRuby finished loading them (a file after the files it requires, which is the order to compile them in),
-# one absolute path a line, then ENTRY itself (it is the last: the requires in it are no-ops). A file the runtime already
+# one absolute path a line (the closed world's Ruby prelude, tests/mrbbc/runtime/closed_world_prelude.rb, FIRST unless
+# --no-prelude: the methods of CRuby's core a closed program answers in Ruby), then ENTRY itself (it is the last: the requires in it are no-ops). A file the runtime already
 # provides, or the emitter cannot and should not compile, is left out (the table below); `--report` prints each left-out
 # file and the reason to stderr. The exit status of ENTRY must be 0: a run that fails has loaded only a part of the boot.
 #
@@ -120,10 +121,14 @@ module MrbbcGemSources
     end
   end
 
-  # [kept, left_out(path, reason)] for a recorded run; the entry is the last of the kept.
-  def self.plan(entry, features, dirs)
+  # The closed world's Ruby prelude (tests/mrbbc/runtime/closed_world_prelude.rb): compiled before every other source.
+  PRELUDE = File.expand_path('../tests/mrbbc/runtime/closed_world_prelude.rb', __dir__)
+
+  # [kept, left_out(path, reason)] for a recorded run; the entry is the last of the kept, the prelude (with prelude: true)
+  # the first. The prelude is never a CRuby feature: CRuby runs the entry without it.
+  def self.plan(entry, features, dirs, prelude: false)
     entry = File.realpath(entry)
-    kept = []
+    kept = prelude ? [PRELUDE] : []
     left = []
     features.each do |path|
       next if path == entry
@@ -143,11 +148,13 @@ if $PROGRAM_NAME == __FILE__
   output = nil
   ruby = RbConfig.ruby
   report = false
+  prelude = true
   parser = OptionParser.new do |o|
     o.banner = "usage: #{File.basename($PROGRAM_NAME)} ENTRY.rb [--gem-home DIR] [-o sources.txt] [--ruby RUBY] [--report]"
     o.on('--gem-home DIR', 'GEM_HOME and GEM_PATH of the run') { |v| gem_home = File.expand_path(v) }
     o.on('-o', '--output FILE', 'write the list here (default: stdout)') { |v| output = v }
     o.on('--ruby RUBY', 'the CRuby to run the entry with (default: this one)') { |v| ruby = v }
+    o.on('--no-prelude', 'leave the closed world prelude (tests/mrbbc/runtime/closed_world_prelude.rb) out of the list') { prelude = false }
     o.on('--report', 'print the files left out, with the reason, to stderr') { report = true }
   end
   parser.parse!
@@ -159,13 +166,13 @@ if $PROGRAM_NAME == __FILE__
   rescue RuntimeError => e
     abort(e.message)
   end
-  kept, left = MrbbcGemSources.plan(entry, features, dirs)
+  kept, left = MrbbcGemSources.plan(entry, features, dirs, prelude: prelude)
   text = kept.map { |p| "#{p}\n" }.join
   if output
     File.write(output, text)
   else
     $stdout.write(text)
   end
-  warn "#{features.size} files loaded, #{kept.size - 1} kept (and the entry), #{left.size} left out"
+  warn "#{features.size} files loaded, #{kept.size - 1 - (prelude ? 1 : 0)} kept (and the entry#{prelude ? ' and the prelude' : ''}), #{left.size} left out"
   left.each { |path, why| warn "  left out #{path}: #{why}" } if report
 end

@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# mrbbc-eval-units.rb discover [--interp] PROGRAM.rb [-o UNITS.json] [-- ARGS...]
+# mrbbc-eval-units.rb discover [--interp] PROGRAM.rb|SOURCES.txt [-o UNITS.json] [-- ARGS...]
 # mrbbc-eval-units.rb generate UNITS.json [-o units.rb]
 #
 # Prototype of class-scope string eval in a closed world (docs/notes/discourse-closed-world-audit.md, "String eval"). A closed
@@ -18,6 +18,10 @@
 #             the units of the strings so far, lower them with the program, run it, and repeat until a run records nothing new.
 #             It also finds instance_eval of a class (its units run as `Cls.instance_eval { }`: class methods) and the
 #             strings of an anonymous class (Class.new, Struct.new, Module.new), keyed by the order the classes were made in.
+# PROGRAM may be a SOURCES LIST (a `.txt`: one path a line, the entry last; scripts/mrbbc-gem-sources.rb writes one, with the
+# closed world prelude, tests/mrbbc/runtime/closed_world_prelude.rb, first). --interp compiles every file of it (units first),
+# as the build does; the CRuby discovery runs the entry only, as CRuby's own core needs no prelude (and the prelude's no-op
+# `autoload` would break CRuby's loading).
 # A source that is not a self-contained body (it reads the caller's locals, or needs its file and line) is not a unit: discover
 # keeps it, and the lowering or the run reports it. An anonymous class has no name to put before the block: the CRuby
 # discovery skips it, and --interp gives it the key "#<anon:N>" (N-th anonymous class made) with a unit that takes the class.
@@ -52,7 +56,19 @@ HOOK = <<~'RUBY'
   at_exit { File.write(ENV.fetch('MRBBC_EVAL_UNITS_OUT'), JSON.pretty_generate(MrbbcEvalRecorder::UNITS)) }
 RUBY
 
+# [files to compile in order, the entry]: PROGRAM is a .rb file, or a sources list (.txt) whose last line is the entry
+def program_sources(program)
+  program = File.expand_path(program)
+  return [[program], program] unless File.extname(program) == '.txt'
+
+  files = File.readlines(program, chomp: true).reject { |l| l.strip.empty? || l.start_with?('#') }
+                .map { |l| File.expand_path(l, File.dirname(program)) }
+  abort "#{program}: an empty sources list" if files.empty?
+  [files, files.last]
+end
+
 def discover(program, out, args)
+  program = program_sources(program).last
   Dir.mktmpdir('mrbbc-eval-units') do |dir|
     hook = File.join(dir, 'hook.rb')
     File.write(hook, HOOK)
@@ -84,7 +100,7 @@ def discover_interp(program, out, args, max_rounds: 20)
   require_relative 'mrbbc-world-dump'
   nfcast = MrbbcWorldDump.nfcast_tool
   units = []
-  program = File.expand_path(program)
+  files, program = program_sources(program)
   max_rounds.times do |round|
     Dir.mktmpdir('mrbbc-eval-interp') do |dir|
       unit_rb = File.join(dir, 'units.rb')
@@ -92,7 +108,7 @@ def discover_interp(program, out, args, max_rounds: 20)
       ir = File.join(dir, 'program.ir')
       # a round has not seen every string yet: the calls of the methods they define are looked up at run time, not refused
       ENV['MRBBC_LOWER_UNKNOWN_SENDS'] = '1'
-      File.binwrite(ir, ScriptWorldMrbbcBuild.lower_ir(sources: [unit_rb, program], dir: dir))
+      File.binwrite(ir, ScriptWorldMrbbcBuild.lower_ir(sources: [unit_rb, *files], dir: dir))
       rec = File.join(dir, 'record.jsonl')
       status = nil
       Open3.popen3({ 'MRBBC_EVAL_RECORD' => rec, 'NFCAST_RB_TIER' => 'off' }, nfcast, ir, *args,
@@ -134,7 +150,7 @@ end
 case mode
 when 'discover'
   interp = !ARGV.delete('--interp').nil?
-  program = ARGV.shift or abort 'usage: mrbbc-eval-units.rb discover [--interp] PROGRAM.rb [-o UNITS.json]'
+  program = ARGV.shift or abort 'usage: mrbbc-eval-units.rb discover [--interp] PROGRAM.rb|SOURCES.txt [-o UNITS.json]'
   ARGV.shift if ARGV.first == '--'
   (interp ? method(:discover_interp) : method(:discover)).call(program, output || 'units.json', ARGV)
 when 'generate'

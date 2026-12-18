@@ -4365,7 +4365,7 @@ bool sclass_call(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
       alias_method_names(irep, insns, i, fresh, old) && (plain_symbol(fresh) || operator_symbol(fresh)) &&
       (plain_symbol(old) || operator_symbol(old)))
     return true;
-  if ((name == "include" || name == "prepend" || name == "remove_method") && sh.defined.count(name) == 0 &&
+  if ((name == "include" || name == "prepend" || name == "remove_method" || name == "undef_method") && sh.defined.count(name) == 0 &&
       in.op == mrb::OP_SSEND && in.args[2] >= 1 && in.args[2] != 15 && (in.args[2] >> 4) == 0)
     return true;
   const bool bare = in.op == mrb::OP_SSEND0 || in.args[2] == 0;
@@ -10069,6 +10069,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool file_open = k == 0 && n >= 1 && n <= 3 && name == "open";
   // recv.method(name) (mrbbc_method_new), and Method#arity, owner, receiver and to_proc (mrbbc_method_query)
   const bool method_new = !has_blk && n == 1 && k == 0 && name == "method";
+  // Module#instance_method and public_instance_method (mrbbc_instance_method), Method#unbind, UnboundMethod#bind and
+  // bind_call (mrbbc_method_unbind, mrbbc_method_bind, mrbbc_method_bind_call), when the program defines none of them
+  const bool inst_method = !dispatch && !has_blk && n == 1 && k == 0 && (name == "instance_method" || name == "public_instance_method");
+  const bool unbind_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "unbind";
+  const bool bind_call1 = !dispatch && !has_blk && n == 1 && k == 0 && name == "bind";
+  const bool bind_call_n = !dispatch && !has_blk && n >= 1 && n != 15 && k == 0 && name == "bind_call";
   // Klass.allocate: an instance of the class with no initialize run (mrbbc_alloc, as new makes one), when the program
   // defines no allocate
   const bool allocate_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "allocate";
@@ -10107,7 +10113,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !remove_const && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
       !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !autoload_noop && !math1 && !hash_merge && !hash_merge_blk && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
-      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && !allocate_call && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
+      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && !inst_method && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !signal_send && !pathname_send)
   {
     if (sh.unknown_const_recv == in.pc && !g_module_mode) {
@@ -10291,6 +10297,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (code == kMJoin) emit_unwind_check(c);
   } else if (method_new) {
     c.line("(eval (call void &\"mrbbc_method_new\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (inst_method) {
+    c.line("(eval (call void &\"mrbbc_instance_method\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
+           num(name == "public_instance_method" ? 1 : 0) + ")))");
+  } else if (unbind_call) {
+    c.line("(eval (call void &\"mrbbc_method_unbind\" " + c.reg(a) + " " + c.reg(a) + "))");
+  } else if (bind_call1) {
+    c.line("(eval (call void &\"mrbbc_method_bind\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
+  } else if (bind_call_n) {
+    const CallArgs ca = emit_call_args(c, "bcargv" + pc, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_method_bind_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+    emit_unwind_check(c);
   } else if (allocate_call) {
     const std::string obj = "allocobj" + pc;
     c.add_slot(obj, kV());
@@ -20167,10 +20184,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             break;
           }
         }
-        if (sh.sclass_bodies.count(&irep) != 0 && name == "remove_method" && sh.defined.count(name) == 0 && k == 0 &&
-            n >= 1 && n != 15 && in.op != mrb::OP_SSENDB) {
+        if (sh.sclass_bodies.count(&irep) != 0 && (name == "remove_method" || name == "undef_method") && sh.defined.count(name) == 0 &&
+            k == 0 && n >= 1 && n != 15 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "rmargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
-          c.line("(eval (call void &\"mrbbc_remove_singleton\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          c.line("(eval (call void &\"" + std::string(name == "remove_method" ? "mrbbc_remove_singleton" : "mrbbc_undef_singleton") + "\" " +
+                 c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
         // private_constant(names...) of a class or module body (not a `class << obj` one): the named constants of self become

@@ -2,7 +2,7 @@
 # scripts/mrbbc-gem-sources.rb on a tiny fake gem directory: the list holds the gem's files in load order (a file after the
 # files it requires) and the entry last; set.rb, monitor.rb, securerandom.rb, random/formatter.rb, native extensions and
 # rubygems internals are left out (the runtime has Set, Monitor and SecureRandom); singleton.rb stays (the runtime has no
-# Singleton); a `$0`/`__FILE__` guard and a `require_relative` in the entry do not matter; a failing entry is an error.
+# Singleton); the closed world prelude is first (--no-prelude leaves it out); a `$0`/`__FILE__` guard and a `require_relative` in the entry do not matter; a failing entry is an error.
 require 'fileutils'
 require 'open3'
 require 'rbconfig'
@@ -59,6 +59,11 @@ Dir.mktmpdir('mrbbc-gem-sources') do |dir|
   check.call(gem_files == %w[gems/gems/tinygem-1.0/lib/tinygem/a.rb gems/gems/tinygem-1.0/lib/tinygem/b.rb
                               gems/gems/tinygem-1.0/lib/tinygem.rb], "gem files in load order: #{gem_files.inspect}")
   check.call(rel.last == 'boot.rb', "the entry is last: #{rel.last}")
+  prelude = File.expand_path('../mrbbc/runtime/closed_world_prelude.rb', __dir__)
+  check.call(File.file?(prelude), 'the closed world prelude exists')
+  check.call(list.first == prelude, "the closed world prelude is first: #{list.first}")
+  check.call(list.count(prelude) == 1, 'the prelude is once in the list')
+  check.call(File.read(prelude).include?('def autoload('), 'the prelude answers autoload')
   check.call(list.all? { |p| p.start_with?('/') && p.end_with?('.rb') }, 'absolute .rb paths only')
   check.call(list.any? { |p| p.end_with?('/singleton.rb') }, 'singleton.rb stays: the runtime has no Singleton')
   %w[set.rb monitor.rb securerandom.rb random/formatter.rb].each do |name|
@@ -73,6 +78,12 @@ Dir.mktmpdir('mrbbc-gem-sources') do |dir|
   # without -o: the list on stdout, and the same
   stdout2, _e, status2 = Open3.capture3(RbConfig.ruby, tool, entry, '--gem-home', home)
   check.call(status2.success? && stdout2 == File.read(out), 'the list on stdout is the -o list')
+
+  # --no-prelude: the same list without the first line
+  out_np = File.join(dir, 'sources-np.txt')
+  _o, e_np, st_np = Open3.capture3(RbConfig.ruby, tool, entry, '--gem-home', home, '-o', out_np, '--no-prelude')
+  check.call(st_np.success?, "--no-prelude failed: #{e_np}")
+  check.call(File.readlines(out_np, chomp: true) == list.drop(1), '--no-prelude leaves the prelude out and nothing else')
 
   # a failing entry is an error, not a short list
   bad = File.join(dir, 'bad.rb')
