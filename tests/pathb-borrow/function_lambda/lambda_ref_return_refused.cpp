@@ -1,7 +1,7 @@
 // EXIT: 3
-// DIAG: refused: calls require lifetime/effect contracts
-// [&x] keeps the address of x: a std::function holding it and returned dangles. The constructor from a callable is described only
-// for a closure of plain data, so the call is refused.
+// DIAG: a std::function built from a closure that holds references needs one known local place
+// [&x] keeps the address of x: a std::function holding it and returned dangles. The closure holds a reference, so the function may
+// only be a local of the frame: built into the result it is refused.
 #include <functional>
 static std::function<int()> make() {
   int x = 5;
