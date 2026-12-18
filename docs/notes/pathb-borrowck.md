@@ -2032,7 +2032,14 @@ frame. A frame that holds a closure over this (or a `std::function`, which may h
   `reference_wrapper`, `void` as an element or pointee (`shared_ptr<void>`, `unique_ptr<void, D>`), and any name the parser does not
   understand. A back reference (`S0_`) names something spelled earlier in the same name and checked there; a closure type cut out of the name
   (see below) is the one place where a back reference could name a stripped type. Other calls: a std::function constructor out of library
-  names only, a C function (a name that does not start with `_Z`) other than `free`/`realloc`, and operator new. So `unique_ptr<A>::reset`,
+  names only, and operator new. **C functions are denied by default** (`MayFree::C_OK` is the short list of callback-free ones: string and memory
+  functions, `ctype`, `strto*`, math, `malloc`/`calloc`, `printf`/`puts`/`putchar`, `snprintf`): `raise`, `signal`, `atexit`, `exit`, `qsort`, `bsearch`,
+  `longjmp`, `fputs`/`fwrite`/`fflush`/`fprintf` on a `FILE*` (a `fopencookie` stream calls the program back), `free`, `realloc` and the `__cxa_*` exception
+  functions (an exception object's destructor runs program code) are not on it (`this_c_raise_refused.cpp`, `this_c_fputs_cookie_refused.cpp`,
+  `this_c_qsort_refused.cpp`). **Standard streams are denied**: `basic_ostream`, `basic_istream`, `basic_streambuf`, `basic_ios`, the string and file streams and the
+  `Si`/`So`/`Sd` abbreviations are not on the list, because `os << x` and `os.flush()` call the virtual functions of whatever buffer the stream wraps,
+  which may be a program class (`this_stream_virtual_refused.cpp`); the checker cannot tell a local `ostringstream` from a parameter's stream by the call's name, so no
+  stream operation is allowed in such a frame. So `unique_ptr<A>::reset`,
   `shared_ptr<Base>::reset`, `vector<shared_ptr<void>>::clear`, `optional<std::function>::reset`, `std::copy` into a vector of shared_ptr,
   `std::map<K, int>::count` with a program key and every `any`/`variant` operation are refused, while `unique_ptr<int>::reset`,
   `vector<int>::push_back`, `std::string`, `make_unique<int>` and `std::sort` over ints are not (`this_lib_*_refused.cpp`, `this_plain_calls_*_ok.cpp`).

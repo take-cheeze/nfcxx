@@ -1061,9 +1061,8 @@ module MayFree
   TYPE_OK = %w[vector basic_string char_traits allocator allocator_traits map set multimap multiset unordered_map unordered_set
                unordered_multimap unordered_multiset list deque forward_list stack queue priority_queue pair tuple array less greater
                equal_to not_equal_to less_equal greater_equal hash plus minus multiplies divides modulus negate logical_and logical_or
-               logical_not default_delete unique_ptr reverse_iterator move_iterator basic_string_view basic_ostream basic_istream
-               basic_ostringstream basic_istringstream basic_stringstream basic_ios ios_base basic_streambuf basic_ifstream basic_ofstream
-               basic_fstream basic_filebuf basic_stringbuf iterator_traits integral_constant remove_reference enable_if _MakeUniq __detail __single_object
+               logical_not default_delete unique_ptr reverse_iterator move_iterator basic_string_view
+               iterator_traits integral_constant remove_reference enable_if _MakeUniq __detail __single_object
                __cxx11 __gnu_cxx __normal_iterator __ops _Iter_less_iter _Val_less_iter _Iter_less_val _Iter_equal_to_iter
                _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate _Vector_base _Rb_tree
                _Rb_tree_iterator _Rb_tree_const_iterator _List_iterator _List_const_iterator _Deque_iterator _Hashtable
@@ -1075,6 +1074,13 @@ module MayFree
                 is_nothrow_move_constructible is_trivially_copyable is_enum is_pointer value __and_ __or_ __not_ remove_cv decay
                 _Require __is_swappable __is_nothrow_swappable is_move_assignable is_nothrow_move_assignable] + TYPE_OK).each_with_object({}) { |t, h| h[t] = true }.freeze
   HANDLER_OK = %w[_Function_handler _Base_manager _Function_base _Any_data _Manager_operation function integral_constant].each_with_object({}) { |t, h| h[t] = true }.freeze
+  C_OK = (%w[memcpy memmove memset memcmp memchr strlen strcmp strncmp strcpy strncpy strcat strncat strchr strrchr strstr strspn strcspn
+              strpbrk atoi atol atoll atof strtol strtoul strtoll strtoull strtod strtof abs labs llabs isalnum isalpha isdigit isspace isupper
+              islower isxdigit ispunct isprint toupper tolower malloc calloc printf puts putchar snprintf sprintf vsnprintf rand srand
+              __errno_location __stack_chk_fail __assert_fail sin cos tan asin acos atan atan2 sinh cosh tanh exp exp2 log log2 log10 pow sqrt
+              cbrt fabs floor ceil round trunc fmod hypot] +
+           %w[sin cos tan asin acos atan atan2 exp exp2 log log2 log10 pow sqrt cbrt fabs floor ceil round trunc fmod hypot].map { |f| f + 'f' })
+          .each_with_object({}) { |t, h| h[t] = true }.freeze
   BUILTIN = 'bcahstijlmxynofdegw'
   OPS = %w[nw na dl da ps ng ad de co pl mi ml dv rm an or eo aS pL mI mL dV rM aN oR eO ls rs lS rS eq ne lt gt le ge ss nt aa oo pp mm cm pm pt cl ix qu].freeze
 
@@ -1138,7 +1144,7 @@ module MayFree
       @i += 2
       return :std
     end
-    if c && 'absiod'.include?(c)
+    if c && 'abs'.include?(c) # allocator, basic_string, string: not the stream abbreviations (Si, So, Sd)
       @i += 2
       return :abbr
     end
@@ -1355,7 +1361,10 @@ module MayFree
   # [deny, [call operators and pseudo functions the call reaches]] for a call of a function the module has no body of (or a library one).
   def self.library(n, args = nil)
     return [true, []] if name_frees?(n)
-    return [false, []] unless n.start_with?('_Z') # a C function
+    unless n.start_with?('_Z')
+      # A C function: only the callback-free ones (no stdio on a FILE that may be a fopencookie stream, no signal, atexit, qsort, longjmp).
+      return [!C_OK[n], []]
+    end
     return [false, []] if n =~ /\A_Zn[wa]/ # operator new
     return [false, []] if n =~ /\A_ZSt(4moveI|7forwardI|9addressofI)/ # casts: no code runs
     deps = []
