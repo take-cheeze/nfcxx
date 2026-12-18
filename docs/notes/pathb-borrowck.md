@@ -1679,6 +1679,105 @@ no crash, before and after. The 20k "calls require contracts" refusals of the wh
 callees left above (a vector of a struct with a pointer or `std::variant` member, `emplace` into a map, `make_shared`, a lambda
 stored in a `std::function`), so the contracts here remove the library internals from the count but not those entry points.
 
+### Library contracts, fifth batch (`tests/pathb-borrow/library5/`)
+
+The census was run again with a temporary patch (not committed) that names the callee in `calls require lifetime/effect contracts`, over
+42 first-party files (the biggest users of `std::string` and `std::vector` of `lib/` and `tools/`, all eight effects files, the gate
+options). The callees most often without a contract that are sound to describe, and what was added (all `pathb-containers.effects`
+except the exception count in `pathb-stdlib.effects`; the tests are `tests/pathb-borrow/library5/*.cpp` in `run.sh`, `// EXIT:`/`// DIAG:`):
+
+**Ranges copied into a vector** (`ilist_range_ok.cpp`): `vector(initializer_list<T>, alloc)` (C1/C2), `vector(first, last, alloc)` over raw
+pointers and `vector::_M_range_initialize` (forward iterators), which copy elements from the source into the vector's own new
+allocation. Template modes (the checker only: `system-effects` is never seen by the QBE emitter, so the three parsers are unchanged):
+
+- `crange` is a pointer to the first element of a range the callee copies. The vector must be `std::vector<T, std::allocator<T>>` (a
+  stateful allocator is copied into the vector and may hold a local address: `allocator_*_refused.cpp`), and the element must be the
+  vector's own type T, a scalar that is not a pointer (a `span`), a `std::string`, a plain struct or a `std::vector` of those. A pointer
+  element, a `std::string_view`, and a source of another type (a `reference_wrapper<const long>` built from a `const long *`) get no
+  contract (`vector_ptr_ilist_refused.cpp`, `vector_ptr_range_refused.cpp`, `vector_string_view_range_refused.cpp`,
+  `vector_refwrapper_range_refused.cpp`). A struct is plain when its members are, **and** no copy or move constructor or assignment
+  defined in the module does more than copy members (`SYSTEM_EFFECTS_BAD_COPIERS`, for any constructor or assignment of the module that takes the struct itself first, by reference or by value, with any further parameters: `S(const S &, int = 0)`, `S(S &&, int = 0)`, `operator=(S)`; `copyctor_defarg_refused.cpp`, `copyctor_defarg_n_refused.cpp`, `movector_defarg_refused.cpp`, `assign_byval_refused.cpp`; the harmless `copyctor_defarg_ok.cpp` stays accepted: a body that refers to global data, or calls a
+  function that is not a copy/move/assignment/destructor that is itself such, makes the struct non-plain), since the library copies
+  through it unseen (`copyctor_leak_refused.cpp`, `copyctor_ilist_refused.cpp`, and `copyctor_pushback_refused.cpp`, which `push_back`
+  on main accepted too: the same rule fixes it).
+- `rend` (checker-internal `(rend T K)`, mapped to `addr`) is the end of the range that argument K begins. At the call both must name
+  one *local* object and the end must not be before the beginning, else `range end is not tied to its begin`: a range over two
+  objects, a reversed one, an end computed from a vector's `data()` or a parameter (unknown extent) is refused
+  (`range_different_objects_refused.cpp`, `range_reversed_refused.cpp`, `range_end_past_heap_refused.cpp`, `range_params_refused.cpp`).
+  So `vector(p, p + n)` over a vector's buffer or two pointer parameters is refused too.
+- `ilist` is a by-value `std::initializer_list` whose element type (from its layout) is the vector's and satisfies the same rule.
+
+The free-standing `std::uninitialized_copy`, `__uninitialized_copy_a`, `__do_uninit_copy` and `__uninit_copy` have **no** contract (an
+earlier version of this batch described them with a `heap` destination): the destination's extent and liveness cannot be stated, so a
+1-element block written with 3 elements or a freed block was accepted (`uninit_copy_heap_refused.cpp`; `memcpy` has the same blindness
+on main). Only the vector constructors, whose destination is the vector's own allocation, are described.
+
+A reference or pointer into the built vector keeps its loan: `ilist_stale_ref.cpp` (`loan-conflict` after `push_back`) and
+`vector_range_dangle.cpp` (`inactive-loan` after the vector ended). The end of a range one past the end of a *local array* (`a + 3` for
+`long a[3]`) is refused by the checker's local-access range check; `a + 2` is accepted. A `std::vector<std::string>` built from an
+initializer list also needs `__cxa_vec_dtor`, which has no contract.
+
+**A vector of plain vectors**: `system_effects_plain` (the rule for `copy`, `move`, `ccopy`, `cmove` elements) now counts a `std::vector<T>`
+as plain when it is `vector<T, std::allocator<T>>` and `T` is a scalar that is not a pointer, a `std::string`, a plain struct or such a vector: its elements are heap memory it
+owns, so a deep copy or a move of the buffer holds no local address. `push_back(vector&&)` and `push_back(const vector &)` of a
+`std::vector<std::vector<unsigned>>` are accepted (`vector_of_vector_ok.cpp`), a stale reference to an inner vector is `loan-conflict`
+(`vector_of_vector_stale.cpp`), and a vector of pointers is still refused (`vector_of_ptr_vector_refused.cpp`, `a pointer kept by a
+call may hold a local address`); a vector with a stateful allocator is not plain (`allocator_vecvec_refused.cpp`).
+
+**std::exception_ptr** (`pathb-stdlib.effects`): `_M_addref()` and `_M_release()` (libsupc++) read the exception_ptr (the pointer is not
+changed or kept) and change the count of the heap exception object; the copy constructor and the destructor are inline and are checked
+with them (`exception_ptr_ok.cpp`; copying one that ended is `use-after-scope`, `exception_ptr_dead.cpp`). They may run the exception's
+destructor, which sees no local of the caller (the exception was copied to the heap when it was thrown).
+
+Checker changes, for the record: the two template modes and the plain-vector rule above (`system_effects_instance`,
+`system_effects_plain`, two small helpers), all in the effects-template code; nothing else in `scripts/pathb-borrowck.rb` changed.
+An attempt to name `void` the pointee of an empty class that has a layout (so `optional<std::string>::operator->` would fit its
+`_M_get`) was dropped: it also made `optional<int>::operator*` pass, which `functions/optional_refused.cpp` keeps refused until a contract
+can test the engaged flag.
+
+Census (`scripts/pathb-borrowck-census.sh`, the gate view with the eight effects files; 42 files, 37 dumped), after the soundness fixes
+above (the first version of this batch also described the free-standing uninitialized copies and tied no range end): refused functions
+before and after, for the files that changed: `lib/ast/nfcast_jitprof.cpp` 244 -> 241, `lib/ffi/nfcffi_poly.cpp` 133 -> 128,
+`lib/poly/nfcpoly_ast.cpp` 112 -> 107, `lib/poly/nfcpoly_astro.cpp` 67 -> 65, `lib/poly/nfcpoly_c.cpp` 163 -> 160,
+`lib/poly/nfcpoly_cmake.cpp` 129 -> 122, `lib/uop/nfcuop_axera.cpp` 142 -> 125, `lib/uop/nfcuop_onnx_import.cpp` 72 -> 30,
+`lib/uop/nfcuop_onnxgrad.cpp` 45 -> 27, `lib/uop/nfcuop_opencl.cpp` 73 -> 70, `lib/uop/nfcuop_ort.cpp` 25 -> 20,
+`lib/uop/nfcuop_shaping.cpp` 120 -> 92, `lib/uop/nfcuop_ut.cpp` 285 -> 280, `lib/uop/nfcuop_wgsl.cpp` 29 -> 21, `tools/gc7000/interp.cpp` 140 -> 133,
+`tools/mrbbc/mrbbc_lower_main.cpp` 41 -> 38, `tools/pathb-ptx-emit/embed.cpp` 44 -> 36, `tools/pathb-ptx-emit/emit_module.cpp` 238 -> 226,
+`tools/pathb-ptx-emit/lower_types.cpp` 73 -> 68, `tools/pathb-spirv-emit/spv.cpp` 112 -> 56; the other files are unchanged (3203 -> 2961 over
+the 35 files that finished in both runs). No file gained a refusal, 0 errors, every file exits 3, no exit 2 and no crash.
+
+**Not added, and why.**
+
+- `vector::_M_realloc_insert`, `emplace_back` and the `push_back` of a first-party struct (`nfcpoly::detail::Var`, `TypeDesc`, `Node`,
+  `SymExpr`): the element has a pointer, a lambda or a non-plain member, so the copy may keep a local address; for the element types the
+  template accepts, `emplace_back`, `push_back` and `insert` already have contracts and `_M_realloc_insert` is only reached through
+  them, so a contract for it would change nothing.
+- The free-standing `uninitialized_copy` family (above), and `copy` over `std::move_iterator` or `__normal_iterator` ranges (passed as structs), `std::copy` and
+  `__copy_move*` to a destination that is not `heap`: the destination's extent and the source's cannot be stated (no count), and the
+  vector iterator forms from batch 3 already cover the vector-to-vector copies.
+- `std::forward<T>` and `std::move<T>` of a struct (`ByteInit`, `ArrInit`, `pair<n,n>`, the rec structs, lambdas): the result is the same
+  address, but a contract needs the type's layout to name its range, and these have none (inference fails for the same reason). A
+  `forward<const T &>` and a `forward<T>` would also need different alias kinds (shared, exclusive) the name pattern cannot tell apart.
+- `_Rb_tree` internals that appeared (`_M_erase`, `_S_key(node_base*)`, `begin`, `_M_insert_node`, `_M_emplace_hint_unique`,
+  `_M_create_node`, `_Rb_tree_rebalance_for_erase`, only for a `std::set<long>` and a `std::map<std::vector<std::string>, long>` and
+  two to four times each): `_M_insert_node` and the rebalance functions link heap nodes to the header that lives inside the map (a
+  local, possibly), so a contract would have to state an escape of the map's own address into heap memory, which the language cannot;
+  the others build a key from a `piecewise_construct` tuple of references or walk the tree, and are too rare to justify an untested
+  contract. Left.
+- `std::sqrt(float)` (`_ZSt4sqrtf`): sets `errno` on a domain error, which `pathb-libc.effects` leaves out of its `closed` math summaries on
+  purpose.
+- `std::vector<bool>` (`_Bit_iterator` `_M_incr`, `operator+`, `operator[]`): iterators hold a pointer into the bit storage and return
+  `_Bit_reference` structs by value; the aliases cannot be stated.
+- The string internals named as candidates (`_M_mutate`, `_S_copy`, `char_traits::copy/move/length/compare/assign`, `_M_check`,
+  `_M_construct`, `__throw_out_of_range_fmt`, `less<const char *>`) did not appear as the callee of a refusal in this census (the
+  `std::string` members that call them have contracts, so their bodies are not walked), so no contract was added for them.
+- `optional<std::string>` construction and assignment (`_Optional_payload` `_M_construct`, `emplace`, `operator=`), `std::make_shared`, a
+  `std::function` from a lambda, `__cxa_vec_dtor` (the array of temporaries of an `initializer_list<std::string>`): still refused, as in
+  batch 4.
+- The census's top callees are first-party functions (`nfcpoly::detail::Var`'s constructors, `TypeDesc::operator=`, `Context::impl`,
+  `from_var`, `arg_from`): they are checked code whose bodies are refused further down (a `std::function` or `std::variant` member, a
+  `void *` provenance), not library contracts.
+
 ### std::function from a lambda, and std::make_shared (`tests/pathb-borrow/function_lambda/`)
 
 The fourth batch left the constructor of a `std::function` from a callable (and its assignment, `_M_init_functor`, `_M_create`,

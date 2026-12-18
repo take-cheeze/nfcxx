@@ -481,6 +481,24 @@
 (system-effects "_ZSt7forwardIRA" "EOT_RNSt16remove_referenceIS" (returns (from-arg 0 0 shared)) (nothrow) (args read))
 ; Two type_info objects are compared by name: both are constant objects the compiler emits, external memory.
 (call-effects "_ZNKSt9type_infoeqERKS_" (returns bool) (nothrow) (noescape) (open) (args (external void) (external void)))
+
+; Fifth batch: copying a range into a vector's own new storage (docs/notes/pathb-borrowck.md, "Library contracts, fifth batch"). The callee
+; copies elements from a source range (`crange`, a pointer to the first element: a `span` for a scalar, a read for a std::string or a
+; plain struct) into storage it allocates, and keeps nothing of the source. The vector must be vector<T, std::allocator<T>> (a stateful
+; allocator is copied into the vector and may hold a local address), and the elements are values of the vector's own type T: a scalar
+; that is not a pointer, a std::string or a plain struct (no pointer or reference member, no user-written copy or move constructor,
+; which the library would call unseen). A pointer, std::string_view or std::reference_wrapper element, or a source of another type,
+; gets no contract and the call stays refused. The end of the range (`rend`) must be, at the call, a pointer to the same local object as
+; the beginning and not before it (apply_call_effects): a range of unknown extent (a parameter, a vector's data()) is refused.
+; The free-standing std::uninitialized_copy family has no contract: its destination is raw memory whose extent and liveness this language
+; cannot state. A range of iterators other than raw pointers (`__normal_iterator`, `std::move_iterator`) is not matched.
+(system-effects "_ZNSt6vectorI" "EC1ESt16initializer_listI" (returns) (may-throw) (args init ilist addr))
+(system-effects "_ZNSt6vectorI" "EC2ESt16initializer_listI" (returns) (may-throw) (args init ilist addr))
+(system-effects "_ZNSt6vectorI" "E19_M_range_initializeIP" (returns) (may-throw) (args write crange rend (byval "_ZSt20forward_iterator_tag")))
+; The constructor from a pointer range (the allocator argument is only an address).
+(system-effects "_ZNSt6vectorI" "EC1IP" (returns) (may-throw) (args init crange rend addr))
+(system-effects "_ZNSt6vectorI" "EC2IP" (returns) (may-throw) (args init crange rend addr))
+
 ; --- Library contracts, sixth batch (docs/notes/pathb-borrowck.md, "Library contracts, sixth batch") ---
 ; std::move<T>(T &), std::forward<T>(remove_reference_t<T> &) and (&&), std::addressof(T &): a cast (or the address) of the argument,
 ; the same address back, whatever T is (no code of T runs): the result aliases the argument, shared for a const object (`auto`), else
