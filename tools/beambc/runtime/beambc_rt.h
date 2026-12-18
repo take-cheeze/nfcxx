@@ -129,7 +129,7 @@ static ERTS_INLINE Eterm bc_term(const Eterm *reg, const Eterm *E, Eterm t)
 {
     switch (loader_tag(t)) {
     case LOADER_X_REG: return reg[loader_x_reg_index(t)];
-    case LOADER_Y_REG: return E[loader_y_reg_index(t) + 1];
+    case LOADER_Y_REG: return E[loader_y_reg_index(t)];
     default: return t;
     }
 }

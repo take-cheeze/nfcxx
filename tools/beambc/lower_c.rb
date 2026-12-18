@@ -58,6 +58,8 @@ module Beambc
           out << code
           funcs << [idx, f, nres]
         rescue Unsupported => e
+          # the catch handlers it registered before it failed are not in the table: the indices of the later ones follow
+          @catches.reject! { |ci, _| ci == idx }
           @skipped << [bf.atom_name(f[:name]), f[:arity], e.message]
         end
       end
@@ -166,7 +168,7 @@ module Beambc
     def ldr(o)
       case o[0]
       when :x, :xt then "make_loader_x_reg(#{o[1]})"
-      when :y, :yt then "make_loader_y_reg(#{o[1]})"
+      when :y, :yt then "make_loader_y_reg(#{o[1] + 1})" # the loader counts the continuation-pointer word: y(N) is E[N]
       else val(o)
       end
     end
