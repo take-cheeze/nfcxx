@@ -1534,9 +1534,10 @@ module MayFree
         deps << '<stdfn-ctor>'
         return [false, deps]
       end
-      return [false, deps] if s.start_with?('_ZNKSt8functionI') && s !~ /EclE/ # operator bool
-      deps << (s =~ /EclE/ ? '<stdfn-call>' : '<stdfn-drop>')
-      return [false, deps]
+      return [false, deps] if s =~ /\A_ZNKSt8functionI.*EcvbEv\z/ # operator bool
+      # A call, copy, assignment or destructor of a std::function: its callable may be one that this module never sees (set in another unit), so it is
+      # may-free here; a frame that makes the std::function itself from a visible closure is judged by LocalLifetime#stdfn_frame_guard.
+      return [true, deps]
     end
     # The library copies the closure and calls it with elements by value: a closure that holds a non-scalar (a string capture) or takes or
     # returns one by value allocates in the library, where the program may have replaced operator new.
@@ -1544,6 +1545,9 @@ module MayFree
     # A parameter that is a reference to a class is the call's own element type, spelled as a pointee in the name (the iterator), not a type the
     # element converts to.
     return [true, deps] unless used.uniq.all? { |c| (@closure_refs[c] || []).all? { |t| s.include?('P' + t) || s.include?('PK' + t) } }
+    # A closure with two class parameters (a two-range algorithm's comparison) is accepted only when both are the same class and the call spells at most one
+    # iterator type: otherwise the second parameter may be matched by the first range's element while the second range converts.
+    return [true, deps] unless used.uniq.all? { |c| r = @closure_refs[c] || []; r.length < 2 || (r.uniq.length == 1 && s.scan('__normal_iterator').length <= 1) }
     lib = s.start_with?('_ZSt') || s.start_with?('_ZNSt') || s.start_with?('_ZNKSt') || s.start_with?('_ZN9__gnu_cxx') || s.start_with?('_ZNK9__gnu_cxx')
     return [false, deps] if lib && plain_name?(s)
     [true, deps]
@@ -1755,6 +1759,11 @@ module MayFree
   end
 
   # Whether a call of N (with the argument forms ARGS) from a frame may free or destroy an object.
+  # Whether the pseudo callee of the std::function calls (or destructors) the module makes may free.
+  def self.pseudo_may?(n)
+    @may[n] || false
+  end
+
   def self.call?(n, args = nil)
     # A destructor of a program class run at the end of a scope, or on unwinding, may use the closure or this.
     return true if @known[n] && n =~ /D[12]Ev\z/ && !n.include?('Ul')
@@ -4829,6 +4838,39 @@ class LocalLifetime
     end
   end
 
+  # A std::function member called in a frame that holds a closure over this. The callable of a std::function that is a member, a parameter, a global or a
+  # result may have been set in another unit (an invisible handler that deletes the object), so the call is allowed only on a local that this frame
+  # filled from a closure or functor of this module (the template constructor), where MayFree knows every handler; a default-constructed local may be
+  # destroyed; operator bool reads no callable; copies, moves, assignments and swaps are refused.
+  def stdfn_frame_guard(name, args, summary, resolved)
+    refuse = lambda { raise BorrowRefused, 'a function that holds a closure over this (or a std::function) calls a std::function that may hold an unknown callable' }
+    obj = nil
+    summary[:args].each_index do |i|
+      ty = resolved[i][1]
+      obj ||= resolved[i] if i == 0 && ty.is_a?(Array) && bh(ty) == 'struct' && ty[1].to_s.start_with?('_ZSt8functionI')
+    end
+    refuse.call unless obj
+    local = !obj[4] && obj[2].length == 1 && !region?(obj[2][0][1])
+    root = local ? obj[2][0][1] : nil
+    @stdfn_known ||= {}
+    if name =~ /\A_ZNSt8functionI.*EC[12]I/
+      raise BorrowRefused, 'a function that holds a closure over this (or a std::function) makes a std::function of a callable the checker cannot see' if MayFree.call?(name, args)
+      refuse.call unless local
+      @stdfn_known[root] = true
+    elsif name =~ /\A_ZNSt8functionI.*EC[12]Ev\z/
+      refuse.call unless local
+    elsif name =~ /\A_ZNKSt8functionI.*EcvbEv\z/
+      nil
+    elsif name =~ /\A_ZNKSt8functionI.*EclE/
+      refuse.call unless local && @stdfn_known[root] && !MayFree.pseudo_may?('<stdfn-call>')
+    elsif name =~ /\A_ZNSt8functionI.*ED[012]Ev\z/
+      refuse.call unless local
+      refuse.call if @stdfn_known[root] && MayFree.pseudo_may?('<stdfn-drop>')
+    else
+      refuse.call
+    end
+  end
+
   # Whether this function makes a closure over this (a local or temporary of a closure type with the captured this, which a std::function
   # made of it holds a copy of).
   def this_closure_frame?
@@ -5237,8 +5279,12 @@ class LocalLifetime
     end
     check_callable_ranges(summary, resolved, held_resolved, state) if SYSTEM_CALLABLE.key?(x[2].name)
     lcf_before_call(x[2].name, summary, resolved, held_resolved, state)
-    if this_closure_frame? && MayFree.call?(x[2].name, x.drop(3))
-      raise BorrowRefused, "a function that holds a closure over this (or a std::function) calls something that may free or destroy an object"
+    if this_closure_frame?
+      if x[2].name =~ /\A_ZNK?St8functionI/
+        stdfn_frame_guard(x[2].name, x.drop(3), summary, resolved)
+      elsif MayFree.call?(x[2].name, x.drop(3))
+        raise BorrowRefused, "a function that holds a closure over this (or a std::function) calls something that may free or destroy an object"
+      end
     end
     # A loaded source is the pointer an argument holds before the call (an iterator's, which its operator++ moves).
     loaded = {}

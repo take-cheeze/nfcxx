@@ -2075,6 +2075,14 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
   in the call graph. A closure that takes a class by reference is therefore accepted only when the mangled class text appears in the call's name as a pointee (`P<T>` or `PK<T>`:
   the iterator's element), which compares the spelled types including cv-qualification, and a back-reference parameter (`S6_`) cannot be compared and is refused; scalars,
   pointers and references to builtins need no conversion that runs code (`this_pred_conv_*_refused.cpp`, `this_pred_same_class_ok.cpp`).
+- **std::function in such a frame** (`this_stdfn_member_call_refused.cpp`, `this_stdfn_param_call_refused.cpp`). The callable of a `std::function` that is a member, a parameter, a global or a
+  result may have been set in another unit, where a handler that deletes the object is invisible to the module's call graph. A call, copy, assignment, `swap` or destructor of a
+  `std::function` is therefore may-free everywhere (in a callee's body too), except in a guarded frame on a **local that the frame filled itself from a closure or functor of the
+  module** (the template constructor, which `LocalLifetime#stdfn_frame_guard` records per local): there every handler is visible and the call, the drop of its closures and the destructor are judged
+  by the call graph. A default-constructed local may be destroyed; `operator bool` reads no callable.
+- **Two-range algorithms.** A closure with two class-reference parameters (`equal`, `mismatch`, `lexicographical_compare` with a predicate) is accepted only when both are the same class and
+  the call spells at most one iterator type: matching each parameter against "some" element type in the name could accept a second range that converts. (`std::get`, `tie`, `optional`,
+  `bitset`, `variant` and pointer-to-member closures are not on any list: `this_other_std_types_refused.cpp`.)
 - **Unwinding.** The throwing members (`at`, `compare(pos, ...)`) are off the list, a function that throws is may-free, and a program destructor
   (`~Guard`) called from a guarded frame is refused: an exception unwinding through the frame runs the destructors of its locals, and one of them may call the closure
   after the throw has run a replaced `operator new` that freed the object (`this_unwind_guard_refused.cpp`, `this_unwind_guard2_refused.cpp`, `this_string_at_refused.cpp`).
