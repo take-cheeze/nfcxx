@@ -4659,6 +4659,7 @@ static MClass *core_class(const char *name) {
   if (strcmp(name, "Data") == 0) return builtin_cls(BC_DATA);
   if (strcmp(name, "FrozenError") == 0) return builtin_cls(BC_FROZEN_ERROR);
   if (strcmp(name, "Exception") == 0) return builtin_cls(BC_EXCEPTION);
+  if (strcmp(name, "SystemExit") == 0) return builtin_cls(BC_SYSTEM_EXIT);
   if (strcmp(name, "StandardError") == 0) return builtin_cls(BC_STANDARD_ERROR);
   if (strcmp(name, "RuntimeError") == 0) return builtin_cls(BC_RUNTIME_ERROR);
   if (strcmp(name, "Encoding") == 0) return builtin_cls(BC_ENCODING);
@@ -12280,7 +12281,8 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
-                                                "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational"};
+                                                "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational",
+                                                "SystemExit"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX || k == BC_RATIONAL ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -12301,6 +12303,8 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_WEAKREF_REF_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   /* NotImplementedError is a ScriptError, outside StandardError: a bare rescue does not take it */
   if (k == BC_SCRIPT_ERROR) sup = builtin_cls(BC_EXCEPTION);
+  /* exit's, outside StandardError too */
+  if (k == BC_SYSTEM_EXIT) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_NOT_IMPLEMENTED_ERROR) sup = builtin_cls(BC_SCRIPT_ERROR);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   /* a host stream's errors (a closed or exhausted File, mrbbc_file_open's) */
@@ -22421,9 +22425,8 @@ static int exit_status_of(const MV *status, int dflt) {
 
 /* Kernel#exit(status): the status is an Integer, true or false (no argument, or any other value, exits with 0).
  * Under mrbbc_run (a hosted program) it exits at once: no ensure clause runs and the exception handlers do not see it (a
- * deviation of the lowered program). Under mrbbc_run_status (a sketch) it raises SystemExit ("exit"), which no rescue
- * clause takes (the runtime has no SystemExit class, so not even `rescue Exception`) and for which each ensure clause on the
- * way out runs; mrbbc_run_status then returns MRBBC_RUN_EXIT, and mrbbc_run_exit_status() is the status. */
+ * deviation of the lowered program). Under mrbbc_run_status (a sketch) it raises SystemExit ("exit"), which `rescue =>
+ * e` does not take (`rescue Exception` does) and for which each ensure clause on the way out runs; mrbbc_run_status then returns MRBBC_RUN_EXIT, and mrbbc_run_exit_status() is the status. */
 void mrbbc_exit(MV *dst, const MV *status) {
   int code = exit_status_of(status, 0);
   rc_fput(dst, nil_value());
