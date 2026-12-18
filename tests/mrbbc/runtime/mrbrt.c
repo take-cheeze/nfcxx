@@ -741,6 +741,8 @@ static void raw_free(void *p, unsigned block) {
 #define MRBBC_POOL_SMALL 512
 #endif
 #define POOL_SMALL MRBBC_POOL_SMALL
+/* the pool that keeps live bits can coalesce its free cells and give its empty chunks back (pool_rebuild) */
+#define POOL_REBUILD_ON (MRBBC_GC_SETS && !MRBBC_GC_WALK && !MRBBC_GC_MMTK)
 /* the chunk: 64 KiB on a hosted system, 4 KiB on a bare-metal part (the Wio Terminal's 192 KiB SRAM also holds the fiber
  * stacks, which a 64 KiB chunk left no room for); -DMRBBC_POOL_CHUNK sets it */
 #ifndef MRBBC_POOL_CHUNK
@@ -948,7 +950,7 @@ static void raw_free(void *p, unsigned block) {
   pool_free[block] = p;
 }
 
-#if MRBBC_GC_CONSERVATIVE
+#if MRBBC_GC_SETS && !MRBBC_GC_MMTK
 /* g granules at p onto the free lists, in cells of POOL_SMALL bytes at most */
 static void pool_put(char *p, size_t g) {
   while (g > 0) {
@@ -960,9 +962,10 @@ static void pool_put(char *p, size_t g) {
   }
 }
 
-/* POOL_REBUILD: after a sweep, the free lists are made again from the chunks' live bits, so the free cells between two live
- * objects are one run (a list's cells of one size no longer pin it), and a chunk with no live object goes back to malloc
- * for the big objects and the program's own buffers. Every pooled cell in use has its bit (set_insert, mrbbc_flt_lit). */
+/* POOL_REBUILD: after a sweep or a drain, the free lists are made again from the chunks' live bits, so the free cells
+ * between two live objects are one run (a list's cells of one size no longer pin it), and a chunk with no live object goes
+ * back to malloc for the big objects and the program's own buffers. Every pooled cell in use has its bit (set_insert,
+ * mrbbc_flt_lit). */
 static void pool_rebuild(void) {
   size_t i, k, out = 0;
   for (k = 0; k <= POOL_SMALL / POOL_G; k++) pool_free[k] = NULL;
@@ -28315,6 +28318,10 @@ static void gc_collect(void) {
   rc_pin_roots();
   if (!rc_pin_short) rc_drain_table(0);
   rc_unpin();
+#if POOL_REBUILD_ON
+  /* counting frees between the traces, so the cells it frees would pin their chunks until the next one */
+  if (rc_freed != freed) pool_rebuild();
+#endif
 #if !MRBBC_STABLE_LOOKUP
   if (rc_freed != freed) {
     ivar_epoch++;  /* the caches may name a freed object or node (as after a collection) */
@@ -28772,8 +28779,8 @@ static void gc_collect(void) {
 #if MRBBC_STABLE_LOOKUP
   if (stable_freed != kind_freed[GC_CLS] + kind_freed[GC_DEF] + kind_freed[GC_RUN] + kind_freed[GC_NRUN]) meth_epoch++;
 #endif
-#if MRBBC_GC_CONSERVATIVE && defined(POOL_SMALL) && !MRBBC_GC_WALK && !RC_ZCT_ON
-  pool_rebuild(); /* (not under RC_ZCT: the table keeps cell addresses across collections) */
+#if POOL_REBUILD_ON
+  pool_rebuild();
 #endif
 #if RC_ZCT_ON
   gc_threshold = gc_forced ? rc_forced_threshold : auto_threshold();  /* (rc_zct_add may have lowered it) */
