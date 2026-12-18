@@ -227,7 +227,11 @@ module MonomirLoops
     values = {start: start, COUNT: count, NN: "ZRG3cE9core0_0_03ptr8non_null7NonNull1gCa",
               WIDE: "ZRG3cE9core0_0_03ptr8non_null7NonNull1gSCa",
               ITER: "ZRG3cE9core0_0_05slice4iter4Iter1gCa", MARKER: "ZRG2cE9core0_0_06marker11PhantomData1gBsCa"}
-    BYTE_ITER.each do |label, pattern|
+    match_iter(blocks, BYTE_ITER, values)
+  end
+
+  def match_iter(blocks, patterns, values)
+    patterns.each do |label, pattern|
       text = blocks[values[label]]
       return unless text
       # Array::iter may reborrow the shared slice before extracting

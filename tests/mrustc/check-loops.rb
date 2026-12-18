@@ -8,9 +8,12 @@ compiler = ENV.fetch("MRUSTC", "build/mrustc/src/bin/mrustc")
 std = ENV.fetch("MRUSTC_STD", "build/mrustc/src/output-1.90.0")
 Dir.mktmpdir do |dir|
   out = "#{dir}/prog"
-  system({"MRUSTC_TARGET_VER" => "1.90"}, compiler, "tests/mrustc/loop_ops.rs", "-o", out,
-         "-L", std, "--edition", "2021", "-C", "codegen-type=monomir", "-O", out: File::NULL, exception: true)
-  mir = File.read("#{out}.mir")
+  compile = lambda do |name|
+    system({"MRUSTC_TARGET_VER" => "1.90"}, compiler, "tests/mrustc/#{name}.rs", "-o", out,
+           "-L", std, "--edition", "2021", "-C", "codegen-type=monomir", "-O", out: File::NULL, exception: true)
+    File.read("#{out}.mir")
+  end
+  mir = compile.call("loop_ops")
   translate = lambda do |text|
     File.write("#{out}.mir", text)
     system(RbConfig.ruby, "scripts/monomir-to-pathb.rb", "#{out}.mir", "#{out}.ir", exception: true)
@@ -35,5 +38,13 @@ Dir.mktmpdir do |dir|
     original = fn.call(translate.call(changed), "fold")
     abort "unexpected unrolling" unless original.scan("(wmul unsigned_long").size == 1
   end
+
+  slice = compile.call("slice_reduction")
+  reduce = fn.call(translate.call(slice), "reduce")
+  abort "missing slice guard" unless reduce.include?("(le.u unsigned_long (const unsigned_long 64)")
+  abort "missing chunk or tail" unless reduce.scan("(wadd unsigned_long").size == 9
+  changed = slice.gsub(" = 1 usize;", " = 2 usize;")
+  fallback = fn.call(translate.call(changed), "reduce")
+  abort "unrolled non-unit stride" unless fallback.scan("(wadd unsigned_long").size == 1
 end
-puts "ok   closure dispatch and byte loops"
+puts "ok   closure dispatch, byte loops and slice sums"

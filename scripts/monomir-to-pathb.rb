@@ -2707,6 +2707,7 @@ $array_types = {}
 
 require_relative "monomir-scalarize" unless $borrow
 require_relative "monomir-loops" unless $borrow
+require_relative "monomir-vector" unless $borrow
 functions = []
 src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
   # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
@@ -2900,7 +2901,9 @@ functions.each do |fn|
 
   unless $borrow
     blocks.merge!(MonomirLoops.unroll_bytes(blocks, locals))
+    MonomirVector.unroll(blocks, locals)
     MonomirScalarize.thread_enum_moves(blocks, locals)
+    MonomirScalarize.branch_on_input(blocks, locals)
     successors = MonomirScalarize.successors_for(blocks)
     MonomirScalarize.spill_final_borrows(blocks, locals, successors)
   end
@@ -4233,6 +4236,23 @@ functions.each do |fn|
                 rt = regi; regi += 1
                 popcount.call(x, rt)
                 stmts << "(let %#{r} #{ty} %#{rt})"
+              elsif !$borrow && iname == "cttz_nonzero" && %w[u64 usize].include?(input_ty)
+                # The six high bits of a de Bruijn product distinguish
+                # each possible isolated low bit. A zero operand has no
+                # such bit, so retain the general path for cttz and u128.
+                factor = 0x03f7_9d71_b4cb_0a89
+                table = Array.new(64)
+                64.times { |i| table[((factor << i) >> 58) & 63] = i }
+                base, regi = materialize_bytes(table, stmts, regi, lines)
+                neg, bit, product, idx, ptr, byte = (regi..regi + 5).to_a
+                regi += 6
+                stmts << "(let %#{neg} #{ty} (wneg #{ty} #{x}))"
+                stmts << "(let %#{bit} #{ty} (and #{ty} #{x} %#{neg}))"
+                stmts << "(let %#{product} #{ty} (wmul #{ty} %#{bit} (const #{ty} #{factor})))"
+                stmts << "(let %#{idx} #{ty} (cshr #{ty} %#{product} (const #{ty} 58)))"
+                stmts << "(let %#{ptr} (ptr unsigned_char) (index #{base} %#{idx} 1))"
+                stmts << "(let %#{byte} unsigned_char (load unsigned_char %#{ptr}))"
+                stmts << "(let %#{r} #{ty} (iconv #{ty} %#{byte}))"
               elsif iname.start_with?("cttz")
                 r1 = regi; regi += 1
                 stmts << "(let %#{r1} #{ty} (not #{ty} #{x}))"

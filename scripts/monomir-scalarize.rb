@@ -3,12 +3,38 @@
 module MonomirScalarize
   module_function
 
+  # Keep the assignment for subsequent uses. Branch on the original
+  # boolean so a comparison can feed the jump without materializing !x.
+  def branch_on_input(blocks, locals)
+    types = locals.to_h
+    blocks.each do |n, text|
+      next unless text.include?("UNIOP ! ")
+      m = text.match(/^\t\tASSIGN (var\d+) = UNIOP ! (var\d+);\n\t\tIF \1 goto (\d+) else (\d+)\z/)
+      next unless m && m[1] != m[2] && types[m[1]] == "bool" && types[m[2]] == "bool"
+      blocks[n] = text.sub(/^\t\tIF .*\z/) { "\t\tIF #{m[2]} goto #{m[4]} else #{m[3]}" }
+    end
+  end
+
   # A wrapper constructs either variant, then a shared block moves the
   # result and immediately matches it. Copy that short block onto known
   # incoming edges so each can jump straight to the selected arm.
   def thread_enum_moves(blocks, locals)
+    types = locals.to_h
     blocks.each do |pred, block|
       next unless block.include?(" = ENUM ")
+      # If the predecessor already moved the constructed value, only
+      # the discriminant test remains at the join. A reference drop has
+      # no destructor and cannot change the active variant.
+      moved = block.match(/^\t\tASSIGN (var\d+) = ENUM (\S+) ([01]) \{ [^;\n]*\};\n((?:\t\tDROP var\d+;\n)?)\t\tASSIGN (var\d+) = =\1;\n\t\tGOTO (\d+)\z/)
+      if moved
+        src, ty, variant, drop, dst, target = moved.captures
+        next unless reference_drops?(drop, types)
+        next unless src != dst && types[src] == ty && types[dst] == ty
+        test = blocks[target]&.match(/\A\t\tSWITCH #{dst} \{ (\d+), (\d+) \}\z/)
+        next unless test
+        blocks[pred] = block.sub(/\t\tGOTO #{target}\z/) { "\t\tGOTO #{test[1 + variant.to_i]}" }
+        next
+      end
       ctor = block.match(/^\t\tASSIGN (var\d+) = ENUM (\S+) ([01]) \{ [^;\n]*\};\n(?:\t\tSETFLAG df\d+ = [01];\n)?\t\tGOTO (\d+)\z/)
       next unless ctor
       src, ty, variant, target = ctor.captures
@@ -21,7 +47,7 @@ module MonomirScalarize
       next unless join
       dst, extra, left, right = join.captures
       next if src == dst || extra == dst
-      next unless locals.assoc(src)&.last == ty && locals.assoc(dst)&.last == ty
+      next unless types[src] == ty && types[dst] == ty
 
       moves = text[0...text.index("\t\tSWITCH ")]
       arm = variant == "0" ? left : right

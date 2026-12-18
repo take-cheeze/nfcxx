@@ -237,3 +237,29 @@ abort "unknown predecessor" unless threaded["2"] == arms["2"] && threaded["3"] =
   abort "unsafe enum edge" unless blocks == arms.merge("3" => changed)
 end
 puts "ok   enum move edges"
+
+locals = [["var1", "Choice"], ["var2", "Choice"], ["var3", "u64"], ["var4", "&mut Foo"]]
+move = "\t\tASSIGN var1 = ENUM Choice 1 { var3, };\n\t\tDROP var4;\n\t\tASSIGN var2 = =var1;\n\t\tGOTO 3"
+test = "\t\tSWITCH var2 { 4, 5 }"
+blocks = {"0" => move, "3" => test}
+MonomirScalarize.thread_enum_moves(blocks, locals)
+abort "moved tag" unless blocks == {"0" => move.sub("GOTO 3", "GOTO 5"), "3" => test}
+[[move.sub("DROP var4", "DROP var3"), test], [move, test.sub("var2", "var1")],
+ [move, "\t\tDROP var4;\n" + test]].each do |pred, join|
+  blocks = {"0" => pred, "3" => join}
+  MonomirScalarize.thread_enum_moves(blocks, locals)
+  abort "unsafe moved tag" unless blocks == {"0" => pred, "3" => join}
+end
+
+cond = "\t\tASSIGN var2 = UNIOP ! var1;\n\t\tIF var2 goto 1 else 2"
+bools = [["var1", "bool"], ["var2", "bool"]]
+blocks = {"0" => cond}
+MonomirScalarize.branch_on_input(blocks, bools)
+abort "negated branch" unless blocks["0"] == cond.sub("IF var2 goto 1 else 2", "IF var1 goto 2 else 1")
+[[cond.gsub("var1", "var2"), bools], [cond, [["var1", "u64"], ["var2", "u64"]]],
+ [cond.sub("IF", "ASSIGN var1 = false;\n\t\tIF"), bools]].each do |text, types|
+  blocks = {"0" => text}
+  MonomirScalarize.branch_on_input(blocks, types)
+  abort "unsafe negated branch" unless blocks["0"] == text
+end
+puts "ok   moved tags and boolean branches"

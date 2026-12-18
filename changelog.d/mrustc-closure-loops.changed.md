@@ -1,1 +1,2 @@
 - Reduce HashMap lookup instructions by specializing known closure calls and unrolling short fixed-size byte loops in the Rust monomir backend.
+- Reduce instructions for unsigned 64-bit slice sums, HashMap probes and branches on known enum variants or negated booleans in the Rust monomir backend.
