@@ -1,5 +1,5 @@
 -module(lw).
--export([bs1/1, bs2/1, bs3/1, bs4/1, bs5/1, bs6/1, bs7/1, q1/2, u0/1, u1/1, u2/1, pf/3, m6/3, m7/3, n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
+-export([sd1/2, sd2/1, ap1/3, ap2/3, ap3/2, bc1/2, bc2/1, bc3/3, bc4/2, bc5/2, bc6/1, bc7/2, bc8/2, bc9/1, bs1/1, bs2/1, bs3/1, bs4/1, bs5/1, bs6/1, bs7/1, q1/2, u0/1, u1/1, u2/1, pf/3, m6/3, m7/3, n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
 never() -> erlang:load_nif("x", 0).    %% the loader pads functions of a module that may load a NIF
 fib(N) when N < 2 -> N;
 fib(N) -> fib(N-1) + fib(N-2).
@@ -75,6 +75,27 @@ u0(F) -> try F() catch _:_ -> ok end, receive after 0 -> done end.
 u1(F) -> try F() catch error:R -> {err, R} end.
 u2(F) -> try F() catch throw:T -> {thrown, T}; error:R -> {error, R} end.
 q1(F, A) when is_function(F, A) -> yes; q1(_, _) -> no.
+%% send
+sd1(P, M) -> P ! M.
+sd2(N) -> P = self(), [P ! {m, I} || I <- lists:seq(1, N)], length([x || _ <- lists:seq(1, N)]) + collect(N, 0).
+collect(0, A) -> A;
+collect(N, A) -> receive {m, I} -> collect(N - 1, A + I) end.
+%% apply
+ap1(M, F, A) -> M:F(A).
+ap2(M, F, A) -> {M:F(A, A), M:F(A), done}.
+ap3(F, L) -> apply(lists, F, L).
+%% binary construction
+bc1(X, Y) -> <<X:16/little, Y/binary, "ab", 3:5, (X + 1):8/signed, 1.5/float>>.
+bc2(S) -> <<S/binary, 1>>.
+bc3(X, N, B) -> <<X:N, B:N/unit:8-binary, 16#20AC/utf8, X/utf16-little, X/utf32>>.
+bc4(L, Acc) -> bc4l(L, Acc).
+bc4l([], Acc) -> Acc;
+bc4l([H | T], Acc) -> bc4l(T, <<Acc/binary, H:16, "x">>).
+bc5(L, _) -> << <<(X + 1)>> || <<X>> <= L >>.
+bc6(N) -> <<0:N, 1:3, -1:12, (1 bsl 70):80, 3.25:32/float, 7.5:64/float-little, (N * 2):8/native>>.
+bc7(A, B) -> <<A:8/binary-unit:1, B/bitstring>>.
+bc8(X, Y) -> <<X/float, Y:2/binary-unit:8, (X * 2)/float-big>>.
+bc9(L) -> iolist_to_binary([<<I:8, (I * 2):16/little>> || I <- L]).
 %% binary matching
 bs1(<<A, B, Rest/binary>>) -> {A, B, Rest}; bs1(_) -> no.
 bs2(<<"GET ", P/binary>>) -> {get, P}; bs2(<<"PUT ", P/binary>>) -> {put, P}; bs2(_) -> other.
