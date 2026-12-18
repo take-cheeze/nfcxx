@@ -2138,6 +2138,8 @@ end
         end
         raise QbeUnsupported, "statement #{sx(item)}" unless head(item[1]) == "call"
 
+        return if nonzero_scan?(item[1])
+
         # A fetch-and-add whose old value is discarded (a shared_ptr's count) is the same locked xadd, not a libatomic call.
         if atomic_fetch?(item[1])
           atomic_fetch_lines(fresh, nil, item[1])
@@ -2335,7 +2337,9 @@ end
       when "fconv" then float_conv_lines(dst, t, rv[2])
       when "cf2i" then float_to_int_lines(dst, t, rv[2])
       when "call"
-        if atomic_fetch?(rv)
+        if nonzero_scan?(rv)
+          @lines << "  #{dst} =l xbsf #{op(rv[3])}"
+        elsif atomic_fetch?(rv)
           atomic_fetch_lines(dst, c, rv)
         elsif atomic_cas?(rv)
           atomic_cas_lines(dst, rv)
@@ -3276,6 +3280,12 @@ end
     # across the locked add (load.c), and the add is kept when its old value is unused (a shared_ptr's count). Before them the
     # lowering read a stale register (tests/cases/qbe_atomics.cpp, tests/pathb-qbe/cases/gaps_atomic.cpp), and was off.
     ATOMIC_XADD = true
+
+    # Private monomir intrinsic emitted only after the driver probes QBE.
+    def nonzero_scan?(c)
+      c.length == 4 && c[2].is_a?(Ref) && c[2].sigil == "&" &&
+        c[2].raw.delete('"') == "__nfcxx_cttz_nonzero64"
+    end
 
     def atomic_fetch?(c)
       return false unless ATOMIC_XADD && Qbe.xadd

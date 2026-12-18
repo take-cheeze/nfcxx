@@ -86,7 +86,14 @@ compile_backend() {
       fi
     fi
   fi
-  "${translate[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
+  # Existing installations and NFCXX_QBE overrides may predate xbsf.
+  local scan=0 target=${PATHB_QBE_TARGET:-$(uname -m)}
+  if [[ $target == amd64* || $target == x86_64 ]] &&
+     printf '%s\n' 'function l $probe(l %x) {' '@start' ' %n =l xbsf %x' ' ret %n' '}' |
+       "${NFCXX_QBE:-$root/build/qbe/qbe}" -t amd64_sysv - >/dev/null 2>&1; then
+    scan=1
+  fi
+  MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: monomir-to-pathb failed" >&2; exit 1; }
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
   # the QBE text was before.

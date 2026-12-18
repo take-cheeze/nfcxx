@@ -151,10 +151,20 @@ single-element path, so allocation sizes and growth points stay unchanged.
 A switch immediately following a known enum move can jump to the selected arm.
 Branches on a freshly negated boolean can swap successors while keeping the
 assignment for later uses. For nonzero `u64` and 64-bit `usize` trailing-zero
-counts, the lowerer isolates the low bit and indexes a 64-byte de Bruijn table.
-When a count is cast to `usize` and divided by eight, a separate table returns
+counts, the driver probes the selected amd64 QBE for the nonzero bit scan
+extension in `scripts/qbe-xbsf.patch`. Rebuild with `scripts/setup-qbe.sh` to
+enable it. Older backends and other targets isolate the low bit and index
+a 64-byte de Bruijn table.
+In this fallback, when a count is cast to `usize` and divided by eight, a separate table returns
 the byte index directly. This requires single-use temporaries and a single
 predecessor for the division. The zero-inclusive intrinsic keeps its original lowering.
+
+An unchecked negation of a pointer index can use a negative element scale
+when the offset is its only use and the negation is its sole predecessor.
+Record cleanup can skip a destructor that only prepares and drops a slice
+of primitive values. Field cleanup still runs in order, including allocation
+release. Run `ruby tests/mrustc/check-offset.rb` and
+`ruby tests/mrustc/check-alloc.rb` for the eligibility checks.
 
 A two-way enum dispatcher may forward an empty variant to a callback with
 a unit tuple. The lowerer verifies the arm, result moves and unwind path

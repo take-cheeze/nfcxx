@@ -2711,6 +2711,8 @@ require_relative "monomir-scalarize" unless $borrow
 require_relative "monomir-loops" unless $borrow
 require_relative "monomir-inline" unless $borrow
 require_relative "monomir-drops" unless $borrow
+require_relative "monomir-alloc" unless $borrow
+require_relative "monomir-offset" unless $borrow
 require_relative "monomir-vector" unless $borrow
 require_relative "monomir-copies" unless $borrow
 require_relative "monomir-loads" unless $borrow
@@ -2835,6 +2837,7 @@ enum_glue = $borrow ? types.values.select { |t| t[:tag] && t[:drop] }.map { |t| 
 MonomirLoops.specialize(functions, statics, types) unless $borrow
 MonomirInline.fuse(functions, types) unless $borrow
 drop_plans = MonomirDrops.plans(functions, types) unless $borrow
+MonomirAlloc.prune(drop_plans, functions) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 functions.each do |fn|
@@ -2913,10 +2916,12 @@ functions.each do |fn|
     blocks.merge!(MonomirLoops.unroll_bytes(blocks, locals))
     MonomirVector.batch_push(blocks, locals)
     MonomirVector.unroll(blocks, locals)
-    byte_scans = MonomirScalarize.byte_scans(blocks)
+    native_scan = ENV["MRUSTC_MONOMIR_BSF"] == "1"
+    byte_scans = MonomirScalarize.byte_scans(blocks) unless native_scan
     MonomirScalarize.forward_known_arms(blocks, locals, forwarders)
     MonomirScalarize.thread_enum_moves(blocks, locals)
     MonomirScalarize.branch_on_input(blocks, locals)
+    negative_offsets = MonomirOffset.fold(blocks)
     MonomirLoads.reuse(blocks, locals, params, types)
     byte_bounds = {}
     MonomirScalarize.simplify_bounds(blocks, locals, params, byte_bounds)
@@ -3952,6 +3957,7 @@ functions.each do |fn|
               ety = iparams[0] ? iparams[0].sub(/^\*(const|mut|move)\s+/, "") : "u8"
               es, _ = type_size_align(ety, types)
               es = 1 if es == 0
+              es = -es if !$borrow && negative_offsets[bn]
               cnt = const_int_value(raw_args[1])
               if cnt
                 off = cnt[0].to_i * es
@@ -4262,6 +4268,8 @@ functions.each do |fn|
                 rt = regi; regi += 1
                 popcount.call(x, rt)
                 stmts << "(let %#{r} #{ty} %#{rt})"
+              elsif !$borrow && iname == "cttz_nonzero" && %w[u64 usize].include?(input_ty) && native_scan
+                stmts << "(let %#{r} #{ty} (call #{ty} &\"__nfcxx_cttz_nonzero64\" #{x}))"
               elsif !$borrow && iname == "cttz_nonzero" && %w[u64 usize].include?(input_ty)
                 # The six high bits of a de Bruijn product distinguish
                 # each possible isolated low bit. A zero operand has no
