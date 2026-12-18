@@ -54,6 +54,12 @@ Dir.mktmpdir do |dir|
   changed = push.sub(/("unchecked_add"<u64,>\(var\d+, )1 u64/) { "#{$1}2 u64" }
   abort "batched non-unit push" if fn.call(translate.call(changed), "fill").include?(guard)
 
+  bytes = translate.call(compile.call("known_bytes"))
+  # Six multiplications by -59 modulo 2^64, starting with the third byte.
+  combined = "(const unsigned_long #{(-59).pow(6, 1 << 64)})"
+  abort "missing reassociation" unless fn.call(bytes, "bounded").include?(combined)
+  abort "unproven high bytes" if fn.call(bytes, "full").include?(combined)
+
   hash = compile.call("bench/hash")
   entry = hash[/^fn ZRG1cD3bin4main0g\(.*?^\}/m] or abort "missing hash main"
   %w[4find1g 7reserve1g].each do |method|

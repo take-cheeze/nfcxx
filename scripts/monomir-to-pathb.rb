@@ -2709,9 +2709,11 @@ $array_types = {}
 
 require_relative "monomir-scalarize" unless $borrow
 require_relative "monomir-loops" unless $borrow
+require_relative "monomir-inline" unless $borrow
 require_relative "monomir-vector" unless $borrow
 require_relative "monomir-copies" unless $borrow
 require_relative "monomir-loads" unless $borrow
+require_relative "monomir-bytes" unless $borrow
 functions = []
 src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
   # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
@@ -2830,6 +2832,7 @@ end
 enum_glue = $borrow ? types.values.select { |t| t[:tag] && t[:drop] }.map { |t| t[:drop] } : []
 
 MonomirLoops.specialize(functions, statics, types) unless $borrow
+MonomirInline.fuse(functions, types) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 functions.each do |fn|
@@ -2913,7 +2916,9 @@ functions.each do |fn|
     MonomirScalarize.thread_enum_moves(blocks, locals)
     MonomirScalarize.branch_on_input(blocks, locals)
     MonomirLoads.reuse(blocks, locals, params, types)
-    MonomirScalarize.simplify_bounds(blocks, locals, params)
+    byte_bounds = {}
+    MonomirScalarize.simplify_bounds(blocks, locals, params, byte_bounds)
+    MonomirBytes.fold(blocks, locals, byte_bounds)
     successors = MonomirScalarize.successors_for(blocks)
     MonomirScalarize.spill_final_borrows(blocks, locals, successors)
   end

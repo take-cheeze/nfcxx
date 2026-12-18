@@ -55,10 +55,20 @@ The remaining complete words use aligned stores instead of a memset call.
 When a record copied from a distinct local starts at byte eight, only the complete words it
 overwrites can skip clearing. Partial words and unused variant space still get cleared.
 
-Within a block, the lowerer tracks upper bounds on unsigned integers through
+The lowerer tracks upper bounds on unsigned integers through
 constant masks, remainders, right shifts, casts and copies. It can replace
 a comparison proven true or omit a mask that preserves all possible bits.
-An indirect write or block boundary ends the proof.
+A direct comparison can tighten the bound on its true edge. At joins,
+only facts present on every incoming edge survive, using the largest upper
+bound. Unseen predecessors, calls and indirect writes end the proof.
+
+For a little-endian transmute to a private byte array, an upper bound can
+prove that high bytes are zero. The defining block must dominate all reads,
+and each read must have a constant index. Consecutive wrapping products
+can then combine modulo the accumulator width when the intervening XOR,
+addition or subtraction uses zero and no intermediate value escapes.
+Run `ruby tests/mrustc/check-bounds.rb` and `ruby tests/mrustc/check-bytes.rb`
+to exercise these rules and their fallbacks.
 
 In functions of up to 16 blocks, an entry load from a shared reference to an
 integer-only record can replace later reads of the same field. The pass
@@ -99,6 +109,13 @@ containing another shared reference, the private copy can take the two
 references directly. This requires a local, unescaped environment and
 read-only capture projections. The pointee loads remain inside the closure.
 Run `ruby tests/mrustc/check-captures.rb` to check the split and its fallbacks.
+
+If a caller immediately matches the result of a private specialization,
+the lowerer may inline its control flow. Each return must construct a
+known variant. After the original cleanup, the constructor can jump to
+its matching arm. This is limited to simple scalar and shared-reference
+parameters, at most 64 blocks and 24 KiB of MIR. Run
+`ruby tests/mrustc/check-inline.rb` to check the control-flow mapping.
 
 The byte-loop pass matches the pinned library's inlined slice iterator, including
 its end pointer, unit stride and nonescaping temporaries. For a local array of

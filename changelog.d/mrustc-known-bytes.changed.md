@@ -1,0 +1,1 @@
+- Reduce generated Rust instructions by inlining private enum dispatch, tracking unsigned bounds across branches, and combining wrapping products for known zero bytes.
