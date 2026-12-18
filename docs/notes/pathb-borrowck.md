@@ -2001,6 +2001,12 @@ mapped value assigned from the forwarded argument, under the `move` rule of `ope
 and a `std::string_view` (`map_assign_view_refused.cpp`) get no contract, and a reference to a mapped value that is used after the call is
 `loan-conflict` (`map_assign_stale_iterator_refused.cpp`).
 
+**std::regex_traits<char>::value** (`pathb-stdlib.effects`, `regex_traits_value_ok.cpp`): libstdc++'s body is `istringstream is(s); is >> std::hex >> __v;`
+and reads `__v` only when the stream did not fail. Once the manipulator contract let the function be checked it was an `uninitialized: __v` error
+(a false positive, found on `lib/ast/cmake/nfcast_cmake_vm.cpp`). Extraction contracts keep needing an initialized target (`write`: a failed extraction
+may leave it unchanged, `fstreams/ifstream_extract_uninit.cpp`, `extract_uninit_still_refused.cpp`), so the function has a contract of its own
+(scalar arguments, `may-throw`).
+
 **Known gaps** (each is the current behaviour, not a contract):
 
 - `insert_or_assign`'s hint overload `(const_iterator, key, value)` has four parameters, the contract three: it is not matched and stays refused
