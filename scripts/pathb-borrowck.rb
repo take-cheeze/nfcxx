@@ -1776,10 +1776,34 @@ module MayFree
     end
     return false if found.empty? || s.include?('Ul')
     return false unless tokens(s).all? { |t| TYPE_OK_SET[t] || HANDLER_OK[t] || t.start_with?('_M_') || t.start_with?('_S_') }
+    # std::function<R(Args...)>::_M_invoke converts the arguments to the closure's parameter types, and the result to R, inside the library: a class in either
+    # (a temporary string, a converting constructor, a destructor that runs after the call) is program code or an allocation the call graph never sees.
+    return false unless stdfn_sig_plain?(name)
     found.all? do |c|
       lay = @closure_layout[c]
-      @closure_plain[c] && lay && lay[0] <= 16 && lay[1] <= 8
+      @closure_plain[c] && lay && lay[0] <= 16 && lay[1] <= 8 && (@closure_refs[c] || []).empty?
     end
+  end
+
+  # The signature of the std::function named (the F...E of its template argument) has only scalar, pointer and builtin-reference types, result included.
+  def self.stdfn_sig_plain?(name)
+    i = name.index('St8functionIF')
+    return false unless i
+    str = name[(i + 'St8functionIF'.length)..]
+    @pi = 0
+    while str[@pi] && str[@pi] != 'E'
+      @pi += 1 while str[@pi] && 'KVr'.include?(str[@pi])
+      if str[@pi] == 'R' || str[@pi] == 'O'
+        @pi += 1
+        @pi += 1 while str[@pi] && 'KVr'.include?(str[@pi])
+        t0 = @pi
+        return false unless loose_type(str, true)
+        return false unless @pi - t0 == 1 && (BUILTIN.include?(str[t0]) || str[t0] == 'v')
+      else
+        return false unless loose_type(str, false)
+      end
+    end
+    !str[@pi].nil?
   end
 
   # Whether the pseudo callee of the std::function calls (or destructors) the module makes may free.
@@ -4928,7 +4952,7 @@ class LocalLifetime
     elsif name =~ /\A_ZNKSt8functionI.*EcvbEv\z/
       nil
     elsif name =~ /\A_ZNKSt8functionI.*EclE/
-      refuse.call unless local && @stdfn_known[root] && !MayFree.pseudo_may?('<stdfn-call>')
+      refuse.call unless local && @stdfn_known[root] && !MayFree.pseudo_may?('<stdfn-call>') && MayFree.stdfn_sig_plain?(name)
     elsif name =~ /\A_ZNSt8functionI.*ED[012]Ev\z/
       refuse.call unless local
       refuse.call if @stdfn_known[root] && MayFree.pseudo_may?('<stdfn-drop>')

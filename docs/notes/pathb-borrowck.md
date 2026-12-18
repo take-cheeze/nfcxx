@@ -2088,6 +2088,11 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
   of another function): `LocalLifetime#stdfn_escaped_slots` (`this_stdfn_memcpy_refused.cpp`). Coverage note: when the closure's text in the constructor's name is written with
   substitutions that differ from its own name (a function with other parameters that repeat a type), the closure cannot be matched and the constructor is refused, so adding an unrelated
   parameter can turn an accepted `std::function` local into a refused one.
+- **The std::function signature.** `std::function<R(Args...)>::_M_invoke` converts the arguments to the closure's parameter types, and the result to `R`, inside the library: a class
+  on either side (`std::function<int(const char*)>` over a closure taking `const std::string&`, `std::function<int(int)>` over `const Foo&` with a converting constructor, a converted temporary whose
+  destructor runs after the call, a class result) is an allocation or program code that the call graph never sees. The guard therefore accepts a local `std::function` only when its signature (`MayFree.stdfn_sig_plain?`, result
+  included) has scalar, pointer and builtin-reference types only, and its closure has no class-reference parameter (`@closure_refs`); a scalar-to-scalar conversion is harmless
+  and allowed. The same check applies to the call in the frame (`this_stdfn_sig_*_refused.cpp`, `this_stdfn_ret_conv*_refused.cpp`).
 - **Two-range algorithms.** A closure with two class-reference parameters (`equal`, `mismatch`, `lexicographical_compare` with a predicate) is accepted only when both are the same class and
   the call spells at most one iterator type: matching each parameter against "some" element type in the name could accept a second range that converts. (`std::get`, `tie`, `optional`,
   `bitset`, `variant` and pointer-to-member closures are not on any list: `this_other_std_types_refused.cpp`.)
