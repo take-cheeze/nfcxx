@@ -242,3 +242,16 @@ the kernel reclaimed the child's bound crate graph. Repeatedly compiling
 the unchanged source directly through the two helpers produced byte-identical
 MIR. Child minor page faults dropped from 62,803 to 2,312 per request over
 12 warm requests. Parent resident memory stayed constant in each run.
+
+## Reusing translated functions
+
+Seven alternating pairs of edits to the seed in `speed.rs` were built with
+`-O`, independent caches and the same persistent mrustc frontend. Median
+build time after warmup was 545 ms with the driver from `4b50d2c90` and
+512 ms with the translation cache. The edited module reused 49 of 58
+translations and 54 of 55 optimized SSA functions. All checksums agreed.
+
+In a separate three-trial run with `--session --optimized`, median time
+from source edit to first output was 585 ms for the session, 1296 ms for
+the standalone driver, 94 ms for rustc and 62 ms for Relax. Timings vary
+on this shared host. Use the paired results to estimate the change itself.

@@ -114,7 +114,10 @@ compile_backend() {
     ssa+=(-r"$root/scripts/pathb-function-cache.rb")
     if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
       ssa+=(-r"$root/scripts/pathb-object-cache.rb")
-      if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
+    fi
+    if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
+      translate+=(-r"$root/scripts/monomir-function-cache.rb")
+      if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
         translate+=(-r"$root/scripts/pathb-object-cache.rb")
       fi
     fi

@@ -248,7 +248,17 @@ driver selects LLD when available. Set `NFCXX_LD=` to keep the system compiler's
 default linker or set `NFCXX_LD` to an explicit linker name. Requests to keep intermediates or
 report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
 
-On an object miss, the driver also looks up each reachable function in
+On an object miss for a self-contained source, the translator first runs
+whole-module MIR rewrites. Then it looks up individual functions under
+`$NFCXX_CACHE/mrustc/lowered`. Each key covers the rewritten function, toolchain,
+type layouts, signatures, symbol mappings, drop plans, forwarding decisions
+and the declarations in scope. A function introducing array layouts or literal
+data is translated again so its declarations are emitted in order. The log
+entry `mrustc-lowered hits=49 misses=9` means 49 translations were reused
+and nine functions took the normal path. This cache is disabled for library
+and borrow-checker translations and for `MRUSTC_MONOMIR_OWN=1`.
+
+The driver also looks up each reachable function in
 `$NFCXX_CACHE/mrustc/ssa`. A hit reuses the optimized SSA for the same Path B function,
 module layout, Ruby version and optimizer implementation. For example,
 `mrustc-ssa hits=107 misses=8` in the cache log means eight functions needed conversion
@@ -257,10 +267,9 @@ library is available, the function cache stores nested arrays of normalized
 tokens so a hit skips tokenization. Ruby installations without JSON use a
 separate cache of textual SSA.
 
-When the MIR changes and no object matches, the backend translates the dump again
-and recomputes reachability, global data, ABI layout and QBE output for the current
-module. The local cache has no eviction policy. Remove its `mrustc/ssa`
-subdirectory to reclaim the per-function storage.
+The backend recomputes reachability, global data, ABI layout and QBE output
+for the current module. The local cache has no eviction policy. Remove its
+`mrustc/lowered` and `mrustc/ssa` subdirectories to reclaim this storage.
 
 ### Persistent compiler session on Linux
 

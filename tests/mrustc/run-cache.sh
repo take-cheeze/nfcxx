@@ -46,10 +46,17 @@ EOF
   check miss "$((10+n))"
   grep -Eq '^mrustc-ssa hits=[1-9][0-9]* misses=[1-9]' cache.log
 done
+grep -Eq '^mrustc-lowered hits=[1-9][0-9]* misses=[1-9]' cache.log
+# A corrupt lowered function must be translated again on the next edit.
+for entry in objects/mrustc/lowered/*/*; do printf truncated >"$entry"; done
+sed -i.bak 's/x + 7/x + 8/' main.rs
+check miss 18
+grep -Eq '^mrustc-lowered hits=0 misses=[1-9]' cache.log
 # This file is absent from mrustc's depfile. The frontend must see its edits.
 echo 'fn main() { println!("{}", include_str!("text")); }' >main.rs
 printf first >text
 check miss first
+! grep -q "^mrustc-lowered " cache.log || exit 1
 check hit first
 printf second >text
 check miss second
