@@ -418,6 +418,13 @@ void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
 void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk);
+void mrbbc_enum_map(MV *ret, MV *argv, long argc, const MV *blk);
+/* a builtin call of a name the program does not define, in a program with method_missing: 1 when the receiver's method_missing answers */
+int mrbbc_mm_wanted(const MV *recv, const char *name);
+/* send(name, ...) of a name known only at run time (no program method of it): 1 when the runtime's tables answered */
+int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name);
+int mrbbc_enum_named(MV *ret, const MV *recv, const MV *name, const MV *blk);
+int mrbbc_is_nil_value(const MV *v);
 /* Method#arity, owner and receiver, and to_proc (a Method or a Proc itself). */
 enum mrbbc_method_query { MRBBC_MQ_ARITY, MRBBC_MQ_OWNER, MRBBC_MQ_RECEIVER, MRBBC_MQ_TO_PROC };
 void mrbbc_method_query(MV *dst, const MV *recv, int which);
@@ -1307,7 +1314,7 @@ void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value);
 /* Array#insert(index, value) (CRuby's rules: a negative index counts after the last element; a past-the-end index pads) */
 void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value);
 void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value);
-void mrbbc_eval_string(const MV *recv, const char *name, const MV *src);
+void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src);
 void mrbbc_require(MV *dst, const MV *feature);
 /* A host's feature loader, consulted by mrbbc_require before the closed-world rule: it sets *dst and returns 1 when it loads the
  * feature (the CRuby layer's extensions, whose Init runs at require), and returns 0 otherwise. NULL: none. */
