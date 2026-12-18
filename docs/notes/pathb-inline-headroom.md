@@ -77,9 +77,11 @@ raw and 103,754 with the default (123.0%).
 3. **12 of the 53 units are refused by the SSA route after the default inlining** (5 of the 7 large ones) and then emit the raw IR: the
    inlining was done for nothing there, in time as well as size. This is the documented gap (`pathb-ir-passes.md`, "Known gap"); fixing
    it would matter more for those units than any cap.
-4. **Headroom of per-unit tuning**: choosing the best of the 31 settings for each unit gives 86.8% of the default; but 89.5% is already
-   `none`, and the best inlining setting per unit (the raw IR excluded) is 100.3% of the raw on the small units and 99.8% on the large.
-   So on size no setting of the caps beats not inlining by more than about 3%, and only a decision per call could.
+4. **Headroom of per-unit tuning**: choosing the best of the 31 settings for each unit gives 86.8% of the default, which is 3.0% below the
+   raw IR (184,596 against 190,285 bytes): almost all of the gain over the default is switching inlining off, per unit (`none` alone is
+   89.5% of the default and is the smaller code for 24 of 53 units). The best *inlining* setting per unit, with the raw IR left out, is
+   99.8% of the raw on the 7 large units and 105.9% on the 46 small ones. So on size no setting of the caps beats not inlining by more than
+   about 3%, and where inlining helps the units are few; only a decision per call could find more.
 5. **Time**: the passes cost 15 s (inline) and 23 s (SSA and QBE) over the corpus at the default; `--max-growth=0` costs 22.7 and 34.2 s.
 
 ## Limits and next steps
