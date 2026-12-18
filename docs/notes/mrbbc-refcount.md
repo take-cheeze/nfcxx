@@ -38,6 +38,9 @@ small target, 64 KiB hosted), pins the roots and frees what has no count and no 
 chain is freed by a loop, not by recursion. `dfree` and `release` run there: at a fixed point of the program's allocation
 sequence, not at the instant the last reference goes.
 
+A drain that freed something also rebuilds the pool's free lists from the live bits (`pool_rebuild`, as after a trace):
+free cells are joined and a chunk with no live object goes back to `malloc`.
+
 ## Cycles
 
 Counts never free a cycle (object graphs, and closures kept in a local they capture) or a stuck count.
@@ -54,14 +57,17 @@ Without `MRBBC_RC_COLLECT` they leak. `MRBBC_RC_TRACE_BACKUP=1` alone is a check
 
 ## Cost on the Wio Terminal
 
-The Wio's world without its hot list, on Renode's model of the board:
+Renode's model of the board, on one game's maps:
 
 | | tracing (conservative) | counting (deferred, collect, 4-byte header) |
 |---|---|---|
-| internal flash | 429,696 B | 432,560 B |
-| QSPI image | 1,404,584 B | 1,405,472 B |
-| heap peak, map 371, 30 frames | 89,848 B | 100,176 B |
-| least room left, same run | 71,716 B | 60,416 B |
-| instructions a frame, same map, idle | 3.18 M | 2.91 M |
+| heap peak, map 371, 30 frames | 90,980 B | 96,628 B |
+| heap peak, menu sweep, median of 29 maps | 127,524 B | 136,212 B |
+| maps out of memory in that sweep | 2 | 3 |
+| instructions a frame, map 371, idle | 2.70 M | 2.44 M |
+
+What counting still holds at a peak includes closures and their heap frames that refer to each other (a frame's slot holds
+no count), which wait for a trace, and the zero-count and pin tables (about 2 KB). In an experiment, a trace at every drain
+took 3.3 to 5.5 KB off the peak for about 6% more instructions.
 
 Tracing stays the default.
