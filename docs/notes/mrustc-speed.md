@@ -16,12 +16,15 @@ in place so Relax can find its library sources. Run from nfcxx with Python 3.
 
 ```sh
 python3 tests/mrustc/compare-speed.py --relax /path/to/relax/target/release/relax \
-  --trials 5 --linker lld
+  --trials 5 --optimized
 ```
 
 To include an older driver, add `--baseline /path/to/older/scripts/mrustc-monomir.sh`.
 Set `MRUSTC`, `MRUSTC_STD` and `NFCXX_QBE` to absolute paths to share the same tools across
-both checkouts. Omit `--linker lld` on machines without LLD.
+both checkouts. Leave `NFCXX_QBE` unset to compare each checkout's own QBE.
+`--optimized` passes `-O` to both mrustc drivers. Omit it to measure their default flags.
+On Linux x86-64 the driver prefers LLD when installed. Add `--linker bfd` to
+measure a separate row with GNU ld.bfd on systems that provide it.
 
 ## Method
 
@@ -154,3 +157,20 @@ release year and JSON integer offset respectively. All 32 runs matched the
 expected output for their revision. These timings exclude dependency builds,
 session startup and application execution. The session preloads core, alloc
 and std. Third-party crates still load in each child.
+
+## Optimized slice and linker comparison
+
+Five rotated trials with `--optimized` on Linux x86-64 (Ryzen AI Max+ 395,
+rustc 1.99.0, Relax 044548143). Each mrustc driver used its own QBE and
+default linker. The new driver picked LLD 21.1.8. Times are medians in ms.
+
+| Tool | First output | Repeat | Edit | Integer | Slice | Float |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| nfcxx 35e6d32e1 | 1827.49 | 210.42 | 1596.73 | 6.794 | 1.155 | 5.463 |
+| nfcxx with masked sums | 1622.85 | 78.64 | 1418.79 | 7.124 | 0.365 | 4.310 |
+| rustc | 86.22 | 85.25 | 87.60 | 6.987 | 0.512 | 4.208 |
+| Relax | 267.46 | 21.72 | 57.45 | 7.274 | 1.246 | 4.308 |
+
+All checksums agreed. The integer median rose about 5% with overlapping
+trial times. Fresh and edited builds remain much slower than either peer.
+The repeat measurement includes relinking and benefits from the linker change.

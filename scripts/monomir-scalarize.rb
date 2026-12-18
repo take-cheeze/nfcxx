@@ -3,8 +3,7 @@
 module MonomirScalarize
   module_function
 
-  # Track inclusive upper bounds through straight-line unsigned arithmetic.
-  # Never carry a fact across an indirect write, call, or block boundary.
+  # Track inclusive upper bounds through unsigned arithmetic.
   UNSIGNED_MAX = {"u8" => 255, "u16" => 65535, "u32" => (1 << 32) - 1,
                   "u64" => (1 << 64) - 1, "usize" => (1 << 64) - 1}.freeze
 
@@ -36,15 +35,42 @@ module MonomirScalarize
     end
   end
 
-  def simplify_bounds(blocks, locals, params)
+  # Merge only facts established on every incoming path. Use one pass
+  # in dump order: an unseen predecessor (including a loop back edge)
+  # contributes no facts, so we never assume an invariant at a header.
+  def incoming_bounds(paths)
+    return {} if paths.empty? || paths.any?(&:empty?)
+    upper = paths.first.dup
+    paths.drop(1).each do |path|
+      upper.delete_if { |name, _| !path.key?(name) }
+      upper.each_key { |name| upper[name] = [upper[name], path[name]].max }
+    end
+    upper
+  end
+
+  def simplify_bounds(blocks, locals, params, byte_bounds = nil)
+    return unless blocks.values.any? { |text| text.match?(/ (?:>>|&|%|<|<=) \+?\d+ /) }
     types = locals.to_h
     params.each_with_index { |ty, i| types["arg#{i}"] = ty }
+    edges = successors_for(blocks)
+    preds = Hash.new { |h, id| h[id] = [] }
+    edges.each { |id, targets| targets.each { |t| preds[t] << id } }
+    outgoing = {}
     blocks.each do |id, text|
-      next unless text.match?(/ (?:>>|&|%) \+?\d+ /)
-      upper = {}
+      upper = id == "0" ? {} : incoming_bounds(preds[id].map { |p| outgoing.fetch([p, id], {}) })
+      next if upper.empty? && !text.match?(/ (?:>>|&|%|<|<=) \+?\d+ /)
       blocks[id] = text.lines.map do |line|
+        # Only plain branches preserve facts. Calls, indirect stores,
+        # drops and unknown operations invalidate every tracked value.
+        next line if line.match?(/^\t\t(?:IF var\d+ goto \d+ else \d+|GOTO \d+)$/)
         assign = line.match(/^\t\tASSIGN ((?:var|arg)\d+) = (.+);$/)
         unless assign
+          if byte_bounds && line.include?('"transmute"')
+            cast = line.match(/^\t\tCALL (var\d+) = "transmute"<(u16|u32|u64|usize),\[u8; (2|4|8)\],>\(((?:var|arg)\d+), \) goto \d+ else (\d+)$/)
+            if cast && upper[cast[4]] && types[cast[4]] == cast[2] && blocks[cast[5]] == "\t\tDIVERGE"
+              byte_bounds[id] = [cast[1], cast[3].to_i, upper[cast[4]]]
+            end
+          end
           upper.clear
           next line
         end
@@ -55,6 +81,17 @@ module MonomirScalarize
         upper[dst] = bound if bound && UNSIGNED_MAX[types[dst]]
         line
       end.join
+      edges.fetch(id, []).each { |t| outgoing[[id, t]] = upper }
+      # The comparison must directly feed the branch. A shared target
+      # would also be reachable without satisfying the comparison.
+      next unless edges[id]&.size == 2
+      cmp = text.match(/^\t\tASSIGN (var\d+) = BINOP ((?:var|arg)\d+) (<|<=) (\d+) (\w+);\n\t\tIF \1 goto (\d+) else \d+\z/)
+      next unless cmp
+      _, src, op, value, ty, target = cmp.captures
+      next unless types[src] == ty && UNSIGNED_MAX[ty]
+      limit = value.to_i - (op == "<" ? 1 : 0)
+      next unless limit.between?(0, upper.fetch(src, UNSIGNED_MAX[ty]))
+      outgoing[[id, target]] = upper.merge(src => limit)
     end
   end
 
@@ -172,15 +209,19 @@ module MonomirScalarize
         blocks[pred] = block.sub(/\t\tGOTO #{target}\z/) { "\t\tGOTO #{test[1 + variant.to_i]}" }
         next
       end
-      ctor = block.match(/^\t\tASSIGN (var\d+) = ENUM (\S+) ([01]) \{ [^;\n]*\};\n(?:\t\tSETFLAG df\d+ = [01];\n)?\t\tGOTO (\d+)\z/)
+      ctor = block.match(/^\t\tASSIGN (var\d+) = ENUM (\S+) ([01]) \{ [^;\n]*\};\n(?:\t\tSETFLAG df\d+ = (?:[01]|!df\d+);\n)*\t\tGOTO (\d+)\z/)
       next unless ctor
       src, ty, variant, target = ctor.captures
       text = blocks[target]
       next unless text && text.include?("SWITCH ")
 
+      # Reference drops have no destructor. Preserve them and any flag
+      # updates on the threaded edge, in their original order.
+      drops = text[/\A(?:\t\tDROP var\d+;\n)*/]
+      next unless reference_drops?(drops, types)
       # Only a move and an optional integer default may precede the
       # switch. An intervening write to the result invalidates the tag.
-      join = text.match(/\A\t\tASSIGN (var\d+) = =#{src};\n(?:\t\tASSIGN (var\d+) = -?\d+ [ui](?:8|16|32|64|size);\n)?\t\tSWITCH \1 \{ (\d+), (\d+) \}\z/)
+      join = text.delete_prefix(drops).match(/\A\t\tASSIGN (var\d+) = =#{src};\n(?:\t\tASSIGN (var\d+) = -?\d+ [ui](?:8|16|32|64|size);\n)?\t\tSWITCH \1 \{ (\d+), (\d+) \}\z/)
       next unless join
       dst, extra, left, right = join.captures
       next if src == dst || extra == dst

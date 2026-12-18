@@ -10,8 +10,9 @@ module MonomirVector
                                 .transform_values { |s| s.gsub("u8", "u64") }.freeze
   WIDTH = 32
 
-  def unroll(blocks, locals)
+  def unroll(blocks, locals, params = [])
     types = locals.to_h
+    masked_sum(blocks, locals, types, params) if ENV["MRUSTC_MONOMIR_VECTORIZE"] == "1" && types.value?(WORD_ITER)
     return unless types.value?(ITER)
 
     blocks.to_a.each do |header, text|
@@ -30,8 +31,8 @@ module MonomirVector
 
   # Each visit to the test must have obtained both pointers from this
   # iterator. Reject alternate entries and externally visible temporaries.
-  def private_step?(blocks, v, item, sum)
-    temps = v.values.grep(/\Avar\d+\z/) + [item, sum]
+  def private_step?(blocks, v, item, sum, *extra)
+    temps = v.values.grep(/\Avar\d+\z/) + [item, sum] + extra
     return false unless temps.uniq == temps
     temps -= [v[:iter], sum]
     step = STEP.keys.map { |label| v[label] } + [v[:BODY]]
@@ -52,6 +53,95 @@ module MonomirVector
       end
     end
     true
+  end
+
+  # A masked u32 reduction can use packed 32-bit addition until the
+  # maximum possible subtotal would overflow. Widen once per full chunk.
+  WORD_ITER = "ZRG3cE9core0_0_05slice4iter4Iter1gCe"
+  WORD_NN = "ZRG3cE9core0_0_03ptr8non_null7NonNull1gCe"
+  WORD_STEP = STEP.transform_values { |s| s.gsub("u64", "u32") }.freeze
+  WORD_COUNT = 256
+
+  def masked_sum(blocks, locals, types, params)
+    blocks.to_a.each do |header, text|
+      next unless text.include?(" = &mut ")
+      v = MonomirLoops.match_iter(blocks, WORD_STEP, {HEAD: header, NN: WORD_NN})
+      next unless v && types[v[:iter]] == WORD_ITER && blocks[v[:PANIC]] == "\t\tDIVERGE"
+      body = blocks[v[:BODY]]
+      next unless body
+      # Match a pure bitwise map with a loop-invariant operand. Keep
+      # the original iterator body intact for the final short chunk.
+      match = body.match(/\A
+        \t\tASSIGN\ (var\d+)\ =\ =\(\*#{v[:payload]}\);\n
+        \t\tASSIGN\ (var\d+)\ =\ CAST\ ((?:var|arg)\d+)\ as\ u32;\n
+        \t\tASSIGN\ (var\d+)\ =\ BINOP\ \1\ ([\^|&])\ \2;\n
+        \t\tASSIGN\ (var\d+)\ =\ BINOP\ \4\ &\ (\d+)\ u32;\n
+        \t\tASSIGN\ (var\d+)\ =\ CAST\ \6\ as\ u64;\n
+        \t\tASSIGN\ (var\d+)\ =\ BINOP\ \9\ \+\ \8;\n
+        \t\tGOTO\ #{header}\z/x)
+      next unless match
+      item, key, source, mapped, op, masked, mask, wide, sum = match.captures
+      next unless mask.to_i * WORD_COUNT < (1 << 32)
+      next unless [item, key, mapped, masked].all? { |name| types[name] == "u32" }
+      source_type = source.start_with?("arg") ? params[source[3..].to_i] : types[source]
+      next unless types[wide] == "u64" && types[sum] == "u64" && %w[u32 usize u64].include?(source_type)
+      next if v.value?(source) || [item, key, mapped, masked, wide, sum].include?(source)
+      next unless private_step?(blocks, v, item, sum, key, mapped, masked, wide)
+
+      first = blocks.keys.map(&:to_i).max + 1
+      next_var = locals.map { |n, _| n[3..].to_i }.max + 1
+      base, limit, bytes, cond, idx, pos, ptr, subtotal = ["usize", "usize", "usize", "bool", "i32", "usize", "*mut u32", "u32"].map do |ty|
+        name = "var#{next_var}"
+        next_var += 1
+        locals << [name, ty]
+        name
+      end
+      blocks[first.to_s] = blocks.fetch(v[:TEST])
+      emit = lambda do |id, lines|
+        blocks[id.to_s] = lines.map { |s| "\t\t#{s}" }.join("\n")
+      end
+      emit.call(v[:TEST], [
+        "ASSIGN #{base} = CAST #{v[:here]} as usize;",
+        "ASSIGN #{limit} = CAST #{v[:there]} as usize;",
+        "ASSIGN #{bytes} = BINOP #{limit} - #{base};",
+        "ASSIGN #{cond} = BINOP #{bytes} >= #{4 * WORD_COUNT} usize;",
+        "IF #{cond} goto #{first + 1} else #{first}"
+      ])
+      emit.call(first + 1, [
+        "ASSIGN #{key} = CAST #{source} as u32;",
+        "ASSIGN #{idx} = 0 i32;",
+        "ASSIGN #{subtotal} = 0 u32;",
+        "GOTO #{first + 2}"
+      ])
+      emit.call(first + 2, [
+        "ASSIGN #{cond} = BINOP #{idx} < #{WORD_COUNT} i32;",
+        "IF #{cond} goto #{first + 3} else #{first + 5}"
+      ])
+      emit.call(first + 3, [
+        "ASSIGN #{pos} = CAST #{idx} as usize;",
+        "CALL #{ptr} = \"offset\"<*mut u32,usize,>(#{v[:here]}, #{pos}, ) goto #{first + 4} else #{v[:PANIC]}"
+      ])
+      emit.call(first + 4, [
+        "ASSIGN #{item} = =(*#{ptr});",
+        "ASSIGN #{mapped} = BINOP #{item} #{op} #{key};",
+        "ASSIGN #{masked} = BINOP #{mapped} & #{mask} u32;",
+        "ASSIGN #{subtotal} = BINOP #{subtotal} + #{masked};",
+        "ASSIGN #{idx} = BINOP #{idx} + 1 i32;",
+        "GOTO #{first + 2}"
+      ])
+      emit.call(first + 5, [
+        "ASSIGN #{wide} = CAST #{subtotal} as u64;",
+        "ASSIGN #{sum} = BINOP #{sum} + #{wide};",
+        "CALL #{ptr} = \"offset\"<*mut u32,usize,>(#{v[:here]}, #{WORD_COUNT} usize, ) goto #{first + 6} else #{v[:PANIC]}"
+      ])
+      emit.call(first + 6, [
+        "ASSIGN #{v[:newptr]} = CAST #{ptr} as *const u32;",
+        "ASSIGN (*#{v[:receiver]}).0 = { #{v[:newptr]}, }: #{WORD_NN};",
+        "DROP #{v[:receiver]};",
+        "GOTO #{header}"
+      ])
+      return
+    end
   end
 
   def emit_chunk(blocks, locals, v, sum)

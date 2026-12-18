@@ -12,6 +12,7 @@ here = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--relax", required=True, type=Path, help="release build of the Relax runner")
 parser.add_argument("--baseline", type=Path, help="optional older mrustc-monomir.sh")
+parser.add_argument("--optimized", action="store_true", help="pass -O to all mrustc drivers")
 parser.add_argument("--trials", type=int, default=3)
 parser.add_argument("--linker", help="also measure nfcxx with NFCXX_LD set to this linker")
 args = parser.parse_args()
@@ -42,6 +43,8 @@ def measure(name, folder, phase):
         compiled = 0
     else:
         compiler = [drivers[name]] if name in drivers else ["rustc", "--edition", "2021", "-O"]
+        if name in drivers and args.optimized:
+            compiler.append("-O")
         subprocess.run([*compiler, src, "-o", binary], cwd=folder, env=env, check=True)
         compiled = time.perf_counter() - start
         command = [binary]

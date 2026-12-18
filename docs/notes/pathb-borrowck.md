@@ -2895,7 +2895,7 @@ Not covered: a function that returns a pointer into the bytes of a member's obje
 inside the referent: the pointer is the held loan moved by a dynamic index, which names no source; one into memory the
 object owns, a vector's or deque's element, is covered, see "Trailing storage, and objects a reference member refers to");
 a reference member of a member's object (only one level is a region); and access through a pointer member, which may be
-null or rebound.
+null or rebound (a plain pointer member has its own form: "Pointer members that a method reads through").
 
 A method that reads through a reference member and also writes a field of its own object (`int next() { int r = t[p];
 p++; return r; }`) is a `write` argument whose member is only `read`: `(args (write (struct "Cursor")))` with
@@ -3032,6 +3032,80 @@ Not covered: a constructor that binds a pointer member to an element (`It(int *p
 element's, not the array's; and an into effect of an owned source is trusted at calls only. A constructor that leaves
 a member uninitialized (an implicit one, for a struct with an `int` and a member with a constructor) gets a `write`
 summary, not `init`, so its caller must initialize the object first (`Range r{3, It()}` does).
+
+### Pointer members that a method reads through
+
+A reference member is bound once and never rebound, so `(held K OFF MODE)` can say what it refers to. A plain pointer member
+(`int *p;`, `Node *head;`, `Session *s_`) may be null, uninitialized, rebound by anyone, or dangling. A method that reads
+`*p` used to get no summary, because a pointer loaded from argument memory has unknown provenance, and every caller was refused
+(the largest group of `no-summary` roots in the census of first-party code). The same form now describes it:
+
+```
+(call-effects "Box::get() const" (returns int (held 0 0 read)) (nothrow) (noescape) (closed) (args (read (struct "Box"))))
+(call-effects "Box::next()" (returns int (held 0 0 read)) (nothrow) (noescape) (closed) (args (write (struct "Box"))))
+```
+
+`(held K OFF MODE)` on a pointer member means: the callee reads (`read`) or writes (`write`) the object that the pointer at byte OFF
+of argument K points to, as the pointer was *on entry*, and **does not rebind the member**. Argument K is a `read` or `write`
+argument (not a by-value one). The member is a field of pointer type at any depth of the struct that is neither a reference member
+nor an external field, not in a union and not an array element, and its pointee is a scalar or a struct with a semantic layout
+(not `void`, a function, a pointer to a pointer, an incomplete type). A pointer to `const` is only read. No syntax is new, so the
+three parsers of `call-effects` (this script, `scripts/pathb-qbe-emit.rb`, `tests/mruby/oracle/pathb-qbe-emit.rb`) are unchanged:
+which kind of member OFF is comes from the struct's layout (the borrow marks), and the checker alone gives the form its meaning.
+
+**The body** gets the same region as for a reference member, `*%N@OFF`, reached through a loan that lasts the whole call. What
+makes a plain pointer different is checked by the body's verification:
+
+- A store over the member, an aggregate copy over it (`*this = z`), a counted write over it, and a call that may write it (a
+  call whose argument is the object with `write`, `init` or `advance`, unless that callee's own summary names this member as held,
+  which keeps it) are refused or leave the member unknown: the pointee read after would not be the one the caller checked. At every
+  normal return the member must still be as it was on entry (`a pointer member the summary reaches may have been rebound`).
+- The pointee cannot be freed: `delete p` and `free(p)` pass the region's pointer where a callee needs an owned or external one
+  (`external-argument` on the region, which names no argument, so inference ends with no summary).
+- Its address cannot escape: a store of the pointer into other argument memory is `contract-escape`, as for a reference member.
+- The pointee is one object of its type. A string or counted argument of a call that runs on past it (`strlen(s)` or a `memcpy` of
+  several bytes from a `char *s` member) reaches bytes the caller would not check: refused (`string or counted argument through a
+  pointer member`; `bad_strlen.cpp`, `bad_memcpy.cpp`). The same holds for an out-of-range constant offset (`check_range`).
+- Only one level is a region. A pointer loaded from the pointee (`head->next->v`), a pointer moved by arithmetic (`p[i]`) and a
+  reference member of the pointee have no region: they are refused as before.
+
+**The caller** checks the pointee at the call exactly as for a reference member (see "Reference members"), through the pointer
+that its own state holds in the member:
+
+- a pointer the checker knows nothing about, or none (a null member: a null pointer has no provenance), is refused: the callee
+  would dereference it. A member never stored is an uninitialized byte of an argument that must be initialized;
+- a local place: the loan must be live (a pointee that has gone out of scope is `use-after-scope`) and exclusive for a write,
+  and its bytes must be initialized (`uninitialized`);
+- memory a place owns (a vector's element): the owner's loan must be live (`loan-conflict` after a growth);
+- external memory, or an object in external memory: an access to external memory;
+- the pointee takes part in the overlap check with the other arguments and the other held members: `f(b, x)` with `b.p == &x`
+  is refused when either mutates, as are two members of one object that point to one local and are both written, and a member
+  that points into its own object.
+
+A `write` call that names the member as held keeps the pointer that the caller knows (the body is verified not to rebind it), so
+`b.next(); b.next();` is checked twice. A `write` call that does not name it (`bump()` that only touches `n`) may rebind it: the
+pointer is unknown afterwards and a later method that reads through it is refused (`ptrmembers/bad_after_write.cpp`).
+
+**Inference.** Summary inference is unchanged for a function that gets a summary without it. A function whose search ends with a
+refusal that mentions provenance, and that has an argument pointing to a struct with plain pointer members (at most
+`LOADED_CANDIDATES`), is searched a second time with `(held K OFF MODE)` offered for those members (`read` for a pointer to `const`,
+else `write`), all of them at once, then one at a time: a body that rebinds one member and reads another is still summarized for the
+second. The candidate is verified as every one is, and the summary keeps the members the body reaches, `write` only if the body
+writes the pointee ("Reference members"). An object argument tried as `init` first (its members unbound) moves on to `write`. A
+library call that calls a closure (`std::function`, a user template) refuses a closure operator that has such an effect: a by-value
+pointer capture is not described by it.
+
+Fixtures: `tests/pathb-borrow/ptrmembers/` (`*_ok.cpp`, and the must-reject `bad_*.cpp`: null, uninitialized member, uninitialized and
+dangling pointee, a struct holding a local's address returned, a callee that rebinds the member (store, aggregate copy, a nested
+call before or after the read), frees it (`delete`, `free`), stores it into another argument, aliasing (the pointee as an argument,
+two members, two objects, the object itself), a second-level pointer, pointer arithmetic, a vector that grew), and `declared/`, the
+form declared by hand: the checker verifies the body, and the QBE emitter and its oracle parse it.
+
+Not covered: a pointee reached through a second pointer, arithmetic on the member (an array member's elements), a by-value
+argument's pointer members, and the loop that walks a chain (`owner_proto(Frame &)`: `r = r->prev` reads `prev` of an object that
+is itself reached through `prev`); `Node::adopt(Node *&)` stores the address of its own argument into the pointee, which is
+`contract-escape`. Those callers stay refused. A pointer-result getter whose pointee has no layout (`Var::src()` returning `Lang *`)
+is another gap, not this one.
 
 ### External fields
 

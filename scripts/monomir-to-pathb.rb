@@ -10,6 +10,8 @@
 # whole. Without it, no move or drop obligation is marked.
 
 
+require "digest/sha2"
+
 def split_top(s)
   res = []; depth = 0; cur = ""; instr = false; esc = false
   s.each_char do |c|
@@ -250,11 +252,11 @@ def emit_iterator_step(call, dest, switch, body, locals, types, paths, stmts, re
   m = call.match(/\A(\w+)\((var\d+), \)\z/)
   return unless m
   callee, receiver = m.captures
-  receiver_ty = locals.assoc(receiver)&.last
+  receiver_ty = locals[receiver]
   return unless receiver_ty&.start_with?("&mut ")
   iter = receiver_ty.delete_prefix("&mut ")
   fields = types.dig(iter, :fields)
-  option = locals.assoc(dest)&.last
+  option = locals[dest]
   variant = types.dig(option, :fields, 1)
   payload = variant && types.dig(variant[:type], :fields, 0)
   return unless fields && fields.length >= 2 && payload && option.start_with?("ZRG2cE9core0_0_06option6Option1g")
@@ -336,8 +338,7 @@ def local_type(name, locals, params)
   end
   st = static_type(name)
   return st unless st.nil?
-  t = nil
-  locals.each { |n, ty| t = ty if n == name }
+  t = locals[name]
   if t.nil? && name.start_with?("arg")
     i = name.sub("arg", "").to_i
     t = params[i] if i < params.size
@@ -498,7 +499,7 @@ def place_root_addr(root, types, locals, params, param_reg, stmts, regi)
   if static_type(root)
     return ["@\"#{pb_sym(root)}\"", regi]
   end
-  known = locals.map(&:first).include?(root) || (root.start_with?("arg") && local_type(root, locals, params))
+  known = locals.key?(root) || (root.start_with?("arg") && local_type(root, locals, params))
   unless known
     if root.match(/^[A-Z]/) && root.match(/^[A-Za-z0-9_]+$/)
       return ["@\"#{pb_sym(root)}\"", regi]
@@ -959,9 +960,10 @@ end
 
 def materialize_str(bytes, stmts, regi, lines)
   n = bytes.size
-  data_name = "strlit_#{bytes.hash.abs}"
-  unless lines.any? { |l| l.include?("(data #{data_name.inspect}") }
-    lines << "(data #{data_name.inspect} (array #{n+1} (const char)) (string \"#{encode_pb_str(bytes)}\"))"
+  data_name = $literal_names[[:strlit, bytes]] ||= begin
+    name = "strlit_#{Digest::SHA256.hexdigest(bytes.pack("C*"))}"
+    lines << "(data #{name.inspect} (array #{n+1} (const char)) (string \"#{encode_pb_str(bytes)}\"))"
+    name
   end
   $lit_slots ||= []
   slot = "strtmp#{$lit_slots.size}"
@@ -979,9 +981,10 @@ end
 
 def materialize_bytes(bytes, stmts, regi, lines)
   n = bytes.size
-  data_name = "bytelit_#{bytes.hash.abs}"
-  unless lines.any? { |l| l.include?("(data #{data_name.inspect}") }
-    lines << "(data #{data_name.inspect} (array #{n} unsigned_char) #{n == 0 ? "(zero 0 0)" : "(string \"#{encode_pb_str(bytes)}\")"})"
+  data_name = $literal_names[[:bytelit, bytes]] ||= begin
+    name = "bytelit_#{Digest::SHA256.hexdigest(bytes.pack("C*"))}"
+    lines << "(data #{name.inspect} (array #{n} unsigned_char) #{n == 0 ? "(zero 0 0)" : "(string \"#{encode_pb_str(bytes)}\")"})"
+    name
   end
   r1 = regi; regi += 1
   stmts << "(let %#{r1} (ptr unsigned_char) &\"#{data_name}\")"
@@ -1454,7 +1457,7 @@ end
 # mir_two_phase_locals finds to be a call's receiver is two-phase instead of exclusive.
 def borrow_loan(expr, place, types, locals, params, stmts, regi)
   p = parse_place(place)
-  return nil unless locals.assoc(p[:root]) || p[:root] =~ /^arg\d+$/
+  return nil unless locals.key?(p[:root]) || p[:root] =~ /^arg\d+$/
   ty = local_type(p[:root], locals, params)
   return nil unless ty
   ty = ty.strip
@@ -1674,7 +1677,7 @@ end
 # included), as for borrow_loan; nil otherwise.
 def local_place(place, types, locals, params)
   p = parse_place(place)
-  return nil unless locals.assoc(p[:root]) || p[:root] =~ /^arg\d+$/
+  return nil unless locals.key?(p[:root]) || p[:root] =~ /^arg\d+$/
   ty = local_type(p[:root], locals, params)
   return nil unless ty
   ty = ty.strip
@@ -1946,7 +1949,7 @@ def mir_storage_starts(blocks, block_nums, locals)
     (blocks[b] || "").each_line do |ln|
       ln = ln.strip
       if ln.start_with?("SCOPEEND")
-        ln.sub(/;$/, "").split.drop(1).each { |v| live.delete(v) unless MonomirStd.keeps_storage?((locals.assoc(v) || [])[1]) }
+        ln.sub(/;$/, "").split.drop(1).each { |v| live.delete(v) unless MonomirStd.keeps_storage?(locals[v]) }
       else
         root = mir_written_local(ln)
         live << root if root && !live.include?(root)
@@ -2497,7 +2500,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
     addr, regi = place_addr(dst_place, types, locals, params, param_reg, stmts, regi)
     # Splat a byte into a word for a local [u8; 8]. Table probes
     # immediately reinterpret this array as an integer.
-    if !$borrow && n == 8 && fty == "u8" && dst_place.match?(/\Avar\d+\z/) && locals.assoc(dst_place)&.last == "[u8; 8]"
+    if !$borrow && n == 8 && fty == "u8" && dst_place.match?(/\Avar\d+\z/) && locals[dst_place] == "[u8; 8]"
       stmts << "(let %#{regi} unsigned_long (iconv unsigned_long #{fv}))"
       mask = 0x0101_0101_0101_0101
       stmts << "(let %#{regi + 1} unsigned_long (wmul unsigned_long %#{regi} (const unsigned_long #{mask})))"
@@ -2709,9 +2712,14 @@ $array_types = {}
 
 require_relative "monomir-scalarize" unless $borrow
 require_relative "monomir-loops" unless $borrow
+require_relative "monomir-inline" unless $borrow
+require_relative "monomir-drops" unless $borrow
+require_relative "monomir-alloc" unless $borrow
+require_relative "monomir-offset" unless $borrow
 require_relative "monomir-vector" unless $borrow
 require_relative "monomir-copies" unless $borrow
 require_relative "monomir-loads" unless $borrow
+require_relative "monomir-bytes" unless $borrow
 functions = []
 src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
   # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
@@ -2741,6 +2749,7 @@ functions.each do |fn|
   $extern_map[pb_sym(m[1])] = m[2] if m && fn[:body]
 end
 
+$literal_names = {}
 lines = []
 lines << "(ir-module \"#{File.basename(input)}\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))"
 
@@ -2830,6 +2839,9 @@ end
 enum_glue = $borrow ? types.values.select { |t| t[:tag] && t[:drop] }.map { |t| t[:drop] } : []
 
 MonomirLoops.specialize(functions, statics, types) unless $borrow
+MonomirInline.fuse(functions, types) unless $borrow
+drop_plans = MonomirDrops.plans(functions, types) unless $borrow
+MonomirAlloc.prune(drop_plans, functions) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 functions.each do |fn|
@@ -2907,16 +2919,23 @@ functions.each do |fn|
   unless $borrow
     blocks.merge!(MonomirLoops.unroll_bytes(blocks, locals))
     MonomirVector.batch_push(blocks, locals)
-    MonomirVector.unroll(blocks, locals)
-    byte_scans = MonomirScalarize.byte_scans(blocks)
+    MonomirVector.unroll(blocks, locals, params)
+    native_scan = ENV["MRUSTC_MONOMIR_BSF"] == "1"
+    byte_scans = MonomirScalarize.byte_scans(blocks) unless native_scan
     MonomirScalarize.forward_known_arms(blocks, locals, forwarders)
     MonomirScalarize.thread_enum_moves(blocks, locals)
     MonomirScalarize.branch_on_input(blocks, locals)
+    negative_offsets = MonomirOffset.fold(blocks)
     MonomirLoads.reuse(blocks, locals, params, types)
-    MonomirScalarize.simplify_bounds(blocks, locals, params)
+    byte_bounds = {}
+    MonomirScalarize.simplify_bounds(blocks, locals, params, byte_bounds)
+    MonomirBytes.fold(blocks, locals, byte_bounds)
     successors = MonomirScalarize.successors_for(blocks)
     MonomirScalarize.spill_final_borrows(blocks, locals, successors)
   end
+  # MIR passes can append temporaries. Index the final list once for place and type lookups.
+  local_pairs = locals
+  locals = local_pairs.to_h
   block_nums = blocks.keys.sort_by(&:to_i)
   slot_lines = []
   if pathb_ret != "void" || agg_ret
@@ -2945,7 +2964,7 @@ functions.each do |fn|
   # marked, so no obligation either.
   drops = {}
   if $borrow && $copy_impls
-    (locals + params.each_with_index.map { |t, i| ["arg#{i}", t] }).each do |n, t|
+    (local_pairs + params.each_with_index.map { |t, i| ["arg#{i}", t] }).each do |n, t|
       next if zst_locals[n] || rust_type_to_pathb(t, types) == "void"
       sz, _ = type_size_align(t, types)
       next if sz == 0 || sz > 4096
@@ -3101,14 +3120,14 @@ functions.each do |fn|
       if live
         root = mir_written_local(ln)
         if root && !live.include?(root) && !zst_locals[root]
-          kind = (locals.assoc(root) || [nil, ""])[1].start_with?("&") ? "ref" : "val"
+          kind = (locals[root] || "").start_with?("&") ? "ref" : "val"
           stmts << "(decl $\"#{root}\" #{kind})"
           live << root
         end
       end
       if ln.start_with?("SCOPEEND")
         ln.sub(/;$/, "").split.drop(1).each do |v|
-          next if live && MonomirStd.keeps_storage?((locals.assoc(v) || [])[1])
+          next if live && MonomirStd.keeps_storage?(locals[v])
           live.delete(v) if live
           next if zst_locals[v]
           if live && term_line =~ /\b#{v}\b/
@@ -3231,6 +3250,15 @@ functions.each do |fn|
           slot = m[1].strip; flag = m[4]
           # A call of the drop glue, or for a RefCell guard (--borrow) the glue's effect on the flag.
           call_glue = lambda do |glue, addr|
+            if !$borrow && drop_plans.key?(glue)
+              calls = MonomirDrops.expand(drop_plans, glue)
+              if calls.size <= 4
+                next calls.map do |target, offset|
+                  field = offset.zero? ? addr : "(offset #{addr} #{offset})"
+                  "(eval (call void &\"#{pb_sym(target)}\" #{field}))"
+                end.join(" ")
+              end
+            end
             kind = $borrow && MonomirStd.guard_call(pb_sym(glue))
             low = kind && MonomirStd.lower_guard(kind, pb_sym(glue), nil, [addr], regi, types)
             next "(eval (call void &\"#{pb_sym(glue)}\" #{addr}))" unless low
@@ -3936,6 +3964,7 @@ functions.each do |fn|
               ety = iparams[0] ? iparams[0].sub(/^\*(const|mut|move)\s+/, "") : "u8"
               es, _ = type_size_align(ety, types)
               es = 1 if es == 0
+              es = -es if !$borrow && negative_offsets[bn]
               cnt = const_int_value(raw_args[1])
               if cnt
                 off = cnt[0].to_i * es
@@ -4246,6 +4275,8 @@ functions.each do |fn|
                 rt = regi; regi += 1
                 popcount.call(x, rt)
                 stmts << "(let %#{r} #{ty} %#{rt})"
+              elsif !$borrow && iname == "cttz_nonzero" && %w[u64 usize].include?(input_ty) && native_scan
+                stmts << "(let %#{r} #{ty} (call #{ty} &\"__nfcxx_cttz_nonzero64\" #{x}))"
               elsif !$borrow && iname == "cttz_nonzero" && %w[u64 usize].include?(input_ty)
                 # The six high bits of a de Bruijn product distinguish
                 # each possible isolated low bit. A zero operand has no
@@ -4841,9 +4872,14 @@ functions.each do |fn|
             end
             fsz, _ = type_size_align(fty, types)
             fpt = rust_type_to_pathb(fty, types)
-            # A bool or char niche holds values out of the type's range (Option<GroupState>'s tag is 7 in a bool):
-            # compared as an unsigned integer of the same size.
-            if fsz != nbytes || fpt.start_with?("(") || fpt == "bool"
+            # Test a null pointer niche as a pointer in borrow IR. Reading
+            # its bits as an integer would erase the reference's provenance.
+            pointer_tag = $borrow && nbytes == 8 && fpt.start_with?("(ptr ") &&
+                          tag[:arms].all? { |a| a[:val] == "*" || a[:val].to_s.match?(/\A"(?:\\0|\\x00){8}"\z/) }
+            if pointer_tag
+              fpt = "(ptr void)"
+            elsif fsz != nbytes || fpt.start_with?("(") || fpt == "bool"
+              # A bool or char niche can hold values outside the type's range.
               fpt = nbytes == 1 ? "unsigned_char" : (nbytes == 2 ? "unsigned_short" : (nbytes == 4 ? "unsigned_int" : "unsigned_long"))
             end
             r = regi; regi += 1
@@ -4895,7 +4931,8 @@ functions.each do |fn|
                   "(goto #{cond_chain[idx][0].inspect})"
                 else
                   cr = regi; regi += 1
-                  stmts << "(let %#{cr} bool (eq #{fpt} %#{r} (const #{fpt} #{cond_chain[idx][1]})))"
+                  constant = pointer_tag ? "(null #{fpt})" : "(const #{fpt} #{cond_chain[idx][1]})"
+                  stmts << "(let %#{cr} bool (eq #{fpt} %#{r} #{constant}))"
                   "(if %#{cr} (then (goto #{cond_chain[idx][0].inspect})) (else #{emit_sw.call(idx + 1)}))"
                 end
               end
@@ -4935,7 +4972,7 @@ functions.each do |fn|
   end
 
   if $agg_ret && !$borrow
-    MonomirCopies.forward(stmts, body, rsz0, ret, locals, params)
+    MonomirCopies.forward(stmts, body, rsz0, ret, local_pairs, params)
     forwarded = MonomirScalarize.forward_return(stmts, rsz0, body, ret)
     slot_lines.reject! { |slot| slot.start_with?("(slot #{forwarded.inspect} ") } if forwarded
   end
