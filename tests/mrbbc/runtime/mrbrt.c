@@ -32487,6 +32487,36 @@ RT_SHARED void cmp_fail(const MV *a, const MV *b) {
 /* a <=> b for clamp's operands: Integers and Floats with each other, Strings with Strings and Symbols with Symbols (as
  * their <=>); any other pair, or a NaN, is CRuby's failed comparison. */
 static int clamp_cmp(const MV *a, const MV *b) {
+  if (tag_of(a) == MRBBC_OBJ) {
+    /* an object's own <=> (a program method or a native one, as comparable_op reads it): nil is a failed comparison, a Float
+     * or Integer its sign, anything else is compared with 0 */
+    MV roots[3], c, zero = int_value(0);
+    MrbbcGCFrame frame;
+    int id = user_method(a, "<=>", 1), sign;
+    if (id < 0) cmp_fail(a, b);
+    mrbbc_gc_enter(&frame, roots, 3);
+    rc_fput(&roots[0], *a);
+    rc_fput(&roots[1], *b);
+    call_user(&roots[2], id, &roots[0], &roots[1]);
+    if (mrbbc_unwinding()) {
+      mrbbc_gc_leave(&frame);
+      return 0;
+    }
+    c = roots[2];
+    if (tag_of(&c) == MRBBC_NIL) {
+      mrbbc_gc_leave(&frame);
+      cmp_fail(a, b);
+    }
+    if (tag_of(&c) == MRBBC_INT || tag_of(&c) == MRBBC_FLT) {
+      double d = tag_of(&c) == MRBBC_INT ? (double)int_of(&c) : flt_of(&c);
+      sign = d < 0 ? -1 : d > 0;
+    } else {
+      mrbbc_binop(MRBBC_OP_GT, &c, &roots[2], &zero);
+      sign = mrbbc_truthy_ptr(&c) ? 1 : -1;
+    }
+    mrbbc_gc_leave(&frame);
+    return sign;
+  }
   if ((tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT) && (tag_of(b) == MRBBC_INT || tag_of(b) == MRBBC_FLT)) {
     if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT) return int_of(a) < int_of(b) ? -1 : int_of(a) > int_of(b);
     {
@@ -32509,8 +32539,11 @@ static int clamp_cmp(const MV *a, const MV *b) {
 static void core_clamp(MV *dst, const MV *recv, const MV *args, long nargs) {
   MV lo, hi;
   int c;
-  if (tag_of(recv) == MRBBC_OBJ) mrbbc_raise("NotImplementedError", "clamp of an object is not lowered yet");
-  if (tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_FLT && tag_of(recv) != MRBBC_STR &&
+  if (tag_of(recv) == MRBBC_OBJ) {
+    /* Comparable#clamp of an object that includes Comparable (the program's or a native class's) */
+    if (comparable_mod == NULL || !has_ancestor(obj_of(recv)->cls, comparable_mod) || user_method(recv, "<=>", 1) < 0)
+      no_method("clamp", recv);
+  } else if (tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_FLT && tag_of(recv) != MRBBC_STR &&
       tag_of(recv) != MRBBC_SYM)
     no_method("clamp", recv);
   if (nargs == 1) {
