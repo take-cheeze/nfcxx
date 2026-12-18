@@ -209,15 +209,19 @@ module MonomirScalarize
         blocks[pred] = block.sub(/\t\tGOTO #{target}\z/) { "\t\tGOTO #{test[1 + variant.to_i]}" }
         next
       end
-      ctor = block.match(/^\t\tASSIGN (var\d+) = ENUM (\S+) ([01]) \{ [^;\n]*\};\n(?:\t\tSETFLAG df\d+ = [01];\n)?\t\tGOTO (\d+)\z/)
+      ctor = block.match(/^\t\tASSIGN (var\d+) = ENUM (\S+) ([01]) \{ [^;\n]*\};\n(?:\t\tSETFLAG df\d+ = (?:[01]|!df\d+);\n)*\t\tGOTO (\d+)\z/)
       next unless ctor
       src, ty, variant, target = ctor.captures
       text = blocks[target]
       next unless text && text.include?("SWITCH ")
 
+      # Reference drops have no destructor. Preserve them and any flag
+      # updates on the threaded edge, in their original order.
+      drops = text[/\A(?:\t\tDROP var\d+;\n)*/]
+      next unless reference_drops?(drops, types)
       # Only a move and an optional integer default may precede the
       # switch. An intervening write to the result invalidates the tag.
-      join = text.match(/\A\t\tASSIGN (var\d+) = =#{src};\n(?:\t\tASSIGN (var\d+) = -?\d+ [ui](?:8|16|32|64|size);\n)?\t\tSWITCH \1 \{ (\d+), (\d+) \}\z/)
+      join = text.delete_prefix(drops).match(/\A\t\tASSIGN (var\d+) = =#{src};\n(?:\t\tASSIGN (var\d+) = -?\d+ [ui](?:8|16|32|64|size);\n)?\t\tSWITCH \1 \{ (\d+), (\d+) \}\z/)
       next unless join
       dst, extra, left, right = join.captures
       next if src == dst || extra == dst

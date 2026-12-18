@@ -65,3 +65,40 @@ abort "public call" unless fuse.call(caller, job, nil, false) == caller
   abort "unsafe inline" unless fuse.call(caller, bad) == caller
 end
 puts "ok   private two-arm dispatch"
+
+wrapper = mir(<<~MIR)
+  let var1: Choice;
+  let df0 = 0;
+  0: {
+    IF var0 goto 1 else 2
+  }
+  1: {
+    DROP var1 IF df0;
+    ASSIGN var1 = ENUM Choice 0 { };
+    SETFLAG df0 = 1;
+    GOTO 3
+  }
+  2: {
+    ASSIGN var1 = ENUM Choice 1 { arg0, };
+    SETFLAG df0 = 1;
+    GOTO 3
+  }
+  3: {
+    ASSIGN RETURN = =var1;
+    RETURN
+  }
+MIR
+direct = lambda do |body, drop = nil|
+  fn = {header: "wrapper(u64): Choice", body: body}
+  MonomirInline.direct_returns(fn, {"Choice" => {drop: drop}})
+end
+result = direct.call(wrapper).fetch(:body)
+abort "missing constructors" unless result.scan("ASSIGN RETURN = ENUM Choice").size == 2
+abort "retained flag" if result.include?("df0")
+abort "observable destructor" if direct.call(wrapper, "drop_glue")
+[wrapper.sub("let df0 = 0", "let df0 = 1"), wrapper.sub("IF df0;", "IF df1;"),
+ wrapper.sub("SETFLAG df0", "SETFLAG df1"), wrapper.sub("GOTO 3", "GOTO 2"),
+ wrapper.sub("DROP var1 IF df0;", "ASSIGN var2 = &var1;")].each do |other|
+  abort "unsafe return forwarding" if direct.call(other)
+end
+puts "ok   shared return constructors"

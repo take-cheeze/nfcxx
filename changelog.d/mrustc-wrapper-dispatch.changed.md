@@ -1,0 +1,1 @@
+- Reduce Rust monomir instructions by inlining nested enum dispatch and flattening small, unconditional record destructor sequences.

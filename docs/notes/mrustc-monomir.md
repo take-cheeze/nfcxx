@@ -113,9 +113,23 @@ Run `ruby tests/mrustc/check-captures.rb` to check the split and its fallbacks.
 If a caller immediately matches the result of a private specialization,
 the lowerer may inline its control flow. Each return must construct a
 known variant. After the original cleanup, the constructor can jump to
-its matching arm. This is limited to simple scalar and shared-reference
-parameters, at most 64 blocks and 24 KiB of MIR. Run
-`ruby tests/mrustc/check-inline.rb` to check the control-flow mapping.
+its matching arm. Parameters can be scalars, shared references or
+single-field records holding a shared reference. The private specialization
+is limited to 64 blocks and 24 KiB of MIR.
+
+The consumer may itself return a drop-free enum through a shared return
+block. When two constructors feed that block and the caller immediately
+switches on the result, the lowerer can inline one such wrapper per caller
+(up to 96 blocks and 32 KiB). It keeps flag updates and reference drops
+when threading enum moves. Run `ruby tests/mrustc/check-inline.rb` and
+`ruby tests/mrustc/check-scalarize.rb` to check the control-flow mapping.
+
+For unconditional record cleanup, the lowerer can call a destructor and
+its field destructors directly in the order recorded by the compiler.
+Expansion stops after three layers and falls back to the original glue
+above four calls. Conditional field drops, enum glue and unrecognized
+bodies keep their original calls. Run `ruby tests/mrustc/check-drops.rb`
+to check ordering and fallbacks.
 
 The byte-loop pass matches the pinned library's inlined slice iterator, including
 its end pointer, unit stride and nonescaping temporaries. For a local array of

@@ -2710,6 +2710,7 @@ $array_types = {}
 require_relative "monomir-scalarize" unless $borrow
 require_relative "monomir-loops" unless $borrow
 require_relative "monomir-inline" unless $borrow
+require_relative "monomir-drops" unless $borrow
 require_relative "monomir-vector" unless $borrow
 require_relative "monomir-copies" unless $borrow
 require_relative "monomir-loads" unless $borrow
@@ -2833,6 +2834,7 @@ enum_glue = $borrow ? types.values.select { |t| t[:tag] && t[:drop] }.map { |t| 
 
 MonomirLoops.specialize(functions, statics, types) unless $borrow
 MonomirInline.fuse(functions, types) unless $borrow
+drop_plans = MonomirDrops.plans(functions, types) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 functions.each do |fn|
@@ -3236,6 +3238,15 @@ functions.each do |fn|
           slot = m[1].strip; flag = m[4]
           # A call of the drop glue, or for a RefCell guard (--borrow) the glue's effect on the flag.
           call_glue = lambda do |glue, addr|
+            if !$borrow && drop_plans.key?(glue)
+              calls = MonomirDrops.expand(drop_plans, glue)
+              if calls.size <= 4
+                next calls.map do |target, offset|
+                  field = offset.zero? ? addr : "(offset #{addr} #{offset})"
+                  "(eval (call void &\"#{pb_sym(target)}\" #{field}))"
+                end.join(" ")
+              end
+            end
             kind = $borrow && MonomirStd.guard_call(pb_sym(glue))
             low = kind && MonomirStd.lower_guard(kind, pb_sym(glue), nil, [addr], regi, types)
             next "(eval (call void &\"#{pb_sym(glue)}\" #{addr}))" unless low
