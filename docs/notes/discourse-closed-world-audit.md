@@ -283,3 +283,25 @@ ruby scripts/mrbbc-eval-units.rb generate units.json -o units.rb       # MRBBC_E
   is found by exact text, so a boot that makes different strings from run to run misses; an anonymous class's key depends on the
   order of the program's anonymous classes (a boot that makes them in another order misses, safely); `discover --interp` of
   an anonymous class also needs the program to behave the same when the first rounds' evals answer nil.
+
+### Baking the evals at build time (world image)
+
+The evals need not run at start-up. The boot runs once, at build time, in `nfcast-rb` with the units in the program; the
+world image taken when the entry method starts holds the classes and the methods the strings defined, and the compiled program
+restores it and starts at the entry, so no `class_eval` call and no lookup of `MRBBC_EVAL_UNITS` runs at start-up. The unit
+bodies are still compiled into the program (the image refers to them by id), so the strings must still be found first.
+
+```
+ruby scripts/mrbbc-eval-units.rb discover --interp app.rb -o units.json && ruby scripts/mrbbc-eval-units.rb generate units.json -o units.rb
+cat units.rb app.rb > combined.rb
+bundle exec ruby scripts/mrbbc-world-image.rb combined.rb -o app.img --entry run --ir app.ir --embed app_img.c
+# build the program from app.ir with app_img.c linked in
+```
+
+`tests/bc2cpp/mrbbc_eval_bake.rb` does this for a boot that prints a line, evaluates generated accessors with `class_eval`, and
+evaluates a string inside `Class.new { }`: the baked program prints what CRuby prints without the boot's own line, and the
+same program built without the image prints it too. Limits: the image is taken in value layout 8 (another layout takes it from
+the compiled program, `scripts/mrbbc-world-image.rb`); the program needs an entry method (`run`) that the boot ends by calling;
+what a world image cannot hold (the runtime refuses it, with a reason) cannot be baked; and it is tried only on a small program,
+not on Rails.
+
