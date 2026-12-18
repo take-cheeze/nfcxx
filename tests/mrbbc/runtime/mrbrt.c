@@ -21645,7 +21645,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
     c->key = c->name = "Module";
     c->is_module = 1;
     c->anon = 1;
-    c->anon_id = ++anon_class_seq;
+    cls_x(c)->anon_id = ++anon_class_seq;
     meth_epoch++;
     c->next = class_registry;
     class_registry = c;
@@ -21662,7 +21662,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   inherit_members(c, sup);
   meth_epoch++;
   c->anon = 1;
-    c->anon_id = ++anon_class_seq;
+    cls_x(c)->anon_id = ++anon_class_seq;
   /* registered (as a class is, for the name lookups of a raise and a rescue): named by its constant, see mrbbc_setconst */
   c->next = class_registry;
   class_registry = c;
@@ -21695,7 +21695,7 @@ void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclas
     c->key = c->name = "Module";
     c->is_module = 1;
     c->anon = 1;
-    c->anon_id = ++anon_class_seq;
+    cls_x(c)->anon_id = ++anon_class_seq;
     meth_epoch++;
     c->next = class_registry;
     class_registry = c;
@@ -21772,7 +21772,7 @@ void mrbbc_data_define(MV *dst, const MV *recv) {
   meth_epoch++;
   c->is_data = 1;
   c->anon = 1;
-    c->anon_id = ++anon_class_seq;
+    cls_x(c)->anon_id = ++anon_class_seq;
   c->next = class_registry;
   class_registry = c;
   set_obj(dst, MRBBC_CLS, c);
@@ -23657,7 +23657,7 @@ void mrbbc_struct_new(MV *dst) {
   meth_epoch++;
   c->is_struct = 1;
   c->anon = 1;
-    c->anon_id = ++anon_class_seq;
+    cls_x(c)->anon_id = ++anon_class_seq;
   set_obj(dst, MRBBC_CLS, c);
 }
 
@@ -34327,7 +34327,7 @@ void mrbbc_require(MV *dst, const MV *feature) {
  * instance_eval of a class has the key "s:Name"; an anonymous class's key is "#<anon:N>" and its lambda gets the class. */
 /* (the units' key of an anonymous class: the order it was made in, which a boot repeats) */
 static void eval_unit_key(char *out, size_t n, const MClass *c, int singleton) {
-  if (c->anon) snprintf(out, n, "%s#<anon:%ld>", singleton ? "s:" : "", c->anon_id);
+  if (c->anon) snprintf(out, n, "%s#<anon:%ld>", singleton ? "s:" : "", cls_xr(c)->anon_id);
   else snprintf(out, n, "%s%s", singleton ? "s:" : "", c->name);
 }
 
@@ -34339,7 +34339,7 @@ static void eval_record(const char *file, const char *kind, const MClass *c, con
   long i;
   if (f == NULL) return;
   fprintf(f, "{\"kind\":\"%s\",\"class\":", kind);
-  if (c->anon) fprintf(f, "null,\"anon\":%ld,\"code\":\"", c->anon_id);
+  if (c->anon) fprintf(f, "null,\"anon\":%ld,\"code\":\"", cls_xr(c)->anon_id);
   else fprintf(f, "\"%s\",\"anon\":0,\"code\":\"", c->name);
   for (i = 0; i < str_of(src)->len; i++) {
     if (p[i] == '"' || p[i] == '\\') fprintf(f, "\\%c", p[i]);
