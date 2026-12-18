@@ -232,3 +232,6 @@
 (call-effects "_ZStlsIcSt11char_traitsIcEERSt13basic_ostreamIT_T0_ES6_St14_Resetiosflags" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (byval (struct "_ZSt14_Resetiosflags"))))
 (call-effects "_ZStlsIcSt11char_traitsIcEERSt13basic_ostreamIT_T0_ES6_St8_Setbase" (returns (ptr (struct "_ZSo")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSo")) (byval (struct "_ZSt8_Setbase"))))
 (call-effects "_ZNSirsEPFRSiS_E" (returns (ptr (struct "_ZSi")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSi")) (manipulator void)))
+; Eighth batch: std::ws skips whitespace in an input stream (the instantiation lives in libstdc++.so, so it is a declaration here): it reads the
+; stream's buffer and sets the stream's state, keeping nothing of the caller's. It is passed to `operator>>` as a manipulator (`is >> std::ws`).
+(call-effects "_ZSt2wsIcSt11char_traitsIcEERSt13basic_istreamIT_T0_ES6_" (returns (ptr (struct "_ZSi")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZSi"))))

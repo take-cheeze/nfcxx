@@ -484,8 +484,9 @@
 (system-effects "_ZNKSt12__shared_ptrI" "EcvbEv" (returns) (nothrow) (args read))
 (system-effects "_ZNKSt12__shared_ptrI" "E9use_countEv" (returns) (nothrow) (args read))
 (system-effects "_ZNSt12__shared_ptrI" "E5resetEv" (returns) (nothrow) (args write))
-; std::forward of a reference to a character array (a string literal forwarded to a constructor): the same address, a shared alias.
-(system-effects "_ZSt7forwardIRA" "EOT_RNSt16remove_referenceIS" (returns (from-arg 0 0 shared)) (nothrow) (args read))
+; std::forward of a reference to a character array (a string literal forwarded to a constructor): the same address, an alias (shared for a const array). The array is named by
+; address only (addr): an array of const char has no semantic layout of its own, so a `read` form was dropped as unstated and the contract never applied (eighth batch).
+(system-effects "_ZSt7forwardIRA" "EOT_RNSt16remove_referenceIS" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
 ; Two type_info objects are compared by name: both are constant objects the compiler emits, external memory.
 (call-effects "_ZNKSt9type_infoeqERKS_" (returns bool) (nothrow) (noescape) (open) (args (external void) (external void)))
 
@@ -565,3 +566,49 @@
 (system-effects "_ZSt9partitionIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
 (system-effects "_ZSt16stable_partitionIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
 (system-effects "_ZSt10replace_ifIN9__gnu_cxx17__normal_iteratorI" "EvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable copy))
+; --- Library contracts, eighth batch (docs/notes/pathb-borrowck.md, "Library contracts, eighth batch") ---
+; std::swap of two `void *` variables (what std::exception_ptr::swap and the move assignments of pointer-holding handles call): each pointer
+; takes the one the other held, so the pointers keep their provenance (an `into` with a loaded source, as the swap of two structs is inferred).
+(system-effects "_ZSt4swapIPv" "" (returns (into 0 0 (loaded 1 0)) (into 1 0 (loaded 0 0))) (nothrow) (args write write))
+; std::exception_ptr's move assignment: the handle holds a pointer to a heap exception object only (every way in, current_exception, takes it as
+; external), so moving it moves no local address.
+(system-effects "_ZNSt15__exception_ptr13exception_ptraSE" "O" (returns (from-arg 0 0 exclusive)) (nothrow) (args write move))
+; std::vector<bool> (docs/notes/pathb-borrowck.md, "Library contracts, eighth batch"): the bits live in words the vector owns; a std::_Bit_reference
+; (a word pointer and a mask) and the iterators _Bit_iterator and _Bit_const_iterator (a word pointer at offset 0 and a bit offset) hold a pointer into
+; them, as a __normal_iterator holds one into a vector's elements. operator[] takes the vector's owned storage under a shared loan (two bit references of one vector are live together:
+; `v[3] = v[1]`, `std::swap(v[0], v[1])`), begin() as the vector's own does (exclusive for a non-const vector), so a push_back or resize while a
+; reference or iterator is still used is `loan-conflict`. The bit operations use that
+; pointer (an ended vector is `inactive-loan`); like vector<T>::operator[], an index or an iterator past the end is not checked.
+(system-effects "_ZNSt6vectorIbSaIbEE" "ixEm" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read value))
+(system-effects "_ZNKSt6vectorIbSaIbEE" "ixEm" (returns) (nothrow) (args read value))
+(system-effects "_ZNSt6vectorIbSaIbEE" "9push_backEb" (returns) (may-throw) (args write value))
+(system-effects "_ZNSt6vectorIbSaIbEE" "6resizeEmb" (returns) (may-throw) (args write value value))
+(system-effects "_ZNSt6vectorIbSaIbEE" "4flipEv" (returns) (nothrow) (args write))
+(system-effects "_ZNKSt14_Bit_referencecvbEv" "" (returns (derefs 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt14_Bit_referenceaSEb" "" (returns (from-arg 0 0 shared) (derefs 0 0)) (nothrow) (args read value))
+(system-effects "_ZNSt14_Bit_referenceaSEb" "" (returns (from-arg 0 0 exclusive) (derefs 0 0)) (nothrow) (args advance value))
+(system-effects "_ZNSt14_Bit_referenceaSERKS_" "" (returns (from-arg 0 0 exclusive) (derefs 0 0) (derefs 1 0)) (nothrow) (args advance (read "_ZSt14_Bit_reference")))
+(system-effects "_ZNKSt14_Bit_reference4flipEv" "" (returns (derefs 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt14_Bit_reference4flipEv" "" (returns (derefs 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt14_Bit_referenceeqERKS_" "" (returns (derefs 0 0) (derefs 1 0)) (nothrow) (args read (read "_ZSt14_Bit_reference")))
+(system-effects "_ZNKSt14_Bit_referenceltERKS_" "" (returns (derefs 0 0) (derefs 1 0)) (nothrow) (args read (read "_ZSt14_Bit_reference")))
+(system-effects "_ZNKSt19_Bit_const_iteratordeEv" "" (returns (derefs 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt19_Bit_const_iteratorixEl" "" (returns (derefs 0 0)) (nothrow) (args read value))
+(system-effects "_ZNKSt13_Bit_iteratordeEv" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZNKSt13_Bit_iteratorixEl" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value))
+(system-effects "_ZNSt13_Bit_iteratorppEv" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt13_Bit_iteratormmEv" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt13_Bit_iteratorpLEl" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt13_Bit_iteratormIEl" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt13_Bit_iteratorppEi" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt13_Bit_iteratormmEi" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt19_Bit_const_iteratorppEv" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt19_Bit_const_iteratormmEv" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt19_Bit_const_iteratorpLEl" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt19_Bit_const_iteratormIEl" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt19_Bit_const_iteratorppEi" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt19_Bit_const_iteratormmEi" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZStplRKSt13_Bit_iteratorl" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value))
+(system-effects "_ZStplRKSt19_Bit_const_iteratorl" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value))
+(system-effects "_ZSteqRKSt18_Bit_iterator_baseS1_" "" (returns (uses 0 0) (uses 1 0)) (nothrow) (args read (read "_ZSt18_Bit_iterator_base")))
+(system-effects "_ZStmiRKSt18_Bit_iterator_baseS1_" "" (returns (uses 0 0) (uses 1 0)) (nothrow) (args read (read "_ZSt18_Bit_iterator_base")))

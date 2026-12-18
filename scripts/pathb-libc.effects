@@ -252,3 +252,101 @@
 (call-effects "lroundf" (returns long) (nothrow) (noescape) (closed) (args (value float)))
 (call-effects "llroundf" (returns long_long) (nothrow) (noescape) (closed) (args (value float)))
 (call-effects "lrintf" (returns long) (nothrow) (noescape) (closed) (args (value float)))
+
+; --- Library contracts, eighth batch (docs/notes/pathb-borrowck.md, "Library contracts, eighth batch") ---
+; POSIX mutexes, condition variables and read-write locks (what std::mutex, std::lock_guard and std::condition_variable call). The lock
+; object is touched only through these calls (a program never reads its bytes), so the checker needs the place to be live and its loans
+; active, and nothing more (addr: a lock taken through a const reference or a shared loan is not a conflict, as the object is interior
+; mutable by design). Nothing is kept (noescape). Another thread may change the program's memory while a lock or wait blocks, which no
+; contract of the checker models (it models one thread: the atomics and the `__cxa_guard_*` calls are trusted the same way).
+(call-effects "pthread_mutex_lock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_mutex_trylock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_mutex_unlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_cond_signal" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_cond_broadcast" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_cond_wait" (returns int) (nothrow) (noescape) (closed) (args (addr void) (addr void)))
+(call-effects "pthread_rwlock_rdlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_rwlock_wrlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_rwlock_tryrdlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_rwlock_trywrlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_rwlock_unlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+; libstdc++'s <gthr-posix.h> wrappers (static inline functions of a system header, so each translation unit has its own internal-linkage
+; copy: the `_INTERNAL_` marker is dropped before the template is matched): the same calls, taken by address.
+(system-effects "_ZN20__gthread_mutex_lockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
+(system-effects "_ZN22__gthread_mutex_unlockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
+(system-effects "_ZN23__gthread_mutex_trylockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
+(system-effects "_ZN24__gthread_cond_broadcastE" "P14pthread_cond_t" (returns) (nothrow) (args addr))
+(system-effects "_ZN21__gthread_cond_signalE" "P14pthread_cond_t" (returns) (nothrow) (args addr))
+(system-effects "_ZN19__gthread_cond_waitE" "P14pthread_cond_tP15pthread_mutex_t" (returns) (nothrow) (args addr addr))
+; Recursive mutexes and read-write locks (<gthr-posix.h>, <shared_mutex>): the same calls on the lock object's address.
+(system-effects "_ZN30__gthread_recursive_mutex_lockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
+(system-effects "_ZN32__gthread_recursive_mutex_unlockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
+(system-effects "_ZN33__gthread_recursive_mutex_trylockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
+(system-effects "_ZNSt23__glibcxx_rwlock_rdlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
+(system-effects "_ZSt23__glibcxx_rwlock_rdlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
+(system-effects "_ZNSt23__glibcxx_rwlock_wrlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
+(system-effects "_ZSt23__glibcxx_rwlock_wrlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
+(system-effects "_ZNSt23__glibcxx_rwlock_unlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
+(system-effects "_ZSt23__glibcxx_rwlock_unlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
+(system-effects "_ZNSt26__glibcxx_rwlock_tryrdlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
+(system-effects "_ZSt26__glibcxx_rwlock_tryrdlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
+(system-effects "_ZNSt26__glibcxx_rwlock_trywrlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
+(system-effects "_ZSt26__glibcxx_rwlock_trywrlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
+; std::condition_variable (libstdc++.so): the object is a struct of pthread's condition variable, touched only through these calls. The
+; constructor initializes it, the destructor ends it, and notification and waiting need the place to be live. wait(lock) unlocks and relocks
+; the mutex the unique_lock holds: the lock is read (its mutex pointer is used, so a mutex that ended is reported at the call).
+(call-effects "_ZNSt18condition_variableC1Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variableC2Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variableD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variableD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variable10notify_oneEv" (returns void) (nothrow) (noescape) (closed) (args (addr (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variable10notify_allEv" (returns void) (nothrow) (noescape) (closed) (args (addr (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE" (returns void) (may-throw) (noescape) (closed) (args (addr (struct "_ZSt18condition_variable")) (read (struct "_ZSt11unique_lockISt5mutexE"))))
+; std::unique_lock<M> and std::shared_lock<M> (a mutex pointer and an owns flag): lock(), unlock(), try_lock() and the destructor call the
+; mutex through the pointer the lock holds, which the checker cannot see into (a call through a loaded pointer has no known place), so
+; the lock's members are described: the lock object is read (only its owns flag changes, a scalar the checker does not track; the mutex pointer is never changed) and the mutex
+; pointer is used at the call (an ended mutex is `use-after-scope`, a mutex of a stale loan `inactive-loan`).
+(system-effects "_ZNSt11unique_lockI" "E4lockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11unique_lockI" "E6unlockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11unique_lockI" "E8try_lockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11unique_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 exclusive))) (may-throw) (args init addr))
+(system-effects "_ZNSt11unique_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 exclusive))) (may-throw) (args init addr))
+(system-effects "_ZNSt11shared_lockI" "E4lockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11shared_lockI" "E6unlockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11shared_lockI" "E8try_lockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11shared_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 exclusive))) (may-throw) (args init addr))
+(system-effects "_ZNSt11shared_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 exclusive))) (may-throw) (args init addr))
+(system-effects "_ZNSt11shared_lockI" "ED1Ev" (returns (uses 0 0)) (nothrow) (args write))
+(system-effects "_ZNSt11shared_lockI" "ED2Ev" (returns (uses 0 0)) (nothrow) (args write))
+; Eighth batch: the rest of the size-suffixed __atomic builtins (std::atomic<bool>, <char>, <short>, <long>; the 4- and 8-byte loads, stores and
+; adds were already here): the same trust as above (a global or heap object: a local atomic is refused). compare_exchange takes an expected
+; value through a pointer and is not described.
+(call-effects "__atomic_load_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "__atomic_store_1" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_exchange_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_fetch_add_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_fetch_sub_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_fetch_and_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_fetch_or_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_fetch_xor_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_load_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "__atomic_store_2" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_exchange_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_fetch_add_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_fetch_sub_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_fetch_and_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_fetch_or_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_fetch_xor_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_exchange_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_fetch_and_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_fetch_or_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_fetch_xor_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_store_8" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_exchange_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_fetch_sub_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_fetch_and_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_fetch_or_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_fetch_xor_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+; A thread_local object's destructor, registered to run when the thread exits: as __cxa_atexit, the destructor, the object (a thread-local, external
+; memory) and the module handle are external, and the destructor runs on globals only (open).
+(call-effects "__cxa_thread_atexit" (returns int) (nothrow) (noescape) (open) (args (external void) (external void) (external void)))
