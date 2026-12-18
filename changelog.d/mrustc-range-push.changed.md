@@ -1,0 +1,1 @@
+- Batch consecutive u64 range pushes into Vec when spare capacity permits and process longer slice sums in 32-element chunks.

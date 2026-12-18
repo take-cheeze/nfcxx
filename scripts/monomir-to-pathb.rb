@@ -2902,6 +2902,7 @@ functions.each do |fn|
 
   unless $borrow
     blocks.merge!(MonomirLoops.unroll_bytes(blocks, locals))
+    MonomirVector.batch_push(blocks, locals)
     MonomirVector.unroll(blocks, locals)
     byte_scans = MonomirScalarize.byte_scans(blocks)
     MonomirScalarize.direct_format(blocks, locals, format_wrappers)

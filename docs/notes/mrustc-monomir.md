@@ -84,9 +84,15 @@ element with a constant index. A different iterator implementation, runtime leng
 or stride leaves the loop intact. Both passes run only for code generation.
 
 For a matching sum over a slice of `u64`, the lowerer checks that at least
-64 bytes remain before processing eight elements in order. Short slices and
+256 bytes remain before processing 32 elements in order. Short slices and
 remaining elements use the original loop. The pass handles one sum per function
 and skips loops with externally used temporaries or alternate entries into the step.
+
+For a unit-stride range pushed into a `Vec<u64>`, the lowerer matches the
+inlined range step, capacity check, growth call and element store. It writes
+32 consecutive values only when the range and the original spare capacity
+both cover the batch. A push that grows the vector follows the original
+single-element path, so allocation sizes and growth points stay unchanged.
 
 A switch immediately following a known enum move can jump to the selected arm.
 Branches on a freshly negated boolean can swap successors while keeping the

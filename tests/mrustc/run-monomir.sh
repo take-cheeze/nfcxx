@@ -71,6 +71,7 @@ check dst tests/mrustc/dst.rs $'[104, 101, 108, 108, 111] "abc" 7 3\n8 2 8 4\n16
 check niche tests/mrustc/niche.rs $'Some(Some(true)) None Some(None) Some(Some(false))\ngroup 3 true alt 2 none\n[13, 110, 211, 0]'
 check format_padding tests/mrustc/format_padding.rs $'key-0 0x000000000000000000\nkey-10 0x00000000000000000a\nkey-1000 0x0000000000000003e8\nkey-18446744073709551615 0x00ffffffffffffffff'
 check trailing_zeros tests/mrustc/trailing_zeros.rs "ok"
+check range_push tests/mrustc/range_push.rs "ok"
 check slice_reduction tests/mrustc/slice_reduction.rs "ok"
 check spinrw tests/mrustc/spinrw.rs $'[Some(3), Some(0), Some(2), Some(0), Some(1), Some(0), None, Some(0)] None 0\n[Some(6), Some(5), Some(7), None, None] 0 0'
 
