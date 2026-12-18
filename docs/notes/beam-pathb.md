@@ -1,10 +1,10 @@
 # BEAM to Path B IR (tools/beambc): Erlang, Elixir and Gleam
 
-Status: **started.** The reader (M1) is done and tested; the first slice of the lowering (M2) runs: a module of 13 functions
-is lowered to C, attached to the loaded module in a patched erts and gives the interpreter's results, errors included
-("M2 results"). It beats the interpreter on `fib` and is level on list building, loses on deep non-tail recursion (direct calls between lowered
+Status: **started.** The reader (M1) is done and tested; the first slice of the lowering (M2) runs: a test module and OTP's
+own `lists` (175 functions) are lowered to C, attached to the loaded modules in a patched erts and give the interpreter's
+results, errors included, with the compiler and `io:format` running on the lowered `lists` ("M2 results"). It beats the interpreter on `fib` and is level on list building, loses on deep non-tail recursion (direct calls between lowered
 functions, a trap to the emulator every 64 levels), takes only a subset of
-the instructions (no literals, funs, `try`, `receive`, binaries, maps, floats), and is not wired into the driver. The
+the instructions (no funs, `try`, `receive`, binaries, map instructions, floats), and is not wired into the driver. The
 statements about erts below were read from OTP-29.2's source, or checked by the M0 spike (`tools/beambc/spike/`, not built
 by the repo's build or CI) and the M2 runs, or are marked unchecked. The repo has no `./nfcxx prog.erl` yet.
 
@@ -308,14 +308,33 @@ instruction set is covered and the macros have a table.
   `case_end`, `if_end` and function clause the function itself. The stack traces printed in the tests have the same
   frames as the interpreter's, `{lw,sum,1,[{file,"lw.erl"},{line,10}]}` included.
 - **Instructions taken.** `label`, `line`, `move`, `swap`, `jump`, `return`; all calls; `allocate*`, `test_heap`,
-  `deallocate`, `trim`, `init`, `init_yregs`; the type tests, `is_eq_exact`, `is_ne_exact`, `is_eq`, `is_ne`, `is_lt`,
-  `is_ge`; `select_val`, `select_tuple_arity`; `get_list`, `get_hd`, `get_tl`, `put_list`, `put_tuple2`,
-  `get_tuple_element`, `set_tuple_element`; `gc_bif2` for `+ - *` (small integers inline, `erts_mixed_*` otherwise);
-  `badmatch`, `case_end`, `if_end`. A function with any other instruction, or a literal or an integer that is not a small,
-  is left to the interpreter whole (`never/0` of the test module, which loads a literal): the lowering prints which and why.
-- **Test.** `tests/beambc/lower/run.sh` lowers `lw.erl` (13 functions: recursion, non-tail and tail calls, lists, tuples,
-  guards, `select_val`, small and overflowing arithmetic), builds erts with the result, attaches it and compares 29 calls
-  with the interpreter's: values, error classes and reasons, 100,000-deep recursion. 13 attached, 0 skipped, 0 mismatches.
+  `deallocate`, `trim`, `init`, `init_yregs`; the type tests (`is_integer`, `is_atom`, `is_nil`, `is_list`, `is_nonempty_list`,
+  `is_tuple`, `is_map`, `is_float`, `is_number`, `is_pid`, `is_boolean`, `test_arity`, `is_tagged_tuple`), `is_eq_exact`,
+  `is_ne_exact`, `is_eq`, `is_ne`, `is_lt`, `is_ge`; `select_val`, `select_tuple_arity`; `get_list`, `get_hd`, `get_tl`,
+  `put_list`, `put_tuple2`, `get_tuple_element`, `set_tuple_element`; `gc_bif2` for `+ - *` (small integers inline,
+  `erts_mixed_*` otherwise); every other `bif0`, `bif1`, `bif2`, `gc_bif1`, `gc_bif2`, `gc_bif3` through the BIF's C function
+  (`bif_table[].impl`, the one the emulator's guard-BIF instructions call; `erlang:length/1`, which traps, is refused);
+  literals; `badmatch`, `case_end`, `if_end`. A function with any other instruction, or an integer that is not a small, is left
+  to the interpreter whole, and the lowering prints which and why. `--census` counts the reasons over a set of beams: of the
+  15,650 functions of OTP-29's stdlib and kernel, 8,927 (57%) lower; the rest wait for `make_fun3` and `call_fun` (funs),
+  `try` and `catch`, `get_map_elements` and the other map instructions, `is_binary` and the `bs_*` family, `update_record`,
+  `loop_rec` and `send`, and `erlang:length/1`.
+- **Literals.** The loader's literal area is not indexed by literal number once the code is loaded, so the generated C carries
+  each literal in external term format and `bc_attach` decodes them again into a literal area of its own with the loader's
+  own calls (`erts_decode_ext`, `erts_move_multi_frags` with the literal flag), so the garbage collector leaves them alone.
+  Tuples, strings, floats, bignums, binaries and maps as literals, and `select_val` on them (exact comparison), are in the
+  test, with collections forced while they are live.
+- **A function the loader made a BIF** (`lists:reverse/2`, `keyfind/3`...: their Erlang body is `erlang:nif_error(undef)`) is
+  not attached: the attach leaves any function whose first word is already `call_bif` or `call_nif` alone (the first version
+  replaced the BIF with the stub body and `lists:reverse/1` raised `undef`).
+- **The real `lists`.** The OTP-29 `lists` module, lowered and attached in a running VM: 175 of its functions run lowered (5
+  BIF stubs are left; the functions that take funs stay interpreted), 52 calls (sequences, searching, sorting, merging,
+  zipping, flattening, key functions, errors) give the interpreter's results, and the compiler (`compile:forms/2`), `io:format`
+  and the rest of the system then run on the lowered code (`tests/beambc/lower/lists_check.erl`).
+- **Test.** `tests/beambc/lower/run.sh` lowers `lw.erl` (21 functions: recursion, non-tail and tail calls, lists, tuples,
+  guards, `select_val`, small and overflowing arithmetic, BIFs, literals) and the real `lists`, builds erts with the result,
+  attaches them and compares 57 and 52 calls with the interpreter's: values, error classes and reasons, 100,000-deep
+  recursion. 21 and 175 attached, 0 mismatches.
   It needs a prepared tree (`scripts/beambc-erts.sh`, which has not been run from an empty `build/` yet; the test ran against
   the scratch tree of M0).
 - **Speed.** One machine, `+S 1:1`, the nfcc-built erts for both columns, three runs each. First version, every call a trap

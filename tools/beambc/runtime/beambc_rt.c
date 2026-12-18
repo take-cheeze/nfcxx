@@ -121,6 +121,9 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
         if (!ci) { skipped++; continue; }
         code = (BeamInstr *) erts_codeinfo_to_code(ci);
         end = (BeamInstr *) h->functions[ix + 1];
+        /* A function the loader has made a BIF (lists:reverse/2, keyfind/3...: the Erlang body is a nif_error stub) or the
+         * module has made a NIF, or one already attached, is not ours to take over. */
+        if (code[0] == BeamOpCodeAddr(op_call_bif_W) || code[0] == BeamOpCodeAddr(op_call_nif_WWW)) { skipped++; continue; }
         {
             Uint n = 0;
             for (k = 0; k < f->nstubs; k++)

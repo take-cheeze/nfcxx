@@ -16,13 +16,17 @@ cc=${CC:-$root/nfcc}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export PATH=$inst/bin:$PATH
 
-cp tests/beambc/lower/lw.erl tests/beambc/lower/check.erl "$tmp/" && (cd "$tmp" && erlc lw.erl check.erl) || exit 1
-ruby tools/beambc/beambc.rb --lower "$tmp/beambc_modules.c" "$tmp/lw.beam" 2> "$tmp/lower.log"
+cp tests/beambc/lower/lw.erl tests/beambc/lower/check.erl tests/beambc/lower/lists_check.erl "$tmp/" && (cd "$tmp" && erlc lw.erl check.erl lists_check.erl) || exit 1
+lists_beam=$(echo "$inst"/lib/erlang/lib/stdlib-*/ebin/lists.beam)
+ruby tools/beambc/beambc.rb --lower "$tmp/beambc_modules.c" "$tmp/lw.beam" "$lists_beam" 2> "$tmp/lower.log"
 cp "$tmp/beambc_modules.c" tools/beambc/runtime/beambc_rt.c tools/beambc/runtime/beambc_rt.h "$otp/erts/emulator/beam/"
 ( cd "$otp" && ERL_TOP=$PWD make -j"$(nproc)" emulator CC="$cc" EMU_CC="$cc" > "$tmp/build.log" 2>&1 ) || { echo "FAIL: erts build"; tail -5 "$tmp/build.log"; exit 1; }
 erts=$(echo "$inst"/lib/erlang/erts-*)
 cp "$otp/bin/"*/beam.smp "$erts/bin/beam.smp"
-out=$(cd "$tmp" && erl -noshell -pa . -eval 'check:main().' 2>&1); rc=$?
-echo "$out"
-[ $rc = 0 ] && echo "ok   lowered lw equals the interpreter" || echo "FAIL lowered lw differs (status $rc)"
-exit $rc
+fail=0
+for m in check lists_check; do
+  out=$(cd "$tmp" && erl -noshell -pa . -eval "$m:main()." 2>&1); rc=$?
+  echo "$out"
+  if [ $rc = 0 ]; then echo "ok   $m: lowered code equals the interpreter"; else echo "FAIL $m (status $rc)"; fail=1; fi
+done
+exit $fail
