@@ -1040,36 +1040,45 @@ BORROW_RODATA = {}
 # A first-party function may free when its body calls `free`, `operator delete`, a deleting destructor or `realloc`, makes an indirect call,
 # or calls a function that may (propagated over the call graph of the module, so go -> mid -> die is found). A call of a library function
 # (a (system) function, or a declaration without a body) is DENIED BY DEFAULT and allowed only when
-#   - it is a const member (an accessor, an iterator operation), or
-#   - every identifier in its mangled name is plain: a standard class, algorithm or member that is on the PLAIN list (or an `__`/`_M_`
-#     internal), so no class of the program is reachable from its template arguments (a user class, a base class, a function type, a
-#     closure type, an unknown name is not plain), or
-#   - it constructs a std::function, or is a C function (not freeing).
+#   - its mangled name parses and every type it spells is plain (MayFree.plain_name?, const members included): builtin scalars (not void as
+#     an argument or pointee), and the standard containers, strings, pair, tuple, unique_ptr<T, default_delete<T>>, iterators and functors
+#     of the TYPE_OK list over plain types, judged by the std/__gnu_cxx nesting prefix and never by a bare identifier; no program class
+#     (a base class included), no function type, shared_ptr, weak_ptr, function, optional, variant, any or bind, or
+#   - it constructs a std::function out of library names only, or is a C function (not freeing).
 # A closure type in the call's name or arguments is replaced by its call operators, which join the call graph: the call frees when an
 # operator may (an algorithm's lambda that deletes), and a closure whose operators are not found refuses the call. A std::function call
 # may reach any closure type that the module makes a std::function of, or an unknown callable (a function pointer, bind); a std::function
 # copy, assignment, reset or destructor destroys such a closure, so it may free when the destructor of one may.
 module MayFree
-  PLAIN = %w[vector basic_string char_traits allocator allocator_traits map set multimap multiset unordered_map unordered_set list deque
-             forward_list stack queue priority_queue pair tuple array less greater equal_to hash default_delete unique_ptr shared_ptr
-             weak_ptr string_view basic_string_view basic_ostream basic_istream basic_ostringstream basic_istringstream basic_stringstream
-             basic_ios ios_base basic_streambuf basic_ifstream basic_ofstream basic_fstream basic_filebuf basic_stringbuf locale char_traits
-             sort stable_sort find find_if find_if_not count count_if for_each copy copy_if fill accumulate max min max_element min_element
-             lower_bound upper_bound binary_search reverse unique make_unique make_shared _MakeUniq terminate current_exception rethrow_exception uncaught_exceptions remove remove_if replace replace_if partition stable_partition any_of
-             all_of none_of transform iota swap move forward remove_reference type enable_if is_same integral_constant true_type false_type
-             push_back emplace_back pop_back push_front pop_front emplace insert erase clear resize reserve assign shrink_to_fit reset
-             release get size empty begin end cbegin cend rbegin rend front back data c_str append substr rfind compare at count lower
-             find_first_of find_last_of find_first_not_of find_last_not_of replace to_string stoi stol stoul stoll stod stof getline
-             operator ostream istream endl flush put write read tellg seekg good fail bad eof open close is_open str memcpy use_count
-             unique owner_before swap_ranges nth_element partial_sort is_sorted merge inplace_merge set_union set_intersection
-             set_difference equal mismatch search adjacent_find lexicographical_compare make_pair make_tuple tie get_deleter
-             iterator_traits difference_type value_type iterator_category reference pointer size_type iterator const_iterator
-             __cxx11 __gnu_cxx __detail __normal_iterator __ops _Iter_less_iter _Iter_comp_iter _Val_less_iter].freeze
-  PLAIN_SET = PLAIN.each_with_object({}) { |t, h| h[t] = true }.freeze
+  # The identifiers that a library instantiation may spell (as a class, a template or a nested name, always inside std or __gnu_cxx: see
+  # plain_name?). Not on it: function, shared_ptr, weak_ptr, optional, variant, any, bind, reference_wrapper, and everything the program names.
+  TYPE_OK = %w[vector basic_string char_traits allocator allocator_traits map set multimap multiset unordered_map unordered_set
+               unordered_multimap unordered_multiset list deque forward_list stack queue priority_queue pair tuple array less greater
+               equal_to not_equal_to less_equal greater_equal hash plus minus multiplies divides modulus negate logical_and logical_or
+               logical_not default_delete unique_ptr reverse_iterator move_iterator basic_string_view basic_ostream basic_istream
+               basic_ostringstream basic_istringstream basic_stringstream basic_ios ios_base basic_streambuf basic_ifstream basic_ofstream
+               basic_fstream basic_filebuf basic_stringbuf iterator_traits integral_constant remove_reference enable_if _MakeUniq __detail __single_object
+               __cxx11 __gnu_cxx __normal_iterator __ops _Iter_less_iter _Val_less_iter _Iter_less_val _Iter_equal_to_iter
+               _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate _Vector_base _Rb_tree
+               _Rb_tree_iterator _Rb_tree_const_iterator _List_iterator _List_const_iterator _Deque_iterator _Hashtable
+               difference_type value_type iterator const_iterator size_type reference const_reference pointer const_pointer type
+               key_type mapped_type].freeze
+  TYPE_OK_SET = TYPE_OK.each_with_object({}) { |t, h| h[t] = true }.freeze
+  # Names allowed in an enable_if condition (an expression in a template argument).
+  EXPR_OK = (%w[std is_array is_same is_arithmetic is_integral is_constructible is_convertible is_copy_constructible is_move_constructible
+                is_nothrow_move_constructible is_trivially_copyable is_enum is_pointer value __and_ __or_ __not_ remove_cv decay
+                _Require __is_swappable __is_nothrow_swappable is_move_assignable is_nothrow_move_assignable] + TYPE_OK).each_with_object({}) { |t, h| h[t] = true }.freeze
+  HANDLER_OK = %w[_Function_handler _Base_manager _Function_base _Any_data _Manager_operation function integral_constant].each_with_object({}) { |t, h| h[t] = true }.freeze
+  BUILTIN = 'bcahstijlmxynofdegw'
+  OPS = %w[nw na dl da ps ng ad de co pl mi ml dv rm an or eo aS pL mI mL dV rM aN oR eO ls rs lS rS eq ne lt gt le ge ss nt aa oo pp mm cm pm pt cl ix qu].freeze
+
+  class NameDeny < StandardError; end
+
   @may = {}
   @known = {}
   @closure_names = {}
   @lib_closures = {}
+  @functor_ok = {}
 
   # The identifiers of a mangled name (the length-prefixed names); substitutions, literals and constructor/destructor markers are skipped.
   def self.tokens(name)
@@ -1096,8 +1105,245 @@ module MayFree
     n == 'free' || n == 'realloc' || n =~ /\A_Zd[la]Pv/ ? true : false
   end
 
-  def self.plain_token?(t)
-    PLAIN_SET[t] || t.start_with?('__') || t.start_with?('_M_')
+  def self.deny
+    raise NameDeny, 'name'
+  end
+
+  def self.pk(k = 0)
+    @s[@i + k]
+  end
+
+  def self.read_id
+    deny unless pk && pk =~ /[1-9]/
+    j = @i
+    j += 1 while @s[j] && @s[j] =~ /[0-9]/
+    n = @s[@i...j].to_i
+    id = @s[j, n]
+    deny unless id && id.length == n && id =~ /\A[A-Za-z_][A-Za-z0-9_]*\z/
+    @i = j + n
+    id
+  end
+
+  # A substitution at the cursor: [:back, :std or :abbr], consumed; nil when it is not one.
+  def self.read_subst
+    return nil unless pk == 'S'
+    c = pk(1)
+    if c == 't'
+      @i += 2
+      return :std
+    end
+    if c && 'absiod'.include?(c)
+      @i += 2
+      return :abbr
+    end
+    j = @i + 1
+    j += 1 while @s[j] && @s[j] =~ /[0-9A-Z]/
+    if @s[j] == '_'
+      @i = j + 1
+      return :back
+    end
+    nil
+  end
+
+  def self.parse_literal
+    deny unless pk == 'L'
+    @i += 1
+    deny unless pk && BUILTIN.include?(pk)
+    @i += 1
+    @i += 1 if pk == 'n'
+    deny unless pk && pk =~ /[0-9]/
+    @i += 1 while pk && pk =~ /[0-9]/
+    deny unless pk == 'E'
+    @i += 1
+  end
+
+  def self.parse_template_param
+    deny unless pk == 'T'
+    j = @i + 1
+    j += 1 while @s[j] && @s[j] =~ /[0-9]/
+    deny unless @s[j] == '_'
+    @i = j + 1
+  end
+
+  def self.parse_expr
+    loop do
+      c = pk
+      deny unless c
+      if c == 'E'
+        @i += 1
+        return
+      elsif c =~ /[1-9]/
+        deny unless EXPR_OK[read_id]
+      elsif c == 'N'
+        @i += 1
+        parse_expr
+      elsif c == 'I'
+        parse_args
+      elsif c == 'L'
+        parse_literal
+      elsif c == 'T'
+        parse_template_param
+      elsif c == 'S'
+        deny unless read_subst
+      elsif c =~ /[a-z]/ && pk(1) && pk(1) =~ /[a-zA-Z]/
+        @i += 2
+      else
+        deny
+      end
+    end
+  end
+
+  # ALLOW_V: a void argument (the SFINAE parameter of a function template) is allowed; the result says whether there was one.
+  def self.parse_args(allow_v = false)
+    deny unless pk == 'I'
+    @i += 1
+    saw = false
+    loop do
+      c = pk
+      deny unless c
+      if c == 'E'
+        @i += 1
+        return saw
+      elsif c == 'v' && allow_v
+        saw = true
+        @i += 1
+      elsif c == 'L'
+        parse_literal
+      elsif c == 'X'
+        @i += 1
+        parse_expr
+      elsif c == 'J'
+        @i += 1
+        loop do
+          deny unless pk
+          if pk == 'E'
+            @i += 1
+            break
+          end
+          parse_type(false)
+        end
+      else
+        parse_type(false)
+      end
+    end
+  end
+
+  # A (possibly nested) name. FN: the function's own name, whose last component is not a type, so it is not on the list.
+  def self.parse_name(fn)
+    c = pk
+    if c == 'N'
+      @i += 1
+      @i += 1 while pk && 'rVK'.include?(pk)
+      @i += 1 if pk && 'RO'.include?(pk)
+      first = true
+      std = false
+      loop do
+        c = pk
+        deny unless c
+        if c == 'E'
+          @i += 1
+          return
+        elsif c == 'I'
+          deny if first
+          deny if parse_args(fn) && !(fn && pk == 'E')
+        elsif c == 'S'
+          k = read_subst
+          deny unless k
+          std = true
+        elsif c =~ /[1-9]/
+          id = read_id
+          if !std
+            deny unless first && id == '__gnu_cxx'
+            std = true
+          else
+            nxt = pk
+            sawv = false
+            if nxt == 'I'
+              sawv = parse_args(fn)
+              nxt = pk
+            end
+            deny if sawv && !(fn && nxt == 'E')
+            deny unless (fn && nxt == 'E') || TYPE_OK_SET[id]
+          end
+        elsif (c == 'C' || c == 'D') && pk(1) && pk(1) =~ /[0-5]/
+          deny unless std
+          @i += 2
+        elsif OPS.include?(@s[@i, 2])
+          deny unless std
+          @i += 2
+        else
+          deny
+        end
+        first = false
+      end
+    elsif c == 'S'
+      k = read_subst
+      deny unless k
+      if k == :std
+        if pk =~ /[1-9]/
+          id = read_id
+          deny unless fn || TYPE_OK_SET[id]
+        elsif OPS.include?(@s[@i, 2])
+          @i += 2
+        else
+          deny
+        end
+      end
+      parse_args if pk == 'I'
+    else
+      deny
+    end
+  end
+
+  def self.parse_type(top)
+    ptr = false
+    while pk && 'rVKPRO'.include?(pk)
+      ptr = true if 'PRO'.include?(pk)
+      @i += 1
+    end
+    c = pk
+    deny unless c
+    if BUILTIN.include?(c)
+      @i += 1
+    elsif c == 'v'
+      deny if !top || ptr
+      @i += 1
+    elsif c == 'T'
+      parse_template_param
+      parse_args if pk == 'I'
+    elsif c == 'D'
+      deny unless pk(1) == 'p'
+      @i += 2
+      parse_type(false)
+    elsif c == 'S' || c == 'N'
+      parse_name(false)
+    else
+      deny
+    end
+  end
+
+  # Whether every type that a library instantiation spells is plain: a builtin scalar (not void as an argument or pointee), a standard
+  # container, string, pair, tuple, unique_ptr<T, default_delete<T>>, iterator or functor on TYPE_OK of plain types, and nothing else. The
+  # identifiers are judged by where they live (the std or __gnu_cxx nesting prefix), never by their bare spelling, so a program's class
+  # named like a library one is refused; function types, shared_ptr, weak_ptr, function, optional, variant, any, bind and every name
+  # that is not on the list are refused, and so is a name that does not parse. A back-reference (S_, S0_) names what was spelled earlier
+  # in the same name, which was checked there.
+  def self.plain_name?(name)
+    @s = name
+    @i = 0
+    deny unless name.start_with?('_Z')
+    @i = 2
+    parse_name(true)
+    parse_type(true) while @i < @s.length
+    true
+  rescue NameDeny
+    false
+  end
+
+  # Whether every identifier of a std::function instantiation (its handler, manager or constructor, after the closure types were cut out)
+  # is a library one: no functor class of the program.
+  def self.function_ids_ok?(rest)
+    tokens(rest).all? { |t| TYPE_OK_SET[t] || HANDLER_OK[t] || (@functor_ok && @functor_ok[t]) || t.start_with?('_M_') || t.start_with?('_S_') }
   end
 
   # [deny, [call operators and pseudo functions the call reaches]] for a call of a function the module has no body of (or a library one).
@@ -1121,15 +1367,17 @@ module MayFree
       return [true, deps] if cut.include?('Ul') || deps.empty?
       s = cut
     end
-    if s =~ /St8function|_Function_base|_Function_handler/
-      return [false, deps] if s =~ /\A_ZNSt8functionI.*EC[12]/ # a new std::function
+    if s =~ /\A_ZNK?St8functionI|\A_ZNSt14_Function_base|\A_ZNSt17_Function_handler/
+      if s =~ /\A_ZNSt8functionI.*EC[12]/ && function_ids_ok?(s) # a new std::function
+        deps << '<stdfn-ctor>'
+        return [false, deps]
+      end
       return [false, deps] if s.start_with?('_ZNKSt8functionI') && s !~ /EclE/ # operator bool
       deps << (s =~ /EclE/ ? '<stdfn-call>' : '<stdfn-drop>')
       return [false, deps]
     end
-    return [false, deps] if s.start_with?('_ZNKSt') || s.start_with?('_ZNK9__gnu_cxx') # a const member: an accessor
-    lib = s.start_with?('_ZSt') || s.start_with?('_ZNSt') || s.start_with?('_ZN9__gnu_cxx')
-    return [false, deps] if lib && tokens(s).all? { |t| plain_token?(t) }
+    lib = s.start_with?('_ZSt') || s.start_with?('_ZNSt') || s.start_with?('_ZNKSt') || s.start_with?('_ZN9__gnu_cxx') || s.start_with?('_ZNK9__gnu_cxx')
+    return [false, deps] if lib && plain_name?(s)
     [true, deps]
   end
 
@@ -1163,6 +1411,7 @@ module MayFree
     graph = {}
     handler_closures = []
     handler_unknown = false
+    functors = []
     forms.each do |f|
       next unless f.is_a?(Array) && f[0] == 'function' && f[1].is_a?(IRStr)
       n = bname(f[1])
@@ -1173,6 +1422,11 @@ module MayFree
           handler_closures.concat(found)
           rest = found.empty? ? n : n.gsub(/#{found.map { |c| Regexp.escape(c[2..]) }.join('|')}/, '')
           handler_unknown = true if rest.include?('Ul') || rest =~ /PF|_Bind|Mem_fn|MF|MK/
+          # A functor class of the program: its call operators and destructors are the callable's.
+          tokens(rest).each do |t|
+            next if TYPE_OK_SET[t] || HANDLER_OK[t] || t.start_with?('_M_') || t.start_with?('_S_')
+            functors << t
+          end
         end
       else
         @known[n] = true
@@ -1182,13 +1436,28 @@ module MayFree
       end
     end
     handler_closures.uniq!
-    graph['<stdfn-call>'] = handler_closures.flat_map { |c| @closure_names[c].map { |o| [o, []] } }
+    # The call operators and destructors of the functor classes that a std::function is made of (found by name in the module).
+    functor_ops = []
+    functor_drops = []
+    functor_ctors = []
+    @functor_ok = {}
+    functors.uniq.each do |t|
+      key = "#{t.length}#{t}"
+      ops = @known.keys.select { |g| g.include?(key + 'clE') }
+      handler_unknown = true if ops.empty?
+      functor_ops.concat(ops)
+      @functor_ok[t] = true unless ops.empty?
+      functor_ctors.concat(@known.keys.select { |g| g.include?(key) && g =~ /C[1-5]E/ })
+      functor_drops.concat(@known.keys.select { |g| g.include?(key) && g =~ /D[012]Ev\z/ })
+    end
+    graph['<stdfn-call>'] = handler_closures.flat_map { |c| @closure_names[c].map { |o| [o, []] } } + functor_ops.map { |o| [o, []] }
     graph['<stdfn-call>'] << :indirect if handler_unknown
     drops = []
     graph.each_key { |g| handler_closures.each { |c| drops << g if g.start_with?(c) && g =~ /D[012]Ev\z/ } }
-    graph['<stdfn-drop>'] = drops.map { |d| [d, []] }
+    graph['<stdfn-drop>'] = (drops + functor_drops).map { |d| [d, []] }
     graph['<stdfn-drop>'] << :indirect if handler_unknown && false
-    @known['<stdfn-call>'] = @known['<stdfn-drop>'] = true
+    graph['<stdfn-ctor>'] = functor_ctors.map { |o| [o, []] }
+    @known['<stdfn-call>'] = @known['<stdfn-drop>'] = @known['<stdfn-ctor>'] = true
     callers = Hash.new { |h, k| h[k] = [] }
     work = []
     graph.each do |n, calls|

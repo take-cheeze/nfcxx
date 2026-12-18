@@ -2019,14 +2019,23 @@ frame. A frame that holds a closure over this (or a `std::function`, which may h
 
 - A first-party function may free when its body calls `free`, `operator delete`, a deleting destructor or `realloc`, makes an indirect call, or
   calls a function that may (propagated to its callers, so `go -> mid -> die` is found).
-- A library call (a `(system)` function or a declaration without a body) is **denied** unless it is (i) a const member of a standard class
-  (an accessor, an iterator operation), (ii) a call whose every identifier is *plain*: a standard class, algorithm or member on a fixed list
-  (`vector`, `basic_string`, `unique_ptr`, `sort`, `push_back`, `reset`, ...) or an `__`/`_M_` internal, so that no class of the program is
-  reachable from its template arguments (a user class, **a base class** such as `shared_ptr<Base>`, `std::any`, `std::variant`, a function
-  type, a closure type or any name not on the list is not plain), (iii) a std::function constructor, or (iv) a C function other than `free`/`realloc`
-  (a name that does not start with `_Z`). So `unique_ptr<A>::reset`, `shared_ptr<Base>::reset`, `vector<A>::push_back`, `vector<unique_ptr<A>>::clear`,
-  `optional<A>` and `any` operations, and a non-member of a user type from another unit are refused, while `unique_ptr<int>::reset`,
-  `vector<int>::push_back`, `std::string` and `std::sort` over ints are not.
+- A library call (a `(system)` function or a declaration without a body) is **denied** unless its mangled name parses and **every type it
+  spells is plain** (`MayFree.plain_name?`; const members get the same test, since a const member such as `std::map<K,int>::count() const` runs
+  the program's `K::operator<`). It is a small structural parser of the Itanium name, not a token match. A plain type is a builtin scalar
+  (`void` only as the function's own result or empty parameter list, or as the SFINAE argument of a function template; not as a template
+  argument or a pointee of a class), or an instantiation, inside `std`, `std::__cxx11`, `std::__detail` or `__gnu_cxx` (decided by the nesting
+  prefix, never by the bare identifier: a program's class named `hash` or `__Del` is not under std), of the identifiers on `TYPE_OK` (vector,
+  basic_string, map, set, unordered_*, deque, list, pair, tuple, array, less/greater/equal_to/hash and the other std functors, `unique_ptr` with
+  `default_delete`, reverse/normal iterators, the standard streams, iterator_traits and a few nested typedefs) over plain types. Refused: any
+  other name (a program class, a base class such as `shared_ptr<Base>`'s `Base`), a function type or pointer to function (a custom deleter,
+  a comparator pointer), `shared_ptr`/`weak_ptr` (their deleters are not visible), `function`, `optional`, `variant`, `any`, `bind`,
+  `reference_wrapper`, `void` as an element or pointee (`shared_ptr<void>`, `unique_ptr<void, D>`), and any name the parser does not
+  understand. A back reference (`S0_`) names something spelled earlier in the same name and checked there; a closure type cut out of the name
+  (see below) is the one place where a back reference could name a stripped type. Other calls: a std::function constructor out of library
+  names only, a C function (a name that does not start with `_Z`) other than `free`/`realloc`, and operator new. So `unique_ptr<A>::reset`,
+  `shared_ptr<Base>::reset`, `vector<shared_ptr<void>>::clear`, `optional<std::function>::reset`, `std::copy` into a vector of shared_ptr,
+  `std::map<K, int>::count` with a program key and every `any`/`variant` operation are refused, while `unique_ptr<int>::reset`,
+  `vector<int>::push_back`, `std::string`, `make_unique<int>` and `std::sort` over ints are not (`this_lib_*_refused.cpp`, `this_plain_calls_*_ok.cpp`).
 - **Closures.** A closure type in a library call (its text in the name, or the closure struct of the callee's parameters) is replaced by its call
   operators, which join the call graph: an algorithm whose lambda deletes, resets a `unique_ptr<A>` or clears the vector that owns the object
   frees (`for_each(..., [](auto& p) { delete p.release(); })`). A closure that cannot be matched to operators refuses the call.
@@ -2034,8 +2043,10 @@ frame. A frame that holds a closure over this (or a `std::function`, which may h
   `_Function_handler`/`_Base_manager` instances), and an unknown callable (a function pointer, `bind`) frees; a copy, assignment, `reset` or
   destructor may free when the destructor of one of those closures does.
 
-The rule is deliberately coarse (a function that holds such a closure and also deletes some other object is refused, and so is `new`/`delete` of a local),
-and still trusts the standard class names of the list: a user class named like one of them is not distinguished. Not covered: an explicit destructor
+The rule is deliberately coarse (a function that holds such a closure and also deletes some other object is refused, and so is `new`/`delete` of a local).
+Limits: the list of standard identifiers is fixed, and a plain standard container is trusted not to free the object even when its element is one the list admits
+(an element is plain only if it is a scalar, string or another plain instantiation, so it owns nothing of the program's); a frame with no closure over
+this and no `std::function` local is not guarded at all (`this_*` closures only, as for plain references). Not covered: an explicit destructor
 call of a class whose destructor is trivial (no call is emitted, nothing is freed), and an object freed through a global owner by a callee the module cannot see.
 
 **Not covered, still refused.** The common first-party shape `S->def_command("x", [this](Call& c) { ... })` hands the closure to a function that
