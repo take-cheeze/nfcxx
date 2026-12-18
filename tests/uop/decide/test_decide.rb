@@ -9,6 +9,7 @@ require_relative "../../../scripts/uopgen/fuzz"
 require_relative "../../../scripts/uopgen/decide_onnx"
 require_relative "../../../scripts/uopgen/hexagon_schedule"
 require_relative "../../../scripts/uopgen/decide_uop"
+require_relative "../../../scripts/uopgen/decide_pathb"
 
 D = UopGen::Decide
 H = UopGen::HexSchedule
@@ -202,6 +203,35 @@ if File.exist?(qemu) && File.exist?(rt) && `clang --print-targets 2>/dev/null`.i
   check(rs.values.all? { |r| r <= 1.0 }, "rewards are fractions saved")
 else
   warn "no clang Hexagon target, rt.s or qemu-hexagon: step 5 skipped"
+end
+
+# 6. the Path B inliner's hook (scripts/pathb-ir-opt.rb --inline-policy, docs/notes/pathb-ir-passes.md): a network written for it makes, in
+# plain arithmetic, the decisions the Ruby network makes on the features it traced, over the calls of a real unit
+P = UopGen::Pathb
+ir = File.expand_path("../../pathb-ir/eval_order_calls.ir", __dir__)
+opt = File.expand_path("../../../scripts/pathb-ir-opt.rb", __dir__)
+if File.exist?(ir)
+  Dir.mktmpdir("decide-pathb") do |dir|
+    [3, 4].each do |seed|
+      pnet = D::Net.for(P::INLINE, hidden: 6, rng: Random.new(seed))
+      pnet.b2[1] += 0.4 * (seed - 3)   # so that both answers occur
+      pf = File.join(dir, "net#{seed}.txt")
+      P.write_policy(pnet, pf)
+      _, err, st = Open3.capture3("ruby", opt, "--inline", "--inline-policy=#{pf}", "--inline-trace", ir)
+      check(st.success?, "pathb-ir-opt with a network: #{err.lines.last}")
+      rows = P.parse_trace(err)
+      check(rows.size > 100, "the hook asked about many calls (#{rows.size})")
+      check(rows.map(&:take).uniq.size == 2, "both answers occur")
+      bad = rows.count { |r| r.take != (pnet.act(P::INLINE, r) == 1) }
+      check(bad.zero?, "the hook's arithmetic equals the Ruby network's on #{rows.size} decisions (#{bad} differ)")
+    end
+    # the default heuristic's decisions are traced too: its inlined calls are the trace's 1s
+    _, err, st = Open3.capture3("ruby", opt, "--inline", "--inline-trace", ir)
+    rows = P.parse_trace(err)
+    check(st.success? && rows.any?(&:take) && rows.any? { |r| !r.take }, "the default heuristic's decisions are traced (#{rows.size})")
+  end
+else
+  warn "no #{ir}: the Path B hook comparison skipped"
 end
 
 puts "tests/uop/decide/test_decide.rb: #{$checks} checks passed"

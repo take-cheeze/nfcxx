@@ -90,6 +90,8 @@ raw and 103,754 with the default (123.0%).
   (`tests/bench/backend`) and the real programs need the front end (`scripts/setup-edg.sh`) and a timer, and the sign of the results may
   differ.
 - The units are test programs, not the programs where inlining matters (the Lean and kernel units the caps were set on).
-- Settings change the whole module; a policy would decide each call. The sweep bounds only the first. The next step is a hook in
-  `pathb-ir-opt.rb` that asks a function per call (in plain Ruby arithmetic, since the pass runs as a mrbbc build without `ffi`: see
-  `docs/notes/uop-decide.md`) and an environment that counts the size, so that BC-MAX and PPO can be tried on it.
+- Settings change the whole module; a policy decides each call. The sweep bounds only the first. The per-call hook now exists
+  (`--inline-policy`, `pathb-ir-passes.md`, "A policy per call"): the sweep has two settings for it, `policy_never` (only the calls that are
+  inlined whatever their size: 88.5% of the default's code) and `policy_always` (109.7%). A learned policy has to beat the first. What is
+  still to do is the environment that runs the pass, the SSA route and the assembler for a policy and returns the size, so that BC-MAX and
+  PPO can be tried on it.

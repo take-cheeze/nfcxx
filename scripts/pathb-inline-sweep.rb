@@ -20,6 +20,7 @@ BASE = %w[--prune-unused --strip-leaf-eh --scope-facts --max-caller=30000 --shri
 CONFIGS = {
   "none" => nil,
   "default" => [],
+  "policy_never" => %w[--inline-policy=never], "policy_always" => %w[--inline-policy=always],   # the per-call hook (--inline-policy)
   "callee20" => %w[--max-callee=20], "callee40" => %w[--max-callee=40], "callee80" => %w[--max-callee=80],
   "callee300" => %w[--max-callee=300], "callee600" => %w[--max-callee=600], "callee1500" => %w[--max-callee=1500],
   "growth1.2" => %w[--max-growth=1.2], "growth1.5" => %w[--max-growth=1.5], "growth3" => %w[--max-growth=3],
