@@ -76,7 +76,8 @@ compile_backend() {
   # MRUSTC_MONOMIR_OWN=1: every function of the dump is defined here (static), not only the ones the gcc-built objects lack,
   # so that the translated standard library code runs too (the library crates of scripts/monomir-lib.sh are like that).
   own=(); [ -z "${MRUSTC_MONOMIR_OWN:-}" ] || own=(--linkage /dev/null)
-  local ssa=(ruby) translate=(ruby)
+  local compiler=(ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb")
+  local ssa=("${compiler[@]}") translate=("${compiler[@]}")
   if [ -n "$cache_state" ]; then
     export NFCXX_CACHE="$cache"
     ssa+=(-r"$root/scripts/pathb-function-cache.rb")
@@ -87,6 +88,9 @@ compile_backend() {
       fi
     fi
   fi
+  # Ruby only consults the bytecode cache for loaded files. Load the entry
+  # scripts too, preserving their program name and argument list.
+  local entry=(-e 'load($0 = ARGV.shift)' --)
   # Existing installations and NFCXX_QBE overrides may predate xbsf.
   local scan=0 target=${PATHB_QBE_TARGET:-$(uname -m)}
   if [[ $target == amd64* || $target == x86_64 ]] &&
@@ -94,12 +98,12 @@ compile_backend() {
        "${NFCXX_QBE:-$root/build/qbe/qbe}" -t amd64_sysv - >/dev/null 2>&1; then
     scan=1
   fi
-  MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
+  MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: monomir-to-pathb failed" >&2; exit 1; }
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
   # the QBE text was before.
   sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1
-  "${ssa[@]}" "$root/scripts/pathb-ssa-build" ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
+  "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
   sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1   # Undo QBE escaping of hashed symbols.
   as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
