@@ -1082,7 +1082,7 @@ local (`std::string low = reg(), odd = reg();`) reaches the call as a plain firs
 `read external` would also fit its shape (the buffer as the object): a template without `result` therefore does not apply
 when the first argument's struct is not of the template's class (the prefix without `_ZN`/`_ZNK`) and the second's is, so
 only the `result` templates describe the call and the local counts as initialized (`functions/function_aggregate_local_ok.cpp`;
-before, `uninitialized: low` at every such declaration). A pointer result is still refused. The trust is the one stated: no checked code builds a `std::function` that holds a local's address.
+before, `uninitialized: low` at every such declaration). A pointer result is still refused. The trust is the one stated: no checked code hands a `std::function` that holds a local's address to a callee that may keep it. A closure that captures by reference *is* now accepted in a local that stays in its frame ("Loan-carrying closures" below), which is why the contracts that touch such an object say what they do with the addresses it holds.
 
 `std::pair` and `std::tuple` of scalars (the fields, `std::make_pair`, `std::get`) need no contract. `std::optional` is
 refused: the frontend emits no borrow layout for it (its payload is a union beneath a base class), so a contract over the
@@ -1731,10 +1731,8 @@ fourth batch's). The constructor from a pointer to a type whose destructor leaks
 
 **Not added, and why.**
 
-- Carrying the loan. A `[&x]` lambda in a `std::function` that stays inside the frame is safe, and common (`[&]` is the usual
-  capture of first-party code), but accepting it needs the function object to hold loans of its captured locals and `operator()` to
-  use them, a new kind of pointer-holding object. It is refused, as is the same capture returned (`lambda_ref_return_refused.cpp`
-  is the must-reject; no dangling function is ever accepted).
+- Carrying the loan. (Done in "Loan-carrying closures" below: a `[&x]` lambda in a `std::function` that stays inside the frame is
+  accepted, and the same capture returned is still refused, `lambda_ref_return_refused.cpp`.)
 - A callable passed as a function pointer or a `std::reference_wrapper`/`std::ref`/`std::bind` with references: a `reference_wrapper` is
   a pointer field, so it is refused; `std::bind` of plain values has a closure of plain `_Tuple_impl` structs and would pass if its
   own contracts existed (no census file uses `std::bind`, so none were added). `std::allocate_shared` and `std::make_unique`
@@ -1757,6 +1755,92 @@ file gained a refusal (`lib/ffi/nfcffi.cpp` times out before and after; `tools/p
 refused functions naming the `std::function` constructor or assignment from a callable 27 -> 23, `std::make_shared` 5 -> 1,
 `_M_init_functor` 113 -> 105, `_M_create` 95 -> 87. What remains is almost entirely `[&]`/`[this]` captures (first-party lambdas
 capture by reference) and function objects built from them, which stay refused by design.
+
+### Loan-carrying closures (`tests/pathb-borrow/closures/`)
+
+`[&]` and `[&x]` are the usual captures of first-party code, and a lambda that captures by reference holds the addresses of the
+captured variables (the front end lowers each capture to a pointer field marked `(borrow-held ...)`, a "reference member": see
+"Reference members"). Until now the closure was usable only as a by-value argument of a first-party function (the closure's
+call operators' `(held K OFF MODE)` effects are applied at that call), and every library call that took one had no contract:
+`std::sort(first, last, comp)`, `std::for_each`, `std::find_if`, `std::function`'s constructor and assignment. Two cases are now
+described, each on the same two facts: a reference member is bound to a place the caller keeps for as long as its frame lives, so
+the closure's reads and writes through it are accesses of that place by the code that calls the closure; and the closure's call
+operators already have verified summaries whose held effects say which members are read and which are written.
+
+**1. A closure that a library algorithm only calls** (`algo_*.cpp`). A template mode `callable` (`pathb-containers.effects`) takes
+the closure passed by value (`(byval (struct "...Ul...E_"))`) that `std::sort`, `stable_sort`, `for_each`, `find_if`,
+`find_if_not`, `count_if`, `any_of`, `all_of`, `none_of`, `transform`, `remove_if`, `partition`, `stable_partition`,
+`max_element`, `min_element`, `accumulate`, `replace_if` and `copy_if` (over `std::vector` or `std::string` iterators) call during
+the call and keep nothing of. The call's effects are the declared ones (the iterators are `uses`, as for the overloads without a
+callable) plus, for each reference member of the closure that a call operator reaches, a `(held K OFF MODE)` entry, derived at the
+call from the operators' summaries (`BorrowCallEffects#callable_entry`): `write` when any operator writes the object, else `read`.
+The caller checks each exactly as it checks the held effects of a first-party callee: the member's pointer is a live local (ended
+storage is `use-after-scope`), a written object may not be one another argument or a live loan reaches (`for_each(v.begin(),
+v.end(), [&](int x) { v.push_back(x); })` is `loan-conflict` on the iterators' loans; a reference into another vector that the
+closure grows is `loan-conflict` at its next use), and a closure that writes memory the caller owns is refused when another
+argument may reach it. The closure type qualifies only when every field is a reference member or a value that holds no address
+(`system_effects_callable?`: scalars that are not pointers, strings, vectors and functions of such, structs of those); a captured
+pointer, `this` (a pointer field that the body loads, with no region of its own), a `std::string_view`, a function pointer or a
+`std::function` comparator leaves the call without a contract, as before. Each call operator of the closure type (found by name:
+the closure's own name followed by `cl`) must have a closed, nothrow-or-throwing, non-aliasing summary whose other arguments are
+values or pointers that the algorithm can give (an element reference is read or written, a value is a scalar), and whose held
+effects name only the closure's own members; one that stores the address of a local or of an element in a captured pointer has no
+summary (the store is `contract-escape`), so the call is refused (`algo_store_address_refused.cpp`,
+`algo_element_address_refused.cpp`). Inference visits a closure's call operators before the function that builds the closure.
+The operators are checked as program code (`SYSTEM_ENTER`), as for `functor`. The element type's operators and assignments are
+trusted as for `sort` without a comparator.
+
+**2. A `std::function` built from a closure that captures by reference** (`fn_*.cpp`). The constructor from a callable and the
+assignment (`functor` mode) now also take a closure whose fields are reference members and address-free values, when its call
+operators have summaries (`derive_lfunctor`). The object keeps a copy of the closure, so it holds the addresses its reference members
+hold. The checker names them in the pointer state of the object, as the pointers of a member bound by an `into` effect are
+named, at two model offsets of the object: byte 0 for the places the call operators only read, byte 8 for those they write. The
+bytes themselves belong to the library; the state keys are the checker's. Three summary forms, parsed by `BorrowCallEffects`
+(they are never read by the QBE emitter), state what the std::function members do:
+
+- `(calls K)` (`operator()`): the object may call its closure. The places at byte 0 are read and those at byte 8 are written, as
+  held effects are: an ended place is `use-after-scope`, an expired or conflicting loan is reported, a place another argument
+  overlaps is refused, and the pointers a write may have changed are forgotten. A place that is itself a std::function that holds
+  addresses (a function that captures another, or a struct holding one) is refused, because the call would run another closure;
+  the function's own object is the exception (`fn_recursive_ok.cpp`: `std::function<void(int)> walk = [&](int n) { ... walk(n - 1); }`
+  reads its own object, the usual recursive idiom).
+- `(carry D S)` (copy and move constructors, copy and move assignment): D is a copy of S and takes its model pointers (the join of its
+  sources' on every path, a write replacing them). A move takes them before the call writes the source. A copy into memory the
+  checker does not track or into a place it cannot name (a heap object, a global, an out parameter, a result buffer, an exception
+  object) is refused when the source holds an address of this frame, so a `std::function` that holds one cannot leave the frame
+  by being returned, thrown, stored in a global or a member of an external object, or put on the heap.
+- `lcf` (derived for the constructor and assignment from a closure): after the call the object holds the places the closure's
+  reference members hold, split by the modes of the operators' held effects. It must be one known local place (a result buffer,
+  an argument's object, a global, a dynamically indexed element is refused: `fn_return_lambda_refused.cpp`,
+  `fn_out_param_refused.cpp`, `fn_global_lambda_refused.cpp`). A closure member that refers to a `std::function` that holds
+  addresses of this frame is refused (`fn_nested_refused.cpp`), except the object itself.
+
+Every other call that receives such an object is refused before its effects are applied (`lcf_before_call`): a std::function member
+of the library is the only callee that can be told to keep it, and the others (an inferred first-party function, `make_shared`,
+`vector::push_back`, `std::thread`, `std::swap`) could copy it into memory the frame does not own. This is checked for each argument
+by the type: every `std::function` that the argument's type holds (a `std::function` argument, a struct with a member, a closure that
+captured one by value) is looked up in the pointer state, and an address that is neither external nor unknown makes the call
+`a std::function that holds references of this frame reaches a call that may keep it` (`fn_pass_refused.cpp`,
+`fn_pass_value_refused.cpp`, `fn_make_shared_refused.cpp`, `fn_capture_by_value_refused.cpp`, `fn_member_refused.cpp`), as does a
+reference member of a closure that refers to one. A function that is a parameter, or reached through a pointer or a result, has no
+such pointer state: the invariant of the earlier batches, that a `std::function` which checked code reaches holds no address of a
+local of the frame, still holds for it, because nothing but the library's std::function members receives one that does.
+
+What the checker reports: a captured local that ended before a call of the function (or of a copy of it) is `use-after-scope`
+(`fn_scope_dangling.cpp`, `fn_copy_scope_dangling.cpp`, `fn_move_scope_dangling.cpp`, `fn_loop_dangling.cpp`); a call whose closure
+writes a vector while a reference to one of its elements is still used is `loan-conflict` (`fn_element_ref_conflict.cpp`,
+`fn_branch_conflict.cpp`: a path where the function is assigned makes its places those of either path); a helper whose
+parameter a closure writes gets a `write` summary for it, so its caller's reference is reported (`fn_param_write_conflict.cpp`).
+
+**Not covered, so refused.** A closure that captures `this` or a pointer; a function passed to, or returned from, a
+first-party function (the callee could keep it, and a summary says nothing of what a callee does with the closure inside a
+std::function parameter; `fn_pass_refused.cpp`); a loan-carrying function in a struct, container, array or `shared_ptr`;
+`std::bind`, `std::ref`, `std::async` and `std::thread` over such closures; a closure whose call operator has an argument the
+library could not give (a `std::string` by value, a result buffer) for the algorithms; lower_bound and upper_bound with a
+comparator; algorithms over raw pointers, deques or reverse iterators; a comparator that is a `std::function` or a function pointer.
+A closure that reads the container an algorithm sorts or walks (`[&](int a, int b) { return v.size() > 0 && a < b; }` over
+`v`) is reported as `loan-conflict` on the iterators' loans: the checker treats the closure's read as a borrow of the vector, as it
+does for a first-party template.
 
 ### Library contracts, sixth batch (`tests/pathb-borrow/library6/`)
 
@@ -3076,7 +3160,11 @@ A native test checks both the unchanged QBE and the stricter conservative result
 removed. The explicit-loan and
 reborrow cases cover permissions, overlapping loans, copies, branch joins,
 loop iterations, parent restoration, nested children, shared siblings, and invalid parent graphs. A native execution check verifies that loan metadata erasure leaves the QBE output
-unchanged and that the emitter agrees with its oracle. The Path B CI workflow runs this suite
+unchanged and that the emitter agrees with its oracle. Closure fixtures in `tests/pathb-borrow/closures` (see "Loan-carrying closures"): `algo_*`
+cover the library algorithms that call a closure and `fn_*` a `std::function` built from a closure that captures by reference, each
+with its accepted forms and the must-reject cases (a conflict, a use after a captured local ended, and every way such a function
+could leave its frame); `functions/capture_refused.cpp` and `function_lambda/lambda_ref_*` keep the earlier refusals that still hold.
+The Path B CI workflow runs this suite
 alongside the stage 1/2 tests.
 
 ## Driver

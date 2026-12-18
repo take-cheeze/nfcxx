@@ -1,10 +1,10 @@
 // EXIT: 3
-// DIAG: refused: calls require lifetime/effect contracts
-// A std::function built from a lambda that captures a local by reference: the constructor keeps the callable, which
-// holds the local's address, so it has no contract and the call is refused.
+// DIAG: a std::function built from a closure that holds references needs one known local place
+// A std::function built from a lambda that captures a local by reference holds its address, so it may not be the function's
+// result: the closure is built straight into the caller's buffer (docs/notes/pathb-borrowck.md, "Loan-carrying closures").
 #include <functional>
-int main() {
+std::function<int()> make() {
   int x = 1;
-  std::function<int()> f = [&x] { return x; };
-  return f();
+  return [&x] { return x; };
 }
+int main() { return make()(); }

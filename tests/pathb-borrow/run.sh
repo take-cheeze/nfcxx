@@ -1389,4 +1389,23 @@ for src in tests/pathb-borrow/library6/*.cpp; do
   echo "ok   $src (library contracts, sixth batch)"
   pass=$((pass + 1))
 done
+# Closures that hold references (docs/notes/pathb-borrowck.md, "Loan-carrying closures"): closures/*.cpp, lowered C++ checked as the gate
+# checks it (// EXIT: the exit status, // DIAG: a line of the output). algo_*: a by-value closure that a library algorithm only calls
+# (sort, for_each, find_if, count_if, any_of...), whose reference members are reached as the closure's call operators reach them; fn_*: a
+# std::function built from a lambda that captures by reference, in a local that stays in its frame, its copies, its calls, and the
+# must-reject cases (returned, stored in a global or an out parameter, passed to a callee, put in a container, a shared_ptr, a
+# thread or a thrown exception, captured by another closure, used after a captured local ended, a call that invalidates a reference).
+for src in tests/pathb-borrow/closures/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (closures that hold references)"
+  pass=$((pass + 1))
+done
 echo "pass $pass fail 0"

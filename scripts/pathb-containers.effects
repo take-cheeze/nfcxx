@@ -273,17 +273,22 @@
 
 ; std::function<R(Args...)> (_ZNSt8functionI / _ZNKSt8functionI). The object holds a callable, which may be a lambda that
 ; captures a local by reference, so what these contracts rely on is that no local address ever gets into a function
-; object that checked code can reach. The constructor from a callable (F&&, a function pointer) and the assignment from
-; one have NO contract: the template rule refuses an argument that could hold a local address (a captured pointer or
-; reference), so a program that builds a std::function from a lambda is refused at that call. What remains are the
-; function objects that arrive from outside the checked frame (a parameter, whose callable the caller built) and copies
-; of them, which contain whatever the caller put there, none of it a local of this frame. Given that:
+; object that checked code can reach, with one exception that never leaves its frame (docs/notes/pathb-borrowck.md,
+; "Loan-carrying closures"): a closure whose reference members refer to places of this frame (`[&]`, `[&x]`) may build a
+; function that holds those addresses (the `functor` templates at the end), which the checker names in the object's pointer
+; state (byte 0: places the closure reads, byte 8: places it writes). Every call that receives such an object but the
+; members below is refused, and a copy of it into memory the checker does not track is. A captured pointer, `this`, a view or
+; a function pointer gets no contract. What remains are the function objects that arrive from outside the checked frame (a
+; parameter, whose callable the caller built) and copies of them, which contain whatever the caller put there, none of it a
+; local of this frame. Given that:
 ; - the default constructor (empty), the copy constructor and the move constructor initialize the object, and a copy or
 ;   move is the class itself (the same rule as a container's copy: contents come only through these contracts);
 ; - the destructor and assignment from another function take the object exclusively, and assignment returns itself;
 ; - operator bool and operator() read the object. operator() runs the callable: it may throw (bad_function_call, or what
 ;   the callable throws) and may touch memory outside the checked frame, which holds no local address (the escape rule),
-;   and it can reach no local of this frame, since none was ever captured. An argument is a nonpointer scalar (value mode)
+;   and it can reach no local of this frame but the places the object's model pointers name (`(calls K)`: read the places at
+;   byte 0, write those at byte 8) when it was built from a closure that holds references; copies and moves carry them
+;   (`(carry D S)`). An argument is a nonpointer scalar (value mode)
 ;   or a pointer or reference to external memory only (external mode: a global, a pointer parameter the caller owns, never
 ;   a local of this frame, since the callable may keep the address). The result is a scalar, void or an aggregate returned
 ;   through a leading buffer (result mode, the lines at the end); a pointer result is refused (it would need a provenance).
@@ -291,19 +296,19 @@
 ; state as untracked memory the object owns, not as bytes a caller reads back.
 (system-effects "_ZNSt8functionI" "EC1Ev" (returns) (nothrow) (args init))
 (system-effects "_ZNSt8functionI" "EC2Ev" (returns) (nothrow) (args init))
-(system-effects "_ZNSt8functionI" "EC1ERK" (returns) (may-throw) (args init copy))
-(system-effects "_ZNSt8functionI" "EC2ERK" (returns) (may-throw) (args init copy))
-(system-effects "_ZNSt8functionI" "EC1EO" (returns) (nothrow) (args init move))
-(system-effects "_ZNSt8functionI" "EC2EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt8functionI" "EC1ERK" (returns (carry 0 1)) (may-throw) (args init copy))
+(system-effects "_ZNSt8functionI" "EC2ERK" (returns (carry 0 1)) (may-throw) (args init copy))
+(system-effects "_ZNSt8functionI" "EC1EO" (returns (carry 0 1)) (nothrow) (args init move))
+(system-effects "_ZNSt8functionI" "EC2EO" (returns (carry 0 1)) (nothrow) (args init move))
 (system-effects "_ZNSt8functionI" "ED1Ev" (returns) (nothrow) (args write))
 (system-effects "_ZNSt8functionI" "ED2Ev" (returns) (nothrow) (args write))
-(system-effects "_ZNSt8functionI" "EaSERK" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
-(system-effects "_ZNSt8functionI" "EaSEO" (returns (from-arg 0 0 exclusive)) (nothrow) (args write move))
+(system-effects "_ZNSt8functionI" "EaSERK" (returns (from-arg 0 0 exclusive) (carry 0 1)) (may-throw) (args write copy))
+(system-effects "_ZNSt8functionI" "EaSEO" (returns (from-arg 0 0 exclusive) (carry 0 1)) (nothrow) (args write move))
 (system-effects "_ZNKSt8functionI" "EcvbEv" (returns) (nothrow) (args read))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value value value))
 ; operator() of a function whose result is an aggregate (a std::string, a std::vector, a struct): the result comes back through a
 ; leading buffer the callee initializes (sret), the call's first argument, which an `init` mode states. An aggregate result of
 ; the callable holds only what it could reach, nothing of this frame (its arguments are scalars or external, below), so its bytes
@@ -311,39 +316,41 @@
 ; is code this frame did not build and may keep the address of what it is given, so only memory that is no local of this frame
 ; qualifies (a global, a literal, a pointer parameter, which the caller owns); a local's address is refused (the escape rule,
 ; as for any external callee), and that is why a `std::vector<T> const &` parameter can be passed on and a local vector cannot.
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value value external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value external value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read value external external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external value value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external value external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external external value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args read external external external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value value value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value value external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value external value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read value external external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external value value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external value external))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external external value))
-(system-effects "_ZNKSt8functionI" "EclE" (returns) (may-throw) (args result read external external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external external external))
 
 ; ---- std::function from a callable (docs/notes/pathb-borrowck.md, "std::function from a lambda"). The constructor template
 ; function(F &&) and the assignment function::operator=(F &&) keep a copy of the callable F in the object (the heap or the inline
 ; buffer, via _M_init_functor, _M_create and _M_manager, which are not walked). `functor` describes the call only when the callable's
 ; closure keeps no local address, by its (borrow-layout ...): every field a scalar that is not a data pointer, a function pointer, a
-; std::string, a std::vector or std::function of such, or a struct of those. A [&] or [&x] capture, a captured pointer, a std::string_view,
-; a std::span and a functor with a pointer member are not plain: the call is refused (calls require lifetime/effect contracts).
+; std::string, a std::vector or std::function of such, or a struct of those. A captured pointer, a std::string_view, a std::span and a
+; functor with a pointer member are not plain: the call is refused (calls require lifetime/effect contracts). A [&] or [&x] capture is a
+; reference member: when every other field is plain and the closure's call operators have summaries, the object holds the places the
+; members refer to (BorrowCallEffects#derive_lfunctor), valid while the frame lives (docs/notes/pathb-borrowck.md, "Loan-carrying closures").
 (system-effects "_ZNSt8functionI" "EC1I" (returns) (may-throw) (args init functor))
 (system-effects "_ZNSt8functionI" "EC2I" (returns) (may-throw) (args init functor))
 (system-effects "_ZNSt8functionI" "EaSI" (returns (from-arg 0 0 exclusive)) (may-throw) (args write functor))
@@ -517,3 +524,28 @@
 (system-effects "_ZSt13binary_searchIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
 ; vector::shrink_to_fit(): reallocates to the size, relocating the elements as reserve() does (the same trust: nothing enters the vector).
 (system-effects "_ZNSt6vectorI" "E13shrink_to_fitEv" (returns) (may-throw) (args write))
+
+; ---- Closures passed to algorithms (docs/notes/pathb-borrowck.md, "Loan-carrying closures"). The comparator or predicate is a closure passed by
+; value that the algorithm only calls during the call (`callable`): its reference members (a `[&]` or `[&x]` capture) refer to places of the
+; caller that outlive the call, and the call reaches them as the closure's call operators do, whose held effects the checker adds to the
+; call (read for an object they only read, write for one they write, so a conflict with another argument, a live reference or an iterator's
+; loan is reported at the call, and an ended referent is use-after-scope). A closure that holds a captured pointer, `this`, a view or a function pointer is
+; not `callable` and is refused as before; so is a call operator without a closed summary or with an argument the algorithm could not supply.
+(system-effects "_ZSt4sortIN9__gnu_cxx17__normal_iteratorI" "EvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt8for_eachIN9__gnu_cxx17__normal_iteratorI" "ET0_T_S" (returns (uses 1 0) (uses 2 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt7find_ifIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt8count_ifIN9__gnu_cxx17__normal_iteratorI" "15difference_typeE" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt6any_ofIN9__gnu_cxx17__normal_iteratorI" "EbT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt6all_ofIN9__gnu_cxx17__normal_iteratorI" "EbT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt7none_ofIN9__gnu_cxx17__normal_iteratorI" "EbT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt11stable_sortIN9__gnu_cxx17__normal_iteratorI" "EvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt9transformIN9__gnu_cxx17__normal_iteratorI" "ET0_T_S" (returns (into 0 0 (loaded 3 0)) (uses 1 0) (uses 2 0) (uses 3 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt9remove_ifIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt11max_elementIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt11min_elementIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt11find_if_notIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt10accumulateIN9__gnu_cxx17__normal_iteratorI" "ET0_T_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") value callable))
+(system-effects "_ZSt9partitionIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt16stable_partitionIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt10replace_ifIN9__gnu_cxx17__normal_iteratorI" "EvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable copy))
+(system-effects "_ZSt7copy_ifIN9__gnu_cxx17__normal_iteratorI" "ET0_T_S" (returns (into 0 0 (loaded 3 0)) (uses 1 0) (uses 2 0) (uses 3 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") callable))

@@ -492,7 +492,11 @@ class BorrowCallEffects
     # (success zero), (success arg K), (success nonzero): the call succeeded when its integer result is 0, or equals argument K
     # (an int value argument), or its integer or bool result is nonzero: its init and counted-init effects hold only then (stat, fread; see apply_call).
     success_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'success' }
-    alias_forms -= into_forms + uses_forms + held_forms + success_forms
+    # (calls K): the callee may call the closure a std::function object K holds (the reference members its model pointers name are
+    # read at byte 0 and written at byte 8, see apply_lcf_calls); (carry D S): the std::function D is a copy of S (D takes S's pointers).
+    calls_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'calls' }
+    carry_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'carry' }
+    alias_forms -= into_forms + uses_forms + held_forms + success_forms + calls_forms + carry_forms
     raise bad, 'success contract form' unless success_forms.length <= 1 &&
       success_forms.all? { |g| g == ['success', 'zero'] || g == ['success', 'nonzero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
     # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
@@ -758,6 +762,19 @@ class BorrowCallEffects
       raise refused, 'the object a const reference member refers to is only read' if t[1] && form[3] == 'write'
       {arg: k, offset: off, mode: form[3], type: t[0]}
     end
+    calls = calls_forms.map do |form|
+      raise bad, 'calls contract form' unless form.length == 2
+      k = layouts.number(form[1])
+      raise refused, 'calls effects name a read argument' unless args[k] && args[k][0] == 'read' && bh(args[k][1]) == 'struct'
+      k
+    end
+    carry = carry_forms.map do |form|
+      raise bad, 'carry contract form' unless form.length == 3
+      d = layouts.number(form[1])
+      c = layouts.number(form[2])
+      raise refused, 'carry effects name an init or write destination and a read or write source' unless args[d] && %w[init write].include?(args[d][0]) && args[c] && %w[read write].include?(args[c][0]) && d != c
+      [d, c]
+    end
     # Sources in one argument must be disjoint ranges: a call takes a loan of each.
     taken = (alias_result || []) + into.map { |t| t[:source] }
     taken.each_with_index do |s, i|
@@ -774,12 +791,13 @@ class BorrowCallEffects
       k = success[:arg]
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
-    [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
+    [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, calls: calls, carry: carry, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
             throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, headers: headers, manipulator: manipulator}]
   end
 
   def lookup(name)
     entry = @entries[name]
+    return callable_entry(name, entry) if entry && entry[:declared] && (SYSTEM_CALLABLE.key?(name) || SYSTEM_LFUNCTOR.key?(name))
     return entry if entry
     return nil unless name.is_a?(String) && name.start_with?(VIRTUAL_PREFIX)
     virtual_entry(name)
@@ -795,6 +813,70 @@ class BorrowCallEffects
 
   def reset_virtual
     @virtual = {}
+    @callable = {}
+  end
+
+  # The summary of a library call that calls a by-value closure argument during the call (`callable`): the declared summary
+  # plus the held effects of the closure's call operators, as the call of a user template that calls its closure parameter has
+  # them. The operators' summaries are the module's (inferred, verified bodies); nil (the call is refused) unless every
+  # operator of the closure type has one that the library can honour: closed, no result that aliases, no argument that
+  # the library could not supply (an element reference is read or written, a value is a scalar), and no reference member
+  # reached other than through the closure itself. A closure's reference member is bound to a place of the caller that
+  # outlives the call, so the library's calls of it reach exactly what the operators' held effects name.
+  def callable_entry(name, entry)
+    @callable ||= {}
+    return @callable[name] || nil if @callable.key?(name)
+    @callable[name] = SYSTEM_LFUNCTOR.key?(name) ? derive_lfunctor(name, entry) : derive_callable(name, entry)
+    @callable[name] || nil
+  end
+
+  # The held effects of a closure type's call operators, offset => {mode, type} (write when any operator writes), or nil when the
+  # library cannot be said to call them soundly (see callable_entry).
+  def closure_held(struct_type)
+    ops = CLOSURE_OPS[struct_type[1].to_s]
+    return nil if ops.nil? || ops.empty?
+    merged = {}
+    ops.each do |op|
+      e = @entries[op]
+      return nil unless e && !e[:open] && !e[:variadic] && e[:alias].nil? && e[:into].empty? && e[:uses].empty? && !e[:external] && !e[:unknown] &&
+                        e[:success].nil? && e[:kept].empty? && e[:optional].empty? && e[:transient].empty? && e[:manipulator].empty? &&
+                        (e[:calls] || []).empty? && (e[:carry] || []).empty?
+      return nil unless e[:result] == 'void' || (e[:result].is_a?(String) && BorrowLayouts::PRIMITIVES.key?(e[:result]))
+      return nil if e[:args].empty? || !%w[read write].include?(e[:args][0][0]) || !same_system_type?(e[:args][0][1], struct_type)
+      e[:args].drop(1).each do |a|
+        return nil unless %w[value addr read write].include?(a[0])
+      end
+      e[:held].each do |h|
+        return nil unless h[:arg] == 0
+        m = merged[h[:offset]]
+        merged[h[:offset]] = {mode: (m && m[:mode] == 'write') || h[:mode] == 'write' ? 'write' : 'read', type: h[:type]}
+      end
+    end
+    merged
+  end
+
+  def derive_callable(name, entry)
+    held = entry[:held].dup
+    SYSTEM_CALLABLE[name].each do |k|
+      arg = entry[:args][k]
+      return false unless arg && arg[0] == 'byval' && bh(arg[1]) == 'struct' && arg[1][1].is_a?(IRStr)
+      merged = closure_held(arg[1])
+      return false unless merged
+      merged.keys.sort.each { |o| held << {arg: k, offset: o, mode: merged[o][:mode], type: merged[o][:type]} }
+    end
+    entry.merge(held: held)
+  end
+
+  # A std::function built or assigned from a closure whose reference members refer to places of the caller (`functor` mode with a
+  # closure that is not plain): the object keeps a copy of the closure, so it holds the addresses the members hold. They are the
+  # std::function's model pointers (apply_lcf), the places that its closure's call operators read at byte 0 and write at byte 8.
+  def derive_lfunctor(name, entry)
+    k = SYSTEM_LFUNCTOR[name]
+    arg = entry[:args][k]
+    return false unless arg && arg[0] == 'read' && bh(arg[1]) == 'struct' && arg[1][1].is_a?(IRStr)
+    merged = closure_held(arg[1])
+    return false unless merged
+    entry.merge(lcf: {dest: 0, closure: k, read: merged.keys.sort.select { |o| merged[o][:mode] == 'read' }, write: merged.keys.sort.select { |o| merged[o][:mode] == 'write' }})
   end
 
   VIRTUAL_JOIN_RANK = {'addr' => 0, 'read' => 1, 'write' => 2}.freeze
@@ -896,6 +978,20 @@ VIRTUAL_PREFIX = '__vcall:'.freeze
 # modes of system_effects_instance): the functions of the program that only they reach (a lambda's operator(), a constructor of
 # the object make_shared builds) are checked, since the contract does not describe what that code does.
 SYSTEM_ENTER = {}
+# The functions whose by-value closure arguments the callee only calls during the call (`callable` mode of system_effects_instance):
+# name => the indices of those arguments. The call's reference-member effects are the held effects of the closure's call operators
+# (BorrowCallEffects#callable_entry).
+SYSTEM_CALLABLE = {}
+# The std::function constructors and assignments from a closure that holds references (`functor` mode): name => the index of the
+# closure argument. The object then keeps the addresses of the places the closure's reference members hold (apply_lcf).
+SYSTEM_LFUNCTOR = {}
+# The call operators of the module's closure types (lambdas, functors): struct name => the names of the functions whose first
+# parameter points to it and whose name has `cl` after the closure's own name. Set by main.
+CLOSURE_OPS = {}
+# The (field NAME OFFSET TYPE) lists of the module's borrow layouts: struct name => [[offset, type]...]. Set by main.
+SYSTEM_FIELD_OFFSETS = {}
+# The reference members the front end marks, (borrow-held (struct "N") OFF): struct name => offsets. Set by main.
+SYSTEM_HELD_OFFSETS = {}
 # The functions whose range arguments (`sbyval` modes of system_effects_instance) must be tied to one object: name => the indices of
 # the by-value iterators. At the call each iterator's pointer must be an owned pointer under a loan of the same local or argument
 # object, else the call is refused (`range is not tied to one object`): begin() and end() of two vectors, or an end that is a pointer
@@ -3567,6 +3663,243 @@ class LocalLifetime
     result
   end
 
+  # A library algorithm called with a closure walks the elements its iterators name (the memory the container owns), which the closure's
+  # writes may invalidate when it writes the container itself. The iterators of a local container hold a loan of their own, which the
+  # closure's write conflicts with; those of an argument's object borrow the argument's loan, which the write goes through, so the
+  # conflict is reported here.
+  def check_callable_ranges(summary, resolved, held_resolved, state)
+    written = {}
+    held_resolved.each { |mode, _ty, places| places.each { |pl| written[pl[1]] = true } if mode == 'write' }
+    summary[:args].each_index do |i|
+      next unless summary[:args][i][0] == 'byval'
+      resolved[i][2].each do |pl|
+        prefix = 'pointer:' + @slot_info[pl[1]][0].to_s + ':'
+        state.each do |key, values|
+          next unless key.start_with?(prefix)
+          parts = key.split(':')
+          next unless overlaps(pl[2], pl[3], parts[2].to_i, parts[3].to_i)
+          values.each do |p|
+            id = owned_loan(base_origin(p))
+            next unless id && @loans[id] && @loans[id][0]
+            # The call reads the memory the iterators name, so the object that owns it is reached: an argument's summary says read,
+            # not addr, and a caller that passes the same object as another argument is refused.
+            @touched[@loans[id][0]] = true
+            diagnostic('loan-conflict', @loans[id][0] + ' (' + id + ')') if written[@loans[id][0]]
+          end
+        end
+      end
+    end
+  end
+
+  # Whether a call argument that is a local value (an iterator's copy) holds a pointer into memory the caller owns, other than the
+  # memory an argument owns: an argument's object, external memory or a pointer of unknown provenance. A closure that writes memory
+  # the caller owns may write what such a pointer reaches, which the caller's check of places cannot see.
+  def reaches_caller_memory?(r, state)
+    r[2].each do |pl|
+      prefix = 'pointer:' + @slot_info[pl[1]][0].to_s + ':'
+      state.each do |key, values|
+        next unless key.start_with?(prefix)
+        parts = key.split(':')
+        next unless overlaps(pl[2], pl[3], parts[2].to_i, parts[3].to_i)
+        next if values.any? { |p| owned_loan(base_origin(p)) } # an iterator into memory a local owns: it holds a loan of its own
+        values.each do |p|
+          return true if p == 'external' || p == 'unknown' || p == INIT_POINTER
+          b = base_origin(p)
+          next if owned_loan(b)
+          if !b.start_with?('ended:') && !b.start_with?('expired:') && !ranged?(p)
+            a = address(p)
+            return true if a && region?(a[0])
+          end
+        end
+      end
+    end
+    false
+  end
+
+  # ---- Loan-carrying std::function objects (docs/notes/pathb-borrowck.md, "Loan-carrying closures").
+  # A std::function built from a closure that holds references (`[&]`, `[&x]`) keeps a copy of it, so it holds the addresses of the
+  # places those refer to. The checker names them in the object's pointer state, at byte 0 (the places the closure's call operators
+  # only read) and byte 8 (those they write) of the object: a model, not the library's layout (the bytes are the library's). Calls of
+  # the object (`calls`) read and write those places as the closure would; copies (`carry`) take them. The places belong to this
+  # frame, so the object must stay in it: any call but the library's std::function members that receives one is refused (lcf_before_call),
+  # and a copy into memory the checker does not track is.
+  LCF_OFFSETS = [[0, 'read'], [8, 'write']].freeze
+
+  # The byte offsets of the std::function objects a value of TY holds (itself included).
+  def lcf_function_offsets(ty)
+    return [] unless ty.is_a?(Array) && (bh(ty) == 'struct' || bh(ty) == 'array')
+    @lcf_offsets ||= {}
+    k = lcf_type_key(ty)
+    return @lcf_offsets[k] if @lcf_offsets.key?(k)
+    offs = []
+    begin
+      @layouts.field_type(ty, [])[:objects].each do |o, kk|
+        offs << o if kk.is_a?(Array) && kk[1].to_s.start_with?('_ZSt8functionI')
+      end
+    rescue BorrowRefused, BadIR
+      offs = []
+    end
+    @lcf_offsets[k] = offs
+  end
+
+  # A string naming the struct or array type TY (the cache key of lcf_function_offsets).
+  def lcf_type_key(ty)
+    return ty.to_s unless ty.is_a?(Array)
+    return 's:' + ty[1].to_s if bh(ty) == 'struct'
+    return 'a:' + ty[1].to_s + ':' + lcf_type_key(ty[2]) if bh(ty) == 'array'
+    'x'
+  end
+
+  # Whether a std::function in [OFF, OFF + WIDTH) of ROOT holds addresses of this frame (model pointers other than external ones).
+  def lcf_carrier?(root, off, width, ty, state)
+    lcf_function_offsets(ty).each do |o|
+      next if off + o + 16 > off + width
+      LCF_OFFSETS.each do |mo, _mode|
+        vals = state[pointer_key(root, off + o + mo, 8)]
+        next unless vals
+        return true if vals.any? { |v| v != 'external' && v != INIT_POINTER && v != 'unknown' }
+      end
+    end
+    false
+  end
+
+  # Whether the variable a reference names holds a std::function that holds addresses of this frame, other than the object SELF
+  # ([root, off]: a std::function that captures itself by reference reads its own object, which its own `calls` effect covers).
+  # A call of a closure that reaches such an object runs a closure of its own, whose reads and writes the call would have to add.
+  def lcf_reaches_carrier?(place, self_place, state)
+    root = place[0]
+    ty = @slot_info[root][2]
+    return false if lcf_function_offsets(ty).empty?
+    return false if self_place && self_place[0] == root && self_place[1] == place[1] && ty.is_a?(Array) && bh(ty) == 'struct' && ty[1].to_s.start_with?('_ZSt8functionI')
+    lcf_carrier?(root, 0, @slot_info[root][1], ty, state)
+  end
+
+  # Before a call: no std::function that holds addresses of this frame reaches a callee but the library's std::function members (a
+  # callee could keep it), as an argument or through a reference member of one; the calls of such an object read and write what its
+  # closure does.
+  def lcf_before_call(name, summary, resolved, held_resolved, state)
+    return unless @lcf_created || !(summary[:calls] || []).empty? || !(summary[:carry] || []).empty?
+    exempt = (summary[:calls] || []) + (summary[:carry] || []).flatten
+    exempt << 0 if name.start_with?('_ZNSt8functionI') || name.start_with?('_ZNKSt8functionI') || name.start_with?('_ZNSt14_Function_base')
+    summary[:args].each_index do |i|
+      next if exempt.include?(i)
+      mode, ty, places = resolved[i]
+      next if %w[value addr external].include?(mode)
+      places.each do |pl|
+        raise BorrowRefused, 'a std::function that holds references of this frame reaches a call that may keep it' if lcf_carrier?(pl[1], pl[2], pl[3], ty, state)
+      end
+    end
+    held_resolved.each do |mode, ty, places|
+      places.each do |pl|
+        raise BorrowRefused, 'a closure refers to a std::function that holds references of this frame' if lcf_carrier?(pl[1], pl[2], pl[3], ty, state)
+      end
+    end
+    # The places a copy's source holds, taken before the call's effects (a move writes its source).
+    @lcf_carry = (summary[:carry] || []).map do |_d, c|
+      src = resolved[c]
+      LCF_OFFSETS.map do |mo, _mode|
+        src[4] ? [] : src[2].flat_map { |s| state[pointer_key(s[1], s[2] + mo, 8)] || [] }.reject { |v| v == 'external' || v == INIT_POINTER || v == 'unknown' }.uniq.sort
+      end
+    end
+    (summary[:calls] || []).each do |k|
+      arg = resolved[k]
+      next if arg[4] # memory the checker does not track holds no model pointers: a parameter's object, a heap object
+      arg[2].each do |src|
+        root, off = src[1], src[2]
+        LCF_OFFSETS.each do |mo, mode|
+          (state[pointer_key(root, off + mo, 8)] || []).each do |p|
+            if p == 'external'
+              access(p, state, mode == 'read') # external memory: an open summary
+              next
+            end
+            next if p == INIT_POINTER || p == 'unknown'
+            b = base_origin(p)
+            if b.start_with?('ended:') || b.start_with?('expired:') || owned_loan(b)
+              access(p, state, mode == 'read')
+              next
+            end
+            raise BorrowRefused, 'a std::function holds a reference that names no place' if b == 'eh' || ranged?(p)
+            place = address(p)
+            raise BorrowRefused, 'a std::function holds a reference of unknown provenance' unless place && @slot_info[place[0]]
+            raise BorrowRefused, 'a std::function holds a reference to another std::function that holds references of this frame' if lcf_reaches_carrier?(place, [root, off], state)
+            width = @slot_info[place[0]][1] - place[1]
+            check_range(place[0], place[1], width)
+            # The closure reads or writes what the member refers to; a conflicting argument, a live loan, an ended place are reported.
+            resolved.each_with_index do |r, j|
+              next if j == k || j >= summary[:args].length || %w[addr value].include?(r[0])
+              next if mode == 'read' && READ_MODES.include?(r[0])
+              r[2].each do |pl|
+                raise BorrowRefused, 'overlapping mutating call arguments require an aliasing contract' if pl[1] == place[0] && overlaps(pl[2], pl[3], place[1], width)
+              end
+            end
+            # The variable the pointer names (its whole object: what a closure captures), read as its type requires.
+            whole = place[1] == 0 && width == @slot_info[place[0]][1]
+            @bytes_unchecked = !whole
+            access(p, state, true, mode == 'write' ? 'exclusive' : nil, width, whole ? @slot_info[place[0]][2] : nil)
+            @bytes_unchecked = false
+            # A write through a pointer that a shared loan gave (an argument the summary grants only a read of) is reported.
+            diagnostic('write-through-shared-loan', place[2]) if mode == 'write' && place[2] && @loans[place[2]][1] == 'shared'
+            record_memory_loan_values(place[0], place[1], width, state)
+            forget_pointer_values(place[0], place[1], width, state) if mode == 'write'
+          end
+        end
+      end
+    end
+  end
+
+  # After a call: the std::function the call built from a closure holds its reference members' places (`lcf`), and a copy of one holds
+  # those of its source (`carry`); an object a plain callable was built from or assigned holds none.
+  def lcf_after_call(summary, resolved, state)
+    if (l = summary[:lcf])
+      dest = resolved[l[:dest]]
+      clos = resolved[l[:closure]]
+      raise BorrowRefused, 'a std::function built from a closure that holds references needs one known local place' if dest[4] || dest[2].length != 1 || ranged?(dest[2][0][0]) || region?(dest[2][0][1]) || clos[4] || clos[2].empty?
+      groups = [l[:read], l[:write]].map do |offs|
+        offs.flat_map do |o|
+          clos[2].flat_map do |src|
+            values = held_values(src[1], src[2] + o, state)
+            raise BorrowRefused, 'reference member of unknown pointer provenance' if values.nil? || values.empty? || values.include?('unknown')
+            values.each do |p|
+              b = base_origin(p)
+              if b.start_with?('ended:') || b.start_with?('expired:')
+                access(p, state, true)
+              elsif !owned_loan(b) && p != 'external' && !ranged?(p) && (pl = address(p)) && @slot_info[pl[0]]
+                raise BorrowRefused, 'a closure refers to a std::function that holds references of this frame' if lcf_reaches_carrier?(pl, [dest[2][0][1], dest[2][0][2]], state)
+              end
+            end
+            values
+          end
+        end.uniq.sort
+      end
+      root, off = dest[2][0][1], dest[2][0][2]
+      LCF_OFFSETS.each_with_index do |(mo, _mode), n|
+        if groups[n].empty?
+          state[pointer_key(root, off + mo, 8)] = [INIT_POINTER]
+        else
+          @lcf_created = true
+          state[pointer_key(root, off + mo, 8)] = groups[n]
+        end
+      end
+    end
+    (summary[:carry] || []).each_with_index do |(d, _c), n|
+      dest = resolved[d]
+      groups = @lcf_carry[n]
+      if dest[4] || dest[2].length != 1 || region?(dest[2][0][1])
+        raise BorrowRefused, 'a std::function that holds references of this frame is copied where the checker cannot follow it' unless groups.all? { |g| g.empty? }
+        next
+      end
+      root, off = dest[2][0][1], dest[2][0][2]
+      LCF_OFFSETS.each_with_index do |(mo, _mode), n|
+        if groups[n].empty?
+          state[pointer_key(root, off + mo, 8)] = [INIT_POINTER]
+        else
+          @lcf_created = true
+          state[pointer_key(root, off + mo, 8)] = groups[n]
+        end
+      end
+    end
+  end
+
   def apply_call_effects(x, state, returned_id = nil)
     unless x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
       raise BorrowRefused, 'contracted calls require direct function symbols'
@@ -3908,7 +4241,7 @@ class LocalLifetime
       next unless hr[2].any? { |pl| region?(pl[1]) } || ext_held.any? { |mode, owner| mode == 'write' && owner == h[:arg] }
       resolved.each_with_index do |r, k|
         next if k == h[:arg] || k >= summary[:args].length || %w[addr value].include?(r[0])
-        if r[4] || r[2].any? { |pl| region?(pl[1]) }
+        if r[4] || r[2].any? { |pl| region?(pl[1]) } || (summary[:args][k][0] != 'init' && reaches_caller_memory?(r, state))
           raise BorrowRefused, 'a closure writes memory the caller owns that another argument may reach'
         end
       end
@@ -3930,6 +4263,8 @@ class LocalLifetime
         end
       end
     end
+    check_callable_ranges(summary, resolved, held_resolved, state) if SYSTEM_CALLABLE.key?(x[2].name)
+    lcf_before_call(x[2].name, summary, resolved, held_resolved, state)
     # A loaded source is the pointer an argument holds before the call (an iterator's, which its operator++ moves).
     loaded = {}
     ((summary[:alias] || []).map { |a| [a, false] } + summary[:into].map { |t| [t[:source], true] }).each do |a, raw|
@@ -4095,6 +4430,7 @@ class LocalLifetime
       end
       state[pointer_key(root, off + t[:offset], 8)] = values
     end
+    lcf_after_call(summary, resolved, state)
     return ['external'] if summary[:external] # a fresh allocation: no local storage reaches it
     return ['unknown'] if summary[:unknown] # a pointer the checker does not name: no access through it is checked
     return [] unless summary[:alias]
@@ -5154,6 +5490,11 @@ class SummaryInference
         elsif x.is_a?(IRSym) && x.sig == '&' && @functions.key?(x.name)
           @callees[name] << x.name unless @callees[name].include?(x.name)
         elsif x.is_a?(Array)
+          # A closure passed by value to a library call that calls it (`callable`): its operators are callees, inferred first.
+          cty = x[0] == 'byval' ? x[1] : x[0] == 'slot' ? x[2] : nil
+          if cty.is_a?(Array) && cty[0] == 'struct' && cty[1].is_a?(IRStr) && CLOSURE_OPS.key?(cty[1].to_s)
+            CLOSURE_OPS[cty[1].to_s].each { |c| @callees[name] << c if @functions.key?(c) && !@callees[name].include?(c) }
+          end
           x.each { |y| collect.call(y) }
         end
       end
@@ -5657,6 +5998,25 @@ def system_effects_closure(layouts, name, depth = 0)
   true
 end
 
+# Whether a closure struct (a lambda's, a functor's) can be passed to a library call that only calls it (`callable`): every field is a
+# reference member (marked by the front end: bound when the closure is made, to a place that the caller's frame keeps) or a value that
+# keeps no address (system_effects_closure: scalars that are not pointers, strings, vectors and std::functions of such, structs of those),
+# and the type has call operators. A captured pointer, `this`, a std::string_view and a function pointer are not reference members:
+# the pointer they hold is a value the closure's own body loads, which names no region of the call.
+def system_effects_callable?(layouts, name)
+  fields = SYSTEM_FIELD_OFFSETS[name]
+  return false if fields.nil? || CLOSURE_OPS[name].nil? || CLOSURE_OPS[name].empty?
+  held = SYSTEM_HELD_OFFSETS[name] || []
+  fields.all? do |off, ty|
+    ty = unconst(ty)
+    next true if held.include?(off) && bh(ty) == 'ptr'
+    next true if ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
+    kept = system_effects_struct(ty)
+    next false if kept.nil?
+    kept == SYSTEM_EFFECTS_STRING || system_effects_owned_class(layouts, kept, 0) || system_effects_closure(layouts, kept)
+  end
+end
+
 # Whether the struct is a std::unique_ptr whose only data is its one pointer, by the module's (borrow-layout ...) forms (the chain of
 # single-field bases down to the pointer: a deleter with state would add a second field): a unique_ptr gets its pointer only from the
 # contracts of its constructor from a pointer, reset and release, which take external memory, so a copy (a move) of one holds no local
@@ -5781,6 +6141,8 @@ def system_effects_instance(templates, f, layouts = {})
     first_pointee = nil
     result_type = nil
     enters = false
+    callables = []
+    lfunctor = nil
     args = params.each_with_index.map do |p, i|
       mode = t[:modes][i]
       # (MODE "PREFIX"): the pointee is a struct whose name starts with PREFIX, such as another iterator of the same
@@ -5793,6 +6155,16 @@ def system_effects_instance(templates, f, layouts = {})
         next [mode, p[2]]
       end
       ty = unconst(p[3])
+      # `callable`: a closure passed by value that the function only calls during the call (an algorithm's comparator or predicate). Its
+      # reference members refer to places of the caller that outlive the call; the call's effects are the held effects of the closure's
+      # call operators (BorrowCallEffects#callable_entry). The closure may keep nothing else that could be an address: a captured
+      # pointer, view or function pointer is refused (system_effects_callable?).
+      if mode == 'callable' && kind.nil?
+        break nil unless i != first && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && system_effects_callable?(layouts, ty[1][1].to_s)
+        enters = true
+        callables << i
+        next ['byval', ty[1]]
+      end
       # A pointer parameter is not a `value` one (the next template that gives it another mode is tried).
       next [mode, ty] if mode == 'value' && kind.nil? && bh(ty) != 'ptr'
       break nil if mode == 'value'
@@ -5873,7 +6245,13 @@ def system_effects_instance(templates, f, layouts = {})
       # captures. A reference capture, a captured pointer or view is not, and the call gets no contract from the template.
       if mode == 'functor' && kind.nil?
         kept = system_effects_struct(pointee)
-        break nil unless i != first && kept && system_effects_closure(layouts, kept)
+        break nil unless i != first && kept
+        # A closure with reference members (and values that keep no address): the object holds the places they refer to
+        # (BorrowCallEffects#derive_lfunctor), described when the closure's call operators have summaries.
+        if !system_effects_closure(layouts, kept)
+          break nil unless system_effects_callable?(layouts, kept) && !(SYSTEM_HELD_OFFSETS[kept] || []).empty?
+          lfunctor = i
+        end
         enters = true
         next ['read', pointee]
       end
@@ -5924,6 +6302,8 @@ def system_effects_instance(templates, f, layouts = {})
     # The constructor from a raw pointer makes a control block whose disposal runs the destructor of the managed object.
     enters = true if t[:infix] == 'vEEPT_' && t[:prefix].include?('shared_ptrI')
     SYSTEM_ENTER[name] = true if enters
+    SYSTEM_CALLABLE[name] = callables unless callables.empty?
+    SYSTEM_LFUNCTOR[name] = lfunctor if lfunctor
     tied = []
     t[:modes].each_with_index do |m, i|
       tied << i if m.is_a?(Array) && m[0] == 'sbyval'
@@ -6395,9 +6775,33 @@ def main(argv)
     end
   end
   struct_fields = {}
+  SYSTEM_FIELD_OFFSETS.clear
+  SYSTEM_HELD_OFFSETS.clear
+  CLOSURE_OPS.clear
+  SYSTEM_CALLABLE.clear
+  SYSTEM_LFUNCTOR.clear
   forms.each do |f|
+    if bh(f) == 'borrow-held' && f.length == 3 && bh(f[1]) == 'struct' && f[1][1].is_a?(IRStr) && f[2].is_a?(String)
+      (SYSTEM_HELD_OFFSETS[f[1][1].to_s] ||= []) << f[2].to_i
+    end
     next unless bh(f) == 'borrow-layout' && f.length >= 4 && bh(f[1]) == 'struct' && f[1][1].is_a?(IRStr)
     struct_fields[f[1][1].to_s] = f.drop(4).select { |x| bh(x) == 'field' && x.length >= 4 }.map { |x| x[3] }
+    SYSTEM_FIELD_OFFSETS[f[1][1].to_s] = f.drop(4).select { |x| bh(x) == 'field' && x.length >= 4 && x[2].is_a?(String) }.map { |x| [x[2].to_i, x[3]] }
+  end
+  # The call operators of the closure types (`callable`): a first-party function whose first parameter points to a closure struct and
+  # whose name continues the closure's own (`Ul...E_`) with `cl`.
+  forms.each do |f|
+    next unless bh(f) == 'function' && f[1].is_a?(IRStr) && f[3].is_a?(Array) && f[3].length >= 2 && !f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
+    p0 = f[3][1]
+    next unless bh(p0) == 'param' && p0.length >= 4
+    t = unconst(p0[3])
+    next unless bh(t) == 'ptr'
+    st = unconst(t[1])
+    next unless bh(st) == 'struct' && st[1].is_a?(IRStr)
+    cname = st[1].to_s
+    u = cname.rindex('Ul')
+    next unless u && cname.end_with?('_') && f[1].to_s.include?(cname[u..-1] + 'cl')
+    (CLOSURE_OPS[cname] ||= []) << f[1].to_s
   end
   forms.each do |f|
     next unless bh(f) == 'function' && f[1].is_a?(IRStr) && !own[f[1].to_s] && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
@@ -6438,7 +6842,7 @@ def main(argv)
   forms.each do |f|
     next unless bh(f) == 'function' && f[1].is_a?(IRStr) && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
     SYSTEM_FUNCTIONS[bname(f[1])] = true
-    entry = call_effects.lookup(bname(f[1]))
+    entry = call_effects.entries[bname(f[1])]
     trusted[bname(f[1])] = true if entry && entry[:declared]
   end
   functions = emitted_only ? emitted_functions(forms, trusted) : forms.select { |f| bh(f) == 'function' }
