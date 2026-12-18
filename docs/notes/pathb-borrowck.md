@@ -2035,11 +2035,17 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
   names only. **Nothing that allocates, frees, does I/O or takes a callback is allowed**, because the program may replace the global
   `operator new`/`operator delete` (and `malloc`), install a signal handler, a printf specifier, an `atexit` function or a `fopencookie`
   `stdout`, and every one of those runs program code: `operator new` (so `make_unique`, `new` and every allocating std call) is may-free; of the
-  standard members only the non-allocating ones are allowed (`MayFree::NONALLOC`: `size`, `empty`, `begin`/`end`, `operator[]`, `at`, `front`, `back`,
-  `data`, `c_str`, `find`, `count`, `compare`, `get`, `lower_bound`, `sort`, `find_if`, `count_if`, `for_each`, `accumulate`, `min_element`, ...,
-  the comparison and increment operators, and the members of the iterator and functor classes); constructors, destructors and assignments of the
-  containers and strings, `push_back`, `emplace*`, `insert`, `resize`, `reserve`, `append`, `reset`, `swap`, `stable_sort` and the like are refused. The
-  function's own name is checked against that list, so a program function declared in `namespace std` does not pass. **C functions are denied by
+  standard calls only the non-allocating ones are allowed, decided by the function, its class **and the types the name spells**, not by the name alone
+  (`MayFree::nonalloc?`): an iterator or comparison/hash functor class is allowed whole (`less<int>::operator()`, `__normal_iterator`'s operators);
+  `operator[]` only on sequences (`vector`, `array`, `basic_string`, `string_view`, `deque`: on a `map` or `unordered_map` it inserts a node); `*` and `->` on a
+  `unique_ptr`; the read-only members (`size`, `empty`, `begin`/`end`, `front`/`back`, `data`, `c_str`, `at`, `find`, `count`, `compare`, `get`,
+  `lower_bound`, ...) of any plain class; the comparison operators; the read-only algorithms (`find`, `find_if`, `count_if`, `for_each`, `any_of`,
+  `min_element`, `equal`, ...); and the algorithms that copy or move elements (`sort`, `reverse`, `fill`, `fill_n`, `copy`, `copy_n`, `iota`, `accumulate`)
+  only when every type the name spells is a scalar or a vector, array, pair or iterator of scalars (one vector at most): `std::fill`/`std::copy` over
+  `vector<std::string>` reallocate on assignment. Constructors, destructors and assignments of the containers and strings, `default_delete::operator()`, `push_back`,
+  `emplace*`, `insert`, `resize`, `reserve`, `append`, `reset`, `swap`, `stable_sort` and the like are refused (`this_fill_strings_refused.cpp`,
+  `this_copy_strings_refused.cpp`, `this_map_index_refused.cpp`, `this_unordered_index_refused.cpp`, `this_default_delete_refused.cpp`). The closure text of a
+  library name is cut out only when it is exactly one closure type (no local class or nested closure inside the cut). The function's own name is checked against that list, so a program function declared in `namespace std` does not pass. **C functions are denied by
   default** (`MayFree::C_OK` is only the pure ones: `mem*`/`str*` without locale or allocation, `ctype`, math): the `printf` family (`%Y` with
   `register_printf_specifier`), `puts`/`putchar` (stdout may be a cookie), `malloc`, `free`, `raise`, `signal`, `atexit`, `exit`, `qsort`, `bsearch`,
   `longjmp`, `fputs`/`fwrite`/`fflush`/`fprintf` and the `__cxa_*` exception functions are not on it (`this_new_replaced_refused.cpp`,

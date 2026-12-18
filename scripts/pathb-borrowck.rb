@@ -1080,18 +1080,28 @@ module MayFree
               round trunc fmod hypot] +
            %w[sin cos tan asin acos atan atan2 exp exp2 log log2 log10 pow sqrt cbrt fabs floor ceil round trunc fmod hypot].map { |f| f + 'f' })
           .each_with_object({}) { |t, h| h[t] = true }.freeze
-  # The members and functions of the standard library that neither allocate nor free nor call back (the program may replace operator new and
-  # delete, so anything that may allocate or deallocate is a call of program code). Constructors, destructors and assignments of
-  # standard classes are not on it, except those of the iterator classes.
-  NONALLOC = %w[size empty begin end cbegin cend rbegin rend crbegin crend front back data c_str at find count contains compare length capacity
-                max_size lower_bound upper_bound equal_range binary_search get get_deleter key_comp value_comp sort find_if find_if_not count_if
-                for_each accumulate any_of all_of none_of min_element max_element max min reverse fill copy iota equal mismatch is_sorted
-                adjacent_find swap_ranges lexicographical_compare find_first_of base fill_n copy_n clamp terminate].each_with_object({}) { |t, h| h[t] = true }.freeze
-  NONALLOC_OPS = %w[ix eq ne lt gt le ge pl mi ps ng pp mm de pt cl].each_with_object({}) { |t, h| h[t] = true }.freeze
-  NONALLOC_CLASSES = %w[__normal_iterator reverse_iterator move_iterator less greater equal_to not_equal_to less_equal greater_equal plus minus
-                        multiplies divides modulus negate logical_and logical_or logical_not hash _Iter_less_iter _Val_less_iter _Iter_less_val
-                        _Iter_equal_to_iter _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate
-                        _Rb_tree_iterator _Rb_tree_const_iterator _List_iterator _List_const_iterator _Deque_iterator].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # What a standard call may do without calling operator new or delete (the program may replace them) or program code. It is a property of the
+  # function, its class and the types it spells, never of the name alone: `operator[]` inserts into a map, `fill` over strings reallocates,
+  # `default_delete::operator()` deletes.
+  SEQ_CLASSES = %w[vector array basic_string basic_string_view deque].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # Members that only read or return a reference, on any plain class.
+  ACCESS_ANY = %w[size empty begin end cbegin cend rbegin rend crbegin crend front back data c_str at find count contains compare length
+                  capacity max_size lower_bound upper_bound equal_range key_comp value_comp get].each_with_object({}) { |t, h| h[t] = true }.freeze
+  CMP_OPS = %w[eq ne lt gt le ge].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # Free algorithms that only read (they call the comparison or predicate, which is a plain operator or a closure of the call graph).
+  READER_ALGOS = %w[find find_if find_if_not count count_if for_each any_of all_of none_of min_element max_element max min equal mismatch
+                    lexicographical_compare adjacent_find find_first_of binary_search lower_bound upper_bound is_sorted terminate].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # Free algorithms that copy or move elements: allowed only over trivially copyable scalars (a string element reallocates on assignment).
+  MUTATOR_ALGOS = %w[sort reverse fill fill_n copy copy_n iota accumulate swap_ranges clamp].each_with_object({}) { |t, h| h[t] = true }.freeze
+  SCALAR_OK = %w[__gnu_cxx __normal_iterator vector allocator reverse_iterator move_iterator array pair less greater equal_to __ops
+                 _Iter_less_iter _Val_less_iter _Iter_less_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter iterator_traits difference_type
+                 value_type type enable_if remove_reference].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # Classes whose every member is non-allocating: the iterators, and the comparison and hash functors.
+  ITER_CLASSES = %w[__normal_iterator reverse_iterator move_iterator _Rb_tree_iterator _Rb_tree_const_iterator _List_iterator
+                    _List_const_iterator _Deque_iterator].each_with_object({}) { |t, h| h[t] = true }.freeze
+  FUNCTOR_CLASSES = %w[less greater equal_to not_equal_to less_equal greater_equal hash _Iter_less_iter _Val_less_iter _Iter_less_val
+                       _Iter_equal_to_iter _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate
+                       plus minus multiplies divides modulus negate logical_and logical_or logical_not].each_with_object({}) { |t, h| h[t] = true }.freeze
   BUILTIN = 'bcahstijlmxynofdegw'
   OPS = %w[nw na dl da ps ng ad de co pl mi ml dv rm an or eo aS pL mI mL dV rM aN oR eO ls rs lS rS eq ne lt gt le ge ss nt aa oo pp mm cm pm pt cl ix qu].freeze
 
@@ -1137,6 +1147,12 @@ module MayFree
   end
 
   def self.read_id
+    id = read_id_raw
+    @ids << id
+    id
+  end
+
+  def self.read_id_raw
     deny unless pk && pk =~ /[1-9]/
     j = @i
     j += 1 while @s[j] && @s[j] =~ /[0-9]/
@@ -1366,6 +1382,8 @@ module MayFree
   def self.plain_name?(name)
     @s = name
     @i = 0
+    @ids = []
+    @fname = @fclass = nil
     deny unless name.start_with?('_Z')
     @i = 2
     parse_name(true)
@@ -1378,9 +1396,26 @@ module MayFree
   # The function itself neither allocates nor frees: a listed member or algorithm, an operator that only reads or moves an iterator, or a
   # member of an iterator or functor class.
   def self.nonalloc?
-    return true if @fclass && NONALLOC_CLASSES[@fclass]
-    return false if @fname.nil?
-    NONALLOC[@fname] || NONALLOC_OPS[@fname] || false
+    c = @fclass
+    f = @fname
+    return true if c && ITER_CLASSES[c]
+    return true if c && FUNCTOR_CLASSES[c] && (f == 'cl' || f == 'ctor/dtor' || CMP_OPS[f])
+    return false if f.nil?
+    return true if CMP_OPS[f]
+    if c.nil?
+      return true if READER_ALGOS[f]
+      return MUTATOR_ALGOS[f] && scalar_only?(f) ? true : false
+    end
+    return true if f == 'ix' && SEQ_CLASSES[c]
+    return true if (f == 'de' || f == 'pt') && c == 'unique_ptr'
+    ACCESS_ANY[f] ? true : false
+  end
+
+  # Every type that the name spells besides the function's own is a scalar, or a vector, array, pair or iterator of scalars (one vector at most:
+  # a vector of vectors copies by allocating).
+  def self.scalar_only?(fname)
+    ids = @ids.reject { |t| t == fname }
+    ids.all? { |t| SCALAR_OK[t] } && ids.count { |t| t == 'vector' } <= 1
   end
 
   # Whether every identifier of a std::function instantiation (its handler, manager or constructor, after the closure types were cut out)
@@ -1410,8 +1445,12 @@ module MayFree
     if s.include?('Ul')
       # A closure type written with substitutions that differ from its own name: it is the closure of an argument (closures_in), and its
       # text is cut out (Z <encoding> E Ul <parameters> E [number] _).
-      cut = s.gsub(/(?<=[IE])Z[A-Za-z0-9_]*?Ul[A-Za-z0-9_]*?E[0-9]*_/, '')
-      return [true, deps] if cut.include?('Ul') || deps.empty?
+      bad = false
+      cut = s.gsub(/(?<=[IE])Z[A-Za-z0-9_]*?Ul[A-Za-z0-9_]*?E[0-9]*_/) do |m|
+        bad = true if m[1..].include?('Z') || m.scan('Ul').length != 1 # a local class or a nested closure inside the cut
+        ''
+      end
+      return [true, deps] if bad || cut.include?('Ul') || deps.empty?
       s = cut
     end
     if s =~ /\A_ZNK?St8functionI|\A_ZNSt14_Function_base|\A_ZNSt17_Function_handler/
