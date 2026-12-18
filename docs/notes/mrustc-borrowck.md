@@ -175,13 +175,11 @@ scalars have summaries:
 - **`Cell<T>`**: `new`, `get`, `into_inner`; `set`, `replace`, `take`, whose `&self` argument is a
   `write` the checker accepts through a shared loan; `get_mut`, a returned exclusive alias of `&mut self`.
   Cell hands out no other reference into itself, so nothing can point at the value it overwrites.
-- **`RefCell<T>`**: `new`, and `replace` (a `write`). `borrow` and `borrow_mut` become, as the
-  formatting constructors do, the stores of the guard's two references into the RefCell (its value and
-  its borrow flag), plus a read and write of the flag through the shared reference for the dynamic
-  check. The guard therefore keeps the RefCell borrowed while it is used, and its drop glue, which reads
-  and writes the flag through its reference, is such a use: a guard that outlives its RefCell is an
-  error (E0597), and moving the RefCell while a guard is live is E0505. Two guards at once are left to
-  RefCell's runtime check, as rustc does.
+- **`RefCell<T>`**: `new`, and `replace` (a `write`). `borrow` and `borrow_mut` initialize the
+  guard's scalar storage and keep a reference to the borrow flag. The dynamic check reads and writes
+  the flag through the shared reference. Drop glue also uses that reference, keeping the RefCell
+  borrowed through the guard's drop. A guard that outlives its RefCell is an error (E0597), and
+  moving the RefCell while a guard is live is E0505. RefCell checks simultaneous guards at runtime.
 - **`Ref::deref`**, **`RefMut::deref`** and **`RefMut::deref_mut`** return references tied to
   the guard. The checker models the scalar as the first word of the guard. The exclusive alias
   returned by `deref_mut` permits writes to that word while leaving the flag reference intact.

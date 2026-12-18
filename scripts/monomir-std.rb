@@ -170,10 +170,20 @@ module MonomirStd
   # pointer, so its bytes are described as one array: a call that initializes it defines them all.
   OPTION_TYPE = /\AZRG2cE9core0_0_06option6Option1g/
 
+  # mrustc v2 primitive codes for SCALARS only. Vec<&T> must retain its
+  # pointer field: the KEPT summaries store element loans there.
+  SCALAR_VEC = /\AZRG2cF10alloc0_0_03vec3Vec2gC[a-hnouvwx]G2c_A5alloc6Global0g\z/
+
   def self.layout(name, types)
     return fat_layout(name, types) if name.start_with?('&')
     return option_ref_layout(name, types) if name.match?(OPTION_TYPE) && option_ref_layout(name, types)
     t = types[name]
+    # These summaries model the scalar in its owner's bytes. Exposing the
+    # allocator pointer here would make a deep read follow an untracked
+    # heap pointer instead of checking the loan on the owner.
+    if t && (box_scalar(name, types) || name.match?(SCALAR_VEC))
+      return "(borrow-layout (struct #{name.inspect}) #{t[:size]} #{t[:align]} (field \"bytes\" 0 (array #{t[:size]} unsigned_char)))"
+    end
     return nil unless name.match?(OPTION_TYPE) && t && t[:tag] && t[:size] > 0 && t[:size] % t[:align] == 0
     plain = ->(ty) { ty == '()' || SCALARS.include?(ty) }
     ok = t[:fields].all? do |f|
@@ -413,11 +423,9 @@ module MonomirStd
     t[:fields].any? { |f| holds_unsafe_cell?(f[:type], types, depth + 1) }
   end
 
-  # RefCell<T>::borrow and borrow_mut build a guard that keeps two references into the cell: to its value
-  # and to its borrow flag. As for fmt::Arguments, the call becomes the stores of those references into the
-  # guard, which the checker then tracks, so the guard keeps the RefCell borrowed while it is used. The flag
-  # update is a write through a shared reference. Drop glue reads and writes
-  # the flag through its reference, keeping the RefCell loan live until drop.
+  # Scalar guards use the first word as the deref summaries' scalar place.
+  # The second word keeps the loan on the cell alive through the last
+  # access to its borrow flag, including the update in drop glue.
   GUARD_CALLS = [
     [/\A<#{REFCELL}>::borrow\z/, :borrow],
     [/\A<#{REFCELL}>::borrow_mut\z/, :borrow_mut],
@@ -482,11 +490,9 @@ module MonomirStd
       return nil unless value && flag && fields
       # Deref summaries alias offset zero. Reserve that word for the scalar.
       return nil unless fields[0] == 0 && fields[1] >= 8
-      vt = rust_type_to_pathb(types[value[1]] && types[value[1]][:fields][0] ? types[value[1]][:fields][0][:type] : 'u8', types)
       fp = at.call(fields[2], args[0], flag[0])
       update_flag.call(fp, kind == :borrow ? 'wadd' : 'wsub')
-      vp = at.call("(ptr #{vt})", args[0], value[0])
-      out << "(store (ptr #{vt}) #{at.call("(ptr (ptr #{vt}))", dest, fields[0])} #{vp})"
+      out << "(store unsigned_long #{dest} (const unsigned_long 0))"
       out << "(store #{fields[2]} #{at.call("(ptr #{fields[2]})", dest, fields[1])} #{fp})"
       [out, regi, nil]
     when :drop_ref, :drop_ref_mut

@@ -4867,9 +4867,14 @@ functions.each do |fn|
             end
             fsz, _ = type_size_align(fty, types)
             fpt = rust_type_to_pathb(fty, types)
-            # A bool or char niche holds values out of the type's range (Option<GroupState>'s tag is 7 in a bool):
-            # compared as an unsigned integer of the same size.
-            if fsz != nbytes || fpt.start_with?("(") || fpt == "bool"
+            # Test a null pointer niche as a pointer in borrow IR. Reading
+            # its bits as an integer would erase the reference's provenance.
+            pointer_tag = $borrow && nbytes == 8 && fpt.start_with?("(ptr ") &&
+                          tag[:arms].all? { |a| a[:val] == "*" || a[:val].to_s.match?(/\A"(?:\\0|\\x00){8}"\z/) }
+            if pointer_tag
+              fpt = "(ptr void)"
+            elsif fsz != nbytes || fpt.start_with?("(") || fpt == "bool"
+              # A bool or char niche can hold values outside the type's range.
               fpt = nbytes == 1 ? "unsigned_char" : (nbytes == 2 ? "unsigned_short" : (nbytes == 4 ? "unsigned_int" : "unsigned_long"))
             end
             r = regi; regi += 1
@@ -4921,7 +4926,8 @@ functions.each do |fn|
                   "(goto #{cond_chain[idx][0].inspect})"
                 else
                   cr = regi; regi += 1
-                  stmts << "(let %#{cr} bool (eq #{fpt} %#{r} (const #{fpt} #{cond_chain[idx][1]})))"
+                  constant = pointer_tag ? "(null #{fpt})" : "(const #{fpt} #{cond_chain[idx][1]})"
+                  stmts << "(let %#{cr} bool (eq #{fpt} %#{r} #{constant}))"
                   "(if %#{cr} (then (goto #{cond_chain[idx][0].inspect})) (else #{emit_sw.call(idx + 1)}))"
                 end
               end
