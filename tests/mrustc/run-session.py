@@ -40,6 +40,15 @@ with tempfile.TemporaryDirectory() as tmp:
             (folder / "data").write_text(value)
             build()
             assert output() == value
+        # Exercise a type error after library binding, then instantiate the
+        # same generic collection with different types in successive children.
+        for ty, value, expected in [("u32", '"bad"', None), ("u32", "42", "42"),
+                                    ("&str", '"hello"', "hello")]:
+            src.write_text("fn main() { let mut v = Vec::<" + ty + ">::new(); "
+                           + "v.push(" + value + '); println!("{}", v[0]); }')
+            build("failed" if expected is None else "ok")
+            if expected is not None:
+                assert output() == expected
         print("session checks passed", flush=True)
 
         if args.trials:

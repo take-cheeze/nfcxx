@@ -59,7 +59,8 @@ def with_server(root, server, src, std, flags, dir)
   requests, send_request = IO.pipe
   results, send_result = IO.pipe
   [requests, send_request, results, send_result].each { |io| io.nonblock = false }
-  pid = spawn(env, server, src, "-o", "#{dir}/prog", "-L", std, "--edition", "2021",
+  parent_env = env.merge("NFCXX_SESSION_PREBIND" => flags.include?("--extern") ? nil : "1")
+  pid = spawn(parent_env, server, src, "-o", "#{dir}/prog", "-L", std, "--edition", "2021",
               "-C", "codegen-type=monomir", *flags, chdir: root, in: requests, 3 => send_result,
               [:out, :err] => ["#{dir}/log", "a"])
   requests.close
