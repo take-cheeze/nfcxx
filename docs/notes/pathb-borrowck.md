@@ -2006,11 +2006,21 @@ and a `std::string_view` (`map_assign_view_refused.cpp`) get no contract, and a 
 - A `counted` read through a pointer into an owned buffer has no extent: `s.insert(0, t.c_str(), 1000)` and `s.find(t.c_str(), 0, 1000)` are accepted, as
   `s.append(t.c_str(), 1000)` is on main (the count is checked against a local array only). A `std::string_view` built with
   `string_view(ptr, n)` and printed has the same hole (the view constructor does not tie `n` to the buffer, sixth batch).
+- `std::char_traits<char>::copy(&s[0], s.c_str() + 1, 3)` (two ranges of one owned buffer) is accepted: overlap is refused only between local places, as for
+  `memcpy` on main. `copy(a + 1, a, 4)` on a local array is refused (`overlapping mutating call arguments`).
 - `std::array` (`operator[]`, `at`, `front`, `data`), `std::optional` `operator*`/`value`/`value_or` (the engaged flag is not tracked, and a batch-4 fixture
   keeps a disengaged read refused), `std::pair<std::string, int>("lit", n)` (the `std::forward` of a character array reference still has no
   effective contract), `std::minmax` (a pair of references to its arguments), `vector<pair<..>>::emplace_back(a, b)` and `i >> std::ws` stay refused.
 - `std::less<T *>` is described for every pointee, including a function pointer or a pointer to a class with an overloaded `operator<` (the
   comparison of two pointers is built in, whatever the pointee).
+
+**Census** (`scripts/pathb-borrowck-census.sh` with the callee named in the refusal, a temporary patch not committed; the gate view with the
+eight effects files, `-j 2 -t 900`; origin/main with the fifth batch against this branch, the 99 first-party files, of 154, that both runs finished,
+91 dumped). Refused functions 2983 -> 2876 (-107), checked 4845 -> 4861, 0 errors before and after, no check exit 1, 2 or crash, every file keeps
+its exit status (83 exit 3, 8 exit 0), and no file gained a refusal. The drop is the `<math.h>` calls, the stream inserters, `std::less<const char *>`
+(`std::string::_M_disjunct`) and the error categories. `tests/pathb-borrow/run.sh` passes 1870, `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh`
+pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the
+`no_such_file.ir` stderr difference).
 
 ### Heap allocation (`scripts/pathb-heap.effects`)
 
