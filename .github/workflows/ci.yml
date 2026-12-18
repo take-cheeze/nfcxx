@@ -997,6 +997,7 @@ jobs:
               MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
               bundle exec tests/mrbbc/source_positions/run.sh
+              bundle exec tests/mrbbc/backtrace/run.sh
               MRBBC_BACKEND=nfcast-rb bundle exec tests/mrbbc/lower/run.sh
               # the tier's host links the libuv runtime (the lowering suite's host does not)
               sudo apt-get update -qq || true; sudo apt-get install -y -qq libuv1-dev pkg-config
