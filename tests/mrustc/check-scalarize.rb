@@ -278,3 +278,42 @@ abort "extra division" unless blocks["1"] == scan["1"].sub("BINOP var2 / 8 usize
   abort "unsafe byte scan" unless MonomirScalarize.byte_scans(blocks).empty? && blocks == input
 end
 puts "ok   byte scans"
+
+# A user dispatcher with reversed variant order and no function-item argument.
+dispatcher = <<~MIR.gsub(/^  /, "\t").gsub(/^/, "\t")
+  let var8: ();
+  let var7: u64;
+  0: {
+    SWITCH arg0 { 3, 9 }
+  }
+  3: {
+    DIVERGE
+  }
+  9: {
+    ASSIGN var8 = ( );
+    CALL var7 = run_job(arg1, var8, ) goto 5 else 3
+  }
+  5: {
+    ASSIGN RETURN = =var7;
+    RETURN
+  }
+MIR
+layout = {"Action" => {tag: true, fields: [{type: "Value"}, {type: "()"}]}}
+summarize = lambda do |body|
+  MonomirScalarize.forwarding_arms([{header: "dispatch(Action, Job): u64", body: body}], layout)
+end
+arms = summarize.call(dispatcher)
+abort "wrong forwarding arm" unless arms == {["dispatch", "Action", "1", "Job", false] => "run_job"}
+[dispatcher.sub("DIVERGE", "RETURN"), dispatcher.sub("RETURN = =var7", "RETURN = 3 u64"),
+ dispatcher.sub("arg1, var8", "arg0, var8")].each do |other|
+  abort "unsafe forwarding" unless summarize.call(other).empty?
+end
+edge = "\t\tASSIGN var0 = ENUM Action 1 { };\n\t\tASSIGN var1 = =var0;\n\t\tGOTO 7"
+join = "\t\tASSIGN var2 = &arg0;\n\t\tASSIGN var3 = { var2, }: Job;\n\t\tCALL RETURN = dispatch(var1, var3, ) goto 4 else 6"
+locals = [["var0", "Action"], ["var1", "Action"], ["var2", "&u64"], ["var3", "Job"]]
+blocks = {"1" => edge, "2" => edge.sub("Action 1", "Action 0"), "7" => join}
+before = blocks.dup
+MonomirScalarize.forward_known_arms(blocks, locals, arms)
+abort "missing user callback" unless blocks["1"].end_with?("CALL RETURN = run_job(var3, var4, ) goto 4 else 6")
+abort "other incoming edges" unless blocks.except("1") == before.except("1")
+puts "ok   user-defined enum dispatch"

@@ -49,7 +49,9 @@ no initial clear. The same holds for an integer transmuted into a full array of 
 For enums with a direct tag at offset zero and no drop glue, the lowerer follows all paths up to
 the first use. It omits the initial clear only if every such path starts with a full constructor
 or a copy of the same type. Borrow checking uses the original MIR.
-For small aligned locals, one word store writes the little-endian tag and zeroes its padding.
+For aligned locals of 8 to 64 bytes with a tag at offset zero, one word store
+writes the little-endian tag (one to eight bytes) and zeroes its padding.
+The remaining complete words use aligned stores instead of a memset call.
 When a record copied from a distinct local starts at byte eight, only the complete words it
 overwrites can skip clearing. Partial words and unused variant space still get cleared.
 
@@ -76,6 +78,11 @@ It checks the receiver, argument tuple and result types before inlining. When th
 object goes directly to a helper as the last argument, the lowerer makes a private
 copy of that helper for the known table. Other callers retain dynamic dispatch.
 The closure body must fit within 8 KiB of MIR and use simple control flow.
+When a closure holds a shared reference and reborrows a nested environment
+containing another shared reference, the private copy can take the two
+references directly. This requires a local, unescaped environment and
+read-only capture projections. The pointee loads remain inside the closure.
+Run `ruby tests/mrustc/check-captures.rb` to check the split and its fallbacks.
 
 The byte-loop pass matches the pinned library's inlined slice iterator, including
 its end pointer, unit stride and nonescaping temporaries. For a local array of
@@ -102,9 +109,11 @@ When a count is cast to `usize` and divided by eight, a separate table returns
 the byte index directly. This requires single-use temporaries and a single
 predecessor for the division. The zero-inclusive intrinsic keeps its original lowering.
 
-For `format!`, the lowerer checks the pinned `Option<&str>::map_or_else` body
-before calling the formatting closure directly on a known `None` edge. It
-preserves the original call for literal strings and unknown variants.
+A two-way enum dispatcher may forward an empty variant to a callback with
+a unit tuple. The lowerer verifies the arm, result moves and unwind path
+before calling the callback directly on a known incoming edge. Other edges
+keep the original dispatcher. The same rule applies to user-defined enums
+and to the default closure used by `format!`.
 
 Run `ruby tests/mrustc/check-loops.rb` after setup to check the emitted IR and the
 fallbacks for missing vtable entries, mismatched lengths and non-unit strides.

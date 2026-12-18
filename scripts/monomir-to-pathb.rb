@@ -2158,10 +2158,9 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
           end
           blen += 1
         end
-        # A short discriminant at offset zero leaves an unaligned tail.
-        # Clear the aligned local before storing its tag, so no memset
-        # call has to spill the live payload registers.
-        local_words = !$borrow && toff == 0 && blen.between?(1, 7) &&
+        # Store a tag of up to one word and clear the aligned tail
+        # directly, avoiding a memset that spills live payload registers.
+        local_words = !$borrow && toff == 0 && blen.between?(1, 8) &&
                       (dst_place == '$"retval"' || dst_place.match?(/\Avar\d+\z/)) && info[:align] >= 8 &&
                       sz.between?(8, 64) && sz % 8 == 0
         if local_words
@@ -2826,7 +2825,7 @@ end
 enum_glue = $borrow ? types.values.select { |t| t[:tag] && t[:drop] }.map { |t| t[:drop] } : []
 
 MonomirLoops.specialize(functions, statics, types) unless $borrow
-format_wrappers = MonomirScalarize.format_wrappers(functions) unless $borrow
+forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 functions.each do |fn|
   header = fn[:header]
@@ -2905,7 +2904,7 @@ functions.each do |fn|
     MonomirVector.batch_push(blocks, locals)
     MonomirVector.unroll(blocks, locals)
     byte_scans = MonomirScalarize.byte_scans(blocks)
-    MonomirScalarize.direct_format(blocks, locals, format_wrappers)
+    MonomirScalarize.forward_known_arms(blocks, locals, forwarders)
     MonomirScalarize.thread_enum_moves(blocks, locals)
     MonomirScalarize.branch_on_input(blocks, locals)
     successors = MonomirScalarize.successors_for(blocks)

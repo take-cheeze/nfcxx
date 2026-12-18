@@ -101,6 +101,43 @@ module MonomirLoops
     decls + body.sub(site[0]) { pack + "\t\tGOTO #{base}" } + "\n" + blocks
   end
 
+  # Split a pair of captures into two shared-reference arguments when
+  # the second is reborrowed from a nested single-field environment.
+  # Keep the actual dereferences in the closure, at the original call.
+  def split_captures(body, make, ptr, self_ty, code, types, arg)
+    outer = self_ty.delete_prefix("&mut ")
+    fields = types.dig(outer, :fields)
+    return unless fields&.size == 2 && !types[outer][:drop] && !types[outer][:tag]
+    first, inner = fields.map { |f| f[:type] }
+    return unless first.match?(/\A&\w+\z/) && inner.start_with?("&mut ")
+    ty = inner.delete_prefix("&mut ")
+    captures = types.dig(ty, :fields)
+    return unless captures&.size == 1 && !types[ty][:tag] && !types[ty][:drop]
+    second = captures[0][:type]
+    return unless second.match?(/\A&\w+\z/) && ![first, second].include?("&str")
+
+    init = body.match(/
+      ^\t\tASSIGN\ (var\d+)\ =\ &mut\ (arg\d+);\n
+      \t\tASSIGN\ (var\d+)\ =\ \{\ ((?:var|arg)\d+),\ \1,\ \}:\ #{outer};\n
+      \t\tASSIGN\ #{ptr}\ =\ &mut\ \3;\n#{Regexp.escape(make)}$
+    /x)
+    return unless init
+    # Do not snapshot through an environment whose address could have
+    # escaped to another argument.
+    return unless body.scan(/\b#{init[2]}\b/).size == 1
+    borrow = code.match(/^\t\tASSIGN (var\d+) = &mut \(\*\(\*#{arg}\)\.1\);\n/)
+    return unless borrow
+    ref = borrow[1]
+    read = code.match(/^\t\tASSIGN (var\d+) = &\(\*\(\*#{ref}\)\.0\);$/)
+    return unless read
+    added = "arg#{arg.delete_prefix("arg").to_i + 1}"
+    rewritten = code.sub(borrow[0], "").sub(read[0], "\t\tASSIGN #{read[1]} = =#{added};")
+    rewritten = rewritten.gsub(/^\t\tDROP (?:#{ref}|#{arg});\n/, "")
+    return if rewritten.match?(/^\t\t.*\b#{ref}\b/)
+    return unless rewritten.lines.grep(/\b#{arg}\b/).all? { |l| l.match?(/^\t\tASSIGN var\d+ = =\(\*#{arg}\)\.0;$/) }
+    ["#{first}, #{second}", "#{init[4]}, #{init[2]}.0", rewritten.gsub("=(*#{arg}).0;", "=#{arg};")]
+  end
+
   # Specialize a consumer only at a direct call with a freshly built
   # final trait argument. Other callers keep the unspecialized definition.
   def specialize(functions, statics, types)
@@ -137,9 +174,15 @@ module MonomirLoops
           next unless specialized
           name = "ZRclosure_#{Digest::SHA256.hexdigest(call[1] + ":" + table)}"
           new_header = header.sub(call[1], name).sub(", #{dyn}): ", ", #{self_ty}): ")
+          actual = ptr
+          if (split = split_captures(body, make, ptr, self_ty, specialized, types, arg))
+            signature, actual, specialized = split
+            name += "_refs"
+            new_header = header.sub(call[1], name).sub(", #{dyn}): ", ", #{signature}): ")
+          end
           copies[name] ||= {specialized: true, header: new_header, body: specialized}
           body = body.sub(make + "\n" + call[0]) do
-            call[0].sub(call[1], name).sub("#{fat}, )", "#{ptr}, )")
+            call[0].sub(call[1], name).sub("#{fat}, )", "#{actual}, )")
           end
         elsif uses.last.match?(/\A\t\tASSIGN var\d+ = &mut \(\*#{fat}\);\z/)
           site, code = dispatch(body, fat, table, self_ty, methods)

@@ -60,6 +60,9 @@ Dir.mktmpdir do |dir|
     abort "missing inlined lookup #{method}" unless entry.match?(/^\t\tCALL .*8RawTable.*#{method}/)
   end
 
+  packet = fn.call(translate.call(compile.call("word_clear")), "packet")
+  abort "word-sized enum tag used zero-fill" if packet.include?("(zero-fill 8 ")
+
   fmt = compile.call("bench/format")
   closure = "3fmtH15closureformat_00g3cE9core0_0_03ops8function6FnOnce1gT09call_once0g"
   main = fn.call(translate.call(fmt), "main")
