@@ -6002,8 +6002,9 @@ so a second run of the same program redefines its methods and sees the globals t
 `*ret` nil, `error->kind` `"SystemExit"` and `error->message` `"exit"`, and `mrbbc_run_exit_status()` gives the status
 (`exit(3)` 3; `exit` and `exit(true)` 0; `exit(false)` 1; `exit!` 1 and `exit!(n)` n). A sketch that only tests the result
 for truth sees an exit as a normal end with a nil value. `exit` raises `SystemExit` through the program, so every `ensure`
-clause it leaves runs, also through the blocks of an iterator, as in Ruby; no `rescue` clause takes it, not even
-`rescue Exception`, because the runtime has no `SystemExit` class (in Ruby `rescue Exception` would). `exit!` runs no
+clause it leaves runs, also through the blocks of an iterator, as in Ruby. `SystemExit` is a subclass of `Exception`,
+not of `StandardError`: a bare `rescue` does not take it, `rescue Exception` does (the exception object carries no
+`status`). `exit!` runs no
 `ensure` clause, as in Ruby: each protected region inside the run hands it straight on. `at_exit { ... }` (a literal block
 with no `break`, in a program that does not define at_exit) keeps its block (`mrbbc_at_exit`); the blocks run only under
 `mrbbc_run`, not inside a `mrbbc_run_status` run, so a sketch has nothing else to run. Under `mrbbc_run` (the hosted drivers and the lower

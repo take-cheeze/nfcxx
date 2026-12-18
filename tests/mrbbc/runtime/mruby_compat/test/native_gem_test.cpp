@@ -570,11 +570,37 @@ static void entry(MV *ret) {
   *ret = mrb_nil_value();
 }
 
+static void exit_3(void *) {
+  MV status = mrb_fixnum_value(3), r = mrb_nil_value();
+  mrbbc_exit(&r, &status);
+}
+
+/* exit under mrbbc_run_status, caught as an embedder's protected call catches it, then raised on as a native method does */
+static void exit_entry(MV *ret) {
+  MrbbcCallError err;
+  memset(&err, 0, sizeof err);
+  check(!mrbbc_protect(exit_3, NULL, &err), "exit raises");
+  mrb_value exc = nfcx_error_object(&M, &err);
+  check(MRB_EXC_EXIT_P(mrb_obj_ptr(exc)), "MRB_EXC_EXIT_P is true for exit's exception");
+  mrb_value std_err = mrb_nil_value(), base = mrb_nil_value(), hit = mrb_nil_value();
+  mrbbc_getconst(&std_err, "StandardError");
+  mrbbc_getconst(&base, "Exception");
+  mrbbc_rescue_match(&hit, &exc, &std_err);
+  check(!mrb_test(hit), "rescue => e does not take exit");
+  mrbbc_rescue_match(&hit, &exc, &base);
+  check(mrb_test(hit), "rescue Exception takes exit");
+  *ret = mrb_nil_value();
+  mrb_exc_raise(&M, exc);
+}
+
 int main(int argc, char **argv) {
   MV ret = {0};
   (void)argc;
   mrbbc_progname = argv[0];
   mrbbc_run(entry, &ret);
+  MrbbcCallError err;
+  check(mrbbc_run_status(exit_entry, &ret, &err) == MRBBC_RUN_EXIT, "exit's exception, raised again, ends the run as an exit");
+  check(mrbbc_run_exit_status() == 3, "the exit keeps its status");
   if (gc_stress()) printf("collections during the run: %ld\n", mrbbc_gc_count());
   printf(failures ? "native gem milestone FAILED\n" : "native gem milestone OK\n");
   return failures ? 1 : 0;
