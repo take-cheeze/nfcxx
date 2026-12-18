@@ -538,6 +538,7 @@ typedef struct MClass {
   uint8_t ivl_rom : 1;          /* ivl is const two-byte symbol indexes (see ivl) */
   uint8_t ivl_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
+  long anon_id;             /* the order an anonymous class or module was made in (1, 2, ...): its key in MRBBC_EVAL_UNITS */
 #ifndef MRBBC_NO_ESC_POOL
   /* Instances that died in the lowered code that owned them (mrbbc_obj_dead), for the next new of the class to reuse
    * (mrbbc_new_simple): valid while esc_gen is the count of collections (a collection empties the pool).

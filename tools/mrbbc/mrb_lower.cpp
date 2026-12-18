@@ -9882,7 +9882,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // receiver's lookup (mrbbc_find_send) finds the accessor, and with none the call is a NoMethodError
     // a module: another module's or a native method, looked up at run time (emit_native_call), else NoMethodError
     if (g_module_mode) native = true;
-    else if (!dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk))
+    else if (!dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk) &&
+             // MRBBC_LOWER_UNKNOWN_SENDS=1 (scripts/mrbbc-eval-units.rb discover --interp): the program of a round that has
+             // not seen every string of its eval yet calls methods those strings define; the call is looked up at run time
+             // (a NoMethodError) instead of refused, and the next round has the methods
+             std::getenv("MRBBC_LOWER_UNKNOWN_SENDS") == nullptr)
       refuse(has_blk ? "with a block is not lowered yet" : "is not lowered yet");
     dispatch = true;
   }
