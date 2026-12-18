@@ -3,6 +3,61 @@
 module MonomirScalarize
   module_function
 
+  # Track inclusive upper bounds through straight-line unsigned arithmetic.
+  # Never carry a fact across an indirect write, call, or block boundary.
+  UNSIGNED_MAX = {"u8" => 255, "u16" => 65535, "u32" => (1 << 32) - 1,
+                  "u64" => (1 << 64) - 1, "usize" => (1 << 64) - 1}.freeze
+
+  def unsigned_bound(rhs, upper, types)
+    case rhs
+    when /\A=((?:var|arg)\d+)\z/
+      return upper[$1]
+    when /\ACAST ((?:var|arg)\d+) as (\w+)\z/
+      src, ty = $1, $2
+      return unless UNSIGNED_MAX[ty] && UNSIGNED_MAX[types[src]]
+      return [upper.fetch(src, UNSIGNED_MAX[types[src]]), UNSIGNED_MAX[ty]].min
+    when /\ABINOP ((?:var|arg)\d+) (>>|&|%|<|<=) \+?(\d+) (\w+)\z/
+      src, op, value, ty = $1, $2, $3.to_i, $4
+      max = UNSIGNED_MAX[types[src]]
+      return unless max && (ty == types[src] || op == ">>")
+      limit = upper.fetch(src, max)
+      case op
+      when ">>" then limit >> value if value < max.bit_length
+      when "%" then [limit, value - 1].min if value.between?(1, max)
+      when "&"
+        # Every bit the input could set must survive the mask.
+        needed = (1 << limit.bit_length) - 1
+        yield "=#{src}" if (needed & value) == needed
+        [limit, value].min
+      when "<", "<="
+        yield "true" if value <= max && (op == "<" ? limit < value : limit <= value)
+        nil
+      end
+    end
+  end
+
+  def simplify_bounds(blocks, locals, params)
+    types = locals.to_h
+    params.each_with_index { |ty, i| types["arg#{i}"] = ty }
+    blocks.each do |id, text|
+      next unless text.match?(/ (?:>>|&|%) \+?\d+ /)
+      upper = {}
+      blocks[id] = text.lines.map do |line|
+        assign = line.match(/^\t\tASSIGN ((?:var|arg)\d+) = (.+);$/)
+        unless assign
+          upper.clear
+          next line
+        end
+        dst, rhs = assign.captures
+        # Read before killing the destination for in-place operations.
+        bound = unsigned_bound(rhs, upper, types) { |value| line = line.sub(rhs, value) }
+        upper.delete(dst)
+        upper[dst] = bound if bound && UNSIGNED_MAX[types[dst]]
+        line
+      end.join
+    end
+  end
+
   # A mask iterator needs the byte containing the first set bit. Fold
   # the division into the lookup only when both temporaries are private.
   def byte_scans(blocks)
@@ -26,42 +81,61 @@ module MonomirScalarize
     scans
   end
 
-  FORMAT_CALL = "ZRQG2cF10alloc0_0_03fmtH15closureformat_00g3cE9core0_0_03ops8function6FnOnce1gT09call_once0g"
-
-  # Verify the pinned map_or_else implementation. Its drop flag is
-  # initially clear and the None arm only forwards the closure result.
-  def format_wrappers(functions)
+  # Summarize an enum arm that forwards its second argument to a
+  # direct call with a unit tuple. An optional function item is inert.
+  # Reject cleanup, side effects, and wrappers with a live old result.
+  def forwarding_arms(functions, types)
     wrappers = {}
     functions.each do |fn|
-      next unless fn[:header].start_with?("ZRIG2cE9core0_0_06option6Option1gBsCy11map_or_else3g")
       body = fn[:body]
-      next unless body && body.include?(FORMAT_CALL) && body.include?("\tlet df0 = 0;\n")
+      next unless body && body.include?("SWITCH arg0 {")
+      sig = fn[:header].match(/\A([\w$]+)\((\w+), (\w+)(, fn [\w$]+)?\): (\w+)\z/)
+      next unless sig
+      name, enum, env, item, ret = sig.captures
+      info = types[enum]
+      next unless info && info[:tag] && !info[:drop]
       cfg = body.scan(/^\t(\d+): \{\n(.*?)\n\t\}/m).to_h
-      next unless cfg["0"] == "\t\tSWITCH arg0 { 1, 3 }"
-      next unless cfg["1"] == "\t\tASSIGN var1 = ( );\n\t\tCALL var2 = #{FORMAT_CALL}(arg1, var1, ) goto 2 else 6"
-      next unless cfg["2"] == "\t\tDROP var0 IF df0;\n\t\tASSIGN var0 = =var2;\n\t\tSETFLAG df0 = 1;\n\t\tGOTO 5"
-      next unless cfg["5"] == "\t\tASSIGN RETURN = =var0;\n\t\tRETURN" && cfg["6"] == "\t\tDIVERGE"
-      wrappers[fn[:header].split("(").first] = FORMAT_CALL
+      switch = cfg["0"]&.match(/\A\t\tSWITCH arg0 \{ (\d+), (\d+) \}\z/)
+      next unless switch
+      switch.captures.each_with_index do |entry, variant|
+        next unless info[:fields].dig(variant, :type) == "()"
+        call = cfg[entry]&.match(/\A\t\tASSIGN (var\d+) = \( \);\n\t\tCALL (var\d+) = ([\w$]+)\(arg1, \1, \) goto (\d+) else (\d+)\z/)
+        next unless call && cfg[call[5]] == "\t\tDIVERGE"
+        unit, result, target, resume = call.captures
+        next unless body.include?("\tlet #{unit}: ();\n") && body.include?("\tlet #{result}: #{ret};\n")
+        tail = cfg[resume]
+        move = tail&.match(/\A\t\tDROP (var\d+) IF (df\d+);\n\t\tASSIGN \1 = =#{result};\n\t\tSETFLAG \2 = 1;\n\t\tGOTO (\d+)\z/)
+        if move
+          next unless body.include?("\tlet #{move[2]} = 0;\n")
+          result = move[1]
+          tail = cfg[move[3]]
+        end
+        next unless tail == "\t\tASSIGN RETURN = =#{result};\n\t\tRETURN"
+        wrappers[[name, enum, variant.to_s, env, !item.nil?]] = target
+      end
     end
     wrappers
   end
 
-  # On the None edge of Arguments::as_str, format() always invokes
-  # its default closure. Keep the original join for literal strings.
-  def direct_format(blocks, locals, wrappers)
+  # Thread only the known incoming edge. Keep the join intact for all
+  # other callers and preserve its capture construction and unwind edge.
+  def forward_known_arms(blocks, locals, wrappers)
     return if wrappers.empty?
     blocks.each do |id, text|
-      next unless text.include?("Option1gBsCy 0")
-      edge = text.match(/^\t\tASSIGN (var\d+) = ENUM ZRG2cE9core0_0_06option6Option1gBsCy 0 \{ \};\n\t\tASSIGN (var\d+) = =\1;\n\t\tGOTO (\d+)\z/)
+      next unless text.include?(" = ENUM ")
+      edge = text.match(/^\t\tASSIGN (var\d+) = ENUM (\w+) ([01]) \{ \};\n\t\tASSIGN (var\d+) = =\1;\n\t\tGOTO (\d+)\z/)
       next unless edge
-      join = blocks[edge[3]]
-      next unless join
-      call = join.match(/\A(\t\tASSIGN (var\d+) = &var\d+;\n\t\tASSIGN (var\d+) = \{ \2, \}: ZRG2cF10alloc0_0_03fmtH15closureformat_00g;\n)\t\tCALL (var\d+) = (\S+)\(#{edge[2]}, \3, fn <str as ::"alloc-0_0_0"::borrow::ToOwned>::to_owned<'static,>, \)( goto \d+ else \d+)\z/)
-      next unless call && wrappers[call[5]] && ![call[2], call[3]].include?(edge[2])
+      _, enum, variant, dst, join = edge.captures
+      call = blocks[join]&.match(/\A(\t\tASSIGN (var\d+) = &(?:var|arg)\d+;\n\t\tASSIGN (var\d+) = \{ \2, \}: (\w+);\n)\t\tCALL (var\d+|RETURN) = ([\w$]+)\(#{dst}, \3, (fn [^()\n]+, )?\)( goto \d+ else \d+)\z/)
+      next unless call
+      setup, ref, capture, env, out, wrapper, item, edges = call.captures
+      next if [ref, capture].include?(dst)
+      target = wrappers[[wrapper, enum, variant, env, !item.nil?]]
+      next unless target
       unit = "var#{locals.map { |n, _| n[3..].to_i }.max + 1}"
       locals << [unit, "()"]
       blocks[id] = text.sub(/\t\tGOTO \d+\z/) do
-        "#{call[1]}\t\tASSIGN #{unit} = ( );\n\t\tCALL #{call[4]} = #{wrappers[call[5]]}(#{call[3]}, #{unit}, )#{call[6]}"
+        "#{setup}\t\tASSIGN #{unit} = ( );\n\t\tCALL #{out} = #{target}(#{capture}, #{unit}, )#{edges}"
       end
     end
   end

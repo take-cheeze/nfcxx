@@ -49,9 +49,27 @@ no initial clear. The same holds for an integer transmuted into a full array of 
 For enums with a direct tag at offset zero and no drop glue, the lowerer follows all paths up to
 the first use. It omits the initial clear only if every such path starts with a full constructor
 or a copy of the same type. Borrow checking uses the original MIR.
-For small aligned locals, one word store writes the little-endian tag and zeroes its padding.
+For aligned locals of 8 to 64 bytes with a tag at offset zero, one word store
+writes the little-endian tag (one to eight bytes) and zeroes its padding.
+The remaining complete words use aligned stores instead of a memset call.
 When a record copied from a distinct local starts at byte eight, only the complete words it
 overwrites can skip clearing. Partial words and unused variant space still get cleared.
+
+Within a block, the lowerer tracks upper bounds on unsigned integers through
+constant masks, remainders, right shifts, casts and copies. It can replace
+a comparison proven true or omit a mask that preserves all possible bits.
+An indirect write or block boundary ends the proof.
+
+In functions of up to 16 blocks, an entry load from a shared reference to an
+integer-only record can replace later reads of the same field. The pass
+requires a private, single-assignment temporary. It rejects mutable inputs
+for the record and calls other than wrapping arithmetic. Run
+`ruby tests/mrustc/check-loads.rb` to check these restrictions.
+
+For enum returns larger than 16 bytes, the lowerer can construct each
+variant directly in the result buffer. Each return must immediately follow
+its constructor, and all parameters and payload operands must be scalars.
+Run `ruby tests/mrustc/check-copies.rb` to check the fallbacks.
 
 For a pair of equal integer types such as a range, the lowerer can reuse the pair and its
 mutable reference as two scalar locals. It checks all uses for field reads and an in-place
@@ -76,6 +94,11 @@ It checks the receiver, argument tuple and result types before inlining. When th
 object goes directly to a helper as the last argument, the lowerer makes a private
 copy of that helper for the known table. Other callers retain dynamic dispatch.
 The closure body must fit within 8 KiB of MIR and use simple control flow.
+When a closure holds a shared reference and reborrows a nested environment
+containing another shared reference, the private copy can take the two
+references directly. This requires a local, unescaped environment and
+read-only capture projections. The pointee loads remain inside the closure.
+Run `ruby tests/mrustc/check-captures.rb` to check the split and its fallbacks.
 
 The byte-loop pass matches the pinned library's inlined slice iterator, including
 its end pointer, unit stride and nonescaping temporaries. For a local array of
@@ -84,9 +107,15 @@ element with a constant index. A different iterator implementation, runtime leng
 or stride leaves the loop intact. Both passes run only for code generation.
 
 For a matching sum over a slice of `u64`, the lowerer checks that at least
-64 bytes remain before processing eight elements in order. Short slices and
+256 bytes remain before processing 32 elements in order. Short slices and
 remaining elements use the original loop. The pass handles one sum per function
 and skips loops with externally used temporaries or alternate entries into the step.
+
+For a unit-stride range pushed into a `Vec<u64>`, the lowerer matches the
+inlined range step, capacity check, growth call and element store. It writes
+32 consecutive values only when the range and the original spare capacity
+both cover the batch. A push that grows the vector follows the original
+single-element path, so allocation sizes and growth points stay unchanged.
 
 A switch immediately following a known enum move can jump to the selected arm.
 Branches on a freshly negated boolean can swap successors while keeping the
@@ -96,9 +125,11 @@ When a count is cast to `usize` and divided by eight, a separate table returns
 the byte index directly. This requires single-use temporaries and a single
 predecessor for the division. The zero-inclusive intrinsic keeps its original lowering.
 
-For `format!`, the lowerer checks the pinned `Option<&str>::map_or_else` body
-before calling the formatting closure directly on a known `None` edge. It
-preserves the original call for literal strings and unknown variants.
+A two-way enum dispatcher may forward an empty variant to a callback with
+a unit tuple. The lowerer verifies the arm, result moves and unwind path
+before calling the callback directly on a known incoming edge. Other edges
+keep the original dispatcher. The same rule applies to user-defined enums
+and to the default closure used by `format!`.
 
 Run `ruby tests/mrustc/check-loops.rb` after setup to check the emitted IR and the
 fallbacks for missing vtable entries, mismatched lengths and non-unit strides.

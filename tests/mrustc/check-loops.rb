@@ -41,17 +41,27 @@ Dir.mktmpdir do |dir|
 
   slice = compile.call("slice_reduction")
   reduce = fn.call(translate.call(slice), "reduce")
-  abort "missing slice guard" unless reduce.include?("(le.u unsigned_long (const unsigned_long 64)")
-  abort "missing chunk or tail" unless reduce.scan("(wadd unsigned_long").size == 9
+  abort "missing slice guard" unless reduce.include?("(le.u unsigned_long (const unsigned_long 256)")
+  abort "missing chunk or tail" unless reduce.scan("(wadd unsigned_long").size == 33
   changed = slice.gsub(" = 1 usize;", " = 2 usize;")
   fallback = fn.call(translate.call(changed), "reduce")
   abort "unrolled non-unit stride" unless fallback.scan("(wadd unsigned_long").size == 1
+
+  push = compile.call("range_push")
+  guard = "(le.u unsigned_long (const unsigned_long 32)"
+  fill = fn.call(translate.call(push), "fill")
+  abort "missing capacity or range guard" unless fill.scan(guard).size == 2
+  changed = push.sub(/("unchecked_add"<u64,>\(var\d+, )1 u64/) { "#{$1}2 u64" }
+  abort "batched non-unit push" if fn.call(translate.call(changed), "fill").include?(guard)
 
   hash = compile.call("bench/hash")
   entry = hash[/^fn ZRG1cD3bin4main0g\(.*?^\}/m] or abort "missing hash main"
   %w[4find1g 7reserve1g].each do |method|
     abort "missing inlined lookup #{method}" unless entry.match?(/^\t\tCALL .*8RawTable.*#{method}/)
   end
+
+  packet = fn.call(translate.call(compile.call("word_clear")), "packet")
+  abort "word-sized enum tag used zero-fill" if packet.include?("(zero-fill 8 ")
 
   fmt = compile.call("bench/format")
   closure = "3fmtH15closureformat_00g3cE9core0_0_03ops8function6FnOnce1gT09call_once0g"

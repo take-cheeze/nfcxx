@@ -9,7 +9,7 @@ fn reduce(slice: &[u64], seed: u64) -> u64 {
 
 fn main() {
     let mut data = Vec::new();
-    for n in 0..=33u64 {
+    for n in 0..=97u64 {
         let actual = reduce(&data, 100);
         assert_eq!(actual, 100 + n * (n + 1) / 2);
         data.push(n + 1);

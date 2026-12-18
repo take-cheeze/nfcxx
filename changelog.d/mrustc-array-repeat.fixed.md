@@ -1,0 +1,1 @@
+- Use the declared element width when initializing Rust arrays with repeated literals such as `[7u64; 16]`.
