@@ -407,6 +407,10 @@ struct Shared {
   std::set<std::string> visibility_scopes;      // class/module scopes that call bare private/protected/module_function
   std::set<std::string> visibility_names;       // method names passed as symbols to private/protected/etc.
   std::set<std::string> direct_no_subclass;     // the last name of a superclass or a module (a class of it may have a subclass)
+  std::set<std::string> direct_modules;         // the last name of a module (its methods' self is any includer)
+  std::multimap<std::string, std::string> direct_subs;  // a superclass's last name -> a class's that names it
+  std::set<std::string> direct_including;       // the last name of a class or module that includes a module
+  bool direct_include_any = false;              // an include on another object, or :include taken as a value
   std::set<std::string> direct_no_bind;         // a name an alias makes
   // The accessors attr_reader, attr_writer and attr_accessor define (attr_methods): a method number whose sh.methods entry
   // is nullptr -> its instance variable and whether it is the writer; and the methods each such call defines, by its site
@@ -7601,6 +7605,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
             if (w.op == mrb::OP_LOADNIL) break;
             if (w.op == mrb::OP_GETCONST || w.op == mrb::OP_GETMCNST) {
               sh.direct_no_subclass.insert(sym_at(*irep, w.args[1], w.pc));
+              sh.direct_subs.insert({sym_at(*irep, w.args[1], w.pc), sym_at(*irep, in.args[1], in.pc)});
             } else {
               sh.direct_disabled = true;
             }
@@ -7610,6 +7615,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
         }
         case mrb::OP_MODULE:
           sh.direct_no_subclass.insert(sym_at(*irep, in.args[1], in.pc));
+          sh.direct_modules.insert(sym_at(*irep, in.args[1], in.pc));
           break;
         case mrb::OP_ALIAS:
           sh.direct_no_bind.insert(sym_at(*irep, in.args[0], in.pc));
@@ -7630,6 +7636,9 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
         case mrb::OP_GETCONST:
           if (sym_at(*irep, in.args[1], in.pc) == "Class") class_const = true;
           break;
+        case mrb::OP_LOADSYM:
+          if (sym_at(*irep, in.args[1], in.pc) == "include") sh.direct_include_any = true;
+          break;
         case mrb::OP_SEND: case mrb::OP_SENDB: case mrb::OP_SSEND: case mrb::OP_SSENDB:
         case mrb::OP_SEND0: case mrb::OP_SSEND0: {
           const std::string name = sym_at(*irep, in.args[1], in.pc);
@@ -7637,6 +7646,13 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           const unsigned n = zero ? 0 : (in.args[2] & 0x0f), k = zero ? 0 : (in.args[2] >> 4);
           if (disabling.count(name) != 0 && !raising_eval(in, name)) sh.direct_disabled = true;
           if (name == "new" && !zero && in.args[2] != 0) new_with_arg = true;
+          if (name == "include") {
+            if (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SEND0) {
+              sh.direct_include_any = true;
+            } else if (const auto lx = sh.lexical.find(irep); lx != sh.lexical.end() && !lx->second.empty()) {
+              sh.direct_including.insert(last_name_segment(lx->second));
+            }
+          }
           if (name == "private" || name == "protected" || name == "module_function" || name == "private_class_method") {
             if (n == 0 && k == 0 && (in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSEND)) {
               const auto sc = sh.lexical.find(irep);
@@ -8758,8 +8774,27 @@ int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, co
   return win_m;
 }
 
+// Whether a module a subclass of the caller's class includes could put a method of its own ahead of a self call's
+// target (a subclass's modules come before the class).
+bool direct_include_below(const Shared &sh, const std::string &caller) {
+  std::vector<std::string> todo{last_name_segment(caller)};
+  std::set<std::string> seen;
+  while (!todo.empty()) {
+    const std::string cls = todo.back();
+    todo.pop_back();
+    const auto range = sh.direct_subs.equal_range(cls);
+    for (auto it = range.first; it != range.second; ++it) {
+      if (sh.direct_include_any || sh.direct_including.count(it->second) != 0) return true;
+      if (seen.insert(it->second).second) todo.push_back(it->second);
+    }
+  }
+  return false;
+}
+
 // The method number a self call of name in the caller binds to with no lookup, under the proof given by disabled,
-// no_subclass and no_bind (direct_static_prepare's fields), or -1.
+// no_subclass and no_bind (direct_static_prepare's fields), or -1. A class that has subclasses keeps the proof when the
+// name has one definition, the class's own, and no subclass includes a module (direct_include_below); it needs sh's own
+// direct_static_prepare fields, so only under g_direct_static_sends.
 int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name, bool disabled,
                         const std::set<std::string> &no_subclass, const std::set<std::string> &no_bind) {
   if (disabled || g_module_mode) return -1;
@@ -8774,7 +8809,8 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
   if (sh.native_names.count(name) != 0 || no_bind.count(name) != 0) return -1;
   const auto caller = sh.lexical.find(&c.irep);
   if (caller == sh.lexical.end() || caller->second.empty()) return -1;
-  if (no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
+  const bool subclassed = no_subclass.count(last_name_segment(caller->second)) != 0;
+  if (subclassed && (!g_direct_static_sends || sh.direct_modules.count(last_name_segment(caller->second)) != 0)) return -1;
   // the numbers emit_method_branches tests for the name
   std::set<int> ids;
   const auto named = sh.methods_named.find(name);
@@ -8808,6 +8844,7 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
   }
   if (sh.dm_id >= 0) ids.insert(sh.dm_id);
   if (ids.size() != 1) {
+    if (subclassed) return -1;
     if (ids.size() > 1 && !sh.direct_disabled) {
       std::string scope = caller->second;
       for (char &ch : scope) {
@@ -8823,7 +8860,8 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
   if (m == sh.dm_id || !method_bindable(sh, m, -1)) return -1;
   const std::string home_raw = method_home_raw(sh, m);
   if (home_raw.empty()) return -1;
-  if (home_raw != caller->second && !on_caller_chain(sh, caller->second, home_raw)) return -1;
+  if (home_raw != caller->second && (subclassed || !on_caller_chain(sh, caller->second, home_raw))) return -1;
+  if (subclassed && direct_include_below(sh, caller->second)) return -1;
   return m;
 }
 
