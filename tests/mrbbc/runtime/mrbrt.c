@@ -312,6 +312,9 @@ static void pattern_eqq(MV *dst, const MV *pat, const MV *x);
 static int range_span(const MV *rv, long len, long *start, long *count);
 /* Set, Mutex and Monitor (the section at the end) */
 static int is_set(const MV *v);
+static int enumobj_value(const MV *v);
+static void enumobj_collect(MV *dst, const MV *e);
+static int enumobj_send0(MV *dst, const MV *recv, int m);
 static void hash_init(const MV *hash, const MV *argv, long argc, long kw);
 static int hash_subclass(MClass *c);
 static int ary_subclass(MClass *c);
@@ -363,6 +366,7 @@ static MClass *class_of_value(const MV *v);
 static int is_main_object(const MV *v);
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 static MClass *class_registry = NULL;
+static long anon_class_seq = 0; /* anonymous classes and modules made so far (MClass.anon_id) */
 static int gem_const_hidden(const char *name); /* mrbgem layers: a class of a removed gem */
 static int host_argc;
 static char **host_argv;
@@ -8530,8 +8534,8 @@ void mrbbc_splat(MV *dst, const MV *v) {
     ary_of(&out)->len = a->len;
   } else if (tag_of(&src) == MRBBC_NIL) {
     out = new_ary_value(0);
-  } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH) {
-    /* a Range's or a Hash's to_a (a new Array): `[*0..4096]`, as vm.c's splat calls to_a */
+  } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH || enumobj_value(&src)) {
+    /* a Range's or a Hash's (or a to_enum Enumerator's) to_a (a new Array): `[*0..4096]`, as vm.c's splat calls to_a */
     mrbbc_send0(&out, &src, MRBBC_M_TO_A);
   } else if (id >= 0) {
     MV r;
@@ -12138,6 +12142,8 @@ void mrbbc_strcat(MV *dst, const MV *src) {
  * and rooted by the collector (mark_roots). core_class exposes only the supported subset as constants.
  * Their superclass chain is mruby's: Integer < Numeric < Object, and Class < Module < Object; Object's superclass is BasicObject (super_cls). */
 static MClass *bcls[BC_COUNT];
+
+static int enumobj_value(const MV *v) { return tag_of(v) == MRBBC_OBJ && bcls[BC_ENUMERATOR] != NULL && obj_of(v)->cls == bcls[BC_ENUMERATOR]; }
 static MClass *basic_cls;
 
 static MClass *basic_object_cls(void) {
@@ -12281,7 +12287,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "Thread::Backtrace::Location", "Random", "Enumerator::Lazy", "Time",
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
-                                                "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational",
+                                                "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational", "Enumerator",
                                                 "SystemExit"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
@@ -12678,6 +12684,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
   if (tag_of(recv) == MRBBC_TIME && time_send0(dst, recv, m)) return;
   if (tag_of(recv) == MRBBC_RANGE && range_send0(dst, recv, m)) return;
   if (tag_of(recv) == MRBBC_OBJ && is_set(recv) && set_send0(dst, recv, m)) return;
+  if (tag_of(recv) == MRBBC_OBJ && enumobj_value(recv) && enumobj_send0(dst, recv, m)) return;
   if (is_rational(recv) && rat_send0(dst, recv, m)) return;
   if (m >= MRBBC_M_CHR) {
     send0_more(dst, recv, m);
@@ -13811,6 +13818,10 @@ static void str_one_rest(MV *dst, const MV *recv, const MV *arg, int which) {
       }
     }
     rc_fput(dst, bool_value(0));
+    return;
+  }
+  if (which == MRBBC_S_INCLUDE && enumobj_value(recv)) {
+    SET_AS_ARRAY(recv, 0, str_one_rest(dst, set_ary_, arg, which));
     return;
   }
   if (which == MRBBC_S_INCLUDE && is_set(recv)) {
@@ -18288,7 +18299,7 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
 
 /* An Array, a Hash, a Range, a Set or a Struct instance: the builtin collections that include Enumerable */
 static int enumerable_value(const MV *v) {
-  if (tag_of(v) == MRBBC_ARY || tag_of(v) == MRBBC_HASH || tag_of(v) == MRBBC_RANGE || is_set(v)) return 1;
+  if (tag_of(v) == MRBBC_ARY || tag_of(v) == MRBBC_HASH || tag_of(v) == MRBBC_RANGE || is_set(v) || enumobj_value(v)) return 1;
   return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls->is_struct;
 }
 
@@ -18650,12 +18661,187 @@ static int zero_builtin_code(const char *name, int *which) {
   return -1;
 }
 
+/* recv.send(name, arg) of a name known only at run time (and no program method of it): the one-argument builtins of the
+ * families below answer by name, each through the runtime function the lowering calls for it (the operators, is_a? and the
+ * rest of the reflection, the String builtins of mrbbc_str_one, the accessors, push and <<, join, start_with? and end_with?,
+ * key?, count, take and the predicates). 1 when one answered (program code may have run: the caller checks for a pending
+ * unwind), else 0. One call here replaces a lowered branch for each name at every site. */
+int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
+  static const struct { const char *name; int op; } ops[] = {
+      {"+", MRBBC_OP_ADD}, {"-", MRBBC_OP_SUB}, {"*", MRBBC_OP_MUL}, {"/", MRBBC_OP_DIV}, {"==", MRBBC_OP_EQ},
+      {"!=", MRBBC_OP_NEQ}, {"<", MRBBC_OP_LT}, {"<=", MRBBC_OP_LE}, {">", MRBBC_OP_GT}, {">=", MRBBC_OP_GE},
+      {"**", MRBBC_OP_POW}, {"%", MRBBC_OP_MOD}, {"&", MRBBC_OP_AND}, {"|", MRBBC_OP_OR}, {"^", MRBBC_OP_XOR},
+      {"<=>", MRBBC_OP_CMP}, {">>", MRBBC_OP_SHR}};
+  static const struct { const char *name; int which; } str1[] = {
+      {"include?", MRBBC_S_INCLUDE}, {"delete_prefix", MRBBC_S_DEL_PREFIX}, {"delete_suffix", MRBBC_S_DEL_SUFFIX},
+      {"partition", MRBBC_S_PARTITION}, {"rpartition", MRBBC_S_RPARTITION}, {"casecmp", MRBBC_S_CASECMP},
+      {"casecmp?", MRBBC_S_CASECMP_P}, {"equal?", MRBBC_S_EQUAL}, {"getbyte", MRBBC_S_GETBYTE},
+      {"delete_prefix!", MRBBC_S_DEL_PREFIX_BANG}, {"delete_suffix!", MRBBC_S_DEL_SUFFIX_BANG},
+      {"anybits?", MRBBC_S_ANYBITS}, {"allbits?", MRBBC_S_ALLBITS}, {"nobits?", MRBBC_S_NOBITS}};
+  static const struct { const char *name; int which; } acc[] = {
+      {"fetch", MRBBC_A_FETCH}, {"delete", MRBBC_A_DELETE}, {"[]", MRBBC_A_SLICE}, {"drop", MRBBC_A_DROP}};
+  char buf[256];
+  const char *key = name_cstr(name, buf, sizeof buf);
+  size_t t;
+  MV roots[3];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], *recv);
+  rc_fput(&roots[1], *arg);
+  recv = &roots[0];
+  arg = &roots[1];
+  for (t = 0; t < sizeof ops / sizeof ops[0]; t++)
+    if (strcmp(key, ops[t].name) == 0) {
+      mrbbc_binop(ops[t].op, dst, recv, arg);
+      goto done;
+    }
+  for (t = 0; t < sizeof str1 / sizeof str1[0]; t++)
+    if (strcmp(key, str1[t].name) == 0) {
+      mrbbc_str_one(dst, recv, arg, str1[t].which);
+      goto done;
+    }
+  for (t = 0; t < sizeof acc / sizeof acc[0]; t++)
+    if (strcmp(key, acc[t].name) == 0) {
+      mrbbc_acc_fn(dst, recv, arg, 1, acc[t].which);
+      goto done;
+    }
+  if (strcmp(key, "is_a?") == 0 || strcmp(key, "kind_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_IS_A);
+  else if (strcmp(key, "instance_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_INSTANCE_OF);
+  else if (strcmp(key, "respond_to?") == 0) mrbbc_respond_to(dst, recv, arg, arg, 1);
+  else if (strcmp(key, "<<") == 0) mrbbc_append(dst, recv, arg);
+  else if (strcmp(key, "push") == 0 || strcmp(key, "append") == 0) mrbbc_push(dst, recv, arg);
+  else if (strcmp(key, "join") == 0) mrbbc_join(dst, recv, arg);
+  else if (strcmp(key, "key?") == 0 || strcmp(key, "has_key?") == 0 || strcmp(key, "member?") == 0) mrbbc_hash_has_key(dst, recv, arg);
+  else if (strcmp(key, "start_with?") == 0 || strcmp(key, "end_with?") == 0) {
+    MV argv[2];
+    MrbbcGCFrame f2;
+    mrbbc_gc_enter(&f2, argv, 2);
+    rc_fput(&argv[0], *recv);
+    rc_fput(&argv[1], *arg);
+    mrbbc_str_any(dst, argv, 2, key[0] == 's' ? 0 : 1);
+    mrbbc_gc_leave(&f2);
+  }
+  else if (strcmp(key, "count") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_COUNT);
+  else if (strcmp(key, "take") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_TAKE);
+  else if (strcmp(key, "any?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_ANY_P);
+  else if (strcmp(key, "all?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_ALL_P);
+  else if (strcmp(key, "none?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_NONE_P);
+  else {
+    mrbbc_gc_leave(&frame);
+    return 0;
+  }
+done:
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 /* recv.send(name, &blk) of a name known only at run time, on an Array: the iterators of the list below run here, in C, in place
  * of a lowered loop for each name at every site (the build time of a program with many `send(name, *args, &block)`). 1 when the
  * call was answered (a pending break or error included), 0 for another receiver or name. */
+/* sort_by, group_by, min_by and max_by of an Array with a block (mrbbc_enum_named): the keys come from the block, in order, then
+ * the elements are ordered or grouped by them with <=> (mrbbc_binop: a program's <=> runs; nil is CRuby's ArgumentError). The
+ * sort is stable, which CRuby's is not: equal keys keep their order here, where CRuby's order for them is unspecified. */
+static int enum_keyed_cmp(const MV *x, const MV *y) {
+  MV c;
+  mrbbc_binop(MRBBC_OP_CMP, &c, x, y);
+  if (mrbbc_unwinding()) return 0;
+  if (tag_of(&c) == MRBBC_NIL) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "comparison of %s with %s failed", class_name(x), class_name(y));
+    mrbbc_raise("ArgumentError", msg);
+    return 0;
+  }
+  if (tag_of(&c) == MRBBC_FLT) return flt_of(&c) < 0 ? -1 : flt_of(&c) > 0;
+  return tag_of(&c) == MRBBC_INT ? (int_of(&c) < 0 ? -1 : int_of(&c) > 0) : 0;
+}
+
+static void enum_keyed(MV *ret, const MV *recv, const MV *blk, int which) {
+  MV roots[8];
+  MrbbcGCFrame frame;
+  long i, n, *order = NULL, *tmp = NULL, w;
+  mrbbc_gc_enter(&frame, roots, 8);
+  rc_fput(&roots[0], *recv);
+  rc_fput(&roots[1], *blk);
+  mrbbc_ary_new(&roots[2], 0);   /* the keys */
+  rc_fput(&roots[3], nil_value());
+  rc_fput(&roots[4], nil_value());
+  rc_fput(&roots[5], nil_value());
+  rc_fput(&roots[6], nil_value());
+  rc_fput(&roots[7], nil_value());
+  n = ary_of(&roots[0])->len;
+  for (i = 0; i < n && i < ary_of(&roots[0])->len; i++) {
+    rc_fput(&roots[5], ary_of(&roots[0])->items[i]);
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+    if (mrbbc_unwinding()) {
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    mrbbc_ary_push(&roots[2], &roots[3]);
+  }
+  n = ary_of(&roots[2])->len;
+  if (which == 17 || which == 18) {  /* min_by, max_by: the first element with the least (greatest) key */
+    long best = 0;
+    for (i = 1; i < n; i++) {
+      int c = enum_keyed_cmp(&ary_of(&roots[2])->items[i], &ary_of(&roots[2])->items[best]);
+      if (mrbbc_unwinding()) {
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      if (which == 17 ? c < 0 : c > 0) best = i;
+    }
+    rc_fput(ret, n == 0 ? nil_value() : ary_of(&roots[0])->items[best]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  if (which == 16) {  /* group_by: a Hash of key => Array of the elements */
+    mrbbc_hash_new(&roots[6], 0);
+    for (i = 0; i < n; i++) {
+      long at = hash_index(hash_of(&roots[6]), &ary_of(&roots[2])->items[i]);
+      if (at < 0) {
+        mrbbc_ary_new(&roots[7], 0);
+        mrbbc_hash_set(&roots[6], &ary_of(&roots[2])->items[i], &roots[7]);
+        at = hash_index(hash_of(&roots[6]), &ary_of(&roots[2])->items[i]);
+      }
+      mrbbc_ary_push(&hash_of(&roots[6])->vals[at], &ary_of(&roots[0])->items[i]);
+    }
+    rc_fput(ret, roots[6]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  /* sort_by: a merge sort of the indices by key (stable) */
+  order = malloc(sizeof(long) * (size_t)(n + 1));
+  tmp = malloc(sizeof(long) * (size_t)(n + 1));
+  for (i = 0; i < n; i++) order[i] = i;
+  for (w = 1; w < n; w *= 2) {
+    long lo;
+    for (lo = 0; lo < n; lo += 2 * w) {
+      long mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, a = lo, b = mid, k = lo;
+      while (a < mid && b < hi) {
+        int c = enum_keyed_cmp(&ary_of(&roots[2])->items[order[b]], &ary_of(&roots[2])->items[order[a]]);
+        if (mrbbc_unwinding()) {
+          free(order);
+          free(tmp);
+          mrbbc_gc_leave(&frame);
+          return;
+        }
+        tmp[k++] = c < 0 ? order[b++] : order[a++];
+      }
+      while (a < mid) tmp[k++] = order[a++];
+      while (b < hi) tmp[k++] = order[b++];
+    }
+    memcpy(order, tmp, sizeof(long) * (size_t)n);
+  }
+  mrbbc_ary_new(&roots[6], n);
+  for (i = 0; i < n; i++) mrbbc_ary_push(&roots[6], &ary_of(&roots[0])->items[order[i]]);
+  free(order);
+  free(tmp);
+  rc_fput(ret, roots[6]);
+  mrbbc_gc_leave(&frame);
+}
+
 int mrbbc_enum_named(MV *ret, const MV *recv, const MV *name, const MV *blk) {
   static const char *const names[] = {"map", "collect", "each", "select", "filter", "reject", "find", "detect", "any?",
-                                      "all?", "count", "flat_map", "filter_map", "each_with_index", "partition", NULL};
+                                      "all?", "count", "flat_map", "filter_map", "each_with_index", "partition", "sort_by", "group_by", "min_by", "max_by", NULL};
   char buf[64];
   const char *key;
   MV roots[9];
@@ -18667,6 +18853,10 @@ int mrbbc_enum_named(MV *ret, const MV *recv, const MV *name, const MV *blk) {
   for (m = 0; names[m] != NULL; m++)
     if (strcmp(key, names[m]) == 0) which = m;
   if (which < 0) return 0;
+  if (which >= 15) {
+    enum_keyed(ret, recv, blk, which);
+    return 1;
+  }
   /* the names that are the same iterator */
   if (which == 1) which = 0;
   else if (which == 4) which = 3;
@@ -18750,6 +18940,8 @@ int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name) {
   }
   if (code < 0 && strcmp(key, "count") == 0 && (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_HASH || is_set(recv)))
     code = MRBBC_M_SIZE;  /* Enumerable#count with no argument or block */
+  else if (code < 0 && strcmp(key, "count") == 0 && enumobj_value(recv))
+    code = MRBBC_M_COUNT;
   else if (code < 0 && strcmp(key, "clone") == 0)
     code = MRBBC_M_CLONE;
   if (code < 0) {
@@ -18934,7 +19126,98 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc) {
   mrbbc_gc_leave(&frame);
 }
 
-/* Use the linked Enumerator when available. Standalone programs without it still collect eagerly. */
+/* Use the linked Enumerator when available. Without it the Enumerator is the runtime's own object (enumobj_new): it keeps the
+ * receiver, the name and the arguments, and runs the method when something consumes it (mrbbc_enum_each's way, so an each or
+ * map sees $~ of each match of scan and a program method's side effects interleave with the block). */
+static void enumobj_new(MV *dst, MV *argv, long argc) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MClass *cls;
+  long k;
+  mrbbc_gc_enter(&frame, roots, 3);
+  mv_fstore(&roots[0], new_ary_value(argc + 1));
+  for (k = 0; k <= argc; k++) mrbbc_ary_push(&roots[0], &argv[k]);
+  cls = builtin_cls(BC_ENUMERATOR);
+  set_obj(&roots[1], MRBBC_OBJ, obj_new(cls));
+  mrbbc_setiv(&roots[1], "argv", &roots[0]);
+  mv_fstore(&roots[2], nil_value());
+  mrbbc_setiv(&roots[1], "buf", &roots[2]);
+  mv_fstore(&roots[2], int_value(0));
+  mrbbc_setiv(&roots[1], "pos", &roots[2]);
+  mv_fstore(dst, roots[1]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* The Array of the values the enumerator yields, the method run to its end (an Array of several values for a yield of several;
+ * the Array is marked as the Enumerator's several values, as to_enum's always was). e is rooted by the caller. */
+static void enumobj_collect(MV *dst, const MV *e) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 4);
+  mrbbc_getiv(&roots[0], e, "argv");
+  mrbbc_ary_new(&roots[1], 0);
+  mrbbc_block(&roots[2], NULL, -1, &roots[1], NULL, NULL);
+  clo_of(&roots[2])->collect = 1;
+  roots[3] = nil_value();
+  mrbbc_enum_each(&roots[3], ary_of(&roots[0])->items, ary_of(&roots[0])->len - 1, &roots[2]);
+  if (!mrbbc_unwinding()) {
+    if (!clo_of(&roots[2])->collect_single && ary_of(&roots[1])->len > 0) HDR(ptr_of(&roots[1]))->multi = MULTI_VALUES;
+    rc_fput(dst, roots[1]);
+  }
+  mrbbc_gc_leave(&frame);
+}
+
+/* the zero-argument methods of an Enumerator the runtime object answers (each and map are mrbbc_iter's): next steps through the
+ * values (collected at the first call), size is nil and count the number of values, the Enumerable ones of Array's run on them */
+static int enumobj_send0(MV *dst, const MV *recv, int m) {
+  MV roots[4];
+  MrbbcGCFrame frame;
+  if (m == MRBBC_M_SUCC) {
+    long pos;
+    mrbbc_gc_enter(&frame, roots, 4);
+    rc_fput(&roots[0], *recv);
+    mrbbc_getiv(&roots[1], &roots[0], "buf");
+    if (tag_of(&roots[1]) != MRBBC_ARY) {
+      enumobj_collect(&roots[1], &roots[0]);
+      if (mrbbc_unwinding()) {
+        mrbbc_gc_leave(&frame);
+        return 1;
+      }
+      mrbbc_setiv(&roots[0], "buf", &roots[1]);
+    }
+    mrbbc_getiv(&roots[2], &roots[0], "pos");
+    pos = (long)int_of(&roots[2]);
+    if (pos >= ary_of(&roots[1])->len) {
+      mrbbc_gc_leave(&frame);
+      mrbbc_raise("StopIteration", "iteration reached an end");
+      return 1;
+    }
+    roots[3] = int_value(pos + 1);
+    mrbbc_setiv(&roots[0], "pos", &roots[3]);
+    rc_fput(dst, ary_of(&roots[1])->items[pos]);
+    mrbbc_gc_leave(&frame);
+    return 1;
+  }
+  if (m == MRBBC_M_SIZE) {
+    /* to_enum without a size block: the size is nil (count is the number of values) */
+    rc_fput(dst, nil_value());
+    return 1;
+  }
+  if (m != MRBBC_M_TO_A && m != MRBBC_M_COUNT && m != MRBBC_M_FIRST && m != MRBBC_M_MIN && m != MRBBC_M_MAX &&
+      m != MRBBC_M_MINMAX && m != MRBBC_M_SORT && m != MRBBC_M_SUM && m != MRBBC_M_TALLY && m != MRBBC_M_UNIQ)
+    return 0;
+  mrbbc_gc_enter(&frame, roots, 4);
+  rc_fput(&roots[0], *recv);
+  enumobj_collect(&roots[1], &roots[0]);
+  if (!mrbbc_unwinding()) {
+    /* a fresh Array for to_a (the collected one carries the several-values mark of the Enumerator) */
+    mrbbc_send0(&roots[2], &roots[1], m);
+    rc_fput(dst, roots[2]);
+  }
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
   MV roots[3 + 16];
   MrbbcGCFrame frame;
@@ -18957,19 +19240,12 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
   }
   if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
   id = user_method(&argv[0], key, n);
-  if (id < 0) {
+  if (id < 0 && !(argc == 2 && tag_of(&argv[0]) == MRBBC_STR && strcmp(key, "scan") == 0)) {
     char msg[320];
-    snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object)", key);
+    snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object, or a String's scan)", key);
     mrbbc_raise("NotImplementedError", msg);
   }
-  mrbbc_ary_new(&roots[0], 0);
-  mrbbc_block(&roots[1], NULL, -1, &roots[0], NULL, NULL);
-  clo_of(&roots[1])->collect = 1;
-  rc_fput(&roots[3], argv[0]);
-  for (k = 0; k < n; k++) mv_fstore(&roots[4 + k], argv[k + 2]);
-  mrbbc_user_call(id, &roots[2], &roots[3], &roots[1], n);
-  /* every yield gave two or more values: the Enumerator yields them as several (enum_multi_block) */
-  if (!clo_of(&roots[1])->collect_single && ary_of(&roots[0])->len > 0) HDR(ptr_of(&roots[0]))->multi = MULTI_VALUES;
+  enumobj_new(&roots[0], argv, argc);
   rc_fput(ret, roots[0]);
   mrbbc_gc_leave(&frame);
 }
@@ -19779,6 +20055,30 @@ void mrbbc_iter(MV *dst, const MV *recv, const MV *blk, int method) {
                      method == MRBBC_I_EACH_KEY ? "each_key" : method == MRBBC_I_EACH_VALUE ? "each_value" : method == MRBBC_I_EACH_INDEX ? "each_index" :
                      method == MRBBC_I_DETECT ? "detect" : method == MRBBC_I_FIND_ALL ? "find_all" : method == MRBBC_I_TRANSFORM_KEYS ? "transform_keys" :
                      chars ? "each_char" : "each_byte";
+  if (enumobj_value(recv)) {
+    /* an Enumerator of to_enum (enumobj_new): each and map run the method with the block, the other methods run on the values */
+    if (method == MRBBC_I_MAP_BANG || method == MRBBC_I_REJECT_BANG || method == MRBBC_I_EACH_BYTE ||
+        method == MRBBC_I_EACH_CHAR || method == MRBBC_I_EACH_KEY || method == MRBBC_I_EACH_VALUE ||
+        method == MRBBC_I_EACH_INDEX || method == MRBBC_I_TRANSFORM_VALUES || method == MRBBC_I_TRANSFORM_KEYS)
+      no_method(name, recv);
+    if ((method == MRBBC_I_EACH || method == MRBBC_I_MAP) && tag_of(blk) == MRBBC_NIL) {
+      rc_fput(dst, *recv);
+      return;
+    }
+    if ((method == MRBBC_I_EACH || method == MRBBC_I_MAP) && (tag_of(blk) == MRBBC_BLK || tag_of(blk) == MRBBC_SYM)) {
+      MV er[2];
+      MrbbcGCFrame ef;
+      mrbbc_gc_enter(&ef, er, 2);
+      rc_fput(&er[0], *recv);
+      mrbbc_getiv(&er[1], &er[0], "argv");
+      if (method == MRBBC_I_EACH) mrbbc_enum_each(dst, ary_of(&er[1])->items, ary_of(&er[1])->len - 1, blk);
+      else mrbbc_enum_map(dst, ary_of(&er[1])->items, ary_of(&er[1])->len - 1, blk);
+      mrbbc_gc_leave(&ef);
+      return;
+    }
+    SET_AS_ARRAY(recv, 0, mrbbc_iter(dst, set_ary_, blk, method));
+    return;
+  }
   if (is_set(recv)) {
     /* a Set's Enumerable methods run on its elements; map! and reject! change the Set (set_mutate) */
     if (method == MRBBC_I_MAP_BANG || method == MRBBC_I_REJECT_BANG) {
@@ -20142,7 +20442,7 @@ void mrbbc_iter2(MV *dst, const MV *recv, const MV *blk, const MV *extra, int me
     mrbbc_gc_leave(&ifnone_frame);
     return;
   }
-  if (is_set(recv)) {
+  if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_iter2(dst, set_ary_, blk, extra, method));
     return;
   }
@@ -20265,7 +20565,7 @@ void mrbbc_reverse_each(MV *dst, const MV *recv, const MV *blk) {
   MrbbcGCFrame frame;
   long i;
   iter_block_check(blk);
-  if (is_set(recv)) {
+  if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 1, mrbbc_reverse_each(dst, set_ary_, blk));
     return;
   }
@@ -20291,7 +20591,7 @@ void mrbbc_each_with_index(MV *dst, const MV *recv, const MV *blk) {
   MrbbcGCFrame frame;
   long i;
   iter_block_check(blk);
-  if (is_set(recv)) {
+  if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 1, mrbbc_each_with_index(dst, set_ary_, blk));
     return;
   }
@@ -21349,6 +21649,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
     c->key = c->name = "Module";
     c->is_module = 1;
     c->anon = 1;
+    cls_x(c)->anon_id = ++anon_class_seq;
     meth_epoch++;
     c->next = class_registry;
     class_registry = c;
@@ -21365,6 +21666,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   inherit_members(c, sup);
   meth_epoch++;
   c->anon = 1;
+    cls_x(c)->anon_id = ++anon_class_seq;
   /* registered (as a class is, for the name lookups of a raise and a rescue): named by its constant, see mrbbc_setconst */
   c->next = class_registry;
   class_registry = c;
@@ -21397,6 +21699,7 @@ void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclas
     c->key = c->name = "Module";
     c->is_module = 1;
     c->anon = 1;
+    cls_x(c)->anon_id = ++anon_class_seq;
     meth_epoch++;
     c->next = class_registry;
     class_registry = c;
@@ -21473,6 +21776,7 @@ void mrbbc_data_define(MV *dst, const MV *recv) {
   meth_epoch++;
   c->is_data = 1;
   c->anon = 1;
+    cls_x(c)->anon_id = ++anon_class_seq;
   c->next = class_registry;
   class_registry = c;
   set_obj(dst, MRBBC_CLS, c);
@@ -21776,7 +22080,7 @@ void mrbbc_ary_max_blk(MV *dst, const MV *recv, const MV *blk) {
   MV roots[8];
   MrbbcGCFrame frame;
   long i;
-  if (is_set(recv)) {
+  if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_max_blk(dst, set_ary_, blk));
     return;
   }
@@ -21842,7 +22146,7 @@ void mrbbc_ary_sort_by_blk(MV *dst, const MV *recv, const MV *blk) {
   MrbbcGCFrame frame;
   long i, j, n;
   int *idx;
-  if (is_set(recv)) {
+  if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_sort_by_blk(dst, set_ary_, blk));
     return;
   }
@@ -22196,7 +22500,7 @@ void mrbbc_ary_first(MV *dst, const MV *recv, const MV *count) {
     lazy_force(dst, recv, (long)int_of(count), NULL, 0);
     return;
   }
-  if (is_set(recv)) {
+  if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_first(dst, set_ary_, count));
     return;
   }
@@ -22221,7 +22525,7 @@ void mrbbc_ary_last(MV *dst, const MV *recv, const MV *count) {
   MrbbcGCFrame frame;
   int64_t n, i, len;
   if (range_first_last(dst, recv, count, 1)) return;
-  if (is_set(recv)) {
+  if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_last(dst, set_ary_, count));
     return;
   }
@@ -22514,7 +22818,7 @@ void mrbbc_blk_call_blk(MV *dst, MV *argv, long argc, const MV *blk) {
 void mrbbc_any(MV *dst, const MV *recv) {
   long i;
   if (tag_of(recv) == MRBBC_HASH) { mrbbc_set_bool(dst, hash_of(recv)->len > 0); return; }
-  if (is_set(recv)) {
+  if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_any(dst, set_ary_));
     return;
   }
@@ -22539,6 +22843,10 @@ void mrbbc_kernel_array(MV *dst, MV *argv, long argc) {
     case MRBBC_HASH:
     case MRBBC_RANGE: mrbbc_send0(dst, v, MRBBC_M_TO_A); return;
     default: break;
+  }
+  if (enumobj_value(v)) {
+    mrbbc_send0(dst, v, MRBBC_M_TO_A);
+    return;
   }
   if (tag_of(v) == MRBBC_OBJ && (user_method(v, "to_ary", 0) >= 0 || user_method(v, "to_a", 0) >= 0))
     mrbbc_raise("NotImplementedError", "Array() of an object with to_ary or to_a is not lowered yet");
@@ -22686,7 +22994,7 @@ void mrbbc_ary_each_with_index(MV *dst, const MV *recv) {
   MV roots[4];
   MrbbcGCFrame frame;
   long i;
-  if (is_set(recv)) {
+  if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_ary_each_with_index(dst, set_ary_));
     return;
   }
@@ -23027,7 +23335,7 @@ void mrbbc_join(MV *dst, const MV *recv, const MV *sep) {
     }
     return;
   }
-  if (is_set(recv)) {
+  if ((is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_join(dst, set_ary_, sep));
     return;
   }
@@ -23352,6 +23660,7 @@ void mrbbc_struct_new(MV *dst) {
   meth_epoch++;
   c->is_struct = 1;
   c->anon = 1;
+    cls_x(c)->anon_id = ++anon_class_seq;
   set_obj(dst, MRBBC_CLS, c);
 }
 
@@ -30649,7 +30958,7 @@ void mrbbc_send1_more(MV *dst, const MV *recv, const MV *arg, int which) {
 #endif
   char msg[160];
   long i, n;
-  if (is_set(recv) && (which == MRBBC_S1_COUNT || which == MRBBC_S1_TAKE || which == MRBBC_S1_EACH_SLICE)) {
+  if ((is_set(recv) || enumobj_value(recv)) && (which == MRBBC_S1_COUNT || which == MRBBC_S1_TAKE || which == MRBBC_S1_EACH_SLICE)) {
     /* Enumerable's count(x), take(n) and each_slice(n) */
     SET_AS_ARRAY(recv, 0, mrbbc_send1_more(dst, set_ary_, arg, which));
     return;
@@ -31211,6 +31520,10 @@ static void ary_zip(MV *dst, const MV *recv, const MV *args, long nargs, const M
   MrbbcGCFrame frame;
   long i, j, n;
   char msg[160];
+  if (enumobj_value(recv)) {
+    SET_AS_ARRAY(recv, 0, ary_zip(dst, set_ary_, args, nargs, blk));
+    return;
+  }
   if (tag_of(recv) != MRBBC_ARY) no_method("zip", recv);
   for (j = 0; j < nargs; j++) {
     if (tag_of(&args[j]) != MRBBC_ARY && tag_of(&args[j]) != MRBBC_RANGE && tag_of(&args[j]) != MRBBC_HASH && !is_set(&args[j])) {
@@ -32316,6 +32629,36 @@ RT_SHARED void cmp_fail(const MV *a, const MV *b) {
 /* a <=> b for clamp's operands: Integers and Floats with each other, Strings with Strings and Symbols with Symbols (as
  * their <=>); any other pair, or a NaN, is CRuby's failed comparison. */
 static int clamp_cmp(const MV *a, const MV *b) {
+  if (tag_of(a) == MRBBC_OBJ) {
+    /* an object's own <=> (a program method or a native one, as comparable_op reads it): nil is a failed comparison, a Float
+     * or Integer its sign, anything else is compared with 0 */
+    MV roots[3], c, zero = int_value(0);
+    MrbbcGCFrame frame;
+    int id = user_method(a, "<=>", 1), sign;
+    if (id < 0) cmp_fail(a, b);
+    mrbbc_gc_enter(&frame, roots, 3);
+    rc_fput(&roots[0], *a);
+    rc_fput(&roots[1], *b);
+    call_user(&roots[2], id, &roots[0], &roots[1]);
+    if (mrbbc_unwinding()) {
+      mrbbc_gc_leave(&frame);
+      return 0;
+    }
+    c = roots[2];
+    if (tag_of(&c) == MRBBC_NIL) {
+      mrbbc_gc_leave(&frame);
+      cmp_fail(a, b);
+    }
+    if (tag_of(&c) == MRBBC_INT || tag_of(&c) == MRBBC_FLT) {
+      double d = tag_of(&c) == MRBBC_INT ? (double)int_of(&c) : flt_of(&c);
+      sign = d < 0 ? -1 : d > 0;
+    } else {
+      mrbbc_binop(MRBBC_OP_GT, &c, &roots[2], &zero);
+      sign = mrbbc_truthy_ptr(&c) ? 1 : -1;
+    }
+    mrbbc_gc_leave(&frame);
+    return sign;
+  }
   if ((tag_of(a) == MRBBC_INT || tag_of(a) == MRBBC_FLT) && (tag_of(b) == MRBBC_INT || tag_of(b) == MRBBC_FLT)) {
     if (tag_of(a) == MRBBC_INT && tag_of(b) == MRBBC_INT) return int_of(a) < int_of(b) ? -1 : int_of(a) > int_of(b);
     {
@@ -32338,8 +32681,11 @@ static int clamp_cmp(const MV *a, const MV *b) {
 static void core_clamp(MV *dst, const MV *recv, const MV *args, long nargs) {
   MV lo, hi;
   int c;
-  if (tag_of(recv) == MRBBC_OBJ) mrbbc_raise("NotImplementedError", "clamp of an object is not lowered yet");
-  if (tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_FLT && tag_of(recv) != MRBBC_STR &&
+  if (tag_of(recv) == MRBBC_OBJ) {
+    /* Comparable#clamp of an object that includes Comparable (the program's or a native class's) */
+    if (comparable_mod == NULL || !has_ancestor(obj_of(recv)->cls, comparable_mod) || user_method(recv, "<=>", 1) < 0)
+      no_method("clamp", recv);
+  } else if (tag_of(recv) != MRBBC_INT && tag_of(recv) != MRBBC_FLT && tag_of(recv) != MRBBC_STR &&
       tag_of(recv) != MRBBC_SYM)
     no_method("clamp", recv);
   if (nargs == 1) {
@@ -32537,7 +32883,7 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
 #ifdef MRBBC_USED_CORE_MORE
   BUILTIN_USED(MRBBC_USED_CORE_MORE, "mrbbc_core_more", which);
 #endif
-  if (which == MRBBC_CM_REVERSE_EACH && is_set(recv)) {
+  if (which == MRBBC_CM_REVERSE_EACH && (is_set(recv) || enumobj_value(recv))) {
     SET_AS_ARRAY(recv, 0, mrbbc_core_more(dst, set_ary_, blk, args, nargs, which));
     return;
   }
@@ -33597,8 +33943,8 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     mrbbc_gc_leave(&frame);
     return;
   }
-  if (is_set(recv)) {
-    if (which == MRBBC_B_DELETE_IF) {
+  if ((is_set(recv) || enumobj_value(recv))) {
+    if (which == MRBBC_B_DELETE_IF && is_set(recv)) {
       set_mutate(dst, recv, blk, 3, 0);
       return;
     }
@@ -33985,39 +34331,80 @@ void mrbbc_require(MV *dst, const MV *feature) {
  * raises NotImplementedError (CRuby's TypeError for an argument that is not a String; class_eval and module_eval need a class),
  * except for a string with a compiled unit: class_eval and module_eval of a class look the pair (the class's name, the source)
  * up in the program's constant MRBBC_EVAL_UNITS, a Hash of "Class\0source" to a lambda that runs the source's code as a class
- * block of that class (scripts/mrbbc-eval-units.rb makes it from the strings a boot evaluated). The call's value is the lambda's. */
+ * block of that class (scripts/mrbbc-eval-units.rb makes it from the strings a boot evaluated). The call's value is the lambda's.
+ * instance_eval of a class has the key "s:Name"; an anonymous class's key is "#<anon:N>" and its lambda gets the class. */
+/* (the units' key of an anonymous class: the order it was made in, which a boot repeats) */
+static void eval_unit_key(char *out, size_t n, const MClass *c, int singleton) {
+  if (c->anon) snprintf(out, n, "%s#<anon:%ld>", singleton ? "s:" : "", cls_xr(c)->anon_id);
+  else snprintf(out, n, "%s%s", singleton ? "s:" : "", c->name);
+}
+
+/* MRBBC_EVAL_RECORD=FILE (scripts/mrbbc-eval-units.rb discover --interp): a string without a unit is not an error but a line of FILE,
+ * {"kind":"class_eval","class":"Model","anon":0,"code":"..."}, and the call is nil, so the run goes on to the next string. */
+static void eval_record(const char *file, const char *kind, const MClass *c, const MV *src) {
+  FILE *f = fopen(file, "a");
+  const unsigned char *p = (const unsigned char *)str_of(src)->p;
+  long i;
+  if (f == NULL) return;
+  fprintf(f, "{\"kind\":\"%s\",\"class\":", kind);
+  if (c->anon) fprintf(f, "null,\"anon\":%ld,\"code\":\"", cls_xr(c)->anon_id);
+  else fprintf(f, "\"%s\",\"anon\":0,\"code\":\"", c->name);
+  for (i = 0; i < str_of(src)->len; i++) {
+    if (p[i] == '"' || p[i] == '\\') fprintf(f, "\\%c", p[i]);
+    else if (p[i] < 0x20) fprintf(f, "\\u%04x", p[i]);
+    else fputc(p[i], f);
+  }
+  fputs("\"}\n", f);
+  fclose(f);
+}
+
 void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src) {
   char msg[200];
-  if (strcmp(name, "instance_eval") != 0 && strcmp(name, "eval") != 0 && tag_of(recv) != MRBBC_CLS) no_method(name, recv);
+  const int is_instance = strcmp(name, "instance_eval") == 0;
+  if (!is_instance && strcmp(name, "eval") != 0 && tag_of(recv) != MRBBC_CLS) no_method(name, recv);
   if (tag_of(src) != MRBBC_STR) {
     snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(src));
     mrbbc_raise("TypeError", msg);
   }
-  if (tag_of(recv) == MRBBC_CLS && (strcmp(name, "class_eval") == 0 || strcmp(name, "module_eval") == 0)) {
-    MV roots[4], units;
+  /* class_eval, module_eval of a class and instance_eval of a class (its singleton class: the unit runs as obj.instance_eval { }) */
+  if (tag_of(recv) == MRBBC_CLS && strcmp(name, "eval") != 0) {
+    MV roots[5], units = nil_value();
     MrbbcGCFrame frame;
-    const char *cname = cls_of(recv)->name;
-    size_t cn = strlen(cname);
+    char kbuf[64];
+    const char *cname;
+    size_t cn;
     long idx;
+    eval_unit_key(kbuf, sizeof kbuf, cls_of(recv), is_instance);
+    cname = kbuf;
+    cn = strlen(cname);
     if (const_lookup(&units, object_cls(), "MRBBC_EVAL_UNITS") && tag_of(&units) == MRBBC_HASH) {
       char *keybuf = malloc(cn + 1 + (size_t)str_of(src)->len);
       memcpy(keybuf, cname, cn);
       keybuf[cn] = '\0';
       memcpy(keybuf + cn + 1, str_of(src)->p, (size_t)str_of(src)->len);
-      mrbbc_gc_enter(&frame, roots, 4);
+      mrbbc_gc_enter(&frame, roots, 5);
       rc_fput(&roots[0], units);
+      rc_fput(&roots[4], *recv);
       rc_fput(&roots[1], new_str_value(keybuf, (long)(cn + 1 + (size_t)str_of(src)->len)));
       free(keybuf);
       idx = hash_index(hash_of(&roots[0]), &roots[1]);
       if (idx >= 0) {
         rc_fput(&roots[2], hash_of(&roots[0])->vals[idx]);
         rc_fput(&roots[3], nil_value());
-        mrbbc_yield(&roots[3], &roots[2], &roots[3], 0);
+        /* an anonymous class's unit takes the class (its lambda has no constant to name it) */
+        mrbbc_yield(&roots[3], &roots[2], &roots[3], 1); /* (argv is 1-based: the class is roots[4]) */
         if (!mrbbc_unwinding()) rc_fput(dst, roots[3]);
         mrbbc_gc_leave(&frame);
         return;
       }
       mrbbc_gc_leave(&frame);
+    }
+    if (getenv("MRBBC_EVAL_RECORD") != NULL) {
+      eval_record(getenv("MRBBC_EVAL_RECORD"), name, cls_of(recv), src);
+      rc_fput(dst, nil_value());
+      return;
+    }
+    if (tag_of(&units) == MRBBC_HASH) {
       snprintf(msg, sizeof msg, "%s of a String is not supported: a closed world has no eval (no compiled unit of this source for %s)", name, cname);
       mrbbc_raise("NotImplementedError", msg);
     }
@@ -34588,7 +34975,7 @@ static MV enum_elements(const MV *recv, const char *name) {
     lazy_force(&out, recv, -1, NULL, 0);
     return out;
   }
-  if (is_set(recv)) {
+  if (is_set(recv) || enumobj_value(recv)) {
     MV out;
     set_elements(&out, recv);
     return out;
@@ -36852,6 +37239,10 @@ static void set_elements(MV *dst, const MV *set) {
   MV r[2];
   MrbbcGCFrame frame;
   long i;
+  if (enumobj_value(set)) {
+    enumobj_collect(dst, set);
+    return;
+  }
   mrbbc_gc_enter(&frame, r, 2);
   rc_fput(&r[0], *set);
   rc_fput(&r[1], new_ary_value(set_table(&r[0])->len));

@@ -1,0 +1,1 @@
+mrbbc: Comparable serves a native `<=>` (a C extension class such as Date) like a program's: `<` `<=` `>` `>=` `==`, `between?` and the new `clamp` of an object (min/max, a Range, a Float or nil `<=>`) work; the Date test's Comparable stand-in is gone.

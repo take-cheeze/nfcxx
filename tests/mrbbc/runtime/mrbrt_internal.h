@@ -514,6 +514,9 @@ typedef struct MClassX {
    * is the first in the method lookup, before the class's own methods, as Ruby's ancestors have it) */
   struct MClass **pres;
   long npre;
+  /* the order an anonymous class or module was made in (1, 2, ...): its key in MRBBC_EVAL_UNITS. Here, not in MClass: that is
+   * held to a 64-byte pool class on a 32-bit target (mrbbc_small_class in mrbrt.c) and only anonymous classes have one. */
+  long anon_id;
 } MClassX;
 
 typedef struct MClass {
@@ -583,7 +586,7 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_SET, BC_MUTEX, BC_MONITOR, BC_MONITOR_MIXIN, BC_THREAD_ERROR,
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
        BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
-       BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE, BC_RATIONAL,
+       BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE, BC_RATIONAL, BC_ENUMERATOR,
        BC_SYSTEM_EXIT, BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
