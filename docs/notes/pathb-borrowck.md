@@ -2011,7 +2011,19 @@ over `this` it is closed by two refusals: a function that would return such a cl
 returned closure's exclusive loan on the object gave for a const read, a second closure or a write (which `mk(A&)` returning a `[&a]` closure also
 gives on main: a returned closure's loan kind is not derived from its call operators). And a function that has a closure over this, or a
 `std::function`, among its locals refuses a call of `free`, `operator delete` or a deleting destructor, so `delete this` with such a closure
-live is refused (`this_delete_this_refused.cpp`). A closure made and used inside one member function (the shape that remains) cannot be
+live is refused (`this_delete_this_refused.cpp`).
+
+**A callee that frees the object** (`this_callee_*_refused.cpp`). The refusal above was local to the frame. A frame that holds a closure over this (or a
+`std::function`, which may hold one) also refuses every call of a function that *may free or destroy an object* (`MayFree`, computed once per
+module from the call graph): a first-party function whose body calls `free`, `operator delete`, a destructor, makes an indirect call, or calls
+a function that may (propagated to its callers, so `go -> mid -> die` is found), and a library function (a (system) function or a declaration
+without a body) that is one of the members that free or move (`reset`, `clear`, `erase`, `pop_back`, `push_back`, `emplace*`, `insert`, `resize`,
+`assign`, `swap`, `operator=`, a destructor) of a class the program names: a name token that is the class of a first-party member function
+(`unique_ptr<A>::reset`, `vector<unique_ptr<A>>::clear`, `vector<A>::push_back`). A call of the same members on `unique_ptr<int>` or `vector<int>`
+is not refused, and the in-frame idioms of this section (algorithms, a member vector grown beside a closure, a local `unique_ptr<int>`)
+stay accepted. This is deliberately coarse: a function that holds such a closure and also calls a helper that deletes some other object is
+refused too, and so is one that destroys a local object of a class with a destructor. Not covered: an explicit destructor call of a class whose destructor is
+trivial (no call is emitted, nothing is freed), and an object freed through a global owner by a callee the module cannot see. A closure made and used inside one member function (the shape that remains) cannot be
 outlived by anything but the object's own destruction inside that function or a callee that deletes it, the latter being the plain-reference gap.
 
 **Not covered, still refused.** The common first-party shape `S->def_command("x", [this](Call& c) { ... })` hands the closure to a function that

@@ -1034,6 +1034,133 @@ RETURNS_DESTINATION = %w[memcpy memmove memset].freeze
 # the driver. Reading one is not a hidden effect, so a closed summary may read it through a call argument that names it.
 BORROW_RODATA = {}
 
+# Which functions may free or destroy an object, for the frames that hold a closure over this (LocalLifetime#this_closure_frame?): a callee
+# could delete the object the closure refers to, which no loan states. A first-party function may free when its body calls free,
+# operator delete, a deleting or explicit destructor, makes an indirect call, or calls a function that may free (propagated over the call
+# graph of the module). A library function (a body-less declaration or a (system) one) is judged by its name alone: it may free when it is
+# a member that frees or moves (reset, clear, erase, push_back, assign, operator=, a destructor, ...) of a class that the program names
+# (a token of a first-party function's name that no library function's name has), as unique_ptr<A>::reset or vector<A>::push_back.
+module MayFree
+  FREEING = %w[reset clear erase pop_back pop_front push_back emplace_back emplace insert resize reserve assign shrink_to_fit swap
+               push_front emplace_front _M_erase _M_realloc_insert _M_default_append _M_fill_insert _M_range_insert _M_assign_aux].freeze
+  @may = {}
+  @user = {}
+
+  def self.tokens(name)
+    out = []
+    i = 0
+    while i < name.length
+      if (m = name[i..].match(/\A(?:[ST][0-9A-Z]*_|L[a-z]n?[0-9]+E)/))
+        i += m[0].length
+      elsif name[i] =~ /[1-9]/
+        j = i
+        j += 1 while j < name.length && name[j] =~ /[0-9]/
+        n = name[i...j].to_i
+        t = name[j, n]
+        out << t if t && t.length >= 1 && t =~ /\A[A-Za-z_]\w*\z/
+        i = j + n
+      else
+        i += 1
+      end
+    end
+    out
+  end
+
+  # The class and namespace names of a first-party member function's name (_ZN1A2goEv: A; a constructor, destructor or operator keeps
+  # its class), not the member's own name.
+  def self.scope_tokens(name)
+    m = name.match(/\A_ZZ?N[KVR]*/)
+    return [] unless m
+    i = m[0].length
+    out = []
+    while name[i] =~ /[1-9]/
+      j = i
+      j += 1 while name[j] =~ /[0-9]/
+      n = name[i...j].to_i
+      out << name[j, n]
+      i = j + n
+    end
+    out.pop if name[i] == 'E' && !out.empty?
+    out.select { |t| t && t.length >= 1 && t =~ /\A[A-Za-z_]\w*\z/ }
+  end
+
+  def self.name_frees?(n)
+    n == 'free' || n == 'realloc' || n =~ /\A_Zd[la]Pv/ || n =~ /D[012]Ev\z/ && !n.start_with?('_ZNSt') && !n.start_with?('_ZNKSt')
+  end
+
+  def self.library_frees?(n)
+    return true if n == 'free' || n == 'realloc' || n =~ /\A_Zd[la]Pv/
+    toks = tokens(n)
+    freeing = n =~ /D[012]Ev\z/ || n =~ /E(aS|pL)[A-Z]/ || toks.any? { |t| FREEING.include?(t) }
+    freeing && toks.any? { |t| @user[t] }
+  end
+
+  def self.walk(x, calls)
+    return unless x.is_a?(Array)
+    if x[0] == 'call'
+      if x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
+        calls << x[2].name
+      elsif x.length >= 3
+        calls << :indirect
+      end
+    elsif x[0] == 'call-borrow' && x.length >= 5 && x[4].is_a?(IRSym)
+      calls << x[4].name
+    end
+    x.each { |y| walk(y, calls) }
+  end
+
+  def self.build(forms, system_names)
+    @may = {}
+    @user = {}
+    first = []
+    graph = {}
+    forms.each do |f|
+      next unless f.is_a?(Array) && f[0] == 'function' && f[1].is_a?(IRStr)
+      n = bname(f[1])
+      unless system_names[n]
+        first << n
+        calls = []
+        walk(f, calls)
+        graph[n] = calls.uniq
+      end
+    end
+    first.each { |n| scope_tokens(n).each { |t| @user[t] = true } }
+    callers = Hash.new { |h, k| h[k] = [] }
+    work = []
+    graph.each do |n, calls|
+      hit = false
+      calls.each do |c|
+        if c == :indirect
+          hit = true
+        elsif graph.key?(c)
+          callers[c] << n
+          hit = true if c =~ /D[012]Ev\z/
+        else
+          hit = true if name_frees?(c) || library_frees?(c)
+        end
+      end
+      if hit
+        @may[n] = true
+        work << n
+      end
+    end
+    until work.empty?
+      c = work.pop
+      callers[c].each do |p|
+        next if @may[p]
+        @may[p] = true
+        work << p
+      end
+    end
+  end
+
+  def self.call?(n)
+    return true if @may[n]
+    return false if @may.key?(n)
+    name_frees?(n) || library_frees?(n)
+  end
+end
+
 class LocalLifetime
   attr_reader :errors
 
@@ -4044,8 +4171,8 @@ class LocalLifetime
     return eh if eh
     summary = @call_effects.lookup(x[2].name)
     raise BorrowRefused, 'calls require lifetime/effect contracts' unless summary
-    if x[2].name =~ /\A(free\z|_Zd[la]Pv|_ZN.*D0Ev\z)/ && this_closure_frame?
-      raise BorrowRefused, 'an object is freed in a function that holds a closure over this (a std::function or a closure with the captured this), which could outlive it'
+    if this_closure_frame? && MayFree.call?(x[2].name)
+      raise BorrowRefused, 'a function that holds a closure over this (or a std::function) calls something that may free or destroy an object'
     end
     if summary[:throws] && x[2].name != @name
       # Unwinding out of this function is not a path: the runtime runs the destructors of its frames (the same
@@ -7181,6 +7308,7 @@ def main(argv)
     entry = call_effects.entries[bname(f[1])]
     trusted[bname(f[1])] = true if entry && entry[:declared]
   end
+  MayFree.build(forms, SYSTEM_FUNCTIONS)
   functions = emitted_only ? emitted_functions(forms, trusted) : forms.select { |f| bh(f) == 'function' }
   functions = functions.reject { |f| f[1].is_a?(IRStr) && trusted.key?(bname(f[1])) }
   # Virtual calls whose class is known or closed (Devirtualizer) become calls of a symbol with a summary.
