@@ -423,6 +423,7 @@ void mrbbc_enum_map(MV *ret, MV *argv, long argc, const MV *blk);
 int mrbbc_mm_wanted(const MV *recv, const char *name);
 /* send(name, ...) of a name known only at run time (no program method of it): 1 when the runtime's tables answered */
 int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name);
+int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg);
 int mrbbc_enum_named(MV *ret, const MV *recv, const MV *name, const MV *blk);
 int mrbbc_is_nil_value(const MV *v);
 /* Method#arity, owner and receiver, and to_proc (a Method or a Proc itself). */

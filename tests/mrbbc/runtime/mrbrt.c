@@ -18646,12 +18646,187 @@ static int zero_builtin_code(const char *name, int *which) {
   return -1;
 }
 
+/* recv.send(name, arg) of a name known only at run time (and no program method of it): the one-argument builtins of the
+ * families below answer by name, each through the runtime function the lowering calls for it (the operators, is_a? and the
+ * rest of the reflection, the String builtins of mrbbc_str_one, the accessors, push and <<, join, start_with? and end_with?,
+ * key?, count, take and the predicates). 1 when one answered (program code may have run: the caller checks for a pending
+ * unwind), else 0. One call here replaces a lowered branch for each name at every site. */
+int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
+  static const struct { const char *name; int op; } ops[] = {
+      {"+", MRBBC_OP_ADD}, {"-", MRBBC_OP_SUB}, {"*", MRBBC_OP_MUL}, {"/", MRBBC_OP_DIV}, {"==", MRBBC_OP_EQ},
+      {"!=", MRBBC_OP_NEQ}, {"<", MRBBC_OP_LT}, {"<=", MRBBC_OP_LE}, {">", MRBBC_OP_GT}, {">=", MRBBC_OP_GE},
+      {"**", MRBBC_OP_POW}, {"%", MRBBC_OP_MOD}, {"&", MRBBC_OP_AND}, {"|", MRBBC_OP_OR}, {"^", MRBBC_OP_XOR},
+      {"<=>", MRBBC_OP_CMP}, {">>", MRBBC_OP_SHR}};
+  static const struct { const char *name; int which; } str1[] = {
+      {"include?", MRBBC_S_INCLUDE}, {"delete_prefix", MRBBC_S_DEL_PREFIX}, {"delete_suffix", MRBBC_S_DEL_SUFFIX},
+      {"partition", MRBBC_S_PARTITION}, {"rpartition", MRBBC_S_RPARTITION}, {"casecmp", MRBBC_S_CASECMP},
+      {"casecmp?", MRBBC_S_CASECMP_P}, {"equal?", MRBBC_S_EQUAL}, {"getbyte", MRBBC_S_GETBYTE},
+      {"delete_prefix!", MRBBC_S_DEL_PREFIX_BANG}, {"delete_suffix!", MRBBC_S_DEL_SUFFIX_BANG},
+      {"anybits?", MRBBC_S_ANYBITS}, {"allbits?", MRBBC_S_ALLBITS}, {"nobits?", MRBBC_S_NOBITS}};
+  static const struct { const char *name; int which; } acc[] = {
+      {"fetch", MRBBC_A_FETCH}, {"delete", MRBBC_A_DELETE}, {"[]", MRBBC_A_SLICE}, {"drop", MRBBC_A_DROP}};
+  char buf[256];
+  const char *key = name_cstr(name, buf, sizeof buf);
+  size_t t;
+  MV roots[3];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], *recv);
+  rc_fput(&roots[1], *arg);
+  recv = &roots[0];
+  arg = &roots[1];
+  for (t = 0; t < sizeof ops / sizeof ops[0]; t++)
+    if (strcmp(key, ops[t].name) == 0) {
+      mrbbc_binop(ops[t].op, dst, recv, arg);
+      goto done;
+    }
+  for (t = 0; t < sizeof str1 / sizeof str1[0]; t++)
+    if (strcmp(key, str1[t].name) == 0) {
+      mrbbc_str_one(dst, recv, arg, str1[t].which);
+      goto done;
+    }
+  for (t = 0; t < sizeof acc / sizeof acc[0]; t++)
+    if (strcmp(key, acc[t].name) == 0) {
+      mrbbc_acc_fn(dst, recv, arg, 1, acc[t].which);
+      goto done;
+    }
+  if (strcmp(key, "is_a?") == 0 || strcmp(key, "kind_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_IS_A);
+  else if (strcmp(key, "instance_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_INSTANCE_OF);
+  else if (strcmp(key, "respond_to?") == 0) mrbbc_respond_to(dst, recv, arg, arg, 1);
+  else if (strcmp(key, "<<") == 0) mrbbc_append(dst, recv, arg);
+  else if (strcmp(key, "push") == 0 || strcmp(key, "append") == 0) mrbbc_push(dst, recv, arg);
+  else if (strcmp(key, "join") == 0) mrbbc_join(dst, recv, arg);
+  else if (strcmp(key, "key?") == 0 || strcmp(key, "has_key?") == 0 || strcmp(key, "member?") == 0) mrbbc_hash_has_key(dst, recv, arg);
+  else if (strcmp(key, "start_with?") == 0 || strcmp(key, "end_with?") == 0) {
+    MV argv[2];
+    MrbbcGCFrame f2;
+    mrbbc_gc_enter(&f2, argv, 2);
+    rc_fput(&argv[0], *recv);
+    rc_fput(&argv[1], *arg);
+    mrbbc_str_any(dst, argv, 2, key[0] == 's' ? 0 : 1);
+    mrbbc_gc_leave(&f2);
+  }
+  else if (strcmp(key, "count") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_COUNT);
+  else if (strcmp(key, "take") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_TAKE);
+  else if (strcmp(key, "any?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_ANY_P);
+  else if (strcmp(key, "all?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_ALL_P);
+  else if (strcmp(key, "none?") == 0) mrbbc_send1_more(dst, recv, arg, MRBBC_S1_NONE_P);
+  else {
+    mrbbc_gc_leave(&frame);
+    return 0;
+  }
+done:
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 /* recv.send(name, &blk) of a name known only at run time, on an Array: the iterators of the list below run here, in C, in place
  * of a lowered loop for each name at every site (the build time of a program with many `send(name, *args, &block)`). 1 when the
  * call was answered (a pending break or error included), 0 for another receiver or name. */
+/* sort_by, group_by, min_by and max_by of an Array with a block (mrbbc_enum_named): the keys come from the block, in order, then
+ * the elements are ordered or grouped by them with <=> (mrbbc_binop: a program's <=> runs; nil is CRuby's ArgumentError). The
+ * sort is stable, which CRuby's is not: equal keys keep their order here, where CRuby's order for them is unspecified. */
+static int enum_keyed_cmp(const MV *x, const MV *y) {
+  MV c;
+  mrbbc_binop(MRBBC_OP_CMP, &c, x, y);
+  if (mrbbc_unwinding()) return 0;
+  if (tag_of(&c) == MRBBC_NIL) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "comparison of %s with %s failed", class_name(x), class_name(y));
+    mrbbc_raise("ArgumentError", msg);
+    return 0;
+  }
+  if (tag_of(&c) == MRBBC_FLT) return flt_of(&c) < 0 ? -1 : flt_of(&c) > 0;
+  return tag_of(&c) == MRBBC_INT ? (int_of(&c) < 0 ? -1 : int_of(&c) > 0) : 0;
+}
+
+static void enum_keyed(MV *ret, const MV *recv, const MV *blk, int which) {
+  MV roots[8];
+  MrbbcGCFrame frame;
+  long i, n, *order = NULL, *tmp = NULL, w;
+  mrbbc_gc_enter(&frame, roots, 8);
+  rc_fput(&roots[0], *recv);
+  rc_fput(&roots[1], *blk);
+  mrbbc_ary_new(&roots[2], 0);   /* the keys */
+  rc_fput(&roots[3], nil_value());
+  rc_fput(&roots[4], nil_value());
+  rc_fput(&roots[5], nil_value());
+  rc_fput(&roots[6], nil_value());
+  rc_fput(&roots[7], nil_value());
+  n = ary_of(&roots[0])->len;
+  for (i = 0; i < n && i < ary_of(&roots[0])->len; i++) {
+    rc_fput(&roots[5], ary_of(&roots[0])->items[i]);
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], 1);
+    if (mrbbc_unwinding()) {
+      mrbbc_gc_leave(&frame);
+      return;
+    }
+    mrbbc_ary_push(&roots[2], &roots[3]);
+  }
+  n = ary_of(&roots[2])->len;
+  if (which == 17 || which == 18) {  /* min_by, max_by: the first element with the least (greatest) key */
+    long best = 0;
+    for (i = 1; i < n; i++) {
+      int c = enum_keyed_cmp(&ary_of(&roots[2])->items[i], &ary_of(&roots[2])->items[best]);
+      if (mrbbc_unwinding()) {
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      if (which == 17 ? c < 0 : c > 0) best = i;
+    }
+    rc_fput(ret, n == 0 ? nil_value() : ary_of(&roots[0])->items[best]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  if (which == 16) {  /* group_by: a Hash of key => Array of the elements */
+    mrbbc_hash_new(&roots[6], 0);
+    for (i = 0; i < n; i++) {
+      long at = hash_index(hash_of(&roots[6]), &ary_of(&roots[2])->items[i]);
+      if (at < 0) {
+        mrbbc_ary_new(&roots[7], 0);
+        mrbbc_hash_set(&roots[6], &ary_of(&roots[2])->items[i], &roots[7]);
+        at = hash_index(hash_of(&roots[6]), &ary_of(&roots[2])->items[i]);
+      }
+      mrbbc_ary_push(&hash_of(&roots[6])->vals[at], &ary_of(&roots[0])->items[i]);
+    }
+    rc_fput(ret, roots[6]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  /* sort_by: a merge sort of the indices by key (stable) */
+  order = malloc(sizeof(long) * (size_t)(n + 1));
+  tmp = malloc(sizeof(long) * (size_t)(n + 1));
+  for (i = 0; i < n; i++) order[i] = i;
+  for (w = 1; w < n; w *= 2) {
+    long lo;
+    for (lo = 0; lo < n; lo += 2 * w) {
+      long mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n, a = lo, b = mid, k = lo;
+      while (a < mid && b < hi) {
+        int c = enum_keyed_cmp(&ary_of(&roots[2])->items[order[b]], &ary_of(&roots[2])->items[order[a]]);
+        if (mrbbc_unwinding()) {
+          free(order);
+          free(tmp);
+          mrbbc_gc_leave(&frame);
+          return;
+        }
+        tmp[k++] = c < 0 ? order[b++] : order[a++];
+      }
+      while (a < mid) tmp[k++] = order[a++];
+      while (b < hi) tmp[k++] = order[b++];
+    }
+    memcpy(order, tmp, sizeof(long) * (size_t)n);
+  }
+  mrbbc_ary_new(&roots[6], n);
+  for (i = 0; i < n; i++) mrbbc_ary_push(&roots[6], &ary_of(&roots[0])->items[order[i]]);
+  free(order);
+  free(tmp);
+  rc_fput(ret, roots[6]);
+  mrbbc_gc_leave(&frame);
+}
+
 int mrbbc_enum_named(MV *ret, const MV *recv, const MV *name, const MV *blk) {
   static const char *const names[] = {"map", "collect", "each", "select", "filter", "reject", "find", "detect", "any?",
-                                      "all?", "count", "flat_map", "filter_map", "each_with_index", "partition", NULL};
+                                      "all?", "count", "flat_map", "filter_map", "each_with_index", "partition", "sort_by", "group_by", "min_by", "max_by", NULL};
   char buf[64];
   const char *key;
   MV roots[9];
@@ -18663,6 +18838,10 @@ int mrbbc_enum_named(MV *ret, const MV *recv, const MV *name, const MV *blk) {
   for (m = 0; names[m] != NULL; m++)
     if (strcmp(key, names[m]) == 0) which = m;
   if (which < 0) return 0;
+  if (which >= 15) {
+    enum_keyed(ret, recv, blk, which);
+    return 1;
+  }
   /* the names that are the same iterator */
   if (which == 1) which = 0;
   else if (which == 4) which = 3;

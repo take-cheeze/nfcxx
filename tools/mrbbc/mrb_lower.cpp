@@ -10783,27 +10783,18 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
         c.line(") (else");
         ++open;
       }
-      for (unsigned argc = 1; argc <= 1; ++argc) {
-        const std::string is = c.fresh();
-        c.line("(let " + is + " bool (eq long " + cnt + " (const long " + num(argc) + ")))");
+      // one argument: the runtime's by-name table of the one-argument builtins answers (mrbbc_send1_dyn); it may run the
+      // program's code (an operator, a to_s), so the unwind check follows it
+      {
+        const std::string is = c.fresh(), ok = c.fresh(), no = c.fresh();
+        c.line("(let " + is + " bool (eq long " + cnt + " (const long 1)))");
         c.line("(if " + is + " (then");
-        std::size_t inner = 0;
-        for (const char *b : {"to_s", "size", "length", "inspect", "class", "frozen?", "freeze", "nil?", "empty?", "first", "last",
-                              "==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "<<", "is_a?", "kind_of?", "instance_of?",
-                              "respond_to?", "equal?", "include?", "[]", "key?", "fetch", "delete", "join", "index", "take", "drop", "push",
-                              "start_with?", "end_with?", "key", "dig", "count", "any?", "all?", "none?"}) {
-          if (!lowered_builtin(b, argc)) continue;
-          const std::string t = c.fresh(), h = c.fresh();
-          c.line("(let " + t + " int (call int &\"mrbbc_name_is\" $\"" + slot + "\" @\"" + symbol_data(sh, b) + "\"))");
-          c.line("(let " + h + " bool (eq int " + t + " (const int 1)))");
-          c.line("(if " + h + " (then");
-          // the builtin's own path: a program method of the name on this receiver was not found above, so the builtin runs
-          lower_send(c, sh, in, b, a, argc, 0, false, mode, c.uniq());
-          c.line(") (else");
-          ++inner;
-        }
+        c.line("(let " + ok + " int (call int &\"mrbbc_send1_dyn\" " + c.reg(a) + " " + c.reg(a) + " $\"" + slot + "\" " + c.reg(a + 1) + "))");
+        emit_unwind_check(c);
+        c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
+        c.line("(if " + no + " (then");
         c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
-        for (std::size_t i = 0; i < inner; ++i) c.line("))");
+        c.line("))");
         c.line(") (else");
         ++open;
       }

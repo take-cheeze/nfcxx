@@ -225,31 +225,11 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
 ## Build time of the dynamic-name paths
 
 A dynamic-name `send` or a `method_missing` guard used to lower a branch per builtin name at every site (about 1,650 IR lines a
-site; 41 sites took 4.3 s to build, 0.85 s with none). Name tables in the runtime replace those branches (`mrbbc_send_zero_dyn`,
-`mrbbc_enum_named`): 41 sites now take 3.2 s. Still lowered per site: the names of one argument (`include?`, `key?`, `fetch`,
-`[]`, `is_a?`, the comparison operators, ...), because their builtins have no one runtime entry point to table. The next step
-is that table (an operator code, a reflection code, or a `mrbbc_send1_more` code for each name), after which a site is one call.
-
-## String eval from compiled units (prototype)
-
-A closed program compiles no code at run time, but the strings a boot gives `class_eval` and `module_eval` are fixed templates
-with interpolated names (ActiveRecord's association builders, ActiveSupport's code generator). The prototype compiles those
-strings ahead of time and has `class_eval(String)` look them up.
-
-```
-bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb                      # accessors, nested, miss: 19 checks
-ruby scripts/mrbbc-eval-units.rb discover program.rb -o units.json     # run under CRuby, record (class, source)
-ruby scripts/mrbbc-eval-units.rb generate units.json -o units.rb       # MRBBC_EVAL_UNITS: "Class\0source" => lambda
-# compile units.rb before program.rb
-```
-
-- `generate` writes each source as a class block of its class (`Model.class_eval { def a; end }`). The lowering sees the defs
-  as the program's own, so calls of methods that only exist after the eval (`m.name = ...`) lower, which they could not before.
-- `class_eval`, `module_eval` of a String (with `file`, `line` too) look the pair (class name, source) up in
-  `MRBBC_EVAL_UNITS` (`mrbbc_eval_string`) and run the lambda; the call's value is the block's. A source with no unit is the old
-  `NotImplementedError`, with a note naming the class when the table exists.
-- Not yet: the discovery runs the program under CRuby (not in the build-time interpreter `nfcast-rb`), so it needs the program
-  to run there; an anonymous class has no name to key on; `instance_eval` and `eval` of a String, a source that reads the
-  caller's locals or its own file and line, and a source made after the boot are not units; a unit is found by exact text, so a
-  boot that makes different strings from run to run misses.
-
+site; 41 sites took 4.3 s to build, 0.85 s with none). Name tables in the runtime replace those branches: the zero-argument
+names (`mrbbc_send_zero_dyn`), the one-argument names (`mrbbc_send1_dyn`: operators, reflection, the String and Array builtins
+of `mrbbc_str_one`, accessors, `push`, `<<`, `join`, `start_with?`, `key?`, `count`, `take` and the predicates, each through the
+runtime function the lowering calls for it) and an Array's iterators (`mrbbc_enum_named`: `map`, `each`, `select`, `reject`,
+`find`, `any?`, `all?`, `count`, `flat_map`, `filter_map`, `partition`, `each_with_index`, `sort_by`, `group_by`, `min_by`,
+`max_by`). 41 sites: 70,859 IR lines and 4.3 s before, 9,249 lines and 1.6 s now. Still lowered per site: a Hash's, Range's and
+Set's `map`, `each`, `select` and `reject` with a block (four branches). `sort_by` is stable here; CRuby's is not (its order for
+equal keys is unspecified).
