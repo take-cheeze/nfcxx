@@ -670,3 +670,33 @@ What they call outside themselves comes from `site_more_fixtures.rb`:
 the program defines on a core class or on Object (`reject(&:blank?)` on Strings) (`lower/sym_proc_core_reopen.rb`).
 
 Errors whose message differs between mruby and CRuby (calling a private method, a missing keyword) print only their class.
+
+## Whole files with a TSort, a Date and a Mail stand-in: the rate-limiter stack, the email validator and two more
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_rt.rb` compiles the pinned `lib/request_tracker/rate_limiters/stack.rb`,
+`validators/email_address_validator.rb`, `site_settings/dependency_graph.rb` and `json_api_kit/api_version.rb` whole and
+unchanged. What they call outside themselves comes from `rt_fixtures.rb`. The CRuby reference loads the real `tsort` and
+`date` first; the native build gets a Tarjan `TSort` and a civil-date `Date` instead, so the same files meet two
+implementations and must print the same bytes:
+
+- `TSort` (`tsort`, `strongly_connected_components`, `Cyclic`) and `Date` (`iso8601`, ordering, `hash`, `Date::Error`),
+  with a `future?` against a fixed today (2026-12-18) on both sides.
+- `Mail::Address#decoded` and its parse errors, and `JsonApiKit::BadRequest`.
+
+`rt_entry.rb` runs three groups:
+
+- stack: `Stack` appends, prepends and inserts around a limiter, `include?`, `active_rate_limiter` over request and cookie,
+  the `RuntimeError` of an unknown anchor, and `method_missing` refusing a name the Array does not answer.
+- email: `EmailAddressValidator.valid_value?` on 16 inputs (local part and domain at their limits, an encoded word, a
+  decoder that answers nil or raises, nil and an Integer) and its two regexps.
+- settings: `DependencyGraph` order, `dependents`, `reverse_dependencies` (also a scalar and a nil dependency),
+  `change_behavior`, the `CircularDependency` message for a three-cycle; and `ApiVersion` parsing, ordering, `eql?`, `hash`,
+  `between?`, `<=>` with a non-version, the seven `NotADate` inputs and the messages of its error classes.
+
+The Ruby 3.3 reference prints a Hash as `{"a"=>1}` and mrbbc as `{"a" => 1}`, so the entry prints Hashes through `to_a`.
+
+`Stack` forwards other names to its Array through `method_missing`. Only a name that is not a builtin reaches it natively:
+`stack.size` or `stack.map` is a NoMethodError in the native build (a builtin of the name never looks for `method_missing`),
+so the entry does not call them. `PlaintextMentions` is not here: it scans with `to_enum(:scan, re).map { Regexp.last_match }`,
+which needs an Enumerator over `scan` whose block sees `$~` of each match.
+

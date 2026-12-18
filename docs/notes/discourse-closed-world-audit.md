@@ -157,6 +157,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_json_api_kit_more.rb` | 20 more of `json_api_kit/**/*.rb`: the error classes, `Request::Invalid`, `ParameterName`, `Fieldsets` and `Fieldset`, `Anchoring`, `Linkage`, `RelationshipPaths::Step`, `Pagination::Profile`, `RemovedFilters` and `RemovedSorts`, `Declarations::Readable`, `RecordUrl` and `Urls` (with Request/MediaType/Url fixtures; a Ruby 3.4 reference) |
 | `mrbbc_discourse_app_more.rb` | `i18n/backend/fallback_locale_list.rb`, `middleware/enforce_hostname.rb`, `middleware/track_view_session_id_injector.rb`, `compression/pipeline.rb`, `site_settings/hidden_provider.rb`, `discourse_mcp/output_schema.rb`, `onebox/mixins/github_body.rb`, `group_lookup.rb`, `nested_replies/ancestor_walker.rb`, `disk_space.rb`, `guardian/ensure_magic.rb`, `pbkdf2.rb` (with Rack/Discourse/Group/DB/OpenSSL fixtures) |
 | `mrbbc_discourse_site_more.rb` | `json_api_kit/request/collection.rb`, `request/individual.rb`, `request/family/other.rb`, the five `request/contract/*` and five `request/input/*` subclasses, `json_api_kit/declarations/relationship/to_one.rb`, `json_api_kit/default_sorts.rb`, `discourse_id.rb`, `discourse_lograge.rb`, `tag_localization_creator.rb`, `vendored_assets.rb`, `flag_query.rb`, `smtp_provider_overrides.rb`, `dsa/appeal_instructions.rb`, `markdown_endpoint/vary_middleware.rb`, `sidekiq/suppress_user_email_errors.rb`, `gc_stat_instrumenter.rb`, `request_tracker/rate_limiters/user.rb` (with Contract/Input/SiteSetting/Guardian/Jobs/GC fixtures) |
+| `mrbbc_discourse_rt.rb` | `request_tracker/rate_limiters/stack.rb`, `validators/email_address_validator.rb`, `site_settings/dependency_graph.rb`, `json_api_kit/api_version.rb` (with TSort, Date, Mail and BadRequest stand-ins; the reference uses the real `tsort` and `date`) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -193,3 +194,18 @@ the program, and the lowerer does not track which class a call's self belongs to
   on self also lowers when undefined (including in `--module` mode).
 - Remaining: cross-file dynamic method-return lists (such as `Discourse.filters`) and general expression superclasses
   beyond `Struct.new` / `Data.define`.
+
+## Gaps the whole-file tests found
+
+Runtime and lowering gaps met while compiling whole files. Fixed ones are listed so the next batch does not look for them.
+
+- Fixed: `Comparable` is a module of the runtime. A class that includes it and defines `<=>` gets `<`, `<=`, `>`, `>=` and `==`
+  (a `<=>` of nil is `false` for `==` and CRuby's `comparison of A with B failed` for the relations; `between?` already
+  used the operators). `JsonApiKit::ApiVersion` includes it.
+- Fixed: `prepend` and `unshift` on an Array when the program defines a `prepend` or `unshift` of its own (`Stack#prepend`
+  forwards to its Array). The program's method is found first; the Array's builtin answers the rest.
+- Fixed: `reject(&:one?)` and `select(&:all?)` (a Symbol block of an Array's `one?` and `all?`).
+- Open: a builtin-named call (`size`, `first`, `map`) on an object whose class has `method_missing` is a NoMethodError, not a
+  forward. Only names the lowering does not know as builtins reach `method_missing`. Seen with `RateLimiters::Stack`.
+- Open: `String#to_enum(:scan, re)` (an Enumerator whose block reads `Regexp.last_match`): `PlaintextMentions` uses it.
+

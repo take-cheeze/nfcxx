@@ -9694,7 +9694,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // reverse! (mrbbc_send_more)
   // String#lines also when the program defines a lines of its own (an attr_reader of scripts/pathb-ssa-qbe.rb's emitter): a
   // String receiver has no program method, so the dispatch falls through to it
-  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || (n == 0 && name == "lines")))
+  // unshift and prepend also when the program defines one (a class wrapping an Array, whose prepend forwards to the Array's):
+  // the program's own receiver is found first, and the Array's builtin answers the rest
+  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || (n == 0 && name == "lines") || name == "unshift" || name == "prepend"))
       ? ((n == 1 || n == 2) && name == "slice!" ? kXSliceBang : n <= 1 && name == "rotate" ? kXRotate :
          n <= 1 && name == "rotate!" ? kXRotateBang :
          (name == "unshift" || name == "prepend") ? (n == 15 ? kXUnshiftSplat : kXUnshift) :

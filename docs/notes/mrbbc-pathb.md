@@ -1001,7 +1001,8 @@ fieldsets, anchoring and URLs) are compiled whole by `tests/bc2cpp/mrbbc_discour
 middlewares, `EnsureMagic` and others) by `tests/bc2cpp/mrbbc_discourse_app_more.rb`. 26 more (the `JsonApiKit` request
 contracts and inputs, `VaryMiddleware`, `DiscourseLograge` and other small files) are compiled whole by
 `tests/bc2cpp/mrbbc_discourse_site_more.rb`; for them a Symbol block (`reject(&:blank?)`) finds the program's methods on
-core values.
+core values. Four more (the rate-limiter `Stack`, `EmailAddressValidator`, `DependencyGraph` and `ApiVersion`, which includes
+`Comparable`) are compiled whole by `tests/bc2cpp/mrbbc_discourse_rt.rb`, against the real `tsort` and `date` in the reference.
 
 `tests/bc2cpp/mrbbc_discourse_production.rb` compiles the anonymous cache key builder with `worlds/discourse/overlay/0002`
 applied, the form a production discovery build runs. It compares the extracted static builder with CRuby's eval-generated

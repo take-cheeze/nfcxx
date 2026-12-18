@@ -3327,6 +3327,23 @@ static MClass *enumerable_module(void) {
   return enumerable_mod;
 }
 
+/* Comparable, when the program does not define the module itself: a module of no methods of its own. A class that includes
+ * it and defines <=> gets < <= > >= and == from obj_op (comparable_op), and between? from mrbbc_between. */
+static MClass *comparable_mod;
+
+static MClass *comparable_module(void) {
+  if (comparable_mod == NULL) {
+    MClass *m = gc_alloc(GC_CLS, sizeof *m);
+    m->key = m->name = "Comparable";
+    m->is_module = 1;
+    m->next = class_registry;
+    class_registry = m;
+    comparable_mod = m;
+    meth_epoch++;
+  }
+  return comparable_mod;
+}
+
 static const MDef *find_sdef_chain(MClass *c, const char *name, MDef *buf);
 static void call_user(MV *ret, int id, const MV *recv, const MV *arg);
 /* include M1, M2, ... (which 0) and extend M1, M2, ... (which 1) of recv, the modules in argv[1..argc] (argv[0] is recv).
@@ -4570,6 +4587,7 @@ void mrbbc_module_in(MV *dst, const MV *cbase, const char *name, const MV *targe
 static MClass *core_class(const char *name) {
   if (strcmp(name, "Kernel") == 0) return kernel_module();
   if (strcmp(name, "Enumerable") == 0) return enumerable_module();
+  if (strcmp(name, "Comparable") == 0) return comparable_module();
   if (strcmp(name, "Struct") == 0) return builtin_cls(BC_STRUCT);
   if (strcmp(name, "NilClass") == 0) return builtin_cls(BC_NIL);
   if (strcmp(name, "TrueClass") == 0) return builtin_cls(BC_TRUE);
@@ -10298,12 +10316,79 @@ static void sym_op(int op, MV *dst, const MV *a, const MV *b) {
 /* An operator on an instance: the program's method of the operator's name (its result is the operator's, as mruby's
  * dispatch gives it). Without one, == and != are identity (and != negates a == the program defines), and the rest is a
  * NoMethodError. */
+/* Comparable's < <= > >= and == of a program object whose class includes Comparable and defines <=> (compar.c: a <=> that
+ * returns nil is an ArgumentError "comparison of A with B failed" for the relations and false for ==; == is true for the same
+ * object). Returns 0 when the receiver's class is not one of those. */
+static int comparable_op(int op, MV *dst, const MV *a, const MV *b) {
+  MV roots[3], c;
+  MrbbcGCFrame frame;
+  int id, sign;
+  if (comparable_mod == NULL || !(op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE))) return 0;
+  if (!has_ancestor(obj_of(a)->cls, comparable_mod)) return 0;
+  id = user_method(a, "<=>", 1);
+  if (id < 0) return 0;
+  if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && tag_of(b) == MRBBC_OBJ && obj_of(a) == obj_of(b)) {
+    rc_fput(dst, bool_value(op == MRBBC_OP_EQ));
+    return 1;
+  }
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], *a);
+  rc_fput(&roots[1], *b);
+  call_user(&roots[2], id, &roots[0], &roots[1]);
+  if (mrbbc_unwinding()) {
+    mrbbc_gc_leave(&frame);
+    return 1;
+  }
+  c = roots[2];
+  if (tag_of(&c) != MRBBC_INT && tag_of(&c) != MRBBC_FLT && tag_of(&c) != MRBBC_NIL) {
+    /* a <=> that answers something else: compared with 0 as CRuby's rb_cmpint does */
+    MV zero = int_value(0);
+    mrbbc_binop(MRBBC_OP_GT, &c, &roots[2], &zero);
+    sign = mrbbc_truthy_ptr(&c) ? 1 : -1;
+  } else if (tag_of(&c) == MRBBC_NIL) {
+    if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) {
+      rc_fput(dst, bool_value(op == MRBBC_OP_NEQ));
+      mrbbc_gc_leave(&frame);
+      return 1;
+    }
+    {
+      /* rb_cmperr: the operand's inspect for nil, true, false, an Integer, a Float and a Symbol, else its class name */
+      char msg[512];
+      Buf nb = {0};
+      const int special = tag_of(&roots[1]) == MRBBC_NIL || tag_of(&roots[1]) == MRBBC_TRUE || tag_of(&roots[1]) == MRBBC_FALSE ||
+                          tag_of(&roots[1]) == MRBBC_INT || tag_of(&roots[1]) == MRBBC_FLT || tag_of(&roots[1]) == MRBBC_SYM;
+      if (special) inspect_value(&nb, &roots[1]);
+      snprintf(msg, sizeof msg, "comparison of %s with %.*s failed", class_name(&roots[0]),
+               special ? (int)nb.n : 0, special ? nb.p : "");
+      if (!special) snprintf(msg, sizeof msg, "comparison of %s with %s failed", class_name(&roots[0]), class_name(&roots[1]));
+      buf_release(&nb);
+      mrbbc_gc_leave(&frame);
+      mrbbc_raise("ArgumentError", msg);
+      return 1;
+    }
+  } else {
+    double d = tag_of(&c) == MRBBC_INT ? (double)int_of(&c) : flt_of(&c);
+    sign = d < 0 ? -1 : d > 0;
+  }
+  switch (op) {
+    case MRBBC_OP_EQ: rc_fput(dst, bool_value(sign == 0)); break;
+    case MRBBC_OP_NEQ: rc_fput(dst, bool_value(sign != 0)); break;
+    case MRBBC_OP_LT: rc_fput(dst, bool_value(sign < 0)); break;
+    case MRBBC_OP_LE: rc_fput(dst, bool_value(sign <= 0)); break;
+    case MRBBC_OP_GT: rc_fput(dst, bool_value(sign > 0)); break;
+    default: rc_fput(dst, bool_value(sign >= 0)); break;
+  }
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 static void obj_op(int op, MV *dst, const MV *a, const MV *b) {
   int id = user_method(a, op_method(op), 1);
   if (id >= 0) {
     call_user(dst, id, a, b);
     return;
   }
+  if (comparable_op(op, dst, a, b)) return;
   if (op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) {
     int eq = value_eq(a, b);
     rc_fput(dst, bool_value(op == MRBBC_OP_EQ ? eq : !eq));
@@ -18417,6 +18502,11 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
           mrbbc_str_mut(ret, &argv[1], sym_case[t].which);
           return;
         }
+      }
+      /* one? and all? with no block of an Array (reject(&:one?) of strongly connected components) */
+      if (method < 0 && argc == 1 && tag_of(&argv[1]) == MRBBC_ARY && (strcmp(name, "one?") == 0 || strcmp(name, "all?") == 0)) {
+        mrbbc_send_more(ret, &argv[1], &argv[1], 0, name[0] == 'o' ? MRBBC_X_ONE_P : MRBBC_X_ALL_P);
+        return;
       }
       /* round of an Integer or a Float (map(&:round)) */
       if (method < 0 && argc == 1 && strcmp(name, "round") == 0 &&

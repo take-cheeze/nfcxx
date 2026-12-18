@@ -1,0 +1,1 @@
+[true, true, false, false, true, false, true, true, false, true, false, "comparison of V with 3 failed", "comparison of V with nil failed", "comparison of V with String failed", "comparison of V with :s failed", "comparison of V with 2.5 failed", true, true, :own, true, true, false, true, true, true]
