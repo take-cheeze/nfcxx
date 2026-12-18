@@ -1,5 +1,5 @@
-// EXIT: 1
-// DIAG: loan-conflict
+// EXIT: 3
+// DIAG: a closure writes the container that the algorithm walks
 // The closure appends to the vector it is called over: its write reaches the vector the iterators borrow.
 #include <algorithm>
 #include <vector>

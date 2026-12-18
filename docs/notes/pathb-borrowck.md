@@ -1868,19 +1868,26 @@ operators already have verified summaries whose held effects say which members a
 
 **1. A closure that a library algorithm only calls** (`algo_*.cpp`). A template mode `callable` (`pathb-containers.effects`) takes
 the closure passed by value (`(byval (struct "...Ul...E_"))`) that `std::sort`, `stable_sort`, `for_each`, `find_if`,
-`find_if_not`, `count_if`, `any_of`, `all_of`, `none_of`, `transform`, `remove_if`, `partition`, `stable_partition`,
-`max_element`, `min_element`, `accumulate`, `replace_if` and `copy_if` (over `std::vector` or `std::string` iterators) call during
-the call and keep nothing of. The call's effects are the declared ones (the iterators are `uses`, as for the overloads without a
+`find_if_not`, `count_if`, `any_of`, `all_of`, `none_of`, `remove_if`, `partition`, `stable_partition`,
+`max_element`, `min_element`, `accumulate` and `replace_if` (over `std::vector` or `std::string` iterators) call during
+the call and keep nothing of. The first two arguments are `tbyval` iterators: the range must be exactly `begin()` and `end()` of one
+object, the rule `sbyval` algorithms use (`SYSTEM_TIED`, `range is not tied to one object`, `hole_for_each_mixed_iters_refused.cpp`).
+`transform` and `copy_if` (an output iterator whose extent the call cannot know, `hole_transform_dest_small_refused.cpp`) have no
+contract with a closure, as before; an in-place `transform` is refused for the same reason. The call's effects are the declared ones (the iterators are `uses`, as for the overloads without a
 callable) plus, for each reference member of the closure that a call operator reaches, a `(held K OFF MODE)` entry, derived at the
 call from the operators' summaries (`BorrowCallEffects#callable_entry`): `write` when any operator writes the object, else `read`.
 The caller checks each exactly as it checks the held effects of a first-party callee: the member's pointer is a live local (ended
 storage is `use-after-scope`), a written object may not be one another argument or a live loan reaches (`for_each(v.begin(),
-v.end(), [&](int x) { v.push_back(x); })` is `loan-conflict` on the iterators' loans; a reference into another vector that the
-closure grows is `loan-conflict` at its next use), and a closure that writes memory the caller owns is refused when another
+v.end(), [&](int x) { v.push_back(x); })` is refused, `a closure writes the container that the algorithm walks`, since a non-const
+member call is a write by contract even when it only reads (`fp_count_if_reads_container_refused.cpp`); a read through a const
+reference to the walked vector is accepted, the algorithm's own iterator loans being the one thing it may not conflict with
+(`fp_count_if_const_reader_ok.cpp`); a reference into another vector that the closure grows is `loan-conflict` at its next use), and a closure that writes memory the caller owns is refused when another
 argument may reach it. The closure type qualifies only when every field is a reference member or a value that holds no address
 (`system_effects_callable?`: scalars that are not pointers, strings, vectors and functions of such, structs of those); a captured
 pointer, `this` (a pointer field that the body loads, with no region of its own), a `std::string_view`, a function pointer or a
-`std::function` comparator leaves the call without a contract, as before. Each call operator of the closure type (found by name:
+`std::function` comparator leaves the call without a contract, as before. The result of `max_element`, `min_element` and
+`find_if` is a position within the range, as for `find` and the other contracts: dereferencing the result of `max_element` over an
+empty range is not caught (a trust gap shared with `max_element` without a closure). Each call operator of the closure type (found by name:
 the closure's own name followed by `cl`) must have a closed, nothrow-or-throwing, non-aliasing summary whose other arguments are
 values or pointers that the algorithm can give (an element reference is read or written, a value is a scalar), and whose held
 effects name only the closure's own members; one that stores the address of a local or of an element in a captured pointer has no
@@ -1908,7 +1915,9 @@ bytes themselves belong to the library; the state keys are the checker's. Three 
 - `(calls K)` (`operator()`): the object may call its closure. The places at byte 0 are read and those at byte 8 are written, as
   held effects are: an ended place is `use-after-scope`, an expired or conflicting loan is reported, a place another argument
   overlaps is refused, and the pointers a write may have changed are forgotten. A place that is itself a std::function that holds
-  addresses (a function that captures another, or a struct holding one) is refused, because the call would run another closure;
+  addresses (a function that captures another, or a struct holding one) is refused, and so is any write of a std::function
+  (`a std::function is written by a closure that is called through a std::function`: `f = [&] { f = []{ return 0; }; ... }`
+  destroys the closure that is running, `hole_self_reassign*_refused.cpp`), because the call would run another closure;
   the function's own object is the exception (`fn_recursive_ok.cpp`: `std::function<void(int)> walk = [&](int n) { ... walk(n - 1); }`
   reads its own object, the usual recursive idiom).
 - `(carry D S)` (copy and move constructors, copy and move assignment): D is a copy of S and takes its model pointers (the join of its
@@ -1958,9 +1967,8 @@ std::function parameter; `fn_pass_refused.cpp`); a loan-carrying function in a s
 `std::bind`, `std::ref`, `std::async` and `std::thread` over such closures; a closure whose call operator has an argument the
 library could not give (a `std::string` by value, a result buffer) for the algorithms; lower_bound and upper_bound with a
 comparator; algorithms over raw pointers, deques or reverse iterators; a comparator that is a `std::function` or a function pointer.
-A closure that reads the container an algorithm sorts or walks (`[&](int a, int b) { return v.size() > 0 && a < b; }` over
-`v`) is reported as `loan-conflict` on the iterators' loans: the checker treats the closure's read as a borrow of the vector, as it
-does for a first-party template.
+A closure that calls a non-const member of the container an algorithm sorts or walks (`[&](int a, int b) { return v.size() > 0 && a < b; }`
+over `v` is fine when `v` is const-qualified through a reference, a write by contract otherwise) is refused.
 
 ### Library contracts, sixth batch (`tests/pathb-borrow/library6/`)
 

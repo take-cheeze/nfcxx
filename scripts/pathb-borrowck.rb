@@ -3162,6 +3162,7 @@ class LocalLifetime
       # container owns, which the header read does not touch. Any other loan of the bytes (a reference to the container itself,
       # a returned alias of it) is a borrow of the header, and conflicts as before.
       next if @header_read && read && @owned_src_loans[id]
+      next if read && borrowing != 'exclusive' && @own_range_loans && @own_range_loans[id]
       diagnostic('loan-conflict', label + ' (' + id + ')') if loan_kind(id, state) == 'exclusive' || !read || borrowing == 'exclusive'
     end
     [name, off, width]
@@ -3753,6 +3754,27 @@ class LocalLifetime
     result
   end
 
+  # The loans the by-value iterators of a call hold (the ids of their owned pointers).
+  def callable_range_loans(summary, resolved, state)
+    ids = {}
+    summary[:args].each_index do |i|
+      next unless summary[:args][i][0] == 'byval'
+      resolved[i][2].each do |pl|
+        prefix = 'pointer:' + @slot_info[pl[1]][0].to_s + ':'
+        state.each do |key, values|
+          next unless key.start_with?(prefix)
+          parts = key.split(':')
+          next unless overlaps(pl[2], pl[3], parts[2].to_i, parts[3].to_i)
+          values.each do |p|
+            id = owned_loan(base_origin(p))
+            ids[id] = true if id
+          end
+        end
+      end
+    end
+    ids
+  end
+
   # A library algorithm called with a closure walks the elements its iterators name (the memory the container owns), which the closure's
   # writes may invalidate when it writes the container itself. The iterators of a local container hold a loan of their own, which the
   # closure's write conflicts with; those of an argument's object borrow the argument's loan, which the write goes through, so the
@@ -3774,7 +3796,7 @@ class LocalLifetime
             # The call reads the memory the iterators name, so the object that owns it is reached: an argument's summary says read,
             # not addr, and a caller that passes the same object as another argument is refused.
             @touched[@loans[id][0]] = true
-            diagnostic('loan-conflict', @loans[id][0] + ' (' + id + ')') if written[@loans[id][0]]
+            raise BorrowRefused, 'a closure writes the container that the algorithm walks' if written[@loans[id][0]]
           end
         end
       end
@@ -3912,6 +3934,9 @@ class LocalLifetime
             place = address(p)
             raise BorrowRefused, 'a std::function holds a reference of unknown provenance' unless place && @slot_info[place[0]]
             raise BorrowRefused, 'a std::function holds a reference to another std::function that holds references of this frame' if lcf_reaches_carrier?(place, [root, off], state)
+            # A call that writes a std::function (the object itself, or one reachable from it) may replace the closure that is running:
+            # its captured places would then be destroyed while the call still uses them.
+            raise BorrowRefused, 'a std::function is written by a closure that is called through a std::function' if mode == 'write' && !lcf_function_offsets(@slot_info[place[0]][2]).empty?
             width = @slot_info[place[0]][1] - place[1]
             check_range(place[0], place[1], width)
             # The closure reads or writes what the member refers to; a conflicting argument, a live loan, an ended place are reported.
@@ -4428,7 +4453,11 @@ class LocalLifetime
     # An element call (a contract with an (index N) or (elem N) source): the loans and owned pointers of the same container
     # that provably select another element do not conflict with it (see elem_disjoint?).
     @elem_new = elem_desc_for(summary, args, state)
+    @own_range_loans = nil
     resolved.each_with_index do |(mode, ty, places, deep), index|
+      # A closure's read of the container the algorithm walks does not conflict with the loans of the call's own iterators: the
+      # algorithm never resizes it, so what the closure reads stays where it is (a write of it still conflicts).
+      @own_range_loans = mode == 'read' && index >= summary[:args].length && SYSTEM_CALLABLE.key?(x[2].name) ? callable_range_loans(summary, resolved, state) : nil
       places.each do |origin, root, off, width, own, exact, str_read, str_write|
         activate_memory_loans(root, off, width, state) unless %w[init addr counted-init counted-write counted-write-str].include?(mode) || positions.include?(index)
         case mode
@@ -6444,13 +6473,18 @@ def system_effects_instance(templates, f, layouts = {})
       end
       # (sbyval "PREFIX"): the same, and the iterator's element is a scalar that is not a pointer (system_effects_scalar_iterator?): an
       # algorithm over such a range runs only built-in operations on the elements.
+      # (tbyval "PREFIX"): the same by-value iterator, whose element is any type: the range must be begin() and end() of one object
+      # (SYSTEM_TIED), as for `sbyval`, so an algorithm that calls a closure walks one container's elements.
+      if mode == 'tbyval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
+        next ['byval', ty[1]]
+      end
       if mode == 'sbyval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind) &&
          system_effects_scalar_iterator?(layouts, ty[1][1].to_s)
         next ['byval', ty[1]]
       end
       # `svalue`: a scalar (not a pointer) passed by value, the algorithm's value (std::iota's start).
       next ['value', ty] if mode == 'svalue' && kind.nil? && ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty) && system_effects_builtin_targ?(lname)
-      break nil if mode == 'svalue' || mode == 'sbyval'
+      break nil if mode == 'svalue' || mode == 'sbyval' || mode == 'tbyval'
       break nil unless bh(ty) == 'ptr'
       pointee = unconst(ty[1])
       # `cstr` on a reference to a character array (a string literal bound to `const T &` with T = char[N]): the string read
@@ -6580,7 +6614,7 @@ def system_effects_instance(templates, f, layouts = {})
     SYSTEM_LFUNCTOR[name] = lfunctor if lfunctor
     tied = []
     t[:modes].each_with_index do |m, i|
-      tied << i if m.is_a?(Array) && m[0] == 'sbyval'
+      tied << i if m.is_a?(Array) && (m[0] == 'sbyval' || m[0] == 'tbyval')
       SYSTEM_OWNPOS[name] = i if m.is_a?(Array) && m[0] == 'ownpos'
     end
     SYSTEM_TIED[name] = tied if tied.length >= 2
