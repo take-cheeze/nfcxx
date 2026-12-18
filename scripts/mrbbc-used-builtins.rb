@@ -125,8 +125,10 @@ srcs.sort.each do |path|
         used[name] << code
       elsif code =~ /\A[^?]*\?\s*([A-Z][A-Z0-9_]*)\s*:\s*([A-Z][A-Z0-9_]*)\z/
         used[name].push(Regexp.last_match(1), Regexp.last_match(2))
-      elsif name == 'mrbbc_send0' && fn == 'yield_symbol' && code == 'method'
-        # the Symbol block table: the names the program has as symbols
+      elsif name == 'mrbbc_send0' && ((fn == 'yield_symbol' && code == 'method') || (fn == 'mrbbc_send_zero_dyn' && code == 'code'))
+        # the Symbol block table (also a send of a name known at run time, mrbbc_send_zero_dyn): the names the program has as symbols
+        used[name] << 'MRBBC_M_SIZE' if fn == 'mrbbc_send_zero_dyn' && symbols.include?('count')
+        used[name] << 'MRBBC_M_CLONE' if fn == 'mrbbc_send_zero_dyn' && symbols.include?('clone')
         table = text[/sym_methods\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no sym_methods table in yield_symbol"
         table.scan(/\{"([^"]+)", (MRBBC_M_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
       elsif FORWARDS.include?([name, fn, code])
