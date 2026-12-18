@@ -427,3 +427,10 @@
 (system-effects "_ZNSt10filesystem7__cxx114pathC2IA" "S1_EERKT_NS1_6formatE" (returns) (may-throw) (args init cstr value))
 ; path /= "literal" (the template instance over char[N]).
 (system-effects "_ZNSt10filesystem7__cxx114pathdVIA" "EERNSt9enable_if" (returns (from-arg 0 0 exclusive)) (may-throw) (args write cstr))
+
+; Fifth batch. std::exception_ptr's reference count (libsupc++; the copy constructor and the destructor are inline and call them): the
+; held pointer names the exception object, which the runtime allocated on the heap, and the count is an atomic in it; the exception_ptr
+; itself is only read (the pointer is not changed or kept), and releasing the last reference runs the exception's destructor, which
+; sees no local of the caller (the exception was copied to the heap when thrown).
+(call-effects "_ZNSt15__exception_ptr13exception_ptr9_M_addrefEv" (returns void) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt15__exception_ptr13exception_ptrE"))))
+(call-effects "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv" (returns void) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt15__exception_ptr13exception_ptrE"))))

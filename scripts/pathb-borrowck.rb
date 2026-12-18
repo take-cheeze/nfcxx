@@ -526,6 +526,7 @@ class BorrowCallEffects
     transient = []
     manipulator = []
     kept = []
+    rends = []
     positions = []
     headers = []
     args = args.each_with_index.map do |arg, i|
@@ -563,6 +564,12 @@ class BorrowCallEffects
       if arg.is_a?(Array) && arg[0] == 'manipulator' && arg == ['manipulator', 'void']
         manipulator << i
         next ['addr', 'void']
+      end
+      # (rend T K): the end of the range whose first element argument K points to (a template mode of the library contracts): an
+      # address only, and at a call it must name the same local object as argument K, at or after it (apply_call_effects).
+      if arg.is_a?(Array) && arg[0] == 'rend' && arg.length == 3 && arg[2].is_a?(String) && arg[2].to_i < i
+        rends << [i, arg[2].to_i]
+        next ['addr', arg[1]]
       end
       next arg unless arg.is_a?(Array) && arg[0] == 'init-opt' && arg.length == 2
       optional << i
@@ -792,7 +799,7 @@ class BorrowCallEffects
       raise refused, 'success contracts compare with an integer value argument' if k && !(args[k] && args[k][0] == 'value' && STRING_COUNTS.include?(args[k][1]))
     end
     [name, {result: result, args: args, alias: alias_result, into: into, uses: uses, held: held, calls: calls, carry: carry, open: f[5] == ['open'], external: external_result, unknown: unknown_result, success: success,
-            throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, headers: headers, manipulator: manipulator}]
+            throws: bh(f[3]) == 'may-throw', noreturn: f[3].length == 2, variadic: variadic, optional: optional, transient: transient, kept: kept, positions: positions, headers: headers, manipulator: manipulator, rends: rends}]
   end
 
   def lookup(name)
@@ -1005,6 +1012,8 @@ SYSTEM_OWNPOS = {}
 INIT_POINTER = 'unknown:init'.freeze
 # Argument effects that write bytes through the pointer without reading them, over a counted extent (memcpy's destination).
 COUNTED_WRITES = %w[counted-init counted-write counted-write-str].freeze
+# Library functions whose `(unknown)` result is their first argument: the result has the provenance of that pointer.
+RETURNS_DESTINATION = %w[memcpy memmove memset].freeze
 
 # The module's constant data, (data "NAME" (const TYPE) ...): string literals and other immutable objects, filled by
 # the driver. Reading one is not a hidden effect, so a closed summary may read it through a call argument that names it.
@@ -1302,7 +1311,10 @@ class LocalLifetime
     @into_mismatch = [] # [region, offset] of into effects whose destination held another pointer at a return
     @held_used = {}
     @held_written = {}
+    @byval_external = [] # [by-value slot, offset] of the pointers it holds on entry, external memory in a body checked without a summary
+    @byval_held = {} # the address-only regions of the pointers a by-value parameter's copy holds on entry (byval_held_regions)
     contract_regions if @summary
+    byval_held_regions
     @ancestors = {}
     @loans.each_key { |id| resolve_loan(id, []) }
     @loans.each_value do |loan|
@@ -1470,6 +1482,8 @@ class LocalLifetime
     loaded.each do |a|
       reg = @params[a[:arg]] && @params[a[:arg]][0]
       r = reg && @regions[reg]
+      # A by-value argument is the callee's own copy, the synthetic slot *%N, which holds the caller's pointers on entry.
+      r = {name: @byval[reg], mode: 'read', type: @slot_info[@byval[reg]][2]} if r.nil? && reg && @byval[reg]
       raise BorrowRefused, 'loaded sources require a read or write argument' unless r && %w[read write].include?(r[:mode])
       name = r[:name] + '@' + a[:offset].to_s
       next @loaded_regions[name] = [r[:name], a[:offset]] if @regions.key?(name)
@@ -1489,6 +1503,8 @@ class LocalLifetime
     @summary[:into].each do |t|
       raise BorrowRefused, 'an external into effect is trusted at calls only' if t[:source][:external]
       src = @regions[@params[t[:source][:arg]][0]]
+      # A by-value source argument is its copy, which holds the caller's pointers on entry (a loaded source only).
+      src = {name: @byval[@params[t[:source][:arg]][0]]} if src.nil? && t[:source][:loaded] && @byval[@params[t[:source][:arg]][0]]
       dest = @params[t[:arg]] && @regions[@params[t[:arg]][0]]
       raise BorrowRefused, 'into effects require an init or write argument' unless dest && %w[init write].include?(dest[:mode])
       raise BorrowRefused, 'into effects require a source argument region' unless src
@@ -1498,6 +1514,48 @@ class LocalLifetime
         @into_loaded << [dest[:name], t[:offset], src[:name], t[:source][:offset]]
       end
     end
+  end
+
+  # The pointers a by-value parameter's copy holds on entry are the caller's: they point into memory that outlives the call
+  # (or into nothing the caller tracks), which this body does not know. Each is the loan of an address-only region
+  # *%N@OFF, as a loaded source's is: it may be compared, moved, passed to an `addr` argument (the callee takes the address
+  # only) and, under a (loaded K OFF) summary, returned, but any access through it is refused (not an error: the
+  # function is only not checked). Reference members and external fields have their own rules (held regions, external
+  # memory) and are left to them.
+  def byval_held_regions
+    @byval.each do |reg, slot|
+      ty = @slot_info[slot][2]
+      next unless bh(ty) == 'struct' && @layouts.lookup(ty)
+      skip = @layouts.held_offsets(ty) + @layouts.external_offsets(ty)
+      @layouts.loaded_pointers(ty).each do |off, pointee|
+        next if skip.include?(off)
+        if @summary.nil?
+          # A function checked on its own (no summary) has no caller to describe the pointers: they are external memory,
+          # as its pointer parameters are, and any access through them is untracked.
+          @byval_external << [slot, off]
+          next
+        end
+        name = slot + '@' + off.to_s
+        next if @regions.key?(name) || @loans.key?(name) || @slots[name] || @symbols[name]
+        ty2 = pointee
+        ty2 = 'void' unless ty2 && ty2 != 'void' && (@layouts.lookup(ty2) || BorrowLayouts::PRIMITIVES.key?(ty2))
+        width = type_width(ty2)
+        @slot_info[name] = [@slots.length, width, ty2, ty2 == 'void' ? 1 : (@layouts.lookup(ty2) ? @layouts.lookup(ty2)[:align] : width)]
+        @slots[name] = true
+        @regions[name] = {name: name, mode: 'addr', type: ty2, width: width, required: [], loaded: true, byval_held: true}
+        @addr_regions[name] = true
+        @byval_held[name] = true
+        @loans[name] = [name, 'shared', nil, 0, ty2, ty2]
+        @loaded_regions[name] = [slot, off]
+      end
+    end
+  end
+
+  # An access through an address-only region: an error where a summary declared it so (a loaded source), a refusal
+  # where only this checker made the region (a pointer a by-value parameter holds).
+  def address_only(name, label = name)
+    raise BorrowRefused, 'access through a pointer that a by-value argument holds' if @byval_held[name]
+    diagnostic('contract-address-only', label)
   end
 
   # True when byte OFF of ROOT holds an external field's pointer ([[nfcxx::external]]): by the slot's own type, so a
@@ -1587,7 +1645,7 @@ class LocalLifetime
     end
     sources = @summary[:alias]
     return unless sources
-    regions = sources.map { |a| @regions[@params[a[:arg]][0]][:name] }
+    regions = sources.map { |a| (@regions[@params[a[:arg]][0]] || {name: @byval[@params[a[:arg]][0]]})[:name] } # a by-value argument is its copy
     # A return with no provenance (a null pointer: `return nullptr` on the not-found path) aliases nothing, so it needs
     # no source; a pointer that does carry one is checked below. A summary's source is what a non-null result points into.
     if sources.length == 1 && sources[0][:loaded]
@@ -3017,7 +3075,7 @@ class LocalLifetime
       activate_loans([own] + @ancestors[own], state)
       @touched[@loans[own][0]] = true if @loans[own][0]
       @held_written[@loans[own][0]] = true if !read && @regions.key?(@loans[own][0].to_s)
-      diagnostic('contract-address-only', @loans[own][0]) if @addr_regions[@loans[own][0]]
+      address_only(@loans[own][0]) if @addr_regions[@loans[own][0]]
       return
     end
     if base.start_with?('ended:')
@@ -3038,14 +3096,14 @@ class LocalLifetime
           diagnostic('inactive-loan', base[5..-1]) unless state['loan:' + base[5..-1]].include?('active')
           @touched[base[5..-1]] = true
         else
-          diagnostic('contract-address-only', @loans[base[5..-1]][0])
+          address_only(@loans[base[5..-1]][0])
         end
         return
       end
       if range
         @touched[range[0]] = true
         @held_written[range[0]] = true if !read && @regions.key?(range[0])
-        diagnostic('contract-address-only', range[0]) if @addr_regions[range[0]]
+        address_only(range[0]) if @addr_regions[range[0]]
       end
       return ranged_access(place, state, read, borrowing, width, semantic_type)
     end
@@ -3078,7 +3136,7 @@ class LocalLifetime
     # A held region the body writes (an exclusive borrow is a write: a write argument of a call) needs a write mode.
     @held_written[name] = true if (!read || borrowing == "exclusive") && @regions.key?(name)
     # An addr argument's callee takes its address only: an access to its bytes breaks the contract.
-    diagnostic('contract-address-only', label) if @addr_regions[name]
+    address_only(name, label) if @addr_regions[name]
     status = (0...width).flat_map { |i| state[byte_key(name, off + i)] || ['dead'] }.uniq
     diagnostic('use-after-scope', label) if status.include?('dead')
     refuse_destroyed_write(name) if !read && status.include?('dropped')
@@ -3266,6 +3324,27 @@ class LocalLifetime
   # covers is refused. Those DST overlaps are written, so a live one is an overwrite, and they need a
   # new drop-live. (move N SRC) moves the value out to storage the function does not see, a by-value
   # call argument that the call has already read.
+  def scalar_read_of_pointer(place, width, state)
+    return if ranged?(place) || place == 'external' || place == 'eh'
+    a = address(place)
+    return unless a
+    root, off = a
+    return unless @slot_info[root]
+    prefix = 'pointer:' + @slot_info[root][0].to_s + ':'
+    state.each do |key, v|
+      next unless key.start_with?(prefix)
+      parts = key.split(':')
+      next unless overlaps(off, width, parts[2].to_i, parts[3].to_i)
+      raise BorrowRefused, 'integer read of the bytes of a pointer' if pointer_transfer(v).any? { |q| q != 'external' }
+    end
+    if @regions.values.any? { |r| r[:name] == root } || @byval.values.include?(root)
+      initialized_pointers(@slot_info[root][2]).each do |o|
+        next unless overlaps(off, width, o, 8) && !state[pointer_key(root, o, 8)]
+        raise BorrowRefused, 'integer read of the bytes of a pointer'
+      end
+    end
+  end
+
   def copy_memory(x, state, moving = false)
     # (copy N DST SRC ALIGN): the alignment is the last item, not the source (the byte states do not depend on it)
     x = x[0, 4] if x.length == 5
@@ -3311,6 +3390,15 @@ class LocalLifetime
         parts = key.split(':')
         o, w = parts[2].to_i, parts[3].to_i
         pointers << [o - off, w, v] if o >= off && o + w <= off + n
+      end
+      # The pointers an argument's pointee (or a by-value parameter's copy) holds on entry are the caller's, and no state
+      # names them unless a loaded source does: a copy out of it carries them, with a provenance the body does not know.
+      # Without this a swap of two arguments' pointees moved a caller's pointer into another argument's memory unseen.
+      if @regions.values.any? { |r| r[:name] == root } || @byval.values.include?(root)
+        initialized_pointers(@slot_info[root][2]).each do |o|
+          next unless o >= off && o + 8 <= off + n && !pointers.any? { |po, pw, _v| po == o - off && pw == 8 }
+          pointers << [o - off, 8, ['unknown']]
+        end
       end
       if moving
         drop_str_windows(root, off, n, state)
@@ -3454,6 +3542,8 @@ class LocalLifetime
 
   def check_memory_argument_abi(arg)
     return if arg.is_a?(IRSym)
+    # The register of a by-value parameter is the address of the callee's own copy: a pointer.
+    return if arg.is_a?(String) && @byval.key?(arg)
     return if bh(arg) == 'null' && arg.length == 2 && bh(arg[1]) == 'ptr' # a null pointer constant: pointer class
     return check_memory_argument_abi(arg[1]) if bh(arg) == 'offset'
     actual = @register_types[arg] || []
@@ -4129,6 +4219,16 @@ class LocalLifetime
       end
       resolved << [mode, ty, places, deep]
     end
+    # (rend T K) arguments: the end of a range must be provably the end of the range that begins at argument K, so both name one
+    # local object (never external memory, memory a place owns, or a parameter: a pointer of unknown extent) and the end is not before
+    # the beginning. Anything else is refused (a range over two objects, a reversed one, or one that reads past its object).
+    (summary[:rends] || []).each do |i, k|
+      b = resolved[k][2]
+      e = resolved[i][2]
+      unless b.length == 1 && e.length == 1 && b[0][1] == e[0][1] && e[0][2] >= b[0][2] && !region?(b[0][1])
+        raise BorrowRefused, 'range end is not tied to its begin'
+      end
+    end
     # (keep T) arguments: the callee keeps a copy of the pointer an argument holds (a pushed element of pointer type), in
     # memory the checker does not track, where no local address may be (the escape rule). The pointer must therefore be
     # external or null: a pointer to a local, into memory a place owns, or of unknown provenance is refused. A slot
@@ -4419,7 +4519,16 @@ class LocalLifetime
     # that pointer: into argument memory under a summary it is an escape, as a store there is (weak_store).
     summary[:into].each_with_index do |t, k|
       dest = resolved[t[:arg]]
-      raise BorrowRefused, 'into effects require one known local place' if dest[4] || dest[2].length > 1
+      if dest[4]
+        # The destination is memory the checker does not track (external, or owned by a place): the pointer stored there
+        # outlives this call, so it may be external memory only, as for a store through external storage (a pointer to
+        # a local, or one that may name one, is refused).
+        a = t[:source]
+        values = a[:external] ? ['external'] : a[:loaded] ? loaded[a.object_id] : source_values(a, resolved, state, implicit['into' + k.to_s])
+        raise BorrowRefused, 'into effects require one known local place' unless pointer_transfer(values).all? { |q| q == 'external' }
+        next
+      end
+      raise BorrowRefused, 'into effects require one known local place' if dest[2].length > 1
       next if dest[2].empty? # ended storage, already diagnosed
       root, off = dest[2][0][1], dest[2][0][2]
       a = t[:source]
@@ -4432,6 +4541,10 @@ class LocalLifetime
     end
     lcf_after_call(summary, resolved, state)
     return ['external'] if summary[:external] # a fresh allocation: no local storage reaches it
+    if summary[:unknown] && RETURNS_DESTINATION.include?(x[2].name) && args[0].is_a?(String) && args[0].start_with?('%')
+      # memcpy, memmove and memset return their first argument: the same pointer, with the provenance it has here.
+      return value(args[0], state)
+    end
     return ['unknown'] if summary[:unknown] # a pointer the checker does not name: no access through it is checked
     return [] unless summary[:alias]
     return returned_loan(summary[:alias][0], resolved, state, returned_id) if returned_id
@@ -4509,7 +4622,9 @@ class LocalLifetime
   # RAW keeps INIT_POINTER, for a pointer stored on (an into effect's source): a transfer, so it is external memory where
   # it is checked (pointer_transfer) and stays one that no access may use.
   def loaded_values(resolved, off, state, exact = false, raw = false)
-    return ['unknown'] if resolved[4]
+    # A pointer loaded from external memory is external memory, as a load through an external pointer gives (no local
+    # address is ever stored there). Memory an owned pointer reaches is not tracked, and its pointers are unknown.
+    return external_only?(resolved[5]) ? ['external'] : ['unknown'] if resolved[4]
     # The pointer a load of it would give: an external field's is external memory, a reference member's of an argument
     # region its held region's loan, an owned object's (a string's) its owned memory.
     resolved[2].flat_map do |src|
@@ -4950,6 +5065,9 @@ class LocalLifetime
           (width == 8 ? held_values(a[0], a[1], state) : (state[pointer_key(a[0], a[1], width)] && pointer_loaded(state[pointer_key(a[0], a[1], width)]))) || owned_field(a[0]) || ['unknown']
         end.uniq)
       else
+        # A scalar read of bytes that hold a pointer (the integer member of a union) would carry the pointer without its
+        # provenance: refused unless the pointer is external memory.
+        places.each { |p| scalar_read_of_pointer(p, width, state) }
         []
       end
     when 'bitcast'
@@ -5227,6 +5345,7 @@ class LocalLifetime
       end
     end
     @loaded_regions.each { |name, (root, off)| initial[pointer_key(root, off, 8)] = ['loan:' + name] }
+    @byval_external.each { |root, off| initial[pointer_key(root, off, 8)] = ['external'] }
     @guard_flags.each_key { |flag| initial['flag:' + flag] = ['?'] }
     initial
   end
@@ -5577,7 +5696,13 @@ class SummaryInference
       slots.each_with_index { |(_reg, _ty, desc), i| aliases << [i, 'owned', readonly] if desc && result[:size] != 0 && desc[:size] != 0 }
       # Then the pointer an argument holds, as it was on entry (a getter of a pointer member): (loaded K OFF).
       slots.each_with_index do |(_reg, ty, desc, kind), i|
-        next unless desc && kind != 'byval' && kind != 'sret'
+        if kind == 'byval'
+          # The pointer a by-value argument holds (an iterator's base()): its copy holds the caller's pointer on entry.
+          offs = @layouts.loaded_pointers(ty).keys - @layouts.held_offsets(ty) - @layouts.external_offsets(ty)
+          offs.sort.first(LOADED_CANDIDATES).each { |off| aliases << [i, ['loaded', off], readonly] }
+          next
+        end
+        next unless desc && kind != 'sret'
         @layouts.loaded_pointers(ty).keys.sort.first(LOADED_CANDIDATES).each { |off| aliases << [i, ['loaded', off], readonly] }
       end
     elsif !(ret == 'void' || BorrowLayouts::PRIMITIVES.key?(ret))
@@ -5599,9 +5724,16 @@ class SummaryInference
         offs = @layouts.loaded_pointers(ty).keys.sort - @layouts.external_offsets(ty)
         tkey = bh(ty) == 'struct' ? @layouts.key(ty) : nil
         next if offs.empty? || offs.length > LOADED_CANDIDATES || tkey.nil?
-        slots.each_with_index do |(_r2, _ty2, desc2, kind2), j|
-          next unless j != k && desc2 && kind2 != 'byval' && kind2 != 'sret' && desc2[:objects]
-          desc2[:objects].select { |_o, key| key == tkey }.map(&:first).uniq.first(LOADED_CANDIDATES).each do |base|
+        slots.each_with_index do |(_r2, ty2, desc2, kind2), j|
+          if kind2 == 'byval'
+            # The copy an iterator's by-value argument holds (std::__miter_base): its pointers on entry are the caller's.
+            next unless j != k && bh(ty2) == 'struct' && @layouts.key(ty2) == tkey && (@layouts.held_offsets(ty2) & offs).empty?
+            bases = [0]
+          else
+            next unless j != k && desc2 && kind2 != 'sret' && desc2[:objects]
+            bases = desc2[:objects].select { |_o, key| key == tkey }.map(&:first).uniq.first(LOADED_CANDIDATES)
+          end
+          bases.each do |base|
             form = search_modes(f, name, ret, slots, nil, [], offs.map { |o| [k, o, j, ['loaded', j.to_s, (base + o).to_s]] })
             return form if form
           end
@@ -5756,7 +5888,7 @@ class SummaryInference
     intos.each do |k, _o, j, src|
       choices[k] = choices[k].select { |c| %w[init write].include?(c[0]) }
       if src[0] == 'loaded'
-        choices[j] = choices[j].select { |c| %w[read write].include?(c[0]) }
+        choices[j] = choices[j].select { |c| %w[read write].include?(c[0]) } unless slots[j][3] == 'byval'
       else
         # The member keeps the address only: the body need not access the argument.
         choices[j] = ([['addr']] + choices[j]).select { |c| %w[addr read write].include?(c[0]) && (src[3] == 'shared' || c[0] != 'read') }.uniq
@@ -5921,11 +6053,79 @@ def system_effects_template(f, path)
   {prefix: f[1].to_s, infix: f[2].to_s, returns: f[3].drop(1), throws: f[4], modes: f[5].drop(1)}
 end
 
+# Structs whose constructor or assignment that takes the struct itself (by reference or by value, with any further parameters: a copy or
+# move constructor, operator=, S(const S &, int = 0)), defined in the module, may do more than copy its members: a library function
+# that copies an element (a contracted vector constructor or push_back) calls it unseen, so a struct with one is not plain.
+SYSTEM_EFFECTS_BAD_COPIERS = {}
+
+def system_effects_copier_name?(n)
+  %w[C1E C2E aSE].any? { |k| n.include?(k) }
+end
+
+# Whether the defined function `name` only copies, moves, assigns and destroys members, as an implicitly defined one does: its body
+# refers to no global data, and to no function but a constructor, assignment or destructor that is itself such (or a library function).
+def system_effects_implicit_like?(defs, name, seen)
+  return true if seen[name]
+  seen[name] = true
+  f = defs[name]
+  return false unless f
+  return true if f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
+  ok = true
+  walk = lambda do |x|
+    if x.is_a?(IRSym)
+      if x.sig == '@'
+        ok = false
+      elsif x.sig == '&' && x.name != name
+        n = x.name
+        if n == '_ZSt9terminatev' || n == 'memcpy' || n == 'memmove'
+          # fine
+        else
+          fine = system_effects_copier_name?(n) || n.include?('D1Ev') || n.include?('D2Ev')
+          ok = false unless fine && system_effects_implicit_like?(defs, n, seen)
+        end
+      end
+    elsif x.is_a?(Array)
+      x.each { |y| walk.call(y) }
+    end
+  end
+  walk.call(f.drop(2))
+  ok
+end
+
+def system_effects_note_copiers(forms)
+  SYSTEM_EFFECTS_BAD_COPIERS.clear
+  defs = {}
+  forms.each { |f| defs[bname(f[1])] = f if bh(f) == 'function' && f[1].is_a?(IRStr) }
+  defs.each do |name, f|
+    next unless system_effects_copier_name?(name)
+    next if f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
+    ps = f[3].is_a?(Array) ? f[3].drop(1) : []
+    next unless ps.length >= 1 && bh(ps[0]) == 'param'
+    t = unconst(ps[0][3])
+    t = unconst(t[1]) if bh(t) == 'ptr'
+    sname = system_effects_struct(t)
+    next unless sname
+    # a copy or move constructor or an assignment: the one other parameter is a reference to the same struct
+    # (any further parameters, defaulted or not, are allowed: S(const S &, int = 0), operator=(S) by value, ...)
+    next unless ps.length >= 2 && bh(ps[1]) == 'param'
+    t1 = unconst(ps[1][3])
+    t1 = unconst(t1[1]) if bh(t1) == 'ptr' || bh(t1) == 'byval'
+    next unless system_effects_struct(t1) == sname
+    SYSTEM_EFFECTS_BAD_COPIERS[sname] = true unless system_effects_implicit_like?(defs, name, {})
+  end
+end
+
 # Whether the struct holds only scalars that are not pointers, std::strings and structs of those, by the module's
 # (borrow-layout ...) forms: a copy of one holds no local address. A struct without a layout is not plain.
 def system_effects_plain(layouts, name, depth = 0)
   fields = layouts[name]
-  return false if fields.nil? || depth > 4
+  return false if fields.nil? || depth > 4 || SYSTEM_EFFECTS_BAD_COPIERS[name]
+  # A std::vector of such values owns its elements on the heap: a copy is a deep copy and a move takes the buffer, so a vector of
+  # scalars, strings, plain structs or such vectors holds no local address either.
+  if name.start_with?('_ZSt6vectorI')
+    elem = system_effects_vector_element(layouts, name)
+    return !elem.nil? && system_effects_copyable(layouts, elem, depth + 1)
+  end
   fields.each do |ty|
     ty = unconst(ty)
     next if ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
@@ -6084,6 +6284,55 @@ def same_system_type?(a, b)
   a == b
 end
 
+# Whether a std::vector class name is vector<T, std::allocator<T>>: `_ZSt6vectorI` + T + `SaI` + U + `EE`, U being T again or a
+# substitution (`S5_`, `S_`).
+def system_effects_default_allocator?(name)
+  head = '_ZSt6vectorI'
+  return false unless name.start_with?(head) && name.length > head.length + 5 && name[-2, 2] == 'EE'
+  r = name[head.length, name.length - head.length - 2]
+  i = 1
+  while i + 3 <= r.length
+    if r[i, 3] == 'SaI'
+      t = r[0, i]
+      u = r[i + 3, r.length - i - 3]
+      return true if u == t
+      if u.length >= 2 && u[0] == 'S' && u[-1] == '_'
+        mid = u[1, u.length - 2]
+        j = 0
+        j += 1 while j < mid.length && ((mid[j] >= '0' && mid[j] <= '9') || (mid[j] >= 'A' && mid[j] <= 'Z'))
+        return true if j == mid.length
+      end
+    end
+    i += 1
+  end
+  false
+end
+
+# The element type of a std::vector class, by the module's (borrow-layout ...) forms: the pointee of the first pointer of its
+# storage struct (the object's first field, down to the struct that begins with `T *_M_start`). nil if a layout is missing.
+def system_effects_vector_element(layouts, name)
+  # Only std::vector<T, std::allocator<T>> (the mangled class is `_ZSt6vectorI` T `SaI` T-or-a-substitution `EE`): a stateful allocator
+  # is copied into the vector and may hold a local address, whatever the elements are.
+  return nil unless system_effects_default_allocator?(name)
+  depth = 0
+  while name && depth < 8
+    fields = layouts[name]
+    return nil if fields.nil? || fields.empty?
+    first = unconst(fields[0])
+    return unconst(first[1]) if bh(first) == 'ptr'
+    name = system_effects_struct(first)
+    depth += 1
+  end
+  nil
+end
+
+# Whether copying a value of type `ty` keeps no local address: a scalar that is not a pointer, a std::string, or a plain struct.
+def system_effects_copyable(layouts, ty, depth = 0)
+  return true if ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
+  kept = system_effects_struct(ty)
+  kept && (kept == SYSTEM_EFFECTS_STRING || system_effects_plain(layouts, kept, depth))
+end
+
 # The name a template is matched against: EDG mangles a function template of a type with internal linkage (a struct of an anonymous
 # namespace, std::forward<Rec>) as `_ZN<n>_INTERNAL_<tu>St7forwardI...EE...`, a nested name whose first component is the unit's private
 # marker. The marker is dropped (`_ZNSt7forwardI...`), which is the form a library template's contract is written in.
@@ -6175,6 +6424,21 @@ def system_effects_instance(templates, f, layouts = {})
       end
       # (byval "PREFIX"): the same by-value struct as a plain byval argument: a range's iterator, whose pointer the contract's
       # (uses ...) form names, so a stale or ended one is reported at the call.
+      # `ilist`: a std::initializer_list passed by value, to a constructor that copies its elements into the vector that is the object: the
+      # backing array is the caller's temporary, read and not kept; the element type is the vector's and must keep no local address.
+      # `rend`: the end of the range that the preceding `crange` argument begins.
+      if mode == 'rend' && kind.nil? && bh(ty) == 'ptr'
+        j = t[:modes][0, i].rindex('crange')
+        break nil unless j
+        next ['rend', unconst(ty[1]), j.to_s]
+      end
+      if mode == 'ilist' && kind.nil? && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?('_ZSt16initializer_list')
+        arr = layouts[ty[1][1].to_s]
+        elem = arr && arr.length == 2 && bh(unconst(arr[0])) == 'ptr' ? unconst(unconst(arr[0])[1]) : nil
+        built = first_pointee && bh(first_pointee) == 'struct' ? system_effects_vector_element(layouts, first_pointee[1].to_s) : nil
+        break nil unless elem && built && same_system_type?(built, elem) && system_effects_copyable(layouts, elem)
+        next ['byval', ty[1]]
+      end
       if mode == 'byval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
         next ['byval', ty[1]]
       end
@@ -6239,6 +6503,16 @@ def system_effects_instance(templates, f, layouts = {})
         break nil unless (pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)) || kept == SYSTEM_EFFECTS_STRING ||
                          (kept && system_effects_plain(layouts, kept))
         next [mode == 'ccopy' ? 'read' : 'write', pointee]
+      end
+      # `crange` (a pointer to the first of a range the callee copies into storage it keeps): the elements are copied, as values of the
+      # one type the destination holds (the pointee of the `heap` argument, or the element of the vector that is the object), and
+      # that type is a scalar that is not a pointer, a std::string or a plain struct, so the copies hold no local address (a built
+      # std::reference_wrapper<const long>, or a std::string from a std::string_view, would keep the source's). The callee reads
+      # the range from this pointer on: a scalar is a `span`, a string or struct a read of the first element.
+      if mode == 'crange' && kind.nil?
+        built = first_pointee && bh(first_pointee) == 'struct' ? system_effects_vector_element(layouts, first_pointee[1].to_s) : nil
+        break nil unless built && same_system_type?(built, pointee) && system_effects_copyable(layouts, pointee)
+        next [pointee.is_a?(String) ? 'span' : 'read', pointee]
       end
       # `functor` (an argument after the object): the callable a std::function is built from or assigned. The object keeps a copy
       # of it, so it is described only when the callable keeps no local address (system_effects_closure): a closure of plain
@@ -6803,6 +7077,7 @@ def main(argv)
     next unless u && cname.end_with?('_') && f[1].to_s.include?(cname[u..-1] + 'cl')
     (CLOSURE_OPS[cname] ||= []) << f[1].to_s
   end
+  system_effects_note_copiers(forms)
   forms.each do |f|
     next unless bh(f) == 'function' && f[1].is_a?(IRStr) && !own[f[1].to_s] && f.any? { |x| x.is_a?(Array) && bh(x) == 'system' }
     form = system_effects_instance(templates, f, struct_fields)

@@ -1120,6 +1120,24 @@ for src in tests/pathb-borrow/library4/*.ir; do
   echo "ok   $src (library contracts, fourth batch)"
   pass=$((pass + 1))
 done
+# Library contracts of the fifth batch (docs/notes/pathb-borrowck.md, "Library contracts, fifth batch"): ranges copied into a vector's storage
+# (initializer_list and pointer-range constructors, _M_range_initialize, the uninitialized copies) for element types that hold no local
+# address, std::exception_ptr's count operations, and a vector of plain vectors. library5/*.cpp: lowered
+# C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output); a *_refused.cpp is the must-reject mutation of
+# the contract beside it (a pointer, std::string_view or std::reference_wrapper element, a local destination).
+for src in tests/pathb-borrow/library5/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (library contracts, fifth batch)"
+  pass=$((pass + 1))
+done
 # std::function from a lambda or functor and std::make_shared (docs/notes/pathb-borrowck.md, "std::function from a lambda"):
 # function_lambda/*.cpp, lowered C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output). The
 # accepted ones capture only plain data; the refused ones keep a local's address (a reference or pointer capture, a view, a
@@ -1355,6 +1373,25 @@ done
 # external objects"): a closure passed by value, an object in external memory, and the must-reject cases (a local struct
 # bound to a local, returned, escaping, or used after either dies). EXIT and DIAG with --emitted-only, ALL without it.
 for src in tests/pathb-borrow/refmembers/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  for options in "--emitted-only" ""; do
+    want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+    [ -n "$options" ] || { want=$(sed -n 's,^// ALL: ,,p' "$src"); pattern=""; }
+    rc=0
+    scripts/mrb.rb scripts/pathb-borrowck.rb $options --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+    if [ "$rc" != "$want" ] || ! grep -Fq -- "$pattern" "$tmp/out"; then
+      echo "FAIL $src (${options:-all functions}): expected exit $want, got $rc"
+      cat "$tmp/out"
+      exit 1
+    fi
+    echo "ok   $src (${options:-all functions})"
+    pass=$((pass + 1))
+  done
+done
+# Provenance of pointers (docs/notes/pathb-borrowck.md, "Provenance, fourth round"): the pointers a by-value argument holds,
+# a library result that is its destination, and into effects whose destination is external memory. EXIT and DIAG with
+# --emitted-only, ALL without it.
+for src in tests/pathb-borrow/provenance2/*.cpp; do
   NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
   for options in "--emitted-only" ""; do
     want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")

@@ -1679,6 +1679,105 @@ no crash, before and after. The 20k "calls require contracts" refusals of the wh
 callees left above (a vector of a struct with a pointer or `std::variant` member, `emplace` into a map, `make_shared`, a lambda
 stored in a `std::function`), so the contracts here remove the library internals from the count but not those entry points.
 
+### Library contracts, fifth batch (`tests/pathb-borrow/library5/`)
+
+The census was run again with a temporary patch (not committed) that names the callee in `calls require lifetime/effect contracts`, over
+42 first-party files (the biggest users of `std::string` and `std::vector` of `lib/` and `tools/`, all eight effects files, the gate
+options). The callees most often without a contract that are sound to describe, and what was added (all `pathb-containers.effects`
+except the exception count in `pathb-stdlib.effects`; the tests are `tests/pathb-borrow/library5/*.cpp` in `run.sh`, `// EXIT:`/`// DIAG:`):
+
+**Ranges copied into a vector** (`ilist_range_ok.cpp`): `vector(initializer_list<T>, alloc)` (C1/C2), `vector(first, last, alloc)` over raw
+pointers and `vector::_M_range_initialize` (forward iterators), which copy elements from the source into the vector's own new
+allocation. Template modes (the checker only: `system-effects` is never seen by the QBE emitter, so the three parsers are unchanged):
+
+- `crange` is a pointer to the first element of a range the callee copies. The vector must be `std::vector<T, std::allocator<T>>` (a
+  stateful allocator is copied into the vector and may hold a local address: `allocator_*_refused.cpp`), and the element must be the
+  vector's own type T, a scalar that is not a pointer (a `span`), a `std::string`, a plain struct or a `std::vector` of those. A pointer
+  element, a `std::string_view`, and a source of another type (a `reference_wrapper<const long>` built from a `const long *`) get no
+  contract (`vector_ptr_ilist_refused.cpp`, `vector_ptr_range_refused.cpp`, `vector_string_view_range_refused.cpp`,
+  `vector_refwrapper_range_refused.cpp`). A struct is plain when its members are, **and** no copy or move constructor or assignment
+  defined in the module does more than copy members (`SYSTEM_EFFECTS_BAD_COPIERS`, for any constructor or assignment of the module that takes the struct itself first, by reference or by value, with any further parameters: `S(const S &, int = 0)`, `S(S &&, int = 0)`, `operator=(S)`; `copyctor_defarg_refused.cpp`, `copyctor_defarg_n_refused.cpp`, `movector_defarg_refused.cpp`, `assign_byval_refused.cpp`; the harmless `copyctor_defarg_ok.cpp` stays accepted: a body that refers to global data, or calls a
+  function that is not a copy/move/assignment/destructor that is itself such, makes the struct non-plain), since the library copies
+  through it unseen (`copyctor_leak_refused.cpp`, `copyctor_ilist_refused.cpp`, and `copyctor_pushback_refused.cpp`, which `push_back`
+  on main accepted too: the same rule fixes it).
+- `rend` (checker-internal `(rend T K)`, mapped to `addr`) is the end of the range that argument K begins. At the call both must name
+  one *local* object and the end must not be before the beginning, else `range end is not tied to its begin`: a range over two
+  objects, a reversed one, an end computed from a vector's `data()` or a parameter (unknown extent) is refused
+  (`range_different_objects_refused.cpp`, `range_reversed_refused.cpp`, `range_end_past_heap_refused.cpp`, `range_params_refused.cpp`).
+  So `vector(p, p + n)` over a vector's buffer or two pointer parameters is refused too.
+- `ilist` is a by-value `std::initializer_list` whose element type (from its layout) is the vector's and satisfies the same rule.
+
+The free-standing `std::uninitialized_copy`, `__uninitialized_copy_a`, `__do_uninit_copy` and `__uninit_copy` have **no** contract (an
+earlier version of this batch described them with a `heap` destination): the destination's extent and liveness cannot be stated, so a
+1-element block written with 3 elements or a freed block was accepted (`uninit_copy_heap_refused.cpp`; `memcpy` has the same blindness
+on main). Only the vector constructors, whose destination is the vector's own allocation, are described.
+
+A reference or pointer into the built vector keeps its loan: `ilist_stale_ref.cpp` (`loan-conflict` after `push_back`) and
+`vector_range_dangle.cpp` (`inactive-loan` after the vector ended). The end of a range one past the end of a *local array* (`a + 3` for
+`long a[3]`) is refused by the checker's local-access range check; `a + 2` is accepted. A `std::vector<std::string>` built from an
+initializer list also needs `__cxa_vec_dtor`, which has no contract.
+
+**A vector of plain vectors**: `system_effects_plain` (the rule for `copy`, `move`, `ccopy`, `cmove` elements) now counts a `std::vector<T>`
+as plain when it is `vector<T, std::allocator<T>>` and `T` is a scalar that is not a pointer, a `std::string`, a plain struct or such a vector: its elements are heap memory it
+owns, so a deep copy or a move of the buffer holds no local address. `push_back(vector&&)` and `push_back(const vector &)` of a
+`std::vector<std::vector<unsigned>>` are accepted (`vector_of_vector_ok.cpp`), a stale reference to an inner vector is `loan-conflict`
+(`vector_of_vector_stale.cpp`), and a vector of pointers is still refused (`vector_of_ptr_vector_refused.cpp`, `a pointer kept by a
+call may hold a local address`); a vector with a stateful allocator is not plain (`allocator_vecvec_refused.cpp`).
+
+**std::exception_ptr** (`pathb-stdlib.effects`): `_M_addref()` and `_M_release()` (libsupc++) read the exception_ptr (the pointer is not
+changed or kept) and change the count of the heap exception object; the copy constructor and the destructor are inline and are checked
+with them (`exception_ptr_ok.cpp`; copying one that ended is `use-after-scope`, `exception_ptr_dead.cpp`). They may run the exception's
+destructor, which sees no local of the caller (the exception was copied to the heap when it was thrown).
+
+Checker changes, for the record: the two template modes and the plain-vector rule above (`system_effects_instance`,
+`system_effects_plain`, two small helpers), all in the effects-template code; nothing else in `scripts/pathb-borrowck.rb` changed.
+An attempt to name `void` the pointee of an empty class that has a layout (so `optional<std::string>::operator->` would fit its
+`_M_get`) was dropped: it also made `optional<int>::operator*` pass, which `functions/optional_refused.cpp` keeps refused until a contract
+can test the engaged flag.
+
+Census (`scripts/pathb-borrowck-census.sh`, the gate view with the eight effects files; 42 files, 37 dumped), after the soundness fixes
+above (the first version of this batch also described the free-standing uninitialized copies and tied no range end): refused functions
+before and after, for the files that changed: `lib/ast/nfcast_jitprof.cpp` 244 -> 241, `lib/ffi/nfcffi_poly.cpp` 133 -> 128,
+`lib/poly/nfcpoly_ast.cpp` 112 -> 107, `lib/poly/nfcpoly_astro.cpp` 67 -> 65, `lib/poly/nfcpoly_c.cpp` 163 -> 160,
+`lib/poly/nfcpoly_cmake.cpp` 129 -> 122, `lib/uop/nfcuop_axera.cpp` 142 -> 125, `lib/uop/nfcuop_onnx_import.cpp` 72 -> 30,
+`lib/uop/nfcuop_onnxgrad.cpp` 45 -> 27, `lib/uop/nfcuop_opencl.cpp` 73 -> 70, `lib/uop/nfcuop_ort.cpp` 25 -> 20,
+`lib/uop/nfcuop_shaping.cpp` 120 -> 92, `lib/uop/nfcuop_ut.cpp` 285 -> 280, `lib/uop/nfcuop_wgsl.cpp` 29 -> 21, `tools/gc7000/interp.cpp` 140 -> 133,
+`tools/mrbbc/mrbbc_lower_main.cpp` 41 -> 38, `tools/pathb-ptx-emit/embed.cpp` 44 -> 36, `tools/pathb-ptx-emit/emit_module.cpp` 238 -> 226,
+`tools/pathb-ptx-emit/lower_types.cpp` 73 -> 68, `tools/pathb-spirv-emit/spv.cpp` 112 -> 56; the other files are unchanged (3203 -> 2961 over
+the 35 files that finished in both runs). No file gained a refusal, 0 errors, every file exits 3, no exit 2 and no crash.
+
+**Not added, and why.**
+
+- `vector::_M_realloc_insert`, `emplace_back` and the `push_back` of a first-party struct (`nfcpoly::detail::Var`, `TypeDesc`, `Node`,
+  `SymExpr`): the element has a pointer, a lambda or a non-plain member, so the copy may keep a local address; for the element types the
+  template accepts, `emplace_back`, `push_back` and `insert` already have contracts and `_M_realloc_insert` is only reached through
+  them, so a contract for it would change nothing.
+- The free-standing `uninitialized_copy` family (above), and `copy` over `std::move_iterator` or `__normal_iterator` ranges (passed as structs), `std::copy` and
+  `__copy_move*` to a destination that is not `heap`: the destination's extent and the source's cannot be stated (no count), and the
+  vector iterator forms from batch 3 already cover the vector-to-vector copies.
+- `std::forward<T>` and `std::move<T>` of a struct (`ByteInit`, `ArrInit`, `pair<n,n>`, the rec structs, lambdas): the result is the same
+  address, but a contract needs the type's layout to name its range, and these have none (inference fails for the same reason). A
+  `forward<const T &>` and a `forward<T>` would also need different alias kinds (shared, exclusive) the name pattern cannot tell apart.
+- `_Rb_tree` internals that appeared (`_M_erase`, `_S_key(node_base*)`, `begin`, `_M_insert_node`, `_M_emplace_hint_unique`,
+  `_M_create_node`, `_Rb_tree_rebalance_for_erase`, only for a `std::set<long>` and a `std::map<std::vector<std::string>, long>` and
+  two to four times each): `_M_insert_node` and the rebalance functions link heap nodes to the header that lives inside the map (a
+  local, possibly), so a contract would have to state an escape of the map's own address into heap memory, which the language cannot;
+  the others build a key from a `piecewise_construct` tuple of references or walk the tree, and are too rare to justify an untested
+  contract. Left.
+- `std::sqrt(float)` (`_ZSt4sqrtf`): sets `errno` on a domain error, which `pathb-libc.effects` leaves out of its `closed` math summaries on
+  purpose.
+- `std::vector<bool>` (`_Bit_iterator` `_M_incr`, `operator+`, `operator[]`): iterators hold a pointer into the bit storage and return
+  `_Bit_reference` structs by value; the aliases cannot be stated.
+- The string internals named as candidates (`_M_mutate`, `_S_copy`, `char_traits::copy/move/length/compare/assign`, `_M_check`,
+  `_M_construct`, `__throw_out_of_range_fmt`, `less<const char *>`) did not appear as the callee of a refusal in this census (the
+  `std::string` members that call them have contracts, so their bodies are not walked), so no contract was added for them.
+- `optional<std::string>` construction and assignment (`_Optional_payload` `_M_construct`, `emplace`, `operator=`), `std::make_shared`, a
+  `std::function` from a lambda, `__cxa_vec_dtor` (the array of temporaries of an `initializer_list<std::string>`): still refused, as in
+  batch 4.
+- The census's top callees are first-party functions (`nfcpoly::detail::Var`'s constructors, `TypeDesc::operator=`, `Context::impl`,
+  `from_var`, `arg_from`): they are checked code whose bodies are refused further down (a `std::function` or `std::variant` member, a
+  `void *` provenance), not library contracts.
+
 ### std::function from a lambda, and std::make_shared (`tests/pathb-borrow/function_lambda/`)
 
 The fourth batch left the constructor of a `std::function` from a callable (and its assignment, `_M_init_functor`, `_M_create`,
@@ -3070,6 +3169,85 @@ gets an inferred `(nothrow noreturn)`/`(may-throw noreturn)` summary and the pat
 measured effect on `tools/lean/lean_lower.cpp` is in the changelog fragment and below.
 
 These are refusals, not missed errors: the checker reports no diagnostic for such a function and says so.
+
+#### Fourth round: provenance of pointers (`tests/pathb-borrow/provenance2/`)
+
+A fourth census (first-party files, each function on its own, the same flags) counted five refusals about the provenance of a
+pointer: `memory call arguments require known local provenance`, `return with unknown pointer provenance`, `into effects require
+one known local place`, `memory call argument does not have a pointer ABI class` and `projection requires known local pointer
+provenance`. Naming the function and callee behind each showed that nearly all of them were libstdc++ instances that first-party
+code reaches through `std::vector::push_back`, `std::string`, `std::copy`, `std::shared_ptr`'s move constructor and `std::sort`,
+with four root causes:
+
+| Pattern (functions) | Cause | Now |
+| --- | --- | --- |
+| `vector::_M_realloc_insert` (`_S_relocate(..., __position.base(), ...)`), `std::__niter_base`, `__miter_base`, `__sort_heap`, `std::move` of a functor, the comparison functors of `std::sort`, `SqlCache::get(std::string_view)` | a pointer loaded from a by-value parameter's copy (an iterator, a view): the copy held pointers "of unknown provenance", so passing one on, returning it or copying it had no source | see "By-value parameters" below |
+| `char_traits::copy`, `char_traits::move`, `char_traits::assign` (and so `basic_string::_S_copy`, `_M_construct`) | `memcpy`, `memmove` and `memset` have an `(unknown)` result in `pathb-string.effects`; returning it is `return with unknown pointer provenance` | the result of these three is their first argument: the same pointer, with the provenance it has in the body |
+| `shared_ptr`'s and `exception_ptr`'s move constructors, `vector::swap`, `construct_at` of a struct holding a pointer, `_Bit_iterator_base` | an `into` effect (`(into 0 0 (loaded 1 0))`, a swap) whose destination is memory the checker does not track (the caller's `this` is an external pointer): `into effects require one known local place` | the store is a store through external storage: accepted when every pointer it stores is external or null, refused (same message) when one may name a local |
+| `Var::ci()`-style getters in `object_ptr<T>(const Var &)`, `Writer::value(Value)` | a getter's `(loaded K OFF)` result on an argument that is external memory had no provenance | a pointer loaded from external memory is external memory, as a load through an external pointer gives (no local address is ever stored there) |
+
+**By-value parameters.** The pointers a by-value parameter's copy holds on entry are the caller's. Reference members and external
+fields keep their own rules ("Reference members", "External fields"); every other pointer member, at any depth, now has a
+provenance:
+
+- In a body checked without a summary (a function nothing could summarize, or an entry function) the pointers are external memory,
+  as the function's pointer parameters are: the function is checked on its own, and nothing describes what the caller passed.
+  `byval_checked_alone_ok.cpp`: `void drop(Cur c) { delete c.p; }` is checked (it was refused for the unknown pointer). Its callers
+  are not helped: a function that has no summary is still `calls require lifetime/effect contracts` at each call.
+- In a body checked against a summary (inference's candidates, a declared contract) each pointer is the loan of an address-only
+  region `*%N@OFF`, as a `(loaded K OFF)` source's is. It may be compared, moved, passed to an `addr` argument (the callee takes the
+  address only), returned under `(loaded K OFF)` and copied under `(into J OFF2 (loaded K OFF))`. Any access through it, or any
+  other mode of call argument (`read`, `write`, `external`), is a refusal, not an error: `access through a pointer that a by-value
+  argument holds`, `external-only call argument may name local storage`. The region is the checker's own, so a body that reads
+  through it is not diagnosed `contract-address-only`; it just gets no summary.
+- Summary inference tries `(loaded K OFF)` results for by-value arguments (`std::__niter_base(It)`: `(returns (ptr char) (loaded 0
+  0))`) and `(into J OFF (loaded K OFF))` for a copy of a by-value argument of the same struct type into an `init` or `write` one
+  (`std::__miter_base`, a struct returned by value: `Cur id(Cur c)`: `(into 0 0 (loaded 1 0 exact))`). At the call the pointer comes
+  from the caller's own object (`byval_getter_dangling.cpp`, `byval_copy_dangling.cpp`: a pointer to a local that ended is
+  `use-after-scope`). This also closes a gap: a body that copied a by-value aggregate into its result had the summary `(init) (byval)`
+  with no `into` effect, so the result's pointers were `unknown:init`, which a transfer into external memory takes as
+  external; the summary now names where they come from, and a candidate without the effect is `contract-escape`.
+- A pointer a by-value argument holds is never read as external memory in a summary body: if it were, the inferred summary would be
+  `(external)` and a caller would keep a pointer into its own local past that local's scope.
+
+The register of a by-value parameter is the address of the callee's own copy, so passing it to a memory argument has a pointer ABI
+class (`memory call argument does not have a pointer ABI class` came from `std::move(functor)` and the heap algorithms taking a
+by-value comparator).
+
+**Soundness notes.** A result that is `external` is still never inferred from a pointer a by-value argument holds
+(`byval_getter_dangling.cpp`). The `memcpy` result is the argument's own value, so a local buffer's address returned through it is
+`return-local-address` (`memcpy_return_local.cpp`) and a result kept past the buffer is an inactive loan
+(`memcpy_return_dangling.cpp`). An `into` effect into external memory refuses a pointer that may name a local
+(`into_external_local.cpp`, `byval_into_external_local.cpp`, and `into_external_swap_local.cpp`, a swap whose second effect stores a local's pointer into a heap object); the pointers a by-value argument holds count as the caller's object's
+own, which `byval_into_external_ok.cpp` and `into_external_ok.cpp` keep accepting for heap pointers. A function that dereferences a pointer
+a by-value argument holds gets no summary, so its caller is refused (`byval_deref_refused.cpp`).
+
+**Copies of caller pointers (review fix).** A pointer an argument's pointee (a `write` or `read` region) or a by-value parameter's
+copy holds on entry has no entry in the state unless a `(loaded K OFF)` source names it, so an aggregate copy out of it carried
+nothing: `void sw(S &a, S &b) { S t = a; a = b; b = t; }`, `std::swap`, `std::exchange`, a move assignment and a swap of a global
+and a by-value argument got summaries with no `into` effect, and a caller's local address moved into a heap object or a global
+without the caller seeing it (stack-use-after-scope at run time; the first batches of this checker accepted them too). A copy
+whose source is such memory now carries each pointer of the copied range that has no state as `unknown`: stored into another
+argument's memory, external memory or a field it is a refusal (`copy of unknown pointer provenance into argument memory`, `into
+effects require one known local place`), and swap inference still finds `(into K OFF (loaded J OFF))` where the body really
+swaps them. A scalar read of the bytes of a pointer that is not external (the integer member of a union:
+`h->l = c.l`) is `integer read of the bytes of a pointer`. Fixtures `reject_*.cpp` (ten programs, all exit 3).
+Gap: a by-value struct with no semantic layout record has no pointer offsets, so a copy out of it still carries nothing.
+
+Measured on the per-function census (`--emitted-only --infer-summaries --infer-loan-ends`, every effects file, 115 first-party
+files that dump; the same flags before and after): the five refusals fell from 472 functions to 19 (`memory call arguments require
+known local provenance` 253 -> 18, `return with unknown pointer provenance` 59 -> 0, `into effects require one known local
+place` 71 -> 0, `memory call argument does not have a pointer ABI class` 67 -> 0, `projection requires known local pointer
+provenance` 22 -> 1); refused functions 6563 -> 6159, checked 10505 -> 10909, errors 0 -> 0, no checker crash, no file gained a
+refusal, and every file keeps its exit status. Most of the functions that left the five went on to `calls require lifetime/effect
+contracts` or were accepted. The census stopped at 115 of the 154 first-party files (the largest ones, whose checks take most
+of an hour each under load, were not reached).
+
+Known gaps: a by-value struct with no semantic layout record (only an `abi-type`) gives no pointer offsets, so its pointers stay
+unknown; a moved loaded result (`return id(c.q)`) is a ranged view, which a caller refuses on a scalar local ("pointer arithmetic
+requires a local array object"); a null pointer passed to a parameter whose inferred mode is `read` or `write`
+(`map::lower_bound(key)` on an empty hint, `Lexer::bracket(i, nullptr)`) is still `memory call arguments require known local
+provenance`; `shared_ptr`'s `_Sp_counted_ptr_inplace` allocator constructors still need a library contract.
 
 ## Rust frontend boundary
 
