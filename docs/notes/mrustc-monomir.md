@@ -26,6 +26,11 @@ the continuation switches on in a wrapper of at most eight blocks. This exposes 
 `#[inline(never)]` prevents post-monomorphisation expansion. Only the monomir backend requests the
 extra field records, since the C backend already defines those types.
 
+A separate monomir rule covers lookup functions with at most 24 blocks, 64 statements and
+exactly two direct calls besides intrinsics. The first call must feed a two-way switch
+immediately. One arm calls the fallback, and both paths must jump to the same return block.
+For hashbrown this brings the lookup into the caller while keeping the reserve helper out of line.
+
 Before lowering to Path B, `scripts/monomir-scalarize.rb` recognizes a two-arm enum whose constructors
 flow straight to a move and switch. The move can be shared or repeated on both incoming edges.
 For a single integer or shared integer reference with simple reads, each constructor transfers
@@ -87,7 +92,13 @@ A switch immediately following a known enum move can jump to the selected arm.
 Branches on a freshly negated boolean can swap successors while keeping the
 assignment for later uses. For nonzero `u64` and 64-bit `usize` trailing-zero
 counts, the lowerer isolates the low bit and indexes a 64-byte de Bruijn table.
-The zero-inclusive intrinsic keeps its original lowering.
+When a count is cast to `usize` and divided by eight, a separate table returns
+the byte index directly. This requires single-use temporaries and a single
+predecessor for the division. The zero-inclusive intrinsic keeps its original lowering.
+
+For `format!`, the lowerer checks the pinned `Option<&str>::map_or_else` body
+before calling the formatting closure directly on a known `None` edge. It
+preserves the original call for literal strings and unknown variants.
 
 Run `ruby tests/mrustc/check-loops.rb` after setup to check the emitted IR and the
 fallbacks for missing vtable entries, mismatched lengths and non-unit strides.

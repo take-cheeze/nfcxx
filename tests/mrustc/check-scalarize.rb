@@ -263,3 +263,18 @@ abort "negated branch" unless blocks["0"] == cond.sub("IF var2 goto 1 else 2", "
   abort "unsafe negated branch" unless blocks["0"] == text
 end
 puts "ok   moved tags and boolean branches"
+
+scan = {"0" => "\t\tCALL var1 = \"cttz_nonzero\"<u64,>(var0, ) goto 1 else 2",
+        "1" => "\t\tASSIGN var2 = CAST var1 as usize;\n\t\tASSIGN var3 = BINOP var2 / 8 usize;\n\t\tRETURN",
+        "2" => "\t\tDIVERGE"}
+blocks = scan.dup
+abort "missing byte scan" unless MonomirScalarize.byte_scans(blocks) == {"0" => true}
+abort "extra division" unless blocks["1"] == scan["1"].sub("BINOP var2 / 8 usize", "=var2")
+[scan.merge("2" => "\t\tGOTO 1"),
+ scan.merge("0" => scan["0"].sub("_nonzero", "")),
+ scan.merge("1" => scan["1"].sub("8 usize", "4 usize")),
+ scan.merge("1" => scan["1"].sub("RETURN", "ASSIGN var4 = =var1;\n\t\tRETURN"))].each do |input|
+  blocks = input.dup
+  abort "unsafe byte scan" unless MonomirScalarize.byte_scans(blocks).empty? && blocks == input
+end
+puts "ok   byte scans"

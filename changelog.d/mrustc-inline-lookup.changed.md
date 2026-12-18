@@ -1,0 +1,1 @@
+- Reduce HashMap entry instructions by inlining lookup functions whose two branches rejoin after an optional fallback call.

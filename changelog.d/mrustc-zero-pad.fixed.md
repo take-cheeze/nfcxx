@@ -1,0 +1,1 @@
+- Honor sign-aware zero padding in mrustc format strings, including hexadecimal prefixes.
