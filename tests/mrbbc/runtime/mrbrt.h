@@ -1260,6 +1260,9 @@ void mrbbc_int_step(MV *dst, const MV *recv, const MV *limit, const MV *blk, int
 void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_unpack(MV *dst, const MV *recv, const MV *fmt);
 void mrbbc_unpack1(MV *dst, const MV *recv, const MV *fmt);
+#ifdef __cplusplus
+extern "C" {
+#endif
 /* exit(status) with the status of the call (an Integer, true or false; a call with no argument passes self, which gives 0) */
 void mrbbc_exit(MV *dst, const MV *status);
 /* abort(msg) (argc 1) or abort (argc 0): see mrbbc_abort in mrbrt.c */
@@ -1268,6 +1271,9 @@ void mrbbc_abort(MV *dst, const MV *msg, long argc);
 void mrbbc_at_exit(MV *dst, const MV *blk);
 /* exit!(status) (argc 1) or exit! (argc 0, status unused: 1): see mrbbc_exit_bang in mrbrt.c */
 void mrbbc_exit_bang(MV *dst, const MV *status, long argc);
+#ifdef __cplusplus
+}
+#endif
 /* Integer#to_s(base): the digits of an Integer receiver in base 2 to 36 */
 void mrbbc_int_to_s_base(MV *dst, const MV *recv, const MV *base);
 /* Float#floor (no argument): the Integer at or below the receiver */

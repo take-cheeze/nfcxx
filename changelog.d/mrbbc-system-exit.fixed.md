@@ -1,0 +1,1 @@
+- mrbbc: `Kernel#exit` under `mrbbc_run_status` raises a real `SystemExit` (not a `StandardError`), so `MRB_EXC_EXIT_P` is true for it in the mruby compatibility layer; `rescue Exception` now takes it, as in Ruby.

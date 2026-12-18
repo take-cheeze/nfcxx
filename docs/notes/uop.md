@@ -24,7 +24,7 @@ through `nfcpoly`), exported to ONNX, optimized and run. Stages 1 to 5, autodiff
 | 2 | `Pat`, `PatternMatcher`, `graph_rewrite`, `symbolic()` | done |
 | 3 | Static shapes: movement ops (`Reshape Permute Expand Shrink Pad Flip`), reductions, `evaluate_array`; the UOp-level builder `ut::Tensor` with broadcasting, slicing, concatenation | done |
 | 3b | `hir::Graph`: ONNX-style operators with shape inference, ONNX export, lowering to UOps; `np::Tensor` over it | done |
-| 4 | Rendering UOp graphs to C (fused loop nests), compiling with `cc` and running through `dlopen`; selectable as a backend of `eval` | done (plain loops: no tiling, vectorization or threads) |
+| 4 | Rendering UOp graphs to C (fused loop nests), compiling with `cc` and running through `dlopen`; selectable as a backend of `eval` | done (plain loops: no tiling or threads; reductions accumulate along rows, so the C compiler vectorizes them) |
 | 5 | `nfcpoly` bindings (`nfcuop_poly.cpp`) and a cross-language test | done (`uop-poly.md`) |
 | 6 | Autodiff on the `hir` graph by onnxsim (`hir::gradients_via_onnxsim`, `np::grad`; [uop-autodiff.md](uop-autodiff.md)); ONNX **import** (`Graph::from_onnx` / `merge_onnx`) | done (onnxsim's rules cover a subset of the operators; the forward operators `Gemm Gather Erf Conv MaxPool AveragePool BatchNormalization InstanceNormalization LayerNormalization` are in `hir` (`tests/uop/test_nn.cpp`), and their gradients are checked by finite differences in float64 in `tests/uop/test_grad.cpp` (`hir_forward_fd`: 20 finite-difference cases and one refusal): **all nine are checked**; `Gather` with rank-2 indices has no onnxsim rule, so that configuration is refused with onnxsim's message, which the test checks) |
 | 7 | Dynamic shapes (below) | step 1 done (symbolic dimensions in `hir`, `tests/uop/test_sym.cpp`); step 2 done (symbolic loops in the C renderer, `tests/uop/test_cgen.cpp`); step 3 done (polynomial dimensions in the UOp layer, `N-1`, `2*N`, `x[1:N]`, `tests/uop/test_cgen.cpp`) |
@@ -226,11 +226,16 @@ name) and returns the outputs as `Array`s. In the numpy API: `np.backend = ut::S
   `const int64_t` locals so the text does not grow.
 - **Materialization**: a node gets a buffer when it is a reduction, an output, or is used more than once and is more than an index change of something already
   stored. A reduction is a loop nest of its own with its producer fused in its body; it accumulates over the reduced axes in row-major order and starts from the
-  first element, exactly like the interpreter. Forty levels of `a = a + a` are forty loop nests, not 2^40 terms (`tests/uop/test_cgen.cpp`).
+  first element, exactly like the interpreter. **Row-wise accumulation**: on the host, when the output's innermost dimension has 8 or more elements, the reduction
+  loops go *outside* that dimension (`for i.. { for r.. { if (r == 0) { for j: out = v } else { for j: out = out + v } } }`), so one loop accumulates a row of
+  outputs: a matmul reads B and writes C along their rows and the C compiler vectorizes the loop. Each output element still gets the same terms in the same
+  order, from its first term (a sum of `-0.0`s stays `-0.0`), so the bits are the plain loop's; the Ruby twin (`scripts/uopgen/render.rb`) writes the same text, and
+  `test_cgen.cpp` (`long_rows`) checks floats, ints, NaN, infinities and the signed zero. A 1024 matmul on the C backend: 4.6 s before, 0.24 to 0.32 s after
+  (`docs/notes/uop-perf-bench.md`). Forty levels of `a = a + a` are forty loop nests, not 2^40 terms (`tests/uop/test_cgen.cpp`).
   `CProgram::kernels` and `temporaries` count the loop nests and buffers: softmax over a `2x3` input is 4 and 3 (max, shifted exp, sum, divide).
 - **Same bits as the interpreter**: integer `+ - *` run in unsigned arithmetic, `IDiv`/`Mod` handle `-1`, every Float32 operation is rounded to float,
   `Exp2/Log2/Sin/Sqrt` are called on doubles and rounded, `Max` has the interpreter's NaN and signed-zero rules, float-to-int casts saturate and map NaN to 0, constants are
-  written as hexadecimal floats. The compile flags are `-O2 -fPIC -ffp-contract=off -fwrapv`. **One difference**: an integer division or modulo by zero is 0 in C (the
+  written as hexadecimal floats. The compile flags are `-O2 -fPIC -ffp-contract=off -fwrapv` (`NFCUOP_CFLAGS` replaces the `-O2`; never fast-math or contraction). **Compile cache**: `CModule::compile` keeps the library under a hash of the C, the compiler command and the compiler's version in `$NFCUOP_CACHE` (default `<TMPDIR or /tmp>/nfcuop-cache-<uid>`, `0` turns it off), and loads it instead of running `cc` the next time the same program is compiled, in this process or another (a hit needs the stored C and command equal to the new ones). **One difference**: an integer division or modulo by zero is 0 in C (the
   interpreter throws), because a trap would kill the process.
 - **Verification**: `tests/uop/test_cgen.cpp` compares the generated C with the interpreter, element by element, bit for bit (every NaN equal), on 250 random scalar
   graphs, 150 random integer-tensor graphs (raw and after `symbolic()`), 150 random float32 tensor graphs (inputs include `-0.0`, `1e30`, inf and NaN), hand-written
@@ -247,7 +252,7 @@ name) and returns the outputs as `Array`s. In the numpy API: `np.backend = ut::S
   maxima. The renderer checks every intermediate against its slot, so a bound below an input's size is refused when the graph is built, and a symbol without
   a bound leaves its intermediates with a `malloc` of their own. When the loops can be written in the symbols, the program takes the sizes at run time and
   runs at any size up to the bound (stage 7, step 2, below); otherwise the loops have the concrete sizes.
-- **Not done**: no tiling, vectorization, threads or GPU; the loops are plain nested `for`s that the C compiler optimizes. No dynamic shapes in the loops. No
+- **Not done**: no tiling, explicit vectorization, threads or GPU; the loops are plain nested `for`s (a reduction's with the row-wise order above) that the C compiler optimizes. Blocking four rows of a matmul or the columns gained 0 to 40% in a C experiment and `-mavx2`/`-march=native` about as much, with the second a risk for a cached library moved to another CPU: not done. No dynamic shapes in the loops. No
   in-place reuse of an input by an output (see Memory). An output that is a reshape of a reduction is copied.
 - **Hexagon**: `render_hexagon` is the same renderer for a Hexagon DSP: freestanding C, a static arena, and `Int32` loop nests in HVX
   vectors (`docs/notes/uop-hexagon.md`).

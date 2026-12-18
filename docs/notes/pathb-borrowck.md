@@ -2145,6 +2145,216 @@ its exit status (83 exit 3, 8 exit 0), and no file gained a refusal. The drop is
 pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the
 `no_such_file.ir` stderr difference).
 
+### Library contracts, eighth batch (`tests/pathb-borrow/library8/`)
+
+The census (`scripts/pathb-borrowck-census.sh`) was run on all 154 first-party files of origin/main with a local patch (not committed) that names
+the callee in `calls require lifetime/effect contracts: CALLEE` **and** lists every callee of the refused function that has no summary (a static
+walk of its body, `FNMISSING` lines), so the refusals could be ranked two ways: by the first callee the checker stopped at, chased through the refused
+functions below it to the root that has no body or no summary (`root`), and by the number of refused functions that call a callee at all.
+
+**The census of origin/main (cf26a4fc0)**: 154 first-party files, 17 do not dump (a third-party header is not in the checkout), 9 exit 0, 122 exit 3, 6 time out at the
+900 s limit on a loaded machine (`lib/ast/nfcast_tier.cpp`, `lib/ffi/nfcffi.cpp`, `lib/uop/nfcuop_cgen.cpp`, `lib/uop/nfcuop_tinygrad.cpp`, `lib/ast/cmake/nfcast_cmake_gen.cpp`,
+`tools/pathb-ptx-emit/check_prove.cpp`); 15276 functions checked, 11890 refused, 2 errors (the known ones of "Census triage: first-party errors"). Of the 12013 refusals
+listed (one per function and file), 11669 name a callee without a summary and 344 stop at something else (`contracted calls require direct function symbols` 165, `memory call arguments require known
+local provenance` 32, `a reference member reaches external memory that another argument may reach` 28, ...). By name, 5143 of the refused functions are libstdc++ instantiations
+and 6870 are first-party. So the answer to "how much could be checked" is: about 56% of the functions the checker is given are checked today, **9 files of 154 exit 0**, and the rest is not
+a long list of library contracts: the ranking below is flat and led by first-party functions.
+
+*Ranking 1, by root* (1583 distinct roots; the 40 below cover 4929 of the 11669 functions that name a callee; the callee the checker stopped at in a refused function, followed through the refused functions below it to the callee that has no body, or whose body is checked but
+yields no summary; "files" is the number of files the refused functions are in):
+
+| # | refused functions | files | kind | callee |
+| --- | --- | --- | --- | --- |
+| 1 | 785 | 1 | no summary | `nfcast::owner_proto(nfcast::Frame&)` |
+| 2 | 631 | 1 | no summary | `nfcast::Node::adopt(nfcast::Node*&)` |
+| 3 | 332 | 1 | no summary | `nfcast::ArithBase::~ArithBase()` |
+| 4 | 295 | 6 | no summary | `nfcpoly::detail::Var::src() const` |
+| 5 | 217 | 9 | no summary | `nfcpoly::detail::Var::Var(nfcpoly::detail::Var&&)` |
+| 6 | 180 | 5 | no summary | `nfcuop::hir::Graph::value(int) const` |
+| 7 | 152 | 1 | no summary | `nfcast::CmpBase::~CmpBase()` |
+| 8 | 126 | 3 | no summary | `nfcast::py::is_kind(nfcast::py::Value, nfcast::py::OKind)` |
+| 9 | 113 | 9 | refused | `nfcast::State::strv(std::basic_string_view<char, std::char_traits<char> >)` |
+| 10 | 109 | 3 | no summary | `unsigned char* std::__copy_move<true, true, RA>::__copy_m<unsigned char, unsigned char>(unsigned char*, uns...` |
+| 11 | 108 | 1 | no summary | `nfcast::Value nfcast::read_operand<1>(nfcast::Frame&, nfcast::Opnd const&, nfcast::Node*)` |
+| 12 | 108 | 1 | no summary | `lua54::Ctx::line(std::string const&)` |
+| 13 | 107 | 1 | no summary | `[cycle or non-contract refusal below: _ZN38_INTERNAL_16_nfcast_nodes_cpp_830e79536nfcast40_GLOBAL__N__16_nf...` |
+| 14 | 104 | 2 | no summary | `nfcuop::ut::Tensor::dtype() const` |
+| 15 | 100 | 5 | no summary | `nfcpoly::detail::TypeDesc::operator=(nfcpoly::detail::TypeDesc&&)` |
+| 16 | 95 | 7 | no summary | `unsigned int* std::__copy_move<true, true, RA>::__copy_m<unsigned int, unsigned int>(unsigned int*, unsigne...` |
+| 17 | 91 | 17 | no summary | `std::_Bit_iterator_base::_M_incr(long)` |
+| 18 | 91 | 7 | no summary | `nfcpoly::detail::Var::Var(nfcpoly::detail::Var const&)` |
+| 19 | 87 | 1 | no summary | `refuse(std::string const&)` |
+| 20 | 78 | 6 | no summary | `long* std::__copy_move<false, true, RA>::__copy_m<long const, long>(long const*, long const*, long*)` |
+| 21 | 68 | 3 | no summary | `void std::__copy_move<false, false, RA>::__assign_one<nfcuop::UOp const*, nfcuop::UOp const* const>(nfcuop:...` |
+| 22 | 68 | 6 | no summary | `unsigned int* std::__copy_move<false, true, RA>::__copy_m<unsigned int const, unsigned int>(unsigned int co...` |
+| 23 | 64 | 5 | no summary | `long* std::__copy_move<true, true, RA>::__copy_m<long, long>(long*, long*, long*)` |
+| 24 | 64 | 7 | no summary | `unsigned char* std::__copy_move<false, true, RA>::__copy_m<unsigned char const, unsigned char>(unsigned cha...` |
+| 25 | 60 | 8 | no summary | `std::ranges::__cust_imove::_IMove::__result<std::string* const&>::type std::ranges::__cust_imove::_IMove::o...` |
+| 26 | 55 | 6 | no summary | `nfcast::String::view() const` |
+| 27 | 54 | 3 | no summary | `nfcpoly::detail::class_name_hint[abi:cxx11](void const*)` |
+| 28 | 54 | 6 | no summary | `unsigned int* std::__copy_move<false, true, RA>::__copy_m<unsigned int, unsigned int>(unsigned int*, unsign...` |
+| 29 | 53 | 1 | no summary | `Lowerer::line(std::string const&)` |
+| 30 | 53 | 6 | no summary | `std::_Optional_payload_base<std::string >::_Storage<std::string, false>::_Storage<std::string const&>(std::...` |
+| 31 | 53 | 6 | no summary | `std::__new_allocator<std::__detail::_Hash_node_base*>::deallocate(std::__detail::_Hash_node_base**, unsigne...` |
+| 32 | 51 | 15 | no summary | `__cxa_vec_dtor` |
+| 33 | 45 | 4 | no summary | `std::_Rb_tree<int, int, std::_Identity<int>, std::less<int>, std::allocator<int> >::end()` |
+| 34 | 42 | 2 | no summary | `std::__throw_regex_error(std::regex_constants::error_type)` |
+| 35 | 42 | 1 | no summary | `__dynamic_cast` |
+| 36 | 40 | 6 | no summary | `unsigned long* std::__copy_move<false, true, RA>::__copy_m<unsigned long, unsigned long>(unsigned long*, un...` |
+| 37 | 40 | 1 | no summary | `Spv::t_int(int)` |
+| 38 | 40 | 2 | no summary | `nfcast::py::StateImpl::raise_fmt(nfcast::py::Type*, char const*, ...)` |
+| 39 | 37 | 2 | no summary | `FnCtx::fresh(std::string const&)` |
+| 40 | 37 | 4 | no summary | `std::back_insert_iterator<std::vector<std::string, std::allocator<std::string > > >::operator=(std::string ...` |
+
+*Ranking 2, by callee blockers per function* (the number of refused functions that call the callee at all, so the functions with several blockers count for each; a static walk of
+the body, so it also counts calls the checker would not have reached; `__cxa_free_exception`, which appears in 337 functions and is never reached, is left out):
+
+| # | refused functions | kind | callee |
+| --- | --- | --- | --- |
+| 1 | 330 | refused | `nfcast::ArithBase::~ArithBase()` |
+| 2 | 262 | no summary | `nfcast::Node::rewire(nfcast::Node*)` |
+| 3 | 261 | no summary | `nfcast::owner_proto(nfcast::Frame&)` |
+| 4 | 211 | refused | `nfcpoly::detail::Var::~Var()` |
+| 5 | 165 | refused | `nfcast::ArithBase::ArithBase(int, nfcast::Node*, nfcast::Node*)` |
+| 6 | 162 | refused | `nfcast::ArithBase::bind()` |
+| 7 | 150 | refused | `nfcast::CmpBase::~CmpBase()` |
+| 8 | 113 | no summary | `__cxa_vec_cleanup` |
+| 9 | 113 | no summary | `__cxa_vec_dtor` |
+| 10 | 111 | no summary | `nfcpoly::detail::Var::Var(nfcpoly::detail::Var&&)` |
+| 11 | 109 | refused | `std::vector<nfcpoly::detail::TypeDesc, std::allocator<nfcpoly::detail::TypeDesc> >::push_back(nfcpoly::deta...` |
+| 12 | 107 | no summary | `nfcpoly::detail::TypeDesc::operator=(nfcpoly::detail::TypeDesc&&)` |
+| 13 | 101 | no summary | `__vcall:nfcast::ArithBase:17` |
+| 14 | 99 | refused | `nfcast::arith_deopt(nfcast::Frame&, nfcast::ArithBase*, nfcast::Value const&, nfcast::Value const&)` |
+| 15 | 92 | no summary | `nfcast::py::NRes::ret(nfcast::py::Value)` |
+| 16 | 83 | refused | `nfcpoly::detail::declare_method(nfcpoly::detail::Impl*, nfcpoly::detail::ClassInfo*, std::string const&, st...` |
+| 17 | 83 | refused | `nfcast::Rets::push(nfcast::Value const&)` |
+| 18 | 82 | no summary | `nfcast::py::is_kind(nfcast::py::Value, nfcast::py::OKind)` |
+| 19 | 80 | refused | `nfcast::py::vobj(nfcast::py::Obj*)` |
+| 20 | 77 | refused | `nfcast::State::rt_error(std::string const&)` |
+| 21 | 75 | refused | `nfcast::CmpBase::CmpBase(int, nfcast::Node*, nfcast::Node*)` |
+| 22 | 74 | no summary | `__vcall:nfcast::CmpBase:17` |
+| 23 | 72 | refused | `nfcast::cmp_deopt(nfcast::Frame&, nfcast::CmpBase*, nfcast::Value const&, nfcast::Value const&)` |
+| 24 | 72 | refused | `nfcast::CmpBase::bind()` |
+| 25 | 68 | refused | `nfcast::ArithGen* nfcast::respec<nfcast::ArithGen, int&, nfcast::Node*&, nfcast::Node*&>(nfcast::Frame&, nf...` |
+| 26 | 64 | refused | `nfcast::ArithGen::compute(nfcast::Frame&, nfcast::Value const&, nfcast::Value const&)` |
+| 27 | 64 | refused | `lua54::reg(lua54::Ctx&, unsigned int)` |
+| 28 | 64 | no summary | `nfcast::py::StateImpl::raise_fmt(nfcast::py::Type*, char const*, ...)` |
+| 29 | 62 | refused | `nfcast::py::StateImpl::raise(nfcast::py::Type*, std::basic_string_view<char, std::char_traits<char> >)` |
+| 30 | 62 | no summary | `std::pair<std::_Rb_tree_node_base*, std::_Rb_tree_node_base*>::pair(std::_Rb_tree_node_base* const&, std::_...` |
+| 31 | 58 | refused | `nfcpoly::Value::~Value()` |
+| 32 | 53 | no summary | `lua54::Ctx::line(std::string const&)` |
+| 33 | 52 | no summary | `nfcuop::ut::wrap(nfcuop::ut::Tensor const&, nfcuop::UOp const*)` |
+| 34 | 52 | no summary | `nfcpoly::detail::Var::Var(nfcpoly::detail::Var const&)` |
+| 35 | 52 | refused | `SFn::res(unsigned int, std::initializer_list<unsigned int>)` |
+| 36 | 49 | refused | `nfcast::py::check_args(nfcast::py::StateImpl*, nfcast::py::CallArgs const&, char const*, int, int, bool)` |
+| 37 | 49 | refused | `nfcuop::np::Tensor::dtype() const` |
+| 38 | 48 | no summary | `nfcast::py::StateImpl::tname(nfcast::py::Value)` |
+| 39 | 48 | refused | `std::stack<std::__detail::_StateSeq<std::__cxx11::regex_traits<char> >, std::deque<std::__detail::_StateSeq...` |
+| 40 | 47 | refused | `skip_literal(std::string const&, long)` |
+
+What the ranking says. (1) The largest roots are first-party functions that read through a **pointer member** (`owner_proto` walks `Frame::prev`, `Node::adopt`, `Tensor::dtype() const { return u_->dtype; }`):
+a load through a pointer held in argument memory is `unknown pointer provenance`, so no summary is inferred, and every function that calls one is refused. `(held K OFF MODE)` exists for
+reference members only; a summary form for "reads what the plain pointer member at OFF points to" (checked at the call against the pointer state of the argument's bytes) is the one
+checker change that would move most of this list. (2) The next group is a function **declared in a header and defined in another translation unit** (`nfcpoly::detail::Var::Var(Var &&)`,
+`Var::src()`, `nfcuop::hir::Graph::value(int)`): a per-file census cannot see a body, and no contract file for first-party code exists. (3) `std::__copy_move<..>::__copy_m` of scalars
+(1279 functions rooted in 69 instances over scalar and pointer element types): the extents of the two ranges are a pointer difference no contract form names. (4) The library contracts of this batch address
+`std::_Bit_iterator_base::_M_incr` (78 roots, 17 files), the mutex calls (`pthread_mutex_lock`: 27 roots in the first 115 files), `__cxa_thread_atexit` and the forwarded string literals; the rest of
+the library items (`__cxa_vec_dtor`, `__dynamic_cast`, `std::regex`) are refused on purpose (a destructor loop over a local array the drop obligations do not see, an interior pointer of unknown offset, a
+state machine with a hundred blockers).
+
+
+What was added (`pathb-libc.effects`, `pathb-containers.effects`, `pathb-stdlib.effects`, `pathb-stdio.effects`, `pathb-string.effects`; each has an
+accepted and a must-reject fixture in `library8/`, `// EXIT:`/`// DIAG:`; `known_*.cpp` pin the current behaviour of a gap):
+
+**Locks** (`mutex_ok.cpp`, `mutex_nested_guards_ok.cpp`, `cv_wait_ok.cpp`, `pthread_ok.cpp`, `pthread_local_ok.cpp`; `pthread_dead_refused.cpp`, `mutex_dead_refused.cpp`,
+`unique_lock_dead_refused.cpp`, `shared_lock_dead_refused.cpp`, `mutex_direct_lock_refused.cpp`, `cv_wait_null_lock_refused.cpp`): `pthread_mutex_lock/trylock/unlock`,
+`pthread_cond_signal/broadcast/wait` and `pthread_rwlock_*` take the lock object by address (`(addr void)`: it has to be live and its loans active; nothing is read,
+kept or conflicted with, since a program never reads the bytes of a lock). The **RAII guards** are described, and the mutex's own members are not: libstdc++'s
+`std::mutex::lock()` calls `__gthread_mutex_lock`, which has no contract (the first version described the `<gthr-posix.h>` wrappers and accepted `m.lock(); m.lock();`, an unlock of
+a mutex nobody locked and a lock of a mutex destroyed and rebuilt by placement new), so a program's own `m.lock()`, `m.unlock()`, `std::lock` and `scoped_lock` are
+refused (`mutex_direct_lock_refused.cpp`). `std::lock_guard`, `std::unique_lock` and `std::shared_lock` call their mutex through a pointer member, which inference cannot
+follow (`memory call arguments require known local provenance`), so their constructor from a mutex, destructor (`lock_guard`, `shared_lock`; `unique_lock`'s is inferred over
+its described `unlock`), `lock`, `unlock` and `try_lock` have `system-effects` templates, trusted (their bodies are not checked). `(uses 0 0)` says the mutex pointer is used at the call
+(an ended mutex is `use-after-scope`); the constructors store the mutex's address as `(into 0 0 (from-arg 1 0 shared))`, a **shared** loan: a mutex is internally synchronized, so
+two guards of one mutex (a `recursive_mutex` locked twice, two `shared_lock`s, two `defer_lock` unique_locks, a new guard while a `unique_lock` is unlocked) and a mutex passed by
+reference while a guard lives are legal (an exclusive loan reported `loan-conflict` errors on all of them); only ending the mutex while a guard still holds it is an error.
+`std::unique_lock`'s `lock()`, `unlock()` on a lock that does not own or holds no mutex throw (`system_error`), so they are safe to accept. `std::condition_variable`'s constructor,
+destructor, `notify_one`, `notify_all` and `wait(unique_lock &)` (libstdc++.so functions) take the object by address; `wait` calls the mutex the lock holds, so it has `(derefs 1 0)`: a default-constructed lock
+(null mutex) is `unknown pointer provenance` (`cv_wait_null_lock_refused.cpp`). `std::__throw_system_error(int)`, `__throw_bad_optional_access`, `__throw_bad_variant_access`
+and `__throw_bad_weak_ptr` are noreturn throwers like the ones before them.
+A `std::condition_variable::wait` with a predicate stays refused when the closure captures `this` (the front end gives such a closure no layout).
+**Gaps**: one thread is modelled, so a deadlock (two non-recursive guards of one mutex) is not reported; `cv.wait(lk)` on a lock that is not owned (after `unlock()`) is not reported;
+`(addr void)` does not check that a raw `pthread_mutex_t` was initialized, nor that the pointer is not null (`known_pthread_uninit_accepted.cpp`), and the C calls have no lock-state either.
+
+**Atomics, thread-local destructors** (`atomics_ok.cpp`, `atomic_local_refused.cpp`): the `__atomic_load/store/exchange/fetch_{add,sub,and,or,xor}_{1,2,4,8}`
+builtins `std::atomic<bool>`, `<char>`, `<short>` and `<long>` use (the fourth batch described the 4- and 8-byte adds and loads) with the same trust: the
+object is `(external void)`, so a global or heap atomic is accepted and a local one is refused. `__cxa_thread_atexit` (a `thread_local` object with a destructor)
+is `__cxa_atexit`'s contract.
+
+**String literals forwarded to constructors** (`literal_ok.cpp`; `literal_local_array_refused.cpp`, `literal_pointer_vector_refused.cpp`,
+`literal_uninit_array_refused.cpp`): three independent causes made `std::pair<std::string, int>("lit", n)`, `m.emplace("k", v)` and `v.emplace_back("lit")` refused.
+(1) The sixth batch's `std::forward<const char (&)[N]>` contract (`read`) was **never applied**: an `(array N (const char))` has no semantic layout (the
+constructor of the contract table drops a form that names one without a word), so every instance was refused as a callee without a contract. It is `addr`
+now (the array is named by address, `from-arg 0 0 auto`). (2) `BorrowLayouts#field_type` did not see through `const`, so a first-party function with a
+`const char (&)[N]` parameter, such as `std::pair`'s inferred converting constructor, had no summary; a `const` member or element has the layout of its type, and the
+inferred summary reads the array (an uninitialized local array passed to one is reported, `literal_uninit_array_refused.cpp`). (3) The `copy` and `move` modes
+of the container templates took a character array as nothing; it is now an argument that must be **a string literal** (`SYSTEM_LITERAL`: constant data, `rodata?`; else
+`a character array argument must be a string literal`), whatever the element type does with it (a `std::string` copies the characters up to a NUL, a `std::string_view`
+or a `const char *` keeps the address). A first version took any external array: `char g[3] = {'a','b','c'}; m.emplace(g, 1)` read past the global (`literal_global_unterminated_refused.cpp`).
+(`std::string s(g)` of such a global is accepted on main as before: a `cstr` read of external memory is untracked.)
+
+**std::exception_ptr** (`exception_ptr_ok.cpp`): `std::current_exception()` stores a pointer to the in-flight exception object, which the runtime allocated on the heap
+(`(into 0 0 (external))`), `std::rethrow_exception` has **no contract** (a null handle, default-constructed or `current_exception()` outside a handler, is undefined there: `exception_rethrow_refused.cpp`), `std::swap<void *>` swaps two `void *` variables (`(into 0 0 (loaded 1 0))` and
+the reverse: the pointers keep their provenance, so only external ones: a swap of pointers to locals is refused, `swap_pointer_local_refused.cpp`, and a swap that would store a
+local's address into a heap object is the escape rule's, `swap_pointer_escape_refused.cpp`) and the handle's move assignment is `move` (the handle holds only a heap pointer).
+
+**`is >> std::ws`** (`ws_ok.cpp`, `ws_user_manipulator_refused.cpp`): `std::ws` is an instantiation libstdc++.so holds, so the module only declares it and the
+manipulator rule (`named directly in the call`, `SYSTEM_FUNCTIONS`) refused it. A function of namespace std (`_ZSt...`) that an `--effects` file gives a contract is the library's too;
+the contract is `write` of the `istream`. A manipulator of the program's own is still refused.
+
+**std::vector<bool>** (`vector_bool_ok.cpp`; `vector_bool_stale_ref_refused.cpp`, `vector_bool_stale_read_refused.cpp`, `vector_bool_stale_iter_refused.cpp`,
+`vector_bool_dead_refused.cpp`): the bits are words the vector owns, and `std::_Bit_reference` (a word pointer and a mask) and the iterators `_Bit_iterator` and
+`_Bit_const_iterator` (a word pointer at offset 0 and a bit offset) hold a pointer into them as a `__normal_iterator` holds one into a vector's elements. `operator[]`
+takes the owned storage under a **shared** loan (two bit references of one vector are live together, `v[3] = v[1]`; an exclusive loan reported `inactive-loan` on that
+legal statement), `begin()` as the vector's own does, so `push_back`, `resize` or `assign` while a reference or iterator is still used is `loan-conflict`. The bit
+operations (`operator bool`, `operator=`, `flip`, `==`, `<`, the iterators' `*`, `[]`, `++`, `--`, `+=`, `-=`, `+`, `==`, `-`) are described with a new contract
+form **`(derefs K OFF)`**: as `(uses K OFF)`, and the callee reads or writes through the pointer, so a pointer of **unknown** provenance (an iterator or reference that was
+assigned, or reached through a parameter, whose bytes were copied with no named source) is refused (`unknown pointer provenance`, `vector_bool_dead_refused.cpp`)
+as a load through it is, instead of being accepted unchecked; and it **accesses** the object the pointer is into (a read), so the function's inferred summary reads that parameter and
+the caller's overlap rule fires for `f(v, v)` where `f` holds a bit iterator of one parameter and resizes the other (`c1`-style repros, `vector_bool_alias_refused.cpp`). `derefs` is for the checker's `system-effects` templates only; the QBE emitter never sees them. `(uses K OFF)` may
+now come with a returned alias (`operator=` returns a reference to the bit reference and uses its pointer); the three call-effects validators (the checker, the QBE
+emitter and its oracle) dropped the rule `uses effects describe a void or scalar call` together. Also described: `push_back(bool)`, `resize(n, bool)`, `flip()`,
+and `operator[] const` (a `bool`; `members/vector_bool_value_result.cpp` now expects it accepted). The comparison and difference of two bit iterators need both pointers to be owned pointers under loans of **one** object (`SYSTEM_SAME`, `check_same_object`: `iterators are not tied to one object`),
+so a generic algorithm body (`std::reverse`, `std::count` over `_Bit_iterator`s, whose parameters have no provenance) and a range from two vectors (`std::reverse(v.begin(), w.end())`) are refused
+(`vector_bool_range_two_vectors_refused.cpp`), while a loop over one vector's iterators checks. **Gaps**: the index and the offsets are not
+checked against the size, as `std::vector<T>::operator[]`'s are not (`known_vector_bool_unchecked_index_accepted.cpp`); `at`, `insert`, `erase`, `swap(v[i], v[j])`, `std::fill`
+and `std::copy` over bit iterators are not described.
+
+**Not added, and why** (the census names them; each was tried):
+
+- `std::array` (`operator[]`, `at`, `front`, `data`): the elements are bytes of the object itself, and `(from-arg K 0 KIND)` names one offset, so `a[1] = 3; return a[2]`
+  would read element 0's initialized state for element 2 (an uninitialized read accepted). A sound contract needs a result form that is the checker's own *ranged* pointer
+  over the argument's place (what a dynamic index of a raw local array gives); `std::array::at` also calls `__throw_out_of_range_fmt`, which has no contract (seventh batch).
+- `std::optional`'s `operator*`, `operator->`, `value`, `value_or` and the payload members: the engaged flag is not tracked, so `*o` of a disengaged optional would be an
+  accepted read of an uninitialized payload; and the contract the fourth batch wrote for `_Optional_base_impl::_M_get` (`from-arg 0 0`) is **dropped**: its argument is the
+  empty CRTP base (one byte), the result is the payload (`int`, `std::string`), so the contract's range check fails, and the form is silently left out (as the string-literal
+  `forward` above was). `value()` and `value_or()` check the flag themselves and could be described alone once the payload's layout is named.
+- `std::minmax` (a pair of references to its arguments: two returned aliases of two sources in a pair the layouts do not name) and `std::__copy_move*`, `std::copy` of raw pointer ranges,
+  `__uninitialized_copy_a`, `_M_realloc_insert` (the fifth batch's reasons: the extents cannot be stated).
+- A function that is declared in a header and defined in another translation unit (the largest group of the census: `nfcpoly::detail::Var::Var(Var &&)`, `nfcpoly::Context::impl()`,
+  `nfcuop::Match::operator[]`, ...) has no body in the module and no contract file: a per-file check cannot see it. And a getter that reads through a pointer member
+  (`Tensor::dtype() const { return u_->dtype; }`) has no summary: a load through a pointer held in argument memory is `unknown pointer provenance`, and no summary form says
+  "reads what the pointer member at OFF points to" for a plain pointer (`(held K OFF MODE)` exists for reference members only). Those are not library contracts.
+
+**Census** (`scripts/pathb-borrowck-census.sh` with the callee named in the refusal and the missing callees listed, a local patch not committed; the gate view with the eight effects files,
+`-j 2 -t 900`; the 22 first-party files, of the 115 that finished in the first run, whose refusals name a callee this batch describes, run again with this branch). Refused functions
+1597 -> 1442 (-155, 10%), checked 2670 -> 2557 (the functions with a contract are no longer walked), **0 errors before and after**, no check exit 1, 2 or crash, every file keeps its exit status (all 22 exit 3),
+and no file gained a refusal. The biggest drops: `tools/mrbbc/mrb_rite.cpp` 53 -> 22, `lib/ast/cmake/nfcast_cmake_parse.cpp` 40 -> 7, `tools/mrbbc/mrbbc_lower_main.cpp` 30 -> 19, `tools/mrbbc/mrbbc_dump.cpp` 7 -> 2, `lib/poly/nfcpoly_c.cpp`
+154 -> 144, `lib/ast/nfcast_jitprof.cpp` 121 -> 106. **No file leaves exit 3**: what is left in each is a first-party callee with no summary. `tests/pathb-borrow/run.sh` passes 2026, `tests/pathb-ir/run.sh` and
+`tests/borrowck/run.sh` pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the `no_such_file.ir` stderr difference).
+Cross-checks: every accepted fixture compiles and runs clean under AddressSanitizer and UBSan (`atomics_ok`, `exception_ptr_ok`, `literal_ok`, `mutex_ok`, `pthread_ok`, `swap_pointer_ok`, `vector_bool_ok`, `ws_ok`), and
+the rejected `vector_bool_dead_refused` and `vector_bool_stale_read_refused` are a use-after-scope and a heap-use-after-free under the sanitizer.
+
 ### Heap allocation (`scripts/pathb-heap.effects`)
 
 The global `operator new` forms return external memory, and the `operator delete` forms take it:
@@ -2487,10 +2697,12 @@ four forms describe where a pointer an argument holds points, and what a call do
   there): external and owned memory stay so, a pointer into a local array becomes its ranged view, an unknown pointer
   stays unknown, and any other local pointer is refused, as arithmetic on it is. A pointer stored in memory the checker
   does not track is unknown. A loaded result has no other source.
-- `(uses K OFF)`, after the result type of a void or scalar call: the callee uses the pointer held at byte `OFF` of
+- `(uses K OFF)`, after the result type of a call: the callee uses the pointer held at byte `OFF` of
   argument `K` as a value (an iterator comparison compares it). It must not point into ended storage
   (`use-after-scope`) or through an ended loan (`inactive-loan`), as a dereference must not, and its loans count as
-  used at the call. Nothing is accessed through it.
+  used at the call. Nothing is accessed through it. It may come with a returned alias (`_Bit_reference::operator=`
+  returns the reference and uses its word pointer). `(derefs K OFF)` (the checker's `system-effects` templates only) is
+  `uses` for a callee that reads or writes through the pointer: one of unknown provenance is refused, as a load through it is.
 - `(advance T)`, an argument effect: a `write` that moves each pointer wholly inside the value within the object it
   points into, as `loaded` moves it (an iterator's `++`). The pointers keep their provenance instead of becoming
   unknown, so the iterator still holds its vector's loan after `++`. It needs one place, as `init` does.
@@ -3577,6 +3789,78 @@ gate exit 0 for 8, 3 for 125, 1 for 1 (`lib/ast/nfcast_nodes.cpp`), timeout for 
   Sound: a flag is a guard flag only when it is stored the constants 0 and 1 and nothing else, so a known single value holds on
   every path; the other arm cannot run. Tests `members/new_by_value_arg_ok.cpp`, `new_by_value_arg_dangling.cpp` (an error in
   such a function is still reported).
+
+### Coverage of the census (files that produced no IR, and the one that timed out)
+
+The census of 154 files had 17 that gave no IR (dump exit 1 or 4) and one (`lib/uop/nfcuop_cgen.cpp`) that timed out in the checker. Why,
+and what changed:
+
+| file(s) | why | now |
+| --- | --- | --- |
+| `tools/xdna-llm/kernels/*.cc` (4), `lib/sycl-ggml/stubs/fused-gemm.cpp`, `lib/pathb/call_qt.cpp`, `lib/poly/nfcpoly_{lua,js}.cpp` | headers of third-party SDKs that are not in the checkout (`aie_api/aie.hpp`, `fused-gemm.hpp` from ggml, Qt, `lauxlib.h`, `quickjs.h`; `3rd/quickjs` is an uninitialized submodule here) | still not lowered, a header problem, not a defect (the kernels need the AMD AIE toolchain) |
+| `lib/poly/nfcpoly_php.cpp` | `phprt.h` is in `tools/phpfe/runtime` | `CENSUS_INC` gains it for this file (`extra_inc` in the script): lowered and checked |
+| `lib/poly/nfcpoly_python.cpp` | `Python.h` is the interpreter's include directory | `-I` of `sysconfig`'s `include`: lowered and checked |
+| `tools/onnx-remote-workers/{hexagon,axcl}/*.cpp` | `remote_transport.h` (`3rd/onnx-remote-transport`) and the vendor SDK headers (`remote.h`, `axcl.h`) | `-I3rd/onnx-remote-transport` and the test stubs the workers' own checks use (`hexagon/test/stub`, `axcl/test/axcl_stub`): lowered and checked |
+| `tools/gc7000/glsl.cpp`, `tools/pathb-amdgpu-emit/main.cpp`, `tools/phpfe/php_lower.cpp`, `lib/ast/rb/nfcast_rb.cpp`, `tools/mrbbc/mrb_lower.cpp` | the front end **crashed** (SIGSEGV, no message; `pathb-dump.rb` reported exit 1) | see below |
+
+**Front-end crashes.** EDG's constexpr interpreter dereferences a NULL list in `detach_partial_destructions` (`interpret.c`) when it
+tries to constant-evaluate a large `std::set<std::string>`/`std::map<std::string, ...>` initializer (12 or more rows of strings, 100 for a
+set in a function-local `static const`) and gives up part way: `while (*p_dlist != saved_dlist)` walks off the end of a list the failed
+evaluation already unwound. Only C++20 and later run the interpreter on a dynamic initializer, so `-std=c++17` is spared; any file that
+has such a table fails to lower, which is why these five did. The fix is one line in the front end (`3rd/edg/src/interpret.c`; the patch
+is `while (*p_dlist != saved_dlist && *p_dlist != NULL)`: the unwound registrations are gone, so there is nothing to detach), pending in
+the EDG repository. Until it is merged `pathb-dump.rb` says `the front end crashed (signal 11)` (it used to exit 1 with no message) and the
+census lowers such a file a second time with `--max_depth_constexpr_call=1` (the interpreter then stops before the initializer's
+constructors; the tables stay dynamic initializers, which is all the borrow facts need). That makes `glsl.cpp`, `amdgpu-emit/main.cpp`,
+`php_lower.cpp` and `nfcast_rb.cpp` lower with an unpatched front end; `mrb_lower.cpp` does not, because it also has a
+`std::tie` of 64+ lambdas that needs `--pending_instantiations=200` (EDG's default is 64) and the depth limit of 1 breaks `std::tuple`.
+The census passes that option for it.
+
+**Results** (`scripts/pathb-borrowck-census.sh -j 1`, the gate view with the eight effects files; the files now lowerable):
+
+| file | lowered IR | exit | inferred | checked | refused | errors |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tools/gc7000/glsl.cpp` | 3 MB | 3 | 87 | 112 | 33 | 0 |
+| `lib/poly/nfcpoly_php.cpp` | 10 MB | 3 | 176 | 217 | 102 | 0 |
+| `lib/poly/nfcpoly_python.cpp` | 9 MB | 3 | 74 | 94 | 94 | 0 |
+| `tools/onnx-remote-workers/hexagon/remote_hexagon_worker.cpp` | 15 MB | 3 | 101 | 124 | 66 | 0 |
+| `tools/onnx-remote-workers/axcl/remote_axcl_worker.cpp` | 15 MB | 3 | 209 | 256 | 110 | 0 |
+| `tools/pathb-amdgpu-emit/main.cpp` | 15 MB | 3 | 287 | 349 | 133 | 0 |
+| `lib/ast/rb/nfcast_rb.cpp` | 86 MB | 3 | 5850 | 5956 | 7136 | 0 |
+| `lib/uop/nfcuop_cgen.cpp` (was a 900 s timeout) | 28 MB | 3 | 442 | 536 | 291 | 0 |
+| `tools/phpfe/php_lower.cpp` | 36 MB | the checker's process was killed at 7.4 GB (cgroup OOM) twice | | | | |
+| `tools/mrbbc/mrb_lower.cpp` | 161 MB | timeout at 3000 s | | | | |
+
+No lifetime error in any of them. `php_lower.cpp` and `mrb_lower.cpp` lower but are too big for the checker in its current form
+(memory in the first, time in the second); they are the next targets.
+
+**`lib/uop/nfcuop_cgen.cpp`.** A sampling profile (a thread taking the main thread's backtrace) put nearly all of the time in
+the guard-flag shadows (`guard_shadow_join`, `guard_shadow_keep`): a join or a block's end asked, for every success flag of the
+function (one per call that can fail, hundreds in `Renderer::cl_matmul`'s lambdas), for that flag's entries with a scan of the whole
+state, and then for the entries to drop with a second scan. The scans are now one native `grep` of the state per join (`guard_index`,
+made when a flag first needs it), and the shadows to drop come from that list. `join_values` returns a frozen (already sorted, widened)
+join result when the other side adds nothing, and `widen` returns a list with fewer than two members as it is. The results are
+unchanged (`tests/pathb-borrow`, `tests/borrowck`; and on this file the whole standard output and standard error of the old and the new checker are
+byte-identical). The file's check takes 14 minutes of CPU on a quiet machine (the old checker: 32 minutes); a single lambda of `cl_matmul` still takes about 3 minutes. The rest is the number of `solve` rounds times the
+size of the state (`join_states`), which only a change of representation (a persistent state) would cut.
+
+### Objects with uninitialized members
+
+`lib/ast/nfcast_tier.cpp` `make_meta` reported `uninitialized` for `MProto mp;` (a struct of scalars set one by one and
+`std::vector`/`std::string` members). The code is correct: the constructor initializes the vectors and the string, and each
+scalar is stored before `std::move(mp)` reads it. The checker was wrong. A constructor that leaves a scalar member alone cannot be
+summarized as `init` (not every byte is written), so inference falls back to `write`, which the caller checks as a mutation of
+initialized bytes; the destructor of an object with such a member gets the same summary. The call then reads the members that
+were never written. A summary does not say which bytes the callee reads, so the checker cannot tell the constructor and
+destructor, which do not read them, from a function that does. A call whose callee is a constructor or destructor (the Itanium
+names `C1E`, `C2E`, `C3E`, `D0Ev`, `D1Ev`, `D2Ev`) with a first argument of a struct type that has uninitialized bytes is now
+refused (`constructor or destructor call on an object with uninitialized members`), not reported. The match is on the
+name, so an identifier that holds one of them is refused too, which only refuses more. A plain function that reads a
+member left uninitialized is still an `uninitialized` error (`emitted/partial_struct_read_error.cpp`,
+`emitted/ctor_object_member_read_error.cpp`). The cost: a read of a never-written member of an object with a constructor or
+destructor is refused at its construction, not reported at the read. Tests `uninit_members/ctor_init_member_ok.cpp` (every
+member initialized: accepted), `uninit_members/ctor_uninit_member_refused.cpp`. The other census error, `regex_traits::value`, is
+a separate defect (fixed in its own change).
 
 ## CI gate
 

@@ -100,6 +100,9 @@ while i < args.size
     # there is left as it is for the front end to search
     user_opts.push("--preinclude", File.exist?(v) ? HostSys.abs_path(v) : v)
   when /\A--gnu[-_]version=/ then user_gnu = ["--gnu_version=#{arg.sub(/\A--gnu[-_]version=/, "")}"]
+  # the front end's own limit on constexpr call nesting (default 256): 1 stops its interpreter from folding a large
+  # container initializer, which crashes it under C++20 and later (docs/notes/pathb-borrowck.md, "Front-end crashes")
+  when /\A--max_depth_constexpr_call=\d+\z/, /\A--pending_instantiations=\d+\z/ then user_opts << arg
   when "-Wno-narrowing" then user_opts.push("--diag_warning=narrowing_conversion")
   when "--dialect=g++" then fe_dialect = "g++"
   when "--dialect=clang" then fe_dialect = "clang"
@@ -205,7 +208,11 @@ files.each do |file|
   cmd = [cpfe, *posix_def, *darwin_opts, "-D__CHAR_BIT__=8", std, dialect, "--wdir", "/", *gnu_opts, *tused, *user_opts,
          *sys_inc, *target_opts, *cuda_device_opts, *eh_tls, "--sys_include=#{base}/include", f]
   system(env, *cmd, chdir: base)
-  status = $?.exitstatus || 1 unless $?.success?
+  unless $?.success?
+    status = $?.exitstatus || 1
+    # a signal is no exit status: say so, since the front end printed nothing
+    warn "pathb-dump: the front end crashed (signal #{$?.termsig}) on #{file}" if $?.signaled?
+  end
   File.delete(ti) if !had_ti && File.exist?(ti)
 end
 exit status

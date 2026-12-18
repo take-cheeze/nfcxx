@@ -856,7 +856,6 @@ class BorrowCallEffects
       end
       # (uses K OFF): the callee uses the pointer held at byte OFF of argument K, a read, write or advance argument (an
       # iterator comparison compares it), so it must not point into ended storage or through an ended loan.
-      raise refused, 'uses effects describe a void or scalar call' unless uses_forms.empty? || !(alias_result || external_result || unknown_result)
       uses = uses_forms.map do |form|
         raise bad, 'uses contract form' unless form.length == 3
         loaded_source.call(form)

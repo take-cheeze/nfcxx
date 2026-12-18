@@ -435,6 +435,10 @@
 (call-effects "_ZNSt15__exception_ptr13exception_ptr9_M_addrefEv" (returns void) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt15__exception_ptr13exception_ptrE"))))
 (call-effects "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv" (returns void) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt15__exception_ptr13exception_ptrE"))))
 
+; Eighth batch. current_exception() fills the caller's exception_ptr (the sret temporary) with a pointer to the in-flight exception object, which
+; the runtime allocated on the heap (external memory: no local reaches it); outside a handler it stores null. std::rethrow_exception has NO contract: a null
+; exception_ptr (default-constructed, or current_exception() outside a handler) is undefined there, and no state tracks whether a handle is null.
+(call-effects "_ZSt17current_exceptionv" (returns void (into 0 0 (external))) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt15__exception_ptr13exception_ptrE"))))
 ;
 ; Library batch 7. std::less<T *>::operator() orders two pointers (a total order, and no byte of either object is read): the pointers are
 ; passed by value and not kept, so the objects they name only have to be live (addr void), as for the address of an operand of `==`. It is

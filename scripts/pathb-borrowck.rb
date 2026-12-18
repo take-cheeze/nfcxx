@@ -326,6 +326,8 @@ class BorrowLayouts
   end
 
   def field_type(ty, visiting)
+    # A const-qualified element or member (the `const char` of a string literal's `const char [4]`) has the layout of its type.
+    return field_type(ty[1], visiting) if head(ty) == 'const' && ty.length == 2
     if ty.is_a?(String) && PRIMITIVES.key?(ty)
       n = PRIMITIVES[ty]
       return {size: n, align: n, used: (0...n).to_a, objects: [], pointers: []}
@@ -486,7 +488,8 @@ class BorrowCallEffects
     alias_forms = f[2].drop(2)
     # (into K OFF SOURCE) forms say where a pointer an argument holds after the call points (see below).
     into_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'into' }
-    uses_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'uses' }
+    # (derefs K OFF): as (uses K OFF), and the callee reads or writes through the pointer, so a pointer of unknown provenance is refused (checker only).
+    uses_forms = alias_forms.select { |g| g.is_a?(Array) && (g[0] == 'uses' || g[0] == 'derefs') }
     # (held K OFF MODE): the callee reaches the object a reference member of argument K refers to (see below).
     held_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'held' }
     # (success zero), (success arg K), (success nonzero): the call succeeded when its integer result is 0, or equals argument K
@@ -748,10 +751,9 @@ class BorrowCallEffects
     end
     # (uses K OFF): the callee uses the pointer held at byte OFF of argument K, a read, write or advance argument (an
     # iterator comparison compares it), so it must not point into ended storage or through an ended loan.
-    raise refused, 'uses effects describe a void or scalar call' unless uses_forms.empty? || !(alias_result || external_result || unknown_result)
     uses = uses_forms.map do |form|
       raise bad, 'uses contract form' unless form.length == 3
-      loaded_source.call(form)
+      form[0] == 'derefs' ? loaded_source.call(form).merge(strict: true) : loaded_source.call(form)
     end
     # (held K OFF MODE): the callee reads (or writes) the object that the reference member at byte OFF of argument K
     # refers to, a read or write argument (a method reaches what its object's reference members refer to). The caller
@@ -1007,6 +1009,10 @@ SYSTEM_TIED = {}
 # The functions with an `ownpos` argument (system_effects_instance): name => the argument index of a position that must be exactly
 # begin() or end() of the call's own object (check_own_position).
 SYSTEM_OWNPOS = {}
+# name => the argument indices that must be string literals (a character array a container builds an element from: no NUL is checked, so only constant data qualifies)
+SYSTEM_LITERAL = {}
+# name => the argument indices (two iterators) whose pointers must be owned pointers under loans of one object (std::vector<bool>'s iterator comparison and difference)
+SYSTEM_SAME = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
@@ -1021,6 +1027,8 @@ BORROW_RODATA = {}
 
 class LocalLifetime
   attr_reader :errors
+  # Set on the check of a function the gate reports (not a candidate summary's verification: a refusal there would end the search).
+  attr_accessor :gate
 
   # A call argument that names the module's constant data directly (see BORROW_RODATA).
   def rodata?(x)
@@ -2053,6 +2061,7 @@ class LocalLifetime
   # Merge the origins of one base at different offsets into its ranged view,
   # so that a pointer advanced in a loop converges.
   def widen(values)
+    return values if values.length < 2 # a base needs two members to be widened
     groups = {}
     values.each do |p|
       base = base_origin(p)
@@ -2517,38 +2526,74 @@ class LocalLifetime
     end
   end
 
+  # What guard_object_keys and guard_snapshot read of a state, found in one pass: the byte:, pointer: and strz: entries of the
+  # slots that guard flags name, and the guard entries. A join or a guard_shadow_keep asks for every flag of the function, and
+  # each scan of the whole state for each flag made large functions quadratic. The guard shadows change only guard entries,
+  # so the first list stays right while they are updated. It is made when a flag first needs it: most states have no
+  # shadows to read.
+  def guard_index(state)
+    { state: state, objs: nil, guards: nil }
+  end
+
+  def guard_built(gi)
+    return gi if gi[:objs]
+    slots = []
+    @guard_flags.each_value { |roots| roots.each { |root| slots << @slot_info[root][0].to_s } }
+    slots.uniq!
+    keys = gi[:state].keys
+    gi[:guards] = keys.grep(/\Aguard/)
+    gi[:objs] = slots.empty? ? [] : keys.grep(Regexp.new('\A(?:byte|pointer|strz):(?:' + slots.join('|') + '):'))
+    gi
+  end
+
   # The entries of a guard flag's objects: their storage's bytes and pointers, and the drop flags of their slots.
-  def guard_object_keys(flag, state)
+  # gi is guard_index(state), when the caller has it.
+  def guard_object_keys(flag, state, gi = nil)
     return @success_keys[flag] || [] if flag.start_with?('succ:')
     roots = @guard_flags[flag]
     pre = roots.flat_map { |root| ['byte:' + @slot_info[root][0].to_s + ':', 'pointer:' + @slot_info[root][0].to_s + ':', 'strz:' + @slot_info[root][0].to_s + ':'] }
     drops = @drops.select { |_, d| roots.include?(d[:root]) }.keys.map { |id| drop_key(id) }
-    state.keys.select { |k| pre.any? { |p| k.start_with?(p) } } | drops
+    (gi ? guard_built(gi)[:objs] : state.keys).select { |k| pre.any? { |p| k.start_with?(p) } } | drops
   end
 
   # The snapshot of X's entries over a state's paths where F is v: nil when there are none, :top when unknown.
-  def guard_snapshot(flag, v, state)
+  def guard_snapshot(flag, v, state, gi = nil)
     f = state['flag:' + flag] || ['?']
     return nil unless f.include?(v) || f.include?('?')
     if f == [v]
-      return guard_object_keys(flag, state).to_h { |k| [k, state[k] || ['unknown']] }
+      return guard_object_keys(flag, state, gi).to_h { |k| [k, state[k] || ['unknown']] }
     end
     pre = "guard#{v}:#{flag}:"
     return :top unless state[pre.chomp(':')]
-    state.each_with_object({}) { |(k, a), h| h[k[pre.length..]] = a if k.start_with?(pre) }
+    h = {}
+    (gi ? guard_built(gi)[:guards] : state.keys).each { |k| h[k[pre.length..]] = state[k] if k.start_with?(pre) }
+    h
   end
 
-  def guard_shadow_drop(flag, state)
+  # Drops the shadows of F's objects. gkeys, when given, lists the guard entries of the state: it is kept up to date.
+  def guard_shadow_drop(flag, state, gkeys = nil)
     %w[0 1].each do |v|
       pre = "guard#{v}:#{flag}"
-      state.delete_if { |k, _| k == pre || k.start_with?(pre + ':') }
+      if gkeys
+        gkeys.delete_if do |k|
+          hit = k == pre || k.start_with?(pre + ':')
+          state.delete(k) if hit
+          hit
+        end
+      else
+        state.delete_if { |k, _| k == pre || k.start_with?(pre + ':') }
+      end
     end
   end
 
   def guard_shadow_join(old, edge, merged)
+    oi = guard_index(old)
+    ei = guard_index(edge)
+    mg = nil
     @guard_flags.each_key do |flag|
-      shadows = %w[0 1].map { |v| [v, guard_snapshot(flag, v, old), guard_snapshot(flag, v, edge)] }
-      guard_shadow_drop(flag, merged)
+      shadows = %w[0 1].map { |v| [v, guard_snapshot(flag, v, old, oi), guard_snapshot(flag, v, edge, ei)] }
+      mg ||= merged.keys.grep(/\Aguard/)
+      guard_shadow_drop(flag, merged, mg)
       next if [['0'], ['1']].include?(merged['flag:' + flag]) # one value: X's entries are those of its paths
       shadows.each do |v, a, b|
         next if a == :top || b == :top || (a.nil? && b.nil?)
@@ -2556,7 +2601,11 @@ class LocalLifetime
         b ||= a
         pre = "guard#{v}:#{flag}"
         merged[pre] = ['on']
-        (a.keys | b.keys).each { |k| merged[pre + ':' + k] = join_values(k, a[k] || ['unknown'], b[k] || ['unknown']) }
+        mg << pre
+        (a.keys | b.keys).each do |k|
+          merged[pre + ':' + k] = join_values(k, a[k] || ['unknown'], b[k] || ['unknown'])
+          mg << pre + ':' + k
+        end
       end
     end
   end
@@ -2615,11 +2664,16 @@ class LocalLifetime
 
   # A statement that changes X's entries makes the snapshots stale: drop them.
   def guard_shadow_keep(before, after)
+    bi = ai = nil
     @guard_flags.each_key do |flag|
       next unless after['guard0:' + flag] || after['guard1:' + flag]
       next if @shadow_fresh && @shadow_fresh.include?(flag)
-      keys = guard_object_keys(flag, before) | guard_object_keys(flag, after)
-      guard_shadow_drop(flag, after) if keys.any? { |k| before[k] != after[k] }
+      bi ||= guard_index(before)
+      ai ||= guard_index(after)
+      keys = guard_object_keys(flag, before, bi) | guard_object_keys(flag, after, ai)
+      if keys.any? { |k| before[k] != after[k] }
+        guard_shadow_drop(flag, after)   # (only guard entries change: ai still indexes the others)
+      end
     end
   end
 
@@ -3038,6 +3092,7 @@ class LocalLifetime
   end
 
   def diagnostic(code, place)
+    raise BorrowRefused, 'constructor or destructor call on an object with uninitialized members' if @uninit_refuses && @gate && code == 'uninitialized'
     msg = "#{@name}: #{code}: #{place}"
     msg += " at #{@cur_loc[0]}:#{@cur_loc[1]}" if @cur_loc
     @errors << msg if @report && !@errors.include?(msg)
@@ -4015,6 +4070,16 @@ class LocalLifetime
     end
   end
 
+  # A constructor or destructor by its Itanium name (C1E, C2E, C3E, D0Ev, D1Ev, D2Ev): a name that has one of them as part
+  # of an identifier matches too, which only refuses more.
+  def constructor_name?(name)
+    %w[C1E C2E C3E].any? { |t| name.include?(t) }
+  end
+
+  def member_special_call?(name)
+    %w[C1E C2E C3E D0Ev D1Ev D2Ev].any? { |t| name.include?(t) }
+  end
+
   def apply_call_effects(x, state, returned_id = nil)
     unless x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
       raise BorrowRefused, 'contracted calls require direct function symbols'
@@ -4077,12 +4142,18 @@ class LocalLifetime
         raise BadIR, 'by-value contract argument passed by address'
       end
       origins = value(arg, state)
+      if (SYSTEM_LITERAL[x[2].name] || []).include?(i) && !rodata?(arg)
+        raise BorrowRefused, 'a character array argument must be a string literal'
+      end
       if summary[:manipulator].include?(i)
         # An iostream manipulator is called with the stream and nothing else (std::endl, std::flush). The library's own
         # are trusted to keep no pointer to the stream; a program's own function, or a pointer loaded from memory, could
         # keep it (a global's value), which a noescape contract cannot state: only a library function's address, named
         # right in the call, is accepted.
-        unless arg.is_a?(IRSym) && arg.sig == '&' && SYSTEM_FUNCTIONS.key?(arg.name)
+        # A function of namespace std that the module only declares (std::ws, an instantiation libstdc++.so holds) is the library's too, when an
+        # --effects file gives it a contract.
+        library = arg.is_a?(IRSym) && arg.sig == '&' && arg.name.start_with?('_ZSt') && !@call_effects.lookup(arg.name).nil? && @call_effects.lookup(arg.name)[:declared]
+        unless arg.is_a?(IRSym) && arg.sig == '&' && (SYSTEM_FUNCTIONS.key?(arg.name) || library)
           raise BorrowRefused, 'manipulator argument must name a library function directly'
         end
         resolved << ['addr', 'void', []]
@@ -4399,7 +4470,9 @@ class LocalLifetime
     check_tied_range(resolved, tied, state, args) if tied
     own = SYSTEM_OWNPOS[x[2].name]
     check_own_position(resolved, own, state, args) if own
-    summary[:uses].each { |a| use_held(resolved[a[:arg]], a[:offset], state) }
+    same = SYSTEM_SAME[x[2].name]
+    check_same_object(resolved, same, state) if same
+    summary[:uses].each { |a| use_held(resolved[a[:arg]], a[:offset], state, a[:strict]) }
     positions = summary[:positions] || []
     # A position argument (a vector's iterator) names where the callee inserts or erases. The loans its pointers hold
     # (begin()'s exclusive loan of the container) would conflict with the call's own write of the container, though
@@ -4485,7 +4558,18 @@ class LocalLifetime
           end
           # A mutation requires an existing initialized value and preserves its
           # ownership identity; its resulting pointer contents are unknown.
-          access(origin, state, true, 'exclusive', width, ty)
+          # A constructor or destructor of an object some of whose members are uninitialized (`S s;` with a scalar
+          # member the constructor leaves alone) has `write` here only because it does not initialize every byte
+          # (init is refused) while it touches the other members: it need not read the uninitialized ones. Which
+          # bytes it reads is not in the summary, so the call is refused rather than reported as a read.
+          # A destructor of an object with no initialized byte at all is an error (it was never constructed).
+          @uninit_refuses = index == 0 && bh(ty) == 'struct' && member_special_call?(x[2].name) &&
+                            (constructor_name?(x[2].name) || (0...width).any? { |k| (state[byte_key(root, off + k)] || []).include?('initialized') })
+          begin
+            access(origin, state, true, 'exclusive', width, ty)
+          ensure
+            @uninit_refuses = false
+          end
           record_memory_loan_values(root, off, width, state)
           # The access is mutable even when its input representation is read.
           if own && @loans[own][1] == 'shared'
@@ -4716,6 +4800,25 @@ class LocalLifetime
     raise BorrowRefused, message unless owners.length == 2 && owners[0][0] == owners[1][0]
   end
 
+  # Two iterators that a call compares or subtracts: each pointer must be an owned pointer under a loan of one object (the vector they walk), else the
+  # distance or the order of two unrelated places is asked, which names no range: refused (an iterator of unknown provenance, one of another vector).
+  def check_same_object(resolved, indices, state)
+    message = 'iterators are not tied to one object'
+    places = []
+    indices.each do |k|
+      r = resolved[k]
+      raise BorrowRefused, message unless r && r[2].length == 1 && !r[4]
+      values = state[pointer_key(r[2][0][1], r[2][0][2], 8)] || []
+      raise BorrowRefused, message if values.empty?
+      values.each do |v|
+        id = owned_loan(base_origin(v))
+        raise BorrowRefused, message unless id && @loans[id] && @loans[id][0]
+        places << @loans[id][0]
+      end
+    end
+    raise BorrowRefused, message unless places.uniq.length == 1
+  end
+
   # The `ownpos` argument K of a call: exactly begin() or end() of the object argument 0 names, a temporary of the call.
   def check_own_position(resolved, k, state, args)
     message = "position is not the container's own begin() or end()"
@@ -4726,11 +4829,21 @@ class LocalLifetime
 
   # (uses K OFF): the pointers held at byte OFF of a call argument are used as values (compared), so they must not
   # point into ended storage or through an ended loan, as a dereference must not; nothing is accessed through them.
-  def use_held(resolved, off, state)
+  def use_held(resolved, off, state, strict = false)
+    # (derefs): the callee accesses memory through the pointer, as a dereference does: one of unknown provenance (held in memory the checker
+    # does not track, or stored by a call that named no source) is refused, as a load through it is.
+    raise BorrowRefused, 'unknown pointer provenance' if strict && resolved[4]
     return if resolved[4] # held in memory the checker does not track: unknown, compared without an access
     resolved[2].each do |src|
       values = state[pointer_key(src[1], src[2] + off, 8)] || []
+      raise BorrowRefused, 'unknown pointer provenance' if strict && (values.empty? || values.include?('unknown') || values.include?(INIT_POINTER))
       record_loan_values(values)
+      if strict
+        # The callee reads or writes the memory behind the pointer: an access of the object the pointer is into, so a summary reads the argument
+        # (the caller's overlap rule then sees `f(v, v)` where one parameter's bit iterator is used after the other is resized).
+        values.each { |p| access(p, state, true) }
+        next
+      end
       values.each do |p|
         b = base_origin(p)
         if b.start_with?('ended:')
@@ -5410,6 +5523,7 @@ class LocalLifetime
   def join_values(k, a, b)
     return a if a.length == 1 && b.length == 1 && a[0] == b[0]
     return a if a.frozen? && (a.equal?(b) || a == b)
+    return a if a.frozen? && b.all? { |v| a.include?(v) } # a join's result already holds b: sorted, widened
     values = (a + b).uniq.sort
     values = widen(values) if k.start_with?('value:') || k.start_with?('pointer:')
     values.freeze
@@ -6420,6 +6534,7 @@ def system_effects_instance(templates, f, layouts = {})
     result_type = nil
     enters = false
     callables = []
+    literals = []
     lfunctor = nil
     args = params.each_with_index.map do |p, i|
       mode = t[:modes][i]
@@ -6512,7 +6627,7 @@ def system_effects_instance(templates, f, layouts = {})
       first_pointee = pointee if i == first
       # `addr` takes the object's address only: a union, or a struct the module has no layout for (a node's raw storage), is named
       # as `void`, which has no bytes to describe. A struct with a layout keeps its type (the (owned K ...) sources need it).
-      if mode == 'addr' && kind.nil? && (bh(pointee) == 'union' || (bh(pointee) == 'struct' && !layouts.key?(pointee[1].to_s)))
+      if mode == 'addr' && kind.nil? && (bh(pointee) == 'union' || bh(pointee) == 'array' || (bh(pointee) == 'struct' && !layouts.key?(pointee[1].to_s)))
         next ['addr', 'void']
       end
       # An address-only argument after the object keeps nothing of what it points to (an empty allocator): no copy to bound.
@@ -6596,6 +6711,13 @@ def system_effects_instance(templates, f, layouts = {})
         next ['read', pointee] if mode == 'peek'
         # A pointer element: the call keeps a copy of the pointer, which must be external or null (apply_call_effects).
         next ['keep', pointee] if (mode == 'copy' || mode == 'move') && i != first && bh(pointee) == 'ptr'
+        # A character array (a string literal forwarded to the key or value's constructor: `m.emplace("k", 1)`): the library builds
+        # the element from it and may keep its address (a std::string_view) or copy its characters (a std::string), so the array must
+        # be a string literal (constant data: no NUL is checked, so a global or heap array of unknown content is refused too, SYSTEM_LITERAL).
+        if (mode == 'copy' || mode == 'move') && i != first && bh(pointee) == 'array' && pointee.length == 3 && unconst(pointee[2]) == 'char'
+          literals << i
+          next ['external', 'void']
+        end
         if mode == 'copy' || mode == 'move'
           kept = system_effects_struct(pointee)
           break nil unless i != first && (scalar || kept == SYSTEM_EFFECTS_STRING || (kept && kept == system_effects_struct(first_pointee)) ||
@@ -6611,6 +6733,8 @@ def system_effects_instance(templates, f, layouts = {})
     enters = true if t[:infix] == 'vEEPT_' && t[:prefix].include?('shared_ptrI')
     SYSTEM_ENTER[name] = true if enters
     SYSTEM_CALLABLE[name] = callables unless callables.empty?
+    SYSTEM_LITERAL[name] = literals unless literals.empty?
+    SYSTEM_SAME[name] = [0, 1] if t[:prefix].include?('Bit_iterator_base') && params.length == 2
     SYSTEM_LFUNCTOR[name] = lfunctor if lfunctor
     tied = []
     t[:modes].each_with_index do |m, i|
@@ -7087,6 +7211,8 @@ def main(argv)
   SYSTEM_HELD_OFFSETS.clear
   CLOSURE_OPS.clear
   SYSTEM_CALLABLE.clear
+  SYSTEM_LITERAL.clear
+  SYSTEM_SAME.clear
   SYSTEM_LFUNCTOR.clear
   forms.each do |f|
     if bh(f) == 'borrow-held' && f.length == 3 && bh(f[1]) == 'struct' && f[1][1].is_a?(IRStr) && f[2].is_a?(String)
@@ -7182,6 +7308,7 @@ def main(argv)
   refusal = nil
   functions.each do |f|
     checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)
+    checker.gate = true
     begin
       checker.run
       errors.concat(checker.errors)

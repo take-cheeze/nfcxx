@@ -1,0 +1,1 @@
+- Design note `docs/notes/beam-pathb.md`: a proposed BEAM front end (`tools/beambc`) for Erlang, Elixir and Gleam that lowers `.beam` bytecode to Path B IR as `ocamlbc` does for OCaml, with the M0 spike run on OTP-29.2's erts (`tools/beambc/spike/`: native functions entered from the emulator, calls back, GC, yields). The front end itself is not implemented.
