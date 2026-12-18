@@ -81,6 +81,12 @@ check shared_load tests/mrustc/shared_load.rs "166676166825500000"
 check word_clear tests/mrustc/word_clear.rs "ok"
 check range_push tests/mrustc/range_push.rs "ok"
 check slice_reduction tests/mrustc/slice_reduction.rs "ok"
+if scripts/mrustc-monomir.sh -O tests/mrustc/masked_sum.rs -o "$tmp/masked_sum" &&
+   [[ $("$tmp/masked_sum") == ok ]]; then
+  ok masked_sum
+else
+  bad masked_sum "optimized slice reduction"
+fi
 check spinrw tests/mrustc/spinrw.rs $'[Some(3), Some(0), Some(2), Some(0), Some(1), Some(0), None, Some(0)] None 0\n[Some(6), Some(5), Some(7), None, None] 0 0'
 
 if [[ -n ${compiler_pid:-} ]]; then

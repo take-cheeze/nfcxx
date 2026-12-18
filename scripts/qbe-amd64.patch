@@ -1,5 +1,5 @@
 diff --git a/amd64/emit.c b/amd64/emit.c
-index 5fe22f1..dc782a8 100644
+index 5fe22f1..998d83d 100644
 --- a/amd64/emit.c
 +++ b/amd64/emit.c
 @@ -105,0 +106 @@ static struct {
@@ -16,6 +16,16 @@ index 5fe22f1..dc782a8 100644
 +			i.op == Ovecsubk ? "psubq" : "pand", T.asloc,
 +			stashbits(val, 16), regtoa(i.to.val, SLong));
 +		break;
+@@ -707,0 +719,9 @@ emitins(Ins i, E *e)
++			/* Keep the sign flip off the floating-point dependency chain.
++			 * As for division, save the right operand before replacing it. */
++			if (KBASE(i.cls) && !T.windows) {
++				i.arg[1] = TMP(XMM0+15);
++				emitf("movaps %=, %1", &i, e);
++				emitf("mov%k %0, %=", &i, e);
++				emitf("sub%k %1, %=", &i, e);
++				break;
++			}
 diff --git a/amd64/isel.c b/amd64/isel.c
 index 8983e74..2571940 100644
 --- a/amd64/isel.c
@@ -47,7 +57,7 @@ index 71d8795..ca974bf 100644
 +O(vecsubk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
 +O(vecandk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
 diff --git a/vec.c b/vec.c
-index 16b8ad5..9ee6809 100644
+index 16b8ad5..bd4f5ea 100644
 --- a/vec.c
 +++ b/vec.c
 @@ -197,0 +198,9 @@ isinv(Fn *fn, Loop *lp, Ref r, int k)
@@ -66,21 +76,34 @@ index 16b8ad5..9ee6809 100644
 @@ -349 +358 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
 -		} else if (isidx(lp, a1) && isinv(fn, lp, a0, Kl)) {
 +		} else if (isidx(lp, a1) && isbase(fn, lp, a0)) {
-@@ -939,0 +949,4 @@ findloop(Fn *fn, Blk *H, Loop *lp)
+@@ -388 +397 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
+-	if (ins->op == Oloadsw && ins->cls == Kw) {
++	if ((ins->op == Oloadsw || ins->op == Oloaduw) && ins->cls == Kw) {
+@@ -490 +499,3 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
+-		else if (isinv(fn, lp, a[j], k) || (rtype(a[j]) == RCon && conint(fn, a[j], &c)))
++		else if (isinv(fn, lp, a[j], k) ||
++		         (k == Kw && isinv(fn, lp, a[j], Kl)) || /* broadcast the low word */
++		         (rtype(a[j]) == RCon && conint(fn, a[j], &c)))
+@@ -939,0 +951,4 @@ findloop(Fn *fn, Blk *H, Loop *lp)
 +	if (lp->nst)
 +		for (k=0; k<(uint)lp->nbref; k++)
 +			if (rtype(lp->bref[k]) == RCon)
 +				return rej(__LINE__);
-@@ -2388,0 +2402,5 @@ chkaff(Fn *fn, Blk *h, Blk *b, Ref iv, Ref r, int depth)
+@@ -1513,0 +1529 @@ build(Fn *fn, Loop *lp)
++			case Oloaduw:
+@@ -1537 +1553 @@ build(Fn *fn, Loop *lp)
+-				push(ins->op == Oloadsw && lp->vf == 2 ? Ovecload8 : Ovecload, Kd, t, cloneref(lp, ins->arg[0]), R);
++				push(ins->cls == Kw && lp->vf == 2 ? Ovecload8 : Ovecload, Kd, t, cloneref(lp, ins->arg[0]), R);
+@@ -2388,0 +2405,5 @@ chkaff(Fn *fn, Blk *h, Blk *b, Ref iv, Ref r, int depth)
 +	if (rtype(r) == RCon && fn->con[r.val].type == CAddr) {
 +		a.ok = 1;
 +		a.base = r;
 +		return a;
 +	}
-@@ -2409 +2427 @@ chkaff(Fn *fn, Blk *h, Blk *b, Ref iv, Ref r, int depth)
+@@ -2409 +2430 @@ chkaff(Fn *fn, Blk *h, Blk *b, Ref iv, Ref r, int depth)
 -		if (!x.ok || !y.ok || !req(y.base, R) || (i->op == Oadd && !req(x.base, R) && !req(y.base, R)))
 +		if (!x.ok || !y.ok || (!req(y.base, R) && (i->op == Osub || !req(x.base, R))))
-@@ -2598,0 +2617,157 @@ vecchk(Fn *fn)
+@@ -2598,0 +2620,157 @@ vecchk(Fn *fn)
 +/* SLP for a run of stores of base + k*step at adjacent addresses.
 + * Only consume private address and value adds, with no intervening
 + * memory operation. Keep any odd tail and the original store order. */
@@ -238,7 +261,7 @@ index 16b8ad5..9ee6809 100644
 +	}
 +}
 +
-@@ -2672,0 +2848,5 @@ vec(Fn *fn)
+@@ -2672,0 +2851,5 @@ vec(Fn *fn)
 +	if (!strcmp(T.name, "amd64_sysv")) {
 +		filluse(fn);
 +		for (n=0; n<fn->nblk; n++)

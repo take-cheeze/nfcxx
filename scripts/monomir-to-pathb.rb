@@ -10,6 +10,8 @@
 # whole. Without it, no move or drop obligation is marked.
 
 
+require "digest/sha2"
+
 def split_top(s)
   res = []; depth = 0; cur = ""; instr = false; esc = false
   s.each_char do |c|
@@ -958,9 +960,10 @@ end
 
 def materialize_str(bytes, stmts, regi, lines)
   n = bytes.size
-  data_name = "strlit_#{bytes.hash.abs}"
-  unless lines.any? { |l| l.include?("(data #{data_name.inspect}") }
-    lines << "(data #{data_name.inspect} (array #{n+1} (const char)) (string \"#{encode_pb_str(bytes)}\"))"
+  data_name = $literal_names[[:strlit, bytes]] ||= begin
+    name = "strlit_#{Digest::SHA256.hexdigest(bytes.pack("C*"))}"
+    lines << "(data #{name.inspect} (array #{n+1} (const char)) (string \"#{encode_pb_str(bytes)}\"))"
+    name
   end
   $lit_slots ||= []
   slot = "strtmp#{$lit_slots.size}"
@@ -978,9 +981,10 @@ end
 
 def materialize_bytes(bytes, stmts, regi, lines)
   n = bytes.size
-  data_name = "bytelit_#{bytes.hash.abs}"
-  unless lines.any? { |l| l.include?("(data #{data_name.inspect}") }
-    lines << "(data #{data_name.inspect} (array #{n} unsigned_char) #{n == 0 ? "(zero 0 0)" : "(string \"#{encode_pb_str(bytes)}\")"})"
+  data_name = $literal_names[[:bytelit, bytes]] ||= begin
+    name = "bytelit_#{Digest::SHA256.hexdigest(bytes.pack("C*"))}"
+    lines << "(data #{name.inspect} (array #{n} unsigned_char) #{n == 0 ? "(zero 0 0)" : "(string \"#{encode_pb_str(bytes)}\")"})"
+    name
   end
   r1 = regi; regi += 1
   stmts << "(let %#{r1} (ptr unsigned_char) &\"#{data_name}\")"
@@ -2745,6 +2749,7 @@ functions.each do |fn|
   $extern_map[pb_sym(m[1])] = m[2] if m && fn[:body]
 end
 
+$literal_names = {}
 lines = []
 lines << "(ir-module \"#{File.basename(input)}\" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))"
 
@@ -2914,7 +2919,7 @@ functions.each do |fn|
   unless $borrow
     blocks.merge!(MonomirLoops.unroll_bytes(blocks, locals))
     MonomirVector.batch_push(blocks, locals)
-    MonomirVector.unroll(blocks, locals)
+    MonomirVector.unroll(blocks, locals, params)
     native_scan = ENV["MRUSTC_MONOMIR_BSF"] == "1"
     byte_scans = MonomirScalarize.byte_scans(blocks) unless native_scan
     MonomirScalarize.forward_known_arms(blocks, locals, forwarders)

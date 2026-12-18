@@ -177,7 +177,12 @@ predecessor for the division. The zero-inclusive intrinsic keeps its original lo
 Passing `-O` to `scripts/mrustc-monomir.sh` enables the existing QBE vectorizer
 (`-V`). In read-only loops an indexed address may use a global symbol
 directly, including after inlining. Floating-point reassociation stays off
-for Rust. On amd64 SysV the straight-line pass recognizes two integer
+for Rust. For a slice of u32 values combined with an invariant key by XOR,
+OR or AND and then masked and summed into u64, the translator can accumulate
+256 elements in u32 before widening. This requires a constant mask at most
+0xffffff so even the largest subtotal fits. The original loop handles the tail.
+
+On amd64 SysV the straight-line pass recognizes two integer
 patterns inside blocks with arbitrary surrounding control flow.
 
 * Packed zero detection on 8-, 16- and 32-bit fields uses SSE2 with the
@@ -234,7 +239,9 @@ The next unchanged build can hit the source cache directly.
 
 For modules, includes, environment macros, external crates and unfamiliar flags, the driver
 runs mrustc first and keys the backend object on the emitted MIR and dependency layouts.
-The linker always runs using the current crate objects. Requests to keep intermediates or
+The linker always runs using the current crate objects. On Linux x86-64 the
+driver selects LLD when available. Set `NFCXX_LD=` to keep the system compiler's
+default linker or set `NFCXX_LD` to an explicit linker name. Requests to keep intermediates or
 report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
 
 On an object miss, the driver also looks up each reachable function in

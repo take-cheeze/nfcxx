@@ -47,6 +47,15 @@ Dir.mktmpdir do |dir|
   fallback = fn.call(translate.call(changed), "reduce")
   abort "unrolled non-unit stride" unless fallback.scan("(wadd unsigned_long").size == 1
 
+  ENV["MRUSTC_MONOMIR_VECTORIZE"] = "1"
+  masked = compile.call("masked_sum")
+  packed = translate.call(masked)
+  guard = "(const int 256)"
+  abort "missing masked chunk" unless fn.call(packed, "bounded").include?(guard)
+  abort "subtotal could overflow" if fn.call(packed, "overflow").include?(guard)
+  abort "unstable literal symbols" unless translate.call(masked) == packed
+  ENV.delete("MRUSTC_MONOMIR_VECTORIZE")
+
   push = compile.call("range_push")
   guard = "(le.u unsigned_long (const unsigned_long 32)"
   fill = fn.call(translate.call(push), "fill")
