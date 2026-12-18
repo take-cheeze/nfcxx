@@ -16,10 +16,20 @@ calls() ->
      {l1, []}, {l2, ["abc"]}, {l2, [<<"x">>]}, {l2, [1.5]}, {l2, [100000000000000000000]}, {l2, [{k, v}]}, {l2, [#{a => 1}]}, {l2, [zz]}, {l3, []},
      {f2, [fun(A) -> A * 3 end, 5]}, {f2, [lw:f1(10), 5]}, {f3, [[1, 2, 3]]}, {f4, [fun(A) -> A + 1 end, fun(A) -> A * 10 end]},
      {f5, [fun(A) -> A end]}, {f5, [3]},
+     {t1, [fun() -> 1 end]}, {t1, [fun() -> error(boom) end]}, {t1, [fun() -> throw(up) end]}, {t1, [fun() -> exit(down) end]},
+     {t2, [fun() -> erlang:error(badarg) end]}, {t2, [fun() -> throw(x) end]}, {t2, [fun() -> exit(y) end]}, {t2, [fun() -> ok end]},
+     {t2, [fun() -> error(other) end]}, {t3, [fun() -> 7 end]}, {t3, [fun() -> throw(thrown) end]}, {t3, [fun() -> error(e) end]},
+     {t3, [fun() -> exit(x) end]}, {t4, [1]}, {t4, [a]}, {t5, [fun() -> error(z) end]}, {t5, [fun() -> hd([]) end]},
      %% errors: the class and the reason must match
      {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}, {f2, [notfun, 1]}, {f2, [fun(A, B) -> A + B end, 1]}].
 
-run(Calls) -> [one(F, A) || {F, A} <- Calls].
+run(Calls) -> [norm(one(F, A)) || {F, A} <- Calls].
+
+%% the line of the caller (check) in a stack trace differs between the two runs: the calls are at different places
+norm({check, F, A, L}) when is_list(L) -> {check, F, A};
+norm(T) when is_tuple(T) -> list_to_tuple([norm(E) || E <- tuple_to_list(T)]);
+norm([H | T]) -> [norm(H) | norm(T)];
+norm(X) -> X.
 one(F, A) -> try {ok, apply(lw, F, A)} catch C:R -> {C, R} end.
 
 main() ->

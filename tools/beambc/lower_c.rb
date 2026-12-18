@@ -41,6 +41,7 @@ module Beambc
       bf = @bf
       # pass 1: which functions can be lowered at all (a call to one of them may be a direct C call); pass 2: the code
       @lowered = {}
+      @catches = []
       bf.functions.each_with_index do |f, idx|
         lower_function(f, idx)
         @lowered[idx] = true
@@ -48,6 +49,7 @@ module Beambc
         nil
       end
       @locals = []
+      @catches = []
       bf.functions.each_with_index do |f, idx|
         begin
           code, nres = lower_function(f, idx)
@@ -75,6 +77,7 @@ module Beambc
       funs = bf.funs.map { |f| "{#{f[5]}, #{f[3]}, #{f[1] - f[4]}}" } # old uniq, index, arity less the free variables
       head << "static const BcFun #{@p}funs[] = {#{funs.empty? ? '{0, 0, 0}' : funs.join(', ')}};"
       head << "static const ErlFunEntry *#{@p}fe[#{[bf.funs.size, 1].max}];"
+      head << "static Eterm #{@p}catch[#{[@catches.size, 1].max}];"
       head << "static unsigned char #{@p}att[#{[bf.functions.size, 1].max}];"
       head << "static const ErtsCodeMFA *#{@p}mfa[#{[bf.functions.size, 1].max}];"
       # forward declarations of the entries and resume functions
@@ -93,7 +96,11 @@ module Beambc
         tail << "    {#{cstr(bf.atom_name(f[:name]))}, #{f[:arity]}, #{@p}e#{idx}, #{nres + 1}, #{@p}sf#{idx}, #{@p}sa#{idx}, &#{@p}att[#{idx}], &#{@p}mfa[#{idx}]},"
       end
       tail << "    {0, 0, 0, 0, 0, 0, 0, 0}};"
-      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{bf.funs.size}, #{@p}funs, #{@p}fe, #{bf.literals.size}, #{@p}lits, #{@p}lit, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
+      pos = {}
+      funcs.each_with_index { |(idx, _f, _n), i| pos[idx] = i }
+      cs = @catches.select { |ci, _| pos[ci] }.map { |ci, k| "{#{pos[ci]}, #{k}}" }
+      tail << "static const BcCatch #{@p}catches[] = {#{cs.empty? ? '{0, 0}' : cs.join(', ')}};"
+      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{bf.funs.size}, #{@p}funs, #{@p}fe, #{cs.size}, #{@p}catches, #{@p}catch, #{bf.literals.size}, #{@p}lits, #{@p}lit, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
       (head + decl + out + tail).join("\n") + "\n"
     end
 
@@ -158,19 +165,24 @@ module Beambc
       @nres = 0
       @fn = f
       @self = idx
+      @entry_target = {}                  # resume point => the label the entry switch jumps to (a call's R<k>, or a catch handler's label)
+      @catch_labels = {}                  # handler label => resume point, for this function
+      @catches.reject! { |c| c[0] == idx } # lowered again (the second pass): start over
       body = []
       f[:code].each { |_op, name, ops| body.concat(instruction(name, ops)) }
       used_labels = {}
       body.each { |l| l.scan(/goto L(\d+);/) { |(n)| used_labels[n.to_i] = true } }
+      @catch_labels.each_key { |lb| used_labels[lb] = true }
       header = []
       header << "static Eterm #{@p}f#{idx}(Process *c_p, Eterm *reg, int entry, int depth)"
       header << "{"
       header << "    Eterm *E = c_p->stop;"
       header << "    switch (entry) {"
       header << "    case 0: break;"
-      (1..@nres).each { |k| header << "    case #{k}: goto R#{k};" }
+      (1..@nres).each { |k| header << "    case #{k}: goto #{@entry_target[k] || "R#{k}"};" }
       header << "    }"
       header << "START:;"
+      @entry_target.each_value { |t| used_labels[t[1..].to_i] = true if t.start_with?("L") }
       lines = body.reject { |l| (m = l.match(/\AL(\d+):;\z/)) && !used_labels[m[1].to_i] }
       fi = f[:info_label]
       code = header + lines
@@ -239,6 +251,20 @@ module Beambc
       else
         ["if (depth < BC_MAX_DEPTH && c_p->fcalls > 0 && #{@p}att[#{gi}]) { c_p->fcalls--; c_p->stop = E; return #{@p}f#{gi}(c_p, reg, 0, depth + 1); }"]
       end
+    end
+
+    # The handler label of a try or catch is entered by the emulator through a stub, like the instruction after a call: a resume point
+    # whose entry-switch case jumps to the label, and a catch tag (a row of the module's catch table, made at attach) naming it.
+    def catch_tag(lbl_op)
+      lb = lbl(lbl_op)
+      k = @catch_labels[lb]
+      unless k
+        k = resume_point
+        @catch_labels[lb] = k
+        @entry_target[k] = "L#{lb}"
+        @catches << [@idx, k]
+      end
+      "#{@p}catch[#{@catches.index([@idx, k])}]"
     end
 
     def resume_point
@@ -414,6 +440,19 @@ module Beambc
           "      #{dst(ops[5])} = r; }",
           "  } while (0); }"
         ]
+
+      # exceptions
+      when "try", "catch" then ["#{dst(ops[0])} = #{catch_tag(ops[1])}; c_p->catches++;"]
+      when "try_end" then ["c_p->catches--; #{dst(ops[0])} = NIL;"]
+      when "try_case" then ["c_p->catches--; #{dst(ops[0])} = NIL; reg[0] = reg[3];"]
+      when "try_case_end" then ["c_p->fvalue = #{val(ops[0])}; BC_RAISE(EXC_TRY_CLAUSE, #{errstub});"]
+      when "catch_end" then ["c_p->catches--; #{dst(ops[0])} = NIL; E = bc_catch_end(c_p, reg, E);"]
+      when "raise"
+        ["{ Eterm trace = #{val(ops[0])}, value = #{val(ops[1])}; c_p->fvalue = value; c_p->ftrace = trace; erts_sanitize_freason(c_p, trace);",
+         "  c_p->current = NULL; BC_MARK(E, #{errstub}); c_p->stop = E; return THE_NON_VALUE; }"]
+      when "raw_raise"
+        ["if (raw_raise(reg[2], reg[0], reg[1], c_p)) { reg[0] = am_badarg; } else { c_p->current = NULL; BC_MARK(E, #{errstub}); c_p->stop = E; return THE_NON_VALUE; }"]
+      when "build_stacktrace" then ["c_p->stop = E; reg[0] = build_stacktrace(c_p, reg[0]); E = c_p->stop;"]
 
       # errors
       when "badmatch" then ["c_p->fvalue = #{val(ops[0])}; BC_RAISE(BADMATCH, #{errstub});"]

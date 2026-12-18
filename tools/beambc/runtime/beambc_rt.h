@@ -27,6 +27,7 @@ typedef Eterm (*BcFn)(Process *c_p, Eterm *reg, ErtsCodePtr I);
 typedef struct { const char *module, *function; unsigned arity; } BcImport;
 typedef struct { const char *function; unsigned arity; } BcLocal;
 typedef struct { int old_uniq; int index; int arity; } BcFun;   /* a row of the FunT chunk: old uniq, index, arity less the free variables */
+typedef struct { unsigned func; unsigned stub; } BcCatch;   /* a catch handler: the stub (of the function at that position) the emulator jumps to */
 typedef struct { const unsigned char *data; unsigned size; } BcLit;   /* a literal of the module, in external term format */
 
 typedef struct {
@@ -49,6 +50,7 @@ typedef struct {
     unsigned natoms;  const char *const *atom_names;  Eterm *atoms;   /* BEAM atom index i is atoms[i] (0 is unused: nil) */
     unsigned nimports; const BcImport *imports;       Export **imp;  ErtsBifFunc *bif;   /* bif[i]: the C function if import i is a BIF */
     unsigned nfuns;    const BcFun *funs;         const ErlFunEntry **fe;   /* fe[i]: the loader's fun entry for FunT row i */
+    unsigned ncatches; const BcCatch *catches;    Eterm *catch_tags;   /* catch_tags[i]: the catch tag of handler i, made by bc_attach */
     unsigned nlits;    const BcLit *lits;         Eterm *lit;   /* the literals, decoded by bc_attach into a literal area of their own */
     unsigned nlocals;  const BcLocal *locals;         ErtsCodePtr *loc;
     unsigned nfuncs;   BcFunc *funcs;
@@ -97,6 +99,29 @@ static ERTS_INLINE Eterm *bc_hp(Process *c_p, Uint n)
 #define BC_BIF_ERROR(EP, A, B, STUB) do { reg[0] = (A); reg[1] = (B); BC_MARK(E, STUB); c_p->stop = E; c_p->current = &(EP)->info.mfa; return THE_NON_VALUE; } while (0)
 
 #define BC_BIF_ERROR_ARGS(EP, STUB, N, ARGS) do { int i_; for (i_ = 0; i_ < (N); i_++) reg[i_] = (ARGS)[i_]; BC_MARK(E, STUB); c_p->stop = E; c_p->current = &(EP)->info.mfa; return THE_NON_VALUE; } while (0)
+
+/* catch_end: x0 is the value, or THE_NON_VALUE with x1 the reason or the thrown value, x2 the stack trace, x3 the class. */
+static ERTS_INLINE Eterm *bc_catch_end(Process *c_p, Eterm *reg, Eterm *E)
+{
+    if (is_non_value(reg[0])) {
+        if (reg[3] == am_throw) {
+            reg[0] = reg[1];
+        } else {
+            if (reg[3] == am_error) {
+                c_p->stop = E;
+                reg[1] = add_stacktrace(c_p, reg[1], reg[2]);
+            }
+            if ((E - c_p->htop) < (3 + S_RESERVED)) {
+                c_p->stop = E;
+                c_p->fcalls -= erts_garbage_collect_nobump(c_p, 3, reg + 1, 1, c_p->fcalls);
+                E = c_p->stop;
+            }
+            reg[0] = TUPLE2(c_p->htop, am_EXIT, reg[1]);
+            c_p->htop += 3;
+        }
+    }
+    return E;
+}
 
 static ERTS_INLINE Eterm bc_dispatch_addr(Export *ep) { return (Eterm) ep->dispatch.addresses[erts_active_code_ix()]; }
 

@@ -2,6 +2,7 @@
  * the runtime of docs/notes/beam-pathb.md; it is compiled into erts with the patch next to it (otp-29.2.patch). */
 #include "beambc_rt.h"
 #include "external.h"
+#include "beam_catches.h"
 #include "erl_message.h"
 
 #define BC_STUB_WORDS 5   /* [mfa x3] [call_bif] [function pointer] */
@@ -127,6 +128,10 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
     if (!modp || !(h = modp->curr.code_hdr))
         BIF_ERROR(BIF_P, BADARG);
     modatom = BIF_ARG_1;
+    /* catch tags are rows of the catch table, which only the loader's staging may write: take the permission first, before
+     * anything is patched (the BIF starts over if it has to wait) */
+    if (m->ncatches && !erts_try_seize_code_load_permission(BIF_P))
+        ERTS_BIF_YIELD1(BIF_TRAP_EXPORT(BIF_erts_debug_beambc_attach_1), BIF_P, BIF_ARG_1);
 
     for (i = 1; i <= m->natoms; i++)
         m->atoms[i] = bc_atom(m->atom_names[i - 1]);
@@ -179,6 +184,17 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
         attached++;
     }
     (void) modatom;
+    if (m->ncatches) {
+        erts_start_staging_code_ix(0);
+        for (i = 0; i < m->ncatches; i++) {
+            BcFunc *f = &m->funcs[m->catches[i].func];
+            BeamInstr *stub = f->stub_addrs[m->catches[i].stub];
+            m->catch_tags[i] = stub ? make_catch(beam_catches_cons((ErtsCodePtr) stub, BEAM_CATCHES_NIL, NULL)) : NIL;
+        }
+        erts_end_staging_code_ix();
+        erts_commit_staging_code_ix();
+        erts_release_code_load_permission();
+    }
     hp = HAlloc(BIF_P, 3);
     return TUPLE2(hp, make_small(attached), make_small(skipped));
 }
