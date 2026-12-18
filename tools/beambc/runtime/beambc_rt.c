@@ -77,6 +77,35 @@ static void bc_literals(BcModule *m)
     erts_free(ERTS_ALC_T_TMP, frags);
 }
 
+/* The words a function needs in the loaded code for its lowered form: the entry (two words) and 5 for each stub; 0 when the
+ * function has no lowered code. Asked by the loader (emu_load.c, predicates.tab) before the module's atoms exist. */
+Uint bc_min_words(Eterm mod, Eterm fun, Uint arity)
+{
+    BcModule *const *mp;
+
+    if (bc_modules[0] == NULL)
+        return 0;
+    for (mp = bc_modules; *mp; mp++) {
+        BcModule *m = *mp;
+        unsigned i, k;
+
+        if (bc_atom(m->module) != mod)
+            continue;
+        for (i = 0; i < m->nfuncs; i++) {
+            BcFunc *f = &m->funcs[i];
+            Uint n = 0;
+
+            if (f->arity != arity || bc_atom(f->name) != fun)
+                continue;
+            for (k = 0; k < f->nstubs; k++)
+                if (f->stub_fns[k])
+                    n++;
+            return 2 + BC_STUB_WORDS * n;
+        }
+    }
+    return 0;
+}
+
 /* erts_debug:beambc_attach(Module) -> {Attached, Skipped} | undefined (no lowered code for it) */
 BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
 {
@@ -102,6 +131,8 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
     for (i = 1; i <= m->natoms; i++)
         m->atoms[i] = bc_atom(m->atom_names[i - 1]);
     bc_literals(m);
+    for (i = 0; i < m->nfuns; i++)
+        m->fe[i] = erts_fun_entry_put(BIF_ARG_1, m->funs[i].old_uniq, i, h->md5_ptr, m->funs[i].index, m->funs[i].arity);
     for (i = 0; i < m->nimports; i++) {
         m->imp[i] = erts_export_put(bc_atom(m->imports[i].module), bc_atom(m->imports[i].function), m->imports[i].arity);
         m->bif[i] = m->imp[i]->bif_number >= 0 ? bif_table[m->imp[i]->bif_number].impl : NULL;

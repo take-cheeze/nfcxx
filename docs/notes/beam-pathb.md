@@ -4,7 +4,7 @@ Status: **started.** The reader (M1) is done and tested; the first slice of the 
 own `lists` (175 functions) are lowered to C, attached to the loaded modules in a patched erts and give the interpreter's
 results, errors included, with the compiler and `io:format` running on the lowered `lists` ("M2 results"). It beats the interpreter on `fib` and is level on list building, loses on deep non-tail recursion (direct calls between lowered
 functions, a trap to the emulator every 64 levels), takes only a subset of
-the instructions (no funs, `try`, `receive`, binaries, map instructions, floats), and is not wired into the driver. The
+the instructions (no `try`, `receive`, binaries, map instructions, floats), and is not wired into the driver. The
 statements about erts below were read from OTP-29.2's source, or checked by the M0 spike (`tools/beambc/spike/`, not built
 by the repo's build or CI) and the M2 runs, or are marked unchecked. The repo has no `./nfcxx prog.erl` yet.
 
@@ -349,8 +349,14 @@ instruction set is covered and the macros have a table.
   (`bench.erl` of M0, another run), so the lowered code built by nfcc is a little faster than the gcc-built interpreter on
   this function, not a comparison to lean on. Next: x registers in C locals between calls, small-integer loops without the
   tag round trip, the `Type` chunk's argument types to drop tests, cross-module direct calls.
-- **Left out on purpose.** Stubs live in the function's old code, so a function too small for them stays interpreted (the loader
-  pads only NIF candidates; the padding patch of M0 is not written), and the attach is explicit, not on module load.
+- **Padding.** Stubs live in the function's own code, and the loader pads only NIF candidates, so `otp-29.2.patch` also makes the
+  loader (`emu_load.c`, `predicates.tab`) ask the glue (`bc_min_words`) how many words a function with lowered code needs (2 for
+  the entry and 5 per stub) and pad to that. With it no function of the test module is skipped (3 were). The attach is still
+  explicit, not on module load.
+- **Funs.** `make_fun3` takes the loader's own fun entries (`erts_fun_entry_put` with the FunT row and the module's MD5, found
+  again at attach), `call_fun` and `call_fun2` call erts's `call_fun` helper (it resolves the fun, copies its environment over
+  `x(Arity)`, and returns the code address or sets the error), then trap to it with a resume stub; `is_function` and
+  `is_function2` with a constant arity. The real `lists` now lowers 239 functions, `map`, `filter` and `foldl` included.
 
 ## Limits (expected)
 

@@ -72,6 +72,9 @@ module Beambc
       head.concat(lits)
       head << "static const BcLit #{@p}lits[] = {#{bf.literals.empty? ? '{0, 0}' : bf.literals.each_with_index.map { |b, i| "{#{@p}lit#{i}, #{b.bytesize}}" }.join(', ')}};"
       head << "static Eterm #{@p}lit[#{[bf.literals.size, 1].max}];"
+      funs = bf.funs.map { |f| "{#{f[5]}, #{f[3]}, #{f[1] - f[4]}}" } # old uniq, index, arity less the free variables
+      head << "static const BcFun #{@p}funs[] = {#{funs.empty? ? '{0, 0, 0}' : funs.join(', ')}};"
+      head << "static const ErlFunEntry *#{@p}fe[#{[bf.funs.size, 1].max}];"
       head << "static unsigned char #{@p}att[#{[bf.functions.size, 1].max}];"
       head << "static const ErtsCodeMFA *#{@p}mfa[#{[bf.functions.size, 1].max}];"
       # forward declarations of the entries and resume functions
@@ -90,7 +93,7 @@ module Beambc
         tail << "    {#{cstr(bf.atom_name(f[:name]))}, #{f[:arity]}, #{@p}e#{idx}, #{nres + 1}, #{@p}sf#{idx}, #{@p}sa#{idx}, &#{@p}att[#{idx}], &#{@p}mfa[#{idx}]},"
       end
       tail << "    {0, 0, 0, 0, 0, 0, 0, 0}};"
-      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{bf.literals.size}, #{@p}lits, #{@p}lit, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
+      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{bf.funs.size}, #{@p}funs, #{@p}fe, #{bf.literals.size}, #{@p}lits, #{@p}lit, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
       (head + decl + out + tail).join("\n") + "\n"
     end
 
@@ -316,6 +319,41 @@ module Beambc
         op = name == "is_lt" ? "<" : ">="
         cmp = name == "is_lt" ? "CMP_LT(a, b)" : "CMP_GE(a, b)"
         ["{ Eterm a = #{a}, b = #{b}; if (#{small2('a', 'b')}) { if (!((Sint) a #{op} (Sint) b)) #{fail_to(ops[0])} } else if (!#{cmp}) #{fail_to(ops[0])} }"]
+
+      # funs
+      when "is_function" then ["if (!is_any_fun(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_function2"
+        raise Unsupported, "is_function2 with a register arity" unless %i[u i].include?(ops[2][0])
+
+        ["if (!is_function2(#{val(ops[1])}, #{ops[2][1]})) #{fail_to(ops[0])}"]
+      when "make_fun3"
+        i = num(ops[0])
+        fe = @bf.funs.fetch(i)
+        env = ops[2][1]
+        arity = fe[1] - fe[4]
+        l = ["{ ErlFunThing *funp = (ErlFunThing *) bc_hp(c_p, ERL_FUN_SIZE + #{env.size});",
+             "  Eterm env[#{[env.size, 1].max}]; Eterm f;"]
+        env.each_with_index { |e, k| l << "  env[#{k}] = #{val(e)};" }
+        l << "  funp->thing_word = MAKE_FUN_HEADER(#{arity}, #{env.size}, 0);"
+        l << "  funp->entry.fun = #{@p}fe[#{i}];"
+        env.each_index { |k| l << "  funp->env[#{k}] = env[#{k}];" }
+        l << "  f = make_fun(funp); #{dst(ops[1])} = f; }"
+        l
+      when "call_fun", "call_fun2"
+        k = resume_point
+        if name == "call_fun2"
+          arity = num(ops[1])
+          pre = ["reg[#{arity}] = #{val(ops[2])};"]
+        else
+          arity = num(ops[0])
+          pre = []
+        end
+        pre + ["E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];",
+               "{ ErtsCodePtr next; Uint nf = is_any_fun(reg[#{arity}]) ? fun_num_free((ErlFunThing *) fun_val(reg[#{arity}])) : 0; /* call_fun puts the environment over reg[#{arity}], the fun itself */",
+               "  c_p->stop = E; next = call_fun(c_p, #{arity}, reg, THE_NON_VALUE); E = c_p->stop;",
+               "  if (next == NULL) { c_p->stop = E; return THE_NON_VALUE; }",
+               "  c_p->stop = E; c_p->i = next; c_p->arity = #{arity} + nf; c_p->freason = TRAP; return THE_NON_VALUE; }",
+               "R#{k}:;"]
 
       # selection
       when "select_val"

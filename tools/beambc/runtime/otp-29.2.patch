@@ -1,13 +1,3 @@
---- a/erts/emulator/beam/bif.tab
-+++ b/erts/emulator/beam/bif.tab
-@@ -444,6 +444,7 @@
- bif erts_debug:disassemble/1
- bif erts_debug:breakpoint/2
- bif erts_debug:same/2
-+bif erts_debug:beambc_attach/1
- bif erts_debug:flat_size/1
- bif erts_debug:get_internal_state/1
- bif erts_debug:set_internal_state/2
 --- a/erts/emulator/Makefile.in
 +++ b/erts/emulator/Makefile.in
 @@ -1104,6 +1104,8 @@
@@ -19,3 +9,61 @@
      $(OBJDIR)/beam_catches.o \
      $(OBJDIR)/beam_debug.o \
      $(OBJDIR)/beam_load.o \
+--- a/erts/emulator/beam/bif.tab
++++ b/erts/emulator/beam/bif.tab
+@@ -444,6 +444,7 @@
+ bif erts_debug:disassemble/1
+ bif erts_debug:breakpoint/2
+ bif erts_debug:same/2
++bif erts_debug:beambc_attach/1
+ bif erts_debug:flat_size/1
+ bif erts_debug:get_internal_state/1
+ bif erts_debug:set_internal_state/2
+--- a/erts/emulator/beam/emu/emu_load.c
++++ b/erts/emulator/beam/emu/emu_load.c
+@@ -29,6 +29,7 @@
+ #include "erl_binary.h"
+ #include "beam_catches.h"
+ #include "beam_load.h"
++extern Uint bc_min_words(Eterm module, Eterm function, Uint arity); /* tools/beambc/runtime/beambc_rt.c */
+ #include "erl_version.h"
+ #include "beam_bp.h"
+ #include "erl_debugger.h"
+@@ -1453,14 +1454,20 @@
+              * need to make sure any potentially-native function stub is padded
+              * with enough room. */
+             Sint pad;
++            Sint min_sz = BEAM_NATIVE_MIN_FUNC_SZ;
++            Uint bc_sz = bc_min_words(stp->module, stp->function, stp->arity); /* beambc: room for lowered code */
++
++            if (bc_sz > (Uint) min_sz) {
++                min_sz = bc_sz;
++            }
+ 
+             ci -= 1;         /* Get rid of the instruction */
+ 
+             ASSERT(stp->last_func_start);
+-            pad = BEAM_NATIVE_MIN_FUNC_SZ - (ci - stp->last_func_start);
++            pad = min_sz - (ci - stp->last_func_start);
+ 
+             if (pad > 0) {
+-                ASSERT(pad < BEAM_NATIVE_MIN_FUNC_SZ);
++                ASSERT(pad < min_sz);
+                 CodeNeed(pad);
+ 
+                 while (pad-- > 0) {
+--- a/erts/emulator/beam/emu/predicates.tab
++++ b/erts/emulator/beam/emu/predicates.tab
+@@ -49,6 +49,12 @@
+ }
+ 
+ pred.needs_nif_padding() {
++    /* beambc: a function with lowered code needs room for its entry and resume stubs */
++    extern Uint bc_min_words(Eterm module, Eterm function, Uint arity);
++    if (bc_min_words(S->module, S->function, S->arity) > 0) {
++        return 1;
++    }
++
+     const Export *e = erts_active_export_entry(S->module,
+                                                S->function,
+                                                S->arity);

@@ -14,8 +14,10 @@ calls() ->
      {g1, [[5, 6, 7]]}, {g1, [x]}, {g2, [{a, b, c}]}, {g4, [1000]}, {g4, [-17]}, {g4, [1 bsl 62]}, {g4, [123456789012345678901234567890]},
      {g5, [#{}]}, {g5, [1.5]}, {g5, [3]}, {g5, [self()]}, {g5, [a]}, {g6, []}, {g7, [1, 2]}, {g7, [3.5, 2]},
      {l1, []}, {l2, ["abc"]}, {l2, [<<"x">>]}, {l2, [1.5]}, {l2, [100000000000000000000]}, {l2, [{k, v}]}, {l2, [#{a => 1}]}, {l2, [zz]}, {l3, []},
+     {f2, [fun(A) -> A * 3 end, 5]}, {f2, [lw:f1(10), 5]}, {f3, [[1, 2, 3]]}, {f4, [fun(A) -> A + 1 end, fun(A) -> A * 10 end]},
+     {f5, [fun(A) -> A end]}, {f5, [3]},
      %% errors: the class and the reason must match
-     {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}].
+     {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}, {f2, [notfun, 1]}, {f2, [fun(A, B) -> A + B end, 1]}].
 
 run(Calls) -> [one(F, A) || {F, A} <- Calls].
 one(F, A) -> try {ok, apply(lw, F, A)} catch C:R -> {C, R} end.
