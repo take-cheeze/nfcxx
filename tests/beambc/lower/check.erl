@@ -44,6 +44,10 @@ calls() ->
      {ap1, [lists, reverse, [1, 2, 3]]}, {ap1, [erlang, length, [1, 2]]}, {ap1, [erlang, error, boom]}, {ap1, [erlang, throw, t]}, {ap1, [nomod, f, 1]}, {ap1, [lists, nofun, 1]},
      {ap1, [lists, reverse, x]}, {ap1, [1, f, 2]}, {ap1, [lists, 1, 2]}, {ap2, [lists, append, [1]]}, {ap2, [lists, nope, [1]]}, {ap3, [reverse, [[1, 2, 3]]]}, {ap3, [seq, [1, 5]]}, {ap3, [seq, [1]]}, {ap3, [seq, a]},
      {sd1, [self(), hi]}, {sd1, [nonexistent_registered_name_x, hi]}, {sd1, [1, hi]}, {sd1, [{a, b}, hi]}, {sd1, [spawn(fun() -> ok end), hi]}, {sd2, [10]}, {sd2, [10000]},
+     {sv1, [a]}, {sv1, [k]}, {sv1, [e]}, {sv1, [zz]}, {sv1, [1]}, {sv1, ["a"]}, {sv2, [1]}, {sv2, [7]}, {sv2, [-4]}, {sv2, [1000000000000]}, {sv2, [5]}, {sv2, [a]}, {sv2, [1.0]},
+     {sv3, [{}]}, {sv3, [{1, 2, 3}]}, {sv3, [{1, 2, 3, 4}]}, {sv3, [{1, 2, 3, 4, 5}]}, {sv3, [x]},
+     {mg1, [#{a => 1}, a]}, {mg1, [#{a => 1}, b]}, {mg1, [#{}, 1]}, {mg1, [x, a]}, {mg1, [maps:from_list([{I, I} || I <- lists:seq(1, 100)]), 77]}, {mg1, [maps:from_list([{I, I} || I <- lists:seq(1, 100)]), 777]},
+     {mg2, [#{a => 1}, 0]}, {mg2, [#{b => 1}, 0]}, {mg2, [maps:from_list([{I, I} || I <- lists:seq(1, 100)] ++ [{a, 5}]), 0]}, {mg2, [x, 0]},
      %% errors: the class and the reason must match
      {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}, {n1, [[a | b]]}, {n1, [x]}, {f2, [notfun, 1]}, {f2, [fun(A, B) -> A + B end, 1]}].
 

@@ -283,11 +283,47 @@ module Beambc
       l
     end
 
-    # a lookup in a map of a key: a literal key is hashed once (a hash map would hash it on every lookup)
-    def map_get(k, i)
-      return "get_map_element(map, #{val(k)})" unless %i[a lit i].include?(k[0])
+    # select_val: a few values are compared in turn; many small integers are a switch; many atoms are looked up in a table sorted by
+    # the atom's term, built the first time the instruction runs (atoms are numbered by the VM, so the order is known only then) -- until
+    # then, or while another scheduler is building it, the comparisons are made in turn
+    def select_val(ops)
+      pairs = ops[2][1].each_slice(2).to_a
+      chain = lambda do
+        pairs.map { |v, f| v[0] == :lit ? "if (EQ(v, #{val(v)})) #{fail_to(f)}" : "if (v == #{val(v)}) #{fail_to(f)}" } + [fail_to(ops[1])]
+      end
+      l = ["{ Eterm v = #{val(ops[0])};"]
+      kinds = pairs.map { |v, _| v[0] }.uniq
+      if pairs.size >= 6 && kinds == [:i] && pairs.all? { |v, _| v[1].between?(SMALL_MIN, SMALL_MAX) }
+        l << "  switch (v) {"
+        pairs.each { |v, f| l << "  case #{val(v)}: #{fail_to(f)}" }
+        l << "  default: #{fail_to(ops[1])} }"
+      elsif pairs.size >= 8 && kinds == [:a]
+        n = pairs.size
+        l << "  static BcSel sel[#{n}]; static int st;"
+        l << "  if (__atomic_load_n(&st, __ATOMIC_ACQUIRE) != 2) {"
+        l << "    int e = 0;"
+        l << "    if (__atomic_compare_exchange_n(&st, &e, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {"
+        l << "      Eterm ks[#{n}] = {#{pairs.map { |v, _| val(v) }.join(', ')}};"
+        l << "      bc_sel_build(sel, ks, #{n}); __atomic_store_n(&st, 2, __ATOMIC_RELEASE); } }"
+        l << "  if (__atomic_load_n(&st, __ATOMIC_ACQUIRE) == 2) {"
+        l << "    switch (bc_sel_find(sel, #{n}, v)) {"
+        pairs.each_with_index { |(_v, f), i| l << "    case #{i}: #{fail_to(f)}" }
+        l << "    default: #{fail_to(ops[1])} } }"
+        chain.call.each { |c| l << "  #{c}" }
+      else
+        chain.call.each { |c| l << "  #{c}" }
+      end
+      l << "}"
+      l
+    end
 
-      "({ static erts_ihash_t hx#{i}; static int hr#{i}; if (!hr#{i}) { hx#{i} = erts_map_hash(#{val(k)}); hr#{i} = 1; } get_map_element_hash(map, #{val(k)}, hx#{i}); })"
+    # a lookup in a map of a key: a literal key is hashed once (a hash map would hash it on every lookup)
+    def map_get(k, i) = map_get_expr(k, "map", val(k), i)
+
+    def map_get_expr(k, map, key, i)
+      return "get_map_element(#{map}, #{key})" unless %i[a lit i].include?(k[0])
+
+      "({ static erts_ihash_t hx#{i}; static int hr#{i}; if (!hr#{i}) { hx#{i} = erts_map_hash(#{key}); hr#{i} = 1; } get_map_element_hash(#{map}, #{key}, hx#{i}); })"
     end
 
     # the flags operand of a matched field: nil, a literal list or a number
@@ -429,10 +465,18 @@ module Beambc
       raise Unsupported, "bif #{mod}:#{fun}/#{ar} traps" if mod == "erlang" && NO_GENERIC.include?(fun)
 
       fail_code = fail.nil? || fail[1].zero? ? "BC_BIF_ERROR_ARGS(#{@p}imp[#{imp_idx}], #{errstub}, #{args.size}, args);" : fail_to(fail)
-      l = ["{ Eterm args[3] = {0, 0, 0}; Eterm r;"]
+      l = ["{ Eterm args[3] = {0, 0, 0}; Eterm r = THE_NON_VALUE;"]
       args.each_with_index { |a, i| l << "  args[#{i}] = #{val(a)};" }
+      # map_get/2 and is_map_key/2 on a map are the lookup itself; anything else (no map, no key) is the BIF's to report
+      if mod == "erlang" && ar == 2 && %w[map_get is_map_key].include?(fun)
+        get = "({ Eterm map = args[1], key = args[0]; is_map(map) ? #{map_get_expr(args[0], 'map', 'key', 0)} : THE_NON_VALUE; })"
+        l << (fun == "map_get" ? "  r = #{get};" : "  { Eterm v = #{get}; if (is_value(v)) r = am_true; else if (is_map(args[1])) r = am_false; }")
+        l << "  if (is_non_value(r)) {"
+      else
+        l << "  {"
+      end
       l << "  c_p->stop = E; r = #{@p}bif[#{imp_idx}](c_p, args, (ErtsCodePtr) #{@p}bif); E = c_p->stop;"
-      l << "  if (is_non_value(r)) { #{fail_code} }"
+      l << "  if (is_non_value(r)) { #{fail_code} } }"
       l << "  #{dst(dest)} = r; }"
       l
     end
@@ -651,16 +695,19 @@ module Beambc
 
       # selection
       when "select_val"
-        pairs = ops[2][1].each_slice(2).to_a
-        l = ["{ Eterm v = #{val(ops[0])};"]
-        pairs.each { |v, f| l << (v[0] == :lit ? "  if (EQ(v, #{val(v)})) #{fail_to(f)}" : "  if (v == #{val(v)}) #{fail_to(f)}") }
-        l << "  #{fail_to(ops[1])} }"
-        l
+        select_val(ops)
       when "select_tuple_arity"
         pairs = ops[2][1].each_slice(2).to_a
         l = ["{ Eterm v = #{val(ops[0])}; Uint ar = arityval(*tuple_val(v));"]
-        pairs.each { |v, f| l << "  if (ar == #{num(v)}) #{fail_to(f)}" }
-        l << "  #{fail_to(ops[1])} }"
+        if pairs.size >= 3
+          l << "  switch (ar) {"
+          pairs.each { |v, f| l << "  case #{num(v)}: #{fail_to(f)}" }
+          l << "  default: #{fail_to(ops[1])} }"
+        else
+          pairs.each { |v, f| l << "  if (ar == #{num(v)}) #{fail_to(f)}" }
+          l << "  #{fail_to(ops[1])}"
+        end
+        l << "}"
         l
 
       # data

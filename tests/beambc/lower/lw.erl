@@ -1,5 +1,5 @@
 -module(lw).
--export([sd1/2, sd2/1, ap1/3, ap2/3, ap3/2, bc1/2, bc2/1, bc3/3, bc4/2, bc5/2, bc6/1, bc7/2, bc8/2, bc9/1, bs1/1, bs2/1, bs3/1, bs4/1, bs5/1, bs6/1, bs7/1, q1/2, u0/1, u1/1, u2/1, pf/3, m6/3, m7/3, n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
+-export([sv1/1, sv2/1, sv3/1, mg1/2, mg2/2, sd1/2, sd2/1, ap1/3, ap2/3, ap3/2, bc1/2, bc2/1, bc3/3, bc4/2, bc5/2, bc6/1, bc7/2, bc8/2, bc9/1, bs1/1, bs2/1, bs3/1, bs4/1, bs5/1, bs6/1, bs7/1, q1/2, u0/1, u1/1, u2/1, pf/3, m6/3, m7/3, n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
 never() -> erlang:load_nif("x", 0).    %% the loader pads functions of a module that may load a NIF
 fib(N) when N < 2 -> N;
 fib(N) -> fib(N-1) + fib(N-2).
@@ -75,6 +75,12 @@ u0(F) -> try F() catch _:_ -> ok end, receive after 0 -> done end.
 u1(F) -> try F() catch error:R -> {err, R} end.
 u2(F) -> try F() catch throw:T -> {thrown, T}; error:R -> {error, R} end.
 q1(F, A) when is_function(F, A) -> yes; q1(_, _) -> no.
+%% select_val on many atoms and small integers, select_tuple_arity, map_get and is_map_key
+sv1(a) -> 1; sv1(b) -> 2; sv1(c) -> 3; sv1(d) -> 4; sv1(e) -> 5; sv1(f) -> 6; sv1(g) -> 7; sv1(h) -> 8; sv1(i) -> 9; sv1(j) -> 10; sv1(k) -> 11; sv1(_) -> 0.
+sv2(1) -> a; sv2(2) -> b; sv2(3) -> c; sv2(7) -> d; sv2(-4) -> e; sv2(100) -> f; sv2(1000000000000) -> g; sv2(_) -> z.
+sv3({}) -> 0; sv3({_}) -> 1; sv3({_, _}) -> 2; sv3({_, _, _}) -> 3; sv3({_, _, _, _}) -> 4; sv3(_) -> other.
+mg1(M, K) -> {maps:is_key(K, M), is_map_key(K, M), catch map_get(K, M)}.
+mg2(M, _) -> {map_get(a, M), is_map_key(a, M), is_map_key(zz, M), catch map_get(zz, M)}.
 %% send
 sd1(P, M) -> P ! M.
 sd2(N) -> P = self(), [P ! {m, I} || I <- lists:seq(1, N)], length([x || _ <- lists:seq(1, N)]) + collect(N, 0).

@@ -292,6 +292,28 @@ static ERTS_INLINE Eterm bc_get_utf8(ErlSubBits *sb)
     return result;
 }
 
+/* ---- select_val on many atoms: the atoms' terms sorted, each with the index of its pair ---- */
+typedef struct { Eterm key; int tgt; } BcSel;
+static ERTS_INLINE void bc_sel_build(BcSel *sel, const Eterm *keys, int n)
+{
+    int i, j;
+    for (i = 0; i < n; i++) {
+        BcSel x = {keys[i], i};
+        for (j = i; j > 0 && sel[j - 1].key > x.key; j--) sel[j] = sel[j - 1];
+        sel[j] = x;
+    }
+}
+static ERTS_INLINE int bc_sel_find(const BcSel *sel, int n, Eterm v)
+{
+    int lo = 0, hi = n - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (sel[mid].key == v) return sel[mid].tgt;
+        if (sel[mid].key < v) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+
 /* ---- bs_create_bin: the segments are described once, statically; the operands are resolved here, after any garbage collection ---- */
 enum { BC_O_X, BC_O_Y, BC_O_LIT, BC_O_IMM, BC_O_ATOM };
 #define BC_OPND(KIND, N) ((((Uint) (Sint) (N)) << 3) | (KIND))
