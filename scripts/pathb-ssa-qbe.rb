@@ -1759,6 +1759,13 @@ end
         switch_jtab_lines(operand, ranges, tree_default)
         return
       end
+      # A 64-bit operand (the `goto *p` of a computed-goto interpreter: the label id as a pointer-sized integer) is the same
+      # table behind one range test in 64 bits: x - lo below the span, then the low 32 bits index the table. Without it the
+      # dispatch of erts's emulator loop (about 500 labels) was a tree of ten compares per instruction.
+      if Qbe.jtab && !Qbe.ptr32 && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+        switch_jtab_lines(operand, ranges, tree_default, true)
+        return
+      end
       items = switch_items(ranges, cls)
       if items.any? { |it| it[0] == :bits } || items.size >= 4
         switch_tree_lines(operand, cls, Qbe.signed?(switch_operand_type(opnd)), items, tree_default)
@@ -1771,7 +1778,7 @@ end
     # its own block (jtab's targets are distinct) and jumps to one shared block per target, so a target has one
     # predecessor in the IL and a phi there names that block (the jumper, as the chain and the tree do). Holes go to the
     # default. QBE checks the index against the count itself (amd64 emit).
-    def switch_jtab_lines(operand, ranges, default)
+    def switch_jtab_lines(operand, ranges, default, wide = false)
       lo = ranges[0][0]
       span = ranges[-1][1] - lo + 1
       slot_target = Array.new(span, default)
@@ -1782,7 +1789,18 @@ end
         shared[t]
       end
       idx = "%swi#{@cur}"
-      @lines << "  #{idx} =w sub #{operand}, #{lo}"
+      if wide
+        # the range test in 64 bits (unsigned, so a value below lo is out of range too), then the table index in 32
+        idx64 = "%swl#{@cur}"
+        @lines << "  #{idx64} =l sub #{operand}, #{lo}"
+        @lines << "  %swc#{@cur} =w cultl #{idx64}, #{span}"
+        tab = "#{block_label(@cur)}.JT"
+        @lines << "  jnz %swc#{@cur}, @#{tab}, @#{shared_label.call(default)}"
+        @lines << "@#{tab}"
+        @lines << "  #{idx} =w copy #{idx64}"
+      else
+        @lines << "  #{idx} =w sub #{operand}, #{lo}"
+      end
       slots = (0...span).map { |k| "#{block_label(@cur)}.E#{k}" }
       @lines << "  jtab #{idx}, @#{shared_label.call(default)}, " + slots.map { |l| "@#{l}" }.join(", ")
       slots.each_with_index do |label, k|

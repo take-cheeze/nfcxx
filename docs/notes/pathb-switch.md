@@ -34,10 +34,19 @@ entries) lowers to QBE's `jtab`: `jtab (x - lo)` with one block per slot. Each s
 so a target has one predecessor in the IL and a phi names that block. Holes and out-of-range values go to the default.
 QBE checks the count and dispatches through a relocated table (amd64, `.data.rel.ro`); other targets refuse `jtab`.
 
+## A 64-bit operand
+
+A switch on a 64-bit operand with the same density (at least five labels, a span of at most eight entries per label, at
+most 1024 entries) is the same table behind one range test: `x - lo` compared unsigned with the span in 64 bits, out of
+range to the default, then the low 32 bits index the table (`switch_jtab_lines` with `wide`). A value with a high bit set
+cannot reach a slot, and one below `lo` wraps to a large unsigned value. This is the `goto *p` of a computed-goto
+interpreter (`pathb-computed-goto.md`: the label id as a pointer-sized integer); before it, erts's emulator loop (about 500
+labels) dispatched through a tree of about ten compares. `tests/c/switch_long_jtab.c`.
+
 ## Not done
 
 - **Probability-weighted splits.** GCC balances its decision tree by profile probability; ours balances by item count.
-- **Non-32-bit jump tables.** A `long` switch keeps the tree; a jump table needs a 32-bit index.
+
 
 ## Tests
 

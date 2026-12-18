@@ -255,11 +255,23 @@ with) and pointed at the OTP-29.2 emulator: `make ... CC=nfcc EMU_CC=nfcc`. The 
   `tests/c/run.sh`).
 - With every object rebuilt after the fix, the all-nfcc `beam.smp` compiles 60 stdlib modules (`erlc`) to beams
   byte-identical to the gcc-built erts's, and `probe.erl` and `probe2.erl` give the same results as on the gcc build.
-- Speed of that interpreter, one machine, 4 shared cores, two runs each, `+S 1:1`: `fib(32)` 332 and 335 ms against 45
-  ms for the gcc build (7 times slower), sorting a million hashes 1.12 and 1.15 s against 0.57 s (2 times), 300,000
-  `maps:put` 0.25 and 0.31 s against 0.22 s. The dispatch loop is where Path B loses most. So the plan stands as the
-  design says: erts stays on the host compiler, and only the glue and the lowered code go through Path B. The
-  comparison that matters for lowering, lowered code against the gcc-built interpreter, is not measured.
+- Speed of that interpreter, one machine, 4 shared cores, two runs each, `+S 1:1`, against the gcc build's `fib(32)` 45 ms,
+  sorting a million hashes 0.57 s and 300,000 `maps:put` 0.22 s. First build: 332 and 335 ms, 1.12 and 1.15 s, 0.25 and 0.31
+  s. Callgrind showed `process_main` at 8.6 times gcc's instruction count (970 million against 113 million for `fib(28)`),
+  and two causes were fixed:
+  1. The `goto *` of the emulator's dispatch was a switch on a 64-bit label id, lowered to a tree of compares: now a jump
+     table (`scripts/pathb-ssa-qbe.rb`, `pathb-switch.md`). It alone did not change the time.
+  2. QBE's GVN merged equal instructions of sibling handlers and GCM put the merged value at their common dominator, the
+     dispatch block, so every dispatch computed and spilled the values of all the handlers (about 100 extra instructions
+     per BEAM instruction). A function with a jump table of 32 or more targets now merges only into a dominating
+     instruction (`gvn.c` in the QBE fork, branch `claude/gvn-dominating-with-jump-tables`). `fib(32)` 216 ms (4.8 times
+     gcc's), sorting 0.93 s (1.6 times), maps 0.26 s (1.2 times); `process_main` at 563 million instructions, 5 times.
+  What is left is the shape of the dispatch: one shared block with a phi for every value that lives across it, so about
+  nine values are stored to stack slots at every dispatch and the table index is range-checked twice (once by the
+  emitter's 64-bit test, once by `jtab`). Threaded dispatch, a table jump at the end of each handler, would remove them
+  but is 500 jump tables of 500 targets for QBE. So the plan stands as the design says: erts stays on the host compiler,
+  and only the glue and the lowered code go through Path B. The comparison that matters for lowering, lowered code against
+  the gcc-built interpreter, is not measured.
 
 Not checked, and the next things to look at (erts built with nfcc is the section above):
 
