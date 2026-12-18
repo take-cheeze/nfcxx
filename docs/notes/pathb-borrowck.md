@@ -1942,7 +1942,8 @@ parameter a closure writes gets a `write` summary for it, so its caller's refere
 **Census** (`scripts/pathb-borrowck-census.sh -j 2 -t 900`, the 67 first-party files under 100 kB that mention `[&`, `[this` or
 `std::function`; the callee-naming patch was applied locally and not committed). Refused functions 6338 -> 5902 (-436), checked
 9181 -> 8941 (a call with a contract is not walked: the std::function constructors and the algorithm instances), 0 errors, no
-exit 1 or 2 and no crash, and no file gains a refusal. Twelve files improve: `lib/ast/nfcast_jitprof.cpp` 235 -> 132,
+exit 1 or 2 and no crash, and no file gains a refusal (the run on the branch merged with the main that followed, `provenance2` and
+batch 5, gives 5053 refused, 0 errors, no file with more refusals than before). Twelve files improve: `lib/ast/nfcast_jitprof.cpp` 235 -> 132,
 `tools/pathb-ptx-emit/emit_module.cpp` 216 -> 158, `lib/ast/py/nfcast_py_compile.cpp` 210 -> 159, `tools/bundle/nfcbundle.cpp`
 149 -> 122, `tools/pathb-spirv-emit/emit.cpp` 443 -> 387, `tools/mpy/mpy_lower.cpp` 108 -> 78, `tools/pathb-ptx-emit/lower_mem.cpp`
 90 -> 35, `tools/pathb-ptx-emit/module.cpp` 141 -> 125, `ir.cpp` 29 -> 15, `main.cpp` 23 -> 15, `lib/uop/nfcuop_lower.cpp` 126 -> 116 and
