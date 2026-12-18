@@ -64,8 +64,34 @@ module UopGen
       def self.for(domain, **kw) = new(n_features: domain.n_features, n_actions: domain.n_actions, **kw)
 
       def forward(x)
-        h = @w1.each_with_index.map { |row, j| Math.tanh(row.each_with_index.sum(@b1[j]) { |w, i| w * x[i] }) }
-        [@w2.each_with_index.map { |row, k| row.each_with_index.sum(@b2[k]) { |w, j| w * h[j] } }, h]
+        f = @n_features
+        h = Array.new(@hidden)
+        j = 0
+        while j < @hidden
+          row = @w1[j]
+          acc = @b1[j]
+          i = 0
+          while i < f
+            acc += row[i] * x[i]
+            i += 1
+          end
+          h[j] = Math.tanh(acc)
+          j += 1
+        end
+        z = Array.new(@n_actions)
+        k = 0
+        while k < @n_actions
+          row = @w2[k]
+          acc = @b2[k]
+          j = 0
+          while j < @hidden
+            acc += row[j] * h[j]
+            j += 1
+          end
+          z[k] = acc
+          k += 1
+        end
+        [z, h]
       end
 
       def probs(x)
@@ -154,6 +180,14 @@ module UopGen
     module Train
       module_function
 
+      # The engine that runs the epochs: the UOp infrastructure (decide_uop.rb: onnxsim gradients, compiled C), or Ruby (the reference;
+      # also what DECIDE_ENGINE=ruby, engine: :ruby, or a machine without g++ and onnxsim gets).
+      def trainer(engine)
+        return nil if engine == :ruby
+        require_relative "decide_uop"
+        UopTrainer.shared
+      end
+
       def ascend(net, opt, grad)
         v = net.flat
         opt.step(v, grad)
@@ -162,7 +196,7 @@ module UopGen
 
       # BC-MAX: score every baseline by its cumulative reward over the environments, take the best, clone its decisions.
       # baselines: [[name, policy], ...]. Returns [net, name of the best baseline].
-      def bc_max(domain, envs, baselines, rng, epochs: 300, lr: 0.05, hidden: 8, log: nil)
+      def bc_max(domain, envs, baselines, rng, epochs: 300, lr: 0.05, hidden: 8, log: nil, engine: nil)
         scored = baselines.map { |name, pol| [name, pol, envs.sum { |e| e.reward(pol) }] }
         name, pol, total = scored.max_by { |_, _, t| t }
         log&.puts format("BC-MAX (%s): best baseline %s, cumulative reward %.4f (%s)", domain.name, name, total,
@@ -170,6 +204,10 @@ module UopGen
         data = envs.flat_map { |e| r = Recorder.new(pol); e.reward(r); r.steps }
         net = Net.for(domain, hidden: hidden, rng: rng)
         return [net, name] if data.empty?
+        if (trainer = trainer(engine))
+          trainer.train("bc", net, data.map { |x, a| [x, a, 1.0, 1.0] }, epochs: epochs, lr: lr)
+          return [net, name]
+        end
         opt = Adam.new(net.flat.size, lr)
         epochs.times do
           grad = Array.new(net.flat.size, 0.0)
@@ -183,9 +221,11 @@ module UopGen
       end
 
       # PPO (the paper's Algorithm 1): samples from the current policy, reward minus the mean of the environment's samples, clipped objective.
-      def ppo(domain, envs, rng, init: nil, iters: 40, samples: 4, epochs: 4, clip: 0.2, lr: 0.01, hidden: 8, log: nil)
+      def ppo(domain, envs, rng, init: nil, iters: 40, samples: 4, epochs: 4, clip: 0.2, lr: 0.01, hidden: 8, log: nil, engine: nil)
         net = init ? init.dup : Net.for(domain, hidden: hidden, rng: rng)
         opt = Adam.new(net.flat.size, lr)
+        trainer = trainer(engine)
+        state = nil
         iters.times do |it|
           batch = []
           mean_r = 0.0
@@ -197,7 +237,14 @@ module UopGen
           end
           sd = Math.sqrt(batch.sum { |a, _| a * a } / [batch.size, 1].max)
           batch.each { |e| e[0] /= sd } if sd > 1e-9
-          epochs.times do
+          if trainer
+            rows = batch.flat_map { |adv, steps| steps.map { |x, a, old| [x, a, adv, old] } }
+            state, = trainer.train("ppo", net, rows, epochs: epochs, lr: lr, clip: clip, state: state) unless rows.empty?
+            epochs_left = 0
+          else
+            epochs_left = epochs
+          end
+          epochs_left.times do
             grad = Array.new(net.flat.size, 0.0)
             n = 0
             batch.each do |adv, steps|

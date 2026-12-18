@@ -9,3 +9,6 @@
   domains, policies, environments and BC-MAX/PPO trainers for any number of actions; the trained policy is an ONNX model that
   the UOp infrastructure runs (`onnx2graph --weights`, the host C renderer, `dlopen`). Domains: fusion (policies are now ONNX
   models) and a per-kernel Hexagon schedule (`--schedule-policy`, `hexagon_schedule*.rb`, measured under qemu-hexagon).
+- uopgen: the trainers run their epochs on the UOp infrastructure (`scripts/uopgen/decide_train.cpp`: the policy network as an
+  np graph, onnxsim gradients, compiled C, Adam), 3x faster than the Ruby loops with the same results (the Ruby loops remain as
+  the fallback and the reference); `build_tool.sh` builds the uopgen C++ tools.

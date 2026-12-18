@@ -8,6 +8,7 @@ require "tmpdir"
 require_relative "../../../scripts/uopgen/fuzz"
 require_relative "../../../scripts/uopgen/decide_onnx"
 require_relative "../../../scripts/uopgen/hexagon_schedule"
+require_relative "../../../scripts/uopgen/decide_uop"
 
 D = UopGen::Decide
 H = UopGen::HexSchedule
@@ -105,6 +106,53 @@ check(D::Train.ppo(toy, envs, Random.new(2), init: p0, iters: 3).to_json == D::T
 rec = D::Recorder.new(oracle)
 envs[0].reward(rec)
 check(rec.steps.size == 20 && rec.steps.all? { |v, a| a == [(v[0] * 3).floor, 2].min }, "the recorder keeps what the policy decided")
+
+# 3b. the training engines agree: the epochs run by the UOp infrastructure (onnxsim gradients, compiled C: decide_train.cpp) give the
+# parameters of the Ruby loops, for BC and for PPO, and a persistent process serves several requests (Adam's state carries over)
+if (tr = D::UopTrainer.shared)
+  r2 = Random.new(11)
+  rows = Array.new(50) { l = r2.rand; [[l], [(l * 3).floor, 2].min, 1.0, 1.0] }
+  a = D::Net.for(toy, rng: Random.new(4))
+  b = a.dup
+  opt = D::Adam.new(a.flat.size, 0.05)
+  4.times do
+    grad = Array.new(a.flat.size, 0.0)
+    rows.each { |xs, act, _, _| pr = a.probs(xs); a.accumulate(xs, pr.each_index.map { |k| (k == act ? 1.0 : 0.0) - pr[k] }, grad) }
+    D::Train.ascend(a, opt, grad.map { |v| v / rows.size })
+  end
+  tr.train("bc", b, rows, epochs: 4, lr: 0.05)
+  d = a.flat.zip(b.flat).map { |u, v| (u - v).abs }.max
+  check(d < 1e-7, "BC: the uop engine's parameters equal Ruby's after 4 epochs (max difference #{d})")
+  c1 = D::Net.for(toy, rng: Random.new(4))
+  tr.train("bc", c1, rows, epochs: 4, lr: 0.05)
+  # (the persistent process resumes Adam: two requests of 2 epochs equal one of 4)
+  ca = D::Net.for(toy, rng: Random.new(4))
+  st = nil
+  2.times { st, = tr.train("bc", ca, rows, epochs: 2, lr: 0.05, state: st) }
+  check(ca.flat.zip(c1.flat).map { |u, v| (u - v).abs }.max < 1e-9, "Adam's state carries over between requests")
+  prow = rows.each_with_index.map { |(xs, act, _, _), i| pr0 = a.probs(xs)[act]; [xs, act, (i.even? ? 0.7 : -0.4), pr0 * (i % 5 == 0 ? 0.6 : 1.0)] }
+  pa = D::Net.for(toy, rng: Random.new(4))
+  pb = pa.dup
+  popt = D::Adam.new(pa.flat.size, 0.01)
+  4.times do
+    grad = Array.new(pa.flat.size, 0.0)
+    prow.each do |xs, act, adv, old|
+      pr = pa.probs(xs)
+      ratio = pr[act] / old
+      next if adv.positive? ? ratio > 1.2 : ratio < 0.8
+      pa.accumulate(xs, pr.each_index.map { |k| ratio * adv * ((k == act ? 1.0 : 0.0) - pr[k]) }, grad)
+    end
+    D::Train.ascend(pa, popt, grad.map { |v| v / prow.size })
+  end
+  tr.train("ppo", pb, prow, epochs: 4, lr: 0.01, clip: 0.2)
+  d = pa.flat.zip(pb.flat).map { |u, v| (u - v).abs }.max
+  check(d < 1e-7, "PPO: the uop engine's parameters equal Ruby's (max difference #{d})")
+  q1 = D::Train.ppo(toy, envs, Random.new(2), init: p0, iters: 6, engine: :ruby)
+  q2 = D::Train.ppo(toy, envs, Random.new(2), init: p0, iters: 6, engine: :uop)
+  check(q1.flat.zip(q2.flat).map { |u, v| (u - v).abs }.max < 1e-5, "a PPO run gives the same network with either engine")
+else
+  warn "no g++ or onnxsim (pip install onnxsim==0.8.1): the uop training engine is not compared with Ruby"
+end
 
 # 4. the Hexagon schedule domain: each baseline gives a program the translation validator accepts, and some differ from the default
 graphs = (1..30).map { |s| UopGen::Graph.load(StringIO.new(UopGen::Fuzz.graph(s).to_json)) }

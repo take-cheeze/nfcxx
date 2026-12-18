@@ -190,8 +190,11 @@ jobs:
       - name: uopgen's learned fusion policy (docs/notes/uop-mlgo.md)
         run: tests/uop/mlgo/run.sh
 
+      # onnxsim (docs/notes/uop-autodiff.md) lets the trainers run their epochs on the UOp infrastructure; without it they use Ruby
       - name: uopgen's decision framework and Hexagon schedule policy (docs/notes/uop-decide.md)
-        run: tests/uop/decide/run.sh
+        run: |
+          python3 -m pip install --break-system-packages onnx onnxsim==0.8.1 || echo "no onnxsim: the trainers use their Ruby loops"
+          tests/uop/decide/run.sh
 
       # The HMX ports in Ruby (scripts/uopgen/targets/hmx*.rb): planners and packers against compiled C, headers compiled for
       # Hexagon with clang-19 (the HMX instructions only with the SDK's hexagon-clang, which CI does not have)
