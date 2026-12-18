@@ -24,6 +24,11 @@ compare against Ruby or `mrbbc` to require the executable regardless of size. Bu
 active per-function cache hooks always use Ruby for SSA. The MIR translator continues to
 use Ruby's bytecode cache in either mode.
 
+For IR larger than 1 MiB, the Ruby SSA driver can distribute function optimization
+across up to four processes on systems with fork. Set `NFCXX_SSA_JOBS=1` for serial
+execution or choose a different process limit. Cached functions bypass optimization.
+The parent retains module order and handles pruning, layout and QBE emission.
+
 ### Iterator loops
 
 After monomorphisation the inliner considers small functions with up to 20 blocks and a budget of

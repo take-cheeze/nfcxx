@@ -4,6 +4,7 @@
 # The program's own code and the monomorphised generics it uses go through QBE. The rest of the
 # standard library is the one mrustc built with gcc (its rlib objects), linked in unchanged.
 #   NFCXX_PATHB_SSA_BUILD_BACKEND=auto|ruby|mrbbc  SSA implementation for builds without Ruby cache hooks
+#   NFCXX_SSA_JOBS=N  large Ruby SSA builds use up to four processes by default, 1 for serial
 #   NFCXX_LD=lld       choose a linker as in nfcxx (default: system cc choice)
 #   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
 #   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
@@ -77,7 +78,8 @@ compile_frontend() {
 # Only replace the standalone SSA invocation, leaving those hooks intact.
 run_ssa() {
   local mode=${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto} exe=$root/build/mrbbc-scripts/pathb-ssa-build
-  local limit=${NFCXX_SSA_BUILD_MRBBC_MAX:-1048576}
+  local limit=${NFCXX_SSA_BUILD_MRBBC_MAX:-1048576} bytes
+  bytes=$(wc -c < "$tmp/prog.ir") || return 1
   case $mode in
     auto|ruby|mrbbc) ;;
     *) echo "NFCXX_PATHB_SSA_BUILD_BACKEND must be auto, ruby or mrbbc" >&2; return 2 ;;
@@ -85,7 +87,7 @@ run_ssa() {
   if [ -z "$cache_state" ] && [ "$mode" != ruby ]; then
     . "$root/scripts/nfcxx-mrbbc-fresh.sh"
     if nfcxx_mrbbc_fresh "$root" "$exe"; then
-      if [ "$mode" = mrbbc ] || [ "$(wc -c < "$tmp/prog.ir")" -le "$limit" ]; then
+      if [ "$mode" = mrbbc ] || [ "$bytes" -le "$limit" ]; then
         "$exe" "$@" && return 0
         [ "$mode" = auto ] || return 1
       fi
@@ -93,6 +95,9 @@ run_ssa() {
       echo "mrustc-monomir: missing or stale pathb-ssa-build; run scripts/setup-mrbbc-scripts.sh" >&2
       return 1
     fi
+  fi
+  if [ "$bytes" -gt 1048576 ] && [ "${NFCXX_SSA_JOBS:-}" != 1 ]; then
+    ssa+=(-r"$root/scripts/pathb-ssa-parallel.rb")
   fi
   "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@"
 }
