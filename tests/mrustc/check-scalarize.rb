@@ -337,3 +337,14 @@ abort "signed shift" if bounds.call(["var0 = BINOP arg0 >> 60 usize",
 abort "lost low bit" unless bounds.call([mask, "var0 = BINOP var0 & 14 usize"]).include?("& 14")
 abort "redundant mask" unless bounds.call([mask, "var0 = BINOP var0 & 31 usize"]) == "ASSIGN var0 = =var0;"
 puts "ok   unsigned bounds"
+
+flags = "\t\tASSIGN var0 = ENUM Choice 0 { };\n\t\tSETFLAG df0 = 1;\n\t\tSETFLAG df1 = !df0;\n"
+moves = "\t\tDROP var2;\n\t\tASSIGN var1 = =var0;\n"
+blocks = {"0" => flags + "\t\tGOTO 1", "1" => moves + "\t\tSWITCH var1 { 2, 3 }"}
+before = blocks.dup
+locals = [["var0", "Choice"], ["var1", "Choice"]]
+MonomirScalarize.thread_enum_moves(blocks, locals + [["var2", "Resource"]])
+abort "threaded destructor" unless blocks == before
+MonomirScalarize.thread_enum_moves(blocks, locals + [["var2", "&mut Resource"]])
+abort "lost flags or reference drop" unless blocks["0"] == flags + moves + "\t\tGOTO 2"
+puts "ok   drop flags on enum edges"

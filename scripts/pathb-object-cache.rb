@@ -70,7 +70,7 @@ module PathbObjectCache
 
   def assemble_split(il, file)
     return super unless RUBY_PLATFORM.include?("linux") && qbe_target == "amd64_sysv"
-    return super unless ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? && $qbe_flags.empty?
+    return super unless ENV["NFCXX_SSA_CHUNK_MB"].to_s.empty? && ($qbe_flags.empty? || $qbe_flags == ["-V"])
     return super if il.match?(/^# pathb-(?!weak |asm check$)/)
 
     local = il.scan(/^(?:thread )?(?:function (?:\S+ )?|data )\$([^\s(=]+)/).flatten.to_h { |n| [n, true] }
@@ -78,7 +78,7 @@ module PathbObjectCache
     types = il.lines.grep(/^type /).join
     version = Digest::SHA256.new
     [__FILE__, qbe_binary, ENV.fetch("MRUSTC_AS")].each { |f| version << Digest::SHA256.file(f).digest }
-    version << types
+    version << Marshal.dump($qbe_flags) << types
     dir = File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "objects", version.hexdigest)
     FileUtils.mkdir_p(dir)
     work = File.dirname(file)

@@ -1,0 +1,1 @@
+Optimized mrustc builds vectorize bounded masked u32 slice sums and shorten dependent floating-point subtraction on amd64 SysV. Stable literal names improve cache reuse across edits. The driver prefers LLD when available on Linux x86-64 and honors an explicit NFCXX_LD setting.
