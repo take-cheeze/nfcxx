@@ -10767,17 +10767,29 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
       c.line("(if " + bt + " (then");
     }
     {
-      for (unsigned argc = 0; argc <= 1; ++argc) {
+      // no argument: the runtime's table of zero-argument builtins answers by the name (mrbbc_send_zero_dyn), in place of a
+      // lowered branch for each name (those cost build time at every site); the names of one argument are lowered below
+      {
+        const std::string is = c.fresh(), ok = c.fresh(), no = c.fresh();
+        c.line("(let " + is + " bool (eq long " + cnt + " (const long 0)))");
+        c.line("(if " + is + " (then");
+        c.line("(let " + ok + " int (call int &\"mrbbc_send_zero_dyn\" " + c.reg(a) + " " + c.reg(a) + " $\"" + slot + "\"))");
+        c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
+        c.line("(if " + no + " (then");
+        c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+        c.line("))");
+        c.line(") (else");
+        ++open;
+      }
+      for (unsigned argc = 1; argc <= 1; ++argc) {
         const std::string is = c.fresh();
         c.line("(let " + is + " bool (eq long " + cnt + " (const long " + num(argc) + ")))");
         c.line("(if " + is + " (then");
         std::size_t inner = 0;
         for (const char *b : {"to_s", "size", "length", "inspect", "class", "frozen?", "freeze", "nil?", "empty?", "first", "last",
                               "==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "<<", "is_a?", "kind_of?", "instance_of?",
-                              "respond_to?", "equal?", "include?", "[]", "key?", "fetch", "delete", "sort", "reverse", "uniq", "compact", "flatten",
-                              "to_a", "to_h", "to_i", "to_f", "to_sym", "keys", "values", "min", "max", "sum", "join", "count",
-                              "index", "take", "drop", "push", "upcase", "downcase", "strip", "start_with?", "end_with?",
-                              "any?", "all?", "none?", "zero?", "key", "dig", "hash", "dup", "clone", "abs", "chars"}) {
+                              "respond_to?", "equal?", "include?", "[]", "key?", "fetch", "delete", "join", "index", "take", "drop", "push",
+                              "start_with?", "end_with?", "key", "dig", "count", "any?", "all?", "none?"}) {
           if (!lowered_builtin(b, argc)) continue;
           const std::string t = c.fresh(), h = c.fresh();
           c.line("(let " + t + " int (call int &\"mrbbc_name_is\" $\"" + slot + "\" @\"" + symbol_data(sh, b) + "\"))");
@@ -10805,9 +10817,14 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
       c.line("(let " + z + " bool (eq long " + cnt + " (const long 0)))");
       c.line("(if " + z + " (then");
       c.line("(copy " + vsize() + " " + c.reg(a + 1) + " " + c.reg(a + 2) + ")");
+      // an Array's iterators run in the runtime (mrbbc_enum_named); the other receivers' (a Hash's, a Range's, a Set's) are lowered
+      const std::string ok = c.fresh(), no = c.fresh();
+      c.line("(let " + ok + " int (call int &\"mrbbc_enum_named\" " + c.reg(a) + " " + c.reg(a) + " $\"" + slot + "\" " + c.reg(a + 1) + "))");
+      emit_block_site(c, c.reg(a), in.pc + in.len);
+      c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
+      c.line("(if " + no + " (then");
       std::size_t inner = 0;
-      for (const char *b : {"map", "each", "select", "reject", "find", "any?", "all?", "each_with_index", "flat_map", "sort_by",
-                            "group_by", "partition", "filter_map", "count"}) {
+      for (const char *b : {"map", "each", "select", "reject"}) {
         const std::string t = c.fresh(), h = c.fresh();
         c.line("(let " + t + " int (call int &\"mrbbc_name_is\" $\"" + slot + "\" @\"" + symbol_data(sh, b) + "\"))");
         c.line("(let " + h + " bool (eq int " + t + " (const int 1)))");
@@ -10818,6 +10835,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
       }
       c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
       for (std::size_t i = 0; i < inner; ++i) c.line("))");
+      c.line("))");  // (the no branch)
       c.line(") (else");
       c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
       c.line("))");

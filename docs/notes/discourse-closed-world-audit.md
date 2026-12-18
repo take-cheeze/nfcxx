@@ -209,9 +209,10 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
   `method_missing` reaches it, as in CRuby (Object's public methods, such as `to_s` and `class`, do not; Kernel's private
   functions, such as `select`, do). The call site asks the runtime (`mrbbc_mm_wanted`) before running the builtin, only in
   a program that defines `method_missing`, on an explicit receiver with no keywords or splat. The forward itself needed
-  three more pieces: `send(name, *args, &block)` with a nil block runs the builtins of no argument and of one of its
-  list (about 70 names now) and, with a block, `map`, `each`, `select`, `reject`, `find`, `any?`, `all?`,
-  `each_with_index`, `flat_map`, `sort_by`, `group_by`, `partition`, `filter_map` and `count`; and `respond_to?(name)` of an
+  three more pieces: `send(name, *args, &block)` with a nil block runs the zero-argument builtins by the runtime's table and
+  about 25 builtins of one argument (lowered per site) and, with a block, an Array's `map`, `each`, `select`, `reject`, `find`,
+  `any?`, `all?`, `each_with_index`, `flat_map`, `partition`, `filter_map` and `count` in the runtime (a Hash's and a Range's
+  `map`, `each`, `select` and `reject` are lowered); and `respond_to?(name)` of an
   Array, a Hash or a String answers from CRuby's method-name tables (any other builtin name is still refused).
   Not covered: a forwarded name outside those lists is a refusal at run time (`send of the builtin method ... is not lowered
   yet`), as before.
@@ -220,4 +221,12 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
   `map` collects the block's values (`mrbbc_enum_map`), also for a program method that yields several values.
   `MatchData#dup` copies the match. A to_enum value kept in a variable, or consumed by another method, is still the eager
   Array (a program method) or a refusal (a builtin such as `scan`). `PlaintextMentions` is in the batch now.
+
+## Build time of the dynamic-name paths
+
+A dynamic-name `send` or a `method_missing` guard used to lower a branch per builtin name at every site (about 1,650 IR lines a
+site; 41 sites took 4.3 s to build, 0.85 s with none). Name tables in the runtime replace those branches (`mrbbc_send_zero_dyn`,
+`mrbbc_enum_named`): 41 sites now take 3.2 s. Still lowered per site: the names of one argument (`include?`, `key?`, `fetch`,
+`[]`, `is_a?`, the comparison operators, ...), because their builtins have no one runtime entry point to table. The next step
+is that table (an operator code, a reflection code, or a `mrbbc_send1_more` code for each name), after which a site is one call.
 

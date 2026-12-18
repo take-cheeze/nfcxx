@@ -18543,6 +18543,157 @@ void mrbbc_call_any_blk(MV *ret, const MV *recv, MV *argv, long argc, const MV *
 }
 
 /* mrbbc_yield of a Symbol block (&:name): argv[1] is the receiver. Out of line, so the yield of a block has a small frame. */
+/* the zero-argument builtins a Symbol block names (mrbbc_send0 by code) */
+static const struct { const char *name; int code; } sym_methods[] = {
+  {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"__to_int", MRBBC_M_TO_INT}, {"__svalue", MRBBC_M_SVALUE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
+  {"b", MRBBC_M_BINARY}, {"last", MRBBC_M_LAST}, {"begin", MRBBC_M_RANGE_BEGIN}, {"end", MRBBC_M_RANGE_END},
+  {"exclude_end?", MRBBC_M_RANGE_EXCLUDE}, {"max", MRBBC_M_MAX}, {"length", MRBBC_M_LENGTH}, {"to_s", MRBBC_M_TO_S},
+  {"inspect", MRBBC_M_INSPECT}, {"!", MRBBC_M_NOT}, {"join", MRBBC_M_JOIN}, {"nil?", MRBBC_M_NIL_P},
+  {"empty?", MRBBC_M_EMPTY_P}, {"to_sym", MRBBC_M_TO_SYM}, {"intern", MRBBC_M_INTERN}, {"abs", MRBBC_M_ABS},
+  {"to_i", MRBBC_M_TO_I}, {"to_f", MRBBC_M_TO_F}, {"to_a", MRBBC_M_TO_A}, {"ord", MRBBC_M_ORD}, {"chr", MRBBC_M_CHR},
+  {"bit_length", MRBBC_M_BIT_LENGTH}, {"zero?", MRBBC_M_ZERO_P}, {"positive?", MRBBC_M_POSITIVE_P},
+  {"negative?", MRBBC_M_NEGATIVE_P}, {"even?", MRBBC_M_EVEN_P}, {"odd?", MRBBC_M_ODD_P}, {"min", MRBBC_M_MIN},
+  {"keys", MRBBC_M_KEYS}, {"values", MRBBC_M_VALUES}, {"sort", MRBBC_M_SORT}, {"uniq", MRBBC_M_UNIQ},
+  {"compact", MRBBC_M_COMPACT}, {"flatten", MRBBC_M_FLATTEN}, {"chars", MRBBC_M_CHARS}, {"bytes", MRBBC_M_BYTES},
+  {"reverse", MRBBC_M_REVERSE}, {"dup", MRBBC_M_DUP}, {"freeze", MRBBC_M_FREEZE}, {"class", MRBBC_M_CLASS},
+  {"name", MRBBC_M_NAME}, {"-@", MRBBC_M_UMINUS}, {"truncate", MRBBC_M_TRUNCATE}, {"tally", MRBBC_M_TALLY},
+  {"message", MRBBC_M_MESSAGE}, {"split", MRBBC_M_SPLIT}, {"succ", MRBBC_M_SUCC}, {"next", MRBBC_M_SUCC},
+  {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}, {"to_r", MRBBC_M_TO_R},
+  {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR}};
+/* the case mappings (a String's or a Symbol's) and the strips (a String's), mrbbc_str_mut by code */
+static const struct { const char *name; int which; } sym_case[] = {
+  {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
+  {"swapcase", MRBBC_S_SWAPCASE}, {"strip", MRBBC_S_STRIP}, {"lstrip", MRBBC_S_LSTRIP}, {"rstrip", MRBBC_S_RSTRIP}};
+
+/* the code of mrbbc_send0 (or of mrbbc_str_mut, with *which set) that a zero-argument builtin name runs, or -1: the table of
+ * the Symbol blocks (&:size) and of a send with a name known only at run time (mrbbc_send_zero_dyn) */
+static int zero_builtin_code(const char *name, int *which) {
+  size_t t;
+  *which = -1;
+  for (t = 0; t < sizeof sym_methods / sizeof sym_methods[0]; t++)
+    if (strcmp(name, sym_methods[t].name) == 0) return sym_methods[t].code;
+  for (t = 0; t < sizeof sym_case / sizeof sym_case[0]; t++)
+    if (strcmp(name, sym_case[t].name) == 0) {
+      *which = sym_case[t].which;
+      return -1;
+    }
+  return -1;
+}
+
+/* recv.send(name, &blk) of a name known only at run time, on an Array: the iterators of the list below run here, in C, in place
+ * of a lowered loop for each name at every site (the build time of a program with many `send(name, *args, &block)`). 1 when the
+ * call was answered (a pending break or error included), 0 for another receiver or name. */
+int mrbbc_enum_named(MV *ret, const MV *recv, const MV *name, const MV *blk) {
+  static const char *const names[] = {"map", "collect", "each", "select", "filter", "reject", "find", "detect", "any?",
+                                      "all?", "count", "flat_map", "filter_map", "each_with_index", "partition", NULL};
+  char buf[64];
+  const char *key;
+  MV roots[9];
+  MrbbcGCFrame frame;
+  long i;
+  int which = -1, m;
+  if (tag_of(recv) != MRBBC_ARY || tag_of(blk) != MRBBC_BLK) return 0;
+  key = name_cstr(name, buf, sizeof buf);
+  for (m = 0; names[m] != NULL; m++)
+    if (strcmp(key, names[m]) == 0) which = m;
+  if (which < 0) return 0;
+  /* the names that are the same iterator */
+  if (which == 1) which = 0;
+  else if (which == 4) which = 3;
+  else if (which == 7) which = 6;
+  mrbbc_gc_enter(&frame, roots, 9);
+  rc_fput(&roots[0], *recv);
+  rc_fput(&roots[1], *blk);
+  mrbbc_ary_new(&roots[2], 0);   /* the result (partition: the second Array is roots[7]) */
+  rc_fput(&roots[3], nil_value());
+  rc_fput(&roots[7], nil_value());
+  rc_fput(&roots[4], nil_value());  /* (argv[0] of the yield is spare) */
+  rc_fput(&roots[5], nil_value());
+  rc_fput(&roots[6], nil_value());
+  if (which == 14) mrbbc_ary_new(&roots[7], 0);
+  rc_fput(&roots[8], int_value(0));  /* a counter (count) or a flag (any?, all?) */
+  for (i = 0; i < ary_of(&roots[0])->len; i++) {
+    int truth;
+    long argc = 1;
+    rc_fput(&roots[5], ary_of(&roots[0])->items[i]);
+    if (which == 13) {
+      rc_fput(&roots[6], int_value(i));
+      argc = 2;
+    }
+    mrbbc_yield(&roots[3], &roots[1], &roots[4], argc);
+    if (mrbbc_unwinding()) {
+      mrbbc_gc_leave(&frame);
+      return 1;
+    }
+    truth = mrbbc_truthy_ptr(&roots[3]);
+    switch (which) {
+      case 0: mrbbc_ary_push(&roots[2], &roots[3]); break;                                           /* map */
+      case 3: if (truth) mrbbc_ary_push(&roots[2], &roots[5]); break;                                  /* select */
+      case 5: if (!truth) mrbbc_ary_push(&roots[2], &roots[5]); break;                                 /* reject */
+      case 6: if (truth) { rc_fput(ret, roots[5]); mrbbc_gc_leave(&frame); return 1; } break;       /* find */
+      case 8: if (truth) { mrbbc_set_bool(ret, 1); mrbbc_gc_leave(&frame); return 1; } break;       /* any? */
+      case 9: if (!truth) { mrbbc_set_bool(ret, 0); mrbbc_gc_leave(&frame); return 1; } break;      /* all? */
+      case 10: if (truth) rc_fput(&roots[8], int_value(int_of(&roots[8]) + 1)); break;                /* count */
+      case 11:                                                                                         /* flat_map */
+        if (tag_of(&roots[3]) == MRBBC_ARY) {
+          long q;
+          for (q = 0; q < ary_of(&roots[3])->len; q++) mrbbc_ary_push(&roots[2], &ary_of(&roots[3])->items[q]);
+        } else {
+          mrbbc_ary_push(&roots[2], &roots[3]);
+        }
+        break;
+      case 12: if (truth) mrbbc_ary_push(&roots[2], &roots[3]); break;                                 /* filter_map */
+      case 14: mrbbc_ary_push(truth ? &roots[2] : &roots[7], &roots[5]); break;                        /* partition */
+      default: break;                                                                                  /* each, each_with_index */
+    }
+  }
+  switch (which) {
+    case 6: rc_fput(ret, nil_value()); break;
+    case 8: mrbbc_set_bool(ret, 0); break;
+    case 9: mrbbc_set_bool(ret, 1); break;
+    case 10: rc_fput(ret, roots[8]); break;
+    case 2: case 13: rc_fput(ret, roots[0]); break;
+    case 14: {
+      MV pair = nil_value();
+      mrbbc_ary_new(&pair, 2);
+      rc_fput(&roots[3], pair);
+      mrbbc_ary_push(&roots[3], &roots[2]);
+      mrbbc_ary_push(&roots[3], &roots[7]);
+      rc_fput(ret, roots[3]);
+      break;
+    }
+    default: rc_fput(ret, roots[2]); break;
+  }
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
+/* recv.send(name) of a name known only at run time (and no program method of it): a zero-argument builtin of the table above
+ * answers (1), else 0 and the caller's error. The name's one table replaces a branch of lowered code for each name. */
+int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name) {
+  char buf[256];
+  const char *key = name_cstr(name, buf, sizeof buf);
+  int which, code = zero_builtin_code(key, &which);
+  if (which >= 0) {
+    mrbbc_str_mut(ret, recv, which);
+    return 1;
+  }
+  if (code < 0 && strcmp(key, "count") == 0 && (tag_of(recv) == MRBBC_ARY || tag_of(recv) == MRBBC_HASH || is_set(recv)))
+    code = MRBBC_M_SIZE;  /* Enumerable#count with no argument or block */
+  else if (code < 0 && strcmp(key, "clone") == 0)
+    code = MRBBC_M_CLONE;
+  if (code < 0) {
+    /* one? and all? with no block of an Array */
+    if (tag_of(recv) == MRBBC_ARY && (strcmp(key, "one?") == 0 || strcmp(key, "all?") == 0)) {
+      mrbbc_send_more(ret, recv, recv, 0, key[0] == 'o' ? MRBBC_X_ONE_P : MRBBC_X_ALL_P);
+      return 1;
+    }
+    return 0;
+  }
+  mrbbc_send0(ret, recv, code);
+  return 1;
+}
+
 static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) __attribute__((noinline));
 static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
   const char *name = sym_of(sym);
@@ -18568,27 +18719,6 @@ static void yield_symbol(MV *ret, const MV *sym, MV *argv, long argc) {
     MV nil = nil_value();
     mrbbc_user_call(id, ret, argv + 1, &nil, argc - 1);
   } else {
-    /* the zero-argument builtins a Symbol block names (mrbbc_send0 by code) */
-    static const struct { const char *name; int code; } sym_methods[] = {
-      {"first", MRBBC_M_FIRST}, {"pop", MRBBC_M_POP}, {"size", MRBBC_M_SIZE}, {"bytesize", MRBBC_M_BYTESIZE}, {"__to_int", MRBBC_M_TO_INT}, {"__svalue", MRBBC_M_SVALUE}, {"hash", MRBBC_M_HASH}, {"path", MRBBC_M_PATH},
-      {"b", MRBBC_M_BINARY}, {"last", MRBBC_M_LAST}, {"begin", MRBBC_M_RANGE_BEGIN}, {"end", MRBBC_M_RANGE_END},
-      {"exclude_end?", MRBBC_M_RANGE_EXCLUDE}, {"max", MRBBC_M_MAX}, {"length", MRBBC_M_LENGTH}, {"to_s", MRBBC_M_TO_S},
-      {"inspect", MRBBC_M_INSPECT}, {"!", MRBBC_M_NOT}, {"join", MRBBC_M_JOIN}, {"nil?", MRBBC_M_NIL_P},
-      {"empty?", MRBBC_M_EMPTY_P}, {"to_sym", MRBBC_M_TO_SYM}, {"intern", MRBBC_M_INTERN}, {"abs", MRBBC_M_ABS},
-      {"to_i", MRBBC_M_TO_I}, {"to_f", MRBBC_M_TO_F}, {"to_a", MRBBC_M_TO_A}, {"ord", MRBBC_M_ORD}, {"chr", MRBBC_M_CHR},
-      {"bit_length", MRBBC_M_BIT_LENGTH}, {"zero?", MRBBC_M_ZERO_P}, {"positive?", MRBBC_M_POSITIVE_P},
-      {"negative?", MRBBC_M_NEGATIVE_P}, {"even?", MRBBC_M_EVEN_P}, {"odd?", MRBBC_M_ODD_P}, {"min", MRBBC_M_MIN},
-      {"keys", MRBBC_M_KEYS}, {"values", MRBBC_M_VALUES}, {"sort", MRBBC_M_SORT}, {"uniq", MRBBC_M_UNIQ},
-      {"compact", MRBBC_M_COMPACT}, {"flatten", MRBBC_M_FLATTEN}, {"chars", MRBBC_M_CHARS}, {"bytes", MRBBC_M_BYTES},
-      {"reverse", MRBBC_M_REVERSE}, {"dup", MRBBC_M_DUP}, {"freeze", MRBBC_M_FREEZE}, {"class", MRBBC_M_CLASS},
-      {"name", MRBBC_M_NAME}, {"-@", MRBBC_M_UMINUS}, {"truncate", MRBBC_M_TRUNCATE}, {"tally", MRBBC_M_TALLY},
-      {"message", MRBBC_M_MESSAGE}, {"split", MRBBC_M_SPLIT}, {"succ", MRBBC_M_SUCC}, {"next", MRBBC_M_SUCC},
-      {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}, {"to_r", MRBBC_M_TO_R},
-      {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR}};
-    /* the case mappings (a String's or a Symbol's) and the strips (a String's), mrbbc_str_mut by code */
-    static const struct { const char *name; int which; } sym_case[] = {
-      {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
-      {"swapcase", MRBBC_S_SWAPCASE}, {"strip", MRBBC_S_STRIP}, {"lstrip", MRBBC_S_LSTRIP}, {"rstrip", MRBBC_S_RSTRIP}};
     size_t t;
     if (name != NULL) {
       for (t = 0; t < sizeof sym_methods / sizeof sym_methods[0] && method < 0; t++)
