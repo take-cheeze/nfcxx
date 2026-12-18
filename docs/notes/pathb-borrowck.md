@@ -2032,17 +2032,27 @@ frame. A frame that holds a closure over this (or a `std::function`, which may h
   `reference_wrapper`, `void` as an element or pointee (`shared_ptr<void>`, `unique_ptr<void, D>`), and any name the parser does not
   understand. A back reference (`S0_`) names something spelled earlier in the same name and checked there; a closure type cut out of the name
   (see below) is the one place where a back reference could name a stripped type. Other calls: a std::function constructor out of library
-  names only, and operator new. **C functions are denied by default** (`MayFree::C_OK` is the short list of callback-free ones: string and memory
-  functions, `ctype`, `strto*`, math, `malloc`/`calloc`, `printf`/`puts`/`putchar`, `snprintf`): `raise`, `signal`, `atexit`, `exit`, `qsort`, `bsearch`,
-  `longjmp`, `fputs`/`fwrite`/`fflush`/`fprintf` on a `FILE*` (a `fopencookie` stream calls the program back), `free`, `realloc` and the `__cxa_*` exception
-  functions (an exception object's destructor runs program code) are not on it (`this_c_raise_refused.cpp`, `this_c_fputs_cookie_refused.cpp`,
-  `this_c_qsort_refused.cpp`). **Standard streams are denied**: `basic_ostream`, `basic_istream`, `basic_streambuf`, `basic_ios`, the string and file streams and the
+  names only. **Nothing that allocates, frees, does I/O or takes a callback is allowed**, because the program may replace the global
+  `operator new`/`operator delete` (and `malloc`), install a signal handler, a printf specifier, an `atexit` function or a `fopencookie`
+  `stdout`, and every one of those runs program code: `operator new` (so `make_unique`, `new` and every allocating std call) is may-free; of the
+  standard members only the non-allocating ones are allowed (`MayFree::NONALLOC`: `size`, `empty`, `begin`/`end`, `operator[]`, `at`, `front`, `back`,
+  `data`, `c_str`, `find`, `count`, `compare`, `get`, `lower_bound`, `sort`, `find_if`, `count_if`, `for_each`, `accumulate`, `min_element`, ...,
+  the comparison and increment operators, and the members of the iterator and functor classes); constructors, destructors and assignments of the
+  containers and strings, `push_back`, `emplace*`, `insert`, `resize`, `reserve`, `append`, `reset`, `swap`, `stable_sort` and the like are refused. The
+  function's own name is checked against that list, so a program function declared in `namespace std` does not pass. **C functions are denied by
+  default** (`MayFree::C_OK` is only the pure ones: `mem*`/`str*` without locale or allocation, `ctype`, math): the `printf` family (`%Y` with
+  `register_printf_specifier`), `puts`/`putchar` (stdout may be a cookie), `malloc`, `free`, `raise`, `signal`, `atexit`, `exit`, `qsort`, `bsearch`,
+  `longjmp`, `fputs`/`fwrite`/`fflush`/`fprintf` and the `__cxa_*` exception functions are not on it (`this_new_replaced_refused.cpp`,
+  `this_push_back_realloc_refused.cpp`, `this_printf_spec_refused.cpp`, `this_puts_cookie_refused.cpp`, `this_c_raise_refused.cpp`,
+  `this_c_fputs_cookie_refused.cpp`, `this_c_qsort_refused.cpp`). The coverage loss is real and accepted: a member function that holds a closure over this
+  and also grows a vector, builds a string or `new`s an object is refused. Also refused, not on any list: `std::thread`, `async`, `call_once`,
+  `exception_ptr`, `set_new_handler`, `terminate_handler`, `locale` and facets, a custom deleter. **Standard streams are denied**: `basic_ostream`, `basic_istream`, `basic_streambuf`, `basic_ios`, the string and file streams and the
   `Si`/`So`/`Sd` abbreviations are not on the list, because `os << x` and `os.flush()` call the virtual functions of whatever buffer the stream wraps,
   which may be a program class (`this_stream_virtual_refused.cpp`); the checker cannot tell a local `ostringstream` from a parameter's stream by the call's name, so no
   stream operation is allowed in such a frame. So `unique_ptr<A>::reset`,
   `shared_ptr<Base>::reset`, `vector<shared_ptr<void>>::clear`, `optional<std::function>::reset`, `std::copy` into a vector of shared_ptr,
-  `std::map<K, int>::count` with a program key and every `any`/`variant` operation are refused, while `unique_ptr<int>::reset`,
-  `vector<int>::push_back`, `std::string`, `make_unique<int>` and `std::sort` over ints are not (`this_lib_*_refused.cpp`, `this_plain_calls_*_ok.cpp`).
+  `std::map<K, int>::count` with a program key and every `any`/`variant` operation are refused, while `vector<int>::size`/`operator[]`, `std::string::size`/`compare`
+  and `std::sort` over ints are not (`this_lib_*_refused.cpp`, `this_plain_calls_*_ok.cpp`).
 - **Closures.** A closure type in a library call (its text in the name, or the closure struct of the callee's parameters) is replaced by its call
   operators, which join the call graph: an algorithm whose lambda deletes, resets a `unique_ptr<A>` or clears the vector that owns the object
   frees (`for_each(..., [](auto& p) { delete p.release(); })`). A closure that cannot be matched to operators refuses the call.

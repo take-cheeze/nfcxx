@@ -5,11 +5,12 @@
 #include <vector>
 struct S {
   std::vector<int> v;
-  void go(S& o) { std::for_each(o.v.begin(), o.v.end(), [this](int x) { v.push_back(x); }); }
+  int cnt = 0;
+  void go(S& o) { std::for_each(o.v.begin(), o.v.end(), [this](int x) { cnt += x; }); }
 };
 int main() {
   S s;
   s.v.push_back(1);
   s.go(s);
-  return s.v[0];
+  return s.cnt;
 }

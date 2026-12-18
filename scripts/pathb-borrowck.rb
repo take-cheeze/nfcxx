@@ -1075,12 +1075,23 @@ module MayFree
                 _Require __is_swappable __is_nothrow_swappable is_move_assignable is_nothrow_move_assignable] + TYPE_OK).each_with_object({}) { |t, h| h[t] = true }.freeze
   HANDLER_OK = %w[_Function_handler _Base_manager _Function_base _Any_data _Manager_operation function integral_constant].each_with_object({}) { |t, h| h[t] = true }.freeze
   C_OK = (%w[memcpy memmove memset memcmp memchr strlen strcmp strncmp strcpy strncpy strcat strncat strchr strrchr strstr strspn strcspn
-              strpbrk atoi atol atoll atof strtol strtoul strtoll strtoull strtod strtof abs labs llabs isalnum isalpha isdigit isspace isupper
-              islower isxdigit ispunct isprint toupper tolower malloc calloc printf puts putchar snprintf sprintf vsnprintf rand srand
-              __errno_location __stack_chk_fail __assert_fail sin cos tan asin acos atan atan2 sinh cosh tanh exp exp2 log log2 log10 pow sqrt
-              cbrt fabs floor ceil round trunc fmod hypot] +
+              strpbrk abs labs llabs isalnum isalpha isdigit isspace isupper islower isxdigit ispunct isprint toupper tolower
+              __errno_location sin cos tan asin acos atan atan2 sinh cosh tanh exp exp2 log log2 log10 pow sqrt cbrt fabs floor ceil
+              round trunc fmod hypot] +
            %w[sin cos tan asin acos atan atan2 exp exp2 log log2 log10 pow sqrt cbrt fabs floor ceil round trunc fmod hypot].map { |f| f + 'f' })
           .each_with_object({}) { |t, h| h[t] = true }.freeze
+  # The members and functions of the standard library that neither allocate nor free nor call back (the program may replace operator new and
+  # delete, so anything that may allocate or deallocate is a call of program code). Constructors, destructors and assignments of
+  # standard classes are not on it, except those of the iterator classes.
+  NONALLOC = %w[size empty begin end cbegin cend rbegin rend crbegin crend front back data c_str at find count contains compare length capacity
+                max_size lower_bound upper_bound equal_range binary_search get get_deleter key_comp value_comp sort find_if find_if_not count_if
+                for_each accumulate any_of all_of none_of min_element max_element max min reverse fill copy iota equal mismatch is_sorted
+                adjacent_find swap_ranges lexicographical_compare find_first_of base fill_n copy_n clamp].each_with_object({}) { |t, h| h[t] = true }.freeze
+  NONALLOC_OPS = %w[ix eq ne lt gt le ge pl mi ps ng pp mm de pt cl].each_with_object({}) { |t, h| h[t] = true }.freeze
+  NONALLOC_CLASSES = %w[__normal_iterator reverse_iterator move_iterator less greater equal_to not_equal_to less_equal greater_equal plus minus
+                        multiplies divides modulus negate logical_and logical_or logical_not hash _Iter_less_iter _Val_less_iter _Iter_less_val
+                        _Iter_equal_to_iter _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate
+                        _Rb_tree_iterator _Rb_tree_const_iterator _List_iterator _List_const_iterator _Deque_iterator].each_with_object({}) { |t, h| h[t] = true }.freeze
   BUILTIN = 'bcahstijlmxynofdegw'
   OPS = %w[nw na dl da ps ng ad de co pl mi ml dv rm an or eo aS pL mI mL dV rM aN oR eO ls rs lS rS eq ne lt gt le ge ss nt aa oo pp mm cm pm pt cl ix qu].freeze
 
@@ -1243,6 +1254,7 @@ module MayFree
   # A (possibly nested) name. FN: the function's own name, whose last component is not a type, so it is not on the list.
   def self.parse_name(fn)
     c = pk
+    @fname = @fclass = nil if fn
     if c == 'N'
       @i += 1
       @i += 1 while pk && 'rVK'.include?(pk)
@@ -1276,12 +1288,21 @@ module MayFree
             end
             deny if sawv && !(fn && nxt == 'E')
             deny unless (fn && nxt == 'E') || TYPE_OK_SET[id]
+            if fn
+              if nxt == 'E'
+                @fname = id
+              else
+                @fclass = id
+              end
+            end
           end
         elsif (c == 'C' || c == 'D') && pk(1) && pk(1) =~ /[0-5]/
           deny unless std
+          @fname = 'ctor/dtor' if fn
           @i += 2
         elsif OPS.include?(@s[@i, 2])
           deny unless std
+          @fname = @s[@i, 2] if fn
           @i += 2
         else
           deny
@@ -1295,7 +1316,9 @@ module MayFree
         if pk =~ /[1-9]/
           id = read_id
           deny unless fn || TYPE_OK_SET[id]
+          @fname = id if fn
         elsif OPS.include?(@s[@i, 2])
+          @fname = @s[@i, 2] if fn
           @i += 2
         else
           deny
@@ -1347,9 +1370,17 @@ module MayFree
     @i = 2
     parse_name(true)
     parse_type(true) while @i < @s.length
-    true
+    nonalloc?
   rescue NameDeny
     false
+  end
+
+  # The function itself neither allocates nor frees: a listed member or algorithm, an operator that only reads or moves an iterator, or a
+  # member of an iterator or functor class.
+  def self.nonalloc?
+    return true if @fclass && NONALLOC_CLASSES[@fclass]
+    return false if @fname.nil?
+    NONALLOC[@fname] || NONALLOC_OPS[@fname] || false
   end
 
   # Whether every identifier of a std::function instantiation (its handler, manager or constructor, after the closure types were cut out)
@@ -1365,7 +1396,7 @@ module MayFree
       # A C function: only the callback-free ones (no stdio on a FILE that may be a fopencookie stream, no signal, atexit, qsort, longjmp).
       return [!C_OK[n], []]
     end
-    return [false, []] if n =~ /\A_Zn[wa]/ # operator new
+    return [true, []] if n =~ /\A_Zn[wa]/ # operator new: the program may replace it
     return [false, []] if n =~ /\A_ZSt(4moveI|7forwardI|9addressofI)/ # casts: no code runs
     deps = []
     s = n
