@@ -152,12 +152,29 @@ A switch immediately following a known enum move can jump to the selected arm.
 Branches on a freshly negated boolean can swap successors while keeping the
 assignment for later uses. For nonzero `u64` and 64-bit `usize` trailing-zero
 counts, the driver probes the selected amd64 QBE for the nonzero bit scan
-extension in `scripts/qbe-xbsf.patch`. Rebuild with `scripts/setup-qbe.sh` to
+extension in `scripts/qbe-amd64.patch`. Rebuild with `scripts/setup-qbe.sh` to
 enable it. Older backends and other targets isolate the low bit and index
 a 64-byte de Bruijn table.
 In this fallback, when a count is cast to `usize` and divided by eight, a separate table returns
 the byte index directly. This requires single-use temporaries and a single
 predecessor for the division. The zero-inclusive intrinsic keeps its original lowering.
+
+Passing `-O` to `scripts/mrustc-monomir.sh` enables the existing QBE vectorizer
+(`-V`). In read-only loops an indexed address may use a global symbol
+directly, including after inlining. Floating-point reassociation stays off
+for Rust. On amd64 SysV the straight-line pass recognizes two integer
+patterns inside blocks with arbitrary surrounding control flow.
+
+* Packed zero detection on 8-, 16- and 32-bit fields uses SSE2 with the
+  original 64-bit subtraction. A borrow from a zero field can set the
+  next field's bit, so an independent equality comparison would change
+  the mask. The load width and order of probes stay unchanged.
+* Runs of adjacent 64-bit stores whose values form an arithmetic progression
+  use two lanes per store. All consumed adds must be private to the run.
+  An intervening memory operation ends the run and an odd tail stays scalar.
+
+Run `tests/vectorize/packed.sh` after rebuilding QBE to check these patterns.
+The per-function object cache separates scalar and vectorized builds.
 
 An unchecked negation of a pointer index can use a negative element scale
 when the offset is its only use and the negation is its sole predecessor.

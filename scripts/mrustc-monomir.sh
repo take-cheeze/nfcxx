@@ -20,12 +20,13 @@ mrustc=${MRUSTC:-$root/build/mrustc/src/bin/mrustc}
 std=${MRUSTC_STD:-$root/build/mrustc/src/output-1.90.0}
 
 # The arguments are paths of the caller's directory, so they are made absolute before the cd above has any effect.
-src="" out="" extra=()
+src="" out="" extra=() backend=()
 while [ $# -gt 0 ]; do
   case $1 in
     -o) out=${2:?-o needs a file}; shift 2 ;;
     --cache=*) NFCXX_CACHE=${1#*=}; shift ;;
     --cache-log=*) export NFCXX_CACHE_LOG=${1#*=}; shift ;;
+    -O) backend=(--vectorize); extra+=("$1"); shift ;;
     *.rs) src=$1; shift ;;
     *) extra+=("$1"); shift ;;
   esac
@@ -98,7 +99,7 @@ compile_backend() {
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
   # the QBE text was before.
   sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1
-  "${ssa[@]}" "$root/scripts/pathb-ssa-build" -o "$tmp/prog.s" "$tmp/prog.ir" ||
+  "${ssa[@]}" "$root/scripts/pathb-ssa-build" ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
   sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1   # Undo QBE escaping of hashed symbols.
   as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
