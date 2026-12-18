@@ -1,0 +1,1 @@
+- mrbbc runtime: running a program a second time no longer remaps its symbols and corrupts the heap (--sym-names, --sym-ids).
