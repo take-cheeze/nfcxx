@@ -250,11 +250,11 @@ def emit_iterator_step(call, dest, switch, body, locals, types, paths, stmts, re
   m = call.match(/\A(\w+)\((var\d+), \)\z/)
   return unless m
   callee, receiver = m.captures
-  receiver_ty = locals.assoc(receiver)&.last
+  receiver_ty = locals[receiver]
   return unless receiver_ty&.start_with?("&mut ")
   iter = receiver_ty.delete_prefix("&mut ")
   fields = types.dig(iter, :fields)
-  option = locals.assoc(dest)&.last
+  option = locals[dest]
   variant = types.dig(option, :fields, 1)
   payload = variant && types.dig(variant[:type], :fields, 0)
   return unless fields && fields.length >= 2 && payload && option.start_with?("ZRG2cE9core0_0_06option6Option1g")
@@ -336,8 +336,7 @@ def local_type(name, locals, params)
   end
   st = static_type(name)
   return st unless st.nil?
-  t = nil
-  locals.each { |n, ty| t = ty if n == name }
+  t = locals[name]
   if t.nil? && name.start_with?("arg")
     i = name.sub("arg", "").to_i
     t = params[i] if i < params.size
@@ -498,7 +497,7 @@ def place_root_addr(root, types, locals, params, param_reg, stmts, regi)
   if static_type(root)
     return ["@\"#{pb_sym(root)}\"", regi]
   end
-  known = locals.map(&:first).include?(root) || (root.start_with?("arg") && local_type(root, locals, params))
+  known = locals.key?(root) || (root.start_with?("arg") && local_type(root, locals, params))
   unless known
     if root.match(/^[A-Z]/) && root.match(/^[A-Za-z0-9_]+$/)
       return ["@\"#{pb_sym(root)}\"", regi]
@@ -1454,7 +1453,7 @@ end
 # mir_two_phase_locals finds to be a call's receiver is two-phase instead of exclusive.
 def borrow_loan(expr, place, types, locals, params, stmts, regi)
   p = parse_place(place)
-  return nil unless locals.assoc(p[:root]) || p[:root] =~ /^arg\d+$/
+  return nil unless locals.key?(p[:root]) || p[:root] =~ /^arg\d+$/
   ty = local_type(p[:root], locals, params)
   return nil unless ty
   ty = ty.strip
@@ -1674,7 +1673,7 @@ end
 # included), as for borrow_loan; nil otherwise.
 def local_place(place, types, locals, params)
   p = parse_place(place)
-  return nil unless locals.assoc(p[:root]) || p[:root] =~ /^arg\d+$/
+  return nil unless locals.key?(p[:root]) || p[:root] =~ /^arg\d+$/
   ty = local_type(p[:root], locals, params)
   return nil unless ty
   ty = ty.strip
@@ -1946,7 +1945,7 @@ def mir_storage_starts(blocks, block_nums, locals)
     (blocks[b] || "").each_line do |ln|
       ln = ln.strip
       if ln.start_with?("SCOPEEND")
-        ln.sub(/;$/, "").split.drop(1).each { |v| live.delete(v) unless MonomirStd.keeps_storage?((locals.assoc(v) || [])[1]) }
+        ln.sub(/;$/, "").split.drop(1).each { |v| live.delete(v) unless MonomirStd.keeps_storage?(locals[v]) }
       else
         root = mir_written_local(ln)
         live << root if root && !live.include?(root)
@@ -2497,7 +2496,7 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
     addr, regi = place_addr(dst_place, types, locals, params, param_reg, stmts, regi)
     # Splat a byte into a word for a local [u8; 8]. Table probes
     # immediately reinterpret this array as an integer.
-    if !$borrow && n == 8 && fty == "u8" && dst_place.match?(/\Avar\d+\z/) && locals.assoc(dst_place)&.last == "[u8; 8]"
+    if !$borrow && n == 8 && fty == "u8" && dst_place.match?(/\Avar\d+\z/) && locals[dst_place] == "[u8; 8]"
       stmts << "(let %#{regi} unsigned_long (iconv unsigned_long #{fv}))"
       mask = 0x0101_0101_0101_0101
       stmts << "(let %#{regi + 1} unsigned_long (wmul unsigned_long %#{regi} (const unsigned_long #{mask})))"
@@ -2929,6 +2928,9 @@ functions.each do |fn|
     successors = MonomirScalarize.successors_for(blocks)
     MonomirScalarize.spill_final_borrows(blocks, locals, successors)
   end
+  # MIR passes can append temporaries. Index the final list once for place and type lookups.
+  local_pairs = locals
+  locals = local_pairs.to_h
   block_nums = blocks.keys.sort_by(&:to_i)
   slot_lines = []
   if pathb_ret != "void" || agg_ret
@@ -2957,7 +2959,7 @@ functions.each do |fn|
   # marked, so no obligation either.
   drops = {}
   if $borrow && $copy_impls
-    (locals + params.each_with_index.map { |t, i| ["arg#{i}", t] }).each do |n, t|
+    (local_pairs + params.each_with_index.map { |t, i| ["arg#{i}", t] }).each do |n, t|
       next if zst_locals[n] || rust_type_to_pathb(t, types) == "void"
       sz, _ = type_size_align(t, types)
       next if sz == 0 || sz > 4096
@@ -3113,14 +3115,14 @@ functions.each do |fn|
       if live
         root = mir_written_local(ln)
         if root && !live.include?(root) && !zst_locals[root]
-          kind = (locals.assoc(root) || [nil, ""])[1].start_with?("&") ? "ref" : "val"
+          kind = (locals[root] || "").start_with?("&") ? "ref" : "val"
           stmts << "(decl $\"#{root}\" #{kind})"
           live << root
         end
       end
       if ln.start_with?("SCOPEEND")
         ln.sub(/;$/, "").split.drop(1).each do |v|
-          next if live && MonomirStd.keeps_storage?((locals.assoc(v) || [])[1])
+          next if live && MonomirStd.keeps_storage?(locals[v])
           live.delete(v) if live
           next if zst_locals[v]
           if live && term_line =~ /\b#{v}\b/
@@ -4959,7 +4961,7 @@ functions.each do |fn|
   end
 
   if $agg_ret && !$borrow
-    MonomirCopies.forward(stmts, body, rsz0, ret, locals, params)
+    MonomirCopies.forward(stmts, body, rsz0, ret, local_pairs, params)
     forwarded = MonomirScalarize.forward_return(stmts, rsz0, body, ret)
     slot_lines.reject! { |slot| slot.start_with?("(slot #{forwarded.inspect} ") } if forwarded
   end
