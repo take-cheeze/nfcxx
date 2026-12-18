@@ -11,6 +11,7 @@
 # Every program computes what the interpreter computes, bit for bit (docs/notes/uop.md, "C rendering"; docs/notes/uop-kernel-script.md).
 require_relative "graph"
 require_relative "targets/hvx"
+require_relative "mlgo"
 
 module UopGen
   K_ALIGN = 16
@@ -144,8 +145,11 @@ module UopGen
     attr_reader :source, :kernels, :vector_kernels, :tiled_kernels, :kernel_names, :temporaries, :arena_bytes
 
     def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false, udma: false, vtcm: nil,
-                   auto: false, vtcm_chunk: STAGE_CHUNK)
+                   auto: false, vtcm_chunk: STAGE_CHUNK, fusion: MLGO::Materialize)
       @g = graph
+      # --fusion-policy (mlgo.rb): decides, for a node with several uses, whether it is stored or recomputed in each consumer
+      raise RenderError, "the fusion policy applies to the host target only" if fusion != MLGO::Materialize && target != "host"
+      @fusion = fusion
       # --auto: per kernel, the copies (--overlap=dma) for a reduction, l2fetch (--prefetch) for the rest; operands staged as --vtcm
       @auto = auto && target == "hexagon"
       vtcm ||= STAGE_MIN if @auto
@@ -1099,33 +1103,20 @@ module UopGen
       @aligned = nil
     end
 
-    def cheap?(n)
-      return true if n.op == "CONST" || n.op == "VAR"
-      return @real[n.src[0]] || cheap?(n.src[0]) if MOVEMENT.include?(n.op)
-      false
-    end
+    def cheap?(n) = MLGO.cheap?(n, @real)
 
     def run
       order = @g.nodes
       roots = @g.roots
       raise RenderError, "render_c: no outputs" if roots.empty?
-      uses = Hash.new(0).compare_by_identity
-      order.each { |u| u.src.each { |s| uses[s] += 1 } }
-      roots.each { |r| uses[r] += 1 }
       if @hex
         order.each do |u|
           raise RenderError, "render_hexagon: [#{u.shape.join(",")}] has more than 2^31 - 1 elements" if UopGen.numel(u.shape) > 2**31 - 1
         end
       end
-      is_root = roots.to_h { |r| [r, true] }.compare_by_identity
       # what is stored in a buffer: an output, a reduction, or a node used twice that is more than an index change of a stored one
-      order.each do |u|
-        if u.op == "CONST" || u.op == "VAR"
-          @real[u] = true if is_root[u]   # an output that is a leaf is copied into its output buffer
-          next
-        end
-        @real[u] = true if is_root[u] || REDUCE.include?(u.op) || (uses[u] > 1 && !cheap?(u))
-      end
+      # (the last is the fusion policy's decision: MLGO.plan, which stores every such node by default)
+      MLGO.plan(@g, @fusion).real.each { |u, stored| @real[u] = true if stored }
       # buffers: outputs first (a repeated root is a copy of its first occurrence), then temporaries
       out_slot = {}.compare_by_identity
       dup = []

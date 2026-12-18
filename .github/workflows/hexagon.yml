@@ -26,6 +26,7 @@ on:
       - "lib/uop/nfcuop_cgen.*"
       - "tests/uop/test_hexagon.cpp"
       - "tests/uop/validate/**"
+      - "tests/uop/mlgo/**"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
       - "tests/uop/hvx_helpers/**"
@@ -52,6 +53,7 @@ on:
       - "lib/uop/nfcuop_cgen.*"
       - "tests/uop/test_hexagon.cpp"
       - "tests/uop/validate/**"
+      - "tests/uop/mlgo/**"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
       - "tests/uop/hvx_helpers/**"
@@ -182,6 +184,9 @@ jobs:
 
       - name: uopgen's translation validator and auditor (docs/notes/uop-validate.md)
         run: UOPFUZZ_EXEC=1 tests/uop/validate/run.sh
+
+      - name: uopgen's learned fusion policy (docs/notes/uop-mlgo.md)
+        run: tests/uop/mlgo/run.sh
 
       # The HMX ports in Ruby (scripts/uopgen/targets/hmx*.rb): planners and packers against compiled C, headers compiled for
       # Hexagon with clang-19 (the HMX instructions only with the SDK's hexagon-clang, which CI does not have)
