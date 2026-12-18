@@ -235,6 +235,21 @@ class BorrowLayouts
     marked_offsets(ty, @external_marks)
   end
 
+  # The byte offsets of a value of TY that hold the captured this of a lambda (the field "<this>" of a closure layout).
+  def this_offsets(ty)
+    return [] if @held_marks.nil? || @held_marks.empty?
+    desc = begin
+      field_type(ty, [])
+    rescue @bad, @refused
+      nil
+    end
+    return [] unless desc
+    desc[:objects].flat_map do |o, k|
+      next [] unless @raw[k] && @held_marks[k]
+      @raw[k].drop(4).select { |fl| head(fl) == 'field' && fl[1].to_s == '<this>' }.map { |fl| o + number(fl[2]) }
+    end.uniq.sort
+  end
+
   # The byte offsets of a value of TY that hold a reference member, at any depth.
   def held_offsets(ty)
     marked_offsets(ty, @held_marks)
@@ -4015,6 +4030,12 @@ class LocalLifetime
     end
   end
 
+  # Whether this function has a local that is a closure over this, or a std::function (which may hold one).
+  def this_closure_frame?
+    return @this_closure_frame unless @this_closure_frame.nil?
+    @this_closure_frame = @slot_info.values.any? { |si| !@layouts.this_offsets(si[2]).empty? || !lcf_function_offsets(si[2]).empty? }
+  end
+
   def apply_call_effects(x, state, returned_id = nil)
     unless x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
       raise BorrowRefused, 'contracted calls require direct function symbols'
@@ -4023,6 +4044,9 @@ class LocalLifetime
     return eh if eh
     summary = @call_effects.lookup(x[2].name)
     raise BorrowRefused, 'calls require lifetime/effect contracts' unless summary
+    if x[2].name =~ /\A(free\z|_Zd[la]Pv|_ZN.*D0Ev\z)/ && this_closure_frame?
+      raise BorrowRefused, 'an object is freed in a function that holds a closure over this (a std::function or a closure with the captured this), which could outlive it'
+    end
     if summary[:throws] && x[2].name != @name
       # Unwinding out of this function is not a path: the runtime runs the destructors of its frames (the same
       # destructors the normal path checks at scope end), and every local dies with it. An enclosing try block of
@@ -5914,6 +5938,9 @@ class SummaryInference
         [['read'], ['init'], ['write']]
       end
     end
+    # A closure that holds the this of an argument is not returned to the caller (an into effect from an argument): the object may
+    # be on the heap or freed while the closure lives, which no loan states; the caller has no contract, so it is refused.
+    return nil if intos.any? { |k, o, _j, src| src[0] != 'loaded' && @layouts.this_offsets(slots[k][1]).include?(o) }
     intos.each do |k, _o, j, src|
       choices[k] = choices[k].select { |c| %w[init write].include?(c[0]) }
       if src[0] == 'loaded'

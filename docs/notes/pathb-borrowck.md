@@ -1986,8 +1986,7 @@ parameter's object is: the call operators' summaries say `(held 0 OFF read)` or 
 What that gives, with the checks that make it sound (all by the existing machinery; the fixtures `closures2/this_*.cpp` pin each):
 
 - Accepted: `std::sort`/`count_if`/`for_each`... with a `[this]` comparator or predicate over a vector that is not the object's own storage written by
-  the closure; a `std::function` or a local closure that stays in the member function; a closure returned by value from a member function
-  (`auto make() { return [this] { ... }; }`) and used by the frame that owns the object (`this_closure_value_ok.cpp`); recursion.
+  the closure; a `std::function` or a local closure that stays in the member function; recursion.
 - The object is one region: a closure that writes a member while the algorithm walks another member (`for_each(v.begin(), v.end(), [this](int x) {
   total += x; })`) is refused as `a closure writes memory the caller owns that another argument may reach`, as a write of `v` would be
   (`this_total_refused.cpp`, conservative: the checker does not tell the members of one object apart for held effects), and so is one
@@ -2002,11 +2001,22 @@ What that gives, with the checks that make it sound (all by the existing machine
   `this_local_escape_refused.cpp`: `[this, &x]` returned), and a local object that ended before the call is `use-after-scope`
   (`this_scope_refused.cpp`).
 
+**Heap objects.** A closure that holds the `this` of an object that is not known to be a local or the member function's own object could
+outlive it with nothing in the checker saying so: `A* p = new A; auto f = p->mk(); delete p; f();` (also a `unique_ptr` reset or
+assignment, `release`, a `shared_ptr` reset, `vector<unique_ptr<A>>::clear`, a callee that deletes, `free`). The checker does not track
+the release of heap objects, so a plain reference or a `[&a]` closure over one has the same hole, which is left as it was. For a closure
+over `this` it is closed by two refusals: a function that would return such a closure to its caller (an into effect from an argument at a
+`<this>` field, `search_modes`) gets no summary, so every caller that makes one from a heap, smart-pointer or container object is refused
+(`this_heap_delete_refused.cpp`, `this_uptr_reset_refused.cpp`, `this_closure_value_refused.cpp`); this also avoids the `loan-conflict` errors that a
+returned closure's exclusive loan on the object gave for a const read, a second closure or a write (which `mk(A&)` returning a `[&a]` closure also
+gives on main: a returned closure's loan kind is not derived from its call operators). And a function that has a closure over this, or a
+`std::function`, among its locals refuses a call of `free`, `operator delete` or a deleting destructor, so `delete this` with such a closure
+live is refused (`this_delete_this_refused.cpp`). A closure made and used inside one member function (the shape that remains) cannot be
+outlived by anything but the object's own destruction inside that function or a callee that deletes it, the latter being the plain-reference gap.
+
 **Not covered, still refused.** The common first-party shape `S->def_command("x", [this](Call& c) { ... })` hands the closure to a function that
 stores it: refused, correctly. `[*this]` (a copy of the object, an unnamed field of class type) keeps no layout. A lambda with a captured
-pack or a second unnamed pointer field (none exists in the front end's output) keeps no layout. **A known gap that predates closures:**
-`delete this` inside a member function is not caught (the checker does not treat a parameter's object as freed by its callee), so
-`std::function<int()> f = [this] { return v; }; delete this; return f();` is accepted; the same is true of `delete this; return v;`.
+pack or a second unnamed pointer field (none exists in the front end's output) keeps no layout. `delete this` in a function with no closure local is not caught (`delete this; return v;`, as before), and a callee that deletes the object is the plain-reference gap above.
 First-party code has `if (--refs == 0) delete this;` in a few reference-counted release functions, none of which builds a closure.
 
 ### Library contracts, sixth batch (`tests/pathb-borrow/library6/`)
