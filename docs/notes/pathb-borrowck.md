@@ -2069,10 +2069,17 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
   or void result. An algorithm copies the closure (`for_each` returns it by value) and calls it with elements, so a `[&n](std::string s)` or a closure that captured a string
   allocates inside the library, where the program may have replaced `operator new` (`this_foreach_byvalue_string_refused.cpp`,
   `this_countif_byvalue_string_refused.cpp`, `this_anyof_string_capture_refused.cpp`). `std::plus<std::string>::operator()` and its siblings are allowed only over scalars.
+- **A reference to a class parameter must be the call's own element type.** An algorithm's wrapper (`_Iter_pred`, `_Iter_comp_iter`, ...) converts the element to the
+  closure's parameter type when they differ, building a temporary that may allocate or run a converting constructor (`find_if` over `vector<const char*>` with a
+  `const std::string&`, `[](const W&)` over `vector<int>` with `W::W(int)`, `const pair<const K, V>&` over `pair<K, V>`). The closure text is cut from the name, so the conversion is not
+  in the call graph. A closure that takes a class by reference is therefore accepted only when the mangled class text appears in the call's name as a pointee (`P<T>` or `PK<T>`:
+  the iterator's element), which compares the spelled types including cv-qualification, and a back-reference parameter (`S6_`) cannot be compared and is refused; scalars,
+  pointers and references to builtins need no conversion that runs code (`this_pred_conv_*_refused.cpp`, `this_pred_same_class_ok.cpp`).
 - **Unwinding.** The throwing members (`at`, `compare(pos, ...)`) are off the list, a function that throws is may-free, and a program destructor
   (`~Guard`) called from a guarded frame is refused: an exception unwinding through the frame runs the destructors of its locals, and one of them may call the closure
   after the throw has run a replaced `operator new` that freed the object (`this_unwind_guard_refused.cpp`, `this_unwind_guard2_refused.cpp`, `this_string_at_refused.cpp`).
-  Init-captures of the pointer (`[p = this]`, `[&x = this->v]`) are an ordinary pointer or reference capture, not the `<this>` field: they have the plain-pointer gap, not this guard.
+  Init-captures of the pointer (`[p = this]`, `[&x = this->v]`) and a captured raw `A*` are an ordinary pointer or reference capture, not the `<this>` field: they have the plain-pointer gap, not this guard.
+  Assumed, not checked: a program that defines a libc or libstdc++ name itself in another unit (`toupper`, `strlen`, `sqrt`, a declared `std::count`) is ISO undefined behaviour and does not happen.
 - **Closures.** A closure type in a library call (its text in the name, or the closure struct of the callee's parameters) is replaced by its call
   operators, which join the call graph: an algorithm whose lambda deletes, resets a `unique_ptr<A>` or clears the vector that owns the object
   frees (`for_each(..., [](auto& p) { delete p.release(); })`). A closure that cannot be matched to operators refuses the call.

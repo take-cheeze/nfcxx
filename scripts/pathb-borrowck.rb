@@ -1165,6 +1165,7 @@ module MayFree
   @lib_closures = {}
   @functor_ok = {}
   @closure_plain = {}
+  @closure_refs = {}
 
   # The identifiers of a mangled name (the length-prefixed names); substitutions, literals and constructor/destructor markers are skipped.
   def self.tokens(name)
@@ -1540,6 +1541,9 @@ module MayFree
     # The library copies the closure and calls it with elements by value: a closure that holds a non-scalar (a string capture) or takes or
     # returns one by value allocates in the library, where the program may have replaced operator new.
     return [true, deps] unless used.uniq.all? { |c| @closure_plain[c] }
+    # A parameter that is a reference to a class is the call's own element type, spelled as a pointee in the name (the iterator), not a type the
+    # element converts to.
+    return [true, deps] unless used.uniq.all? { |c| (@closure_refs[c] || []).all? { |t| s.include?('P' + t) || s.include?('PK' + t) } }
     lib = s.start_with?('_ZSt') || s.start_with?('_ZNSt') || s.start_with?('_ZNKSt') || s.start_with?('_ZN9__gnu_cxx') || s.start_with?('_ZNK9__gnu_cxx')
     return [false, deps] if lib && plain_name?(s)
     [true, deps]
@@ -1548,14 +1552,32 @@ module MayFree
   # The parameters of a closure type (its name `...Ul<parameters>E[n]_`) are scalars, pointers or references: a bare class type is a by-value
   # parameter that the caller copies (the IR shows only a pointer to the copy).
   def self.closure_params_plain?(c)
+    r = closure_param_texts(c)
+    !r.nil?
+  end
+
+  # The class types that a closure takes by reference (their mangled text), or nil when a parameter is a class by value. A reference to a class is
+  # plain only when the library call spells the same class as its element (library()): when the types differ the wrapper builds a temporary, which
+  # may allocate or run a converting constructor.
+  def self.closure_param_texts(c)
     m = c.match(/Ul(.*)E[0-9]*_\z/)
-    return false unless m
+    return nil unless m
     str = m[1]
     @pi = 0
+    texts = []
     while @pi < str.length
-      return false unless loose_type(str, false)
+      @pi += 1 while str[@pi] && 'KVr'.include?(str[@pi])
+      if str[@pi] == 'R' || str[@pi] == 'O'
+        @pi += 1
+        @pi += 1 while str[@pi] && 'KVr'.include?(str[@pi])
+        t0 = @pi
+        return nil unless loose_type(str, true)
+        texts << str[t0...@pi] unless @pi - t0 == 1 && (BUILTIN.include?(str[t0]) || str[t0] == 'v')
+      else
+        return nil unless loose_type(str, false)
+      end
     end
-    true
+    texts
   end
 
   # Skips one type of a parameter list; false when it is a class type by value.
@@ -1626,6 +1648,7 @@ module MayFree
     @closure_names = {}
     @lib_closures = {}
     @closure_plain = {}
+    @closure_refs = {}
     fn_forms = {}
     CLOSURE_OPS.each { |c, ops| @closure_names[c] = ops }
     graph = {}
@@ -1668,8 +1691,10 @@ module MayFree
         ok = false unless t == 'void' || (t.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(t)) || bh(t) == 'ptr'
         ok = false if f[3].any? { |pa| pa.is_a?(Array) && pa[0] == 'sret' }
       end
-      ok = false unless closure_params_plain?(c)
+      texts = closure_param_texts(c)
+      ok = false if texts.nil?
       @closure_plain[c] = ok
+      @closure_refs[c] = texts || []
     end
     # The call operators and destructors of the functor classes that a std::function is made of (found by name in the module).
     functor_ops = []
