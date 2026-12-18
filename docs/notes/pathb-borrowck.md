@@ -3066,6 +3066,85 @@ measured effect on `tools/lean/lean_lower.cpp` is in the changelog fragment and 
 
 These are refusals, not missed errors: the checker reports no diagnostic for such a function and says so.
 
+#### Fourth round: provenance of pointers (`tests/pathb-borrow/provenance2/`)
+
+A fourth census (first-party files, each function on its own, the same flags) counted five refusals about the provenance of a
+pointer: `memory call arguments require known local provenance`, `return with unknown pointer provenance`, `into effects require
+one known local place`, `memory call argument does not have a pointer ABI class` and `projection requires known local pointer
+provenance`. Naming the function and callee behind each showed that nearly all of them were libstdc++ instances that first-party
+code reaches through `std::vector::push_back`, `std::string`, `std::copy`, `std::shared_ptr`'s move constructor and `std::sort`,
+with four root causes:
+
+| Pattern (functions) | Cause | Now |
+| --- | --- | --- |
+| `vector::_M_realloc_insert` (`_S_relocate(..., __position.base(), ...)`), `std::__niter_base`, `__miter_base`, `__sort_heap`, `std::move` of a functor, the comparison functors of `std::sort`, `SqlCache::get(std::string_view)` | a pointer loaded from a by-value parameter's copy (an iterator, a view): the copy held pointers "of unknown provenance", so passing one on, returning it or copying it had no source | see "By-value parameters" below |
+| `char_traits::copy`, `char_traits::move`, `char_traits::assign` (and so `basic_string::_S_copy`, `_M_construct`) | `memcpy`, `memmove` and `memset` have an `(unknown)` result in `pathb-string.effects`; returning it is `return with unknown pointer provenance` | the result of these three is their first argument: the same pointer, with the provenance it has in the body |
+| `shared_ptr`'s and `exception_ptr`'s move constructors, `vector::swap`, `construct_at` of a struct holding a pointer, `_Bit_iterator_base` | an `into` effect (`(into 0 0 (loaded 1 0))`, a swap) whose destination is memory the checker does not track (the caller's `this` is an external pointer): `into effects require one known local place` | the store is a store through external storage: accepted when every pointer it stores is external or null, refused (same message) when one may name a local |
+| `Var::ci()`-style getters in `object_ptr<T>(const Var &)`, `Writer::value(Value)` | a getter's `(loaded K OFF)` result on an argument that is external memory had no provenance | a pointer loaded from external memory is external memory, as a load through an external pointer gives (no local address is ever stored there) |
+
+**By-value parameters.** The pointers a by-value parameter's copy holds on entry are the caller's. Reference members and external
+fields keep their own rules ("Reference members", "External fields"); every other pointer member, at any depth, now has a
+provenance:
+
+- In a body checked without a summary (a function nothing could summarize, or an entry function) the pointers are external memory,
+  as the function's pointer parameters are: the function is checked on its own, and nothing describes what the caller passed.
+  `byval_checked_alone_ok.cpp`: `void drop(Cur c) { delete c.p; }` is checked (it was refused for the unknown pointer). Its callers
+  are not helped: a function that has no summary is still `calls require lifetime/effect contracts` at each call.
+- In a body checked against a summary (inference's candidates, a declared contract) each pointer is the loan of an address-only
+  region `*%N@OFF`, as a `(loaded K OFF)` source's is. It may be compared, moved, passed to an `addr` argument (the callee takes the
+  address only), returned under `(loaded K OFF)` and copied under `(into J OFF2 (loaded K OFF))`. Any access through it, or any
+  other mode of call argument (`read`, `write`, `external`), is a refusal, not an error: `access through a pointer that a by-value
+  argument holds`, `external-only call argument may name local storage`. The region is the checker's own, so a body that reads
+  through it is not diagnosed `contract-address-only`; it just gets no summary.
+- Summary inference tries `(loaded K OFF)` results for by-value arguments (`std::__niter_base(It)`: `(returns (ptr char) (loaded 0
+  0))`) and `(into J OFF (loaded K OFF))` for a copy of a by-value argument of the same struct type into an `init` or `write` one
+  (`std::__miter_base`, a struct returned by value: `Cur id(Cur c)`: `(into 0 0 (loaded 1 0 exact))`). At the call the pointer comes
+  from the caller's own object (`byval_getter_dangling.cpp`, `byval_copy_dangling.cpp`: a pointer to a local that ended is
+  `use-after-scope`). This also closes a gap: a body that copied a by-value aggregate into its result had the summary `(init) (byval)`
+  with no `into` effect, so the result's pointers were `unknown:init`, which a transfer into external memory takes as
+  external; the summary now names where they come from, and a candidate without the effect is `contract-escape`.
+- A pointer a by-value argument holds is never read as external memory in a summary body: if it were, the inferred summary would be
+  `(external)` and a caller would keep a pointer into its own local past that local's scope.
+
+The register of a by-value parameter is the address of the callee's own copy, so passing it to a memory argument has a pointer ABI
+class (`memory call argument does not have a pointer ABI class` came from `std::move(functor)` and the heap algorithms taking a
+by-value comparator).
+
+**Soundness notes.** A result that is `external` is still never inferred from a pointer a by-value argument holds
+(`byval_getter_dangling.cpp`). The `memcpy` result is the argument's own value, so a local buffer's address returned through it is
+`return-local-address` (`memcpy_return_local.cpp`) and a result kept past the buffer is an inactive loan
+(`memcpy_return_dangling.cpp`). An `into` effect into external memory refuses a pointer that may name a local
+(`into_external_local.cpp`, `byval_into_external_local.cpp`, and `into_external_swap_local.cpp`, a swap whose second effect stores a local's pointer into a heap object); the pointers a by-value argument holds count as the caller's object's
+own, which `byval_into_external_ok.cpp` and `into_external_ok.cpp` keep accepting for heap pointers. A function that dereferences a pointer
+a by-value argument holds gets no summary, so its caller is refused (`byval_deref_refused.cpp`).
+
+**Copies of caller pointers (review fix).** A pointer an argument's pointee (a `write` or `read` region) or a by-value parameter's
+copy holds on entry has no entry in the state unless a `(loaded K OFF)` source names it, so an aggregate copy out of it carried
+nothing: `void sw(S &a, S &b) { S t = a; a = b; b = t; }`, `std::swap`, `std::exchange`, a move assignment and a swap of a global
+and a by-value argument got summaries with no `into` effect, and a caller's local address moved into a heap object or a global
+without the caller seeing it (stack-use-after-scope at run time; the first batches of this checker accepted them too). A copy
+whose source is such memory now carries each pointer of the copied range that has no state as `unknown`: stored into another
+argument's memory, external memory or a field it is a refusal (`copy of unknown pointer provenance into argument memory`, `into
+effects require one known local place`), and swap inference still finds `(into K OFF (loaded J OFF))` where the body really
+swaps them. A scalar read of the bytes of a pointer that is not external (the integer member of a union:
+`h->l = c.l`) is `integer read of the bytes of a pointer`. Fixtures `reject_*.cpp` (ten programs, all exit 3).
+Gap: a by-value struct with no semantic layout record has no pointer offsets, so a copy out of it still carries nothing.
+
+Measured on the per-function census (`--emitted-only --infer-summaries --infer-loan-ends`, every effects file, 115 first-party
+files that dump; the same flags before and after): the five refusals fell from 472 functions to 19 (`memory call arguments require
+known local provenance` 253 -> 18, `return with unknown pointer provenance` 59 -> 0, `into effects require one known local
+place` 71 -> 0, `memory call argument does not have a pointer ABI class` 67 -> 0, `projection requires known local pointer
+provenance` 22 -> 1); refused functions 6563 -> 6159, checked 10505 -> 10909, errors 0 -> 0, no checker crash, no file gained a
+refusal, and every file keeps its exit status. Most of the functions that left the five went on to `calls require lifetime/effect
+contracts` or were accepted. The census stopped at 115 of the 154 first-party files (the largest ones, whose checks take most
+of an hour each under load, were not reached).
+
+Known gaps: a by-value struct with no semantic layout record (only an `abi-type`) gives no pointer offsets, so its pointers stay
+unknown; a moved loaded result (`return id(c.q)`) is a ranged view, which a caller refuses on a scalar local ("pointer arithmetic
+requires a local array object"); a null pointer passed to a parameter whose inferred mode is `read` or `write`
+(`map::lower_bound(key)` on an empty hint, `Lexer::bracket(i, nullptr)`) is still `memory call arguments require known local
+provenance`; `shared_ptr`'s `_Sp_counted_ptr_inplace` allocator constructors still need a library contract.
+
 ## Rust frontend boundary
 
 Rust programs are checked through mrustc's monomorphised MIR: `scripts/mrustc-borrowck.rb prog.rs`
