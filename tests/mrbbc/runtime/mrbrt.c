@@ -13999,7 +13999,8 @@ static int kernel_function_name(const char *key) {
       "require", "require_relative", "load", "block_given?", "sleep", "rand", "srand", "catch", "throw", "exit", "exit!",
       "abort", "gets", "warn", "Integer", "Float", "String", "Array", "Hash", "Rational", "Complex", "at_exit", "caller",
       "binding", "eval", "system", "open", "trap", "local_variables", "global_variables", "iterator?", "__method__",
-      "initialize", "initialize_copy", "method_missing", "respond_to_missing?", NULL};
+      "initialize", "initialize_copy", "method_missing", "respond_to_missing?", "select", "readline", "readlines", "spawn",
+      "syscall", "test", "__callee__", "__dir__", "caller_locations", "autoload", "autoload?", NULL};
   int m;
   for (m = 0; names[m] != NULL; m++)
     if (strcmp(key, names[m]) == 0) return 1;
@@ -17669,6 +17670,20 @@ void mrbbc_arity_fail(const MV *recv, const char *name, long given) {
   no_method(name, recv);
 }
 
+/* 1 when v is nil (the block of `send(name, *args, &block)` when no block was passed on) */
+int mrbbc_is_nil_value(const MV *v) { return tag_of(v) == MRBBC_NIL; }
+
+/* Whether a builtin call of name on recv, in a program that defines method_missing and none of that name, is the receiver's
+ * method_missing's: an instance of a plain program class (its builtins are Object's, which the lowering has excluded by
+ * name) whose class has a method_missing of its own. 1 for yes. */
+int mrbbc_mm_wanted(const MV *recv, const char *name) {
+  MDef buf;
+  if (tag_of(recv) != MRBBC_OBJ || !plain_program_object(recv)) return 0;
+  if (object_method_name(name) && !kernel_function_name(name)) return 0;  /* (Kernel's functions are private: a call with a receiver is method_missing's) */
+  if (find_obj_sdef(recv, "method_missing", &buf) != NULL) return 1;
+  return find_chain(obj_of(recv)->cls, "method_missing", NULL, &buf) != NULL;
+}
+
 /* A call no method answered, in a program that defines method_missing: the receiver's method_missing (a private one too)
  * with the name as a Symbol before the arguments (argv[1..argc]); NoMethodError when it has none. */
 void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const char *name) {
@@ -18194,6 +18209,67 @@ static int enumerable_value(const MV *v) {
   return tag_of(v) == MRBBC_OBJ && obj_of(v)->cls->is_struct;
 }
 
+/* CRuby's public instance methods of Array, Hash and String that Object has not (respond_to? of such a value; Object's own
+ * names are object_method_name's). Generated from CRuby 3.3's Class#public_instance_methods. */
+static const char *const respond_ary[] = {
+    "&", "*", "+", "-", "<<", "[]", "[]=", "all?",
+    "any?", "append", "assoc", "at", "bsearch", "bsearch_index", "chain", "chunk",
+    "chunk_while", "clear", "collect", "collect!", "collect_concat", "combination", "compact", "compact!",
+    "concat", "count", "cycle", "deconstruct", "delete", "delete_at", "delete_if", "detect",
+    "difference", "dig", "drop", "drop_while", "each", "each_cons", "each_entry", "each_index",
+    "each_slice", "each_with_index", "each_with_object", "empty?", "entries", "fetch", "fill", "filter",
+    "filter!", "filter_map", "find", "find_all", "find_index", "first", "flat_map", "flatten",
+    "flatten!", "grep", "grep_v", "group_by", "include?", "index", "inject", "insert",
+    "intersect?", "intersection", "join", "keep_if", "last", "lazy", "length", "map",
+    "map!", "max", "max_by", "member?", "min", "min_by", "minmax", "minmax_by",
+    "none?", "one?", "pack", "partition", "permutation", "pop", "prepend", "product",
+    "push", "rassoc", "reduce", "reject", "reject!", "repeated_combination", "repeated_permutation", "replace",
+    "reverse", "reverse!", "reverse_each", "rindex", "rotate", "rotate!", "sample", "select",
+    "select!", "shift", "shuffle", "shuffle!", "size", "slice", "slice!", "slice_after",
+    "slice_before", "slice_when", "sort", "sort!", "sort_by", "sort_by!", "sum", "take",
+    "take_while", "tally", "to_a", "to_ary", "to_h", "to_set", "transpose", "union",
+    "uniq", "uniq!", "unshift", "values_at", "zip", "|", NULL};
+static const char *const respond_hash[] = {
+    "<", "<=", ">", ">=", "[]", "[]=", "all?", "any?",
+    "assoc", "chain", "chunk", "chunk_while", "clear", "collect", "collect_concat", "compact",
+    "compact!", "compare_by_identity", "compare_by_identity?", "count", "cycle", "deconstruct_keys", "default", "default=",
+    "default_proc", "default_proc=", "delete", "delete_if", "detect", "dig", "drop", "drop_while",
+    "each", "each_cons", "each_entry", "each_key", "each_pair", "each_slice", "each_value", "each_with_index",
+    "each_with_object", "empty?", "entries", "except", "fetch", "fetch_values", "filter", "filter!",
+    "filter_map", "find", "find_all", "find_index", "first", "flat_map", "flatten", "grep",
+    "grep_v", "group_by", "has_key?", "has_value?", "include?", "inject", "invert", "keep_if",
+    "key", "key?", "keys", "lazy", "length", "map", "max", "max_by",
+    "member?", "merge", "merge!", "min", "min_by", "minmax", "minmax_by", "none?",
+    "one?", "partition", "rassoc", "reduce", "rehash", "reject", "reject!", "replace",
+    "reverse_each", "select", "select!", "shift", "size", "slice", "slice_after", "slice_before",
+    "slice_when", "sort", "sort_by", "store", "sum", "take", "take_while", "tally",
+    "to_a", "to_h", "to_hash", "to_proc", "to_set", "transform_keys", "transform_keys!", "transform_values",
+    "transform_values!", "uniq", "update", "value?", "values", "values_at", "zip", NULL};
+static const char *const respond_str[] = {
+    "%", "*", "+", "+@", "-@", "<", "<<", "<=",
+    "=~", ">", ">=", "[]", "[]=", "ascii_only?", "b", "between?",
+    "byteindex", "byterindex", "bytes", "bytesize", "byteslice", "bytesplice", "capitalize", "capitalize!",
+    "casecmp", "casecmp?", "center", "chars", "chomp", "chomp!", "chop", "chop!",
+    "chr", "clamp", "clear", "codepoints", "concat", "count", "crypt", "dedup",
+    "delete", "delete!", "delete_prefix", "delete_prefix!", "delete_suffix", "delete_suffix!", "downcase", "downcase!",
+    "dump", "each_byte", "each_char", "each_codepoint", "each_grapheme_cluster", "each_line", "empty?", "encode",
+    "encode!", "encoding", "end_with?", "force_encoding", "getbyte", "grapheme_clusters", "gsub", "gsub!",
+    "hex", "include?", "index", "insert", "intern", "length", "lines", "ljust",
+    "lstrip", "lstrip!", "match", "match?", "next", "next!", "oct", "ord",
+    "partition", "prepend", "replace", "reverse", "reverse!", "rindex", "rjust", "rpartition",
+    "rstrip", "rstrip!", "scan", "scrub", "scrub!", "setbyte", "size", "slice",
+    "slice!", "split", "squeeze", "squeeze!", "start_with?", "strip", "strip!", "sub",
+    "sub!", "succ", "succ!", "sum", "swapcase", "swapcase!", "to_c", "to_f",
+    "to_i", "to_r", "to_str", "to_sym", "tr", "tr!", "tr_s", "tr_s!",
+    "undump", "unicode_normalize", "unicode_normalize!", "unicode_normalized?", "unpack", "unpack1", "upcase", "upcase!",
+    "upto", "valid_encoding?", NULL};
+
+static int in_name_table(const char *const *table, const char *key) {
+  for (; *table != NULL; table++)
+    if (strcmp(*table, key) == 0) return 1;
+  return 0;
+}
+
 static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
   MDef buf;
   MV roots[2];
@@ -18324,11 +18400,18 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
      * plain program class has Object's, Kernel's and BasicObject's only, so any other builtin name is false for it */
     /* Object's and Kernel's methods, which every value has; Kernel's functions are private, so only respond_to?(name, true)
      * (defined?(puts)) answers them */
+    /* an Array, a Hash or a String: CRuby's own public names (select and others are public there, private on Object); a name
+     * of neither table is Object's (below) or false */
+    else if ((tag_of(&roots[0]) == MRBBC_ARY && in_name_table(respond_ary, key)) ||
+             (tag_of(&roots[0]) == MRBBC_HASH && in_name_table(respond_hash, key)) ||
+             (tag_of(&roots[0]) == MRBBC_STR && in_name_table(respond_str, key)))
+      ans = 1;
     else if (object_method_name(key)) {
       const int priv = kernel_function_name(key);
       ans = !priv || (respond_all_on && tag_of(&respond_all) != MRBBC_NIL && tag_of(&respond_all) != MRBBC_FALSE);
     }
-    else if (builtin_name(key) && !plain_program_object(&roots[0]))
+    else if (builtin_name(key) && !plain_program_object(&roots[0]) && tag_of(&roots[0]) != MRBBC_ARY &&
+             tag_of(&roots[0]) != MRBBC_HASH && tag_of(&roots[0]) != MRBBC_STR)
       mrbbc_raise("NotImplementedError", "respond_to? of a builtin method is not lowered yet");
     /* any other name the program does not define: false */
   }

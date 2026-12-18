@@ -205,7 +205,15 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
 - Fixed: `prepend` and `unshift` on an Array when the program defines a `prepend` or `unshift` of its own (`Stack#prepend`
   forwards to its Array). The program's method is found first; the Array's builtin answers the rest.
 - Fixed: `reject(&:one?)` and `select(&:all?)` (a Symbol block of an Array's `one?` and `all?`).
-- Open: a builtin-named call (`size`, `first`, `map`) on an object whose class has `method_missing` is a NoMethodError, not a
-  forward. Only names the lowering does not know as builtins reach `method_missing`. Seen with `RateLimiters::Stack`.
+- Fixed: a builtin-named call (`size`, `first`, `map { }`, `sort`) on an instance of a plain program class whose class has
+  `method_missing` reaches it, as in CRuby (Object's public methods, such as `to_s` and `class`, do not; Kernel's private
+  functions, such as `select`, do). The call site asks the runtime (`mrbbc_mm_wanted`) before running the builtin, only in
+  a program that defines `method_missing`, on an explicit receiver with no keywords or splat. The forward itself needed
+  three more pieces: `send(name, *args, &block)` with a nil block runs the builtins of no argument and of one of its
+  list (about 70 names now) and, with a block, `map`, `each`, `select`, `reject`, `find`, `any?`, `all?`,
+  `each_with_index`, `flat_map`, `sort_by`, `group_by`, `partition`, `filter_map` and `count`; and `respond_to?(name)` of an
+  Array, a Hash or a String answers from CRuby's method-name tables (any other builtin name is still refused).
+  Not covered: a forwarded name outside those lists is a refusal at run time (`send of the builtin method ... is not lowered
+  yet`), as before.
 - Open: `String#to_enum(:scan, re)` (an Enumerator whose block reads `Regexp.last_match`): `PlaintextMentions` uses it.
 

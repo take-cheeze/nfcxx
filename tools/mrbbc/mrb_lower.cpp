@@ -3267,6 +3267,7 @@ bool attr_ident(const std::string &s) {
 
 // The method names of mruby's builtin classes (the runtime's list, sorted in strcmp order).
 #include "../../tests/mrbbc/runtime/mrbbc_builtin_names.inc"
+#include "../../tests/mrbbc/runtime/mrbbc_object_names.inc"
 
 // The Kernel methods CRuby defines on every object (its public and private module functions). A self call of one of these
 // names that the closed program does not define is still a call of Kernel's method: it stays a refusal rather than a
@@ -3283,6 +3284,12 @@ bool kernel_method_name(const std::string &name) {
     if (name == n) return true;
   }
   return false;
+}
+
+// a method every plain object answers (Object's, Kernel's and BasicObject's: mrbbc_object_names), which method_missing never sees
+bool mruby_object_method_name(const std::string &name) {
+  return std::binary_search(std::begin(mrbbc_object_names), std::end(mrbbc_object_names), name.c_str(),
+                            [](const char *x, const char *y) { return std::strcmp(x, y) < 0; });
 }
 
 bool mruby_builtin_name(const std::string &name) {
@@ -9986,6 +9993,25 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(if " + neg + " (then");
     }
   }
+  // A builtin of a name the program does not define, called on an explicit receiver in a program that defines method_missing:
+  // an instance of a plain program class does not answer it (it is no Object method), so its method_missing does
+  // (mrbbc_mm_wanted); any other receiver runs the builtin below. Calls with keywords or a splat are not guarded.
+  const bool mm_guard = !dispatch && !is_new && mode == SendMode::kDirect && k == 0 && n != 15 && !g_module_mode &&
+                        sh.defined.count("method_missing") != 0 && sh.defined.count(name) == 0 && (!mruby_object_method_name(name) || kernel_method_name(name));
+  if (mm_guard) {
+    // (the argument vector and the nil block are made before the branch: a temporary made in it is not visible in the other)
+    const CallArgs ca = emit_call_args(c, "mgargv" + pc, c.reg(a), a, n, 0);
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "mgnil" + pc);
+    const std::string w = c.fresh(), t = c.fresh();
+    c.line("(let " + w + " int (call int &\"mrbbc_mm_wanted\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
+    c.line("(let " + t + " bool (ne int " + w + " (const int 0)))");
+    c.line("(if " + t + " (then");
+    c.line("(eval (call void &\"mrbbc_method_missing\" " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " @\"" +
+           symbol_data(sh, name) + "\"))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
+    c.line(") (else");
+  }
   if (is_new && !(new_blk_args && array_new_blk)) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
@@ -10616,6 +10642,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (dispatch) {
     c.line("))");
   }
+  if (mm_guard) c.line("))");
 }
 
 // R[a] = R[a].send(R[a+1], R[a+2] .. R[a+n]) (send, __send__ and public_send: mode), the name first. A literal name (a
@@ -10727,7 +10754,14 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     const std::string cnt = c.fresh();
     c.line("(let " + cnt + " long (call long &\"mrbbc_splat_shift\" $\"" + slot + "\" " + c.reg(a + 1) + " " + c.reg(a + 1) + "))");
     std::size_t open = 0;
-    if (!has_blk) {
+    // a block passed on (`send(name, *args, &block)`): the builtins below take no block, so they run when it is nil at run time
+    if (has_blk) {
+      const std::string bn = c.fresh(), bt = c.fresh();
+      c.line("(let " + bn + " int (call int &\"mrbbc_is_nil_value\" " + blk + "))");
+      c.line("(let " + bt + " bool (ne int " + bn + " (const int 0)))");
+      c.line("(if " + bt + " (then");
+    }
+    {
       for (unsigned argc = 0; argc <= 1; ++argc) {
         const std::string is = c.fresh();
         c.line("(let " + is + " bool (eq long " + cnt + " (const long " + num(argc) + ")))");
@@ -10735,7 +10769,10 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
         std::size_t inner = 0;
         for (const char *b : {"to_s", "size", "length", "inspect", "class", "frozen?", "freeze", "nil?", "empty?", "first", "last",
                               "==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "<<", "is_a?", "kind_of?", "instance_of?",
-                              "respond_to?", "equal?", "include?", "[]", "key?", "fetch", "delete"}) {
+                              "respond_to?", "equal?", "include?", "[]", "key?", "fetch", "delete", "sort", "reverse", "uniq", "compact", "flatten",
+                              "to_a", "to_h", "to_i", "to_f", "to_sym", "keys", "values", "min", "max", "sum", "join", "count",
+                              "index", "take", "drop", "push", "upcase", "downcase", "strip", "start_with?", "end_with?",
+                              "any?", "all?", "none?", "zero?", "key", "dig", "hash", "dup", "clone", "abs", "chars"}) {
           if (!lowered_builtin(b, argc)) continue;
           const std::string t = c.fresh(), h = c.fresh();
           c.line("(let " + t + " int (call int &\"mrbbc_name_is\" $\"" + slot + "\" @\"" + symbol_data(sh, b) + "\"))");
@@ -10754,6 +10791,33 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     }
     c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
     for (std::size_t i = 0; i < open; ++i) c.line("))");
+    if (has_blk) {
+      // (the slot's address is made before the line that names it, so ") (else" comes first)
+      c.line(") (else");
+      // a block passed on: the builtins of no argument that take one run it (the block moves to R[a+1], where the call of a
+      // block with no argument has it)
+      const std::string z = c.fresh();
+      c.line("(let " + z + " bool (eq long " + cnt + " (const long 0)))");
+      c.line("(if " + z + " (then");
+      c.line("(copy " + vsize() + " " + c.reg(a + 1) + " " + c.reg(a + 2) + ")");
+      std::size_t inner = 0;
+      for (const char *b : {"map", "each", "select", "reject", "find", "any?", "all?", "each_with_index", "flat_map", "sort_by",
+                            "group_by", "partition", "filter_map", "count"}) {
+        const std::string t = c.fresh(), h = c.fresh();
+        c.line("(let " + t + " int (call int &\"mrbbc_name_is\" $\"" + slot + "\" @\"" + symbol_data(sh, b) + "\"))");
+        c.line("(let " + h + " bool (eq int " + t + " (const int 1)))");
+        c.line("(if " + h + " (then");
+        lower_send(c, sh, in, b, a, 0, 0, true, mode, c.uniq());
+        c.line(") (else");
+        ++inner;
+      }
+      c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+      for (std::size_t i = 0; i < inner; ++i) c.line("))");
+      c.line(") (else");
+      c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+      c.line("))");
+      c.line("))");
+    }
     c.line("))");
     return;
   }

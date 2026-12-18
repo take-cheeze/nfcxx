@@ -695,8 +695,6 @@ implementations and must print the same bytes:
 
 The Ruby 3.3 reference prints a Hash as `{"a"=>1}` and mrbbc as `{"a" => 1}`, so the entry prints Hashes through `to_a`.
 
-`Stack` forwards other names to its Array through `method_missing`. Only a name that is not a builtin reaches it natively:
-`stack.size` or `stack.map` is a NoMethodError in the native build (a builtin of the name never looks for `method_missing`),
-so the entry does not call them. `PlaintextMentions` is not here: it scans with `to_enum(:scan, re).map { Regexp.last_match }`,
-which needs an Enumerator over `scan` whose block sees `$~` of each match.
-
+`Stack` forwards other names to its Array through `method_missing`: `size`, `first` and `map(&:to_s)` are called on it, and
+`frobnicate` is the NoMethodError of a name the Array does not answer. `PlaintextMentions` is not here: it scans with
+`to_enum(:scan, re).map { Regexp.last_match }`, which needs an Enumerator over `scan` whose block sees `$~` of each match.

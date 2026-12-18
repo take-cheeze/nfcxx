@@ -40,7 +40,7 @@ when 'stack'
   stack2 = RequestTracker::RateLimiters::Stack.new
   stack2.append(ThirdLimiter)
   stack2.insert_before(ThirdLimiter, FirstLimiter)
-  puts stack2.to_s
+  puts stack2.to_s, stack2.size, stack2.first, stack2.map(&:to_s).inspect
   puts attempt { stack2.insert_before(SecondLimiter, FirstLimiter) }
   puts attempt { stack2.frobnicate }.split(' ').first
 when 'email'
