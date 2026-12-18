@@ -354,3 +354,28 @@ directory): 56 files are loaded, 53 of them from gems (`securerandom` among them
 body, else the top level), not of the block's self, and its body runs with self the module (`mrbbc_module_lex`). A `module`
 or `class` in a method body is a syntax error in Ruby; a `module` in a block of a `class << obj` body is still refused (the body takes no MODULE, and the
 scope has no static class); `class` in a block is still refused too.
+
+## ActiveSupport as a closed program: where the boot stands
+
+The first Rails slice is `require 'active_support'` and `active_support/core_ext/object/blank` (8.1.4.1), the files from
+`scripts/mrbbc-gem-sources.rb` (56 loaded under CRuby, 53 kept), run in `nfcast-rb` by `discover --interp`. Under CRuby the
+boot makes 37 string-eval calls; with `ActiveSupport.eager_load!` and `ActiveRecord.eager_load!` 679 files load and 254 are made.
+
+- **Lowering:** 17 refusals in 12 of 706 functions at the start of this work, 4 in 3 of 715 now: `singleton_class` as a value
+  (`singleton_class.attr_accessor`, `singleton_class.redefine_method`, 3 sites) and `undef_method` in the `class << self` body of
+  `singleton.rb`.
+- **`MRBBC_LOWER_LENIENT=1`:** the lowering replaces a refused instruction by a run-time NotImplementedError naming the refusal
+  (`mrbbc_refused`), so code that never runs does not stop the build. It is for discovery (a refusal in a run path then shows
+  at run time); a production build is not lenient.
+- **Run-time gaps found by the boot, in order, all fixed:** `::Object` and `Object::Object` (also `::Module`, `::Class`,
+  `::Comparable`); the `RUBY_ENGINE`, `RUBY_VERSION`, `RUBY_PLATFORM`, `RUBY_PATCHLEVEL`, `RUBY_ENGINE_VERSION`,
+  `RUBY_RELEASE_DATE`, `RUBY_COPYRIGHT` and `RUBY_DESCRIPTION` constants (a CRuby 4.0 answer); `Module#<`, `<=`, `>`, `>=` and
+  `<=>` on classes and modules; `undef` of a builtin the class inherits (`undef :freeze`); reopening `Module` and `Class` (their
+  instance methods are found for every module and class value, after the singleton methods and before Object's);
+  `deprecate_constant` (a no-op); and `autoload` / `autoload?` with an explicit receiver or a plain self call (nil).
+- **Where it stops:** with 8 units recorded, round 1 ends at `load_path` (I18n's module-level delegators) and round 2 at `Class#[]`.
+  Each is the next run-time gap; nothing here is a lowering refusal.
+- **Not done:** `super` from a program's own `autoload` into the builtin (`ActiveSupport::Autoload#autoload`) still fails: a
+  Ruby prelude of closed-world core methods (`class Module; def autoload(n, p) = nil; end`, compiled before the sources) made
+  the boot go past it, and is the likely way to give such builtins a real method for `super`. It is not wired into the tools.
+

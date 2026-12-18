@@ -432,6 +432,8 @@ struct Shared {
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::pair<std::string, std::string>> enum_each;
   // the sites of enum_each whose consumer is a map (mrbbc_enum_map)
   std::set<std::pair<const mrb::Irep *, std::size_t>> enum_map;
+  // MRBBC_LOWER_LENIENT: the refusals an earlier pass found (by instruction), which the lowering of the instruction raises again
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::string> lenient_why;
   // Data.define(:a, ...) of literal members (data_names), by its site: each member's name and its reader's number; its
   // literal block, if any, is a class block too
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::pair<std::string, int>>> data_sites;
@@ -984,6 +986,11 @@ std::vector<std::string> *g_report = nullptr;
 void refuse_or_record(const std::string &fname, const std::string &name, const std::string &why) {
   if (g_report == nullptr) throw Refused(why);
   g_report->push_back(fname + (name.empty() ? "" : " (" + name + ")") + ": " + why);
+}
+// MRBBC_LOWER_LENIENT=1: see the instruction loop of lower_irep's body (scripts/mrbbc-eval-units.rb discover --interp sets it)
+bool lenient_mode() {
+  static const bool on = std::getenv("MRBBC_LOWER_LENIENT") != nullptr;
+  return on;
 }
 std::size_t kV() { return static_cast<std::size_t>(g_value_bytes); }
 std::string vsize() { return std::to_string(g_value_bytes); }
@@ -10012,6 +10019,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Math.atan2(y, x) and Math.hypot(x, y) (mrbbc_math2)
   const bool math2 = !has_blk && n == 2 && k == 0 && !dispatch && (name == "atan2" || name == "hypot");
   // (class_eval(source, file, line) too: the source is the first argument)
+  // autoload(name, path) and autoload?(name) on any receiver: nil in a closed program (see the chain's autoload_noop branch)
+  const bool autoload_noop = !has_blk && k == 0 && n != 15 && ((name == "autoload" && n == 2) || (name == "autoload?" && n <= 2));
   const bool eval_string = !has_blk && n >= 1 && n <= 3 && k == 0 && !dispatch &&
       (name == "class_eval" || name == "module_eval" || name == "instance_eval");
   // Hash#merge!(other) and its alias update: the pairs of other are set into the receiver (existing keys keep their place)
@@ -10097,7 +10106,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !remove_const && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !hash_merge_blk && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !autoload_noop && !math1 && !hash_merge && !hash_merge_blk && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && !allocate_call && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !signal_send && !pathname_send)
   {
@@ -10703,6 +10712,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_file_open\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
            num(n) + ") " + blk + "))");
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (autoload_noop) {
+    // Kernel#autoload and Module#autoload (and autoload?) that no program method answers: every source of a closed program is
+    // compiled in, so nothing is left to load on a reference, and no constant is registered for one (autoload? is nil)
+    store_tag(c, c.reg(a), kTagNil);
   } else if ((host || (mode == SendMode::kSelf && !has_blk && k == 0 && n <= 15)) && mode == SendMode::kSelf &&
              (name == "puts" || name == "print" || name == "warn")) {
     // a self call of puts, print or warn that no program method of self answers (the program defines the name on another
@@ -18722,7 +18735,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       emit_ver_guard(c, *vl, insns[vl->copy].pc, flags);
     }
     c.body << "  (label " << lbl(in.pc) << ")\n";
+    // MRBBC_LOWER_LENIENT: a refused instruction is replaced by a run-time NotImplementedError naming the refusal (the IR of the
+    // refused instruction is cut back to this mark), so the code that never runs does not stop the build
+    const std::streamoff lenient_mark = g_report == nullptr && lenient_mode() ? static_cast<std::streamoff>(c.body.tellp()) : -1;
     try {
+    if (lenient_mark >= 0) {
+      if (const auto lw = sh.lenient_why.find({&irep, in.pc}); lw != sh.lenient_why.end()) throw Refused(lw->second);
+    }
     if (oc.esc != nullptr && esc.pre.count(idx) != 0) c.body << esc.pre.at(idx);
     stk_pre(c, idx);
     // an operator the program defines at the top level is an Object method: the runtime's operator (mrbbc_binop) calls it
@@ -20156,7 +20175,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // private_constant(names...) of a class or module body (not a `class << obj` one): the named constants of self become
         // private (mrbbc_private_constant; CRuby's, the pinned mruby has none). The value is self.
-        if (name == "private_constant" && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
+        // deprecate_constant(names...) too: it only makes CRuby warn on a read, which a closed world does not (mrbbc_deprecate_constant)
+        if ((name == "private_constant" || name == "deprecate_constant") && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
             k == 0 && n != 15 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "pconstargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           if (sh.defined.count(name) != 0) {
@@ -20168,8 +20188,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
             c.line("(if " + neg + " (then");
           }
-          c.line("(eval (call void &\"mrbbc_private_constant\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
-                 "))");
+          c.line("(eval (call void &\"" + std::string(name == "private_constant" ? "mrbbc_private_constant" : "mrbbc_deprecate_constant") +
+                 "\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc + "))");
           if (sh.defined.count(name) != 0) c.line("))");
           break;
         }
@@ -20754,6 +20774,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // compiled in, so a load is a no-op whose value is false (the feature is loaded already, or, when the program does
         // not have it, the constants it would define are NameErrors where they are read). The name must be a String
         // (mrbbc_require: TypeError otherwise, as CRuby's).
+        // Kernel#autoload(name, path) and autoload?(name) of a program that defines neither: nothing is left to load in a closed
+        // program (all of its sources are compiled in), so the call is nil
+        if (((name == "autoload" && n == 2) || (name == "autoload?" && n >= 1 && n <= 2)) && k == 0 && in.op != mrb::OP_SSENDB &&
+            sh.defined.count(name) == 0) {
+          store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
         if ((name == "require" || name == "require_relative") && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
           const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           c.line("(eval (call void &\"mrbbc_require\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
@@ -21882,7 +21909,15 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     }
     } catch (const Refused &e) {
       // in report mode the instruction's IR is dropped and the scan goes on (no IR is written then)
-      if (g_report == nullptr) throw;
+      if (g_report == nullptr) {
+        if (lenient_mark < 0) throw;
+        std::string text = c.body.str();
+        text.resize(static_cast<std::size_t>(lenient_mark));
+        c.body.str(text);
+        c.body.seekp(0, std::ios::end);
+        c.line("(eval (call void &\"mrbbc_refused\" @\"" + symbol_data(sh, fname + (mname.empty() ? "" : " (" + mname + ")") + ": " + e.what()) + "\"))");
+        return;  // (the instruction's lowering ends here: the rest of it was cut back)
+      }
       refuse_or_record(fname, mname, e.what());
     }
 }
@@ -21952,9 +21987,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
         // named, so that a report sorts it by the method (a gem's delegate, mruby's define_method, ...)
-        refuse_or_record(fname, mname, std::string("refused: ") + in.name + " of method '" + sym_at(irep, in.args[1], in.pc) +
-                                           "' in a class << body (whose self the lowering does not make) is not lowered yet (pc " +
-                                           std::to_string(in.pc) + ")");
+        const std::string why = std::string("refused: ") + in.name + " of method '" + sym_at(irep, in.args[1], in.pc) +
+                                "' in a class << body (whose self the lowering does not make) is not lowered yet (pc " +
+                                std::to_string(in.pc) + ")";
+        if (g_report == nullptr && lenient_mode()) {
+          sh.lenient_why[{&irep, in.pc}] = why;
+          continue;
+        }
+        refuse_or_record(fname, mname, why);
         continue;
       }
       refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name +
