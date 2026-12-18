@@ -1790,6 +1790,14 @@ summary (the store is `contract-escape`), so the call is refused (`algo_store_ad
 The operators are checked as program code (`SYSTEM_ENTER`), as for `functor`. The element type's operators and assignments are
 trusted as for `sort` without a comparator.
 
+A helper whose parameters the closure reaches gets a summary like any other. `algo_param_ok.cpp` (a closure that counts into a
+local) and `algo_param_collect_ok.cpp` (`collect(in, out, lim)` walks `in` and appends to `out`: `in` is read, since the iterators'
+owned memory is touched by the call, and `out` is written) are accepted, and a caller that passes one vector for both is refused
+(`algo_param_alias_refused.cpp`, overlapping arguments). The iterators of an argument's object are not told apart from external
+memory, so a closure that writes one argument while the algorithm walks pointers that may be external or the same object is refused
+(`a closure writes memory the caller owns that another argument may reach`, `algo_param_self_refused.cpp`: `grow(v)` appends to the
+vector it walks, a heap-use-after-free under AddressSanitizer).
+
 **2. A `std::function` built from a closure that captures by reference** (`fn_*.cpp`). The constructor from a callable and the
 assignment (`functor` mode) now also take a closure whose fields are reference members and address-free values, when its call
 operators have summaries (`derive_lfunctor`). The object keeps a copy of the closure, so it holds the addresses its reference members
@@ -1832,7 +1840,19 @@ writes a vector while a reference to one of its elements is still used is `loan-
 `fn_branch_conflict.cpp`: a path where the function is assigned makes its places those of either path); a helper whose
 parameter a closure writes gets a `write` summary for it, so its caller's reference is reported (`fn_param_write_conflict.cpp`).
 
-**Not covered, so refused.** A closure that captures `this` or a pointer; a function passed to, or returned from, a
+**Census** (`scripts/pathb-borrowck-census.sh -j 2 -t 900`, the 67 first-party files under 100 kB that mention `[&`, `[this` or
+`std::function`; the callee-naming patch was applied locally and not committed). Refused functions 6338 -> 5902 (-436), checked
+9181 -> 8941 (a call with a contract is not walked: the std::function constructors and the algorithm instances), 0 errors, no
+exit 1 or 2 and no crash, and no file gains a refusal. Twelve files improve: `lib/ast/nfcast_jitprof.cpp` 235 -> 132,
+`tools/pathb-ptx-emit/emit_module.cpp` 216 -> 158, `lib/ast/py/nfcast_py_compile.cpp` 210 -> 159, `tools/bundle/nfcbundle.cpp`
+149 -> 122, `tools/pathb-spirv-emit/emit.cpp` 443 -> 387, `tools/mpy/mpy_lower.cpp` 108 -> 78, `tools/pathb-ptx-emit/lower_mem.cpp`
+90 -> 35, `tools/pathb-ptx-emit/module.cpp` 141 -> 125, `ir.cpp` 29 -> 15, `main.cpp` 23 -> 15, `lib/uop/nfcuop_lower.cpp` 126 -> 116 and
+`lib/poly/nfcpoly_sql.cpp` 224 -> 216. The baseline named 23 functions refused at the constructor of a `std::function` from a closure
+(and two at its assignment), and a handful at an algorithm with a comparator or predicate; what remains in these files is a
+closure that captures `this`, a pointer or a view, a helper that hands its function to a first-party callee, and the indirect
+calls (`contracted calls require direct function symbols`) that this batch does not touch.
+
+**Not covered, so refused.** A closure that captures `this` (the front end gives its closure type no layout) or a pointer; a function passed to, or returned from, a
 first-party function (the callee could keep it, and a summary says nothing of what a callee does with the closure inside a
 std::function parameter; `fn_pass_refused.cpp`); a loan-carrying function in a struct, container, array or `shared_ptr`;
 `std::bind`, `std::ref`, `std::async` and `std::thread` over such closures; a closure whose call operator has an argument the

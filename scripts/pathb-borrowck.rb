@@ -842,7 +842,7 @@ class BorrowCallEffects
                         e[:success].nil? && e[:kept].empty? && e[:optional].empty? && e[:transient].empty? && e[:manipulator].empty? &&
                         (e[:calls] || []).empty? && (e[:carry] || []).empty?
       return nil unless e[:result] == 'void' || (e[:result].is_a?(String) && BorrowLayouts::PRIMITIVES.key?(e[:result]))
-      return nil if e[:args].empty? || !%w[read write].include?(e[:args][0][0]) || !same_system_type?(e[:args][0][1], struct_type)
+      return nil if e[:args].empty? || !%w[addr read write].include?(e[:args][0][0]) || !same_system_type?(e[:args][0][1], struct_type)
       e[:args].drop(1).each do |a|
         return nil unless %w[value addr read write].include?(a[0])
       end
