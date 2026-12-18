@@ -3578,6 +3578,24 @@ gate exit 0 for 8, 3 for 125, 1 for 1 (`lib/ast/nfcast_nodes.cpp`), timeout for 
   every path; the other arm cannot run. Tests `members/new_by_value_arg_ok.cpp`, `new_by_value_arg_dangling.cpp` (an error in
   such a function is still reported).
 
+### Objects with uninitialized members
+
+`lib/ast/nfcast_tier.cpp` `make_meta` reported `uninitialized` for `MProto mp;` (a struct of scalars set one by one and
+`std::vector`/`std::string` members). The code is correct: the constructor initializes the vectors and the string, and each
+scalar is stored before `std::move(mp)` reads it. The checker was wrong. A constructor that leaves a scalar member alone cannot be
+summarized as `init` (not every byte is written), so inference falls back to `write`, which the caller checks as a mutation of
+initialized bytes; the destructor of an object with such a member gets the same summary. The call then reads the members that
+were never written. A summary does not say which bytes the callee reads, so the checker cannot tell the constructor and
+destructor, which do not read them, from a function that does. A call whose callee is a constructor or destructor (the Itanium
+names `C1E`, `C2E`, `C3E`, `D0Ev`, `D1Ev`, `D2Ev`) with a first argument of a struct type that has uninitialized bytes is now
+refused (`constructor or destructor call on an object with uninitialized members`), not reported. The match is on the
+name, so an identifier that holds one of them is refused too, which only refuses more. A plain function that reads a
+member left uninitialized is still an `uninitialized` error (`emitted/partial_struct_read_error.cpp`,
+`emitted/ctor_object_member_read_error.cpp`). The cost: a read of a never-written member of an object with a constructor or
+destructor is refused at its construction, not reported at the read. Tests `uninit_members/ctor_init_member_ok.cpp` (every
+member initialized: accepted), `uninit_members/ctor_uninit_member_refused.cpp`. The other census error, `regex_traits::value`, is
+a separate defect (fixed in its own change).
+
 ## CI gate
 
 The census takes about 2 hours, so CI checks only what a change touches: `scripts/pathb-borrowck-gate.sh [-t SECONDS]
