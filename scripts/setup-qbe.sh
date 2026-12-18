@@ -24,9 +24,10 @@ fi
 rm -rf "$root/build/$p"; mkdir -p "$root/build"
 cp -r "$root/3rd/$p" "$root/build/$p"
 rm -rf "$root/build/$p/.git"
-# The context-free hunks for bit scans and packed operations require the exact source revision.
-if [ "$(git -C "$root/3rd/qbe" rev-parse HEAD)" != cbd9348d393bf552097442e9d687d7f41d0bb832 ]; then
-  echo "Refresh scripts/qbe-amd64.patch for the new QBE revision" >&2
+# Zero-context hunks need exact inputs. Allow unrelated changes elsewhere in QBE.
+inputs=$(cd "$root/build/$p" && git hash-object amd64/emit.c amd64/isel.c ops.h vec.c | git hash-object --stdin)
+if [ "$inputs" != "5ed58a6c9b1b756ed547dc3caa5ffd61254e4906" ]; then
+  echo "Refresh scripts/qbe-amd64.patch for the changed QBE sources" >&2
   exit 1
 fi
 patch -d "$root/build/$p" -p1 < "$root/scripts/qbe-amd64.patch"
