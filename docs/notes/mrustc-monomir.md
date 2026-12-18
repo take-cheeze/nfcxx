@@ -267,9 +267,17 @@ library is available, the function cache stores nested arrays of normalized
 tokens so a hit skips tokenization. Ruby installations without JSON use a
 separate cache of textual SSA.
 
-The backend recomputes reachability, global data, ABI layout and QBE output
-for the current module. The local cache has no eviction policy. Remove its
-`mrustc/lowered` and `mrustc/ssa` subdirectories to reclaim this storage.
+After recomputing reachability, global data and ABI layout, the Ruby backend
+can reuse the QBE text of unchanged functions. The key includes optimized SSA,
+the current symbol and type tables, exception behavior and emitter settings.
+A change from ordinary to thread-local storage invalidates the emitted text
+even if the SSA is identical. Functions that register assembly or source
+locations go through the emitter. The log entry `mrustc-emission hits=54 misses=1`
+counts text reuse. QBE still compiles the resulting module unless the
+experimental object cache can supply machine code.
+
+The local cache has no eviction policy. Remove its `mrustc/lowered`,
+`mrustc/ssa` and `mrustc/emission` subdirectories to reclaim this storage.
 
 ### Persistent compiler session on Linux
 

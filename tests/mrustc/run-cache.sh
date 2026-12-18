@@ -103,4 +103,24 @@ compare_asm
 ruby -rdigest -e 'ARGV.each { |path| File.write(path, Digest::SHA256.hexdigest("[") + "\n[") }' asm/mrustc/ssa/*/*
 compare_asm
 grep -q '^mrustc-ssa hits=0 misses=1' asm.log
+# Keep the function identical while changing how it addresses a global.
+if [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 ]]; then
+  cat >sample.ir <<'IR'
+(ir-module "linkage" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "counter" int 4 4 (init (zero 0 4)))
+(function "get" (ret int) (params) (let %0 int (load int @"counter")) (return %0))
+IR
+  compare_asm
+  compare_asm
+  grep -q '^mrustc-emission hits=1 misses=0' asm.log
+  cp actual.s ordinary.s
+  sed -i.bak 's/4 4 (init/4 4 (thread) (init/' sample.ir
+  : >asm.log
+  compare_asm
+  grep -q '^mrustc-ssa hits=1 misses=0' asm.log
+  grep -q '^mrustc-emission hits=0 misses=1' asm.log
+  ! cmp -s actual.s ordinary.s || exit 1
+  for entry in asm/mrustc/emission/*/*; do printf truncated >"$entry"; done
+  compare_asm
+fi
 echo "mrustc cache checks passed"

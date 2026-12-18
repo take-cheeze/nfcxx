@@ -1,6 +1,6 @@
 # Loaded by the Rust driver with ruby -r on object misses. Conversion and
 # e-graph optimization are function-local. Keep module-dependent pruning,
-# ABI layout, globals and QBE emission in the normal build on every edit.
+# ABI layout, globals and module assembly in the normal build on every edit.
 require "digest"
 require "fileutils"
 require "tempfile"
@@ -26,6 +26,8 @@ class PathbFunctionCache
       version << Digest::SHA256.file(File.join(__dir__, name)).digest
     end
     dir = File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "ssa", version.hexdigest)
+    Qbe.singleton_class.prepend(PathbCachedEmission)
+    Qbe.emission_version = version.hexdigest
     @paths = {}
     @hits = {}
     @cached = {}
@@ -141,6 +143,91 @@ class PathbFunctionCache
       File.rename(file.path, path)
     end
   rescue SystemCallError, *JSON_ERRORS
+    nil
+  end
+end
+
+# Reuse the emitter's text only after pruning and construction of the
+# current module context. QBE still sees the complete module on each build.
+module PathbCachedEmission
+  attr_writer :emission_version
+
+  def function_text(ctx, form)
+    return super if safe || asan || prof || debug_lines || aarch64 || ptr32 || darwin || cxx
+    return super unless cacheable_link?(ctx)
+
+    unless @emission_context.equal?(ctx)
+      @emission_context = ctx
+      @emission_dir = emission_directory(ctx)
+    end
+    return super unless @emission_dir
+
+    unless @emission_hits
+      @emission_hits = @emission_misses = 0
+      at_exit { report_emission }
+    end
+    key = Digest::SHA256.hexdigest(Marshal.dump(form))
+    path = File.join(@emission_dir, key)
+    cached = read_emission(path, key)
+    if cached
+      @emission_hits += 1
+      return cached
+    end
+
+    @emission_misses += 1
+    text = super
+    save_emission(path, key, text) if cacheable_link?(ctx)
+    text
+  end
+
+  private
+
+  # A function adding module-level asm or source locations must run again
+  # to register them. Stop using this cache as soon as either is present.
+  def cacheable_link?(ctx)
+    !ctx[:link][:asm_texts] && ctx[:link][:ubfiles].empty? && hidden_thunks.empty?
+  end
+
+  def emission_directory(ctx)
+    inputs = [@emission_version, ctx[:refs], ctx[:abi], ctx[:link], nothrow,
+              module_has_data, got_extern, pic, no_pie, trap_checks, xadd, cmpxchg, jtab]
+    version = Digest::SHA256.hexdigest(Marshal.dump(inputs))
+    dir = File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "emission", version)
+    FileUtils.mkdir_p(dir)
+    dir
+  rescue SystemCallError, TypeError
+    nil
+  end
+
+  def report_emission
+    log = ENV["NFCXX_CACHE_LOG"]
+    return if log.to_s.empty?
+
+    File.open(log, "a") { |f| f.puts "mrustc-emission hits=#{@emission_hits} misses=#{@emission_misses}" }
+  rescue SystemCallError
+    nil
+  end
+
+  def read_emission(path, key)
+    return unless File.file?(path)
+
+    entry = File.read(path)
+    return unless entry.valid_encoding?
+
+    checksum, text = entry.split("\n", 2)
+    text if text && checksum == Digest::SHA256.hexdigest(key + text)
+  rescue SystemCallError
+    nil
+  end
+
+  def save_emission(path, key, text)
+    Tempfile.create(".qbe", @emission_dir) do |file|
+      file.puts Digest::SHA256.hexdigest(key + text)
+      file.write(text)
+      file.close
+      File.rename(file.path, path)
+    end
+  rescue SystemCallError
     nil
   end
 end

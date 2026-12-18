@@ -255,3 +255,16 @@ In a separate three-trial run with `--session --optimized`, median time
 from source edit to first output was 585 ms for the session, 1296 ms for
 the standalone driver, 94 ms for rustc and 62 ms for Relax. Timings vary
 on this shared host. Use the paired results to estimate the change itself.
+
+## Reusing QBE function text
+
+Eleven alternating pairs of optimized seed edits in persistent sessions with
+independent caches took a median 493 ms with the driver from `a2874c526` and
+462 ms with cached emission. After the first edit, ten edits reused QBE text
+for 54 of 55 functions. The checksums agreed on every run.
+
+The separate ten-function object-cache workload in `run-object-cache.py`
+took a median 442 ms per edit with the previous object cache and 426 ms
+with early reuse of floating-point objects and the emission cache. This
+five-edit run also measured 452 ms with per-function machine-code reuse disabled.
+The workload checks outputs against rustc, including the floating-point bits.
