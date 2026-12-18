@@ -3578,6 +3578,61 @@ gate exit 0 for 8, 3 for 125, 1 for 1 (`lib/ast/nfcast_nodes.cpp`), timeout for 
   every path; the other arm cannot run. Tests `members/new_by_value_arg_ok.cpp`, `new_by_value_arg_dangling.cpp` (an error in
   such a function is still reported).
 
+### Coverage of the census (files that produced no IR, and the one that timed out)
+
+The census of 154 files had 17 that gave no IR (dump exit 1 or 4) and one (`lib/uop/nfcuop_cgen.cpp`) that timed out in the checker. Why,
+and what changed:
+
+| file(s) | why | now |
+| --- | --- | --- |
+| `tools/xdna-llm/kernels/*.cc` (4), `lib/sycl-ggml/stubs/fused-gemm.cpp`, `lib/pathb/call_qt.cpp`, `lib/poly/nfcpoly_{lua,js}.cpp` | headers of third-party SDKs that are not in the checkout (`aie_api/aie.hpp`, `fused-gemm.hpp` from ggml, Qt, `lauxlib.h`, `quickjs.h`; `3rd/quickjs` is an uninitialized submodule here) | still not lowered, a header problem, not a defect (the kernels need the AMD AIE toolchain) |
+| `lib/poly/nfcpoly_php.cpp` | `phprt.h` is in `tools/phpfe/runtime` | `CENSUS_INC` gains it for this file (`extra_inc` in the script): lowered and checked |
+| `lib/poly/nfcpoly_python.cpp` | `Python.h` is the interpreter's include directory | `-I` of `sysconfig`'s `include`: lowered and checked |
+| `tools/onnx-remote-workers/{hexagon,axcl}/*.cpp` | `remote_transport.h` (`3rd/onnx-remote-transport`) and the vendor SDK headers (`remote.h`, `axcl.h`) | `-I3rd/onnx-remote-transport` and the test stubs the workers' own checks use (`hexagon/test/stub`, `axcl/test/axcl_stub`): lowered and checked |
+| `tools/gc7000/glsl.cpp`, `tools/pathb-amdgpu-emit/main.cpp`, `tools/phpfe/php_lower.cpp`, `lib/ast/rb/nfcast_rb.cpp`, `tools/mrbbc/mrb_lower.cpp` | the front end **crashed** (SIGSEGV, no message; `pathb-dump.rb` reported exit 1) | see below |
+
+**Front-end crashes.** EDG's constexpr interpreter dereferences a NULL list in `detach_partial_destructions` (`interpret.c`) when it
+tries to constant-evaluate a large `std::set<std::string>`/`std::map<std::string, ...>` initializer (12 or more rows of strings, 100 for a
+set in a function-local `static const`) and gives up part way: `while (*p_dlist != saved_dlist)` walks off the end of a list the failed
+evaluation already unwound. Only C++20 and later run the interpreter on a dynamic initializer, so `-std=c++17` is spared; any file that
+has such a table fails to lower, which is why these five did. The fix is one line in the front end (`3rd/edg/src/interpret.c`; the patch
+is `while (*p_dlist != saved_dlist && *p_dlist != NULL)`: the unwound registrations are gone, so there is nothing to detach), pending in
+the EDG repository. Until it is merged `pathb-dump.rb` says `the front end crashed (signal 11)` (it used to exit 1 with no message) and the
+census lowers such a file a second time with `--max_depth_constexpr_call=1` (the interpreter then stops before the initializer's
+constructors; the tables stay dynamic initializers, which is all the borrow facts need). That makes `glsl.cpp`, `amdgpu-emit/main.cpp`,
+`php_lower.cpp` and `nfcast_rb.cpp` lower with an unpatched front end; `mrb_lower.cpp` does not, because it also has a
+`std::tie` of 64+ lambdas that needs `--pending_instantiations=200` (EDG's default is 64) and the depth limit of 1 breaks `std::tuple`.
+The census passes that option for it.
+
+**Results** (`scripts/pathb-borrowck-census.sh -j 1`, the gate view with the eight effects files; the files now lowerable):
+
+| file | lowered IR | exit | inferred | checked | refused | errors |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tools/gc7000/glsl.cpp` | 3 MB | 3 | 87 | 112 | 33 | 0 |
+| `lib/poly/nfcpoly_php.cpp` | 10 MB | 3 | 176 | 217 | 102 | 0 |
+| `lib/poly/nfcpoly_python.cpp` | 9 MB | 3 | 74 | 94 | 94 | 0 |
+| `tools/onnx-remote-workers/hexagon/remote_hexagon_worker.cpp` | 15 MB | 3 | 101 | 124 | 66 | 0 |
+| `tools/onnx-remote-workers/axcl/remote_axcl_worker.cpp` | 15 MB | 3 | 209 | 256 | 110 | 0 |
+| `tools/pathb-amdgpu-emit/main.cpp` | 15 MB | 3 | 287 | 349 | 133 | 0 |
+| `lib/ast/rb/nfcast_rb.cpp` | 86 MB | 3 | 5850 | 5956 | 7136 | 0 |
+| `lib/uop/nfcuop_cgen.cpp` (was a 900 s timeout) | 28 MB | 3 | 442 | 536 | 291 | 0 |
+| `tools/phpfe/php_lower.cpp` | 36 MB | the checker's process was killed at 7.4 GB (cgroup OOM) twice | | | | |
+| `tools/mrbbc/mrb_lower.cpp` | 161 MB | timeout at 3000 s | | | | |
+
+No lifetime error in any of them. `php_lower.cpp` and `mrb_lower.cpp` lower but are too big for the checker in its current form
+(memory in the first, time in the second); they are the next targets.
+
+**`lib/uop/nfcuop_cgen.cpp`.** A sampling profile (a thread taking the main thread's backtrace) put nearly all of the time in
+the guard-flag shadows (`guard_shadow_join`, `guard_shadow_keep`): a join or a block's end asked, for every success flag of the
+function (one per call that can fail, hundreds in `Renderer::cl_matmul`'s lambdas), for that flag's entries with a scan of the whole
+state, and then for the entries to drop with a second scan. The scans are now one native `grep` of the state per join (`guard_index`,
+made when a flag first needs it), and the shadows to drop come from that list. `join_values` returns a frozen (already sorted, widened)
+join result when the other side adds nothing, and `widen` returns a list with fewer than two members as it is. The results are
+unchanged (`tests/pathb-borrow`, `tests/borrowck`, and the checker's output on this file compared with the old checker's). The
+file's check takes about 14 minutes of CPU on a quiet machine (several times that before: the old checker was still in the same
+function after 40 minutes); a single lambda of `cl_matmul` still takes about 3 minutes. The rest is the number of `solve` rounds times the
+size of the state (`join_states`), which only a change of representation (a persistent state) would cut.
+
 ## CI gate
 
 The census takes about 2 hours, so CI checks only what a change touches: `scripts/pathb-borrowck-gate.sh [-t SECONDS]
