@@ -2003,6 +2003,9 @@ and a `std::string_view` (`map_assign_view_refused.cpp`) get no contract, and a 
 
 **Known gaps** (each is the current behaviour, not a contract):
 
+- A function that prints a by-value `std::string_view` parameter is checked but gets no inferred summary (a `byval-deep` parameter has no summary
+  mode, and the parameter's pointer is external in a function checked on its own), so its caller is refused
+  (`known_string_view_param_caller_refused.cpp`); a view made and printed in the same function is accepted (`ostream_string_view_ok.cpp`).
 - A `counted` read through a pointer into an owned buffer has no extent: `s.insert(0, t.c_str(), 1000)` and `s.find(t.c_str(), 0, 1000)` are accepted, as
   `s.append(t.c_str(), 1000)` is on main (the count is checked against a local array only). A `std::string_view` built with
   `string_view(ptr, n)` and printed has the same hole (the view constructor does not tie `n` to the buffer, sixth batch).
@@ -2015,10 +2018,10 @@ and a `std::string_view` (`map_assign_view_refused.cpp`) get no contract, and a 
   comparison of two pointers is built in, whatever the pointee).
 
 **Census** (`scripts/pathb-borrowck-census.sh` with the callee named in the refusal, a temporary patch not committed; the gate view with the
-eight effects files, `-j 2 -t 900`; origin/main with the fifth batch against this branch, the 99 first-party files, of 154, that both runs finished,
+eight effects files, `-j 2 -t 900`; origin/main with the fifth batch (before #2730) against this branch, the 99 first-party files, of 154, that both runs finished,
 91 dumped). Refused functions 2983 -> 2876 (-107), checked 4845 -> 4861, 0 errors before and after, no check exit 1, 2 or crash, every file keeps
 its exit status (83 exit 3, 8 exit 0), and no file gained a refusal. The drop is the `<math.h>` calls, the stream inserters, `std::less<const char *>`
-(`std::string::_M_disjunct`) and the error categories. `tests/pathb-borrow/run.sh` passes 1870, `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh`
+(`std::string::_M_disjunct`) and the error categories. `tests/pathb-borrow/run.sh` passes 1919 (after merging #2730), `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh`
 pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the
 `no_such_file.ir` stderr difference).
 
