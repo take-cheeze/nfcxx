@@ -492,6 +492,9 @@ struct Shared {
   // as names.each { |n| attr_reader n }): the only classes the accessor can be defined on, as itself or a subclass; their
   // ancestors may have one by inheritance or inclusion
   std::set<std::string> dyn_scopes;
+  // an attr_* of an explicit receiver (a singleton class value's, `singleton_class.attr_accessor :x`, or a class's) defines a
+  // run-time accessor on a class the lowering cannot name: any scope may have one
+  bool dyn_any_scope = false;
   std::set<std::string> shadow;
   std::map<const mrb::Irep *, int> block_ids;    // a block body -> its number (the function mrb_b<number>)
   // the blocks that may run with self set by the caller rather than by the frame that created them: a literal block of a
@@ -3551,6 +3554,30 @@ bool metadef_method(const std::string &name, int &which) {
   return true;
 }
 
+// The Module methods of a class or module value and of a singleton class value (mrbbc_mod_op, by its code) that a call with an
+// explicit receiver (or a self call of singleton_class?) lowers, with n arguments: singleton_class?, attr_reader, attr_writer
+// and attr_accessor of names, alias_method of two, remove_method and undef_method of names, private, public and protected of
+// names. False for any other name or count.
+constexpr int kMoSingletonP = 0, kMoAttrReader = 1, kMoAttrWriter = 2, kMoAttrAccessor = 3, kMoAlias = 4, kMoRemove = 5,
+              kMoUndef = 6, kMoPrivate = 7, kMoPublic = 8, kMoProtected = 9;
+bool mod_op_method(const std::string &name, unsigned n, int &op) {
+  if (n == 15) return false;
+  if (name == "singleton_class?") op = kMoSingletonP;
+  else if (name == "attr_reader") op = kMoAttrReader;
+  else if (name == "attr_writer") op = kMoAttrWriter;
+  else if (name == "attr_accessor") op = kMoAttrAccessor;
+  else if (name == "alias_method") op = kMoAlias;
+  else if (name == "remove_method") op = kMoRemove;
+  else if (name == "undef_method") op = kMoUndef;
+  else if (name == "private") op = kMoPrivate;
+  else if (name == "public") op = kMoPublic;
+  else if (name == "protected") op = kMoProtected;
+  else return false;
+  if (op == kMoSingletonP) return n == 0;
+  if (op == kMoAlias) return n == 2;
+  return n >= 1;
+}
+
 // byteslice, index, rindex and find_index (mrbbc_str_idx, by its code), one or two arguments. False for any other name.
 bool str_idx_method(const std::string &name, int &which) {
   if (name == "byteslice") which = kStrByteslice;
@@ -5051,6 +5078,26 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         sh.methods.push_back(nullptr);
       }
     }
+    // an attr_reader, attr_writer or attr_accessor of an explicit receiver (a singleton class value's: mrbbc_mod_op): the run-time
+    // reader and writer bodies it needs
+    if (in.op == mrb::OP_SEND && (in.args[2] >> 4) == 0 && (in.args[2] & 0x0f) >= 1 && (in.args[2] & 0x0f) != 15) {
+      const std::string &call = sym_at(irep, in.args[1], in.pc);
+      if (call == "attr_reader" || call == "attr_writer" || call == "attr_accessor") {
+        sh.dyn_any_scope = true;
+        if (call != "attr_writer" && sh.dyn_reader < 0) {
+          sh.dyn_reader = next_method_id(sh);
+          sh.methods.push_back(nullptr);
+        }
+        if (call != "attr_reader" && sh.dyn_writer < 0) {
+          sh.dyn_writer = next_method_id(sh);
+          sh.methods.push_back(nullptr);
+        }
+      }
+    }
+    // an alias_method of two names on a receiver that is not a pattern (mrbbc_mod_op: a singleton class value's): the new name is
+    // known at run time, so a call of a name no def has is looked up at run time (as singleton_alias_dyn's are)
+    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args[2] == 2 && sym_at(irep, in.args[1], in.pc) == "alias_method")
+      sh.singleton_alias_dyn = sh.dyn_names = true;
     // Struct.new of literal member names: each member is a reader and a writer, accessors of method numbers fixed here
     // (the call defines them, see lower_send)
     int scl = -1;
@@ -5633,7 +5680,8 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   if (ids.empty()) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    if (g_shared_dispatch && ids.size() > 1) {
+    // (an alias_method of names known at run time may make any number the name's: the number found is called as it is)
+    if ((g_shared_dispatch && ids.size() > 1) || sh.singleton_alias_dyn) {
       sh.user_call_kw = true;
       const std::string ok = c.fresh();
       c.line("(let " + ok + " bool (lt.s int (const int -1) " + id + "))");
@@ -7466,6 +7514,8 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   if (n == 2 && name == "const_defined?") return true;
   if (name == "tap" && n == 0) return true;
   if (name == "start_with?" || name == "end_with?") return true;
+  // private, public and protected of names (mrbbc_mod_op: a class's or a singleton class value's), as `send(visibility, name)`
+  if (n == 1 && (name == "private" || name == "public" || name == "protected")) return true;
   return name == "new" && n < 15;
 }
 
@@ -8820,7 +8870,7 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
     // method, and only there can these run with self = this class (the call at hand passes one). Refuse the placeholder
     // when no such body's scope is in this caller's chain, and refuse when the caller's chain has a mixin (a module's
     // accessor may be defined on any class that includes it).
-    if (dyn >= 0 && sh.dyn_scopes.empty()) {
+    if (dyn >= 0 && (sh.dyn_scopes.empty() || sh.dyn_any_scope)) {
       ids.insert(dyn);
     } else if (dyn >= 0) {
       std::vector<std::string> chain;
@@ -9596,6 +9646,25 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_alias_singleton_dyn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
            c.reg(a + 2) + " @\"mrbbc_dyn_shadow\"))");
     return;
+  }
+  // singleton_class as a value (mrbbc_singleton_class: the one singleton class value of a class, a module or an object), and the
+  // Module methods of a class or a singleton class value (mrbbc_mod_op): a program that defines no method of the name
+  if (!dispatch && !has_blk && k == 0 && n == 0 && name == "singleton_class") {
+    sh.shadow.insert(name);
+    c.line("(eval (call void &\"mrbbc_singleton_class\" " + c.reg(a) + " " + c.reg(a) + "))");
+    return;
+  }
+  {
+    int mop = 0;
+    if (!dispatch && !has_blk && k == 0 && mod_op_method(name, n, mop)) {
+      sh.shadow.insert(name);
+      const CallArgs ca = emit_call_args(c, "modargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+      const bool attr = mop >= kMoAttrReader && mop <= kMoAttrAccessor;
+      c.line("(eval (call void &\"mrbbc_mod_op\" " + c.reg(a) + " " + c.reg(a) + " " + ca.argv + " " + ca.argc + " (const int " +
+             num(mop) + ") (const int " + num(sh.dyn_reader) + ") (const int " + num(sh.dyn_writer) + ") " +
+             (attr ? "@\"mrbbc_dyn_shadow\"" : "(const long 0)") + "))");
+      return;
+    }
   }
   // recv.define_method(name) { ... } and recv.define_singleton_method (a program that defines neither): see lower_define_method
   if ((name == "define_method" || name == "define_singleton_method") && !dispatch && k == 0 &&
@@ -11204,7 +11273,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
                         "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "center", "ljust", "rjust", "setbyte", "fetch", "delete",
-                        "[]", "reverse", "key?"}) {
+                        "[]", "reverse", "key?", "private", "public", "protected"}) {
     if (lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;
@@ -20048,6 +20117,20 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           shadow_name.on = false;
           break;
         }
+        // singleton_class and singleton_class? of self, in a program that defines neither: the singleton class value of self
+        // (mrbbc_singleton_class), and whether self is one (mrbbc_mod_op)
+        if ((name == "singleton_class" || name == "singleton_class?") && in.op == mrb::OP_SSEND0 && sh.defined.count(name) == 0) {
+          sh.shadow.insert(name);
+          if (name == "singleton_class") {
+            c.line("(eval (call void &\"mrbbc_singleton_class\" " + c.reg(x[0]) + " " + c.reg(0) + "))");
+          } else {
+            const CallArgs ca = emit_call_args(c, "modargv" + std::to_string(in.pc), c.reg(0), x[0], 0, 0);
+            c.line("(eval (call void &\"mrbbc_mod_op\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
+                   " (const int " + num(kMoSingletonP) + ") (const int -1) (const int -1) (const long 0)))");
+          }
+          shadow_name.on = false;
+          break;
+        }
         if (in.op == mrb::OP_SSENDB && kind == Kind::Method && pr.blk && blk_holds.count(block_reg(x[0], n, k)) != 0) {
           // h(&b) with self as the receiver: the block parameter is passed on (see OP_SENDB)
           c.line("(copy " + vsize() + " " + c.reg(block_reg(x[0], n, k)) + " %2)");
@@ -20214,11 +20297,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             break;
           }
         }
-        if (sh.sclass_bodies.count(&irep) != 0 && (name == "remove_method" || name == "undef_method") && sh.defined.count(name) == 0 &&
-            k == 0 && n >= 1 && n != 15 && in.op != mrb::OP_SSENDB) {
+        if (sh.sclass_bodies.count(&irep) != 0 && (name == "remove_method" || name == "undef_method") &&
+            sh.defined.count(name) == 0 && k == 0 && n >= 1 && n != 15 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "rmargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
-          c.line("(eval (call void &\"" + std::string(name == "remove_method" ? "mrbbc_remove_singleton" : "mrbbc_undef_singleton") + "\" " +
-                 c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          c.line("(eval (call void &\"" + std::string(name == "remove_method" ? "mrbbc_remove_singleton" : "mrbbc_undef_singleton") +
+                 "\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
         // private_constant(names...) of a class or module body (not a `class << obj` one): the named constants of self become

@@ -372,6 +372,8 @@ static MClass *object_cls(void);
 RT_SHARED MClass *builtin_cls(int k);
 static void set_new(MV *dst, MClass *cls);
 static MClass *class_of_value(const MV *v);
+static int scl_owner(const MV *v, MV *owner);
+static void scl_name(Buf *b, const MV *owner);
 static int is_main_object(const MV *v);
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 static MClass *class_registry = NULL;
@@ -3309,14 +3311,15 @@ void mrbbc_remove_singleton(MV *dst, MV *argv, long argc) {
   rc_fput(dst, argv[0]);
 }
 
-/* undef_method(names...) in a `class << obj` body (sclass_call): each name undefined among the singleton methods of self
- * (argv[0], the object; mrbbc_undef); the value is self (the singleton class in CRuby, which the lowering does not make). */
+/* undef_method of names in a `class << obj` body (argv[0] obj, argv[1..argc] the names): each is undefined among obj's singleton
+ * methods (mrbbc_undef, as `undef name` of the body is), NameError for a name it does not have. The value is obj. */
+static const char *persist_name(const char *s);
 void mrbbc_undef_singleton(MV *dst, MV *argv, long argc) {
   long i;
+  if (tag_of(&argv[0]) == MRBBC_CLS || tag_of(&argv[0]) == MRBBC_OBJ) check_mutable(&argv[0]);
   for (i = 1; i <= argc; i++) {
     char buf[256];
-    mrbbc_undef(&argv[0], name_cstr(&argv[i], buf, sizeof buf), 1);
-    if (mrbbc_unwinding()) return;
+    mrbbc_undef(&argv[0], persist_name(name_cstr(&argv[i], buf, sizeof buf)), 1);
   }
   rc_fput(dst, argv[0]);
 }
@@ -3452,8 +3455,14 @@ static void call_user(MV *ret, int id, const MV *recv, const MV *arg);
  * is recv. */
 void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which) {
   long k;
-  MV self = *recv;
+  MV self = *recv, owner;
   MClass *target = NULL;
+  /* include of a singleton class value: its owner extends the modules */
+  if (which == 0 && scl_owner(recv, &owner)) {
+    mrbbc_include(dst, &owner, argv, argc, 1);
+    rc_fput(dst, *recv);
+    return;
+  }
   if (which == 0) {
     if (tag_of(&self) == MRBBC_CLS) target = cls_of(&self);
     else if (is_main_object(&self)) target = object_cls();
@@ -3518,6 +3527,16 @@ void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which
 void mrbbc_prepend(MV *dst, const MV *recv, const MV *argv, long argc) {
   long k, i;
   MClass *target;
+  MV owner;
+  /* prepend of a singleton class value: its owner's (mrbbc_prepend_singleton) */
+  if (scl_owner(recv, &owner)) {
+    MV *args = (MV *)argv, save = args[0];
+    args[0] = owner;
+    mrbbc_prepend_singleton(dst, args, argc);
+    args[0] = save;
+    rc_fput(dst, *recv);
+    return;
+  }
   if (tag_of(recv) != MRBBC_CLS) no_method("prepend", recv);
   target = cls_of(recv);
   if (argc == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
@@ -7263,6 +7282,10 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
   MClass *c;
   MV owner;
   long i;
+  if (argc > 0 && scl_owner(self, &owner)) {  /* private :name of a singleton class value: its owner's singleton methods */
+    mrbbc_visibility_singleton(dst, &owner, argv, argc, visibility);
+    return;
+  }
   if (tag_of(self) == MRBBC_CLS) c = cls_of(self);
   else if (is_main_object(self)) c = object_cls();
   else {
@@ -7930,6 +7953,10 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       MV r;
       if (is_main_object(v)) {
         buf_str(b, "main");
+        break;
+      }
+      if (scl_owner(v, &r)) {
+        scl_name(b, &r);
         break;
       }
       if (is_encoding_object(v)) {
@@ -12420,7 +12447,7 @@ RT_SHARED MClass *builtin_cls(int k) {
                                                 "NoMatchingPatternError", "RegexpError", "ScriptError",
                                                 "NotImplementedError", "IOError", "EOFError", "RangeError", "WeakRef", "WeakRef::RefError",
                                                 "FloatDomainError", "Signal", "Pathname", "Thread::Queue", "Rational", "Enumerator",
-                                                "SystemExit", "UnboundMethod"};
+                                                "SystemExit", "UnboundMethod", "Class"};
   MClass *sup, *c;
   if (bcls[k] != NULL) return bcls[k];
   sup = k == BC_INTEGER || k == BC_FLOAT || k == BC_COMPLEX || k == BC_RATIONAL ? builtin_cls(BC_NUMERIC) : k == BC_CLASS ? builtin_cls(BC_MODULE) : object_cls();
@@ -12444,6 +12471,9 @@ RT_SHARED MClass *builtin_cls(int k) {
   /* exit's, outside StandardError too */
   if (k == BC_SYSTEM_EXIT) sup = builtin_cls(BC_EXCEPTION);
   if (k == BC_NOT_IMPLEMENTED_ERROR) sup = builtin_cls(BC_SCRIPT_ERROR);
+  /* the singleton class values (mrbbc_singleton_class): objects of a hidden class that is a Class for the lookup of methods
+   * (those the program defines on Module, Class and Object) and reports Class as its own */
+  if (k == BC_SINGLETON_CLASS) sup = builtin_cls(BC_CLASS);
   if (k == BC_ENCODING_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
   /* a host stream's errors (a closed or exhausted File, mrbbc_file_open's) */
   if (k == BC_IO_ERROR) sup = builtin_cls(BC_STANDARD_ERROR);
@@ -12468,11 +12498,159 @@ static MClass *super_cls(MClass *c) {
   return c->super;
 }
 
+/* Singleton class values (obj.singleton_class, Foo.singleton_class, `singleton_class` of a self): an object of the hidden
+ * class BC_SINGLETON_CLASS (a Class for method lookup, and for `class`, is_a? and the like) that remembers its owner in a
+ * hidden instance variable (scl_owner: a name with no "@" is no instance variable of the program's), and is remembered by the
+ * owner in another (scl_cache), so the same owner always gives the same value. It holds no methods itself: its reflective
+ * calls (mrbbc_mod_op, and the ones lowered as builtins of a class: define_method, instance_methods, method_defined?, ...)
+ * are the owner's singleton operations, on its own singleton methods (a class's or an object's sdefs) and the modules it
+ * extends. */
+static int scl_owner(const MV *v, MV *owner) {
+  MV *p;
+  if (tag_of(v) != MRBBC_OBJ || bcls[BC_SINGLETON_CLASS] == NULL || obj_of(v)->cls != bcls[BC_SINGLETON_CLASS]) return 0;
+  p = ivar_ref(v, "scl_owner");
+  if (p == NULL) return 0;
+  if (owner != NULL) *owner = *ivar_val(p);
+  return 1;
+}
+
+/* #<Class:Foo> for a class or module, #<Class:#<Foo:0x...>> for an object */
+static void scl_name(Buf *b, const MV *owner) {
+  buf_str(b, "#<Class:");
+  if (tag_of(owner) == MRBBC_CLS) {
+    buf_str(b, cls_of(owner)->name);
+  } else {
+    char addr[48];
+    buf_str(b, "#<");
+    buf_str(b, class_name(owner));
+    snprintf(addr, sizeof addr, ":%p>", ptr_of(owner));
+    buf_str(b, addr);
+  }
+  buf_char(b, '>');
+}
+
+void mrbbc_singleton_class(MV *dst, const MV *recv) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MV *cached, o;
+  MObj *obj;
+  unsigned frozen;
+  switch (tag_of(recv)) {
+    case MRBBC_NIL: rc_fput(dst, ptr_value(MRBBC_CLS, builtin_cls(BC_NIL))); return;
+    case MRBBC_TRUE: rc_fput(dst, ptr_value(MRBBC_CLS, builtin_cls(BC_TRUE))); return;
+    case MRBBC_FALSE: rc_fput(dst, ptr_value(MRBBC_CLS, builtin_cls(BC_FALSE))); return;
+    case MRBBC_INT: case MRBBC_BIG: case MRBBC_FLT: case MRBBC_SYM: mrbbc_raise("TypeError", "can't define singleton");
+    case MRBBC_CLS: break;
+    case MRBBC_OBJ:
+      if (scl_owner(recv, NULL)) mrbbc_raise("NotImplementedError", "the singleton class of a singleton class is not lowered yet");
+      break;
+    default: mrbbc_raise("NotImplementedError", "the singleton class of this value is not lowered yet");
+  }
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], *recv);
+  cached = ivar_ref(&roots[0], "scl_cache");
+  /* (a copy of the owner (dup) carries the cache of the original: it is that one's) */
+  if (cached != NULL && scl_owner(ivar_val(cached), &o) && same_value(&o, &roots[0])) {
+    rc_fput(dst, *ivar_val(cached));
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  obj = obj_new(builtin_cls(BC_SINGLETON_CLASS));
+  set_obj(&roots[1], MRBBC_OBJ, obj);
+  mrbbc_setiv(&roots[1], "scl_owner", &roots[0]);
+  /* the cache is the owner's own bookkeeping: a frozen owner keeps it too */
+  frozen = HDR(ptr_of(&roots[0]))->frozen;
+  HDR(ptr_of(&roots[0]))->frozen = 0;
+  mrbbc_setiv(&roots[0], "scl_cache", &roots[1]);
+  HDR(ptr_of(&roots[0]))->frozen = frozen;
+  rc_fput(dst, roots[1]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* The method of the name that the singleton class value of owner answers: a class's singleton methods (inherited ones and
+ * those of the modules it extends included) or an object's (find_obj_sdef). NULL for none (a builtin's name too). */
+static const MDef *scl_find(const MV *owner, const char *name, MDef *buf) {
+  if (tag_of(owner) == MRBBC_CLS) return find_sdef_chain(cls_of(owner), name, buf);
+  if (tag_of(owner) == MRBBC_OBJ) return find_obj_sdef(owner, name, buf);
+  return NULL;
+}
+
+/* the names of a method list (the newest first) that are not in seen yet and have the visibility mode asks for (0: public or
+ * protected, 1: public, 2: private), in definition order */
+static void scl_list_names(MV *out, MV *seen, const MDef *list, int mode) {
+  const MDef *d, *at = list;
+  MDef buf;
+  struct { const char *name; int vis; } *order;
+  long nd = 0, j, k;
+  int done = 0;
+  while (def_step(&at, &done, &buf) != NULL) nd++;
+  order = alloc((size_t)(nd + 1) * sizeof *order);
+  at = list;
+  done = 0;
+  for (j = nd; (d = def_step(&at, &done, &buf)) != NULL;) {
+    order[--j].name = d->name;
+    order[j].vis = d->visibility;
+  }
+  for (j = 0; j < nd; j++) {
+    MV sym = sym_value(intern(order[j].name));
+    int is_seen = 0, vis = order[j].vis;
+    for (k = 0; k < ary_of(seen)->len && !is_seen; k++) is_seen = same_value(&ary_of(seen)->items[k], &sym);
+    if (is_seen) continue;
+    mrbbc_ary_push(seen, &sym);
+    if (mode == 2 ? vis != 1 : (vis == 1 || (mode == 1 && vis == 2))) continue;
+    mrbbc_ary_push(out, &sym);
+  }
+  free(order);
+}
+
+/* a module's methods and those of the modules it includes */
+static void scl_module_names(MV *out, MV *seen, MClass *m, int mode) {
+  long i;
+  scl_list_names(out, seen, m->defs, mode);
+  for (i = cls_xr(m)->ninc; i-- > 0;) scl_module_names(out, seen, cls_xr(m)->incs[i], mode);
+}
+
+/* instance_methods, public_instance_methods and private_instance_methods (mode 0, 1, 2) of the singleton class value of owner:
+ * its singleton methods (the object's, or the class's own), the modules it extends and, with inherit, the singleton methods of
+ * a class's superclasses (and the modules those extend) or the instance methods of an object's class */
+static void instance_method_names(MV *dst, MClass *c, int inherit, int mode);
+static void scl_method_names(MV *dst, const MV *owner, int inherit, int mode) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  MClass *c;
+  long i;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], new_ary_value(8));
+  rc_fput(&roots[1], new_ary_value(8)); /* every name met, private ones included */
+  if (tag_of(owner) == MRBBC_CLS) {
+    for (c = cls_of(owner); c != NULL && (c == cls_of(owner) || inherit); c = c->super) {
+      scl_list_names(&roots[0], &roots[1], c->sdefs, mode);
+      for (i = cls_xr(c)->next_; i-- > 0;) scl_module_names(&roots[0], &roots[1], cls_xr(c)->exts[i], mode);
+    }
+  } else {
+    MClass *ext = obj_ext(obj_of(owner));
+    scl_list_names(&roots[0], &roots[1], obj_sdefs(obj_of(owner)), mode);
+    for (i = ext != NULL ? cls_xr(ext)->next_ : 0; i-- > 0;) scl_module_names(&roots[0], &roots[1], cls_xr(ext)->exts[i], mode);
+    if (inherit) {
+      long k, j;
+      instance_method_names(&roots[2], obj_of(owner)->cls, 1, mode);
+      for (k = 0; k < ary_of(&roots[2])->len; k++) {
+        int seen = 0;
+        for (j = 0; j < ary_of(&roots[0])->len && !seen; j++)
+          seen = same_value(&ary_of(&roots[0])->items[j], &ary_of(&roots[2])->items[k]);
+        if (!seen) mrbbc_ary_push(&roots[0], &ary_of(&roots[2])->items[k]);
+      }
+    }
+  }
+  rc_fput(dst, roots[0]);
+  mrbbc_gc_leave(&frame);
+}
+
 /* the class Object#class gives a value: a program object's class, Class or Module for a class value (by is_module), and the
  * builtin class of the other tags. NULL for a foreign value. */
 static MClass *class_of_value(const MV *v) {
   switch (tag_of(v)) {
-    case MRBBC_OBJ: return obj_of(v)->cls;
+    case MRBBC_OBJ: return bcls[BC_SINGLETON_CLASS] != NULL && obj_of(v)->cls == bcls[BC_SINGLETON_CLASS] ? builtin_cls(BC_CLASS) : obj_of(v)->cls;
     case MRBBC_CLS: return builtin_cls(cls_of(v)->is_module ? BC_MODULE : BC_CLASS);
     case MRBBC_NIL: return builtin_cls(BC_NIL);
     case MRBBC_TRUE: return builtin_cls(BC_TRUE);
@@ -12846,6 +13024,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       }
       /* Module#name (a class or a module): its name, frozen, as CRuby 4.0 gives it; nil for a Struct class no constant has
        * named yet. Every other receiver raises NoMethodError. */
+      if (scl_owner(recv, NULL)) {  /* a singleton class has no name */
+        r = nil_value();
+        break;
+      }
       if (tag_of(recv) == MRBBC_CLS) {
         MClass *c = cls_of(recv);
         if (c->anon || c->name == NULL) {
@@ -12909,6 +13091,13 @@ static void send0_full(MV *dst, const MV *recv, int m) {
     case MRBBC_M_TO_S:
       if (is_encoding_object(recv)) {
         mrbbc_getiv(&r, recv, "@name");
+        break;
+      }
+      if (scl_owner(recv, &r)) {
+        Buf b = BUF_INIT;
+        scl_name(&b, &r);
+        r = new_str_value(b.p ? b.p : "", (long)b.n);
+        buf_release(&b);
         break;
       }
       if (is_pathname(recv)) {
@@ -14242,16 +14431,34 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
   MDef buf;
   const char *name;
   char held[256];
-  MClass *c;
-  if (tag_of(recv) != MRBBC_CLS) {
+  MClass *c = NULL;
+  MV owner;
+  const int sing = scl_owner(recv, &owner);
+  if (tag_of(recv) != MRBBC_CLS && !sing) {
     static const char *const names[] = {"method_defined?", "const_defined?", "private_method_defined?",
                                         "protected_method_defined?", "public_method_defined?"};
     no_method(names[which], recv);
   }
-  c = cls_of(recv);
+  if (!sing) c = cls_of(recv);
   if (tag_of(arg) == MRBBC_SYM) name = sym_of(arg);
   else if (tag_of(arg) == MRBBC_STR) name = name_cstr(arg, held, sizeof held);
   else not_a_name(arg);
+  if (sing) {
+    /* a singleton class value: the owner's singleton methods (a builtin's name: Object's, and a class's Class and Module's, are
+     * answered as methods of any visibility the program does not define) */
+    const MDef *d;
+    if (which == MRBBC_S_CONST_DEFINED) mrbbc_raise("NotImplementedError", "const_defined? of a singleton class is not lowered yet");
+    const int undefined = (d = scl_find(&owner, name, &buf)) != NULL && d->id < 0;
+    if (undefined) d = NULL;
+    if (which == MRBBC_S_METHOD_DEFINED) {
+      rc_fput(dst, bool_value(d != NULL || (!undefined && (object_method_name(name) || builtin_name(name)))));
+    } else {
+      const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
+      if (d == NULL && !undefined && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
+      else rc_fput(dst, bool_value(d != NULL && (int)d->visibility == want));
+    }
+    return;
+  }
   if (which == MRBBC_S_METHOD_DEFINED) {
     rc_fput(dst, bool_value(find_chain(c, name, NULL, &buf) != NULL));
     return;
@@ -14580,6 +14787,11 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
   MDef buf;
   MClass *c;
   long k;
+  /* alias_method, remove_method and undef_method of a singleton class value: its owner's singleton ones */
+  if (scl_owner(recv, NULL) && (which == MRBBC_S_META_ALIAS || which == MRBBC_S_META_REMOVE || which == MRBBC_S_META_UNDEF)) {
+    mrbbc_mod_op(dst, recv, (MV *)argv, argc, which == MRBBC_S_META_ALIAS ? MRBBC_MO_ALIAS_METHOD : which == MRBBC_S_META_REMOVE ? MRBBC_MO_REMOVE_METHOD : MRBBC_MO_UNDEF_METHOD, -1, -1, NULL);
+    return;
+  }
   if (tag_of(recv) != MRBBC_CLS) {
     no_method(which == MRBBC_S_META_ALIAS ? "alias_method" :
               which == MRBBC_S_META_MODULE_FUNC ? "module_function" :
@@ -18049,11 +18261,12 @@ void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int 
  * body's visibility slot (NULL: public). shadow lists the names ("\nname\n") of the calls the lowering runs as builtins
  * without looking at the program's methods: an accessor of one of those names is refused (NotImplementedError), since
  * those calls would not reach it. The value is nil, as mruby's. */
-void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
-                    const char *shadow) {
+static void attr_dyn_impl(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
+                          const char *shadow, int singleton) {
   static const char *const calls[] = {"attr_reader", "attr_writer", "attr_accessor"};
   long i;
-  if (tag_of(self) != MRBBC_CLS) no_method(calls[kind], self);
+  /* (singleton: the accessors are singleton methods of self, a class or an object: the owner of a singleton class value) */
+  if (tag_of(self) != MRBBC_CLS && !(singleton && tag_of(self) == MRBBC_OBJ)) no_method(calls[kind], self);
   for (i = 1; i <= argc; i++) {
     char buf[256], ivar[258], key[262];
     const char *name = name_cstr(&argv[i], buf, sizeof buf), *iv;
@@ -18079,7 +18292,7 @@ void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind
         snprintf(msg, sizeof msg, "%s of '%s', a name the lowering calls as a builtin, is not lowered yet", calls[kind], name);
         mrbbc_raise("NotImplementedError", msg);
       }
-      d = def_in(self, persist_name(name), rid, 0, 0, 2);
+      d = singleton ? def_singleton(self, persist_name(name), rid, 0, 0, 2) : def_in(self, persist_name(name), rid, 0, 0, 2);
       d->ivar = iv;
       if (mode != NULL) set_def_mode(d, mode);
     }
@@ -18093,12 +18306,19 @@ void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind
         snprintf(msg, sizeof msg, "%s of '%s', a name the lowering calls as a builtin, is not lowered yet", calls[kind], setter);
         mrbbc_raise("NotImplementedError", msg);
       }
-      d = def_in(self, persist_name(setter), wid, 1, 1, 2);
+      d = singleton ? def_singleton(self, persist_name(setter), wid, 1, 1, 2) : def_in(self, persist_name(setter), wid, 1, 1, 2);
       d->ivar = iv;
       if (mode != NULL) set_def_mode(d, mode);
     }
   }
   rc_fput(dst, nil_value());
+}
+void mrbbc_attr_dyn(MV *dst, const MV *self, const MV *argv, long argc, int kind, int rid, int wid, const MV *mode,
+                    const char *shadow) {
+  MV owner;
+  /* a singleton class value: accessors among its owner's singleton methods */
+  if (scl_owner(self, &owner)) attr_dyn_impl(dst, &owner, argv, argc, kind, rid, wid, NULL, shadow, 1);
+  else attr_dyn_impl(dst, self, argv, argc, kind, rid, wid, mode, shadow, 0);
 }
 
 /* The body of a run-time accessor (mrbbc_attr_dyn): the lookup that chose it (check_arity) left its instance variable in
@@ -18129,6 +18349,70 @@ int mrbbc_dyn_attr_find(const MV *recv, const MV *name, long argc, int pub) {
   return check_arity(d, argc, 0);
 }
 
+/* The Module methods of a class or module value, and of a singleton class value (mrbbc_singleton_class), called with an
+ * explicit receiver or as a self call of a program's Module method (the lowering's mod_op_method): argv[0] is the receiver,
+ * argv[1..argc] the arguments. On a class or module they are its instance-level operations (the ones a self call of its body
+ * runs); on a singleton class value, those of its owner's singleton methods (a class's or an object's), the owner's singleton
+ * operations: attr_reader, attr_writer and attr_accessor (rid and wid: the run-time reader's and writer's numbers),
+ * alias_method, remove_method, undef_method, private, public and protected with names, and singleton_class? (true for the
+ * value, false for a class or module). (include and prepend of a singleton class value are mrbbc_include's and mrbbc_prepend's.) Another receiver is a NoMethodError. */
+void mrbbc_mod_op(MV *dst, const MV *recv, MV *argv, long argc, int op, int rid, int wid, const char *shadow) {
+  static const char *const names[] = {"singleton_class?", "attr_reader", "attr_writer", "attr_accessor", "alias_method",
+                                      "remove_method", "undef_method", "private", "public", "protected"};
+  MV owner, save;
+  long i;
+  const int sing = scl_owner(recv, &owner);
+  if (!sing && tag_of(recv) != MRBBC_CLS) no_method(names[op], recv);
+  switch (op) {
+    case MRBBC_MO_SINGLETON_P:
+      rc_fput(dst, bool_value(sing));
+      return;
+    case MRBBC_MO_ATTR_READER:
+    case MRBBC_MO_ATTR_WRITER:
+    case MRBBC_MO_ATTR_ACCESSOR:
+      mrbbc_attr_dyn(dst, recv, argv, argc, op - MRBBC_MO_ATTR_READER, rid, wid, NULL, shadow);
+      return;
+    case MRBBC_MO_ALIAS_METHOD:
+      if (argc != 2) {
+        char message[128];
+        snprintf(message, sizeof message, "wrong number of arguments (given %ld, expected 2)", argc);
+        mrbbc_raise("ArgumentError", message);
+      }
+      if (sing) mrbbc_alias_singleton_dyn(dst, &owner, &argv[1], &argv[2], shadow);
+      else mrbbc_metadef(dst, recv, argv, argc, MRBBC_S_META_ALIAS);
+      return;
+    case MRBBC_MO_REMOVE_METHOD:
+    case MRBBC_MO_UNDEF_METHOD:
+      if (!sing) {
+        mrbbc_metadef(dst, recv, argv, argc, op == MRBBC_MO_REMOVE_METHOD ? MRBBC_S_META_REMOVE : MRBBC_S_META_UNDEF);
+        return;
+      }
+      if (op == MRBBC_MO_REMOVE_METHOD) {
+        save = argv[0];
+        argv[0] = owner;
+        mrbbc_remove_singleton(dst, argv, argc);
+        argv[0] = save;
+      } else {
+        for (i = 1; i <= argc; i++) {
+          char buf[256];
+          mrbbc_undef(&owner, persist_name(name_cstr(&argv[i], buf, sizeof buf)), 1);
+        }
+      }
+      rc_fput(dst, *recv);
+      return;
+    case MRBBC_MO_PRIVATE:
+    case MRBBC_MO_PUBLIC:
+    case MRBBC_MO_PROTECTED: {
+      const int vis = op == MRBBC_MO_PRIVATE ? 1 : op == MRBBC_MO_PROTECTED ? 2 : 0;
+      if (sing) mrbbc_visibility_singleton(dst, &owner, argv, argc, vis);
+      else mrbbc_visibility(dst, recv, NULL, argv, argc, vis);
+      return;
+    }
+    default:
+      mrbbc_raise("NotImplementedError", "this Module method is not lowered yet");
+  }
+}
+
 /* define_method(name) { ... } (singleton 0) and define_singleton_method (singleton 1), of self or a receiver (self): an entry
  * of the class's methods (of a class's or an object's singleton methods) with the lowering's define_method body (id) and the
  * block in MDef.proc, which that body (mrbbc_dm_call) runs with the receiver as self. min and max are the block's arity
@@ -18142,13 +18426,20 @@ int mrbbc_dyn_attr_find(const MV *recv, const MV *name, long argc, int pub) {
  * the name's Symbol. */
 void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body, int id, long min, long max, int flags,
                          const MV *mode, const char *shadow) {
-  const int singleton = flags & 1;
-  MV roots[2];
+  int singleton = flags & 1;
+  MV roots[2], owner;
   MrbbcGCFrame frame;
   char buf[256], key[262];
-  const char *s, *call = singleton ? "define_singleton_method" : "define_method";
+  const char *s, *call;
   MDef **list = NULL, *d;
   mrbbc_gc_enter(&frame, roots, 2);
+  /* define_method of a singleton class value: a singleton method of its owner */
+  if (scl_owner(self, &owner)) {
+    self = &owner;
+    singleton = 1;
+    flags |= 1;
+  }
+  call = singleton ? "define_singleton_method" : "define_method";
   rc_fput(&roots[0], *self);
   rc_fput(&roots[1], *body);
   if (!singleton && tag_of(&roots[0]) != MRBBC_CLS && !is_main_object(&roots[0])) no_method(call, &roots[0]);
@@ -18559,11 +18850,20 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       ans = found_m != NULL && found_m->id >= 0;
     }
     /* an object also answers its own singleton methods (def obj.name, define_singleton_method) */
-    if (!ans && tag_of(&roots[0]) == MRBBC_OBJ) ans = find_def(obj_sdefs(obj_of(&roots[0])), key, &buf) != NULL;
+    if (!ans && tag_of(&roots[0]) == MRBBC_OBJ) {
+      const MDef *sd = find_def(obj_sdefs(obj_of(&roots[0])), key, &buf);
+      ans = sd != NULL && sd->id >= 0;  /* (an undef_method entry has a negative number) */
+    }
     /* a class or module also answers its singleton methods (its own and its superclasses') */
     if (!ans && tag_of(&roots[0]) == MRBBC_CLS) {
       MClass *c;
-      for (c = cls_of(&roots[0]); c != NULL && !ans; c = c->super) ans = find_def(c->sdefs, key, &buf) != NULL;
+      for (c = cls_of(&roots[0]); c != NULL && !ans; c = c->super) {
+        const MDef *sd = find_def(c->sdefs, key, &buf);
+        if (sd != NULL) {
+          ans = sd->id >= 0;
+          break;  /* (an undef_method entry hides the inherited ones) */
+        }
+      }
     }
     if (ans) {
       /* found */
@@ -34231,6 +34531,7 @@ static void arity_range(long nargs, long lo, long hi) {
 
 void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which) {
   char buf[256];
+  MV roots_owner;
   (void)blk;
   switch (which) {
     case MRBBC_CX_CAUSE:
@@ -34525,6 +34826,12 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
     case MRBBC_CX_INSTANCE_METHODS:
     case MRBBC_CX_PUBLIC_INSTANCE_METHODS:
     case MRBBC_CX_PRIVATE_INSTANCE_METHODS:
+      if (scl_owner(recv, &roots_owner)) {
+        arity_range(nargs, 0, 1);
+        scl_method_names(dst, &roots_owner, nargs == 0 || mrbbc_truthy_ptr(&args[0]),
+                         which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 : 2);
+        return;
+      }
       if (tag_of(recv) != MRBBC_CLS)
         no_method(which == MRBBC_CX_INSTANCE_METHODS ? "instance_methods" :
                   which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? "public_instance_methods" : "private_instance_methods", recv);
