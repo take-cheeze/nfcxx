@@ -6,8 +6,10 @@ require "open3"
 require "stringio"
 require "tmpdir"
 require_relative "../../../scripts/uopgen/mlgo_train"
+require_relative "../../../scripts/uopgen/decide_onnx"
 
 M = UopGen::MLGO
+D = UopGen::Decide
 $checks = 0
 
 def check(cond, msg = "assertion failed")
@@ -46,7 +48,7 @@ check(pl.forced.positive?, "the mandatory stores were counted")
 check(UopGen::Renderer.new(deep, fusion: M::InlineAll).run.source.size < 100_000, "the program stays small")
 
 # 4. the host's C compiler: every policy's program gives the default program's outputs, bit for bit
-net = M::Net.new(rng: Random.new(3))
+net = D::Net.for(M::FUSION, rng: Random.new(3))
 policies = { "inline-all" => M::InlineAll, "threshold" => M::Threshold.new(8, 2), "random net" => net }
 cc_ok = system(ENV.fetch("CC", "cc"), "--version", out: File::NULL, err: File::NULL)
 if cc_ok
@@ -92,13 +94,23 @@ else
   warn "no python3 with onnx, or no g++: step 4b skipped"
 end
 
-# 5. a policy file round-trips, and uopgen.rb takes it (host only)
+# 5. a policy file is an ONNX model that the UOp infrastructure runs: the same actions as the network in Ruby; uopgen.rb takes it (host only)
 Dir.mktmpdir("mlgo") do |dir|
-  path = File.join(dir, "p.json")
-  File.write(path, net.to_json)
+  path = File.join(dir, "p.onnx")
+  D::Onnx.write(net, path)
   back = M.load_policy(path)
-  d = M.plan(M::Corpus.graph(5)).trajectory.map(&:first).first
-  check(d.nil? || back.p_materialize(d) == net.p_materialize(d), "a saved policy gives the same probability")
+  check(back.is_a?(D::OnnxPolicy), "an .onnx policy is run by the UOp infrastructure")
+  ds = (1..8).flat_map { |sd| M.plan(M::Corpus.graph(sd)).trajectory.map(&:first) }
+  check(ds.size >= 8, "decisions to compare")
+  ds.each do |d|
+    want = net.forward(d.vector)[0]
+    got = back.logits(d.vector)
+    check(want.zip(got).all? { |a, b| (a - b).abs < 1e-5 }, "the model's logits equal the network's: #{want} #{got}")
+    check(back.act(M::FUSION, d) == net.act(M::FUSION, d), "the model chooses the network's action")
+  end
+  jpath = File.join(dir, "p.json")
+  File.write(jpath, net.to_json)
+  check(M.load_policy(jpath).act(M::FUSION, ds[0]) == net.act(M::FUSION, ds[0]), "a .json policy round-trips")
   gj = File.join(dir, "g.json")
   fg = UopGen::Fuzz::G.new(Random.new(4))
   a = fg.var([4, 8], "float32")
@@ -108,23 +120,26 @@ Dir.mktmpdir("mlgo") do |dir|
   script = File.expand_path("../../../scripts/uopgen/uopgen.rb", __dir__)
   out, _, st = Open3.capture3("ruby", script, "--fusion-policy=inline-all", "--c", gj)
   check(st.success? && out.include?("nfcuop_run"), "uopgen.rb --fusion-policy=inline-all")
+  out, _, st = Open3.capture3("ruby", script, "--fusion-policy=#{path}", "--c", gj)
+  check(st.success? && out.include?("nfcuop_run"), "uopgen.rb --fusion-policy=model.onnx")
   _, err, st = Open3.capture3("ruby", script, "--target=hexagon", "--fusion-policy=inline-all", "--c", gj)
-  check(!st.success? && err.include?("host target only"), "the policy is refused on Hexagon: #{err}")
+  check(!st.success? && err.include?("host target only"), "the fusion policy is refused on Hexagon: #{err}")
   _, err, st = Open3.capture3("ruby", script, "--fusion-policy=#{File.join(dir, "missing.json")}", "--c", gj)
   check(!st.success?, "a missing policy file is an error")
 end
 
 # 6. the trainers: deterministic, and the learned policy is better than the default on held-out graphs
-train = M::Corpus.make((1..120).to_a)
-test = M::Corpus.make((100_000...100_060).to_a)
-bc = M::Train.bc_max(train, Random.new(1))
-check(bc.to_json == M::Train.bc_max(train, Random.new(1)).to_json, "BC-MAX is deterministic")
-e = M::Train.evaluate(bc, test)
+env = ->(seeds) { M::Corpus.make(seeds).map { |g, base| M::FusionEnv.new(g, base: base) } }
+train = env.((1..120).to_a)
+test = env.((100_000...100_060).to_a)
+bc, = D::Train.bc_max(M::FUSION, train, M.baselines, Random.new(1))
+check(bc.to_json == D::Train.bc_max(M::FUSION, train, M.baselines, Random.new(1))[0].to_json, "BC-MAX is deterministic")
+e = D::Train.evaluate(bc, test)
 check(e[:mean].positive?, "BC-MAX beats storing everything on held-out graphs: #{e}")
 check(e[:better] > e[:worse], "BC-MAX is better on more graphs than it is worse on: #{e}")
-small = M::Corpus.make((1..12).to_a)
-p1 = M::Train.ppo(small, Random.new(2), init: bc, iters: 3)
-check(p1.to_json == M::Train.ppo(small, Random.new(2), init: bc, iters: 3).to_json, "PPO is deterministic")
+small = train.first(12)
+p1 = D::Train.ppo(M::FUSION, small, Random.new(2), init: bc, iters: 3)
+check(p1.to_json == D::Train.ppo(M::FUSION, small, Random.new(2), init: bc, iters: 3).to_json, "PPO is deterministic")
 check(p1.to_json != bc.to_json, "PPO moved the policy")
 
 puts "tests/uop/mlgo/test_mlgo.rb: #{$checks} checks passed"

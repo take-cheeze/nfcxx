@@ -16,6 +16,7 @@
 # Every plan computes what the interpreter computes bit for bit: an inlined node is an expression of its sources, as a node used once
 # already is; only the loop nests and the arena differ (tests/uop/mlgo/test_mlgo.rb runs them against the default program).
 require_relative "graph"
+require_relative "decide"
 
 module UopGen
   module MLGO
@@ -57,69 +58,35 @@ module UopGen
       end
     end
 
-    # The plans. Each answers materialize?(decision) -> true to store the node, false to inline it.
-    module Materialize   # the renderer's rule: every candidate is stored
-      module_function
+    # The decision domain (decide.rb): action 1 stores the node, action 0 recomputes it in each consumer.
+    FUSION = Decide::Domain.new("fusion", %w[inline materialize],
+                                %w[expr_cost fanout elements depth libm_ops amplification float position stored_bytes loads])
 
-      def materialize?(_d) = true
+    Materialize = Decide::Fixed.new(1)   # the renderer's rule: every candidate is stored
+    InlineAll = Decide::Fixed.new(0)     # every candidate is inlined, but for the mandatory ones
+
+    class Threshold   # inline a cheap expression with few users
+      def initialize(limit, fanout) = (@limit, @fanout = limit, fanout)
+      def act(_domain, d) = d.tree > @limit || d.fanout > @fanout ? 1 : 0
     end
 
-    module InlineAll     # every candidate is inlined, but for the mandatory ones
-      module_function
-
-      def materialize?(_d) = false
-    end
-
-    Threshold = Struct.new(:limit, :fanout) do   # inline a cheap expression with few users
-      def materialize?(d) = d.tree > limit || d.fanout > fanout
-    end
-
-    # materialized-by-default baselines for BC-MAX, the paper's "available baseline policies"
+    # materialized-by-default baselines for BC-MAX, the paper's "available baseline policies": [[name, policy], ...]
     def baselines
       [["materialize", Materialize], ["inline-all", InlineAll]] +
         [3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 64, 128].flat_map { |t| [2, 3, 4, 8].map { |f| ["threshold(tree<=#{t},fanout<=#{f})", Threshold.new(t, f)] } }
     end
 
-    # A one-hidden-layer network on the decision's vector: the learned policy (materialize when sigmoid(logit) > 0.5).
-    class Net
-      attr_accessor :w1, :b1, :w2, :b2
-      attr_reader :hidden
+    # One graph to optimize: the reward of a policy is its saving over the default plan, estimated (MLGO.cost) or measured (a Timer).
+    class FusionEnv
+      attr_reader :graph
 
-      def initialize(hidden: 8, rng: nil, w1: nil, b1: nil, w2: nil, b2: 0.0)
-        @hidden = hidden
-        n = NFEAT
-        if w1
-          @w1, @b1, @w2, @b2 = w1, b1, w2, b2
-        else
-          gauss = -> { Math.sqrt(-2 * Math.log(1 - rng.rand)) * Math.cos(2 * Math::PI * rng.rand) }
-          @w1 = Array.new(hidden) { Array.new(n) { gauss.call * 0.5 } }
-          @b1 = Array.new(hidden, 0.0)
-          @w2 = Array.new(hidden) { gauss.call * 0.5 }
-          @b2 = 0.0
-        end
+      def initialize(graph, base: nil, timer: nil)
+        @graph, @timer = graph, timer
+        @base = base || (timer ? timer.time(graph, Materialize) : MLGO.plan(graph).cost)
       end
 
-      def forward(x)
-        h = @w1.each_with_index.map { |row, j| Math.tanh(row.each_with_index.sum(@b1[j]) { |w, i| w * x[i] }) }
-        [h.each_with_index.sum(@b2) { |v, j| v * @w2[j] }, h]
-      end
-
-      def p_materialize(d) = sigmoid(forward(d.vector)[0])
-
-      def materialize?(d) = forward(d.vector)[0] > 0.0
-
-      def sigmoid(z) = 1.0 / (1.0 + Math.exp(-z.clamp(-30.0, 30.0)))
-
-      def dup = Net.new(hidden: @hidden, w1: @w1.map(&:dup), b1: @b1.dup, w2: @w2.dup, b2: @b2)
-
-      def to_json(*) = JSON.generate({ version: 1, features: NFEAT, hidden: @hidden, w1: @w1, b1: @b1, w2: @w2, b2: @b2 })
-
-      def self.load(text)
-        d = JSON.parse(text)
-        raise ArgumentError, "mlgo: policy version #{d["version"].inspect}, expected 1" unless d["version"] == 1
-        raise ArgumentError, "mlgo: the policy has #{d["features"]} features, expected #{NFEAT}" unless d["features"] == NFEAT
-        new(hidden: d["hidden"], w1: d["w1"], b1: d["b1"], w2: d["w2"], b2: d["b2"])
-      end
+      def reward(policy) = @timer ? @timer.reward(@graph, policy, @base) : MLGO.reward(@graph, policy, @base)[0]
+      def decisions = MLGO.plan(@graph).trajectory.size
     end
 
     Plan = Struct.new(:real, :trajectory, :cost, :forced)
@@ -170,7 +137,7 @@ module UopGen
             amp = users[u].sum { |c| (REDUCE.include?(c.op) ? UopGen.numel(c.src[0].shape) : UopGen.numel(c.shape)).to_f / n }
             d = Decision.new(body[u], uses[u], n, depth[u], heavy[u], amp, UopGen.float?(u.dtype), i.to_f / order.size, stored_bytes,
                              loads[u])
-            real[u] = policy.materialize?(d)
+            real[u] = policy.act(FUSION, d) == 1
             traj << [d, real[u]]
           end
         end
@@ -193,12 +160,12 @@ module UopGen
       [(base - p.cost) / base, p]
     end
 
+    # materialize, inline-all, or a trained policy: an .onnx model (run by the UOp infrastructure, decide_onnx.rb) or Net's .json
     def load_policy(name)
-      case name
-      when "materialize" then Materialize
-      when "inline-all" then InlineAll
-      else Net.load(File.read(name))
-      end
+      return Materialize if name == "materialize"
+      return InlineAll if name == "inline-all"
+      require_relative "decide_onnx"
+      Decide.load_policy(name)
     end
   end
 end

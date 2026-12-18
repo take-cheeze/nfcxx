@@ -27,6 +27,7 @@ on:
       - "tests/uop/test_hexagon.cpp"
       - "tests/uop/validate/**"
       - "tests/uop/mlgo/**"
+      - "tests/uop/decide/**"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
       - "tests/uop/hvx_helpers/**"
@@ -54,6 +55,7 @@ on:
       - "tests/uop/test_hexagon.cpp"
       - "tests/uop/validate/**"
       - "tests/uop/mlgo/**"
+      - "tests/uop/decide/**"
       - "scripts/setup-hexagon-rt.sh"
       - "scripts/uopgen/**"
       - "tests/uop/hvx_helpers/**"
@@ -187,6 +189,9 @@ jobs:
 
       - name: uopgen's learned fusion policy (docs/notes/uop-mlgo.md)
         run: tests/uop/mlgo/run.sh
+
+      - name: uopgen's decision framework and Hexagon schedule policy (docs/notes/uop-decide.md)
+        run: tests/uop/decide/run.sh
 
       # The HMX ports in Ruby (scripts/uopgen/targets/hmx*.rb): planners and packers against compiled C, headers compiled for
       # Hexagon with clang-19 (the HMX instructions only with the SDK's hexagon-clang, which CI does not have)

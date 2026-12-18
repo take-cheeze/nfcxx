@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: false
 # Offline training of the fusion policy (scripts/uopgen/mlgo.rb), after arXiv 2612.27620: PPO from rewards, and BC-MAX, behavioral
-# cloning of the best of the available baseline policies. Pure Ruby, no dependencies, seeded: the same arguments give the same policy.
+# cloning of the best of the available baseline policies. Training is pure Ruby (decide.rb), seeded: the same arguments give the same policy.
 #
 #   ruby scripts/uopgen/mlgo_train.rb [--algo=bc|ppo|bc+ppo] [--seed=N] [--train=N] [--test=N] [--iters=N] [--out=FILE]
 #   ruby scripts/uopgen/mlgo_train.rb --eval=FILE [--seed=N] [--test=N]
@@ -13,7 +13,8 @@
 #
 #   ruby scripts/uopgen/mlgo_train.rb --onnx=DIR [--count=N] [--holdout=attention,mish,poly]   # an ONNX corpus (needs python3 with onnx, g++)
 #
-# The result is a JSON policy for `uopgen.rb --fusion-policy=FILE`.
+# The result is a policy for `uopgen.rb --fusion-policy=FILE`: FILE.onnx is an ONNX model that the UOp infrastructure runs
+# (decide_onnx.rb), FILE.json the network for Ruby.
 require "json"
 require "optparse"
 require "stringio"
@@ -93,144 +94,6 @@ module UopGen
 
       def family(name) = name.sub(/-\d+\z/, "")
     end
-
-    module Train
-      module_function
-
-      def flat(net) = net.w1.flatten + net.b1 + net.w2 + [net.b2]
-
-      def set_flat(net, v)
-        h = net.hidden
-        n = NFEAT
-        net.w1 = Array.new(h) { |j| v[j * n, n] }
-        net.b1 = v[h * n, h]
-        net.w2 = v[h * n + h, h]
-        net.b2 = v[h * n + 2 * h]
-      end
-
-      # grad += coef * (d logit / d parameters) at x
-      def accumulate(net, x, coef, grad)
-        z, h = net.forward(x)
-        hid = net.hidden
-        n = NFEAT
-        hid.times do |j|
-          dpre = coef * net.w2[j] * (1 - h[j] * h[j])
-          n.times { |i| grad[j * n + i] += dpre * x[i] }
-          grad[hid * n + j] += dpre
-          grad[hid * n + hid + j] += coef * h[j]
-        end
-        grad[hid * n + 2 * hid] += coef
-        z
-      end
-
-      class Adam
-        def initialize(size, lr) = (@lr = lr; @m = Array.new(size, 0.0); @v = Array.new(size, 0.0); @t = 0)
-
-        # a step that moves params along `direction` (a descent direction: the negative gradient of the loss)
-        def step(params, direction)
-          @t += 1
-          params.each_index do |k|
-            @m[k] = 0.9 * @m[k] + 0.1 * direction[k]
-            @v[k] = 0.999 * @v[k] + 0.001 * direction[k]**2
-            params[k] += @lr * (@m[k] / (1 - 0.9**@t)) / (Math.sqrt(@v[k] / (1 - 0.999**@t)) + 1e-8)
-          end
-        end
-      end
-
-      def update(net, opt, direction)
-        v = flat(net)
-        opt.step(v, direction)
-        set_flat(net, v)
-      end
-
-      # ---- BC-MAX: the baseline policy with the highest cumulative reward over the corpus, imitated ----
-      def bc_max(corpus, rng, epochs: 300, lr: 0.05, hidden: 8, log: nil, baselines: MLGO.baselines, reward: nil)
-        reward ||= ->(g, base, pol) { MLGO.reward(g, pol, base)[0] }
-        scored = baselines.map { |name, pol| [name, pol, corpus.sum { |g, base| reward.(g, base, pol) }] }
-        name, pol, total = scored.max_by { |_, _, t| t }
-        log&.puts format("BC-MAX: best baseline %s, cumulative reward %.4f (materialize: 0, inline-all: %.4f)", name, total,
-                         scored.find { |n, _, _| n == "inline-all" }[2])
-        data = corpus.flat_map { |g, _| MLGO.plan(g, pol).trajectory.map { |d, a| [d.vector, a ? 1.0 : 0.0] } }
-        net = Net.new(hidden: hidden, rng: rng)
-        return net if data.empty?
-        opt = Adam.new(flat(net).size, lr)
-        epochs.times do
-          grad = Array.new(flat(net).size, 0.0)
-          data.each do |x, a|
-            z = net.forward(x)[0]
-            accumulate(net, x, a - net.sigmoid(z), grad)   # ascent on log p(a)
-          end
-          update(net, opt, grad.map { |v| v / data.size })
-        end
-        net
-      end
-
-      # A policy that samples its actions and remembers what PPO needs: the input, the action, the probability it had.
-      class Sampler
-        attr_reader :steps
-
-        def initialize(net, rng) = (@net = net; @rng = rng; @steps = [])
-
-        def materialize?(d)
-          x = d.vector
-          p = @net.sigmoid(@net.forward(x)[0])
-          a = @rng.rand < p
-          @steps << [x, a ? 1.0 : 0.0, a ? p : 1 - p]
-          a
-        end
-      end
-
-      # ---- PPO (Algorithm 1): trajectories from the current policy, rewards minus a baseline, the clipped objective ----
-      def ppo(corpus, rng, init: nil, iters: 40, samples: 4, epochs: 4, clip: 0.2, lr: 0.01, hidden: 8, log: nil)
-        net = init ? init.dup : Net.new(hidden: hidden, rng: rng)
-        opt = Adam.new(flat(net).size, lr)
-        iters.times do |it|
-          batch = []
-          mean_r = 0.0
-          corpus.each do |g, base|
-            rolls = Array.new(samples) do
-              s = Sampler.new(net, rng)
-              r = MLGO.reward(g, s, base)[0]
-              [r, s.steps]
-            end
-            b = rolls.sum { |r, _| r } / samples   # the baseline B: what this graph gets on average
-            mean_r += b
-            rolls.each { |r, steps| batch << [r - b, steps] unless steps.empty? }
-          end
-          sd = Math.sqrt(batch.sum { |a, _| a * a } / [batch.size, 1].max)
-          batch.each { |e| e[0] /= sd } if sd > 1e-9
-          epochs.times do
-            grad = Array.new(flat(net).size, 0.0)
-            n = 0
-            batch.each do |adv, steps|
-              steps.each do |x, a, old|
-                p = net.sigmoid(net.forward(x)[0])
-                ratio = (a == 1.0 ? p : 1 - p) / old
-                n += 1
-                next if adv.positive? ? ratio > 1 + clip : ratio < 1 - clip   # clipped: no gradient
-                accumulate(net, x, ratio * adv * (a - p), grad)
-              end
-            end
-            update(net, opt, grad.map { |v| v / [n, 1].max }) if n.positive?
-          end
-          log&.puts format("PPO iter %3d: mean sampled reward %.4f", it + 1, mean_r / corpus.size) if (it + 1) % 10 == 0 || it.zero?
-        end
-        net
-      end
-
-      # The deterministic policy on a corpus: mean reward, graphs it beats the default plan on, graphs it loses on.
-      def evaluate(policy, corpus, reward: nil)
-        reward ||= ->(g, base, pol) { MLGO.reward(g, pol, base)[0] }
-        rs = corpus.map { |g, base| reward.(g, base, policy) }
-        { mean: rs.sum / rs.size, better: rs.count { |r| r > 1e-9 }, worse: rs.count { |r| r < -1e-9 } }
-      end
-
-      def report(log, name, policy, corpus, reward: nil)
-        e = evaluate(policy, corpus, reward: reward)
-        log.puts format("  %-28s mean reward %+.4f  better on %3d, worse on %3d of %d", name, e[:mean], e[:better], e[:worse], corpus.size)
-        e
-      end
-    end
   end
 end
 
@@ -243,47 +106,53 @@ if $PROGRAM_NAME == __FILE__
     p.on("--train=N", Integer) { |v| o[:train] = v }
     p.on("--test=N", Integer) { |v| o[:test] = v }
     p.on("--iters=N", Integer) { |v| o[:iters] = v }
-    p.on("--out=FILE") { |v| o[:out] = v }
+    p.on("--out=FILE", "the policy: FILE.onnx (run by the UOp infrastructure when deployed) or FILE.json") { |v| o[:out] = v }
     p.on("--eval=FILE") { |v| o[:eval] = v }
     p.on("--onnx=DIR", "train on the ONNX models of DIR (made by mlgo_models.py when it has none) instead of random graphs") { |v| o[:onnx] = v }
     p.on("--count=N", Integer) { |v| o[:count] = v }
-    p.on("--reward=R", %w[static timed], "static: MLGO.cost; timed: compile with cc and time (BC-MAX only)") { |v| o[:reward] = v }
     p.on("--holdout=F,G", Array, "ONNX model families kept out of training and used as the test set") { |v| o[:holdout] = v }
+    p.on("--reward=R", %w[static timed], "static: MLGO.cost; timed: compile with cc and time (BC-MAX only)") { |v| o[:reward] = v }
   end.parse!(ARGV)
   M = UopGen::MLGO
-  if o[:onnx]
-    models = M::Corpus.onnx(o[:onnx], count: o[:count])
-    test = models.select { |n, _, _| o[:holdout].include?(M::Corpus.family(n)) }.map { |_, g, b| [g, b] }
-    pool = models.reject { |n, _, _| o[:holdout].include?(M::Corpus.family(n)) }
-    # a graph with no decision gives no signal
-    train = pool.map { |_, g, b| [g, b] }.select { |g, _| !M.plan(g).trajectory.empty? }
-    puts "ONNX corpus: #{models.size} models, #{train.size} with decisions to train on, #{test.size} held out (#{o[:holdout].join(", ")})"
-  else
-    test = M::Corpus.make((100_000...100_000 + o[:test]).to_a)
-    train = nil
-  end
-  if o[:eval]
-    M::Train.report($stdout, o[:eval], M.load_policy(o[:eval]), test)   # estimated reward
-    exit 0
-  end
-  train ||= M::Corpus.make((1..o[:train]).to_a)
-  rng = Random.new(o[:seed])
-  net = nil
-  rw = nil
-  bl = M.baselines
+  D = UopGen::Decide
+  timer = nil
   if o[:reward] == "timed"
     abort "mlgo_train: --reward=timed is for --algo=bc (PPO would compile thousands of programs)" unless o[:algo] == "bc"
     timer = M::Timer.new
-    train = train.map { |g, _| [g, timer.time(g, M::Materialize)] }
-    test = test.map { |g, _| [g, timer.time(g, M::Materialize)] }
-    rw = ->(g, base, pol) { timer.reward(g, pol, base) }
-    bl = bl.select { |n, _| n =~ /\A(materialize|inline-all|threshold\(tree<=(3|6|12|32|128),)/ }
   end
-  net = M::Train.bc_max(train, rng, log: $stdout, baselines: bl, reward: rw) if o[:algo].start_with?("bc")
-  net = M::Train.ppo(train, rng, init: net, iters: o[:iters], log: $stdout) if o[:algo].end_with?("ppo")
-  puts "held-out graphs (#{test.size}), reward = #{rw ? "measured" : "estimated"} saving over storing every shared node:"
-  M::Train.report($stdout, "materialize (default)", M::Materialize, test, reward: rw)
-  M::Train.report($stdout, "inline-all", M::InlineAll, test, reward: rw)
-  M::Train.report($stdout, "learned (#{o[:algo]})", net, test, reward: rw)
-  File.write(o[:out], net.to_json) if o[:out]
+  env = ->(pairs) { pairs.map { |g, base| M::FusionEnv.new(g, base: timer ? nil : base, timer: timer) } }
+  if o[:onnx]
+    models = M::Corpus.onnx(o[:onnx], count: o[:count])
+    held = ->(n) { o[:holdout].include?(M::Corpus.family(n)) }
+    test = env.(models.select { |n, _, _| held.(n) }.map { |_, g, b| [g, b] })
+    # a graph with no decision gives no signal
+    train = env.(models.reject { |n, _, _| held.(n) }.map { |_, g, b| [g, b] }.select { |g, _| !M.plan(g).trajectory.empty? })
+    puts "ONNX corpus: #{models.size} models, #{train.size} with decisions to train on, #{test.size} held out (#{o[:holdout].join(", ")})"
+  else
+    test = env.(M::Corpus.make((100_000...100_000 + o[:test]).to_a))
+    train = nil
+  end
+  if o[:eval]
+    D::Train.report($stdout, o[:eval], M.load_policy(o[:eval]), test)
+    exit 0
+  end
+  train ||= env.(M::Corpus.make((1..o[:train]).to_a))
+  rng = Random.new(o[:seed])
+  bl = M.baselines
+  bl = bl.select { |n, _| n =~ /\A(materialize|inline-all|threshold\(tree<=(3|6|12|32|128),)/ } if timer
+  net = nil
+  net, = D::Train.bc_max(M::FUSION, train, bl, rng, log: $stdout) if o[:algo].start_with?("bc")
+  net = D::Train.ppo(M::FUSION, train, rng, init: net, iters: o[:iters], log: $stdout) if o[:algo].end_with?("ppo")
+  puts "held-out graphs (#{test.size}), reward = #{timer ? "measured" : "estimated"} saving over storing every shared node:"
+  D::Train.report($stdout, "materialize (default)", M::Materialize, test)
+  D::Train.report($stdout, "inline-all", M::InlineAll, test)
+  D::Train.report($stdout, "learned (#{o[:algo]})", net, test)
+  if o[:out]
+    if o[:out].end_with?(".onnx")
+      require_relative "decide_onnx"
+      D::Onnx.write(net, o[:out])
+    else
+      File.write(o[:out], net.to_json)
+    end
+  end
 end

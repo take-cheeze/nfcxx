@@ -12,6 +12,7 @@
 require_relative "graph"
 require_relative "targets/hvx"
 require_relative "mlgo"
+require_relative "hexagon_schedule"
 
 module UopGen
   K_ALIGN = 16
@@ -145,11 +146,15 @@ module UopGen
     attr_reader :source, :kernels, :vector_kernels, :tiled_kernels, :kernel_names, :temporaries, :arena_bytes
 
     def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false, udma: false, vtcm: nil,
-                   auto: false, vtcm_chunk: STAGE_CHUNK, fusion: MLGO::Materialize, canon_nan: nil)
+                   auto: false, vtcm_chunk: STAGE_CHUNK, fusion: MLGO::Materialize, canon_nan: nil, schedule: nil)
       @g = graph
       # --fusion-policy (mlgo.rb): decides, for a node with several uses, whether it is stored or recomputed in each consumer
       raise RenderError, "the fusion policy applies to the host target only" if fusion != MLGO::Materialize && target != "host"
       @fusion = fusion
+      # schedule (hexagon_schedule.rb): a policy that picks, for each kernel that can run in vectors, tile / l2fetch / copies / scalar
+      raise RenderError, "the schedule policy applies to the hexagon target only" if schedule && target != "hexagon"
+      @schedule = schedule
+      @sched_dma = false
       # canon_nan: every float operation returns the one NaN 0x7fc00000 for a NaN, so the bits of a NaN do not depend on which operand
       # the compiler adds first or on whether an expression is computed once and stored or again in each consumer; on by default with
       # a fusion policy other than the default, which recomputes expressions (docs/notes/uop-mlgo.md)
@@ -952,7 +957,49 @@ module UopGen
       @kernels += 1
     end
 
+    # With a schedule policy: the kernel's decision (if it can run in vectors), then the kernel with that action's settings.
     def kernel(n, out)
+      return kernel_with(n, out) unless @schedule && @vector
+      d = schedule_decision(n, out)
+      return kernel_with(n, out) unless d
+      a = @schedule.act(HexSchedule::SCHEDULE, d)
+      st = HexSchedule.settings(a, d)
+      keep = [@tile, @vector, @prefetch, @dma, @vtcm_min, @auto]
+      @tile, @vector, @prefetch, @dma, @vtcm_min, @auto = st[:tile], st[:vector], st[:prefetch], st[:dma], nil, false
+      @sched_dma ||= st[:dma]
+      kernel_with(n, out)
+      @tile, @vector, @prefetch, @dma, @vtcm_min, @auto = keep
+    end
+
+    # nil when the kernel has no choice (it is scalar, or an int8 matmul, or a loop nest with no vector form)
+    def schedule_decision(n, out)
+      shape = n.shape
+      r = shape.size
+      return nil unless r.positive? && n.dtype == "int32"
+      l = r - 1
+      return nil unless shape[l] >= K_LANES && !(REDUCE.include?(n.op) && n.arg.include?(l))
+      idx = shape.each_with_index.map { |d, k| d == 1 ? "0" : "i#{k}" }
+      return nil if vrmpy_plan(n, idx, l)
+      vidx = idx.dup
+      vidx[l] = "j"
+      @cur = @kernels
+      @loads = []
+      begin
+        vector_body(n, out, vidx, 0)
+      rescue NoVector
+        return nil
+      end
+      loads = @loads.size
+      m = (0...l).select { |k| shape[k] > 1 }.max || -1
+      rlen = REDUCE.include?(n.op) ? n.arg.reduce(1) { |acc, a| acc * n.src[0].shape[a] } : 1
+      outer = (0...l).reduce(1) { |acc, k| acc * shape[k] }
+      HexSchedule::Decision.new(REDUCE.include?(n.op), UopGen.numel(shape), shape[l], outer, rlen, loads,
+                                REDUCE.include?(n.op) && m >= 0 && shape[m] >= 2)
+    ensure
+      @loads = nil
+    end
+
+    def kernel_with(n, out)
       shape = n.shape
       r = shape.size
       @cur = @kernels
@@ -1152,7 +1199,7 @@ module UopGen
       end
       # placement: each intermediate is live from the kernel that writes it to the last that reads it, and shares the one arena
       # (at 128 bytes with --overlap=dma, so an intermediate starts aligned for its aligned loads: aligned_loads)
-      align = @dma ? 128 : K_ALIGN
+      align = @dma || @sched_dma ? 128 : K_ALIGN
       tensors = temps.each_with_index.map do |u, t|
         size = (UopGen.numel(u.shape) * BYTES[u.dtype] + align - 1) / align * align
         start = @defs[u]

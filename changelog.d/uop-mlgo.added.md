@@ -5,3 +5,7 @@
 - uopgen: canonical NaNs (`--[no-]canonical-nan`, on with a non-default fusion policy) so recomputed expressions keep NaN bits; an
   ONNX corpus for the fusion policy (`scripts/uopgen/onnx2graph.cpp`, `mlgo_models.py`, `mlgo_train.rb --onnx`) and a measured
   reward (`--reward=timed`).
+- uopgen: a framework for learned decisions (`scripts/uopgen/decide.rb`, `decide_onnx.rb`, `docs/notes/uop-decide.md`): decision
+  domains, policies, environments and BC-MAX/PPO trainers for any number of actions; the trained policy is an ONNX model that
+  the UOp infrastructure runs (`onnx2graph --weights`, the host C renderer, `dlopen`). Domains: fusion (policies are now ONNX
+  models) and a per-kernel Hexagon schedule (`--schedule-policy`, `hexagon_schedule*.rb`, measured under qemu-hexagon).

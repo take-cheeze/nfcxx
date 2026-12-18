@@ -1,5 +1,7 @@
 # uopgen: a learned fusion policy (after arXiv 2612.27620)
 
+This is the first decision domain of the framework in [uop-decide.md](uop-decide.md): the policy is a `Decide` policy, trained by `Decide::Train` and deployed as an ONNX model that the UOp infrastructure runs.
+
 "Inlining MLIR with Machine Learning Guided Optimization" (Kallai and Chandrasekaran) learns, with PPO and with behavioral cloning of the best baseline (BC-MAX), whether to inline each call site, from features of the call site, the functions and the call graph, and deploys the policy in the compiler (LLVM's MLGO `MLInlineAdvisor`). `scripts/uopgen/mlgo.rb` and `mlgo_train.rb` do the same for the one decision of the C renderer that is an inlining decision.
 
 ## The decision
@@ -19,18 +21,18 @@ The cost is a static model, not a measurement: `LOAD 1`, `STORE 2`, `0.05` per t
 
 ## Policies and training
 
-`mlgo.rb`: `Materialize` (default), `InlineAll`, `Threshold(limit, fanout)`, and `Net`, a one-hidden-layer tanh network on `Decision#vector` (materialize when the logit is positive), serialized as JSON (`version 1`, `features 10`).
+`mlgo.rb`: the domain `MLGO::FUSION` (actions `inline`, `materialize`), the baselines `Materialize` (default), `InlineAll` and `Threshold(limit, fanout)`, and `FusionEnv`, the reward of a policy on one graph. The trained policy is a `Decide::Net` on `Decision#vector` (10 features), written as an ONNX model (`--out=policy.onnx`) that `--fusion-policy` runs through nfcuop; `.json` keeps the network for Ruby.
 
-`mlgo_train.rb` (pure Ruby, seeded, deterministic):
+`mlgo_train.rb` (training in pure Ruby, seeded, deterministic; the generic trainers are `Decide::Train`):
 
 - **BC-MAX**: scores `MLGO.baselines` (materialize, inline-all, 144 thresholds) by cumulative reward over the training corpus, takes the best, and fits the network to its decisions by cross entropy (Adam).
 - **PPO**: per iteration, `samples` stochastic trajectories per graph; reward minus the mean of the graph's samples (the baseline B), normalized; the clipped objective for a few epochs. `--algo=bc+ppo` starts PPO from the BC-MAX policy (the combination the paper studies); from random weights PPO settles on materializing everything (reward 0), the safe optimum.
 - Corpus: `MLGO::Corpus.graph(seed)`, random float32 elementwise DAGs with shared nodes, libm and division, flips, reductions and a broadcasting matmul. Training seeds are 1..N, test seeds from 100000.
 
 ```
-ruby scripts/uopgen/mlgo_train.rb --algo=bc+ppo --seed=1 --out=policy.json     # BC-MAX, then PPO; prints held-out rewards
-ruby scripts/uopgen/mlgo_train.rb --eval=policy.json                           # a policy on the held-out graphs
-ruby scripts/uopgen/uopgen.rb --fusion-policy=policy.json graph.json           # deploy it (also: materialize, inline-all)
+ruby scripts/uopgen/mlgo_train.rb --algo=bc+ppo --seed=1 --out=policy.onnx     # BC-MAX, then PPO; prints held-out rewards
+ruby scripts/uopgen/mlgo_train.rb --eval=policy.onnx                           # a policy (run by uop) on the held-out graphs
+ruby scripts/uopgen/uopgen.rb --fusion-policy=policy.onnx graph.json           # deploy it (also: materialize, inline-all)
 ```
 
 Result on the 60 held-out graphs (seed 1, 120 training graphs): BC-MAX picks `threshold(tree<=6, fanout<=2)` and the network trained on it saves +0.35% of the cost on average, better on 24 graphs and worse on 13; BC-MAX then 40 PPO iterations +1.04%, better on 23 and worse on 13; inline-all loses 186%. Small numbers: the corpus is synthetic and the network is tiny. They show the loop works, not that real models gain.
@@ -54,7 +56,7 @@ What the ONNX corpus showed (seed 1):
 
 ## What is checked
 
-`tests/uop/mlgo/run.sh` (CI: `hexagon.yml`, with the validator): the default plan is the old rule; a cheap shared node is recomputed (one temporary fewer); a 30-deep doubling chain stays small under inline-all; 24 corpus graphs under inline-all, a threshold and a random network are compiled with `cc` and give the default program's outputs; policy files round-trip and `uopgen.rb --fusion-policy` takes them; both trainers are deterministic and BC-MAX beats the default on held-out graphs; with python3 + onnx and g++, one ONNX model of each family is converted and every policy's program equals the default's outputs.
+`tests/uop/mlgo/run.sh` (CI: `hexagon.yml`, with the validator): the default plan is the old rule; a cheap shared node is recomputed (one temporary fewer); a 30-deep doubling chain stays small under inline-all; 24 corpus graphs under inline-all, a threshold and a random network are compiled with `cc` and give the default program's outputs; an ONNX policy gives the network's logits and actions and `uopgen.rb --fusion-policy` takes it (and `.json`); both trainers are deterministic and BC-MAX beats the default on held-out graphs; with python3 + onnx and g++, one ONNX model of each family is converted and every policy's program equals the default's outputs.
 
 ## Limits
 
