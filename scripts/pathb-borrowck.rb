@@ -1166,6 +1166,7 @@ module MayFree
   @functor_ok = {}
   @closure_plain = {}
   @closure_refs = {}
+  @closure_layout = {}
 
   # The identifiers of a mangled name (the length-prefixed names); substitutions, literals and constructor/destructor markers are skipped.
   def self.tokens(name)
@@ -1653,6 +1654,8 @@ module MayFree
     @lib_closures = {}
     @closure_plain = {}
     @closure_refs = {}
+    @closure_layout = {}
+    forms.each { |f| @closure_layout[f[1][1].to_s] = [f[2].to_i, f[3].to_i] if f.is_a?(Array) && f[0] == 'borrow-layout' && f[1].is_a?(Array) && f[1][1].is_a?(IRStr) && f[2].is_a?(String) && f[3].is_a?(String) }
     fn_forms = {}
     CLOSURE_OPS.each { |c, ops| @closure_names[c] = ops }
     graph = {}
@@ -1759,6 +1762,26 @@ module MayFree
   end
 
   # Whether a call of N (with the argument forms ARGS) from a frame may free or destroy an object.
+  # Whether the std::function constructor NAME stores its callable in the std::function's own buffer (libstdc++'s _Any_data: at most 16 bytes, alignment
+  # at most 8, trivially copyable): otherwise it allocates with operator new (and the destructor deletes), which the program may have replaced. Every callable of
+  # the name must be a plain closure of this module (a functor class of the program may have a copy constructor or destructor: refused).
+  def self.stdfn_local_storage?(name)
+    s = name
+    found = []
+    @closure_names.each_key do |c|
+      t = c[2..]
+      next unless s.include?(t)
+      s = s.gsub(t, '')
+      found << c
+    end
+    return false if found.empty? || s.include?('Ul')
+    return false unless tokens(s).all? { |t| TYPE_OK_SET[t] || HANDLER_OK[t] || t.start_with?('_M_') || t.start_with?('_S_') }
+    found.all? do |c|
+      lay = @closure_layout[c]
+      @closure_plain[c] && lay && lay[0] <= 16 && lay[1] <= 8
+    end
+  end
+
   # Whether the pseudo callee of the std::function calls (or destructors) the module makes may free.
   def self.pseudo_may?(n)
     @may[n] || false
@@ -1797,6 +1820,7 @@ class LocalLifetime
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {})
     @infer_loan_ends = infer_loan_ends
+    @fn_form = f
     @creating_loan = false
     @returned_sources = []
     @elem_demoted = {} # loan ID => true: a pointer of the element loan was moved past its element somewhere (elem_move)
@@ -4842,6 +4866,48 @@ class LocalLifetime
   # result may have been set in another unit (an invisible handler that deletes the object), so the call is allowed only on a local that this frame
   # filled from a closure or functor of this module (the template constructor), where MayFree knows every handler; a default-constructed local may be
   # destroyed; operator bool reads no callable; copies, moves, assignments and swaps are refused.
+  # The slots of this function whose address is used by anything other than the std::function member calls (a memcpy over the object, a store of its address,
+  # a call of another function): such a std::function's callable may be anything.
+  def stdfn_escaped_slots
+    return @stdfn_escaped if @stdfn_escaped
+    esc = {}
+    regslot = {}
+    scan = lambda do |x|
+      next unless x.is_a?(Array)
+      if bh(x) == 'let' && x.length == 4 && x[1].is_a?(String)
+        r = x[3]
+        r = r[2] if r.is_a?(Array) && bh(r) == 'bitcast' && r.length == 3
+        regslot[x[1]] = r.name if r.is_a?(IRSym) && r.sig == '$'
+      end
+      x.each { |y| scan.call(y) }
+    end
+    scan.call(@fn_form)
+    mark = lambda do |y, member|
+      slot = y.is_a?(IRSym) && y.sig == '$' ? y.name : (y.is_a?(String) ? regslot[y] : nil)
+      esc[slot] = true if slot && !member
+      slot
+    end
+    walk = lambda do |x|
+      if x.is_a?(Array)
+        h = bh(x)
+        next if %w[decl scope-end drop-live drop-state drop-obligation rref-arg].include?(h)
+        next if h == 'let' && x.length == 4 && x[1].is_a?(String) && regslot.key?(x[1])
+        if h == 'call' && x.length >= 3 && x[2].is_a?(IRSym)
+          member = x[2].name =~ /\A_ZNK?St8functionI/ ? true : false
+          x.drop(3).each { |arg| walk.call(arg) unless mark.call(arg, member) }
+          next
+        end
+        x.each { |y| walk.call(y) }
+      elsif x.is_a?(IRSym)
+        esc[x.name] = true if x.sig == '$'
+      elsif x.is_a?(String)
+        esc[regslot[x]] = true if regslot[x]
+      end
+    end
+    @fn_form.drop(4).each { |y| walk.call(y) }
+    @stdfn_escaped = esc
+  end
+
   def stdfn_frame_guard(name, args, summary, resolved)
     refuse = lambda { raise BorrowRefused, 'a function that holds a closure over this (or a std::function) calls a std::function that may hold an unknown callable' }
     obj = nil
@@ -4850,11 +4916,11 @@ class LocalLifetime
       obj ||= resolved[i] if i == 0 && ty.is_a?(Array) && bh(ty) == 'struct' && ty[1].to_s.start_with?('_ZSt8functionI')
     end
     refuse.call unless obj
-    local = !obj[4] && obj[2].length == 1 && !region?(obj[2][0][1])
+    local = !obj[4] && obj[2].length == 1 && !region?(obj[2][0][1]) && !stdfn_escaped_slots[obj[2][0][1]]
     root = local ? obj[2][0][1] : nil
     @stdfn_known ||= {}
     if name =~ /\A_ZNSt8functionI.*EC[12]I/
-      raise BorrowRefused, 'a function that holds a closure over this (or a std::function) makes a std::function of a callable the checker cannot see' if MayFree.call?(name, args)
+      raise BorrowRefused, 'a function that holds a closure over this (or a std::function) makes a std::function of a callable the checker cannot see' if MayFree.call?(name, args) || !MayFree.stdfn_local_storage?(name)
       refuse.call unless local
       @stdfn_known[root] = true
     elsif name =~ /\A_ZNSt8functionI.*EC[12]Ev\z/

@@ -2080,6 +2080,14 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
   `std::function` is therefore may-free everywhere (in a callee's body too), except in a guarded frame on a **local that the frame filled itself from a closure or functor of the
   module** (the template constructor, which `LocalLifetime#stdfn_frame_guard` records per local): there every handler is visible and the call, the drop of its closures and the destructor are judged
   by the call graph. A default-constructed local may be destroyed; `operator bool` reads no callable.
+- **Where the callable lives.** libstdc++ stores a callable in the `std::function`'s own 16-byte buffer only when it is at most 16 bytes, aligned to at most 8 and trivially
+  copyable; otherwise the constructor allocates (`operator new`, which the program may replace) and the destructor deletes. The guard accepts the constructor of a local
+  `std::function` only for plain closures of this module of that size (`MayFree.stdfn_local_storage?`, from the `borrow-layout` sizes: all fields scalars, pointers or references): a larger closure,
+  one with a captured class that has a copy constructor, and a functor class of the program are refused (`this_stdfn_heap_closure_refused.cpp`, `this_stdfn_heap_copyctor_refused.cpp`).
+  A local loses its "built here" status when its address is used by anything but the `std::function` member calls (a `memcpy` over it, a store of the address, a call
+  of another function): `LocalLifetime#stdfn_escaped_slots` (`this_stdfn_memcpy_refused.cpp`). Coverage note: when the closure's text in the constructor's name is written with
+  substitutions that differ from its own name (a function with other parameters that repeat a type), the closure cannot be matched and the constructor is refused, so adding an unrelated
+  parameter can turn an accepted `std::function` local into a refused one.
 - **Two-range algorithms.** A closure with two class-reference parameters (`equal`, `mismatch`, `lexicographical_compare` with a predicate) is accepted only when both are the same class and
   the call spells at most one iterator type: matching each parameter against "some" element type in the name could accept a second range that converts. (`std::get`, `tie`, `optional`,
   `bitset`, `variant` and pointer-to-member closures are not on any list: `this_other_std_types_refused.cpp`.)
