@@ -416,6 +416,10 @@ void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
  * lists: Array#[] and []=, Hash#[] and []=, String#[]). Yielding it (call, [], .(), &m) calls the method. NameError for a name
  * nothing answers, NotImplementedError for a builtin the runtime does not list. */
 void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
+void mrbbc_instance_method(MV *dst, const MV *cls, const MV *name, int pub);
+void mrbbc_method_unbind(MV *dst, const MV *m);
+void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj);
+void mrbbc_method_bind_call(MV *dst, MV *argv, long argc);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 /* to_enum(:m, args) { size }: the enumerator keeps the block, which Enumerator#size calls */
 void mrbbc_to_enum_size(MV *ret, MV *argv, long argc, const MV *blk);
@@ -1406,6 +1410,7 @@ void mrbbc_dm_zsuper(void) __attribute__((noreturn));
 /* obj.singleton_class.alias_method(name, old) of run-time names: an alias among obj's singleton methods (shadow: the names
  * the lowering calls as builtins, refused); dst is the new name's Symbol */
 void mrbbc_remove_singleton(MV *dst, MV *argv, long argc);
+void mrbbc_undef_singleton(MV *dst, MV *argv, long argc);
 /* obj.singleton_class.prepend(modules): argv[0] obj, argv[1..argc] the modules (an object of a program class); *dst gets obj. */
 void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc);
 void mrbbc_alias_singleton_dyn(MV *dst, const MV *target, const MV *name, const MV *old, const char *shadow);

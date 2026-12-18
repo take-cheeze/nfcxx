@@ -1293,6 +1293,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_gem_sources.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_activesupport_boot.rb  # skips without ACTIVESUPPORT_GEMS
           bundle exec ruby tests/bc2cpp/mrbbc_classvars.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding_objects.rb

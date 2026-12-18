@@ -313,8 +313,8 @@ are no-ops (`mrbbc_require`), so `$0`, `__FILE__` and the path a `require_relati
 files comes from CRuby running the boot:
 
 ```
-ruby scripts/mrbbc-gem-sources.rb ENTRY.rb [--gem-home DIR] [-o sources.txt] [--report]
-bundle exec ruby tests/bc2cpp/mrbbc_gem_sources.rb      # a fake gem directory in a tmpdir: 30 checks
+ruby scripts/mrbbc-gem-sources.rb ENTRY.rb [--gem-home DIR] [-o sources.txt] [--report] [--no-prelude]
+bundle exec ruby tests/bc2cpp/mrbbc_gem_sources.rb      # a fake gem directory in a tmpdir: 36 checks
 ```
 
 The tool runs ENTRY under CRuby (a subprocess; `--gem-home` sets `GEM_HOME` and `GEM_PATH`), records the `$LOADED_FEATURES`
@@ -373,9 +373,50 @@ boot makes 37 string-eval calls; with `ActiveSupport.eager_load!` and `ActiveRec
   `<=>` on classes and modules; `undef` of a builtin the class inherits (`undef :freeze`); reopening `Module` and `Class` (their
   instance methods are found for every module and class value, after the singleton methods and before Object's);
   `deprecate_constant` (a no-op); and `autoload` / `autoload?` with an explicit receiver or a plain self call (nil).
-- **Where it stops:** with 8 units recorded, round 1 ends at `load_path` (I18n's module-level delegators) and round 2 at `Class#[]`.
-  Each is the next run-time gap; nothing here is a lowering refusal.
-- **Not done:** `super` from a program's own `autoload` into the builtin (`ActiveSupport::Autoload#autoload`) still fails: a
-  Ruby prelude of closed-world core methods (`class Module; def autoload(n, p) = nil; end`, compiled before the sources) made
-  the boot go past it, and is the likely way to give such builtins a real method for `super`. It is not wired into the tools.
+- **The closed world prelude** (`tests/mrbbc/runtime/closed_world_prelude.rb`): the methods of CRuby's core that a closed
+  program answers in Ruby, compiled FIRST. `scripts/mrbbc-gem-sources.rb` puts it first in the list (`--no-prelude` leaves it out).
+  `scripts/mrbbc-eval-units.rb discover` takes a sources list (a `.txt`, the entry last) as well as one file: `--interp` compiles
+  every file of it (units first), the CRuby discovery runs only the entry (CRuby's own core has the real methods; the prelude's
+  no-op `autoload` would break its loading). It holds `Module#autoload` / `autoload?` and Object's private ones (no-ops: every
+  source is compiled in), so `ActiveSupport::Autoload#autoload`'s `super` reaches a method. The lowering keeps its native
+  `autoload_noop` for a program without the prelude. The runtime answers `super` in a program's `included`, `extended`,
+  `prepended`, `inherited`, `method_added` ... natively (nil), so those hooks need no prelude method.
+- **Run-time gaps fixed after that, in the order the boot hit them** (each has a `tests/mrbbc/lower` test with a CRuby `.want`,
+  except the fileno one, which needs the host I/O layer):
+  1. `Fiber[:key]` and `Fiber[:key] = v` (Ruby 3.2 fiber storage; I18n's `Base#config`): a Hash in the fiber object, a new
+     fiber starts with a copy of its creator's (`fiber_storage.rb`). `Fiber.respond_to?(:[])` is true.
+  2. `File::BINARY`, `File::SHARE_DELETE` (0) and the `File::FNM_*` flags, which need no host header (Logger's `MODE_TO_OPEN`;
+     `file_fixed_consts.rb`).
+  3. `fileno` of a File read whole (no host I/O layer: its content is in memory): IOError, which is what Logger's
+     `File.new(f.fileno, path:)` probe rescues. With the libuv layer a File has a real descriptor, and `File.new(fd, ...)` is
+     then the next thing that probe needs (not tried).
+  4. `super` from a program's `included` / `extended` / `prepended` / `inherited` / `method_added` and the other hook methods
+     (ActiveSupport::Concern#included): a no-op, nil (`super_module_hooks.rb`). Not done: the runtime does not CALL a program's
+     `inherited` or `method_added` when a class is made or a method defined (the test calls them by hand), and `prepend` of a
+     module with a `prepended` hook is a lowering refusal.
+  5. `undef_method :x` in a `class << obj` body (singleton.rb's `undef_method :extend_object`): lowered like `remove_method`
+     (`mrbbc_undef_singleton`), and an undef of a builtin name (the Module and Object ones, `extend_object` ...) only records the
+     name as undefined (`sclass_undef_method.rb`); `Foo.extend(M)` still works after `undef_method :extend_object`.
+  6. `Module#instance_method`, `public_instance_method`, `Method#unbind`, `UnboundMethod#bind` and `bind_call` (a new builtin
+     class `UnboundMethod`; `ActiveSupport::Delegation`'s `public_instance_method(m).parameters`). A program's methods are found; a
+     builtin's name is NotImplementedError, an undefined or (for the public form) private one NameError
+     (`instance_method_unbound.rb`).
+  7. `Method#dup` and `clone` (and UnboundMethod's): a copy. `core_ext/object/duplicable.rb` probes
+     `Object.instance_method(:duplicable?).dup` (CRuby 3.4's answer: it works).
+- **Where it stops now:** 31 string-eval units are recorded (round 3), then round 3 ends at the next lowering refusal that the
+  run reaches: `singleton_class` as a value (`singleton_class.attr_accessor :error_reporter` in `active_support.rb`'s module
+  body, `redefine_method`'s `singleton_class.redefine_method`; another change works on singleton_class values). With those
+  three sites replaced by `class << self` forms in a scratch copy of the sources the boot goes on, to the LAST file (`core_ext/object/blank.rb`),
+  and stops at `alias_method :blank?, :empty?` in `class Array` / `Hash` / `Set`: **alias of a builtin method**
+  (`alias of the builtin method 'empty?' is not lowered yet`, `mrbbc_alias`).
+- **The next gap, alias of a builtin (large-ish):** a program method that is an alias of a builtin needs a method entry that
+  calls the builtin by name; the runtime has no dynamic dispatch of a builtin by a non-literal name (the lowering turns each
+  literal name into a call of a runtime function by a code, `zero_arg_method`). The way: at an `alias`/`alias_method` of two
+  literal names whose source the program does not define, the lowering emits `mrbbc_alias_builtin(target, new, old, code)` when
+  `old` has a zero-argument builtin code, which registers a native method id (a base like `MRBBC_FILE_IO_ID_BASE`'s) whose call
+  runs `mrbbc_send0(recv, code)`; the call sites of `new` (which `sh.aliases` treats as a copy of a program method) must branch
+  to it. Roughly 100 lines in `mrb_lower.cpp` and `mrbrt.c`; one-argument builtins (`alias_method :present?, :any?` style)
+  need the matching table.
+- **Not done:** the test `tests/bc2cpp/mrbbc_activesupport_boot.rb` (skips without `ACTIVESUPPORT_GEMS`, the directory of
+  `gem install --install-dir`) runs the whole flow; it fails at `discover --interp` until the two gaps above are closed.
 
