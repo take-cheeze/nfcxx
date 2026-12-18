@@ -9239,9 +9239,29 @@ struct SendBinding {
   // a CLASS instruction -> the class it makes (not the `class A::B` form)
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::string> classes;
   std::map<std::string, std::size_t> cells;  // class -> its index in mrbbc_clsw
+  std::set<const mrb::Irep *> guarded;       // with LowerOptions::recv_guards_in, the bodies and blocks that may guard
 };
 SendBinding g_binding;
 bool g_recv_guards = true;  // LowerOptions::recv_guards
+bool g_recv_guards_all = true;  // no LowerOptions::recv_guards_in
+
+void guard_body(const mrb::Irep &irep) {
+  if (!g_binding.guarded.insert(&irep).second) return;
+  for (const mrb::Irep &rep : irep.reps) guard_body(rep);
+}
+
+void recv_guards_prepare(Shared &sh, const std::set<std::string> &names) {
+  g_recv_guards_all = names.empty();
+  if (g_recv_guards_all) return;
+  for (const auto &[body, name] : sh.method_names) {
+    const auto home = sh.lexical.find(body);
+    if (home != sh.lexical.end() && names.count(home->second + "#" + name) != 0) guard_body(*body);
+  }
+  for (const auto &[key, bodies] : g_binding.singletons) {
+    if (names.count(key.first + "." + key.second) == 0) continue;
+    for (const mrb::Irep *body : bodies) guard_body(*body);
+  }
+}
 
 void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) {
   const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
@@ -9449,7 +9469,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       return;
     }
   }
-  if (plain_recv && (c.send_fact == kTyNone || ty_is_inst(c.send_fact))) {
+  if (plain_recv && (c.send_fact == kTyNone || ty_is_inst(c.send_fact)) &&
+      (g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
     const auto arms = recv_guard_arms(sh, name, n);
     if (!arms.empty()) {
       const std::string word = c.fresh();
@@ -25502,6 +25523,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   singleton_walk(module.root, "", false);
   ivar_layout_prepare(sh, module.root);
   name_methods(sh);
+  recv_guards_prepare(sh, options.recv_guards_in);
   if (options.call_facts) call_facts_prepare(sh, module.root);
   class_pools_prepare(sh, module.root);
   if (options.trace_reflection) trace_reflection_sites(sh);
