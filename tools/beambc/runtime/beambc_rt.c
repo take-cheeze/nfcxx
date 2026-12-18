@@ -19,6 +19,9 @@ void bc_dump(void)
     }
 }
 
+BeamInstr bc_op_call_bif;
+__thread int bc_tls_depth;
+
 static const ErtsCodeInfo *bc_find(const BeamCodeHeader *h, Eterm f, unsigned arity, int *ix)
 {
     int i;
@@ -102,13 +105,19 @@ Uint bc_min_words(Eterm mod, Eterm fun, Uint arity)
         BcModule *m = *mp;
         unsigned i, k;
 
-        if (bc_atom(m->module) != mod)
+        if (m->atom == 0)
+            m->atom = bc_atom(m->module);
+        if (m->atom != mod)
             continue;
         for (i = 0; i < m->nfuncs; i++) {
             BcFunc *f = &m->funcs[i];
             Uint n = 0;
 
-            if (f->arity != arity || bc_atom(f->name) != fun)
+            if (f->arity != arity)
+                continue;
+            if (f->atom == 0)
+                f->atom = bc_atom(f->name);
+            if (f->atom != fun)
                 continue;
             for (k = 0; k < f->nstubs; k++)
                 if (f->stub_fns[k])
@@ -131,6 +140,7 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
     Eterm modatom;
     Eterm *hp;
 
+    bc_op_call_bif = BeamOpCodeAddr(op_call_bif_W);
     if (is_not_atom(BIF_ARG_1))
         BIF_ERROR(BIF_P, BADARG);
     for (mp = bc_modules; *mp; mp++)

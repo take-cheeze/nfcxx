@@ -382,11 +382,35 @@ instruction set is covered and the macros have a table.
   | emulator built by gcc, lowered code by nfcc | 73 s, 79 s | 77 s, 77 s (no gain) |
   | gcc interpreter alone (no lowering in that binary) | 77 s | |
 
-  So against the interpreter erts really ships, the lowered code is at parity on this workload, not faster: the 1.8 times is
-  the nfcc-built interpreter being slow. Where the time goes is the next thing to find (`BEAMBC_RANGE=lo-hi` attaches a slice of
-  each module's functions, `bc_dump()` prints a process's stack from gdb). The suspects, in the order I would test them: every
-  call to a BIF or to another module is a trap to the emulator (only calls inside a module are direct), x registers always live in
-  memory, and each lowered function re-enters through `call_bif` after any trap.
+  So against the interpreter erts really ships, the lowered code made by nfcc is at parity on this workload, not faster.
+
+- **Profile, and gcc for the generated C.** Callgrind on the compile workload (`ccprof.erl`, 12 sources, steady state) and the
+  call counts in its output (`calls=` lines, split by who calls whom) showed two things. (1) The lowered code compiled by nfcc
+  and QBE needed 3.86 G instructions for work the interpreter did in 2.7 G of `process_main`: the generated C is dense in memory
+  traffic (x registers in `reg[]`, `E[n]` frames) and QBE does not turn that into good code; gcc does. Compiling the same C with
+  gcc (`CC=gcc` for the glue and the eight chunks, 5 minutes) took the full run from 77 s to 62 s. (2) Control moved between the
+  emulator and lowered code 76 million times (31 million entries through `call_bif`, 45 million returns through resume stubs)
+  against 15 million direct calls. Every call outside the module, to a BIF or to a fun was a trap. Now a call through an export or
+  a fun whose target's first code word is `call_bif` (a BIF, or a function with lowered code attached: both take their
+  arguments in the x registers and return a value, so they have the same C signature) is a C call, with what `call_bif` does
+  around it (`c_p->current`, `c_p->arity = 0`, the reduction, the garbage collection after a BIF that left heap fragments,
+  `bc_native_call`); the C depth is bounded in a thread-local, as the depth of direct calls inside a module was; at the limit
+  or without reductions the call is a trap. The emulator-to-lowered transitions dropped to 4 million.
+
+  | erts | interpreted | lowered |
+  | --- | --- | --- |
+  | gcc for everything, generated C by nfcc | 73 s, 79 s | 77 s, 77 s |
+  | gcc for everything, generated C by gcc | 74 s, 74 s | 62 s, 62 s (1.19 times) |
+  | the same, with native calls across modules | 72 s, 71 s | 56 s, 56 s (1.27 times) |
+
+  The results are equal in all three (0 of 261 differ). What stays interpreted (813 functions of the 157 modules) was measured by
+  tracing them with `call_count` during the compile (`ccdyn.erl`): 1.2 million calls in 30 sources, most of them
+  `beam_ssa_type:type/5` and `simplify/2` (`is_function2` with a register arity, now lowered), `string:trim_t/3`,
+  `beam_ssa_codegen` and `unicode_util` (binary matching: 527 of the 813 functions use `bs_start_match3/4` or `bs_create_bin`),
+  `apply` and the `epp` process protocol (`receive`, `send`). The rest of the time is erts's C functions that a program of this
+  kind lives in (maps, `eq`, term comparison, the collector, about 60%), which lowering does not change. The next steps by size:
+  the `bs_*` instructions, then `apply`, then keeping x registers in C locals between calls.
+
 - **Padding.** Stubs live in the function's own code, and the loader pads only NIF candidates, so `otp-29.2.patch` also makes the
   loader (`emu_load.c`, `predicates.tab`) ask the glue (`bc_min_words`) how many words a function with lowered code needs (2 for
   the entry and 5 per stub) and pad to that. With it no function of the test module is skipped (3 were). The attach is still

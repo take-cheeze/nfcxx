@@ -4,7 +4,8 @@
 #
 #   BEAMBC_OTP=dir   an OTP-29.2 source tree built with --disable-jit (and installed to $BEAMBC_OTP/../inst, or BEAMBC_INST), with
 #                    tools/beambc/runtime/otp-29.2.patch applied and the runtime sources copied in: scripts/beambc-erts.sh does it
-#   CC=...           the compiler for the generated C and for erts (default: nfcc of this repository)
+#   CC=...           the compiler for the generated C and for erts (default: nfcc of this repository; gcc makes the lowered code
+#                    about a quarter faster, docs/notes/beam-pathb.md "Profile, and gcc for the generated C")
 #   BEAMBC_BIG=1     instead of lw and lists: lower the whole compiler and stdlib applications (157 modules, 50 MB of C, about 25
 #                    minutes to build) and compile OTP's own stdlib, kernel and compiler sources with them, interpreted and lowered
 #                    (compile_check.erl); the .beam files must be equal. BEAMBC_SRC=dir names the OTP source tree (default: $BEAMBC_OTP)
