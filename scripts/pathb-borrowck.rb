@@ -2055,6 +2055,7 @@ class LocalLifetime
   # Merge the origins of one base at different offsets into its ranged view,
   # so that a pointer advanced in a loop converges.
   def widen(values)
+    return values if values.length < 2 # a base needs two members to be widened
     groups = {}
     values.each do |p|
       base = base_origin(p)
@@ -2519,38 +2520,74 @@ class LocalLifetime
     end
   end
 
+  # What guard_object_keys and guard_snapshot read of a state, found in one pass: the byte:, pointer: and strz: entries of the
+  # slots that guard flags name, and the guard entries. A join or a guard_shadow_keep asks for every flag of the function, and
+  # each scan of the whole state for each flag made large functions quadratic. The guard shadows change only guard entries,
+  # so the first list stays right while they are updated. It is made when a flag first needs it: most states have no
+  # shadows to read.
+  def guard_index(state)
+    { state: state, objs: nil, guards: nil }
+  end
+
+  def guard_built(gi)
+    return gi if gi[:objs]
+    slots = []
+    @guard_flags.each_value { |roots| roots.each { |root| slots << @slot_info[root][0].to_s } }
+    slots.uniq!
+    keys = gi[:state].keys
+    gi[:guards] = keys.grep(/\Aguard/)
+    gi[:objs] = slots.empty? ? [] : keys.grep(Regexp.new('\A(?:byte|pointer|strz):(?:' + slots.join('|') + '):'))
+    gi
+  end
+
   # The entries of a guard flag's objects: their storage's bytes and pointers, and the drop flags of their slots.
-  def guard_object_keys(flag, state)
+  # gi is guard_index(state), when the caller has it.
+  def guard_object_keys(flag, state, gi = nil)
     return @success_keys[flag] || [] if flag.start_with?('succ:')
     roots = @guard_flags[flag]
     pre = roots.flat_map { |root| ['byte:' + @slot_info[root][0].to_s + ':', 'pointer:' + @slot_info[root][0].to_s + ':', 'strz:' + @slot_info[root][0].to_s + ':'] }
     drops = @drops.select { |_, d| roots.include?(d[:root]) }.keys.map { |id| drop_key(id) }
-    state.keys.select { |k| pre.any? { |p| k.start_with?(p) } } | drops
+    (gi ? guard_built(gi)[:objs] : state.keys).select { |k| pre.any? { |p| k.start_with?(p) } } | drops
   end
 
   # The snapshot of X's entries over a state's paths where F is v: nil when there are none, :top when unknown.
-  def guard_snapshot(flag, v, state)
+  def guard_snapshot(flag, v, state, gi = nil)
     f = state['flag:' + flag] || ['?']
     return nil unless f.include?(v) || f.include?('?')
     if f == [v]
-      return guard_object_keys(flag, state).to_h { |k| [k, state[k] || ['unknown']] }
+      return guard_object_keys(flag, state, gi).to_h { |k| [k, state[k] || ['unknown']] }
     end
     pre = "guard#{v}:#{flag}:"
     return :top unless state[pre.chomp(':')]
-    state.each_with_object({}) { |(k, a), h| h[k[pre.length..]] = a if k.start_with?(pre) }
+    h = {}
+    (gi ? guard_built(gi)[:guards] : state.keys).each { |k| h[k[pre.length..]] = state[k] if k.start_with?(pre) }
+    h
   end
 
-  def guard_shadow_drop(flag, state)
+  # Drops the shadows of F's objects. gkeys, when given, lists the guard entries of the state: it is kept up to date.
+  def guard_shadow_drop(flag, state, gkeys = nil)
     %w[0 1].each do |v|
       pre = "guard#{v}:#{flag}"
-      state.delete_if { |k, _| k == pre || k.start_with?(pre + ':') }
+      if gkeys
+        gkeys.delete_if do |k|
+          hit = k == pre || k.start_with?(pre + ':')
+          state.delete(k) if hit
+          hit
+        end
+      else
+        state.delete_if { |k, _| k == pre || k.start_with?(pre + ':') }
+      end
     end
   end
 
   def guard_shadow_join(old, edge, merged)
+    oi = guard_index(old)
+    ei = guard_index(edge)
+    mg = nil
     @guard_flags.each_key do |flag|
-      shadows = %w[0 1].map { |v| [v, guard_snapshot(flag, v, old), guard_snapshot(flag, v, edge)] }
-      guard_shadow_drop(flag, merged)
+      shadows = %w[0 1].map { |v| [v, guard_snapshot(flag, v, old, oi), guard_snapshot(flag, v, edge, ei)] }
+      mg ||= merged.keys.grep(/\Aguard/)
+      guard_shadow_drop(flag, merged, mg)
       next if [['0'], ['1']].include?(merged['flag:' + flag]) # one value: X's entries are those of its paths
       shadows.each do |v, a, b|
         next if a == :top || b == :top || (a.nil? && b.nil?)
@@ -2558,7 +2595,11 @@ class LocalLifetime
         b ||= a
         pre = "guard#{v}:#{flag}"
         merged[pre] = ['on']
-        (a.keys | b.keys).each { |k| merged[pre + ':' + k] = join_values(k, a[k] || ['unknown'], b[k] || ['unknown']) }
+        mg << pre
+        (a.keys | b.keys).each do |k|
+          merged[pre + ':' + k] = join_values(k, a[k] || ['unknown'], b[k] || ['unknown'])
+          mg << pre + ':' + k
+        end
       end
     end
   end
@@ -2617,11 +2658,16 @@ class LocalLifetime
 
   # A statement that changes X's entries makes the snapshots stale: drop them.
   def guard_shadow_keep(before, after)
+    bi = ai = nil
     @guard_flags.each_key do |flag|
       next unless after['guard0:' + flag] || after['guard1:' + flag]
       next if @shadow_fresh && @shadow_fresh.include?(flag)
-      keys = guard_object_keys(flag, before) | guard_object_keys(flag, after)
-      guard_shadow_drop(flag, after) if keys.any? { |k| before[k] != after[k] }
+      bi ||= guard_index(before)
+      ai ||= guard_index(after)
+      keys = guard_object_keys(flag, before, bi) | guard_object_keys(flag, after, ai)
+      if keys.any? { |k| before[k] != after[k] }
+        guard_shadow_drop(flag, after)   # (only guard entries change: ai still indexes the others)
+      end
     end
   end
 
@@ -5434,6 +5480,7 @@ class LocalLifetime
   def join_values(k, a, b)
     return a if a.length == 1 && b.length == 1 && a[0] == b[0]
     return a if a.frozen? && (a.equal?(b) || a == b)
+    return a if a.frozen? && b.all? { |v| a.include?(v) } # a join's result already holds b: sorted, widened
     values = (a + b).uniq.sort
     values = widen(values) if k.start_with?('value:') || k.start_with?('pointer:')
     values.freeze

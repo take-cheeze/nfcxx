@@ -19,9 +19,10 @@ tmo=600; jobs=2; out=build/borrowck-gate; files=()
 while getopts "t:j:o:f:" o; do case $o in t) tmo=$OPTARG;; j) jobs=$OPTARG;; o) out=$OPTARG;; f) files+=("$OPTARG");; *) exit 2;; esac; done
 shift $((OPTIND-1))
 base=${1:-origin/main}
-# Files the census could not lower (docs/notes/pathb-borrowck.md, "Broad census of first-party sources"): headers that are
-# not in the checkout, and five files on which the front end exits 1 (the stage 1 dump fails too).
-known_unlowerable='^(tools/xdna-llm/kernels/.*|fused-gemm\.hpp|lib/poly/nfcpoly_(python|lua|js|php)\.cpp|lib/pathb/call_qt\.cpp|tools/onnx-remote-workers/.*|tools/gc7000/glsl\.cpp|tools/pathb-amdgpu-emit/main\.cpp|tools/phpfe/php_lower\.cpp|tools/mrbbc/mrb_lower\.cpp|lib/ast/rb/nfcast_rb\.cpp)$'
+# Files the census could not lower (docs/notes/pathb-borrowck.md, "Coverage of the census"): headers that are not in the
+# checkout (the AIE API, Qt, Lua, QuickJS, ggml's fused-gemm.hpp), and tools/mrbbc/mrb_lower.cpp, whose std::tie of 64+
+# lambdas needs the front end's interpreter fix (the census passes --pending_instantiations=200 for it).
+known_unlowerable='^(tools/xdna-llm/kernels/.*|fused-gemm\.hpp|lib/sycl-ggml/stubs/fused-gemm\.cpp|lib/poly/nfcpoly_(lua|js)\.cpp|lib/pathb/call_qt\.cpp|tools/mrbbc/mrb_lower\.cpp)$'
 if [ ${#files[@]} -eq 0 ]; then
   git rev-parse --verify -q "$base^{commit}" > /dev/null || { echo "borrowck gate: cannot resolve base '$base'" >&2; exit 2; }
   mapfile -t files < <(git diff --name-only --diff-filter=ACMR "$base"...HEAD \
