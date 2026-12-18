@@ -2157,7 +2157,15 @@ static void run_row(MDef *buf, const MDef *d, int i) {
   const MRun *r = (const MRun *)d;
   const unsigned char *info;
   int w, flags;
-  memset(buf, 0, sizeof *buf);
+  /* (field by field: the libc of a small target may clear a struct a byte at a time, and a send runs this) */
+  buf->next = NULL;
+  buf->has_proc = 0;
+  buf->dm_kind = 0;
+  buf->kd = 0;
+  buf->fast = 0;
+  buf->alias_owner = NULL;
+  buf->ivar = NULL;
+  buf->dm_owner = NULL;
   buf->proc = nil_value();
   buf->dm_sym = -1;
 #if !MRBBC_SMALL_SYMBOLS
@@ -2574,6 +2582,19 @@ static MHit find_chain_walk(MClass *c, const char *name, MClass **where) {
   return h;
 }
 
+#ifndef MRBBC_NO_METH_CACHE
+/* Whether the lookup of name that found h (node NULL: none) may take a cache entry keyed by the name's address. A hit on the
+ * def's own name string proves the address names that name. ROM_NAMES: a name below MRBBC_ROM_NAMES_BELOW is a string of the
+ * program's image, which no one rewrites, so any answer for it (a miss, or a hit found by comparing bytes) stays right
+ * while meth_epoch holds: a send to a class of a native method misses both chains at every call otherwise. */
+#ifdef MRBBC_ROM_NAMES_BELOW
+#define ROM_NAMES(name) ((uintptr_t)(name) < (uintptr_t)(MRBBC_ROM_NAMES_BELOW))
+#else
+#define ROM_NAMES(name) 0
+#endif
+static int cacheable_hit(MHit h, const char *name) { return ROM_NAMES(name) || (h.node != NULL && hit_name(h) == name); }
+#endif
+
 /* find_chain_walk through the method cache (see "lookup caches") */
 static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
 #ifdef MRBBC_NO_METH_CACHE
@@ -2588,7 +2609,7 @@ static MHit find_chain_hit(MClass *c, const char *name, MClass **where) {
     return e->hit;
   }
   h = find_chain_walk(c, name, &at);
-  if (h.node != NULL && hit_name(h) == name) {
+  if (cacheable_hit(h, name)) {
     e->cls = c;
     e->name = name;
     e->hit = h;
@@ -3499,7 +3520,7 @@ static MHit find_sdef_cached(MClass *c, const char *name) {
   MHit h;
   if (e->cls == &c->sdefs && e->name == name && e->epoch == meth_epoch) return e->hit;
   h = find_sdef_chain_hit(c, name);
-  if (h.node != NULL && hit_name(h) == name) {
+  if (cacheable_hit(h, name)) {
     e->cls = &c->sdefs;
     e->name = name;
     e->hit = h;
