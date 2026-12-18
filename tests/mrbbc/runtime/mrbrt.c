@@ -532,6 +532,10 @@ static void run_at_exit(void);
 static void raise_record(const char *cls, const char *message, const MV *exception) __attribute__((noreturn));
 static void flt_seen_abort(void);
 static void uncaught_exit(const char *cls, const char *message) __attribute__((noreturn, noinline, cold));
+#if MRBBC_SOURCE_POSITIONS
+static void bt_note_raise(const char *cls, const char *message);
+static void bt_uncaught(void);
+#endif
 /* what a raise records into when no record is left to malloc (a NoMemoryError must still reach its rescue) */
 static long err_slot_frames;
 static MrbbcCallError emergency_error = {"", "", MRBBC_NIL_INIT};
@@ -573,6 +577,9 @@ static void uncaught_exit(const char *cls, const char *message) {
   /* An empty message prints as the class alone, as mruby's error printer does. */
   if (message[0] == '\0') fprintf(stderr, "%s: %s\n", mrbbc_progname, cls);
   else fprintf(stderr, "%s: %s (%s)\n", mrbbc_progname, message, cls);
+#if MRBBC_SOURCE_POSITIONS
+  bt_uncaught();  /* (after the first line, which the tests read: a program lowered with --source-positions) */
+#endif
   exit(1);
 }
 
@@ -7326,6 +7333,7 @@ static void raise_new(const char *cls, const char *message, const MV *exception)
 #if MRBBC_SOURCE_POSITIONS
   if (strcmp(cls, THROW_KIND) != 0 && strcmp(cls, "NoMemoryError") != 0) {
     raise_n = mrbbc_source_positions(raise_files, raise_lines, 64);
+    bt_note_raise(cls, message);
     if (exception != NULL) raise_bt_set(exception);
   }
 #endif
@@ -26726,24 +26734,110 @@ void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
 }
 
 #if MRBBC_SOURCE_POSITIONS
+/* A live program frame's line register (mrb_lower.cpp's store): the line in the low 20 bits, the file's index in the module's
+ * name blob above them (12 bits), and the frame's label above that (from 1: the nth NUL-terminated name after the file names
+ * and the empty name that ends them; 0: none). */
+static const char *bt_blob_file(const char *blob, long k) {
+  for (; k > 0; k--) blob += strlen(blob) + 1;
+  return blob;
+}
+static const char *bt_blob_label(const char *blob, long lab) {
+  const char *p = blob;
+  if (lab <= 0) return NULL;
+  while (*p) p += strlen(p) + 1;
+  for (p++; lab > 1 && *p; lab--) p += strlen(p) + 1;
+  return *p ? p : NULL;
+}
+
 long mrbbc_source_positions(const char **files, long *lines, long max) {
   long n = 0;
   MrbbcGCFrame *f;
   for (f = gc_top; f != NULL && n < max; f = f->prev) {
-    {
-      /* pos_file: the module's file names, NUL-separated; the line register: the file's index above the line's 20 bits */
-      const char *file;
-      int64_t v, k;
-      if (f->pos_file == NULL || f->pos_line == NULL || tag_of(f->pos_line) != MRBBC_INT) continue;
-      v = int_of(f->pos_line);
-      for (file = f->pos_file, k = v >> 20; k > 0; k--) file += strlen(file) + 1;
-      files[n] = file;
-      lines[n] = (long)(v & 0xfffff);
-      n++;
-    }
+    int64_t v;
+    if (f->pos_file == NULL || f->pos_line == NULL || tag_of(f->pos_line) != MRBBC_INT) continue;
+    v = int_of(f->pos_line);
+    files[n] = bt_blob_file(f->pos_file, (long)((v >> 20) & 0xfff));
+    lines[n] = (long)(v & 0xfffff);
+    n++;
   }
   return n;
 }
+
+/* The live program frames, innermost first, kept raw (no formatting: the raise that records them may be rescued): the
+ * position, the label's blob and index, and the class of the frame's self (self_is_class: it is that class itself). */
+typedef struct BtFrame {
+  const char *blob;
+  const char *file;
+  long line, label;
+  MClass *cls;
+  int self_is_class;
+} BtFrame;
+static BtFrame bt_last[64];
+static long bt_last_n;
+static int bt_every = -1; /* MRBBC_BACKTRACE=1: every raise prints its backtrace as it is raised */
+
+static long bt_capture(BtFrame *out, long max) {
+  long n = 0;
+  MrbbcGCFrame *f;
+  for (f = gc_top; f != NULL && n < max; f = f->prev) {
+    int64_t v;
+    BtFrame *b = &out[n];
+    if (f->pos_file == NULL || f->pos_line == NULL || tag_of(f->pos_line) != MRBBC_INT) continue;
+    v = int_of(f->pos_line);
+    b->blob = f->pos_file;
+    b->file = bt_blob_file(f->pos_file, (long)((v >> 20) & 0xfff));
+    b->line = (long)(v & 0xfffff);
+    b->label = (long)(v >> 32);
+    b->cls = NULL;
+    b->self_is_class = 0;
+    if (f->base != NULL && f->n > 0) {
+      const MV *self = &f->base[0];
+      if (tag_of(self) == MRBBC_CLS) b->cls = cls_of(self), b->self_is_class = 1;
+      else b->cls = class_of_value(self);
+    }
+    n++;
+  }
+  return n;
+}
+
+/* "from Owner#method (file:line)", "from Owner.method (file:line)" for a method of a class's singleton, "from <main> ...",
+ * "from <class:Name> ...", and "from Owner#block ..." for a block */
+static void bt_print(FILE *out, const BtFrame *b, long n) {
+  long i;
+  for (i = 0; i < n; i++) {
+    const char *label = bt_blob_label(b[i].blob, b[i].label), *cn = b[i].cls != NULL && b[i].cls->name != NULL ? b[i].cls->name : "?";
+    if (label == NULL) fprintf(out, "\tfrom %s:%ld\n", b[i].file, b[i].line);
+    else if (label[0] == '<') {
+      if (strcmp(label, "<class>") == 0) fprintf(out, "\tfrom <class:%s> %s:%ld\n", cn, b[i].file, b[i].line);
+      else fprintf(out, "\tfrom %s %s:%ld\n", label, b[i].file, b[i].line);
+    } else if (strcmp(label, "block") == 0) {
+      fprintf(out, "\tfrom block in %s %s:%ld\n", cn, b[i].file, b[i].line);
+    } else {
+      const MClass *owner = b[i].cls;
+      MClass *where = NULL;
+      MDef buf;
+      if (!b[i].self_is_class && owner != NULL && find_chain(b[i].cls, label, &where, &buf) != NULL && where != NULL) owner = where;
+      fprintf(out, "\tfrom %s%c%s %s:%ld\n", owner != NULL && owner->name != NULL ? owner->name : cn, b[i].self_is_class ? '.' : '#', label,
+              b[i].file, b[i].line);
+    }
+  }
+}
+
+/* what a raise records of the live frames (raise_new) */
+static void bt_note_raise(const char *cls, const char *message) {
+  bt_last_n = bt_capture(bt_last, 64);
+  if (bt_every < 0) {
+    const char *e = getenv("MRBBC_BACKTRACE");
+    bt_every = e != NULL && e[0] != '\0' && e[0] != '0';
+  }
+  if (bt_every) {
+    fflush(stdout);
+    fprintf(stderr, "%s: raised %s (%s)\n", mrbbc_progname, message, cls);
+    bt_print(stderr, bt_last, bt_last_n);
+  }
+}
+
+static void bt_uncaught(void) { bt_print(stderr, bt_last, bt_last_n); }
 #endif
 
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {

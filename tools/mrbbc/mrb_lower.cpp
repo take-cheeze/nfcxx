@@ -324,6 +324,11 @@ struct Shared {
   std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
   std::set<std::string> program_syms;            // every symbol of the module's ireps (gem layers: names for dynamic sends)
   const std::vector<std::string> *dbg_filenames = nullptr;
+  // --source-positions: the labels of the frames (bt_prepare): "<main>", "<class>", "block", then each method name; a
+  // label's index (from 1) goes above the file index in a frame's line register, the labels after the file names in the
+  // frame's name blob (mrbbc_source_positions)
+  std::vector<std::string> bt_labels;
+  std::map<std::string, int> bt_index;
   std::vector<std::string> def_names;            // parallel tables for mrbbc_def_table_slice
   std::map<std::string, std::size_t> symtab_at;  // --sym-ids: a name item's index in mrbbc_symtab (number_sym_ids)
   std::string def_info;
@@ -770,6 +775,7 @@ struct Ctx {
   Kind kind;
   unsigned nregs;      // the frame's registers: the irep's, and any a TDEF writes past them (see lower_irep)
   std::size_t pc = 0;  // the instruction being lowered
+  int bt_label = 0;    // --source-positions: this function's label in Shared::bt_labels (0: none)
   int vis_guess = 0;   // the value store_int_const last gave $"visibility" (a def_rom site's guess)
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
@@ -860,7 +866,13 @@ struct Ctx {
   const std::vector<unsigned> *regmap = nullptr;
 
   Ctx(Shared &s, const mrb::Irep &i, Kind k, unsigned frame_regs)
-      : sh(s), irep(i), kind(k), nregs(frame_regs), next(kFirstReg + static_cast<int>(frame_regs)) {}
+      : sh(s), irep(i), kind(k), nregs(frame_regs), next(kFirstReg + static_cast<int>(frame_regs)) {
+    if (g_source_positions) {  // (every Ctx of the function, the regions' too, names it the same)
+      const auto name = sh.method_names.find(&i);
+      const auto at = sh.bt_index.find(k == Kind::Main ? "<main>" : k == Kind::Class ? "<class>" : name == sh.method_names.end() ? "block" : name->second);
+      bt_label = at == sh.bt_index.end() ? 0 : at->second;
+    }
+  }
 
   void add_slot(const std::string &name, std::size_t bytes) { slots.emplace_back(name, bytes); }
   std::string fresh() { return "%" + std::to_string(next++); }
@@ -11923,6 +11935,11 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     std::string file;
     if (c.sh.dbg_filenames != nullptr)
       for (const std::string &f : *c.sh.dbg_filenames) file += f + std::string(1, '\0');
+    if (!file.empty()) {
+      // an empty name ends the files; the frame labels follow (Shared::bt_labels)
+      file += std::string(1, '\0');
+      for (const std::string &l : c.sh.bt_labels) file += l + std::string(1, '\0');
+    }
     if (!file.empty() && mrb::dbg_line(c.irep, 0, nullptr) >= 0) {
       const std::string pf = c.fresh(), pl = c.fresh(), lr = c.fresh();
       out << "  (let " << pf << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 9 * g_pointer_bytes << "))\n";
@@ -18751,12 +18768,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     if (g_source_positions) {
       // the line of a call, in the function's line register (see root_frame), before the callee can ask where it is
       const int op = in.op;
+      // (also the operators and indexing, which raise for a receiver without the method, and the constant reads)
       if (op == mrb::OP_SEND || op == mrb::OP_SENDB || op == mrb::OP_SSEND || op == mrb::OP_SSENDB || op == mrb::OP_SEND0 ||
-          op == mrb::OP_SSEND0 || op == mrb::OP_SUPER) {
+          op == mrb::OP_SSEND0 || op == mrb::OP_SUPER || op == mrb::OP_CALL || op == mrb::OP_BLKCALL || op == mrb::OP_GETIDX ||
+          op == mrb::OP_GETIDX0 || op == mrb::OP_SETIDX || op == mrb::OP_ADD || op == mrb::OP_SUB || op == mrb::OP_MUL ||
+          op == mrb::OP_DIV || op == mrb::OP_EQ || op == mrb::OP_LT || op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE ||
+          op == mrb::OP_ADDI || op == mrb::OP_SUBI || op == mrb::OP_GETCONST || op == mrb::OP_GETMCNST || op == mrb::OP_SETCONST ||
+          op == mrb::OP_GETCV || op == mrb::OP_SETCV || op == mrb::OP_CLASS || op == mrb::OP_MODULE || op == mrb::OP_SCLASS ||
+          op == mrb::OP_EXEC || op == mrb::OP_ARYCAT || op == mrb::OP_STRCAT || op == mrb::OP_AREF || op == mrb::OP_ASET) {
         // the file's index in the module's table (root_frame) above the line's 20 bits
         std::uint16_t file = 0;
         const int line = mrb::dbg_line(irep, in.pc, &file);
-        if (line > 0 && line < (1 << 20)) store_int_const(c, c.reg(c.nregs - 1), (static_cast<long long>(file) << 20) | line);
+        if (line > 0 && line < (1 << 20)) store_int_const(c, c.reg(c.nregs - 1), (static_cast<long long>(c.bt_label) << 32) | (static_cast<long long>(file) << 20) | line);
       }
     }
     const std::vector<std::uint32_t> &x = in.args;
@@ -25573,6 +25596,12 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   singleton_walk(module.root, "", false);
   ivar_layout_prepare(sh, module.root);
   name_methods(sh);
+  if (g_source_positions) {
+    for (const char *l : {"<main>", "<class>", "block"}) sh.bt_index.emplace(l, 0);
+    for (const auto &m : sh.method_names) sh.bt_index.emplace(m.second, 0);
+    int n = 0;
+    for (auto &e : sh.bt_index) e.second = ++n, sh.bt_labels.push_back(e.first);
+  }
   if (options.call_facts) call_facts_prepare(sh, module.root);
   class_pools_prepare(sh, module.root);
   if (options.trace_reflection) trace_reflection_sites(sh);
