@@ -27,6 +27,10 @@ calls() ->
      {m3, [maps:from_list([{I, I} || I <- lists:seq(1, 100)]), 50]},
      {n1, [[]]}, {n1, [lists:seq(1, 10)]}, {n1, [lists:seq(1, 300000)]}, {n2, [5]}, {n2, [-(1 bsl 80)]}, {n2, [1.5]},
      {t5, [fun() -> error(z) end]}, {g1, [[1, 2, 3]]}, {l2, [100000000000000000000]},
+     {m6, [#{a => 1}, a, fun(X) -> X + 5 end]}, {m7, [#{a => 1}, b, fun(X) -> {X} end]}, {m6, [#{a => 1, b => 2, c => 3}, b, fun(X) -> X * 7 end]},
+     {pf, [[1, 2, 3], #{1 => 9, 2 => 1, 3 => 1}, []]}, {pf, [[1, 2, 3], #{1 => 1, 2 => 1, 3 => 1}, [a, b, c, d, e]]},
+     {pf, [[1, 2, 3, 4, 5], #{1 => 1, 2 => 1, 3 => 9, 4 => 1, 5 => 1}, []]}, {pf, [[1, 2], #{1 => 1, 2 => 1}, []]},
+     {u0, [fun() -> ok end]}, {u0, [fun() -> error(x) end]}, {u1, [fun() -> error(boom) end]}, {u1, [fun() -> 3 end]}, {u2, [fun() -> throw(t) end]}, {u2, [fun() -> error(e) end]},
      %% errors: the class and the reason must match
      {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}, {n1, [[a | b]]}, {n1, [x]}, {f2, [notfun, 1]}, {f2, [fun(A, B) -> A + B end, 1]}].
 

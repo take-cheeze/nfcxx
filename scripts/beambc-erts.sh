@@ -12,6 +12,9 @@ cd "$b/otp"
 if ! grep -q beambc erts/emulator/beam/bif.tab; then patch -s -p1 < "$root/tools/beambc/runtime/otp-29.2.patch"; fi
 cp "$root/tools/beambc/runtime/beambc_rt.c" "$root/tools/beambc/runtime/beambc_rt.h" erts/emulator/beam/
 [ -f erts/emulator/beam/beambc_modules.c ] || printf '#include "beambc_rt.h"\nBcModule *const bc_modules[] = {0};\n' > erts/emulator/beam/beambc_modules.c
+for k in 0 1 2 3 4 5 6 7; do   # the chunks beambc.rb --lower-split fills in
+  [ -f erts/emulator/beam/beambc_m$k.c ] || printf '#include "beambc_rt.h"\n' > erts/emulator/beam/beambc_m$k.c
+done
 [ -x configure ] || ./otp_build autoconf >/dev/null
 [ -f Makefile ] || ./configure --disable-jit --without-ssl --without-termcap --without-javac --without-odbc --without-wx --prefix="$b/inst" >/dev/null
 export ERL_TOP=$PWD
