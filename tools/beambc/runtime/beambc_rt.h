@@ -33,7 +33,13 @@ typedef struct {
     unsigned nstubs;          /* resume points: one stub in the function's code each */
     const BcFn *stub_fns;     /* the function a stub calls, one per resume point */
     BeamInstr **stub_addrs;   /* filled in by bc_attach: the address of each stub's call_bif word */
+    unsigned char *attached;  /* set by bc_attach: callers in the module may call the function directly */
+    const ErtsCodeMFA **mfa;  /* set by bc_attach: the function's own MFA, for errors raised in a directly called callee */
 } BcFunc;
+
+/* How deep direct C calls between lowered functions nest before a call goes through the emulator again (which returns to
+ * its loop, and with it the C stack, and whose own stack is the process's). */
+#define BC_MAX_DEPTH 64
 
 typedef struct {
     const char *module;

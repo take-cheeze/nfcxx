@@ -80,6 +80,8 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
         }
         code[1] = (BeamInstr) f->entry;
         code[0] = BeamOpCodeAddr(op_call_bif_W);
+        *f->mfa = &ci->mfa;
+        *f->attached = 1;
         attached++;
     }
     (void) modatom;

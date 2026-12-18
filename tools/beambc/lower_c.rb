@@ -39,6 +39,15 @@ module Beambc
       funcs = []
       @locals = [] # [name_atom_index, arity] referenced by calls, in order of first use
       bf = @bf
+      # pass 1: which functions can be lowered at all (a call to one of them may be a direct C call); pass 2: the code
+      @lowered = {}
+      bf.functions.each_with_index do |f, idx|
+        lower_function(f, idx)
+        @lowered[idx] = true
+      rescue Unsupported
+        nil
+      end
+      @locals = []
       bf.functions.each_with_index do |f, idx|
         begin
           code, nres = lower_function(f, idx)
@@ -58,10 +67,11 @@ module Beambc
       locs = @locals.map { |n, a| "{#{cstr(bf.atom_name(n))}, #{a}}" }
       head << "static const BcLocal #{@p}locals[] = {#{locs.empty? ? '{0, 0}' : locs.join(', ')}};"
       head << "static ErtsCodePtr #{@p}loc[#{[@locals.size, 1].max}];"
-      head << "static BcFn const #{@p}dummy_fn = 0;"
+      head << "static unsigned char #{@p}att[#{[bf.functions.size, 1].max}];"
+      head << "static const ErtsCodeMFA *#{@p}mfa[#{[bf.functions.size, 1].max}];"
       # forward declarations of the entries and resume functions
       decl = funcs.flat_map do |idx, _f, nres|
-        ["static Eterm #{@p}e#{idx}(Process *, Eterm *, ErtsCodePtr);"] + (1..nres).map { |k| "static Eterm #{@p}e#{idx}_r#{k}(Process *, Eterm *, ErtsCodePtr);" }
+        ["static Eterm #{@p}f#{idx}(Process *, Eterm *, int, int);", "static Eterm #{@p}e#{idx}(Process *, Eterm *, ErtsCodePtr);"] + (1..nres).map { |k| "static Eterm #{@p}e#{idx}_r#{k}(Process *, Eterm *, ErtsCodePtr);" }
       end
       funcs.each { |idx, _f, nres| decl << "static BeamInstr *#{@p}sa#{idx}[#{nres + 1}];" }
       tail = []
@@ -72,9 +82,9 @@ module Beambc
       end
       tail << "static BcFunc #{@p}funcs[] = {"
       funcs.each do |idx, f, nres|
-        tail << "    {#{cstr(bf.atom_name(f[:name]))}, #{f[:arity]}, #{@p}e#{idx}, #{nres + 1}, #{@p}sf#{idx}, #{@p}sa#{idx}},"
+        tail << "    {#{cstr(bf.atom_name(f[:name]))}, #{f[:arity]}, #{@p}e#{idx}, #{nres + 1}, #{@p}sf#{idx}, #{@p}sa#{idx}, &#{@p}att[#{idx}], &#{@p}mfa[#{idx}]},"
       end
-      tail << "    {0, 0, 0, 0, 0, 0}};"
+      tail << "    {0, 0, 0, 0, 0, 0, 0, 0}};"
       tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
       (head + decl + out + tail).join("\n") + "\n"
     end
@@ -138,27 +148,29 @@ module Beambc
       @idx = idx
       @nres = 0
       @fn = f
+      @self = idx
       body = []
       f[:code].each { |_op, name, ops| body.concat(instruction(name, ops)) }
       used_labels = {}
       body.each { |l| l.scan(/goto L(\d+);/) { |(n)| used_labels[n.to_i] = true } }
       header = []
-      header << "static Eterm #{@p}f#{idx}(Process *c_p, Eterm *reg, int entry)"
+      header << "static Eterm #{@p}f#{idx}(Process *c_p, Eterm *reg, int entry, int depth)"
       header << "{"
       header << "    Eterm *E = c_p->stop;"
       header << "    switch (entry) {"
       header << "    case 0: break;"
       (1..@nres).each { |k| header << "    case #{k}: goto R#{k};" }
       header << "    }"
+      header << "START:;"
       lines = body.reject { |l| (m = l.match(/\AL(\d+):;\z/)) && !used_labels[m[1].to_i] }
       fi = f[:info_label]
       code = header + lines
       # the function_clause exit: the func_info label (no clause matched; the arguments are still in x0..x(arity-1))
-      code << "L#{fi}:; c_p->freason = EXC_FUNCTION_CLAUSE; BC_MARK(E, #{errstub}); c_p->stop = E; return THE_NON_VALUE;" if used_labels[fi]
+      code << "L#{fi}:; c_p->freason = EXC_FUNCTION_CLAUSE; c_p->current = #{@p}mfa[#{idx}]; BC_MARK(E, #{errstub}); c_p->stop = E; return THE_NON_VALUE;" if used_labels[fi]
       code << "    c_p->freason = EXC_FUNCTION_CLAUSE; BC_MARK(E, #{errstub}); c_p->stop = E; return THE_NON_VALUE; /* fell off the end */"
       code << "}"
-      code << "static Eterm #{@p}e#{idx}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, 0); }"
-      (1..@nres).each { |k| code << "static Eterm #{@p}e#{idx}_r#{k}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, #{k}); }" }
+      code << "static Eterm #{@p}e#{idx}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, 0, 0); }"
+      (1..@nres).each { |k| code << "static Eterm #{@p}e#{idx}_r#{k}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, #{k}, 0); }" }
       [code.join("\n"), @nres]
     end
 
@@ -170,6 +182,33 @@ module Beambc
 
     def trap(addr, arity)
       "{ c_p->stop = E; c_p->i = (ErtsCodePtr) (#{addr}); c_p->arity = #{arity}; c_p->freason = TRAP; return THE_NON_VALUE; }"
+    end
+
+    # A call to a function of this module that is lowered is a C call while the C stack is shallow and reductions last; the
+    # return address is stored first, as for the trap, so that an exception, a GC or a trap in the callee sees the same stack
+    # the emulator would. A callee that returns a value is completed here as the emulator's return would (the slot is NIL again).
+    def direct_target(l)
+      entry = @fn_by_entry[lbl(l)] or return nil
+      i, = entry
+      @lowered[i] ? i : nil
+    end
+
+    def direct_call(l, arity, k)
+      gi = direct_target(l) or return ["E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];"]
+      ["E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];",
+       "if (depth < BC_MAX_DEPTH && c_p->fcalls > 0 && #{@p}att[#{gi}]) {",
+       "  Eterm r; c_p->fcalls--; c_p->stop = E; r = #{@p}f#{gi}(c_p, reg, 0, depth + 1);",
+       "  if (is_non_value(r)) return r;",
+       "  reg[0] = r; E = c_p->stop; E[0] = NIL; goto R#{k}; }"]
+    end
+
+    def direct_tail(l, arity)
+      gi = direct_target(l) or return []
+      if gi == @self
+        ["if (c_p->fcalls > 0) { c_p->fcalls--; goto START; }"]
+      else
+        ["if (depth < BC_MAX_DEPTH && c_p->fcalls > 0 && #{@p}att[#{gi}]) { c_p->fcalls--; c_p->stop = E; return #{@p}f#{gi}(c_p, reg, 0, depth + 1); }"]
+      end
     end
 
     def resume_point
@@ -201,13 +240,13 @@ module Beambc
       # calls: every call is a trap to the emulator; a non-tail call returns to a stub that calls the resume point
       when "call"
         k = resume_point
-        ["E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];", trap(local_target(ops[1]), num(ops[0])), "R#{k}:;"]
+        direct_call(ops[1], num(ops[0]), k) + [trap(local_target(ops[1]), num(ops[0])), "R#{k}:;"]
       when "call_ext"
         k = resume_point
         ["E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];", trap(ext_target(ops[1]), num(ops[0])), "R#{k}:;"]
-      when "call_only" then [trap(local_target(ops[1]), num(ops[0]))]
+      when "call_only" then direct_tail(ops[1], num(ops[0])) + [trap(local_target(ops[1]), num(ops[0]))]
       when "call_ext_only" then [trap(ext_target(ops[1]), num(ops[0]))]
-      when "call_last" then ["E += #{num(ops[2]) + 1};", trap(local_target(ops[1]), num(ops[0]))]
+      when "call_last" then ["E += #{num(ops[2]) + 1};"] + direct_tail(ops[1], num(ops[0])) + [trap(local_target(ops[1]), num(ops[0]))]
       when "call_ext_last" then ["E += #{num(ops[2]) + 1};", trap(ext_target(ops[1]), num(ops[0]))]
 
       # the stack frame and the heap

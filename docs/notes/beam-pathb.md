@@ -2,7 +2,8 @@
 
 Status: **started.** The reader (M1) is done and tested; the first slice of the lowering (M2) runs: a module of 13 functions
 is lowered to C, attached to the loaded module in a patched erts and gives the interpreter's results, errors included
-("M2 results"). It is slower than the interpreter yet (every call still goes through the emulator), takes only a subset of
+("M2 results"). It beats the interpreter on `fib` and is level on list building, loses on deep non-tail recursion (direct calls between lowered
+functions, a trap to the emulator every 64 levels), takes only a subset of
 the instructions (no literals, funs, `try`, `receive`, binaries, maps, floats), and is not wired into the driver. The
 statements about erts below were read from OTP-29.2's source, or checked by the M0 spike (`tools/beambc/spike/`, not built
 by the repo's build or CI) and the M2 runs, or are marked unchecked. The repo has no `./nfcxx prog.erl` yet.
@@ -317,13 +318,18 @@ instruction set is covered and the macros have a table.
   with the interpreter's: values, error classes and reasons, 100,000-deep recursion. 13 attached, 0 skipped, 0 mismatches.
   It needs a prepared tree (`scripts/beambc-erts.sh`, which has not been run from an empty `build/` yet; the test ran against
   the scratch tree of M0).
-- **Speed.** The slice is slower than the interpreter. One machine, `+S 1:1`, the nfcc-built erts, three runs each:
-  `fib(32)` 69 ms interpreted, 82 to 85 ms lowered; summing a 2,000,000-element list 190 against 225 to 240 ms; reversing
-  it 12 to 14 against 18 to 21 ms. A lowered call costs a trap to the emulator and an entry through `call_bif`, which the
-  interpreter's own call does not. What the slice is for is the structure: all state is in the places erts keeps it, so the
-  next steps, each with a measurement, are direct calls between lowered functions (no trap while the callee is lowered and
-  the C stack depth is bounded, a trap otherwise), x registers in C locals between calls, and the `Type` chunk's argument
-  types to drop tests.
+- **Speed.** One machine, `+S 1:1`, the nfcc-built erts for both columns, three runs each. First version, every call a trap
+  to the emulator: `fib(32)` 69 ms interpreted, 82 to 85 ms lowered; summing a 2,000,000-element list 190 against 225 to
+  240 ms; reversing it 12 to 14 against 18 to 21 ms (the entry through `call_bif` and the return through a stub cost more than
+  the interpreter's own call). With direct C calls between the lowered functions of a module (`depth < BC_MAX_DEPTH` = 64, a
+  reduction left, the callee attached; otherwise the trap, which returns the C stack to the emulator's loop, so a
+  100,000-deep recursion still runs on the process stack; the return address is stored first so a trap, a GC or an
+  exception in the callee sees the stack the emulator would, and a self tail call is a `goto`): `fib(32)` 38 to 39 ms against
+  67 to 71 (1.8 times faster), the 2,000,000-element `rev` 11 against 11 to 13, the non-tail `sum` 224 to 230 against 182 to
+  196 (slower: one level in 64 still traps). The gcc-built interpreter did `fib(32)` in 45 ms in the same session
+  (`bench.erl` of M0, another run), so the lowered code built by nfcc is a little faster than the gcc-built interpreter on
+  this function, not a comparison to lean on. Next: x registers in C locals between calls, small-integer loops without the
+  tag round trip, the `Type` chunk's argument types to drop tests, cross-module direct calls.
 - **Left out on purpose.** Stubs live in the function's old code, so a function too small for them stays interpreted (the loader
   pads only NIF candidates; the padding patch of M0 is not written), and the attach is explicit, not on module load.
 
