@@ -631,6 +631,9 @@ static void keep_alive(const void *p) { __asm__ volatile("" : : "g"(p) : "memory
 #error "MRBBC_POOL_GRAN other than 16 is for the conservative collector's pool"
 #endif
 
+/* the bytes of a malloc'd block before its cells or its header (MRBBC_NARROW_HDR, mrbrt_internal.h) */
+#define HDR_LEAD (MRBBC_NARROW_HDR ? 4u : 0u)
+
 /* the object's payload bytes, and the bytes it counts for the collection's threshold (MRBBC_NARROW_HDR: what its cell or
  * block holds, plus the buffers a String, Array or Hash owns) */
 #if MRBBC_NARROW_HDR
@@ -849,9 +852,6 @@ static PoolChunk *pool_chunk_of(uintptr_t p) {
   size_t i = pool_chunk_upper(p);
   return i != 0 && p - pool_chunks[i - 1].base < POOL_CHUNK ? &pool_chunks[i - 1] : NULL;
 }
-
-/* the bytes of a malloc'd block before its cells or its header (MRBBC_NARROW_HDR, mrbrt_internal.h) */
-#define HDR_LEAD (MRBBC_NARROW_HDR ? 4u : 0u)
 
 static int pool_chunk_add(const char *chunk) {
   size_t i;
