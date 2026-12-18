@@ -8,7 +8,9 @@ translated (static), so the standard library code the program reaches runs throu
 
 Run `scripts/setup-mrustc.sh` to build Rust 1.90.0. Setup replays the changes from
 `take-cheeze/mrustc` at `6c360afd` on `thepowersgang/mrustc` at `a183c7b4`. It then applies the inline metadata and
-field layout changes through `faadb37e` and the local `scripts/mrustc-inline.patch`. It verifies the
+field layout changes through `faadb37e`, followed by `scripts/mrustc-inline.patch` and
+`scripts/mrustc-reader.patch`. The reader takes single bytes directly from its current block
+and uses the existing checked refill path on a block boundary. Setup verifies the
 resulting Git tree before checkout. This keeps the fork's scope markers for borrow checking and adds support
 for bounds such as `Iterator<Item = impl AsRef<[u8]>>`. The compiler and library must be rebuilt
 together because upstream changed how it serializes MIR string literals. To use another build, set

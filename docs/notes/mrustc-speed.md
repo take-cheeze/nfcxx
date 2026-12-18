@@ -174,3 +174,19 @@ default linker. The new driver picked LLD 21.1.8. Times are medians in ms.
 All checksums agreed. The integer median rose about 5% with overlapping
 trial times. Fresh and edited builds remain much slower than either peer.
 The repeat measurement includes relinking and benefits from the linker change.
+
+## Fresh frontend measurements
+
+Save a copy of the previous mrustc binary before rebuilding. When both versions
+accept the same library format, use the same `MRUSTC_STD` for both.
+
+```sh
+python3 tests/mrustc/compare-frontend.py --baseline /path/to/previous/mrustc
+```
+
+Each invocation starts a new compiler process with `-O`. The runner discards
+one warmup pair, alternates order, and compares the complete MIR after each
+pair. The measurement ends before Ruby translation, SSA construction and linking.
+On the Ryzen AI Max+ 395, the single-byte metadata reader reduced the median
+for `speed.rs` from 755.9 to 694.0 ms over seven pairs against the previous
+tree `7d1d6f60`. The compiler binaries shared the same Rust 1.90 library files.
