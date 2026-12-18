@@ -13,6 +13,7 @@ calls() ->
      {other, [1 bsl 58]}, {call, [1 bsl 59]}, {other, [-(1 bsl 59)]},
      {g1, [[5, 6, 7]]}, {g1, [x]}, {g2, [{a, b, c}]}, {g4, [1000]}, {g4, [-17]}, {g4, [1 bsl 62]}, {g4, [123456789012345678901234567890]},
      {g5, [#{}]}, {g5, [1.5]}, {g5, [3]}, {g5, [self()]}, {g5, [a]}, {g6, []}, {g7, [1, 2]}, {g7, [3.5, 2]},
+     {l1, []}, {l2, ["abc"]}, {l2, [<<"x">>]}, {l2, [1.5]}, {l2, [100000000000000000000]}, {l2, [{k, v}]}, {l2, [#{a => 1}]}, {l2, [zz]}, {l3, []},
      %% errors: the class and the reason must match
      {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}].
 
@@ -27,5 +28,11 @@ main() ->
     After = run(Calls),
     Bad = [{C, B, A} || {C, B, A} <- lists:zip3(Calls, Before, After), B =/= A],
     [io:format("MISMATCH ~p: interpreted ~p, lowered ~p~n", [C, B, A]) || {C, B, A} <- Bad],
+    %% literals must survive collections: keep them live across forced garbage collections, fullsweep too
+    Lits = [lw:l3() || _ <- lists:seq(1, 200)],
+    [begin erlang:garbage_collect(), _ = lists:seq(1, 2000) end || _ <- lists:seq(1, 20)],
+    erlang:garbage_collect(self(), [{type, major}]),
+    LitsOk = lists:all(fun(L) -> L =:= hd(Lits) end, Lits) andalso hd(Lits) =:= lw:l3(),
+    LitsOk orelse io:format("MISMATCH: literals changed across garbage collections~n"),
     io:format("attached ~p, skipped ~p, ~p calls, ~p mismatches~n", [Attached, Skipped, length(Calls), length(Bad)]),
-    halt(case {Bad, Attached > 0} of {[], true} -> 0; _ -> 1 end).
+    halt(case {Bad, Attached > 0, LitsOk} of {[], true, true} -> 0; _ -> 1 end).

@@ -1,6 +1,8 @@
 /* beambc runtime glue: attaching lowered functions to loaded modules (erts_debug:beambc_attach/1). Scratch-free: this is
  * the runtime of docs/notes/beam-pathb.md; it is compiled into erts with the patch next to it (otp-29.2.patch). */
 #include "beambc_rt.h"
+#include "external.h"
+#include "erl_message.h"
 
 #define BC_STUB_WORDS 5   /* [mfa x3] [call_bif] [function pointer] */
 
@@ -18,6 +20,61 @@ static const ErtsCodeInfo *bc_find(const BeamCodeHeader *h, Eterm f, unsigned ar
 static Eterm bc_atom(const char *s)
 {
     return erts_atom_put((const byte *) s, sys_strlen(s), ERTS_ATOM_ENC_UTF8, 1);
+}
+
+/* The module's literals again, from the external term format kept in the generated code, into a literal area of our own (the
+ * loader's is not indexed by literal number once the code is loaded). The terms are literal-tagged as the loader's are, so the
+ * garbage collector leaves them where they are. The area is not released: a module with lowered code is not purged. */
+static void bc_literals(BcModule *m)
+{
+    unsigned i;
+    Uint total = 0;
+    ErlHeapFragment **frags;
+    ErtsLiteralArea *area;
+    Eterm *ptr;
+    ErlOffHeap oh;
+
+    if (m->nlits == 0)
+        return;
+    frags = erts_alloc(ERTS_ALC_T_TMP, m->nlits * sizeof(*frags));
+    for (i = 0; i < m->nlits; i++) {
+        const byte *p = m->lits[i].data;
+        Sint sz = erts_decode_ext_size(p, m->lits[i].size);
+        ErtsHeapFactory factory;
+
+        frags[i] = NULL;
+        if (sz > 0) {
+            ErlHeapFragment *bp = (ErlHeapFragment *) ERTS_HEAP_ALLOC(ERTS_ALC_T_PREPARED_CODE, ERTS_HEAP_FRAG_SIZE(sz));
+            ERTS_INIT_HEAP_FRAG(bp, sz, sz);
+            erts_factory_heap_frag_init(&factory, bp);
+            factory.alloc_type = ERTS_ALC_T_PREPARED_CODE;
+            m->lit[i] = erts_decode_ext(&factory, &p, 0);
+            erts_factory_close(&factory);
+            total += erts_used_frag_sz(factory.heap_frags);
+            frags[i] = factory.heap_frags;
+        } else {
+            erts_factory_dummy_init(&factory);
+            m->lit[i] = erts_decode_ext(&factory, &p, 0);
+        }
+    }
+    area = erts_alloc(ERTS_ALC_T_LITERAL, ERTS_LITERAL_AREA_ALLOC_SIZE(total));
+    ptr = &area->start[0];
+    area->end = ptr + total;
+    ERTS_INIT_OFF_HEAP(&oh);
+    for (i = 0; i < m->nlits; i++) {
+        ErlHeapFragment *bp = frags[i];
+        if (!bp)
+            continue;
+        erts_move_multi_frags(&ptr, &oh, bp, &m->lit[i], 1, 1);
+        while (bp != NULL) {
+            ErlHeapFragment *next = bp->next;
+            erts_cleanup_offheap(&bp->off_heap);
+            ERTS_HEAP_FREE(ERTS_ALC_T_PREPARED_CODE, (void *) bp, ERTS_HEAP_FRAG_SIZE(bp->size));
+            bp = next;
+        }
+    }
+    area->off_heap = oh.first;
+    erts_free(ERTS_ALC_T_TMP, frags);
 }
 
 /* erts_debug:beambc_attach(Module) -> {Attached, Skipped} | undefined (no lowered code for it) */
@@ -44,6 +101,7 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
 
     for (i = 1; i <= m->natoms; i++)
         m->atoms[i] = bc_atom(m->atom_names[i - 1]);
+    bc_literals(m);
     for (i = 0; i < m->nimports; i++) {
         m->imp[i] = erts_export_put(bc_atom(m->imports[i].module), bc_atom(m->imports[i].function), m->imports[i].arity);
         m->bif[i] = m->imp[i]->bif_number >= 0 ? bif_table[m->imp[i]->bif_number].impl : NULL;

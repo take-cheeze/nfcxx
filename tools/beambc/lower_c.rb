@@ -68,6 +68,10 @@ module Beambc
       locs = @locals.map { |n, a| "{#{cstr(bf.atom_name(n))}, #{a}}" }
       head << "static const BcLocal #{@p}locals[] = {#{locs.empty? ? '{0, 0}' : locs.join(', ')}};"
       head << "static ErtsCodePtr #{@p}loc[#{[@locals.size, 1].max}];"
+      lits = bf.literals.each_with_index.map { |bytes, i| "static const unsigned char #{@p}lit#{i}[] = {#{bytes.bytes.join(',')}};" }
+      head.concat(lits)
+      head << "static const BcLit #{@p}lits[] = {#{bf.literals.empty? ? '{0, 0}' : bf.literals.each_with_index.map { |b, i| "{#{@p}lit#{i}, #{b.bytesize}}" }.join(', ')}};"
+      head << "static Eterm #{@p}lit[#{[bf.literals.size, 1].max}];"
       head << "static unsigned char #{@p}att[#{[bf.functions.size, 1].max}];"
       head << "static const ErtsCodeMFA *#{@p}mfa[#{[bf.functions.size, 1].max}];"
       # forward declarations of the entries and resume functions
@@ -86,7 +90,7 @@ module Beambc
         tail << "    {#{cstr(bf.atom_name(f[:name]))}, #{f[:arity]}, #{@p}e#{idx}, #{nres + 1}, #{@p}sf#{idx}, #{@p}sa#{idx}, &#{@p}att[#{idx}], &#{@p}mfa[#{idx}]},"
       end
       tail << "    {0, 0, 0, 0, 0, 0, 0, 0}};"
-      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
+      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{bf.literals.size}, #{@p}lits, #{@p}lit, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
       (head + decl + out + tail).join("\n") + "\n"
     end
 
@@ -107,6 +111,7 @@ module Beambc
       when :x, :xt then "reg[#{o[1]}]"
       when :y, :yt then "E[#{o[1] + 1}]"
       when :a then o[1].zero? ? "NIL" : "#{@p}atoms[#{o[1]}]"
+      when :lit then "#{@p}lit[#{o[1]}]"
       when :i
         raise Unsupported, "integer #{o[1]} is not a small" unless o[1].between?(SMALL_MIN, SMALL_MAX)
 
@@ -316,7 +321,7 @@ module Beambc
       when "select_val"
         pairs = ops[2][1].each_slice(2).to_a
         l = ["{ Eterm v = #{val(ops[0])};"]
-        pairs.each { |v, f| l << "  if (v == #{val(v)}) #{fail_to(f)}" }
+        pairs.each { |v, f| l << (v[0] == :lit ? "  if (EQ(v, #{val(v)})) #{fail_to(f)}" : "  if (v == #{val(v)}) #{fail_to(f)}") }
         l << "  #{fail_to(ops[1])} }"
         l
       when "select_tuple_arity"

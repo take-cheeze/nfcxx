@@ -25,6 +25,7 @@ typedef Eterm (*BcFn)(Process *c_p, Eterm *reg, ErtsCodePtr I);
 
 typedef struct { const char *module, *function; unsigned arity; } BcImport;
 typedef struct { const char *function; unsigned arity; } BcLocal;
+typedef struct { const unsigned char *data; unsigned size; } BcLit;   /* a literal of the module, in external term format */
 
 typedef struct {
     const char *name;
@@ -45,6 +46,7 @@ typedef struct {
     const char *module;
     unsigned natoms;  const char *const *atom_names;  Eterm *atoms;   /* BEAM atom index i is atoms[i] (0 is unused: nil) */
     unsigned nimports; const BcImport *imports;       Export **imp;  ErtsBifFunc *bif;   /* bif[i]: the C function if import i is a BIF */
+    unsigned nlits;    const BcLit *lits;         Eterm *lit;   /* the literals, decoded by bc_attach into a literal area of their own */
     unsigned nlocals;  const BcLocal *locals;         ErtsCodePtr *loc;
     unsigned nfuncs;   BcFunc *funcs;
 } BcModule;
