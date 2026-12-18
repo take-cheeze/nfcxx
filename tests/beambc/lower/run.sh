@@ -5,6 +5,9 @@
 #   BEAMBC_OTP=dir   an OTP-29.2 source tree built with --disable-jit (and installed to $BEAMBC_OTP/../inst, or BEAMBC_INST), with
 #                    tools/beambc/runtime/otp-29.2.patch applied and the runtime sources copied in: scripts/beambc-erts.sh does it
 #   CC=...           the compiler for the generated C and for erts (default: nfcc of this repository)
+#   BEAMBC_BIG=1     instead of lw and lists: lower the whole compiler and stdlib applications (157 modules, 50 MB of C, about 25
+#                    minutes to build) and compile OTP's own stdlib, kernel and compiler sources with them, interpreted and lowered
+#                    (compile_check.erl); the .beam files must be equal. BEAMBC_SRC=dir names the OTP source tree (default: $BEAMBC_OTP)
 # Skips (exit 77) without a prepared tree.
 set -u
 cd "$(dirname "$0")/../../.."
@@ -16,10 +19,22 @@ cc=${CC:-$root/nfcc}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 export PATH=$inst/bin:$PATH
 
+if [ "${BEAMBC_BIG:-}" = 1 ]; then
+  lib=$(echo "$inst"/lib/erlang/lib)
+  cp tests/beambc/lower/compile_check.erl "$tmp/" && (cd "$tmp" && erlc compile_check.erl) || exit 1
+  ruby tools/beambc/beambc.rb --lower-split "$otp/erts/emulator/beam" 8 "$lib"/compiler-*/ebin/*.beam "$lib"/stdlib-*/ebin/*.beam 2> "$tmp/lower.log"
+  cp tools/beambc/runtime/beambc_rt.c tools/beambc/runtime/beambc_rt.h "$otp/erts/emulator/beam/"
+  ( cd "$otp" && ERL_TOP=$PWD make -j"$(nproc)" emulator CC="$cc" EMU_CC="$cc" > "$tmp/build.log" 2>&1 ) || { echo "FAIL: erts build"; tail -5 "$tmp/build.log"; exit 1; }
+  cp "$otp/bin/"*/beam.smp "$(echo "$inst"/lib/erlang/erts-*)/bin/beam.smp"
+  (cd "$tmp" && erl -noshell -pa . -eval "compile_check:main([\"${BEAMBC_SRC:-$otp}\"])."); rc=$?
+  [ $rc = 0 ] && echo "ok   the lowered compiler's output equals the interpreter's" || echo "FAIL (status $rc)"
+  exit $rc
+fi
+
 cp tests/beambc/lower/lw.erl tests/beambc/lower/check.erl tests/beambc/lower/lists_check.erl "$tmp/" && (cd "$tmp" && erlc lw.erl check.erl lists_check.erl) || exit 1
 lists_beam=$(echo "$inst"/lib/erlang/lib/stdlib-*/ebin/lists.beam)
-ruby tools/beambc/beambc.rb --lower "$tmp/beambc_modules.c" "$tmp/lw.beam" "$lists_beam" 2> "$tmp/lower.log"
-cp "$tmp/beambc_modules.c" tools/beambc/runtime/beambc_rt.c tools/beambc/runtime/beambc_rt.h "$otp/erts/emulator/beam/"
+ruby tools/beambc/beambc.rb --lower-split "$otp/erts/emulator/beam" 8 "$tmp/lw.beam" "$lists_beam" 2> "$tmp/lower.log"
+cp tools/beambc/runtime/beambc_rt.c tools/beambc/runtime/beambc_rt.h "$otp/erts/emulator/beam/"
 ( cd "$otp" && ERL_TOP=$PWD make -j"$(nproc)" emulator CC="$cc" EMU_CC="$cc" > "$tmp/build.log" 2>&1 ) || { echo "FAIL: erts build"; tail -5 "$tmp/build.log"; exit 1; }
 erts=$(echo "$inst"/lib/erlang/erts-*)
 cp "$otp/bin/"*/beam.smp "$erts/bin/beam.smp"

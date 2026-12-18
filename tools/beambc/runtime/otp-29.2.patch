@@ -1,11 +1,19 @@
 --- a/erts/emulator/Makefile.in
 +++ b/erts/emulator/Makefile.in
-@@ -1104,6 +1104,8 @@
+@@ -1104,6 +1104,16 @@
      $(OBJDIR)/beam_common.o \
      $(OBJDIR)/beam_bif_load.o \
      $(OBJDIR)/beam_bp.o \
 +    $(OBJDIR)/beambc_rt.o \
 +    $(OBJDIR)/beambc_modules.o \
++    $(OBJDIR)/beambc_m0.o \
++    $(OBJDIR)/beambc_m1.o \
++    $(OBJDIR)/beambc_m2.o \
++    $(OBJDIR)/beambc_m3.o \
++    $(OBJDIR)/beambc_m4.o \
++    $(OBJDIR)/beambc_m5.o \
++    $(OBJDIR)/beambc_m6.o \
++    $(OBJDIR)/beambc_m7.o \
      $(OBJDIR)/beam_catches.o \
      $(OBJDIR)/beam_debug.o \
      $(OBJDIR)/beam_load.o \

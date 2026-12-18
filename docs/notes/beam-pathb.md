@@ -365,6 +365,28 @@ instruction set is covered and the macros have a table.
   (`bench.erl` of M0, another run), so the lowered code built by nfcc is a little faster than the gcc-built interpreter on
   this function, not a comparison to lean on. Next: x registers in C locals between calls, small-integer loops without the
   tag round trip, the `Type` chunk's argument types to drop tests, cross-module direct calls.
+- **The compiler compiles OTP.** `BEAMBC_BIG=1 tests/beambc/lower/run.sh` lowers the whole `compiler` and `stdlib` applications (157
+  modules, 50 MB of C in 8 files that nfcc compiles in parallel, about 25 minutes to build), attaches all of them (14,826
+  functions; 159 are left to the interpreter or are BIFs), and compiles the 261 sources of OTP's stdlib, kernel and compiler
+  (`compile_check.erl`) twice interpreted and twice lowered in one VM. The `.beam` files are equal byte for byte (0 of 261 differ,
+  one source does not compile in either run for want of an include path). Two bugs only a program this size found, both fixed,
+  both with a test in `lw.erl`: map instructions with a key or value in a `y` register (erts's `y(N)` is `E[N]`, the loader's
+  register index counts the continuation-pointer word: the lowering passed `N`, and `maps:merge_with` stored a value under the
+  key `[]`), and a function that registered catch handlers and was then left to the interpreter (a `receive`) left rows in the
+  module's catch table, so the later handlers got the wrong tags and a stack word of 0 aborted `handle_error`.
+  Times, one machine, 261 sources, one VM, two runs each:
+
+  | erts | interpreted | lowered |
+  | --- | --- | --- |
+  | everything built by nfcc | 195 s, 208 s | 111 s, 109 s (1.8 times faster) |
+  | emulator built by gcc, lowered code by nfcc | 73 s, 79 s | 77 s, 77 s (no gain) |
+  | gcc interpreter alone (no lowering in that binary) | 77 s | |
+
+  So against the interpreter erts really ships, the lowered code is at parity on this workload, not faster: the 1.8 times is
+  the nfcc-built interpreter being slow. Where the time goes is the next thing to find (`BEAMBC_RANGE=lo-hi` attaches a slice of
+  each module's functions, `bc_dump()` prints a process's stack from gdb). The suspects, in the order I would test them: every
+  call to a BIF or to another module is a trap to the emulator (only calls inside a module are direct), x registers always live in
+  memory, and each lowered function re-enters through `call_bif` after any trap.
 - **Padding.** Stubs live in the function's own code, and the loader pads only NIF candidates, so `otp-29.2.patch` also makes the
   loader (`emu_load.c`, `predicates.tab`) ask the glue (`bc_min_words`) how many words a function with lowered code needs (2 for
   the entry and 5 per stub) and pad to that. With it no function of the test module is skipped (3 were). The attach is still
