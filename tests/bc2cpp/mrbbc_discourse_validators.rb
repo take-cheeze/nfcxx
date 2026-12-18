@@ -24,7 +24,8 @@ upstream = File.join(fixtures, 'upstream')
 manifest = JSON.parse(File.read(File.join(upstream, 'manifest.json')))
 raise 'Discourse fixture pin is stale' unless manifest.fetch('pin') == File.read(File.join(root, 'worlds/discourse/PIN')).strip
 
-names = manifest.fetch('files').keys.grep(%r{\Avalidators/}).sort
+# (email_address_validator.rb is compiled by mrbbc_discourse_rt.rb, with its Mail stand-in)
+names = manifest.fetch('files').keys.grep(%r{\Avalidators/}).reject { |n| n == 'validators/email_address_validator.rb' }.sort
 raise "expected 30 validators, the manifest has #{names.size}" unless names.size == 30
 
 files = names.map do |name|
