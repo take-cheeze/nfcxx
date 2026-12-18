@@ -809,9 +809,12 @@ def optimize_ssa_function(form)
   reform(PathbEgraph.render_form(out))
 end
 
-fns = ssa_forms.select { |f| head(f) == "ssa-function" }.flat_map do |form|
-  no_opt ? reform(form) : optimize_ssa_function(form)
+def optimize_ssa_functions(forms)
+  forms.flat_map { |form| optimize_ssa_function(form) }
 end
+
+functions = ssa_forms.select { |f| head(f) == "ssa-function" }
+fns = no_opt ? functions.flat_map { |form| reform(form) } : optimize_ssa_functions(functions)
 phase_lap("egraph")
 unless no_prune
   # The reachable set again, from the optimized functions: the e-graph pass and the SSA simplifier fold constant branches, so a

@@ -14,6 +14,21 @@ for bounds such as `Iterator<Item = impl AsRef<[u8]>>`. The compiler and library
 together because upstream changed how it serializes MIR string literals. To use another build, set
 `MRUSTC` to its compiler and `MRUSTC_STD` to its matching `output-1.90.0` directory.
 
+### Native SSA helper
+
+After QBE setup, run `bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-ssa-build`
+to compile the SSA stage through mrbbc, Path B and QBE. The driver uses the executable when its
+stamp is fresh and the IR fits `NFCXX_SSA_BUILD_MRBBC_MAX` (default 1 MiB). It falls back to
+Ruby if the helper is missing, stale or fails. Set `NFCXX_PATHB_SSA_BUILD_BACKEND=ruby` to
+compare against Ruby or `mrbbc` to require the executable regardless of size. Builds with
+active per-function cache hooks always use Ruby for SSA. The MIR translator continues to
+use Ruby's bytecode cache in either mode.
+
+For IR larger than 1 MiB, the Ruby SSA driver can distribute function optimization
+across up to four processes on systems with fork. Set `NFCXX_SSA_JOBS=1` for serial
+execution or choose a different process limit. Cached functions bypass optimization.
+The parent retains module order and handles pruning, layout and QBE emission.
+
 ### Iterator loops
 
 After monomorphisation the inliner considers small functions with up to 20 blocks and a budget of
@@ -55,10 +70,20 @@ The remaining complete words use aligned stores instead of a memset call.
 When a record copied from a distinct local starts at byte eight, only the complete words it
 overwrites can skip clearing. Partial words and unused variant space still get cleared.
 
-Within a block, the lowerer tracks upper bounds on unsigned integers through
+The lowerer tracks upper bounds on unsigned integers through
 constant masks, remainders, right shifts, casts and copies. It can replace
 a comparison proven true or omit a mask that preserves all possible bits.
-An indirect write or block boundary ends the proof.
+A direct comparison can tighten the bound on its true edge. At joins,
+only facts present on every incoming edge survive, using the largest upper
+bound. Unseen predecessors, calls and indirect writes end the proof.
+
+For a little-endian transmute to a private byte array, an upper bound can
+prove that high bytes are zero. The defining block must dominate all reads,
+and each read must have a constant index. Consecutive wrapping products
+can then combine modulo the accumulator width when the intervening XOR,
+addition or subtraction uses zero and no intermediate value escapes.
+Run `ruby tests/mrustc/check-bounds.rb` and `ruby tests/mrustc/check-bytes.rb`
+to exercise these rules and their fallbacks.
 
 In functions of up to 16 blocks, an entry load from a shared reference to an
 integer-only record can replace later reads of the same field. The pass
@@ -100,6 +125,27 @@ references directly. This requires a local, unescaped environment and
 read-only capture projections. The pointee loads remain inside the closure.
 Run `ruby tests/mrustc/check-captures.rb` to check the split and its fallbacks.
 
+If a caller immediately matches the result of a private specialization,
+the lowerer may inline its control flow. Each return must construct a
+known variant. After the original cleanup, the constructor can jump to
+its matching arm. Parameters can be scalars, shared references or
+single-field records holding a shared reference. The private specialization
+is limited to 64 blocks and 24 KiB of MIR.
+
+The consumer may itself return a drop-free enum through a shared return
+block. When two constructors feed that block and the caller immediately
+switches on the result, the lowerer can inline one such wrapper per caller
+(up to 96 blocks and 32 KiB). It keeps flag updates and reference drops
+when threading enum moves. Run `ruby tests/mrustc/check-inline.rb` and
+`ruby tests/mrustc/check-scalarize.rb` to check the control-flow mapping.
+
+For unconditional record cleanup, the lowerer can call a destructor and
+its field destructors directly in the order recorded by the compiler.
+Expansion stops after three layers and falls back to the original glue
+above four calls. Conditional field drops, enum glue and unrecognized
+bodies keep their original calls. Run `ruby tests/mrustc/check-drops.rb`
+to check ordering and fallbacks.
+
 The byte-loop pass matches the pinned library's inlined slice iterator, including
 its end pointer, unit stride and nonescaping temporaries. For a local array of
 two to eight bytes and a short loop body ending in a call, it emits one copy per
@@ -120,10 +166,42 @@ single-element path, so allocation sizes and growth points stay unchanged.
 A switch immediately following a known enum move can jump to the selected arm.
 Branches on a freshly negated boolean can swap successors while keeping the
 assignment for later uses. For nonzero `u64` and 64-bit `usize` trailing-zero
-counts, the lowerer isolates the low bit and indexes a 64-byte de Bruijn table.
-When a count is cast to `usize` and divided by eight, a separate table returns
+counts, the driver probes the selected amd64 QBE for the nonzero bit scan
+extension in `scripts/qbe-amd64.patch`. Rebuild with `scripts/setup-qbe.sh` to
+enable it. Older backends and other targets isolate the low bit and index
+a 64-byte de Bruijn table.
+In this fallback, when a count is cast to `usize` and divided by eight, a separate table returns
 the byte index directly. This requires single-use temporaries and a single
 predecessor for the division. The zero-inclusive intrinsic keeps its original lowering.
+
+Passing `-O` to `scripts/mrustc-monomir.sh` enables the existing QBE vectorizer
+(`-V`). In read-only loops an indexed address may use a global symbol
+directly, including after inlining. Floating-point reassociation stays off
+for Rust. For a slice of u32 values combined with an invariant key by XOR,
+OR or AND and then masked and summed into u64, the translator can accumulate
+256 elements in u32 before widening. This requires a constant mask at most
+0xffffff so even the largest subtotal fits. The original loop handles the tail.
+
+On amd64 SysV the straight-line pass recognizes two integer
+patterns inside blocks with arbitrary surrounding control flow.
+
+* Packed zero detection on 8-, 16- and 32-bit fields uses SSE2 with the
+  original 64-bit subtraction. A borrow from a zero field can set the
+  next field's bit, so an independent equality comparison would change
+  the mask. The load width and order of probes stay unchanged.
+* Runs of adjacent 64-bit stores whose values form an arithmetic progression
+  use two lanes per store. All consumed adds must be private to the run.
+  An intervening memory operation ends the run and an odd tail stays scalar.
+
+Run `tests/vectorize/packed.sh` after rebuilding QBE to check these patterns.
+The per-function object cache separates scalar and vectorized builds.
+
+An unchecked negation of a pointer index can use a negative element scale
+when the offset is its only use and the negation is its sole predecessor.
+Record cleanup can skip a destructor that only prepares and drops a slice
+of primitive values. Field cleanup still runs in order, including allocation
+release. Run `ruby tests/mrustc/check-offset.rb` and
+`ruby tests/mrustc/check-alloc.rb` for the eligibility checks.
 
 A two-way enum dispatcher may forward an empty variant to a callback with
 a unit tuple. The lowerer verifies the arm, result moves and unwind path
@@ -161,7 +239,9 @@ The next unchanged build can hit the source cache directly.
 
 For modules, includes, environment macros, external crates and unfamiliar flags, the driver
 runs mrustc first and keys the backend object on the emitted MIR and dependency layouts.
-The linker always runs using the current crate objects. Requests to keep intermediates or
+The linker always runs using the current crate objects. On Linux x86-64 the
+driver selects LLD when available. Set `NFCXX_LD=` to keep the system compiler's
+default linker or set `NFCXX_LD` to an explicit linker name. Requests to keep intermediates or
 report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
 
 On an object miss, the driver also looks up each reachable function in

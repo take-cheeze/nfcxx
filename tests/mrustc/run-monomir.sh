@@ -71,12 +71,22 @@ check dst tests/mrustc/dst.rs $'[104, 101, 108, 108, 111] "abc" 7 3\n8 2 8 4\n16
 check niche tests/mrustc/niche.rs $'Some(Some(true)) None Some(None) Some(Some(false))\ngroup 3 true alt 2 none\n[13, 110, 211, 0]'
 check format_padding tests/mrustc/format_padding.rs $'key-0 0x000000000000000000\nkey-10 0x00000000000000000a\nkey-1000 0x0000000000000003e8\nkey-18446744073709551615 0x00ffffffffffffffff'
 check trailing_zeros tests/mrustc/trailing_zeros.rs "ok"
+check backward_offset tests/mrustc/backward_offset.rs "ok"
+check nested_drop tests/mrustc/nested_drop.rs "123451234"
+check known_bytes tests/mrustc/known_bytes.rs "6313666636452162 30671940271206747"
+check cross_bounds tests/mrustc/cross_bounds.rs "257992000"
 check unsigned_bounds tests/mrustc/unsigned_bounds.rs "70778610"
 check aggregate_return tests/mrustc/aggregate_return.rs "2000003999994"
 check shared_load tests/mrustc/shared_load.rs "166676166825500000"
 check word_clear tests/mrustc/word_clear.rs "ok"
 check range_push tests/mrustc/range_push.rs "ok"
 check slice_reduction tests/mrustc/slice_reduction.rs "ok"
+if scripts/mrustc-monomir.sh -O tests/mrustc/masked_sum.rs -o "$tmp/masked_sum" &&
+   [[ $("$tmp/masked_sum") == ok ]]; then
+  ok masked_sum
+else
+  bad masked_sum "optimized slice reduction"
+fi
 check spinrw tests/mrustc/spinrw.rs $'[Some(3), Some(0), Some(2), Some(0), Some(1), Some(0), None, Some(0)] None 0\n[Some(6), Some(5), Some(7), None, None] 0 0'
 
 if [[ -n ${compiler_pid:-} ]]; then

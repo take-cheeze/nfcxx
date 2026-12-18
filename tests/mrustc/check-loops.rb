@@ -47,12 +47,27 @@ Dir.mktmpdir do |dir|
   fallback = fn.call(translate.call(changed), "reduce")
   abort "unrolled non-unit stride" unless fallback.scan("(wadd unsigned_long").size == 1
 
+  ENV["MRUSTC_MONOMIR_VECTORIZE"] = "1"
+  masked = compile.call("masked_sum")
+  packed = translate.call(masked)
+  guard = "(const int 256)"
+  abort "missing masked chunk" unless fn.call(packed, "bounded").include?(guard)
+  abort "subtotal could overflow" if fn.call(packed, "overflow").include?(guard)
+  abort "unstable literal symbols" unless translate.call(masked) == packed
+  ENV.delete("MRUSTC_MONOMIR_VECTORIZE")
+
   push = compile.call("range_push")
   guard = "(le.u unsigned_long (const unsigned_long 32)"
   fill = fn.call(translate.call(push), "fill")
   abort "missing capacity or range guard" unless fill.scan(guard).size == 2
   changed = push.sub(/("unchecked_add"<u64,>\(var\d+, )1 u64/) { "#{$1}2 u64" }
   abort "batched non-unit push" if fn.call(translate.call(changed), "fill").include?(guard)
+
+  bytes = translate.call(compile.call("known_bytes"))
+  # Six multiplications by -59 modulo 2^64, starting with the third byte.
+  combined = "(const unsigned_long #{(-59).pow(6, 1 << 64)})"
+  abort "missing reassociation" unless fn.call(bytes, "bounded").include?(combined)
+  abort "unproven high bytes" if fn.call(bytes, "full").include?(combined)
 
   hash = compile.call("bench/hash")
   entry = hash[/^fn ZRG1cD3bin4main0g\(.*?^\}/m] or abort "missing hash main"
