@@ -18640,7 +18640,8 @@ static const struct { const char *name; int code; } sym_methods[] = {
   {"name", MRBBC_M_NAME}, {"-@", MRBBC_M_UMINUS}, {"truncate", MRBBC_M_TRUNCATE}, {"tally", MRBBC_M_TALLY},
   {"message", MRBBC_M_MESSAGE}, {"split", MRBBC_M_SPLIT}, {"succ", MRBBC_M_SUCC}, {"next", MRBBC_M_SUCC},
   {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}, {"to_r", MRBBC_M_TO_R},
-  {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR}};
+  {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR},
+  {"singleton_class?", MRBBC_M_SINGLETON_CLASS_P}};
 /* the case mappings (a String's or a Symbol's) and the strips (a String's), mrbbc_str_mut by code */
 static const struct { const char *name; int which; } sym_case[] = {
   {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
@@ -30694,6 +30695,12 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       no_method(m == MRBBC_M_NUMERATOR ? "numerator" : "denominator", recv);
       return;
     }
+    case MRBBC_M_SINGLETON_CLASS_P:
+      /* Module#singleton_class?: the program has no singleton class values, so a class or module is never one (false); any
+       * other receiver has no such method */
+      if (tag_of(recv) != MRBBC_CLS) no_method("singleton_class?", recv);
+      rc_fput(dst, bool_value(0));
+      return;
     case MRBBC_M_EACH_INDEX: {
       /* each_index without a block: the Array of the indices (the approximation of the Enumerator, as each_char's is) */
       MV out;
