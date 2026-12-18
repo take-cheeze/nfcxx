@@ -1146,6 +1146,13 @@ module MayFree
   FUNCTOR_CLASSES = %w[less greater equal_to not_equal_to less_equal greater_equal hash _Iter_less_iter _Val_less_iter _Iter_less_val
                        _Iter_equal_to_iter _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate
                        plus minus multiplies divides modulus negate logical_and logical_or logical_not].each_with_object({}) { |t, h| h[t] = true }.freeze
+  EH_NAMES = %w[__cxa_allocate_exception __cxa_throw __cxa_rethrow __cxa_begin_catch __cxa_end_catch __cxa_free_exception __throw __rethrow
+                __throw_setup __throw_setup_dtor __throw_setup_ptr __destroy_exception_object __exception_caught _setjmp __cxa_call_unexpected
+                __cxa_get_exception_ptr __cxa_current_exception_type].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # The standard templates that hold elements: a vector, string or any named class inside one of them (or a back-reference, which may name
+  # one) is not a scalar element.
+  OWNER_SET = %w[vector array pair tuple allocator].each_with_object({}) { |t, h| h[t] = true }.freeze
+  ELEM_OK = %w[pair array allocator].each_with_object({}) { |t, h| h[t] = true }.freeze
   BUILTIN = 'bcahstijlmxynofdegw'
   OPS = %w[nw na dl da ps ng ad de co pl mi ml dv rm an or eo aS pL mI mL dV rM aN oR eO ls rs lS rS eq ne lt gt le ge ss nt aa oo pp mm cm pm pt cl ix qu].freeze
 
@@ -1193,7 +1200,16 @@ module MayFree
   def self.read_id
     id = read_id_raw
     @ids << id
+    @nonscalar = true if @owners.length > 0 && OWNER_SET[@owners.last] && !ELEM_OK[id]
     id
+  end
+
+  # The arguments of the template ID: its owner is ID while they are parsed.
+  def self.parse_args_of(id, allow_v = false)
+    @owners.push(id)
+    r = parse_args(allow_v)
+    @owners.pop
+    r
   end
 
   def self.read_id_raw
@@ -1343,7 +1359,7 @@ module MayFree
             nxt = pk
             sawv = false
             if nxt == 'I'
-              sawv = parse_args(fn)
+              sawv = parse_args_of(id, fn)
               nxt = pk
             end
             deny if sawv && !(fn && nxt == 'E')
@@ -1372,11 +1388,16 @@ module MayFree
     elsif c == 'S'
       k = read_subst
       deny unless k
+      @nonscalar = true if @owners.length > 0 && OWNER_SET[@owners.last] && (k == :back || (k == :abbr && @s[@i - 1] != 'a'))
       if k == :std
         if pk =~ /[1-9]/
           id = read_id
           deny unless fn || TYPE_OK_SET[id]
           @fname = id if fn
+          if pk == 'I'
+            parse_args_of(id)
+            return
+          end
         elsif OPS.include?(@s[@i, 2])
           @fname = @s[@i, 2] if fn
           @i += 2
@@ -1384,7 +1405,7 @@ module MayFree
           deny
         end
       end
-      parse_args if pk == 'I'
+      parse_args_of(k == :abbr && @s[@i - 1] == 'a' ? 'allocator' : 'vector') if pk == 'I'
     else
       deny
     end
@@ -1427,6 +1448,8 @@ module MayFree
     @s = name
     @i = 0
     @ids = []
+    @owners = []
+    @nonscalar = false
     @fname = @fclass = nil
     deny unless name.start_with?('_Z')
     @i = 2
@@ -1459,7 +1482,7 @@ module MayFree
   # a vector of vectors copies by allocating).
   def self.scalar_only?(fname)
     ids = @ids.reject { |t| t == fname }
-    ids.all? { |t| SCALAR_OK[t] } && ids.count { |t| t == 'vector' } <= 1
+    !@nonscalar && ids.all? { |t| SCALAR_OK[t] }
   end
 
   # Whether every identifier of a std::function instantiation (its handler, manager or constructor, after the closure types were cut out)
@@ -4716,6 +4739,11 @@ class LocalLifetime
   def apply_call_effects(x, state, returned_id = nil)
     unless x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
       raise BorrowRefused, 'contracted calls require direct function symbols'
+    end
+    # The exception runtime runs the destructor of the exception object (in __cxa_end_catch), which may be program code that frees the object: a
+    # frame that makes a closure over this neither throws nor catches (a callee's exception unwinding through it is not a path that uses the closure).
+    if this_closure_frame? && MayFree::EH_NAMES[x[2].name]
+      raise BorrowRefused, 'a function that holds a closure over this (or a std::function) throws or catches an exception'
     end
     eh = eh_runtime_call(x, state)
     return eh if eh

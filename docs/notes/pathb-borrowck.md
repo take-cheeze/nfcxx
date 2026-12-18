@@ -2041,8 +2041,13 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
   `unique_ptr`; the read-only members (`size`, `empty`, `begin`/`end`, `front`/`back`, `data`, `c_str`, `at`, `find`, `count`, `compare`, `get`,
   `lower_bound`, ...) of any plain class; the comparison operators; the read-only algorithms (`find`, `find_if`, `count_if`, `for_each`, `any_of`,
   `min_element`, `equal`, ...); and the algorithms that copy or move elements (`sort`, `reverse`, `fill`, `fill_n`, `copy`, `copy_n`, `iota`, `accumulate`)
-  only when every type the name spells is a scalar or a vector, array, pair or iterator of scalars (one vector at most): `std::fill`/`std::copy` over
-  `vector<std::string>` reallocate on assignment. Constructors, destructors and assignments of the containers and strings, `default_delete::operator()`, `push_back`,
+  only when every type the name spells is a scalar, or a vector, array, pair or iterator of scalars: an element that is a named class, a string, a vector or a back-reference
+  directly inside `vector`/`array`/`pair`/`tuple`/`allocator` is not a scalar (a back-reference may name `vector<int>`), so `std::fill`/`std::copy` over `vector<std::string>`,
+  `vector<vector<int>>`, `array<vector<int>, N>`, `pair<int, vector<int>>` and `vector<pair<int, vector<int>>>` are refused (and so, conservatively, `vector<int*>` and `vector<pair<int,int>>`).
+  **A frame that makes a closure over this neither throws nor catches**: `__cxa_throw`, `__cxa_begin_catch`, `__cxa_end_catch`, `__cxa_allocate_exception` and the other exception-runtime
+  calls are refused before the contract lookup (the destructor of the exception object runs in `__cxa_end_catch`, and `at`, `compare(pos, ...)` and the like throw a
+  message-allocating `out_of_range`); an exception unwinding through the frame is not a path that uses the closure (`this_throw_catch_dtor_refused.cpp`,
+  `this_at_catch_refused.cpp`, `this_fill_nested_vector_refused.cpp`, `this_fill_nested_pair_refused.cpp`). Constructors, destructors and assignments of the containers and strings, `default_delete::operator()`, `push_back`,
   `emplace*`, `insert`, `resize`, `reserve`, `append`, `reset`, `swap`, `stable_sort` and the like are refused (`this_fill_strings_refused.cpp`,
   `this_copy_strings_refused.cpp`, `this_map_index_refused.cpp`, `this_unordered_index_refused.cpp`, `this_default_delete_refused.cpp`). The closure text of a
   library name is cut out only when it is exactly one closure type (no local class or nested closure inside the cut). The function's own name is checked against that list, so a program function declared in `namespace std` does not pass. **C functions are denied by
