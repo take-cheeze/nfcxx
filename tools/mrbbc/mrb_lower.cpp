@@ -9427,7 +9427,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   // MODULE_SINGLETON and RECV_GUARD: only the plain explicit-receiver call, at a site with nothing else to set up
   const bool plain_recv = mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 && c.vcall == nullptr &&
-                          !esc_has_site(c) && !stk_has_site(c) && !c.fret_meth && !c.fret_acc && c.spec_name != name &&
+                          !esc_has_site(c) && !stk_has_site(c) && !c.fret_meth && !c.fret_acc &&
+                          // (a specialized site may hold Float arguments unboxed, which only the dispatched branches take)
+                          (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
                           c.recv_pc != in.pc && !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
                           (c.kind == Kind::Method || c.kind == Kind::Block);
   if (plain_recv && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
@@ -9469,7 +9471,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         } else {
           const CallArgs ca = emit_call_args(c, "gargv" + std::to_string(in.pc) + sfx + std::to_string(i), c.reg(a), a, n, 0, true);
           const std::string blk = nil_block(c, "gnil" + std::to_string(in.pc) + sfx + std::to_string(i));
-          c.line(method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+          const std::string args = c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw;
+          c.line(spec_call(c, m, name, ca.argc, args, method_call(sh, m, ca.argv, args)));
           emit_unwind_check(c);
         }
         c.line(") (else");
