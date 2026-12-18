@@ -213,3 +213,32 @@ In a separate `run-object-cache.py --trials 3` comparison, a one-function
 edit in a persistent session with the experimental object cache went from
 547 to 487 ms. Seven of eight large integer functions reused machine code.
 That workload and compiler lifetime differ from the standalone comparison.
+
+## Editing with a persistent frontend
+
+On Linux, rebuild the helper with `scripts/setup-mrustc-session.sh` and add
+`--session` to the `compare-speed.py --optimized` command. Each trial starts
+a fresh compiler parent inside the first timed build and keeps it for the
+repeat and source edit. The standalone and session rows use separate caches.
+The runner checks all seven output rows against the other tools after every build.
+
+Five rotated trials on the same shared Linux host gave these medians in ms.
+
+| Tool | First output | Repeat | Edit |
+| --- | ---: | ---: | ---: |
+| nfcxx standalone | 1472.79 | 72.06 | 1295.53 |
+| nfcxx session | 1375.80 | 68.85 | 559.12 |
+| Relax 044548143 | 279.21 | 35.67 | 79.43 |
+| rustc 1.99.0 | 97.36 | 97.14 | 91.35 |
+
+The session still checks and generates MIR for the program on source edits,
+translates to Path B, emits QBE output and links the executable. Relax can
+defer work until after first output.
+
+A separate seven-pair comparison isolated the session teardown change.
+With the same driver and independent caches, median optimized edit builds
+went from 676 ms with the session helper from `3950d92e7` to 522 ms when
+the kernel reclaimed the child's bound crate graph. Repeatedly compiling
+the unchanged source directly through the two helpers produced byte-identical
+MIR. Child minor page faults dropped from 62,803 to 2,312 per request over
+12 warm requests. Parent resident memory stayed constant in each run.

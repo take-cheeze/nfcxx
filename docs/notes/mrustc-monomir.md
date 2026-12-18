@@ -289,6 +289,11 @@ to compile the runtime fixtures as successive edits in a single session.
 On a cache miss it forks a child before parsing the current source. Each child
 uses private copies of the metadata and runs name resolution, type checking
 and MIR generation again. This isolates failed compiles from later edits.
+The Linux session child compiles exactly one binary. At teardown it leaves
+the bound crate graph for the kernel to reclaim on process exit. Destroying
+that graph individually would copy most of the shared metadata pages into
+the child just to free them. Output cleanup and the parent process are
+unchanged.
 The session watches the library directory between requests. After replacing
 a dependency, finish writing its files before requesting another build.
 Changes to rlib markers, metadata, MIR or objects restart the compiler parent

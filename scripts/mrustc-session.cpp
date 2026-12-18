@@ -20,6 +20,21 @@ static Libraries libraries;
 // Later visitors and crates loaded by the child still run normally.
 static std::set<const HIR::Crate*> bound;
 static bool binding;
+static const HIR::Crate* child_root;
+
+// A child compiles exactly one binary. Walking the bound HIR to free its
+// heap just before exit dirties the parent's shared pages. Leave this one
+// graph to the kernel, while still closing outputs and running normal cleanup.
+extern void drop_crate(HIR::CratePtr*) asm("__real_" DROP_SYMBOL);
+extern void session_drop(HIR::CratePtr*) asm("__wrap_" DROP_SYMBOL);
+void session_drop(HIR::CratePtr* ptr)
+{
+    if (child_root && ptr->operator->() == child_root) {
+        child_root = nullptr;
+        return;
+    }
+    drop_crate(ptr);
+}
 
 extern void bind_crate(HIR::Crate&) asm("__real_" BIND_SYMBOL);
 extern void session_bind(HIR::Crate&) asm("__wrap_" BIND_SYMBOL);
@@ -28,6 +43,7 @@ void session_bind(HIR::Crate& crate)
     binding = true;
     bind_crate(crate);
     binding = false;
+    child_root = &crate;
 }
 
 extern void visit(HIR::Visitor*, HIR::Crate&) asm("__real_" VISIT_SYMBOL);
