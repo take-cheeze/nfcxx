@@ -1,0 +1,1 @@
+- `tools/beambc` lowers literals, every BIF call and more type tests; the real OTP `lists` module lowered runs (175 functions) with the compiler and `io:format` on top of it. `tests/beambc/lower/run.sh` now covers it; `beambc.rb --census` counts what stops other functions (57% of stdlib and kernel lower).
