@@ -1,0 +1,1 @@
+["#<Class:Foo>", "#<Class:Foo>", true, true, true, false, true, false, "Class", true, "nil", "#<Class:Util>", [:hello, :hi], [:bar_only], true, [:solo], true, false, true, [3, 4], nil, 9, 7, [:solo, :v, :v=], :dyn, 8, :hi, false, false, :private, true, :hi]

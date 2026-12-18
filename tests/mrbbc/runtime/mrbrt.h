@@ -747,6 +747,18 @@ void mrbbc_throw(const MV *tag, long n, const MV *value);
 /* The metaprogramming declarations of the main program or a class body (mrbbc_metadef; the codes of mrb_lower.cpp). */
 enum mrbbc_metadef { MRBBC_S_META_ALIAS, MRBBC_S_META_MODULE_FUNC, MRBBC_S_META_PRIVATE_CLASS, MRBBC_S_META_REMOVE, MRBBC_S_META_UNDEF };
 void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which);
+/* singleton_class as a value: the singleton class value of a class, a module or an object (the same one each time; it prints as
+ * #<Class:Foo>, is a Class, and its reflective calls are the owner's singleton operations: see mrbbc_mod_op). */
+void mrbbc_singleton_class(MV *dst, const MV *recv);
+/* The Module methods of a class or module value and of a singleton class value, called with an explicit receiver or as a self
+ * call (the codes of mrb_lower.cpp's mod_op_method): argv[0] is the receiver, argv[1..argc] the arguments. rid and wid are the
+ * program's run-time reader and writer numbers (attr_*), shadow the builtin names it calls without a lookup (mrbbc_attr_dyn). */
+enum mrbbc_modop { MRBBC_MO_SINGLETON_P, MRBBC_MO_ATTR_READER, MRBBC_MO_ATTR_WRITER, MRBBC_MO_ATTR_ACCESSOR,
+                   MRBBC_MO_ALIAS_METHOD, MRBBC_MO_REMOVE_METHOD, MRBBC_MO_UNDEF_METHOD, MRBBC_MO_PRIVATE, MRBBC_MO_PUBLIC,
+                   MRBBC_MO_PROTECTED };
+/* undef_method of names in a `class << obj` body (argv[0] obj, argv[1..argc] the names) */
+void mrbbc_undef_singleton(MV *dst, MV *argv, long argc);
+void mrbbc_mod_op(MV *dst, const MV *recv, MV *argv, long argc, int op, int rid, int wid, const char *shadow);
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
 enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
