@@ -1163,6 +1163,8 @@ end
 
 class LocalLifetime
   attr_reader :errors
+  # Set on the check of a function the gate reports (not a candidate summary's verification: a refusal there would end the search).
+  attr_accessor :gate
 
   # A call argument that names the module's constant data directly (see BORROW_RODATA).
   def rodata?(x)
@@ -3180,6 +3182,7 @@ class LocalLifetime
   end
 
   def diagnostic(code, place)
+    raise BorrowRefused, 'constructor or destructor call on an object with uninitialized members' if @uninit_refuses && @gate && code == 'uninitialized'
     msg = "#{@name}: #{code}: #{place}"
     msg += " at #{@cur_loc[0]}:#{@cur_loc[1]}" if @cur_loc
     @errors << msg if @report && !@errors.include?(msg)
@@ -4163,6 +4166,16 @@ class LocalLifetime
     @this_closure_frame = @slot_info.values.any? { |si| !@layouts.this_offsets(si[2]).empty? || !lcf_function_offsets(si[2]).empty? }
   end
 
+  # A constructor or destructor by its Itanium name (C1E, C2E, C3E, D0Ev, D1Ev, D2Ev): a name that has one of them as part
+  # of an identifier matches too, which only refuses more.
+  def constructor_name?(name)
+    %w[C1E C2E C3E].any? { |t| name.include?(t) }
+  end
+
+  def member_special_call?(name)
+    %w[C1E C2E C3E D0Ev D1Ev D2Ev].any? { |t| name.include?(t) }
+  end
+
   def apply_call_effects(x, state, returned_id = nil)
     unless x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
       raise BorrowRefused, 'contracted calls require direct function symbols'
@@ -4636,7 +4649,18 @@ class LocalLifetime
           end
           # A mutation requires an existing initialized value and preserves its
           # ownership identity; its resulting pointer contents are unknown.
-          access(origin, state, true, 'exclusive', width, ty)
+          # A constructor or destructor of an object some of whose members are uninitialized (`S s;` with a scalar
+          # member the constructor leaves alone) has `write` here only because it does not initialize every byte
+          # (init is refused) while it touches the other members: it need not read the uninitialized ones. Which
+          # bytes it reads is not in the summary, so the call is refused rather than reported as a read.
+          # A destructor of an object with no initialized byte at all is an error (it was never constructed).
+          @uninit_refuses = index == 0 && bh(ty) == 'struct' && member_special_call?(x[2].name) &&
+                            (constructor_name?(x[2].name) || (0...width).any? { |k| (state[byte_key(root, off + k)] || []).include?('initialized') })
+          begin
+            access(origin, state, true, 'exclusive', width, ty)
+          ensure
+            @uninit_refuses = false
+          end
           record_memory_loan_values(root, off, width, state)
           # The access is mutable even when its input representation is read.
           if own && @loans[own][1] == 'shared'
@@ -7337,6 +7361,7 @@ def main(argv)
   refusal = nil
   functions.each do |f|
     checker = LocalLifetime.new(f, infer, semantic_layouts, call_effects, abi_sizes)
+    checker.gate = true
     begin
       checker.run
       errors.concat(checker.errors)
