@@ -33899,14 +33899,46 @@ void mrbbc_require(MV *dst, const MV *feature) {
   rc_fput(dst, bool_value(0));
 }
 
-/* Kernel#eval, class_eval, module_eval and instance_eval of a String: a closed world compiles no code at run time, so the call raises
- * NotImplementedError (CRuby's TypeError for an argument that is not a String; class_eval and module_eval need a class). */
-void mrbbc_eval_string(const MV *recv, const char *name, const MV *src) {
+/* Kernel#eval, class_eval, module_eval and instance_eval of a String: a closed world compiles no code at run time, so the call
+ * raises NotImplementedError (CRuby's TypeError for an argument that is not a String; class_eval and module_eval need a class),
+ * except for a string with a compiled unit: class_eval and module_eval of a class look the pair (the class's name, the source)
+ * up in the program's constant MRBBC_EVAL_UNITS, a Hash of "Class\0source" to a lambda that runs the source's code as a class
+ * block of that class (scripts/mrbbc-eval-units.rb makes it from the strings a boot evaluated). The call's value is the lambda's. */
+void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src) {
   char msg[200];
   if (strcmp(name, "instance_eval") != 0 && strcmp(name, "eval") != 0 && tag_of(recv) != MRBBC_CLS) no_method(name, recv);
   if (tag_of(src) != MRBBC_STR) {
     snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(src));
     mrbbc_raise("TypeError", msg);
+  }
+  if (tag_of(recv) == MRBBC_CLS && (strcmp(name, "class_eval") == 0 || strcmp(name, "module_eval") == 0)) {
+    MV roots[4], units;
+    MrbbcGCFrame frame;
+    const char *cname = cls_of(recv)->name;
+    size_t cn = strlen(cname);
+    long idx;
+    if (const_lookup(&units, object_cls(), "MRBBC_EVAL_UNITS") && tag_of(&units) == MRBBC_HASH) {
+      char *keybuf = malloc(cn + 1 + (size_t)str_of(src)->len);
+      memcpy(keybuf, cname, cn);
+      keybuf[cn] = '\0';
+      memcpy(keybuf + cn + 1, str_of(src)->p, (size_t)str_of(src)->len);
+      mrbbc_gc_enter(&frame, roots, 4);
+      rc_fput(&roots[0], units);
+      rc_fput(&roots[1], new_str_value(keybuf, (long)(cn + 1 + (size_t)str_of(src)->len)));
+      free(keybuf);
+      idx = hash_index(hash_of(&roots[0]), &roots[1]);
+      if (idx >= 0) {
+        rc_fput(&roots[2], hash_of(&roots[0])->vals[idx]);
+        rc_fput(&roots[3], nil_value());
+        mrbbc_yield(&roots[3], &roots[2], &roots[3], 0);
+        if (!mrbbc_unwinding()) rc_fput(dst, roots[3]);
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      mrbbc_gc_leave(&frame);
+      snprintf(msg, sizeof msg, "%s of a String is not supported: a closed world has no eval (no compiled unit of this source for %s)", name, cname);
+      mrbbc_raise("NotImplementedError", msg);
+    }
   }
   snprintf(msg, sizeof msg, "%s of a String is not supported: a closed world has no eval", name);
   mrbbc_raise("NotImplementedError", msg);

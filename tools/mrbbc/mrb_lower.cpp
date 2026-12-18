@@ -9782,7 +9782,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        name == "tanh");
   // Math.atan2(y, x) and Math.hypot(x, y) (mrbbc_math2)
   const bool math2 = !has_blk && n == 2 && k == 0 && !dispatch && (name == "atan2" || name == "hypot");
-  const bool eval_string = !has_blk && n == 1 && k == 0 && !dispatch &&
+  // (class_eval(source, file, line) too: the source is the first argument)
+  const bool eval_string = !has_blk && n >= 1 && n <= 3 && k == 0 && !dispatch &&
       (name == "class_eval" || name == "module_eval" || name == "instance_eval");
   // Hash#merge!(other) and its alias update: the pairs of other are set into the receiver (existing keys keep their place)
   // (mrbbc_hash_merge_bang, mrbbc_hash_update)
@@ -10390,7 +10391,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (math1) {
     c.line("(eval (call void &\"mrbbc_math1\" " + c.reg(a) + " " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + c.reg(a + 1) + "))");
   } else if (eval_string) {
-    c.line("(eval (call void &\"mrbbc_eval_string\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + c.reg(a + 1) + "))");
+    c.line("(eval (call void &\"mrbbc_eval_string\" " + c.reg(a) + " " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + c.reg(a + 1) + "))");
+    emit_unwind_check(c);
   } else if (ary_splice) {
     c.line("(eval (call void &\"mrbbc_ary_splice\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + " " +
            c.reg(a + 3) + "))");
@@ -20535,10 +20537,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // Kernel#eval(string[, binding[, file[, line]]]) of a program that does not define eval: a closed world compiles no
         // code at run time, so the call raises NotImplementedError when it runs (TypeError for a source that is not a
         // String), as class_eval of a String does (mrbbc_eval_string). Its paths that never run compile.
-        if (((name == "eval" && n <= 4) || ((name == "class_eval" || name == "module_eval" || name == "instance_eval") && n == 1)) &&
+        if (((name == "eval" && n <= 4) || ((name == "class_eval" || name == "module_eval" || name == "instance_eval") && n >= 1 && n <= 3)) &&
             sh.defined.count(name) == 0 && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB) {
-          c.line("(eval (call void &\"mrbbc_eval_string\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " +
+          c.line("(eval (call void &\"mrbbc_eval_string\" " + c.reg(x[0]) + " " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " +
                  c.reg(x[0] + 1) + "))");
+          emit_unwind_check(c);
           break;
         }
         // A method (or a block of one) of a reopened core class (`class Integer; def [](i) (self >> i) & 1 end end`): a self

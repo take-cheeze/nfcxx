@@ -230,3 +230,26 @@ site; 41 sites took 4.3 s to build, 0.85 s with none). Name tables in the runtim
 `[]`, `is_a?`, the comparison operators, ...), because their builtins have no one runtime entry point to table. The next step
 is that table (an operator code, a reflection code, or a `mrbbc_send1_more` code for each name), after which a site is one call.
 
+## String eval from compiled units (prototype)
+
+A closed program compiles no code at run time, but the strings a boot gives `class_eval` and `module_eval` are fixed templates
+with interpolated names (ActiveRecord's association builders, ActiveSupport's code generator). The prototype compiles those
+strings ahead of time and has `class_eval(String)` look them up.
+
+```
+bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb                      # accessors, nested, miss: 19 checks
+ruby scripts/mrbbc-eval-units.rb discover program.rb -o units.json     # run under CRuby, record (class, source)
+ruby scripts/mrbbc-eval-units.rb generate units.json -o units.rb       # MRBBC_EVAL_UNITS: "Class\0source" => lambda
+# compile units.rb before program.rb
+```
+
+- `generate` writes each source as a class block of its class (`Model.class_eval { def a; end }`). The lowering sees the defs
+  as the program's own, so calls of methods that only exist after the eval (`m.name = ...`) lower, which they could not before.
+- `class_eval`, `module_eval` of a String (with `file`, `line` too) look the pair (class name, source) up in
+  `MRBBC_EVAL_UNITS` (`mrbbc_eval_string`) and run the lambda; the call's value is the block's. A source with no unit is the old
+  `NotImplementedError`, with a note naming the class when the table exists.
+- Not yet: the discovery runs the program under CRuby (not in the build-time interpreter `nfcast-rb`), so it needs the program
+  to run there; an anonymous class has no name to key on; `instance_eval` and `eval` of a String, a source that reads the
+  caller's locals or its own file and line, and a source made after the boot are not units; a unit is found by exact text, so a
+  boot that makes different strings from run to run misses.
+

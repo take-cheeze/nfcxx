@@ -1314,7 +1314,7 @@ void mrbbc_hash_key_of(MV *dst, const MV *recv, const MV *value);
 /* Array#insert(index, value) (CRuby's rules: a negative index counts after the last element; a past-the-end index pads) */
 void mrbbc_ary_insert(MV *dst, const MV *recv, const MV *index, const MV *value);
 void mrbbc_ary_splice(MV *dst, const MV *recv, const MV *start, const MV *length, const MV *value);
-void mrbbc_eval_string(const MV *recv, const char *name, const MV *src);
+void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src);
 void mrbbc_require(MV *dst, const MV *feature);
 /* A host's feature loader, consulted by mrbbc_require before the closed-world rule: it sets *dst and returns 1 when it loads the
  * feature (the CRuby layer's extensions, whose Init runs at require), and returns 0 otherwise. NULL: none. */
