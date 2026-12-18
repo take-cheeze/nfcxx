@@ -3,6 +3,7 @@
 # (monomir-to-pathb.rb -> pathb-ssa-build, the SSA route -> QBE; the system cc links).
 # The program's own code and the monomorphised generics it uses go through QBE. The rest of the
 # standard library is the one mrustc built with gcc (its rlib objects), linked in unchanged.
+#   NFCXX_PATHB_SSA_BUILD_BACKEND=auto|ruby|mrbbc  SSA implementation for builds without Ruby cache hooks
 #   NFCXX_LD=lld       choose a linker as in nfcxx (default: system cc choice)
 #   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
 #   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
@@ -72,6 +73,30 @@ compile_frontend() {
   [ -f "$tmp/prog.mir" ] || { echo "mrustc-monomir: mrustc wrote no mir" >&2; exit 1; }
 }
 
+# Function and object caching install Ruby hooks in pathb-ssa-build.
+# Only replace the standalone SSA invocation, leaving those hooks intact.
+run_ssa() {
+  local mode=${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto} exe=$root/build/mrbbc-scripts/pathb-ssa-build
+  local limit=${NFCXX_SSA_BUILD_MRBBC_MAX:-1048576}
+  case $mode in
+    auto|ruby|mrbbc) ;;
+    *) echo "NFCXX_PATHB_SSA_BUILD_BACKEND must be auto, ruby or mrbbc" >&2; return 2 ;;
+  esac
+  if [ -z "$cache_state" ] && [ "$mode" != ruby ]; then
+    . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+    if nfcxx_mrbbc_fresh "$root" "$exe"; then
+      if [ "$mode" = mrbbc ] || [ "$(wc -c < "$tmp/prog.ir")" -le "$limit" ]; then
+        "$exe" "$@" && return 0
+        [ "$mode" = auto ] || return 1
+      fi
+    elif [ "$mode" = mrbbc ]; then
+      echo "mrustc-monomir: missing or stale pathb-ssa-build; run scripts/setup-mrbbc-scripts.sh" >&2
+      return 1
+    fi
+  fi
+  "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@"
+}
+
 compile_backend() {
   # MRUSTC_MONOMIR_OWN=1: every function of the dump is defined here (static), not only the ones the gcc-built objects lack,
   # so that the translated standard library code runs too (the library crates of scripts/monomir-lib.sh are like that).
@@ -103,7 +128,7 @@ compile_backend() {
   # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
   # the QBE text was before.
   sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1
-  "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
+  run_ssa ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
   sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1   # Undo QBE escaping of hashed symbols.
   as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
@@ -122,7 +147,7 @@ compile_backend() {
     fi
   fi
 
-  ruby -ne 'puts $1 + ".o" if /^crate "(.*)\.mir";$/ =~ $_' "$tmp/prog.mir" > "$tmp/crates" || exit 1
+  sed -n 's/^crate "\(.*\)\.mir";$/\1.o/p' "$tmp/prog.mir" > "$tmp/crates" || exit 1
 }
 
 if [ "$cache_state" != hit ]; then
