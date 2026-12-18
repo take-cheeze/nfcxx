@@ -3,6 +3,61 @@
 module MonomirScalarize
   module_function
 
+  # Track inclusive upper bounds through straight-line unsigned arithmetic.
+  # Never carry a fact across an indirect write, call, or block boundary.
+  UNSIGNED_MAX = {"u8" => 255, "u16" => 65535, "u32" => (1 << 32) - 1,
+                  "u64" => (1 << 64) - 1, "usize" => (1 << 64) - 1}.freeze
+
+  def unsigned_bound(rhs, upper, types)
+    case rhs
+    when /\A=((?:var|arg)\d+)\z/
+      return upper[$1]
+    when /\ACAST ((?:var|arg)\d+) as (\w+)\z/
+      src, ty = $1, $2
+      return unless UNSIGNED_MAX[ty] && UNSIGNED_MAX[types[src]]
+      return [upper.fetch(src, UNSIGNED_MAX[types[src]]), UNSIGNED_MAX[ty]].min
+    when /\ABINOP ((?:var|arg)\d+) (>>|&|%|<|<=) \+?(\d+) (\w+)\z/
+      src, op, value, ty = $1, $2, $3.to_i, $4
+      max = UNSIGNED_MAX[types[src]]
+      return unless max && (ty == types[src] || op == ">>")
+      limit = upper.fetch(src, max)
+      case op
+      when ">>" then limit >> value if value < max.bit_length
+      when "%" then [limit, value - 1].min if value.between?(1, max)
+      when "&"
+        # Every bit the input could set must survive the mask.
+        needed = (1 << limit.bit_length) - 1
+        yield "=#{src}" if (needed & value) == needed
+        [limit, value].min
+      when "<", "<="
+        yield "true" if value <= max && (op == "<" ? limit < value : limit <= value)
+        nil
+      end
+    end
+  end
+
+  def simplify_bounds(blocks, locals, params)
+    types = locals.to_h
+    params.each_with_index { |ty, i| types["arg#{i}"] = ty }
+    blocks.each do |id, text|
+      next unless text.match?(/ (?:>>|&|%) \+?\d+ /)
+      upper = {}
+      blocks[id] = text.lines.map do |line|
+        assign = line.match(/^\t\tASSIGN ((?:var|arg)\d+) = (.+);$/)
+        unless assign
+          upper.clear
+          next line
+        end
+        dst, rhs = assign.captures
+        # Read before killing the destination for in-place operations.
+        bound = unsigned_bound(rhs, upper, types) { |value| line = line.sub(rhs, value) }
+        upper.delete(dst)
+        upper[dst] = bound if bound && UNSIGNED_MAX[types[dst]]
+        line
+      end.join
+    end
+  end
+
   # A mask iterator needs the byte containing the first set bit. Fold
   # the division into the lookup only when both temporaries are private.
   def byte_scans(blocks)

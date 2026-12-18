@@ -71,6 +71,9 @@ check dst tests/mrustc/dst.rs $'[104, 101, 108, 108, 111] "abc" 7 3\n8 2 8 4\n16
 check niche tests/mrustc/niche.rs $'Some(Some(true)) None Some(None) Some(Some(false))\ngroup 3 true alt 2 none\n[13, 110, 211, 0]'
 check format_padding tests/mrustc/format_padding.rs $'key-0 0x000000000000000000\nkey-10 0x00000000000000000a\nkey-1000 0x0000000000000003e8\nkey-18446744073709551615 0x00ffffffffffffffff'
 check trailing_zeros tests/mrustc/trailing_zeros.rs "ok"
+check unsigned_bounds tests/mrustc/unsigned_bounds.rs "70778610"
+check aggregate_return tests/mrustc/aggregate_return.rs "2000003999994"
+check shared_load tests/mrustc/shared_load.rs "166676166825500000"
 check word_clear tests/mrustc/word_clear.rs "ok"
 check range_push tests/mrustc/range_push.rs "ok"
 check slice_reduction tests/mrustc/slice_reduction.rs "ok"

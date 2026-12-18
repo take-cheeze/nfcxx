@@ -317,3 +317,23 @@ MonomirScalarize.forward_known_arms(blocks, locals, arms)
 abort "missing user callback" unless blocks["1"].end_with?("CALL RETURN = run_job(var3, var4, ) goto 4 else 6")
 abort "other incoming edges" unless blocks.except("1") == before.except("1")
 puts "ok   user-defined enum dispatch"
+
+bounds = lambda do |lines, ty = "usize"|
+  blocks = {"0" => lines.map { |line| "\t\tASSIGN #{line};" }.join("\n")}
+  MonomirScalarize.simplify_bounds(blocks, [["var0", ty], ["var1", "bool"]], [ty])
+  blocks["0"].lines.last.strip
+end
+check = "var1 = BINOP var0 < 16 usize"
+mask = "var0 = BINOP arg0 & 15 usize"
+[mask, "var0 = BINOP arg0 % 16 usize", "var0 = BINOP arg0 >> 60 usize"].each do |expr|
+  abort "missing range proof" unless bounds.call([expr, check]) == "ASSIGN var1 = true;"
+end
+["var0 = BINOP arg0 % 0 usize", "var0 = BINOP arg0 & 16 usize",
+ "var0 = BINOP arg0 >> 64 usize", "var0 = =arg0", "(*var2) = =arg0"].each do |write|
+  abort "unsafe range proof" unless bounds.call([mask, write, check]) == "ASSIGN #{check};"
+end
+abort "signed shift" if bounds.call(["var0 = BINOP arg0 >> 60 usize",
+                                     "var1 = BINOP var0 < 16 i64"], "i64").include?("true")
+abort "lost low bit" unless bounds.call([mask, "var0 = BINOP var0 & 14 usize"]).include?("& 14")
+abort "redundant mask" unless bounds.call([mask, "var0 = BINOP var0 & 31 usize"]) == "ASSIGN var0 = =var0;"
+puts "ok   unsigned bounds"

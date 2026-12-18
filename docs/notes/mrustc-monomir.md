@@ -55,6 +55,22 @@ The remaining complete words use aligned stores instead of a memset call.
 When a record copied from a distinct local starts at byte eight, only the complete words it
 overwrites can skip clearing. Partial words and unused variant space still get cleared.
 
+Within a block, the lowerer tracks upper bounds on unsigned integers through
+constant masks, remainders, right shifts, casts and copies. It can replace
+a comparison proven true or omit a mask that preserves all possible bits.
+An indirect write or block boundary ends the proof.
+
+In functions of up to 16 blocks, an entry load from a shared reference to an
+integer-only record can replace later reads of the same field. The pass
+requires a private, single-assignment temporary. It rejects mutable inputs
+for the record and calls other than wrapping arithmetic. Run
+`ruby tests/mrustc/check-loads.rb` to check these restrictions.
+
+For enum returns larger than 16 bytes, the lowerer can construct each
+variant directly in the result buffer. Each return must immediately follow
+its constructor, and all parameters and payload operands must be scalars.
+Run `ruby tests/mrustc/check-copies.rb` to check the fallbacks.
+
 For a pair of equal integer types such as a range, the lowerer can reuse the pair and its
 mutable reference as two scalar locals. It checks all uses for field reads and an in-place
 increment of the first field. An escaping reference or a destructor keeps the pair intact.

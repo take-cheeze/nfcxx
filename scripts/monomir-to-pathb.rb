@@ -2488,7 +2488,10 @@ def store_rvalue(dst_place, rhs, types, locals, params, param_reg, stmts, regi, 
     m2 = rhs.match(/^\[([^\]]+); (\d+)\]$/)
     fv, regi = eval_rvalue_operand(m2[1].strip, types, locals, params, param_reg, stmts, regi, lines)
     n = m2[2].to_i
-    fty = place_type(m2[1].strip, types, locals, params)
+    # Literals are not places. Use the declared element width for both
+    # the store and its stride, as for explicit array initializers.
+    array = dst_place == '$"retval"' ? $cur_ret : place_type(dst_place, types, locals, params)
+    fty = array_parts(array || "")&.first || place_type(m2[1].strip, types, locals, params)
     fsz, _ = fty ? type_size_align(fty, types) : [1,1]
     fpt = fty ? rust_type_to_pathb(fty, types) : "unsigned_char"
     addr, regi = place_addr(dst_place, types, locals, params, param_reg, stmts, regi)
@@ -2707,6 +2710,8 @@ $array_types = {}
 require_relative "monomir-scalarize" unless $borrow
 require_relative "monomir-loops" unless $borrow
 require_relative "monomir-vector" unless $borrow
+require_relative "monomir-copies" unless $borrow
+require_relative "monomir-loads" unless $borrow
 functions = []
 src.scan(/^fn ([^\n]+?)\s*\{\n(.*?)\n\}/m) do |header, body|
   # A gcc-built dependency may have no .rlib.mir. A direct indexed copy
@@ -2907,6 +2912,8 @@ functions.each do |fn|
     MonomirScalarize.forward_known_arms(blocks, locals, forwarders)
     MonomirScalarize.thread_enum_moves(blocks, locals)
     MonomirScalarize.branch_on_input(blocks, locals)
+    MonomirLoads.reuse(blocks, locals, params, types)
+    MonomirScalarize.simplify_bounds(blocks, locals, params)
     successors = MonomirScalarize.successors_for(blocks)
     MonomirScalarize.spill_final_borrows(blocks, locals, successors)
   end
@@ -4928,6 +4935,7 @@ functions.each do |fn|
   end
 
   if $agg_ret && !$borrow
+    MonomirCopies.forward(stmts, body, rsz0, ret, locals, params)
     forwarded = MonomirScalarize.forward_return(stmts, rsz0, body, ret)
     slot_lines.reject! { |slot| slot.start_with?("(slot #{forwarded.inspect} ") } if forwarded
   end

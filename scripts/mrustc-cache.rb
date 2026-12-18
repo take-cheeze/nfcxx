@@ -63,7 +63,9 @@ def key(tmp, src, compiler, std, assembler, args)
   digest = SHA256.new
   digest << Marshal.dump([RUBY_DESCRIPTION, Dir.pwd, args, env.sort])
   files = [assembler, qbe, __FILE__, "scripts/mrustc-monomir.sh",
-           "scripts/monomir-to-pathb.rb", "scripts/monomir-scalarize.rb", "scripts/monomir-loops.rb", "scripts/monomir-vector.rb", "scripts/monomir-std.rb", "scripts/pathb-ssa-build"]
+           "scripts/monomir-to-pathb.rb", "scripts/monomir-scalarize.rb", "scripts/monomir-loops.rb",
+           "scripts/monomir-vector.rb", "scripts/monomir-copies.rb", "scripts/monomir-loads.rb",
+           "scripts/monomir-std.rb", "scripts/pathb-ssa-build"]
   files << ENV["MRUSTC_PARTIAL_LD"] if ENV["MRUSTC_PARTIAL_LD"]
   files.concat(Dir["scripts/pathb-*.rb"])
   standalone = self_contained?(src, args)
