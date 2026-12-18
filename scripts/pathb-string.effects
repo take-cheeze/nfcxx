@@ -32,6 +32,13 @@
 (call-effects "_ZSt16__throw_bad_castv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
 (call-effects "_ZSt25__throw_bad_function_callv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
 (call-effects "_ZSt28__throw_bad_array_new_lengthv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
+; Eighth batch: more throwers whose object holds no address (a system_error is built from the error number; a bad_optional_access, bad_variant_access
+; and bad_weak_ptr carry no data). The thrown object is created inside libstdc++, as for the helpers above.
+(call-effects "_ZSt20__throw_system_errori" (returns void) (may-throw noreturn) (noescape) (closed) (args (value int)))
+(call-effects "_ZSt27__throw_bad_optional_accessv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
+(call-effects "_ZSt26__throw_bad_variant_accessb" (returns void) (may-throw noreturn) (noescape) (closed) (args (value bool)))
+(call-effects "_ZSt26__throw_bad_variant_accessPKc" (returns void) (may-throw noreturn) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZSt20__throw_bad_weak_ptrv" (returns void) (may-throw noreturn) (noescape) (closed) (args))
 ; std::string's buffer pointer (libstdc++'s _M_data): the result points into memory the string owns, its inline buffer
 ; or its heap allocation, so it keeps the string borrowed and its accesses are not tracked (an owned source). The body
 ; returns the stored _M_dataplus._M_p, which the checker trusts to point there: that is libstdc++'s invariant.
