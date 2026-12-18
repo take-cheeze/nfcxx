@@ -226,11 +226,21 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
   immediate form does (so `$~` is each match's and side effects interleave with the block, also on a second `each`), and
   the other Enumerable methods (`to_a`, `first`, `take`, `select`, `each_with_index`, `with_index(1) { }`, `inject`, `zip`,
   `include?`, `Array(e)`, `[*e]`, ...) run on the Array of the values, the method run to its end first (`enumobj_collect`).
-  Still open: `next` collects all the values at the first call (no Fiber), so a producer's side effects happen up front
-  and an endless one never returns; `first`/`take`/`find` on an endless producer likewise; `size` is nil as CRuby's and
-  `count` the number; `peek`, `rewind`, blockless `each`/`with_index`/`entries`, `lazy`, `each_cons`, `to_set` and
-  `with_object` of such an Enumerator are not lowered. A builtin other than a String's `scan` (`[1].to_enum(:each_slice, 2)`)
-  is still refused at the `to_enum`.
+  Fixed (Fibers): `next`, `peek` and `rewind` run the producer in a Fiber (`enumobj_next`, kept in the Enumerator's `fib`; the
+  Fiber's block yields each value out), one value at a time, so the producer's side effects interleave with the consumer's and
+  an endless producer works; the end is `StopIteration` (kept in `fin`, so every `next` after it raises again until `rewind`).
+  `first`, `first(n)`, `take(n)`, `take_while`, `find` / `detect`, `include?`, `any?` and `all?` with a block walk the producer
+  (`enumobj_walk`: a block made of a C function that breaks out of the producer once the answer is known, so its `ensure`
+  clauses run as CRuby's) instead of collecting it; `each_with_index`, `with_index(offset)`, `with_object`, `each_slice(n)` and
+  `each_cons(n)` stream it into the block, and without a block are another Enumerator over it (`enumobj_derive`); `lazy` is an
+  `Enumerator::Lazy` over the producer (a Lazy also has `each_with_index` / `with_index` stages); `each` without a block is the
+  Enumerator, `entries` is `to_a`; `[1].to_enum(:each_slice, 2)` and the other builtin producers (`each_cons`, `each_with_index`,
+  `each_char`, `each_byte`, `each_line`, `reverse_each`, `each_index`, `each_key`, `each_value`, `each_pair`, `times`; an
+  Array, Hash, Range, Set, String, Integer or another Enumerator as the receiver) are lowered (`enumbi_run`).
+  Still open: the other Enumerable methods (`map`, `select`, `sort_by`, `zip`, ...) collect the producer first, so they do not
+  end on an endless one; `size` is nil as CRuby's for a `to_enum` without a size block, and `to_enum(:m) { size }` (a size
+  block) is not lowered; `StopIteration#result` is not set; a blockless `each_slice` / `each_cons` / `each_with_index` of an
+  Array is the Array of the slices, which has no `next`.
 
 ## Build time of the dynamic-name paths
 

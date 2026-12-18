@@ -334,7 +334,18 @@ typedef struct RuntimeGuard {
     mrbbc_gc_leave(&set_f_);                                        \
   } while (0)
 
-enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE };
+enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE, LZ_WITH_INDEX };
+/* A walk over the values a to_enum Enumerator's producer yields (enumobj_walk): fn gets each value and answers 0 (go on), 1
+ * (stop: the producer is left by a break, so its ensure clauses run) or 2 (stop with an unwind of the callback's own pending). */
+typedef struct EnumWalk EnumWalk;
+struct EnumWalk {
+  int (*fn)(EnumWalk *w, const MV *item);
+  void *ctx;
+  MV home; /* the identity of the break (a GC frame of no roots has it as its base) */
+  int stopped;
+};
+RT_SHARED int enumobj_value(const MV *v);
+RT_SHARED void enumobj_walk(MV *dst, const MV *e, EnumWalk *w);
 
 typedef struct MAry {
   long len, cap;
