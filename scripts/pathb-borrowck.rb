@@ -1035,23 +1035,48 @@ RETURNS_DESTINATION = %w[memcpy memmove memset].freeze
 BORROW_RODATA = {}
 
 # Which functions may free or destroy an object, for the frames that hold a closure over this (LocalLifetime#this_closure_frame?): a callee
-# could delete the object the closure refers to, which no loan states. A first-party function may free when its body calls free,
-# operator delete, a deleting or explicit destructor, makes an indirect call, or calls a function that may free (propagated over the call
-# graph of the module). A library function (a body-less declaration or a (system) one) is judged by its name alone: it may free when it is
-# a member that frees or moves (reset, clear, erase, push_back, assign, operator=, a destructor, ...) of a class that the program names
-# (a token of a first-party function's name that no library function's name has), as unique_ptr<A>::reset or vector<A>::push_back.
+# could delete the object the closure refers to, which no loan states. A call of such a frame is refused unless it is provably free-free.
+#
+# A first-party function may free when its body calls `free`, `operator delete`, a deleting destructor or `realloc`, makes an indirect call,
+# or calls a function that may (propagated over the call graph of the module, so go -> mid -> die is found). A call of a library function
+# (a (system) function, or a declaration without a body) is DENIED BY DEFAULT and allowed only when
+#   - it is a const member (an accessor, an iterator operation), or
+#   - every identifier in its mangled name is plain: a standard class, algorithm or member that is on the PLAIN list (or an `__`/`_M_`
+#     internal), so no class of the program is reachable from its template arguments (a user class, a base class, a function type, a
+#     closure type, an unknown name is not plain), or
+#   - it constructs a std::function, or is a C function (not freeing).
+# A closure type in the call's name or arguments is replaced by its call operators, which join the call graph: the call frees when an
+# operator may (an algorithm's lambda that deletes), and a closure whose operators are not found refuses the call. A std::function call
+# may reach any closure type that the module makes a std::function of, or an unknown callable (a function pointer, bind); a std::function
+# copy, assignment, reset or destructor destroys such a closure, so it may free when the destructor of one may.
 module MayFree
-  FREEING = %w[reset clear erase pop_back pop_front push_back emplace_back emplace insert resize reserve assign shrink_to_fit swap
-               push_front emplace_front _M_erase _M_realloc_insert _M_default_append _M_fill_insert _M_range_insert _M_assign_aux].freeze
+  PLAIN = %w[vector basic_string char_traits allocator allocator_traits map set multimap multiset unordered_map unordered_set list deque
+             forward_list stack queue priority_queue pair tuple array less greater equal_to hash default_delete unique_ptr shared_ptr
+             weak_ptr string_view basic_string_view basic_ostream basic_istream basic_ostringstream basic_istringstream basic_stringstream
+             basic_ios ios_base basic_streambuf basic_ifstream basic_ofstream basic_fstream basic_filebuf basic_stringbuf locale char_traits
+             sort stable_sort find find_if find_if_not count count_if for_each copy copy_if fill accumulate max min max_element min_element
+             lower_bound upper_bound binary_search reverse unique make_unique make_shared _MakeUniq terminate current_exception rethrow_exception uncaught_exceptions remove remove_if replace replace_if partition stable_partition any_of
+             all_of none_of transform iota swap move forward remove_reference type enable_if is_same integral_constant true_type false_type
+             push_back emplace_back pop_back push_front pop_front emplace insert erase clear resize reserve assign shrink_to_fit reset
+             release get size empty begin end cbegin cend rbegin rend front back data c_str append substr rfind compare at count lower
+             find_first_of find_last_of find_first_not_of find_last_not_of replace to_string stoi stol stoul stoll stod stof getline
+             operator ostream istream endl flush put write read tellg seekg good fail bad eof open close is_open str memcpy use_count
+             unique owner_before swap_ranges nth_element partial_sort is_sorted merge inplace_merge set_union set_intersection
+             set_difference equal mismatch search adjacent_find lexicographical_compare make_pair make_tuple tie get_deleter
+             iterator_traits difference_type value_type iterator_category reference pointer size_type iterator const_iterator
+             __cxx11 __gnu_cxx __detail __normal_iterator __ops _Iter_less_iter _Iter_comp_iter _Val_less_iter].freeze
+  PLAIN_SET = PLAIN.each_with_object({}) { |t, h| h[t] = true }.freeze
   @may = {}
-  @user = {}
   @known = {}
+  @closure_names = {}
+  @lib_closures = {}
 
+  # The identifiers of a mangled name (the length-prefixed names); substitutions, literals and constructor/destructor markers are skipped.
   def self.tokens(name)
     out = []
     i = 0
     while i < name.length
-      if (m = name[i..].match(/\A(?:[ST][0-9A-Z]*_|L[a-z]n?[0-9]+E)/))
+      if (m = name[i..].match(/\A(?:[ST][0-9A-Z]*_|L[a-z]n?[0-9]+E|[CD][0-5](?=[EI]))/))
         i += m[0].length
       elsif name[i] =~ /[1-9]/
         j = i
@@ -1067,67 +1092,103 @@ module MayFree
     out
   end
 
-  # The class and namespace names of a first-party member function's name (_ZN1A2goEv: A; a constructor, destructor or operator keeps
-  # its class), not the member's own name.
-  def self.scope_tokens(name)
-    m = name.match(/\A_ZZ?N[KVR]*/)
-    return [] unless m
-    i = m[0].length
-    out = []
-    while name[i] =~ /[1-9]/
-      j = i
-      j += 1 while name[j] =~ /[0-9]/
-      n = name[i...j].to_i
-      out << name[j, n]
-      i = j + n
-    end
-    out.pop if name[i] == 'E' && !out.empty?
-    out.select { |t| t && t.length >= 1 && t =~ /\A[A-Za-z_]\w*\z/ }
-  end
-
   def self.name_frees?(n)
-    n == 'free' || n == 'realloc' || n =~ /\A_Zd[la]Pv/ || n =~ /D[012]Ev\z/ && !n.start_with?('_ZNSt') && !n.start_with?('_ZNKSt')
+    n == 'free' || n == 'realloc' || n =~ /\A_Zd[la]Pv/ ? true : false
   end
 
-  def self.library_frees?(n)
-    return true if n == 'free' || n == 'realloc' || n =~ /\A_Zd[la]Pv/
-    toks = tokens(n)
-    freeing = n =~ /D[012]Ev\z/ || n =~ /E(aS|pL)[A-Z]/ || toks.any? { |t| FREEING.include?(t) }
-    freeing && toks.any? { |t| @user[t] }
+  def self.plain_token?(t)
+    PLAIN_SET[t] || t.start_with?('__') || t.start_with?('_M_')
+  end
+
+  # [deny, [call operators and pseudo functions the call reaches]] for a call of a function the module has no body of (or a library one).
+  def self.library(n, args = nil)
+    return [true, []] if name_frees?(n)
+    return [false, []] unless n.start_with?('_Z') # a C function
+    return [false, []] if n =~ /\A_Zn[wa]/ # operator new
+    deps = []
+    s = n
+    @closure_names.each do |c, ops|
+      t = c[2..]
+      next unless s.include?(t)
+      s = s.gsub(t, '')
+      deps.concat(ops)
+    end
+    ((args ? closures_in(args) : []) + (@lib_closures[n] || [])).uniq.each { |c| deps.concat(@closure_names[c] || []) }
+    if s.include?('Ul')
+      # A closure type written with substitutions that differ from its own name: it is the closure of an argument (closures_in), and its
+      # text is cut out (Z <encoding> E Ul <parameters> E [number] _).
+      cut = s.gsub(/(?<=[IE])Z[A-Za-z0-9_]*?Ul[A-Za-z0-9_]*?E[0-9]*_/, '')
+      return [true, deps] if cut.include?('Ul') || deps.empty?
+      s = cut
+    end
+    if s =~ /St8function|_Function_base|_Function_handler/
+      return [false, deps] if s =~ /\A_ZNSt8functionI.*EC[12]/ # a new std::function
+      return [false, deps] if s.start_with?('_ZNKSt8functionI') && s !~ /EclE/ # operator bool
+      deps << (s =~ /EclE/ ? '<stdfn-call>' : '<stdfn-drop>')
+      return [false, deps]
+    end
+    return [false, deps] if s.start_with?('_ZNKSt') || s.start_with?('_ZNK9__gnu_cxx') # a const member: an accessor
+    lib = s.start_with?('_ZSt') || s.start_with?('_ZNSt') || s.start_with?('_ZN9__gnu_cxx')
+    return [false, deps] if lib && tokens(s).all? { |t| plain_token?(t) }
+    [true, deps]
+  end
+
+  def self.closures_in(x, out = [])
+    return out unless x.is_a?(Array)
+    out << x[1].to_s if x[0] == 'struct' && x[1].is_a?(IRStr) && @closure_names.key?(x[1].to_s)
+    x.each { |y| closures_in(y, out) }
+    out
   end
 
   def self.walk(x, calls)
     return unless x.is_a?(Array)
     if x[0] == 'call'
       if x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
-        calls << x[2].name
+        calls << [x[2].name, closures_in(x.drop(3))]
       elsif x.length >= 3
         calls << :indirect
       end
     elsif x[0] == 'call-borrow' && x.length >= 5 && x[4].is_a?(IRSym)
-      calls << x[4].name
+      calls << [x[4].name, closures_in(x.drop(5))]
     end
     x.each { |y| walk(y, calls) }
   end
 
   def self.build(forms, system_names)
     @may = {}
-    @user = {}
     @known = {}
-    first = []
+    @closure_names = {}
+    @lib_closures = {}
+    CLOSURE_OPS.each { |c, ops| @closure_names[c] = ops }
     graph = {}
+    handler_closures = []
+    handler_unknown = false
     forms.each do |f|
       next unless f.is_a?(Array) && f[0] == 'function' && f[1].is_a?(IRStr)
       n = bname(f[1])
-      unless system_names[n]
-        first << n
+      if system_names[n]
+        @lib_closures[n] = closures_in(f.drop(2).select { |y| y.is_a?(Array) && y[0] == 'params' })
+        if n =~ /_Function_handler|_Base_manager/ && n !~ /_Function_handlerIvvE/
+          found = @closure_names.keys.select { |c| n.include?(c[2..]) }
+          handler_closures.concat(found)
+          rest = found.empty? ? n : n.gsub(/#{found.map { |c| Regexp.escape(c[2..]) }.join('|')}/, '')
+          handler_unknown = true if rest.include?('Ul') || rest =~ /PF|_Bind|Mem_fn|MF|MK/
+        end
+      else
         @known[n] = true
         calls = []
         walk(f, calls)
         graph[n] = calls.uniq
       end
     end
-    first.each { |n| scope_tokens(n).each { |t| @user[t] = true } }
+    handler_closures.uniq!
+    graph['<stdfn-call>'] = handler_closures.flat_map { |c| @closure_names[c].map { |o| [o, []] } }
+    graph['<stdfn-call>'] << :indirect if handler_unknown
+    drops = []
+    graph.each_key { |g| handler_closures.each { |c| drops << g if g.start_with?(c) && g =~ /D[012]Ev\z/ } }
+    graph['<stdfn-drop>'] = drops.map { |d| [d, []] }
+    graph['<stdfn-drop>'] << :indirect if handler_unknown && false
+    @known['<stdfn-call>'] = @known['<stdfn-drop>'] = true
     callers = Hash.new { |h, k| h[k] = [] }
     work = []
     graph.each do |n, calls|
@@ -1135,11 +1196,17 @@ module MayFree
       calls.each do |c|
         if c == :indirect
           hit = true
-        elsif graph.key?(c)
-          callers[c] << n
-          hit = true if c =~ /D0Ev\z/
+          next
+        end
+        name, closures = c
+        closures.each { |cl| (@closure_names[cl] || []).each { |o| graph.key?(o) ? callers[o] << n : (hit = true) } }
+        if graph.key?(name)
+          callers[name] << n
+          hit = true if name =~ /D0Ev\z/
         else
-          hit = true if name_frees?(c) || library_frees?(c)
+          deny, deps = library(name)
+          hit = true if deny
+          deps.each { |d| graph.key?(d) ? callers[d] << n : (hit = true) }
         end
       end
       if hit
@@ -1157,9 +1224,11 @@ module MayFree
     end
   end
 
-  def self.call?(n)
+  # Whether a call of N (with the argument forms ARGS) from a frame may free or destroy an object.
+  def self.call?(n, args = nil)
     return @may[n] || false if @known[n]
-    name_frees?(n) || library_frees?(n)
+    deny, deps = library(n, args)
+    deny || deps.any? { |d| @may[d] || !@known[d] }
   end
 end
 
@@ -4186,7 +4255,7 @@ class LocalLifetime
     return eh if eh
     summary = @call_effects.lookup(x[2].name)
     raise BorrowRefused, 'calls require lifetime/effect contracts' unless summary
-    if this_closure_frame? && MayFree.call?(x[2].name)
+    if this_closure_frame? && MayFree.call?(x[2].name, x.drop(3))
       raise BorrowRefused, "a function that holds a closure over this (or a std::function) calls something that may free or destroy an object"
     end
     if summary[:throws] && x[2].name != @name

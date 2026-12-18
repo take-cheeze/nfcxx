@@ -1,5 +1,5 @@
 // EXIT: 3
-// DIAG: refused: calls require lifetime/effect contracts
+// DIAG: refused: a function that holds a closure over this
 // The same with a unique_ptr that is reset while the closure lives.
 #include <memory>
 struct A {

@@ -2013,18 +2013,30 @@ gives on main: a returned closure's loan kind is not derived from its call opera
 `std::function`, among its locals refuses a call of `free`, `operator delete` or a deleting destructor, so `delete this` with such a closure
 live is refused (`this_delete_this_refused.cpp`).
 
-**A callee that frees the object** (`this_callee_*_refused.cpp`). The refusal above was local to the frame. A frame that holds a closure over this (or a
-`std::function`, which may hold one) also refuses every call of a function that *may free or destroy an object* (`MayFree`, computed once per
-module from the call graph): a first-party function whose body calls `free`, `operator delete`, a destructor, makes an indirect call, or calls
-a function that may (propagated to its callers, so `go -> mid -> die` is found), and a library function (a (system) function or a declaration
-without a body) that is one of the members that free or move (`reset`, `clear`, `erase`, `pop_back`, `push_back`, `emplace*`, `insert`, `resize`,
-`assign`, `swap`, `operator=`, a destructor) of a class the program names: a name token that is the class of a first-party member function
-(`unique_ptr<A>::reset`, `vector<unique_ptr<A>>::clear`, `vector<A>::push_back`). A call of the same members on `unique_ptr<int>` or `vector<int>`
-is not refused, and the in-frame idioms of this section (algorithms, a member vector grown beside a closure, a local `unique_ptr<int>`)
-stay accepted. This is deliberately coarse: a function that holds such a closure and also calls a helper that deletes some other object is
-refused too, Not covered: an explicit destructor call of a class whose destructor is
-trivial (no call is emitted, nothing is freed), and an object freed through a global owner by a callee the module cannot see. A closure made and used inside one member function (the shape that remains) cannot be
-outlived by anything but the object's own destruction inside that function or a callee that deletes it, the latter being the plain-reference gap.
+**A callee that frees the object** (`this_callee_*_refused.cpp`, `this_owner_*_refused.cpp`, `this_algo_*_refused.cpp`). The refusal above was local to the
+frame. A frame that holds a closure over this (or a `std::function`, which may hold one) refuses every call that is not provably free-free
+(`MayFree`, computed once per module from the call graph), by default, not by a list of what frees:
+
+- A first-party function may free when its body calls `free`, `operator delete`, a deleting destructor or `realloc`, makes an indirect call, or
+  calls a function that may (propagated to its callers, so `go -> mid -> die` is found).
+- A library call (a `(system)` function or a declaration without a body) is **denied** unless it is (i) a const member of a standard class
+  (an accessor, an iterator operation), (ii) a call whose every identifier is *plain*: a standard class, algorithm or member on a fixed list
+  (`vector`, `basic_string`, `unique_ptr`, `sort`, `push_back`, `reset`, ...) or an `__`/`_M_` internal, so that no class of the program is
+  reachable from its template arguments (a user class, **a base class** such as `shared_ptr<Base>`, `std::any`, `std::variant`, a function
+  type, a closure type or any name not on the list is not plain), (iii) a std::function constructor, or (iv) a C function other than `free`/`realloc`
+  (a name that does not start with `_Z`). So `unique_ptr<A>::reset`, `shared_ptr<Base>::reset`, `vector<A>::push_back`, `vector<unique_ptr<A>>::clear`,
+  `optional<A>` and `any` operations, and a non-member of a user type from another unit are refused, while `unique_ptr<int>::reset`,
+  `vector<int>::push_back`, `std::string` and `std::sort` over ints are not.
+- **Closures.** A closure type in a library call (its text in the name, or the closure struct of the callee's parameters) is replaced by its call
+  operators, which join the call graph: an algorithm whose lambda deletes, resets a `unique_ptr<A>` or clears the vector that owns the object
+  frees (`for_each(..., [](auto& p) { delete p.release(); })`). A closure that cannot be matched to operators refuses the call.
+- **std::function.** A call may reach every closure type that the module makes a `std::function` of (found in the library's
+  `_Function_handler`/`_Base_manager` instances), and an unknown callable (a function pointer, `bind`) frees; a copy, assignment, `reset` or
+  destructor may free when the destructor of one of those closures does.
+
+The rule is deliberately coarse (a function that holds such a closure and also deletes some other object is refused, and so is `new`/`delete` of a local),
+and still trusts the standard class names of the list: a user class named like one of them is not distinguished. Not covered: an explicit destructor
+call of a class whose destructor is trivial (no call is emitted, nothing is freed), and an object freed through a global owner by a callee the module cannot see.
 
 **Not covered, still refused.** The common first-party shape `S->def_command("x", [this](Call& c) { ... })` hands the closure to a function that
 stores it: refused, correctly. `[*this]` (a copy of the object, an unnamed field of class type) keeps no layout. A lambda with a captured
