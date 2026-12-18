@@ -76,7 +76,7 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMHash = 68, kMEachIndex = 69, kMBitLength = 70, kMSplit = 71, kMAncestors = 72, kMHashInvert = 73, kMUniqBang = 74,
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
     kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89, kMTimesAry = 90,
-    kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96;
+    kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96, kMSingletonClassP = 97;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
@@ -3454,6 +3454,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "to_r") code = kMToR;
   else if (name == "numerator") code = kMNumerator;
   else if (name == "denominator") code = kMDenominator;
+  else if (name == "singleton_class?") code = kMSingletonClassP;
   else return false;
   return true;
 }
@@ -20759,8 +20760,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // A method (or a block of one) of a reopened core class (`class Integer; def [](i) (self >> i) & 1 end end`): a self
         // call of a name the program does not define is the core method of self, an explicit call on self (lower_send
         // lowers it or refuses it as for any receiver)
-        if (sh.defined.count(name) == 0 && kind != Kind::Main && kind != Kind::Class && n != 15 &&
-            core_class_scope(sh, irep)) {
+        // The same for the public core methods a module's method may call on its self whichever class that is (ActiveSupport's
+        // deep_merge! merge!, autoload's name, mattr_reader's singleton_class?): the program defines none, so self's call of
+        // one is the core method, and a self with none raises NoMethodError, as CRuby's.
+        const bool core_self_name = name == "merge!" || name == "slice" || name == "name" || name == "singleton_class?";
+        if (sh.defined.count(name) == 0 && kind != Kind::Main && kind != Kind::Class && (n != 15 || name == "slice") &&
+            (core_class_scope(sh, irep) || core_self_name)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           SendMode mode = SendMode::kDirect;
           if (send_family(name, mode)) {
