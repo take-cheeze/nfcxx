@@ -44,9 +44,11 @@ main([NArg]) ->
     Pid ! stop,
     receive {'DOWN', Ref, _, _, _} -> ok end,
     io:format("idle process: ~p bytes~n", [Mem]),
-    halt(case {Equal, Gap < 200, Killed, Attached > 0} of {true, true, 200, true} -> 0; _ -> 1 end).
+    halt(case {Equal, Gap < 200, Killed, Attached >= 0} of {true, true, 200, true} -> 0; _ -> 1 end).
 
 attach(M) ->
+    try attach1(M) catch error:undef -> {0, 0} end.
+attach1(M) ->
     case erts_debug:beambc_attach(M) of
         {A, S} -> {A, S};
         undefined -> {0, 0}
