@@ -136,6 +136,59 @@ module Beambc
       end
     end
 
+    # bs_match: the commands run in order on the match context; the first that does not hold jumps to the fail label.
+    def bs_match(fail, ctx, cmds)
+      ctx_s = val(ctx)
+      l = ["{ ErlSubBits *sb = BC_SB(#{ctx_s});"]
+      i = 0
+      while i < cmds.size
+        c = cmds[i]
+        raise Unsupported, "bs_match command operand" unless c[0] == :a
+
+        name = @bf.atom_name(c[1])
+        take = lambda do |n|
+          args = cmds[i + 1, n]
+          i += n + 1
+          args
+        end
+        case name
+        when "ensure_at_least"
+          stride, unit = take.call(2).map { |o| num(o) }
+          l << "  if (sb->end - sb->start < #{stride}#{unit > 1 ? " || ((sb->end - sb->start) - #{stride}) % #{unit} != 0" : ""}) #{fail_to(fail)}"
+        when "ensure_exactly"
+          stride, = take.call(1).map { |o| num(o) }
+          l << "  if (sb->end - sb->start != #{stride}) #{fail_to(fail)}"
+        when "skip"
+          stride, = take.call(1).map { |o| num(o) }
+          l << "  sb->start += #{stride};"
+        when "get_tail"
+          _live, _unit, dest = take.call(3)
+          l << "  { Eterm b = bc_sub_bits(c_p, sb, sb->start, sb->end - sb->start); #{dst(dest)} = b; }"
+        when "binary"
+          _live, _flags, size, unit, dest = take.call(5)
+          bits = "#{num_val(size)} * #{num_val(unit)}"
+          l << "  { Eterm b = bc_sub_bits(c_p, sb, sb->start, #{bits}); sb->start += #{bits}; #{dst(dest)} = b; }"
+        when "integer"
+          _live, flags, size, unit, dest = take.call(5)
+          l << "  { Eterm r; c_p->stop = E; r = erts_bs_get_integer_2(c_p, #{num_val(size)} * #{num_val(unit)}, #{num_val(flags)}, sb); #{dst(dest)} = r; }"
+        when "=:="
+          _live, size, value = take.call(3)
+          l << "  { if (bc_peek_bits(sb, #{num_val(size)}) != #{num_val(value)}UL) #{fail_to(fail)} sb->start += #{num_val(size)}; }"
+        else
+          raise Unsupported, "bs_match command #{name}"
+        end
+      end
+      l << "}"
+      l
+    end
+
+    def num_val(o)
+      raise Unsupported, "bs_match operand #{o[0]}" unless %i[u i].include?(o[0])
+      raise Unsupported, "bs_match operand is negative" if o[1].negative?
+
+      o[1].to_s
+    end
+
     # An integer that is not a small is a literal of the module, in external term format after the ones of the file.
     def big_literal(v)
       @big ||= {}
@@ -523,6 +576,69 @@ module Beambc
           "      #{dst(ops[5])} = r; }",
           "  } while (0); }"
         ]
+
+      # binary matching
+      when "bs_start_match3", "bs_start_match4"
+        if name == "bs_start_match3"
+          fail, bin, live, dest = ops[0], ops[1], num(ops[2]), ops[3]
+        else
+          fail, live, bin, dest = ops[0], num(ops[1]), ops[2], ops[3]
+          if fail[0] == :a && @bf.atom_name(fail[1]) == "resume" # a context that is already one: nothing to do
+            return dst(dest) == val(bin) ? [] : ["#{dst(dest)} = #{val(bin)};"]
+          end
+        end
+        no_fail = fail[0] == :a # no_fail: the compiler knows it is a binary
+        bad = no_fail ? "{ c_p->fvalue = ctx; BC_RAISE(BADMATCH, #{errstub}); }" : fail_to(fail)
+        ["{ Eterm ctx = #{val(bin)}, out;",
+         "  if (!bc_start_match(c_p, reg, &E, #{live}, ctx, &out)) #{bad}",
+         "  #{dst(dest)} = out; }"]
+      when "bs_get_position" then ["#{dst(ops[1])} = make_small(BC_SB(#{val(ops[0])})->start);"]
+      when "bs_set_position" then ["BC_SB(#{val(ops[0])})->start = unsigned_val(#{val(ops[1])});"]
+      when "bs_get_tail"
+        ["{ Eterm ctx = #{val(ops[0])}; E = bc_gc_preserve(c_p, reg, E, BUILD_SUB_BITSTRING_HEAP_NEED, #{num(ops[2])}, &ctx);",
+         "  { ErlSubBits *sb = BC_SB(ctx); Eterm b = bc_sub_bits(c_p, sb, sb->start, sb->end - sb->start); #{dst(ops[1])} = b; } }"]
+      when "bs_test_tail2" then ["if (BC_SB(#{val(ops[1])})->end - BC_SB(#{val(ops[1])})->start != #{num(ops[2])}) #{fail_to(ops[0])}"]
+      when "bs_test_unit" then ["if ((BC_SB(#{val(ops[1])})->end - BC_SB(#{val(ops[1])})->start) % #{num(ops[2])}) #{fail_to(ops[0])}"]
+      when "bs_skip_bits2"
+        sz = ops[2]
+        if sz[0] == :a && @bf.atom_name(sz[1]) == "all"
+          ["{ ErlSubBits *sb = BC_SB(#{val(ops[1])}); if ((sb->end - sb->start) % #{num(ops[3])}) #{fail_to(ops[0])} sb->start = sb->end; }"]
+        else
+          ["{ ErlSubBits *sb = BC_SB(#{val(ops[1])}); Uint bits;",
+           "  if (!bc_field_bits(#{val(sz)}, #{num(ops[3])}, &bits) || sb->start + bits > sb->end) #{fail_to(ops[0])}",
+           "  sb->start += bits; }"]
+        end
+      when "bs_get_binary2"
+        sz = ops[3]
+        live = num(ops[2])
+        l = ["{ Eterm ctx = #{val(ops[1])}; Eterm r; Uint bits = 0;"]
+        if sz[0] == :a && @bf.atom_name(sz[1]) == "all"
+          l << "  E = bc_gc_preserve(c_p, reg, E, BUILD_SUB_BITSTRING_HEAP_NEED, #{live}, &ctx);"
+          l << "  { ErlSubBits *sb = BC_SB(ctx); if ((sb->end - sb->start) % #{num(ops[4])}) #{fail_to(ops[0])} c_p->stop = E; r = erts_bs_get_binary_all_2(c_p, sb); }"
+        else
+          l << "  if (!bc_field_bits(#{val(sz)}, #{num(ops[4])}, &bits)) #{fail_to(ops[0])}"
+          l << "  E = bc_gc_preserve(c_p, reg, E, BUILD_SUB_BITSTRING_HEAP_NEED, #{live}, &ctx);"
+          l << "  c_p->stop = E; r = erts_bs_get_binary_2(c_p, bits, BC_SB(ctx));"
+          l << "  if (is_non_value(r)) #{fail_to(ops[0])}"
+        end
+        l << "  #{dst(ops[6])} = r; }"
+        l
+      when "bs_get_integer2"
+        live = num(ops[2])
+        ["{ Eterm ctx = #{val(ops[1])}; Eterm r; Uint bits; Uint flags = #{num(ops[5])};",
+         "  if (!bc_field_bits(#{val(ops[3])}, #{num(ops[4])}, &bits)) #{fail_to(ops[0])}",
+         "  if (bits >= SMALL_BITS) {",
+         "    ErlSubBits *sb = BC_SB(ctx);",
+         "    if (sb->end - sb->start < bits) #{fail_to(ops[0])}",
+         "    E = bc_gc_preserve(c_p, reg, E, 1 + WSIZE(NBYTES(bits)), #{live}, &ctx);",
+         "  }",
+         "  c_p->stop = E; r = erts_bs_get_integer_2(c_p, bits, flags, BC_SB(ctx));",
+         "  if (is_non_value(r)) #{fail_to(ops[0])}",
+         "  #{dst(ops[6])} = r; }"]
+      when "bs_get_utf8", "bs_skip_utf8"
+        dest = name == "bs_get_utf8" ? ops[4] : nil
+        ["{ Eterm r = bc_get_utf8(BC_SB(#{val(ops[1])})); if (is_non_value(r)) #{fail_to(ops[0])}#{dest ? " #{dst(dest)} = r;" : ""} }"]
+      when "bs_match" then bs_match(ops[0], ops[1], ops[2][1])
 
       # maps and records
       when "put_map_assoc", "put_map_exact"
