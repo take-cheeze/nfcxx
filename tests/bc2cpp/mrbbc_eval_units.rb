@@ -3,8 +3,11 @@
 
 # Class-scope string eval from compiled units (scripts/mrbbc-eval-units.rb, mrbc runtime: mrbbc_eval_string). Each program of
 # tests/mrbbc/eval_units runs under CRuby with the discovery hook, which records the sources its class_eval and module_eval of
-# a String evaluated; the units are compiled before the program, and the native build's output must equal CRuby's, in three
-# value layouts with default and stress GC. miss.rb also calls class_eval with a source the run never saw (given an argument,
+# a String evaluated, and again with `discover --interp` (no CRuby: nfcast-rb runs the program, a string without a unit is
+# recorded and answers nil, and rounds repeat until a run finds no new string: chain.rb's strings each need the one before). The
+# two discoveries must find the same units where CRuby can run the program (not anon.rb: CRuby has no key for an anonymous class).
+# The units are compiled before the program, and the native build's output must equal CRuby's, in three value layouts with
+# default and stress GC. miss.rb also calls class_eval with a source the run never saw (given an argument,
 # which the native build cannot know to be a different source): the native run raises NotImplementedError.
 #
 #   bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb
@@ -24,8 +27,17 @@ Dir.mktmpdir('mrbbc-eval-units') do |dir|
     name = File.basename(program, '.rb')
     units = File.join(dir, "#{name}.json")
     unit_rb = File.join(dir, "#{name}_units.rb")
-    _, err, st = Open3.capture3(RbConfig.ruby, tool, 'discover', program, '-o', units)
-    raise "discover #{name}: #{err}" unless st.success?
+    # discovery in nfcast-rb: the units the native build uses (it finds anon.rb's, and what instance_eval of a class defines)
+    _, err, st = Open3.capture3(RbConfig.ruby, tool, 'discover', '--interp', program, '-o', units)
+    raise "discover --interp #{name}: #{err}" unless st.success?
+    unless name == 'anon'
+      cruby = File.join(dir, "#{name}-cruby.json")
+      _, err, st = Open3.capture3(RbConfig.ruby, tool, 'discover', program, '-o', cruby)
+      raise "discover #{name}: #{err}" unless st.success?
+      key = ->(file) { JSON.parse(File.read(file)).map { |u| [u['kind'], u['class'], u['code']] }.sort }
+      raise "#{name}: the discoveries differ:\n#{key.(units).inspect}\n#{key.(cruby).inspect}" unless key.(units) == key.(cruby)
+      checks += 1
+    end
     _, err, st = Open3.capture3(RbConfig.ruby, tool, 'generate', units, '-o', unit_rb)
     raise "generate #{name}: #{err}" unless st.success?
 
@@ -51,4 +63,4 @@ Dir.mktmpdir('mrbbc-eval-units') do |dir|
     checks += 1
   end
 end
-puts "class_eval of a String from compiled units: #{checks} checks passed (accessors, nested, miss; 3 layouts, default/stress GC)"
+puts "class_eval of a String from compiled units: #{checks} checks passed (accessors, nested, miss, chain, singleton, anon; 3 layouts, default/stress GC)"

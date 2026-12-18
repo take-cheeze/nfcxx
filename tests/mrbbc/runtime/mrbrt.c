@@ -363,6 +363,7 @@ static MClass *class_of_value(const MV *v);
 static int is_main_object(const MV *v);
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 static MClass *class_registry = NULL;
+static long anon_class_seq = 0; /* anonymous classes and modules made so far (MClass.anon_id) */
 static int gem_const_hidden(const char *name); /* mrbgem layers: a class of a removed gem */
 static int host_argc;
 static char **host_argv;
@@ -21524,6 +21525,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
     c->key = c->name = "Module";
     c->is_module = 1;
     c->anon = 1;
+    c->anon_id = ++anon_class_seq;
     meth_epoch++;
     c->next = class_registry;
     class_registry = c;
@@ -21540,6 +21542,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   inherit_members(c, sup);
   meth_epoch++;
   c->anon = 1;
+    c->anon_id = ++anon_class_seq;
   /* registered (as a class is, for the name lookups of a raise and a rescue): named by its constant, see mrbbc_setconst */
   c->next = class_registry;
   class_registry = c;
@@ -21572,6 +21575,7 @@ void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclas
     c->key = c->name = "Module";
     c->is_module = 1;
     c->anon = 1;
+    c->anon_id = ++anon_class_seq;
     meth_epoch++;
     c->next = class_registry;
     class_registry = c;
@@ -21648,6 +21652,7 @@ void mrbbc_data_define(MV *dst, const MV *recv) {
   meth_epoch++;
   c->is_data = 1;
   c->anon = 1;
+    c->anon_id = ++anon_class_seq;
   c->next = class_registry;
   class_registry = c;
   set_obj(dst, MRBBC_CLS, c);
@@ -23528,6 +23533,7 @@ void mrbbc_struct_new(MV *dst) {
   meth_epoch++;
   c->is_struct = 1;
   c->anon = 1;
+    c->anon_id = ++anon_class_seq;
   set_obj(dst, MRBBC_CLS, c);
 }
 
@@ -34189,39 +34195,80 @@ void mrbbc_require(MV *dst, const MV *feature) {
  * raises NotImplementedError (CRuby's TypeError for an argument that is not a String; class_eval and module_eval need a class),
  * except for a string with a compiled unit: class_eval and module_eval of a class look the pair (the class's name, the source)
  * up in the program's constant MRBBC_EVAL_UNITS, a Hash of "Class\0source" to a lambda that runs the source's code as a class
- * block of that class (scripts/mrbbc-eval-units.rb makes it from the strings a boot evaluated). The call's value is the lambda's. */
+ * block of that class (scripts/mrbbc-eval-units.rb makes it from the strings a boot evaluated). The call's value is the lambda's.
+ * instance_eval of a class has the key "s:Name"; an anonymous class's key is "#<anon:N>" and its lambda gets the class. */
+/* (the units' key of an anonymous class: the order it was made in, which a boot repeats) */
+static void eval_unit_key(char *out, size_t n, const MClass *c, int singleton) {
+  if (c->anon) snprintf(out, n, "%s#<anon:%ld>", singleton ? "s:" : "", c->anon_id);
+  else snprintf(out, n, "%s%s", singleton ? "s:" : "", c->name);
+}
+
+/* MRBBC_EVAL_RECORD=FILE (scripts/mrbbc-eval-units.rb discover --interp): a string without a unit is not an error but a line of FILE,
+ * {"kind":"class_eval","class":"Model","anon":0,"code":"..."}, and the call is nil, so the run goes on to the next string. */
+static void eval_record(const char *file, const char *kind, const MClass *c, const MV *src) {
+  FILE *f = fopen(file, "a");
+  const unsigned char *p = (const unsigned char *)str_of(src)->p;
+  long i;
+  if (f == NULL) return;
+  fprintf(f, "{\"kind\":\"%s\",\"class\":", kind);
+  if (c->anon) fprintf(f, "null,\"anon\":%ld,\"code\":\"", c->anon_id);
+  else fprintf(f, "\"%s\",\"anon\":0,\"code\":\"", c->name);
+  for (i = 0; i < str_of(src)->len; i++) {
+    if (p[i] == '"' || p[i] == '\\') fprintf(f, "\\%c", p[i]);
+    else if (p[i] < 0x20) fprintf(f, "\\u%04x", p[i]);
+    else fputc(p[i], f);
+  }
+  fputs("\"}\n", f);
+  fclose(f);
+}
+
 void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src) {
   char msg[200];
-  if (strcmp(name, "instance_eval") != 0 && strcmp(name, "eval") != 0 && tag_of(recv) != MRBBC_CLS) no_method(name, recv);
+  const int is_instance = strcmp(name, "instance_eval") == 0;
+  if (!is_instance && strcmp(name, "eval") != 0 && tag_of(recv) != MRBBC_CLS) no_method(name, recv);
   if (tag_of(src) != MRBBC_STR) {
     snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(src));
     mrbbc_raise("TypeError", msg);
   }
-  if (tag_of(recv) == MRBBC_CLS && (strcmp(name, "class_eval") == 0 || strcmp(name, "module_eval") == 0)) {
-    MV roots[4], units;
+  /* class_eval, module_eval of a class and instance_eval of a class (its singleton class: the unit runs as obj.instance_eval { }) */
+  if (tag_of(recv) == MRBBC_CLS && strcmp(name, "eval") != 0) {
+    MV roots[5], units = nil_value();
     MrbbcGCFrame frame;
-    const char *cname = cls_of(recv)->name;
-    size_t cn = strlen(cname);
+    char kbuf[64];
+    const char *cname;
+    size_t cn;
     long idx;
+    eval_unit_key(kbuf, sizeof kbuf, cls_of(recv), is_instance);
+    cname = kbuf;
+    cn = strlen(cname);
     if (const_lookup(&units, object_cls(), "MRBBC_EVAL_UNITS") && tag_of(&units) == MRBBC_HASH) {
       char *keybuf = malloc(cn + 1 + (size_t)str_of(src)->len);
       memcpy(keybuf, cname, cn);
       keybuf[cn] = '\0';
       memcpy(keybuf + cn + 1, str_of(src)->p, (size_t)str_of(src)->len);
-      mrbbc_gc_enter(&frame, roots, 4);
+      mrbbc_gc_enter(&frame, roots, 5);
       rc_fput(&roots[0], units);
+      rc_fput(&roots[4], *recv);
       rc_fput(&roots[1], new_str_value(keybuf, (long)(cn + 1 + (size_t)str_of(src)->len)));
       free(keybuf);
       idx = hash_index(hash_of(&roots[0]), &roots[1]);
       if (idx >= 0) {
         rc_fput(&roots[2], hash_of(&roots[0])->vals[idx]);
         rc_fput(&roots[3], nil_value());
-        mrbbc_yield(&roots[3], &roots[2], &roots[3], 0);
+        /* an anonymous class's unit takes the class (its lambda has no constant to name it) */
+        mrbbc_yield(&roots[3], &roots[2], &roots[3], 1); /* (argv is 1-based: the class is roots[4]) */
         if (!mrbbc_unwinding()) rc_fput(dst, roots[3]);
         mrbbc_gc_leave(&frame);
         return;
       }
       mrbbc_gc_leave(&frame);
+    }
+    if (getenv("MRBBC_EVAL_RECORD") != NULL) {
+      eval_record(getenv("MRBBC_EVAL_RECORD"), name, cls_of(recv), src);
+      rc_fput(dst, nil_value());
+      return;
+    }
+    if (tag_of(&units) == MRBBC_HASH) {
       snprintf(msg, sizeof msg, "%s of a String is not supported: a closed world has no eval (no compiled unit of this source for %s)", name, cname);
       mrbbc_raise("NotImplementedError", msg);
     }
