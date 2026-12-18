@@ -1,0 +1,1 @@
+- Design note `docs/notes/beam-pathb.md`: a proposed BEAM front end (`tools/beambc`) for Erlang, Elixir and Gleam that lowers `.beam` bytecode to Path B IR as `ocamlbc` does for OCaml. Nothing is implemented.
