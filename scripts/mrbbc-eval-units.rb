@@ -21,6 +21,7 @@
 # A source that is not a self-contained body (it reads the caller's locals, or needs its file and line) is not a unit: discover
 # keeps it, and the lowering or the run reports it. An anonymous class has no name to put before the block: the CRuby
 # discovery skips it, and --interp gives it the key "#<anon:N>" (N-th anonymous class made) with a unit that takes the class.
+require 'fileutils'
 require 'json'
 require 'open3'
 require 'rbconfig'
@@ -78,6 +79,37 @@ def generate(units)
   out << "}.freeze\n"
 end
 
+# A program that is several files concatenated, each after a `# ---- PATH` line (a closed world's sources in load order), is
+# split back into those files when the runtime keeps source positions (RT_CFLAGS=-DMRBBC_SOURCE_POSITIONS=1) or SPLIT=1 is
+# in the environment: they are compiled as separate files (ScriptWorldMrbbcBuild.lower_ir takes a list), so a frame of an
+# uncaught error's backtrace names its own file and line. The text before the first marker is "prelude.rb". The names are the
+# paths made relative (a gem's from its own directory); the compile runs in DIR, where the parts are written. Returns [names, ...]; the
+# program itself when it has no marker.
+MARKER = /\A# ---- (.+)\z/
+
+def split_marked(program, dir)
+  parts = []
+  File.foreach(program, encoding: "UTF-8") do |line|
+    if (m = MARKER.match(line.chomp.scrub)) then parts << [m[1], +'']
+    else
+      (parts << ['prelude.rb', +''] if parts.empty?)
+      parts.last[1] << line
+    end
+  end
+  return [program] unless parts.size > 1 && parts.any? { |name, _| name != 'prelude.rb' }
+
+  seen = {}
+  parts.map do |name, text|
+    # relative, so the compile reads the part (an absolute name is the real file); a gem's path from its directory: "gems/NAME-V/lib/..."
+    rel = name == 'prelude.rb' ? name : name.sub(%r{\A/+}, '').sub(%r{\A.*/gems/(?=[^/]+-\d[^/]*/)}, '')
+    rel = "#{seen[rel] += 1}-#{rel}" if seen.key?(rel)
+    seen[rel] ||= 0
+    FileUtils.mkdir_p(File.dirname(File.join(dir, rel)))
+    File.binwrite(File.join(dir, rel), text)
+    rel
+  end
+end
+
 # --interp: discover without CRuby, in nfcast-rb, to a fixed point (see the head of this file)
 def discover_interp(program, out, args, max_rounds: 20)
   require_relative '../bc2cpp/tools/script_world/mrbbc_build'
@@ -92,7 +124,11 @@ def discover_interp(program, out, args, max_rounds: 20)
       ir = File.join(dir, 'program.ir')
       # a round has not seen every string yet: the calls of the methods they define are looked up at run time, not refused
       ENV['MRBBC_LOWER_UNKNOWN_SENDS'] = '1'
-      File.binwrite(ir, ScriptWorldMrbbcBuild.lower_ir(sources: [unit_rb, program], dir: dir))
+      split = ENV['SPLIT'] == '1' || ENV.fetch('RT_CFLAGS', '').include?('MRBBC_SOURCE_POSITIONS=1')
+      names = split ? split_marked(program, dir) : [program]
+      # (the parts' names are relative to DIR, where the compile runs, so a backtrace names them as they are)
+      sources = names == [program] ? [unit_rb, program] : ['units.rb', *names]
+      File.binwrite(ir, Dir.chdir(names == [program] ? Dir.pwd : dir) { ScriptWorldMrbbcBuild.lower_ir(sources: sources, dir: dir) })
       rec = File.join(dir, 'record.jsonl')
       status = nil
       Open3.popen3({ 'MRBBC_EVAL_RECORD' => rec, 'NFCAST_RB_TIER' => 'off' }, nfcast, ir, *args,

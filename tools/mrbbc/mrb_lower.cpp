@@ -76,7 +76,8 @@ constexpr int kMToS = 0, kMSize = 1, kMLength = 2, kMNot = 3, kMInspect = 4, kMF
     kMHash = 68, kMEachIndex = 69, kMBitLength = 70, kMSplit = 71, kMAncestors = 72, kMHashInvert = 73, kMUniqBang = 74,
     kMReal = 75, kMImag = 76, kMConj = 77, kMArg = 78, kMAbs2 = 79, kMRect = 80, kMPolar = 81, kMRealP = 82,
     kMCompareByIdentity = 83, kMSum = 84, kMPath = 85, kMMinmax = 86, kMSvalue = 87, kMToInt = 88, kMAsciiOnly = 89, kMTimesAry = 90,
-    kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96, kMPeek = 97, kMRewind = 98, kMEach = 99;
+    kMSucc = 91, kMId2name = 92, kMStart = 93, kMToR = 94, kMNumerator = 95, kMDenominator = 96, kMSingletonClassP = 97,
+    kMPeek = 98, kMRewind = 99, kMEach = 100;
 // The one-argument builtins of mrbbc_send1_more and the block methods of mrbbc_blk_misc (enum mrbbc_send1_more, mrbbc_blk_misc).
 constexpr int kS1ToI = 0, kS1Count = 1, kS1Take = 2, kS1DeleteAt = 3, kS1Replace = 4, kS1ClockGettime = 5, kS1SliceBang = 6, kS1Cover = 7,
               kS1EachSlice = 8, kS1EachCons = 9, kS1HashDefaultEq = 10, kS1MatchBegin = 11, kS1MatchEnd = 12, kS1MatchOffset = 13,
@@ -324,6 +325,11 @@ struct Shared {
   std::unique_ptr<GemLayers> gems;               // the mrbgem layers when a gem is out (LowerOptions::without_gems)
   std::set<std::string> program_syms;            // every symbol of the module's ireps (gem layers: names for dynamic sends)
   const std::vector<std::string> *dbg_filenames = nullptr;
+  // --source-positions: the labels of the frames (bt_prepare): "<main>", "<class>", "block", then each method name; a
+  // label's index (from 1) goes above the file index in a frame's line register, the labels after the file names in the
+  // frame's name blob (mrbbc_source_positions)
+  std::vector<std::string> bt_labels;
+  std::map<std::string, int> bt_index;
   std::vector<std::string> def_names;            // parallel tables for mrbbc_def_table_slice
   std::map<std::string, std::size_t> symtab_at;  // --sym-ids: a name item's index in mrbbc_symtab (number_sym_ids)
   std::string def_info;
@@ -432,6 +438,8 @@ struct Shared {
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::pair<std::string, std::string>> enum_each;
   // the sites of enum_each whose consumer is a map (mrbbc_enum_map)
   std::set<std::pair<const mrb::Irep *, std::size_t>> enum_map;
+  // MRBBC_LOWER_LENIENT: the refusals an earlier pass found (by instruction), which the lowering of the instruction raises again
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::string> lenient_why;
   // Data.define(:a, ...) of literal members (data_names), by its site: each member's name and its reader's number; its
   // literal block, if any, is a class block too
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::pair<std::string, int>>> data_sites;
@@ -768,6 +776,7 @@ struct Ctx {
   Kind kind;
   unsigned nregs;      // the frame's registers: the irep's, and any a TDEF writes past them (see lower_irep)
   std::size_t pc = 0;  // the instruction being lowered
+  int bt_label = 0;    // --source-positions: this function's label in Shared::bt_labels (0: none)
   int vis_guess = 0;   // the value store_int_const last gave $"visibility" (a def_rom site's guess)
   std::string given;   // the IR name of the count of optional parameters a method or a block was given (empty for the others)
   unsigned kdict = 0; // the register of the keyword hash (R(len+1)) of a body with keyword parameters, 0 for none
@@ -858,7 +867,13 @@ struct Ctx {
   const std::vector<unsigned> *regmap = nullptr;
 
   Ctx(Shared &s, const mrb::Irep &i, Kind k, unsigned frame_regs)
-      : sh(s), irep(i), kind(k), nregs(frame_regs), next(kFirstReg + static_cast<int>(frame_regs)) {}
+      : sh(s), irep(i), kind(k), nregs(frame_regs), next(kFirstReg + static_cast<int>(frame_regs)) {
+    if (g_source_positions) {  // (every Ctx of the function, the regions' too, names it the same)
+      const auto name = sh.method_names.find(&i);
+      const auto at = sh.bt_index.find(k == Kind::Main ? "<main>" : k == Kind::Class ? "<class>" : name == sh.method_names.end() ? "block" : name->second);
+      bt_label = at == sh.bt_index.end() ? 0 : at->second;
+    }
+  }
 
   void add_slot(const std::string &name, std::size_t bytes) { slots.emplace_back(name, bytes); }
   std::string fresh() { return "%" + std::to_string(next++); }
@@ -984,6 +999,11 @@ std::vector<std::string> *g_report = nullptr;
 void refuse_or_record(const std::string &fname, const std::string &name, const std::string &why) {
   if (g_report == nullptr) throw Refused(why);
   g_report->push_back(fname + (name.empty() ? "" : " (" + name + ")") + ": " + why);
+}
+// MRBBC_LOWER_LENIENT=1: see the instruction loop of lower_irep's body (scripts/mrbbc-eval-units.rb discover --interp sets it)
+bool lenient_mode() {
+  static const bool on = std::getenv("MRBBC_LOWER_LENIENT") != nullptr;
+  return on;
 }
 std::size_t kV() { return static_cast<std::size_t>(g_value_bytes); }
 std::string vsize() { return std::to_string(g_value_bytes); }
@@ -3454,6 +3474,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "to_r") code = kMToR;
   else if (name == "numerator") code = kMNumerator;
   else if (name == "denominator") code = kMDenominator;
+  else if (name == "singleton_class?") code = kMSingletonClassP;
   else if (name == "peek") code = kMPeek;       // Enumerator#peek (to_enum's object)
   else if (name == "rewind") code = kMRewind;   // Enumerator#rewind
   else if (name == "each") code = kMEach;       // each without a block: the Enumerator (an Array stands for it)
@@ -7130,6 +7151,9 @@ bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vec
       if (t > w.pc && t <= insns[idx].pc) return false;
     }
     if (w.op == mrb::OP_GETCONST) return sh.const_names.count(sym_at(irep, w.args.at(1), w.pc)) == 0;
+    // `A::B` of a name the program defines nowhere (an autoloaded constant of a closed world: autoload :B in A): the lookup
+    // raises NameError, as a GETCONST of an unknown name does
+    if (w.op == mrb::OP_GETMCNST && sh.const_names.count(sym_at(irep, w.args.at(1), w.pc)) == 0) return true;
     if (w.op == mrb::OP_SEND || w.op == mrb::OP_SEND0 || w.op == mrb::OP_SENDB || w.op == mrb::OP_GETMCNST)
       return unknown_const_value(sh, irep, insns, j, reg, depth + 1);
     if (w.op == mrb::OP_MOVE && w.args.size() >= 2) return unknown_const_local(sh, irep, insns, w.args[1], depth + 1);
@@ -9529,6 +9553,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     return;
   }
+  // to_enum(:m, args) { size }: the block gives the Enumerator's size (mrbbc_to_enum_size)
+  if ((name == "to_enum" || name == "enum_for") && !dispatch && has_blk && k == 0 && n <= 14) {
+    const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_to_enum_size\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
+           c.reg(block_reg(a, n, 0)) + "))");
+    emit_unwind_check(c);
+    return;
+  }
   if ((name == "to_enum" || name == "enum_for") && !dispatch && !has_blk && k == 0 && n <= 14) {
     const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
     c.line("(eval (call void &\"mrbbc_to_enum\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
@@ -10005,6 +10037,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Math.atan2(y, x) and Math.hypot(x, y) (mrbbc_math2)
   const bool math2 = !has_blk && n == 2 && k == 0 && !dispatch && (name == "atan2" || name == "hypot");
   // (class_eval(source, file, line) too: the source is the first argument)
+  // autoload(name, path) and autoload?(name) on any receiver: nil in a closed program (see the chain's autoload_noop branch)
+  const bool autoload_noop = !has_blk && k == 0 && n != 15 && ((name == "autoload" && n == 2) || (name == "autoload?" && n <= 2));
   const bool eval_string = !has_blk && n >= 1 && n <= 3 && k == 0 && !dispatch &&
       (name == "class_eval" || name == "module_eval" || name == "instance_eval");
   // Hash#merge!(other) and its alias update: the pairs of other are set into the receiver (existing keys keep their place)
@@ -10090,7 +10124,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !remove_const && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !math1 && !hash_merge && !hash_merge_blk && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !autoload_noop && !math1 && !hash_merge && !hash_merge_blk && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && !allocate_call && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !signal_send && !pathname_send)
   {
@@ -10697,6 +10731,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_file_open\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
            num(n) + ") " + blk + "))");
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (autoload_noop) {
+    // Kernel#autoload and Module#autoload (and autoload?) that no program method answers: every source of a closed program is
+    // compiled in, so nothing is left to load on a reference, and no constant is registered for one (autoload? is nil)
+    store_tag(c, c.reg(a), kTagNil);
   } else if ((host || (mode == SendMode::kSelf && !has_blk && k == 0 && n <= 15)) && mode == SendMode::kSelf &&
              (name == "puts" || name == "print" || name == "warn")) {
     // a self call of puts, print or warn that no program method of self answers (the program defines the name on another
@@ -11904,6 +11942,11 @@ std::string root_frame(Ctx &c, unsigned frame_regs, const std::string &body, con
     std::string file;
     if (c.sh.dbg_filenames != nullptr)
       for (const std::string &f : *c.sh.dbg_filenames) file += f + std::string(1, '\0');
+    if (!file.empty()) {
+      // an empty name ends the files; the frame labels follow (Shared::bt_labels)
+      file += std::string(1, '\0');
+      for (const std::string &l : c.sh.bt_labels) file += l + std::string(1, '\0');
+    }
     if (!file.empty() && mrb::dbg_line(c.irep, 0, nullptr) >= 0) {
       const std::string pf = c.fresh(), pl = c.fresh(), lr = c.fresh();
       out << "  (let " << pf << " (ptr (ptr unsigned_char)) (offset $\"gcf\" " << 9 * g_pointer_bytes << "))\n";
@@ -18716,7 +18759,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       emit_ver_guard(c, *vl, insns[vl->copy].pc, flags);
     }
     c.body << "  (label " << lbl(in.pc) << ")\n";
+    // MRBBC_LOWER_LENIENT: a refused instruction is replaced by a run-time NotImplementedError naming the refusal (the IR of the
+    // refused instruction is cut back to this mark), so the code that never runs does not stop the build
+    const std::streamoff lenient_mark = g_report == nullptr && lenient_mode() ? static_cast<std::streamoff>(c.body.tellp()) : -1;
     try {
+    if (lenient_mark >= 0) {
+      if (const auto lw = sh.lenient_why.find({&irep, in.pc}); lw != sh.lenient_why.end()) throw Refused(lw->second);
+    }
     if (oc.esc != nullptr && esc.pre.count(idx) != 0) c.body << esc.pre.at(idx);
     stk_pre(c, idx);
     // an operator the program defines at the top level is an Object method: the runtime's operator (mrbbc_binop) calls it
@@ -18726,12 +18775,18 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
     if (g_source_positions) {
       // the line of a call, in the function's line register (see root_frame), before the callee can ask where it is
       const int op = in.op;
+      // (also the operators and indexing, which raise for a receiver without the method, and the constant reads)
       if (op == mrb::OP_SEND || op == mrb::OP_SENDB || op == mrb::OP_SSEND || op == mrb::OP_SSENDB || op == mrb::OP_SEND0 ||
-          op == mrb::OP_SSEND0 || op == mrb::OP_SUPER) {
+          op == mrb::OP_SSEND0 || op == mrb::OP_SUPER || op == mrb::OP_CALL || op == mrb::OP_BLKCALL || op == mrb::OP_GETIDX ||
+          op == mrb::OP_GETIDX0 || op == mrb::OP_SETIDX || op == mrb::OP_ADD || op == mrb::OP_SUB || op == mrb::OP_MUL ||
+          op == mrb::OP_DIV || op == mrb::OP_EQ || op == mrb::OP_LT || op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE ||
+          op == mrb::OP_ADDI || op == mrb::OP_SUBI || op == mrb::OP_GETCONST || op == mrb::OP_GETMCNST || op == mrb::OP_SETCONST ||
+          op == mrb::OP_GETCV || op == mrb::OP_SETCV || op == mrb::OP_CLASS || op == mrb::OP_MODULE || op == mrb::OP_SCLASS ||
+          op == mrb::OP_EXEC || op == mrb::OP_ARYCAT || op == mrb::OP_STRCAT || op == mrb::OP_AREF || op == mrb::OP_ASET) {
         // the file's index in the module's table (root_frame) above the line's 20 bits
         std::uint16_t file = 0;
         const int line = mrb::dbg_line(irep, in.pc, &file);
-        if (line > 0 && line < (1 << 20)) store_int_const(c, c.reg(c.nregs - 1), (static_cast<long long>(file) << 20) | line);
+        if (line > 0 && line < (1 << 20)) store_int_const(c, c.reg(c.nregs - 1), (static_cast<long long>(c.bt_label) << 32) | (static_cast<long long>(file) << 20) | line);
       }
     }
     const std::vector<std::uint32_t> &x = in.args;
@@ -20150,7 +20205,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // private_constant(names...) of a class or module body (not a `class << obj` one): the named constants of self become
         // private (mrbbc_private_constant; CRuby's, the pinned mruby has none). The value is self.
-        if (name == "private_constant" && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
+        // deprecate_constant(names...) too: it only makes CRuby warn on a read, which a closed world does not (mrbbc_deprecate_constant)
+        if ((name == "private_constant" || name == "deprecate_constant") && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
             k == 0 && n != 15 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "pconstargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           if (sh.defined.count(name) != 0) {
@@ -20162,8 +20218,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
             c.line("(if " + neg + " (then");
           }
-          c.line("(eval (call void &\"mrbbc_private_constant\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
-                 "))");
+          c.line("(eval (call void &\"" + std::string(name == "private_constant" ? "mrbbc_private_constant" : "mrbbc_deprecate_constant") +
+                 "\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc + "))");
           if (sh.defined.count(name) != 0) c.line("))");
           break;
         }
@@ -20347,12 +20403,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           return false;
         };
-        if ((name == "raise" || name == "fail") && k == 1 && n <= 2 && in.op != mrb::OP_SSENDB &&
+        if ((name == "raise" || name == "fail") && k == 1 && n <= 3 && in.op != mrb::OP_SSENDB &&
             cause_key()) {
           const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           const std::string first = n >= 1 ? c.reg(x[0] + 1) : c.reg(x[0]);
-          const std::string second = n == 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
-          c.line("(eval (call void &\"mrbbc_raise_cause\" " + first + " (const long " + num(n) + ") " + second + " " +
+          const std::string second = n >= 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
+          // raise(Class, message, backtrace, cause: e): the backtrace argument (the third) is not recorded (the runtime keeps
+          // no backtraces), so the raise is the two-argument one
+          c.line("(eval (call void &\"mrbbc_raise_cause\" " + first + " (const long " + num(n == 3 ? 2 : n) + ") " + second + " " +
                  c.reg(x[0] + n + 1) + " " + c.reg(x[0] + n + 2) + "))");
           if (sd) c.line("))");
           break;
@@ -20508,9 +20566,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
         }
         if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
-            k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
+            k == 0 && n <= 14) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
-          lower_send(c, sh, in, name, x[0], n, k, false);
+          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB);
           break;
         }
         // Kernel#` (backticks and %x()), system, spawn and exec of a program that defines none of them (mrbbc_process_send,
@@ -20746,6 +20804,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // compiled in, so a load is a no-op whose value is false (the feature is loaded already, or, when the program does
         // not have it, the constants it would define are NameErrors where they are read). The name must be a String
         // (mrbbc_require: TypeError otherwise, as CRuby's).
+        // Kernel#autoload(name, path) and autoload?(name) of a program that defines neither: nothing is left to load in a closed
+        // program (all of its sources are compiled in), so the call is nil
+        if (((name == "autoload" && n == 2) || (name == "autoload?" && n >= 1 && n <= 2)) && k == 0 && in.op != mrb::OP_SSENDB &&
+            sh.defined.count(name) == 0) {
+          store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
         if ((name == "require" || name == "require_relative") && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
           const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           c.line("(eval (call void &\"mrbbc_require\" " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + "))");
@@ -20765,8 +20830,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // A method (or a block of one) of a reopened core class (`class Integer; def [](i) (self >> i) & 1 end end`): a self
         // call of a name the program does not define is the core method of self, an explicit call on self (lower_send
         // lowers it or refuses it as for any receiver)
-        if (sh.defined.count(name) == 0 && kind != Kind::Main && kind != Kind::Class && n != 15 &&
-            core_class_scope(sh, irep)) {
+        // The same for the public core methods a module's method may call on its self whichever class that is (ActiveSupport's
+        // deep_merge! merge!, autoload's name, mattr_reader's singleton_class?): the program defines none, so self's call of
+        // one is the core method, and a self with none raises NoMethodError, as CRuby's.
+        const bool core_self_name = name == "merge!" || name == "slice" || name == "name" || name == "singleton_class?";
+        if (sh.defined.count(name) == 0 && kind != Kind::Main && kind != Kind::Class && (n != 15 || name == "slice") &&
+            (core_class_scope(sh, irep) || core_self_name)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           SendMode mode = SendMode::kDirect;
           if (send_family(name, mode)) {
@@ -21493,8 +21562,19 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       }
       case mrb::OP_MODULE: {
         // R[a] = the module Syms[b], under the same outer scope as a CLASS (its cbase R[a], else the body's class, else the top)
+        if (kind == Kind::Block) {
+          // in a block: a module of the block's lexical scope (its cref), not of its self, as CRuby's. A `module` is a syntax
+          // error in a method body, so a block is the only other place; a block of a `class << obj` body has no static scope.
+          const auto scope = sh.lexical.find(&irep);
+          const std::string lex = scope == sh.lexical.end() ? std::string() : scope->second;
+          if (lex.find("<<") != std::string::npos)
+            throw Refused("refused: MODULE in a block of a class << body is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          c.line("(eval (call void &\"mrbbc_module_lex\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " @\"" +
+                 symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" @\"" + symbol_data(sh, lex) + "\"))");
+          break;
+        }
         if (kind != Kind::Main && kind != Kind::Class) {
-          throw Refused("refused: MODULE in a method or a block is not lowered yet (pc " + std::to_string(in.pc) + ")");
+          throw Refused("refused: MODULE in a method is not lowered yet (pc " + std::to_string(in.pc) + ")");
         }
         const std::string target = kind == Kind::Class ? c.reg(0) : c.reg(x[0]);
         if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
@@ -21859,7 +21939,15 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     }
     } catch (const Refused &e) {
       // in report mode the instruction's IR is dropped and the scan goes on (no IR is written then)
-      if (g_report == nullptr) throw;
+      if (g_report == nullptr) {
+        if (lenient_mark < 0) throw;
+        std::string text = c.body.str();
+        text.resize(static_cast<std::size_t>(lenient_mark));
+        c.body.str(text);
+        c.body.seekp(0, std::ios::end);
+        c.line("(eval (call void &\"mrbbc_refused\" @\"" + symbol_data(sh, fname + (mname.empty() ? "" : " (" + mname + ")") + ": " + e.what()) + "\"))");
+        return;  // (the instruction's lowering ends here: the rest of it was cut back)
+      }
       refuse_or_record(fname, mname, e.what());
     }
 }
@@ -21912,6 +22000,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if ((in.op == mrb::OP_SSENDB || in.op == mrb::OP_SSEND) && sh.defined.count("define_method") == 0 &&
           sym_at(irep, in.args[1], in.pc) == "define_method")
         continue;
+      // require, require_relative, raise and fail of a program that defines none of them: Kernel's functions, which do not look
+      // at self (the closed world's no-op load, mrbbc_require; mrbbc_raise_call), so the body's self does not matter
+      if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB)) {
+        const std::string &kn = sym_at(irep, in.args[1], in.pc);
+        if ((kn == "require" || kn == "require_relative" || kn == "raise" || kn == "fail") && sh.defined.count(kn) == 0) continue;
+      }
       if (kind == Kind::Class && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) continue;
       if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
       // a class or module opened in a `class << self` body of a class (CLASS or MODULE, then the EXEC of its body unless the
@@ -21923,9 +22017,14 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
         // named, so that a report sorts it by the method (a gem's delegate, mruby's define_method, ...)
-        refuse_or_record(fname, mname, std::string("refused: ") + in.name + " of method '" + sym_at(irep, in.args[1], in.pc) +
-                                           "' in a class << body (whose self the lowering does not make) is not lowered yet (pc " +
-                                           std::to_string(in.pc) + ")");
+        const std::string why = std::string("refused: ") + in.name + " of method '" + sym_at(irep, in.args[1], in.pc) +
+                                "' in a class << body (whose self the lowering does not make) is not lowered yet (pc " +
+                                std::to_string(in.pc) + ")";
+        if (g_report == nullptr && lenient_mode()) {
+          sh.lenient_why[{&irep, in.pc}] = why;
+          continue;
+        }
+        refuse_or_record(fname, mname, why);
         continue;
       }
       refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name +
@@ -25504,6 +25603,12 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   singleton_walk(module.root, "", false);
   ivar_layout_prepare(sh, module.root);
   name_methods(sh);
+  if (g_source_positions) {
+    for (const char *l : {"<main>", "<class>", "block"}) sh.bt_index.emplace(l, 0);
+    for (const auto &m : sh.method_names) sh.bt_index.emplace(m.second, 0);
+    int n = 0;
+    for (auto &e : sh.bt_index) e.second = ++n, sh.bt_labels.push_back(e.first);
+  }
   if (options.call_facts) call_facts_prepare(sh, module.root);
   class_pools_prepare(sh, module.root);
   if (options.trace_reflection) trace_reflection_sites(sh);

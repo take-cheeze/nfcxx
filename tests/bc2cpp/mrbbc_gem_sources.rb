@@ -1,0 +1,104 @@
+#!/usr/bin/env ruby
+# scripts/mrbbc-gem-sources.rb on a tiny fake gem directory: the list holds the gem's files in load order (a file after the
+# files it requires) and the entry last; set.rb, monitor.rb, securerandom.rb, random/formatter.rb, native extensions and
+# rubygems internals are left out (the runtime has Set, Monitor and SecureRandom); singleton.rb stays (the runtime has no
+# Singleton); a `$0`/`__FILE__` guard and a `require_relative` in the entry do not matter; a failing entry is an error.
+require 'fileutils'
+require 'open3'
+require 'rbconfig'
+require 'tmpdir'
+
+tool = File.expand_path('../../scripts/mrbbc-gem-sources.rb', __dir__)
+checks = 0
+check = lambda do |ok, what|
+  raise "mrbbc-gem-sources: #{what}" unless ok
+  checks += 1
+end
+
+Dir.mktmpdir('mrbbc-gem-sources') do |dir|
+  home = File.join(dir, 'gems')
+  lib = File.join(home, 'gems', 'tinygem-1.0', 'lib')
+  FileUtils.mkdir_p([lib + '/tinygem', File.join(home, 'specifications')])
+  File.write(File.join(home, 'specifications', 'tinygem-1.0.gemspec'), <<~RUBY)
+    Gem::Specification.new do |s|
+      s.name = 'tinygem'
+      s.version = '1.0'
+      s.summary = 'fake'
+      s.authors = ['x']
+      s.require_paths = ['lib']
+      s.files = []
+    end
+  RUBY
+  File.write(File.join(lib, 'tinygem.rb'), <<~RUBY)
+    require 'set'
+    require 'monitor'
+    require 'securerandom'
+    require 'singleton'
+    require 'tinygem/a'
+    require_relative 'tinygem/b'
+    module Tinygem
+      LOADED = Set.new([A, B]).size + SecureRandom.hex(1).size
+    end
+  RUBY
+  File.write(File.join(lib, 'tinygem', 'a.rb'), "module Tinygem; A = 1; end\n")
+  File.write(File.join(lib, 'tinygem', 'b.rb'), "require 'tinygem/a'\nmodule Tinygem; B = A + 1; end\n")
+  entry = File.join(dir, 'boot.rb')
+  File.write(entry, <<~RUBY)
+    require 'tinygem'
+    def run = puts(Tinygem::LOADED)
+    run if __FILE__ == $0
+  RUBY
+  out = File.join(dir, 'sources.txt')
+  stdout, stderr, status = Open3.capture3(RbConfig.ruby, tool, entry, '--gem-home', home, '-o', out, '--report')
+  check.call(status.success?, "the tool failed: #{stderr}")
+  check.call(stdout.empty?, 'with -o the list is not on stdout')
+  list = File.readlines(out, chomp: true)
+  rel = list.map { |p| p.start_with?(dir) ? p.delete_prefix(dir + '/') : File.basename(p) }
+  # the gem's files come before the requirer, the entry is last
+  gem_files = rel.grep(%r{\Agems/gems/tinygem-1\.0/lib/})
+  check.call(gem_files == %w[gems/gems/tinygem-1.0/lib/tinygem/a.rb gems/gems/tinygem-1.0/lib/tinygem/b.rb
+                              gems/gems/tinygem-1.0/lib/tinygem.rb], "gem files in load order: #{gem_files.inspect}")
+  check.call(rel.last == 'boot.rb', "the entry is last: #{rel.last}")
+  check.call(list.all? { |p| p.start_with?('/') && p.end_with?('.rb') }, 'absolute .rb paths only')
+  check.call(list.any? { |p| p.end_with?('/singleton.rb') }, 'singleton.rb stays: the runtime has no Singleton')
+  %w[set.rb monitor.rb securerandom.rb random/formatter.rb].each do |name|
+    check.call(list.none? { |p| p.end_with?("/#{name}") }, "#{name} is left out")
+    # (CRuby's rubygems loads monitor at start-up, before the hook: it is not in the delta, so --report cannot name it)
+    next if name == 'monitor.rb'
+    check.call(stderr.match?(%r{left out \S*#{Regexp.escape(name)}: }), "--report names #{name}")
+  end
+  check.call(list.none? { |p| p =~ %r{/(?:rubygems|bundler)(?:\.rb|/)} }, 'rubygems and bundler are left out')
+  check.call(list.uniq == list, 'no file twice')
+
+  # without -o: the list on stdout, and the same
+  stdout2, _e, status2 = Open3.capture3(RbConfig.ruby, tool, entry, '--gem-home', home)
+  check.call(status2.success? && stdout2 == File.read(out), 'the list on stdout is the -o list')
+
+  # a failing entry is an error, not a short list
+  bad = File.join(dir, 'bad.rb')
+  File.write(bad, "require 'tinygem'\nraise 'boot failed'\n")
+  _o, e3, status3 = Open3.capture3(RbConfig.ruby, tool, bad, '--gem-home', home)
+  check.call(!status3.success? && e3.include?('boot failed'), 'a failing entry is reported')
+
+  # the exclusion table, on paths
+  require tool
+  dirs = ['/opt/ruby/lib/ruby/3.3.0']
+  {
+    '/opt/ruby/lib/ruby/3.3.0/set.rb' => true,
+    '/opt/ruby/lib/ruby/3.3.0/monitor.rb' => true,
+    '/opt/ruby/lib/ruby/3.3.0/monitor/x.rb' => false,
+    '/home/u/gems/set.rb' => false,
+    '/home/u/gems/securerandom-0.4.1/lib/securerandom.rb' => true,
+    '/opt/ruby/lib/ruby/3.3.0/rubygems/specification.rb' => true,
+    '/opt/ruby/lib/ruby/3.3.0/rubygems.rb' => true,
+    '/x/bundler-2.5/lib/bundler/setup.rb' => true,
+    '/opt/ruby/lib/ruby/3.3.0/did_you_mean/spell_checker.rb' => true,
+    '/opt/ruby/lib/ruby/3.3.0/singleton.rb' => false,
+    '/opt/ruby/lib/ruby/3.3.0/forwardable.rb' => false,
+    '/x/lib/date_core.so' => true,
+    '/x/lib/mygem/rubygems_like.rb' => true
+  }.each do |path, left|
+    check.call(!MrbbcGemSources.excluded(path, dirs).nil? == left, "excluded?(#{path}) should be #{left}")
+  end
+end
+puts "mrbbc-gem-sources: #{checks} checks passed"

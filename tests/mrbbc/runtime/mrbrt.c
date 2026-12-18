@@ -539,6 +539,10 @@ static void run_at_exit(void);
 static void raise_record(const char *cls, const char *message, const MV *exception) __attribute__((noreturn));
 static void flt_seen_abort(void);
 static void uncaught_exit(const char *cls, const char *message) __attribute__((noreturn, noinline, cold));
+#if MRBBC_SOURCE_POSITIONS
+static void bt_note_raise(const char *cls, const char *message);
+static void bt_uncaught(void);
+#endif
 /* what a raise records into when no record is left to malloc (a NoMemoryError must still reach its rescue) */
 static long err_slot_frames;
 static MrbbcCallError emergency_error = {"", "", MRBBC_NIL_INIT};
@@ -580,6 +584,9 @@ static void uncaught_exit(const char *cls, const char *message) {
   /* An empty message prints as the class alone, as mruby's error printer does. */
   if (message[0] == '\0') fprintf(stderr, "%s: %s\n", mrbbc_progname, cls);
   else fprintf(stderr, "%s: %s (%s)\n", mrbbc_progname, message, cls);
+#if MRBBC_SOURCE_POSITIONS
+  bt_uncaught();  /* (after the first line, which the tests read: a program lowered with --source-positions) */
+#endif
   exit(1);
 }
 
@@ -3659,6 +3666,12 @@ void mrbbc_alias_singleton_dyn(MV *dst, const MV *target, const MV *name, const 
   rc_fput(dst, sym_value(intern(fresh)));
 }
 
+/* where the method lookup of a class or module value starts after its singleton methods: Class (then Module, then Object) for a
+ * class, Module (then Object) for a module, so the methods a program defines by reopening Module or Class are found. */
+static MClass *class_value_start(const MV *v) {
+  return cls_of(v)->is_module ? builtin_cls(BC_MODULE) : builtin_cls(BC_CLASS);
+}
+
 int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
   MDef buf;
   if (tag_of(self) == MRBBC_CLS) {
@@ -3669,7 +3682,7 @@ int mrbbc_find(const MV *self, const char *name, long argc, long kw) {
     const MDef *s = find_obj_sdef(self, name, &buf);
     if (s != NULL) return check_arity(s, argc, kw);
   }
-  MClass *start = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls : object_cls();
+  MClass *start = tag_of(self) == MRBBC_OBJ ? obj_of(self)->cls : tag_of(self) == MRBBC_CLS ? class_value_start(self) : object_cls();
   const MDef *d;
   /* a value of a core class the program reopens: its methods, then Object's (the core class's chain) */
   if (tag_of(self) != MRBBC_OBJ && tag_of(self) != MRBBC_CLS && class_of_value(self) != NULL) start = class_of_value(self);
@@ -3742,7 +3755,7 @@ static int find_send_from(const MV *caller, const MV *recv, const char *name, lo
     if (d == NULL) d = find_chain(obj_of(recv)->cls, name, NULL, &buf);
   } else if (tag_of(recv) == MRBBC_CLS) {
     d = find_sdef_chain(cls_of(recv), name, &buf);
-    if (d == NULL) d = find_chain(object_cls(), name, NULL, &buf);
+    if (d == NULL) d = find_chain(class_value_start(recv), name, NULL, &buf);
   } else if (name == NULL || !builtin_name(name) || strcmp(name, "to_enum") == 0 || strcmp(name, "enum_for") == 0) {
     /* Enumerator factories are inherited from Kernel by primitive receivers. */
     d = find_chain(class_of_value(recv) != NULL ? class_of_value(recv) : object_cls(), name, NULL, &buf);
@@ -4450,6 +4463,7 @@ static int static_full_name(const char *full, const char *outer, const char *nam
   return strncmp(full, outer, a) == 0 && full[a] == ':' && full[a + 1] == ':' && strcmp(full + a + 2, name) == 0;
 }
 
+static MClass *scope_class(const char *path, size_t n);
 static void define_type(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, int is_module, int native,
                         const char *full) {
   MClass *outer = object_cls(), *c, *sup = NULL;
@@ -4489,7 +4503,8 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
   if (!is_module && !native && outer == object_cls() && sup == NULL && find_full(name) == NULL) {
     static const struct { const char *name; int k; } values[] = {
         {"Integer", BC_INTEGER}, {"Float", BC_FLOAT}, {"String", BC_STRING}, {"Symbol", BC_SYMBOL}, {"Array", BC_ARRAY},
-        {"Hash", BC_HASH}, {"Range", BC_RANGE}, {"NilClass", BC_NIL}, {"TrueClass", BC_TRUE}, {"FalseClass", BC_FALSE}};
+        {"Hash", BC_HASH}, {"Range", BC_RANGE}, {"NilClass", BC_NIL}, {"TrueClass", BC_TRUE}, {"FalseClass", BC_FALSE},
+        {"Module", BC_MODULE}, {"Class", BC_CLASS}};
     size_t i;
     for (i = 0; i < sizeof values / sizeof values[0]; i++) {
       if (strcmp(values[i].name, name) == 0) {
@@ -4656,6 +4671,19 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
 void mrbbc_module_in(MV *dst, const MV *cbase, const char *name, const MV *target, const char *full) {
   MV nil = nil_value();
   define_type(dst, cbase, &nil, name, target, 1, 0, full);
+}
+
+/* MODULE in a block (a Module.new or class_eval block, an each, File.open's block): a module of the block's lexical scope (its
+ * cref, as mrbbc_setconst_lex's; scope "" is the top level), not of the block's self, as CRuby's. With a cbase (`module A::B`)
+ * it is mrbbc_module's. */
+void mrbbc_module_lex(MV *dst, const MV *cbase, const char *name, const char *scope) {
+  MV nil = nil_value(), owner = nil_value();
+  if (tag_of(cbase) != MRBBC_CLS && scope[0] != '\0') {
+    MClass *c = scope_class(scope, strlen(scope));
+    if (c == NULL) mrbbc_raise("NotImplementedError", "a module of this scope is not lowered yet");
+    owner = ptr_value(MRBBC_CLS, c);
+  }
+  define_type(dst, cbase, &nil, name, &owner, 1, 0, NULL);
 }
 
 /* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */
@@ -4941,6 +4969,12 @@ static void getmcnst_walk(MV *dst, const MV *cbase, const char *name) {
     if (strcmp(name, "MULTILINE") == 0) { rc_fput(dst, int_value(4)); return; }
   }
   if (c == object_cls() && (core = core_class(name)) != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
+  /* Object::Object and ::Object, ::Module, ::Class and ::Comparable: the root classes, which Object holds as constants too */
+  if (c == object_cls()) {
+    core = strcmp(name, "Object") == 0 ? object_cls() : strcmp(name, "Module") == 0 ? builtin_cls(BC_MODULE) :
+           strcmp(name, "Class") == 0 ? builtin_cls(BC_CLASS) : strcmp(name, "Comparable") == 0 ? comparable_module() : NULL;
+    if (core != NULL) { set_obj(dst, MRBBC_CLS, core); return; }
+  }
   if ((core = find_nested(c->name, name)) != NULL || (core = core_nested(c, name)) != NULL) {
     set_obj(dst, MRBBC_CLS, core);
     return;
@@ -5055,6 +5089,15 @@ void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name_arg) {
     snprintf(msg, sizeof msg, "constant %s::%s not defined", c->name, name);
     mrbbc_raise("NameError", msg);
   }
+}
+
+/* deprecate_constant(names...) of a class or module: CRuby only warns when a deprecated constant is read (and with -W:deprecated), so the
+ * call is the receiver. */
+void mrbbc_deprecate_constant(MV *dst, const MV *recv, const MV *argv, long argc) {
+  (void)argv;
+  (void)argc;
+  if (tag_of(recv) != MRBBC_CLS) no_method("deprecate_constant", recv);
+  rc_fput(dst, *recv);
 }
 
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) {
@@ -7082,6 +7125,7 @@ RT_SHARED void no_method(const char *name, const MV *recv) {
 
 /* The Module visibility declarations (private/public/protected) are private methods; lowering calls this for a self call.
  * Named inherited methods are copied locally, preserving the body and its lookup context. */
+static int object_method_name(const char *name);
 void mrbbc_undef(const MV *target, const char *name, int singleton) {
   MDef buf, **list = NULL;
   const MDef *found = NULL;
@@ -7110,6 +7154,12 @@ void mrbbc_undef(const MV *target, const char *name, int singleton) {
     check_mutable(&owner);
     found = find_chain(c, name, NULL, &buf);
     list = &c->defs;
+    /* a builtin the class inherits (Concurrent::Map's `undef :freeze`): CRuby has the method, so the undef is valid; here it
+     * records the name as undefined (a lowered builtin call does not look at it) */
+    if (found == NULL && (object_method_name(name) || builtin_name(name))) {
+      add_def(list, persist_name(name), -1, 0, 0, 0);
+      return;
+    }
     if (found == NULL || found->id < 0) {
       char message[512];
       snprintf(message, sizeof message, "undefined method '%s' for class %s", name, c->name);
@@ -7290,6 +7340,7 @@ static void raise_new(const char *cls, const char *message, const MV *exception)
 #if MRBBC_SOURCE_POSITIONS
   if (strcmp(cls, THROW_KIND) != 0 && strcmp(cls, "NoMemoryError") != 0) {
     raise_n = mrbbc_source_positions(raise_files, raise_lines, 64);
+    bt_note_raise(cls, message);
     if (exception != NULL) raise_bt_set(exception);
   }
 #endif
@@ -10709,6 +10760,30 @@ __attribute__((noinline)) static void binop_rest(int op, MV *dst, const MV *a, c
     if (is_set(a) && user_method(a, op_method(op), 1) < 0 && set_binop(op, dst, a, b)) return;
     obj_op(op, dst, a, b);
     return;
+  }
+  /* Module#<, <=, > and >= and Module#<=>: the ancestor order of classes and modules (a class is below its superclasses, a class
+   * or module below the modules it includes or prepends); nil for two that are unrelated, TypeError for another operand (<=>
+   * answers nil), as CRuby's (module.c rb_mod_lt, rb_mod_cmp). */
+  if (tag_of(a) == MRBBC_CLS && (op == MRBBC_OP_CMP || (op >= MRBBC_OP_LT && op <= MRBBC_OP_GE))) {
+    MClass *x = cls_of(a), *y;
+    int below, above;
+    if (tag_of(b) != MRBBC_CLS) {
+      if (op == MRBBC_OP_CMP) {
+        rc_fput(dst, nil_value());
+        return;
+      }
+      mrbbc_raise("TypeError", "compared with non class/module");
+    }
+    y = cls_of(b);
+    below = x != y && has_ancestor(x, y);  /* x < y */
+    above = x != y && has_ancestor(y, x);  /* x > y */
+    switch (op) {
+      case MRBBC_OP_CMP: rc_fput(dst, x == y ? int_value(0) : below ? int_value(-1) : above ? int_value(1) : nil_value()); return;
+      case MRBBC_OP_LT: rc_fput(dst, x == y || above ? bool_value(0) : below ? bool_value(1) : nil_value()); return;
+      case MRBBC_OP_LE: rc_fput(dst, x == y || below ? bool_value(1) : above ? bool_value(0) : nil_value()); return;
+      case MRBBC_OP_GT: rc_fput(dst, x == y || below ? bool_value(0) : above ? bool_value(1) : nil_value()); return;
+      default: rc_fput(dst, x == y || above ? bool_value(1) : below ? bool_value(0) : nil_value()); return;
+    }
   }
   if ((tag_of(a) == MRBBC_TRUE || tag_of(a) == MRBBC_FALSE || tag_of(a) == MRBBC_NIL) &&
       (op == MRBBC_OP_AND || op == MRBBC_OP_OR || op == MRBBC_OP_XOR)) {
@@ -15347,6 +15422,7 @@ int mrbbc_find_any(const MV *recv, const char *name, long argc, long kw) {
   if (tag_of(recv) == MRBBC_CLS) {
     const MDef *s = find_sdef_chain(cls_of(recv), name, &buf);
     if (s != NULL) return check_arity(s, argc, kw);
+    start = class_value_start(recv);
   }
   if (tag_of(recv) == MRBBC_OBJ) {
     const MDef *s = find_obj_sdef(recv, name, &buf);
@@ -18647,7 +18723,8 @@ static const struct { const char *name; int code; } sym_methods[] = {
   {"name", MRBBC_M_NAME}, {"-@", MRBBC_M_UMINUS}, {"truncate", MRBBC_M_TRUNCATE}, {"tally", MRBBC_M_TALLY},
   {"message", MRBBC_M_MESSAGE}, {"split", MRBBC_M_SPLIT}, {"succ", MRBBC_M_SUCC}, {"next", MRBBC_M_SUCC},
   {"id2name", MRBBC_M_ID2NAME}, {"encoding", MRBBC_M_ENCODING}, {"to_r", MRBBC_M_TO_R},
-  {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR}, {"peek", MRBBC_M_PEEK}, {"rewind", MRBBC_M_REWIND}, {"each", MRBBC_M_EACH}};
+  {"numerator", MRBBC_M_NUMERATOR}, {"denominator", MRBBC_M_DENOMINATOR},
+  {"singleton_class?", MRBBC_M_SINGLETON_CLASS_P}, {"peek", MRBBC_M_PEEK}, {"rewind", MRBBC_M_REWIND}, {"each", MRBBC_M_EACH}};
 /* the case mappings (a String's or a Symbol's) and the strips (a String's), mrbbc_str_mut by code */
 static const struct { const char *name; int which; } sym_case[] = {
   {"upcase", MRBBC_S_UPCASE}, {"downcase", MRBBC_S_DOWNCASE}, {"capitalize", MRBBC_S_CAPITALIZE},
@@ -19583,8 +19660,18 @@ static int enumobj_send0(MV *dst, const MV *recv, int m) {
     return 1;
   }
   if (m == MRBBC_M_SIZE) {
-    /* to_enum without a size block: the size is nil (count is the number of values) */
-    rc_fput(dst, nil_value());
+    /* to_enum without a size block: the size is nil (count is the number of values); with one (mrbbc_to_enum_size) the
+     * block's value, called when the size is asked (CRuby's lazy size, the block's own self) */
+    mrbbc_gc_enter(&frame, roots, 4);
+    rc_fput(&roots[0], *recv);
+    mrbbc_getiv(&roots[1], &roots[0], "size_blk");
+    if (tag_of(&roots[1]) == MRBBC_BLK) {
+      mrbbc_call_block(&roots[2], &roots[1], &roots[3], 0);
+      if (!mrbbc_unwinding()) rc_fput(dst, roots[2]);
+    } else {
+      rc_fput(dst, nil_value());
+    }
+    mrbbc_gc_leave(&frame);
     return 1;
   }
   if (m != MRBBC_M_TO_A && m != MRBBC_M_COUNT && m != MRBBC_M_MIN && m != MRBBC_M_MAX &&
@@ -19631,6 +19718,23 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
   }
   enumobj_new(&roots[0], argv, argc);
   rc_fput(ret, roots[0]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* to_enum(:m, args) { size } (the block gives Enumerator#size): the enumerator of mrbbc_to_enum that keeps the block, which a
+ * size asks (enumobj_send0). */
+void mrbbc_to_enum_size(MV *ret, MV *argv, long argc, const MV *blk) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 2);
+  mrbbc_to_enum(&roots[0], argv, argc);
+  if (!mrbbc_unwinding()) {
+    if (enumobj_value(&roots[0])) {
+      rc_fput(&roots[1], *blk);
+      mrbbc_setiv(&roots[0], "size_blk", &roots[1]);
+    }
+    rc_fput(ret, roots[0]);
+  }
   mrbbc_gc_leave(&frame);
 }
 
@@ -23826,7 +23930,31 @@ static int host_stream_fd(const MV *v) {
   return -1;
 }
 
+/* RUBY_ENGINE, RUBY_VERSION and the rest of CRuby's version constants: the closed world answers as the CRuby 4.0 it targets
+ * (Discourse's Gemfile pins ~> 4.0.0), frozen Strings. RUBY_PATCHLEVEL is an Integer. */
+static int ruby_version_constant(MV *dst, const char *name) {
+  static const struct { const char *name, *value; } strs[] = {
+      {"RUBY_ENGINE", "ruby"}, {"RUBY_VERSION", "4.0.0"}, {"RUBY_ENGINE_VERSION", "4.0.0"},
+      {"RUBY_PLATFORM", "x86_64-linux"}, {"RUBY_RELEASE_DATE", "2025-12-25"},
+      {"RUBY_COPYRIGHT", "ruby - Copyright (C) 1993-2025 Yukihiro Matsumoto"},
+      {"RUBY_DESCRIPTION", "ruby 4.0.0 (mrbbc closed world) [x86_64-linux]"}};
+  size_t t;
+  if (strcmp(name, "RUBY_PATCHLEVEL") == 0) {
+    rc_fput(dst, int_value(0));
+    return 1;
+  }
+  for (t = 0; t < sizeof strs / sizeof strs[0]; t++)
+    if (strcmp(name, strs[t].name) == 0) {
+      MV v = new_str_value(strs[t].value, (long)strlen(strs[t].value));
+      HDR(ptr_of(&v))->frozen = 1;
+      rc_fput(dst, v);
+      return 1;
+    }
+  return 0;
+}
+
 static int host_constant(MV *dst, const char *name) {
+  if (ruby_version_constant(dst, name)) return 1;
   if (strcmp(name, "STDIN") == 0 || strcmp(name, "STDOUT") == 0 || strcmp(name, "STDERR") == 0) {
     host_stream(dst, strcmp(name, "STDIN") == 0 ? 0 : strcmp(name, "STDOUT") == 0 ? 1 : 2);
     return 1;
@@ -27030,24 +27158,110 @@ void mrbbc_frame_link(MrbbcGCFrame *f, MV *frame, long n) {
 }
 
 #if MRBBC_SOURCE_POSITIONS
+/* A live program frame's line register (mrb_lower.cpp's store): the line in the low 20 bits, the file's index in the module's
+ * name blob above them (12 bits), and the frame's label above that (from 1: the nth NUL-terminated name after the file names
+ * and the empty name that ends them; 0: none). */
+static const char *bt_blob_file(const char *blob, long k) {
+  for (; k > 0; k--) blob += strlen(blob) + 1;
+  return blob;
+}
+static const char *bt_blob_label(const char *blob, long lab) {
+  const char *p = blob;
+  if (lab <= 0) return NULL;
+  while (*p) p += strlen(p) + 1;
+  for (p++; lab > 1 && *p; lab--) p += strlen(p) + 1;
+  return *p ? p : NULL;
+}
+
 long mrbbc_source_positions(const char **files, long *lines, long max) {
   long n = 0;
   MrbbcGCFrame *f;
   for (f = gc_top; f != NULL && n < max; f = f->prev) {
-    {
-      /* pos_file: the module's file names, NUL-separated; the line register: the file's index above the line's 20 bits */
-      const char *file;
-      int64_t v, k;
-      if (f->pos_file == NULL || f->pos_line == NULL || tag_of(f->pos_line) != MRBBC_INT) continue;
-      v = int_of(f->pos_line);
-      for (file = f->pos_file, k = v >> 20; k > 0; k--) file += strlen(file) + 1;
-      files[n] = file;
-      lines[n] = (long)(v & 0xfffff);
-      n++;
-    }
+    int64_t v;
+    if (f->pos_file == NULL || f->pos_line == NULL || tag_of(f->pos_line) != MRBBC_INT) continue;
+    v = int_of(f->pos_line);
+    files[n] = bt_blob_file(f->pos_file, (long)((v >> 20) & 0xfff));
+    lines[n] = (long)(v & 0xfffff);
+    n++;
   }
   return n;
 }
+
+/* The live program frames, innermost first, kept raw (no formatting: the raise that records them may be rescued): the
+ * position, the label's blob and index, and the class of the frame's self (self_is_class: it is that class itself). */
+typedef struct BtFrame {
+  const char *blob;
+  const char *file;
+  long line, label;
+  MClass *cls;
+  int self_is_class;
+} BtFrame;
+static BtFrame bt_last[64];
+static long bt_last_n;
+static int bt_every = -1; /* MRBBC_BACKTRACE=1: every raise prints its backtrace as it is raised */
+
+static long bt_capture(BtFrame *out, long max) {
+  long n = 0;
+  MrbbcGCFrame *f;
+  for (f = gc_top; f != NULL && n < max; f = f->prev) {
+    int64_t v;
+    BtFrame *b = &out[n];
+    if (f->pos_file == NULL || f->pos_line == NULL || tag_of(f->pos_line) != MRBBC_INT) continue;
+    v = int_of(f->pos_line);
+    b->blob = f->pos_file;
+    b->file = bt_blob_file(f->pos_file, (long)((v >> 20) & 0xfff));
+    b->line = (long)(v & 0xfffff);
+    b->label = (long)(v >> 32);
+    b->cls = NULL;
+    b->self_is_class = 0;
+    if (f->base != NULL && f->n > 0) {
+      const MV *self = &f->base[0];
+      if (tag_of(self) == MRBBC_CLS) b->cls = cls_of(self), b->self_is_class = 1;
+      else b->cls = class_of_value(self);
+    }
+    n++;
+  }
+  return n;
+}
+
+/* "from Owner#method (file:line)", "from Owner.method (file:line)" for a method of a class's singleton, "from <main> ...",
+ * "from <class:Name> ...", and "from Owner#block ..." for a block */
+static void bt_print(FILE *out, const BtFrame *b, long n) {
+  long i;
+  for (i = 0; i < n; i++) {
+    const char *label = bt_blob_label(b[i].blob, b[i].label), *cn = b[i].cls != NULL && b[i].cls->name != NULL ? b[i].cls->name : "?";
+    if (label == NULL) fprintf(out, "\tfrom %s:%ld\n", b[i].file, b[i].line);
+    else if (label[0] == '<') {
+      if (strcmp(label, "<class>") == 0) fprintf(out, "\tfrom <class:%s> %s:%ld\n", cn, b[i].file, b[i].line);
+      else fprintf(out, "\tfrom %s %s:%ld\n", label, b[i].file, b[i].line);
+    } else if (strcmp(label, "block") == 0) {
+      fprintf(out, "\tfrom block in %s %s:%ld\n", cn, b[i].file, b[i].line);
+    } else {
+      const MClass *owner = b[i].cls;
+      MClass *where = NULL;
+      MDef buf;
+      if (!b[i].self_is_class && owner != NULL && find_chain(b[i].cls, label, &where, &buf) != NULL && where != NULL) owner = where;
+      fprintf(out, "\tfrom %s%c%s %s:%ld\n", owner != NULL && owner->name != NULL ? owner->name : cn, b[i].self_is_class ? '.' : '#', label,
+              b[i].file, b[i].line);
+    }
+  }
+}
+
+/* what a raise records of the live frames (raise_new) */
+static void bt_note_raise(const char *cls, const char *message) {
+  bt_last_n = bt_capture(bt_last, 64);
+  if (bt_every < 0) {
+    const char *e = getenv("MRBBC_BACKTRACE");
+    bt_every = e != NULL && e[0] != '\0' && e[0] != '0';
+  }
+  if (bt_every) {
+    fflush(stdout);
+    fprintf(stderr, "%s: raised %s (%s)\n", mrbbc_progname, message, cls);
+    bt_print(stderr, bt_last, bt_last_n);
+  }
+}
+
+static void bt_uncaught(void) { bt_print(stderr, bt_last, bt_last_n); }
 #endif
 
 void mrbbc_error_roots(MrbbcGCFrame *f, MrbbcCallError *error, MrbbcCallError *saved_error) {
@@ -31219,6 +31433,12 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       no_method(m == MRBBC_M_NUMERATOR ? "numerator" : "denominator", recv);
       return;
     }
+    case MRBBC_M_SINGLETON_CLASS_P:
+      /* Module#singleton_class?: the program has no singleton class values, so a class or module is never one (false); any
+       * other receiver has no such method */
+      if (tag_of(recv) != MRBBC_CLS) no_method("singleton_class?", recv);
+      rc_fput(dst, bool_value(0));
+      return;
     case MRBBC_M_EACH_INDEX: {
       /* each_index without a block: the Array of the indices (the approximation of the Enumerator, as each_char's is) */
       MV out;
@@ -35436,6 +35656,13 @@ static const char host_fileutils_methods[] =
  * fallback). The receiver is self; the message is CRuby's for an instance receiver. */
 void mrbbc_self_undefined(const MV *self, const char *name) {
   no_method(name, self);
+}
+
+/* An instruction the lowering refused, built in MRBBC_LOWER_LENIENT mode: it raises NotImplementedError with the refusal when it runs. */
+void mrbbc_refused(const char *why) {
+  char msg[400];
+  snprintf(msg, sizeof msg, "refused at lowering: %.340s", why);
+  mrbbc_raise("NotImplementedError", msg);
 }
 
 void mrbbc_send_unknown_const(const MV *recv, const char *name) {

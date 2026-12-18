@@ -85,7 +85,7 @@ module MrbbcWorldDump
 
     files = Dir[File.join(ROOT, 'lib/ast/rb/*')] + Dir[File.join(ROOT, 'tests/mrbbc/runtime/*.{c,h,inc}')] +
             [File.join(ROOT, 'scripts/nfcast-rb-build.rb')]
-    exe = File.join(cache_root, "nfcast-rb-#{digest_of(files, ENV.fetch('MRBBC_VALUE', '8'))[0, 24]}")
+    exe = File.join(cache_root, "nfcast-rb-#{digest_of(files, ENV.fetch('MRBBC_VALUE', '8') + ENV.fetch('RT_CFLAGS', ''))[0, 24]}")
     unless File.executable?(exe)
       tmp = "#{exe}.#{Process.pid}"
       run!(RbConfig.ruby, File.join(ROOT, 'scripts/nfcast-rb-build.rb'), tmp)
