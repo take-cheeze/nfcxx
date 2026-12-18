@@ -832,6 +832,8 @@ struct Ctx {
   std::size_t typed_pc = SIZE_MAX;
   std::size_t recv_pc = SIZE_MAX;  // the send whose explicit receiver the facts prove an instance of a class (recv_direct_prepare)
   int recv_m = -1;                 // the method number that send binds to with no lookup
+  int send_fact = 0;               // the facts' kind of the current send's explicit receiver (recv_direct_prepare)
+  bool no_recv_guard = false;      // RECV_GUARD: lowering the fallback of a guarded send
   std::size_t new_pc = SIZE_MAX;   // the new whose class the facts prove (recv_direct_prepare): its initialize is bound to new_m
   int new_m = -1;
   std::string typed_sym;
@@ -8518,6 +8520,10 @@ void recv_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const st
   c.recv_m = -1;
   c.new_pc = SIZE_MAX;
   c.new_m = -1;
+  c.send_fact = kTyNone;
+  if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) && !in.args.empty()) {
+    if (const auto f = facts.find(in.args.at(0)); f != facts.end()) c.send_fact = f->second;
+  }
   // A class body (and a block it runs while defining) executes its defs in order: a method defined later in the body
   // does not exist yet at an earlier call there, so no direct bind (rterr/cls_before_def). In the main body the
   // constant load itself fails first when the class is not yet defined; in a method body the class is complete.
@@ -9225,6 +9231,157 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
   return true;
 }
 
+// Closed-world sites for MODULE_SINGLETON and RECV_GUARD (singleton_prepare).
+struct SendBinding {
+  // (module or class, name) -> the `def self.name` bodies of its body
+  std::map<std::pair<std::string, std::string>, std::vector<const mrb::Irep *>> singletons;
+  std::set<std::string> foreign_singletons;  // names a def of another object's singleton gives
+  // a CLASS instruction -> the class it makes (not the `class A::B` form)
+  std::map<std::pair<const mrb::Irep *, std::size_t>, std::string> classes;
+  std::map<std::string, std::string> cells;  // class -> the global holding its class word
+};
+SendBinding g_binding;
+bool g_recv_guards = true;  // LowerOptions::recv_guards
+
+void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) {
+  const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  std::map<std::uint32_t, std::string> made;
+  std::set<std::size_t> walked;
+  std::set<std::uint32_t> sclass;  // registers an SCLASS left for the EXEC of its body
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE) {
+      const std::string name = sym_at(irep, in.args.at(1), in.pc);
+      // `class A::B`: R[a] was last loaded by a constant path
+      bool path = false;
+      for (std::size_t j = i; j-- > 0;) {
+        if (!insns[j].args.empty() && insns[j].args[0] == in.args[0]) {
+          path = insns[j].op == mrb::OP_GETMCNST || insns[j].op == mrb::OP_GETCONST;
+          break;
+        }
+      }
+      const std::string full = path ? std::string("?") : scope.empty() ? name : scope + "::" + name;
+      made[in.args[0]] = full;
+      if (in.op == mrb::OP_CLASS && !path) g_binding.classes[{&irep, in.pc}] = full;
+    } else if (in.op == mrb::OP_EXEC) {
+      const std::size_t r = in.args.at(1);
+      if (sclass.count(in.args.at(0)) != 0) {
+        // a `class << obj` body's defs and accessors are singleton methods this table does not list
+        for (const mrb::Insn &d : mrb::decode_iseq(irep.reps.at(r))) {
+          if (d.op != mrb::OP_TDEF && d.op != mrb::OP_DEF && d.op != mrb::OP_LOADSYM) continue;
+          const std::string name = sym_at(irep.reps[r], d.args.at(1), d.pc);
+          g_binding.foreign_singletons.insert(name);
+          g_binding.foreign_singletons.insert(name + "=");
+        }
+        sclass.erase(in.args[0]);
+      }
+      const auto it = made.find(in.args.at(0));
+      walked.insert(r);
+      singleton_walk(irep.reps.at(r), it != made.end() ? it->second : std::string("?"), it != made.end());
+    } else if (in.op == mrb::OP_SDEF) {
+      // `def self.name` in a class body copies self to R[a] just before
+      const bool self = body && i > 0 && insns[i - 1].args.size() >= 1 && insns[i - 1].args[0] == in.args.at(0) &&
+                        (insns[i - 1].op == mrb::OP_LOADSELF || (insns[i - 1].op == mrb::OP_MOVE && insns[i - 1].args.at(1) == 0));
+      const std::string name = sym_at(irep, in.args.at(1), in.pc);
+      if (self && scope != "?") g_binding.singletons[{scope, name}].push_back(&irep.reps.at(in.args.at(2)));
+      else g_binding.foreign_singletons.insert(name);
+    } else if (in.op == mrb::OP_SCLASS) {
+      sclass.insert(in.args.at(0));
+    }
+  }
+  for (std::size_t r = 0; r < irep.reps.size(); ++r) {
+    if (walked.count(r) == 0) singleton_walk(irep.reps[r], "?", false);
+  }
+}
+
+// The gates both rules share: a name with one meaning at run time.
+bool bindable_name(const Shared &sh, const std::string &name) {
+  if (!g_direct_static_sends || sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0 || g_module_mode)
+    return false;
+  if (sh.direct_no_bind.count(name) != 0 || sh.native_names.count(name) != 0 || sh.top.count(name) != 0) return false;
+  if (name == "new" || name == "call" || name == "method_missing" || name == "respond_to_missing?" ||
+      name.rfind("initialize", 0) == 0)
+    return false;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return false;
+  }
+  return true;
+}
+
+// MODULE_SINGLETON: the method a send to the constant module or class `scope` runs: the one `def self.name` of scope's body
+// (for a class, the first of its superclass chain), or -1.
+int singleton_target(const Shared &sh, const std::string &scope, const std::string &name, unsigned n, bool is_class) {
+  if (!bindable_name(sh, name) || g_binding.foreign_singletons.count(name) != 0 || g_chain_unknown_global) return -1;
+  std::vector<std::string> order{scope};
+  if (is_class) {
+    const auto chain = g_class_chain.find(scope);
+    if (chain == g_class_chain.end()) return -1;
+    order = chain->second;
+  }
+  for (const std::string &owner : order) {
+    if (direct_visibility_blocked(sh, owner, name)) return -1;
+    const auto it = g_binding.singletons.find({owner, name});
+    if (it == g_binding.singletons.end()) continue;
+    if (it->second.size() != 1) return -1;
+    const mrb::Irep *body = it->second.front();
+    const auto id = sh.method_ids.find(body);
+    if (id == sh.method_ids.end() || sh.pruned.count(body) != 0 || !arity_takes(*body, n)) return -1;
+    return id->second;
+  }
+  return -1;
+}
+
+// RECV_GUARD (bc2cpp's MONO_GUARD and POLY_SMALL_N): the program methods of name an unproven receiver can be tested for,
+// each with the classes whose exact instances run it. A receiver of no listed class takes the lookup.
+constexpr std::size_t kGuardClasses = 4;
+std::vector<std::pair<int, std::vector<std::string>>> recv_guard_arms(const Shared &sh, const std::string &name, unsigned n) {
+  std::vector<std::pair<int, std::vector<std::string>>> arms;
+  // an object's own singleton method leaves its class as it is, so the name must have none
+  if (!g_recv_guards || !bindable_name(sh, name) || g_chain_unknown_global || g_binding.foreign_singletons.count(name) != 0) return arms;
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return arms;
+  std::set<std::string> taken;
+  std::size_t total = 0;
+  for (const int m : std::set<int>(named->second.begin(), named->second.end())) {
+    if (!method_bindable(sh, m, n)) continue;
+    std::string home = method_home_raw(sh, m);
+    for (char &ch : home) {
+      if (ch == '|') ch = ':';
+    }
+    if (home.empty() || g_class_chain.count(home) == 0) continue;
+    std::vector<std::string> classes;
+    for (const auto &[cls, chain] : g_class_chain) {
+      if (std::find(chain.begin(), chain.end(), home) == chain.end() || taken.count(cls) != 0) continue;
+      if (direct_visibility_blocked(sh, cls, name) || chain_method_on(sh, cls, name, n) != m) continue;
+      classes.push_back(cls);
+    }
+    if (classes.empty() || total + classes.size() > kGuardClasses) continue;
+    total += classes.size();
+    taken.insert(classes.begin(), classes.end());
+    arms.push_back({m, classes});
+  }
+  return arms;
+}
+
+std::string class_cell(Shared &sh, const std::string &cls) {
+  auto it = g_binding.cells.find(cls);
+  if (it == g_binding.cells.end()) {
+    const std::string item = "mrbbc_clsw" + std::to_string(g_binding.cells.size());
+    const std::string bytes = std::to_string(g_pointer_bytes);
+    sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " " << bytes << " (static) (init (zero 0 "
+            << bytes << ")))\n";
+    it = g_binding.cells.emplace(cls, item).first;
+  }
+  return "@\"" + it->second + "\"";
+}
+
+// The class a CLASS instruction made, kept for RECV_GUARD's tests (written by the definition itself, never by a lookup)
+void emit_class_word(Ctx &c, Shared &sh, const mrb::Irep &irep, std::size_t pc, unsigned a) {
+  const auto it = g_binding.classes.find({&irep, pc});
+  if (it == g_binding.classes.end() || g_class_chain.count(it->second) == 0 || g_module_mode) return;
+  c.line("(eval (call void &\"mrbbc_cls_word_set\" " + class_cell(sh, it->second) + " " + c.reg(a) + "))");
+}
+
 // The typed native's direct call (typed_direct_prepare): nfcx_shim_<symbol>(ret, self, args...) with each argument unboxed by
 // its proof (a small Integer's word, a Float's double, a bool's word), the result written to R[a] and the unwind check a
 // dispatched send takes. Receiver and arguments are the registers of the send (R[a] and R[a+1..]).
@@ -9267,6 +9424,63 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (c.typed_pc == in.pc && mode == SendMode::kDirect && !has_blk) {
     emit_typed_direct(c, in, a);
     return;
+  }
+  // MODULE_SINGLETON and RECV_GUARD: only the plain explicit-receiver call, at a site with nothing else to set up
+  const bool plain_recv = mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 && c.vcall == nullptr &&
+                          !esc_has_site(c) && !stk_has_site(c) && !c.fret_meth && !c.fret_acc && c.spec_name != name &&
+                          c.recv_pc != in.pc && !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
+                          (c.kind == Kind::Method || c.kind == Kind::Block);
+  if (plain_recv && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
+    const bool is_class = ty_is_cls(c.send_fact);
+    const std::size_t id = static_cast<std::size_t>(is_class ? (c.send_fact - kTyObj - 1) / 2 : c.send_fact - kTyModBase);
+    const int m = singleton_target(sh, g_fact_classes.at(id), name, n, is_class);
+    if (m >= 0) {
+      const CallArgs ca = emit_call_args(c, "sgargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0, true);
+      const std::string blk = nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);
+      c.line(method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+      emit_unwind_check(c);
+      g_direct_sites.insert({&c.irep, in.pc});
+      return;
+    }
+  }
+  if (plain_recv && (c.send_fact == kTyNone || ty_is_inst(c.send_fact))) {
+    const auto arms = recv_guard_arms(sh, name, n);
+    if (!arms.empty()) {
+      const std::string word = c.fresh();
+      c.line("(let " + word + " long (call long &\"mrbbc_obj_cls_word\" " + c.reg(a) + "))");
+      for (std::size_t i = 0; i < arms.size(); ++i) {
+        std::string hit;
+        for (const std::string &cls : arms[i].second) {
+          const std::string p = c.fresh(), w = c.fresh(), eq = c.fresh();
+          c.line("(let " + p + " (ptr long) (offset " + class_cell(sh, cls) + " 0))");
+          c.line("(let " + w + " long (load long " + p + "))");
+          if (hit.empty()) {
+            c.line("(let " + eq + " bool (eq long " + word + " " + w + "))");
+            hit = eq;
+          } else {
+            c.line("(if " + hit + " (then) (else (let " + eq + " bool (eq long " + word + " " + w + ")) (set " + hit + " " + eq + ")))");
+          }
+        }
+        const int m = arms[i].first;
+        c.line("(if " + hit + " (then");
+        if (sh.accessors.count(m) != 0) {
+          const CallArgs ca = emit_call_args(c, "gargv" + std::to_string(in.pc) + sfx + std::to_string(i), c.reg(a), a, n, 0, true);
+          emit_accessor_inline(c, sh, m, c.reg(a), ca.argv, false);
+        } else {
+          const CallArgs ca = emit_call_args(c, "gargv" + std::to_string(in.pc) + sfx + std::to_string(i), c.reg(a), a, n, 0, true);
+          const std::string blk = nil_block(c, "gnil" + std::to_string(in.pc) + sfx + std::to_string(i));
+          c.line(method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
+          emit_unwind_check(c);
+        }
+        c.line(") (else");
+      }
+      c.no_recv_guard = true;
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "g", closed_blk);
+      c.no_recv_guard = false;
+      for (std::size_t i = 0; i < arms.size(); ++i) c.line("))");
+      g_direct_sites.insert({&c.irep, in.pc});
+      return;
+    }
   }
   // a send's dispatch also reaches the program's top-level methods (kSend, kPublic): they are the program's defs too
   bool native = sh.native_names.count(name) != 0;
@@ -21313,10 +21527,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         if (!full.empty()) {
           c.line("(eval (call void &\"mrbbc_class_in\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
                  symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + " @\"" + symbol_data(sh, full) + "\"))");
+          emit_class_word(c, sh, irep, in.pc, x[0]);
           break;
         }
         c.line("(eval (call void &\"mrbbc_class\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
                symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + "))");
+        emit_class_word(c, sh, irep, in.pc, x[0]);
         break;
       }
       case mrb::OP_TCLASS:
@@ -25279,6 +25495,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
+  g_recv_guards = options.recv_guards;
+  g_binding = SendBinding{};
+  singleton_walk(module.root, "", false);
   ivar_layout_prepare(sh, module.root);
   name_methods(sh);
   if (options.call_facts) call_facts_prepare(sh, module.root);

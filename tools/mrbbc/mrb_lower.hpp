@@ -83,6 +83,10 @@ struct LowerOptions {
   // so does an explicit receiver the type facts prove an instance of its class (recv_direct_prepare). The count of such sends
   // goes to stderr.
   bool direct_static_sends = true;
+  // RECV_GUARD (on by default with direct_static_sends; --no-recv-guards turns it off, which a flash-bound target may want):
+  // a send to a receiver the facts do not know tests for the classes of the program that define the name and calls their
+  // method, else takes the lookup.
+  bool recv_guards = true;
   // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
   // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On by default; --no-call-facts disables it.
   bool call_facts = true;

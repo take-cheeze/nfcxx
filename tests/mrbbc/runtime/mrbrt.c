@@ -30071,6 +30071,11 @@ int mrbbc_obj_is_a_name(const MV *v, const char *cls_name) {
   }
   return 0;
 }
+/* RECV_GUARD (mrb_lower.cpp): an object's class as a word, -1 for a value with none, and a class's own word */
+long mrbbc_obj_cls_word(const MV *v) { return tag_of(v) == MRBBC_OBJ ? (long)(uintptr_t)obj_of(v)->cls : -1; }
+void mrbbc_cls_word_set(long *cell, const MV *cls) {
+  if (tag_of(cls) == MRBBC_CLS) *cell = (long)(uintptr_t)cls_of(cls);
+}
 const char *mrbbc_class_name(const MV *cls) { return cls_of(cls)->name; }
 const char *mrbbc_type_name(const MV *v) { return type_text(v); }
 
