@@ -20,6 +20,7 @@ calls() ->
      {t2, [fun() -> erlang:error(badarg) end]}, {t2, [fun() -> throw(x) end]}, {t2, [fun() -> exit(y) end]}, {t2, [fun() -> ok end]},
      {t2, [fun() -> error(other) end]}, {t3, [fun() -> 7 end]}, {t3, [fun() -> throw(thrown) end]}, {t3, [fun() -> error(e) end]},
      {t3, [fun() -> exit(x) end]}, {t4, [1]}, {t4, [a]}, {t5, [fun() -> error(z) end]}, {t5, [fun() -> hd([]) end]},
+     {b1, [<<1, 2>>]}, {b1, [<<1:3>>]}, {b1, [make_ref()]}, {b1, [hd(erlang:ports() ++ [none])]}, {b1, [a]},
      %% errors: the class and the reason must match
      {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}, {f2, [notfun, 1]}, {f2, [fun(A, B) -> A + B end, 1]}].
 

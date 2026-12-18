@@ -331,6 +331,10 @@ module Beambc
       when "is_float" then ["if (!is_float(#{val(ops[1])})) #{fail_to(ops[0])}"]
       when "is_number" then ["if (!is_number(#{val(ops[1])})) #{fail_to(ops[0])}"]
       when "is_pid" then ["{ Eterm v = #{val(ops[1])}; if (!(is_internal_pid(v) || is_external_pid(v))) #{fail_to(ops[0])} }"]
+      when "is_binary" then ["{ Eterm v = #{val(ops[1])}; if (is_not_bitstring(v) || TAIL_BITS(bitstring_size(v)) != 0) #{fail_to(ops[0])} }"]
+      when "is_bitstr" then ["if (is_not_bitstring(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_reference" then ["if (is_not_ref(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_port" then ["if (is_not_port(#{val(ops[1])})) #{fail_to(ops[0])}"]
       when "is_boolean" then ["{ Eterm v = #{val(ops[1])}; if (v != am_true && v != am_false) #{fail_to(ops[0])} }"]
       when "test_arity" then ["{ Eterm v = #{val(ops[1])}; if (!(is_tuple(v) && arityval(*tuple_val(v)) == #{num(ops[2])})) #{fail_to(ops[0])} }"]
       when "is_tagged_tuple"
@@ -455,6 +459,7 @@ module Beambc
       when "build_stacktrace" then ["c_p->stop = E; reg[0] = build_stacktrace(c_p, reg[0]); E = c_p->stop;"]
 
       # errors
+      when "badrecord" then ["c_p->fvalue = #{val(ops[0])}; BC_RAISE(EXC_BADRECORD, #{errstub});"]
       when "badmatch" then ["c_p->fvalue = #{val(ops[0])}; BC_RAISE(BADMATCH, #{errstub});"]
       when "case_end" then ["c_p->fvalue = #{val(ops[0])}; BC_RAISE(EXC_CASE_CLAUSE, #{errstub});"]
       when "if_end" then ["BC_RAISE(EXC_IF_CLAUSE, #{errstub});"]

@@ -4,7 +4,7 @@ Status: **started.** The reader (M1) is done and tested; the first slice of the 
 own `lists` (175 functions) are lowered to C, attached to the loaded modules in a patched erts and give the interpreter's
 results, errors included, with the compiler and `io:format` running on the lowered `lists` ("M2 results"). It beats the interpreter on `fib` and is level on list building, loses on deep non-tail recursion (direct calls between lowered
 functions, a trap to the emulator every 64 levels), takes only a subset of
-the instructions (no `try`, `receive`, binaries, map instructions, floats), and is not wired into the driver. The
+the instructions (no `receive`, binaries, map and record instructions, floats), and is not wired into the driver. The
 statements about erts below were read from OTP-29.2's source, or checked by the M0 spike (`tools/beambc/spike/`, not built
 by the repo's build or CI) and the M2 runs, or are marked unchecked. The repo has no `./nfcxx prog.erl` yet.
 
@@ -314,11 +314,19 @@ instruction set is covered and the macros have a table.
   `put_list`, `put_tuple2`, `get_tuple_element`, `set_tuple_element`; `gc_bif2` for `+ - *` (small integers inline,
   `erts_mixed_*` otherwise); every other `bif0`, `bif1`, `bif2`, `gc_bif1`, `gc_bif2`, `gc_bif3` through the BIF's C function
   (`bif_table[].impl`, the one the emulator's guard-BIF instructions call; `erlang:length/1`, which traps, is refused);
-  literals; `badmatch`, `case_end`, `if_end`. A function with any other instruction, or an integer that is not a small, is left
-  to the interpreter whole, and the lowering prints which and why. `--census` counts the reasons over a set of beams: of the
-  15,650 functions of OTP-29's stdlib and kernel, 8,927 (57%) lower; the rest wait for `make_fun3` and `call_fun` (funs),
-  `try` and `catch`, `get_map_elements` and the other map instructions, `is_binary` and the `bs_*` family, `update_record`,
-  `loop_rec` and `send`, and `erlang:length/1`.
+  literals; funs (`make_fun3`, `call_fun`, `call_fun2`, `is_function`, `is_function2`); `try`, `try_end`, `try_case`,
+  `try_case_end`, `catch`, `catch_end`, `raise`, `raw_raise`, `build_stacktrace`; `is_binary`, `is_bitstr`, `is_reference`,
+  `is_port`; `badmatch`, `case_end`, `if_end`, `badrecord`. A function with any other instruction, or an integer that is not a
+  small, is left to the interpreter whole, and the lowering prints which and why. `--census` counts the reasons over a set of
+  beams: of the 15,650 functions of OTP-29's stdlib and kernel, 12,888 (82%) lower. What is left, by the number of functions it
+  stops: the map instructions (`get_map_elements` 515, `put_map_assoc` 238, `has_map_fields`, `put_map_exact`), the record
+  instructions of OTP 29 (`update_record` 410, `badrecord`), `erlang:length/1` (239; it traps), the `bs_*` binary instructions
+  (about 500), `apply` and `apply_last` (224), and the receive family (`send`, `loop_rec`, `wait`...; about 300).
+- **Exceptions.** A `try` or `catch` makes a catch tag, a row of erts's catch table naming a stub, and the stub's resume point
+  jumps to the handler label; the emulator's `handle_error` finds the tag on the stack, unwinds to its frame and enters the
+  stub like any return address. Making the rows needs the code-index staging the loader uses, so `beambc_attach` takes the
+  code-load permission (and yields, as `delete_module` does, if it cannot) when the module has handlers. 82 calls of the test
+  module, `try`/`catch`/`after` with every exception class, `catch` expressions and stack traces, equal the interpreter's.
 - **Literals.** The loader's literal area is not indexed by literal number once the code is loaded, so the generated C carries
   each literal in external term format and `bc_attach` decodes them again into a literal area of its own with the loader's
   own calls (`erts_decode_ext`, `erts_move_multi_frags` with the literal flag), so the garbage collector leaves them alone.
