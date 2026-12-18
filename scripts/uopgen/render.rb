@@ -1035,7 +1035,11 @@ module UopGen
       kname += " [hvx]" if vec
       kname += " [tile #{@tile}]" if tiled
       depth = 2
-      looped = (0...r).reject { |k| shape[k] == 1 || (vec && k == l) || (tiled && k == m) }
+      # A reduction on the host whose innermost output dimension is long: the reduction loops go outside it, so that the loop over that
+      # dimension accumulates a row of outputs at once (nfcuop_cgen.cpp, kernel(): the same text). Each element sees the same terms in
+      # the same order, starting from the first, so the values are the plain loop's bit for bit.
+      inter = !@hex && !vec && REDUCE.include?(n.op) && r.positive? && shape[l] >= 8 && !reduce_index(n, idx, n.src[0].shape)[1].empty?
+      looped = (0...r).reject { |k| shape[k] == 1 || (vec && k == l) || (tiled && k == m) || (inter && k == l) }
       pre = inner = []
       dma = {}
       stage = {}
@@ -1143,6 +1147,29 @@ module UopGen
         emit(depth, "for (; #{im} < #{shape[m]}; #{im}++) {")   # the rows left over
         vector_loop(n, out, idx, depth + 1)
         emit(depth, "}")
+      elsif inter
+        src = n.src[0]
+        sidx, rl = reduce_index(n, idx, src.shape)
+        g = kgen
+        v = elem(src, sidx, g)
+        slot = "#{out}[#{UopGen.flat(idx, shape)}]"
+        d2 = depth
+        rl.each do |ax|
+          emit(d2, "for (#{@ix} r#{ax} = 0; r#{ax} < #{src.shape[ax]}; r#{ax}++) {")
+          d2 += 1
+        end
+        add = UopGen.alu2(n.op == "REDUCE_SUM" ? "ADD" : "MAX", n.dtype, slot, "v")
+        add = "nfc_cnan_#{SFX[n.dtype]}(#{add})" if @canon && UopGen.float?(n.dtype)
+        [[true, "if (#{rl.map { |ax| "r#{ax} == 0" }.join(" && ")}) {", "v"], [false, "} else {", add]].each do |_, head, rhs|
+          emit(d2, head)
+          emit(d2 + 1, "for (#{@ix} #{idx[l]} = 0; #{idx[l]} < #{shape[l]}; #{idx[l]}++) {")
+          g.stmts.each { |st| emit(d2 + 2, st) }
+          emit(d2 + 2, "#{CTYPE[n.dtype]} v = #{v};")
+          emit(d2 + 2, "#{slot} = #{rhs};")
+          emit(d2 + 1, "}")
+        end
+        emit(d2, "}")
+        rl.size.times { emit(d2 -= 1, "}") }
       elsif vec
         @vector_kernels += 1
         vector_loop(n, out, idx, depth)
