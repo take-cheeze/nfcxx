@@ -33,6 +33,13 @@
 #                           are staged as with --vtcm (its MIN_BYTES if given); --dma picks the engine as before
 #   --describe-target=hexagon   instead of a graph: the vector forms of targets/hvx.rb with cases to check them by, and a C program that
 #                           computes them (see describe below)
+#   --fusion-policy=P       host: which node used more than once is stored and which is recomputed in each consumer's loop nest
+#                           (docs/notes/uop-mlgo.md): materialize (the default: store them all), inline-all, or the JSON file that
+#                           scripts/uopgen/mlgo_train.rb writes (a learned policy, after arXiv 2612.27620)
+#   --schedule-policy=P     hexagon: per kernel that can run in vectors, one of plain, tile2, prefetch, dma, scalar (hexagon_schedule.rb):
+#                           P is one of those (every kernel), auto (--auto's rule), or a trained .onnx model (docs/notes/uop-decide.md)
+#   --[no-]canonical-nan    host: every float operation returns the NaN 0x7fc00000 for a NaN (no operand-order or recomputation dependence
+#                           in the bits of a NaN); the default is on with a --fusion-policy other than materialize, off otherwise
 #   --c                     write only the C source (to read it)
 #   --validate              check the program against the scalar one before writing it (scripts/uopgen/validate.rb,
 #                           docs/notes/uop-validate.md): exit status 1, with the reasons on stderr, when it fails
@@ -77,10 +84,10 @@ def describe
 end
 
 opts = { target: "host", tile: 1, vector: true, c: false, prefetch: false, dma: false, udma: false, vtcm: nil, auto: false,
-         vtcm_chunk: UopGen::Renderer::STAGE_CHUNK, validate: false, trace: nil }
+         vtcm_chunk: UopGen::Renderer::STAGE_CHUNK, validate: false, trace: nil, fusion: UopGen::MLGO::Materialize }
 begin
   OptionParser.new do |o|
-    o.banner = "usage: uopgen.rb [--target=host|hexagon] [--tile=N] [--no-vector] [--prefetch] [--overlap=dma] [--dma=shim|udma] [--vtcm[=MIN_BYTES]] [--auto] [--vtcm-chunk=BYTES] [--c] [--validate [--trace=FILE]] [--describe-target=hexagon] [graph.json]"
+    o.banner = "usage: uopgen.rb [--target=host|hexagon] [--tile=N] [--no-vector] [--prefetch] [--overlap=dma] [--dma=shim|udma] [--vtcm[=MIN_BYTES]] [--auto] [--vtcm-chunk=BYTES] [--fusion-policy=materialize|inline-all|FILE] [--schedule-policy=P] [--[no-]canonical-nan] [--c] [--validate [--trace=FILE]] [--describe-target=hexagon] [graph.json]"
     o.on("--target=T", %w[host hexagon]) { |v| opts[:target] = v }
     o.on("--tile=N", Integer) { |v| opts[:tile] = v }
     o.on("--no-vector") { opts[:vector] = false }
@@ -91,6 +98,9 @@ begin
     o.on("--auto") { opts[:auto] = true }
     o.on("--vtcm-chunk=BYTES", Integer) { |v| opts[:vtcm_chunk] = v }
     o.on("--describe-target=T", %w[hexagon]) { opts[:describe] = true }
+    o.on("--fusion-policy=P") { |v| opts[:fusion] = UopGen::MLGO.load_policy(v) }
+    o.on("--schedule-policy=P") { |v| opts[:schedule] = UopGen::HexSchedule.load_policy(v) }
+    o.on("--[no-]canonical-nan") { |v| opts[:canon_nan] = v }
     o.on("--c") { opts[:c] = true }
     o.on("--validate") { opts[:validate] = true }
     o.on("--trace=FILE") { |v| opts[:trace] = v }
@@ -101,7 +111,7 @@ begin
   end
   graph = ARGV.empty? ? UopGen::Graph.load($stdin) : File.open(ARGV[0]) { |f| UopGen::Graph.load(f) }
   ropts = { tile: opts[:tile], vector: opts[:vector], prefetch: opts[:prefetch], dma: opts[:dma], udma: opts[:udma], vtcm: opts[:vtcm],
-            auto: opts[:auto], vtcm_chunk: opts[:vtcm_chunk] }
+            auto: opts[:auto], vtcm_chunk: opts[:vtcm_chunk], fusion: opts[:fusion], canon_nan: opts[:canon_nan], schedule: opts[:schedule] }
   r = UopGen::Renderer.new(graph, target: opts[:target], **ropts).run
   if opts[:validate]
     require_relative "validate"
@@ -112,7 +122,7 @@ begin
       exit 1
     end
   end
-rescue OptionParser::ParseError, UopGen::RenderError, ArgumentError, KeyError, JSON::ParserError => e
+rescue OptionParser::ParseError, UopGen::RenderError, Errno::ENOENT, ArgumentError, KeyError, JSON::ParserError => e
   warn "uopgen: #{e.message}"
   exit 1
 rescue StandardError => e

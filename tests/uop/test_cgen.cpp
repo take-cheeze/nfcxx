@@ -943,6 +943,68 @@ static void numpy_api() {
   CHECK(g2[0].dtype == i64 && g2[1].dtype == f64 && g2[0].data[0].i == 45);
 }
 
+// Reductions whose innermost output dimension is long run their reduction loops outside it (render_c, kernel(): one loop accumulates a
+// row of outputs). Every element must still see the same terms in the same order starting from the first one: -0.0 stays -0.0
+// (a sum starting from 0 would give +0.0), NaNs, infinities and the integers' wrap-around are the interpreter's, and a fused
+// producer is evaluated once per term. The shapes have an innermost dimension of 8 or more (the others keep the plain loop).
+static void long_rows() {
+  Rng rnd{777};
+  auto env_of = [&](const std::vector<std::pair<std::string, Shape>>& ins, DType dt, bool special) {
+    Env env;
+    for (const auto& in : ins) {
+      std::vector<double> v(static_cast<size_t>(numel(in.second)));
+      static const double sp[] = {0.0, -0.0, 1e30, -1e30, 3.5, -2.25, std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+                                  std::numeric_limits<double>::quiet_NaN()};
+      for (double& d : v) d = special ? sp[rnd(9)] : static_cast<double>(static_cast<int>(rnd(2001)) - 1000) / 8.0;
+      if (!is_float(dt)) for (double& d : v) d = static_cast<double>(static_cast<int64_t>(rnd(4001)) - 2000) * (special ? 1000003 : 1);
+      env[in.first] = Array::from_doubles(dt, in.second, v);
+    }
+    return env;
+  };
+  for (DType dt : {f32, f64, i32}) {
+    Graph g;
+    const UOp* x = g.var("x", dt, {4, 3, 16});
+    const UOp* y = g.var("y", dt, {4, 3, 16});
+    const UOp* a = g.var("a", dt, {5, 24});
+    std::vector<const UOp*> roots = {g.reduce_sum(x, {1}), g.reduce_max(x, {1}), g.reduce_sum(x, {0, 1}), g.reduce_max(x, {0, 1}),
+                                     g.reduce_sum(a, {0}), g.reduce_max(a, {0}), g.reduce_sum(g.mul(x, y), {1}),
+                                     g.reduce_max(g.sub(x, g.flip(y, {2})), {0}), g.reduce_sum(g.add(g.permute(g.permute(x, {2, 0, 1}), {1, 2, 0}), y), {1})};
+    const CProgram p = render_c(roots);
+    CHECK(p.source.find("== 0) {") != std::string::npos);   // the first term of each element is assigned, the others accumulate
+    std::vector<Env> envs;
+    for (int t = 0; t < 6; t++) {
+      Env e = env_of({{"x", {4, 3, 16}}, {"y", {4, 3, 16}}, {"a", {5, 24}}}, dt, t % 2 == 1);
+      envs.push_back(e);
+    }
+    if (is_float(dt)) {   // all -0.0: the sum is -0.0 only if it starts from the first term
+      Env neg;
+      for (const char* n : {"x", "y"}) neg[n] = Array::full(dt, {4, 3, 16}, Scalar::from_double(dt, -0.0));
+      neg["a"] = Array::full(dt, {5, 24}, Scalar::from_double(dt, -0.0));
+      envs.push_back(neg);
+      const Array got = CModule::compile(p)->run(neg)[0];
+      CHECK(std::signbit(got.data[0].f));
+    }
+    compare_with(roots, p, envs, "long rows");
+  }
+  // a matmul through [m, k, n]: B and C are read and written along their rows
+  for (DType dt : {f32, i32}) {
+    Graph g;
+    const UOp* a = g.var("a", dt, {5, 7});
+    const UOp* b = g.var("b", dt, {7, 32});
+    const UOp* ea = g.expand(g.reshape(a, {5, 7, 1}), {5, 7, 32});
+    const UOp* eb = g.expand(g.reshape(b, {1, 7, 32}), {5, 7, 32});
+    const UOp* c = g.reshape(g.reduce_sum(g.mul(ea, eb), {1}), {5, 32});
+    const CProgram p = render_c({c});
+    CHECK(p.source.find("== 0) {") != std::string::npos);
+    std::vector<Env> envs;
+    for (int t = 0; t < 4; t++) envs.push_back(env_of({{"a", {5, 7}}, {"b", {7, 32}}}, dt, t % 2 == 1));
+    compare_with({c}, p, envs, "matmul");
+  }
+  // an innermost dimension below 8 keeps the plain loop
+  Graph g;
+  CHECK(render_c({g.reduce_sum(g.var("x", f32, {4, 3, 7}), {1})}).source.find("== 0) {") == std::string::npos);
+}
+
 int main(int argc, char** argv) {
   const bool quick = argc > 1 && std::string(argv[1]) == "quick";   // no random batches: for a slow C compiler
   auto timed = [](const char* what, void (*f)()) {
@@ -955,6 +1017,7 @@ int main(int argc, char** argv) {
   };
   timed("structure", structure);
   timed("arena", arena);
+  timed("long rows", long_rows);
   timed("dynamic sizes", dynamic_sizes);
   timed("polynomial dims", poly_sizes);
   if (!quick) {

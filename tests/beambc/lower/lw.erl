@@ -1,5 +1,5 @@
 -module(lw).
--export([u0/1, u1/1, u2/1, pf/3, m6/3, m7/3, n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
+-export([q1/2, u0/1, u1/1, u2/1, pf/3, m6/3, m7/3, n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
 never() -> erlang:load_nif("x", 0).    %% the loader pads functions of a module that may load a NIF
 fib(N) when N < 2 -> N;
 fib(N) -> fib(N-1) + fib(N-2).
@@ -74,4 +74,5 @@ pf_do(L, Blocks, Tried) -> {L + maps:size(Blocks), [L | Tried]}.
 u0(F) -> try F() catch _:_ -> ok end, receive after 0 -> done end.
 u1(F) -> try F() catch error:R -> {err, R} end.
 u2(F) -> try F() catch throw:T -> {thrown, T}; error:R -> {error, R} end.
+q1(F, A) when is_function(F, A) -> yes; q1(_, _) -> no.
 run() -> ok.

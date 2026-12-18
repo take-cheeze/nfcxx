@@ -381,6 +381,7 @@ end
 
 def find_called_once(forms, cache = nil)
   counts = module_ref_counts(forms, cache)
+  $inline_refs = counts   # the policy's feature: how many references the callee has
   once = {}
   forms.each do |f|
     next unless head(f) == "function"
@@ -480,6 +481,170 @@ LOCAL_ARG_CALLEE_FACTOR = 4
 
 def local_address_argument?(call)
   call.drop(3).any? { |a| a.is_a?(String) && a.start_with?("$\"") }
+end
+
+# ---- a policy per call (--inline-policy, docs/notes/pathb-ir-passes.md, "A policy per call") ----------------------------------------
+# With a policy the caps (--max-callee, --max-growth, the tiers) no longer decide whether a callee that can be inlined is: the policy
+# is asked once for each such call. What it is never asked about stays as it was: the structural refusals (constructors, recursion,
+# by-value structs, ...), --max-caller, and the calls that are inlined whatever their size (always_inline, a static function called
+# once, an asm operand that needs a constant). A hard limit, --policy-max-growth (module nodes over the module's size on entry,
+# default 4.0), stops every call that is not one of those, so a policy cannot blow the module up.
+#   --inline-policy=always|never|FILE   FILE is a network: "11 H 2", then w1 (H rows of 11), b1 (H), w2 (2 rows of H), b2 (2), all
+#                                       numbers; the answer is the larger of two logits (index 1: inline). scripts/uopgen/decide_pathb.rb
+#                                       writes it
+#   --inline-trace                      each decision on stderr: "inline-trace", key, 1 or 0, the 11 features the policy saw (millionths)
+#   --inline-decisions=FILE             lines "key 0|1" (tab separated) that replace the policy's answer for those calls
+#   --policy-max-growth=F
+# A call's key is "ROUND:CALLER>CALLEE#N": the round of the pass, and the N-th call of CALLEE put to the policy in CALLER's visit of that
+# round. A call the policy declines is not put to it again (one decision per call site); the calls a copy brings in are new sites.
+$inline_policy = nil
+$inline_trace = false
+$inline_overrides = {}
+$inline_policy_growth = 4.0
+$inline_refs = {}
+$inline_total0 = 1
+$inline_declined = IdentityMap.new   # the call statements the policy declined (the same objects in later rounds)
+INLINE_FEATURES = 11
+
+def policy_load(path)
+  nums = read_text(path).split
+  f = nums[0].to_i
+  h = nums[1].to_i
+  a = nums[2].to_i
+  raise ArgumentError, "--inline-policy: #{path}: the network has #{f} features and #{a} actions, not #{INLINE_FEATURES} and 2" unless f == INLINE_FEATURES && a == 2
+  raise ArgumentError, "--inline-policy: #{path}: #{nums.size - 3} numbers, not #{h * f + h + a * h + a}" unless nums.size == 3 + h * f + h + a * h + a
+  vals = nums.drop(3).map { |v| v.to_f }
+  o = 0
+  w1 = Array.new(h) { r = vals[o, f]; o += f; r }
+  b1 = vals[o, h]
+  o += h
+  w2 = Array.new(a) { r = vals[o, h]; o += h; r }
+  b2 = vals[o, a]
+  { h: h, w1: w1, b1: b1, w2: w2, b2: b2 }
+end
+
+def policy_logits(p, micro)
+  x = micro.map { |v| v / 1000000.0 }
+  h = Array.new(p[:h]) do |j|
+    acc = p[:b1][j]
+    row = p[:w1][j]
+    i = 0
+    while i < INLINE_FEATURES
+      acc += row[i] * x[i]
+      i += 1
+    end
+    policy_tanh(acc)
+  end
+  Array.new(2) do |k|
+    acc = p[:b2][k]
+    row = p[:w2][k]
+    j = 0
+    while j < p[:h]
+      acc += row[j] * h[j]
+      j += 1
+    end
+    acc
+  end
+end
+
+# log2(1 + v), piecewise linear between the powers of two: the policy's inputs only need a monotone, smooth enough scale, and plain
+# arithmetic gives the same bits in CRuby, mruby and the mrbbc build (no Math library is assumed).
+def policy_lg(v)
+  y = 1.0 + v
+  e = 0.0
+  while y >= 2.0
+    y /= 2.0
+    e += 1.0
+  end
+  e + (y - 1.0)
+end
+
+POLICY_LN2 = 0.6931471805599453
+
+# exp(z) for |z| <= 40: z = k ln 2 + r, |r| <= 0.35, the Taylor series of exp(r) (to the 16th term: below 1e-17), scaled by 2^k
+def policy_exp(z)
+  k = 0
+  while z > 0.35
+    z -= POLICY_LN2
+    k += 1
+  end
+  while z < -0.35
+    z += POLICY_LN2
+    k -= 1
+  end
+  sum = 1.0
+  term = 1.0
+  n = 1
+  while n <= 16
+    term = term * z / n
+    sum += term
+    n += 1
+  end
+  while k > 0
+    sum *= 2.0
+    k -= 1
+  end
+  while k < 0
+    sum /= 2.0
+    k += 1
+  end
+  sum
+end
+
+def policy_tanh(x)
+  return 1.0 if x > 20.0
+  return -1.0 if x < -20.0
+  e = policy_exp(2.0 * x)
+  (e - 1.0) / (e + 1.0)
+end
+
+# What the policy sees of a call, about 0..1: the callee's cost and node count, the caller's cost, the module's growth so far,
+# the callee's references, whether it has a loop, its calls, the constant arguments, whether a local's address is passed, the round, and
+# whether the callee is static.
+def inline_features(fn, cname, call, st)
+  facts = fn_fact(fn, :policy) { [count_heads(fn, "loop") > 0 ? 1.0 : 0.0, count_heads(fn, "call").to_f, fn.any? { |f| head(f) == "static" && f.length == 1 } ? 1.0 : 0.0] }
+  consts = call.drop(3).select { |a| head(a) == "const" }.length.to_f
+  growth = st[:ratio] > 8.0 ? 8.0 : st[:ratio]
+  consts = 4.0 if consts > 4.0
+  x = [policy_lg(fn_cost(fn)) / 12.0, policy_lg(fn_count(fn)) / 12.0, policy_lg(fn_cost(st[:fn])) / 16.0, growth / 8.0,
+       policy_lg($inline_refs[cname] || 0) / 10.0, facts[0], policy_lg(facts[1]) / 8.0, consts / 4.0, local_address_argument?(call) ? 1.0 : 0.0,
+       st[:rnd].to_f / 4.0, facts[2]]
+  # in millionths: the trace shows the policy exactly what it saw, whatever the Ruby's float printing
+  x.map { |v| (v * 1000000.0 + 0.5).to_i }
+end
+
+# The trace of a decision: key, 1 (inline) or 0, the features in millionths.
+def inline_trace_line(key, take, x)
+  $stderr.write("inline-trace\t#{key}\t#{take ? 1 : 0}\t#{x.join(",")}\n")
+end
+
+# --inline-trace without a policy: what the caps decided at a call they could have inlined (take: 0 at each refusal by size, growth or
+# tier, 1 where the call is inlined), so that a policy can be trained on the default's own decisions. The key has the tier's cap.
+def inline_note(fn, cname, call, st, take)
+  return unless $inline_trace && !$inline_policy
+  x = inline_features(fn, cname, call, st)
+  st[:pord][cname] = (st[:pord][cname] || 0) + 1
+  inline_trace_line("cap#{st[:cap] || "x"}:#{st[:rnd]}:#{unq(st[:fn][1])}>#{cname}##{st[:pord][cname]}", take, x)
+end
+
+# Whether to inline this call, and the trace of the decision.
+def inline_policy_decide(fn, cname, call, st)
+  x = inline_features(fn, cname, call, st)
+  st[:pord][cname] = (st[:pord][cname] || 0) + 1
+  key = "#{st[:rnd]}:#{unq(st[:fn][1])}>#{cname}##{st[:pord][cname]}"
+  forced = $inline_overrides[key]
+  take = if forced
+           forced == "1"
+         elsif $inline_policy == :always
+           true
+         elsif $inline_policy == :never
+           false
+         else
+           l = policy_logits($inline_policy, x)
+           l[1] > l[0]
+         end
+  inline_trace_line(key, take, x) if $inline_trace
+  take
 end
 
 # cap_factor: the --max-callee multiple (LOCAL_ARG_CALLEE_FACTOR); skip_cap: the reason without the --max-callee test (a call
@@ -708,7 +873,7 @@ def expand_call(s, fns, st)
   return nil unless fn
   st[:deps] << cname if st[:deps]
   # The reason depends only on the callee's form, so it is computed once per callee (inline_pass clears it when the callee changes).
-  reason = st[:rc].fetch(cname) { st[:rc][cname] = refusal(fn, cname) }
+  reason = st[:rc].fetch(cname) { st[:rc][cname] = refusal(fn, cname, 1, $inline_policy ? true : false) }
   local_arg = $device_module && local_address_argument?(call)
   if reason == "callee over --max-callee" && local_arg
     key = "#{cname}\0local-arg"   # inline_pass drops it with the callee's own entry when the callee changes
@@ -717,6 +882,7 @@ def expand_call(s, fns, st)
   if reason == "callee over --max-callee" && slot_arg_call?(call, fn, st)
     reason = st[:rc].fetch([cname, :slot_arg]) { st[:rc][[cname, :slot_arg]] = refusal(fn, cname, 1, true) }
   end
+  inline_note(fn, cname, call, st, false) if reason == "callee over --max-callee"
   if reason
     st[:refused][reason] = (st[:refused][reason] || 0) + 1
     return nil
@@ -738,12 +904,16 @@ def expand_call(s, fns, st)
   # Past the module's growth budget only a tiny callee is inlined (an accessor or wrapper: its call costs about what its body does),
   # and on a device one that takes the address of a local (LOCAL_ARG_CALLEE_FACTOR): a unit of many kernel instances, mmvq's
   # 455, uses the budget up before the last ones are reached.
-  if st[:over] && $inline_tiny > 0 && fn_cost(fn) > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !fn_asm_needs_constant?(fn) && !local_arg && !slot_arg_call?(call, fn, st)
+  if !$inline_policy && st[:over] && $inline_tiny > 0 && fn_cost(fn) > $inline_tiny && !always_inline?(fn) && !$inline_once[cname] && !fn_asm_needs_constant?(fn) && !local_arg && !slot_arg_call?(call, fn, st)
+    inline_note(fn, cname, call, st, false)
     st[:refused]["module over --max-growth"] = (st[:refused]["module over --max-growth"] || 0) + 1
     return nil
   end
   # A tier of the pass takes only callees up to its cap: the small ones are inlined everywhere before the budget goes to big ones.
-  return nil if st[:cap] && fn_cost(fn) > st[:cap]
+  if !$inline_policy && st[:cap] && fn_cost(fn) > st[:cap]
+    inline_note(fn, cname, call, st, false)
+    return nil
+  end
   info = st[:ic].fetch(cname) { st[:ic][cname] = callee_info(fn) }
   # (A copy with its own filter under a caller with a specification of its own (eh[:filtered]) is inlined too: the caller's
   # filter is the last of the chains of the copy's pads, and a pad that has no list of its own gets it from QBE.)
@@ -754,6 +924,20 @@ def expand_call(s, fns, st)
   args = call.drop(3)
   return nil unless params.length == args.length
 
+  if $inline_policy && !(always_inline?(fn) || $inline_once[cname] || fn_asm_needs_constant?(fn))
+    return nil if $inline_declined[s]   # a call the policy declined stays a call: one decision per call site
+    if st[:ratio] > $inline_policy_growth
+      st[:refused]["module over --policy-max-growth"] = (st[:refused]["module over --policy-max-growth"] || 0) + 1
+      return nil
+    end
+    unless inline_policy_decide(fn, cname, call, st)
+      $inline_declined[s] = true
+      st[:refused]["policy"] = (st[:refused]["policy"] || 0) + 1
+      return nil
+    end
+  end
+
+  inline_note(fn, cname, call, st, true)
   st[:k] += 1
   k = st[:k]
   map = { label_k: k }
@@ -1104,15 +1288,17 @@ def inline_pass(forms, max_depth, report)
   ref_cache = []   # each form's references while it is unchanged (module_ref_counts)
   noop = {}        # function name -> its last visit that inlined nothing (inline_noop?)
   # PATHB_IR_OPT_CALLEES lists the reasons of the last round's visits: each visit is made then
-  remember_noops = !(report && ENV["PATHB_IR_OPT_CALLEES"])
+  remember_noops = !(report && ENV["PATHB_IR_OPT_CALLEES"]) && !$inline_policy && !$inline_trace   # a policy's answers depend on the growth so far; a trace has every visit
   # node_count(forms), with each function's count kept (fn_count)
   total = 1
   forms.each { |f| total += head(f) == "function" ? fn_count(f) : node_count(f) }
   # the budget bounds the size of the IR (every node), the callee cap weighs the code
   budget = $inline_max_growth > 0 ? total * $inline_max_growth : nil
-  caps = $inline_tiers.select { |c| c > 0 && ($inline_max_callee <= 0 || c < $inline_max_callee) } + [nil]
+  $inline_total0 = total
+  $inline_declined = IdentityMap.new
+  caps = $inline_policy ? [nil] : $inline_tiers.select { |c| c > 0 && ($inline_max_callee <= 0 || c < $inline_max_callee) } + [nil]
   caps.each do |cap|
-  max_depth.times do
+  max_depth.times do |rnd|
     round = 0
     inline_prefetch(forms, fns, ref_cache, calls, ids)
     $inline_once = find_called_once(forms, ref_cache)   # a round's inlining can add call sites: counted again each round
@@ -1121,6 +1307,7 @@ def inline_pass(forms, max_depth, report)
       next unless head(f) == "function"
       next unless calls.fetch(f) { calls[f] = calls_module_function?(f, fns) }
       over = budget && total > budget
+      over = false if $inline_policy   # the policy's hard limit (--policy-max-growth) replaces the budget
       if over && $inline_tiny <= 0
         refused["module over --max-growth"] = (refused["module over --max-growth"] || 0) + 1
         next
@@ -1138,6 +1325,7 @@ def inline_pass(forms, max_depth, report)
       own_refused = {}
       st = { fn: f, next: ids.fetch(f) { ids[f] = max_id(f) } + 1, k: counter[:k], hoist: [], inlined: 0, caller_size: $inline_max_caller > 0 ? fn_cost(f) : 0, refused: own_refused, rc: reasons,
              ic: infos, attrs: attrs, attr_from: [], over: over, cap: cap, section: section_of(f), deps: [], grown: 0,
+             ratio: total.to_f / $inline_total0, rnd: rnd, pord: {},
              eh: { types: ehty ? ehty.drop(1) : [], pads: [], spec_pads: [], changed: false, need_slots: false,
                    filtered: f.any? { |x| head(x) == "eh-spec" },
                    next_pad: f.select { |x| head(x) == "eh-pad" }.map { |x| x[1].to_i }.max || 0 } }
@@ -3696,6 +3884,18 @@ def main(argv)
       $device_module = true
     elsif a.start_with?("--max-growth=")
       $inline_max_growth = a[13..-1].to_f
+    elsif a.start_with?("--inline-policy=")
+      v = a[16..-1]
+      $inline_policy = v == "always" ? :always : (v == "never" ? :never : policy_load(v))
+    elsif a == "--inline-trace"
+      $inline_trace = true
+    elsif a.start_with?("--inline-decisions=")
+      read_text(a[19..-1]).each_line do |l|
+        kv = l.chomp.split("\t")
+        $inline_overrides[kv[0]] = kv[1] if kv.length == 2
+      end
+    elsif a.start_with?("--policy-max-growth=")
+      $inline_policy_growth = a[20..-1].to_f
     elsif a == "--scope-facts"
       $scope_facts = true
     elsif a == "--report"
