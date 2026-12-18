@@ -2022,7 +2022,7 @@ without a body) that is one of the members that free or move (`reset`, `clear`, 
 (`unique_ptr<A>::reset`, `vector<unique_ptr<A>>::clear`, `vector<A>::push_back`). A call of the same members on `unique_ptr<int>` or `vector<int>`
 is not refused, and the in-frame idioms of this section (algorithms, a member vector grown beside a closure, a local `unique_ptr<int>`)
 stay accepted. This is deliberately coarse: a function that holds such a closure and also calls a helper that deletes some other object is
-refused too, and so is one that destroys a local object of a class with a destructor. Not covered: an explicit destructor call of a class whose destructor is
+refused too, Not covered: an explicit destructor call of a class whose destructor is
 trivial (no call is emitted, nothing is freed), and an object freed through a global owner by a callee the module cannot see. A closure made and used inside one member function (the shape that remains) cannot be
 outlived by anything but the object's own destruction inside that function or a callee that deletes it, the latter being the plain-reference gap.
 

@@ -1045,6 +1045,7 @@ module MayFree
                push_front emplace_front _M_erase _M_realloc_insert _M_default_append _M_fill_insert _M_range_insert _M_assign_aux].freeze
   @may = {}
   @user = {}
+  @known = {}
 
   def self.tokens(name)
     out = []
@@ -1112,6 +1113,7 @@ module MayFree
   def self.build(forms, system_names)
     @may = {}
     @user = {}
+    @known = {}
     first = []
     graph = {}
     forms.each do |f|
@@ -1119,6 +1121,7 @@ module MayFree
       n = bname(f[1])
       unless system_names[n]
         first << n
+        @known[n] = true
         calls = []
         walk(f, calls)
         graph[n] = calls.uniq
@@ -1134,7 +1137,7 @@ module MayFree
           hit = true
         elsif graph.key?(c)
           callers[c] << n
-          hit = true if c =~ /D[012]Ev\z/
+          hit = true if c =~ /D0Ev\z/
         else
           hit = true if name_frees?(c) || library_frees?(c)
         end
@@ -1155,8 +1158,7 @@ module MayFree
   end
 
   def self.call?(n)
-    return true if @may[n]
-    return false if @may.key?(n)
+    return @may[n] || false if @known[n]
     name_frees?(n) || library_frees?(n)
   end
 end
@@ -4185,7 +4187,7 @@ class LocalLifetime
     summary = @call_effects.lookup(x[2].name)
     raise BorrowRefused, 'calls require lifetime/effect contracts' unless summary
     if this_closure_frame? && MayFree.call?(x[2].name)
-      raise BorrowRefused, 'a function that holds a closure over this (or a std::function) calls something that may free or destroy an object'
+      raise BorrowRefused, "a function that holds a closure over this (or a std::function) calls something that may free or destroy an object"
     end
     if summary[:throws] && x[2].name != @name
       # Unwinding out of this function is not a path: the runtime runs the destructors of its frames (the same
