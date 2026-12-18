@@ -19199,8 +19199,18 @@ static int enumobj_send0(MV *dst, const MV *recv, int m) {
     return 1;
   }
   if (m == MRBBC_M_SIZE) {
-    /* to_enum without a size block: the size is nil (count is the number of values) */
-    rc_fput(dst, nil_value());
+    /* to_enum without a size block: the size is nil (count is the number of values); with one (mrbbc_to_enum_size) the
+     * block's value, called when the size is asked (CRuby's lazy size, the block's own self) */
+    mrbbc_gc_enter(&frame, roots, 4);
+    rc_fput(&roots[0], *recv);
+    mrbbc_getiv(&roots[1], &roots[0], "size_blk");
+    if (tag_of(&roots[1]) == MRBBC_BLK) {
+      mrbbc_call_block(&roots[2], &roots[1], &roots[3], 0);
+      if (!mrbbc_unwinding()) rc_fput(dst, roots[2]);
+    } else {
+      rc_fput(dst, nil_value());
+    }
+    mrbbc_gc_leave(&frame);
     return 1;
   }
   if (m != MRBBC_M_TO_A && m != MRBBC_M_COUNT && m != MRBBC_M_FIRST && m != MRBBC_M_MIN && m != MRBBC_M_MAX &&
@@ -19247,6 +19257,23 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
   }
   enumobj_new(&roots[0], argv, argc);
   rc_fput(ret, roots[0]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* to_enum(:m, args) { size } (the block gives Enumerator#size): the enumerator of mrbbc_to_enum that keeps the block, which a
+ * size asks (enumobj_send0). */
+void mrbbc_to_enum_size(MV *ret, MV *argv, long argc, const MV *blk) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 2);
+  mrbbc_to_enum(&roots[0], argv, argc);
+  if (!mrbbc_unwinding()) {
+    if (enumobj_value(&roots[0])) {
+      rc_fput(&roots[1], *blk);
+      mrbbc_setiv(&roots[0], "size_blk", &roots[1]);
+    }
+    rc_fput(ret, roots[0]);
+  }
   mrbbc_gc_leave(&frame);
 }
 

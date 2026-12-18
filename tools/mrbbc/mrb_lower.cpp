@@ -7127,6 +7127,9 @@ bool unknown_const_value(const Shared &sh, const mrb::Irep &irep, const std::vec
       if (t > w.pc && t <= insns[idx].pc) return false;
     }
     if (w.op == mrb::OP_GETCONST) return sh.const_names.count(sym_at(irep, w.args.at(1), w.pc)) == 0;
+    // `A::B` of a name the program defines nowhere (an autoloaded constant of a closed world: autoload :B in A): the lookup
+    // raises NameError, as a GETCONST of an unknown name does
+    if (w.op == mrb::OP_GETMCNST && sh.const_names.count(sym_at(irep, w.args.at(1), w.pc)) == 0) return true;
     if (w.op == mrb::OP_SEND || w.op == mrb::OP_SEND0 || w.op == mrb::OP_SENDB || w.op == mrb::OP_GETMCNST)
       return unknown_const_value(sh, irep, insns, j, reg, depth + 1);
     if (w.op == mrb::OP_MOVE && w.args.size() >= 2) return unknown_const_local(sh, irep, insns, w.args[1], depth + 1);
@@ -9524,6 +9527,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval (call void &\"mrbbc_host_const_send_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
              c.reg(a + n + 1) + " " + c.reg(a + n + 2) + " @\"" + symbol_data(sh, name) + "\"))");
     }
+    return;
+  }
+  // to_enum(:m, args) { size }: the block gives the Enumerator's size (mrbbc_to_enum_size)
+  if ((name == "to_enum" || name == "enum_for") && !dispatch && has_blk && k == 0 && n <= 14) {
+    const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_to_enum_size\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
+           c.reg(block_reg(a, n, 0)) + "))");
+    emit_unwind_check(c);
     return;
   }
   if ((name == "to_enum" || name == "enum_for") && !dispatch && !has_blk && k == 0 && n <= 14) {
@@ -20341,12 +20352,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           return false;
         };
-        if ((name == "raise" || name == "fail") && k == 1 && n <= 2 && in.op != mrb::OP_SSENDB &&
+        if ((name == "raise" || name == "fail") && k == 1 && n <= 3 && in.op != mrb::OP_SSENDB &&
             cause_key()) {
           const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           const std::string first = n >= 1 ? c.reg(x[0] + 1) : c.reg(x[0]);
-          const std::string second = n == 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
-          c.line("(eval (call void &\"mrbbc_raise_cause\" " + first + " (const long " + num(n) + ") " + second + " " +
+          const std::string second = n >= 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
+          // raise(Class, message, backtrace, cause: e): the backtrace argument (the third) is not recorded (the runtime keeps
+          // no backtraces), so the raise is the two-argument one
+          c.line("(eval (call void &\"mrbbc_raise_cause\" " + first + " (const long " + num(n == 3 ? 2 : n) + ") " + second + " " +
                  c.reg(x[0] + n + 1) + " " + c.reg(x[0] + n + 2) + "))");
           if (sd) c.line("))");
           break;
@@ -20502,9 +20515,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
         }
         if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
-            k == 0 && n <= 14 && in.op != mrb::OP_SSENDB) {
+            k == 0 && n <= 14) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
-          lower_send(c, sh, in, name, x[0], n, k, false);
+          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB);
           break;
         }
         // Kernel#` (backticks and %x()), system, spawn and exec of a program that defines none of them (mrbbc_process_send,
@@ -21906,6 +21919,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if ((in.op == mrb::OP_SSENDB || in.op == mrb::OP_SSEND) && sh.defined.count("define_method") == 0 &&
           sym_at(irep, in.args[1], in.pc) == "define_method")
         continue;
+      // require, require_relative, raise and fail of a program that defines none of them: Kernel's functions, which do not look
+      // at self (the closed world's no-op load, mrbbc_require; mrbbc_raise_call), so the body's self does not matter
+      if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB)) {
+        const std::string &kn = sym_at(irep, in.args[1], in.pc);
+        if ((kn == "require" || kn == "require_relative" || kn == "raise" || kn == "fail") && sh.defined.count(kn) == 0) continue;
+      }
       if (kind == Kind::Class && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) continue;
       if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
       // a class or module opened in a `class << self` body of a class (CLASS or MODULE, then the EXEC of its body unless the
