@@ -36,6 +36,8 @@
 #   --fusion-policy=P       host: which node used more than once is stored and which is recomputed in each consumer's loop nest
 #                           (docs/notes/uop-mlgo.md): materialize (the default: store them all), inline-all, or the JSON file that
 #                           scripts/uopgen/mlgo_train.rb writes (a learned policy, after arXiv 2612.27620)
+#   --[no-]canonical-nan    host: every float operation returns the NaN 0x7fc00000 for a NaN (no operand-order or recomputation dependence
+#                           in the bits of a NaN); the default is on with a --fusion-policy other than materialize, off otherwise
 #   --c                     write only the C source (to read it)
 #   --validate              check the program against the scalar one before writing it (scripts/uopgen/validate.rb,
 #                           docs/notes/uop-validate.md): exit status 1, with the reasons on stderr, when it fails
@@ -83,7 +85,7 @@ opts = { target: "host", tile: 1, vector: true, c: false, prefetch: false, dma: 
          vtcm_chunk: UopGen::Renderer::STAGE_CHUNK, validate: false, trace: nil, fusion: UopGen::MLGO::Materialize }
 begin
   OptionParser.new do |o|
-    o.banner = "usage: uopgen.rb [--target=host|hexagon] [--tile=N] [--no-vector] [--prefetch] [--overlap=dma] [--dma=shim|udma] [--vtcm[=MIN_BYTES]] [--auto] [--vtcm-chunk=BYTES] [--fusion-policy=materialize|inline-all|FILE] [--c] [--validate [--trace=FILE]] [--describe-target=hexagon] [graph.json]"
+    o.banner = "usage: uopgen.rb [--target=host|hexagon] [--tile=N] [--no-vector] [--prefetch] [--overlap=dma] [--dma=shim|udma] [--vtcm[=MIN_BYTES]] [--auto] [--vtcm-chunk=BYTES] [--fusion-policy=materialize|inline-all|FILE] [--[no-]canonical-nan] [--c] [--validate [--trace=FILE]] [--describe-target=hexagon] [graph.json]"
     o.on("--target=T", %w[host hexagon]) { |v| opts[:target] = v }
     o.on("--tile=N", Integer) { |v| opts[:tile] = v }
     o.on("--no-vector") { opts[:vector] = false }
@@ -95,6 +97,7 @@ begin
     o.on("--vtcm-chunk=BYTES", Integer) { |v| opts[:vtcm_chunk] = v }
     o.on("--describe-target=T", %w[hexagon]) { opts[:describe] = true }
     o.on("--fusion-policy=P") { |v| opts[:fusion] = UopGen::MLGO.load_policy(v) }
+    o.on("--[no-]canonical-nan") { |v| opts[:canon_nan] = v }
     o.on("--c") { opts[:c] = true }
     o.on("--validate") { opts[:validate] = true }
     o.on("--trace=FILE") { |v| opts[:trace] = v }
@@ -105,7 +108,7 @@ begin
   end
   graph = ARGV.empty? ? UopGen::Graph.load($stdin) : File.open(ARGV[0]) { |f| UopGen::Graph.load(f) }
   ropts = { tile: opts[:tile], vector: opts[:vector], prefetch: opts[:prefetch], dma: opts[:dma], udma: opts[:udma], vtcm: opts[:vtcm],
-            auto: opts[:auto], vtcm_chunk: opts[:vtcm_chunk], fusion: opts[:fusion] }
+            auto: opts[:auto], vtcm_chunk: opts[:vtcm_chunk], fusion: opts[:fusion], canon_nan: opts[:canon_nan] }
   r = UopGen::Renderer.new(graph, target: opts[:target], **ropts).run
   if opts[:validate]
     require_relative "validate"

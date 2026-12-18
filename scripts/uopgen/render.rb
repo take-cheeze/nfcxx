@@ -145,11 +145,16 @@ module UopGen
     attr_reader :source, :kernels, :vector_kernels, :tiled_kernels, :kernel_names, :temporaries, :arena_bytes
 
     def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false, udma: false, vtcm: nil,
-                   auto: false, vtcm_chunk: STAGE_CHUNK, fusion: MLGO::Materialize)
+                   auto: false, vtcm_chunk: STAGE_CHUNK, fusion: MLGO::Materialize, canon_nan: nil)
       @g = graph
       # --fusion-policy (mlgo.rb): decides, for a node with several uses, whether it is stored or recomputed in each consumer
       raise RenderError, "the fusion policy applies to the host target only" if fusion != MLGO::Materialize && target != "host"
       @fusion = fusion
+      # canon_nan: every float operation returns the one NaN 0x7fc00000 for a NaN, so the bits of a NaN do not depend on which operand
+      # the compiler adds first or on whether an expression is computed once and stored or again in each consumer; on by default with
+      # a fusion policy other than the default, which recomputes expressions (docs/notes/uop-mlgo.md)
+      @canon = canon_nan.nil? ? fusion != MLGO::Materialize : canon_nan
+      raise RenderError, "canonical NaNs apply to the host target only" if @canon && target != "host"
       # --auto: per kernel, the copies (--overlap=dma) for a reduction, l2fetch (--prefetch) for the rest; operands staged as --vtcm
       @auto = auto && target == "hexagon"
       vtcm ||= STAGE_MIN if @auto
@@ -285,7 +290,15 @@ module UopGen
       "((#{t})(#{a}))"
     end
 
+    CNAN_OPS = %w[CONST VAR WHERE].freeze
+
     def elem_op(n, idx, g)
+      e = elem_op0(n, idx, g)
+      return e unless @canon && UopGen.float?(n.dtype) && !CNAN_OPS.include?(n.op) && !MOVEMENT.include?(n.op)
+      "nfc_cnan_#{SFX[n.dtype]}(#{e})"
+    end
+
+    def elem_op0(n, idx, g)
       dt = n.dtype
       op = n.op
       t = CTYPE[dt]
@@ -469,7 +482,9 @@ module UopGen
       end
       g.stmts.each { |s| emit(d2, s) }
       emit(d2, "#{t} v = #{v};")
-      emit(d2, "if (first) { acc = v; first = 0; } else acc = #{UopGen.alu2(n.op == "REDUCE_SUM" ? "ADD" : "MAX", n.dtype, "acc", "v")};")
+      step = UopGen.alu2(n.op == "REDUCE_SUM" ? "ADD" : "MAX", n.dtype, "acc", "v")
+      step = "nfc_cnan_#{SFX[n.dtype]}(#{step})" if @canon && UopGen.float?(n.dtype)
+      emit(d2, "if (first) { acc = v; first = 0; } else acc = #{step};")
       loops.each do
         d2 -= 1
         emit(d2, "}")
@@ -1178,6 +1193,7 @@ module UopGen
         src << "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n\n"
       end
       src << HELPERS.chomp
+      src << CNAN_HELPERS if @canon
       src << I8_HELPERS if order.any? { |u| u.dtype == "int8" }   # only in programs with an int8 node, so the others are unchanged
       src << "\n"
       src << "int nfcuop_run(const void* const* in, void* const* out) {\n  int rc = 0;\n"
@@ -1213,6 +1229,11 @@ module UopGen
     static inline int8_t nfc_shr_i8(int8_t a, int8_t c) { return (c < 0 || c >= 8) ? (a < 0 ? -1 : 0) : (int8_t)(a >> c); }
     static inline int8_t nfc_wrap8(int64_t v) { return (int8_t)(uint8_t)(uint64_t)v; }
     static inline int8_t nfc_f2i8(double v) { if (v != v) return 0; if (v >= 127.0) return 127; if (v <= -128.0) return -128; return (int8_t)v; }
+  C
+
+  CNAN_HELPERS = <<~'C'
+    static inline float nfc_cnan_f32(float v) { return v != v ? __builtin_nanf("") : v; }
+    static inline double nfc_cnan_f64(double v) { return v != v ? __builtin_nan("") : v; }
   C
 
   HELPERS = <<~'C' + "\n"

@@ -11,12 +11,15 @@
 # shared node (MLGO.reward), one number per compilation that PPO spreads over its decisions, minus a baseline (the mean of the
 # samples of the same graph), as in the paper's Algorithm 1.
 #
+#   ruby scripts/uopgen/mlgo_train.rb --onnx=DIR [--count=N] [--holdout=attention,mish,poly]   # an ONNX corpus (needs python3 with onnx, g++)
+#
 # The result is a JSON policy for `uopgen.rb --fusion-policy=FILE`.
 require "json"
 require "optparse"
 require "stringio"
 require_relative "fuzz"
 require_relative "mlgo"
+require_relative "mlgo_time"
 
 module UopGen
   module MLGO
@@ -60,6 +63,35 @@ module UopGen
 
       # [[graph, default plan's cost], ...]
       def make(seeds) = seeds.map { |s| g = graph(s); [g, MLGO.plan(g).cost] }
+
+      ROOT = File.expand_path("../..", __dir__)
+
+      # ONNX models as a corpus: the models of mlgo_models.py (written into dir when it holds none), each read by onnx2graph
+      # (scripts/uopgen/onnx2graph.cpp: hir::Graph::from_onnx, lowered to UOps) into dir/<model>.json. Returns [[name, graph, cost]].
+      def onnx(dir, count: 5)
+        require "open3"
+        require "fileutils"
+        FileUtils.mkdir_p(dir)
+        if Dir[File.join(dir, "*.onnx")].empty?
+          out, st = Open3.capture2e("python3", File.join(ROOT, "scripts/uopgen/mlgo_models.py"), dir, "--count", count.to_s)
+          raise "mlgo_models.py: #{out}" unless st.success?
+        end
+        tool = File.join(ROOT, "build/onnx2graph")
+        out, st = Open3.capture2e(File.join(ROOT, "scripts/uopgen/build_onnx2graph.sh"), tool)
+        raise "building onnx2graph: #{out}" unless st.success?
+        Dir[File.join(dir, "*.onnx")].sort.map do |f|
+          json = f.sub(/\.onnx\z/, ".json")
+          unless File.exist?(json) && File.mtime(json) >= File.mtime(f)
+            out, err, st = Open3.capture3(tool, f)
+            raise "onnx2graph #{File.basename(f)}: #{err}" unless st.success?
+            File.write(json, out)
+          end
+          g = File.open(json) { |io| Graph.load(io) }
+          [File.basename(f, ".onnx"), g, MLGO.plan(g).cost]
+        end
+      end
+
+      def family(name) = name.sub(/-\d+\z/, "")
     end
 
     module Train
@@ -112,8 +144,9 @@ module UopGen
       end
 
       # ---- BC-MAX: the baseline policy with the highest cumulative reward over the corpus, imitated ----
-      def bc_max(corpus, rng, epochs: 300, lr: 0.05, hidden: 8, log: nil)
-        scored = MLGO.baselines.map { |name, pol| [name, pol, corpus.sum { |g, base| MLGO.reward(g, pol, base)[0] }] }
+      def bc_max(corpus, rng, epochs: 300, lr: 0.05, hidden: 8, log: nil, baselines: MLGO.baselines, reward: nil)
+        reward ||= ->(g, base, pol) { MLGO.reward(g, pol, base)[0] }
+        scored = baselines.map { |name, pol| [name, pol, corpus.sum { |g, base| reward.(g, base, pol) }] }
         name, pol, total = scored.max_by { |_, _, t| t }
         log&.puts format("BC-MAX: best baseline %s, cumulative reward %.4f (materialize: 0, inline-all: %.4f)", name, total,
                          scored.find { |n, _, _| n == "inline-all" }[2])
@@ -186,13 +219,14 @@ module UopGen
       end
 
       # The deterministic policy on a corpus: mean reward, graphs it beats the default plan on, graphs it loses on.
-      def evaluate(policy, corpus)
-        rs = corpus.map { |g, base| MLGO.reward(g, policy, base)[0] }
+      def evaluate(policy, corpus, reward: nil)
+        reward ||= ->(g, base, pol) { MLGO.reward(g, pol, base)[0] }
+        rs = corpus.map { |g, base| reward.(g, base, policy) }
         { mean: rs.sum / rs.size, better: rs.count { |r| r > 1e-9 }, worse: rs.count { |r| r < -1e-9 } }
       end
 
-      def report(log, name, policy, corpus)
-        e = evaluate(policy, corpus)
+      def report(log, name, policy, corpus, reward: nil)
+        e = evaluate(policy, corpus, reward: reward)
         log.puts format("  %-28s mean reward %+.4f  better on %3d, worse on %3d of %d", name, e[:mean], e[:better], e[:worse], corpus.size)
         e
       end
@@ -201,7 +235,8 @@ module UopGen
 end
 
 if $PROGRAM_NAME == __FILE__
-  o = { algo: "bc+ppo", seed: 1, train: 120, test: 60, iters: 40, out: nil, eval: nil }
+  o = { algo: "bc+ppo", seed: 1, train: 120, test: 60, iters: 40, out: nil, eval: nil, onnx: nil, count: 5,
+        holdout: %w[attention mish poly], reward: "static" }
   OptionParser.new do |p|
     p.on("--algo=A", %w[bc ppo bc+ppo]) { |v| o[:algo] = v }
     p.on("--seed=N", Integer) { |v| o[:seed] = v }
@@ -210,21 +245,45 @@ if $PROGRAM_NAME == __FILE__
     p.on("--iters=N", Integer) { |v| o[:iters] = v }
     p.on("--out=FILE") { |v| o[:out] = v }
     p.on("--eval=FILE") { |v| o[:eval] = v }
+    p.on("--onnx=DIR", "train on the ONNX models of DIR (made by mlgo_models.py when it has none) instead of random graphs") { |v| o[:onnx] = v }
+    p.on("--count=N", Integer) { |v| o[:count] = v }
+    p.on("--reward=R", %w[static timed], "static: MLGO.cost; timed: compile with cc and time (BC-MAX only)") { |v| o[:reward] = v }
+    p.on("--holdout=F,G", Array, "ONNX model families kept out of training and used as the test set") { |v| o[:holdout] = v }
   end.parse!(ARGV)
   M = UopGen::MLGO
-  test = M::Corpus.make((100_000...100_000 + o[:test]).to_a)
+  if o[:onnx]
+    models = M::Corpus.onnx(o[:onnx], count: o[:count])
+    test = models.select { |n, _, _| o[:holdout].include?(M::Corpus.family(n)) }.map { |_, g, b| [g, b] }
+    pool = models.reject { |n, _, _| o[:holdout].include?(M::Corpus.family(n)) }
+    # a graph with no decision gives no signal
+    train = pool.map { |_, g, b| [g, b] }.select { |g, _| !M.plan(g).trajectory.empty? }
+    puts "ONNX corpus: #{models.size} models, #{train.size} with decisions to train on, #{test.size} held out (#{o[:holdout].join(", ")})"
+  else
+    test = M::Corpus.make((100_000...100_000 + o[:test]).to_a)
+    train = nil
+  end
   if o[:eval]
-    M::Train.report($stdout, o[:eval], M.load_policy(o[:eval]), test)
+    M::Train.report($stdout, o[:eval], M.load_policy(o[:eval]), test)   # estimated reward
     exit 0
   end
-  train = M::Corpus.make((1..o[:train]).to_a)
+  train ||= M::Corpus.make((1..o[:train]).to_a)
   rng = Random.new(o[:seed])
   net = nil
-  net = M::Train.bc_max(train, rng, log: $stdout) if o[:algo].start_with?("bc")
+  rw = nil
+  bl = M.baselines
+  if o[:reward] == "timed"
+    abort "mlgo_train: --reward=timed is for --algo=bc (PPO would compile thousands of programs)" unless o[:algo] == "bc"
+    timer = M::Timer.new
+    train = train.map { |g, _| [g, timer.time(g, M::Materialize)] }
+    test = test.map { |g, _| [g, timer.time(g, M::Materialize)] }
+    rw = ->(g, base, pol) { timer.reward(g, pol, base) }
+    bl = bl.select { |n, _| n =~ /\A(materialize|inline-all|threshold\(tree<=(3|6|12|32|128),)/ }
+  end
+  net = M::Train.bc_max(train, rng, log: $stdout, baselines: bl, reward: rw) if o[:algo].start_with?("bc")
   net = M::Train.ppo(train, rng, init: net, iters: o[:iters], log: $stdout) if o[:algo].end_with?("ppo")
-  puts "held-out graphs (#{test.size}), reward = saving over storing every shared node:"
-  M::Train.report($stdout, "materialize (default)", M::Materialize, test)
-  M::Train.report($stdout, "inline-all", M::InlineAll, test)
-  M::Train.report($stdout, "learned (#{o[:algo]})", net, test)
+  puts "held-out graphs (#{test.size}), reward = #{rw ? "measured" : "estimated"} saving over storing every shared node:"
+  M::Train.report($stdout, "materialize (default)", M::Materialize, test, reward: rw)
+  M::Train.report($stdout, "inline-all", M::InlineAll, test, reward: rw)
+  M::Train.report($stdout, "learned (#{o[:algo]})", net, test, reward: rw)
   File.write(o[:out], net.to_json) if o[:out]
 end

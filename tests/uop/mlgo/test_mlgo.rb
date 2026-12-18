@@ -45,18 +45,6 @@ pl = M.plan(deep, M::InlineAll)
 check(pl.forced.positive?, "the mandatory stores were counted")
 check(UopGen::Renderer.new(deep, fusion: M::InlineAll).run.source.size < 100_000, "the program stays small")
 
-# NaN sign and payload are not fixed by C (which operand's NaN an addition returns is the compiler's choice, and recomputing an
-# expression in another loop nest lets it choose differently), so outputs are compared with every float NaN as one value.
-def canon(out, graph)
-  out.lines.each_with_index.map do |line, k|
-    next line unless graph.roots[k].dtype == "float32"
-    line.strip.scan(/../).each_slice(4).map do |b|
-      w = b.reverse.join.to_i(16)
-      (w >> 23 & 0xff) == 0xff && (w & 0x7fffff) != 0 ? "7fc00000" : b.join
-    end.join
-  end
-end
-
 # 4. the host's C compiler: every policy's program gives the default program's outputs, bit for bit
 net = M::Net.new(rng: Random.new(3))
 policies = { "inline-all" => M::InlineAll, "threshold" => M::Threshold.new(8, 2), "random net" => net }
@@ -67,19 +55,41 @@ if cc_ok
     (1..24).each do |seed|
       graph = M::Corpus.graph(seed)
       h = UopGen::Fuzz.harness(graph, seed)
-      ref, why = UopGen::Fuzz.execute(dir, "ref", UopGen::Renderer.new(graph).run.source, h)
+      # the reference: the default plan with canonical NaNs (a policy turns them on by itself: NaN bits are not fixed by C otherwise)
+      ref, why = UopGen::Fuzz.execute(dir, "ref", UopGen::Renderer.new(graph, canon_nan: true).run.source, h)
       check(ref, "reference program, seed #{seed}: #{why}")
       policies.each do |name, pol|
         src = UopGen::Renderer.new(graph, fusion: pol).run.source
         different += 1 if src != UopGen::Renderer.new(graph).run.source
         got, why = UopGen::Fuzz.execute(dir, "prog", src, h)
-        check(got && canon(got, graph) == canon(ref, graph), "#{name}, seed #{seed}: #{why || "the outputs differ from the default program's"}")
+        check(got == ref, "#{name}, seed #{seed}: #{why || "the outputs differ from the default program's"}")
       end
     end
     check(different > 10, "the policies change programs (#{different})")
   end
 else
   warn "no C compiler: step 4 skipped"
+end
+
+# 4b. ONNX models (scripts/uopgen/mlgo_models.py through onnx2graph): each converts, and every policy's program gives the default's outputs
+onnx_ok = system("python3", "-c", "import onnx", out: File::NULL, err: File::NULL) && system("g++", "--version", out: File::NULL, err: File::NULL)
+if onnx_ok && cc_ok
+  Dir.mktmpdir("mlgo-onnx") do |dir|
+    models = M::Corpus.onnx(File.join(dir, "models"), count: 1)
+    check(models.size == 12, "one model per family: #{models.size}")
+    check(models.count { |_, gr, _| !M.plan(gr).trajectory.empty? } >= 8, "most models have decisions to make")
+    models.each do |name, graph, _|
+      h = UopGen::Fuzz.harness(graph, 1)
+      ref, why = UopGen::Fuzz.execute(dir, "ref", UopGen::Renderer.new(graph, canon_nan: true).run.source, h)
+      check(ref, "#{name} reference: #{why}")
+      { "inline-all" => M::InlineAll, "threshold" => M::Threshold.new(6, 2) }.each do |pname, pol|
+        got, why = UopGen::Fuzz.execute(dir, "prog", UopGen::Renderer.new(graph, fusion: pol).run.source, h)
+        check(got == ref, "#{name} under #{pname}: #{why || "the outputs differ from the default program's"}")
+      end
+    end
+  end
+else
+  warn "no python3 with onnx, or no g++: step 4b skipped"
 end
 
 # 5. a policy file round-trips, and uopgen.rb takes it (host only)
