@@ -1129,7 +1129,7 @@ module MayFree
   # `default_delete::operator()` deletes.
   SEQ_CLASSES = %w[vector array basic_string basic_string_view deque].each_with_object({}) { |t, h| h[t] = true }.freeze
   # Members that only read or return a reference, on any plain class.
-  ACCESS_ANY = %w[size empty begin end cbegin cend rbegin rend crbegin crend front back data c_str at find count contains compare length
+  ACCESS_ANY = %w[size empty begin end cbegin cend rbegin rend crbegin crend front back data c_str find count contains length
                   capacity max_size lower_bound upper_bound equal_range key_comp value_comp get].each_with_object({}) { |t, h| h[t] = true }.freeze
   CMP_OPS = %w[eq ne lt gt le ge].each_with_object({}) { |t, h| h[t] = true }.freeze
   # Free algorithms that only read (they call the comparison or predicate, which is a plain operator or a closure of the call graph).
@@ -1141,11 +1141,12 @@ module MayFree
                  _Iter_less_iter _Val_less_iter _Iter_less_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter iterator_traits difference_type
                  value_type type enable_if remove_reference].each_with_object({}) { |t, h| h[t] = true }.freeze
   # Classes whose every member is non-allocating: the iterators, and the comparison and hash functors.
+  ARITH_CLASSES = %w[plus minus multiplies divides modulus negate logical_and logical_or logical_not].each_with_object({}) { |t, h| h[t] = true }.freeze
   ITER_CLASSES = %w[__normal_iterator reverse_iterator move_iterator _Rb_tree_iterator _Rb_tree_const_iterator _List_iterator
                     _List_const_iterator _Deque_iterator].each_with_object({}) { |t, h| h[t] = true }.freeze
   FUNCTOR_CLASSES = %w[less greater equal_to not_equal_to less_equal greater_equal hash _Iter_less_iter _Val_less_iter _Iter_less_val
                        _Iter_equal_to_iter _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate
-                       plus minus multiplies divides modulus negate logical_and logical_or logical_not].each_with_object({}) { |t, h| h[t] = true }.freeze
+                       ].each_with_object({}) { |t, h| h[t] = true }.freeze
   EH_NAMES = %w[__cxa_allocate_exception __cxa_throw __cxa_rethrow __cxa_begin_catch __cxa_end_catch __cxa_free_exception __throw __rethrow
                 __throw_setup __throw_setup_dtor __throw_setup_ptr __destroy_exception_object __exception_caught _setjmp __cxa_call_unexpected
                 __cxa_get_exception_ptr __cxa_current_exception_type].each_with_object({}) { |t, h| h[t] = true }.freeze
@@ -1163,6 +1164,7 @@ module MayFree
   @closure_names = {}
   @lib_closures = {}
   @functor_ok = {}
+  @closure_plain = {}
 
   # The identifiers of a mangled name (the length-prefixed names); substitutions, literals and constructor/destructor markers are skipped.
   def self.tokens(name)
@@ -1467,6 +1469,7 @@ module MayFree
     f = @fname
     return true if c && ITER_CLASSES[c]
     return true if c && FUNCTOR_CLASSES[c] && (f == 'cl' || f == 'ctor/dtor' || CMP_OPS[f])
+    return true if c && ARITH_CLASSES[c] && (f == 'cl' || f == 'ctor/dtor') && scalar_only?(f) # plus<string> returns a new string
     return false if f.nil?
     return true if CMP_OPS[f]
     if c.nil?
@@ -1501,14 +1504,19 @@ module MayFree
     return [true, []] if n =~ /\A_Zn[wa]/ # operator new: the program may replace it
     return [false, []] if n =~ /\A_ZSt(4moveI|7forwardI|9addressofI)/ # casts: no code runs
     deps = []
+    used = []
     s = n
     @closure_names.each do |c, ops|
       t = c[2..]
       next unless s.include?(t)
       s = s.gsub(t, '')
       deps.concat(ops)
+      used << c
     end
-    ((args ? closures_in(args) : []) + (@lib_closures[n] || [])).uniq.each { |c| deps.concat(@closure_names[c] || []) }
+    ((args ? closures_in(args) : []) + (@lib_closures[n] || [])).uniq.each do |c|
+      deps.concat(@closure_names[c] || [])
+      used << c
+    end
     if s.include?('Ul')
       # A closure type written with substitutions that differ from its own name: it is the closure of an argument (closures_in), and its
       # text is cut out (Z <encoding> E Ul <parameters> E [number] _).
@@ -1529,9 +1537,66 @@ module MayFree
       deps << (s =~ /EclE/ ? '<stdfn-call>' : '<stdfn-drop>')
       return [false, deps]
     end
+    # The library copies the closure and calls it with elements by value: a closure that holds a non-scalar (a string capture) or takes or
+    # returns one by value allocates in the library, where the program may have replaced operator new.
+    return [true, deps] unless used.uniq.all? { |c| @closure_plain[c] }
     lib = s.start_with?('_ZSt') || s.start_with?('_ZNSt') || s.start_with?('_ZNKSt') || s.start_with?('_ZN9__gnu_cxx') || s.start_with?('_ZNK9__gnu_cxx')
     return [false, deps] if lib && plain_name?(s)
     [true, deps]
+  end
+
+  # The parameters of a closure type (its name `...Ul<parameters>E[n]_`) are scalars, pointers or references: a bare class type is a by-value
+  # parameter that the caller copies (the IR shows only a pointer to the copy).
+  def self.closure_params_plain?(c)
+    m = c.match(/Ul(.*)E[0-9]*_\z/)
+    return false unless m
+    str = m[1]
+    @pi = 0
+    while @pi < str.length
+      return false unless loose_type(str, false)
+    end
+    true
+  end
+
+  # Skips one type of a parameter list; false when it is a class type by value.
+  def self.loose_type(str, under)
+    @pi += 1 while str[@pi] && 'KVr'.include?(str[@pi])
+    c = str[@pi]
+    return false unless c
+    if 'PRO'.include?(c)
+      @pi += 1
+      return loose_type(str, true)
+    elsif BUILTIN.include?(c) || c == 'v'
+      @pi += 1
+      return true
+    end
+    depth = 0
+    start = @pi
+    loop do
+      c = str[@pi]
+      return false unless c
+      if c =~ /[1-9]/
+        j = @pi
+        j += 1 while str[j] =~ /[0-9]/
+        @pi = j + str[@pi...j].to_i
+      elsif c == 'S' && str[@pi + 1] == 't'
+        @pi += 2
+      elsif c == 'S'
+        j = @pi + 1
+        j += 1 while str[j] && str[j] =~ /[0-9A-Z]/
+        @pi = j + 1
+      elsif c == 'N' || c == 'I'
+        depth += 1
+        @pi += 1
+      elsif c == 'E'
+        depth -= 1
+        @pi += 1
+      else
+        @pi += 1
+      end
+      break if depth <= 0 && !(str[@pi] == 'I')
+    end
+    under
   end
 
   def self.closures_in(x, out = [])
@@ -1560,6 +1625,8 @@ module MayFree
     @known = {}
     @closure_names = {}
     @lib_closures = {}
+    @closure_plain = {}
+    fn_forms = {}
     CLOSURE_OPS.each { |c, ops| @closure_names[c] = ops }
     graph = {}
     handler_closures = []
@@ -1582,6 +1649,7 @@ module MayFree
           end
         end
       else
+        fn_forms[n] = f
         @known[n] = true
         calls = []
         walk(f, calls)
@@ -1589,6 +1657,20 @@ module MayFree
       end
     end
     handler_closures.uniq!
+    @closure_names.each do |c, ops|
+      fields = SYSTEM_FIELD_OFFSETS[c] || []
+      ok = fields.all? { |_o, ty| (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)) || bh(ty) == 'ptr' }
+      ops.each do |o|
+        f = fn_forms[o]
+        ok = false unless f && f[2].is_a?(Array) && f[2][0] == 'ret' && f[3].is_a?(Array) && f[3][0] == 'params'
+        next unless ok
+        t = f[2][1]
+        ok = false unless t == 'void' || (t.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(t)) || bh(t) == 'ptr'
+        ok = false if f[3].any? { |pa| pa.is_a?(Array) && pa[0] == 'sret' }
+      end
+      ok = false unless closure_params_plain?(c)
+      @closure_plain[c] = ok
+    end
     # The call operators and destructors of the functor classes that a std::function is made of (found by name in the module).
     functor_ops = []
     functor_drops = []
@@ -1609,6 +1691,7 @@ module MayFree
     graph.each_key { |g| handler_closures.each { |c| drops << g if g.start_with?(c) && g =~ /D[012]Ev\z/ } }
     graph['<stdfn-drop>'] = (drops + functor_drops).map { |d| [d, []] }
     graph['<stdfn-drop>'] << :indirect if handler_unknown && false
+    handler_closures.each { |c| functor_ctors.concat(@known.keys.select { |g| g.start_with?(c) && g =~ /C[1-5]E/ }) }
     graph['<stdfn-ctor>'] = functor_ctors.map { |o| [o, []] }
     @known['<stdfn-call>'] = @known['<stdfn-drop>'] = @known['<stdfn-ctor>'] = true
     callers = Hash.new { |h, k| h[k] = [] }
@@ -1648,6 +1731,8 @@ module MayFree
 
   # Whether a call of N (with the argument forms ARGS) from a frame may free or destroy an object.
   def self.call?(n, args = nil)
+    # A destructor of a program class run at the end of a scope, or on unwinding, may use the closure or this.
+    return true if @known[n] && n =~ /D[12]Ev\z/ && !n.include?('Ul')
     return @may[n] || false if @known[n]
     deny, deps = library(n, args)
     deny || deps.any? { |d| @may[d] || !@known[d] }

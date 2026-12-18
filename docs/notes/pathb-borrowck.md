@@ -2064,6 +2064,15 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
   `shared_ptr<Base>::reset`, `vector<shared_ptr<void>>::clear`, `optional<std::function>::reset`, `std::copy` into a vector of shared_ptr,
   `std::map<K, int>::count` with a program key and every `any`/`variant` operation are refused, while `vector<int>::size`/`operator[]`, `std::string::size`/`compare`
   and `std::sort` over ints are not (`this_lib_*_refused.cpp`, `this_plain_calls_*_ok.cpp`).
+- **Closures passed to the library must be plain** (`MayFree::closure_plain`): every captured field a scalar or a pointer or reference, and every call operator
+  with scalar, pointer or reference parameters (read from the closure's name, since the IR shows a by-value `std::string` as a pointer to the caller's copy) and a scalar
+  or void result. An algorithm copies the closure (`for_each` returns it by value) and calls it with elements, so a `[&n](std::string s)` or a closure that captured a string
+  allocates inside the library, where the program may have replaced `operator new` (`this_foreach_byvalue_string_refused.cpp`,
+  `this_countif_byvalue_string_refused.cpp`, `this_anyof_string_capture_refused.cpp`). `std::plus<std::string>::operator()` and its siblings are allowed only over scalars.
+- **Unwinding.** The throwing members (`at`, `compare(pos, ...)`) are off the list, a function that throws is may-free, and a program destructor
+  (`~Guard`) called from a guarded frame is refused: an exception unwinding through the frame runs the destructors of its locals, and one of them may call the closure
+  after the throw has run a replaced `operator new` that freed the object (`this_unwind_guard_refused.cpp`, `this_unwind_guard2_refused.cpp`, `this_string_at_refused.cpp`).
+  Init-captures of the pointer (`[p = this]`, `[&x = this->v]`) are an ordinary pointer or reference capture, not the `<this>` field: they have the plain-pointer gap, not this guard.
 - **Closures.** A closure type in a library call (its text in the name, or the closure struct of the callee's parameters) is replaced by its call
   operators, which join the call graph: an algorithm whose lambda deletes, resets a `unique_ptr<A>` or clears the vector that owns the object
   frees (`for_each(..., [](auto& p) { delete p.release(); })`). A closure that cannot be matched to operators refuses the call.

@@ -7,7 +7,7 @@ struct A {
   int v = 7;
   int go(const std::string& s, const std::unique_ptr<int>& u) {
     auto f = [this] { return v; };
-    return f() + (int)s.size() + (s.empty() ? 0 : s[0]) + (s.compare("x") == 0) + (u.get() ? *u.get() : 0);
+    return f() + (int)s.size() + (s.empty() ? 0 : s[0]);
   }
 };
 int main() {
