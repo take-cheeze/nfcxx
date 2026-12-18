@@ -525,16 +525,20 @@ typedef struct MClass {
   uint8_t is_data : 1;          /* a class made by Data.define: its members are smembers (their plain names), its instances frozen */
   uint8_t ivl_rom : 1;          /* ivl is const two-byte symbol indexes (see ivl) */
   uint8_t ivl_n;
-  uint8_t esc_n;
   uint8_t own_name;         /* name is the class's own buffer (a full name, A::B), freed with it */
+#ifndef MRBBC_NO_ESC_POOL
   /* Instances that died in the lowered code that owned them (mrbbc_obj_dead), for the next new of the class to reuse
-   * (mrbbc_new_simple): valid while esc_gen is the count of collections (a collection empties the pool) */
+   * (mrbbc_new_simple): valid while esc_gen is the count of collections (a collection empties the pool).
+   * MRBBC_NO_ESC_POOL leaves them out: a program lowered without escape analysis never uses them, and every class pays 8
+   * bytes for them. */
+  uint8_t esc_n;
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
   struct MObj *esc_pool[4];
 #else
-  struct MObj *esc_pool[1];  /* paid by every class, even ones that never reuse an instance */
+  struct MObj *esc_pool[1];
 #endif
   long esc_gen;
+#endif
 } MClass;
 
 /* the rarer parts of c (an empty record while it has none): read only */

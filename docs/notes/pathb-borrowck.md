@@ -1758,6 +1758,100 @@ refused functions naming the `std::function` constructor or assignment from a ca
 `_M_init_functor` 113 -> 105, `_M_create` 95 -> 87. What remains is almost entirely `[&]`/`[this]` captures (first-party lambdas
 capture by reference) and function objects built from them, which stay refused by design.
 
+### Library contracts, sixth batch (`tests/pathb-borrow/library6/`)
+
+The census (`scripts/pathb-borrowck-census.sh`, with the callee named in `calls require lifetime/effect contracts`) was read again for the
+callees with no contract that can be described soundly, and a list of everyday uses of the containers, strings, views and algorithms was
+checked one by one (a function per use, the refusal naming the callee). What was added (`pathb-containers.effects`,
+`pathb-string.effects`, `pathb-stdio.effects`; every one has an accepted and a must-reject fixture in `library6/`, `// EXIT:`/`// DIAG:`):
+
+**std::move, std::forward, std::addressof** (`move_forward_ok.cpp`): the same address back, whatever `T` is (nothing of `T` runs), so a
+type the checker has no layout for (`std::pair<__int128, __int128>`, a struct with a bit-field) no longer refuses its caller. The result
+aliases the argument (`(from-arg 0 0 auto)`: shared for a const object, exclusive otherwise), so returning `std::move(local)` is
+`inactive-loan` (`move_return_local_refused.cpp`) and storing the alias in a global is refused. EDG mangles the instance of a template with
+a type of internal linkage as `_ZN<n>_INTERNAL_<unit>St7forwardI...`; `system_effects_lookup_name` drops that marker before the templates
+are matched (it changes no other contract: only `(system)` functions are looked up).
+
+**erase(iterator) is NOT described** (a first version was, and a review showed it unsound): `erase` needs a dereferenceable iterator of THIS
+container, and the checker can prove neither: `m.erase(m.end())`, `s.erase(s.find(missing))`, `a.erase(b.begin())` of another container's
+iterator, and erase of `begin()` of an empty container are all undefined (`erase_other_container_refused.cpp`, `erase_end_refused.cpp`,
+`string_erase_refused.cpp`). `std::string::erase(iterator)` and `erase(first, last)` are refused for the same reason; `erase(key)` is the way
+to write it. `containers/map_erase_iterator.cpp` is the original test again. (A vector's `erase(other.begin())` has the same hole on main,
+`vector::erase`/`insert` are unchanged here.)
+
+**std::string::insert(const_iterator, char)** (`string_iter_ok.cpp`): the string is taken exclusively and the position is an `ownpos`
+argument (a `position`, plus `check_own_position`): it must be exactly `begin()` or `end()` of **this** string, as a temporary of the call
+(`slot_origin_callees`: the slot is written by the `(sret ...)` of a library `begin()`/`end()`, possibly through whole-slot copies and the
+iterator-to-const_iterator conversion, and named nowhere else). Another string's iterator and `begin() + 90` are refused
+(`string_insert_other_refused.cpp`, `string_insert_offset_refused.cpp`); a stale reference is `loan-conflict` (`string_insert_stale_ref.cpp`).
+
+**std::string_view comparisons and searches** (`pathb-string.effects`, `string_view_ok.cpp`): `compare`, `starts_with`, `ends_with`,
+`find`, `rfind`, `find_first_of`, `find_last_of`, `find_first_not_of` and `find_last_not_of` with a view, a character, a `const char *`
+(`cstr`) or a `const char *` and a count (`(counted char 3)`) argument. The view's pointer is `uses`d, and the second view of a two-view call is
+a by-value argument whose pointer is used too, so a view of a string that ended is `inactive-loan` (`string_view_dead_string.cpp`) and one of
+a string that was appended to is `loan-conflict` (`string_view_stale_string.cpp`); a `const char *` is read to its terminator
+(`string_view_cstr_uninit_refused.cpp`) or for a count that must fit the local array it names (`string_view_counted_past_refused.cpp`).
+The comparison operators of two views and `char_traits::find` are checked from these (their bodies are inferred).
+
+**Algorithms over scalar ranges** (`algo_scalar_ok.cpp`): `std::count`, `max_element`, `min_element`, `remove`, `unique`, `iota`,
+`lower_bound`, `upper_bound` and `binary_search` over a `std::vector`'s or `std::string`'s `__normal_iterator` range, with no callback.
+Two new template modes and one new check (the checker only; `system-effects` is never seen by the QBE emitter):
+
+- `sbyval "PREFIX"` is `byval`, and the iterator's element must be a **builtin** arithmetic type named by one Itanium letter in the iterator's
+  symbol (`Pi`, `PKc`; an enum lowers to `int` in the layout but is a name in the symbol, and `operator==`/`operator<` of an enum can be program
+  code: `algo_enum_refused.cpp`, `algo_enum_max_refused.cpp`), so only built-in comparisons and assignments run on the elements, never an
+  operator of the program or of `std::string` (`algo_user_operator_refused.cpp`, `algo_string_elements_refused.cpp`, `algo_pointer_elements_refused.cpp`). `scalar` (a
+  `const T &` value) and `svalue` (a by-value value) require a builtin `T` in the function's symbol (`system_effects_builtin_targ?`), so a class
+  with a conversion operator and an enum with a comparison against `int` are refused (`algo_value_class_refused.cpp`, `algo_enum_value_refused.cpp`).
+- **Ranges are exactly `begin()` to `end()` of one object** (`SYSTEM_TIED`, `check_tied_range`, `exact_iterator_owner`): both iterators must be
+  temporaries of the call written by a library `begin()` and an `end()` (first a begin, last an end, found in the IR by `slot_origin_callees`),
+  and their pointers must be owned pointers under a loan of the same local or argument place with no element tag. `begin() + k`, a named or
+  incremented iterator, a result of `find`, a reversed pair, two containers, two iterator parameters and an element of a nested vector are
+  refused (`algo_offset_begin_refused.cpp`, `algo_reversed_refused.cpp`, `algo_two_containers_refused.cpp`, `algo_nested_elements_refused.cpp`),
+  so the extent is the object's. (Provenance alone cannot tell `begin() + k` from `begin()`: the moved pointer has the same origin.) The
+  third batch's `sort`, `find`, `fill`, `copy` and `accumulate` keep `byval` and are not tied (changing them would refuse code that passes today).
+- A stale iterator is `loan-conflict` (`algo_stale_iterator.cpp`), the elements written by `iota` conflict with a live reference
+  (`algo_iota_ref_conflict.cpp`), and an iterator result of a vector that ended is `inactive-loan` (`algo_dead_vector.cpp`).
+
+**std::unique_ptr moved into a container** (`unique_ptr_vector_ok.cpp`): a `std::unique_ptr` whose layout is a single pointer (the default
+or any empty deleter; a deleter with state adds a field, `unique_ptr_stateful_deleter_refused.cpp`) holds only the pointer to its heap object,
+which every way in (the constructor from a pointer, `reset`, `release`) takes as external memory, so the `move` mode (`push_back(T &&)`,
+`emplace_back`, a map's `operator[]` value assignment) accepts one. `emplace_back(&local)` is still `a pointer kept by a call may hold a
+local address` (`unique_ptr_emplace_local_refused.cpp`). **A hole on main was fixed on the way**: the constructor from a pointer was matched by the infix
+`vEEPS` (a class pointee, `PS0_`), so `std::unique_ptr<int> p(&local)` of a scalar pointee (`Pi`) was not described and was accepted
+(inferred from its body), and a vector of such pointers with it; the infix is now `vEEP` (`unique_ptr_scalar_local_refused.cpp`).
+
+**Smaller ones**: `std::istringstream(std::string &&, openmode)` (the string is written: a pointer into it that is used afterwards is
+`loan-conflict`, `istringstream_move_conflict.cpp`) and `std::vector::shrink_to_fit()` (the write of `reserve`, `shrink_to_fit_stale_ref.cpp`).
+
+**Known gaps** (each is the current behaviour, not a contract):
+
+- `std::string_view(ptr, n)` (a main contract) does not tie `n` to the buffer: `std::string_view(s.data(), 1000)` is accepted, and the new
+  searches then read out of bounds (`known_string_view_length_accepted.cpp`). The view reads trust the view they are given.
+- `std::vector::erase(it)`/`insert(it, ...)` (main) accept the iterator of another vector, `end()` or an offset; unchanged here.
+- Heap ownership of `std::unique_ptr` is untracked on main (double `reset`, `release` then use, `delete` of a released pointer, two owners of
+  one pointer taken from `get()`): a `unique_ptr` is "a pointer to external memory", so moving it into a container is as sound as that.
+- The third batch's `std::sort` and `std::find` (and `fill`, `copy`) over vectors of any element type, and `vector::shrink_to_fit` /
+  `reserve` for any element type (relocation), still trust the element's operators and special members; the new algorithms accept scalars only.
+- `emplace`/`insert` with a string literal argument, `std::make_unique<std::string>("lit")` (the `std::forward` of a reference to a
+  character array has no effective contract: the call stays refused), `std::array`, and the range forms of `erase`
+  stay refused.
+
+**Census** (`scripts/pathb-borrowck-census.sh` with the callee named in the refusal, a temporary patch not committed; the gate view with the
+eight effects files, `-j 2 -t 900`, the 90 first-party files that finished before, of 154; 83 dumped). Refused functions 2582 -> 2536 (-46),
+checked 4784 -> 4275 (the functions with a contract are no longer walked), 0 errors before and after, no check exit 1, 2 or crash, every
+file keeps its exit status (75 exit 3, 8 exit 0), and no file gained a refusal. (Before the review fixes the drop was 59: `erase(iterator)` and the offset-tolerant algorithms were accepted.) Most of the census's top callees are left (above); the drop is
+`std::forward`/`std::move` of first-party structs and the `std::unique_ptr` moves. `tests/pathb-borrow/run.sh` passes
+1797, `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh` pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the
+same stdout, stderr and status as CRuby (the other is the `no_such_file.ir` stderr difference).
+
+**Not added, and why.** The big groups of the census are left on purpose: the free `std::copy`/`__copy_move*`/`uninitialized_copy` family and
+`_M_realloc_insert` (the fifth batch's reasons: the extents of the two ranges cannot be stated, and the copied elements may hold an address),
+`std::optional` payload construction and destruction (the payload is a union the layouts do not name, and `operator*` would need the engaged
+flag), `std::vector<bool>` (`_Bit_reference` and `_Bit_iterator` are pointer-holding proxies: they need loans like an iterator's), the string
+internals `_M_mutate`/`_S_copy`/`char_traits::copy` (counted copies whose bounds the callers establish; only the members that call them are described),
+and a first-party function that itself has no summary (`nfcpoly::detail::Var::Var(Var &&)`, `nfcuop::Match::operator[]`).
+
 ### Heap allocation (`scripts/pathb-heap.effects`)
 
 The global `operator new` forms return external memory, and the `operator delete` forms take it:
@@ -2243,8 +2337,7 @@ conflict, because each takes the container exclusively; take the second after th
 const reference. A range-based `for` over a non-const `std::set` calls the const `begin()` on a register that is a
 pointer-to-const conversion of the `__range` slot; the implicit loan sees through that conversion (`ref_place`).
 
-Not described, so a function that calls them is refused: `erase(iterator)` and `erase(first, last)` of the associative containers (the argument
-iterator's own loan is live at the call, and the erased node is not tracked; a vector's and a deque's are described by the `position` arguments above), `equal_range`, `emplace_hint`, `insert`
+Not described, so a function that calls them is refused: `erase(iterator)` and `erase(first, last)` of the associative containers (the iterator cannot be proven dereferenceable and of this container; a vector's and a deque's are described by the `position` arguments above), `equal_range`, `emplace_hint`, `insert`
 with a hint or an initializer list, `insert_or_assign`, `extract`, `merge`, `rbegin`/`rend`, an unordered container's
 bucket interface and `unordered_set::emplace` with a non-scalar argument. The trust is the contract's: the
 comparator, hasher and node constructors are not entered, as for the other members in `scripts/pathb-stdlib.effects`.
@@ -2742,6 +2835,63 @@ through EDG's `try` protocol ("try and catch"), not through cleanup edges of its
 `rref-arg` does not mean that an ordinary C++ moved-from value is dead. C++ destructors end objects
 only as described in "C++ destructors"; placement new and storage reuse by the program are refused.
 
+### Virtual calls
+
+The front end lowers `p->f(x)` to a load of the object's vtable pointer, a load of a slot of the table and a call through the
+register that holds the result, which has no direct function symbol. The vtables and type_infos of the module are globals with
+initializers (`_ZTV...`, `_ZTI...`), so the functions such a call may reach are known when the class of the object is. The
+checker resolves a call before it checks any function (`Devirtualizer`, a rewrite of the callee symbol; every later rule sees a
+direct call), in two cases:
+
+- **A local object of known class.** The object pointer is the address of a local variable of class `D`, or a load of a pointer
+  variable that is stored exactly once, with such an address, and is used only by loads and that store (its address is never
+  taken, so nothing can rebind it). Nothing may be able to rewrite the object's vtable pointer either: the object's storage is named
+  only by the declaration, as a method's receiver, by a read of its vptr, by the store of its own class's vtable (an inlined
+  constructor), by a field access at an offset of 8 or more, and as the value stored into that pointer variable (directly or
+  through a cast); every pointer loaded from the variable is only a receiver or a vptr read. A punned store through `&a` or through
+  the pointer (`*reinterpret_cast<void **>(&a) = ...`), a copy or a projection at offset 0 leaves the call refused
+  (`local_vptr_punned_refused.cpp`, `local_vptr_punned_ptr_refused.cpp`). A receiver may still be a method that does the same to
+  `this`; that is not tracked. The dynamic type of a local variable is its declared class, so the call is the direct call of
+  `D`'s vtable entry. `Animal &a = dog; a.speak(1)` is accepted when the class is open; a pointer assigned in two places
+  (`p = &b; if (c) p = &d;`) is not known and the call is refused (`local_object_ok.cpp`, `local_rebound_refused.cpp`).
+- **A class of an anonymous namespace** (a component of its mangled name other than the last, the class's own, is the anonymous
+  namespace's `_GLOBAL__N_...`; the text inside an identifier, a template argument or a substitution does not count,
+  `not_anonymous_name_refused.cpp`). No other translation unit can name it, so
+  it cannot be derived from there: the classes derived from it in this module, read from the type_info graph
+  (`__si_class_type_info` base pointers), are all there are, and the call reaches one entry of their vtables. A class that has
+  no vtable here has no objects. A pure virtual entry (`__cxa_pure_virtual`) terminates and is left out. One remaining function is
+  a direct call; several are one call of `__vcall:CLASS:SLOT` whose summary is the **join** of theirs. An open class (external
+  linkage, not `final`) is never resolved this way: another translation unit may derive from it. (`final` classes and methods were
+  already direct calls: the front end devirtualizes them.)
+
+Only single inheritance is resolved: the classes involved (the static class in both cases, every class derived from it, a dynamic class)
+must have a type_info of kind `__class_type_info` or `__si_class_type_info`, so every object's vtable pointer points 16 bytes
+into its class's table and a slot is at the same offset in every table. A virtual base or multiple inheritance anywhere in the
+derived set refuses (`anon_multiple_inheritance_refused.cpp`; a static class with a virtual base, `anon_virtual_base_refused.cpp`: its table has a vbase-offset word before the slots). A vtable defined here whose type_info is not defined here also
+refuses (the derived classes could not be listed).
+
+The join (`BorrowCallEffects#join_entries`) is deliberately narrow. Every candidate must have a summary (declared, or inferred:
+`SummaryInference` visits the candidates before the caller), and the summaries must be equal as data except for these: the
+receiver (argument 0) is a struct of its own class, the largest one is used (the others start at the same address); the mode of an
+argument may be `addr`, `read` or `write` and the strongest wins; `may-throw`, `noreturn` and `open` join as or, and, or. Anything
+else differing (a result that borrows from an argument in one override and is null in another, a kept pointer, `into`, `held`)
+leaves the call refused, so an override cannot hide a dangling pointer behind a harmless sibling
+(`anon_alias_differs_refused.cpp`; with one override the same program is the direct call and its dangling read is an
+error, `anon_single_alias_error.cpp`). A virtual destructor is a virtual call (`anon_virtual_dtor_ok.cpp`).
+
+Not resolved, and left refused: a call through a function pointer (a parameter, a member or a table: a data pointer can be cast to
+one, so a function pointer field is not plain, `fnptr_field_refused.cpp`), through `std::function`, through a pointer to member
+function, on a class of external linkage whose object is not a local (`open_class_param_refused.cpp`: `Callable::arity` and
+`Handle`'s destructor in `nfcpoly.hpp`, the bulk of the first-party refusals of this kind), and on an object reached through a
+reference parameter or a field. These need a contract for what every override in every translation unit may do, not a summary of
+the ones this module has.
+
+The census's largest group of these refusals, `Callable::min_arity` calling the virtual `arity()` in each `FnCallable<...>` of
+`nfcpoly.hpp` (the largest group among the first-party refusals of this kind; 12 more functions of `nfcpoly_sql.cpp` verify once it is resolved), was a class that
+nothing derives from: it is now `final`, which the front end devirtualizes. Marking a leaf class `final` is the source-level fix
+for a virtual call on an open class. `tests/pathb-borrow/indirect/ir/*.ir` are frozen lowerings of five fixtures, so that the
+bc2cpp world (`tests/bc2cpp/run_pathb_borrowck.sh`) runs the resolution compiled as well.
+
 ### Refusals on first-party code
 
 Two censuses of first-party C++ files (checked with `--emitted-only --infer-summaries --infer-loan-ends` and every
@@ -2756,7 +2906,7 @@ given where they differ, and "now" says what the checker does after the changes 
 | `memory call arguments require known local provenance` | 9 | Three patterns. A null pointer passed to a parameter whose inferred mode is `read` (`Engine::Impl::Impl()`: `build::default_driver(__FILE__)` leaves `compiled_in = nullptr`, which the body guards with `compiled_in && ...`; a summary has no mode for "read if not null"). A pointer read from a by-value aggregate parameter (`SqlCache::get/put/erase(std::string_view)`, the comparison and iterator functors of `std::sort`): it points into the caller's memory, which no place names, and calling it external would let the shallow `(byval T)` check at the caller pass a dangling view that the body then reads, so the parameter would need `byval-deep` and a pointer class of its own; left refused. A table of structs holding string literals indexed at run time (`jit::api`'s `entries[]`, and `FnCtx::sra_word`'s range-for over a braced list, whose backing array EDG's lowering ends before the loop). The rest are libstdc++ algorithm instances over by-value iterators (`__relocate_a_1`, `__do_uninit_copy`, the heap functions): library contracts. |
 | `owned returned alias requires a borrowed source` | 4 | `begin()` and `end()` on a by-value `std::initializer_list` parameter, in libstdc++'s `vector(initializer_list)`, `vector::operator=(initializer_list)` and `map(initializer_list)` bodies (first-party code reaches them through `std::vector<T> v = {...}`). The register held the address of the callee's own copy of the list, which the implicit loan of an owned source did not recognize (`cast_place`). Fixed: it names the synthetic slot, so the pointer is borrowed from the copy; a pointer to the list's backing array that the function returns is refused (see "std::initializer_list"). The constructors then stop at the next missing contract (`std::copy`, `uninitialized_copy` over pointers). |
 | `return with unknown pointer provenance` | 2 | `std::__niter_base` and `char_traits::copy` instances: a pointer loaded from a by-value iterator aggregate has no provenance. Not first-party code. |
-| `contracted calls require direct function symbols` | 3 | A call through a function pointer or `std::function` (`jit::release`'s table, `ProfCall`'s destructor, `arg_error`): no contract can name the callee. Left refused. |
+| `contracted calls require direct function symbols` | 3 | A call through a function pointer or `std::function` (`jit::release`'s table, `ProfCall`'s destructor, `arg_error`): no contract can name the callee. Left refused. A virtual call is resolved when its class is closed or its object is a local ("Virtual calls"); the rest of the census's refusals of this kind are virtual calls on open classes. |
 | `into effects require one known local place` | first census: 18 | A struct holding a `nfcast::Value` (external union pointer) failed to form its move constructor's `into` effects (fixed in the first round, see "External fields"); `std::construct_at` and `__copy_move` instances over such types construct into a vector's own memory, which no `into` effect names: left refused. |
 
 #### Third round: small functions with no summary
