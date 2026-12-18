@@ -417,6 +417,8 @@ void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
  * nothing answers, NotImplementedError for a builtin the runtime does not list. */
 void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
+/* to_enum(:m, args) { size }: the enumerator keeps the block, which Enumerator#size calls */
+void mrbbc_to_enum_size(MV *ret, MV *argv, long argc, const MV *blk);
 void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk);
 void mrbbc_enum_map(MV *ret, MV *argv, long argc, const MV *blk);
 /* a builtin call of a name the program does not define, in a program with method_missing: 1 when the receiver's method_missing answers */
