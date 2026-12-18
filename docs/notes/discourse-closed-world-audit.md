@@ -219,8 +219,18 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
 - Fixed: `recv.to_enum(:m, args).map { }` and `.each { }` (the Enumerator is consumed at once by that call, which the lowering
   checks) runs `m` with the block, so `str.to_enum(:scan, re).map { Regexp.last_match.dup }` sees `$~` of each match;
   `map` collects the block's values (`mrbbc_enum_map`), also for a program method that yields several values.
-  `MatchData#dup` copies the match. A to_enum value kept in a variable, or consumed by another method, is still the eager
-  Array (a program method) or a refusal (a builtin such as `scan`). `PlaintextMentions` is in the batch now.
+  `MatchData#dup` copies the match. `PlaintextMentions` is in the batch now.
+- Fixed: a `to_enum` / `enum_for` value kept in a variable or passed on is an Enumerator object of the runtime (builtin class
+  `Enumerator`, `enumobj_new` in `mrbrt.c`; the program's own Enumerator class, when it defines one, is still used). It keeps
+  the receiver, the name and the arguments, and runs the method when consumed: `each` and `map` call it with the block as the
+  immediate form does (so `$~` is each match's and side effects interleave with the block, also on a second `each`), and
+  the other Enumerable methods (`to_a`, `first`, `take`, `select`, `each_with_index`, `with_index(1) { }`, `inject`, `zip`,
+  `include?`, `Array(e)`, `[*e]`, ...) run on the Array of the values, the method run to its end first (`enumobj_collect`).
+  Still open: `next` collects all the values at the first call (no Fiber), so a producer's side effects happen up front
+  and an endless one never returns; `first`/`take`/`find` on an endless producer likewise; `size` is nil as CRuby's and
+  `count` the number; `peek`, `rewind`, blockless `each`/`with_index`/`entries`, `lazy`, `each_cons`, `to_set` and
+  `with_object` of such an Enumerator are not lowered. A builtin other than a String's `scan` (`[1].to_enum(:each_slice, 2)`)
+  is still refused at the `to_enum`.
 
 ## Build time of the dynamic-name paths
 
