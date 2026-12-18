@@ -71,10 +71,28 @@ def lower(out, paths)
   File.write(out, src)
 end
 
+# --census FILE.beam...: how many functions lower, and the instructions and operands that stop the others (the reasons, counted)
+def census(paths)
+  total = 0
+  ok = 0
+  reasons = Hash.new(0)
+  paths.each do |p|
+    bf = Beambc::BeamFile.read(p)
+    lc = Beambc::LowerC.new(bf, "m_")
+    lc.generate
+    total += bf.functions.size
+    ok += bf.functions.size - lc.skipped.size
+    lc.skipped.each { |_, _, why| reasons[why] += 1 }
+  end
+  puts "#{ok} of #{total} functions lower (#{(100.0 * ok / total).round(1)}%)"
+  reasons.sort_by { |_, n| -n }.first(25).each { |why, n| puts format("%6d  %s", n, why) }
+end
+
 case ARGV.first
 when "--dump" then dump(ARGV.fetch(1))
 when "--roundtrip" then roundtrip(ARGV.drop(1))
 when "--summary" then summary(ARGV.fetch(1))
+when "--census" then census(ARGV.drop(1))
 when "--lower" then lower(ARGV.fetch(1), ARGV.drop(2))
 else
   warn "usage: beambc.rb --dump FILE.beam | --roundtrip FILE.beam..."

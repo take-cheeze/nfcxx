@@ -44,8 +44,10 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
 
     for (i = 1; i <= m->natoms; i++)
         m->atoms[i] = bc_atom(m->atom_names[i - 1]);
-    for (i = 0; i < m->nimports; i++)
+    for (i = 0; i < m->nimports; i++) {
         m->imp[i] = erts_export_put(bc_atom(m->imports[i].module), bc_atom(m->imports[i].function), m->imports[i].arity);
+        m->bif[i] = m->imp[i]->bif_number >= 0 ? bif_table[m->imp[i]->bif_number].impl : NULL;
+    }
     for (i = 0; i < m->nlocals; i++) {
         int ix;
         const ErtsCodeInfo *ci = bc_find(h, bc_atom(m->locals[i].function), m->locals[i].arity, &ix);

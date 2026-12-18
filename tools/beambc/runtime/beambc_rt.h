@@ -44,7 +44,7 @@ typedef struct {
 typedef struct {
     const char *module;
     unsigned natoms;  const char *const *atom_names;  Eterm *atoms;   /* BEAM atom index i is atoms[i] (0 is unused: nil) */
-    unsigned nimports; const BcImport *imports;       Export **imp;
+    unsigned nimports; const BcImport *imports;       Export **imp;  ErtsBifFunc *bif;   /* bif[i]: the C function if import i is a BIF */
     unsigned nlocals;  const BcLocal *locals;         ErtsCodePtr *loc;
     unsigned nfuncs;   BcFunc *funcs;
 } BcModule;
@@ -90,6 +90,8 @@ static ERTS_INLINE Eterm *bc_hp(Process *c_p, Uint n)
 #define BC_RAISE(R, STUB) do { c_p->freason = (R); c_p->current = NULL; BC_MARK(E, STUB); c_p->stop = E; return THE_NON_VALUE; } while (0)
 /* a failed arithmetic or comparison BIF in a body: the error is the BIF's, with its arguments (as handle_error wants them) */
 #define BC_BIF_ERROR(EP, A, B, STUB) do { reg[0] = (A); reg[1] = (B); BC_MARK(E, STUB); c_p->stop = E; c_p->current = &(EP)->info.mfa; return THE_NON_VALUE; } while (0)
+
+#define BC_BIF_ERROR_ARGS(EP, STUB, N, ARGS) do { int i_; for (i_ = 0; i_ < (N); i_++) reg[i_] = (ARGS)[i_]; BC_MARK(E, STUB); c_p->stop = E; c_p->current = &(EP)->info.mfa; return THE_NON_VALUE; } while (0)
 
 static ERTS_INLINE Eterm bc_dispatch_addr(Export *ep) { return (Eterm) ep->dispatch.addresses[erts_active_code_ix()]; }
 

@@ -64,6 +64,7 @@ module Beambc
       imps = bf.imports.map { |m, f, a| "{#{cstr(bf.atom_name(m))}, #{cstr(bf.atom_name(f))}, #{a}}" }
       head << "static const BcImport #{@p}imports[] = {#{imps.empty? ? '{0, 0, 0}' : imps.join(', ')}};"
       head << "static Export *#{@p}imp[#{[bf.imports.size, 1].max}];"
+      head << "static ErtsBifFunc #{@p}bif[#{[bf.imports.size, 1].max}];"
       locs = @locals.map { |n, a| "{#{cstr(bf.atom_name(n))}, #{a}}" }
       head << "static const BcLocal #{@p}locals[] = {#{locs.empty? ? '{0, 0}' : locs.join(', ')}};"
       head << "static ErtsCodePtr #{@p}loc[#{[@locals.size, 1].max}];"
@@ -85,7 +86,7 @@ module Beambc
         tail << "    {#{cstr(bf.atom_name(f[:name]))}, #{f[:arity]}, #{@p}e#{idx}, #{nres + 1}, #{@p}sf#{idx}, #{@p}sa#{idx}, &#{@p}att[#{idx}], &#{@p}mfa[#{idx}]},"
       end
       tail << "    {0, 0, 0, 0, 0, 0, 0, 0}};"
-      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
+      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@p}bif, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
       (head + decl + out + tail).join("\n") + "\n"
     end
 
@@ -172,6 +173,27 @@ module Beambc
       code << "static Eterm #{@p}e#{idx}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, 0, 0); }"
       (1..@nres).each { |k| code << "static Eterm #{@p}e#{idx}_r#{k}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, #{k}, 0); }" }
       [code.join("\n"), @nres]
+    end
+
+    # A BIF called through its C function (the one the emulator's guard-BIF instructions call): the arguments in an array, the
+    # result a term or THE_NON_VALUE with freason set. A failure jumps to the label, or, in a body, raises the BIF's own error with
+    # its arguments. gc_bif and bif differ only in the register count the emulator gives the garbage collector; these BIFs do not
+    # collect (they allocate in heap fragments), so the count is not needed.
+    NO_GENERIC = %w[length].freeze
+
+    def generic_bif(fail, imp_idx, args, dest)
+      m, f, ar = @bf.imports.fetch(imp_idx)
+      mod = @bf.atom_name(m)
+      fun = @bf.atom_name(f)
+      raise Unsupported, "bif #{mod}:#{fun}/#{ar} traps" if mod == "erlang" && NO_GENERIC.include?(fun)
+
+      fail_code = fail.nil? || fail[1].zero? ? "BC_BIF_ERROR_ARGS(#{@p}imp[#{imp_idx}], #{errstub}, #{args.size}, args);" : fail_to(fail)
+      l = ["{ Eterm args[3] = {0, 0, 0}; Eterm r;"]
+      args.each_with_index { |a, i| l << "  args[#{i}] = #{val(a)};" }
+      l << "  c_p->stop = E; r = #{@p}bif[#{imp_idx}](c_p, args, (ErtsCodePtr) #{@p}bif); E = c_p->stop;"
+      l << "  if (is_non_value(r)) { #{fail_code} }"
+      l << "  #{dst(dest)} = r; }"
+      l
     end
 
     def errstub = "(Eterm) #{@p}sa#{@idx}[0]"
@@ -271,6 +293,10 @@ module Beambc
       when "is_list" then ["{ Eterm v = #{val(ops[1])}; if (!(is_list(v) || is_nil(v))) #{fail_to(ops[0])} }"]
       when "is_nonempty_list" then ["if (!is_list(#{val(ops[1])})) #{fail_to(ops[0])}"]
       when "is_tuple" then ["if (!is_tuple(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_map" then ["if (!is_map(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_float" then ["if (!is_float(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_number" then ["if (!is_number(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_pid" then ["{ Eterm v = #{val(ops[1])}; if (!(is_internal_pid(v) || is_external_pid(v))) #{fail_to(ops[0])} }"]
       when "is_boolean" then ["{ Eterm v = #{val(ops[1])}; if (v != am_true && v != am_false) #{fail_to(ops[0])} }"]
       when "test_arity" then ["{ Eterm v = #{val(ops[1])}; if (!(is_tuple(v) && arityval(*tuple_val(v)) == #{num(ops[2])})) #{fail_to(ops[0])} }"]
       when "is_tagged_tuple"
@@ -317,11 +343,17 @@ module Beambc
         l
 
       # arithmetic: + - * on small integers inline, the rest through erts's arithmetic functions
+      when "bif0" then generic_bif(nil, num(ops[0]), [], ops[1])
+      when "bif1" then generic_bif(ops[0], num(ops[1]), [ops[2]], ops[3])
+      when "bif2" then generic_bif(ops[0], num(ops[1]), [ops[2], ops[3]], ops[4])
+      when "gc_bif1" then generic_bif(ops[0], num(ops[2]), [ops[3]], ops[4])
+      when "gc_bif3" then generic_bif(ops[0], num(ops[2]), [ops[3], ops[4], ops[5]], ops[6])
+
       when "gc_bif2"
         imp = @bf.imports.fetch(num(ops[2]))
         mod = @bf.atom_name(imp[0])
         fun = @bf.atom_name(imp[1])
-        raise Unsupported, "gc_bif2 #{mod}:#{fun}" unless mod == "erlang" && ARITH.key?(fun)
+        return generic_bif(ops[0], num(ops[2]), [ops[3], ops[4]], ops[5]) unless mod == "erlang" && ARITH.key?(fun)
 
         _n, slow, sym = ARITH[fun]
         fail = ops[0][1].zero? ? "BC_BIF_ERROR(#{@p}imp[#{num(ops[2])}], a, b, #{errstub});" : fail_to(ops[0])

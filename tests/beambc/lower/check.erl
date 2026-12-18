@@ -11,8 +11,10 @@ calls() ->
      {mk, [41]}, {hd2, [{1, 2, [3, 4]}]}, {cmp, [3, 2]}, {cmp, [1, 2]}, {cmp, [2, 2]},
      {sel, [a]}, {sel, [c]}, {sel, [77]}, {sel, [zz]}, {sel, [1.5]},
      {other, [1 bsl 58]}, {call, [1 bsl 59]}, {other, [-(1 bsl 59)]},
+     {g1, [[5, 6, 7]]}, {g1, [x]}, {g2, [{a, b, c}]}, {g4, [1000]}, {g4, [-17]}, {g4, [1 bsl 62]}, {g4, [123456789012345678901234567890]},
+     {g5, [#{}]}, {g5, [1.5]}, {g5, [3]}, {g5, [self()]}, {g5, [a]}, {g6, []}, {g7, [1, 2]}, {g7, [3.5, 2]},
      %% errors: the class and the reason must match
-     {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}].
+     {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}].
 
 run(Calls) -> [one(F, A) || {F, A} <- Calls].
 one(F, A) -> try {ok, apply(lw, F, A)} catch C:R -> {C, R} end.
