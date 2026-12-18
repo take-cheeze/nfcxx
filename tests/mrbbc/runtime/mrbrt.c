@@ -230,6 +230,7 @@ RT_SHARED int gc_protect(const MV *v) {
 RT_SHARED void gc_unprotect(int mark) { protect_n = mark; }
 static void gc_grow(const void *p, size_t n);
 static void gc_collect(void);
+static void gc_due(void);
 static void *gc_alloc_dirty(uint8_t kind, size_t size);
 RT_SHARED void check_mutable(const MV *v);
 static int value_frozen(const MV *v);
@@ -631,8 +632,8 @@ static void keep_alive(const void *p) { __asm__ volatile("" : : "g"(p) : "memory
 #define MRBBC_POOL_GRAN 16
 #endif
 #define POOL_G ((size_t)MRBBC_POOL_GRAN)
-#if MRBBC_POOL_GRAN != 16 && (!MRBBC_GC_CONSERVATIVE || MRBBC_GC_WALK)
-#error "MRBBC_POOL_GRAN other than 16 is for the conservative collector's pool"
+#if MRBBC_POOL_GRAN != 16 && (!MRBBC_GC_SETS || MRBBC_GC_WALK)
+#error "MRBBC_POOL_GRAN other than 16 is for the pool with live bits"
 #endif
 
 /* the bytes of a malloc'd block before its cells or its header (MRBBC_NARROW_HDR, mrbrt_internal.h) */
@@ -833,7 +834,7 @@ static void raw_free(void *p, unsigned block) {
   pool_free[block] = p;
 }
 #else
-#if MRBBC_GC_CONSERVATIVE
+#if MRBBC_GC_SETS
 /* POOL_BITS: the collector's test of whether a stack word is a pooled object is a bit per POOL_G-byte granule of each chunk, set
  * where a live object's block starts, so the object set holds only the malloc'd ones (a hash slot per object took a large
  * part of a microcontroller's heap). Sorted by base. */
@@ -918,7 +919,7 @@ static void *raw_alloc(size_t n, unsigned *block) {
     chunk = malloc(POOL_CHUNK + HDR_LEAD);
     if (chunk == NULL) return NULL;
     chunk += HDR_LEAD;
-#if MRBBC_GC_CONSERVATIVE
+#if MRBBC_GC_SETS
     if (!pool_chunk_add(chunk)) {
       free(chunk - HDR_LEAD);
       return NULL;
@@ -997,7 +998,7 @@ static void pool_rebuild(void) {
 #endif
 #endif
 #endif
-#if defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK
+#if defined(POOL_SMALL) && MRBBC_GC_SETS && !MRBBC_GC_WALK
 /* POOL_STATS: out[0] chunks, [1] free bytes on the lists, [2] the unused rest of the current chunk, [3] the biggest free cell,
  * [4..9] free bytes by cell size: up to 16, 32, 64, 128, 256, 512 bytes */
 void mrbbc_pool_stats(size_t *out) {
@@ -1018,7 +1019,7 @@ void mrbbc_pool_stats(size_t *out) {
 /* no conservative pool: nothing to report */
 void mrbbc_pool_stats(size_t *out) { memset(out, 0, 12 * sizeof *out); }
 #endif
-#if !(defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK)
+#if !(defined(POOL_SMALL) && MRBBC_GC_SETS && !MRBBC_GC_WALK && !MRBBC_GC_MMTK)
 /* no conservative pool: every program block is malloc's */
 void *mrbbc_pool_native_alloc(size_t n) { (void)n; return NULL; }
 int mrbbc_pool_native_free(void *p) { (void)p; return 0; }
@@ -1118,7 +1119,7 @@ long mrbbc_flt_same(double a, double b) { return memcmp(&a, &b, sizeof a) == 0; 
  * references). The walking pool's sweep visits the chunk cells, so it skips a cell with the stack bit (the box is a cell
  * there, not a list member); without that the sweep cleared the mark and freed the box, and the cell was reused under the
  * literal's site. In the 16-byte layout a Float is no object, and this is mrbbc_flt_new. */
-#if MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
+#if MRBBC_GC_SETS && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
 static void set_insert(void *p);
 #endif
 void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
@@ -1137,7 +1138,7 @@ void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
     h->marked = 1;
     h->stack = 1;
     memcpy(h + 1, &bits, sizeof(double));
-#if MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
+#if MRBBC_GC_SETS && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
     set_insert(h + 1); /* its pool bit: a pooled cell in use (pool_rebuild) */
 #endif
     *cell = ptr_value(MRBBC_FLT, h + 1);
@@ -26034,10 +26035,10 @@ static int child_cmd(ChildCmd *cc, const MV *args, long n, const MV *kwh, int op
   if (cc->o.args == NULL) return -ENOMEM;
   if (tag_of(&args[first]) == MRBBC_ARY) {
     cc->o.file = str_of(&ary_of(&args[first])->items[0])->p;
-    mv_store_counted(&cc->o.args[0], str_of(&ary_of(&args[first])->items[1])->p);
+    cc->o.args[0] = str_of(&ary_of(&args[first])->items[1])->p;
   } else {
     cc->o.file = str_of(&args[first])->p;
-    mv_store_counted(&cc->o.args[0], str_of(&args[first])->p);
+    cc->o.args[0] = str_of(&args[first])->p;
   }
   for (i = first + 1; i < n; i++) cc->o.args[i - first] = str_of(&args[i])->p;
   cc->name = cc->o.file;
@@ -26937,7 +26938,7 @@ void mrbbc_ensure_enter(MV *flag, MrbbcCallError *error) {
  * copied aside first (EXCEPT) and copied back when no clause matched (RAISEIF). */
 void mrbbc_copy_error(MrbbcCallError *dst, const MrbbcCallError *src) { *dst = *src; }
 
-#if MRBBC_GC_CONSERVATIVE
+#if MRBBC_GC_SETS
 /* The set of the object addresses (the payloads) outside the pool's chunks (POOL_BITS): linear probing; a removed slot holds
  * GC_TOMB. obj_used counts the slots that are not NULL, removed ones included, obj_live the objects, and a rehash to a size
  * for those clears the removed ones. */
@@ -26955,6 +26956,7 @@ static void pool_bit(PoolChunk *c, const void *p, int on) {
 }
 #endif
 
+#if MRBBC_GC_CONSERVATIVE || defined(MRBBC_RC_DEFERRED_PINS)
 static int set_has(const void *p) {
   size_t mask, i;
 #ifdef POOL_SMALL
@@ -26973,6 +26975,7 @@ static int set_has(const void *p) {
     if (q == p && q != GC_TOMB) return 1;  /* a removed slot is not a member, even for a word equal to its marker */
   }
 }
+#endif
 
 static void set_insert_raw(void *p) {
   size_t mask = obj_cap - 1, i = set_hash(p) & mask;
@@ -27031,7 +27034,7 @@ static void set_remove(const void *p) {
   }
 }
 
-#if defined(POOL_SMALL) && MRBBC_GC_CONSERVATIVE && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
+#if defined(POOL_SMALL) && MRBBC_GC_SETS && !MRBBC_GC_WALK && !MRBBC_GC_MMTK
 /* POOL_NATIVE: a block for the program's own (non-object) allocation, from a free cell of the pool when malloc has none: a
  * pool in use is mostly free cells between live objects, which malloc cannot reach. The cell is marked as a Float literal's
  * box is (mrbbc_flt_lit): its bit keeps pool_rebuild off it, the stack bit keeps the sweep off it. */
@@ -27118,7 +27121,7 @@ static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, un
 #endif
   all_objects = h;
 #endif
-#if MRBBC_GC_CONSERVATIVE
+#if MRBBC_GC_SETS
   set_insert(h + 1);
 #endif
   gc_count++;
@@ -27135,7 +27138,7 @@ static __attribute__((noinline)) void *gc_alloc_slow(uint8_t kind, size_t size, 
   size_t need = sizeof(GCHdr) + size;
   unsigned block;
   GCHdr *h;
-  if (stack_base != NULL && !gc_busy && gc_allocated + need > gc_threshold) gc_collect();
+  if (stack_base != NULL && !gc_busy && gc_allocated + need > gc_threshold) gc_due();
   if (need > UINT32_MAX) mrbbc_raise("NoMemoryError", "failed to allocate memory");
 #if MRBBC_GC_MMTK
   /* MMTk's cells are 16-byte aligned; MMTk collects by itself when its heap is full (the trigger, MMTK_GC_TRIGGER) */
@@ -27180,7 +27183,7 @@ static __attribute__((noinline)) void *gc_alloc_slow(uint8_t kind, size_t size, 
  * a quarter of an allocating program's time (scripts/pathb-ssa-structurize.rb, docs/notes/mrbbc-pathb-speed.md). zero 0
  * leaves the payload as it was, for a caller that writes all of it; the header is zeroed either way. */
 static inline void *gc_alloc_in(uint8_t kind, size_t size, int zero) {
-#if defined(POOL_SMALL) && !MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK
+#if defined(POOL_SMALL) && !MRBBC_GC_SETS && !MRBBC_GC_MMTK
   size_t need = sizeof(GCHdr) + size;
   if (__builtin_expect(need <= POOL_SMALL && gc_allocated + need <= gc_threshold, 1)) {
     size_t k = (need + 15) / 16, i;
@@ -27790,7 +27793,7 @@ static void mark_roots(void) {
 /* Frees an unmarked object and the buffers it owns. */
 static void free_object(GCHdr *h) {
   void *p = h + 1;
-#if MRBBC_GC_CONSERVATIVE
+#if MRBBC_GC_SETS
   set_remove(p);
 #endif
   if (h->weakd) {  /* a WeakRef refers to it: those references see it gone (weak_clear) */
@@ -27854,7 +27857,7 @@ static void free_object(GCHdr *h) {
  * for it (a register's old value, released after the call that replaced it), so it is not freed. Its count sticks and it is
  * reported once (MRBBC_GC_STATS=2, by trace): the counts missed it, a cycle or a count that runs high. */
 static int rc_trace_keeps(GCHdr *h) {
-#if RC_ZCT_ON
+#if RC_ZCT_ON && !MRBBC_RC_COLLECT
   /* the parts counts never free (an object's ivar nodes, classes, method entries) may belong to an object it keeps */
   if (!h->stack && !rc_kind_freeable(h->kind)) return 1;
   if (h->stack || hdr_rc(h) == 0) return 0;
@@ -28072,6 +28075,27 @@ static void rc_pin(const void *p) {
 }
 
 #if RC_DEFERRED_ON
+/* Whether p lies in the object heap. A heap frame's slot may still name a block record of a C frame that has returned,
+ * which a drain must not read. */
+static int rc_in_heap(const void *p) {
+#if MRBBC_GC_BITS
+  return set_has(p);
+#elif MRBBC_GC_WALK
+  const char *c = p;
+  const BigLink *b;
+  size_t i;
+  for (i = 0; i < pool_nchunks; i++)
+    if (c >= pool_chunks[i] && c < pool_chunks[i] + POOL_CHUNK) return 1;
+  for (b = big_objects; b != NULL; b = b->next)
+    if (c == (const char *)b + sizeof(BigLink) + sizeof(GCHdr)) return 1;
+  return 0;
+#else
+  const GCHdr *h;
+  for (h = all_objects; h != NULL; h = h->next)
+    if (p == (const void *)(h + 1)) return 1;
+  return 0;
+#endif
+}
 /* The heap frames (mrbbc_frame_alloc, the multi bit of a GC_VEC): their slots hold no counts, so while one lives (its owners
  * are counted) a drain pins what it holds. */
 static MV **rc_frames;
@@ -28109,7 +28133,10 @@ static void rc_pin_roots(void) {
     /* one with no count is either running (its record pins it and its slots, scan_frames) or garbage: its slots may name a C
      * frame's block record that is gone */
     if (hdr_rc(HDR(f)) == 0) continue;
-    for (k = 0; k < n; k++) mark_value(&f[k]);
+    for (k = 0; k < n; k++) {
+      const MRBBC_WORD w = f[k].w;
+      if ((w & 3) == 0 && w > MRBBC_W_TRUE && rc_in_heap((const void *)(uintptr_t)w)) mark_value(&f[k]);
+    }
   }
 #endif
   rc_pinning = 0;
@@ -28134,6 +28161,8 @@ static void rc_unlink(GCHdr *h) {
     else big_objects = b->next;
     if (b->next != NULL) b->next->prev = b->prev;
   }
+#elif MRBBC_GC_BITS
+  (void)h;  /* free_object clears the cell's bit, or the set's entry */
 #else
   if (h->prev != NULL) h->prev->next = h->next;
   else all_objects = h->next;
@@ -28148,41 +28177,48 @@ static void rc_free_cell(GCHdr *h) {
   free_object(h);
 }
 
-/* The object p dies: what it holds is released (read before the free), and its own instance-variable nodes go with it. */
-static void rc_free_one(GCHdr *h, void *p) {
+/* What the dying object p holds is released. marked_only: only the objects a trace reached (the cycle collection, whose
+ * other targets die with p). */
+static inline void rc_drop(MV v, int marked_only) {
+  MRBBC_WORD w = v.w;
+  if ((w & 3) == 0 && w > MRBBC_W_TRUE && (!marked_only || HDR((void *)(uintptr_t)w)->marked))
+    rc_dec_ptr((void *)(uintptr_t)w);
+}
+static inline void rc_drop_ptr(void *p, int marked_only) {
+  if (p != NULL && (!marked_only || HDR(p)->marked)) rc_dec_ptr(p);
+}
+static void rc_drop_children(GCHdr *h, void *p, int marked_only) {
   long k;
   switch (h->kind) {
     case GC_ARY: {
       MAry *a = p;
-      for (k = 0; k < a->len; k++) rc_dec_value(a->items[k]);
+      for (k = 0; k < a->len; k++) rc_drop(a->items[k], marked_only);
       break;
     }
     case GC_HASH: {
       MHash *hs = p;
       for (k = 0; k < hs->len; k++) {
-        rc_dec_value(hs->keys[k]);
-        rc_dec_value(hs->vals[k]);
+        rc_drop(hs->keys[k], marked_only);
+        rc_drop(hs->vals[k], marked_only);
       }
-      rc_dec_value(hs->dflt);
+      rc_drop(hs->dflt, marked_only);
       break;
     }
     case GC_OBJ: {
       MObj *o = p;
-      for (k = 0; k < o->hi; k++) rc_dec_value(o->slot[k].val);
-      if (o->iv != NULL) {
-        for (k = 0; k < o->iv->n; k++) rc_dec_value(o->iv->e[k].val);
-        rc_free_cell(HDR(o->iv));
-      }
+      for (k = 0; k < o->hi; k++) rc_drop(o->slot[k].val, marked_only);
+      if (o->iv != NULL)
+        for (k = 0; k < o->iv->n; k++) rc_drop(o->iv->e[k].val, marked_only);
       break;
     }
     case GC_CLO: {
       Clo *c = p;
-      rc_dec_value(c->self);
-      rc_dec_value(c->mproc);
-      rc_dec_value(c->cdata);
-      rc_dec_ptr(c->frame_o);
-      rc_dec_ptr(c->home_o);
-      for (k = 0; k < MRBBC_MAX_DEPTH; k++) rc_dec_ptr(c->disp_o[k]);
+      rc_drop(c->self, marked_only);
+      rc_drop(c->mproc, marked_only);
+      rc_drop(c->cdata, marked_only);
+      rc_drop_ptr(c->frame_o, marked_only);
+      rc_drop_ptr(c->home_o, marked_only);
+      for (k = 0; k < MRBBC_MAX_DEPTH; k++) rc_drop_ptr(c->disp_o[k], marked_only);
       break;
     }
     case GC_VEC: {
@@ -28191,20 +28227,26 @@ static void rc_free_one(GCHdr *h, void *p) {
 #if RC_DEFERRED_ON
       if (h->multi) break;  /* a heap frame's slots hold no counts */
 #endif
-      for (k = 0; k < n; k++) rc_dec_value(items[k]);
+      for (k = 0; k < n; k++) rc_drop(items[k], marked_only);
       break;
     }
     case GC_RANGE:
-      rc_dec_value(((MRange *)p)->first);
-      rc_dec_value(((MRange *)p)->last);
+      rc_drop(((MRange *)p)->first, marked_only);
+      rc_drop(((MRange *)p)->last, marked_only);
       break;
     case GC_CPX:
-      rc_dec_value(((MCpx *)p)->re);
-      rc_dec_value(((MCpx *)p)->im);
+      rc_drop(((MCpx *)p)->re, marked_only);
+      rc_drop(((MCpx *)p)->im, marked_only);
       break;
-    case GC_MATCH: rc_dec_value(((MMatch *)p)->str); break;
+    case GC_MATCH: rc_drop(((MMatch *)p)->str, marked_only); break;
     default: break;
   }
+}
+
+/* The object p dies: what it holds is released (read before the free), and its own instance-variable nodes go with it. */
+static void rc_free_one(GCHdr *h, void *p) {
+  rc_drop_children(h, p, 0);
+  if (h->kind == GC_OBJ && ((MObj *)p)->iv != NULL) rc_free_cell(HDR(((MObj *)p)->iv));
   rc_freed++;
   rc_free_cell(h);
 }
@@ -28220,7 +28262,7 @@ static void rc_drain_table(int traced) {
       h->listed = 0;
       continue;
     }
-    if (traced ? bsearch(&p, rc_pins, rc_pins_n, sizeof *rc_pins, rc_ptr_cmp) != NULL : h->marked) {
+    if (traced ? rc_pins_n != 0 && bsearch(&p, rc_pins, rc_pins_n, sizeof *rc_pins, rc_ptr_cmp) != NULL : h->marked) {
       if (traced && !h->marked) {
         /* pinned by a mark callback of a dead foreign object: the sweep frees both, so the entry goes */
         h->listed = 0;
@@ -28247,10 +28289,22 @@ static void rc_drain_table(int traced) {
 }
 
 static size_t rc_forced_threshold;  /* the threshold mrbbc_gc_set_threshold forced */
+#if MRBBC_RC_COLLECT
+static size_t rc_full_due = GC_MIN_THRESHOLD;  /* the live bytes past which a drain is followed by a trace */
+/* Before the cycle collection's sweep: an unreached object releases the reached ones it holds. */
+static void rc_release_dead(GCHdr *h, void *ctx) {
+  (void)ctx;
+  if (!h->marked && !h->stack && rc_kind_freeable(h->kind)) rc_drop_children(h, h + 1, 1);
+}
+#endif
 
-#if !MRBBC_RC_TRACE_BACKUP
+#if !MRBBC_RC_TRACE_BACKUP || MRBBC_RC_COLLECT
 /* The drain: the pins, then the table. */
+#if MRBBC_RC_COLLECT
+static void rc_drain(void) {
+#else
 static void gc_collect(void) {
+#endif
   unsigned long freed = rc_freed;
   if (stack_base == NULL || gc_busy) return;
   gc_busy = 1;
@@ -28261,10 +28315,14 @@ static void gc_collect(void) {
   rc_pin_roots();
   if (!rc_pin_short) rc_drain_table(0);
   rc_unpin();
+#if !MRBBC_STABLE_LOOKUP
   if (rc_freed != freed) {
     ivar_epoch++;  /* the caches may name a freed object or node (as after a collection) */
     meth_epoch++;
   }
+#else
+  (void)freed;
+#endif
   gc_threshold = gc_forced ? rc_forced_threshold : auto_threshold();
   gc_busy = 0;
 }
@@ -28288,7 +28346,12 @@ void mrbbc_gc_type_counts(size_t *live, size_t *allocs) {
   live[12] = kind_allocs[GC_FLT] - kind_freed[GC_FLT]; allocs[12] = kind_allocs[GC_FLT];
 }
 
-#if RC_ZCT_ON && !MRBBC_RC_TRACE_BACKUP
+/* the tracing collector's threshold for the bytes live */
+static inline size_t grow_threshold(size_t live) {
+  size_t grow = GC_GROWTH_PERCENT % 100 == 0 ? live * (GC_GROWTH_PERCENT / 100) : live / 100 * GC_GROWTH_PERCENT;
+  return grow > GC_MIN_THRESHOLD ? grow : GC_MIN_THRESHOLD;
+}
+#if RC_ZCT_ON && (!MRBBC_RC_TRACE_BACKUP || MRBBC_RC_COLLECT)
 /* the bytes allocated between two drains (-DMRBBC_RC_DRAIN=bytes) */
 #ifndef MRBBC_RC_DRAIN
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
@@ -28299,10 +28362,7 @@ void mrbbc_gc_type_counts(size_t *live, size_t *allocs) {
 #endif
 static size_t auto_threshold(void) { return (size_t)MRBBC_RC_DRAIN; }
 #else
-static size_t auto_threshold(void) {
-  size_t grow = GC_GROWTH_PERCENT % 100 == 0 ? gc_live * (GC_GROWTH_PERCENT / 100) : gc_live / 100 * GC_GROWTH_PERCENT;
-  return grow > GC_MIN_THRESHOLD ? grow : GC_MIN_THRESHOLD;
-}
+static size_t auto_threshold(void) { return grow_threshold(gc_live); }
 #endif
 
 #if MRBBC_GC_MMTK
@@ -28668,13 +28728,10 @@ static void rc_cycle_report(void) {
 #if GC_TRACE_ON
 /* MRBBC_STABLE_LOOKUP: for a build in which no cache holds an object by address (the lowering's --no-ic, MRBBC_NO_IVAR_CACHE, no
  * MRBBC_SEND_CACHE; the Wio's). A collection then drops the constant and method caches only when it freed a class or a
- * method record (their pointees), and a stack record taking a new address (new_stack) drops nothing. Not with the reference
- * counts, whose frees are not all seen here, nor MMTk. */
-#ifndef MRBBC_STABLE_LOOKUP
-#define MRBBC_STABLE_LOOKUP 0
-#endif
-#if MRBBC_STABLE_LOOKUP && (RC_ZCT_ON || RC_FREE_ON || MRBBC_GC_MMTK)
-#error "MRBBC_STABLE_LOOKUP needs the runtime's tracing collector without reference counts"
+ * method record (their pointees), and a stack record taking a new address (new_stack) drops nothing. With MRBBC_RC_COLLECT
+ * too: a drain frees only values. Not with other counting modes, nor MMTk. */
+#if MRBBC_STABLE_LOOKUP && ((RC_ZCT_ON && !MRBBC_RC_COLLECT) || RC_FREE_ON || MRBBC_GC_MMTK)
+#error "MRBBC_STABLE_LOOKUP needs the runtime's tracing collector, alone or with MRBBC_RC_COLLECT"
 #endif
 static void gc_collect(void) {
 #if MRBBC_STABLE_LOOKUP
@@ -28694,7 +28751,7 @@ static void gc_collect(void) {
   /* the backup: the drain's pins first (rc_pins, sorted), then the trace, which checks the drain */
   rc_pin_roots();
   rc_unpin();
-  qsort(rc_pins, rc_pins_n, sizeof *rc_pins, rc_ptr_cmp);
+  if (rc_pins_n != 0) qsort(rc_pins, rc_pins_n, sizeof *rc_pins, rc_ptr_cmp);
 #endif
   gray_n = 0;
   mark_roots();
@@ -28706,6 +28763,10 @@ static void gc_collect(void) {
 #endif
 #if RC_ZCT_ON
   if (!rc_pin_short) rc_drain_table(1);
+#endif
+#if MRBBC_RC_COLLECT
+  /* what the sweep frees no longer counts for the live objects it names */
+  gc_each_object(rc_release_dead, NULL);
 #endif
   sweep();
 #if MRBBC_STABLE_LOOKUP
@@ -28721,9 +28782,23 @@ static void gc_collect(void) {
 #endif
   gc_allocated = 0;
   gc_busy = 0;
+#if MRBBC_RC_COLLECT
+  rc_full_due = gc_live + grow_threshold(gc_live);
+#endif
 }
 #endif
 #endif
+
+/* The collection an allocation past the threshold runs. */
+static void gc_due(void) {
+#if MRBBC_RC_COLLECT
+  if (stack_base == NULL || gc_busy) return;
+  rc_drain();
+  if (gc_forced || gc_live > rc_full_due) gc_collect();  /* (cycles and saturated counts grew the live bytes) */
+#else
+  gc_collect();
+#endif
+}
 
 void mrbbc_gc_register(const MV *v) {
   if (gc_registered_n == gc_registered_cap) {
@@ -34729,17 +34804,20 @@ static int parse_signal_num(const MV *v) {
 
 void mrbbc_kernel_trap(MV *dst, MV *argv, long argc, const MV *blk) {
   int sig, has_blk = blk != NULL && tag_of(blk) != MRBBC_NIL;
-  MV handler = nil_value(), prev = new_str_value("DEFAULT", 7);
+  MV handler = nil_value(), held[3]; /* the signal's number, its new handler and its previous one, rooted */
+  MrbbcGCFrame frame;
   if (argc < 1 || argc > 2) mrbbc_raise("ArgumentError", "wrong number of arguments");
   if (argc == 1 && !has_blk) mrbbc_raise("ArgumentError", "wrong number of arguments (given 1, expected 2)");
   sig = parse_signal_num(&argv[1]);
   if (argc == 2) handler = argv[2];
   else handler = *blk;
+  mrbbc_gc_enter(&frame, held, 3);
+  rc_fput(&held[2], new_str_value("DEFAULT", 7));
   if (tag_of(&signal_handlers_v) != MRBBC_HASH) mrbbc_hash_new(&signal_handlers_v, 8);
   {
     MV k = int_value(sig);
     long idx = hash_index(hash_of(&signal_handlers_v), &k);
-    if (idx >= 0) prev = hash_of(&signal_handlers_v)->vals[idx];
+    if (idx >= 0) rc_fset(&held[2], hash_of(&signal_handlers_v)->vals[idx]);
   }
 #if (defined(__unix__) || defined(__APPLE__)) && defined(SIGINT)
   if (sig > 0 && sig < 64) {
@@ -34763,16 +34841,11 @@ void mrbbc_kernel_trap(MV *dst, MV *argv, long argc, const MV *blk) {
     if (sigaction(sig, &sa, NULL) < 0) mrbbc_raise("SystemCallError", "sigaction failed");
   }
 #endif
-  {
-    MV roots[2];
-    MrbbcGCFrame frame;
-    mrbbc_gc_enter(&frame, roots, 2);
-    roots[0] = int_value(sig);
-    rc_fput(&roots[1], handler);
-    mrbbc_hash_set(&signal_handlers_v, &roots[0], &roots[1]);
-    mrbbc_gc_leave(&frame);
-  }
-  rc_fput(dst, prev);
+  held[0] = int_value(sig);
+  rc_fput(&held[1], handler);
+  mrbbc_hash_set(&signal_handlers_v, &held[0], &held[1]);
+  rc_fput(dst, held[2]);
+  mrbbc_gc_leave(&frame);
 }
 
 void mrbbc_signal_send(MV *dst, MV *argv, long argc, const MV *blk, const char *name) {

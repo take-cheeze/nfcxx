@@ -96,6 +96,20 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
     "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_TRACE_BACKUP=1 \
     -DMRBBC_RC_CHECK=1 -I"$onig_inc" -o "$work/rc_deferred_test_backup" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  # cycle collection (cycle_free_test.c, MRBBC_RC_COLLECT=1): cycles and saturated counts, also under GC stress
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 -I"$onig_inc" \
+    -o "$work/cycle_free_test" "$rt/cycle_free_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 -I"$onig_inc" \
+    -o "$work/rc_collect_test" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  # the 4-byte header and 8-byte cells under precise roots (the pool's live bits)
+  for t in cycle_free_test rc_only_test; do
+    cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 -DMRBBC_NARROW_HDR=1 \
+      -DMRBBC_POOL_GRAN=8 -DMRBBC_POOL_CHUNK=1024 -DMRBBC_POOL_SMALL=256 -I"$onig_inc" -o "$work/${t}_narrow" "$rt/$t.c" "$rt/mrbrt.c" \
+      "$onig_lib" -lm || exit 1
+  done
+  # a counting runtime with the host's process and file calls (the Wio's flags) compiles
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_HOST_IO=1 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 \
+    -DMRBBC_STABLE_LOOKUP=1 -I"$onig_inc" -fsyntax-only "$rt/mrbrt.c" || exit 1
   # the cycle report (cycle_test.c): the dead groups of objects that refer to each other, printed at the collection
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_CYCLES=1 -I"$onig_inc" -o "$work/cycle_test" "$rt/cycle_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
 fi
@@ -181,7 +195,7 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   else
     echo "rc_test (counts freeing): $got"
   fi
-  for t in rc_only_test rc_only_test_backup rc_deferred_test rc_deferred_test_backup; do
+  for t in rc_only_test rc_only_test_backup rc_deferred_test rc_deferred_test_backup cycle_free_test rc_collect_test cycle_free_test_narrow rc_only_test_narrow; do
     if ! got=$(MRBBC_GC_STATS=2 "$work/$t" 2>&1); then
       echo "FAIL $t: $got"
       fail=1

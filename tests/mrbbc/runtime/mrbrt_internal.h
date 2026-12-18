@@ -116,7 +116,14 @@ double mrbbc_crm_pow(double x, double y);
 /* The walking pool (MRBBC_GC_WALK, mrbrt.c's pool section): objects are found by walking the chunks, so the header has no
  * link (the free list's link is the first payload word then). Every other allocator keeps the list (next). Both headers
  * put kind 4 bytes before the object and the flag byte 3 before it (mrb_lower.cpp's kKindBeforeObject, kFlagsBeforeObject). */
-#if MRBBC_GC_MMTK || MRBBC_GC_CONSERVATIVE || (MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) || defined(__SANITIZE_ADDRESS__) || defined(MRBBC_MALLOC_OBJECTS)
+/* MRBBC_GC_SETS: the pool keeps a live bit per cell and a set of the other objects (POOL_BITS): for the conservative scan,
+ * and for the 4-byte header (MRBBC_NARROW_HDR), whose sweep finds the objects by them under either kind of roots. */
+#if MRBBC_GC_CONSERVATIVE || (defined(MRBBC_NARROW_HDR) && MRBBC_NARROW_HDR)
+#define MRBBC_GC_SETS 1
+#else
+#define MRBBC_GC_SETS 0
+#endif
+#if MRBBC_GC_MMTK || MRBBC_GC_SETS || (MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) || defined(__SANITIZE_ADDRESS__) || defined(MRBBC_MALLOC_OBJECTS)
 #define MRBBC_GC_WALK 0
 #else
 #define MRBBC_GC_WALK 1
@@ -143,6 +150,19 @@ double mrbbc_crm_pow(double x, double y);
 #else
 #define MRBBC_RC_FREEING 0
 #endif
+#ifndef MRBBC_STABLE_LOOKUP
+#define MRBBC_STABLE_LOOKUP 0
+#endif
+/* MRBBC_RC_COLLECT=1 (with MRBBC_RC_DEFERRED): the drains free by count, and a trace runs only when the bytes they
+ * leave have grown (and on GC.start or out of memory); it frees every unreachable object, cycles and saturated counts
+ * included. */
+#ifndef MRBBC_RC_COLLECT
+#define MRBBC_RC_COLLECT 0
+#endif
+#if MRBBC_RC_COLLECT
+#undef MRBBC_RC_TRACE_BACKUP
+#define MRBBC_RC_TRACE_BACKUP 1
+#endif
 #ifndef MRBBC_RC_TRACE_BACKUP
 #define MRBBC_RC_TRACE_BACKUP 0
 #endif
@@ -151,12 +171,19 @@ double mrbbc_crm_pow(double x, double y);
 #ifndef MRBBC_RC_DEFERRED
 #define MRBBC_RC_DEFERRED 0
 #endif
+#if MRBBC_RC_DEFERRED
+#define MRBBC_RC_DEFERRED_PINS 1  /* (set_has is built for the drains' pins) */
+#endif
+#if MRBBC_RC_COLLECT && !MRBBC_RC_DEFERRED
+/* a counted frame releases a register's old value after the call that replaced it: the trace may not free that first */
+#error "MRBBC_RC_COLLECT needs MRBBC_RC_DEFERRED"
+#endif
 #if MRBBC_RC_DEFERRED && !MRBBC_RC_FREEING
 #error "MRBBC_RC_DEFERRED needs MRBBC_RC"
 #endif
-/* GC_BITS: the conservative collector's pool keeps a live bit per object (POOL_BITS, mrbrt.c) and its set has the big ones,
- * so the sweep finds every object there and the header needs no list link either. */
-#if MRBBC_GC_CONSERVATIVE && !MRBBC_GC_MMTK && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) && \
+/* GC_BITS: the pool keeps a live bit per object (MRBBC_GC_SETS) and its set has the big ones, so the sweep finds every
+ * object there and the header needs no list link either. */
+#if MRBBC_GC_SETS && !MRBBC_GC_MMTK && !(MRBBC_VALUE == 4 && UINTPTR_MAX > 0xffffffffu) && \
     !defined(__SANITIZE_ADDRESS__) && !defined(MRBBC_MALLOC_OBJECTS)
 #define MRBBC_GC_BITS 1
 #else
@@ -170,7 +197,7 @@ double mrbbc_crm_pow(double x, double y);
 #define MRBBC_NARROW_HDR 0
 #endif
 #if MRBBC_NARROW_HDR && !MRBBC_GC_BITS
-#error "MRBBC_NARROW_HDR needs the conservative collector's pool"
+#error "MRBBC_NARROW_HDR needs the pool's live bits (not the value 4 arena, ASan or MRBBC_MALLOC_OBJECTS)"
 #endif
 typedef struct GCHdr {
 #if !MRBBC_GC_WALK && !MRBBC_GC_BITS
