@@ -5090,6 +5090,10 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         }
       }
     }
+    // an alias_method of two names on a receiver that is not a pattern (mrbbc_mod_op: a singleton class value's): the new name is
+    // known at run time, so a call of a name no def has is looked up at run time (as singleton_alias_dyn's are)
+    if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && in.args[2] == 2 && sym_at(irep, in.args[1], in.pc) == "alias_method")
+      sh.singleton_alias_dyn = sh.dyn_names = true;
     // Struct.new of literal member names: each member is a reader and a writer, accessors of method numbers fixed here
     // (the call defines them, see lower_send)
     int scl = -1;
@@ -5672,7 +5676,8 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   if (ids.empty()) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    if (g_shared_dispatch && ids.size() > 1) {
+    // (an alias_method of names known at run time may make any number the name's: the number found is called as it is)
+    if ((g_shared_dispatch && ids.size() > 1) || sh.singleton_alias_dyn) {
       sh.user_call_kw = true;
       const std::string ok = c.fresh();
       c.line("(let " + ok + " bool (lt.s int (const int -1) " + id + "))");
@@ -7505,6 +7510,8 @@ bool lowered_builtin(const std::string &name, unsigned n) {
   if (n == 2 && name == "const_defined?") return true;
   if (name == "tap" && n == 0) return true;
   if (name == "start_with?" || name == "end_with?") return true;
+  // private, public and protected of names (mrbbc_mod_op: a class's or a singleton class value's), as `send(visibility, name)`
+  if (n == 1 && (name == "private" || name == "public" || name == "protected")) return true;
   return name == "new" && n < 15;
 }
 
@@ -11242,7 +11249,7 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                         "casecmp", "casecmp?", "equal?", "getbyte", "start_with?", "end_with?", "chomp", "chomp!", "chop", "chop!",
                         "delete_prefix!", "delete_suffix!", "strip", "lstrip", "rstrip", "strip!", "lstrip!", "rstrip!", "downcase", "upcase", "capitalize",
                         "scrub", "swapcase", "downcase!", "upcase!", "capitalize!", "swapcase!", "byteslice", "index", "rindex", "center", "ljust", "rjust", "setbyte", "fetch", "delete",
-                        "[]", "reverse", "key?"}) {
+                        "[]", "reverse", "key?", "private", "public", "protected"}) {
     if (lowered_builtin(b, n - 1)) cands.push_back(b);
   }
   std::size_t open = 0;

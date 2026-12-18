@@ -13048,6 +13048,13 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         mrbbc_getiv(&r, recv, "@name");
         break;
       }
+      if (scl_owner(recv, &r)) {
+        Buf b = BUF_INIT;
+        scl_name(&b, &r);
+        r = new_str_value(b.p ? b.p : "", (long)b.n);
+        buf_release(&b);
+        break;
+      }
       if (is_pathname(recv)) {
         MV pv;
         mrbbc_getiv(&pv, recv, "@path");
@@ -18791,11 +18798,20 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
       ans = found_m != NULL && found_m->id >= 0;
     }
     /* an object also answers its own singleton methods (def obj.name, define_singleton_method) */
-    if (!ans && tag_of(&roots[0]) == MRBBC_OBJ) ans = find_def(obj_sdefs(obj_of(&roots[0])), key, &buf) != NULL;
+    if (!ans && tag_of(&roots[0]) == MRBBC_OBJ) {
+      const MDef *sd = find_def(obj_sdefs(obj_of(&roots[0])), key, &buf);
+      ans = sd != NULL && sd->id >= 0;  /* (an undef_method entry has a negative number) */
+    }
     /* a class or module also answers its singleton methods (its own and its superclasses') */
     if (!ans && tag_of(&roots[0]) == MRBBC_CLS) {
       MClass *c;
-      for (c = cls_of(&roots[0]); c != NULL && !ans; c = c->super) ans = find_def(c->sdefs, key, &buf) != NULL;
+      for (c = cls_of(&roots[0]); c != NULL && !ans; c = c->super) {
+        const MDef *sd = find_def(c->sdefs, key, &buf);
+        if (sd != NULL) {
+          ans = sd->id >= 0;
+          break;  /* (an undef_method entry hides the inherited ones) */
+        }
+      }
     }
     if (ans) {
       /* found */

@@ -13,7 +13,8 @@ class Bar < Foo
   def self.bar_only = :bar
 end
 
-o = Object.new
+class Plain; end
+o = Plain.new
 def o.solo = :solo
 
 sf = Foo.singleton_class
