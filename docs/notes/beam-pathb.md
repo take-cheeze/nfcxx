@@ -1,9 +1,11 @@
 # BEAM to Path B IR (tools/beambc): Erlang, Elixir and Gleam
 
-Status: **proposal.** Nothing here is built, run or measured, and no test script covers any claim. This container has
-no `erl`, `erlc`, `elixirc` or `gleam`, and no OTP source, so every statement about erts internals below comes from
-OTP's documented design and from memory of its sources. Each one is a thing to check in the first spike
-("Milestones", M0), not a fact. The repo has no BEAM, Erlang, Elixir or Gleam support today.
+Status: **proposal, with the first spike (M0) run.** `beambc` itself, the reader and the lowering, does not exist.
+What ran is a probe in a scratch build of OTP-29.2 (erts-17.1.3, `--disable-jit`, emulator flavor `emu`): hand-written
+C functions entered from the emulator over loaded Erlang functions, calling back into emulated code, yielding and
+raising ("M0 results"). Its sources are in `tools/beambc/spike/` and are not built by the repo's build or by CI. The
+statements about erts below were read from OTP-29.2's source in that spike, or are marked unchecked. The repo has no
+BEAM, Erlang, Elixir or Gleam support today.
 
 The idea is the one `ocamlbc` already uses (`ocaml-pathb.md`): let the language's own compiler produce bytecode,
 lower that bytecode to Path B IR one function at a time, let QBE make machine code, and link it with the language's
@@ -22,9 +24,9 @@ or Gleam, and it does not specialize an interpreter.
 | --- | --- |
 | Parsing, types, pattern-match compilation, optimization, `.beam` files | `erlc`, `elixirc`, `gleam build --target erlang` (which writes `.erl` and calls `erlc`) |
 | IR, QBE IL, assembly | Path B (`scripts/pathb-qbe-emit.rb`, `3rd/qbe`); `ocamlbc` needed no emitter change |
-| Terms, GC, BIFs, scheduler, ports, ets, binaries | OTP's erts, built from a pinned release |
+| Terms, GC, BIFs, scheduler, ports, ets, binaries, the `.beam` loader | OTP's erts, built from a pinned release (OTP-29.2 in the spike), with two small patches |
 | Chunk reader, instruction decoding, lowering to IR, region table, driver | **new** (`tools/beambc`, `scripts/nfcxx-beam.rb`) |
-| Runtime glue: entry from the scheduler, code-address registration | **new** (`tools/beambc/runtime/`) |
+| Runtime glue: attaching lowered functions to loaded modules, resume stubs, yields | **new** (`tools/beambc/runtime/`; the spike's `beambc_probe.c` is the first sketch) |
 
 Compare with BeamAsm, the JIT OTP has had since 24 on x86-64 and AArch64. It already turns BEAM code into machine
 code, at load time and per module. What this adds is a whole-program view (closed world), a static executable, and
@@ -54,7 +56,7 @@ holds the generic instructions (the opcodes of OTP's `genop.tab`, a few hundred 
 erts rewrites them into specific ones with the rules in `ops.tab`; beambc reads the generic form and does its own
 selection. The oracle for the reader is `beam_disasm:file/1` (the decoder of every `.beam` in OTP's `lib`).
 
-Facts the lowering relies on (all to verify, M0):
+Facts the lowering relies on (checked in M0: the first three, and the reduction counting):
 
 - **State at calls.** Between calls a function's values are in `x` registers (arguments and results, the calling
   convention), `y` registers (a stack frame on the process stack, with the continuation pointer), and the floating
@@ -72,28 +74,32 @@ Facts the lowering relies on (all to verify, M0):
   releases). Lowered code must decrement the counter at every call and loop back-edge, or a process never gets
   pre-empted.
 
-## Integration with erts: two modes, chosen by the M0 spike
+## Integration with erts
 
 erts without the JIT runs every process in `process_main` (`beam_emu.c`), a loop of threaded code that also runs the
-scheduler. The two ways to put lowered code under it:
+scheduler. The M0 spike found a way in that leaves it untouched ("M0 results" has the evidence): **patch the entry of
+a function the stock loader has loaded.** erts keeps loading the `.beam` files itself, with its own code areas,
+export tables, literal areas, line tables and stack traces. The lowered code is then attached function by function,
+the way `erlang:load_nif` attaches a C function to a stub:
 
-**Mode A, hybrid (the preferred plan if the spike allows it).** The stock emulator keeps running. Each lowered
-function is entered from it through one native-call instruction that takes the process, the `x` array and the
-instruction pointer, runs until control leaves through something only the emulator does (a call to a BIF that traps,
-`apply`, a `receive` wait, a yield, an exception that unwinds, a function that is not lowered), writes the state, and
-returns the next code pointer. The emulator continues from there. Consequences: an unsupported instruction means
-that one function stays interpreted, not that the program is refused; the milestones can lower functions
-incrementally; processes, `receive`, timers and exceptions work as erts already does them. The cost is the cost of
-the transition on every call that crosses it.
+- the function's first two code words become `call_bif` and a C function pointer, `Eterm f(Process *c_p, Eterm *x,
+  ErtsCodePtr I)` (the three words before it are the function's own `ErtsCodeInfo` MFA);
+- the C function is the lowered code. It returns a value (the emulator returns it to the caller), or `THE_NON_VALUE`
+  with `freason == TRAP` and `c_p->i` set (the emulator continues there: a tail call, a call into emulated code, or a
+  yield), or `THE_NON_VALUE` with another `freason` (an exception, with the patched function in the stack trace);
+- a call from lowered code into emulated code pushes a frame on `c_p->stop` with a return address that is a resume
+  stub, `[MFA x3][call_bif][resume function]`, placed in the function's own code area so erts maps it to the function;
+- anything not lowered stays interpreted, so lowering can be partial and incremental.
 
-**Mode B, the dispatcher (as `ocamlrt.c` does).** `process_main` is replaced by a dispatcher with a table from code
-pointer to region; every function is lowered; the scheduling part of `process_main` is reimplemented in `beamrt.c`.
-Faster for code that stays inside lowered code (a call to a known lowered function is a direct IR call), but it
-reimplements part of the scheduler loop and ties the work to one OTP release's internals.
+The standalone program is then erts (patched, linked statically), the lowered object code, and the `.beam` files
+embedded; at start-up each embedded module is loaded by erts's loader and the lowered code is attached by matching
+the module's MD5 (`BeamCodeHeader.md5_ptr`).
 
-Both modes need modules loaded without erts's own `.beam` loader: the lowered modules register at start-up like erts's
-preloaded modules (code header, export table, function table, literal area), the way `preload.c` hands erts the
-modules it boots from. The open questions are listed under M0.
+This replaces the two modes the first version of this note proposed. The dispatcher that replaces `process_main`
+("Mode B") and registering modules without erts's loader are not needed for a first version. Two small erts patches
+are: the loader must leave room in every lowered function (see "M0 results", padding), and the glue must be linked
+into erts, because `beam.smp` exports only its driver and NIF API (290 dynamic symbols), not the internals the glue
+calls. Cost still to measure: every transition between emulated and lowered code goes through `call_bif`.
 
 ## Lowering
 
@@ -125,7 +131,7 @@ doubles, with the error check that `fcheckerror` stands for (`badarith` on a non
 | `try`, `try_case`, `catch`, `raise`, `badmatch`, `case_end`, `if_end`, `build_stacktrace` | catch tags as erts expects; an exception from a BIF is delivered to the handler's address through the entry switch |
 | `put_map_*`, `get_map_elements`, `has_map_fields`, `is_map` | calls to erts's map routines |
 | `bs_*`, `bs_match`, `bs_create_bin`, `bs_start_match*` | calls to erts's binary routines (`erl_bits.c`); no inline matching in the first version |
-| `send`, `loop_rec`, `remove_message`, `wait`, `wait_timeout`, `recv_marker_*` | through erts (a return to the scheduler in Mode A; a call into `beamrt.c` in Mode B) |
+| `send`, `loop_rec`, `remove_message`, `wait`, `wait_timeout`, `recv_marker_*` | through erts: a trap to the emulator, which schedules, or a resume stub that is called again when the message arrives or the timer fires |
 | `line`, `executable_line`, `debug_line` | feed the line table in `data.c`; no code |
 | `trace`, `breakpoint`, `i_*` specific instructions | not in the file; tracing and breakpoints on lowered code are refused (see "Limits") |
 
@@ -188,12 +194,8 @@ CI would add a `beambc` job beside `ocamlbc` that installs the pinned OTP.
 
 ## Milestones
 
-- **M0, spike (decides Mode A or B).** Build the pinned erts with `--disable-jit`, with the host compiler and then
-  with nfcc (CoreCLR's GC and Lua were built that way before, `realworld.md`; erts has not been tried). Questions:
-  can a hand-written native function be entered from `process_main` and leave through the emulator; do code pointers
-  that do not lie in an erts-loaded code area survive `erts_lookup_function_info` and stack traces; can a module be
-  registered without the erts loader, as the preloaded ones are; what boots the program (Start-up above); do the
-  term and process layouts that `beambc` needs come from public headers. Output: a short appendix to this note.
+- **M0, spike. Run; results below.** Still open from it: building erts with nfcc (the toolchain is not built in the
+  session that ran M0), the boot of a standalone program, and the interactions listed under "Not checked".
 - **M1, reader.** `tools/beambc` chunk reader, compact-term decoder, generic opcode table generated from the pinned
   OTP's `genop.tab`, `--dump`; test 1 above.
 - **M2, sequential subset.** `call`/`return`, moves, tests, `select_val`, small-integer arithmetic, tuples, lists,
@@ -205,6 +207,43 @@ CI would add a `beambc` job beside `ocamlbc` that installs the pinned OTP.
   `ImpT`, `io` working; test 7.
 - **M6, Elixir.** Test 8.
 
+## M0 results
+
+Setup, as run by hand (`tools/beambc/spike/`): OTP-29.2 cloned shallow from `erlang/otp`, `./otp_build autoconf`,
+`./configure --disable-jit --without-ssl --without-termcap --without-javac --without-odbc --without-wx`, `make -j4`;
+the full build stops in the `debugger` application (warnings as errors on `wx_object`), so `make -k` and `make -k
+install` give `erl` and `erlc`; `erlang:system_info(emu_flavor)` is `emu`. Then `otp-29.2-probe.patch` (one object in
+the emulator's Makefile, two `erts_debug` BIFs) and `beambc_probe.c` added to `erts/emulator/beam/`, `make emulator`,
+and the new `beam.smp` copied into the install. `probe.erl` and `probe2.erl` are the tests, run with `erl -noshell`.
+This is a record of what was done, not a script that has been run end to end.
+
+| Question | Result |
+| --- | --- |
+| Can lowered code be entered from the emulator and leave through it? | Yes. Patching a loaded function's first two words to `call_bif` and a function pointer works for local and remote callers. Native `fib(22)` returns 17711, as the emulated one. |
+| Tail call out of lowered code | Yes: `freason = TRAP`, `c_p->i = <emulated function>`. `tail(5)` returns 1005. |
+| Exceptions from lowered code | Yes: `freason = BADARG` gives an `error:badarg` whose stack trace starts with the patched function, then its callers. |
+| Call into emulated code and resume in lowered code | Yes. A 2-word frame `[CP/NIL][y0]` on `c_p->stop`, the return address a resume stub inside the function's old body. `call(7)` returns 1014. |
+| GC while a lowered frame is on the stack | Yes. 50 forced collections in the callee, the saved list (300 elements) intact in `y0` when the lowered code resumed. |
+| Stack traces through a resume stub | Yes. An error in the callee shows `[{probe,crash,1},{probe,callerr,1},...]`: erts finds the function from the stub's address, because it lies in the module's registered range. |
+| Pre-emption of a lowered loop | Yes. The loop charges one reduction per iteration and, when `c_p->fcalls <= 0`, stores its state in `x0` and traps to its own resume stub. A 3,000,000-iteration loop gave a second process 751 turns on one scheduler (3,000,000 / 4,000 is 750). |
+| Reduction counts | The emulator charges one reduction per call and one per return: emulated `fib(22)` was 114,602 reductions, the probe's native one 57,319 at one per call. Lowered code that must match `process_info(reductions)` and scheduling charges two. |
+| Room in loaded code | Not enough in general. The loader pads only functions that may become NIFs (`needs_nif_padding` in `emu/predicates.tab`: a BIF, or any function in a module that references `erlang:load_nif/2` and has no `-nifs()` that excludes it). In 1,020 functions of ten stdlib modules, 1 has fewer than 2 words (too small for the entry), 56 fewer than 5, 219 fewer than 9 (the probe's one entry plus one stub). So the loader needs a patch that pads every lowered function with 2 words plus 5 per return address. The probe used functions that were big enough, and a never-called `erlang:load_nif/2` in its modules. |
+| Can the glue be a separate shared object? | No. `beam.smp` exports 290 dynamic symbols, none of the internals (`erts_garbage_collect`, `erts_lookup_function_info`...). The glue links into erts. |
+
+Not checked, and the next things to look at:
+
+- erts built with nfcc/cproc. Only the host compiler built it; whether cproc takes erts's translation units (`beam_emu.c`
+  uses computed goto) is unknown. With this design only the glue and the lowered code must go through Path B; erts
+  itself can stay on the host compiler.
+- Tracing and breakpoints: `erlang:trace_pattern` writes into the first code word, which the patch has taken. Lowered
+  functions are expected to be refused for tracing.
+- Code upgrade and purge of a patched module; `-on_load`; modules loaded after start-up.
+- Access to literals and atoms from lowered code: planned through per-module tables filled when the code is attached
+  (`code_hdr->literal_area`, atoms by `erts_atom_put`), not tried.
+- Binary matching, maps, funs, floats and big integers: none of the probe touched them.
+- The JIT build, whose NIF trampoline and code layout differ. This design is for the interpreter build.
+- The boot of a standalone program (Start-up).
+
 ## Limits (expected)
 
 - **Closed world.** No hot code loading, no `code:load_file` of modules outside the program, no `-on_load` that loads
@@ -212,7 +251,7 @@ CI would add a `beambc` job beside `ocamlbc` that installs the pinned OTP.
 - **One OTP release.** The opcode set, term layouts and erts internals are those of one pinned release; anything else
   is refused, as `ocamlbc` refuses a bytecode with another magic number.
 - **No tracing or breakpoints on lowered code.** `erlang:trace`, `dbg`, call-count and breakpoint instructions do not
-  see lowered functions (Mode B), or only see the interpreted ones (Mode A).
+  see lowered functions: the patch takes the first code word that tracing writes to (unchecked).
 - **Binaries are not inlined at first.** `bs_*` calls into erts, so binary-heavy code gets little from lowering.
 - **Speed.** Not measured. The code keeps BEAM's calling convention (`x` registers in memory), so the first version
   is expected to be near the interpreter, not near BeamAsm; gains would come from known callees, register-resident
