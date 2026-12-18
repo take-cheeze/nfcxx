@@ -1137,6 +1137,23 @@ for src in tests/pathb-borrow/function_lambda/*.cpp; do
   echo "ok   $src (std::function from a lambda, make_shared)"
   pass=$((pass + 1))
 done
+# Virtual calls (docs/notes/pathb-borrowck.md, "Virtual calls"): indirect/*.cpp, lowered C++ checked as the gate checks it (// EXIT:
+# the exit status, // DIAG: a line of the output). The accepted ones call a virtual function of a closed class (an anonymous
+# namespace) or on a local object; the refused ones are open classes, objects whose class is not known, function pointers, a join
+# of overrides with different effects, and multiple inheritance.
+for src in tests/pathb-borrow/indirect/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (virtual calls)"
+  pass=$((pass + 1))
+done
 # Header reads (tests/pathb-borrow/header, "Header reads") run in the same two loops: a (header T) argument (size, empty, capacity of a
 # container) beside a live element reference or iterator is accepted, every call that may reallocate still conflicts, and so does a header
 # read while the container itself is borrowed; form_header*.ir are the contract form accepted, and a non-struct (header int) rejected,

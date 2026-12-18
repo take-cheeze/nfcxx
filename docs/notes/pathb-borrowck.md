@@ -2835,6 +2835,63 @@ through EDG's `try` protocol ("try and catch"), not through cleanup edges of its
 `rref-arg` does not mean that an ordinary C++ moved-from value is dead. C++ destructors end objects
 only as described in "C++ destructors"; placement new and storage reuse by the program are refused.
 
+### Virtual calls
+
+The front end lowers `p->f(x)` to a load of the object's vtable pointer, a load of a slot of the table and a call through the
+register that holds the result, which has no direct function symbol. The vtables and type_infos of the module are globals with
+initializers (`_ZTV...`, `_ZTI...`), so the functions such a call may reach are known when the class of the object is. The
+checker resolves a call before it checks any function (`Devirtualizer`, a rewrite of the callee symbol; every later rule sees a
+direct call), in two cases:
+
+- **A local object of known class.** The object pointer is the address of a local variable of class `D`, or a load of a pointer
+  variable that is stored exactly once, with such an address, and is used only by loads and that store (its address is never
+  taken, so nothing can rebind it). Nothing may be able to rewrite the object's vtable pointer either: the object's storage is named
+  only by the declaration, as a method's receiver, by a read of its vptr, by the store of its own class's vtable (an inlined
+  constructor), by a field access at an offset of 8 or more, and as the value stored into that pointer variable (directly or
+  through a cast); every pointer loaded from the variable is only a receiver or a vptr read. A punned store through `&a` or through
+  the pointer (`*reinterpret_cast<void **>(&a) = ...`), a copy or a projection at offset 0 leaves the call refused
+  (`local_vptr_punned_refused.cpp`, `local_vptr_punned_ptr_refused.cpp`). A receiver may still be a method that does the same to
+  `this`; that is not tracked. The dynamic type of a local variable is its declared class, so the call is the direct call of
+  `D`'s vtable entry. `Animal &a = dog; a.speak(1)` is accepted when the class is open; a pointer assigned in two places
+  (`p = &b; if (c) p = &d;`) is not known and the call is refused (`local_object_ok.cpp`, `local_rebound_refused.cpp`).
+- **A class of an anonymous namespace** (a component of its mangled name other than the last, the class's own, is the anonymous
+  namespace's `_GLOBAL__N_...`; the text inside an identifier, a template argument or a substitution does not count,
+  `not_anonymous_name_refused.cpp`). No other translation unit can name it, so
+  it cannot be derived from there: the classes derived from it in this module, read from the type_info graph
+  (`__si_class_type_info` base pointers), are all there are, and the call reaches one entry of their vtables. A class that has
+  no vtable here has no objects. A pure virtual entry (`__cxa_pure_virtual`) terminates and is left out. One remaining function is
+  a direct call; several are one call of `__vcall:CLASS:SLOT` whose summary is the **join** of theirs. An open class (external
+  linkage, not `final`) is never resolved this way: another translation unit may derive from it. (`final` classes and methods were
+  already direct calls: the front end devirtualizes them.)
+
+Only single inheritance is resolved: the classes involved (the static class in both cases, every class derived from it, a dynamic class)
+must have a type_info of kind `__class_type_info` or `__si_class_type_info`, so every object's vtable pointer points 16 bytes
+into its class's table and a slot is at the same offset in every table. A virtual base or multiple inheritance anywhere in the
+derived set refuses (`anon_multiple_inheritance_refused.cpp`; a static class with a virtual base, `anon_virtual_base_refused.cpp`: its table has a vbase-offset word before the slots). A vtable defined here whose type_info is not defined here also
+refuses (the derived classes could not be listed).
+
+The join (`BorrowCallEffects#join_entries`) is deliberately narrow. Every candidate must have a summary (declared, or inferred:
+`SummaryInference` visits the candidates before the caller), and the summaries must be equal as data except for these: the
+receiver (argument 0) is a struct of its own class, the largest one is used (the others start at the same address); the mode of an
+argument may be `addr`, `read` or `write` and the strongest wins; `may-throw`, `noreturn` and `open` join as or, and, or. Anything
+else differing (a result that borrows from an argument in one override and is null in another, a kept pointer, `into`, `held`)
+leaves the call refused, so an override cannot hide a dangling pointer behind a harmless sibling
+(`anon_alias_differs_refused.cpp`; with one override the same program is the direct call and its dangling read is an
+error, `anon_single_alias_error.cpp`). A virtual destructor is a virtual call (`anon_virtual_dtor_ok.cpp`).
+
+Not resolved, and left refused: a call through a function pointer (a parameter, a member or a table: a data pointer can be cast to
+one, so a function pointer field is not plain, `fnptr_field_refused.cpp`), through `std::function`, through a pointer to member
+function, on a class of external linkage whose object is not a local (`open_class_param_refused.cpp`: `Callable::arity` and
+`Handle`'s destructor in `nfcpoly.hpp`, the bulk of the first-party refusals of this kind), and on an object reached through a
+reference parameter or a field. These need a contract for what every override in every translation unit may do, not a summary of
+the ones this module has.
+
+The census's largest group of these refusals, `Callable::min_arity` calling the virtual `arity()` in each `FnCallable<...>` of
+`nfcpoly.hpp` (the largest group among the first-party refusals of this kind; 12 more functions of `nfcpoly_sql.cpp` verify once it is resolved), was a class that
+nothing derives from: it is now `final`, which the front end devirtualizes. Marking a leaf class `final` is the source-level fix
+for a virtual call on an open class. `tests/pathb-borrow/indirect/ir/*.ir` are frozen lowerings of five fixtures, so that the
+bc2cpp world (`tests/bc2cpp/run_pathb_borrowck.sh`) runs the resolution compiled as well.
+
 ### Refusals on first-party code
 
 Two censuses of first-party C++ files (checked with `--emitted-only --infer-summaries --infer-loan-ends` and every
@@ -2849,7 +2906,7 @@ given where they differ, and "now" says what the checker does after the changes 
 | `memory call arguments require known local provenance` | 9 | Three patterns. A null pointer passed to a parameter whose inferred mode is `read` (`Engine::Impl::Impl()`: `build::default_driver(__FILE__)` leaves `compiled_in = nullptr`, which the body guards with `compiled_in && ...`; a summary has no mode for "read if not null"). A pointer read from a by-value aggregate parameter (`SqlCache::get/put/erase(std::string_view)`, the comparison and iterator functors of `std::sort`): it points into the caller's memory, which no place names, and calling it external would let the shallow `(byval T)` check at the caller pass a dangling view that the body then reads, so the parameter would need `byval-deep` and a pointer class of its own; left refused. A table of structs holding string literals indexed at run time (`jit::api`'s `entries[]`, and `FnCtx::sra_word`'s range-for over a braced list, whose backing array EDG's lowering ends before the loop). The rest are libstdc++ algorithm instances over by-value iterators (`__relocate_a_1`, `__do_uninit_copy`, the heap functions): library contracts. |
 | `owned returned alias requires a borrowed source` | 4 | `begin()` and `end()` on a by-value `std::initializer_list` parameter, in libstdc++'s `vector(initializer_list)`, `vector::operator=(initializer_list)` and `map(initializer_list)` bodies (first-party code reaches them through `std::vector<T> v = {...}`). The register held the address of the callee's own copy of the list, which the implicit loan of an owned source did not recognize (`cast_place`). Fixed: it names the synthetic slot, so the pointer is borrowed from the copy; a pointer to the list's backing array that the function returns is refused (see "std::initializer_list"). The constructors then stop at the next missing contract (`std::copy`, `uninitialized_copy` over pointers). |
 | `return with unknown pointer provenance` | 2 | `std::__niter_base` and `char_traits::copy` instances: a pointer loaded from a by-value iterator aggregate has no provenance. Not first-party code. |
-| `contracted calls require direct function symbols` | 3 | A call through a function pointer or `std::function` (`jit::release`'s table, `ProfCall`'s destructor, `arg_error`): no contract can name the callee. Left refused. |
+| `contracted calls require direct function symbols` | 3 | A call through a function pointer or `std::function` (`jit::release`'s table, `ProfCall`'s destructor, `arg_error`): no contract can name the callee. Left refused. A virtual call is resolved when its class is closed or its object is a local ("Virtual calls"); the rest of the census's refusals of this kind are virtual calls on open classes. |
 | `into effects require one known local place` | first census: 18 | A struct holding a `nfcast::Value` (external union pointer) failed to form its move constructor's `into` effects (fixed in the first round, see "External fields"); `std::construct_at` and `__copy_move` instances over such types construct into a vector's own memory, which no `into` effect names: left refused. |
 
 #### Third round: small functions with no summary
