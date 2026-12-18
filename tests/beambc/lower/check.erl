@@ -31,6 +31,7 @@ calls() ->
      {pf, [[1, 2, 3], #{1 => 9, 2 => 1, 3 => 1}, []]}, {pf, [[1, 2, 3], #{1 => 1, 2 => 1, 3 => 1}, [a, b, c, d, e]]},
      {pf, [[1, 2, 3, 4, 5], #{1 => 1, 2 => 1, 3 => 9, 4 => 1, 5 => 1}, []]}, {pf, [[1, 2], #{1 => 1, 2 => 1}, []]},
      {u0, [fun() -> ok end]}, {u0, [fun() -> error(x) end]}, {u1, [fun() -> error(boom) end]}, {u1, [fun() -> 3 end]}, {u2, [fun() -> throw(t) end]}, {u2, [fun() -> error(e) end]},
+     {q1, [fun(X) -> X end, 1]}, {q1, [fun(X) -> X end, 2]}, {q1, [fun() -> ok end, 0]}, {q1, [a, 1]}, {q1, [fun(_, _) -> ok end, 2]},
      %% errors: the class and the reason must match
      {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}, {n1, [[a | b]]}, {n1, [x]}, {f2, [notfun, 1]}, {f2, [fun(A, B) -> A + B end, 1]}].
 

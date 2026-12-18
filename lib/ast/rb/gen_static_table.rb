@@ -4,6 +4,7 @@
 # nfcast-rb's static table (nfcast_rb_static.hpp): an NFCAST_RB_STATIC_FN line for each function and an
 # NFCAST_RB_STATIC_OBJ line for each object a C header declares under a name prefix, sorted by name. Variadic functions
 # are left out (a module does not call them: the lowering passes argument vectors).
+# So are PREFIXrc_*: only a counting runtime (MRBBC_RC, MRBBC_RC_VERIFY) defines them, and no module calls them.
 #
 #   ruby lib/ast/rb/gen_static_table.rb OUT.inc PREFIX HEADER...      (e.g. mrbbc_ tests/mrbbc/runtime/mrbrt.h)
 out, prefix, *headers = ARGV
@@ -23,7 +24,7 @@ headers.each do |h|
     head, paren, rest = decl.partition('(')
     if !paren.empty? && (m = head.match(/\b(#{prefix}\w+)\s*\z/))
       # a function: its name right before the first parenthesis (a function-pointer parameter comes after it)
-      fns[m[1]] = true unless rest.include?('...')
+      fns[m[1]] = true unless rest.include?('...') || m[1].start_with?("#{prefix}rc_")
     elsif paren.empty? && decl.start_with?('extern')
       decl.scan(/\b(#{prefix}\w+)\s*(?:\[[^\]]*\])?\s*(?:,|\z)/) { |(name)| objs[name] = true }
     end

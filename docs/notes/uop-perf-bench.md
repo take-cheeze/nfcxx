@@ -33,6 +33,23 @@ interpreter result (see below), so its reference is the C backend.
 | matmul | 512 | 8008.6 | 80.4 | 1.059 | 354.8 | refused (RESHAPE) |
 | matmul | 1024 | skipped | 831.1 | 4.856 | 376.1 | refused (RESHAPE) |
 
+## After the row-wise reduction order (x86-64 container, 4 cores, gcc 13; the C backend column only)
+
+The C renderer now puts a reduction's loops outside the output's innermost dimension when that has 8 or more elements
+(`docs/notes/uop.md`, "Materialization"), so a matmul's loop reads B and writes C along rows and gcc vectorizes it. Same program
+as above (`np` matmul of two float32 `n x n` placeholders, `Backend::C`, median of 3 calls after one to compile, the feed and
+result conversions inside the call), same checksum of the result before and after:
+
+| n | before | after |
+|---|---|---|
+| 256 | 24.1 ms | 6.4 ms |
+| 512 | 173.8 ms | 34.8 ms |
+| 1024 | 4559 ms | 240 to 320 ms |
+
+The 1024 case is 14 to 19 times faster and the kernel itself (a C experiment of the same loops) takes about 170 to 190 ms of that; a
+copy of the loops that blocks 4 rows or 256 columns, or `-mavx2`, moved it by -20 to +40% in either direction, so they are not done.
+Onnxruntime is still about 50 times faster (it blocks, packs and uses FMA, which the bit-exact C does not).
+
 ## Correctness against the interpreter
 
 - **C backend:** bit-exact for every case.

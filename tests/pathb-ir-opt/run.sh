@@ -276,4 +276,52 @@ for f in helper.ir unroll.ir kernel_roots.ir slot_arg.ir unswitch.ir tiers.ir; d
      diff <(grep -E 'inlined|refused|unswitched|kept' "$out/dev1.err") <(grep -E 'inlined|refused|unswitched|kept' "$out/dev3.err") >/dev/null; then
     echo "forked device passes $f: ok"; else echo "forked device passes $f: FAIL"; fail=1; fi
 done
+# A policy per call (--inline-policy, docs/notes/pathb-ir-passes.md, "A policy per call"): the caps stop deciding, the policy does.
+# tiers.ir has "first" calling a 100-op callee and "second" a 25-op one. never keeps both calls, always inlines both; a hard limit
+# (--policy-max-growth) stops the second after the first has grown the module; --inline-trace prints each decision and
+# --inline-decisions replaces one; a network file decides from the features (inline iff the callee costs under about 60).
+opt() { "${RUBY:-ruby}" "$root/scripts/pathb-ir-opt.rb" "$@"; }
+opt --inline --inline-policy=never tiers.ir > "$out/pol_never.ir" || fail=1
+opt --inline --inline-policy=always tiers.ir > "$out/pol_always.ir" || fail=1
+if grep -q '(call int &"big"' "$out/pol_never.ir" && grep -q '(call int &"mid"' "$out/pol_never.ir" \
+   && ! grep -q '(call int &"big"' "$out/pol_always.ir" && ! grep -q '(call int &"mid"' "$out/pol_always.ir"; then
+  echo "policy never/always: ok"; else echo "policy never/always: FAIL"; fail=1; fi
+opt --inline --inline-policy=always --policy-max-growth=1.05 tiers.ir > "$out/pol_cap.ir" || fail=1
+if ! grep -q '(call int &"big"' "$out/pol_cap.ir" && grep -q '(call int &"mid"' "$out/pol_cap.ir"; then
+  echo "policy hard growth limit: ok"; else echo "policy hard growth limit: FAIL"; fail=1; fi
+opt --inline --inline-policy=always --inline-trace tiers.ir 2> "$out/pol_trace.txt" > /dev/null || fail=1
+if [ "$(grep -c '^inline-trace' "$out/pol_trace.txt")" = 2 ] && grep -q $'^inline-trace\t0:first>big#1\t1\t' "$out/pol_trace.txt" \
+   && [ "$(head -1 "$out/pol_trace.txt" | cut -f4 | tr ',' '\n' | wc -l)" = 11 ]; then
+  echo "policy trace: ok"; else echo "policy trace: FAIL"; fail=1; fi
+printf '0:second>mid#1\t0\n' > "$out/force.txt"
+opt --inline --inline-policy=always --inline-decisions="$out/force.txt" tiers.ir > "$out/pol_force.ir" || fail=1
+if ! grep -q '(call int &"big"' "$out/pol_force.ir" && grep -q '(call int &"mid"' "$out/pol_force.ir"; then
+  echo "policy decisions file: ok"; else echo "policy decisions file: FAIL"; fail=1; fi
+# a network: hidden unit 0 is tanh(19.69 - 40 x0) with x0 the callee's log-scaled cost (0.39 for the 25-op callee, 0.55 for the 100-op
+# one); inline iff w2 . h + b2 favours it
+ruby -e 'z = ->(n) { Array.new(n, 0).join(" ") }
+  puts "11 2 2"
+  puts ([-40] + Array.new(10, 0)).join(" ") + " " + z[11]            # w1: row 0 reads x0, row 1 nothing
+  puts "19.69 0"                                                      # b1
+  puts "-10 0  10 0"                                                  # w2: action 0 (keep) -10 h0, action 1 (inline) +10 h0
+  puts "0 0"' > "$out/net.txt"
+opt --inline --inline-policy="$out/net.txt" tiers.ir > "$out/pol_net.ir" || fail=1
+if ! grep -q '(call int &"mid"' "$out/pol_net.ir" && grep -q '(call int &"big"' "$out/pol_net.ir"; then
+  echo "policy network: ok"; else echo "policy network: FAIL"; fail=1; fi
+# the default heuristic's own decisions, traced: both callees are refused at the first tier, the 25-op one is taken at the second
+opt --inline --inline-trace tiers.ir 2> "$out/cap_trace.txt" > "$out/cap_out.ir" || fail=1
+if diff -q <(opt --inline tiers.ir) "$out/cap_out.ir" > /dev/null && cut -f2,3 "$out/cap_trace.txt" | grep -qx $'cap40:0:second>mid#1\t1' \
+   && cut -f2,3 "$out/cap_trace.txt" | grep -qx $'cap16:0:second>mid#1\t0'; then
+  echo "default heuristic trace: ok"; else echo "default heuristic trace: FAIL"; fail=1; fi
+# the same answers and the same trace on mruby (when its test build is there: scripts/setup-mruby.sh)
+mrb=${MRB:-$root/build/mruby-tool/bin/mruby}
+if [ -x "$mrb" ]; then
+  "$mrb" "$root/scripts/pathb-ir-opt.rb" --inline --inline-policy="$out/net.txt" --inline-trace tiers.ir > "$out/pol_net_mrb.ir" 2> "$out/pol_net_mrb.txt" || fail=1
+  opt --inline --inline-policy="$out/net.txt" --inline-trace tiers.ir > /dev/null 2> "$out/pol_net_rb.txt"
+  if cmp -s "$out/pol_net.ir" "$out/pol_net_mrb.ir" && cmp -s "$out/pol_net_rb.txt" "$out/pol_net_mrb.txt"; then
+    echo "policy on mruby: ok"; else echo "policy on mruby: FAIL"; fail=1; fi
+else
+  echo "policy on mruby: SKIP (no $mrb)"
+fi
+
 exit $fail

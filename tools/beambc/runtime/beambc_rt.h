@@ -39,6 +39,7 @@ typedef struct {
     BeamInstr **stub_addrs;   /* filled in by bc_attach: the address of each stub's call_bif word */
     unsigned char *attached;  /* set by bc_attach: callers in the module may call the function directly */
     const ErtsCodeMFA **mfa;  /* set by bc_attach: the function's own MFA, for errors raised in a directly called callee */
+    Eterm atom;               /* the name as an atom, interned on the first question of bc_min_words */
 } BcFunc;
 
 /* How deep direct C calls between lowered functions nest before a call goes through the emulator again (which returns to
@@ -53,7 +54,7 @@ typedef struct {
     unsigned ncatches; const BcCatch *catches;    Eterm *catch_tags;   /* catch_tags[i]: the catch tag of handler i, made by bc_attach */
     unsigned nlits;    const BcLit *lits;         Eterm *lit;   /* the literals, decoded by bc_attach into a literal area of their own */
     unsigned nlocals;  const BcLocal *locals;         ErtsCodePtr *loc;
-    unsigned nfuncs;   BcFunc *funcs;
+    unsigned nfuncs;   BcFunc *funcs;   Eterm atom;   /* the module's name, as for BcFunc */
 } BcModule;
 
 /* generated: the table of all lowered modules, ending in NULL */
@@ -146,6 +147,31 @@ static ERTS_INLINE void bc_sort_pairs(const Eterm *reg, const Eterm *E, Eterm *o
         ops[2 * j + 2] = k;
         ops[2 * j + 3] = v;
     }
+}
+
+/* Calls through the export table. A function whose first code word is call_bif (a BIF, or a function with lowered code attached) takes
+ * its arguments in the x registers and returns its value, so it can be called from C as the emulator's call_bif does, without the
+ * round trip through the emulator that a trap is. The C depth of such calls is kept in bc_tls_depth (the entry of a lowered function
+ * reads it), so mutual recursion across modules is bounded too; when it is used up, or the reductions are, the call is a trap. */
+extern BeamInstr bc_op_call_bif;
+extern __thread int bc_tls_depth;
+#define bc_native(A) (*(const BeamInstr *) (A) == bc_op_call_bif)
+
+static ERTS_INLINE Eterm bc_native_call(Process *c_p, Eterm *reg, ErtsCodePtr a, int depth)
+{
+    ErlHeapFragment *live_hf_end = c_p->mbuf;
+    const ErtsCodeMFA *mfa = erts_code_to_codemfa(a);
+    int saved = bc_tls_depth;
+    Eterm r;
+
+    c_p->current = mfa;
+    c_p->arity = 0;   /* as call_bif: a BIF that collects the calling process has no x registers to keep */
+    bc_tls_depth = depth;
+    r = ((ErtsBifFunc) ((const BeamInstr *) a)[1])(c_p, reg, a);
+    bc_tls_depth = saved;
+    if (ERTS_LIKELY(is_value(r)) && ERTS_UNLIKELY(ERTS_IS_GC_AFTER_BIF_DESIRED(c_p)))
+        r = erts_gc_after_bif_call_lhf(c_p, live_hf_end, r, reg, mfa->arity);
+    return r;
 }
 
 static ERTS_INLINE Eterm bc_dispatch_addr(Export *ep) { return (Eterm) ep->dispatch.addresses[erts_active_code_ix()]; }
