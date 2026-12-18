@@ -1167,6 +1167,7 @@ module MayFree
   @closure_plain = {}
   @closure_refs = {}
   @closure_layout = {}
+  @weak_attr = {}
 
   # The identifiers of a mangled name (the length-prefixed names); substitutions, literals and constructor/destructor markers are skipped.
   def self.tokens(name)
@@ -1504,7 +1505,8 @@ module MayFree
       return [!C_OK[n], []]
     end
     return [true, []] if n =~ /\A_Zn[wa]/ # operator new: the program may replace it
-    return [false, []] if n =~ /\A_ZSt(4moveI|7forwardI|9addressofI)/ # casts: no code runs
+    # The casts run no code. The three-argument std::move(first, last, out) is an algorithm (it move-assigns elements): only the cast signature matches.
+    return [false, []] if (n =~ /\A_ZSt4moveI.*EONSt16remove_reference/ && n !~ /ET0_T_/) || n =~ /\A_ZSt7forwardI.*EOT_R/ || n =~ /\A_ZSt9addressofI.*EPT_R/
     deps = []
     used = []
     s = n
@@ -1654,6 +1656,7 @@ module MayFree
     @lib_closures = {}
     @closure_plain = {}
     @closure_refs = {}
+    @weak_attr = {}
     @closure_layout = {}
     forms.each { |f| @closure_layout[f[1][1].to_s] = [f[2].to_i, f[3].to_i] if f.is_a?(Array) && f[0] == 'borrow-layout' && f[1].is_a?(Array) && f[1][1].is_a?(IRStr) && f[2].is_a?(String) && f[3].is_a?(String) }
     fn_forms = {}
@@ -1681,6 +1684,9 @@ module MayFree
       else
         fn_forms[n] = f
         @known[n] = true
+        # An explicit __attribute__((weak)) definition (the marker (weak attr); a COMDAT of an inline or template function is (weak)) is replaced at link time by
+        # a strong definition of another unit, which may free the object: it is may-free whatever its body says.
+        @weak_attr[n] = true if f.any? { |y| y.is_a?(Array) && y.length == 2 && y[0] == 'weak' && y[1] == 'attr' }
         calls = []
         walk(f, calls)
         graph[n] = calls.uniq
@@ -1729,7 +1735,7 @@ module MayFree
     callers = Hash.new { |h, k| h[k] = [] }
     work = []
     graph.each do |n, calls|
-      hit = false
+      hit = @weak_attr[n] ? true : false
       calls.each do |c|
         if c == :indirect
           hit = true

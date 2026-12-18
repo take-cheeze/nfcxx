@@ -2093,6 +2093,16 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
   destructor runs after the call, a class result) is an allocation or program code that the call graph never sees. The guard therefore accepts a local `std::function` only when its signature (`MayFree.stdfn_sig_plain?`, result
   included) has scalar, pointer and builtin-reference types only, and its closure has no class-reference parameter (`@closure_refs`); a scalar-to-scalar conversion is harmless
   and allowed. The same check applies to the call in the frame (`this_stdfn_sig_*_refused.cpp`, `this_stdfn_ret_conv*_refused.cpp`).
+- **Weak and interposable functions.** A first-party function defined with `__attribute__((weak))` (the front end's `(weak attr)` marker; a COMDAT copy of an inline function or a
+  template is plain `(weak)`) is replaced at link time by a strong definition of another unit, so its body here is not its definition: it is may-free whatever the body says
+  (`this_weak_helper_refused.cpp`; `this_inline_helper_ok.cpp` keeps the inline and template helpers analysed). An `alias`, an `ifunc` and a weak declaration have no body in the module and are refused by the
+  default for unknown callees. An ordinary external, non-inline function is assumed to be the definition the program links (the usual ODR and link model: no symbol interposition by a preload
+  or a second strong definition).
+- **`std::move` and friends.** Only the cast signatures (`move(T&&)`, `forward`, `addressof`) are treated as running no code: the three-argument `std::move(first, last, out)` algorithm move-assigns elements (freeing
+  buffers through `operator delete`) and goes through the ordinary rules (`this_move_algo_refused.cpp`).
+- **Signals and traps (assumed, not modeled).** A handler for an asynchronous signal, or for a trap that the frame's own code does not raise through a call, is assumed not to free objects that the
+  frame still uses. In particular floating-point traps (`feenableexcept` with a `SIGFPE` handler that deletes the object and masks the trap) would make plain float arithmetic, `sqrt` and division run program code;
+  that is not modeled (refusing float arithmetic in such a frame is not worth its cost). The calls that raise a signal explicitly (`raise`, `kill`, `abort`, `alarm`) and `signal`/`sigaction` are not on the C list.
 - **Two-range algorithms.** A closure with two class-reference parameters (`equal`, `mismatch`, `lexicographical_compare` with a predicate) is accepted only when both are the same class and
   the call spells at most one iterator type: matching each parameter against "some" element type in the name could accept a second range that converts. (`std::get`, `tie`, `optional`,
   `bitset`, `variant` and pointer-to-member closures are not on any list: `this_other_std_types_refused.cpp`.)
