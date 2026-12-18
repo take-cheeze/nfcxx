@@ -42,6 +42,22 @@ tmp=$(mktemp -d)
 # MRUSTC_NFCC_KEEP=1 keeps the intermediate files (the mir, the Path B IR, the QBE) for debugging.
 [ -n "${MRUSTC_NFCC_KEEP:-}" ] || trap 'rm -rf "$tmp"' EXIT
 
+cache_request() {
+  if [ -z "${NFCXX_MRUSTC_CACHE_SESSION:-}" ]; then
+    ruby --disable-gems scripts/mrustc-cache.rb "$@"
+    return
+  fi
+  # NUL framing preserves spaces, newlines and empty flag values.
+  local result
+  printf '%s\0' "$#" "${NFCXX_CACHE_LOG:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" "$@" >&6 || return 1
+  IFS= read -r result <&6 || return 1
+  if [ "$1" = probe ]; then
+    [ "$result" = hit ]
+  elif [ -n "$result" ]; then
+    printf '%s\n' "$result"
+  fi
+}
+
 cache_state=""
 if [ -n "${NFCXX_CACHE:-}" ]; then
   cache=$NFCXX_CACHE
@@ -53,7 +69,7 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
     export MRUSTC_AS MRUSTC_PARTIAL_LD
   fi
   cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$(command -v as)" "${extra[@]}")
-  cache_state=$(ruby --disable-gems scripts/mrustc-cache.rb lookup "${cache_args[@]}") || cache_state=""
+  cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
 fi
 
 compile_frontend() {
@@ -163,9 +179,9 @@ store_key=""
 if [ "$cache_state" != hit ]; then
   compile_frontend
   if [ "$cache_state" = frontend ]; then
-    cache_state=$(ruby --disable-gems scripts/mrustc-cache.rb lookup "${cache_args[@]}") || cache_state=""
+    cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
   elif [ -n "$cache_state" ] && [ -d "$cache/mrustc/mir" ] && [ -f "$tmp/mir-context" ] &&
-       ruby --disable-gems scripts/mrustc-cache.rb probe "$cache" "$tmp"; then
+       cache_request probe "$cache" "$tmp"; then
     if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
       echo "mrustc-mir hit $cache_state $src" >>"$NFCXX_CACHE_LOG" || true
     fi
@@ -206,7 +222,7 @@ fi
 # Both consumers only read these files. Wait for both before cleaning up,
 # even on a link failure, and preserve the linker's status.
 if [ -n "$store_key" ]; then
-  ruby --disable-gems scripts/mrustc-cache.rb "$store_key" "${cache_args[@]}" &
+  cache_request "$store_key" "${cache_args[@]}" &
   store_pid=$!
 fi
 link_status=0

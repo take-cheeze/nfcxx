@@ -295,6 +295,12 @@ again after each edit. Each line requests one build and prints `ok` or `failed`.
 Only run the output after `ok`. A failed build may leave the previous binary in
 place. End the session with Ctrl-D or close its input pipe.
 
+With `NFCXX_CACHE` set, the session starts one Ruby helper for object lookups,
+MIR probes and cache writes. The driver sends requests over a private Unix
+socket. The helper still hashes inputs on lookup and rechecks them before
+publishing an object. It exits with the session and restarts with the compiler
+parent when watched libraries change. Leave `NFCXX_CACHE` unset to skip it.
+
 The parent preloads the serialized Rust metadata for core, alloc and std once.
 When all their dependencies resolve to uniquely named crates in the watched
 directory, the parent binds the whole standard library graph before forking.

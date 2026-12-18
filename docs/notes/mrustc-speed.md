@@ -268,3 +268,13 @@ took a median 442 ms per edit with the previous object cache and 426 ms
 with early reuse of floating-point objects and the emission cache. This
 five-edit run also measured 452 ms with per-function machine-code reuse disabled.
 The workload checks outputs against rustc, including the floating-point bits.
+
+### Reusing the Ruby object cache helper
+
+Compared with `28bafe003`, keeping the helper alive reduced median warm
+build time from 54 to 44 ms over 15 paired rebuilds of an unchanged program
+that prints one line. Across 11 paired seed edits to `tests/mrustc/speed.rs`,
+the median fell from 499 to 474 ms. Both sessions used `-O`, separate cache
+directories and the same compiler and QBE. Each pair alternated build order
+and checked program output after timing. These local measurements include
+linking and exclude the first build. The edit timings overlap across runs.
