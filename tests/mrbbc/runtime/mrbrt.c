@@ -494,6 +494,33 @@ static void keep_alive(const void *p) { __asm__ volatile("" : : "g"(p) : "memory
 #error "MRBBC_POOL_GRAN other than 16 is for the conservative collector's pool"
 #endif
 
+/* the object's payload bytes, and the bytes it counts for the collection's threshold (MRBBC_NARROW_HDR: what its cell or
+ * block holds, plus the buffers a String, Array or Hash owns) */
+#if MRBBC_NARROW_HDR
+#define HDR_SIZE_SET(h, n) ((void)(h), (void)(n))
+static inline size_t hdr_payload(const GCHdr *h) {
+  unsigned b = hdr_block(h);
+  return (b != 0 ? b * POOL_G : ((const uint32_t *)(const void *)h)[-1]) - sizeof(GCHdr);
+}
+static inline size_t obj_live_bytes(const GCHdr *h) {
+  const void *p = h + 1;
+  size_t n = sizeof(GCHdr) + hdr_payload(h);
+  if (h->kind == GC_STR) {
+    const MStr *s = p;
+    if (s->p != s->inline_buf) n += s->cap;
+  } else if (h->kind == GC_ARY) {
+    n += (size_t)((const MAry *)p)->cap * sizeof(MV);
+  } else if (h->kind == GC_HASH) {
+    n += (size_t)((const MHash *)p)->cap * 2 * sizeof(MV);
+  }
+  return n;
+}
+#else
+#define HDR_SIZE_SET(h, n) ((h)->size = (uint32_t)(n))
+static inline size_t hdr_payload(const GCHdr *h) { return h->size; }
+static inline size_t obj_live_bytes(const GCHdr *h) { return sizeof(GCHdr) + h->size; }
+#endif
+
 /* Memory for the objects. Under the 4-byte layout on a 64-bit host (MRBBC_VALUE 4 on x86-64), a value holds a 32-bit
  * address, so the objects come from an arena mapped below 2 GB (MAP_32BIT), with free lists by size class; everywhere else
  * they come from malloc. gc_alloc and free_object call these. */
@@ -683,6 +710,9 @@ static PoolChunk *pool_chunk_of(uintptr_t p) {
   return i != 0 && p - pool_chunks[i - 1].base < POOL_CHUNK ? &pool_chunks[i - 1] : NULL;
 }
 
+/* the bytes of a malloc'd block before its cells or its header (MRBBC_NARROW_HDR, mrbrt_internal.h) */
+#define HDR_LEAD (MRBBC_NARROW_HDR ? 4u : 0u)
+
 static int pool_chunk_add(const char *chunk) {
   size_t i;
   if (pool_nchunks == pool_chunk_cap) {
@@ -701,12 +731,24 @@ static int pool_chunk_add(const char *chunk) {
 }
 #endif
 
+/* an object of its own from malloc (block 0): under MRBBC_NARROW_HDR its size is in the word before the header */
+static void *big_alloc(size_t n) {
+#if MRBBC_NARROW_HDR
+  uint32_t *m = malloc(n + HDR_LEAD);
+  if (m == NULL) return NULL;
+  *m = (uint32_t)n;
+  return m + 1;
+#else
+  return malloc(n);
+#endif
+}
+
 static void *raw_alloc(size_t n, unsigned *block) {
   size_t k, sz;
   void *p;
   if (n > POOL_SMALL) {
     *block = 0;
-    return malloc(n);
+    return big_alloc(n);
   }
   k = (n + POOL_G - 1) / POOL_G;
   sz = k * POOL_G;
@@ -729,11 +771,12 @@ static void *raw_alloc(size_t n, unsigned *block) {
         return p;
       }
     }
-    chunk = malloc(POOL_CHUNK);
+    chunk = malloc(POOL_CHUNK + HDR_LEAD);
     if (chunk == NULL) return NULL;
+    chunk += HDR_LEAD;
 #if MRBBC_GC_CONSERVATIVE
     if (!pool_chunk_add(chunk)) {
-      free(chunk);
+      free(chunk - HDR_LEAD);
       return NULL;
     }
 #endif
@@ -753,7 +796,7 @@ static void *raw_alloc(size_t n, unsigned *block) {
 }
 static void raw_free(void *p, unsigned block) {
   if (block == 0) {
-    free(p);
+    free((char *)p - HDR_LEAD);
     return;
   }
   *(void **)p = pool_free[block];
@@ -799,7 +842,7 @@ static void pool_rebuild(void) {
       gap = g;
     }
     if (!live && !current) {
-      free(base);
+      free(base - HDR_LEAD);
       continue;
     }
     if (gap < limit) pool_put(base + gap * POOL_G, limit - gap);
@@ -946,7 +989,7 @@ void mrbbc_flt_lit(MV *dst, MV *cell, long long bits) {
     memset(h, 0, sizeof(GCHdr));
     h->block = (uint16_t)block;
     h->kind = GC_FLT;
-    h->size = sizeof(double);
+    HDR_SIZE_SET(h, sizeof(double));
     h->marked = 1;
     h->stack = 1;
     memcpy(h + 1, &bits, sizeof(double));
@@ -6034,7 +6077,7 @@ void mrbbc_block_rec(MV *dst, void *rec, long id, const MV *self, MV *frame, MV 
   memset(h, 0, sizeof(GCHdr) + sizeof(Clo));
   h->kind = GC_CLO;
   h->marked = 1;
-  h->size = (uint32_t)sizeof(Clo);
+  HDR_SIZE_SET(h, sizeof(Clo));
   c->id = id;
   rc_set_item(&c->self, *self);
   c->frame = frame;
@@ -13996,10 +14039,12 @@ static MV str_part(const MStr *s, long off, long n) {
       owner->p = parent->p;
       owner->len = parent->len;
       HDR(owner)->multi = 0;
+#if !MRBBC_NARROW_HDR
       if (HDR(parent)->size >= parent->cap) {  /* (the buffer's bytes count for its owner now) */
         HDR(owner)->size += (uint32_t)parent->cap;
         HDR(parent)->size -= (uint32_t)parent->cap;
       }
+#endif
       parent->cap = 0;
       parent->ascii_len = (long)(uintptr_t)owner;
       HDR(parent)->multi = 1;
@@ -15333,12 +15378,12 @@ struct WiFind {
 static void wi_find_cb(GCHdr *h, void *ctx) {
   struct WiFind *f = ctx;
   const MV *v = (const MV *)(const void *)(h + 1);
-  if (f->v == NULL && h->kind == GC_VEC && v <= f->p && f->p < v + h->size / sizeof(MV)) f->v = v;
+  if (f->v == NULL && h->kind == GC_VEC && v <= f->p && f->p < v + hdr_payload(h) / sizeof(MV)) f->v = v;
 }
 static const void *wi_frame_owner(const void *owner, const MV *p) {
   struct WiFind f;
   if (owner != NULL && HDR(owner)->kind == GC_VEC && (const MV *)owner <= p &&
-      p < (const MV *)owner + HDR(owner)->size / sizeof(MV))
+      p < (const MV *)owner + hdr_payload(HDR(owner)) / sizeof(MV))
     return owner;
   f.p = p;
   f.v = NULL;
@@ -15479,7 +15524,7 @@ static void wi_record(WImg *w, WBuf *out, long k) {
       }
       case GC_VEC: {
         const MV *v = p;
-        size_t j, n = h->size / sizeof(MV);
+        size_t j, n = hdr_payload(h) / sizeof(MV);
         kind = WI_K_VEC;
         wb_uv(&b, (uint64_t)n);
         for (j = 0; j < n; j++) wi_value(w, &b, &v[j]);
@@ -16035,7 +16080,7 @@ static MV *ri_frame(RImg *r, void **owner) {
   *owner = v;
   if (v == NULL) return NULL;
   off = ri_uv(r);
-  if (off >= HDR(v)->size / sizeof(MV)) {
+  if (off >= hdr_payload(HDR(v)) / sizeof(MV)) {
     ri_fail(r, "a frame pointer out of its frame");
     *owner = NULL;
     return NULL;
@@ -25028,7 +25073,7 @@ void *mrbbc_pool_native_alloc(size_t n) {
   memset(h, 0, sizeof(GCHdr));
   h->block = (uint16_t)k;
   h->kind = GC_FLT;
-  h->size = (uint32_t)n;
+  HDR_SIZE_SET(h, n);
   h->marked = 1;
   h->stack = 1;
   set_insert(h + 1);
@@ -25080,7 +25125,7 @@ static __attribute__((noinline)) void gc_arena_add(const void *p) {
 static inline void *gc_link(GCHdr *h, uint8_t kind, size_t size, size_t need, unsigned block) {
   h->block = (uint16_t)block;
   h->kind = kind;
-  h->size = (uint32_t)size;
+  HDR_SIZE_SET(h, size);
 #if MRBBC_GC_WALK
   /* a cell of a chunk is found by the sweep's walk; a big object (block 0) is on big_objects, linked in its BigLink */
   if (block == 0) {
@@ -25147,6 +25192,10 @@ static __attribute__((noinline)) void *gc_alloc_slow(uint8_t kind, size_t size, 
   }
 #endif
   if (h == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+#if MRBBC_NARROW_HDR
+  /* the whole cell: the collector traverses a GC_VEC to the end of it */
+  if (zero && block != 0) need = block * POOL_G;
+#endif
   memset(h, 0, zero ? need : sizeof(GCHdr));
   return gc_link(h, kind, size, need, block);
 }
@@ -25215,7 +25264,11 @@ static void gc_grow(const void *p, size_t n) {
     h->listed = 1;
   }
 #else
+#if !MRBBC_NARROW_HDR
   HDR(p)->size += (uint32_t)n;
+#else
+  (void)p;
+#endif
 #endif
   gc_allocated += n;
 }
@@ -25253,7 +25306,7 @@ static void rc_verify(void) {
     h = HDR(rc_edges[i]);
     rc = hdr_rc(h);
     if (rc != HDR_RC_MAX && rc < j - i) {
-      fprintf(stderr, "RC undercount: kind %u size %u counted %u, heap edges %zu\n", (unsigned)h->kind, (unsigned)h->size, rc, j - i);
+      fprintf(stderr, "RC undercount: kind %u size %u counted %u, heap edges %zu\n", (unsigned)h->kind, (unsigned)hdr_payload(h), rc, j - i);
       abort();
     }
     i = j;
@@ -25389,7 +25442,7 @@ static void traverse(const void *p) {
     }
     case GC_VEC: {
       const MV *items = p;
-      size_t k, n = HDR(p)->size / sizeof(MV);
+      size_t k, n = hdr_payload(HDR(p)) / sizeof(MV);
       for (k = 0; k < n; k++) mark_value(&items[k]);
       break;
     }
@@ -25786,7 +25839,7 @@ static void sweep_one(GCHdr *h, void *ctx) {
   if (h->stack) return; /* a Float literal's box (mrbbc_flt_lit): never freed */
   if (h->marked) {
     h->marked = 0;
-    *live += sizeof(GCHdr) + h->size;
+    *live += obj_live_bytes(h);
   } else {
     if (h->kind < GC_KIND_LIMIT) kind_freed[h->kind]++;
     free_object(h);
@@ -25809,7 +25862,7 @@ static void sweep(void) {
     if (h->marked) {
       h->marked = 0;
 #endif
-      live += sizeof(GCHdr) + h->size;
+      live += obj_live_bytes(h);
       pp = &h->next;
     } else {
       *pp = h->next;
@@ -26296,7 +26349,7 @@ static int new_stack(MV *dst, const MV *cls, const MV *args, long n, void *cellp
   memset(h, 0, sizeof(GCHdr));
   h->kind = GC_OBJ;
   h->stack = 1;
-  h->size = (uint32_t)(sizeof(MObj) + (size_t)slots * sizeof(IvSlot));
+  HDR_SIZE_SET(h, sizeof(MObj) + (size_t)slots * sizeof(IvSlot));
   o->cls = c;
   o->iv = NULL;
   o->nslot = (unsigned char)slots;
