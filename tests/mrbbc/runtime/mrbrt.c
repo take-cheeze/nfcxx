@@ -26644,7 +26644,7 @@ static void pool_bit(PoolChunk *c, const void *p, int on) {
 }
 #endif
 
-#if MRBBC_GC_CONSERVATIVE
+#if MRBBC_GC_CONSERVATIVE || defined(MRBBC_RC_DEFERRED_PINS)
 static int set_has(const void *p) {
   size_t mask, i;
 #ifdef POOL_SMALL
@@ -27763,6 +27763,27 @@ static void rc_pin(const void *p) {
 }
 
 #if RC_DEFERRED_ON
+/* Whether p lies in the object heap. A heap frame's slot may still name a block record of a C frame that has returned,
+ * which a drain must not read. */
+static int rc_in_heap(const void *p) {
+#if MRBBC_GC_BITS
+  return set_has(p);
+#elif MRBBC_GC_WALK
+  const char *c = p;
+  const BigLink *b;
+  size_t i;
+  for (i = 0; i < pool_nchunks; i++)
+    if (c >= pool_chunks[i] && c < pool_chunks[i] + POOL_CHUNK) return 1;
+  for (b = big_objects; b != NULL; b = b->next)
+    if (c == (const char *)b + sizeof(BigLink) + sizeof(GCHdr)) return 1;
+  return 0;
+#else
+  const GCHdr *h;
+  for (h = all_objects; h != NULL; h = h->next)
+    if (p == (const void *)(h + 1)) return 1;
+  return 0;
+#endif
+}
 /* The heap frames (mrbbc_frame_alloc, the multi bit of a GC_VEC): their slots hold no counts, so while one lives (its owners
  * are counted) a drain pins what it holds. */
 static MV **rc_frames;
@@ -27800,7 +27821,10 @@ static void rc_pin_roots(void) {
     /* one with no count is either running (its record pins it and its slots, scan_frames) or garbage: its slots may name a C
      * frame's block record that is gone */
     if (hdr_rc(HDR(f)) == 0) continue;
-    for (k = 0; k < n; k++) mark_value(&f[k]);
+    for (k = 0; k < n; k++) {
+      const MRBBC_WORD w = f[k].w;
+      if ((w & 3) == 0 && w > MRBBC_W_TRUE && rc_in_heap((const void *)(uintptr_t)w)) mark_value(&f[k]);
+    }
   }
 #endif
   rc_pinning = 0;

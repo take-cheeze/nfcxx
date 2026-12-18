@@ -171,6 +171,9 @@ double mrbbc_crm_pow(double x, double y);
 #ifndef MRBBC_RC_DEFERRED
 #define MRBBC_RC_DEFERRED 0
 #endif
+#if MRBBC_RC_DEFERRED
+#define MRBBC_RC_DEFERRED_PINS 1  /* (set_has is built for the drains' pins) */
+#endif
 #if MRBBC_RC_COLLECT && !MRBBC_RC_DEFERRED
 /* a counted frame releases a register's old value after the call that replaced it: the trace may not free that first */
 #error "MRBBC_RC_COLLECT needs MRBBC_RC_DEFERRED"
