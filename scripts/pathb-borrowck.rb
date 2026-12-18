@@ -456,6 +456,7 @@ class BorrowCallEffects
     copy = dup
     entries = @entries.dup
     copy.entries = entries
+    copy.reset_virtual
     if form
       entries[name] = parse(form)[1]
     else
@@ -785,7 +786,108 @@ class BorrowCallEffects
   end
 
   def lookup(name)
-    @entries[name]
+    entry = @entries[name]
+    return entry if entry
+    return nil unless name.is_a?(String) && name.start_with?(VIRTUAL_PREFIX)
+    virtual_entry(name)
+  end
+
+  # The summary of a resolved virtual call (see Devirtualizer): the join of the summaries of every function the call may
+  # reach, or nil (the call is refused) when one has none or they differ in more than the join can state.
+  def virtual_entry(name)
+    @virtual ||= {}
+    @virtual[name] = join_entries(VIRTUAL_CALLS[name]) unless @virtual.key?(name)
+    @virtual[name]
+  end
+
+  def reset_virtual
+    @virtual = {}
+  end
+
+  VIRTUAL_JOIN_RANK = {'addr' => 0, 'read' => 1, 'write' => 2}.freeze
+
+  # Equal as data (IRStr and IRSym compare by content here).
+  def canon(x)
+    if x.is_a?(Hash)
+      '{' + x.keys.map { |k| k.to_s + '=' + canon(x[k]) }.join(',') + '}'
+    elsif x.is_a?(Array)
+      '[' + x.map { |y| canon(y) }.join(',') + ']'
+    elsif x.is_a?(IRStr)
+      '"' + x.to_s + '"'
+    elsif x.is_a?(IRSym)
+      x.sig + x.name
+    elsif x.nil?
+      'nil'
+    else
+      x.to_s
+    end
+  end
+
+  def struct_size(ty)
+    @layouts.field_type(ty, [])[:size]
+  rescue BorrowRefused, BadIR
+    nil
+  end
+
+  # The join of the summaries of the functions a virtual call may reach. Each must have a summary, and the summaries must
+  # state the same effects except that the receiver (argument 0) is a struct of its own class, and that an argument may be
+  # addressed, read or written (the strongest wins: a write of the largest receiver covers the others, which all start at
+  # the same address: a closed hierarchy of single inheritance). Any other difference is not joined.
+  def join_entries(names)
+    return nil unless names && !names.empty?
+    entries = []
+    names.each do |n|
+      e = @entries[n]
+      return nil unless e
+      entries << e
+    end
+    return entries[0] if entries.length == 1
+    n = entries[0][:args].length
+    return nil if n < 1
+    entries.each { |e| return nil unless e[:args].length == n }
+    rep = nil
+    rep_size = -1
+    entries.each do |e|
+      ty = e[:args][0][1]
+      return nil unless bh(ty) == 'struct'
+      size = struct_size(ty)
+      return nil unless size
+      if size > rep_size
+        rep = e
+        rep_size = size
+      end
+    end
+    args = []
+    n.times do |i|
+      modes = entries.map { |e| e[:args][i][0] }
+      mode = modes[0]
+      unless modes.all? { |m| m == mode }
+        return nil unless modes.all? { |m| VIRTUAL_JOIN_RANK.key?(m) }
+        modes.each { |m| mode = m if VIRTUAL_JOIN_RANK[m] > VIRTUAL_JOIN_RANK[mode] }
+      end
+      arg = rep[:args][i].dup
+      arg[0] = mode
+      if i > 0
+        entries.each { |e| return nil unless canon(e[:args][i].drop(1)) == canon(rep[:args][i].drop(1)) }
+      else
+        entries.each { |e| return nil unless canon(e[:args][0].drop(2)) == canon(rep[:args][0].drop(2)) }
+      end
+      args << arg
+    end
+    keys = {}
+    entries.each { |e| e.each_key { |k| keys[k] = true } }
+    shape = entries.map do |e|
+      c = {}
+      keys.each_key { |k| c[k] = e[k] unless k == :args || k == :throws || k == :noreturn || k == :open }
+      canon(c)
+    end
+    shape.each { |t| return nil unless t == shape[0] }
+    joined = rep.dup
+    joined[:args] = args
+    joined[:throws] = entries.any? { |e| e[:throws] }
+    joined[:noreturn] = entries.all? { |e| e[:noreturn] }
+    joined[:open] = entries.any? { |e| e[:open] }
+    joined
   end
 end
 
@@ -793,10 +895,22 @@ end
 READ_MODES = %w[read cstr span counted].freeze
 # The names of the module's (system) functions, set by main: a manipulator argument names one of them.
 SYSTEM_FUNCTIONS = {}
+# The resolved virtual calls of the module (Devirtualizer): the callee symbol that stands for one, VIRTUAL_PREFIX plus the
+# class and the slot, to the names of the functions the call may reach.
+VIRTUAL_CALLS = {}
+VIRTUAL_PREFIX = '__vcall:'.freeze
 # The trusted functions whose contract forwards a callable or constructor arguments to code of the program (`functor` and `forward`
 # modes of system_effects_instance): the functions of the program that only they reach (a lambda's operator(), a constructor of
 # the object make_shared builds) are checked, since the contract does not describe what that code does.
 SYSTEM_ENTER = {}
+# The functions whose range arguments (`sbyval` modes of system_effects_instance) must be tied to one object: name => the indices of
+# the by-value iterators. At the call each iterator's pointer must be an owned pointer under a loan of the same local or argument
+# object, else the call is refused (`range is not tied to one object`): begin() and end() of two vectors, or an end that is a pointer
+# of unknown provenance, name no range.
+SYSTEM_TIED = {}
+# The functions with an `ownpos` argument (system_effects_instance): name => the argument index of a position that must be exactly
+# begin() or end() of the call's own object (check_own_position).
+SYSTEM_OWNPOS = {}
 # The pointer an init call stored in an object, as the state keeps it (see apply_call_output): external memory for a
 # transfer, unknown for a load. Never a register's value.
 INIT_POINTER = 'unknown:init'.freeze
@@ -880,6 +994,54 @@ class LocalLifetime
       x.each { |y| defs.call(y) }
     end
     f.each { |x| defs.call(x) }
+    # The slots an iterator argument can be a temporary of: how often each slot is named in the function, and the callee of the call whose
+    # (sret T SLOT) argument writes it (exact_iterator_owner).
+    @slot_other = {}
+    @slot_writers = {}
+    slot_sym = lambda { |y| y.is_a?(IRSym) && y.sig == '$' ? y.name : nil }
+    @reg_slot = {}
+    @reg_mentions = {}
+    mentions = lambda do |x|
+      if x.is_a?(IRSym)
+        @slot_other[x.name] = (@slot_other[x.name] || 0) + 1 if x.sig == '$'
+      elsif x.is_a?(Array)
+        h = bh(x)
+        x.each { |y| @reg_mentions[y] = (@reg_mentions[y] || 0) + 1 if y.is_a?(String) && y.start_with?('%') }
+        # (let %R T (bitcast T2 $slot)): the slot's address in a register, which only the converting constructor of an iterator may use
+        # (std::vector's iterator to const_iterator): see the writer below.
+        if h == 'let' && x.length == 4 && bh(x[3]) == 'bitcast' && x[3].length == 3 && slot_sym.call(x[3][2]) && x[1].is_a?(String)
+          @reg_slot[x[1]] = slot_sym.call(x[3][2])
+          next
+        end
+        if h == 'call' && x.length == 5 && x[2].is_a?(IRSym) && x[2].sig == '&' && x[2].name.start_with?('_ZN9__gnu_cxx17__normal_iteratorI') &&
+           x[2].name.include?('EC1I') && slot_sym.call(x[3]) && x[4].is_a?(String) && @reg_slot[x[4]]
+          (@slot_writers[slot_sym.call(x[3])] ||= []) << ['conv', @reg_slot[x[4]], x[4]]
+          next
+        end
+        if (h == 'decl' || h == 'scope-end') && x.length >= 2 && slot_sym.call(x[1])
+          x.drop(2).each { |y| mentions.call(y) }
+          next
+        end
+        if h == 'copy' && x.length == 5 && slot_sym.call(x[2]) && slot_sym.call(x[3])
+          (@slot_writers[slot_sym.call(x[2])] ||= []) << ['copy', slot_sym.call(x[3])]
+          next
+        end
+        if h == 'byval' && x.length == 3 && slot_sym.call(x[2])
+          next
+        end
+        if h == 'sret' && x.length == 3 && slot_sym.call(x[2])
+          next
+        end
+        if h == 'call' && x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
+          x.drop(3).each do |arg|
+            next unless bh(arg) == 'sret' && arg.length == 3 && slot_sym.call(arg[2])
+            (@slot_writers[slot_sym.call(arg[2])] ||= []) << ['call', x[2].name]
+          end
+        end
+        x.each { |y| mentions.call(y) }
+      end
+    end
+    f.each { |x| mentions.call(x) }
     scan = lambda do |x|
       @symbols[x.name] = true if x.is_a?(IRSym) && x.sig == '$'
       return unless x.is_a?(Array)
@@ -3790,6 +3952,10 @@ class LocalLifetime
     ((summary[:alias] || []).map { |a| [a, false] } + summary[:into].map { |t| [t[:source], true] }).each do |a, raw|
       loaded[a.object_id] = loaded_values(resolved[a[:arg]], a[:offset], state, a[:exact], raw) if a[:loaded]
     end
+    tied = SYSTEM_TIED[x[2].name]
+    check_tied_range(resolved, tied, state, args) if tied
+    own = SYSTEM_OWNPOS[x[2].name]
+    check_own_position(resolved, own, state, args) if own
     summary[:uses].each { |a| use_held(resolved[a[:arg]], a[:offset], state) }
     positions = summary[:positions] || []
     # A position argument (a vector's iterator) names where the callee inserts or erases. The loans its pointers hold
@@ -4032,6 +4198,67 @@ class LocalLifetime
       next ['external'] if external_field?(root, at)
       held_values(root, at, state, raw) || owned_field(root) || ['unknown']
     end.map { |p| exact || p == INIT_POINTER ? p : moved(p) }.uniq.sort
+  end
+
+  # The owner place and loan of the pointer a by-value iterator argument holds: exactly one owned pointer that nothing moved (a pointer moved by
+  # arithmetic demotes its loan, see ranged/elem_lose, so begin() + k, ++it and the result of find() are not "exactly begin() or end()") and
+  # that no element source selected (vv[0].begin() is an element of the owner, not the owner). Raises the refusal MESSAGE otherwise.
+  # The library functions whose (sret T SLOT) calls write the slot (a temporary's name is reused by later statements), through plain whole-slot
+  # copies of it, when nothing else names the slot (no address taken, no other write: a named iterator that was incremented or assigned has
+  # more mentions). nil when any writer is not such a call.
+  def slot_origin_callees(slot, depth)
+    return nil if depth > 3 || (@slot_other[slot] || 0) > 0
+    writers = @slot_writers[slot]
+    return nil unless writers && !writers.empty?
+    out = []
+    writers.each do |w|
+      if w[0] == 'call'
+        out << w[1]
+      else
+        return nil if w[0] == 'conv' && @reg_mentions.fetch(w[2], 0) != 2
+        inner = slot_origin_callees(w[1], depth + 1)
+        return nil unless inner
+        out.concat(inner)
+      end
+    end
+    out
+  end
+
+  def exact_iterator_owner(r, state, message, role, arg)
+    # The argument must be a temporary of this very call: (byval T $tmp) where $tmp is named twice in the function, by the (sret T $tmp) of one
+    # call of a library begin() (cbegin, rbegin excluded) or end() and by this argument. A named iterator, one moved by `+`, `++` or the
+    # result of find() has other mentions or another writer.
+    place = bh(arg) == 'byval' && arg.length == 3 ? arg[2] : nil
+    callees = place.is_a?(IRSym) && place.sig == '$' ? slot_origin_callees(place.name, 0) : nil
+    raise BorrowRefused, message unless callees && !callees.empty? && callees.all? { |c| SYSTEM_FUNCTIONS.key?(c) }
+    kinds = callees.map do |c|
+      c.end_with?('5beginEv') || c.end_with?('6cbeginEv') ? 'begin' : c.end_with?('3endEv') || c.end_with?('4cendEv') ? 'end' : nil
+    end
+    raise BorrowRefused, message unless kinds.all? { |k| k && (role == 'any' || role == k) }
+    raise BorrowRefused, message unless r && r[2].length == 1 && !r[4]
+    values = state[pointer_key(r[2][0][1], r[2][0][2], 8)] || []
+    raise BorrowRefused, message unless values.length == 1
+    b = base_origin(values[0])
+    id = owned_loan(b)
+    raise BorrowRefused, message unless id && @loans[id] && @loans[id][0]
+    raise BorrowRefused, message if elem_tag(b)
+    [@loans[id][0], @loans[id][1]]
+  end
+
+  # The by-value iterators at INDICES of a call (first, last): exactly begin() and end() of one object, as temporaries of the call. An offset
+  # (begin() + k), a reversed pair, a named iterator or an end taken first names a range whose extent the checker does not know: refused.
+  def check_tied_range(resolved, indices, state, args)
+    message = 'range is not tied to one object'
+    owners = indices.each_with_index.map { |k, n| exact_iterator_owner(resolved[k], state, message, n == 0 ? 'begin' : 'end', args[k]) }
+    raise BorrowRefused, message unless owners.length == 2 && owners[0][0] == owners[1][0]
+  end
+
+  # The `ownpos` argument K of a call: exactly begin() or end() of the object argument 0 names, a temporary of the call.
+  def check_own_position(resolved, k, state, args)
+    message = "position is not the container's own begin() or end()"
+    owner = exact_iterator_owner(resolved[k], state, message, 'any', args[k])
+    object = resolved.find { |q| q[0] != 'init' }
+    raise BorrowRefused, message unless object && object[2].length == 1 && object[2][0][1] == owner[0]
   end
 
   # (uses K OFF): the pointers held at byte OFF of a call argument are used as values (compared), so they must not
@@ -4939,7 +5166,9 @@ class SummaryInference
     @functions.each do |name, f|
       @callees[name] = []
       collect = lambda do |x|
-        if x.is_a?(IRSym) && x.sig == '&' && @functions.key?(x.name)
+        if x.is_a?(IRSym) && x.sig == '&' && VIRTUAL_CALLS.key?(x.name)
+          VIRTUAL_CALLS[x.name].each { |c| @callees[name] << c if @functions.key?(c) && !@callees[name].include?(c) }
+        elsif x.is_a?(IRSym) && x.sig == '&' && @functions.key?(x.name)
           @callees[name] << x.name unless @callees[name].include?(x.name)
         elsif x.is_a?(Array)
           x.each { |y| collect.call(y) }
@@ -5513,6 +5742,58 @@ def system_effects_closure(layouts, name, depth = 0)
   true
 end
 
+# Whether the struct is a std::unique_ptr whose only data is its one pointer, by the module's (borrow-layout ...) forms (the chain of
+# single-field bases down to the pointer: a deleter with state would add a second field): a unique_ptr gets its pointer only from the
+# contracts of its constructor from a pointer, reset and release, which take external memory, so a copy (a move) of one holds no local
+# address, and an empty deleter holds none either.
+def system_effects_unique_ptr?(layouts, name)
+  return false unless name.start_with?('_ZSt10unique_ptrI')
+  cur = name
+  8.times do
+    fields = layouts[cur]
+    return false unless fields && fields.length == 1
+    f = unconst(fields[0])
+    return true if bh(f) == 'ptr'
+    cur = system_effects_struct(f)
+    return false unless cur
+  end
+  false
+end
+
+# The Itanium letters of the builtin arithmetic types the algorithms accept: bool, char, signed/unsigned char, short, unsigned short, int,
+# unsigned, long, unsigned long, long long, unsigned long long, float, double.
+SYSTEM_BUILTIN_LETTERS = 'bcahstijlmxyfd'
+
+# Whether a function template's name has a builtin type as its value argument T (`...EEiE...`: the end of the iterator type, T, the end of the
+# argument list): an enum or class T is a name, and its operator== or conversion may be program code.
+def system_effects_builtin_targ?(name)
+  i = 0
+  while i + 3 < name.length
+    return true if name[i] == 'E' && name[i + 1] == 'E' && SYSTEM_BUILTIN_LETTERS.include?(name[i + 2]) && name[i + 3] == 'E'
+    i += 1
+  end
+  false
+end
+
+# Whether a by-value iterator struct (a vector's or string's __normal_iterator) holds one pointer to a scalar that is not a pointer, by
+# the module's (borrow-layout ...) forms: the elements an algorithm compares or moves are built-in values whose operations run no code of
+# the program (no user operator<, operator== or assignment inside the library body).
+def system_effects_scalar_iterator?(layouts, name)
+  # The element is named in the symbol: a builtin type is one letter (`Pi`, `PKc`), an enum or class is a name or a substitution. The layout
+  # alone cannot tell an enum from an int, and a program-defined operator== or operator< of an enum runs inside the algorithm.
+  pre = '_ZN9__gnu_cxx17__normal_iteratorIP'
+  return false unless name.start_with?(pre)
+  at = pre.length
+  at += 1 if name[at] == 'K'
+  return false unless name[at] && SYSTEM_BUILTIN_LETTERS.include?(name[at]) && %w[S N].include?(name[at + 1])
+  fields = layouts[name]
+  return false unless fields && fields.length == 1
+  first = unconst(fields[0])
+  return false unless bh(first) == 'ptr' && first.length == 2
+  elem = unconst(first[1])
+  elem.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(elem)
+end
+
 # Whether two types are the same, by the structure of their forms (a struct is named by its symbol).
 def same_system_type?(a, b)
   return a.to_s == b.to_s if a.is_a?(IRStr) || b.is_a?(IRStr)
@@ -5577,11 +5858,25 @@ def system_effects_copyable(layouts, ty, depth = 0)
   kept && (kept == SYSTEM_EFFECTS_STRING || system_effects_plain(layouts, kept, depth))
 end
 
+# The name a template is matched against: EDG mangles a function template of a type with internal linkage (a struct of an anonymous
+# namespace, std::forward<Rec>) as `_ZN<n>_INTERNAL_<tu>St7forwardI...EE...`, a nested name whose first component is the unit's private
+# marker. The marker is dropped (`_ZNSt7forwardI...`), which is the form a library template's contract is written in.
+def system_effects_lookup_name(name)
+  return name unless name.start_with?('_ZN') && name.length > 14
+  i = 3
+  i += 1 while i < name.length && name[i] >= '0' && name[i] <= '9'
+  return name if i == 3 || name[i, 10] != '_INTERNAL_'
+  n = name[3, i - 3].to_i
+  return name if i + n >= name.length
+  '_ZN' + name[(i + n)..-1]
+end
+
 def system_effects_instance(templates, f, layouts = {})
   name = f[1].to_s
+  lname = system_effects_lookup_name(name)
   params = f[3].drop(1)
   templates.each do |t|
-    next unless name.start_with?(t[:prefix]) && name.index(t[:infix], t[:prefix].length)
+    next unless lname.start_with?(t[:prefix]) && lname.index(t[:infix], t[:prefix].length)
     next unless params.length == t[:modes].length && params.all? { |p| bh(p) == 'param' || (bh(p) == 'sret' && p.length == 3) }
     # A template without `result` or `(init "PREFIX")` names the object as its first argument. When the first argument is not of the
     # template's class (a std::function's operator() declares `std::string *` first) and the second is, the first is the
@@ -5637,7 +5932,7 @@ def system_effects_instance(templates, f, layouts = {})
       break nil if mode == 'value'
       # (position "PREFIX"): a struct passed by value (a vector's iterator), whose name starts with PREFIX, that names a position
       # in a container: the callee's own copy, which it does not read through and keeps nothing of.
-      if mode == 'position' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
+      if (mode == 'position' || mode == 'ownpos') && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
         next ['position', ty[1]]
       end
       # (byval "PREFIX"): the same by-value struct as a plain byval argument: a range's iterator, whose pointer the contract's
@@ -5660,6 +5955,15 @@ def system_effects_instance(templates, f, layouts = {})
       if mode == 'byval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind)
         next ['byval', ty[1]]
       end
+      # (sbyval "PREFIX"): the same, and the iterator's element is a scalar that is not a pointer (system_effects_scalar_iterator?): an
+      # algorithm over such a range runs only built-in operations on the elements.
+      if mode == 'sbyval' && kind && bh(ty) == 'byval' && bh(ty[1]) == 'struct' && ty[1][1].is_a?(IRStr) && ty[1][1].to_s.start_with?(kind) &&
+         system_effects_scalar_iterator?(layouts, ty[1][1].to_s)
+        next ['byval', ty[1]]
+      end
+      # `svalue`: a scalar (not a pointer) passed by value, the algorithm's value (std::iota's start).
+      next ['value', ty] if mode == 'svalue' && kind.nil? && ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty) && system_effects_builtin_targ?(lname)
+      break nil if mode == 'svalue' || mode == 'sbyval'
       break nil unless bh(ty) == 'ptr'
       pointee = unconst(ty[1])
       # `cstr` on a reference to a character array (a string literal bound to `const T &` with T = char[N]): the string read
@@ -5678,6 +5982,11 @@ def system_effects_instance(templates, f, layouts = {})
       # (position "PREFIX") on a pointer: the same position struct (a deque's iterator), read through the caller's copy.
       if mode == 'position' && kind && bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)
         next ['position-ref', pointee]
+      end
+      # `scalar`: a reference to a scalar that is not a pointer, read and not kept (the value an algorithm searches for or removes).
+      if mode == 'scalar' && kind.nil?
+        break nil unless pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee) && system_effects_builtin_targ?(lname)
+        next ['read', pointee]
       end
       first_pointee = pointee if i == first
       # `addr` takes the object's address only: a union, or a struct the module has no layout for (a node's raw storage), is named
@@ -5763,7 +6072,7 @@ def system_effects_instance(templates, f, layouts = {})
         if mode == 'copy' || mode == 'move'
           kept = system_effects_struct(pointee)
           break nil unless i != first && (scalar || kept == SYSTEM_EFFECTS_STRING || (kept && kept == system_effects_struct(first_pointee)) ||
-                                    (kept && system_effects_plain(layouts, kept)))
+                                    (kept && system_effects_plain(layouts, kept)) || (kept && mode == 'move' && system_effects_unique_ptr?(layouts, kept)))
           next [mode == 'copy' ? 'read' : 'write', pointee]
         end
         break nil if i != first && mode != 'external' && !(mode == 'result') && !scalar && !loaded.include?(i)
@@ -5774,13 +6083,346 @@ def system_effects_instance(templates, f, layouts = {})
     # The constructor from a raw pointer makes a control block whose disposal runs the destructor of the managed object.
     enters = true if t[:infix] == 'vEEPT_' && t[:prefix].include?('shared_ptrI')
     SYSTEM_ENTER[name] = true if enters
-    return ['call-effects', IRStr.new(name.bytes), ['returns', f[2][1]] + t[:returns], t[:throws], ['noescape'], ['closed'], ['args'] + args]
+    tied = []
+    t[:modes].each_with_index do |m, i|
+      tied << i if m.is_a?(Array) && m[0] == 'sbyval'
+      SYSTEM_OWNPOS[name] = i if m.is_a?(Array) && m[0] == 'ownpos'
+    end
+    SYSTEM_TIED[name] = tied if tied.length >= 2
+    # (from-arg K 0 auto): the alias is shared when the argument points to a const object (std::forward<const T &>), else exclusive.
+    rets = t[:returns].map do |r|
+      next r unless bh(r) == 'from-arg' && r.length == 4 && r[3].to_s == 'auto'
+      pk = params[r[1].to_i]
+      ty = pk && bh(pk) == 'param' ? unconst(pk[3]) : nil
+      r[0, 3] + [ty && bh(ty) == 'ptr' && bh(ty[1]) == 'const' ? 'shared' : 'exclusive']
+    end
+    return ['call-effects', IRStr.new(name.bytes), ['returns', f[2][1]] + rets, t[:throws], ['noescape'], ['closed'], ['args'] + args]
   end
   nil
 end
 
 # TRUSTED: names of functions whose bodies are not checked (system functions with a declared contract): they are
 # emitted, but what only they refer to is not checked code, so the walk does not enter them.
+# Virtual calls (docs/notes/pathb-borrowck.md, "Virtual calls"). The front end lowers `p->f(x)` to loads of the object's vtable
+# pointer, of a slot of the table, and a call through the register that holds it. The vtables and type_infos of the module are
+# globals with initializers, so the functions a call may reach are known when the class of the object is:
+#  * the object is a local variable of a class (or a pointer that is only ever stored the address of one, never
+#    otherwise used): its dynamic type is that class, and the call is a direct call of its vtable's entry;
+#  * the class of the pointer is declared in an anonymous namespace: no other translation unit can derive from it, so the
+#    classes derived from it that this module has (read from the type_info graph) are all there are, and the call reaches
+#    one entry of their vtables. The call is made to the symbol VIRTUAL_PREFIX..., whose summary is the join of theirs
+#    (BorrowCallEffects#join_entries).
+# Only single inheritance is resolved (every class involved has a type_info of kind class or si_class, so the vtable pointer
+# of every object points 16 bytes into its class's table); a class with a virtual base or several bases refuses. A pure virtual
+# entry is a call that terminates and is left out of the join.
+class Devirtualizer
+  CLASS_KIND = {'__class_type_info' => 'plain', '__si_class_type_info' => 'single', '__vmi_class_type_info' => 'multiple'}.freeze
+
+  def initialize(forms)
+    @tables = {}
+    @typeinfo = {}
+    forms.each do |f|
+      next unless bh(f) == 'global' && f[1].is_a?(IRStr)
+      name = f[1].to_s
+      next unless name.start_with?('_ZTV') || name.start_with?('_ZTI')
+      init = nil
+      f.drop(2).each { |part| init = part if bh(part) == 'init' }
+      if name.start_with?('_ZTV')
+        next if name.start_with?('_ZTVN10__cxxabiv1')
+        @tables[name] = init ? vtable_entries(init) : nil
+      else
+        @typeinfo[name] = init ? typeinfo_entry(init) : nil
+      end
+    end
+    # A vtable defined here whose class has no type_info defined here: the classes derived from it cannot be listed.
+    @complete = true
+    @tables.each do |n, t|
+      @complete = false if t && @typeinfo['_ZTI' + n[4, n.length - 4]].nil?
+    end
+  end
+
+  def digits?(x)
+    x.is_a?(String) && !x.empty? && x.bytes.all? { |c| c >= 48 && c <= 57 }
+  end
+
+  # The function symbols of a vtable, by byte offset. Another entry (a null, a type_info pointer) is no function.
+  def vtable_entries(init)
+    out = {}
+    init.drop(1).each do |e|
+      next unless bh(e) == 'addr' && e.length == 5 && digits?(e[1]) && e[3].is_a?(IRSym) && e[3].sig == '&' && e[4] == '0'
+      out[e[1].to_i] = e[3].name
+    end
+    out
+  end
+
+  # [kind, base type_info names] of a type_info: kind 'plain' (no base), 'single', 'multiple', or 'other' (not a class).
+  def typeinfo_entry(init)
+    kind = 'other'
+    bases = []
+    init.drop(1).each do |e|
+      next unless bh(e) == 'addr' && e.length == 5 && digits?(e[1]) && e[3].is_a?(IRSym) && e[3].sig == '@'
+      if e[1] == '0'
+        CLASS_KIND.each { |k, v| kind = v if e[3].name == cxxabiv_name(k) }
+      elsif e[3].name.start_with?('_ZTI')
+        bases << e[3].name
+      end
+    end
+    [kind, bases]
+  end
+
+  def cxxabiv_name(k)
+    '_ZTVN10__cxxabiv1' + k.length.to_s + k + 'E'
+  end
+
+  # The type_info (_ZTI...) and vtable (_ZTV...) names of a class from its struct name: the mangled name of the type
+  # (`_ZN...E`) without its _Z, or a plain name N as <length>N. Only classes of an anonymous namespace are closed.
+  def self.rest(struct_name)
+    return struct_name[2, struct_name.length - 2] if struct_name.start_with?('_Z')
+    struct_name.length.to_s + struct_name
+  end
+
+  # A class in an anonymous namespace: one of the namespace or class components of its own mangled name (`_ZN` then
+  # <length><identifier> components) other than the last, the class's own, is the anonymous namespace's `_GLOBAL__N_...`.
+  # A name inside an identifier, a template argument or a substitution does not count.
+  def self.anonymous?(struct_name)
+    return false unless struct_name.start_with?('_ZN')
+    i = 3
+    names = []
+    while i < struct_name.length && struct_name[i] >= '0' && struct_name[i] <= '9'
+      j = i
+      j += 1 while j < struct_name.length && struct_name[j] >= '0' && struct_name[j] <= '9'
+      len = struct_name[i, j - i].to_i
+      return false if len == 0 || j + len > struct_name.length
+      names << struct_name[j, len]
+      i = j + len
+    end
+    names.length >= 2 && names[0, names.length - 1].any? { |n| n.start_with?('_GLOBAL__N_') }
+  end
+
+  # The vtable entry of class RESTNAME (the part after _ZTV) for SLOT, the function's name; nil when there is none to take
+  # (no vtable, or an entry that is no function) and :pure for an entry of a pure virtual function.
+  def entry_of(rest_name, slot)
+    t = @tables['_ZTV' + rest_name]
+    return nil unless t
+    fn = t[16 + 8 * slot]
+    return nil unless fn
+    return :pure if fn == '__cxa_pure_virtual' || fn == '__cxa_deleted_virtual'
+    fn
+  end
+
+  # The functions a virtual call of SLOT on an object of the class STRUCT_NAME (its static type) may reach: when the dynamic
+  # type is known (DYNAMIC, a class derived from it by single inheritance), its entry; else, for a class of an anonymous
+  # namespace, the entries of every class derived from it. Nil when unresolved.
+  def candidates(struct_name, slot, dynamic)
+    rest_name = Devirtualizer.rest(struct_name)
+    ti = @typeinfo['_ZTI' + rest_name]
+    return nil unless ti && (ti[0] == 'plain' || ti[0] == 'single')
+    if dynamic
+      drest = Devirtualizer.rest(dynamic)
+      cur = '_ZTI' + drest
+      steps = 0
+      while cur != '_ZTI' + rest_name
+        info = @typeinfo[cur]
+        return nil unless info && info[0] == 'single'
+        cur = info[1][0]
+        steps += 1
+        return nil if steps > 64
+      end
+      info = @typeinfo['_ZTI' + drest]
+      return nil unless info && (info[0] == 'plain' || info[0] == 'single') && @tables['_ZTV' + drest]
+      fn = entry_of(drest, slot)
+      return nil unless fn.is_a?(String)
+      return [fn]
+    end
+    return nil unless Devirtualizer.anonymous?(struct_name) && @complete
+    return nil unless ti[0] == 'plain' || ti[0] == 'single'
+    @closed ||= {}
+    key = struct_name + ':' + slot.to_s
+    @closed[key] = closed_candidates(rest_name, slot) unless @closed.key?(key)
+    @closed[key]
+  end
+
+  # The entries of every class derived from the class REST_NAME (and of it) at SLOT, or nil.
+  def closed_candidates(rest_name, slot)
+    members = {'_ZTI' + rest_name => true}
+    changed = true
+    while changed
+      changed = false
+      @typeinfo.each do |n, info|
+        next if members[n] || info.nil?
+        if info[1].any? { |b| members[b] }
+          members[n] = true
+          changed = true
+        end
+      end
+    end
+    out = []
+    members.each_key do |n|
+      info = @typeinfo[n]
+      return nil unless info && (info[0] == 'plain' || info[0] == 'single')
+      mrest = n[4, n.length - 4]
+      next unless @tables.key?('_ZTV' + mrest)
+      return nil unless @tables['_ZTV' + mrest]
+      fn = entry_of(mrest, slot)
+      return nil unless fn
+      next if fn == :pure
+      out << fn unless out.include?(fn)
+    end
+    out.empty? ? nil : out
+  end
+
+  # F with the virtual calls it makes resolved, or F itself.
+  def rewrite(f)
+    regs = {}
+    slots = {}
+    uses = {}
+    stores = {}
+    @slot_bad = {}
+    @reg_bad = {}
+    @var_loads = {}
+    @alias_of = {}
+    f.each do |x|
+      next unless bh(x) == 'params'
+      x.drop(1).each { |p| regs[p[1]] = [p[3], nil] if bh(p) == 'param' && p[1].is_a?(String) }
+    end
+    indirect = false
+    scan = lambda do |x|
+      next unless x.is_a?(Array)
+      indirect = true if bh(x) == 'call' && x.length >= 3 && x[2].is_a?(String) && x[2].start_with?('%')
+      if bh(x) == 'let' && x.length == 4 && x[1].is_a?(String)
+        regs[x[1]] = [x[2], x[3]]
+      elsif bh(x) == 'slot' && x[1].is_a?(IRStr)
+        slots[x[1].to_s] = x[2]
+      end
+      x.each_with_index do |y, i|
+        # (let R T (bitcast T $"d")) and (let R T (offset $"d" N)), N >= 8: R is an alias of the object that may only be stored
+        # into a pointer variable (a cast) or be the address of a load or store (a field at an offset past the vptr).
+        if i == 3 && bh(x) == 'let' && x.length == 4 && (bh(y) == 'bitcast' || bh(y) == 'offset') && y.length >= 3
+          o = bh(y) == 'bitcast' ? y[2] : y[1]
+          if o.is_a?(IRSym) && o.sig == '$'
+            if bh(y) == 'bitcast' || (digits?(y[2]) && y[2].to_i >= 8)
+              @alias_of[x[1]] = [o.name, bh(y)]
+            else
+              @slot_bad[o.name] = true
+            end
+            next
+          end
+        end
+        if y.is_a?(IRSym) && y.sig == '$'
+          ok = (i == 2 && (bh(x) == 'load' || bh(x) == 'store')) || (i == 1 && (bh(x) == 'decl' || bh(x) == 'scope-end'))
+          uses[y.name] = true unless ok
+          (stores[y.name] ||= []) << x[3] if ok && bh(x) == 'store'
+          # An object's own storage may be named only as a method's receiver, by a read of its vtable pointer, by the
+          # declaration, by the store of its own class's vtable (an inlined constructor), as the value stored into a pointer
+          # variable, and through the aliases above: any other use (a cast, a copy, a projection) can change its vptr
+          # (see known_class).
+          vstore = false
+          if i == 2 && bh(x) == 'store' && x[1] == ['ptr', ['const', 'long']] && x[3].is_a?(String) && regs[x[3]] && bh(slots[y.name]) == 'struct' && slots[y.name][1].is_a?(IRStr)
+            e = regs[x[3]][1]
+            vstore = bh(e) == 'offset' && e.length == 3 && e[1].is_a?(IRSym) && e[1].sig == '@' && e[2] == '16' &&
+                     e[1].name == '_ZTV' + Devirtualizer.rest(slots[y.name][1].to_s)
+          end
+          obj_ok = vstore || (i == 3 && bh(x) == 'drop-obligation') ||
+                   (i == 1 && (bh(x) == 'decl' || bh(x) == 'scope-end')) ||
+                   (i == 3 && bh(x) == 'call' && x[2].is_a?(IRSym) && x[2].sig == '&') ||
+                   (i == 3 && bh(x) == 'store' && x[2].is_a?(IRSym) && x[2].sig == '$' && bh(slots[x[2].name]) == 'ptr') ||
+                   (i == 2 && bh(x) == 'load' && x[1] == ['ptr', ['const', 'long']])
+          @slot_bad[y.name] = true unless obj_ok
+        elsif y.is_a?(String) && y.start_with?('%')
+          reg_ok = (i == 1 && (bh(x) == 'let' || bh(x) == 'decl' || bh(x) == 'nonnull')) ||
+                   (i == 2 && bh(x) == 'load' && x[1] == ['ptr', ['const', 'long']]) ||
+                   (i == 3 && bh(x) == 'call')
+          @reg_bad[y] = true unless reg_ok
+          al = @alias_of[y]
+          if al
+            al_ok = (al[1] == 'bitcast' && i == 3 && bh(x) == 'store' && x[2].is_a?(IRSym) && x[2].sig == '$' && bh(slots[x[2].name]) == 'ptr') ||
+                    (al[1] == 'offset' && i == 2 && (bh(x) == 'load' || bh(x) == 'store'))
+            @slot_bad[al[0]] = true unless al_ok
+          end
+        end
+        scan.call(y)
+      end
+      if bh(x) == 'let' && x.length == 4 && bh(x[3]) == 'load' && x[3].length == 3 && x[3][2].is_a?(IRSym) && x[3][2].sig == '$'
+        (@var_loads[x[3][2].name] ||= []) << x[1]
+      end
+    end
+    scan.call(f)
+    return f unless indirect
+    changed = false
+    walk = lambda do |x|
+      next x unless x.is_a?(Array)
+      if bh(x) == 'call' && x.length >= 3 && x[2].is_a?(String) && x[2].start_with?('%')
+        callee = resolve(x[2], regs, slots, uses, stores)
+        if callee
+          y = x.dup
+          y[2] = callee
+          changed = true
+          next y.map { |z| z.is_a?(Array) ? walk.call(z) : z }
+        end
+      end
+      x.map { |y| walk.call(y) }
+    end
+    out = walk.call(f)
+    changed ? out : f
+  end
+
+  def def_of(reg, regs)
+    d = regs[reg]
+    d && d[1]
+  end
+
+  # The callee symbol for the call through register FN, or nil.
+  def resolve(fn, regs, slots, uses, stores)
+    e = def_of(fn, regs)
+    return nil unless bh(e) == 'load' && e.length == 3 && e[2].is_a?(String)
+    a = def_of(e[2], regs)
+    a = def_of(a[2], regs) if bh(a) == 'bitcast' && a.length == 3 && a[2].is_a?(String)
+    return nil unless bh(a) == 'index' && a.length == 4 && a[1].is_a?(String) && a[3] == '8'
+    k = a[2]
+    return nil unless bh(k) == 'const' && k.length == 3 && digits?(k[2])
+    slot = k[2].to_i
+    v = def_of(a[1], regs)
+    return nil unless bh(v) == 'load' && v.length == 3 && v[1] == ['ptr', ['const', 'long']]
+    obj = v[2]
+    static = obj.is_a?(String) && regs[obj] ? regs[obj][0] : nil
+    static = ['ptr', slots[obj.name]] if obj.is_a?(IRSym) && obj.sig == '$' && slots[obj.name]
+    return nil unless bh(static) == 'ptr' && bh(static[1]) == 'struct' && static[1][1].is_a?(IRStr)
+    sname = static[1][1].to_s
+    dynamic = known_class(obj, regs, slots, uses, stores, 0)
+    names = candidates(sname, slot, dynamic ? dynamic : nil)
+    return nil unless names
+    return IRSym.new('&', names[0]) if names.length == 1
+    key = VIRTUAL_PREFIX + sname + ':' + slot.to_s
+    VIRTUAL_CALLS[key] = names
+    IRSym.new('&', key)
+  end
+
+  # The class of the local variable whose address X is (the object's dynamic type), or nil.
+  # The class of the local variable whose address X is (the object's dynamic type), or nil. The object's storage must not be
+  # used in a way that could rewrite its vtable pointer: it, and every pointer loaded from the variable that holds its
+  # address, appear only as receivers, vptr reads and the stored-once address (a cast, a copy or a store through either could
+  # make the object another class).
+  def known_class(x, regs, slots, uses, stores, depth)
+    return nil if depth > 6
+    if x.is_a?(IRSym)
+      ty = x.sig == '$' ? slots[x.name] : nil
+      return nil if @slot_bad[x.name]
+      return (bh(ty) == 'struct' && ty[1].is_a?(IRStr)) ? ty[1].to_s : nil
+    end
+    return nil unless x.is_a?(String) && regs[x]
+    e = regs[x][1]
+    return nil unless bh(e) == 'load' && e.length == 3 && e[2].is_a?(IRSym) && e[2].sig == '$'
+    var = e[2].name
+    return nil unless (@var_loads[var] || []).all? { |r| !@reg_bad[r] }
+    s = stores[var]
+    return nil if uses[var] || s.nil? || s.length != 1
+    v = s[0]
+    al = v.is_a?(String) ? @alias_of[v] : nil
+    v = IRSym.new('$', al[0]) if al && al[1] == 'bitcast'
+    known_class(v, regs, slots, uses, stores, depth + 1)
+  end
+end
+
 def emitted_functions(forms, trusted = {})
   defs = {}
   forms.each { |f| defs[bname(f[1])] = f if %w[function global].include?(bh(f)) && f[1].is_a?(IRStr) }
@@ -5961,6 +6603,10 @@ def main(argv)
   end
   functions = emitted_only ? emitted_functions(forms, trusted) : forms.select { |f| bh(f) == 'function' }
   functions = functions.reject { |f| f[1].is_a?(IRStr) && trusted.key?(bname(f[1])) }
+  # Virtual calls whose class is known or closed (Devirtualizer) become calls of a symbol with a summary.
+  VIRTUAL_CALLS.clear
+  devirt = Devirtualizer.new(forms)
+  functions = functions.map { |f| devirt.rewrite(f) }
   raise BorrowRefused, 'no functions to analyze' if functions.empty?
   # (abi-type "N" SIZE ALIGN ...) gives the size of a by-value aggregate parameter.
   abi_sizes = {}

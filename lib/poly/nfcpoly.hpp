@@ -915,7 +915,7 @@ struct fn_sig<F, std::void_t<decltype(&F::operator())>> : fn_sig<decltype(&F::op
 
 // Self: the first parameter of F is the script's receiver, the others come from the arguments.
 template <bool Self, class F, class R, class... A>
-class FnCallable : public Callable {
+class FnCallable final : public Callable {
  public:
   FnCallable(F f, int min_args) : f_(std::move(f)), min_(min_args) {}
   int arity() const override { return static_cast<int>(sizeof...(A)) - (Self ? 1 : 0); }

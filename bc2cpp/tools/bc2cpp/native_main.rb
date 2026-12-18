@@ -189,7 +189,7 @@ module Bc2cppNative
 
     bytecode = input == 'ruby' ? compile_ruby(sources) : sources.first
     natives = ENV.fetch('BC2CPP_MRBBC_NATIVE', '').split(',').reject(&:empty?) | cli_natives
-    lower_args = ["--value=#{options.fetch(:value, '8')}"]
+    lower_args = ["--value=#{options.fetch(:value, '8')}", '--sym-names']
     lower_args << "--pointer=#{options[:pointer]}" if options[:pointer]
     lower_args << '--no-ic' if options[:no_ic]
     lower_args << '--rc-counts' if ENV.fetch('RT_CFLAGS', '').match?(/MRBBC_RC_VERIFY|MRBBC_RC=1/)
