@@ -1059,6 +1059,11 @@ module Qbe
       end
       # The scratch word of the inline __atomic_exchange_N loops (atomic_xchg_lines): one per function, as they never nest.
       @lines << "  %axs =l alloc8 8" if xchg_inline? && @blocks.any? { |b| b[2..].any? { |it| contains_xchg?(it) } }
+      # The operand block of the asm-block statements (asm_block_lines): one per function, as the statements never nest. A
+      # block allocated at its statement is dynamic stack in QBE (only an alloc in the start block is a frame slot), so a
+      # statement in a loop that does not return (the emulator loop of erts, process_main) grew the stack at every execution.
+      asm_ops = @blocks.map { |b| b[2..].map { |it| max_asm_operands(it) }.max || 0 }.max || 0
+      @lines << "  %asmb =#{Qbe.kp} alloc#{Qbe.kz} #{Qbe.kz * asm_ops}" if asm_ops > 0
       @share = share_slots
       group = {}   # a representative's index => [size, align] of its group's object: the largest of its members
       @share.each do |m, r|
@@ -1387,8 +1392,7 @@ end
       ws = Qbe.kz
       kp = Qbe.kp
       raise QbeUnsupported, "asm-block operand of 8 bytes on a 32-bit target" if Qbe.ptr32 && ops.any? { |o| o[:size] == 8 }
-      blk = fresh
-      @lines << "  #{blk} =#{kp} alloc#{ws} #{ws * [ops.size, 1].max}"
+      blk = "%asmb" # allocated in the start block (allocs)
       addrs = {}
       ops.each_with_index do |o, i|
         slot = fresh
@@ -1755,6 +1759,13 @@ end
         switch_jtab_lines(operand, ranges, tree_default)
         return
       end
+      # A 64-bit operand (the `goto *p` of a computed-goto interpreter: the label id as a pointer-sized integer) is the same
+      # table behind one range test in 64 bits: x - lo below the span, then the low 32 bits index the table. Without it the
+      # dispatch of erts's emulator loop (about 500 labels) was a tree of ten compares per instruction.
+      if Qbe.jtab && !Qbe.ptr32 && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+        switch_jtab_lines(operand, ranges, tree_default, true)
+        return
+      end
       items = switch_items(ranges, cls)
       if items.any? { |it| it[0] == :bits } || items.size >= 4
         switch_tree_lines(operand, cls, Qbe.signed?(switch_operand_type(opnd)), items, tree_default)
@@ -1767,7 +1778,7 @@ end
     # its own block (jtab's targets are distinct) and jumps to one shared block per target, so a target has one
     # predecessor in the IL and a phi there names that block (the jumper, as the chain and the tree do). Holes go to the
     # default. QBE checks the index against the count itself (amd64 emit).
-    def switch_jtab_lines(operand, ranges, default)
+    def switch_jtab_lines(operand, ranges, default, wide = false)
       lo = ranges[0][0]
       span = ranges[-1][1] - lo + 1
       slot_target = Array.new(span, default)
@@ -1778,7 +1789,18 @@ end
         shared[t]
       end
       idx = "%swi#{@cur}"
-      @lines << "  #{idx} =w sub #{operand}, #{lo}"
+      if wide
+        # the range test in 64 bits (unsigned, so a value below lo is out of range too), then the table index in 32
+        idx64 = "%swl#{@cur}"
+        @lines << "  #{idx64} =l sub #{operand}, #{lo}"
+        @lines << "  %swc#{@cur} =w cultl #{idx64}, #{span}"
+        tab = "#{block_label(@cur)}.JT"
+        @lines << "  jnz %swc#{@cur}, @#{tab}, @#{shared_label.call(default)}"
+        @lines << "@#{tab}"
+        @lines << "  #{idx} =w copy #{idx64}"
+      else
+        @lines << "  #{idx} =w sub #{operand}, #{lo}"
+      end
       slots = (0...span).map { |k| "#{block_label(@cur)}.E#{k}" }
       @lines << "  jtab #{idx}, @#{shared_label.call(default)}, " + slots.map { |l| "@#{l}" }.join(", ")
       slots.each_with_index do |label, k|
@@ -3428,6 +3450,14 @@ end
     def atomic_xchg?(c) = !xchg_size(c).nil?
 
     # Whether a form holds an exchange this lowering takes (the scratch slot is needed).
+    # The most operands of an asm-block statement in x, a form (0 for none): the size of the function's operand block.
+    def max_asm_operands(x)
+      return 0 unless x.is_a?(Array)
+      return [x[2..].count { |o| head(o) == "opnd" }, 1].max if head(x) == "asm-block"
+
+      x.map { |y| max_asm_operands(y) }.max || 0
+    end
+
     def contains_xchg?(x)
       return false unless x.is_a?(Array)
       return true if head(x) == "call" && !xchg_size(x).nil?
