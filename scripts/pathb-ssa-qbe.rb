@@ -1059,6 +1059,11 @@ module Qbe
       end
       # The scratch word of the inline __atomic_exchange_N loops (atomic_xchg_lines): one per function, as they never nest.
       @lines << "  %axs =l alloc8 8" if xchg_inline? && @blocks.any? { |b| b[2..].any? { |it| contains_xchg?(it) } }
+      # The operand block of the asm-block statements (asm_block_lines): one per function, as the statements never nest. A
+      # block allocated at its statement is dynamic stack in QBE (only an alloc in the start block is a frame slot), so a
+      # statement in a loop that does not return (the emulator loop of erts, process_main) grew the stack at every execution.
+      asm_ops = @blocks.map { |b| b[2..].map { |it| max_asm_operands(it) }.max || 0 }.max || 0
+      @lines << "  %asmb =#{Qbe.kp} alloc#{Qbe.kz} #{Qbe.kz * asm_ops}" if asm_ops > 0
       @share = share_slots
       group = {}   # a representative's index => [size, align] of its group's object: the largest of its members
       @share.each do |m, r|
@@ -1387,8 +1392,7 @@ end
       ws = Qbe.kz
       kp = Qbe.kp
       raise QbeUnsupported, "asm-block operand of 8 bytes on a 32-bit target" if Qbe.ptr32 && ops.any? { |o| o[:size] == 8 }
-      blk = fresh
-      @lines << "  #{blk} =#{kp} alloc#{ws} #{ws * [ops.size, 1].max}"
+      blk = "%asmb" # allocated in the start block (allocs)
       addrs = {}
       ops.each_with_index do |o, i|
         slot = fresh
@@ -3428,6 +3432,14 @@ end
     def atomic_xchg?(c) = !xchg_size(c).nil?
 
     # Whether a form holds an exchange this lowering takes (the scratch slot is needed).
+    # The most operands of an asm-block statement in x, a form (0 for none): the size of the function's operand block.
+    def max_asm_operands(x)
+      return 0 unless x.is_a?(Array)
+      return [x[2..].count { |o| head(o) == "opnd" }, 1].max if head(x) == "asm-block"
+
+      x.map { |y| max_asm_operands(y) }.max || 0
+    end
+
     def contains_xchg?(x)
       return false unless x.is_a?(Array)
       return true if head(x) == "call" && !xchg_size(x).nil?

@@ -194,8 +194,8 @@ CI would add a `beambc` job beside `ocamlbc` that installs the pinned OTP.
 
 ## Milestones
 
-- **M0, spike. Run; results below.** Still open from it: building erts with nfcc (the toolchain is not built in the
-  session that ran M0), the boot of a standalone program, and the interactions listed under "Not checked".
+- **M0, spike. Run; results below.** Still open from it: the boot of a standalone program and the interactions listed
+  under "Not checked".
 - **M1, reader.** `tools/beambc` chunk reader, compact-term decoder, generic opcode table generated from the pinned
   OTP's `genop.tab`, `--dump`; test 1 above.
 - **M2, sequential subset.** `call`/`return`, moves, tests, `select_val`, small-integer arithmetic, tuples, lists,
@@ -230,11 +230,39 @@ This is a record of what was done, not a script that has been run end to end.
 | Room in loaded code | Not enough in general. The loader pads only functions that may become NIFs (`needs_nif_padding` in `emu/predicates.tab`: a BIF, or any function in a module that references `erlang:load_nif/2` and has no `-nifs()` that excludes it). In 1,020 functions of ten stdlib modules, 1 has fewer than 2 words (too small for the entry), 56 fewer than 5, 219 fewer than 9 (the probe's one entry plus one stub). So the loader needs a patch that pads every lowered function with 2 words plus 5 per return address. The probe used functions that were big enough, and a never-called `erlang:load_nif/2` in its modules. |
 | Can the glue be a separate shared object? | No. `beam.smp` exports 290 dynamic symbols, none of the internals (`erts_garbage_collect`, `erts_lookup_function_info`...). The glue links into erts. |
 
-Not checked, and the next things to look at:
+### erts built with nfcc
 
-- erts built with nfcc/cproc. Only the host compiler built it; whether cproc takes erts's translation units (`beam_emu.c`
-  uses computed goto) is unknown. With this design only the glue and the lowered code must go through Path B; erts
-  itself can stay on the host compiler.
+`nfcc` (Path B and QBE) was set up in the same session (`git submodule update --init --depth 1 3rd/qbe 3rd/edg`,
+`scripts/setup-qbe.sh`, `scripts/setup-pathb.sh`, `scripts/setup-edg.sh`; the last gives the `libC.a` that nfcc links
+with) and pointed at the OTP-29.2 emulator: `make ... CC=nfcc EMU_CC=nfcc`. The emulator's Makefile hard-codes
+`EMU_CC = gcc` for `beam_emu.c`, the interpreter loop, so that one needs the override too.
+
+- All 150 objects of the `emu` flavor compile through nfcc, `beam_emu.c` (computed goto) included, about 1.5 minutes on 4
+  cores, and link into a `beam.smp`. Only `.comment` sections tell the gcc and Path B objects apart: none of the Path B
+  objects has one.
+- The first such `beam.smp` booted and compiled modules, then **crashed with a segfault** in the scheduler thread after
+  about ten modules. Swapping objects between the gcc and the nfcc build (a bisect script, 150 objects, ten runs) found
+  one object, `beam_emu.o`, and then, after fixing it, `erl_process.o`. Both had the same cause. `process_main` and the
+  scheduler never return, and the emitter allocated the operand block of each inline `asm` statement (erts's atomics,
+  `lock; xchg`...) at the statement. QBE treats only an `alloc` in the start block as a frame slot; one anywhere else
+  is dynamic stack until the function returns. Every execution of an `asm` statement in the loop took 48 more bytes,
+  and the 1 MB scheduler stack was gone after a few thousand instructions (`+sss 2048` made the crash go away, which
+  gave the hint; the crash site was `rsp` at the bottom of the stack mapping).
+- **Fixed in the emitter** (`scripts/pathb-ssa-qbe.rb`, `asm_block_lines`): one operand block per function, `%asmb`,
+  allocated with the other frame slots in `allocs`, sized for the statement with the most operands (the statements do
+  not nest). `tests/c/inline_asm_loop_stack.c` runs two `asm` statements 6,000,000 times in a loop: a segfault before,
+  exit 42 after. The 12 other `tests/c/inline_asm_*.c` still pass (run by hand against nfcc, not through
+  `tests/c/run.sh`).
+- With every object rebuilt after the fix, the all-nfcc `beam.smp` compiles 60 stdlib modules (`erlc`) to beams
+  byte-identical to the gcc-built erts's, and `probe.erl` and `probe2.erl` give the same results as on the gcc build.
+- Speed of that interpreter, one machine, 4 shared cores, two runs each, `+S 1:1`: `fib(32)` 332 and 335 ms against 45
+  ms for the gcc build (7 times slower), sorting a million hashes 1.12 and 1.15 s against 0.57 s (2 times), 300,000
+  `maps:put` 0.25 and 0.31 s against 0.22 s. The dispatch loop is where Path B loses most. So the plan stands as the
+  design says: erts stays on the host compiler, and only the glue and the lowered code go through Path B. The
+  comparison that matters for lowering, lowered code against the gcc-built interpreter, is not measured.
+
+Not checked, and the next things to look at (erts built with nfcc is the section above):
+
 - Tracing and breakpoints: `erlang:trace_pattern` writes into the first code word, which the patch has taken. Lowered
   functions are expected to be refused for tracing.
 - Code upgrade and purge of a patched module; `-on_load`; modules loaded after start-up.
