@@ -1,0 +1,21 @@
+--- a/erts/emulator/beam/bif.tab
++++ b/erts/emulator/beam/bif.tab
+@@ -444,6 +444,7 @@
+ bif erts_debug:disassemble/1
+ bif erts_debug:breakpoint/2
+ bif erts_debug:same/2
++bif erts_debug:beambc_attach/1
+ bif erts_debug:flat_size/1
+ bif erts_debug:get_internal_state/1
+ bif erts_debug:set_internal_state/2
+--- a/erts/emulator/Makefile.in
++++ b/erts/emulator/Makefile.in
+@@ -1104,6 +1104,8 @@
+     $(OBJDIR)/beam_common.o \
+     $(OBJDIR)/beam_bif_load.o \
+     $(OBJDIR)/beam_bp.o \
++    $(OBJDIR)/beambc_rt.o \
++    $(OBJDIR)/beambc_modules.o \
+     $(OBJDIR)/beam_catches.o \
+     $(OBJDIR)/beam_debug.o \
+     $(OBJDIR)/beam_load.o \

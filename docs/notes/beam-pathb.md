@@ -1,11 +1,11 @@
 # BEAM to Path B IR (tools/beambc): Erlang, Elixir and Gleam
 
-Status: **proposal, with the first spike (M0) run.** `beambc` itself, the reader and the lowering, does not exist.
-What ran is a probe in a scratch build of OTP-29.2 (erts-17.1.3, `--disable-jit`, emulator flavor `emu`): hand-written
-C functions entered from the emulator over loaded Erlang functions, calling back into emulated code, yielding and
-raising ("M0 results"). Its sources are in `tools/beambc/spike/` and are not built by the repo's build or by CI. The
-statements about erts below were read from OTP-29.2's source in that spike, or are marked unchecked. The repo has no
-BEAM, Erlang, Elixir or Gleam support today.
+Status: **started.** The reader (M1) is done and tested; the first slice of the lowering (M2) runs: a module of 13 functions
+is lowered to C, attached to the loaded module in a patched erts and gives the interpreter's results, errors included
+("M2 results"). It is slower than the interpreter yet (every call still goes through the emulator), takes only a subset of
+the instructions (no literals, funs, `try`, `receive`, binaries, maps, floats), and is not wired into the driver. The
+statements about erts below were read from OTP-29.2's source, or checked by the M0 spike (`tools/beambc/spike/`, not built
+by the repo's build or CI) and the M2 runs, or are marked unchecked. The repo has no `./nfcxx prog.erl` yet.
 
 The idea is the one `ocamlbc` already uses (`ocaml-pathb.md`): let the language's own compiler produce bytecode,
 lower that bytecode to Path B IR one function at a time, let QBE make machine code, and link it with the language's
@@ -196,9 +196,9 @@ CI would add a `beambc` job beside `ocamlbc` that installs the pinned OTP.
 
 - **M0, spike. Run; results below.** Still open from it: the boot of a standalone program and the interactions listed
   under "Not checked".
-- **M1, reader.** `tools/beambc` chunk reader, compact-term decoder, generic opcode table generated from the pinned
+- **M1, reader. Done** (`tools/beambc/beam_file.rb`, `tests/beambc/run.sh`). `tools/beambc` chunk reader, compact-term decoder, generic opcode table generated from the pinned
   OTP's `genop.tab`, `--dump`; test 1 above.
-- **M2, sequential subset.** `call`/`return`, moves, tests, `select_val`, small-integer arithmetic, tuples, lists,
+- **M2, sequential subset. First slice done** ("M2 results"; literals, `bif`/generic `gc_bif`, floats, bignum literals and the loader padding are next).  `call`/`return`, moves, tests, `select_val`, small-integer arithmetic, tuples, lists,
   `allocate`/`test_heap` with GC, literals; tests 2 and the first of 3, printing with `erlang:display/1`.
 - **M3, the rest of the sequential language.** Exceptions and stack traces, funs, maps, binaries, floats, big
   integers; tests 3 to 5.
@@ -283,6 +283,49 @@ Not checked, and the next things to look at (erts built with nfcc is the section
 - Binary matching, maps, funs, floats and big integers: none of the probe touched them.
 - The JIT build, whose NIF trampoline and code layout differ. This design is for the interpreter build.
 - The boot of a standalone program (Start-up).
+
+## M2 results
+
+The reader (`tools/beambc/beam_file.rb`, 664 beams of the OTP-29.2 build tree round-trip; `tests/beambc/run.sh` checks 261 of
+kernel, stdlib and compiler against `beam_disasm` for instruction and label counts) feeds `tools/beambc/lower_c.rb`, which
+writes C. That is a change from the plan above, which said Path B IR: the generated code is mostly erts's term macros
+(`is_small`, `make_small`, `tuple_val`, `CMP_LT`, `erts_mixed_plus`...), so C against erts's headers is the cheaper first
+producer, and nfcc turns it into Path B IR and QBE like the rest of erts. Emitting IR directly stays the plan once the
+instruction set is covered and the macros have a table.
+
+- **Shape.** One C function per BEAM function with an entry switch (`entry` 0 is the start, `K` the Kth resume point), x
+  registers in `reg`, y registers on the process stack (`E[1 + n]`, `E[0]` the continuation-pointer word), so the state at
+  every call is the one the emulator keeps. `tools/beambc/runtime/beambc_rt.h` has the frame, heap and error helpers,
+  `beambc_rt.c` the attach BIF `erts_debug:beambc_attach/1`, `otp-29.2.patch` the two lines for erts's Makefile and BIF table.
+- **Calls.** Every call (local, external, tail or not) is a trap to the emulator: `c_p->i`, `c_p->arity`, `freason == TRAP`.
+  A non-tail call first stores the address of its resume stub in `E[0]`; the stub (`[MFA x3][call_bif][function]`, in the
+  function's own old code) calls the function again at the resume point. Reduction counting, yielding and the deep
+  recursion of non-tail calls (100,000 frames in the tests) are the emulator's, as in M0.
+- **Errors.** An exception leaves with `THE_NON_VALUE`, `freason` and a code pointer in `E[0]`: in a frame that slot is `NIL`,
+  and `erts_printable_return_address` reads it as a pointer (the first version crashed there), so a function with a frame
+  reserves one more stub as the stand-in. A failed `+`, `-` or `*` reports `erlang:'+'/2` with its arguments, `badmatch`,
+  `case_end`, `if_end` and function clause the function itself. The stack traces printed in the tests have the same
+  frames as the interpreter's, `{lw,sum,1,[{file,"lw.erl"},{line,10}]}` included.
+- **Instructions taken.** `label`, `line`, `move`, `swap`, `jump`, `return`; all calls; `allocate*`, `test_heap`,
+  `deallocate`, `trim`, `init`, `init_yregs`; the type tests, `is_eq_exact`, `is_ne_exact`, `is_eq`, `is_ne`, `is_lt`,
+  `is_ge`; `select_val`, `select_tuple_arity`; `get_list`, `get_hd`, `get_tl`, `put_list`, `put_tuple2`,
+  `get_tuple_element`, `set_tuple_element`; `gc_bif2` for `+ - *` (small integers inline, `erts_mixed_*` otherwise);
+  `badmatch`, `case_end`, `if_end`. A function with any other instruction, or a literal or an integer that is not a small,
+  is left to the interpreter whole (`never/0` of the test module, which loads a literal): the lowering prints which and why.
+- **Test.** `tests/beambc/lower/run.sh` lowers `lw.erl` (13 functions: recursion, non-tail and tail calls, lists, tuples,
+  guards, `select_val`, small and overflowing arithmetic), builds erts with the result, attaches it and compares 29 calls
+  with the interpreter's: values, error classes and reasons, 100,000-deep recursion. 13 attached, 0 skipped, 0 mismatches.
+  It needs a prepared tree (`scripts/beambc-erts.sh`, which has not been run from an empty `build/` yet; the test ran against
+  the scratch tree of M0).
+- **Speed.** The slice is slower than the interpreter. One machine, `+S 1:1`, the nfcc-built erts, three runs each:
+  `fib(32)` 69 ms interpreted, 82 to 85 ms lowered; summing a 2,000,000-element list 190 against 225 to 240 ms; reversing
+  it 12 to 14 against 18 to 21 ms. A lowered call costs a trap to the emulator and an entry through `call_bif`, which the
+  interpreter's own call does not. What the slice is for is the structure: all state is in the places erts keeps it, so the
+  next steps, each with a measurement, are direct calls between lowered functions (no trap while the callee is lowered and
+  the C stack depth is bounded, a trap otherwise), x registers in C locals between calls, and the `Type` chunk's argument
+  types to drop tests.
+- **Left out on purpose.** Stubs live in the function's old code, so a function too small for them stays interpreted (the loader
+  pads only NIF candidates; the padding patch of M0 is not written), and the attach is explicit, not on module load.
 
 ## Limits (expected)
 

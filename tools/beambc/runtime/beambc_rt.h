@@ -1,0 +1,90 @@
+/* beambc runtime glue: what the C that tools/beambc/lower_c.rb writes needs from erts (OTP-29, the interpreter build).
+ * Included by every generated module and by beambc_rt.c; compiled into erts (docs/notes/beam-pathb.md, "Integration with
+ * erts"). A lowered function is entered from the emulator through call_bif (a loaded function's first two words are
+ * patched), and leaves it with a value (return to the caller), with THE_NON_VALUE and freason TRAP and c_p->i (a call or a
+ * tail call, handled by the emulator), or with THE_NON_VALUE and another freason (an exception). */
+#ifndef BEAMBC_RT_H
+#define BEAMBC_RT_H
+
+#ifdef HAVE_CONFIG_H
+#  include "config.h"
+#endif
+#include "sys.h"
+#include "erl_vm.h"
+#include "global.h"
+#include "bif.h"
+#include "error.h"
+#include "module.h"
+#include "code_ix.h"
+#include "export.h"
+#include "beam_code.h"
+#include "beam_common.h"
+#include "erl_utils.h"
+
+typedef Eterm (*BcFn)(Process *c_p, Eterm *reg, ErtsCodePtr I);
+
+typedef struct { const char *module, *function; unsigned arity; } BcImport;
+typedef struct { const char *function; unsigned arity; } BcLocal;
+
+typedef struct {
+    const char *name;
+    unsigned arity;
+    BcFn entry;               /* the function entered from the emulator */
+    unsigned nstubs;          /* resume points: one stub in the function's code each */
+    const BcFn *stub_fns;     /* the function a stub calls, one per resume point */
+    BeamInstr **stub_addrs;   /* filled in by bc_attach: the address of each stub's call_bif word */
+} BcFunc;
+
+typedef struct {
+    const char *module;
+    unsigned natoms;  const char *const *atom_names;  Eterm *atoms;   /* BEAM atom index i is atoms[i] (0 is unused: nil) */
+    unsigned nimports; const BcImport *imports;       Export **imp;
+    unsigned nlocals;  const BcLocal *locals;         ErtsCodePtr *loc;
+    unsigned nfuncs;   BcFunc *funcs;
+} BcModule;
+
+/* generated: the table of all lowered modules, ending in NULL */
+extern BcModule *const bc_modules[];
+
+/* A frame: ns y registers and the continuation-pointer word. Returns the new stack top. */
+static ERTS_INLINE Eterm *bc_allocate(Process *c_p, Eterm *reg, Eterm *E, Uint ns, Uint nh, Uint live)
+{
+    Uint need = ns + 1 + nh;
+    if (ERTS_UNLIKELY((E - c_p->htop) < (need + S_RESERVED))) {
+        c_p->stop = E;
+        c_p->fcalls -= erts_garbage_collect_nobump(c_p, need, reg, live, c_p->fcalls);
+        E = c_p->stop;
+    }
+    E -= ns + 1;
+    *E = NIL;
+    return E;
+}
+
+/* test_heap: nh words of heap */
+static ERTS_INLINE Eterm *bc_test_heap(Process *c_p, Eterm *reg, Eterm *E, Uint nh, Uint live)
+{
+    if (ERTS_UNLIKELY((E - c_p->htop) < (nh + S_RESERVED))) {
+        c_p->stop = E;
+        c_p->fcalls -= erts_garbage_collect_nobump(c_p, nh, reg, live, c_p->fcalls);
+        E = c_p->stop;
+    }
+    return E;
+}
+
+static ERTS_INLINE Eterm *bc_hp(Process *c_p, Uint n)
+{
+    Eterm *hp = c_p->htop;
+    c_p->htop += n;
+    return hp;
+}
+
+/* An exception leaves with a code pointer in E[0], as a function called from the emulator does: erts walks the stack from
+ * there. In a frame E[0] is NIL (the slot is the callee's continuation pointer); the function's reserved stub stands in. */
+#define BC_MARK(E, STUB) do { if ((E)[0] == NIL) (E)[0] = (STUB); } while (0)
+#define BC_RAISE(R, STUB) do { c_p->freason = (R); c_p->current = NULL; BC_MARK(E, STUB); c_p->stop = E; return THE_NON_VALUE; } while (0)
+/* a failed arithmetic or comparison BIF in a body: the error is the BIF's, with its arguments (as handle_error wants them) */
+#define BC_BIF_ERROR(EP, A, B, STUB) do { reg[0] = (A); reg[1] = (B); BC_MARK(E, STUB); c_p->stop = E; c_p->current = &(EP)->info.mfa; return THE_NON_VALUE; } while (0)
+
+static ERTS_INLINE Eterm bc_dispatch_addr(Export *ep) { return (Eterm) ep->dispatch.addresses[erts_active_code_ix()]; }
+
+#endif

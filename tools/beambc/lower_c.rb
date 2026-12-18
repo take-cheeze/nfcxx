@@ -1,0 +1,312 @@
+# frozen_string_literal: true
+
+# The lowering of BEAM functions to C against erts's own term macros (docs/notes/beam-pathb.md, "Lowering"). The C is compiled
+# with the compiler that builds erts (nfcc for the whole path, or the host's), linked into erts, and attached to a loaded
+# module at run time (tools/beambc/runtime/beambc_rt.c). A function the lowering does not take whole stays interpreted.
+#
+# One C function per BEAM function, `static Eterm f<N>(Process *c_p, Eterm *reg, int entry)`: entry 0 is the function's start,
+# entry K the Kth resume point, the instruction after the Kth non-tail call. x registers stay in `reg`, y registers on the
+# process stack (E[1 + n], E[0] is the continuation-pointer word), so the state at a call is the one the emulator already
+# keeps. Every call is a trap to the emulator (c_p->i, freason TRAP) with the return address a stub that calls back in.
+require_relative "beam_file"
+
+module Beambc
+  class Unsupported < StandardError; end
+
+  class LowerC
+    SMALL_MAX = (1 << 59) - 1
+    SMALL_MIN = -(1 << 59)
+
+    # erlang:Name/Arity imports that the lowering knows how to do inline
+    ARITH = { "+" => ["add", "erts_mixed_plus", "+"], "-" => ["sub", "erts_mixed_minus", "-"], "*" => ["mul", "erts_mixed_times", "*"] }.freeze
+
+    attr_reader :skipped
+
+    def initialize(bf, prefix)
+      @bf = bf
+      @p = prefix
+      @skipped = []
+      @fn_by_entry = {}
+      bf.functions.each_with_index { |f, i| @fn_by_entry[f[:entry]] = [i, f] }
+    end
+
+    def cstr(s)
+      "\"" + s.b.each_byte.map { |b| (b >= 32 && b < 127 && b != 34 && b != 92 && b != 63) ? b.chr : format("\\%03o", b) }.join + "\""
+    end
+
+    def generate
+      out = []
+      funcs = []
+      @locals = [] # [name_atom_index, arity] referenced by calls, in order of first use
+      bf = @bf
+      bf.functions.each_with_index do |f, idx|
+        begin
+          code, nres = lower_function(f, idx)
+          out << code
+          funcs << [idx, f, nres]
+        rescue Unsupported => e
+          @skipped << [bf.atom_name(f[:name]), f[:arity], e.message]
+        end
+      end
+      head = []
+      head << "/* module #{bf.module_name}: #{funcs.size} functions lowered, #{@skipped.size} left to the interpreter */"
+      head << "static const char *const #{@p}atom_names[] = {#{bf.atoms.map { |a| cstr(a) }.join(', ')}};"
+      head << "static Eterm #{@p}atoms[#{bf.atoms.size + 1}];"
+      imps = bf.imports.map { |m, f, a| "{#{cstr(bf.atom_name(m))}, #{cstr(bf.atom_name(f))}, #{a}}" }
+      head << "static const BcImport #{@p}imports[] = {#{imps.empty? ? '{0, 0, 0}' : imps.join(', ')}};"
+      head << "static Export *#{@p}imp[#{[bf.imports.size, 1].max}];"
+      locs = @locals.map { |n, a| "{#{cstr(bf.atom_name(n))}, #{a}}" }
+      head << "static const BcLocal #{@p}locals[] = {#{locs.empty? ? '{0, 0}' : locs.join(', ')}};"
+      head << "static ErtsCodePtr #{@p}loc[#{[@locals.size, 1].max}];"
+      head << "static BcFn const #{@p}dummy_fn = 0;"
+      # forward declarations of the entries and resume functions
+      decl = funcs.flat_map do |idx, _f, nres|
+        ["static Eterm #{@p}e#{idx}(Process *, Eterm *, ErtsCodePtr);"] + (1..nres).map { |k| "static Eterm #{@p}e#{idx}_r#{k}(Process *, Eterm *, ErtsCodePtr);" }
+      end
+      funcs.each { |idx, _f, nres| decl << "static BeamInstr *#{@p}sa#{idx}[#{nres + 1}];" }
+      tail = []
+      funcs.each do |idx, f, nres|
+        # stub 0 is the error stub, only for a function with a frame (without one E[0] is already the caller's continuation pointer)
+        has_frame = f[:code].any? { |_, n, _| n.start_with?("allocate") }
+        tail << "static const BcFn #{@p}sf#{idx}[] = {#{([has_frame ? "#{@p}e#{idx}" : "0"] + (1..nres).map { |k| "#{@p}e#{idx}_r#{k}" }).join(', ')}};"
+      end
+      tail << "static BcFunc #{@p}funcs[] = {"
+      funcs.each do |idx, f, nres|
+        tail << "    {#{cstr(bf.atom_name(f[:name]))}, #{f[:arity]}, #{@p}e#{idx}, #{nres + 1}, #{@p}sf#{idx}, #{@p}sa#{idx}},"
+      end
+      tail << "    {0, 0, 0, 0, 0, 0}};"
+      tail << "BcModule #{@p}module = {#{cstr(bf.module_name)}, #{bf.atoms.size}, #{@p}atom_names, #{@p}atoms, #{bf.imports.size}, #{@p}imports, #{@p}imp, #{@locals.size}, #{@p}locals, #{@p}loc, #{funcs.size}, #{@p}funcs};"
+      (head + decl + out + tail).join("\n") + "\n"
+    end
+
+    private
+
+    def local_index(name, arity)
+      i = @locals.index([name, arity])
+      return i if i
+
+      @locals << [name, arity]
+      @locals.size - 1
+    end
+
+    # ---- operands ------------------------------------------------------------------------------------------------
+
+    def val(o)
+      case o[0]
+      when :x, :xt then "reg[#{o[1]}]"
+      when :y, :yt then "E[#{o[1] + 1}]"
+      when :a then o[1].zero? ? "NIL" : "#{@p}atoms[#{o[1]}]"
+      when :i
+        raise Unsupported, "integer #{o[1]} is not a small" unless o[1].between?(SMALL_MIN, SMALL_MAX)
+
+        "make_small(#{o[1]}L)"
+      else raise Unsupported, "operand #{o[0]}"
+      end
+    end
+
+    def dst(o)
+      case o[0]
+      when :x, :xt then "reg[#{o[1]}]"
+      when :y, :yt then "E[#{o[1] + 1}]"
+      else raise Unsupported, "destination #{o[0]}"
+      end
+    end
+
+    def num(o)
+      raise Unsupported, "operand #{o[0]} where a number is expected" unless o[0] == :u
+
+      o[1]
+    end
+
+    def heap_words(o)
+      case o[0]
+      when :u then o[1].to_s
+      when :alloc then (o[1].map { |k, n| "#{n} * #{['1', 'FLOAT_SIZE_OBJECT', 'ERL_FUN_SIZE'][k]}" }.join(" + ").then { |s| s.empty? ? "0" : s })
+      else raise Unsupported, "heap size operand #{o[0]}"
+      end
+    end
+
+    def lbl(o)
+      raise Unsupported, "label operand #{o[0]}" unless o[0] == :f
+
+      o[1]
+    end
+
+    # ---- one function --------------------------------------------------------------------------------------------
+
+    def lower_function(f, idx)
+      @idx = idx
+      @nres = 0
+      @fn = f
+      body = []
+      f[:code].each { |_op, name, ops| body.concat(instruction(name, ops)) }
+      used_labels = {}
+      body.each { |l| l.scan(/goto L(\d+);/) { |(n)| used_labels[n.to_i] = true } }
+      header = []
+      header << "static Eterm #{@p}f#{idx}(Process *c_p, Eterm *reg, int entry)"
+      header << "{"
+      header << "    Eterm *E = c_p->stop;"
+      header << "    switch (entry) {"
+      header << "    case 0: break;"
+      (1..@nres).each { |k| header << "    case #{k}: goto R#{k};" }
+      header << "    }"
+      lines = body.reject { |l| (m = l.match(/\AL(\d+):;\z/)) && !used_labels[m[1].to_i] }
+      fi = f[:info_label]
+      code = header + lines
+      # the function_clause exit: the func_info label (no clause matched; the arguments are still in x0..x(arity-1))
+      code << "L#{fi}:; c_p->freason = EXC_FUNCTION_CLAUSE; BC_MARK(E, #{errstub}); c_p->stop = E; return THE_NON_VALUE;" if used_labels[fi]
+      code << "    c_p->freason = EXC_FUNCTION_CLAUSE; BC_MARK(E, #{errstub}); c_p->stop = E; return THE_NON_VALUE; /* fell off the end */"
+      code << "}"
+      code << "static Eterm #{@p}e#{idx}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, 0); }"
+      (1..@nres).each { |k| code << "static Eterm #{@p}e#{idx}_r#{k}(Process *c_p, Eterm *reg, ErtsCodePtr I) { (void) I; return #{@p}f#{idx}(c_p, reg, #{k}); }" }
+      [code.join("\n"), @nres]
+    end
+
+    def errstub = "(Eterm) #{@p}sa#{@idx}[0]"
+
+    def fail_to(o)
+      "goto L#{lbl(o)};"
+    end
+
+    def trap(addr, arity)
+      "{ c_p->stop = E; c_p->i = (ErtsCodePtr) (#{addr}); c_p->arity = #{arity}; c_p->freason = TRAP; return THE_NON_VALUE; }"
+    end
+
+    def resume_point
+      @nres += 1
+      @nres
+    end
+
+    def local_target(l)
+      entry = @fn_by_entry[lbl(l)] or raise Unsupported, "call to label #{lbl(l)}, not a function entry"
+      _i, tf = entry
+      "#{@p}loc[#{local_index(tf[:name], tf[:arity])}]"
+    end
+
+    def ext_target(o)
+      "bc_dispatch_addr(#{@p}imp[#{num(o)}])"
+    end
+
+    def small2(a, b) = "is_small(#{a}) && is_small(#{b})"
+
+    def instruction(name, ops)
+      case name
+      when "label" then ["L#{ops[0][1]}:;"]
+      when "line", "nif_start", "executable_line", "debug_line", "int_code_end" then []
+      when "move" then ["#{dst(ops[1])} = #{val(ops[0])};"]
+      when "swap" then ["{ Eterm t = #{val(ops[0])}; #{dst(ops[0])} = #{val(ops[1])}; #{dst(ops[1])} = t; }"]
+      when "jump" then [fail_to(ops[0])]
+      when "return" then ["c_p->stop = E; return reg[0];"]
+
+      # calls: every call is a trap to the emulator; a non-tail call returns to a stub that calls the resume point
+      when "call"
+        k = resume_point
+        ["E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];", trap(local_target(ops[1]), num(ops[0])), "R#{k}:;"]
+      when "call_ext"
+        k = resume_point
+        ["E[0] = (Eterm) #{@p}sa#{@idx}[#{k}];", trap(ext_target(ops[1]), num(ops[0])), "R#{k}:;"]
+      when "call_only" then [trap(local_target(ops[1]), num(ops[0]))]
+      when "call_ext_only" then [trap(ext_target(ops[1]), num(ops[0]))]
+      when "call_last" then ["E += #{num(ops[2]) + 1};", trap(local_target(ops[1]), num(ops[0]))]
+      when "call_ext_last" then ["E += #{num(ops[2]) + 1};", trap(ext_target(ops[1]), num(ops[0]))]
+
+      # the stack frame and the heap
+      when "allocate" then ["E = bc_allocate(c_p, reg, E, #{num(ops[0])}, 0, #{num(ops[1])});"]
+      when "allocate_heap" then ["E = bc_allocate(c_p, reg, E, #{num(ops[0])}, #{heap_words(ops[1])}, #{num(ops[2])});"]
+      when "allocate_zero"
+        s = num(ops[0])
+        ["E = bc_allocate(c_p, reg, E, #{s}, 0, #{num(ops[1])});"] + (1..s).map { |i| "E[#{i}] = NIL;" }
+      when "allocate_heap_zero"
+        s = num(ops[0])
+        ["E = bc_allocate(c_p, reg, E, #{s}, #{heap_words(ops[1])}, #{num(ops[2])});"] + (1..s).map { |i| "E[#{i}] = NIL;" }
+      when "test_heap" then ["E = bc_test_heap(c_p, reg, E, #{heap_words(ops[0])}, #{num(ops[1])});"]
+      when "deallocate" then ["E += #{num(ops[0]) + 1};"]
+      when "trim" then ["{ Eterm cp = E[0]; E += #{num(ops[0])}; E[0] = cp; }"]
+      when "init" then ["#{dst(ops[0])} = NIL;"]
+      when "init_yregs" then ops[0][1].map { |y| "#{dst(y)} = NIL;" }
+
+      # type tests and comparisons: jump to the label when the test fails
+      when "is_integer" then ["if (!is_integer(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_atom" then ["if (!is_atom(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_nil" then ["if (#{val(ops[1])} != NIL) #{fail_to(ops[0])}"]
+      when "is_list" then ["{ Eterm v = #{val(ops[1])}; if (!(is_list(v) || is_nil(v))) #{fail_to(ops[0])} }"]
+      when "is_nonempty_list" then ["if (!is_list(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_tuple" then ["if (!is_tuple(#{val(ops[1])})) #{fail_to(ops[0])}"]
+      when "is_boolean" then ["{ Eterm v = #{val(ops[1])}; if (v != am_true && v != am_false) #{fail_to(ops[0])} }"]
+      when "test_arity" then ["{ Eterm v = #{val(ops[1])}; if (!(is_tuple(v) && arityval(*tuple_val(v)) == #{num(ops[2])})) #{fail_to(ops[0])} }"]
+      when "is_tagged_tuple"
+        ["{ Eterm v = #{val(ops[1])}; if (!(is_tuple(v) && arityval(*tuple_val(v)) == #{num(ops[2])} && tuple_val(v)[1] == #{val(ops[3])})) #{fail_to(ops[0])} }"]
+      when "is_eq_exact" then ["if (!EQ(#{val(ops[1])}, #{val(ops[2])})) #{fail_to(ops[0])}"]
+      when "is_ne_exact" then ["if (EQ(#{val(ops[1])}, #{val(ops[2])})) #{fail_to(ops[0])}"]
+      when "is_eq" then ["if (!CMP_EQ(#{val(ops[1])}, #{val(ops[2])})) #{fail_to(ops[0])}"]
+      when "is_ne" then ["if (CMP_EQ(#{val(ops[1])}, #{val(ops[2])})) #{fail_to(ops[0])}"]
+      when "is_lt", "is_ge"
+        a = val(ops[1])
+        b = val(ops[2])
+        op = name == "is_lt" ? "<" : ">="
+        cmp = name == "is_lt" ? "CMP_LT(a, b)" : "CMP_GE(a, b)"
+        ["{ Eterm a = #{a}, b = #{b}; if (#{small2('a', 'b')}) { if (!((Sint) a #{op} (Sint) b)) #{fail_to(ops[0])} } else if (!#{cmp}) #{fail_to(ops[0])} }"]
+
+      # selection
+      when "select_val"
+        pairs = ops[2][1].each_slice(2).to_a
+        l = ["{ Eterm v = #{val(ops[0])};"]
+        pairs.each { |v, f| l << "  if (v == #{val(v)}) #{fail_to(f)}" }
+        l << "  #{fail_to(ops[1])} }"
+        l
+      when "select_tuple_arity"
+        pairs = ops[2][1].each_slice(2).to_a
+        l = ["{ Eterm v = #{val(ops[0])}; Uint ar = arityval(*tuple_val(v));"]
+        pairs.each { |v, f| l << "  if (ar == #{num(v)}) #{fail_to(f)}" }
+        l << "  #{fail_to(ops[1])} }"
+        l
+
+      # data
+      when "get_list"
+        ["{ Eterm *l = list_val(#{val(ops[0])}); Eterm hd = CAR(l), tl = CDR(l); #{dst(ops[1])} = hd; #{dst(ops[2])} = tl; }"]
+      when "get_hd" then ["#{dst(ops[1])} = CAR(list_val(#{val(ops[0])}));"]
+      when "get_tl" then ["#{dst(ops[1])} = CDR(list_val(#{val(ops[0])}));"]
+      when "put_list"
+        ["{ Eterm *hp = bc_hp(c_p, 2); hp[0] = #{val(ops[0])}; hp[1] = #{val(ops[1])}; #{dst(ops[2])} = make_list(hp); }"]
+      when "get_tuple_element" then ["#{dst(ops[2])} = tuple_val(#{val(ops[0])})[#{num(ops[1]) + 1}];"]
+      when "set_tuple_element" then ["tuple_val(#{val(ops[1])})[#{num(ops[2]) + 1}] = #{val(ops[0])};"]
+      when "put_tuple2"
+        elems = ops[1][1]
+        l = ["{ Eterm *hp = bc_hp(c_p, #{elems.size + 1}); hp[0] = make_arityval(#{elems.size});"]
+        elems.each_with_index { |e, i| l << "  hp[#{i + 1}] = #{val(e)};" }
+        l << "  #{dst(ops[0])} = make_tuple(hp); }"
+        l
+
+      # arithmetic: + - * on small integers inline, the rest through erts's arithmetic functions
+      when "gc_bif2"
+        imp = @bf.imports.fetch(num(ops[2]))
+        mod = @bf.atom_name(imp[0])
+        fun = @bf.atom_name(imp[1])
+        raise Unsupported, "gc_bif2 #{mod}:#{fun}" unless mod == "erlang" && ARITH.key?(fun)
+
+        _n, slow, sym = ARITH[fun]
+        fail = ops[0][1].zero? ? "BC_BIF_ERROR(#{@p}imp[#{num(ops[2])}], a, b, #{errstub});" : fail_to(ops[0])
+        fast = if sym == "*"
+                 "Sint x; if (!__builtin_mul_overflow(signed_val(a), signed_val(b), &x) && x >= MIN_SMALL && x <= MAX_SMALL) { #{dst(ops[5])} = make_small(x); break; }"
+               else
+                 "Sint x = signed_val(a) #{sym} signed_val(b); if (x >= MIN_SMALL && x <= MAX_SMALL) { #{dst(ops[5])} = make_small(x); break; }"
+               end
+        [
+          "{ Eterm a = #{val(ops[3])}, b = #{val(ops[4])};",
+          "  do {",
+          "    if (is_small(a) && is_small(b)) { #{fast} }",
+          "    { Eterm r; c_p->stop = E; r = #{slow}(c_p, a, b); E = c_p->stop;",
+          "      if (is_non_value(r)) { #{fail} }",
+          "      #{dst(ops[5])} = r; }",
+          "  } while (0); }"
+        ]
+
+      # errors
+      when "badmatch" then ["c_p->fvalue = #{val(ops[0])}; BC_RAISE(BADMATCH, #{errstub});"]
+      when "case_end" then ["c_p->fvalue = #{val(ops[0])}; BC_RAISE(EXC_CASE_CLAUSE, #{errstub});"]
+      when "if_end" then ["BC_RAISE(EXC_IF_CLAUSE, #{errstub});"]
+      else raise Unsupported, "instruction #{name}"
+      end
+    end
+  end
+end
