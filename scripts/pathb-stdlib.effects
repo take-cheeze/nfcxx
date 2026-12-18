@@ -452,3 +452,8 @@
 ; the pair of an iterator and a flag, as insert's.
 (system-effects "_ZNSt3mapI" "E16insert_or_assignI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy move))
 (system-effects "_ZNSt13unordered_mapI" "E16insert_or_assignI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy move))
+; std::regex_traits<char>::value(char, int) parses one digit with a local std::istringstream (`is >> std::hex >> __v`, read only when the stream
+; did not fail). Its body is checked as `uninitialized: __v`, since extraction contracts need an initialized target (an extraction may leave it
+; unchanged: tests/pathb-borrow/fstreams/ifstream_extract_uninit.cpp). The function reads and writes nothing but its scalar arguments and the
+; (empty) traits object, so it is described as such.
+(system-effects "_ZNKSt7__cxx1112regex_traitsIcE" "5valueEci" (returns) (may-throw) (args addr value value))
