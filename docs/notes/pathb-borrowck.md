@@ -1951,6 +1951,81 @@ flag), `std::vector<bool>` (`_Bit_reference` and `_Bit_iterator` are pointer-hol
 internals `_M_mutate`/`_S_copy`/`char_traits::copy` (counted copies whose bounds the callers establish; only the members that call them are described),
 and a first-party function that itself has no summary (`nfcpoly::detail::Var::Var(Var &&)`, `nfcuop::Match::operator[]`).
 
+### Library contracts, seventh batch (`tests/pathb-borrow/library7/`)
+
+The census (`scripts/pathb-borrowck-census.sh`, with the callee named in `calls require lifetime/effect contracts`) was read once more,
+and the candidates of the plan were tried one by one (a function per everyday use, the refusal naming the callee). Most of the list already
+passed on main (`std::to_string`, `std::stoi` family, `std::getline`, `snprintf` with string arguments, the `std::map`/`std::set`/
+`std::unordered_map` lookups and insertions of plain keys and values, `std::pair` and `std::tuple` of scalars, `std::min`/`std::max`/`std::abs`/
+`std::swap` of scalars, and the inserters of scalars). What was missing, and is added (`pathb-libc.effects`, `pathb-stdio.effects`,
+`pathb-string.effects`, `pathb-stdlib.effects`; each has an accepted and a must-reject fixture in `library7/`):
+
+**<math.h> over scalars** (`math_ok.cpp`, `math_uninit_refused.cpp`): `sqrt`, the trigonometric, hyperbolic, exponential and logarithmic
+functions, `pow`, `atan2`, `fmod`, `hypot`, `fmin`/`fmax`, `copysign`, `round`, `rint`, `cbrt`, `ldexp`, `lround`/`llround`/`lrint`, in their
+`double` and `float` forms (`fabs`, `floor`, `ceil`, `trunc` were already there). They read and write no program memory; the domain and range
+errors set `errno`, the thread-local slot `__errno_location` names, which holds no local address (the trust of `strtod` and `std::stoi`), and
+raise floating-point status flags, which the checker does not model. The ones that write through a pointer (`frexp`, `modf`, `remquo`,
+`sincos`) are not described. An uninitialized argument is reported as for any value.
+
+**Stream inserters** (`pathb-stdio.effects`): `operator<<(const void *)` takes the pointer as `(addr void)` (the place must be live and its loans
+active: a pointer to an object that ended is `use-after-scope`, `ostream_pointer_dead_refused.cpp`; no byte is read and nothing is kept);
+`operator<<(std::string_view)` has **no contract** (a first version used `byval-deep`, and a review showed it accepts a view of
+uninitialized bytes and one longer than its buffer: the deep read checks neither): `ostream_string_view_*_refused.cpp`. Not
+detected-and-refused any more means refused outright. The `<iomanip>` manipulators with an argument (`setw`, `setprecision`, `setfill`, `setiosflags`, `resetiosflags`, `setbase`) store a one-field
+struct of scalars into the stream's `ios_base`, which an inferred body cannot reach (it goes through the virtual base's offset in the vtable),
+so the inserter has a contract (`iomanip_ok.cpp`). The `ios_base` manipulators (`std::hex`, `std::fixed`, `std::boolalpha`, `std::left`, ...) are
+passed to `operator<<(ios_base &(*)(ios_base &))` and `operator>>` with the existing `(manipulator void)` mode: only a library function
+named directly in the call is accepted, so a manipulator of the program (which could keep the stream's address) and a function pointer
+held in a variable are refused (`iomanip_user_manipulator_refused.cpp`, `iomanip_pointer_manipulator_refused.cpp`). `is >> std::ws` stays
+refused (`ws` is a declaration with no definition in the module, so it is not a library function the checker can name).
+
+**std::string, counted overloads** (`string_counted_ok.cpp`): `insert(pos, const char *, n)`, `replace(pos, len, const char *, n)`,
+`replace(pos, len, n, c)`, `replace(pos, len, string, pos2, n)`, `insert(pos, string, pos2, n)`, `assign(n, c)`, `assign(string, pos, n)` and the
+const `find(const char *, pos, n)` (`counted`, so a count past a local array, `string_counted_past_refused.cpp`, and uninitialized
+characters, `string_insert_uninit_refused.cpp`, are reported; a pointer into the string that is used after the write is `loan-conflict`,
+`string_insert_stale_pointer_refused.cpp`). `std::char_traits<char>::copy` and `move` (std:: and `__gnu_cxx::`; the sixth batch left them out) are `memcpy` and `memmove`
+(`char_traits_ok.cpp`, `char_traits_past_refused.cpp`, `char_traits_uninit_source_refused.cpp`), `char_traits<char>::find` reads its count like
+`memchr` and returns an unknown pointer, and `std::__throw_out_of_range_fmt(const char *, ...)` is NOT described (a first version used the `printf` tail rule, which accepts `"%s"` with an int
+and a format with missing arguments: `throw_fmt_*_refused.cpp`).
+
+**std::less<T *>, error categories** (`pathb-stdlib.effects`): `std::less<P *>::operator()` (`(system-effects "_ZNKSt4lessIP" "EclE" ... addr addr addr)`:
+only pointer instantiations, whose comparison is built in) orders two pointer values and reads neither object (`less_pointer_ok.cpp`; a dead
+object's address is `use-after-scope`, `less_pointer_dead_refused.cpp`); it is what `std::string::_M_disjunct` calls. `std::system_category()` and
+`generic_category()` return static objects of `libstdc++.so` (an external result), and `std::error_code`'s `operator==` reads two `error_code`s, so
+`std::error_code(errno, std::system_category())` is accepted (`error_code_ok.cpp`). A category object of the program's own has virtual
+members and is refused where it is destroyed (`known_error_code_local_category_refused.cpp`).
+
+**std::map and std::unordered_map `insert_or_assign(key, value)`** (`pathb-stdlib.effects`, `map_assign_ok.cpp`): the key is copied (or moved from) and the
+mapped value assigned from the forwarded argument, under the `move` rule of `operator[]`'s assignment: a scalar that is not a pointer, a
+`std::string`, a plain struct, or a pointer that is external or null. A pointer to a local (`map_assign_local_pointer_refused.cpp`), a struct holding one
+and a `std::string_view` (`map_assign_view_refused.cpp`) get no contract, and a reference to a mapped value that is used after the call is
+`loan-conflict` (`map_assign_stale_iterator_refused.cpp`).
+
+**Known gaps** (each is the current behaviour, not a contract):
+
+- `insert_or_assign`'s hint overload `(const_iterator, key, value)` has four parameters, the contract three: it is not matched and stays refused
+  (`map_assign_hint_refused.cpp`).
+- `std::char_traits<char>::copy(&s[0], p, n)` into an owned string with `n` past its size is accepted (the destination has no extent), and so is
+  `s.insert(0, p, n)` / `replace` with a local pointer `p` whose `n` bytes are read from an owned or external region of unknown extent.
+- A `counted` read through a pointer into an owned buffer has no extent: `s.insert(0, t.c_str(), 1000)` and `s.find(t.c_str(), 0, 1000)` are accepted, as
+  `s.append(t.c_str(), 1000)` is on main (the count is checked against a local array only). A `std::string_view` built with
+  `string_view(ptr, n)` and printed has the same hole (the view constructor does not tie `n` to the buffer, sixth batch).
+- `std::char_traits<char>::copy(&s[0], s.c_str() + 1, 3)` (two ranges of one owned buffer) is accepted: overlap is refused only between local places, as for
+  `memcpy` on main. `copy(a + 1, a, 4)` on a local array is refused (`overlapping mutating call arguments`).
+- `std::array` (`operator[]`, `at`, `front`, `data`), `std::optional` `operator*`/`value`/`value_or` (the engaged flag is not tracked, and a batch-4 fixture
+  keeps a disengaged read refused), `std::pair<std::string, int>("lit", n)` (the `std::forward` of a character array reference still has no
+  effective contract), `std::minmax` (a pair of references to its arguments), `vector<pair<..>>::emplace_back(a, b)` and `i >> std::ws` stay refused.
+- `std::less<T *>` is described for every pointee, including a function pointer or a pointer to a class with an overloaded `operator<` (the
+  comparison of two pointers is built in, whatever the pointee).
+
+**Census** (`scripts/pathb-borrowck-census.sh` with the callee named in the refusal, a temporary patch not committed; the gate view with the
+eight effects files, `-j 2 -t 900`; origin/main with the fifth batch (before #2730) against this branch, the 99 first-party files, of 154, that both runs finished,
+91 dumped). Refused functions 2983 -> 2876 (-107), checked 4845 -> 4861, 0 errors before and after, no check exit 1, 2 or crash, every file keeps
+its exit status (83 exit 3, 8 exit 0), and no file gained a refusal. The drop is the `<math.h>` calls, the stream inserters, `std::less<const char *>`
+(`std::string::_M_disjunct`) and the error categories. `tests/pathb-borrow/run.sh` passes 1922 (after merging #2730), `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh`
+pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the
+`no_such_file.ir` stderr difference).
+
 ### Heap allocation (`scripts/pathb-heap.effects`)
 
 The global `operator new` forms return external memory, and the `operator delete` forms take it:

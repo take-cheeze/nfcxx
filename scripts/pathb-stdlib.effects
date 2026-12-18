@@ -434,3 +434,21 @@
 ; sees no local of the caller (the exception was copied to the heap when thrown).
 (call-effects "_ZNSt15__exception_ptr13exception_ptr9_M_addrefEv" (returns void) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt15__exception_ptr13exception_ptrE"))))
 (call-effects "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv" (returns void) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt15__exception_ptr13exception_ptrE"))))
+
+;
+; Library batch 7. std::less<T *>::operator() orders two pointers (a total order, and no byte of either object is read): the pointers are
+; passed by value and not kept, so the objects they name only have to be live (addr void), as for the address of an operand of `==`. It is
+; what std::basic_string::_M_disjunct uses to tell whether a (const char *) argument overlaps the string.
+(system-effects "_ZNKSt4lessIP" "EclE" (returns) (nothrow) (args addr addr addr))
+; std::system_category() and std::generic_category() return the address of a static error_category object of libstdc++.so: external memory,
+; which no local reaches, so an std::error_code that keeps it (the category is the second field) holds no local address.
+(call-effects "_ZNSt3_V215system_categoryEv" (returns (ptr (const (struct "_ZNSt3_V214error_categoryE"))) (external)) (nothrow) (noescape) (closed) (args))
+(call-effects "_ZNSt3_V216generic_categoryEv" (returns (ptr (const (struct "_ZNSt3_V214error_categoryE"))) (external)) (nothrow) (noescape) (closed) (args))
+; std::error_code's equality compares the two values and the two category addresses (error_category::operator== is `this == &other`).
+(call-effects "_ZSteqRKSt10error_codeS1_" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZSt10error_code")) (read (struct "_ZSt10error_code"))))
+; insert_or_assign(key, value) of std::map and std::unordered_map: the key is built (copy) or moved from, and the mapped value assigned from the
+; forwarded argument, which must be a value of a kind the container may keep (the `move` rule: a scalar that is not a pointer, a std::string, a plain
+; struct, or a pointer that is external or null; another type, such as a string literal for a std::string value, has no contract). The result is
+; the pair of an iterator and a flag, as insert's.
+(system-effects "_ZNSt3mapI" "E16insert_or_assignI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy move))
+(system-effects "_ZNSt13unordered_mapI" "E16insert_or_assignI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy move))

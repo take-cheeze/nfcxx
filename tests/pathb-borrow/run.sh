@@ -1426,4 +1426,22 @@ for src in tests/pathb-borrow/library6/*.cpp; do
   echo "ok   $src (library contracts, sixth batch)"
   pass=$((pass + 1))
 done
+# Library contracts of the seventh batch (docs/notes/pathb-borrowck.md, "Library contracts, seventh batch"): <math.h> functions, the inserters of
+# a pointer and a std::string_view, the <iomanip> and ios_base manipulators, std::char_traits<char>::copy/move, the (const char *, n)
+# overloads of std::string's insert and replace, std::less<T *>, std::system_category and std::error_code's equality.
+# library7/*.cpp: lowered C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output); the accepted ones
+# and the must-reject mutations (an uninitialized or ended operand, a stale view, a count past a local buffer, a program's manipulator).
+for src in tests/pathb-borrow/library7/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (library contracts, seventh batch)"
+  pass=$((pass + 1))
+done
 echo "pass $pass fail 0"
