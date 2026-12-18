@@ -57,6 +57,14 @@ cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_
   -DMRBBC_POOL_CHUNK=1024 -DMRBBC_POOL_SMALL=256 -I"$onig_inc" \
   -o "$work/gc_test_cons8" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
 cons8_pid=$!
+# and that pool with the 4-byte object header (MRBBC_NARROW_HDR; the 4-byte value layout on a 64-bit host has no such pool)
+narrow_pid=
+if [ "${MRBBC_VALUE:-8}" != 4 ]; then
+  cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_GC_CONSERVATIVE=1 -DMRBBC_POOL_GRAN=8 \
+    -DMRBBC_POOL_CHUNK=1024 -DMRBBC_POOL_SMALL=256 -DMRBBC_NARROW_HDR=1 -I"$onig_inc" \
+    -o "$work/gc_test_narrow" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
+  narrow_pid=$!
+fi
 # gc_test with the symbol table of a small heap (MRBBC_SMALL_SYMBOLS, a microcontroller build's)
 cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_SMALL_SYMBOLS=1 -I"$onig_inc" \
   -o "$work/gc_test_small" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
@@ -220,6 +228,21 @@ elif ! got=$("$work/gc_test_cons8" 2>&1); then
   fail=1
 else
   echo "gc_test (conservative, 8-byte cells): $got"
+fi
+if [ -n "$narrow_pid" ]; then
+  if ! wait "$narrow_pid"; then
+    echo "FAIL gc_test (narrow header): the build failed"
+    fail=1
+  else
+    for th in "" 1; do
+      if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/gc_test_narrow" 2>&1); then
+        echo "FAIL gc_test (narrow header, threshold ${th:-default}): $got"
+        fail=1
+      else
+        echo "gc_test (narrow header, threshold ${th:-default}): $got"
+      fi
+    done
+  fi
 fi
 if ! wait "$small_pid"; then
   echo "FAIL gc_test (small symbol table): the build failed"

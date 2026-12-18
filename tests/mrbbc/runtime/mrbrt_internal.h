@@ -162,6 +162,16 @@ double mrbbc_crm_pow(double x, double y);
 #else
 #define MRBBC_GC_BITS 0
 #endif
+/* MRBBC_NARROW_HDR: the header is 4 bytes, kind, flags and block, for a microcontroller's conservative pool (POOL_BITS): an
+ * object's size is what its cell holds, and a malloc'd object keeps it in the word before the header. The pool's chunks and
+ * the malloc'd objects start 4 bytes past an 8-byte boundary, so objects stay 8-aligned, and kind and flags are where they
+ * are in the wide header (the last 8 bytes of a static object of the lowering, whose size word is then unused). */
+#ifndef MRBBC_NARROW_HDR
+#define MRBBC_NARROW_HDR 0
+#endif
+#if MRBBC_NARROW_HDR && !MRBBC_GC_BITS
+#error "MRBBC_NARROW_HDR needs the conservative collector's pool"
+#endif
 typedef struct GCHdr {
 #if !MRBBC_GC_WALK && !MRBBC_GC_BITS
   struct GCHdr *next;  /* every object, newest first */
@@ -169,7 +179,9 @@ typedef struct GCHdr {
   struct GCHdr *prev;  /* (a free by count unlinks the object) */
 #endif
 #endif
+#if !MRBBC_NARROW_HDR
   uint32_t size;
+#endif
   uint8_t kind;
   uint8_t marked : 1;
   uint8_t frozen : 1; /* independent of the mark bit, so collection preserves freeze */
