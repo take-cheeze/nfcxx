@@ -1357,6 +1357,7 @@ module MayFree
     return [true, []] if name_frees?(n)
     return [false, []] unless n.start_with?('_Z') # a C function
     return [false, []] if n =~ /\A_Zn[wa]/ # operator new
+    return [false, []] if n =~ /\A_ZSt(4moveI|7forwardI|9addressofI)/ # casts: no code runs
     deps = []
     s = n
     @closure_names.each do |c, ops|
@@ -4576,9 +4577,6 @@ class LocalLifetime
     return eh if eh
     summary = @call_effects.lookup(x[2].name)
     raise BorrowRefused, 'calls require lifetime/effect contracts' unless summary
-    if this_closure_frame? && MayFree.call?(x[2].name, x.drop(3))
-      raise BorrowRefused, "a function that holds a closure over this (or a std::function) calls something that may free or destroy an object"
-    end
     if summary[:throws] && x[2].name != @name
       # Unwinding out of this function is not a path: the runtime runs the destructors of its frames (the same
       # destructors the normal path checks at scope end), and every local dies with it. An enclosing try block of
@@ -4952,6 +4950,9 @@ class LocalLifetime
     end
     check_callable_ranges(summary, resolved, held_resolved, state) if SYSTEM_CALLABLE.key?(x[2].name)
     lcf_before_call(x[2].name, summary, resolved, held_resolved, state)
+    if this_closure_frame? && MayFree.call?(x[2].name, x.drop(3))
+      raise BorrowRefused, "a function that holds a closure over this (or a std::function) calls something that may free or destroy an object"
+    end
     # A loaded source is the pointer an argument holds before the call (an iterator's, which its operator++ moves).
     loaded = {}
     ((summary[:alias] || []).map { |a| [a, false] } + summary[:into].map { |t| [t[:source], true] }).each do |a, raw|
