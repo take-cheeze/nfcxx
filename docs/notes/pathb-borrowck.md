@@ -2014,7 +2014,7 @@ gives on main: a returned closure's loan kind is not derived from its call opera
 live is refused (`this_delete_this_refused.cpp`).
 
 **A callee that frees the object** (`this_callee_*_refused.cpp`, `this_owner_*_refused.cpp`, `this_algo_*_refused.cpp`). The refusal above was local to the
-frame. A frame that holds a closure over this (or a `std::function`, which may hold one) refuses every call that is not provably free-free
+frame. A frame that makes a closure over this (a local or temporary of a closure type that has the captured `this`; a `std::function` made of it holds a copy) refuses every call that is not provably free-free
 (`MayFree`, computed once per module from the call graph), by default, not by a list of what frees:
 
 - A first-party function may free when its body calls `free`, `operator delete`, a deleting destructor or `realloc`, makes an indirect call, or
@@ -2062,8 +2062,9 @@ frame. A frame that holds a closure over this (or a `std::function`, which may h
 
 The rule is deliberately coarse (a function that holds such a closure and also deletes some other object is refused, and so is `new`/`delete` of a local).
 Limits: the list of standard identifiers is fixed, and a plain standard container is trusted not to free the object even when its element is one the list admits
-(an element is plain only if it is a scalar, string or another plain instantiation, so it owns nothing of the program's); a frame with no closure over
-this and no `std::function` local is not guarded at all (`this_*` closures only, as for plain references). Not covered: an explicit destructor
+(an element is plain only if it is a scalar, string or another plain instantiation, so it owns nothing of the program's); a frame that makes no closure over
+this is not guarded at all (`this_*` closures only: a `std::function` over a reference parameter has the plain-reference gap, and the fixtures of `closures/` keep their
+library calls). Not covered: an explicit destructor
 call of a class whose destructor is trivial (no call is emitted, nothing is freed), and an object freed through a global owner by a callee the module cannot see.
 
 **Not covered, still refused.** The common first-party shape `S->def_command("x", [this](Call& c) { ... })` hands the closure to a function that

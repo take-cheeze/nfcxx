@@ -1086,7 +1086,7 @@ module MayFree
   NONALLOC = %w[size empty begin end cbegin cend rbegin rend crbegin crend front back data c_str at find count contains compare length capacity
                 max_size lower_bound upper_bound equal_range binary_search get get_deleter key_comp value_comp sort find_if find_if_not count_if
                 for_each accumulate any_of all_of none_of min_element max_element max min reverse fill copy iota equal mismatch is_sorted
-                adjacent_find swap_ranges lexicographical_compare find_first_of base fill_n copy_n clamp].each_with_object({}) { |t, h| h[t] = true }.freeze
+                adjacent_find swap_ranges lexicographical_compare find_first_of base fill_n copy_n clamp terminate].each_with_object({}) { |t, h| h[t] = true }.freeze
   NONALLOC_OPS = %w[ix eq ne lt gt le ge pl mi ps ng pp mm de pt cl].each_with_object({}) { |t, h| h[t] = true }.freeze
   NONALLOC_CLASSES = %w[__normal_iterator reverse_iterator move_iterator less greater equal_to not_equal_to less_equal greater_equal plus minus
                         multiplies divides modulus negate logical_and logical_or logical_not hash _Iter_less_iter _Val_less_iter _Iter_less_val
@@ -4593,10 +4593,11 @@ class LocalLifetime
     end
   end
 
-  # Whether this function has a local that is a closure over this, or a std::function (which may hold one).
+  # Whether this function makes a closure over this (a local or temporary of a closure type with the captured this, which a std::function
+  # made of it holds a copy of).
   def this_closure_frame?
     return @this_closure_frame unless @this_closure_frame.nil?
-    @this_closure_frame = @slot_info.values.any? { |si| !@layouts.this_offsets(si[2]).empty? || !lcf_function_offsets(si[2]).empty? }
+    @this_closure_frame = @slot_info.values.any? { |si| !@layouts.this_offsets(si[2]).empty? }
   end
 
   # A constructor or destructor by its Itanium name (C1E, C2E, C3E, D0Ev, D1Ev, D2Ev): a name that has one of them as part
