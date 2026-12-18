@@ -1,8 +1,8 @@
-# Entry point for tests/bc2cpp/mrbbc_discourse_rt.rb: the pinned request_tracker/rate_limiters/stack.rb,
+# Entry point for tests/bc2cpp/mrbbc_discourse_rt.rb: the pinned request_tracker/rate_limiters/stack.rb, plaintext_mentions.rb,
 # validators/email_address_validator.rb, site_settings/dependency_graph.rb and json_api_kit/api_version.rb, with the
 # fixtures of rt_fixtures.rb.
 #
-#   GROUP   one of stack, email, settings
+#   GROUP   one of stack, mentions, email, settings
 def attempt
   yield
 rescue StandardError => e
@@ -43,6 +43,20 @@ when 'stack'
   puts stack2.to_s, stack2.size, stack2.first, stack2.map(&:to_s).inspect
   puts attempt { stack2.insert_before(SecondLimiter, FirstLimiter) }
   puts attempt { stack2.frobnicate }.split(' ').first
+when 'mentions'
+  ['hello @alice and @bob_smith!', 'mail me@alice.example or (@carol)', '@alice', 'a<b> & @alice "q"', '', nil,
+   'x@alice @bob-smith. @Alice_', '@a @ab @a_'].each do |text|
+    mentions = PlaintextMentions.new(text)
+    puts mentions.usernames.inspect, mentions.render
+  end
+  known = PlaintextMentions.known_usernames(['@alice @dave', '@bob_smith @alice'])
+  puts known.include?('alice'), known.include?('dave'), known.include?('bob_smith')
+  puts PlaintextMentions.new('@alice @dave').render(known_usernames: %w[dave])
+  SiteSetting.enable_mentions = false
+  puts PlaintextMentions.new('@alice <hi>').render
+  SiteSetting.enable_mentions = true
+  SiteSetting.unicode_usernames = true
+  puts PlaintextMentions.new('hi @alice and @bob_smith').usernames.inspect
 when 'email'
   ['a@example.com', 'first.last+tag@sub.example.co.jp', 'no-at.example.com', '@example.com', 'a@', 'a..b@example.com',
    'a@exa mple.com', "#{'x' * 64}@example.com", "#{'x' * 65}@example.com", "a@#{'d' * 63}.#{'c' * 190}.com",

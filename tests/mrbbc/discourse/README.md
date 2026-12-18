@@ -696,5 +696,9 @@ implementations and must print the same bytes:
 The Ruby 3.3 reference prints a Hash as `{"a"=>1}` and mrbbc as `{"a" => 1}`, so the entry prints Hashes through `to_a`.
 
 `Stack` forwards other names to its Array through `method_missing`: `size`, `first` and `map(&:to_s)` are called on it, and
-`frobnicate` is the NoMethodError of a name the Array does not answer. `PlaintextMentions` is not here: it scans with
-`to_enum(:scan, re).map { Regexp.last_match }`, which needs an Enumerator over `scan` whose block sees `$~` of each match.
+`frobnicate` is the NoMethodError of a name the Array does not answer.
+
+`PlaintextMentions` scans with `to_enum(:scan, re).map { Regexp.last_match.dup }`; its group (mentions) runs eight texts
+(a mention at the start, after punctuation, inside an address, with `-`, `_` and a trailing `_`, nil and empty), the known
+usernames, a `known_usernames:` argument, mentions turned off, and `unicode_usernames` on. The fixtures give `User`,
+`SiteSetting`, `ERB::Util`, `UrlHelper`, `PrettyText::Helpers` and `Discourse.base_path`.

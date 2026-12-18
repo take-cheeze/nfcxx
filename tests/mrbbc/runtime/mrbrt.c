@@ -13281,6 +13281,19 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         r = *recv;
         break;
       }
+      if (tag_of(recv) == MRBBC_MATCH) {
+        /* a MatchData's copy: the same subject and offsets (nothing of a match changes), as Regexp.last_match.dup keeps one */
+        const MMatch *x = match_of(recv);
+        MMatch *mm;
+        long q;
+        mm = gc_alloc(GC_MATCH, sizeof *mm);
+        rc_push_item(&mm->str, x->str);
+        mm->n = x->n;
+        mm->pos = alloc(sizeof(long) * 2 * (size_t)x->n);
+        for (q = 0; q < 2 * x->n; q++) mm->pos[q] = x->pos[q];
+        r = ptr_value(MRBBC_MATCH, mm);
+        break;
+      }
       if (tag_of(recv) != MRBBC_OBJ && tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_STR &&
           tag_of(recv) != MRBBC_HASH) {
         char message[160];
@@ -18764,6 +18777,8 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
 /* to_enum(name = :each, *args).each { ... } and enum_for (the lowering's enum_each_site; argv[0] the receiver, argv[1..argc] the
  * name and the arguments): the program method `name` called with the arguments and the block, so the each yields what the
  * method yields and its value is the method's, as CRuby's Enumerator#each. A builtin method is not lowered. */
+static void str_scan_blk(MV *dst, const MV *recv, const MV *pat, const MV *blk);
+
 void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
   MV roots[1 + 16];
   MrbbcGCFrame frame;
@@ -18773,6 +18788,11 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
   int id;
   if (n > 15) mrbbc_raise("NotImplementedError", "to_enum with more than 15 arguments is not lowered yet");
   if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
+  /* a String's scan(pattern): each match yields as scan's block does, with $~ set to it (CRuby's to_enum(:scan, re).each) */
+  if (argc == 2 && tag_of(&argv[0]) == MRBBC_STR && strcmp(key, "scan") == 0) {
+    str_scan_blk(ret, &argv[0], &argv[2], blk);
+    return;
+  }
   id = user_method(&argv[0], key, n);
   if (id < 0) {
     char msg[320];
@@ -18784,6 +18804,44 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
   rc_fput(&roots[1], argv[0]);
   for (k = 0; k < n; k++) mv_fstore(&roots[2 + k], argv[k + 2]);
   mrbbc_user_call(id, ret, &roots[1], &roots[0], n);
+  mrbbc_gc_leave(&frame);
+}
+
+/* The block of a to_enum(...).map { }: the program's block runs for each value the method yields, and its value is kept in the
+ * Array (data: [the block, the Array]); several yielded values reach the block as several. */
+static void enum_map_collect(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  (void)passed;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], ary_of(&clo_of(blk)->cdata)->items[0]);
+  rc_fput(&roots[1], ary_of(&clo_of(blk)->cdata)->items[1]);
+  mrbbc_yield(&roots[2], &roots[0], argv, argc);
+  if (!mrbbc_unwinding()) mrbbc_ary_push(&roots[1], &roots[2]);
+  rc_fput(ret, roots[2]);
+  mrbbc_gc_leave(&frame);
+}
+
+/* to_enum(name, *args).map { ... } (the lowering's enum_each_site): the values of the block for what the method yields, in an
+ * Array, as CRuby's Enumerator#map (Enumerable's). The method runs as mrbbc_enum_each's, with a block that calls the program's. */
+void mrbbc_enum_map(MV *ret, MV *argv, long argc, const MV *blk) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], *blk);
+  mrbbc_ary_new(&roots[1], 0);
+  mrbbc_ary_new(&roots[2], 2);
+  mrbbc_ary_push(&roots[2], &roots[0]);
+  mrbbc_ary_push(&roots[2], &roots[1]);
+  {
+    MV collector, scratch = nil_value();
+    MrbbcGCFrame f2;
+    mrbbc_gc_enter(&f2, &collector, 1);
+    mrbbc_cblock(&collector, enum_map_collect, &roots[2], 0);
+    mrbbc_enum_each(&scratch, argv, argc, &collector);
+    mrbbc_gc_leave(&f2);
+  }
+  if (!mrbbc_unwinding()) rc_fput(ret, roots[1]);
   mrbbc_gc_leave(&frame);
 }
 

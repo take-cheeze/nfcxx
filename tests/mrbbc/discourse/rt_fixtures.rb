@@ -1,5 +1,5 @@
 # Fixtures for tests/bc2cpp/mrbbc_discourse_rt.rb: what the pinned RequestTracker::RateLimiters::Stack,
-# EmailAddressValidator, SiteSettings::DependencyGraph and JsonApiKit::ApiVersion call outside themselves. The CRuby reference
+# PlaintextMentions, EmailAddressValidator, SiteSettings::DependencyGraph and JsonApiKit::ApiVersion call outside themselves. The CRuby reference
 # loads the real tsort and date first; the native build gets the stand-ins below (a Tarjan TSort, a civil-date Date).
 unless defined?(TSort)
   module TSort
@@ -114,6 +114,51 @@ module Mail
     def decoded
       raise Field::ParseError, @email if @email.start_with?('raise')
       DECODED.fetch(@email, @email)
+    end
+  end
+end
+
+class User
+  KNOWN = %w[alice bob_smith].freeze
+
+  def self.normalize_username(name) = name.to_s.downcase
+
+  def self.where(username_lower:, staged:)
+    Relation.new(username_lower.select { |name| KNOWN.include?(name) })
+  end
+
+  class Relation
+    def initialize(names) = @names = names
+    def pluck(_column) = @names
+  end
+end
+
+module SiteSetting
+  class << self
+    attr_accessor :enable_mentions, :unicode_usernames
+  end
+  self.enable_mentions = true
+  self.unicode_usernames = false
+end
+
+module Discourse
+  def self.base_path = '/forum'
+end
+
+module UrlHelper
+  def self.encode_component(text) = text.gsub('_', '%5F')
+end
+
+module PrettyText
+  module Helpers
+    def self.format_username(text) = text.upcase
+  end
+end
+
+module ERB
+  module Util
+    def self.html_escape(text)
+      text.to_s.gsub('&', '&amp;').gsub('<', '&lt;').gsub('>', '&gt;').gsub('"', '&quot;').gsub("'", '&#39;')
     end
   end
 end

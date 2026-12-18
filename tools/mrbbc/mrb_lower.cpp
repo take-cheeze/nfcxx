@@ -430,6 +430,8 @@ struct Shared {
   // to_enum(:m, args).each { ... } and enum_for (enum_each_site): the each call, by its site -> the argument vector of the
   // to_enum call (a slot of the function, set at the to_enum) and its count
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::pair<std::string, std::string>> enum_each;
+  // the sites of enum_each whose consumer is a map (mrbbc_enum_map)
+  std::set<std::pair<const mrb::Irep *, std::size_t>> enum_map;
   // Data.define(:a, ...) of literal members (data_names), by its site: each member's name and its reader's number; its
   // literal block, if any, is a class block too
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::pair<std::string, int>>> data_sites;
@@ -4236,20 +4238,23 @@ int eval_block_site(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, 
   return kind;
 }
 
-// A self call to_enum(:m, args) or enum_for at insns[i] (SSEND or SSEND0 R[a], no keywords, no splat) whose value is only the
-// receiver of an each with a block (SENDB R[a] :each 0 right after it, the instructions between them setting registers past
+// A call to_enum(:m, args) or enum_for at insns[i] (SSEND or SSEND0 R[a], or SEND or SEND0 on the receiver R[a]; no keywords,
+// no splat) whose value is only the receiver of an each with a block (or, with a receiver, a map) (SENDB R[a] :each 0 right after it, the instructions between them setting registers past
 // R[a], no jump into them): the index of the each; 0 otherwise.
 std::size_t enum_each_site(const std::vector<mrb::Insn> &insns, const mrb::Irep &irep, std::size_t i) {
   const mrb::Insn &in = insns[i];
-  if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0) return 0;
+  const bool self_call = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0;
+  if (!self_call && in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0) return 0;
   const std::string &name = sym_at(irep, in.args[1], in.pc);
   if (name != "to_enum" && name != "enum_for") return 0;
-  if (in.op == mrb::OP_SSEND && ((in.args[2] >> 4) != 0 || (in.args[2] & 0x0f) == 15)) return 0;
+  if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND) && ((in.args[2] >> 4) != 0 || (in.args[2] & 0x0f) == 15)) return 0;
   const unsigned a = in.args[0];
   for (std::size_t j = i + 1; j < insns.size() && j <= i + 3; ++j) {
     const mrb::Insn &p = insns[j];
     if (is_jump_op(p.op) || p.op == mrb::OP_RETURN || p.op == mrb::OP_RETURN_BLK || p.op == mrb::OP_BREAK) return 0;
-    if (p.op == mrb::OP_SENDB && p.args[0] == a && sym_at(irep, p.args[1], p.pc) == "each" && p.args[2] == 0) {
+    // (an explicit receiver's to_enum also feeds map, which collects the block's values: mrbbc_enum_map)
+    if (p.op == mrb::OP_SENDB && p.args[0] == a &&
+        (sym_at(irep, p.args[1], p.pc) == "each" || (!self_call && sym_at(irep, p.args[1], p.pc) == "map")) && p.args[2] == 0) {
       for (const mrb::Insn &q : insns) {
         if (!is_jump_op(q.op)) continue;
         const std::uint32_t off = (q.op == mrb::OP_JMP || q.op == mrb::OP_JMPUW) ? q.args.at(0) : q.args.at(1);
@@ -20741,11 +20746,23 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             in.op != mrb::OP_SENDB && vsites.calls.count(idx) == 0 &&
             emit_direct_self_def(idx, name, x[0], n, x[0])) break;
 
+        // recv.to_enum(:m, args).each { ... } or .map { ... } (enum_each_site): the call is made at the consumer, its arguments kept
+        // in a slot (as a self call's to_enum is, above)
+        if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
+            k == 0 && n != 15 && n <= 14 && in.op != mrb::OP_SENDB) {
+          if (const std::size_t e = enum_each_site(insns, irep, idx)) {
+            const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
+            sh.enum_each[{&irep, insns[e].pc}] = {ca.argv, ca.argc};
+            if (sym_at(irep, insns[e].args[1], insns[e].pc) == "map") sh.enum_map.insert({&irep, insns[e].pc});
+            break;
+          }
+        }
         // to_enum(:m, args).each { ... } (Shared::enum_each): m of the to_enum's receiver with the block (mrbbc_enum_each)
         {
           auto ee = sh.enum_each.find({&irep, in.pc});
           if (ee != sh.enum_each.end()) {
-            c.line("(eval (call void &\"mrbbc_enum_each\" " + c.reg(x[0]) + " " + ee->second.first + " " + ee->second.second +
+            c.line("(eval (call void &\"" + std::string(sh.enum_map.count({&irep, in.pc}) != 0 ? "mrbbc_enum_map" : "mrbbc_enum_each") +
+                   "\" " + c.reg(x[0]) + " " + ee->second.first + " " + ee->second.second +
                    " " + c.reg(block_reg(x[0], 0, 0)) + "))");
             emit_block_site(c, c.reg(x[0]), in.pc + in.len);
             break;

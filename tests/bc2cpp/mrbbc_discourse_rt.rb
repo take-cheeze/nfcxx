@@ -1,8 +1,9 @@
 #!/usr/bin/env ruby
-# Pinned Discourse lib/request_tracker/rate_limiters/stack.rb, validators/email_address_validator.rb,
+# Pinned Discourse lib/request_tracker/rate_limiters/stack.rb, plaintext_mentions.rb,
+# validators/email_address_validator.rb,
 # site_settings/dependency_graph.rb and json_api_kit/api_version.rb (tests/mrbbc/discourse/upstream, checked against
-# manifest.json), compiled whole and unchanged through mrbbc. What they call outside themselves (TSort, Date, Mail::Address and
-# JsonApiKit::BadRequest) comes from
+# manifest.json), compiled whole and unchanged through mrbbc. What they call outside themselves (TSort, Date, Mail::Address,
+# JsonApiKit::BadRequest, User, SiteSetting, ERB::Util, UrlHelper, PrettyText::Helpers and Discourse.base_path) comes from
 # rt_fixtures.rb; the CRuby reference loads the real tsort and date instead of the stand-ins. Each group runs in three value
 # layouts with default and stress GC and must match CRuby byte for byte.
 #
@@ -21,7 +22,7 @@ manifest = JSON.parse(File.read(File.join(upstream, 'manifest.json')))
 raise 'Discourse fixture pin is stale' unless manifest.fetch('pin') == File.read(File.join(root, 'worlds/discourse/PIN')).strip
 
 names = %w[
-  request_tracker/rate_limiters/stack.rb validators/email_address_validator.rb
+  request_tracker/rate_limiters/stack.rb plaintext_mentions.rb validators/email_address_validator.rb
   site_settings/dependency_graph.rb json_api_kit/api_version.rb
 ]
 files = names.map do |name|
@@ -35,7 +36,7 @@ files = names.map do |name|
 end
 sources = [File.join(fixtures, 'active_support_prelude.rb'), File.join(fixtures, 'rt_fixtures.rb'), *files]
 entry = File.join(fixtures, 'rt_entry.rb')
-groups = %w[stack email settings]
+groups = %w[stack mentions email settings]
 
 checks = 0
 Dir.mktmpdir('mrbbc-discourse-rt') do |dir|
@@ -61,5 +62,5 @@ Dir.mktmpdir('mrbbc-discourse-rt') do |dir|
     end
   end
 end
-puts "Discourse rate-limiter Stack, EmailAddressValidator, DependencyGraph and ApiVersion: " \
+puts "Discourse rate-limiter Stack, PlaintextMentions, EmailAddressValidator, DependencyGraph and ApiVersion: " \
      "#{groups.size} groups, #{checks} checks passed (#{names.size} whole files, 3 layouts, default/stress GC)"
