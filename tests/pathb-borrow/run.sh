@@ -1388,6 +1388,47 @@ for src in tests/pathb-borrow/refmembers/*.cpp; do
     pass=$((pass + 1))
   done
 done
+# Plain pointer members (docs/notes/pathb-borrowck.md, "Pointer members that a method reads through"): `(held K OFF MODE)` on a
+# pointer member that is not a reference member, with the must-reject cases (a null, uninitialized or dangling member, a member
+# the callee rebinds or frees, a pointee that another argument or member aliases and a mutation reaches, a pointee that
+# a vector growth moved). EXIT and DIAG with --emitted-only, ALL without it.
+for src in tests/pathb-borrow/ptrmembers/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  for options in "--emitted-only" ""; do
+    want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+    [ -n "$options" ] || { want=$(sed -n 's,^// ALL: ,,p' "$src"); pattern=""; }
+    rc=0
+    scripts/mrb.rb scripts/pathb-borrowck.rb $options --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+    if [ "$rc" != "$want" ] || ! grep -Fq -- "$pattern" "$tmp/out"; then
+      echo "FAIL $src (${options:-all functions}): expected exit $want, got $rc"
+      cat "$tmp/out"
+      exit 1
+    fi
+    echo "ok   $src (${options:-all functions})"
+    pass=$((pass + 1))
+  done
+done
+# The contracts inference gives a plain pointer member are declared ones in ptrmembers/declared/declared.ir: the checker verifies
+# the bodies (an over-narrow mode is an error, an offset that is no pointer member is refused), and the QBE emitter and its oracle
+# parse the form as they parse a reference member's.
+decl=tests/pathb-borrow/ptrmembers/declared/declared.ir
+rc=0; scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$decl" > "$tmp/out" 2>&1 || rc=$?
+[ "$rc" = 0 ] || { echo "FAIL $decl: the checker did not accept the declared pointer member contracts"; cat "$tmp/out"; exit 1; }
+for emitter in scripts/pathb-qbe-emit.rb tests/mruby/oracle/pathb-qbe-emit.rb; do
+  rc=0; scripts/mrb.rb "$emitter" --no-prune "$decl" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" = 0 ] || { echo "FAIL $emitter rejected $decl"; cat "$tmp/out"; exit 1; }
+done
+for bad in 's/(held 0 0 write)/(held 0 0 read)/;write-through-shared-loan' \
+           's/(held 0 0 write)/(held 0 8 write)/;held effects name a reference or pointer member' \
+           's/(held 0 0 write)/(held 0 0 modify)/;held contract form'; do
+  pattern=${bad#*;}
+  rc=0
+  sed "${bad%%;*}" "$decl" > "$tmp/held-bad.ir"
+  scripts/mrb.rb scripts/pathb-borrowck.rb --infer-loan-ends "$tmp/held-bad.ir" > "$tmp/out" 2>&1 || rc=$?
+  [ "$rc" != 0 ] && grep -Fq "$pattern" "$tmp/out" || { echo "FAIL the checker accepted a bad pointer member contract ($bad)"; cat "$tmp/out"; exit 1; }
+  echo "ok   declared pointer member contract rejected ($pattern)"
+  pass=$((pass + 1))
+done
 # Provenance of pointers (docs/notes/pathb-borrowck.md, "Provenance, fourth round"): the pointers a by-value argument holds,
 # a library result that is its destination, and into effects whose destination is external memory. EXIT and DIAG with
 # --emitted-only, ALL without it.

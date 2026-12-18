@@ -286,6 +286,42 @@ class BorrowLayouts
     nil
   end
 
+  # The pointee type of the plain pointer member at byte OFF of a value of TY and whether it is const, as [type, const], or nil
+  # (see "Pointer members" in docs/notes/pathb-borrowck.md, `(held K OFF MODE)` on a pointer member): a field of pointer type
+  # at any depth of the struct (not of a union, not an element of an array), neither a reference member nor an external field
+  # (they have their own rules), whose pointee is a scalar or a struct with a semantic layout. Not a pointer to a pointer, to void,
+  # to a function or to an incomplete type: no region can name them.
+  def plain_pointer_type(ty, off)
+    return nil if head(ty) != 'struct'
+    return nil if held_offsets(ty).include?(off) || external_offsets(ty).include?(off)
+    desc = begin
+      field_type(ty, [])
+    rescue @bad, @refused
+      nil
+    end
+    return nil unless desc && desc[:pointers].include?(off)
+    desc[:objects].each do |o, k|
+      next unless @raw[k]
+      @raw[k].drop(4).each do |field|
+        next unless o + number(field[2]) == off
+        t = field[3]
+        next unless head(t) == 'ptr' && t.length == 2
+        pt = t[1]
+        c = head(pt) == 'const' && pt.length == 2
+        pt = pt[1] if c
+        return nil unless (pt.is_a?(String) && PRIMITIVES.key?(pt)) || (head(pt) == 'struct' && lookup(pt))
+        return [pt, c]
+      end
+    end
+    nil
+  end
+
+  # The byte offsets of the plain pointer members of a value of TY (plain_pointer_type), sorted.
+  def plain_pointer_offsets(ty)
+    return [] if head(ty) != 'struct'
+    loaded_pointers(ty).keys.sort.select { |off| plain_pointer_type(ty, off) }
+  end
+
   # The pointer members of a value of TY that a loaded source may name, at any depth, as {offset => pointee type}: its
   # pointer fields and reference members, and the pointer members of its unions (union-of fields and union objects),
   # whose bytes a scalar member may hold instead. Not elements of arrays.
@@ -782,9 +818,16 @@ class BorrowCallEffects
       arg = args[k]
       raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval].include?(arg[0])
       t = layouts.held_type(arg[1], off)
-      raise refused, 'held effects name a reference member of the argument' unless t
+      # A plain pointer member (not a reference member): the callee reads (or writes) what it points to, and does not rebind
+      # it. The caller must know the pointer, so null, unknown and dangling ones are refused where the call is made.
+      plain = false
+      if t.nil? && arg[0] != 'byval'
+        t = layouts.plain_pointer_type(arg[1], off)
+        plain = !t.nil?
+      end
+      raise refused, 'held effects name a reference or pointer member of the argument' unless t
       raise refused, 'the object a const reference member refers to is only read' if t[1] && form[3] == 'write'
-      {arg: k, offset: off, mode: form[3], type: t[0]}
+      plain ? {arg: k, offset: off, mode: form[3], type: t[0], plain: true} : {arg: k, offset: off, mode: form[3], type: t[0]}
     end
     calls = calls_forms.map do |form|
       raise bad, 'calls contract form' unless form.length == 2
@@ -872,6 +915,7 @@ class BorrowCallEffects
       end
       e[:held].each do |h|
         return nil unless h[:arg] == 0
+        return nil if h[:plain] # a pointer member may be rebound: the library's calls of the closure are not described by it
         m = merged[h[:offset]]
         merged[h[:offset]] = {mode: (m && m[:mode] == 'write') || h[:mode] == 'write' ? 'write' : 'read', type: h[:type]}
       end
@@ -1876,6 +1920,8 @@ class LocalLifetime
     @summary = @call_effects.lookup(@name)
     @regions = {}
     @held_regions = {} # [argument region, offset] => the held region of the reference member there
+    @pheld = {} # [argument region, offset] => true where that member is a plain pointer (a body may not rebind it)
+    @pheld_regions = {} # the held regions of those members: the pointee's extent is its type's, no more
     @loaded_regions = {} # the region of a loaded result source => [argument region, offset]
     @into_loaded = [] # [argument region, offset, loaded region]: what an (into ...) effect puts there
     @into_mismatch = [] # [region, offset] of into effects whose destination held another pointer at a return
@@ -2042,6 +2088,10 @@ class LocalLifetime
       @regions[name] = {name: name, mode: h[:mode], type: ty, width: width, required: required, held: true}
       @loans[name] = [name, h[:mode] == 'read' ? 'shared' : 'exclusive', nil, 0, ty, ty]
       @held_regions[[r[:name], h[:offset]]] = name
+      if h[:plain]
+        @pheld[[r[:name], h[:offset]]] = true
+        @pheld_regions[name] = true
+      end
     end
     # (loaded K OFF), a result source: the object the pointer stored at byte OFF of argument K points into, on entry, is
     # a region too, named *%N@OFF (a reference member's, when the summary also reaches it as held). The body may not
@@ -2137,7 +2187,9 @@ class LocalLifetime
   # True when bytes OFF..OFF+WIDTH of ROOT overlap a reference member, or an external field (EXTERNAL).
   def marked_overlap?(root, off, width, external = false)
     offs = external ? @layouts.external_offsets(@slot_info[root][2]) : @layouts.held_offsets(@slot_info[root][2])
-    offs.any? { |o| overlaps(off, width, o, 8) }
+    return true if offs.any? { |o| overlaps(off, width, o, 8) }
+    # A plain pointer member the summary reaches is never rebound by the body either: its pointee is the loan the caller checked.
+    !external && !@pheld.empty? && @pheld.any? { |(r, o), _| r == root && overlaps(off, width, o, 8) }
   end
 
   def region?(root)
@@ -2169,6 +2221,13 @@ class LocalLifetime
   # them as an unconditional summary does.
   def check_contract_exit(state, reached = false, value = nil)
     succ_state = @summary[:success] && reached ? success_exit_state(value, state) : state
+    # A plain pointer member the summary reaches is not rebound: a store over it is refused, and so is a call that may have written it
+    # (it leaves an entry, which the member has only when something set it).
+    unless state.nil? || @pheld.empty?
+      @pheld.each_key do |k|
+        raise BorrowRefused, 'a pointer member the summary reaches may have been rebound' if state[pointer_key(k[0], k[1], 8)]
+      end
+    end
     @regions.each_value do |r|
       next unless %w[write init].include?(r[:mode])
       st = r[:mode] == 'init' ? succ_state : state
@@ -2692,6 +2751,11 @@ class LocalLifetime
       next unless key.start_with?(prefix)
       parts = key.split(':')
       state[key] = ['unknown'] if overlaps(off, width, parts[2].to_i, parts[3].to_i)
+    end
+    # A plain pointer member the summary reaches has no entry while it holds the pointer on entry (its held region's loan): a write
+    # that may reach it leaves it unknown, as one with an entry is.
+    @pheld.each_key do |k|
+      state[pointer_key(root, k[1], 8)] ||= ['unknown'] if k[0] == root && overlaps(off, width, k[1], 8)
     end
   end
 
@@ -4817,6 +4881,11 @@ class LocalLifetime
       extent = mode == 'cstr' || mode == 'span' || BorrowCallEffects::COUNTED_MODES.include?(mode)
       raise BorrowRefused, 'string or counted argument of unknown extent' if extent && origins.any? { |p| ranged?(p) }
       raise BorrowRefused, 'memory call arguments require known local provenance' if origins.empty? || origins.any? { |p| !address(p) }
+      # What a pointer member points to is one object of its type: a string or a count that runs on past it (strlen(s) on a `char *s`
+      # member) reaches bytes the summary's pointee does not name, and the caller checks only the pointee.
+      if extent && !@pheld_regions.empty? && origins.any? { |p| @pheld_regions[address(p)[0]] }
+        raise BorrowRefused, 'string or counted argument through a pointer member'
+      end
       check_memory_argument_abi(arg)
       # A write argument that may name several places mutates one of them; init and consume need the one place.
       if !READ_MODES.include?(mode) && mode != 'addr' && origins.length != 1 && (mode != 'write' || origins.any? { |p| ranged?(p) })
@@ -5149,8 +5218,18 @@ class LocalLifetime
           end
           # The callee does not rebind a reference member (a store there is refused in a body): the pointer it holds stays.
           kept = @layouts.held_offsets(ty).map { |o| [off + o, state[pointer_key(root, off + o, 8)]] }
+          # Nor does it rebind a plain pointer member that its own summary reaches (held K OFF MODE): its body is checked not to,
+          # (check_contract_exit). The member's entry, or its absence (the held region's loan), stays as it was.
+          kept_plain = (summary[:held] || []).select { |h| h[:plain] && h[:arg] == index }.map { |h| [off + h[:offset], state[pointer_key(root, off + h[:offset], 8)]] }
           apply_call_output(root, off, width, ty, state, false, places.length > 1)
           kept.each { |o, v| state[pointer_key(root, o, 8)] = v if v }
+          kept_plain.each do |o, v|
+            if v
+              state[pointer_key(root, o, 8)] = v
+            else
+              state.delete(pointer_key(root, o, 8))
+            end
+          end
         when 'advance'
           # A mutation that moves each pointer the value holds within the object it points into (an iterator's
           # operator++): a write, after which the pointers wholly inside the value keep their objects (see moved).
@@ -6365,7 +6444,45 @@ class SummaryInference
     nil
   end
 
+  # Summary inference. A function the plain search gives no summary, because it reads through a plain pointer member of an
+  # argument (a pointer loaded from argument memory has unknown provenance), is searched again with `(held K OFF MODE)`
+  # offered for those members: all of an argument's at once, then one at a time (a body that rebinds one member and reads
+  # another). Verification of the candidate is unchanged, so this can only add summaries, and a function that already has one
+  # keeps it byte for byte.
   def search(f)
+    @last_refusal = nil
+    form = search_plain(f)
+    return form if form
+    return nil unless @last_refusal && @last_refusal.include?('provenance')
+    members = []
+    f[3].drop(1).each_with_index do |p, i|
+      ty = p[3]
+      ty = ty[1] if bh(ty) == 'const' && ty.length == 2
+      next unless bh(ty) == 'ptr'
+      pointee = unconst(ty[1])
+      next unless bh(pointee) == 'struct'
+      @layouts.plain_pointer_offsets(pointee).each { |off| members << [i, off] }
+    end
+    return nil if members.empty? || members.length > LOADED_CANDIDATES
+    @ptr_held_pass = true
+    begin
+      @ptr_held_only = nil
+      form = search_plain(f)
+      if form.nil? && members.length > 1
+        members.each do |m|
+          @ptr_held_only = m
+          form = search_plain(f)
+          break if form
+        end
+      end
+    ensure
+      @ptr_held_pass = false
+      @ptr_held_only = nil
+    end
+    form
+  end
+
+  def search_plain(f)
     name = bname(f[1])
     ret = f[2][1]
     params = f[3].drop(1)
@@ -6645,6 +6762,13 @@ class SummaryInference
           t = @layouts.held_type(ty, off)
           returns << ['held', i.to_s, off.to_s, t && t[1] ? 'read' : 'write'] if t
         end
+        # Second pass only (see search): the plain pointer members of a read or write argument.
+        next unless @ptr_held_pass && mode != 'byval'
+        @layouts.plain_pointer_offsets(ty).each do |off|
+          next if @ptr_held_only && @ptr_held_only != [i, off]
+          t = @layouts.plain_pointer_type(ty, off)
+          returns << ['held', i.to_s, off.to_s, t[1] ? 'read' : 'write'] if t
+        end
       end
       # Verified as may-throw, so a throwing body is not a contract violation. The final form says what the
       # body does: may-throw when it calls a throwing callee (other than itself), else nothrow.
@@ -6669,7 +6793,8 @@ class SummaryInference
             next
           end
         end
-        i = e.is_a?(BorrowRefused) ? slots.each_index.find { |k| index[k] + 1 < choices[k].length && choices[k][index[k]][0] == 'init' && !@layouts.held_offsets(slots[k][1]).empty? } : nil
+        @last_refusal = e.message if e.is_a?(BorrowRefused)
+        i = e.is_a?(BorrowRefused) ? slots.each_index.find { |k| index[k] + 1 < choices[k].length && choices[k][index[k]][0] == 'init' && (!@layouts.held_offsets(slots[k][1]).empty? || (@ptr_held_pass && !@layouts.plain_pointer_offsets(slots[k][1]).empty?)) } : nil
         return nil unless i
         index[i] += 1
         next
