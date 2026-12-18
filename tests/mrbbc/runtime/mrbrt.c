@@ -2044,6 +2044,9 @@ void mrbbc_sym(MV *dst, const char *name) { rc_fput(dst, sym_value(intern(name))
 #if !MRBBC_NO_SYMTAB
 void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted) {
   long j, m = 0;
+  /* a program run again installs the table it already has: its aliases stand (made twice they overrun sym_alias, and a
+   * name interned before the first run changes its id) */
+  if (names != NULL && names == symtab) return;
   symtab = names;
   if (names == NULL) {
     symtab_sorted = NULL;
