@@ -2,6 +2,8 @@
  * the runtime of docs/notes/beam-pathb.md; it is compiled into erts with the patch next to it (otp-29.2.patch). */
 #include "beambc_rt.h"
 #include "external.h"
+#include "big.h"
+#include "erl_binary.h"
 #include "beam_catches.h"
 #include "erl_message.h"
 
@@ -228,4 +230,217 @@ BIF_RETTYPE erts_debug_beambc_attach_1(BIF_ALIST_1)
     }
     hp = HAlloc(BIF_P, 3);
     return TUPLE2(hp, make_small(attached), make_small(skipped));
+}
+
+
+/* ---- bs_create_bin, after the emulator's i_bs_create_bin (bs_instrs.tab) ---- */
+static Eterm bc_opnd(Uint o, const Eterm *reg, const Eterm *E, const Eterm *lit, const Eterm *atoms)
+{
+    Uint n = o >> 3;
+    switch (o & 7) {
+    case BC_O_X: return reg[n];
+    case BC_O_Y: return E[n];
+    case BC_O_LIT: return lit[n];
+    case BC_O_IMM: return make_small((Sint) o >> 3);
+    default: return n == 0 ? NIL : atoms[n];
+    }
+}
+
+static Uint bc_seg_flags(Eterm list)
+{
+    Uint flags = 0;
+    while (is_list(list)) {
+        Eterm *cons = list_val(list);
+        if (CAR(cons) == am_little) flags |= BSF_LITTLE;
+        else if (CAR(cons) == am_native) flags |= BSF_NATIVE;
+        list = CDR(cons);
+    }
+#ifndef WORDS_BIGENDIAN
+    if (flags & BSF_NATIVE) flags |= BSF_LITTLE;
+#endif
+    return flags & (BSF_LITTLE | BSF_NATIVE);
+}
+
+#define BC_FAIL_INFO(P, REASON, TYPE, VALUE) do { erts_prepare_bs_construct_fail_info(c_p, (P), (REASON), (TYPE), (VALUE)); goto fail; } while (0)
+
+int bc_create_bin(Process *c_p, Eterm *reg, Eterm **Ep, Uint alloc, Uint live, int n, const BcSeg *seg, const Eterm *lit, const Eterm *atoms, Eterm *dst)
+{
+    ErlBitsState *EBS = ERL_BITS_EBS_FROM_REG(reg);
+    Eterm *E = *Ep;
+    Uint num_bits = 0;
+    Eterm new_binary;
+    int first = 0, k;
+
+#define SRC(S) bc_opnd((S)->src, reg, E, lit, atoms)
+#define SIZE(S) bc_opnd((S)->size, reg, E, lit, atoms)
+    for (k = 0; k < n; k++) {
+        const BcSeg *s = &seg[k];
+        Eterm Src, Size;
+        switch (s->p[0]) {
+        case BSC_APPEND:
+        case BSC_PRIVATE_APPEND:
+            break;
+        case BSC_BINARY_ALL:
+            Src = SRC(s);
+            if (is_not_bitstring(Src)) BC_FAIL_INFO(s->p, BADARG, am_type, Src);
+            num_bits += bitstring_size(Src);
+            break;
+        case BSC_BINARY_FIXED_SIZE:
+        case BSC_FLOAT_FIXED_SIZE:
+        case BSC_INTEGER_FIXED_SIZE:
+            num_bits += s->fixed;
+            break;
+        case BSC_STRING:
+            num_bits += s->fixed * 8;
+            break;
+        case BSC_BINARY:
+        case BSC_FLOAT:
+        case BSC_INTEGER:
+            Size = SIZE(s);
+            if (is_small(Size)) {
+                Sint signed_size = signed_val(Size);
+                Uint size;
+                if (signed_size < 0) BC_FAIL_INFO(s->p, BADARG, am_size, Size);
+                if (__builtin_mul_overflow((Uint) signed_size, s->p[1], &size))
+                    BC_FAIL_INFO(s->p, SYSTEM_LIMIT, am_size, Size);
+                if (size >> (sizeof(Uint) * 8 - 1) != 0) BC_FAIL_INFO(s->p, SYSTEM_LIMIT, am_size, Size);
+                num_bits += size;
+            } else if (is_big(Size) && !big_sign(Size)) {
+                BC_FAIL_INFO(s->p, SYSTEM_LIMIT, am_size, Size);
+            } else {
+                BC_FAIL_INFO(s->p, BADARG, am_size, Size);
+            }
+            break;
+        case BSC_UTF8:
+            Src = SRC(s);
+            num_bits += (Src < make_small(0x80UL) ? 1 : Src < make_small(0x800UL) ? 2 : Src < make_small(0x10000UL) ? 3 : 4) * 8;
+            break;
+        case BSC_UTF16:
+            Src = SRC(s);
+            num_bits += (Src >= make_small(0x10000UL) ? 4 : 2) * 8;
+            break;
+        case BSC_UTF32:
+            Src = SRC(s);
+            if (is_not_small(Src) || Src > make_small(0x10FFFFUL) ||
+                (make_small(0xD800UL) <= Src && Src <= make_small(0xDFFFUL)))
+                BC_FAIL_INFO(s->p, BADARG, am_type, Src);
+            num_bits += 32;
+            break;
+        default:
+            goto fail;
+        }
+    }
+
+    if (seg[0].p[0] == BSC_APPEND) {
+        Eterm Src = SRC(&seg[0]);
+        c_p->stop = E;
+        reg[live] = Src;
+        new_binary = erts_bs_append_checked(c_p, reg, live, num_bits, alloc, seg[0].p[1]);
+        E = c_p->stop;
+        if (is_non_value(new_binary))
+            BC_FAIL_INFO(seg[0].p, c_p->freason, c_p->fvalue, reg[live]);
+        first = 1;
+    } else if (seg[0].p[0] == BSC_PRIVATE_APPEND) {
+        Eterm Src;
+        E = bc_test_heap(c_p, reg, E, alloc, live);
+        Src = SRC(&seg[0]);
+        new_binary = erts_bs_private_append_checked(EBS, c_p, Src, num_bits);
+        if (is_non_value(new_binary))
+            BC_FAIL_INFO(seg[0].p, c_p->freason, c_p->fvalue, Src);
+        first = 1;
+    } else {
+        if (num_bits <= ERL_ONHEAP_BITS_LIMIT) alloc += heap_bits_size(num_bits);
+        else alloc += ERL_REFC_BITS_SIZE;
+        EBS->erts_bin_offset = 0;
+        if (num_bits <= ERL_ONHEAP_BITS_LIMIT) {
+            ErlHeapBits *hb;
+            E = bc_test_heap(c_p, reg, E, alloc, live);
+            hb = (ErlHeapBits *) c_p->htop;
+            c_p->htop += heap_bits_size(num_bits);
+            hb->thing_word = header_heap_bits(num_bits);
+            hb->size = num_bits;
+            EBS->erts_current_bin = (byte *) hb->data;
+            new_binary = make_bitstring(hb);
+        } else {
+            Binary *bptr;
+            Uint need = alloc + ERL_REFC_BITS_SIZE;
+            if ((E - c_p->htop < (need + S_RESERVED)) ||
+                (MSO(c_p).overhead + NBYTES(num_bits) / sizeof(Eterm) >= c_p->bin_vheap_sz)) {
+                c_p->stop = E;
+                c_p->fcalls -= erts_garbage_collect_nobump(c_p, need, reg, live, c_p->fcalls);
+                E = c_p->stop;
+            }
+            bptr = erts_bin_nrml_alloc(NBYTES(num_bits));
+            EBS->erts_current_bin = (byte *) bptr->orig_bytes;
+            new_binary = erts_wrap_refc_bitstring(&MSO(c_p).first, &MSO(c_p).overhead, &c_p->htop,
+                                                  bptr, EBS->erts_current_bin, 0, num_bits);
+        }
+    }
+
+    for (k = first; k < n; k++) {
+        const BcSeg *s = &seg[k];
+        Eterm Src, Size;
+        Uint flags = s->flags_lit >= 0 ? bc_seg_flags(lit[s->flags_lit]) : 0;
+        Sint size;
+
+        if (s->p[0] == BSC_STRING) {
+            erts_bs_put_string(EBS, (byte *) s->str, s->fixed);
+            continue;
+        }
+        Src = SRC(s);
+        switch (s->p[0]) {
+        case BSC_BINARY_ALL:
+            if (!erts_bs_put_binary_all(EBS, c_p, Src, s->p[1])) BC_FAIL_INFO(s->p, BADARG, am_unit, Src);
+            break;
+        case BSC_BINARY:
+            Size = SIZE(s);
+            size = signed_val(Size) * s->p[1];
+            if (!erts_bs_put_binary(EBS, c_p, Src, size)) {
+                BC_FAIL_INFO(s->p, BADARG, is_bitstring(Src) ? am_short : am_type, Src);
+            }
+            break;
+        case BSC_BINARY_FIXED_SIZE:
+            if (!erts_bs_put_binary(EBS, c_p, Src, s->fixed)) {
+                BC_FAIL_INFO(s->p, BADARG, is_bitstring(Src) ? am_short : am_type, Src);
+            }
+            break;
+        case BSC_FLOAT:
+            Size = SIZE(s);
+            size = signed_val(Size) * s->p[1];
+            Src = erts_bs_put_float(EBS, c_p, Src, size, flags);
+            if (is_value(Src)) BC_FAIL_INFO(s->p, BADARG, c_p->fvalue, Src);
+            break;
+        case BSC_FLOAT_FIXED_SIZE:
+            Src = erts_bs_put_float(EBS, c_p, Src, s->fixed, flags);
+            if (is_value(Src)) BC_FAIL_INFO(s->p, BADARG, c_p->fvalue, Src);
+            break;
+        case BSC_INTEGER:
+            Size = SIZE(s);
+            size = signed_val(Size) * s->p[1];
+            if (!((flags & BSF_LITTLE) ? erts_bs_put_integer_le(EBS, Src, size) : erts_bs_put_integer_be(EBS, Src, size)))
+                BC_FAIL_INFO(s->p, BADARG, am_type, Src);
+            break;
+        case BSC_INTEGER_FIXED_SIZE:
+        case BSC_UTF32:
+            if (!((flags & BSF_LITTLE) ? erts_bs_put_integer_le(EBS, Src, s->fixed) : erts_bs_put_integer_be(EBS, Src, s->fixed)))
+                BC_FAIL_INFO(s->p, BADARG, am_type, Src);
+            break;
+        case BSC_UTF8:
+            if (!erts_bs_put_utf8(EBS, Src)) BC_FAIL_INFO(s->p, BADARG, am_type, Src);
+            break;
+        case BSC_UTF16:
+            if (!erts_bs_put_utf16(EBS, Src, flags)) BC_FAIL_INFO(s->p, BADARG, am_type, Src);
+            break;
+        default:
+            goto fail;
+        }
+    }
+    *Ep = E;
+    *dst = new_binary;
+    return 1;
+fail:
+    *Ep = E;
+    return 0;
+#undef SRC
+#undef SIZE
 }

@@ -36,6 +36,18 @@ calls() ->
      {bs3, [<<1, 2, 255, 255, 255, 254, 7, 9, 9>>]}, {bs3, [<<1, 2>>]}, {bs4, [<<1, 2, 3, 4, 5>>]}, {bs4, [binary:copy(<<7>>, 100000)]}, {bs4, [<<1, 2, 3:4>>]},
      {bs5, [<<"héllo wörld ", 8364/utf8, 128512/utf8>>]}, {bs5, [<<255>>]}, {bs6, [<<3, "abcdef">>]}, {bs6, [<<9, "ab">>]}, {bs6, [<<>>]},
      {bs7, [<<1:64, 5:100, 9>>]}, {bs7, [<<200, 1, 2>>]}, {bs7, [<<>>]}, {bs7, [<<0:3>>]},
+     {bc1, [1, <<"yz">>]}, {bc1, [300, <<>>]}, {bc1, [a, <<"y">>]}, {bc1, [1, y]}, {bc1, [1, <<1:3>>]}, {bc2, [<<"abc">>]}, {bc2, [<<1:3>>]}, {bc2, [x]},
+     {bc3, [65, 8, <<"abcdefgh">>]}, {bc3, [65, 8, <<"abc">>]}, {bc3, [-1, 4, <<"abcd">>]}, {bc3, [1, -2, <<>>]}, {bc3, [1, a, <<>>]}, {bc3, [1, 1 bsl 80, <<>>]}, {bc3, [1 bsl 70, 70, <<0:560>>]}, {bc3, [x, 8, <<"abcdefgh">>]},
+     {bc4, [[1, 2, 3], <<>>]}, {bc4, [lists:seq(1, 5000), <<"p">>]}, {bc4, [[a], <<>>]}, {bc5, [<<1, 2, 3>>, 0]}, {bc5, [binary:copy(<<7>>, 100000), 0]},
+     {bc6, [0]}, {bc6, [5]}, {bc6, [100]}, {bc6, [100000]}, {bc7, [<<"abcdefgh">>, <<1:5>>]}, {bc8, [1.5, <<"abcd">>]}, {bc8, [1, <<"a">>]}, {bc8, [a, <<"abcd">>]},
+     {bc9, [[1, 2, 3, 200]]}, {bc9, [lists:seq(1, 20000)]}, {bc9, [[a]]},
+     {ap1, [lists, reverse, [1, 2, 3]]}, {ap1, [erlang, length, [1, 2]]}, {ap1, [erlang, error, boom]}, {ap1, [erlang, throw, t]}, {ap1, [nomod, f, 1]}, {ap1, [lists, nofun, 1]},
+     {ap1, [lists, reverse, x]}, {ap1, [1, f, 2]}, {ap1, [lists, 1, 2]}, {ap2, [lists, append, [1]]}, {ap2, [lists, nope, [1]]}, {ap3, [reverse, [[1, 2, 3]]]}, {ap3, [seq, [1, 5]]}, {ap3, [seq, [1]]}, {ap3, [seq, a]},
+     {sd1, [self(), hi]}, {sd1, [nonexistent_registered_name_x, hi]}, {sd1, [1, hi]}, {sd1, [{a, b}, hi]}, {sd1, [spawn(fun() -> ok end), hi]}, {sd2, [10]}, {sd2, [10000]},
+     {sv1, [a]}, {sv1, [k]}, {sv1, [e]}, {sv1, [zz]}, {sv1, [1]}, {sv1, ["a"]}, {sv2, [1]}, {sv2, [7]}, {sv2, [-4]}, {sv2, [1000000000000]}, {sv2, [5]}, {sv2, [a]}, {sv2, [1.0]},
+     {sv3, [{}]}, {sv3, [{1, 2, 3}]}, {sv3, [{1, 2, 3, 4}]}, {sv3, [{1, 2, 3, 4, 5}]}, {sv3, [x]},
+     {mg1, [#{a => 1}, a]}, {mg1, [#{a => 1}, b]}, {mg1, [#{}, 1]}, {mg1, [x, a]}, {mg1, [maps:from_list([{I, I} || I <- lists:seq(1, 100)]), 77]}, {mg1, [maps:from_list([{I, I} || I <- lists:seq(1, 100)]), 777]},
+     {mg2, [#{a => 1}, 0]}, {mg2, [#{b => 1}, 0]}, {mg2, [maps:from_list([{I, I} || I <- lists:seq(1, 100)] ++ [{a, 5}]), 0]}, {mg2, [x, 0]},
      %% errors: the class and the reason must match
      {sum, [[1, a]]}, {sum, [[1 | 2]]}, {fib, [a]}, {hd2, [x]}, {cmp, [a, 1]}, {other, [foo]}, {g2, [{a}]}, {g2, [x]}, {g4, [a]}, {g1, [[a]]}, {n1, [[a | b]]}, {n1, [x]}, {f2, [notfun, 1]}, {f2, [fun(A, B) -> A + B end, 1]}].
 

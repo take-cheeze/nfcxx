@@ -107,6 +107,13 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
       -DMRBBC_POOL_GRAN=8 -DMRBBC_POOL_CHUNK=1024 -DMRBBC_POOL_SMALL=256 -I"$onig_inc" -o "$work/${t}_narrow" "$rt/$t.c" "$rt/mrbrt.c" \
       "$onig_lib" -lm || exit 1
   done
+  # the pool gives empty chunks back under precise roots, tracing and counting (pool_return_test.c)
+  for flags in "" "-DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 -DMRBBC_RC_DRAIN=4096"; do
+    # shellcheck disable=SC2086
+    cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 $flags -DMRBBC_NARROW_HDR=1 -DMRBBC_POOL_GRAN=8 -DMRBBC_POOL_CHUNK=1024 \
+      -DMRBBC_POOL_SMALL=256 -I"$onig_inc" -o "$work/pool_return_test" "$rt/pool_return_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+    "$work/pool_return_test" > /dev/null || exit 1
+  done
   # a counting runtime with the host's process and file calls (the Wio's flags) compiles
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_HOST_IO=1 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 \
     -DMRBBC_STABLE_LOOKUP=1 -I"$onig_inc" -fsyntax-only "$rt/mrbrt.c" || exit 1
