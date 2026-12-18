@@ -26,6 +26,11 @@ the continuation switches on in a wrapper of at most eight blocks. This exposes 
 `#[inline(never)]` prevents post-monomorphisation expansion. Only the monomir backend requests the
 extra field records, since the C backend already defines those types.
 
+A separate monomir rule covers lookup functions with at most 24 blocks, 64 statements and
+exactly two direct calls besides intrinsics. The first call must feed a two-way switch
+immediately. One arm calls the fallback, and both paths must jump to the same return block.
+For hashbrown this brings the lookup into the caller while keeping the reserve helper out of line.
+
 Before lowering to Path B, `scripts/monomir-scalarize.rb` recognizes a two-arm enum whose constructors
 flow straight to a move and switch. The move can be shared or repeated on both incoming edges.
 For a single integer or shared integer reference with simple reads, each constructor transfers
