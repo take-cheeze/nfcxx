@@ -169,6 +169,11 @@
     "gc_stat_instrumenter.rb": "b859f63a5d155ecf6260c68b5e4b54080128b0b31f109fe5b4512e0f6db21fcc",
     "request_tracker/rate_limiters/user.rb": "cf6af919c0816edba67b810ba8b33a3248c03af2d6a975fb229bdb2df6f929bd",
     "content_security_policy/builder.rb": "db43ae4c1c1ae793ed8e4de53532c2c4cc62119fe0867bd3ff15ec7fa652b62f",
-    "content_security_policy/default.rb": "55609df6c201c35fb6b91d766c84b8099505061271b1bd027243d21a754bb268"
+    "content_security_policy/default.rb": "55609df6c201c35fb6b91d766c84b8099505061271b1bd027243d21a754bb268",
+    "request_tracker/rate_limiters/stack.rb": "b1da8ac76853f30ceece8637d5c01733276266e8d5d1d4b24bb742501b5ca3cf",
+    "validators/email_address_validator.rb": "9caa27fc6d9ac6fc8885b7e63e9006e28f6c56958864b79b76f9ee6851a9f2cf",
+    "site_settings/dependency_graph.rb": "0550791a432a2e0fb8c20919735f4a228fdc3d8b7d7795eedee9de11a01e50cb",
+    "json_api_kit/api_version.rb": "27a6de1e96222682206b4f58cc3e435db92a19520491cad27aeb586386698af2",
+    "plaintext_mentions.rb": "9b4fe8abc60723124ccccefab339758c00dfa035ac11b035751bc0945b3ba964"
   }
 }

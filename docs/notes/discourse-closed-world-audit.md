@@ -157,6 +157,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_json_api_kit_more.rb` | 20 more of `json_api_kit/**/*.rb`: the error classes, `Request::Invalid`, `ParameterName`, `Fieldsets` and `Fieldset`, `Anchoring`, `Linkage`, `RelationshipPaths::Step`, `Pagination::Profile`, `RemovedFilters` and `RemovedSorts`, `Declarations::Readable`, `RecordUrl` and `Urls` (with Request/MediaType/Url fixtures; a Ruby 3.4 reference) |
 | `mrbbc_discourse_app_more.rb` | `i18n/backend/fallback_locale_list.rb`, `middleware/enforce_hostname.rb`, `middleware/track_view_session_id_injector.rb`, `compression/pipeline.rb`, `site_settings/hidden_provider.rb`, `discourse_mcp/output_schema.rb`, `onebox/mixins/github_body.rb`, `group_lookup.rb`, `nested_replies/ancestor_walker.rb`, `disk_space.rb`, `guardian/ensure_magic.rb`, `pbkdf2.rb` (with Rack/Discourse/Group/DB/OpenSSL fixtures) |
 | `mrbbc_discourse_site_more.rb` | `json_api_kit/request/collection.rb`, `request/individual.rb`, `request/family/other.rb`, the five `request/contract/*` and five `request/input/*` subclasses, `json_api_kit/declarations/relationship/to_one.rb`, `json_api_kit/default_sorts.rb`, `discourse_id.rb`, `discourse_lograge.rb`, `tag_localization_creator.rb`, `vendored_assets.rb`, `flag_query.rb`, `smtp_provider_overrides.rb`, `dsa/appeal_instructions.rb`, `markdown_endpoint/vary_middleware.rb`, `sidekiq/suppress_user_email_errors.rb`, `gc_stat_instrumenter.rb`, `request_tracker/rate_limiters/user.rb` (with Contract/Input/SiteSetting/Guardian/Jobs/GC fixtures) |
+| `mrbbc_discourse_rt.rb` | `request_tracker/rate_limiters/stack.rb`, `plaintext_mentions.rb`, `validators/email_address_validator.rb`, `site_settings/dependency_graph.rb`, `json_api_kit/api_version.rb` (with TSort, Date, Mail and BadRequest stand-ins; the reference uses the real `tsort` and `date`) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -193,3 +194,62 @@ the program, and the lowerer does not track which class a call's self belongs to
   on self also lowers when undefined (including in `--module` mode).
 - Remaining: cross-file dynamic method-return lists (such as `Discourse.filters`) and general expression superclasses
   beyond `Struct.new` / `Data.define`.
+
+## Gaps the whole-file tests found
+
+Runtime and lowering gaps met while compiling whole files. Fixed ones are listed so the next batch does not look for them.
+
+- Fixed: `Comparable` is a module of the runtime. A class that includes it and defines `<=>` gets `<`, `<=`, `>`, `>=` and `==`
+  (a `<=>` of nil is `false` for `==` and CRuby's `comparison of A with B failed` for the relations; `between?` already
+  used the operators). `JsonApiKit::ApiVersion` includes it.
+- Fixed: `prepend` and `unshift` on an Array when the program defines a `prepend` or `unshift` of its own (`Stack#prepend`
+  forwards to its Array). The program's method is found first; the Array's builtin answers the rest.
+- Fixed: `reject(&:one?)` and `select(&:all?)` (a Symbol block of an Array's `one?` and `all?`).
+- Fixed: a builtin-named call (`size`, `first`, `map { }`, `sort`) on an instance of a plain program class whose class has
+  `method_missing` reaches it, as in CRuby (Object's public methods, such as `to_s` and `class`, do not; Kernel's private
+  functions, such as `select`, do). The call site asks the runtime (`mrbbc_mm_wanted`) before running the builtin, only in
+  a program that defines `method_missing`, on an explicit receiver with no keywords or splat. The forward itself needed
+  three more pieces: `send(name, *args, &block)` with a nil block runs the zero-argument builtins by the runtime's table and
+  about 25 builtins of one argument (lowered per site) and, with a block, an Array's `map`, `each`, `select`, `reject`, `find`,
+  `any?`, `all?`, `each_with_index`, `flat_map`, `partition`, `filter_map` and `count` in the runtime (a Hash's and a Range's
+  `map`, `each`, `select` and `reject` are lowered); and `respond_to?(name)` of an
+  Array, a Hash or a String answers from CRuby's method-name tables (any other builtin name is still refused).
+  Not covered: a forwarded name outside those lists is a refusal at run time (`send of the builtin method ... is not lowered
+  yet`), as before.
+- Fixed: `recv.to_enum(:m, args).map { }` and `.each { }` (the Enumerator is consumed at once by that call, which the lowering
+  checks) runs `m` with the block, so `str.to_enum(:scan, re).map { Regexp.last_match.dup }` sees `$~` of each match;
+  `map` collects the block's values (`mrbbc_enum_map`), also for a program method that yields several values.
+  `MatchData#dup` copies the match. A to_enum value kept in a variable, or consumed by another method, is still the eager
+  Array (a program method) or a refusal (a builtin such as `scan`). `PlaintextMentions` is in the batch now.
+
+## Build time of the dynamic-name paths
+
+A dynamic-name `send` or a `method_missing` guard used to lower a branch per builtin name at every site (about 1,650 IR lines a
+site; 41 sites took 4.3 s to build, 0.85 s with none). Name tables in the runtime replace those branches (`mrbbc_send_zero_dyn`,
+`mrbbc_enum_named`): 41 sites now take 3.2 s. Still lowered per site: the names of one argument (`include?`, `key?`, `fetch`,
+`[]`, `is_a?`, the comparison operators, ...), because their builtins have no one runtime entry point to table. The next step
+is that table (an operator code, a reflection code, or a `mrbbc_send1_more` code for each name), after which a site is one call.
+
+## String eval from compiled units (prototype)
+
+A closed program compiles no code at run time, but the strings a boot gives `class_eval` and `module_eval` are fixed templates
+with interpolated names (ActiveRecord's association builders, ActiveSupport's code generator). The prototype compiles those
+strings ahead of time and has `class_eval(String)` look them up.
+
+```
+bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb                      # accessors, nested, miss: 19 checks
+ruby scripts/mrbbc-eval-units.rb discover program.rb -o units.json     # run under CRuby, record (class, source)
+ruby scripts/mrbbc-eval-units.rb generate units.json -o units.rb       # MRBBC_EVAL_UNITS: "Class\0source" => lambda
+# compile units.rb before program.rb
+```
+
+- `generate` writes each source as a class block of its class (`Model.class_eval { def a; end }`). The lowering sees the defs
+  as the program's own, so calls of methods that only exist after the eval (`m.name = ...`) lower, which they could not before.
+- `class_eval`, `module_eval` of a String (with `file`, `line` too) look the pair (class name, source) up in
+  `MRBBC_EVAL_UNITS` (`mrbbc_eval_string`) and run the lambda; the call's value is the block's. A source with no unit is the old
+  `NotImplementedError`, with a note naming the class when the table exists.
+- Not yet: the discovery runs the program under CRuby (not in the build-time interpreter `nfcast-rb`), so it needs the program
+  to run there; an anonymous class has no name to key on; `instance_eval` and `eval` of a String, a source that reads the
+  caller's locals or its own file and line, and a source made after the boot are not units; a unit is found by exact text, so a
+  boot that makes different strings from run to run misses.
+

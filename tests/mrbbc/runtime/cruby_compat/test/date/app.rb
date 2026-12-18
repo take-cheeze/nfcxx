@@ -191,9 +191,10 @@ end
 
 require 'date_core'
 
-# Comparable stand-in: Init includes Comparable into Date, which the runtime has no value for (the layer's rb_include_module skips
-# it), so Date's < > <= >= == between? are defined here. CRuby's Comparable is there, so this block is not defined there.
-unless defined?(Comparable)
+# Comparable stand-in: Init includes Comparable into Date. The runtime's Comparable gives a program class its operators from the
+# program's own <=> (not from a native one), so Date's < > <= >= == between? are defined here when Date has none. CRuby's Date
+# has them (through Comparable), so this block is not defined there.
+unless Date.method_defined?(:between?)
   class Date
     def <(other)
       (self <=> other) < 0

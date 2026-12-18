@@ -1481,4 +1481,22 @@ for src in tests/pathb-borrow/closures/*.cpp; do
   echo "ok   $src (closures that hold references)"
   pass=$((pass + 1))
 done
+# Constructor and destructor calls on an object with uninitialized members (docs/notes/pathb-borrowck.md, "Objects with uninitialized
+# members"): uninit_members/*.cpp, lowered C++ checked as the gate checks it. ctor_init_member_ok has every member initialized and is
+# accepted; ctor_uninit_member_refused leaves a scalar member alone, so its constructor and destructor summaries are `write` and the call
+# is refused (it was a false `uninitialized` error). A read of a member that is left uninitialized stays an error in emitted/partial_struct_read_error.cpp
+# and emitted/ctor_object_member_read_error.cpp.
+for src in tests/pathb-borrow/uninit_members/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (uninitialized members)"
+  pass=$((pass + 1))
+done
 echo "pass $pass fail 0"

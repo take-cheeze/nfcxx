@@ -430,6 +430,8 @@ struct Shared {
   // to_enum(:m, args).each { ... } and enum_for (enum_each_site): the each call, by its site -> the argument vector of the
   // to_enum call (a slot of the function, set at the to_enum) and its count
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::pair<std::string, std::string>> enum_each;
+  // the sites of enum_each whose consumer is a map (mrbbc_enum_map)
+  std::set<std::pair<const mrb::Irep *, std::size_t>> enum_map;
   // Data.define(:a, ...) of literal members (data_names), by its site: each member's name and its reader's number; its
   // literal block, if any, is a class block too
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::vector<std::pair<std::string, int>>> data_sites;
@@ -3267,6 +3269,7 @@ bool attr_ident(const std::string &s) {
 
 // The method names of mruby's builtin classes (the runtime's list, sorted in strcmp order).
 #include "../../tests/mrbbc/runtime/mrbbc_builtin_names.inc"
+#include "../../tests/mrbbc/runtime/mrbbc_object_names.inc"
 
 // The Kernel methods CRuby defines on every object (its public and private module functions). A self call of one of these
 // names that the closed program does not define is still a call of Kernel's method: it stays a refusal rather than a
@@ -3283,6 +3286,12 @@ bool kernel_method_name(const std::string &name) {
     if (name == n) return true;
   }
   return false;
+}
+
+// a method every plain object answers (Object's, Kernel's and BasicObject's: mrbbc_object_names), which method_missing never sees
+bool mruby_object_method_name(const std::string &name) {
+  return std::binary_search(std::begin(mrbbc_object_names), std::end(mrbbc_object_names), name.c_str(),
+                            [](const char *x, const char *y) { return std::strcmp(x, y) < 0; });
 }
 
 bool mruby_builtin_name(const std::string &name) {
@@ -4229,20 +4238,23 @@ int eval_block_site(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, 
   return kind;
 }
 
-// A self call to_enum(:m, args) or enum_for at insns[i] (SSEND or SSEND0 R[a], no keywords, no splat) whose value is only the
-// receiver of an each with a block (SENDB R[a] :each 0 right after it, the instructions between them setting registers past
+// A call to_enum(:m, args) or enum_for at insns[i] (SSEND or SSEND0 R[a], or SEND or SEND0 on the receiver R[a]; no keywords,
+// no splat) whose value is only the receiver of an each with a block (or, with a receiver, a map) (SENDB R[a] :each 0 right after it, the instructions between them setting registers past
 // R[a], no jump into them): the index of the each; 0 otherwise.
 std::size_t enum_each_site(const std::vector<mrb::Insn> &insns, const mrb::Irep &irep, std::size_t i) {
   const mrb::Insn &in = insns[i];
-  if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0) return 0;
+  const bool self_call = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0;
+  if (!self_call && in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0) return 0;
   const std::string &name = sym_at(irep, in.args[1], in.pc);
   if (name != "to_enum" && name != "enum_for") return 0;
-  if (in.op == mrb::OP_SSEND && ((in.args[2] >> 4) != 0 || (in.args[2] & 0x0f) == 15)) return 0;
+  if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND) && ((in.args[2] >> 4) != 0 || (in.args[2] & 0x0f) == 15)) return 0;
   const unsigned a = in.args[0];
   for (std::size_t j = i + 1; j < insns.size() && j <= i + 3; ++j) {
     const mrb::Insn &p = insns[j];
     if (is_jump_op(p.op) || p.op == mrb::OP_RETURN || p.op == mrb::OP_RETURN_BLK || p.op == mrb::OP_BREAK) return 0;
-    if (p.op == mrb::OP_SENDB && p.args[0] == a && sym_at(irep, p.args[1], p.pc) == "each" && p.args[2] == 0) {
+    // (an explicit receiver's to_enum also feeds map, which collects the block's values: mrbbc_enum_map)
+    if (p.op == mrb::OP_SENDB && p.args[0] == a &&
+        (sym_at(irep, p.args[1], p.pc) == "each" || (!self_call && sym_at(irep, p.args[1], p.pc) == "map")) && p.args[2] == 0) {
       for (const mrb::Insn &q : insns) {
         if (!is_jump_op(q.op)) continue;
         const std::uint32_t off = (q.op == mrb::OP_JMP || q.op == mrb::OP_JMPUW) ? q.args.at(0) : q.args.at(1);
@@ -9694,7 +9706,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // reverse! (mrbbc_send_more)
   // String#lines also when the program defines a lines of its own (an attr_reader of scripts/pathb-ssa-qbe.rb's emitter): a
   // String receiver has no program method, so the dispatch falls through to it
-  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || (n == 0 && name == "lines")))
+  // unshift and prepend also when the program defines one (a class wrapping an Array, whose prepend forwards to the Array's):
+  // the program's own receiver is found first, and the Array's builtin answers the rest
+  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || (n == 0 && name == "lines") || name == "unshift" || name == "prepend"))
       ? ((n == 1 || n == 2) && name == "slice!" ? kXSliceBang : n <= 1 && name == "rotate" ? kXRotate :
          n <= 1 && name == "rotate!" ? kXRotateBang :
          (name == "unshift" || name == "prepend") ? (n == 15 ? kXUnshiftSplat : kXUnshift) :
@@ -9768,7 +9782,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
        name == "tanh");
   // Math.atan2(y, x) and Math.hypot(x, y) (mrbbc_math2)
   const bool math2 = !has_blk && n == 2 && k == 0 && !dispatch && (name == "atan2" || name == "hypot");
-  const bool eval_string = !has_blk && n == 1 && k == 0 && !dispatch &&
+  // (class_eval(source, file, line) too: the source is the first argument)
+  const bool eval_string = !has_blk && n >= 1 && n <= 3 && k == 0 && !dispatch &&
       (name == "class_eval" || name == "module_eval" || name == "instance_eval");
   // Hash#merge!(other) and its alias update: the pairs of other are set into the receiver (existing keys keep their place)
   // (mrbbc_hash_merge_bang, mrbbc_hash_update)
@@ -9983,6 +9998,25 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
       c.line("(if " + neg + " (then");
     }
+  }
+  // A builtin of a name the program does not define, called on an explicit receiver in a program that defines method_missing:
+  // an instance of a plain program class does not answer it (it is no Object method), so its method_missing does
+  // (mrbbc_mm_wanted); any other receiver runs the builtin below. Calls with keywords or a splat are not guarded.
+  const bool mm_guard = !dispatch && !is_new && mode == SendMode::kDirect && k == 0 && n != 15 && !g_module_mode &&
+                        sh.defined.count("method_missing") != 0 && sh.defined.count(name) == 0 && (!mruby_object_method_name(name) || kernel_method_name(name));
+  if (mm_guard) {
+    // (the argument vector and the nil block are made before the branch: a temporary made in it is not visible in the other)
+    const CallArgs ca = emit_call_args(c, "mgargv" + pc, c.reg(a), a, n, 0);
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "mgnil" + pc);
+    const std::string w = c.fresh(), t = c.fresh();
+    c.line("(let " + w + " int (call int &\"mrbbc_mm_wanted\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
+    c.line("(let " + t + " bool (ne int " + w + " (const int 0)))");
+    c.line("(if " + t + " (then");
+    c.line("(eval (call void &\"mrbbc_method_missing\" " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " @\"" +
+           symbol_data(sh, name) + "\"))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
+    c.line(") (else");
   }
   if (is_new && !(new_blk_args && array_new_blk)) {
     if (is_compile) c.line("(eval (call void &\"mrbbc_regexp_compile_check\" " + c.reg(a) + "))");
@@ -10357,7 +10391,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (math1) {
     c.line("(eval (call void &\"mrbbc_math1\" " + c.reg(a) + " " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + c.reg(a + 1) + "))");
   } else if (eval_string) {
-    c.line("(eval (call void &\"mrbbc_eval_string\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + c.reg(a + 1) + "))");
+    c.line("(eval (call void &\"mrbbc_eval_string\" " + c.reg(a) + " " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\" " + c.reg(a + 1) + "))");
+    emit_unwind_check(c);
   } else if (ary_splice) {
     c.line("(eval (call void &\"mrbbc_ary_splice\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + " " +
            c.reg(a + 3) + "))");
@@ -10614,6 +10649,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (dispatch) {
     c.line("))");
   }
+  if (mm_guard) c.line("))");
 }
 
 // R[a] = R[a].send(R[a+1], R[a+2] .. R[a+n]) (send, __send__ and public_send: mode), the name first. A literal name (a
@@ -10725,15 +10761,37 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     const std::string cnt = c.fresh();
     c.line("(let " + cnt + " long (call long &\"mrbbc_splat_shift\" $\"" + slot + "\" " + c.reg(a + 1) + " " + c.reg(a + 1) + "))");
     std::size_t open = 0;
-    if (!has_blk) {
-      for (unsigned argc = 0; argc <= 1; ++argc) {
+    // a block passed on (`send(name, *args, &block)`): the builtins below take no block, so they run when it is nil at run time
+    if (has_blk) {
+      const std::string bn = c.fresh(), bt = c.fresh();
+      c.line("(let " + bn + " int (call int &\"mrbbc_is_nil_value\" " + blk + "))");
+      c.line("(let " + bt + " bool (ne int " + bn + " (const int 0)))");
+      c.line("(if " + bt + " (then");
+    }
+    {
+      // no argument: the runtime's table of zero-argument builtins answers by the name (mrbbc_send_zero_dyn), in place of a
+      // lowered branch for each name (those cost build time at every site); the names of one argument are lowered below
+      {
+        const std::string is = c.fresh(), ok = c.fresh(), no = c.fresh();
+        c.line("(let " + is + " bool (eq long " + cnt + " (const long 0)))");
+        c.line("(if " + is + " (then");
+        c.line("(let " + ok + " int (call int &\"mrbbc_send_zero_dyn\" " + c.reg(a) + " " + c.reg(a) + " $\"" + slot + "\"))");
+        c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
+        c.line("(if " + no + " (then");
+        c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+        c.line("))");
+        c.line(") (else");
+        ++open;
+      }
+      for (unsigned argc = 1; argc <= 1; ++argc) {
         const std::string is = c.fresh();
         c.line("(let " + is + " bool (eq long " + cnt + " (const long " + num(argc) + ")))");
         c.line("(if " + is + " (then");
         std::size_t inner = 0;
         for (const char *b : {"to_s", "size", "length", "inspect", "class", "frozen?", "freeze", "nil?", "empty?", "first", "last",
                               "==", "!=", "<", "<=", ">", ">=", "+", "-", "*", "/", "<<", "is_a?", "kind_of?", "instance_of?",
-                              "respond_to?", "equal?", "include?", "[]", "key?", "fetch", "delete"}) {
+                              "respond_to?", "equal?", "include?", "[]", "key?", "fetch", "delete", "join", "index", "take", "drop", "push",
+                              "start_with?", "end_with?", "key", "dig", "count", "any?", "all?", "none?"}) {
           if (!lowered_builtin(b, argc)) continue;
           const std::string t = c.fresh(), h = c.fresh();
           c.line("(let " + t + " int (call int &\"mrbbc_name_is\" $\"" + slot + "\" @\"" + symbol_data(sh, b) + "\"))");
@@ -10752,6 +10810,39 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     }
     c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
     for (std::size_t i = 0; i < open; ++i) c.line("))");
+    if (has_blk) {
+      // (the slot's address is made before the line that names it, so ") (else" comes first)
+      c.line(") (else");
+      // a block passed on: the builtins of no argument that take one run it (the block moves to R[a+1], where the call of a
+      // block with no argument has it)
+      const std::string z = c.fresh();
+      c.line("(let " + z + " bool (eq long " + cnt + " (const long 0)))");
+      c.line("(if " + z + " (then");
+      c.line("(copy " + vsize() + " " + c.reg(a + 1) + " " + c.reg(a + 2) + ")");
+      // an Array's iterators run in the runtime (mrbbc_enum_named); the other receivers' (a Hash's, a Range's, a Set's) are lowered
+      const std::string ok = c.fresh(), no = c.fresh();
+      c.line("(let " + ok + " int (call int &\"mrbbc_enum_named\" " + c.reg(a) + " " + c.reg(a) + " $\"" + slot + "\" " + c.reg(a + 1) + "))");
+      emit_block_site(c, c.reg(a), in.pc + in.len);
+      c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
+      c.line("(if " + no + " (then");
+      std::size_t inner = 0;
+      for (const char *b : {"map", "each", "select", "reject"}) {
+        const std::string t = c.fresh(), h = c.fresh();
+        c.line("(let " + t + " int (call int &\"mrbbc_name_is\" $\"" + slot + "\" @\"" + symbol_data(sh, b) + "\"))");
+        c.line("(let " + h + " bool (eq int " + t + " (const int 1)))");
+        c.line("(if " + h + " (then");
+        lower_send(c, sh, in, b, a, 0, 0, true, mode, c.uniq());
+        c.line(") (else");
+        ++inner;
+      }
+      c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+      for (std::size_t i = 0; i < inner; ++i) c.line("))");
+      c.line("))");  // (the no branch)
+      c.line(") (else");
+      c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+      c.line("))");
+      c.line("))");
+    }
     c.line("))");
     return;
   }
@@ -20446,10 +20537,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // Kernel#eval(string[, binding[, file[, line]]]) of a program that does not define eval: a closed world compiles no
         // code at run time, so the call raises NotImplementedError when it runs (TypeError for a source that is not a
         // String), as class_eval of a String does (mrbbc_eval_string). Its paths that never run compile.
-        if (((name == "eval" && n <= 4) || ((name == "class_eval" || name == "module_eval" || name == "instance_eval") && n == 1)) &&
+        if (((name == "eval" && n <= 4) || ((name == "class_eval" || name == "module_eval" || name == "instance_eval") && n >= 1 && n <= 3)) &&
             sh.defined.count(name) == 0 && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB) {
-          c.line("(eval (call void &\"mrbbc_eval_string\" " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " +
+          c.line("(eval (call void &\"mrbbc_eval_string\" " + c.reg(x[0]) + " " + c.reg(0) + " @\"" + symbol_data(sh, name) + "\" " +
                  c.reg(x[0] + 1) + "))");
+          emit_unwind_check(c);
           break;
         }
         // A method (or a block of one) of a reopened core class (`class Integer; def [](i) (self >> i) & 1 end end`): a self
@@ -20675,11 +20767,23 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             in.op != mrb::OP_SENDB && vsites.calls.count(idx) == 0 &&
             emit_direct_self_def(idx, name, x[0], n, x[0])) break;
 
+        // recv.to_enum(:m, args).each { ... } or .map { ... } (enum_each_site): the call is made at the consumer, its arguments kept
+        // in a slot (as a self call's to_enum is, above)
+        if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
+            k == 0 && n != 15 && n <= 14 && in.op != mrb::OP_SENDB) {
+          if (const std::size_t e = enum_each_site(insns, irep, idx)) {
+            const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
+            sh.enum_each[{&irep, insns[e].pc}] = {ca.argv, ca.argc};
+            if (sym_at(irep, insns[e].args[1], insns[e].pc) == "map") sh.enum_map.insert({&irep, insns[e].pc});
+            break;
+          }
+        }
         // to_enum(:m, args).each { ... } (Shared::enum_each): m of the to_enum's receiver with the block (mrbbc_enum_each)
         {
           auto ee = sh.enum_each.find({&irep, in.pc});
           if (ee != sh.enum_each.end()) {
-            c.line("(eval (call void &\"mrbbc_enum_each\" " + c.reg(x[0]) + " " + ee->second.first + " " + ee->second.second +
+            c.line("(eval (call void &\"" + std::string(sh.enum_map.count({&irep, in.pc}) != 0 ? "mrbbc_enum_map" : "mrbbc_enum_each") +
+                   "\" " + c.reg(x[0]) + " " + ee->second.first + " " + ee->second.second +
                    " " + c.reg(block_reg(x[0], 0, 0)) + "))");
             emit_block_site(c, c.reg(x[0]), in.pc + in.len);
             break;
