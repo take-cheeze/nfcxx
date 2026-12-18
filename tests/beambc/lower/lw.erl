@@ -1,5 +1,5 @@
 -module(lw).
--export([q1/2, u0/1, u1/1, u2/1, pf/3, m6/3, m7/3, n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
+-export([bs1/1, bs2/1, bs3/1, bs4/1, bs5/1, bs6/1, bs7/1, q1/2, u0/1, u1/1, u2/1, pf/3, m6/3, m7/3, n1/1, n2/1, m1/1, m2/1, m3/2, m4/1, m5/1, r1/1, b1/1, t1/1, t2/1, t3/1, t4/1, t5/1, f1/1, f2/2, f3/1, f4/2, f5/1, l1/0, l2/1, l3/0, g1/1, g2/1, g4/1, g5/1, g6/0, g7/2, fib/1, other/1, tail/1, call/1, sum/1, rev/2, mk/1, hd2/1, cmp/2, sel/1, run/0, never/0]).
 never() -> erlang:load_nif("x", 0).    %% the loader pads functions of a module that may load a NIF
 fib(N) when N < 2 -> N;
 fib(N) -> fib(N-1) + fib(N-2).
@@ -75,4 +75,12 @@ u0(F) -> try F() catch _:_ -> ok end, receive after 0 -> done end.
 u1(F) -> try F() catch error:R -> {err, R} end.
 u2(F) -> try F() catch throw:T -> {thrown, T}; error:R -> {error, R} end.
 q1(F, A) when is_function(F, A) -> yes; q1(_, _) -> no.
+%% binary matching
+bs1(<<A, B, Rest/binary>>) -> {A, B, Rest}; bs1(_) -> no.
+bs2(<<"GET ", P/binary>>) -> {get, P}; bs2(<<"PUT ", P/binary>>) -> {put, P}; bs2(_) -> other.
+bs3(<<A:16/little, B:32/big-signed, C:3, _:5, T/bitstring>>) -> {A, B, C, T}; bs3(_) -> no.
+bs4(B) -> bs4(B, 0). bs4(<<>>, N) -> N; bs4(<<X, R/binary>>, N) -> bs4(R, N + X); bs4(_, _) -> bad.
+bs5(<<C/utf8, R/binary>>) -> [C | bs5(R)]; bs5(<<>>) -> []; bs5(_) -> bad.
+bs6(<<N:8, B:N/binary, R/binary>>) -> {B, R}; bs6(<<N:8, _:N/unit:8, _/binary>>) -> short; bs6(_) -> no.
+bs7(<<A:64/unsigned, B:100, _/binary>>) -> {A, B}; bs7(<<A:7, _:1, R/binary>>) -> {A, R}; bs7(_) -> no.
 run() -> ok.
