@@ -10,6 +10,7 @@ fn check(x: u64, expected: u32) {
         expected
     );
     assert_eq!(x.trailing_zeros(), expected);
+    assert_eq!(first_byte(x), expected as usize / 8);
 }
 
 #[inline(never)]
@@ -24,4 +25,9 @@ fn main() {
     }
     assert_eq!(count(0), 64);
     println!("ok");
+}
+
+#[inline(never)]
+fn first_byte(x: u64) -> usize {
+    NonZeroU64::new(x).unwrap().trailing_zeros() as usize / 8
 }

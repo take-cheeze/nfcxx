@@ -46,5 +46,13 @@ Dir.mktmpdir do |dir|
   changed = slice.gsub(" = 1 usize;", " = 2 usize;")
   fallback = fn.call(translate.call(changed), "reduce")
   abort "unrolled non-unit stride" unless fallback.scan("(wadd unsigned_long").size == 1
+
+  fmt = compile.call("bench/format")
+  closure = "3fmtH15closureformat_00g3cE9core0_0_03ops8function6FnOnce1gT09call_once0g"
+  main = fn.call(translate.call(fmt), "main")
+  abort "missing direct format call" unless main.include?(closure)
+  abort "lost literal path" unless main.include?("11map_or_else")
+  changed = fmt.sub(/(CALL var2 = [^ ]+#{closure}.* goto 2 else )6/) { "#{$1}3" }
+  abort "unexpected format specialization" if fn.call(translate.call(changed), "main").include?(closure)
 end
-puts "ok   closure dispatch, byte loops and slice sums"
+puts "ok   closure dispatch, byte loops, slice sums and formatting"

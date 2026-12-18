@@ -87,7 +87,13 @@ A switch immediately following a known enum move can jump to the selected arm.
 Branches on a freshly negated boolean can swap successors while keeping the
 assignment for later uses. For nonzero `u64` and 64-bit `usize` trailing-zero
 counts, the lowerer isolates the low bit and indexes a 64-byte de Bruijn table.
-The zero-inclusive intrinsic keeps its original lowering.
+When a count is cast to `usize` and divided by eight, a separate table returns
+the byte index directly. This requires single-use temporaries and a single
+predecessor for the division. The zero-inclusive intrinsic keeps its original lowering.
+
+For `format!`, the lowerer checks the pinned `Option<&str>::map_or_else` body
+before calling the formatting closure directly on a known `None` edge. It
+preserves the original call for literal strings and unknown variants.
 
 Run `ruby tests/mrustc/check-loops.rb` after setup to check the emitted IR and the
 fallbacks for missing vtable entries, mismatched lengths and non-unit strides.

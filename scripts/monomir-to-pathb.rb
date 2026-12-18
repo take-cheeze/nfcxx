@@ -2826,6 +2826,7 @@ end
 enum_glue = $borrow ? types.values.select { |t| t[:tag] && t[:drop] }.map { |t| t[:drop] } : []
 
 MonomirLoops.specialize(functions, statics, types) unless $borrow
+format_wrappers = MonomirScalarize.format_wrappers(functions) unless $borrow
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 functions.each do |fn|
   header = fn[:header]
@@ -2902,6 +2903,8 @@ functions.each do |fn|
   unless $borrow
     blocks.merge!(MonomirLoops.unroll_bytes(blocks, locals))
     MonomirVector.unroll(blocks, locals)
+    byte_scans = MonomirScalarize.byte_scans(blocks)
+    MonomirScalarize.direct_format(blocks, locals, format_wrappers)
     MonomirScalarize.thread_enum_moves(blocks, locals)
     MonomirScalarize.branch_on_input(blocks, locals)
     successors = MonomirScalarize.successors_for(blocks)
@@ -4242,7 +4245,7 @@ functions.each do |fn|
                 # such bit, so retain the general path for cttz and u128.
                 factor = 0x03f7_9d71_b4cb_0a89
                 table = Array.new(64)
-                64.times { |i| table[((factor << i) >> 58) & 63] = i }
+                64.times { |i| table[((factor << i) >> 58) & 63] = byte_scans[bn] ? i / 8 : i }
                 base, regi = materialize_bytes(table, stmts, regi, lines)
                 neg, bit, product, idx, ptr, byte = (regi..regi + 5).to_a
                 regi += 6
