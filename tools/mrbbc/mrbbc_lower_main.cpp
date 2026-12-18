@@ -301,6 +301,8 @@ int main(int argc, char** argv) {
           true;  // (the default; kept so existing command lines still work)
     } else if (arg == "--no-direct-static-sends") {
       options.direct_static_sends = false;
+    } else if (arg == "--no-recv-guards") {
+      options.recv_guards = false;
     } else if (arg == "--no-call-facts") {
       options.call_facts = false;
     } else if (arg == "--no-static-dynamic-sends") {
