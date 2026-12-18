@@ -2266,21 +2266,25 @@ state machine with a hundred blockers).
 What was added (`pathb-libc.effects`, `pathb-containers.effects`, `pathb-stdlib.effects`, `pathb-stdio.effects`, `pathb-string.effects`; each has an
 accepted and a must-reject fixture in `library8/`, `// EXIT:`/`// DIAG:`; `known_*.cpp` pin the current behaviour of a gap):
 
-**Locks** (`mutex_ok.cpp`, `pthread_ok.cpp`, `pthread_local_ok.cpp`; `pthread_dead_refused.cpp`, `mutex_dead_refused.cpp`, `unique_lock_dead_refused.cpp`,
-`shared_lock_dead_refused.cpp`): `pthread_mutex_lock/trylock/unlock`, `pthread_cond_signal/broadcast/wait` and `pthread_rwlock_*` take the lock object by
-address (`(addr void)`: it has to be live and its loans active; nothing is read, kept or conflicted with, since a program never reads the bytes of a
-lock and a recursive mutex or two `std::shared_lock`s of one `shared_mutex` are legal nested uses). libstdc++'s `<gthr-posix.h>` wrappers (`__gthread_mutex_lock`,
-`__gthread_recursive_mutex_*`, `__gthread_cond_*`, `std::__glibcxx_rwlock_*`: `static inline` functions of a system header, so one
-internal-linkage copy per translation unit, named through the `_INTERNAL_` marker `system_effects_lookup_name` drops) have `system-effects` templates, so
-`std::mutex`, `std::recursive_mutex`, `std::shared_mutex`, `std::lock_guard` and the inferred members above them check. `std::unique_lock` and
-`std::shared_lock` call their mutex through a pointer member, a call whose argument has no known place (inference refuses it: `memory call arguments
-require known local provenance`), so their `lock`, `unlock`, `try_lock`, constructor from a mutex and (for `shared_lock`) destructor are described:
-`(uses 0 0)` says the mutex pointer is used at the call (an ended mutex is `use-after-scope`), the constructor stores the mutex's address as
-`(into 0 0 (from-arg 1 0 exclusive))`. `std::condition_variable`'s constructor, destructor, `notify_one`, `notify_all` and `wait(unique_lock &)` (libstdc++.so
-functions) take the object by address and the lock by `read`. `std::__throw_system_error(int)`, `__throw_bad_optional_access`, `__throw_bad_variant_access`
-and `__throw_bad_weak_ptr` (what `std::mutex::lock` and `optional::value` call) are noreturn throwers like the ones before them.
+**Locks** (`mutex_ok.cpp`, `mutex_nested_guards_ok.cpp`, `cv_wait_ok.cpp`, `pthread_ok.cpp`, `pthread_local_ok.cpp`; `pthread_dead_refused.cpp`, `mutex_dead_refused.cpp`,
+`unique_lock_dead_refused.cpp`, `shared_lock_dead_refused.cpp`, `mutex_direct_lock_refused.cpp`, `cv_wait_null_lock_refused.cpp`): `pthread_mutex_lock/trylock/unlock`,
+`pthread_cond_signal/broadcast/wait` and `pthread_rwlock_*` take the lock object by address (`(addr void)`: it has to be live and its loans active; nothing is read,
+kept or conflicted with, since a program never reads the bytes of a lock). The **RAII guards** are described, and the mutex's own members are not: libstdc++'s
+`std::mutex::lock()` calls `__gthread_mutex_lock`, which has no contract (the first version described the `<gthr-posix.h>` wrappers and accepted `m.lock(); m.lock();`, an unlock of
+a mutex nobody locked and a lock of a mutex destroyed and rebuilt by placement new), so a program's own `m.lock()`, `m.unlock()`, `std::lock` and `scoped_lock` are
+refused (`mutex_direct_lock_refused.cpp`). `std::lock_guard`, `std::unique_lock` and `std::shared_lock` call their mutex through a pointer member, which inference cannot
+follow (`memory call arguments require known local provenance`), so their constructor from a mutex, destructor (`lock_guard`, `shared_lock`; `unique_lock`'s is inferred over
+its described `unlock`), `lock`, `unlock` and `try_lock` have `system-effects` templates, trusted (their bodies are not checked). `(uses 0 0)` says the mutex pointer is used at the call
+(an ended mutex is `use-after-scope`); the constructors store the mutex's address as `(into 0 0 (from-arg 1 0 shared))`, a **shared** loan: a mutex is internally synchronized, so
+two guards of one mutex (a `recursive_mutex` locked twice, two `shared_lock`s, two `defer_lock` unique_locks, a new guard while a `unique_lock` is unlocked) and a mutex passed by
+reference while a guard lives are legal (an exclusive loan reported `loan-conflict` errors on all of them); only ending the mutex while a guard still holds it is an error.
+`std::unique_lock`'s `lock()`, `unlock()` on a lock that does not own or holds no mutex throw (`system_error`), so they are safe to accept. `std::condition_variable`'s constructor,
+destructor, `notify_one`, `notify_all` and `wait(unique_lock &)` (libstdc++.so functions) take the object by address; `wait` calls the mutex the lock holds, so it has `(derefs 1 0)`: a default-constructed lock
+(null mutex) is `unknown pointer provenance` (`cv_wait_null_lock_refused.cpp`). `std::__throw_system_error(int)`, `__throw_bad_optional_access`, `__throw_bad_variant_access`
+and `__throw_bad_weak_ptr` are noreturn throwers like the ones before them.
 A `std::condition_variable::wait` with a predicate stays refused when the closure captures `this` (the front end gives such a closure no layout).
-**Gap** (`known_pthread_uninit_accepted.cpp`): `(addr void)` does not check that a raw `pthread_mutex_t` was initialized, nor that the pointer is not null.
+**Gaps**: one thread is modelled, so a deadlock (two non-recursive guards of one mutex) is not reported; `cv.wait(lk)` on a lock that is not owned (after `unlock()`) is not reported;
+`(addr void)` does not check that a raw `pthread_mutex_t` was initialized, nor that the pointer is not null (`known_pthread_uninit_accepted.cpp`), and the C calls have no lock-state either.
 
 **Atomics, thread-local destructors** (`atomics_ok.cpp`, `atomic_local_refused.cpp`): the `__atomic_load/store/exchange/fetch_{add,sub,and,or,xor}_{1,2,4,8}`
 builtins `std::atomic<bool>`, `<char>`, `<short>` and `<long>` use (the fourth batch described the 4- and 8-byte adds and loads) with the same trust: the
@@ -2294,12 +2298,13 @@ constructor of the contract table drops a form that names one without a word), s
 now (the array is named by address, `from-arg 0 0 auto`). (2) `BorrowLayouts#field_type` did not see through `const`, so a first-party function with a
 `const char (&)[N]` parameter, such as `std::pair`'s inferred converting constructor, had no summary; a `const` member or element has the layout of its type, and the
 inferred summary reads the array (an uninitialized local array passed to one is reported, `literal_uninit_array_refused.cpp`). (3) The `copy` and `move` modes
-of the container templates took a character array as nothing; it is now an `external` argument (`(external void)`: a literal, a global or the heap, else
-`external-only call argument may name local storage`), whatever the element type does with it (a `std::string` copies the characters, a `std::string_view`
-or a `const char *` keeps the address, so a local array must not be accepted).
+of the container templates took a character array as nothing; it is now an argument that must be **a string literal** (`SYSTEM_LITERAL`: constant data, `rodata?`; else
+`a character array argument must be a string literal`), whatever the element type does with it (a `std::string` copies the characters up to a NUL, a `std::string_view`
+or a `const char *` keeps the address). A first version took any external array: `char g[3] = {'a','b','c'}; m.emplace(g, 1)` read past the global (`literal_global_unterminated_refused.cpp`).
+(`std::string s(g)` of such a global is accepted on main as before: a `cstr` read of external memory is untracked.)
 
 **std::exception_ptr** (`exception_ptr_ok.cpp`): `std::current_exception()` stores a pointer to the in-flight exception object, which the runtime allocated on the heap
-(`(into 0 0 (external))`), `std::rethrow_exception(p)` reads its argument and never returns, `std::swap<void *>` swaps two `void *` variables (`(into 0 0 (loaded 1 0))` and
+(`(into 0 0 (external))`), `std::rethrow_exception` has **no contract** (a null handle, default-constructed or `current_exception()` outside a handler, is undefined there: `exception_rethrow_refused.cpp`), `std::swap<void *>` swaps two `void *` variables (`(into 0 0 (loaded 1 0))` and
 the reverse: the pointers keep their provenance, so only external ones: a swap of pointers to locals is refused, `swap_pointer_local_refused.cpp`, and a swap that would store a
 local's address into a heap object is the escape rule's, `swap_pointer_escape_refused.cpp`) and the handle's move assignment is `move` (the handle holds only a heap pointer).
 
@@ -2315,10 +2320,13 @@ legal statement), `begin()` as the vector's own does, so `push_back`, `resize` o
 operations (`operator bool`, `operator=`, `flip`, `==`, `<`, the iterators' `*`, `[]`, `++`, `--`, `+=`, `-=`, `+`, `==`, `-`) are described with a new contract
 form **`(derefs K OFF)`**: as `(uses K OFF)`, and the callee reads or writes through the pointer, so a pointer of **unknown** provenance (an iterator or reference that was
 assigned, or reached through a parameter, whose bytes were copied with no named source) is refused (`unknown pointer provenance`, `vector_bool_dead_refused.cpp`)
-as a load through it is, instead of being accepted unchecked. `derefs` is for the checker's `system-effects` templates only; the QBE emitter never sees them. `(uses K OFF)` may
+as a load through it is, instead of being accepted unchecked; and it **accesses** the object the pointer is into (a read), so the function's inferred summary reads that parameter and
+the caller's overlap rule fires for `f(v, v)` where `f` holds a bit iterator of one parameter and resizes the other (`c1`-style repros, `vector_bool_alias_refused.cpp`). `derefs` is for the checker's `system-effects` templates only; the QBE emitter never sees them. `(uses K OFF)` may
 now come with a returned alias (`operator=` returns a reference to the bit reference and uses its pointer); the three call-effects validators (the checker, the QBE
 emitter and its oracle) dropped the rule `uses effects describe a void or scalar call` together. Also described: `push_back(bool)`, `resize(n, bool)`, `flip()`,
-and `operator[] const` (a `bool`; `members/vector_bool_value_result.cpp` now expects it accepted). **Gaps**: the index and the offsets are not
+and `operator[] const` (a `bool`; `members/vector_bool_value_result.cpp` now expects it accepted). The comparison and difference of two bit iterators need both pointers to be owned pointers under loans of **one** object (`SYSTEM_SAME`, `check_same_object`: `iterators are not tied to one object`),
+so a generic algorithm body (`std::reverse`, `std::count` over `_Bit_iterator`s, whose parameters have no provenance) and a range from two vectors (`std::reverse(v.begin(), w.end())`) are refused
+(`vector_bool_range_two_vectors_refused.cpp`), while a loop over one vector's iterators checks. **Gaps**: the index and the offsets are not
 checked against the size, as `std::vector<T>::operator[]`'s are not (`known_vector_bool_unchecked_index_accepted.cpp`); `at`, `insert`, `erase`, `swap(v[i], v[j])`, `std::fill`
 and `std::copy` over bit iterators are not described.
 
@@ -2340,9 +2348,9 @@ and `std::copy` over bit iterators are not described.
 
 **Census** (`scripts/pathb-borrowck-census.sh` with the callee named in the refusal and the missing callees listed, a local patch not committed; the gate view with the eight effects files,
 `-j 2 -t 900`; the 22 first-party files, of the 115 that finished in the first run, whose refusals name a callee this batch describes, run again with this branch). Refused functions
-1597 -> 1441 (-156, 10%), checked 2670 -> 2566 (the functions with a contract are no longer walked), **0 errors before and after**, no check exit 1, 2 or crash, every file keeps its exit status (all 22 exit 3),
+1597 -> 1442 (-155, 10%), checked 2670 -> 2557 (the functions with a contract are no longer walked), **0 errors before and after**, no check exit 1, 2 or crash, every file keeps its exit status (all 22 exit 3),
 and no file gained a refusal. The biggest drops: `tools/mrbbc/mrb_rite.cpp` 53 -> 22, `lib/ast/cmake/nfcast_cmake_parse.cpp` 40 -> 7, `tools/mrbbc/mrbbc_lower_main.cpp` 30 -> 19, `tools/mrbbc/mrbbc_dump.cpp` 7 -> 2, `lib/poly/nfcpoly_c.cpp`
-154 -> 144, `lib/ast/nfcast_jitprof.cpp` 121 -> 106. **No file leaves exit 3**: what is left in each is a first-party callee with no summary. `tests/pathb-borrow/run.sh` passes 2008, `tests/pathb-ir/run.sh` and
+154 -> 144, `lib/ast/nfcast_jitprof.cpp` 121 -> 106. **No file leaves exit 3**: what is left in each is a first-party callee with no summary. `tests/pathb-borrow/run.sh` passes 2026, `tests/pathb-ir/run.sh` and
 `tests/borrowck/run.sh` pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the `no_such_file.ir` stderr difference).
 Cross-checks: every accepted fixture compiles and runs clean under AddressSanitizer and UBSan (`atomics_ok`, `exception_ptr_ok`, `literal_ok`, `mutex_ok`, `pthread_ok`, `swap_pointer_ok`, `vector_bool_ok`, `ws_ok`), and
 the rejected `vector_bool_dead_refused` and `vector_bool_stale_read_refused` are a use-after-scope and a heap-use-after-free under the sanitizer.

@@ -47,9 +47,10 @@ struct Counter {
     cv.wait(lk);
   }
   void stop() {
-    mu.lock();
-    n = 0;
-    mu.unlock();
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      n = 0;
+    }
     cv.notify_all();
   }
 };

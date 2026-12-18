@@ -1,5 +1,5 @@
 // EXIT: 3
-// DIAG: refused: external-only call argument may name local storage
+// DIAG: refused: a character array argument must be a string literal
 // emplace_back of a local array into a vector of pointers would keep the array's address.
 #include <vector>
 static int f() {

@@ -1,6 +1,6 @@
 // EXIT: 3
-// DIAG: refused: external-only call argument may name local storage
-// emplace builds the key from a character array that a std::string_view key would keep by address: a local array is refused.
+// DIAG: refused: a character array argument must be a string literal
+// emplace builds the key from a character array that a std::string_view key would keep by address: only a string literal is accepted.
 #include <map>
 #include <string_view>
 static int f() {

@@ -270,28 +270,6 @@
 (call-effects "pthread_rwlock_tryrdlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
 (call-effects "pthread_rwlock_trywrlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
 (call-effects "pthread_rwlock_unlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
-; libstdc++'s <gthr-posix.h> wrappers (static inline functions of a system header, so each translation unit has its own internal-linkage
-; copy: the `_INTERNAL_` marker is dropped before the template is matched): the same calls, taken by address.
-(system-effects "_ZN20__gthread_mutex_lockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
-(system-effects "_ZN22__gthread_mutex_unlockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
-(system-effects "_ZN23__gthread_mutex_trylockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
-(system-effects "_ZN24__gthread_cond_broadcastE" "P14pthread_cond_t" (returns) (nothrow) (args addr))
-(system-effects "_ZN21__gthread_cond_signalE" "P14pthread_cond_t" (returns) (nothrow) (args addr))
-(system-effects "_ZN19__gthread_cond_waitE" "P14pthread_cond_tP15pthread_mutex_t" (returns) (nothrow) (args addr addr))
-; Recursive mutexes and read-write locks (<gthr-posix.h>, <shared_mutex>): the same calls on the lock object's address.
-(system-effects "_ZN30__gthread_recursive_mutex_lockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
-(system-effects "_ZN32__gthread_recursive_mutex_unlockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
-(system-effects "_ZN33__gthread_recursive_mutex_trylockE" "P15pthread_mutex_t" (returns) (nothrow) (args addr))
-(system-effects "_ZNSt23__glibcxx_rwlock_rdlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
-(system-effects "_ZSt23__glibcxx_rwlock_rdlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
-(system-effects "_ZNSt23__glibcxx_rwlock_wrlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
-(system-effects "_ZSt23__glibcxx_rwlock_wrlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
-(system-effects "_ZNSt23__glibcxx_rwlock_unlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
-(system-effects "_ZSt23__glibcxx_rwlock_unlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
-(system-effects "_ZNSt26__glibcxx_rwlock_tryrdlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
-(system-effects "_ZSt26__glibcxx_rwlock_tryrdlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
-(system-effects "_ZNSt26__glibcxx_rwlock_trywrlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
-(system-effects "_ZSt26__glibcxx_rwlock_trywrlockE" "P16pthread_rwlock_t" (returns) (nothrow) (args addr))
 ; std::condition_variable (libstdc++.so): the object is a struct of pthread's condition variable, touched only through these calls. The
 ; constructor initializes it, the destructor ends it, and notification and waiting need the place to be live. wait(lock) unlocks and relocks
 ; the mutex the unique_lock holds: the lock is read (its mutex pointer is used, so a mutex that ended is reported at the call).
@@ -301,7 +279,7 @@
 (call-effects "_ZNSt18condition_variableD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt18condition_variable"))))
 (call-effects "_ZNSt18condition_variable10notify_oneEv" (returns void) (nothrow) (noescape) (closed) (args (addr (struct "_ZSt18condition_variable"))))
 (call-effects "_ZNSt18condition_variable10notify_allEv" (returns void) (nothrow) (noescape) (closed) (args (addr (struct "_ZSt18condition_variable"))))
-(call-effects "_ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE" (returns void) (may-throw) (noescape) (closed) (args (addr (struct "_ZSt18condition_variable")) (read (struct "_ZSt11unique_lockISt5mutexE"))))
+(call-effects "_ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE" (returns void (derefs 1 0)) (may-throw) (noescape) (closed) (args (addr (struct "_ZSt18condition_variable")) (read (struct "_ZSt11unique_lockISt5mutexE"))))
 ; std::unique_lock<M> and std::shared_lock<M> (a mutex pointer and an owns flag): lock(), unlock(), try_lock() and the destructor call the
 ; mutex through the pointer the lock holds, which the checker cannot see into (a call through a loaded pointer has no known place), so
 ; the lock's members are described: the lock object is read (only its owns flag changes, a scalar the checker does not track; the mutex pointer is never changed) and the mutex
@@ -309,13 +287,13 @@
 (system-effects "_ZNSt11unique_lockI" "E4lockEv" (returns (uses 0 0)) (may-throw) (args read))
 (system-effects "_ZNSt11unique_lockI" "E6unlockEv" (returns (uses 0 0)) (may-throw) (args read))
 (system-effects "_ZNSt11unique_lockI" "E8try_lockEv" (returns (uses 0 0)) (may-throw) (args read))
-(system-effects "_ZNSt11unique_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 exclusive))) (may-throw) (args init addr))
-(system-effects "_ZNSt11unique_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 exclusive))) (may-throw) (args init addr))
+(system-effects "_ZNSt11unique_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
+(system-effects "_ZNSt11unique_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
 (system-effects "_ZNSt11shared_lockI" "E4lockEv" (returns (uses 0 0)) (may-throw) (args read))
 (system-effects "_ZNSt11shared_lockI" "E6unlockEv" (returns (uses 0 0)) (may-throw) (args read))
 (system-effects "_ZNSt11shared_lockI" "E8try_lockEv" (returns (uses 0 0)) (may-throw) (args read))
-(system-effects "_ZNSt11shared_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 exclusive))) (may-throw) (args init addr))
-(system-effects "_ZNSt11shared_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 exclusive))) (may-throw) (args init addr))
+(system-effects "_ZNSt11shared_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
+(system-effects "_ZNSt11shared_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
 (system-effects "_ZNSt11shared_lockI" "ED1Ev" (returns (uses 0 0)) (nothrow) (args write))
 (system-effects "_ZNSt11shared_lockI" "ED2Ev" (returns (uses 0 0)) (nothrow) (args write))
 ; Eighth batch: the rest of the size-suffixed __atomic builtins (std::atomic<bool>, <char>, <short>, <long>; the 4- and 8-byte loads, stores and
@@ -350,3 +328,17 @@
 ; A thread_local object's destructor, registered to run when the thread exits: as __cxa_atexit, the destructor, the object (a thread-local, external
 ; memory) and the module handle are external, and the destructor runs on globals only (open).
 (call-effects "__cxa_thread_atexit" (returns int) (nothrow) (noescape) (open) (args (external void) (external void) (external void)))
+; The guards hold a SHARED loan on the mutex: a mutex is internally synchronized, so two guards of one mutex (a recursive_mutex locked twice, two
+; shared_locks, two defer_lock unique_locks, a new guard while a unique_lock is unlocked) and a mutex passed by reference while a guard lives are legal;
+; only ending the mutex while a guard still uses it is an error (use-after-scope / inactive-loan).
+(system-effects "_ZNSt10lock_guardI" "EC1ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
+(system-effects "_ZNSt10lock_guardI" "EC2ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
+(system-effects "_ZNSt11unique_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr (byval "_ZSt")))
+(system-effects "_ZNSt11unique_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr (byval "_ZSt")))
+(system-effects "_ZNSt11shared_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr (byval "_ZSt")))
+(system-effects "_ZNSt11shared_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr (byval "_ZSt")))
+; The lock_guard's constructor from a mutex and its destructor: trusted, so a program's own `m.lock()` / `m.unlock()` (which this file does NOT describe:
+; std::mutex::lock() calls `__gthread_mutex_lock`, which has no contract, so the call is refused) is the one way a mutex is locked twice, unlocked
+; unlocked or locked after it was destroyed and re-created; a guard cannot do those (the constructor locks once, the destructor unlocks the same lock).
+(system-effects "_ZNSt10lock_guardI" "ED1Ev" (returns (uses 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt10lock_guardI" "ED2Ev" (returns (uses 0 0)) (nothrow) (args read))
