@@ -1961,7 +1961,7 @@ batch 5, gives 5053 refused, 0 errors, no file with more refusals than before). 
 closure that captures `this`, a pointer or a view, a helper that hands its function to a first-party callee, and the indirect
 calls (`contracted calls require direct function symbols`) that this batch does not touch.
 
-**Not covered, so refused.** A closure that captures `this` (the front end gives its closure type no layout) or a pointer; a function passed to, or returned from, a
+**Not covered, so refused.** A closure that captures a pointer (a closure that captures `this` is covered in "Captured `this`" below); a function passed to, or returned from, a
 first-party function (the callee could keep it, and a summary says nothing of what a callee does with the closure inside a
 std::function parameter; `fn_pass_refused.cpp`); a loan-carrying function in a struct, container, array or `shared_ptr`;
 `std::bind`, `std::ref`, `std::async` and `std::thread` over such closures; a closure whose call operator has an argument the
@@ -1969,6 +1969,45 @@ library could not give (a `std::string` by value, a result buffer) for the algor
 comparator; algorithms over raw pointers, deques or reverse iterators; a comparator that is a `std::function` or a function pointer.
 A closure that calls a non-const member of the container an algorithm sorts or walks (`[&](int a, int b) { return v.size() > 0 && a < b; }`
 over `v` is fine when `v` is const-qualified through a reference, a write by contract otherwise) is refused.
+
+### Captured `this` (`tests/pathb-borrow/closures2/`)
+
+A lambda in a member function that names `this`, or a member (`[this]`, `[&]` or `[=]` using a member, `[this, &x]`), keeps the object's address in
+an unnamed pointer field of its closure. The front end refused the closure's layout at that field (`ir_layout_record`: a field without a name
+that is not a union), so no `(borrow-layout ...)` and no `(borrow-held ...)` was emitted, the closure was an opaque struct, and every call that
+took one had no contract (`algo_this_refused.cpp`, which is now `algo_this_ok.cpp`). The first (and only) unnamed pointer field of a lambda
+closure (`is_lambda_closure_class`) is now the field `<this>` of the layout, marked `borrow-held` as a reference member is: it is bound when the
+closure is made, to the object of the member function, and never rebound (a lambda cannot assign `this`). Everything of "Loan-carrying
+closures" then applies without a change, since a `this` pointer is a pointer a caller keeps for as long as its frame lives, as a reference
+parameter's object is: the call operators' summaries say `(held 0 OFF read)` or `write` for the whole object, the algorithm contracts and the
+`std::function` constructor take the closure (`system_effects_callable?`, `derive_lfunctor`), and the pointer's value is the member function's
+`this` argument region, which is not `external`.
+
+What that gives, with the checks that make it sound (all by the existing machinery; the fixtures `closures2/this_*.cpp` pin each):
+
+- Accepted: `std::sort`/`count_if`/`for_each`... with a `[this]` comparator or predicate over a vector that is not the object's own storage written by
+  the closure; a `std::function` or a local closure that stays in the member function; a closure returned by value from a member function
+  (`auto make() { return [this] { ... }; }`) and used by the frame that owns the object (`this_closure_value_ok.cpp`); recursion.
+- The object is one region: a closure that writes a member while the algorithm walks another member (`for_each(v.begin(), v.end(), [this](int x) {
+  total += x; })`) is refused as `a closure writes memory the caller owns that another argument may reach`, as a write of `v` would be
+  (`this_total_refused.cpp`, conservative: the checker does not tell the members of one object apart for held effects), and so is one
+  that grows the vector it walks (`this_selfwalk_refused.cpp`). A closure that writes `this` while the algorithm walks the vector of another
+  argument that may be the same object is `overlapping mutating call arguments` at the caller (`this_alias_refused.cpp`).
+- The closure cannot outlive the object: a `std::function` that holds `this` cannot be returned, stored in a member (the object may be
+  copied or moved, and the member would name the old one), a global, a container, the heap, an exception or an out parameter
+  (`this_return_refused.cpp`, `this_member_refused.cpp`, `this_global_refused.cpp`, `this_container_refused.cpp`, `this_heap_refused.cpp`,
+  `this_throw_refused.cpp`, `this_out_param_refused.cpp`), nor handed to a first-party callee, which could keep it (`this_pass_refused.cpp`: the
+  `this` pointer is an argument region of the member function, so the "may keep it" rule applies to it as it does to a local's address). A closure
+  struct that holds the address of a local object cannot leave the frame (`this_closure_escape_refused.cpp`,
+  `this_local_escape_refused.cpp`: `[this, &x]` returned), and a local object that ended before the call is `use-after-scope`
+  (`this_scope_refused.cpp`).
+
+**Not covered, still refused.** The common first-party shape `S->def_command("x", [this](Call& c) { ... })` hands the closure to a function that
+stores it: refused, correctly. `[*this]` (a copy of the object, an unnamed field of class type) keeps no layout. A lambda with a captured
+pack or a second unnamed pointer field (none exists in the front end's output) keeps no layout. **A known gap that predates closures:**
+`delete this` inside a member function is not caught (the checker does not treat a parameter's object as freed by its callee), so
+`std::function<int()> f = [this] { return v; }; delete this; return f();` is accepted; the same is true of `delete this; return v;`.
+First-party code has `if (--refs == 0) delete this;` in a few reference-counted release functions, none of which builds a closure.
 
 ### Library contracts, sixth batch (`tests/pathb-borrow/library6/`)
 

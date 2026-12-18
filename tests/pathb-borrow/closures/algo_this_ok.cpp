@@ -1,6 +1,6 @@
-// EXIT: 3
-// DIAG: calls require lifetime/effect contracts
-// A captured this is a pointer the closure's body loads, not a reference member: the call keeps no contract.
+// EXIT: 0
+// DIAG: ok: local lifetime checks passed
+// A captured this is a reference member bound to the object (see closures2/ for the cases that must still be refused).
 #include <algorithm>
 #include <vector>
 struct S {

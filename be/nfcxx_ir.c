@@ -1468,7 +1468,7 @@ static int ir_layout_record(a_type_ptr s)
   char *name = ir_capture_type(s, 1), *fields = (char *)"", *ft, *marks = (char *)"";
   char *deps[256];
   ir_layout_ent ents[256];
-  int ndeps = 0, nents = 0, nbase = 0, nunion = 0, i, j;
+  int ndeps = 0, nents = 0, nbase = 0, nunion = 0, this_cap = 0, i, j;
   unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0;
   a_field_ptr f;
   ir_layout_rec *r;
@@ -1484,6 +1484,7 @@ static int ir_layout_record(a_type_ptr s)
     a_type_ptr fs = skip_typerefs(f->type);
     const char *fname;
     a_type_ptr ftype = f->type;
+    int is_this = 0;
     if (f->is_bit_field) return IR_NO(__LINE__);
     if (f->is_optimized_empty_class) continue;
     if (ir_is_base_storage(extra, f)) {
@@ -1504,8 +1505,15 @@ static int ir_layout_record(a_type_ptr s)
       ftype = real;
       fname = ir_fmt("<base%d>", nbase++);
     } else if (f->source_corresp.name == NULL || f->source_corresp.name[0] == '\0') {
-      if (fs->kind != tk_union) return IR_NO(__LINE__);
-      fname = ir_fmt("<union%d>", nunion++);
+      if (fs->kind == tk_pointer && !fs->variant.pointer.is_reference && extra != NULL && extra->is_lambda_closure_class && !this_cap++) {
+        /* The unnamed pointer field of a closure is the captured this: it is held as a reference member is (the object
+           outlives the closure's uses by the same rule), see "Captured this" in docs/notes/pathb-borrowck.md. */
+        fname = "<this>";
+        is_this = 1;
+      } else {
+        if (fs->kind != tk_union) return IR_NO(__LINE__);
+        fname = ir_fmt("<union%d>", nunion++);
+      }
     } else {
       fname = f->source_corresp.name;
     }
@@ -1522,7 +1530,8 @@ static int ir_layout_record(a_type_ptr s)
     ents[nents].name = fname;
     ents[nents].type = ft;
     nents++;
-    if (!ir_is_base_storage(extra, f)) marks = ir_layout_marks(name, f->type, off, f->nfcxx_external, marks);
+    if (is_this) marks = ir_fmt("%s(borrow-held %s %llu)\n", marks, name, off);
+    else if (!ir_is_base_storage(extra, f)) marks = ir_layout_marks(name, f->type, off, f->nfcxx_external, marks);
     if (!ir_layout_deps(ftype, deps, &ndeps)) return IR_NO(__LINE__);
   }
   /* Base storage comes out of declaration order: the fields are listed by offset. */
