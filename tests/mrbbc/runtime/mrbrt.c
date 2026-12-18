@@ -4443,6 +4443,7 @@ static int static_full_name(const char *full, const char *outer, const char *nam
   return strncmp(full, outer, a) == 0 && full[a] == ':' && full[a + 1] == ':' && strcmp(full + a + 2, name) == 0;
 }
 
+static MClass *scope_class(const char *path, size_t n);
 static void define_type(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, int is_module, int native,
                         const char *full) {
   MClass *outer = object_cls(), *c, *sup = NULL;
@@ -4649,6 +4650,19 @@ void mrbbc_module(MV *dst, const MV *cbase, const char *name, const MV *target) 
 void mrbbc_module_in(MV *dst, const MV *cbase, const char *name, const MV *target, const char *full) {
   MV nil = nil_value();
   define_type(dst, cbase, &nil, name, target, 1, 0, full);
+}
+
+/* MODULE in a block (a Module.new or class_eval block, an each, File.open's block): a module of the block's lexical scope (its
+ * cref, as mrbbc_setconst_lex's; scope "" is the top level), not of the block's self, as CRuby's. With a cbase (`module A::B`)
+ * it is mrbbc_module's. */
+void mrbbc_module_lex(MV *dst, const MV *cbase, const char *name, const char *scope) {
+  MV nil = nil_value(), owner = nil_value();
+  if (tag_of(cbase) != MRBBC_CLS && scope[0] != '\0') {
+    MClass *c = scope_class(scope, strlen(scope));
+    if (c == NULL) mrbbc_raise("NotImplementedError", "a module of this scope is not lowered yet");
+    owner = ptr_value(MRBBC_CLS, c);
+  }
+  define_type(dst, cbase, &nil, name, &owner, 1, 0, NULL);
 }
 
 /* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */

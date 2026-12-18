@@ -470,6 +470,7 @@ void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, co
  * scope's name makes that full name keeps the string instead of building its own */
 void mrbbc_class_in(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, const char *full);
 void mrbbc_module_in(MV *dst, const MV *cbase, const char *name, const MV *target, const char *full);
+void mrbbc_module_lex(MV *dst, const MV *cbase, const char *name, const char *scope);
 void mrbbc_native_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
 /* A superclass must be a class (TypeError otherwise), and a reopened class must have the superclass it was made with. */
 void mrbbc_object_class(MV *dst);

@@ -305,3 +305,52 @@ the compiled program, `scripts/mrbbc-world-image.rb`); the program needs an entr
 what a world image cannot hold (the runtime refuses it, with a reason) cannot be baked; and it is tried only on a small program,
 not on Rails.
 
+
+## Closed-world source list of a gem boot
+
+A closed program has every file it runs compiled in, in load order; `require` and `require_relative` of a compiled program
+are no-ops (`mrbbc_require`), so `$0`, `__FILE__` and the path a `require_relative` names do not matter to it. The list of
+files comes from CRuby running the boot:
+
+```
+ruby scripts/mrbbc-gem-sources.rb ENTRY.rb [--gem-home DIR] [-o sources.txt] [--report]
+bundle exec ruby tests/bc2cpp/mrbbc_gem_sources.rb      # a fake gem directory in a tmpdir: 30 checks
+```
+
+The tool runs ENTRY under CRuby (a subprocess; `--gem-home` sets `GEM_HOME` and `GEM_PATH`), records the `$LOADED_FEATURES`
+delta of the run (a hook loaded with `-r`, written at exit, so a boot that fails is an error and not a short list) and writes
+the `.rb` files of it, one absolute path a line, in the order CRuby finished loading them (a file after the files it
+requires: definitions first), then ENTRY. `--report` prints what it left out and why. Files CRuby loaded before the hook
+(rubygems, `monitor.so`, `rbconfig` ... at start-up) are not in the delta at all.
+
+The files it leaves out, a table in the script's header (`MrbbcGemSources::EXCLUDES`, decided by what
+`tests/mrbbc/runtime/mrbrt.c` implements):
+
+| Pattern | Reason |
+| --- | --- |
+| not `.rb` (`.so`, `.bundle`) | a native extension is not Ruby source; what the program needs of it must be a runtime builtin |
+| stdlib `set.rb` | the runtime has Set (`BC_SET`) |
+| stdlib `monitor.rb` | the runtime has Monitor and MonitorMixin (`BC_MONITOR`, `BC_MONITOR_MIXIN`) |
+| `securerandom.rb` (stdlib or the gem) | the runtime has SecureRandom |
+| `random/formatter.rb` | `Random::Formatter`, which securerandom includes; the runtime's SecureRandom does not need it |
+| `rubygems.rb`, `rubygems/**`, `rubygems_*.rb`, `bundled_gems.rb`, `bundler.rb`, `bundler/**` | the host Ruby's loader; a compiled program has no gem paths |
+| `did_you_mean`, `error_highlight`, `syntax_suggest`, `rbconfig.rb` (stdlib) | host diagnostics and configuration CRuby loads for itself |
+
+Not left out: **`singleton.rb`**. The runtime has no `Singleton` (no such name in `mrbrt.c`), so CRuby's file is compiled like
+a gem's; `forwardable.rb`, `logger`, `timeout.rb` and `json/*.rb` are not provided either. A file the program needs and the
+runtime lacks should be a refusal that `mrbbc_lower --report-all` names, not a silent drop. One caveat of the order:
+`$LOADED_FEATURES` puts a required file before its requirer, while CRuby runs a requirer's statements before a `require` in
+the middle of it; a boot that depends on that must be checked by running the program.
+
+ActiveSupport 8.1.4.1 (`require 'active_support'` and `core_ext/object/blank`, entry `boot.rb`, gems installed to a
+directory): 56 files are loaded, 53 of them from gems (`securerandom` among them) and 3 from CRuby's stdlib (`set.rb`,
+`random/formatter.rb`, `singleton.rb`). The list has 53 files plus the entry: the tool leaves out `securerandom.rb`,
+`random/formatter.rb` and `set.rb`, and keeps `singleton.rb` (a file the earlier hand-made list had dropped).
+
+### MODULE in a block
+
+`module X ... end` inside a block (`File.open(__FILE__) do |f| ... rescue IOError; module PathAttr ...` in logger's
+`log_device.rb`) is lowered: the module is a constant of the block's lexical scope (its cref: the enclosing class or module
+body, else the top level), not of the block's self, and its body runs with self the module (`mrbbc_module_lex`). A `module`
+or `class` in a method body is a syntax error in Ruby; a `module` in a block of a `class << obj` body is still refused (the body takes no MODULE, and the
+scope has no static class); `class` in a block is still refused too.
