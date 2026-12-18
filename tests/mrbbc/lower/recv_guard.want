@@ -1,0 +1,15 @@
+Hero hero hero -2 false 1
+Mage mage hero -2 false 2
+Knight hero hero -2 false 3
+Slime slime -2
+Array true
+String true
+Hero odd odd -2 false 7
+5
+6
+8
+hero secret
+private
+nil has no hit
+box has no hit
+nil
