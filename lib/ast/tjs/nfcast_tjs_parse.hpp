@@ -29,6 +29,7 @@ enum NK {
   N_CONTINUE,
   N_FUNCTION,
   N_SWITCH,
+  N_CLASS,
   N_TRY,
   N_CATCH,
   N_FINALLY,
@@ -38,6 +39,7 @@ enum NK {
   N_LITERAL,
   N_REF,
   N_THIS,
+  N_SUPER,
   N_ARRAY,
   N_OBJECT,
   N_DICTIONARY,
@@ -104,6 +106,7 @@ struct Parser {
   Node* parse_return();
   Node* parse_function();
   Node* parse_switch();
+  Node* parse_class();
   Node* parse_try();
   Node* parse_throw();
   Node* parse_expression();

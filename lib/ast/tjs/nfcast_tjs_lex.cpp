@@ -12,7 +12,7 @@ static const char* KEYWORDS[] = {
   "var","if","else","while","do","for","in","of","return","function","new",
   "break","continue","switch","case","default","throw","try","catch","finally",
   "typeof","instanceof","delete","void","this","true","false","null","undefined",
-  "const","let","class","extends","property","incontextof",
+  "const","let","class","extends","property","incontextof","super",
 };
 static const int NKEYWORDS = sizeof(KEYWORDS)/sizeof(KEYWORDS[0]);
 

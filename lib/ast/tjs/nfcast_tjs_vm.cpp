@@ -215,8 +215,10 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
       return scope.get(n->s);
     }
     case N_THIS: {
-      // return current scope as a special? We'll return nil for now (no this object)
-      return Value::nil();
+      return scope.this_obj;
+    }
+    case N_SUPER: {
+      return scope.this_obj;
     }
     case N_BINOP: {
       const std::string& op = n->s;
@@ -291,8 +293,25 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
         write_target(n->a.size() > 0 ? n->a[0] : nullptr, nv, scope, vm);
         return nv;
       }
-      if (op == "&" || op == "*") {
-        throw std::runtime_error("eval seed does not support reference/dereference operators yet");
+      if (op == "&") {
+        // &var: take a reference to a variable
+        if (n->a.size() > 0 && n->a[0] && n->a[0]->k == N_REF) {
+          auto ref = std::make_shared<Obj>();
+          ref->kind = Obj::OK_REF;
+          ref->closure = std::make_shared<Scope>(scope.shared_from_this()); // store scope
+          ref->name = n->a[0]->s; // variable name
+          return Value::object(ref);
+        }
+        throw std::runtime_error("eval seed: & requires a variable");
+      }
+      if (op == "*") {
+        // *ref: dereference
+        Value v = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+        if (v.tag == VT_OBJ && v.o && v.o->kind == Obj::OK_REF) {
+          if (v.o->closure) return v.o->closure->get(v.o->name);
+          return Value::nil();
+        }
+        throw std::runtime_error("eval seed: * requires a reference");
       }
       return Value::nil();
     }
@@ -361,6 +380,7 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
         if (callee.o->native) return callee.o->native(args);
         if (callee.o->body) {
           auto fn_scope = std::make_shared<Scope>(callee.o->closure ? callee.o->closure : vm.global);
+          fn_scope->this_obj = callee.o->this_obj;
           for (size_t i = 0; i < callee.o->params.size(); i++) {
             Value v = (i < args.size()) ? args[i] : Value::nil();
             if (!callee.o->params[i].empty()) fn_scope->define(callee.o->params[i], v);
@@ -383,14 +403,48 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
       const std::string& prop = n->s;
       if (obj.tag == VT_OBJ && obj.o) {
         if (obj.o->kind == Obj::OK_HASH) {
+          // Instance method/property lookup.
+          if (!obj.o->class_name.empty()) {
+            auto cit = vm.classes.find(obj.o->class_name);
+            if (cit != vm.classes.end()) {
+              auto cls = cit->second;
+              // super: look up in parent class
+              bool is_super = (n->a.size() > 0 && n->a[0] && n->a[0]->k == N_SUPER);
+              if (is_super && !cls->base.empty()) {
+                auto bit = vm.classes.find(cls->base);
+                if (bit != vm.classes.end()) cls = bit->second;
+              }
+              auto mit = cls->methods.find(prop);
+              if (mit != cls->methods.end()) {
+                auto fn = std::make_shared<Obj>(); fn->kind = Obj::OK_FUNC;
+                fn->body = mit->second->body.empty() ? nullptr : mit->second->body[0];
+                // params are stored in mit->second->a (before body)
+                fn->closure = vm.global;
+                fn->this_obj = obj;
+                if (mit->second->k == N_FUNCTION) {
+                  for (Node* pp : mit->second->a) {
+                    if (!pp) continue;
+                    if (pp->k == N_REF) fn->params.push_back(pp->s);
+                    else if (pp->k == N_ASSIGN && !pp->a.empty() && pp->a[0] && pp->a[0]->k == N_REF) fn->params.push_back(pp->a[0]->s);
+                    else if (pp->k == N_LITERAL && pp->strval == "void") fn->params.push_back("");
+                  }
+                }
+                return Value::object(fn);
+              }
+              if (std::find(cls->fields.begin(), cls->fields.end(), prop) != cls->fields.end()) {
+                if (obj.o->has(prop)) return obj.o->get(prop);
+                return Value::nil();
+              }
+            }
+          }
+          // Dictionary methods
           static const char* dict_methods[] = {"count", "clear", "remove", "assign"};
           bool is_dict_method = false;
           for (int i = 0; i < 4; i++) if (prop == dict_methods[i]) { is_dict_method = true; break; }
-
           if (is_dict_method) {
             auto fn = std::make_shared<Obj>(); fn->kind = Obj::OK_FUNC;
             fn->method_name = prop;
-            fn->bound_receiver = Value::object(obj.o); // bound
+            fn->bound_receiver = Value::object(obj.o);
             return Value::object(fn);
           }
           Value m = obj.o->get(prop);
@@ -440,8 +494,63 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
       return Value::object(obj);
     }
     case N_NEW: {
-      // new is not supported; return nil
-      return Value::nil();
+      std::string class_name = "";
+      std::vector<Node*> args_nodes;
+      Node* callee = (n->a.size() > 0) ? n->a[0] : nullptr;
+      if (callee && callee->k == N_CALL) {
+        if (callee->a.size() > 0 && callee->a[0]) {
+          if (callee->a[0]->k == N_REF) class_name = callee->a[0]->s;
+        }
+        for (size_t i = 1; i < callee->a.size(); i++) args_nodes.push_back(callee->a[i]);
+      } else if (callee) {
+        if (callee->k == N_REF) class_name = callee->s;
+      }
+      auto cit = vm.classes.find(class_name);
+      if (cit == vm.classes.end()) return Value::nil();
+      auto cls = cit->second;
+      auto instance = std::make_shared<Obj>();
+      instance->kind = Obj::OK_HASH;
+      instance->class_name = class_name;
+      Value inst = Value::object(instance);
+      Node* ctor = nullptr;
+      auto mit = cls->methods.find(class_name);
+      if (mit != cls->methods.end()) ctor = mit->second;
+      else {
+        mit = cls->methods.find("constructor");
+        if (mit != cls->methods.end()) ctor = mit->second;
+      }
+      if (ctor) {
+        std::vector<Value> args;
+        for (Node* an : args_nodes) args.push_back(eval_node(an, scope, vm));
+        auto fn_scope = std::make_shared<Scope>(vm.global);
+        fn_scope->this_obj = inst;
+        std::vector<std::string> params;
+        if (ctor->k == N_FUNCTION) {
+          for (Node* p : ctor->a) {
+            if (!p) continue;
+            if (p->k == N_REF) params.push_back(p->s);
+            else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) params.push_back(p->a[0]->s);
+            else if (p->k == N_LITERAL && p->strval == "void") params.push_back("");
+          }
+        }
+        for (size_t i = 0; i < params.size(); i++) {
+          if (params[i].empty()) continue;
+          Value v = (i < args.size()) ? args[i] : Value::nil();
+          fn_scope->define(params[i], v);
+        }
+        try {
+          if (!ctor->body.empty() && ctor->body[0]) {
+            if (ctor->body[0]->k == N_BLOCK) exec_stmts(ctor->body[0]->a, *fn_scope, vm);
+            else exec_stmt(ctor->body[0], *fn_scope, vm);
+          }
+        } catch (const Value&) {
+        } catch (const std::exception&) {
+        }
+      }
+      for (const auto& f : cls->fields) {
+        if (!instance->has(f)) instance->set(f, Value::nil());
+      }
+      return inst;
     }
     case N_REGEX: {
       throw std::runtime_error("eval seed M4: regex literals not supported");
@@ -454,6 +563,13 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
 static Value read_target(Node* target, Scope& scope, VM& vm) {
   if (!target) return Value::nil();
   if (target->k == N_REF) return scope.get(target->s);
+  if (target->k == N_UNARY && target->s == "*") {
+    Value v = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
+    if (v.tag == VT_OBJ && v.o && v.o->kind == Obj::OK_REF) {
+      if (v.o->closure) return v.o->closure->get(v.o->name);
+    }
+    return Value::nil();
+  }
   if (target->k == N_MEMBER) {
     Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
     if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_HASH) return obj.o->get(target->s);
@@ -479,6 +595,13 @@ static Value read_target(Node* target, Scope& scope, VM& vm) {
 static void write_target(Node* target, const Value& value, Scope& scope, VM& vm) {
   if (!target) return;
   if (target->k == N_REF) { scope.set(target->s, value); return; }
+  if (target->k == N_UNARY && target->s == "*") {
+    Value v = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
+    if (v.tag == VT_OBJ && v.o && v.o->kind == Obj::OK_REF) {
+      if (v.o->closure) v.o->closure->set(v.o->name, value);
+    }
+    return;
+  }
   if (target->k == N_MEMBER) {
     Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
     if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_HASH) obj.o->set(target->s, value);
@@ -672,8 +795,28 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       if (n->a.size() > 2 && n->a[2]) exec_stmt(n->a[2], scope, vm);
       break;
     }
+    case N_CLASS: {
+      auto cls = std::make_shared<ClassDef>();
+      cls->name = n->s;
+      cls->base = n->strval;
+      if (!n->a.empty() && n->a[0] && n->a[0]->k == N_BLOCK) {
+        for (Node* st : n->a[0]->a) {
+          if (!st) continue;
+          if (st->k == N_FUNCTION) {
+            cls->methods[st->s] = st;
+            if (st->s == n->s) cls->methods["constructor"] = st;
+          } else if (st->k == N_VAR) {
+            for (Node* decl : st->a) {
+              if (decl && !decl->s.empty()) cls->fields.push_back(decl->s);
+            }
+          }
+        }
+      }
+      vm.classes[n->s] = cls;
+      scope.define(n->s, Value::nil());
+      return;
+    }
     default: {
-      // try as expression statement
       eval_node(n, scope, vm);
       break;
     }
