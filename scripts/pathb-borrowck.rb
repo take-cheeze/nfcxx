@@ -1362,6 +1362,7 @@ module MayFree
       first = true
       std = false
       gnu = false
+      via_back = false
       loop do
         c = pk
         deny unless c
@@ -1375,12 +1376,14 @@ module MayFree
           k = read_subst
           deny unless k
           std = true
+          via_back = true if k == :back && first
         elsif c =~ /[1-9]/
           id = read_id
           if !std
             deny unless first && id == '__gnu_cxx'
             std = true
             gnu = true
+            @saw_gnu = true
           else
             nxt = pk
             sawv = false
@@ -1390,7 +1393,7 @@ module MayFree
             end
             deny if sawv && !(fn && nxt == 'E')
             # Inside __gnu_cxx only the identifiers the library defines there (a program class in that namespace is not library code).
-            deny unless (fn && nxt == 'E') || (gnu ? GNU_OK[id] : TYPE_OK_SET[id])
+            deny unless (fn && nxt == 'E') || ((gnu || (via_back && @saw_gnu)) ? GNU_OK[id] : TYPE_OK_SET[id])
             if fn
               if nxt == 'E'
                 @fname = id
@@ -1477,6 +1480,7 @@ module MayFree
     @ids = []
     @owners = []
     @arg0 = {}
+    @saw_gnu = false
     @bad_functor = false
     @nonscalar = false
     @fname = @fclass = nil
