@@ -1,0 +1,115 @@
+-- A verification condition generator for the IR subset of Ir.antt (docs/notes/antt-contracts.md, "Verification conditions"): `wp k p Q s`
+-- is the proposition that has to be proved for the loop-free program `p`, run from the state `s` with fuel `k`, to return only values
+-- that meet `Q`; `wp_sound` says that a proof of it is a proof of that, for the semantics `exec` of Ir.antt, and so for every
+-- function whose body has no loop. A step that reads a value asks for the value (`evalRV s rv ≡ some v`) and goes on from the new state; a
+-- branch asks for both arms, each with the rest of the statements (as `exec` runs them); `return` asks for `Q`. Partial correctness: a
+-- run that gives up (no fuel, an unset register) or traps promises nothing. A `loop`, `break` and `continue` ask for ⊥: they need a loop
+-- invariant, which is not in this file yet, so a program with one has no proof here.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from std.Bool use Bool, true, false, false≢true, true≢false, not, cond
+from std.Option use Option, none, some
+from native.Decide use ℕ_discrete
+from nfcxx.Ir use decB, Func, finish, valOf, value, initRegs, run, gaveUp≢value, trapped≢value
+from std.List use List
+from std.Path use ◌≡◌, refl, ap, subst
+from nfcxx.Ir use Stmt, letS, setS, storeS, ifS, loopS, brkS, contS, retS, trapS, Prog, pnil, pseq, St, Flow, next, ret, brk, cont, trap, stuck,
+  evalOp, evalRV, setReg, setSlot, withVal, eqB, app, exec
+
+-- What a returning run promises: a `return` meets `Q`; falling off the end, a trap and giving up promise nothing; a stray `break` or
+-- `continue` is not allowed.
+abbrev pub Safe : (ℕ → Type 0) → Flow → Type 0
+Safe Q (next s) = Unit {0}
+Safe Q (ret v) = Q v
+Safe Q (brk s) = ⊥
+Safe Q (cont s) = ⊥
+Safe Q trap = Unit {0}
+Safe Q stuck = Unit {0}
+
+-- A value that is read: an unset register or slot gives up, which promises nothing; a value goes on.
+abbrev pub wpOpt : Option ℕ → (ℕ → Type 0) → Type 0
+wpOpt none f = Unit {0}
+wpOpt (some v) f = f v
+
+unfoldable pub wp : ℕ → Prog → (ℕ → Type 0) → St → Type 0
+wp zero p Q s = Unit {0}
+wp (suc k) pnil Q s = Unit {0}
+wp (suc k) (pseq (letS r t rv) rest) Q s = wpOpt (evalRV s rv) (λ v. wp k rest Q (setReg s r v))
+wp (suc k) (pseq (setS r o) rest) Q s = wpOpt (evalOp s o) (λ v. wp k rest Q (setReg s r v))
+wp (suc k) (pseq (storeS t sl o) rest) Q s = wpOpt (evalOp s o) (λ v. wp k rest Q (setSlot s sl v))
+wp (suc k) (pseq (ifS c t e) rest) Q s =
+  wpOpt (evalOp s c) (λ v. ((v ≡ 0 → ⊥) → wp k (app t rest) Q s) × (v ≡ 0 → wp k (app e rest) Q s))
+wp (suc k) (pseq (retS o) rest) Q s = wpOpt (evalOp s o) Q
+wp (suc k) (pseq trapS rest) Q s = Unit {0}
+wp (suc k) (pseq (loopS body stp) rest) Q s = ⊥
+wp (suc k) (pseq brkS rest) Q s = ⊥
+wp (suc k) (pseq contS rest) Q s = ⊥
+
+not_true : (a : Bool) → not a ≡ true → a ≡ false
+not_true true h = absurd (false≢true h)
+not_true false h = refl
+
+not_false : (a : Bool) → not a ≡ false → a ≡ true
+not_false true h = refl
+not_false false h = absurd (true≢false h)
+
+eqB_true : (a b : ℕ) → eqB a b ≡ true → a ≡ b
+eqB_true a b e = go (ℕ_discrete a b) e
+  where
+    go : (d : Dec (a ≡ b)) → decB d ≡ true → a ≡ b
+    go (yes p) e' = p
+    go (no n) e' = absurd (false≢true e')
+
+eqB_false : (a b : ℕ) → eqB a b ≡ false → (a ≡ b → ⊥)
+eqB_false a b e = go (ℕ_discrete a b) e
+  where
+    go : (d : Dec (a ≡ b)) → decB d ≡ false → (a ≡ b → ⊥)
+    go (yes p) e' = absurd (true≢false e')
+    go (no n) e' = n
+
+withVal_safe : (Q : ℕ → Type 0) (o : Option ℕ) (f : ℕ → Type 0) (kk : ℕ → Flow) → wpOpt o f → ((v : ℕ) → f v → Safe Q (kk v))
+  → Safe Q (withVal o kk)
+withVal_safe Q none f kk w h = tt
+withVal_safe Q (some v) f kk w h = h v w
+
+cond_safe : (Q : ℕ → Type 0) (b : Bool) (x y : Flow) → (b ≡ true → Safe Q x) → (b ≡ false → Safe Q y) → Safe Q (cond b x y)
+cond_safe Q true x y hx hy = hx refl
+cond_safe Q false x y hx hy = hy refl
+
+-- Soundness: a proof of the verification condition gives what a returning run promises, whatever the fuel.
+pub wp_sound : (k : ℕ) (p : Prog) (Q : ℕ → Type 0) (s : St) → wp k p Q s → Safe Q (exec k s p)
+unfolding wp exec
+wp_sound zero p Q s w = tt
+wp_sound (suc k) pnil Q s w = tt
+wp_sound (suc k) (pseq (letS r t rv) rest) Q s w =
+  withVal_safe Q (evalRV s rv) _ _ w (λ v wv. wp_sound k rest Q (setReg s r v) wv)
+wp_sound (suc k) (pseq (setS r o) rest) Q s w =
+  withVal_safe Q (evalOp s o) _ _ w (λ v wv. wp_sound k rest Q (setReg s r v) wv)
+wp_sound (suc k) (pseq (storeS t sl o) rest) Q s w =
+  withVal_safe Q (evalOp s o) _ _ w (λ v wv. wp_sound k rest Q (setSlot s sl v) wv)
+wp_sound (suc k) (pseq (ifS c t e) rest) Q s w =
+  withVal_safe Q (evalOp s c) _ _ w (λ v wv.
+    cond_safe Q (not (eqB v 0)) _ _
+      (λ b. wp_sound k (app t rest) Q s (wv.0 (eqB_false v 0 (not_true _ b))))
+      (λ b. wp_sound k (app e rest) Q s (wv.1 (eqB_true v 0 (not_false _ b)))))
+wp_sound (suc k) (pseq (retS o) rest) Q s w =
+  withVal_safe Q (evalOp s o) _ _ w (λ v wv. wv)
+wp_sound (suc k) (pseq trapS rest) Q s w = tt
+wp_sound (suc k) (pseq (loopS body stp) rest) Q s w = absurd w
+wp_sound (suc k) (pseq brkS rest) Q s w = absurd w
+wp_sound (suc k) (pseq contS rest) Q s w = absurd w
+
+-- The end of a run: what a `return` promised is what `run` returns.
+safe_finish : (Q : ℕ → Type 0) (fl : Flow) (r : ℕ) → Safe Q fl → finish fl ≡ value r → Q r
+safe_finish Q (ret v) r sf h = subst Q (ap {B = ℕ} valOf h) sf
+safe_finish Q (next s) r sf h = absurd (gaveUp≢value r h)
+safe_finish Q (brk s) r sf h = absurd sf
+safe_finish Q (cont s) r sf h = absurd sf
+safe_finish Q trap r sf h = absurd (trapped≢value r h)
+safe_finish Q stuck r sf h = absurd (gaveUp≢value r h)
+
+-- A proof of the verification condition of a function's body, from the state that `run` starts in, proves what `run` returns.
+pub run_sound : (fuel : ℕ) (f : Func) (args : List ℕ) (Q : ℕ → Type 0) (r : ℕ)
+  → wp fuel f.body Q (record { regs = initRegs 0 f.params args; slots = λ j. none }) → run fuel f args ≡ value r → Q r
+unfolding wp exec
+run_sound fuel f args Q r w h =
+  safe_finish Q _ r (wp_sound fuel f.body Q (record { regs = initRegs 0 f.params args; slots = λ j. none }) w) h

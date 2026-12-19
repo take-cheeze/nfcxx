@@ -1,0 +1,33 @@
+-- `max3` (tests/antt/contracts/max3.cpp) returns at least each of its three arguments, for every 32-bit argument: the verification
+-- condition (antt/src/Hoare.antt) of two branches in a row has four ways out, and each is an `omega` goal over what the two
+-- comparisons said (`ltB_true`, `ltB_false`).
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from std.Bool use Bool, true, false
+from std.Path use ◌≡◌, refl
+from std.List use List, [], ◌∷◌
+from nfcxx.Ir use exec, app, run, value, b2n, ltB, ltB_true, ltB_false
+from nfcxx.Hoare use wp, run_sound
+from native.Decide use ℕ_discrete, dec_lt
+from nfcxx.GenMax3 use max3_spec, max3_fn, max3_ensures_0, max3_ensures_1, max3_ensures_2
+
+b2n_zero : (d : Bool) → b2n d ≡ 0 → d ≡ false
+b2n_zero true e = absurd omega
+b2n_zero false e = refl
+
+b2n_pos : (d : Bool) → (b2n d ≡ 0 → ⊥) → d ≡ true
+b2n_pos true e = refl
+b2n_pos false e = absurd (e refl)
+
+pub max3_proved : max3_spec
+unfolding wp ℕ_discrete app
+max3_proved a b c ha hb hc r h =
+  run_sound 100 max3_fn (a ∷ b ∷ c ∷ []) (λ v. (max3_ensures_0 a b c v) × (max3_ensures_1 a b c v) × (max3_ensures_2 a b c v)) r
+    ( ( λ n1. ( λ n2. omega ((ltB_true _ _ (b2n_pos _ n1)), (ltB_true _ _ (b2n_pos _ n2)))
+              , λ z2. omega ((ltB_true _ _ (b2n_pos _ n1)), (ltB_false _ _ (b2n_zero _ z2))) )
+      , λ z1. ( λ n2. omega ((ltB_false _ _ (b2n_zero _ z1)), (ltB_true _ _ (b2n_pos _ n2)))
+              , λ z2. omega ((ltB_false _ _ (b2n_zero _ z1)), (ltB_false _ _ (b2n_zero _ z2))) ) ) ) h
+
+-- not vacuous
+pub max3_sample : run 100 max3_fn (3 ∷ 9 ∷ 5 ∷ []) ≡ value 9
+unfolding exec app ℕ_discrete dec_lt ltB
+max3_sample = refl

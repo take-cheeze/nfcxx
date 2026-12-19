@@ -114,6 +114,30 @@ every `NAME_proved`. The verdict is "verified" only when every contract is bound
 a theorem `pub NAME_proved : NAME_spec` in a proof module; a contract with no function below it, or with no theorem, is refused by
 name (`--allow-unproved` lists the missing theorems and only types the statements). Needs `build/antt` and `build/pathb`.
 
+## Verification conditions (`antt/src/Hoare.antt`)
+
+`wp k p Q s` is the verification condition of a loop-free program `p`, run from the state `s` with fuel `k`: the proposition that, if
+it holds, every `return` of the run meets `Q`. A statement that reads a value asks for the rest from the new state, a branch asks for
+both arms (each with the statements after it, as `exec` runs them, so a branch is a pair of implications), and `return` asks for `Q`.
+`wp_sound` proves, for every fuel, that a proof of `wp` is a proof of what `exec` returns; `run_sound` carries that to `run`, which
+is what `NAME_spec` is about. So a proof of a function is the proof of its `wp`, and `wp` computes: of `clamp` it is a pair of
+implications for each of its two branches, and what is left at each way out is arithmetic, `omega`'s, from what the comparisons
+said (`ltB_true`, `ltB_false`).
+
+    clamp_proved lo hi x hlo hhi hx hreq r h =
+      run_sound 100 clamp_fn (lo ∷ hi ∷ x ∷ []) (λ v. clamp_ensures_0 lo hi x v) r
+        (λ n. omega, λ z1. (λ n2. omega, λ z2. omega (ltB_false _ _ (b2n_zero _ z1)))) h
+
+`tests/antt/contracts/ClampProof.antt`, `TwiceProof.antt` and `Max3Proof.antt` (two branches in a row, four ways out) are written so.
+The proof term still follows the shape of the branches, by hand, but it no longer depends on how the run computes: the first
+version of `clamp`'s proof matched the computed `cond` tree of `exec`, and this one does not.
+
+**Loops are not in it yet.** `wp` of a `loop`, `break` or `continue` is `⊥`: a program with one has no proof through `wp`, and a
+loop is run only on concrete inputs (`SumLoopProof.antt`). The next piece is the invariant rule, from a `//@ invariant { ... }`
+clause: a lemma that `exec` of a loop meets a post when an invariant holds at the start, is kept by the body and the step, and
+gives the post at the exit, by induction on the fuel; and `wp` of a loop asking for those three. `wp` also asks for nothing about
+traps (`Safe` promises nothing of a run that traps or gives up): partial correctness, as `NAME_spec`.
+
 ## Tests
 
 `tests/antt/run.sh` (step 5): samples in C++, Ruby and Haskell (`tests/antt/contracts/sample.*`) are accepted, an ill-typed clause
@@ -122,4 +146,4 @@ name (`--allow-unproved` lists the missing theorems and only types the statement
 and without the variable the IR is unchanged. Step 7: the proofs above check, the slow kernel rechecks them with no axiom, a false
 contract and a function outside the subset are refused (the first at the proof, the second with the type that is not in the subset),
 and the loop runs to 55. Step 8: `antt-verify.rb` on `clamp.cpp` (both contracts verified, with the slow kernel), on `unbound.cpp` (refused, no
-function below the contract), and on a copy without the `proof` lines (refused, naming `clamp` and `twice`).
+function below the contract), and on a copy without the `proof` lines (refused, naming `clamp` and `twice`). Step 9: `max3.cpp` verified, and refused with a false contract.

@@ -189,4 +189,22 @@ if [ -x "$cpfe" ]; then
     echo "FAIL tests/antt: the refusal does not name the contracts"; cat "$tmp/v3.log"; fail=1
   fi
 fi
+
+# 9. A second function of another shape, through the verification conditions (antt/src/Hoare.antt): max3, two branches in a row, is
+# verified from its source; the same source with a false contract is refused at its proof.
+if [ -x "$cpfe" ]; then
+  if ruby "$root/scripts/antt-verify.rb" "$c/max3.cpp" > "$tmp/v4.log" 2>&1 && grep -q ": verified: 1 contract" "$tmp/v4.log"; then
+    echo "ok: antt-verify: tests/antt/contracts/max3.cpp is verified (two branches in a row, four ways out)"
+  else
+    echo "FAIL tests/antt: antt-verify max3.cpp"; cat "$tmp/v4.log"; fail=1
+  fi
+  mkdir -p "$tmp/v5"; sed 's#^//@ ensures { c ≤ result }#//@ ensures { result ≤ a }#; s#^//@ proof Max3Proof.antt#//@ proof Max3Proof.antt#' "$c/max3.cpp" > "$tmp/v5/max3.cpp"; cp "$c/Max3Proof.antt" "$tmp/v5/"
+  if ruby "$root/scripts/antt-verify.rb" "$tmp/v5/max3.cpp" > "$tmp/v5.log" 2>&1; then
+    echo "FAIL tests/antt: a false contract of max3 was verified"; fail=1
+  elif grep -q "Max3Proof.antt:.*\(TacticRefused\|TypeMismatch\)" "$tmp/v5.log"; then
+    echo "ok: a false contract of max3 is refused at the proof"
+  else
+    echo "FAIL tests/antt: the false contract was refused, but not at the proof"; head -8 "$tmp/v5.log"; fail=1
+  fi
+fi
 exit $fail

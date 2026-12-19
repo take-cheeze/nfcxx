@@ -152,8 +152,13 @@ def rvalue(x, fn)
   end
 end
 
+# `(block S...)` is the statements one after the other (a scope of the source, no code of its own): they are read in place.
+def flatten_blocks(list)
+  list.flat_map { |s| s.is_a?(Array) && s[0] == "block" ? flatten_blocks(s[1..]) : [s] }
+end
+
 def stmts(list, fn)
-  items = list.reject { |s| s.is_a?(Array) && %w[loc likely unlikely].include?(s[0]) }.map { |s| stmt(s, fn) }
+  items = flatten_blocks(list).reject { |s| s.is_a?(Array) && %w[loc likely unlikely].include?(s[0]) }.map { |s| stmt(s, fn) }
   items.reverse.reduce("pnil") { |rest, s| "pseq (#{s}) (#{rest})" }
 end
 
