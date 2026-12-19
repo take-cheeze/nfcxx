@@ -13,6 +13,7 @@
 #   //@ ensures { lo ≤ result }
 #   int clamp(int lo, int hi, int x) { ... }
 #
+# `proof FILE.antt` (see scripts/antt-verify.rb) names a proof module of the contracts below; it is not read here.
 # `from`/`use` lines go to the top of the generated module. `fn NAME BINDERS [: RESULT]` starts a contract; its `requires` and
 # `ensures` clauses (any number, any lines inside the braces) become the definitions NAME_requires_N : BINDERS → Type 0 and
 # NAME_ensures_N : BINDERS → (result : RESULT) → Type 0, so `antt check` confirms that each clause is a well-typed AnTT proposition
@@ -91,11 +92,14 @@ def directives(path, lines)
   cur = nil
   depth = 0
   lines.each do |n, text|
-    if cur && cur.kind != :header && depth > 0
+    if cur && ![:header, :proof].include?(cur.kind) && depth > 0
       cur.lines << [n, text]
       depth += depth_change(text)
     elsif text =~ /\A(from|use)\b/
       out << (cur = Directive.new(:header, text, n, [[n, text]]))
+    elsif text =~ /\Aproof\b/ # `proof FILE.antt`: a proof module for scripts/antt-verify.rb, not a clause
+      out << (cur = Directive.new(:proof, text, n, [[n, text]]))
+      depth = 0
     elsif text =~ /\Afn\b/
       out << (cur = Directive.new(:fn, text, n, [[n, text]]))
       depth = 0
@@ -105,17 +109,17 @@ def directives(path, lines)
       depth = depth_change(text)
     elsif text.strip.empty?
       next
-    elsif cur && cur.kind != :header && cur.kind != :fn # a clause's text goes on
+    elsif cur && ![:header, :fn, :proof].include?(cur.kind) # a clause's text goes on
       raise ContractError, "#{path}:#{n}: text outside braces after a `#{cur.kind}` clause: #{text.strip}"
-    elsif cur
+    elsif cur && cur.kind != :proof
       cur.lines << [n, text]
       cur.text += " " + text.strip
     else
-      raise ContractError, "#{path}:#{n}: a magic comment must start with from, use, fn, requires or ensures: #{text.strip}"
+      raise ContractError, "#{path}:#{n}: a magic comment must start with from, use, fn, requires, ensures or proof: #{text.strip}"
     end
     raise ContractError, "#{path}:#{n}: unbalanced `}` in a clause" if depth < 0
   end
-  if cur && cur.kind != :header && cur.kind != :fn && depth != 0
+  if cur && ![:header, :fn, :proof].include?(cur.kind) && depth != 0
     raise ContractError, "#{path}:#{cur.line}: the `{` of this #{cur.kind} clause is not closed"
   end
   out
@@ -189,6 +193,7 @@ def generate(path, marker)
   dirs.each do |d|
     case d.kind
     when :header then gen << [d.text.strip, d.line]
+    when :proof then next
     when :fn
       contracts << (cur = parse_fn(path, d))
       cur.uses = gen.select { |t, _| t.size.positive? }.map(&:first)

@@ -9942,7 +9942,7 @@ static const char *ir_path_base(const char *p)
   return s != NULL ? s + 1 : p;
 }
 
-static void ir_contracts(a_scope_ptr scope)
+static void ir_contracts(a_scope_ptr scope, const char *primary)
 {
   const char *path = getenv("NFCXX_IR_CONTRACTS");
   FILE *f;
@@ -9971,6 +9971,7 @@ static void ir_contracts(a_scope_ptr scope)
     memcpy(at_file, line + sizeof head - 1, (size_t)(fileq - (line + sizeof head - 1)));
     at_file[fileq - (line + sizeof head - 1)] = 0;
     at_line = strtoull(fileq + 1, &end, 10);
+    if (strcmp(ir_path_base(at_file), ir_path_base(primary)) != 0) continue; /* a contract of another file of the same list */
     for (rout = scope->routines; rout != NULL; rout = rout->next) {
       a_const_char *fname = NULL, *full = NULL;
       a_line_number l = 0;
@@ -10136,7 +10137,7 @@ void nfcxx_ir_back_end(void)
   ir_buf_write(&ir_out_globals, stdout);
   ir_buf_write(&ir_out_data, stdout);
   ir_buf_write(&ir_out_funcs, stdout);
-  ir_contracts(scope);
+  ir_contracts(scope, file_name);
   if (fflush(stdout) != 0 || ferror(stdout)) ir_write_failed();
   if (getenv("NFCXX_PATHB_STATS") != NULL) ir_print_stats();
 }

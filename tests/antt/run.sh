@@ -98,12 +98,13 @@ echo "ok: contracts: a clause before any fn, and an unclosed brace, are refused"
 # bound to the function defined below each (NFCXX_IR_CONTRACTS, scripts/antt-contracts.rb --ir). Needs build/pathb (scripts/setup-pathb.sh).
 cpfe=${PATHB_CPFE:-$root/build/pathb/cmake/bin/cpfe}
 if [ -x "$cpfe" ]; then
-  (cd "$root" && ruby scripts/antt-contracts.rb --ir="$tmp/clamp.contracts" tests/antt/contracts/clamp.cpp > /dev/null)
+  (cd "$root" && ruby scripts/antt-contracts.rb --ir="$tmp/clamp.contracts" tests/antt/contracts/clamp.cpp tests/antt/contracts/unbound.cpp > /dev/null)
   if (cd "$root" && NFCXX_IR_CONTRACTS="$tmp/clamp.contracts" ruby scripts/pathb-dump.rb --ir tests/antt/contracts/clamp.cpp > "$tmp/with.ir" 2>"$tmp/with.err") &&
+     (cd "$root" && NFCXX_IR_CONTRACTS="$tmp/clamp.contracts" ruby scripts/pathb-dump.rb --ir tests/antt/contracts/unbound.cpp > "$tmp/unbound.ir" 2>/dev/null) &&
      (cd "$root" && ruby scripts/pathb-dump.rb --ir tests/antt/contracts/clamp.cpp > "$tmp/without.ir" 2>/dev/null); then
-    if grep -q '^(contract "_Z5clampjjj" (at "tests/antt/contracts/clamp.cpp" 6) (name "clamp")' "$tmp/with.ir" &&
+    if grep -q '^(contract "_Z5clampjjj" (at "tests/antt/contracts/clamp.cpp" 8) (name "clamp")' "$tmp/with.ir" &&
        grep -q '^(contract "_Z5twicej" ' "$tmp/with.ir" &&
-       grep -q '^(unsupported contract declared: no function is defined below' "$tmp/with.ir"; then
+       grep -q '^(unsupported contract declared: no function is defined below' "$tmp/unbound.ir"; then
       echo "ok: the IR carries the contracts, bound to _Z5clampjjj and _Z5twicej; a contract with no body is reported"
     else
       echo "FAIL tests/antt: contracts in the IR"; grep -n "contract" "$tmp/with.ir" | cut -c1-160; fail=1
@@ -162,5 +163,30 @@ if ruby "$root/scripts/antt-ir.rb" --check --proof="$c/SumLoopProof.antt" "$c/su
   echo "ok: a loop with break and step, from IR text, runs to 55 in antt/src/Ir.antt and its contract is proved"
 else
   echo "FAIL tests/antt: sum_loop.ir"; grep -v warning "$tmp/air4.log" | head; fail=1
+fi
+
+# 8. One command from the original source (scripts/antt-verify.rb): the C++ file names its proofs (`//@ proof`), and the verdict is
+# "verified" only when every contract is bound to a function of the subset and has its theorem.
+if [ -x "$cpfe" ]; then
+  if ruby "$root/scripts/antt-verify.rb" "$c/clamp.cpp" > "$tmp/v1.log" 2>&1 && grep -q ": verified: 2 contract" "$tmp/v1.log"; then
+    echo "ok: antt-verify: tests/antt/contracts/clamp.cpp is verified (clamp and twice, proofs rechecked by the slow kernel)"
+  else
+    echo "FAIL tests/antt: antt-verify clamp.cpp"; cat "$tmp/v1.log"; fail=1
+  fi
+  if ruby "$root/scripts/antt-verify.rb" "$c/unbound.cpp" > "$tmp/v2.log" 2>&1; then
+    echo "FAIL tests/antt: a contract bound to no function was verified"; fail=1
+  elif grep -q "contract declared: no function is defined below" "$tmp/v2.log"; then
+    echo "ok: antt-verify refuses a contract that is bound to no function"
+  else
+    echo "FAIL tests/antt: unbound.cpp refused for another reason"; cat "$tmp/v2.log"; fail=1
+  fi
+  mkdir -p "$tmp/v3"; grep -v '^//@ proof' "$c/clamp.cpp" > "$tmp/v3/clamp.cpp"
+  if ruby "$root/scripts/antt-verify.rb" "$tmp/v3/clamp.cpp" > "$tmp/v3.log" 2>&1; then
+    echo "FAIL tests/antt: contracts with no proof were verified"; fail=1
+  elif grep -q "contract clamp: no proof" "$tmp/v3.log" && grep -q "contract twice: no proof" "$tmp/v3.log"; then
+    echo "ok: antt-verify refuses contracts that have no proof, naming each"
+  else
+    echo "FAIL tests/antt: the refusal does not name the contracts"; cat "$tmp/v3.log"; fail=1
+  fi
 fi
 exit $fail

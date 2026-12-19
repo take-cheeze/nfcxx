@@ -98,6 +98,22 @@ or `goto`. It has not been compared with the Lean one on common IR (the Lean che
 AnTT's native numbers (`Prim.Native.Nat`): `antt-core` reports how many items took an answer from native code (63 for `clamp_proved`),
 and those are believed, not rechecked.
 
+## One command: `scripts/antt-verify.rb`
+
+The proofs are wired to the original source: the C++ file names its proof modules in magic comments (`//@ proof ClampProof.antt`, a
+path relative to the source), and one command takes it from there.
+
+    ruby scripts/antt-verify.rb tests/antt/contracts/clamp.cpp
+      slow kernel: ClampProof.clamp_proved: it rests on 283 other items; ...; axioms: none
+      antt-verify: clamp: proved
+      antt-verify: tests/antt/contracts/clamp.cpp: verified: 2 contract(s), fuel 100
+
+It reads the contracts (`antt-contracts.rb --ir`), lowers the unit to the IR with them (`pathb-dump.rb --ir` under
+`NFCXX_IR_CONTRACTS`), has `antt-ir.rb` write each function and statement and check the named proofs, and has the slow kernel recheck
+every `NAME_proved`. The verdict is "verified" only when every contract is bound to a function that the IR subset holds, and each has
+a theorem `pub NAME_proved : NAME_spec` in a proof module; a contract with no function below it, or with no theorem, is refused by
+name (`--allow-unproved` lists the missing theorems and only types the statements). Needs `build/antt` and `build/pathb`.
+
 ## Tests
 
 `tests/antt/run.sh` (step 5): samples in C++, Ruby and Haskell (`tests/antt/contracts/sample.*`) are accepted, an ill-typed clause
@@ -105,4 +121,5 @@ and those are believed, not rechecked.
 `tests/antt/contracts/clamp.cpp` lowers with the contracts bound to `_Z5clampjjj` and `_Z5twicej`, a contract with no body is reported,
 and without the variable the IR is unchanged. Step 7: the proofs above check, the slow kernel rechecks them with no axiom, a false
 contract and a function outside the subset are refused (the first at the proof, the second with the type that is not in the subset),
-and the loop runs to 55.
+and the loop runs to 55. Step 8: `antt-verify.rb` on `clamp.cpp` (both contracts verified, with the slow kernel), on `unbound.cpp` (refused, no
+function below the contract), and on a copy without the `proof` lines (refused, naming `clamp` and `twice`).
