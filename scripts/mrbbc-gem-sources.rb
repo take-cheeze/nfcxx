@@ -128,7 +128,10 @@ module MrbbcGemSources
 
   # Runs the entry; returns [features, dirs, missing] (missing: the features a require could not load). Raises when the entry fails.
   def self.record(entry, gem_home: nil, ruby: RbConfig.ruby)
-    env = {}
+    # a clean CRuby: the entry is run as `ruby ENTRY` would be, not under the bundle this tool was started in (bundler/setup would
+    # hide the gems of --gem-home)
+    env = { 'RUBYOPT' => nil, 'RUBYLIB' => nil, 'BUNDLE_GEMFILE' => nil, 'BUNDLE_BIN_PATH' => nil, 'BUNDLER_SETUP' => nil,
+            'BUNDLER_VERSION' => nil, 'BUNDLER_ORIG_RUBYOPT' => nil }
     if gem_home
       env['GEM_HOME'] = gem_home
       env['GEM_PATH'] = gem_home

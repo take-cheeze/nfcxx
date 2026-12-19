@@ -32,7 +32,9 @@ out << (!b)
 out << b.instance_eval { @x + 1 }
 out << b.instance_exec(5) { |n| @x + n }
 out << b.__send__(:x)
-out << (Bare.new(1).__id__ == Bare.new(1).__id__)
+b1 = Bare.new(1)
+b2 = Bare.new(1)
+out << (b1.__id__ == b2.__id__)
 out << ::BasicObject.superclass
 out << (Bare <= BasicObject)
 out << (Bare < ::Object)

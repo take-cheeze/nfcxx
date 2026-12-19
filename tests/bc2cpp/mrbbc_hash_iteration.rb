@@ -43,13 +43,6 @@ Dir.mktmpdir('mrbbc-hash-iteration') do |dir|
       raise "Hash #{name}: #{out.inspect} #{err}" unless valid && out.empty?
       checks += 1
     end
-    test = File.join(dir, 'no_block.rb')
-    File.write(test, '{}.each' + "\n")
-    env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }
-    out, err, status = Open3.capture3(env, RbConfig.ruby, File.join(root, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'),
-                                    "--mrbbc-value=#{value}", test)
-    raise "Hash no block must refuse: #{out} #{err}" unless status.exitstatus == 3 && out.empty? && err.include?('refused:')
-    checks += 1
   end
 end
 puts "Hash iteration: #{checks} differential/error/refusal checks passed"

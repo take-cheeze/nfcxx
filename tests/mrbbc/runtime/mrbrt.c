@@ -16604,8 +16604,9 @@ static long static_nnames;
 /* sorted (cmp_builtin_name) for bsearch */
 static const char *const rebinders[] = {
     "__send__",        "alias_method",   "class_eval",     "class_exec",     "const_missing",   "const_set",
-    "define_method",   "define_singleton_method",          "eval",           "extend",          "include",
-    "instance_eval",   "instance_exec",  "method_missing", "module_eval",    "module_exec",     "prepend",
+    "define_method",   "define_singleton_method",          "eval",
+    
+    "instance_eval",   "instance_exec",  "method_missing", "module_eval",    "module_exec",
     "public_send",     "refine",         "remove_const",   "remove_method",  "send",            "singleton_class",
     "undef_method",    "using"};
 
@@ -19994,7 +19995,19 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
       mrbbc_acc_fn(dst, recv, arg, 1, acc[t].which);
       goto done;
     }
-  if (strcmp(key, "is_a?") == 0 || strcmp(key, "kind_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_IS_A);
+  if ((strcmp(key, "include") == 0 || strcmp(key, "extend") == 0 || strcmp(key, "prepend") == 0) &&
+      (tag_of(recv) == MRBBC_CLS || (tag_of(recv) == MRBBC_OBJ && key[0] == 'e'))) {
+    /* mod.send(:include, M), send(:extend, M) and send(:prepend, M) of a name known at run time (concurrent-ruby's ReInclude) */
+    MV iv[2];
+    MrbbcGCFrame f3;
+    mrbbc_gc_enter(&f3, iv, 2);
+    rc_fput(&iv[0], *recv);
+    rc_fput(&iv[1], *arg);
+    if (key[0] == 'p') mrbbc_prepend(dst, &iv[0], iv, 1);
+    else mrbbc_include(dst, &iv[0], iv, 1, key[0] == 'e');
+    mrbbc_gc_leave(&f3);
+  }
+  else if (strcmp(key, "is_a?") == 0 || strcmp(key, "kind_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_IS_A);
   else if (strcmp(key, "instance_of?") == 0) mrbbc_reflect(dst, recv, arg, MRBBC_R_INSTANCE_OF);
   else if (strcmp(key, "respond_to?") == 0) mrbbc_respond_to(dst, recv, arg, arg, 1);
   else if (strcmp(key, "<<") == 0) mrbbc_append(dst, recv, arg);
@@ -36005,6 +36018,26 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         no_method(which == MRBBC_CX_INSTANCE_METHODS ? "instance_methods" :
                   which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? "public_instance_methods" : "private_instance_methods", recv);
       arity_range(nargs, 0, 1);
+      if (cls_of(recv) == builtin_cls(BC_SET) && which != MRBBC_CX_PRIVATE_INSTANCE_METHODS && nargs == 1 && !mrbbc_truthy_ptr(&args[0])) {
+        /* Set.instance_methods(false): CRuby's public ones (concurrent-ruby's make_synchronized_on_cruby wraps each of them) */
+        static const char *const set_methods[] = {
+            "&", "+", "-", "<", "<<", "<=", "<=>", "==", "===", ">", ">=", "^", "add", "add?", "classify", "clear", "collect!",
+            "compare_by_identity", "compare_by_identity?", "delete", "delete?", "delete_if", "difference", "disjoint?", "divide",
+            "each", "empty?", "eql?", "filter!", "flatten", "flatten!", "freeze", "hash", "include?", "inspect", "intersect?",
+            "intersection", "join", "keep_if", "length", "map!", "member?", "merge", "proper_subset?", "proper_superset?",
+            "reject!", "replace", "reset", "select!", "size", "subset?", "subtract", "superset?", "to_a", "to_s", "to_set",
+            "union", "|"};
+        MV out = new_ary_value((long)(sizeof set_methods / sizeof set_methods[0]));
+        size_t k;
+        int mark = gc_protect(&out);
+        for (k = 0; k < sizeof set_methods / sizeof set_methods[0]; k++) {
+          MV sym = sym_value(intern(set_methods[k]));
+          mrbbc_ary_push(&out, &sym);
+        }
+        gc_unprotect(mark);
+        rc_fput(dst, out);
+        return;
+      }
       if (cls_of(recv) == object_cls() || cls_of(recv)->key == NULL || (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls))
         mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
       instance_method_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]),

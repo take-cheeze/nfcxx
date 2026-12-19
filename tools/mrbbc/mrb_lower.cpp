@@ -6638,6 +6638,14 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
       } else if (in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
                  in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) {
         const std::string call = sym_at(irep, in.args.at(1), in.pc);
+        // a send of a name known only at run time may be an include, an extend or a prepend (`mod.send(method, module)`:
+        // concurrent-ruby's ReInclude): the module facts that assume every include is seen are off
+        if (call == "send" || call == "__send__" || call == "public_send") {
+          std::string lit;
+          const bool zero_args = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
+          const unsigned sn = zero_args ? 0 : (in.args.at(2) & 0x0fu);
+          if (sn == 15 || (sn >= 1 && !literal_name(irep, insns, i, in.args[0] + 1, lit))) sh.inc_unknown = true;
+        }
         if (call != "include" && call != "prepend") continue;
         const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
         const unsigned n = zero ? 0 : (in.args.at(2) & 0x0fu), k = zero ? 0 : (in.args.at(2) >> 4);
@@ -7828,6 +7836,12 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
           const unsigned n = zero ? 0 : (in.args[2] & 0x0f), k = zero ? 0 : (in.args[2] >> 4);
           if (disabling.count(name) != 0 && !raising_eval(in, name)) sh.direct_disabled = true;
+          // a send of a name known only at run time may be an extend, a prepend or an alias_method (concurrent-ruby's ReInclude)
+          // (an explicit receiver and a name with an argument: `mod.send(method, module)`)
+          if ((name == "send" || name == "__send__" || name == "public_send") && (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB)) {
+            std::string lit;
+            if (n == 15 || (n >= 2 && !literal_name(*irep, insns, i, in.args[0] + 1, lit))) sh.direct_disabled = true;
+          }
           if (name == "new" && !zero && in.args[2] != 0) new_with_arg = true;
           if (name == "private" || name == "protected" || name == "module_function" || name == "private_class_method") {
             if (n == 0 && k == 0 && (in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSEND)) {
@@ -7969,12 +7983,23 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   }
   // require, require_relative and autoload are no-ops of the lowered program (mrbbc_require: every source it runs is compiled in),
   // so only Kernel's load (a self call of a program that defines no load) may bring in code that is not compiled in
-  static const std::set<std::string> loads = {"load"};
+  // (MRBBC_CLOSED_REQUIRES: the build is a list of sources, every file a require names among them; a single script's require
+  // may name a file the program lacks, which a self call of an undefined name then needs: the program is not closed)
+  static const bool closed_requires = std::getenv("MRBBC_CLOSED_REQUIRES") != nullptr;
+  static const std::set<std::string> loads_closed = {"load"};
+  static const std::set<std::string> loads_open = {"require", "require_relative", "load", "autoload"};
+  const std::set<std::string> &loads = closed_requires ? loads_closed : loads_open;
   for (const mrb::Irep *irep : all) {
     for (const mrb::Insn &in : decode_lowered(*irep)) {
-      if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
-          loads.count(sym_at(*irep, in.args[1], in.pc)) != 0 && sh.defined.count("load") == 0)
+      if (closed_requires) {
+        if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
+            loads.count(sym_at(*irep, in.args[1], in.pc)) != 0 && sh.defined.count("load") == 0)
+          g_loads_code = true;
+      } else if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
+                  in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
+                 loads.count(sym_at(*irep, in.args[1], in.pc)) != 0) {
         g_loads_code = true;
+      }
     }
   }
   auto scope_of = [&](const mrb::Irep *irep) {
@@ -11529,8 +11554,20 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
            ca.argv + " " + nil_block(c, "dynnil" + c.uniq()) + " " + ca.argc + " " + ca.kw + "))");
     c.line(") (else");
   }
-  c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " +
-         num(mode == SendMode::kPublic ? 1 : 0) + ")))");
+  if ((n == 1 || n == 2) && !has_blk) {
+    // a name none of the above is: the runtime's by-name tables of the builtins of no argument and of one answer
+    // (mrbbc_send_zero_dyn, mrbbc_send1_dyn: `mod.send(method, module)` with method known only at run time)
+    const std::string ok = c.fresh(), no = c.fresh();
+    c.line("(let " + ok + " int (call int &\"" + std::string(n == 1 ? "mrbbc_send_zero_dyn" : "mrbbc_send1_dyn") + "\" " + c.reg(a) + " " +
+           c.reg(a) + " $\"" + slot + "\"" + (n == 2 ? " " + c.reg(a + 2) : std::string()) + "))");
+    emit_unwind_check(c);
+    c.line("(let " + no + " bool (eq int " + ok + " (const int 0)))");
+    c.line("(if " + no + " (then (eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " +
+           num(mode == SendMode::kPublic ? 1 : 0) + ")))))");
+  } else {
+    c.line("(eval (call void &\"mrbbc_send_fail_dyn\" " + c.reg(a) + " $\"" + slot + "\" (const int " +
+           num(mode == SendMode::kPublic ? 1 : 0) + ")))");
+  }
   if (dyn) c.line("))");
   for (std::size_t i = 0; i < open; ++i) c.line("))");
   c.line(") (else");
