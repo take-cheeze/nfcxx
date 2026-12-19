@@ -1253,7 +1253,14 @@ static const char *sym_name(long id) { return DYN_NAME(id); }
 static unsigned char sym_encoding(long id) { return dyn_encoding(id); }
 static long sym_static_find(const char *name) { (void)name; return -1; }
 #else
-static const char *const *symtab;
+/* The names: an array of pointers, or with offs a string blob and an offset per index (sym_at_hot). One record, so a read
+ * takes one address. */
+static struct {
+  const void *names;
+  const unsigned char *offs;
+  long split, high;
+} sym_table;
+#define symtab (sym_table.names)
 static const unsigned char *symtab_sorted; /* little-endian 16-bit indexes, or symtab itself (symtab_runs) */
 static int symtab_runs; /* the table needs no index: it is two name-ordered runs, split at MRBBC_SYMTAB_HEAD */
 #define SYMTAB_SORTED(i) ((long)symtab_sorted[2 * (i)] | (long)symtab_sorted[2 * (i) + 1] << 8)
@@ -1265,16 +1272,36 @@ typedef struct SymAlias { uint16_t k; uint16_t pad; long id; } SymAlias;
 static SymAlias *sym_alias;
 static long sym_alias_n;
 
+/* Static name k < symtab_n. A blob's offsets are little-endian 16-bit; one below sym_table.high of an index from
+ * sym_table.split on is past 64 KiB (mrb_lower.cpp's pack_names). Inlined where lookups walk names, a call elsewhere. */
+static inline __attribute__((always_inline)) const char *sym_at_hot(long k) {
+  const unsigned char *offs = sym_table.offs;
+  long off;
+  if (offs == NULL) return ((const char *const *)symtab)[k];
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  {
+    uint16_t half;
+    memcpy(&half, offs + 2 * k, sizeof half);
+    off = half;
+  }
+#else
+  off = (long)offs[2 * k] | (long)offs[2 * k + 1] << 8;
+#endif
+  if (off < sym_table.high && k >= sym_table.split) off += 0x10000L;
+  return (const char *)symtab + off;
+}
+static __attribute__((noinline)) const char *sym_at(long k) { return sym_at_hot(k); }
+
 static int sym_static_p(long id) { return id >= SYM_STATIC_BASE && id < SYM_STATIC_BASE + symtab_total; }
 static const char *sym_name(long id) {
-  return sym_static_p(id) ? (symtab != NULL && id - SYM_STATIC_BASE < symtab_n ? symtab[id - SYM_STATIC_BASE] : sym_placeholder)
+  return sym_static_p(id) ? (symtab != NULL && id - SYM_STATIC_BASE < symtab_n ? sym_at(id - SYM_STATIC_BASE) : sym_placeholder)
                           : DYN_NAME(id);
 }
 #define SYM_NAME(id) sym_name(id)
 static int name_ascii_only(const char *s);
 static unsigned char sym_encoding(long id) {
   if (sym_static_p(id))
-    return symtab != NULL && id - SYM_STATIC_BASE < symtab_n && !name_ascii_only(symtab[id - SYM_STATIC_BASE])
+    return symtab != NULL && id - SYM_STATIC_BASE < symtab_n && !name_ascii_only(sym_at(id - SYM_STATIC_BASE))
                ? MRBBC_ENC_UTF8
                : MRBBC_ENC_USASCII;
   return dyn_encoding(id);
@@ -1296,7 +1323,7 @@ static long sym_run_find(const char *name, long lo, long hi) {
   while (lo < hi) {
     long mid = lo + (hi - lo) / 2;
     long k = symtab_runs ? mid : SYMTAB_SORTED(mid);
-    int c = strcmp(symtab[k], name);
+    int c = strcmp(sym_at_hot(k), name);
     if (c == 0) return k;
     if (c < 0) lo = mid + 1;
     else hi = mid;
@@ -2055,12 +2082,13 @@ void mrbbc_sym(MV *dst, const char *name) { rc_fput(dst, sym_value(intern(name))
  * names[0, MRBBC_SYMTAB_HEAD) and the rest are each in byte order (NULL: they are interned at run time as any other
  * name). A name interned before this call keeps its id (sym_alias). */
 #if !MRBBC_NO_SYMTAB
-void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted) {
+static void symtab_install(const void *names, const unsigned char *offs, long n, const unsigned char *sorted) {
   long j, m = 0;
   /* a program run again installs the table it already has: its aliases stand (made twice they overrun sym_alias, and a
    * name interned before the first run changes its id) */
   if (names != NULL && names == symtab) return;
   symtab = names;
+  sym_table.offs = offs;
   if (names == NULL) {
     symtab_sorted = NULL;
     symtab_n = 0;
@@ -2073,7 +2101,7 @@ void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *so
     symtab_total = symtab_n;
     return;
   }
-  symtab_runs = (const void *)sorted == (const void *)names;
+  symtab_runs = (const void *)sorted == names;
   for (j = 0; j < sym_count; j++) {
     if (dyn_encoding(j) == MRBBC_ENC_BINARY) continue;
     symtab_sorted = sorted;
@@ -2099,25 +2127,33 @@ void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *so
     sym_alias_n++;
   }
 }
+void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted) {
+  symtab_install(names, NULL, n, sorted);
+}
+void mrbbc_symtab_init_blob(const char *names, const unsigned char *offs, long n, long split, long high) {
+  sym_table.split = split;
+  sym_table.high = high;
+  symtab_install(names, offs, n, (const unsigned char *)names); /* the runs need no index */
+}
 void mrbbc_symtab_extra(long total) { symtab_total = total; }
 void mrbbc_sym_i(MV *dst, int name) {
   if (symtab_sorted != NULL || symtab == NULL || name >= symtab_n) rc_push_item(dst, sym_value(sym_static_id(name)));
-  else mrbbc_sym(dst, symtab[name]);
+  else mrbbc_sym(dst, sym_at(name));
 }
-void mrbbc_getconst_i(MV *dst, int name) { mrbbc_getconst(dst, symtab[name]); }
-void mrbbc_getconst_lex_i(MV *dst, int scope, int name) { mrbbc_getconst_lex(dst, symtab[scope], symtab[name]); }
-void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name) { mrbbc_getmcnst(dst, cbase, symtab[name]); }
-void mrbbc_setconst_i(const MV *target, int name, const MV *val) { mrbbc_setconst(target, symtab[name], val); }
-void mrbbc_setmcnst_i(const MV *target, int name, const MV *val) { mrbbc_setmcnst(target, symtab[name], val); }
+void mrbbc_getconst_i(MV *dst, int name) { mrbbc_getconst(dst, sym_at(name)); }
+void mrbbc_getconst_lex_i(MV *dst, int scope, int name) { mrbbc_getconst_lex(dst, sym_at(scope), sym_at(name)); }
+void mrbbc_getmcnst_i(MV *dst, const MV *cbase, int name) { mrbbc_getmcnst(dst, cbase, sym_at(name)); }
+void mrbbc_setconst_i(const MV *target, int name, const MV *val) { mrbbc_setconst(target, sym_at(name), val); }
+void mrbbc_setmcnst_i(const MV *target, int name, const MV *val) { mrbbc_setmcnst(target, sym_at(name), val); }
 void mrbbc_def_in_mode_i(const MV *cls, int name, int id, long min, long max, int flags, const MV *mode) {
   if (symtab == NULL || name >= symtab_n) {
     find_sym_override = SYM_STATIC_BASE + name;
     mrbbc_def_in_mode(cls, NULL, id, min, max, flags, mode);
   } else {
-    mrbbc_def_in_mode(cls, symtab[name], id, min, max, flags, mode);
+    mrbbc_def_in_mode(cls, sym_at(name), id, min, max, flags, mode);
   }
 }
-void mrbbc_getglobal_i(MV *dst, int name) { mrbbc_getglobal(dst, symtab[name]); }
+void mrbbc_getglobal_i(MV *dst, int name) { mrbbc_getglobal(dst, sym_at(name)); }
 #endif
 
 /* Object, the root class: made on first use (a root of the collector), so that under the 4-byte layout its address is the
@@ -2200,7 +2236,7 @@ static const char *drow_name(const char *const *names, const unsigned char *info
     long idx;
     info += 6 * (size_t)i;
     idx = info[4] | info[5] << 8;
-    return symtab != NULL && idx < symtab_n ? symtab[idx] : sym_placeholder;
+    return symtab != NULL && idx < symtab_n ? sym_at_hot(idx) : sym_placeholder;
   }
 #endif
   (void)info;
@@ -2295,6 +2331,7 @@ static void set_def_sym_id(MDef *d, long sym) {
 #endif
 }
 
+#define ROW_SEARCH_BY_INDEX 32 /* rows past which one binary search costs less than the rows' strcmps */
 static MHit find_hit(MDef *d, const char *name, long *sym) {
   MHit h = {NULL, -1};
   if (name == NULL) {
@@ -2320,10 +2357,28 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
     }
     return h;
   }
+#if !MRBBC_NO_SYMTAB
+  long at = -2; /* name's index in a blob table, looked up on the first long run that needs it */
+#endif
   for (; d != NULL; d = d->next) {
     if (HDR(d)->kind == GC_RUN) {
       const MRun *r = (const MRun *)d;
       int i;
+#if !MRBBC_NO_SYMTAB
+      /* a blob's names are distinct strings (mrb_lower.cpp's pack_names), so a long run of index rows is searched by the
+       * name's index instead of reading each row's name */
+      if (r->names == NULL && sym_table.offs != NULL && r->n >= ROW_SEARCH_BY_INDEX) {
+        if (at == -2) at = sym_static_find(name);
+        for (i = r->n; at >= 0 && i-- > 0;) {
+          if ((r->info[6 * i + 4] | r->info[6 * i + 5] << 8) == at) {
+            h.node = d;
+            h.row = i;
+            return h;
+          }
+        }
+        continue;
+      }
+#endif
       for (i = r->n; i-- > 0;) {
         const char *n = mrun_name(r, i);
         if (n == name || (n != sym_placeholder && n[0] == name[0] && strcmp(n, name) == 0)) {
@@ -5110,7 +5165,7 @@ void mrbbc_setconst_rom(const MV *target, int name, MV *val, long node) {
   MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
   MV owner = ptr_value(MRBBC_CLS, c);
   check_mutable(&owner);
-  if (!const_rom_link(c, val, node)) mrbbc_setconst(&owner, symtab[name], val);
+  if (!const_rom_link(c, val, node)) mrbbc_setconst(&owner, sym_at(name), val);
 }
 #endif
 
@@ -5410,7 +5465,7 @@ void mrbbc_getconst_ds_i(MV *dst, int slot, int scope, int name) {
     rc_push_item(dst, cslots[slot]);
     return;
   }
-  mrbbc_getconst_lex(dst, symtab[scope], symtab[name]);
+  mrbbc_getconst_lex(dst, sym_at(scope), sym_at(name));
 }
 void mrbbc_getconst_ds0_i(MV *dst, int slot, int name) {
   CS_HIT(slot);
@@ -5418,7 +5473,7 @@ void mrbbc_getconst_ds0_i(MV *dst, int slot, int name) {
     rc_push_item(dst, cslots[slot]);
     return;
   }
-  mrbbc_getconst(dst, symtab[name]);
+  mrbbc_getconst(dst, sym_at(name));
 }
 /* R[a] = R[a]::name, a constant the program proves is the slot's (mrbbc_getmcnst otherwise) */
 void mrbbc_getmcnst_ds(MV *dst, int slot, const char *name) {
@@ -5429,16 +5484,16 @@ void mrbbc_getmcnst_ds(MV *dst, int slot, const char *name) {
   }
   mrbbc_getmcnst(dst, dst, name);
 }
-void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name) { mrbbc_getmcnst_ds(dst, slot, symtab[name]); }
+void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name) { mrbbc_getmcnst_ds(dst, slot, sym_at(name)); }
 #else
 void mrbbc_cslots_init(MV *slots, int n) { (void)slots; (void)n; }
 void mrbbc_cslot_set(int slot, const MV *val) { (void)slot; (void)val; }
 void mrbbc_getconst_ds(MV *dst, int slot, const char *scope, const char *name) { (void)slot; mrbbc_getconst_lex(dst, scope, name); }
 void mrbbc_getconst_ds0(MV *dst, int slot, const char *name) { (void)slot; mrbbc_getconst(dst, name); }
-void mrbbc_getconst_ds_i(MV *dst, int slot, int scope, int name) { (void)slot; mrbbc_getconst_lex(dst, symtab[scope], symtab[name]); }
-void mrbbc_getconst_ds0_i(MV *dst, int slot, int name) { (void)slot; mrbbc_getconst(dst, symtab[name]); }
+void mrbbc_getconst_ds_i(MV *dst, int slot, int scope, int name) { (void)slot; mrbbc_getconst_lex(dst, sym_at(scope), sym_at(name)); }
+void mrbbc_getconst_ds0_i(MV *dst, int slot, int name) { (void)slot; mrbbc_getconst(dst, sym_at(name)); }
 void mrbbc_getmcnst_ds(MV *dst, int slot, const char *name) { (void)slot; mrbbc_getmcnst(dst, dst, name); }
-void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name) { (void)slot; mrbbc_getmcnst(dst, dst, symtab[name]); }
+void mrbbc_getmcnst_ds_i(MV *dst, int slot, int name) { (void)slot; mrbbc_getmcnst(dst, dst, sym_at(name)); }
 #endif
 
 static void getconst_miss(MV *dst, const char *name, ConstCache *ce, MClass *cref) __attribute__((noinline));
@@ -5804,7 +5859,7 @@ void mrbbc_ivl_static_k(const MV *cls, const unsigned char *keys, long n) {
   if (l == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
   for (j = 0; j < n; j++) {
     long k = (long)keys[2 * j] | (long)keys[2 * j + 1] << 8;
-    l[j] = k < symtab_n ? intern(symtab[k]) : sym_static_id(k);
+    l[j] = k < symtab_n ? intern(sym_at(k)) : sym_static_id(k);
   }
   c->ivl = l;
   c->ivl_n = (uint8_t)n;
@@ -6200,7 +6255,7 @@ void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *cell) {
   IvarIC *ic = cell;
   MV *v;
   if (symtab_sorted == NULL && symtab != NULL && sym < symtab_n) {
-    mrbbc_getiv_ic(dst, self, symtab[sym], cell);
+    mrbbc_getiv_ic(dst, self, sym_at(sym), cell);
     return;
   }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
@@ -6220,7 +6275,7 @@ void mrbbc_getiv_ic_give_i(MV *dst, const MV *self, int sym, void *cell) {
   IvarIC *ic = cell;
   MV *v = NULL;
   if (symtab_sorted == NULL && symtab != NULL && sym < symtab_n) {
-    mrbbc_getiv_ic_give(dst, self, symtab[sym], cell);
+    mrbbc_getiv_ic_give(dst, self, sym_at(sym), cell);
     return;
   }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self)) {
@@ -6240,7 +6295,7 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
   IvarIC *ic = cell;
   MV *v;
   if (symtab_sorted == NULL && symtab != NULL && sym < symtab_n) {
-    mrbbc_setiv_ic(self, symtab[sym], val, cell);
+    mrbbc_setiv_ic(self, sym_at(sym), val, cell);
     return;
   }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
@@ -6248,7 +6303,7 @@ void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *val, void *cell) {
     return;
   }
   check_mutable(self);
-  ivar_set(self, symtab != NULL && sym < symtab_n ? symtab[sym] : NULL, sym_static_id(sym), val);
+  ivar_set(self, symtab != NULL && sym < symtab_n ? sym_at(sym) : NULL, sym_static_id(sym), val);
   if ((v = ivar_ref_i(self, sym)) != NULL) ivar_ic_fill(ic, self, v);
 }
 
@@ -6258,7 +6313,7 @@ void mrbbc_setiv_flt_i(const MV *self, int sym, double d, void *cell) {
   MV *v;
   MV nil = nil_value();
   if (symtab_sorted == NULL && symtab != NULL && sym < symtab_n) {
-    mrbbc_setiv_flt(self, symtab[sym], d, cell);
+    mrbbc_setiv_flt(self, sym_at(sym), d, cell);
     return;
   }
   if (ic->epoch == (long)ivar_epoch && same_value(&ic->self, self) && !HDR(ptr_of(self))->frozen) {
@@ -6458,7 +6513,7 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *val) { ivar_set(sel
 void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
   MV *v;
   if (symtab_sorted == NULL && symtab != NULL && name < symtab_n) {
-    mrbbc_getiv(dst, self, symtab[name]);
+    mrbbc_getiv(dst, self, sym_at(name));
     return;
   }
   if (tag_of(self) == MRBBC_CLS && (symtab == NULL || name >= symtab_n)) {
@@ -6476,7 +6531,7 @@ void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
   rc_fput(dst, v != NULL ? *ivar_val(v) : nil_value());
 }
 void mrbbc_setiv_i(const MV *self, int name, const MV *v) {
-  ivar_set(self, symtab != NULL && name < symtab_n ? symtab[name] : NULL,
+  ivar_set(self, symtab != NULL && name < symtab_n ? sym_at(name) : NULL,
            (symtab_sorted != NULL || symtab == NULL || name >= symtab_n) ? sym_static_id(name) : -1, v);
 }
 #endif
@@ -15599,7 +15654,7 @@ int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, lo
     find_sym_override = SYM_STATIC_BASE + sym;
     return mrbbc_find_shared(finder, self, recv, NULL, argc, kw);
   }
-  return mrbbc_find_shared(finder, self, recv, symtab[sym], argc, kw);
+  return mrbbc_find_shared(finder, self, recv, sym_at(sym), argc, kw);
 #else
   (void)finder; (void)self; (void)recv; (void)sym; (void)argc; (void)kw;
   return -1;
@@ -15612,7 +15667,7 @@ int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw) {
     find_sym_override = SYM_STATIC_BASE + sym;
     return mrbbc_find_any(self, NULL, argc, kw);
   }
-  return mrbbc_find_any(self, symtab[sym], argc, kw);
+  return mrbbc_find_any(self, sym_at(sym), argc, kw);
 #else
   (void)self; (void)sym; (void)argc; (void)kw;
   return -1;
@@ -15625,7 +15680,7 @@ int mrbbc_find_send_self_i(const MV *self, const MV *recv, int sym, long argc, l
     find_sym_override = SYM_STATIC_BASE + sym;
     return mrbbc_find_send_self(self, recv, NULL, argc, kw);
   }
-  return mrbbc_find_send_self(self, recv, symtab[sym], argc, kw);
+  return mrbbc_find_send_self(self, recv, sym_at(sym), argc, kw);
 #else
   (void)self; (void)recv; (void)sym; (void)argc; (void)kw;
   return -1;
@@ -15638,7 +15693,7 @@ int mrbbc_find_ic_i(int finder, const MV *recv, int sym, long argc, long kw, voi
     find_sym_override = SYM_STATIC_BASE + sym;
     return mrbbc_find_ic(finder, recv, NULL, argc, kw, cell);
   }
-  return mrbbc_find_ic(finder, recv, symtab[sym], argc, kw, cell);
+  return mrbbc_find_ic(finder, recv, sym_at(sym), argc, kw, cell);
 #else
   (void)finder; (void)recv; (void)sym; (void)argc; (void)kw; (void)cell;
   return -1;
@@ -15651,7 +15706,7 @@ int mrbbc_find_ic_self_i(const MV *self, const MV *recv, int sym, long argc, lon
     find_sym_override = SYM_STATIC_BASE + sym;
     return mrbbc_find_ic_self(self, recv, NULL, argc, kw, cell);
   }
-  return mrbbc_find_ic_self(self, recv, symtab[sym], argc, kw, cell);
+  return mrbbc_find_ic_self(self, recv, sym_at(sym), argc, kw, cell);
 #else
   (void)self; (void)recv; (void)sym; (void)argc; (void)kw; (void)cell;
   return -1;
@@ -15660,7 +15715,7 @@ int mrbbc_find_ic_self_i(const MV *self, const MV *recv, int sym, long argc, lon
 
 void mrbbc_no_method_i(const MV *recv, int sym) {
 #if !MRBBC_NO_SYMTAB
-  no_method(sym >= 0 && symtab != NULL && sym < symtab_n ? symtab[sym] : sym_placeholder, recv);
+  no_method(sym >= 0 && symtab != NULL && sym < symtab_n ? sym_at(sym) : sym_placeholder, recv);
 #else
   (void)sym;
   no_method("<sym>", recv);
@@ -15669,7 +15724,7 @@ void mrbbc_no_method_i(const MV *recv, int sym) {
 
 void mrbbc_send_fail_i(const MV *recv, int sym, int pub) {
 #if !MRBBC_NO_SYMTAB
-  mrbbc_send_fail(recv, symtab != NULL && sym < symtab_n ? symtab[sym] : sym_placeholder, pub);
+  mrbbc_send_fail(recv, symtab != NULL && sym < symtab_n ? sym_at(sym) : sym_placeholder, pub);
 #else
   (void)sym;
   mrbbc_send_fail(recv, "<sym>", pub);
@@ -28975,7 +29030,7 @@ static void sinit_fill(SInitCell *cell, MClass *c, long n, const char *const *ta
         if (by_id) {
 #if !MRBBC_NO_SYMTAB
           long si = strtol(end, &end, 10);
-          cell->sym[i] = (symtab_sorted == NULL && symtab != NULL && si < symtab_n) ? intern(symtab[si]) : sym_static_id(si);
+          cell->sym[i] = (symtab_sorted == NULL && symtab != NULL && si < symtab_n) ? intern(sym_at(si)) : sym_static_id(si);
 #else
           (void)strtol(end, &end, 10);
           cell->sym[i] = -1;

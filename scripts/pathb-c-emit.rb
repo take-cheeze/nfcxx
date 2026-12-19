@@ -361,7 +361,14 @@ class CEmit
       next unless @data_used[g[1].to_s] && (address_table?(g) || record?(g))
       g[6][1, g[6].length - 1].each { |it| @data_used[it[3].name] = true if it[0] == "addr" }
     end
-    datas.each { |d| o << emit_data(d) if @data_used[d[1].to_s] }
+    @tails = symblob_tails(datas)
+    @aliases = []
+    datas.each do |d|
+      next unless @data_used[d[1].to_s]
+      text = emit_data(d)
+      o << text if text
+    end
+    o.concat(tail_aliases(@aliases))
     globals.each { |g| o << emit_global(g) if @data_used[g[1].to_s] }
     o << ""
     fns.each { |f| o << prototype(f[1].to_s) + ";" }
@@ -374,6 +381,32 @@ class CEmit
     out = ""
     s.each_byte { |c| out << ((c >= 32 && c < 127 && c != 42 && c != 47) ? c.chr : "_") }
     out
+  end
+
+  # The symbol table's blob (mrbbc_symblob, mrbbc_lower --sym-ids) as each string it ends with => its offset there, so a
+  # literal of one of its names is an address in it and not a second copy.
+  def symblob_tails(datas)
+    d = datas.find { |f| f[1].to_s == "mrbbc_symblob" }
+    tails = {}
+    return tails unless d && @data_used[d[1].to_s]
+    pos = 0
+    d[3][1].bytes.pack("C*").each_line("\0") do |name|
+      (0...name.bytesize).each { |k| tails[name.byteslice(k, name.bytesize - k)] ||= pos + k }
+      pos += name.bytesize
+    end
+    tails
+  end
+
+  # A name in the blob as a symbol of its own: as a plain `blob + offset` the compiler adds each offset to the blob's
+  # address in code, which is larger than loading the name's own address. Without ELF's `.set` it is the sum.
+  def tail_aliases(aliases)
+    return [] if aliases.empty?
+    blob = @data["mrbbc_symblob"]
+    ["#if defined(__ELF__) && defined(__GNUC__)",
+     *aliases.map { |n, at| "extern __attribute__((visibility(\"hidden\"))) const char #{n}[]; __asm__(\".set #{n}, #{blob} + #{at}\");" },
+     "#else",
+     *aliases.map { |n, at| "#define #{n} (#{blob} + #{at})" },
+     "#endif"]
   end
 
   def emit_data(d)
@@ -408,6 +441,10 @@ class CEmit
       end
     end
     lit << cur + "\"" if count > 0 || lit.empty?
+    if bytes[-1] == 0 && bytes.count(0) == 1 && d[1].to_s != "mrbbc_symblob" && (at = @tails[bytes.pack("C*")])
+      @aliases << [@data[d[1].to_s], at]
+      return nil
+    end
     # A NUL-terminated item with no other NUL is a string literal: the compiler and the linker merge equal ones, and one
     # that ends another, across the module and the program's other objects.
     if bytes[-1] == 0 && bytes.count(0) == 1
@@ -416,7 +453,9 @@ class CEmit
     end
     # the array's last byte is the compiler's own NUL when the literal leaves its trailing \000 out
     lit[-1] = lit[-1].sub(/\\000"\z/, "\"") if bytes[-1] == 0
-    "static const char #{@data[d[1].to_s]}[#{n}] = #{lit.join("\n  ")};"
+    # (the symbol blob is named in tail_aliases' assembly; its section keeps the data item's name, which the Wio places by)
+    label = d[1].to_s == "mrbbc_symblob" ? " __attribute__((used))" : ""
+    "static const char #{@data[d[1].to_s]}[#{n}]#{label} = #{lit.join("\n  ")};"
   end
 
   # A static global of the module that starts zeroed (the lowering's inline-cache cells):

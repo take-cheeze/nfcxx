@@ -849,6 +849,8 @@ void mrbbc_sym(MV *dst, const char *name);
  * symbols, every name is interned at run time). The head is the indexes a two-byte Thumb instruction can load. */
 #define MRBBC_SYMTAB_HEAD 256
 void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted);
+/* The two runs as one blob of names and a 16-bit offset for each of the n indexes (mrb_lower.cpp's pack_names). */
+void mrbbc_symtab_init_blob(const char *names, const unsigned char *offs, long n, long split, long high);
 void mrbbc_symtab_extra(long total);
 /* the module's static names (sorted), handed over before its other code runs; see mrbbc_find_dyn */
 void mrbbc_static_names_init(const char *const *names, long n);
