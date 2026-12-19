@@ -10253,12 +10253,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // class_eval, module_eval and instance_eval of a String (mrbbc_eval_string): a closed world has no eval, so the call raises
   // NotImplementedError when it runs (a program's paths that never run it, as Discourse's profiler patches, still compile)
   // Math.sqrt(x), log2(x) and the other one-argument functions of Math (mrbbc_math1, which checks the receiver is Math)
-  const bool math1 = !has_blk && n == 1 && k == 0 && !dispatch &&
+  // (also when the program defines a method of the name, a BigDecimal#sqrt: the builtin below runs for a receiver that has none)
+  const bool math1 = !has_blk && n == 1 && k == 0 &&
       (name == "sqrt" || name == "cbrt" || name == "exp" || name == "log" || name == "log2" || name == "log10" || name == "sin" ||
        name == "cos" || name == "tan" || name == "asin" || name == "acos" || name == "atan" || name == "sinh" || name == "cosh" ||
        name == "tanh");
   // Math.atan2(y, x) and Math.hypot(x, y) (mrbbc_math2)
-  const bool math2 = !has_blk && n == 2 && k == 0 && !dispatch && (name == "atan2" || name == "hypot");
+  const bool math2 = !has_blk && n == 2 && k == 0 && (name == "atan2" || name == "hypot");
   // (class_eval(source, file, line) too: the source is the first argument)
   // autoload(name, path) and autoload?(name) on any receiver: nil in a closed program (see the chain's autoload_noop branch)
   const bool autoload_noop = !has_blk && k == 0 && n != 15 && ((name == "autoload" && n == 2) || (name == "autoload?" && n <= 2));

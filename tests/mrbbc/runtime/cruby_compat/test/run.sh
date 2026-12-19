@@ -66,25 +66,43 @@ run_one() {
   printf "require 'mkmf'\n\$CFLAGS << ' -I%s %s'\n\$CPPFLAGS << ' -I%s'\n%s\n\$LIBS << ' %s'\ncreate_makefile('%s')\n" "$(cd "$ext" && pwd)" "${xflags[*]}" "$(cd "$ext" && pwd)" "$cxxlib" "${xlibs[*]}" "$init" > "$w/cruby/extconf.rb"
   # a gem's extconf.h (mkmf's create_header: its configuration results, here the -D flags) is generated for both sides
   write_extconf "$w/cruby" "${xflags[@]}"
-  (cd "$w/cruby" && "$cruby" extconf.rb >/dev/null && make >/dev/null 2>"$w/cruby/make.log") || { cat "$w/cruby/make.log" >&2; failed=1; return 0; }
+  # a test with a `system` file runs the CRuby side on the system's own copy of the extension (digest: its Init functions are
+  # several extensions, digest, digest/md5, ...; the expected output is what CRuby's own gives)
+  if [ ! -f "$(dirname "$app")/system" ]; then
+    (cd "$w/cruby" && "$cruby" extconf.rb >/dev/null && make >/dev/null 2>"$w/cruby/make.log") || { cat "$w/cruby/make.log" >&2; failed=1; return 0; }
+  fi
   # a test's lib/ directory (its stubs of the gem's Ruby files, empty; the layer's require is a no-op) is on CRuby's path only
   local incs=(-I"$w/cruby")
   [ -d "$(dirname "$app")/lib" ] && incs+=(-I"$(dirname "$app")/lib")
+  # a test with an `inline` file (one path a line, relative to the gem's root) runs the gem's own Ruby part: CRuby loads it from the
+  # gem's lib, the lowered program has those files before its app.rb (their `require` of the extension's feature loads it)
+  local inline=$(dirname "$app")/inline gemroot=$ext/../.. inl_files=()
+  if [ -f "$inline" ]; then
+    while read -r f; do [ -n "$f" ] && inl_files+=("$gemroot/$f"); done < "$inline"
+    incs+=(-I"$gemroot/lib")
+  fi
   # the extension is loaded by the program's own require (feature NAME) when the test's app.rb does so, else before the program
   local preload=(-r"$init")
-  grep -q "^require '$init'" "$app" && preload=()
+  grep -Eq "^require '$init(\.so)?'" "$app" "${inl_files[@]}" && preload=()
   "$cruby" "${incs[@]}" "${preload[@]}" "$app" > "$w/expected.txt" 2>&1 || true
   # mrbbc: the program lowered with the extension's method names as native ones, the extension built against the layer
   natives=$(ruby "$cx/gen_names.rb" "${files[@]}" | paste -sd, -)
+  # a test's `natives` file: more names the lowering takes as dynamic sends (a gem's Ruby part calls a method of a Ruby
+  # implementation that is not this one, in a branch that never runs here: bigdecimal.rb's JRuby `to_java.move_point_right`)
+  [ -f "$(dirname "$app")/natives" ] && natives=$natives,$(paste -sd, "$(dirname "$app")/natives")
   # the dispatcher of the extension's calls by name (gen_send.rb) goes before the program
   $ruby_cmd "$cx/gen_send.rb" bc2cpp/tools/mrbc_rb/bin/mrbc_rb build/mrbbc/mrbbc_lower "$w/mrbbc" "${files[@]}" > "$w/mrbbc/program.rb"
+  [ ${#inl_files[@]} -gt 0 ] && cat "${inl_files[@]}" >> "$w/mrbbc/program.rb"
   cat "$app" >> "$w/mrbbc/program.rb"
   BC2CPP_MRBBC_NATIVE=$natives OUT_DIR=$w/mrbbc OUT_SYMBOL=app $ruby_cmd bc2cpp/tools/bc2cpp/bc2cpp.rb --mrbbc-value=8 "$w/mrbbc/program.rb" > "$w/mrbbc/app.ir"
   $ruby_cmd scripts/pathb-qbe-emit.rb "$w/mrbbc/app.ir" > "$w/mrbbc/app.ssa"
   build/qbe/qbe "$w/mrbbc/app.ssa" > "$w/mrbbc/app.s"
   cc -c -x assembler "$w/mrbbc/app.s" -o "$w/mrbbc/app.o"
   local objs=() link=cc
-  write_extconf "$w/mrbbc" "${xflags[@]}"
+  # a flag with a quoted string value is written \"..\" for mkmf's Makefile (the shell takes the backslashes out there); the compiler is run
+  # with no shell: -DSYSCONFDIR=\"/etc\" is -DSYSCONFDIR="/etc" for it
+  local lflags=("${xflags[@]//\\\"/\"}")
+  write_extconf "$w/mrbbc" "${lflags[@]}"
   for c in "${files[@]}"; do
     # the extension's own warnings go to a log (shown when the compile fails); an undeclared function is an error: it is an
     # API the layer lacks (-w would hide it)
@@ -92,17 +110,21 @@ run_one() {
       *.cc|*.cpp)
         # a C++ source (unf_ext) is compiled by the C++ compiler and the program is linked by it (libstdc++)
         link=c++
-        c++ -std=gnu++17 -O1 "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -I"$w/mrbbc" -c "$c" \
+        c++ -std=gnu++17 -O1 "${cflags[@]}" "${lflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -I"$w/mrbbc" -c "$c" \
           -o "$w/mrbbc/$(basename "$c" | sed 's/\.[^.]*$//').o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; } ;;
       *)
-        cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${xflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -I"$w/mrbbc" -c "$c" \
+        cc -std=gnu11 -O1 -Werror=implicit-function-declaration "${cflags[@]}" "${lflags[@]}" -I"$cx" -I"$onig_inc" -I"$ext" -I"$w/mrbbc" -c "$c" \
           -o "$w/mrbbc/$(basename "$c" .c).o" 2>>"$w/mrbbc/cc.log" || { cat "$w/mrbbc/cc.log" >&2; failed=1; return 0; } ;;
     esac
     objs+=("$w/mrbbc/$(basename "$c" | sed 's/\.[^.]*$//').o")
   done
   # the program's own require of the feature loads it (CX_FEATURES) when its app.rb requires it, else Init runs before the program
-  local driver_def=("-DCX_INITS=X($init)")
-  grep -q "^require '$init'" "$app" && driver_def=("-DCX_INITS=" "-DCX_FEATURES=X($init)")
+  local driver_def=("-DCX_INITS=X($init)") fmap=""
+  # a test's `features` file: lines "FEATURE INIT", the extensions of the other features the program requires (digest/md5 ...)
+  if [ -f "$(dirname "$app")/features" ]; then
+    while read -r ft fi; do [ -n "$ft" ] && fmap="$fmap XA(\"$ft\", $fi)"; done < "$(dirname "$app")/features"
+  fi
+  grep -Eq "^require '$init(\.so)?'" "$app" "${inl_files[@]}" && driver_def=("-DCX_INITS=" "-DCX_FEATURES=X($init)" "-DCX_FEATURE_MAP=$fmap")
   cc -std=gnu11 -O1 -Wall -Werror "${cflags[@]}" "${driver_def[@]}" -I"$cx" -c "$cx/driver.c" -o "$w/mrbbc/driver.o"
   $link "$w/mrbbc/driver.o" "$w/mrbbc/app.o" "${objs[@]}" "$work/cruby_rt.o" "$work/mrbrt.o" "$onig_lib" -lm "${xlibs[@]}" -o "$w/mrbbc/app"
   "$w/mrbbc/app" > "$w/out.txt" 2>&1 || true

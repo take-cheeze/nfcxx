@@ -607,27 +607,29 @@ inherit bundler's `RUBYOPT` and fail to find the gems) gives 846 files (863 load
   `::Kernel.dup` with `class_eval { alias __raise__ raise; undef_method ... }` and `include kernel`.
 - **Lowering refusals met:** none blocked the boot after the lenient change (the first failure was the SETCONST-in-`class <<`
   one above, which is another agent's lowering gap); the refusals stay run-time NotImplementedErrors.
-- **Native extensions the list drops, and what the boot needs of each** (the runtime has no gem named for them unless noted):
+- **Native extensions the list drops, and what the boot needs of each.** The boot run under CRuby (boot_ar4.rb, gems of the
+  list) loads these `.so` files; `ruby scripts/mrbbc-gem-sources.rb ENTRY --gem-home DIR --report --cx-exts FILE` names the
+  ones a closed program gets from the CRuby layer (`scripts/mrbbc-cx-ext.rb`: the real C extension, unmodified, through
+  `tests/mrbbc/runtime/cruby_compat`, built by `mrbbc-cx-ext.rb --build date,bigdecimal,digest,etc,zlib,strscan PROGRAM -o OUT`).
+  The load-time uses were found with a `TracePoint` over the boot (calls on the extension's constants made from outside it) and
+  `$LOADED_FEATURES` hooks (who requires each `.so`).
 
-| Extension | Runtime today | AR boot needs | Missing |
-| --- | --- | --- | --- |
-| `pathname.so` | `Pathname` in mrbrt.c | `Pathname` in rails/activesupport requires | not reached yet |
-| `date_core.so` | none | `Date`, `DateTime` (35 AR/AM/AS files name them: type casting, `Date.today`, `Time#to_date`) | all of Date / DateTime (large) |
-| `bigdecimal.so` | none | `BigDecimal` (13 files: decimal type, `to_d`, number helpers) | all (large); `require 'bigdecimal'` gem list |
-| `strscan.so` | none | no AR/AS file names it (a Rails dependency of `erb`/`rexml` only) | not needed |
-| `json/ext` parser, generator | `JSON` in mrbrt.c (mruby-json) | `JSON.generate`, `to_json`, `JSON.parse` (27 files) | check `JSON::State`, `JSON::ParserError`, `generate` options |
-| `digest.so` | none | `Digest::MD5/SHA1/SHA256.hexdigest`, `Digest::UUID` (15 files: cache keys, `ActiveSupport::Digest`, migrations) | MD5/SHA1/SHA256 (small: hexdigest, base64digest, new/update) |
-| `securerandom` | `SecureRandom` builtin | `SecureRandom.hex/uuid/base58` | provided |
-| `zlib.so` | none | `Zlib.crc32`, `Zlib::Deflate`/`Inflate` (9 files: marshal compression in cache, `crc32` in index names) | `crc32` is small, deflate/inflate large |
-| `openssl.so` | none | `OpenSSL::Digest`, `OpenSSL::HMAC`, `OpenSSL::Cipher` (12 files: `MessageEncryptor`, `KeyGenerator`, encrypted attributes) | all; load-time use is in `ActiveSupport::MessageEncryptor` constants |
-| `socket.so`, `io/nonblock.so` | `Socket` name only | one file each (`Socket.gethostname` in logging) | `gethostname` |
-| `etc.so` | none | `Etc.nprocessors` (concurrent-ruby) | small |
-| `stringio.so` | `StringIO` in mrbrt.c | `StringIO` (4 files) | check |
-| `psych.so` | none | `YAML.load`/`dump` (18 files: serialized columns, fixtures) | not reached at boot |
-| `cgi/escape.so`, `erb/escape.so` | none | `CGI.escapeHTML`, `ERB::Util.html_escape` (`ActiveSupport::Multibyte`, SafeBuffer) | small (escape tables) |
+| Extension | What the AR boot does with it at load time | Status |
+| --- | --- | --- |
+| `date_core.so` | `require 'date'` (time.rb); AS reopens `Date`/`DateTime` in class bodies: `alias_method` of `to_s`, `<=>`, `inspect`, `include DateAndTime::...`, 40 method definitions (`core_ext/date/*`, `date_time/*`); `class DateTimeWithOffset < DateTime` (tzinfo) | **works**: date 3.6.0's `date_core.c`, unmodified, with the gem's own `date.rb` compiled in; test `cruby_compat/test/date_rb` (`Date.new`, `strftime`, `iso8601`, `parse`, `strptime`, arithmetic, `DateTime`, `sort`, `min`, ranges) matches CRuby. Linked by `mrbbc-cx-ext.rb --build date`: about +316 KB of text, +10 s of build |
+| `bigdecimal.so` | `require 'bigdecimal'` and `bigdecimal/util` (json.rb:5, big_decimal/conversions.rb:4); `class BigDecimal` body of AS `core_ext/object/json.rb:124` and `numeric.rb:5` (`BigDecimal.include ...`); bigdecimal.rb's `class Integer < Numeric`, `Float`, `Rational`, `Complex` (util.rb) | **works**: bigdecimal 4.1.4 (the boot's gem version), its `bigdecimal.rb` and `util.rb` compiled in; test `bigdecimal_rb` (`BigDecimal()`, arithmetic, `round` modes, `to_s('F')`, `to_d`, `sqrt`, `**`) matches CRuby. `BigMath.log` and `exp` call `Math.lgamma`, which the runtime lacks (not done; they also needed endless `bsearch`, added). +324 KB text |
+| `digest.so`, `digest/md5`, `sha1`, `sha2`, `rmd160` | `require 'digest'` (rubygems: loaded before the boot's own code); `Digest::UUID` module body (`core_ext/digest/uuid.rb`) names `Digest`; no hash is computed at load | **works**: digest 3.2.1 (digest.c and its own MD5, SHA1, SHA2, RMD160 code, no OpenSSL), the gem's `digest.rb` and `sha2.rb` compiled in, `Digest::MD5` etc. by `const_missing` -> `require 'digest/md5'` -> `Init_md5`; test `digest` matches CRuby's own digest (hexdigest, base64digest, incremental update, `dup`, `SHA2`). +90 KB |
+| `zlib.so` | `require 'zlib'` (active_record.rb:33); no call at load | **works**: zlib 3.2.1 against the system libz; test `zlib` (`crc32`, `adler32`, `Deflate`, `Inflate`, `gzip`, `gunzip`, streaming) matches CRuby. GzipReader/Writer on IO objects and encoding options raise NotImplementedError (the layer has no real IO value or transcoder). +68 KB and `-lz` |
+| `etc.so` | `Etc.nprocessors` (concurrent-ruby's `processor_counter.rb:1`, called at load for `Concurrent.processor_count`), `Etc.systmpdir` (tmpdir.rb:14) | **works**: etc 1.4.6; test `etc` matches CRuby (`nprocessors`, `systmpdir`, `uname`, `getpwuid`, `getgrgid`, `sysconf`, `confstr`). The `IO#pathconf` it defines on `rb_cIO` is skipped (no IO class value). ~0 KB |
+| `strscan.so` | `require 'strscan'` (tzinfo's `posix_time_zone_parser.rb:4`); no use at load | **works** (layer test `strscan`): `mrbbc-cx-ext.rb --build strscan`; the AR boot needs it only for POSIX TZ strings |
+| `pathname.so`, `stringio.so`, `monitor.so`, json `parser.so` and `generator.so`, `enumerator.so`, `fiber.so`, `rational.so`, `complex.so`, `enc/*` | `Pathname` in json.rb:8, `StringIO` (psych), `Monitor`; JSON in `decoding.rb:5` | runtime builtins (`Pathname`, `StringIO`, `Monitor`, mruby-json, core): nothing to link |
+| `cgi/escape.so`, `erb/escape.so` | `ERB::Util.html_escape` and `CGI.escapeHTML` are defined at load by `erb/util.rb` and `cgi/util.rb`, which keep a Ruby fallback when the extension is missing | not needed (the layer tests `cgi_escape` and `erb_escape` run the C ones: they could replace the fallback for speed) |
+| `psych.so` (+ libyaml) | `require 'yaml'` (active_record.rb:32) loads 35 files of psych's Ruby part, which require `psych.so` first and then name its classes (`Psych::Parser`, `Psych::Emitter`, `Psych::Handler`, `Psych::LIBYAML_VERSION`); calls at load: `Psych.add_builtin_type` (`ordered_hash.rb:5`), `Psych.load_tags` and `dump_tags` (`time_with_zone.rb:612`, `active_record.rb:633-636`), `Psych.respond_to?` (`coders/yaml_column.rb:8`); no document is parsed or dumped at load | **not done, classified**. Stub: the C-defined classes `Psych::Parser` (with `Mark`, the encoding constants), `Psych::Emitter < Psych::Handler`, `Psych::Visitors::ToRuby/YAMLTree` bases and `LIBYAML_VERSION`, in a prelude, with `parse`/`start_stream` raising `NotImplementedError`: enough for the load. A production Discourse needs real YAML (site settings, locale files at boot: `YAML.load_file`, fixtures); the layer route is open (psych 5's `ext/psych`, five C files, against the system libyaml: `/usr/include/yaml.h` is present here), not tried |
+| `openssl.so` | `require 'openssl'` (active_support/digest.rb:3) loads openssl's 12 Ruby files (`openssl/ssl.rb` requires `io/nonblock`, `socket`); the only load-time constant read is `OpenSSL::Cipher::CipherError` (`message_encryptor.rb:116`, a class-body constant); `OpenSSL::Digest::SHA256` etc. are read inside methods (`schema_statements.rb:1650`: index-name hashing, `key_generator.rb`, `digest/uuid.rb`) | **not done, classified**. Stub: `OpenSSL::OpenSSLError`, `OpenSSL::Cipher::CipherError`, `OpenSSL::Cipher.new` raising NotImplementedError. The digest and HMAC part (`OpenSSL::Digest::MD5/SHA1/SHA256`, `OpenSSL::HMAC`, `OpenSSL::PKCS5.pbkdf2_hmac`, `fixed_length_secure_compare`) is a thin Ruby layer over the working `digest` extension (about 80 lines), which covers AR's index names, `KeyGenerator` and `MessageVerifier`; `OpenSSL::Cipher` (AES-256-GCM: `MessageEncryptor`, `ActiveRecord::Encryption`, `cookies.encrypted`) and TLS need libcrypto (the real `openssl.so` through the layer is a large job) |
+| `socket.so`, `io/nonblock.so` | `require 'socket'` (ipaddr.rb:19, which AS's `object/json.rb:6` requires): ipaddr's class body reads `Socket::AF_INET`, `AF_INET6` constants | not done: stub the two constants; `Socket.gethostname` (logging) one function; `IO#nonblock=` is only called by openssl/ssl.rb at run time |
 
-The run counts are of files in the 846 that name each constant (`grep -w`), a bound on what a load touches: only the files that
-call them at load time stop the boot, and none has yet. Nothing of the table is implemented: the boot has not stopped on one.
+Nothing else of the 846 files that name these constants calls them at load time; the boot has not yet run to the end (it stops at the
+class_eval family and `BasicObject`, above), so a call this trace missed may still appear then.
 
 # force every pending autoload: a closed program has no autoload, its files must all be in the list
 seen = {}

@@ -205,6 +205,28 @@ CRuby says "for an instance of BigDecimal"). And one divergence not yet explaine
 iteration) gives different digits on the two sides for any precision (sqrt(2, 10) also differs); the arithmetic under it
 (bignum multiply, divide, shift) matches. A program loads an extension with its own `require` (`CX_FEATURES`); see the README.
 
+#### Native extensions of a closed program (`scripts/mrbbc-cx-ext.rb`)
+
+A closed program's source list leaves a `.so` out (`scripts/mrbbc-gem-sources.rb`; `--report` says, for each, whether an extension
+of the layer provides it, and `--cx-exts FILE` writes their names). `scripts/mrbbc-cx-ext.rb` is the build option that links those
+extensions: `--build date,bigdecimal,digest,etc,zlib,strscan PROGRAM.rb -o OUT` fetches the pinned gems (`cruby_compat/test/gems.txt`),
+compiles their C sources unmodified against the layer, puts the dispatcher of their calls (`gen_send.rb`) and the gems' Ruby parts
+before the program (date's `lib/date.rb`, bigdecimal's `lib/bigdecimal.rb` and `util.rb`, digest's `digest.rb`, `sha2.rb`), lowers it
+with the extensions' method names as natives, and links the driver whose feature table loads each Init at the program's `require` of
+its feature (`require 'date_core'`, `'bigdecimal.so'`, `'digest/md5'` -> `Init_md5`; `CX_FEATURE_MAP` names a feature that is not the
+Init's name). `tests/bc2cpp/mrbbc_cx_ext.rb` builds one program with all six and compares it with CRuby. The layer's own tests
+(`date_rb`, `bigdecimal_rb`, `digest`, `etc`, `zlib` of `test/run.sh`) take the same route one extension at a time; a test directory may hold
+`inline` (the gem's Ruby files to put before the app, relative to the gem root), `natives` (more dynamic-send names: a gem's Ruby part
+calls `to_java` in a JRuby-only branch), `features` (`FEATURE INIT` lines for the extension's other features) and `system` (the CRuby
+side runs the system's own copy: digest's Init functions are several extensions).
+Cost (a program that prints one line, `-O1`, the runtime and the layer included: about 3.5 MB; build wall time 19 s, mostly the runtime's
+compile): date +316 KB of text and +10 s, bigdecimal +324 KB and +10 s, digest +90 KB, zlib +68 KB (and `-lz`), etc and strscan about 0. All six
+together: 4.2 MB.
+What the layer adds for these: `rb_cIO`'s methods and `rb_obj_is_kind_of(x, rb_cIO)` are no-ops (the host classes are nil), hidden
+instance variables of an extension (`rb_ivar_defined(klass, "metadata")`, digest's), `rb_time_new`, mutexes that never contend, stubs of
+the transcoding API (`rb_econv_*`, which raise NotImplementedError), and `rb_uid_t`/`rb_gid_t`. Not done: Psych and OpenSSL (the audit
+note classifies them); `BigMath.log` and `exp` (they call `Math.lgamma`, which the runtime does not have).
+
 ### mrbgem layers
 
 The runtime implements the builtins of every mrbgem of mruby it covers, but a real mruby build has only the gems of its

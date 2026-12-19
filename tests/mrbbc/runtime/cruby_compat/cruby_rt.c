@@ -1082,7 +1082,10 @@ VALUE rb_singleton_class(VALUE obj) {
 }
 static void cx_def(VALUE target, int singleton, const char *name, VALUE (*fn)(void), int arity, int kind, const char *ivar) {
   long min = arity < 0 ? 0 : arity, max = arity < 0 ? -1 : arity;
-  VALUE att = cx_attached(target);
+  VALUE att;
+  /* the host classes (rb_cIO, rb_cFile ...) are nil here: a method defined on one (etc's IO#pathconf) has no class to take it */
+  if (NIL_P(target)) return;
+  att = cx_attached(target);
   if (att != Qundef) {
     if (singleton) rb_raise(rb_eNotImpError, "a singleton method of a singleton class is not supported");
     target = att;
@@ -1198,9 +1201,11 @@ VALUE rb_path2class(const char *path) {
   if (tag(val(dst)) != MRBBC_CLS) rb_raise(rb_eTypeError, "%s does not refer to class/module", path);
   return val(dst);
 }
-VALUE rb_mutex_new(void) { return rb_class_new_instance(0, NULL, rb_path2class("Thread::Mutex")); }
-VALUE rb_mutex_lock(VALUE mutex) { return rb_funcall(mutex, rb_intern("lock"), 0); }
-VALUE rb_mutex_unlock(VALUE mutex) { return rb_funcall(mutex, rb_intern("unlock"), 0); }
+/* the runtime has one thread, which holds the GVL: a mutex is an Object that is never contended (the runtime has no Thread::Mutex
+ * value to ask: a closed program may define one of its own, or none) */
+VALUE rb_mutex_new(void) { return rb_class_new_instance(0, NULL, rb_cObject); }
+VALUE rb_mutex_lock(VALUE mutex) { return mutex; }
+VALUE rb_mutex_unlock(VALUE mutex) { return mutex; }
 /* the body runs with the lock held, and the unlock is the ensure: an unwind out of func unlocks too, as under CRuby */
 VALUE rb_mutex_synchronize(VALUE mutex, VALUE (*func)(VALUE), VALUE arg) {
   rb_mutex_lock(mutex);
@@ -1296,6 +1301,7 @@ const char *rb_obj_classname(VALUE obj) {
 }
 VALUE rb_obj_is_kind_of(VALUE obj, VALUE klass) {
   MV dst, o = mv(obj), k = mv(klass);
+  if (NIL_P(klass)) return Qfalse;  /* a host class the layer has no value for (rb_cIO, rb_cFile): nothing is an instance of it */
   mrbbc_reflect(&dst, &o, &k, MRBBC_R_IS_A);
   return val(dst);
 }
@@ -1475,6 +1481,9 @@ struct timespec rb_time_timespec(VALUE time) {
   ts.tv_nsec = (long)NUM2LONG(rb_funcall(time, rb_intern("nsec"), 0));
   return ts;
 }
+VALUE rb_time_new(time_t sec, long usec) {
+  return rb_funcall(rb_cTime, rb_intern("at"), 2, LONG2NUM((long)sec), LONG2NUM(usec));
+}
 VALUE rb_time_nano_new(time_t sec, long nsec) {
   (void)sec; (void)nsec;
   rb_raise(rb_eNotImpError, "Time.at with nanoseconds is not in the C API of the mrbbc runtime");
@@ -1501,10 +1510,9 @@ VALUE rb_complex_new(VALUE real, VALUE imag) {
   rb_raise(rb_eNotImpError, "rb_complex_new is not in the mrbbc runtime");
 }
 VALUE rb_ivar_defined(VALUE obj, ID id) {
-  MV dst, self = mv(obj), name = mv(rb_id2sym(id)), nil;
-  mrbbc_set_nil(&nil);
-  mrbbc_ivar_dyn(&dst, &self, &name, &nil, MRBBC_IVAR_DEFINED);
-  return val(dst);
+  MV self = mv(obj);
+  /* by the stored name: an extension's hidden variable has no @ (digest's "metadata"), which instance_variable_defined? refuses */
+  return mrbbc_ivar_defined(&self, cx_persist(rb_id2name(id))) ? Qtrue : Qfalse;
 }
 
 /* ---- calls ---- */
@@ -3877,4 +3885,46 @@ void st_free_table(st_table *t) {
   st_clear(t);
   free(t->bins);
   free(t);
+}
+
+/* ---- what zlib's GzipFile names of the IO and transcoding API (the layer has no real IO objects or converters) ---- */
+VALUE rb_str_locktmp(VALUE str) { return str; }    /* a single thread: nothing else can touch the String while it is locked */
+VALUE rb_str_unlocktmp(VALUE str) { return str; }
+VALUE rb_lastline_set(VALUE val) { return val; }   /* $_ is not kept */
+VALUE rb_io_addstr(VALUE io, VALUE str) {
+  rb_funcall(io, rb_intern("<<"), 1, str);
+  return io;
+}
+VALUE rb_io_printf(int argc, const VALUE *argv, VALUE out) { return rb_funcallv(out, rb_intern("printf"), argc, argv); }
+VALUE rb_file_open_str(VALUE fname, const char *modestr) {
+  (void)fname; (void)modestr;
+  rb_raise(rb_eNotImpError, "rb_file_open_str: files are not opened by the layer (the runtime's host I/O is not a value here)");
+}
+rb_econv_t *rb_econv_open_opts(const char *s, const char *d, int ecflags, VALUE ecopts) {
+  (void)s; (void)d; (void)ecflags; (void)ecopts;
+  rb_raise(rb_eNotImpError, "transcoding (rb_econv_open_opts) is not supported");
+}
+int rb_econv_prepare_opts(VALUE opthash, VALUE *ecopts) {
+  (void)opthash;
+  if (ecopts != NULL) *ecopts = Qnil;
+  return 0;
+}
+VALUE rb_econv_str_convert(rb_econv_t *ec, VALUE src, int flags) {
+  (void)ec; (void)src; (void)flags;
+  rb_raise(rb_eNotImpError, "transcoding (rb_econv_str_convert) is not supported");
+}
+rb_econv_result_t rb_econv_convert(rb_econv_t *ec, const unsigned char **sp, const unsigned char *se, unsigned char **dp,
+                                   unsigned char *de, int flags) {
+  (void)ec; (void)sp; (void)se; (void)dp; (void)de; (void)flags;
+  rb_raise(rb_eNotImpError, "transcoding (rb_econv_convert) is not supported");
+}
+void rb_econv_close(rb_econv_t *ec) { (void)ec; }
+void rb_econv_check_error(rb_econv_t *ec) { (void)ec; }
+VALUE rb_str_conv_enc_opts(VALUE str, rb_encoding *from, rb_encoding *to, int ecflags, VALUE ecopts) {
+  (void)ecflags; (void)ecopts;
+  return rb_str_conv_enc(str, from, to);
+}
+int rb_io_extract_encoding_option(VALUE opt, rb_encoding **enc_p, rb_encoding **enc2_p, int *fmode_p) {
+  (void)opt; (void)enc_p; (void)enc2_p; (void)fmode_p;
+  return 0;
 }

@@ -67,6 +67,23 @@ VALUE rb_enc_str_buf_cat(VALUE str, const char *ptr, long len, rb_encoding *enc)
 VALUE rb_external_str_new_with_enc(const char *ptr, long len, rb_encoding *enc);
 VALUE rb_str_export_to_enc(VALUE str, rb_encoding *enc);
 VALUE rb_str_conv_enc(VALUE str, rb_encoding *from, rb_encoding *to);
+/* transcoding (econv) is not supported: the encodings here are UTF-8, ASCII-8BIT and US-ASCII, and nothing converts between them.
+ * zlib's GzipReader names these for its encoding options; each raises NotImplementedError when it runs */
+typedef struct rb_econv_t rb_econv_t;
+enum { ECONV_PARTIAL_INPUT = 0x00010000, ECONV_AFTER_OUTPUT = 0x00020000 };
+typedef enum {
+  econv_invalid_byte_sequence, econv_undefined_conversion, econv_destination_buffer_full, econv_source_buffer_empty,
+  econv_finished, econv_after_output, econv_incomplete_input
+} rb_econv_result_t;
+rb_econv_t *rb_econv_open_opts(const char *source_encoding, const char *destination_encoding, int ecflags, VALUE ecopts);
+int rb_econv_prepare_opts(VALUE opthash, VALUE *ecopts);
+VALUE rb_econv_str_convert(rb_econv_t *ec, VALUE src, int flags);
+rb_econv_result_t rb_econv_convert(rb_econv_t *ec, const unsigned char **source_buffer_ptr, const unsigned char *source_buffer_end,
+                                   unsigned char **destination_buffer_ptr, unsigned char *destination_buffer_end, int flags);
+void rb_econv_close(rb_econv_t *ec);
+void rb_econv_check_error(rb_econv_t *ec);
+VALUE rb_str_conv_enc_opts(VALUE str, rb_encoding *from, rb_encoding *to, int ecflags, VALUE ecopts);
+int rb_io_extract_encoding_option(VALUE opt, rb_encoding **enc_p, rb_encoding **enc2_p, int *fmode_p);
 VALUE rb_str_encode(VALUE str, VALUE to, int ecflags, VALUE ecopts);
 VALUE rb_enc_sprintf(rb_encoding *enc, const char *fmt, ...);
 void rb_enc_raise(rb_encoding *enc, VALUE exc, const char *fmt, ...) __attribute__((noreturn));
@@ -122,7 +139,6 @@ char *rb_cx_enc_left_char_head(const char *s, const char *p, const char *e, rb_e
 #define ENCODING_GET(obj) rb_enc_get_index(obj)
 #define RB_ENCODING_GET(obj) rb_enc_get_index(obj)
 #define RB_ENCODING_GET_INLINED(obj) rb_enc_get_index(obj)
-void rb_must_asciicompat(VALUE str);
 void rb_enc_raise(rb_encoding *enc, VALUE exc, const char *fmt, ...);
 #define ENCODING_SET(obj, i) rb_enc_set_index((obj), (i))
 #define ENCODING_GET_INLINED(obj) rb_enc_get_index(obj)

@@ -4590,11 +4590,16 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
    * Hash, Range, NilClass, TrueClass, FalseClass): its defs are found for those values after the core methods of the name
    * (mrbbc_find_send, mrbbc_find, mrbbc_find_any), so a program method extends the core class and does not replace a core
    * method the runtime has */
+  /* a reopening may restate the core superclass: `class Integer < Numeric` (bigdecimal/util.rb), `class Rational < Numeric` */
+  if (!is_module && !native && outer == object_cls() && sup == builtin_cls(BC_NUMERIC) &&
+      (strcmp(name, "Integer") == 0 || strcmp(name, "Float") == 0 || strcmp(name, "Rational") == 0 ||
+       strcmp(name, "Complex") == 0))
+    sup = NULL;
   if (!is_module && !native && outer == object_cls() && sup == NULL && find_full(name) == NULL) {
     static const struct { const char *name; int k; } values[] = {
         {"Integer", BC_INTEGER}, {"Float", BC_FLOAT}, {"String", BC_STRING}, {"Symbol", BC_SYMBOL}, {"Array", BC_ARRAY},
         {"Hash", BC_HASH}, {"Range", BC_RANGE}, {"NilClass", BC_NIL}, {"TrueClass", BC_TRUE}, {"FalseClass", BC_FALSE},
-        {"Module", BC_MODULE}, {"Class", BC_CLASS}, {"Time", BC_TIME}};
+        {"Module", BC_MODULE}, {"Class", BC_CLASS}, {"Time", BC_TIME}, {"Rational", BC_RATIONAL}, {"Complex", BC_COMPLEX}};
     size_t i;
     for (i = 0; i < sizeof values / sizeof values[0]; i++) {
       if (strcmp(values[i].name, name) == 0) {
@@ -7911,6 +7916,8 @@ RT_SHARED void flo_format(char *out, double f) {
   out[o] = '\0';
 }
 
+static int is_rational(const MV *v);
+static void rat_format(Buf *b, const MV *v, int inspect);
 /* Struct#inspect (and to_s): #<struct Name a=1, b="x"> (no name for a class no constant names yet) */
 static void struct_inspect(Buf *b, const MV *v) {
   const MClass *c = obj_of(v)->cls;
@@ -8070,6 +8077,10 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       int id = user_method(v, "inspect", 0);
       if (id < 0 && is_set(v)) {
         set_inspect(b, v);
+        break;
+      }
+      if (id < 0 && is_rational(v)) {
+        rat_format(b, v, 1); /* [Rational(1, 2)].inspect: (1/2) */
         break;
       }
       if (id < 0 && obj_of(v)->cls->is_struct) {
@@ -12830,6 +12841,39 @@ static double str_to_f(const MStr *s) {
   return digits ? strtod(buf, NULL) : 0.0;
 }
 
+/* Array#sort of two objects whose class defines <=> (the program's, or a native extension's: Date): prev > key. Returns 0 when
+ * prev has no <=>; 2 when the call is unwinding (an exception pending); a <=> that answers nil is the comparison failure. */
+static int sort_obj_gt(const MV *prev, const MV *key, int *gt) {
+  MV roots[3];
+  MrbbcGCFrame frame;
+  int id;
+  if (tag_of(prev) != MRBBC_OBJ || (id = user_method(prev, "<=>", 1)) < 0) return 0;
+  mrbbc_gc_enter(&frame, roots, 3);
+  rc_fput(&roots[0], *prev);
+  rc_fput(&roots[1], *key);
+  call_user(&roots[2], id, &roots[0], &roots[1]);
+  if (mrbbc_unwinding()) {
+    mrbbc_gc_leave(&frame);
+    return 2;
+  }
+  if (tag_of(&roots[2]) == MRBBC_NIL) {
+    char message[160];
+    snprintf(message, sizeof message, "comparison of %s with %s failed", class_name(&roots[0]), class_name(&roots[1]));
+    mrbbc_gc_leave(&frame);
+    mrbbc_raise("ArgumentError", message);
+    return 2;
+  }
+  if (tag_of(&roots[2]) == MRBBC_INT) *gt = int_of(&roots[2]) > 0;
+  else if (tag_of(&roots[2]) == MRBBC_FLT) *gt = flt_of(&roots[2]) > 0;
+  else {
+    MV zero = int_value(0), c;
+    mrbbc_binop(MRBBC_OP_GT, &c, &roots[2], &zero);
+    *gt = mrbbc_truthy_ptr(&c);
+  }
+  mrbbc_gc_leave(&frame);
+  return 1;
+}
+
 static void send0_more(MV *dst, const MV *recv, int m);
 /* The blockless Array#min (max 0) or Array#max (max 1) of n values: the first of equal ones is kept. It runs no program
  * code and allocates only an exception. */
@@ -12847,8 +12891,16 @@ static MV vals_minmax(const MV *items, long n, int max) {
     } else if (tag_of(item) == MRBBC_STR && tag_of(&r) == MRBBC_STR) c = str_order(item, &r);
     else if (tag_of(item) == MRBBC_SYM && tag_of(&r) == MRBBC_SYM) c = strcmp(sym_of(item), sym_of(&r));
     else if (tag_of(item) == MRBBC_TIME && tag_of(&r) == MRBBC_TIME) c = time_key_cmp(item, &r);
-    else mrbbc_raise("NotImplementedError", max ? "Array#max comparison of these values is not lowered yet"
-                                                : "Array#min comparison of these values is not lowered yet");
+    else if (tag_of(item) == MRBBC_OBJ && tag_of(&r) == MRBBC_OBJ) {
+      /* objects with a <=> (the program's, or a native extension's: Date): the one that is greater (max) or smaller (min) */
+      int g = 0, oc = max ? sort_obj_gt(item, &r, &g) : sort_obj_gt(&r, item, &g);
+      if (oc == 2) return nil_value();
+      if (oc == 0) mrbbc_raise("NotImplementedError", max ? "Array#max comparison of these values is not lowered yet"
+                                                          : "Array#min comparison of these values is not lowered yet");
+      if (g) r = *item;
+      continue;
+    } else mrbbc_raise("NotImplementedError", max ? "Array#max comparison of these values is not lowered yet"
+                                                  : "Array#min comparison of these values is not lowered yet");
     if (max ? c > 0 : c < 0) r = *item;
   }
   return r;
@@ -13462,7 +13514,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
        * stable insertion sort of a copy. Hash#sort is the sort of its [key, value] pairs. */
       MV out, src;
       long i, j;
-      int mark;
+      int mark, omark;
       if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) no_method("sort", recv);
       src = enum_elements(recv, "sort");
       mark = gc_protect(&src);
@@ -13470,6 +13522,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       gc_unprotect(mark);
       if (tag_of(recv) == MRBBC_HASH) out = src;
       else for (i = 0; i < ary_of(recv)->len; i++) mrbbc_ary_push(&out, &ary_of(recv)->items[i]);
+      omark = gc_protect(&out); /* a program's <=> may allocate */
       for (i = 1; i < ary_of(&out)->len; i++) {
         MV key = ary_of(&out)->items[i];
         j = i;
@@ -13494,10 +13547,14 @@ static void send0_full(MV *dst, const MV *recv, int m) {
           } else if (tag_of(&prev) == MRBBC_TIME && tag_of(&key) == MRBBC_TIME) {
             gt = time_key_cmp(&prev, &key) > 0;
           } else {
-            char message[160];
-            snprintf(message, sizeof message, "comparison of %s with %s failed", class_name(&prev), class_name(&key));
-            mrbbc_raise("ArgumentError", message);
-            gt = 0;
+            int oc = sort_obj_gt(&prev, &key, &gt);
+            if (oc == 2) { gc_unprotect(omark); r = nil_value(); goto sort_done; }
+            if (oc == 0) {
+              char message[160];
+              snprintf(message, sizeof message, "comparison of %s with %s failed", class_name(&prev), class_name(&key));
+              mrbbc_raise("ArgumentError", message);
+              gt = 0;
+            }
           }
           if (!gt) break;
           rc_set_item(&ary_of(&out)->items[j], ary_of(&out)->items[j - 1]);
@@ -13505,7 +13562,9 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         }
         rc_set_item(&ary_of(&out)->items[j], key);
       }
+      gc_unprotect(omark);
       r = out;
+    sort_done:
       break;
     }
     case MRBBC_M_KEYS:
@@ -18433,6 +18492,9 @@ void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) {
 }
 
 static int ivar_defined(const MV *self, const char *key) { return ivar_ref(self, key) != NULL; }
+/* whether the object or class has the instance variable, by the name as stored ("@a", or a hidden one without the @: the CRuby
+ * layer's rb_ivar_defined of an extension's internal "metadata") */
+int mrbbc_ivar_defined(const MV *self, const char *key) { return ivar_defined(self, key); }
 
 /* instance_variable_get (op MRBBC_IVAR_GET), instance_variable_set (SET, with val) and instance_variable_defined?
  * (DEFINED) of a name value. A name that is not an instance variable name (@ and an identifier) is a NameError. */
@@ -35639,14 +35701,16 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     int is_ary = tag_of(recv) == MRBBC_ARY;
     int by_index = which == MRBBC_B_BSEARCH_INDEX;
     int64_t lo, hi;
+    int endless = 0;
     iter_block_check(blk);
     if (!is_ary && (by_index || tag_of(recv) != MRBBC_RANGE)) no_method(names[which], recv);
     if (!is_ary) {
       const MRange *range = (const MRange *)ptr_of(recv);
-      if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
+      if (tag_of(&range->first) != MRBBC_INT || (tag_of(&range->last) != MRBBC_INT && tag_of(&range->last) != MRBBC_NIL))
         mrbbc_raise("NotImplementedError", "bsearch of a non-Integer Range is not lowered yet");
       lo = int_of(&range->first);
-      hi = int_of(&range->last) + (range->exclude ? 0 : 1);
+      endless = tag_of(&range->last) == MRBBC_NIL;
+      hi = endless ? lo : int_of(&range->last) + (range->exclude ? 0 : 1);
     } else {
       lo = 0;
       hi = ary_of(recv)->len;
@@ -35656,6 +35720,26 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     rc_fput(&roots[1], *blk);
     rc_fput(&roots[2], nil_value());
     rc_fput(&roots[4], nil_value());
+    /* (1..).bsearch: probe lo+1, lo+2, lo+4 ... until the block is satisfied (true, or a number <= 0): that is the upper bound */
+    for (int64_t d = 1; endless && d < ((int64_t)1 << 60); d *= 2) {
+      int ok;
+      rc_fput(&roots[3], int_value(lo + d - 1));
+      mrbbc_yield(&roots[3], &roots[1], &roots[2], 1);
+      if (mrbbc_unwinding()) {
+        mrbbc_gc_leave(&frame);
+        return;
+      }
+      ok = tag_of(&roots[3]) == MRBBC_TRUE ||
+           ((tag_of(&roots[3]) == MRBBC_INT || tag_of(&roots[3]) == MRBBC_FLT) &&
+            (tag_of(&roots[3]) == MRBBC_INT ? (double)int_of(&roots[3]) : flt_of(&roots[3])) <= 0.0);
+      if (ok) {
+        hi = lo + d;
+        break;
+      }
+      lo += d;
+      hi = lo;
+    }
+    if (endless && hi == lo) mrbbc_raise("RangeError", "cannot find the upper bound of an endless range");
     while (lo < hi) {
       int64_t mid = lo + (hi - lo) / 2;
       MV cand = is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid);
