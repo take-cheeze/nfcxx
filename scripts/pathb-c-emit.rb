@@ -387,7 +387,8 @@ class CEmit
     body = @presym[/nfcx_presym_names\[[^\]]*\] = \{\n(.*?)\n\};/m, 1] or raise BadIR, "--presym: no nfcx_presym_names table"
     blob = @data["mrbbc_symblob"]
     rows = body.scan(/^\s*(NULL|"(?:[^"\\]|\\.)*"),/).map do |(lit)|
-      at = lit != "NULL" && @tails[lit.undump.b + "\0"]
+      # (a name with an escape in its literal is left a literal)
+      at = lit != "NULL" && !lit.include?("\\") && @tails[lit[1, lit.length - 2].b + "\0"]
       "  " + (at ? "#{blob} + #{at}" : lit) + ","
     end
     ["const char *const nfcx_presym_names[#{rows.size}] = {", *rows, "};"]
