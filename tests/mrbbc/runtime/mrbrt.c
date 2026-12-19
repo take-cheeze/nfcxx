@@ -16371,7 +16371,7 @@ void mrbbc_intern(MV *dst, const MV *string) {
     const char *z = str->p;
     int binary;
     long id;
-    int nul = memchr(str->p, '\0', (size_t)str->len) != NULL;
+    int nul = str->len > 0 && memchr(str->p, '\0', (size_t)str->len) != NULL;
     if (nul) {
       /* a NUL byte of a symbol's name is the two bytes C0 80 (an overlong NUL, which no valid name holds): sym_string and
        * the inspect of a Symbol give the NUL back, and the lowering's symbol literals are stored the same way */
@@ -19566,7 +19566,7 @@ static int in_name_table(const char *const *table, const char *key) {
 static int in_name_list(const char *list, const char *key) {
   char pat[96];
   if (strlen(key) > 80) return 0;
-  snprintf(pat, sizeof pat, " %s ", key);
+  snprintf(pat, sizeof pat, " %.80s ", key);
   return strstr(list, pat) != NULL;
 }
 
