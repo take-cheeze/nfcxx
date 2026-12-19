@@ -130,6 +130,9 @@ struct LowerOptions {
   // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash). Attribute accessors of a class
   // (attr_reader, attr_writer) pass theirs the same way (accessor_slot).
   bool ivar_slot_hints = false;
+  // --def-rows3 (--sym-ids): 3-byte def table rows (mrbrt.c's mrbbc_def_compact; the runtime built -DMRBBC_DEF_ROWS3=1),
+  // for a program that is one module: the runtime keeps one set of the tables they are read with
+  bool def_rows3 = false;
   // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
   // runtime calls) instead of addresses of their strings: an immediate in place of a literal-pool word on Thumb.
   bool sym_ids = true;

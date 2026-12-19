@@ -978,6 +978,7 @@ bool g_sym_ids = false;
 bool g_strip_symtab = false;
 bool g_no_sym_names = false;
 bool g_ivar_slot_hints = false;  // LowerOptions::ivar_slot_hints
+bool g_def_rows3 = false;        // LowerOptions::def_rows3
 bool g_def_rom = true;  // DEF_ROM (LowerOptions::no_def_rom)
 bool g_const_rom = true;  // CONST_ROM (LowerOptions::no_const_rom; --sym-ids only: a node's name is a static symbol)
 // report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
@@ -2933,7 +2934,7 @@ void def_rom_data(Shared &sh, const mrb::Irep &root, bool names_null) {
   std::multimap<std::pair<const mrb::Irep *, std::size_t>, std::size_t> at;
   for (std::size_t i = 0; i < n; ++i) at.emplace(std::make_pair(sh.def_rom_sites[i].irep, sh.def_rom_sites[i].pc), i);
   const std::vector<std::size_t> order = boot_order(root, n, at);
-  const long P = g_pointer_bytes, rb = names_null ? 6 : 4;
+  const long P = g_pointer_bytes, rb = !names_null ? 4 : g_def_rows3 ? 3 : 6;
   const long size = (8 + 3 * P + 11 + 7) / 8 * 8;  // (the MRun, then its first row's index and the body's mode: MRunRom)
   // A node is a group of sites: a site and the ones after it in the same body on the same chain whose rows follow its rows
   // in the tables, with nothing between them that runs code (def_rom_inert), so the head's call defines the rows of all
@@ -24909,6 +24910,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_def_rows3 = options.def_rows3;
   g_def_rom = !options.no_def_rom;
   g_const_rom = !options.no_const_rom;
   set_module_options(options);
@@ -25015,6 +25017,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_def_rows3 = options.def_rows3;
   set_module_options(options);
   Shared sh;
   load_world(sh, options);
@@ -25634,6 +25637,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_def_rows3 = options.def_rows3;
   set_module_options(options);
   const mrb::Irep &root = module.root;
   Shared sh;
@@ -25940,21 +25944,66 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   class_cells_data(sh);
   def_rom_fold(sh);
   // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses
-  // (not in module mode: the modules share the runtime's one symbol table)
+  // (not in module mode: the modules share the runtime's one symbol table). --def-rows3: the index and a byte into pal
   bool def_idx = !g_module_mode && !sh.def_names.empty() && !sh.symtab_at.empty() && sh.symtab_at.size() <= 65535;
   for (const std::string &item : sh.def_names) def_idx = def_idx && sh.symtab_at.count(item) != 0;
-  if (def_idx) {
-    std::string info;
+  // --def-rows3: info: the rows; pal: the distinct (flags, min, max); segs: (first row, its method number) of each run of
+  // rows whose method numbers follow one another
+  std::string info, pal, segs;
+  bool rows3 = def_idx && g_def_rows3;
+  if (rows3) {
+    std::map<std::string, int> pal_at;
+    unsigned next_id = 0;
+    for (std::size_t i = 0; i < sh.def_names.size(); ++i) {
+      const std::size_t k = sh.symtab_at.at(sh.def_names[i]);
+      const unsigned w = static_cast<unsigned char>(sh.def_info[4 * i]) |
+                         static_cast<unsigned char>(sh.def_info[4 * i + 1]) << 8;
+      const unsigned id = w & 0x3fff;
+      std::string key(1, static_cast<char>(w >> 14));
+      key += sh.def_info.substr(4 * i + 2, 2);
+      auto it = pal_at.find(key);
+      if (it == pal_at.end()) {
+        it = pal_at.emplace(key, static_cast<int>(pal_at.size())).first;
+        pal += key;
+      }
+      if (it->second > 255 || i > 0xffff) throw std::runtime_error("--def-rows3: too many defs or distinct arities");
+      info += static_cast<char>(k & 0xff);
+      info += static_cast<char>(k >> 8);
+      info += static_cast<char>(it->second);
+      if (i == 0 || id != next_id) {
+        for (const unsigned v : {static_cast<unsigned>(i), id}) {
+          segs += static_cast<char>(v & 0xff);
+          segs += static_cast<char>(v >> 8);
+        }
+      }
+      next_id = id + 1;
+    }
+  } else if (def_idx) {
     for (std::size_t i = 0; i < sh.def_names.size(); ++i) {
       const std::size_t k = sh.symtab_at.at(sh.def_names[i]);
       info += sh.def_info.substr(4 * i, 4);
       info += static_cast<char>(k & 0xff);
       info += static_cast<char>(k >> 8);
     }
+  }
+  if (def_idx) {
     const std::string op = "@\"mrbbc_defn\"";
     std::string &t = sh.functions;
     for (std::size_t at = t.find(op); at != std::string::npos; at = t.find(op, at)) t.replace(at, op.size(), "(const long 0)");
     add_data(sh, "mrbbc_defi", info);
+    if (rows3) {
+      add_data(sh, "mrbbc_defp", pal);
+      add_data(sh, "mrbbc_defs", segs);
+      // before the first def table call
+      std::size_t body = t.find("(function \"mrb_irep_0\" ");
+      if (body == std::string::npos) throw std::runtime_error("--def-rows3: the module has no mrb_irep_0");
+      body = t.find('\n', body) + 1;
+      // (after the slots and the symbol table's own init)
+      const std::string symtab = "  (eval (call void &\"mrbbc_symtab";
+      while (t.compare(body, 8, "  (slot ") == 0 || t.compare(body, symtab.size(), symtab) == 0) body = t.find('\n', body) + 1;
+      t.insert(body, "  (eval (call void &\"mrbbc_def_compact\" @\"mrbbc_defi\" @\"mrbbc_defp\" @\"mrbbc_defs\" (const long " +
+                         std::to_string(segs.size() / 4) + ")))\n");
+    }
   } else {
     emit_name_items(sh, "mrbbc_defn", sh.def_names);
     if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);
