@@ -86,7 +86,7 @@ constexpr int kBCount = 0, kBNone = 1, kBDeleteIf = 2, kBSort = 3, kBSortBang = 
               kBEachSlice = 8, kBSub = 9, kBGsub = 10, kBSubBang = 11, kBGsubBang = 12, kBScan = 13, kBZip = 14,
               kBGrep = 15, kBGrepV = 16, kBFill = 17, kBUniq = 18, kBUniqBang = 19, kBReduce = 20, kBPartition = 21,
               kBSortByBang = 22, kBMaxBy = 23, kBMinBy = 24, kBEachPair = 25, kBSum = 26,
-              kBEachLine = 27, kBBsearch = 28;
+              kBEachLine = 27, kBBsearch = 28, kBBsearchIndex = 29;
 // The builtins of any argument count of mrbbc_send_more (enum mrbbc_send_more).
 constexpr int kXSliceBang = 0, kXRotate = 1, kXRotateBang = 2, kXUnshift = 3, kXUnshiftSplat = 4, kXTr = 5, kXTrBang = 6,
               kXTrS = 7, kXTrSBang = 8, kXZip = 9, kXTranspose = 10, kXExtname = 11, kXBasename = 12, kXSubBang = 13,
@@ -9595,6 +9595,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (dispatch && !native && !has_blk && n == 1 && k == 0 && mode == SendMode::kDirect && sh.host_const_recv == "File" &&
       (name == "basename" || name == "extname"))
     dispatch = false;
+  // IO.popen and IO.pipe, with or without a block (and any arguments): the runtime has no child process pipes, so the call
+  // raises NotImplementedError when it runs (mrbbc_host_const_send); a program that only reaches it in a lazily called
+  // method (a processor count) is lowered
+  if (mode == SendMode::kDirect && !dispatch && (name == "popen" || name == "pipe") &&
+      (sh.host_const_recv == "IO" || (sh.host_const_recv.empty() && sh.host_const_maybe == "IO"))) {
+    const CallArgs ca = emit_call_args(c, "hcargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
+    sh.shadow.insert(name);
+    c.line("(eval (call void &\"mrbbc_host_const_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" +
+           symbol_data(sh, name) + "\"))");
+    return;
+  }
   // a class method of File, Dir or FileUtils (host_class_method) on that constant (host_const_name): the host's call. Its
   // arguments' conversions run no program code (a path is a String), so there is no unwind check. The program's instance
   // methods of the name (dispatch) do not take it: the class's own singleton method comes first in the lookup (Prism's
@@ -10028,7 +10039,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool blk_fallback = zip_fallback || name == "count" || name == "none?" || name == "delete_if" || name == "sort" ||
                             name == "sort!" || name == "each_cons" || name == "each_slice" || name == "step" ||
                             name == "sub" || name == "gsub" || name == "sub!" || name == "gsub!" || name == "scan" ||
-                            (n == 0 && (name == "each_line" || name == "uniq" || name == "uniq!" || name == "bsearch"));
+                            (n == 0 && (name == "each_line" || name == "uniq" || name == "uniq!" || name == "bsearch" || name == "bsearch_index"));
   const int blk_misc = (has_blk && k == 0 && (!dispatch || blk_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
@@ -10040,7 +10051,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "grep_v" ? kBGrepV : n <= 2 && name == "fill" ? kBFill : n == 0 && name == "uniq" ? kBUniq :
          n == 0 && name == "uniq!" ? kBUniqBang : n == 0 && name == "partition" ? kBPartition :
          n == 0 && name == "sort_by!" ? kBSortByBang : n == 0 && name == "max_by" ? kBMaxBy : n == 0 && name == "min_by" ? kBMinBy :
-         n == 0 && name == "each_pair" ? kBEachPair : n == 0 && name == "sum" ? kBSum : n == 0 && name == "bsearch" ? kBBsearch :
+         n == 0 && name == "each_pair" ? kBEachPair : n == 0 && name == "sum" ? kBSum : n == 0 && name == "bsearch" ? kBBsearch : n == 0 && name == "bsearch_index" ? kBBsearchIndex :
          // without a program method of the name, each_line has its own lowering (mrbbc_each_line)
          n == 0 && name == "each_line" && dispatch ? kBEachLine : -1)
       // Integer#step also when the program defines a step of its own (optcarrot's NES#step): an Integer receiver has no
@@ -10084,8 +10095,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       ? (!has_blk && n == 0 && name == "backtrace" ? kCmBacktrace : !has_blk && n <= 1 && name == "exception" ? kCmException :
          !has_blk && n == 0 && name == "reverse_each" ? kCmReverseEach :
          !has_blk && (n == 1 || n == 2) && name == "clamp" ? kCmClamp : !has_blk && n == 1 && name == "truncate" ? kCmTruncate :
-         has_blk && n == 0 && name == "select!" ? kCmSelectBang : has_blk && n == 0 && name == "keep_if" ? kCmKeepIf :
-         has_blk && n == 0 && name == "filter!" ? kCmFilterBang : -1)
+         // (a splat of arguments, `select!(*args, &block)`: the runtime raises ArgumentError for a non-empty Array)
+         has_blk && (n == 0 || n == 15) && name == "select!" ? kCmSelectBang : has_blk && (n == 0 || n == 15) && name == "keep_if" ? kCmKeepIf :
+         has_blk && (n == 0 || n == 15) && name == "filter!" ? kCmFilterBang : -1)
       : -1;
   // Exception#cause, set_backtrace, backtrace_locations and full_message, a Location's lineno and labels, the class variable
   // reflection, const_set, remove_instance_variable and instance_methods, and lazy and a Lazy's force
@@ -10185,7 +10197,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool inst_method = !dispatch && !has_blk && n == 1 && k == 0 && (name == "instance_method" || name == "public_instance_method");
   const bool unbind_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "unbind";
   const bool bind_call1 = !dispatch && !has_blk && n == 1 && k == 0 && name == "bind";
-  const bool bind_call_n = !dispatch && !has_blk && n >= 1 && n != 15 && k == 0 && name == "bind_call";
+  const bool bind_call_n = !dispatch && n >= 1 && k == 0 && name == "bind_call";
   // Klass.allocate: an instance of the class with no initialize run (mrbbc_alloc, as new makes one), when the program
   // defines no allocate
   const bool allocate_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "allocate";
@@ -10254,6 +10266,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                           send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
   // (the child process calls take a splat's elements as their arguments, its keyword hash as their options)
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send && !str_any && !blk_call &&
+      core_more < 0 && !bind_call_n &&
       !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn")))
     refuse("with a splat of arguments is not lowered yet");
   if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send) refuse("with a splat and keyword arguments is not lowered yet");
@@ -10417,7 +10430,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_method_bind\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (bind_call_n) {
     const CallArgs ca = emit_call_args(c, "bcargv" + pc, c.reg(a), a, n, 0);
-    c.line("(eval (call void &\"mrbbc_method_bind_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+    if (has_blk) {
+      c.line("(eval (call void &\"mrbbc_method_bind_call_blk\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + c.reg(blk_reg) + "))");
+      emit_block_site(c, c.reg(a), in.pc + in.len);
+    } else {
+      c.line("(eval (call void &\"mrbbc_method_bind_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+    }
     emit_unwind_check(c);
   } else if (allocate_call) {
     const std::string obj = "allocobj" + pc;
@@ -11695,7 +11713,8 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
         "map", "collect", "find", "each", "reject", "map!", "filter", "group_by", "transform_values",
         "to_h", "all?", "take_while", "each_key", "each_value", "each_index", "reject!", "transform_values!",
         "flat_map", "filter_map", "select", "each_byte", "each_char", "any?", "detect", "find_all",
-        "transform_keys", "drop_while", "slice_when", "chunk", "reverse_each"};
+        "transform_keys", "drop_while", "slice_when", "chunk", "reverse_each", "sort_by", "each_with_index", "max_by", "min_by",
+        "partition"};
     if (iter_names.count(name) != 0) return true;
   }
   if (has_blk && n == 1 && (name == "each_with_object" || name == "find" || name == "detect")) return true;
@@ -20606,9 +20625,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (kind != Kind::Main && kind != Kind::Class && !cblock && name == "module_function" && n == 0)
             refuse_method(name, "without names outside the main program, a class body or a class block is not lowered yet");
           if (k != 0) refuse_method(name, "with keyword arguments is not lowered yet");
-          if (n == 15) refuse_method(name, "with a splat of arguments is not lowered yet");
+          // (a splat's elements are the names: the count is checked when it runs, as alias_method's is)
           if (in.op == mrb::OP_SSENDB) refuse_method(name, "with a block is not lowered yet");
-          if ((name == "alias_method" && n != 2) || (name == "private_class_method" && n < 1))
+          if ((name == "alias_method" && n != 2 && n != 15) || (name == "private_class_method" && n < 1))
             refuse_method(name, "with the wrong number of arguments is not lowered yet");
           const CallArgs ca = emit_call_args(c, "metaargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_metadef\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
@@ -21064,8 +21083,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // functions stay refused: their builtins are not methods of a receiver.
         if (object_method(name) && !own_class_def && sh.defined.count(name) != 0 && in.op != mrb::OP_SSENDB &&
             n != 15 && k == 0 &&
-            !(name == "p" || name == "puts" || name == "print" || name == "raise" || name == "new" || name == "format" ||
-              name == "sprintf" || name == "loop" || name == "lambda" || name == "proc" || name == "block_given?" ||
+            // (format and sprintf of no argument are no Kernel call, which needs a format string: the program's method)
+            !(name == "p" || name == "puts" || name == "print" || name == "raise" || name == "new" ||
+              ((name == "format" || name == "sprintf") && n != 0) || name == "loop" || name == "lambda" || name == "proc" || name == "block_given?" ||
               name == "require" || name == "initialize" || name == "send")) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);

@@ -20470,16 +20470,21 @@ void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj) { method_bind(dst, 
 /* UnboundMethod#bind_call(obj, args...): argv[0] the UnboundMethod, argv[1] obj, argv[2..argc+1]... argc counts obj and the
  * arguments (the call's operand count) */
 static void method_invoke(MV *ret, const MV *m, const MV *blk, MV *argv, long argc);
-void mrbbc_method_bind_call(MV *dst, MV *argv, long argc) {
+static void method_bind_call(MV *dst, MV *argv, long argc, const MV *blk) {
   MV bound;
   if (argc < 1) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
   method_bind(&bound, &argv[0], &argv[1]);
   {
     int mark = gc_protect(&bound);
-    method_invoke(dst, &bound, NULL, argv + 1, argc - 1);
+    method_invoke(dst, &bound, blk, argv + 1, argc - 1);
     gc_unprotect(mark);
   }
 }
+
+void mrbbc_method_bind_call(MV *dst, MV *argv, long argc) { method_bind_call(dst, argv, argc, NULL); }
+
+/* bind_call(obj, args...) { block }: the block goes to the method */
+void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk) { method_bind_call(dst, argv, argc, blk); }
 
 /* The call of a Method with argc arguments in argv[1..argc] (argv[0] is set to the receiver). */
 /* The entry of a program method a Method keeps (mid >= 0), as the lookup that made it found it. */
@@ -26398,6 +26403,11 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
   if (strcmp(cls, "SecureRandom") == 0) {
     sr_dispatch(dst, recv, args, argc, NULL, NULL, name);
     return;
+  }
+  if (strcmp(cls, "IO") == 0 && (strcmp(name, "popen") == 0 || strcmp(name, "pipe") == 0)) {
+    char msg[80];
+    snprintf(msg, sizeof msg, "IO.%s is not lowered yet (the runtime has no child process pipes)", name);
+    mrbbc_raise("NotImplementedError", msg);
   }
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *recv);
@@ -34453,6 +34463,15 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     case MRBBC_CM_SELECT_BANG:
     case MRBBC_CM_KEEP_IF:
     case MRBBC_CM_FILTER_BANG:
+      if (nargs == 15) {
+        /* a splat of arguments (`select!(*args, &block)`): the Array holds none */
+        if (tag_of(&args[0]) != MRBBC_ARY || ary_of(&args[0])->len != 0) {
+          char msg[96];
+          snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)",
+                   tag_of(&args[0]) == MRBBC_ARY ? ary_of(&args[0])->len : 1L);
+          mrbbc_raise("ArgumentError", msg);
+        }
+      }
       if (is_set(recv)) {
         set_mutate(dst, recv, blk, 2, which != MRBBC_CM_KEEP_IF);
         return;
@@ -35376,7 +35395,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   static const char *const names[] = {"count", "none?", "delete_if", "sort", "sort!", "inject", "each_cons", "step",
                                       "each_slice", "sub", "gsub", "sub!", "gsub!", "scan", "zip", "grep", "grep_v", "fill",
                                       "uniq", "uniq!", "reduce", "partition", "sort_by!", "max_by", "min_by", "each_pair",
-                                      "sum", "each_line", "bsearch"};
+                                      "sum", "each_line", "bsearch", "bsearch_index"};
   MV roots[10];
   MrbbcGCFrame frame;
   long i, n;
@@ -35393,11 +35412,12 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     mrbbc_each_line(dst, recv, blk, NULL, 0, NULL, 0);
     return;
   }
-  if (which == MRBBC_B_BSEARCH) {
+  if (which == MRBBC_B_BSEARCH || which == MRBBC_B_BSEARCH_INDEX) {
     int is_ary = tag_of(recv) == MRBBC_ARY;
+    int by_index = which == MRBBC_B_BSEARCH_INDEX;
     int64_t lo, hi;
     iter_block_check(blk);
-    if (!is_ary && tag_of(recv) != MRBBC_RANGE) no_method("bsearch", recv);
+    if (!is_ary && (by_index || tag_of(recv) != MRBBC_RANGE)) no_method(names[which], recv);
     if (!is_ary) {
       const MRange *range = (const MRange *)ptr_of(recv);
       if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
@@ -35421,13 +35441,13 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
       if (mrbbc_unwinding()) break;
       if (tag_of(&roots[3]) == MRBBC_INT || tag_of(&roots[3]) == MRBBC_FLT) {
         double v = tag_of(&roots[3]) == MRBBC_INT ? (double)int_of(&roots[3]) : flt_of(&roots[3]);
-        if (v == 0.0) { rc_fput(&roots[4], is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid)); break; }
+        if (v == 0.0) { rc_fput(&roots[4], is_ary && !by_index ? ary_of(&roots[0])->items[mid] : int_value(mid)); break; }
         if (v < 0.0) hi = mid;
         else lo = mid + 1;
       } else if (tag_of(&roots[3]) == MRBBC_NIL || tag_of(&roots[3]) == MRBBC_FALSE) {
         lo = mid + 1;
       } else if (tag_of(&roots[3]) == MRBBC_TRUE) {
-        rc_fput(&roots[4], is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid));
+        rc_fput(&roots[4], is_ary && !by_index ? ary_of(&roots[0])->items[mid] : int_value(mid));
         hi = mid;
       } else {
         char msg[160];
