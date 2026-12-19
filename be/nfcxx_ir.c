@@ -8927,8 +8927,14 @@ static int ir_borrow_user_system(a_seq_number seq)
   char real[4096];
   const char *p, *e;
   if (dirs == NULL) return 0;
-  if (conv_seq_to_file_and_line(seq, &fname, &full, &line, &at_end) == NULL) return 1;
-  if (full == NULL) full = fname;
+  /* The PHYSICAL file (physical_line TRUE: #line directives and linemarkers are ignored, so a header cannot take a toolchain
+     header's name). An entry that is no real file has no full name. */
+  {
+    a_source_file_ptr sf = source_file_for_seq(seq, &line, &at_end, /*physical_line=*/TRUE);
+    (void)fname;
+    if (sf == NULL) return 1;
+    full = sf->full_name;
+  }
   if (full == NULL || realpath(full, real) == NULL) return 1;
   for (p = dirs; *p != 0; p = *e == ':' ? e + 1 : e) {
     size_t n;

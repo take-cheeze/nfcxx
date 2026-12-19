@@ -3832,8 +3832,8 @@ def emit_function(mod, f)
       weak = true
     elsif h == "unchecked"
       # (unchecked): [[nfcxx::unchecked]], an opt-out of the borrow checker; no code
-    elsif h == "system"
-      # (system): declared in a system header, which the borrow checker reads; no code
+    elsif h == "system" || h == "user-system"
+      # (system): declared in a system header, which the borrow checker reads; no code. (user-system): one outside the compiler's directories
     elsif h == "always-inline"
       # (always-inline): a hint for the inliner of the SSA route; nothing here
     elsif h == "section"

@@ -1536,6 +1536,11 @@ for src in tests/pathb-borrow/closures2/*.cpp; do
     grep -v '^inferred:' "$tmp/out"
     exit 1
   fi
+  # (user-system) is a header head the IR consumers ignore, as (system): the emitter and the optimizer accept IR that has it
+  if grep -q "(user-system)" "$tmp/source.ir"; then
+    scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/source.ir" > /dev/null
+    scripts/mrb.rb scripts/pathb-ir-opt.rb --inline "$tmp/source.ir" > /dev/null
+  fi
   echo "ok   $src (closures over this)"
   pass=$((pass + 1))
 done
