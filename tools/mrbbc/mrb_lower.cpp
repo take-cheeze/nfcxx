@@ -4444,6 +4444,8 @@ bool sclass_singleton_call(const Shared &sh, const mrb::Irep &irep, const std::v
   if (sh.sclass_bodies.count(&irep) == 0) return false;
   if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0 && in.op != mrb::OP_SSENDB) return false;
   const std::string &name = sym_at(irep, in.args[1], in.pc);
+  // (a computed attr_* name is a run-time accessor of the class's own body: refused as before)
+  if (name == "attr_reader" || name == "attr_writer" || name == "attr_accessor" || name == "attr") return false;
   if (sh.defined.count(name) == 0 && (name == "define_method" || name == "require" || name == "require_relative" ||
                                       name == "raise" || name == "fail" || name == "define_singleton_method"))
     return false;
