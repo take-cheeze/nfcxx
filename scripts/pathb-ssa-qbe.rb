@@ -2026,7 +2026,7 @@ end
           info = @globals.fetch(x.raw) { raise QbeUnsupported, "global #{x.raw}" }
           # A weak undefined object is loaded through the GOT in the existing emitter; that is not modelled here.
           # A weak undefined object is read through the GOT (`copy extern`), so an absent definition reads as null.
-          raise QbeUnsupported, "a thread-local object on a 32-bit target" if info[:thread] && Qbe.ptr32
+          raise QbeUnsupported, "a thread-local object on a 32-bit target" if info[:thread] && Qbe.ptr32 && !Qbe.csky
           if info[:weak] && info[:extern] && !Qbe.ptr32   # the 32-bit targets are not position independent: a direct reference
             t = fresh
             @lines << "  #{t} =l copy extern $#{Qbe.symbol(x.raw)}"
