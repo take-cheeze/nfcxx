@@ -1,0 +1,1 @@
+- mrbbc: `mrbbc_def_compact` is defined in every runtime build, so a table of the runtime's functions (nfcast-rb's static table) links.

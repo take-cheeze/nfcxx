@@ -2248,6 +2248,15 @@ void mrbbc_def_compact(const void *rows, const void *pal, const void *segs, long
   drow_segs = segs;
   drow_nsegs = nsegs;
 }
+#else
+/* (declared for every build, so defined too: a table of the runtime's functions names it) */
+void mrbbc_def_compact(const void *rows, const void *pal, const void *segs, long nsegs) {
+  (void)rows;
+  (void)pal;
+  (void)segs;
+  (void)nsegs;
+  mrbbc_raise("RuntimeError", "a --def-rows3 program needs a runtime built with -DMRBBC_DEF_ROWS3=1");
+}
 #endif
 typedef struct DRow {
   int w, min, max; /* w: the method number in bits 0-13, the flags in 14-15 */
