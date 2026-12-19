@@ -2023,7 +2023,13 @@ end
       case x
       when Ref
         if x.sigil == "@"
-          info = @globals.fetch(x.raw) { raise QbeUnsupported, "global #{x.raw}" }
+          # mrbrt.h's runtime state (mrbbc_rt_*), which the lowering names without declaring: the host's data, as
+          # pathb-c-emit.rb and pathb-qbe-emit.rb take it
+          info = @globals.fetch(x.raw) do
+            raise QbeUnsupported, "global #{x.raw}" unless x.raw.start_with?('"mrbbc_rt_')
+
+            { extern: true }
+          end
           # A weak undefined object is loaded through the GOT in the existing emitter; that is not modelled here.
           # A weak undefined object is read through the GOT (`copy extern`), so an absent definition reads as null.
           raise QbeUnsupported, "a thread-local object on a 32-bit target" if info[:thread] && Qbe.ptr32 && !Qbe.csky
