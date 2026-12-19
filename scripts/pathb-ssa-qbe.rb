@@ -1079,6 +1079,9 @@ module Qbe
         # A slot carries its own size and alignment (slot NAME TYPE SIZE ALIGN); a scalar's size is also its type's.
         size, align = group[i] || slot_size_align(s)
         a = [16, 8, 4, 2].find { |k| align >= k } || 1
+        # csky: QBE moves an aggregate (a by-value argument or result) in halfwords and words, which trap off their
+        # alignment: every object of the frame is at least word aligned
+        a = 4 if Qbe.csky && a < 4
         # csky aligns long long and double on 4 (gcc's BIGGEST_ALIGNMENT), and its frames are only word aligned: an 8 would
         # make every such slot a dynamic allocation
         a = 4 if Qbe.csky && a == 8
@@ -2144,7 +2147,24 @@ end
         n = Qbe.int_lit(item[1])
         # csky: a packed aggregate's words are not where a load may read them
         if Qbe.csky && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
-          @lines << "  call $memmove(w #{dst}, w #{src}, w #{n})"
+          # byte by byte (QBE turns a short memmove of a known length back into word moves); every byte is read
+          # before one is written, as a blit does
+          if n <= 64
+            bytes = (0...n).map do |i|
+              at = fresh
+              @lines << "  #{at} =w add #{src}, #{i}"
+              b = fresh
+              @lines << "  #{b} =w loadub #{at}"
+              b
+            end
+            bytes.each_with_index do |b, i|
+              at = fresh
+              @lines << "  #{at} =w add #{dst}, #{i}"
+              @lines << "  storeb #{b}, #{at}"
+            end
+          else
+            @lines << "  call $memmove(w #{dst}, w #{src}, w #{n})"
+          end
           return
         end
         safe_check(item[2], dst, n)
