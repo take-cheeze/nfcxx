@@ -820,6 +820,37 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       if (n->a.size() > 2 && n->a[2]) exec_stmt(n->a[2], scope, vm);
       break;
     }
+    case N_INVALIDATE: {
+      if (!n->a.empty() && n->a[0]) {
+        Value obj = eval_node(n->a[0], scope, vm);
+        if (obj.tag == VT_OBJ && obj.o && !obj.o->class_name.empty()) {
+          auto cit = vm.classes.find(obj.o->class_name);
+          if (cit != vm.classes.end()) {
+            auto cls = cit->second;
+            auto mit = cls->methods.find("finalize");
+            if (mit != cls->methods.end() && mit->second) {
+              auto fn_scope = std::make_shared<Scope>(vm.global);
+              fn_scope->this_obj = obj;
+              if (mit->second->k == N_FUNCTION) {
+                for (Node* p : mit->second->a) {
+                  if (!p) continue;
+                  if (p->k == N_REF) fn_scope->define(p->s, Value::nil());
+                }
+              }
+              try {
+                if (!mit->second->body.empty() && mit->second->body[0]) {
+                  if (mit->second->body[0]->k == N_BLOCK) exec_stmts(mit->second->body[0]->a, *fn_scope, vm);
+                  else exec_stmt(mit->second->body[0], *fn_scope, vm);
+                }
+              } catch (const Value&) {
+              } catch (const std::exception&) {
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
     case N_CLASS: {
       auto cls = std::make_shared<ClassDef>();
       cls->name = n->s;
