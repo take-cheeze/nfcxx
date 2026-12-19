@@ -476,3 +476,35 @@ program` lines), measured on the 678-file ActiveRecord 8.1.4.1 list (192 refusal
   prepended to Range), `wday/year/sec/min` (DateAndTime modules), `dirname`/`chmod` of `File.atomic_write` (a self call in a
   `def File.x`), `entries`, `rewind`, `format`, `const_get`, `method_defined?`, `allocate`, `attr_reader`/`attr_accessor` of a computed
   name in the `initialize` of a `Module` subclass (SecurePassword).
+
+### ActiveRecord as a closed program: self calls and class bodies
+
+The 678-file ActiveRecord 8.1.4.1 source list (`scripts/mrbbc-gem-sources.rb`) had 192 refusals; the self calls of names the
+program does not define and the `class <<` bodies were about 70 of them. What was fixed (in `tools/mrbbc/mrb_lower.cpp`, with a
+`tests/mrbbc/lower` test each):
+
+- **A self call of a core class's public method** that the program does not define (`superclass`, `ancestors`, `allocate`,
+  `wday`, `year`, `sec`, `min`, `entries`, `real`, `sysread`, `private_constant`, `method_defined?` ... in a module's method,
+  a `Class.new` block or a class method) used to be refused for every mruby builtin name. It is lowered as the explicit call on
+  self (`SendMode::kSelf`): the core method answers, and a self of a class without it raises NoMethodError, as CRuby's
+  (`self_call_class_names`). Kernel's private functions (`format`, `raise` ...) stay refused (they are no method of a receiver),
+  except a zero-argument `format` (`Kernel#format` would be an ArgumentError, and the program's `format` is the answer).
+- **`g_loads_code`**: a program that calls `require`, `require_relative`, `load` or `autoload` anywhere was "not closed", so every
+  other undefined self call (`pfamily`, `unix?`, `ip?`, `syswrite_nonblock`) was refused. `require`, `require_relative` and
+  `autoload` are no-ops of the compiled program (every source is compiled in), so only a self call of `load` counts now, and the
+  other names raise NoMethodError when the call runs (`rterr/self_call_undefined_closed`). A body with keyword parameters keeps the
+  refusal only for a self call without arguments (a keyword default's read of an earlier keyword is a self call in mruby).
+- **Calls in a `class << obj` body** (`class << self; delegate :a, to: :b; ruby2_keywords :m; silence_redefinition_of_method :x`):
+  the body's self is the object (R0), not its singleton class, so a call that `sclass_call` does not lower itself is lowered as
+  an explicit call on `mrbbc_singleton_class(self)` (`sclass_singleton_call`; `sclass_self_macro`). `define_method`, `require`,
+  `raise` ... keep their own lowering.
+- **`class << Const`**: at the top level, or in `class Const`, it is a `class << self` body of that class (`sclass_self`: its
+  SETCONST, CLASS and MODULE are of the class's singleton class, its scope is "Const::<<"): `Time`'s `ZoneOffset` table of
+  `time.rb` (`sclass_const_target`). `class << obj; end` with an empty body has no EXEC after the SCLASS.
+- **`$/`, `$-0`** read "\n" (frozen) until the program assigns them (`mrbbc_getglobal`); **a symbol with a NUL byte**
+  (Timeout's `:"\0__detached_thread__"`) is interned with the NUL as the two bytes C0 80 (so its `to_s` shows them;
+  `String#to_sym` of a String with a NUL byte still raises NotImplementedError) (`symbol_nul`).
+- **Not done**: `to_enum(:m, key: v)` (keywords to an Enumerator: Pathname#find, `in_batches`) is still refused by `lower_send`
+  (two sites): the runtime's Enumerator keeps the arguments as an Array and has no keyword flag for the call;
+  `validates_length_of` is not defined because ActiveModel::Validations' `validations/*.rb` (a `Dir[...]` glob require) is not in
+  `sources_ar.txt` (the boot did not load them), a source-list issue, not a lowering one: the call is now a NoMethodError at run time.

@@ -2457,6 +2457,7 @@ std::string def_rows_call(Ctx &c, Shared &sh, int how, const std::vector<DefRow>
 
 const mrb::Irep &child_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc);  // (below)
 const std::string &sym_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc);  // (below)
+std::string cref_last(const std::string &cref);  // (below)
 bool loadi_value(const mrb::Insn &in, long long &v);  // (below)
 
 // CONST_ROM: the word of the literal a register holds when its value is an immediate of the value layout (a small Integer,
@@ -4435,6 +4436,24 @@ bool sclass_self_op(int op) {
   }
 }
 
+// A self call in a `class << obj` body that is none of the calls sclass_call lowers (attr_*, private ...) and none of the
+// Kernel functions the body's self does not matter to: the call is a call on the body's self, the singleton class of the object
+// (`class << self; delegate :a, to: :b; end`, private_constant, ruby2_keywords, a gem's class macro), lowered as an explicit call
+// on mrbbc_singleton_class(self) that may reach a private method (SendMode::kSelf).
+bool sclass_singleton_call(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, std::size_t i) {
+  const mrb::Insn &in = insns[i];
+  if (sh.sclass_bodies.count(&irep) == 0) return false;
+  if (in.op != mrb::OP_SSEND && in.op != mrb::OP_SSEND0 && in.op != mrb::OP_SSENDB) return false;
+  const std::string &name = sym_at(irep, in.args[1], in.pc);
+  // (a computed attr_* name is a run-time accessor of the class's own body: refused as before)
+  if (name == "attr_reader" || name == "attr_writer" || name == "attr_accessor" || name == "attr") return false;
+  if (sh.defined.count(name) == 0 && (name == "define_method" || name == "require" || name == "require_relative" ||
+                                      name == "raise" || name == "fail" || name == "define_singleton_method"))
+    return false;
+  std::size_t first = i;
+  return !sclass_call(sh, irep, insns, i, first);
+}
+
 // The `class << obj` body a body runs with the self of: the body itself, or for a block the body its chain of blocks starts in
 // (a block's self is its creator's). nullptr when that is not a `class << obj` body.
 // The define_method body (Shared::dm_bodies) a block is in: itself, or the block its chain of creators passes through; nullptr
@@ -4927,6 +4946,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   std::map<std::uint32_t, std::string> pending_super;  // the register of a CLASS -> its superclass (class_super)
   std::set<std::uint32_t> pending_module;             // the registers a MODULE gave the body they run (module_bodies)
   std::set<std::uint32_t> sclass_child;              // the children that are `class << self` bodies (sclass_self)
+  std::map<std::uint32_t, std::string> sclass_const;  // the children that are `class << Const` bodies: the constant
   for (std::size_t i = 0; i < insns.size(); ++i) {
     const mrb::Insn &in = insns[i];
     if (in.op == mrb::OP_RETURN_BLK && kind == Kind::Block && home_prog) sh.top_return = true;
@@ -5332,10 +5352,20 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       if (i > 0 && insns[i - 1].op == mrb::OP_SCLASS && insns[i - 1].args[0] == in.args[0]) {
         sh.sclass_bodies.insert(body);
         // `class << self` in a class body: LOADSELF R[a]; SCLASS R[a]; EXEC R[a] (sclass_self)
-        if (kind == Kind::Class && i > 1 && insns[i - 2].op == mrb::OP_LOADSELF && insns[i - 2].args[0] == in.args[0] &&
-            sh.lexical.count(&irep) != 0 && !sh.lexical.at(&irep).empty() && sh.sclass_bodies.count(&irep) == 0) {
+        // (or `class << Time` in `class Time`: GETCONST of the class's own name, the same class)
+        if (kind == Kind::Class && i > 1 && sh.lexical.count(&irep) != 0 && !sh.lexical.at(&irep).empty() &&
+            sh.sclass_bodies.count(&irep) == 0 && insns[i - 2].args[0] == in.args[0] &&
+            (insns[i - 2].op == mrb::OP_LOADSELF ||
+             (insns[i - 2].op == mrb::OP_GETCONST && sym_at(irep, insns[i - 2].args[1], insns[i - 2].pc) == cref_last(sh.lexical.at(&irep))))) {
           sh.sclass_self.insert(body);
           sclass_child.insert(in.args[1]);
+        } else if (kind == Kind::Main && i > 1 && insns[i - 2].op == mrb::OP_GETCONST && insns[i - 2].args[0] == in.args[0] &&
+                   (sh.lexical.count(&irep) == 0 || sh.lexical.at(&irep).empty())) {
+          // `class << Time` at the top level (R[a] = the top-level constant; SCLASS R[a]; EXEC R[a]): self of the body is that
+          // class, as in a `class << self` body of it (a constant of its singleton class), scoped as "Time::<<"
+          sh.sclass_self.insert(body);
+          sclass_child.insert(in.args[1]);
+          sclass_const[in.args[1]] = sym_at(irep, insns[i - 2].args[1], insns[i - 2].pc);
         }
       }
     }
@@ -5345,7 +5375,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   for (std::size_t i = 0; i < irep.reps.size(); ++i) {
     std::string scope = own_scope;
     if (child_name.count(i) != 0) scope = own_scope.empty() ? child_name[i] : own_scope + "::" + child_name[i];
-    if (sclass_child.count(static_cast<std::uint32_t>(i)) != 0) scope = own_scope + "::<<";
+    if (sclass_child.count(static_cast<std::uint32_t>(i)) != 0)
+      scope = sclass_const.count(static_cast<std::uint32_t>(i)) != 0 ? sclass_const[static_cast<std::uint32_t>(i)] + "::<<" : own_scope + "::<<";
     sh.lexical[&irep.reps[i]] = scope;
     const Kind ck = child_kind[i].first;
     const mrb::Irep *cm = ck == Kind::Method ? &irep.reps[i] : ck == Kind::Block ? own : nullptr;
@@ -7864,12 +7895,13 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
     all.push_back(irep);
     for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
   }
-  static const std::set<std::string> loads = {"require", "require_relative", "load", "autoload"};
+  // require, require_relative and autoload are no-ops of the lowered program (mrbbc_require: every source it runs is compiled in),
+  // so only Kernel's load (a self call of a program that defines no load) may bring in code that is not compiled in
+  static const std::set<std::string> loads = {"load"};
   for (const mrb::Irep *irep : all) {
     for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
-      if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
-           in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
-          loads.count(sym_at(*irep, in.args[1], in.pc)) != 0)
+      if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
+          loads.count(sym_at(*irep, in.args[1], in.pc)) != 0 && sh.defined.count("load") == 0)
         g_loads_code = true;
     }
   }
@@ -19205,12 +19237,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       case mrb::OP_SYMBOL: {
         // R[a] = Syms[b]: the symbol's name is a C string, so a name with a NUL byte is refused (the runtime prints the
         // name as mruby's inspect does, quoted when it is not a plain name)
-        const std::string &name = in.op == mrb::OP_LOADSYM ? sym_at(irep, x[1], in.pc) : pool_at(irep, x[1], in.pc).s;
+        std::string name = in.op == mrb::OP_LOADSYM ? sym_at(irep, x[1], in.pc) : pool_at(irep, x[1], in.pc).s;
         if (in.op == mrb::OP_SYMBOL && pool_at(irep, x[1], in.pc).kind != mrb::Pool::Kind::Str)
           throw std::runtime_error("malformed: SYMBOL requires a string pool entry");
-        if (name.find('\0') != std::string::npos) {
-          throw Refused("refused: " + std::string(in.name) + " of a symbol with a NUL byte is not lowered yet (pc " + std::to_string(in.pc) + ")");
-        }
+        // A symbol's name is a C string, so a NUL byte of it (Timeout's :"\0__detached_thread__" key) is the two bytes C0 80
+        // (an overlong NUL, which no valid UTF-8 name holds): the symbol is one of its own, equal only to itself. Its to_s and
+        // inspect show those bytes.
+        for (std::size_t z = name.find('\0'); z != std::string::npos; z = name.find('\0', z + 2)) name.replace(z, 1, "\xC0\x80");
         c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
       }
@@ -20090,6 +20123,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         std::string name = method_name(x[1]);
         if (kind == Kind::Class && sh.attr_sites.count({&irep, in.pc}) != 0) name = attr_call_name(irep, insns, idx);
         emit_gem_guard(c, c.reg(0), name);
+        // a call in a `class << obj` body that sclass_call does not take: a call on the singleton class of self
+        if (kind == Kind::Class && sclass_singleton_call(sh, irep, insns, idx)) {
+          c.line("(eval (call void &\"mrbbc_singleton_class\" " + c.reg(x[0]) + " " + c.reg(0) + "))");
+          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
+          break;
+        }
         if (!g_module_mode && k == 0 && n != 15 && in.op != mrb::OP_SSENDB &&
             (kind == Kind::Main || kind == Kind::Class) && vsites.calls.count(idx) == 0) {
           if (emit_direct_self_def(idx, name, x[0], n, 0)) break;
@@ -21025,7 +21064,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         }
         // a module: self's method of a name it defines nowhere is an earlier or later module's, or a native one, looked up at
         // run time as lower_send's calls with a receiver are
-        if (g_module_mode && sh.defined.count(name) == 0 && !object_method(name)) {
+        // The same for a core class's public method (superclass, ancestors, wday, sysread ...) that the program does not define:
+        // the core method of self or, when self's class has none, the NoMethodError of the explicit call on self. (A private
+        // method of Kernel stays refused: the builtin is no method of a receiver.)
+        if ((g_module_mode || (mruby_builtin_name(name) && !kernel_method_name(name))) &&
+            sh.defined.count(name) == 0 && !object_method(name)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, self_blk, SendMode::kSelf);
           break;
@@ -21040,7 +21083,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             // A body with keyword parameters keeps the refusal too: mruby compiles a keyword default's read of an earlier
             // keyword (`j: k + 1`) as a self call, which is that local, not a method.
             Params kw_params;
-            const bool keyword_body = body_params(irep, kw_params) && kw_params.kd > 0;
+            const bool keyword_body = in.op == mrb::OP_SSEND0 && body_params(irep, kw_params) && kw_params.kd > 0;
             if (object_method(name) || mruby_builtin_name(name) || kernel_method_name(name) || keyword_body || g_loads_code ||
                 g_module_mode)
               refuse_method(name, "is not defined by the program (only the program's methods are lowered)");
@@ -21067,7 +21110,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // functions stay refused: their builtins are not methods of a receiver.
         if (object_method(name) && !own_class_def && sh.defined.count(name) != 0 && in.op != mrb::OP_SSENDB &&
             n != 15 && k == 0 &&
-            !(name == "p" || name == "puts" || name == "print" || name == "raise" || name == "new" || name == "format" ||
+            !(name == "p" || name == "puts" || name == "print" || name == "raise" || name == "new" || (name == "format" && n != 0) ||
               name == "sprintf" || name == "loop" || name == "lambda" || name == "proc" || name == "block_given?" ||
               name == "require" || name == "initialize" || name == "send")) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
@@ -21552,7 +21595,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         }
         if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$0" &&
             name != "$PROGRAM_NAME" && name != "$VERBOSE" && name != "$DEBUG" && name != "$$" &&
-            name != "$LOAD_PATH" && name != "$:" && name != "$LOADED_FEATURES" && name != "$\"")
+            name != "$LOAD_PATH" && name != "$:" && name != "$LOADED_FEATURES" && name != "$\"" && name != "$/" &&
+            name != "$-0")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
         c.line("(eval (call void &\"" + sym_str_fn("mrbbc_getglobal") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
@@ -21785,7 +21829,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         std::size_t m = idx + 1;
         if (m < insns.size() && ext_prefix(insns[m])) ++m;
         if (m < insns.size() && wide_sdef(insns, m)) break;
-        if (idx + 1 >= insns.size() || insns[idx + 1].op != mrb::OP_EXEC || insns[idx + 1].args[0] != x[0]) {
+        if (idx + 1 < insns.size() && insns[idx + 1].op != mrb::OP_EXEC) {
+          // the body is empty (`class << obj; end`): no EXEC follows, R[a] is the singleton class
+          c.line("(eval (call void &\"mrbbc_singleton_class\" " + c.reg(x[0]) + " " + c.reg(x[0]) + "))");
+          break;
+        }
+        if (idx + 1 >= insns.size() || insns[idx + 1].args[0] != x[0]) {
           throw Refused("refused: SCLASS not followed by the EXEC of its body (pc " + std::to_string(in.pc) + ")");
         }
         break;
@@ -22145,6 +22194,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       if (calls.count(i) != 0 || !sclass_self_op(in.op)) continue;
+      if (kind == Kind::Class && sclass_singleton_call(sh, irep, insns, i)) continue;  // a call on the singleton class (below)
       // define_method on self: a singleton method of the object (see the SSEND case)
       if ((in.op == mrb::OP_SSENDB || in.op == mrb::OP_SSEND) && sh.defined.count("define_method") == 0 &&
           sym_at(irep, in.args[1], in.pc) == "define_method")
