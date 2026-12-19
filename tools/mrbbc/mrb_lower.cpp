@@ -9956,7 +9956,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Array#max and Array#index with a block (mrbbc_ary_max_blk, mrbbc_ary_index_blk): the block is called per element
   const bool ary_max_blk = has_blk && n == 0 && k == 0 && name == "max";
   const bool ary_index_blk = has_blk && n == 0 && k == 0 && name == "index";
-  const bool ary_rindex_blk = has_blk && n == 0 && k == 0 && name == "rindex" && !dispatch;
+  const bool ary_rindex_blk = has_blk && n == 0 && k == 0 && name == "rindex";
   // Dir.foreach(path) { |entry| } on the constant Dir (mrbbc_dir_foreach)
   const bool dir_foreach = has_blk && n == 1 && k == 0 && name == "foreach" && !native && mode == SendMode::kDirect &&
                            sh.host_const_recv == "Dir";
@@ -9964,12 +9964,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool dir_glob_blk = has_blk && n == 1 && k == 0 && name == "glob" && !native && mode == SendMode::kDirect &&
                             (sh.host_const_recv == "Dir" || sh.host_const_maybe == "Dir");
   // find_index with a block, of an Array, a Hash or a Range (mrbbc_find_index_blk)
-  const bool find_index_blk = has_blk && n == 0 && k == 0 && name == "find_index" && !dispatch;
+  const bool find_index_blk = has_blk && n == 0 && k == 0 && name == "find_index";
   // String#each_line([sep][, chomp: bool]) { |line| } and IO#each_line (mrbbc_each_line): the keyword pair, when there is
   // one, is R[a+n+1] and R[a+n+2]
-  const bool each_line = has_blk && n <= 1 && k <= 1 && name == "each_line" && !dispatch;
+  const bool each_line = has_blk && n <= 1 && k <= 1 && name == "each_line";
   // Hash#delete(key) with a block (mrbbc_hash_delete_blk): the removed value, or the block's value for a missing key
-  const bool hash_delete_blk = has_blk && n == 1 && k == 0 && name == "delete" && !dispatch;
+  const bool hash_delete_blk = has_blk && n == 1 && k == 0 && name == "delete";
   // Array.new(size) with a closed block: each element is the block's value for its index (mrbbc_array_new_blk)
   const bool array_new_blk = has_blk && n == 1 && k == 0 && name == "new" && closed_blk;
   // to_h of an Array of [key, value] pairs (or a Hash, which is its own to_h), and a blockless each_with_index, which is
@@ -9992,15 +9992,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // program method of the name (dispatch), on the receivers its lookup finds none for
   const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack" || name == "unpack1");
   // concat(other) of one argument on an Array or a String (mrbbc_concat)
-  const bool concat_one = !has_blk && n == 1 && k == 0 && name == "concat" && !dispatch;
+  const bool concat_one = !has_blk && n == 1 && k == 0 && name == "concat";
   // Integer#times { |i| ... } (mrbbc_int_times)
-  const bool int_times = has_blk && n == 0 && k == 0 && name == "times" && !dispatch;
+  const bool int_times = has_blk && n == 0 && k == 0 && name == "times";
   // Float#finite?, nan? and infinite? with no argument (mrbbc_flt_pred)
-  const int flt_pred = (n == 0 && k == 0 && !has_blk && !dispatch) ? (name == "finite?" ? 0 : name == "nan?" ? 1 : name == "infinite?" ? 2 : -1) : -1;
+  const int flt_pred = (n == 0 && k == 0 && !has_blk) ? (name == "finite?" ? 0 : name == "nan?" ? 1 : name == "infinite?" ? 2 : -1) : -1;
   // Array#sort_by { |x| ... } (mrbbc_ary_sort_by_blk)
-  const bool sort_by_blk = has_blk && n == 0 && k == 0 && name == "sort_by" && !dispatch;
+  const bool sort_by_blk = has_blk && n == 0 && k == 0 && name == "sort_by";
   // Integer#divmod(other) (mrbbc_divmod): the floored quotient and remainder as a pair
-  const bool divmod_one = !has_blk && n == 1 && k == 0 && name == "divmod" && !dispatch;
+  const bool divmod_one = !has_blk && n == 1 && k == 0 && name == "divmod";
   // String#to_i(base), count(obj), Array#take(n), Array#delete_at(index) and replace(other), any?(pattern), none?(pattern),
   // all?(pattern), Integer#div(other), Array#pop(n) and Encoding.find(name) (mrbbc_send1_more); with a program method of
   // the name (dispatch), the builtin of a receiver that has none (String#count beside Prism's CodeUnitsCache#count)
@@ -10080,7 +10080,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Exception#backtrace and exception (of no argument or a message), reverse_each without a block, clamp(min, max) and
   // clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
   // blockless ones is ignored, as mruby's do
-  const int core_more = (k == 0 && !dispatch)
+  const int core_more = (k == 0)
       ? (!has_blk && n == 0 && name == "backtrace" ? kCmBacktrace : !has_blk && n <= 1 && name == "exception" ? kCmException :
          !has_blk && n == 0 && name == "reverse_each" ? kCmReverseEach :
          !has_blk && (n == 1 || n == 2) && name == "clamp" ? kCmClamp : !has_blk && n == 1 && name == "truncate" ? kCmTruncate :
@@ -10139,16 +10139,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       (name == "class_eval" || name == "module_eval" || name == "instance_eval");
   // Hash#merge!(other) and its alias update: the pairs of other are set into the receiver (existing keys keep their place)
   // (mrbbc_hash_merge_bang, mrbbc_hash_update)
-  const bool hash_merge = !has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge" || name == "update") && !dispatch;
-  const bool hash_merge_blk = has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge" || name == "update") && !dispatch;
+  const bool hash_merge = !has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge" || name == "update");
+  const bool hash_merge_blk = has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge" || name == "update");
   // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
   const bool lines_plain = !has_blk && n == 0 && k == 0 && name == "each_line";
   // Integer#times without a block: the Array 0...receiver (mrbbc_int_times_ary), where the times check at the SEND0 has
   // found the next call one that gives the Enumerator's result on that Array
-  const bool times_plain = !has_blk && n == 0 && k == 0 && name == "times" && !dispatch;
+  const bool times_plain = !has_blk && n == 0 && k == 0 && name == "times";
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
-  const bool between = !has_blk && n == 2 && k == 0 && name == "between?" && !dispatch;
+  const bool between = !has_blk && n == 2 && k == 0 && name == "between?";
   // Time's methods (mrbbc_time_send; time_method), when no other builtin above takes the call
   const bool time_send = !has_blk && time_method(name, n, k);
   // the child process calls (mrbbc_process_send): a Process::Status's queries on any receiver (a NoMethodError at run time
