@@ -2145,7 +2145,8 @@ calls and `super`, first). Under `--sym-ids` the layout is the names' two-byte i
 data of the lowered code (`mrbbc_ivl_static_k`, `ivl_rom`). A name the layout lacks (one a native sets, or a class the
 lowering does not see, as `Class.new`) is learned the first time an instance sets it (`ivl_slot`; a ROM layout is
 copied to RAM first). `--ivar-slot-hints` passes a method's ivar's slot in its class's layout (`mrbbc_getiv_s`, checked
-against the receiver's layout), at the cost of an argument at every site.
+against the receiver's layout), at the cost of an argument at every site. An attribute reader or writer of a class takes the
+slot of its name in the class's layout the same way (its owner's layout; a module's accessor has none and keeps the lookup).
 
 An instance variable without a slot of its object (a name learned after the object was made, or past a full layout) is
 an entry of the object's list (`MObj.iv`, an `IvList` of symbol and value, a `GC_IVL` block that only its object refers

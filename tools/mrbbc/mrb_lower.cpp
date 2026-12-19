@@ -5430,6 +5430,8 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
 // The operands are IR operands: argv is the argument vector (a slot, or a pointer the runtime made for a splat), argc the
 // count of positional arguments (the callee's optional parameters depend on it), and kw is 1 when the call gave keyword
 // arguments (its hash is argv[argc+1]).
+long accessor_slot(const Shared &sh, int m);  // (defined with the layouts, IVAR_LAYOUT)
+
 // The body of an accessor's branch (Shared::accessors), inlined at the call site, as miura1729/mruby's JIT inlines a method
 // of three instructions whose second is GETIV or SETIV ("アクセサのインライン化"): the instance variable of the receiver
 // (argv[0]) through an inline-cache cell of this site (emit_getiv, mrbbc_setiv_ic) instead of a call of the accessor's
@@ -5441,14 +5443,18 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
   if (g_no_ic) {
     const std::string name = sym_iv_arg(sh, acc.first);
+    const long slot = accessor_slot(sh, m);  // (--ivar-slot-hints: mrbbc_getiv_s checks the receiver's layout)
+    const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
     if (acc.second) {
       const std::string v = c.fresh();
       c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
-      c.line("(eval (call void &\"" + sym_iv_fn(sh, acc.first, "mrbbc_setiv") + "\" " + argv + " " + name + " " + v + "))");
+      const std::string fn = slot >= 0 ? std::string("mrbbc_setiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_setiv");
+      c.line("(eval (call void &\"" + fn + "\" " + argv + " " + name + " " + v + hint + "))");
       c.line("(copy " + vsize() + " " + ret + " " + v + ")");
       return;
     }
-    c.line("(eval (call void &\"" + sym_iv_fn(sh, acc.first, "mrbbc_getiv") + "\" " + ret + " " + argv + " " + name + "))");
+    const std::string fn = slot >= 0 ? std::string("mrbbc_getiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_getiv");
+    c.line("(eval (call void &\"" + fn + "\" " + ret + " " + argv + " " + name + hint + "))");
     return;
   }
   if (acc.second) {
@@ -8100,6 +8106,22 @@ std::map<std::string, std::string> g_ivar_tables;               // a cref -> the
 std::string ivar_cref(std::string s) {
   for (std::size_t p = s.find('|'); p != std::string::npos; p = s.find('|', p + 2)) s.replace(p, 1, "::");
   return s;
+}
+
+// The slot of an attribute accessor's instance variable (Shared::accessors, m) in its owner class's layout, or -1. With
+// --ivar-slot-hints it is passed to mrbbc_getiv_s and mrbbc_setiv_s, which check the name at that slot of the receiver's
+// layout, so a subclass's instance (a layout of its own) takes the lookup. The owner is acc_owners (a class body's
+// attr_reader or attr_writer; a module's accessor has no layout).
+long accessor_slot(const Shared &sh, int m) {
+  if (!g_no_ic || !g_sym_ids || !g_ivar_slot_hints) return -1;
+  const auto &acc = sh.accessors.at(m);
+  if (g_strip_symtab && sh.keep_names.count(acc.first) != 0) return -1;
+  const auto owner = sh.acc_owners.find(m);
+  if (owner == sh.acc_owners.end()) return -1;
+  const auto lay = g_ivar_layout.find(ivar_cref(owner->second));
+  if (lay == g_ivar_layout.end()) return -1;
+  const auto at = std::find(lay->second.begin(), lay->second.end(), acc.first);
+  return at == lay->second.end() ? -1 : static_cast<long>(at - lay->second.begin());
 }
 
 // whether a block runs with the self of the method it is made in (not a rebinding send's block, block_self_prepare)
@@ -24119,13 +24141,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
 void lower_accessor(Shared &sh, int id) {
   const auto &acc = sh.accessors.at(id);
   const std::string ivar = sym_iv_arg(sh, acc.first);
+  const long slot = accessor_slot(sh, id);  // (--ivar-slot-hints: mrbbc_getiv_s and mrbbc_setiv_s check the receiver's layout)
+  const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
   std::ostringstream fn;
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
   if (acc.second) {
+    const std::string setter = slot >= 0 ? std::string("mrbbc_setiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_setiv");
     fn << "  (let %6 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
-       << "  (eval (call void &\"" << sym_iv_fn(sh, acc.first, "mrbbc_setiv") << "\" %1 " << ivar << " %6))\n";
+       << "  (eval (call void &\"" << setter << "\" %1 " << ivar << " %6" << hint << "))\n";
     if (!g_rc_counts && (kV() == 4 || kV() == 8)) {
       const std::string ty = kV() == 4 ? "int" : "long";
       fn << "  (let %7 " << ty << " (load " << ty << " %6))\n"
@@ -24135,7 +24160,8 @@ void lower_accessor(Shared &sh, int id) {
       return;
     }
   }
-  fn << "  (eval (call void &\"" << sym_iv_fn(sh, acc.first, "mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n"
+  const std::string getter = slot >= 0 ? std::string("mrbbc_getiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_getiv");
+  fn << "  (eval (call void &\"" << getter << "\" %0 %1 " << ivar << hint << "))\n"
      << "  (return (const int 0)))\n";
   sh.functions += fn.str();
 }
