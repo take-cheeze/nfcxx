@@ -421,8 +421,11 @@ void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
 void mrbbc_instance_method(MV *dst, const MV *cls, const MV *name, int pub);
 void mrbbc_method_unbind(MV *dst, const MV *m);
 void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj);
-void mrbbc_method_bind_call(MV *dst, MV *argv, long argc);
+void mrbbc_method_bind_call(MV *dst, MV *argv, long argc, long kw);
+void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk, long kw);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
+void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
+void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk);
 /* to_enum(:m, args) { size }: the enumerator keeps the block, which Enumerator#size calls */
 void mrbbc_to_enum_size(MV *ret, MV *argv, long argc, const MV *blk);
 void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk);
@@ -539,6 +542,8 @@ void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn))
  * argument or the default protocol of an exposed exception class/subclass. Custom hooks/objects are refused;
  * a non-exception class retains "exception object expected", and other first arguments give TypeError. */
 void mrbbc_raise_call(const MV *first, long n, const MV *second);
+void mrbbc_raise_bt(const MV *first, const MV *second, const MV *backtrace);
+void mrbbc_raise_splat(const MV *args);
 
 /* The parameters of a method (strict) or a block (not strict), as vm.c's ENTER binds them. R(1) is r1: the required (m1),
  * optional (o), rest (r, 0 or 1) and post (m2) parameters fill R(1..m1+o+r+m2) in order, the rest one with an array, and
@@ -1021,7 +1026,7 @@ enum mrbbc_blk_misc { MRBBC_B_COUNT, MRBBC_B_NONE, MRBBC_B_DELETE_IF, MRBBC_B_SO
                       MRBBC_B_STEP, MRBBC_B_EACH_SLICE, MRBBC_B_SUB, MRBBC_B_GSUB, MRBBC_B_SUB_BANG, MRBBC_B_GSUB_BANG, MRBBC_B_SCAN, MRBBC_B_ZIP,
                       MRBBC_B_GREP, MRBBC_B_GREP_V, MRBBC_B_FILL, MRBBC_B_UNIQ, MRBBC_B_UNIQ_BANG, MRBBC_B_REDUCE,
                       MRBBC_B_PARTITION, MRBBC_B_SORT_BY_BANG, MRBBC_B_MAX_BY, MRBBC_B_MIN_BY, MRBBC_B_EACH_PAIR, MRBBC_B_SUM,
-                      MRBBC_B_EACH_LINE, MRBBC_B_BSEARCH };
+                      MRBBC_B_EACH_LINE, MRBBC_B_BSEARCH, MRBBC_B_BSEARCH_INDEX };
 void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long nargs, int which);
 /* The builtins of any argument count of mrbbc_send_more, by code (args are R[a+1] on, nargs their count): slice! of a String
  * or an Array, Array#rotate and rotate!, unshift and prepend (UNSHIFT_SPLAT: args[0] is the Array of a splat), tr, tr!,

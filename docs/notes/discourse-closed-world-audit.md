@@ -515,6 +515,22 @@ The second Rails slice is `require 'active_record'` run in `nfcast-rb` by `disco
 entry is a walked one (the plain `eager_load!` calls leave `ActiveRecord::Base`, `Persistence`, `ConnectionPool` ... as
 unresolved autoloads, so the list would miss the files that define most of the names the program calls):
 
+## ActiveRecord as a closed program
+
+ActiveRecord 8.1.4.1 with ActiveSupport and its dependencies, compiled as one closed program (`scripts/mrbbc-gem-sources.rb`
+for the source list, `bc2cpp` for the bytecode, `mrbbc_lower --report-all` for the refusals). The sections below say what each
+group of refusals was and how it was fixed.
+
+### The source list must include the autoloaded files (the "program-defined name is refused" refusals)
+
+`SENDB of method 'with_connection' with a block is not lowered yet` (x24), `define_cached_method`, `defined_for?`, `save`,
+`configs_for`, `touch_attributes_with_time` ... are names the gems DO define, and the lowering is right to refuse them: the
+program did not contain the files that define them. `scripts/mrbbc-gem-sources.rb` records `$LOADED_FEATURES` after running the
+entry under CRuby, and a boot of `require 'active_record'; ActiveSupport.eager_load!; ActiveRecord.eager_load!` does not load
+`active_record/base.rb` (so no `connection_handling.rb`, no `connection_pool.rb`) nor `active_support/code_generator.rb`
+(`autoload :CodeGenerator` is not an eager autoload). The report's refusals of those names went from 70 to 0 with a boot that
+touches every pending autoload:
+
 ```ruby
 require 'active_record'
 ActiveSupport.eager_load!
@@ -589,3 +605,49 @@ inherit bundler's `RUBYOPT` and fail to find the gems) gives 846 files (863 load
 
 The run counts are of files in the 846 that name each constant (`grep -w`), a bound on what a load touches: only the files that
 call them at load time stop the boot, and none has yet. Nothing of the table is implemented: the boot has not stopped on one.
+
+# force every pending autoload: a closed program has no autoload, its files must all be in the list
+seen = {}
+walk = lambda do |mod|
+  next if seen[mod.object_id]
+  seen[mod.object_id] = true
+  mod.constants(false).each do |c|
+    (mod.const_get(c) rescue next) if mod.autoload?(c)
+    v = (mod.const_get(c) rescue nil)
+    walk.call(v) if Module === v && Module.instance_method(:name).bind_call(v).to_s.start_with?('Active', 'Concurrent', 'I18n', 'TZInfo')
+  end
+end
+%w[ActiveSupport ActiveModel ActiveRecord ActiveRecord::Base].each { |n| walk.call(Object.const_get(n)) }
+```
+
+(910 files instead of 678.) The report then has MORE functions (17,222) and different refusals (141 after the fixes below).
+`require 'pp'` in the boot is also wanted: `pretty_print` methods call `q.object_group` (PP is not in the program otherwise;
+those calls are run-time looked-up now, NoMethodError, see below).
+
+### Call and block forms
+
+- `raise Klass, msg, backtrace` (and `raise(*args)`): `mrbbc_raise_bt` checks the third argument as CRuby does (nil, a String or an
+  Array of Strings; else TypeError) and drops it, the runtime keeps no backtraces; `mrbbc_raise_splat` takes the Array's elements.
+- A call of a name that only a `define_method` of a name known at run time can answer (`before_save :x, if: ... { ... }`):
+  `dyn_dm_call` took only plain calls; it takes any shape now (block, keywords, splat), looked up on the receiver at run time
+  as a defined name's call is (`dyn_dm_block_kw.rb`). This also lowers the calls of names a missing source would have defined
+  (`object_group`, `seplist`, `tag!`): they raise NoMethodError when they run, not a build refusal.
+- `UnboundMethod#bind_call(obj, *args, k: v, &blk)`: block, splat and keywords (`method.bind_call(self, ...)`). A Method's call with
+  keywords goes through the program's keyword dispatcher `mrbbc_user_call_kw` (a weak symbol of the runtime: the lowering generates
+  it for a program that needs it, `sh.user_call_kw`).
+- `to_enum(:m, a, k: v)` and `enum_for` (with a size block too): the keyword Hash is the Enumerator's last argument, marked, and the
+  Enumerator's each calls the method with keywords (`mrbbc_to_enum_kw`, `to_enum_keywords.rb`).
+- `select!(*args, &block)`, `keep_if`, `filter!`: the splat Array must be empty. `Array#bsearch_index { }`.
+- `IO.popen` and `IO.pipe` (block or not, any arguments): the runtime has no child process pipes, so the call raises
+  NotImplementedError when it runs (`mrbbc_host_const_send`); `processor_counter.rb` only calls them lazily.
+- `undef_method(*names)`, `remove_method(*names)`, `private_class_method(*names)`: a splat's elements are the names.
+- A self call `format` with no argument is the program's method (a Kernel `format` needs an argument), also when the program
+  defines `format` on another class; a self call of `sort_by`, `each_with_index`, `max_by`, `min_by`, `partition` with a block
+  (ActiveSupport's `Enumerable#in_order_of`).
+
+### Not done
+
+- `retry` in a rescue clause of a `begin/rescue/ensure` (`mrb_b2063`, ActiveRecord's `with_raw_connection`): "a jump out of an
+  ensure-protected body". The ensure-with-one-rescue lowering (two regions, `rescue_ensure_shape`) has no jump from the rescue
+  region back to the start of the body; nested mode needs two or more ensures. Reproduced by `begin; yield; rescue E => e;
+  retry if n < 3; raise; ensure; x; end`.

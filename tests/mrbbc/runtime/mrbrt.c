@@ -7580,6 +7580,36 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   mrbbc_raise("Exception", "exception object expected");
 }
 
+/* raise(Class, message, backtrace): CRuby checks the third argument (nil, a String, or an Array of Strings) and records it as
+ * the backtrace; the runtime keeps no backtraces, so it is validated and dropped. */
+void mrbbc_raise_bt(const MV *first, const MV *second, const MV *backtrace) {
+  int ok = tag_of(backtrace) == MRBBC_NIL || tag_of(backtrace) == MRBBC_STR;
+  if (!ok && tag_of(backtrace) == MRBBC_ARY) {
+    long i;
+    ok = 1;
+    for (i = 0; i < ary_of(backtrace)->len; i++)
+      if (tag_of(&ary_of(backtrace)->items[i]) != MRBBC_STR) ok = 0;
+  }
+  if (!ok) mrbbc_raise("TypeError", "backtrace must be an Array of String or an Array of Thread::Backtrace::Location");
+  mrbbc_raise_call(first, 2, second);
+}
+
+/* raise(*args): the Array's elements are the arguments (zero to three; more is an ArgumentError). */
+void mrbbc_raise_splat(const MV *args) {
+  MV *it;
+  long n;
+  if (tag_of(args) != MRBBC_ARY) mrbbc_raise("TypeError", "exception class/object expected");
+  n = ary_of(args)->len;
+  it = ary_of(args)->items;
+  if (n > 3) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..3)", n);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (n == 3) mrbbc_raise_bt(&it[0], &it[1], &it[2]);
+  mrbbc_raise_call(n >= 1 ? &it[0] : args, n, n == 2 ? &it[1] : args);
+}
+
 /* The program's method of the name for an instance, found on its class and the superclasses (-1 when there is none, and
  * for any other value: only an instance of a program class, or of a program's subclass of Hash or Array, has methods of the
  * program).
@@ -19105,6 +19135,9 @@ void mrbbc_each_method_name(void (*fn)(const char *name, void *data), void *data
 }
 
 /* out of line: its error buffers would be in the frame of every mrbbc_yield */
+/* The program's keyword dispatcher (generated when the program calls with keywords through the runtime: the lowering's
+ * user_call_kw); absent (NULL) in a program that has none. */
+extern void mrbbc_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, long kw) __attribute__((weak));
 static void method_invoke(MV *ret, const MV *m, const MV *blk, MV *argv, long argc) __attribute__((noinline));
 
 static int frame_live(const MV *home);
@@ -20136,7 +20169,9 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
     return;
   }
   if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
-  id = user_method(&argv[0], key, n);
+  /* a keyword Hash of mrbbc_to_enum_kw (the last argument, marked) is not a positional argument of the arity check */
+  id = user_method(&argv[0], key,
+                   n >= 1 && tag_of(&argv[n + 1]) == MRBBC_HASH && HDR(ptr_of(&argv[n + 1]))->multi == MULTI_PAIRS ? n - 1 : n);
   if (id < 0 && !(argc == 2 && tag_of(&argv[0]) == MRBBC_STR && strcmp(key, "scan") == 0) && !enumbi_known(&argv[0], key, n)) {
     char msg[320];
     snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object, or a String's scan)", key);
@@ -20164,6 +20199,24 @@ void mrbbc_to_enum_size(MV *ret, MV *argv, long argc, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+/* to_enum(:m, args, key: value) and enum_for, with or without a size block (blk NULL: none): argv[0] the receiver, argv[1..argc]
+ * the name and the positional arguments, the keyword Hash after them (argv[argc + 1]). The Hash is kept as the last argument,
+ * marked (GCHdr.multi 1 on a Hash: a keyword Hash of an Enumerator), and mrbbc_enum_each passes it on as keywords. */
+static void to_enum_kw_mark(MV *argv, long argc) {
+  if (tag_of(&argv[argc + 1]) == MRBBC_HASH) HDR(ptr_of(&argv[argc + 1]))->multi = MULTI_PAIRS;
+}
+
+void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc) {
+  to_enum_kw_mark(argv, argc);
+  mrbbc_to_enum(ret, argv, argc + 1);
+}
+
+/* the same with a size block (to_enum(:m, k: v) { size }) */
+void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk) {
+  to_enum_kw_mark(argv, argc);
+  mrbbc_to_enum_size(ret, argv, argc + 1, blk);
+}
+
 /* to_enum(name = :each, *args).each { ... } and enum_for (the lowering's enum_each_site; argv[0] the receiver, argv[1..argc] the
  * name and the arguments): the program method `name` called with the arguments and the block, so the each yields what the
  * method yields and its value is the method's, as CRuby's Enumerator#each. A builtin method is not lowered. */
@@ -20175,7 +20228,7 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
   char buf[256];
   const char *key = "each";
   long n = argc > 0 ? argc - 1 : 0, k;
-  int id;
+  int id, kw = 0;
   if (n > 15) mrbbc_raise("NotImplementedError", "to_enum with more than 15 arguments is not lowered yet");
   if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
   /* a String's scan(pattern): each match yields as scan's block does, with $~ set to it (CRuby's to_enum(:scan, re).each) */
@@ -20183,8 +20236,10 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
     str_scan_blk(ret, &argv[0], &argv[2], blk);
     return;
   }
-  id = user_method(&argv[0], key, n);
-  if (id < 0 && enumbi_known(&argv[0], key, n)) {
+  /* a keyword Hash marked by mrbbc_to_enum_kw is the last argument: the method gets it as keywords */
+  if (n >= 1 && tag_of(&argv[n + 1]) == MRBBC_HASH && HDR(ptr_of(&argv[n + 1]))->multi == MULTI_PAIRS) kw = 1;
+  id = user_method(&argv[0], key, kw ? n - 1 : n);
+  if (id < 0 && !kw && enumbi_known(&argv[0], key, n)) {
     enumbi_run(ret, &argv[0], key, &argv[2], n, blk);
     return;
   }
@@ -20193,11 +20248,14 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
     snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object)", key);
     mrbbc_raise("NotImplementedError", msg);
   }
+  if (kw && mrbbc_user_call_kw == NULL)
+    mrbbc_raise("NotImplementedError", "to_enum with keyword arguments is not lowered in this program");
   mrbbc_gc_enter(&frame, roots, 1 + 16);
   rc_fput(&roots[0], *blk);
   rc_fput(&roots[1], argv[0]);
   for (k = 0; k < n; k++) mv_fstore(&roots[2 + k], argv[k + 2]);
-  mrbbc_user_call(id, ret, &roots[1], &roots[0], n);
+  if (kw) mrbbc_user_call_kw(id, ret, &roots[1], &roots[0], n - 1, 1);
+  else mrbbc_user_call(id, ret, &roots[1], &roots[0], n);
   mrbbc_gc_leave(&frame);
 }
 
@@ -20445,17 +20503,22 @@ void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj) { method_bind(dst, 
 
 /* UnboundMethod#bind_call(obj, args...): argv[0] the UnboundMethod, argv[1] obj, argv[2..argc+1]... argc counts obj and the
  * arguments (the call's operand count) */
-static void method_invoke(MV *ret, const MV *m, const MV *blk, MV *argv, long argc);
-void mrbbc_method_bind_call(MV *dst, MV *argv, long argc) {
+static void method_invoke_kw(MV *ret, const MV *m, const MV *blk, MV *argv, long argc, long kw);
+static void method_bind_call(MV *dst, MV *argv, long argc, const MV *blk, long kw) {
   MV bound;
   if (argc < 1) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
   method_bind(&bound, &argv[0], &argv[1]);
   {
     int mark = gc_protect(&bound);
-    method_invoke(dst, &bound, NULL, argv + 1, argc - 1);
+    method_invoke_kw(dst, &bound, blk, argv + 1, argc - 1, kw);
     gc_unprotect(mark);
   }
 }
+
+void mrbbc_method_bind_call(MV *dst, MV *argv, long argc, long kw) { method_bind_call(dst, argv, argc, NULL, kw); }
+
+/* bind_call(obj, args...) { block }: the block goes to the method */
+void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk, long kw) { method_bind_call(dst, argv, argc, blk, kw); }
 
 /* The call of a Method with argc arguments in argv[1..argc] (argv[0] is set to the receiver). */
 /* The entry of a program method a Method keeps (mid >= 0), as the lookup that made it found it. */
@@ -20475,13 +20538,26 @@ static void method_def(const Clo *c, MDef *d) {
   d->dm_kind = c->mdm_kind;
 }
 
+static void method_invoke_kw(MV *ret, const MV *m, const MV *blk, MV *argv, long argc, long kw);
 static void method_invoke(MV *ret, const MV *m, const MV *blk, MV *argv, long argc) {
+  method_invoke_kw(ret, m, blk, argv, argc, 0);
+}
+
+/* kw: the call gave keyword arguments (the Hash after the arguments, argv[argc + 1]), which the program's method takes as such
+ * (the program's keyword dispatcher, absent without one: NotImplementedError) */
+static void method_invoke_kw(MV *ret, const MV *m, const MV *blk, MV *argv, long argc, long kw) {
   const Clo *c = clo_of(m);
   rc_push_item(&argv[0], c->self);
   if (c->mid >= 0) {
     MDef d;
     MV b = blk != NULL ? *blk : nil_value();
     method_def(c, &d);
+    if (kw != 0) {
+      if (mrbbc_user_call_kw == NULL)
+        mrbbc_raise("NotImplementedError", "a call of a Method with keyword arguments is not lowered in this program");
+      mrbbc_user_call_kw(check_arity(&d, argc, kw), ret, argv, &b, argc, kw);
+      return;
+    }
     mrbbc_user_call(check_arity(&d, argc, 0), ret, argv, &b, argc);
     return;
   }
@@ -26385,6 +26461,11 @@ void mrbbc_host_const_send(MV *dst, MV *argv, long argc, const char *name) {
   if (strcmp(cls, "SecureRandom") == 0) {
     sr_dispatch(dst, recv, args, argc, NULL, NULL, name);
     return;
+  }
+  if (strcmp(cls, "IO") == 0 && (strcmp(name, "popen") == 0 || strcmp(name, "pipe") == 0)) {
+    char msg[80];
+    snprintf(msg, sizeof msg, "IO.%s is not lowered yet (the runtime has no child process pipes)", name);
+    mrbbc_raise("NotImplementedError", msg);
   }
   mrbbc_gc_enter(&frame, roots, 3);
   rc_fput(&roots[0], *recv);
@@ -32358,7 +32439,7 @@ static void str_to_i_base(MV *dst, const MStr *s, int64_t base) {
   int neg = 0;
   MBig acc;
   if (base < 2 || base > 36) {
-    char msg[64];
+    char msg[96];
     snprintf(msg, sizeof msg, "invalid radix %lld", (long long)base);
     mrbbc_raise("ArgumentError", msg);
   }
@@ -34440,6 +34521,15 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
     case MRBBC_CM_SELECT_BANG:
     case MRBBC_CM_KEEP_IF:
     case MRBBC_CM_FILTER_BANG:
+      if (nargs == 15) {
+        /* a splat of arguments (`select!(*args, &block)`): the Array holds none */
+        if (tag_of(&args[0]) != MRBBC_ARY || ary_of(&args[0])->len != 0) {
+          char msg[96];
+          snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)",
+                   tag_of(&args[0]) == MRBBC_ARY ? ary_of(&args[0])->len : 1L);
+          mrbbc_raise("ArgumentError", msg);
+        }
+      }
       if (is_set(recv)) {
         set_mutate(dst, recv, blk, 2, which != MRBBC_CM_KEEP_IF);
         return;
@@ -35363,7 +35453,7 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
   static const char *const names[] = {"count", "none?", "delete_if", "sort", "sort!", "inject", "each_cons", "step",
                                       "each_slice", "sub", "gsub", "sub!", "gsub!", "scan", "zip", "grep", "grep_v", "fill",
                                       "uniq", "uniq!", "reduce", "partition", "sort_by!", "max_by", "min_by", "each_pair",
-                                      "sum", "each_line", "bsearch"};
+                                      "sum", "each_line", "bsearch", "bsearch_index"};
   MV roots[10];
   MrbbcGCFrame frame;
   long i, n;
@@ -35380,11 +35470,12 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     mrbbc_each_line(dst, recv, blk, NULL, 0, NULL, 0);
     return;
   }
-  if (which == MRBBC_B_BSEARCH) {
+  if (which == MRBBC_B_BSEARCH || which == MRBBC_B_BSEARCH_INDEX) {
     int is_ary = tag_of(recv) == MRBBC_ARY;
+    int by_index = which == MRBBC_B_BSEARCH_INDEX;
     int64_t lo, hi;
     iter_block_check(blk);
-    if (!is_ary && tag_of(recv) != MRBBC_RANGE) no_method("bsearch", recv);
+    if (!is_ary && (by_index || tag_of(recv) != MRBBC_RANGE)) no_method(names[which], recv);
     if (!is_ary) {
       const MRange *range = (const MRange *)ptr_of(recv);
       if (tag_of(&range->first) != MRBBC_INT || tag_of(&range->last) != MRBBC_INT)
@@ -35408,13 +35499,13 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
       if (mrbbc_unwinding()) break;
       if (tag_of(&roots[3]) == MRBBC_INT || tag_of(&roots[3]) == MRBBC_FLT) {
         double v = tag_of(&roots[3]) == MRBBC_INT ? (double)int_of(&roots[3]) : flt_of(&roots[3]);
-        if (v == 0.0) { rc_fput(&roots[4], is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid)); break; }
+        if (v == 0.0) { rc_fput(&roots[4], is_ary && !by_index ? ary_of(&roots[0])->items[mid] : int_value(mid)); break; }
         if (v < 0.0) hi = mid;
         else lo = mid + 1;
       } else if (tag_of(&roots[3]) == MRBBC_NIL || tag_of(&roots[3]) == MRBBC_FALSE) {
         lo = mid + 1;
       } else if (tag_of(&roots[3]) == MRBBC_TRUE) {
-        rc_fput(&roots[4], is_ary ? ary_of(&roots[0])->items[mid] : int_value(mid));
+        rc_fput(&roots[4], is_ary && !by_index ? ary_of(&roots[0])->items[mid] : int_value(mid));
         hi = mid;
       } else {
         char msg[160];
