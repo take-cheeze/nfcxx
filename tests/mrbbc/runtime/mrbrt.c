@@ -33087,8 +33087,15 @@ static void send0_more(MV *dst, const MV *recv, int m) {
       return;
     case MRBBC_M_PEEK:
       no_method("peek", recv);
-    case MRBBC_M_REWIND:
-      no_method("rewind", recv);
+    case MRBBC_M_REWIND: {
+      /* a File's or a standard stream's rewind (the Enumerator's is enumobj_send0's): the host streams answer or refuse it, any
+       * other value has no rewind */
+      MV argv1[2];
+      rc_push_item(&argv1[0], *recv);
+      rc_push_item(&argv1[1], *recv);
+      mrbbc_host_send(dst, argv1, 0, "rewind");
+      return;
+    }
     case MRBBC_M_TO_R:
       rat_to_r(dst, recv, 1);
       return;
