@@ -432,6 +432,7 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk);
 void mrbbc_enum_map(MV *ret, MV *argv, long argc, const MV *blk);
 /* a builtin call of a name the program does not define, in a program with method_missing: 1 when the receiver's method_missing answers */
 int mrbbc_mm_wanted(const MV *recv, const char *name);
+int mrbbc_mm_wanted_self(const MV *recv, const char *name);
 /* send(name, ...) of a name known only at run time (no program method of it): 1 when the runtime's tables answered */
 int mrbbc_send_zero_dyn(MV *ret, const MV *recv, const MV *name);
 int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg);
@@ -1215,6 +1216,7 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
 void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name);
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_deprecate_constant(MV *dst, const MV *recv, const MV *argv, long argc);
+void mrbbc_ruby2_keywords(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);
 /* a constant of mod or its ancestors (mruby's mrb_const_defined) */

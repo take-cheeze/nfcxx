@@ -4777,8 +4777,10 @@ void mrbbc_module_lex(MV *dst, const MV *cbase, const char *name, const char *sc
 }
 
 /* Exposed core type guards, Regexp/MatchData and uncaught exception bases; NULL for other names. */
+static MClass *basic_object_cls(void);
 static MClass *core_class(const char *name) {
   if (strcmp(name, "Kernel") == 0) return kernel_module();
+  if (strcmp(name, "BasicObject") == 0) return basic_object_cls();
   if (strcmp(name, "Enumerable") == 0) return enumerable_module();
   if (strcmp(name, "Comparable") == 0) return comparable_module();
   if (strcmp(name, "Struct") == 0) return builtin_cls(BC_STRUCT);
@@ -5189,6 +5191,14 @@ void mrbbc_deprecate_constant(MV *dst, const MV *recv, const MV *argv, long argc
   (void)argc;
   if (tag_of(recv) != MRBBC_CLS) no_method("deprecate_constant", recv);
   rc_fput(dst, *recv);
+}
+
+/* Module#ruby2_keywords(*names): nothing to mark in a closed world (keywords are not flagged hashes here); nil, as CRuby's */
+void mrbbc_ruby2_keywords(MV *dst, const MV *recv, const MV *argv, long argc) {
+  (void)argv;
+  (void)argc;
+  if (tag_of(recv) != MRBBC_CLS) no_method("ruby2_keywords", recv);
+  rc_fput(dst, nil_value());
 }
 
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) {
@@ -10670,10 +10680,20 @@ static int comparable_op(int op, MV *dst, const MV *a, const MV *b) {
   return 1;
 }
 
+static int basic_rooted(const MV *v);
+void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const char *name);
 static void obj_op(int op, MV *dst, const MV *a, const MV *b) {
   int id = user_method(a, op_method(op), 1);
   if (id >= 0) {
     call_user(dst, id, a, b);
+    return;
+  }
+  if (op != MRBBC_OP_EQ && op != MRBBC_OP_NEQ && basic_rooted(a)) {
+    /* an instance of a class rooted at BasicObject has no operator of Object's or Kernel's: method_missing's (a proxy's +, <=> ...) */
+    MV argv[2], blk = nil_value();
+    argv[0] = *a;
+    argv[1] = *b;
+    mrbbc_method_missing(dst, argv, &blk, 1, op_method(op));
     return;
   }
   if (comparable_op(op, dst, a, b)) return;
@@ -12223,6 +12243,13 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     mrbbc_host_const_send(dst, argv, 1, "[]");
     return;
   }
+  if (basic_rooted(recv)) {  /* a proxy's [] (no Object method: method_missing's) */
+    MV argv[2], blk = nil_value();
+    argv[0] = *recv;
+    argv[1] = *idx;
+    mrbbc_method_missing(dst, argv, &blk, 1, "[]");
+    return;
+  }
   no_method("[]", recv);
 }
 
@@ -12276,6 +12303,14 @@ void mrbbc_setidx(const MV *recv, const MV *idx, const MV *v) {
   }
   if (tag_of(recv) != MRBBC_ARY) {
     if (tag_of(recv) == MRBBC_STR) mrbbc_raise("NotImplementedError", "String#[]= is not implemented by mrbbc");
+    if (basic_rooted(recv)) {  /* a proxy's []= */
+      MV argv[3], blk = nil_value(), ret;
+      argv[0] = *recv;
+      argv[1] = *idx;
+      argv[2] = *v;
+      mrbbc_method_missing(&ret, argv, &blk, 2, "[]=");
+      return;
+    }
     no_method("[]=", recv);
   }
   if (tag_of(idx) != MRBBC_INT) mrbbc_raise("NotImplementedError", "[]= with a non-integer index is not implemented by mrbbc");
@@ -13786,6 +13821,20 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         clo_of(&r)->munbound = clo_of(recv)->munbound;
         break;
       }
+      if (tag_of(recv) == MRBBC_CLS && cls_of(recv)->is_module && (cls_of(recv) == kernel_mod || cls_xr(cls_of(recv))->kcopy)) {
+        /* Kernel.dup: an anonymous module of Kernel's builtin methods (a closed world has no method table of it to copy) */
+        MClass *c = gc_alloc(GC_CLS, sizeof *c);
+        c->key = c->name = "Module";
+        c->is_module = 1;
+        c->anon = 1;
+        cls_x(c)->anon_id = ++anon_class_seq;
+        cls_x(c)->kcopy = 1;
+        meth_epoch++;
+        c->next = class_registry;
+        class_registry = c;
+        set_obj(&r, MRBBC_CLS, c);
+        break;
+      }
       if (tag_of(recv) != MRBBC_OBJ && tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_STR &&
           tag_of(recv) != MRBBC_HASH) {
         char message[160];
@@ -14956,6 +15005,13 @@ void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which
       const MDef *found;
       name = name_cstr(&argv[k], held, sizeof held);
       found = find_chain(c, name, NULL, &buf);
+      /* a copy of Kernel (delegate.rb's): its builtin methods are undefined by name in kcopy_answers, nothing is recorded */
+      if (found == NULL && cls_xr(c)->kcopy) continue;
+      /* a builtin the module or class inherits: CRuby has the method, so the undef is valid (recorded as undefined) */
+      if (found == NULL && (object_method_name(name) || builtin_name(name) || module_builtin_name(name))) {
+        add_def(&c->defs, persist_name(name), -1, 0, 0, 0);
+        continue;
+      }
       if (found == NULL || found->id < 0) {
         char message[512];
         snprintf(message, sizeof message, "undefined method '%s' for class %s", name, c->name);
@@ -15670,6 +15726,48 @@ static int plain_program_object(const MV *v) {
     if (c == object_cls()) return 1;
   }
   return 0;
+}
+
+/* A class whose superclass chain ends at BasicObject, not Object (`class Proxy < BasicObject`): its instances have none of
+ * Object's or Kernel's methods, only BasicObject's (basic_object_name). */
+static int basic_rooted_cls(const MClass *c) {
+  for (; c != NULL; c = c->super) {
+    if (c == object_cls()) return 0;
+    if (c == basic_cls) return 1;
+  }
+  return 0;
+}
+
+static int basic_rooted(const MV *v) { return tag_of(v) == MRBBC_OBJ && basic_cls != NULL && basic_rooted_cls(obj_of(v)->cls); }
+
+/* the methods BasicObject itself has (an instance of a BasicObject-rooted class answers these, and nothing else of the builtins) */
+static int basic_object_name(const char *name) {
+  static const char *const names[] = {"!", "!=", "==", "__id__", "__send__", "equal?", "initialize", "instance_eval",
+                                      "instance_exec", "method_missing", "singleton_method_added",
+                                      "singleton_method_removed", "singleton_method_undefined"};
+  size_t i;
+  for (i = 0; i < sizeof names / sizeof names[0]; i++)
+    if (strcmp(names[i], name) == 0) return 1;
+  return 0;
+}
+
+/* whether c or a superclass includes a copy of Kernel (delegate.rb's `include ::Kernel.dup`): the public Kernel and Object methods
+ * answer, but the ones the copy undefines (delegate.rb's list: to_s inspect !~ === <=> hash), and Kernel's private functions */
+static int kcopy_included(const MClass *c) {
+  long k;
+  for (; c != NULL; c = c->super)
+    for (k = 0; k < cls_xr(c)->ninc; k++)
+      if (cls_xr(cls_xr(c)->incs[k])->kcopy) return 1;
+  return 0;
+}
+
+static int kcopy_answers(const char *name) {
+  static const char *const undef[] = {"to_s", "inspect", "!~", "===", "<=>", "hash", NULL};
+  int i;
+  if (!object_method_name(name) || kernel_function_name(name)) return 0;
+  for (i = 0; undef[i] != NULL; i++)
+    if (strcmp(undef[i], name) == 0) return 0;
+  return 1;
 }
 
 static void not_a_name(const MV *v) {
@@ -18225,10 +18323,17 @@ int mrbbc_is_nil_value(const MV *v) { return tag_of(v) == MRBBC_NIL; }
  * name) whose class has a method_missing of its own. 1 for yes. */
 int mrbbc_mm_wanted(const MV *recv, const char *name) {
   MDef buf;
+  if (basic_rooted(recv)) return !basic_object_name(name) && !(kcopy_included(obj_of(recv)->cls) && kcopy_answers(name));  /* (no Object or Kernel method: the class's method_missing, or NoMethodError) */
   if (tag_of(recv) != MRBBC_OBJ || !plain_program_object(recv)) return 0;
   if (object_method_name(name) && !kernel_function_name(name)) return 0;  /* (Kernel's functions are private: a call with a receiver is method_missing's) */
   if (find_obj_sdef(recv, "method_missing", &buf) != NULL) return 1;
   return find_chain(obj_of(recv)->cls, "method_missing", NULL, &buf) != NULL;
+}
+
+/* the same for a self call (a private method is callable): only an instance of a class rooted at BasicObject lacks the Kernel
+ * functions, and has the method_missing's for them */
+int mrbbc_mm_wanted_self(const MV *recv, const char *name) {
+  return basic_rooted(recv) ? mrbbc_mm_wanted(recv, name) : 0;
 }
 
 /* A call no method answered, in a program that defines method_missing: the receiver's method_missing (a private one too)
@@ -20452,6 +20557,19 @@ void mrbbc_instance_method(MV *dst, const MV *cls, const MV *name, int pub) {
   d = find_chain(cls_of(cls), key, &where, &mbuf);
   if (d == NULL && cls_of(cls)->is_module) d = find_in_module(cls_of(cls), key, &mbuf);
   if (d == NULL || d->id < 0 || (pub && d->visibility != 0)) {
+    if (d == NULL && cls_of(cls) == kernel_mod && object_method_name(key) && !pub) {
+      /* ::Kernel.instance_method(:respond_to?) (delegate.rb's): the builtin by its name, run on the receiver bind_call gives
+       * (the ALIAS_BUILTIN number of the name, as `alias_method :new, :old` of a builtin has) */
+      memset(&mbuf, 0, sizeof mbuf);
+      mbuf.id = alias_builtin_id(key);
+      mbuf.min = 0;
+      mbuf.max = -1;
+      mbuf.kd = 0;
+      mbuf.fast = 0;
+      mbuf.has_proc = 0;
+      mbuf.alias_owner = NULL;
+      d = &mbuf;
+    } else {
     if (d == NULL && (builtin_name(key) || object_method_name(key)) && !pub) {
       snprintf(msg, sizeof msg, "instance_method of the builtin method '%s' is not lowered yet", key);
       mrbbc_raise("NotImplementedError", msg);
@@ -20459,6 +20577,7 @@ void mrbbc_instance_method(MV *dst, const MV *cls, const MV *name, int pub) {
     snprintf(msg, sizeof msg, "undefined method '%s' for %s '%s'", key, cls_of(cls)->is_module ? "module" : "class",
              cls_of(cls)->name);
     mrbbc_raise("NameError", msg);
+    }
   }
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], *cls);
@@ -34797,6 +34916,20 @@ static void instance_method_names(MV *dst, MClass *c, int inherit, int mode) {
     free(order);
   }
   free(mro);
+  /* BasicObject's own methods end the list of a class that is, or is rooted at, BasicObject (Object's are not listed here) */
+  if ((inherit || c == basic_cls) && basic_cls != NULL && (c == basic_cls || basic_rooted_cls(c))) {
+    static const char *const pub[] = {"!", "==", "!=", "__send__", "equal?", "instance_eval", "instance_exec", "__id__", NULL};
+    static const char *const priv[] = {"initialize", "method_missing", "singleton_method_added", "singleton_method_removed",
+                                       "singleton_method_undefined", NULL};
+    const char *const *names = mode == 2 ? priv : pub;
+    for (k = 0; names[k] != NULL; k++) {
+      MV sym = sym_value(intern(names[k]));
+      long m;
+      int seen = 0;
+      for (m = 0; m < ary_of(&roots[1])->len && !seen; m++) seen = same_value(&ary_of(&roots[1])->items[m], &sym);
+      if (!seen) mrbbc_ary_push(&roots[0], &sym);
+    }
+  }
   rc_fput(dst, roots[0]);
   mrbbc_gc_leave(&frame);
 }
@@ -35117,7 +35250,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         no_method(which == MRBBC_CX_INSTANCE_METHODS ? "instance_methods" :
                   which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? "public_instance_methods" : "private_instance_methods", recv);
       arity_range(nargs, 0, 1);
-      if (cls_of(recv) == object_cls() || cls_of(recv)->key == NULL || core_class(cls_of(recv)->name) == cls_of(recv))
+      if (cls_of(recv) == object_cls() || cls_of(recv)->key == NULL || (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls))
         mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
       instance_method_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]),
                             which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 : 2);

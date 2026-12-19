@@ -674,3 +674,39 @@ those calls are run-time looked-up now, NoMethodError, see below).
   ensure-protected body". The ensure-with-one-rescue lowering (two regions, `rescue_ensure_shape`) has no jump from the rescue
   region back to the start of the body; nested mode needs two or more ensures. Reproduced by `begin; yield; rescue E => e;
   retry if n < 3; raise; ensure; x; end`.
+
+### ActiveRecord as a closed program: BasicObject
+
+`delegate.rb` (a Ruby default gem, `Delegator`, `SimpleDelegator`) is in the closed-world list, and the boot stopped at its
+`class Delegator < BasicObject` ("the core constant BasicObject is not lowered yet"). The same idiom is
+`ActiveSupport::ProxyObject`, the ancestors of `CollectionProxy`, and the BasicObject-based DSLs. What a closed program now does
+(`tests/mrbbc/lower/basicobject_proxy`, `basicobject_proxy2`, `basicobject_selfcall`, `self_instance_methods_defined`;
+`tests/bc2cpp/mrbbc_delegate.rb` for delegate.rb itself, compared with CRuby):
+
+- **`BasicObject`** is a constant (`core_class`). An instance of a class whose superclass chain ends at BasicObject without
+  passing Object (`basic_rooted`) answers BasicObject's own methods only (`basic_object_name`). Every other name is
+  `method_missing`'s, or NoMethodError without one: a direct call (`mrbbc_mm_wanted`), a self call and a `send`/`public_send`
+  (`mrbbc_mm_wanted_self`), a binary operator (`obj_op`), `[]` and `[]=`. The lowering notes that a class has BasicObject as its
+  superclass (`Shared::basic_object`) and only then guards the names of Object and Kernel (and does not lower a self call of
+  `class`, `size` ... as the reflection fast path), so a program without a BasicObject class costs nothing.
+- `ancestors`, `superclass` and `instance_methods` end at BasicObject (`BasicObject.instance_methods` is the CRuby list).
+- **`::Kernel.raise(...)`, `Kernel.format` ...**: a send of a Kernel module function whose receiver is the constant Kernel is
+  decoded as the self call of the same name (`decode_lowered`), so `::Kernel.raise` in a BasicObject class works.
+- **`::Kernel.dup`** (delegate.rb's `kernel = ::Kernel.dup; kernel.class_eval { alias __raise__ raise; undef_method ... };
+  include kernel`) makes an anonymous module (`MClassX::kcopy`) of Kernel's builtin methods. Including it gives the instances the
+  public Kernel and Object methods (`class`, `is_a?`, `respond_to?`, `send`, `instance_of?` ...) except the ones delegate.rb
+  undefines (`to_s inspect !~ === <=> hash`, a fixed list in `kcopy_answers`) and Kernel's private functions, which are
+  `method_missing`'s (forwarded to the target). `undef_method` of a builtin name on it records nothing, `alias __raise__ raise`
+  is the alias of a builtin, and `ALIAS` and `UNDEF` are allowed in a class_eval block of a class (`class_blocks`).
+- **Smaller pieces delegate.rb needed**: `ruby2_keywords` in a class body (a no-op, `mrbbc_ruby2_keywords`);
+  `::Kernel.instance_method(:respond_to?)` (an UnboundMethod of the builtin, by its alias number);
+  `self.public_instance_methods` / `instance_methods` / `private_instance_methods` in a class body of a program that defines a
+  method of that name for other classes (`define_singleton_method :public_instance_methods` in DelegateClass); `__id__` is
+  `object_id`.
+- **Not done**: `DelegateClass(Array)` (it needs `Array.public_instance_methods`, a core class's method list, and
+  `Proc#ruby2_keywords`); `Delegator#initialize_clone`'s `clone(freeze: ...)` (a builtin with keywords is refused, the delegate.rb
+  test builds with `MRBBC_LOWER_LENIENT=1`, which makes the refusal a run-time one); constants inside a BasicObject class are
+  looked up in Object too (CRuby needs `::Object::X`: a closed program that runs under CRuby never relies on the difference);
+  `NoMethodError#name`, `Kernel.method_defined?`/`private_method_defined?` of the builtin names; `instance_methods(false)` of a
+  class made of endless defs lists a wrong name (`:"<sym>"`, found while testing, on a plain class too: not fixed here); a
+  BasicObject class's dynamic `send(:[]=, ...)` (a computed name) is refused as before.
