@@ -1,0 +1,40 @@
+-- `clamp` (tests/antt/contracts/clamp.cpp) keeps its contract, `lo ≤ hi` implies `lo ≤ result`, against the semantics of
+-- antt/src/Ir.antt. The run of the function at symbolic arguments computes to a tree of `cond`s on its two comparisons; `Key`
+-- reads such a tree back, by cases on the two tests, and the order facts come from what a test means (`ltB_true`, `ltB_false`).
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from std.Bool use Bool, true, false, not, cond
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+from std.List use List, [], ◌∷◌
+from nfcxx.Ir use exec, app, valOf, value, run, finish, ret, eqB, b2n, ltB, ltB_true, ltB_false
+from native.Decide use ℕ_discrete, dec_lt
+from nfcxx.GenClamp use clamp_spec, clamp_fn
+
+Key : (d1 d2 : Bool) (p q t r : ℕ)
+  → finish (cond (not (eqB (b2n d1) 0)) (ret p) (cond (not (eqB (b2n d2) 0)) (ret q) (ret t))) ≡ value r
+  → ((d1 ≡ true) × (p ≡ r)) ⊎ ((d1 ≡ false) × (d2 ≡ true) × (q ≡ r)) ⊎ ((d1 ≡ false) × (d2 ≡ false) × (t ≡ r))
+unfolding ℕ_discrete dec_lt
+Key true d2 p q t r h = inl (refl, ap {B = ℕ} valOf h)
+Key false true p q t r h = inr (inl (refl, refl, ap {B = ℕ} valOf h))
+Key false false p q t r h = inr (inr (refl, refl, ap {B = ℕ} valOf h))
+
+pub clamp_proved : clamp_spec
+unfolding exec app ℕ_discrete dec_lt
+clamp_proved lo hi x hlo hhi hx hreq r h =
+  elim (Key (ltB (x % 2 ^ 32) (lo % 2 ^ 32)) (ltB (hi % 2 ^ 32) (x % 2 ^ 32)) _ _ _ _ h)
+    [ inl (e1, e) ↦ omega
+    | inr (inl (e1, e2, e)) ↦ omega
+    | inr (inr (e1, e2, e)) ↦ omega (ltB_false _ _ e1) ]
+
+-- The spec is not vacuous: runs that finish within its fuel, one for each way out of the function.
+pub clamp_sample_inside : run 100 clamp_fn (3 ∷ 9 ∷ 5 ∷ []) ≡ value 5
+unfolding exec app ℕ_discrete dec_lt ltB
+clamp_sample_inside = refl
+
+pub clamp_sample_below : run 100 clamp_fn (3 ∷ 9 ∷ 1 ∷ []) ≡ value 3
+unfolding exec app ℕ_discrete dec_lt ltB
+clamp_sample_below = refl
+
+pub clamp_sample_above : run 100 clamp_fn (3 ∷ 9 ∷ 20 ∷ []) ≡ value 9
+unfolding exec app ℕ_discrete dec_lt ltB
+clamp_sample_above = refl

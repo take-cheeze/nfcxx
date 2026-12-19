@@ -1,0 +1,15 @@
+(ir-module "sum_loop.cpp" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+
+(function "sum_to_ten"
+  (ret unsigned_int)
+  (params)
+  (let %0 unsigned_int (const unsigned_int 0))
+  (let %1 unsigned_int (const unsigned_int 1))
+  (loop (body
+    (let %2 bool (lt.u unsigned_int %1 (const unsigned_int 11)))
+    (if %2 (then) (else (break)))
+    (let %3 unsigned_int (wadd unsigned_int %0 %1))
+    (set %0 %3))
+    (step (let %4 unsigned_int (wadd unsigned_int %1 (const unsigned_int 1))) (set %1 %4)))
+  (return %0))
+(contract "sum_to_ten" (at "sum_loop.cpp" 1) (name "sum_to_ten") (params "") (result "\342\204\225") (uses "from Prim.Native.Nat use \342\204\225" "from std.Path use \342\227\214\342\211\241\342\227\214") (ensures "result \342\211\241 55"))

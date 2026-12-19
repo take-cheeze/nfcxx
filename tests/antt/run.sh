@@ -24,7 +24,7 @@ fi
 # 2. The slow kernel rechecks the core terms of the check, and shows the statement of the theorem it proved.
 if [ -n "$core" ]; then
   for name in nfcxx.Poly.valid_sound nfcxx.Poly.commute nfcxx.Poly.hoist nfcxx.Poly.split_spec; do
-    if ! "$core" --show "$name" "$ANTT_CACHE_DIR" > "$tmp/core.log" 2>&1 || ! grep -q 'axioms: none' "$tmp/core.log"; then
+    if ! "$core" --allow-native-ext nat --show "$name" "$ANTT_CACHE_DIR" > "$tmp/core.log" 2>&1 || ! grep -q 'axioms: none' "$tmp/core.log"; then
       echo "FAIL tests/antt: antt-core --show $name"; tail -5 "$tmp/core.log"; fail=1
     fi
   done
@@ -35,10 +35,12 @@ fi
 mkdir -p "$tmp/bad"
 cp -r "$root/antt/src" "$tmp/bad/src"
 cp "$root/antt/antt-project.json" "$tmp/bad/"
-sed -i "s#\"\\.\\./build/antt/lib\"#\"$root/build/antt/lib\"#" "$tmp/bad/antt-project.json"
+sed -i "s#\.\./build/antt/lib#$root/build/antt/lib#g" "$tmp/bad/antt-project.json"
 cat "$root/tests/antt/Bad.antt" >> "$tmp/bad/src/PolyExample.antt"
 if (cd "$tmp/bad" && ANTT_CACHE_DIR=$tmp/cache-bad "$antt" check src > "$tmp/bad.log" 2>&1); then
   echo "FAIL tests/antt: a wrong proof was accepted"; fail=1
+elif ! grep -q "PolyExample.antt:.*TypeMismatch" "$tmp/bad.log"; then
+  echo "FAIL tests/antt: the wrong proof was refused, but not at its claim"; head -5 "$tmp/bad.log"; fail=1
 else
   echo "ok: a wrong proof (a swapped pair claimed valid) is refused"
 fi
@@ -53,7 +55,7 @@ for case in ok:valid moved:invalid small:valid; do
   ruby "$root/tests/antt/mktrace.rb" "$kind" "$tmp/$kind.txt" || { echo "FAIL tests/antt: trace $kind"; fail=1; continue; }
   rm -rf "$tmp/tr"; mkdir -p "$tmp/tr"
   cp -r "$root/antt/src" "$tmp/tr/src"
-  sed "s#\"\.\./build/antt/lib\"#\"$root/build/antt/lib\"#" "$root/antt/antt-project.json" > "$tmp/tr/antt-project.json"
+  sed "s#\.\./build/antt/lib#$root/build/antt/lib#g" "$root/antt/antt-project.json" > "$tmp/tr/antt-project.json"
   ruby "$root/scripts/uopgen/antt_trace.rb" --expect=$want "$tmp/$kind.txt" > "$tmp/tr/src/Trace.antt"
   echo "mod Trace" >> "$tmp/tr/src/Lib.antt"
   if (cd "$tmp/tr" && ANTT_CACHE_DIR=$tmp/cache-tr "$antt" check src > "$tmp/tr.log" 2>&1); then
@@ -91,4 +93,74 @@ for f in nofn open; do
   fi
 done
 echo "ok: contracts: a clause before any fn, and an unclosed brace, are refused"
+
+# 6. One lowering (docs/notes/antt-contracts.md): the Path B back end carries the contracts of the magic comments into the IR,
+# bound to the function defined below each (NFCXX_IR_CONTRACTS, scripts/antt-contracts.rb --ir). Needs build/pathb (scripts/setup-pathb.sh).
+cpfe=${PATHB_CPFE:-$root/build/pathb/cmake/bin/cpfe}
+if [ -x "$cpfe" ]; then
+  (cd "$root" && ruby scripts/antt-contracts.rb --ir="$tmp/clamp.contracts" tests/antt/contracts/clamp.cpp > /dev/null)
+  if (cd "$root" && NFCXX_IR_CONTRACTS="$tmp/clamp.contracts" ruby scripts/pathb-dump.rb --ir tests/antt/contracts/clamp.cpp > "$tmp/with.ir" 2>"$tmp/with.err") &&
+     (cd "$root" && ruby scripts/pathb-dump.rb --ir tests/antt/contracts/clamp.cpp > "$tmp/without.ir" 2>/dev/null); then
+    if grep -q '^(contract "_Z5clampjjj" (at "tests/antt/contracts/clamp.cpp" 6) (name "clamp")' "$tmp/with.ir" &&
+       grep -q '^(contract "_Z5twicej" ' "$tmp/with.ir" &&
+       grep -q '^(unsupported contract declared: no function is defined below' "$tmp/with.ir"; then
+      echo "ok: the IR carries the contracts, bound to _Z5clampjjj and _Z5twicej; a contract with no body is reported"
+    else
+      echo "FAIL tests/antt: contracts in the IR"; grep -n "contract" "$tmp/with.ir" | cut -c1-160; fail=1
+    fi
+    if grep -q "contract" "$tmp/without.ir" || ! diff <(grep -v '^(contract\|^(unsupported contract' "$tmp/with.ir") "$tmp/without.ir" > /dev/null; then
+      echo "FAIL tests/antt: the IR without NFCXX_IR_CONTRACTS differs, or the contracts changed the rest of it"; fail=1
+    else
+      echo "ok: without NFCXX_IR_CONTRACTS the IR is the same, and the contracts change nothing else"
+    fi
+  else
+    echo "FAIL tests/antt: lowering clamp.cpp"; cat "$tmp/with.err"; fail=1
+  fi
+else
+  echo "  (build/pathb not built: the contracts in the IR are skipped; scripts/setup-pathb.sh)"
+fi
+
+# 7. From the IR to a statement and a proof (docs/notes/antt-contracts.md): scripts/antt-ir.rb turns the IR of clamp.cpp, with the
+# contracts that the lowering carried, into AnTT (the function as a term of antt/src/Ir.antt, the contract as a statement), and
+# the hand-written proofs in tests/antt/contracts check against it: `clamp` keeps `lo <= hi => lo <= result` for every 32-bit
+# argument, `twice` returns (2 * n) mod 2^32. A contract that is false of the IR, and a function outside the subset, are refused.
+if [ -x "$cpfe" ]; then
+  mkdir -p "$tmp/ir"
+  (cd "$root" && NFCXX_IR_CONTRACTS="$tmp/clamp.contracts" ruby scripts/pathb-dump.rb --ir tests/antt/contracts/clamp.cpp > "$tmp/ir/clamp.ir" 2>/dev/null)
+  if ruby "$root/scripts/antt-ir.rb" --check --recheck=nfcxx.ClampProof.clamp_proved,nfcxx.TwiceProof.twice_proved --proof="$c/ClampProof.antt" --proof="$c/TwiceProof.antt" "$tmp/ir/clamp.ir" > "$tmp/air.log" 2>&1; then
+    echo "ok: the IR of clamp and twice keeps the contracts of the magic comments (proved against antt/src/Ir.antt)"
+    grep "rechecked" "$tmp/air.log" | sed 's/^antt-ir: /    /' 
+  else
+    echo "FAIL tests/antt: antt-ir on clamp.cpp"; grep -v warning "$tmp/air.log" | head -20; fail=1
+  fi
+  # the contract of clamp made false: the proof of the true one no longer fits
+  sed 's#^//@ ensures { lo ≤ result }#//@ ensures { result ≤ lo }#' "$c/clamp.cpp" > "$tmp/ir/clampf.cpp"
+  (cd "$tmp/ir" && ruby "$root/scripts/antt-contracts.rb" --ir=clampf.contracts clampf.cpp > /dev/null &&
+   NFCXX_IR_CONTRACTS="$tmp/ir/clampf.contracts" ruby "$root/scripts/pathb-dump.rb" --ir "$tmp/ir/clampf.cpp" > clampf.ir 2>/dev/null)
+  sed 's/GenClamp/GenClampf/' "$c/ClampProof.antt" > "$tmp/ir/ClampProof.antt"
+  if ruby "$root/scripts/antt-ir.rb" --check --proof="$tmp/ir/ClampProof.antt" "$tmp/ir/clampf.ir" > "$tmp/air2.log" 2>&1; then
+    echo "FAIL tests/antt: the proof of a true contract was accepted for a false one"; fail=1
+  elif grep -q "ClampProof.antt:.*\(TacticRefused\|TypeMismatch\)" "$tmp/air2.log"; then
+    echo "ok: a contract that is false of the IR is refused (the proof of the true one does not fit)"
+  else
+    echo "FAIL tests/antt: the false contract was refused, but not at the proof"; grep -v warning "$tmp/air2.log" | head; fail=1
+  fi
+  # a function outside the subset (a signed parameter) is named, not skipped
+  printf '//@ from Prim.Native.Nat use ℕ\n//@ fn neg (n : ℕ) : ℕ\nint neg(int n) { return -n; }\n' > "$tmp/ir/neg.cpp"
+  (cd "$tmp/ir" && ruby "$root/scripts/antt-contracts.rb" --ir=neg.contracts neg.cpp > /dev/null &&
+   NFCXX_IR_CONTRACTS="$tmp/ir/neg.contracts" ruby "$root/scripts/pathb-dump.rb" --ir "$tmp/ir/neg.cpp" > neg.ir 2>/dev/null)
+  if ruby "$root/scripts/antt-ir.rb" --out="$tmp/ir/negp" "$tmp/ir/neg.ir" > "$tmp/air3.log" 2>&1; then
+    echo "FAIL tests/antt: a signed function was accepted into the subset"; fail=1
+  elif grep -q "is not in the subset" "$tmp/air3.log"; then
+    echo "ok: a function outside the subset is refused with its reason ($(grep -o 'the type [^ ]* is not in the subset' "$tmp/air3.log" | head -1))"
+  else
+    echo "FAIL tests/antt: the refusal of neg.cpp does not say why"; cat "$tmp/air3.log"; fail=1
+  fi
+fi
+# The loop of the semantics, from a hand-written IR with a contract.
+if ruby "$root/scripts/antt-ir.rb" --check --proof="$c/SumLoopProof.antt" "$c/sum_loop.ir" > "$tmp/air4.log" 2>&1; then
+  echo "ok: a loop with break and step, from IR text, runs to 55 in antt/src/Ir.antt and its contract is proved"
+else
+  echo "FAIL tests/antt: sum_loop.ir"; grep -v warning "$tmp/air4.log" | head; fail=1
+fi
 exit $fail

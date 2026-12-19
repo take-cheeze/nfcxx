@@ -28,6 +28,9 @@ standard library with its links resolved (`cp -rL`; the library keeps ported fil
   pair in the same order; `valid_sound` proves that `tgt` then ends in `src`'s state for any meaning of the instances
   (`Sem`) that writes only its write locations and computes them only from its read locations. The proof goes through
   `split_spec`, `exec_append`, `commute` and `hoist`, as the Lean one does.
+- `src/Ir.antt`: the IR of nfcxx (`docs/notes/pathb-stage2.md`) in AnTT, a subset (unsigned integers, registers, slots, `if`, `loop`)
+  with an executable semantics, for the proofs about C++ functions of `docs/notes/antt-contracts.md`.
+- `src/NatEq.antt`: equality of naturals with its soundness, for the traces.
 - `src/PolyExample.antt`: three instances over two locations. `valid` is computed by `refl`: a hoisting that keeps every
   conflicting pair in order is valid; a swap of a conflicting pair, an instance that is not in the source, and one that runs
   twice are not.
