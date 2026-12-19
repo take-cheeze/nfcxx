@@ -47,7 +47,8 @@ mutual
     setS : ℕ → Op → Stmt
     storeS : Ty → ℕ → Op → Stmt
     ifS : Op → Prog → Prog → Stmt
-    loopS : Prog → Prog → Stmt
+    -- a loop, with a number (its place among the loops of the function, which names its invariant in antt/src/Hoare.antt), its body and its step
+    loopS : ℕ → Prog → Prog → Stmt
     brkS : Stmt
     contS : Stmt
     retS : Op → Stmt
@@ -104,8 +105,13 @@ abbrev pub b2n : Bool → ℕ
 b2n true = 1
 b2n false = 0
 
+-- A table with one entry written again; an entry that is not written is `none`. `updO` writes a cell that may be unset (for the
+-- slots of a loop invariant that a loop does not mention), `upd` a value.
+abbrev pub updO : (ℕ → Option ℕ) → ℕ → Option ℕ → ℕ → Option ℕ
+updO f k c j = cond (eqB j k) c (f j)
+
 abbrev pub upd : (ℕ → Option ℕ) → ℕ → ℕ → ℕ → Option ℕ
-upd f k v j = cond (eqB j k) (some v) (f j)
+upd f k v = updO f k (some v)
 
 abbrev pub setReg : St → ℕ → ℕ → St
 setReg s k v = record { regs = upd s.regs k v; slots = s.slots }
@@ -192,9 +198,9 @@ exec (suc k) s (pseq (setS r o) rest) = withVal (evalOp s o) (λ v. exec k (setR
 exec (suc k) s (pseq (storeS t sl o) rest) = withVal (evalOp s o) (λ v. exec k (setSlot s sl v) rest)
 exec (suc k) s (pseq (ifS c t e) rest) =
   withVal (evalOp s c) (λ v. cond (not (eqB v 0)) (exec k s (app t rest)) (exec k s (app e rest)))
-exec (suc k) s (pseq (loopS body stp) rest) =
+exec (suc k) s (pseq (loopS id body stp) rest) =
   afterBody (exec k s body)
-    (λ s'. andThen (exec k s' stp) (λ s''. exec k s'' (pseq (loopS body stp) rest)))
+    (λ s'. andThen (exec k s' stp) (λ s''. exec k s'' (pseq (loopS id body stp) rest)))
     (λ s'. exec k s' rest)
 exec (suc k) s (pseq brkS rest) = brk s
 exec (suc k) s (pseq contS rest) = cont s

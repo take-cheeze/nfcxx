@@ -98,6 +98,84 @@ or `goto`. It has not been compared with the Lean one on common IR (the Lean che
 AnTT's native numbers (`Prim.Native.Nat`): `antt-core` reports how many items took an answer from native code (63 for `clamp_proved`),
 and those are believed, not rechecked.
 
+## One command: `scripts/antt-verify.rb`
+
+The proofs are wired to the original source: the C++ file names its proof modules in magic comments (`//@ proof ClampProof.antt`, a
+path relative to the source), and one command takes it from there.
+
+    ruby scripts/antt-verify.rb tests/antt/contracts/clamp.cpp
+      slow kernel: ClampProof.clamp_proved: it rests on 283 other items; ...; axioms: none
+      antt-verify: clamp: proved
+      antt-verify: tests/antt/contracts/clamp.cpp: verified: 2 contract(s), fuel 100
+
+It reads the contracts (`antt-contracts.rb --ir`), lowers the unit to the IR with them (`pathb-dump.rb --ir` under
+`NFCXX_IR_CONTRACTS`), has `antt-ir.rb` write each function and statement and check the named proofs, and has the slow kernel recheck
+every `NAME_proved`. The verdict is "verified" only when every contract is bound to a function that the IR subset holds, and each has
+a theorem `pub NAME_proved : NAME_spec` in a proof module; a contract with no function below it, or with no theorem, is refused by
+name (`--allow-unproved` lists the missing theorems and only types the statements). Needs `build/antt` and `build/pathb`.
+
+## Verification conditions (`antt/src/Hoare.antt`)
+
+`wp k p Q s` is the verification condition of a loop-free program `p`, run from the state `s` with fuel `k`: the proposition that, if
+it holds, every `return` of the run meets `Q`. A statement that reads a value asks for the rest from the new state, a branch asks for
+both arms (each with the statements after it, as `exec` runs them, so a branch is a pair of implications), and `return` asks for `Q`.
+`wp_sound` proves, for every fuel, that a proof of `wp` is a proof of what `exec` returns; `run_sound` carries that to `run`, which
+is what `NAME_spec` is about. So a proof of a function is the proof of its `wp`, and `wp` computes: of `clamp` it is a pair of
+implications for each of its two branches, and what is left at each way out is arithmetic, `omega`'s, from what the comparisons
+said (`ltB_true`, `ltB_false`).
+
+    clamp_proved lo hi x hlo hhi hx hreq r h =
+      run_sound 100 clamp_fn (lo ∷ hi ∷ x ∷ []) (λ v. clamp_ensures_0 lo hi x v) r
+        (λ n. omega, λ z1. (λ n2. omega, λ z2. omega (ltB_false _ _ (b2n_zero _ z1)))) h
+
+`tests/antt/contracts/ClampProof.antt`, `TwiceProof.antt` and `Max3Proof.antt` (two branches in a row, four ways out) are written so.
+The proof term still follows the shape of the branches, by hand, but it no longer depends on how the run computes: the first
+version of `clamp`'s proof matched the computed `cond` tree of `exec`, and this one does not.
+
+**Loops, through an invariant.** `wpc invs m p N B C Q s` is the general form: `N`, `B` and `C` say what a normal end, a `break` and a
+`continue` must meet, `Q` a `return`, and `invs n` is the invariant of loop number `n` (the loops of a function are numbered in the
+order of the source, `loopS` carries the number). For a loop the condition asks for the invariant at the start, and that the body,
+from any state that has it, ends by `break` in a state from which the statements after the loop meet the contract, or normally or by
+`continue` in a state from which the step ends normally in the invariant: the usual rule for partial correctness. `wp_sound` is
+proved for it too, by induction on the fuel (the loop calls itself at the fuel that is left), and `run_sound_inv invs` carries it
+to `run`. `wp` and `run_sound` are the loop-free case (`invs` empty: a loop in them asks for ⊥).
+
+    mul3_proved n hn hreq r h =
+      run_sound_inv (mul3_invs n) 100 mul3_fn (n ∷ []) (λ v. mul3_ensures_0 n v) r
+        ( (0, 0, refl, (omega, refl))                                -- the invariant holds at the start
+        , λ s' inv. rw (st_slots s' _ inv.2)                         -- from any state with it, the slots are known
+            ( λ nn. ((inv.0 + 3) % 2 ^ 32, (inv.1 + 1) % 2 ^ 32, fun_ext (λ j. grind_qf), (omega (..), omega (..)))  -- the body keeps it
+            , λ zz. omega (ltB_false _ _ (b2n_zero _ zz)) ) ) h     -- `break`: not (i < n), so s = 3 * n
+
+**The invariant is a magic comment**, inside the function above its loop, and `antt-ir.rb` generates `NAME_inv_K` and `NAME_invs` from it:
+
+    unsigned mul3(unsigned n) {
+      unsigned s = 0;
+      //@ invariant { (i ≤ n) × (s ≡ 3 * i) }
+      for (unsigned i = 0; i < n; i++) s += 3;
+      return s;
+    }
+
+The clause is an AnTT term over the names of the source: an argument is the argument (its slot holds it reduced to its type, and the loop
+is taken not to write it), a local that the clause names is the value that its slot holds, and a local that it does not name is a cell
+that may be set or not (`(c_t : Option ℕ)`). The generated invariant is `(s : ℕ) × (i : ℕ) × (st.slots ≡ ...) × (clause)`: the values,
+the slots of the state (all of them, in the order of the IR's `(slot ...)` lines), and the clause. The nth clause of a function is the nth
+loop's (in source order, as the IR numbers them), and a function with some clauses has one for each loop; a function with none is proved by
+running it. `antt-ir.rb` takes a clause that sits between the lines of the contract and the function as part of the contract (`at` is where the
+contract ends, so a clause inside the body does not move it).
+
+`tests/antt/contracts/Mul3Proof.antt` is that, for `requires n ≤ 1000` and `ensures result ≡ 3 * n`, and `Sum5Proof.antt` for two accumulators
+and a local `t` that the clause does not name (its cell is `some i`, written by the loop). Both are verified from the C++ source by
+`antt-verify.rb` and rechecked by the slow kernel. A wrong invariant (`s ≡ 3 * i + 1`), a false contract (`result ≡ 4 * n`) and an extra
+clause are refused.
+
+What is by hand: the proof term follows the branches and the loop (a pair for each, the facts of each way out for `omega`), and the
+witnesses of the new state (the values the body writes). What is not: the equation of the new state with the invariant's, which is a case
+split on which slot is read (`fun_ext (λ j. grind_qf)`, for any number of slots), and the rewriting of the state (`st_slots`).
+
+`Safe`-style promises are partial correctness: a run that traps or gives up promises nothing, and the depth `m` of the condition
+is a bound that a proof needs enough of (at 0 it is ⊥).
+
 ## Tests
 
 `tests/antt/run.sh` (step 5): samples in C++, Ruby and Haskell (`tests/antt/contracts/sample.*`) are accepted, an ill-typed clause
@@ -105,4 +183,5 @@ and those are believed, not rechecked.
 `tests/antt/contracts/clamp.cpp` lowers with the contracts bound to `_Z5clampjjj` and `_Z5twicej`, a contract with no body is reported,
 and without the variable the IR is unchanged. Step 7: the proofs above check, the slow kernel rechecks them with no axiom, a false
 contract and a function outside the subset are refused (the first at the proof, the second with the type that is not in the subset),
-and the loop runs to 55.
+and the loop runs to 55. Step 8: `antt-verify.rb` on `clamp.cpp` (both contracts verified, with the slow kernel), on `unbound.cpp` (refused, no
+function below the contract), and on a copy without the `proof` lines (refused, naming `clamp` and `twice`). Step 9: `max3.cpp` verified, and refused with a false contract. Step 10: `mul3.cpp` (a loop, through the invariant of its source) verified; a wrong invariant and a false contract refused. Step 11: `sum5.cpp` (two accumulators and a cell the invariant does not name) verified; a proof by invariant of a loop with no clause, and two clauses for one loop, refused.

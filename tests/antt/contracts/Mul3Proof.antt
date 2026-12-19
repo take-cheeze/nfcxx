@@ -1,0 +1,43 @@
+-- `mul3` (tests/antt/contracts/mul3.cpp) returns 3 * n for every n up to a thousand, through the verification conditions of
+-- antt/src/Hoare.antt and the invariant of its loop, which the source states (`//@ invariant { (i ≤ n) × (s ≡ 3 * i) }`) and
+-- antt-ir.rb turns into `mul3_invs`: the slots hold n (reduced to 32 bits), the sum and the counter, and the clause holds. `wpc` asks for
+-- the invariant at the start, and for the body from any state that has it. In that state `rw` puts the slots in (`st_slots`), so that the
+-- body computes; the new state is the old one with the sum and the counter written again, which is the state with the new values
+-- (`fun_ext` and `grind_qf`, a case split on which slot is read); a `break` leaves with `¬ (i < n)`, so `i = n` and the sum is 3 * n.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from std.Bool use Bool, true, false
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl
+from std.List use List, [], ◌∷◌
+from nfcxx.Ir use exec, app, run, value, b2n, ltB, ltB_true, ltB_false, St, upd
+from std.Path use fun_ext
+from nfcxx.Hoare use wp, wpc, run_sound_inv, st_slots
+from native.Decide use ℕ_discrete, dec_lt
+from nfcxx.GenMul3 use mul3_spec, mul3_fn, mul3_ensures_0, mul3_invs
+
+b2n_zero : (d : Bool) → b2n d ≡ 0 → d ≡ false
+b2n_zero true e = absurd omega
+b2n_zero false e = refl
+
+b2n_pos : (d : Bool) → (b2n d ≡ 0 → ⊥) → d ≡ true
+b2n_pos true e = refl
+b2n_pos false e = absurd (e refl)
+
+pub mul3_proved : mul3_spec
+unfolding wpc ℕ_discrete app
+mul3_proved n hn hreq r h =
+  run_sound_inv (mul3_invs n) 100 mul3_fn (n ∷ []) (λ v. mul3_ensures_0 n v) r
+    ( (0, 0, refl, (omega, refl))
+    , λ s' inv. rw (st_slots s' _ inv.2)
+        ( λ nn. ((inv.0 + 3) % 2 ^ 32, (inv.1 + 1) % 2 ^ 32, fun_ext (λ j. grind_qf),
+                 (omega (ltB_true _ _ (b2n_pos _ nn)), omega (ltB_true _ _ (b2n_pos _ nn))))
+        , λ zz. omega (ltB_false _ _ (b2n_zero _ zz)) ) ) h
+
+-- The spec is not vacuous: runs that finish within its fuel (the loop is run three and zero times).
+pub mul3_sample : run 100 mul3_fn (4 ∷ []) ≡ value 12
+unfolding exec app ℕ_discrete dec_lt ltB
+mul3_sample = refl
+
+pub mul3_sample_zero : run 100 mul3_fn (0 ∷ []) ≡ value 0
+unfolding exec app ℕ_discrete dec_lt ltB
+mul3_sample_zero = refl
