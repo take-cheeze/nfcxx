@@ -73,7 +73,7 @@ struct Obj {
   std::vector<std::string> params;
   std::shared_ptr<struct Scope> closure;
   // native
-  std::function<Value(const std::vector<Value>&)> native;
+  std::function<Value(const std::vector<Value>&, Scope&)> native;
   std::string name;
   std::string method_name; // for Dictionary methods
   Value bound_receiver;     // set by incontextof
