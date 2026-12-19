@@ -633,6 +633,26 @@ else
   fail=1
 fi
 
+# IVAR_MODULE (--ivar-slot-hints): a module's methods and accessors read and write their instance variables at a slot every
+# receiver's layout has the name at (mrbbc_getiv_s, mrbbc_setiv_s), so ivar_module_slots.rb has no dynamic ivar site. In
+# ivar_module_slots_break.rb the class D includes the module without setting @tag, which only A and B set: the one read of
+# @tag in the module's label keeps the name lookup (mrbbc_getiv_i), the other sites stay static.
+ivar_dyn() { "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$1" 2> /dev/null |
+  grep -c '&"mrbbc_\(getiv\|setiv\)_i"'; }
+if "$MRBC" -o "$work/ivmod.rite" "$dir/ivar_module_slots.rb" > /dev/null 2>&1 &&
+  "$MRBC" -o "$work/ivmod_break.rite" "$dir/ivar_module_slots_break.rb" > /dev/null 2>&1; then
+  static_dyn=$(ivar_dyn "$work/ivmod.rite") break_dyn=$(ivar_dyn "$work/ivmod_break.rite")
+  static_s=$("$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/ivmod.rite" 2> /dev/null |
+    grep -c '&"mrbbc_\(getiv\|setiv\)_s"')
+  if [ "$static_dyn" != 0 ] || [ "$static_s" -lt 10 ] || [ "$break_dyn" != 1 ]; then
+    echo "FAIL module slots: dynamic ivar sites [$static_dyn static, $break_dyn with a receiver that lacks the name], expected 0 and 1; static sites $static_s"
+    fail=1
+  fi
+else
+  echo "FAIL module slots: mrbc failed"
+  fail=1
+fi
+
 if [ -f "$work/wide_blob.ir" ] && ! grep -q '&"mrbbc_symtab_init_blob" .*(const long [1-9][0-9]*)))' "$work/wide_blob.ir"; then
   echo "FAIL wide blob: the table's names do not pass 64 KiB"
   fail=1
