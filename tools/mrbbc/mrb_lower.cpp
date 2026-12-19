@@ -9804,6 +9804,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_data_members\" " + c.reg(a) + " " + c.reg(a) + "))");
     return;
   }
+  // Module#ruby2_keywords(names...) (a `class << self` body's call is an explicit one on the singleton class): nil
+  if (!dispatch && !has_blk && name == "ruby2_keywords" && k == 0 && n != 15) {
+    store_tag(c, c.reg(a), kTagNil);
+    return;
+  }
   if (!dispatch && !has_blk && name == "with" && n != 15 && k != 15) {
     sh.shadow.insert(name);
     const CallArgs ca = emit_call_args(c, "withargv" + std::to_string(in.pc), c.reg(a), a, n, k);
@@ -9959,6 +9964,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool uri = sh.uses_uri && !has_blk &&
                    ((k == 0 && uri_method(name, n)) || (n == 0 && k != 0 && name == "encode_www_form"));
   const bool instance_eval_block = has_blk && n == 0 && k == 0 && name == "instance_eval";
+  // class_eval, module_eval, class_exec, module_exec (a block of any kind) and instance_exec(args) { } of a receiver the
+  // program's method of the name (CodeGenerator::MethodSet#class_eval) does not answer: the builtin, in the chain's branch
+  // the lookup found nothing in (mrbbc_eval_blk_val, mrbbc_instance_exec); without a program method of the name the
+  // forms before the chain take the call
+  const bool eval_blk_dyn = dispatch && has_blk && k == 0 && n != 15 &&
+      (((name == "class_eval" || name == "module_eval") && n == 0) || name == "class_exec" || name == "module_exec");
+  const bool inst_exec_dyn = dispatch && has_blk && k == 0 && n != 15 && name == "instance_exec";
   const bool then_yield = has_blk && n == 0 && k == 0 && (name == "then" || name == "yield_self");
   const bool loop = has_blk && n == 0 && k == 0 && name == "loop";
   // respond_to?(name, include_all): CRuby's answer, which counts a private or protected method only with include_all
@@ -10202,7 +10214,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (class_eval(source, file, line) too: the source is the first argument)
   // autoload(name, path) and autoload?(name) on any receiver: nil in a closed program (see the chain's autoload_noop branch)
   const bool autoload_noop = !has_blk && k == 0 && n != 15 && ((name == "autoload" && n == 2) || (name == "autoload?" && n <= 2));
-  const bool eval_string = !has_blk && n >= 1 && n <= 3 && k == 0 && !dispatch &&
+  const bool eval_string = !has_blk && n >= 1 && n <= 3 && k == 0 &&
       (name == "class_eval" || name == "module_eval" || name == "instance_eval");
   // Hash#merge!(other) and its alias update: the pairs of other are set into the receiver (existing keys keep their place)
   // (mrbbc_hash_merge_bang, mrbbc_hash_update)
@@ -10293,7 +10305,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !remove_const && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !autoload_noop && !math1 && !hash_merge && !hash_merge_blk && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !eval_blk_dyn && !inst_exec_dyn && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !autoload_noop && !math1 && !hash_merge && !hash_merge_blk && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && !inst_method && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !signal_send && !pathname_send)
   {
@@ -10672,6 +10684,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "tapnil" + pc);
     c.line("(eval (call void &\"mrbbc_tap\" " + c.reg(a) + " " + c.reg(a) + " " + blk + "))");
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (eval_blk_dyn) {
+    const CallArgs ca = emit_call_args(c, "evargv" + pc, c.reg(a), a, n, 0);
+    const int ek = name == "class_exec" || name == "module_exec" ? kEvalClassExec : kEvalClass;
+    c.line("(eval (call void &\"mrbbc_eval_blk_val\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
+           c.reg(block_reg(a, n, 0)) + " (const int " + num(ek) + ") @\"" + symbol_data(sh, name) + "\"))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
+  } else if (inst_exec_dyn) {
+    const CallArgs ca = emit_call_args(c, "ieargv" + pc, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_instance_exec\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
+           c.reg(block_reg(a, n, 0)) + "))");
+    emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (instance_eval_block) {
     c.line("(eval (call void &\"mrbbc_instance_eval\" " + c.reg(a) + " " + c.reg(a) + " " +
            c.reg(block_reg(a, n, k)) + "))");
@@ -20108,7 +20131,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           sh.user_call_kw = true;
           c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
           const std::string dst = c.reg(x[0]), bv = c.reg(blk);
-          c.line("(if " + neg + " (then (eval (call void &\"mrbbc_super_nil\" " + dst + "))) (else (eval (call void "
+          c.line("(if " + neg + " (then (eval (call void &\"mrbbc_super_builtin\" " + dst + " " + ca.argv + " " + ca.argc + " " +
+                 ca.kw + "))) (else (eval (call void "
                  "&\"mrbbc_user_call_kw\" " + id + " " + dst + " " + ca.argv + " " + bv + " " + ca.argc + " " + ca.kw + "))))");
           emit_block_site(c, c.reg(x[0]), in.pc + in.len);
           break;
@@ -20413,6 +20437,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                  "\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
+        // ruby2_keywords(names...) of a class or module body (also a `class << self` one): it marks the methods CRuby passes a
+        // keyword Hash through; the closed world's calls keep keywords apart already, so it is nil (Module#ruby2_keywords)
+        if (name == "ruby2_keywords" && (kind == Kind::Class || kind == Kind::Main || sh.sclass_bodies.count(&irep) != 0) && sh.defined.count(name) == 0 && k == 0 &&
+            n != 15 && in.op != mrb::OP_SSENDB) {
+          store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
         // private_constant(names...) of a class or module body (not a `class << obj` one): the named constants of self become
         // private (mrbbc_private_constant; CRuby's, the pinned mruby has none). The value is self.
         // deprecate_constant(names...) too: it only makes CRuby warn on a read, which a closed world does not (mrbbc_deprecate_constant)
@@ -20713,6 +20744,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           lower_send(c, sh, in, name, x[0], n, k, self_blk);
           break;
         }
+        // class_eval and the others of a program that defines a method of the name (CodeGenerator::MethodSet#class_eval): the
+        // self call is looked up on self, and the builtin (a class's block or string form) answers where it finds none
+        if (sh.defined.count(name) != 0 && n != 15 && k == 0 &&
+            ((self_blk && (name == "class_exec" || name == "module_exec" || name == "instance_exec" ||
+                           ((name == "class_eval" || name == "module_eval") && n == 0))) ||
+             (!self_blk && n >= 1 && n <= 3 && (name == "class_eval" || name == "module_eval" || name == "instance_eval")))) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, self_blk, SendMode::kSelf);
+          break;
+        }
         // instance_exec(args, &blk) of self: the block with self as self (mrbbc_instance_exec); class_eval(&blk) and the others
         // of self with a block that is not a class block (mrbbc_eval_blk_val)
         if (sh.defined.count(name) == 0 && (k == 0 || name == "instance_exec") && self_blk &&
@@ -21004,6 +21045,15 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;
         }
+        // the other core_extra builtins (instance_methods, public_instance_methods, const_set, instance_variables, cause ...)
+        // of a self call, where the program defines the name too (define_singleton_method :public_instance_methods): the
+        // lookup on self, then the builtin
+        if (sh.defined.count(name) != 0 && k == 0 && n != 15 && in.op != mrb::OP_SSENDB && core_extra_method(name, n) >= 0 &&
+            core_extra_method(name, n) != kCxRegexpUnion && core_extra_method(name, n) != kCxRegexpEscape) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
+          break;
+        }
         // A program that defines include or extend (Concurrent::ReInclude) still means the builtin for a self that has no
         // method of the name (a class body): the call is looked up on self as an explicit one, then the builtin answers.
         if ((name == "include" || name == "extend") && sh.defined.count(name) != 0 && k == 0 && n >= 1 && n != 15 &&
@@ -21018,6 +21068,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const CallArgs ca = emit_call_args(c, "incargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_include\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc +
                  " (const int " + num(mode) + ")))");
+          break;
+        }
+        // A program that defines prepend (a collection proxy's, a callback chain's) still means Module#prepend for a self that
+        // has no method of the name (`class Class; prepend M; end`): the lookup on self, then the builtin (mrbbc_send_prepend)
+        if (name == "prepend" && sh.defined.count(name) != 0 && k == 0 && n >= 1 && n != 15 && in.op != mrb::OP_SSENDB &&
+            sh.sclass_bodies.count(&irep) == 0) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;
         }
         // prepend of modules in a class or module body (mrbbc_prepend): the modules go in a vector of their own, self first (a
