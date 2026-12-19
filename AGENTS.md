@@ -18,8 +18,3 @@ that assumption sound.
   (see `tests/mrbbc/lower/typed/` and `tests/mrbbc/lower/ivar_static.rb`).
 - The design notes are `docs/notes/mrbbc-pathb.md` and `docs/notes/mrbbc-unported-bc2cpp-rules.md`.
 
-## Pull Requests and changelog
-
-- Record each change as a fragment in `changelog.d/<slug>.<category>.md`, not in `CHANGELOG.md`.
-- One logical change per branch or PR. Work on a `claude/<short-topic>-<suffix>` branch, and never push to
-  a branch you were not asked to use.
