@@ -8234,6 +8234,12 @@ def main(argv)
       extra << f
     end
   end
+  # (user-system): a function of a program header that is marked as a system header (#pragma GCC system_header, a -isystem
+  # directory) is no library function: it loses (system), so it is checked and judged by its body, never trusted by name.
+  forms.each do |f|
+    next unless bh(f) == 'function' && f.any? { |x| x.is_a?(Array) && bh(x) == 'user-system' }
+    f.reject! { |x| x.is_a?(Array) && (bh(x) == 'system' || bh(x) == 'user-system') }
+  end
   struct_fields = {}
   SYSTEM_FIELD_OFFSETS.clear
   SYSTEM_HELD_OFFSETS.clear

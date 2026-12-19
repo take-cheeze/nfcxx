@@ -2113,6 +2113,14 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
   (`namespace __gnu_cxx { struct hash { ... }; }` used as `unordered_set<int, __gnu_cxx::hash>`): inside `__gnu_cxx` only the identifiers the library defines there are plain
   (`GNU_OK`: `__normal_iterator`, `__ops::_Iter_*`, `__aligned_membuf`, `__alloc_traits`, `new_allocator`, ...); `hash`, `less` and the like are `std` names only
   (`this_gnu_cxx_hash_refused.cpp`, `this_gnu_cxx_less_refused.cpp`). Declaring names in `std` itself is undefined behaviour and is assumed not to happen.
+- **Program headers that are marked as system headers.** `(system)` is what EDG says of a header (`#pragma GCC system_header`, a `-isystem` directory, the compiler's own directories); a
+  program function defined in such a header is not a library function, whatever it is named (`__gnu_cxx::find`, `extern "C" abs`). `scripts/pathb-dump.rb` passes the real paths of the
+  compiler's own include directories (`HostSys.sys_includes`, and `$CUDA_HOME/include`) in `NFCXX_PATHB_TOOLCHAIN_DIRS`, and the back end (`ir_borrow_user_system` in `be/nfcxx_ir.c`)
+  adds `(user-system)` to a `(system)` function whose file is under none of them. The checker removes `(system)` and `(user-system)` from such a function at once: it is checked, summarised
+  and judged by its body (`MayFree` walks it) like first-party code, never trusted by name or by a declared contract (`this_sysheader_gnu_find_refused.cpp`, `this_sysheader_c_abs_refused.cpp`,
+  `this_isystem_gnu_find_refused.cpp`, a vendored `-isystem` directory). The residue: with `--freestanding` or `-nostdinc` no directory is passed and the variable is unset or empty, so
+  `(system)` is trusted as before in a freestanding unit (its system headers are the program's own there); a file reached through a symlink out of a compiler directory counts as the
+  compiler's (real paths are compared).
 - **Two class parameters.** A closure with two class-reference parameters (a two-range algorithm's comparison) needs both to be the same class and the algorithm to have exactly one top-level template argument besides the closure
   (`toplevel_arg_count`): Itanium substitution can hide a second, different iterator type behind `S1_`, so `equal`, `mismatch`, `lexicographical_compare` with a predicate and `lower_bound` with a value and a comparison are refused
   (`this_equal_t_equal_conv*.cpp`; they are also missing a contract today).

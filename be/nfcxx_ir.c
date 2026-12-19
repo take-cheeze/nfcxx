@@ -8917,6 +8917,29 @@ static void ir_branch_hint(a_statement_ptr s, int d)
   ir_line(d, s->is_likely ? "(likely)" : "(unlikely)");
 }
 
+/* Whether the file of position SEQ is outside every directory of NFCXX_PATHB_TOOLCHAIN_DIRS (unset: nothing is user-system). */
+static int ir_borrow_user_system(a_seq_number seq)
+{
+  const char *dirs = getenv("NFCXX_PATHB_TOOLCHAIN_DIRS");
+  a_const_char *fname = NULL, *full = NULL;
+  a_line_number line = 0;
+  a_boolean at_end = FALSE;
+  char real[4096];
+  const char *p, *e;
+  if (dirs == NULL) return 0;
+  if (conv_seq_to_file_and_line(seq, &fname, &full, &line, &at_end) == NULL) return 1;
+  if (full == NULL) full = fname;
+  if (full == NULL || realpath(full, real) == NULL) return 1;
+  for (p = dirs; *p != 0; p = *e == ':' ? e + 1 : e) {
+    size_t n;
+    e = strchr(p, ':');
+    if (e == NULL) e = p + strlen(p);
+    n = (size_t)(e - p);
+    if (n > 0 && strncmp(real, p, n) == 0 && (real[n] == '/' || p[n - 1] == '/')) return 0;
+  }
+  return 1;
+}
+
 /* (loc "FILE" LINE) for the statement about to be lowered, when it differs from the last one printed in this function. */
 static void ir_loc_stmt(a_statement_ptr s, int d)
 {
@@ -9781,7 +9804,13 @@ static void ir_function(a_routine_ptr rout)
     if (at->source_corresp.decl_position.seq == 0 && at->primary_ctor_or_dtor != NULL) at = at->primary_ctor_or_dtor;
 #endif
     if (ir_borrow && at->source_corresp.decl_position.seq != 0 && seq_is_in_system_header(at->source_corresp.decl_position.seq))
+    {
       fputs("\n  (system)", nf_out);
+      /* (user-system): the header is in none of the compiler's own include directories (NFCXX_PATHB_TOOLCHAIN_DIRS, a ':'-list of
+         real paths that pathb-dump sets): a program header with #pragma GCC system_header or in a -isystem directory. The checker
+         does not trust its functions by name (a program function named like a library one is analysed by its body). */
+      if (ir_borrow_user_system(at->source_corresp.decl_position.seq)) fputs("\n  (user-system)", nf_out);
+    }
   }
 #if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
   if (ir_noinline_attr && rout->never_inline) fputs("\n  (noinline)", nf_out); /* __attribute__((noinline)) */

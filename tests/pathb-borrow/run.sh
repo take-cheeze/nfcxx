@@ -1527,7 +1527,7 @@ done
 # owns the object (algorithms, a std::function that stays in the frame, a local call), refused when it could outlive the object (returned,
 # stored in a member, a global, the heap, a container, an exception, a callee that may keep it) or when its writes meet what another argument reaches.
 for src in tests/pathb-borrow/closures2/*.cpp; do
-  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir $(sed -n 's,^// FLAGS: ,,p' "$src") "$src" > "$tmp/source.ir" 2>/dev/null
   want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
   rc=0
   scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
