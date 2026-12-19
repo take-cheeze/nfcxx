@@ -2265,7 +2265,7 @@ end
     # A function that calls one that returns twice (setjmp and its kin) keeps its slots in memory: QBE does not know
     # that the function returns twice, and it would promote a slot to a temporary holding the value from the setjmp
     # call. Passing each slot's address to an empty helper makes the address escape, as pathb-qbe-emit.rb does.
-    RETURNS_TWICE = %w[setjmp _setjmp sigsetjmp __sigsetjmp savectx vfork getcontext].freeze
+    RETURNS_TWICE = %w[setjmp _setjmp sigsetjmp __sigsetjmp savectx vfork getcontext __pathb_bsetjmp].freeze
 
     def returns_twice?(x)
       return false unless x.is_a?(Array)

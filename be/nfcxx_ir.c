@@ -5609,6 +5609,29 @@ static int ir_builtin_call(an_expr_node_ptr e, const char *name, ir_val *out)
     *out = ir_mk_value(ir_let("int", ir_fmt("(call int &\"__nfcxx_cpu_supports\" %s)", a.s)), e->type);
     return 1;
   }
+  /* csky (NFCXX_IR_CSKY_BUILTINS): calls QBE's csky back end writes in the calling function, with gcc's __builtin_setjmp
+     buffer. The value of __builtin_longjmp is always 1. */
+  if (getenv("NFCXX_IR_CSKY_BUILTINS") != NULL) {
+    if (strcmp(name, "setjmp") == 0 && arg != NULL) {
+      ir_val a = ir_rval(arg);
+      ir_note(0, eok_call, 1);
+      *out = ir_mk_value(ir_let("int", ir_fmt("(call int &\"__pathb_bsetjmp\" %s)", a.s)), e->type);
+      return 1;
+    }
+    if (strcmp(name, "longjmp") == 0 && arg != NULL) {
+      ir_val a = ir_rval(arg);
+      ir_note(0, eok_call, 1);
+      ir_emit(ir_fmt("(eval (call void &\"__pathb_blongjmp\" %s))", a.s));
+      *out = ir_mk_void();
+      return 1;
+    }
+    if (strcmp(name, "unwind_init") == 0) {
+      ir_note(0, eok_call, 1);
+      ir_emit("(eval (call void &\"__pathb_unwind_init\"))");
+      *out = ir_mk_void();
+      return 1;
+    }
+  }
   if (ir_vh_builtin_applies(e, name)) {
     *out = ir_vh_builtin(e, name);
     return 1;
