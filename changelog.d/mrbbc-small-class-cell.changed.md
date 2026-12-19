@@ -1,0 +1,1 @@
+- mrbbc runtime: a class takes a 40-byte cell instead of 48 (its plain name is derived, its class variables sit with its rarer parts).

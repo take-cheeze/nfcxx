@@ -399,8 +399,7 @@ typedef struct MHash {
 #endif
 
 /* Classes and objects. A method of the program is an MDef in the list of its class (newest first, so a redefinition wins),
- * and a top-level one is in object_class's list. A class has its name (the full one, A::B for a nested class), the key
- * GETCONST and CLASS find it by (the plain name), its class-level instance variables, and the next class of the registry.
+ * and a top-level one is in object_class's list. A class has its name (the full one, A::B for a nested class), its class-level instance variables, and the next class of the registry.
  * An object is its class and its instance variables. Each of these is a collected object (see "the collector" below). */
 typedef struct MDef {
   struct MDef *next; /* first, where MRun has it: a list holds both */
@@ -544,13 +543,13 @@ typedef struct MClassX {
   /* the order an anonymous class or module was made in (1, 2, ...): its key in MRBBC_EVAL_UNITS. Here, not in MClass: that is
    * held to a 64-byte pool class on a 32-bit target (mrbbc_small_class in mrbrt.c) and only anonymous classes have one. */
   long anon_id;
+  MIvar *ivars;         /* its own instance variables (@x in a class method or body) and class variables */
 } MClassX;
 
 typedef struct MClass {
-  const char *key, *name;
+  const char *name;     /* the full name (A::B); the plain one is its last component (cls_plain_name) */
   MDef *defs;
   MDef *sdefs;          /* the singleton methods (def self.name, SDEF): called on the class itself, inherited by subclasses */
-  MIvar *ivars;
   /* the layout of its instances' inline slots: slot j holds the ivar of symbol ivl_sym(c, j), ivl_n of them. A program
    * class's is given before it has instances (mrbbc_ivl_static: the names the lowering found its methods set); ivl_rom: the
    * two-byte indexes of those names in the ROM symbol table, the lowered code's const data. A class learns the names its
@@ -587,6 +586,14 @@ typedef struct MClass {
 static inline const MClassX *cls_xr(const MClass *c) {
   static const MClassX none;
   return c->x != NULL ? c->x : &none;
+}
+/* the name GETCONST and CLASS find a class by: "B" of "A::B" (a plain name has no "::") */
+static inline const char *cls_plain_name(const MClass *c) {
+  const char *p = c->name, *at = p;
+  for (; *p != '\0'; p++) {
+    if (p[0] == ':' && p[1] == ':') at = p + 2;
+  }
+  return at;
 }
 
 /* An object. Its instance variables are its inline slots, slot[j] the one ivl_sym(cls, j) names (nslot of them, the layout of
