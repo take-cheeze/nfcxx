@@ -1699,6 +1699,20 @@ module MrbcRb
       last ? t : nil
     end
 
+    # Whether a node of class klass (a break, a next, a redo) is in nodes and belongs to the loop around them: not in a block, a lambda,
+    # a def, a class or module body, or a loop of its own (those have their own).
+    def loop_jump_inside?(nodes, klass)
+      Array(nodes).any? do |n|
+        next false unless n.is_a?(Prism::Node)
+        next true if n.is_a?(klass)
+        next false if n.is_a?(Prism::BlockNode) || n.is_a?(Prism::LambdaNode) || n.is_a?(Prism::DefNode) || n.is_a?(Prism::ClassNode) ||
+                      n.is_a?(Prism::ModuleNode) || n.is_a?(Prism::SingletonClassNode) || n.is_a?(Prism::WhileNode) ||
+                      n.is_a?(Prism::UntilNode) || n.is_a?(Prism::ForNode)
+
+        loop_jump_inside?(n.compact_child_nodes, klass)
+      end
+    end
+
     # `begin ... end while cond` (codegen_while_mod): a JMP at the start skips the test, the first time, to the body; the test is
     # then generated as in a plain loop, ahead of the NOP, and the body follows. A constant condition is not covered.
     def post_test_loop(node, last:, until_loop:, forever:, t:)
@@ -1716,6 +1730,21 @@ module MrbcRb
       if once
         raise Unsupported, 'begin/end loop run once as a value' if last
 
+        # `begin ... break if x ... end until true` (time.rb's Time.make_time): a loop of one pass, so a break leaves it
+        if loop_jump_inside?(stmts, Prism::BreakNode)
+          raise Unsupported, 'next or redo in a begin/end loop run once' if loop_jump_inside?(stmts, Prism::NextNode) || loop_jump_inside?(stmts, Prism::RedoNode)
+
+          lp = Loop.new(nil, @code.size, [])
+          @labels << lp.pc0
+          @loops << lp
+          begin
+            branch(stmts, nil, need: false)
+          ensure
+            @loops.pop
+          end
+          lp.breaks.each { |j| dispatch(j) }
+          return nil
+        end
         branch(stmts, nil, need: false)
         return nil
       end
