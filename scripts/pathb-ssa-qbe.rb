@@ -189,7 +189,7 @@ module Qbe
     # interpose (not static) is read through the GOT or a pointer cell, never as a PC-relative reference, which ld rejects for
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
-    attr_accessor :ptr32, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :debug_lines, :cxx
+    attr_accessor :ptr32, :csky, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :debug_lines, :cxx
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
   # before its return). 32 bytes, as the qbe backend's (docs/notes/asan.md).
@@ -208,6 +208,7 @@ module Qbe
   # --i386 (the 32-bit targets, i386 and i386_regparm3): pointers are 32-bit, of class w; `long` is read as `int` by the driver
   # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, 3rd/qbe/doc/i386.txt.
   self.ptr32 = false
+  self.csky = false      # the 32-bit C-SKY target (--target=csky)
   self.regparm3 = false   # the 32-bit target passes the first three word arguments in registers (-mregparm=3)
   # --asan (NFCXX_PATHB_ASAN=1, docs/notes/asan-plan.md): a call of libasan's check before each access through a computed address.
   self.asan = false
@@ -1078,6 +1079,9 @@ module Qbe
         # A slot carries its own size and alignment (slot NAME TYPE SIZE ALIGN); a scalar's size is also its type's.
         size, align = group[i] || slot_size_align(s)
         a = [16, 8, 4, 2].find { |k| align >= k } || 1
+        # csky aligns long long and double on 4 (gcc's BIGGEST_ALIGNMENT), and its frames are only word aligned: an 8 would
+        # make every such slot a dynamic allocation
+        a = 4 if Qbe.csky && a == 8
         if Qbe.asan
           @asan_ssz["$#{s[1].raw}"] = size
           asan_slot(i, [size, 1].max, align, s[1].raw)
@@ -1385,6 +1389,8 @@ end
       # startup_gdt_descr (.init.data) would be in .text.
       fsec = @form.drop(2).find { |p| p.is_a?(Array) && head(p) == "section" }
       sect = fsec && ops.any? { |o| %w[sym msym].include?(o[:kind]) } ? fsec[1].raw.delete('"') : nil
+      raise QbeUnsupported, "inline assembly on csky" if Qbe.csky
+
       name, text = Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
       (@link[:asm_texts] ||= {})[name] ||= text
       # The operand block: a cell for each operand, of the machine's word (8 bytes; 4 on the 32-bit targets, where an operand of
@@ -1507,7 +1513,7 @@ end
       @form.drop(2).each do |p|
         next unless p.is_a?(Array)
         # QBE's i386 target writes no exception tables (no CFI either): an exception would reach std::terminate
-        if Qbe.ptr32 && %w[eh-types eh-noexcept eh-spec].include?(head(p))
+        if Qbe.ptr32 && !Qbe.csky && %w[eh-types eh-noexcept eh-spec].include?(head(p))
           raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)"
         end
 
@@ -1755,14 +1761,14 @@ end
       # Dense: a jump table (QBE's jtab), GCC's rule of 8 table entries per case label, from five labels up (docs/notes/
       # pathb-switch.md). 32-bit operands only: the index is the operand less the lowest value, a 32-bit value.
       span = ranges.empty? ? 0 : ranges[-1][1] - ranges[0][0] + 1
-      if Qbe.jtab && !Qbe.ptr32 && cls == "w" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+      if Qbe.jtab && (!Qbe.ptr32 || Qbe.csky) && cls == "w" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
         switch_jtab_lines(operand, ranges, tree_default)
         return
       end
       # A 64-bit operand (the `goto *p` of a computed-goto interpreter: the label id as a pointer-sized integer) is the same
       # table behind one range test in 64 bits: x - lo below the span, then the low 32 bits index the table. Without it the
       # dispatch of erts's emulator loop (about 500 labels) was a tree of ten compares per instruction.
-      if Qbe.jtab && !Qbe.ptr32 && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+      if Qbe.jtab && (!Qbe.ptr32 || Qbe.csky) && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
         switch_jtab_lines(operand, ranges, tree_default, true)
         return
       end
@@ -2019,10 +2025,16 @@ end
       case x
       when Ref
         if x.sigil == "@"
-          info = @globals.fetch(x.raw) { raise QbeUnsupported, "global #{x.raw}" }
+          # mrbrt.h's runtime state (mrbbc_rt_*), which the lowering names without declaring: the host's data, as
+          # pathb-c-emit.rb and pathb-qbe-emit.rb take it
+          info = @globals.fetch(x.raw) do
+            raise QbeUnsupported, "global #{x.raw}" unless x.raw.start_with?('"mrbbc_rt_')
+
+            { extern: true }
+          end
           # A weak undefined object is loaded through the GOT in the existing emitter; that is not modelled here.
           # A weak undefined object is read through the GOT (`copy extern`), so an absent definition reads as null.
-          raise QbeUnsupported, "a thread-local object on a 32-bit target" if info[:thread] && Qbe.ptr32
+          raise QbeUnsupported, "a thread-local object on a 32-bit target" if info[:thread] && Qbe.ptr32 && !Qbe.csky
           if info[:weak] && info[:extern] && !Qbe.ptr32   # the 32-bit targets are not position independent: a direct reference
             t = fresh
             @lines << "  #{t} =l copy extern $#{Qbe.symbol(x.raw)}"
@@ -2102,7 +2114,7 @@ end
       when "eh-unwind" then @lines << "  ehunwind #{item[1] == "0" ? "0" : "@#{block_label(item[1])}"}"
       when "prof-unwind" then @lines << "  ehunwind @#{PROF_PAD}"
       when "eh-pad"
-        raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)" if Qbe.ptr32
+        raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)" if Qbe.ptr32 && !Qbe.csky
         @lines << "  ehpad #{item[1]}#{item[2..].map { |t| " #{t}" }.join}"
       # the pad's own dynamic exception specification (ehspecpad: its chain ends with this list's filter), in its own block
       when "eh-spec-pad" then @lines << "  ehspecpad @#{block_label(@cur)} #{item[1]}#{item[2..].map { |t| " #{t}" }.join}"
@@ -2431,8 +2443,8 @@ end
       when "p2i" then canon_lines(dst, t, op(rv[2]))
       # `(eh-exc)`, `(eh-sel)`: in a landing pad, the exception and the selector the personality installed (QBE's ehptr and
       # ehsel: the unwinder's registers, docs/notes/pathb-zero-cost-eh.md).
-      when "eh-exc" then @lines << "  #{dst} =l ehptr"
-      when "eh-sel" then @lines << "  #{dst} =l ehsel"
+      when "eh-exc" then @lines << "  #{dst} =#{Qbe.kp} ehptr"
+      when "eh-sel" then @lines << "  #{dst} =#{Qbe.kp} ehsel"
       # `(rdtsc)`: the time-stamp counter, from the helper the driver appends.
       when "rdtsc"
         asm_helpers << "rdtsc"
@@ -4193,7 +4205,7 @@ end
   # to them. Built once, so a driver that emits function by function does not redo the globals for each function.
   # The volatile access helpers: one function per load and store operation. QBE has no volatile, so a volatile access is
   # a call of one of these (a call is kept in order and neither merged nor removed), as pathb-qbe-emit.rb does.
-  VOLATILE_LOADS = %w[loadub loadsb loadsh loaduh loadsw loaduw loadl loads loadd].freeze
+  VOLATILE_LOADS = %w[loadub loadsb loadsh loaduh loadw loadsw loaduw loadl loads loadd].freeze
   VOLATILE_STORES = %w[storeb storeh storew storel stores stored].freeze
 
   # The type without its const and volatile qualifiers: they are access properties, not part of the value's class.
@@ -4215,12 +4227,12 @@ end
   # (All of them would put SSE loads of float and double into every unit, which -mno-sse refuses.)
   def volatile_helpers(forms)
     used = volatile_ops(forms)
-    loads = VOLATILE_LOADS.select { |op_name| used.include?("ld " + op_name) && !(ptr32 && %w[loads loadd].include?(op_name)) }.flat_map do |op_name|
+    loads = VOLATILE_LOADS.select { |op_name| used.include?("ld " + op_name) && !(ptr32 && !csky && %w[loads loadd].include?(op_name)) }.flat_map do |op_name|
       cls = { "loadl" => "l", "loads" => "s", "loadd" => "d" }.fetch(op_name, "w")
       ["function #{cls} $#{volatile_name("ld", op_name)}(#{kp} %p) {", "@start", "\t%v =#{cls} #{op_name} %p",
        "\tret %v", "}", ""]
     end
-    stores = VOLATILE_STORES.select { |op_name| used.include?("st " + op_name) && !(ptr32 && %w[stores stored].include?(op_name)) }.flat_map do |op_name|
+    stores = VOLATILE_STORES.select { |op_name| used.include?("st " + op_name) && !(ptr32 && !csky && %w[stores stored].include?(op_name)) }.flat_map do |op_name|
       cls = store_class(op_name)
       ["function $#{volatile_name("st", op_name)}(#{kp} %p, #{cls} %v) {", "@start", "\t#{op_name} %v, %p", "\tret", "}", ""]
     end
