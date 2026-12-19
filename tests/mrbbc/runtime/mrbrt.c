@@ -2228,14 +2228,50 @@ static int run_len(const MDef *d) { return HDR(d)->kind == GC_RUN ? ((const MRun
 static const char *nrun_name(const MNRun *r, int i) {
   return r->fmt->names[*(const long *)(const void *)(r->rows + (size_t)i * r->fmt->stride + r->fmt->key_off)];
 }
-/* a def table's rows (see MRun): 4 bytes each, or 6 with the name's symbol-table index when there is no names table */
-static size_t drow_bytes(const char *const *names) { return names != NULL ? 4 : 6; }
+/* a def table's rows (see MRun): 4 bytes each with a names table, else 3 (mrbbc_def_compact): the name's symbol-table index
+ * and an index into drow_pal */
+static size_t drow_bytes(const char *const *names) { return names != NULL ? 4 : 3; }
+static long drow_sym(const unsigned char *info) { return info[0] | info[1] << 8; }
+/* The 3-byte rows' other fields. drow_pal: 3 bytes per entry, the flags, min and max. drow_segs: 4 bytes per run of rows
+ * whose method numbers follow one another, its first row and that row's number, in row order. */
+static const unsigned char *drow_base, *drow_pal, *drow_segs;
+static long drow_nsegs;
+void mrbbc_def_compact(const void *rows, const void *pal, const void *segs, long nsegs) {
+  drow_base = rows;
+  drow_pal = pal;
+  drow_segs = segs;
+  drow_nsegs = nsegs;
+}
+typedef struct DRow {
+  int w, min, max; /* w: the method number in bits 0-13, the flags in 14-15 */
+} DRow;
+static DRow drow_read(const char *const *names, const unsigned char *info) {
+  DRow d;
+  if (names != NULL) {
+    d.w = info[0] | info[1] << 8;
+    d.min = (signed char)info[2];
+    d.max = (signed char)info[3];
+  } else {
+    const long row = (info - drow_base) / 3;
+    const unsigned char *pal = drow_pal + 3 * (size_t)info[2], *seg;
+    long lo = 0, hi = drow_nsegs - 1;
+    while (lo < hi) {
+      const long mid = (lo + hi + 1) / 2;
+      const unsigned char *m = drow_segs + 4 * (size_t)mid;
+      if ((m[0] | m[1] << 8) <= row) lo = mid;
+      else hi = mid - 1;
+    }
+    seg = drow_segs + 4 * (size_t)lo;
+    d.w = (int)((seg[2] | seg[3] << 8) + (row - (seg[0] | seg[1] << 8))) | pal[0] << 14;
+    d.min = (signed char)pal[1];
+    d.max = (signed char)pal[2];
+  }
+  return d;
+}
 static const char *drow_name(const char *const *names, const unsigned char *info, long i) {
 #if !MRBBC_NO_SYMTAB
   if (names == NULL) {
-    long idx;
-    info += 6 * (size_t)i;
-    idx = info[4] | info[5] << 8;
+    const long idx = drow_sym(info + 3 * (size_t)i);
     return symtab != NULL && idx < symtab_n ? sym_at_hot(idx) : sym_placeholder;
   }
 #endif
@@ -2256,8 +2292,8 @@ static int private_name(const char *name) {
 /* row i of run d as the entry add_def would have made for it (see mrbbc_def_table and mrbbc_def_rows) */
 static void run_row(MDef *buf, const MDef *d, int i) {
   const MRun *r = (const MRun *)d;
-  const unsigned char *info;
-  int w, flags;
+  DRow row;
+  int flags;
   /* (field by field: the libc of a small target may clear a struct a byte at a time, and a send runs this) */
   buf->next = NULL;
   buf->has_proc = 0;
@@ -2283,16 +2319,15 @@ static void run_row(MDef *buf, const MDef *d, int i) {
     buf->visibility = private_name(buf->name) ? 1 : 0;
     return;
   }
-  info = r->info + drow_bytes(r->names) * (size_t)i;
-  w = info[0] | info[1] << 8;
-  flags = w >> 14;
+  row = drow_read(r->names, r->info + drow_bytes(r->names) * (size_t)i);
+  flags = row.w >> 14;
   buf->name = mrun_name(r, i);
 #if !MRBBC_SMALL_SYMBOLS
   buf->sym = -1;
 #endif
-  buf->id = w & 0x3fff;
-  buf->min = (signed char)info[2];
-  buf->max = (signed char)info[3];
+  buf->id = row.w & 0x3fff;
+  buf->min = row.min;
+  buf->max = row.max;
   buf->kd = flags & 1;
   buf->fast = (flags & 2) != 0;
   buf->visibility = private_name(buf->name) ? 1 : i < r->split ? r->vis : r->vis2;
@@ -2342,7 +2377,7 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
         int i;
         if (r->names != NULL) continue;
         for (i = r->n; i-- > 0;) {
-          if ((r->info[6 * i + 4] | r->info[6 * i + 5] << 8) == target_idx) {
+          if (drow_sym(r->info + 3 * (size_t)i) == target_idx) {
             h.node = d;
             h.row = i;
             return h;
@@ -2370,7 +2405,7 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
       if (r->names == NULL && sym_table.offs != NULL && r->n >= ROW_SEARCH_BY_INDEX) {
         if (at == -2) at = sym_static_find(name);
         for (i = r->n; at >= 0 && i-- > 0;) {
-          if ((r->info[6 * i + 4] | r->info[6 * i + 5] << 8) == at) {
+          if (drow_sym(r->info + 3 * (size_t)i) == at) {
             h.node = d;
             h.row = i;
             return h;
@@ -2917,16 +2952,15 @@ static void add_rows(MDef **head, const char *const *names, const unsigned char 
     const char *name = drow_name(names, info, i);
     int again;
     if (name == sym_placeholder) {
-      long idx = info[6 * i + 4] | info[6 * i + 5] << 8;
+      const long idx = drow_sym(info + 3 * (size_t)i);
       find_sym_override = SYM_STATIC_BASE + idx;
       again = find_hit(*head, NULL, &sym).node != NULL;
-      for (j = from; j < i && !again; j++) again = (info[6 * j + 4] | info[6 * j + 5] << 8) == idx;
+      for (j = from; j < i && !again; j++) again = drow_sym(info + 3 * (size_t)j) == idx;
       if (!again) continue;
       if (i > from) add_run(head, NULL, info + rb * (size_t)from, start + from, i - from, vis);
       {
-        const unsigned char *row = info + rb * (size_t)i;
-        const int w = row[0] | row[1] << 8;
-        MDef *d = add_def(head, NULL, w & 0x3fff, (signed char)row[2], (signed char)row[3], w >> 14);
+        const DRow row = drow_read(names, info + rb * (size_t)i);
+        MDef *d = add_def(head, NULL, row.w & 0x3fff, row.min, row.max, row.w >> 14);
         d->visibility = vis;
       }
       from = i + 1;
@@ -2940,9 +2974,8 @@ static void add_rows(MDef **head, const char *const *names, const unsigned char 
     if (!again) continue;
     if (i > from) add_run(head, names != NULL ? names + from : NULL, info + rb * (size_t)from, start + from, i - from, vis);
     {
-      const unsigned char *row = info + rb * (size_t)i;
-      const int w = row[0] | row[1] << 8;
-      MDef *d = add_def(head, name, w & 0x3fff, (signed char)row[2], (signed char)row[3], w >> 14);
+      const DRow row = drow_read(names, info + rb * (size_t)i);
+      MDef *d = add_def(head, name, row.w & 0x3fff, row.min, row.max, row.w >> 14);
       if (!private_name(name)) d->visibility = vis;
     }
     from = i + 1;
@@ -2951,8 +2984,8 @@ static void add_rows(MDef **head, const char *const *names, const unsigned char 
 }
 
 /* A run of defs (the lowering's def_table): names[i] and info's 4 bytes per def (the method number in bits 0-13 and the
- * flags in 14-15 of a little-endian word, then min and max as signed bytes; names NULL: then the name's index into the
- * symbol table, mrbbc_symtab_init's, as two more bytes), defined in order as how says: 0 in a class
+ * flags in 14-15 of a little-endian word, then min and max as signed bytes; names NULL: 3 bytes instead, see
+ * mrbbc_def_compact), defined in order as how says: 0 in a class
  * body (mrbbc_def_in_mode), 1 in a `class << self` body (mrbbc_def_singleton_mode), 2 at the top level (mrbbc_def_mode),
  * 3 in a class block (mrbbc_def_in_block), 4 `def self.name` (mrbbc_def_singleton; cls is self; mode is not read). The rows
  * stay in the tables, on the list as runs (add_rows), and mean what those calls one by one would. */
@@ -2991,7 +3024,7 @@ void mrbbc_def_table_slice(const MV *cls, const char *const *names, const unsign
     mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
   }
   add_rows(list, names, info, start, n, vis);
-  for (i = 0; i < n; i++) set_owner((info[rb * (size_t)i] | info[rb * (size_t)i + 1] << 8) & 0x3fff, owner, kind);
+  for (i = 0; i < n; i++) set_owner(drow_read(names, info + rb * (size_t)i).w & 0x3fff, owner, kind);
   /* after a bare module_function, each def is also a public singleton method of the module (mrbbc_def_in_mode) */
   if ((how == 0 || how == 3) && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) add_rows(&owner->sdefs, names, info, start, n, 0);
 }
@@ -3014,7 +3047,7 @@ static int def_rows_seen(const MDef *d, const MDef *end, const MRun *rows) {
     for (i = 0; i < rows->n; i++) {
       const char *name = mrun_name(rows, i);
       if (name == sym_placeholder) {
-        long idx = rows->info[6 * i + 4] | rows->info[6 * i + 5] << 8;
+        const long idx = drow_sym(rows->info + 3 * (size_t)i);
         if (!is_run(d)) {
           if (def_sym_id(d) == SYM_STATIC_BASE + idx) return 1;
           continue;
@@ -3022,7 +3055,7 @@ static int def_rows_seen(const MDef *d, const MDef *end, const MRun *rows) {
         if (HDR(d)->kind == GC_RUN && ((const MRun *)d)->names == NULL) {
           const MRun *dr = (const MRun *)d;
           for (k = dr->n; k-- > 0;)
-            if ((dr->info[6 * k + 4] | dr->info[6 * k + 5] << 8) == idx) return 1;
+            if (drow_sym(dr->info + 3 * (size_t)k) == idx) return 1;
         }
         continue;
       }
@@ -3087,7 +3120,7 @@ void mrbbc_def_rom(const MV *cls, const void *node, const MV *mode, int how, lon
   check_mutable(target);
   meth_epoch++;
   *at = (MDef *)(uintptr_t)r;
-  for (i = 0; i < r->n; i++) set_owner((r->info[rb * (size_t)i] | r->info[rb * (size_t)i + 1] << 8) & 0x3fff, owner, kind);
+  for (i = 0; i < r->n; i++) set_owner(drow_read(r->names, r->info + rb * (size_t)i).w & 0x3fff, owner, kind);
 }
 
 /* A def table of a group past its first (the lowering's def_rom_data): rows off..off + n of the static run node, which the
@@ -3117,7 +3150,7 @@ static void def_rom_part(const MV *cls, const void *node, const MV *mode, int ho
   if (how == 4 || (mode_visibility(mode) == vis && !(tag_of(mode) == MRBBC_INT && int_of(mode) == 3))) return;
   for (i = off; i < off + n; i++) {
     const char *name = mrun_name(r, (int)i);
-    if (name == sym_placeholder) find_sym_override = SYM_STATIC_BASE + (r->info[6 * i + 4] | r->info[6 * i + 5] << 8);
+    if (name == sym_placeholder) find_sym_override = SYM_STATIC_BASE + drow_sym(r->info + 3 * (size_t)i);
     if (private_name(name)) continue;
     own_def(list, name == sym_placeholder ? NULL : name)->visibility = mode_visibility(mode);
     if ((how == 0 || how == 3) && tag_of(cls) == MRBBC_CLS && tag_of(mode) == MRBBC_INT && int_of(mode) == 3) {
