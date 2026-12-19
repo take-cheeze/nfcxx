@@ -5600,7 +5600,9 @@ static const char *ir_builtin_sym(const char *name)
 /* The integer type text of an N-byte atomic operand. */
 static const char *ir_uty(int n)
 {
-  return n == 1 ? "unsigned_char" : n == 2 ? "unsigned_short" : n == 4 ? "unsigned_int" : "unsigned_long";
+  /* 8 bytes: unsigned long long where long is 4 (ILP32) */
+  return n == 1 ? "unsigned_char" : n == 2 ? "unsigned_short" : n == 4 ? "unsigned_int"
+                : targ_sizeof_long == 8 ? "unsigned_long" : "unsigned_long_long";
 }
 
 /* A full memory barrier (seq_cst fence): a locked read-modify-write of a private word through libatomic. On x86 any
@@ -5684,7 +5686,8 @@ static int ir_atomic_call(an_expr_node_ptr e, const char *name, ir_val *out)
       case 7:
       case 8: {
         /* the expected value lives in a temporary that the exchange updates with the value it found */
-        ir_val t = ir_temp(integer_type(sz == 1 ? ik_unsigned_char : sz == 2 ? ik_unsigned_short : sz == 4 ? ik_unsigned_int : ik_unsigned_long));
+        ir_val t = ir_temp(integer_type(sz == 1 ? ik_unsigned_char : sz == 2 ? ik_unsigned_short : sz == 4 ? ik_unsigned_int :
+                                       targ_sizeof_long == 8 ? ik_unsigned_long : ik_unsigned_long_long));
         char *ok;
         ir_emit(ir_fmt("(store %s %s %s)", ty, t.s, ir_cv(ty, v[1].s)));
         ok = ir_let("bool", ir_fmt("(call bool &\"__atomic_compare_exchange_%d\" %s %s %s (const int 0) (const int 5) (const int 5))", sz, v[0].s, t.s, ir_cv(ty, v[2].s)));

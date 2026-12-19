@@ -3,8 +3,10 @@
 # The driver runs in this process, as if Ruby had been started on it ($0 is its path), rather than in a second Ruby started
 # here (a Ruby start with RubyGems, about 40 ms). A RUBY other than this Ruby still runs it.
 require "rbconfig"
-driver = File.join(__dir__, "scripts", "nfcc.rb")
+# --target=csky (bare-metal CK803, docs/notes/pathb-csky.md) has a driver of its own
+driver = File.join(__dir__, "scripts", ARGV.include?("--target=csky") ? "nfcxx-csky.rb" : "nfcc.rb")
 ruby = ENV["RUBY"]
 exec(ruby, driver, *ARGV) if ruby && !(File.file?(ruby) && File.identical?(ruby, RbConfig.ruby))
+ENV["NFCXX_CSKY_C"] = "1" if ARGV.include?("--target=csky")
 $0 = driver
 load driver

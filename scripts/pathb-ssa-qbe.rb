@@ -1389,6 +1389,8 @@ end
       # startup_gdt_descr (.init.data) would be in .text.
       fsec = @form.drop(2).find { |p| p.is_a?(Array) && head(p) == "section" }
       sect = fsec && ops.any? { |o| %w[sym msym].include?(o[:kind]) } ? fsec[1].raw.delete('"') : nil
+      raise QbeUnsupported, "inline assembly on csky" if Qbe.csky
+
       name, text = Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
       (@link[:asm_texts] ||= {})[name] ||= text
       # The operand block: a cell for each operand, of the machine's word (8 bytes; 4 on the 32-bit targets, where an operand of
@@ -2441,8 +2443,8 @@ end
       when "p2i" then canon_lines(dst, t, op(rv[2]))
       # `(eh-exc)`, `(eh-sel)`: in a landing pad, the exception and the selector the personality installed (QBE's ehptr and
       # ehsel: the unwinder's registers, docs/notes/pathb-zero-cost-eh.md).
-      when "eh-exc" then @lines << "  #{dst} =l ehptr"
-      when "eh-sel" then @lines << "  #{dst} =l ehsel"
+      when "eh-exc" then @lines << "  #{dst} =#{Qbe.kp} ehptr"
+      when "eh-sel" then @lines << "  #{dst} =#{Qbe.kp} ehsel"
       # `(rdtsc)`: the time-stamp counter, from the helper the driver appends.
       when "rdtsc"
         asm_helpers << "rdtsc"
@@ -4203,7 +4205,7 @@ end
   # to them. Built once, so a driver that emits function by function does not redo the globals for each function.
   # The volatile access helpers: one function per load and store operation. QBE has no volatile, so a volatile access is
   # a call of one of these (a call is kept in order and neither merged nor removed), as pathb-qbe-emit.rb does.
-  VOLATILE_LOADS = %w[loadub loadsb loadsh loaduh loadsw loaduw loadl loads loadd].freeze
+  VOLATILE_LOADS = %w[loadub loadsb loadsh loaduh loadw loadsw loaduw loadl loads loadd].freeze
   VOLATILE_STORES = %w[storeb storeh storew storel stores stored].freeze
 
   # The type without its const and volatile qualifiers: they are access properties, not part of the value's class.

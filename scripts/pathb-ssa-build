@@ -289,8 +289,26 @@ def apple_refusal(il, target)
   nil
 end
 
+# The bare-metal CK803 ones: one core and no reordering, so fence is a compiler barrier, which the call already is. No
+# retaddr, frameaddr or rdtsc: refused. check branches to abort when its argument is nonzero.
+CSKY_HELPERS = {
+  "barrier" => ["__pathb_barrier", ["rts"]],
+  "escape" => ["__pathb_escape", ["rts"]],
+  "fence" => ["__pathb_fence", ["rts"]],
+  "check" => ["__pathb_check", ["cmpnei r0, 0", "jbf 1f", "jbsr abort", "1:", "rts"]],
+  "vasink_w" => ["__pathb_vasink_w", ["rts"]],
+  "vasink_l" => ["__pathb_vasink_l", ["rts"]],
+  "vasink_d" => ["__pathb_vasink_d", ["rts"]],
+  "vasink_s" => ["__pathb_vasink_s", ["rts"]],
+}.freeze
+
 # The assembly lines of the helper NAME for TARGET: the x86-64 text of ASM_HELPERS, or the arm64 one (ELF, or Apple's form).
 def asm_helper(name, target)
+  if target == "csky"
+    sym, body = CSKY_HELPERS.fetch(name) { error_exit("no assembly helper for #{name} on csky") }
+    return ["\t.section .text.#{sym},\"axG\",@progbits,#{sym},comdat", "\t.weak #{sym}", "\t.type #{sym}, @function", "#{sym}:"] +
+           body.map { |l| l.end_with?(":") ? l : "\t#{l}" } + ["\t.size #{sym}, .-#{sym}"]
+  end
   if target.start_with?("i386")
     sym, body = I386_HELPERS.fetch(name) { error_exit("no assembly helper for #{name} on a 32-bit target") }
     return ["\t.section .text.#{sym},\"axG\",@progbits,#{sym},comdat", "\t.weak #{sym}", "\t.type #{sym}, @function", "#{sym}:"] +

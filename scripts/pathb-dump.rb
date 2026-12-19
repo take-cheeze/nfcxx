@@ -140,11 +140,21 @@ if mingw
   ENV["NFCXX_CXX"] = "x86_64-w64-mingw32-g++" if ENV["NFCXX_CXX"].to_s.empty?
   ENV["NFCXX_CC"] = "x86_64-w64-mingw32-gcc" if ENV["NFCXX_CC"].to_s.empty?
 end
+# csky (bare-metal CK803): the front end's linux_csky target, hosted with csky-elf-g++'s newlib and libstdc++ headers
+# (NFCXX_CXX / NFCXX_CC default to the toolchain's, found through CSKY_PREFIX)
+csky = target == "csky"
+if csky
+  target = "linux_csky"
+  prefix = ENV["CSKY_PREFIX"].to_s.empty? ? "csky-elf-" : ENV["CSKY_PREFIX"]
+  ENV["NFCXX_CXX"] = "#{prefix}g++" if ENV["NFCXX_CXX"].to_s.empty?
+  ENV["NFCXX_CC"] = "#{prefix}gcc" if ENV["NFCXX_CC"].to_s.empty?
+end
 unless target.empty?
-  die("pathb-dump: --target needs --freestanding (the host's library headers are the host target's)") unless hosted == "0" || mingw
+  die("pathb-dump: --target needs --freestanding (the host's library headers are the host target's)") unless hosted == "0" || mingw || csky
   die("pathb-dump: no predefined macros for target '#{target}' in #{base}") unless File.directory?("#{base}/lib_#{target}")
-  target_opts = ["--target", target, "--signed_chars"]
-  env["NFCXX_IR_VALIST_PTR"] = "1" if target == "linux_i686" || mingw   # va_list is a char* (i386 and Windows x64)
+  # plain char is signed everywhere but on csky
+  target_opts = ["--target", target, csky ? "--unsigned_chars" : "--signed_chars"]
+  env["NFCXX_IR_VALIST_PTR"] = "1" if target == "linux_i686" || mingw || csky   # va_list is a char* (i386, Windows x64, csky)
 end
 
 sys_inc = isys.dup
@@ -155,7 +165,7 @@ env["NFCXX_IR_RESTRICT"] = "1" if cuda_device
 # Hosted, or --eh-runtime: the program links EDG's runtime; with per-thread EH state (the eh-tls marker), the EH variables are thread-local
 edg_build = ENV["EDG_BUILD"].to_s.empty? ? File.join(ROOT, "build", "edg") : ENV["EDG_BUILD"]
 eh_tls = []
-eh_tls = ["--nfcxx_eh_thread_local"] if (hosted != "0" || eh_runtime) && File.file?(File.join(edg_build, "eh-tls"))
+eh_tls = ["--nfcxx_eh_thread_local"] if !csky && (hosted != "0" || eh_runtime) && File.file?(File.join(edg_build, "eh-tls"))
 if hosted != "0"
   sys_inc.concat(HostSys.sys_includes(lang).map { |d| "--sys_include=#{d}" }) unless nostdinc
   # CUDA_HOME's include directory (the CUDA runtime headers) after the host's, as nvcc puts it: a .cu file's host copy includes
@@ -185,7 +195,9 @@ end
 uname_s = Open3.capture2("uname", "-s")[0].chomp
 uname_m = Open3.capture2("uname", "-m")[0].chomp
 posix_def = uname_s == "Darwin" ? ["-D_DARWIN_C_SOURCE", "-U__BLOCKS__"] : ["-D_POSIX_SOURCE"]
-posix_def = ["--preinclude", "#{ROOT}/lib/pathb/mingw64_macros.h"] if mingw   # no POSIX feature-test macro: gcc defines none there
+posix_def = ["--preinclude", "#{ROOT}/lib/pathb/mingw64_macros.h"] if mingw
+posix_def = [] if csky   # newlib declares POSIX by default, as under csky-elf-gcc
+posix_def = ["--preinclude", "#{ROOT}/lib/pathb/csky_macros.h"] if csky
 # Hosted on Darwin: the SDK's libc++ needs the Darwin feature-test macros, clang's feature macros and an empty features.h
 darwin_opts = []
 if hosted != "0" && uname_s == "Darwin"
