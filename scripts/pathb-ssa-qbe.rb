@@ -4227,12 +4227,12 @@ end
   # (All of them would put SSE loads of float and double into every unit, which -mno-sse refuses.)
   def volatile_helpers(forms)
     used = volatile_ops(forms)
-    loads = VOLATILE_LOADS.select { |op_name| used.include?("ld " + op_name) && !(ptr32 && %w[loads loadd].include?(op_name)) }.flat_map do |op_name|
+    loads = VOLATILE_LOADS.select { |op_name| used.include?("ld " + op_name) && !(ptr32 && !csky && %w[loads loadd].include?(op_name)) }.flat_map do |op_name|
       cls = { "loadl" => "l", "loads" => "s", "loadd" => "d" }.fetch(op_name, "w")
       ["function #{cls} $#{volatile_name("ld", op_name)}(#{kp} %p) {", "@start", "\t%v =#{cls} #{op_name} %p",
        "\tret %v", "}", ""]
     end
-    stores = VOLATILE_STORES.select { |op_name| used.include?("st " + op_name) && !(ptr32 && %w[stores stored].include?(op_name)) }.flat_map do |op_name|
+    stores = VOLATILE_STORES.select { |op_name| used.include?("st " + op_name) && !(ptr32 && !csky && %w[stores stored].include?(op_name)) }.flat_map do |op_name|
       cls = store_class(op_name)
       ["function $#{volatile_name("st", op_name)}(#{kp} %p, #{cls} %v) {", "@start", "\t#{op_name} %v, %p", "\tret", "}", ""]
     end
