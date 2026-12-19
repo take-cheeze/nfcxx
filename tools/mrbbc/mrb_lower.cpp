@@ -10090,9 +10090,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Exception#cause, set_backtrace, backtrace_locations and full_message, a Location's lineno and labels, the class variable
   // reflection, const_set, remove_instance_variable and instance_methods, and lazy and a Lazy's force
   // (mrbbc_core_extra)
-  int core_extra = (k == 0 && !dispatch && !has_blk) ? core_extra_method(name, n) : -1;
+  // (Regexp.union with a program that defines a union of its own: the lookup finds none on Regexp, so the builtin answers)
+  const bool regexp_site = sh.regexp_class_sites.count({&c.irep, in.pc}) != 0;
+  int core_extra = (k == 0 && (!dispatch || regexp_site) && !has_blk) ? core_extra_method(name, n) : -1;
   // Regexp.union and Regexp.escape only where the receiver is the constant Regexp (regexp_class_sites)
-  if ((core_extra == kCxRegexpUnion || core_extra == kCxRegexpEscape) && sh.regexp_class_sites.count({&c.irep, in.pc}) == 0)
+  if ((core_extra == kCxRegexpUnion || core_extra == kCxRegexpEscape) && !regexp_site)
     core_extra = -1;
   // rand of a Random (or the Random class, or Kernel), Random.srand, Random#seed, and shuffle, shuffle! and sample with an
   // optional random: keyword (mrbbc_random)
