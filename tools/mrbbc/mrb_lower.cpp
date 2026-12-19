@@ -20904,6 +20904,14 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // include and extend of modules (mrbbc_include): the modules go in a vector of their own, self first (a splat too); the
         // value is self. include puts them in the method lookup of self's instances (a class or module body, or the main
         // program's Object), extend in self's singleton.
+        // A program that defines include or extend (Concurrent::ReInclude) still means the builtin for a self that has no
+        // method of the name (a class body): the call is looked up on self as an explicit one, then the builtin answers.
+        if ((name == "include" || name == "extend") && sh.defined.count(name) != 0 && k == 0 && n >= 1 && n != 15 &&
+            in.op != mrb::OP_SSENDB) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false);
+          break;
+        }
         if ((name == "include" || name == "extend") && sh.defined.count(name) == 0 && k == 0 && n >= 1 &&
             in.op != mrb::OP_SSENDB) {
           const int mode = (name == "extend" || (name == "include" && sh.sclass_bodies.count(&irep) != 0)) ? 1 : 0;
