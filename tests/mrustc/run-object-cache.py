@@ -30,6 +30,10 @@ def program(seed):
             steps.append(f"x = (x ^ (x >> 13)).wrapping_mul({2 * constant + 1});")
         functions.append(f"#[inline(never)] fn f{i}(mut x: u64) -> u64 {{ {' '.join(steps)} x }}")
         calls.append(f"x = f{i}(x);")
+    for kind in ("f32", "f64"):
+        steps = [f"x = x * 0.9375 - {j}.125;" for j in range(80)]
+        functions.append(f"#[inline(never)] fn scale_{kind}(mut x: {kind}) -> {kind} {{ {' '.join(steps)} x }}")
+        calls.append(f"x ^= scale_{kind}(std::hint::black_box(0.625)).to_bits() as u64;")
     return "\n".join(functions) + f'''
 fn main() {{
     let mut x = std::hint::black_box(12345u64);
@@ -58,11 +62,17 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
         samples[mode] = []
 
-    for revision in range(1, args.trials + 3):
-        # Finish with only a data edit: no newly compiled leaf can supply
-        # the checked-shift helper required by the eight restored bodies.
+    for revision in range(1, args.trials + 4):
+        # On the data-only edit no newly compiled leaf can supply
+        # the checked-shift helper required by the restored integer bodies.
+        float_only = revision == args.trials + 3
         data_only = revision == args.trials + 2
-        text = program(revision - 1).replace("revision ", "edited ") if data_only else program(revision)
+        if data_only:
+            text = text.replace("revision ", "edited ")
+        elif float_only:
+            text = text.replace("79.125;", "79.375;", 1)
+        else:
+            text = program(revision)
         src.write_text(text)
         subprocess.run(["rustc", "--edition=2021", src, "-o", folder / "reference"], check=True)
         expected = subprocess.check_output([folder / "reference"])
@@ -74,7 +84,7 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             print("build", file=p.stdin, flush=True)
             if p.stdout.readline().strip() != "ok":
                 raise RuntimeError(f"{mode} failed on revision {revision}")
-            if not data_only:
+            if not data_only and not float_only:
                 samples[mode].append(round(1000 * (time.monotonic() - start)))
             if subprocess.check_output([folder / mode]) != expected:
                 raise RuntimeError(f"{mode} disagrees with rustc on revision {revision}")
@@ -83,7 +93,7 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         if len(counts) != revision:
             raise RuntimeError(f"missing object cache statistics for revision {revision}")
         hits, misses, early = map(int, counts[-1])
-        expected_early = 8 if data_only else (0 if revision == 1 else 7)
+        expected_early = 10 if data_only else (0 if revision == 1 else 9)
         if early != expected_early or (not data_only and not misses) or (revision == 1 and hits):
             raise RuntimeError(f"unexpected cache counts {hits=} {misses=} {early=}")
         print(f"revision {revision} {hits=} {misses=} {early=}", flush=True)

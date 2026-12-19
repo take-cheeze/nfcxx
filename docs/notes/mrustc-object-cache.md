@@ -22,7 +22,7 @@ An unchanged source can hit the whole-program object cache first. Unset
 
 ## Boundaries
 
-For self-contained Rust sources, the driver can restore large integer functions
+For self-contained Rust sources, the driver can restore large scalar functions
 before translating their MIR to Path B. These hits skip translation of the
 function body, SSA conversion, optimization, QBE emission and assembly.
 The lookup uses the exact MIR header and body together with the source path,
@@ -30,8 +30,9 @@ toolchain, options, libraries and backend implementation from the MIR cache.
 The index under `$NFCXX_CACHE/mrustc/leaves` uses hard links to the native
 objects. A missing entry falls back to translation.
 
-This shortcut accepts a limited set of scalar operations and wrapping integer
-intrinsics. It requires a weak exported definition, at least 2048 bytes of
+This shortcut accepts a limited set of integer, boolean, f32 and f64
+operations, scalar casts and wrapping integer intrinsics. Hexadecimal floating
+literals are included verbatim in the key. It requires a weak exported definition, at least 2048 bytes of
 MIR body and no external QBE references apart from the checked-arithmetic
 helper. The object supplies that helper as a weak definition when needed.
 Code that depends on other functions, global data or aggregate layouts still
@@ -65,14 +66,16 @@ NFCXX_LD=lld python3 tests/mrustc/run-object-cache.py --trials 5
 ```
 
 The test runs two compiler sessions with separate initially empty caches.
-It generates eight large integer functions, then changes one function and
-the printed revision on each edit. It alternates build order, checks each
-executable against rustc and requires at least seven hits and one miss per
-edit. Times include compilation and linking. The reference build and program
+It generates eight large integer functions and two floating-point functions,
+then changes one integer function and the printed revision on each edit.
+It rotates build order, checks each executable against rustc and requires
+nine early hits and a miss per edit. Times include compilation and linking. The reference build and program
 execution are outside the timed interval.
 
-A final untimed data-only edit must reuse all eight functions and print the
-updated string. To compare the original draft in the same run, use a separate
+An untimed data-only edit must reuse all ten functions and print the updated
+string. A final change to one f32 constant must invalidate just that function.
+The program folds both floating-point results into the checksum by bit pattern.
+To compare the original draft in the same run, use a separate
 worktree and set `MRUSTC`, `MRUSTC_STD` and `NFCXX_QBE` to absolute paths.
 
 ```sh

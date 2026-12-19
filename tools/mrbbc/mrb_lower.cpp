@@ -9315,10 +9315,30 @@ struct SendBinding {
   std::set<std::string> foreign_singletons;  // names a def of another object's singleton gives
   // a CLASS instruction -> the class it makes (not the `class A::B` form)
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::string> classes;
-  std::map<std::string, std::string> cells;  // class -> the global holding its class word
+  std::map<std::string, std::size_t> cells;  // class -> its index in mrbbc_clsw
+  std::set<const mrb::Irep *> guarded;       // with LowerOptions::recv_guards_in, the bodies and blocks that may guard
 };
 SendBinding g_binding;
 bool g_recv_guards = true;  // LowerOptions::recv_guards
+bool g_recv_guards_all = true;  // no LowerOptions::recv_guards_in
+
+void guard_body(const mrb::Irep &irep) {
+  if (!g_binding.guarded.insert(&irep).second) return;
+  for (const mrb::Irep &rep : irep.reps) guard_body(rep);
+}
+
+void recv_guards_prepare(Shared &sh, const std::set<std::string> &names) {
+  g_recv_guards_all = names.empty();
+  if (g_recv_guards_all) return;
+  for (const auto &[body, name] : sh.method_names) {
+    const auto home = sh.lexical.find(body);
+    if (home != sh.lexical.end() && names.count(home->second + "#" + name) != 0) guard_body(*body);
+  }
+  for (const auto &[key, bodies] : g_binding.singletons) {
+    if (names.count(key.first + "." + key.second) == 0) continue;
+    for (const mrb::Irep *body : bodies) guard_body(*body);
+  }
+}
 
 void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) {
   const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
@@ -9440,23 +9460,27 @@ std::vector<std::pair<int, std::vector<std::string>>> recv_guard_arms(const Shar
   return arms;
 }
 
-std::string class_cell(Shared &sh, const std::string &cls) {
-  auto it = g_binding.cells.find(cls);
-  if (it == g_binding.cells.end()) {
-    const std::string item = "mrbbc_clsw" + std::to_string(g_binding.cells.size());
-    const std::string bytes = std::to_string(g_pointer_bytes);
-    sh.data << "(global \"" << item << "\" (array " << bytes << " char) " << bytes << " " << bytes << " (static) (init (zero 0 "
-            << bytes << ")))\n";
-    it = g_binding.cells.emplace(cls, item).first;
-  }
-  return "@\"" + it->second + "\"";
+// The address of cls's word in the module's one table of them (class_cells_data), as a let of c
+std::string class_cell(Ctx &c, const std::string &cls) {
+  const std::size_t i = g_binding.cells.emplace(cls, g_binding.cells.size()).first->second;
+  const std::string p = c.fresh();
+  c.line("(let " + p + " (ptr long) (offset @\"mrbbc_clsw\" " + std::to_string(i * g_pointer_bytes) + "))");
+  return p;
+}
+
+void class_cells_data(Shared &sh) {
+  if (g_binding.cells.empty()) return;
+  const std::string bytes = std::to_string(g_binding.cells.size() * g_pointer_bytes);
+  sh.data << "(global \"mrbbc_clsw\" (array " << bytes << " char) " << bytes << " " << g_pointer_bytes
+          << " (static) (init (zero 0 " << bytes << ")))\n";
 }
 
 // The class a CLASS instruction made, kept for RECV_GUARD's tests (written by the definition itself, never by a lookup)
-void emit_class_word(Ctx &c, Shared &sh, const mrb::Irep &irep, std::size_t pc, unsigned a) {
+void emit_class_word(Ctx &c, const mrb::Irep &irep, std::size_t pc, unsigned a) {
   const auto it = g_binding.classes.find({&irep, pc});
   if (it == g_binding.classes.end() || g_class_chain.count(it->second) == 0 || g_module_mode) return;
-  c.line("(eval (call void &\"mrbbc_cls_word_set\" " + class_cell(sh, it->second) + " " + c.reg(a) + "))");
+  const std::string cell = class_cell(c, it->second);
+  c.line("(eval (call void &\"mrbbc_cls_word_set\" " + cell + " " + c.reg(a) + "))");
 }
 
 // The typed native's direct call (typed_direct_prepare): nfcx_shim_<symbol>(ret, self, args...) with each argument unboxed by
@@ -9522,7 +9546,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       return;
     }
   }
-  if (plain_recv && (c.send_fact == kTyNone || ty_is_inst(c.send_fact))) {
+  if (plain_recv && (c.send_fact == kTyNone || ty_is_inst(c.send_fact)) &&
+      (g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0)) {
     const auto arms = recv_guard_arms(sh, name, n);
     if (!arms.empty()) {
       const std::string word = c.fresh();
@@ -9530,8 +9555,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       for (std::size_t i = 0; i < arms.size(); ++i) {
         std::string hit;
         for (const std::string &cls : arms[i].second) {
-          const std::string p = c.fresh(), w = c.fresh(), eq = c.fresh();
-          c.line("(let " + p + " (ptr long) (offset " + class_cell(sh, cls) + " 0))");
+          const std::string p = class_cell(c, cls), w = c.fresh(), eq = c.fresh();
           c.line("(let " + w + " long (load long " + p + "))");
           if (hit.empty()) {
             c.line("(let " + eq + " bool (eq long " + word + " " + w + "))");
@@ -21714,12 +21738,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         if (!full.empty()) {
           c.line("(eval (call void &\"mrbbc_class_in\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
                  symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + " @\"" + symbol_data(sh, full) + "\"))");
-          emit_class_word(c, sh, irep, in.pc, x[0]);
+          emit_class_word(c, irep, in.pc, x[0]);
           break;
         }
         c.line("(eval (call void &\"mrbbc_class\" " + c.reg(x[0]) + " " + c.reg(x[0]) + " " + c.reg(x[0] + 1) + " @\"" +
                symbol_data(sh, sym_at(irep, x[1], in.pc)) + "\" " + target + "))");
-        emit_class_word(c, sh, irep, in.pc, x[0]);
+        emit_class_word(c, irep, in.pc, x[0]);
         break;
       }
       case mrb::OP_TCLASS:
@@ -25265,7 +25289,8 @@ void static_names_table(Shared &sh) {
       continue;
     names.push_back(entry.second);
   }
-  if (names.empty()) return;
+  // number_sym_ids's searchable symtab holds every one of these names, so the runtime checks a computed send against it
+  if (names.empty() || (g_sym_ids && !g_strip_symtab && !sh.sym_id_items.empty() && sh.symbols.size() <= 65535)) return;
   const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes), n = names.size();
   sh.data << "(global \"mrbbc_static_names\" (const (array " << n << " (ptr char))) " << n * pb << " " << pb << " (static) (init";
   std::size_t k = 0;
@@ -25718,6 +25743,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     int n = 0;
     for (auto &e : sh.bt_index) e.second = ++n, sh.bt_labels.push_back(e.first);
   }
+  recv_guards_prepare(sh, options.recv_guards_in);
   if (options.call_facts) call_facts_prepare(sh, module.root);
   class_pools_prepare(sh, module.root);
   if (options.trace_reflection) trace_reflection_sites(sh);
@@ -25996,6 +26022,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.symtab_at.empty()) const_rom_data(sh, root);
   emit_name_items(sh, "mrbbc_litnames", sh.lit_names);
+  class_cells_data(sh);
   def_rom_fold(sh);
   // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses
   // (not in module mode: the modules share the runtime's one symbol table)

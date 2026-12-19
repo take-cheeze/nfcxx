@@ -8,7 +8,9 @@ translated (static), so the standard library code the program reaches runs throu
 
 Run `scripts/setup-mrustc.sh` to build Rust 1.90.0. Setup replays the changes from
 `take-cheeze/mrustc` at `6c360afd` on `thepowersgang/mrustc` at `a183c7b4`. It then applies the inline metadata and
-field layout changes through `faadb37e` and the local `scripts/mrustc-inline.patch`. It verifies the
+field layout changes through `faadb37e`, followed by `scripts/mrustc-inline.patch` and
+`scripts/mrustc-reader.patch`. The reader takes single bytes directly from its current block
+and uses the existing checked refill path on a block boundary. Setup verifies the
 resulting Git tree before checkout. This keeps the fork's scope markers for borrow checking and adds support
 for bounds such as `Iterator<Item = impl AsRef<[u8]>>`. The compiler and library must be rebuilt
 together because upstream changed how it serializes MIR string literals. To use another build, set
@@ -24,7 +26,7 @@ compare against Ruby or `mrbbc` to require the executable regardless of size. Bu
 active per-function cache hooks always use Ruby for SSA. The MIR translator continues to
 use Ruby's bytecode cache in either mode.
 
-For IR larger than 1 MiB, the Ruby SSA driver can distribute function optimization
+For IR of at least 256 KiB with enough uncached work, the Ruby SSA driver can distribute function optimization
 across up to four processes on systems with fork. Set `NFCXX_SSA_JOBS=1` for serial
 execution or choose a different process limit. Cached functions bypass optimization.
 The parent retains module order and handles pruning, layout and QBE emission.
@@ -239,21 +241,43 @@ The next unchanged build can hit the source cache directly.
 
 For modules, includes, environment macros, external crates and unfamiliar flags, the driver
 runs mrustc first and keys the backend object on the emitted MIR and dependency layouts.
-The linker always runs using the current crate objects. On Linux x86-64 the
+The linker always runs using the current crate objects. After a clean build, the
+driver rechecks the cache key and saves the link inputs while the linker runs.
+It waits for both jobs and returns the linker's exit status. On Linux x86-64 the
 driver selects LLD when available. Set `NFCXX_LD=` to keep the system compiler's
 default linker or set `NFCXX_LD` to an explicit linker name. Requests to keep intermediates or
 report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
 
-On an object miss, the driver also looks up each reachable function in
+On an object miss for a self-contained source, the translator first runs
+whole-module MIR rewrites. Then it looks up individual functions under
+`$NFCXX_CACHE/mrustc/lowered`. Each key covers the rewritten function, toolchain,
+type layouts, signatures, symbol mappings, drop plans, forwarding decisions
+and the declarations in scope. A function introducing array layouts or literal
+data is translated again so its declarations are emitted in order. The log
+entry `mrustc-lowered hits=49 misses=9` means 49 translations were reused
+and nine functions took the normal path. This cache is disabled for library
+and borrow-checker translations and for `MRUSTC_MONOMIR_OWN=1`.
+
+The driver also looks up each reachable function in
 `$NFCXX_CACHE/mrustc/ssa`. A hit reuses the optimized SSA for the same Path B function,
 module layout, Ruby version and optimizer implementation. For example,
 `mrustc-ssa hits=107 misses=8` in the cache log means eight functions needed conversion
-and optimization. An object hit skips this step entirely.
+and optimization. An object hit skips this step entirely. When Ruby's JSON
+library is available, the function cache stores nested arrays of normalized
+tokens so a hit skips tokenization. Ruby installations without JSON use a
+separate cache of textual SSA.
 
-When the MIR changes and no object matches, the backend translates the dump again
-and recomputes reachability, global data, ABI layout and QBE output for the current
-module. The local cache has no eviction policy. Remove its `mrustc/ssa`
-subdirectory to reclaim the per-function storage.
+After recomputing reachability, global data and ABI layout, the Ruby backend
+can reuse the QBE text of unchanged functions. The key includes optimized SSA,
+the current symbol and type tables, exception behavior and emitter settings.
+A change from ordinary to thread-local storage invalidates the emitted text
+even if the SSA is identical. Functions that register assembly or source
+locations go through the emitter. The log entry `mrustc-emission hits=54 misses=1`
+counts text reuse. QBE still compiles the resulting module unless the
+experimental object cache can supply machine code.
+
+The local cache has no eviction policy. Remove its `mrustc/lowered`,
+`mrustc/ssa` and `mrustc/emission` subdirectories to reclaim this storage.
 
 ### Persistent compiler session on Linux
 
@@ -271,16 +295,28 @@ again after each edit. Each line requests one build and prints `ok` or `failed`.
 Only run the output after `ok`. A failed build may leave the previous binary in
 place. End the session with Ctrl-D or close its input pipe.
 
+With `NFCXX_CACHE` set, the session starts one Ruby helper for object lookups,
+MIR probes and cache writes. The driver sends requests over a private Unix
+socket. The helper still hashes inputs on lookup and rechecks them before
+publishing an object. It exits with the session and restarts with the compiler
+parent when watched libraries change. Leave `NFCXX_CACHE` unset to skip it.
+
 The parent preloads the serialized Rust metadata for core, alloc and std once.
-For a core library with no external dependencies it also resolves references
-inside core once, before the first request. The children skip only the two
-binding walks over that exact library. Other libraries and user code still
-go through binding on each compile. Run `tests/mrustc/run-monomir.sh --session`
+When all their dependencies resolve to uniquely named crates in the watched
+directory, the parent binds the whole standard library graph before forking.
+With `--extern` overrides or an incomplete graph, it binds only a dependency-free
+core. Children skip the two binding walks only for the exact objects already
+bound by the parent. User code still goes through binding on each compile. Run `tests/mrustc/run-monomir.sh --session`
 to compile the runtime fixtures as successive edits in a single session.
 
 On a cache miss it forks a child before parsing the current source. Each child
 uses private copies of the metadata and runs name resolution, type checking
 and MIR generation again. This isolates failed compiles from later edits.
+The Linux session child compiles exactly one binary. At teardown it leaves
+the bound crate graph for the kernel to reclaim on process exit. Destroying
+that graph individually would copy most of the shared metadata pages into
+the child just to free them. Output cleanup and the parent process are
+unchanged.
 The session watches the library directory between requests. After replacing
 a dependency, finish writing its files before requesting another build.
 Changes to rlib markers, metadata, MIR or objects restart the compiler parent

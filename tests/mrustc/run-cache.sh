@@ -46,13 +46,30 @@ EOF
   check miss "$((10+n))"
   grep -Eq '^mrustc-ssa hits=[1-9][0-9]* misses=[1-9]' cache.log
 done
+grep -Eq '^mrustc-lowered hits=[1-9][0-9]* misses=[1-9]' cache.log
+# A corrupt lowered function must be translated again on the next edit.
+for entry in objects/mrustc/lowered/*/*; do printf truncated >"$entry"; done
+sed -i.bak 's/x + 7/x + 8/' main.rs
+check miss 18
+grep -Eq '^mrustc-lowered hits=0 misses=[1-9]' cache.log
 # This file is absent from mrustc's depfile. The frontend must see its edits.
 echo 'fn main() { println!("{}", include_str!("text")); }' >main.rs
 printf first >text
 check miss first
+! grep -q "^mrustc-lowered " cache.log || exit 1
 check hit first
 printf second >text
 check miss second
+# A linker failure must reach the caller even if the concurrent cache
+# writer succeeds. The same link inputs can be reused on the retry.
+mkdir fake-bin
+printf '%s\n' '#!/bin/sh' 'exit 71' >fake-bin/cc
+chmod +x fake-bin/cc
+echo 'fn main() { println!("retry"); }' >main.rs
+status=0
+PATH="$PWD/fake-bin:$PATH" "$driver" --cache=objects main.rs -o program || status=$?
+[[ $status == 71 ]]
+check hit retry
 # A cached caller keeps a static callee live. Changing just the root
 # makes both dead, even when the cache still contains their SSA.
 cat >sample.ir <<'IR'
@@ -82,4 +99,28 @@ grep -q '^mrustc-ssa hits=0 misses=1' asm.log
 # A truncated cache entry falls back to the original body.
 for entry in asm/mrustc/ssa/*/*; do printf truncated >"$entry"; done
 compare_asm
+# Even a checksum-valid entry must decode to the expected pair of forms.
+ruby -rdigest -e 'ARGV.each { |path| File.write(path, Digest::SHA256.hexdigest("[") + "\n[") }' asm/mrustc/ssa/*/*
+compare_asm
+grep -q '^mrustc-ssa hits=0 misses=1' asm.log
+# Keep the function identical while changing how it addresses a global.
+if [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 ]]; then
+  cat >sample.ir <<'IR'
+(ir-module "linkage" (layout (short 2) (int 4) (long 8) (long_long 8) (pointer 8) (float 4) (double 8) (long_double 16)))
+(global "counter" int 4 4 (init (zero 0 4)))
+(function "get" (ret int) (params) (let %0 int (load int @"counter")) (return %0))
+IR
+  compare_asm
+  compare_asm
+  grep -q '^mrustc-emission hits=1 misses=0' asm.log
+  cp actual.s ordinary.s
+  sed -i.bak 's/4 4 (init/4 4 (thread) (init/' sample.ir
+  : >asm.log
+  compare_asm
+  grep -q '^mrustc-ssa hits=1 misses=0' asm.log
+  grep -q '^mrustc-emission hits=0 misses=1' asm.log
+  ! cmp -s actual.s ordinary.s || exit 1
+  for entry in asm/mrustc/emission/*/*; do printf truncated >"$entry"; done
+  compare_asm
+fi
 echo "mrustc cache checks passed"
