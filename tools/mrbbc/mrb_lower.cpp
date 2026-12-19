@@ -7224,7 +7224,7 @@ bool unknown_const_recv(const Shared &sh, const mrb::Irep &irep, const std::vect
   return unknown_const_value(sh, irep, insns, idx, in.args.at(0));
 }
 
-// A load or a move, the only instructions allowed between a LOADSELF and the call that self_receiver looks at.
+// A load or a move: writes one register and calls nothing.
 bool is_load_or_move(int op) {
   switch (op) {
     case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4:
@@ -7238,28 +7238,29 @@ bool is_load_or_move(int op) {
   }
 }
 
-// Whether the receiver register of the call at insns[idx] is self: LOADSELF wrote it, and only loads and moves that do not
-// write or read it come between that LOADSELF and the call, with no jump landing in between. `self.value = 4` is that shape
-// (LOADSELF, LOADI, SEND), and a private method may be called on self (Ruby 2.7 and later). Anything else is not self.
+// Whether the receiver register of the call at insns[idx] is self: the nearest instruction before the call that sets it is a
+// LOADSELF, and no jump from outside that range lands in it. The arguments between (a call, a ternary) use higher registers.
+// A private method may be called on self (`self.value = n + 1`, Ruby 2.7 and later).
 bool self_receiver(const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg) {
-  for (std::size_t j = idx; j-- > 0;) {
-    const mrb::Insn &in = insns[j];
-    if (in.op == mrb::OP_LOADSELF && in.args[0] == reg) {
-      for (const mrb::Insn &jmp : insns) {
-        if (!is_jump_op(jmp.op)) continue;
-        for (std::size_t k = 0; k < jmp.args.size() && k < 2; ++k) {
-          const std::size_t t = jump_target(jmp, s16(jmp.args[k]));
-          if (t > in.pc && t <= insns[idx].pc) return false;
-        }
-      }
-      return true;
-    }
-    if (!is_load_or_move(in.op)) return false;
-    for (const std::uint32_t r : in.args) {
-      if (r == reg) return false;
+  std::size_t j = idx;
+  bool found = false;
+  while (j-- > 0) {
+    const mrb::Insn &w = insns[j];
+    if (is_jump_op(w.op) || ext_prefix(w) || w.args.empty()) continue;
+    if (w.args[0] == reg) {
+      found = true;
+      break;
     }
   }
-  return false;
+  if (!found || insns[j].op != mrb::OP_LOADSELF) return false;
+  const std::size_t from = insns[j].pc, to = insns[idx].pc;
+  for (const mrb::Insn &jmp : insns) {
+    if (!is_jump_op(jmp.op) || (jmp.pc > from && jmp.pc < to)) continue;
+    const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
+    const std::size_t target = jump_target(jmp, s16(off));
+    if (target > from && target <= to) return false;
+  }
+  return true;
 }
 
 // The name a send's first argument register reg holds when a LOADSYM or a STRING loaded it before the call (`obj.send(:foo)`,
