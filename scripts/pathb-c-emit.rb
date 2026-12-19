@@ -2,7 +2,9 @@
 # backend"), so any C compiler builds a lowered program: the host's cc, a cross gcc for 32-bit Arm (armhf Linux), or
 # arm-none-eabi-gcc for a Cortex-M such as the Wio Terminal's ATSAMD51 (QBE has no 32-bit Arm target).
 #
-# Usage: scripts/mrb.rb scripts/pathb-c-emit.rb [FILE.ir | -]       C on stdout (reads stdin for '-' or no argument)
+# Usage: scripts/mrb.rb scripts/pathb-c-emit.rb [--presym=HEADER] [FILE.ir | -]
+# C on stdout (reads stdin for '-' or no argument). --presym: also define nfcx_presym_names, the table of HEADER
+# (gen_presym.rb's) for a program built with -DNFCX_PRESYM_EXTERN, its names in the symbol blob not stored again.
 #
 # Exit status:
 #   0  the C was written
@@ -196,7 +198,8 @@ end
 # ------------------------------------------------------------------ the emitter
 
 class CEmit
-  def initialize
+  def initialize(presym = nil)
+    @presym = presym
     @out = []
     @long_bytes = nil
     @ptr_bytes = nil
@@ -369,12 +372,26 @@ class CEmit
       o << text if text
     end
     o.concat(tail_aliases(@aliases))
+    o.concat(presym_table) if @presym
     globals.each { |g| o << emit_global(g) if @data_used[g[1].to_s] }
     o << ""
     fns.each { |f| o << prototype(f[1].to_s) + ";" }
     o << ""
     o.concat(body)
     o.join("\n") + "\n"
+  end
+
+  # nfcx_presym_names (mruby_compat's table, gen_presym.rb) with each name that the symbol blob holds, whole or as the
+  # tail of another, pointing into it.
+  def presym_table
+    body = @presym[/nfcx_presym_names\[[^\]]*\] = \{\n(.*?)\n\};/m, 1] or raise BadIR, "--presym: no nfcx_presym_names table"
+    blob = @data["mrbbc_symblob"]
+    rows = body.scan(/^\s*(NULL|"(?:[^"\\]|\\.)*"),/).map do |(lit)|
+      # (a name with an escape in its literal is left a literal)
+      at = lit != "NULL" && !lit.include?("\\") && @tails[lit[1, lit.length - 2].b + "\0"]
+      "  " + (at ? "#{blob} + #{at}" : lit) + ","
+    end
+    ["const char *const nfcx_presym_names[#{rows.size}] = {", *rows, "};"]
   end
 
   def c_comment(s)
@@ -1173,13 +1190,16 @@ def read_text(path)
 end
 
 def main(argv)
+  presym = argv.find { |a| a.start_with?("--presym=") }
+  argv -= [presym]
+  presym &&= read_text(presym.delete_prefix("--presym="))
   if argv.length > 1
-    $stderr.write("usage: pathb-c-emit.rb [FILE.ir | -]\n")
+    $stderr.write("usage: pathb-c-emit.rb [--presym=HEADER] [FILE.ir | -]\n")
     return 1
   end
   src = (argv.empty? || argv[0] == "-") ? $stdin.read : read_text(argv[0])
   begin
-    out = CEmit.new.emit_module(parse_forms(tokenize(src)))
+    out = CEmit.new(presym).emit_module(parse_forms(tokenize(src)))
   rescue Refused => e
     $stderr.write("refused: #{e.message}\n")
     return 3
