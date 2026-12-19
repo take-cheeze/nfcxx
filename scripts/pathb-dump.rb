@@ -210,6 +210,8 @@ if hosted != "0" && uname_s == "Linux" && (uname_m == "aarch64" || uname_m == "a
   darwin_opts.push("-I", "#{ROOT}/lib/pathb/linux-aarch64-include")
 end
 env["NFCXX_PATHB_MODE"] = mode
+# the front end adds the host's /usr/include last unless USR_INCLUDE names another: a header newlib lacks is missing on csky
+env["USR_INCLUDE"] = "#{base}/include" if csky
 # The IR back end keeps the module's functions in a file in TMPDIR; the front end runs in the base dir, so make it absolute
 env["TMPDIR"] = HostSys.abs_path(ENV["TMPDIR"]) unless ENV["TMPDIR"].to_s.empty?
 
