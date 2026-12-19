@@ -24642,6 +24642,13 @@ void mrbbc_getglobal(MV *dst, const char *name) {
     rc_fput(dst, bool_value(0));
     return;
   }
+  /* $/ and $-0, the input record separator: "\n" (a frozen String, CRuby's) until the program assigns it */
+  if (strcmp(name, "$/") == 0 || strcmp(name, "$-0") == 0) {
+    MV rs = new_str_value("\n", 1);
+    HDR(ptr_of(&rs))->frozen = 1;
+    rc_fput(dst, rs);
+    return;
+  }
   if (fd < 0) {
     rc_fput(dst, nil_value());
     return;
