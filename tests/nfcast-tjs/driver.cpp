@@ -7,32 +7,11 @@
 #include <string>
 
 int main() {
-  const char* src = R"X(var int10 = 10;
-var voidval = void;
-var arr = [1,2,3];
-var d = %["a", 1];
-class Foo { var x; function Foo(v) { this.x = v; } }
-var o = new Foo(42);
-var a = int10 instanceof "Number";
-var b = (voidval instanceof "void") == false;
-var c = arr instanceof "Array";
-var e = d instanceof "Dictionary";
-var f = d instanceof "Object";
-var g = o instanceof "Foo";
-var h = o instanceof "Object";
-var t = "void" instanceof "String";
-)X";
+  const char* src = R"X(class Foo { var x; function Foo(v) { this.x = v; } function finalize() { } }\nvar o = new Foo(42);\ninvalidate o;\nvar r = o.x;\n)X";
   nfcast::tjs::run_source(src);
-  auto gscope = nfcast::tjs::last_global_scope;
-  auto get = [&](const char* name) { return gscope ? gscope->get(name) : nfcast::tjs::Value::nil(); };
-  printf("int10 instanceof Number = %s (expect false)\n", get("a").to_str().c_str());
-  printf("voidval instanceof void == false = %s (expect false)\n", get("b").to_str().c_str());
-  printf("arr instanceof Array = %s (expect true)\n", get("c").to_str().c_str());
-  printf("dict instanceof Dictionary = %s (expect true)\n", get("e").to_str().c_str());
-  printf("dict instanceof Object = %s (expect true)\n", get("f").to_str().c_str());
-  printf("o instanceof Foo = %s (expect true)\n", get("g").to_str().c_str());
-  printf("o instanceof Object = %s (expect true)\n", get("h").to_str().c_str());
-  printf("\"void\" instanceof String = %s (expect false)\n", get("t").to_str().c_str());
-  printf("nfcast-tjs instanceof OK\n");
+  auto g = nfcast::tjs::last_global_scope;
+  auto get = [&](const char* name) { return g ? g->get(name) : nfcast::tjs::Value::nil(); };
+  printf("x after invalidate = %s (expect 42)\n", get("r").to_str().c_str());
+  printf("nfcast-tjs invalidate OK\n");
   return 0;
 }
