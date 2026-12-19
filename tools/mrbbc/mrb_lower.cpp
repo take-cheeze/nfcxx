@@ -2795,6 +2795,56 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
 }
 
 // A body's instructions from one pc to another that run no code but definitions, literal loads, constant sets and the
+// Whether R[a] is set again, or the body returns, before any instruction from insns[k] on reads it: a def's symbol in R[a]
+// is not stored then. Only for a temporary (no closure or handler reads one), along the fall-through path, over the
+// instructions a class body is made of; anything else counts as a read.
+static bool def_value_dead(const std::vector<mrb::Insn> &insns, std::size_t k, std::uint32_t a, std::uint32_t nlocals) {
+  if (a < nlocals) return false;
+  for (; k < insns.size(); ++k) {
+    const mrb::Insn &in = insns[k];
+    const std::uint32_t r = in.args.empty() ? 0 : in.args[0];
+    switch (in.op) {
+      case mrb::OP_NOP: case mrb::OP_EXT1: case mrb::OP_EXT2: case mrb::OP_EXT3: case mrb::OP_DEBUG:
+        break;
+      // writes R[r] and reads no register
+      case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1:
+      case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6:
+      case mrb::OP_LOADI_7: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADL: case mrb::OP_LOADSYM:
+      case mrb::OP_SYMBOL: case mrb::OP_STRING: case mrb::OP_LOADNIL: case mrb::OP_LOADSELF: case mrb::OP_LOADTRUE:
+      case mrb::OP_LOADFALSE: case mrb::OP_GETCONST: case mrb::OP_GETGV: case mrb::OP_GETIV: case mrb::OP_TCLASS:
+      case mrb::OP_OCLASS: case mrb::OP_TDEF:
+        if (r == a) return true;
+        break;
+      case mrb::OP_MOVE:
+        if (in.args[1] == a) return false;
+        if (r == a) return true;
+        break;
+      // a call on self writes R[r] and reads only above it
+      case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB:
+        if (r == a) return true;
+        if (r > a) break;
+        return false;
+      // reads R[r] and above only
+      case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB: case mrb::OP_ARRAY: case mrb::OP_HASH:
+      case mrb::OP_SETCONST: case mrb::OP_SETIV: case mrb::OP_SCLASS: case mrb::OP_CLASS: case mrb::OP_MODULE:
+      case mrb::OP_EXEC: case mrb::OP_DEF:
+        if (r > a) break;
+        if ((in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETIV || in.op == mrb::OP_EXEC || in.op == mrb::OP_SCLASS ||
+             in.op == mrb::OP_MODULE) && r != a)
+          break;
+        if ((in.op == mrb::OP_CLASS || in.op == mrb::OP_DEF) && r + 1 < a) break;
+        return false;
+      case mrb::OP_RETURN:
+        return r != a;
+      case mrb::OP_STOP:
+        return true;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 // visibility and accessor calls of a class body: nothing in between can call a method, so a row's visibility set by a later
 // `private :name` is the same to every observer whether it changes at the call or at the def (def_rom_fold).
 bool def_rom_inert(const Shared &sh, const mrb::Irep &irep, std::size_t from, std::size_t to) {
@@ -18860,7 +18910,6 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &pvf_return = std::get<81>(plans);
   auto &pvf_upvar = std::get<82>(plans);
   auto &reg2 = std::get<83>(plans);
-  auto &reg_overwritten = std::get<84>(plans);
   auto &region_at = std::get<85>(plans);
   auto &regions = std::get<86>(plans);
   auto &rescue = std::get<87>(plans);
@@ -19731,7 +19780,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           // a single def too: the runtime keeps a table's rows in static data (a run node, not a method entry per def)
           if (def_row_fits(rows[0])) {
             c.line(def_rows_call(c, sh, how, rows, how == 4 ? c.reg(0) : std::string("$\"visibility\"")));
-            if (!reg_overwritten(j, x[0]))
+            if (!def_value_dead(insns, j, x[0], irep.nlocals))
               c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, rows.back().name) + "))");
             def_run_end = j;
             break;
@@ -19754,7 +19803,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         } else {
           c.line("(eval (call void &\"mrbbc_def_mode\" " + sym_cstr(sh, name) + " " + id + " $\"visibility\"))");
         }
-        if (!reg_overwritten(idx + 1, x[0])) c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
+        if (!def_value_dead(insns, idx + 1, x[0], irep.nlocals)) c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
         break;
       }
       case mrb::OP_LAMBDA:
