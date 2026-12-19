@@ -260,4 +260,21 @@ if [ -x "$cpfe" ]; then
     echo "FAIL tests/antt: the extra invariant was refused, but not by count"; head -6 "$tmp/v11.log"; fail=1
   fi
 fi
+
+# 12. The semantics of antt/src/Ir.antt against the Lean one, on the same IR (tests/antt/lean_diff.rb): needs the Lean checker.
+if [ -x "$lean" ] && [ -x "$cpfe" ]; then
+  if ruby "$root/tests/antt/lean_diff.rb" "$lean" > "$tmp/ld.log" 2>&1; then
+    echo "ok: $(tail -1 "$tmp/ld.log" | sed 's/^lean_diff: //')"
+  else
+    echo "FAIL tests/antt: the semantics of Ir.antt and of Lean differ"; tail -12 "$tmp/ld.log"; fail=1
+  fi
+  # the IR with its contract forms goes through the Lean checker too (an unknown top-level form is kept as it is)
+  if "$lean" check "$tmp/ir/clamp.ir" > "$tmp/lc.log" 2>&1 && "$lean" roundtrip "$tmp/ir/clamp.ir" >> "$tmp/lc.log" 2>&1 && grep -q "2 other forms" "$tmp/lc.log"; then
+    echo "ok: nfcxx_ir check and roundtrip accept the IR of clamp.cpp with its contract forms"
+  else
+    echo "FAIL tests/antt: the Lean checker on an IR with contract forms"; cat "$tmp/lc.log"; fail=1
+  fi
+else
+  echo "  (the Lean checker or build/pathb is not built: the comparison of the two semantics is skipped)"
+fi
 exit $fail
