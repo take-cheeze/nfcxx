@@ -8213,6 +8213,7 @@ static int ir_asm_ptx(an_asm_entry_ptr ae, int d)
   char buf[8192];
   size_t m = 0;
   if (ae == NULL || ae->asm_string == NULL || ae->asm_string->kind != ck_string) return 0;
+  if (getenv("NFCXX_IR_CSKY_BUILTINS") != NULL) return 0; /* csky's ld.w and st.w are not PTX */
   tx = ae->asm_string->variant.string.value;
   n = (size_t)ae->asm_string->variant.string.length;
   for (pi = 0; pi < (int)(sizeof prefixes / sizeof prefixes[0]); pi++) {
