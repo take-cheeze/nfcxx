@@ -1330,7 +1330,9 @@ static long sym_run_find(const char *name, long lo, long hi) {
   while (lo < hi) {
     long mid = lo + (hi - lo) / 2;
     long k = symtab_runs ? mid : SYMTAB_SORTED(mid);
-    int c = strcmp(sym_at_hot(k), name);
+    const char *at = sym_at_hot(k);
+    int c = (unsigned char)at[0] - (unsigned char)name[0];
+    if (c == 0) c = strcmp(at, name);
     if (c == 0) return k;
     if (c < 0) lo = mid + 1;
     else hi = mid;
@@ -15371,7 +15373,10 @@ RT_SHARED MV to_s_string(const MV *v) {
 #include "mrbbc_builtin_names.inc"
 
 static int cmp_builtin_name(const void *a, const void *b) {
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
+  const char *x = *(const char *const *)a, *y = *(const char *const *)b;
+  /* most names differ in their first byte: no call for those */
+  const int d = (unsigned char)x[0] - (unsigned char)y[0];
+  return d != 0 ? d : strcmp(x, y);
 }
 
 static int builtin_name(const char *name) {
@@ -15874,10 +15879,17 @@ static int gem_token(const char *tokens, const char *cls, int singleton) {
 }
 
 static int program_class(const MClass *c) {
+  /* a registered class stays registered, so the ones found lately are not walked for again */
+  static const MClass *found[8];
+  const size_t at = (size_t)((uintptr_t)c >> 4) & 7;
   const MClass *r;
   if (c->anon || c->is_struct || c->is_data) return 1;
+  if (found[at] == c) return 1;
   for (r = class_registry; r != NULL; r = r->next) {
-    if (r == c) return 1;
+    if (r == c) {
+      found[at] = c;
+      return 1;
+    }
   }
   return 0;
 }
