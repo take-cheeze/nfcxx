@@ -305,6 +305,9 @@ CSKY_HELPERS = {
 # The assembly lines of the helper NAME for TARGET: the x86-64 text of ASM_HELPERS, or the arm64 one (ELF, or Apple's form).
 def asm_helper(name, target)
   if target == "csky"
+    # QBE's csky back end writes these two in the calling function itself, whose frame they read
+    return [] if name == "retaddr" || name == "frameaddr"
+
     sym, body = CSKY_HELPERS.fetch(name) { error_exit("no assembly helper for #{name} on csky") }
     return ["\t.section .text.#{sym},\"axG\",@progbits,#{sym},comdat", "\t.weak #{sym}", "\t.type #{sym}, @function", "#{sym}:"] +
            body.map { |l| l.end_with?(":") ? l : "\t#{l}" } + ["\t.size #{sym}, .-#{sym}"]
