@@ -539,6 +539,8 @@ void mrbbc_no_method(const MV *recv, const char *name) __attribute__((noreturn))
  * argument or the default protocol of an exposed exception class/subclass. Custom hooks/objects are refused;
  * a non-exception class retains "exception object expected", and other first arguments give TypeError. */
 void mrbbc_raise_call(const MV *first, long n, const MV *second);
+void mrbbc_raise_bt(const MV *first, const MV *second, const MV *backtrace);
+void mrbbc_raise_splat(const MV *args);
 
 /* The parameters of a method (strict) or a block (not strict), as vm.c's ENTER binds them. R(1) is r1: the required (m1),
  * optional (o), rest (r, 0 or 1) and post (m2) parameters fill R(1..m1+o+r+m2) in order, the rest one with an array, and

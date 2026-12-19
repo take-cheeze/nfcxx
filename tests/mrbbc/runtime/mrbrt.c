@@ -7574,6 +7574,36 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
   mrbbc_raise("Exception", "exception object expected");
 }
 
+/* raise(Class, message, backtrace): CRuby checks the third argument (nil, a String, or an Array of Strings) and records it as
+ * the backtrace; the runtime keeps no backtraces, so it is validated and dropped. */
+void mrbbc_raise_bt(const MV *first, const MV *second, const MV *backtrace) {
+  int ok = tag_of(backtrace) == MRBBC_NIL || tag_of(backtrace) == MRBBC_STR;
+  if (!ok && tag_of(backtrace) == MRBBC_ARY) {
+    long i;
+    ok = 1;
+    for (i = 0; i < ary_of(backtrace)->len; i++)
+      if (tag_of(&ary_of(backtrace)->items[i]) != MRBBC_STR) ok = 0;
+  }
+  if (!ok) mrbbc_raise("TypeError", "backtrace must be an Array of String or an Array of Thread::Backtrace::Location");
+  mrbbc_raise_call(first, 2, second);
+}
+
+/* raise(*args): the Array's elements are the arguments (zero to three; more is an ArgumentError). */
+void mrbbc_raise_splat(const MV *args) {
+  MV *it;
+  long n;
+  if (tag_of(args) != MRBBC_ARY) mrbbc_raise("TypeError", "exception class/object expected");
+  n = ary_of(args)->len;
+  it = ary_of(args)->items;
+  if (n > 3) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0..3)", n);
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (n == 3) mrbbc_raise_bt(&it[0], &it[1], &it[2]);
+  mrbbc_raise_call(n >= 1 ? &it[0] : args, n, n == 2 ? &it[1] : args);
+}
+
 /* The program's method of the name for an instance, found on its class and the superclasses (-1 when there is none, and
  * for any other value: only an instance of a program class, or of a program's subclass of Hash or Array, has methods of the
  * program).
@@ -32341,7 +32371,7 @@ static void str_to_i_base(MV *dst, const MStr *s, int64_t base) {
   int neg = 0;
   MBig acc;
   if (base < 2 || base > 36) {
-    char msg[64];
+    char msg[96];
     snprintf(msg, sizeof msg, "invalid radix %lld", (long long)base);
     mrbbc_raise("ArgumentError", msg);
   }

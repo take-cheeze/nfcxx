@@ -3329,9 +3329,9 @@ bool mruby_builtin_name(const std::string &name) {
 // taken: a call of one that the lowering does not run stays refused (it is more likely the builtin than an accessor).
 // Whether a call of a name the program defines nowhere may be a method that a define_method of a name known only at run time made
 // (Shared::dm_dynamic): it is looked up on the receiver at run time, as the lowered calls of such names are (lower_send's
-// dispatch), with no keyword arguments, splat or block, and not a builtin's name.
-bool dyn_dm_call(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
-  return sh.dm_dynamic && k == 0 && !has_blk && n != 15 && !mruby_builtin_name(name);
+// dispatch), whatever its arguments (keywords, splat) and block, and not a builtin's name.
+bool dyn_dm_call(const Shared &sh, const std::string &name, unsigned, unsigned, bool) {
+  return sh.dm_dynamic && !mruby_builtin_name(name);
 }
 
 bool dyn_attr_call(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
@@ -20545,11 +20545,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // or block (mrbbc_raise_call): a String raises RuntimeError with its bytes, a class raises "exception object
         // expected" (no program class can be an exception), and any other first argument is a TypeError.
         if ((name == "raise" || name == "fail") &&
-            (sh.defined.count(name) == 0 || (k == 0 && n <= 2 && in.op != mrb::OP_SSENDB))) {
+            (sh.defined.count(name) == 0 || (k == 0 && (n <= 3 || n == 15) && in.op != mrb::OP_SSENDB))) {
           if (k != 0) refuse_method(name, "with keyword arguments is not lowered yet");
-          if (n == 15) refuse_method(name, "with a splat of arguments is not lowered yet");
           if (in.op == mrb::OP_SSENDB) refuse_method(name, "with a block is not lowered yet");
-          if (n > 2) refuse_method(name, "with more than two arguments is not lowered yet");
+          if (n > 3 && n != 15) refuse_method(name, "with more than three arguments is not lowered yet");
           if (n == 0 && in.pc >= unknown_rt) {
             refuse_method(name, "in a rescue clause whose end is not known is not lowered yet");
           }
@@ -20574,8 +20573,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
           const bool sd = self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           const std::string first = n >= 1 ? c.reg(x[0] + 1) : c.reg(x[0]);
-          const std::string second = n == 2 ? c.reg(x[0] + 2) : c.reg(x[0]);
-          c.line("(eval (call void &\"mrbbc_raise_call\" " + first + " (const long " + num(n) + ") " + second + "))");
+          const std::string second = n >= 2 && n != 15 ? c.reg(x[0] + 2) : c.reg(x[0]);
+          if (n == 15) {
+            // raise(*args): the Array's elements are the arguments (mrbbc_raise_splat)
+            c.line("(eval (call void &\"mrbbc_raise_splat\" " + first + "))");
+          } else if (n == 3) {
+            // raise(Class, message, backtrace): the backtrace is checked and dropped (the runtime keeps no backtraces)
+            c.line("(eval (call void &\"mrbbc_raise_bt\" " + first + " " + second + " " + c.reg(x[0] + 3) + "))");
+          } else {
+            c.line("(eval (call void &\"mrbbc_raise_call\" " + first + " (const long " + num(n) + ") " + second + "))");
+          }
           if (sd) c.line("))");
           break;
         }
