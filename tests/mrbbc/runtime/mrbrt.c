@@ -19129,6 +19129,9 @@ void mrbbc_each_method_name(void (*fn)(const char *name, void *data), void *data
 }
 
 /* out of line: its error buffers would be in the frame of every mrbbc_yield */
+/* The program's keyword dispatcher (generated when the program calls with keywords through the runtime: the lowering's
+ * user_call_kw); absent (NULL) in a program that has none. */
+extern void mrbbc_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, long kw) __attribute__((weak));
 static void method_invoke(MV *ret, const MV *m, const MV *blk, MV *argv, long argc) __attribute__((noinline));
 
 static int frame_live(const MV *home);
@@ -20160,7 +20163,9 @@ void mrbbc_to_enum(MV *ret, MV *argv, long argc) {
     return;
   }
   if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
-  id = user_method(&argv[0], key, n);
+  /* a keyword Hash of mrbbc_to_enum_kw (the last argument, marked) is not a positional argument of the arity check */
+  id = user_method(&argv[0], key,
+                   n >= 1 && tag_of(&argv[n + 1]) == MRBBC_HASH && HDR(ptr_of(&argv[n + 1]))->multi == MULTI_PAIRS ? n - 1 : n);
   if (id < 0 && !(argc == 2 && tag_of(&argv[0]) == MRBBC_STR && strcmp(key, "scan") == 0) && !enumbi_known(&argv[0], key, n)) {
     char msg[320];
     snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object, or a String's scan)", key);
@@ -20188,6 +20193,24 @@ void mrbbc_to_enum_size(MV *ret, MV *argv, long argc, const MV *blk) {
   mrbbc_gc_leave(&frame);
 }
 
+/* to_enum(:m, args, key: value) and enum_for, with or without a size block (blk NULL: none): argv[0] the receiver, argv[1..argc]
+ * the name and the positional arguments, the keyword Hash after them (argv[argc + 1]). The Hash is kept as the last argument,
+ * marked (GCHdr.multi 1 on a Hash: a keyword Hash of an Enumerator), and mrbbc_enum_each passes it on as keywords. */
+static void to_enum_kw_mark(MV *argv, long argc) {
+  if (tag_of(&argv[argc + 1]) == MRBBC_HASH) HDR(ptr_of(&argv[argc + 1]))->multi = MULTI_PAIRS;
+}
+
+void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc) {
+  to_enum_kw_mark(argv, argc);
+  mrbbc_to_enum(ret, argv, argc + 1);
+}
+
+/* the same with a size block (to_enum(:m, k: v) { size }) */
+void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk) {
+  to_enum_kw_mark(argv, argc);
+  mrbbc_to_enum_size(ret, argv, argc + 1, blk);
+}
+
 /* to_enum(name = :each, *args).each { ... } and enum_for (the lowering's enum_each_site; argv[0] the receiver, argv[1..argc] the
  * name and the arguments): the program method `name` called with the arguments and the block, so the each yields what the
  * method yields and its value is the method's, as CRuby's Enumerator#each. A builtin method is not lowered. */
@@ -20199,7 +20222,7 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
   char buf[256];
   const char *key = "each";
   long n = argc > 0 ? argc - 1 : 0, k;
-  int id;
+  int id, kw = 0;
   if (n > 15) mrbbc_raise("NotImplementedError", "to_enum with more than 15 arguments is not lowered yet");
   if (argc > 0) key = persist_name(name_cstr(&argv[1], buf, sizeof buf));
   /* a String's scan(pattern): each match yields as scan's block does, with $~ set to it (CRuby's to_enum(:scan, re).each) */
@@ -20207,8 +20230,10 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
     str_scan_blk(ret, &argv[0], &argv[2], blk);
     return;
   }
-  id = user_method(&argv[0], key, n);
-  if (id < 0 && enumbi_known(&argv[0], key, n)) {
+  /* a keyword Hash marked by mrbbc_to_enum_kw is the last argument: the method gets it as keywords */
+  if (n >= 1 && tag_of(&argv[n + 1]) == MRBBC_HASH && HDR(ptr_of(&argv[n + 1]))->multi == MULTI_PAIRS) kw = 1;
+  id = user_method(&argv[0], key, kw ? n - 1 : n);
+  if (id < 0 && !kw && enumbi_known(&argv[0], key, n)) {
     enumbi_run(ret, &argv[0], key, &argv[2], n, blk);
     return;
   }
@@ -20217,11 +20242,14 @@ void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk) {
     snprintf(msg, sizeof msg, "to_enum of '%s' is not lowered yet (only a program method of an object)", key);
     mrbbc_raise("NotImplementedError", msg);
   }
+  if (kw && mrbbc_user_call_kw == NULL)
+    mrbbc_raise("NotImplementedError", "to_enum with keyword arguments is not lowered in this program");
   mrbbc_gc_enter(&frame, roots, 1 + 16);
   rc_fput(&roots[0], *blk);
   rc_fput(&roots[1], argv[0]);
   for (k = 0; k < n; k++) mv_fstore(&roots[2 + k], argv[k + 2]);
-  mrbbc_user_call(id, ret, &roots[1], &roots[0], n);
+  if (kw) mrbbc_user_call_kw(id, ret, &roots[1], &roots[0], n - 1, 1);
+  else mrbbc_user_call(id, ret, &roots[1], &roots[0], n);
   mrbbc_gc_leave(&frame);
 }
 
@@ -20469,22 +20497,22 @@ void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj) { method_bind(dst, 
 
 /* UnboundMethod#bind_call(obj, args...): argv[0] the UnboundMethod, argv[1] obj, argv[2..argc+1]... argc counts obj and the
  * arguments (the call's operand count) */
-static void method_invoke(MV *ret, const MV *m, const MV *blk, MV *argv, long argc);
-static void method_bind_call(MV *dst, MV *argv, long argc, const MV *blk) {
+static void method_invoke_kw(MV *ret, const MV *m, const MV *blk, MV *argv, long argc, long kw);
+static void method_bind_call(MV *dst, MV *argv, long argc, const MV *blk, long kw) {
   MV bound;
   if (argc < 1) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
   method_bind(&bound, &argv[0], &argv[1]);
   {
     int mark = gc_protect(&bound);
-    method_invoke(dst, &bound, blk, argv + 1, argc - 1);
+    method_invoke_kw(dst, &bound, blk, argv + 1, argc - 1, kw);
     gc_unprotect(mark);
   }
 }
 
-void mrbbc_method_bind_call(MV *dst, MV *argv, long argc) { method_bind_call(dst, argv, argc, NULL); }
+void mrbbc_method_bind_call(MV *dst, MV *argv, long argc, long kw) { method_bind_call(dst, argv, argc, NULL, kw); }
 
 /* bind_call(obj, args...) { block }: the block goes to the method */
-void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk) { method_bind_call(dst, argv, argc, blk); }
+void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk, long kw) { method_bind_call(dst, argv, argc, blk, kw); }
 
 /* The call of a Method with argc arguments in argv[1..argc] (argv[0] is set to the receiver). */
 /* The entry of a program method a Method keeps (mid >= 0), as the lookup that made it found it. */
@@ -20504,13 +20532,26 @@ static void method_def(const Clo *c, MDef *d) {
   d->dm_kind = c->mdm_kind;
 }
 
+static void method_invoke_kw(MV *ret, const MV *m, const MV *blk, MV *argv, long argc, long kw);
 static void method_invoke(MV *ret, const MV *m, const MV *blk, MV *argv, long argc) {
+  method_invoke_kw(ret, m, blk, argv, argc, 0);
+}
+
+/* kw: the call gave keyword arguments (the Hash after the arguments, argv[argc + 1]), which the program's method takes as such
+ * (the program's keyword dispatcher, absent without one: NotImplementedError) */
+static void method_invoke_kw(MV *ret, const MV *m, const MV *blk, MV *argv, long argc, long kw) {
   const Clo *c = clo_of(m);
   rc_push_item(&argv[0], c->self);
   if (c->mid >= 0) {
     MDef d;
     MV b = blk != NULL ? *blk : nil_value();
     method_def(c, &d);
+    if (kw != 0) {
+      if (mrbbc_user_call_kw == NULL)
+        mrbbc_raise("NotImplementedError", "a call of a Method with keyword arguments is not lowered in this program");
+      mrbbc_user_call_kw(check_arity(&d, argc, kw), ret, argv, &b, argc, kw);
+      return;
+    }
     mrbbc_user_call(check_arity(&d, argc, 0), ret, argv, &b, argc);
     return;
   }

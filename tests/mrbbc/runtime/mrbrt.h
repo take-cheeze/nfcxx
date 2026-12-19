@@ -421,9 +421,11 @@ void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
 void mrbbc_instance_method(MV *dst, const MV *cls, const MV *name, int pub);
 void mrbbc_method_unbind(MV *dst, const MV *m);
 void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj);
-void mrbbc_method_bind_call(MV *dst, MV *argv, long argc);
-void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk);
+void mrbbc_method_bind_call(MV *dst, MV *argv, long argc, long kw);
+void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk, long kw);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
+void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
+void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk);
 /* to_enum(:m, args) { size }: the enumerator keeps the block, which Enumerator#size calls */
 void mrbbc_to_enum_size(MV *ret, MV *argv, long argc, const MV *blk);
 void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk);

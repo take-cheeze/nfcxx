@@ -9638,6 +9638,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     return;
   }
+  // to_enum(:m, args, key: value) (and with a size block): the keyword Hash is the last argument of the Enumerator, which its
+  // each passes to the method as keywords (mrbbc_to_enum_kw; the runtime calls mrbbc_user_call_kw, which the program then has)
+  if ((name == "to_enum" || name == "enum_for") && !dispatch && k != 0 && n <= 14) {
+    sh.user_call_kw = true;
+    const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
+    if (has_blk) {
+      c.line("(eval (call void &\"mrbbc_to_enum_kw_size\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
+             c.reg(block_reg(a, n, k)) + "))");
+    } else {
+      c.line("(eval (call void &\"mrbbc_to_enum_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+    }
+    emit_unwind_check(c);
+    return;
+  }
   // to_enum(:m, args) { size }: the block gives the Enumerator's size (mrbbc_to_enum_size)
   if ((name == "to_enum" || name == "enum_for") && !dispatch && has_blk && k == 0 && n <= 14) {
     const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
@@ -10197,7 +10211,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool inst_method = !dispatch && !has_blk && n == 1 && k == 0 && (name == "instance_method" || name == "public_instance_method");
   const bool unbind_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "unbind";
   const bool bind_call1 = !dispatch && !has_blk && n == 1 && k == 0 && name == "bind";
-  const bool bind_call_n = !dispatch && n >= 1 && k == 0 && name == "bind_call";
+  const bool bind_call_n = !dispatch && n >= 1 && name == "bind_call";
   // Klass.allocate: an instance of the class with no initialize run (mrbbc_alloc, as new makes one), when the program
   // defines no allocate
   const bool allocate_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "allocate";
@@ -10260,7 +10274,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && random_fn < 0 && !time_send && !proc_send && !uri) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && random_fn < 0 && !time_send && !proc_send && !uri && !bind_call_n) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice, values_at, concat, insert and product take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
                           send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
@@ -10269,7 +10283,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       core_more < 0 && !bind_call_n &&
       !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn")))
     refuse("with a splat of arguments is not lowered yet");
-  if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send) refuse("with a splat and keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send && !bind_call_n) refuse("with a splat and keyword arguments is not lowered yet");
 
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
@@ -10429,12 +10443,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (bind_call1) {
     c.line("(eval (call void &\"mrbbc_method_bind\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (bind_call_n) {
-    const CallArgs ca = emit_call_args(c, "bcargv" + pc, c.reg(a), a, n, 0);
+    const CallArgs ca = emit_call_args(c, "bcargv" + pc, c.reg(a), a, n, k);
+    if (k != 0) sh.user_call_kw = true;  // (the keywords go on through the program's keyword dispatcher)
     if (has_blk) {
-      c.line("(eval (call void &\"mrbbc_method_bind_call_blk\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + c.reg(blk_reg) + "))");
+      c.line("(eval (call void &\"mrbbc_method_bind_call_blk\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + c.reg(blk_reg) + " " + ca.kw + "))");
       emit_block_site(c, c.reg(a), in.pc + in.len);
     } else {
-      c.line("(eval (call void &\"mrbbc_method_bind_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
+      c.line("(eval (call void &\"mrbbc_method_bind_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + ca.kw + "))");
     }
     emit_unwind_check(c);
   } else if (allocate_call) {
@@ -20717,7 +20732,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
         }
         if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
-            k == 0 && n <= 14) {
+            n <= 14) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB);
           break;
