@@ -190,9 +190,10 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
   if (!n) return Value::nil();
   switch (n->k) {
     case N_LITERAL: {
-      if (n->strval == "true") return Value::boolean(true);
-      if (n->strval == "false") return Value::boolean(false);
-      if (n->strval == "void") return Value::nil();
+      if (!n->is_str && n->strval == "true") return Value::boolean(true);
+      if (!n->is_str && n->strval == "false") return Value::boolean(false);
+      if (!n->is_str && n->strval == "void") return Value::nil();
+      if (!n->is_str && (n->strval == "null" || n->strval == "undefined")) return Value::nil();
       // number
       if (n->is_int) return Value::integer(n->iv);
       // check if strval is a number string
@@ -240,6 +241,30 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
       }
       Value l = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
       Value r = eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
+      if (op == "instanceof") {
+        std::string type_name = (r.tag == VT_STR) ? r.s : "";
+        if (type_name == "void" || type_name == "null" || type_name == "undefined")
+          return Value::boolean(l.tag == VT_NIL);
+        if (type_name == "Boolean") return Value::boolean(l.tag == VT_BOOL);
+        if (type_name == "Number" || type_name == "Integer" || type_name == "Real" ||
+            type_name == "String" || type_name == "Octet")
+          return Value::boolean(false); // primitives are not class instances
+        if (type_name == "Array") return Value::boolean(l.tag == VT_OBJ && l.o && l.o->kind == Obj::OK_ARRAY);
+        if (type_name == "Dictionary") return Value::boolean(l.tag == VT_OBJ && l.o && l.o->kind == Obj::OK_HASH && l.o->class_name.empty());
+        if (type_name == "Object") return Value::boolean(l.tag == VT_OBJ);
+        if (type_name == "Function") return Value::boolean(l.tag == VT_OBJ && l.o && l.o->kind == Obj::OK_FUNC);
+        // class name: check instance class and inheritance
+        if (l.tag == VT_OBJ && l.o && !l.o->class_name.empty()) {
+          std::string cn = l.o->class_name;
+          while (!cn.empty()) {
+            if (cn == type_name) return Value::boolean(true);
+            auto cit = vm.classes.find(cn);
+            if (cit == vm.classes.end()) break;
+            cn = cit->second->base;
+          }
+        }
+        return Value::boolean(false);
+      }
       if (op == "incontextof") {
         // Bind a function to a receiver object. For Dictionary methods (which
         // carry method_name), create a bound copy with bound_receiver set.

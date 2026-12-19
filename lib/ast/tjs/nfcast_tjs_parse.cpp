@@ -452,7 +452,7 @@ Node* Parser::parse_primary() {
       }
     case TK_STRING:
       advance();
-      { Node* n = mk(N_LITERAL, line); n->strval = t.value; n->is_int = false; return n; }
+      { Node* n = mk(N_LITERAL, line); n->strval = t.value; n->is_int = false; n->is_str = true; return n; }
     case TK_REGEX:
       advance();
       { Node* n = mk(N_REGEX, line); n->strval = t.value; n->strval2 = ""; return n; }
