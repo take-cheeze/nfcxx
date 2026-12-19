@@ -105,8 +105,13 @@ abbrev pub b2n : Bool → ℕ
 b2n true = 1
 b2n false = 0
 
+-- A table with one entry written again; an entry that is not written is `none`. `updO` writes a cell that may be unset (for the
+-- slots of a loop invariant that a loop does not mention), `upd` a value.
+abbrev pub updO : (ℕ → Option ℕ) → ℕ → Option ℕ → ℕ → Option ℕ
+updO f k c j = cond (eqB j k) c (f j)
+
 abbrev pub upd : (ℕ → Option ℕ) → ℕ → ℕ → ℕ → Option ℕ
-upd f k v j = cond (eqB j k) (some v) (f j)
+upd f k v = updO f k (some v)
 
 abbrev pub setReg : St → ℕ → ℕ → St
 setReg s k v = record { regs = upd s.regs k v; slots = s.slots }

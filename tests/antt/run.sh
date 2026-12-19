@@ -211,17 +211,17 @@ fi
 # 10. A loop through its invariant (antt/src/Hoare.antt): mul3 is verified from its source; a wrong invariant, and a false contract, are refused.
 if [ -x "$cpfe" ]; then
   if ruby "$root/scripts/antt-verify.rb" "$c/mul3.cpp" > "$tmp/v6.log" 2>&1 && grep -q ": verified: 1 contract" "$tmp/v6.log"; then
-    echo "ok: antt-verify: tests/antt/contracts/mul3.cpp is verified (a loop, through its invariant s = 3 * i, i <= n)"
+    echo "ok: antt-verify: tests/antt/contracts/mul3.cpp is verified (a loop, through the invariant of its source: s = 3 * i, i <= n)"
   else
     echo "FAIL tests/antt: antt-verify mul3.cpp"; cat "$tmp/v6.log"; fail=1
   fi
-  mkdir -p "$tmp/v7"; cp "$c/mul3.cpp" "$tmp/v7/mul3.cpp"
-  sed 's/(a ≡ 3 \* i))$/(a ≡ 3 * i + 1))/' "$c/Mul3Proof.antt" > "$tmp/v7/Mul3Proof.antt"
-  if cmp -s "$c/Mul3Proof.antt" "$tmp/v7/Mul3Proof.antt"; then echo "FAIL tests/antt: the wrong invariant was not written"; fail=1
+  mkdir -p "$tmp/v7"; cp "$c/Mul3Proof.antt" "$tmp/v7/"
+  sed 's#//@ invariant { (i ≤ n) × (s ≡ 3 \* i) }#//@ invariant { (i ≤ n) × (s ≡ 3 * i + 1) }#' "$c/mul3.cpp" > "$tmp/v7/mul3.cpp"
+  if cmp -s "$c/mul3.cpp" "$tmp/v7/mul3.cpp"; then echo "FAIL tests/antt: the wrong invariant was not written"; fail=1
   elif ruby "$root/scripts/antt-verify.rb" "$tmp/v7/mul3.cpp" > "$tmp/v7.log" 2>&1; then
     echo "FAIL tests/antt: a wrong loop invariant was accepted"; fail=1
-  elif grep -q "Mul3Proof.antt:.*\(TacticRefused\|TypeMismatch\)" "$tmp/v7.log"; then
-    echo "ok: a wrong loop invariant is refused at the proof"
+  elif grep -q "Mul3Proof.antt:.*\\(TacticRefused\\|TypeMismatch\\)" "$tmp/v7.log"; then
+    echo "ok: a wrong loop invariant (written in the source) is refused at the proof"
   else
     echo "FAIL tests/antt: the wrong invariant was refused, but not at the proof"; head -8 "$tmp/v7.log"; fail=1
   fi
@@ -232,6 +232,32 @@ if [ -x "$cpfe" ]; then
     echo "ok: a false contract of a loop (result = 4 * n) is refused at the proof"
   else
     echo "FAIL tests/antt: the false contract was refused, but not at the proof"; head -8 "$tmp/v8.log"; fail=1
+  fi
+fi
+
+# 11. The invariant clause in more detail: two accumulators and a local that the invariant does not mention (sum5); one invariant for
+# each loop, in order (a function with a loop and no invariant, or the other way round, is refused by name).
+if [ -x "$cpfe" ]; then
+  if ruby "$root/scripts/antt-verify.rb" "$c/sum5.cpp" > "$tmp/v9.log" 2>&1 && grep -q ": verified: 1 contract" "$tmp/v9.log"; then
+    echo "ok: antt-verify: tests/antt/contracts/sum5.cpp is verified (two accumulators and a cell the invariant does not name)"
+  else
+    echo "FAIL tests/antt: antt-verify sum5.cpp"; cat "$tmp/v9.log"; fail=1
+  fi
+  mkdir -p "$tmp/v10"; grep -v '//@ invariant' "$c/mul3.cpp" > "$tmp/v10/mul3.cpp"; cp "$c/Mul3Proof.antt" "$tmp/v10/"
+  if ruby "$root/scripts/antt-verify.rb" "$tmp/v10/mul3.cpp" > "$tmp/v10.log" 2>&1; then
+    echo "FAIL tests/antt: a loop with no invariant was verified"; fail=1
+  elif grep -q "mul3_invs" "$tmp/v10.log"; then
+    echo "ok: a proof by invariant of a loop with no invariant clause is refused (mul3_invs does not exist)"
+  else
+    echo "FAIL tests/antt: the missing invariant was refused, but not by name"; head -6 "$tmp/v10.log"; fail=1
+  fi
+  mkdir -p "$tmp/v11"; sed 's#//@ invariant { (i ≤ n) × (s ≡ 3 \* i) }#//@ invariant { (i ≤ n) × (s ≡ 3 * i) }\n  //@ invariant { i ≤ n }#' "$c/mul3.cpp" > "$tmp/v11/mul3.cpp"; cp "$c/Mul3Proof.antt" "$tmp/v11/"
+  if ruby "$root/scripts/antt-verify.rb" "$tmp/v11/mul3.cpp" > "$tmp/v11.log" 2>&1; then
+    echo "FAIL tests/antt: two invariants for one loop were verified"; fail=1
+  elif grep -q "the function has 1 loop(s) and the contract 2 .invariant. clause(s)" "$tmp/v11.log"; then
+    echo "ok: more invariant clauses than loops are refused, with the count"
+  else
+    echo "FAIL tests/antt: the extra invariant was refused, but not by count"; head -6 "$tmp/v11.log"; fail=1
   fi
 fi
 exit $fail

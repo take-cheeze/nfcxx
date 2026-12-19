@@ -64,8 +64,9 @@ Dir.mktmpdir("antt-verify") do |tmp|
     exit 1
   end
   ir = File.join(tmp, "unit.ir")
-  out, st = run!("ruby", File.join(ROOT, "scripts/pathb-dump.rb"), "--ir", src, env: { "NFCXX_IR_CONTRACTS" => contracts })
-  (warn out.lines.last(5).join; warn "antt-verify: lowering #{src} failed"; exit 1) unless st.success?
+  # the IR is the standard output; the front end's warnings (an unused variable, ...) are on standard error and not part of it
+  out, err, st = Open3.capture3({ "NFCXX_IR_CONTRACTS" => contracts }, "ruby", File.join(ROOT, "scripts/pathb-dump.rb"), "--ir", src, chdir: ROOT)
+  (warn err.lines.last(5).join; warn "antt-verify: lowering #{src} failed"; exit 1) unless st.success?
   File.write(ir, out, encoding: "UTF-8")
   unbound = out.lines.grep(/\A\(unsupported contract /)
   unless unbound.empty?

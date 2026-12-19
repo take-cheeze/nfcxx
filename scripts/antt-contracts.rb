@@ -13,7 +13,8 @@
 #   //@ ensures { lo ≤ result }
 #   int clamp(int lo, int hi, int x) { ... }
 #
-# `proof FILE.antt` (see scripts/antt-verify.rb) names a proof module of the contracts below; it is not read here.
+# `invariant { P }`, inside the function body above a loop, is the invariant of the nth loop of the function (scripts/antt-ir.rb);
+# it is not typed here (it speaks of the IR's slots). `proof FILE.antt` (see scripts/antt-verify.rb) names a proof module of the contracts below; it is not read here.
 # `from`/`use` lines go to the top of the generated module. `fn NAME BINDERS [: RESULT]` starts a contract; its `requires` and
 # `ensures` clauses (any number, any lines inside the braces) become the definitions NAME_requires_N : BINDERS → Type 0 and
 # NAME_ensures_N : BINDERS → (result : RESULT) → Type 0, so `antt check` confirms that each clause is a well-typed AnTT proposition
@@ -41,7 +42,7 @@ LANGS = {
 }.freeze
 
 Directive = Struct.new(:kind, :text, :line, :lines) # lines: [[source line, text]]
-Contract = Struct.new(:name, :binders, :result, :line, :requires, :ensures, :last, :uses)
+Contract = Struct.new(:name, :binders, :result, :line, :requires, :ensures, :last, :uses, :invariants)
 
 class ContractError < StandardError; end
 
@@ -103,7 +104,7 @@ def directives(path, lines)
     elsif text =~ /\Afn\b/
       out << (cur = Directive.new(:fn, text, n, [[n, text]]))
       depth = 0
-    elsif text =~ /\A(requires|ensures)\b/
+    elsif text =~ /\A(requires|ensures|invariant)\b/
       kind = $1.to_sym
       out << (cur = Directive.new(kind, text, n, [[n, text]]))
       depth = depth_change(text)
@@ -115,7 +116,7 @@ def directives(path, lines)
       cur.lines << [n, text]
       cur.text += " " + text.strip
     else
-      raise ContractError, "#{path}:#{n}: a magic comment must start with from, use, fn, requires, ensures or proof: #{text.strip}"
+      raise ContractError, "#{path}:#{n}: a magic comment must start with from, use, fn, requires, ensures, invariant or proof: #{text.strip}"
     end
     raise ContractError, "#{path}:#{n}: unbalanced `}` in a clause" if depth < 0
   end
@@ -162,7 +163,7 @@ def parse_fn(path, d)
   result = colon ? rest[(colon + 1)..].strip : nil
   raise ContractError, "#{path}:#{d.line}: empty result type after `:`" if result && result.empty?
   binder_names(path, d.line, binders)
-  Contract.new(name, binders.strip, result, d.line, [], [], d.lines.last[0], [])
+  Contract.new(name, binders.strip, result, d.line, [], [], d.lines.last[0], [], [])
 end
 
 def clause_term(path, d)
@@ -200,8 +201,12 @@ def generate(path, marker)
     else
       raise ContractError, "#{path}:#{d.line}: `#{d.kind}` before any `fn` line" unless cur
       terms = clause_term(path, d)
-      cur.last = [cur.last, terms.last[0]].max
-      (d.kind == :requires ? cur.requires : cur.ensures) << [terms, d.line]
+      if d.kind == :invariant # inside the function: the nth invariant is the nth loop's, and it does not move where the contract is bound
+        cur.invariants << [terms, d.line]
+      else
+        cur.last = [cur.last, terms.last[0]].max
+        (d.kind == :requires ? cur.requires : cur.ensures) << [terms, d.line]
+      end
     end
   end
   gen << ["", nil]
@@ -250,6 +255,7 @@ def ir_form(path, c)
   parts << "(uses #{c.uses.map { |u| ir_str(u) }.join(" ")})" unless c.uses.empty?
   parts.concat(c.requires.map { |r| clause.("requires", r) })
   parts.concat(c.ensures.map { |r| clause.("ensures", r) })
+  parts.concat(c.invariants.map { |r| clause.("invariant", r) })
   "(contract " + parts.join(" ") + ")"
 end
 
