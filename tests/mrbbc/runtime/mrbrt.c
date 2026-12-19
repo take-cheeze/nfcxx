@@ -1254,7 +1254,8 @@ static unsigned char sym_encoding(long id) { return dyn_encoding(id); }
 static long sym_static_find(const char *name) { (void)name; return -1; }
 #else
 static const char *const *symtab;
-static const unsigned char *symtab_sorted; /* little-endian 16-bit indexes */
+static const unsigned char *symtab_sorted; /* little-endian 16-bit indexes, or symtab itself (symtab_runs) */
+static int symtab_runs; /* the table needs no index: it is two name-ordered runs, split at MRBBC_SYMTAB_HEAD */
 #define SYMTAB_SORTED(i) ((long)symtab_sorted[2 * (i)] | (long)symtab_sorted[2 * (i) + 1] << 8)
 static long symtab_n;
 static long symtab_total;
@@ -1290,18 +1291,26 @@ static long sym_static_id(long k) {
   return lo < sym_alias_n && sym_alias[lo].k == k ? sym_alias[lo].id : SYM_STATIC_BASE + k;
 }
 
-/* The static index of name, or -1 */
-static long sym_static_find(const char *name) {
-  long lo = 0, hi = symtab_n;
-  if (symtab_sorted == NULL) return -1;
+/* The static index of name in the name-ordered run [lo, hi) of symtab, or -1 */
+static long sym_run_find(const char *name, long lo, long hi) {
   while (lo < hi) {
     long mid = lo + (hi - lo) / 2;
-    int c = strcmp(symtab[SYMTAB_SORTED(mid)], name);
-    if (c == 0) return SYMTAB_SORTED(mid);
+    long k = symtab_runs ? mid : SYMTAB_SORTED(mid);
+    int c = strcmp(symtab[k], name);
+    if (c == 0) return k;
     if (c < 0) lo = mid + 1;
     else hi = mid;
   }
   return -1;
+}
+
+/* The static index of name, or -1 */
+static long sym_static_find(const char *name) {
+  long head, k;
+  if (symtab_sorted == NULL) return -1;
+  head = symtab_runs && symtab_n > MRBBC_SYMTAB_HEAD ? MRBBC_SYMTAB_HEAD : symtab_n;
+  k = sym_run_find(name, 0, head);
+  return k >= 0 ? k : sym_run_find(name, head, symtab_n);
 }
 #endif
 
@@ -2042,8 +2051,9 @@ void mrbbc_str_new_cmp(MV *dst, const char *p, long n, const MV *lhs) {
 
 void mrbbc_sym(MV *dst, const char *name) { rc_fput(dst, sym_value(intern(name))); }
 
-/* names: the program's table of n names; sorted: their indexes in byte order of the names (NULL: they are interned at run
- * time as any other name). A name interned before this call keeps its id (sym_alias). */
+/* names: the program's table of n names; sorted: their indexes in byte order of the names, or names itself when
+ * names[0, MRBBC_SYMTAB_HEAD) and the rest are each in byte order (NULL: they are interned at run time as any other
+ * name). A name interned before this call keeps its id (sym_alias). */
 #if !MRBBC_NO_SYMTAB
 void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted) {
   long j, m = 0;
@@ -2063,6 +2073,7 @@ void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *so
     symtab_total = symtab_n;
     return;
   }
+  symtab_runs = (const void *)sorted == (const void *)names;
   for (j = 0; j < sym_count; j++) {
     if (dyn_encoding(j) == MRBBC_ENC_BINARY) continue;
     symtab_sorted = sorted;
