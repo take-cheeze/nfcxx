@@ -23,6 +23,7 @@ enum TokenKind {
 struct Token {
   TokenKind kind = TK_EOF;
   std::string value;   // ident/keyword/string/op/unknown text
+  std::string flags;    // regex flags (when kind == TK_REGEX)
   double num = 0;      // numeric value when kind == TK_NUMBER
   bool is_int = false;
   int line = 1;
@@ -55,6 +56,10 @@ struct TjsLexer {
   void scan_ident();
   void scan_number();
   void scan_operator_or_unknown();
+  void scan_regex();
+
+  bool regex_context() const;
+  bool regex_closing_on_line() const;
 };
 
 std::vector<Token> tokenize(std::string_view src);
