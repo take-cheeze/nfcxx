@@ -856,8 +856,15 @@ static size_t pool_chunk_upper(uintptr_t p) {
 }
 
 static PoolChunk *pool_chunk_of(uintptr_t p) {
-  size_t i = pool_chunk_upper(p);
-  return i != 0 && p - pool_chunks[i - 1].base < POOL_CHUNK ? &pool_chunks[i - 1] : NULL;
+  /* marking and sweeping ask about neighbouring objects: the last chunk found is checked before the search (chunks do not
+   * overlap, so any that holds p is the one) */
+  static size_t last;
+  size_t i;
+  if (last < pool_nchunks && p - pool_chunks[last].base < POOL_CHUNK) return &pool_chunks[last];
+  i = pool_chunk_upper(p);
+  if (i == 0 || p - pool_chunks[i - 1].base >= POOL_CHUNK) return NULL;
+  last = i - 1;
+  return &pool_chunks[i - 1];
 }
 
 static int pool_chunk_add(const char *chunk) {
@@ -2213,8 +2220,14 @@ static IvarCache ivar_cache[IVAR_CACHE_SIZE];
 static MethCache meth_cache[METH_CACHE_SIZE];
 #endif
 static size_t lookup_slot(const void *a, const char *b, size_t size) {
+#if UINTPTR_MAX <= 0xffffffffu
+  /* (a 64-bit product is two or three library calls on a 32-bit microcontroller) */
+  uint32_t h = (uint32_t)(uintptr_t)a * 0x9E3779B1u ^ (uint32_t)(uintptr_t)b * 0x85EBCA77u;
+  return (size_t)(h >> 16) & (size - 1);
+#else
   uint64_t h = (uint64_t)(uintptr_t)a * UINT64_C(0x9E3779B97F4A7C15) ^ (uint64_t)(uintptr_t)b * UINT64_C(0xC2B2AE3D27D4EB4F);
   return (size_t)(h >> 40) & (size - 1);
+#endif
 }
 
 
@@ -5809,7 +5822,7 @@ RT_SHARED MObj *obj_new(MClass *c) {
 }
 
 /* the ROM symbol table index of slot j of a layout of two-byte indexes (MClass's ivl_rom) */
-static inline long ivl_key(const MClass *c, long j) {
+static inline __attribute__((always_inline)) long ivl_key(const MClass *c, long j) {
   const unsigned char *k = c->ivl;
   return (long)k[2 * j] | (long)k[2 * j + 1] << 8;
 }
@@ -5833,18 +5846,46 @@ static long sym_static_key(long sym) {
 #endif
   return -1;
 }
+/* the slot of the ROM symbol table index k in c's ROM layout, or -1: a byte at a time, the second only where the first
+ * matches */
+static long ivl_find_rom_scan(const unsigned char *p, long n, long k) {
+  const unsigned lo = (unsigned)k & 0xff, hi = (unsigned)k >> 8;
+  long j;
+  for (j = 0; j < n; j++, p += 2) {
+    if (p[0] == lo && p[1] == hi) return j;
+  }
+  return -1;
+}
+/* a class with many variables is searched over and over for the same few: a ROM layout never changes, so the slot found in
+ * one stays the answer for (layout, length, index) */
+#define IVL_MEMO 64
+static struct IvlMemo { const unsigned char *ivl; uint16_t k; uint8_t n, j; } ivl_memo[IVL_MEMO];
+static long ivl_find_rom(const MClass *c, long k) {
+  const unsigned char *p = c->ivl;
+  const unsigned n = c->ivl_n;
+  struct IvlMemo *m;
+  long j;
+  if (k < 0) return -1;
+  if (n <= 8) return ivl_find_rom_scan(p, (long)n, k);
+  m = &ivl_memo[((size_t)k ^ (size_t)(uintptr_t)p >> 1) & (IVL_MEMO - 1)];
+  if (m->ivl == p && m->k == k && m->n == n) return m->j;
+  j = ivl_find_rom_scan(p, (long)n, k);
+  if (j >= 0) {
+    m->ivl = p;
+    m->k = (uint16_t)k;
+    m->n = (uint8_t)n;
+    m->j = (uint8_t)j;
+  }
+  return j;
+}
 /* the slot of the symbol sym in c's layout, or -1 */
 static long ivl_find(const MClass *c, long sym) {
-  long j;
-  if (c->ivl_rom) {
-    const long k = sym_static_key(sym);
-    for (j = 0; k >= 0 && j < c->ivl_n; j++) {
-      if (ivl_key(c, j) == k) return j;
-    }
-    return -1;
-  }
-  for (j = 0; j < c->ivl_n; j++) {
-    if (((const long *)c->ivl)[j] == sym) return j;
+  const long *l;
+  long j, n;
+  if (c->ivl_rom) return ivl_find_rom(c, sym_static_key(sym));
+  l = (const long *)c->ivl;
+  for (j = 0, n = c->ivl_n; j < n; j++) {
+    if (l[j] == sym) return j;
   }
   return -1;
 }
@@ -6580,7 +6621,19 @@ void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
     mrbbc_getiv(dst, self, sym_name(sym_static_id(name)));
     return;
   }
-  v = obj_ivar(obj_of(self), sym_static_id(name));
+  {
+    /* a ROM layout holds the program's index itself: no symbol to look up where the variable has a slot */
+    MObj *o = obj_of(self);
+    if (o->nslot > 0 && o->cls->ivl_rom) {
+      const long j = ivl_find_rom(o->cls, name);
+      if (j >= 0 && j < o->nslot) {
+        v = &o->slot[j].val;
+        rc_fput(dst, iv_unset(v) ? nil_value() : *ivar_val(v));
+        return;
+      }
+    }
+    v = obj_ivar(o, sym_static_id(name));
+  }
   rc_fput(dst, v != NULL ? *ivar_val(v) : nil_value());
 }
 void mrbbc_setiv_i(const MV *self, int name, const MV *v) {

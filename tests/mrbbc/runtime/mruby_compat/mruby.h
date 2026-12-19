@@ -67,7 +67,20 @@ inline const char *nfcx_sym_name(mrb_sym s) {
   mrbbc_raise("RuntimeError", "an unknown symbol id");
   return NULL;
 }
+/* natives intern the same few names, mostly literals, over and over: the last symbol of each name pointer, checked
+ * against its own name (a buffer may hold another one by now) */
+struct nfcx_name_memo { const char *name; mrb_sym sym; };
+inline nfcx_name_memo nfcx_name_memos[32];
+static inline mrb_sym nfcx_intern_slow(const char *name);
 inline mrb_sym nfcx_intern(const char *name) {
+  nfcx_name_memo &m = nfcx_name_memos[((uintptr_t)name ^ (uintptr_t)name >> 5) & 31];
+  if (m.name == name && m.sym != 0 && strcmp(nfcx_sym_name(m.sym), name) == 0) return m.sym;
+  mrb_sym s = nfcx_intern_slow(name);
+  m.name = name;
+  m.sym = s;
+  return s;
+}
+static inline mrb_sym nfcx_intern_slow(const char *name) {
   size_t i;
   for (i = 1; i <= NFCX_PRESYM_COUNT; i++)
     if (strcmp(nfcx_presym_names[i], name) == 0) return (mrb_sym)i;
