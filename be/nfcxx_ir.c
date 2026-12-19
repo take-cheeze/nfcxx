@@ -9930,6 +9930,79 @@ static void ir_alias(const char *name, const char *target, const char *kind, int
   ir_buf_end(&ir_out_funcs);
 }
 
+/* Contracts (docs/notes/antt-contracts.md): NFCXX_IR_CONTRACTS=FILE names a file with one form per line,
+   (contract (at "FILE" LINE) (name "N") ...), written by scripts/antt-contracts.rb --ir from the magic comments of the
+   source. AT is the line of the comment's last line: the contract is the one of the function defined next, the routine
+   with a body whose declaration is on the nearest line below LINE in a file of that name. The module gets the form
+   (contract "SYMBOL" (at ...) (name ...) ...), with the function's own symbol, after the functions; a contract with no
+   function below it becomes (unsupported contract N: ...). Without the variable the IR is the same as before. */
+static const char *ir_path_base(const char *p)
+{
+  const char *s = strrchr(p, '/');
+  return s != NULL ? s + 1 : p;
+}
+
+static void ir_contracts(a_scope_ptr scope)
+{
+  const char *path = getenv("NFCXX_IR_CONTRACTS");
+  FILE *f;
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t n;
+  if (path == NULL || path[0] == 0) return;
+  f = fopen(path, "r");
+  if (f == NULL) {
+    fprintf(stderr, "nfcxx_ir: cannot read NFCXX_IR_CONTRACTS=%s\n", path);
+    exit(1);
+  }
+  while ((n = getline(&line, &cap, f)) > 0) {
+    static const char head[] = "(contract (at \"";
+    char *fileq, *end;
+    unsigned long long at_line, best_line = 0;
+    a_routine_ptr rout, best = NULL;
+    char at_file[1024];
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    if (n == 0) continue;
+    if (strncmp(line, head, sizeof head - 1) != 0 || (fileq = strchr(line + sizeof head - 1, '"')) == NULL ||
+        (size_t)(fileq - (line + sizeof head - 1)) >= sizeof at_file) {
+      fprintf(stderr, "nfcxx_ir: NFCXX_IR_CONTRACTS: not a (contract (at \"FILE\" LINE) ...) form: %s\n", line);
+      exit(1);
+    }
+    memcpy(at_file, line + sizeof head - 1, (size_t)(fileq - (line + sizeof head - 1)));
+    at_file[fileq - (line + sizeof head - 1)] = 0;
+    at_line = strtoull(fileq + 1, &end, 10);
+    for (rout = scope->routines; rout != NULL; rout = rout->next) {
+      a_const_char *fname = NULL, *full = NULL;
+      a_line_number l = 0;
+      a_boolean at_end = FALSE;
+      if (rout->function_def_number == NULL_function_def_number || rout->source_corresp.decl_position.seq == 0) continue;
+      if (conv_seq_to_file_and_line(rout->source_corresp.decl_position.seq, &fname, &full, &l, &at_end) == NULL || fname == NULL) continue;
+      if (strcmp(ir_path_base(fname), ir_path_base(at_file)) != 0 || (unsigned long long)l <= at_line) continue;
+      if (best == NULL || (unsigned long long)l < best_line) {
+        best = rout;
+        best_line = (unsigned long long)l;
+      }
+    }
+    if (best == NULL) {
+      const char *nm = strstr(line, "(name \"");
+      char name[256] = "?";
+      if (nm != NULL) {
+        size_t k = 0;
+        for (nm += 7; *nm != 0 && *nm != '"' && k + 1 < sizeof name; nm++) name[k++] = *nm;
+        name[k] = 0;
+      }
+      fprintf(stdout, "(unsupported contract %s: no function is defined below %s:%llu)\n", name, at_file, at_line);
+      continue;
+    }
+    fputs("(contract ", stdout);
+    nf_out = stdout;
+    nf_put_quoted_name(ir_rout_sym(best));
+    fprintf(stdout, " %s\n", line + sizeof "(contract " - 1);
+  }
+  free(line);
+  fclose(f);
+}
+
 /* Entry point. Called by back_end() when NFCXX_PATHB_MODE=ir. */
 void nfcxx_ir_back_end(void)
 {
@@ -10063,6 +10136,7 @@ void nfcxx_ir_back_end(void)
   ir_buf_write(&ir_out_globals, stdout);
   ir_buf_write(&ir_out_data, stdout);
   ir_buf_write(&ir_out_funcs, stdout);
+  ir_contracts(scope);
   if (fflush(stdout) != 0 || ferror(stdout)) ir_write_failed();
   if (getenv("NFCXX_PATHB_STATS") != NULL) ir_print_stats();
 }

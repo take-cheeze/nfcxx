@@ -29,6 +29,10 @@ enum NK {
   N_CONTINUE,
   N_FUNCTION,
   N_SWITCH,
+  N_TRY,
+  N_CATCH,
+  N_FINALLY,
+  N_THROW,
   N_CASE,
   N_DEFAULT,
   N_LITERAL,
@@ -100,6 +104,8 @@ struct Parser {
   Node* parse_return();
   Node* parse_function();
   Node* parse_switch();
+  Node* parse_try();
+  Node* parse_throw();
   Node* parse_expression();
   Node* parse_assignment();
   Node* parse_ternary();

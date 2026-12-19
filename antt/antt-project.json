@@ -1,1 +1,1 @@
-{"name": "nfcxx", "src": "src", "mounts": {"std": "../build/antt/lib"}}
+{"name": "nfcxx", "src": "src", "mounts": {"std": "../build/antt/lib", "native": "../build/antt/lib/native"}, "native-extensions": ["nat"]}
