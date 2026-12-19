@@ -62,7 +62,7 @@ module MrbbcGemSources
 
   EXCLUDES = [
     ['native extension', ->(path, _dirs) { File.extname(path) != '.rb' },
-     'not Ruby source (a native extension): what the program needs of it is a runtime builtin'],
+     'not Ruby source (a native extension): a runtime builtin, or an extension of the CRuby layer (scripts/mrbbc-cx-ext.rb)'],
     ['set.rb', stdlib_file.call('set.rb'), 'the runtime provides Set (BC_SET)'],
     ['monitor.rb', stdlib_file.call('monitor.rb'), 'the runtime provides Monitor and MonitorMixin (BC_MONITOR, BC_MONITOR_MIXIN)'],
     ['securerandom.rb', any_file.call(%r{(?:\A|/)securerandom\.rb\z}), 'the runtime provides SecureRandom'],
@@ -148,6 +148,7 @@ if $PROGRAM_NAME == __FILE__
   output = nil
   ruby = RbConfig.ruby
   report = false
+  cx_out = nil
   prelude = true
   parser = OptionParser.new do |o|
     o.banner = "usage: #{File.basename($PROGRAM_NAME)} ENTRY.rb [--gem-home DIR] [-o sources.txt] [--ruby RUBY] [--report]"
@@ -156,6 +157,7 @@ if $PROGRAM_NAME == __FILE__
     o.on('--ruby RUBY', 'the CRuby to run the entry with (default: this one)') { |v| ruby = v }
     o.on('--no-prelude', 'leave the closed world prelude (tests/mrbbc/runtime/closed_world_prelude.rb) out of the list') { prelude = false }
     o.on('--report', 'print the files left out, with the reason, to stderr') { report = true }
+    o.on('--cx-exts FILE', 'write the CRuby layer extensions (scripts/mrbbc-cx-ext.rb) the left-out native files need, comma separated') { |v| cx_out = v }
   end
   parser.parse!
   abort(parser.to_s) unless ARGV.size == 1
@@ -174,5 +176,12 @@ if $PROGRAM_NAME == __FILE__
     $stdout.write(text)
   end
   warn "#{features.size} files loaded, #{kept.size - 1 - (prelude ? 1 : 0)} kept (and the entry#{prelude ? ' and the prelude' : ''}), #{left.size} left out"
+  if report || cx_out
+    require_relative 'mrbbc-cx-ext'
+    natives = left.map(&:first).select { |path| %w[.so .bundle].include?(File.extname(path)) }
+    warn "#{natives.size} native extensions left out:" if report
+    natives.each { |path| warn "  #{path}: #{MrbbcCxExt.describe(path)}" } if report
+    File.write(cx_out, natives.filter_map { |path| MrbbcCxExt.provider(path)&.name }.uniq.join(',') + "\n") if cx_out
+  end
   left.each { |path, why| warn "  left out #{path}: #{why}" } if report
 end
