@@ -11,3 +11,4 @@ The AnTT project of nfcxx, beside `lean/`: see `docs/notes/antt.md`.
 - `src/NatEq.antt`: equality of unary naturals with its soundness, for the traces.
 - `../scripts/uopgen/antt_trace.rb`: an instance trace of uopgen as an AnTT module whose `refl` proves `valid`'s verdict on it.
 - `../scripts/antt-contracts.rb`: Rattle-style `requires`/`ensures` in magic comments of any input language, typed by AnTT (`docs/notes/antt-contracts.md`).
+- `src/Ir.antt`: the Path B IR, a subset, with an executable semantics: `scripts/antt-ir.rb` turns the IR of a function and its contract into a term and a statement to prove (`tests/antt/contracts/ClampProof.antt`).

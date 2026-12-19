@@ -1,0 +1,17 @@
+-- A loop, in the IR of the same shape as C++'s `for (i = 1; i < 11; i++) sum += i`: its run is computed by `refl`, and the contract
+-- `result ≡ 55` follows from the value of that run. (The loop, `break` and the step are those of antt/src/Ir.antt; the same function
+-- in lean/tests/sem/sum_loop.ir, with signed ints, gives `value 55` in the Lean semantics too.)
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from std.Path use ◌≡◌, refl, ap, sym
+from std.List use List, [], ◌∷◌
+from nfcxx.Ir use exec, app, ltB, valOf, value, run
+from native.Decide use ℕ_discrete, dec_lt
+from nfcxx.GenSumLoop use sum_to_ten_spec, sum_to_ten_fn
+
+pub sum_to_ten_run : run 100 sum_to_ten_fn [] ≡ value 55
+unfolding exec app ℕ_discrete dec_lt ltB
+sum_to_ten_run = refl
+
+pub sum_to_ten_proved : sum_to_ten_spec
+unfolding exec app ℕ_discrete dec_lt ltB
+sum_to_ten_proved r h = sym (ap {B = ℕ} valOf h)

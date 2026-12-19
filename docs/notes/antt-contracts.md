@@ -57,13 +57,52 @@ Terms are strings of AnTT text, with the IR's escapes (`\NNN` octal per UTF-8 by
 the variable the IR is the same as before (`tests/pathb-ir/run.sh`: 118 checks, no diff).
 
 So the body (`function`) and the contract (`contract`) travel in one file, and a consumer needs nothing else: the types of the
-parameters are in the function's `(params ...)`, where the next step, generating the binders from the IR, will read them. Not
-done yet: that, the AnTT semantics of the IR to state `requires -> run f ... -> ensures` against, and the proofs. The Lean checker
-keeps an unknown top-level form as it is (`Top.other`); I have not run it on a module with a contract form.
+parameters are in the function's `(params ...)`, where the next step, generating the binders from the IR, will read them. The Lean checker keeps an unknown top-level form as it is (`Top.other`); I have not run it on a module with a contract form.
+
+## From the IR to a statement and a proof
+
+`scripts/antt-ir.rb FILE.ir` reads the IR (with its `(contract ...)` forms) and writes AnTT:
+
+- **The function** as a term of `Func` (`antt/src/Ir.antt`): its parameter types come from the IR's own `(params ...)`, not from the
+  contract (the contract's binders only name them, and the count must agree), and its statements are the IR's. A function with
+  a form outside the subset is refused with the form, never skipped: signed or wider-than-64 or pointer parameters, floats, calls,
+  aggregates, `switch`, `goto`, exceptions. The subset is the unsigned integers and `bool`, registers and slots, `let`/`set`/
+  `store`/`load`, `wadd`/`wsub`/`wmul`, `eq`/`ne`/`lt.u`/`le.u`, `if`, `loop` with `break` and `continue`, `return` and `trap`.
+- **The clauses** as `NAME_requires_N` and `NAME_ensures_N`, over the parameters.
+- **The statement** `NAME_spec`: for all arguments below `2 ^ bits` of their types that meet the requires, if `run FUEL NAME_fn args`
+  returns `r`, the ensures hold of the arguments and `r`. This is partial correctness against the semantics of `Ir.antt` (`--fuel=N`,
+  default 100: one unit per statement along a path, one per round of a loop). A run that does not finish in the fuel is no case, so
+  a proof file carries samples that do (`*_sample`).
+
+A proof is a hand-written term of `NAME_spec` (`tests/antt/contracts/ClampProof.antt`, `TwiceProof.antt`, `SumLoopProof.antt`):
+
+    ruby scripts/antt-ir.rb --check --recheck=nfcxx.ClampProof.clamp_proved --proof=ClampProof.antt clamp.ir
+
+`--check` copies `antt/` to a scratch project with the generated module `GenClamp` (named from the source file) and the proofs
+beside it, and runs `antt check`; `--recheck` has the slow kernel (`antt-core`) recheck the named theorems and report their axioms.
+
+**What is proved.** `clamp`, `unsigned clamp(unsigned lo, unsigned hi, unsigned x)`, with `//@ requires { lo ≤ hi }` and
+`//@ ensures { lo ≤ result }`, for every 32-bit `lo`, `hi`, `x`; and `unsigned twice(unsigned n) { return n * 2; }` returns
+`(2 * n) % 2 ^ 32`. The proof of `clamp` reads the run at symbolic arguments back: a branch computes both arms, each followed by the
+rest of the statements, to a `cond` tree on the two comparisons (`exec` in `Ir.antt`), `Key` takes the tree apart by cases on the
+two tests, and `omega` does the order facts from what a test means (`ltB_true`, `ltB_false`). A contract that is false of the IR
+(`ensures { result ≤ lo }`) is refused at the proof, and a function outside the subset is refused by `antt-ir.rb`.
+`SumLoopProof.antt` runs a loop (`for (i = 1; i < 11; i++) sum += i`, hand-written IR) to 55 by `refl`.
+
+**What the semantics is.** `antt/src/Ir.antt` follows `lean/NfcxxIR/Semantics.lean` where the two overlap: values are the bits of
+their type (reduced where they are made), an unset register or slot is stuck and never read as 0, a run is bounded by fuel. It
+is not the Lean semantics ported whole: no pointers, aggregates, floats, calls, checked operators or signed values, and no `switch`
+or `goto`. It has not been compared with the Lean one on common IR (the Lean checker could not be run where this was written).
+
+**What it trusts.** The C++ to IR translation and the IR to machine code step, as the Lean side does; the elaborator of AnTT; and
+AnTT's native numbers (`Prim.Native.Nat`): `antt-core` reports how many items took an answer from native code (63 for `clamp_proved`),
+and those are believed, not rechecked.
 
 ## Tests
 
 `tests/antt/run.sh` (step 5): samples in C++, Ruby and Haskell (`tests/antt/contracts/sample.*`) are accepted, an ill-typed clause
-(`bad.cpp`) is refused at its own line, and a clause before any `fn` and an unclosed brace are refused by the script. Step 6 (with `build/pathb`, `scripts/setup-pathb.sh`):
+(`bad.cpp`) is refused at its own line, and a clause before any `fn` and an unclosed brace are refused by the script. Steps 6 and 7 (with `build/pathb`, `scripts/setup-pathb.sh`; the loop in step 7 needs no harness):
 `tests/antt/contracts/clamp.cpp` lowers with the contracts bound to `_Z5clampjjj` and `_Z5twicej`, a contract with no body is reported,
-and without the variable the IR is unchanged.
+and without the variable the IR is unchanged. Step 7: the proofs above check, the slow kernel rechecks them with no axiom, a false
+contract and a function outside the subset are refused (the first at the proof, the second with the type that is not in the subset),
+and the loop runs to 55.

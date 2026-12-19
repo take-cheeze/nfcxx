@@ -316,7 +316,8 @@ rescue ContractError => e
   exit 1
 end
 File.write(File.join(dir, "src", "Lib.antt"), mods.map { |m| "pub mod #{m}\n" }.join)
-File.write(File.join(dir, "antt-project.json"), JSON.generate({ "name" => "contracts", "src" => "src", "mounts" => { "std" => File.expand_path(std) } }) + "\n")
+File.write(File.join(dir, "antt-project.json"), JSON.generate({ "name" => "contracts", "src" => "src", "mounts" => { "std" => File.expand_path(std), "native" => File.join(File.expand_path(std), "native") },
+                                                             "native-extensions" => ["nat"] }) + "\n")
 puts "antt-contracts: #{total} clause(s) from #{mods.size} file(s)#{out ? " into #{out}" : ""}"
 
 if check
