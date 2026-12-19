@@ -49,7 +49,8 @@ bool read_all(const std::string &path, std::string &out) {
 // Writes a diagnostic with its whole text: a message may hold a NUL byte (a name from the IR), which %s would cut.
 void write_err(const char *prefix, const std::string &msg) {
   std::string text = std::string(prefix) + msg + "\n";
-  std::fwrite(text.data(), 1, text.size(), stderr);
+  const size_t text_size = text.size();  // before data(): its exclusive loan of text conflicts with a later size()
+  std::fwrite(text.data(), 1, text_size, stderr);
 }
 
 }  // namespace
@@ -242,7 +243,8 @@ int main(int argc, char **argv) {
       }
       std::string path = groups_dir + "/groups.txt";
       FILE *f = std::fopen(path.c_str(), "wb");
-      if (!f || std::fwrite(index.data(), 1, index.size(), f) != index.size() || std::fclose(f) != 0) {
+      const size_t index_size = index.size();  // before data(): its exclusive loan of index conflicts with a later size()
+      if (!f || std::fwrite(index.data(), 1, index_size, f) != index_size || std::fclose(f) != 0) {
         std::fprintf(stderr, "error: cannot write %s\n", path.c_str());
         return 1;
       }
@@ -274,7 +276,8 @@ int main(int argc, char **argv) {
   if (plan) {
     try {
       std::string text = plan_module(src, sm, kernels);
-      std::fwrite(text.data(), 1, text.size(), stdout);
+      const size_t text_size = text.size();  // before data(): its exclusive loan of text conflicts with a later size()
+      std::fwrite(text.data(), 1, text_size, stdout);
     } catch (const Refused &e) {
       write_err("refused: ", e.text);
       return 3;
@@ -287,7 +290,8 @@ int main(int argc, char **argv) {
   if (decls) {
     try {
       std::string out = emit_module_decls(src, false, false);
-      std::fwrite(out.data(), 1, out.size(), stdout);
+      const size_t out_size = out.size();  // before data(): its exclusive loan of out conflicts with a later size()
+      std::fwrite(out.data(), 1, out_size, stdout);
     } catch (const Refused &e) {
       write_err("refused: ", e.text);
       return 3;

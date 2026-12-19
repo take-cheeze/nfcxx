@@ -1,0 +1,1 @@
+- Reduce Rust monomir instructions for dynamic string formatting and HashMap probes by calling the formatting closure directly and computing byte indices in the trailing-zero lookup.

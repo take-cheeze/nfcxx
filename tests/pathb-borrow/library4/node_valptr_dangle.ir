@@ -1,0 +1,17 @@
+(ir-module "library4" (layout (pointer 8) (int 4) (long 8)))
+; _Rb_tree_node::_M_valptr() returns the address of the value inside the node (from-arg: the node's own bytes); a store through it after the node's scope ended is inactive-loan. Contract from scripts/pathb-containers.effects (the body is trusted): a node's value
+; address, an aligned buffer's address (from-arg: the object's own bytes, which need no layout), an optional's engaged flag, and a
+; vector's storage (external memory from _M_allocate, released by _M_deallocate and relocated into by _S_relocate).
+(borrow-layout (struct "Node") 40 8 (field "b" 0 (array 40 unsigned_char)))
+(borrow-layout (struct "Base") 24 8 (field "a" 0 (ptr int)) (field "b" 8 (ptr int)) (field "c" 16 (ptr int)))
+(function "_ZNSt13_Rb_tree_nodeIiE9_M_valptrEv" (ret (ptr int)) (params (param %0 "this" (ptr (struct "Node")))) (weak) (system)
+(decl %0 param) (let %1 (ptr int) (bitcast (ptr int) %0)) (return %1))
+(function "_ZN9__gnu_cxx16__aligned_membufIiE6_M_ptrEv" (ret (ptr int)) (params (param %0 "this" (ptr (struct "Node")))) (weak) (system)
+(decl %0 param) (let %1 (ptr int) (bitcast (ptr int) %0)) (return %1))
+(function "_ZNKSt19_Optional_base_implIiSt14_Optional_baseIiLb1ELb1EEE13_M_is_engagedEv" (ret bool) (params (param %0 "this" (ptr (const (struct "Node"))))) (weak) (system)
+(decl %0 param) (return (const bool 1)))
+(function "main" (ret int) (params)
+(slot "n" (struct "Node") 40 8)
+(decl $"n" val)
+(let %0 (ptr int) (call (ptr int) &"_ZNSt13_Rb_tree_nodeIiE9_M_valptrEv" $"n"))
+(scope-end $"n") (store int %0 (const int 1)) (return (const int 0)))

@@ -99,7 +99,7 @@ static inline struct mrb_context *nfcx_context_none(void);
 
 /* ---- values (nil, booleans, integers, symbols, strings, arrays, hashes) ---- */
 /* A value a runtime call wrote counted into a C local here, handed to native code: the arena's until the native method returns
- * or restores the arena (mrbbc_arena_keep; nothing without counting). */
+ * or restores the arena (mrbbc_arena_keep: a root under the precise collector; nothing under the conservative one). */
 static inline mrb_value nfcx_out(mrb_value v) {
   mrbbc_arena_keep(&v);
   return v;
@@ -110,7 +110,14 @@ static inline mrb_value mrb_false_value(void) { mrb_value v; mrbbc_set_bool(&v, 
 static inline int mrb_nil_p(mrb_value v) { return mrbbc_tag(&v) == MRBBC_NIL; }
 static inline int mrb_test(mrb_value v) { int t = mrbbc_tag(&v); return t != MRBBC_NIL && t != MRBBC_FALSE; }
 static inline mrb_value mrb_fixnum_value(mrb_int i) { mrb_value v; mrbbc_int_new(&v, (long long)i); return nfcx_out(v); }
-static inline mrb_int mrb_fixnum(mrb_value v) { int64_t i = 0; mrbbc_int_read(&v, &i); return (mrb_int)i; }
+static inline mrb_int mrb_fixnum(mrb_value v) {
+  int64_t i = 0;
+  mrbbc_int_read(&v, &i);
+#if defined(MRBBC_COMPAT_INT32) && MRBBC_COMPAT_INT32
+  if (i < NFCX_MRB_INT_MIN || i > NFCX_MRB_INT_MAX) mrbbc_raise("RangeError", "integer out of range");
+#endif
+  return (mrb_int)i;
+}
 static inline mrb_value mrb_symbol_value(mrb_sym s) { mrb_value v; mrbbc_sym(&v, nfcx_sym_name(s)); return v; }
 /* SYM_MEMO: the id of a runtime symbol, by its runtime index (the table only grows, so an index names one symbol for the
  * run). nfcx_intern compares every presym name, and natives convert the same few symbols over and over (Hash keys, fields). */
@@ -281,6 +288,7 @@ inline RObject *mrb_obj_alloc(mrb_state *M, int type, RClass *c) {
   }
   (void)M; (void)type;
   mrbbc_alloc(&o->v, &cls);
+  mrbbc_arena_keep(&o->v);  /* (o is malloc's: the arena holds the object for the native code) */
   return o;
 }
 
@@ -330,6 +338,22 @@ static inline bool nfcx_builtin(mrb_state *M, mrb_value recv, const char *name, 
   }
   if (strcmp(name, "respond_to?") == 0 && argc == 1 && mrb_symbol_p(argv[0])) {
     *out = mrbbc_responds_value(recv, nfcx_sym_name(mrb_symbol(argv[0])));
+    return true;
+  }
+  /* dup and clone (mrb_obj_dup): the runtime's, which runs initialize_copy */
+  if (argc == 0 && (strcmp(name, "dup") == 0 || strcmp(name, "clone") == 0)) {
+    mrbbc_send0(out, &recv, strcmp(name, "dup") == 0 ? MRBBC_M_DUP : MRBBC_M_CLONE);
+    return true;
+  }
+  /* Class#allocate (mruby-marshal's load of a marshal_load class): an instance with no initialize run */
+  if (argc == 0 && t == MRB_TT_CLASS && strcmp(name, "allocate") == 0) {
+    mrbbc_alloc(out, &recv);
+    return true;
+  }
+  /* to_s and inspect of nil, true, false, an Integer or a Float: the runtime's (mrb_obj_as_string of a number) */
+  if (argc == 0 && (t == MRB_TT_FALSE || t == MRB_TT_TRUE || t == MRB_TT_INTEGER || t == MRB_TT_FLOAT) &&
+      (strcmp(name, "to_s") == 0 || strcmp(name, "inspect") == 0)) {
+    mrbbc_send0(out, &recv, strcmp(name, "to_s") == 0 ? MRBBC_M_TO_S : MRBBC_M_INSPECT);
     return true;
   }
   switch (t) {
@@ -402,8 +426,8 @@ static inline void mrb_gc_protect(mrb_state *M, mrb_value v) { (void)M; (void)v;
 /* ---- helpers for the rest of milestone 2 (strings, hashes, types, pointers, constants) ---- */
 #define MRB_TT_ICLASS 100
 #define MRB_TT_FIXNUM MRB_TT_INTEGER
-#define MRB_INT_MAX INT64_MAX
-#define MRB_INT_MIN INT64_MIN
+#define MRB_INT_MAX NFCX_MRB_INT_MAX
+#define MRB_INT_MIN NFCX_MRB_INT_MIN
 static inline int mrb_string_p(mrb_value v) { return mrb_type(v) == MRB_TT_STRING; }
 static inline int mrb_fixnum_p(mrb_value v) { return mrb_type(v) == MRB_TT_INTEGER; }
 static inline mrb_sym mrb_intern(mrb_state *M, const char *s, size_t len) {
@@ -421,7 +445,18 @@ static inline mrb_value mrb_iv_get(mrb_state *M, RObject *obj, mrb_sym sym) { re
 static inline mrb_value mrb_obj_iv_get(mrb_state *M, RObject *obj, mrb_sym sym) { return mrb_iv_get(M, obj->v, sym); }
 static inline mrb_value mrb_obj_value(const RObject *o) { return o->v; }
 static inline int mrb_obj_respond_to_sym(mrb_state *M, mrb_value obj, mrb_sym sym) { (void)M; return mrbbc_responds(&obj, nfcx_sym_name(sym)); }
-static inline int mrb_obj_respond_to(mrb_state *M, RClass *c, mrb_sym sym) { (void)M; (void)c; (void)sym; return 0; }
+/* whether c's instances have the method: a program or native method of c or an ancestor (method_defined?'s answer); a
+ * builtin class has none */
+static inline int mrb_obj_respond_to(mrb_state *M, RClass *c, mrb_sym sym) {
+  mrb_value cv, name, ans;
+  (void)M;
+  if (c == NULL) return 0;
+  cv = mrb_obj_value(c);
+  if (mrbbc_tag(&cv) != MRBBC_CLS) return 0;
+  mrbbc_sym(&name, nfcx_sym_name(sym));
+  mrbbc_mod_query(&ans, &cv, &name, 1, &name, MRBBC_S_METHOD_DEFINED);
+  return mrbbc_tag(&ans) == MRBBC_TRUE;
+}
 static inline mrb_value mrb_class_path(mrb_state *M, RClass *c) { return mrb_str_new(M, c->name, (mrb_int)strlen(c->name)); }
 static inline void mrb_check_type(mrb_state *M, mrb_value v, int t) {
   if (mrb_type(v) != t) mrbbc_raise("TypeError", "wrong argument type");
@@ -715,7 +750,7 @@ static inline mrb_value nfcx_error_object(mrb_state *mrb, MrbbcCallError *errp) 
   {
     mrb_value obj;
     mrbbc_rescue_class(&obj, &err);
-    if (mrbbc_tag(&obj) == MRBBC_OBJ) return obj;
+    if (mrbbc_tag(&obj) == MRBBC_OBJ) return nfcx_out(obj);
   }
   mrb_value msg = mrb_str_new_cstr(mrb, err.message);
   const char *kname = err.kind[0] ? err.kind : "RuntimeError";

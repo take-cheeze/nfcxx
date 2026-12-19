@@ -25,7 +25,9 @@ DISPATCHERS = {
 # function that called this one with it) was given, so the code is already one of the dispatcher's
 FORWARDS = [
   %w[mrbbc_send0 set_send0 m], # mrbbc_send0's own m (a Set's Enumerable methods)
+  %w[mrbbc_send0 enumobj_send0 m], # mrbbc_send0's own m (a to_enum Enumerator's Array methods)
   %w[mrbbc_send0 cpx_send0 m], # mrbbc_send0's own m (Complex's parts)
+  %w[mrbbc_send0 rat_send0 m], # mrbbc_send0's own m (Rational's parts)
   %w[mrbbc_send_more mrbbc_send_more which],
   %w[mrbbc_send1_more mrbbc_send1_more which],
   %w[mrbbc_blk_misc mrbbc_blk_misc which],
@@ -67,11 +69,24 @@ rt = ARGV[1] || File.expand_path('../tests/mrbbc/runtime', __dir__)
 
 used = Hash.new { |h, k| h[k] = [] }
 dynamic = {}
-ir.scan(/\(call \S+ &"(mrbbc_[a-z0-9_]+)" /) do
+nb_send0_forward = /\(function "mrbbc_find_and_call_nb" .*?\(let %19 long \(cshr long %0 \(const int 12\)\)\)\s*\(eval \(call void &"mrbbc_send0" %2 %2 %19\)\)/m
+ir_for_scan = ir.sub(nb_send0_forward) { |m| m.sub('(call void &"mrbbc_send0" %2 %2 %19)', '(nop)') }
+ir_for_scan.scan(/\(call \S+ &"(mrbbc_[a-z0-9_]+)" /) do
   name = Regexp.last_match(1)
+  if name == 'mrbbc_find_and_call_nb' && ir_for_scan != ir
+    args, = split_args(ir_for_scan, Regexp.last_match.begin(0), ' ')
+    meta = args[3]
+    if meta =~ /\A\(const (?:int|long) (-?\d+)\)\z/
+      m = Regexp.last_match(1).to_i
+      used['mrbbc_send0'] << (m >> 12) if (m & 2048) != 0
+    else
+      dynamic['mrbbc_send0'] = true
+    end
+    next
+  end
   next unless DISPATCHERS.key?(name)
 
-  args, = split_args(ir, Regexp.last_match.begin(0), ' ')
+  args, = split_args(ir_for_scan, Regexp.last_match.begin(0), ' ')
   arg = args[DISPATCHERS[name][0] + 3] # after call, the type and the callee
   if arg =~ /\A\(const (?:int|long) (-?\d+)\)\z/
     used[name] << Regexp.last_match(1).to_i
@@ -82,7 +97,7 @@ end
 DISPATCHERS.each_key do |name|
   abort "#{ARGV[0]}: #{name} is taken as a value" if ir.scan(/&"#{name}"/).size != ir.scan(/\(call \S+ &"#{name}" /).size
 end
-# the symbols of the program: a Symbol block (&:name) of a zero-argument builtin is mrbbc_send0 by its name (mrbbc_yield)
+# the symbols of the program: a Symbol block (&:name) of a zero-argument builtin is mrbbc_send0 by its name (yield_symbol)
 symbols = ir.scan(/\(data "mrbbc_sym\d+" .*?\(string "(.*?)\\000"\)\)/).flatten
 
 srcs = Dir["#{rt}/mrbrt*.c"] + Dir["#{rt}/mruby_compat/*.{h,cpp}"]
@@ -111,9 +126,11 @@ srcs.sort.each do |path|
         used[name] << code
       elsif code =~ /\A[^?]*\?\s*([A-Z][A-Z0-9_]*)\s*:\s*([A-Z][A-Z0-9_]*)\z/
         used[name].push(Regexp.last_match(1), Regexp.last_match(2))
-      elsif name == 'mrbbc_send0' && fn == 'mrbbc_yield' && code == 'method'
-        # the Symbol block table: the names the program has as symbols
-        table = text[/sym_methods\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no sym_methods table in mrbbc_yield"
+      elsif name == 'mrbbc_send0' && ((fn == 'yield_symbol' && code == 'method') || (fn == 'mrbbc_send_zero_dyn' && code == 'code'))
+        # the Symbol block table (also a send of a name known at run time, mrbbc_send_zero_dyn): the names the program has as symbols
+        used[name] << 'MRBBC_M_SIZE' if fn == 'mrbbc_send_zero_dyn' && symbols.include?('count')
+        used[name] << 'MRBBC_M_CLONE' if fn == 'mrbbc_send_zero_dyn' && symbols.include?('clone')
+        table = text[/sym_methods\[\] = \{(.*?)\};/m, 1] or abort "#{path}: no sym_methods table in yield_symbol"
         table.scan(/\{"([^"]+)", (MRBBC_M_\w+)\}/) { |n, c| used[name] << c if symbols.include?(n) }
       elsif FORWARDS.include?([name, fn, code])
         next
@@ -135,12 +152,34 @@ DISPATCHERS.each do |name, (_, macro)|
 end
 
 pow_used = ir.include?('"**\\000"')
+mod_used = ir.include?('"%\\000"')
 ir.scan(/\(call \S+ &"mrbbc_binop(?:_at)?" /) do
   args, = split_args(ir, Regexp.last_match.begin(0), ' ')
   op_arg = args[3]
-  if op_arg !~ /\A\(const (?:int|long) (-?\d+)\)\z/ || Regexp.last_match(1).to_i == 10
+  if op_arg !~ /\A\(const (?:int|long) (-?\d+)\)\z/
     pow_used = true
+    mod_used = true
     break
   end
+  code = Regexp.last_match(1).to_i
+  pow_used = true if code == 10
+  mod_used = true if code == 11
 end
 puts "#define MRBBC_USED_POW #{pow_used ? 1 : 0}"
+puts "#define MRBBC_USED_MOD #{mod_used ? 1 : 0}"
+cpx_methods = %w[MRBBC_M_REAL MRBBC_M_IMAG MRBBC_M_CONJ MRBBC_M_ARG MRBBC_M_ABS2 MRBBC_M_RECT MRBBC_M_POLAR MRBBC_M_REAL_P]
+cpx_used = dynamic['mrbbc_send0'] ||
+           !(used['mrbbc_send0'] & cpx_methods).empty? ||
+           ir.include?('"Complex\\000"') ||
+           ir.include?('"to_c\\000"') ||
+           ir.include?('"i\\000"') ||
+           ir.include?('"mrbbc_kernel_complex"') ||
+           ir.include?('MRBBC_X_CPX_')
+time_used = ir.include?('"Time\\000"') ||
+            ir.include?('"mrbbc_time_send"') ||
+            ir.include?('"mtime\\000"') ||
+            ir.include?('"atime\\000"') ||
+            ir.include?('"ctime\\000"') ||
+            ir.include?('"birthtime\\000"')
+puts "#define MRBBC_USED_COMPLEX #{cpx_used ? 1 : 0}"
+puts "#define MRBBC_USED_TIME #{time_used ? 1 : 0}"

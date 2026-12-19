@@ -318,8 +318,24 @@ source tree). Without them they exit 77 (skip). The lowering suite also needs `b
   except `weakref` is lowered. The class metamethods are in section 4.
   A method of the table delegate other than `tostring` (`t.len()`, `t.rawget` ...) is "the index does not exist". A
   float as a table or array key is `float keys are not lowered` at run time (the reference hashes floats; not modelled).
-- Objects (strings, tables, closures) are never freed: the runtime is a test harness with no collector, so a long loop
-  that builds strings or tables uses memory without a bound.
+- Memory is reference counted (`tests/squirrelbc/runtime/sqbcrt.c`, the shared `tools/common/nfc_rc.h`, as PHP and Lean
+  count). Each heap object (string, table, array, closure, class, instance, outer variable) has its count first. A stack
+  slot, a table or array or instance or class or closure holding a value, the root table, and the autorelease pool each
+  hold one count. The lowered code writes every frame value through a helper (`sqbc_rt_put`, `sqbc_rt_move`,
+  `sqbc_rt_take`, `sqbc_rt_clear`, `sqbc_rt_null`), and a callee's frame is released when it returns, after its outers
+  are closed and before its result is written to the caller's slot (the slot may lie inside the callee's frame). A
+  literal string is immortal. A cycle of objects (a closure that holds an outer variable that holds the closure, a
+  recursive local function, a table or an instance that holds itself) is freed by a cycle collector. Each table, array,
+  closure, outer variable, class and instance is in a registry (a GcHdr after its count). A collection is a trial
+  deletion over the registry: each object's count less the holders inside the graph is what is held from outside (a
+  frame, the pool, a root, a native's C local); the objects reached from those are live, and the rest is garbage, whose
+  holders are dropped and whose storage is freed. It runs at the entry of the helpers that make an object or a call
+  (`sqbc_rt_newtable`, `newarray`, `newclass`, `closure`, `call`) once `GC_MIN_THRESHOLD` (4096) objects were made since the
+  last one (or twice the live count after the last one), and never while a native runs a closure (`g_c_depth`: the natives hold
+  C locals that are not counted). At shutdown the last collection frees the cycles that the run left. The collector is on
+  by default; `SQBC_GC=0` in the environment turns it off, and then a cycle is not freed (the cost of counting without a
+  tracing pass). The tests are `lower/gc_cycles.nut` and `lower/gc_mixed.nut`: under valgrind they leave no definitely or
+  indirectly lost block, and with `SQBC_GC=0` they leave tens of thousands.
 - A `tostring` of an array, a table or a function (in a concatenation, through `print` or the method) is refused at run
   time: the reference prints an address.
 - LOADROOT (the reference's root-table fast path) is refused; the lowering reaches the root through GET on register 0.

@@ -58,6 +58,42 @@ The same unit with both caps: 16 MB, 3740 calls inlined, 3.8 s. 0 turns a cap of
 Known gap: after inlining, the SSA emitter (scripts/pathb-ssa-qbe.rb) refuses some functions of that unit ("let of $\"__j\""), so
 `pathb-cc` falls back to the unoptimized IR for it. The pass is therefore not on by default.
 
+## A policy per call (`--inline-policy`)
+
+The caps above are one rule for the whole module. `--inline-policy` hands the decision for each call to a policy, so that it can be
+learned (`docs/notes/uop-decide.md`, `scripts/uopgen/decide_pathb.rb`) or tried call by call:
+
+    pathb-ir-opt.rb --inline --inline-policy=always|never|FILE [--inline-trace] [--inline-decisions=FILE] [--policy-max-growth=F] IR
+
+- **What the policy decides.** A call the pass could inline and that is not inlined whatever its size. The structural refusals
+  (constructors and destructors, recursion, by-value structs, ...), `--max-caller`, and the calls that are always inlined
+  (`always_inline`, a static function referred to once, an asm operand that needs a constant) are not put to it. The size caps
+  (`--max-callee`, `--max-growth`, `--tiers`, `--max-tiny`) are not applied, and the pass runs one tier.
+- **A hard limit.** `--policy-max-growth` (default 4.0): once the module has grown past that many times its size on entry, no call that
+  the policy would be asked about is inlined, so a policy cannot blow the module up.
+- **One decision per call site.** A declined call is remembered (the statement object, which the rounds keep) and not asked again; the
+  calls that a copy brings in are new sites and are put to the policy in the next round.
+- **The policy.** `always`, `never`, or a file holding a network: `11 H 2`, then the weights of `w1` (H rows of 11), `b1`, `w2` (2 rows of H)
+  and `b2`, all in one run of numbers; the answer is the larger of two outputs (index 1 inlines). It is computed in plain arithmetic (no
+  Math library: `tanh` by a range-reduced series), so the pass gives the same answers under CRuby, mruby and the mrbbc build.
+  `Pathb.write_policy` of `decide_pathb.rb` writes it from a trained `Decide::Net`.
+- **The features** (about 0 to 1, rounded to millionths, so that the trace shows what the network saw): the callee's cost and node count, the
+  caller's cost, the module's growth so far, the callee's references, whether it has a loop, how many calls it makes, how many arguments are
+  constants, whether a local's address is passed, the round, and whether the callee is static.
+- **`--inline-trace`** prints, on stderr, a line `inline-trace<TAB>KEY<TAB>1 or 0<TAB>the 11 features` for each decision. A key is
+  `ROUND:CALLER>CALLEE#N`. Without a policy it traces what the caps decide (a `capT:` prefix names the tier): 0 at each call they refuse
+  for size, growth or tier, 1 where the call is inlined, so that a policy can be trained on the default's own decisions.
+- **`--inline-decisions=FILE`** has lines `KEY<TAB>0|1` that replace the policy's answer for those calls (the key of a trace). The later
+  decisions follow from the earlier ones, so a changed answer can change the keys after it.
+
+`tests/pathb-ir-opt/run.sh` checks never and always, the hard limit, the trace, the decisions file, a network file, the default's trace and
+the same answers on mruby (`build/mruby-tool`, `scripts/setup-mruby.sh`); `tests/uop/decide/test_decide.rb` that a network written for the
+hook makes the decisions of the Ruby network on the several hundred calls of a real unit (`tests/pathb-ir/eval_order_calls.ir`). The
+mrbbc native build of the pass was not run here (it needs libuv); the code uses what the file already does and no library.
+
+Size of the two fixed policies over the corpus of `pathb-inline-headroom.md` (the SSA route accepting the unit, else the raw IR): `never`
+88.5% of the default's, `always` (within the hard limit) 109.7%; the raw IR 89.5%.
+
 ## Lifetime facts of inlined slots (`--scope-facts`)
 
 An inlined body's slots live exactly as long as its statements, but QBE gives each slot a frame offset of its own, so a function

@@ -2,6 +2,7 @@
 #include "nfcuop_cgen.hpp"
 
 #include <dlfcn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -1082,11 +1084,46 @@ void Renderer::kernel(const UOp* n, const std::string& out, const char*) {
   o << "  { /* " << kname << " */\n";
   int depth = 2;
   auto pad = [&](int d) { return std::string(static_cast<size_t>(d) * 2, ' '); };
+  // A reduction on the host whose innermost output dimension is long: the reduction loops go outside it, so that the loop over that
+  // dimension accumulates a row of outputs at once (a matmul reads B and writes C along their rows, and the compiler can vectorize
+  // the loop). Each output element still sees the same terms in the same order, starting from the first one (`first` below), so the
+  // values are the plain loop's bit for bit.
+  bool inter = false;
+  std::vector<size_t> rloops;
+  Idx isidx;
+  if (!hex_ && !vec && !cl_ && is_reduce(n->op) && R > 0 && dn[L].lit && dn[L].val >= 8 && !half_.count(n) && !half_copy_.count(n) &&
+      dual_buf(n).empty()) {
+    isidx = reduce_index(n, idx, dims(n->src[0]), &rloops);
+    inter = !rloops.empty();
+  }
   for (size_t k = 0; k < R; k++) {
-    if (dn[k].one() || (vec && k == L)) continue;
+    if (dn[k].one() || (vec && k == L) || (inter && k == L)) continue;
     o << pad(depth++) << "for (" << ix_ << " " << idx[k] << " = 0; " << idx[k] << " < " << dn[k].expr << "; " << idx[k] << "++) {\n";
   }
-  if (vec) {
+  if (inter) {
+    const std::vector<Dim> ds = dims(n->src[0]);
+    KGen g = kgen();
+    const std::string v = elem(n->src[0], isidx, g);
+    const std::string T = ctype(n->dtype);
+    const std::string slot = out + "[" + flat(idx, dn) + "]";
+    int d2 = depth;
+    std::string first;
+    for (size_t ax : rloops) {
+      o << pad(d2++) << "for (" << ix_ << " r" << ax << " = 0; r" << ax << " < " << ds[ax].expr << "; r" << ax << "++) {\n";
+      first += (first.empty() ? "" : " && ") + std::string("r") + std::to_string(ax) + " == 0";
+    }
+    const std::string add = alu2(n->op == Op::ReduceSum ? Op::Add : Op::Max, n->dtype, slot, "v");
+    for (const char* kind : {"first", "next"}) {
+      o << pad(d2) << (kind[0] == 'f' ? "if (" + first + ") {\n" : std::string("} else {\n"));
+      o << pad(d2 + 1) << "for (" << ix_ << " " << idx[L] << " = 0; " << idx[L] << " < " << dn[L].expr << "; " << idx[L] << "++) {\n";
+      for (const std::string& st : g.stmts) o << pad(d2 + 2) << st << "\n";
+      o << pad(d2 + 2) << T << " v = " << v << ";\n";
+      o << pad(d2 + 2) << slot << " = " << (kind[0] == 'f' ? "v" : add) << ";\n";
+      o << pad(d2 + 1) << "}\n";
+    }
+    o << pad(d2) << "}\n";
+    for (size_t k = 0; k < rloops.size(); k++) o << pad(--d2) << "}\n";
+  } else if (vec) {
     prog_.vector_kernels++;
     const std::string N = dn[L].expr;
     const std::string vstore = "&" + out + "[" + flat(vidx, dn) + "]";
@@ -1114,7 +1151,7 @@ void Renderer::kernel(const UOp* n, const std::string& out, const char*) {
   } else {
     point(n, out, idx, dn, depth);
   }
-  for (size_t k = 0; k < R; k++) if (!dn[k].one() && !(vec && k == L)) o << pad(--depth) << "}\n";
+  for (size_t k = 0; k < R; k++) if (!dn[k].one() && !(vec && k == L) && !(inter && k == L)) o << pad(--depth) << "}\n";
   o << "  }\n";
   if (profile_) o << "  nfc_prof_e[" << cur_kernel_ << "] = nfc_now_us();\n";
   prog_.kernels++;
@@ -2672,11 +2709,72 @@ std::string read_file(const std::string& path) {
 
 }  // namespace
 
+namespace {
+
+// The compile cache (NFCUOP_CACHE: a directory, "0" or "off" to turn it off; default <TMPDIR or /tmp>/nfcuop-cache-<uid>): the shared
+// library of a program is kept under a hash of its C, the compiler command and the compiler's version, and a later compile of the same
+// program (another call, another process, another run of a test) loads it instead of running cc. A hit is used only when the C stored
+// beside the library and the command are equal to these ones, so a hash collision cannot give another program.
+std::string cache_dir() {
+  const char* env = std::getenv("NFCUOP_CACHE");
+  if (env && (std::string(env) == "0" || std::string(env) == "off")) return "";
+  if (env && *env) return env;
+  const char* tmpdir = std::getenv("TMPDIR");
+  return std::string(tmpdir && *tmpdir ? tmpdir : "/tmp") + "/nfcuop-cache-" + std::to_string(static_cast<long>(getuid()));
+}
+
+uint64_t fnv64(const std::string& s, uint64_t h) {
+  for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+  return h;
+}
+
+std::string hex64(uint64_t v) {
+  char b[17];
+  std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
+  return b;
+}
+
+// `cc --version`'s first line, once per compiler command in this process ("" when it cannot be run)
+std::string compiler_version(const std::string& cc) {
+  static std::map<std::string, std::string> memo;
+  auto it = memo.find(cc);
+  if (it != memo.end()) return it->second;
+  std::string v;
+  if (FILE* f = popen((cc + " --version 2>/dev/null").c_str(), "r")) {
+    char line[256];
+    if (std::fgets(line, sizeof line, f)) v = line;
+    pclose(f);
+  }
+  return memo[cc] = v;
+}
+
+bool write_file_atomic(const std::string& path, const std::string& data) {
+  const std::string tmp = path + ".tmp" + std::to_string(static_cast<long>(getpid()));
+  { std::ofstream f(tmp, std::ios::binary); f << data; if (!f) { unlink(tmp.c_str()); return false; } }
+  return rename(tmp.c_str(), path.c_str()) == 0;
+}
+
+}  // namespace
+
 std::shared_ptr<CModule> CModule::compile(const CProgram& p, const std::string& cc_in) {
   std::string cc = cc_in;
   if (cc.empty()) {
     const char* env = std::getenv("NFCUOP_CC");
     cc = env && *env ? env : "cc";
+  }
+  const bool plain = cc.find("nfcxx") != std::string::npos;  // the nfcxx driver takes -shared and -o; the gcc/clang flags are for cc
+  const char* flags = std::getenv("NFCUOP_CFLAGS");   // the optimization flags of cc (default -O2); never fast-math or contraction: the bits are the interpreter's
+  const std::string cflags = plain ? " -shared" : std::string(" ") + (flags && *flags ? flags : "-O2") + " -shared -fPIC -ffp-contract=off -fwrapv";
+  const std::string cache = cache_dir();
+  std::string cmd_id, key, cached_so;
+  if (!cache.empty()) {
+    cmd_id = cc + cflags + "\n" + compiler_version(cc);
+    key = hex64(fnv64(p.source, fnv64(cmd_id, 14695981039346656037ull))) + hex64(fnv64(cmd_id, fnv64(p.source, 0x9e3779b97f4a7c15ull))) + "-" +
+          std::to_string(p.source.size());
+    cached_so = cache + "/" + key + ".so";
+    if (read_file(cache + "/" + key + ".c") == p.source && read_file(cache + "/" + key + ".cmd") == cmd_id) {
+      if (void* h = dlopen(cached_so.c_str(), RTLD_NOW | RTLD_LOCAL)) return CModule::from_handle(p, h);
+    }
   }
   const char* tmpdir = std::getenv("TMPDIR");
   std::string tmpl = std::string(tmpdir && *tmpdir ? tmpdir : "/tmp") + "/nfcuop-XXXXXX";
@@ -2685,8 +2783,7 @@ std::shared_ptr<CModule> CModule::compile(const CProgram& p, const std::string& 
   if (!mkdtemp(dir.data())) throw Error("CModule: cannot create a temporary directory");
   const std::string d = dir.data(), c = d + "/prog.c", so = d + "/prog.so", log = d + "/log.txt";
   { std::ofstream f(c); f << p.source; }
-  const bool plain = cc.find("nfcxx") != std::string::npos;  // the nfcxx driver takes -shared and -o; the gcc/clang flags are for cc
-  std::string cmd = cc + (plain ? " -shared" : " -O2 -shared -fPIC -ffp-contract=off -fwrapv") + " -o " + so + " " + c + (plain ? "" : " -lm") + " > " + log + " 2>&1";
+  std::string cmd = cc + cflags + " -o " + so + " " + c + (plain ? "" : " -lm") + " > " + log + " 2>&1";
   int rc = std::system(cmd.c_str());
   std::string output = read_file(log);
   auto cleanup = [&] { unlink(c.c_str()); unlink(so.c_str()); unlink(log.c_str()); rmdir(d.c_str()); };
@@ -2694,10 +2791,21 @@ std::shared_ptr<CModule> CModule::compile(const CProgram& p, const std::string& 
     cleanup();
     throw Error("CModule: compiling the generated C failed (" + cc + "):\n" + output);
   }
-  void* h = dlopen(so.c_str(), RTLD_NOW | RTLD_LOCAL);
+  std::string load = so;
+  if (!cache.empty()) {   // keep the library: the C and the command first, the library last (its presence means the others are there)
+    mkdir(cache.c_str(), 0700);
+    if (write_file_atomic(cache + "/" + key + ".c", p.source) && write_file_atomic(cache + "/" + key + ".cmd", cmd_id) &&
+        rename(so.c_str(), cached_so.c_str()) == 0)
+      load = cached_so;
+  }
+  void* h = dlopen(load.c_str(), RTLD_NOW | RTLD_LOCAL);
   std::string err = h ? "" : dlerror();
   cleanup();
   if (!h) throw Error("CModule: dlopen failed: " + err);
+  return CModule::from_handle(p, h);
+}
+
+std::shared_ptr<CModule> CModule::from_handle(const CProgram& p, void* h) {
   std::shared_ptr<CModule> m(new CModule());
   if (p.dynamic) {
     m->dyn_fn_ = reinterpret_cast<int (*)(const void* const*, void* const*, const int64_t*)>(dlsym(h, "nfcuop_run"));

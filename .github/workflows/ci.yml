@@ -379,7 +379,7 @@ jobs:
         id: mkey
         run: |
           echo "edg=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('scripts/setup-edg.sh') }}" >> "$GITHUB_OUTPUT"
-          echo "qbe=$(git rev-parse HEAD:3rd/qbe)-${{ hashFiles('scripts/setup-qbe.sh', 'scripts/qbe-uninit-slot.patch', 'scripts/qbe-wflag.patch', 'scripts/qbe-empty-align.patch', 'scripts/pathb-ldrt.rb', 'be/nfcxx_ldrt.c') }}" >> "$GITHUB_OUTPUT"
+          echo "qbe=$(git rev-parse HEAD:3rd/qbe)-${{ hashFiles('scripts/setup-qbe.sh', 'scripts/qbe-amd64.patch', 'scripts/qbe-uninit-slot.patch', 'scripts/qbe-wflag.patch', 'scripts/qbe-empty-align.patch', 'scripts/pathb-ldrt.rb', 'be/nfcxx_ldrt.c') }}" >> "$GITHUB_OUTPUT"
           echo "pathb=$(git rev-parse HEAD:3rd/edg)-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore EDG front end
@@ -681,8 +681,6 @@ jobs:
             - "scripts/bc2cpp"
             - "scripts/setup-bc2cpp.*"
             - "scripts/setup-common.*"
-            - "scripts/bc2cpp-self"
-            - "scripts/setup-bc2cpp-self.sh"
             - "Gemfile"
             - "Gemfile.lock"
             - "scripts/pathb-borrowck.rb"
@@ -690,13 +688,9 @@ jobs:
             - "scripts/driver-options.rb"
             # the world dump llvm-to-pathb's build from the entry takes (tests/bc2cpp/run_llvm_to_pathb.sh)
             - "scripts/mrbbc-world-dump.rb"
-            # the world image optcarrot's native route restores (bc2cpp/tools/optcarrot_probe/mrbbc_run.rb)
-            - "scripts/mrbbc-world-image.rb"
             - "tests/pathb-borrow/**"
             - "be/nfcxx_*.c"
             - "scripts/nfcxx-*"
-            # a world compiles this Ruby script (bc2cpp base_rbs_native.rb runs it); scope_check.rb lists plain .rb paths
-            - "scripts/nfcxx-cpp.rb"
             # the bc2cpp leaf worlds (tests/bc2cpp/run_nfcxx_*.sh)
             - "scripts/nfcxx-cache-plan.rb"
             - "scripts/nfcxx-early-exit.rb"
@@ -770,6 +764,7 @@ jobs:
               tests/pathb-eh-tables/run.sh --all
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
+              tests/vectorize/packed.sh
               tests/vectorize/assoc/run.sh
               tests/pathb-qbe/hosted.sh
               tests/pathb-qbe/static_linkage.sh
@@ -839,6 +834,67 @@ jobs:
         if: always()
         run: sccache --show-stats
 
+  # The borrow checker's regression gate (docs/notes/pathb-borrowck.md, "CI gate"): the first-party C++ files that the change
+  # touches are lowered and checked (scripts/pathb-borrowck-gate.sh); a lifetime error, malformed IR or a checker crash fails
+  # the job, a refusal or a file the front end cannot lower is a note. A change that touches no such file ends in seconds.
+  # It runs with the general suites (full_ci), since first-party code lives outside the Path B scripts filter (tools/).
+  borrowck-gate:
+    if: github.event_name != 'schedule' && needs.pathb-changes.outputs.full_ci == 'true'
+    needs: pathb-changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+    steps:
+      # fetch-depth 0: the gate diffs against the base commit, which a shallow clone does not have.
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Files to check
+        id: files
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ -z "${BASE//0/}" ]; then base=; else base=$BASE; fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if [ -z "$base" ] || [ -z "$(git diff --name-only --diff-filter=ACMR "$base"...HEAD -- 'lib/*.cpp' 'lib/*.cc' 'lib/*.cxx' 'tools/*.cpp' 'tools/*.cc' 'tools/*.cxx' 'src/*.cpp' 'src/*.cc' 'src/*.cxx' '*.cpp' '*.cc' '*.cxx')" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: ./.github/actions/toolchain
+        if: steps.files.outputs.run == 'true'
+        with:
+          packages: python3 ruby rake
+
+      - name: Path B harness cache key
+        if: steps.files.outputs.run == 'true'
+        id: key
+        run: echo "edg=$(git rev-parse HEAD:3rd/edg)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Path B harness
+        if: steps.files.outputs.run == 'true'
+        id: harness
+        uses: actions/cache@v6
+        with:
+          path: build/pathb
+          key: pathb-${{ runner.os }}-${{ steps.key.outputs.edg }}-${{ hashFiles('be/**', 'scripts/setup-pathb.sh') }}
+
+      - name: Build the Path B harness
+        if: steps.files.outputs.run == 'true' && steps.harness.outputs.cache-hit != 'true'
+        env:
+          PATHB_JOBS: "4"
+        run: scripts/setup-pathb.sh
+
+      - name: Borrow checker gate on the changed first-party files
+        if: steps.files.outputs.run == 'true'
+        run: scripts/pathb-borrowck-gate.sh "${{ steps.files.outputs.base }}"
+
   # Keep the required build-and-test check on every PR. Only an explicit successful
   # selection can authorize skipped suites; every selected suite must succeed.
   # if: always() also validates failed/cancelled selectors and dependencies.
@@ -847,8 +903,8 @@ jobs:
   # lost a leg). The run's jobs are listed first for that (JOBS_FILE); a run whose list is missing does not pass.
   build-and-test:
     if: always() && github.event_name != 'schedule'
-    needs: [test, arm-test, macos-suites, pathb-changes, pathb-test,
-      mrbc-rb, mrbbc-worlds, mrbc-snapshot, checks, nfcxx-clang-parity, self-aot,
+    needs: [test, arm-test, macos-suites, pathb-changes, pathb-test, borrowck-gate,
+      mrbc-rb, mrbbc-worlds, mrbc-snapshot, bc2cpp-self-aot,
       mrbbc, ocamlbc]
     runs-on: ubuntu-24.04
     permissions:
@@ -922,8 +978,9 @@ jobs:
     needs: pathb-changes
     if: github.event_name != 'schedule' && needs.pathb-changes.outputs.mrbbc_changed == 'true'
     runs-on: ubuntu-24.04
-    # the value-8 leg runs every lowering pass and the nfcast-rb suite (with its multi-module checks): about 30 minutes
-    timeout-minutes: ${{ matrix.arm && 60 || 40 }}
+    # the value-8 leg runs every lowering pass and the nfcast-rb suite (with its multi-module checks): about 33 minutes,
+    # so 40 cancelled it now and then
+    timeout-minutes: 60
     env:
       RUBY_YJIT_ENABLE: "1"
     strategy:
@@ -940,6 +997,8 @@ jobs:
               bundle exec tests/mrbbc/lower/run.sh
               MRBBC_GC_THRESHOLD=1 bundle exec tests/mrbbc/lower/run.sh
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
+              bundle exec tests/mrbbc/source_positions/run.sh
+              bundle exec tests/mrbbc/rerun/run.sh
               MRBBC_BACKEND=nfcast-rb bundle exec tests/mrbbc/lower/run.sh
               # the tier's host links the libuv runtime (the lowering suite's host does not)
               sudo apt-get update -qq || true; sudo apt-get install -y -qq libuv1-dev pkg-config
@@ -948,6 +1007,7 @@ jobs:
               bundle exec tests/mrbbc/world_image/run.sh
               tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
               MRBBC_BC2CPP_FLAGS="--mrbbc-no-ic --mrbbc-shared-dispatch" tests/mrbbc/runtime/mruby_compat/test/run_native_program.sh
+              tests/mrbbc/runtime/mruby_compat/test/run_native_gem.sh
               # CRuby C extensions, unmodified, against the CRuby layer: each output must equal CRuby's (this job's Ruby)
               tests/mrbbc/runtime/cruby_compat/test/run.sh
               MRBBC_GC_THRESHOLD=1 tests/mrbbc/runtime/cruby_compat/test/run.sh
@@ -1116,15 +1176,6 @@ jobs:
       - name: Install build tools
         run: sudo apt-get update -qq || true; sudo apt-get install -y -qq bison gperf autoconf automake libtool
 
-      - name: Baked runner source graph
-        run: bundle exec ruby tests/bc2cpp/source_baking.rb
-
-      - name: Self compilation artifacts and registration
-        run: bundle exec ruby tests/bc2cpp/self_compile.rb
-
-      - name: scripts/bc2cpp route between the self-AOT image and the bytecode runner
-        run: bundle exec ruby tests/bc2cpp/runner_route.rb
-
       # The runtime objects of the native tests (bc2cpp/tools/script_world/mrbbc_runtime_cache.rb): compiled once per flag
       # set and kept between runs. The key changes with any runtime file; the objects' own names hash the compiler, the flags
       # and the sources, so an object restored for other sources is never linked.
@@ -1223,6 +1274,9 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_json_api_kit_more.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_app_more.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_site_more.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_discourse_rt.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_eval_bake.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure.rb
           bundle exec ruby tests/bc2cpp/mrbbc_ensure_rescue.rb

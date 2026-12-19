@@ -1,0 +1,5 @@
+(ir-module "owned" (layout (pointer 8) (int 4)))
+(borrow-layout (struct "Str") 16 8 (field "p" 0 (ptr char)) (field "n" 8 int))
+(call-effects "data" (returns (ptr char) (owned 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "Str"))))
+(function "c_str" (ret (ptr (const char))) (params (param %0 "p" (ptr (struct "Str"))))
+(decl %0 param) (let %1 (ptr char) (call (ptr char) &"data" %0)) (return %1))

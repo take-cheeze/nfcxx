@@ -1,0 +1,463 @@
+; Trusted contracts of libstdc++'s ordered and unordered associative containers, its exception classes and
+; char_traits<char>, for scripts/pathb-borrowck.rb --effects (docs/notes/pathb-borrowck.md, "System functions"). Like
+; every contract of a system function, the body is not checked against it, and with --emitted-only neither is what
+; only the body reaches.
+;
+; std::map<K, V>, std::set<K>, std::unordered_map<K, V> and std::unordered_set<K> (system-effects
+; templates: a class template's member has a symbol per instance). What a caller relies on:
+; - a constructor initializes the object (init), the destructor and the mutators take it exclusively (write), an
+;   observer reads it (read);
+; - operator[] and at return a pointer to the mapped value, which is a node the container owns (owned 0): it keeps
+;   the container borrowed, so a clear, erase or destruction while it is live is loan-conflict or inactive-loan;
+; - a looked-up key (count, contains, erase, at) is only read: nothing of it is kept (peek), whatever its type;
+; - a key that operator[] inserts is kept as a copy, and so is a copied container (copy; a moved one is written,
+;   move). The template form describes a kept copy only of a non-pointer scalar, a std::string, or an object of the
+;   class itself, whose contents get in only through these contracts and the owned pointers, neither of which lets
+;   a local's address in; a map whose key is a pointer or a struct gets no operator[] contract.
+; Trust assumptions:
+; - The comparator, hasher and element constructors and destructors that these bodies run are not checked from here
+;   (the function's body is not entered): libstdc++'s own (std::less, std::hash, std::equal_to on a scalar or a
+;   std::string, the element types' implicit members) touch only the elements and the key. A user-defined comparator
+;   or element type that keeps a pointer to the key, or touches other memory, is outside this contract.
+; - The tree's root node points back to the header inside the container object; libstdc++ keeps that pointer right
+;   on a move. The checker sees the node memory as owned, so it never reads that pointer.
+; - Allocation, a comparator and an element constructor may throw: every member that may allocate, compare or
+;   construct is may-throw; a destructor, size, empty and clear are nothrow.
+; Their iterator-returning members (find, begin, end, insert, emplace...) are described in the last sections of this
+; file. Not covered: erase(iterator) and the initializer_list constructor.
+(system-effects "_ZNSt3mapI" "EC1Ev" (returns) (may-throw) (args init))
+(system-effects "_ZNSt3mapI" "EC2Ev" (returns) (may-throw) (args init))
+(system-effects "_ZNSt3mapI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt3mapI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNKSt3mapI" "E4sizeEv" (returns) (nothrow) (args header))
+(system-effects "_ZNKSt3mapI" "E5emptyEv" (returns) (nothrow) (args header))
+(system-effects "_ZNSt3mapI" "E5clearEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt3mapI" "EC1ERKS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt3mapI" "EC2ERKS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt3mapI" "EC1EOS" (returns) (may-throw) (args init move))
+(system-effects "_ZNSt3mapI" "EC2EOS" (returns) (may-throw) (args init move))
+(system-effects "_ZNSt3mapI" "EaSERKS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt3mapI" "EaSEOS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNKSt3mapI" "E5countER" (returns) (may-throw) (args read peek))
+(system-effects "_ZNKSt3mapI" "E8containsER" (returns) (may-throw) (args read peek))
+(system-effects "_ZNSt3mapI" "E5eraseER" (returns) (may-throw) (args write peek))
+(system-effects "_ZNSt3mapI" "EixER" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt3mapI" "EixEO" (returns (owned 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNSt3mapI" "E2atER" (returns (owned 0 exclusive)) (may-throw) (args write peek))
+(system-effects "_ZNKSt3mapI" "E2atER" (returns (owned 0 shared)) (may-throw) (args read peek))
+(system-effects "_ZNSt3setI" "EC1Ev" (returns) (may-throw) (args init))
+(system-effects "_ZNSt3setI" "EC2Ev" (returns) (may-throw) (args init))
+(system-effects "_ZNSt3setI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt3setI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNKSt3setI" "E4sizeEv" (returns) (nothrow) (args header))
+(system-effects "_ZNKSt3setI" "E5emptyEv" (returns) (nothrow) (args header))
+(system-effects "_ZNSt3setI" "E5clearEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt3setI" "EC1ERKS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt3setI" "EC2ERKS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt3setI" "EC1EOS" (returns) (may-throw) (args init move))
+(system-effects "_ZNSt3setI" "EC2EOS" (returns) (may-throw) (args init move))
+(system-effects "_ZNSt3setI" "EaSERKS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt3setI" "EaSEOS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNKSt3setI" "E5countER" (returns) (may-throw) (args read peek))
+(system-effects "_ZNKSt3setI" "E8containsER" (returns) (may-throw) (args read peek))
+(system-effects "_ZNSt3setI" "E5eraseER" (returns) (may-throw) (args write peek))
+(system-effects "_ZNSt13unordered_mapI" "EC1Ev" (returns) (may-throw) (args init))
+(system-effects "_ZNSt13unordered_mapI" "EC2Ev" (returns) (may-throw) (args init))
+(system-effects "_ZNSt13unordered_mapI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt13unordered_mapI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNKSt13unordered_mapI" "E4sizeEv" (returns) (nothrow) (args header))
+(system-effects "_ZNKSt13unordered_mapI" "E5emptyEv" (returns) (nothrow) (args header))
+(system-effects "_ZNSt13unordered_mapI" "E5clearEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt13unordered_mapI" "EC1ERKS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt13unordered_mapI" "EC2ERKS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt13unordered_mapI" "EC1EOS" (returns) (may-throw) (args init move))
+(system-effects "_ZNSt13unordered_mapI" "EC2EOS" (returns) (may-throw) (args init move))
+(system-effects "_ZNSt13unordered_mapI" "EaSERKS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt13unordered_mapI" "EaSEOS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNKSt13unordered_mapI" "E5countER" (returns) (may-throw) (args read peek))
+(system-effects "_ZNKSt13unordered_mapI" "E8containsER" (returns) (may-throw) (args read peek))
+(system-effects "_ZNSt13unordered_mapI" "E5eraseER" (returns) (may-throw) (args write peek))
+(system-effects "_ZNSt13unordered_mapI" "EixER" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt13unordered_mapI" "EixEO" (returns (owned 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNSt13unordered_mapI" "E2atER" (returns (owned 0 exclusive)) (may-throw) (args write peek))
+(system-effects "_ZNKSt13unordered_mapI" "E2atER" (returns (owned 0 shared)) (may-throw) (args read peek))
+(system-effects "_ZNSt13unordered_setI" "EC1Ev" (returns) (may-throw) (args init))
+(system-effects "_ZNSt13unordered_setI" "EC2Ev" (returns) (may-throw) (args init))
+(system-effects "_ZNSt13unordered_setI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt13unordered_setI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNKSt13unordered_setI" "E4sizeEv" (returns) (nothrow) (args header))
+(system-effects "_ZNKSt13unordered_setI" "E5emptyEv" (returns) (nothrow) (args header))
+(system-effects "_ZNSt13unordered_setI" "E5clearEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt13unordered_setI" "EC1ERKS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt13unordered_setI" "EC2ERKS" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt13unordered_setI" "EC1EOS" (returns) (may-throw) (args init move))
+(system-effects "_ZNSt13unordered_setI" "EC2EOS" (returns) (may-throw) (args init move))
+(system-effects "_ZNSt13unordered_setI" "EaSERKS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt13unordered_setI" "EaSEOS" (returns (from-arg 0 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNKSt13unordered_setI" "E5countER" (returns) (may-throw) (args read peek))
+(system-effects "_ZNKSt13unordered_setI" "E8containsER" (returns) (may-throw) (args read peek))
+(system-effects "_ZNSt13unordered_setI" "E5eraseER" (returns) (may-throw) (args write peek))
+;
+; The tree's header (std::_Rb_tree_header, the node a std::map or std::set holds inline): its constructor sets the
+; node and the count (init, and the moved-from header is reset: write), _M_reset sets them again on an initialized
+; header. The node's links point to the header itself or to the tree's nodes, which the checker never reads (it
+; treats the node memory as owned by the container).
+(call-effects "_ZNSt15_Rb_tree_headerC1Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt15_Rb_tree_header"))))
+(call-effects "_ZNSt15_Rb_tree_headerC2Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt15_Rb_tree_header"))))
+(call-effects "_ZNSt15_Rb_tree_headerC1EOS_" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt15_Rb_tree_header")) (write (struct "_ZSt15_Rb_tree_header"))))
+(call-effects "_ZNSt15_Rb_tree_headerC2EOS_" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt15_Rb_tree_header")) (write (struct "_ZSt15_Rb_tree_header"))))
+(call-effects "_ZNSt15_Rb_tree_header8_M_resetEv" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt15_Rb_tree_header"))))
+;
+; libstdc++'s exception classes with a message (<stdexcept>): runtime_error, logic_error and their derived classes.
+; These are defined in libstdc++.so, not in the module, so they are plain call-effects. A constructor initializes the
+; object (init: its vtable pointer and its reference-counted copy of the message) from a NUL-terminated string (cstr)
+; or a std::string (read); it keeps a copy of the characters, never the pointer (noescape), and may throw bad_alloc.
+; The destructor releases the copy (write); it is the base destructor (D2) a derived class's destructor calls, and
+; the complete one (D1). The copy is heap memory of the C++ runtime that no local reaches; the closed promise is
+; trusted for it, as it is for the __cxa_* calls and the __throw_* helpers in pathb-string.effects.
+; Each function has two contracts, and the first one the module can state is used: init and write of the object
+; where the module has the class's layout (a module that derives a class from it, say), else external, which takes
+; only external memory (the object of a throw expression, which __cxa_allocate_exception returns): a local object of
+; the class is then refused.
+(call-effects "_ZNSt13runtime_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt13runtime_error")) (cstr char)))
+(call-effects "_ZNSt13runtime_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt13runtime_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt13runtime_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt13runtime_error")) (cstr char)))
+(call-effects "_ZNSt13runtime_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt13runtime_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt13runtime_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt13runtime_error"))))
+(call-effects "_ZNSt13runtime_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt13runtime_error"))))
+(call-effects "_ZNSt13runtime_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt13runtime_error")) (cstr char)))
+(call-effects "_ZNSt13runtime_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt13runtime_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt13runtime_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt13runtime_error")) (cstr char)))
+(call-effects "_ZNSt13runtime_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt13runtime_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt13runtime_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt13runtime_error"))))
+(call-effects "_ZNSt13runtime_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt13runtime_error"))))
+(call-effects "_ZNSt11logic_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt11logic_error")) (cstr char)))
+(call-effects "_ZNSt11logic_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt11logic_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt11logic_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt11logic_error")) (cstr char)))
+(call-effects "_ZNSt11logic_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt11logic_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt11logic_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt11logic_error"))))
+(call-effects "_ZNSt11logic_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt11logic_error"))))
+(call-effects "_ZNSt11logic_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt11logic_error")) (cstr char)))
+(call-effects "_ZNSt11logic_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt11logic_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt11logic_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt11logic_error")) (cstr char)))
+(call-effects "_ZNSt11logic_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt11logic_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt11logic_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt11logic_error"))))
+(call-effects "_ZNSt11logic_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt11logic_error"))))
+(call-effects "_ZNSt16invalid_argumentC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt16invalid_argument")) (cstr char)))
+(call-effects "_ZNSt16invalid_argumentC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt16invalid_argument")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt16invalid_argumentC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt16invalid_argument")) (cstr char)))
+(call-effects "_ZNSt16invalid_argumentC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt16invalid_argument")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt16invalid_argumentD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt16invalid_argument"))))
+(call-effects "_ZNSt16invalid_argumentD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt16invalid_argument"))))
+(call-effects "_ZNSt16invalid_argumentC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt16invalid_argument")) (cstr char)))
+(call-effects "_ZNSt16invalid_argumentC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt16invalid_argument")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt16invalid_argumentC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt16invalid_argument")) (cstr char)))
+(call-effects "_ZNSt16invalid_argumentC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt16invalid_argument")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt16invalid_argumentD1Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt16invalid_argument"))))
+(call-effects "_ZNSt16invalid_argumentD2Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt16invalid_argument"))))
+(call-effects "_ZNSt12out_of_rangeC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12out_of_range")) (cstr char)))
+(call-effects "_ZNSt12out_of_rangeC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12out_of_range")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12out_of_rangeC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12out_of_range")) (cstr char)))
+(call-effects "_ZNSt12out_of_rangeC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12out_of_range")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12out_of_rangeD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt12out_of_range"))))
+(call-effects "_ZNSt12out_of_rangeD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt12out_of_range"))))
+(call-effects "_ZNSt12out_of_rangeC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12out_of_range")) (cstr char)))
+(call-effects "_ZNSt12out_of_rangeC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12out_of_range")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12out_of_rangeC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12out_of_range")) (cstr char)))
+(call-effects "_ZNSt12out_of_rangeC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12out_of_range")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12out_of_rangeD1Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt12out_of_range"))))
+(call-effects "_ZNSt12out_of_rangeD2Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt12out_of_range"))))
+(call-effects "_ZNSt12domain_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12domain_error")) (cstr char)))
+(call-effects "_ZNSt12domain_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12domain_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12domain_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12domain_error")) (cstr char)))
+(call-effects "_ZNSt12domain_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12domain_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12domain_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt12domain_error"))))
+(call-effects "_ZNSt12domain_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt12domain_error"))))
+(call-effects "_ZNSt12domain_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12domain_error")) (cstr char)))
+(call-effects "_ZNSt12domain_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12domain_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12domain_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12domain_error")) (cstr char)))
+(call-effects "_ZNSt12domain_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12domain_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12domain_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt12domain_error"))))
+(call-effects "_ZNSt12domain_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt12domain_error"))))
+(call-effects "_ZNSt12length_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12length_error")) (cstr char)))
+(call-effects "_ZNSt12length_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12length_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12length_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12length_error")) (cstr char)))
+(call-effects "_ZNSt12length_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt12length_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12length_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt12length_error"))))
+(call-effects "_ZNSt12length_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt12length_error"))))
+(call-effects "_ZNSt12length_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12length_error")) (cstr char)))
+(call-effects "_ZNSt12length_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12length_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12length_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12length_error")) (cstr char)))
+(call-effects "_ZNSt12length_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt12length_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt12length_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt12length_error"))))
+(call-effects "_ZNSt12length_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt12length_error"))))
+(call-effects "_ZNSt11range_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt11range_error")) (cstr char)))
+(call-effects "_ZNSt11range_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt11range_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt11range_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt11range_error")) (cstr char)))
+(call-effects "_ZNSt11range_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt11range_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt11range_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt11range_error"))))
+(call-effects "_ZNSt11range_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt11range_error"))))
+(call-effects "_ZNSt11range_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt11range_error")) (cstr char)))
+(call-effects "_ZNSt11range_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt11range_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt11range_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt11range_error")) (cstr char)))
+(call-effects "_ZNSt11range_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt11range_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt11range_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt11range_error"))))
+(call-effects "_ZNSt11range_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt11range_error"))))
+(call-effects "_ZNSt14overflow_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt14overflow_error")) (cstr char)))
+(call-effects "_ZNSt14overflow_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt14overflow_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt14overflow_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt14overflow_error")) (cstr char)))
+(call-effects "_ZNSt14overflow_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt14overflow_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt14overflow_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt14overflow_error"))))
+(call-effects "_ZNSt14overflow_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt14overflow_error"))))
+(call-effects "_ZNSt14overflow_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt14overflow_error")) (cstr char)))
+(call-effects "_ZNSt14overflow_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt14overflow_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt14overflow_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt14overflow_error")) (cstr char)))
+(call-effects "_ZNSt14overflow_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt14overflow_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt14overflow_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt14overflow_error"))))
+(call-effects "_ZNSt14overflow_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt14overflow_error"))))
+(call-effects "_ZNSt15underflow_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt15underflow_error")) (cstr char)))
+(call-effects "_ZNSt15underflow_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt15underflow_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt15underflow_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt15underflow_error")) (cstr char)))
+(call-effects "_ZNSt15underflow_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZSt15underflow_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt15underflow_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt15underflow_error"))))
+(call-effects "_ZNSt15underflow_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt15underflow_error"))))
+(call-effects "_ZNSt15underflow_errorC1EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt15underflow_error")) (cstr char)))
+(call-effects "_ZNSt15underflow_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt15underflow_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt15underflow_errorC2EPKc" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt15underflow_error")) (cstr char)))
+(call-effects "_ZNSt15underflow_errorC2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE" (returns void) (may-throw) (noescape) (closed) (args (external (struct "_ZSt15underflow_error")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt15underflow_errorD1Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt15underflow_error"))))
+(call-effects "_ZNSt15underflow_errorD2Ev" (returns void) (nothrow) (noescape) (closed) (args (external (struct "_ZSt15underflow_error"))))
+;
+; char_traits<char> (std:: and __gnu_cxx::): length reads a NUL-terminated string, compare reads n characters of each
+; argument, like strlen and memcmp in pathb-string.effects.
+(call-effects "_ZNSt11char_traitsIcE6lengthEPKc" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZN9__gnu_cxx11char_traitsIcE6lengthEPKc" (returns unsigned_long) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "_ZNSt11char_traitsIcE7compareEPKcS2_m" (returns int) (nothrow) (noescape) (closed) (args (counted char 2) (counted char 2) (value unsigned_long)))
+(call-effects "_ZN9__gnu_cxx11char_traitsIcE7compareEPKcS3_m" (returns int) (nothrow) (noescape) (closed) (args (counted char 2) (counted char 2) (value unsigned_long)))
+;
+; Not described here: std::function (its constructor keeps a callable that may hold a local's address, a lambda that
+; captures by reference, and operator() runs it with effects no closed contract states) and std::string_view (its
+; constructor keeps its pointer, and an external argument also takes memory a std::string owns, so data() could not
+; honestly return external memory).
+;
+; Iterators of std::map and std::set (docs/notes/pathb-borrowck.md, "Associative container iterators"). A tree
+; iterator (std::_Rb_tree_iterator<T>, _Rb_tree_const_iterator<T>) is a struct holding one pointer, _M_node, at offset
+; 0, to a node the container owns, or to the header inside the container object (end()). A call that returns one
+; (through the caller's buffer) gives that pointer the provenance of an owned result (into 0 0 (owned 1 KIND)), under a
+; loan of the container: shared for a const container (and for std::set, whose elements are const) and exclusive for a
+; non-const std::map's, since the element can be written through it. A mutator (insert, emplace, erase, clear,
+; operator[], the destructor) takes the container exclusively, so it conflicts with an iterator or an element
+; reference that is still used: erase while iterating, or an iterator used after clear(), is reported. end() takes an
+; address-only loan (it grants no access, and does not conflict with begin()'s or find()'s), as vector's does. The
+; looked-up key is peeked: nothing of it is kept. An inserted element is a copy (copy) or a moved-from value (move),
+; accepted for a scalar, a std::string, or a pair of those (a key-value pair the module's layouts show holds no
+; pointer); a pointer key or value gets no contract from these templates, and its call is refused.
+; Not covered: erase(iterator) (the argument iterator's own loan is live at the call, and the erased node is not
+; tracked), equal_range, emplace_hint, insert with a hint or an initializer_list, rbegin/rend, extract and merge.
+(system-effects "_ZNSt3mapI" "E5beginEv" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args init addr))
+(system-effects "_ZNKSt3mapI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt3mapI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNSt3mapI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt3mapI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt3mapI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt3mapI" "E4findER" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init addr peek))
+(system-effects "_ZNKSt3mapI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3mapI" "E11lower_boundER" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init addr peek))
+(system-effects "_ZNKSt3mapI" "E11lower_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3mapI" "E11upper_boundER" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init addr peek))
+(system-effects "_ZNKSt3mapI" "E11upper_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3mapI" "E6insertEO" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+(system-effects "_ZNSt3mapI" "E6insertERK" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt3mapI" "E7emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+(system-effects "_ZNSt3mapI" "E7emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move move))
+(system-effects "_ZNSt3mapI" "E11try_emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt3mapI" "E11try_emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy move))
+(system-effects "_ZNKSt3setI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt3setI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt3setI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt3setI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt3setI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNKSt3setI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3setI" "E11lower_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNKSt3setI" "E11lower_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3setI" "E11upper_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNKSt3setI" "E11upper_boundER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt3setI" "E6insertEO" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+(system-effects "_ZNSt3setI" "E6insertERK" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt3setI" "E7emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+;
+; The iterators' own members. operator* and operator-> return a pointer into the node the iterator points to (loaded:
+; the result keeps the iterator pointer's loan of the container, so it needs the loan live, and exclusive to write);
+; ++ and -- move the pointer to a neighbouring node of the same container (advance: the iterator keeps its provenance),
+; the postfix forms and the conversion of an iterator to a const_iterator build a new iterator from the old pointer,
+; and the comparisons read both iterators and keep nothing (uses: a stale iterator is reported there).
+(system-effects "_ZNKSt17_Rb_tree_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt17_Rb_tree_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt17_Rb_tree_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt17_Rb_tree_iteratorI" "EmmEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt17_Rb_tree_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt17_Rb_tree_iteratorI" "EmmEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNKSt23_Rb_tree_const_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt23_Rb_tree_const_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EmmEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EmmEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EC1ERKSt17_Rb_tree_iteratorI" (returns (into 0 0 (loaded 1 0))) (nothrow)
+  (args init (read "_ZSt17_Rb_tree_iteratorI")))
+(system-effects "_ZNSt23_Rb_tree_const_iteratorI" "EC2ERKSt17_Rb_tree_iteratorI" (returns (into 0 0 (loaded 1 0))) (nothrow)
+  (args init (read "_ZSt17_Rb_tree_iteratorI")))
+(system-effects "_ZSteqRKSt17_Rb_tree_iteratorI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt17_Rb_tree_iteratorI") (read "_ZSt17_Rb_tree_iteratorI")))
+(system-effects "_ZStneRKSt17_Rb_tree_iteratorI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt17_Rb_tree_iteratorI") (read "_ZSt17_Rb_tree_iteratorI")))
+(system-effects "_ZSteqRKSt23_Rb_tree_const_iteratorI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt23_Rb_tree_const_iteratorI") (read "_ZSt23_Rb_tree_const_iteratorI")))
+(system-effects "_ZStneRKSt23_Rb_tree_const_iteratorI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt23_Rb_tree_const_iteratorI") (read "_ZSt23_Rb_tree_const_iteratorI")))
+;
+; std::unordered_map and std::unordered_set: the same, with the hash table's node iterators (std::__detail::_Node_iterator<V, C, H>
+; and _Node_const_iterator, a struct whose base holds one pointer, _M_cur, at offset 0). A rehash invalidates every
+; iterator, which the exclusive loan of a mutator reports. Not covered: erase(iterator), equal_range and the bucket interface.
+(system-effects "_ZNSt13unordered_mapI" "E5beginEv" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args init addr))
+(system-effects "_ZNSt13unordered_mapI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt13unordered_mapI" "E4findER" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init addr peek))
+(system-effects "_ZNKSt13unordered_mapI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt13unordered_mapI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt13unordered_mapI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt13unordered_mapI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt13unordered_mapI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt13unordered_mapI" "E6insertEO" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+(system-effects "_ZNSt13unordered_mapI" "E6insertERK" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt13unordered_mapI" "E7emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move move))
+(system-effects "_ZNSt13unordered_mapI" "E11try_emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt13unordered_mapI" "E11try_emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy move))
+(system-effects "_ZNSt13unordered_setI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNSt13unordered_setI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt13unordered_setI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNKSt13unordered_setI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt13unordered_setI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt13unordered_setI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt13unordered_setI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt13unordered_setI" "E4findER" (returns (into 0 0 (owned 1 shared))) (may-throw) (args init read peek))
+(system-effects "_ZNSt13unordered_setI" "E6insertEO" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+(system-effects "_ZNSt13unordered_setI" "E6insertERK" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy))
+(system-effects "_ZNSt13unordered_setI" "E7emplaceIJ" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write move))
+;
+; The node iterators' own members, as the tree iterators' above.
+(system-effects "_ZNKSt8__detail14_Node_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt8__detail14_Node_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt8__detail14_Node_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt8__detail14_Node_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNKSt8__detail20_Node_const_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt8__detail20_Node_const_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt8__detail20_Node_const_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt8__detail20_Node_const_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt8__detaileqRKNS_19_Node_iterator_baseI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt8__detail19_Node_iterator_baseI") (read "_ZSt8__detail19_Node_iterator_baseI")))
+(system-effects "_ZNSt8__detailneRKNS_19_Node_iterator_baseI" "E" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt8__detail19_Node_iterator_baseI") (read "_ZSt8__detail19_Node_iterator_baseI")))
+; std::filesystem::path (libstdc++'s __cxx11 path, 40 bytes: the pathname std::string at offset 0 and the component list, a
+; unique_ptr, at 32; docs/notes/pathb-borrowck.md, "std::filesystem"). A path is an object the caller owns whose constructors
+; initialize it (the component list starts empty), whose destructor and mutators take it exclusively, and whose observers read it.
+; Every conversion to or from a std::string copies the characters, so a path keeps nothing of its argument; only c_str() and
+; native() borrow from the path itself, as the string's c_str() does, so a pointer from them used after the path is mutated or
+; ends is reported. A function that returns a path or a string (parent_path, filename, extension, string, operator/,
+; current_path) builds it through the caller's leading buffer. The filesystem operations read the paths they are given, never
+; keep them, throw std::filesystem::error_code errors as filesystem_error, and touch only the file system, which no checked
+; frame holds. The overloads that take a std::error_code& (kept out: a local error_code is a struct the library writes), the
+; std::string_view and wide-character conversions, iteration over the components (begin/end) and the directory iterators are not
+; described and stay refused.
+(call-effects "_ZNSt10filesystem7__cxx114pathC1Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC1ERKS1_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC1EOS1_" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC1INSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES1_EERKT_NS1_6formatE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_char)))
+(call-effects "_ZNSt10filesystem7__cxx114pathC2Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC2ERKS1_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC2EOS1_" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathC2INSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES1_EERKT_NS1_6formatE" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (value unsigned_char)))
+(call-effects "_ZNSt10filesystem7__cxx114pathD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathaSERKS1_" (returns (ptr (struct "_ZNSt10filesystem7__cxx114pathE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathaSEOS1_" (returns (ptr (struct "_ZNSt10filesystem7__cxx114pathE")) (from-arg 0 0 exclusive)) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE")) (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathdVERKS1_" (returns (ptr (struct "_ZNSt10filesystem7__cxx114pathE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx114pathdVINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEEERNSt9enable_ifIL_ZNS0_8__detail13__is_path_srcEES1_E4typeERKT_" (returns (ptr (struct "_ZNSt10filesystem7__cxx114pathE")) (from-arg 0 0 exclusive)) (may-throw) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))))
+(call-effects "_ZNSt10filesystem7__cxx114path5clearEv" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx11dvERKNS0_4pathES3_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path11parent_pathEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path8filenameEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path9extensionEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path9root_pathEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path4stemEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path13relative_pathEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path9root_nameEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path14root_directoryEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path6stringEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path6stringIcSt11char_traitsIcESaIcEEENSt7__cxx1112basic_stringIT_T0_T1_EERKSA_" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt10filesystem7__cxx114pathE")) (addr (struct "_ZSaIcE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path14generic_stringEv" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path5c_strEv" (returns (ptr (const char)) (owned 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path6nativeEv" (returns (ptr (const (struct "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"))) (from-arg 0 0 shared)) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path5emptyEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path11is_absoluteEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path11is_relativeEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path18has_root_directoryEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path13has_root_pathEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path8has_stemEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path12has_filenameEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path13has_extensionEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path15has_parent_pathEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path12has_root_nameEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNKSt10filesystem7__cxx114path17has_relative_pathEv" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem7__cxx11eqERKNS0_4pathES3_" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem6existsERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem12is_directoryERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem6removeERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem18create_directoriesERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem16create_directoryERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem15is_regular_fileERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem10is_symlinkERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem8is_emptyERKNS_7__cxx114pathE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem9file_sizeERKNS_7__cxx114pathE" (returns unsigned_long) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem10remove_allERKNS_7__cxx114pathE" (returns unsigned_long) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem6renameERKNS_7__cxx114pathES3_" (returns void) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE"))))
+(call-effects "_ZNSt10filesystem9copy_fileERKNS_7__cxx114pathES3_NS_12copy_optionsE" (returns bool) (may-throw) (noescape) (closed) (args (read (struct "_ZNSt10filesystem7__cxx114pathE")) (read (struct "_ZNSt10filesystem7__cxx114pathE")) (value unsigned_short)))
+(call-effects "_ZNSt10filesystem12current_pathB5cxx11Ev" (returns void) (may-throw) (noescape) (closed) (args (init (struct "_ZNSt10filesystem7__cxx114pathE"))))
+; A path from a string literal (the template instance over char[N]): the characters are read to their NUL and copied.
+(system-effects "_ZNSt10filesystem7__cxx114pathC1IA" "S1_EERKT_NS1_6formatE" (returns) (may-throw) (args init cstr value))
+(system-effects "_ZNSt10filesystem7__cxx114pathC2IA" "S1_EERKT_NS1_6formatE" (returns) (may-throw) (args init cstr value))
+; path /= "literal" (the template instance over char[N]).
+(system-effects "_ZNSt10filesystem7__cxx114pathdVIA" "EERNSt9enable_if" (returns (from-arg 0 0 exclusive)) (may-throw) (args write cstr))
+
+; Fifth batch. std::exception_ptr's reference count (libsupc++; the copy constructor and the destructor are inline and call them): the
+; held pointer names the exception object, which the runtime allocated on the heap, and the count is an atomic in it; the exception_ptr
+; itself is only read (the pointer is not changed or kept), and releasing the last reference runs the exception's destructor, which
+; sees no local of the caller (the exception was copied to the heap when thrown).
+(call-effects "_ZNSt15__exception_ptr13exception_ptr9_M_addrefEv" (returns void) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt15__exception_ptr13exception_ptrE"))))
+(call-effects "_ZNSt15__exception_ptr13exception_ptr10_M_releaseEv" (returns void) (nothrow) (noescape) (closed) (args (read (struct "_ZNSt15__exception_ptr13exception_ptrE"))))
+
+; Eighth batch. current_exception() fills the caller's exception_ptr (the sret temporary) with a pointer to the in-flight exception object, which
+; the runtime allocated on the heap (external memory: no local reaches it); outside a handler it stores null. std::rethrow_exception has NO contract: a null
+; exception_ptr (default-constructed, or current_exception() outside a handler) is undefined there, and no state tracks whether a handle is null.
+(call-effects "_ZSt17current_exceptionv" (returns void (into 0 0 (external))) (nothrow) (noescape) (closed) (args (init (struct "_ZNSt15__exception_ptr13exception_ptrE"))))
+;
+; Library batch 7. std::less<T *>::operator() orders two pointers (a total order, and no byte of either object is read): the pointers are
+; passed by value and not kept, so the objects they name only have to be live (addr void), as for the address of an operand of `==`. It is
+; what std::basic_string::_M_disjunct uses to tell whether a (const char *) argument overlaps the string.
+(system-effects "_ZNKSt4lessIP" "EclE" (returns) (nothrow) (args addr addr addr))
+; std::system_category() and std::generic_category() return the address of a static error_category object of libstdc++.so: external memory,
+; which no local reaches, so an std::error_code that keeps it (the category is the second field) holds no local address.
+(call-effects "_ZNSt3_V215system_categoryEv" (returns (ptr (const (struct "_ZNSt3_V214error_categoryE"))) (external)) (nothrow) (noescape) (closed) (args))
+(call-effects "_ZNSt3_V216generic_categoryEv" (returns (ptr (const (struct "_ZNSt3_V214error_categoryE"))) (external)) (nothrow) (noescape) (closed) (args))
+; std::error_code's equality compares the two values and the two category addresses (error_category::operator== is `this == &other`).
+(call-effects "_ZSteqRKSt10error_codeS1_" (returns bool) (nothrow) (noescape) (closed) (args (read (struct "_ZSt10error_code")) (read (struct "_ZSt10error_code"))))
+; insert_or_assign(key, value) of std::map and std::unordered_map: the key is built (copy) or moved from, and the mapped value assigned from the
+; forwarded argument, which must be a value of a kind the container may keep (the `move` rule: a scalar that is not a pointer, a std::string, a plain
+; struct, or a pointer that is external or null; another type, such as a string literal for a std::string value, has no contract). The result is
+; the pair of an iterator and a flag, as insert's.
+(system-effects "_ZNSt3mapI" "E16insert_or_assignI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy move))
+(system-effects "_ZNSt13unordered_mapI" "E16insert_or_assignI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write copy move))
+; std::regex_traits<char>::value(char, int) parses one digit with a local std::istringstream (`is >> std::hex >> __v`, read only when the stream
+; did not fail). Its body is checked as `uninitialized: __v`, since extraction contracts need an initialized target (an extraction may leave it
+; unchanged: tests/pathb-borrow/fstreams/ifstream_extract_uninit.cpp). The function reads and writes nothing but its scalar arguments and the
+; (empty) traits object, so it is described as such.
+(system-effects "_ZNKSt7__cxx1112regex_traitsIcE" "5valueEci" (returns) (may-throw) (args addr value value))

@@ -316,7 +316,9 @@ def run_plan(plan, env, root, tmp, rec, state)
   prefix = { env: {}, out: nil }   # ENV1, OUT and APP: for the next RUN or EXEC only
   failed = 0     # the status of the last RUN when it failed (the bash's prc)
   resume = 0     # the next line to run (past the RUN lines a JOBS line ran)
+  last = -1      # the index of the last line the loop looked at
   plan.each_with_index do |(kind, fields), index|
+    last = index
     next if index < resume
     # a failed command stops the plan (set -e), unless a CHECK comes next; a span before the CHECK is still recorded
     return failed if failed != 0 && kind != "CHECK" && !TRACE_KINDS.include?(kind)
@@ -384,6 +386,11 @@ def run_plan(plan, env, root, tmp, rec, state)
     # EXEC ends the plan with its status, as the bash's exec does
     return 0 if kind == "EXEC"
   end
+  # The plan can end right after a RUN that still has its SPAN lines after it (the link): record those,
+  # as the bash did, so the span is not lost
+  tail = plan.drop(last + 1)
+  tail = tail.drop_while { |kind, _| !TRACE_KINDS.include?(kind) }
+  tail.each { |kind, fields| trace_step(kind, fields, rec, vars) if TRACE_KINDS.include?(kind) }
   failed
 end
 

@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "leanrt.h"
+#include "../../../tools/common/nfc_rc.h"
 
 #ifdef LEANRT_HAVE_GMP
 #include <gmp.h>
@@ -286,16 +287,16 @@ static void str_free(Str *s) {
  * heap value inline (a non-zero word with a clear low bit) and calls leanrt_inc_heap/leanrt_dec_heap only then. */
 void leanrt_inc(LO *o) {
   LO w = *o;
-  if (LEANRT_IS_HEAP(w)) hdr_of(w)->rc++;
+  if (LEANRT_IS_HEAP(w)) nfc_rc_retain(&hdr_of(w)->rc);
 }
 
-void leanrt_inc_heap(LO *o) { hdr_of(*o)->rc++; }
+void leanrt_inc_heap(LO *o) { nfc_rc_retain(&hdr_of(*o)->rc); }
 
 static void free_obj(LO w);
 
 void leanrt_dec_heap(LO *o) {
   Hdr *h = hdr_of(*o);
-  if (--h->rc == 0) {
+  if (nfc_rc_release(&h->rc)) {
     free_obj(*o);
     *o = 0;
   }
@@ -320,7 +321,7 @@ tail_free:;
     LO tail = 0;
     for (long i = 0; i < nf; i++) {
       LO f = c->fields[i];
-      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) {
+      if (LEANRT_IS_HEAP(f) && nfc_rc_release(&hdr_of(f)->rc)) {
         if (tail) free_obj(tail);
         tail = f;
       }
@@ -340,7 +341,7 @@ tail_free:;
     LO tail = 0;
     for (long i = 0; i < nc; i++) {
       LO f = c->caps[i];
-      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) {
+      if (LEANRT_IS_HEAP(f) && nfc_rc_release(&hdr_of(f)->rc)) {
         if (tail) free_obj(tail);
         tail = f;
       }
@@ -366,7 +367,7 @@ tail_free:;
     Arr *a = (Arr *)h;
     for (long i = 0; i < a->size; i++) {
       LO f = a->data[i];
-      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) free_obj(f);
+      if (LEANRT_IS_HEAP(f) && nfc_rc_release(&hdr_of(f)->rc)) free_obj(f);
     }
     free(a);
   } else if (h->kind == LEANRT_STRING) {
@@ -376,7 +377,7 @@ tail_free:;
   }
 }
 
-int leanrt_is_exclusive(LO *o) { return !LEANRT_IS_HEAP(*o) || hdr_of(*o)->rc <= 1; }
+int leanrt_is_exclusive(LO *o) { return !LEANRT_IS_HEAP(*o) || !nfc_rc_shared(&hdr_of(*o)->rc); }
 
 /* Strings: copy bytes into a fresh heap object (immutable, shared). `len` excludes the NUL. */
 static LO new_str(const char *a, long la, const char *b, long lb) {
@@ -1587,27 +1588,27 @@ void leanrt_closure_shared(LO *slot, long fn_id, long arity) {
 LO leanrt_pap1_v(long fn_id, long arity, LO a) {
   Clo *c = fresh_clo(fn_id, arity, 1);
   c->caps[0] = a;
-  if (LEANRT_IS_HEAP(a)) hdr_of(a)->rc++;
+  if (LEANRT_IS_HEAP(a)) nfc_rc_retain(&hdr_of(a)->rc);
   return (LO)(uintptr_t)c;
 }
 
 LO leanrt_pap2_v(long fn_id, long arity, LO a, LO b) {
   Clo *c = fresh_clo(fn_id, arity, 2);
   c->caps[0] = a;
-  if (LEANRT_IS_HEAP(a)) hdr_of(a)->rc++;
+  if (LEANRT_IS_HEAP(a)) nfc_rc_retain(&hdr_of(a)->rc);
   c->caps[1] = b;
-  if (LEANRT_IS_HEAP(b)) hdr_of(b)->rc++;
+  if (LEANRT_IS_HEAP(b)) nfc_rc_retain(&hdr_of(b)->rc);
   return (LO)(uintptr_t)c;
 }
 
 LO leanrt_pap3_v(long fn_id, long arity, LO a, LO b, LO d) {
   Clo *c = fresh_clo(fn_id, arity, 3);
   c->caps[0] = a;
-  if (LEANRT_IS_HEAP(a)) hdr_of(a)->rc++;
+  if (LEANRT_IS_HEAP(a)) nfc_rc_retain(&hdr_of(a)->rc);
   c->caps[1] = b;
-  if (LEANRT_IS_HEAP(b)) hdr_of(b)->rc++;
+  if (LEANRT_IS_HEAP(b)) nfc_rc_retain(&hdr_of(b)->rc);
   c->caps[2] = d;
-  if (LEANRT_IS_HEAP(d)) hdr_of(d)->rc++;
+  if (LEANRT_IS_HEAP(d)) nfc_rc_retain(&hdr_of(d)->rc);
   return (LO)(uintptr_t)c;
 }
 
@@ -1652,7 +1653,7 @@ void leanrt_apply_own(LO *dst, LO fn, long nargs, LO *args) {
     /* The common case: exactly saturated. Copied word by word (a memcpy call costs more for a few captures). */
     for (long i = 0; i < ncaps; i++) {
       LO v = c->caps[i];
-      if (!excl && LEANRT_IS_HEAP(v)) hdr_of(v)->rc++;
+      if (!excl && LEANRT_IS_HEAP(v)) nfc_rc_retain(&hdr_of(v)->rc);
       buf[i] = v;
       __asm__("" ::: "memory");  /* keeps the loop a loop (no memcpy call) */
     }
@@ -3279,7 +3280,7 @@ static void ctor_free_keep_slow(LO v, long keep) {
     for (long i = 0; i < nf; i++) {
       if (i < 63 && (keep >> i) & 1) continue;
       LO f = c->fields[i];
-      if (LEANRT_IS_HEAP(f) && --hdr_of(f)->rc == 0) free_obj(f);
+      if (LEANRT_IS_HEAP(f) && nfc_rc_release(&hdr_of(f)->rc)) free_obj(f);
     }
   }
   size_t sl = nf > 0 ? (size_t)nf : 1;

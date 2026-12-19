@@ -6,8 +6,20 @@
 #include <stdint.h>
 #include "../mrbrt.h"
 
+/* MRBBC_COMPAT_INT32=1: mrb_int is 32 bits, mruby's MRB_INT32 (what a 32-bit target's natives were written for): an Integer
+ * past it is a RangeError where a native takes it (mrb_fixnum, mrb_as_int), and the natives' arithmetic is the CPU's word
+ * instead of a 64-bit one (a libgcc call for each division on a 32-bit CPU). */
+#if defined(MRBBC_COMPAT_INT32) && MRBBC_COMPAT_INT32
+typedef int32_t mrb_int;
+typedef uint32_t mrb_uint;
+#define NFCX_MRB_INT_MAX INT32_MAX
+#define NFCX_MRB_INT_MIN INT32_MIN
+#else
 typedef int64_t mrb_int;
 typedef uint64_t mrb_uint;  /* mruby's unsigned mrb_int */
+#define NFCX_MRB_INT_MAX INT64_MAX
+#define NFCX_MRB_INT_MIN INT64_MIN
+#endif
 typedef long mrb_sym;
 typedef double mrb_float;  /* the type of a Float (mrb_float(v) is its value) */
 

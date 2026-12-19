@@ -3,7 +3,11 @@
 # (monomir-to-pathb.rb -> pathb-ssa-build, the SSA route -> QBE; the system cc links).
 # The program's own code and the monomorphised generics it uses go through QBE. The rest of the
 # standard library is the one mrustc built with gcc (its rlib objects), linked in unchanged.
-# This mirrors scripts/mrustc-nfcc.sh (the C route) with the same arguments and environment.
+#   NFCXX_PATHB_SSA_BUILD_BACKEND=auto|ruby|mrbbc  SSA implementation for builds without Ruby cache hooks
+#   NFCXX_SSA_JOBS=N  large Ruby SSA builds use up to four processes by default, 1 for serial
+#   NFCXX_LD=lld       choose a linker as in nfcxx (empty selects system cc choice)
+#   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
+#   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
 #   scripts/mrustc-monomir.sh prog.rs -o prog [mrustc flags...]
 #   MRUSTC=<bin>      mrustc binary (default build/mrustc/src/bin/mrustc, from scripts/setup-mrustc.sh)
 #   MRUSTC_STD=<dir>  directory with the standard library objects (default build/mrustc/src/output-1.90.0)
@@ -18,10 +22,13 @@ mrustc=${MRUSTC:-$root/build/mrustc/src/bin/mrustc}
 std=${MRUSTC_STD:-$root/build/mrustc/src/output-1.90.0}
 
 # The arguments are paths of the caller's directory, so they are made absolute before the cd above has any effect.
-src="" out="" extra=()
+src="" out="" extra=() backend=() vectorize=0
 while [ $# -gt 0 ]; do
   case $1 in
     -o) out=${2:?-o needs a file}; shift 2 ;;
+    --cache=*) NFCXX_CACHE=${1#*=}; shift ;;
+    --cache-log=*) export NFCXX_CACHE_LOG=${1#*=}; shift ;;
+    -O) vectorize=1; backend=(--vectorize); extra+=("$1"); shift ;;
     *.rs) src=$1; shift ;;
     *) extra+=("$1"); shift ;;
   esac
@@ -35,23 +42,149 @@ tmp=$(mktemp -d)
 # MRUSTC_NFCC_KEEP=1 keeps the intermediate files (the mir, the Path B IR, the QBE) for debugging.
 [ -n "${MRUSTC_NFCC_KEEP:-}" ] || trap 'rm -rf "$tmp"' EXIT
 
-# The program: mrustc writes the monomir dump (<out>.mir); the binary it also builds is not used.
-MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$tmp/prog" -L "$std" --edition 2021 \
-  -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1 ||
-  { cat "$tmp/mrustc.log" >&2; echo "mrustc-monomir: mrustc failed" >&2; exit 1; }
-[ -f "$tmp/prog.mir" ] || { echo "mrustc-monomir: mrustc wrote no mir" >&2; exit 1; }
-# MRUSTC_MONOMIR_OWN=1: every function of the dump is defined here (static), not only the ones the gcc-built objects lack,
-# so that the translated standard library code runs too (the library crates of scripts/monomir-lib.sh are like that).
-own=(); [ -z "${MRUSTC_MONOMIR_OWN:-}" ] || own=(--linkage /dev/null)
-ruby "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
-  { echo "mrustc-monomir: monomir-to-pathb failed" >&2; exit 1; }
-# The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
-# the QBE text was before.
-sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir"
-"$root/scripts/pathb-ssa-build" -o "$tmp/prog.s" "$tmp/prog.ir" ||
-  { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
-sed -i "s/_x24_/\$/g" "$tmp/prog.s"   # QBE escapes the $ of mrustc's hashed names; the assembler takes it as is
-as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
+cache_state=""
+if [ -n "${NFCXX_CACHE:-}" ]; then
+  cache=$NFCXX_CACHE
+  case $cache in /*) ;; *) cache=$start/$cache ;; esac
+  case ${NFCXX_CACHE_LOG:-} in ""|/*) ;; *) export NFCXX_CACHE_LOG=$start/$NFCXX_CACHE_LOG ;; esac
+  if [[ ${NFCXX_SSA_OBJECT_CACHE:-} == 1 && $OSTYPE == linux* && $HOSTTYPE == x86_64 ]] && command -v ld >/dev/null; then
+    MRUSTC_AS=$(command -v as)
+    MRUSTC_PARTIAL_LD=$(command -v ld)
+    export MRUSTC_AS MRUSTC_PARTIAL_LD
+  fi
+  cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$(command -v as)" "${extra[@]}")
+  cache_state=$(ruby --disable-gems scripts/mrustc-cache.rb lookup "${cache_args[@]}") || cache_state=""
+fi
+
+compile_frontend() {
+  if [ -n "${NFCXX_MRUSTC_SESSION_DIR:-}" ]; then
+    local session=$NFCXX_MRUSTC_SESSION_DIR status
+    # The session passes its request and result pipes as descriptors 8 and 9.
+    if ! printf x >&8 || ! read -r status <&9 || [ "$status" != 0 ]; then
+      cat "$session/log" >&2
+      exit 1
+    fi
+    mv "$session/prog.mir" "$tmp/prog.mir"
+    return
+  fi
+  # The program: mrustc writes the monomir dump (<out>.mir); the binary it also builds is not used.
+  MRUSTC_TARGET_VER=${MRUSTC_TARGET_VER:-1.90} "$mrustc" "$src" -o "$tmp/prog" -L "$std" --edition 2021 \
+    -C codegen-type=monomir ${extra[@]+"${extra[@]}"} >"$tmp/mrustc.log" 2>&1 ||
+    { cat "$tmp/mrustc.log" >&2; echo "mrustc-monomir: mrustc failed" >&2; exit 1; }
+  [ -f "$tmp/prog.mir" ] || { echo "mrustc-monomir: mrustc wrote no mir" >&2; exit 1; }
+}
+
+# Function and object caching install Ruby hooks in pathb-ssa-build.
+# Only replace the standalone SSA invocation, leaving those hooks intact.
+run_ssa() {
+  local mode=${NFCXX_PATHB_SSA_BUILD_BACKEND:-auto} exe=$root/build/mrbbc-scripts/pathb-ssa-build
+  local limit=${NFCXX_SSA_BUILD_MRBBC_MAX:-1048576} bytes
+  bytes=$(wc -c < "$tmp/prog.ir") || return 1
+  case $mode in
+    auto|ruby|mrbbc) ;;
+    *) echo "NFCXX_PATHB_SSA_BUILD_BACKEND must be auto, ruby or mrbbc" >&2; return 2 ;;
+  esac
+  if [ -z "$cache_state" ] && [ "$mode" != ruby ]; then
+    . "$root/scripts/nfcxx-mrbbc-fresh.sh"
+    if nfcxx_mrbbc_fresh "$root" "$exe"; then
+      if [ "$mode" = mrbbc ] || [ "$bytes" -le "$limit" ]; then
+        "$exe" "$@" && return 0
+        [ "$mode" = auto ] || return 1
+      fi
+    elif [ "$mode" = mrbbc ]; then
+      echo "mrustc-monomir: missing or stale pathb-ssa-build; run scripts/setup-mrbbc-scripts.sh" >&2
+      return 1
+    fi
+  fi
+  if [ "$bytes" -gt 1048576 ] && [ "${NFCXX_SSA_JOBS:-}" != 1 ]; then
+    ssa+=(-r"$root/scripts/pathb-ssa-parallel.rb")
+  fi
+  "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@"
+}
+
+compile_backend() {
+  # MRUSTC_MONOMIR_OWN=1: every function of the dump is defined here (static), not only the ones the gcc-built objects lack,
+  # so that the translated standard library code runs too (the library crates of scripts/monomir-lib.sh are like that).
+  own=(); [ -z "${MRUSTC_MONOMIR_OWN:-}" ] || own=(--linkage /dev/null)
+  local compiler=(ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb")
+  local ssa=("${compiler[@]}") translate=("${compiler[@]}")
+  if [ -n "$cache_state" ]; then
+    export NFCXX_CACHE="$cache"
+    ssa+=(-r"$root/scripts/pathb-function-cache.rb")
+    if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
+      ssa+=(-r"$root/scripts/pathb-object-cache.rb")
+      if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
+        translate+=(-r"$root/scripts/pathb-object-cache.rb")
+      fi
+    fi
+  fi
+  # Ruby only consults the bytecode cache for loaded files. Load the entry
+  # scripts too, preserving their program name and argument list.
+  local entry=(-e 'load($0 = ARGV.shift)' --)
+  # Existing installations and NFCXX_QBE overrides may predate xbsf.
+  local scan=0 target=${PATHB_QBE_TARGET:-$(uname -m)}
+  if [[ $target == amd64* || $target == x86_64 ]] &&
+     printf '%s\n' 'function l $probe(l %x) {' '@start' ' %n =l xbsf %x' ' ret %n' '}' |
+       "${NFCXX_QBE:-$root/build/qbe/qbe}" -t amd64_sysv - >/dev/null 2>&1; then
+    scan=1
+  fi
+  MRUSTC_MONOMIR_VECTORIZE=$vectorize MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
+    { echo "mrustc-monomir: monomir-to-pathb failed" >&2; exit 1; }
+  # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
+  # the QBE text was before.
+  sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1
+  run_ssa ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
+    { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
+  sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1   # Undo QBE escaping of hashed symbols.
+  as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
+
+  shopt -s nullglob
+  local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)
+  shopt -u nullglob
+  if [ ${#parts[@]} -gt 0 ]; then
+    # Report the partial link's share of the build next to the object counts.
+    local start=$EPOCHREALTIME
+    "$MRUSTC_PARTIAL_LD" -r "$tmp/prog.o" "${parts[@]}" -o "$tmp/combined.o" || exit 1
+    mv "$tmp/combined.o" "$tmp/prog.o" || exit 1
+    if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
+      local ms=$(( ( ${EPOCHREALTIME/./} - ${start/./} ) / 1000 ))
+      echo "mrustc-partial ${#parts[@]} objects ${ms}ms" >>"$NFCXX_CACHE_LOG"
+    fi
+  fi
+
+  sed -n 's/^crate "\(.*\)\.mir";$/\1.o/p' "$tmp/prog.mir" > "$tmp/crates" || exit 1
+}
+
+if [ "$cache_state" != hit ]; then
+  compile_frontend
+  if [ "$cache_state" = frontend ]; then
+    cache_state=$(ruby --disable-gems scripts/mrustc-cache.rb lookup "${cache_args[@]}") || cache_state=""
+  elif [ -n "$cache_state" ] && [ -d "$cache/mrustc/mir" ] && [ -f "$tmp/mir-context" ] &&
+       ruby --disable-gems scripts/mrustc-cache.rb probe "$cache" "$tmp"; then
+    if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
+      echo "mrustc-mir hit $cache_state $src" >>"$NFCXX_CACHE_LOG" || true
+    fi
+    ruby --disable-gems scripts/mrustc-cache.rb "$cache_state" "${cache_args[@]}" || true
+    cache_state=hit
+  fi
+fi
+if [ "$cache_state" != hit ]; then
+  if [ -n "$cache_state" ]; then
+    # Never suppress a diagnostic on a later hit. Keep warning-producing
+    # compilations out of the cache and forward failures to the caller.
+    (compile_backend) 2>"$tmp/backend.log" || {
+      cat "$tmp/backend.log" >&2
+      exit 1
+    }
+    if [ -s "$tmp/backend.log" ]; then
+      cat "$tmp/backend.log" >&2
+    else
+      ruby --disable-gems scripts/mrustc-cache.rb "$cache_state" "${cache_args[@]}" || true
+    fi
+  else
+    compile_backend
+  fi
+fi
 
 # mrustc records the exact crate dependencies in the dump, including non-std crates
 # supplied with --extern. Their objects use the same symbols as the monomir output.
@@ -59,7 +192,10 @@ crate_objs=()
 while IFS= read -r crate; do
   [ -f "$crate" ] || { echo "mrustc-monomir: no crate object $crate" >&2; exit 1; }
   crate_objs+=("$crate")
-done < <(ruby -ne 'puts $1 + ".o" if /^crate "(.*)\.mir";$/ =~ $_' "$tmp/prog.mir")
+done < "$tmp/crates"
 [ ${#crate_objs[@]} -gt 0 ] || { echo "mrustc-monomir: no crate dependencies in mir" >&2; exit 1; }
-cc -o "$out" "$tmp/prog.o" "${crate_objs[@]}" \
+if [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 && -z ${NFCXX_LD+x} ]] && command -v ld.lld >/dev/null; then
+  NFCXX_LD=lld
+fi
+cc ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} -o "$out" "$tmp/prog.o" "${crate_objs[@]}" \
   -lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic

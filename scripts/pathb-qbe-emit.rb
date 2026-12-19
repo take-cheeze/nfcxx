@@ -468,14 +468,54 @@ class BorrowLayouts
     k ? @resolved[k] : nil
   end
 
+  # The pointer members of a value of TY that a loaded source may name, at any depth, as {offset => pointee type}: its
+  # pointer fields and reference members, and the pointer members of its unions (union-of fields and union objects),
+  # whose bytes a scalar member may hold instead. Not elements of arrays.
+  def loaded_pointers(ty)
+    desc = begin
+      field_type(ty, [])
+    rescue @bad, @refused
+      nil
+    end
+    return {} unless desc
+    found = {}
+    pointee = ->(t) { head(t) == 'const' && t.length == 2 ? t[1] : t }
+    desc[:objects].each do |o, k|
+      next unless @raw[k]
+      @raw[k].drop(4).each do |field|
+        at = o + number(field[2])
+        t = field[3]
+        if head(t) == 'ptr' && t.length == 2
+          found[at] ||= pointee.call(t[1])
+        elsif head(t) == 'union-of'
+          t.drop(3).each { |alt| found[at] ||= pointee.call(alt[1]) if head(alt) == 'ptr' && alt.length == 2 }
+        end
+      end
+    end
+    found.select { |at, _| at % 8 == 0 && at + 8 <= desc[:size] }
+  end
+
+  # The pointee type of the pointer member at byte OFF of a value of TY that a loaded source may name, or nil.
+  def pointer_type(ty, off)
+    loaded_pointers(ty)[off]
+  end
+
+  def out_pointer_type(ty, off)
+    if head(ty) == 'ptr' && ty.length == 2
+      return nil unless off == 0
+      return head(ty[1]) == 'const' && ty[1].length == 2 ? ty[1][1] : ty[1]
+    end
+    pointer_type(ty, off)
+  end
+
   def field_type(ty, visiting)
     if ty.is_a?(String) && PRIMITIVES.key?(ty)
       n = PRIMITIVES[ty]
-      return {size: n, align: n, used: (0...n).to_a, objects: []}
+      return {size: n, align: n, used: (0...n).to_a, objects: [], pointers: []}
     end
     if head(ty) == 'ptr'
       raise @bad, 'semantic pointer field type' unless ty.length == 2
-      return {size: 8, align: 8, used: (0...8).to_a, objects: []}
+      return {size: 8, align: 8, used: (0...8).to_a, objects: [], pointers: [0]}
     end
     if head(ty) == 'array'
       raise @bad, 'semantic array field type' unless ty.length == 3
@@ -485,7 +525,31 @@ class BorrowLayouts
       raise @refused, 'semantic arrays need 1 to 4096 bytes' unless count > 0 && count * n <= 4096
       return {size: count * n, align: elem[:align],
               used: (0...count).flat_map { |i| elem[:used].map { |b| i * n + b } },
-              objects: (0...count).flat_map { |i| elem[:objects].map { |o, t| [i * n + o, t] } }}
+              objects: (0...count).flat_map { |i| elem[:objects].map { |o, t| [i * n + o, t] } },
+              pointers: (0...count).flat_map { |i| elem[:pointers].map { |o| i * n + o } }}
+    end
+    if head(ty) == 'union-of'
+      # (union-of SIZE ALIGN ALT...): zero or more alternatives overlapping at offset 0. No byte is required (the active member
+      # is not known statically, so the bytes are padding to a whole-object borrow, except as below), but each alternative's
+      # subobjects may be borrowed, and such a borrow requires that alternative's own fields.
+      raise @bad, 'semantic union field type' unless ty.length >= 3
+      size = number(ty[1])
+      align = number(ty[2])
+      unless size > 0 && size <= 4096 && align > 0 && align <= 4096 && (align & (align - 1)) == 0 && size % align == 0
+        raise @bad, 'invalid semantic union size/alignment'
+      end
+      objects = []
+      scalar = ty.length > 3
+      ty.drop(3).each do |alt|
+        desc = field_type(alt, visiting)
+        raise @bad, 'semantic union member exceeds its union' if desc[:size] > size
+        raise @refused, 'unaligned semantic fields are unsupported' if align < desc[:align]
+        objects.concat(desc[:objects])
+        scalar &&= (alt.is_a?(String) || head(alt) == 'ptr') && desc[:size] == size
+      end
+      # When every alternative is a scalar that fills the union (an int64_t, a double and a pointer), whichever member is
+      # active holds every byte, so the bytes are required as a scalar field's are.
+      return {size: size, align: align, used: scalar ? (0...size).to_a : [], objects: objects, pointers: []}
     end
     k = key(ty)
     raise @refused, 'unsupported semantic field type' unless k
@@ -505,6 +569,7 @@ class BorrowLayouts
     names = {}
     ranges = []
     used = []
+    pointers = []
     objects = [[0, k]]
     f.drop(4).each do |field|
       unless head(field) == 'field' && field.length == 4 && field[1].is_a?(IRStr) && !field[1].to_s.empty?
@@ -523,9 +588,10 @@ class BorrowLayouts
       end
       ranges << [off, n]
       used.concat(desc[:used].map { |i| off + i })
+      pointers.concat(desc[:pointers].map { |i| off + i })
       objects.concat(desc[:objects].map { |o, ty| [off + o, ty] })
     end
-    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects}
+    @resolved[k] = {size: size, align: align, used: used.sort, objects: objects, pointers: pointers.sort}
   end
 end
 
@@ -543,14 +609,36 @@ class BorrowCallEffects
       end
       name = f[1].to_s
       raise bad, "duplicate call effects #{name}" if @entries.key?(name)
-      unless %w[nothrow may-throw].include?(f[3].is_a?(Array) ? f[3][0] : nil) && f[3].length == 1 && f[4] == ['noescape'] && f[5] == ['closed']
-        raise refused, 'call contracts require nothrow or may-throw, noescape, and closed effects'
+      unless %w[nothrow may-throw].include?(f[3].is_a?(Array) ? f[3][0] : nil) && (f[3].length == 1 || (f[3].length == 2 && f[3][1] == 'noreturn')) && f[4] == ['noescape'] && [['closed'], ['open']].include?(f[5])
+        raise refused, 'call contracts require nothrow or may-throw, noescape, and closed or open effects'
       end
       result = f[2][1]
       # One (from-arg ...) per source the returned pointer may borrow from.
       alias_forms = f[2].drop(2)
+      # (into K OFF SOURCE) forms say where a pointer an argument holds after the call points (see below).
+      into_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'into' }
+      uses_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'uses' }
+      held_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'held' }
+      # (success zero), (success arg K), (success nonzero): the call succeeded when its integer result is 0, or equals argument K
+      # (an int value argument), or its integer or bool result is nonzero: its init and counted-init effects hold only then (stat, fread; see apply_call).
+      success_forms = alias_forms.select { |g| g.is_a?(Array) && g[0] == 'success' }
+      alias_forms -= into_forms + uses_forms + held_forms + success_forms
+      raise bad, 'success contract form' unless success_forms.length <= 1 &&
+        success_forms.all? { |g| g == ['success', 'zero'] || g == ['success', 'nonzero'] || (g.length == 3 && g[1] == 'arg' && g[2].is_a?(String)) }
+      # (external) alone: the result points into memory that no local storage reaches, a fresh allocation (operator new).
+      external_result = alias_forms == [['external']]
+      if external_result
+        raise bad, 'external result contract form' unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+        alias_forms = []
+      end
+      # (unknown) alone: a pointer the checker does not name (memcpy's copy of its destination).
+      unknown_result = alias_forms == [['unknown']]
+      if unknown_result
+        raise bad, 'unknown result contract form' unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+        alias_forms = []
+      end
       alias_result = alias_forms[0]
-      unless alias_result || result == 'void' || (result.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(result))
+      unless alias_result || external_result || unknown_result || result == 'void' || (result.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(result))
         raise refused, 'call effects support only void or scalar results'
       end
       args = f[6].drop(1)
@@ -558,23 +646,40 @@ class BorrowCallEffects
       variadic = args.last.is_a?(Array) && args.last.length == 1 && (args.last[0] == 'variadic')
       args = args[0...-1] if variadic
       raise refused, 'variadic calls cannot return aliases' if variadic && f[2].length > 2
+      # (init-opt T) is an init argument that may also be null; (keep (ptr T)) is a read of a pointer the callee keeps; (transient void) takes only SQLITE_TRANSIENT (see the checker).
+      args = args.each_with_index.map do |arg, i|
+        next ['read', arg[1]] if arg.is_a?(Array) && arg[0] == 'position-ref' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
+        # (header T): a read of the object's header only (the checker's meaning, scripts/pathb-borrowck.rb); here a read.
+        next ['read', arg[1]] if arg.is_a?(Array) && arg[0] == 'header' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
+        next ['byval', arg[1]] if arg.is_a?(Array) && arg[0] == 'position' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'struct'
+        next ['read', arg[1]] if arg.is_a?(Array) && arg[0] == 'keep' && arg.length == 2 && arg[1].is_a?(Array) && arg[1][0] == 'ptr'
+        next ['addr', 'void'] if arg.is_a?(Array) && (arg == ['transient', 'void'] || arg == ['manipulator', 'void'])
+        next arg unless arg.is_a?(Array) && arg[0] == 'init-opt' && arg.length == 2
+        ['init', arg[1]]
+      end
       args.each do |arg|
-        unless arg.is_a?(Array) && %w[value read write init consume byval byval-deep cstr counted external].include?(arg[0]) &&
-               arg.length == (arg[0] == 'counted' ? 3 : 2)
+        unless arg.is_a?(Array) && %w[value addr read write advance init consume byval byval-deep cstr span counted counted-init counted-write counted-write-str external].include?(arg[0]) &&
+               (%w[counted counted-init counted-write counted-write-str].include?(arg[0]) ? [3, 4] : [2]).include?(arg.length)
           raise bad, 'call argument effect form'
         end
+        raise bad, 'call argument effect form' if arg[0] == 'counted-write-str' && arg.length != 3
         ty = arg[1]
         if arg[0] == 'value'
           unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
             raise refused, 'value effects require nonpointer scalar arguments'
           end
-        elsif %w[cstr counted].include?(arg[0])
-          # A string or counted read is through a pointer to a one-byte character type; its extent is not in the type.
+        elsif %w[cstr counted counted-init counted-write counted-write-str].include?(arg[0])
+          # A string or counted access is through a pointer to a one-byte character type; its extent is not in the type.
           raise refused, 'string effects require a character argument' unless %w[char signed_char unsigned_char].include?(ty)
+        elsif arg[0] == 'span'
+          raise refused, 'span effects require a scalar argument' unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
         elsif arg[0] == 'external'
-          unless ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
-            raise refused, 'external effects require scalar pointees'
+          unless ty == 'void' || (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)) || (ty.is_a?(Array) && ty[0] == 'struct')
+            raise refused, 'external effects require scalar, struct or void pointees'
           end
+        elsif ty == 'void'
+          # A void pointee has no bytes to describe: the callee may only take its address, or reach external memory.
+          raise refused, 'void effects require an addr or external argument' unless arg[0] == 'addr'
         elsif ty.is_a?(Array) && ty[0] == 'struct' && !layouts.lookup(ty)
           raise refused, 'call aggregate effects require semantic layouts'
         else
@@ -583,53 +688,164 @@ class BorrowCallEffects
       end
       # A counted argument names the value argument that holds its element count, which must be an integer value.
       args = args.each_with_index.map do |arg, i|
-        next arg unless arg[0] == 'counted'
-        index = layouts.number(arg[2])
-        count = args[index]
-        unless count && index != i && count[0] == 'value' &&
-               %w[int unsigned_int long unsigned_long long_long unsigned_long_long].include?(count[1])
-          raise refused, 'counted effects require an integer value argument for the count'
+        next arg unless %w[counted counted-init counted-write counted-write-str].include?(arg[0])
+        indices = arg.drop(2).map { |k| layouts.number(k) }
+        indices.each do |index|
+          count = args[index]
+          unless count && index != i && count[0] == 'value' &&
+                 %w[int unsigned_int long unsigned_long long_long unsigned_long_long].include?(count[1])
+            raise refused, 'counted effects require an integer value argument for the count'
+          end
         end
-        ['counted', arg[1], index]
+        [arg[0], arg[1], *indices]
+      end
+      # A source of a returned pointer, or of a pointer an argument holds after the call (into, below): (from-arg K OFF
+      # KIND) is a range of argument K; (owned K KIND) is memory argument K owns (see below), and its KIND may be addr, a
+      # loan that grants no access; (loaded K OFF) is the object that the pointer stored at byte OFF of argument K points
+      # into (the element an iterator holds a pointer to). A loaded source takes no loan: the pointer keeps its own.
+      # (loaded K OFF exact): the pointer itself, not moved within its object (a single object's pointer).
+      loaded_source = lambda do |form|
+        raise bad, 'loaded source form' unless form.length == 3 || (form.length == 4 && form[3] == 'exact')
+        index = layouts.number(form[1])
+        offset = layouts.number(form[2])
+        source = args[index]
+        unless source && %w[read write advance byval].include?(source[0]) && source[1] != 'void' &&
+               (layouts.field_type(source[1], [])[:pointers].include?(offset) || layouts.pointer_type(source[1], offset))
+          raise refused, 'loaded sources require a pointer held by a read, write or advance argument'
+        end
+        {arg: index, offset: offset, width: 0, loaded: true, exact: form.length == 4}
       end
       if alias_result
         alias_result = alias_forms.map do |form|
-          unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2 &&
-                 form.is_a?(Array) && form.length == 4 && form[0] == 'from-arg' &&
-                 %w[shared exclusive].include?(form[3])
+          owned = form.is_a?(Array) && form[0] == 'owned'
+          if form.is_a?(Array) && form[0] == 'loaded' && [3, 4].include?(form.length) && result.is_a?(Array) && result[0] == 'ptr' && result.length == 2
+            raise refused, 'a loaded result has no other source' unless alias_forms.length == 1
+            next loaded_source.call(form)
+          end
+          # (owned K KIND (index N)) and (owned K KIND (elem N)): the element of memory argument K owns that the value
+          # argument N selects, or element N itself (front()); trusted at calls, see "Disjoint element references".
+          pick = owned && form.length == 4 ? form[3] : nil
+          unless result.is_a?(Array) && result[0] == 'ptr' && result.length == 2 && form.is_a?(Array) &&
+                 (owned ? (form.length == 3 || (form.length == 4 && pick.is_a?(Array) && pick.length == 2 && %w[index elem].include?(pick[0]) && form[2] != 'addr')) :
+                          form.length == 4 && form[0] == 'from-arg') &&
+                 (%w[shared exclusive].include?(owned ? form[2] : form[-1]) || (owned && form[2] == 'addr'))
             raise bad, 'returned alias contract form'
           end
+          kind = owned ? form[2] : form[-1]
           index = layouts.number(form[1])
-          offset = layouts.number(form[2])
+          offset = owned ? 0 : layouts.number(form[2])
           source = args[index]
-          unless source && %w[read write].include?(source[0])
-            raise refused, 'returned aliases require a read or write source argument'
+          unless source && %w[addr read write advance].include?(source[0])
+            raise refused, 'returned aliases require an addr, read or write source argument'
           end
-          if form[3] == 'exclusive' && source[0] != 'write'
-            raise refused, 'exclusive returned aliases require a write source argument'
+          # An address-only source grants what the caller's place grants: the callee does not access it.
+          if kind == 'exclusive' && !%w[addr write advance].include?(source[0])
+            raise refused, 'exclusive returned aliases require an addr or write source argument'
           end
           # A pointer to const grants no writes, so its alias is shared.
           pointee = result[1]
           pointee = pointee[1] while pointee.is_a?(Array) && pointee[0] == 'const' && pointee.length == 2
-          if !pointee.equal?(result[1]) && form[3] != 'shared'
+          if !pointee.equal?(result[1]) && !%w[shared addr].include?(kind)
             raise refused, 'returned aliases of const pointees must be shared'
           end
-          width = layouts.field_type(pointee, [])[:size]
-          if offset + width > layouts.field_type(source[1], [])[:size]
+          # An owned result needs no layout of its pointee (a lambda's closure type has none): the alias is the whole argument.
+          # An owned source is memory that argument K owns, such as a string's buffer (inline or on the heap). The
+          # result keeps the whole argument borrowed, and accesses through it are not tracked, as for external memory.
+          # An address-only void source (an opaque object: a union, raw node storage) has no extent to check the range against.
+          width = if owned
+            source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size]
+          elsif source == ['addr', 'void']
+            0
+          else
+            pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+          end
+          if offset + width > (source[1] == 'void' ? 0 : layouts.field_type(source[1], [])[:size])
             raise refused, 'returned alias range escapes its source argument'
           end
-          {arg: index, offset: offset, kind: form[3], width: width}
-        end
-        # Sources in one argument must be disjoint ranges: a call takes a loan of each.
-        alias_result.each_with_index do |s, i|
-          alias_result.drop(i + 1).each do |t|
-            if s[:arg] == t[:arg] && s[:offset] < t[:offset] + t[:width] && t[:offset] < s[:offset] + s[:width]
-              raise refused, 'returned alias sources overlap'
+          picked = {}
+          if pick
+            pointee_size = pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+            raise refused, 'element sources require a sized pointee' unless pointee_size > 0
+            at = layouts.number(pick[1])
+            if pick[0] == 'index'
+              raise refused, 'element sources take a value argument for the index' unless at != index && args[at] && args[at][0] == 'value'
             end
+            picked = pick[0] == 'index' ? {index: at, elem_size: pointee_size} : {elem: at, elem_size: pointee_size}
+          end
+          {arg: index, offset: offset, kind: kind, width: width, owned: owned}.merge(picked)
+        end
+      elsif result.is_a?(Array) && !external_result && !unknown_result
+        raise refused, 'call effects support only void or scalar results'
+      end
+      # (into K OFF SOURCE): after the call, the pointer at byte OFF of argument K (an init, write or advance argument
+      # whose type holds a pointer there) points into SOURCE, an owned or loaded source: vector::begin() initializes an
+      # iterator whose element pointer points into the elements the vector owns.
+      raise refused, 'into effects describe a void or scalar call' unless into_forms.empty? || !(alias_result || external_result || unknown_result)
+      into = into_forms.map do |form|
+        raise bad, 'into contract form' unless form.length == 4 && form[3].is_a?(Array) && [1, 3, 4].include?(form[3].length)
+        dest = layouts.number(form[1])
+        offset = layouts.number(form[2])
+        target = args[dest]
+        unless target && %w[init write advance].include?(target[0]) && target[1] != 'void' &&
+               layouts.field_type(target[1], [])[:pointers].include?(offset)
+          raise refused, 'into effects require a pointer held by an init, write or advance argument'
+        end
+        src = form[3]
+        if src == ['external']
+          raise refused, 'into effects require a pointer held by an init, write or advance argument' unless layouts.out_pointer_type(target[1], offset)
+          source = {arg: nil, offset: 0, kind: 'shared', width: 0, owned: false, external: true}
+        elsif src[0] == 'loaded'
+          source = loaded_source.call(src)
+        elsif src[0] == 'from-arg'
+          # (from-arg J OFF2 KIND): the address of byte OFF2 of argument J itself (a constructor binding a reference member
+          # to its argument), the object the member points to; the caller lends that place for as long as the pointer lives.
+          raise bad, 'into contract form' unless src.length == 4 && %w[shared exclusive].include?(src[3])
+          index = layouts.number(src[1])
+          at = layouts.number(src[2])
+          arg = args[index]
+          raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write cstr].include?(arg[0])
+          raise refused, 'exclusive returned aliases require an addr or write source argument' if src[3] == 'exclusive' && %w[read cstr].include?(arg[0])
+          pointee = layouts.out_pointer_type(target[1], offset)
+          raise refused, 'into effects require a pointer held by an init, write or advance argument' unless pointee
+          width = pointee == 'void' ? 0 : layouts.field_type(pointee, [])[:size]
+          if arg[1] == 'void' || at + width > layouts.field_type(arg[1], [])[:size]
+            raise refused, 'returned alias range escapes its source argument'
+          end
+          source = {arg: index, offset: at, kind: src[3], width: width, owned: false, pointee: pointee}
+        else
+          raise bad, 'into contract form' unless src[0] == 'owned' && %w[shared exclusive addr].include?(src[2])
+          index = layouts.number(src[1])
+          arg = args[index]
+          raise refused, 'returned aliases require an addr, read or write source argument' unless arg && %w[addr read write].include?(arg[0])
+          raise refused, 'exclusive returned aliases require an addr or write source argument' if src[2] == 'exclusive' && arg[0] == 'read'
+          source = {arg: index, offset: 0, kind: src[2], width: (arg[1] == 'void' ? 0 : layouts.field_type(arg[1], [])[:size]), owned: true}
+        end
+        raise refused, 'into effects take their source from another argument' if source[:arg] == dest
+        {arg: dest, offset: offset, source: source}
+      end
+      # (uses K OFF): the callee uses the pointer held at byte OFF of argument K, a read, write or advance argument (an
+      # iterator comparison compares it), so it must not point into ended storage or through an ended loan.
+      uses = uses_forms.map do |form|
+        raise bad, 'uses contract form' unless form.length == 3
+        loaded_source.call(form)
+      end
+      # (held K OFF MODE): the object a reference member of argument K refers to is read or written. The checker
+      # matches OFF against the member marks of its layouts; here the form and its argument are validated.
+      raise refused, 'variadic calls cannot reach reference members' if variadic && !held_forms.empty?
+      held_forms.each do |form|
+        raise bad, 'held contract form' unless form.length == 4 && %w[read write].include?(form[3])
+        layouts.number(form[2])
+        arg = args[layouts.number(form[1])]
+        raise refused, 'held effects require a read or write argument (or a by-value one)' unless arg && %w[read write byval].include?(arg[0])
+      end
+      # Sources in one argument must be disjoint ranges: a call takes a loan of each.
+      taken = (alias_result || []) + into.map { |t| t[:source] }
+      taken.each_with_index do |s, i|
+        taken.drop(i + 1).each do |t|
+          if s[:arg] == t[:arg] && s[:offset] < t[:offset] + t[:width] && t[:offset] < s[:offset] + s[:width]
+            raise refused, 'returned alias sources overlap'
           end
         end
-      elsif result.is_a?(Array)
-        raise refused, 'call effects support only void or scalar results'
       end
       @entries[name] = {result: result, args: args, alias: alias_result}
     end
@@ -3616,6 +3832,8 @@ def emit_function(mod, f)
       weak = true
     elsif h == "unchecked"
       # (unchecked): [[nfcxx::unchecked]], an opt-out of the borrow checker; no code
+    elsif h == "system"
+      # (system): declared in a system header, which the borrow checker reads; no code
     elsif h == "always-inline"
       # (always-inline): a hint for the inliner of the SSA route; nothing here
     elsif h == "section"
@@ -4048,7 +4266,7 @@ def emit_module(text, do_prune = true, ld_trap = false)
     elsif h == "alias"
       name, target, kind, weak = alias_parts(f)
       mod.out << "#{ALIAS_MARK}#{kind} #{qsym(name)} #{qsym(target)}#{weak ? " weak" : ""}"
-    elsif h != "global" && h != "data" && h != "abi-type" && h != "declare" && h != "x87-thunk" && h != "borrow-layout" && h != "call-effects" &&
+    elsif h != "global" && h != "data" && h != "abi-type" && h != "declare" && h != "x87-thunk" && h != "borrow-layout" && h != "borrow-external" && h != "borrow-held" && h != "call-effects" &&
           h != "producer" &&   # which front end made the IR (docs/notes/pathb-stage2.md, section 1); no code
           h != "sycl-kernel-attr"   # a SYCL kernel's attributes, for the SPIR-V emitter
       raise Refused, "top-level form (#{h || "None"} ...)"

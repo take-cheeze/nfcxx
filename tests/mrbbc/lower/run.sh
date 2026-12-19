@@ -43,7 +43,7 @@
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
 # value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, ary_splice, format_more,
-# float_to_s, module_function_mode, def_table_runs, builtins_qbe, sym_block_more, struct_inspect, pack_hex, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
+# float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, respond_b, allocate_class, global_variables_defined, setmcnst_colon3, respond_object_methods, object_inspect_default, remove_const_value, visibility_method_defined, cmp_float_array, range_string, range_generic, module_eval_any_receiver, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 # (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
 # regex_block_forms is CRuby's run, whose $+ is the last group that matched; the pinned mruby has no Integer#[] and no
@@ -69,7 +69,7 @@
 # stop_iteration_bare and rescue_ensure_reraise are CRuby's result: the pinned mruby turns a bare raise in a rescue into
 # RuntimeError. class_body_defined is CRuby's value: the pinned mruby's parser has no defined? of a constant.
 # def_table_rows_changed is CRuby's run (the pinned mruby has no mruby-metaprog or mruby-method).
-# private_constant, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
+# private_constant, const_rom_chain, const_rom_objects, const_rom_strings, scoped_const_cache and rterr/private_constant_* are CRuby's run and errors (the pinned mruby has no private_constant);
 # rterr/sclass_protected_call is the runtime's NoMethodError in mruby's wording (the pinned mruby does not check the
 # visibility of a singleton method).
 # sdef_send_cache is CRuby's run (the pinned mruby has no singleton_class).
@@ -221,7 +221,11 @@ LOWER_FLAGS=${MRBBC_LOWER_FLAGS:-}
 # a counting runtime (the verifier, or MRBBC_RC) counts the register copies too (bc2cpp's backend.rb passes the same flag
 # for RT_CFLAGS naming it)
 RC_COUNTS=
-case " $RT_CFLAGS " in *MRBBC_RC_VERIFY* | *-DMRBBC_RC=1*) RC_COUNTS=--rc-counts LOWER_FLAGS="$LOWER_FLAGS --rc-counts" ;; esac
+# (MRBBC_RC_DEFERRED: frames hold no counts, so only the heap stores of the lowered code count)
+case " $RT_CFLAGS " in
+  *-DMRBBC_RC_DEFERRED=1*) RC_COUNTS=--rc-heap-counts LOWER_FLAGS="$LOWER_FLAGS --rc-heap-counts" ;;
+  *MRBBC_RC_VERIFY* | *-DMRBBC_RC=1*) RC_COUNTS=--rc-counts LOWER_FLAGS="$LOWER_FLAGS --rc-counts" ;;
+esac
 TFLAGS=${ARM_ARCH:-}
 LFLAGS=
 [ "$TARGET" = armhf ] && LFLAGS=-static
@@ -298,6 +302,8 @@ build() {
   [ -s "$work/$base.rite" ] || mrbc -o "$work/$base.rite" "$rb" > /dev/null 2>&1 || { echo "mrbc refused the program"; return 1; }
   local flags=$LOWER_FLAGS
   [ -f "${rb%.rb}.flags" ] && flags="$flags $(cat "${rb%.rb}.flags")"
+  # a moving collector (MRBBC_GC_MMTK) keeps no global that holds an object: the constant slots and closed constants are left out
+  case "$RT_CFLAGS" in *MRBBC_GC_MMTK=1*) flags=$(printf '%s\n' "$flags" | sed -E 's/--(static-const|closed-consts)( |$)//g; s/--(static-const-only|closed-native|closed-host)=[^ ]*//g') ;; esac
   # shellcheck disable=SC2086
   "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
@@ -485,7 +491,7 @@ if [ -n "$mrbc_batch" ]; then
       *) base=$(basename "$rb" .rb) ;;
     esac
     [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
+  [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
     printf '%s\t%s\n' "$rb" "$work/$base.rite" >> "$work/mrbc_batch.list"
   done
   batch_pids=()
@@ -504,7 +510,7 @@ val_res=()
 for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef"; do
   base=$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
+  [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_val_$n
   val_res+=("$res")
   n=$((n + 1))
@@ -518,7 +524,7 @@ rterr_res=()
 for rb in "$dir"/rterr/*.rb; do
   base=rterr_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
+  [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_rterr_$nr
   rterr_res+=("$res")
   nr=$((nr + 1))
@@ -532,7 +538,7 @@ err_res=()
 for rb in "$dir"/err/*.rb; do
   base=err_$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
-  [ "$TARGET" = cortex-m4 ] && [ -f "${rb%.rb}.regexp" ] && continue
+  [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
   res=$work/res_err_$ne
   err_res+=("$res")
   ne=$((ne + 1))
@@ -566,11 +572,16 @@ if [ -z "$small" ] || [ -z "$big" ] || [ "$small" -eq 0 ] || [ $((big * 10 / sma
 fi
 
 # --sym-ids: the name calls take indexes into mrbbc_symtab (no name's address), the most used name is index 0, and
-# mrb_irep_0 hands the table over first, with its count and its name-sorted index (the ROM symbols). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
+# mrb_irep_0 hands the table over first, with its count and its name-sorted index (the ROM symbols). A class's layout is
+# the indexes of its names (mrbbc_ivl_static_k); with --ivar-slot-hints a method's own ivar names its slot there too
+# (mrbbc_getiv_s: @b is slot 1). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
 if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
   if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 0))' "$work/symids.ir" ||
+    ! grep -q '&"mrbbc_ivl_static_k" %[0-9]* @"mrbbc_ivl0" (const long 2))' "$work/symids.ir" ||
+    ! "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/symids.rite" |
+      grep -q '&"mrbbc_getiv_s" %[0-9]* %[0-9]* (const int 0) (const int 1))' ||
     ! grep -q '&"mrbbc_sym_i" %[0-9]* (const int [0-9]*))' "$work/symids.ir" ||
     grep -q '&"mrbbc_\(getiv\|setiv\|sym\)" ' "$work/symids.ir" ||
     ! sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1 |
@@ -584,12 +595,12 @@ else
   fail=1
 fi
 
-if mrbc -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
+if "$MRBC" -o "$work/direct_self.rite" "$dir/direct_self_definition.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
     "$work/direct_self.rite" > "$work/direct_self.ir" &&
   awk '/^\(function / { body = ($2 ~ /^"mrb_k[0-9]+"/) }
        body && /call void &"mrb_m[0-9]+"/ { direct++ }
-       body && /call int &"mrbbc_find_and_call_nb"/ { indirect++ }
+       body && /call int &"mrbbc_find_and_call_nb4?"/ { indirect++ }
        END { exit !(direct == 2 && indirect == 1) }' "$work/direct_self.ir"; then
   :
 else
@@ -597,10 +608,40 @@ else
   fail=1
 fi
 
+# A call of a program method without keywords or a splat passes its registers (R[a] .. R[a+n]) as the argument vector:
+# the receiver's operand is the vector's.
+printf 'class C\n  def f(a, b) = a + b\nend\ndef g(c) = c.f(1, 2)\ng(C.new)\n' > "$work/argv_reg.rb"
+if "$MRBC" -o "$work/argv_reg.rite" "$work/argv_reg.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argv_reg.rite" > "$work/argv_reg.ir" &&
+  awk '/call int &"mrbbc_find_and_call_nb4"/ { n++; same++; next } /call int &"mrbbc_find_and_call_nb"/ && / %[0-9]+ %[0-9]+ (@|\(const int)/ { n++; if (match($0, / %[0-9]+ %[0-9]+ (@|\(const int)/)) { split(substr($0, RSTART + 1, RLENGTH - 2), o, " "); if (o[1] == o[2]) same++ } }
+       END { exit !(n >= 1 && same == n) }' "$work/argv_reg.ir"; then
+  :
+else
+  echo "FAIL argv in registers: expected each send to pass its receiver's register as the argument vector"
+  fail=1
+fi
+
+# A send of a name that is a program method and a builtin takes the pending exit from its result (NB_FOUND: -1 when no
+# method is found, else the unwind flag), with no call of mrbbc_unwinding after it.
+printf 'class C\n  def size = 1\nend\ndef f(x) = x.size\n[f(C.new), f([1, 2])]\n' > "$work/nb_found.rb"
+if "$MRBC" -o "$work/nb_found.rite" "$work/nb_found.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/nb_found.rite" > "$work/nb_found.ir" &&
+  awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
+       body && /call int &"mrbbc_find_and_call_nb4?" \(const long [0-9]+\)/ {
+         m = $0; sub(/.*\(const long /, "", m); sub(/\).*/, "", m); if (int(m / 1024) % 2 == 1 && int(m / 4096) % 2 == 1) found++ }
+       body && /call bool &"mrbbc_unwinding"/ { checks++ }
+       END { exit !(found >= 1 && checks == 0) }' "$work/nb_found.ir"; then
+  :
+else
+  echo "FAIL nb found: expected the send's result to carry the pending exit, with no mrbbc_unwinding call after it"
+  fail=1
+fi
+
 # A self send whose name is one of two literals on every path binds each name's direct call (the
-# static_names_branch program); the method with a parameter name keeps its lookup.
+# static_names_branch program); the method with a parameter name keeps its lookup. --no-inline-calls: CALL_INLINE would
+# lower the straight-line callees as their bodies, with no call left to count (also in the direct flag check below).
 if mrbc -o "$work/static_names.rite" "$dir/static_names_branch.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch \
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-inline-calls \
     "$work/static_names.rite" > "$work/static_names.ir" &&
   awk '/^\(function / { fn = $2 }
        fn ~ /^"mrb_[mk][0-9]+"/ && /call void &"mrb_m[0-9]+"/ { direct[fn]++ }
@@ -615,6 +656,63 @@ if mrbc -o "$work/static_names.rite" "$dir/static_names_branch.rb" > /dev/null 2
   :
 else
   echo "FAIL static names: expected the two-literal send bound to two direct calls and the parameter send to keep its lookup"
+  fail=1
+fi
+
+# A method's stack frame that mrbbc_method_enter_bind binds follows its record in the slot "gcf": the prologue calls
+# mrbbc_method_enter_bind4 with four arguments, and the function has no slot "frame".
+printf 'def f(a, b = 2) = a + b\n[f(1), f(1, 3)]\n' > "$work/enter4.rb"
+if "$MRBC" -o "$work/enter4.rite" "$work/enter4.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/enter4.rite" > "$work/enter4.ir" &&
+  awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
+       body && /call long &"mrbbc_method_enter_bind4" \$"gcf" %1 %[0-9]+ \(const long/ { four++ }
+       body && /mrbbc_method_enter_bind"|\(slot "frame"/ { old++ }
+       END { exit !(four >= 1 && old == 0) }' "$work/enter4.ir"; then
+  :
+else
+  echo "FAIL enter bind4: expected the method's frame in its record's slot and a four-argument mrbbc_method_enter_bind4"
+  fail=1
+fi
+
+# A method's function takes the count and the keyword flag in one word (argc << 2 | kw): its fourth and last parameter, and
+# a direct call passes the two as one constant.
+printf 'class C\n  def f(a, b = 2) = a + b\n  def g = f(1) + f(1, 3)\nend\nC.new.g\n' > "$work/argckw.rb"
+if "$MRBC" -o "$work/argckw.rite" "$work/argckw.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/argckw.rite" > "$work/argckw.ir" &&
+  awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(param %5 \"argc_kw\" long))") && !index($0, "\"kw\"")) packed++ }
+       /call void &"mrb_m[0-9]+" %[0-9]+ %[0-9]+ %[0-9]+ \(const long (4|9|8|12)\)\)/ { direct++ }
+       /call void &"mrb_m[0-9]+" [^()]* \(const long [0-9]+\) \(const long [0-9]+\)\)/ { unpacked++ }
+       END { exit !(fns >= 1 && packed == fns && direct >= 1 && unpacked == 0) }' "$work/argckw.ir"; then
+  :
+else
+  echo "FAIL argc kw: expected the methods to take argc << 2 | kw as one parameter and the calls to pass one word"
+  fail=1
+fi
+
+# A method's function returns the unwind flag, and a direct call tests it: no call of mrbbc_unwinding follows one.
+printf 'class C\n  def f(x) = x + 1\n  def g(x) = f(x) * 2\nend\nC.new.g(1)\n' > "$work/dflag.rb"
+if "$MRBC" -o "$work/dflag.rite" "$work/dflag.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-rt-direct --no-inline-calls "$work/dflag.rite" > "$work/dflag.ir" &&
+  awk '/^\(function "mrb_m[0-9]+"/ { fns++; if (index($0, "(ret int)")) ints++; direct_fn = 0 }
+       /^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
+       body && /call int &"mrb_m[0-9]+"/ { direct++ }
+       body && /call bool &"mrbbc_unwinding"/ { checks++ }
+       END { exit !(fns >= 2 && ints == fns && direct >= 1 && checks == 0) }' "$work/dflag.ir"; then
+  :
+else
+  echo "FAIL direct flag: expected the methods to return the unwind flag and the direct call to test it"
+  fail=1
+fi
+
+# --sym-ids: a def table's rows name their methods by symbol-table index (the info's two more bytes), with no table of
+# name addresses (mrbbc_defn): the static run (DEF_ROM) has no names table.
+printf 'class C\n  def a = 1\n  def b = 2\nend\nC.new.a + C.new.b\n' > "$work/defidx.rb"
+if "$MRBC" -o "$work/defidx.rite" "$work/defidx.rb" > /dev/null 2>&1 &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/defidx.rite" > "$work/defidx.ir" &&
+  ! grep -q '"mrbbc_defn"' "$work/defidx.ir" && grep -q '"mrbbc_drom[0-9]*" .* (scalar [0-9]* (ptr char) (null)) (addr [0-9]* (ptr char) @"mrbbc_defi"' "$work/defidx.ir"; then
+  :
+else
+  echo "FAIL def index: expected the def rows to name their methods by symbol-table index under --sym-ids"
   fail=1
 fi
 

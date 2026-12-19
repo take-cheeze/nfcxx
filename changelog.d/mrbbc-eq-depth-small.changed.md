@@ -1,0 +1,1 @@
+- mrbbc: on a bare-metal target the recursive `==`/`eql?` check records 32 nested pairs instead of 256 (3 KB less .bss).

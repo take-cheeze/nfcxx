@@ -16,6 +16,8 @@
 | `cuda-rewrite (host copy): F.cu`, `cuda-rewrite (device unit): F.cu` | cuda | the rewriter's two passes over a `.cu` input |
 | `pathb-dump --ir (device front end): F.cu`, `pathb-ptx-emit --emit: F.cu (N groups)`, `ptxas: F.cu` | cuda | the device image: EDG to IR, IR to PTX modules, PTX to cubins (none on a device cache hit, see `docs/notes/cxx-driver.md`) |
 | `pathb-ptx-emit --embed: F.cu` | cuda | the registration tail of the host copy |
+| `pathb`, `pathb (cached compile)`, `gcc` | pathb, gcc | the backend's whole route, one span around the per-unit spans below |
+| `Path B: <file>` (or `Path B (N TUs)` when it compiles in parallel), `link` | pathb | each Path B translation unit and the link |
 
 EDG's front end is not timed on its own when compiling. Its time is inside the `eccp` span together
 with the C compile and link, and the gcc backend's C compile is also inside that span. The QBE steps
@@ -44,6 +46,8 @@ them; the `--trace` JSON does not. `BC2CPP_PROFILE_TIMINGS=1` still prints its o
 - Clock: `date +%s%N` (GNU date). This works on Linux only; on macOS the times would be wrong.
 - Each span starts a `date` process, so tracing adds about 1 ms per span.
 - Failed steps record no span. The `nfcxx` span is still written, because the driver records it on exit.
+- A span left after the last step of a plan (the `link` span after its RUN) is recorded too: the runner replays the
+  trailing trace steps once the plan ends.
 
 ## Test
 

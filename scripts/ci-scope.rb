@@ -21,16 +21,16 @@ module CiScope
     tests/realworld/|\.github/actions/|
     tests/(?:pathb/|pathb-|vectorize/|wasm/|sycl/|mruby/|cases/|cpp-features/|ehshim/|safeptr/|nfcc/)|nfcc\z|
     tools/pathb-spirv-emit/|nfcxx\z|\.github/workflows/ci\.yml\z|\.github/ci-test-matrix\.yml\z)}nx
-  FULL_JOBS = %w[test arm-test macos-suites].freeze
+  FULL_JOBS = %w[test arm-test macos-suites borrowck-gate].freeze
   PATHB_JOBS = %w[pathb-test].freeze
   # The bc2cpp jobs of ci.yml: required whenever bc2cpp_changed is true (or on a manual run).
-  BC2CPP_JOBS = %w[mrbc-rb mrbbc-worlds mrbc-snapshot checks nfcxx-clang-parity].freeze
+  BC2CPP_JOBS = %w[mrbc-rb mrbbc-worlds mrbc-snapshot].freeze
   # The mrbbc suites of ci.yml (tests/mrbbc): required whenever mrbbc-changes reports a change to their paths (or on a manual run).
   MRBBC_JOBS = %w[mrbbc].freeze
   # The OCaml front end's suite of ci.yml (tests/ocamlbc): required whenever its filter reports a change (or on a manual run).
   OCAMLBC_JOBS = %w[ocamlbc].freeze
   # The bc2cpp self build: selected like BC2CPP_JOBS, except that a manual run starts it only with its self_aot input.
-  SELF_AOT_JOB = 'self-aot'
+  SELF_AOT_JOB = 'bc2cpp-self-aot'
 
   # The entries of the `test` job's matrix (ci.yml), one job each. An entry with `gcc_only: true` runs the gcc backend only, which
   # is for pushes to main (GCC_BACKEND in ci.yml): without gcc it is left out, so that leg never starts. The flag itself is not

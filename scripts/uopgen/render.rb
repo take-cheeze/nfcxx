@@ -11,6 +11,8 @@
 # Every program computes what the interpreter computes, bit for bit (docs/notes/uop.md, "C rendering"; docs/notes/uop-kernel-script.md).
 require_relative "graph"
 require_relative "targets/hvx"
+require_relative "mlgo"
+require_relative "hexagon_schedule"
 
 module UopGen
   K_ALIGN = 16
@@ -144,8 +146,20 @@ module UopGen
     attr_reader :source, :kernels, :vector_kernels, :tiled_kernels, :kernel_names, :temporaries, :arena_bytes
 
     def initialize(graph, target: "host", tile: 1, vector: true, prefetch: false, dma: false, udma: false, vtcm: nil,
-                   auto: false, vtcm_chunk: STAGE_CHUNK)
+                   auto: false, vtcm_chunk: STAGE_CHUNK, fusion: MLGO::Materialize, canon_nan: nil, schedule: nil)
       @g = graph
+      # --fusion-policy (mlgo.rb): decides, for a node with several uses, whether it is stored or recomputed in each consumer
+      raise RenderError, "the fusion policy applies to the host target only" if fusion != MLGO::Materialize && target != "host"
+      @fusion = fusion
+      # schedule (hexagon_schedule.rb): a policy that picks, for each kernel that can run in vectors, tile / l2fetch / copies / scalar
+      raise RenderError, "the schedule policy applies to the hexagon target only" if schedule && target != "hexagon"
+      @schedule = schedule
+      @sched_dma = false
+      # canon_nan: every float operation returns the one NaN 0x7fc00000 for a NaN, so the bits of a NaN do not depend on which operand
+      # the compiler adds first or on whether an expression is computed once and stored or again in each consumer; on by default with
+      # a fusion policy other than the default, which recomputes expressions (docs/notes/uop-mlgo.md)
+      @canon = canon_nan.nil? ? fusion != MLGO::Materialize : canon_nan
+      raise RenderError, "canonical NaNs apply to the host target only" if @canon && target != "host"
       # --auto: per kernel, the copies (--overlap=dma) for a reduction, l2fetch (--prefetch) for the rest; operands staged as --vtcm
       @auto = auto && target == "hexagon"
       vtcm ||= STAGE_MIN if @auto
@@ -281,7 +295,15 @@ module UopGen
       "((#{t})(#{a}))"
     end
 
+    CNAN_OPS = %w[CONST VAR WHERE].freeze
+
     def elem_op(n, idx, g)
+      e = elem_op0(n, idx, g)
+      return e unless @canon && UopGen.float?(n.dtype) && !CNAN_OPS.include?(n.op) && !MOVEMENT.include?(n.op)
+      "nfc_cnan_#{SFX[n.dtype]}(#{e})"
+    end
+
+    def elem_op0(n, idx, g)
       dt = n.dtype
       op = n.op
       t = CTYPE[dt]
@@ -465,7 +487,9 @@ module UopGen
       end
       g.stmts.each { |s| emit(d2, s) }
       emit(d2, "#{t} v = #{v};")
-      emit(d2, "if (first) { acc = v; first = 0; } else acc = #{UopGen.alu2(n.op == "REDUCE_SUM" ? "ADD" : "MAX", n.dtype, "acc", "v")};")
+      step = UopGen.alu2(n.op == "REDUCE_SUM" ? "ADD" : "MAX", n.dtype, "acc", "v")
+      step = "nfc_cnan_#{SFX[n.dtype]}(#{step})" if @canon && UopGen.float?(n.dtype)
+      emit(d2, "if (first) { acc = v; first = 0; } else acc = #{step};")
       loops.each do
         d2 -= 1
         emit(d2, "}")
@@ -933,7 +957,49 @@ module UopGen
       @kernels += 1
     end
 
+    # With a schedule policy: the kernel's decision (if it can run in vectors), then the kernel with that action's settings.
     def kernel(n, out)
+      return kernel_with(n, out) unless @schedule && @vector
+      d = schedule_decision(n, out)
+      return kernel_with(n, out) unless d
+      a = @schedule.act(HexSchedule::SCHEDULE, d)
+      st = HexSchedule.settings(a, d)
+      keep = [@tile, @vector, @prefetch, @dma, @vtcm_min, @auto]
+      @tile, @vector, @prefetch, @dma, @vtcm_min, @auto = st[:tile], st[:vector], st[:prefetch], st[:dma], nil, false
+      @sched_dma ||= st[:dma]
+      kernel_with(n, out)
+      @tile, @vector, @prefetch, @dma, @vtcm_min, @auto = keep
+    end
+
+    # nil when the kernel has no choice (it is scalar, or an int8 matmul, or a loop nest with no vector form)
+    def schedule_decision(n, out)
+      shape = n.shape
+      r = shape.size
+      return nil unless r.positive? && n.dtype == "int32"
+      l = r - 1
+      return nil unless shape[l] >= K_LANES && !(REDUCE.include?(n.op) && n.arg.include?(l))
+      idx = shape.each_with_index.map { |d, k| d == 1 ? "0" : "i#{k}" }
+      return nil if vrmpy_plan(n, idx, l)
+      vidx = idx.dup
+      vidx[l] = "j"
+      @cur = @kernels
+      @loads = []
+      begin
+        vector_body(n, out, vidx, 0)
+      rescue NoVector
+        return nil
+      end
+      loads = @loads.size
+      m = (0...l).select { |k| shape[k] > 1 }.max || -1
+      rlen = REDUCE.include?(n.op) ? n.arg.reduce(1) { |acc, a| acc * n.src[0].shape[a] } : 1
+      outer = (0...l).reduce(1) { |acc, k| acc * shape[k] }
+      HexSchedule::Decision.new(REDUCE.include?(n.op), UopGen.numel(shape), shape[l], outer, rlen, loads,
+                                REDUCE.include?(n.op) && m >= 0 && shape[m] >= 2)
+    ensure
+      @loads = nil
+    end
+
+    def kernel_with(n, out)
       shape = n.shape
       r = shape.size
       @cur = @kernels
@@ -969,7 +1035,11 @@ module UopGen
       kname += " [hvx]" if vec
       kname += " [tile #{@tile}]" if tiled
       depth = 2
-      looped = (0...r).reject { |k| shape[k] == 1 || (vec && k == l) || (tiled && k == m) }
+      # A reduction on the host whose innermost output dimension is long: the reduction loops go outside it, so that the loop over that
+      # dimension accumulates a row of outputs at once (nfcuop_cgen.cpp, kernel(): the same text). Each element sees the same terms in
+      # the same order, starting from the first, so the values are the plain loop's bit for bit.
+      inter = !@hex && !vec && REDUCE.include?(n.op) && r.positive? && shape[l] >= 8 && !reduce_index(n, idx, n.src[0].shape)[1].empty?
+      looped = (0...r).reject { |k| shape[k] == 1 || (vec && k == l) || (tiled && k == m) || (inter && k == l) }
       pre = inner = []
       dma = {}
       stage = {}
@@ -1077,6 +1147,29 @@ module UopGen
         emit(depth, "for (; #{im} < #{shape[m]}; #{im}++) {")   # the rows left over
         vector_loop(n, out, idx, depth + 1)
         emit(depth, "}")
+      elsif inter
+        src = n.src[0]
+        sidx, rl = reduce_index(n, idx, src.shape)
+        g = kgen
+        v = elem(src, sidx, g)
+        slot = "#{out}[#{UopGen.flat(idx, shape)}]"
+        d2 = depth
+        rl.each do |ax|
+          emit(d2, "for (#{@ix} r#{ax} = 0; r#{ax} < #{src.shape[ax]}; r#{ax}++) {")
+          d2 += 1
+        end
+        add = UopGen.alu2(n.op == "REDUCE_SUM" ? "ADD" : "MAX", n.dtype, slot, "v")
+        add = "nfc_cnan_#{SFX[n.dtype]}(#{add})" if @canon && UopGen.float?(n.dtype)
+        [[true, "if (#{rl.map { |ax| "r#{ax} == 0" }.join(" && ")}) {", "v"], [false, "} else {", add]].each do |_, head, rhs|
+          emit(d2, head)
+          emit(d2 + 1, "for (#{@ix} #{idx[l]} = 0; #{idx[l]} < #{shape[l]}; #{idx[l]}++) {")
+          g.stmts.each { |st| emit(d2 + 2, st) }
+          emit(d2 + 2, "#{CTYPE[n.dtype]} v = #{v};")
+          emit(d2 + 2, "#{slot} = #{rhs};")
+          emit(d2 + 1, "}")
+        end
+        emit(d2, "}")
+        rl.size.times { emit(d2 -= 1, "}") }
       elsif vec
         @vector_kernels += 1
         vector_loop(n, out, idx, depth)
@@ -1099,33 +1192,20 @@ module UopGen
       @aligned = nil
     end
 
-    def cheap?(n)
-      return true if n.op == "CONST" || n.op == "VAR"
-      return @real[n.src[0]] || cheap?(n.src[0]) if MOVEMENT.include?(n.op)
-      false
-    end
+    def cheap?(n) = MLGO.cheap?(n, @real)
 
     def run
       order = @g.nodes
       roots = @g.roots
       raise RenderError, "render_c: no outputs" if roots.empty?
-      uses = Hash.new(0).compare_by_identity
-      order.each { |u| u.src.each { |s| uses[s] += 1 } }
-      roots.each { |r| uses[r] += 1 }
       if @hex
         order.each do |u|
           raise RenderError, "render_hexagon: [#{u.shape.join(",")}] has more than 2^31 - 1 elements" if UopGen.numel(u.shape) > 2**31 - 1
         end
       end
-      is_root = roots.to_h { |r| [r, true] }.compare_by_identity
       # what is stored in a buffer: an output, a reduction, or a node used twice that is more than an index change of a stored one
-      order.each do |u|
-        if u.op == "CONST" || u.op == "VAR"
-          @real[u] = true if is_root[u]   # an output that is a leaf is copied into its output buffer
-          next
-        end
-        @real[u] = true if is_root[u] || REDUCE.include?(u.op) || (uses[u] > 1 && !cheap?(u))
-      end
+      # (the last is the fusion policy's decision: MLGO.plan, which stores every such node by default)
+      MLGO.plan(@g, @fusion).real.each { |u, stored| @real[u] = true if stored }
       # buffers: outputs first (a repeated root is a copy of its first occurrence), then temporaries
       out_slot = {}.compare_by_identity
       dup = []
@@ -1146,7 +1226,7 @@ module UopGen
       end
       # placement: each intermediate is live from the kernel that writes it to the last that reads it, and shares the one arena
       # (at 128 bytes with --overlap=dma, so an intermediate starts aligned for its aligned loads: aligned_loads)
-      align = @dma ? 128 : K_ALIGN
+      align = @dma || @sched_dma ? 128 : K_ALIGN
       tensors = temps.each_with_index.map do |u, t|
         size = (UopGen.numel(u.shape) * BYTES[u.dtype] + align - 1) / align * align
         start = @defs[u]
@@ -1187,6 +1267,7 @@ module UopGen
         src << "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n\n"
       end
       src << HELPERS.chomp
+      src << CNAN_HELPERS if @canon
       src << I8_HELPERS if order.any? { |u| u.dtype == "int8" }   # only in programs with an int8 node, so the others are unchanged
       src << "\n"
       src << "int nfcuop_run(const void* const* in, void* const* out) {\n  int rc = 0;\n"
@@ -1222,6 +1303,11 @@ module UopGen
     static inline int8_t nfc_shr_i8(int8_t a, int8_t c) { return (c < 0 || c >= 8) ? (a < 0 ? -1 : 0) : (int8_t)(a >> c); }
     static inline int8_t nfc_wrap8(int64_t v) { return (int8_t)(uint8_t)(uint64_t)v; }
     static inline int8_t nfc_f2i8(double v) { if (v != v) return 0; if (v >= 127.0) return 127; if (v <= -128.0) return -128; return (int8_t)v; }
+  C
+
+  CNAN_HELPERS = <<~'C'
+    static inline float nfc_cnan_f32(float v) { return v != v ? __builtin_nanf("") : v; }
+    static inline double nfc_cnan_f64(double v) { return v != v ? __builtin_nan("") : v; }
   C
 
   HELPERS = <<~'C' + "\n"

@@ -170,10 +170,20 @@ module MonomirStd
   # pointer, so its bytes are described as one array: a call that initializes it defines them all.
   OPTION_TYPE = /\AZRG2cE9core0_0_06option6Option1g/
 
+  # mrustc v2 primitive codes for SCALARS only. Vec<&T> must retain its
+  # pointer field: the KEPT summaries store element loans there.
+  SCALAR_VEC = /\AZRG2cF10alloc0_0_03vec3Vec2gC[a-hnouvwx]G2c_A5alloc6Global0g\z/
+
   def self.layout(name, types)
     return fat_layout(name, types) if name.start_with?('&')
     return option_ref_layout(name, types) if name.match?(OPTION_TYPE) && option_ref_layout(name, types)
     t = types[name]
+    # These summaries model the scalar in its owner's bytes. Exposing the
+    # allocator pointer here would make a deep read follow an untracked
+    # heap pointer instead of checking the loan on the owner.
+    if t && (box_scalar(name, types) || name.match?(SCALAR_VEC))
+      return "(borrow-layout (struct #{name.inspect}) #{t[:size]} #{t[:align]} (field \"bytes\" 0 (array #{t[:size]} unsigned_char)))"
+    end
     return nil unless name.match?(OPTION_TYPE) && t && t[:tag] && t[:size] > 0 && t[:size] % t[:align] == 0
     plain = ->(ty) { ty == '()' || SCALARS.include?(ty) }
     ok = t[:fields].all? do |f|
@@ -324,7 +334,7 @@ module MonomirStd
       params.each_with_index do |t, i|
         t = t.strip
         case effects[i]
-        when :read, :write
+        when :read, :write, :addr
           return nil unless t =~ /\A&(mut |move )?(.+)\z/
           pointee = rust_type_to_pathb($2, types)
           return nil unless pointee.start_with?('(struct ') && !pointee.start_with?('(struct "&')
@@ -389,10 +399,11 @@ module MonomirStd
     [/\A<#{CELL}>::get_mut\z/, [:write], [:alias, 0, :exclusive]],
     [/\A<#{REFCELL}>::new\z/, [:value], :init],
     [/\A<#{REFCELL}>::replace\z/, [:write, :value], :scalar],
-    # A `&T` from a guard is modelled as a reference into the guard, with the loan of the guard that
-    # deref takes: the loan rustc gives it. The guard keeps the RefCell borrowed (GUARD_CALLS), so the
-    # reference cannot outlive either. Nothing writes through a `&T`, so the guard's bytes are only read.
+    # Scalar guard reborrows use the guard's first word as a proxy for T.
+    # An addr effect preserves the flag pointer while returning an exclusive
+    # alias. Writes through the alias affect only the proxy, never the flag.
     [/\A<core::cell::Ref<(?<t>\w+)> as core::ops::deref::Deref>::deref\z/, [:read], [:alias, 0, :shared]],
+    [/\A<core::cell::RefMut<(?<t>\w+)> as core::ops::deref::DerefMut>::deref_mut\z/, [:addr], [:alias, 0, :exclusive]],
     [/\A<core::cell::RefMut<(?<t>\w+)> as core::ops::deref::Deref>::deref\z/, [:read], [:alias, 0, :shared]]
   ].freeze
 
@@ -412,18 +423,12 @@ module MonomirStd
     t[:fields].any? { |f| holds_unsafe_cell?(f[:type], types, depth + 1) }
   end
 
-  # RefCell<T>::borrow and borrow_mut build a guard that keeps two references into the cell: to its value
-  # and to its borrow flag. As for fmt::Arguments, the call becomes the stores of those references into the
-  # guard, which the checker then tracks, so the guard keeps the RefCell borrowed while it is used. The flag
-  # update (the dynamic check) is a write of the flag through the shared reference. RefMut::deref_mut
-  # loads the value's reference back: a `&mut T` is written through, so it cannot point into the guard as
-  # the `&T` of deref does (CELL_SUMMARIES). It has the RefCell's loan, not one of the guard. The guard's
-  # drop glue reads and writes the flag through its reference, so a guard that outlives its RefCell is an
-  # error at its drop (E0597).
+  # Scalar guards use the first word as the deref summaries' scalar place.
+  # The second word keeps the loan on the cell alive through the last
+  # access to its borrow flag, including the update in drop glue.
   GUARD_CALLS = [
     [/\A<#{REFCELL}>::borrow\z/, :borrow],
     [/\A<#{REFCELL}>::borrow_mut\z/, :borrow_mut],
-    [/\A<core::cell::RefMut<(?<t>\w+)> as core::ops::deref::DerefMut>::deref_mut\z/, :deref],
     [/\A<core::cell::Ref<(?<t>\w+)>>::#drop_glue\z/, :drop_ref],
     [/\A<core::cell::RefMut<(?<t>\w+)>>::#drop_glue\z/, :drop_ref_mut]
   ].freeze
@@ -483,20 +488,13 @@ module MonomirStd
       flag = find_field(cell, /\AZRG2cE9core0_0_04cell4Cell1g/, types)
       fields = guard_fields(ret, types)
       return nil unless value && flag && fields
-      vt = rust_type_to_pathb(types[value[1]] && types[value[1]][:fields][0] ? types[value[1]][:fields][0][:type] : 'u8', types)
+      # Deref summaries alias offset zero. Reserve that word for the scalar.
+      return nil unless fields[0] == 0 && fields[1] >= 8
       fp = at.call(fields[2], args[0], flag[0])
       update_flag.call(fp, kind == :borrow ? 'wadd' : 'wsub')
-      vp = at.call("(ptr #{vt})", args[0], value[0])
-      out << "(store (ptr #{vt}) #{at.call("(ptr (ptr #{vt}))", dest, fields[0])} #{vp})"
+      out << "(store unsigned_long #{dest} (const unsigned_long 0))"
       out << "(store #{fields[2]} #{at.call("(ptr #{fields[2]})", dest, fields[1])} #{fp})"
       [out, regi, nil]
-    when :deref
-      return nil if dest || params.length != 1 || params[0].strip !~ /\A&(mut )?(.+)\z/
-      fields = guard_fields($2.strip, types)
-      return nil unless fields && ret.strip.start_with?('&')
-      rt = rust_type_to_pathb(ret, types)
-      result = reg.call(rt, "(load #{rt} #{at.call("(ptr #{rt})", args[0], fields[0])})")
-      [out, regi, result]
     when :drop_ref, :drop_ref_mut
       return nil unless params.length == 1 && params[0].strip =~ /\A&move (.+)\z/
       fields = guard_fields($1.strip, types)

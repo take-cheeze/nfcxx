@@ -1,0 +1,1 @@
+[[:switch, :variable, :map], [1, -2, 3, nil, true, false], {a: 1, b: 2, c: nil}, "static name", [], true, true, true, true, 2, 2, true, "STATIC NAME", 11, 1, ["switch", "variable", "map"], [:c, nil], "static name!", 3, :frozen_ary, :frozen_hash, :frozen_str, [1, 2, 3], [:switch, :variable, :map, :y], 4, "static name?"]

@@ -1,0 +1,176 @@
+# Rust compile and runtime measurements
+
+See the [Rust and Relax roadmap](rust-relax-roadmap.md) for the remaining gaps and proposed targets.
+
+The workload in `tests/mrustc/speed.rs` runs unchanged through nfcxx, rustc and
+[Makepad Relax](https://github.com/makepad/relax/tree/044548143c2c52f8a9b96765ab65a630052bb6fc).
+It checks a dependent integer recurrence, a repeated slice reduction, and a dependent
+floating-point recurrence. Each produces a checksum, including the exact bits of the final
+floating-point value. The runner rejects a mismatch on any pass.
+
+## Reproduce
+
+Build QBE and mrustc with the project setup scripts. Build Relax at the linked revision
+with `cargo build --release -p relax-runner --bin relax` in its checkout. Keep that checkout
+in place so Relax can find its library sources. Run from nfcxx with Python 3.
+
+```sh
+python3 tests/mrustc/compare-speed.py --relax /path/to/relax/target/release/relax \
+  --trials 5 --optimized
+```
+
+To include an older driver, add `--baseline /path/to/older/scripts/mrustc-monomir.sh`.
+Set `MRUSTC`, `MRUSTC_STD` and `NFCXX_QBE` to absolute paths to share the same tools across
+both checkouts. Leave `NFCXX_QBE` unset to compare each checkout's own QBE.
+`--optimized` passes `-O` to both mrustc drivers. Omit it to measure their default flags.
+On Linux x86-64 the driver prefers LLD when installed. Add `--linker bfd` to
+measure a separate row with GNU ld.bfd on systems that provide it.
+
+## Method
+
+Each trial rotates tool order and creates a fresh package and cache per tool. All times
+are wall-clock milliseconds. Compiler builds, standard library builds and checkout time
+are excluded. The OS file cache is left alone.
+
+- **Compile** covers the initial native compile and link. Relax compiles lazily, so it has
+  no separate native build time in this test.
+- **Ready** measures invocation through the first flushed line of the program, including
+  any compile and link. **Repeat** measures another invocation in the same directory.
+  **Edit** changes the integer seed and invokes the tool again. Every invocation starts a
+  new process. This does not measure live patching into an existing Relax process.
+- **Kernels** use Rust's monotonic clock inside the program. Each sample takes the median
+  of the last three of seven passes on the repeat invocation. Allocation, startup and
+  printing are outside the timed loops. The reported result is the median across trials.
+- Rustc uses `--edition 2021 -O` directly and recompiles every time. The nfcxx driver uses
+  its local object cache and always relinks. Relax uses `run --quiet` with its normal cache.
+  These are development workflows with different checking and optimization behavior.
+  The nfcxx driver does not invoke the separate borrow checker.
+
+## What changed
+
+A bytewise zero-fill takes the address of a scalar local and prevents Path B from promoting
+it to an SSA value. Typed zero stores preserve initialization and allow promotion. For integer
+ranges and slices of primitive numbers, the translator recognizes an iterator step followed
+by a switch on its Option. It compares the cursor with the end, advances on success, and
+stores the payload at the offset in the MIR layout. Other iterator types and uses that need
+the whole Option keep the original call. Borrow checking uses the original MIR.
+
+The cache can use OpenSSL's SHA-256 implementation when available. The Rust driver also
+accepts `NFCXX_LD=lld` to change the linker without invalidating the object cache.
+
+## Results
+
+Five trials on Linux x86-64, AMD Ryzen AI Max+ 395, with rustc 1.99.0, Relax
+`044548143` built in release mode, and LLD 21.1.8. The baseline is nfcxx `136f508bc`.
+Both nfcxx drivers used the same mrustc 1.90-targeting compiler, crate files and QBE.
+The machine was shared and CPU load varied substantially. These numbers are specific
+to this workload. All checksums matched rustc, including after the seed edit.
+
+| Median ms | Compile | Ready | Repeat | Edit | Integer | Slice | Float |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| nfcxx before | 3107 | 3108 | 538 | 3213 | 14.98 | 30.42 | 15.29 |
+| nfcxx | 3520 | 3522 | 561 | 3785 | 9.93 | 4.09 | 7.96 |
+| nfcxx with LLD | 2533 | 2536 | 246 | 3134 | 9.35 | 3.37 | 7.41 |
+| Relax | — | 787 | 61 | 165 | 9.63 | 1.98 | 5.56 |
+| rustc -O | 120 | 121 | 120 | 128 | 8.72 | 0.65 | 5.22 |
+
+With the same linker, the slice reduction took about one seventh of its former time and
+the floating-point recurrence about half. Default build medians increased. Cold nfcxx builds
+ranged from 2.9 to 3.9 seconds, compared with 2.1 to 4.2 seconds before. The run does not
+establish a default compile-time improvement. Changing only the linker should have little
+effect on kernel times, so treat the spread between the two current nfcxx rows as noise.
+
+The clearest build improvement was on repeated links with LLD. Relax still reached the
+first line much sooner after edits. The native driver reloads and binds the standard library
+on each cache miss. Those phases and reuse across source edits are the next compile-time
+targets. The remaining slice gap makes vectorization worth testing separately.
+
+## Function reuse after edits
+
+A separate five-trial run used the default linker and commit `b6350ba50` as the
+`--baseline` above. Use these rows together since host load differed from the
+earlier run. Times are median milliseconds to first output.
+
+| Driver | Ready | Repeat | Edit |
+| --- | ---: | ---: | ---: |
+| Object cache only | 2051 | 256 | 2066 |
+| Object and function caches | 2089 | 313 | 1936 |
+| Relax | 300 | 26 | 65 |
+
+After the seed edit, 107 of 115 reachable functions reused optimized SSA. In four
+of five trials the edit finished sooner. The median fell by 6%. Cold and repeat
+medians increased in this sample. An unchanged object hit skips the function cache.
+
+To isolate backend work, retain both IR files with `MRUSTC_NFCC_KEEP=1`. For each
+pair, populate a fresh `NFCXX_CACHE` with the original IR and time the edited IR
+with and without the Ruby preload, alternating order. For example, with absolute
+paths to both retained files and `NFCXX_QBE` set to the built QBE executable, run
+
+```sh
+export NFCXX_CACHE=$(mktemp -d)
+ruby -r./scripts/pathb-function-cache.rb scripts/pathb-ssa-build -o original.s "$original"
+time ruby scripts/pathb-ssa-build -o clean.s "$edited"
+time ruby -r./scripts/pathb-function-cache.rb scripts/pathb-ssa-build -o incremental.s "$edited"
+cmp clean.s incremental.s
+```
+
+Across five pairs, median IR-to-assembly time fell from 514 to 447 ms (13%).
+All five assembly comparisons were byte-identical. This measurement excludes
+mrustc, MIR translation, the assembler and linking.
+
+## Persistent frontend
+
+After building the session helper, run the recovery test and benchmark with
+
+```sh
+NFCXX_LD=lld python3 tests/mrustc/run-session.py --trials 5
+```
+
+The script checks an unchanged build, recovery after a syntax error and an edit
+to an included file. It then warms independent caches with the same benchmark
+and alternates driver order over five seed edits. It times compilation through
+linking and checks all seven rounds of kernel results outside the timed region.
+
+On the shared Linux host the ordinary driver took a median 3279 ms and the
+session took 2529 ms (23% less). All five edits were faster in the session.
+Both drivers used LLD and function reuse. This comparison excludes the one-time
+session startup and preload. Host load varied between runs, so compare within
+this pair.
+
+### Binary crates with dependencies
+
+The session can also run the binary crate flags used by the
+[real-world fixtures](mrustc-monomir.md). On shared Linux x86-64 with
+LLD and separate SSA caches, the median compile and link times over
+three edits per application were as follows.
+
+| Application | Ordinary driver | Session | Reduction |
+| --- | ---: | ---: | ---: |
+| 12-crate batch | 3556 ms | 3198 ms | 10.1% |
+| clap | 2731 ms | 2313 ms | 15.3% |
+| regex | 2667 ms | 2374 ms | 11.0% |
+| serde-json | 3183 ms | 2934 ms | 7.8% |
+
+Both drivers compiled the original source once before timing. Driver order
+alternated on each edit. The edits changed the itoa input, count multiplier,
+release year and JSON integer offset respectively. All 32 runs matched the
+expected output for their revision. These timings exclude dependency builds,
+session startup and application execution. The session preloads core, alloc
+and std. Third-party crates still load in each child.
+
+## Optimized slice and linker comparison
+
+Five rotated trials with `--optimized` on Linux x86-64 (Ryzen AI Max+ 395,
+rustc 1.99.0, Relax 044548143). Each mrustc driver used its own QBE and
+default linker. The new driver picked LLD 21.1.8. Times are medians in ms.
+
+| Tool | First output | Repeat | Edit | Integer | Slice | Float |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| nfcxx 35e6d32e1 | 1827.49 | 210.42 | 1596.73 | 6.794 | 1.155 | 5.463 |
+| nfcxx with masked sums | 1622.85 | 78.64 | 1418.79 | 7.124 | 0.365 | 4.310 |
+| rustc | 86.22 | 85.25 | 87.60 | 6.987 | 0.512 | 4.208 |
+| Relax | 267.46 | 21.72 | 57.45 | 7.274 | 1.246 | 4.308 |
+
+All checksums agreed. The integer median rose about 5% with overlapping
+trial times. Fresh and edited builds remain much slower than either peer.
+The repeat measurement includes relinking and benefits from the linker change.

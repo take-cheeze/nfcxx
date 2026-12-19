@@ -1,0 +1,6 @@
+(ir-module "calls" (layout (pointer 8) (int 4)))
+(function "test" (ret int) (params )
+(let %0 (ptr int) (load (ptr int) @"table"))
+(store int %0 (const int 1))
+(let %1 int (load int (offset %0 4)))
+(return %1))

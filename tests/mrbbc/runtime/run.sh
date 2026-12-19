@@ -37,8 +37,8 @@ overflow_pid=$!
 native_stress=("" 1)
 native_gc=(-DMRBBC_GC_CONSERVATIVE=1 -DMRBBC_GC_CONSERVATIVE=1)
 if [ "${MRBBC_VALUE:-8}" != 16 ]; then  # (counting needs a word layout)
-  native_stress+=("" 1)
-  native_gc+=(-DMRBBC_RC=1 -DMRBBC_RC=1)
+  native_stress+=("" 1 "" 1)
+  native_gc+=(-DMRBBC_RC=1 -DMRBBC_RC=1 "-DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1" "-DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1")
 fi
 native_pids=()
 for i in "${!native_stress[@]}"; do
@@ -52,6 +52,19 @@ crmath_pid=$!
 cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_GC_CONSERVATIVE=1 -I"$onig_inc" \
   -o "$work/gc_test_cons" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
 cons_pid=$!
+# and with the Wio's pool: 8-byte cells, 1 KiB chunks, cells up to 256 bytes
+cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_GC_CONSERVATIVE=1 -DMRBBC_POOL_GRAN=8 \
+  -DMRBBC_POOL_CHUNK=1024 -DMRBBC_POOL_SMALL=256 -I"$onig_inc" \
+  -o "$work/gc_test_cons8" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
+cons8_pid=$!
+# and that pool with the 4-byte object header (MRBBC_NARROW_HDR; the 4-byte value layout on a 64-bit host has no such pool)
+narrow_pid=
+if [ "${MRBBC_VALUE:-8}" != 4 ]; then
+  cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_GC_CONSERVATIVE=1 -DMRBBC_POOL_GRAN=8 \
+    -DMRBBC_POOL_CHUNK=1024 -DMRBBC_POOL_SMALL=256 -DMRBBC_NARROW_HDR=1 -I"$onig_inc" \
+    -o "$work/gc_test_narrow" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
+  narrow_pid=$!
+fi
 # gc_test with the symbol table of a small heap (MRBBC_SMALL_SYMBOLS, a microcontroller build's)
 cc -std=c99 -Wall -Wextra -Werror -O2 -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -DMRBBC_SMALL_SYMBOLS=1 -I"$onig_inc" \
   -o "$work/gc_test_small" "$rt/gc_test.c" "$rt/mrbrt.c" "$onig_lib" -lm &
@@ -59,8 +72,10 @@ small_pid=$!
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -I"$onig_inc" -c -o "$work/mrbrt.o" "$rt/mrbrt.c" || exit 1
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/gc_test" "$rt/gc_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/weak_test" "$rt/weak_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
-# borrowed Strings (str_borrow_test.c): mrbbc_str_new_static's bytes in place, borrowed slices, a copy before a change
+# borrowed Strings (str_borrow_test.c): mrbbc_str_new_static's bytes in place, borrowed slices, a copy before a change, the walk of the live borrows
 cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/str_borrow_test" "$rt/str_borrow_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
+# String views (str_view_test.c): a long slice shares the parent's bytes; a write on either side copies first
+cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE="${MRBBC_VALUE:-8}" -o "$work/str_view_test" "$rt/str_view_test.c" "$work/mrbrt.o" "$onig_lib" -lm || exit 1
 # the reference-count verifier (rc_test.c): a runtime built with MRBBC_RC_VERIFY=1 checks the counts of Hash and object
 # values against the heap edges of each collection; it covers the walking pool with value size 8 only
 if [ "${MRBBC_VALUE:-8}" = 8 ]; then
@@ -76,6 +91,32 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -I"$onig_inc" -o "$work/rc_only_test" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_TRACE_BACKUP=1 -DMRBBC_RC_CHECK=1 -I"$onig_inc" \
     -o "$work/rc_only_test_backup" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  # the same with uncounted frames (MRBBC_RC_DEFERRED), alone and under the backup check
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -I"$onig_inc" -o "$work/rc_deferred_test" \
+    "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_TRACE_BACKUP=1 \
+    -DMRBBC_RC_CHECK=1 -I"$onig_inc" -o "$work/rc_deferred_test_backup" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  # cycle collection (cycle_free_test.c, MRBBC_RC_COLLECT=1): cycles and saturated counts, also under GC stress
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 -I"$onig_inc" \
+    -o "$work/cycle_free_test" "$rt/cycle_free_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 -I"$onig_inc" \
+    -o "$work/rc_collect_test" "$rt/rc_only_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+  # the 4-byte header and 8-byte cells under precise roots (the pool's live bits)
+  for t in cycle_free_test rc_only_test; do
+    cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 -DMRBBC_NARROW_HDR=1 \
+      -DMRBBC_POOL_GRAN=8 -DMRBBC_POOL_CHUNK=1024 -DMRBBC_POOL_SMALL=256 -I"$onig_inc" -o "$work/${t}_narrow" "$rt/$t.c" "$rt/mrbrt.c" \
+      "$onig_lib" -lm || exit 1
+  done
+  # the pool gives empty chunks back under precise roots, tracing and counting (pool_return_test.c)
+  for flags in "" "-DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 -DMRBBC_RC_DRAIN=4096"; do
+    # shellcheck disable=SC2086
+    cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 $flags -DMRBBC_NARROW_HDR=1 -DMRBBC_POOL_GRAN=8 -DMRBBC_POOL_CHUNK=1024 \
+      -DMRBBC_POOL_SMALL=256 -I"$onig_inc" -o "$work/pool_return_test" "$rt/pool_return_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
+    "$work/pool_return_test" > /dev/null || exit 1
+  done
+  # a counting runtime with the host's process and file calls (the Wio's flags) compiles
+  cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_HOST_IO=1 -DMRBBC_RC=1 -DMRBBC_RC_DEFERRED=1 -DMRBBC_RC_COLLECT=1 \
+    -DMRBBC_STABLE_LOOKUP=1 -I"$onig_inc" -fsyntax-only "$rt/mrbrt.c" || exit 1
   # the cycle report (cycle_test.c): the dead groups of objects that refer to each other, printed at the collection
   cc -std=c99 -Wall -Wextra -Werror -DMRBBC_VALUE=8 -DMRBBC_RC_CYCLES=1 -I"$onig_inc" -o "$work/cycle_test" "$rt/cycle_test.c" "$rt/mrbrt.c" "$onig_lib" -lm || exit 1
 fi
@@ -130,6 +171,14 @@ if ! got=$("$work/str_borrow_test" 2>&1); then
 else
   echo "$got"
 fi
+for th in "" 1; do
+  if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/str_view_test" 2>&1); then
+    echo "FAIL str_view_test (threshold ${th:-default}): $got"
+    fail=1
+  else
+    echo "$got (threshold ${th:-default})"
+  fi
+done
 # WeakRef (weak_test.c): the references see their objects collected, and the strong ones hold immediates (docs/notes/mrbbc-weakref.md)
 for th in "" 1; do
   label=${th:-default}
@@ -153,7 +202,7 @@ if [ "${MRBBC_VALUE:-8}" = 8 ]; then
   else
     echo "rc_test (counts freeing): $got"
   fi
-  for t in rc_only_test rc_only_test_backup; do
+  for t in rc_only_test rc_only_test_backup rc_deferred_test rc_deferred_test_backup cycle_free_test rc_collect_test cycle_free_test_narrow rc_only_test_narrow; do
     if ! got=$(MRBBC_GC_STATS=2 "$work/$t" 2>&1); then
       echo "FAIL $t: $got"
       fail=1
@@ -191,6 +240,30 @@ else
       echo "gc_test (conservative, threshold ${th:-default}): $got"
     fi
   done
+fi
+if ! wait "$cons8_pid"; then
+  echo "FAIL gc_test (conservative, 8-byte cells): the build failed"
+  fail=1
+elif ! got=$("$work/gc_test_cons8" 2>&1); then
+  echo "FAIL gc_test (conservative, 8-byte cells): $got"
+  fail=1
+else
+  echo "gc_test (conservative, 8-byte cells): $got"
+fi
+if [ -n "$narrow_pid" ]; then
+  if ! wait "$narrow_pid"; then
+    echo "FAIL gc_test (narrow header): the build failed"
+    fail=1
+  else
+    for th in "" 1; do
+      if ! got=$(MRBBC_GC_THRESHOLD=$th "$work/gc_test_narrow" 2>&1); then
+        echo "FAIL gc_test (narrow header, threshold ${th:-default}): $got"
+        fail=1
+      else
+        echo "gc_test (narrow header, threshold ${th:-default}): $got"
+      fi
+    done
+  fi
 fi
 if ! wait "$small_pid"; then
   echo "FAIL gc_test (small symbol table): the build failed"

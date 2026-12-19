@@ -1,0 +1,614 @@
+; Trusted contracts of libstdc++'s std::vector<T> and std::unique_ptr<T> members, for scripts/pathb-borrowck.rb
+; --effects. A class template's member has a symbol per T, so these are system-effects templates (docs/notes/
+; pathb-borrowck.md, "System functions"): the contract of each (system) function of the module whose name starts with
+; the prefix and has the infix after it, with the function's own types and one mode per parameter. Like every contract
+; of a system function, the body is not checked against it.
+;
+; std::vector<T> (_ZNSt6vectorI / _ZNKSt6vectorI for the const members). The elements are memory the vector owns:
+; operator[], at, front, back and data return an owned pointer, valid while the loan of the vector lasts (a push_back
+; through another loan of it conflicts). operator[] and at (index N) and front (elem 0) say which element they return, so
+; references to provably different elements of one container are live together (docs/notes/pathb-borrowck.md, "Disjoint
+; element references"). A constructor initializes the object, the destructor and the mutators take it
+; exclusively, an observer reads it. push_back of an element is described for a scalar element only (see the rule for
+; arguments after the first): the vector keeps a copy, which must hold no pointer.
+(system-effects "_ZNSt6vectorI" "EC1Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt6vectorI" "EC2Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt6vectorI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt6vectorI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNKSt6vectorI" "E4sizeEv" (returns) (nothrow) (args header))
+(system-effects "_ZNKSt6vectorI" "E5emptyEv" (returns) (nothrow) (args header))
+(system-effects "_ZNKSt6vectorI" "E8capacityEv" (returns) (nothrow) (args header))
+(system-effects "_ZNKSt6vectorI" "E8max_sizeEv" (returns) (nothrow) (args header))
+(system-effects "_ZNSt6vectorI" "E5clearEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt6vectorI" "E7reserveEm" (returns) (may-throw) (args write value))
+(system-effects "_ZNSt6vectorI" "E6resizeEm" (returns) (may-throw) (args write value))
+(system-effects "_ZNSt6vectorI" "E8pop_backEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt6vectorI" "E9push_backERK" (returns) (may-throw) (args write copy))
+(system-effects "_ZNSt6vectorI" "E9push_backEO" (returns) (may-throw) (args write move))
+(system-effects "_ZNSt6vectorI" "E12emplace_backIJRK" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt6vectorI" "E12emplace_backIJR" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt6vectorI" "E12emplace_backIJ" (returns (owned 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNKSt6vectorI" "EixEm" (returns (owned 0 shared (index 1))) (nothrow) (args read value))
+(system-effects "_ZNSt6vectorI" "EixEm" (returns (owned 0 exclusive (index 1))) (nothrow) (args write value))
+(system-effects "_ZNKSt6vectorI" "E2atEm" (returns (owned 0 shared (index 1))) (may-throw) (args read value))
+(system-effects "_ZNSt6vectorI" "E2atEm" (returns (owned 0 exclusive (index 1))) (may-throw) (args write value))
+(system-effects "_ZNKSt6vectorI" "E5frontEv" (returns (owned 0 shared (elem 0))) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E5frontEv" (returns (owned 0 exclusive (elem 0))) (nothrow) (args write))
+(system-effects "_ZNKSt6vectorI" "E4backEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E4backEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZNKSt6vectorI" "E4dataEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt6vectorI" "E4dataEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+; Constructors, assignment and the mutators that take an element or an iterator. A copied or moved element is kept by the
+; vector, in memory it owns and the checker does not track: a copy or move mode accepts a scalar, a std::string, a plain
+; struct or the vector's own class, and a pointer element only when the pointer is external or null (keep: a pointer to a
+; local, or into memory a place owns, is refused). The allocator argument is an empty class, read and not kept (peek).
+; insert and erase move elements and invalidate the iterators and references at and after the position (all of them when
+; insert reallocates), so they take the vector exclusively, as push_back does; their result iterator is an owned pointer
+; under that exclusive loan. The iterator arguments are passed by value (byval) and not kept.
+(system-effects "_ZNSt6vectorI" "EC1EmRK" (returns) (may-throw) (args init value copy peek))
+(system-effects "_ZNSt6vectorI" "EC2EmRK" (returns) (may-throw) (args init value copy peek))
+(system-effects "_ZNSt6vectorI" "EC1EmRK" (returns) (may-throw) (args init value peek))
+(system-effects "_ZNSt6vectorI" "EC2EmRK" (returns) (may-throw) (args init value peek))
+(system-effects "_ZNSt6vectorI" "EC1ERK" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt6vectorI" "EC2ERK" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt6vectorI" "EC1EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt6vectorI" "EC2EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt6vectorI" "EaSERK" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt6vectorI" "EaSEO" (returns (from-arg 0 0 exclusive)) (nothrow) (args write move))
+(system-effects "_ZNSt6vectorI" "E6assignEmRK" (returns) (may-throw) (args write value copy))
+(system-effects "_ZNSt6vectorI" "E6resizeEmRK" (returns) (may-throw) (args write value copy))
+(system-effects "_ZNSt6vectorI" "E6insertEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args init write (position "_ZN9__gnu_cxx17__normal_iteratorI") copy))
+(system-effects "_ZNSt6vectorI" "E5eraseEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args init write (position "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZNSt6vectorI" "E5eraseEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args init write (position "_ZN9__gnu_cxx17__normal_iteratorI") (position "_ZN9__gnu_cxx17__normal_iteratorI")))
+;
+; Iterators (docs/notes/pathb-borrowck.md, "Iterators"). begin() and cbegin() return, through the caller's buffer, a
+; __normal_iterator whose element pointer points into the elements the vector owns: (into 0 0 (owned 1 KIND)) gives it
+; the provenance of an owned result, under a loan of the vector, shared for a const vector and exclusive otherwise. end()
+; and cend() take an address-only (addr) loan: it does not conflict with begin()'s exclusive one, so a range-based for
+; over a vector checks, while a mutation of the vector still conflicts with it while the end iterator is live; an access
+; through it is refused, since past the end there is no element. The non-const begin() and end() take the vector's
+; address only (addr: they read its start or finish pointer, which no loan of the elements excludes), so neither
+; conflicts with the other's loan.
+(system-effects "_ZNKSt6vectorI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt6vectorI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNSt6vectorI" "E5beginEv" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args init addr))
+(system-effects "_ZNKSt6vectorI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt6vectorI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt6vectorI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+; operator== and operator!= of two vectors (std::operator==<T, A>(const vector<T, A>&, const vector<T, A>&)): both vectors are
+; read, nothing is kept, and the element comparison runs (may-throw: an element's operator== may). Trust: the elements'
+; operator== is a comparison that keeps no pointer to its arguments (the std::less/std::hash trust of the associative
+; containers). operator<=> (which `<`, `<=`, `>` and `>=` use in C++20) returns a std::strong_ordering (a one-byte object, with no
+; pointer) through the caller's buffer, which it initializes.
+(system-effects "_ZSteqI" "EbRKSt6vectorIT_T0_E" (returns) (may-throw) (args (read "_ZSt6vectorI") (read "_ZSt6vectorI")))
+(system-effects "_ZStneI" "EbRKSt6vectorIT_T0_E" (returns) (may-throw) (args (read "_ZSt6vectorI") (read "_ZSt6vectorI")))
+(system-effects "_ZStssI" "ERKSt6vectorIS" (returns) (may-throw) (args init (read "_ZSt6vectorI") (read "_ZSt6vectorI")))
+; Algorithms over a pair of vector (or string) iterators, with no callback: sort, reverse, fill, find, accumulate and copy of
+; __normal_iterator ranges (docs/notes/pathb-borrowck.md, "Iterators"). The iterators are passed by value (byval): a range's two
+; pointers are used at the call (`uses`: an iterator of a vector that ended or was mutated through another loan is reported
+; there), the elements they reach are memory the vector owns, which the checker does not track, so sort, reverse, fill and copy
+; permute or write them without a local address getting in. find returns an iterator moved within the same elements (loaded),
+; and copy returns its output iterator the same way. fill's value and find's value are a `copy` and a `peek`: a filled value
+; holds no local address (a scalar, a std::string or a plain struct). Not described, so still refused: the comparator and
+; predicate overloads (sort(first, last, comp), find_if, count_if, transform, for_each: the callable is code with captures the
+; checker cannot see through), a range of raw pointers (std::copy(int*, int*, int*): its extent is not named), and
+; std::sort and std::reverse over deque or reverse iterators. Trust: the element type's operator<, operator== and assignment
+; keep no pointer to their arguments, as for the associative containers' comparators.
+(system-effects "_ZSt4sortIN9__gnu_cxx17__normal_iteratorI" "EEEvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZSt7reverseIN9__gnu_cxx17__normal_iteratorI" "EEEvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZSt4fillIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") copy))
+(system-effects "_ZSt4findIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") peek))
+(system-effects "_ZSt10accumulateIN9__gnu_cxx17__normal_iteratorI" "ET0_T_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") value))
+(system-effects "_ZSt4copyIN9__gnu_cxx17__normal_iteratorI" "ET0_T_S" (returns (into 0 0 (loaded 3 0)) (uses 1 0) (uses 2 0) (uses 3 0)) (may-throw) (args init (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI") (byval "_ZN9__gnu_cxx17__normal_iteratorI")))
+; std::deque<T> (_ZNSt5dequeI / _ZNKSt5dequeI). The elements live in separate chunks, so they are NOT contiguous, and a
+; push at either end keeps the references to the elements but invalidates the iterators, while an insert or erase in the
+; middle invalidates everything. The checker has no loan that says "references stay valid, iterators do not", so every
+; mutator takes the deque exclusively, as a vector's does: a reference or iterator that is still used after any push,
+; pop, insert, erase or clear is reported, which is stricter than the C++ rules for the ends and exact for the middle. The
+; element access, the element rules (copy, move, keep: a pointer element must be external or null) and the iterators
+; (the 4-pointer _Deque_iterator, whose current-element pointer is at offset 0) are the vector's.
+(system-effects "_ZNSt5dequeI" "EC1Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt5dequeI" "EC2Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt5dequeI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt5dequeI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt5dequeI" "EC1EmRK" (returns) (may-throw) (args init value copy peek))
+(system-effects "_ZNSt5dequeI" "EC2EmRK" (returns) (may-throw) (args init value copy peek))
+(system-effects "_ZNSt5dequeI" "EC1EmRK" (returns) (may-throw) (args init value peek))
+(system-effects "_ZNSt5dequeI" "EC2EmRK" (returns) (may-throw) (args init value peek))
+(system-effects "_ZNSt5dequeI" "EC1ERK" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt5dequeI" "EC2ERK" (returns) (may-throw) (args init copy))
+(system-effects "_ZNSt5dequeI" "EC1EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt5dequeI" "EC2EO" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt5dequeI" "EaSERK" (returns (from-arg 0 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "EaSEO" (returns (from-arg 0 0 exclusive)) (nothrow) (args write move))
+(system-effects "_ZNKSt5dequeI" "E4sizeEv" (returns) (nothrow) (args header))
+(system-effects "_ZNKSt5dequeI" "E5emptyEv" (returns) (nothrow) (args header))
+(system-effects "_ZNKSt5dequeI" "E8max_sizeEv" (returns) (nothrow) (args header))
+(system-effects "_ZNSt5dequeI" "E4swapERS" (returns) (nothrow) (args write (write "_ZSt5dequeI")))
+(system-effects "_ZNSt5dequeI" "E5clearEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt5dequeI" "E6resizeEm" (returns) (may-throw) (args write value))
+(system-effects "_ZNSt5dequeI" "E8pop_backEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt5dequeI" "E9pop_frontEv" (returns) (nothrow) (args write))
+(system-effects "_ZNSt5dequeI" "E9push_backERK" (returns) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E9push_backEO" (returns) (may-throw) (args write move))
+(system-effects "_ZNSt5dequeI" "E10push_frontERK" (returns) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E10push_frontEO" (returns) (may-throw) (args write move))
+(system-effects "_ZNSt5dequeI" "E12emplace_backIJRK" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E12emplace_backIJR" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E12emplace_backIJ" (returns (owned 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNSt5dequeI" "E13emplace_frontIJRK" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E13emplace_frontIJR" (returns (owned 0 exclusive)) (may-throw) (args write copy))
+(system-effects "_ZNSt5dequeI" "E13emplace_frontIJ" (returns (owned 0 exclusive)) (may-throw) (args write move))
+(system-effects "_ZNKSt5dequeI" "EixEm" (returns (owned 0 shared (index 1))) (nothrow) (args read value))
+(system-effects "_ZNSt5dequeI" "EixEm" (returns (owned 0 exclusive (index 1))) (nothrow) (args write value))
+(system-effects "_ZNKSt5dequeI" "E2atEm" (returns (owned 0 shared (index 1))) (may-throw) (args read value))
+(system-effects "_ZNSt5dequeI" "E2atEm" (returns (owned 0 exclusive (index 1))) (may-throw) (args write value))
+(system-effects "_ZNKSt5dequeI" "E5frontEv" (returns (owned 0 shared (elem 0))) (nothrow) (args read))
+(system-effects "_ZNSt5dequeI" "E5frontEv" (returns (owned 0 exclusive (elem 0))) (nothrow) (args write))
+(system-effects "_ZNKSt5dequeI" "E4backEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNSt5dequeI" "E4backEv" (returns (owned 0 exclusive)) (nothrow) (args write))
+(system-effects "_ZNKSt5dequeI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") read))
+(system-effects "_ZNKSt5dequeI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") read))
+(system-effects "_ZNSt5dequeI" "E5beginEv" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") addr))
+(system-effects "_ZNKSt5dequeI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") addr))
+(system-effects "_ZNKSt5dequeI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") addr))
+(system-effects "_ZNSt5dequeI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") addr))
+(system-effects "_ZNSt5dequeI" "E6insertESt15_Deque_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args (init "_ZSt15_Deque_iteratorI") write (position "_ZSt15_Deque_iteratorI") copy))
+(system-effects "_ZNSt5dequeI" "E5eraseESt15_Deque_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args (init "_ZSt15_Deque_iteratorI") write (position "_ZSt15_Deque_iteratorI")))
+(system-effects "_ZNSt5dequeI" "E5eraseESt15_Deque_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw)
+  (args (init "_ZSt15_Deque_iteratorI") write (position "_ZSt15_Deque_iteratorI") (position "_ZSt15_Deque_iteratorI")))
+;
+; std::_Deque_iterator<T, Ref, Ptr>: _M_cur (the element), _M_first and _M_last (its chunk) and _M_node (the chunk's slot in
+; the map), at offsets 0, 8, 16 and 24. Only _M_cur is given a provenance (the element pointer, owned); the chunk
+; pointers are never dereferenced by the checker. The members are the __normal_iterator's.
+(system-effects "_ZNKSt15_Deque_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt15_Deque_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt15_Deque_iteratorI" "EixEl" (returns (loaded 0 0)) (nothrow) (args read value))
+(system-effects "_ZNKSt15_Deque_iteratorI" "EplEl" (returns (into 0 0 (loaded 1 0))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") read value))
+(system-effects "_ZNKSt15_Deque_iteratorI" "EmiEl" (returns (into 0 0 (loaded 1 0))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") read value))
+(system-effects "_ZNSt15_Deque_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt15_Deque_iteratorI" "EmmEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt15_Deque_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") advance value))
+(system-effects "_ZNSt15_Deque_iteratorI" "EmmEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args (init "_ZSt15_Deque_iteratorI") advance value))
+(system-effects "_ZNSt15_Deque_iteratorI" "EpLEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt15_Deque_iteratorI" "EmIEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt15_Deque_iteratorI" "EC1ERKS" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZNSt15_Deque_iteratorI" "EC2ERKS" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZNSt15_Deque_iteratorI" "EC1IS_" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZNSt15_Deque_iteratorI" "EC2IS_" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZStneRKSt15_Deque_iteratorI" "" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt15_Deque_iteratorI") (read "_ZSt15_Deque_iteratorI")))
+(system-effects "_ZSteqRKSt15_Deque_iteratorI" "" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZSt15_Deque_iteratorI") (read "_ZSt15_Deque_iteratorI")))
+;
+; std::basic_string's iterators (__cxx11::basic_string<C>), the same way: the characters are memory the string owns
+; (its local buffer or the heap; data() and operator[] give them the same provenance, scripts/pathb-string.effects), so
+; a push_back or append through another loan of the string conflicts with a live iterator.
+(system-effects "_ZNKSt7__cxx1112basic_stringI" "E5beginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNKSt7__cxx1112basic_stringI" "E6cbeginEv" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read))
+(system-effects "_ZNSt7__cxx1112basic_stringI" "E5beginEv" (returns (into 0 0 (owned 1 exclusive))) (nothrow) (args init addr))
+(system-effects "_ZNKSt7__cxx1112basic_stringI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNKSt7__cxx1112basic_stringI" "E4cendEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+(system-effects "_ZNSt7__cxx1112basic_stringI" "E3endEv" (returns (into 0 0 (owned 1 addr))) (nothrow) (args init addr))
+;
+; __gnu_cxx::__normal_iterator<P, C> (vector's and string's iterator), a struct holding one pointer, _M_current, at
+; offset 0. operator*, operator-> and operator[] return a pointer into the object that pointer points into (loaded): an
+; owned element pointer keeps its vector's loan, so a use needs the loan live (and exclusive to write). operator++,
+; operator--, += and -= move it within that object (advance); the postfix forms and + and - also build an iterator
+; holding the moved pointer, as do the constructors from a pointer or another iterator (into ... (loaded 1 0)). base()
+; returns the address of _M_current. The comparisons and the difference read both iterators and keep nothing; they use both
+; element pointers (uses), so a pointer whose vector has ended or been mutated through its loan is reported there.
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "EdeEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "EptEv" (returns (loaded 0 0)) (nothrow) (args read))
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "EixEl" (returns (loaded 0 0)) (nothrow) (args read value))
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "E4baseEv" (returns (from-arg 0 0 shared)) (nothrow) (args read))
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "EplEl" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value))
+(system-effects "_ZNK9__gnu_cxx17__normal_iteratorI" "EmiEl" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EppEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EmmEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EppEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EmmEi" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EpLEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EmIEl" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EC1" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZN9__gnu_cxx17__normal_iteratorI" "EC2" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZN9__gnu_cxxeqI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxneI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxltI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxgtI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxleI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxgeI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZN9__gnu_cxxmiI" "NS_17__normal_iteratorI" (returns (uses 0 0) (uses 1 0)) (nothrow)
+  (args (read "_ZN9__gnu_cxx17__normal_iteratorI") (read "_ZN9__gnu_cxx17__normal_iteratorI")))
+;
+; std::unique_ptr<T> (_ZNSt10unique_ptrI / _ZNKSt10unique_ptrI). The managed object is a heap allocation, which the
+; checker does not track: get, operator-> and operator* return external memory. The destructor and reset delete it,
+; and take the unique_ptr exclusively. A use of the object after its unique_ptr ends is not detected.
+(system-effects "_ZNKSt10unique_ptrI" "EptEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNKSt10unique_ptrI" "EdeEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNKSt10unique_ptrI" "E3getEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNSt10unique_ptrI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt10unique_ptrI" "ED2Ev" (returns) (nothrow) (args write))
+; unique_ptr(T *p): the object takes ownership of p, which must be external memory (a new expression's result), so a
+; local's address cannot be handed to it. (C1/C2 of the template constructor whose parameter is the pointer: `PS0_` for a class, `Pi` for a scalar, so the infix names only `P`; sixth batch: a scalar pointee used to slip past.)
+(system-effects "_ZNSt10unique_ptrI" "vEEP" (returns) (nothrow) (args init external))
+; The rest of unique_ptr<T, D>, for any deleter: operator bool reads the object, reset(p) and release() take it exclusively
+; (reset deletes the old object through the deleter, release hands the pointer back as external memory, as get() does), and
+; the move constructor and move assignment move the pointer and the deleter between two objects of the class itself (move
+; mode), assignment returning the object. A converting move (from another unique_ptr<U, E>) is a different class, so the
+; template rule refuses it. The constructor from a pointer and a deleter (a function pointer or an empty functor, passed as an
+; rvalue) takes the pointer as external memory and keeps a copy of the deleter, which must be a function address or another
+; value holding no local address (copy mode: refused otherwise). The deleter runs only on the managed pointer, which is
+; external memory by the rule above, so it can reach no local of the frame.
+(system-effects "_ZNKSt10unique_ptrI" "EcvbEv" (returns) (nothrow) (args read))
+(system-effects "_ZNSt10unique_ptrI" "E5resetE" (returns) (nothrow) (args write external))
+(system-effects "_ZNSt10unique_ptrI" "E7releaseEv" (returns (external)) (nothrow) (args write))
+(system-effects "_ZNSt10unique_ptrI" "EC1EOS" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt10unique_ptrI" "EC2EOS" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt10unique_ptrI" "EaSEOS" (returns (from-arg 0 0 exclusive)) (nothrow) (args write move))
+(system-effects "_ZNSt10unique_ptrI" "NSt9enable_ifIXntsr3std19is_lvalue_referenceIT_EE5valueE" (returns) (nothrow) (args init external copy))
+
+; std::initializer_list<T>: a pointer to the backing array (_M_array) and a length (_M_len), 16 bytes. begin() and end()
+; return a pointer into the backing array, which lives as long as the list object it was made for: an owned source of
+; the list (owned 0 shared for begin; address-only for end, as vector::end(), so the pair coexists and end is never
+; dereferenced), valid while the list lives, so a pointer used after the list's scope ends is inactive-loan. size()
+; reads the length. Only a list that is a local of the checked function gets this: the list a function receives by
+; value (a parameter) is a byval region with no borrowable place, so begin() and end() on it are refused (owned returned
+; alias requires a borrowed source), and so is a range-based for over a braced list, which reaches the list through
+; a temporary. size() works on both. The array is constant: the pointers are to const T.
+(system-effects "_ZNKSt16initializer_listI" "E5beginEv" (returns (owned 0 shared)) (nothrow) (args read))
+(system-effects "_ZNKSt16initializer_listI" "E3endEv" (returns (owned 0 addr)) (nothrow) (args read))
+(system-effects "_ZNKSt16initializer_listI" "E4sizeEv" (returns) (nothrow) (args read))
+
+; std::function<R(Args...)> (_ZNSt8functionI / _ZNKSt8functionI). The object holds a callable, which may be a lambda that
+; captures a local by reference, so what these contracts rely on is that no local address ever gets into a function
+; object that checked code can reach, with one exception that never leaves its frame (docs/notes/pathb-borrowck.md,
+; "Loan-carrying closures"): a closure whose reference members refer to places of this frame (`[&]`, `[&x]`) may build a
+; function that holds those addresses (the `functor` templates at the end), which the checker names in the object's pointer
+; state (byte 0: places the closure reads, byte 8: places it writes). Every call that receives such an object but the
+; members below is refused, and a copy of it into memory the checker does not track is. A captured pointer, `this`, a view or
+; a function pointer gets no contract. What remains are the function objects that arrive from outside the checked frame (a
+; parameter, whose callable the caller built) and copies of them, which contain whatever the caller put there, none of it a
+; local of this frame. Given that:
+; - the default constructor (empty), the copy constructor and the move constructor initialize the object, and a copy or
+;   move is the class itself (the same rule as a container's copy: contents come only through these contracts);
+; - the destructor and assignment from another function take the object exclusively, and assignment returns itself;
+; - operator bool and operator() read the object. operator() runs the callable: it may throw (bad_function_call, or what
+;   the callable throws) and may touch memory outside the checked frame, which holds no local address (the escape rule),
+;   and it can reach no local of this frame but the places the object's model pointers name (`(calls K)`: read the places at
+;   byte 0, write those at byte 8) when it was built from a closure that holds references; copies and moves carry them
+;   (`(carry D S)`). An argument is a nonpointer scalar (value mode)
+;   or a pointer or reference to external memory only (external mode: a global, a pointer parameter the caller owns, never
+;   a local of this frame, since the callable may keep the address). The result is a scalar, void or an aggregate returned
+;   through a leading buffer (result mode, the lines at the end); a pointer result is refused (it would need a provenance).
+; The object itself may be modified by a mutable callable through the const operator(): the checker treats the callable's
+; state as untracked memory the object owns, not as bytes a caller reads back.
+(system-effects "_ZNSt8functionI" "EC1Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt8functionI" "EC2Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt8functionI" "EC1ERK" (returns (carry 0 1)) (may-throw) (args init copy))
+(system-effects "_ZNSt8functionI" "EC2ERK" (returns (carry 0 1)) (may-throw) (args init copy))
+(system-effects "_ZNSt8functionI" "EC1EO" (returns (carry 0 1)) (nothrow) (args init move))
+(system-effects "_ZNSt8functionI" "EC2EO" (returns (carry 0 1)) (nothrow) (args init move))
+(system-effects "_ZNSt8functionI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt8functionI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt8functionI" "EaSERK" (returns (from-arg 0 0 exclusive) (carry 0 1)) (may-throw) (args write copy))
+(system-effects "_ZNSt8functionI" "EaSEO" (returns (from-arg 0 0 exclusive) (carry 0 1)) (nothrow) (args write move))
+(system-effects "_ZNKSt8functionI" "EcvbEv" (returns) (nothrow) (args read))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value value value))
+; operator() of a function whose result is an aggregate (a std::string, a std::vector, a struct): the result comes back through a
+; leading buffer the callee initializes (sret), the call's first argument, which an `init` mode states. An aggregate result of
+; the callable holds only what it could reach, nothing of this frame (its arguments are scalars or external, below), so its bytes
+; are initialized with no pointer provenance. A reference or pointer argument is described only as `external`: the callable
+; is code this frame did not build and may keep the address of what it is given, so only memory that is no local of this frame
+; qualifies (a global, a literal, a pointer parameter, which the caller owns); a local's address is refused (the escape rule,
+; as for any external callee), and that is why a `std::vector<T> const &` parameter can be passed on and a local vector cannot.
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read value external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 0)) (may-throw) (args read external external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read value external external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external value value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external value external))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external external value))
+(system-effects "_ZNKSt8functionI" "EclE" (returns (calls 1)) (may-throw) (args result read external external external))
+
+; ---- std::function from a callable (docs/notes/pathb-borrowck.md, "std::function from a lambda"). The constructor template
+; function(F &&) and the assignment function::operator=(F &&) keep a copy of the callable F in the object (the heap or the inline
+; buffer, via _M_init_functor, _M_create and _M_manager, which are not walked). `functor` describes the call only when the callable's
+; closure keeps no local address, by its (borrow-layout ...): every field a scalar that is not a data pointer, a function pointer, a
+; std::string, a std::vector or std::function of such, or a struct of those. A captured pointer, a std::string_view, a std::span and a
+; functor with a pointer member are not plain: the call is refused (calls require lifetime/effect contracts). A [&] or [&x] capture is a
+; reference member: when every other field is plain and the closure's call operators have summaries, the object holds the places the
+; members refer to (BorrowCallEffects#derive_lfunctor), valid while the frame lives (docs/notes/pathb-borrowck.md, "Loan-carrying closures").
+(system-effects "_ZNSt8functionI" "EC1I" (returns) (may-throw) (args init functor))
+(system-effects "_ZNSt8functionI" "EC2I" (returns) (may-throw) (args init functor))
+(system-effects "_ZNSt8functionI" "EaSI" (returns (from-arg 0 0 exclusive)) (may-throw) (args write functor))
+
+; std::make_shared<T>(args...) (up to four arguments, each forwarded by reference to T's constructor). Described only when T keeps
+; no address at all (the `forward` mode: T holds only scalars that are not pointers, strings, vectors of those, function pointers,
+; or structs of those), so whatever its constructor does with an argument no local address survives in the object, and every
+; argument is a scalar, a string literal or such a value. A T with a pointer, reference or std::string_view member is refused.
+(system-effects "_ZSt11make_sharedI" "ESt10shared_ptrI" (returns) (may-throw) (args result))
+(system-effects "_ZSt11make_sharedI" "ESt10shared_ptrI" (returns) (may-throw) (args result forward))
+(system-effects "_ZSt11make_sharedI" "ESt10shared_ptrI" (returns) (may-throw) (args result forward forward))
+(system-effects "_ZSt11make_sharedI" "ESt10shared_ptrI" (returns) (may-throw) (args result forward forward forward))
+(system-effects "_ZSt11make_sharedI" "ESt10shared_ptrI" (returns) (may-throw) (args result forward forward forward forward))
+
+; ---- Library batch 4: the internals the broad census names most often (docs/notes/pathb-borrowck.md, "Library contracts, fourth batch").
+; std::function's storage. _Any_data is a union of the inline buffer and a pointer to a heap functor: _M_access() and _M_access<T>()
+; return the address of that storage, a pointer into the object (from-arg 0 0: an alias of the object under a loan of it), and
+; take its address only (addr, so the union needs no layout and the result no bounds). A store of a pointer that is not external
+; into it is refused, so no local address gets in (the argument the std::function contracts above rely on). _M_get_pointer returns
+; the functor, in the buffer or on the heap, the same way.
+(system-effects "_ZNSt9_Any_data9_M_access" "Ev" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNKSt9_Any_data9_M_access" "Ev" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+(system-effects "_ZNSt9_Any_data9_M_accessI" "ERT_v" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNKSt9_Any_data9_M_accessI" "ERKT_v" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+(system-effects "_ZNSt14_Function_base13_Base_managerI" "14_M_get_pointerERKSt9_Any_data" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+; Destruction and construction in memory the caller owns or that is external (a vector's storage), never a local: `heap` is
+; operator delete's argument (external memory, or owned memory under an exclusive loan), so a reference into the elements that is live
+; at the call is a loan-conflict. The objects' destructors and constructors run there; a constructed value is built from nothing, from a
+; scalar that is not a pointer, or from a value of its own type (ccopy, cmove: a scalar, a std::string or a plain struct, or a pointer
+; that is external or null), which holds no local address.
+(system-effects "_ZSt10destroy_atI" "" (returns) (nothrow) (args heap))
+(system-effects "_ZSt8_DestroyI" "EvPT_" (returns) (nothrow) (args heap))
+(system-effects "_ZSt8_DestroyI" "EvT_S" (returns) (nothrow) (args heap addr))
+(system-effects "_ZSt8_DestroyI" "RSaIT0_E" (returns) (nothrow) (args heap addr addr))
+(system-effects "_ZNSt12_Destroy_auxILb0EE9__destroyI" "EvT_S" (returns) (nothrow) (args heap addr))
+(system-effects "_ZNSt16allocator_traitsI" "9constructI" (returns) (may-throw) (args addr heap))
+(system-effects "_ZNSt16allocator_traitsI" "9constructI" (returns) (may-throw) (args addr heap ccopy))
+(system-effects "_ZNSt16allocator_traitsI" "9constructI" (returns) (may-throw) (args addr heap cmove))
+(system-effects "_ZSt10_ConstructI" "EvPT_" (returns) (may-throw) (args heap))
+(system-effects "_ZSt10_ConstructI" "EvPT_" (returns) (may-throw) (args heap ccopy))
+(system-effects "_ZSt10_ConstructI" "EvPT_" (returns) (may-throw) (args heap cmove))
+; The destructor of std::function's base runs the stored callable's destructor through its manager function pointer (an indirect
+; call, which no contract can name): the object is taken exclusively, as ~function's contract above. type_info::name() returns the
+; mangled name stored in the (global, constant) type_info: external memory.
+(system-effects "_ZNSt14_Function_baseD" "1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt14_Function_baseD" "2Ev" (returns) (nothrow) (args write))
+(call-effects "_ZNKSt9type_info4nameEv" (returns (ptr (const char)) (external)) (nothrow) (noescape) (open) (args (external void)))
+; Raw node storage: __aligned_membuf<T>::_M_addr() and _M_ptr() (and the older __aligned_buffer) return the address of the aligned
+; buffer inside the object, where the value is constructed (from-arg 0 0: an alias of the object). _Rb_tree_node<V>::_M_valptr() is the
+; address of the value inside the node and _Rb_tree::_S_key(node) the key at its start: the value starts 32 bytes into the node, after
+; the _Rb_tree_node_base (from-arg 0 32 ...), a range that must fit in the node's layout, else the contract is not stated.
+(system-effects "_ZN9__gnu_cxx16__aligned_membufI" "E7_M_addrEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNK9__gnu_cxx16__aligned_membufI" "E7_M_addrEv" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+(system-effects "_ZN9__gnu_cxx16__aligned_membufI" "E6_M_ptrEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNK9__gnu_cxx16__aligned_membufI" "E6_M_ptrEv" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+(system-effects "_ZN9__gnu_cxx16__aligned_bufferI" "E7_M_addrEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNK9__gnu_cxx16__aligned_bufferI" "E7_M_addrEv" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+(system-effects "_ZN9__gnu_cxx16__aligned_bufferI" "E6_M_ptrEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNK9__gnu_cxx16__aligned_bufferI" "E6_M_ptrEv" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+(system-effects "_ZNSt13_Rb_tree_nodeI" "E9_M_valptrEv" (returns (from-arg 0 32 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNKSt13_Rb_tree_nodeI" "E9_M_valptrEv" (returns (from-arg 0 32 shared)) (nothrow) (args addr))
+(system-effects "_ZNSt8_Rb_treeI" "6_S_keyEPKSt13_Rb_tree_nodeI" (returns (from-arg 0 32 shared)) (nothrow) (args addr))
+; std::optional<T> (_Optional_base_impl is the empty CRTP base of the object, _Optional_payload_base holds the union and the
+; engaged flag). is_engaged reads the flag (address only), and _M_get returns the address of the stored value, inside the object
+; (from-arg 0 0). The default constructor of the payload initializes it.
+(system-effects "_ZNKSt19_Optional_base_implI" "13_M_is_engagedEv" (returns) (nothrow) (args addr))
+(system-effects "_ZNSt19_Optional_base_implI" "6_M_getEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNKSt19_Optional_base_implI" "6_M_getEv" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+(system-effects "_ZNSt22_Optional_payload_baseI" "6_M_getEv" (returns (from-arg 0 0 exclusive)) (nothrow) (args addr))
+(system-effects "_ZNKSt22_Optional_payload_baseI" "6_M_getEv" (returns (from-arg 0 0 shared)) (nothrow) (args addr))
+(system-effects "_ZNSt22_Optional_payload_baseI" "EC1Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt22_Optional_payload_baseI" "EC2Ev" (returns) (nothrow) (args init))
+; std::vector's storage (_Vector_base, which the vector derives from). The destructor frees the storage (the elements are destroyed
+; by ~vector first), _M_allocate returns raw external memory (or null), and _M_deallocate takes a pointer to storage the vector owns
+; (or null): `heap`, as operator delete's. Relocation moves the elements of [first, last) into the uninitialized storage at `result`
+; and destroys the sources, whatever the element type: nothing enters the vector that was not in it. It returns the end of the
+; moved range, which is memory of the result storage: external. (The allocator is an empty object, addr.)
+(system-effects "_ZNSt12_Vector_baseI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt12_Vector_baseI" "ED2Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt12_Vector_baseI" "11_M_allocateEm" (returns (external)) (may-throw) (args addr value))
+(system-effects "_ZNSt12_Vector_baseI" "13_M_deallocateEP" (returns) (nothrow) (args addr heap value))
+(system-effects "_ZNSt6vectorI" "11_S_relocateEP" (returns (external)) (may-throw) (args heap addr heap addr))
+(system-effects "_ZSt12__relocate_aI" "" (returns (external)) (may-throw) (args heap addr heap addr))
+(system-effects "_ZSt14__relocate_a_1I" "" (returns (external)) (may-throw) (args heap addr heap addr))
+(system-effects "_ZSt19__relocate_object_aI" "" (returns) (may-throw) (args heap heap addr))
+; std::shared_ptr's control block (_Sp_counted_base) lives on the heap, and the count operations take it as operator delete's
+; argument, `heap`: the release that drops the last owner runs the managed object's destructor and frees the block; the others
+; adjust the counts. __shared_count holds the block's pointer: its constructors from another count (copy, move) share the block,
+; the destructor releases it, and the one from a pointer takes ownership of the managed object, which must be external memory (a new
+; expression's result), as unique_ptr's. The control block is external, so a use of the managed object after its last owner ends is
+; not detected (as for unique_ptr::get).
+(system-effects "_ZNSt16_Sp_counted_baseI" "10_M_releaseEv" (returns) (nothrow) (args heap))
+(system-effects "_ZNSt16_Sp_counted_baseI" "15_M_add_ref_copyEv" (returns) (nothrow) (args heap))
+(system-effects "_ZNSt16_Sp_counted_baseI" "19_M_release_last_useEv" (returns) (nothrow) (args heap))
+(system-effects "_ZNSt16_Sp_counted_baseI" "24_M_release_last_use_coldEv" (returns) (nothrow) (args heap))
+(system-effects "_ZNSt16_Sp_counted_baseI" "10_M_destroyEv" (returns) (nothrow) (args heap))
+(system-effects "_ZNSt14__shared_countI" "EC1Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt14__shared_countI" "EC2Ev" (returns) (nothrow) (args init))
+(system-effects "_ZNSt14__shared_countI" "EC1ERKS" (returns) (nothrow) (args init copy))
+(system-effects "_ZNSt14__shared_countI" "EC2ERKS" (returns) (nothrow) (args init copy))
+(system-effects "_ZNSt14__shared_countI" "EC1EOS" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt14__shared_countI" "EC2EOS" (returns) (nothrow) (args init move))
+(system-effects "_ZNSt14__shared_countI" "EaSERKS" (returns (from-arg 0 0 exclusive)) (nothrow) (args write copy))
+(system-effects "_ZNSt14__shared_countI" "ED1Ev" (returns) (nothrow) (args write))
+(system-effects "_ZNSt14__shared_countI" "ED2Ev" (returns) (nothrow) (args write))
+; The rest of the shared_ptr family. The constructor from a pointer takes ownership of the managed object, which must be external
+; memory (a new expression's result), and allocates the control block (may throw: the pointer is deleted then). The control blocks
+; of a pointer (_Sp_counted_ptr) and of make_shared (_Sp_counted_ptr_inplace) dispose of the object and free themselves on the
+; heap. get(), operator-> and operator* return the managed
+; object, external memory (a use after the last owner ends is not detected, as for unique_ptr); operator bool and use_count read
+; the pointer and the count, and reset() releases the old owner.
+(system-effects "_ZNSt14__shared_countI" "EC1IP" (returns) (may-throw) (args init external))
+(system-effects "_ZNSt14__shared_countI" "EC1IP" (returns) (may-throw) (args init external (byval "_ZSt17integral_constantI")))
+(system-effects "_ZNSt12__shared_ptrI" "vEEPT_" (returns) (may-throw) (args init external))
+(system-effects "_ZNSt10shared_ptrI" "vEEPT_" (returns) (may-throw) (args init external))
+; The aliasing constructors (an owner and a pointer): the new pointer is stored as is and get(), operator* and operator-> return it
+; as external memory, so it must be external too (a member of the owner's managed object, a global): a local's address would be
+; returned by those with nothing to refuse it. The owner is read, its count shared.
+(system-effects "_ZNSt12__shared_ptrI" "EERKS_IT_LS" (returns) (nothrow) (args init peek external))
+(system-effects "_ZNSt12__shared_ptrI" "EEOS_IT_LS" (returns) (nothrow) (args init peek external))
+(system-effects "_ZNSt10shared_ptrI" "EERKS_IT_EP" (returns) (nothrow) (args init peek external))
+(system-effects "_ZNSt10shared_ptrI" "EEOS_IT_EP" (returns) (nothrow) (args init peek external))
+(system-effects "_ZNSt15_Sp_counted_ptrI" "10_M_disposeEv" (returns) (nothrow) (args heap))
+(system-effects "_ZNSt15_Sp_counted_ptrI" "10_M_destroyEv" (returns) (nothrow) (args heap))
+(system-effects "_ZNSt23_Sp_counted_ptr_inplaceI" "10_M_disposeEv" (returns) (nothrow) (args heap))
+(system-effects "_ZNSt23_Sp_counted_ptr_inplaceI" "10_M_destroyEv" (returns) (nothrow) (args heap))
+(system-effects "_ZNKSt19__shared_ptr_accessI" "EptEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNKSt19__shared_ptr_accessI" "EdeEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNKSt19__shared_ptr_accessI" "6_M_getEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNKSt12__shared_ptrI" "E3getEv" (returns (external)) (nothrow) (args read))
+(system-effects "_ZNKSt12__shared_ptrI" "EcvbEv" (returns) (nothrow) (args read))
+(system-effects "_ZNKSt12__shared_ptrI" "E9use_countEv" (returns) (nothrow) (args read))
+(system-effects "_ZNSt12__shared_ptrI" "E5resetEv" (returns) (nothrow) (args write))
+; std::forward of a reference to a character array (a string literal forwarded to a constructor): the same address, an alias (shared for a const array). The array is named by
+; address only (addr): an array of const char has no semantic layout of its own, so a `read` form was dropped as unstated and the contract never applied (eighth batch).
+(system-effects "_ZSt7forwardIRA" "EOT_RNSt16remove_referenceIS" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+; Two type_info objects are compared by name: both are constant objects the compiler emits, external memory.
+(call-effects "_ZNKSt9type_infoeqERKS_" (returns bool) (nothrow) (noescape) (open) (args (external void) (external void)))
+
+; Fifth batch: copying a range into a vector's own new storage (docs/notes/pathb-borrowck.md, "Library contracts, fifth batch"). The callee
+; copies elements from a source range (`crange`, a pointer to the first element: a `span` for a scalar, a read for a std::string or a
+; plain struct) into storage it allocates, and keeps nothing of the source. The vector must be vector<T, std::allocator<T>> (a stateful
+; allocator is copied into the vector and may hold a local address), and the elements are values of the vector's own type T: a scalar
+; that is not a pointer, a std::string or a plain struct (no pointer or reference member, no user-written copy or move constructor,
+; which the library would call unseen). A pointer, std::string_view or std::reference_wrapper element, or a source of another type,
+; gets no contract and the call stays refused. The end of the range (`rend`) must be, at the call, a pointer to the same local object as
+; the beginning and not before it (apply_call_effects): a range of unknown extent (a parameter, a vector's data()) is refused.
+; The free-standing std::uninitialized_copy family has no contract: its destination is raw memory whose extent and liveness this language
+; cannot state. A range of iterators other than raw pointers (`__normal_iterator`, `std::move_iterator`) is not matched.
+(system-effects "_ZNSt6vectorI" "EC1ESt16initializer_listI" (returns) (may-throw) (args init ilist addr))
+(system-effects "_ZNSt6vectorI" "EC2ESt16initializer_listI" (returns) (may-throw) (args init ilist addr))
+(system-effects "_ZNSt6vectorI" "E19_M_range_initializeIP" (returns) (may-throw) (args write crange rend (byval "_ZSt20forward_iterator_tag")))
+; The constructor from a pointer range (the allocator argument is only an address).
+(system-effects "_ZNSt6vectorI" "EC1IP" (returns) (may-throw) (args init crange rend addr))
+(system-effects "_ZNSt6vectorI" "EC2IP" (returns) (may-throw) (args init crange rend addr))
+
+; --- Library contracts, sixth batch (docs/notes/pathb-borrowck.md, "Library contracts, sixth batch") ---
+; std::move<T>(T &), std::forward<T>(remove_reference_t<T> &) and (&&), std::addressof(T &): a cast (or the address) of the argument,
+; the same address back, whatever T is (no code of T runs): the result aliases the argument, shared for a const object (`auto`), else
+; exclusive. A type without a layout (a struct with a member the checker has no model for) is named `void` by `addr`: the result then needs
+; no range. EDG's name for the instance with a type of internal linkage (`_ZN<n>_INTERNAL_...St7forward...`) is matched without the marker.
+(system-effects "_ZSt4moveI" "EONSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+(system-effects "_ZSt7forwardI" "EOT_RNSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+(system-effects "_ZSt7forwardI" "EOT_ONSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+(system-effects "_ZNSt7forwardI" "EEOT_RNSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+(system-effects "_ZNSt7forwardI" "EEOT_ONSt16remove_referenceI" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+(system-effects "_ZSt9addressofI" "EPT_RS" (returns (from-arg 0 0 auto)) (nothrow) (args addr))
+; erase(iterator) of std::map, std::set, std::unordered_map, std::unordered_set and std::string, and erase(first, last) of the string, are NOT
+; described: the iterator must be dereferenceable (not end(), not of an empty container, not of another container), which the checker cannot prove
+; (g.erase(m.end()), s.erase(s.find(missing)) and a.erase(b.begin()) are undefined; library6/erase_*_refused.cpp).
+; std::string::insert(const_iterator, char): the string is taken exclusively (a pointer or iterator into its characters is invalidated, as the
+; vector's insert), and the position is an `ownpos` argument: a `position` (its loans end at the call) that must be exactly begin() or end() of
+; THIS string, unmoved. An iterator of another string, or one moved by an unknown amount (begin() + 90), names no position of this one and is
+; refused (`position is not the container's own begin() or end()`). A char is a scalar: nothing it keeps is an address.
+(system-effects "_ZNSt7__cxx1112basic_stringI" "E6insertEN9__gnu_cxx17__normal_iteratorI" (returns (into 0 0 (owned 1 exclusive))) (may-throw) (args init write (ownpos "_ZN9__gnu_cxx17__normal_iteratorI") value))
+; Algorithms over a range of a vector's or string's scalar elements (`sbyval`: a __normal_iterator whose element is a scalar that is not a
+; pointer; `scalar`/`svalue`: the value searched for or written is a scalar too), with no callback: count, max_element, min_element, remove,
+; unique, iota, lower_bound, upper_bound and binary_search. Only built-in operations run on the elements, so no code of the program runs inside
+; the library body (unlike sort/find above, whose element's operators are trusted). The iterators are used at the call (`uses`: an iterator of a
+; vector that ended or was mutated through another loan is reported there), the elements are memory the vector owns, and an iterator result
+; is moved within the same elements (`loaded`). The iterator must come from one container: that is the caller's contract, as for sort.
+(system-effects "_ZSt5countIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
+(system-effects "_ZSt11max_elementIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZSt11min_elementIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZSt6removeIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
+(system-effects "_ZSt6uniqueIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI")))
+(system-effects "_ZSt4iotaIN9__gnu_cxx17__normal_iteratorI" "EvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") svalue))
+(system-effects "_ZSt11lower_boundIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
+(system-effects "_ZSt11upper_boundIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
+(system-effects "_ZSt13binary_searchIN9__gnu_cxx17__normal_iteratorI" "RKT0_" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") (sbyval "_ZN9__gnu_cxx17__normal_iteratorI") scalar))
+; vector::shrink_to_fit(): reallocates to the size, relocating the elements as reserve() does (the same trust: nothing enters the vector).
+(system-effects "_ZNSt6vectorI" "E13shrink_to_fitEv" (returns) (may-throw) (args write))
+
+; ---- Closures passed to algorithms (docs/notes/pathb-borrowck.md, "Loan-carrying closures"). The comparator or predicate is a closure passed by
+; value that the algorithm only calls during the call (`callable`): its reference members (a `[&]` or `[&x]` capture) refer to places of the
+; caller that outlive the call, and the call reaches them as the closure's call operators do, whose held effects the checker adds to the
+; call (read for an object they only read, write for one they write, so a conflict with another argument, a live reference or an iterator's
+; loan is reported at the call, and an ended referent is use-after-scope). A closure that holds a captured pointer, `this`, a view or a function pointer is
+; not `callable` and is refused as before; so is a call operator without a closed summary or with an argument the algorithm could not supply.
+(system-effects "_ZSt4sortIN9__gnu_cxx17__normal_iteratorI" "EvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt8for_eachIN9__gnu_cxx17__normal_iteratorI" "ET0_T_S" (returns (uses 1 0) (uses 2 0)) (may-throw) (args init (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt7find_ifIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt8count_ifIN9__gnu_cxx17__normal_iteratorI" "15difference_typeE" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt6any_ofIN9__gnu_cxx17__normal_iteratorI" "EbT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt6all_ofIN9__gnu_cxx17__normal_iteratorI" "EbT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt7none_ofIN9__gnu_cxx17__normal_iteratorI" "EbT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt11stable_sortIN9__gnu_cxx17__normal_iteratorI" "EvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt9remove_ifIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt11max_elementIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt11min_elementIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt11find_if_notIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt10accumulateIN9__gnu_cxx17__normal_iteratorI" "ET0_T_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") value callable))
+(system-effects "_ZSt9partitionIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt16stable_partitionIN9__gnu_cxx17__normal_iteratorI" "ET_S" (returns (into 0 0 (loaded 1 0)) (uses 1 0) (uses 2 0)) (may-throw) (args init (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable))
+(system-effects "_ZSt10replace_ifIN9__gnu_cxx17__normal_iteratorI" "EvT_S" (returns (uses 0 0) (uses 1 0)) (may-throw) (args (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") (tbyval "_ZN9__gnu_cxx17__normal_iteratorI") callable copy))
+; --- Library contracts, eighth batch (docs/notes/pathb-borrowck.md, "Library contracts, eighth batch") ---
+; std::swap of two `void *` variables (what std::exception_ptr::swap and the move assignments of pointer-holding handles call): each pointer
+; takes the one the other held, so the pointers keep their provenance (an `into` with a loaded source, as the swap of two structs is inferred).
+(system-effects "_ZSt4swapIPv" "" (returns (into 0 0 (loaded 1 0)) (into 1 0 (loaded 0 0))) (nothrow) (args write write))
+; std::exception_ptr's move assignment: the handle holds a pointer to a heap exception object only (every way in, current_exception, takes it as
+; external), so moving it moves no local address.
+(system-effects "_ZNSt15__exception_ptr13exception_ptraSE" "O" (returns (from-arg 0 0 exclusive)) (nothrow) (args write move))
+; std::vector<bool> (docs/notes/pathb-borrowck.md, "Library contracts, eighth batch"): the bits live in words the vector owns; a std::_Bit_reference
+; (a word pointer and a mask) and the iterators _Bit_iterator and _Bit_const_iterator (a word pointer at offset 0 and a bit offset) hold a pointer into
+; them, as a __normal_iterator holds one into a vector's elements. operator[] takes the vector's owned storage under a shared loan (two bit references of one vector are live together:
+; `v[3] = v[1]`, `std::swap(v[0], v[1])`), begin() as the vector's own does (exclusive for a non-const vector), so a push_back or resize while a
+; reference or iterator is still used is `loan-conflict`. The bit operations use that
+; pointer (an ended vector is `inactive-loan`); like vector<T>::operator[], an index or an iterator past the end is not checked.
+(system-effects "_ZNSt6vectorIbSaIbEE" "ixEm" (returns (into 0 0 (owned 1 shared))) (nothrow) (args init read value))
+(system-effects "_ZNKSt6vectorIbSaIbEE" "ixEm" (returns) (nothrow) (args read value))
+(system-effects "_ZNSt6vectorIbSaIbEE" "9push_backEb" (returns) (may-throw) (args write value))
+(system-effects "_ZNSt6vectorIbSaIbEE" "6resizeEmb" (returns) (may-throw) (args write value value))
+(system-effects "_ZNSt6vectorIbSaIbEE" "4flipEv" (returns) (nothrow) (args write))
+(system-effects "_ZNKSt14_Bit_referencecvbEv" "" (returns (derefs 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt14_Bit_referenceaSEb" "" (returns (from-arg 0 0 shared) (derefs 0 0)) (nothrow) (args read value))
+(system-effects "_ZNSt14_Bit_referenceaSEb" "" (returns (from-arg 0 0 exclusive) (derefs 0 0)) (nothrow) (args advance value))
+(system-effects "_ZNSt14_Bit_referenceaSERKS_" "" (returns (from-arg 0 0 exclusive) (derefs 0 0) (derefs 1 0)) (nothrow) (args advance (read "_ZSt14_Bit_reference")))
+(system-effects "_ZNKSt14_Bit_reference4flipEv" "" (returns (derefs 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt14_Bit_reference4flipEv" "" (returns (derefs 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt14_Bit_referenceeqERKS_" "" (returns (derefs 0 0) (derefs 1 0)) (nothrow) (args read (read "_ZSt14_Bit_reference")))
+(system-effects "_ZNKSt14_Bit_referenceltERKS_" "" (returns (derefs 0 0) (derefs 1 0)) (nothrow) (args read (read "_ZSt14_Bit_reference")))
+(system-effects "_ZNKSt19_Bit_const_iteratordeEv" "" (returns (derefs 0 0)) (nothrow) (args read))
+(system-effects "_ZNKSt19_Bit_const_iteratorixEl" "" (returns (derefs 0 0)) (nothrow) (args read value))
+(system-effects "_ZNKSt13_Bit_iteratordeEv" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read))
+(system-effects "_ZNKSt13_Bit_iteratorixEl" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value))
+(system-effects "_ZNSt13_Bit_iteratorppEv" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt13_Bit_iteratormmEv" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt13_Bit_iteratorpLEl" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt13_Bit_iteratormIEl" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt13_Bit_iteratorppEi" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt13_Bit_iteratormmEi" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt19_Bit_const_iteratorppEv" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt19_Bit_const_iteratormmEv" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance))
+(system-effects "_ZNSt19_Bit_const_iteratorpLEl" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt19_Bit_const_iteratormIEl" "" (returns (from-arg 0 0 exclusive)) (nothrow) (args advance value))
+(system-effects "_ZNSt19_Bit_const_iteratorppEi" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZNSt19_Bit_const_iteratormmEi" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init advance value))
+(system-effects "_ZStplRKSt13_Bit_iteratorl" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value))
+(system-effects "_ZStplRKSt19_Bit_const_iteratorl" "" (returns (into 0 0 (loaded 1 0))) (nothrow) (args init read value))
+(system-effects "_ZSteqRKSt18_Bit_iterator_baseS1_" "" (returns (uses 0 0) (uses 1 0)) (nothrow) (args read (read "_ZSt18_Bit_iterator_base")))
+(system-effects "_ZStmiRKSt18_Bit_iterator_baseS1_" "" (returns (uses 0 0) (uses 1 0)) (nothrow) (args read (read "_ZSt18_Bit_iterator_base")))

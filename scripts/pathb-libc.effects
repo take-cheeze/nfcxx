@@ -1,8 +1,8 @@
-; Trusted call-effects summaries of C library functions that take and return scalars only, for
-; scripts/pathb-borrowck.rb --effects. Each one reads no program memory and writes none, and does not throw. They
-; are deliberately few: a function that takes a pointer of unknown size (memcpy), is variadic (printf), or keeps a
-; pointer (pthread_create, malloc's storage) has no closed summary the checker can state. The string functions (strlen,
-; strcmp, memcmp) are in scripts/pathb-string.effects. fabs, floor, ceil and
+; Trusted call-effects summaries of C library functions that take and return scalars (and the few at the end that
+; return external memory), for scripts/pathb-borrowck.rb --effects. Each one reads no program memory and writes none,
+; and does not throw. A function that keeps a pointer (pthread_create) has no closed summary the checker can state.
+; The string and memory functions (strlen, memcpy, getenv) are in scripts/pathb-string.effects, the variadic and stdio
+; ones (printf, fprintf, snprintf) in scripts/pathb-stdio.effects, and malloc and free in scripts/pathb-heap.effects. fabs, floor, ceil and
 ; trunc set no errno, and abs, labs and llabs have no overflow to report, unlike sqrt or the conversions.
 (call-effects "sched_yield" (returns int) (nothrow) (noescape) (closed) (args))
 (call-effects "getpid" (returns int) (nothrow) (noescape) (closed) (args))
@@ -28,3 +28,317 @@
 (call-effects "__issignalingl" (returns int) (nothrow) (noescape) (closed) (args (byval (struct "__nfcxx_ld"))))
 (call-effects "__iscanonicalf" (returns int) (nothrow) (noescape) (closed) (args (value float)))
 (call-effects "__iscanonical" (returns int) (nothrow) (noescape) (closed) (args (value double)))
+; Process and descriptor calls over scalars. They change kernel state, which no checked frame's memory holds.
+(call-effects "kill" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
+(call-effects "getuid" (returns unsigned_int) (nothrow) (noescape) (closed) (args))
+(call-effects "close" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "dup2" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
+; Process-group, session and identity calls over scalars (setpgid, getpgid, setsid, getppid, getgid, geteuid, getegid, getpgrp,
+; tcgetpgrp, tcsetpgrp), and descriptor and timer calls over scalars (isatty, fsync, fdatasync, ftruncate, alarm, raise, umask).
+; They change kernel state or read it, and take and return integers. Not described: ioctl and fcntl (variadic: the third argument
+; is a pointer or an integer by request, which no fixed contract states), poll and select (an array of descriptors the kernel
+; writes, whose extent is a count argument and whose callers' structs vary), and signal and sigaction (they keep a handler
+; function that the checker cannot summarise).
+(call-effects "setpgid" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
+(call-effects "getpgid" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "setsid" (returns int) (nothrow) (noescape) (closed) (args))
+(call-effects "getppid" (returns int) (nothrow) (noescape) (closed) (args))
+(call-effects "getgid" (returns unsigned_int) (nothrow) (noescape) (closed) (args))
+(call-effects "geteuid" (returns unsigned_int) (nothrow) (noescape) (closed) (args))
+(call-effects "getegid" (returns unsigned_int) (nothrow) (noescape) (closed) (args))
+(call-effects "getpgrp" (returns int) (nothrow) (noescape) (closed) (args))
+(call-effects "tcgetpgrp" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "tcsetpgrp" (returns int) (nothrow) (noescape) (closed) (args (value int) (value int)))
+(call-effects "isatty" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "fsync" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "fdatasync" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "ftruncate" (returns int) (nothrow) (noescape) (closed) (args (value int) (value long)))
+(call-effects "alarm" (returns unsigned_int) (nothrow) (noescape) (closed) (args (value unsigned_int)))
+(call-effects "raise" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "umask" (returns unsigned_int) (nothrow) (noescape) (closed) (args (value unsigned_int)))
+; <ctype.h> classifications and case mappings. They read the locale's tables, constant external memory reached through
+; a thread-local pointer, which holds no local address: closed for the checker's purposes.
+(call-effects "isalnum" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isalpha" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isdigit" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isxdigit" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isspace" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isupper" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "islower" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "isprint" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "ispunct" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "iscntrl" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "toupper" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+(call-effects "tolower" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+; errno's thread-local slot, and strerror's message (a table entry or a static buffer): external memory, which no
+; local storage reaches. A store to errno, or a read of the message, is an untracked access, as for a global.
+(call-effects "__errno_location" (returns (ptr int) (external)) (nothrow) (noescape) (closed) (args))
+(call-effects "strerror" (returns (ptr char) (external)) (nothrow) (noescape) (closed) (args (value int)))
+; clock_gettime initializes the struct it is given (dropped in a module without the timespec layout).
+(call-effects "clock_gettime" (returns int) (nothrow) (noescape) (closed) (args (value int) (init (struct "timespec"))))
+; exit ends the process after the atexit handlers and static destructors, which reach globals only (open): no caller
+; frame is resumed, so nothing after the call is reached.
+(call-effects "exit" (returns void) (nothrow noreturn) (noescape) (open) (args (value int)))
+; time stores the time through its argument too, unless it is null: only external memory (or null) is accepted there.
+(call-effects "time" (returns long) (nothrow) (noescape) (closed) (args (external long)))
+; A function-local static's guard (a global) taken and released around its one-time initialization.
+(call-effects "__cxa_guard_acquire" (returns int) (nothrow) (noescape) (closed) (args (external unsigned_long)))
+(call-effects "__cxa_guard_release" (returns void) (nothrow) (noescape) (closed) (args (external unsigned_long)))
+(call-effects "__cxa_guard_abort" (returns void) (nothrow) (noescape) (closed) (args (external unsigned_long)))
+; A static object's destructor registered for exit: the function, the object (a global) and the module handle are
+; external, and the destructor runs at exit on globals only (open). A local's address is not accepted.
+(call-effects "__cxa_atexit" (returns int) (nothrow) (noescape) (open) (args (external void) (external void) (external void)))
+; The dynamic loader: dlopen reads the path and runs the library's constructors (open: globals only), and its handle,
+; dlsym's symbol address and dlerror's message are external memory. dlsym reads the name.
+(call-effects "dlopen" (returns (ptr void) (external)) (nothrow) (noescape) (open) (args (cstr char) (value int)))
+(call-effects "dlsym" (returns (ptr void) (external)) (nothrow) (noescape) (open) (args (external void) (cstr char)))
+(call-effects "dlerror" (returns (ptr char) (external)) (nothrow) (noescape) (open) (args))
+(call-effects "dlclose" (returns int) (nothrow) (noescape) (open) (args (external void)))
+; stat, lstat and fstat fill the struct when they return 0 (success zero); on failure its bytes are as they were, so
+; a read of them is checked under a test of the result (dropped in a module without the stat layout).
+(call-effects "stat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (cstr char) (init (struct "stat"))))
+(call-effects "lstat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (cstr char) (init (struct "stat"))))
+(call-effects "fstat" (returns int (success zero)) (nothrow) (noescape) (closed) (args (value int) (init (struct "stat"))))
+; Process, memory and string-conversion calls that need more than scalars (see docs/notes/pathb-borrowck.md, "Library
+; contracts for libc and SQLite").
+; waitpid stores the child's status through its pointer when it reports a child (a positive result), which no (success ...)
+; form says exactly, so the status is a write argument: it must be initialized already (int st = 0). A null status is refused.
+(call-effects "waitpid" (returns int) (nothrow) (noescape) (closed) (args (value int) (write int) (value int)))
+; mmap maps memory no local storage reaches (or fails with -1, MAP_FAILED, a value no access goes through): an external
+; result. Its address hint is null or external (a MAP_FIXED request over local memory is refused). munmap takes it back.
+(call-effects "mmap" (returns (ptr void) (external)) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int) (value int) (value int) (value long)))
+(call-effects "munmap" (returns int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long)))
+; fgets writes at most n - 1 characters and a NUL (counted-write: a weak update, zero the buffer first). Its result is the
+; buffer or null: unknown provenance, so it can be tested but not dereferenced.
+(call-effects "fgets" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (counted-write char 1) (value int) (external void)))
+; realpath writes the resolved path (at most PATH_MAX = 4096 bytes) into the buffer it is given: a write argument of that
+; size, so a smaller buffer is refused and an uninitialized one is an error. A null buffer (malloc'd result) is refused.
+(call-effects "realpath" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (cstr char) (write (array 4096 char))))
+; The strto* conversions read the NUL-terminated string and store a pointer into it through the end pointer (init-opt: a
+; null end pointer is allowed and writes nothing): the pointer borrows the string as a returned alias does, so a use after
+; the string is gone or changed is reported. errno is a thread-local slot no checked frame holds.
+(call-effects "strtol" (returns long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "__isoc23_strtol" (returns long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "strtoll" (returns long_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "__isoc23_strtoll" (returns long_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "strtoul" (returns unsigned_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "__isoc23_strtoul" (returns unsigned_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "strtoull" (returns unsigned_long_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "__isoc23_strtoull" (returns unsigned_long_long (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char)) (value int)))
+(call-effects "strtod" (returns double (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char))))
+(call-effects "strtof" (returns float (into 1 0 (from-arg 0 0 shared))) (nothrow) (noescape) (closed) (args (cstr char) (init-opt (ptr char))))
+; Sleeping and process-environment calls (docs/notes/pathb-borrowck.md, "Library contracts for libc and SQLite").
+; nanosleep reads the requested timespec (dropped in a module without the timespec layout) and stores the remaining time
+; through its second argument only when interrupted, which no (success ...) form states: that argument is null or
+; external memory, so a local struct there is refused rather than guessed at.
+(call-effects "nanosleep" (returns int) (nothrow) (noescape) (closed) (args (read (struct "timespec")) (external void)))
+(call-effects "usleep" (returns int) (nothrow) (noescape) (closed) (args (value unsigned_int)))
+(call-effects "sleep" (returns unsigned_int) (nothrow) (noescape) (closed) (args (value unsigned_int)))
+; Filesystem and descriptor calls over paths and scalars. A path is read to its NUL (cstr). They change kernel state.
+(call-effects "chdir" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "rmdir" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+(call-effects "rename" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (cstr char)))
+(call-effects "lseek" (returns long) (nothrow) (noescape) (closed) (args (value int) (value long) (value int)))
+(call-effects "dup" (returns int) (nothrow) (noescape) (closed) (args (value int)))
+; fork duplicates the process: both continue with the same memory, which no checked frame's contract changes.
+(call-effects "fork" (returns int) (nothrow) (noescape) (closed) (args))
+; pipe fills both descriptors when it returns 0.
+(call-effects "pipe" (returns int (success zero)) (nothrow) (noescape) (closed) (args (init (array 2 int))))
+; getcwd writes at most size bytes of the buffer, a NUL-terminated path (counted-write: a weak update, zero it first).
+; The result is the buffer or null: unknown provenance, to be tested and not dereferenced.
+(call-effects "getcwd" (returns (ptr char) (unknown)) (nothrow) (noescape) (closed) (args (counted-write char 1) (value unsigned_long)))
+; setenv and unsetenv copy the name and the value into the environment: nothing the arguments point to is kept.
+(call-effects "setenv" (returns int) (nothrow) (noescape) (closed) (args (cstr char) (cstr char) (value int)))
+(call-effects "unsetenv" (returns int) (nothrow) (noescape) (closed) (args (cstr char)))
+; _exit ends the process at once, with no handler or destructor: no caller frame is resumed.
+(call-effects "_exit" (returns void) (nothrow noreturn) (noescape) (closed) (args (value int)))
+; abort and _Exit end the process at once; quick_exit runs the at_quick_exit handlers first (global state only, open).
+(call-effects "abort" (returns void) (nothrow noreturn) (noescape) (closed) (args))
+(call-effects "_Exit" (returns void) (nothrow noreturn) (noescape) (closed) (args (value int)))
+(call-effects "quick_exit" (returns void) (nothrow noreturn) (noescape) (open) (args (value int)))
+; GCC's sized atomic builtins on a counter in memory the caller does not keep as a local: libstdc++'s reference counts and
+; std::atomic members. The pointer is external memory (a global, a heap object) or memory a place owns, taken exclusively
+; (a read-modify-write, a store), so a local's address is refused; they take and return scalars, keep no pointer and do not throw.
+(call-effects "__atomic_fetch_add_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_fetch_sub_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_fetch_add_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_load_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "__atomic_load_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "__atomic_store_4" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+; libstdc++'s reference-count helpers over the builtins above (<ext/atomicity.h>). The counter is external memory or memory a place
+; owns, taken exclusively. The dispatch forms test whether the program is multi-threaded (a global the library keeps), so they are open.
+(call-effects "_ZN9__gnu_cxx18__exchange_and_addEPVii" (returns int) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "_ZN9__gnu_cxx12__atomic_addEPVii" (returns void) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "_ZN9__gnu_cxx27__exchange_and_add_dispatchEPii" (returns int) (nothrow) (noescape) (open) (args (external void) (value int)))
+(call-effects "_ZN9__gnu_cxx21__atomic_add_dispatchEPii" (returns void) (nothrow) (noescape) (open) (args (external void) (value int)))
+; Library batch 7 (docs/notes/pathb-borrowck.md, "Library contracts, seventh batch"): the <math.h> functions over scalars. They read and write no
+; program memory; the domain and range errors set errno, the thread-local slot `__errno_location` names, which holds no local address (the
+; trust of strtod and std::stoi above), and raise floating-point status flags, which the checker does not model. The functions that return
+; through a pointer (frexp, modf, remquo, sincos) and the ones with a second result are not described.
+(call-effects "sqrt" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "sin" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "cos" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "tan" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "asin" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "acos" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "atan" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "sinh" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "cosh" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "tanh" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "asinh" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "acosh" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "atanh" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "exp" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "exp2" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "expm1" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "log" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "log2" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "log10" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "log1p" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "cbrt" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "round" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "rint" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "nearbyint" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "logb" (returns double) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "atan2" (returns double) (nothrow) (noescape) (closed) (args (value double) (value double)))
+(call-effects "pow" (returns double) (nothrow) (noescape) (closed) (args (value double) (value double)))
+(call-effects "fmod" (returns double) (nothrow) (noescape) (closed) (args (value double) (value double)))
+(call-effects "hypot" (returns double) (nothrow) (noescape) (closed) (args (value double) (value double)))
+(call-effects "fmin" (returns double) (nothrow) (noescape) (closed) (args (value double) (value double)))
+(call-effects "fmax" (returns double) (nothrow) (noescape) (closed) (args (value double) (value double)))
+(call-effects "copysign" (returns double) (nothrow) (noescape) (closed) (args (value double) (value double)))
+(call-effects "remainder" (returns double) (nothrow) (noescape) (closed) (args (value double) (value double)))
+(call-effects "fdim" (returns double) (nothrow) (noescape) (closed) (args (value double) (value double)))
+(call-effects "nextafter" (returns double) (nothrow) (noescape) (closed) (args (value double) (value double)))
+(call-effects "ldexp" (returns double) (nothrow) (noescape) (closed) (args (value double) (value int)))
+(call-effects "lround" (returns long) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "llround" (returns long_long) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "lrint" (returns long) (nothrow) (noescape) (closed) (args (value double)))
+(call-effects "sqrtf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "sinf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "cosf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "tanf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "asinf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "acosf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "atanf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "sinhf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "coshf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "tanhf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "asinhf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "acoshf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "atanhf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "expf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "exp2f" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "expm1f" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "logf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "log2f" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "log10f" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "log1pf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "cbrtf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "rintf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "nearbyintf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "logbf" (returns float) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "atan2f" (returns float) (nothrow) (noescape) (closed) (args (value float) (value float)))
+(call-effects "powf" (returns float) (nothrow) (noescape) (closed) (args (value float) (value float)))
+(call-effects "fmodf" (returns float) (nothrow) (noescape) (closed) (args (value float) (value float)))
+(call-effects "hypotf" (returns float) (nothrow) (noescape) (closed) (args (value float) (value float)))
+(call-effects "fminf" (returns float) (nothrow) (noescape) (closed) (args (value float) (value float)))
+(call-effects "fmaxf" (returns float) (nothrow) (noescape) (closed) (args (value float) (value float)))
+(call-effects "copysignf" (returns float) (nothrow) (noescape) (closed) (args (value float) (value float)))
+(call-effects "remainderf" (returns float) (nothrow) (noescape) (closed) (args (value float) (value float)))
+(call-effects "fdimf" (returns float) (nothrow) (noescape) (closed) (args (value float) (value float)))
+(call-effects "nextafterf" (returns float) (nothrow) (noescape) (closed) (args (value float) (value float)))
+(call-effects "ldexpf" (returns float) (nothrow) (noescape) (closed) (args (value float) (value int)))
+(call-effects "lroundf" (returns long) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "llroundf" (returns long_long) (nothrow) (noescape) (closed) (args (value float)))
+(call-effects "lrintf" (returns long) (nothrow) (noescape) (closed) (args (value float)))
+
+; --- Library contracts, eighth batch (docs/notes/pathb-borrowck.md, "Library contracts, eighth batch") ---
+; POSIX mutexes, condition variables and read-write locks (what std::mutex, std::lock_guard and std::condition_variable call). The lock
+; object is touched only through these calls (a program never reads its bytes), so the checker needs the place to be live and its loans
+; active, and nothing more (addr: a lock taken through a const reference or a shared loan is not a conflict, as the object is interior
+; mutable by design). Nothing is kept (noescape). Another thread may change the program's memory while a lock or wait blocks, which no
+; contract of the checker models (it models one thread: the atomics and the `__cxa_guard_*` calls are trusted the same way).
+(call-effects "pthread_mutex_lock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_mutex_trylock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_mutex_unlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_cond_signal" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_cond_broadcast" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_cond_wait" (returns int) (nothrow) (noescape) (closed) (args (addr void) (addr void)))
+(call-effects "pthread_rwlock_rdlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_rwlock_wrlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_rwlock_tryrdlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_rwlock_trywrlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+(call-effects "pthread_rwlock_unlock" (returns int) (nothrow) (noescape) (closed) (args (addr void)))
+; std::condition_variable (libstdc++.so): the object is a struct of pthread's condition variable, touched only through these calls. The
+; constructor initializes it, the destructor ends it, and notification and waiting need the place to be live. wait(lock) unlocks and relocks
+; the mutex the unique_lock holds: the lock is read (its mutex pointer is used, so a mutex that ended is reported at the call).
+(call-effects "_ZNSt18condition_variableC1Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variableC2Ev" (returns void) (nothrow) (noescape) (closed) (args (init (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variableD1Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variableD2Ev" (returns void) (nothrow) (noescape) (closed) (args (write (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variable10notify_oneEv" (returns void) (nothrow) (noescape) (closed) (args (addr (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variable10notify_allEv" (returns void) (nothrow) (noescape) (closed) (args (addr (struct "_ZSt18condition_variable"))))
+(call-effects "_ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE" (returns void (derefs 1 0)) (may-throw) (noescape) (closed) (args (addr (struct "_ZSt18condition_variable")) (read (struct "_ZSt11unique_lockISt5mutexE"))))
+; std::unique_lock<M> and std::shared_lock<M> (a mutex pointer and an owns flag): lock(), unlock(), try_lock() and the destructor call the
+; mutex through the pointer the lock holds, which the checker cannot see into (a call through a loaded pointer has no known place), so
+; the lock's members are described: the lock object is read (only its owns flag changes, a scalar the checker does not track; the mutex pointer is never changed) and the mutex
+; pointer is used at the call (an ended mutex is `use-after-scope`, a mutex of a stale loan `inactive-loan`).
+(system-effects "_ZNSt11unique_lockI" "E4lockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11unique_lockI" "E6unlockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11unique_lockI" "E8try_lockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11unique_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
+(system-effects "_ZNSt11unique_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
+(system-effects "_ZNSt11shared_lockI" "E4lockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11shared_lockI" "E6unlockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11shared_lockI" "E8try_lockEv" (returns (uses 0 0)) (may-throw) (args read))
+(system-effects "_ZNSt11shared_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
+(system-effects "_ZNSt11shared_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
+(system-effects "_ZNSt11shared_lockI" "ED1Ev" (returns (uses 0 0)) (nothrow) (args write))
+(system-effects "_ZNSt11shared_lockI" "ED2Ev" (returns (uses 0 0)) (nothrow) (args write))
+; Eighth batch: the rest of the size-suffixed __atomic builtins (std::atomic<bool>, <char>, <short>, <long>; the 4- and 8-byte loads, stores and
+; adds were already here): the same trust as above (a global or heap object: a local atomic is refused). compare_exchange takes an expected
+; value through a pointer and is not described.
+(call-effects "__atomic_load_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "__atomic_store_1" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_exchange_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_fetch_add_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_fetch_sub_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_fetch_and_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_fetch_or_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_fetch_xor_1" (returns unsigned_char) (nothrow) (noescape) (closed) (args (external void) (value unsigned_char) (value int)))
+(call-effects "__atomic_load_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value int)))
+(call-effects "__atomic_store_2" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_exchange_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_fetch_add_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_fetch_sub_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_fetch_and_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_fetch_or_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_fetch_xor_2" (returns unsigned_short) (nothrow) (noescape) (closed) (args (external void) (value unsigned_short) (value int)))
+(call-effects "__atomic_exchange_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_fetch_and_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_fetch_or_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_fetch_xor_4" (returns unsigned_int) (nothrow) (noescape) (closed) (args (external void) (value unsigned_int) (value int)))
+(call-effects "__atomic_store_8" (returns void) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_exchange_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_fetch_sub_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_fetch_and_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_fetch_or_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+(call-effects "__atomic_fetch_xor_8" (returns unsigned_long) (nothrow) (noescape) (closed) (args (external void) (value unsigned_long) (value int)))
+; A thread_local object's destructor, registered to run when the thread exits: as __cxa_atexit, the destructor, the object (a thread-local, external
+; memory) and the module handle are external, and the destructor runs on globals only (open).
+(call-effects "__cxa_thread_atexit" (returns int) (nothrow) (noescape) (open) (args (external void) (external void) (external void)))
+; The guards hold a SHARED loan on the mutex: a mutex is internally synchronized, so two guards of one mutex (a recursive_mutex locked twice, two
+; shared_locks, two defer_lock unique_locks, a new guard while a unique_lock is unlocked) and a mutex passed by reference while a guard lives are legal;
+; only ending the mutex while a guard still uses it is an error (use-after-scope / inactive-loan).
+(system-effects "_ZNSt10lock_guardI" "EC1ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
+(system-effects "_ZNSt10lock_guardI" "EC2ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr))
+(system-effects "_ZNSt11unique_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr (byval "_ZSt")))
+(system-effects "_ZNSt11unique_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr (byval "_ZSt")))
+(system-effects "_ZNSt11shared_lockI" "EC1ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr (byval "_ZSt")))
+(system-effects "_ZNSt11shared_lockI" "EC2ER" (returns (into 0 0 (from-arg 1 0 shared))) (may-throw) (args init addr (byval "_ZSt")))
+; The lock_guard's constructor from a mutex and its destructor: trusted, so a program's own `m.lock()` / `m.unlock()` (which this file does NOT describe:
+; std::mutex::lock() calls `__gthread_mutex_lock`, which has no contract, so the call is refused) is the one way a mutex is locked twice, unlocked
+; unlocked or locked after it was destroyed and re-created; a guard cannot do those (the constructor locks once, the destructor unlocks the same lock).
+(system-effects "_ZNSt10lock_guardI" "ED1Ev" (returns (uses 0 0)) (nothrow) (args read))
+(system-effects "_ZNSt10lock_guardI" "ED2Ev" (returns (uses 0 0)) (nothrow) (args read))

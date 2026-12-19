@@ -37,6 +37,9 @@ struct LowerOptions {
   // Count the heap values a register copy stores (the runtime built with MRBBC_RC_VERIFY, the walking pool, value size 8):
   // each copy calls mrbbc_rc_inc_word on the word it stores, so the reference counts of the frame's values are kept.
   bool rc_counts = false;
+  // Count only the stores into heap objects the lowered code makes itself (the inline SETIV): a runtime that frees by count
+  // with uncounted frames (MRBBC_RC_DEFERRED) pins the frames instead. --rc-counts implies it.
+  bool rc_heap_counts = false;
   // The data model of the target: 8 for LP64 (long and pointers 8 bytes, the default; the QBE route), 4 for ILP32 (long and
   // pointers 4 bytes: 32-bit Arm through scripts/pathb-c-emit.rb). The IR's (layout ...) header says which. A
   // value word of the 8-byte layout and the int64 of the 16-byte one are then long_long, and long keeps the C long of the
@@ -56,6 +59,14 @@ struct LowerOptions {
   // Omit per-site send/ivar inline-cache globals (direct mrbbc_find*/getiv/setiv calls) and the simple new's cells (a new
   // calls initialize) to save static SRAM on MCUs.
   bool no_ic = false;
+  // The size of the runtime's MrbbcCallError's two buffers (MRBBC_ERROR_KIND_BYTES + MRBBC_ERROR_MESSAGE_BYTES, mrbrt.h): the
+  // record a function with a rescue keeps in its frame.
+  int call_error_bytes = 352;
+  // The deepest block nesting the lowering takes: the runtime's MRBBC_MAX_DEPTH, which sizes every closure.
+  long max_depth = 16;
+  // A frame record is five words unless the frame has a heap frame, an open closure list or a rescue (the runtime's MRBBC_GC_SPLIT);
+  // needs no_rt_direct.
+  bool gc_split = false;
   // Store nil into registers that are dead, on a few edges of each function's control flow, so the collector does not keep
   // their objects (live roots, mrb_lower.cpp's live_clears). --no-live-roots leaves them as they are.
   bool live_roots = true;
@@ -72,11 +83,15 @@ struct LowerOptions {
   // so does an explicit receiver the type facts prove an instance of its class (recv_direct_prepare). The count of such sends
   // goes to stderr.
   bool direct_static_sends = true;
+  // RECV_GUARD (on by default with direct_static_sends; --no-recv-guards turns it off, which a flash-bound target may want):
+  // a send to a receiver the facts do not know tests for the classes of the program that define the name and calls their
+  // method, else takes the lookup.
+  bool recv_guards = true;
   // Call facts: after x.m1 returns, x is an instance of m1's one class, so a later x.m2 keeps the arms of that class's chain
-  // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On for the closed world; no flag.
+  // (call_facts_prepare, call_facts_send_prepare; codegen_call_facts.rb). On by default; --no-call-facts disables it.
   bool call_facts = true;
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
-  // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. Test-only off: MRBBC_LOWER_TEST_OFF.
+  // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
   // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
@@ -86,6 +101,19 @@ struct LowerOptions {
   bool no_flt_inline = false;
   bool no_enter_inline = false;    // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
   bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
+  bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
+  // --static-const: a GETCONST of a constant the program defines at a site the lowering knows reads a slot that the site's
+  // CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while the slot holds no value; word layouts only
+  bool static_const = false;
+  // --closed-consts: the closed world's constants are resolved when lowering (an Integer, nil, true or false constant is inlined, a
+  // class or a value is one global its definition writes), with no lookup, no check and no cache; word layouts only
+  bool closed_consts = false;
+  std::string closed_host;    // --closed-host=FILE: the host's constants (set before RPG2k#initialize runs), read once at its start
+  std::string closed_native;  // --closed-native=FILE: the core and host constants (one per line) read once at the start of the program
+  std::string static_const_only;  // --static-const-only=FILE: only the constants it lists (full names, one per line) get a slot
+  std::string static_const_list;  // --static-const-list=FILE
+  bool static_const_report = false;  // --static-const-report: the GETCONST sites by how statically they resolve, to stderr
+  bool no_const_rom = false;       // CONST_ROM off: a constant's entry is made on the heap (mrbbc_setconst)
   // --no-inline-calls: a direct-bound call of a straight-line method (CALL_INLINE) is lowered as a call, not inlined into the
   // caller's frame
   bool no_inline_calls = false;
@@ -94,9 +122,14 @@ struct LowerOptions {
   bool no_rt_direct = false;
   // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
   bool no_mul_inline = false;
+  // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a class passes the name's slot in the class's
+  // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash).
+  bool ivar_slot_hints = false;
   // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
   // runtime calls) instead of addresses of their strings: an immediate in place of a literal-pool word on Thumb.
-  bool sym_ids = false;
+  bool sym_ids = true;
+  bool strip_symtab = true;
+  bool no_sym_names = true;
   // --prune-uncalled: the bodies of the methods whose name nothing can call are left out (prune_uncalled_bodies in
   // mrb_lower.cpp says when that is sound). keep_names are names called from outside the program (the natives' mrb_funcall,
   // MRB_SYM, the runtime's calls by name); prune_strict also refuses to prune when a send-like call has a non-literal name.
@@ -121,6 +154,11 @@ struct LowerOptions {
   // argument: kTracedReflection in mrb_lower.cpp) reports the name it is called with to the runtime (mrbbc_world_site), which
   // the world dump lists under reflective_sites (docs/notes/mrbbc-world-dump.md). Only scripts/mrbbc-world-dump.rb sets it.
   bool trace_reflection = false;
+  // --source-positions: each function keeps the line it is at (the line of its last call) in a register of its own, and its
+  // record of the collector (MrbbcGCFrame, the runtime built with MRBBC_SOURCE_POSITIONS=1) names the file and that
+  // register, so the runtime can say where the program is (mrbbc_source_positions: caller, a native's location). Needs the
+  // program's debug information (mrbc -g). Off (the default), the output is unchanged.
+  bool source_positions = false;
 };
 
 // Kernel's module functions called on the Kernel constant (`Kernel.puts x`, `Kernel.format(...)`) become self calls

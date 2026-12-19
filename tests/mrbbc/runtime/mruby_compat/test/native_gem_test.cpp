@@ -446,6 +446,21 @@ static void entry(MV *ret) {
   check(mrb_fixnum(mrb_funcall(&M, box, "payload", 0)) == 9, "Box#payload reads the C data (9)");
   check(DATA_PTR(box) != nullptr, "DATA_PTR of a Box is its pointer");
   check(mrb_data_check_get_ptr(&M, mrb_fixnum_value(1), &box_type) == nullptr, "a non-Box has no Box data");
+  /* BORROWED_WALK: nfcx_each_borrowed reports a live borrowed String's bytes and a C data's pointer with its type */
+  {
+    static const char rom[] = "mapped bytes";
+    struct Seen { const char *rom; void *box; int str, data; } seen = {rom, DATA_PTR(box), 0, 0};
+    mrb_value b = mrb_str_new_static(&M, rom, 12);
+    nfcx_each_borrowed(
+        &M, [](const char *p, long n, void *ctx) { Seen *s = (Seen *)ctx; s->str += p == s->rom && n == 12; },
+        [](void *ptr, const mrb_data_type *t, void *ctx) { Seen *s = (Seen *)ctx; s->data += ptr == s->box && t == &box_type; },
+        &seen);
+    check(seen.str == 1 && seen.data == 1, "nfcx_each_borrowed reports the borrowed String and the Box's data");
+    check(RSTRING_PTR(b) == rom, "the walk leaves a borrowed String in place");
+    /* mruby's NOFREE: a borrowed String's bytes stay valid, so a native may keep a pointer into them (lcf's mapped views) */
+    check(RSTR_NOFREE_P(mrb_str_ptr(b)) && mrb_str_ptr(b)->as.heap.ptr == rom, "a borrowed String is NOFREE");
+    check(!RSTR_NOFREE_P(mrb_str_ptr(mrb_str_new_cstr(&M, "own"))), "a String with its own bytes is not NOFREE");
+  }
   {
     mrb_value raw = mrb_obj_value(mrb_obj_alloc(&M, MRB_TT_DATA, box_cls));
     check(DATA_PTR(raw) == nullptr && DATA_TYPE(raw) == nullptr, "a new data object has a null pointer and type");
@@ -555,11 +570,37 @@ static void entry(MV *ret) {
   *ret = mrb_nil_value();
 }
 
+static void exit_3(void *) {
+  MV status = mrb_fixnum_value(3), r = mrb_nil_value();
+  mrbbc_exit(&r, &status);
+}
+
+/* exit under mrbbc_run_status, caught as an embedder's protected call catches it, then raised on as a native method does */
+static void exit_entry(MV *ret) {
+  MrbbcCallError err;
+  memset(&err, 0, sizeof err);
+  check(!mrbbc_protect(exit_3, NULL, &err), "exit raises");
+  mrb_value exc = nfcx_error_object(&M, &err);
+  check(MRB_EXC_EXIT_P(mrb_obj_ptr(exc)), "MRB_EXC_EXIT_P is true for exit's exception");
+  mrb_value std_err = mrb_nil_value(), base = mrb_nil_value(), hit = mrb_nil_value();
+  mrbbc_getconst(&std_err, "StandardError");
+  mrbbc_getconst(&base, "Exception");
+  mrbbc_rescue_match(&hit, &exc, &std_err);
+  check(!mrb_test(hit), "rescue => e does not take exit");
+  mrbbc_rescue_match(&hit, &exc, &base);
+  check(mrb_test(hit), "rescue Exception takes exit");
+  *ret = mrb_nil_value();
+  mrb_exc_raise(&M, exc);
+}
+
 int main(int argc, char **argv) {
   MV ret = {0};
   (void)argc;
   mrbbc_progname = argv[0];
   mrbbc_run(entry, &ret);
+  MrbbcCallError err;
+  check(mrbbc_run_status(exit_entry, &ret, &err) == MRBBC_RUN_EXIT, "exit's exception, raised again, ends the run as an exit");
+  check(mrbbc_run_exit_status() == 3, "the exit keeps its status");
   if (gc_stress()) printf("collections during the run: %ld\n", mrbbc_gc_count());
   printf(failures ? "native gem milestone FAILED\n" : "native gem milestone OK\n");
   return failures ? 1 : 0;

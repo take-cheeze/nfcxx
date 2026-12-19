@@ -1,0 +1,1 @@
+- Reduce Rust monomir instructions by proving unsigned bounds, reusing shared field reads and constructing large enum returns directly in the result buffer.

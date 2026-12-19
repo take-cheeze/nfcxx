@@ -18,7 +18,8 @@
 
 /* a counting runtime (MRBBC_RC, MRBBC_RC_VERIFY): a value the layer stores in a counted slot (a frame's, a register) is counted
  * there, because leaving the frame or overwriting the register releases it */
-#if (defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)
+#if ((defined(MRBBC_RC) && MRBBC_RC) || (defined(MRBBC_RC_VERIFY) && MRBBC_RC_VERIFY)) && \
+    !(defined(MRBBC_RC_DEFERRED) && MRBBC_RC_DEFERRED)
 #define nfcx_rc_count(v) mrbbc_rc_inc_word((v).w)
 #else
 #define nfcx_rc_count(v) ((void)0)
@@ -185,10 +186,12 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   return 1;
 }
 
-/* installed by nfcx_state_init: the hook of the mrbbc runtime, and the state the C functions get */
+static inline int nfcx_dup_alloc(MV *made, const MV *recv);  /* below, with the data objects */
+/* installed by nfcx_state_init: the hooks of the mrbbc runtime, and the state the C functions get */
 static inline void nfcx_native_install(mrb_state *M) {
   nfcx_M = M;
   mrbbc_set_native_hook(nfcx_native_hook);
+  mrbbc_set_dup_alloc_hook(nfcx_dup_alloc);
 }
 
 /* the arity of an aspec, as the runtime's registration takes it (min, max; max -1 with a rest parameter) */
@@ -573,7 +576,23 @@ static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
   b->slot = &b->own;
   b->t = t;
   mrbbc_foreign_new_marked(&box, &nfcx_data_domain_tag, b, nfcx_data_release, nfcx_data_mark);
+  mrbbc_arena_keep(&box);  /* (held across the ivar's allocation) */
   mrbbc_setiv(&v, nfcx_data_ivar, &box);
+}
+
+/* dup and clone of a C data object (mrbrt.c's dup alloc hook): the copy is a new instance with a data box of its own, empty,
+ * of the same type, as mruby's copy of an MRB_TT_DATA object has no data until its initialize_copy makes it. Sharing the
+ * original's box would make the copy an alias of the original's C struct. */
+static inline int nfcx_dup_alloc(MV *made, const MV *recv) {
+  nfcx_data_box *b;
+  MV cls;
+  if (mrbbc_tag(recv) != MRBBC_OBJ) return 0;
+  b = nfcx_data_box_of(*recv);
+  if (b == NULL) return 0;
+  mrbbc_obj_class(&cls, recv);
+  mrbbc_alloc(made, &cls);
+  mrb_data_init(*made, NULL, b->t);
+  return 1;
 }
 
 static inline RData *mrb_data_object_alloc(mrb_state *M, RClass *c, void *p, const mrb_data_type *t) {
@@ -689,8 +708,11 @@ static inline mrb_value mrb_str_new_static(mrb_state *M, const char *s, size_t n
   mrb_value v;
   (void)M;
   mrbbc_str_new_static(&v, s, (long)n);  /* borrowed, as mruby's NOFREE String: the bytes are not copied */
-  return v;
+  return nfcx_out(v);
 }
+#ifndef mrb_str_new_lit
+#define mrb_str_new_lit(M, lit) mrb_str_new_static((M), (lit), sizeof(lit) - 1)
+#endif
 static inline void mrb_str_cat_cstr(mrb_state *M, mrb_value s, const char *c) { mrb_str_buf_cat(M, s, c, strlen(c)); }
 static inline void mrb_str_cat(mrb_state *M, mrb_value s, const char *p, mrb_int n) { mrb_str_buf_cat(M, s, p, (size_t)n); }
 static inline char *mrb_str_to_cstr(mrb_state *M, mrb_value s) {
@@ -941,6 +963,9 @@ typedef struct mrb_method_t {
 } mrb_method_t;
 #define MRB_METHOD_FUNC_P(m) (((m).flags & MRB_METHOD_FUNC_FL) != 0)
 #define MRB_METHOD_FUNC(m) ((m).as.func)
+/* mruby's other names of the two */
+#define MRB_METHOD_CFUNC_P(m) MRB_METHOD_FUNC_P(m)
+#define MRB_METHOD_CFUNC(m) MRB_METHOD_FUNC(m)
 static inline mrb_value nfcx_array_sort_bang(mrb_state *M, mrb_value self) {
   mrb_value blk = mrb_nil_value();
   mrb_value ret = mrb_nil_value();
@@ -955,6 +980,22 @@ static inline mrb_method_t nfcx_method_search(mrb_state *M, RClass *c, mrb_sym s
   m.flags = 0;
   m.as.func = NULL;
   if (!c || !name) return m;
+  {
+    /* the runtime's lookup: a program method is a Ruby one (a proc), a native one the C function of its registry entry */
+    static RProc nfcx_ruby_method;
+    mrb_value t = nfcx_method_target(c);
+    int id = mrbbc_instance_method_id(&t, name);
+    if (id >= MRBBC_NATIVE_ID_BASE && id - MRBBC_NATIVE_ID_BASE < nfcx_native_ids) {
+      const nfcx_native *e = nfcx_native_at(id - MRBBC_NATIVE_ID_BASE);
+      m.flags = MRB_METHOD_FUNC_FL;
+      m.as.func = e->rows != NULL ? e->rows[id - MRBBC_NATIVE_ID_BASE - e->first].fn : e->fn;
+      return m;
+    }
+    if (id >= 0 && id < MRBBC_NATIVE_ID_BASE) {
+      m.as.proc = &nfcx_ruby_method;
+      return m;
+    }
+  }
   if (c->builtin && c->name && strcmp(c->name, "Array") == 0 && strcmp(name, "sort!") == 0) {
     m.flags = MRB_METHOD_FUNC_FL;
     m.as.func = nfcx_array_sort_bang;
@@ -1035,8 +1076,8 @@ static inline double mrb_as_float(mrb_state *M, mrb_value v) {
 }
 
 /* ---- the fork's heap and string internals, for the libraries that read them (lcf: mapped files) ----
- * A string here owns its bytes (mrb_str_new copies them), so no string is NOFREE and nothing refers into a mapped file: the
- * heap walk calls nothing, and the symbol table is empty. */
+ * The heap walk calls nothing and the symbol table is empty (the runtime copies a symbol's name): what refers into memory a
+ * platform maps is a borrowed String (mrb_str_new_static) or a C data's own pointer, which nfcx_each_borrowed reports. */
 #define MRB_EACH_OBJ_OK 0
 #define MRB_EACH_OBJ_BREAK 1
 typedef struct RString {
@@ -1051,13 +1092,43 @@ typedef struct RString {
 } RString;
 #define RSTR_EMBED_P(s) (((s)->flags & 1u) != 0)
 #define RSTR_NOFREE_P(s) (((s)->flags & 2u) != 0)
+/* The header of the String: NOFREE when it borrows its bytes (mrbbc_str_borrowed), so a native that keeps a pointer into a
+ * mapped file's bytes (lcf's ShortArray view) does so here too; never EMBED. A static copy: read it before the next call. */
 static inline RString *mrb_str_ptr(mrb_value v) {
-  static RString copy_header;  /* flags 0: an owned copy, not NOFREE */
-  copy_header.value = v;
-  return &copy_header;
+  static RString header;
+  const char *p = NULL;
+  long n = 0;
+  header.value = v;
+  header.flags = mrbbc_str_borrowed(&v) ? 2u : 0u;
+  mrbbc_str_view(&v, &p, &n);
+  header.as.heap.ptr = (char *)p;
+  header.as.heap.len = (mrb_int)n;
+  return &header;
 }
 typedef int (*mrb_each_obj_fn)(mrb_state *M, RBasic *obj, void *data);
 static inline void mrb_objspace_each_objects(mrb_state *M, mrb_each_obj_fn fn, void *data) { (void)M; (void)fn; (void)data; }
+/* BORROWED_WALK (mrbbc_each_borrowed): after a collection, str for each String that borrows its bytes and data for each
+ * C data object (its pointer and type), so a native that knows its type finds the bytes it borrows. */
+typedef struct nfcx_borrowed_walk {
+  void (*str)(const char *p, long n, void *ctx);
+  void (*data)(void *ptr, const mrb_data_type *t, void *ctx);
+  void *ctx;
+} nfcx_borrowed_walk;
+static inline void nfcx_borrowed_str(const char *p, long n, void *walk_v) {
+  const nfcx_borrowed_walk *w = (const nfcx_borrowed_walk *)walk_v;
+  if (w->str != NULL) w->str(p, n, w->ctx);
+}
+static inline void nfcx_borrowed_box(void *box_v, void *walk_v) {
+  const nfcx_data_box *b = (const nfcx_data_box *)box_v;
+  const nfcx_borrowed_walk *w = (const nfcx_borrowed_walk *)walk_v;
+  if (w->data != NULL) w->data(*b->slot, b->t, w->ctx);
+}
+static inline void nfcx_each_borrowed(mrb_state *M, void (*str)(const char *p, long n, void *ctx),
+                                      void (*data)(void *ptr, const mrb_data_type *t, void *ctx), void *ctx) {
+  nfcx_borrowed_walk w = {str, data, ctx};
+  (void)M;
+  mrbbc_each_borrowed(nfcx_borrowed_str, &nfcx_data_domain_tag, nfcx_borrowed_box, &w);
+}
 
 /* ---- the collector's type counts and the value-type names (profiler.cxx) ----
  * mrb_gc_type_counts gives each mrb_vtype its live and ever-allocated counts, from the runtime's collector. The table of names

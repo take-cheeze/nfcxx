@@ -896,7 +896,7 @@ class Fn {
     if (needs_symtab_) symtab_ = cv("\1symtab");
     scanning_ = false;
     ntmp_cur_ = ntmp_max_ = 0;
-    if (unbox) unbox_vars(body);
+    unbox_vars(body, unbox);
 
     // the file and its strict_types, for errors and the builtins
     at_file();
@@ -938,11 +938,24 @@ class Fn {
       out << "  (slot \"calls\" (array " << ncall_max_ << " (struct \"PV\")) " << ncall_max_ * 16 << " 8)\n";
     if (ub_scratch_)
       out << "  (slot \"ubscratch\" (array " << ub_scratch_ << " (struct \"PV\")) " << ub_scratch_ * 16 << " 8)\n";
-    out << "  (eval (call void &\"phprt_frame_init\" $\"frame\" " << c_int(n) << "))\n";
+    if (n <= kInlineFrameInitMax) {
+      // a small frame is zeroed by stores (its two words per slot): no call
+      for (int i = 0; i < n; ++i)
+        for (int w = 0; w < 2; ++w) {
+          std::string a = reg();
+          out << "  (let " << a << " (ptr long) (offset $\"frame\" " << i * 16 + w * 8 << "))\n";
+          out << "  (store long " << a << " (const long 0))\n";
+        }
+    } else {
+      out << "  (eval (call void &\"phprt_frame_init\" $\"frame\" " << c_int(n) << "))\n";
+    }
     std::string text = body_.str();
     const std::string fn = c_int(n);
     for (size_t at = text.find(kFrameN); at != std::string::npos; at = text.find(kFrameN, at + fn.size()))
       text.replace(at, std::strlen(kFrameN), fn);
+    const std::string nt = c_int(ntmp_max_);
+    for (size_t at = text.find(kTempsN); at != std::string::npos; at = text.find(kTempsN, at + nt.size()))
+      text.replace(at, std::strlen(kTempsN), nt);
     out << text << ")\n";
     return out.str();
   }
@@ -1104,6 +1117,8 @@ class Fn {
   std::map<std::string, int> cv_;
   int ncv_ = 0;
   static constexpr const char *kFrameN = "@FRAME_N@";
+  static constexpr int kInlineFrameInitMax = 8;  // frames up to this many slots are zeroed inline
+  static constexpr const char *kTempsN = "@TEMPS_N@";  // the temporaries of the frame, when the variables need no release
   int ntmp_cur_ = 0, ntmp_max_ = 0;
   int ntmp_hw_ = 0;  // the temporaries an expression statement used: [its start, ntmp_hw_)
   int labels_ = 0;
@@ -1285,6 +1300,24 @@ class Fn {
     return r;
   }
 
+  // The PV a place names, for the inline paths: the place itself, or, for a reference (the variables of top-level code
+  // are references to the globals), the value it refers to, read through inline (a reference never holds another).
+  // An unboxed variable keeps its token. The runtime's calls keep the place and resolve it themselves.
+  std::string deref_at(const std::string &p) {
+    if (ub_of(p)) return p;
+    std::string q = reg(), t = reg(), c = reg(), lend = label();
+    line("(let " + q + " " + kPV + " (offset " + p + " 0))");
+    line("(let " + t + " int (load int " + p + "))");
+    line("(let " + c + " bool (ne int " + t + " " + c_int(PHP_REFERENCE) + "))");
+    goto_if(c, lend);
+    std::string a = reg(), rv = reg();
+    line("(let " + a + " " + kPtr + " (offset " + p + " 8))");
+    line("(let " + rv + " " + kPtr + " (load " + kPtr + " " + a + "))");
+    line("(set " + q + " (offset " + rv + " 8))");
+    raw_label(lend);
+    return q;
+  }
+
   // DST = A op B, with an inline path when both are integers (and for arithmetic and comparisons, numbers).
   void binop_at(int op, const std::string &dst, const std::string &a, const std::string &b) {
     bool arith = op == PHPOP_ADD || op == PHPOP_SUB || op == PHPOP_MUL;
@@ -1299,13 +1332,14 @@ class Fn {
       call_out("phprt_binop", {c_int(op), dst, a, b});
       return;
     }
+    std::string ai = deref_at(a), bi = deref_at(b), di = deref_at(dst);
     bool flt = hot_ > 0 && (arith || div || (cmp && !ident));  // a float path
     std::string lslow = label(), ldone = label(), lflt = label();
     std::string miss = flt ? lflt : lslow;
     if (!div) {
-      guard_tag(a, PHP_LONG, miss);
-      guard_tag(b, PHP_LONG, miss);
-      std::string x = long_at(a), y = long_at(b);
+      guard_tag(ai, PHP_LONG, miss);
+      guard_tag(bi, PHP_LONG, miss);
+      std::string x = long_at(ai), y = long_at(bi);
       if (arith) {
         std::string r;
         if (op == PHPOP_MUL) {
@@ -1319,13 +1353,13 @@ class Fn {
                                           : op2("and", "long", op2("xor", "long", x, y), op2("xor", "long", x, r));
           goto_if(op2("lt.s", "long", m, c_long(0), "bool"), lslow);
         }
-        put_long(dst, r);
+        put_long(di, r);
       } else if (mod) {
         // % 0 throws, % -1 is 0 (and INT64_MIN % -1 would trap): the runtime's
         goto_if(op2("le.u", "long", op2("wadd", "long", y, c_long(1)), c_long(1), "bool"), lslow);
-        put_long(dst, op2("crem", "long", x, y));
+        put_long(di, op2("crem", "long", x, y));
       } else if (bits) {
-        put_long(dst, op2(op == PHPOP_BAND ? "and" : op == PHPOP_BOR ? "or" : "xor", "long", x, y));
+        put_long(di, op2(op == PHPOP_BAND ? "and" : op == PHPOP_BOR ? "or" : "xor", "long", x, y));
       } else {
         std::string c;
         switch (op) {
@@ -1336,7 +1370,7 @@ class Fn {
           case PHPOP_GT: c = op2("lt.s", "long", y, x, "bool"); break;
           default: c = op2("le.s", "long", y, x, "bool"); break;
         }
-        put_bool(dst, c);
+        put_bool(di, c);
       }
       jump(ldone);
     }
@@ -1344,16 +1378,16 @@ class Fn {
       raw_label(lflt);
       if (div) {
         // an integer quotient is the runtime's (int when exact): one operand must be a float here
-        std::string ta = tag_at(a), tb = tag_at(b);
+        std::string ta = tag_at(ai), tb = tag_at(bi);
         std::string bothint = op2("and", "bool", op2("eq", "int", ta, c_int(PHP_LONG), "bool"),
                                   op2("eq", "int", tb, c_int(PHP_LONG), "bool"));
         goto_if(bothint, lslow);
       }
-      std::string x = num_at(a, lslow), y = num_at(b, lslow);
+      std::string x = num_at(ai, lslow), y = num_at(bi, lslow);
       if (arith || div) {
         if (div) goto_if(op2("eq", "double", y, "(const double 0)", "bool"), lslow);
         const char *o = op == PHPOP_ADD ? "fadd" : op == PHPOP_SUB ? "fsub" : op == PHPOP_MUL ? "fmul" : "fdiv";
-        put_double(dst, op2(o, "double", x, y));
+        put_double(di, op2(o, "double", x, y));
       } else {
         // IEEE comparisons are PHP's for floats: NAN compares false, and != is the negation of ==
         std::string c;
@@ -1365,7 +1399,7 @@ class Fn {
           case PHPOP_GT: c = op2("lt.f", "double", y, x, "bool"); break;
           default: c = op2("le.f", "double", y, x, "bool"); break;
         }
-        put_bool(dst, c);
+        put_bool(di, c);
       }
       jump(ldone);
     }
@@ -1378,12 +1412,13 @@ class Fn {
   void incdec_at(int op, const std::string &p, const std::string &dst) {
     std::string lslow = label(), ldone = label();
     bool inc = op == PHPOP_PRE_INC || op == PHPOP_POST_INC;
-    guard_tag(p, PHP_LONG, lslow);
-    std::string x = long_at(p);
+    std::string pi = deref_at(p);
+    guard_tag(pi, PHP_LONG, lslow);
+    std::string x = long_at(pi);
     goto_if(op2("eq", "long", x, inc ? "(const long 9223372036854775807)" : "(const long -9223372036854775808)", "bool"),
             lslow);
     std::string n = op2(inc ? "wadd" : "wsub", "long", x, c_long(1));
-    put_long(p, n);
+    put_long(pi, n);
     if (dst != kNullPV) put_long(dst, op == PHPOP_PRE_INC || op == PHPOP_PRE_DEC ? n : x);
     jump(ldone);
     raw_label(lslow);
@@ -1463,6 +1498,8 @@ class Fn {
     return false;
   }
   bool no_inline_ = false;
+  bool own_args_ = false;  // this call hands its arguments over (phprt_args_owned): see prologue
+  std::string owned_;     // the register holding that flag
   int hot_ = 0;  // loops being lowered
 
   // The truth of the value at P as an int register, inline for booleans and integers.
@@ -1658,6 +1695,7 @@ class Fn {
   };
   std::map<int, Unboxed> ub_;
   bool ub_active_ = false;  // the function's code may use unboxed values
+  bool scalar_only_ = false;  // every variable of the function holds a scalar (see unbox_vars)
   int ub_next_ = 1 << 24;   // the pseudo frame indices of temporaries and constants
   int ub_scratch_ = 0;      // scratch values a line needs at most
 
@@ -2053,11 +2091,12 @@ class Fn {
     return U_ANY;
   }
 
-  void unbox_vars(const std::vector<const Value *> &body) {
+  // The analysis runs for every function (scalar_only_ needs it); the registers are made only when regs (--unbox).
+  void unbox_vars(const std::vector<const Value *> &body, bool regs) {
+    scalar_only_ = false;
     if (d_->kind == FnDecl::Main || d_->generator || needs_symtab_) return;
     for (const Value *s : body) ub_walk(*s);
     if (!ub_ok_) return;
-    ub_active_ = true;
     for (const FnDecl::Use &u : d_->uses) ub_bad_.insert(u.name);
     ub_bad_.insert("this");
     if (d_->params)
@@ -2092,6 +2131,12 @@ class Fn {
         }
       }
     }
+    // every variable holds a scalar (or nothing): a function's return releases only its temporaries
+    scalar_only_ = !names_func_args(d_->stmts);
+    for (const auto &kv : cv_)
+      if (ub_bad_.count(kv.first)) scalar_only_ = false;
+    if (!regs) return;
+    ub_active_ = true;
     for (const auto &kv : cv_) {
       if (ub_bad_.count(kv.first)) continue;
       Unboxed u{reg(), reg(), reg(), 0};
@@ -2179,7 +2224,54 @@ class Fn {
 
   // ---------------------------------------------------------------- functions
 
+  // A parameter bound to its argument: a by-value one takes it over when the call handed its arguments over (see
+  // prologue), else assigns a copy, as before.
+  void bind_arg(const char *bind, const std::string &slot, const std::string &arg) {
+    // (an unboxed parameter is a register: the assignment the runtime path does for it stays)
+    if (std::strcmp(bind, "phprt_assign") != 0 || !own_args_ || ub_of(slot)) {
+      call(bind, {slot, arg});
+      return;
+    }
+    // the argument's two words move into the parameter, which is empty (a fresh frame), and the argument is emptied: no
+    // reference count changes. An undefined or a reference argument goes the way of phprt_assign.
+    std::string lassign = label(), lend = label();
+    branch(owned_, true, lassign);
+    std::string t = tag_at(arg);
+    goto_if(op2("eq", "int", t, c_int(PHP_UNDEF), "bool"), lassign);
+    goto_if(op2("eq", "int", t, c_int(PHP_REFERENCE), "bool"), lassign);
+    std::string a0 = reg(), a1 = reg(), d1 = reg(), s1 = reg();
+    line("(let " + a0 + " long (load long " + arg + "))");
+    line("(let " + a1 + " (ptr long) (offset " + arg + " 8))");
+    line("(let " + s1 + " long (load long " + a1 + "))");
+    line("(let " + d1 + " (ptr long) (offset " + slot + " 8))");
+    line("(store long " + slot + " " + a0 + ")");
+    line("(store long " + d1 + " " + s1 + ")");
+    line("(store long " + arg + " (const long 0))");
+    line("(store long " + a1 + " (const long 0))");
+    jump(lend);
+    put_label(lassign);
+    call("phprt_assign", {slot, arg});
+    put_label(lend);
+  }
+  // Whether a direct call handed over its arguments (phprt_args_owned, set just before the call and cleared here, first
+  // of all). Then a by-value parameter takes the argument's value (bind_arg). A function that reads its arguments as an
+  // array (func_get_args reads them after the parameters are bound), and a generator, keeps copying.
+  static bool names_func_args(const Value &v) {
+    if (v.k == Value::Str) {
+      std::string l = lower_ascii(v.s);
+      return l == "func_get_args" || l == "func_get_arg";
+    }
+    if (!v.is_node()) return false;
+    for (const auto &kv : v.n->kids)
+      if (names_func_args(kv.second)) return true;
+    return false;
+  }
   void prologue() {
+    // a generator keeps its arguments for the body it runs later (phprt_gen_new copies them), so it copies too
+    own_args_ = d_->kind != FnDecl::Main && !d_->generator && !names_func_args(d_->stmts);
+    owned_ = reg();
+    line("(let " + owned_ + " int " + (own_args_ ? std::string("(load int @\"phprt_args_owned\")") : std::string("(const int 0)")) + ")");
+    line("(store int @\"phprt_args_owned\" (const int 0))");
     if (has_this_) {
       if (d_->kind == FnDecl::Method || d_->kind == FnDecl::Main) call("phprt_set_obj", {P(cv_.at("this")), "%3"});
       else call("phprt_set_obj", {P(cv_.at("this")), call_ret(kPtr, "phprt_closure_this", {"%3"})});
@@ -2239,7 +2331,7 @@ class Fn {
       line("(let " + arg + " " + kPV + " (offset %1 " + std::to_string(i * 16) + "))");
       const char *bind = p.flag("PARAM_REF") ? "phprt_bind_param" : "phprt_assign";
       if (static_cast<int>(i) < required) {
-        call(bind, {P(slot), arg});
+        bind_arg(bind, P(slot), arg);
       } else {
         std::string lskip = label(), lend = label();
         // given, unless a named call skipped it
@@ -2250,7 +2342,7 @@ class Fn {
         ntmp_cur_ = save;
         jump(lend);
         put_label(lskip);
-        call(bind, {P(slot), arg});
+        bind_arg(bind, P(slot), arg);
         put_label(lend);
       }
       coerce_param(td, slot, static_cast<int>(i + 1), p.str("name"));
@@ -2322,8 +2414,30 @@ class Fn {
   // The way out of the function: what the frame's variables and temporaries hold is released (not for the top-level
   // code, whose variables are the globals), then return. The frame's size is known once the body is done: the
   // placeholder is replaced then.
+  // The release of a few temporaries at the end of a statement: the tag is tested inline, and phprt_release is called only
+  // for an array or a reference (the others need nothing).
+  static constexpr int kInlineReleaseMax = 4;
+  void release_temp_inline(int i) {
+    std::string p = P(i);
+    std::string t = tag_at(p);
+    std::string lrel = label(), lnext = label();
+    goto_if(op2("eq", "int", t, c_int(PHP_ARRAY), "bool"), lrel);
+    goto_if(op2("eq", "int", t, c_int(PHP_REFERENCE), "bool"), lrel);
+    jump(lnext);
+    put_label(lrel);
+    call("phprt_release", {p});
+    put_label(lnext);
+  }
+
   void epilogue() {
-    if (d_->kind != FnDecl::Main) line("(eval (call void &\"phprt_frame_release\" $\"frame\" " + std::string(kFrameN) + "))");
+    if (d_->kind != FnDecl::Main) {
+      if (scalar_only_) {  // the variables are scalars: only the temporaries (after the variables) can hold arrays and references
+        std::string r = reg();
+        line("(let " + r + " " + kPV + " (offset $\"frame\" " + std::to_string(ncv_ * 16) + "))");
+        call("phprt_frame_release", {r, kTempsN});
+      } else
+        line("(eval (call void &\"phprt_frame_release\" $\"frame\" " + std::string(kFrameN) + "))");
+    }
     line("(return)");
   }
 
@@ -2601,9 +2715,13 @@ class Fn {
       ntmp_hw_ = save;
       expr(sv, true);
       if (ntmp_hw_ > save) {
-        std::string r = reg();
-        line("(let " + r + " " + kPV + " (offset $\"frame\" " + std::to_string((ncv_ + save) * 16) + "))");
-        call("phprt_frame_release", {r, c_int(ntmp_hw_ - save)});
+        if (ntmp_hw_ - save <= kInlineReleaseMax) {
+          for (int k = save; k < ntmp_hw_; ++k) release_temp_inline(ncv_ + k);
+        } else {
+          std::string r = reg();
+          line("(let " + r + " " + kPV + " (offset $\"frame\" " + std::to_string((ncv_ + save) * 16) + "))");
+          call("phprt_frame_release", {r, c_int(ntmp_hw_ - save)});
+        }
       }
       if (hw > ntmp_hw_) ntmp_hw_ = hw;
     }
@@ -3891,7 +4009,9 @@ class Fn {
         }
       } else {
         int v = fresh(a);
-        call("phprt_copy", {P(base + static_cast<int>(i)), P(v)});
+        // a temporary of the caller's frame is used once: its value moves into the argument
+        if (v >= ncv_ && v < kCallBase && !ub_.count(v)) call("phprt_move", {P(base + static_cast<int>(i)), P(v)});
+        else call("phprt_copy", {P(base + static_cast<int>(i)), P(v)});
       }
       ntmp_cur_ = save;
     }
@@ -4069,6 +4189,7 @@ class Fn {
       const FnDecl &f = *fit->second;
       args_into(args, base, f.byref, -1);
       store_keep(keep);
+      line("(store int @\"phprt_args_owned\" (const int 1))");  // the callee takes the arguments (prologue)
       call(f.ir, {P(ret), P(base), c_int(n), kNullPtr, kNullPtr});
       after_call();
       release_args(args, base, f.byref, false);

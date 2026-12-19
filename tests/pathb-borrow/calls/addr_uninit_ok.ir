@@ -1,0 +1,5 @@
+(ir-module "addr" (layout (pointer 8) (int 4)))
+(call-effects "take" (returns void) (nothrow) (noescape) (closed) (args (addr int)))
+(function "test" (ret int) (params)
+(slot "x" int 4 4)
+(decl $"x" val) (eval (call void &"take" $"x")) (store int $"x" (const int 1)) (let %1 int (load int $"x")) (return %1))

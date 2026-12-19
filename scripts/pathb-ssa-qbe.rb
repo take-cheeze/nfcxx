@@ -604,6 +604,8 @@ module Qbe
       @zeroed = {}     # a local slot that a bit-field access reads before any store: zeroed (see zero_slot_once)
       @temps = 0
       @types = {}
+      @narrow_loads = {}
+      @wide_loads = {}
       @params_set = {}
       @f16_params = [] # the numbers of the _Float16 parameters (they arrive in an SSE register)
       @slot = {}
@@ -625,6 +627,7 @@ module Qbe
       allocs
       escape_slots if returns_twice?(@blocks)
       plan_phis
+      moved, late = late_increments
       @prof_pad_used = false
       @prof_pass_through = Qbe.prof && Qbe.cxx && @form.drop(2).none? { |p| p.is_a?(Array) && %w[eh-noexcept eh-spec].include?(head(p)) }
       @blocks.each do |b|
@@ -645,7 +648,10 @@ module Qbe
         # instruction after hlt, so the block is cut there.
         halt = items.index { |it| %w[trap unreachable].include?(head(it)) }
         items = items[0..halt] if halt
-        items[0...-1].each { |item| item_lines(item) }
+        items[0...-1].each do |item|
+          item_lines(item) unless head(item) == "let" && moved[item[1]]
+        end
+        late[@cur]&.each { |item| item_lines(item) } unless halt
         pending_phi_operands(@cur)
         item_lines(items.last) if items.any?
       end
@@ -1053,6 +1059,11 @@ module Qbe
       end
       # The scratch word of the inline __atomic_exchange_N loops (atomic_xchg_lines): one per function, as they never nest.
       @lines << "  %axs =l alloc8 8" if xchg_inline? && @blocks.any? { |b| b[2..].any? { |it| contains_xchg?(it) } }
+      # The operand block of the asm-block statements (asm_block_lines): one per function, as the statements never nest. A
+      # block allocated at its statement is dynamic stack in QBE (only an alloc in the start block is a frame slot), so a
+      # statement in a loop that does not return (the emulator loop of erts, process_main) grew the stack at every execution.
+      asm_ops = @blocks.map { |b| b[2..].map { |it| max_asm_operands(it) }.max || 0 }.max || 0
+      @lines << "  %asmb =#{Qbe.kp} alloc#{Qbe.kz} #{Qbe.kz * asm_ops}" if asm_ops > 0
       @share = share_slots
       group = {}   # a representative's index => [size, align] of its group's object: the largest of its members
       @share.each do |m, r|
@@ -1247,6 +1258,16 @@ end
 
     def note_type(item)
       @types[item[1]] = item[2] if %w[let phi].include?(head(item))
+      return unless head(item) == "let" && !Qbe.ptr32
+
+      _, r, t, rv = item
+      # An integer load can extend directly to a long. QBE also
+      # accepts the low word of that long at any original word uses.
+      if head(rv) == "load" && t == rv[1] && t != "bool" && Qbe::INT_W.include?(t)
+        @narrow_loads[r] = true
+      elsif head(rv) == "iconv" && Qbe.cls(t) == "l"
+        @wide_loads[rv[2]] = true
+      end
     end
 
     # The location a failed check reports: the file (its data name, see Qbe.ubfile_data) and the line of the last
@@ -1371,8 +1392,7 @@ end
       ws = Qbe.kz
       kp = Qbe.kp
       raise QbeUnsupported, "asm-block operand of 8 bytes on a 32-bit target" if Qbe.ptr32 && ops.any? { |o| o[:size] == 8 }
-      blk = fresh
-      @lines << "  #{blk} =#{kp} alloc#{ws} #{ws * [ops.size, 1].max}"
+      blk = "%asmb" # allocated in the start block (allocs)
       addrs = {}
       ops.each_with_index do |o, i|
         slot = fresh
@@ -1444,6 +1464,39 @@ end
         walk.call(@form)
         counts
       end
+    end
+
+    # If the only use of i + constant is the incoming value of i on
+    # an unconditional back edge, compute it just before that jump.
+    # This lets QBE update i in place after the body's last read.
+    def late_increments
+      edges = {}
+      @blocks.each do |b|
+        b[2..].each do |phi|
+          next unless head(phi) == "phi"
+          phi[3..].each do |pred, val|
+            next unless val.is_a?(String)
+            src = @block_by_num[pred.to_s]
+            next unless src && head(src.last) == "br" && src.last[1].to_s == b[1].to_s
+            edges[val] = [phi[1], src[1].to_s]
+          end
+        end
+      end
+      moved = {}
+      late = {}
+      return moved, late if edges.empty?
+
+      @blocks.each do |b|
+        b[2..].each do |it|
+          next unless head(it) == "let" && (edge = edges[it[1]])
+          rv = it[3]
+          next unless head(rv) == "wadd" && rv[2] == edge[0] && head(rv[3]) == "const"
+          next unless reg_uses[it[1]] == 2
+          moved[it[1]] = true
+          (late[edge[1]] ||= []) << it
+        end
+      end
+      [moved, late]
     end
 
     def block_label(num) = "b#{num}"
@@ -1706,6 +1759,13 @@ end
         switch_jtab_lines(operand, ranges, tree_default)
         return
       end
+      # A 64-bit operand (the `goto *p` of a computed-goto interpreter: the label id as a pointer-sized integer) is the same
+      # table behind one range test in 64 bits: x - lo below the span, then the low 32 bits index the table. Without it the
+      # dispatch of erts's emulator loop (about 500 labels) was a tree of ten compares per instruction.
+      if Qbe.jtab && !Qbe.ptr32 && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+        switch_jtab_lines(operand, ranges, tree_default, true)
+        return
+      end
       items = switch_items(ranges, cls)
       if items.any? { |it| it[0] == :bits } || items.size >= 4
         switch_tree_lines(operand, cls, Qbe.signed?(switch_operand_type(opnd)), items, tree_default)
@@ -1718,7 +1778,7 @@ end
     # its own block (jtab's targets are distinct) and jumps to one shared block per target, so a target has one
     # predecessor in the IL and a phi there names that block (the jumper, as the chain and the tree do). Holes go to the
     # default. QBE checks the index against the count itself (amd64 emit).
-    def switch_jtab_lines(operand, ranges, default)
+    def switch_jtab_lines(operand, ranges, default, wide = false)
       lo = ranges[0][0]
       span = ranges[-1][1] - lo + 1
       slot_target = Array.new(span, default)
@@ -1729,7 +1789,18 @@ end
         shared[t]
       end
       idx = "%swi#{@cur}"
-      @lines << "  #{idx} =w sub #{operand}, #{lo}"
+      if wide
+        # the range test in 64 bits (unsigned, so a value below lo is out of range too), then the table index in 32
+        idx64 = "%swl#{@cur}"
+        @lines << "  #{idx64} =l sub #{operand}, #{lo}"
+        @lines << "  %swc#{@cur} =w cultl #{idx64}, #{span}"
+        tab = "#{block_label(@cur)}.JT"
+        @lines << "  jnz %swc#{@cur}, @#{tab}, @#{shared_label.call(default)}"
+        @lines << "@#{tab}"
+        @lines << "  #{idx} =w copy #{idx64}"
+      else
+        @lines << "  #{idx} =w sub #{operand}, #{lo}"
+      end
       slots = (0...span).map { |k| "#{block_label(@cur)}.E#{k}" }
       @lines << "  jtab #{idx}, @#{shared_label.call(default)}, " + slots.map { |l| "@#{l}" }.join(", ")
       slots.each_with_index do |label, k|
@@ -2043,7 +2114,7 @@ end
         asan_check(item[2], a, Qbe.size(item[1]), "store")
         @lines << "  #{Qbe.store_op(item[1])} #{v}, #{a}"
       when "store.v" then volatile_store_lines(item)
-      # `(copy N DST SRC)`: N bytes from SRC to DST (the interpreter's copy_cells). QBE's blit copies a byte count.
+      # `(copy N DST SRC)`: N bytes from SRC to DST (the interpreter's copy_cells).
       when "copy"
         # The addresses of a copy are pointers. A register holding a by-value aggregate (a byval parameter) is not one:
         # that ABI case is refused, not emitted.
@@ -2061,7 +2132,7 @@ end
         safe_check(item[3], src, n)
         asan_check(item[3], src, n, "load")
         asan_check(item[2], dst, n, "store")
-        @lines << "  blit #{src}, #{dst}, #{n}"
+        copy_lines(src, dst, n)
       # `(zero-fill N DST)`: clear N bytes at DST (be/nfcxx_ir.c emits it for a zero-initialised object of more than 128
       # stores, as the QBE emitter does: one call of memset).
       when "zero-fill"
@@ -2088,6 +2159,8 @@ end
           return
         end
         raise QbeUnsupported, "statement #{sx(item)}" unless head(item[1]) == "call"
+
+        return if nonzero_scan?(item[1])
 
         # A fetch-and-add whose old value is discarded (a shared_ptr's count) is the same locked xadd, not a libatomic call.
         if atomic_fetch?(item[1])
@@ -2116,10 +2189,12 @@ end
           # The callee returns the aggregate in its own buffer; it is copied to the destination the caller named.
           t = fresh
           @lines << "  #{t} =#{sret.tn} call #{sym}(#{args.join(', ')})"
-          # A blit, not a call: QBE reads a blit's operands as loads and stores, so the slot that held the result is not
-          # an escaping address and slots of calls in different blocks share one frame location (QuickJS's JS_CallInternal
-          # had 800 of them, a 14 KB frame). The result and the destination are distinct objects.
-          @lines << (sret.size.to_i <= 4096 ? "  blit #{t}, #{dest}, #{sret.size}" : "  call $memmove(#{Qbe.kp} #{dest}, #{Qbe.kp} #{t}, #{Qbe.kp} #{sret.size})")
+          # Keeping the address local lets QBE share result slots across calls.
+          if sret.size.to_i <= 4096
+            copy_lines(t, dest, sret.size)
+          else
+            @lines << "  call $memmove(#{Qbe.kp} #{dest}, #{Qbe.kp} #{t}, #{Qbe.kp} #{sret.size})"
+          end
         end
       when "condbr"
         cond = op(item[1])
@@ -2284,7 +2359,9 @@ end
       when "fconv" then float_conv_lines(dst, t, rv[2])
       when "cf2i" then float_to_int_lines(dst, t, rv[2])
       when "call"
-        if atomic_fetch?(rv)
+        if nonzero_scan?(rv)
+          @lines << "  #{dst} =l xbsf #{op(rv[3])}"
+        elsif atomic_fetch?(rv)
           atomic_fetch_lines(dst, c, rv)
         elsif atomic_cas?(rv)
           atomic_cas_lines(dst, rv)
@@ -2402,6 +2479,7 @@ end
           @lines << "  #{raw} =w loadub #{a}"
           @lines << "  #{dst} =w cnew #{raw}, 0"
         else
+          c = "l" if @wide_loads[r] && @narrow_loads[r]
           @lines << "  #{dst} =#{c} #{Qbe.load_op(rv[1])} #{a}"
         end
       when "const", "null", nil
@@ -2440,7 +2518,9 @@ end
         end
         return
       end
-      if dc == "l" && sc == "w"
+      if dc == "l" && @wide_loads[x] && @narrow_loads[x]
+        @lines << "  #{dst} =l copy #{xo}"
+      elsif dc == "l" && sc == "w"
         @lines << "  #{dst} =l #{Qbe.signed?(src) ? 'extsw' : 'extuw'} #{xo}"
       elsif dc == "w" && sc == "l" && t != "bool" && !Qbe::EXT.key?(t)
         @lines << "  #{dst} =w copy #{xo}"
@@ -2451,6 +2531,35 @@ end
       else
         @lines << "  #{dst} =#{dc} copy #{xo}"
       end
+    end
+
+    # Expose short copies to QBE's load forwarding before it lowers blit.
+    # Fetch every word before writing any of them, even for overlapping
+    # ranges. Keep the original byte count for partial words and large copies.
+    def copy_lines(src, dst, size)
+      n = size.to_i
+      if Qbe.ptr32 || n < 8 || n > 32 || n % 8 != 0
+        @lines << "  blit #{src}, #{dst}, #{size}"
+        return
+      end
+      words = []
+      (n / 8).times do |i|
+        addr = copy_address(src, i)
+        value = fresh
+        @lines << "  #{value} =l loadl #{addr}"
+        words << value
+      end
+      words.each_with_index do |value, i|
+        addr = copy_address(dst, i)
+        @lines << "  storel #{value}, #{addr}"
+      end
+    end
+
+    def copy_address(base, i)
+      return base if i == 0
+      addr = fresh
+      @lines << "  #{addr} =l add #{base}, #{i * 8}"
+      addr
     end
 
     # The checks of the interpreter (pathb-ssa.rb, Machine#eval_rv; pathb-egraph.rb, CheckedMachine for the shifts).
@@ -3194,6 +3303,12 @@ end
     # lowering read a stale register (tests/cases/qbe_atomics.cpp, tests/pathb-qbe/cases/gaps_atomic.cpp), and was off.
     ATOMIC_XADD = true
 
+    # Private monomir intrinsic emitted only after the driver probes QBE.
+    def nonzero_scan?(c)
+      c.length == 4 && c[2].is_a?(Ref) && c[2].sigil == "&" &&
+        c[2].raw.delete('"') == "__nfcxx_cttz_nonzero64"
+    end
+
     def atomic_fetch?(c)
       return false unless ATOMIC_XADD && Qbe.xadd
       return false unless atomic_fetch_kind(c)
@@ -3345,6 +3460,14 @@ end
     def atomic_xchg?(c) = !xchg_size(c).nil?
 
     # Whether a form holds an exchange this lowering takes (the scratch slot is needed).
+    # The most operands of an asm-block statement in x, a form (0 for none): the size of the function's operand block.
+    def max_asm_operands(x)
+      return 0 unless x.is_a?(Array)
+      return [x[2..].count { |o| head(o) == "opnd" }, 1].max if head(x) == "asm-block"
+
+      x.map { |y| max_asm_operands(y) }.max || 0
+    end
+
     def contains_xchg?(x)
       return false unless x.is_a?(Array)
       return true if head(x) == "call" && !xchg_size(x).nil?

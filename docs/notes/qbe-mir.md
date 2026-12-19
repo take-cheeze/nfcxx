@@ -769,6 +769,21 @@ the stub alone, 7.8 ms with the counts alone and 7.7 ms with neither. A function
 a function of its unit that is already tiered as its MIR code (`itemof`), and one that is not by its stub. A `break`
 on `NAME [entry]` in gdb so stops calls from the host and from MIR's code only.
 
+**What tiering is worth** (`tests/qbe-mir/tierup.sh --bench`, Linux x86-64): tiering pays when a function runs long
+enough to pay back the stub. After one tier-up each kernel runs at MIR's speed, while the untiered sljit code stays
+several times slower:
+
+| kernel | sljit only (no tiering) | tiered | MIR alone |
+| --- | ---: | ---: | ---: |
+| `kdot(20000)` | 36.6 ms | 7.8 ms | 8.2 ms |
+| `kmatmul(100)` | 17.1 ms | 3.1 ms | 3.2 ms |
+| `kcollatz(300)` | 46.8 ms | 37.9 ms | 38.6 ms |
+| `kfib(32)` | 8.5 ms | 9.9 ms | 10.0 ms |
+
+`kfib` is the one where tiering does not pay: its calls are so many and so short that the stub's cost is not
+recovered, and it lands on MIR's time rather than beating sljit. The 500-function translate test costs about 0.7 ms
+more with tiering (7.2 ms to 7.9 ms), the price of the stubs and counts at link time.
+
 **Making MIR's code.** At start the sljit function gets no MIR function. Translating it to MIR and loading it would
 cost about 10 mprotect calls a function in MIR's thunks, and a lazily linked MIR copy of the 500-function test costs
 34 ms against sljit's 21 ms. Instead, `qbemir_add_il` keeps the unit's text and its symbols (by name, the items of its

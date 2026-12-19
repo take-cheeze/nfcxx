@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <strings.h>
 #include <time.h>
+#include "../../common/nfc_rc.h"
 #include <unistd.h>
 #include <limits.h>
 #include <errno.h>
@@ -59,8 +60,8 @@ static PRef *make_ref_at(PV *place) {
  * included (zend_array_destroy), so that a copy made of an array sharing such a reference no longer sees it held by
  * the dead one (arr_copy) */
 static void drop_arr(PArr *a, int depth) {
-  if (a->rc > 1) {
-    a->rc--;
+  if (nfc_rc_shared(&a->rc)) {
+    nfc_rc_release(&a->rc);
     return;
   }
   if (a->rc != 1 || depth > 64) return;
@@ -68,7 +69,7 @@ static void drop_arr(PArr *a, int depth) {
   for (int64_t e = 0; e < a->n; e++) {
     PV *x = &a->vals[e];
     if (x->tag == PHP_REFERENCE) {
-      if (ref_of(x)->rc > 0) ref_of(x)->rc--;
+      nfc_rc_release(&ref_of(x)->rc);
     } else if (x->tag == PHP_ARRAY) {
       drop_arr(arr(x), depth + 1);
     }
@@ -77,12 +78,15 @@ static void drop_arr(PArr *a, int depth) {
 
 void phprt_release(PV *slot) {
   if (slot->tag == PHP_REFERENCE) {
-    if (ref_of(slot)->rc > 0) ref_of(slot)->rc--;
+    nfc_rc_release(&ref_of(slot)->rc);
   } else if (slot->tag == PHP_ARRAY) {
     drop_arr(arr(slot), 0);
   }
   memset(slot, 0, sizeof *slot);
 }
+
+
+int phprt_args_owned;
 
 void phprt_frame_release(PV *frame, int n) {
   for (int i = 0; i < n; i++)
@@ -94,7 +98,7 @@ void phprt_assign_ref(PV *dst, PV *src) {
   PRef *r = make_ref_at(src);
   if (dst->tag == PHP_REFERENCE && ref_of(dst) == r) return;
   phprt_release(dst);
-  r->rc++;
+  nfc_rc_retain(&r->rc);
   dst->tag = PHP_REFERENCE;
   dst->pad = 0;
   dst->v = (int64_t)(intptr_t)r;
@@ -103,7 +107,7 @@ void phprt_assign_ref(PV *dst, PV *src) {
 /* A raw copy (a reference stays one) */
 void phprt_copy_ref(PV *dst, const PV *src) {
   if (src->tag == PHP_REFERENCE) {
-    ref_of(src)->rc++;
+    nfc_rc_retain(&ref_of(src)->rc);
     *dst = *src;
   } else {
     *dst = pv_copy(src);
@@ -119,7 +123,7 @@ void phprt_assign_ref_or_value(PV *dst, PV *src) {
 
 void phprt_make_ref(PV *slot, PV *target) {
   PRef *r = make_ref_at(target);
-  r->rc++;
+  nfc_rc_retain(&r->rc);
   slot->tag = PHP_REFERENCE;
   slot->pad = 0;
   slot->v = (int64_t)(intptr_t)r;
@@ -128,7 +132,7 @@ void phprt_make_ref(PV *slot, PV *target) {
 void phprt_bind_param(PV *dst, PV *arg) {
   if (arg->tag == PHP_REFERENCE) {
     phprt_release(dst);
-    ref_of(arg)->rc++;
+    nfc_rc_retain(&ref_of(arg)->rc);
     *dst = *arg;
   } else {
     phprt_assign(dst, arg);
@@ -625,7 +629,7 @@ void phprt_init_globals(int argc, char **argv, const char *script) {
   set_pstr(arr_set_cstr(server, "DOCUMENT_ROOT"), cstr(""));
   set_double(arr_set_cstr(server, "REQUEST_TIME_FLOAT"), (double)ts.tv_sec + ts.tv_nsec / 1e9);
   set_long(arr_set_cstr(server, "REQUEST_TIME"), (int64_t)ts.tv_sec);
-  av->rc++;
+  nfc_rc_retain(&av->rc);
   set_parr(arr_set_cstr(server, "argv"), av);
   set_long(arr_set_cstr(server, "argc"), argc);
   static const char *empty[] = {"_GET", "_POST", "_COOKIE", "_FILES", "_REQUEST", NULL};
@@ -2508,7 +2512,7 @@ void phprt_variadic(PV *dst, PV *args, int nargs, int first) {
   for (int i = first; i < nargs; i++) {
     PV *slot = arr_append(a);
     if (args[i].tag == PHP_REFERENCE) {
-      ref_of(&args[i])->rc++;
+      nfc_rc_retain(&ref_of(&args[i])->rc);
       *slot = args[i];
     } else {
       *slot = pv_copy(&args[i]);

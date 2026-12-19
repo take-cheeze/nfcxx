@@ -1,0 +1,2 @@
+1
+test: uninitialized: buf[20..21]

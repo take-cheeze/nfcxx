@@ -178,6 +178,7 @@ class CModule {
 
  private:
   CModule() {}
+  static std::shared_ptr<CModule> from_handle(const CProgram& program, void* handle);   // binds nfcuop_run of a loaded library
   CProgram prog_;
   void* handle_ = nullptr;
   int (*fn_)(const void* const*, void* const*) = nullptr;                      // static programs

@@ -1,0 +1,8 @@
+(ir-module "calls" (layout (pointer 8) (int 4)))
+(call-effects "snp" (returns int) (nothrow) (noescape) (closed) (args (counted-write-str char 1) (value unsigned_long)))
+(function "test" (ret char) (params )
+(slot "buf" (array 32 char) 32 1)
+(decl $"buf" val)
+(let %0 int (call int &"snp" $"buf" (const unsigned_long 32)))
+(let %1 char (load char (offset $"buf" 20)))
+(scope-end $"buf") (return %1))

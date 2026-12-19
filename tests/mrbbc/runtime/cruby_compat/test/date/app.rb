@@ -191,36 +191,6 @@ end
 
 require 'date_core'
 
-# Comparable stand-in: Init includes Comparable into Date, which the runtime has no value for (the layer's rb_include_module skips
-# it), so Date's < > <= >= == between? are defined here. CRuby's Comparable is there, so this block is not defined there.
-unless defined?(Comparable)
-  class Date
-    def <(other)
-      (self <=> other) < 0
-    end
-
-    def >(other)
-      (self <=> other) > 0
-    end
-
-    def <=(other)
-      (self <=> other) <= 0
-    end
-
-    def >=(other)
-      (self <=> other) >= 0
-    end
-
-    def ==(other)
-      other.is_a?(Date) && (self <=> other) == 0
-    end
-
-    def between?(min, max)
-      self >= min && self <= max
-    end
-  end
-end
-
 def show(label)
   value = yield
   puts "#{label}: #{value.is_a?(String) ? value.b.inspect : value.inspect}"
@@ -249,6 +219,7 @@ show('cweek') { [d.cwyear, d.cweek, d.cwday] }
 show('upto') { Date.new(2001, 2, 27).upto(Date.new(2001, 3, 2)).map(&:day) }
 show('<=> and ===') { [d <=> Date.new(2001, 2, 4), d == Date.new(2001, 2, 3)] }
 show('comparison operators') { [d < Date.new(2001, 2, 4), d > Date.new(2001, 2, 4), d.between?(Date.new(2001, 1, 1), Date.new(2001, 12, 31))] }
+show('clamp and <=') { [d.clamp(Date.new(2001, 3, 1), Date.new(2001, 4, 1)).to_s, d.clamp(Date.new(2001, 1, 1)..Date.new(2001, 1, 9)).to_s, d.clamp(Date.new(2001, 1, 1), Date.new(2001, 12, 1)).to_s, d <= d, d != Date.new(2001, 2, 4)] }
 show('Date.parse') { Date.parse('2001-02-03').to_s }
 show('Date.parse month name') { Date.parse('3 Feb 2001').to_s }
 show('Date.strptime') { Date.strptime('03/02/2001', '%d/%m/%Y').to_s }

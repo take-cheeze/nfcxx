@@ -735,6 +735,15 @@ int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) {
   execvp(opts->file, opts->args);
   return -errno;
 }
+int mrbbc_uv_dup(int fd) {
+  int r = dup(fd);
+  return r < 0 ? -errno : r;
+}
+int mrbbc_uv_dup2(int oldfd, int newfd) {
+  return dup2(oldfd, newfd) < 0 ? -errno : 0;
+}
 #else
 int mrbbc_uv_exec(const MrbbcUvChildOpts *opts) { (void)opts; return UV_ENOSYS; }
+int mrbbc_uv_dup(int fd) { (void)fd; return UV_ENOSYS; }
+int mrbbc_uv_dup2(int oldfd, int newfd) { (void)oldfd; (void)newfd; return UV_ENOSYS; }
 #endif

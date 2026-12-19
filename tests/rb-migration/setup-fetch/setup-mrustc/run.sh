@@ -11,7 +11,9 @@ setup() {
   cat > "$SB/hooks/git" <<'H'
 #!/bin/bash
 case "$*" in
-  *" checkout "*) [ -z "$FAKE_CHECKOUT_FAIL" ] || exit 128 ;;
+  write-tree) echo 7d1d6f60fcf0ec662393d5277aedcbbeb61c3ecc ;;
+  *" commit-tree "*) echo fake-commit ;;
+  checkout*) [ -z "$FAKE_CHECKOUT_FAIL" ] || exit 128 ;;
   clone*) mkdir -p "${@: -1}/.git" ;;
 esac
 exit 0
@@ -33,6 +35,11 @@ setup_built() {                        # the compiler and the library are built:
   printf '#!/bin/sh\n' > "$SB/repo/build/mrustc/src/bin/mrustc"
   chmod +x "$SB/repo/build/mrustc/src/bin/mrustc"
   : > "$SB/repo/build/mrustc/src/output-1.90.0/libstd.rlib.o"
+  echo 7d1d6f60fcf0ec662393d5277aedcbbeb61c3ecc > "$SB/repo/build/mrustc/built-tree"
+}
+setup_stale() {
+  setup_built_with_checkout
+  echo previous-tree > "$SB/repo/build/mrustc/built-tree"
 }
 setup_built_with_checkout() {          # the same, with a checkout: FORCE=1 rebuilds it without a clone
   setup_built
@@ -45,6 +52,7 @@ rbm_case parlevel-empty setup "PARLEVEL="
 rbm_case clone-repo-override setup "MRUSTC_REPO=https://example.test/fork/mrustc.git"
 rbm_case checked-out setup_checked_out "PARLEVEL=2"
 rbm_case built-skip setup_built ""
+rbm_case built-stale setup_stale "PARLEVEL=2"
 rbm_case built-force setup_built_with_checkout "FORCE=1 PARLEVEL=2"
 rbm_case make-fails setup "FAKE_MAKE_FAIL=RUSTCSRC"
 rbm_case checkout-fails setup "FAKE_CHECKOUT_FAIL=1"

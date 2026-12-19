@@ -1009,7 +1009,8 @@ void write_stub(const Obj *u, const std::string &dir, const std::string &owner) 
   // Named as the libraries ask for it; ld.so also matches a later request for the soname against the loaded stub.
   std::string path = dir + "/" + u->needed_as, tmp = path + ".tmp";
   FILE *f = fopen(tmp.c_str(), "wb");
-  if (!f || fwrite(b.data(), 1, b.size(), f) != b.size() || fclose(f) != 0) die("cannot write " + tmp);
+  const size_t b_size = b.size();  // before data(): data()'s exclusive loan of b would conflict with a later b.size()
+  if (!f || fwrite(b.data(), 1, b_size, f) != b_size || fclose(f) != 0) die("cannot write " + tmp);
   chmod(tmp.c_str(), 0755);
   if (rename(tmp.c_str(), path.c_str()) != 0) die("cannot rename " + tmp + " to " + path + ": " + strerror(errno));
   note("stub " + path);
@@ -1887,10 +1888,12 @@ int main(int argc, char **argv) {
   std::string tmp = out + ".tmp";
   FILE *f = fopen(tmp.c_str(), "wb");
   if (!f) die("cannot write " + tmp + ": " + strerror(errno));
-  bool ok = fwrite(img.data(), 1, img.size(), f) == img.size() && fseek(f, meta_off, SEEK_SET) == 0 &&
-            fwrite(mb.data(), 1, mb.size(), f) == mb.size() &&
-            fwrite(shstr.data.data(), 1, shstr.data.size(), f) == shstr.data.size() &&
-            fseek(f, shoff, SEEK_SET) == 0 && fwrite(sh.data(), sizeof(Elf64_Shdr), sh.size(), f) == sh.size();
+  // The sizes first: data()'s exclusive loan of a non-const object would conflict with a later size() in the same call.
+  const size_t img_size = img.size(), mb_size = mb.size(), shstr_size = shstr.data.size(), sh_count = sh.size();
+  bool ok = fwrite(img.data(), 1, img_size, f) == img_size && fseek(f, meta_off, SEEK_SET) == 0 &&
+            fwrite(mb.data(), 1, mb_size, f) == mb_size &&
+            fwrite(shstr.data.data(), 1, shstr_size, f) == shstr_size &&
+            fseek(f, shoff, SEEK_SET) == 0 && fwrite(sh.data(), sizeof(Elf64_Shdr), sh_count, f) == sh_count;
   ok = fclose(f) == 0 && ok;
   if (!ok) die("cannot write " + tmp);
   chmod(tmp.c_str(), 0755);

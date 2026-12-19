@@ -26,7 +26,8 @@ int main(int argc, char **argv) {
   try {
     mpy::Module m = mpy::load(bytes.data(), bytes.size());
     std::string text = mpy::lower_module_text(m, name);
-    std::fwrite(text.data(), 1, text.size(), stdout);
+    const size_t text_size = text.size();  // before data(): its exclusive loan of text conflicts with a later size()
+    std::fwrite(text.data(), 1, text_size, stdout);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "mpy_lower: %s\n", e.what());
     return 3;

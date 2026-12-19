@@ -75,6 +75,7 @@ static inline mrb_value mrb_exc_new_str(mrb_state *M, RClass *c, mrb_value str) 
     e.exception = mrb_nil_value();
     mrbbc_rescue_class(&obj, &e);
   }
+  mrbbc_arena_keep(&obj);  /* (held across the ivar's allocation) */
   mrbbc_setiv(&obj, "mesg", &str);
   return obj;
 }

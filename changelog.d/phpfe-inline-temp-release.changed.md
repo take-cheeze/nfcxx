@@ -1,0 +1,1 @@
+phpfe: at the end of a statement, the temporaries it used are released with the tag tested inline: the runtime is called only for an array or a reference. Up to four temporaries; more use the call as before. About 9% fewer instructions than the previous release on the fib benchmark.

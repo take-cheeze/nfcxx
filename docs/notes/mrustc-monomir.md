@@ -4,15 +4,327 @@ Status: **native QBE route implemented; library crates too.** `scripts/mrustc-mo
 `-C codegen-type=monomir` output through `scripts/monomir-to-pathb.rb`, Path B IR and QBE (the SSA route,
 `scripts/pathb-ssa-build`). The program and its reachable generic functions use this route; the remaining crate
 functions link against mrustc's gcc-built objects. With `MRUSTC_MONOMIR_OWN=1` every function of the dump is
-translated (static), so the standard library code the program reaches runs through QBE too. The C route
-(`scripts/mrustc-nfcc.sh`, see `mrustc-frontend.md`) remains available.
+translated (static), so the standard library code the program reaches runs through QBE too. The [C route](mrustc-frontend.md) documents the earlier cproc pipeline.
 
-Run `tests/mrustc/run-monomir.sh` for the runtime suite (21 programs: integer matches, atomics, threads, 128-bit
-arithmetic, bit intrinsics, string matches, unsized values, enum niches, drop flags, ...); it passes with and without `MRUSTC_MONOMIR_OWN=1`. Run real crates
-with `tests/realworld/run_mrustc.sh --monomir [case...]`; the driver reads the dump's `crate` records to find
-dependency objects, including crates supplied through `--extern`. (Last checked before the library-crate work:
-the regex and batch cases pass; Serde JSON prints the first three expected lines and then aborts during serialization,
-its `State::eq` receiving an invalid state byte.) A type's `#type_id`, which the dump does not have, is the address of
+Run `scripts/setup-mrustc.sh` to build Rust 1.90.0. Setup replays the changes from
+`take-cheeze/mrustc` at `6c360afd` on `thepowersgang/mrustc` at `a183c7b4`. It then applies the inline metadata and
+field layout changes through `faadb37e` and the local `scripts/mrustc-inline.patch`. It verifies the
+resulting Git tree before checkout. This keeps the fork's scope markers for borrow checking and adds support
+for bounds such as `Iterator<Item = impl AsRef<[u8]>>`. The compiler and library must be rebuilt
+together because upstream changed how it serializes MIR string literals. To use another build, set
+`MRUSTC` to its compiler and `MRUSTC_STD` to its matching `output-1.90.0` directory.
+
+### Native SSA helper
+
+After QBE setup, run `bundle exec ruby scripts/setup-mrbbc-scripts.rb --script=pathb-ssa-build`
+to compile the SSA stage through mrbbc, Path B and QBE. The driver uses the executable when its
+stamp is fresh and the IR fits `NFCXX_SSA_BUILD_MRBBC_MAX` (default 1 MiB). It falls back to
+Ruby if the helper is missing, stale or fails. Set `NFCXX_PATHB_SSA_BUILD_BACKEND=ruby` to
+compare against Ruby or `mrbbc` to require the executable regardless of size. Builds with
+active per-function cache hooks always use Ruby for SSA. The MIR translator continues to
+use Ruby's bytecode cache in either mode.
+
+For IR larger than 1 MiB, the Ruby SSA driver can distribute function optimization
+across up to four processes on systems with fork. Set `NFCXX_SSA_JOBS=1` for serial
+execution or choose a different process limit. Cached functions bypass optimization.
+The parent retains module order and handles pruning, layout and QBE emission.
+
+### Iterator loops
+
+After monomorphisation the inliner considers small functions with up to 20 blocks and a budget of
+56 statements. Intrinsics and direct calls whose continuation diverges do not add to that cost.
+One other direct call may cost 12 statements if a conditional branch can skip it and rejoin at its
+continuation. This lets a vector push inline while growth stays out of line. For monomir the same budget
+also covers a call in one arm of an initial two-way switch, or an entry call whose result
+the continuation switches on in a wrapper of at most eight blocks. This exposes both
+`HashMap::entry` and `Entry::or_insert` at their call site. A visible
+`#[inline(never)]` prevents post-monomorphisation expansion. Only the monomir backend requests the
+extra field records, since the C backend already defines those types.
+
+A separate monomir rule covers lookup functions with at most 24 blocks, 64 statements and
+exactly two direct calls besides intrinsics. The first call must feed a two-way switch
+immediately. One arm calls the fallback, and both paths must jump to the same return block.
+For hashbrown this brings the lookup into the caller while keeping the reserve helper out of line.
+
+Before lowering to Path B, `scripts/monomir-scalarize.rb` recognizes a two-arm enum whose constructors
+flow straight to a move and switch. The move can be shared or repeated on both incoming edges.
+For a single integer or shared integer reference with simple reads, each constructor transfers
+control directly to its arm. The payload stays in a scalar local. Reference drops are preserved.
+Other uses, including address escapes, keep the aggregate.
+
+When a block constructs a known variant before jumping to a move and a two-way switch,
+the lowerer can copy the move and an optional integer default onto that edge and jump
+directly to the matching arm. The original switch remains available to other predecessors.
+
+For functions with up to 256 blocks, the lowerer can defer a local's initial clear to its first
+use block. It checks that the block cannot execute twice and that all other uses follow it through
+unique incoming edges. This keeps clears of panic-only buffers off successful paths. An integer
+array whose first use at the clear site is a complete literal of other locals or arguments needs
+no initial clear. The same holds for an integer transmuted into a full array of equal size.
+For enums with a direct tag at offset zero and no drop glue, the lowerer follows all paths up to
+the first use. It omits the initial clear only if every such path starts with a full constructor
+or a copy of the same type. Borrow checking uses the original MIR.
+For aligned locals of 8 to 64 bytes with a tag at offset zero, one word store
+writes the little-endian tag (one to eight bytes) and zeroes its padding.
+The remaining complete words use aligned stores instead of a memset call.
+When a record copied from a distinct local starts at byte eight, only the complete words it
+overwrites can skip clearing. Partial words and unused variant space still get cleared.
+
+The lowerer tracks upper bounds on unsigned integers through
+constant masks, remainders, right shifts, casts and copies. It can replace
+a comparison proven true or omit a mask that preserves all possible bits.
+A direct comparison can tighten the bound on its true edge. At joins,
+only facts present on every incoming edge survive, using the largest upper
+bound. Unseen predecessors, calls and indirect writes end the proof.
+
+For a little-endian transmute to a private byte array, an upper bound can
+prove that high bytes are zero. The defining block must dominate all reads,
+and each read must have a constant index. Consecutive wrapping products
+can then combine modulo the accumulator width when the intervening XOR,
+addition or subtraction uses zero and no intermediate value escapes.
+Run `ruby tests/mrustc/check-bounds.rb` and `ruby tests/mrustc/check-bytes.rb`
+to exercise these rules and their fallbacks.
+
+In functions of up to 16 blocks, an entry load from a shared reference to an
+integer-only record can replace later reads of the same field. The pass
+requires a private, single-assignment temporary. It rejects mutable inputs
+for the record and calls other than wrapping arithmetic. Run
+`ruby tests/mrustc/check-loads.rb` to check these restrictions.
+
+For enum returns larger than 16 bytes, the lowerer can construct each
+variant directly in the result buffer. Each return must immediately follow
+its constructor, and all parameters and payload operands must be scalars.
+Run `ruby tests/mrustc/check-copies.rb` to check the fallbacks.
+
+For a pair of equal integer types such as a range, the lowerer can reuse the pair and its
+mutable reference as two scalar locals. It checks all uses for field reads and an in-place
+increment of the first field. An escaping reference or a destructor keeps the pair intact.
+This lets SSA keep a constant upper bound out of the loop.
+
+When the only borrow of an integer occurs after a loop, the lowerer can keep the value in SSA
+until the borrow. It checks that no subsequent path reads the original local or repeats the borrow.
+For straight-line code it also folds an indexed array of consecutive unsigned words into an addition
+when a remainder proves the index is in bounds. This leaves the enclosing function's inlining
+policy unchanged.
+
+For aggregate results the lowerer combines adjacent full-size copies through the private return
+temporary. When the source is a matching write-only local with no escaping address, the function
+can construct the value directly in its result buffer.
+
+### Closure calls and byte loops
+
+For a mutable closure with a single integer or boolean argument, the lowerer can
+resolve a local trait object through the method relocation at its vtable field offset.
+It checks the receiver, argument tuple and result types before inlining. When the
+object goes directly to a helper as the last argument, the lowerer makes a private
+copy of that helper for the known table. Other callers retain dynamic dispatch.
+The closure body must fit within 8 KiB of MIR and use simple control flow.
+When a closure holds a shared reference and reborrows a nested environment
+containing another shared reference, the private copy can take the two
+references directly. This requires a local, unescaped environment and
+read-only capture projections. The pointee loads remain inside the closure.
+Run `ruby tests/mrustc/check-captures.rb` to check the split and its fallbacks.
+
+If a caller immediately matches the result of a private specialization,
+the lowerer may inline its control flow. Each return must construct a
+known variant. After the original cleanup, the constructor can jump to
+its matching arm. Parameters can be scalars, shared references or
+single-field records holding a shared reference. The private specialization
+is limited to 64 blocks and 24 KiB of MIR.
+
+The consumer may itself return a drop-free enum through a shared return
+block. When two constructors feed that block and the caller immediately
+switches on the result, the lowerer can inline one such wrapper per caller
+(up to 96 blocks and 32 KiB). It keeps flag updates and reference drops
+when threading enum moves. Run `ruby tests/mrustc/check-inline.rb` and
+`ruby tests/mrustc/check-scalarize.rb` to check the control-flow mapping.
+
+For unconditional record cleanup, the lowerer can call a destructor and
+its field destructors directly in the order recorded by the compiler.
+Expansion stops after three layers and falls back to the original glue
+above four calls. Conditional field drops, enum glue and unrecognized
+bodies keep their original calls. Run `ruby tests/mrustc/check-drops.rb`
+to check ordering and fallbacks.
+
+The byte-loop pass matches the pinned library's inlined slice iterator, including
+its end pointer, unit stride and nonescaping temporaries. For a local array of
+two to eight bytes and a short loop body ending in a call, it emits one copy per
+element with a constant index. A different iterator implementation, runtime length
+or stride leaves the loop intact. Both passes run only for code generation.
+
+For a matching sum over a slice of `u64`, the lowerer checks that at least
+256 bytes remain before processing 32 elements in order. Short slices and
+remaining elements use the original loop. The pass handles one sum per function
+and skips loops with externally used temporaries or alternate entries into the step.
+
+For a unit-stride range pushed into a `Vec<u64>`, the lowerer matches the
+inlined range step, capacity check, growth call and element store. It writes
+32 consecutive values only when the range and the original spare capacity
+both cover the batch. A push that grows the vector follows the original
+single-element path, so allocation sizes and growth points stay unchanged.
+
+A switch immediately following a known enum move can jump to the selected arm.
+Branches on a freshly negated boolean can swap successors while keeping the
+assignment for later uses. For nonzero `u64` and 64-bit `usize` trailing-zero
+counts, the driver probes the selected amd64 QBE for the nonzero bit scan
+extension in `scripts/qbe-amd64.patch`. Rebuild with `scripts/setup-qbe.sh` to
+enable it. Older backends and other targets isolate the low bit and index
+a 64-byte de Bruijn table.
+In this fallback, when a count is cast to `usize` and divided by eight, a separate table returns
+the byte index directly. This requires single-use temporaries and a single
+predecessor for the division. The zero-inclusive intrinsic keeps its original lowering.
+
+Passing `-O` to `scripts/mrustc-monomir.sh` enables the existing QBE vectorizer
+(`-V`). In read-only loops an indexed address may use a global symbol
+directly, including after inlining. Floating-point reassociation stays off
+for Rust. For a slice of u32 values combined with an invariant key by XOR,
+OR or AND and then masked and summed into u64, the translator can accumulate
+256 elements in u32 before widening. This requires a constant mask at most
+0xffffff so even the largest subtotal fits. The original loop handles the tail.
+
+On amd64 SysV the straight-line pass recognizes two integer
+patterns inside blocks with arbitrary surrounding control flow.
+
+* Packed zero detection on 8-, 16- and 32-bit fields uses SSE2 with the
+  original 64-bit subtraction. A borrow from a zero field can set the
+  next field's bit, so an independent equality comparison would change
+  the mask. The load width and order of probes stay unchanged.
+* Runs of adjacent 64-bit stores whose values form an arithmetic progression
+  use two lanes per store. All consumed adds must be private to the run.
+  An intervening memory operation ends the run and an odd tail stays scalar.
+
+Run `tests/vectorize/packed.sh` after rebuilding QBE to check these patterns.
+The per-function object cache separates scalar and vectorized builds.
+
+An unchecked negation of a pointer index can use a negative element scale
+when the offset is its only use and the negation is its sole predecessor.
+Record cleanup can skip a destructor that only prepares and drops a slice
+of primitive values. Field cleanup still runs in order, including allocation
+release. Run `ruby tests/mrustc/check-offset.rb` and
+`ruby tests/mrustc/check-alloc.rb` for the eligibility checks.
+
+A two-way enum dispatcher may forward an empty variant to a callback with
+a unit tuple. The lowerer verifies the arm, result moves and unwind path
+before calling the callback directly on a known incoming edge. Other edges
+keep the original dispatcher. The same rule applies to user-defined enums
+and to the default closure used by `format!`.
+
+Run `ruby tests/mrustc/check-loops.rb` after setup to check the emitted IR and the
+fallbacks for missing vtable entries, mismatched lengths and non-unit strides.
+
+Run `ruby tests/mrustc/check-scalarize.rb` to check the rewrite and its fallback cases.
+Run `COMPARE_RUSTC=1 tests/mrustc/bench/run.sh` with Linux perf access to compare retired user
+instructions for optimized binaries. Each program runs three times and every result is checked.
+The installed rustc may use a different standard library version.
+
+### Faster repeat builds
+
+For per-function native code reuse on Linux x86-64, see the [experimental object cache](mrustc-object-cache.md).
+
+Use the same local cache options as the nfcxx driver. For example, run this twice.
+
+```sh
+scripts/mrustc-monomir.sh --cache=build/cache --cache-log=build/rust-cache.log \
+  tests/mrustc/vec_sum.rs -o build/vec_sum
+```
+
+`NFCXX_CACHE` and `NFCXX_CACHE_LOG` provide the same settings. Caching is opt-in. For a
+self-contained source, a hit skips mrustc, MIR translation, QBE and assembly. The key includes
+source and compiler contents, compile arguments, Rust library metadata and backend tools.
+After editing a self-contained source, mrustc runs again. If the resulting MIR is
+byte-identical to a cached version under the same source path, compiler, libraries,
+options and backend tools, the driver restores the object and crate list. For example,
+appending a comment can produce a `mrustc miss` followed by `mrustc-mir hit` in the log.
+The next unchanged build can hit the source cache directly.
+
+For modules, includes, environment macros, external crates and unfamiliar flags, the driver
+runs mrustc first and keys the backend object on the emitted MIR and dependency layouts.
+The linker always runs using the current crate objects. On Linux x86-64 the
+driver selects LLD when available. Set `NFCXX_LD=` to keep the system compiler's
+default linker or set `NFCXX_LD` to an explicit linker name. Requests to keep intermediates or
+report SSA timings bypass the cache. Run `tests/mrustc/run-cache.sh` to check invalidation.
+
+On an object miss, the driver also looks up each reachable function in
+`$NFCXX_CACHE/mrustc/ssa`. A hit reuses the optimized SSA for the same Path B function,
+module layout, Ruby version and optimizer implementation. For example,
+`mrustc-ssa hits=107 misses=8` in the cache log means eight functions needed conversion
+and optimization. An object hit skips this step entirely.
+
+When the MIR changes and no object matches, the backend translates the dump again
+and recomputes reachability, global data, ABI layout and QBE output for the current
+module. The local cache has no eviction policy. Remove its `mrustc/ssa`
+subdirectory to reclaim the per-function storage.
+
+### Persistent compiler session on Linux
+
+Build the optional helper after `scripts/setup-mrustc.sh`. It uses GNU ld's
+`--wrap`, `nm` and the pinned compiler's build objects. Rebuild it whenever you
+rebuild mrustc. Start a session for one Rust 2021 program with
+
+```sh
+scripts/setup-mrustc-session.sh
+NFCXX_CACHE=build/cache NFCXX_LD=lld scripts/mrustc-session.rb main.rs -o build/main
+```
+
+Omit `NFCXX_LD=lld` if LLD is unavailable. Press Enter for the first build and
+again after each edit. Each line requests one build and prints `ok` or `failed`.
+Only run the output after `ok`. A failed build may leave the previous binary in
+place. End the session with Ctrl-D or close its input pipe.
+
+The parent preloads the serialized Rust metadata for core, alloc and std once.
+For a core library with no external dependencies it also resolves references
+inside core once, before the first request. The children skip only the two
+binding walks over that exact library. Other libraries and user code still
+go through binding on each compile. Run `tests/mrustc/run-monomir.sh --session`
+to compile the runtime fixtures as successive edits in a single session.
+
+On a cache miss it forks a child before parsing the current source. Each child
+uses private copies of the metadata and runs name resolution, type checking
+and MIR generation again. This isolates failed compiles from later edits.
+The session watches the library directory between requests. After replacing
+a dependency, finish writing its files before requesting another build.
+Changes to rlib markers, metadata, MIR or objects restart the compiler parent
+automatically and the pending build runs against the new libraries. Restart
+the session yourself after changing the toolchain or command line.
+
+For a binary with prebuilt dependencies, point `MRUSTC_STD` at a minicargo
+output directory containing both the standard library and the dependencies.
+For example, after running `tests/realworld/run_mrustc.sh clap` with the
+same standard library, try
+
+```sh
+std=${MRUSTC_STD:-build/mrustc/src/output-1.90.0}
+libs=build/mrustc/realworld/clap/out-$(git hash-object "$std/libstd.rlib.hir")
+clap=$(ls "$libs"/libclap-*.rlib | head -1)
+MRUSTC_STD="$libs" NFCXX_CACHE=build/cache scripts/mrustc-session.rb \
+  tests/realworld/mrustc/clap/src/main.rs -o build/clapapp \
+  --crate-name clapapp --crate-type bin --crate-tag 0_1_0 \
+  --extern "clap=$clap" --cfg debug_assertions -O
+```
+
+These are the supported session flags. Repeat `--extern name=path.rlib`
+for additional libraries in that directory. Paths are relative to the
+invoking directory. Use the ordinary driver for other editions or options.
+Run `python3 tests/mrustc/run-session-crates.py` to check source edits and
+replacement of a dependency in a live session.
+
+See [Rust compile and runtime measurements](mrustc-speed.md) for the comparison with Relax and rustc.
+
+### Runtime coverage
+
+Run `tests/mrustc/run-monomir.sh` for the runtime programs. They cover const generic enum
+constructors, associated type bounds, ties-to-even rounding, pointer atomics, integer matches,
+threads, 128-bit arithmetic, bit intrinsics, string matches, unsized values, enum niches and drop flags.
+The suite runs with and without `MRUSTC_MONOMIR_OWN=1`. The floating-point intrinsics use libm's
+`roundeven` and `roundevenf` and libgcc's integer-exponent power helpers.
+
+Run real crates with `tests/realworld/run_mrustc.sh [case...]`. The driver reads the dump's `crate` records to find
+dependency objects, including crates supplied through `--extern`. The batch, clap, regex and Serde JSON
+cases pass. Serde JSON exercises two layout details. A single-variant enum still has a nested
+variant record with its own field offsets. An indexed read from a static in another crate needs
+the element size, which a direct copy into a typed local supplies when the dependency has no MIR dump.
+
+A type's `#type_id`, which the dump does not have, is the address of
 a weak one-byte object `__typeid_<type>` defined by each object naming it, as in mrustc's C. A type whose
 symbol is cut (over 128 characters, ending in `$<hash>`) cannot be given the C name; its TypeId is a weak object of
 the cut name, so it differs from the C route's.

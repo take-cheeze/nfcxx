@@ -1,0 +1,269 @@
+diff --git a/amd64/emit.c b/amd64/emit.c
+index 5fe22f1..998d83d 100644
+--- a/amd64/emit.c
++++ b/amd64/emit.c
+@@ -105,0 +106 @@ static struct {
++	{ Ovecaddq, Kd, "+paddq %1, %=" },
+@@ -200,0 +202 @@ static struct {
++	{ Oxbsf,    Ki, "bsf%k %0, %=" },
+@@ -594,0 +597,9 @@ emitins(Ins i, E *e)
++	case Ovecsubk:
++	case Ovecandk:
++		if (!req(i.to, i.arg[0]))
++			emitf("movaps %0, %=", &i, e);
++		val = e->fn->con[i.arg[1].val].bits.i;
++		fprintf(e->f, "\t%s %sfp%d(%%rip), %%%s\n",
++			i.op == Ovecsubk ? "psubq" : "pand", T.asloc,
++			stashbits(val, 16), regtoa(i.to.val, SLong));
++		break;
+@@ -707,0 +719,9 @@ emitins(Ins i, E *e)
++			/* Keep the sign flip off the floating-point dependency chain.
++			 * As for division, save the right operand before replacing it. */
++			if (KBASE(i.cls) && !T.windows) {
++				i.arg[1] = TMP(XMM0+15);
++				emitf("movaps %=, %1", &i, e);
++				emitf("mov%k %0, %=", &i, e);
++				emitf("sub%k %1, %=", &i, e);
++				break;
++			}
+diff --git a/amd64/isel.c b/amd64/isel.c
+index 8983e74..2571940 100644
+--- a/amd64/isel.c
++++ b/amd64/isel.c
+@@ -288,0 +289,8 @@ sel(Ins i, Num *tn, Fn *fn)
++	case Oxbsf:
++		if (rtype(i.arg[0]) != RCon)
++			goto Emit;
++		r0 = newtmp("bsf", k, fn);
++		emit(Oxbsf, k, i.to, r0, R);
++		emit(Ocopy, k, r0, i.arg[0], R);
++		fixarg(&curi->arg[0], k, curi, fn);
++		break;
+@@ -485,0 +494,4 @@ Emit:
++	case Ovecsubk:
++	case Ovecandk:
++		emiti(i); /* arg[1] is emitted from the aligned constant pool */
++		break;
+@@ -528,0 +541 @@ Emit:
++	case Ovecaddq:
+diff --git a/ops.h b/ops.h
+index 71d8795..ca974bf 100644
+--- a/ops.h
++++ b/ops.h
+@@ -46,0 +47 @@ O(shl,     T(w,l,e,e, w,w,e,e), F(1,1,0,0,0,0,0,0,0,0)) X(1,1,0) V(1)
++O(xbsf,    T(w,l,e,e, x,x,x,x), F(0,0,0,0,0,0,0,0,0,0)) X(1,0,0) V(0)  /* amd64: bit scan forward, nonzero operand */
+@@ -271,0 +273,3 @@ O(vecgtw, T(e,e,e,d, e,e,e,d), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,0) V(0)   /* pcmpgt
++O(vecaddq, T(e,e,e,d, e,e,e,d), F(0,0,0,1,0,0,0,0,0,0)) X(0,0,1) V(0)
++O(vecsubk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
++O(vecandk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
+diff --git a/vec.c b/vec.c
+index 16b8ad5..bd4f5ea 100644
+--- a/vec.c
++++ b/vec.c
+@@ -197,0 +198,9 @@ isinv(Fn *fn, Loop *lp, Ref r, int k)
++/* Inlined loops can use a symbol directly in place of a pointer
++ * parameter. Only admit these bases for read-only loops below. */
++static int
++isbase(Fn *fn, Loop *lp, Ref r)
++{
++	return isinv(fn, lp, r, Kl) ||
++		(rtype(r) == RCon && fn->con[r.val].type == CAddr);
++}
++
+@@ -345 +354 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
+-		if (isidx(lp, a0) && isinv(fn, lp, a1, Kl)) {
++		if (isidx(lp, a0) && isbase(fn, lp, a1)) {
+@@ -349 +358 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
+-		} else if (isidx(lp, a1) && isinv(fn, lp, a0, Kl)) {
++		} else if (isidx(lp, a1) && isbase(fn, lp, a0)) {
+@@ -388 +397 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
+-	if (ins->op == Oloadsw && ins->cls == Kw) {
++	if ((ins->op == Oloadsw || ins->op == Oloaduw) && ins->cls == Kw) {
+@@ -490 +499,3 @@ classify(Fn *fn, Loop *lp, Ins *ins, struct Stats *st)
+-		else if (isinv(fn, lp, a[j], k) || (rtype(a[j]) == RCon && conint(fn, a[j], &c)))
++		else if (isinv(fn, lp, a[j], k) ||
++		         (k == Kw && isinv(fn, lp, a[j], Kl)) || /* broadcast the low word */
++		         (rtype(a[j]) == RCon && conint(fn, a[j], &c)))
+@@ -939,0 +951,4 @@ findloop(Fn *fn, Blk *H, Loop *lp)
++	if (lp->nst)
++		for (k=0; k<(uint)lp->nbref; k++)
++			if (rtype(lp->bref[k]) == RCon)
++				return rej(__LINE__);
+@@ -1513,0 +1529 @@ build(Fn *fn, Loop *lp)
++			case Oloaduw:
+@@ -1537 +1553 @@ build(Fn *fn, Loop *lp)
+-				push(ins->op == Oloadsw && lp->vf == 2 ? Ovecload8 : Ovecload, Kd, t, cloneref(lp, ins->arg[0]), R);
++				push(ins->cls == Kw && lp->vf == 2 ? Ovecload8 : Ovecload, Kd, t, cloneref(lp, ins->arg[0]), R);
+@@ -2388,0 +2405,5 @@ chkaff(Fn *fn, Blk *h, Blk *b, Ref iv, Ref r, int depth)
++	if (rtype(r) == RCon && fn->con[r.val].type == CAddr) {
++		a.ok = 1;
++		a.base = r;
++		return a;
++	}
+@@ -2409 +2430 @@ chkaff(Fn *fn, Blk *h, Blk *b, Ref iv, Ref r, int depth)
+-		if (!x.ok || !y.ok || !req(y.base, R) || (i->op == Oadd && !req(x.base, R) && !req(y.base, R)))
++		if (!x.ok || !y.ok || (!req(y.base, R) && (i->op == Osub || !req(x.base, R))))
+@@ -2598,0 +2620,157 @@ vecchk(Fn *fn)
++/* SLP for a run of stores of base + k*step at adjacent addresses.
++ * Only consume private address and value adds, with no intervening
++ * memory operation. Keep any odd tail and the original store order. */
++static uint
++storerun(Fn *fn, Ins *p, uint left, uint skip)
++{
++	Ins *q;
++	Ref lo, hi, pair, inc, next, a, off;
++	int64_t value, addr, v0, a0;
++	uint64_t step;
++	uint n, j;
++
++	if (left < 18 || p->op != Oadd || p[1].op != Oadd || p[2].op != Ostorel)
++		return 0;
++	if (rtype(p[0].arg[0]) != RTmp || p[0].arg[0].val < Tmp0 ||
++	    rtype(p[1].arg[0]) != RTmp || p[1].arg[0].val < Tmp0)
++		return 0;
++	step = 0;
++	v0 = a0 = 0;
++	for (n=0; 3*n+3<=left; n++) {
++		q = p+3*n;
++		if (q[2].op != Ostorel)
++			break;
++		for (j=0; j<2; j++)
++			if (q[j].op != Oadd || q[j].cls != Kl ||
++			    !req(q[j].arg[0], p[j].arg[0]) || !req(q[j].to, q[2].arg[j]) ||
++			    rtype(q[j].to) != RTmp || q[j].to.val < Tmp0 ||
++			    fn->tmp[q[j].to.val].nuse != 1)
++				break;
++		if (j != 2 || !conint(fn, q[0].arg[1], &value) || !conint(fn, q[1].arg[1], &addr))
++			break;
++		if (!n) {
++			v0 = value;
++			a0 = addr;
++		} else if (n == 1)
++			step = (uint64_t)value - v0;
++		if ((uint64_t)value - v0 != n*step || (uint64_t)addr - a0 != 8ULL*n)
++			break;
++	}
++	n &= ~1u;
++	if (n < 6)
++		return 0;
++	vgrow(&ib, nib+skip);
++	memcpy(ib+nib, p-skip, skip*sizeof *ib);
++	nib += skip;
++	for (j=0; j<2; j++) {
++		q = p+3*j;
++		push(Oadd, Kl, q->to, q->arg[0], q->arg[1]);
++	}
++	lo = newvec(fn);
++	hi = newvec(fn);
++	pair = newvec(fn);
++	off = newtmp("stride", Kl, fn);
++	a = newvec(fn);
++	inc = newvec(fn);
++	push(Ocast, Kd, lo, p[0].to, R);
++	push(Ocast, Kd, hi, p[3].to, R);
++	push(Ovecunpcklpd, Kd, pair, lo, hi);
++	push(Ocopy, Kl, off, getcon(step*2, fn), R);
++	push(Ocast, Kd, a, off, R);
++	push(Ovecunpcklpd, Kd, inc, a, a);
++	for (j=0; j<n; j+=2) {
++		q = p+3*j+1;
++		push(Oadd, Kl, q->to, q->arg[0], q->arg[1]);
++		push(Ovecstore, Kw, R, pair, q->to);
++		if (j+2<n) {
++			next = newvec(fn);
++			push(Ovecaddq, Kd, next, pair, inc);
++			pair = next;
++		}
++	}
++	return 3*n;
++}
++
++/* Packed zero detection on 8, 16 or 32 bit fields. The usual
++ * (x - ones) & ~x & highs can set an extra bit after a zero field.
++ * Keep the subtraction at word width so every borrow survives, even
++ * if the caller enumerates all set bits. SSE2 can fold both large
++ * constants into memory operands and fuse the complement with AND. */
++static void
++packedblock(Fn *fn, Blk *b)
++{
++	Ins *p, *sub, *inv;
++	Ref x, v, diff, bits, result;
++	int64_t one, high, neg;
++	uint j, k, start, width;
++
++	start = nib = 0;
++	for (j=0; j+4<=b->nins; j++) {
++		p = b->ins+j;
++		if (p->op == Oadd && p[2].op == Ostorel) {
++			uint count = storerun(fn, p, b->nins-j, j-start);
++			if (count) {
++				if (vecremarks)
++					fprintf(stderr, "vec: %s: block @%s: %u consecutive stores vectorized\n",
++						fn->name, b->name, count/3);
++				start = j+count;
++				j = start-1;
++				continue;
++			}
++		}
++		if (p[2].op != Oand || p[3].op != Oand)
++			continue;
++		sub = p + (p->op == Oxor);
++		inv = p + (sub == p);
++		if (sub->op != Osub || inv->op != Oxor)
++			continue;
++		for (k=0; k<4; k++)
++			if (p[k].cls != Kl || rtype(p[k].to) != RTmp ||
++			    p[k].to.val < Tmp0 || (k < 3 && fn->tmp[p[k].to.val].nuse != 1))
++				break;
++		if (k != 4)
++			continue;
++		x = sub->arg[0];
++		if (rtype(x) != RTmp || x.val < Tmp0 || !req(inv->arg[0], x) ||
++		    !conint(fn, inv->arg[1], &neg) || neg != -1 ||
++		    !conint(fn, sub->arg[1], &one) ||
++		    !req(p[3].arg[0], p[2].to) || !conint(fn, p[3].arg[1], &high))
++			continue;
++		k = req(p[2].arg[0], inv->to);
++		if (!req(p[2].arg[k], sub->to) || !req(p[2].arg[!k], inv->to))
++			continue;
++		for (width=8; width<=32; width*=2)
++			if ((uint64_t)one == UINT64_MAX / ((1ULL << width)-1) &&
++			    (uint64_t)high == (uint64_t)one << (width-1))
++				break;
++		if (width > 32)
++			continue;
++		for (; start<j; start++) {
++			vgrow(&ib, nib+1);
++			ib[nib++] = b->ins[start];
++		}
++		v = newvec(fn);
++		diff = newvec(fn);
++		bits = newvec(fn);
++		result = newvec(fn);
++		push(Ocast, Kd, v, x, R);
++		push(Ovecsubk, Kd, diff, v, sub->arg[1]);
++		push(Ovecandn, Kd, bits, v, diff);
++		push(Ovecandk, Kd, result, bits, p[3].arg[1]);
++		push(Ocast, Kl, p[3].to, result, R);
++		start = j+4;
++		j += 3;
++		if (vecremarks)
++			fprintf(stderr, "vec: %s: block @%s: packed mask vectorized, %u bits per field\n",
++				fn->name, b->name, width);
++	}
++	if (start) {
++		vgrow(&ib, nib+b->nins-start);
++		memcpy(ib+nib, b->ins+start, (b->nins-start)*sizeof *ib);
++		nib += b->nins-start;
++		vgrow(&b->ins, nib);
++		memcpy(b->ins, ib, nib*sizeof *ib);
++		b->nins = nib;
++	}
++}
++
+@@ -2672,0 +2851,5 @@ vec(Fn *fn)
++	if (!strcmp(T.name, "amd64_sysv")) {
++		filluse(fn);
++		for (n=0; n<fn->nblk; n++)
++			packedblock(fn, fn->rpo[n]);
++	}

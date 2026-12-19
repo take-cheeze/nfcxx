@@ -1,0 +1,153 @@
+--- a/src/expand/format_args.cpp
++++ b/src/expand/format_args.cpp
+@@ -862,2 +862,4 @@ namespace {
+                             flags |= 1 << Flag::Alternate;
++                        if(frag.args.zero_pad)
++                            flags |= 1 << Flag::SignAwareZeroPad;
+                         switch(frag.args.debug_ty)
+--- a/src/mir/optimise.cpp
++++ b/src/mir/optimise.cpp
+@@ -1154,6 +1154,108 @@
+                 return val.is_Constant() && !val.as_Constant().is_Const();
+             }
+         }
++        // A lookup followed by a two-way match may call a second
++        // helper on one arm (e.g. reserve on a vacant entry). Require
++        // both arms to rejoin immediately after building their results.
++        static bool lookup_with_fallback(const ::HIR::Path& path, const ::MIR::Function& fcn)
++        {
++            const auto& blocks = fcn.blocks;
++            if( blocks.size() > 24 )
++                return false;
++            size_t statements = 0;
++            size_t calls[2], n = 0;
++            for(size_t i = 0; i < blocks.size(); ++i)
++            {
++                statements += blocks[i].statements.size();
++                if( statements > 64 )
++                    return false;
++                const auto* call = blocks[i].terminator.opt_Call();
++                if( !call || call->fcn.is_Intrinsic() )
++                    continue ;
++                if( n == 2 || !call->fcn.is_Path() || call->fcn.as_Path() == path )
++                    return false;
++                calls[n++] = i;
++            }
++            if( n != 2 )
++                return false;
++            const auto& lookup = blocks[calls[0]].terminator.as_Call();
++            const auto& test = blocks.at(lookup.ret_block);
++            const auto* sw = test.terminator.opt_Switch();
++            if( !test.statements.empty() || !sw || sw->val != lookup.ret_val || sw->targets.size() != 2 )
++                return false;
++            if( sw->targets[0] != calls[1] && sw->targets[1] != calls[1] )
++                return false;
++            const auto fast = sw->targets[0] == calls[1] ? sw->targets[1] : sw->targets[0];
++            const auto slow = blocks[calls[1]].terminator.as_Call().ret_block;
++            const auto* a = blocks.at(fast).terminator.opt_Goto();
++            const auto* b = blocks.at(slow).terminator.opt_Goto();
++            return a && b && *a == *b && blocks.at(*a).terminator.is_Return();
++        }
++
++        // A small monomorphised routine can have many blocks just because
++        // each intrinsic ends a block. Allow calls on diverging paths and
++        // one helper around a conditional branch or a two-way switch.
++        static bool small_fast_path(const ::HIR::Path& path, const ::MIR::Function& fcn, bool monomir)
++        {
++            const auto& blocks = fcn.blocks;
++            if( monomir && lookup_with_fallback(path, fcn) )
++                return true;
++            if( blocks.size() > 20 )
++                return false;
++            size_t cost = 0;
++            bool guarded = false;
++            for(size_t i = 0; i < blocks.size(); ++i)
++            {
++                cost += blocks[i].statements.size();
++                if( cost > 56 )
++                    return false;
++                const auto* call = blocks[i].terminator.opt_Call();
++                if( !call || call->fcn.is_Intrinsic() )
++                    continue ;
++                if( !call->fcn.is_Path() || call->fcn.as_Path() == path )
++                    return false;
++                if( blocks.at(call->ret_block).terminator.is_Diverge() )
++                    continue ;
++                if( guarded )
++                    return false;
++                for(const auto& pred : blocks)
++                {
++                    if(const auto* branch = pred.terminator.opt_If())
++                    {
++                        if( (branch->bb_true == i && branch->bb_false == call->ret_block)
++                         || (branch->bb_false == i && branch->bb_true == call->ret_block) )
++                        {
++                            guarded = true;
++                            break;
++                        }
++                    }
++                }
++                // The C backend has its own inliner. Keep its library
++                // builds independent of the monomir cost model.
++                if( monomir && !guarded )
++                {
++                    // An enum consumer may call out in just one arm.
++                    if( const auto* sw = blocks[0].terminator.opt_Switch() )
++                    {
++                        if( sw->targets.size() == 2 && sw->targets[0] != sw->targets[1]
++                         && (sw->targets[0] == i || sw->targets[1] == i) )
++                            guarded = true;
++                    }
++                    // Also expose a small wrapper that dispatches immediately
++                    // on the result of its first call.
++                    if( i == 0 && blocks.size() <= 8 )
++                    {
++                        if( const auto* sw = blocks.at(call->ret_block).terminator.opt_Switch() )
++                            guarded = sw->targets.size() == 2 && sw->val == call->ret_val;
++                    }
++                }
++                cost += 12;
++                if( !guarded || cost > 56 )
++                    return false;
++            }
++            return true;
++        }
++
+         static bool can_inline(const ::HIR::Path& path, const ::MIR::Function& fcn, const std::vector<::MIR::Param>& params, bool minimal)
+         {
+             // TODO: If the function is marked as `inline(always)`, then inline it regardless of the contents
+@@ -1446,7 +1548,10 @@
+                     count += bb.statements.size();
+                 by_hint = count < 100;
+             }
+-            if( !by_hint && ! H::can_inline(path, *called_mir, te->args, minimal) )
++            if( list && inline_hint == ::HIR::Function::Markings::Inline::Never )
++                continue ;
++            if( !by_hint && !H::can_inline(path, *called_mir, te->args, minimal)
++                && !(list && !minimal && H::small_fast_path(path, *called_mir, list->m_monomir)) )
+             {
+                 DEBUG("Can't inline " << path);
+                 continue ;
+--- a/src/trans/codegen.cpp
++++ b/src/trans/codegen.cpp
+@@ -37,6 +37,8 @@
+     // 1. Emit structure/type definitions.
+     // - The field types of the aggregates first: a field of a struct is not always a type the list
+     //   names on its own, and the code generators need its layout (the monomir dump's type records).
++    // C already emits definitions in dependency order and cannot repeat them.
++    if( opt.mode == "monomir" )
+     {
+         ::StaticTraitResolve resolve { *crate_ptr };
+         ::std::set< ::HIR::TypeRef> seen;
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -801,2 +801,3 @@
+             });
++        items.m_monomir = trans_opt.mode == "monomir";
+         // - Generate automatic impls (mainly Clone for 1.29)
+--- a/src/trans/trans_list.hpp
++++ b/src/trans/trans_list.hpp
+@@ -117,2 +117,3 @@
++    bool m_monomir = false;
+     /// Root-level items (exposed globals)
+     ::std::vector<HIR::Path>  m_roots;
