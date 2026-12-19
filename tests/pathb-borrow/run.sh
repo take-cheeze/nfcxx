@@ -1522,6 +1522,28 @@ for src in tests/pathb-borrow/closures/*.cpp; do
   echo "ok   $src (closures that hold references)"
   pass=$((pass + 1))
 done
+# Closures that capture this (docs/notes/pathb-borrowck.md, "Captured this"): closures2/*.cpp, checked as closures/*.cpp are. this_*: a closure over
+# the object of a member function ([this], or [&] / [=] naming a member) is a reference member bound to that object: accepted in the frame that
+# owns the object (algorithms, a std::function that stays in the frame, a local call), refused when it could outlive the object (returned,
+# stored in a member, a global, the heap, a container, an exception, a callee that may keep it) or when its writes meet what another argument reaches.
+for src in tests/pathb-borrow/closures2/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir $(sed -n 's,^// FLAGS: ,,p' "$src") "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  # (user-system) is a header head the IR consumers ignore, as (system): the emitter and the optimizer accept IR that has it
+  if grep -q "(user-system)" "$tmp/source.ir"; then
+    scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/source.ir" > /dev/null
+    scripts/mrb.rb scripts/pathb-ir-opt.rb --inline "$tmp/source.ir" > /dev/null
+  fi
+  echo "ok   $src (closures over this)"
+  pass=$((pass + 1))
+done
 # Constructor and destructor calls on an object with uninitialized members (docs/notes/pathb-borrowck.md, "Objects with uninitialized
 # members"): uninit_members/*.cpp, lowered C++ checked as the gate checks it. ctor_init_member_ok has every member initialized and is
 # accepted; ctor_uninit_member_refused leaves a scalar member alone, so its constructor and destructor summaries are `write` and the call
