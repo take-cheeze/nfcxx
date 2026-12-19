@@ -838,6 +838,9 @@ struct Ctx {
   int new_m = -1;
   std::string typed_sym;
   std::vector<std::string> typed_params;
+  // A typed native's send to an unproven receiver (NATIVE_WRAPPER): the table's owner, whose exact class the receiver must be
+  // for the direct call; empty when the receiver is proven (no test) or there is no typed send
+  std::string typed_guard;
   // A push or << on an Array of exact class (exact_core_prepare): the instruction it is at (SIZE_MAX: none)
   std::size_t exact_arr_pc = SIZE_MAX;
   // Call facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
@@ -8661,18 +8664,34 @@ void exact_core_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std
 // parameter's type (int64_t: a small Integer, double: a Float, bool: true or false). The name must be the table's alone: no
 // def, alias, native, define_method or run-time accessor of it anywhere in the program (the rules of direct_static_target).
 // Anything else keeps dispatch, so a wrong type raises from the boxed wrapper as the send does.
+//
+// An unproven receiver (no fact for it) takes the row of the name when the table has one row of that name: the send is then
+// guarded by a class test of the row's owner (emitted by lower_send, NATIVE_WRAPPER; c.typed_guard), and a receiver of any
+// other class takes the dispatch.
 void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
   c.typed_pc = SIZE_MAX;
+  c.typed_guard.clear();
   if (g_typed_natives == nullptr || in.op != mrb::OP_SEND) return;
   const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
   if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
   const auto rf = facts.find(in.args.at(0));
-  if (rf == facts.end() || !ty_is_inst(rf->second)) return;
-  const std::string owner = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
+  if (rf != facts.end() && !ty_is_inst(rf->second)) return;
   const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
   const TypedNative *row = nullptr;
-  for (const TypedNative &t : *g_typed_natives) {
-    if (t.owner == owner && t.method == name) row = &t;
+  if (rf != facts.end()) {
+    const std::string owner = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
+    for (const TypedNative &t : *g_typed_natives) {
+      if (t.owner == owner && t.method == name) row = &t;
+    }
+  } else {
+    unsigned rows = 0;
+    for (const TypedNative &t : *g_typed_natives) {
+      if (t.method == name) {
+        row = &t;
+        ++rows;
+      }
+    }
+    if (rows != 1) row = nullptr;
   }
   if (row == nullptr || row->params.size() != n) return;
   if (!name_is_builtin_only(sh, name)) return;
@@ -8687,6 +8706,7 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
   c.typed_pc = in.pc;
   c.typed_sym = row->symbol;
   c.typed_params = params;
+  if (rf == facts.end()) c.typed_guard = row->owner;
 }
 
 bool class_chain(const Shared &sh, const std::string &start, std::vector<std::string> &chain);
@@ -9449,8 +9469,35 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                   std::to_string(in.pc) + ")");
   };
   if (c.typed_pc == in.pc && mode == SendMode::kDirect && !has_blk) {
-    emit_typed_direct(c, in, a);
-    return;
+    if (c.typed_guard.empty()) {
+      emit_typed_direct(c, in, a);
+      return;
+    }
+    // NATIVE_WRAPPER (bc2cpp's codegen_native_direct.rb, owner-resolved from the typed table): an unproven receiver is tested
+    // for the row's owner's exact class (the class word its CLASS instruction stored, as RECV_GUARD does), then the direct
+    // call; any other receiver takes the dispatch. Off where RECV_GUARD is off, for a class the program does not define, in
+    // module mode (no class words), and where another object's singleton or a visibility could answer the name.
+    const std::string owner = c.typed_guard;
+    c.typed_guard.clear();
+    const bool guarded = g_recv_guards && (g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0) && !g_module_mode &&
+                         g_class_chain.count(owner) != 0 && g_binding.foreign_singletons.count(name) == 0 &&
+                         !g_chain_unknown_global && !direct_visibility_blocked(sh, owner, name);
+    if (guarded) {
+      const std::string word = c.fresh();
+      c.line("(let " + word + " long (call long &\"mrbbc_obj_cls_word\" " + c.reg(a) + "))");
+      const std::string p = class_cell(c, owner), w = c.fresh(), eq = c.fresh();
+      c.line("(let " + w + " long (load long " + p + "))");
+      c.line("(let " + eq + " bool (eq long " + word + " " + w + "))");
+      c.line("(if " + eq + " (then");
+      emit_typed_direct(c, in, a);
+      c.line(") (else");
+      c.typed_pc = SIZE_MAX;
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "t", closed_blk);
+      c.line("))");
+      g_direct_sites.insert({&c.irep, in.pc});
+      return;
+    }
+    c.typed_pc = SIZE_MAX;
   }
   // MODULE_SINGLETON and RECV_GUARD: only the plain explicit-receiver call, at a site with nothing else to set up
   const bool plain_recv = mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 && c.vcall == nullptr &&
