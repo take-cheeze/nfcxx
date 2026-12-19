@@ -20935,8 +20935,10 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // deep_merge! merge!, autoload's name, mattr_reader's singleton_class?): the program defines none, so self's call of
         // one is the core method, and a self with none raises NoMethodError, as CRuby's.
         const bool core_self_name = name == "merge!" || name == "slice" || name == "name" || name == "singleton_class?";
-        if (sh.defined.count(name) == 0 && kind != Kind::Main && kind != Kind::Class && (n != 15 || name == "slice") &&
-            (core_class_scope(sh, irep) || core_self_name)) {
+        // (a builtin's name the program defines for other classes too: the call looks the name up on self at run time, as an
+        // explicit call does, and the core method answers when no def of the core class does)
+        if ((sh.defined.count(name) == 0 || (mruby_builtin_name(name) && core_class_scope(sh, irep))) && kind != Kind::Main &&
+            kind != Kind::Class && (n != 15 || name == "slice") && (core_class_scope(sh, irep) || core_self_name)) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           SendMode mode = SendMode::kDirect;
           if (send_family(name, mode)) {
