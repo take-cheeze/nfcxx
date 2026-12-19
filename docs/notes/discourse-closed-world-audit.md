@@ -437,3 +437,84 @@ boot makes 37 string-eval calls; with `ActiveSupport.eager_load!` and `ActiveRec
 - **Not done:** the test `tests/bc2cpp/mrbbc_activesupport_boot.rb` (skips without `ACTIVESUPPORT_GEMS`, the directory of
   `gem install --install-dir`) runs the whole flow; it passes (see above).
 
+
+## ActiveRecord as a closed program: the boot
+
+The second Rails slice is `require 'active_record'` run in `nfcast-rb` by `discover --interp`, as ActiveSupport's was. The
+entry is a walked one (the plain `eager_load!` calls leave `ActiveRecord::Base`, `Persistence`, `ConnectionPool` ... as
+unresolved autoloads, so the list would miss the files that define most of the names the program calls):
+
+```ruby
+require 'active_record'
+ActiveSupport.eager_load!
+ActiveRecord.eager_load!
+walk = lambda do |mod, depth, seen|
+  return if depth > 4 || seen[mod]
+  seen[mod] = true
+  mod.constants.each do |n|
+    v = begin
+      mod.const_get(n)
+    rescue Exception
+      next
+    end
+    walk.call(v, depth + 1, seen) if Module === v && v.name.to_s.start_with?('ActiveRecord')
+  end
+end
+walk.call(ActiveRecord, 0, {})
+def run; puts ActiveRecord::VERSION::STRING; end
+run
+```
+
+`ruby scripts/mrbbc-gem-sources.rb ENTRY --gem-home DIR` (run with plain `ruby`, not `bundle exec`: the subprocess would
+inherit bundler's `RUBYOPT` and fail to find the gems) gives 846 files (863 loaded, 19 left out); run with
+`RT_CFLAGS=-DMRBBC_SOURCE_POSITIONS=1 MRBBC_LOWER_LENIENT=1 ... discover --interp LIST -o units.json`.
+
+- **Discovery aids:** `MRBBC_LOWER_LENIENT` now also covers the generic "a class << body with SETCONST/..." refusal (it stopped
+  the build before the lenient pass could run); an IR slot error (`unknown slot vargs2`) from `mrbbc_vargs_make` emitted in a
+  body that took no vargs request is gone (the array is in the destination already).
+- **A pattern behind most gaps:** when the program defines a method of a core name (`instance_method`, `lineno`, `union`,
+  `concat`, `name`, `include` ...) on some class, the call sites of that name become dispatch sites, and the builtin of the
+  name must still answer for every receiver without a program method. The lowering had many builtin forms guarded by
+  `!dispatch`. Run-time gaps fixed, in the order the boot hit them (each has a CRuby-`.want` test in `tests/mrbbc/lower`):
+  1. `Object.instance_method(:x)` when some `klass.define_singleton_method :instance_method` exists (delegate.rb)
+     (`dsm_core_name`).
+  2. `include` in a class body when the program defines `include` (`Concurrent::ReInclude`): the self call raised NoMethodError
+     "for Object"; it now looks self up and falls to the builtin, and `super(*modules)` of a program's `include` / `extend`
+     reaches the builtin (`include_defined_core`).
+  3. `Regexp.union` / `escape` with a program `union` (`regexp_union_defined`).
+  4. The `core_extra` builtins (`lineno`, `label`, `cause`, `const_set` ...) where the program defines the name
+     (`caller_lineno_defined`).
+  5. The value builtins `concat`, `sort_by`, `delete`, `divmod`, `merge`, `between?`, `times`, `find_index`, `rindex`,
+     `each_line`, `finite?` ... and the `core_more` table with a program method of the name (`builtin_name_defined`).
+  6. A self call of `name` (also `constants`, `superclass`, `instance_variables`) in a module method when the program defines
+     `name` for other classes: the finder raised instead of falling to Module#name (`self_name_defined`).
+- **Where the boot stands:** round 2 of `discover --interp` (8 units; round 1 stops at I18n's `load_path`, as ActiveSupport's did) stops in
+  delegate.rb; the boot is NOT complete. The next gap: **`class Delegator < BasicObject`** (delegate.rb:41): GETCONST `BasicObject` is
+  "the core constant BasicObject is not lowered yet", and every subclass of BasicObject (a proxy with `method_missing`) is
+  affected. Rough size: medium to large. The class value exists (`ancestors` shows it) but a program class cannot take it as
+  a superclass, and instances of such a class must not answer Object's builtins (`class`, `is_a?`, `inspect`, `==` ...:
+  the by-name builtin tables answer for every receiver) so `method_missing` gets them; delegate.rb also does
+  `::Kernel.dup` with `class_eval { alias __raise__ raise; undef_method ... }` and `include kernel`.
+- **Lowering refusals met:** none blocked the boot after the lenient change (the first failure was the SETCONST-in-`class <<`
+  one above, which is another agent's lowering gap); the refusals stay run-time NotImplementedErrors.
+- **Native extensions the list drops, and what the boot needs of each** (the runtime has no gem named for them unless noted):
+
+| Extension | Runtime today | AR boot needs | Missing |
+| --- | --- | --- | --- |
+| `pathname.so` | `Pathname` in mrbrt.c | `Pathname` in rails/activesupport requires | not reached yet |
+| `date_core.so` | none | `Date`, `DateTime` (35 AR/AM/AS files name them: type casting, `Date.today`, `Time#to_date`) | all of Date / DateTime (large) |
+| `bigdecimal.so` | none | `BigDecimal` (13 files: decimal type, `to_d`, number helpers) | all (large); `require 'bigdecimal'` gem list |
+| `strscan.so` | none | no AR/AS file names it (a Rails dependency of `erb`/`rexml` only) | not needed |
+| `json/ext` parser, generator | `JSON` in mrbrt.c (mruby-json) | `JSON.generate`, `to_json`, `JSON.parse` (27 files) | check `JSON::State`, `JSON::ParserError`, `generate` options |
+| `digest.so` | none | `Digest::MD5/SHA1/SHA256.hexdigest`, `Digest::UUID` (15 files: cache keys, `ActiveSupport::Digest`, migrations) | MD5/SHA1/SHA256 (small: hexdigest, base64digest, new/update) |
+| `securerandom` | `SecureRandom` builtin | `SecureRandom.hex/uuid/base58` | provided |
+| `zlib.so` | none | `Zlib.crc32`, `Zlib::Deflate`/`Inflate` (9 files: marshal compression in cache, `crc32` in index names) | `crc32` is small, deflate/inflate large |
+| `openssl.so` | none | `OpenSSL::Digest`, `OpenSSL::HMAC`, `OpenSSL::Cipher` (12 files: `MessageEncryptor`, `KeyGenerator`, encrypted attributes) | all; load-time use is in `ActiveSupport::MessageEncryptor` constants |
+| `socket.so`, `io/nonblock.so` | `Socket` name only | one file each (`Socket.gethostname` in logging) | `gethostname` |
+| `etc.so` | none | `Etc.nprocessors` (concurrent-ruby) | small |
+| `stringio.so` | `StringIO` in mrbrt.c | `StringIO` (4 files) | check |
+| `psych.so` | none | `YAML.load`/`dump` (18 files: serialized columns, fixtures) | not reached at boot |
+| `cgi/escape.so`, `erb/escape.so` | none | `CGI.escapeHTML`, `ERB::Util.html_escape` (`ActiveSupport::Multibyte`, SafeBuffer) | small (escape tables) |
+
+The run counts are of files in the 846 that name each constant (`grep -w`), a bound on what a load touches: only the files that
+call them at load time stop the boot, and none has yet. Nothing of the table is implemented: the boot has not stopped on one.
