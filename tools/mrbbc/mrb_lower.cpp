@@ -8690,7 +8690,8 @@ void exact_core_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std
 //
 // An unproven receiver (no fact for it) takes the row of the name when the table has one row of that name: the send is then
 // guarded by a class test of the row's owner (emitted by lower_send, NATIVE_WRAPPER; c.typed_guard), and a receiver of any
-// other class takes the dispatch.
+// other class takes the dispatch. An exact instance (the result of a `new` the program's own `new` and `allocate` never
+// touch, ty_inst_x) names its class exactly, so the table's owner must be that class.
 void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
   c.typed_pc = SIZE_MAX;
   c.typed_guard.clear();
@@ -8698,11 +8699,18 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
   const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
   if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
   const auto rf = facts.find(in.args.at(0));
-  if (rf != facts.end() && !ty_is_inst(rf->second)) return;
+  const bool known = rf != facts.end() && (ty_is_inst(rf->second) || ty_is_inst_x(rf->second));
+  if (rf != facts.end() && !known) return;
+  std::string owner;
+  if (known) {
+    const std::size_t id = ty_is_inst_x(rf->second) ? static_cast<std::size_t>(inst_x_id(rf->second))
+                                                    : static_cast<std::size_t>((rf->second - kTyObj) / 2);
+    if (id >= g_fact_classes.size()) return;
+    owner = g_fact_classes[id];
+  }
   const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
   const TypedNative *row = nullptr;
-  if (rf != facts.end()) {
-    const std::string owner = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
+  if (known) {
     for (const TypedNative &t : *g_typed_natives) {
       if (t.owner == owner && t.method == name) row = &t;
     }
