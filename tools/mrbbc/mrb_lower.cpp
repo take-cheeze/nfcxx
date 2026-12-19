@@ -5593,7 +5593,7 @@ void emit_vargs_make(Ctx &c, const VargsArg &a, const std::string &dst) {
     c.line(vrest_pass_make(a, dst));
   } else if (a.param < 0) {
     c.line("(eval (call void &\"mrbbc_ary_lit\" " + dst + " $\"" + a.slot + "\" (const long " + num(a.n) + ")))");
-  } else {
+  } else if (!c.vmask.empty()) {  // (no mask: this body takes no request, dst holds the array)
     c.line("(eval (call void &\"mrbbc_vargs_make\" " + dst + " $\"" + a.slot + "\" " + c.vmask + " (const long " +
            num(1LL << a.param) + ")))");
   }
@@ -9998,7 +9998,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Array#max and Array#index with a block (mrbbc_ary_max_blk, mrbbc_ary_index_blk): the block is called per element
   const bool ary_max_blk = has_blk && n == 0 && k == 0 && name == "max";
   const bool ary_index_blk = has_blk && n == 0 && k == 0 && name == "index";
-  const bool ary_rindex_blk = has_blk && n == 0 && k == 0 && name == "rindex" && !dispatch;
+  const bool ary_rindex_blk = has_blk && n == 0 && k == 0 && name == "rindex";
   // Dir.foreach(path) { |entry| } on the constant Dir (mrbbc_dir_foreach)
   const bool dir_foreach = has_blk && n == 1 && k == 0 && name == "foreach" && !native && mode == SendMode::kDirect &&
                            sh.host_const_recv == "Dir";
@@ -10006,12 +10006,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool dir_glob_blk = has_blk && n == 1 && k == 0 && name == "glob" && !native && mode == SendMode::kDirect &&
                             (sh.host_const_recv == "Dir" || sh.host_const_maybe == "Dir");
   // find_index with a block, of an Array, a Hash or a Range (mrbbc_find_index_blk)
-  const bool find_index_blk = has_blk && n == 0 && k == 0 && name == "find_index" && !dispatch;
+  const bool find_index_blk = has_blk && n == 0 && k == 0 && name == "find_index";
   // String#each_line([sep][, chomp: bool]) { |line| } and IO#each_line (mrbbc_each_line): the keyword pair, when there is
   // one, is R[a+n+1] and R[a+n+2]
-  const bool each_line = has_blk && n <= 1 && k <= 1 && name == "each_line" && !dispatch;
+  const bool each_line = has_blk && n <= 1 && k <= 1 && name == "each_line";
   // Hash#delete(key) with a block (mrbbc_hash_delete_blk): the removed value, or the block's value for a missing key
-  const bool hash_delete_blk = has_blk && n == 1 && k == 0 && name == "delete" && !dispatch;
+  const bool hash_delete_blk = has_blk && n == 1 && k == 0 && name == "delete";
   // Array.new(size) with a closed block: each element is the block's value for its index (mrbbc_array_new_blk)
   const bool array_new_blk = has_blk && n == 1 && k == 0 && name == "new" && closed_blk;
   // to_h of an Array of [key, value] pairs (or a Hash, which is its own to_h), and a blockless each_with_index, which is
@@ -10034,15 +10034,15 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // program method of the name (dispatch), on the receivers its lookup finds none for
   const bool pack_one = !has_blk && n == 1 && k == 0 && (name == "pack" || name == "unpack" || name == "unpack1");
   // concat(other) of one argument on an Array or a String (mrbbc_concat)
-  const bool concat_one = !has_blk && n == 1 && k == 0 && name == "concat" && !dispatch;
+  const bool concat_one = !has_blk && n == 1 && k == 0 && name == "concat";
   // Integer#times { |i| ... } (mrbbc_int_times)
-  const bool int_times = has_blk && n == 0 && k == 0 && name == "times" && !dispatch;
+  const bool int_times = has_blk && n == 0 && k == 0 && name == "times";
   // Float#finite?, nan? and infinite? with no argument (mrbbc_flt_pred)
-  const int flt_pred = (n == 0 && k == 0 && !has_blk && !dispatch) ? (name == "finite?" ? 0 : name == "nan?" ? 1 : name == "infinite?" ? 2 : -1) : -1;
+  const int flt_pred = (n == 0 && k == 0 && !has_blk) ? (name == "finite?" ? 0 : name == "nan?" ? 1 : name == "infinite?" ? 2 : -1) : -1;
   // Array#sort_by { |x| ... } (mrbbc_ary_sort_by_blk)
-  const bool sort_by_blk = has_blk && n == 0 && k == 0 && name == "sort_by" && !dispatch;
+  const bool sort_by_blk = has_blk && n == 0 && k == 0 && name == "sort_by";
   // Integer#divmod(other) (mrbbc_divmod): the floored quotient and remainder as a pair
-  const bool divmod_one = !has_blk && n == 1 && k == 0 && name == "divmod" && !dispatch;
+  const bool divmod_one = !has_blk && n == 1 && k == 0 && name == "divmod";
   // String#to_i(base), count(obj), Array#take(n), Array#delete_at(index) and replace(other), any?(pattern), none?(pattern),
   // all?(pattern), Integer#div(other), Array#pop(n) and Encoding.find(name) (mrbbc_send1_more); with a program method of
   // the name (dispatch), the builtin of a receiver that has none (String#count beside Prism's CodeUnitsCache#count)
@@ -10122,7 +10122,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Exception#backtrace and exception (of no argument or a message), reverse_each without a block, clamp(min, max) and
   // clamp(range), truncate(digits), and select!, keep_if and filter! with a block (mrbbc_core_more); a block given to the
   // blockless ones is ignored, as mruby's do
-  const int core_more = (k == 0 && !dispatch)
+  const int core_more = (k == 0)
       ? (!has_blk && n == 0 && name == "backtrace" ? kCmBacktrace : !has_blk && n <= 1 && name == "exception" ? kCmException :
          !has_blk && n == 0 && name == "reverse_each" ? kCmReverseEach :
          !has_blk && (n == 1 || n == 2) && name == "clamp" ? kCmClamp : !has_blk && n == 1 && name == "truncate" ? kCmTruncate :
@@ -10132,9 +10132,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Exception#cause, set_backtrace, backtrace_locations and full_message, a Location's lineno and labels, the class variable
   // reflection, const_set, remove_instance_variable and instance_methods, and lazy and a Lazy's force
   // (mrbbc_core_extra)
-  int core_extra = (k == 0 && !dispatch && !has_blk) ? core_extra_method(name, n) : -1;
+  // (a program that defines a method of the name too (lineno, union ...): the lookup that finds none on the receiver falls to
+  // this builtin, which answers or is the NoMethodError of the name)
+  const bool regexp_site = sh.regexp_class_sites.count({&c.irep, in.pc}) != 0;
+  int core_extra = (k == 0 && !has_blk) ? core_extra_method(name, n) : -1;
   // Regexp.union and Regexp.escape only where the receiver is the constant Regexp (regexp_class_sites)
-  if ((core_extra == kCxRegexpUnion || core_extra == kCxRegexpEscape) && sh.regexp_class_sites.count({&c.irep, in.pc}) == 0)
+  if ((core_extra == kCxRegexpUnion || core_extra == kCxRegexpEscape) && !regexp_site)
     core_extra = -1;
   // rand of a Random (or the Random class, or Kernel), Random.srand, Random#seed, and shuffle, shuffle! and sample with an
   // optional random: keyword (mrbbc_random)
@@ -10178,16 +10181,16 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       (name == "class_eval" || name == "module_eval" || name == "instance_eval");
   // Hash#merge!(other) and its alias update: the pairs of other are set into the receiver (existing keys keep their place)
   // (mrbbc_hash_merge_bang, mrbbc_hash_update)
-  const bool hash_merge = !has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge" || name == "update") && !dispatch;
-  const bool hash_merge_blk = has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge" || name == "update") && !dispatch;
+  const bool hash_merge = !has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge" || name == "update");
+  const bool hash_merge_blk = has_blk && n == 1 && k == 0 && (name == "merge!" || name == "merge" || name == "update");
   // each_char without a block: the array of one-byte Strings (the approximation of the Enumerator, as each_with_index is)
   const bool chars_plain = !has_blk && n == 0 && k == 0 && name == "each_char";
   const bool lines_plain = !has_blk && n == 0 && k == 0 && name == "each_line";
   // Integer#times without a block: the Array 0...receiver (mrbbc_int_times_ary), where the times check at the SEND0 has
   // found the next call one that gives the Enumerator's result on that Array
-  const bool times_plain = !has_blk && n == 0 && k == 0 && name == "times" && !dispatch;
+  const bool times_plain = !has_blk && n == 0 && k == 0 && name == "times";
   // Comparable#between?(lo, hi): lo <= self <= hi with the comparison operators (mrbbc_between)
-  const bool between = !has_blk && n == 2 && k == 0 && name == "between?" && !dispatch;
+  const bool between = !has_blk && n == 2 && k == 0 && name == "between?";
   // Time's methods (mrbbc_time_send; time_method), when no other builtin above takes the call
   const bool time_send = !has_blk && time_method(name, n, k);
   // the child process calls (mrbbc_process_send): a Process::Status's queries on any receiver (a NoMethodError at run time
@@ -10224,7 +10227,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool method_new = !has_blk && n == 1 && k == 0 && name == "method";
   // Module#instance_method and public_instance_method (mrbbc_instance_method), Method#unbind, UnboundMethod#bind and
   // bind_call (mrbbc_method_unbind, mrbbc_method_bind, mrbbc_method_bind_call), when the program defines none of them
-  const bool inst_method = !dispatch && !has_blk && n == 1 && k == 0 && (name == "instance_method" || name == "public_instance_method");
+  const bool inst_method = !has_blk && n == 1 && k == 0 && (name == "instance_method" || name == "public_instance_method");
   const bool unbind_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "unbind";
   const bool bind_call1 = !dispatch && !has_blk && n == 1 && k == 0 && name == "bind";
   const bool bind_call_n = !dispatch && !has_blk && n >= 1 && n != 15 && k == 0 && name == "bind_call";
@@ -20953,6 +20956,22 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // include and extend of modules (mrbbc_include): the modules go in a vector of their own, self first (a splat too); the
         // value is self. include puts them in the method lookup of self's instances (a class or module body, or the main
         // program's Object), extend in self's singleton.
+        // A Module reflection method (name ...) of self that the program defines on some other class: the self call finds the
+        // program's method when self's chain has one, else the builtin (as an explicit call on self, which finds either)
+        if (sh.defined.count(name) != 0 && k == 0 && n == 0 && in.op != mrb::OP_SSENDB &&
+            (name == "name" || name == "ancestors" || name == "constants" || name == "superclass" || name == "instance_variables")) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
+          break;
+        }
+        // A program that defines include or extend (Concurrent::ReInclude) still means the builtin for a self that has no
+        // method of the name (a class body): the call is looked up on self as an explicit one, then the builtin answers.
+        if ((name == "include" || name == "extend") && sh.defined.count(name) != 0 && k == 0 && n >= 1 && n != 15 &&
+            in.op != mrb::OP_SSENDB) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, false);
+          break;
+        }
         if ((name == "include" || name == "extend") && sh.defined.count(name) == 0 && k == 0 && n >= 1 &&
             in.op != mrb::OP_SSENDB) {
           const int mode = (name == "extend" || (name == "include" && sh.sclass_bodies.count(&irep) != 0)) ? 1 : 0;
@@ -22226,10 +22245,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         refuse_or_record(fname, mname, why);
         continue;
       }
-      refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name +
+      const std::string why2 = std::string("refused: a class << body with ") + in.name +
                                          " (defs, attr_reader, attr_writer and attr_accessor of symbols, alias, alias_method of"
                                          " symbols, private, public or protected with no arguments, constants of a class << self"
-                                         " and code that does not use self are lowered; pc " + std::to_string(in.pc) + ")");
+                                         " and code that does not use self are lowered; pc " + std::to_string(in.pc) + ")";
+      if (g_report == nullptr && lenient_mode()) {
+        sh.lenient_why[{&irep, in.pc}] = why2;
+        continue;
+      }
+      refuse_or_record(fname, mname, why2);
     }
   }
   // A define_method body (Shared::dm_bodies) and the blocks in it run as the method's body, with its receiver as self. Its super

@@ -3926,6 +3926,12 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
+  /* Module#include and Object#extend: `super(*modules)` in a program's own include or extend (Concurrent::ReInclude) */
+  if ((strcmp(name, "include") == 0 && tag_of(self) == MRBBC_CLS && argc >= 1 && kw == 0) ||
+      (strcmp(name, "extend") == 0 && (tag_of(self) == MRBBC_CLS || tag_of(self) == MRBBC_OBJ) && argc >= 1 && kw == 0)) {
+    super_builtin_name = name;
+    return -1;
+  }
   {
     /* the hooks of Module, Class and BasicObject (CRuby's defaults are no-ops: `super` in a program's own included, extended,
      * prepended, inherited or method_added reaches them): nil. A hook takes the one argument it is told. */
@@ -22979,6 +22985,10 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   }
   if (strcmp(name, "respond_to_missing?") == 0) {
     rc_fput(dst, bool_value(0));
+    return;
+  }
+  if (strcmp(name, "include") == 0 || strcmp(name, "extend") == 0) {
+    mrbbc_include(dst, &argv[0], argv, argc, name[0] == 'e');
     return;
   }
   if (strcmp(name, "method_missing") == 0) {
