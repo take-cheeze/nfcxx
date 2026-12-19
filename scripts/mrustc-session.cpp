@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <set>
 #include <cerrno>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -15,10 +16,25 @@ using Libraries = std::map<std::string, HIR::CratePtr>;
 static Libraries libraries;
 
 // In the pinned compiler ConvertHIR_Bind walks every external crate twice.
-// Skip only those walks over the exact core object bound before fork. All
-// other visitors, including later passes over core, still run normally.
-static const HIR::Crate* bound_core;
+// Skip only those walks over the exact objects bound before fork.
+// Later visitors and crates loaded by the child still run normally.
+static std::set<const HIR::Crate*> bound;
 static bool binding;
+static const HIR::Crate* child_root;
+
+// A child compiles exactly one binary. Walking the bound HIR to free its
+// heap just before exit dirties the parent's shared pages. Leave this one
+// graph to the kernel, while still closing outputs and running normal cleanup.
+extern void drop_crate(HIR::CratePtr*) asm("__real_" DROP_SYMBOL);
+extern void session_drop(HIR::CratePtr*) asm("__wrap_" DROP_SYMBOL);
+void session_drop(HIR::CratePtr* ptr)
+{
+    if (child_root && ptr->operator->() == child_root) {
+        child_root = nullptr;
+        return;
+    }
+    drop_crate(ptr);
+}
 
 extern void bind_crate(HIR::Crate&) asm("__real_" BIND_SYMBOL);
 extern void session_bind(HIR::Crate&) asm("__wrap_" BIND_SYMBOL);
@@ -27,13 +43,14 @@ void session_bind(HIR::Crate& crate)
     binding = true;
     bind_crate(crate);
     binding = false;
+    child_root = &crate;
 }
 
 extern void visit(HIR::Visitor*, HIR::Crate&) asm("__real_" VISIT_SYMBOL);
 extern void session_visit(HIR::Visitor*, HIR::Crate&) asm("__wrap_" VISIT_SYMBOL);
 void session_visit(HIR::Visitor* visitor, HIR::Crate& crate)
 {
-    if (!binding || &crate != bound_core)
+    if (!binding || !bound.count(&crate))
         visit(visitor, crate);
 }
 
@@ -51,6 +68,66 @@ HIR::CratePtr cached_load(const std::string& path)
     return crate;
 }
 
+// Follow only serialized filenames inside the directory monitored by the
+// session. Reject ambiguous identities before binding any cross-crate pointers.
+static bool preload(const std::string& dir, const HIR::Crate& crate)
+{
+    for (const auto& dep : crate.m_ext_crates) {
+        const auto& file = dep.second.m_basename;
+        if (file.size() < 6 || file.compare(file.size() - 5, 5, ".rlib") ||
+            file.find('/') != std::string::npos)
+            return false;
+        const auto path = dir + "/" + file;
+        auto it = libraries.find(path);
+        if (it == libraries.end()) {
+            if (access(path.c_str(), R_OK))
+                return false;
+            it = libraries.emplace(path, load(path)).first;
+            if (!preload(dir, *it->second))
+                return false;
+        }
+        if (it->second->m_crate_name != dep.first)
+            return false;
+    }
+    return true;
+}
+
+static bool complete_graph(const std::string& dir)
+{
+    // Overrides may resolve a different crate under the same name.
+    if (!std::getenv("NFCXX_SESSION_PREBIND"))
+        return false;
+    for (const auto& lib : libraries)
+        if (!preload(dir, *lib.second))
+            return false;
+    std::set<RcString> names;
+    for (const auto& lib : libraries)
+        if (!names.insert(lib.second->m_crate_name).second)
+            return false;
+    return true;
+}
+
+static void prebind(const std::string& dir)
+{
+    const bool complete = complete_graph(dir);
+    static HIR::Crate root;
+    for (auto& lib : libraries) {
+        auto& crate = *lib.second;
+        // With an incomplete graph only dependency-free core is safe.
+        if (!complete && (lib.first != dir + "/libcore.rlib" || !crate.m_ext_crates.empty()))
+            continue;
+        root.m_lang_items.insert(crate.m_lang_items.begin(), crate.m_lang_items.end());
+        root.m_ext_crates[crate.m_crate_name].m_path = lib.first;
+        root.m_ext_crates[crate.m_crate_name].m_data = std::move(lib.second);
+        bound.insert(&crate);
+    }
+    if (bound.empty())
+        return;
+    bind_crate(root);
+    for (auto& dep : root.m_ext_crates)
+        libraries.at(dep.second.m_path) = std::move(dep.second.m_data);
+}
+
 extern AST::Crate parse(std::string, AST::Edition) asm("__real_" PARSE_SYMBOL);
 extern AST::Crate session(std::string, AST::Edition) asm("__wrap_" PARSE_SYMBOL);
 AST::Crate session(std::string file, AST::Edition edition)
@@ -65,18 +142,7 @@ AST::Crate session(std::string file, AST::Edition edition)
         const auto path = dir + "/" + name;
         libraries.emplace(path, load(path));
     }
-    auto& core = libraries.at(dir + "/libcore.rlib");
-    // Bind core as an external dependency of an empty crate. A core with
-    // dependencies needs the real crate graph, so leave it to the child.
-    if (core->m_ext_crates.empty()) {
-        static HIR::Crate root;
-        root.m_lang_items = core->m_lang_items;
-        auto& dep = root.m_ext_crates[core->m_crate_name];
-        dep.m_data = std::move(core);
-        bind_crate(root);
-        core = std::move(dep.m_data);
-        bound_core = &*core;
-    }
+    prebind(dir);
     std::cout.flush();
     // The driver sends one byte per request. FD 3 carries only completion
     // status, independent of mrustc's diagnostic and timing output.

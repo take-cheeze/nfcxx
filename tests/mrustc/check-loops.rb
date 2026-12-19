@@ -14,9 +14,9 @@ Dir.mktmpdir do |dir|
     File.read("#{out}.mir")
   end
   mir = compile.call("loop_ops")
-  translate = lambda do |text|
+  translate = lambda do |text, env = {}, *opts|
     File.write("#{out}.mir", text)
-    system(RbConfig.ruby, "scripts/monomir-to-pathb.rb", "#{out}.mir", "#{out}.ir", exception: true)
+    system(env, RbConfig.ruby, *opts, "scripts/monomir-to-pathb.rb", "#{out}.mir", "#{out}.ir", exception: true)
     File.read("#{out}.ir")
   end
   ir = translate.call(mir)
@@ -74,6 +74,28 @@ Dir.mktmpdir do |dir|
   %w[4find1g 7reserve1g].each do |method|
     abort "missing inlined lookup #{method}" unless entry.match?(/^\t\tCALL .*8RawTable.*#{method}/)
   end
+
+  # Check the full translated module, including declarations from functions
+  # that could introduce new arrays or literal data.
+  speed = compile.call("speed")
+  File.write("#{dir}/mir-context", "test")
+  log = "#{dir}/hits"
+  cached = lambda do |text, vectorize, reuse|
+    env = {"NFCXX_CACHE" => dir, "NFCXX_CACHE_LOG" => log, "MRUSTC_MONOMIR_VECTORIZE" => vectorize}
+    File.write(log, "")
+    actual = translate.call(text, env, "-r./scripts/monomir-function-cache.rb")
+    hits = File.read(log).match(/mrustc-lowered hits=(\d+)/) or abort "missing translation statistics"
+    abort "unexpected translation reuse" unless hits[1].to_i.positive? == reuse
+    abort "cached translation differs" unless translate.call(text, env) == actual
+    actual
+  end
+  original = cached.call(speed, "1", false)
+  changed = speed.sub("<< +13 i32", "<< +12 i32")
+  abort "unchanged shift" if cached.call(changed, "1", true) == original
+  cached.call(speed, "0", false)
+  # mrustc may repeat a layout later in the dump. Change every copy.
+  layout = speed[/^type [^\n]+ \{\n\tSIZE 8, ALIGN 8;/] or abort "missing layout"
+  cached.call(speed.gsub(layout, layout.sub("SIZE 8", "SIZE 16")), "1", false)
 
   packet = fn.call(translate.call(compile.call("word_clear")), "packet")
   abort "word-sized enum tag used zero-fill" if packet.include?("(zero-fill 8 ")

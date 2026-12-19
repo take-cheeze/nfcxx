@@ -5,11 +5,11 @@ require "fileutils"
 require "tempfile"
 
 # The Rust driver fingerprints the source path, compiler, backend, flags and
-# libraries in mir-context. An integer leaf depends only on that context and
+# libraries in mir-context. A scalar leaf depends only on that context and
 # its own MIR. Keep the alias only after verifying its emitted QBE references.
 class RustLeafCache
-  INTEGER = /(?:[iu](?:8|16|32|64|size)|bool)/
-  WORD = /\A(?:#{INTEGER}|var\d+|arg\d+|let|ASSIGN|BINOP|UNIOP|RETURN|DIVERGE|CALL|goto|else|GOTO|IF|wrapping_(?:mul|add|sub))\z/
+  SCALAR = /(?:[iu](?:8|16|32|64|size)|bool|f32|f64)/
+  WORD = /\A(?:#{SCALAR}|var\d+|arg\d+|let|ASSIGN|BINOP|UNIOP|CAST|as|RETURN|DIVERGE|CALL|goto|else|GOTO|IF|wrapping_(?:mul|add|sub))\z/
 
   def initialize(tmp)
     @tmp = tmp
@@ -23,8 +23,12 @@ class RustLeafCache
 
   def restore(name, header, body)
     return false if body.bytesize < 2048 || !name.match?(/\AZR\w+\z/)
-    return false unless header.match?(/\A#{Regexp.escape(name)}\((?:#{INTEGER}(?:,\s*#{INTEGER})*)?\): #{INTEGER}\z/)
-    return false unless body.scan(/[a-zA-Z_]\w*/).all? { |word| WORD.match?(word) }
+    return false unless header.match?(/\A#{Regexp.escape(name)}\((?:#{SCALAR}(?:,\s*#{SCALAR})*)?\): #{SCALAR}\z/)
+    # mrustc writes floats as hexadecimal significands with binary exponents.
+    # Ignore just those literal tokens while checking identifiers. The key
+    # still covers every bit of the unchanged MIR, including the exponent.
+    tokens = body.gsub(/\b0x[0-9a-fA-F]+(?:\.[0-9a-fA-F]+)?p[+-]?\d+\b/, "0")
+    return false unless tokens.scan(/[a-zA-Z_]\w*/).all? { |word| WORD.match?(word) }
 
     key = Digest::SHA256.hexdigest(header + "\n" + body)
     path = File.join(@dir, key)
