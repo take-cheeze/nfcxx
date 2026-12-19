@@ -8158,7 +8158,11 @@ static int method_eq(const MV *a, const MV *b) {
  * CRuby do (`a = [1]; a << a; a == a.dup` is true). Past EQ_DEPTH nested containers no pair is recorded. A rescue
  * restores the depth (mrbbc_protect), as it does inspect_depth. */
 #if defined(__unix__) || defined(__APPLE__) || defined(_WIN32)
+#if MRBBC_SMALL_SYMBOLS
+#define EQ_DEPTH 32
+#else
 #define EQ_DEPTH 256
+#endif
 #else
 #define EQ_DEPTH 32 /* 12 bytes a pair of static RAM: a microcontroller's 192 KB hold no 256-deep comparison anyway */
 #endif
