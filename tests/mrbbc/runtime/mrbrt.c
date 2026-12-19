@@ -31549,6 +31549,7 @@ static int fiber_storage_aset(const MV *cls, const MV *key, const MV *val) {
   mrbbc_hash_set(&r[1], key, val);
   mrbbc_gc_leave(&frame);
   return 1;
+}
 
 /* ---- the external iteration of a to_enum Enumerator (next, peek, rewind) ----
  * The producer runs in a Fiber (kept in the Enumerator's "fib"): each next resumes it, and the block it is given yields the
