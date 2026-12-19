@@ -3940,6 +3940,13 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
+  /* Module#instance_methods and its public and private kin: `super(all)` in a singleton method of that name (delegate.rb's
+   * Delegator.public_instance_methods) */
+  if ((strcmp(name, "instance_methods") == 0 || strcmp(name, "public_instance_methods") == 0 ||
+       strcmp(name, "private_instance_methods") == 0) && tag_of(self) == MRBBC_CLS && argc <= 1 && kw == 0) {
+    super_builtin_name = name;
+    return -1;
+  }
   /* Module#include and Object#extend: `super(*modules)` in a program's own include or extend (Concurrent::ReInclude) */
   if ((strcmp(name, "include") == 0 && tag_of(self) == MRBBC_CLS && argc >= 1 && kw == 0) ||
       (strcmp(name, "extend") == 0 && (tag_of(self) == MRBBC_CLS || tag_of(self) == MRBBC_OBJ) && argc >= 1 && kw == 0)) {
@@ -5162,8 +5169,23 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
  * nested in recv counts, and gets an entry of its own here). The constant becomes private: an explicit scope's read
  * (A::X, mrbbc_getmcnst) raises NameError, while an unqualified read keeps working. The value is recv. The pinned mruby has
  * no private_constant; this is CRuby's. */
+/* a class or module defined in c (`class Err < StandardError; end` in a body) is found by its full name, not in c's list of
+ * constants: the value remove_const gives for it (a program that moves it, ActiveSupport's Enumerable::SoleItemExpectedError,
+ * assigns it elsewhere; the name stays readable through c, which CRuby's removal would not leave) */
+static int nested_class_value(MV *out, MClass *c, const char *name) {
+  char full[600];
+  MClass *nested;
+  if (c == object_cls()) snprintf(full, sizeof full, "%s", name);
+  else snprintf(full, sizeof full, "%s::%s", c->name, name);
+  nested = find_full(full);
+  if (nested == NULL) return 0;
+  set_obj(out, MRBBC_CLS, nested);
+  return 1;
+}
+
 void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name_arg) {
   MClass *c;
+  MV v;
   char held[256];
   const char *name;
   long sym;
@@ -5181,6 +5203,10 @@ void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name_arg) {
       rc_fput(dst, e->val);
       return;
     }
+  }
+  if (nested_class_value(&v, c, name)) {
+    rc_fput(dst, v);
+    return;
   }
   {
     char msg[512];
@@ -12489,6 +12515,24 @@ static void init_encodings(MClass *c) {
     rc_push_item(&enc_objects[k], roots[0]);
     mrbbc_setconst(&cls, consts[k], &roots[0]);
     if (k == 1) mrbbc_setconst(&cls, "BINARY", &roots[0]);
+    if (k == 2) mrbbc_setconst(&cls, "ASCII", &roots[0]);
+  }
+  /* the other encodings libraries name (ActiveSupport's transliterate list, a charset table): Encoding objects with a name, that
+   * no String is in (a String's encoding is UTF-8, binary or US-ASCII) */
+  {
+    static const char *const other_names[] = {"GB18030", "Windows-1252", "UTF-16", "Shift_JIS", "ISO-8859-1", "EUC-JP", "UTF-16LE",
+                                              "UTF-16BE", "UTF-32", "Windows-31J"};
+    static const char *const other_consts[] = {"GB18030", "Windows_1252", "UTF_16", "Shift_JIS", "ISO_8859_1", "EUC_JP", "UTF_16LE",
+                                               "UTF_16BE", "UTF_32", "Windows_31J"};
+    for (k = 0; k < (int)(sizeof other_names / sizeof other_names[0]); k++) {
+      MObj *o = obj_new(c);
+      set_obj(&roots[0], MRBBC_OBJ, o);
+      rc_fput(&roots[1], nil_value());
+      mrbbc_str_new(&roots[1], other_names[k], (long)strlen(other_names[k]));
+      mrbbc_setiv(&roots[0], "@name", &roots[1]);
+      mrbbc_setconst(&cls, other_consts[k], &roots[0]);
+      if (k == 9) mrbbc_setconst(&cls, "SJIS", &roots[0]);
+    }
   }
   mrbbc_gc_leave(&frame);
 }
@@ -23274,6 +23318,13 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   }
   if (strcmp(name, "respond_to_missing?") == 0) {
     rc_fput(dst, bool_value(0));
+    return;
+  }
+  if (strcmp(name, "instance_methods") == 0 || strcmp(name, "public_instance_methods") == 0 ||
+      strcmp(name, "private_instance_methods") == 0) {
+    mrbbc_core_extra(dst, &argv[0], NULL, &argv[1], argc,
+                     name[0] == 'i' ? MRBBC_CX_INSTANCE_METHODS : name[1] == 'u' ? MRBBC_CX_PUBLIC_INSTANCE_METHODS :
+                                                                                   MRBBC_CX_PRIVATE_INSTANCE_METHODS);
     return;
   }
   if (strcmp(name, "include") == 0 || strcmp(name, "extend") == 0) {
@@ -35246,6 +35297,13 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
           rc_push_item(dst, e->val);
           *pp = (*pp)->next;
           meth_epoch++; /* the constant caches */
+          return;
+        }
+      }
+      {
+        MV v;
+        if (nested_class_value(&v, cls_of(recv), key)) {
+          rc_push_item(dst, v);
           return;
         }
       }

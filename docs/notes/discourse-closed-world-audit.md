@@ -605,6 +605,42 @@ inherit bundler's `RUBYOPT` and fail to find the gems) gives 846 files (863 load
   a superclass, and instances of such a class must not answer Object's builtins (`class`, `is_a?`, `inspect`, `==` ...:
   the by-name builtin tables answer for every receiver) so `method_missing` gets them; delegate.rb also does
   `::Kernel.dup` with `class_eval { alias __raise__ raise; undef_method ... }` and `include kernel`.
+- **The class_eval family, and the gaps after it** (each has a CRuby-`.want` test in `tests/mrbbc/lower`; the boot ran with
+  `class Delegator < Object` and `::Kernel.dup` patched out of a SCRATCH copy of delegate.rb, the refusals below being the
+  other groups'; the gems dir was not touched):
+  1. `base.class_eval do ... end` (lazy_load_hooks.rb:45): `active_support/code_generator.rb` defines `class_eval`, so every
+     block-form `class_eval`, `module_eval`, `class_exec`, `module_exec` and `instance_exec` site is a dispatch site and the
+     lowering's builtin forms (`!dispatch`) were skipped. The static forms (a literal block of a known class) keep
+     `!dispatch`; with a program method of the name the call is the dynamic one: the lookup first, and in the branch that found
+     nothing the builtin (`mrbbc_eval_blk_val`, `mrbbc_instance_exec`, `mrbbc_eval_string`; `eval_blk_dyn`, `inst_exec_dyn`
+     in the chain of `lower_send`). A self call (`class_eval <<-RUBY, __FILE__, __LINE__ + 1` in a class body,
+     broadcast_logger.rb:127) is lowered as the self-mode explicit call (`class_eval_defined`).
+  2. `ruby2_keywords def ...` in a class body or `class << self` (delegate.rb): nil (`ruby2_keywords_body`).
+  3. `self.public_instance_methods` / `instance_methods(false)` of a class body where the program defines the name for other
+     classes (`klass.define_singleton_method :public_instance_methods do |all = true| super(all) | ... end`): the self call
+     looks self up, then the builtin; `super(all)` of that method, in a `define_method` body too (`mrbbc_dm_super`'s miss now
+     calls `mrbbc_super_builtin`, which runs `instance_methods` and kin), reaches the builtin (`instance_methods_dsm`).
+  4. `RbConfig::CONFIG["libdir"]` (deprecation/reporting.rb:154): `rbconfig.rb` is the host's and in no source list, so the
+     prelude (`tests/mrbbc/runtime/closed_world_prelude.rb`) defines a Linux `RbConfig::CONFIG`.
+  5. `Encoding::GB18030` (inflector/transliterate.rb:8) and the other named encodings: Encoding objects with a name only (no
+     String is ever in them), plus `Encoding::ASCII` (`encoding_named_consts`).
+  6. `ObjectSpace::WeakMap` (descendants_tracker.rb:20, `RUBY_ENGINE == "ruby"`): the prelude defines it as an identity Hash
+     (strong keys; a closed program's objects live as long as it does), with the methods `WeakSet` and the Truffle branch use.
+     Also: `weakref.rb` is dropped from the scratch list (the runtime's `WeakRef` builtin makes "reopening a core class WeakRef"
+     a NotImplementedError): the list builder should leave it out.
+  7. `prepend M` in `class Class` (class/subclasses.rb:23) where the program defines `prepend` (collection_proxy.rb, callbacks.rb):
+     the self call looks self up, then `mrbbc_prepend` (`prepend_defined`; explicit `K.prepend(M)` already did).
+  8. `Enumerable::SoleItemExpectedError = remove_const(:SoleItemExpectedError)` (core_ext/enumerable.rb:25): a class defined in
+     a module is found by its full name, not in the module's constant list, so `remove_const` raised NameError; it now gives
+     the class (`core_module_const_move`). The name stays readable through the module (CRuby's removal would not leave it).
+- **Where the boot stops now:** round 3 of `discover --interp` (35 units) stops at core_ext/enumerable.rb:26,
+  `singleton_class.prepend(ActiveSupport::EnumerableCoreExt::Constants)` inside `module Enumerable`: `undefined method 'unshift'
+  for Class` (the explicit `prepend` of a singleton class value goes to the Array#prepend / `mrbbc_send_prepend` path, which
+  does not take a singleton class receiver). Small. Not fixed: `class Delegator < BasicObject` and `::Kernel.dup` +
+  `class_eval { alias __raise__ raise; undef_method ... }` (a Module#dup of Kernel; the BasicObject group), and
+  `::Kernel.instance_method(:respond_to?)` (delegate.rb:110, an UnboundMethod of a builtin: NotImplementedError today).
+  Another thing met while writing tests: with names stripped (the default `--no-sym-names`), a def's name that no symbol
+  literal of the program spells prints as `<sym>` in `instance_methods` (use `include?(:literal)` in a test).
 - **Lowering refusals met:** none blocked the boot after the lenient change (the first failure was the SETCONST-in-`class <<`
   one above, which is another agent's lowering gap); the refusals stay run-time NotImplementedErrors.
 - **Native extensions the list drops, and what the boot needs of each.** The boot run under CRuby (boot_ar4.rb, gems of the
