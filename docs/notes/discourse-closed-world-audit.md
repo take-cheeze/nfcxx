@@ -799,3 +799,36 @@ those calls are run-time looked-up now, NoMethodError, see below).
   `NoMethodError#name`, `Kernel.method_defined?`/`private_method_defined?` of the builtin names; `instance_methods(false)` of a
   class made of endless defs lists a wrong name (`:"<sym>"`, found while testing, on a plain class too: not fixed here); a
   BasicObject class's dynamic `send(:[]=, ...)` (a computed name) is refused as before.
+
+### ActiveRecord as a closed program: the boot, the gaps after the String subclass
+
+The boot (`discover --interp` on the 889-file list, lenient, with the json, BigDecimal and Date C extensions stood in by a scratch
+Ruby file: the real ones link through the CRuby layer, which the interpreter cannot run) went on from `backtrace_cleaner.rb:90`
+through these gaps, each with a lower test (CRuby's `.want`) or a differential test:
+
+- `Thread.each_caller_location` (the prelude: BacktraceCleaner picks its implementation by the method's arity).
+- pack/unpack `@` (the cache coder's templates `"@#{n}C"`), `class Numeric; def ...` reaching Integer and Float
+  (`1.kilobyte`: the reopening list lacked Numeric, so the program got a second Numeric class).
+- `socket.rb` and `timeout.rb` are left out of the source list (`scripts/mrbbc-gem-sources.rb` EXCLUDES): the prelude has the Socket
+  constants ipaddr reads, and a `Timeout` that runs the block without a limit (the gem needs a watcher thread).
+  `weakref.rb` too (the runtime has WeakRef).
+- StringIO in the prelude, in Ruby (the runtime has none; `ActiveSupport::Gzip::Stream < StringIO` needs it at load), with a
+  differential test (`tests/bc2cpp/mrbbc_stringio.rb`); `ConditionVariable` (one thread: wait returns at once).
+- `respond_to?` of a Method or an UnboundMethod (uri's `TO_S.respond_to?(:bind_call)`); block-form Hash#each_pair, partition,
+  max_by, min_by, sum, grep and grep_v when the program defines the name on its own classes (`pattern.each_pair`).
+- `%r[a\[b]` keeps the backslash of an escaped delimiter that is a regexp metacharacter, and `defined?(Const.call)` of an undefined
+  constant is nil, both under `--mruby41` only (the golden data is mrbc's, which drops the backslash and raises).
+- `String#tr` with a non-ASCII set (`tr(".+-", "\u01C0\u01C1\u01C2")`, a code point path next to the ASCII one).
+- `Process.method(:clock_gettime)` (timeout.rb keeps it); `Module#<` of a singleton class value against a module its owner extends
+  (concurrent-ruby's `safe_initialization?`).
+- **`MRBBC_MISSING_FEATURES`.** A closed program's `require` is a no-op, so a gem's optional `require 'native_ext'` succeeded where
+  CRuby's raised LoadError (concurrent-ruby's `concurrent_ruby_ext` made `AtomicReferenceImplementation` an empty
+  `CAtomicReference`). The source-list tool records the features that raised LoadError and were not loaded afterwards (a
+  CRuby-version segment is a `*`) and writes them as `MRBBC_MISSING_FEATURES` (`SOURCES.missing_features.rb`, listed after the
+  prelude); `require` raises LoadError for them (the prelude has LoadError). Test `tests/bc2cpp/mrbbc_missing_features.rb`.
+- `super` in the `new` of a module a class extends (`SafeInitialization`) reaches Class#new (`class_new_dyn`: allocate, find and
+  run initialize), `singleton_class.send :alias_method, :private_new, :new` (and the `send` family naming `alias_method` on a
+  singleton class) is an alias site, and `private_class_method :new` is accepted (a `new` with a receiver is not refused).
+
+Not done: the real json parser and generator, BigDecimal and Date are not run by the interpreter (the stand-ins above); the boot
+still stops further on (see the boot log's last round).

@@ -3390,7 +3390,7 @@ bool mruby_builtin_name(const std::string &name) {
 // (Shared::dm_dynamic): it is looked up on the receiver at run time, as the lowered calls of such names are (lower_send's
 // dispatch), whatever its arguments (keywords, splat) and block, and not a builtin's name.
 bool dyn_dm_call(const Shared &sh, const std::string &name, unsigned, unsigned, bool) {
-  return sh.dm_dynamic && !mruby_builtin_name(name);
+  return (sh.dm_dynamic || sh.singleton_alias_dyn) && !mruby_builtin_name(name);
 }
 
 bool dyn_attr_call(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
@@ -4174,6 +4174,9 @@ std::size_t singleton_alias_site(const mrb::Irep &irep, const std::vector<mrb::I
       std::string lit;
       if (k != 0 || n == 15) return 0;
       if (p.op == mrb::OP_SEND && call == "alias_method" && n == 2) found = kSclAlias;
+      else if (p.op == mrb::OP_SEND && (call == "send" || call == "__send__" || call == "public_send") && n == 3 &&
+               literal_name(irep, insns, j, a + 1, lit) && lit == "alias_method")
+        found = kSclAlias;  // `singleton_class.send :alias_method, :new, :old` (concurrent-ruby's Condition)
       else if (p.op == mrb::OP_SEND && call == "remove_method" && n >= 1) found = kSclRemove;
       else if (p.op == mrb::OP_SEND && call == "prepend" && n >= 1) found = kSclPrepend;
       else if (p.op == mrb::OP_SENDB && (call == "class_eval" || call == "module_eval") && n == 0 && insns[j - 1].op == mrb::OP_BLOCK &&
@@ -5767,7 +5770,8 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   if (pb == nullptr && va == nullptr) spec_farg_prelude(c, name, id, argv, ids);  // (Float arguments passed unboxed)
   // Call facts: the arms of methods off the receiver's class chain are never taken (call_facts_send_prepare)
   if (only != nullptr) ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int m) { return only->count(m) == 0; }), ids.end());
-  if (ids.empty()) return false;
+  // (a name no def has may still be an alias_method's of names known at run time: the number the lookup finds is called)
+  if (ids.empty() && !sh.singleton_alias_dyn) return false;
   std::sort(ids.begin(), ids.end());
   ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     // (an alias_method of names known at run time may make any number the name's: the number found is called as it is)
@@ -10166,7 +10170,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool blk_fallback = zip_fallback || name == "count" || name == "none?" || name == "delete_if" || name == "sort" ||
                             name == "sort!" || name == "each_cons" || name == "each_slice" || name == "step" ||
                             name == "sub" || name == "gsub" || name == "sub!" || name == "gsub!" || name == "scan" ||
-                            (n == 0 && (name == "each_line" || name == "uniq" || name == "uniq!" || name == "bsearch" || name == "bsearch_index"));
+                            (n == 0 && (name == "each_line" || name == "uniq" || name == "uniq!" || name == "bsearch" || name == "bsearch_index" ||
+                        name == "each_pair" || name == "partition" || name == "max_by" || name == "min_by" || name == "sum" ||
+                        name == "sort_by!")) ||
+                            (n == 1 && (name == "grep" || name == "grep_v"));
   const int blk_misc = (has_blk && k == 0 && (!dispatch || blk_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
@@ -11276,6 +11283,12 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
                   std::to_string(in.pc) + ")");
   };
   if (n == 0) refuse("with no name or keyword arguments is not lowered yet");
+  // singleton_class.send(:alias_method, new, old) (singleton_alias_site): the alias of the receiver's singleton, its names R[a+2], R[a+3]
+  if (n == 3 && k == 0 && !has_blk && sh.singleton_alias_sites.count({&c.irep, in.pc}) != 0) {
+    c.line("(eval (call void &\"mrbbc_alias_singleton_dyn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 2) + " " +
+           c.reg(a + 3) + " @\"mrbbc_dyn_shadow\"))");
+    return;
+  }
   if (k != 0) {
     lower_send_family_kw(c, sh, in, irep, insns, idx, mode, a, n, k, has_blk);
     return;

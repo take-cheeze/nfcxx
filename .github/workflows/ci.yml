@@ -1292,6 +1292,8 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_nil_p.rb
           bundle exec ruby tests/bc2cpp/mrbbc_patterns_mm.rb
           bundle exec ruby tests/bc2cpp/mrbbc_string_subclass.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_stringio.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_missing_features.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_rescue.rb

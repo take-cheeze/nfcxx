@@ -4298,6 +4298,10 @@ module MrbcRb
       end
     end
 
+    # With --mruby41 (CRuby's text), the delimiters of a %r literal that keep their backslash when escaped in its text: they are regexp metacharacters, as CRuby's
+    # `%r[a\[b]`, `%r|a\|b|` and `%r<a\<b>` keep it (Prism's text, which this reproduces); the others (`%r!a\!b!`) lose it
+    REGEXP_META_DELIMITERS = '|*+.?^$()[]{}<>'
+
     # The text of a regular expression's pattern as the fork's parser keeps it: the source between the delimiters, with an
     # escaped `/` unescaped and every other backslash sequence kept raw. Anything else escaped by the parser (\u) is not
     # reproduced.
@@ -4314,8 +4318,8 @@ module MrbcRb
 
           if nxt == '/' && slash
             out << '/'
-          elsif !slash && (nxt == node.opening_loc.slice[-1] || nxt == node.closing_loc.slice[0])
-            out << nxt # an escaped delimiter loses its backslash (milestone 12)
+          elsif !slash && (nxt == node.opening_loc.slice[-1] || nxt == node.closing_loc.slice[0]) && !(MrbcRb.options[:mruby41] && REGEXP_META_DELIMITERS.include?(nxt))
+            out << nxt # an escaped delimiter loses its backslash (milestone 12), unless it is a regexp metacharacter (CRuby's `%r[\[]`)
           elsif nxt == "\n" # a continuation inside a regexp is dropped (verified with mrbc -v)
             nil
           else
@@ -5290,8 +5294,19 @@ module MrbcRb
         # An attribute or index assignment is an assignment node to the fork.
         return defined_str(r, 'assignment') if expr.name.to_s.end_with?('=') && !%i[== === != <= >=].include?(expr.name)
 
-        defined_respond_to(expr, r)
-        defined_bool_to_str(r, 'method')
+        # --mruby41 (CRuby's meaning): a constant receiver that is not defined makes the call undefined (nil), where the fork
+        # raises the NameError of the constant
+        recv = expr.receiver && unparen(expr.receiver)
+        if MrbcRb.options[:mruby41] && (recv.is_a?(Prism::ConstantReadNode) || recv.is_a?(Prism::ConstantPathNode))
+          defined_const(recv, r)
+          undefined = emit_jump(:JMPNIL, r)
+          defined_respond_to(expr, r)
+          defined_bool_to_str(r, 'method')
+          dispatch(undefined)
+        else
+          defined_respond_to(expr, r)
+          defined_bool_to_str(r, 'method')
+        end
       else raise Unsupported, "defined? of #{expr.class.name.split('::').last}"
       end
     end

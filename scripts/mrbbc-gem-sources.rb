@@ -24,6 +24,11 @@
 #                        code is not Ruby source; what the program needs of it must be a runtime builtin
 #   set.rb               CRuby's stdlib Set: the runtime has Set (BC_SET, Ruby 4.0's core Set); the stdlib file would redefine it
 #   monitor.rb           CRuby's stdlib Monitor and MonitorMixin: the runtime has both (BC_MONITOR, BC_MONITOR_MIXIN, one thread)
+#   socket.rb            CRuby's stdlib socket.rb (it requires socket.so): a closed program has no sockets; the prelude has the Socket
+#                        constants ipaddr.rb's class body reads
+#   weakref.rb           CRuby's stdlib WeakRef: the runtime has WeakRef (BC_WEAKREF)
+#   timeout.rb           the timeout gem or stdlib file: a watcher Thread, Mutex and ConditionVariable (a closed program is one
+#                        thread); the closed-world prelude has a Timeout that runs the block without a limit
 #   securerandom.rb      the securerandom gem or stdlib file: the runtime has SecureRandom (random_number, hex, uuid ...)
 #   random/formatter.rb  Random::Formatter, which securerandom.rb includes: the runtime's SecureRandom does not need it
 #   rubygems, bundler    rubygems.rb, rubygems/**, bundler.rb, bundler/**, bundled_gems.rb: the loader of the host Ruby, not
@@ -72,6 +77,9 @@ module MrbbcGemSources
      'not Ruby source (a native extension): a runtime builtin, or an extension of the CRuby layer (scripts/mrbbc-cx-ext.rb)'],
     ['set.rb', stdlib_file.call('set.rb'), 'the runtime provides Set (BC_SET)'],
     ['monitor.rb', stdlib_file.call('monitor.rb'), 'the runtime provides Monitor and MonitorMixin (BC_MONITOR, BC_MONITOR_MIXIN)'],
+    ['socket.rb', stdlib_file.call('socket.rb'), 'a closed program has no sockets (the closed-world prelude has the Socket constants ipaddr reads)'],
+    ['weakref.rb', stdlib_file.call('weakref.rb'), 'the runtime provides WeakRef (BC_WEAKREF)'],
+    ['timeout.rb', any_file.call(%r{(?:\A|/)timeout\.rb\z}), 'a watcher thread: a closed program is one thread (the closed-world prelude has Timeout)'],
     ['securerandom.rb', any_file.call(%r{(?:\A|/)securerandom\.rb\z}), 'the runtime provides SecureRandom'],
     ['random/formatter.rb', any_file.call(%r{/random/formatter\.rb\z}), 'Random::Formatter, which securerandom.rb includes: SecureRandom is the runtime\'s'],
     ['rubygems', any_file.call(%r{(?:\A|/)(?:rubygems(?:\.rb\z|/)|rubygems_[a-z_]*\.rb\z|bundled_gems\.rb\z)}),
@@ -97,15 +105,28 @@ module MrbbcGemSources
     # loaded into the entry's CRuby (-r): record $LOADED_FEATURES's delta when the program ends, however it ends
     base = $LOADED_FEATURES.dup << File.realpath(__FILE__)
     out = ENV.fetch('MRBBC_GEM_SOURCES_OUT')
+    missing = []
+    # the features a require could not load (an optional gem that is not installed: `require 'x' rescue LoadError`): the closed
+    # program's require raises LoadError for them too (MRBBC_MISSING_FEATURES)
+    TracePoint.new(:raise) do |tp|
+      e = tp.raised_exception
+      missing << e.path if e.is_a?(LoadError) && e.path.is_a?(String) && !missing.include?(e.path)
+    end.enable
     at_exit do
       delta = $LOADED_FEATURES - base # before json is required below, which would add its own files
+      # a feature that raised once and loaded later (rubygems activates the gem and retries) is not missing
+      missing.reject! { |m| $LOADED_FEATURES.any? { |f| f.end_with?("/#{m}.rb", "/#{m}.so", "/#{m}") } }
+      # the CRuby's own version in a name (concurrent-ruby's "concurrent/3.3/concurrent_ruby_ext") is any version in the closed
+      # program, whose RUBY_VERSION is not this one: the segment is a `*`
+      version = RUBY_VERSION[/\A\d+\.\d+/]
+      missing.map! { |m| m.gsub("/#{version}/", '/*/') }
       dirs = %w[rubylibdir rubyarchdir sitelibdir sitearchdir vendorlibdir vendorarchdir].filter_map { |k| RbConfig::CONFIG[k] }
       require 'json'
-      File.write(out, JSON.generate('features' => delta, 'dirs' => dirs.uniq))
+      File.write(out, JSON.generate('features' => delta, 'dirs' => dirs.uniq, 'missing' => missing))
     end
   RUBY
 
-  # Runs the entry; returns [features, dirs]. Raises when the entry fails.
+  # Runs the entry; returns [features, dirs, missing] (missing: the features a require could not load). Raises when the entry fails.
   def self.record(entry, gem_home: nil, ruby: RbConfig.ruby)
     env = {}
     if gem_home
@@ -123,7 +144,7 @@ module MrbbcGemSources
                                                 chdir: File.dirname(File.expand_path(entry)))
         raise "#{entry} failed (exit #{status.exitstatus.inspect}):\n#{stderr}#{stdout}" unless status.success?
         data = JSON.parse(File.read(out.path))
-        return [data['features'], data['dirs']]
+        return [data['features'], data['dirs'], data['missing'] || []]
       end
     end
   end
@@ -262,11 +283,18 @@ if $PROGRAM_NAME == __FILE__
   entry = ARGV.first
   abort("#{entry}: no such file") unless File.file?(entry)
   begin
-    features, dirs = MrbbcGemSources.record(entry, gem_home: gem_home, ruby: ruby)
+    features, dirs, missing = MrbbcGemSources.record(entry, gem_home: gem_home, ruby: ruby)
   rescue RuntimeError => e
     abort(e.message)
   end
   kept, left = MrbbcGemSources.plan(entry, features, dirs, prelude: prelude)
+  # the features CRuby could not load, as the program's constant MRBBC_MISSING_FEATURES (a source after the prelude), when the
+  # list goes to a file
+  if output && !missing.empty?
+    path = "#{output}.missing_features.rb"
+    File.write(path, "MRBBC_MISSING_FEATURES = #{missing.sort.inspect}.freeze\n")
+    kept.insert(prelude ? 1 : 0, path)
+  end
   text = kept.map { |p| "#{p}\n" }.join
   if output
     File.write(output, text)

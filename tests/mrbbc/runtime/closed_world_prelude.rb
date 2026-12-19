@@ -146,3 +146,362 @@ module Psych
     end
   end
 end
+
+# Thread.each_caller_location (Ruby 3.2+; ActiveSupport::BacktraceCleaner picks its implementation by its arity): the frames
+# caller_locations has, which are the one stand-in frame of a closed program
+def Thread.each_caller_location
+  caller_locations(2, 1).each { |location| yield location }
+  nil
+end
+
+# Socket: a closed program opens no sockets (socket.rb is left out of its sources); ipaddr.rb's class body reads these
+class Socket
+  AF_UNSPEC = 0
+  AF_INET = 2
+  AF_INET6 = 10
+end
+
+# StringIO: an IO over a String (Logger, ActiveSupport::Gzip::Stream < StringIO, Marshal and cache coders). The runtime has none;
+# this is the closed program's, in Ruby. Bytes and characters are both counted in characters of the String's own encoding
+# (the byte-exact forms read the bytes), and one thread uses it.
+class StringIO
+  include Enumerable
+
+  attr_accessor :lineno
+
+  def self.open(*args)
+    io = new(*args)
+    return io unless block_given?
+    begin
+      yield io
+    ensure
+      io.close unless io.closed?
+    end
+  end
+
+  def initialize(string = nil, mode = nil)
+    @string = string.nil? ? +"" : string
+    @mode = mode
+    @pos = 0
+    @lineno = 0
+    @closed_read = false
+    @closed_write = false
+    @pos = @string.bytesize if mode.is_a?(String) && mode.start_with?("a")
+    @string.replace("") if mode.is_a?(String) && mode.start_with?("w")
+  end
+
+  def string = @string
+
+  def string=(value)
+    @string = value
+    @pos = 0
+    @lineno = 0
+    value
+  end
+
+  def pos = @pos
+  alias tell pos
+
+  def pos=(value)
+    raise Errno::EINVAL, "Invalid argument" if value < 0
+    @pos = value
+  end
+
+  def rewind
+    @pos = 0
+    @lineno = 0
+    0
+  end
+
+  def seek(offset, whence = 0)
+    case whence
+    when 0, :SET then @pos = offset
+    when 1, :CUR then @pos += offset
+    when 2, :END then @pos = @string.bytesize + offset
+    end
+    0
+  end
+
+  def eof? = @pos >= @string.bytesize
+  alias eof eof?
+
+  def size = @string.bytesize
+  alias length size
+
+  def close
+    @closed_read = @closed_write = true
+    nil
+  end
+
+  def close_read
+    @closed_read = true
+    nil
+  end
+
+  def close_write
+    @closed_write = true
+    nil
+  end
+
+  def closed? = @closed_read && @closed_write
+  def closed_read? = @closed_read
+  def closed_write? = @closed_write
+  def sync = true
+  def sync=(value)
+    value
+  end
+  def flush = self
+  def fsync = 0
+  def fileno = nil
+  def tty? = false
+  alias isatty tty?
+  def binmode = self
+  def set_encoding(*) = self
+  def external_encoding = @string.encoding
+  def internal_encoding = nil
+  def pid = nil
+
+  def read(length = nil, outbuf = nil)
+    raise IOError, "not opened for reading" if @closed_read
+    bytes = @string.bytesize
+    if length.nil?
+      data = @pos >= bytes ? +"" : @string.byteslice(@pos, bytes - @pos)
+      @pos = bytes
+    else
+      return(length == 0 ? +"" : nil) if @pos >= bytes && length != 0
+      data = @string.byteslice(@pos, length) || +""
+      @pos += data.bytesize
+      data = data.b
+    end
+    outbuf ? outbuf.replace(data) : data
+  end
+
+  def pread(length, offset)
+    @string.byteslice(offset, length).b
+  end
+
+  def read_nonblock(length, outbuf = nil, exception: true)
+    data = read(length, outbuf)
+    raise EOFError, "end of file reached" if data.nil? && exception
+    data
+  end
+  alias readpartial read_nonblock
+  alias sysread read_nonblock
+
+  def getc
+    raise IOError, "not opened for reading" if @closed_read
+    return nil if @pos >= @string.bytesize
+    lead = @string.getbyte(@pos)
+    width = @string.encoding == Encoding::UTF_8 ? (lead < 0x80 ? 1 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4) : 1
+    ch = @string.byteslice(@pos, width).force_encoding(@string.encoding)
+    @pos += ch.bytesize
+    ch
+  end
+
+  def getbyte
+    raise IOError, "not opened for reading" if @closed_read
+    return nil if @pos >= @string.bytesize
+    byte = @string.getbyte(@pos)
+    @pos += 1
+    byte
+  end
+
+  def readchar = getc || raise(EOFError, "end of file reached")
+  def readbyte = getbyte || raise(EOFError, "end of file reached")
+
+  def ungetc(char)
+    return nil if char.nil?
+    char = char.chr if char.is_a?(Integer)
+    ungetbyte_string(char)
+  end
+
+  def ungetbyte(byte)
+    return nil if byte.nil?
+    ungetbyte_string(byte.is_a?(Integer) ? (byte & 0xff).chr : byte)
+  end
+
+  def each_char
+    return to_enum(:each_char) unless block_given?
+    while (ch = getc)
+      yield ch
+    end
+    self
+  end
+
+  def each_byte
+    return to_enum(:each_byte) unless block_given?
+    while (byte = getbyte)
+      yield byte
+    end
+    self
+  end
+
+  def gets(separator = $/, limit = nil, chomp: false)
+    raise IOError, "not opened for reading" if @closed_read
+    if separator.is_a?(Integer)
+      limit = separator
+      separator = $/
+    end
+    return nil if @pos >= @string.bytesize
+    rest = @string.byteslice(@pos, @string.bytesize - @pos)
+    if separator.nil?
+      line = rest
+    elsif separator.empty?
+      stop = rest.index(/\n\n+/)
+      line = stop ? rest[0, stop] + "\n\n" : rest
+      consumed = stop ? rest[/\A.*?\n\n+/m].bytesize : rest.bytesize
+    else
+      stop = rest.index(separator)
+      line = stop ? rest[0, stop + separator.length] : rest
+    end
+    line = line.byteslice(0, limit) if limit && limit >= 0 && line.bytesize > limit
+    @pos += consumed || line.bytesize
+    @lineno += 1
+    line = line.chomp(separator) if chomp && separator && !separator.empty?
+    line
+  end
+
+  def readline(separator = $/, limit = nil, chomp: false) = gets(separator, limit, chomp: chomp) || raise(EOFError, "end of file reached")
+
+  def each_line(separator = $/, limit = nil, chomp: false)
+    return to_enum(:each_line, separator, limit, chomp: chomp) unless block_given?
+    while (line = gets(separator, limit, chomp: chomp))
+      yield line
+    end
+    self
+  end
+  alias each each_line
+
+  def readlines(separator = $/, limit = nil, chomp: false)
+    lines = []
+    while (line = gets(separator, limit, chomp: chomp))
+      lines << line
+    end
+    lines
+  end
+
+  def write(*objects)
+    raise IOError, "not opened for writing" if @closed_write
+    total = 0
+    objects.each do |object|
+      data = object.to_s
+      next if data.empty?
+      @pos = @string.bytesize if @mode.is_a?(String) && @mode.start_with?("a")
+      bytes = @string.bytesize
+      if @pos >= bytes
+        @string << ("\0" * (@pos - bytes)) if @pos > bytes
+        @string << data
+      else
+        head = @string.byteslice(0, @pos)
+        tail = @string.byteslice(@pos + data.bytesize, bytes) || +""
+        @string.replace(head + data + tail)
+      end
+      @pos += data.bytesize
+      total += data.bytesize
+    end
+    total
+  end
+  alias syswrite write
+  alias write_nonblock write
+
+  def <<(object)
+    write(object)
+    self
+  end
+
+  def print(*objects)
+    objects.each { |object| write(object.to_s) }
+    nil
+  end
+
+  def printf(format, *args)
+    write(format % args)
+    nil
+  end
+
+  def putc(object)
+    write(object.is_a?(Integer) ? (object & 0xff).chr : object.to_s[0])
+    object
+  end
+
+  def puts(*objects)
+    write("\n") if objects.empty?
+    objects.each do |object|
+      if object.is_a?(Array)
+        object.flatten.each { |item| puts(item) }
+      else
+        line = object.to_s
+        write(line)
+        write("\n") unless line.end_with?("\n")
+      end
+    end
+    nil
+  end
+
+  def truncate(length)
+    if length < @string.bytesize
+      @string.replace(@string.byteslice(0, length))
+    else
+      @string << ("\0" * (length - @string.bytesize))
+    end
+    0
+  end
+
+  def reopen(string = +"", mode = nil)
+    initialize(string, mode)
+    self
+  end
+
+  def inspect = "#<StringIO:0x#{object_id.to_s(16)}>"
+
+  private
+
+  def ungetbyte_string(text)
+    text = text.to_s
+    if @pos >= text.bytesize
+      @pos -= text.bytesize
+      @string.replace(@string.byteslice(0, @pos) + text + (@string.byteslice(@pos + text.bytesize, @string.bytesize) || +""))
+    else
+      @string.replace(text + @string.byteslice(@pos, @string.bytesize))
+      @pos = 0
+    end
+    nil
+  end
+end
+
+# Timeout (timeout.rb is left out of the sources: it needs a watcher Thread, a Mutex and a ConditionVariable). A closed program
+# is one thread, so the block runs to its end: the limit is not enforced.
+module Timeout
+  VERSION = "0.6.1"
+
+  class ExitException < Exception; end
+
+  class Error < RuntimeError
+    def self.handle_timeout(message) = raise(self, message)
+  end
+
+  def self.timeout(sec, klass = nil, message = nil, &block)
+    return yield(sec) if sec.nil? || sec == 0
+    raise ArgumentError, "Timeout sec must be a non-negative number" if sec.is_a?(Numeric) && sec < 0
+    yield(sec)
+  end
+
+  def timeout(*args, &block) = Timeout.timeout(*args, &block)
+  private :timeout
+end
+
+# LoadError of a feature the CRuby run that made the source list could not load (MRBBC_MISSING_FEATURES, which
+# scripts/mrbbc-gem-sources.rb writes): `require` raises it for those names, as CRuby did
+class ScriptError < Exception; end unless defined?(ScriptError)
+class LoadError < ScriptError
+  def path = message.sub("cannot load such file -- ", "")
+end
+
+# ConditionVariable: a closed program is one thread, so a wait has nothing to wait for (it returns at once) and signal and
+# broadcast wake nobody (concurrent-ruby's lockable objects create one)
+class ConditionVariable
+  def wait(mutex, timeout = nil) = self
+  def signal = self
+  def broadcast = self
+  def marshal_dump = raise(TypeError, "can't dump #{self.class}")
+end
