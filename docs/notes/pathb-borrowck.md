@@ -2103,10 +2103,16 @@ frame. A frame that makes a closure over this (a local or temporary of a closure
 - **Signals and traps (assumed, not modeled).** A handler for an asynchronous signal, or for a trap that the frame's own code does not raise through a call, is assumed not to free objects that the
   frame still uses. In particular floating-point traps (`feenableexcept` with a `SIGFPE` handler that deletes the object and masks the trap) would make plain float arithmetic, `sqrt` and division run program code;
   that is not modeled (refusing float arithmetic in such a frame is not worth its cost). The calls that raise a signal explicitly (`raise`, `kill`, `abort`, `alarm`) and `signal`/`sigaction` are not on the C list.
-- **Comparison and hash functors over a class.** `std::less`, `greater`, `equal_to`, `hash` and the arithmetic functors are plain over scalars and pointers; over a class (`std::string`) they are plain only
-  as the container's own functor (`map<std::string, V>` with `less<std::string>`: the abbreviation `Ss` spelled as both the first template argument and the functor's). Over any other type (`map<const char*, V, less<std::string>>`,
-  `unordered_set<const char*, hash<std::string>, equal_to<std::string>>`, a pair key) every comparison or hash builds a temporary through `operator new`, in library code that the call graph never walks:
-  `plain_name?` refuses the name (`this_functor_key_conv_*_refused.cpp`; `this_functor_own_key_ok.cpp`). A key passed to `find`/`count` that needs a conversion is a separate constructor call, which is refused.
+- **Comparison and hash functors over a class.** `std::less`, `greater`, `equal_to`, `hash` and the arithmetic functors are plain over scalars and pointers only. Over a class (`std::string`, a pair, a
+  program class) they are refused, including a container's own `less<std::string>` (`map<std::string, V>`): over any type other than the container's key every comparison or hash builds a temporary through
+  `operator new` in library code the call graph never walks (`map<const char*, V, less<std::string>>`, `unordered_set<const char*, hash<std::string>, equal_to<std::string>>`, a pair key), and the real
+  mangled spelling of a string key (`NSt7__cxx1112basic_string...`, with the functor's argument a back-reference `S5_` into a substitution table this parser does not keep) cannot be compared with the
+  container's key safely, so the identical-key case is refused too. Coverage loss: `size`, `count` and `find` on a `map<std::string, V>`, `set<std::string>` or `unordered_*<std::string>` are refused in a
+  frame with a closure over this (scalar-keyed containers are accepted). `this_functor_key_conv_*_refused.cpp`, `this_functor_own_key_ok.cpp`.
+- **Namespaces are judged per identifier.** The prefix `St` stands for `std` and `__gnu_cxx` for the library's extension namespace, but a program may declare a class in `__gnu_cxx`
+  (`namespace __gnu_cxx { struct hash { ... }; }` used as `unordered_set<int, __gnu_cxx::hash>`): inside `__gnu_cxx` only the identifiers the library defines there are plain
+  (`GNU_OK`: `__normal_iterator`, `__ops::_Iter_*`, `__aligned_membuf`, `__alloc_traits`, `new_allocator`, ...); `hash`, `less` and the like are `std` names only
+  (`this_gnu_cxx_hash_refused.cpp`, `this_gnu_cxx_less_refused.cpp`). Declaring names in `std` itself is undefined behaviour and is assumed not to happen.
 - **Two class parameters.** A closure with two class-reference parameters (a two-range algorithm's comparison) needs both to be the same class and the algorithm to have exactly one top-level template argument besides the closure
   (`toplevel_arg_count`): Itanium substitution can hide a second, different iterator type behind `S1_`, so `equal`, `mismatch`, `lexicographical_compare` with a predicate and `lower_bound` with a value and a comparison are refused
   (`this_equal_t_equal_conv*.cpp`; they are also missing a contract today).

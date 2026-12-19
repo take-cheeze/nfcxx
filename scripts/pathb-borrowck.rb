@@ -1107,11 +1107,13 @@ module MayFree
                equal_to not_equal_to less_equal greater_equal hash plus minus multiplies divides modulus negate logical_and logical_or
                logical_not default_delete unique_ptr reverse_iterator move_iterator basic_string_view
                iterator_traits integral_constant remove_reference enable_if _MakeUniq __detail __single_object
-               __cxx11 __gnu_cxx __normal_iterator __ops _Iter_less_iter _Val_less_iter _Iter_less_val _Iter_equal_to_iter
-               _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate _Vector_base _Rb_tree
+               __cxx11              
+                           _Vector_base _Rb_tree
                _Rb_tree_iterator _Rb_tree_const_iterator _List_iterator _List_const_iterator _Deque_iterator _Hashtable
                difference_type value_type iterator const_iterator size_type reference const_reference pointer const_pointer type
                key_type mapped_type].freeze
+  # The identifiers of __gnu_cxx that standard calls spell (a program may declare its own `__gnu_cxx::hash`: only these are the library's).
+  GNU_OK = %w[__normal_iterator __ops _Iter_less_iter _Val_less_iter _Iter_less_val _Iter_equal_to_iter _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate __aligned_membuf __alloc_traits new_allocator __numeric_traits_integer __numeric_traits].each_with_object({}) { |t, h| h[t] = true }.freeze
   TYPE_OK_SET = TYPE_OK.each_with_object({}) { |t, h| h[t] = true }.freeze
   # Names allowed in an enable_if condition (an expression in a template argument).
   EXPR_OK = (%w[std is_array is_same is_arithmetic is_integral is_constructible is_convertible is_copy_constructible is_move_constructible
@@ -1217,12 +1219,13 @@ module MayFree
     r = parse_args(allow_v)
     inner = @arg0[@owners.length]
     @owners.pop
-    # A comparison or hash functor over a class is only the container's own (map<string, V> with less<string>): over any other class type its calls build
-    # temporaries (less<std::string> over const char* keys) through operator new, outside the call graph.
+    # A comparison or hash functor over a class is refused: over a type other than the container's key its calls build temporaries (less<std::string> over
+    # const char* keys) through operator new, outside the call graph, and the real mangled spelling of the container's own string key (back-references
+    # into a substitution table this parser does not keep) cannot be compared safely.
     if FUNCTOR_IDS[id]
       enc = @owners.last
       key = KEYED[enc] ? @arg0[@owners.length] : nil
-      ok = inner.nil? || inner =~ /\A[PKrV]*[bcahstijlmxynofdegwv]\z/ || (inner == 'Ss' && key == 'Ss')
+      ok = inner.nil? || inner =~ /\A[PKrV]*[bcahstijlmxynofdegwv]\z/
       @bad_functor = true unless ok
     end
     r
@@ -1358,6 +1361,7 @@ module MayFree
       @i += 1 if pk && 'RO'.include?(pk)
       first = true
       std = false
+      gnu = false
       loop do
         c = pk
         deny unless c
@@ -1376,6 +1380,7 @@ module MayFree
           if !std
             deny unless first && id == '__gnu_cxx'
             std = true
+            gnu = true
           else
             nxt = pk
             sawv = false
@@ -1384,7 +1389,8 @@ module MayFree
               nxt = pk
             end
             deny if sawv && !(fn && nxt == 'E')
-            deny unless (fn && nxt == 'E') || TYPE_OK_SET[id]
+            # Inside __gnu_cxx only the identifiers the library defines there (a program class in that namespace is not library code).
+            deny unless (fn && nxt == 'E') || (gnu ? GNU_OK[id] : TYPE_OK_SET[id])
             if fn
               if nxt == 'E'
                 @fname = id
