@@ -29,7 +29,8 @@ struct TypedNative {
 struct LowerOptions {
   int value_bytes = 8;
   // --typed-natives=FILE: the table of typed natives (gen_typed_natives.rb). Read and checked. A send the facts prove calls a
-  // row's C entry point directly (typed_direct_prepare), so the program must link nfcx_shim_<symbol> (--shims).
+  // row's C entry point directly (typed_direct_prepare), so the program must link nfcx_shim_<symbol> (--shims). A send to an
+  // unproven receiver is tested for the row's owner's class first (NATIVE_WRAPPER), when the program defines that class.
   std::vector<TypedNative> typed_natives;
   // --world-methods=FILE: the method table of the world the boot recorded (tools/world/world_methods.rb writes it from a
   // manifest). Read only to annotate the census: a "not defined by the program" refusal says whether the world defines its
@@ -127,8 +128,12 @@ struct LowerOptions {
   // --no-mul-inline: an Integer * goes to the runtime too; its inline path (four range checks) is the longest of the operators.
   bool no_mul_inline = false;
   // --ivar-slot-hints (with --no-ic --sym-ids): an ivar site in a method of a class passes the name's slot in the class's
-  // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash).
+  // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash). Attribute accessors of a class
+  // (attr_reader, attr_writer) pass theirs the same way (accessor_slot).
   bool ivar_slot_hints = false;
+  // --def-rows3 (--sym-ids): 3-byte def table rows (mrbrt.c's mrbbc_def_compact; the runtime built -DMRBBC_DEF_ROWS3=1),
+  // for a program that is one module: the runtime keeps one set of the tables they are read with
+  bool def_rows3 = false;
   // Pass the names of the symbol, ivar, constant and global calls as indexes into one table (mrbbc_symtab, the *_i
   // runtime calls) instead of addresses of their strings: an immediate in place of a literal-pool word on Thumb.
   bool sym_ids = true;

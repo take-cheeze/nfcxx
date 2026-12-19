@@ -98,12 +98,13 @@ echo "ok: contracts: a clause before any fn, and an unclosed brace, are refused"
 # bound to the function defined below each (NFCXX_IR_CONTRACTS, scripts/antt-contracts.rb --ir). Needs build/pathb (scripts/setup-pathb.sh).
 cpfe=${PATHB_CPFE:-$root/build/pathb/cmake/bin/cpfe}
 if [ -x "$cpfe" ]; then
-  (cd "$root" && ruby scripts/antt-contracts.rb --ir="$tmp/clamp.contracts" tests/antt/contracts/clamp.cpp > /dev/null)
+  (cd "$root" && ruby scripts/antt-contracts.rb --ir="$tmp/clamp.contracts" tests/antt/contracts/clamp.cpp tests/antt/contracts/unbound.cpp > /dev/null)
   if (cd "$root" && NFCXX_IR_CONTRACTS="$tmp/clamp.contracts" ruby scripts/pathb-dump.rb --ir tests/antt/contracts/clamp.cpp > "$tmp/with.ir" 2>"$tmp/with.err") &&
+     (cd "$root" && NFCXX_IR_CONTRACTS="$tmp/clamp.contracts" ruby scripts/pathb-dump.rb --ir tests/antt/contracts/unbound.cpp > "$tmp/unbound.ir" 2>/dev/null) &&
      (cd "$root" && ruby scripts/pathb-dump.rb --ir tests/antt/contracts/clamp.cpp > "$tmp/without.ir" 2>/dev/null); then
-    if grep -q '^(contract "_Z5clampjjj" (at "tests/antt/contracts/clamp.cpp" 6) (name "clamp")' "$tmp/with.ir" &&
+    if grep -q '^(contract "_Z5clampjjj" (at "tests/antt/contracts/clamp.cpp" 8) (name "clamp")' "$tmp/with.ir" &&
        grep -q '^(contract "_Z5twicej" ' "$tmp/with.ir" &&
-       grep -q '^(unsupported contract declared: no function is defined below' "$tmp/with.ir"; then
+       grep -q '^(unsupported contract declared: no function is defined below' "$tmp/unbound.ir"; then
       echo "ok: the IR carries the contracts, bound to _Z5clampjjj and _Z5twicej; a contract with no body is reported"
     else
       echo "FAIL tests/antt: contracts in the IR"; grep -n "contract" "$tmp/with.ir" | cut -c1-160; fail=1
@@ -162,5 +163,118 @@ if ruby "$root/scripts/antt-ir.rb" --check --proof="$c/SumLoopProof.antt" "$c/su
   echo "ok: a loop with break and step, from IR text, runs to 55 in antt/src/Ir.antt and its contract is proved"
 else
   echo "FAIL tests/antt: sum_loop.ir"; grep -v warning "$tmp/air4.log" | head; fail=1
+fi
+
+# 8. One command from the original source (scripts/antt-verify.rb): the C++ file names its proofs (`//@ proof`), and the verdict is
+# "verified" only when every contract is bound to a function of the subset and has its theorem.
+if [ -x "$cpfe" ]; then
+  if ruby "$root/scripts/antt-verify.rb" "$c/clamp.cpp" > "$tmp/v1.log" 2>&1 && grep -q ": verified: 2 contract" "$tmp/v1.log"; then
+    echo "ok: antt-verify: tests/antt/contracts/clamp.cpp is verified (clamp and twice, proofs rechecked by the slow kernel)"
+  else
+    echo "FAIL tests/antt: antt-verify clamp.cpp"; cat "$tmp/v1.log"; fail=1
+  fi
+  if ruby "$root/scripts/antt-verify.rb" "$c/unbound.cpp" > "$tmp/v2.log" 2>&1; then
+    echo "FAIL tests/antt: a contract bound to no function was verified"; fail=1
+  elif grep -q "contract declared: no function is defined below" "$tmp/v2.log"; then
+    echo "ok: antt-verify refuses a contract that is bound to no function"
+  else
+    echo "FAIL tests/antt: unbound.cpp refused for another reason"; cat "$tmp/v2.log"; fail=1
+  fi
+  mkdir -p "$tmp/v3"; grep -v '^//@ proof' "$c/clamp.cpp" > "$tmp/v3/clamp.cpp"
+  if ruby "$root/scripts/antt-verify.rb" "$tmp/v3/clamp.cpp" > "$tmp/v3.log" 2>&1; then
+    echo "FAIL tests/antt: contracts with no proof were verified"; fail=1
+  elif grep -q "contract clamp: no proof" "$tmp/v3.log" && grep -q "contract twice: no proof" "$tmp/v3.log"; then
+    echo "ok: antt-verify refuses contracts that have no proof, naming each"
+  else
+    echo "FAIL tests/antt: the refusal does not name the contracts"; cat "$tmp/v3.log"; fail=1
+  fi
+fi
+
+# 9. A second function of another shape, through the verification conditions (antt/src/Hoare.antt): max3, two branches in a row, is
+# verified from its source; the same source with a false contract is refused at its proof.
+if [ -x "$cpfe" ]; then
+  if ruby "$root/scripts/antt-verify.rb" "$c/max3.cpp" > "$tmp/v4.log" 2>&1 && grep -q ": verified: 1 contract" "$tmp/v4.log"; then
+    echo "ok: antt-verify: tests/antt/contracts/max3.cpp is verified (two branches in a row, four ways out)"
+  else
+    echo "FAIL tests/antt: antt-verify max3.cpp"; cat "$tmp/v4.log"; fail=1
+  fi
+  mkdir -p "$tmp/v5"; sed 's#^//@ ensures { c ≤ result }#//@ ensures { result ≤ a }#; s#^//@ proof Max3Proof.antt#//@ proof Max3Proof.antt#' "$c/max3.cpp" > "$tmp/v5/max3.cpp"; cp "$c/Max3Proof.antt" "$tmp/v5/"
+  if ruby "$root/scripts/antt-verify.rb" "$tmp/v5/max3.cpp" > "$tmp/v5.log" 2>&1; then
+    echo "FAIL tests/antt: a false contract of max3 was verified"; fail=1
+  elif grep -q "Max3Proof.antt:.*\(TacticRefused\|TypeMismatch\)" "$tmp/v5.log"; then
+    echo "ok: a false contract of max3 is refused at the proof"
+  else
+    echo "FAIL tests/antt: the false contract was refused, but not at the proof"; head -8 "$tmp/v5.log"; fail=1
+  fi
+fi
+
+# 10. A loop through its invariant (antt/src/Hoare.antt): mul3 is verified from its source; a wrong invariant, and a false contract, are refused.
+if [ -x "$cpfe" ]; then
+  if ruby "$root/scripts/antt-verify.rb" "$c/mul3.cpp" > "$tmp/v6.log" 2>&1 && grep -q ": verified: 1 contract" "$tmp/v6.log"; then
+    echo "ok: antt-verify: tests/antt/contracts/mul3.cpp is verified (a loop, through the invariant of its source: s = 3 * i, i <= n)"
+  else
+    echo "FAIL tests/antt: antt-verify mul3.cpp"; cat "$tmp/v6.log"; fail=1
+  fi
+  mkdir -p "$tmp/v7"; cp "$c/Mul3Proof.antt" "$tmp/v7/"
+  sed 's#//@ invariant { (i ≤ n) × (s ≡ 3 \* i) }#//@ invariant { (i ≤ n) × (s ≡ 3 * i + 1) }#' "$c/mul3.cpp" > "$tmp/v7/mul3.cpp"
+  if cmp -s "$c/mul3.cpp" "$tmp/v7/mul3.cpp"; then echo "FAIL tests/antt: the wrong invariant was not written"; fail=1
+  elif ruby "$root/scripts/antt-verify.rb" "$tmp/v7/mul3.cpp" > "$tmp/v7.log" 2>&1; then
+    echo "FAIL tests/antt: a wrong loop invariant was accepted"; fail=1
+  elif grep -q "Mul3Proof.antt:.*\\(TacticRefused\\|TypeMismatch\\)" "$tmp/v7.log"; then
+    echo "ok: a wrong loop invariant (written in the source) is refused at the proof"
+  else
+    echo "FAIL tests/antt: the wrong invariant was refused, but not at the proof"; head -8 "$tmp/v7.log"; fail=1
+  fi
+  mkdir -p "$tmp/v8"; sed 's#^//@ ensures { result ≡ 3 \* n }#//@ ensures { result ≡ 4 * n }#' "$c/mul3.cpp" > "$tmp/v8/mul3.cpp"; cp "$c/Mul3Proof.antt" "$tmp/v8/"
+  if ruby "$root/scripts/antt-verify.rb" "$tmp/v8/mul3.cpp" > "$tmp/v8.log" 2>&1; then
+    echo "FAIL tests/antt: a false contract of mul3 was verified"; fail=1
+  elif grep -q "Mul3Proof.antt:.*\(TacticRefused\|TypeMismatch\)" "$tmp/v8.log"; then
+    echo "ok: a false contract of a loop (result = 4 * n) is refused at the proof"
+  else
+    echo "FAIL tests/antt: the false contract was refused, but not at the proof"; head -8 "$tmp/v8.log"; fail=1
+  fi
+fi
+
+# 11. The invariant clause in more detail: two accumulators and a local that the invariant does not mention (sum5); one invariant for
+# each loop, in order (a function with a loop and no invariant, or the other way round, is refused by name).
+if [ -x "$cpfe" ]; then
+  if ruby "$root/scripts/antt-verify.rb" "$c/sum5.cpp" > "$tmp/v9.log" 2>&1 && grep -q ": verified: 1 contract" "$tmp/v9.log"; then
+    echo "ok: antt-verify: tests/antt/contracts/sum5.cpp is verified (two accumulators and a cell the invariant does not name)"
+  else
+    echo "FAIL tests/antt: antt-verify sum5.cpp"; cat "$tmp/v9.log"; fail=1
+  fi
+  mkdir -p "$tmp/v10"; grep -v '//@ invariant' "$c/mul3.cpp" > "$tmp/v10/mul3.cpp"; cp "$c/Mul3Proof.antt" "$tmp/v10/"
+  if ruby "$root/scripts/antt-verify.rb" "$tmp/v10/mul3.cpp" > "$tmp/v10.log" 2>&1; then
+    echo "FAIL tests/antt: a loop with no invariant was verified"; fail=1
+  elif grep -q "mul3_invs" "$tmp/v10.log"; then
+    echo "ok: a proof by invariant of a loop with no invariant clause is refused (mul3_invs does not exist)"
+  else
+    echo "FAIL tests/antt: the missing invariant was refused, but not by name"; head -6 "$tmp/v10.log"; fail=1
+  fi
+  mkdir -p "$tmp/v11"; sed 's#//@ invariant { (i ≤ n) × (s ≡ 3 \* i) }#//@ invariant { (i ≤ n) × (s ≡ 3 * i) }\n  //@ invariant { i ≤ n }#' "$c/mul3.cpp" > "$tmp/v11/mul3.cpp"; cp "$c/Mul3Proof.antt" "$tmp/v11/"
+  if ruby "$root/scripts/antt-verify.rb" "$tmp/v11/mul3.cpp" > "$tmp/v11.log" 2>&1; then
+    echo "FAIL tests/antt: two invariants for one loop were verified"; fail=1
+  elif grep -q "the function has 1 loop(s) and the contract 2 .invariant. clause(s)" "$tmp/v11.log"; then
+    echo "ok: more invariant clauses than loops are refused, with the count"
+  else
+    echo "FAIL tests/antt: the extra invariant was refused, but not by count"; head -6 "$tmp/v11.log"; fail=1
+  fi
+fi
+
+# 12. The semantics of antt/src/Ir.antt against the Lean one, on the same IR (tests/antt/lean_diff.rb): needs the Lean checker.
+if [ -x "$lean" ] && [ -x "$cpfe" ]; then
+  if ruby "$root/tests/antt/lean_diff.rb" "$lean" > "$tmp/ld.log" 2>&1; then
+    echo "ok: $(tail -1 "$tmp/ld.log" | sed 's/^lean_diff: //')"
+  else
+    echo "FAIL tests/antt: the semantics of Ir.antt and of Lean differ"; tail -12 "$tmp/ld.log"; fail=1
+  fi
+  # the IR with its contract forms goes through the Lean checker too (an unknown top-level form is kept as it is)
+  if "$lean" check "$tmp/ir/clamp.ir" > "$tmp/lc.log" 2>&1 && "$lean" roundtrip "$tmp/ir/clamp.ir" >> "$tmp/lc.log" 2>&1 && grep -q "2 other forms" "$tmp/lc.log"; then
+    echo "ok: nfcxx_ir check and roundtrip accept the IR of clamp.cpp with its contract forms"
+  else
+    echo "FAIL tests/antt: the Lean checker on an IR with contract forms"; cat "$tmp/lc.log"; fail=1
+  fi
+else
+  echo "  (the Lean checker or build/pathb is not built: the comparison of the two semantics is skipped)"
 fi
 exit $fail

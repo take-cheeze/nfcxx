@@ -838,6 +838,9 @@ struct Ctx {
   int new_m = -1;
   std::string typed_sym;
   std::vector<std::string> typed_params;
+  // A typed native's send to an unproven receiver (NATIVE_WRAPPER): the table's owner, whose exact class the receiver must be
+  // for the direct call; empty when the receiver is proven (no test) or there is no typed send
+  std::string typed_guard;
   // A push or << on an Array of exact class (exact_core_prepare): the instruction it is at (SIZE_MAX: none)
   std::size_t exact_arr_pc = SIZE_MAX;
   // Call facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
@@ -978,6 +981,7 @@ bool g_sym_ids = false;
 bool g_strip_symtab = false;
 bool g_no_sym_names = false;
 bool g_ivar_slot_hints = false;  // LowerOptions::ivar_slot_hints
+bool g_def_rows3 = false;        // LowerOptions::def_rows3
 bool g_def_rom = true;  // DEF_ROM (LowerOptions::no_def_rom)
 bool g_const_rom = true;  // CONST_ROM (LowerOptions::no_const_rom; --sym-ids only: a node's name is a static symbol)
 // report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
@@ -2933,7 +2937,7 @@ void def_rom_data(Shared &sh, const mrb::Irep &root, bool names_null) {
   std::multimap<std::pair<const mrb::Irep *, std::size_t>, std::size_t> at;
   for (std::size_t i = 0; i < n; ++i) at.emplace(std::make_pair(sh.def_rom_sites[i].irep, sh.def_rom_sites[i].pc), i);
   const std::vector<std::size_t> order = boot_order(root, n, at);
-  const long P = g_pointer_bytes, rb = names_null ? 6 : 4;
+  const long P = g_pointer_bytes, rb = !names_null ? 4 : g_def_rows3 ? 3 : 6;
   const long size = (8 + 3 * P + 11 + 7) / 8 * 8;  // (the MRun, then its first row's index and the body's mode: MRunRom)
   // A node is a group of sites: a site and the ones after it in the same body on the same chain whose rows follow its rows
   // in the tables, with nothing between them that runs code (def_rom_inert), so the head's call defines the rows of all
@@ -5424,12 +5428,21 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
   c.line("(copy " + vsize() + " " + p + " $\"" + h + "\")");
 }
 
+// IVAR_MODULE (module_slot_hint, defined with the layouts): the slot a module's instance method or accessor reads its
+// instance variable at, in the layouts of every class that can receive it, or -1 (see there). module_of_body and
+// module_of_accessor give the program module a method body or an accessor is defined in, or "".
+long module_slot_hint(const Shared &sh, const std::string &mod, const std::string &raw);
+std::string module_of_body(const mrb::Irep *body);
+std::string module_of_accessor(const Shared &sh, int m);
+
 // One branch per method of the module named `name`: when id is N, the function of method N runs with (ret, argv, blk, argc,
 // kw). The runtime's lookups of a name (mrbbc_find and the others) give only numbers that a def of that name registered
 // (mrbbc_def, mrbbc_def_in), so the other methods need no branch; a call site costs the defs of its name, not every method.
 // The operands are IR operands: argv is the argument vector (a slot, or a pointer the runtime made for a splat), argc the
 // count of positional arguments (the callee's optional parameters depend on it), and kw is 1 when the call gave keyword
 // arguments (its hash is argv[argc+1]).
+long accessor_slot(const Shared &sh, int m);  // (defined with the layouts, IVAR_LAYOUT)
+
 // The body of an accessor's branch (Shared::accessors), inlined at the call site, as miura1729/mruby's JIT inlines a method
 // of three instructions whose second is GETIV or SETIV ("アクセサのインライン化"): the instance variable of the receiver
 // (argv[0]) through an inline-cache cell of this site (emit_getiv, mrbbc_setiv_ic) instead of a call of the accessor's
@@ -5441,14 +5454,20 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
   if (g_no_ic) {
     const std::string name = sym_iv_arg(sh, acc.first);
+    // (--ivar-slot-hints: mrbbc_getiv_s checks the receiver's layout; a module's accessor has no layout of its own, IVAR_MODULE)
+    long slot = accessor_slot(sh, m);
+    if (slot < 0) slot = module_slot_hint(sh, module_of_accessor(sh, m), acc.first);
+    const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
     if (acc.second) {
       const std::string v = c.fresh();
       c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
-      c.line("(eval (call void &\"" + sym_iv_fn(sh, acc.first, "mrbbc_setiv") + "\" " + argv + " " + name + " " + v + "))");
+      const std::string fn = slot >= 0 ? std::string("mrbbc_setiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_setiv");
+      c.line("(eval (call void &\"" + fn + "\" " + argv + " " + name + " " + v + hint + "))");
       c.line("(copy " + vsize() + " " + ret + " " + v + ")");
       return;
     }
-    c.line("(eval (call void &\"" + sym_iv_fn(sh, acc.first, "mrbbc_getiv") + "\" " + ret + " " + argv + " " + name + "))");
+    const std::string fn = slot >= 0 ? std::string("mrbbc_getiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_getiv");
+    c.line("(eval (call void &\"" + fn + "\" " + ret + " " + argv + " " + name + hint + "))");
     return;
   }
   if (acc.second) {
@@ -8096,10 +8115,32 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
 std::map<std::string, std::vector<std::string>> g_ivar_layout;  // a class's cref ("A::B") -> its names, in slot order
 std::map<const mrb::Irep *, std::string> g_ivar_self;           // a method or block body -> the class its self is an instance of (or of a subclass)
 std::map<std::string, std::string> g_ivar_tables;               // a cref -> the data item of its layout (ivar_layout_table)
+// IVAR_MODULE: a module's instance method or block body -> the module (a method of a module has no class layout of its own:
+// module_slot_hint finds the slot its receivers' layouts share), the program's modules and classes (not a module), and the
+// slots module_slot_hint has worked out by (module, name)
+std::map<const mrb::Irep *, std::string> g_ivar_mod_self;
+std::set<std::string> g_ivar_module_names, g_ivar_program_classes;
+std::map<std::pair<std::string, std::string>, long> g_module_slot_memo;
 
 std::string ivar_cref(std::string s) {
   for (std::size_t p = s.find('|'); p != std::string::npos; p = s.find('|', p + 2)) s.replace(p, 1, "::");
   return s;
+}
+
+// The slot of an attribute accessor's instance variable (Shared::accessors, m) in its owner class's layout, or -1. With
+// --ivar-slot-hints it is passed to mrbbc_getiv_s and mrbbc_setiv_s, which check the name at that slot of the receiver's
+// layout, so a subclass's instance (a layout of its own) takes the lookup. The owner is acc_owners (a class body's
+// attr_reader or attr_writer; a module's accessor has no layout).
+long accessor_slot(const Shared &sh, int m) {
+  if (!g_no_ic || !g_sym_ids || !g_ivar_slot_hints) return -1;
+  const auto &acc = sh.accessors.at(m);
+  if (g_strip_symtab && sh.keep_names.count(acc.first) != 0) return -1;
+  const auto owner = sh.acc_owners.find(m);
+  if (owner == sh.acc_owners.end()) return -1;
+  const auto lay = g_ivar_layout.find(ivar_cref(owner->second));
+  if (lay == g_ivar_layout.end()) return -1;
+  const auto at = std::find(lay->second.begin(), lay->second.end(), acc.first);
+  return at == lay->second.end() ? -1 : static_cast<long>(at - lay->second.begin());
 }
 
 // whether a block runs with the self of the method it is made in (not a rebinding send's block, block_self_prepare)
@@ -8111,6 +8152,10 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
   g_ivar_layout.clear();
   g_ivar_self.clear();
   g_ivar_tables.clear();
+  g_ivar_mod_self.clear();
+  g_ivar_module_names.clear();
+  g_ivar_program_classes.clear();
+  g_module_slot_memo.clear();
   std::set<std::string> classes, modules;
   std::map<std::string, std::string> super_of;                          // cref -> superclass cref (a program class)
   std::map<std::string, std::vector<std::string>> includes;             // cref -> included modules, the lookup's order
@@ -8237,8 +8282,13 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
     if (classes.count(cref) != 0 && modules.count(cref) == 0) {
       g_ivar_self[body] = cref;
       for (const mrb::Irep *b : blocks_of[body]) g_ivar_self[b] = cref;
+    } else if (modules.count(cref) != 0) {
+      g_ivar_mod_self[body] = cref;
+      for (const mrb::Irep *b : blocks_of[body]) g_ivar_mod_self[b] = cref;
     }
   }
+  g_ivar_module_names = modules;
+  g_ivar_program_classes = classes;
   // the scopes a class's instances find methods in: itself, its modules, then its superclass's
   std::function<std::vector<std::string>(const std::string &, int)> chain = [&](const std::string &cref, int depth) {
     std::vector<std::string> out{cref};
@@ -8307,6 +8357,87 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
     if (order.size() > 255) order.resize(255);  // (IVL_MAX: the rest go to each object's list)
     if (!order.empty()) g_ivar_layout[cls] = order;
   }
+}
+
+std::string module_of_body(const mrb::Irep *body) {
+  const auto it = g_ivar_mod_self.find(body);
+  return it == g_ivar_mod_self.end() ? std::string() : it->second;
+}
+
+std::string module_of_accessor(const Shared &sh, int m) {
+  const auto it = sh.acc_owners.find(m);
+  return it == sh.acc_owners.end() ? std::string() : ivar_cref(it->second);
+}
+
+// IVAR_MODULE (module_slot_hint): an instance method or accessor of a module has no layout of its own, since any class that
+// includes the module (directly, or through another module, or by a superclass) can receive it. Its instance variable `raw`
+// gets a slot hint (mrbbc_getiv_s, mrbbc_setiv_s) only when the closed world shows every receiver: the program's classes
+// whose ancestors include `mod`, each of them with a layout that holds `raw`, and no mixin of an unknown or core class
+// (one with no layout) that could receive it. The hint is the slot most receivers have the name at (the lowest on a tie).
+// A receiver whose layout has it elsewhere gets the lookup at run time, as mrbbc_getiv_s checks the slot against the
+// receiver's own ROM layout, so a wrong hint costs time, never a value. Otherwise -1: the name lookup stays.
+long module_slot_hint(const Shared &sh, const std::string &mod, const std::string &raw) {
+  if (mod.empty() || !g_sym_ids || !g_ivar_slot_hints || (g_strip_symtab && sh.keep_names.count(raw) != 0)) return -1;
+  if (g_ivar_module_names.count(mod) == 0) return -1;
+  const auto memo = g_module_slot_memo.find({mod, raw});
+  if (memo != g_module_slot_memo.end()) return memo->second;
+  long result = -1;
+  // gates: a dynamic definition, an unknown mixin, a method visibility change (module_function copies a method to the module's
+  // own singleton), or a prepend, extend or eval anywhere (direct_disabled) leave the receivers unknown
+  const bool gated = g_chain_unknown_global || g_subclass_unknown || !g_chain_unknown.empty() || sh.direct_disabled ||
+                     sh.dm_id >= 0 || sh.dyn_names || sh.visibility_all || sh.visibility_scopes.count(mod) != 0 ||
+                     !sh.visibility_names.empty();
+  if (!gated) {
+    // the ancestors a name adds: the name, its prepends and includes (last first), recursively
+    std::function<void(const std::string &, std::set<std::string> &, int)> expand = [&](const std::string &name,
+                                                                                       std::set<std::string> &out, int depth) {
+      if (depth > 64 || !out.insert(name).second) return;
+      if (const auto p = g_prepends.find(name); p != g_prepends.end())
+        for (const std::string &m : p->second) expand(m, out, depth + 1);
+      if (const auto inc = g_includes.find(name); inc != g_includes.end())
+        for (const std::string &m : inc->second) expand(m, out, depth + 1);
+    };
+    // a mixin into a class the program does not declare (a core class, say Array) gives it a receiver with no layout
+    bool core_receiver = false;
+    for (const auto *lists : {&g_includes, &g_prepends}) {
+      for (const auto &[target, mods] : *lists) {
+        if (g_ivar_module_names.count(target) != 0 || g_ivar_program_classes.count(target) != 0) continue;
+        std::set<std::string> anc;
+        expand(target, anc, 0);
+        core_receiver = core_receiver || anc.count(mod) != 0;
+      }
+    }
+    std::map<long, int> votes;
+    bool ok = !core_receiver;
+    for (const auto &[cls, chain] : g_class_chain) {
+      if (!ok) break;
+      if (g_ivar_module_names.count(cls) != 0) continue;
+      std::set<std::string> anc;
+      for (const std::string &up : chain) expand(up, anc, 0);
+      if (anc.count(mod) == 0) continue;
+      const auto lay = g_ivar_layout.find(cls);
+      if (lay == g_ivar_layout.end()) {
+        ok = false;  // a receiver with no layout (no instance variable of its own): the lookup stays
+        break;
+      }
+      const auto at = std::find(lay->second.begin(), lay->second.end(), raw);
+      if (at == lay->second.end()) {
+        ok = false;  // a receiver whose layout lacks the name: the lookup stays
+        break;
+      }
+      ++votes[at - lay->second.begin()];
+    }
+    int best = 0;
+    for (const auto &[slot, n] : votes) {
+      if (n > best) {
+        best = n;
+        result = slot;
+      }
+    }
+    if (!ok || votes.empty()) result = -1;
+  }
+  g_module_slot_memo[{mod, raw}] = result;
+  return result;
 }
 
 // The data item of a class's layout (IVAR_LAYOUT): written at the end (ivar_layout_tables), once the symbols are numbered
@@ -8661,18 +8792,42 @@ void exact_core_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std
 // parameter's type (int64_t: a small Integer, double: a Float, bool: true or false). The name must be the table's alone: no
 // def, alias, native, define_method or run-time accessor of it anywhere in the program (the rules of direct_static_target).
 // Anything else keeps dispatch, so a wrong type raises from the boxed wrapper as the send does.
+//
+// An unproven receiver (no fact for it) takes the row of the name when the table has one row of that name: the send is then
+// guarded by a class test of the row's owner (emitted by lower_send, NATIVE_WRAPPER; c.typed_guard), and a receiver of any
+// other class takes the dispatch. An exact instance (the result of a `new` the program's own `new` and `allocate` never
+// touch, ty_inst_x) names its class exactly, so the table's owner must be that class.
 void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
   c.typed_pc = SIZE_MAX;
+  c.typed_guard.clear();
   if (g_typed_natives == nullptr || in.op != mrb::OP_SEND) return;
   const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
   if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
   const auto rf = facts.find(in.args.at(0));
-  if (rf == facts.end() || !ty_is_inst(rf->second)) return;
-  const std::string owner = g_fact_classes.at(static_cast<std::size_t>((rf->second - kTyObj) / 2));
+  const bool known = rf != facts.end() && (ty_is_inst(rf->second) || ty_is_inst_x(rf->second));
+  if (rf != facts.end() && !known) return;
+  std::string owner;
+  if (known) {
+    const std::size_t id = ty_is_inst_x(rf->second) ? static_cast<std::size_t>(inst_x_id(rf->second))
+                                                    : static_cast<std::size_t>((rf->second - kTyObj) / 2);
+    if (id >= g_fact_classes.size()) return;
+    owner = g_fact_classes[id];
+  }
   const std::string name = sym_at(c.irep, in.args.at(1), in.pc);
   const TypedNative *row = nullptr;
-  for (const TypedNative &t : *g_typed_natives) {
-    if (t.owner == owner && t.method == name) row = &t;
+  if (known) {
+    for (const TypedNative &t : *g_typed_natives) {
+      if (t.owner == owner && t.method == name) row = &t;
+    }
+  } else {
+    unsigned rows = 0;
+    for (const TypedNative &t : *g_typed_natives) {
+      if (t.method == name) {
+        row = &t;
+        ++rows;
+      }
+    }
+    if (rows != 1) row = nullptr;
   }
   if (row == nullptr || row->params.size() != n) return;
   if (!name_is_builtin_only(sh, name)) return;
@@ -8687,6 +8842,7 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
   c.typed_pc = in.pc;
   c.typed_sym = row->symbol;
   c.typed_params = params;
+  if (rf == facts.end()) c.typed_guard = row->owner;
 }
 
 bool class_chain(const Shared &sh, const std::string &start, std::vector<std::string> &chain);
@@ -9152,8 +9308,14 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_GETIV: {
         if (g_no_ic) {
           const std::string raw = sym_at(body, x[1], q.pc);
-          c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
-                 sym_iv_arg(sh, raw) + "))");
+          // IVAR_MODULE: a module's method inlined here reads its slot (mrbbc_getiv_s), as in its own function
+          const long slot = module_slot_hint(sh, module_of_body(&body), raw);
+          if (slot >= 0)
+            c.line("(eval (call void &\"mrbbc_getiv_s\" " + c.reg(x[0]) + " " + c.reg(0) + " " + sym_iv_arg(sh, raw) +
+                   " (const int " + std::to_string(slot) + ")))");
+          else
+            c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_getiv") + "\" " + c.reg(x[0]) + " " + c.reg(0) + " " +
+                   sym_iv_arg(sh, raw) + "))");
         } else {
           const std::string sym = sym_ns_arg(sh, sym_at(body, x[1], q.pc));
           const std::string ic = ivar_ic(sh);
@@ -9164,8 +9326,13 @@ bool emit_inline_call(Ctx &c, Shared &sh, int m, const std::string &name, unsign
       case mrb::OP_SETIV: {
         if (g_no_ic) {
           const std::string raw = sym_at(body, x[1], q.pc);
-          c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_setiv") + "\" " + c.reg(0) + " " +
-                 sym_iv_arg(sh, raw) + " " + c.reg(x[0]) + "))");
+          const long slot = module_slot_hint(sh, module_of_body(&body), raw);
+          if (slot >= 0)
+            c.line("(eval (call void &\"mrbbc_setiv_s\" " + c.reg(0) + " " + sym_iv_arg(sh, raw) + " " + c.reg(x[0]) +
+                   " (const int " + std::to_string(slot) + ")))");
+          else
+            c.line("(eval (call void &\"" + sym_iv_fn(sh, raw, "mrbbc_setiv") + "\" " + c.reg(0) + " " +
+                   sym_iv_arg(sh, raw) + " " + c.reg(x[0]) + "))");
         } else {
           const std::string sym = sym_ns_arg(sh, sym_at(body, x[1], q.pc));
           emit_setiv(c, ivar_ic(sh), c.reg(0), sym, c.reg(x[0]));
@@ -9449,8 +9616,35 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                   std::to_string(in.pc) + ")");
   };
   if (c.typed_pc == in.pc && mode == SendMode::kDirect && !has_blk) {
-    emit_typed_direct(c, in, a);
-    return;
+    if (c.typed_guard.empty()) {
+      emit_typed_direct(c, in, a);
+      return;
+    }
+    // NATIVE_WRAPPER (bc2cpp's codegen_native_direct.rb, owner-resolved from the typed table): an unproven receiver is tested
+    // for the row's owner's exact class (the class word its CLASS instruction stored, as RECV_GUARD does), then the direct
+    // call; any other receiver takes the dispatch. Off where RECV_GUARD is off, for a class the program does not define, in
+    // module mode (no class words), and where another object's singleton or a visibility could answer the name.
+    const std::string owner = c.typed_guard;
+    c.typed_guard.clear();
+    const bool guarded = g_recv_guards && (g_recv_guards_all || g_binding.guarded.count(&c.irep) != 0) && !g_module_mode &&
+                         g_class_chain.count(owner) != 0 && g_binding.foreign_singletons.count(name) == 0 &&
+                         !g_chain_unknown_global && !direct_visibility_blocked(sh, owner, name);
+    if (guarded) {
+      const std::string word = c.fresh();
+      c.line("(let " + word + " long (call long &\"mrbbc_obj_cls_word\" " + c.reg(a) + "))");
+      const std::string p = class_cell(c, owner), w = c.fresh(), eq = c.fresh();
+      c.line("(let " + w + " long (load long " + p + "))");
+      c.line("(let " + eq + " bool (eq long " + word + " " + w + "))");
+      c.line("(if " + eq + " (then");
+      emit_typed_direct(c, in, a);
+      c.line(") (else");
+      c.typed_pc = SIZE_MAX;
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "t", closed_blk);
+      c.line("))");
+      g_direct_sites.insert({&c.irep, in.pc});
+      return;
+    }
+    c.typed_pc = SIZE_MAX;
   }
   // MODULE_SINGLETON and RECV_GUARD: only the plain explicit-receiver call, at a site with nothing else to set up
   const bool plain_recv = mode == SendMode::kDirect && !has_blk && k == 0 && n < 15 && c.vcall == nullptr &&
@@ -21293,6 +21487,8 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
               if (at != lay->second.end()) slot = at - lay->second.begin();
             }
           }
+          // IVAR_MODULE: a method or block of a module, with the slot every receiver's layout has the name at
+          if (slot < 0) slot = module_slot_hint(sh, module_of_body(&irep), raw);
           if (slot >= 0) {
             const std::string j = "(const int " + std::to_string(slot) + ")";
             if (in.op == mrb::OP_GETIV)
@@ -24119,13 +24315,17 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
 void lower_accessor(Shared &sh, int id) {
   const auto &acc = sh.accessors.at(id);
   const std::string ivar = sym_iv_arg(sh, acc.first);
+  long slot = accessor_slot(sh, id);  // (--ivar-slot-hints: mrbbc_getiv_s and mrbbc_setiv_s check the receiver's layout)
+  if (slot < 0 && g_no_ic) slot = module_slot_hint(sh, module_of_accessor(sh, id), acc.first);  // IVAR_MODULE
+  const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
   std::ostringstream fn;
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
   if (acc.second) {
+    const std::string setter = slot >= 0 ? std::string("mrbbc_setiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_setiv");
     fn << "  (let %6 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
-       << "  (eval (call void &\"" << sym_iv_fn(sh, acc.first, "mrbbc_setiv") << "\" %1 " << ivar << " %6))\n";
+       << "  (eval (call void &\"" << setter << "\" %1 " << ivar << " %6" << hint << "))\n";
     if (!g_rc_counts && (kV() == 4 || kV() == 8)) {
       const std::string ty = kV() == 4 ? "int" : "long";
       fn << "  (let %7 " << ty << " (load " << ty << " %6))\n"
@@ -24135,7 +24335,8 @@ void lower_accessor(Shared &sh, int id) {
       return;
     }
   }
-  fn << "  (eval (call void &\"" << sym_iv_fn(sh, acc.first, "mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n"
+  const std::string getter = slot >= 0 ? std::string("mrbbc_getiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_getiv");
+  fn << "  (eval (call void &\"" << getter << "\" %0 %1 " << ivar << hint << "))\n"
      << "  (return (const int 0)))\n";
   sh.functions += fn.str();
 }
@@ -24883,6 +25084,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_def_rows3 = options.def_rows3;
   g_def_rom = !options.no_def_rom;
   g_const_rom = !options.no_const_rom;
   set_module_options(options);
@@ -24989,6 +25191,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_def_rows3 = options.def_rows3;
   set_module_options(options);
   Shared sh;
   load_world(sh, options);
@@ -25608,6 +25811,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_def_rows3 = options.def_rows3;
   set_module_options(options);
   const mrb::Irep &root = module.root;
   Shared sh;
@@ -25914,21 +26118,66 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   class_cells_data(sh);
   def_rom_fold(sh);
   // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses
-  // (not in module mode: the modules share the runtime's one symbol table)
+  // (not in module mode: the modules share the runtime's one symbol table). --def-rows3: the index and a byte into pal
   bool def_idx = !g_module_mode && !sh.def_names.empty() && !sh.symtab_at.empty() && sh.symtab_at.size() <= 65535;
   for (const std::string &item : sh.def_names) def_idx = def_idx && sh.symtab_at.count(item) != 0;
-  if (def_idx) {
-    std::string info;
+  // --def-rows3: info: the rows; pal: the distinct (flags, min, max); segs: (first row, its method number) of each run of
+  // rows whose method numbers follow one another
+  std::string info, pal, segs;
+  bool rows3 = def_idx && g_def_rows3;
+  if (rows3) {
+    std::map<std::string, int> pal_at;
+    unsigned next_id = 0;
+    for (std::size_t i = 0; i < sh.def_names.size(); ++i) {
+      const std::size_t k = sh.symtab_at.at(sh.def_names[i]);
+      const unsigned w = static_cast<unsigned char>(sh.def_info[4 * i]) |
+                         static_cast<unsigned char>(sh.def_info[4 * i + 1]) << 8;
+      const unsigned id = w & 0x3fff;
+      std::string key(1, static_cast<char>(w >> 14));
+      key += sh.def_info.substr(4 * i + 2, 2);
+      auto it = pal_at.find(key);
+      if (it == pal_at.end()) {
+        it = pal_at.emplace(key, static_cast<int>(pal_at.size())).first;
+        pal += key;
+      }
+      if (it->second > 255 || i > 0xffff) throw std::runtime_error("--def-rows3: too many defs or distinct arities");
+      info += static_cast<char>(k & 0xff);
+      info += static_cast<char>(k >> 8);
+      info += static_cast<char>(it->second);
+      if (i == 0 || id != next_id) {
+        for (const unsigned v : {static_cast<unsigned>(i), id}) {
+          segs += static_cast<char>(v & 0xff);
+          segs += static_cast<char>(v >> 8);
+        }
+      }
+      next_id = id + 1;
+    }
+  } else if (def_idx) {
     for (std::size_t i = 0; i < sh.def_names.size(); ++i) {
       const std::size_t k = sh.symtab_at.at(sh.def_names[i]);
       info += sh.def_info.substr(4 * i, 4);
       info += static_cast<char>(k & 0xff);
       info += static_cast<char>(k >> 8);
     }
+  }
+  if (def_idx) {
     const std::string op = "@\"mrbbc_defn\"";
     std::string &t = sh.functions;
     for (std::size_t at = t.find(op); at != std::string::npos; at = t.find(op, at)) t.replace(at, op.size(), "(const long 0)");
     add_data(sh, "mrbbc_defi", info);
+    if (rows3) {
+      add_data(sh, "mrbbc_defp", pal);
+      add_data(sh, "mrbbc_defs", segs);
+      // before the first def table call
+      std::size_t body = t.find("(function \"mrb_irep_0\" ");
+      if (body == std::string::npos) throw std::runtime_error("--def-rows3: the module has no mrb_irep_0");
+      body = t.find('\n', body) + 1;
+      // (after the slots and the symbol table's own init)
+      const std::string symtab = "  (eval (call void &\"mrbbc_symtab";
+      while (t.compare(body, 8, "  (slot ") == 0 || t.compare(body, symtab.size(), symtab) == 0) body = t.find('\n', body) + 1;
+      t.insert(body, "  (eval (call void &\"mrbbc_def_compact\" @\"mrbbc_defi\" @\"mrbbc_defp\" @\"mrbbc_defs\" (const long " +
+                         std::to_string(segs.size() / 4) + ")))\n");
+    }
   } else {
     emit_name_items(sh, "mrbbc_defn", sh.def_names);
     if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);

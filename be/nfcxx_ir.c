@@ -1120,11 +1120,39 @@ static ir_val ir_retype_addr(ir_val a, a_type_ptr to, int vol)
   return ir_mk_addr(ir_let(want, ir_fmt("(bitcast %s %s)", want, a.s)), to, vol);
 }
 
+/* A strict-alignment target (NFCXX_IR_STRICT_ALIGN: csky) traps on a load or store off the access's size: the address
+   of a member that a packed struct (or anything less aligned than the member) holds is wrapped, so the back end accesses
+   it byte by byte. size is what an access moves at once. */
+static int ir_strict_align = -1;
+static ir_val ir_unaligned(ir_val a, unsigned long long holds, unsigned long long off, unsigned long long size)
+{
+  unsigned long long need = size > 4 ? 4 : size;
+  if (ir_strict_align < 0) ir_strict_align = getenv("NFCXX_IR_STRICT_ALIGN") != NULL;
+  if (!ir_strict_align || need < 2 || (holds >= need && off % need == 0)) return a;
+  a.s = ir_let(a.ty, ir_fmt("(unaligned-ptr %s %s)", a.ty, a.s));
+  return a;
+}
+
+/* The member at offset off (type t) of an object of type parent. */
+static ir_val ir_packed_member(ir_val a, a_type_ptr parent, unsigned long long off, a_type_ptr t)
+{
+  unsigned long long holds;
+  if (ir_is_aggregate(t) || skip_typerefs(t)->kind == tk_array) return a;
+  holds = ir_align_of(parent);
+  return ir_unaligned(a, holds, off, ir_size_of(t));
+}
+
 /* Address of the subobject at byte offset off of base (an address operand), of type t. */
 static ir_val ir_subobject(const char *base, unsigned long long off, a_type_ptr t, int vol)
 {
+  ir_val a;
   if (off == 0) return ir_mk_addr((char *)base, t, vol);
-  return ir_mk_addr(ir_let(ir_ptext(t), ir_fmt("(offset %s %llu)", base, off)), t, vol);
+  a = ir_mk_addr(ir_let(ir_ptext(t), ir_fmt("(offset %s %llu)", base, off)), t, vol);
+  /* an initializer of a packed object writes its members at their offsets */
+  if (off % 2 != 0 || (off % 4 != 0 && !ir_is_aggregate(t) && ir_size_of(t) >= 4)) {
+    if (!ir_is_aggregate(t) && skip_typerefs(t)->kind != tk_array) a = ir_unaligned(a, 4, off, ir_size_of(t));
+  }
+  return a;
 }
 
 static char *ir_size_text(a_type_ptr t);
@@ -2758,7 +2786,7 @@ static ir_val ir_bf_lval(const char *base, a_field_ptr f, a_type_ptr parent, a_t
     ir_val v = ir_gap(t, f->bit_size > 64 ? "bit-field-wider-than-64-bits" : "bit-field-layout", 0, (int)eok_dot_field);
     return ir_mk_addr(v.s, t, vol);
   }
-  a = ir_subobject(base, uoff, t, vol);
+  a = ir_unaligned(ir_subobject(base, uoff, t, vol), ir_align_of(parent), uoff, unit);
   a.bf_unit = unit;
   a.bf_boff = boff;
   a.bf_width = (unsigned)f->bit_size;
@@ -3583,7 +3611,8 @@ static ir_val ir_lval_op(an_expr_node_ptr e)
       /* a member of a volatile object is volatile, and so is a volatile member */
       vol = vol || base.vol || ir_is_volatile(fe->variant.field.ptr->type);
       if (fe->variant.field.ptr->is_bit_field) return ir_bf_lval(base.s, fe->variant.field.ptr, a0->type, e->type, vol);
-      return ir_subobject(base.s, (unsigned long long)fe->variant.field.ptr->offset, e->type, vol);
+      return ir_packed_member(ir_subobject(base.s, (unsigned long long)fe->variant.field.ptr->offset, e->type, vol), a0->type,
+                       (unsigned long long)fe->variant.field.ptr->offset, e->type);
     }
     case eok_points_to_field: {
       ir_val p;
@@ -3597,7 +3626,8 @@ static ir_val ir_lval_op(an_expr_node_ptr e)
       if (fe->variant.field.ptr->is_bit_field) {
         return ir_bf_lval(p.s, fe->variant.field.ptr, skip_typerefs(a0->type)->variant.pointer.type, e->type, vol);
       }
-      return ir_subobject(p.s, (unsigned long long)fe->variant.field.ptr->offset, e->type, vol);
+      return ir_packed_member(ir_subobject(p.s, (unsigned long long)fe->variant.field.ptr->offset, e->type, vol),
+                       skip_typerefs(a0->type)->variant.pointer.type, (unsigned long long)fe->variant.field.ptr->offset, e->type);
     }
     case eok_vector_subscript: { /* an element of a vector: the vector's address plus the index times the element size */
       ir_val base, idx;
@@ -9945,7 +9975,7 @@ static const char *ir_path_base(const char *p)
   return s != NULL ? s + 1 : p;
 }
 
-static void ir_contracts(a_scope_ptr scope)
+static void ir_contracts(a_scope_ptr scope, const char *primary)
 {
   const char *path = getenv("NFCXX_IR_CONTRACTS");
   FILE *f;
@@ -9974,6 +10004,7 @@ static void ir_contracts(a_scope_ptr scope)
     memcpy(at_file, line + sizeof head - 1, (size_t)(fileq - (line + sizeof head - 1)));
     at_file[fileq - (line + sizeof head - 1)] = 0;
     at_line = strtoull(fileq + 1, &end, 10);
+    if (strcmp(ir_path_base(at_file), ir_path_base(primary)) != 0) continue; /* a contract of another file of the same list */
     for (rout = scope->routines; rout != NULL; rout = rout->next) {
       a_const_char *fname = NULL, *full = NULL;
       a_line_number l = 0;
@@ -10139,7 +10170,7 @@ void nfcxx_ir_back_end(void)
   ir_buf_write(&ir_out_globals, stdout);
   ir_buf_write(&ir_out_data, stdout);
   ir_buf_write(&ir_out_funcs, stdout);
-  ir_contracts(scope);
+  ir_contracts(scope, file_name);
   if (fflush(stdout) != 0 || ferror(stdout)) ir_write_failed();
   if (getenv("NFCXX_PATHB_STATS") != NULL) ir_print_stats();
 }
