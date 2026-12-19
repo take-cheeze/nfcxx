@@ -20606,6 +20606,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (sh.defined.count(name) != 0) c.line("))");
           break;
         }
+        // the same with many names (a splat of an Array: the call has more than 14 arguments): mrbbc_const_decl_splat unpacks it
+        if ((name == "private_constant" || name == "deprecate_constant") && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
+            k == 0 && n == 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+          c.line("(eval (call void &\"mrbbc_const_decl_splat\" " + c.reg(x[0]) + " " + c.reg(0) + " " + c.reg(x[0] + 1) + " (const int " +
+                 num(name == "private_constant" ? 0 : 1) + ")))");
+          break;
+        }
         if ((name == "private" || name == "public" || name == "protected") && k == 0 && n != 15) {
           const bool scope = kind == Kind::Main || kind == Kind::Class || kind == Kind::Block;
           if (n == 0 && !scope && sh.defined.count(name) == 0)

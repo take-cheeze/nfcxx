@@ -1222,6 +1222,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
 void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, long is_module);
 void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name);
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
+void mrbbc_const_decl_splat(MV *dst, const MV *recv, const MV *ary, int which);
 void mrbbc_deprecate_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_ruby2_keywords(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);

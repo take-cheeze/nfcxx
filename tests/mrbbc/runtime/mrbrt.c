@@ -5466,6 +5466,25 @@ void mrbbc_ruby2_keywords(MV *dst, const MV *recv, const MV *argv, long argc) {
   rc_fput(dst, nil_value());
 }
 
+/* private_constant(*names) and deprecate_constant(*names) with the names as an Array (a call of more than 14 arguments): which 0 is
+ * private_constant */
+void mrbbc_const_decl_splat(MV *dst, const MV *recv, const MV *ary, int which) {
+  MV roots[2];
+  MrbbcGCFrame frame;
+  long n, k;
+  if (tag_of(ary) != MRBBC_ARY) mrbbc_raise("TypeError", "private_constant of a splat that is not an Array is not lowered yet");
+  n = ary_of(ary)->len;
+  mrbbc_gc_enter(&frame, roots, 2);
+  rc_fput(&roots[0], *ary);
+  roots[1] = new_ary_value(n + 1);
+  rc_push_item(&ary_of(&roots[1])->items[0], *recv);  /* (the arguments follow the receiver, argv[1..n]) */
+  for (k = 0; k < n; k++) rc_push_item(&ary_of(&roots[1])->items[k + 1], ary_of(&roots[0])->items[k]);
+  ary_of(&roots[1])->len = n + 1;
+  if (which == 0) mrbbc_private_constant(dst, recv, ary_of(&roots[1])->items, n);
+  else mrbbc_deprecate_constant(dst, recv, ary_of(&roots[1])->items, n);
+  mrbbc_gc_leave(&frame);
+}
+
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc) {
   MClass *c;
   long k;

@@ -70,6 +70,8 @@ Dir.mktmpdir('mrbbc-gem-sources') do |dir|
     check.call(list.none? { |p| p.end_with?("/#{name}") }, "#{name} is left out")
     # (CRuby's rubygems loads monitor at start-up, before the hook: it is not in the delta, so --report cannot name it)
     next if name == 'monitor.rb'
+    # (Ruby 3.5+ has Set in core: `require 'set'` loads no file, so there is no set.rb to name)
+    next if name == 'set.rb' && Gem::Version.new(RUBY_VERSION) >= Gem::Version.new('3.5')
     check.call(stderr.match?(%r{left out \S*#{Regexp.escape(name)}: }), "--report names #{name}")
   end
   check.call(list.none? { |p| p =~ %r{/(?:rubygems|bundler)(?:\.rb|/)} }, 'rubygems and bundler are left out')
