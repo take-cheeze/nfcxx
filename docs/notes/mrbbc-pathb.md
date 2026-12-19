@@ -6023,6 +6023,26 @@ functions are newlib's, `Process.clock_gettime` raises NotImplementedError, and 
 route is tested on qemu's mps2-an386, not on a board: the SAMD51's own start-up, clocks and USB serial are the Arduino
 core's.
 
+### Backtraces of uncaught errors
+
+A closed program that dies with a Ruby error says `program.ir: undefined method '[]' for Class (NoMethodError)` and nothing of
+where. A runtime built with `-DMRBBC_SOURCE_POSITIONS=1` and a program lowered with `--source-positions` (`bc2cpp` passes it
+when `RT_CFLAGS` has the define, so `RT_CFLAGS=-DMRBBC_SOURCE_POSITIONS=1` is the one switch for compiled programs, and for
+nfcast-rb, whose cached build now also keys on `RT_CFLAGS`) print, after the first line, which keeps its format, one
+`\tfrom Owner#method file:line` line for each live program frame, innermost first: `Owner.method` for a method of a class's
+singleton, `block in Owner`, `<main>` and `<class:Name>`, the owner being the class that has the method (found from the
+frame's self). The frames are the collector's records (`gc_top`), which already keep the file and the line of the last call
+(`pos_file`, `pos_line`); a call, an index, an operator or a constant read stores the line, and the lowering now puts the
+frame's label (an index into the names that follow the file names in the module's blob, one empty name between them) above
+the file index in the same register, so no frame record grows. A raise (`raise_new`) copies the frames raw (`bt_capture`: no
+formatting, as most raises are rescued), and `uncaught_exit` prints the last copy. `MRBBC_BACKTRACE=1` prints the frames of
+every raise as it is raised, rescued or not, with `PROG: raised MESSAGE (CLASS)` before them. Without positions there is
+no per-frame data and nothing changes (the lower rterr tests read the last stderr line, which stays the error's). The
+files are named as they were given to the compiler: `scripts/mrbbc-eval-units.rb discover --interp` splits a program of
+concatenated files marked `# ---- PATH` back into them when `RT_CFLAGS` has the define (or `SPLIT=1`), so a frame names its
+file and its own line (`ScriptWorldMrbbcBuild.lower_ir` takes the list). `tests/mrbbc/backtrace/run.sh` is the test (the C
+backend, a two-file program, the default and the `MRBBC_BACKTRACE=1` output).
+
 ## Deviations from mruby
 
 - **Integer overflow.** mruby promotes an integer past 64 bits (an overflowing `+ - *`, `INT_MIN / -1`) to a Bignum, and so

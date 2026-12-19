@@ -1,0 +1,178 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# The closed-world SOURCE LIST of a gem boot.
+#
+#   mrbbc-gem-sources.rb ENTRY.rb [--gem-home DIR] [-o sources.txt] [--ruby RUBY] [--report] [--no-prelude]
+#
+# mrbbc compiles a closed program: every file the program loads is compiled in, in load order, and `require` /
+# `require_relative` are no-ops of the compiled program (mrbbc_require; the name is not looked up, so `$0`, `__FILE__` and
+# the path a `require_relative` names do not matter to it). The files to give it are the ones CRuby loads for the entry.
+#
+# This runs ENTRY under CRuby (a subprocess; with --gem-home, GEM_HOME and GEM_PATH are DIR, so the gems of a
+# `gem install --install-dir DIR` are found), records the delta of $LOADED_FEATURES the run adds and writes the `.rb` files of
+# it in the order CRuby finished loading them (a file after the files it requires, which is the order to compile them in),
+# one absolute path a line (the closed world's Ruby prelude, tests/mrbbc/runtime/closed_world_prelude.rb, FIRST unless
+# --no-prelude: the methods of CRuby's core a closed program answers in Ruby), then ENTRY itself (it is the last: the requires in it are no-ops). A file the runtime already
+# provides, or the emitter cannot and should not compile, is left out (the table below); `--report` prints each left-out
+# file and the reason to stderr. The exit status of ENTRY must be 0: a run that fails has loaded only a part of the boot.
+#
+# Left out of the list (EXCLUDES; each row is decided by what tests/mrbbc/runtime/mrbrt.c implements, or by what a compiled
+# program cannot do), in the order the rows are tried:
+#
+#   not a .rb file       a native extension (.so, .bundle, .dll): `date_core.so`, `monitor.so`, `stringio.so` ... CRuby's C
+#                        code is not Ruby source; what the program needs of it must be a runtime builtin
+#   set.rb               CRuby's stdlib Set: the runtime has Set (BC_SET, Ruby 4.0's core Set); the stdlib file would redefine it
+#   monitor.rb           CRuby's stdlib Monitor and MonitorMixin: the runtime has both (BC_MONITOR, BC_MONITOR_MIXIN, one thread)
+#   securerandom.rb      the securerandom gem or stdlib file: the runtime has SecureRandom (random_number, hex, uuid ...)
+#   random/formatter.rb  Random::Formatter, which securerandom.rb includes: the runtime's SecureRandom does not need it
+#   rubygems, bundler    rubygems.rb, rubygems/**, bundler.rb, bundler/**, bundled_gems.rb: the loader of the host Ruby, not
+#                        the program's (a compiled program has no gem paths); `require` is a no-op there is nothing to load
+#   did_you_mean, error_highlight, syntax_suggest, rbconfig.rb
+#                        host diagnostics and host configuration CRuby loads for its own sake, not requires of the program
+#
+# NOT excluded although it is CRuby's stdlib: singleton.rb (the runtime has no Singleton: tests/mrbbc/runtime/mrbrt.c has no
+# `Singleton` name, so singleton.rb stays and is compiled from source), forwardable.rb, logger, timeout.rb, json/*.rb and the
+# rest: nothing in the runtime provides them, so they are compiled like a gem's file. The runtime provides the Set and Monitor
+# of CRuby only by the names above; the table stays this small on purpose: a file the program needs and the runtime does not
+# have is a refusal the closed-world report (mrbbc_lower --report-all) names, which is better than a silent drop.
+#
+# The order is $LOADED_FEATURES's: a file is added to it after it has loaded, so a required file comes before its requirer
+# (the order a closed program needs: definitions first). CRuby runs the code of a requirer before a require in the middle of
+# it; the list cannot say that, so a boot that depends on it (a statement before the `require` that the required file reads)
+# must be checked by running the program.
+#
+# docs/notes/discourse-closed-world-audit.md, "Closed-world source list of a gem boot".
+
+require 'json'
+require 'open3'
+require 'optparse'
+require 'rbconfig'
+require 'tempfile'
+
+# Each row: [name, matcher, reason]. A matcher is a Proc of (path, dirs) where dirs are CRuby's own library directories
+# (the stdlib: rubylibdir, rubyarchdir, sitelibdir, vendorlibdir); a row for the stdlib file only tests `stdlib`.
+module MrbbcGemSources
+  stdlib_file = lambda do |name|
+    ->(path, dirs) { dirs.any? { |d| path == File.join(d, name) } }
+  end
+  any_file = lambda do |re|
+    ->(path, _dirs) { path.match?(re) }
+  end
+
+  EXCLUDES = [
+    ['native extension', ->(path, _dirs) { File.extname(path) != '.rb' },
+     'not Ruby source (a native extension): what the program needs of it is a runtime builtin'],
+    ['set.rb', stdlib_file.call('set.rb'), 'the runtime provides Set (BC_SET)'],
+    ['monitor.rb', stdlib_file.call('monitor.rb'), 'the runtime provides Monitor and MonitorMixin (BC_MONITOR, BC_MONITOR_MIXIN)'],
+    ['securerandom.rb', any_file.call(%r{(?:\A|/)securerandom\.rb\z}), 'the runtime provides SecureRandom'],
+    ['random/formatter.rb', any_file.call(%r{/random/formatter\.rb\z}), 'Random::Formatter, which securerandom.rb includes: SecureRandom is the runtime\'s'],
+    ['rubygems', any_file.call(%r{(?:\A|/)(?:rubygems(?:\.rb\z|/)|rubygems_[a-z_]*\.rb\z|bundled_gems\.rb\z)}),
+     'the host Ruby\'s gem loader: a compiled program has no gem paths and require is a no-op'],
+    ['bundler', any_file.call(%r{(?:\A|/)bundler(?:\.rb\z|/)}), 'the host Ruby\'s bundler: the same as rubygems'],
+    ['host diagnostics',
+     lambda do |path, dirs|
+       dirs.any? do |d|
+         rel = path.delete_prefix(d + '/')
+         rel != path && rel.match?(%r{\A(?:(?:did_you_mean|error_highlight|syntax_suggest)(?:\.rb\z|/)|rbconfig\.rb\z)})
+       end
+     end,
+     'diagnostics and configuration CRuby loads for itself (did_you_mean, error_highlight, syntax_suggest, rbconfig)']
+  ].freeze
+
+  # The reason a file is left out of the list, or nil when it stays.
+  def self.excluded(path, dirs)
+    EXCLUDES.each { |name, matcher, reason| return "#{name}: #{reason}" if matcher.call(path, dirs) }
+    nil
+  end
+
+  HOOK = <<~'RUBY'
+    # loaded into the entry's CRuby (-r): record $LOADED_FEATURES's delta when the program ends, however it ends
+    base = $LOADED_FEATURES.dup << File.realpath(__FILE__)
+    out = ENV.fetch('MRBBC_GEM_SOURCES_OUT')
+    at_exit do
+      delta = $LOADED_FEATURES - base # before json is required below, which would add its own files
+      dirs = %w[rubylibdir rubyarchdir sitelibdir sitearchdir vendorlibdir vendorarchdir].filter_map { |k| RbConfig::CONFIG[k] }
+      require 'json'
+      File.write(out, JSON.generate('features' => delta, 'dirs' => dirs.uniq))
+    end
+  RUBY
+
+  # Runs the entry; returns [features, dirs]. Raises when the entry fails.
+  def self.record(entry, gem_home: nil, ruby: RbConfig.ruby)
+    env = {}
+    if gem_home
+      env['GEM_HOME'] = gem_home
+      env['GEM_PATH'] = gem_home
+    end
+    Tempfile.create(['mrbbc-gem-sources-hook', '.rb']) do |hook|
+      hook.write(HOOK)
+      hook.flush
+      Tempfile.create(['mrbbc-gem-sources', '.json']) do |out|
+        env['MRBBC_GEM_SOURCES_OUT'] = out.path
+        # the entry runs with its own directory as the working directory, as `ruby ENTRY` run there would: a boot that
+        # reads files next to itself (require_relative needs no cwd; File.read of a sibling does)
+        stdout, stderr, status = Open3.capture3(env, ruby, "-r#{hook.path}", File.expand_path(entry),
+                                                chdir: File.dirname(File.expand_path(entry)))
+        raise "#{entry} failed (exit #{status.exitstatus.inspect}):\n#{stderr}#{stdout}" unless status.success?
+        data = JSON.parse(File.read(out.path))
+        return [data['features'], data['dirs']]
+      end
+    end
+  end
+
+  # The closed world's Ruby prelude (tests/mrbbc/runtime/closed_world_prelude.rb): compiled before every other source.
+  PRELUDE = File.expand_path('../tests/mrbbc/runtime/closed_world_prelude.rb', __dir__)
+
+  # [kept, left_out(path, reason)] for a recorded run; the entry is the last of the kept, the prelude (with prelude: true)
+  # the first. The prelude is never a CRuby feature: CRuby runs the entry without it.
+  def self.plan(entry, features, dirs, prelude: false)
+    entry = File.realpath(entry)
+    kept = prelude ? [PRELUDE] : []
+    left = []
+    features.each do |path|
+      next if path == entry
+      if (why = excluded(path, dirs))
+        left << [path, why]
+      else
+        kept << path
+      end
+    end
+    kept << entry
+    [kept, left]
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  gem_home = nil
+  output = nil
+  ruby = RbConfig.ruby
+  report = false
+  prelude = true
+  parser = OptionParser.new do |o|
+    o.banner = "usage: #{File.basename($PROGRAM_NAME)} ENTRY.rb [--gem-home DIR] [-o sources.txt] [--ruby RUBY] [--report]"
+    o.on('--gem-home DIR', 'GEM_HOME and GEM_PATH of the run') { |v| gem_home = File.expand_path(v) }
+    o.on('-o', '--output FILE', 'write the list here (default: stdout)') { |v| output = v }
+    o.on('--ruby RUBY', 'the CRuby to run the entry with (default: this one)') { |v| ruby = v }
+    o.on('--no-prelude', 'leave the closed world prelude (tests/mrbbc/runtime/closed_world_prelude.rb) out of the list') { prelude = false }
+    o.on('--report', 'print the files left out, with the reason, to stderr') { report = true }
+  end
+  parser.parse!
+  abort(parser.to_s) unless ARGV.size == 1
+  entry = ARGV.first
+  abort("#{entry}: no such file") unless File.file?(entry)
+  begin
+    features, dirs = MrbbcGemSources.record(entry, gem_home: gem_home, ruby: ruby)
+  rescue RuntimeError => e
+    abort(e.message)
+  end
+  kept, left = MrbbcGemSources.plan(entry, features, dirs, prelude: prelude)
+  text = kept.map { |p| "#{p}\n" }.join
+  if output
+    File.write(output, text)
+  else
+    $stdout.write(text)
+  end
+  warn "#{features.size} files loaded, #{kept.size - 1 - (prelude ? 1 : 0)} kept (and the entry#{prelude ? ' and the prelude' : ''}), #{left.size} left out"
+  left.each { |path, why| warn "  left out #{path}: #{why}" } if report
+end

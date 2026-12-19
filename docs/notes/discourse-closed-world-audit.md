@@ -226,11 +226,21 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
   immediate form does (so `$~` is each match's and side effects interleave with the block, also on a second `each`), and
   the other Enumerable methods (`to_a`, `first`, `take`, `select`, `each_with_index`, `with_index(1) { }`, `inject`, `zip`,
   `include?`, `Array(e)`, `[*e]`, ...) run on the Array of the values, the method run to its end first (`enumobj_collect`).
-  Still open: `next` collects all the values at the first call (no Fiber), so a producer's side effects happen up front
-  and an endless one never returns; `first`/`take`/`find` on an endless producer likewise; `size` is nil as CRuby's and
-  `count` the number; `peek`, `rewind`, blockless `each`/`with_index`/`entries`, `lazy`, `each_cons`, `to_set` and
-  `with_object` of such an Enumerator are not lowered. A builtin other than a String's `scan` (`[1].to_enum(:each_slice, 2)`)
-  is still refused at the `to_enum`.
+  Fixed (Fibers): `next`, `peek` and `rewind` run the producer in a Fiber (`enumobj_next`, kept in the Enumerator's `fib`; the
+  Fiber's block yields each value out), one value at a time, so the producer's side effects interleave with the consumer's and
+  an endless producer works; the end is `StopIteration` (kept in `fin`, so every `next` after it raises again until `rewind`).
+  `first`, `first(n)`, `take(n)`, `take_while`, `find` / `detect`, `include?`, `any?` and `all?` with a block walk the producer
+  (`enumobj_walk`: a block made of a C function that breaks out of the producer once the answer is known, so its `ensure`
+  clauses run as CRuby's) instead of collecting it; `each_with_index`, `with_index(offset)`, `with_object`, `each_slice(n)` and
+  `each_cons(n)` stream it into the block, and without a block are another Enumerator over it (`enumobj_derive`); `lazy` is an
+  `Enumerator::Lazy` over the producer (a Lazy also has `each_with_index` / `with_index` stages); `each` without a block is the
+  Enumerator, `entries` is `to_a`; `[1].to_enum(:each_slice, 2)` and the other builtin producers (`each_cons`, `each_with_index`,
+  `each_char`, `each_byte`, `each_line`, `reverse_each`, `each_index`, `each_key`, `each_value`, `each_pair`, `times`; an
+  Array, Hash, Range, Set, String, Integer or another Enumerator as the receiver) are lowered (`enumbi_run`).
+  Still open: the other Enumerable methods (`map`, `select`, `sort_by`, `zip`, ...) collect the producer first, so they do not
+  end on an endless one; `size` is nil as CRuby's for a `to_enum` without a size block, and `to_enum(:m) { size }` (a size
+  block) is not lowered; `StopIteration#result` is not set; a blockless `each_slice` / `each_cons` / `each_with_index` of an
+  Array is the Array of the slices, which has no `next`.
 
 ## Build time of the dynamic-name paths
 
@@ -304,4 +314,119 @@ same program built without the image prints it too. Limits: the image is taken i
 the compiled program, `scripts/mrbbc-world-image.rb`); the program needs an entry method (`run`) that the boot ends by calling;
 what a world image cannot hold (the runtime refuses it, with a reason) cannot be baked; and it is tried only on a small program,
 not on Rails.
+
+
+## Closed-world source list of a gem boot
+
+A closed program has every file it runs compiled in, in load order; `require` and `require_relative` of a compiled program
+are no-ops (`mrbbc_require`), so `$0`, `__FILE__` and the path a `require_relative` names do not matter to it. The list of
+files comes from CRuby running the boot:
+
+```
+ruby scripts/mrbbc-gem-sources.rb ENTRY.rb [--gem-home DIR] [-o sources.txt] [--report] [--no-prelude]
+bundle exec ruby tests/bc2cpp/mrbbc_gem_sources.rb      # a fake gem directory in a tmpdir: 36 checks
+```
+
+The tool runs ENTRY under CRuby (a subprocess; `--gem-home` sets `GEM_HOME` and `GEM_PATH`), records the `$LOADED_FEATURES`
+delta of the run (a hook loaded with `-r`, written at exit, so a boot that fails is an error and not a short list) and writes
+the `.rb` files of it, one absolute path a line, in the order CRuby finished loading them (a file after the files it
+requires: definitions first), then ENTRY. `--report` prints what it left out and why. Files CRuby loaded before the hook
+(rubygems, `monitor.so`, `rbconfig` ... at start-up) are not in the delta at all.
+
+The files it leaves out, a table in the script's header (`MrbbcGemSources::EXCLUDES`, decided by what
+`tests/mrbbc/runtime/mrbrt.c` implements):
+
+| Pattern | Reason |
+| --- | --- |
+| not `.rb` (`.so`, `.bundle`) | a native extension is not Ruby source; what the program needs of it must be a runtime builtin |
+| stdlib `set.rb` | the runtime has Set (`BC_SET`) |
+| stdlib `monitor.rb` | the runtime has Monitor and MonitorMixin (`BC_MONITOR`, `BC_MONITOR_MIXIN`) |
+| `securerandom.rb` (stdlib or the gem) | the runtime has SecureRandom |
+| `random/formatter.rb` | `Random::Formatter`, which securerandom includes; the runtime's SecureRandom does not need it |
+| `rubygems.rb`, `rubygems/**`, `rubygems_*.rb`, `bundled_gems.rb`, `bundler.rb`, `bundler/**` | the host Ruby's loader; a compiled program has no gem paths |
+| `did_you_mean`, `error_highlight`, `syntax_suggest`, `rbconfig.rb` (stdlib) | host diagnostics and configuration CRuby loads for itself |
+
+Not left out: **`singleton.rb`**. The runtime has no `Singleton` (no such name in `mrbrt.c`), so CRuby's file is compiled like
+a gem's; `forwardable.rb`, `logger`, `timeout.rb` and `json/*.rb` are not provided either. A file the program needs and the
+runtime lacks should be a refusal that `mrbbc_lower --report-all` names, not a silent drop. One caveat of the order:
+`$LOADED_FEATURES` puts a required file before its requirer, while CRuby runs a requirer's statements before a `require` in
+the middle of it; a boot that depends on that must be checked by running the program.
+
+ActiveSupport 8.1.4.1 (`require 'active_support'` and `core_ext/object/blank`, entry `boot.rb`, gems installed to a
+directory): 56 files are loaded, 53 of them from gems (`securerandom` among them) and 3 from CRuby's stdlib (`set.rb`,
+`random/formatter.rb`, `singleton.rb`). The list has 53 files plus the entry: the tool leaves out `securerandom.rb`,
+`random/formatter.rb` and `set.rb`, and keeps `singleton.rb` (a file the earlier hand-made list had dropped).
+
+### MODULE in a block
+
+`module X ... end` inside a block (`File.open(__FILE__) do |f| ... rescue IOError; module PathAttr ...` in logger's
+`log_device.rb`) is lowered: the module is a constant of the block's lexical scope (its cref: the enclosing class or module
+body, else the top level), not of the block's self, and its body runs with self the module (`mrbbc_module_lex`). A `module`
+or `class` in a method body is a syntax error in Ruby; a `module` in a block of a `class << obj` body is still refused (the body takes no MODULE, and the
+scope has no static class); `class` in a block is still refused too.
+
+## ActiveSupport as a closed program: where the boot stands
+
+The first Rails slice is `require 'active_support'` and `active_support/core_ext/object/blank` (8.1.4.1), the files from
+`scripts/mrbbc-gem-sources.rb` (56 loaded under CRuby, 53 kept), run in `nfcast-rb` by `discover --interp`. Under CRuby the
+boot makes 37 string-eval calls; with `ActiveSupport.eager_load!` and `ActiveRecord.eager_load!` 679 files load and 254 are made.
+
+- **Lowering:** 17 refusals in 12 of 706 functions at the start of this work, 4 in 3 of 715 now: `singleton_class` as a value
+  (`singleton_class.attr_accessor`, `singleton_class.redefine_method`, 3 sites) and `undef_method` in the `class << self` body of
+  `singleton.rb`.
+- **`MRBBC_LOWER_LENIENT=1`:** the lowering replaces a refused instruction by a run-time NotImplementedError naming the refusal
+  (`mrbbc_refused`), so code that never runs does not stop the build. It is for discovery (a refusal in a run path then shows
+  at run time); a production build is not lenient.
+- **Run-time gaps found by the boot, in order, all fixed:** `::Object` and `Object::Object` (also `::Module`, `::Class`,
+  `::Comparable`); the `RUBY_ENGINE`, `RUBY_VERSION`, `RUBY_PLATFORM`, `RUBY_PATCHLEVEL`, `RUBY_ENGINE_VERSION`,
+  `RUBY_RELEASE_DATE`, `RUBY_COPYRIGHT` and `RUBY_DESCRIPTION` constants (a CRuby 4.0 answer); `Module#<`, `<=`, `>`, `>=` and
+  `<=>` on classes and modules; `undef` of a builtin the class inherits (`undef :freeze`); reopening `Module` and `Class` (their
+  instance methods are found for every module and class value, after the singleton methods and before Object's);
+  `deprecate_constant` (a no-op); and `autoload` / `autoload?` with an explicit receiver or a plain self call (nil).
+- **The closed world prelude** (`tests/mrbbc/runtime/closed_world_prelude.rb`): the methods of CRuby's core that a closed
+  program answers in Ruby, compiled FIRST. `scripts/mrbbc-gem-sources.rb` puts it first in the list (`--no-prelude` leaves it out).
+  `scripts/mrbbc-eval-units.rb discover` takes a sources list (a `.txt`, the entry last) as well as one file: `--interp` compiles
+  every file of it (units first), the CRuby discovery runs only the entry (CRuby's own core has the real methods; the prelude's
+  no-op `autoload` would break its loading). It holds `Module#autoload` / `autoload?` and Object's private ones (no-ops: every
+  source is compiled in), so `ActiveSupport::Autoload#autoload`'s `super` reaches a method. The lowering keeps its native
+  `autoload_noop` for a program without the prelude. The runtime answers `super` in a program's `included`, `extended`,
+  `prepended`, `inherited`, `method_added` ... natively (nil), so those hooks need no prelude method.
+- **Run-time gaps fixed after that, in the order the boot hit them** (each has a `tests/mrbbc/lower` test with a CRuby `.want`,
+  except the fileno one, which needs the host I/O layer):
+  1. `Fiber[:key]` and `Fiber[:key] = v` (Ruby 3.2 fiber storage; I18n's `Base#config`): a Hash in the fiber object, a new
+     fiber starts with a copy of its creator's (`fiber_storage.rb`). `Fiber.respond_to?(:[])` is true.
+  2. `File::BINARY`, `File::SHARE_DELETE` (0) and the `File::FNM_*` flags, which need no host header (Logger's `MODE_TO_OPEN`;
+     `file_fixed_consts.rb`).
+  3. `fileno` of a File read whole (no host I/O layer: its content is in memory): IOError, which is what Logger's
+     `File.new(f.fileno, path:)` probe rescues. With the libuv layer a File has a real descriptor, and `File.new(fd, ...)` is
+     then the next thing that probe needs (not tried).
+  4. `super` from a program's `included` / `extended` / `prepended` / `inherited` / `method_added` and the other hook methods
+     (ActiveSupport::Concern#included): a no-op, nil (`super_module_hooks.rb`). Not done: the runtime does not CALL a program's
+     `inherited` or `method_added` when a class is made or a method defined (the test calls them by hand), and `prepend` of a
+     module with a `prepended` hook is a lowering refusal.
+  5. `undef_method :x` in a `class << obj` body (singleton.rb's `undef_method :extend_object`): lowered like `remove_method`
+     (`mrbbc_undef_singleton`), and an undef of a builtin name (the Module and Object ones, `extend_object` ...) only records the
+     name as undefined (`sclass_undef_method.rb`); `Foo.extend(M)` still works after `undef_method :extend_object`.
+  6. `Module#instance_method`, `public_instance_method`, `Method#unbind`, `UnboundMethod#bind` and `bind_call` (a new builtin
+     class `UnboundMethod`; `ActiveSupport::Delegation`'s `public_instance_method(m).parameters`). A program's methods are found; a
+     builtin's name is NotImplementedError, an undefined or (for the public form) private one NameError
+     (`instance_method_unbound.rb`).
+  7. `Method#dup` and `clone` (and UnboundMethod's): a copy. `core_ext/object/duplicable.rb` probes
+     `Object.instance_method(:duplicable?).dup` (CRuby 3.4's answer: it works).
+- **Where it stops now:** 31 string-eval units are recorded (round 3), then round 3 ends at the next lowering refusal that the
+  run reaches: `singleton_class` as a value (`singleton_class.attr_accessor :error_reporter` in `active_support.rb`'s module
+  body, `redefine_method`'s `singleton_class.redefine_method`; another change works on singleton_class values). With those
+  three sites replaced by `class << self` forms in a scratch copy of the sources the boot goes on, to the LAST file (`core_ext/object/blank.rb`),
+  and stops at `alias_method :blank?, :empty?` in `class Array` / `Hash` / `Set`: **alias of a builtin method**
+  (`alias of the builtin method 'empty?' is not lowered yet`, `mrbbc_alias`).
+- **The next gap, alias of a builtin (large-ish):** a program method that is an alias of a builtin needs a method entry that
+  calls the builtin by name; the runtime has no dynamic dispatch of a builtin by a non-literal name (the lowering turns each
+  literal name into a call of a runtime function by a code, `zero_arg_method`). The way: at an `alias`/`alias_method` of two
+  literal names whose source the program does not define, the lowering emits `mrbbc_alias_builtin(target, new, old, code)` when
+  `old` has a zero-argument builtin code, which registers a native method id (a base like `MRBBC_FILE_IO_ID_BASE`'s) whose call
+  runs `mrbbc_send0(recv, code)`; the call sites of `new` (which `sh.aliases` treats as a copy of a program method) must branch
+  to it. Roughly 100 lines in `mrb_lower.cpp` and `mrbrt.c`; one-argument builtins (`alias_method :present?, :any?` style)
+  need the matching table.
+- **Not done:** the test `tests/bc2cpp/mrbbc_activesupport_boot.rb` (skips without `ACTIVESUPPORT_GEMS`, the directory of
+  `gem install --install-dir`) runs the whole flow; it fails at `discover --interp` until the two gaps above are closed.
 

@@ -416,7 +416,13 @@ void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
  * lists: Array#[] and []=, Hash#[] and []=, String#[]). Yielding it (call, [], .(), &m) calls the method. NameError for a name
  * nothing answers, NotImplementedError for a builtin the runtime does not list. */
 void mrbbc_method_new(MV *dst, const MV *recv, const MV *name);
+void mrbbc_instance_method(MV *dst, const MV *cls, const MV *name, int pub);
+void mrbbc_method_unbind(MV *dst, const MV *m);
+void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj);
+void mrbbc_method_bind_call(MV *dst, MV *argv, long argc);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
+/* to_enum(:m, args) { size }: the enumerator keeps the block, which Enumerator#size calls */
+void mrbbc_to_enum_size(MV *ret, MV *argv, long argc, const MV *blk);
 void mrbbc_enum_each(MV *ret, MV *argv, long argc, const MV *blk);
 void mrbbc_enum_map(MV *ret, MV *argv, long argc, const MV *blk);
 /* a builtin call of a name the program does not define, in a program with method_missing: 1 when the receiver's method_missing answers */
@@ -470,6 +476,7 @@ void mrbbc_class(MV *dst, const MV *cbase, const MV *super, const char *name, co
  * scope's name makes that full name keeps the string instead of building its own */
 void mrbbc_class_in(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, const char *full);
 void mrbbc_module_in(MV *dst, const MV *cbase, const char *name, const MV *target, const char *full);
+void mrbbc_module_lex(MV *dst, const MV *cbase, const char *name, const char *scope);
 void mrbbc_native_class(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target);
 /* A superclass must be a class (TypeError otherwise), and a reopened class must have the superclass it was made with. */
 void mrbbc_object_class(MV *dst);
@@ -670,7 +677,7 @@ enum mrbbc_method { MRBBC_M_TO_S, MRBBC_M_SIZE, MRBBC_M_LENGTH, MRBBC_M_NOT, MRB
                     MRBBC_M_REAL, MRBBC_M_IMAG, MRBBC_M_CONJ, MRBBC_M_ARG, MRBBC_M_ABS2, MRBBC_M_RECT, MRBBC_M_POLAR,
                     MRBBC_M_REAL_P, MRBBC_M_COMPARE_BY_IDENTITY, MRBBC_M_SUM, MRBBC_M_PATH, MRBBC_M_MINMAX, MRBBC_M_SVALUE, MRBBC_M_TO_INT,
                     MRBBC_M_ASCII_ONLY_P, MRBBC_M_TIMES_ARY, MRBBC_M_SUCC, MRBBC_M_ID2NAME, MRBBC_M_START,
-                    MRBBC_M_TO_R, MRBBC_M_NUMERATOR, MRBBC_M_DENOMINATOR };
+                    MRBBC_M_TO_R, MRBBC_M_NUMERATOR, MRBBC_M_DENOMINATOR, MRBBC_M_SINGLETON_CLASS_P, MRBBC_M_PEEK, MRBBC_M_REWIND, MRBBC_M_EACH };
 /* The one-argument String (and Array) builtins (mrbbc_str_one; the codes of mrb_lower.cpp). */
 enum mrbbc_str_one { MRBBC_S_INCLUDE, MRBBC_S_DEL_PREFIX, MRBBC_S_DEL_SUFFIX, MRBBC_S_PARTITION,
                   MRBBC_S_RPARTITION, MRBBC_S_CASECMP, MRBBC_S_CASECMP_P, MRBBC_S_EQUAL, MRBBC_S_GETBYTE,
@@ -747,6 +754,18 @@ void mrbbc_throw(const MV *tag, long n, const MV *value);
 /* The metaprogramming declarations of the main program or a class body (mrbbc_metadef; the codes of mrb_lower.cpp). */
 enum mrbbc_metadef { MRBBC_S_META_ALIAS, MRBBC_S_META_MODULE_FUNC, MRBBC_S_META_PRIVATE_CLASS, MRBBC_S_META_REMOVE, MRBBC_S_META_UNDEF };
 void mrbbc_metadef(MV *dst, const MV *recv, const MV *argv, long argc, int which);
+/* singleton_class as a value: the singleton class value of a class, a module or an object (the same one each time; it prints as
+ * #<Class:Foo>, is a Class, and its reflective calls are the owner's singleton operations: see mrbbc_mod_op). */
+void mrbbc_singleton_class(MV *dst, const MV *recv);
+/* The Module methods of a class or module value and of a singleton class value, called with an explicit receiver or as a self
+ * call (the codes of mrb_lower.cpp's mod_op_method): argv[0] is the receiver, argv[1..argc] the arguments. rid and wid are the
+ * program's run-time reader and writer numbers (attr_*), shadow the builtin names it calls without a lookup (mrbbc_attr_dyn). */
+enum mrbbc_modop { MRBBC_MO_SINGLETON_P, MRBBC_MO_ATTR_READER, MRBBC_MO_ATTR_WRITER, MRBBC_MO_ATTR_ACCESSOR,
+                   MRBBC_MO_ALIAS_METHOD, MRBBC_MO_REMOVE_METHOD, MRBBC_MO_UNDEF_METHOD, MRBBC_MO_PRIVATE, MRBBC_MO_PUBLIC,
+                   MRBBC_MO_PROTECTED };
+/* undef_method of names in a `class << obj` body (argv[0] obj, argv[1..argc] the names) */
+void mrbbc_undef_singleton(MV *dst, MV *argv, long argc);
+void mrbbc_mod_op(MV *dst, const MV *recv, MV *argv, long argc, int op, int rid, int wid, const char *shadow);
 /* The methods of a Regexp or a MatchData that take one argument (enum mrbbc_regex): =~, ===, match? and match. */
 enum mrbbc_regex { MRBBC_RX_MATCH_OP, MRBBC_RX_EQQ, MRBBC_RX_MATCH_P, MRBBC_RX_MATCH };
 /* recv OP arg for those methods: a Regexp receiver (any String or Symbol argument, nil for =~ and match), or a String
@@ -1188,6 +1207,7 @@ void mrbbc_setconst_singleton(const MV *target, const char *name, const MV *val)
 void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char *name, const MV *target, long is_module);
 void mrbbc_remove_const(MV *dst, const MV *recv, const MV *name);
 void mrbbc_private_constant(MV *dst, const MV *recv, const MV *argv, long argc);
+void mrbbc_deprecate_constant(MV *dst, const MV *recv, const MV *argv, long argc);
 void mrbbc_setconst_object(const char *name, const MV *val);
 int mrbbc_const_defined(const char *name);
 /* a constant of mod or its ancestors (mruby's mrb_const_defined) */
@@ -1334,6 +1354,7 @@ int mrbbc_find_dyn(const MV *recv, const MV *name, long argc, long kw, int pub);
 void mrbbc_math1(MV *dst, const MV *recv, const char *name, const MV *arg);
 void mrbbc_math2(MV *dst, const MV *recv, const char *name, const MV *a, const MV *b);
 void mrbbc_send_unknown_const(const MV *recv, const char *name);
+void mrbbc_refused(const char *why);
 void mrbbc_self_undefined(const MV *self, const char *name);
 /* Time's methods by name (mrbrt.c, "Time"): argv is the receiver then argc arguments, and the keyword hash after them when kw
  * is 1. The receiver is Time (now, at, utc, gm, local, mktime), a Time, or Process (clock_gettime(id, unit)); any other is
