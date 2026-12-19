@@ -379,6 +379,27 @@ wide_sym=$work/wide_sym.rb
   for i in $(seq 0 299); do echo "v = :w$i"; echo "t = \"str$i\""; done
   echo "[v, t, o.s0(1), o.s299(1), S.new.s150(2), [1, 2].first, :w299, S.k0(5), o.via_k(3), S.respond_to?(:k2), o.respond_to?(:k2)]"
 } > "$wide_sym"
+# Names past 64 KiB of the symbol table's blob (--sym-ids): some end others, and each is found again from a run-time string.
+# The class's def rows are long enough to be searched by index (ROW_SEARCH_BY_INDEX).
+wide_blob=$work/wide_blob.rb
+tail_a=abcdefghijklmnopqrstuvwxyz_abcdefghijklmnopqrstuvwxyz
+{
+  echo "class W"
+  for i in $(seq 0 99); do echo "  def m$i(x) = x + $i"; done
+  echo "end"
+  echo "w = W.new"
+  echo "s = 0"
+  echo "100.times { |i| s += w.__send__((\"m\" + i.to_s).to_sym, 1) if w.respond_to?(\"m\" + i.to_s) }"
+  echo "s += 1000 if w.respond_to?(:xyz) || w.respond_to?(\"m100\")"
+  echo "a = []"
+  for i in $(seq 1000 2199); do echo "a << :n${i}_$tail_a << :z${i}"; done
+  echo "a << :$tail_a << :_$tail_a << :xyz"
+  echo "n = 0"
+  echo "a.size.times { |i| n += 1 if a[i].to_s.to_sym == a[i] }"
+  echo "t = \"$tail_a\""
+  echo "[s, a.size, n, a[0].to_s, a[2397].to_s, a[2398].to_s, (\"n1777_\" + t).to_sym == a[1554], t.to_sym.to_s == t, (\"_\" + t).to_sym.to_s]"
+} > "$wide_blob"
+echo "--no-ic --sym-ids" > "$work/wide_blob.flags"
 # A class body of 300 singleton defs under `private` (the `def self.m` past child 255 is LOADSELF, SCLASS, METHOD and DEF: a
 # public singleton method of self), and an object's own singleton def past it.
 wide_sdef=$work/wide_sdef.rb
@@ -484,7 +505,7 @@ run_err() {
 # mrbc_rb on it as before (so a refusal is reported the same way). The RITE bytes are the same as one mrbc_rb per program.
 if [ -n "$mrbc_batch" ]; then
   : > "$work/mrbc_batch.list"
-  for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef" "$dir"/rterr/*.rb "$dir"/err/*.rb; do
+  for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_blob" "$wide_sdef" "$dir"/rterr/*.rb "$dir"/err/*.rb; do
     case $rb in
       "$dir"/rterr/*) base=rterr_$(basename "$rb" .rb) ;;
       "$dir"/err/*) base=err_$(basename "$rb" .rb) ;;
@@ -507,7 +528,7 @@ wait "$lower_pid" || exit 1
 fail=0
 n=0
 val_res=()
-for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_sdef"; do
+for rb in "$dir"/*.rb "$wide_ok" "$wide_ext" "$wide_sym" "$wide_blob" "$wide_sdef"; do
   base=$(basename "$rb" .rb)
   [ -n "${MRBBC_LOWER_ONLY:-}" ] && case $base in $MRBBC_LOWER_ONLY) ;; *) continue ;; esac
   [ "$TARGET" = cortex-m4 ] && { [ -f "${rb%.rb}.regexp" ] || [ -f "${rb%.rb}.no_m4" ]; } && continue
@@ -571,9 +592,9 @@ if [ -z "$small" ] || [ -z "$big" ] || [ "$small" -eq 0 ] || [ $((big * 10 / sma
   fail=1
 fi
 
-# --sym-ids: the name calls take indexes into mrbbc_symtab (no name's address), the most used names first and each run
-# in name order (@a before @b here), and mrb_irep_0 hands the table over first, with its count and, for the search, the
-# table itself in place of a sorted index (the ROM symbols). A class's layout is
+# --sym-ids: the name calls take indexes into the symbol table (no name's address), the most used names first and each run
+# in name order (@a before @b here), and mrb_irep_0 hands the table over first: the names as one blob, an offset per index,
+# the count, and pack_names' split and its bytes past 64 KiB (the ROM symbols). A class's layout is
 # the indexes of its names (mrbbc_ivl_static_k); with --ivar-slot-hints a method's own ivar names its slot there too
 # (mrbbc_getiv_s: @b is slot 1). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
@@ -586,13 +607,18 @@ if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
     ! grep -q '&"mrbbc_sym_i" %[0-9]* (const int [0-9]*))' "$work/symids.ir" ||
     grep -q '&"mrbbc_\(getiv\|setiv\|sym\)" ' "$work/symids.ir" ||
     ! sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1 |
-      grep -qx '  (eval (call void &"mrbbc_symtab_init" @"mrbbc_symtab" (const long [1-9][0-9]*) @"mrbbc_symtab"))' ||
+      grep -qx '  (eval (call void &"mrbbc_symtab_init_blob" @"mrbbc_symblob" @"mrbbc_symoffs" (const long [1-9][0-9]*) (const long [1-9][0-9]*) (const long 0)))' ||
     grep -q 'mrbbc_symtab_sorted' "$work/symids.ir"; then
     echo "FAIL sym ids: the IR of --sym-ids is not in its form"
     fail=1
   fi
 else
   echo "FAIL sym ids: the lowering of --sym-ids failed"
+  fail=1
+fi
+
+if [ -f "$work/wide_blob.ir" ] && ! grep -q '&"mrbbc_symtab_init_blob" .*(const long [1-9][0-9]*)))' "$work/wide_blob.ir"; then
+  echo "FAIL wide blob: the table's names do not pass 64 KiB"
   fail=1
 fi
 

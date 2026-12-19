@@ -2780,7 +2780,7 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
   for (std::size_t i = 0; i < layout.size(); ++i) lt << " (scalar " << i * L << " long (const long " << layout[i] << "))";
   lt << "))\n";
   sh.data << lt.str();
-  const std::string init = "(eval (call void &\"mrbbc_symtab_init\"";
+  const std::string init = "(eval (call void &\"mrbbc_symtab_init";
   std::size_t pos = sh.functions.find(init);
   if (pos == std::string::npos) throw std::runtime_error("CONST_ROM: the module has no mrbbc_symtab_init call");
   pos = sh.functions.find('\n', pos) + 1;
@@ -25102,6 +25102,73 @@ void static_names_table(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_static_names_init\" @\"mrbbc_static_names\" (const long " + std::to_string(n) + ")))\n");
 }
 
+// The name table as one string blob, a name that ends another stored as its tail, and a little-endian 16-bit offset per
+// index (mrbrt.c's sym_at). Offsets past 64 KiB: an index at or past `split` whose 16 bits are below `high` adds 0x10000.
+// That holds because the blob starts with `high` bytes of groups whose indexes are all below `split` and ends with `high`
+// bytes of groups whose indexes are all at or past it. False when the names do not fit that form.
+struct SymBlob {
+  std::string bytes, offs;
+  std::size_t split = 0, high = 0;
+};
+static bool pack_names(const std::vector<std::string> &names, SymBlob &out) {
+  struct Group {
+    std::size_t host, lo, hi;
+  };
+  const std::size_t n = names.size();
+  std::vector<std::string> str(n), rev(n);
+  std::vector<std::size_t> order(n), group_of(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    str[i] = names[i].substr(0, names[i].find('\0'));  // the table's readers see C strings
+    rev[i].assign(str[i].rbegin(), str[i].rend());
+    order[i] = i;
+  }
+  // in reverse order of the reversed names, a name that ends another follows it or one that the other also ends with
+  std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return rev[a] < rev[b]; });
+  std::vector<Group> groups;
+  for (std::size_t k = n; k-- > 0;) {
+    const std::size_t i = order[k];
+    if (groups.empty() || rev[groups.back().host].compare(0, rev[i].size(), rev[i]) != 0) groups.push_back({i, i, i});
+    Group &g = groups.back();
+    g.lo = std::min(g.lo, i);
+    g.hi = std::max(g.hi, i);
+    group_of[i] = groups.size() - 1;
+  }
+  std::size_t size = 0;
+  for (const Group &g : groups) size += str[g.host].size() + 1;
+  if (size > 0x20000) return false;
+  out.high = size > 0x10000 ? size - 0x10000 : 0;
+  std::vector<int> part;
+  bool fits = false;
+  for (std::size_t split : {out.high == 0 ? n : n / 2, n / 4, n - n / 4}) {
+    std::size_t bytes[3] = {0, 0, 0};
+    part.assign(groups.size(), 1);
+    for (std::size_t j = 0; j < groups.size(); ++j) {
+      part[j] = groups[j].hi < split ? 0 : groups[j].lo >= split ? 2 : 1;
+      bytes[part[j]] += str[groups[j].host].size() + 1;
+    }
+    out.split = split;
+    fits = bytes[0] >= out.high && bytes[2] >= out.high;
+    if (fits) break;
+  }
+  if (!fits) return false;
+  std::vector<std::size_t> layout(groups.size()), at(groups.size());
+  for (std::size_t j = 0; j < groups.size(); ++j) layout[j] = j;
+  std::sort(layout.begin(), layout.end(), [&](std::size_t a, std::size_t b) {
+    return std::make_pair(part[a], groups[a].host) < std::make_pair(part[b], groups[b].host);
+  });
+  for (std::size_t j : layout) {
+    at[j] = out.bytes.size();
+    out.bytes += str[groups[j].host];
+    out.bytes += '\0';
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t off = at[group_of[i]] + str[groups[group_of[i]].host].size() - str[i].size();
+    out.offs += static_cast<char>(off & 0xff);
+    out.offs += static_cast<char>((off >> 8) & 0xff);
+  }
+  return true;
+}
+
 void number_sym_ids(Shared &sh) {
   const std::size_t n = sh.sym_id_items.size();
   std::vector<std::size_t> uses(n, 0);
@@ -25148,7 +25215,7 @@ void number_sym_ids(Shared &sh) {
     for (const auto &[name, item] : sh.symbols) {
       if (indexed.count(item) == 0 && name.find('\0') == std::string::npos) items.push_back(item);
     }
-    for (const std::string &item : items) names.insert(name_of[item]);
+    for (const std::string &item : items) names.insert(name_of[item].c_str());  // as the runtime compares them
     runs = names.size() == items.size() && items.size() <= 65535;
     if (runs) {
       const auto by_name = [&](const std::string &a, const std::string &b) { return name_of[a] < name_of[b]; };
@@ -25201,6 +25268,22 @@ void number_sym_ids(Shared &sh) {
   // The table is every symbol name of the module (the ones sym_arg indexes first), so the runtime keeps them in ROM
   // (mrbrt.c's ROM symbols); past 65535 names it cannot find them by name.
   const std::size_t total = items.size();
+  if (runs && total > 0) {
+    std::vector<std::string> names;
+    names.reserve(total);
+    for (const std::string &item : items) names.push_back(name_of[item]);
+    SymBlob blob;
+    if (pack_names(names, blob)) {
+      add_data(sh, "mrbbc_symblob", blob.bytes);
+      add_data(sh, "mrbbc_symoffs", blob.offs);
+      out.insert(body, "  (eval (call void &\"mrbbc_symtab_init_blob\" @\"mrbbc_symblob\" @\"mrbbc_symoffs\" (const long " +
+                           std::to_string(total) + ") (const long " + std::to_string(blob.split) + ") (const long " +
+                           std::to_string(blob.high) + ")))\n");
+      text = std::move(out);
+      for (std::size_t k = 0; k < total; ++k) sh.symtab_at.emplace(items[k], k);
+      return;
+    }
+  }
   std::string searched = "\"mrbbc_symtab\"";
   std::size_t count = total;
   if (!runs) {

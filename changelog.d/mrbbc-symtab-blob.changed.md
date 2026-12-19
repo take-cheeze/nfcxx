@@ -1,0 +1,1 @@
+- mrbbc: `--sym-ids` stores the symbol table as one blob of names with a 16-bit offset per name instead of a pointer each, and the C backend points other uses of a name into the blob.
