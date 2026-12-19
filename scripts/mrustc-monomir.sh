@@ -135,9 +135,9 @@ compile_backend() {
   fi
   MRUSTC_MONOMIR_VECTORIZE=$vectorize MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: monomir-to-pathb failed" >&2; exit 1; }
-  # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
-  # the QBE text was before.
-  sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1
+  # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). Dollar placeholders are
+  # normalized by monomir-to-pathb, but keep a no-op-safe sed for old intermediate producers.
+  if grep -q '__DOLLAR__' "$tmp/prog.ir"; then sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1; fi
   run_ssa ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
   sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1   # Undo QBE escaping of hashed symbols.
