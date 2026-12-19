@@ -125,16 +125,21 @@ compile_backend() {
   own=(); [ -z "${MRUSTC_MONOMIR_OWN:-}" ] || own=(--linkage /dev/null)
   local compiler=(ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb")
   local ssa=("${compiler[@]}") translate=("${compiler[@]}")
-  if [ -n "$cache_state" ]; then
-    export NFCXX_CACHE="$cache"
+  # Reuse per-function SSA/QBE results across edits whenever a cache dir is set.
+  if [ -n "${NFCXX_CACHE:-}" ] || [ -n "$cache_state" ]; then
+    local _nfcxx_cache=${NFCXX_CACHE:-$cache}
+    case $_nfcxx_cache in /*) ;; *) _nfcxx_cache=$start/$_nfcxx_cache ;; esac
+    export NFCXX_CACHE="$_nfcxx_cache"
     ssa+=(-r"$root/scripts/pathb-function-cache.rb")
+  fi
+  if [ -n "$cache_state" ]; then
     if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
       ssa+=(-r"$root/scripts/pathb-object-cache.rb")
     fi
     if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
-      translate+=(-r"$root/scripts/monomir-function-cache.rb")
+      translate+=("-r$root/scripts/monomir-function-cache.rb")
       if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
-        translate+=(-r"$root/scripts/pathb-object-cache.rb")
+        translate+=("-r$root/scripts/pathb-object-cache.rb")
       fi
     fi
   fi
@@ -150,12 +155,12 @@ compile_backend() {
   fi
   MRUSTC_MONOMIR_VECTORIZE=$vectorize MRUSTC_MONOMIR_BSF=$scan "${translate[@]}" "${entry[@]}" "$root/scripts/monomir-to-pathb.rb" ${own[@]+"${own[@]}"} "$tmp/prog.mir" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: monomir-to-pathb failed" >&2; exit 1; }
-  # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). The names' placeholder is replaced in the IR, as
-  # the QBE text was before.
-  sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1
+  # The SSA route (scripts/pathb-ssa-build: IR -> SSA -> QBE -> assembly). Dollar placeholders are
+  # normalized by monomir-to-pathb, but keep a no-op-safe sed for old intermediate producers.
+  if grep -q '__DOLLAR__' "$tmp/prog.ir"; then sed -i 's/__DOLLAR__/$/g' "$tmp/prog.ir" || exit 1; fi
   run_ssa ${backend[@]+"${backend[@]}"} -o "$tmp/prog.s" "$tmp/prog.ir" ||
     { echo "mrustc-monomir: pathb-ssa-build failed" >&2; exit 1; }
-  sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1   # Undo QBE escaping of hashed symbols.
+  if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1; fi   # Undo QBE escaping of hashed symbols.
   as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
 
   shopt -s nullglob

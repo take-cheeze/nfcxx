@@ -1,0 +1,24 @@
+-- `twice` (tests/antt/contracts/clamp.cpp: `unsigned twice(unsigned n) { return n * 2; }`, contract `result ≡ (2 * n) % 2 ^ 32`) keeps
+-- its contract, against the semantics of antt/src/Ir.antt: if the run returns r, r is the wrapped double. The straight-line body
+-- computes, so the verification condition of antt/src/Hoare.antt is just the arithmetic, which is `omega`'s.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+from std.List use List, [], ◌∷◌
+from nfcxx.Ir use exec, valOf, value
+from nfcxx.Hoare use wp, wpc, run_sound
+from native.Decide use ℕ_discrete
+from nfcxx.GenClamp use twice_spec, twice_fn, twice_ensures_0
+from nfcxx.Ir use run
+
+pub twice_proved : twice_spec
+unfolding wp wpc ℕ_discrete
+twice_proved n hn r h = run_sound 100 twice_fn (n ∷ []) (λ v. twice_ensures_0 n v) r omega h
+
+-- The spec is not vacuous: runs that finish within its fuel, the second one wrapping (2 * 2^31 is 0 in 32 bits).
+pub twice_sample : run 100 twice_fn (5 ∷ []) ≡ value 10
+unfolding exec ℕ_discrete
+twice_sample = refl
+
+pub twice_sample_wraps : run 100 twice_fn (2147483648 ∷ []) ≡ value 0
+unfolding exec ℕ_discrete
+twice_sample_wraps = refl

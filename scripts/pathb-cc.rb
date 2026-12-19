@@ -163,6 +163,7 @@ keep = ENV["PATHB_KEEP"].to_s
 timeout_s = ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty? ? "300" : ENV["NFCXX_PATHB_TIMEOUT"]
 timeout_given = !ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty?   # an explicit limit is kept for every stage (see the SSA route)
 dump_opts = []
+csky = 0    # --target=csky: bare-metal CK803
 mingw = 0   # --target=mingw64: Windows x64 (docs/notes/pathb-windows.md)
 debug_on = 0   # -g: a line table (the IR's (loc ...) statements become QBE's dbgloc lines)
 ir_count = nil # --profile-ir[=MODE][,STORAGE]: block counters for Ir per line (scripts/pathb-ircount.rb, docs/notes/profile-ir.md)
@@ -185,6 +186,7 @@ while !args.empty?
   when "--no-pie" then nopie = ["--no-pie"]
   when "--i386", "--target=linux_i686" then i386 = 1
   when "--target=mingw64" then mingw = 1
+  when "--target=csky" then csky = 1
   when "--regparm=3" then regparm = 1
   when /\A--regparm=/ then die("pathb-cc: #{x}: only -mregparm=3 is supported")
   when "--m16" then m16 = 1
@@ -242,6 +244,21 @@ else
   die("pathb-cc: --regparm and --m16 need --i386") unless regparm == 0 && m16 == 0
 end
 out = "#{stem_of(src)}.o" if out.empty?
+# C-SKY CK803 (docs/notes/pathb-csky.md): the front end's linux_csky target, QBE's csky, and the toolchain's gcc to assemble.
+# Plain char is unsigned; C has no unwind tables, as under csky-elf-gcc.
+csky_prefix = ENV["CSKY_PREFIX"].to_s.empty? ? "csky-elf-" : ENV["CSKY_PREFIX"]
+if csky == 1
+  die("pathb-cc: --target=csky needs the SSA emitter (--emitter=ssa)") unless emitter == "ssa"
+  die("pathb-cc: --target=csky is a target of its own") if i386 == 1 || mingw == 1
+  die("pathb-cc: --target=csky: no --asan, --safe-pointers or --profile") if asan_on == 1 || safe_on == 1 || prof_on == 1
+  dump_opts << "--target=csky"
+  i386opt = ["--target=csky"]
+  uchar = 1 unless opts.include?("-fsigned-char") || opts.include?("-fno-unsigned-char")
+  nounwind = 1 if File.extname(src) == ".c"
+  vectorize = 0
+  pic = []
+  nopie = []
+end
 # Windows x64 (MinGW-w64, docs/notes/pathb-windows.md): the front end's mingw64 target (LLP64, MinGW's headers), QBE's
 # amd64_win, and MinGW's assembler. The loop vectorizer's QBE pass is amd64_sysv only, so it is off.
 if mingw == 1
@@ -303,7 +320,7 @@ if ENV["PATHB_IR"].to_s.empty?
   warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
   exit frc unless frc == 0
   if File.size?(vec_list)
-    vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp)
+    vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : "c++")
     if vec_why
       warn("pathb-cc: #{src}: #{vec_why}")
       unless keep.empty?
@@ -527,7 +544,9 @@ unless keep.empty?
   FileUtils.cp(ssa, keep) if File.file?(ssa)
 end
 
-if mingw == 1
+if csky == 1
+  run!("#{csky_prefix}gcc", "-mcpu=ck803", *asopt.map { |x| "-Wa,#{x}" }, "-c", "-o", out, s_path)
+elsif mingw == 1
   run!(ENV["NFCXX_MINGW_AS"].to_s.empty? ? "x86_64-w64-mingw32-as" : ENV["NFCXX_MINGW_AS"], *asopt, "-o", out, s_path)
 elsif !ENV["NFCXX_GCC"].to_s.empty?
   # cosmocc does not take assembly input; the QBE output is x86_64 ELF, as gcc-cc does (--cosmo)
@@ -541,7 +560,7 @@ end
 if vec_obj
   die("pathb-cc: #{src}: the GNU vector helpers are not built for --target=mingw64", 3) if mingw == 1
   joined = File.join(tmp, "#{n}.joined.o")
-  run!("ld", "-r", "-o", joined, out, vec_obj)
+  run!(csky == 1 ? "#{csky_prefix}ld" : "ld", "-r", "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)
   FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
 end

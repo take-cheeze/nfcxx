@@ -1,0 +1,5 @@
+
+-- Not provable: i2 conflicts with i0 and i1, so `swapped` above is false.
+wrong : V (i0 ∷ i1 ∷ i2 ∷ []) (i2 ∷ i0 ∷ i1 ∷ []) ≡ true
+unfolding valid validAux split splitStep consFst cat allIndep isNil indep disj memb ieq writes reads
+wrong = refl

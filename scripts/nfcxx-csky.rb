@@ -1,0 +1,83 @@
+# frozen_string_literal: true
+#
+# `nfcxx --target=csky` and `nfcc --target=csky`: C and C++ for bare-metal C-SKY CK803 (docs/notes/pathb-csky.md). Each
+# C or C++ source goes through Path B (scripts/pathb-cc.rb --target=csky); csky-elf-g++ (CSKY_PREFIX) assembles and links,
+# with whatever else was on the command line (objects, -T, -nostartfiles, -l ...), as it would for its own objects.
+require "rbconfig"
+require "tmpdir"
+require "fileutils"
+
+def die(message, status = 2)
+  warn("nfcxx: #{message}")
+  exit(status)
+end
+
+prefix = ENV["CSKY_PREFIX"].to_s.empty? ? "csky-elf-" : ENV["CSKY_PREFIX"]
+# set by ./nfcc: .c sources are C, and a program of C only links with gcc
+cc_driver = ENV["NFCXX_CSKY_C"] == "1"
+
+args = ARGV.dup
+compile_only = false
+out = nil
+front = []   # options of the compile
+link = []    # everything the link takes, in order: a source is replaced by its object
+sources = {} # index into link => source
+until args.empty?
+  a = args.shift
+  case a
+  when "--target=csky" then nil
+  when "-c" then compile_only = true
+  when "-S", "-E", "--emit-c", "-shared" then die("--target=csky: #{a} is not supported")
+  when "-o" then out = args.shift or die("-o needs a file")
+  when /\A-o(.+)\z/ then out = Regexp.last_match(1)
+  when "-I", "-D", "-U", "-include", "-isystem", "-idirafter"
+    v = args.shift or die("#{a} needs a value")
+    front.push(a, v)
+  when /\A-[IDU]./, /\A-isystem./, /\A-idirafter./, /\A-std=/, "-g", /\A-g[0-3]\z/, "-ffreestanding", "-nostdinc",
+       "-funsigned-char", "-fsigned-char", "-fshort-wchar", /\A--ir-opt=/, /\A--keep=/
+    front << a
+  when /\A-O/, /\A-W[^l]/, "-Wall", "-fexceptions", "-ffunction-sections", "-fdata-sections", "-fno-rtti", /\A-mcpu=ck803/
+    nil   # Path B always optimizes; the rest has no effect on it
+  when "-x" then die("--target=csky: -x is not supported")
+  when /\.(c|cc|cpp|cxx|C)\z/
+    a.start_with?("-") ? link << a : (sources[link.size] = a; link << nil)
+  when "-L", "-l", "-T", "-u"
+    link.push(a, args.shift.to_s)
+  when /\A-(l|L|Wl,|T|u)./, "-nostartfiles", "-nostdlib", "-nodefaultlibs", "-static", /\A-specs=/, /\A--specs=/,
+       /\.(o|a|S|s|ld)\z/
+    link << a
+  else
+    die("--target=csky: unsupported option #{a}")
+  end
+end
+die("no input files") if sources.empty? && link.empty?
+die("-o with -c takes one source") if compile_only && out && sources.size > 1
+
+pathb_cc = File.join(__dir__, "pathb-cc.rb")
+status = 0
+Dir.mktmpdir("nfcxx-csky") do |tmp|
+  sources.each do |i, src|
+    stem = File.basename(src).sub(/\.[^.]*\z/, "")
+    obj = if compile_only then out || "#{stem}.o"
+          else File.join(tmp, "#{i}-#{stem}.o")
+          end
+    opts = front.dup
+    # .c compiled by nfcxx is C++, as with the host targets; nfcc compiles it as C
+    opts.unshift("-std=c11") if src.end_with?(".c") && opts.none? { |o| o.start_with?("-std=") } && cc_driver
+    system({ "CSKY_PREFIX" => prefix }, RbConfig.ruby, pathb_cc, "--target=csky", *opts, src, "-o", obj)
+    unless $?.success?
+      status = $?.exitstatus || 1
+      break
+    end
+    link[i] = obj
+  end
+  next if status != 0 || compile_only
+
+  rt = IO.popen({ "CSKY_PREFIX" => prefix }, [RbConfig.ruby, File.join(__dir__, "csky-rt.rb")], &:read).chomp
+  die("cannot build lib/csky", 1) unless $?.success?
+  link << rt
+  system("#{prefix}#{cc_driver && sources.values.all? { |s| s.end_with?(".c") } ? "gcc" : "g++"}", "-mcpu=ck803", *link,
+         "-o", out || "a.out")
+  status = $?.exitstatus || 1
+end
+exit(status)

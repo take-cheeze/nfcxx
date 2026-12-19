@@ -1,0 +1,1 @@
+- mrbbc: `--def-rows3` (with `--sym-ids`, runtime `-DMRBBC_DEF_ROWS3=1`) makes a def table row 3 bytes instead of 6, for a program that is one module.

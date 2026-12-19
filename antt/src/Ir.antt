@@ -1,0 +1,249 @@
+-- The mid-level IR of nfcxx (docs/notes/pathb-stage2.md) in AnTT: the syntax and an executable semantics of a subset (the unsigned
+-- integers, registers, stack slots, `if` and `loop`) for the proofs about C++ functions in docs/notes/antt-contracts.md. It is
+-- meant to follow lean/NfcxxIR/Semantics.lean where the two overlap (tests/antt/lean_diff.rb runs the same IR in both: they agree
+-- on the runs it makes): values are the bits of
+-- their type (a native number below 2^bits, reduced where it is made), an unset register or slot is stuck and never read as 0, and
+-- a run is bounded by fuel (the depth of the run, one unit per statement, one per round of a loop), so a loop that does not end is
+-- stuck. What is not modelled (floats, pointers, aggregates, calls, the checked operators, exceptions, signed values, `switch`,
+-- `goto`) is absent from the syntax: a function that uses it is not a term of `Prog`, so nothing is skipped silently.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
+from native.Decide use dec_lt, dec_le, ℕ_discrete
+from std.Bool use Bool, true, false, false≢true, true≢false, not, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, sym, subst
+
+-- An integer type: its width in bits and its signedness (unsigned only is run so far).
+pub data Ty : Type 0 where
+  ity : ℕ → Bool → Ty
+
+abbrev pub bitsOf : Ty → ℕ
+bitsOf (ity b s) = b
+
+abbrev pub wrap : Ty → ℕ → ℕ
+wrap t v = v % 2 ^ bitsOf t
+
+pub data Op : Type 0 where
+  reg : ℕ → Op
+  const : Ty → ℕ → Op
+
+pub data BinOp : Type 0 where
+  wadd wsub wmul : BinOp
+
+pub data CmpOp : Type 0 where
+  eq ne ltu leu : CmpOp
+
+-- Values are kept reduced to their type where they are made (an argument, a constant, the result of a wrapping operation), so a
+-- load, a store, a `let` and a `set` move them as they are; the types of those forms are for the reader of the IR.
+-- A value-producing form: an operand, a load of a stack slot, a wrapping operation, a comparison (0 or 1).
+pub data RV : Type 0 where
+  opd : Op → RV
+  load : Ty → ℕ → RV
+  bin : BinOp → Ty → Op → Op → RV
+  cmp : CmpOp → Ty → Op → Op → RV
+
+mutual
+  pub data Stmt : Type 0 where
+    letS : ℕ → Ty → RV → Stmt
+    setS : ℕ → Op → Stmt
+    storeS : Ty → ℕ → Op → Stmt
+    ifS : Op → Prog → Prog → Stmt
+    -- a loop, with a number (its place among the loops of the function, which names its invariant in antt/src/Hoare.antt), its body and its step
+    loopS : ℕ → Prog → Prog → Stmt
+    brkS : Stmt
+    contS : Stmt
+    retS : Op → Stmt
+    trapS : Stmt
+
+  -- A statement list.
+  pub data Prog : Type 0 where
+    pnil : Prog
+    pseq : Stmt → Prog → Prog
+
+-- A function: the types of its parameters (in registers 0, 1, ...) and its body.
+pub record Func : Type 0 where
+  pub params : List Ty
+  pub body : Prog
+
+-- The machine state: the registers and the stack slots, each unset until written.
+pub record St : Type 0 where
+  pub regs : ℕ → Option ℕ
+  pub slots : ℕ → Option ℕ
+
+abbrev pub decB : {A : Type 0} → Dec A → Bool
+decB (yes _) = true
+decB (no _) = false
+
+abbrev pub eqB : ℕ → ℕ → Bool
+eqB a b = decB (ℕ_discrete a b)
+
+-- The order tests are shut (they do not compute at a variable, which keeps a proof about a function's run small); `ltB_iff` and
+-- `leB_iff` are what they mean.
+unfoldable pub ltB : ℕ → ℕ → Bool
+ltB a b = decB (dec_lt a b)
+
+unfoldable pub leB : ℕ → ℕ → Bool
+leB a b = decB (dec_le a b)
+
+-- What the shut order tests mean.
+pub ltB_true : (a b : ℕ) → ltB a b ≡ true → a < b
+unfolding ltB
+ltB_true a b e = go (dec_lt a b) e
+  where
+    go : (d : Dec (a < b)) → decB d ≡ true → a < b
+    go (yes p) e' = p
+    go (no n) e' = absurd (false≢true e')
+
+pub ltB_false : (a b : ℕ) → ltB a b ≡ false → ¬ (a < b)
+unfolding ltB
+ltB_false a b e = go (dec_lt a b) e
+  where
+    go : (d : Dec (a < b)) → decB d ≡ false → ¬ (a < b)
+    go (yes p) e' = absurd (true≢false e')
+    go (no n) e' = n
+
+abbrev pub b2n : Bool → ℕ
+b2n true = 1
+b2n false = 0
+
+-- A table with one entry written again; an entry that is not written is `none`. `updO` writes a cell that may be unset (for the
+-- slots of a loop invariant that a loop does not mention), `upd` a value.
+abbrev pub updO : (ℕ → Option ℕ) → ℕ → Option ℕ → ℕ → Option ℕ
+updO f k c j = cond (eqB j k) c (f j)
+
+abbrev pub upd : (ℕ → Option ℕ) → ℕ → ℕ → ℕ → Option ℕ
+upd f k v = updO f k (some v)
+
+abbrev pub setReg : St → ℕ → ℕ → St
+setReg s k v = record { regs = upd s.regs k v; slots = s.slots }
+
+abbrev pub setSlot : St → ℕ → ℕ → St
+setSlot s k v = record { regs = s.regs; slots = upd s.slots k v }
+
+abbrev pub omap : (ℕ → ℕ) → Option ℕ → Option ℕ
+omap f none = none
+omap f (some v) = some (f v)
+
+abbrev pub obind2 : Option ℕ → Option ℕ → (ℕ → ℕ → ℕ) → Option ℕ
+obind2 none b f = none
+obind2 (some a) none f = none
+obind2 (some a) (some b) f = some (f a b)
+
+abbrev pub binv : BinOp → Ty → ℕ → ℕ → ℕ
+binv wadd t x y = wrap t (x + y)
+binv wsub t x y = wrap t (x + 2 ^ bitsOf t - y)
+binv wmul t x y = wrap t (x * y)
+
+abbrev pub cmpv : CmpOp → ℕ → ℕ → ℕ
+cmpv eq x y = b2n (eqB x y)
+cmpv ne x y = b2n (not (eqB x y))
+cmpv ltu x y = b2n (ltB x y)
+cmpv leu x y = b2n (leB x y)
+
+abbrev pub evalOp : St → Op → Option ℕ
+evalOp s (reg n) = s.regs n
+evalOp s (const t v) = some (wrap t v)
+
+abbrev pub evalRV : St → RV → Option ℕ
+evalRV s (opd o) = evalOp s o
+evalRV s (load t k) = s.slots k
+evalRV s (bin op t a b) = obind2 (evalOp s a) (evalOp s b) (binv op t)
+evalRV s (cmp op t a b) = obind2 (evalOp s a) (evalOp s b) (cmpv op)
+
+-- How a statement list ends: normally with the next state, or by `return`, `break`, `continue`, a trap, or stuck (a form,
+-- an unset register or slot, or the fuel, that the semantics does not answer).
+pub data Flow : Type 0 where
+  next : St → Flow
+  ret : ℕ → Flow
+  brk : St → Flow
+  cont : St → Flow
+  trap : Flow
+  stuck : Flow
+
+abbrev pub withVal : Option ℕ → (ℕ → Flow) → Flow
+withVal none k = stuck
+withVal (some v) k = k v
+
+-- Run the rest only if the first part ended normally.
+abbrev pub andThen : Flow → (St → Flow) → Flow
+andThen (next s) k = k s
+andThen (ret v) k = ret v
+andThen (brk s) k = brk s
+andThen (cont s) k = cont s
+andThen trap k = trap
+andThen stuck k = stuck
+
+-- A loop body ended: `break` leaves the loop, normal end and `continue` run the step and go round.
+abbrev pub afterBody : Flow → (St → Flow) → (St → Flow) → Flow
+afterBody (next s) go out = go s
+afterBody (cont s) go out = go s
+afterBody (brk s) go out = out s
+afterBody (ret v) go out = ret v
+afterBody trap go out = trap
+afterBody stuck go out = stuck
+
+-- Two statement lists in a row.
+unfoldable pub app : Prog → Prog → Prog
+app pnil q = q
+app (pseq st p) q = pseq st (app p q)
+
+-- `exec fuel s p`: run the statements of `p` from `s`. A branch runs both arms, each followed by the rest of the list, and picks one by the
+-- condition (the same run as picking first), so that a run at a condition that is not yet a number still computes, to a
+-- `cond` tree, which is what a proof about a function with a branch starts from. Each statement takes one unit of fuel, and the statements after a
+-- branch or a loop continue with what is left of the fuel before it, so the fuel bounds the depth of the run, not its length.
+unfoldable pub exec : ℕ → St → Prog → Flow
+exec zero s p = stuck
+exec (suc k) s pnil = next s
+exec (suc k) s (pseq (letS r t rv) rest) = withVal (evalRV s rv) (λ v. exec k (setReg s r v) rest)
+exec (suc k) s (pseq (setS r o) rest) = withVal (evalOp s o) (λ v. exec k (setReg s r v) rest)
+exec (suc k) s (pseq (storeS t sl o) rest) = withVal (evalOp s o) (λ v. exec k (setSlot s sl v) rest)
+exec (suc k) s (pseq (ifS c t e) rest) =
+  withVal (evalOp s c) (λ v. cond (not (eqB v 0)) (exec k s (app t rest)) (exec k s (app e rest)))
+exec (suc k) s (pseq (loopS id body stp) rest) =
+  afterBody (exec k s body)
+    (λ s'. andThen (exec k s' stp) (λ s''. exec k s'' (pseq (loopS id body stp) rest)))
+    (λ s'. exec k s' rest)
+exec (suc k) s (pseq brkS rest) = brk s
+exec (suc k) s (pseq contS rest) = cont s
+exec (suc k) s (pseq (retS o) rest) = withVal (evalOp s o) ret
+exec (suc k) s (pseq trapS rest) = trap
+
+-- A whole run: the arguments go to registers 0, 1, ... (reduced to their types), and the function's return is its value.
+pub data Result : Type 0 where
+  value : ℕ → Result
+  trapped : Result
+  gaveUp : Result
+
+abbrev pub initRegs : ℕ → List Ty → List ℕ → ℕ → Option ℕ
+initRegs i [] args = λ j. none
+initRegs i (t ∷ ts) [] = λ j. none
+initRegs i (t ∷ ts) (a ∷ rs) = upd (initRegs (suc i) ts rs) i (wrap t a)
+
+abbrev pub finish : Flow → Result
+finish (ret v) = value v
+finish trap = trapped
+finish (next s) = gaveUp
+finish (brk s) = gaveUp
+finish (cont s) = gaveUp
+finish stuck = gaveUp
+
+abbrev pub run : ℕ → Func → List ℕ → Result
+run fuel f args =
+  finish (exec fuel (record { regs = initRegs 0 f.params args; slots = λ j. none }) f.body)
+
+-- What a proof about a run needs of `Result`: the value of a returning run, and that a run that gave up or trapped returns none.
+abbrev pub valOf : Result → ℕ
+valOf (value v) = v
+valOf trapped = 0
+valOf gaveUp = 0
+
+abbrev code : Result → Type 0
+code (value v) = Unit {0}
+code trapped = ⊥
+code gaveUp = ⊥
+
+pub gaveUp≢value : (r : ℕ) → gaveUp ≡ value r → ⊥
+gaveUp≢value r e = subst code (sym e) tt
+
+pub trapped≢value : (r : ℕ) → trapped ≡ value r → ⊥
+trapped≢value r e = subst code (sym e) tt

@@ -2,7 +2,9 @@
 # backend"), so any C compiler builds a lowered program: the host's cc, a cross gcc for 32-bit Arm (armhf Linux), or
 # arm-none-eabi-gcc for a Cortex-M such as the Wio Terminal's ATSAMD51 (QBE has no 32-bit Arm target).
 #
-# Usage: scripts/mrb.rb scripts/pathb-c-emit.rb [FILE.ir | -]       C on stdout (reads stdin for '-' or no argument)
+# Usage: scripts/mrb.rb scripts/pathb-c-emit.rb [--presym=HEADER] [FILE.ir | -]
+# C on stdout (reads stdin for '-' or no argument). --presym: also define nfcx_presym_names, the table of HEADER
+# (gen_presym.rb's) for a program built with -DNFCX_PRESYM_EXTERN, its names in the symbol blob not stored again.
 #
 # Exit status:
 #   0  the C was written
@@ -196,7 +198,8 @@ end
 # ------------------------------------------------------------------ the emitter
 
 class CEmit
-  def initialize
+  def initialize(presym = nil)
+    @presym = presym
     @out = []
     @long_bytes = nil
     @ptr_bytes = nil
@@ -361,7 +364,15 @@ class CEmit
       next unless @data_used[g[1].to_s] && (address_table?(g) || record?(g))
       g[6][1, g[6].length - 1].each { |it| @data_used[it[3].name] = true if it[0] == "addr" }
     end
-    datas.each { |d| o << emit_data(d) if @data_used[d[1].to_s] }
+    @tails = symblob_tails(datas)
+    @aliases = []
+    datas.each do |d|
+      next unless @data_used[d[1].to_s]
+      text = emit_data(d)
+      o << text if text
+    end
+    o.concat(tail_aliases(@aliases))
+    o.concat(presym_table) if @presym
     globals.each { |g| o << emit_global(g) if @data_used[g[1].to_s] }
     o << ""
     fns.each { |f| o << prototype(f[1].to_s) + ";" }
@@ -370,10 +381,49 @@ class CEmit
     o.join("\n") + "\n"
   end
 
+  # nfcx_presym_names (mruby_compat's table, gen_presym.rb) with each name that the symbol blob holds, whole or as the
+  # tail of another, pointing into it.
+  def presym_table
+    body = @presym[/nfcx_presym_names\[[^\]]*\] = \{\n(.*?)\n\};/m, 1] or raise BadIR, "--presym: no nfcx_presym_names table"
+    blob = @data["mrbbc_symblob"]
+    rows = body.scan(/^\s*(NULL|"(?:[^"\\]|\\.)*"),/).map do |(lit)|
+      # (a name with an escape in its literal is left a literal)
+      at = lit != "NULL" && !lit.include?("\\") && @tails[lit[1, lit.length - 2].b + "\0"]
+      "  " + (at ? "#{blob} + #{at}" : lit) + ","
+    end
+    ["const char *const nfcx_presym_names[#{rows.size}] = {", *rows, "};"]
+  end
+
   def c_comment(s)
     out = ""
     s.each_byte { |c| out << ((c >= 32 && c < 127 && c != 42 && c != 47) ? c.chr : "_") }
     out
+  end
+
+  # The symbol table's blob (mrbbc_symblob, mrbbc_lower --sym-ids) as each string it ends with => its offset there, so a
+  # literal of one of its names is an address in it and not a second copy.
+  def symblob_tails(datas)
+    d = datas.find { |f| f[1].to_s == "mrbbc_symblob" }
+    tails = {}
+    return tails unless d && @data_used[d[1].to_s]
+    pos = 0
+    d[3][1].bytes.pack("C*").each_line("\0") do |name|
+      (0...name.bytesize).each { |k| tails[name.byteslice(k, name.bytesize - k)] ||= pos + k }
+      pos += name.bytesize
+    end
+    tails
+  end
+
+  # A name in the blob as a symbol of its own: as a plain `blob + offset` the compiler adds each offset to the blob's
+  # address in code, which is larger than loading the name's own address. Without ELF's `.set` it is the sum.
+  def tail_aliases(aliases)
+    return [] if aliases.empty?
+    blob = @data["mrbbc_symblob"]
+    ["#if defined(__ELF__) && defined(__GNUC__)",
+     *aliases.map { |n, at| "extern __attribute__((visibility(\"hidden\"))) const char #{n}[]; __asm__(\".set #{n}, #{blob} + #{at}\");" },
+     "#else",
+     *aliases.map { |n, at| "#define #{n} (#{blob} + #{at})" },
+     "#endif"]
   end
 
   def emit_data(d)
@@ -408,6 +458,10 @@ class CEmit
       end
     end
     lit << cur + "\"" if count > 0 || lit.empty?
+    if bytes[-1] == 0 && bytes.count(0) == 1 && d[1].to_s != "mrbbc_symblob" && (at = @tails[bytes.pack("C*")])
+      @aliases << [@data[d[1].to_s], at]
+      return nil
+    end
     # A NUL-terminated item with no other NUL is a string literal: the compiler and the linker merge equal ones, and one
     # that ends another, across the module and the program's other objects.
     if bytes[-1] == 0 && bytes.count(0) == 1
@@ -416,7 +470,9 @@ class CEmit
     end
     # the array's last byte is the compiler's own NUL when the literal leaves its trailing \000 out
     lit[-1] = lit[-1].sub(/\\000"\z/, "\"") if bytes[-1] == 0
-    "static const char #{@data[d[1].to_s]}[#{n}] = #{lit.join("\n  ")};"
+    # (the symbol blob is named in tail_aliases' assembly; its section keeps the data item's name, which the Wio places by)
+    label = d[1].to_s == "mrbbc_symblob" ? " __attribute__((used))" : ""
+    "static const char #{@data[d[1].to_s]}[#{n}]#{label} = #{lit.join("\n  ")};"
   end
 
   # A static global of the module that starts zeroed (the lowering's inline-cache cells):
@@ -1134,13 +1190,16 @@ def read_text(path)
 end
 
 def main(argv)
+  presym = argv.find { |a| a.start_with?("--presym=") }
+  argv -= [presym]
+  presym &&= read_text(presym.delete_prefix("--presym="))
   if argv.length > 1
-    $stderr.write("usage: pathb-c-emit.rb [FILE.ir | -]\n")
+    $stderr.write("usage: pathb-c-emit.rb [--presym=HEADER] [FILE.ir | -]\n")
     return 1
   end
   src = (argv.empty? || argv[0] == "-") ? $stdin.read : read_text(argv[0])
   begin
-    out = CEmit.new.emit_module(parse_forms(tokenize(src)))
+    out = CEmit.new(presym).emit_module(parse_forms(tokenize(src)))
   rescue Refused => e
     $stderr.write("refused: #{e.message}\n")
     return 3

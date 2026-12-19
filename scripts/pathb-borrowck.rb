@@ -235,6 +235,21 @@ class BorrowLayouts
     marked_offsets(ty, @external_marks)
   end
 
+  # The byte offsets of a value of TY that hold the captured this of a lambda (the field "<this>" of a closure layout).
+  def this_offsets(ty)
+    return [] if @held_marks.nil? || @held_marks.empty?
+    desc = begin
+      field_type(ty, [])
+    rescue @bad, @refused
+      nil
+    end
+    return [] unless desc
+    desc[:objects].flat_map do |o, k|
+      next [] unless @raw[k] && @held_marks[k]
+      @raw[k].drop(4).select { |fl| head(fl) == 'field' && fl[1].to_s == '<this>' }.map { |fl| o + number(fl[2]) }
+    end.uniq.sort
+  end
+
   # The byte offsets of a value of TY that hold a reference member, at any depth.
   def held_offsets(ty)
     marked_offsets(ty, @held_marks)
@@ -831,6 +846,9 @@ class BorrowCallEffects
     taken = (alias_result || []) + into.map { |t| t[:source] }
     taken.each_with_index do |s, i|
       taken.drop(i + 1).each do |t|
+        # The same shared range named twice (std::minmax's two members are each either argument): two shared loans of one range coexist.
+        # Other overlaps stay refused (a result that may point at offset 0 or at offset 4 of one object).
+        next if s[:kind] == 'shared' && t[:kind] == 'shared' && !s[:owned] && !t[:owned] && s[:arg] == t[:arg] && s[:offset] == t[:offset] && s[:width] == t[:width]
         if s[:arg] == t[:arg] && s[:offset] < t[:offset] + t[:width] && t[:offset] < s[:offset] + s[:width]
           raise refused, 'returned alias sources overlap'
         end
@@ -1069,6 +1087,796 @@ RETURNS_DESTINATION = %w[memcpy memmove memset].freeze
 # the driver. Reading one is not a hidden effect, so a closed summary may read it through a call argument that names it.
 BORROW_RODATA = {}
 
+# Which functions may free or destroy an object, for the frames that hold a closure over this (LocalLifetime#this_closure_frame?): a callee
+# could delete the object the closure refers to, which no loan states. A call of such a frame is refused unless it is provably free-free.
+#
+# A first-party function may free when its body calls `free`, `operator delete`, a deleting destructor or `realloc`, makes an indirect call,
+# or calls a function that may (propagated over the call graph of the module, so go -> mid -> die is found). A call of a library function
+# (a (system) function, or a declaration without a body) is DENIED BY DEFAULT and allowed only when
+#   - its mangled name parses and every type it spells is plain (MayFree.plain_name?, const members included): builtin scalars (not void as
+#     an argument or pointee), and the standard containers, strings, pair, tuple, unique_ptr<T, default_delete<T>>, iterators and functors
+#     of the TYPE_OK list over plain types, judged by the std/__gnu_cxx nesting prefix and never by a bare identifier; no program class
+#     (a base class included), no function type, shared_ptr, weak_ptr, function, optional, variant, any or bind, or
+#   - it constructs a std::function out of library names only, or is a C function (not freeing).
+# A closure type in the call's name or arguments is replaced by its call operators, which join the call graph: the call frees when an
+# operator may (an algorithm's lambda that deletes), and a closure whose operators are not found refuses the call. A std::function call
+# may reach any closure type that the module makes a std::function of, or an unknown callable (a function pointer, bind); a std::function
+# copy, assignment, reset or destructor destroys such a closure, so it may free when the destructor of one may.
+module MayFree
+  # The identifiers that a library instantiation may spell (as a class, a template or a nested name, always inside std or __gnu_cxx: see
+  # plain_name?). Not on it: function, shared_ptr, weak_ptr, optional, variant, any, bind, reference_wrapper, and everything the program names.
+  TYPE_OK = %w[vector basic_string char_traits allocator allocator_traits map set multimap multiset unordered_map unordered_set
+               unordered_multimap unordered_multiset list deque forward_list stack queue priority_queue pair tuple array less greater
+               equal_to not_equal_to less_equal greater_equal hash plus minus multiplies divides modulus negate logical_and logical_or
+               logical_not default_delete unique_ptr reverse_iterator move_iterator basic_string_view
+               iterator_traits integral_constant remove_reference enable_if _MakeUniq __detail __single_object
+               __cxx11              
+                           _Vector_base _Rb_tree
+               _Rb_tree_iterator _Rb_tree_const_iterator _List_iterator _List_const_iterator _Deque_iterator _Hashtable
+               difference_type value_type iterator const_iterator size_type reference const_reference pointer const_pointer type
+               key_type mapped_type].freeze
+  # The identifiers of __gnu_cxx that standard calls spell (a program may declare its own `__gnu_cxx::hash`: only these are the library's).
+  GNU_OK = %w[__normal_iterator __ops _Iter_less_iter _Val_less_iter _Iter_less_val _Iter_equal_to_iter _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate __aligned_membuf __alloc_traits new_allocator __numeric_traits_integer __numeric_traits].each_with_object({}) { |t, h| h[t] = true }.freeze
+  TYPE_OK_SET = TYPE_OK.each_with_object({}) { |t, h| h[t] = true }.freeze
+  # Names allowed in an enable_if condition (an expression in a template argument).
+  EXPR_OK = (%w[std is_array is_same is_arithmetic is_integral is_constructible is_convertible is_copy_constructible is_move_constructible
+                is_nothrow_move_constructible is_trivially_copyable is_enum is_pointer value __and_ __or_ __not_ remove_cv decay
+                _Require __is_swappable __is_nothrow_swappable is_move_assignable is_nothrow_move_assignable] + TYPE_OK).each_with_object({}) { |t, h| h[t] = true }.freeze
+  HANDLER_OK = %w[_Function_handler _Base_manager _Function_base _Any_data _Manager_operation function integral_constant].each_with_object({}) { |t, h| h[t] = true }.freeze
+  C_OK = (%w[memcpy memmove memset memcmp memchr strlen strcmp strncmp strcpy strncpy strcat strncat strchr strrchr strstr strspn strcspn
+              strpbrk abs labs llabs isalnum isalpha isdigit isspace isupper islower isxdigit ispunct isprint toupper tolower
+              __errno_location sin cos tan asin acos atan atan2 sinh cosh tanh exp exp2 log log2 log10 pow sqrt cbrt fabs floor ceil
+              round trunc fmod hypot] +
+           %w[sin cos tan asin acos atan atan2 exp exp2 log log2 log10 pow sqrt cbrt fabs floor ceil round trunc fmod hypot].map { |f| f + 'f' })
+          .each_with_object({}) { |t, h| h[t] = true }.freeze
+  # What a standard call may do without calling operator new or delete (the program may replace them) or program code. It is a property of the
+  # function, its class and the types it spells, never of the name alone: `operator[]` inserts into a map, `fill` over strings reallocates,
+  # `default_delete::operator()` deletes.
+  SEQ_CLASSES = %w[vector array basic_string basic_string_view deque].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # Members that only read or return a reference, on any plain class.
+  ACCESS_ANY = %w[size empty begin end cbegin cend rbegin rend crbegin crend front back data c_str find count contains length
+                  capacity max_size lower_bound upper_bound equal_range key_comp value_comp get].each_with_object({}) { |t, h| h[t] = true }.freeze
+  CMP_OPS = %w[eq ne lt gt le ge].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # Free algorithms that only read (they call the comparison or predicate, which is a plain operator or a closure of the call graph).
+  READER_ALGOS = %w[find find_if find_if_not count count_if for_each any_of all_of none_of min_element max_element max min equal mismatch
+                    lexicographical_compare adjacent_find find_first_of binary_search lower_bound upper_bound is_sorted terminate].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # Free algorithms that copy or move elements: allowed only over trivially copyable scalars (a string element reallocates on assignment).
+  MUTATOR_ALGOS = %w[sort reverse fill fill_n copy copy_n iota accumulate swap_ranges clamp].each_with_object({}) { |t, h| h[t] = true }.freeze
+  SCALAR_OK = %w[__gnu_cxx __normal_iterator vector allocator reverse_iterator move_iterator array pair less greater equal_to __ops
+                 _Iter_less_iter _Val_less_iter _Iter_less_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter iterator_traits difference_type
+                 value_type type enable_if remove_reference].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # Classes whose every member is non-allocating: the iterators, and the comparison and hash functors.
+  ARITH_CLASSES = %w[plus minus multiplies divides modulus negate logical_and logical_or logical_not].each_with_object({}) { |t, h| h[t] = true }.freeze
+  ITER_CLASSES = %w[__normal_iterator reverse_iterator move_iterator _Rb_tree_iterator _Rb_tree_const_iterator _List_iterator
+                    _List_const_iterator _Deque_iterator].each_with_object({}) { |t, h| h[t] = true }.freeze
+  FUNCTOR_CLASSES = %w[less greater equal_to not_equal_to less_equal greater_equal hash _Iter_less_iter _Val_less_iter _Iter_less_val
+                       _Iter_equal_to_iter _Iter_equal_to_val _Iter_comp_iter _Iter_comp_val _Val_comp_iter _Iter_pred _Iter_negate
+                       ].each_with_object({}) { |t, h| h[t] = true }.freeze
+  EH_NAMES = %w[__cxa_allocate_exception __cxa_throw __cxa_rethrow __cxa_begin_catch __cxa_end_catch __cxa_free_exception __throw __rethrow
+                __throw_setup __throw_setup_dtor __throw_setup_ptr __destroy_exception_object __exception_caught _setjmp __cxa_call_unexpected
+                __cxa_get_exception_ptr __cxa_current_exception_type].each_with_object({}) { |t, h| h[t] = true }.freeze
+  # The standard templates that hold elements: a vector, string or any named class inside one of them (or a back-reference, which may name
+  # one) is not a scalar element.
+  OWNER_SET = %w[vector array pair tuple allocator].each_with_object({}) { |t, h| h[t] = true }.freeze
+  ELEM_OK = %w[pair array allocator].each_with_object({}) { |t, h| h[t] = true }.freeze
+  FUNCTOR_IDS = %w[less greater equal_to not_equal_to less_equal greater_equal hash plus minus multiplies divides modulus negate logical_and logical_or logical_not].each_with_object({}) { |t, h| h[t] = true }.freeze
+  KEYED = %w[map set multimap multiset unordered_map unordered_set unordered_multimap unordered_multiset].each_with_object({}) { |t, h| h[t] = true }.freeze
+  BUILTIN = 'bcahstijlmxynofdegw'
+  OPS = %w[nw na dl da ps ng ad de co pl mi ml dv rm an or eo aS pL mI mL dV rM aN oR eO ls rs lS rS eq ne lt gt le ge ss nt aa oo pp mm cm pm pt cl ix qu].freeze
+
+  class NameDeny < StandardError; end
+
+  @may = {}
+  @known = {}
+  @closure_names = {}
+  @lib_closures = {}
+  @functor_ok = {}
+  @closure_plain = {}
+  @closure_refs = {}
+  @closure_layout = {}
+  @weak_attr = {}
+
+  # The identifiers of a mangled name (the length-prefixed names); substitutions, literals and constructor/destructor markers are skipped.
+  def self.tokens(name)
+    out = []
+    i = 0
+    while i < name.length
+      if (m = name[i..].match(/\A(?:[ST][0-9A-Z]*_|L[a-z]n?[0-9]+E|[CD][0-5](?=[EI]))/))
+        i += m[0].length
+      elsif name[i] =~ /[1-9]/
+        j = i
+        j += 1 while j < name.length && name[j] =~ /[0-9]/
+        n = name[i...j].to_i
+        t = name[j, n]
+        out << t if t && t.length >= 1 && t =~ /\A[A-Za-z_]\w*\z/
+        i = j + n
+      else
+        i += 1
+      end
+    end
+    out
+  end
+
+  def self.name_frees?(n)
+    n == 'free' || n == 'realloc' || n =~ /\A_Zd[la]Pv/ ? true : false
+  end
+
+  def self.deny
+    raise NameDeny, 'name'
+  end
+
+  def self.pk(k = 0)
+    @s[@i + k]
+  end
+
+  def self.read_id
+    id = read_id_raw
+    @ids << id
+    @nonscalar = true if @owners.length > 0 && OWNER_SET[@owners.last] && !ELEM_OK[id]
+    id
+  end
+
+  # The arguments of the template ID: its owner is ID while they are parsed.
+  def self.parse_args_of(id, allow_v = false)
+    @owners.push(id)
+    r = parse_args(allow_v)
+    inner = @arg0[@owners.length]
+    @owners.pop
+    # A comparison or hash functor over a class is refused: over a type other than the container's key its calls build temporaries (less<std::string> over
+    # const char* keys) through operator new, outside the call graph, and the real mangled spelling of the container's own string key (back-references
+    # into a substitution table this parser does not keep) cannot be compared safely.
+    if FUNCTOR_IDS[id]
+      enc = @owners.last
+      key = KEYED[enc] ? @arg0[@owners.length] : nil
+      ok = inner.nil? || inner =~ /\A[PKrV]*[bcahstijlmxynofdegwv]\z/
+      @bad_functor = true unless ok
+    end
+    r
+  end
+
+  def self.read_id_raw
+    deny unless pk && pk =~ /[1-9]/
+    j = @i
+    j += 1 while @s[j] && @s[j] =~ /[0-9]/
+    n = @s[@i...j].to_i
+    id = @s[j, n]
+    deny unless id && id.length == n && id =~ /\A[A-Za-z_][A-Za-z0-9_]*\z/
+    @i = j + n
+    id
+  end
+
+  # A substitution at the cursor: [:back, :std or :abbr], consumed; nil when it is not one.
+  def self.read_subst
+    return nil unless pk == 'S'
+    c = pk(1)
+    if c == 't'
+      @i += 2
+      return :std
+    end
+    if c && 'abs'.include?(c) # allocator, basic_string, string: not the stream abbreviations (Si, So, Sd)
+      @i += 2
+      return :abbr
+    end
+    j = @i + 1
+    j += 1 while @s[j] && @s[j] =~ /[0-9A-Z]/
+    if @s[j] == '_'
+      @i = j + 1
+      return :back
+    end
+    nil
+  end
+
+  def self.parse_literal
+    deny unless pk == 'L'
+    @i += 1
+    deny unless pk && BUILTIN.include?(pk)
+    @i += 1
+    @i += 1 if pk == 'n'
+    deny unless pk && pk =~ /[0-9]/
+    @i += 1 while pk && pk =~ /[0-9]/
+    deny unless pk == 'E'
+    @i += 1
+  end
+
+  def self.parse_template_param
+    deny unless pk == 'T'
+    j = @i + 1
+    j += 1 while @s[j] && @s[j] =~ /[0-9]/
+    deny unless @s[j] == '_'
+    @i = j + 1
+  end
+
+  def self.parse_expr
+    loop do
+      c = pk
+      deny unless c
+      if c == 'E'
+        @i += 1
+        return
+      elsif c =~ /[1-9]/
+        deny unless EXPR_OK[read_id]
+      elsif c == 'N'
+        @i += 1
+        parse_expr
+      elsif c == 'I'
+        parse_args
+      elsif c == 'L'
+        parse_literal
+      elsif c == 'T'
+        parse_template_param
+      elsif c == 'S'
+        deny unless read_subst
+      elsif c =~ /[a-z]/ && pk(1) && pk(1) =~ /[a-zA-Z]/
+        @i += 2
+      else
+        deny
+      end
+    end
+  end
+
+  # ALLOW_V: a void argument (the SFINAE parameter of a function template) is allowed; the result says whether there was one.
+  def self.parse_args(allow_v = false)
+    deny unless pk == 'I'
+    @i += 1
+    saw = false
+    idx = 0
+    depth = @owners.length
+    loop do
+      c = pk
+      deny unless c
+      if c == 'E'
+        @i += 1
+        return saw
+      elsif c == 'v' && allow_v
+        saw = true
+        @i += 1
+      elsif c == 'L'
+        parse_literal
+      elsif c == 'X'
+        @i += 1
+        parse_expr
+      elsif c == 'J'
+        @i += 1
+        loop do
+          deny unless pk
+          if pk == 'E'
+            @i += 1
+            break
+          end
+          parse_type(false)
+        end
+      else
+        t0 = @i
+        parse_type(false)
+        @arg0[depth] = @s[t0...@i] if idx == 0
+      end
+      idx += 1
+    end
+  end
+
+  # A (possibly nested) name. FN: the function's own name, whose last component is not a type, so it is not on the list.
+  def self.parse_name(fn)
+    c = pk
+    @fname = @fclass = nil if fn
+    if c == 'N'
+      @i += 1
+      @i += 1 while pk && 'rVK'.include?(pk)
+      @i += 1 if pk && 'RO'.include?(pk)
+      first = true
+      std = false
+      gnu = false
+      via_back = false
+      loop do
+        c = pk
+        deny unless c
+        if c == 'E'
+          @i += 1
+          return
+        elsif c == 'I'
+          deny if first
+          deny if parse_args(fn) && !(fn && pk == 'E')
+        elsif c == 'S'
+          k = read_subst
+          deny unless k
+          std = true
+          via_back = true if k == :back && first
+        elsif c =~ /[1-9]/
+          id = read_id
+          if !std
+            deny unless first && id == '__gnu_cxx'
+            std = true
+            gnu = true
+            @saw_gnu = true
+          else
+            nxt = pk
+            sawv = false
+            if nxt == 'I'
+              sawv = parse_args_of(id, fn)
+              nxt = pk
+            end
+            deny if sawv && !(fn && nxt == 'E')
+            # Inside __gnu_cxx only the identifiers the library defines there (a program class in that namespace is not library code).
+            deny unless (fn && nxt == 'E') || ((gnu || (via_back && @saw_gnu)) ? GNU_OK[id] : TYPE_OK_SET[id])
+            if fn
+              if nxt == 'E'
+                @fname = id
+              else
+                @fclass = id
+              end
+            end
+          end
+        elsif (c == 'C' || c == 'D') && pk(1) && pk(1) =~ /[0-5]/
+          deny unless std
+          @fname = 'ctor/dtor' if fn
+          @i += 2
+        elsif OPS.include?(@s[@i, 2])
+          deny unless std
+          @fname = @s[@i, 2] if fn
+          @i += 2
+        else
+          deny
+        end
+        first = false
+      end
+    elsif c == 'S'
+      k = read_subst
+      deny unless k
+      @nonscalar = true if @owners.length > 0 && OWNER_SET[@owners.last] && (k == :back || (k == :abbr && @s[@i - 1] != 'a'))
+      if k == :std
+        if pk =~ /[1-9]/
+          id = read_id
+          deny unless fn || TYPE_OK_SET[id]
+          @fname = id if fn
+          if pk == 'I'
+            parse_args_of(id)
+            return
+          end
+        elsif OPS.include?(@s[@i, 2])
+          @fname = @s[@i, 2] if fn
+          @i += 2
+        else
+          deny
+        end
+      end
+      parse_args_of(k == :abbr && @s[@i - 1] == 'a' ? 'allocator' : 'vector') if pk == 'I'
+    else
+      deny
+    end
+  end
+
+  def self.parse_type(top)
+    ptr = false
+    while pk && 'rVKPRO'.include?(pk)
+      ptr = true if 'PRO'.include?(pk)
+      @i += 1
+    end
+    c = pk
+    deny unless c
+    if BUILTIN.include?(c)
+      @i += 1
+    elsif c == 'v'
+      deny if !top || ptr
+      @i += 1
+    elsif c == 'T'
+      parse_template_param
+      parse_args if pk == 'I'
+    elsif c == 'D'
+      deny unless pk(1) == 'p'
+      @i += 2
+      parse_type(false)
+    elsif c == 'S' || c == 'N'
+      parse_name(false)
+    else
+      deny
+    end
+  end
+
+  # Whether every type that a library instantiation spells is plain: a builtin scalar (not void as an argument or pointee), a standard
+  # container, string, pair, tuple, unique_ptr<T, default_delete<T>>, iterator or functor on TYPE_OK of plain types, and nothing else. The
+  # identifiers are judged by where they live (the std or __gnu_cxx nesting prefix), never by their bare spelling, so a program's class
+  # named like a library one is refused; function types, shared_ptr, weak_ptr, function, optional, variant, any, bind and every name
+  # that is not on the list are refused, and so is a name that does not parse. A back-reference (S_, S0_) names what was spelled earlier
+  # in the same name, which was checked there.
+  def self.plain_name?(name)
+    @s = name
+    @i = 0
+    @ids = []
+    @owners = []
+    @arg0 = {}
+    @saw_gnu = false
+    @bad_functor = false
+    @nonscalar = false
+    @fname = @fclass = nil
+    deny unless name.start_with?('_Z')
+    @i = 2
+    parse_name(true)
+    parse_type(true) while @i < @s.length
+    return false if @bad_functor
+    nonalloc?
+  rescue NameDeny
+    false
+  end
+
+  # The function itself neither allocates nor frees: a listed member or algorithm, an operator that only reads or moves an iterator, or a
+  # member of an iterator or functor class.
+  def self.nonalloc?
+    c = @fclass
+    f = @fname
+    return true if c && ITER_CLASSES[c]
+    return true if c && FUNCTOR_CLASSES[c] && (f == 'cl' || f == 'ctor/dtor' || CMP_OPS[f])
+    return true if c && ARITH_CLASSES[c] && (f == 'cl' || f == 'ctor/dtor') && scalar_only?(f) # plus<string> returns a new string
+    return false if f.nil?
+    return true if CMP_OPS[f]
+    if c.nil?
+      return true if READER_ALGOS[f]
+      return MUTATOR_ALGOS[f] && scalar_only?(f) ? true : false
+    end
+    return true if f == 'ix' && SEQ_CLASSES[c]
+    return true if (f == 'de' || f == 'pt') && c == 'unique_ptr'
+    ACCESS_ANY[f] ? true : false
+  end
+
+  # Every type that the name spells besides the function's own is a scalar, or a vector, array, pair or iterator of scalars (one vector at most:
+  # a vector of vectors copies by allocating).
+  def self.scalar_only?(fname)
+    ids = @ids.reject { |t| t == fname }
+    !@nonscalar && ids.all? { |t| SCALAR_OK[t] }
+  end
+
+  # Whether every identifier of a std::function instantiation (its handler, manager or constructor, after the closure types were cut out)
+  # is a library one: no functor class of the program.
+  def self.function_ids_ok?(rest)
+    tokens(rest).all? { |t| TYPE_OK_SET[t] || HANDLER_OK[t] || (@functor_ok && @functor_ok[t]) || t.start_with?('_M_') || t.start_with?('_S_') }
+  end
+
+  # [deny, [call operators and pseudo functions the call reaches]] for a call of a function the module has no body of (or a library one).
+  def self.library(n, args = nil)
+    return [true, []] if name_frees?(n)
+    unless n.start_with?('_Z')
+      # A C function: only the callback-free ones (no stdio on a FILE that may be a fopencookie stream, no signal, atexit, qsort, longjmp).
+      return [!C_OK[n], []]
+    end
+    return [true, []] if n =~ /\A_Zn[wa]/ # operator new: the program may replace it
+    # The casts run no code. The three-argument std::move(first, last, out) is an algorithm (it move-assigns elements): only the cast signature matches.
+    return [false, []] if (n =~ /\A_ZSt4moveI.*EONSt16remove_reference/ && n !~ /ET0_T_/) || n =~ /\A_ZSt7forwardI.*EOT_R/ || n =~ /\A_ZSt9addressofI.*EPT_R/
+    deps = []
+    used = []
+    s = n
+    @closure_names.each do |c, ops|
+      t = c[2..]
+      next unless s.include?(t)
+      s = s.gsub(t, '')
+      deps.concat(ops)
+      used << c
+    end
+    ((args ? closures_in(args) : []) + (@lib_closures[n] || [])).uniq.each do |c|
+      deps.concat(@closure_names[c] || [])
+      used << c
+    end
+    if s.include?('Ul')
+      # A closure type written with substitutions that differ from its own name: it is the closure of an argument (closures_in), and its
+      # text is cut out (Z <encoding> E Ul <parameters> E [number] _).
+      bad = false
+      cut = s.gsub(/(?<=[IE])Z[A-Za-z0-9_]*?Ul[A-Za-z0-9_]*?E[0-9]*_/) do |m|
+        bad = true if m[1..].include?('Z') || m.scan('Ul').length != 1 # a local class or a nested closure inside the cut
+        ''
+      end
+      return [true, deps] if bad || cut.include?('Ul') || deps.empty?
+      s = cut
+    end
+    if s =~ /\A_ZNK?St8functionI|\A_ZNSt14_Function_base|\A_ZNSt17_Function_handler/
+      if s =~ /\A_ZNSt8functionI.*EC[12]/ && function_ids_ok?(s) # a new std::function
+        deps << '<stdfn-ctor>'
+        return [false, deps]
+      end
+      return [false, deps] if s =~ /\A_ZNKSt8functionI.*EcvbEv\z/ # operator bool
+      # A call, copy, assignment or destructor of a std::function: its callable may be one that this module never sees (set in another unit), so it is
+      # may-free here; a frame that makes the std::function itself from a visible closure is judged by LocalLifetime#stdfn_frame_guard.
+      return [true, deps]
+    end
+    # The library copies the closure and calls it with elements by value: a closure that holds a non-scalar (a string capture) or takes or
+    # returns one by value allocates in the library, where the program may have replaced operator new.
+    return [true, deps] unless used.uniq.all? { |c| @closure_plain[c] }
+    # A parameter that is a reference to a class is the call's own element type, spelled as a pointee in the name (the iterator), not a type the
+    # element converts to.
+    return [true, deps] unless used.uniq.all? { |c| (@closure_refs[c] || []).all? { |t| s.include?('P' + t) || s.include?('PK' + t) } }
+    # A closure with two class parameters (a two-range algorithm's comparison) is accepted only when both are the same class and the call spells at most one
+    # iterator type: otherwise the second parameter may be matched by the first range's element while the second range converts.
+    return [true, deps] unless used.uniq.all? { |c| r = @closure_refs[c] || []; r.length < 2 || (r.uniq.length == 1 && toplevel_arg_count(s) <= 1) }
+    lib = s.start_with?('_ZSt') || s.start_with?('_ZNSt') || s.start_with?('_ZNKSt') || s.start_with?('_ZN9__gnu_cxx') || s.start_with?('_ZNK9__gnu_cxx')
+    return [false, deps] if lib && plain_name?(s)
+    [true, deps]
+  end
+
+  # The parameters of a closure type (its name `...Ul<parameters>E[n]_`) are scalars, pointers or references: a bare class type is a by-value
+  # parameter that the caller copies (the IR shows only a pointer to the copy).
+  def self.closure_params_plain?(c)
+    r = closure_param_texts(c)
+    !r.nil?
+  end
+
+  # The class types that a closure takes by reference (their mangled text), or nil when a parameter is a class by value. A reference to a class is
+  # plain only when the library call spells the same class as its element (library()): when the types differ the wrapper builds a temporary, which
+  # may allocate or run a converting constructor.
+  def self.closure_param_texts(c)
+    m = c.match(/Ul(.*)E[0-9]*_\z/)
+    return nil unless m
+    str = m[1]
+    @pi = 0
+    texts = []
+    while @pi < str.length
+      @pi += 1 while str[@pi] && 'KVr'.include?(str[@pi])
+      if str[@pi] == 'R' || str[@pi] == 'O'
+        @pi += 1
+        @pi += 1 while str[@pi] && 'KVr'.include?(str[@pi])
+        t0 = @pi
+        return nil unless loose_type(str, true)
+        texts << str[t0...@pi] unless @pi - t0 == 1 && (BUILTIN.include?(str[t0]) || str[t0] == 'v')
+      else
+        return nil unless loose_type(str, false)
+      end
+    end
+    texts
+  end
+
+  # The number of top-level template arguments of a free library function's name (the closure types already cut out): 1 for a single-range algorithm
+  # (sort(first, last, comp)), more for two ranges or a value type (equal, mismatch, lower_bound with a value), where a back-reference may hide that the iterator types
+  # differ. A name that is not that shape counts as many.
+  def self.toplevel_arg_count(s)
+    m = s.match(/\A_ZSt([0-9]+)/)
+    return 99 unless m
+    i = m[0].length + m[1].to_i
+    return 99 unless s[i] == 'I'
+    str = s[(i + 1)..]
+    @pi = 0
+    n = 0
+    while str[@pi] && str[@pi] != 'E'
+      loose_type(str, true)
+      n += 1
+      return 99 if n > 8
+    end
+    n
+  end
+
+  # Skips one type of a parameter list; false when it is a class type by value.
+  def self.loose_type(str, under)
+    @pi += 1 while str[@pi] && 'KVr'.include?(str[@pi])
+    c = str[@pi]
+    return false unless c
+    if 'PRO'.include?(c)
+      @pi += 1
+      return loose_type(str, true)
+    elsif BUILTIN.include?(c) || c == 'v'
+      @pi += 1
+      return true
+    end
+    depth = 0
+    start = @pi
+    loop do
+      c = str[@pi]
+      return false unless c
+      if c =~ /[1-9]/
+        j = @pi
+        j += 1 while str[j] =~ /[0-9]/
+        @pi = j + str[@pi...j].to_i
+      elsif c == 'S' && str[@pi + 1] == 't'
+        @pi += 2
+      elsif c == 'S'
+        j = @pi + 1
+        j += 1 while str[j] && str[j] =~ /[0-9A-Z]/
+        @pi = j + 1
+      elsif c == 'N' || c == 'I'
+        depth += 1
+        @pi += 1
+      elsif c == 'E'
+        depth -= 1
+        @pi += 1
+      else
+        @pi += 1
+      end
+      break if depth <= 0 && !(str[@pi] == 'I')
+    end
+    under
+  end
+
+  def self.closures_in(x, out = [])
+    return out unless x.is_a?(Array)
+    out << x[1].to_s if x[0] == 'struct' && x[1].is_a?(IRStr) && @closure_names.key?(x[1].to_s)
+    x.each { |y| closures_in(y, out) }
+    out
+  end
+
+  def self.walk(x, calls)
+    return unless x.is_a?(Array)
+    if x[0] == 'call'
+      if x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
+        calls << [x[2].name, closures_in(x.drop(3))]
+      elsif x.length >= 3
+        calls << :indirect
+      end
+    elsif x[0] == 'call-borrow' && x.length >= 5 && x[4].is_a?(IRSym)
+      calls << [x[4].name, closures_in(x.drop(5))]
+    end
+    x.each { |y| walk(y, calls) }
+  end
+
+  def self.build(forms, system_names)
+    @may = {}
+    @known = {}
+    @closure_names = {}
+    @lib_closures = {}
+    @closure_plain = {}
+    @closure_refs = {}
+    @weak_attr = {}
+    @closure_layout = {}
+    forms.each { |f| @closure_layout[f[1][1].to_s] = [f[2].to_i, f[3].to_i] if f.is_a?(Array) && f[0] == 'borrow-layout' && f[1].is_a?(Array) && f[1][1].is_a?(IRStr) && f[2].is_a?(String) && f[3].is_a?(String) }
+    fn_forms = {}
+    CLOSURE_OPS.each { |c, ops| @closure_names[c] = ops }
+    graph = {}
+    handler_closures = []
+    handler_unknown = false
+    functors = []
+    forms.each do |f|
+      next unless f.is_a?(Array) && f[0] == 'function' && f[1].is_a?(IRStr)
+      n = bname(f[1])
+      if system_names[n]
+        @lib_closures[n] = closures_in(f.drop(2).select { |y| y.is_a?(Array) && y[0] == 'params' })
+        if n =~ /_Function_handler|_Base_manager/ && n !~ /_Function_handlerIvvE/
+          found = @closure_names.keys.select { |c| n.include?(c[2..]) }
+          handler_closures.concat(found)
+          rest = found.empty? ? n : n.gsub(/#{found.map { |c| Regexp.escape(c[2..]) }.join('|')}/, '')
+          handler_unknown = true if rest.include?('Ul') || rest =~ /PF|_Bind|Mem_fn|MF|MK/
+          # A functor class of the program: its call operators and destructors are the callable's.
+          tokens(rest).each do |t|
+            next if TYPE_OK_SET[t] || HANDLER_OK[t] || t.start_with?('_M_') || t.start_with?('_S_')
+            functors << t
+          end
+        end
+      else
+        fn_forms[n] = f
+        @known[n] = true
+        # An explicit __attribute__((weak)) definition (the marker (weak attr); a COMDAT of an inline or template function is (weak)) is replaced at link time by
+        # a strong definition of another unit, which may free the object: it is may-free whatever its body says.
+        @weak_attr[n] = true if f.any? { |y| y.is_a?(Array) && y.length == 2 && y[0] == 'weak' && y[1] == 'attr' }
+        calls = []
+        walk(f, calls)
+        graph[n] = calls.uniq
+      end
+    end
+    handler_closures.uniq!
+    @closure_names.each do |c, ops|
+      fields = SYSTEM_FIELD_OFFSETS[c] || []
+      ok = fields.all? { |_o, ty| (ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)) || bh(ty) == 'ptr' }
+      ops.each do |o|
+        f = fn_forms[o]
+        ok = false unless f && f[2].is_a?(Array) && f[2][0] == 'ret' && f[3].is_a?(Array) && f[3][0] == 'params'
+        next unless ok
+        t = f[2][1]
+        ok = false unless t == 'void' || (t.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(t)) || bh(t) == 'ptr'
+        ok = false if f[3].any? { |pa| pa.is_a?(Array) && pa[0] == 'sret' }
+      end
+      texts = closure_param_texts(c)
+      ok = false if texts.nil?
+      @closure_plain[c] = ok
+      @closure_refs[c] = texts || []
+    end
+    # The call operators and destructors of the functor classes that a std::function is made of (found by name in the module).
+    functor_ops = []
+    functor_drops = []
+    functor_ctors = []
+    @functor_ok = {}
+    functors.uniq.each do |t|
+      key = "#{t.length}#{t}"
+      ops = @known.keys.select { |g| g.include?(key + 'clE') }
+      handler_unknown = true if ops.empty?
+      functor_ops.concat(ops)
+      @functor_ok[t] = true unless ops.empty?
+      functor_ctors.concat(@known.keys.select { |g| g.include?(key) && g =~ /C[1-5]E/ })
+      functor_drops.concat(@known.keys.select { |g| g.include?(key) && g =~ /D[012]Ev\z/ })
+    end
+    graph['<stdfn-call>'] = handler_closures.flat_map { |c| @closure_names[c].map { |o| [o, []] } } + functor_ops.map { |o| [o, []] }
+    graph['<stdfn-call>'] << :indirect if handler_unknown
+    drops = []
+    graph.each_key { |g| handler_closures.each { |c| drops << g if g.start_with?(c) && g =~ /D[012]Ev\z/ } }
+    graph['<stdfn-drop>'] = (drops + functor_drops).map { |d| [d, []] }
+    graph['<stdfn-drop>'] << :indirect if handler_unknown && false
+    handler_closures.each { |c| functor_ctors.concat(@known.keys.select { |g| g.start_with?(c) && g =~ /C[1-5]E/ }) }
+    graph['<stdfn-ctor>'] = functor_ctors.map { |o| [o, []] }
+    @known['<stdfn-call>'] = @known['<stdfn-drop>'] = @known['<stdfn-ctor>'] = true
+    callers = Hash.new { |h, k| h[k] = [] }
+    work = []
+    graph.each do |n, calls|
+      hit = @weak_attr[n] ? true : false
+      calls.each do |c|
+        if c == :indirect
+          hit = true
+          next
+        end
+        name, closures = c
+        closures.each { |cl| (@closure_names[cl] || []).each { |o| graph.key?(o) ? callers[o] << n : (hit = true) } }
+        if graph.key?(name)
+          callers[name] << n
+          hit = true if name =~ /D0Ev\z/
+        else
+          deny, deps = library(name)
+          hit = true if deny
+          deps.each { |d| graph.key?(d) ? callers[d] << n : (hit = true) }
+        end
+      end
+      if hit
+        @may[n] = true
+        work << n
+      end
+    end
+    until work.empty?
+      c = work.pop
+      callers[c].each do |p|
+        next if @may[p]
+        @may[p] = true
+        work << p
+      end
+    end
+  end
+
+  # Whether a call of N (with the argument forms ARGS) from a frame may free or destroy an object.
+  # Whether the std::function constructor NAME stores its callable in the std::function's own buffer (libstdc++'s _Any_data: at most 16 bytes, alignment
+  # at most 8, trivially copyable): otherwise it allocates with operator new (and the destructor deletes), which the program may have replaced. Every callable of
+  # the name must be a plain closure of this module (a functor class of the program may have a copy constructor or destructor: refused).
+  def self.stdfn_local_storage?(name)
+    s = name
+    found = []
+    @closure_names.each_key do |c|
+      t = c[2..]
+      next unless s.include?(t)
+      s = s.gsub(t, '')
+      found << c
+    end
+    return false if found.empty? || s.include?('Ul')
+    return false unless tokens(s).all? { |t| TYPE_OK_SET[t] || HANDLER_OK[t] || t.start_with?('_M_') || t.start_with?('_S_') }
+    # std::function<R(Args...)>::_M_invoke converts the arguments to the closure's parameter types, and the result to R, inside the library: a class in either
+    # (a temporary string, a converting constructor, a destructor that runs after the call) is program code or an allocation the call graph never sees.
+    return false unless stdfn_sig_plain?(name)
+    found.all? do |c|
+      lay = @closure_layout[c]
+      @closure_plain[c] && lay && lay[0] <= 16 && lay[1] <= 8 && (@closure_refs[c] || []).empty?
+    end
+  end
+
+  # The signature of the std::function named (the F...E of its template argument) has only scalar, pointer and builtin-reference types, result included.
+  def self.stdfn_sig_plain?(name)
+    i = name.index('St8functionIF')
+    return false unless i
+    str = name[(i + 'St8functionIF'.length)..]
+    @pi = 0
+    while str[@pi] && str[@pi] != 'E'
+      @pi += 1 while str[@pi] && 'KVr'.include?(str[@pi])
+      if str[@pi] == 'R' || str[@pi] == 'O'
+        @pi += 1
+        @pi += 1 while str[@pi] && 'KVr'.include?(str[@pi])
+        t0 = @pi
+        return false unless loose_type(str, true)
+        return false unless @pi - t0 == 1 && (BUILTIN.include?(str[t0]) || str[t0] == 'v')
+      else
+        return false unless loose_type(str, false)
+      end
+    end
+    !str[@pi].nil?
+  end
+
+  # Whether the pseudo callee of the std::function calls (or destructors) the module makes may free.
+  def self.pseudo_may?(n)
+    @may[n] || false
+  end
+
+  def self.call?(n, args = nil)
+    # A destructor of a program class run at the end of a scope, or on unwinding, may use the closure or this.
+    return true if @known[n] && n =~ /D[12]Ev\z/ && !n.include?('Ul')
+    return @may[n] || false if @known[n]
+    deny, deps = library(n, args)
+    deny || deps.any? { |d| @may[d] || !@known[d] }
+  end
+end
+
 class LocalLifetime
   attr_reader :errors
   # Set on the check of a function the gate reports (not a candidate summary's verification: a refusal there would end the search).
@@ -1093,6 +1901,7 @@ class LocalLifetime
 
   def initialize(f, infer_loan_ends = false, semantic_layouts = nil, call_effects = nil, abi_sizes = {})
     @infer_loan_ends = infer_loan_ends
+    @fn_form = f
     @creating_loan = false
     @returned_sources = []
     @elem_demoted = {} # loan ID => true: a pointer of the element loan was moved past its element somewhere (elem_move)
@@ -4134,6 +4943,88 @@ class LocalLifetime
     end
   end
 
+  # A std::function member called in a frame that holds a closure over this. The callable of a std::function that is a member, a parameter, a global or a
+  # result may have been set in another unit (an invisible handler that deletes the object), so the call is allowed only on a local that this frame
+  # filled from a closure or functor of this module (the template constructor), where MayFree knows every handler; a default-constructed local may be
+  # destroyed; operator bool reads no callable; copies, moves, assignments and swaps are refused.
+  # The slots of this function whose address is used by anything other than the std::function member calls (a memcpy over the object, a store of its address,
+  # a call of another function): such a std::function's callable may be anything.
+  def stdfn_escaped_slots
+    return @stdfn_escaped if @stdfn_escaped
+    esc = {}
+    regslot = {}
+    scan = lambda do |x|
+      next unless x.is_a?(Array)
+      if bh(x) == 'let' && x.length == 4 && x[1].is_a?(String)
+        r = x[3]
+        r = r[2] if r.is_a?(Array) && bh(r) == 'bitcast' && r.length == 3
+        regslot[x[1]] = r.name if r.is_a?(IRSym) && r.sig == '$'
+      end
+      x.each { |y| scan.call(y) }
+    end
+    scan.call(@fn_form)
+    mark = lambda do |y, member|
+      slot = y.is_a?(IRSym) && y.sig == '$' ? y.name : (y.is_a?(String) ? regslot[y] : nil)
+      esc[slot] = true if slot && !member
+      slot
+    end
+    walk = lambda do |x|
+      if x.is_a?(Array)
+        h = bh(x)
+        next if %w[decl scope-end drop-live drop-state drop-obligation rref-arg].include?(h)
+        next if h == 'let' && x.length == 4 && x[1].is_a?(String) && regslot.key?(x[1])
+        if h == 'call' && x.length >= 3 && x[2].is_a?(IRSym)
+          member = x[2].name =~ /\A_ZNK?St8functionI/ ? true : false
+          x.drop(3).each { |arg| walk.call(arg) unless mark.call(arg, member) }
+          next
+        end
+        x.each { |y| walk.call(y) }
+      elsif x.is_a?(IRSym)
+        esc[x.name] = true if x.sig == '$'
+      elsif x.is_a?(String)
+        esc[regslot[x]] = true if regslot[x]
+      end
+    end
+    @fn_form.drop(4).each { |y| walk.call(y) }
+    @stdfn_escaped = esc
+  end
+
+  def stdfn_frame_guard(name, args, summary, resolved)
+    refuse = lambda { raise BorrowRefused, 'a function that holds a closure over this (or a std::function) calls a std::function that may hold an unknown callable' }
+    obj = nil
+    summary[:args].each_index do |i|
+      ty = resolved[i][1]
+      obj ||= resolved[i] if i == 0 && ty.is_a?(Array) && bh(ty) == 'struct' && ty[1].to_s.start_with?('_ZSt8functionI')
+    end
+    refuse.call unless obj
+    local = !obj[4] && obj[2].length == 1 && !region?(obj[2][0][1]) && !stdfn_escaped_slots[obj[2][0][1]]
+    root = local ? obj[2][0][1] : nil
+    @stdfn_known ||= {}
+    if name =~ /\A_ZNSt8functionI.*EC[12]I/
+      raise BorrowRefused, 'a function that holds a closure over this (or a std::function) makes a std::function of a callable the checker cannot see' if MayFree.call?(name, args) || !MayFree.stdfn_local_storage?(name)
+      refuse.call unless local
+      @stdfn_known[root] = true
+    elsif name =~ /\A_ZNSt8functionI.*EC[12]Ev\z/
+      refuse.call unless local
+    elsif name =~ /\A_ZNKSt8functionI.*EcvbEv\z/
+      nil
+    elsif name =~ /\A_ZNKSt8functionI.*EclE/
+      refuse.call unless local && @stdfn_known[root] && !MayFree.pseudo_may?('<stdfn-call>') && MayFree.stdfn_sig_plain?(name)
+    elsif name =~ /\A_ZNSt8functionI.*ED[012]Ev\z/
+      refuse.call unless local
+      refuse.call if @stdfn_known[root] && MayFree.pseudo_may?('<stdfn-drop>')
+    else
+      refuse.call
+    end
+  end
+
+  # Whether this function makes a closure over this (a local or temporary of a closure type with the captured this, which a std::function
+  # made of it holds a copy of).
+  def this_closure_frame?
+    return @this_closure_frame unless @this_closure_frame.nil?
+    @this_closure_frame = @slot_info.values.any? { |si| !@layouts.this_offsets(si[2]).empty? }
+  end
+
   # A constructor or destructor by its Itanium name (C1E, C2E, C3E, D0Ev, D1Ev, D2Ev): a name that has one of them as part
   # of an identifier matches too, which only refuses more.
   def constructor_name?(name)
@@ -4147,6 +5038,11 @@ class LocalLifetime
   def apply_call_effects(x, state, returned_id = nil)
     unless x.length >= 3 && x[2].is_a?(IRSym) && x[2].sig == '&'
       raise BorrowRefused, 'contracted calls require direct function symbols'
+    end
+    # The exception runtime runs the destructor of the exception object (in __cxa_end_catch), which may be program code that frees the object: a
+    # frame that makes a closure over this neither throws nor catches (a callee's exception unwinding through it is not a path that uses the closure).
+    if this_closure_frame? && MayFree::EH_NAMES[x[2].name]
+      raise BorrowRefused, 'a function that holds a closure over this (or a std::function) throws or catches an exception'
     end
     eh = eh_runtime_call(x, state)
     return eh if eh
@@ -4530,6 +5426,13 @@ class LocalLifetime
     end
     check_callable_ranges(summary, resolved, held_resolved, state) if SYSTEM_CALLABLE.key?(x[2].name)
     lcf_before_call(x[2].name, summary, resolved, held_resolved, state)
+    if this_closure_frame?
+      if x[2].name =~ /\A_ZNK?St8functionI/
+        stdfn_frame_guard(x[2].name, x.drop(3), summary, resolved)
+      elsif MayFree.call?(x[2].name, x.drop(3))
+        raise BorrowRefused, "a function that holds a closure over this (or a std::function) calls something that may free or destroy an object"
+      end
+    end
     # A loaded source is the pointer an argument holds before the call (an iterator's, which its operator++ moves).
     loaded = {}
     ((summary[:alias] || []).map { |a| [a, false] } + summary[:into].map { |t| [t[:source], true] }).each do |a, raw|
@@ -4709,6 +5612,7 @@ class LocalLifetime
     implicit = @implicit_loans[x.object_id] || {}
     # (into K OFF SOURCE): the pointer at OFF of argument K's one place now points into the source. It is a store of
     # that pointer: into argument memory under a summary it is an escape, as a store there is (weak_store).
+    stored = {}
     summary[:into].each_with_index do |t, k|
       dest = resolved[t[:arg]]
       if dest[4]
@@ -4729,7 +5633,10 @@ class LocalLifetime
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if values.include?('unknown')
         diagnostic('contract-escape', root) if pointer_transfer(values).any? { |q| !escape_ok?(root, off + t[:offset], q) }
       end
-      state[pointer_key(root, off + t[:offset], 8)] = values
+      # Several effects for one pointer (std::minmax's `first` may be either argument) say it may point into any of the sources: the union.
+      key = pointer_key(root, off + t[:offset], 8)
+      state[key] = stored[key] ? (state[key] + values).uniq : values
+      stored[key] = true
     end
     lcf_after_call(summary, resolved, state)
     return ['external'] if summary[:external] # a fresh allocation: no local storage reaches it
@@ -6145,6 +7052,9 @@ class SummaryInference
         [['read'], ['init'], ['write']]
       end
     end
+    # A closure that holds the this of an argument is not returned to the caller (an into effect from an argument): the object may
+    # be on the heap or freed while the closure lives, which no loan states; the caller has no contract, so it is refused.
+    return nil if intos.any? { |k, o, _j, src| src[0] != 'loaded' && @layouts.this_offsets(slots[k][1]).include?(o) }
     intos.each do |k, _o, j, src|
       choices[k] = choices[k].select { |c| %w[init write].include?(c[0]) }
       if src[0] == 'loaded'
@@ -6594,6 +7504,31 @@ def system_effects_vector_element(layouts, name)
   nil
 end
 
+# Whether `std::vector<ELEM>::emplace_back` of NARGS arguments, the one at hand of the type POINTEE (a string literal when LITERAL), keeps no
+# local address in the new element. One argument: the element is a pointer (checked by `keep`), a type whose copy keeps none, or the
+# argument's own type (a std::unique_ptr moved in). Two or more: a std::pair of two members that are such types or pointers, built from
+# scalars, string literals and pointers (a pointer argument is bounded by `keep`: external or null) only (a std::string argument may be an
+# lvalue or an rvalue, which the name pattern cannot tell apart; a user type's constructor may keep the address of any reference argument).
+def system_effects_emplace_element?(layouts, elem, pointee, literal, nargs)
+  if nargs == 1
+    return true if literal
+    return true if bh(elem) == 'ptr' || system_effects_copyable(layouts, elem) || same_system_type?(elem, pointee)
+    # A std::unique_ptr built from a pointer (`keep`: external or null): the constructor takes the pointer's value.
+    kept = system_effects_struct(elem)
+    return kept && bh(pointee) == 'ptr' && system_effects_unique_ptr?(layouts, kept)
+  end
+  return false unless nargs == 2 && (literal || bh(pointee) == 'ptr' || (pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)))
+  name = system_effects_struct(elem)
+  fields = name && name.start_with?('_ZSt4pairI') ? layouts[name] : nil
+  return false unless fields && fields.length == 2
+  # A reference member is a pointer in the layout too (pair<const int &, const int &>: the vector would keep the arguments' addresses), and only the
+  # mangled name tells it from a pointer value (`R`/`O` before a member's type): pointer members need a name with no such letter.
+  has_ptr = fields.any? { |ty| bh(unconst(ty)) == 'ptr' }
+  targs = name[10..-1]
+  return false if has_ptr && (targs.include?('R') || targs.include?('O'))
+  fields.all? { |ty| bh(unconst(ty)) == 'ptr' || system_effects_copyable(layouts, unconst(ty)) }
+end
+
 # Whether copying a value of type `ty` keeps no local address: a scalar that is not a pointer, a std::string, or a plain struct.
 def system_effects_copyable(layouts, ty, depth = 0)
   return true if ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
@@ -6834,6 +7769,14 @@ def system_effects_instance(templates, f, layouts = {})
         break nil unless bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)
       else
         next ['read', pointee] if mode == 'peek'
+        # std::vector::emplace_back builds the element from its arguments (ninth batch): the vector's element must be a type that keeps no
+        # local address whatever it is built from (a scalar, a std::string, a plain struct, or a pointer, which `keep` bounds), or the
+        # argument's own type; with two or more arguments, a std::pair of such members built from scalars, string literals and pointers.
+        if (mode == 'copy' || mode == 'move') && i != first && t[:infix].start_with?('E12emplace_back') && t[:prefix].end_with?('St6vectorI')
+          elem = first_pointee && bh(first_pointee) == 'struct' ? system_effects_vector_element(layouts, first_pointee[1].to_s) : nil
+          literal = bh(pointee) == 'array' && pointee.length == 3 && unconst(pointee[2]) == 'char'
+          break nil unless elem && system_effects_emplace_element?(layouts, elem, pointee, literal, params.length - first - 1)
+        end
         # A pointer element: the call keeps a copy of the pointer, which must be external or null (apply_call_effects).
         next ['keep', pointee] if (mode == 'copy' || mode == 'move') && i != first && bh(pointee) == 'ptr'
         # A character array (a string literal forwarded to the key or value's constructor: `m.emplace("k", 1)`): the library builds
@@ -7331,6 +8274,12 @@ def main(argv)
       extra << f
     end
   end
+  # (user-system): a function of a program header that is marked as a system header (#pragma GCC system_header, a -isystem
+  # directory) is no library function: it loses (system), so it is checked and judged by its body, never trusted by name.
+  forms.each do |f|
+    next unless bh(f) == 'function' && f.any? { |x| x.is_a?(Array) && bh(x) == 'user-system' }
+    f.reject! { |x| x.is_a?(Array) && (bh(x) == 'system' || bh(x) == 'user-system') }
+  end
   struct_fields = {}
   SYSTEM_FIELD_OFFSETS.clear
   SYSTEM_HELD_OFFSETS.clear
@@ -7405,6 +8354,7 @@ def main(argv)
     entry = call_effects.entries[bname(f[1])]
     trusted[bname(f[1])] = true if entry && entry[:declared]
   end
+  MayFree.build(forms, SYSTEM_FUNCTIONS)
   functions = emitted_only ? emitted_functions(forms, trusted) : forms.select { |f| bh(f) == 'function' }
   functions = functions.reject { |f| f[1].is_a?(IRStr) && trusted.key?(bname(f[1])) }
   # Virtual calls whose class is known or closed (Devirtualizer) become calls of a symbol with a summary.

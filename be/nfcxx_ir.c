@@ -1468,7 +1468,7 @@ static int ir_layout_record(a_type_ptr s)
   char *name = ir_capture_type(s, 1), *fields = (char *)"", *ft, *marks = (char *)"";
   char *deps[256];
   ir_layout_ent ents[256];
-  int ndeps = 0, nents = 0, nbase = 0, nunion = 0, i, j;
+  int ndeps = 0, nents = 0, nbase = 0, nunion = 0, this_cap = 0, i, j;
   unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0;
   a_field_ptr f;
   ir_layout_rec *r;
@@ -1484,6 +1484,7 @@ static int ir_layout_record(a_type_ptr s)
     a_type_ptr fs = skip_typerefs(f->type);
     const char *fname;
     a_type_ptr ftype = f->type;
+    int is_this = 0;
     if (f->is_bit_field) return IR_NO(__LINE__);
     if (f->is_optimized_empty_class) continue;
     if (ir_is_base_storage(extra, f)) {
@@ -1504,8 +1505,15 @@ static int ir_layout_record(a_type_ptr s)
       ftype = real;
       fname = ir_fmt("<base%d>", nbase++);
     } else if (f->source_corresp.name == NULL || f->source_corresp.name[0] == '\0') {
-      if (fs->kind != tk_union) return IR_NO(__LINE__);
-      fname = ir_fmt("<union%d>", nunion++);
+      if (fs->kind == tk_pointer && !fs->variant.pointer.is_reference && extra != NULL && extra->is_lambda_closure_class && !this_cap++) {
+        /* The unnamed pointer field of a closure is the captured this: it is held as a reference member is (the object
+           outlives the closure's uses by the same rule), see "Captured this" in docs/notes/pathb-borrowck.md. */
+        fname = "<this>";
+        is_this = 1;
+      } else {
+        if (fs->kind != tk_union) return IR_NO(__LINE__);
+        fname = ir_fmt("<union%d>", nunion++);
+      }
     } else {
       fname = f->source_corresp.name;
     }
@@ -1522,7 +1530,8 @@ static int ir_layout_record(a_type_ptr s)
     ents[nents].name = fname;
     ents[nents].type = ft;
     nents++;
-    if (!ir_is_base_storage(extra, f)) marks = ir_layout_marks(name, f->type, off, f->nfcxx_external, marks);
+    if (is_this) marks = ir_fmt("%s(borrow-held %s %llu)\n", marks, name, off);
+    else if (!ir_is_base_storage(extra, f)) marks = ir_layout_marks(name, f->type, off, f->nfcxx_external, marks);
     if (!ir_layout_deps(ftype, deps, &ndeps)) return IR_NO(__LINE__);
   }
   /* Base storage comes out of declaration order: the fields are listed by offset. */
@@ -5591,7 +5600,9 @@ static const char *ir_builtin_sym(const char *name)
 /* The integer type text of an N-byte atomic operand. */
 static const char *ir_uty(int n)
 {
-  return n == 1 ? "unsigned_char" : n == 2 ? "unsigned_short" : n == 4 ? "unsigned_int" : "unsigned_long";
+  /* 8 bytes: unsigned long long where long is 4 (ILP32) */
+  return n == 1 ? "unsigned_char" : n == 2 ? "unsigned_short" : n == 4 ? "unsigned_int"
+                : targ_sizeof_long == 8 ? "unsigned_long" : "unsigned_long_long";
 }
 
 /* A full memory barrier (seq_cst fence): a locked read-modify-write of a private word through libatomic. On x86 any
@@ -5675,7 +5686,8 @@ static int ir_atomic_call(an_expr_node_ptr e, const char *name, ir_val *out)
       case 7:
       case 8: {
         /* the expected value lives in a temporary that the exchange updates with the value it found */
-        ir_val t = ir_temp(integer_type(sz == 1 ? ik_unsigned_char : sz == 2 ? ik_unsigned_short : sz == 4 ? ik_unsigned_int : ik_unsigned_long));
+        ir_val t = ir_temp(integer_type(sz == 1 ? ik_unsigned_char : sz == 2 ? ik_unsigned_short : sz == 4 ? ik_unsigned_int :
+                                       targ_sizeof_long == 8 ? ik_unsigned_long : ik_unsigned_long_long));
         char *ok;
         ir_emit(ir_fmt("(store %s %s %s)", ty, t.s, ir_cv(ty, v[1].s)));
         ok = ir_let("bool", ir_fmt("(call bool &\"__atomic_compare_exchange_%d\" %s %s %s (const int 0) (const int 5) (const int 5))", sz, v[0].s, t.s, ir_cv(ty, v[2].s)));
@@ -8908,6 +8920,35 @@ static void ir_branch_hint(a_statement_ptr s, int d)
   ir_line(d, s->is_likely ? "(likely)" : "(unlikely)");
 }
 
+/* Whether the file of position SEQ is outside every directory of NFCXX_PATHB_TOOLCHAIN_DIRS (unset: nothing is user-system). */
+static int ir_borrow_user_system(a_seq_number seq)
+{
+  const char *dirs = getenv("NFCXX_PATHB_TOOLCHAIN_DIRS");
+  a_const_char *fname = NULL, *full = NULL;
+  a_line_number line = 0;
+  a_boolean at_end = FALSE;
+  char real[4096];
+  const char *p, *e;
+  if (dirs == NULL) return 0;
+  /* The PHYSICAL file (physical_line TRUE: #line directives and linemarkers are ignored, so a header cannot take a toolchain
+     header's name). An entry that is no real file has no full name. */
+  {
+    a_source_file_ptr sf = source_file_for_seq(seq, &line, &at_end, /*physical_line=*/TRUE);
+    (void)fname;
+    if (sf == NULL) return 1;
+    full = sf->full_name;
+  }
+  if (full == NULL || realpath(full, real) == NULL) return 1;
+  for (p = dirs; *p != 0; p = *e == ':' ? e + 1 : e) {
+    size_t n;
+    e = strchr(p, ':');
+    if (e == NULL) e = p + strlen(p);
+    n = (size_t)(e - p);
+    if (n > 0 && strncmp(real, p, n) == 0 && (real[n] == '/' || p[n - 1] == '/')) return 0;
+  }
+  return 1;
+}
+
 /* (loc "FILE" LINE) for the statement about to be lowered, when it differs from the last one printed in this function. */
 static void ir_loc_stmt(a_statement_ptr s, int d)
 {
@@ -9772,7 +9813,13 @@ static void ir_function(a_routine_ptr rout)
     if (at->source_corresp.decl_position.seq == 0 && at->primary_ctor_or_dtor != NULL) at = at->primary_ctor_or_dtor;
 #endif
     if (ir_borrow && at->source_corresp.decl_position.seq != 0 && seq_is_in_system_header(at->source_corresp.decl_position.seq))
+    {
       fputs("\n  (system)", nf_out);
+      /* (user-system): the header is in none of the compiler's own include directories (NFCXX_PATHB_TOOLCHAIN_DIRS, a ':'-list of
+         real paths that pathb-dump sets): a program header with #pragma GCC system_header or in a -isystem directory. The checker
+         does not trust its functions by name (a program function named like a library one is analysed by its body). */
+      if (ir_borrow_user_system(at->source_corresp.decl_position.seq)) fputs("\n  (user-system)", nf_out);
+    }
   }
 #if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
   if (ir_noinline_attr && rout->never_inline) fputs("\n  (noinline)", nf_out); /* __attribute__((noinline)) */
@@ -9884,6 +9931,80 @@ static void ir_alias(const char *name, const char *target, const char *kind, int
   nf_put_quoted_name(target);
   fprintf(nf_out, " %s%s)\n", kind, weak ? " weak" : "");
   ir_buf_end(&ir_out_funcs);
+}
+
+/* Contracts (docs/notes/antt-contracts.md): NFCXX_IR_CONTRACTS=FILE names a file with one form per line,
+   (contract (at "FILE" LINE) (name "N") ...), written by scripts/antt-contracts.rb --ir from the magic comments of the
+   source. AT is the line of the comment's last line: the contract is the one of the function defined next, the routine
+   with a body whose declaration is on the nearest line below LINE in a file of that name. The module gets the form
+   (contract "SYMBOL" (at ...) (name ...) ...), with the function's own symbol, after the functions; a contract with no
+   function below it becomes (unsupported contract N: ...). Without the variable the IR is the same as before. */
+static const char *ir_path_base(const char *p)
+{
+  const char *s = strrchr(p, '/');
+  return s != NULL ? s + 1 : p;
+}
+
+static void ir_contracts(a_scope_ptr scope, const char *primary)
+{
+  const char *path = getenv("NFCXX_IR_CONTRACTS");
+  FILE *f;
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t n;
+  if (path == NULL || path[0] == 0) return;
+  f = fopen(path, "r");
+  if (f == NULL) {
+    fprintf(stderr, "nfcxx_ir: cannot read NFCXX_IR_CONTRACTS=%s\n", path);
+    exit(1);
+  }
+  while ((n = getline(&line, &cap, f)) > 0) {
+    static const char head[] = "(contract (at \"";
+    char *fileq, *end;
+    unsigned long long at_line, best_line = 0;
+    a_routine_ptr rout, best = NULL;
+    char at_file[1024];
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    if (n == 0) continue;
+    if (strncmp(line, head, sizeof head - 1) != 0 || (fileq = strchr(line + sizeof head - 1, '"')) == NULL ||
+        (size_t)(fileq - (line + sizeof head - 1)) >= sizeof at_file) {
+      fprintf(stderr, "nfcxx_ir: NFCXX_IR_CONTRACTS: not a (contract (at \"FILE\" LINE) ...) form: %s\n", line);
+      exit(1);
+    }
+    memcpy(at_file, line + sizeof head - 1, (size_t)(fileq - (line + sizeof head - 1)));
+    at_file[fileq - (line + sizeof head - 1)] = 0;
+    at_line = strtoull(fileq + 1, &end, 10);
+    if (strcmp(ir_path_base(at_file), ir_path_base(primary)) != 0) continue; /* a contract of another file of the same list */
+    for (rout = scope->routines; rout != NULL; rout = rout->next) {
+      a_const_char *fname = NULL, *full = NULL;
+      a_line_number l = 0;
+      a_boolean at_end = FALSE;
+      if (rout->function_def_number == NULL_function_def_number || rout->source_corresp.decl_position.seq == 0) continue;
+      if (conv_seq_to_file_and_line(rout->source_corresp.decl_position.seq, &fname, &full, &l, &at_end) == NULL || fname == NULL) continue;
+      if (strcmp(ir_path_base(fname), ir_path_base(at_file)) != 0 || (unsigned long long)l <= at_line) continue;
+      if (best == NULL || (unsigned long long)l < best_line) {
+        best = rout;
+        best_line = (unsigned long long)l;
+      }
+    }
+    if (best == NULL) {
+      const char *nm = strstr(line, "(name \"");
+      char name[256] = "?";
+      if (nm != NULL) {
+        size_t k = 0;
+        for (nm += 7; *nm != 0 && *nm != '"' && k + 1 < sizeof name; nm++) name[k++] = *nm;
+        name[k] = 0;
+      }
+      fprintf(stdout, "(unsupported contract %s: no function is defined below %s:%llu)\n", name, at_file, at_line);
+      continue;
+    }
+    fputs("(contract ", stdout);
+    nf_out = stdout;
+    nf_put_quoted_name(ir_rout_sym(best));
+    fprintf(stdout, " %s\n", line + sizeof "(contract " - 1);
+  }
+  free(line);
+  fclose(f);
 }
 
 /* Entry point. Called by back_end() when NFCXX_PATHB_MODE=ir. */
@@ -10019,6 +10140,7 @@ void nfcxx_ir_back_end(void)
   ir_buf_write(&ir_out_globals, stdout);
   ir_buf_write(&ir_out_data, stdout);
   ir_buf_write(&ir_out_funcs, stdout);
+  ir_contracts(scope, file_name);
   if (fflush(stdout) != 0 || ferror(stdout)) ir_write_failed();
   if (getenv("NFCXX_PATHB_STATS") != NULL) ir_print_stats();
 }

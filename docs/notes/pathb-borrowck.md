@@ -1961,7 +1961,7 @@ batch 5, gives 5053 refused, 0 errors, no file with more refusals than before). 
 closure that captures `this`, a pointer or a view, a helper that hands its function to a first-party callee, and the indirect
 calls (`contracted calls require direct function symbols`) that this batch does not touch.
 
-**Not covered, so refused.** A closure that captures `this` (the front end gives its closure type no layout) or a pointer; a function passed to, or returned from, a
+**Not covered, so refused.** A closure that captures a pointer (a closure that captures `this` is covered in "Captured `this`" below); a function passed to, or returned from, a
 first-party function (the callee could keep it, and a summary says nothing of what a callee does with the closure inside a
 std::function parameter; `fn_pass_refused.cpp`); a loan-carrying function in a struct, container, array or `shared_ptr`;
 `std::bind`, `std::ref`, `std::async` and `std::thread` over such closures; a closure whose call operator has an argument the
@@ -1969,6 +1969,187 @@ library could not give (a `std::string` by value, a result buffer) for the algor
 comparator; algorithms over raw pointers, deques or reverse iterators; a comparator that is a `std::function` or a function pointer.
 A closure that calls a non-const member of the container an algorithm sorts or walks (`[&](int a, int b) { return v.size() > 0 && a < b; }`
 over `v` is fine when `v` is const-qualified through a reference, a write by contract otherwise) is refused.
+
+### Captured `this` (`tests/pathb-borrow/closures2/`)
+
+A lambda in a member function that names `this`, or a member (`[this]`, `[&]` or `[=]` using a member, `[this, &x]`), keeps the object's address in
+an unnamed pointer field of its closure. The front end refused the closure's layout at that field (`ir_layout_record`: a field without a name
+that is not a union), so no `(borrow-layout ...)` and no `(borrow-held ...)` was emitted, the closure was an opaque struct, and every call that
+took one had no contract (`algo_this_refused.cpp`, which is now `algo_this_ok.cpp`). The first (and only) unnamed pointer field of a lambda
+closure (`is_lambda_closure_class`) is now the field `<this>` of the layout, marked `borrow-held` as a reference member is: it is bound when the
+closure is made, to the object of the member function, and never rebound (a lambda cannot assign `this`). Everything of "Loan-carrying
+closures" then applies without a change, since a `this` pointer is a pointer a caller keeps for as long as its frame lives, as a reference
+parameter's object is: the call operators' summaries say `(held 0 OFF read)` or `write` for the whole object, the algorithm contracts and the
+`std::function` constructor take the closure (`system_effects_callable?`, `derive_lfunctor`), and the pointer's value is the member function's
+`this` argument region, which is not `external`.
+
+What that gives, with the checks that make it sound (all by the existing machinery; the fixtures `closures2/this_*.cpp` pin each):
+
+- Accepted: `std::sort`/`count_if`/`for_each`... with a `[this]` comparator or predicate over a vector that is not the object's own storage written by
+  the closure; a `std::function` or a local closure that stays in the member function; recursion.
+- The object is one region: a closure that writes a member while the algorithm walks another member (`for_each(v.begin(), v.end(), [this](int x) {
+  total += x; })`) is refused as `a closure writes memory the caller owns that another argument may reach`, as a write of `v` would be
+  (`this_total_refused.cpp`, conservative: the checker does not tell the members of one object apart for held effects), and so is one
+  that grows the vector it walks (`this_selfwalk_refused.cpp`). A closure that writes `this` while the algorithm walks the vector of another
+  argument that may be the same object is `overlapping mutating call arguments` at the caller (`this_alias_refused.cpp`).
+- The closure cannot outlive the object: a `std::function` that holds `this` cannot be returned, stored in a member (the object may be
+  copied or moved, and the member would name the old one), a global, a container, the heap, an exception or an out parameter
+  (`this_return_refused.cpp`, `this_member_refused.cpp`, `this_global_refused.cpp`, `this_container_refused.cpp`, `this_heap_refused.cpp`,
+  `this_throw_refused.cpp`, `this_out_param_refused.cpp`), nor handed to a first-party callee, which could keep it (`this_pass_refused.cpp`: the
+  `this` pointer is an argument region of the member function, so the "may keep it" rule applies to it as it does to a local's address). A closure
+  struct that holds the address of a local object cannot leave the frame (`this_closure_escape_refused.cpp`,
+  `this_local_escape_refused.cpp`: `[this, &x]` returned), and a local object that ended before the call is `use-after-scope`
+  (`this_scope_refused.cpp`).
+
+**Heap objects.** A closure that holds the `this` of an object that is not known to be a local or the member function's own object could
+outlive it with nothing in the checker saying so: `A* p = new A; auto f = p->mk(); delete p; f();` (also a `unique_ptr` reset or
+assignment, `release`, a `shared_ptr` reset, `vector<unique_ptr<A>>::clear`, a callee that deletes, `free`). The checker does not track
+the release of heap objects, so a plain reference or a `[&a]` closure over one has the same hole, which is left as it was. For a closure
+over `this` it is closed by two refusals: a function that would return such a closure to its caller (an into effect from an argument at a
+`<this>` field, `search_modes`) gets no summary, so every caller that makes one from a heap, smart-pointer or container object is refused
+(`this_heap_delete_refused.cpp`, `this_uptr_reset_refused.cpp`, `this_closure_value_refused.cpp`); this also avoids the `loan-conflict` errors that a
+returned closure's exclusive loan on the object gave for a const read, a second closure or a write (which `mk(A&)` returning a `[&a]` closure also
+gives on main: a returned closure's loan kind is not derived from its call operators). And a function that has a closure over this, or a
+`std::function`, among its locals refuses a call of `free`, `operator delete` or a deleting destructor, so `delete this` with such a closure
+live is refused (`this_delete_this_refused.cpp`).
+
+**A callee that frees the object** (`this_callee_*_refused.cpp`, `this_owner_*_refused.cpp`, `this_algo_*_refused.cpp`). The refusal above was local to the
+frame. A frame that makes a closure over this (a local or temporary of a closure type that has the captured `this`; a `std::function` made of it holds a copy) refuses every call that is not provably free-free
+(`MayFree`, computed once per module from the call graph), by default, not by a list of what frees:
+
+- A first-party function may free when its body calls `free`, `operator delete`, a deleting destructor or `realloc`, makes an indirect call, or
+  calls a function that may (propagated to its callers, so `go -> mid -> die` is found).
+- A library call (a `(system)` function or a declaration without a body) is **denied** unless its mangled name parses and **every type it
+  spells is plain** (`MayFree.plain_name?`; const members get the same test, since a const member such as `std::map<K,int>::count() const` runs
+  the program's `K::operator<`). It is a small structural parser of the Itanium name, not a token match. A plain type is a builtin scalar
+  (`void` only as the function's own result or empty parameter list, or as the SFINAE argument of a function template; not as a template
+  argument or a pointee of a class), or an instantiation, inside `std`, `std::__cxx11`, `std::__detail` or `__gnu_cxx` (decided by the nesting
+  prefix, never by the bare identifier: a program's class named `hash` or `__Del` is not under std), of the identifiers on `TYPE_OK` (vector,
+  basic_string, map, set, unordered_*, deque, list, pair, tuple, array, less/greater/equal_to/hash and the other std functors, `unique_ptr` with
+  `default_delete`, reverse/normal iterators, the standard streams, iterator_traits and a few nested typedefs) over plain types. Refused: any
+  other name (a program class, a base class such as `shared_ptr<Base>`'s `Base`), a function type or pointer to function (a custom deleter,
+  a comparator pointer), `shared_ptr`/`weak_ptr` (their deleters are not visible), `function`, `optional`, `variant`, `any`, `bind`,
+  `reference_wrapper`, `void` as an element or pointee (`shared_ptr<void>`, `unique_ptr<void, D>`), and any name the parser does not
+  understand. A back reference (`S0_`) names something spelled earlier in the same name and checked there; a closure type cut out of the name
+  (see below) is the one place where a back reference could name a stripped type. Other calls: a std::function constructor out of library
+  names only. **Nothing that allocates, frees, does I/O or takes a callback is allowed**, because the program may replace the global
+  `operator new`/`operator delete` (and `malloc`), install a signal handler, a printf specifier, an `atexit` function or a `fopencookie`
+  `stdout`, and every one of those runs program code: `operator new` (so `make_unique`, `new` and every allocating std call) is may-free; of the
+  standard calls only the non-allocating ones are allowed, decided by the function, its class **and the types the name spells**, not by the name alone
+  (`MayFree::nonalloc?`): an iterator or comparison/hash functor class is allowed whole (`less<int>::operator()`, `__normal_iterator`'s operators);
+  `operator[]` only on sequences (`vector`, `array`, `basic_string`, `string_view`, `deque`: on a `map` or `unordered_map` it inserts a node); `*` and `->` on a
+  `unique_ptr`; the read-only members (`size`, `empty`, `begin`/`end`, `front`/`back`, `data`, `c_str`, `at`, `find`, `count`, `compare`, `get`,
+  `lower_bound`, ...) of any plain class; the comparison operators; the read-only algorithms (`find`, `find_if`, `count_if`, `for_each`, `any_of`,
+  `min_element`, `equal`, ...); and the algorithms that copy or move elements (`sort`, `reverse`, `fill`, `fill_n`, `copy`, `copy_n`, `iota`, `accumulate`)
+  only when every type the name spells is a scalar, or a vector, array, pair or iterator of scalars: an element that is a named class, a string, a vector or a back-reference
+  directly inside `vector`/`array`/`pair`/`tuple`/`allocator` is not a scalar (a back-reference may name `vector<int>`), so `std::fill`/`std::copy` over `vector<std::string>`,
+  `vector<vector<int>>`, `array<vector<int>, N>`, `pair<int, vector<int>>` and `vector<pair<int, vector<int>>>` are refused (and so, conservatively, `vector<int*>` and `vector<pair<int,int>>`).
+  **A frame that makes a closure over this neither throws nor catches**: `__cxa_throw`, `__cxa_begin_catch`, `__cxa_end_catch`, `__cxa_allocate_exception` and the other exception-runtime
+  calls are refused before the contract lookup (the destructor of the exception object runs in `__cxa_end_catch`, and `at`, `compare(pos, ...)` and the like throw a
+  message-allocating `out_of_range`); an exception unwinding through the frame is not a path that uses the closure (`this_throw_catch_dtor_refused.cpp`,
+  `this_at_catch_refused.cpp`, `this_fill_nested_vector_refused.cpp`, `this_fill_nested_pair_refused.cpp`). Constructors, destructors and assignments of the containers and strings, `default_delete::operator()`, `push_back`,
+  `emplace*`, `insert`, `resize`, `reserve`, `append`, `reset`, `swap`, `stable_sort` and the like are refused (`this_fill_strings_refused.cpp`,
+  `this_copy_strings_refused.cpp`, `this_map_index_refused.cpp`, `this_unordered_index_refused.cpp`, `this_default_delete_refused.cpp`). The closure text of a
+  library name is cut out only when it is exactly one closure type (no local class or nested closure inside the cut). The function's own name is checked against that list, so a program function declared in `namespace std` does not pass. **C functions are denied by
+  default** (`MayFree::C_OK` is only the pure ones: `mem*`/`str*` without locale or allocation, `ctype`, math): the `printf` family (`%Y` with
+  `register_printf_specifier`), `puts`/`putchar` (stdout may be a cookie), `malloc`, `free`, `raise`, `signal`, `atexit`, `exit`, `qsort`, `bsearch`,
+  `longjmp`, `fputs`/`fwrite`/`fflush`/`fprintf` and the `__cxa_*` exception functions are not on it (`this_new_replaced_refused.cpp`,
+  `this_push_back_realloc_refused.cpp`, `this_printf_spec_refused.cpp`, `this_puts_cookie_refused.cpp`, `this_c_raise_refused.cpp`,
+  `this_c_fputs_cookie_refused.cpp`, `this_c_qsort_refused.cpp`). The coverage loss is real and accepted: a member function that holds a closure over this
+  and also grows a vector, builds a string or `new`s an object is refused. Also refused, not on any list: `std::thread`, `async`, `call_once`,
+  `exception_ptr`, `set_new_handler`, `terminate_handler`, `locale` and facets, a custom deleter. **Standard streams are denied**: `basic_ostream`, `basic_istream`, `basic_streambuf`, `basic_ios`, the string and file streams and the
+  `Si`/`So`/`Sd` abbreviations are not on the list, because `os << x` and `os.flush()` call the virtual functions of whatever buffer the stream wraps,
+  which may be a program class (`this_stream_virtual_refused.cpp`); the checker cannot tell a local `ostringstream` from a parameter's stream by the call's name, so no
+  stream operation is allowed in such a frame. So `unique_ptr<A>::reset`,
+  `shared_ptr<Base>::reset`, `vector<shared_ptr<void>>::clear`, `optional<std::function>::reset`, `std::copy` into a vector of shared_ptr,
+  `std::map<K, int>::count` with a program key and every `any`/`variant` operation are refused, while `vector<int>::size`/`operator[]`, `std::string::size`/`compare`
+  and `std::sort` over ints are not (`this_lib_*_refused.cpp`, `this_plain_calls_*_ok.cpp`).
+- **Closures passed to the library must be plain** (`MayFree::closure_plain`): every captured field a scalar or a pointer or reference, and every call operator
+  with scalar, pointer or reference parameters (read from the closure's name, since the IR shows a by-value `std::string` as a pointer to the caller's copy) and a scalar
+  or void result. An algorithm copies the closure (`for_each` returns it by value) and calls it with elements, so a `[&n](std::string s)` or a closure that captured a string
+  allocates inside the library, where the program may have replaced `operator new` (`this_foreach_byvalue_string_refused.cpp`,
+  `this_countif_byvalue_string_refused.cpp`, `this_anyof_string_capture_refused.cpp`). `std::plus<std::string>::operator()` and its siblings are allowed only over scalars.
+- **A reference to a class parameter must be the call's own element type.** An algorithm's wrapper (`_Iter_pred`, `_Iter_comp_iter`, ...) converts the element to the
+  closure's parameter type when they differ, building a temporary that may allocate or run a converting constructor (`find_if` over `vector<const char*>` with a
+  `const std::string&`, `[](const W&)` over `vector<int>` with `W::W(int)`, `const pair<const K, V>&` over `pair<K, V>`). The closure text is cut from the name, so the conversion is not
+  in the call graph. A closure that takes a class by reference is therefore accepted only when the mangled class text appears in the call's name as a pointee (`P<T>` or `PK<T>`:
+  the iterator's element), which compares the spelled types including cv-qualification, and a back-reference parameter (`S6_`) cannot be compared and is refused; scalars,
+  pointers and references to builtins need no conversion that runs code (`this_pred_conv_*_refused.cpp`, `this_pred_same_class_ok.cpp`).
+- **std::function in such a frame** (`this_stdfn_member_call_refused.cpp`, `this_stdfn_param_call_refused.cpp`). The callable of a `std::function` that is a member, a parameter, a global or a
+  result may have been set in another unit, where a handler that deletes the object is invisible to the module's call graph. A call, copy, assignment, `swap` or destructor of a
+  `std::function` is therefore may-free everywhere (in a callee's body too), except in a guarded frame on a **local that the frame filled itself from a closure or functor of the
+  module** (the template constructor, which `LocalLifetime#stdfn_frame_guard` records per local): there every handler is visible and the call, the drop of its closures and the destructor are judged
+  by the call graph. A default-constructed local may be destroyed; `operator bool` reads no callable.
+- **Where the callable lives.** libstdc++ stores a callable in the `std::function`'s own 16-byte buffer only when it is at most 16 bytes, aligned to at most 8 and trivially
+  copyable; otherwise the constructor allocates (`operator new`, which the program may replace) and the destructor deletes. The guard accepts the constructor of a local
+  `std::function` only for plain closures of this module of that size (`MayFree.stdfn_local_storage?`, from the `borrow-layout` sizes: all fields scalars, pointers or references): a larger closure,
+  one with a captured class that has a copy constructor, and a functor class of the program are refused (`this_stdfn_heap_closure_refused.cpp`, `this_stdfn_heap_copyctor_refused.cpp`).
+  A local loses its "built here" status when its address is used by anything but the `std::function` member calls (a `memcpy` over it, a store of the address, a call
+  of another function): `LocalLifetime#stdfn_escaped_slots` (`this_stdfn_memcpy_refused.cpp`). Coverage note: when the closure's text in the constructor's name is written with
+  substitutions that differ from its own name (a function with other parameters that repeat a type), the closure cannot be matched and the constructor is refused, so adding an unrelated
+  parameter can turn an accepted `std::function` local into a refused one.
+- **The std::function signature.** `std::function<R(Args...)>::_M_invoke` converts the arguments to the closure's parameter types, and the result to `R`, inside the library: a class
+  on either side (`std::function<int(const char*)>` over a closure taking `const std::string&`, `std::function<int(int)>` over `const Foo&` with a converting constructor, a converted temporary whose
+  destructor runs after the call, a class result) is an allocation or program code that the call graph never sees. The guard therefore accepts a local `std::function` only when its signature (`MayFree.stdfn_sig_plain?`, result
+  included) has scalar, pointer and builtin-reference types only, and its closure has no class-reference parameter (`@closure_refs`); a scalar-to-scalar conversion is harmless
+  and allowed. The same check applies to the call in the frame (`this_stdfn_sig_*_refused.cpp`, `this_stdfn_ret_conv*_refused.cpp`).
+- **Weak and interposable functions.** A first-party function defined with `__attribute__((weak))` (the front end's `(weak attr)` marker; a COMDAT copy of an inline function or a
+  template is plain `(weak)`) is replaced at link time by a strong definition of another unit, so its body here is not its definition: it is may-free whatever the body says
+  (`this_weak_helper_refused.cpp`; `this_inline_helper_ok.cpp` keeps the inline and template helpers analysed). An `alias`, an `ifunc` and a weak declaration have no body in the module and are refused by the
+  default for unknown callees. An ordinary external, non-inline function is assumed to be the definition the program links (the usual ODR and link model: no symbol interposition by a preload
+  or a second strong definition).
+- **`std::move` and friends.** Only the cast signatures (`move(T&&)`, `forward`, `addressof`) are treated as running no code: the three-argument `std::move(first, last, out)` algorithm move-assigns elements (freeing
+  buffers through `operator delete`) and goes through the ordinary rules (`this_move_algo_refused.cpp`).
+- **Signals and traps (assumed, not modeled).** A handler for an asynchronous signal, or for a trap that the frame's own code does not raise through a call, is assumed not to free objects that the
+  frame still uses. In particular floating-point traps (`feenableexcept` with a `SIGFPE` handler that deletes the object and masks the trap) would make plain float arithmetic, `sqrt` and division run program code;
+  that is not modeled (refusing float arithmetic in such a frame is not worth its cost). The calls that raise a signal explicitly (`raise`, `kill`, `abort`, `alarm`) and `signal`/`sigaction` are not on the C list.
+- **Comparison and hash functors over a class.** `std::less`, `greater`, `equal_to`, `hash` and the arithmetic functors are plain over scalars and pointers only. Over a class (`std::string`, a pair, a
+  program class) they are refused, including a container's own `less<std::string>` (`map<std::string, V>`): over any type other than the container's key every comparison or hash builds a temporary through
+  `operator new` in library code the call graph never walks (`map<const char*, V, less<std::string>>`, `unordered_set<const char*, hash<std::string>, equal_to<std::string>>`, a pair key), and the real
+  mangled spelling of a string key (`NSt7__cxx1112basic_string...`, with the functor's argument a back-reference `S5_` into a substitution table this parser does not keep) cannot be compared with the
+  container's key safely, so the identical-key case is refused too. Coverage loss: `size`, `count` and `find` on a `map<std::string, V>`, `set<std::string>` or `unordered_*<std::string>` are refused in a
+  frame with a closure over this (scalar-keyed containers are accepted). `this_functor_key_conv_*_refused.cpp`, `this_functor_own_key_ok.cpp`.
+- **Namespaces are judged per identifier.** The prefix `St` stands for `std` and `__gnu_cxx` for the library's extension namespace, but a program may declare a class in `__gnu_cxx`
+  (`namespace __gnu_cxx { struct hash { ... }; }` used as `unordered_set<int, __gnu_cxx::hash>`): inside `__gnu_cxx` only the identifiers the library defines there are plain
+  (`GNU_OK`: `__normal_iterator`, `__ops::_Iter_*`, `__aligned_membuf`, `__alloc_traits`, `new_allocator`, ...); `hash`, `less` and the like are `std` names only
+  (`this_gnu_cxx_hash_refused.cpp`, `this_gnu_cxx_less_refused.cpp`). Declaring names in `std` itself is undefined behaviour and is assumed not to happen.
+- **Program headers that are marked as system headers.** `(system)` is what EDG says of a header (`#pragma GCC system_header`, a `-isystem` directory, the compiler's own directories); a
+  program function defined in such a header is not a library function, whatever it is named (`__gnu_cxx::find`, `extern "C" abs`). `scripts/pathb-dump.rb` passes the real paths of the
+  compiler's own include directories (`HostSys.sys_includes`, and `$CUDA_HOME/include`) in `NFCXX_PATHB_TOOLCHAIN_DIRS`, and the back end (`ir_borrow_user_system` in `be/nfcxx_ir.c`)
+  adds `(user-system)` to a `(system)` function whose file is under none of them. The checker removes `(system)` and `(user-system)` from such a function at once: it is checked, summarised
+  and judged by its body (`MayFree` walks it) like first-party code, never trusted by name or by a declared contract (`this_sysheader_gnu_find_refused.cpp`, `this_sysheader_c_abs_refused.cpp`,
+  `this_isystem_gnu_find_refused.cpp`, a vendored `-isystem` directory). The test uses the PHYSICAL file of the declaration (`source_file_for_seq(..., physical_line=TRUE)`), which ignores `#line` directives and GCC linemarkers, so a header cannot take a toolchain header's name (`this_sysheader_lm_abs_refused.cpp`, `this_sysheader_line_abs_refused.cpp`, `this_sysheader_line2_abs_refused.cpp`: both orders of `#line` and the pragma). The consumers of the IR (`pathb-qbe-emit.rb`, `pathb-ir-opt.rb`) ignore `(user-system)` as `(system)`. A preprocessed `.ii` input has no physical headers (every function's physical file is the `.ii`), so all of its `(system)` functions become `(user-system)` and are analysed by body, which usually ends in a refusal: the borrow check of a `.ii` is conservative, and the normal (non-preprocessed) path is unchanged. Assumptions, not checked: a macro that redefines a reserved identifier (`#define __builtin_memmove(...)`) before the standard headers are included puts program code into trusted system inline bodies (undefined behaviour, [macro.names]); a program's own header installed under a toolchain include directory (`/usr/local/include`, `/usr/include/<x>`) is treated as installed library code. The residue: with `--freestanding` or `-nostdinc` no directory is passed and the variable is unset or empty, so
+  `(system)` is trusted as before in a freestanding unit (its system headers are the program's own there); a file reached through a symlink out of a compiler directory counts as the
+  compiler's (real paths are compared).
+- **Two class parameters.** A closure with two class-reference parameters (a two-range algorithm's comparison) needs both to be the same class and the algorithm to have exactly one top-level template argument besides the closure
+  (`toplevel_arg_count`): Itanium substitution can hide a second, different iterator type behind `S1_`, so `equal`, `mismatch`, `lexicographical_compare` with a predicate and `lower_bound` with a value and a comparison are refused
+  (`this_equal_t_equal_conv*.cpp`; they are also missing a contract today).
+- **Two-range algorithms.** A closure with two class-reference parameters (`equal`, `mismatch`, `lexicographical_compare` with a predicate) is accepted only when both are the same class and
+  the call spells at most one iterator type: matching each parameter against "some" element type in the name could accept a second range that converts. (`std::get`, `tie`, `optional`,
+  `bitset`, `variant` and pointer-to-member closures are not on any list: `this_other_std_types_refused.cpp`.)
+- **Unwinding.** The throwing members (`at`, `compare(pos, ...)`) are off the list, a function that throws is may-free, and a program destructor
+  (`~Guard`) called from a guarded frame is refused: an exception unwinding through the frame runs the destructors of its locals, and one of them may call the closure
+  after the throw has run a replaced `operator new` that freed the object (`this_unwind_guard_refused.cpp`, `this_unwind_guard2_refused.cpp`, `this_string_at_refused.cpp`).
+  Init-captures of the pointer (`[p = this]`, `[&x = this->v]`) and a captured raw `A*` are an ordinary pointer or reference capture, not the `<this>` field: they have the plain-pointer gap, not this guard.
+  Assumed, not checked: a program that defines a libc or libstdc++ name itself in another unit (`toupper`, `strlen`, `sqrt`, a declared `std::count`) is ISO undefined behaviour and does not happen.
+- **Closures.** A closure type in a library call (its text in the name, or the closure struct of the callee's parameters) is replaced by its call
+  operators, which join the call graph: an algorithm whose lambda deletes, resets a `unique_ptr<A>` or clears the vector that owns the object
+  frees (`for_each(..., [](auto& p) { delete p.release(); })`). A closure that cannot be matched to operators refuses the call.
+- **std::function.** A call may reach every closure type that the module makes a `std::function` of (found in the library's
+  `_Function_handler`/`_Base_manager` instances), and an unknown callable (a function pointer, `bind`) frees; a copy, assignment, `reset` or
+  destructor may free when the destructor of one of those closures does.
+
+The rule is deliberately coarse (a function that holds such a closure and also deletes some other object is refused, and so is `new`/`delete` of a local).
+Limits: the list of standard identifiers is fixed, and a plain standard container is trusted not to free the object even when its element is one the list admits
+(an element is plain only if it is a scalar, string or another plain instantiation, so it owns nothing of the program's); a frame that makes no closure over
+this is not guarded at all (`this_*` closures only: a `std::function` over a reference parameter has the plain-reference gap, and the fixtures of `closures/` keep their
+library calls). Not covered: an explicit destructor
+call of a class whose destructor is trivial (no call is emitted, nothing is freed), and an object freed through a global owner by a callee the module cannot see.
+
+**Not covered, still refused.** The common first-party shape `S->def_command("x", [this](Call& c) { ... })` hands the closure to a function that
+stores it: refused, correctly. `[*this]` (a copy of the object, an unnamed field of class type) keeps no layout. A lambda with a captured
+pack or a second unnamed pointer field (none exists in the front end's output) keeps no layout. `delete this` in a function with no closure local is not caught (`delete this; return v;`, as before), and a callee that deletes the object is the plain-reference gap above.
+First-party code has `if (--refs == 0) delete this;` in a few reference-counted release functions, none of which builds a closure.
 
 ### Library contracts, sixth batch (`tests/pathb-borrow/library6/`)
 
@@ -2144,6 +2325,63 @@ its exit status (83 exit 3, 8 exit 0), and no file gained a refusal. The drop is
 (`std::string::_M_disjunct`) and the error categories. `tests/pathb-borrow/run.sh` passes 1922 (after merging #2730), `tests/pathb-ir/run.sh` and `tests/borrowck/run.sh`
 pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the
 `no_such_file.ir` stderr difference).
+
+### Library contracts, ninth batch (`tests/pathb-borrow/library9/`)
+
+Chosen from the candidates the eighth batch left open (`std::array`, `std::optional`, `std::minmax`, `vector<pair<..>>::emplace_back(a, b)`, by-value `std::string_view`,
+`__copy_m`), each re-checked against the checker and libstdc++ (GCC 13 headers: `<array>`, `<optional>`, `<bits/stl_algo.h>`, `<bits/stl_pair.h>`,
+`<bits/vector.tcc>`) before any contract was written; only the ones that could be stated soundly landed.
+
+**Landed**
+
+- `std::pair<const A &, const B &>(const A &, const B &)` (`_ZNSt4pairIRK..EC1ES`, `EC2ES`): the two members are the arguments' addresses, `(into 0 0 (from-arg 1 0 shared))`
+  and `(into 0 8 (from-arg 2 0 shared))`. libstdc++'s constructor only stores the two references (`pair(const _T1& __a, const _T2& __b) : first(__a), second(__b)`); nothing is read or
+  written through them and it cannot throw. The match is structural on the mangled name (`pair<const T &, const T &>` of a builtin `T`, `IRK<letter>S1_E`): a pair with a pointer-valued member (`pair<const int &, const int *>`) holds the value, not the argument's address, and an earlier looser pattern gave it a false `inactive-loan` error (`pair_ptr_member_*_refused.cpp`).
+- `std::minmax(const T &, const T &)` of a builtin `T` (one template per builtin letter, `_ZSt6minmaxI<letter>ESt4pairIRK..`): the result pair's members are each *either* argument,
+  `(into 0 0 (from-arg 1 0 shared)) (into 0 0 (from-arg 2 0 shared)) (into 0 8 ...) (into 0 8 ...)`; both arguments are read. The pair is a value of references, so it is valid while
+  both arguments are: a dead local (`use-after-scope`), a pair of temporaries (`use-after-scope` at the use), and the pair returned from the function that made it (refused) are
+  rejected (`library9/minmax_*.cpp`). A class `T` has no contract: `minmax` calls the program's `operator<`. Two checker changes make this expressible:
+  (1) several `into` effects for the **same** destination pointer are now a union (the second used to overwrite the first, which would have kept only one of the two sources);
+  (2) the "sources of one argument must be disjoint" check of a contract no longer applies to the *same* shared, non-owned range named twice (two shared loans of one range coexist; other overlaps stay refused, `returned/two_offsets_overlap.ir`).
+  `std::min`/`std::max` already had inferred two-source summaries. `std::minmax` of an initializer list, or with a comparison, is still refused.
+- `std::vector<std::pair<A, B>>::emplace_back(a, b)` (`library9/emplace_pair_*.cpp`): `(args write copy copy)`. Accepted only when the element is a `std::pair` with no reference member (a reference member is a pointer in the layout, so a pair with a pointer member must have no `R`/`O` in its template arguments: `vector<pair<const int &, const int &>>::emplace_back(a, b)` would keep the locals' addresses, `emplace_ref*_refused.cpp`) whose members are pointers, a scalar,
+  a `std::string` or a plain struct (no pointer, reference or view member), and every argument is a scalar, a string literal or a pointer (a pointer is `keep`: it must be external or null, as for
+  `vector<T *>::emplace_back`). A `std::string` argument is not described: the name pattern cannot tell an lvalue (copied) from an rvalue (moved from). A `std::string_view` member
+  (`pair<int, string_view>`) is not described. The vector's usual invalidation applies (`emplace_pair_invalidate_refused.cpp`: a reference taken before the call is a `loan-conflict` after it).
+- **A soundness fix found on the way.** The one-argument `vector<T>::emplace_back` contracts copied their argument as an element whatever `T` was, so
+  `std::vector<std::string_view> v; { std::string s(...); v.emplace_back(s); } v[0]` was *accepted* (the element keeps `s`'s buffer address), and so was
+  `vector<std::reference_wrapper<int>>::emplace_back(local)`. Every `vector::emplace_back` contract now requires the element to keep no local address whatever it is built from: a pointer
+  (bounded by `keep`), a type whose copy keeps none (a scalar, a `std::string`, a plain struct), the argument's own type (`unique_ptr` moved in), or a `unique_ptr` built from an external
+  pointer (`system_effects_emplace_element?`). `library9/emplace_view_refused.cpp` and `emplace_refwrap_refused.cpp` are the former false acceptances, now refused. Not fixed: the
+  same hole in `std::deque::emplace_back` (its element type is not recoverable from the deque's layout the way a vector's is; still `copy`/`move` on any element).
+
+**Not added, and why**
+
+- `std::array<T, N>` (`operator[]`, `at`, `front`, `back`, `data`): re-examined, still unsound to describe. Its elements are bytes of the object itself, and `(from-arg K OFF KIND)` names one
+  offset, so `a[1] = 3; return a[2];` would read element 0's initialization for element 2. The checker's own *ranged* pointer would be the right result, but a read through one requires
+  every byte of the range initialized and a write through one initializes nothing (`## Array indexing`), so `std::array<int, 4> a; a[0] = 1; ... a[0]` (safe code: each element is written
+  before it is read) would become a checker **error**, not a refusal. `at` also calls `__throw_out_of_range_fmt`, which has no contract. Needs a ranged form whose reads refuse (not
+  error) on bytes that are not initialized, and which initializes per-element on a constant index; left for a checker change.
+- `std::optional` (`operator*`, `operator->`, `value`, `value_or`, `has_value`, construction and destruction of an engaged payload): `_M_is_engaged` has had a contract since the fourth batch (`optional_dead_flag.cpp`).
+  The payload is a union the layouts never claim initialized, so a read through `_M_get` is refused by the checker's own initialization tracking, not by a missing contract;
+  describing it would need the engaged flag tracked as a fact (`*o` of a disengaged optional is a read of uninitialized bytes, which `library4/optional_disengaged_deref_refused.cpp`
+  keeps refused). `value()` / `value_or()` check the flag themselves, but their result is a reference into a payload the layouts do not name; destruction of an `optional<std::string>` runs
+  `std::destroy_at` of a field, which `heap` refuses. No change.
+- A `std::string_view` parameter taken **by value**: a callee that reads through the view's pointer (`s[0]`, `s.data()[i]`) has no inferred summary, deliberately
+  (`byval_deref_refused.cpp`, "a pointer a by-value argument holds is never read as external memory in a summary body"): the view's length is not tied to the buffer, and a `byval-deep`
+  form checks only the caller's side, so a body reading past the length would be accepted (the sixth batch's review found exactly that for `operator<<(string_view)`). Unchanged.
+- `std::__copy_move<..>::__copy_m<T, T>` and the `memmove` family over raw pointer ranges: the extents of the source `[first, last)` and the destination are a pointer difference no
+  contract form names (the fifth batch's reason, unchanged). A sound form would be `(args (counted-range-of 0 1) ...)`, i.e. a count taken from `last - first`, with the destination
+  checked against it; that is a new argument form in all three call-effects parsers, not a contract.
+
+**Census** (`lib/poly`, 13 files, 2 do not dump): inferred/checked/refused 2594/3003/2133 -> 2591/2999/2129, errors 0 before and after, no file changed its exit status (11 exit 3). Only
+`nfcpoly_c.cpp` moved (refused 145 -> 141): the `emplace_back(free_userdata, userdata)` of a `vector<pair<void (*)(void *), void *>>` is now contracted, so its four library
+instantiations (`emplace_back`, `_M_realloc_insert`, `construct_at`, `allocator_traits::construct`) are no longer walked. No function became checked: the batch's
+candidates are rare in first-party code, and the large ranked groups are not library contracts at all (the eighth batch's ranking).
+
+Verification: `tests/pathb-borrow/run.sh` (2108 pass), `tests/pathb-ir/run.sh`, `tests/borrowck/run.sh` pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the
+same stdout, stderr and status as CRuby (the other is the `no_such_file.ir` stderr difference); the accepted fixtures were compiled and run under `-fsanitize=address,undefined`
+(clean), and the rejected ones that really dangle (`minmax_dead_refused`, `minmax_temp_refused`, `emplace_refwrap_refused`) are reported `stack-use-after-scope` by ASan.
 
 ### Library contracts, eighth batch (`tests/pathb-borrow/library8/`)
 

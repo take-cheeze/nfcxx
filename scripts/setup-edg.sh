@@ -105,6 +105,12 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null; then
   "$root/scripts/win-predef.rb" "$base/lib_win64/predefined_macros.txt"
   mkdir -p "$base/lib_mingw64" && "$root/scripts/win-predef.rb" --mingw64 "$base/lib_mingw64/predefined_macros.txt"
 fi
+# linux_csky (bare-metal CK803): csky-elf-g++'s predefined macros, when the toolchain is there (CSKY_PREFIX, as in
+# scripts/pathb-cc.rb)
+if command -v "${CSKY_PREFIX:-csky-elf-}g++" >/dev/null; then
+  mkdir -p "$base/lib_linux_csky" &&
+    "$root/scripts/win-predef.rb" --csky "$base/lib_linux_csky/predefined_macros.txt" "${CSKY_PREFIX:-csky-elf-}g++"
+fi
 if ! echo 'int main(void){return 0;}' | gcc -Werror=return-mismatch -x c -fsyntax-only - 2>/dev/null; then
   sed -i '/-Wno-error=return-mismatch/d' "$base/edg_eccp_config"
 fi

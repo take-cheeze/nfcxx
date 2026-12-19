@@ -213,6 +213,12 @@ rm -rf "$base/include"; ln -s "$src/include_c++" "$base/include"
 if command -v x86_64-w64-mingw32-gcc >/dev/null; then
   mkdir -p "$base/lib_mingw64" && "$root/scripts/win-predef.rb" --mingw64 "$base/lib_mingw64/predefined_macros.txt"
 fi
+# linux_csky (bare-metal CK803): csky-elf-g++'s predefined macros, when the toolchain is there (CSKY_PREFIX, as in
+# scripts/pathb-cc.rb)
+if command -v "${CSKY_PREFIX:-csky-elf-}g++" >/dev/null; then
+  mkdir -p "$base/lib_linux_csky" &&
+    "$root/scripts/win-predef.rb" --csky "$base/lib_linux_csky/predefined_macros.txt" "${CSKY_PREFIX:-csky-elf-}g++"
+fi
 
 cd "$tree"
 if [ "$emscripten" = 1 ]; then

@@ -992,11 +992,14 @@ bool g_inline_calls = true;
 bool g_rt_direct = true;
 // the largest frame it unrolls (one store a register); a larger one calls mrbbc_method_enter_bind
 constexpr unsigned long kEnterInlineMax = 64;
+// MRBBC_SYMTAB_HEAD (mrbrt.h): the indexes a two-byte Thumb movs loads
+constexpr std::size_t kSymtabHead = 256;
 bool g_no_mul_inline = false;
 bool g_sym_ids = false;
 bool g_strip_symtab = false;
 bool g_no_sym_names = false;
 bool g_ivar_slot_hints = false;  // LowerOptions::ivar_slot_hints
+bool g_def_rows3 = false;        // LowerOptions::def_rows3
 bool g_def_rom = true;  // DEF_ROM (LowerOptions::no_def_rom)
 bool g_const_rom = true;  // CONST_ROM (LowerOptions::no_const_rom; --sym-ids only: a node's name is a static symbol)
 // report_refusals collects here instead of letting the first refusal end the module (nullptr: a refusal is thrown).
@@ -2849,7 +2852,7 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
   for (std::size_t i = 0; i < layout.size(); ++i) lt << " (scalar " << i * L << " long (const long " << layout[i] << "))";
   lt << "))\n";
   sh.data << lt.str();
-  const std::string init = "(eval (call void &\"mrbbc_symtab_init\"";
+  const std::string init = "(eval (call void &\"mrbbc_symtab_init";
   std::size_t pos = sh.functions.find(init);
   if (pos == std::string::npos) throw std::runtime_error("CONST_ROM: the module has no mrbbc_symtab_init call");
   pos = sh.functions.find('\n', pos) + 1;
@@ -3002,7 +3005,7 @@ void def_rom_data(Shared &sh, const mrb::Irep &root, bool names_null) {
   std::multimap<std::pair<const mrb::Irep *, std::size_t>, std::size_t> at;
   for (std::size_t i = 0; i < n; ++i) at.emplace(std::make_pair(sh.def_rom_sites[i].irep, sh.def_rom_sites[i].pc), i);
   const std::vector<std::size_t> order = boot_order(root, n, at);
-  const long P = g_pointer_bytes, rb = names_null ? 6 : 4;
+  const long P = g_pointer_bytes, rb = !names_null ? 4 : g_def_rows3 ? 3 : 6;
   const long size = (8 + 3 * P + 11 + 7) / 8 * 8;  // (the MRun, then its first row's index and the body's mode: MRunRom)
   // A node is a group of sites: a site and the ones after it in the same body on the same chain whose rows follow its rows
   // in the tables, with nothing between them that runs code (def_rom_inert), so the head's call defines the rows of all
@@ -5592,6 +5595,8 @@ void emit_kwargs(Ctx &c, const std::string &argv, unsigned n, unsigned kidx, uns
 // The operands are IR operands: argv is the argument vector (a slot, or a pointer the runtime made for a splat), argc the
 // count of positional arguments (the callee's optional parameters depend on it), and kw is 1 when the call gave keyword
 // arguments (its hash is argv[argc+1]).
+long accessor_slot(const Shared &sh, int m);  // (defined with the layouts, IVAR_LAYOUT)
+
 // The body of an accessor's branch (Shared::accessors), inlined at the call site, as miura1729/mruby's JIT inlines a method
 // of three instructions whose second is GETIV or SETIV ("アクセサのインライン化"): the instance variable of the receiver
 // (argv[0]) through an inline-cache cell of this site (emit_getiv, mrbbc_setiv_ic) instead of a call of the accessor's
@@ -5603,14 +5608,18 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
   c.line("(eval (call void &\"mrbbc_method_frame\" (const long 0)))");
   if (g_no_ic) {
     const std::string name = sym_iv_arg(sh, acc.first);
+    const long slot = accessor_slot(sh, m);  // (--ivar-slot-hints: mrbbc_getiv_s checks the receiver's layout)
+    const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
     if (acc.second) {
       const std::string v = c.fresh();
       c.line("(let " + v + " (ptr unsigned_char) (offset " + argv + " " + std::to_string(kV()) + "))");
-      c.line("(eval (call void &\"" + sym_iv_fn(sh, acc.first, "mrbbc_setiv") + "\" " + argv + " " + name + " " + v + "))");
+      const std::string fn = slot >= 0 ? std::string("mrbbc_setiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_setiv");
+      c.line("(eval (call void &\"" + fn + "\" " + argv + " " + name + " " + v + hint + "))");
       c.line("(copy " + vsize() + " " + ret + " " + v + ")");
       return;
     }
-    c.line("(eval (call void &\"" + sym_iv_fn(sh, acc.first, "mrbbc_getiv") + "\" " + ret + " " + argv + " " + name + "))");
+    const std::string fn = slot >= 0 ? std::string("mrbbc_getiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_getiv");
+    c.line("(eval (call void &\"" + fn + "\" " + ret + " " + argv + " " + name + hint + "))");
     return;
   }
   if (acc.second) {
@@ -7400,7 +7409,7 @@ bool unknown_const_recv(const Shared &sh, const mrb::Irep &irep, const std::vect
   return unknown_const_value(sh, irep, insns, idx, in.args.at(0));
 }
 
-// A load or a move, the only instructions allowed between a LOADSELF and the call that self_receiver looks at.
+// A load or a move: writes one register and calls nothing.
 bool is_load_or_move(int op) {
   switch (op) {
     case mrb::OP_LOADI_0: case mrb::OP_LOADI_1: case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4:
@@ -7414,28 +7423,29 @@ bool is_load_or_move(int op) {
   }
 }
 
-// Whether the receiver register of the call at insns[idx] is self: LOADSELF wrote it, and only loads and moves that do not
-// write or read it come between that LOADSELF and the call, with no jump landing in between. `self.value = 4` is that shape
-// (LOADSELF, LOADI, SEND), and a private method may be called on self (Ruby 2.7 and later). Anything else is not self.
+// Whether the receiver register of the call at insns[idx] is self: the nearest instruction before the call that sets it is a
+// LOADSELF, and no jump from outside that range lands in it. The arguments between (a call, a ternary) use higher registers.
+// A private method may be called on self (`self.value = n + 1`, Ruby 2.7 and later).
 bool self_receiver(const std::vector<mrb::Insn> &insns, std::size_t idx, unsigned reg) {
-  for (std::size_t j = idx; j-- > 0;) {
-    const mrb::Insn &in = insns[j];
-    if (in.op == mrb::OP_LOADSELF && in.args[0] == reg) {
-      for (const mrb::Insn &jmp : insns) {
-        if (!is_jump_op(jmp.op)) continue;
-        for (std::size_t k = 0; k < jmp.args.size() && k < 2; ++k) {
-          const std::size_t t = jump_target(jmp, s16(jmp.args[k]));
-          if (t > in.pc && t <= insns[idx].pc) return false;
-        }
-      }
-      return true;
-    }
-    if (!is_load_or_move(in.op)) return false;
-    for (const std::uint32_t r : in.args) {
-      if (r == reg) return false;
+  std::size_t j = idx;
+  bool found = false;
+  while (j-- > 0) {
+    const mrb::Insn &w = insns[j];
+    if (is_jump_op(w.op) || ext_prefix(w) || w.args.empty()) continue;
+    if (w.args[0] == reg) {
+      found = true;
+      break;
     }
   }
-  return false;
+  if (!found || insns[j].op != mrb::OP_LOADSELF) return false;
+  const std::size_t from = insns[j].pc, to = insns[idx].pc;
+  for (const mrb::Insn &jmp : insns) {
+    if (!is_jump_op(jmp.op) || (jmp.pc > from && jmp.pc < to)) continue;
+    const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
+    const std::size_t target = jump_target(jmp, s16(off));
+    if (target > from && target <= to) return false;
+  }
+  return true;
 }
 
 // The name a send's first argument register reg holds when a LOADSYM or a STRING loaded it before the call (`obj.send(:foo)`,
@@ -8278,6 +8288,22 @@ std::map<std::string, std::string> g_ivar_tables;               // a cref -> the
 std::string ivar_cref(std::string s) {
   for (std::size_t p = s.find('|'); p != std::string::npos; p = s.find('|', p + 2)) s.replace(p, 1, "::");
   return s;
+}
+
+// The slot of an attribute accessor's instance variable (Shared::accessors, m) in its owner class's layout, or -1. With
+// --ivar-slot-hints it is passed to mrbbc_getiv_s and mrbbc_setiv_s, which check the name at that slot of the receiver's
+// layout, so a subclass's instance (a layout of its own) takes the lookup. The owner is acc_owners (a class body's
+// attr_reader or attr_writer; a module's accessor has no layout).
+long accessor_slot(const Shared &sh, int m) {
+  if (!g_no_ic || !g_sym_ids || !g_ivar_slot_hints) return -1;
+  const auto &acc = sh.accessors.at(m);
+  if (g_strip_symtab && sh.keep_names.count(acc.first) != 0) return -1;
+  const auto owner = sh.acc_owners.find(m);
+  if (owner == sh.acc_owners.end()) return -1;
+  const auto lay = g_ivar_layout.find(ivar_cref(owner->second));
+  if (lay == g_ivar_layout.end()) return -1;
+  const auto at = std::find(lay->second.begin(), lay->second.end(), acc.first);
+  return at == lay->second.end() ? -1 : static_cast<long>(at - lay->second.begin());
 }
 
 // whether a block runs with the self of the method it is made in (not a rebinding send's block, block_self_prepare)
@@ -24642,13 +24668,16 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
 void lower_accessor(Shared &sh, int id) {
   const auto &acc = sh.accessors.at(id);
   const std::string ivar = sym_iv_arg(sh, acc.first);
+  const long slot = accessor_slot(sh, id);  // (--ivar-slot-hints: mrbbc_getiv_s and mrbbc_setiv_s check the receiver's layout)
+  const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
   std::ostringstream fn;
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
      << kMethodParams << ")\n";
   fn << "  (eval (call void &\"mrbbc_method_frame\" (const long 0)))\n";
   if (acc.second) {
+    const std::string setter = slot >= 0 ? std::string("mrbbc_setiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_setiv");
     fn << "  (let %6 (ptr unsigned_char) (offset %1 " << kV() << "))\n"
-       << "  (eval (call void &\"" << sym_iv_fn(sh, acc.first, "mrbbc_setiv") << "\" %1 " << ivar << " %6))\n";
+       << "  (eval (call void &\"" << setter << "\" %1 " << ivar << " %6" << hint << "))\n";
     if (!g_rc_counts && (kV() == 4 || kV() == 8)) {
       const std::string ty = kV() == 4 ? "int" : "long";
       fn << "  (let %7 " << ty << " (load " << ty << " %6))\n"
@@ -24658,7 +24687,8 @@ void lower_accessor(Shared &sh, int id) {
       return;
     }
   }
-  fn << "  (eval (call void &\"" << sym_iv_fn(sh, acc.first, "mrbbc_getiv") << "\" %0 %1 " << ivar << "))\n"
+  const std::string getter = slot >= 0 ? std::string("mrbbc_getiv_s") : sym_iv_fn(sh, acc.first, "mrbbc_getiv");
+  fn << "  (eval (call void &\"" << getter << "\" %0 %1 " << ivar << hint << "))\n"
      << "  (return (const int 0)))\n";
   sh.functions += fn.str();
 }
@@ -25412,6 +25442,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_def_rows3 = options.def_rows3;
   g_def_rom = !options.no_def_rom;
   g_const_rom = !options.no_const_rom;
   set_module_options(options);
@@ -25518,6 +25549,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_def_rows3 = options.def_rows3;
   set_module_options(options);
   Shared sh;
   load_world(sh, options);
@@ -25631,6 +25663,73 @@ void static_names_table(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_static_names_init\" @\"mrbbc_static_names\" (const long " + std::to_string(n) + ")))\n");
 }
 
+// The name table as one string blob, a name that ends another stored as its tail, and a little-endian 16-bit offset per
+// index (mrbrt.c's sym_at). Offsets past 64 KiB: an index at or past `split` whose 16 bits are below `high` adds 0x10000.
+// That holds because the blob starts with `high` bytes of groups whose indexes are all below `split` and ends with `high`
+// bytes of groups whose indexes are all at or past it. False when the names do not fit that form.
+struct SymBlob {
+  std::string bytes, offs;
+  std::size_t split = 0, high = 0;
+};
+static bool pack_names(const std::vector<std::string> &names, SymBlob &out) {
+  struct Group {
+    std::size_t host, lo, hi;
+  };
+  const std::size_t n = names.size();
+  std::vector<std::string> str(n), rev(n);
+  std::vector<std::size_t> order(n), group_of(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    str[i] = names[i].substr(0, names[i].find('\0'));  // the table's readers see C strings
+    rev[i].assign(str[i].rbegin(), str[i].rend());
+    order[i] = i;
+  }
+  // in reverse order of the reversed names, a name that ends another follows it or one that the other also ends with
+  std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return rev[a] < rev[b]; });
+  std::vector<Group> groups;
+  for (std::size_t k = n; k-- > 0;) {
+    const std::size_t i = order[k];
+    if (groups.empty() || rev[groups.back().host].compare(0, rev[i].size(), rev[i]) != 0) groups.push_back({i, i, i});
+    Group &g = groups.back();
+    g.lo = std::min(g.lo, i);
+    g.hi = std::max(g.hi, i);
+    group_of[i] = groups.size() - 1;
+  }
+  std::size_t size = 0;
+  for (const Group &g : groups) size += str[g.host].size() + 1;
+  if (size > 0x20000) return false;
+  out.high = size > 0x10000 ? size - 0x10000 : 0;
+  std::vector<int> part;
+  bool fits = false;
+  for (std::size_t split : {out.high == 0 ? n : n / 2, n / 4, n - n / 4}) {
+    std::size_t bytes[3] = {0, 0, 0};
+    part.assign(groups.size(), 1);
+    for (std::size_t j = 0; j < groups.size(); ++j) {
+      part[j] = groups[j].hi < split ? 0 : groups[j].lo >= split ? 2 : 1;
+      bytes[part[j]] += str[groups[j].host].size() + 1;
+    }
+    out.split = split;
+    fits = bytes[0] >= out.high && bytes[2] >= out.high;
+    if (fits) break;
+  }
+  if (!fits) return false;
+  std::vector<std::size_t> layout(groups.size()), at(groups.size());
+  for (std::size_t j = 0; j < groups.size(); ++j) layout[j] = j;
+  std::sort(layout.begin(), layout.end(), [&](std::size_t a, std::size_t b) {
+    return std::make_pair(part[a], groups[a].host) < std::make_pair(part[b], groups[b].host);
+  });
+  for (std::size_t j : layout) {
+    at[j] = out.bytes.size();
+    out.bytes += str[groups[j].host];
+    out.bytes += '\0';
+  }
+  for (std::size_t i = 0; i < n; ++i) {
+    const std::size_t off = at[group_of[i]] + str[groups[group_of[i]].host].size() - str[i].size();
+    out.offs += static_cast<char>(off & 0xff);
+    out.offs += static_cast<char>((off >> 8) & 0xff);
+  }
+  return true;
+}
+
 void number_sym_ids(Shared &sh) {
   const std::size_t n = sh.sym_id_items.size();
   std::vector<std::size_t> uses(n, 0);
@@ -25663,8 +25762,36 @@ void number_sym_ids(Shared &sh) {
     });
     n_named = static_cast<std::size_t>(it - order.begin());
   }
+  // The table (below) as two name-ordered runs, so it needs no sorted index: the kSymtabHead most used names, whose
+  // indexes are the short immediates, then every other name of the module. Falls back to use order and an index when
+  // the runs cannot be searched (two names alike) or do not fit 16 bits.
+  std::map<std::string, std::string> name_of;
+  for (const auto &[name, item] : sh.symbols) name_of[item] = name;
+  std::vector<std::string> items;  // the table
+  bool runs = false;
+  if (!g_strip_symtab) {
+    for (std::size_t k = 0; k < n; ++k) items.push_back(sh.sym_id_items[order[k]]);
+    const std::set<std::string> indexed(items.begin(), items.end());
+    std::set<std::string> names;
+    for (const auto &[name, item] : sh.symbols) {
+      if (indexed.count(item) == 0 && name.find('\0') == std::string::npos) items.push_back(item);
+    }
+    for (const std::string &item : items) names.insert(name_of[item].c_str());  // as the runtime compares them
+    runs = names.size() == items.size() && items.size() <= 65535;
+    if (runs) {
+      const auto by_name = [&](const std::string &a, const std::string &b) { return name_of[a] < name_of[b]; };
+      const auto tail = items.begin() + static_cast<std::ptrdiff_t>(std::min(items.size(), kSymtabHead));
+      std::sort(items.begin(), tail, by_name);
+      std::sort(tail, items.end(), by_name);
+    }
+  }
   std::vector<std::size_t> index(n);
   for (std::size_t k = 0; k < n; ++k) index[order[k]] = k;
+  if (runs) {  // a name's index is where its item went
+    std::map<std::string, std::size_t> at;
+    for (std::size_t k = 0; k < items.size(); ++k) at.emplace(items[k], k);
+    for (std::size_t k = 0; k < n; ++k) index[k] = at.at(sh.sym_id_items[k]);
+  }
   std::string out;
   out.reserve(text.size());
   std::size_t from = 0;
@@ -25700,35 +25827,46 @@ void number_sym_ids(Shared &sh) {
     return;
   }
   // The table is every symbol name of the module (the ones sym_arg indexes first), so the runtime keeps them in ROM
-  // (mrbrt.c's ROM symbols) with a name-sorted index to find them by; past 65535 names there is no index.
-  std::map<std::string, std::string> name_of;
-  for (const auto &[name, item] : sh.symbols) name_of[item] = name;
-  std::vector<std::string> items;
-  for (std::size_t k = 0; k < n; ++k) items.push_back(sh.sym_id_items[order[k]]);
-  {
-    const std::set<std::string> indexed(items.begin(), items.end());
-    for (const auto &[name, item] : sh.symbols) {
-      if (indexed.count(item) == 0 && name.find('\0') == std::string::npos) items.push_back(item);
-    }
-  }
+  // (mrbrt.c's ROM symbols); past 65535 names it cannot find them by name.
   const std::size_t total = items.size();
-  std::vector<std::size_t> by_name(total);
-  for (std::size_t k = 0; k < total; ++k) by_name[k] = k;
-  std::sort(by_name.begin(), by_name.end(), [&](std::size_t a, std::size_t b) { return name_of[items[a]] < name_of[items[b]]; });
-  const bool sorted = total > 0 && total <= 65535;
-  bool unique = true;  // (two indexed items of one name cannot be told apart by the search)
-  for (std::size_t k = 1; k < total; ++k) unique = unique && name_of[items[by_name[k - 1]]] != name_of[items[by_name[k]]];
-  std::string sorted_bytes;
-  if (sorted && unique) {
-    for (std::size_t k : by_name) {
-      sorted_bytes += static_cast<char>(k & 0xff);
-      sorted_bytes += static_cast<char>(k >> 8);
+  if (runs && total > 0) {
+    std::vector<std::string> names;
+    names.reserve(total);
+    for (const std::string &item : items) names.push_back(name_of[item]);
+    SymBlob blob;
+    if (pack_names(names, blob)) {
+      add_data(sh, "mrbbc_symblob", blob.bytes);
+      add_data(sh, "mrbbc_symoffs", blob.offs);
+      out.insert(body, "  (eval (call void &\"mrbbc_symtab_init_blob\" @\"mrbbc_symblob\" @\"mrbbc_symoffs\" (const long " +
+                           std::to_string(total) + ") (const long " + std::to_string(blob.split) + ") (const long " +
+                           std::to_string(blob.high) + ")))\n");
+      text = std::move(out);
+      for (std::size_t k = 0; k < total; ++k) sh.symtab_at.emplace(items[k], k);
+      return;
     }
-    add_data(sh, "mrbbc_symtab_sorted", sorted_bytes);
   }
-  out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" @\"mrbbc_symtab\" (const long " +
-                       std::to_string(sorted && unique ? total : 0) + ") @\"" +
-                       (sorted && unique ? "mrbbc_symtab_sorted" : "mrbbc_symtab") + "\"))\n");
+  std::string searched = "\"mrbbc_symtab\"";
+  std::size_t count = total;
+  if (!runs) {
+    std::vector<std::size_t> by_name(total);
+    for (std::size_t k = 0; k < total; ++k) by_name[k] = k;
+    std::sort(by_name.begin(), by_name.end(), [&](std::size_t a, std::size_t b) { return name_of[items[a]] < name_of[items[b]]; });
+    bool unique = total > 0 && total <= 65535;  // (two items of one name cannot be told apart by the search)
+    for (std::size_t k = 1; k < total; ++k) unique = unique && name_of[items[by_name[k - 1]]] != name_of[items[by_name[k]]];
+    std::string sorted_bytes;
+    if (unique) {
+      for (std::size_t k : by_name) {
+        sorted_bytes += static_cast<char>(k & 0xff);
+        sorted_bytes += static_cast<char>(k >> 8);
+      }
+      add_data(sh, "mrbbc_symtab_sorted", sorted_bytes);
+      searched = "\"mrbbc_symtab_sorted\"";
+    } else {
+      count = 0;
+    }
+  }
+  out.insert(body, "  (eval (call void &\"mrbbc_symtab_init\" @\"mrbbc_symtab\" (const long " + std::to_string(count) +
+                       ") @" + searched + "))\n");
   text = std::move(out);
   const std::size_t pb = static_cast<std::size_t>(g_pointer_bytes);
   sh.data << "(global \"mrbbc_symtab\" (const (array " << total << " (ptr char))) " << total * pb << " " << pb << " (static) (init";
@@ -26037,6 +26175,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_def_rows3 = options.def_rows3;
   set_module_options(options);
   const mrb::Irep &root = module.root;
   Shared sh;
@@ -26349,21 +26488,66 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   class_cells_data(sh);
   def_rom_fold(sh);
   // with the symbol table, a def's name is its two-byte index there, after its info (mrbrt.c's MRun): no table of addresses
-  // (not in module mode: the modules share the runtime's one symbol table)
+  // (not in module mode: the modules share the runtime's one symbol table). --def-rows3: the index and a byte into pal
   bool def_idx = !g_module_mode && !sh.def_names.empty() && !sh.symtab_at.empty() && sh.symtab_at.size() <= 65535;
   for (const std::string &item : sh.def_names) def_idx = def_idx && sh.symtab_at.count(item) != 0;
-  if (def_idx) {
-    std::string info;
+  // --def-rows3: info: the rows; pal: the distinct (flags, min, max); segs: (first row, its method number) of each run of
+  // rows whose method numbers follow one another
+  std::string info, pal, segs;
+  bool rows3 = def_idx && g_def_rows3;
+  if (rows3) {
+    std::map<std::string, int> pal_at;
+    unsigned next_id = 0;
+    for (std::size_t i = 0; i < sh.def_names.size(); ++i) {
+      const std::size_t k = sh.symtab_at.at(sh.def_names[i]);
+      const unsigned w = static_cast<unsigned char>(sh.def_info[4 * i]) |
+                         static_cast<unsigned char>(sh.def_info[4 * i + 1]) << 8;
+      const unsigned id = w & 0x3fff;
+      std::string key(1, static_cast<char>(w >> 14));
+      key += sh.def_info.substr(4 * i + 2, 2);
+      auto it = pal_at.find(key);
+      if (it == pal_at.end()) {
+        it = pal_at.emplace(key, static_cast<int>(pal_at.size())).first;
+        pal += key;
+      }
+      if (it->second > 255 || i > 0xffff) throw std::runtime_error("--def-rows3: too many defs or distinct arities");
+      info += static_cast<char>(k & 0xff);
+      info += static_cast<char>(k >> 8);
+      info += static_cast<char>(it->second);
+      if (i == 0 || id != next_id) {
+        for (const unsigned v : {static_cast<unsigned>(i), id}) {
+          segs += static_cast<char>(v & 0xff);
+          segs += static_cast<char>(v >> 8);
+        }
+      }
+      next_id = id + 1;
+    }
+  } else if (def_idx) {
     for (std::size_t i = 0; i < sh.def_names.size(); ++i) {
       const std::size_t k = sh.symtab_at.at(sh.def_names[i]);
       info += sh.def_info.substr(4 * i, 4);
       info += static_cast<char>(k & 0xff);
       info += static_cast<char>(k >> 8);
     }
+  }
+  if (def_idx) {
     const std::string op = "@\"mrbbc_defn\"";
     std::string &t = sh.functions;
     for (std::size_t at = t.find(op); at != std::string::npos; at = t.find(op, at)) t.replace(at, op.size(), "(const long 0)");
     add_data(sh, "mrbbc_defi", info);
+    if (rows3) {
+      add_data(sh, "mrbbc_defp", pal);
+      add_data(sh, "mrbbc_defs", segs);
+      // before the first def table call
+      std::size_t body = t.find("(function \"mrb_irep_0\" ");
+      if (body == std::string::npos) throw std::runtime_error("--def-rows3: the module has no mrb_irep_0");
+      body = t.find('\n', body) + 1;
+      // (after the slots and the symbol table's own init)
+      const std::string symtab = "  (eval (call void &\"mrbbc_symtab";
+      while (t.compare(body, 8, "  (slot ") == 0 || t.compare(body, symtab.size(), symtab) == 0) body = t.find('\n', body) + 1;
+      t.insert(body, "  (eval (call void &\"mrbbc_def_compact\" @\"mrbbc_defi\" @\"mrbbc_defp\" @\"mrbbc_defs\" (const long " +
+                         std::to_string(segs.size() / 4) + ")))\n");
+    }
   } else {
     emit_name_items(sh, "mrbbc_defn", sh.def_names);
     if (!sh.def_names.empty()) add_data(sh, "mrbbc_defi", sh.def_info);

@@ -1,0 +1,1 @@
+- mrbbc: `pathb-c-emit.rb --presym=HEADER` defines `nfcx_presym_names` in the lowered world over its symbol blob, for a program built with `-DNFCX_PRESYM_EXTERN`, so the names are not stored twice.
