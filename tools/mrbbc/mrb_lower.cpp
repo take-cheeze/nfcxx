@@ -5561,7 +5561,7 @@ void emit_vargs_make(Ctx &c, const VargsArg &a, const std::string &dst) {
     c.line(vrest_pass_make(a, dst));
   } else if (a.param < 0) {
     c.line("(eval (call void &\"mrbbc_ary_lit\" " + dst + " $\"" + a.slot + "\" (const long " + num(a.n) + ")))");
-  } else {
+  } else if (!c.vmask.empty()) {  // (no mask: this body takes no request, dst holds the array)
     c.line("(eval (call void &\"mrbbc_vargs_make\" " + dst + " $\"" + a.slot + "\" " + c.vmask + " (const long " +
            num(1LL << a.param) + ")))");
   }
@@ -10182,7 +10182,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool method_new = !has_blk && n == 1 && k == 0 && name == "method";
   // Module#instance_method and public_instance_method (mrbbc_instance_method), Method#unbind, UnboundMethod#bind and
   // bind_call (mrbbc_method_unbind, mrbbc_method_bind, mrbbc_method_bind_call), when the program defines none of them
-  const bool inst_method = !dispatch && !has_blk && n == 1 && k == 0 && (name == "instance_method" || name == "public_instance_method");
+  const bool inst_method = !has_blk && n == 1 && k == 0 && (name == "instance_method" || name == "public_instance_method");
   const bool unbind_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "unbind";
   const bool bind_call1 = !dispatch && !has_blk && n == 1 && k == 0 && name == "bind";
   const bool bind_call_n = !dispatch && !has_blk && n >= 1 && n != 15 && k == 0 && name == "bind_call";
@@ -22154,10 +22154,15 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
         refuse_or_record(fname, mname, why);
         continue;
       }
-      refuse_or_record(fname, mname, std::string("refused: a class << body with ") + in.name +
+      const std::string why2 = std::string("refused: a class << body with ") + in.name +
                                          " (defs, attr_reader, attr_writer and attr_accessor of symbols, alias, alias_method of"
                                          " symbols, private, public or protected with no arguments, constants of a class << self"
-                                         " and code that does not use self are lowered; pc " + std::to_string(in.pc) + ")");
+                                         " and code that does not use self are lowered; pc " + std::to_string(in.pc) + ")";
+      if (g_report == nullptr && lenient_mode()) {
+        sh.lenient_why[{&irep, in.pc}] = why2;
+        continue;
+      }
+      refuse_or_record(fname, mname, why2);
     }
   }
   // A define_method body (Shared::dm_bodies) and the blocks in it run as the method's body, with its receiver as self. Its super
