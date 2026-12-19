@@ -3329,9 +3329,10 @@ bool mruby_builtin_name(const std::string &name) {
 // taken: a call of one that the lowering does not run stays refused (it is more likely the builtin than an accessor).
 // Whether a call of a name the program defines nowhere may be a method that a define_method of a name known only at run time made
 // (Shared::dm_dynamic): it is looked up on the receiver at run time, as the lowered calls of such names are (lower_send's
-// dispatch), with no keyword arguments, splat or block, and not a builtin's name.
+// dispatch), with keyword arguments or a block too, not a splat, and not a builtin's name.
 bool dyn_dm_call(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
-  return sh.dm_dynamic && k == 0 && !has_blk && n != 15 && !mruby_builtin_name(name);
+  (void)k; (void)has_blk;
+  return sh.dm_dynamic && n != 15 && !mruby_builtin_name(name);
 }
 
 bool dyn_attr_call(const Shared &sh, const std::string &name, unsigned n, unsigned k, bool has_blk) {
@@ -5800,6 +5801,15 @@ CallArgs emit_call_args(Ctx &c, const std::string &key, const std::string &self,
   r.argv = "$\"" + key + "\"";
   r.argc = "(const long " + num(n) + ")";
   return r;
+}
+
+// A blockless builtin iterator (times, each_byte, each_char, each_line) whose value is kept, not consumed by the next call: the
+// Enumerator of to_enum(:name) on the receiver R[a] (mrbbc_to_enum; the name is a producer the runtime knows, enumbi_known),
+// left in R[a]. The Symbol goes to R[a+1], the call's own register.
+void emit_blockless_enum(Ctx &c, Shared &sh, const std::string &name, unsigned a, std::size_t pc) {
+  c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(a + 1) + " " + sym_str_arg(sh, name) + "))");
+  const CallArgs ca = emit_call_args(c, "tmargv" + std::to_string(pc), c.reg(a), a, 1, 0);
+  c.line("(eval (call void &\"mrbbc_to_enum\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
 }
 
 // The vector of a forwarding call `f(*a)` of a rest parameter that is not made (vrest_plan): R[a+1] holds the count, the
@@ -21321,7 +21331,11 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
     break;
   }
   // a times no consumer here takes goes on to the times check below (all?, any?, find, inject, ...), which lowers or refuses it
-  if (!consumed && name == "each_byte") refuse_method(name, "without a block is not lowered unless map, each, select, ... consumes it (pc " + std::to_string(in.pc) + ")");
+  if (!consumed && name == "each_byte") {
+    emit_blockless_enum(c, sh, name, x[0], in.pc);
+    emit_unwind_check(c);
+    break;
+  }
   if (consumed) {
     lower_send(c, sh, in, name == "times" ? "__times_ary" : "bytes", x[0], n, k, false, SendMode::kDirect);
     break;
@@ -21370,7 +21384,11 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             }
             break;
           }
-          if (!consumed) refuse_method(name, "without a block is not lowered unless all?, map or select consumes it (pc " + std::to_string(in.pc) + ")");
+          if (!consumed) {
+            emit_blockless_enum(c, sh, name, x[0], in.pc);
+            emit_unwind_check(c);
+            break;
+          }
         }
         // A blockless Integer#times is an Enumerator in CRuby; it is lowered as the Array 0...n (times_plain) only where the
         // next call on the same register gives the same result on that Array (`n.times.all? { |i| }`, `n.times.map { }`,
@@ -21412,8 +21430,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
               if (t > in.pc && t <= insns[user].pc) landing = true;
             }
           }
-          if (user == SIZE_MAX || landing)
-            refuse_method(name, "without a block is not lowered unless the next call (all?, map, select, to_a, ...) consumes it");
+          if (user == SIZE_MAX || landing) {
+            // any other use (kept in a variable, passed on, an inject or each_slice on it): the Enumerator of to_enum(:times)
+            emit_blockless_enum(c, sh, name, x[0], in.pc);
+            emit_unwind_check(c);
+            break;
+          }
         }
         if (const auto it = iter_sites.find(in.pc); it != iter_sites.end()) {
           emit_iter_inline(c, sh, vrest_iter(c, vrest, it->second, in.pc), x[0], in.pc + in.len, [&] {

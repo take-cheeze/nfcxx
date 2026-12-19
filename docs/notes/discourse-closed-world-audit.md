@@ -437,3 +437,42 @@ boot makes 37 string-eval calls; with `ActiveSupport.eager_load!` and `ActiveRec
 - **Not done:** the test `tests/bc2cpp/mrbbc_activesupport_boot.rb` (skips without `ACTIVESUPPORT_GEMS`, the directory of
   `gem install --install-dir`) runs the whole flow; it passes (see above).
 
+
+## ActiveRecord as a closed program: refusals
+
+Program names (the `SEND of method 'X' is not lowered yet`, blockless iterator and non-core `SSEND ... is not defined by the
+program` lines), measured on the 678-file ActiveRecord 8.1.4.1 list (192 refusals in 150 functions).
+
+- **Cause of almost all of them: the source list, not the lowerer.** The list is what `require "active_record"` loads (plus
+  `ActiveSupport.eager_load!` and `ActiveRecord.eager_load!`). Both leave `ActiveRecord::Base`, `Persistence`,
+  `ConnectionAdapters::ConnectionPool`, `abstract/schema_definitions.rb`, `Transaction`, `Column`, `SchemaCache`, the
+  association builders and others as unresolved autoloads, so no file of the list defines `save`, `with_connection`,
+  `defined_for?`, `touch_attributes_with_time`, `configs_for`, `disallow_raw_sql!`, `strict_loading_violation!`,
+  `set_primary_key`, `validates_length_of`, `within_new_transaction`, `_run_*_callbacks`, ... The caller is in the list and the
+  callee is in no file of it. A boot that also references the constants (walk `ActiveRecord.constants` recursively with
+  `const_get`, depth 4, after the two `eager_load!`s) loads 237 AR files instead of 142 (839 list entries) and all those
+  refusals go (the `abstract/schema_definitions.rb` ones too). The list builder is the boot's, not the lowering's: it should do
+  that walk.
+- **Fixed in the lowerer:** a call with keyword arguments or a block of a name that only a computed-name `define_method` or
+  `define_singleton_method` defines (`model.after_create callback, if: :saved_changes?`; ActiveModel's `after_#{callback}`) was
+  refused though the same call without them was looked up at run time (`dyn_dm_call`); now both are
+  (`dm_dyn_name_kw_block.rb`, run with `--sym-names`). A blockless `times`, `each_byte`, `each_char`, `each_line` whose value is
+  kept (`length.times.reduce({}) { }`, `e = 3.times`) is the runtime's Enumerator (`mrbbc_to_enum`) (`enum_blockless_kept.rb`);
+  only the earlier, consumed forms were lowered.
+- **Result:** on the same 678-file list the lowerer now refuses 116 (was 192; most of the drop is the computed-name change: a
+  call of a name no file defines, with a block or keywords, is looked up at run time and raises NoMethodError when nothing
+  answers, as the call without them already did, so a missing file shows as a run-time NoMethodError and not as a refusal);
+  on the walked 839-file list it refuses 144 of 15,649 functions, and the program-name refusals of this group are gone but the
+  `to_enum` ones below, the closed-world limits and the other agents' core names.
+- **Not done: `to_enum`/`enum_for` with keyword arguments** (`to_enum(:in_batches, of: @of, ...)`, `enum_for(:find_each, start: s)`,
+  Pathname#find's `to_enum(__method__, ignore_error: x)`: 5 sites). The Enumerator keeps the positional vector; running its method
+  needs the call with the keyword flag, which only the lowered program's `mrbbc_user_call_kw` makes (the runtime has no way to
+  call it). It needs the Enumerator to keep the flag and `mrbbc_enum_each` a kw call hook.
+- **Deliberate closed-world limits (host or gem not in the program):** `perform_later` (ActiveJob is not in the list:
+  `DestroyAssociationAsyncJob < ActiveJob::Base`), `Socket::getaddrinfo`, `Addrinfo#pfamily/ip?/unix?` and `sysread/syswrite`
+  (`_nonblock`) of drb and openssl's buffering (the socket and openssl C extensions: IO natives the program does not define),
+  `Kernel.system` of `run_cmd`, `BigDecimal()` (the bigdecimal C extension, `valid_bigdecimal`).
+- **Core names (the other agents' groups, listed so none is lost):** self calls of `superclass`, `ancestors`, `cover?` (a module
+  prepended to Range), `wday/year/sec/min` (DateAndTime modules), `dirname`/`chmod` of `File.atomic_write` (a self call in a
+  `def File.x`), `entries`, `rewind`, `format`, `const_get`, `method_defined?`, `allocate`, `attr_reader`/`attr_accessor` of a computed
+  name in the `initialize` of a `Module` subclass (SecurePassword).
