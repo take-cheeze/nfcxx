@@ -1,0 +1,71 @@
+-- Worked cases for Poly: three instances over two locations; a reordering that keeps every conflicting pair in
+-- order is valid, one that swaps a conflicting pair is not. `valid` is computed by `refl`.
+from std.Bool use Bool, true, false, false≢true, beq
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from nfcxx.Poly use valid, memb, disj, indep, split, splitStep, consFst, cat, allIndep, isNil, validAux
+
+data Ins : Type 0 where
+  i0 i1 i2 : Ins
+
+ieq : Ins → Ins → Bool
+ieq i0 i0 = true
+ieq i0 i1 = false
+ieq i0 i2 = false
+ieq i1 i0 = false
+ieq i1 i1 = true
+ieq i1 i2 = false
+ieq i2 i0 = false
+ieq i2 i1 = false
+ieq i2 i2 = true
+
+-- i0 writes `true`; i1 writes `false`; i2 writes `true` and reads `false`, so it conflicts with both.
+writes : Ins → List Bool
+writes i0 = true ∷ []
+writes i1 = false ∷ []
+writes i2 = true ∷ []
+
+reads : Ins → List Bool
+reads i0 = []
+reads i1 = []
+reads i2 = false ∷ []
+
+beq_sound : (a b : Bool) → beq a b ≡ true → a ≡ b
+beq_sound true true h = refl
+beq_sound false false h = refl
+beq_sound true false h = absurd (false≢true h)
+beq_sound false true h = absurd (false≢true h)
+
+ieq_sound : (a b : Ins) → ieq a b ≡ true → a ≡ b
+unfolding ieq
+ieq_sound i0 i0 h = refl
+ieq_sound i1 i1 h = refl
+ieq_sound i2 i2 h = refl
+ieq_sound i0 i1 h = absurd (false≢true h)
+ieq_sound i0 i2 h = absurd (false≢true h)
+ieq_sound i1 i0 h = absurd (false≢true h)
+ieq_sound i1 i2 h = absurd (false≢true h)
+ieq_sound i2 i0 h = absurd (false≢true h)
+ieq_sound i2 i1 h = absurd (false≢true h)
+
+abbrev V : List Ins → List Ins → Bool
+V = valid beq beq_sound ieq ieq_sound writes reads
+
+-- i1 runs first: it is independent of i0, so it may be hoisted over it.
+hoisted : V (i0 ∷ i1 ∷ i2 ∷ []) (i1 ∷ i0 ∷ i2 ∷ []) ≡ true
+unfolding valid validAux split splitStep consFst cat allIndep isNil indep disj memb ieq writes reads
+hoisted = refl
+
+-- i2 runs first: it conflicts with i0 (both write `true`) and with i1 (it reads what i1 writes).
+swapped : V (i0 ∷ i1 ∷ i2 ∷ []) (i2 ∷ i0 ∷ i1 ∷ []) ≡ false
+unfolding valid validAux split splitStep consFst cat allIndep isNil indep disj memb ieq writes reads
+swapped = refl
+
+-- An instance that is not in the source, and one that runs twice.
+foreign : V (i0 ∷ []) (i1 ∷ []) ≡ false
+unfolding valid validAux split splitStep consFst cat allIndep isNil indep disj memb ieq writes reads
+foreign = refl
+
+twice : V (i0 ∷ []) (i0 ∷ i0 ∷ []) ≡ false
+unfolding valid validAux split splitStep consFst cat allIndep isNil indep disj memb ieq writes reads
+twice = refl

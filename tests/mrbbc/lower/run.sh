@@ -571,27 +571,45 @@ if [ -z "$small" ] || [ -z "$big" ] || [ "$small" -eq 0 ] || [ $((big * 10 / sma
   fail=1
 fi
 
-# --sym-ids: the name calls take indexes into mrbbc_symtab (no name's address), the most used name is index 0, and
-# mrb_irep_0 hands the table over first, with its count and its name-sorted index (the ROM symbols). A class's layout is
+# --sym-ids: the name calls take indexes into mrbbc_symtab (no name's address), the most used names first and each run
+# in name order (@a before @b here), and mrb_irep_0 hands the table over first, with its count and, for the search, the
+# table itself in place of a sorted index (the ROM symbols). A class's layout is
 # the indexes of its names (mrbbc_ivl_static_k); with --ivar-slot-hints a method's own ivar names its slot there too
 # (mrbbc_getiv_s: @b is slot 1). MRBBC_LOWER_FLAGS="--no-ic --sym-ids" runs the programs in that form.
 printf 'class C\n  def initialize; @a = :x; @b = 1; end\n  def f; @b + @b + @b; end\nend\nC.new.f\n' > "$work/symids.rb"
 if "$MRBC" -o "$work/symids.rite" "$work/symids.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/symids.rite" > "$work/symids.ir"; then
-  if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 0))' "$work/symids.ir" ||
+  if ! grep -q '&"mrbbc_getiv_i" %[0-9]* %[0-9]* (const int 1))' "$work/symids.ir" ||
     ! grep -q '&"mrbbc_ivl_static_k" %[0-9]* @"mrbbc_ivl0" (const long 2))' "$work/symids.ir" ||
     ! "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/symids.rite" |
-      grep -q '&"mrbbc_getiv_s" %[0-9]* %[0-9]* (const int 0) (const int 1))' ||
+      grep -q '&"mrbbc_getiv_s" %[0-9]* %[0-9]* (const int 1) (const int 1))' ||
     ! grep -q '&"mrbbc_sym_i" %[0-9]* (const int [0-9]*))' "$work/symids.ir" ||
     grep -q '&"mrbbc_\(getiv\|setiv\|sym\)" ' "$work/symids.ir" ||
     ! sed -n '/^(function "mrb_irep_0"/,/^  (eval/p' "$work/symids.ir" | tail -n 1 |
-      grep -qx '  (eval (call void &"mrbbc_symtab_init" @"mrbbc_symtab" (const long [1-9][0-9]*) @"mrbbc_symtab_sorted"))' ||
-    ! grep -q '^(data "mrbbc_symtab_sorted"' "$work/symids.ir"; then
+      grep -qx '  (eval (call void &"mrbbc_symtab_init" @"mrbbc_symtab" (const long [1-9][0-9]*) @"mrbbc_symtab"))' ||
+    grep -q 'mrbbc_symtab_sorted' "$work/symids.ir"; then
     echo "FAIL sym ids: the IR of --sym-ids is not in its form"
     fail=1
   fi
 else
   echo "FAIL sym ids: the lowering of --sym-ids failed"
+  fail=1
+fi
+
+# --recv-guards-in: RECV_GUARD's class tests only in the listed methods and their blocks (a trailing /bK is ignored);
+# the class words are one table (mrbbc_clsw)
+printf 'class H\n  def name = "h"\nend\nclass U\n  def self.s(l) = l.each { |x| x.name }\n  def a(l) = l.each { |x| x.name }\n  def b(l) = l.each { |x| x.name }\nend\nl = [H.new, 1]\nU.new.a(l); U.new.b(l); U.s(l)\n' > "$work/guards_in.rb"
+printf '# hot\nU#a/b0\nU.s\n' > "$work/guards_in.txt"
+guards() { "$work/lower" --value="$VALUE" --pointer="$POINTER" "$@" "$work/guards_in.rite" 2> /dev/null | grep -c '&"mrbbc_obj_cls_word"'; }
+if "$MRBC" -o "$work/guards_in.rite" "$work/guards_in.rb" > /dev/null 2>&1; then
+  all=$(guards) some=$(guards "--recv-guards-in=$work/guards_in.txt") none=$(guards --no-recv-guards)
+  if [ "$all $some $none" != "3 2 0" ] ||
+    "$work/lower" --value="$VALUE" --pointer="$POINTER" "$work/guards_in.rite" 2> /dev/null | grep -q '"mrbbc_clsw[0-9]'; then
+    echo "FAIL recv guards in: guarded sites [$all $some $none], expected 3 2 0 from one table of class words"
+    fail=1
+  fi
+else
+  echo "FAIL recv guards in: mrbc failed"
   fail=1
 fi
 

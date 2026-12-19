@@ -172,6 +172,14 @@ elsif !user_gnu.empty?
   user_opts.concat(user_gnu)
 end
 sys_inc.concat(idafter)
+# The compiler's own include directories (real paths): a system-header function elsewhere (a program header with
+# #pragma GCC system_header, a -isystem directory) is marked (user-system), and the borrow checker does not trust it by name.
+unless nostdinc || hosted == "0"
+  tc = HostSys.sys_includes(lang).map { |d| File.realpath(d) rescue nil }.compact.uniq
+  cuda_inc = File.join(ENV["CUDA_HOME"].to_s, "include")
+  tc << File.realpath(cuda_inc) if !ENV["CUDA_HOME"].to_s.empty? && Dir.exist?(cuda_inc)
+  env["NFCXX_PATHB_TOOLCHAIN_DIRS"] = tc.join(":")
+end
 
 # The feature-test macros of the host's C library: _DARWIN_C_SOURCE on Darwin, _POSIX_SOURCE elsewhere
 uname_s = Open3.capture2("uname", "-s")[0].chomp

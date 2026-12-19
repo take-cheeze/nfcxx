@@ -19,24 +19,24 @@ end
 
 # On an edit, only hash the small MIR dump. The initial lookup already
 # fingerprinted the toolchain. The normal store rechecks it before publishing.
-if ARGV.first == "probe"
-  _, cache, tmp = ARGV
-  begin
-    exit restore(mir_entry(cache, tmp), tmp)
-  rescue SystemCallError
-    exit false
-  end
+def probe(cache, tmp)
+  restore(mir_entry(cache, tmp), tmp)
+rescue SystemCallError
+  false
 end
+
+# Keep one-shot probes small.
+exit probe(*ARGV.drop(1)) if ARGV.first == "probe"
 
 # OpenSSL can use hardware SHA acceleration for the compiler and crate files.
 begin
-  require "openssl"
+  # Load just the native digest bindings on the lookup path.
+  require "openssl.so"
+  require "openssl/digest"
   SHA256 = OpenSSL::Digest::SHA256
 rescue LoadError
   SHA256 = Digest::SHA256
 end
-require "fileutils"
-require "tmpdir"
 
 def self_contained?(src, args)
   # mrustc's depfile does not list include! inputs. Restrict the fast path to
@@ -66,7 +66,7 @@ def key(tmp, src, compiler, std, assembler, args)
            "scripts/monomir-to-pathb.rb", "scripts/monomir-scalarize.rb", "scripts/monomir-loops.rb", "scripts/monomir-inline.rb", "scripts/monomir-drops.rb",
            "scripts/monomir-alloc.rb", "scripts/monomir-offset.rb",
            "scripts/monomir-vector.rb", "scripts/monomir-copies.rb", "scripts/monomir-loads.rb", "scripts/monomir-bytes.rb",
-           "scripts/monomir-std.rb", "scripts/pathb-ssa-build"]
+           "scripts/monomir-std.rb", "scripts/monomir-function-cache.rb", "scripts/pathb-ssa-build"]
   files << ENV["MRUSTC_PARTIAL_LD"] if ENV["MRUSTC_PARTIAL_LD"]
   files.concat(Dir["scripts/pathb-*.rb"])
   standalone = self_contained?(src, args)
@@ -109,27 +109,51 @@ ensure
   FileUtils.rm_rf(staging) if staging && File.directory?(staging)
 end
 
-action, cache, tmp, src, compiler, std, assembler, *args = ARGV
-begin
+def request(action, cache, tmp, src = nil, compiler = nil, std = nil, assembler = nil, *args)
+  return probe(cache, tmp) ? "hit" : "miss" if action == "probe"
+
   hash = key(tmp, src, compiler, std, assembler, args)
-  exit unless hash
-  if hash == "frontend"
-    puts hash
-    exit
-  end
+  return hash if !hash || hash == "frontend"
+
   entry = File.join(cache, "mrustc", hash)
   if action == "lookup"
     hit = restore(entry, tmp)
-    puts(hit ? "hit" : hash)
     log = ENV["NFCXX_CACHE_LOG"]
-    File.open(log, "a") { |f| f.puts "mrustc #{hit ? 'hit' : 'miss'} #{hash} #{src}" } if log && !log.empty?
+    if log && !log.empty?
+      begin
+        File.open(log, "a") { |f| f.puts "mrustc #{hit ? 'hit' : 'miss'} #{hash} #{src}" }
+      rescue SystemCallError => e
+        warn "mrustc-cache: #{e.message}"
+      end
+    end
+    return hit ? "hit" : hash
   elsif action == hash
+    require "fileutils"
+    require "tmpdir"
     publish(entry, tmp)
     if File.file?(File.join(tmp, "mir-context"))
       mir = mir_entry(cache, tmp)
       publish(mir, entry, link: true) unless File.directory?(mir)
     end
   end
+  nil
 rescue SystemCallError => e
   warn "mrustc-cache: #{e.message}"
+  nil
+end
+
+if ARGV == ["--session"]
+  # The shell normalizes relative log paths and selects the assembler and
+  # partial linker. All other settings are inherited from the same parent.
+  $stdout.sync = true
+  while (count = STDIN.gets("\0", chomp: true))
+    log, assembler, linker, *args = Array.new(Integer(count) + 3) { STDIN.readline("\0", chomp: true) }
+    ENV["NFCXX_CACHE_LOG"] = log
+    ENV["MRUSTC_AS"] = assembler.empty? ? nil : assembler
+    ENV["MRUSTC_PARTIAL_LD"] = linker.empty? ? nil : linker
+    puts request(*args).to_s
+  end
+else
+  result = request(*ARGV)
+  puts result if result
 end

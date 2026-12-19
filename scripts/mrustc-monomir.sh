@@ -42,6 +42,22 @@ tmp=$(mktemp -d)
 # MRUSTC_NFCC_KEEP=1 keeps the intermediate files (the mir, the Path B IR, the QBE) for debugging.
 [ -n "${MRUSTC_NFCC_KEEP:-}" ] || trap 'rm -rf "$tmp"' EXIT
 
+cache_request() {
+  if [ -z "${NFCXX_MRUSTC_CACHE_SESSION:-}" ]; then
+    ruby --disable-gems scripts/mrustc-cache.rb "$@"
+    return
+  fi
+  # NUL framing preserves spaces, newlines and empty flag values.
+  local result
+  printf '%s\0' "$#" "${NFCXX_CACHE_LOG:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" "$@" >&6 || return 1
+  IFS= read -r result <&6 || return 1
+  if [ "$1" = probe ]; then
+    [ "$result" = hit ]
+  elif [ -n "$result" ]; then
+    printf '%s\n' "$result"
+  fi
+}
+
 cache_state=""
 if [ -n "${NFCXX_CACHE:-}" ]; then
   cache=$NFCXX_CACHE
@@ -53,7 +69,7 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
     export MRUSTC_AS MRUSTC_PARTIAL_LD
   fi
   cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$(command -v as)" "${extra[@]}")
-  cache_state=$(ruby --disable-gems scripts/mrustc-cache.rb lookup "${cache_args[@]}") || cache_state=""
+  cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
 fi
 
 compile_frontend() {
@@ -96,7 +112,8 @@ run_ssa() {
       return 1
     fi
   fi
-  if [ "$bytes" -gt 1048576 ] && [ "${NFCXX_SSA_JOBS:-}" != 1 ]; then
+  # The parallel pass also checks the amount of uncached SSA work.
+  if [ "$bytes" -ge 262144 ] && [ "${NFCXX_SSA_JOBS:-}" != 1 ]; then
     ssa+=(-r"$root/scripts/pathb-ssa-parallel.rb")
   fi
   "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@"
@@ -118,7 +135,10 @@ compile_backend() {
   if [ -n "$cache_state" ]; then
     if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
       ssa+=(-r"$root/scripts/pathb-object-cache.rb")
-      if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
+    fi
+    if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
+      translate+=("-r$root/scripts/monomir-function-cache.rb")
+      if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
         translate+=("-r$root/scripts/pathb-object-cache.rb")
       fi
     fi
@@ -160,16 +180,17 @@ compile_backend() {
   sed -n 's/^crate "\(.*\)\.mir";$/\1.o/p' "$tmp/prog.mir" > "$tmp/crates" || exit 1
 }
 
+store_key=""
 if [ "$cache_state" != hit ]; then
   compile_frontend
   if [ "$cache_state" = frontend ]; then
-    cache_state=$(ruby --disable-gems scripts/mrustc-cache.rb lookup "${cache_args[@]}") || cache_state=""
+    cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
   elif [ -n "$cache_state" ] && [ -d "$cache/mrustc/mir" ] && [ -f "$tmp/mir-context" ] &&
-       ruby --disable-gems scripts/mrustc-cache.rb probe "$cache" "$tmp"; then
+       cache_request probe "$cache" "$tmp"; then
     if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
       echo "mrustc-mir hit $cache_state $src" >>"$NFCXX_CACHE_LOG" || true
     fi
-    ruby --disable-gems scripts/mrustc-cache.rb "$cache_state" "${cache_args[@]}" || true
+    store_key=$cache_state
     cache_state=hit
   fi
 fi
@@ -184,7 +205,7 @@ if [ "$cache_state" != hit ]; then
     if [ -s "$tmp/backend.log" ]; then
       cat "$tmp/backend.log" >&2
     else
-      ruby --disable-gems scripts/mrustc-cache.rb "$cache_state" "${cache_args[@]}" || true
+      store_key=$cache_state
     fi
   else
     compile_backend
@@ -202,5 +223,17 @@ done < "$tmp/crates"
 if [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 && -z ${NFCXX_LD+x} ]] && command -v ld.lld >/dev/null; then
   NFCXX_LD=lld
 fi
+# Cache publication rechecks the toolchain and copies the link inputs.
+# Both consumers only read these files. Wait for both before cleaning up,
+# even on a link failure, and preserve the linker's status.
+if [ -n "$store_key" ]; then
+  cache_request "$store_key" "${cache_args[@]}" &
+  store_pid=$!
+fi
+link_status=0
 cc ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} -o "$out" "$tmp/prog.o" "${crate_objs[@]}" \
-  -lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic
+  -lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic || link_status=$?
+if [ -n "$store_key" ]; then
+  wait "$store_pid" || true
+fi
+exit "$link_status"

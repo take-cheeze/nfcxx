@@ -2,6 +2,7 @@
 # One build per line. The server reads requests only on object cache misses.
 require "tmpdir"
 require "io/nonblock"
+require "socket"
 
 abort "usage: #{$0} main.rs -o program [crate flags]" unless ARGV.size >= 3 && ARGV[1] == "-o"
 root = File.expand_path("..", __dir__)
@@ -59,14 +60,27 @@ def with_server(root, server, src, std, flags, dir)
   requests, send_request = IO.pipe
   results, send_result = IO.pipe
   [requests, send_request, results, send_result].each { |io| io.nonblock = false }
-  pid = spawn(env, server, src, "-o", "#{dir}/prog", "-L", std, "--edition", "2021",
+  parent_env = env.merge("NFCXX_SESSION_PREBIND" => flags.include?("--extern") ? nil : "1")
+  pid = spawn(parent_env, server, src, "-o", "#{dir}/prog", "-L", std, "--edition", "2021",
               "-C", "codegen-type=monomir", *flags, chdir: root, in: requests, 3 => send_result,
               [:out, :err] => ["#{dir}/log", "a"])
   requests.close
   send_result.close
   begin
-    yield env, send_request, results
+    pipes = { 8 => send_request, 9 => results }
+    unless ENV["NFCXX_CACHE"].to_s.empty?
+      client, worker = UNIXSocket.pair
+      client.nonblock = worker.nonblock = false
+      cache_pid = spawn(env, "ruby", "--disable-gems", "scripts/mrustc-cache.rb", "--session",
+                        chdir: root, in: worker, out: worker)
+      worker.close
+      pipes[6] = client
+      env["NFCXX_MRUSTC_CACHE_SESSION"] = "1"
+    end
+    yield env, pipes
   ensure
+    client&.close
+    Process.wait(cache_pid) if cache_pid
     send_request.close
     results.close
     _, status = Process.wait2(pid)
@@ -75,17 +89,18 @@ def with_server(root, server, src, std, flags, dir)
 end
 
 $stdout.sync = true
-toolchain = [stamp(compiler), stamp(server)]
+tools = [compiler, server, "#{root}/scripts/mrustc-cache.rb"]
+toolchain = tools.map { |path| stamp(path) }
 inputs = snapshot(std)
 Dir.mktmpdir do |dir|
   # Keep the pending request when a dependency changes. The old parent
   # must exit before the replacement can use the same output directory.
   pending = false
   loop do
-    with_server(root, server, src, std, flags, dir) do |env, send_request, results|
+    with_server(root, server, src, std, flags, dir) do |env, pipes|
       loop do
         exit unless pending || STDIN.gets
-        abort "Toolchain changed, restart the session" unless [stamp(compiler), stamp(server)] == toolchain
+        abort "Toolchain changed, restart the session" unless tools.map { |path| stamp(path) } == toolchain
         current = snapshot(std)
         if current != inputs
           pending = true
@@ -96,7 +111,7 @@ Dir.mktmpdir do |dir|
         File.delete("#{dir}/prog.mir") if File.exist?("#{dir}/prog.mir")
         File.write("#{dir}/log", "")
         ok = system(env, "#{root}/scripts/mrustc-monomir.sh", src, "-o", out, *flags,
-                    in: File::NULL, 8 => send_request, 9 => results)
+                    pipes.merge(in: File::NULL))
         puts(ok ? "ok" : "failed")
       end
     end

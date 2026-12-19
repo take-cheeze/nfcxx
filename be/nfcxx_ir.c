@@ -1468,7 +1468,7 @@ static int ir_layout_record(a_type_ptr s)
   char *name = ir_capture_type(s, 1), *fields = (char *)"", *ft, *marks = (char *)"";
   char *deps[256];
   ir_layout_ent ents[256];
-  int ndeps = 0, nents = 0, nbase = 0, nunion = 0, i, j;
+  int ndeps = 0, nents = 0, nbase = 0, nunion = 0, this_cap = 0, i, j;
   unsigned long long size = ir_size_of(s), align = ir_align_of(s), end = 0;
   a_field_ptr f;
   ir_layout_rec *r;
@@ -1484,6 +1484,7 @@ static int ir_layout_record(a_type_ptr s)
     a_type_ptr fs = skip_typerefs(f->type);
     const char *fname;
     a_type_ptr ftype = f->type;
+    int is_this = 0;
     if (f->is_bit_field) return IR_NO(__LINE__);
     if (f->is_optimized_empty_class) continue;
     if (ir_is_base_storage(extra, f)) {
@@ -1504,8 +1505,15 @@ static int ir_layout_record(a_type_ptr s)
       ftype = real;
       fname = ir_fmt("<base%d>", nbase++);
     } else if (f->source_corresp.name == NULL || f->source_corresp.name[0] == '\0') {
-      if (fs->kind != tk_union) return IR_NO(__LINE__);
-      fname = ir_fmt("<union%d>", nunion++);
+      if (fs->kind == tk_pointer && !fs->variant.pointer.is_reference && extra != NULL && extra->is_lambda_closure_class && !this_cap++) {
+        /* The unnamed pointer field of a closure is the captured this: it is held as a reference member is (the object
+           outlives the closure's uses by the same rule), see "Captured this" in docs/notes/pathb-borrowck.md. */
+        fname = "<this>";
+        is_this = 1;
+      } else {
+        if (fs->kind != tk_union) return IR_NO(__LINE__);
+        fname = ir_fmt("<union%d>", nunion++);
+      }
     } else {
       fname = f->source_corresp.name;
     }
@@ -1522,7 +1530,8 @@ static int ir_layout_record(a_type_ptr s)
     ents[nents].name = fname;
     ents[nents].type = ft;
     nents++;
-    if (!ir_is_base_storage(extra, f)) marks = ir_layout_marks(name, f->type, off, f->nfcxx_external, marks);
+    if (is_this) marks = ir_fmt("%s(borrow-held %s %llu)\n", marks, name, off);
+    else if (!ir_is_base_storage(extra, f)) marks = ir_layout_marks(name, f->type, off, f->nfcxx_external, marks);
     if (!ir_layout_deps(ftype, deps, &ndeps)) return IR_NO(__LINE__);
   }
   /* Base storage comes out of declaration order: the fields are listed by offset. */
@@ -8908,6 +8917,35 @@ static void ir_branch_hint(a_statement_ptr s, int d)
   ir_line(d, s->is_likely ? "(likely)" : "(unlikely)");
 }
 
+/* Whether the file of position SEQ is outside every directory of NFCXX_PATHB_TOOLCHAIN_DIRS (unset: nothing is user-system). */
+static int ir_borrow_user_system(a_seq_number seq)
+{
+  const char *dirs = getenv("NFCXX_PATHB_TOOLCHAIN_DIRS");
+  a_const_char *fname = NULL, *full = NULL;
+  a_line_number line = 0;
+  a_boolean at_end = FALSE;
+  char real[4096];
+  const char *p, *e;
+  if (dirs == NULL) return 0;
+  /* The PHYSICAL file (physical_line TRUE: #line directives and linemarkers are ignored, so a header cannot take a toolchain
+     header's name). An entry that is no real file has no full name. */
+  {
+    a_source_file_ptr sf = source_file_for_seq(seq, &line, &at_end, /*physical_line=*/TRUE);
+    (void)fname;
+    if (sf == NULL) return 1;
+    full = sf->full_name;
+  }
+  if (full == NULL || realpath(full, real) == NULL) return 1;
+  for (p = dirs; *p != 0; p = *e == ':' ? e + 1 : e) {
+    size_t n;
+    e = strchr(p, ':');
+    if (e == NULL) e = p + strlen(p);
+    n = (size_t)(e - p);
+    if (n > 0 && strncmp(real, p, n) == 0 && (real[n] == '/' || p[n - 1] == '/')) return 0;
+  }
+  return 1;
+}
+
 /* (loc "FILE" LINE) for the statement about to be lowered, when it differs from the last one printed in this function. */
 static void ir_loc_stmt(a_statement_ptr s, int d)
 {
@@ -9772,7 +9810,13 @@ static void ir_function(a_routine_ptr rout)
     if (at->source_corresp.decl_position.seq == 0 && at->primary_ctor_or_dtor != NULL) at = at->primary_ctor_or_dtor;
 #endif
     if (ir_borrow && at->source_corresp.decl_position.seq != 0 && seq_is_in_system_header(at->source_corresp.decl_position.seq))
+    {
       fputs("\n  (system)", nf_out);
+      /* (user-system): the header is in none of the compiler's own include directories (NFCXX_PATHB_TOOLCHAIN_DIRS, a ':'-list of
+         real paths that pathb-dump sets): a program header with #pragma GCC system_header or in a -isystem directory. The checker
+         does not trust its functions by name (a program function named like a library one is analysed by its body). */
+      if (ir_borrow_user_system(at->source_corresp.decl_position.seq)) fputs("\n  (user-system)", nf_out);
+    }
   }
 #if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
   if (ir_noinline_attr && rout->never_inline) fputs("\n  (noinline)", nf_out); /* __attribute__((noinline)) */

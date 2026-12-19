@@ -844,8 +844,10 @@ void mrbbc_sym(MV *dst, const char *name);
 /* The same calls with the name as an index into the module's name table (mrbbc_lower --sym-ids), which the module
  * hands over with mrbbc_symtab_init before its other code runs: a small index is an immediate at the call site where a
  * name's address takes a literal-pool word. */
-/* n names; sorted: their indexes in byte order of the names, as little-endian 16-bit numbers (NULL: no ROM symbols, every
- * name is interned at run time) */
+/* n names; sorted: their indexes in byte order of the names, as little-endian 16-bit numbers, or (const unsigned char
+ * *)names when names[0, MRBBC_SYMTAB_HEAD) and the rest are each in byte order, so they need no index (NULL: no ROM
+ * symbols, every name is interned at run time). The head is the indexes a two-byte Thumb instruction can load. */
+#define MRBBC_SYMTAB_HEAD 256
 void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted);
 void mrbbc_symtab_extra(long total);
 /* the module's static names (sorted), handed over before its other code runs; see mrbbc_find_dyn */

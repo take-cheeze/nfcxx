@@ -1503,6 +1503,23 @@ for src in tests/pathb-borrow/library8/*.cpp; do
   echo "ok   $src (library contracts, eighth batch)"
   pass=$((pass + 1))
 done
+# Library contracts of the ninth batch (docs/notes/pathb-borrowck.md, "Library contracts, ninth batch"): std::minmax of builtin values (and the pair of
+# references it builds), vector<std::pair<A, B>>::emplace_back(a, b), and the guard on every vector::emplace_back that the element keeps no local address.
+# library9/*.cpp: lowered C++ checked as the gate checks it (// EXIT: the exit status, // DIAG: a line of the output); the accepted ones and the
+# must-reject mutations (a pair of references that outlives an argument, a temporary, a reallocation under a live reference, an element that keeps an address).
+for src in tests/pathb-borrow/library9/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  echo "ok   $src (library contracts, ninth batch)"
+  pass=$((pass + 1))
+done
 # Closures that hold references (docs/notes/pathb-borrowck.md, "Loan-carrying closures"): closures/*.cpp, lowered C++ checked as the gate
 # checks it (// EXIT: the exit status, // DIAG: a line of the output). algo_*: a by-value closure that a library algorithm only calls
 # (sort, for_each, find_if, count_if, any_of...), whose reference members are reached as the closure's call operators reach them; fn_*: a
@@ -1520,6 +1537,28 @@ for src in tests/pathb-borrow/closures/*.cpp; do
     exit 1
   fi
   echo "ok   $src (closures that hold references)"
+  pass=$((pass + 1))
+done
+# Closures that capture this (docs/notes/pathb-borrowck.md, "Captured this"): closures2/*.cpp, checked as closures/*.cpp are. this_*: a closure over
+# the object of a member function ([this], or [&] / [=] naming a member) is a reference member bound to that object: accepted in the frame that
+# owns the object (algorithms, a std::function that stays in the frame, a local call), refused when it could outlive the object (returned,
+# stored in a member, a global, the heap, a container, an exception, a callee that may keep it) or when its writes meet what another argument reaches.
+for src in tests/pathb-borrow/closures2/*.cpp; do
+  NFCXX_PATHB_BORROW=1 scripts/pathb-dump.rb --ir $(sed -n 's,^// FLAGS: ,,p' "$src") "$src" > "$tmp/source.ir" 2>/dev/null
+  want=$(sed -n 's,^// EXIT: ,,p' "$src"); pattern=$(sed -n 's,^// DIAG: ,,p' "$src")
+  rc=0
+  scripts/mrb.rb scripts/pathb-borrowck.rb --emitted-only --infer-summaries --infer-loan-ends $members_effects "$tmp/source.ir" > "$tmp/out" 2>&1 || rc=$?
+  if [ "$rc" != "$want" ] || ! grep -Fq -- "${pattern:-ok: local lifetime checks passed}" "$tmp/out"; then
+    echo "FAIL $src: expected exit $want, got $rc"
+    grep -v '^inferred:' "$tmp/out"
+    exit 1
+  fi
+  # (user-system) is a header head the IR consumers ignore, as (system): the emitter and the optimizer accept IR that has it
+  if grep -q "(user-system)" "$tmp/source.ir"; then
+    scripts/mrb.rb scripts/pathb-qbe-emit.rb --no-prune "$tmp/source.ir" > /dev/null
+    scripts/mrb.rb scripts/pathb-ir-opt.rb --inline "$tmp/source.ir" > /dev/null
+  fi
+  echo "ok   $src (closures over this)"
   pass=$((pass + 1))
 done
 # Constructor and destructor calls on an object with uninitialized members (docs/notes/pathb-borrowck.md, "Objects with uninitialized
