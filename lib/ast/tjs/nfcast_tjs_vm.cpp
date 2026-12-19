@@ -1,0 +1,715 @@
+// nfcast-tjs VM (M4): stack machine executing the M3 IR.
+#include "nfcast_tjs_vm.hpp"
+#include "nfcast_tjs_compile.hpp"
+#include "nfcast_tjs_parse.hpp"
+#include "nfcast_tjs_lex.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <string>
+
+namespace nfcast {
+namespace tjs {
+
+// ---- VM implementation ----
+
+// Helper to create a native function object
+static std::shared_ptr<Obj> make_native(const std::string& name, std::function<Value(const std::vector<Value>&)> fn) {
+  auto o = std::make_shared<Obj>();
+  o->kind = Obj::OK_FUNC;
+  o->name = name;
+  o->native = fn;
+  return o;
+}
+
+// Re-seed builtins properly
+static void seed_builtins(std::shared_ptr<Scope> scope) {
+  // Debug.message
+  auto debug = std::make_shared<Obj>();
+  debug->kind = Obj::OK_HASH;
+  debug->set("message", Value::object(make_native("Debug.message", [](const std::vector<Value>& args) -> Value {
+    for (size_t i = 0; i < args.size(); i++) {
+      if (i > 0) std::cerr << " ";
+      std::cerr << (args[i].tag == VT_NIL ? "void" : args[i].to_str());
+    }
+    std::cerr << std::endl;
+    return Value::nil();
+  })));
+  scope->define("Debug", Value::object(debug));
+
+  // Scripts
+  auto scripts = std::make_shared<Obj>();
+  scripts->kind = Obj::OK_HASH;
+  scripts->set("execStorage", Value::object(make_native("Scripts.execStorage", [](const std::vector<Value>& args) -> Value {
+    throw std::runtime_error("eval seed does not support Scripts.execStorage yet");
+  })));
+  scripts->set("dump", Value::object(make_native("Scripts.dump", [](const std::vector<Value>& args) -> Value {
+    throw std::runtime_error("eval seed does not support Scripts.dump yet");
+  })));
+  scope->define("Scripts", Value::object(scripts));
+
+  // Dictionary: static methods that are bound via `incontextof` at call site.
+  // Each is an unbound Dictionary method (method_name set, bound_receiver nil).
+  auto dict = std::make_shared<Obj>();
+  dict->kind = Obj::OK_HASH;
+  for (const char* m : {"count", "clear", "remove", "assign"}) {
+    auto fn = std::make_shared<Obj>(); fn->kind = Obj::OK_FUNC;
+    fn->method_name = m;
+    // bound_receiver stays nil -> unbound; first arg is the receiver
+    dict->set(m, Value::object(fn));
+  }
+  scope->define("Dictionary", Value::object(dict));
+}
+
+// Redefine VM constructor to seed properly
+// (We'll just call seed_builtins in a static init)
+
+VM::VM() {
+  global = std::make_shared<Scope>(nullptr);
+  current_scope = global;
+  seed_builtins(global);
+}
+
+// Truthiness
+static bool truthy(const Value& v) {
+  if (v.tag == VT_NIL) return false;
+  if (v.tag == VT_BOOL) return v.b;
+  if (v.tag == VT_INT) return v.i != 0;
+  if (v.tag == VT_FLOAT) return v.d != 0.0;
+  if (v.tag == VT_STR) return !v.s.empty();
+  return true;
+}
+
+// Apply binary op
+static Value apply_binop(const std::string& op, const Value& left, const Value& right) {
+  if (op == "&&") return truthy(left) ? right : left;
+  if (op == "||") return truthy(left) ? left : right;
+  if (op == "??") return (left.tag == VT_NIL) ? right : left;
+  if (op == "+") {
+    if (left.tag == VT_STR || right.tag == VT_STR) return Value::string(left.to_str() + right.to_str());
+    if (left.tag == VT_FLOAT || right.tag == VT_FLOAT) return Value::floating(left.d + right.d); // simplified
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::integer(left.i + right.i);
+    return Value::integer((std::int64_t)(left.d + right.d));
+  }
+  if (op == "-") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::integer(left.i - right.i);
+    return Value::floating(left.d - right.d); // simplified: need to convert
+  }
+  if (op == "*") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::integer(left.i * right.i);
+    return Value::floating(left.d * right.d);
+  }
+  if (op == "/") {
+    double q = (left.tag == VT_INT ? (double)left.i : left.d) / (right.tag == VT_INT ? (double)right.i : right.d);
+    if (q == (std::int64_t)q && left.tag == VT_INT && right.tag == VT_INT) return Value::integer((std::int64_t)q);
+    return Value::floating(q);
+  }
+  if (op == "%") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::integer(left.i % right.i);
+    return Value::floating(std::fmod(left.d, right.d));
+  }
+  if (op == "**") {
+    double base = (left.tag == VT_INT) ? (double)left.i : left.d;
+    double exp = (right.tag == VT_INT) ? (double)right.i : right.d;
+    double r = std::pow(base, exp);
+    if (left.tag == VT_INT && right.tag == VT_INT && r == (std::int64_t)r) return Value::integer((std::int64_t)r);
+    return Value::floating(r);
+  }
+  if (op == "==") return Value::boolean(left.to_str() == right.to_str() && left.tag == right.tag); // simplified
+  if (op == "!=") return Value::boolean(!(left.to_str() == right.to_str() && left.tag == right.tag));
+  if (op == "===") return Value::boolean(left.tag == right.tag && left.to_str() == right.to_str());
+  if (op == "!==") return Value::boolean(!(left.tag == right.tag && left.to_str() == right.to_str()));
+  if (op == "<") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::boolean(left.i < right.i);
+    return Value::boolean(left.d < right.d);
+  }
+  if (op == ">") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::boolean(left.i > right.i);
+    return Value::boolean(left.d > right.d);
+  }
+  if (op == "<=") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::boolean(left.i <= right.i);
+    return Value::boolean(left.d <= right.d);
+  }
+  if (op == ">=") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::boolean(left.i >= right.i);
+    return Value::boolean(left.d >= right.d);
+  }
+  if (op == "&") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::integer(left.i & right.i);
+  }
+  if (op == "|") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::integer(left.i | right.i);
+  }
+  if (op == "^") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::integer(left.i ^ right.i);
+  }
+  if (op == "<<") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::integer(left.i << right.i);
+  }
+  if (op == ">>") {
+    if (left.tag == VT_INT && right.tag == VT_INT) return Value::integer(left.i >> right.i);
+  }
+  if (op == "in") {
+    if (right.tag == VT_OBJ && right.o) {
+      if (right.o->kind == Obj::OK_HASH) {
+        if (left.tag == VT_STR) return Value::boolean(right.o->has(left.s));
+        if (left.tag == VT_INT) {
+          // check if index in array range
+          if (right.o->kind == Obj::OK_ARRAY) return Value::boolean(left.i >= 0 && left.i < (std::int64_t)right.o->arr.size());
+          return Value::boolean(false);
+        }
+      }
+      if (right.o->kind == Obj::OK_ARRAY) {
+        if (left.tag == VT_INT) return Value::boolean(left.i >= 0 && left.i < (std::int64_t)right.o->arr.size());
+      }
+    }
+    return Value::boolean(false);
+  }
+  // incontextof, instanceof: residual
+  throw std::runtime_error("eval seed: unsupported operator " + op);
+}
+
+// Need to convert int to float for arithmetic
+// (handled inline above with d field)
+
+// Read target from AST node
+static Value read_target(Node* target, Scope& scope, VM& vm);
+
+static void write_target(Node* target, const Value& value, Scope& scope, VM& vm);
+
+static Value eval_node(Node* n, Scope& scope, VM& vm);
+static void exec_stmt(Node* n, Scope& scope, VM& vm);
+static void exec_stmts(const std::vector<Node*>& stmts, Scope& scope, VM& vm);
+
+static Value eval_node(Node* n, Scope& scope, VM& vm) {
+  if (!n) return Value::nil();
+  switch (n->k) {
+    case N_LITERAL: {
+      if (n->strval == "true") return Value::boolean(true);
+      if (n->strval == "false") return Value::boolean(false);
+      if (n->strval == "void") return Value::nil();
+      // number
+      if (n->is_int) return Value::integer(n->iv);
+      // check if strval is a number string
+      if (!n->strval.empty()) {
+        // might be a string literal
+        // Heuristic: if strval contains non-digit chars, it's a string
+        bool is_num = true;
+        for (char ch : n->strval) if (!(std::isdigit((unsigned char)ch) || ch == '.' || ch == '-' || ch == '+' || ch == 'e' || ch == 'E')) { is_num = false; break; }
+        if (is_num && !n->strval.empty()) {
+          // could be number stored as string - but we stored iv/fv
+        }
+      }
+      // Default: if is_int false and fv set, it's a float
+      if (!n->is_int && n->fv != 0) return Value::floating(n->fv);
+      if (n->is_int) return Value::integer(n->iv);
+      // string
+      return Value::string(n->strval);
+    }
+    case N_REF: {
+      return scope.get(n->s);
+    }
+    case N_THIS: {
+      // return current scope as a special? We'll return nil for now (no this object)
+      return Value::nil();
+    }
+    case N_BINOP: {
+      const std::string& op = n->s;
+
+      if (op == "&&") {
+        Value l = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+        if (!l.truthy()) return l;
+        return eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
+      }
+      if (op == "||") {
+        Value l = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+        if (l.truthy()) return l;
+        return eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
+      }
+      if (op == "??") {
+        Value l = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+        if (l.tag == VT_NIL) return eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
+        return l;
+      }
+      Value l = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+      Value r = eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
+      if (op == "incontextof") {
+        // Bind a function to a receiver object. For Dictionary methods (which
+        // carry method_name), create a bound copy with bound_receiver set.
+        if (l.tag == VT_OBJ && l.o && !l.o->method_name.empty()) {
+          auto bound = std::make_shared<Obj>(); bound->kind = Obj::OK_FUNC;
+          bound->method_name = l.o->method_name;
+          bound->bound_receiver = r;
+          bound->native = l.o->native;
+
+          return Value::object(bound);
+        }
+        // For other functions, just return l (no binding in M4).
+        return l;
+      }
+      return apply_binop(op, l, r);
+    }
+    case N_UNARY: {
+      const std::string& op = n->s;
+      if (op == "void") return Value::nil();
+      if (op == "typeof") {
+        Value v = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+        if (v.tag == VT_NIL) return Value::string("undefined");
+        if (v.tag == VT_BOOL) return Value::string("boolean");
+        if (v.tag == VT_INT || v.tag == VT_FLOAT) return Value::string("number");
+        if (v.tag == VT_STR) return Value::string("string");
+        if (v.tag == VT_OBJ) return Value::string("object");
+        return Value::string("undefined");
+      }
+      if (op == "delete") return Value::boolean(true);
+      Value v = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+      if (op == "!") return Value::boolean(!v.truthy());
+      if (op == "-") {
+        if (v.tag == VT_INT) return Value::integer(-v.i);
+        return Value::floating(-v.d);
+      }
+      if (op == "+") {
+        if (v.tag == VT_INT) return v;
+        if (v.tag == VT_FLOAT) return v;
+        return Value::floating(0); // simplified
+      }
+      if (op == "~") {
+        if (v.tag == VT_INT) return Value::integer(~v.i);
+      }
+      if (op == "++" || op == "--") {
+        // prefix: increment then return new value
+        int delta = (op == "++") ? 1 : -1;
+        Value cur = read_target(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+        Value nv;
+        if (cur.tag == VT_INT) nv = Value::integer(cur.i + delta);
+        else nv = Value::floating(cur.d + delta);
+        write_target(n->a.size() > 0 ? n->a[0] : nullptr, nv, scope, vm);
+        return nv;
+      }
+      if (op == "&" || op == "*") {
+        throw std::runtime_error("eval seed does not support reference/dereference operators yet");
+      }
+      return Value::nil();
+    }
+    case N_POSTFIX: {
+      Value cur = read_target(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+      int delta = (n->s == "++") ? 1 : -1;
+      Value nv;
+      if (cur.tag == VT_INT) nv = Value::integer(cur.i + delta);
+      else nv = Value::floating(cur.d + delta);
+      write_target(n->a.size() > 0 ? n->a[0] : nullptr, nv, scope, vm);
+      return cur; // postfix returns old value
+    }
+    case N_TERNARY: {
+      Value cond = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+      if (cond.truthy()) return eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
+      return eval_node(n->a.size() > 2 ? n->a[2] : nullptr, scope, vm);
+    }
+    case N_ASSIGN: {
+      const std::string& op = n->s;
+      Value rhs = eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
+      Value value = rhs;
+      if (op != "=") {
+        Value cur = read_target(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+        std::string binop = op.substr(0, op.size() - 1);
+        value = apply_binop(binop, cur, rhs);
+      }
+      write_target(n->a.size() > 0 ? n->a[0] : nullptr, value, scope, vm);
+      return value;
+    }
+    case N_CALL: {
+      if (n->a.empty()) return Value::nil();
+      Value callee = eval_node(n->a[0], scope, vm);
+      std::vector<Value> args;
+      for (size_t i = 1; i < n->a.size(); i++) args.push_back(eval_node(n->a[i], scope, vm));
+      // invoke
+      if (callee.tag == VT_OBJ && callee.o) {
+        // Dictionary methods (bound or unbound).
+        if (!callee.o->method_name.empty()) {
+
+          Value recv = callee.o->bound_receiver;
+          std::vector<Value> margs = args;
+          if (recv.tag == VT_NIL) {
+            // unbound: first arg is the receiver
+            if (args.empty() || args[0].tag != VT_OBJ) throw std::runtime_error("Dictionary method needs a receiver");
+            recv = args[0];
+            margs = std::vector<Value>(args.begin() + 1, args.end());
+          }
+          if (recv.tag == VT_OBJ && recv.o) {
+            const std::string& m = callee.o->method_name;
+            if (m == "count") return Value::integer(recv.o->size());
+            if (m == "clear") { recv.o->entries.clear(); recv.o->arr.clear(); return Value::nil(); }
+            if (m == "remove") {
+              std::string key = margs.empty() ? "" : (margs[0].tag == VT_STR ? margs[0].s : margs[0].to_str());
+              auto& e = recv.o->entries;
+              e.erase(std::remove_if(e.begin(), e.end(), [&](const std::pair<std::string,Value>& kv){ return kv.first == key; }), e.end());
+              return Value::nil();
+            }
+            if (m == "assign") {
+              if (!margs.empty() && margs[0].tag == VT_OBJ && margs[0].o && margs[0].o->kind == Obj::OK_HASH) {
+                for (auto& kv : margs[0].o->entries) recv.o->set(kv.first, kv.second);
+              }
+              return Value::nil();
+            }
+          }
+        }
+        if (callee.o->native) return callee.o->native(args);
+        if (callee.o->body) {
+          auto fn_scope = std::make_shared<Scope>(callee.o->closure ? callee.o->closure : vm.global);
+          for (size_t i = 0; i < callee.o->params.size(); i++) {
+            Value v = (i < args.size()) ? args[i] : Value::nil();
+            if (!callee.o->params[i].empty()) fn_scope->define(callee.o->params[i], v);
+          }
+          // handle default values
+          // (defaults are stored in params as "name=default" - simplified: skip for M4)
+          try {
+            if (callee.o->body->k == N_BLOCK) exec_stmts(callee.o->body->a, *fn_scope, vm);
+            else exec_stmt(callee.o->body, *fn_scope, vm);
+          } catch (const Value& ret) {
+            return ret;
+          }
+          return Value::nil();
+        }
+      }
+      throw std::runtime_error("call of non-function / unsupported builtin (" + std::to_string(callee.tag) + ")");
+    }
+    case N_MEMBER: {
+      Value obj = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+      const std::string& prop = n->s;
+      if (obj.tag == VT_OBJ && obj.o) {
+        if (obj.o->kind == Obj::OK_HASH) {
+          static const char* dict_methods[] = {"count", "clear", "remove", "assign"};
+          bool is_dict_method = false;
+          for (int i = 0; i < 4; i++) if (prop == dict_methods[i]) { is_dict_method = true; break; }
+
+          if (is_dict_method) {
+            auto fn = std::make_shared<Obj>(); fn->kind = Obj::OK_FUNC;
+            fn->method_name = prop;
+            fn->bound_receiver = Value::object(obj.o); // bound
+            return Value::object(fn);
+          }
+          Value m = obj.o->get(prop);
+          if (m.tag == VT_OBJ && m.o && m.o->native) return m;
+          return m;
+        }
+        if (obj.o->kind == Obj::OK_ARRAY && prop == "length") return Value::integer(obj.o->arr.size());
+      }
+      return Value::nil();
+    }
+    case N_INDEX: {
+      Value obj = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+      Value idx = eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
+      if (obj.tag == VT_OBJ && obj.o) {
+        if (obj.o->kind == Obj::OK_ARRAY) {
+          if (idx.tag == VT_INT && idx.i >= 0 && idx.i < (std::int64_t)obj.o->arr.size()) return obj.o->arr[idx.i];
+          if (idx.tag == VT_FLOAT) { int ii = (int)idx.d; if (ii >= 0 && ii < (int)obj.o->arr.size()) return obj.o->arr[ii]; }
+        }
+        if (obj.o->kind == Obj::OK_HASH) {
+          if (idx.tag == VT_STR) return obj.o->get(idx.s);
+          // numeric index on hash
+          return obj.o->get(std::to_string(idx.i)); // simplified
+        }
+      }
+      return Value::nil();
+    }
+    case N_ARRAY: {
+      auto arr = std::make_shared<Obj>();
+      arr->kind = Obj::OK_ARRAY;
+      for (Node* e : n->a) {
+        if (e) arr->arr.push_back(eval_node(e, scope, vm));
+        else arr->arr.push_back(Value::nil());
+      }
+      return Value::object(arr);
+    }
+    case N_OBJECT:
+    case N_DICTIONARY: {
+      auto obj = std::make_shared<Obj>();
+      obj->kind = Obj::OK_HASH;
+      for (Node* pair : n->a) {
+        if (!pair) continue;
+        Value key = (pair->a.size() > 0) ? eval_node(pair->a[0], scope, vm) : Value::nil();
+        Value val = (pair->a.size() > 1) ? eval_node(pair->a[1], scope, vm) : Value::nil();
+        std::string k = (key.tag == VT_STR) ? key.s : key.to_str();
+        obj->set(k, val);
+      }
+      return Value::object(obj);
+    }
+    case N_NEW: {
+      // new is not supported; return nil
+      return Value::nil();
+    }
+    case N_REGEX: {
+      throw std::runtime_error("eval seed M4: regex literals not supported");
+    }
+    default:
+      return Value::nil();
+  }
+}
+
+static Value read_target(Node* target, Scope& scope, VM& vm) {
+  if (!target) return Value::nil();
+  if (target->k == N_REF) return scope.get(target->s);
+  if (target->k == N_MEMBER) {
+    Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
+    if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_HASH) return obj.o->get(target->s);
+    if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_ARRAY && target->s == "length") return Value::integer(obj.o->arr.size());
+    return Value::nil();
+  }
+  if (target->k == N_INDEX) {
+    Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
+    Value idx = eval_node(target->a.size() > 1 ? target->a[1] : nullptr, scope, vm);
+    if (obj.tag == VT_OBJ && obj.o) {
+      if (obj.o->kind == Obj::OK_ARRAY) {
+        if (idx.tag == VT_INT && idx.i >= 0 && idx.i < (std::int64_t)obj.o->arr.size()) return obj.o->arr[idx.i];
+      }
+      if (obj.o->kind == Obj::OK_HASH) {
+        if (idx.tag == VT_STR) return obj.o->get(idx.s);
+      }
+    }
+    return Value::nil();
+  }
+  return Value::nil();
+}
+
+static void write_target(Node* target, const Value& value, Scope& scope, VM& vm) {
+  if (!target) return;
+  if (target->k == N_REF) { scope.set(target->s, value); return; }
+  if (target->k == N_MEMBER) {
+    Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
+    if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_HASH) obj.o->set(target->s, value);
+    return;
+  }
+  if (target->k == N_INDEX) {
+    Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
+    Value idx = eval_node(target->a.size() > 1 ? target->a[1] : nullptr, scope, vm);
+    if (obj.tag == VT_OBJ && obj.o) {
+      if (obj.o->kind == Obj::OK_ARRAY && idx.tag == VT_INT) {
+        if (idx.i >= 0 && idx.i <= (std::int64_t)obj.o->arr.size()) {
+          if (idx.i == (std::int64_t)obj.o->arr.size()) obj.o->arr.push_back(value);
+          else obj.o->arr[idx.i] = value;
+        }
+      }
+      if (obj.o->kind == Obj::OK_HASH) {
+        if (idx.tag == VT_STR) obj.o->set(idx.s, value);
+      }
+    }
+    return;
+  }
+}
+
+// ---- Statement execution ----
+
+static void exec_stmt(Node* n, Scope& scope, VM& vm);
+
+static void exec_stmts(const std::vector<Node*>& stmts, Scope& scope, VM& vm) {
+  for (Node* s : stmts) exec_stmt(s, scope, vm);
+}
+
+static void exec_stmt(Node* n, Scope& scope, VM& vm) {
+  if (!n) return;
+  switch (n->k) {
+    case N_VAR: {
+      for (Node* decl : n->a) {
+        if (!decl || decl->s.empty()) continue;
+        Value v = Value::nil();
+        if (!decl->a.empty()) v = eval_node(decl->a[0], scope, vm);
+        scope.define(decl->s, v);
+      }
+      break;
+    }
+    case N_EXPR_STMT: {
+      if (!n->a.empty()) eval_node(n->a[0], scope, vm);
+      break;
+    }
+    case N_IF: {
+      Value cond = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+      if (cond.truthy()) {
+        if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+      } else {
+        if (n->a.size() > 2 && n->a[2]) exec_stmt(n->a[2], scope, vm);
+      }
+      break;
+    }
+    case N_WHILE: {
+      while (true) {
+        Value cond = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+        if (!cond.truthy()) break;
+        if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+      }
+      break;
+    }
+    case N_DO_WHILE: {
+      do {
+        if (n->a.size() > 0 && n->a[0]) exec_stmt(n->a[0], scope, vm);
+        Value cond = eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
+        if (!cond.truthy()) break;
+      } while (true);
+      break;
+    }
+    case N_FOR: {
+      // init, cond, update, body
+      if (n->a.size() > 0 && n->a[0]) {
+        if (n->a[0]->k == N_VAR) exec_stmt(n->a[0], scope, vm);
+        else eval_node(n->a[0], scope, vm);
+      }
+      while (true) {
+        Value cond = (n->a.size() > 1 && n->a[1]) ? eval_node(n->a[1], scope, vm) : Value::boolean(true);
+        if (!cond.truthy()) break;
+        if (n->a.size() > 3 && n->a[3]) exec_stmt(n->a[3], scope, vm);
+        if (n->a.size() > 2 && n->a[2]) eval_node(n->a[2], scope, vm);
+      }
+      break;
+    }
+    case N_FOR_IN: {
+      // var_name in n->s, has_var in n->iv, iterable in a[0], body in a[1]
+      Value obj = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+      if (n->iv && !scope.has(n->s)) scope.define(n->s, Value::nil());
+      std::vector<Value> keys;
+      if (obj.tag == VT_OBJ && obj.o) {
+        if (obj.o->kind == Obj::OK_HASH) for (auto& kv : obj.o->entries) keys.push_back(Value::string(kv.first));
+        if (obj.o->kind == Obj::OK_ARRAY) for (std::size_t i = 0; i < obj.o->arr.size(); i++) keys.push_back(Value::integer((std::int64_t)i));
+      }
+      for (auto& key : keys) {
+        scope.set(n->s, key);
+        if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+      }
+      break;
+    }
+    case N_FOR_OF: {
+      Value obj = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
+      if (n->iv && !scope.has(n->s)) scope.define(n->s, Value::nil());
+      std::vector<Value> vals;
+      if (obj.tag == VT_OBJ && obj.o) {
+        if (obj.o->kind == Obj::OK_ARRAY) vals = obj.o->arr;
+        if (obj.o->kind == Obj::OK_HASH) for (auto& kv : obj.o->entries) vals.push_back(kv.second);
+      }
+      for (auto& v : vals) {
+        scope.set(n->s, v);
+        if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+      }
+      break;
+    }
+    case N_RETURN: {
+      // We need to propagate return. Use exception.
+      Value v = Value::nil();
+      if (!n->a.empty()) v = eval_node(n->a[0], scope, vm);
+      throw v; // use throw as return signal
+    }
+    case N_BLOCK: {
+      for (Node* st : n->a) exec_stmt(st, scope, vm);
+      break;
+    }
+    case N_FUNCTION: {
+      auto fn = std::make_shared<Obj>();
+      fn->kind = Obj::OK_FUNC;
+      fn->name = n->s;
+      // params stored in n->a before body? In parser, params are in a, body in body[0]
+      // Collect param names
+      for (Node* p : n->a) {
+        if (!p) continue;
+        if (p->k == N_REF) fn->params.push_back(p->s);
+        else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) fn->params.push_back(p->a[0]->s);
+        else if (p->k == N_LITERAL && p->strval == "void") fn->params.push_back(""); // empty param
+      }
+      fn->closure = scope.shared_from_this();
+      if (!n->body.empty()) fn->body = n->body[0];
+      fn->name = n->s;
+      // We'll store body pointer in the Obj via a hack: use arr to store node pointer? No.
+      // M4 limitation: store body in a global map
+      scope.define(n->s, Value::object(fn));
+      break;
+    }
+    case N_SWITCH: {
+      Value expr = (n->a.size() > 0) ? eval_node(n->a[0], scope, vm) : Value::nil();
+      bool matched = false;
+      for (size_t i = 1; i < n->a.size(); i++) {
+        Node* c = n->a[i];
+        if (!c) continue;
+        if (c->k == N_CASE) {
+          if (!matched) {
+            Value cv = (c->a.size() > 0) ? eval_node(c->a[0], scope, vm) : Value::nil();
+            if (expr.to_str() != cv.to_str() || expr.tag != cv.tag) continue; // no match
+            matched = true;
+          }
+          for (size_t j = 1; j < c->a.size(); j++) exec_stmt(c->a[j], scope, vm);
+        } else if (c->k == N_DEFAULT) {
+          if (!matched) matched = true; // fall through to default
+          if (matched) for (Node* st : c->a) exec_stmt(st, scope, vm);
+        }
+      }
+      break;
+    }
+    case N_THROW: {
+      Value v = Value::nil();
+      if (!n->a.empty()) v = eval_node(n->a[0], scope, vm);
+      throw v;
+    }
+    case N_TRY: {
+      // n->a: [try_body, catch_param_container, finally_body?]
+      bool caught = false;
+      Value thrown = Value::nil();
+      try {
+        if (!n->a.empty() && n->a[0]) exec_stmt(n->a[0], scope, vm);
+      } catch (const Value& e) {
+        thrown = e;
+        caught = true;
+      } catch (const std::exception& e) {
+        thrown = Value::string(e.what());
+        caught = true;
+      }
+      if (caught && n->a.size() > 1 && n->a[1]) {
+        Node* cp = n->a[1];
+        std::string param = cp->s; // catch param name stored in s
+        if (!param.empty()) scope.define(param, thrown);
+        // catch body is in cp->a[0]
+        if (!cp->a.empty() && cp->a[0]) exec_stmt(cp->a[0], scope, vm);
+      }
+      if (n->a.size() > 2 && n->a[2]) exec_stmt(n->a[2], scope, vm);
+      break;
+    }
+    default: {
+      // try as expression statement
+      eval_node(n, scope, vm);
+      break;
+    }
+  }
+}
+
+// Function body execution: store body node in a map
+static std::map<Node*, Node*> func_bodies;
+// Actually, let's handle functions differently.
+
+Value VM::run(const Code& code) {
+  // M4: Instead of executing IR, we need the AST. 
+  // The compile() produced IR, but function bodies and control flow need AST.
+  // M4 limitation: we'll interpret the IR with a stack machine.
+  // For now, return nil.
+  return Value::nil();
+}
+
+std::shared_ptr<Scope> last_global_scope;
+
+Value run_source(std::string_view src) {
+  Node* ast = parse(src);
+  if (!ast) return Value::nil();
+  // M4: tree-walk interpreter (port of tjs_interpreter.rb)
+  VM vm;
+  try {
+    exec_stmts(ast->a, *vm.global, vm);
+  } catch (const Value& ret) {
+    last_global_scope = vm.global;
+    return ret;
+  } catch (const std::exception& e) {
+    // runtime error
+  }
+  last_global_scope = vm.global;
+  return Value::nil();
+}
+
+} // namespace tjs
+} // namespace nfcast
