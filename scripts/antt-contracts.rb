@@ -40,7 +40,7 @@ LANGS = {
 }.freeze
 
 Directive = Struct.new(:kind, :text, :line, :lines) # lines: [[source line, text]]
-Contract = Struct.new(:name, :binders, :result, :line, :requires, :ensures)
+Contract = Struct.new(:name, :binders, :result, :line, :requires, :ensures, :last, :uses)
 
 class ContractError < StandardError; end
 
@@ -158,7 +158,7 @@ def parse_fn(path, d)
   result = colon ? rest[(colon + 1)..].strip : nil
   raise ContractError, "#{path}:#{d.line}: empty result type after `:`" if result && result.empty?
   binder_names(path, d.line, binders)
-  Contract.new(name, binders.strip, result, d.line, [], [])
+  Contract.new(name, binders.strip, result, d.line, [], [], d.lines.last[0], [])
 end
 
 def clause_term(path, d)
@@ -189,10 +189,14 @@ def generate(path, marker)
   dirs.each do |d|
     case d.kind
     when :header then gen << [d.text.strip, d.line]
-    when :fn then contracts << (cur = parse_fn(path, d))
+    when :fn
+      contracts << (cur = parse_fn(path, d))
+      cur.uses = gen.select { |t, _| t.size.positive? }.map(&:first)
     else
       raise ContractError, "#{path}:#{d.line}: `#{d.kind}` before any `fn` line" unless cur
-      (d.kind == :requires ? cur.requires : cur.ensures) << [clause_term(path, d), d.line]
+      terms = clause_term(path, d)
+      cur.last = [cur.last, terms.last[0]].max
+      (d.kind == :requires ? cur.requires : cur.ensures) << [terms, d.line]
     end
   end
   gen << ["", nil]
@@ -220,16 +224,42 @@ def module_name(path)
   "Contract" + File.basename(path).split(/[^A-Za-z0-9]+/).reject(&:empty?).map { |w| w[0].upcase + w[1..] }.join
 end
 
+# One contract as the IR form that be/nfcxx_ir.c carries into the module (NFCXX_IR_CONTRACTS=FILE, docs/notes/antt-contracts.md):
+# strings use the IR's escapes, `\\`, `\"`, `\n`, and octal `\NNN` for every other byte (UTF-8 is written byte by byte).
+def ir_str(t)
+  '"' + t.each_byte.map do |b|
+    case b
+    when 0x22 then '\\"'
+    when 0x5c then "\\\\"
+    when 0x0a then "\\n"
+    when 0x20..0x7e then b.chr
+    else format("\\%03o", b)
+    end
+  end.join + '"'
+end
+
+def ir_form(path, c)
+  clause = ->(kind, (terms, _line)) { "(#{kind} #{ir_str(terms.map { |_, t| t.strip }.join(" "))})" }
+  parts = ["(at #{ir_str(path)} #{c.last})", "(name #{ir_str(c.name)})", "(params #{ir_str(c.binders)})"]
+  parts << "(result #{ir_str(c.result)})" if c.result
+  parts << "(uses #{c.uses.map { |u| ir_str(u) }.join(" ")})" unless c.uses.empty?
+  parts.concat(c.requires.map { |r| clause.("requires", r) })
+  parts.concat(c.ensures.map { |r| clause.("ensures", r) })
+  "(contract " + parts.join(" ") + ")"
+end
+
 marker = nil
 antt = File.join(ROOT, "build/antt/bin/antt")
 std = File.join(ROOT, "build/antt/lib")
 out = nil
+ir_out = nil
 check = false
 files = []
 ARGV.each do |a|
   case a
   when "--check" then check = true
   when /\A--out=(.+)\z/ then out = $1
+  when /\A--ir=(.+)\z/ then ir_out = $1
   when /\A--marker=(.+)\z/ then marker = $1
   when /\A--antt=(.+)\z/ then antt = $1
   when /\A--std=(.+)\z/ then std = $1
@@ -240,9 +270,25 @@ end
 if ARGV.include?("--out")
   abort "antt-contracts: write --out=DIR"
 end
-if files.empty? || (!check && !out)
-  warn "usage: antt-contracts.rb [--check | --out=DIR] [--marker=PREFIX] [--antt=PATH] [--std=DIR] FILE..."
+if files.empty? || (!check && !out && !ir_out)
+  warn "usage: antt-contracts.rb [--check | --out=DIR | --ir=FILE] [--marker=PREFIX] [--antt=PATH] [--std=DIR] FILE..."
   exit 2
+end
+
+if ir_out && !check && !out # the contracts as IR forms, one line each, for NFCXX_IR_CONTRACTS
+  lines = []
+  begin
+    files.each do |f|
+      abort "antt-contracts: #{f}: no such file" unless File.file?(f)
+      generate(f, marker)[1].each { |c| lines << ir_form(f, c) }
+    end
+  rescue ContractError => e
+    warn "antt-contracts: #{e.message}"
+    exit 1
+  end
+  File.write(ir_out, lines.map { |l| l + "\n" }.join, encoding: "UTF-8")
+  puts "antt-contracts: #{lines.size} contract(s) into #{ir_out}"
+  exit 0
 end
 
 dir = out || Dir.mktmpdir("antt-contracts")

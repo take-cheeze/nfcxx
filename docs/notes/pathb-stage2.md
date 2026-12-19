@@ -344,6 +344,13 @@ x87-thunk ::= (x87-thunk call|callc "F" INTS STACK)           long double result
                                                            trailing pointer) and the C one (result in st(0)[, st(1)])
 function  ::= (function "LINKAGE" (ret TYPE|void) (params PARAM*) [(static)|(weak)|(weak attr)] [(constructor [PRIO])]
               [(destructor [PRIO])] SLOT* STMT*)       PRIO = 1..65535; (constructor)/(destructor): see "Start-up and exit"
+contract  ::= (contract "SYMBOL" (at "FILE" LINE) (name "N") (params "BINDERS") [(result "TYPE")] [(uses "LINE"+)]
+              (requires "TERM")* (ensures "TERM")*)      only with NFCXX_IR_CONTRACTS=FILE (docs/notes/antt-contracts.md, "One lowering"):
+                                                           the Rattle-style clauses of the magic comments (AnTT text, carried as strings, not
+                                                           read by the lowering), after the functions, bound to the function defined below
+                                                           the comment: SYMBOL is its symbol. FILE holds one (contract (at "FILE" LINE) ...)
+                                                           per line (scripts/antt-contracts.rb --ir=FILE); with no function below LINE the line
+                                                           becomes (unsupported contract N: no function is defined below FILE:LINE)
 PARAM     ::= (sret %N TYPE) | (param %N "NAME" TYPE) | (param %N "NAME" (byval TYPE)) | (ellipsis)
             | (param %N "NAME" (ptr TYPE) (noalias-ro))    a `const T *__restrict__` of a CUDA device unit
                                                            (NFCXX_IR_RESTRICT=1): the PTX emitter reads it with ld.global.nc

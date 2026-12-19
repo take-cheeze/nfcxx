@@ -91,4 +91,30 @@ for f in nofn open; do
   fi
 done
 echo "ok: contracts: a clause before any fn, and an unclosed brace, are refused"
+
+# 6. One lowering (docs/notes/antt-contracts.md): the Path B back end carries the contracts of the magic comments into the IR,
+# bound to the function defined below each (NFCXX_IR_CONTRACTS, scripts/antt-contracts.rb --ir). Needs build/pathb (scripts/setup-pathb.sh).
+cpfe=${PATHB_CPFE:-$root/build/pathb/cmake/bin/cpfe}
+if [ -x "$cpfe" ]; then
+  (cd "$root" && ruby scripts/antt-contracts.rb --ir="$tmp/clamp.contracts" tests/antt/contracts/clamp.cpp > /dev/null)
+  if (cd "$root" && NFCXX_IR_CONTRACTS="$tmp/clamp.contracts" ruby scripts/pathb-dump.rb --ir tests/antt/contracts/clamp.cpp > "$tmp/with.ir" 2>"$tmp/with.err") &&
+     (cd "$root" && ruby scripts/pathb-dump.rb --ir tests/antt/contracts/clamp.cpp > "$tmp/without.ir" 2>/dev/null); then
+    if grep -q '^(contract "_Z5clampjjj" (at "tests/antt/contracts/clamp.cpp" 6) (name "clamp")' "$tmp/with.ir" &&
+       grep -q '^(contract "_Z5twicej" ' "$tmp/with.ir" &&
+       grep -q '^(unsupported contract declared: no function is defined below' "$tmp/with.ir"; then
+      echo "ok: the IR carries the contracts, bound to _Z5clampjjj and _Z5twicej; a contract with no body is reported"
+    else
+      echo "FAIL tests/antt: contracts in the IR"; grep -n "contract" "$tmp/with.ir" | cut -c1-160; fail=1
+    fi
+    if grep -q "contract" "$tmp/without.ir" || ! diff <(grep -v '^(contract\|^(unsupported contract' "$tmp/with.ir") "$tmp/without.ir" > /dev/null; then
+      echo "FAIL tests/antt: the IR without NFCXX_IR_CONTRACTS differs, or the contracts changed the rest of it"; fail=1
+    else
+      echo "ok: without NFCXX_IR_CONTRACTS the IR is the same, and the contracts change nothing else"
+    fi
+  else
+    echo "FAIL tests/antt: lowering clamp.cpp"; cat "$tmp/with.err"; fail=1
+  fi
+else
+  echo "  (build/pathb not built: the contracts in the IR are skipped; scripts/setup-pathb.sh)"
+fi
 exit $fail

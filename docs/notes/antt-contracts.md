@@ -39,7 +39,31 @@ and typed. Rattle goes on from there (its compiler turns the body into proof obl
 tactic or a handwritten proof the rest); here the definitions are what a later step, a proof by hand against a model of the
 function in AnTT or a translation of the body, would be stated over. Nor are the clauses compiled to run-time checks.
 
+## One lowering: the contract in the IR
+
+`scripts/antt-contracts.rb --ir=FILE SRC...` writes the contracts as one IR form per line, and the Path B lowering carries them
+into the module:
+
+    ruby scripts/antt-contracts.rb --ir=c.ir clamp.cpp
+    NFCXX_IR_CONTRACTS=c.ir ruby scripts/pathb-dump.rb --ir clamp.cpp     # ... (function "_Z5clampjjj" ...) ...
+                                                                          # (contract "_Z5clampjjj" (at "clamp.cpp" 6) (name "clamp") ...)
+
+The form is `(contract "SYMBOL" (at "FILE" LINE) (name ...) (params ...) [(result ...)] [(uses ...)] (requires "TERM")* (ensures
+"TERM")*` (`docs/notes/pathb-stage2.md`). `at` is the last line of the contract's magic comments, and the back end
+(`ir_contracts` in `be/nfcxx_ir.c`) binds it to the routine with a body whose declaration is on the nearest line below it, in a
+file of that name: SYMBOL is that routine's own symbol, so there is no guessing of a mangled name from the `fn` line. A contract
+with no function defined below it is reported in the IR, `(unsupported contract N: no function is defined below FILE:LINE)`.
+Terms are strings of AnTT text, with the IR's escapes (`\NNN` octal per UTF-8 byte); the lowering does not read them. Without
+the variable the IR is the same as before (`tests/pathb-ir/run.sh`: 118 checks, no diff).
+
+So the body (`function`) and the contract (`contract`) travel in one file, and a consumer needs nothing else: the types of the
+parameters are in the function's `(params ...)`, where the next step, generating the binders from the IR, will read them. Not
+done yet: that, the AnTT semantics of the IR to state `requires -> run f ... -> ensures` against, and the proofs. The Lean checker
+keeps an unknown top-level form as it is (`Top.other`); I have not run it on a module with a contract form.
+
 ## Tests
 
 `tests/antt/run.sh` (step 5): samples in C++, Ruby and Haskell (`tests/antt/contracts/sample.*`) are accepted, an ill-typed clause
-(`bad.cpp`) is refused at its own line, and a clause before any `fn` and an unclosed brace are refused by the script.
+(`bad.cpp`) is refused at its own line, and a clause before any `fn` and an unclosed brace are refused by the script. Step 6 (with `build/pathb`, `scripts/setup-pathb.sh`):
+`tests/antt/contracts/clamp.cpp` lowers with the contracts bound to `_Z5clampjjj` and `_Z5twicej`, a contract with no body is reported,
+and without the variable the IR is unchanged.
