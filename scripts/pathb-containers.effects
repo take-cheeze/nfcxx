@@ -619,9 +619,7 @@
 ; --- Library contracts, ninth batch (docs/notes/pathb-borrowck.md, "Library contracts, ninth batch") ---
 ; std::pair<const A &, const B &>(const A &, const B &) (what std::minmax builds): the two reference members are the arguments' addresses,
 ; stored as `into` effects (a shared loan of each argument's place, as a string_view's data pointer takes one), and nothing is read or written
-; through them. A pair whose members are not both pointers (a pair<const int &, int>) fails the `into` layout check and gets no contract.
-(system-effects "_ZNSt4pairIRK" "EC1ES" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
-(system-effects "_ZNSt4pairIRK" "EC2ES" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+; through them. Matched structurally by the mangled name: pair<const T &, const T &> of a builtin T (`IRK<letter>S1_E`, the second member the same reference type). A pointer-valued member (pair<const int &, const int *>) or a different second type does not match: its member is a value, not the argument's address.
 ; std::minmax(const T &, const T &) of a builtin T (the letter in the name: no user operator< runs): the pair of references, each member either argument (the two `into`
 ; effects of one member are a union), valid while both arguments are. A class T has no contract: its comparison is the program's code.
 (system-effects "_ZSt6minmaxIb" "ESt4pairIRK" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 0 (from-arg 2 0 shared)) (into 0 8 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init read read))
@@ -638,3 +636,31 @@
 (system-effects "_ZSt6minmaxIy" "ESt4pairIRK" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 0 (from-arg 2 0 shared)) (into 0 8 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init read read))
 (system-effects "_ZSt6minmaxIf" "ESt4pairIRK" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 0 (from-arg 2 0 shared)) (into 0 8 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init read read))
 (system-effects "_ZSt6minmaxId" "ESt4pairIRK" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 0 (from-arg 2 0 shared)) (into 0 8 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init read read))
+(system-effects "_ZNSt4pairIRKbS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKbS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKcS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKcS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKaS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKaS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKhS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKhS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKsS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKsS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKtS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKtS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKiS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKiS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKjS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKjS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKlS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKlS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKmS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKmS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKxS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKxS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKyS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKyS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKfS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKfS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKdS1_E" "C1ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))
+(system-effects "_ZNSt4pairIRKdS1_E" "C2ES1_S1_" (returns (into 0 0 (from-arg 1 0 shared)) (into 0 8 (from-arg 2 0 shared))) (nothrow) (args init addr addr))

@@ -2155,7 +2155,7 @@ Chosen from the candidates the eighth batch left open (`std::array`, `std::optio
 
 - `std::pair<const A &, const B &>(const A &, const B &)` (`_ZNSt4pairIRK..EC1ES`, `EC2ES`): the two members are the arguments' addresses, `(into 0 0 (from-arg 1 0 shared))`
   and `(into 0 8 (from-arg 2 0 shared))`. libstdc++'s constructor only stores the two references (`pair(const _T1& __a, const _T2& __b) : first(__a), second(__b)`); nothing is read or
-  written through them and it cannot throw. A pair whose members are not both pointers (`pair<const int &, int>`) fails the `into` layout check and gets no contract.
+  written through them and it cannot throw. The match is structural on the mangled name (`pair<const T &, const T &>` of a builtin `T`, `IRK<letter>S1_E`): a pair with a pointer-valued member (`pair<const int &, const int *>`) holds the value, not the argument's address, and an earlier looser pattern gave it a false `inactive-loan` error (`pair_ptr_member_*_refused.cpp`).
 - `std::minmax(const T &, const T &)` of a builtin `T` (one template per builtin letter, `_ZSt6minmaxI<letter>ESt4pairIRK..`): the result pair's members are each *either* argument,
   `(into 0 0 (from-arg 1 0 shared)) (into 0 0 (from-arg 2 0 shared)) (into 0 8 ...) (into 0 8 ...)`; both arguments are read. The pair is a value of references, so it is valid while
   both arguments are: a dead local (`use-after-scope`), a pair of temporaries (`use-after-scope` at the use), and the pair returned from the function that made it (refused) are
@@ -2163,7 +2163,7 @@ Chosen from the candidates the eighth batch left open (`std::array`, `std::optio
   (1) several `into` effects for the **same** destination pointer are now a union (the second used to overwrite the first, which would have kept only one of the two sources);
   (2) the "sources of one argument must be disjoint" check of a contract no longer applies to the *same* shared, non-owned range named twice (two shared loans of one range coexist; other overlaps stay refused, `returned/two_offsets_overlap.ir`).
   `std::min`/`std::max` already had inferred two-source summaries. `std::minmax` of an initializer list, or with a comparison, is still refused.
-- `std::vector<std::pair<A, B>>::emplace_back(a, b)` (`library9/emplace_pair_*.cpp`): `(args write copy copy)`. Accepted only when the element is a `std::pair` whose members are pointers, a scalar,
+- `std::vector<std::pair<A, B>>::emplace_back(a, b)` (`library9/emplace_pair_*.cpp`): `(args write copy copy)`. Accepted only when the element is a `std::pair` with no reference member (a reference member is a pointer in the layout, so a pair with a pointer member must have no `R`/`O` in its template arguments: `vector<pair<const int &, const int &>>::emplace_back(a, b)` would keep the locals' addresses, `emplace_ref*_refused.cpp`) whose members are pointers, a scalar,
   a `std::string` or a plain struct (no pointer, reference or view member), and every argument is a scalar, a string literal or a pointer (a pointer is `keep`: it must be external or null, as for
   `vector<T *>::emplace_back`). A `std::string` argument is not described: the name pattern cannot tell an lvalue (copied) from an rvalue (moved from). A `std::string_view` member
   (`pair<int, string_view>`) is not described. The vector's usual invalidation applies (`emplace_pair_invalidate_refused.cpp`: a reference taken before the call is a `loan-conflict` after it).
@@ -2198,7 +2198,7 @@ Chosen from the candidates the eighth batch left open (`std::array`, `std::optio
 instantiations (`emplace_back`, `_M_realloc_insert`, `construct_at`, `allocator_traits::construct`) are no longer walked. No function became checked: the batch's
 candidates are rare in first-party code, and the large ranked groups are not library contracts at all (the eighth batch's ranking).
 
-Verification: `tests/pathb-borrow/run.sh` (2103 pass), `tests/pathb-ir/run.sh`, `tests/borrowck/run.sh` pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the
+Verification: `tests/pathb-borrow/run.sh` (2108 pass), `tests/pathb-ir/run.sh`, `tests/borrowck/run.sh` pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the
 same stdout, stderr and status as CRuby (the other is the `no_such_file.ir` stderr difference); the accepted fixtures were compiled and run under `-fsanitize=address,undefined`
 (clean), and the rejected ones that really dangle (`minmax_dead_refused`, `minmax_temp_refused`, `emplace_refwrap_refused`) are reported `stack-use-after-scope` by ASan.
 

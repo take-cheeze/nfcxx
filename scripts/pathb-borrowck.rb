@@ -6618,6 +6618,11 @@ def system_effects_emplace_element?(layouts, elem, pointee, literal, nargs)
   name = system_effects_struct(elem)
   fields = name && name.start_with?('_ZSt4pairI') ? layouts[name] : nil
   return false unless fields && fields.length == 2
+  # A reference member is a pointer in the layout too (pair<const int &, const int &>: the vector would keep the arguments' addresses), and only the
+  # mangled name tells it from a pointer value (`R`/`O` before a member's type): pointer members need a name with no such letter.
+  has_ptr = fields.any? { |ty| bh(unconst(ty)) == 'ptr' }
+  targs = name[10..-1]
+  return false if has_ptr && (targs.include?('R') || targs.include?('O'))
   fields.all? { |ty| bh(unconst(ty)) == 'ptr' || system_effects_copyable(layouts, unconst(ty)) }
 end
 
