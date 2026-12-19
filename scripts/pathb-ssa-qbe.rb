@@ -2971,7 +2971,8 @@ end
       src = rv[2]
       src_type = src.is_a?(String) ? @types[src] : nil
       pointer = src.is_a?(Ref) || (src_type && head(unqual(src_type)) == "ptr") ||
-                (src.is_a?(Array) && %w[null addr].include?(head(src)))
+                (src.is_a?(Array) && %w[null addr].include?(head(src))) ||
+                (src.is_a?(Array) && head(src) == "const" && head(unqual(src[1])) == "ptr")   # an MMIO or load address
       raise QbeUnsupported, "bitcast of #{sx(src)}" unless pointer
 
       @lines << "  #{dst} =#{Qbe.kp} copy #{op(src)}"
