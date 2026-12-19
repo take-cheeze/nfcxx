@@ -174,3 +174,107 @@ default linker. The new driver picked LLD 21.1.8. Times are medians in ms.
 All checksums agreed. The integer median rose about 5% with overlapping
 trial times. Fresh and edited builds remain much slower than either peer.
 The repeat measurement includes relinking and benefits from the linker change.
+
+## Fresh frontend measurements
+
+Save a copy of the previous mrustc binary before rebuilding. When both versions
+accept the same library format, use the same `MRUSTC_STD` for both.
+
+```sh
+python3 tests/mrustc/compare-frontend.py --baseline /path/to/previous/mrustc
+```
+
+Each invocation starts a new compiler process with `-O`. The runner discards
+one warmup pair, alternates order, and compares the complete MIR after each
+pair. The measurement ends before Ruby translation, SSA construction and linking.
+On the Ryzen AI Max+ 395, the single-byte metadata reader reduced the median
+for `speed.rs` from 755.9 to 694.0 ms over seven pairs against the previous
+tree `7d1d6f60`. The compiler binaries shared the same Rust 1.90 library files.
+
+## Parallel SSA and cached token arrays
+
+Five rotated trials on Linux x86-64 with `--optimized`, Relax 044548143,
+rustc 1.99.0 and the same mrustc, standard library and QBE for both drivers.
+The standalone drivers used separate object caches and LLD. Times are
+medians in milliseconds on a shared host.
+
+| Tool | First output | Repeat | Edit | Integer | Slice | Float |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| nfcxx 0fa2018cc | 1353.22 | 79.98 | 1144.68 | 6.107 | 0.315 | 3.661 |
+| nfcxx with parallel SSA from 256 KiB | 1216.29 | 72.39 | 1079.43 | 6.163 | 0.310 | 3.700 |
+| rustc | 87.02 | 87.18 | 87.92 | 6.104 | 0.441 | 3.608 |
+| Relax | 249.02 | 22.31 | 56.43 | 6.137 | 1.011 | 3.635 |
+
+Checksums matched on every pass. Relax can defer compilation until after the
+first output. The standalone nfcxx edit includes a fresh mrustc frontend
+and link. Even a full object hit still validates inputs and links.
+
+In a separate `run-object-cache.py --trials 3` comparison, a one-function
+edit in a persistent session with the experimental object cache went from
+547 to 487 ms. Seven of eight large integer functions reused machine code.
+That workload and compiler lifetime differ from the standalone comparison.
+
+## Editing with a persistent frontend
+
+On Linux, rebuild the helper with `scripts/setup-mrustc-session.sh` and add
+`--session` to the `compare-speed.py --optimized` command. Each trial starts
+a fresh compiler parent inside the first timed build and keeps it for the
+repeat and source edit. The standalone and session rows use separate caches.
+The runner checks all seven output rows against the other tools after every build.
+
+Five rotated trials on the same shared Linux host gave these medians in ms.
+
+| Tool | First output | Repeat | Edit |
+| --- | ---: | ---: | ---: |
+| nfcxx standalone | 1472.79 | 72.06 | 1295.53 |
+| nfcxx session | 1375.80 | 68.85 | 559.12 |
+| Relax 044548143 | 279.21 | 35.67 | 79.43 |
+| rustc 1.99.0 | 97.36 | 97.14 | 91.35 |
+
+The session still checks and generates MIR for the program on source edits,
+translates to Path B, emits QBE output and links the executable. Relax can
+defer work until after first output.
+
+A separate seven-pair comparison isolated the session teardown change.
+With the same driver and independent caches, median optimized edit builds
+went from 676 ms with the session helper from `3950d92e7` to 522 ms when
+the kernel reclaimed the child's bound crate graph. Repeatedly compiling
+the unchanged source directly through the two helpers produced byte-identical
+MIR. Child minor page faults dropped from 62,803 to 2,312 per request over
+12 warm requests. Parent resident memory stayed constant in each run.
+
+## Reusing translated functions
+
+Seven alternating pairs of edits to the seed in `speed.rs` were built with
+`-O`, independent caches and the same persistent mrustc frontend. Median
+build time after warmup was 545 ms with the driver from `4b50d2c90` and
+512 ms with the translation cache. The edited module reused 49 of 58
+translations and 54 of 55 optimized SSA functions. All checksums agreed.
+
+In a separate three-trial run with `--session --optimized`, median time
+from source edit to first output was 585 ms for the session, 1296 ms for
+the standalone driver, 94 ms for rustc and 62 ms for Relax. Timings vary
+on this shared host. Use the paired results to estimate the change itself.
+
+## Reusing QBE function text
+
+Eleven alternating pairs of optimized seed edits in persistent sessions with
+independent caches took a median 493 ms with the driver from `a2874c526` and
+462 ms with cached emission. After the first edit, ten edits reused QBE text
+for 54 of 55 functions. The checksums agreed on every run.
+
+The separate ten-function object-cache workload in `run-object-cache.py`
+took a median 442 ms per edit with the previous object cache and 426 ms
+with early reuse of floating-point objects and the emission cache. This
+five-edit run also measured 452 ms with per-function machine-code reuse disabled.
+The workload checks outputs against rustc, including the floating-point bits.
+
+### Reusing the Ruby object cache helper
+
+Compared with `28bafe003`, keeping the helper alive reduced median warm
+build time from 54 to 44 ms over 15 paired rebuilds of an unchanged program
+that prints one line. Across 11 paired seed edits to `tests/mrustc/speed.rs`,
+the median fell from 499 to 474 ms. Both sessions used `-O`, separate cache
+directories and the same compiler and QBE. Each pair alternated build order
+and checked program output after timing. These local measurements include
+linking and exclude the first build. The edit timings overlap across runs.

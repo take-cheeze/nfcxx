@@ -1,0 +1,16 @@
+diff --git a/src/hir/serialise_lowlevel.hpp b/src/hir/serialise_lowlevel.hpp
+index 2bd65435..7a07a2d8 100644
+--- a/src/hir/serialise_lowlevel.hpp
++++ b/src/hir/serialise_lowlevel.hpp
+@@ -227,2 +227,3 @@ class ReadBuffer
+ {
++    friend class Reader;
+     ::std::vector<uint8_t>  m_backing;
+@@ -255,2 +256,7 @@ public:
+     uint8_t read_u8() {
++        // Most tags and small counts fit in the current block.
++        if( m_buffer.m_ofs < m_buffer.m_backing.size() ) {
++            ++m_pos;
++            return m_buffer.m_backing[m_buffer.m_ofs++];
++        }
+         uint8_t v;

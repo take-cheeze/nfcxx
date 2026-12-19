@@ -16,7 +16,8 @@ with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
     src = folder / "main.rs"
     binary = folder / "program"
-    env = dict(os.environ, NFCXX_CACHE=str(folder / "cache"))
+    log = folder / "cache log"
+    env = dict(os.environ, NFCXX_CACHE=str(folder / "cache dir"), NFCXX_CACHE_LOG=str(log))
     src.write_text('fn main() { println!("one"); }')
     with subprocess.Popen([root / "scripts/mrustc-session.rb", src, "-o", binary],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as session:
@@ -33,6 +34,13 @@ with tempfile.TemporaryDirectory() as tmp:
         assert output() == "one"
         build()
         assert output() == "one"
+        assert "mrustc miss " in log.read_text() and "mrustc hit " in log.read_text()
+        src.write_text(src.read_text() + "\n// comment only\n")
+        build()
+        assert output() == "one"
+        assert "mrustc-mir hit " in log.read_text()
+        build()
+        assert log.read_text().splitlines()[-1].startswith("mrustc hit ")
         src.write_text("fn main( {")
         build("failed")
         src.write_text('fn main() { println!("{}", include_str!("data")); }')
@@ -40,6 +48,15 @@ with tempfile.TemporaryDirectory() as tmp:
             (folder / "data").write_text(value)
             build()
             assert output() == value
+        # Exercise a type error after library binding, then instantiate the
+        # same generic collection with different types in successive children.
+        for ty, value, expected in [("u32", '"bad"', None), ("u32", "42", "42"),
+                                    ("&str", '"hello"', "hello")]:
+            src.write_text("fn main() { let mut v = Vec::<" + ty + ">::new(); "
+                           + "v.push(" + value + '); println!("{}", v[0]); }')
+            build("failed" if expected is None else "ok")
+            if expected is not None:
+                assert output() == expected
         print("session checks passed", flush=True)
 
         if args.trials:

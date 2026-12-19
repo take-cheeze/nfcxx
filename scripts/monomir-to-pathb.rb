@@ -2843,6 +2843,10 @@ MonomirInline.fuse(functions, types) unless $borrow
 drop_plans = MonomirDrops.plans(functions, types) unless $borrow
 MonomirAlloc.prune(drop_plans, functions) unless $borrow
 forwarders = MonomirScalarize.forwarding_arms(functions, types) unless $borrow
+if defined?(MonomirFunctionCache) && !$borrow && !$lib && !$linkage
+  lowered = MonomirFunctionCache.open(input, [types, $statics_names, $statics_types,
+    $extern_map, fn_path_map, iterator_paths, drop_plans, forwarders, src.scan(/^fn .+$/)])
+end
 leaves = RustLeafCache.new(File.dirname(input)) if defined?(RustLeafCache) && !$borrow && !$lib && !$linkage
 functions.each do |fn|
   header = fn[:header]
@@ -2896,6 +2900,10 @@ functions.each do |fn|
   body = fn[:body]
   specialized = fn[:specialized]
   next if leaves && leaves.restore(name, header, body)
+  if lowered && (cached = lowered.lookup(fn))
+    lines << cached
+    next
+  end
   unless $borrow
     body = MonomirScalarize.fold_linear_arrays(body, params)
     body = MonomirScalarize.scalarize_enums(body, types)
@@ -5018,9 +5026,10 @@ functions.each do |fn|
   stmts.each { |s| func_text << "  #{s}" }
   func_text << ")"
   lines << func_text.join("\n")
+  lowered.store(lines.last) if lowered
 end
 
-
+lowered.report if lowered
 leaves.finish if leaves
 
 if $borrow

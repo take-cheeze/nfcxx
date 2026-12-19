@@ -12,6 +12,7 @@ here = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--relax", required=True, type=Path, help="release build of the Relax runner")
 parser.add_argument("--baseline", type=Path, help="optional older mrustc-monomir.sh")
+parser.add_argument("--session", action="store_true", help="also measure a persistent Linux mrustc session")
 parser.add_argument("--optimized", action="store_true", help="pass -O to all mrustc drivers")
 parser.add_argument("--trials", type=int, default=3)
 parser.add_argument("--linker", help="also measure nfcxx with NFCXX_LD set to this linker")
@@ -25,11 +26,13 @@ if args.baseline:
 if args.linker:
     drivers["nfcxx-" + args.linker] = drivers["nfcxx"]
 tools = ["rustc", "relax", *drivers]
+if args.session:
+    tools.append("session")
 samples = {name: [] for name in tools}
 checksums = {}
 
 
-def measure(name, folder, phase):
+def measure(name, folder, phase, session):
     src = folder / "src/main.rs"
     binary = folder / "prog"
     env = dict(os.environ, NFCXX_CACHE=str(folder / "objects"))
@@ -38,7 +41,21 @@ def measure(name, folder, phase):
     if name.startswith("nfcxx-"):
         env["NFCXX_LD"] = args.linker
     start = time.perf_counter()
-    if name == "relax":
+    if name == "session":
+        # Launch inside the first timed measurement, including library loading.
+        if not session:
+            cmd = [here.parents[1] / "scripts/mrustc-session.rb", src, "-o", binary]
+            if args.optimized:
+                cmd.append("-O")
+            session.append(subprocess.Popen(cmd, cwd=folder, env=env, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, text=True))
+        proc = session[0]
+        print("build", file=proc.stdin, flush=True)
+        if proc.stdout.readline().strip() != "ok":
+            raise RuntimeError(f"session build failed in {phase}")
+        compiled = time.perf_counter() - start
+        command = [binary]
+    elif name == "relax":
         command = [args.relax.resolve(), "run", "--quiet", "rustbench"]
         compiled = 0
     else:
@@ -70,10 +87,17 @@ for trial in range(args.trials):
             (folder / "Cargo.toml").write_text('[package]\nname="rustbench"\nversion="0.1.0"\nedition="2021"\n')
             src = folder / "src/main.rs"
             src.write_text(source)
-            cold = measure(name, folder, "original")
-            warm = measure(name, folder, "original")
-            src.write_text(source.replace("12345", "12346"))
-            edit = measure(name, folder, "edited")
+            session = []
+            try:
+                cold = measure(name, folder, "original", session)
+                warm = measure(name, folder, "original", session)
+                src.write_text(source.replace("12345", "12346"))
+                edit = measure(name, folder, "edited", session)
+            finally:
+                if session:
+                    session[0].stdin.close()
+                    if session[0].wait() != 0:
+                        raise RuntimeError("session failed to shut down")
             samples[name].append([cold[0], cold[1], warm[1], edit[1], *warm[2:]])
             print(trial + 1, name, *(round(t, 3) for t in samples[name][-1]), flush=True)
 
