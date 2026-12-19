@@ -132,11 +132,35 @@ said (`ltB_true`, `ltB_false`).
 The proof term still follows the shape of the branches, by hand, but it no longer depends on how the run computes: the first
 version of `clamp`'s proof matched the computed `cond` tree of `exec`, and this one does not.
 
-**Loops are not in it yet.** `wp` of a `loop`, `break` or `continue` is `⊥`: a program with one has no proof through `wp`, and a
-loop is run only on concrete inputs (`SumLoopProof.antt`). The next piece is the invariant rule, from a `//@ invariant { ... }`
-clause: a lemma that `exec` of a loop meets a post when an invariant holds at the start, is kept by the body and the step, and
-gives the post at the exit, by induction on the fuel; and `wp` of a loop asking for those three. `wp` also asks for nothing about
-traps (`Safe` promises nothing of a run that traps or gives up): partial correctness, as `NAME_spec`.
+**Loops, through an invariant.** `wpc invs m p N B C Q s` is the general form: `N`, `B` and `C` say what a normal end, a `break` and a
+`continue` must meet, `Q` a `return`, and `invs n` is the invariant of loop number `n` (the loops of a function are numbered in the
+order of the source, `loopS` carries the number). For a loop the condition asks for the invariant at the start, and that the body,
+from any state that has it, ends by `break` in a state from which the statements after the loop meet the contract, or normally or by
+`continue` in a state from which the step ends normally in the invariant: the usual rule for partial correctness. `wp_sound` is
+proved for it too, by induction on the fuel (the loop calls itself at the fuel that is left), and `run_sound_inv invs` carries it
+to `run`. `wp` and `run_sound` are the loop-free case (`invs` empty: a loop in them asks for ⊥).
+
+    mul3_proved n hn hreq r h =
+      run_sound_inv
+        (λ id st. (a : ℕ) × (i : ℕ) × (st.slots ≡ upd (upd (upd (λ j. none) 0 (n % 2 ^ 32)) 1 a) 2 i) × (i ≤ n) × (a ≡ 3 * i))
+        100 mul3_fn (n ∷ []) (λ v. mul3_ensures_0 n v) r
+        ( (0, 0, refl, omega, refl)                                  -- the invariant holds at the start
+        , λ s' inv. rw (st_slots s' _ inv.2)                         -- from any state with it, the slots are known
+            ( λ nn. ((inv.0 + 3) % 2 ^ 32, (inv.1 + 1) % 2 ^ 32, upd_shadow _ 1 2 _ _ _ _, omega (..), omega (..))   -- the body keeps it
+            , λ zz. omega (ltB_false _ _ (b2n_zero _ zz)) ) ) h     -- `break`: not (i < n), so a = 3 * n
+
+`tests/antt/contracts/Mul3Proof.antt` is that, for `unsigned mul3(unsigned n) { unsigned s = 0; for (unsigned i = 0; i < n; i++) s += 3;
+return s; }` with `requires n ≤ 1000` and `ensures result ≡ 3 * n`: it is verified from the C++ source by `antt-verify.rb`, and rechecked
+by the slow kernel. A wrong invariant (`a ≡ 3 * i + 1`) and a false contract (`result ≡ 4 * n`) are refused at the proof.
+
+What is by hand: the invariant is written in the proof module over the slots of the IR (numbered in the order of the IR's
+`(slot ...)` lines: n, s, i here) and the state is rewritten (`st_slots`) so that the body computes; the proof term follows the branches
+and the loop. There is no `//@ invariant` clause yet: it would generate the invariant from the variables' names, and the frame
+(the slots that the loop does not change) with it. A slot that the loop writes again is the old one under the new writes, which is
+`upd_shadow` for two slots; other shapes need their own lemma of that kind.
+
+`Safe`-style promises are partial correctness: a run that traps or gives up promises nothing, and the depth `m` of the condition
+is a bound that a proof needs enough of (at 0 it is ⊥).
 
 ## Tests
 
@@ -146,4 +170,4 @@ traps (`Safe` promises nothing of a run that traps or gives up): partial correct
 and without the variable the IR is unchanged. Step 7: the proofs above check, the slow kernel rechecks them with no axiom, a false
 contract and a function outside the subset are refused (the first at the proof, the second with the type that is not in the subset),
 and the loop runs to 55. Step 8: `antt-verify.rb` on `clamp.cpp` (both contracts verified, with the slow kernel), on `unbound.cpp` (refused, no
-function below the contract), and on a copy without the `proof` lines (refused, naming `clamp` and `twice`). Step 9: `max3.cpp` verified, and refused with a false contract.
+function below the contract), and on a copy without the `proof` lines (refused, naming `clamp` and `twice`). Step 9: `max3.cpp` verified, and refused with a false contract. Step 10: `mul3.cpp` (a loop, through its invariant) verified; a wrong invariant and a false contract refused.

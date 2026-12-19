@@ -6,7 +6,7 @@ from std.Bool use Bool, true, false
 from std.Path use ◌≡◌, refl
 from std.List use List, [], ◌∷◌
 from nfcxx.Ir use exec, app, run, value, b2n, ltB, ltB_true, ltB_false
-from nfcxx.Hoare use wp, run_sound
+from nfcxx.Hoare use wp, wpc, run_sound
 from native.Decide use ℕ_discrete, dec_lt
 from nfcxx.GenMax3 use max3_spec, max3_fn, max3_ensures_0, max3_ensures_1, max3_ensures_2
 
@@ -19,7 +19,7 @@ b2n_pos true e = refl
 b2n_pos false e = absurd (e refl)
 
 pub max3_proved : max3_spec
-unfolding wp ℕ_discrete app
+unfolding wp wpc ℕ_discrete app
 max3_proved a b c ha hb hc r h =
   run_sound 100 max3_fn (a ∷ b ∷ c ∷ []) (λ v. (max3_ensures_0 a b c v) × (max3_ensures_1 a b c v) × (max3_ensures_2 a b c v)) r
     ( ( λ n1. ( λ n2. omega ((ltB_true _ _ (b2n_pos _ n1)), (ltB_true _ _ (b2n_pos _ n2)))

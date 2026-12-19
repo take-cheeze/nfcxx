@@ -5,13 +5,13 @@ from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌
 from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
 from std.List use List, [], ◌∷◌
 from nfcxx.Ir use exec, valOf, value
-from nfcxx.Hoare use wp, run_sound
+from nfcxx.Hoare use wp, wpc, run_sound
 from native.Decide use ℕ_discrete
 from nfcxx.GenClamp use twice_spec, twice_fn, twice_ensures_0
 from nfcxx.Ir use run
 
 pub twice_proved : twice_spec
-unfolding wp ℕ_discrete
+unfolding wp wpc ℕ_discrete
 twice_proved n hn r h = run_sound 100 twice_fn (n ∷ []) (λ v. twice_ensures_0 n v) r omega h
 
 -- The spec is not vacuous: runs that finish within its fuel, the second one wrapping (2 * 2^31 is 0 in 32 bits).

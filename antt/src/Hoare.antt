@@ -1,48 +1,63 @@
--- A verification condition generator for the IR subset of Ir.antt (docs/notes/antt-contracts.md, "Verification conditions"): `wp k p Q s`
--- is the proposition that has to be proved for the loop-free program `p`, run from the state `s` with fuel `k`, to return only values
--- that meet `Q`; `wp_sound` says that a proof of it is a proof of that, for the semantics `exec` of Ir.antt, and so for every
--- function whose body has no loop. A step that reads a value asks for the value (`evalRV s rv ≡ some v`) and goes on from the new state; a
--- branch asks for both arms, each with the rest of the statements (as `exec` runs them); `return` asks for `Q`. Partial correctness: a
--- run that gives up (no fuel, an unset register) or traps promises nothing. A `loop`, `break` and `continue` ask for ⊥: they need a loop
--- invariant, which is not in this file yet, so a program with one has no proof here.
+-- Verification conditions for the IR subset of Ir.antt (docs/notes/antt-contracts.md, "Verification conditions"). `wpc invs m p N B C Q s`
+-- is the proposition that has to be proved for the program `p`, run from the state `s`, for it to end as the contract says: a normal end
+-- in a state that meets `N`, a `break` in one that meets `B`, a `continue` one that meets `C`, a `return v` with `Q v`. `m` is the
+-- depth that the condition is built to (one per statement along a path, as `exec`'s fuel; at 0 it is ⊥, so a proof needs enough),
+-- and `invs n` is the invariant of loop number `n`. `wp_sound` says that a proof of it is a proof that `exec`, with any fuel, ends so.
+--
+--   a step that reads a value asks for the rest from the new state; a branch asks for both arms, each with the statements after it;
+--   `return` asks for `Q`; `break` and `continue` ask for `B` and `C` of the state;
+--   a loop asks for its invariant at the start, and that the body from any state with the invariant ends by `break` in a state from
+--   which the statements after the loop meet the contract, or normally or by `continue` in a state from which the step ends normally
+--   in the invariant: the usual rule for partial correctness. A run that gives up (no fuel, an unset register) or traps promises nothing.
 from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌^◌, ◌≤◌, ◌<◌
 from std.Bool use Bool, true, false, false≢true, true≢false, not, cond
+from std.List use List
 from std.Option use Option, none, some
 from native.Decide use ℕ_discrete
-from nfcxx.Ir use decB, Func, finish, valOf, value, initRegs, run, gaveUp≢value, trapped≢value
-from std.List use List
 from std.Path use ◌≡◌, refl, ap, subst
-from nfcxx.Ir use Stmt, letS, setS, storeS, ifS, loopS, brkS, contS, retS, trapS, Prog, pnil, pseq, St, Flow, next, ret, brk, cont, trap, stuck,
-  evalOp, evalRV, setReg, setSlot, withVal, eqB, app, exec
+from std.Path use fun_ext
+from nfcxx.Ir use upd,
+  Stmt, letS, setS, storeS, ifS, loopS, brkS, contS, retS, trapS, Prog, pnil, pseq, St, Flow, next, ret, brk, cont, trap, stuck,
+  evalOp, evalRV, setReg, setSlot, withVal, andThen, afterBody, eqB, app, exec, decB, Func, finish, valOf, value, initRegs, run,
+  gaveUp≢value, trapped≢value
 
--- What a returning run promises: a `return` meets `Q`; falling off the end, a trap and giving up promise nothing; a stray `break` or
--- `continue` is not allowed.
-abbrev pub Safe : (ℕ → Type 0) → Flow → Type 0
-Safe Q (next s) = Unit {0}
-Safe Q (ret v) = Q v
-Safe Q (brk s) = ⊥
-Safe Q (cont s) = ⊥
-Safe Q trap = Unit {0}
-Safe Q stuck = Unit {0}
+-- What the end of a run promises: where it ends, in a state that meets the matching predicate; a trap and giving up promise nothing.
+abbrev pub SafeC : (St → Type 0) → (St → Type 0) → (St → Type 0) → (ℕ → Type 0) → Flow → Type 0
+SafeC N B C Q (next s) = N s
+SafeC N B C Q (ret v) = Q v
+SafeC N B C Q (brk s) = B s
+SafeC N B C Q (cont s) = C s
+SafeC N B C Q trap = Unit {0}
+SafeC N B C Q stuck = Unit {0}
 
 -- A value that is read: an unset register or slot gives up, which promises nothing; a value goes on.
 abbrev pub wpOpt : Option ℕ → (ℕ → Type 0) → Type 0
 wpOpt none f = Unit {0}
 wpOpt (some v) f = f v
 
+unfoldable pub wpc : (ℕ → St → Type 0) → ℕ → Prog → (St → Type 0) → (St → Type 0) → (St → Type 0) → (ℕ → Type 0) → St → Type 0
+wpc invs zero p N B C Q s = ⊥
+wpc invs (suc m) pnil N B C Q s = N s
+wpc invs (suc m) (pseq (letS r t rv) rest) N B C Q s = wpOpt (evalRV s rv) (λ v. wpc invs m rest N B C Q (setReg s r v))
+wpc invs (suc m) (pseq (setS r o) rest) N B C Q s = wpOpt (evalOp s o) (λ v. wpc invs m rest N B C Q (setReg s r v))
+wpc invs (suc m) (pseq (storeS t sl o) rest) N B C Q s = wpOpt (evalOp s o) (λ v. wpc invs m rest N B C Q (setSlot s sl v))
+wpc invs (suc m) (pseq (ifS c t e) rest) N B C Q s =
+  wpOpt (evalOp s c) (λ v. ((v ≡ 0 → ⊥) → wpc invs m (app t rest) N B C Q s) × (v ≡ 0 → wpc invs m (app e rest) N B C Q s))
+wpc invs (suc m) (pseq (loopS id body stp) rest) N B C Q s =
+  (invs id s) × ((s' : St) → invs id s' →
+    wpc invs m body (λ s''. wpc invs m stp (invs id) (λ z. ⊥) (λ z. ⊥) Q s'') (λ s''. wpc invs m rest N B C Q s'')
+      (λ s''. wpc invs m stp (invs id) (λ z. ⊥) (λ z. ⊥) Q s'') Q s')
+wpc invs (suc m) (pseq brkS rest) N B C Q s = B s
+wpc invs (suc m) (pseq contS rest) N B C Q s = C s
+wpc invs (suc m) (pseq (retS o) rest) N B C Q s = wpOpt (evalOp s o) Q
+wpc invs (suc m) (pseq trapS rest) N B C Q s = Unit {0}
+
+-- For a function with no loop: nothing is asked of a normal end, and no `break` or `continue` is allowed.
+abbrev pub noInv : ℕ → St → Type 0
+noInv id s = ⊥
+
 unfoldable pub wp : ℕ → Prog → (ℕ → Type 0) → St → Type 0
-wp zero p Q s = Unit {0}
-wp (suc k) pnil Q s = Unit {0}
-wp (suc k) (pseq (letS r t rv) rest) Q s = wpOpt (evalRV s rv) (λ v. wp k rest Q (setReg s r v))
-wp (suc k) (pseq (setS r o) rest) Q s = wpOpt (evalOp s o) (λ v. wp k rest Q (setReg s r v))
-wp (suc k) (pseq (storeS t sl o) rest) Q s = wpOpt (evalOp s o) (λ v. wp k rest Q (setSlot s sl v))
-wp (suc k) (pseq (ifS c t e) rest) Q s =
-  wpOpt (evalOp s c) (λ v. ((v ≡ 0 → ⊥) → wp k (app t rest) Q s) × (v ≡ 0 → wp k (app e rest) Q s))
-wp (suc k) (pseq (retS o) rest) Q s = wpOpt (evalOp s o) Q
-wp (suc k) (pseq trapS rest) Q s = Unit {0}
-wp (suc k) (pseq (loopS body stp) rest) Q s = ⊥
-wp (suc k) (pseq brkS rest) Q s = ⊥
-wp (suc k) (pseq contS rest) Q s = ⊥
+wp m p Q s = wpc noInv m p (λ z. Unit {0}) (λ z. ⊥) (λ z. ⊥) Q s
 
 not_true : (a : Bool) → not a ≡ true → a ≡ false
 not_true true h = absurd (false≢true h)
@@ -66,40 +81,72 @@ eqB_false a b e = go (ℕ_discrete a b) e
     go (yes p) e' = absurd (true≢false e')
     go (no n) e' = n
 
-withVal_safe : (Q : ℕ → Type 0) (o : Option ℕ) (f : ℕ → Type 0) (kk : ℕ → Flow) → wpOpt o f → ((v : ℕ) → f v → Safe Q (kk v))
-  → Safe Q (withVal o kk)
-withVal_safe Q none f kk w h = tt
-withVal_safe Q (some v) f kk w h = h v w
+withVal_safe : (N B C : St → Type 0) (Q : ℕ → Type 0) (o : Option ℕ) (f : ℕ → Type 0) (kk : ℕ → Flow) → wpOpt o f
+  → ((v : ℕ) → f v → SafeC N B C Q (kk v)) → SafeC N B C Q (withVal o kk)
+withVal_safe N B C Q none f kk w h = tt
+withVal_safe N B C Q (some v) f kk w h = h v w
 
-cond_safe : (Q : ℕ → Type 0) (b : Bool) (x y : Flow) → (b ≡ true → Safe Q x) → (b ≡ false → Safe Q y) → Safe Q (cond b x y)
-cond_safe Q true x y hx hy = hx refl
-cond_safe Q false x y hx hy = hy refl
+cond_safe : (N B C : St → Type 0) (Q : ℕ → Type 0) (b : Bool) (x y : Flow)
+  → (b ≡ true → SafeC N B C Q x) → (b ≡ false → SafeC N B C Q y) → SafeC N B C Q (cond b x y)
+cond_safe N B C Q true x y hx hy = hx refl
+cond_safe N B C Q false x y hx hy = hy refl
 
--- Soundness: a proof of the verification condition gives what a returning run promises, whatever the fuel.
-pub wp_sound : (k : ℕ) (p : Prog) (Q : ℕ → Type 0) (s : St) → wp k p Q s → Safe Q (exec k s p)
-unfolding wp exec
-wp_sound zero p Q s w = tt
-wp_sound (suc k) pnil Q s w = tt
-wp_sound (suc k) (pseq (letS r t rv) rest) Q s w =
-  withVal_safe Q (evalRV s rv) _ _ w (λ v wv. wp_sound k rest Q (setReg s r v) wv)
-wp_sound (suc k) (pseq (setS r o) rest) Q s w =
-  withVal_safe Q (evalOp s o) _ _ w (λ v wv. wp_sound k rest Q (setReg s r v) wv)
-wp_sound (suc k) (pseq (storeS t sl o) rest) Q s w =
-  withVal_safe Q (evalOp s o) _ _ w (λ v wv. wp_sound k rest Q (setSlot s sl v) wv)
-wp_sound (suc k) (pseq (ifS c t e) rest) Q s w =
-  withVal_safe Q (evalOp s c) _ _ w (λ v wv.
-    cond_safe Q (not (eqB v 0)) _ _
-      (λ b. wp_sound k (app t rest) Q s (wv.0 (eqB_false v 0 (not_true _ b))))
-      (λ b. wp_sound k (app e rest) Q s (wv.1 (eqB_true v 0 (not_false _ b)))))
-wp_sound (suc k) (pseq (retS o) rest) Q s w =
-  withVal_safe Q (evalOp s o) _ _ w (λ v wv. wv)
-wp_sound (suc k) (pseq trapS rest) Q s w = tt
-wp_sound (suc k) (pseq (loopS body stp) rest) Q s w = absurd w
-wp_sound (suc k) (pseq brkS rest) Q s w = absurd w
-wp_sound (suc k) (pseq contS rest) Q s w = absurd w
+-- After the body of a loop: a normal end and `continue` go on to the step, `break` leaves, the rest passes.
+afterBody_safe : (N B C : St → Type 0) (Q : ℕ → Type 0) (M Out : St → Type 0) (f : Flow) (go out : St → Flow)
+  → SafeC M Out M Q f → ((s : St) → M s → SafeC N B C Q (go s)) → ((s : St) → Out s → SafeC N B C Q (out s))
+  → SafeC N B C Q (afterBody f go out)
+afterBody_safe N B C Q M Out (next s) go out hf hg ho = hg s hf
+afterBody_safe N B C Q M Out (cont s) go out hf hg ho = hg s hf
+afterBody_safe N B C Q M Out (brk s) go out hf hg ho = ho s hf
+afterBody_safe N B C Q M Out (ret v) go out hf hg ho = hf
+afterBody_safe N B C Q M Out trap go out hf hg ho = tt
+afterBody_safe N B C Q M Out stuck go out hf hg ho = tt
+
+-- After the step: a normal end goes on, nothing else may leave but a return.
+andThen_safe : (N B C : St → Type 0) (Q : ℕ → Type 0) (I : St → Type 0) (f : Flow) (kk : St → Flow)
+  → SafeC I (λ z. ⊥) (λ z. ⊥) Q f → ((s : St) → I s → SafeC N B C Q (kk s)) → SafeC N B C Q (andThen f kk)
+andThen_safe N B C Q I (next s) kk hf hk = hk s hf
+andThen_safe N B C Q I (ret v) kk hf hk = hf
+andThen_safe N B C Q I (brk s) kk hf hk = absurd hf
+andThen_safe N B C Q I (cont s) kk hf hk = absurd hf
+andThen_safe N B C Q I trap kk hf hk = tt
+andThen_safe N B C Q I stuck kk hf hk = tt
+
+-- Soundness: a proof of the verification condition gives what the run promises, whatever the fuel.
+pub wp_sound : (invs : ℕ → St → Type 0) (k m : ℕ) (p : Prog) (N B C : St → Type 0) (Q : ℕ → Type 0) (s : St)
+  → wpc invs m p N B C Q s → SafeC N B C Q (exec k s p)
+unfolding wpc exec
+wp_sound invs zero m p N B C Q s w = tt
+wp_sound invs (suc k) zero p N B C Q s w = absurd w
+wp_sound invs (suc k) (suc m) pnil N B C Q s w = w
+wp_sound invs (suc k) (suc m) (pseq (letS r t rv) rest) N B C Q s w =
+  withVal_safe N B C Q (evalRV s rv) _ _ w (λ v wv. wp_sound invs k m rest N B C Q (setReg s r v) wv)
+wp_sound invs (suc k) (suc m) (pseq (setS r o) rest) N B C Q s w =
+  withVal_safe N B C Q (evalOp s o) _ _ w (λ v wv. wp_sound invs k m rest N B C Q (setReg s r v) wv)
+wp_sound invs (suc k) (suc m) (pseq (storeS t sl o) rest) N B C Q s w =
+  withVal_safe N B C Q (evalOp s o) _ _ w (λ v wv. wp_sound invs k m rest N B C Q (setSlot s sl v) wv)
+wp_sound invs (suc k) (suc m) (pseq (ifS c t e) rest) N B C Q s w =
+  withVal_safe N B C Q (evalOp s c) _ _ w (λ v wv.
+    cond_safe N B C Q (not (eqB v 0)) _ _
+      (λ b. wp_sound invs k m (app t rest) N B C Q s (wv.0 (eqB_false v 0 (not_true _ b))))
+      (λ b. wp_sound invs k m (app e rest) N B C Q s (wv.1 (eqB_true v 0 (not_false _ b)))))
+wp_sound invs (suc k) (suc m) (pseq (loopS id body stp) rest) N B C Q s w =
+  afterBody_safe N B C Q
+    (λ s''. wpc invs m stp (invs id) (λ z. ⊥) (λ z. ⊥) Q s'') (λ s''. wpc invs m rest N B C Q s'') _ _ _
+    (wp_sound invs k m body _ _ _ Q s (w.1 s w.0))
+    (λ s' hm. andThen_safe N B C Q (invs id) _ _
+      (wp_sound invs k m stp (invs id) (λ z. ⊥) (λ z. ⊥) Q s' hm)
+      (λ s'' hi. wp_sound invs k (suc m) (pseq (loopS id body stp) rest) N B C Q s'' (hi, w.1)))
+    (λ s' ho. wp_sound invs k m rest N B C Q s' ho)
+wp_sound invs (suc k) (suc m) (pseq brkS rest) N B C Q s w = w
+wp_sound invs (suc k) (suc m) (pseq contS rest) N B C Q s w = w
+wp_sound invs (suc k) (suc m) (pseq (retS o) rest) N B C Q s w =
+  withVal_safe N B C Q (evalOp s o) _ _ w (λ v wv. wv)
+wp_sound invs (suc k) (suc m) (pseq trapS rest) N B C Q s w = tt
 
 -- The end of a run: what a `return` promised is what `run` returns.
-safe_finish : (Q : ℕ → Type 0) (fl : Flow) (r : ℕ) → Safe Q fl → finish fl ≡ value r → Q r
+safe_finish : (Q : ℕ → Type 0) (fl : Flow) (r : ℕ)
+  → SafeC (λ z. Unit {0}) (λ z. ⊥) (λ z. ⊥) Q fl → finish fl ≡ value r → Q r
 safe_finish Q (ret v) r sf h = subst Q (ap {B = ℕ} valOf h) sf
 safe_finish Q (next s) r sf h = absurd (gaveUp≢value r h)
 safe_finish Q (brk s) r sf h = absurd sf
@@ -108,8 +155,30 @@ safe_finish Q trap r sf h = absurd (trapped≢value r h)
 safe_finish Q stuck r sf h = absurd (gaveUp≢value r h)
 
 -- A proof of the verification condition of a function's body, from the state that `run` starts in, proves what `run` returns.
+pub run_sound_inv : (invs : ℕ → St → Type 0) (fuel : ℕ) (f : Func) (args : List ℕ) (Q : ℕ → Type 0) (r : ℕ)
+  → wpc invs fuel f.body (λ z. Unit {0}) (λ z. ⊥) (λ z. ⊥) Q (record { regs = initRegs 0 f.params args; slots = λ j. none })
+  → run fuel f args ≡ value r → Q r
+run_sound_inv invs fuel f args Q r w h =
+  safe_finish Q _ r (wp_sound invs fuel fuel f.body _ _ _ Q (record { regs = initRegs 0 f.params args; slots = λ j. none }) w) h
+
+-- ... for a function with no loop.
 pub run_sound : (fuel : ℕ) (f : Func) (args : List ℕ) (Q : ℕ → Type 0) (r : ℕ)
   → wp fuel f.body Q (record { regs = initRegs 0 f.params args; slots = λ j. none }) → run fuel f args ≡ value r → Q r
-unfolding wp exec
-run_sound fuel f args Q r w h =
-  safe_finish Q _ r (wp_sound fuel f.body Q (record { regs = initRegs 0 f.params args; slots = λ j. none }) w) h
+unfolding wp
+run_sound fuel f args Q r w h = run_sound_inv noInv fuel f args Q r w h
+
+-- Facts about the stores that a loop invariant about slots needs. A state with its slots known: the state itself, by the η of its record.
+pub st_slots : (st : St) (F : ℕ → Option ℕ) → st.slots ≡ F → st ≡ record { regs = st.regs; slots = F }
+st_slots st F e = ap {B = St} (λ sl. record { regs = st.regs; slots = sl }) e
+
+-- Writing two slots again over two slots written before is writing them once (the first writes are hidden).
+shadow_cond : (b1 b2 : Bool) (x y p q z : Option ℕ)
+  → cond b2 x (cond b1 y (cond b2 p (cond b1 q z))) ≡ cond b2 x (cond b1 y z)
+shadow_cond b1 true x y p q z = refl
+shadow_cond true false x y p q z = refl
+shadow_cond false false x y p q z = refl
+
+pub upd_shadow : (g : ℕ → Option ℕ) (k1 k2 a i a' i' : ℕ)
+  → upd (upd (upd (upd g k1 a) k2 i) k1 a') k2 i' ≡ upd (upd g k1 a') k2 i'
+upd_shadow g k1 k2 a i a' i' =
+  fun_ext (λ j. shadow_cond (eqB j k1) (eqB j k2) (some i') (some a') (some i) (some a) (g j))

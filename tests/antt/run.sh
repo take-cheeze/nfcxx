@@ -207,4 +207,31 @@ if [ -x "$cpfe" ]; then
     echo "FAIL tests/antt: the false contract was refused, but not at the proof"; head -8 "$tmp/v5.log"; fail=1
   fi
 fi
+
+# 10. A loop through its invariant (antt/src/Hoare.antt): mul3 is verified from its source; a wrong invariant, and a false contract, are refused.
+if [ -x "$cpfe" ]; then
+  if ruby "$root/scripts/antt-verify.rb" "$c/mul3.cpp" > "$tmp/v6.log" 2>&1 && grep -q ": verified: 1 contract" "$tmp/v6.log"; then
+    echo "ok: antt-verify: tests/antt/contracts/mul3.cpp is verified (a loop, through its invariant s = 3 * i, i <= n)"
+  else
+    echo "FAIL tests/antt: antt-verify mul3.cpp"; cat "$tmp/v6.log"; fail=1
+  fi
+  mkdir -p "$tmp/v7"; cp "$c/mul3.cpp" "$tmp/v7/mul3.cpp"
+  sed 's/(a ≡ 3 \* i))$/(a ≡ 3 * i + 1))/' "$c/Mul3Proof.antt" > "$tmp/v7/Mul3Proof.antt"
+  if cmp -s "$c/Mul3Proof.antt" "$tmp/v7/Mul3Proof.antt"; then echo "FAIL tests/antt: the wrong invariant was not written"; fail=1
+  elif ruby "$root/scripts/antt-verify.rb" "$tmp/v7/mul3.cpp" > "$tmp/v7.log" 2>&1; then
+    echo "FAIL tests/antt: a wrong loop invariant was accepted"; fail=1
+  elif grep -q "Mul3Proof.antt:.*\(TacticRefused\|TypeMismatch\)" "$tmp/v7.log"; then
+    echo "ok: a wrong loop invariant is refused at the proof"
+  else
+    echo "FAIL tests/antt: the wrong invariant was refused, but not at the proof"; head -8 "$tmp/v7.log"; fail=1
+  fi
+  mkdir -p "$tmp/v8"; sed 's#^//@ ensures { result ≡ 3 \* n }#//@ ensures { result ≡ 4 * n }#' "$c/mul3.cpp" > "$tmp/v8/mul3.cpp"; cp "$c/Mul3Proof.antt" "$tmp/v8/"
+  if ruby "$root/scripts/antt-verify.rb" "$tmp/v8/mul3.cpp" > "$tmp/v8.log" 2>&1; then
+    echo "FAIL tests/antt: a false contract of mul3 was verified"; fail=1
+  elif grep -q "Mul3Proof.antt:.*\(TacticRefused\|TypeMismatch\)" "$tmp/v8.log"; then
+    echo "ok: a false contract of a loop (result = 4 * n) is refused at the proof"
+  else
+    echo "FAIL tests/antt: the false contract was refused, but not at the proof"; head -8 "$tmp/v8.log"; fail=1
+  fi
+fi
 exit $fail

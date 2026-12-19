@@ -104,8 +104,9 @@ end
 
 class Fn
   attr_reader :name, :params, :slots
+  attr_accessor :loops # the number of loops read so far: the next one's number
 
-  def initialize(name) = (@name = name; @params = []; @slots = {})
+  def initialize(name) = (@name = name; @params = []; @slots = {}; @loops = 0)
 end
 
 def op(x, fn)
@@ -182,7 +183,9 @@ def stmt(s, fn)
     body = s.find { |c| c.is_a?(Array) && c[0] == "body" }
     stp = s.find { |c| c.is_a?(Array) && c[0] == "step" }
     raise IrError, "loop: #{render(s)}" unless body && stp
-    "loopS (#{stmts(body[1..], fn)}) (#{stmts(stp[1..], fn)})"
+    id = fn.loops
+    fn.loops += 1
+    "loopS #{id} (#{stmts(body[1..], fn)}) (#{stmts(stp[1..], fn)})"
   when "break" then "brkS"
   when "continue" then "contS"
   when "return"

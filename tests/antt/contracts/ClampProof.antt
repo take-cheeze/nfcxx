@@ -7,7 +7,7 @@ from std.Bool use Bool, true, false
 from std.Path use ◌≡◌, refl
 from std.List use List, [], ◌∷◌
 from nfcxx.Ir use exec, app, run, value, b2n, ltB, ltB_false
-from nfcxx.Hoare use wp, run_sound
+from nfcxx.Hoare use wp, wpc, run_sound
 from native.Decide use ℕ_discrete, dec_lt
 from nfcxx.GenClamp use clamp_spec, clamp_fn, clamp_ensures_0
 
@@ -16,7 +16,7 @@ b2n_zero true e = absurd omega
 b2n_zero false e = refl
 
 pub clamp_proved : clamp_spec
-unfolding wp ℕ_discrete app
+unfolding wp wpc ℕ_discrete app
 clamp_proved lo hi x hlo hhi hx hreq r h =
   run_sound 100 clamp_fn (lo ∷ hi ∷ x ∷ []) (λ v. clamp_ensures_0 lo hi x v) r
     (λ n. omega, λ z1. (λ n2. omega, λ z2. omega (ltB_false _ _ (b2n_zero _ z1)))) h
