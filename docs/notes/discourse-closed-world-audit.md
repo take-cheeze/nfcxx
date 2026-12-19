@@ -413,20 +413,27 @@ boot makes 37 string-eval calls; with `ActiveSupport.eager_load!` and `ActiveRec
      (`instance_method_unbound.rb`).
   7. `Method#dup` and `clone` (and UnboundMethod's): a copy. `core_ext/object/duplicable.rb` probes
      `Object.instance_method(:duplicable?).dup` (CRuby 3.4's answer: it works).
-- **Where it stops now:** 31 string-eval units are recorded (round 3), then round 3 ends at the next lowering refusal that the
-  run reaches: `singleton_class` as a value (`singleton_class.attr_accessor :error_reporter` in `active_support.rb`'s module
-  body, `redefine_method`'s `singleton_class.redefine_method`; another change works on singleton_class values). With those
-  three sites replaced by `class << self` forms in a scratch copy of the sources the boot goes on, to the LAST file (`core_ext/object/blank.rb`),
-  and stops at `alias_method :blank?, :empty?` in `class Array` / `Hash` / `Set`: **alias of a builtin method**
-  (`alias of the builtin method 'empty?' is not lowered yet`, `mrbbc_alias`).
-- **The next gap, alias of a builtin (large-ish):** a program method that is an alias of a builtin needs a method entry that
-  calls the builtin by name; the runtime has no dynamic dispatch of a builtin by a non-literal name (the lowering turns each
-  literal name into a call of a runtime function by a code, `zero_arg_method`). The way: at an `alias`/`alias_method` of two
-  literal names whose source the program does not define, the lowering emits `mrbbc_alias_builtin(target, new, old, code)` when
-  `old` has a zero-argument builtin code, which registers a native method id (a base like `MRBBC_FILE_IO_ID_BASE`'s) whose call
-  runs `mrbbc_send0(recv, code)`; the call sites of `new` (which `sh.aliases` treats as a copy of a program method) must branch
-  to it. Roughly 100 lines in `mrb_lower.cpp` and `mrbrt.c`; one-argument builtins (`alias_method :present?, :any?` style)
-  need the matching table.
+- **Alias of a builtin, and the three gaps after it (the boot now completes):**
+  8. `alias` / `alias_method` of a builtin method the program does not define (`alias_method :blank?, :empty?` in `Array`,
+     `Hash`, `Set`, `Symbol`): the new name is a method entry whose id is `MRBBC_ALIAS_ID_BASE` + an index of a runtime table of
+     old names (`alias_builtin_id`); a call (`mrbbc_native_user_call`) runs the builtin by the old name on the receiver through
+     the by-name tables `mrbbc_send_zero_dyn` (no argument) and `mrbbc_send1_dyn` (one); another argument count is a
+     NotImplementedError. The lowering marks the new name native (`sh.native_names`) when its old name is a builtin name or no
+     program method, so each site looks it up at run time and `send`, `method`, `respond_to?` find it (`alias_builtin.rb`).
+     Not done: an alias of a builtin that takes a block or two or more arguments (`alias_method :collect, :map`).
+  9. Reopening `Time` (`class Time; def blank?; false; end; end`): `Time` joins the value classes `class X` reopens, and a self
+     call inside such a method is the core method (`reopen_time.rb`).
+  10. A self call of a builtin's name inside a reopened core class when the program defines that name for another class
+      (`empty?` in `String#blank?` while `Foo#empty?` exists): the call is looked up on self at run time like an explicit call,
+      so the core method answers (`core_self_builtin_defined.rb`).
+  11. A constant of a reopened core class read in its methods (`class String; BLANK_RE = /.../; def blank?; BLANK_RE.match?(self)`):
+      the lexical scope walk now finds the builtin classes, which are not in the class registry (`core_class_const.rb`).
+- **Where the boot stands now: it COMPLETES.** `scripts/mrbbc-eval-units.rb discover --interp` records 33 string-eval units in
+  3 rounds (round 1 stops at I18n's `load_path`, round 2 at the unit that needs `Time`, round 3 runs to the end), and the native
+  program built from the units and the 55-file list prints `[true, true, "8.1.4.1"]`, equal to CRuby's
+  (`tests/bc2cpp/mrbbc_activesupport_boot.rb` with `ACTIVESUPPORT_GEMS` set: 4 checks pass).
+- **Not done:** the runtime does not call a program's `inherited` or `method_added`; a `prepended` hook; one-argument or block
+  aliases of builtins as above.
 - **Not done:** the test `tests/bc2cpp/mrbbc_activesupport_boot.rb` (skips without `ACTIVESUPPORT_GEMS`, the directory of
-  `gem install --install-dir`) runs the whole flow; it fails at `discover --interp` until the two gaps above are closed.
+  `gem install --install-dir`) runs the whole flow; it passes (see above).
 

@@ -15,7 +15,7 @@
 #   3. scripts/mrbbc-eval-units.rb discover --interp finds the strings the boot gives class_eval / module_eval (MRBBC_LOWER_LENIENT=1:
 #      a refusal of code the boot does not run does not stop it), iterating to a fixed point in nfcast-rb;
 #   4. the program is built (the units, then the list) and its output must equal the reference.
-# The boot does not complete yet: the test fails at step 3 (or 4) until the gaps the audit note names are closed.
+# The boot completes: the native program prints what CRuby does.
 require 'fileutils'
 require 'json'
 require 'open3'
