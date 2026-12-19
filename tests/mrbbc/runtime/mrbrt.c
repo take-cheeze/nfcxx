@@ -2767,6 +2767,22 @@ static int has_ancestor(MClass *c, MClass *m) {
 /* ALIAS copies the current method entry and arity. Its invocation uses the installing class for super lookup,
  * while the body retains the original method name (mruby resolves an alias proc to that name). */
 static int builtin_name(const char *name);
+/* ALIAS_BUILTIN: `alias new old` / alias_method of a builtin method the program does not define (blank? for empty?). The new
+ * name is a method whose id is MRBBC_ALIAS_ID_BASE + an index of this table of the old names; a call runs the builtin by
+ * the old name on the receiver (mrbbc_send_zero_dyn, mrbbc_send1_dyn: a zero- or one-argument builtin; see
+ * alias_builtin_call). */
+static const char *persist_name(const char *s);
+static const char **alias_names = NULL;
+static size_t alias_n = 0;
+static int alias_builtin_id(const char *old) {
+  size_t i;
+  for (i = 0; i < alias_n; i++)
+    if (strcmp(alias_names[i], old) == 0) return MRBBC_ALIAS_ID_BASE + (int)i;
+  alias_names = realloc((void *)alias_names, (alias_n + 1) * sizeof *alias_names);
+  if (alias_names == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+  alias_names[alias_n] = persist_name(old);
+  return MRBBC_ALIAS_ID_BASE + (int)alias_n++;
+}
 void mrbbc_alias(const MV *target, const char *name, const char *old) {
   MClass *c = tag_of(target) == MRBBC_CLS ? cls_of(target) : object_cls();
   MV owner = ptr_value(MRBBC_CLS, c);
@@ -2776,8 +2792,10 @@ void mrbbc_alias(const MV *target, const char *name, const char *old) {
   if (d == NULL) {
     char msg[512];
     if (builtin_name(old)) {
-      snprintf(msg, sizeof msg, "alias of the builtin method '%s' is not lowered yet", old);
-      mrbbc_raise("NotImplementedError", msg);
+      /* the new name runs the builtin by its old name on the receiver (ALIAS_BUILTIN) */
+      MDef *e = add_def(&c->defs, name, alias_builtin_id(old), 0, 1, 0);
+      e->alias_owner = c;
+      return;
     }
     snprintf(msg, sizeof msg, "undefined method '%s' for class %s", old, c->name);
     mrbbc_raise("NameError", msg);
@@ -3670,9 +3688,10 @@ void mrbbc_alias_singleton(const MV *target, const char *name, const char *old) 
   check_mutable(target);
   if (d == NULL) {
     char msg[600];
-    if (builtin_name(old)) {
-      snprintf(msg, sizeof msg, "alias of the builtin method '%s' is not lowered yet", old);
-      mrbbc_raise("NotImplementedError", msg);
+    if (builtin_name(old) && tag_of(target) == MRBBC_CLS && strcmp(old, "new") != 0) {
+      MDef *e = add_def(list, name, alias_builtin_id(old), 0, 1, 0);
+      (void)e;
+      return;
     }
     if (tag_of(target) == MRBBC_CLS) snprintf(msg, sizeof msg, "undefined method '%s' for class #<Class:%s>", old, cls_of(target)->name);
     else snprintf(msg, sizeof msg, "undefined method '%s' for class #<Class:%s>", old, class_name(target));
@@ -19002,6 +19021,32 @@ static int file_io_call(int id, MV *ret, MV *argv, MV *blk, long argc);
  * hands to the module that has it. Without the hook (one closed program) a program number is ignored, as before. */
 static MrbbcModuleHook module_hook = NULL;
 void mrbbc_set_module_hook(MrbbcModuleHook hook) { module_hook = hook; }
+static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long argc) {
+  MV name, recv, arg, out;
+  MrbbcGCFrame gc;
+  MV roots[3];
+  int ok = 0;
+  (void)blk;
+  mrbbc_gc_enter(&gc, roots, 3);
+  rc_fput(&roots[0], argv[0]);
+  if (argc > 0) rc_fput(&roots[1], argv[1]);
+  recv = roots[0];
+  arg = roots[1];
+  mrbbc_sym(&name, old);
+  rc_fput(&roots[2], name);
+  name = roots[2];
+  out = nil_value();
+  if (argc == 0) ok = mrbbc_send_zero_dyn(&out, &recv, &name);
+  else if (argc == 1) ok = mrbbc_send1_dyn(&out, &recv, &name, &arg);
+  if (!ok) {
+    char msg[300];
+    snprintf(msg, sizeof msg, "the aliased builtin method '%s' with %ld argument(s) is not lowered yet", old, argc);
+    mrbbc_gc_leave(&gc);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  rc_fput(ret, out);
+  mrbbc_gc_leave(&gc);
+}
 void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   /* the lowered dispatcher calls this after its program branches, so a program method's id is already served: ignore it */
   if (id < MRBBC_NATIVE_ID_BASE) {
@@ -19011,6 +19056,10 @@ void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
 #if MRBBC_LIBUV
   if (id >= MRBBC_FILE_IO_ID_BASE && file_io_call(id, ret, argv, blk, argc)) return;
 #endif
+  if (id >= MRBBC_ALIAS_ID_BASE && (size_t)(id - MRBBC_ALIAS_ID_BASE) < alias_n) {
+    alias_builtin_call(alias_names[id - MRBBC_ALIAS_ID_BASE], ret, argv, blk, argc);
+    return;
+  }
   if (native_hook == NULL || !native_hook(id, ret, argv, blk, argc))
     mrbbc_raise("NotImplementedError", "a method of this program has no body in the runtime");
 }
