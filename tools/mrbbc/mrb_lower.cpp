@@ -604,6 +604,9 @@ struct Shared {
   std::vector<std::tuple<const mrb::Irep *, std::size_t, const mrb::Irep *, std::string>> dm_candidates;
   std::vector<std::pair<std::string, std::string>> dm_name_candidates;  // (the method's name, define_method or the singleton one)
   bool dm_dynamic = false;
+  // some class has BasicObject as its superclass: its instances answer no Object/Kernel method (mrbbc_mm_wanted), so a call of one
+  // is guarded too (their method_missing's)
+  bool basic_object = false;
   // each define_method call's (cref of the class its call runs in, name pattern): the names it may define (name_pattern; "*" when
   // the name is not known). The cref is "?" for a body with none, "" at top level.
   std::vector<std::pair<std::string, std::string>> dm_names;
@@ -2223,6 +2226,50 @@ std::size_t jump_target(const mrb::Insn &in, long long offset) {
 
 std::int16_t s16(std::uint32_t v) { return static_cast<std::int16_t>(static_cast<std::uint16_t>(v)); }
 
+// The instructions of an irep (mrb::decode_iseq), with `Kernel.name(...)` / `::Kernel.name(...)` of a module function that
+// ignores self (raise, format, puts, Integer, ...) made a self call: a SEND of it whose receiver is the Kernel constant
+// (the nearest write of R[a] is a GETCONST or GETMCNST of :Kernel, no jump landing between it and the call) becomes the
+// SSEND of the same operands, which the lowering runs as the Kernel function.
+std::vector<mrb::Insn> decode_lowered(const mrb::Irep &irep) {
+  std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  static const char *const fns[] = {"Array", "Complex", "Float", "Hash", "Integer", "Rational", "String", "abort", "at_exit",
+                                    "catch", "exit", "exit!", "fail", "format", "lambda", "loop", "p", "pp", "print", "printf",
+                                    "proc", "putc", "puts", "raise", "rand", "sleep", "sprintf", "srand", "throw", "warn"};
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    mrb::Insn &in = insns[i];
+    if (in.op != mrb::OP_SEND && in.op != mrb::OP_SEND0 && in.op != mrb::OP_SENDB) continue;
+    if (in.args.size() < 2 || in.args[1] >= irep.syms.size()) continue;
+    const std::string &nm = irep.syms[in.args[1]];
+    bool known = false;
+    for (const char *f : fns) known = known || nm == f;
+    if (!known) continue;
+    const std::uint32_t reg = in.args[0];
+    std::size_t j = i;
+    bool is_kernel = false;
+    while (j > 0) {
+      const mrb::Insn &w = insns[--j];
+      if (w.op == mrb::OP_JMP || w.op == mrb::OP_JMPUW || w.op == mrb::OP_JMPIF || w.op == mrb::OP_JMPNOT || w.op == mrb::OP_JMPNIL) break;
+      if (w.op == mrb::OP_EXT1 || w.op == mrb::OP_EXT2 || w.op == mrb::OP_EXT3 || w.args.empty()) continue;
+      if (w.args[0] > reg) continue;
+      if (w.args[0] == reg && (w.op == mrb::OP_GETCONST || w.op == mrb::OP_GETMCNST) && w.args.size() >= 2 &&
+          w.args[1] < irep.syms.size() && irep.syms[w.args[1]] == "Kernel")
+        is_kernel = true;
+      break;
+    }
+    if (!is_kernel) continue;
+    for (const mrb::Insn &jmp : insns) {
+      if (jmp.op != mrb::OP_JMP && jmp.op != mrb::OP_JMPUW && jmp.op != mrb::OP_JMPIF && jmp.op != mrb::OP_JMPNOT && jmp.op != mrb::OP_JMPNIL) continue;
+      const std::uint32_t off = (jmp.op == mrb::OP_JMP || jmp.op == mrb::OP_JMPUW) ? jmp.args.at(0) : jmp.args.at(1);
+      const std::size_t t = jump_target(jmp, s16(off));
+      if (t > insns[j].pc && t <= in.pc) is_kernel = false;
+    }
+    if (!is_kernel) continue;
+    in.op = in.op == mrb::OP_SEND ? mrb::OP_SSEND : in.op == mrb::OP_SEND0 ? mrb::OP_SSEND0 : mrb::OP_SSENDB;
+    in.name = mrb::op_name(in.op);
+  }
+  return insns;
+}
+
 // The value of a bigint pool entry (codegen.c's new_litbint): the length byte, the base byte (negative for a negative
 // number, so -10 is "-2147483648", which mruby writes for the INT32_MIN literal), then the digits in that base. Returns
 // false when the value does not fit in 64 bits; LOADL makes those a runtime Bignum from the record (mrbbc_bigint_lit).
@@ -2631,7 +2678,7 @@ std::vector<std::size_t> boot_order(const mrb::Irep &root, std::size_t n,
   std::set<const mrb::Irep *> seen;
   std::function<void(const mrb::Irep &)> walk = [&](const mrb::Irep &irep) {
     if (!seen.insert(&irep).second) return;
-    for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    for (const mrb::Insn &in : decode_lowered(irep)) {
       for (auto r = at.equal_range({&irep, in.pc}); r.first != r.second; ++r.first) {
         if (!placed[r.first->second]) order.push_back(r.first->second);
         placed[r.first->second] = true;
@@ -2819,7 +2866,7 @@ bool def_rom_inert(const Shared &sh, const mrb::Irep &irep, std::size_t from, st
   static const std::set<std::string> calls = {"private", "public", "protected", "attr_reader", "attr_writer", "attr_accessor"};
   static std::map<const mrb::Irep *, std::vector<mrb::Insn>> decoded;
   auto it = decoded.find(&irep);
-  if (it == decoded.end()) it = decoded.emplace(&irep, mrb::decode_iseq(irep)).first;
+  if (it == decoded.end()) it = decoded.emplace(&irep, decode_lowered(irep)).first;
   // a freeze of a literal Array, Hash or String (a constant's value) is the core's when the program reopens none of them
   bool core_freeze = !sh.freeze_other;
   for (const mrb::Irep *body : sh.freeze_bodies) {
@@ -3320,6 +3367,17 @@ bool mruby_object_method_name(const std::string &name) {
                             [](const char *x, const char *y) { return std::strcmp(x, y) < 0; });
 }
 
+// what BasicObject itself answers (the instances of a class whose superclass is BasicObject have these and no other Object method)
+bool basic_object_method_name(const std::string &name) {
+  static const char *const names[] = {"!", "!=", "==", "__id__", "__send__", "equal?", "initialize", "instance_eval",
+                                      "instance_exec", "method_missing", "singleton_method_added",
+                                      "singleton_method_removed", "singleton_method_undefined"};
+  for (const char *n : names) {
+    if (name == n) return true;
+  }
+  return false;
+}
+
 bool mruby_builtin_name(const std::string &name) {
   return std::binary_search(std::begin(mrbbc_builtin_names), std::end(mrbbc_builtin_names), name.c_str(),
                             [](const char *x, const char *y) { return std::strcmp(x, y) < 0; });
@@ -3413,7 +3471,7 @@ bool zero_arg_method(const std::string &name, int &code) {
   else if (name == "intern") code = kMIntern;
   else if (name == "to_i") code = kMToI;
   else if (name == "ord") code = kMOrd;
-  else if (name == "object_id") code = kMObjectId;
+  else if (name == "object_id" || name == "__id__") code = kMObjectId;
   else if (name == "source") code = kMSource;
   else if (name == "captures") code = kMCaptures;
   else if (name == "pre_match") code = kMPreMatch;
@@ -3775,7 +3833,7 @@ struct Params {
 };
 
 bool body_params(const mrb::Irep &body, Params &p) {
-  std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  std::vector<mrb::Insn> insns = decode_lowered(body);
   if (insns.empty() || insns[0].pc != 0 || insns[0].op != mrb::OP_ENTER || insns[0].ext != 0) return false;
   const std::uint32_t aspec = insns[0].args[0];
   p.req = static_cast<long>((aspec >> 18) & 0x1f);
@@ -3812,7 +3870,7 @@ using BlockFlow = std::map<std::size_t, BlockRegisters>;
 
 // Forwarding may substitute %2 only when every incoming path carries the original block.
 BlockFlow block_flow(const mrb::Irep &body, const Params &p) {
-  const auto insns = mrb::decode_iseq(body);
+  const auto insns = decode_lowered(body);
   BlockFlow flow;
   if (!p.blk || insns.empty()) return flow;
   std::map<std::size_t, std::size_t> index;
@@ -3923,7 +3981,7 @@ bool literal_name(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns, st
                   std::string &name);  // (below)
 bool block_param_unread(const mrb::Irep &body, const Params &p, bool call_ok) {
   if (!p.blk || call_ok) return true;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const std::vector<mrb::Insn> insns = decode_lowered(body);
   const BlockFlow flow = block_flow(body, p);
   for (const mrb::Insn &in : insns) {
     const auto &state = block_registers(flow, in.pc);
@@ -3994,7 +4052,7 @@ const std::string &sym_at(const mrb::Irep &irep, std::uint32_t i, std::size_t pc
 // The child irep an operand names (a TDEF's body or a BLOCK's), checked against the irep.
 // Whether an instruction of body, or of any block nested in it, satisfies pred (the children of a body are its reps).
 bool subtree_has(const mrb::Irep &body, bool (*pred)(const mrb::Insn &)) {
-  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+  for (const mrb::Insn &in : decode_lowered(body)) {
     if (pred(in)) return true;
   }
   for (const mrb::Irep &child : body.reps) {
@@ -4085,7 +4143,7 @@ constexpr int kSclAlias = 0, kSclRemove = 1, kSclEval = 2, kSclDefine = 3, kSclP
 // A literal block whose body only defines methods (TDEF) and loads literals, with no parameter: its self (a singleton class
 // in CRuby) is never read, so the block may run with the object as self, the defs going to its singleton (instance_blocks).
 bool self_free_block(const mrb::Irep &body) {
-  for (const mrb::Insn &p : mrb::decode_iseq(body)) {
+  for (const mrb::Insn &p : decode_lowered(body)) {
     switch (p.op) {
       case mrb::OP_ENTER: if (p.args[0] != 0) return false; break;
       case mrb::OP_TDEF: case mrb::OP_LOADNIL: case mrb::OP_LOADSYM: case mrb::OP_LOADTRUE: case mrb::OP_LOADFALSE:
@@ -4821,7 +4879,7 @@ void fitem_map_scan(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::In
       continue;
     const std::string &name = irep.syms[in.args.at(1)];
     if (name != "map" && name != "collect") continue;
-    for (const mrb::Insn &b : mrb::decode_iseq(irep.reps[prev.args.at(1)])) {
+    for (const mrb::Insn &b : decode_lowered(irep.reps[prev.args.at(1)])) {
       if (b.op == mrb::OP_ADD || b.op == mrb::OP_SUB || b.op == mrb::OP_MUL || b.op == mrb::OP_DIV) sh.fitems = true;
     }
   }
@@ -4834,7 +4892,7 @@ void fitem_map_scan(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::In
 // made at run time. Returns the body and sets name, or nullptr for a site that stays dynamic.
 // The body's own code and its blocks (depth 0 and deeper): an upvar reaches past the body when its level is past the depth.
 bool dm_body_closed(const mrb::Irep &body, unsigned depth) {
-  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+  for (const mrb::Insn &in : decode_lowered(body)) {
     switch (in.op) {
       case mrb::OP_GETUPVAR: case mrb::OP_SETUPVAR:
         if (in.args.at(2) > depth) return false;
@@ -4907,7 +4965,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
   std::vector<bool> child_prog(irep.reps.size(), false);
   const mrb::Irep *own = kind == Kind::Method ? &irep : method;  // the method the blocks of this irep are made in
   std::vector<std::pair<Kind, bool>> child_kind(irep.reps.size(), std::make_pair(Kind::Method, false));
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
   fitem_scan(sh, insns);
   fitem_map_scan(sh, irep, insns);  // (Float block results)
   // singleton: a def obj.name (SDEF), a method of the receiver's singleton class, dispatched like a name of a class body
@@ -4997,6 +5055,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
           path = "?";
         }
         pending_super[in.args[0]] = path;
+        if (path == "BasicObject") sh.basic_object = true;
       }
       // `class A::B` (or `class A::B::C`) at the top level: the base R[a] is a constant chain (GETCONST A, GETMCNST B), after
       // which only the superclass R[a+1] is loaded. The body's cref is the one class A::B, not A then B: the scope is written
@@ -5653,7 +5712,7 @@ bool flt_ret(Shared &sh, const mrb::Irep &body);
 // the only box of that Float.
 bool fret_reader_body(const mrb::Irep &body) {
   if (!body.catches.empty() || !flt_inline() || g_no_ic) return false;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const std::vector<mrb::Insn> insns = decode_lowered(body);
   std::size_t i = 0;
   if (i < insns.size() && insns[i].op == mrb::OP_ENTER) {
     if (insns[i].args.at(0) != 0) return false;
@@ -5946,7 +6005,7 @@ bool const_rom_strings_kept(Shared &sh, const std::string &cname) {
   std::map<const mrb::Irep *, std::vector<mrb::Insn>> decoded;
   auto insns_of = [&](const mrb::Irep *b) -> const std::vector<mrb::Insn> & {
     auto it = decoded.find(b);
-    if (it == decoded.end()) it = decoded.emplace(b, mrb::decode_iseq(*b)).first;
+    if (it == decoded.end()) it = decoded.emplace(b, decode_lowered(*b)).first;
     return it->second;
   };
   auto touch = [&](const mrb::Irep *b) {
@@ -6507,7 +6566,7 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
     return sym_at(irep, insns[w].args.at(1), insns[w].pc);
   };
   std::function<void(const mrb::Irep &)> walk = [&](const mrb::Irep &irep) {
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
     const std::string scope = full_scope(irep);
     const bool sclass = scope.find("<<") != std::string::npos;
     for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -6864,7 +6923,7 @@ void static_const_prepare(Shared &sh, const mrb::Irep &root) {
   // private_constant makes `A::B` raise where the lexical read of B does not: A::B stays a lookup then
   for (std::size_t q = 0; q < todo.size(); ++q) {
     const mrb::Irep *irep = todo[q];
-    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+    for (const mrb::Insn &in : decode_lowered(*irep)) {
       if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
            in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) &&
           sym_at(*irep, in.args.at(1), in.pc) == "private_constant")
@@ -6877,7 +6936,7 @@ void static_const_prepare(Shared &sh, const mrb::Irep &root) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
     if (sh.pruned.count(irep) != 0) continue;
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
     std::set<std::size_t> landing;
     bool have_landing = false;
     for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -7082,7 +7141,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   std::vector<const mrb::Irep *> todo{&root};
   for (std::size_t q = 0; q < todo.size(); ++q) {
     const mrb::Irep *irep = todo[q];
-    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+    for (const mrb::Insn &in : decode_lowered(*irep)) {
       const bool send = in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
                         in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
       if (send && banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0) {
@@ -7123,7 +7182,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
   std::map<std::string, Site> sites;
   std::size_t counter = 0;
   std::function<void(const mrb::Irep &, bool)> walk = [&](const mrb::Irep &irep, bool ctx) {
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
     const std::set<std::size_t> landing = landing_pcs(irep, insns);
     struct Span {
       std::size_t lo, hi;
@@ -7200,7 +7259,7 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
     if (sh.pruned.count(irep) != 0) continue;
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
     const std::set<std::size_t> landing = landing_pcs(*irep, insns);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       if (insns[i].op == mrb::OP_GETCONST) closed_const(sh, *irep, insns[i].pc, sym_at(*irep, insns[i].args.at(1), insns[i].pc));
@@ -7567,7 +7626,7 @@ bool lowered_builtin(const std::string &name, unsigned n) {
 // its creator through no more than a block can. Its reads and writes of the creator's locals and its own blocks are fine: the
 // creator's frame is on the heap (makes_frame_closure), and the closure owns it (mrbbc_clo_own_top, mrbbc_clo_own_nested).
 bool hash_default_closed(const mrb::Irep &body) {
-  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+  for (const mrb::Insn &in : decode_lowered(body)) {
     if (in.op == mrb::OP_BLKPUSH || in.op == mrb::OP_RETURN_BLK || in.op == mrb::OP_BREAK) return false;
   }
   return true;
@@ -7651,7 +7710,7 @@ void lower_define_method(Ctx &c, Shared &sh, const mrb::Insn &in, const std::str
   auto site = has_blk ? sh.dm_sites.find({&c.irep, in.pc}) : sh.dm_sites.end();
   if (site != sh.dm_sites.end()) {
     Params lp;
-    const std::vector<mrb::Insn> b = mrb::decode_iseq(*site->second);
+    const std::vector<mrb::Insn> b = decode_lowered(*site->second);
     const bool enter = !b.empty() && b[0].op == mrb::OP_ENTER;
     if (enter && !body_params(*site->second, lp)) refuse("with a block whose parameters are not read is not lowered yet");
     if (lp.noblock) refuse("with a block of a &nil parameter is not lowered yet");
@@ -7705,7 +7764,7 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
     for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       switch (in.op) {
@@ -7832,7 +7891,7 @@ void block_self_prepare(Shared &sh, const mrb::Irep &root) {
     stack.pop_back();
     const mrb::Irep &irep = *top.first;
     const bool parent_unsafe = top.second;
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
     std::set<std::size_t> unsafe_children; // the irep-children a rebinding call takes a block of
     bool rebind_without_literal = false;   // a rebinding call with no literal block in this body
     for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -7898,7 +7957,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   // so only Kernel's load (a self call of a program that defines no load) may bring in code that is not compiled in
   static const std::set<std::string> loads = {"load"};
   for (const mrb::Irep *irep : all) {
-    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+    for (const mrb::Insn &in : decode_lowered(*irep)) {
       if ((in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) &&
           loads.count(sym_at(*irep, in.args[1], in.pc)) != 0 && sh.defined.count("load") == 0)
         g_loads_code = true;
@@ -7923,7 +7982,7 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   std::vector<SuperDecl> supers;
   std::vector<std::pair<const mrb::Irep *, std::vector<mrb::Insn>>> decoded;
   for (const mrb::Irep *irep : all) {
-    std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+    std::vector<mrb::Insn> insns = decode_lowered(*irep);
     const std::string scope = scope_of(irep);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -8252,7 +8311,7 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
   std::set<const mrb::Irep *> module_bodies;
   for (std::size_t q = 0; q < scan.size(); ++q) {
     const mrb::Irep *irep = scan[q];
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+    const std::vector<mrb::Insn> insns = decode_lowered(*irep);
     std::map<std::uint32_t, std::pair<int, std::string>> pending;  // a register -> its CLASS/MODULE and stated superclass
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -8303,7 +8362,7 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
       const std::string r = resolve(sup->second, p == std::string::npos ? std::string() : cref.substr(0, p));
       if (!r.empty() && classes.count(r) != 0 && r != cref) super_of[cref] = r;
     }
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(*body);
+    const std::vector<mrb::Insn> insns = decode_lowered(*body);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
       if (in.op != mrb::OP_SSEND || in.args.size() < 3 || sym_at(*body, in.args[1], in.pc) != "include") continue;
@@ -8338,7 +8397,7 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
   std::vector<const mrb::Irep *> bodies(sh.instance_defs.begin(), sh.instance_defs.end());
   std::sort(bodies.begin(), bodies.end(), [&](const mrb::Irep *a, const mrb::Irep *b) { return sh.method_ids.at(a) < sh.method_ids.at(b); });
   auto setivs = [&](const mrb::Irep *body, std::vector<std::string> &out) {
-    for (const mrb::Insn &in : mrb::decode_iseq(*body)) {
+    for (const mrb::Insn &in : decode_lowered(*body)) {
       if (in.op == mrb::OP_SETIV) out.push_back(sym_at(*body, in.args[1], in.pc));
     }
   };
@@ -8391,7 +8450,7 @@ void ivar_layout_prepare(Shared &sh, const mrb::Irep &root) {
       const auto bs = blocks_of.find(body);
       if (bs != blocks_of.end()) parts.insert(parts.end(), bs->second.begin(), bs->second.end());
       for (const mrb::Irep *part : parts) {
-        for (const mrb::Insn &in : mrb::decode_iseq(*part)) {
+        for (const mrb::Insn &in : decode_lowered(*part)) {
           if (in.op == mrb::OP_SETIV) {
             add(sym_at(*part, in.args[1], in.pc));
           } else if (in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB) {
@@ -9077,7 +9136,7 @@ bool method_cannot_unwind(Shared &sh, int m) {
   if (body == nullptr || sh.pruned.count(body) != 0 || !body->reps.empty()) return cache(false);
   std::vector<mrb::Insn> insns;
   try {
-    insns = mrb::decode_iseq(*body);
+    insns = decode_lowered(*body);
   } catch (const std::exception &) {
     return cache(false);
   }
@@ -9112,7 +9171,7 @@ const Shared::InlCallee *inline_callee(Shared &sh, int m) {
   if (sh.method_ids.count(body) == 0 && sh.dm_bodies.count(body) == 0) return refute();
   std::vector<mrb::Insn> insns;
   try {
-    insns = mrb::decode_iseq(*body);
+    insns = decode_lowered(*body);
   } catch (const std::exception &) {
     return refute();
   }
@@ -9382,7 +9441,7 @@ void recv_guards_prepare(Shared &sh, const std::set<std::string> &names) {
 }
 
 void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) {
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
   std::map<std::uint32_t, std::string> made;
   std::set<std::size_t> walked;
   std::set<std::uint32_t> sclass;  // registers an SCLASS left for the EXEC of its body
@@ -9405,7 +9464,7 @@ void singleton_walk(const mrb::Irep &irep, const std::string &scope, bool body) 
       const std::size_t r = in.args.at(1);
       if (sclass.count(in.args.at(0)) != 0) {
         // a `class << obj` body's defs and accessors are singleton methods this table does not list
-        for (const mrb::Insn &d : mrb::decode_iseq(irep.reps.at(r))) {
+        for (const mrb::Insn &d : decode_lowered(irep.reps.at(r))) {
           if (d.op != mrb::OP_TDEF && d.op != mrb::OP_DEF && d.op != mrb::OP_LOADSYM) continue;
           const std::string name = sym_at(irep.reps[r], d.args.at(1), d.pc);
           g_binding.foreign_singletons.insert(name);
@@ -10432,14 +10491,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // A builtin of a name the program does not define, called on an explicit receiver in a program that defines method_missing:
   // an instance of a plain program class does not answer it (it is no Object method), so its method_missing does
   // (mrbbc_mm_wanted); any other receiver runs the builtin below. Calls with keywords or a splat are not guarded.
-  const bool mm_guard = !dispatch && !is_new && mode == SendMode::kDirect && k == 0 && n != 15 && !g_module_mode &&
-                        sh.defined.count("method_missing") != 0 && sh.defined.count(name) == 0 && (!mruby_object_method_name(name) || kernel_method_name(name));
+  // (a self call or send too when a class has BasicObject as its superclass: its instances have no Kernel functions either,
+  // mrbbc_mm_wanted_self)
+  const bool mm_guard = !dispatch && !is_new && (mode == SendMode::kDirect || sh.basic_object) && k == 0 && n != 15 && !g_module_mode &&
+                        (sh.defined.count("method_missing") != 0 || sh.basic_object) && sh.defined.count(name) == 0 &&
+                        (!mruby_object_method_name(name) || kernel_method_name(name) || (sh.basic_object && !basic_object_method_name(name)));
   if (mm_guard) {
     // (the argument vector and the nil block are made before the branch: a temporary made in it is not visible in the other)
     const CallArgs ca = emit_call_args(c, "mgargv" + pc, c.reg(a), a, n, 0);
     const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "mgnil" + pc);
     const std::string w = c.fresh(), t = c.fresh();
-    c.line("(let " + w + " int (call int &\"mrbbc_mm_wanted\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
+    c.line("(let " + w + " int (call int &\"" + std::string(mode != SendMode::kDirect ? "mrbbc_mm_wanted_self" : "mrbbc_mm_wanted") + "\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
     c.line("(let " + t + " bool (ne int " + w + " (const int 0)))");
     c.line("(if " + t + " (then");
     c.line("(eval (call void &\"mrbbc_method_missing\" " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " @\"" +
@@ -11556,7 +11618,7 @@ void call_facts_prepare(const Shared &sh, const mrb::Irep &root) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
     for (std::size_t r = 0; r < irep->reps.size(); ++r) todo.push_back(&irep->reps[r]);
-    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+    for (const mrb::Insn &in : decode_lowered(*irep)) {
       if (in.op == mrb::OP_SDEF) return;
       const bool send = in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0 || in.op == mrb::OP_SENDB ||
                         in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB;
@@ -12419,7 +12481,7 @@ bool lambda_is_strict(const mrb::Irep &body);
 
 // Whether a body makes a closure that keeps its frame: a block, or a lambda that is not strict (lambda_is_strict).
 bool makes_frame_closure(const mrb::Irep &irep) {
-  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+  for (const mrb::Insn &in : decode_lowered(irep)) {
     if (in.op == mrb::OP_BLOCK) return true;
     if (in.op == mrb::OP_LAMBDA && !lambda_is_strict(child_at(irep, in.args[1], in.pc))) return true;
   }
@@ -12537,7 +12599,7 @@ bool iter_stack_frame(const mrb::Irep &irep, const std::map<std::size_t, IterSit
   std::map<std::size_t, int> kind_at;
   for (const auto &e : sites) kind_at[e.second.block_pc] = e.second.kind;
   bool any = false;
-  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+  for (const mrb::Insn &in : decode_lowered(irep)) {
     if (in.op != mrb::OP_BLOCK && in.op != mrb::OP_LAMBDA) continue;
     if (in.op == mrb::OP_LAMBDA && lambda_is_strict(child_at(irep, in.args[1], in.pc))) continue;
     const auto k = kind_at.find(in.pc);
@@ -12559,10 +12621,10 @@ bool iter_block_ok(const Shared &sh, const mrb::Irep &body) {
   if (sh.lambda_bodies.count(&body) != 0 || sh.dm_bodies.count(&body) != 0) return false;
   const auto d = sh.depth.find(&body);
   if (d == sh.depth.end() || d->second < 1 || d->second > g_max_depth) return false;
-  if (makes_frame_closure(body) && !iter_stack_frame(body, iter_inline_sites(sh, body, mrb::decode_iseq(body), Kind::Block)) &&
+  if (makes_frame_closure(body) && !iter_stack_frame(body, iter_inline_sites(sh, body, decode_lowered(body), Kind::Block)) &&
       !iter_open_whole(sh, body))
     return false;
-  const std::vector<mrb::Insn> b = mrb::decode_iseq(body);
+  const std::vector<mrb::Insn> b = decode_lowered(body);
   if (!b.empty() && b[0].op == mrb::OP_ENTER) {
     Params lp;
     if (!body_params(body, lp) || lp.blk || lp.noblock || lp.kd != 0 || lp.kdict) return false;
@@ -12654,7 +12716,7 @@ const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
                    : sh.method_ids.count(&cre) != 0 ? Kind::Method
                    : sh.class_ids.count(&cre) != 0  ? Kind::Class
                                                     : Kind::Main;
-    const std::vector<mrb::Insn> ci = mrb::decode_iseq(cre);
+    const std::vector<mrb::Insn> ci = decode_lowered(cre);
     for (const auto &e : iter_inline_sites(sh, cre, ci, k)) {
       const int ik = e.second.kind;
       if (e.second.body != &body || (ik != kItSum && ik != kItInject && ik != kItInjectInit && ik != kItMap)) continue;
@@ -12670,7 +12732,7 @@ const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
     }
   }
   if (f.kind >= 0) {
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+    const std::vector<mrb::Insn> insns = decode_lowered(body);
     auto arith = [](const mrb::Insn &m) {
       return m.op == mrb::OP_ADD || m.op == mrb::OP_SUB || m.op == mrb::OP_MUL || m.op == mrb::OP_DIV;
     };
@@ -12703,7 +12765,7 @@ const FltBlk &flt_blk(Shared &sh, const mrb::Irep &body) {
       bool upvar = false;
       std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
         for (const mrb::Irep &child : ir.reps) {
-          for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+          for (const mrb::Insn &in : decode_lowered(child)) {
             if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == 1) upvar = true;
           }
           scan(child);
@@ -12738,7 +12800,7 @@ const std::map<const mrb::Irep *, std::set<std::uint32_t>> &pvf_all(Shared &sh) 
     const mrb::Irep &b = *e.first;
     const auto dt = sh.depth.find(&b);
     const unsigned d = dt != sh.depth.end() && dt->second > 0 ? static_cast<unsigned>(dt->second) : 0;
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(b);
+    const std::vector<mrb::Insn> insns = decode_lowered(b);
     bool flt_lit = false;
     for (const mrb::Insn &in : insns) {
       flt_lit = flt_lit || (in.op == mrb::OP_LOADL && pool_at(b, in.args.at(1), in.pc).kind == mrb::Pool::Kind::Float);
@@ -12767,7 +12829,7 @@ const std::map<const mrb::Irep *, std::set<std::uint32_t>> &pvf_all(Shared &sh) 
     // (a local of Integers is left alone: its block pays the tests for nothing. A Float is likely when the body loads a
     // Float literal into it or a block that sets it has a Float literal.)
     bool lit = floaty.count(k) != 0;
-    for (const mrb::Insn &in : mrb::decode_iseq(*k.first)) {
+    for (const mrb::Insn &in : decode_lowered(*k.first)) {
       lit = lit || (in.op == mrb::OP_LOADL && in.args.at(0) == k.second &&
                     pool_at(*k.first, in.args.at(1), in.pc).kind == mrb::Pool::Kind::Float);
     }
@@ -12831,7 +12893,7 @@ bool pvf_ret(Shared &sh, const mrb::Irep &body) {
   if (found != sh.pvf_ret.end()) return found->second;
   bool ok = false;
   if (flt_inline() && body.catches.empty() && sh.block_ids.count(&body) != 0) {
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+    const std::vector<mrb::Insn> insns = decode_lowered(body);
     for (std::size_t i = 1; i + 1 < insns.size() && !ok; ++i) {
       const mrb::Insn &in = insns[i], &p = insns[i - 1], &r = insns[i + 1];
       ok = (p.op == mrb::OP_ADD || p.op == mrb::OP_SUB || p.op == mrb::OP_MUL || p.op == mrb::OP_DIV) &&
@@ -13049,7 +13111,7 @@ bool iter_open_chain(const Shared &sh, const mrb::Irep &irep) {
 // block whose own block makes no closure. Every BLOCK of the block being a site is checked by iter_open_frame.
 bool iter_open_block(const Shared &sh, const mrb::Irep &body) {
   if (!iter_open_chain(sh, body)) return false;
-  for (const auto &e : iter_inline_sites(sh, body, mrb::decode_iseq(body), Kind::Block)) {
+  for (const auto &e : iter_inline_sites(sh, body, decode_lowered(body), Kind::Block)) {
     const int kind = e.second.kind;
     if ((kind == kItMap || kind == kItSelect || kind == kItReject) && !makes_frame_closure(*e.second.body)) return true;
   }
@@ -13060,9 +13122,9 @@ bool iter_open_block(const Shared &sh, const mrb::Irep &body) {
 bool iter_open_whole(const Shared &sh, const mrb::Irep &body) {
   if (!iter_open_block(sh, body)) return false;
   std::map<std::size_t, const IterSite *> at;
-  const std::map<std::size_t, IterSite> sites = iter_inline_sites(sh, body, mrb::decode_iseq(body), Kind::Block);
+  const std::map<std::size_t, IterSite> sites = iter_inline_sites(sh, body, decode_lowered(body), Kind::Block);
   for (const auto &e : sites) at[e.second.block_pc] = &e.second;
-  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+  for (const mrb::Insn &in : decode_lowered(body)) {
     if (in.op != mrb::OP_BLOCK && in.op != mrb::OP_LAMBDA) continue;
     if (in.op == mrb::OP_LAMBDA && lambda_is_strict(child_at(body, in.args[1], in.pc))) continue;
     const auto k = at.find(in.pc);
@@ -13094,7 +13156,7 @@ bool iter_open_frame(Ctx &c, const mrb::Irep &irep, std::map<std::size_t, IterSi
   std::map<std::size_t, IterSite *> at;
   for (auto &e : sites) at[e.second.block_pc] = &e.second;
   std::vector<IterSite *> open;
-  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+  for (const mrb::Insn &in : decode_lowered(irep)) {
     if (in.op != mrb::OP_BLOCK && in.op != mrb::OP_LAMBDA) continue;
     if (in.op == mrb::OP_LAMBDA && lambda_is_strict(child_at(irep, in.args[1], in.pc))) continue;
     const auto k = at.find(in.pc);
@@ -13199,7 +13261,7 @@ bool rom_consts_stable(Shared &sh) {
   while (ok && !todo.empty()) {
     const mrb::Irep *irep = todo.back();
     todo.pop_back();
-    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+    for (const mrb::Insn &in : decode_lowered(*irep)) {
       if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND || in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB ||
            in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0) &&
           banned.count(sym_at(*irep, in.args.at(1), in.pc)) != 0)
@@ -13334,7 +13396,7 @@ bool rom_eval(Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &i
         const auto site = sh.rom_def_at.find(def);
         if (def.empty() || site == sh.rom_def_at.end()) return false;
         const mrb::Irep &direp = *site->second.first;
-        const std::vector<mrb::Insn> dins = mrb::decode_iseq(direp);
+        const std::vector<mrb::Insn> dins = decode_lowered(direp);
         std::size_t k = 0;
         while (k < dins.size() && dins[k].pc != site->second.second) ++k;
         if (k >= dins.size() || dins[k].op != mrb::OP_SETCONST) return false;
@@ -13480,7 +13542,7 @@ TypeFacts type_facts(const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
   std::set<std::uint32_t> captured;
   std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
     for (const mrb::Irep &child : ir.reps) {
-      for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+      for (const mrb::Insn &in : decode_lowered(child)) {
         if (in.op == mrb::OP_SETUPVAR) captured.insert(in.args.at(1));
       }
       scan(child);
@@ -13795,7 +13857,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     if (mn != sh.method_names.end() && mn->second == "initialize" && g_self_fact.count(irep) != 0) {
       g_init_ireps.insert(irep);
     }
-    for (const mrb::Insn &in : mrb::decode_iseq(*irep)) {
+    for (const mrb::Insn &in : decode_lowered(*irep)) {
       if (in.op == mrb::OP_CLASS || in.op == mrb::OP_MODULE || in.op == mrb::OP_SETMCNST) {
         if (in.args.at(1) < irep->syms.size()) non_val_consts.insert(sym_at(*irep, in.args.at(1), in.pc));
       } else if (in.op == mrb::OP_SETIV && in.args.at(1) < irep->syms.size()) {
@@ -13822,7 +13884,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
       const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
       if (has_subclass.count(scope) != 0 || g_class_chain.count(scope) == 0) continue;
       std::set<std::string> seen_get;
-      for (const mrb::Insn &in : mrb::decode_iseq(*init)) {
+      for (const mrb::Insn &in : decode_lowered(*init)) {
         if (in.op == mrb::OP_ENTER || in.op == mrb::OP_NOP || in.op == mrb::OP_MOVE || in.op == mrb::OP_LOADNIL ||
             in.op == mrb::OP_LOADTRUE || in.op == mrb::OP_LOADFALSE || in.op == mrb::OP_LOADSYM ||
             in.op == mrb::OP_LOADL || in.op == mrb::OP_STRING || in.op == mrb::OP_FSTRING || in.op == mrb::OP_ARRAY ||
@@ -13862,7 +13924,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     std::set<std::string> bad_consts;
     for (const mrb::Irep *irep : all) {
       if (sh.pruned.count(irep) != 0) continue;
-      const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+      const std::vector<mrb::Insn> insns = decode_lowered(*irep);
       const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
       for (std::size_t i = 0; i < insns.size(); ++i) {
         const mrb::Insn &in = insns[i];
@@ -13902,7 +13964,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
         if (sh.pruned.count(irep) != 0 || g_self_fact.count(irep) == 0) continue;
         const int cid = (g_self_fact.at(irep) - kTyObj) / 2;
         const std::string &scope = g_fact_classes.at(static_cast<std::size_t>(cid));
-        const std::vector<mrb::Insn> insns = mrb::decode_iseq(*irep);
+        const std::vector<mrb::Insn> insns = decode_lowered(*irep);
         const TypeFacts tf = type_facts(*irep, insns, no_complex, nullptr, nullptr);
         for (std::size_t i = 0; i < insns.size(); ++i) {
           const mrb::Insn &in = insns[i];
@@ -13963,7 +14025,7 @@ void class_pools_prepare(Shared &sh, const mrb::Irep &root) {
     std::map<const mrb::Irep *, int> body_ret;
     for (const mrb::Irep *body : sh.methods) {
       if (body == nullptr || sh.pruned.count(body) != 0 || !body->catches.empty()) continue;
-      const std::vector<mrb::Insn> insns = mrb::decode_iseq(*body);
+      const std::vector<mrb::Insn> insns = decode_lowered(*body);
       const TypeFacts tf = type_facts(*body, insns, no_complex, nullptr, nullptr);
       int rty = kTyNone;
       bool any = false, ok = true;
@@ -14065,7 +14127,7 @@ unsigned multi_ret(Shared &sh, const mrb::Irep &body) {
   unsigned n = 0;
   bool ok = body.catches.empty() && body.reps.empty() && sh.pruned.count(&body) == 0;
   if (ok) {
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+    const std::vector<mrb::Insn> insns = decode_lowered(body);
     const std::set<std::size_t> landing = landing_pcs(body, insns);
     for (std::size_t i = 0; ok && i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -15159,7 +15221,7 @@ bool flt_ret(Shared &sh, const mrb::Irep &body) {
   if (e != sh.esc.end() && e->second.producer) ok = false;
   bool any = false;
   if (ok) {
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+    const std::vector<mrb::Insn> insns = decode_lowered(body);
     const std::set<std::size_t> landing = landing_pcs(body, insns);
     auto arith = [](const mrb::Insn &m) {
       return m.op == mrb::OP_ADD || m.op == mrb::OP_SUB || m.op == mrb::OP_MUL || m.op == mrb::OP_DIV;
@@ -15402,7 +15464,7 @@ bool vrest_send_op(int op) {
 
 // Whether irep, or a block below it (nested), may read or write register r of the method, or names a reflective call.
 bool vrest_tree_clean(const mrb::Irep &irep, unsigned r, bool nested) {
-  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+  for (const mrb::Insn &in : decode_lowered(irep)) {
     // a block's upvar of the register (at any level, to be safe), or a zsuper in a block (ARGARY reads the parameters)
     if (nested && (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == r) return false;
     if (nested && in.op == mrb::OP_ARGARY) return false;
@@ -15587,7 +15649,7 @@ VrestPlan vrest_plan(Shared &sh, const mrb::Irep &irep, Kind kind, const Params 
   if (kind != Kind::Method || p.rest == 0 || p.noblock || !irep.catches.empty()) return v;
   const unsigned R = static_cast<unsigned>(1 + p.req + p.opt);
   if (!vrest_tree_clean(irep, R, false)) return v;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
   // the pcs a jump lands on (and the entries ENTER picks for the optional parameters): a pattern does not span one
   std::set<std::size_t> targets;
   for (std::size_t i = 0; i < insns.size(); ++i) {
@@ -15809,7 +15871,7 @@ const VargsBody &vargs_body(Shared &sh, const mrb::Irep &body) {
   if (vb.done) return vb;
   vb.done = true;
   if (!body.catches.empty() || !body.reps.empty() || sh.pruned.count(&body) != 0) return vb;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const std::vector<mrb::Insn> insns = decode_lowered(body);
   if (insns.empty() || insns[0].op != mrb::OP_ENTER) return vb;
   const std::uint32_t aspec = insns[0].args.at(0);
   const unsigned req = (aspec >> 18) & 0x1f, post = (aspec >> 7) & 0x1f, key = (aspec >> 2) & 0x1f, kd = (aspec >> 1) & 1;
@@ -15922,7 +15984,7 @@ std::set<std::size_t> clo_reuse_sites(const Shared &sh, const mrb::Irep &irep, c
   std::set<unsigned> bad;
   std::function<void(const mrb::Irep &)> upvars = [&](const mrb::Irep &ir) {
     for (const mrb::Irep &child : ir.reps) {
-      for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+      for (const mrb::Insn &in : decode_lowered(child)) {
         if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) bad.insert(in.args.at(1));
       }
       upvars(child);
@@ -16307,7 +16369,7 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
     for (long r = 1; r <= last && r < static_cast<long>(N); ++r) clearable[r] = false;
     std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &body) {
       for (const mrb::Irep &child : body.reps) {
-        for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+        for (const mrb::Insn &in : decode_lowered(child)) {
           if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) < N) clearable[in.args[1]] = false;
         }
         scan(child);
@@ -16407,7 +16469,7 @@ LiveClears live_clears(const mrb::Irep &irep, const std::vector<mrb::Insn> &insn
 void trace_reflection_sites(Shared &sh) {
   std::function<void(const mrb::Irep &, int, const std::string &)> walk = [&](const mrb::Irep &irep, int id,
                                                                             const std::string &path) {
-    for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    for (const mrb::Insn &in : decode_lowered(irep)) {
       if (in.op != mrb::OP_SEND && in.op != mrb::OP_SENDB && in.op != mrb::OP_SSEND && in.op != mrb::OP_SSENDB) continue;
       if ((in.args.at(2) & 0x0fu) == 0) continue;  // no name argument (n = 0; keywords only)
       if (kTracedReflection.count(sym_at(irep, in.args.at(1), in.pc)) != 0) sh.reflect_sites[{&irep, in.pc}] = {id, path};
@@ -16457,7 +16519,7 @@ bool simple_init(const mrb::Irep &body, SimpleInit &si) {
   Params p;
   if (!body.catches.empty() || !body.reps.empty() || !body_params(body, p)) return false;
   if (p.opt != 0 || p.rest != 0 || p.post != 0 || p.kd != 0 || p.blk || p.noblock || p.req > 15) return false;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const std::vector<mrb::Insn> insns = decode_lowered(body);
   std::map<std::uint32_t, unsigned> holds;  // a register -> the parameter it holds (0-based)
   for (long r = 1; r <= p.req; ++r) holds[static_cast<std::uint32_t>(r)] = static_cast<unsigned>(r - 1);
   si = SimpleInit{};
@@ -16685,7 +16747,7 @@ std::uint64_t esc_param_bits(const mrb::Irep &irep) {
 EscFlow esc_flow(const Shared &sh, const mrb::Irep &irep, std::uint64_t params) {
   EscFlow f;
   if (!irep.catches.empty() || (!irep.reps.empty() && &irep != sh.stk_main) || sh.pruned.count(&irep) != 0) return f;
-  f.insns = mrb::decode_iseq(irep);
+  f.insns = decode_lowered(irep);
   const std::vector<mrb::Insn> &insns = f.insns;
   const std::size_t n = insns.size();
   const unsigned N = irep.nregs;
@@ -17954,7 +18016,7 @@ const PblkBody &pblk_body(Shared &sh, const mrb::Irep &body) {
     if (sees_block.count(s) != 0) return pb;
   }
   if (pr.blk && sh.defined.count("call") != 0) return pb;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const std::vector<mrb::Insn> insns = decode_lowered(body);
   const BlockFlow flow = block_flow(body, pr);
   std::set<std::size_t> yields, calls;
   for (std::size_t i = 1; i < insns.size(); ++i) {
@@ -18025,7 +18087,7 @@ const PblkBody &pblk_body(Shared &sh, const mrb::Irep &body) {
 // whose name has a method that pblk_body accepts. Each such method's second entry calls the site's block directly.
 void pblk_sites(Shared &sh, const mrb::Irep &irep) {
   if (!irep.catches.empty()) return;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
   const std::set<std::size_t> landing = landing_pcs(irep, insns);
   std::map<std::size_t, PblkSite> out;
   for (std::size_t j = 1; j < insns.size(); ++j) {
@@ -18274,7 +18336,7 @@ const std::vector<std::pair<std::size_t, std::size_t>> &spec_loops(Shared &sh, c
   const auto it = sh.spec.loops.find(&irep);
   if (it != sh.spec.loops.end()) return it->second;
   std::vector<std::pair<std::size_t, std::size_t>> out;
-  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+  for (const mrb::Insn &in : decode_lowered(irep)) {
     std::size_t t = SIZE_MAX;
     if (in.op == mrb::OP_JMP) t = jump_target(in, s16(in.args.at(0)));
     if (in.op == mrb::OP_JMPIF || in.op == mrb::OP_JMPNOT || in.op == mrb::OP_JMPNIL) t = jump_target(in, s16(in.args.at(1)));
@@ -18288,7 +18350,7 @@ const std::vector<std::pair<std::size_t, std::size_t>> &spec_loops(Shared &sh, c
 bool spec_hot(Ctx &c, const mrb::Irep &body, std::size_t pc) {
   if (c.kind == Kind::Block || &c.irep == &body || !spec_loops(c.sh, body).empty()) return true;
   const auto name = c.sh.method_names.find(&body);
-  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+  for (const mrb::Insn &in : decode_lowered(body)) {
     if ((in.op == mrb::OP_SEND || in.op == mrb::OP_SSEND) && name != c.sh.method_names.end() &&
         in.args.at(1) < body.syms.size() && sym_at(body, in.args.at(1), in.pc) == name->second)
       return true;
@@ -18312,7 +18374,7 @@ long spec_body(Shared &sh, int m) {
   if (it != sh.spec.bodies.end()) return it->second;
   long r = -1;
   Params pr;
-  const std::size_t size = mrb::decode_iseq(*body).size();
+  const std::size_t size = decode_lowered(*body).size();
   if (body->catches.empty() && body_params(*body, pr) && pr.opt == 0 && pr.rest == 0 && pr.post == 0 && pr.kd == 0 &&
       !pr.kdict && !pr.noblock && pr.req > 0 && pr.req < 15 &&
       size <= (spec_loops(sh, *body).empty() ? kSpecMaxFlat : kSpecMaxInsns))
@@ -18329,7 +18391,7 @@ bool spec_useful(Shared &sh, const mrb::Irep &body, const std::vector<int> &tys)
     if (tys[i] != kTyNone) seed[static_cast<std::uint32_t>(i + 1)] = tys[i];
   }
   if (seed.empty()) return false;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const std::vector<mrb::Insn> insns = decode_lowered(body);
   const bool nc = spec_no_complex(sh);
   const TypeFacts plain = type_facts(body, insns, nc), with = type_facts(body, insns, nc, nullptr, &seed);
   auto kind = [](const std::map<std::uint32_t, int> &f, std::uint32_t r) {
@@ -18402,7 +18464,7 @@ int spec_pick(Ctx &c, int m, const std::vector<int> &t, std::size_t pc) {
     if (vs[k] == t) pick = static_cast<int>(k);
   }
   const mrb::Irep &body = *method_body(sh, m);
-  const std::size_t size = mrb::decode_iseq(body).size();
+  const std::size_t size = decode_lowered(body).size();
   if (pick < 0 && vs.size() < kSpecMaxVariants && sh.spec.insns + size <= kSpecBudget && spec_hot(c, body, pc) &&
       spec_useful(sh, body, t)) {
     sh.spec.insns += size;
@@ -18443,14 +18505,14 @@ bool spec_farg_param(const mrb::Irep &body, unsigned i) {
   bool ok = true;
   std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
     for (const mrb::Irep &child : ir.reps) {
-      for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+      for (const mrb::Insn &in : decode_lowered(child)) {
         if ((in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) && in.args.at(1) == i) ok = false;
       }
       scan(child);
     }
   };
   scan(body);
-  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+  for (const mrb::Insn &in : decode_lowered(body)) {
     if (in.op == mrb::OP_ENTER || ext_prefix(in)) continue;
     const RegUse u = reg_use(in);
     if (u.all || reg_in(u.def, i)) ok = false;
@@ -18462,7 +18524,7 @@ bool spec_farg_param(const mrb::Irep &body, unsigned i) {
 // straight-line code after it, is a + - * / or an ordering (which consume it). A box such a parameter gets in the entry
 // (spec_farg_materialize) then reaches nothing else, so the caller needs none of it back (spec_farg_call).
 bool spec_farg_pure(const mrb::Irep &body, unsigned i) {
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(body);
+  const std::vector<mrb::Insn> insns = decode_lowered(body);
   auto opr = [](int op) {
     return op == mrb::OP_ADD || op == mrb::OP_SUB || op == mrb::OP_MUL || op == mrb::OP_DIV || op == mrb::OP_LT ||
            op == mrb::OP_LE || op == mrb::OP_GT || op == mrb::OP_GE;
@@ -19675,7 +19737,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         break;
       }
       case mrb::OP_ALIAS: {
-        if (kind != Kind::Main && kind != Kind::Class)
+        if (kind != Kind::Main && kind != Kind::Class && !(kind == Kind::Block && sh.class_blocks.count(&irep) != 0))
           throw Refused("refused: ALIAS outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
         const std::string name = sym_at(irep, x[0], in.pc), old = sym_at(irep, x[1], in.pc);
         if ((!plain_symbol(name) && !operator_symbol(name)) || (!plain_symbol(old) && !operator_symbol(old)))
@@ -19687,7 +19749,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         break;
       }
       case mrb::OP_UNDEF: {
-        if (kind != Kind::Main && kind != Kind::Class)
+        if (kind != Kind::Main && kind != Kind::Class && !(kind == Kind::Block && sh.class_blocks.count(&irep) != 0))
           throw Refused("refused: UNDEF outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
         const std::string name = sym_at(irep, x[0], in.pc);
         const int singleton = sh.sclass_bodies.count(&irep) != 0 ? 1 : 0;
@@ -19815,7 +19877,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         Params lam_params;
         const bool lam_arity = in.op == mrb::OP_LAMBDA && body_params(body, lam_params) && lam_params.kd == 0 && !lam_params.kdict;
         if (in.op == mrb::OP_LAMBDA) {
-          for (const mrb::Insn &b : mrb::decode_iseq(body)) {
+          for (const mrb::Insn &b : decode_lowered(body)) {
             // OP_RETURN with b == 0 is the body's final value (every body ends with one); any other return kind is explicit
             const bool explicit_return = b.op == mrb::OP_RETURN && b.args.size() > 1 && b.args[1] != 0;
             if (explicit_return)
@@ -20316,7 +20378,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           if (cblock == &irep && name == "define_method") {
             vis = "$\"visibility\"";
           } else if (cblock != nullptr && name == "define_method") {
-            for (const mrb::Insn &b : mrb::decode_iseq(*cblock)) {
+            for (const mrb::Insn &b : decode_lowered(*cblock)) {
               if (b.op != mrb::OP_SSEND0) continue;
               const std::string v = sym_at(*cblock, b.args[1], b.pc);
               if ((v == "private" || v == "protected" || v == "module_function") && sh.defined.count(v) == 0)
@@ -20330,7 +20392,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             while (sh.creator.count(top) != 0 && sh.block_ids.count(sh.creator.at(top)) != 0) top = sh.creator.at(top);
             auto own = sh.creator.find(top);
             if (own != sh.creator.end() && sh.class_ids.count(own->second) != 0) {
-              const std::vector<mrb::Insn> body = mrb::decode_iseq(*own->second);
+              const std::vector<mrb::Insn> body = decode_lowered(*own->second);
               std::size_t made = SIZE_MAX;
               bool jumps = false;
               for (const mrb::Insn &b : body) {
@@ -20370,7 +20432,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const std::size_t prev = before(insns, idx);
           if (prev >= insns.size() || insns[prev].op != mrb::OP_BLOCK || insns[prev].args[0] != breg)
             refuse_method(name, "with a block that is not a literal is not lowered yet");
-          for (const mrb::Insn &b : mrb::decode_iseq(child_at(irep, insns[prev].args[1], insns[prev].pc))) {
+          for (const mrb::Insn &b : decode_lowered(child_at(irep, insns[prev].args[1], insns[prev].pc))) {
             if (b.op == mrb::OP_BREAK) refuse_method(name, "with a break in its body is not lowered yet");
           }
           const bool sd = self_dispatch_open(c.reg(breg), true);
@@ -20416,7 +20478,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // private_constant(names...) of a class or module body (not a `class << obj` one): the named constants of self become
         // private (mrbbc_private_constant; CRuby's, the pinned mruby has none). The value is self.
         // deprecate_constant(names...) too: it only makes CRuby warn on a read, which a closed world does not (mrbbc_deprecate_constant)
-        if ((name == "private_constant" || name == "deprecate_constant") && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
+        if ((name == "private_constant" || name == "deprecate_constant" || name == "ruby2_keywords") && kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 &&
             k == 0 && n != 15 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "pconstargv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           if (sh.defined.count(name) != 0) {
@@ -20428,7 +20490,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
             c.line("(if " + neg + " (then");
           }
-          c.line("(eval (call void &\"" + std::string(name == "private_constant" ? "mrbbc_private_constant" : "mrbbc_deprecate_constant") +
+          c.line("(eval (call void &\"" + std::string(name == "private_constant" ? "mrbbc_private_constant" : name == "ruby2_keywords" ? "mrbbc_ruby2_keywords" : "mrbbc_deprecate_constant") +
                  "\" " + c.reg(x[0]) + " " + c.reg(0) + " " + ca.argv + " " + ca.argc + "))");
           if (sh.defined.count(name) != 0) c.line("))");
           break;
@@ -20523,7 +20585,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                               name == "object_id" || name == "encoding" || name == "valid_encoding?" ||
                                               name == "size" || name == "to_a") && zero_arg_method(name, code);
         const bool self_one = n == 1 && reflection_method(name, which);
-        const bool reflect_self = sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB && k == 0;
+        const bool reflect_self = sh.defined.count(name) == 0 && in.op != mrb::OP_SSENDB && k == 0 && !sh.basic_object;
         if (reflect_self && (self_zero || self_one)) {
           if (self_zero) {
             c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(x[0]) + " " + c.reg(0) + " (const int " + num(code) + ")))");
@@ -20737,7 +20799,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                      ? &child_at(irep, blk_in->args[1], blk_in->pc) : nullptr;
           const bool returns = lam ? subtree_has(*lam, [](const mrb::Insn &i) { return i.op == mrb::OP_RETURN_BLK; }) : true;
           if (lam) {
-            for (const mrb::Insn &b : mrb::decode_iseq(*lam)) {
+            for (const mrb::Insn &b : decode_lowered(*lam)) {
               if (b.op == mrb::OP_BREAK)
                 throw Refused("refused: a break in the body of lambda { } is not lowered yet (pc " + std::to_string(in.pc) + ")");
             }
@@ -20815,7 +20877,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const std::size_t prev = before(insns, idx);
           if (prev >= insns.size() || insns[prev].op != mrb::OP_BLOCK || insns[prev].args[0] != breg)
             refuse_method(name, "with a block that is not a literal is not lowered yet");
-          for (const mrb::Insn &b : mrb::decode_iseq(child_at(irep, insns[prev].args[1], insns[prev].pc))) {
+          for (const mrb::Insn &b : decode_lowered(child_at(irep, insns[prev].args[1], insns[prev].pc))) {
             if (b.op == mrb::OP_BREAK) refuse_method(name, "with a break in its body is not lowered yet");
           }
           c.line("(eval (call void &\"mrbbc_at_exit\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
@@ -20998,8 +21060,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // program's Object), extend in self's singleton.
         // A Module reflection method (name ...) of self that the program defines on some other class: the self call finds the
         // program's method when self's chain has one, else the builtin (as an explicit call on self, which finds either)
-        if (sh.defined.count(name) != 0 && k == 0 && n == 0 && in.op != mrb::OP_SSENDB &&
-            (name == "name" || name == "ancestors" || name == "constants" || name == "superclass" || name == "instance_variables")) {
+        if (sh.defined.count(name) != 0 && k == 0 && in.op != mrb::OP_SSENDB &&
+            ((n == 0 && (name == "name" || name == "ancestors" || name == "constants" || name == "superclass" ||
+                         name == "instance_variables")) ||
+             (n <= 1 && (name == "instance_methods" || name == "public_instance_methods" ||
+                         name == "private_instance_methods")))) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;
@@ -22233,7 +22298,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   const long req = pr.req, opt = pr.opt;
   const long len = pr.len();      // the registers 1..len take the parameters
   const long bslot = pr.block_slot();  // the block slot: after the keyword hash (R(len+1)) when there are keyword parameters
-  std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  std::vector<mrb::Insn> insns = decode_lowered(irep);
   // loops and runs of arithmetic versioned on their operands' types (copies appended)
   const VerLoops ver = ver_regions(sh, irep, insns, ver_loops(sh, irep, insns));
 
@@ -23631,7 +23696,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   if (local_unbox) {
     std::function<void(const mrb::Irep &)> scan = [&](const mrb::Irep &ir) {
       for (const mrb::Irep &child : ir.reps) {
-        for (const mrb::Insn &in : mrb::decode_iseq(child)) {
+        for (const mrb::Insn &in : decode_lowered(child)) {
           if (in.op == mrb::OP_GETUPVAR || in.op == mrb::OP_SETUPVAR) upvar_regs.insert(in.args.at(1));
         }
         scan(child);
@@ -24616,7 +24681,7 @@ std::string param_shape(const mrb::Irep *body, bool lambda) {
   Params p;
   if (!body_params(*body, p)) {
     // no ENTER: a block with no parameters (one with any has an ENTER first)
-    for (const mrb::Insn &in : mrb::decode_iseq(*body)) {
+    for (const mrb::Insn &in : decode_lowered(*body)) {
       if (in.op == mrb::OP_ENTER) return "U";
     }
     return out;
@@ -24639,7 +24704,7 @@ std::string param_shape(const mrb::Irep *body, bool lambda) {
   if (p.kd != 0) {
     std::set<std::string> optional;
     std::vector<std::pair<std::uint32_t, std::string>> kargs;
-    for (const mrb::Insn &in : mrb::decode_iseq(*body)) {
+    for (const mrb::Insn &in : decode_lowered(*body)) {
       if (in.op == mrb::OP_KEY_P) optional.insert(sym_at(*body, in.args[1], in.pc));
       if (in.op == mrb::OP_KARG) kargs.emplace_back(in.args[0], sym_at(*body, in.args[1], in.pc));
     }
@@ -24658,7 +24723,7 @@ std::string param_shape(const mrb::Irep *body, bool lambda) {
   if (p.blk) {
     // the block's register, or the local a MOVE copies it to (where keyword parameters come between)
     std::string nm = name_of(p.block_slot());
-    for (const mrb::Insn &in : mrb::decode_iseq(*body)) {
+    for (const mrb::Insn &in : decode_lowered(*body)) {
       if (!nm.empty()) break;
       if (in.op == mrb::OP_MOVE && in.args[1] == static_cast<std::uint32_t>(p.block_slot())) nm = name_of(in.args[0]);
     }
@@ -24878,21 +24943,21 @@ struct Scan {
     const auto up = exec_of.find(&irep);
     if (up == exec_of.end()) return false;
     const mrb::Irep &parent = *up->second.first;
-    const std::vector<mrb::Insn> pins = mrb::decode_iseq(parent);
+    const std::vector<mrb::Insn> pins = decode_lowered(parent);
     const std::size_t e = up->second.second;
     return dead_after(parent, pins, e + 1, pins[e].args.at(0), depth + 1);
   }
 
   void walk(const mrb::Irep &irep) {
     for (const mrb::Irep &child : irep.reps) walk(child);
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
     for (std::size_t i = 0; i < insns.size(); ++i)
       if (insns[i].op == mrb::OP_EXEC) exec_of[&child_at(irep, insns[i].args.at(1), insns[i].pc)] = {&irep, i};
   }
 
   void scan(const mrb::Irep &irep) {
     Body &b = bodies[&irep];
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
     std::vector<bool> def_child(irep.reps.size(), false);
     std::vector<bool> sym_used(irep.syms.size(), false);
     auto ref_sym = [&](std::uint32_t s, std::size_t pc) {
@@ -25082,7 +25147,7 @@ std::vector<std::string> unused_gems(const mrb::Module &module, const LowerOptio
     }
     for (const mrb::Pool &p : irep.pool)
       if (p.kind == mrb::Pool::Kind::Str && identifier(p.s)) names.insert(p.s);
-    for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+    for (const mrb::Insn &in : decode_lowered(irep)) {
       switch (in.op) {
         case mrb::OP_INTERN: makes_symbols = true; break;
         case mrb::OP_ADD: case mrb::OP_ADDI: case mrb::OP_ADDILV: names.insert("+"); break;
@@ -25378,7 +25443,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   };
   std::vector<std::string> out;
   std::function<void(const mrb::Irep &, const std::string &)> walk = [&](const mrb::Irep &irep, const std::string &label) {
-    const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
     const TypeFacts tf = type_facts(irep, insns, no_complex, nullptr, nullptr);
     for (std::size_t i = 0; i < insns.size(); ++i) {
       const mrb::Insn &in = insns[i];
@@ -25586,7 +25651,7 @@ static std::string world_enter_hooks(const std::string &text) {
 
 // The instruction of body at pc.
 mrb::Insn pblk_insn_at(const mrb::Irep &body, std::size_t pc) {
-  for (const mrb::Insn &in : mrb::decode_iseq(body)) {
+  for (const mrb::Insn &in : decode_lowered(body)) {
     if (in.pc == pc) return in;
   }
   throw std::runtime_error("malformed: no instruction at pc " + std::to_string(pc));
@@ -26212,7 +26277,7 @@ bool kernel_function(const std::string &name) {
 }
 
 void kernel_scan(const mrb::Irep &irep, std::set<std::string> &defined, bool &kernel_made) {
-  for (const mrb::Insn &in : mrb::decode_iseq(irep)) {
+  for (const mrb::Insn &in : decode_lowered(irep)) {
     switch (in.op) {
       case mrb::OP_DEF: case mrb::OP_TDEF: case mrb::OP_SDEF:
         defined.insert(sym_at(irep, in.args.at(1), in.pc));
@@ -26232,7 +26297,7 @@ void kernel_scan(const mrb::Irep &irep, std::set<std::string> &defined, bool &ke
 
 std::size_t kernel_rewrite(mrb::Irep &irep, const std::set<std::string> &defined) {
   std::size_t count = 0;
-  const std::vector<mrb::Insn> insns = mrb::decode_iseq(irep);
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
   for (std::size_t idx = 0; idx < insns.size(); ++idx) {
     const mrb::Insn &in = insns[idx];
     int self_op;

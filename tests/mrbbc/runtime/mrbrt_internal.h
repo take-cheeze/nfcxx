@@ -555,6 +555,9 @@ typedef struct MClassX {
   /* the order an anonymous class or module was made in (1, 2, ...): its key in MRBBC_EVAL_UNITS. Here, not in MClass: that is
    * held to a 64-byte pool class on a 32-bit target (mrbbc_small_class in mrbrt.c) and only anonymous classes have one. */
   long anon_id;
+  /* a copy of Kernel (`::Kernel.dup`, delegate.rb's idiom): a module of the builtin Kernel's methods, which a class that includes it
+   * answers (kcopy_included), whichever of them the program's class_eval undefs */
+  uint8_t kcopy;
 } MClassX;
 
 typedef struct MClass {
