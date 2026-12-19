@@ -2326,6 +2326,63 @@ its exit status (83 exit 3, 8 exit 0), and no file gained a refusal. The drop is
 pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the same stdout, stderr and status as CRuby (the other is the
 `no_such_file.ir` stderr difference).
 
+### Library contracts, ninth batch (`tests/pathb-borrow/library9/`)
+
+Chosen from the candidates the eighth batch left open (`std::array`, `std::optional`, `std::minmax`, `vector<pair<..>>::emplace_back(a, b)`, by-value `std::string_view`,
+`__copy_m`), each re-checked against the checker and libstdc++ (GCC 13 headers: `<array>`, `<optional>`, `<bits/stl_algo.h>`, `<bits/stl_pair.h>`,
+`<bits/vector.tcc>`) before any contract was written; only the ones that could be stated soundly landed.
+
+**Landed**
+
+- `std::pair<const A &, const B &>(const A &, const B &)` (`_ZNSt4pairIRK..EC1ES`, `EC2ES`): the two members are the arguments' addresses, `(into 0 0 (from-arg 1 0 shared))`
+  and `(into 0 8 (from-arg 2 0 shared))`. libstdc++'s constructor only stores the two references (`pair(const _T1& __a, const _T2& __b) : first(__a), second(__b)`); nothing is read or
+  written through them and it cannot throw. The match is structural on the mangled name (`pair<const T &, const T &>` of a builtin `T`, `IRK<letter>S1_E`): a pair with a pointer-valued member (`pair<const int &, const int *>`) holds the value, not the argument's address, and an earlier looser pattern gave it a false `inactive-loan` error (`pair_ptr_member_*_refused.cpp`).
+- `std::minmax(const T &, const T &)` of a builtin `T` (one template per builtin letter, `_ZSt6minmaxI<letter>ESt4pairIRK..`): the result pair's members are each *either* argument,
+  `(into 0 0 (from-arg 1 0 shared)) (into 0 0 (from-arg 2 0 shared)) (into 0 8 ...) (into 0 8 ...)`; both arguments are read. The pair is a value of references, so it is valid while
+  both arguments are: a dead local (`use-after-scope`), a pair of temporaries (`use-after-scope` at the use), and the pair returned from the function that made it (refused) are
+  rejected (`library9/minmax_*.cpp`). A class `T` has no contract: `minmax` calls the program's `operator<`. Two checker changes make this expressible:
+  (1) several `into` effects for the **same** destination pointer are now a union (the second used to overwrite the first, which would have kept only one of the two sources);
+  (2) the "sources of one argument must be disjoint" check of a contract no longer applies to the *same* shared, non-owned range named twice (two shared loans of one range coexist; other overlaps stay refused, `returned/two_offsets_overlap.ir`).
+  `std::min`/`std::max` already had inferred two-source summaries. `std::minmax` of an initializer list, or with a comparison, is still refused.
+- `std::vector<std::pair<A, B>>::emplace_back(a, b)` (`library9/emplace_pair_*.cpp`): `(args write copy copy)`. Accepted only when the element is a `std::pair` with no reference member (a reference member is a pointer in the layout, so a pair with a pointer member must have no `R`/`O` in its template arguments: `vector<pair<const int &, const int &>>::emplace_back(a, b)` would keep the locals' addresses, `emplace_ref*_refused.cpp`) whose members are pointers, a scalar,
+  a `std::string` or a plain struct (no pointer, reference or view member), and every argument is a scalar, a string literal or a pointer (a pointer is `keep`: it must be external or null, as for
+  `vector<T *>::emplace_back`). A `std::string` argument is not described: the name pattern cannot tell an lvalue (copied) from an rvalue (moved from). A `std::string_view` member
+  (`pair<int, string_view>`) is not described. The vector's usual invalidation applies (`emplace_pair_invalidate_refused.cpp`: a reference taken before the call is a `loan-conflict` after it).
+- **A soundness fix found on the way.** The one-argument `vector<T>::emplace_back` contracts copied their argument as an element whatever `T` was, so
+  `std::vector<std::string_view> v; { std::string s(...); v.emplace_back(s); } v[0]` was *accepted* (the element keeps `s`'s buffer address), and so was
+  `vector<std::reference_wrapper<int>>::emplace_back(local)`. Every `vector::emplace_back` contract now requires the element to keep no local address whatever it is built from: a pointer
+  (bounded by `keep`), a type whose copy keeps none (a scalar, a `std::string`, a plain struct), the argument's own type (`unique_ptr` moved in), or a `unique_ptr` built from an external
+  pointer (`system_effects_emplace_element?`). `library9/emplace_view_refused.cpp` and `emplace_refwrap_refused.cpp` are the former false acceptances, now refused. Not fixed: the
+  same hole in `std::deque::emplace_back` (its element type is not recoverable from the deque's layout the way a vector's is; still `copy`/`move` on any element).
+
+**Not added, and why**
+
+- `std::array<T, N>` (`operator[]`, `at`, `front`, `back`, `data`): re-examined, still unsound to describe. Its elements are bytes of the object itself, and `(from-arg K OFF KIND)` names one
+  offset, so `a[1] = 3; return a[2];` would read element 0's initialization for element 2. The checker's own *ranged* pointer would be the right result, but a read through one requires
+  every byte of the range initialized and a write through one initializes nothing (`## Array indexing`), so `std::array<int, 4> a; a[0] = 1; ... a[0]` (safe code: each element is written
+  before it is read) would become a checker **error**, not a refusal. `at` also calls `__throw_out_of_range_fmt`, which has no contract. Needs a ranged form whose reads refuse (not
+  error) on bytes that are not initialized, and which initializes per-element on a constant index; left for a checker change.
+- `std::optional` (`operator*`, `operator->`, `value`, `value_or`, `has_value`, construction and destruction of an engaged payload): `_M_is_engaged` has had a contract since the fourth batch (`optional_dead_flag.cpp`).
+  The payload is a union the layouts never claim initialized, so a read through `_M_get` is refused by the checker's own initialization tracking, not by a missing contract;
+  describing it would need the engaged flag tracked as a fact (`*o` of a disengaged optional is a read of uninitialized bytes, which `library4/optional_disengaged_deref_refused.cpp`
+  keeps refused). `value()` / `value_or()` check the flag themselves, but their result is a reference into a payload the layouts do not name; destruction of an `optional<std::string>` runs
+  `std::destroy_at` of a field, which `heap` refuses. No change.
+- A `std::string_view` parameter taken **by value**: a callee that reads through the view's pointer (`s[0]`, `s.data()[i]`) has no inferred summary, deliberately
+  (`byval_deref_refused.cpp`, "a pointer a by-value argument holds is never read as external memory in a summary body"): the view's length is not tied to the buffer, and a `byval-deep`
+  form checks only the caller's side, so a body reading past the length would be accepted (the sixth batch's review found exactly that for `operator<<(string_view)`). Unchanged.
+- `std::__copy_move<..>::__copy_m<T, T>` and the `memmove` family over raw pointer ranges: the extents of the source `[first, last)` and the destination are a pointer difference no
+  contract form names (the fifth batch's reason, unchanged). A sound form would be `(args (counted-range-of 0 1) ...)`, i.e. a count taken from `last - first`, with the destination
+  checked against it; that is a new argument form in all three call-effects parsers, not a contract.
+
+**Census** (`lib/poly`, 13 files, 2 do not dump): inferred/checked/refused 2594/3003/2133 -> 2591/2999/2129, errors 0 before and after, no file changed its exit status (11 exit 3). Only
+`nfcpoly_c.cpp` moved (refused 145 -> 141): the `emplace_back(free_userdata, userdata)` of a `vector<pair<void (*)(void *), void *>>` is now contracted, so its four library
+instantiations (`emplace_back`, `_M_realloc_insert`, `construct_at`, `allocator_traits::construct`) are no longer walked. No function became checked: the batch's
+candidates are rare in first-party code, and the large ranked groups are not library contracts at all (the eighth batch's ranking).
+
+Verification: `tests/pathb-borrow/run.sh` (2108 pass), `tests/pathb-ir/run.sh`, `tests/borrowck/run.sh` pass, and the mrbbc closed-world build of the checker gives 3412 of 3413 cases the
+same stdout, stderr and status as CRuby (the other is the `no_such_file.ir` stderr difference); the accepted fixtures were compiled and run under `-fsanitize=address,undefined`
+(clean), and the rejected ones that really dangle (`minmax_dead_refused`, `minmax_temp_refused`, `emplace_refwrap_refused`) are reported `stack-use-after-scope` by ASan.
+
 ### Library contracts, eighth batch (`tests/pathb-borrow/library8/`)
 
 The census (`scripts/pathb-borrowck-census.sh`) was run on all 154 first-party files of origin/main with a local patch (not committed) that names
