@@ -67,4 +67,28 @@ for case in ok:valid moved:invalid small:valid; do
   fi
 done
 if [ -x "$lean" ]; then echo "ok: Lean and AnTT agree on $agree traces"; else echo "  (lean/.lake/build/bin/nfcxx_ir not built: the Lean side of the comparison is skipped)"; fi
+
+# 5. Contracts in magic comments (scripts/antt-contracts.rb, docs/notes/antt-contracts.md): the samples in C++, Ruby and Haskell
+# are accepted; an ill-typed clause is refused at its own source line; a clause outside a fn and an unclosed brace are refused.
+c=$root/tests/antt/contracts
+if ruby "$root/scripts/antt-contracts.rb" --check "$c/sample.cpp" "$c/sample.rb" "$c/sample.hs" > "$tmp/ct.log" 2>&1; then
+  echo "ok: contracts: $(head -1 "$tmp/ct.log" | sed 's/antt-contracts: //')"
+else
+  echo "FAIL tests/antt: contracts samples"; cat "$tmp/ct.log"; fail=1
+fi
+if ruby "$root/scripts/antt-contracts.rb" --check "$c/bad.cpp" > "$tmp/ct.log" 2>&1; then
+  echo "FAIL tests/antt: an ill-typed contract was accepted"; fail=1
+elif grep -q "bad.cpp:7:" "$tmp/ct.log"; then
+  echo "ok: contracts: an ill-typed clause is refused at bad.cpp:7"
+else
+  echo "FAIL tests/antt: the refusal does not name bad.cpp:7"; cat "$tmp/ct.log"; fail=1
+fi
+printf '//@ requires { 1 }\nint f();\n' > "$tmp/nofn.cpp"
+printf '//@ fn f (n : N) : N\n//@ requires { n\nint f();\n' > "$tmp/open.cpp"
+for f in nofn open; do
+  if ruby "$root/scripts/antt-contracts.rb" --out="$tmp/ct-$f" "$tmp/$f.cpp" > /dev/null 2>&1; then
+    echo "FAIL tests/antt: contracts: $f.cpp was accepted"; fail=1
+  fi
+done
+echo "ok: contracts: a clause before any fn, and an unclosed brace, are refused"
 exit $fail
