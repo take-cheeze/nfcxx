@@ -5130,10 +5130,11 @@ if $unknown_intrinsics
   return 1 if $lib
 end
 output = lines.join("\n") + "\n"
-if outpath
+output = output.gsub("__DOLLAR__", "$")
+if outpath && outpath != "-"
   File.write(outpath, output)
 else
-  puts output
+  $stdout.write(output)
 end
   0
 end

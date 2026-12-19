@@ -108,13 +108,18 @@ compile_backend() {
   own=(); [ -z "${MRUSTC_MONOMIR_OWN:-}" ] || own=(--linkage /dev/null)
   local compiler=(ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb")
   local ssa=("${compiler[@]}") translate=("${compiler[@]}")
-  if [ -n "$cache_state" ]; then
-    export NFCXX_CACHE="$cache"
+  # Reuse per-function SSA/QBE results across edits whenever a cache dir is set.
+  if [ -n "${NFCXX_CACHE:-}" ] || [ -n "$cache_state" ]; then
+    local _nfcxx_cache=${NFCXX_CACHE:-$cache}
+    case $_nfcxx_cache in /*) ;; *) _nfcxx_cache=$start/$_nfcxx_cache ;; esac
+    export NFCXX_CACHE="$_nfcxx_cache"
     ssa+=(-r"$root/scripts/pathb-function-cache.rb")
+  fi
+  if [ -n "$cache_state" ]; then
     if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
       ssa+=(-r"$root/scripts/pathb-object-cache.rb")
       if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
-        translate+=(-r"$root/scripts/pathb-object-cache.rb")
+        translate+=("-r$root/scripts/pathb-object-cache.rb")
       fi
     fi
   fi
