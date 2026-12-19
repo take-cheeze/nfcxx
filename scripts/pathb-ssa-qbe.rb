@@ -189,7 +189,7 @@ module Qbe
     # interpose (not static) is read through the GOT or a pointer cell, never as a PC-relative reference, which ld rejects for
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
-    attr_accessor :ptr32, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :debug_lines, :cxx
+    attr_accessor :ptr32, :csky, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :debug_lines, :cxx
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
   # before its return). 32 bytes, as the qbe backend's (docs/notes/asan.md).
@@ -208,6 +208,7 @@ module Qbe
   # --i386 (the 32-bit targets, i386 and i386_regparm3): pointers are 32-bit, of class w; `long` is read as `int` by the driver
   # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, 3rd/qbe/doc/i386.txt.
   self.ptr32 = false
+  self.csky = false      # the 32-bit C-SKY target (--target=csky)
   self.regparm3 = false   # the 32-bit target passes the first three word arguments in registers (-mregparm=3)
   # --asan (NFCXX_PATHB_ASAN=1, docs/notes/asan-plan.md): a call of libasan's check before each access through a computed address.
   self.asan = false
@@ -1078,6 +1079,9 @@ module Qbe
         # A slot carries its own size and alignment (slot NAME TYPE SIZE ALIGN); a scalar's size is also its type's.
         size, align = group[i] || slot_size_align(s)
         a = [16, 8, 4, 2].find { |k| align >= k } || 1
+        # csky aligns long long and double on 4 (gcc's BIGGEST_ALIGNMENT), and its frames are only word aligned: an 8 would
+        # make every such slot a dynamic allocation
+        a = 4 if Qbe.csky && a == 8
         if Qbe.asan
           @asan_ssz["$#{s[1].raw}"] = size
           asan_slot(i, [size, 1].max, align, s[1].raw)
@@ -1507,7 +1511,7 @@ end
       @form.drop(2).each do |p|
         next unless p.is_a?(Array)
         # QBE's i386 target writes no exception tables (no CFI either): an exception would reach std::terminate
-        if Qbe.ptr32 && %w[eh-types eh-noexcept eh-spec].include?(head(p))
+        if Qbe.ptr32 && !Qbe.csky && %w[eh-types eh-noexcept eh-spec].include?(head(p))
           raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)"
         end
 
@@ -1755,14 +1759,14 @@ end
       # Dense: a jump table (QBE's jtab), GCC's rule of 8 table entries per case label, from five labels up (docs/notes/
       # pathb-switch.md). 32-bit operands only: the index is the operand less the lowest value, a 32-bit value.
       span = ranges.empty? ? 0 : ranges[-1][1] - ranges[0][0] + 1
-      if Qbe.jtab && !Qbe.ptr32 && cls == "w" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+      if Qbe.jtab && (!Qbe.ptr32 || Qbe.csky) && cls == "w" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
         switch_jtab_lines(operand, ranges, tree_default)
         return
       end
       # A 64-bit operand (the `goto *p` of a computed-goto interpreter: the label id as a pointer-sized integer) is the same
       # table behind one range test in 64 bits: x - lo below the span, then the low 32 bits index the table. Without it the
       # dispatch of erts's emulator loop (about 500 labels) was a tree of ten compares per instruction.
-      if Qbe.jtab && !Qbe.ptr32 && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
+      if Qbe.jtab && (!Qbe.ptr32 || Qbe.csky) && cls == "l" && cases.size >= 5 && span <= 8 * cases.size && span <= 1024
         switch_jtab_lines(operand, ranges, tree_default, true)
         return
       end
@@ -2102,7 +2106,7 @@ end
       when "eh-unwind" then @lines << "  ehunwind #{item[1] == "0" ? "0" : "@#{block_label(item[1])}"}"
       when "prof-unwind" then @lines << "  ehunwind @#{PROF_PAD}"
       when "eh-pad"
-        raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)" if Qbe.ptr32
+        raise QbeUnsupported, "exception tables on the 32-bit x86 target (QBE's i386 writes none)" if Qbe.ptr32 && !Qbe.csky
         @lines << "  ehpad #{item[1]}#{item[2..].map { |t| " #{t}" }.join}"
       # the pad's own dynamic exception specification (ehspecpad: its chain ends with this list's filter), in its own block
       when "eh-spec-pad" then @lines << "  ehspecpad @#{block_label(@cur)} #{item[1]}#{item[2..].map { |t| " #{t}" }.join}"
