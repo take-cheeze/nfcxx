@@ -9823,7 +9823,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   // Class.new(superclass) { ... } and Struct.new(:a, ...) { ... } (class_exec_site): the new class, then its block run with
   // the class as self and its argument (mrbbc_class_new_blk, mrbbc_class_exec); a break out of the block is the call's value
-  if (name == "new" && has_blk && k == 0 && !dispatch && sh.class_exec_sites.count({&c.irep, in.pc}) != 0) {
+  if (name == "new" && has_blk && k == 0 && sh.class_exec_sites.count({&c.irep, in.pc}) != 0) {
     const unsigned breg = block_reg(a, n, 0);
     const auto site = sh.struct_sites.find({&c.irep, in.pc});
     if (site != sh.struct_sites.end() && site->second.size() == n) {
@@ -11833,7 +11833,7 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   if (name == "message") return n == 0;
   // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
   const int extra = core_extra_method(name, n);
-  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxInstanceVariables ||
+  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxPrivateInstanceMethods || extra == kCxInstanceVariables ||
       extra == kCxConstants || extra == kCxSetBacktrace)
     return true;
   int which = 0;
@@ -21312,7 +21312,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         // NoMethodError (`def go = size` in a class whose method_missing forwards, another class defining `size`)
         if (direct_m < 0 && (sh.defined.count("method_missing") != 0 || sh.basic_object) && sh.defined.count(name) != 0 &&
             name != "method_missing" && name != "respond_to_missing?" && name != "initialize" && name != "new" && k == 0 &&
-            n != 15 && !g_module_mode && sh.native_names.count(name) == 0) {
+            n != 15 && !g_module_mode && sh.native_names.count(name) == 0 && vsites.calls.count(idx) == 0) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
           break;
@@ -24897,7 +24897,13 @@ void collect_define_methods(Shared &sh) {
   }
   // class_eval and the others (eval_block_site) of a program that defines no method of the name, on self or a program type
   for (const auto &cand : sh.eval_candidates) {
-    if (sh.defined.count(cand.name) != 0) continue;
+    if (sh.defined.count(cand.name) != 0) {
+      // the program defines the name (CodeGenerator::MethodSet#class_eval): the call looks up the receiver's method first and the
+      // builtin runs on a miss (eval_blk_dyn), so a block of a receiver known only at run time is a class block (its defs, alias
+      // and undef act on the class that is its self) as the builtin runs it
+      if (cand.receiver == "?" && !cand.needs_class_self && sh.dm_bodies.count(cand.block) == 0) sh.class_blocks.insert(cand.block);
+      continue;
+    }
     if (!cand.receiver.empty() && cand.receiver != "?" && sh.type_names.count(cand.receiver) == 0) continue;
     if (cand.needs_class_self && sh.class_blocks.count(cand.caller) == 0) continue;
     if (sh.class_blocks.count(cand.block) != 0 || sh.dm_bodies.count(cand.block) != 0) continue;

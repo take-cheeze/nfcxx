@@ -4008,6 +4008,11 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
       if (strcmp(hooks[k], name) == 0 && argc == 1 && kw == 0) return -1;
     }
   }
+  /* super in a program's respond_to?(name[, include_all]): Object's (the builtin: mrbbc_super_builtin) */
+  if (strcmp(name, "respond_to?") == 0 && (argc == 1 || argc == 2) && kw == 0 && kind == OWNER_INSTANCE) {
+    super_builtin_name = name;
+    return -1;
+  }
   if (strcmp(name, "initialize") == 0) {
     if (argc + (kw == 1) != 0) {
       char msg[128];
@@ -14917,16 +14922,10 @@ int mrbbc_call_kw(MV *dst, MV *argv, long argc, const MV *recv, long kw, const c
 
 /* class_eval, module_eval, class_exec and module_exec with a block that is not a class block (a block value): the block runs
  * with the receiver argv[0] as self, as instance_exec's does, and gets the receiver (kind 0) or the arguments argv[1..argc]
- * (kind 1). The receiver must be a class or a module (NoMethodError otherwise, as CRuby's); a builtin class is not lowered. */
-static int builtin_class(const MClass *c);
+ * (kind 1). The receiver must be a class or a module (NoMethodError otherwise, as CRuby's); a builtin class's block runs too (it holds no def: a def makes it a class block). */
 void mrbbc_eval_blk_val(MV *dst, MV *argv, long argc, const MV *blk, int kind, const char *name) {
   MV args[2];
   if (tag_of(&argv[0]) != MRBBC_CLS) no_method(name, &argv[0]);
-  if (builtin_class(cls_of(&argv[0]))) {
-    char msg[256];
-    snprintf(msg, sizeof msg, "%s of the builtin class %s is not lowered yet", name, cls_of(&argv[0])->name);
-    mrbbc_raise("NotImplementedError", msg);
-  }
   if (tag_of(blk) == MRBBC_NIL) mrbbc_raise("ArgumentError", "no block given");
   if (kind == 1) {
     mrbbc_instance_exec(dst, argv, argc, blk);
@@ -18803,12 +18802,17 @@ void mrbbc_define_method(MV *dst, const MV *self, const MV *name, const MV *body
     mrbbc_raise("TypeError", "a singleton method is defined on a class or an object (not lowered yet for this receiver)");
   s = persist_name(name_cstr(name, buf, sizeof buf));
   if (tag_of(&roots[1]) == MRBBC_NIL) mrbbc_raise("ArgumentError", "tried to create Proc object without a block");
-  if (tag_of(&roots[1]) != MRBBC_BLK || clo_of(&roots[1])->meth || clo_of(&roots[1])->collect) {
+  /* an UnboundMethod body (ActiveModel's `define_method(:m, Kernel.instance_method(:respond_to?))`): mrbbc_dm_call binds it to the
+   * receiver and calls it */
+  if (tag_of(&roots[1]) != MRBBC_BLK || (clo_of(&roots[1])->meth && !clo_of(&roots[1])->munbound) || clo_of(&roots[1])->collect) {
     char msg[400];
     snprintf(msg, sizeof msg, "%s of '%s' with a body that is not a block is not lowered yet", call, s);
     mrbbc_raise("NotImplementedError", msg);
   }
-  if (min < 0) {
+  if (min < 0 && clo_of(&roots[1])->meth) {
+    min = clo_of(&roots[1])->mmin;
+    max = clo_of(&roots[1])->mmax;
+  } else if (min < 0) {
     min = clo_of(&roots[1])->lambda ? clo_of(&roots[1])->lam_min : 0;
     max = clo_of(&roots[1])->lambda ? clo_of(&roots[1])->lam_max : -1;
   }
@@ -18863,6 +18867,8 @@ static int is_dm_record(const MrbbcGCFrame *f) {
   return tag_of(&f->base[1]) == MRBBC_SYM && sym_of(&f->base[1]) == sym_of(&m);
 }
 
+static void method_bind(MV *dst, const MV *um, const MV *obj);
+static void method_invoke_kw(MV *ret, const MV *m, const MV *blk, MV *argv, long argc, long kw);
 void mrbbc_dm_call(MV *ret, MV *argv, const MV *blk, long argc, long kw) {
   MV roots[DM_ROOTS];
   MrbbcGCFrame frame, live;
@@ -18876,6 +18882,18 @@ void mrbbc_dm_call(MV *ret, MV *argv, const MV *blk, long argc, long kw) {
   rc_fput(&roots[3], pending_dm_sym >= 0 ? sym_value(pending_dm_sym) : nil_value());
   rc_fput(&roots[4], int_value(pending_dm_kind));
   /* the keyword hash is a positional argument of a block without keyword parameters, else the block's prologue takes it */
+  if (clo_of(&roots[0])->meth) {
+    /* an UnboundMethod body: bound to the receiver (argv[0]), called with the arguments */
+    MV bound;
+    int mark;
+    pending_dm_kd = 0;
+    method_bind(&bound, &roots[0], &argv[0]);
+    mark = gc_protect(&bound);
+    method_invoke_kw(ret, &bound, blk, argv, argc, kw);
+    gc_unprotect(mark);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
   if (pending_dm_kd) dm_entry_kw = kw;
   else if (kw == 1) argc += 1;
   home = clo_of(&roots[0])->home;
@@ -23173,30 +23191,14 @@ void mrbbc_def_in_block(const MV *self, const char *name, int id, long min, long
   mrbbc_def_in_mode(self, name, id, min, max, flags, mode);
 }
 
-/* whether c is one of the runtime's builtin classes (Object, Integer, String, Struct, Data, ...), which a class_eval's
- * defs do not reopen */
-static int builtin_class(const MClass *c) {
-  int k;
-  if (c == object_cls()) return 1;
-  for (k = 0; k < BC_COUNT; k++) {
-    if (bcls[k] == c) return 1;
-  }
-  return 0;
-}
-
 /* recv.class_eval { }, module_eval, class_exec(args) { } and module_exec with the lowering's literal block (a class block):
  * argv is the receiver then the call's arguments (argc of them). kind 0 (class_eval, module_eval) gives the block the
  * receiver as its argument, 1 (the _exec forms) the arguments. The receiver is self in the block and must be a class or a
- * module (NoMethodError for another value, as CRuby's; a builtin class is not reopened). The block's value is the call's. */
+ * module (NoMethodError for another value, as CRuby's). The block's value is the call's. */
 void mrbbc_eval_blk(MV *dst, MV *argv, long argc, const MV *blk, int kind, const char *name) {
   MV roots[4];
   MrbbcGCFrame frame;
   if (tag_of(&argv[0]) != MRBBC_CLS) no_method(name, &argv[0]);
-  if (builtin_class(cls_of(&argv[0]))) {
-    char msg[256];
-    snprintf(msg, sizeof msg, "%s of the builtin class %s is not lowered yet", name, cls_of(&argv[0])->name);
-    mrbbc_raise("NotImplementedError", msg);
-  }
   if (tag_of(blk) != MRBBC_BLK || clo_of(blk)->meth || clo_of(blk)->collect || clo_of(blk)->lambda)
     mrbbc_raise("NotImplementedError", "a block of this kind for class_eval is not lowered yet");
   block_param_next = nil_value();
@@ -23362,6 +23364,10 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   }
   if (strcmp(name, "respond_to_missing?") == 0) {
     rc_fput(dst, bool_value(0));
+    return;
+  }
+  if (strcmp(name, "respond_to?") == 0) {
+    mrbbc_respond_to(dst, &argv[0], &argv[1], argc >= 2 ? &argv[2] : NULL, argc);
     return;
   }
   if (strcmp(name, "instance_methods") == 0 || strcmp(name, "public_instance_methods") == 0 ||
