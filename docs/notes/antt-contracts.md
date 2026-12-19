@@ -92,7 +92,9 @@ two tests, and `omega` does the order facts from what a test means (`ltB_true`, 
 **What the semantics is.** `antt/src/Ir.antt` follows `lean/NfcxxIR/Semantics.lean` where the two overlap: values are the bits of
 their type (reduced where they are made), an unset register or slot is stuck and never read as 0, a run is bounded by fuel. It
 is not the Lean semantics ported whole: no pointers, aggregates, floats, calls, checked operators or signed values, and no `switch`
-or `goto`. It has not been compared with the Lean one on common IR (the Lean checker could not be run where this was written).
+or `goto`. It is compared with the Lean one on runs (`tests/antt/lean_diff.rb`): the IR of `clamp`, `twice`, `max3`, `mul3` and `sum5` is run by `nfcxx_ir run` through a `main` that calls it with chosen
+arguments, and the same runs are stated in AnTT with the values Lean gave and proved by `refl`: 27 runs, among them wrapping (`twice` of 2^31) and loops, agree.
+That is a test of runs, not a proof that the two semantics are the same.
 
 **What it trusts.** The C++ to IR translation and the IR to machine code step, as the Lean side does; the elaborator of AnTT; and
 AnTT's native numbers (`Prim.Native.Nat`): `antt-core` reports how many items took an answer from native code (63 for `clamp_proved`),

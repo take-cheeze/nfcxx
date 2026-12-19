@@ -53,7 +53,7 @@ numbers compared by `antt/src/NatEq.antt`) gives that verdict, so the verdict on
 `valid_sound` is about. `tests/antt/run.sh` does this for three traces from `tests/antt/mktrace.rb` (the 400 instances of the
 tiled matmul, the same with the first target instance moved to the end, and a small matmul), and, where the Lean checker is built
 (`cd lean && lake build nfcxx_ir`), runs `nfcxx_ir poly` on the same files and requires the same verdict. The Lean side of that
-comparison has not been run where this was written (elan could not be installed there); it skips when the binary is absent.
+comparison runs where the Lean checker is built (`cd lean && lake build nfcxx_ir`; Lean 4.14.0 through elan): the three traces agree. It skips when the binary is absent.
 
 This does not prove that Lean's `valid` and AnTT's `valid` are the same function: they are two ports of one definition, and the
 agreement on traces is a test. What is proved, in AnTT, is soundness of the AnTT one; the Lean file has its own proof of the Lean one.

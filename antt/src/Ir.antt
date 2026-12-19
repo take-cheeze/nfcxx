@@ -1,6 +1,7 @@
 -- The mid-level IR of nfcxx (docs/notes/pathb-stage2.md) in AnTT: the syntax and an executable semantics of a subset (the unsigned
 -- integers, registers, stack slots, `if` and `loop`) for the proofs about C++ functions in docs/notes/antt-contracts.md. It is
--- meant to follow lean/NfcxxIR/Semantics.lean where the two overlap, and has not been compared with it: values are the bits of
+-- meant to follow lean/NfcxxIR/Semantics.lean where the two overlap (tests/antt/lean_diff.rb runs the same IR in both: they agree
+-- on the runs it makes): values are the bits of
 -- their type (a native number below 2^bits, reduced where it is made), an unset register or slot is stuck and never read as 0, and
 -- a run is bounded by fuel (the depth of the run, one unit per statement, one per round of a loop), so a loop that does not end is
 -- stuck. What is not modelled (floats, pointers, aggregates, calls, the checked operators, exceptions, signed values, `switch`,
