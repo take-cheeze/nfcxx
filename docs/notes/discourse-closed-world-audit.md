@@ -643,6 +643,57 @@ inherit bundler's `RUBYOPT` and fail to find the gems) gives 846 files (863 load
   literal of the program spells prints as `<sym>` in `instance_methods` (use `include?(:literal)` in a test).
 - **Lowering refusals met:** none blocked the boot after the lenient change (the first failure was the SETCONST-in-`class <<`
   one above, which is another agent's lowering gap); the refusals stay run-time NotImplementedErrors.
+- **Subclassing core String, and the eight gaps after it** (each has a test in `tests/mrbbc/lower`; `tests/bc2cpp/mrbbc_string_subclass.rb`
+  compares the forms with CRuby in the three layouts with stress GC). The boot stopped at `class SqlLiteral < String`
+  (arel/nodes/sql_literal.rb:5):
+  0. **A program's subclass of String** (`string_subclass.rb`, `string_subclass_ivars.rb`, `string_subclass_sql.rb`): an instance is
+     a String whose `MStr.sub` byte (in the padding after `enc`: no size and no cost for a plain String) is 1; it keeps its bytes
+     in a buffer of its own and, where the inline buffer would be, its class and the holder of its instance variables (an Object,
+     made at the first `@x =`; `StrSub`). Every builtin that reads a String reads it, so the only places that look at the byte are
+     the class of the value (`class_of_value`, `class_name`, `is_a?`), the lookup of the program's methods (`core_override`,
+     `user_method`, `mrbbc_find_op`, `mrbbc_binop`, `getidx`), `new` / `initialize`, `dup` / `clone` (the class and the ivars),
+     `to_s` (a copy: Ruby 3's) and the collector. A String method that makes a String gives a plain one (Ruby 3's). `super` into
+     String's builtin (`str_super`) runs the builtin on a plain copy of the bytes (so that it does not find the subclass's own
+     method) by name: `initialize`, `<<`, `concat`, `[]`, the operators and the one- and no-argument builtins of the runtime's by-name
+     tables; a changing one (`!`, `replace`, `insert`, `prepend`, `[]=`) copies the result back. Not done: `ancestors` of a String
+     subclass (NotImplementedError: the builtin ancestors are not listed), `super` with two or more arguments other than `[]` and
+     `concat`, keywords to a String builtin, and the reference-counting build (`MRBBC_RC`) does not count the holder.
+  1. **`Module#constants`** gave Object's constants to every class (the eval units' `MRBBC_EVAL_UNITS` Hash reached
+     `Psych::ClassLoader`'s `constants.each`, whose `konst.inspect` of it died in `inspect_value`) and left out the included modules'
+     (`constants_inherit.rb`). Not done: a class or module nested in the receiver is not in the list (it is found by its full name).
+  2. **psych.so's classes** in the prelude (`Psych::Parser` with the encoding constants, `Handler`, `Emitter < Handler`, `ClassLoader#path2class`,
+     the visitors' bases, `LIBYAML_VERSION`): `nodes/stream.rb:13` read `Psych::Parser::ANY`. Enough for `require 'yaml'` to load;
+     `parse` and `Emitter.new` raise NotImplementedError (the extension is still the layer route described below).
+  3. **A keyword default that names an earlier keyword** (`def class_attribute(*attrs, instance_accessor: true, instance_reader:
+     instance_accessor)`): `mrbc_rb` made it a call of `instance_accessor` on self (the fork's parser declares the keywords after the
+     whole list, which the pinned-mruby tests keep: `err/kw_default_kw.rb`); with `--mruby41` (the closed world's route, CRuby's
+     language) it is the local (the Discourse batch's `page/limits.rb` has the same shape; not rerun).
+  4. **`send` in a program that defines `send`** (concurrent-ruby's `Agent#send`): every `x.send(:private, name)` was a
+     NoMethodError for a Class. The site asks the receiver's lookup first and runs the builtin family for a receiver that has no
+     `send` (`send_builtin_with_program_send.rb`). Also: `private`, `public` and `protected` of a String name, and `respond_to?` of a
+     class no longer answers a private singleton method and answers a method of an extended module (`singleton_private_respond_to.rb`).
+  5. **A trailing `require`** (active_record/errors.rb ends with `require "active_record/associations/errors"`, which reopens
+     `ConfigurationError`): the source list has a required file before its requirer, so `associations/errors.rb` ran before
+     `errors.rb`. `scripts/mrbbc-gem-sources.rb` now moves such a file (the last statements of its requirer are literal requires, and it
+     is the file listed right before it) to after the requirer (`hoist_tail_requires`; `uri.rb`'s and `tzinfo.rb`'s requires too, which
+     only reopen their modules); `tests/bc2cpp/mrbbc_gem_sources.rb` checks it. The list of the boot must be written again with it.
+  6. **`Module#append_features`**: ActiveSupport::Concern's `append_features` (`extend Concern`) was never called, so
+     `ClassMethods` was not extended and the `included` block did not run (`undefined method 'action'` at
+     `NoDatabaseError`'s `action "Create database"`). `include` now calls a program's `append_features(base)` in place of the
+     inclusion, then `included`, per module as CRuby does; its `super` is the inclusion (`module_append_features.rb`).
+  7. **`module_eval(String)` on a singleton class** (`class << self; delegate :x, to: :y; end`, scoping.rb:78): the unit of the
+     class's `instance_eval` (a singleton class value is its owner's).
+  8. **Instance variables of a Hash or Array subclass instance** (`ActiveSupport::InheritableOptions < OrderedOptions < Hash`, `@parent`;
+     active_record.rb:534): the same holder as the String's, after the record (`MULTI_SUBCLASS` in the Hash's header, as the Array's);
+     `dup` and `merge` copy them, and `super() { |h, k| ... }` of a Hash subclass's `initialize` sets the default proc
+     (`mrbbc_super_builtin_blk`; `hash_subclass_ivars.rb`).
+- **Where the boot stops now:** round 6 of `discover --interp` (65 units) stops at activesupport/backtrace_cleaner.rb:90,
+  `Thread.method(:each_caller_location).arity`: `undefined method 'each_caller_location' for class '#<Class:Thread>'` (a NameError:
+  the runtime's Thread has no `each_caller_location`, and a program cannot reopen it, as `class Thread` would replace the runtime's
+  own). Small: a builtin singleton method of Thread that answers `arity` (the file has both the 3.3 and the 3.4 form). Met on the way
+  and not fixed: with names stripped, `instance_variables` lists only the instance variables whose name some symbol literal of the
+  program spells (`:@x`), an object of a plain class included (a write-only `@x` lists nothing); `itself` and `Module#include?` of a
+  singleton class value are not lowered.
 - **Native extensions the list drops, and what the boot needs of each.** The boot run under CRuby (boot_ar4.rb, gems of the
   list) loads these `.so` files; `ruby scripts/mrbbc-gem-sources.rb ENTRY --gem-home DIR --report --cx-exts FILE` names the
   ones a closed program gets from the CRuby layer (`scripts/mrbbc-cx-ext.rb`: the real C extension, unmodified, through
@@ -660,7 +711,7 @@ inherit bundler's `RUBYOPT` and fail to find the gems) gives 846 files (863 load
 | `strscan.so` | `require 'strscan'` (tzinfo's `posix_time_zone_parser.rb:4`); no use at load | **works** (layer test `strscan`): `mrbbc-cx-ext.rb --build strscan`; the AR boot needs it only for POSIX TZ strings |
 | `pathname.so`, `stringio.so`, `monitor.so`, json `parser.so` and `generator.so`, `enumerator.so`, `fiber.so`, `rational.so`, `complex.so`, `enc/*` | `Pathname` in json.rb:8, `StringIO` (psych), `Monitor`; JSON in `decoding.rb:5` | runtime builtins (`Pathname`, `StringIO`, `Monitor`, mruby-json, core): nothing to link |
 | `cgi/escape.so`, `erb/escape.so` | `ERB::Util.html_escape` and `CGI.escapeHTML` are defined at load by `erb/util.rb` and `cgi/util.rb`, which keep a Ruby fallback when the extension is missing | not needed (the layer tests `cgi_escape` and `erb_escape` run the C ones: they could replace the fallback for speed) |
-| `psych.so` (+ libyaml) | `require 'yaml'` (active_record.rb:32) loads 35 files of psych's Ruby part, which require `psych.so` first and then name its classes (`Psych::Parser`, `Psych::Emitter`, `Psych::Handler`, `Psych::LIBYAML_VERSION`); calls at load: `Psych.add_builtin_type` (`ordered_hash.rb:5`), `Psych.load_tags` and `dump_tags` (`time_with_zone.rb:612`, `active_record.rb:633-636`), `Psych.respond_to?` (`coders/yaml_column.rb:8`); no document is parsed or dumped at load | **not done, classified**. Stub: the C-defined classes `Psych::Parser` (with `Mark`, the encoding constants), `Psych::Emitter < Psych::Handler`, `Psych::Visitors::ToRuby/YAMLTree` bases and `LIBYAML_VERSION`, in a prelude, with `parse`/`start_stream` raising `NotImplementedError`: enough for the load. A production Discourse needs real YAML (site settings, locale files at boot: `YAML.load_file`, fixtures); the layer route is open (psych 5's `ext/psych`, five C files, against the system libyaml: `/usr/include/yaml.h` is present here), not tried |
+| `psych.so` (+ libyaml) | `require 'yaml'` (active_record.rb:32) loads 35 files of psych's Ruby part, which require `psych.so` first and then name its classes (`Psych::Parser`, `Psych::Emitter`, `Psych::Handler`, `Psych::LIBYAML_VERSION`); calls at load: `Psych.add_builtin_type` (`ordered_hash.rb:5`), `Psych.load_tags` and `dump_tags` (`time_with_zone.rb:612`, `active_record.rb:633-636`), `Psych.respond_to?` (`coders/yaml_column.rb:8`); no document is parsed or dumped at load | **stubbed in the prelude (the load only)**; the plan was: the C-defined classes `Psych::Parser` (with `Mark`, the encoding constants), `Psych::Emitter < Psych::Handler`, `Psych::Visitors::ToRuby/YAMLTree` bases and `LIBYAML_VERSION`, in a prelude, with `parse`/`start_stream` raising `NotImplementedError`: enough for the load. A production Discourse needs real YAML (site settings, locale files at boot: `YAML.load_file`, fixtures); the layer route is open (psych 5's `ext/psych`, five C files, against the system libyaml: `/usr/include/yaml.h` is present here), not tried |
 | `openssl.so` | `require 'openssl'` (active_support/digest.rb:3) loads openssl's 12 Ruby files (`openssl/ssl.rb` requires `io/nonblock`, `socket`); the only load-time constant read is `OpenSSL::Cipher::CipherError` (`message_encryptor.rb:116`, a class-body constant); `OpenSSL::Digest::SHA256` etc. are read inside methods (`schema_statements.rb:1650`: index-name hashing, `key_generator.rb`, `digest/uuid.rb`) | **not done, classified**. Stub: `OpenSSL::OpenSSLError`, `OpenSSL::Cipher::CipherError`, `OpenSSL::Cipher.new` raising NotImplementedError. The digest and HMAC part (`OpenSSL::Digest::MD5/SHA1/SHA256`, `OpenSSL::HMAC`, `OpenSSL::PKCS5.pbkdf2_hmac`, `fixed_length_secure_compare`) is a thin Ruby layer over the working `digest` extension (about 80 lines), which covers AR's index names, `KeyGenerator` and `MessageVerifier`; `OpenSSL::Cipher` (AES-256-GCM: `MessageEncryptor`, `ActiveRecord::Encryption`, `cookies.encrypted`) and TLS need libcrypto (the real `openssl.so` through the layer is a large job) |
 | `socket.so`, `io/nonblock.so` | `require 'socket'` (ipaddr.rb:19, which AS's `object/json.rb:6` requires): ipaddr's class body reads `Socket::AF_INET`, `AF_INET6` constants | not done: stub the two constants; `Socket.gethostname` (logging) one function; `IO#nonblock=` is only called by openssl/ssl.rb at run time |
 

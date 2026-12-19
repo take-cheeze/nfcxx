@@ -4800,6 +4800,9 @@ module MrbcRb
     # reads of this scope's keywords are rebuilt as calls; a write, a read inside a nested scope, or a name an enclosing scope
     # has as a local (the parser would read that one) is Unsupported.
     def kw_default_vcalls(param, names)
+      # --mruby41 compiles CRuby programs (the closed world's route): a default that names an earlier keyword reads its local, as
+      # CRuby does (`def m(a: 1, b: a)`; ActiveSupport's class_attribute); the fork's parser reads a method call
+      return param if MrbcRb.options[:mruby41]
       return param unless reads_local?(param.value, names)
 
       value = vcall_rewrite(param.value, names)

@@ -327,7 +327,13 @@ static void hash_init(const MV *hash, const MV *argv, long argc, long kw);
 static int hash_subclass(MClass *c);
 static int ary_subclass(MClass *c);
 static void ary_sub_new(MV *dst, MClass *c);
+static void str_sub_new(MV *dst, MClass *c);
+static MV hash_sub_value(MClass *c, long cap);
+static MV *ary_ivslot(const MAry *a);
+static MV *hash_ivslot(const MHash *h);
 static MClass *ary_cls(const MV *v);
+static MClass *str_cls(const MV *v);
+static int str_subclass(MClass *c);
 static int set_eq(const MV *a, const MV *b);
 static int set_binop(int op, MV *dst, const MV *a, const MV *b);
 static void set_inspect(Buf *b, const MV *v);
@@ -1520,6 +1526,7 @@ static MStr *new_str_storage(long n) {
   /* every field is set here (the inline buffer's bytes past n are never read) */
   s = gc_alloc_dirty(GC_STR, sizeof(MStr) + cap);
   s->enc = MRBBC_ENC_UTF8;
+  s->sub = 0;
   s->ascii_len = 0;
   s->cap = cap;
   s->p = s->inline_buf;
@@ -1533,6 +1540,7 @@ static MStr *new_str_storage_big(long n) {
   if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
   s = gc_alloc_dirty(GC_STR, sizeof(MStr));
   s->enc = MRBBC_ENC_UTF8;
+  s->sub = 0;
   s->ascii_len = 0;
   s->cap = (size_t)n + 1;
   s->p = alloc(s->cap);
@@ -1550,6 +1558,7 @@ RT_SHARED MV new_str_static_value(const char *p, long n) {
   if ((uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
   s = gc_alloc_dirty(GC_STR, sizeof(MStr));
   s->enc = MRBBC_ENC_UTF8;
+  s->sub = 0;
   s->ascii_len = 0;
   s->cap = 0;
   s->p = (char *)p;
@@ -3501,6 +3510,13 @@ static MClass *comparable_module(void) {
 
 static const MDef *find_sdef_chain(MClass *c, const char *name, MDef *buf);
 static void call_user(MV *ret, int id, const MV *recv, const MV *arg);
+/* Module#append_features of a class: m joins target's included modules (a module the ancestors have is skipped; one that has
+ * target among its ancestors is a cyclic include) */
+static void include_native(MClass *target, MClass *m) {
+  if (has_ancestor(m, target)) mrbbc_raise("ArgumentError", "cyclic include detected");
+  if (has_ancestor(target, m)) return;
+  cls_list_add(&cls_x(target)->incs, &cls_x(target)->ninc, m);
+}
 /* include M1, M2, ... (which 0) and extend M1, M2, ... (which 1) of recv, the modules in argv[1..argc] (argv[0] is recv).
  * Each argument must be a module (TypeError otherwise, as mruby's "wrong argument type C (expected Module)"); they are
  * included from the last to the first, so the first is the nearest after recv (Ruby's order). include puts a module in the
@@ -3538,33 +3554,47 @@ void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which
     }
   }
   check_mutable(&self);
+  /* each module, the last first (CRuby's rb_mod_include / rb_obj_extend): its append_features (extend_object) and then its hook,
+   * included (extended). A program's own append_features (ActiveSupport::Concern's, which the module extends) runs in place of
+   * the inclusion, which its `super` makes (mrbbc_super_builtin) */
   for (k = argc; k >= 1; k--) {
     MClass *m = cls_of(&argv[k]);
+    MDef buf;
+    const MDef *hook;
     if (which == 0) {
-      if (has_ancestor(m, target)) mrbbc_raise("ArgumentError", "cyclic include detected");
-      if (has_ancestor(target, m)) continue;
-      cls_list_add(&cls_x(target)->incs, &cls_x(target)->ninc, m);
+      const MDef *af = find_sdef_chain(m, "append_features", &buf);
+      if (af != NULL) {
+        MV ignored, module = argv[k];
+        int id = check_arity(af, 1, 0);
+        MDef hbuf;
+        call_user(&ignored, id, &module, &self);
+        if (mrbbc_unwinding()) return;
+        hook = find_sdef_chain(m, "included", &hbuf);
+        if (hook != NULL) {
+          call_user(&ignored, check_arity(hook, 1, 0), &module, &self);
+          if (mrbbc_unwinding()) return;
+        }
+        continue;
+      }
+      include_native(target, m);
     } else if (tag_of(&self) == MRBBC_CLS) {
       MClass *c = cls_of(&self);
-      if (extends_module(&self, m)) continue;
-      cls_list_add(&cls_x(c)->exts, &cls_x(c)->next_, m);
+      if (!extends_module(&self, m)) cls_list_add(&cls_x(c)->exts, &cls_x(c)->next_, m);
     } else {
       MObj *o = obj_of(&self);
-      if (extends_module(&self, m)) continue;
-      if (obj_ext(o) == NULL) {
-        IvList *l = obj_x(o);
-        MClass *x = gc_alloc(GC_CLS, sizeof *x);
-        x->key = x->name = "";
-        l->ext = x;
+      if (!extends_module(&self, m)) {
+        if (obj_ext(o) == NULL) {
+          IvList *l = obj_x(o);
+          MClass *x = gc_alloc(GC_CLS, sizeof *x);
+          x->key = x->name = "";
+          l->ext = x;
+        }
+        cls_list_add(&cls_x(obj_ext(o))->exts, &cls_x(obj_ext(o))->next_, m);
       }
-      cls_list_add(&cls_x(obj_ext(o))->exts, &cls_x(obj_ext(o))->next_, m);
     }
-  }
-  /* then each module's hook, as CRuby calls it after append_features (extend_object): M.included(base) for include,
-   * M.extended(obj) for extend, last module first */
-  for (k = argc; k >= 1; k--) {
-    MDef buf;
-    const MDef *hook = find_sdef_chain(cls_of(&argv[k]), which == 0 ? "included" : "extended", &buf);
+    /* then the module's hook, as CRuby calls it after append_features (extend_object): M.included(base) for include,
+     * M.extended(obj) for extend */
+    hook = find_sdef_chain(m, which == 0 ? "included" : "extended", &buf);
     if (hook != NULL) {
       MV ignored, module = argv[k];
       call_user(&ignored, check_arity(hook, 1, 0), &module, &self);
@@ -3840,6 +3870,10 @@ static const MDef *core_override(const MV *recv, const char *name, MDef *buf) {
     for (; c != NULL && c != builtin_cls(BC_ARRAY) && d == NULL; c = c->super) d = find_def(c->defs, name, buf);
     if (d != NULL || c == NULL) return d;
   }
+  if (tag_of(recv) == MRBBC_STR && str_of(recv)->sub) {
+    for (; c != NULL && c != builtin_cls(BC_STRING) && d == NULL; c = c->super) d = find_def(c->defs, name, buf);
+    if (d != NULL || c == NULL) return d;
+  }
   return find_def(c->defs, name, buf);
 }
 
@@ -3967,8 +4001,19 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
+  /* Module#append_features(base) (`super` in ActiveSupport::Concern's): mrbbc_super_builtin includes the module */
+  if (tag_of(self) == MRBBC_CLS && cls_of(self)->is_module && strcmp(name, "append_features") == 0 && argc == 1 && kw == 0) {
+    super_builtin_name = name;
+    return -1;
+  }
   /* Hash#initialize([default]) of a program subclass of Hash (`super({})` in Enum#initialize): mrbbc_super_builtin */
   if (tag_of(self) == MRBBC_HASH && kind == OWNER_INSTANCE && strcmp(name, "initialize") == 0) {
+    super_builtin_name = name;
+    return -1;
+  }
+  /* String's builtin of the name, for an instance of a program's subclass of String (`super` in its initialize, +, [], concat):
+   * mrbbc_super_builtin runs it */
+  if (tag_of(self) == MRBBC_STR && str_of(self)->sub && kind == OWNER_INSTANCE) {
     super_builtin_name = name;
     return -1;
   }
@@ -4239,22 +4284,7 @@ static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
   mrbbc_gc_leave(&frame);
 }
 
-static int find_init_rest(const MV *obj, long argc, long kw) __attribute__((noinline));
-/* Every new runs this: a program class's initialize is found here, in a small frame; the builtin initializers (whose
- * inlined frames are kilobytes) are find_init_rest's. */
-int mrbbc_find_init(const MV *obj, long argc, long kw) {
-  if (tag_of(obj) == MRBBC_OBJ && obj_of(obj)->cls != builtin_cls(BC_RANDOM) && !obj_of(obj)->cls->is_data) {
-    MDef buf;
-    const MDef *d = find_chain(obj_of(obj)->cls, "initialize", NULL, &buf);
-    if (d != NULL) return check_arity(d, argc, kw);
-  }
-  return find_init_rest(obj, argc, kw);
-}
-
-static int find_init_rest(const MV *obj, long argc, long kw) {
-  MDef buf;
-  const MDef *d;
-  if (tag_of(obj) == MRBBC_STR) {
+static void str_builtin_init(const MV *obj, long argc, long kw) {
     /* String.new(str = "", encoding: nil, capacity: nil): CRuby's result is ASCII-8BIT without str, str's encoding with
      * it, and encoding: over both; capacity: is only a size hint */
     unsigned char enc = MRBBC_ENC_BINARY;
@@ -4300,8 +4330,39 @@ static int find_init_rest(const MV *obj, long argc, long kw) {
       }
     }
     str_of(obj)->enc = enc;
+}
+
+static int find_init_rest2(const MV *obj, long argc, long kw);
+static int find_init_rest(const MV *obj, long argc, long kw) __attribute__((noinline));
+/* Every new runs this: a program class's initialize is found here, in a small frame; the builtin initializers (whose
+ * inlined frames are kilobytes) are find_init_rest's. */
+int mrbbc_find_init(const MV *obj, long argc, long kw) {
+  if (tag_of(obj) == MRBBC_OBJ && obj_of(obj)->cls != builtin_cls(BC_RANDOM) && !obj_of(obj)->cls->is_data) {
+    MDef buf;
+    const MDef *d = find_chain(obj_of(obj)->cls, "initialize", NULL, &buf);
+    if (d != NULL) return check_arity(d, argc, kw);
+  }
+  return find_init_rest(obj, argc, kw);
+}
+
+static int find_init_rest(const MV *obj, long argc, long kw) {
+  MDef buf;
+  const MDef *d;
+  if (tag_of(obj) == MRBBC_STR && str_of(obj)->sub) {
+    /* an instance of a program subclass of String: the program's initialize, else String#initialize([str]) */
+    d = find_chain(str_cls(obj), "initialize", NULL, &buf);
+    if (d != NULL) return check_arity(d, argc, kw);
+  }
+  if (tag_of(obj) == MRBBC_STR) {
+    str_builtin_init(obj, argc, kw);
     return -1;
   }
+  return find_init_rest2(obj, argc, kw);
+}
+
+static int find_init_rest2(const MV *obj, long argc, long kw) {
+  MDef buf;
+  const MDef *d;
   if (tag_of(obj) == MRBBC_REGEXP) {
     /* Regexp.new: the arguments are the vector's after obj, and the builtin initialize has no program method */
     regex_init(obj, argc, kw);
@@ -4634,8 +4695,6 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     sup = cls_of(super);
     if (sup == builtin_cls(BC_RANGE))
       mrbbc_raise("NotImplementedError", "subclassing core Range is not lowered yet");
-    if (sup == builtin_cls(BC_STRING))
-      mrbbc_raise("NotImplementedError", "subclassing core String is not lowered yet");
   }
   if (tag_of(cbase) == MRBBC_CLS) {
     outer = cls_of(cbase);
@@ -5860,12 +5919,16 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
   }
   if (hash_subclass(cls_of(cls))) {
     /* a program subclass of Hash: a Hash of the class, which its initialize (or Hash's, mrbbc_find_init) sets up */
-    mrbbc_hash_new(dst, 0);
-    hash_of(dst)->cls = cls_of(cls);
+    rc_push_item(dst, hash_sub_value(cls_of(cls), 0));
     return;
   }
   if (cls_of(cls) == builtin_cls(BC_STRING)) {
     mrbbc_str_new(dst, "", 0);
+    return;
+  }
+  if (str_subclass(cls_of(cls))) {
+    /* a program subclass of String: an empty String of the class, which its initialize (mrbbc_find_init) may fill */
+    str_sub_new(dst, cls_of(cls));
     return;
   }
   if (cls_of(cls) == builtin_cls(BC_REGEXP)) {
@@ -6287,8 +6350,15 @@ static MIvar *ivar_node(MIvar **head, const char *name) {
 }
 
 /* the value of self's ivar name (an object's or a class's), or NULL when it has none */
+static MV *ivholder(const MV *self, int make);
+static void copy_ivars(const MV *copy, const MV *orig);
 static MV *ivar_ref(const MV *self, const char *name) {
   if (tag_of(self) == MRBBC_OBJ) return obj_ivar_named(obj_of(self), name);
+  if (tag_of(self) == MRBBC_STR || tag_of(self) == MRBBC_HASH || tag_of(self) == MRBBC_ARY) {
+    /* an instance of a program's subclass of String, Hash or Array: its variables are its holder's */
+    const MV *h = ivholder(self, 0);
+    return h != NULL ? obj_ivar_named(obj_of(h), name) : NULL;
+  }
   if (tag_of(self) == MRBBC_CLS) {
     MIvar *v = ivar_node(&cls_of(self)->ivars, name);
     return v != NULL ? &v->val : NULL;
@@ -6406,6 +6476,10 @@ static void ivar_set(const MV *self, const char *name, long sym, const MV *val);
 static MV *ivar_ref_i(const MV *self, int sym) {
   long sid = sym_static_id(sym);
   if (tag_of(self) == MRBBC_OBJ) return obj_ivar(obj_of(self), sid);
+  if (tag_of(self) == MRBBC_STR || tag_of(self) == MRBBC_HASH || tag_of(self) == MRBBC_ARY) {
+    const MV *h = ivholder(self, 0);
+    return h != NULL ? obj_ivar(obj_of(h), sid) : NULL;
+  }
   if (tag_of(self) == MRBBC_CLS) {
     MIvar *v;
     for (v = cls_of(self)->ivars; v != NULL; v = v->next) {
@@ -6667,6 +6741,9 @@ static void ivar_set(const MV *self, const char *name, long sym, const MV *val) 
     n->next = c->ivars;
     c->ivars = n;
     v = &n->val;
+  } else if (ivholder(self, 1) != NULL) {
+    ivar_set(ivholder(self, 1), name, sym, val);
+    return;
   } else {
     mrbbc_raise("NotImplementedError", "an instance variable of this value is not lowered yet");
   }
@@ -7177,7 +7254,7 @@ RT_SHARED const char *class_name(const MV *v) {
     case MRBBC_NIL: return "NilClass";
     case MRBBC_TRUE: return "TrueClass";
     case MRBBC_FALSE: return "FalseClass";
-    case MRBBC_STR: return "String";
+    case MRBBC_STR: return str_of(v)->sub ? str_cls(v)->name : "String";
     case MRBBC_ARY: return ary_cls(v) != NULL ? ary_cls(v)->name : "Array";
     case MRBBC_HASH: return hash_of(v)->cls != NULL ? hash_of(v)->cls->name : "Hash";
     case MRBBC_SYM: return "Symbol";
@@ -7390,13 +7467,15 @@ void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, in
     const char *name;
     const MDef *found;
     MDef saved, *d;
-    if (tag_of(&argv[i]) != MRBBC_SYM) {
+    char held[256];
+    if (tag_of(&argv[i]) != MRBBC_SYM && tag_of(&argv[i]) != MRBBC_STR) {
       char msg[256];
       const char *type = tag_of(&argv[i]) == MRBBC_CLS && cls_of(&argv[i])->is_module ? "Module" : type_text(&argv[i]);
       snprintf(msg, sizeof msg, "wrong argument type %s (expected Symbol)", type);
       mrbbc_raise("TypeError", msg);
     }
-    name = sym_of(&argv[i]);
+    /* a String names the method as a Symbol does */
+    name = tag_of(&argv[i]) == MRBBC_SYM ? sym_of(&argv[i]) : persist_name(name_cstr(&argv[i], held, sizeof held));
     found = tag_of(self) == MRBBC_CLS ? find_sdef_chain(cls_of(self), name, &buf) : find_obj_sdef(self, name, &buf);
     if (found == NULL) {
       char msg[512];
@@ -7444,13 +7523,14 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
       MClass *where = NULL;
       const MDef *found;
       MDef saved, *d;
-      if (tag_of(&argv[i]) != MRBBC_SYM) {
+      char held[256];
+      if (tag_of(&argv[i]) != MRBBC_SYM && tag_of(&argv[i]) != MRBBC_STR) {
         char msg[256];
         const char *type = tag_of(&argv[i]) == MRBBC_CLS && cls_of(&argv[i])->is_module ? "Module" : type_text(&argv[i]);
         snprintf(msg, sizeof msg, "wrong argument type %s (expected Symbol)", type);
         mrbbc_raise("TypeError", msg);
       }
-      name = sym_of(&argv[i]);
+      name = tag_of(&argv[i]) == MRBBC_SYM ? sym_of(&argv[i]) : persist_name(name_cstr(&argv[i], held, sizeof held));
       found = find_chain(c, name, &where, &buf);
       if (found == NULL) {
         char msg[512];
@@ -7730,6 +7810,11 @@ static int user_method(const MV *recv, const char *name, long argc) {
   if (tag_of(recv) == MRBBC_ARY && ary_cls(recv) != NULL) {
     MClass *c;
     for (c = ary_cls(recv), d = NULL; c != NULL && c != builtin_cls(BC_ARRAY) && d == NULL; c = c->super) d = find_def(c->defs, name, &buf);
+    return d == NULL ? -1 : check_arity(d, argc, 0);
+  }
+  if (tag_of(recv) == MRBBC_STR && str_of(recv)->sub) {
+    MClass *c;
+    for (c = str_cls(recv), d = NULL; c != NULL && c != builtin_cls(BC_STRING) && d == NULL; c = c->super) d = find_def(c->defs, name, &buf);
     return d == NULL ? -1 : check_arity(d, argc, 0);
   }
   if (tag_of(recv) != MRBBC_OBJ) return -1;
@@ -8655,18 +8740,145 @@ void mrbbc_ary_new(MV *dst, long cap) {
   rc_fput(dst, v);
 }
 
+/* the slot of the holder of an instance variables of a subclass's Array or Hash (the word, aligned, after the class of the Array
+ * (ary_sub_new) or after the MHash (hash_sub_value)) */
+static MV *ary_ivslot(const MAry *a) {
+  uintptr_t p = ((uintptr_t)(a + 1) + sizeof(MClass *) + sizeof(MV) - 1) & ~(uintptr_t)(sizeof(MV) - 1);
+  return (MV *)(void *)p;
+}
+static MV *hash_ivslot(const MHash *h) {
+  uintptr_t p = ((uintptr_t)(h + 1) + sizeof(MV) - 1) & ~(uintptr_t)(sizeof(MV) - 1);
+  return (MV *)(void *)p;
+}
+/* An instance of a program's subclass of Hash (`class OrderedOptions < Hash`): a Hash of the class whose header's multi is
+ * MULTI_SUBCLASS, with the holder of its instance variables after the MHash. cap is the room for pairs. */
+static MV hash_sub_value(MClass *c, long cap) {
+  MHash *h = gc_alloc(GC_HASH, sizeof *h + 2 * sizeof(MV));
+  MV v;
+  h->len = 0;
+  h->dflt = nil_value();
+  h->fl.has_dflt = 0;
+  h->cap = cap > 0 ? cap : 0;
+  if (h->cap > 0) {
+    h->keys = alloc((size_t)(h->cap + 1) * sizeof(MV));
+    h->vals = alloc((size_t)(h->cap + 1) * sizeof(MV));
+    gc_grow(h, (size_t)(h->cap + 1) * 2 * sizeof(MV));
+  } else {
+    h->keys = h->vals = NULL;
+  }
+  h->cls = c;
+  HDR(h)->multi = MULTI_SUBCLASS;
+  *hash_ivslot(h) = nil_value();
+  v = ptr_value(MRBBC_HASH, h);
+  return v;
+}
+
 /* An instance of a program's subclass of Array (`class PySet < Array`): an empty Array whose header's multi is
  * MULTI_SUBCLASS, with the class in a word after the MAry (only such an Array has it; its items are never inline) */
 static void ary_sub_new(MV *dst, MClass *c) {
-  MAry *a = gc_alloc(GC_ARY, sizeof(MAry) + sizeof(MClass *));
+  /* after the MAry: the class, then the holder of the instance variables (ivholder) */
+  MAry *a = gc_alloc(GC_ARY, sizeof(MAry) + sizeof(MClass *) + sizeof(MV) + sizeof(MV));
   MV v;
   a->len = 0;
   a->cap = 0;
   a->items = NULL;
   *(MClass **)(void *)(a + 1) = c;
+  *ary_ivslot(a) = nil_value();
   HDR(a)->multi = MULTI_SUBCLASS;
   set_obj(&v, MRBBC_ARY, a);
   rc_push_item(dst, v);
+}
+
+
+/* An instance of a program's subclass of String (`class SqlLiteral < String`): a String whose MStr.sub is 1. It keeps its bytes
+ * in a buffer of its own (never the inline one, whose place holds the StrSub) and is never the parent of a view; every
+ * builtin that reads a String reads it as one, the String methods that make a new String give a plain String (as Ruby 3's),
+ * and its class (for the lookup of the program's methods, class, is_a?) and its instance variables are the StrSub's. */
+typedef struct StrSub { MClass *cls; MV iv; } StrSub; /* iv: the holder of the instance variables (an Object), or nil */
+static StrSub *str_sub(const MStr *s) {
+  uintptr_t a = ((uintptr_t)s->inline_buf + sizeof(MV) - 1) & ~(uintptr_t)(sizeof(MV) - 1);
+  return (StrSub *)(void *)a;
+}
+static MClass *str_cls(const MV *v) {
+  const MStr *s = str_of(v);
+  return s->sub ? str_sub(s)->cls : NULL;
+}
+
+/* a new instance of the class c holding the n bytes at p (encoding enc); dst gets it */
+static MV str_sub_value(MClass *c, const char *p, long n, unsigned char enc) {
+  MStr *s;
+  MV v;
+  if (n < 0 || (uint64_t)n > UINT32_MAX - sizeof(MStr) - 1) mrbbc_raise("ArgumentError", "argument too big");
+  s = gc_alloc(GC_STR, sizeof(MStr) + sizeof(StrSub) + sizeof(MV));
+  s->enc = enc;
+  s->sub = 1;
+  s->ascii_len = 0;
+  s->cap = (size_t)n + 1;
+  v = ptr_value(MRBBC_STR, s);
+  str_sub(s)->cls = c;
+  str_sub(s)->iv = nil_value();
+  s->p = NULL;
+  s->len = 0;
+  s->p = alloc(s->cap);
+  gc_grow(s, s->cap);
+  s->len = n;
+  if (n > 0) memcpy(s->p, p, (size_t)n);
+  s->p[n] = '\0';
+  return v;
+}
+static void str_sub_new(MV *dst, MClass *c) { rc_push_item(dst, str_sub_value(c, "", 0, MRBBC_ENC_UTF8)); }
+
+/* whether c is a program's subclass of String (String itself is not) */
+static int str_subclass(MClass *c) {
+  MClass *a = builtin_cls(BC_STRING);
+  if (c == NULL || c == a) return 0;
+  for (c = c->super; c != NULL; c = c->super) {
+    if (c == a) return 1;
+  }
+  return 0;
+}
+
+/* The holder of a String's instance variables (an Object made on the first one): NULL when the String is not an instance of a
+ * program's subclass, or has none and make is 0. */
+static MV *ivholder(const MV *self, int make) {
+  MV *slot;
+  if (tag_of(self) == MRBBC_STR) {
+    if (!str_of(self)->sub) return NULL;
+    slot = &str_sub(str_of(self))->iv;
+  } else if (tag_of(self) == MRBBC_HASH) {
+    if (HDR(hash_of(self))->multi != MULTI_SUBCLASS) return NULL;
+    slot = hash_ivslot(hash_of(self));
+  } else if (tag_of(self) == MRBBC_ARY) {
+    if (HDR(ary_of(self))->multi != MULTI_SUBCLASS) return NULL;
+    slot = ary_ivslot(ary_of(self));
+  } else {
+    return NULL;
+  }
+  if (tag_of(slot) != MRBBC_OBJ) {
+    MV cls, h;
+    if (!make) return NULL;
+    mrbbc_object_class(&cls);
+    h = nil_value();
+    mrbbc_alloc(&h, &cls);
+    rc_set_item(slot, h);
+  }
+  return slot;
+}
+
+/* the instance variables of a String, Hash or Array of a subclass copied (shallow) to its copy (dup, clone) */
+static void copy_ivars(const MV *copy, const MV *orig) {
+  const MV *h = ivholder(orig, 0);
+  IvarIt it;
+  long sym;
+  MV *v;
+  if (h == NULL) return;
+  it = ivar_it(obj_of(h));
+  while ((v = ivar_next(&it, &sym)) != NULL) {
+    MV *w, *hc = ivholder(copy, 1);
+    ivar_val(v);
+    w = obj_ivar_add(hc, sym);
+    rc_push_item(w, *v);
+  }
 }
 
 /* The program's subclass of Array the Array v is an instance of, NULL for Array */
@@ -10912,6 +11124,14 @@ static void binop_rest(int op, MV *dst, const MV *a, const MV *b);
  * handled here first, in a function small enough to need no frame of its own (flt_op gives the same: Float's own
  * operators, which a top-level def does not shadow); everything else goes to binop_rest. */
 void mrbbc_binop(int op, MV *dst, const MV *a, const MV *b) {
+  if (tag_of(a) == MRBBC_STR && str_of(a)->sub) {
+    /* an instance of a program's subclass of String: the class's own operator */
+    int id = user_method(a, op_method(op), 1);
+    if (id >= 0) {
+      call_user(dst, id, a, b);
+      return;
+    }
+  }
   if ((op == MRBBC_OP_EQ || op == MRBBC_OP_NEQ) && is_str(a) && is_str(b)) {
     /* String#== and #!= of two Strings (binop_rest's test, ahead of the others): a tokenizer's `c == "("` */
     const MStr *sa = str_of(a), *sb = str_of(b);
@@ -12180,7 +12400,7 @@ void mrbbc_getidx(MV *dst, const MV *recv, const MV *idx) {
     rc_fput(dst, int_value(n < 0 ? 0 : n >= 64 ? (x < 0 ? 1 : 0) : (int64_t)(((uint64_t)x >> n) & 1)));
     return;
   }
-  if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT) {
+  if (tag_of(recv) == MRBBC_STR && tag_of(idx) == MRBBC_INT && !str_of(recv)->sub) {
     str_aref_int(dst, recv, idx);  /* getidx_full's String#[] of an Integer, without its checks of other receivers */
     return;
   }
@@ -12224,7 +12444,8 @@ static void getidx_full(MV *dst, const MV *recv, const MV *idx) {
     return;
   }
   /* a program's own [] on an object (the receiver's class, or a superclass of it) */
-  if ((tag_of(recv) == MRBBC_OBJ || tag_of(recv) == MRBBC_HASH) && (id = user_method(recv, "[]", 1)) >= 0) {
+  if ((tag_of(recv) == MRBBC_OBJ || tag_of(recv) == MRBBC_HASH || (tag_of(recv) == MRBBC_STR && str_of(recv)->sub)) &&
+      (id = user_method(recv, "[]", 1)) >= 0) {
     call_user(dst, id, recv, idx);
     return;
   }
@@ -12883,7 +13104,7 @@ static MClass *class_of_value(const MV *v) {
     case MRBBC_INT: return builtin_cls(BC_INTEGER);
     case MRBBC_BIG: return builtin_cls(BC_INTEGER);
     case MRBBC_FLT: return builtin_cls(BC_FLOAT);
-    case MRBBC_STR: return builtin_cls(BC_STRING);
+    case MRBBC_STR: return str_of(v)->sub ? str_cls(v) : builtin_cls(BC_STRING);
     case MRBBC_ARY: return ary_cls(v) != NULL ? ary_cls(v) : builtin_cls(BC_ARRAY);
     case MRBBC_HASH: return hash_of(v)->cls != NULL ? hash_of(v)->cls : builtin_cls(BC_HASH);
     case MRBBC_SYM: return builtin_cls(BC_SYMBOL);
@@ -13373,7 +13594,11 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         break;
       }
       switch (tag_of(recv)) {
-        case MRBBC_STR: r = *recv; break;
+        case MRBBC_STR:
+          /* String#to_s of an instance of a subclass is a String of its bytes (a copy) */
+          if (str_of(recv)->sub) r = new_str_enc(str_of(recv)->enc, str_of(recv)->p, str_of(recv)->len);
+          else r = *recv;
+          break;
         case MRBBC_NIL: r = new_str_value("", 0); break;
         case MRBBC_TRUE: r = new_str_value("true", 4); break;
         case MRBBC_FALSE: r = new_str_value("false", 5); break;
@@ -13993,7 +14218,13 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         snprintf(message, sizeof message, "dup of %s is not lowered yet", class_name(recv));
         mrbbc_raise("NotImplementedError", message);
       }
-      if (tag_of(recv) == MRBBC_STR) {
+      if (tag_of(recv) == MRBBC_STR && str_of(recv)->sub) {
+        /* an instance of a String subclass: the copy is of the class, with the same instance variables */
+        copy = str_sub_value(str_cls(recv), str_of(recv)->p, str_of(recv)->len, str_of(recv)->enc);
+        mark = gc_protect(&copy);
+        copy_ivars(&copy, recv);
+        gc_unprotect(mark);
+      } else if (tag_of(recv) == MRBBC_STR) {
         copy = new_str_value(str_of(recv)->p, str_of(recv)->len);
         str_of(&copy)->enc = str_of(recv)->enc;  /* the copy keeps the encoding tag */
       } else if (tag_of(recv) == MRBBC_ARY) {
@@ -14003,11 +14234,17 @@ static void send0_full(MV *dst, const MV *recv, int m) {
         else copy = new_ary_value(ary_of(recv)->len);
         mark = gc_protect(&copy);
         for (k = 0; k < ary_of(recv)->len; k++) mrbbc_ary_push(&copy, &ary_of(recv)->items[k]);
+        if (ary_cls(recv) != NULL) copy_ivars(&copy, recv);
         gc_unprotect(mark);
       } else if (tag_of(recv) == MRBBC_HASH) {
         MHash *h = hash_of(recv), *n;
         long k;
-        n = gc_alloc(GC_HASH, sizeof *n);
+        const int sub = h->cls != NULL && HDR(h)->multi == MULTI_SUBCLASS;
+        n = gc_alloc(GC_HASH, sizeof *n + (sub ? 2 * sizeof(MV) : 0));
+        if (sub) {
+          HDR(n)->multi = MULTI_SUBCLASS;
+          *hash_ivslot(n) = nil_value();
+        }
         n->len = h->len;
         rc_push_item(&n->dflt, h->dflt);
         n->fl.has_dflt = h->fl.has_dflt;
@@ -14021,6 +14258,11 @@ static void send0_full(MV *dst, const MV *recv, int m) {
           rc_push_item(&n->vals[k], h->vals[k]);
         }
         copy = ptr_value(MRBBC_HASH, n);
+        if (sub) {
+          mark = gc_protect(&copy);
+          copy_ivars(&copy, recv);
+          gc_unprotect(mark);
+        }
       } else {
         /* an object whose class has an allocator (an extension's data): the allocator's object is the copy, and the
          * ivars the allocator set (its hidden data) stay as they are */
@@ -15641,7 +15883,7 @@ void mrbbc_str_justify(MV *dst, const MV *recv, const MV *first, long n, const M
  * unless it is short enough for an inline String, which costs less than the borrowed one's own record */
 static MV str_part(const MStr *s, long off, long n) {
 #if STR_VIEW_ON
-  if (n >= STR_VIEW_MIN && (str_is_view(s) || (!str_borrowed(s) && s->p != s->inline_buf && !HDR(s)->stack))) {
+  if (n >= STR_VIEW_MIN && (str_is_view(s) || (!str_borrowed(s) && s->p != s->inline_buf && !s->sub && !HDR(s)->stack))) {
     MV v = new_str_static_value(s->p + off, n);  /* the view first: the owner's allocation may collect */
     int mark = gc_protect(&v);
     MStr *view = str_of(&v), *parent = (MStr *)s;
@@ -15652,6 +15894,7 @@ static MV str_part(const MStr *s, long off, long n) {
       /* the parent gives its buffer to a new owner and becomes a view of it */
       MStr *owner = gc_alloc_dirty(GC_STR, sizeof(MStr));
       owner->enc = s->enc;
+      owner->sub = 0;
       owner->ascii_len = 0;
       owner->cap = parent->cap;
       owner->p = parent->p;
@@ -18168,6 +18411,8 @@ static void ri_fill(RImg *r, int kind, long k) {
   }
   HDR(p)->frozen = flags & 1;
   HDR(p)->multi = (flags >> 1) & 3;
+  /* (a restored Array or Hash is made plain: the room of a subclass instance's instance variables is not in the image) */
+  if (HDR(p)->multi == MULTI_SUBCLASS && (HDR(p)->kind == GC_HASH || HDR(p)->kind == GC_ARY)) HDR(p)->multi = 0;
 }
 
 static void ri_records(RImg *r, long n, int pass) {
@@ -19068,7 +19313,7 @@ static inline MClass *class_of_quick(const MV *v) {
   MClass *c;
   switch (tag_of(v)) {
     case MRBBC_OBJ: return obj_of(v)->cls;
-    case MRBBC_STR: c = bcls[BC_STRING]; break;
+    case MRBBC_STR: if (str_of(v)->sub) return str_cls(v); c = bcls[BC_STRING]; break;
     case MRBBC_ARY: c = ary_cls(v) != NULL ? ary_cls(v) : bcls[BC_ARRAY]; break;
     case MRBBC_INT: c = bcls[BC_INTEGER]; break;
     case MRBBC_SYM: c = bcls[BC_SYMBOL]; break;
@@ -19085,7 +19330,7 @@ void mrbbc_reflect(MV *dst, const MV *recv, const MV *arg, int which) {
     MClass *t = cls_of(arg), *c, *object;
     /* a String or an Array (once builtin_cls has made its class; not of a program subclass): its ancestor classes are its
      * class, Object and BasicObject */
-    c = is_str(recv) ? bcls[BC_STRING] : tag_of(recv) == MRBBC_ARY && ary_cls(recv) == NULL ? bcls[BC_ARRAY] : NULL;
+    c = is_str(recv) && !str_of(recv)->sub ? bcls[BC_STRING] : tag_of(recv) == MRBBC_ARY && ary_cls(recv) == NULL ? bcls[BC_ARRAY] : NULL;
     if (c != NULL) {
       rc_fput(dst, bool_value(t == c || t == object_cls() || t == basic_cls));
       return;
@@ -19226,25 +19471,24 @@ static void reflect_full(MV *dst, const MV *recv, const MV *arg, int which) {
     /* an object also answers its own singleton methods (def obj.name, define_singleton_method) */
     if (!ans && tag_of(&roots[0]) == MRBBC_OBJ) {
       const MDef *sd = find_def(obj_sdefs(obj_of(&roots[0])), key, &buf);
-      ans = sd != NULL && sd->id >= 0;  /* (an undef_method entry has a negative number) */
+      ans = sd != NULL && sd->id >= 0 && (sd->visibility == 0 || (respond_all_on && tag_of(&respond_all) != MRBBC_NIL && tag_of(&respond_all) != MRBBC_FALSE));  /* (an undef_method entry has a negative number; a private or protected one is not answered) */
     }
-    /* a class or module also answers its singleton methods (its own and its superclasses') */
+    /* a class or module also answers its singleton methods (its own and its superclasses', and the modules they extend) */
     if (!ans && tag_of(&roots[0]) == MRBBC_CLS) {
-      MClass *c;
-      for (c = cls_of(&roots[0]); c != NULL && !ans; c = c->super) {
-        const MDef *sd = find_def(c->sdefs, key, &buf);
-        if (sd != NULL) {
-          ans = sd->id >= 0;
-          break;  /* (an undef_method entry hides the inherited ones) */
-        }
-      }
+      const MDef *sd = find_sdef_chain(cls_of(&roots[0]), key, &buf);
+      if (sd != NULL)
+        ans = sd->id >= 0 && (sd->visibility == 0 || (respond_all_on && tag_of(&respond_all) != MRBBC_NIL && tag_of(&respond_all) != MRBBC_FALSE));
     }
     if (ans) {
       /* found */
     } else if (gem_nlayers != 0 && gem_removed_dyn(&roots[0], key)) {
       /* a builtin of a gem the build leaves out: false */
-    } else if (find_chain(from, "respond_to_missing?", &where, &buf) != NULL) {
-      /* the program's respond_to_missing?(name as a Symbol, include_all) answers (respond_all: respond_to?'s second
+    } else if (find_chain(from, "respond_to_missing?", &where, &buf) != NULL &&
+               !((tag_of(&roots[0]) == MRBBC_ARY && in_name_table(respond_ary, key)) ||
+                 (tag_of(&roots[0]) == MRBBC_HASH && in_name_table(respond_hash, key)) ||
+                 (tag_of(&roots[0]) == MRBBC_STR && in_name_table(respond_str, key)))) {
+      /* (a method of the core class a subclass instance has is not left to the hook: respond_to? asks it only for the others)
+       * the program's respond_to_missing?(name as a Symbol, include_all) answers (respond_all: respond_to?'s second
        * argument, false without one) */
       const MDef *d = find_chain(from, "respond_to_missing?", &where, &buf);
       MV local[3], r = nil_value(), nil = nil_value();
@@ -23353,8 +23597,81 @@ static int data_builtin_name(const char *name) {
   return 0;
 }
 
+/* `super` in a method of a program's subclass of String, which reaches String's builtin of the name (mrbbc_super_builtin): the
+ * builtin runs on a plain String of the bytes (which has no method of the program's subclass to be called instead), and a
+ * method that changes the receiver (<<, concat, a name with !, replace, ...) copies the result back into the instance. The
+ * arguments are argv[1..argc] (the keywords after them when kw is 1). The builtins are the runtime's by-name tables of one
+ * and no argument, the operators, [] and the appends. */
+static void str_super(MV *dst, MV *argv, long argc, long kw, const char *name) {
+  MV r[4];
+  MrbbcGCFrame frame;
+  size_t nl = strlen(name);
+  int mut = name[nl - 1] == '!' || strcmp(name, "replace") == 0 || strcmp(name, "clear") == 0 || strcmp(name, "insert") == 0 ||
+            strcmp(name, "prepend") == 0 || strcmp(name, "[]=") == 0 || strcmp(name, "force_encoding") == 0;
+  if (strcmp(name, "initialize") == 0) {
+    str_builtin_init(&argv[0], argc, kw);
+    rc_fput(dst, nil_value());
+    return;
+  }
+  if (kw != 0) mrbbc_raise("NotImplementedError", "super of a String method with keyword arguments is not lowered yet");
+  if (strcmp(name, "<<") == 0 || strcmp(name, "concat") == 0) {
+    long i;
+    if (strcmp(name, "<<") == 0 && argc != 1) {
+      char msg[128];
+      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1)", argc);
+      mrbbc_raise("ArgumentError", msg);
+    }
+    mrbbc_gc_enter(&frame, r, 2);
+    rc_fput(&r[0], argv[0]);
+    for (i = 1; i <= argc; i++) {
+      rc_fput(&r[1], argv[i]);
+      mrbbc_append(&r[1], &r[0], &argv[i]);
+    }
+    rc_fput(dst, r[0]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  mrbbc_gc_enter(&frame, r, 4);
+  rc_fput(&r[0], argv[0]);
+  /* a plain String of the bytes (and the encoding) */
+  rc_fput(&r[1], new_str_enc(str_of(&r[0])->enc, str_of(&r[0])->p, str_of(&r[0])->len));
+  if (argc == 0) {
+    MV nm = sym_value(intern(name));
+    if (!mrbbc_send_zero_dyn(&r[2], &r[1], &nm)) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "super of String#%s is not lowered yet", name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+  } else if (strcmp(name, "[]") == 0 || strcmp(name, "slice") == 0) {
+    if (argc > 2) mrbbc_raise("ArgumentError", "wrong number of arguments (given 3, expected 1..2)");
+    mrbbc_acc_fn(&r[2], &r[1], &argv[1], argc, MRBBC_A_SLICE);
+  } else if (argc == 1) {
+    MV nm = sym_value(intern(name));
+    if (!mrbbc_send1_dyn(&r[2], &r[1], &nm, &argv[1])) {
+      char msg[160];
+      snprintf(msg, sizeof msg, "super of String#%s is not lowered yet", name);
+      mrbbc_raise("NotImplementedError", msg);
+    }
+  } else {
+    char msg[160];
+    snprintf(msg, sizeof msg, "super of String#%s is not lowered yet", name);
+    mrbbc_raise("NotImplementedError", msg);
+  }
+  if (mut) {
+    /* the receiver takes the changed bytes */
+    check_mutable(&r[0]);
+    mrbbc_str_resize(&r[0], str_of(&r[1])->len);
+    memcpy(str_of(&r[0])->p, str_of(&r[1])->p, (size_t)str_of(&r[1])->len);
+    str_of(&r[0])->enc = str_of(&r[1])->enc;
+    if (same_value(&r[2], &r[1])) rc_fput(&r[2], r[0]);
+  }
+  rc_fput(dst, r[2]);
+  mrbbc_gc_leave(&frame);
+}
+
 /* The value of a SUPER whose lookup found no program method (-1): nil for the builtin initialize, else the builtin of a Data
  * or a Struct the lookup chose (super_builtin_name) on self (argv[0]) and the arguments */
+static const MV *super_block_given; /* the block of the super that mrbbc_super_builtin_blk runs, while it runs */
 void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   const char *name = super_builtin_name;
   super_builtin_name = NULL;
@@ -23385,7 +23702,29 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
     char held[256];
     no_method(tag_of(&argv[1]) == MRBBC_SYM ? sym_of(&argv[1]) : name_cstr(&argv[1], held, sizeof held), &argv[0]);
   }
+  if (tag_of(&argv[0]) == MRBBC_STR) {
+    str_super(dst, argv, argc, kw, name);
+    return;
+  }
+  if (strcmp(name, "append_features") == 0 && tag_of(&argv[0]) == MRBBC_CLS) {
+    /* the inclusion itself: the module argv[0] into the class argv[1] */
+    const MV *base = &argv[1];
+    if (tag_of(base) != MRBBC_CLS) mrbbc_raise("TypeError", "wrong argument type (expected Class)");
+    check_mutable(base);
+    include_native(cls_of(base), cls_of(&argv[0]));
+    rc_fput(dst, argv[0]);
+    return;
+  }
   if (strcmp(name, "initialize") == 0 && tag_of(&argv[0]) == MRBBC_HASH) {
+    if (super_block_given != NULL && tag_of(super_block_given) == MRBBC_BLK) {
+      /* Hash.new { |h, k| ... }: the block is the default proc */
+      if (argc + (kw == 1) != 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 1, expected 0)");
+      check_mutable(&argv[0]);
+      rc_set_item(&hash_of(&argv[0])->dflt, *super_block_given);
+      hash_of(&argv[0])->fl.has_dflt = 0;
+      rc_fput(dst, nil_value());
+      return;
+    }
     hash_init(&argv[0], &argv[1], argc, kw);
     rc_fput(dst, nil_value());
     return;
@@ -23450,8 +23789,8 @@ static int hash_class_aref(MV *dst, const MV *cls, const MV *args, long nargs) {
   char msg[160];
   if (tag_of(cls) != MRBBC_CLS || (cls_of(cls) != builtin_cls(BC_HASH) && !hash_subclass(cls_of(cls)))) return 0;
   mrbbc_gc_enter(&frame, r, 4);
-  mrbbc_hash_new(&r[0], 0);
-  if (cls_of(cls) != builtin_cls(BC_HASH)) hash_of(&r[0])->cls = cls_of(cls);
+  if (cls_of(cls) != builtin_cls(BC_HASH)) rc_fput(&r[0], hash_sub_value(cls_of(cls), 0));
+  else mrbbc_hash_new(&r[0], 0);
   if (nargs == 1 && tag_of(&args[0]) == MRBBC_HASH) {
     rc_fput(&r[1], args[0]);
     for (i = 0; i < hash_of(&r[1])->len; i++) {
@@ -23785,10 +24124,13 @@ void mrbbc_hash_merge_blk(MV *dst, const MV *recv, const MV *other, const MV *bl
   if (bang) {
     rc_push_item(&roots[2], roots[0]);
   } else {
-    mrbbc_hash_new(&roots[2], hash_of(&roots[0])->len);
+    if (hash_of(&roots[0])->cls != NULL && HDR(hash_of(&roots[0]))->multi == MULTI_SUBCLASS)
+      rc_fput(&roots[2], hash_sub_value(hash_of(&roots[0])->cls, hash_of(&roots[0])->len));
+    else mrbbc_hash_new(&roots[2], hash_of(&roots[0])->len);
     rc_set_item(&hash_of(&roots[2])->dflt, hash_of(&roots[0])->dflt);
     hash_of(&roots[2])->fl.has_dflt = hash_of(&roots[0])->fl.has_dflt;
     hash_of(&roots[2])->cls = hash_of(&roots[0])->cls;
+    copy_ivars(&roots[2], &roots[0]);
     for (i = 0; i < hash_of(&roots[0])->len; i++) {
       rc_push_item(&roots[5], hash_of(&roots[0])->keys[i]);
       mrbbc_hash_set(&roots[2], &roots[5], &hash_of(&roots[0])->vals[i]);
@@ -23832,10 +24174,13 @@ void mrbbc_hash_merge(MV *dst, const MV *recv, const MV *other) {
   mrbbc_gc_enter(&frame, roots, 4);
   rc_fput(&roots[0], *recv);
   rc_fput(&roots[1], *other);
-  mrbbc_hash_new(&roots[2], hash_of(&roots[0])->len);
+  if (hash_of(&roots[0])->cls != NULL && HDR(hash_of(&roots[0]))->multi == MULTI_SUBCLASS)
+    rc_fput(&roots[2], hash_sub_value(hash_of(&roots[0])->cls, hash_of(&roots[0])->len));
+  else mrbbc_hash_new(&roots[2], hash_of(&roots[0])->len);
   rc_set_item(&hash_of(&roots[2])->dflt, hash_of(&roots[0])->dflt);
   hash_of(&roots[2])->fl.has_dflt = hash_of(&roots[0])->fl.has_dflt;
   hash_of(&roots[2])->cls = hash_of(&roots[0])->cls;  /* a subclass's merge is of the subclass, as dup's */
+  copy_ivars(&roots[2], &roots[0]);
   for (i = 0; i < hash_of(&roots[0])->len; i++) {
     rc_fput(&roots[3], hash_of(&roots[0])->keys[i]);
     mrbbc_hash_set(&roots[2], &roots[3], &hash_of(&roots[0])->vals[i]);
@@ -29045,6 +29390,7 @@ static void traverse(const void *p) {
       const MAry *a = p;
       long k;
       for (k = 0; k < a->len; k++) mark_value(&a->items[k]);
+      if (HDR(a)->multi == MULTI_SUBCLASS) mark_value(ary_ivslot(a)); /* (the holder of its instance variables) */
       break;
     }
     case GC_HASH: {
@@ -29062,6 +29408,7 @@ static void traverse(const void *p) {
         mark_value(&h->keys[k]);
         mark_value(&h->vals[k]);
       }
+      if (HDR(h)->multi == MULTI_SUBCLASS) mark_value(hash_ivslot(h)); /* (the holder of its instance variables) */
       break;
     }
     case GC_VEC: {
@@ -29183,6 +29530,7 @@ static void traverse(const void *p) {
     case GC_MATCH: mark_value(&((const MMatch *)p)->str); break;
     case GC_STR:
       if (str_is_view(p)) mark_obj(str_view_owner(p));
+      else if (((const MStr *)p)->sub) mark_value(&str_sub((const MStr *)p)->iv);
       break;
     default: break;  /* a string, a Regexp or a boxed integer: its bytes are all of it */
   }
@@ -30537,7 +30885,7 @@ static int new_plain(MClass *c) {
       c == builtin_cls(BC_REGEXP) || c == builtin_cls(BC_MATCH) || c == builtin_cls(BC_TIME) || c == builtin_cls(BC_FIBER) ||
       c == builtin_cls(BC_STRUCT) || c == builtin_cls(BC_DATA) || c == builtin_cls(BC_RANDOM))
     return 0;
-  if (hash_subclass(c) || ary_subclass(c) || exception_class(c)) return 0;
+  if (hash_subclass(c) || ary_subclass(c) || str_subclass(c) || exception_class(c)) return 0;
   return strcmp(c->name, "IO") != 0 && strcmp(c->name, "File") != 0 && strcmp(c->name, "Dir") != 0;
 }
 
@@ -30811,6 +31159,7 @@ int mrbbc_find_op(const MV *recv, const char *name, void *cell) {
   OpIC *ic = cell;
   const MObj *o;
   int id;
+  if (tag_of(recv) == MRBBC_STR && str_of(recv)->sub) return user_method(recv, name, 1); /* a String subclass's own operator */
   if (tag_of(recv) != MRBBC_OBJ) return -1;
   o = obj_of(recv);
   if (obj_ext(o) == NULL && obj_sdefs(o) == NULL && ic->ok && ic->cls == o->cls && ic->epoch == meth_epoch) {
@@ -32243,6 +32592,10 @@ uintptr_t mrbbc_obj_identity(const MV *v) {
 /* ---- accessors for the compatibility layer, milestone 2: instance variables and respond_to ---- */
 /* self's ivar i, the newest first (its symbol in *sym), or NULL */
 static MV *ivar_at(const MV *self, long i, long *sym) {
+  if (tag_of(self) == MRBBC_STR || tag_of(self) == MRBBC_HASH || tag_of(self) == MRBBC_ARY) {
+    const MV *h = ivholder(self, 0);
+    return h != NULL ? ivar_at(h, i, sym) : NULL;
+  }
   if (tag_of(self) == MRBBC_OBJ) {
     MObj *o = obj_of(self);
     IvarIt it = ivar_it(o);
@@ -32268,6 +32621,10 @@ long mrbbc_ivar_count(const MV *self) {
   long n = 0;
   const MIvar *v;
   if (tag_of(self) == MRBBC_OBJ) return obj_ivar_count(obj_of(self));
+  if (tag_of(self) == MRBBC_STR || tag_of(self) == MRBBC_HASH || tag_of(self) == MRBBC_ARY) {
+    const MV *h = ivholder(self, 0);
+    return h != NULL ? obj_ivar_count(obj_of(h)) : 0;
+  }
   if (tag_of(self) == MRBBC_CLS) for (v = cls_of(self)->ivars; v != NULL; v = v->next) n++;
   return n;
 }
@@ -34978,13 +35335,24 @@ static const char *cvar_name(const MV *name, char *buf, size_t size) {
 
 /* class_variables: the names (Symbols) of c's class variables, then (inherit) its superclasses', each once, in the order they
  * were set (the ivar lists hold the newest first) */
+static MClass **mro_of(MClass *c, long *n);
 static void const_names(MV *dst, MClass *c, int inherit) {
   MV roots[2];
   MrbbcGCFrame frame;
+  /* inherit: the class, then the modules it includes and its superclasses (and theirs), but not Object's constants (nor Kernel's)
+   * unless Object is the receiver: CRuby's Module#constants */
+  MClass **mro = NULL;
+  long nmro = 0, at = 0;
+  const int from_object = c == object_cls();
+  if (inherit && c != NULL) {
+    mro = mro_of(c, &nmro);
+    if (nmro > 0 && mro[0] == c) at = 1; /* (the class itself is the first) */
+  }
   mrbbc_gc_enter(&frame, roots, 2);
   rc_fput(&roots[0], new_ary_value(4));
-  for (; c != NULL; c = inherit ? c->super : NULL) {
+  for (; c != NULL; c = inherit ? (at < nmro ? mro[at++] : NULL) : NULL) {
     MConst *e;
+    if (inherit && !from_object && c == object_cls()) break;
     long start = ary_of(&roots[0])->len, i, j;
     for (e = c->consts; e != NULL; e = e->next) {
       int seen = 0;
@@ -35006,6 +35374,7 @@ static void const_names(MV *dst, MClass *c, int inherit) {
       rc_set_item(&ary_of(&roots[0])->items[j], t);
     }
   }
+  free(mro);
   rc_fput(dst, roots[0]);
   mrbbc_gc_leave(&frame);
 }
@@ -36292,6 +36661,13 @@ static void eval_record(const char *file, const char *kind, const MClass *c, con
 void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src) {
   char msg[200];
   const int is_instance = strcmp(name, "instance_eval") == 0;
+  MV owner;
+  /* class_eval and module_eval of the singleton class of a class (`class << self; delegate :x, to: :y; end`): the string defines
+   * the class's singleton methods, as the class's instance_eval of it does (its unit) */
+  if (!is_instance && strcmp(name, "eval") != 0 && tag_of(recv) == MRBBC_OBJ && scl_owner(recv, &owner) && tag_of(&owner) == MRBBC_CLS) {
+    mrbbc_eval_string(dst, &owner, "instance_eval", src);
+    return;
+  }
   if (!is_instance && strcmp(name, "eval") != 0 && tag_of(recv) != MRBBC_CLS) no_method(name, recv);
   if (tag_of(src) != MRBBC_STR) {
     snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(src));
@@ -40502,4 +40878,10 @@ static int rat_send0(MV *dst, const MV *recv, int m) {
     default:
       return 0;
   }
+}
+
+void mrbbc_super_builtin_blk(MV *dst, MV *argv, long argc, long kw, const MV *blk) {
+  super_block_given = blk;
+  mrbbc_super_builtin(dst, argv, argc, kw);
+  super_block_given = NULL;
 }

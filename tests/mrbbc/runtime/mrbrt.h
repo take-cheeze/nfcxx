@@ -1451,6 +1451,8 @@ void mrbbc_data_member(const MV *cls, const char *name, long get_id);
 void mrbbc_data_members(MV *dst, const MV *recv);
 void mrbbc_data_with(MV *dst, MV *argv, long argc, long kw);
 void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw);
+/* the same of a super that is given a block (`super() { |h, k| ... }` of a Hash subclass's initialize: its default proc) */
+void mrbbc_super_builtin_blk(MV *dst, MV *argv, long argc, long kw, const MV *blk);
 /* recv.eql?(other) of a receiver with no program eql?: the equality of Hash keys */
 void mrbbc_eql(MV *dst, const MV *recv, const MV *other);
 /* The argument vector of a send-family splat with keyword arguments: self, ary's elements after the first (the name, written

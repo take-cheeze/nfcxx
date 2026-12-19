@@ -91,6 +91,19 @@ Dir.mktmpdir('mrbbc-gem-sources') do |dir|
   _o, e3, status3 = Open3.capture3(RbConfig.ruby, tool, bad, '--gem-home', home)
   check.call(!status3.success? && e3.include?('boot failed'), 'a failing entry is reported')
 
+  # a file whose LAST statements are requires (ActiveRecord's errors.rb ends with `require "active_record/associations/errors"`,
+  # which reopens what errors.rb defines): the required file comes after it, not before ($LOADED_FEATURES' order)
+  tail_lib = File.join(dir, 'taillib')
+  FileUtils.mkdir_p(tail_lib)
+  File.write(File.join(tail_lib, 'main.rb'), "module Main; BASE = 1; end\n\nrequire_relative 'tail'\n# the end\n")
+  File.write(File.join(tail_lib, 'tail.rb'), "module Main; EXT = BASE + 1; end\n")
+  tail_entry = File.join(dir, 'tail_boot.rb')
+  File.write(tail_entry, "require_relative 'taillib/main'\nputs Main::EXT\n")
+  tail_out, tail_err, tail_st = Open3.capture3(RbConfig.ruby, tool, tail_entry, '--no-prelude')
+  check.call(tail_st.success?, "a tail require: the tool failed: #{tail_err}")
+  tail_list = tail_out.lines(chomp: true).map { |p| File.basename(p) }
+  check.call(tail_list == %w[main.rb tail.rb tail_boot.rb], "a trailing require is listed after its requirer: #{tail_list.inspect}")
+
   # files loaded through a Dir[] glob are in the list, in $LOADED_FEATURES order, and --report names the order hazard of a
   # circular require_relative (the file required from inside the other one finishes first, so it is listed before it)
   glob_lib = File.join(dir, 'globlib')

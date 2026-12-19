@@ -274,6 +274,10 @@ typedef struct MStr {
   size_t cap;
   char *p;
   unsigned char enc;  /* MRBBC_ENC_*: the encoding tag (0, UTF-8, for every string a constructor makes) */
+  /* 1: an instance of a program's subclass of String (str_sub_new): it keeps its bytes in a buffer of its own, and the
+   * class and the holder of its instance variables (StrSub) are in the inline buffer's place. 0 for every other String
+   * (the byte is in the padding after enc, which a static String of the lowering leaves zero). */
+  unsigned char sub;
   /* str_ascii_only's cache: the length at which every byte was seen to be ASCII, 0 when unknown. check_mutable clears it
    * (every mutation of a String passes there first), and a length that differs makes it stale, so String#[i, n] on a long
    * ASCII text (a tokenizer's loop) scans the text once rather than once per call. */

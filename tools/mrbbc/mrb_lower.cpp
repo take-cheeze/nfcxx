@@ -20231,8 +20231,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         const std::string neg = c.fresh();
         c.line("(let " + neg + " bool (lt.s int " + id + " (const int 0)))");
         // -1: the builtin initialize (nil), or a builtin of a Data or Struct the lookup chose (mrbbc_super_builtin runs it)
-        c.line("(if " + neg + " (then (eval (call void &\"mrbbc_super_builtin\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc +
-               " " + ca.kw + "))))");
+        c.line("(if " + neg + " (then (eval (call void &\"mrbbc_super_builtin_blk\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc +
+               " " + ca.kw + " " + c.reg(blk) + "))))");
         emit_block_site(c, c.reg(x[0]), in.pc + in.len);
         break;
       }
@@ -21689,8 +21689,31 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           // h(&b): the block parameter is passed on; the method's block (%2) is copied into the block register it names
           c.line("(copy " + vsize() + " " + c.reg(block_reg(x[0], n, k)) + " %2)");
         }
-        if (send_family(name, mode) && sh.defined.count(name) == 0) {
+        if (send_family(name, mode)) {
+          // send, __send__ and public_send of a receiver that has no method of the name (a class, an object of a class that
+          // does not define it) are the builtin when the program defines the name for other classes (concurrent-ruby's Agent#send):
+          // the receiver's lookup comes first, and the family answers when it finds none
+          bool open = false;
+          if (sh.defined.count(name) != 0 && !g_module_mode) {
+            const CallArgs ca = emit_call_args(c, "sfargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, k);
+            const std::string id = c.fresh(), missing = c.fresh();
+            const std::string blk = in.op == mrb::OP_SENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "sfnil" + std::to_string(in.pc));
+            if (g_no_ic) {
+              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(x[0]) + " " + sym_ns_arg(sh, name) +
+                     " " + ca.argc + " " + ca.kw + "))");
+            } else {
+              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 1) " + c.reg(x[0]) + " " +
+                     sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + " " + send_ic(sh) + "))");
+            }
+            emit_method_branches(c, sh, name, id, c.reg(x[0]), ca.argv, blk, ca.argc, ca.kw);
+            if (in.op == mrb::OP_SENDB) emit_block_site(c, c.reg(x[0]), in.pc + in.len);
+            else emit_unwind_check(c);
+            c.line("(let " + missing + " bool (lt.s int " + id + " (const int 0)))");
+            c.line("(if " + missing + " (then");
+            open = true;
+          }
           lower_send_family(c, sh, in, irep, insns, idx, mode, name, x[0], n, k, in.op == mrb::OP_SENDB);
+          if (open) c.line("))");
         } else {
           const bool closed = in.op == mrb::OP_SENDB && name == "new" && (n == 0 || n == 1) && k == 0 &&
                               send_block_closed(irep, insns, idx, block_reg(x[0], n, k));

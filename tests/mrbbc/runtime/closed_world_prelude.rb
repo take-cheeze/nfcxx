@@ -84,3 +84,65 @@ module ObjectSpace
     def inspect = "#<#{self.class}:0x0 size=#{size}>"
   end
 end
+
+# psych.so's classes (the C part of Psych, over libyaml): psych's Ruby files name them at load (Psych::Parser::ANY in
+# nodes/stream.rb, `class Emitter < Psych::Handler`, the visitors' bases) and psych.rb reads LIBYAML_VERSION. Nothing at load
+# parses or dumps a document, so the classes exist and the entry points that need libyaml raise NotImplementedError (the
+# closed world has no libyaml; a program that loads YAML needs the extension linked: docs/notes/discourse-closed-world-audit.md).
+module Psych
+  LIBYAML_VERSION = "0.2.5"
+
+  def self.libyaml_version = [0, 2, 5]
+
+  class Handler
+  end
+
+  class Parser
+    ANY = 0
+    UTF8 = 1
+    UTF16LE = 2
+    UTF16BE = 3
+
+    def _native_parse(_handler, _yaml, _path)
+      raise NotImplementedError, "Psych::Parser#parse needs libyaml, which the closed world does not link"
+    end
+
+    def mark = raise(NotImplementedError, "Psych::Parser#mark needs libyaml")
+  end
+
+  class Emitter < Handler
+    def initialize(_io, _options = nil)
+      raise NotImplementedError, "Psych::Emitter needs libyaml, which the closed world does not link"
+    end
+  end
+
+  class ClassLoader
+    private
+
+    # the C part's path2class: the class or module the path names
+    def path2class(path)
+      path.to_s.split("::").inject(Object) { |scope, name| scope.const_get(name) }
+    end
+  end
+
+  module Visitors
+    class Visitor
+    end
+
+    class ToRuby < Visitor
+      private
+
+      def build_exception(klass, message)
+        klass.allocate.tap { |e| e.send(:initialize, message) }
+      end
+    end
+
+    class YAMLTree < Visitor
+      private
+
+      def private_iv_get(target, prop)
+        target.instance_variable_get(:"@#{prop}")
+      end
+    end
+  end
+end

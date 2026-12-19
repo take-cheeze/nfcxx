@@ -146,7 +146,54 @@ module MrbbcGemSources
       end
     end
     kept << entry
-    [kept, left]
+    [hoist_tail_requires(kept), left]
+  end
+
+  # The files a file requires LAST, after all of its other top-level code (a trailing `require "x"` or `require_relative "x"`
+  # of a string literal, in the statements after the last that is not a require): ActiveRecord's errors.rb ends with
+  # `require "active_record/associations/errors"`, which reopens what errors.rb defined above it. $LOADED_FEATURES lists a
+  # required file before its requirer, so a closed program, which runs the files in list order, would run the required
+  # one first. Each is a path in `kept` (a `require` names it by a suffix of the path under a load directory).
+  def self.tail_requires(path, kept)
+    require 'prism'
+    body = Prism.parse_file(path).value.statements
+    return [] if body.nil?
+    names = []
+    body.body.reverse_each do |stmt|
+      break unless stmt.is_a?(Prism::CallNode) && stmt.receiver.nil? && %i[require require_relative].include?(stmt.name) &&
+                   stmt.arguments&.arguments&.size == 1 && stmt.arguments.arguments.first.is_a?(Prism::StringNode)
+      name = stmt.arguments.arguments.first.unescaped
+      names.unshift([stmt.name, name.end_with?('.rb') ? name : "#{name}.rb"])
+    end
+    return [] if names.size == body.body.size # (only requires: nothing of the file's own comes first)
+    names.filter_map do |kind, name|
+      if kind == :require_relative
+        full = File.expand_path(name, File.dirname(path))
+        full if kept.include?(full)
+      else
+        kept.find { |k| k.end_with?("/#{name}") }
+      end
+    end
+  rescue StandardError, LoadError
+    [] # (a file that does not parse is not CRuby's)
+  end
+
+  # `kept` with each file's trailing requires moved to just after it (see tail_requires): the order a closed program needs
+  # when the requirer's own code comes first. The trailing require is the last thing the requirer did before it finished, so
+  # the file it loaded is the one listed right before it: only that one moves (a trailing require of a file CRuby had
+  # loaded before is a no-op there, and its file is elsewhere in the list, so it stays).
+  def self.hoist_tail_requires(kept)
+    order = kept.dup
+    kept.each do |path|
+      next unless File.file?(path) && path != PRELUDE
+      deps = tail_requires(path, order).reject { |d| d == path }
+      deps.reverse_each do |dep|
+        at = order.index(path)
+        break unless order.index(dep) == at - 1
+        order[at - 1], order[at] = order[at], order[at - 1]
+      end
+    end
+    order
   end
 
   # The `require_relative 'x'` calls a file makes while it loads (at its top level, and in the bodies of its classes and
