@@ -5322,6 +5322,13 @@ static MClass *scope_find(const char *scope, size_t n) {
   m = &scope_memo[(((uintptr_t)scope >> 2) + n * 7) & (SCOPE_MEMO - 1)];
   if (m->path != scope || m->n != n) {
     m->cls = find_joined(scope, n, NULL, 0);
+    /* a reopened core class (`class String; LIMIT = 3; def m; LIMIT; end; end`) is not in the registry */
+    if (m->cls == NULL && n < 32) {
+      char core_buf[32];
+      memcpy(core_buf, scope, n);
+      core_buf[n] = '\0';
+      m->cls = core_class(core_buf);
+    }
     m->path = scope;
     m->n = n;
   }
