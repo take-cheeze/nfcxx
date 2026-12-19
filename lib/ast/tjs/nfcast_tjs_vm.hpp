@@ -51,8 +51,18 @@ struct Value {
   }
 };
 
+struct ClassDef {
+  std::string name;
+  std::string base;
+  std::map<std::string, Node*> methods;   // method name -> function node
+  std::map<std::string, Node*> getters;   // property name -> getter function
+  std::map<std::string, Node*> setters;   // property name -> setter function
+  std::vector<std::string> fields;
+};
+
+
 struct Obj {
-  enum Kind { OK_ARRAY, OK_HASH, OK_FUNC };
+  enum Kind { OK_ARRAY, OK_HASH, OK_FUNC, OK_REF };
   Kind kind = OK_ARRAY;
   std::vector<Value> arr;
   // ordered map (string keys)
@@ -67,6 +77,9 @@ struct Obj {
   std::string name;
   std::string method_name; // for Dictionary methods
   Value bound_receiver;     // set by incontextof
+  Value this_obj;           // for method binding
+  std::string class_name;   // for instances
+  std::shared_ptr<ClassDef> class_def; // for class objects
   Value get(const std::string& key) const {
     for (auto& kv : entries) if (kv.first == key) return kv.second;
     return Value::nil();
@@ -88,6 +101,7 @@ struct Obj {
 // ---- scope ---------------------------------------------------------------
 struct Scope : public std::enable_shared_from_this<Scope> {
   std::shared_ptr<Scope> parent;
+  Value this_obj; // current `this` binding
   std::map<std::string, Value> vars;
   Scope(std::shared_ptr<Scope> p = nullptr) : parent(p) {}
   bool has(const std::string& name) const {
@@ -112,6 +126,7 @@ struct Scope : public std::enable_shared_from_this<Scope> {
 // ---- VM ------------------------------------------------------------------
 struct VM {
   std::shared_ptr<Scope> global;
+  std::map<std::string, std::shared_ptr<ClassDef>> classes;
   std::vector<Value> stack;
   std::vector<std::shared_ptr<Scope>> scope_stack; // for function calls
   std::shared_ptr<Scope> current_scope;

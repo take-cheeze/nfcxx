@@ -12,7 +12,7 @@ static const char* KEYWORDS[] = {
   "var","if","else","while","do","for","in","of","return","function","new",
   "break","continue","switch","case","default","throw","try","catch","finally",
   "typeof","instanceof","delete","void","this","true","false","null","undefined",
-  "const","let","class","extends","property","incontextof",
+  "const","let","class","extends","property","incontextof","super",
 };
 static const int NKEYWORDS = sizeof(KEYWORDS)/sizeof(KEYWORDS[0]);
 
@@ -49,6 +49,7 @@ void TjsLexer::run() {
     else if (c == ' ' || c == '\t') { pos++; }
     else if (c == '/' && peek(1) == '/') { scan_comment(); }
     else if (c == '/' && peek(1) == '*') { scan_comment(); }
+    else if (c == '/' && regex_context() && regex_closing_on_line()) { scan_regex(); }
     else if (c == '"' || c == '\'') { scan_string(c); }
     else if (std::isalpha((unsigned char)c) || c == '_' || c == '$') { scan_ident(); }
     else if (std::isdigit((unsigned char)c) || (c == '.' && pos+1 < src.size() && std::isdigit((unsigned char)src[pos+1]))) { scan_number(); }
@@ -233,6 +234,71 @@ void TjsLexer::scan_operator_or_unknown() {
   tok.value = std::string(1, cur());
   tok.line = start_line;
   pos++;
+  tokens.push_back(tok);
+}
+
+bool TjsLexer::regex_context() const {
+  if (tokens.empty()) return true;
+  const Token& t = tokens.back();
+  if (t.kind == TK_NUMBER || t.kind == TK_STRING || t.kind == TK_REGEX || t.kind == TK_IDENT) return false;
+  if (t.kind == TK_KEYWORD) {
+    if (t.value == "true" || t.value == "false" || t.value == "null" ||
+        t.value == "undefined" || t.value == "this" || t.value == "void")
+      return false;
+    return true;
+  }
+  if (t.kind == TK_OP) {
+    if (t.value == ")" || t.value == "]" || t.value == "}" || t.value == "++" || t.value == "--")
+      return false;
+    return true;
+  }
+  return true;
+}
+
+bool TjsLexer::regex_closing_on_line() const {
+  std::size_t i = pos + 1;
+  bool in_class = false;
+  while (i < src.size()) {
+    char ch = src[i];
+    if (ch == '\n') break;
+    if (ch == '\\') { i += 2; continue; }
+    if (ch == '[') in_class = true;
+    else if (ch == ']') in_class = false;
+    else if (ch == '/' && !in_class) return true;
+    i++;
+  }
+  return false;
+}
+
+void TjsLexer::scan_regex() {
+  int start_line = line;
+  pos++; // consume opening /
+  std::string buf;
+  bool in_class = false;
+  while (!eof()) {
+    char ch = cur();
+    if (ch == '\n') break;
+    if (ch == '\\') {
+      buf.push_back(ch);
+      pos++;
+      if (!eof()) { buf.push_back(cur()); pos++; }
+      continue;
+    }
+    if (ch == '[') { in_class = true; buf.push_back(ch); pos++; }
+    else if (ch == ']') { in_class = false; buf.push_back(ch); pos++; }
+    else if (ch == '/' && !in_class) { pos++; break; }
+    else { buf.push_back(ch); pos++; }
+  }
+  std::string flags;
+  while (!eof() && std::isalpha((unsigned char)cur())) {
+    flags.push_back(cur());
+    pos++;
+  }
+  Token tok;
+  tok.kind = TK_REGEX;
+  tok.value = buf;
+  tok.flags = flags;
+  tok.line = start_line;
   tokens.push_back(tok);
 }
 
