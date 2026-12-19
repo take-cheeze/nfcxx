@@ -8,3 +8,5 @@ The AnTT project of nfcxx, beside `lean/`: see `docs/notes/antt.md`.
 
 - `src/Poly.antt`: the verified validator for reordered instances (`lean/NfcxxIR/Poly.lean`), `valid_sound` proved.
 - `src/PolyExample.antt`: worked cases computed by `refl`.
+- `src/NatEq.antt`: equality of unary naturals with its soundness, for the traces.
+- `../scripts/uopgen/antt_trace.rb`: an instance trace of uopgen as an AnTT module whose `refl` proves `valid`'s verdict on it.

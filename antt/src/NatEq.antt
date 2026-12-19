@@ -1,0 +1,18 @@
+-- Equality of unary naturals as a Boolean, with its soundness: the locations and instance ids of the traces that
+-- scripts/uopgen/antt_trace.rb writes (docs/notes/antt.md) are numbers, and `Poly` wants a sound test on them.
+from std.Bool use Bool, true, false, false≢true
+from std.Nat use ℕ, zero, suc
+from std.Path use refl, ap, ◌≡◌
+
+unfoldable pub eqN : ℕ → ℕ → Bool
+eqN zero zero = true
+eqN zero (suc m) = false
+eqN (suc n) zero = false
+eqN (suc n) (suc m) = eqN n m
+
+pub eqN_sound : (a b : ℕ) → eqN a b ≡ true → a ≡ b
+unfolding eqN
+eqN_sound zero zero h = refl
+eqN_sound zero (suc m) h = absurd (false≢true h)
+eqN_sound (suc n) zero h = absurd (false≢true h)
+eqN_sound (suc n) (suc m) h = ap {B = ℕ} suc (eqN_sound n m h)

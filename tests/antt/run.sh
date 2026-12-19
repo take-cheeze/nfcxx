@@ -42,4 +42,29 @@ if (cd "$tmp/bad" && ANTT_CACHE_DIR=$tmp/cache-bad "$antt" check src > "$tmp/bad
 else
   echo "ok: a wrong proof (a swapped pair claimed valid) is refused"
 fi
+
+# 4. The proved validator on the real traces of uopgen (scripts/uopgen/antt_trace.rb): its verdict is stated and proved by
+# refl in a generated module, so `antt check` accepts the module only if `valid` gives that verdict. Where the Lean checker
+# is built (lean/: lake build nfcxx_ir), `nfcxx_ir poly` must give the same verdict on the same file.
+lean=$root/lean/.lake/build/bin/nfcxx_ir
+agree=0
+for case in ok:valid moved:invalid small:valid; do
+  kind=${case%%:*}; want=${case##*:}
+  ruby "$root/tests/antt/mktrace.rb" "$kind" "$tmp/$kind.txt" || { echo "FAIL tests/antt: trace $kind"; fail=1; continue; }
+  rm -rf "$tmp/tr"; mkdir -p "$tmp/tr"
+  cp -r "$root/antt/src" "$tmp/tr/src"
+  sed "s#\"\.\./build/antt/lib\"#\"$root/build/antt/lib\"#" "$root/antt/antt-project.json" > "$tmp/tr/antt-project.json"
+  ruby "$root/scripts/uopgen/antt_trace.rb" --expect=$want "$tmp/$kind.txt" > "$tmp/tr/src/Trace.antt"
+  echo "mod Trace" >> "$tmp/tr/src/Lib.antt"
+  if (cd "$tmp/tr" && ANTT_CACHE_DIR=$tmp/cache-tr "$antt" check src > "$tmp/tr.log" 2>&1); then
+    echo "ok: antt: the trace '$kind' is $want"
+  else
+    echo "FAIL tests/antt: the trace '$kind' is not $want for AnTT's valid"; tail -5 "$tmp/tr.log"; fail=1
+  fi
+  if [ -x "$lean" ]; then
+    "$lean" poly "$tmp/$kind.txt" > /dev/null 2>&1 && got=valid || got=invalid
+    if [ "$got" = "$want" ]; then agree=$((agree + 1)); else echo "FAIL tests/antt: Lean says $got on '$kind', AnTT says $want"; fail=1; fi
+  fi
+done
+if [ -x "$lean" ]; then echo "ok: Lean and AnTT agree on $agree traces"; else echo "  (lean/.lake/build/bin/nfcxx_ir not built: the Lean side of the comparison is skipped)"; fi
 exit $fail
