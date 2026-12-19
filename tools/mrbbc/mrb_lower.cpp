@@ -9873,7 +9873,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   }
   // recv.call(args, **kw) of a block value or a Method (Proc#call with keyword arguments): mrbbc_call_kw runs a block (its
   // keyword parameters take them), or gives the number of the program method of a Method, called here with the keyword flag
-  if (name == "call" && k != 0 && !has_blk && !dispatch) {
+  // (recv[args, **kw] too, when it has an argument: a Proc's or a Method's [] is its call)
+  if ((name == "call" || (name == "[]" && n >= 1)) && k != 0 && !has_blk && !dispatch) {
     const CallArgs ca = emit_call_args(c, "ckargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
     const std::string id = c.fresh(), go = c.fresh();
     sh.param_shapes = true;
@@ -20757,7 +20758,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                 : kind == Kind::Block && sh.block_method.count(&irep) != 0 ? sh.block_method.at(&irep)
                                                                                            : nullptr;
         // Kernel#format and sprintf(fmt, *args) of a program that defines neither (or when owner_chain_clear lifts it, or runtime fallback)
-        if ((name == "format" || name == "sprintf") && k == 0 && n >= 1 && in.op != mrb::OP_SSENDB) {
+        if ((name == "format" || name == "sprintf") && k == 0 && in.op != mrb::OP_SSENDB) {
           const bool sd = !owner_chain_clear(sh, home, name) &&
                           self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
           const CallArgs ca = emit_call_args(c, "fargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
@@ -23187,7 +23188,10 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
     if (two) {
       exit_ok = b == &reg1   ? target == re
                 : b == &reg3 ? target == ens
-                             : (target == two_pcs.nomatch || target == ens || target == reg2.end);
+                             : (target == two_pcs.nomatch || target == ens || target == reg2.end ||
+                                // a `retry` in the rescue clause: the JMPUW back to the start of the body, where the body's region
+                                // is entered again (the ensure clause does not run)
+                                target == two_pcs.rb);
     }
     return exit_ok || pend_targets.count(target) != 0;
   };
@@ -24174,7 +24178,12 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
   auto emit_dispatch_base = [&](Region *r) {
     Ctx &dc = r->parent != nullptr ? *r->parent->ctx : oc;
     terminate(r->parent);
-    auto go = [&](std::size_t pc) { return host != nullptr ? host_go(pc) : lbl(pc); };
+    auto go = [&](std::size_t pc) {
+      if (host != nullptr) return host_go(pc);
+      // a retry (base_exit_ok): the body's first pc is the entry of its region, before the protect call
+      if (two && pc == two_pcs.rb && r == &reg2) return std::string("\"p") + std::to_string(pc) + "\"";
+      return lbl(pc);
+    };
     dc.body << "  (label " << r->dispatch << ")\n";
     const std::string sp = dc.fresh(), st = dc.fresh(), back = dc.fresh(), fell = dc.fresh();
     dc.line("(let " + sp + " (ptr unsigned_char) (offset $\"rdata\" 0))");

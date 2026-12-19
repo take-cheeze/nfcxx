@@ -91,6 +91,29 @@ Dir.mktmpdir('mrbbc-gem-sources') do |dir|
   _o, e3, status3 = Open3.capture3(RbConfig.ruby, tool, bad, '--gem-home', home)
   check.call(!status3.success? && e3.include?('boot failed'), 'a failing entry is reported')
 
+  # files loaded through a Dir[] glob are in the list, in $LOADED_FEATURES order, and --report names the order hazard of a
+  # circular require_relative (the file required from inside the other one finishes first, so it is listed before it)
+  glob_lib = File.join(dir, 'globlib')
+  FileUtils.mkdir_p(File.join(glob_lib, 'parts'))
+  File.write(File.join(glob_lib, 'main.rb'), "module Main; end\nDir[File.expand_path('parts/*.rb', __dir__)].sort.each { |f| require f }\n")
+  File.write(File.join(glob_lib, 'parts', 'one.rb'), "module Main; ONE = 1; end\n")
+  File.write(File.join(glob_lib, 'parts', 'two.rb'), "module Main; TWO = ONE + 1; end\n")
+  File.write(File.join(glob_lib, 'circ_a.rb'), "require_relative 'circ_b'\nmodule Circ; A = 1; end\n")
+  File.write(File.join(glob_lib, 'circ_b.rb'), "module Circ; end\nrequire_relative 'circ_a'\nmodule Circ; B = 2; end\n")
+  File.write(File.join(glob_lib, 'late.rb'), "def late = 1\nrequire_relative 'circ_b' if false\nclass K; def m = (require_relative 'circ_a'); end\n")
+  glob_entry = File.join(dir, 'glob_boot.rb')
+  File.write(glob_entry, "require_relative 'globlib/main'\nrequire_relative 'globlib/circ_b'\nrequire_relative 'globlib/late'\n")
+  g_out, g_err, g_st = Open3.capture3(RbConfig.ruby, tool, glob_entry, '--report', '--no-prelude')
+  check.call(g_st.success?, "the glob boot failed: #{g_err}")
+  g_list = g_out.lines(chomp: true).map { |p| p.delete_prefix(dir + '/') }
+  check.call(g_list == %w[globlib/parts/one.rb globlib/parts/two.rb globlib/main.rb globlib/circ_a.rb globlib/circ_b.rb
+                          globlib/late.rb glob_boot.rb], "the glob-loaded files are listed in load order: #{g_list.inspect}")
+  hazards = g_err.lines.grep(/order hazard/)
+  check.call(hazards.size == 1 && hazards.first.include?('circ_a.rb require_relatives') && hazards.first.include?('circ_b.rb'),
+             "--report names the circular require_relative: #{g_err}")
+  _o2, g_err2, = Open3.capture3(RbConfig.ruby, tool, glob_entry, '--no-prelude')
+  check.call(g_err2.lines.grep(/order hazard/).empty?, 'the hazard is a --report line only')
+
   # the exclusion table, on paths
   require tool
   dirs = ['/opt/ruby/lib/ruby/3.3.0']

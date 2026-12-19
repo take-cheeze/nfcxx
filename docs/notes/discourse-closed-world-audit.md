@@ -502,12 +502,35 @@ program does not define and the `class <<` bodies were about 70 of them. What wa
   SETCONST, CLASS and MODULE are of the class's singleton class, its scope is "Const::<<"): `Time`'s `ZoneOffset` table of
   `time.rb` (`sclass_const_target`). `class << obj; end` with an empty body has no EXEC after the SCLASS.
 - **`$/`, `$-0`** read "\n" (frozen) until the program assigns them (`mrbbc_getglobal`); **a symbol with a NUL byte**
-  (Timeout's `:"\0__detached_thread__"`) is interned with the NUL as the two bytes C0 80 (so its `to_s` shows them;
-  `String#to_sym` of a String with a NUL byte still raises NotImplementedError) (`symbol_nul`).
+  (Timeout's `:"\0__detached_thread__"`) is interned with the NUL as the two bytes C0 80 (`symbol_nul`; `String#to_sym` does the same at run time, and a symbol's `to_s`,
+  `name`, `inspect` and `size` give the NUL back: see "Small gaps closed").
 - **Not done**: `to_enum(:m, key: v)` (keywords to an Enumerator: Pathname#find, `in_batches`) is still refused by `lower_send`
   (two sites): the runtime's Enumerator keeps the arguments as an Array and has no keyword flag for the call;
   `validates_length_of` is not defined because ActiveModel::Validations' `validations/*.rb` (a `Dir[...]` glob require) is not in
   `sources_ar.txt` (the boot did not load them), a source-list issue, not a lowering one: the call is now a NoMethodError at run time.
+  (The tool misses nothing: see "Small gaps closed", the last bullet.)
+
+### Small gaps closed
+
+- **`retry` in a rescue clause of a begin/rescue/ensure** (ActiveRecord's `with_raw_connection`): the rescue-inside-ensure
+  lowering (`rescue_ensure_shape`) lets the rescue region leave to the first pc of the body (`base_exit_ok`), and the dispatch of
+  the rescue region enters the body's region again (the label before its protect call); the ensure clause does not run on a
+  retry, as in CRuby. Also with an else clause, and a `retry` in a method body's rescue with an ensure (`retry_ensure`,
+  `retry_ensure_else`).
+- **`String#to_sym` / `intern` of a String with a NUL byte**: `mrbbc_intern` stores the NUL as C0 80, as the lowering does for a
+  symbol literal; `sym_string` (to_s, name, id2name, every String made of a symbol), `inspect` and `size` decode it, so the
+  symbol round-trips (`sym_nul`; the two `rterr/symbol_*_nul` refusals are gone).
+- **`Method#[]` with keyword arguments** (`m[1, k: 2]`) goes through `mrbbc_call_kw` like `call` and `.()`; `Method#call`,
+  `to_proc.call` and `UnboundMethod#bind(o).call` / `bind_call` with keywords already reached the program's `mrbbc_user_call_kw`
+  (`method_call_kw`). `Method#curry` is not covered.
+- **A bare `format` / `sprintf`** with no definition in the program is Kernel's: ArgumentError "too few arguments" (it was a
+  NoMethodError; `format_bare`).
+- **`scripts/mrbbc-gem-sources.rb`**: files a gem loads through a `Dir[...]` glob require are in `$LOADED_FEATURES`, so the tool
+  lists them whenever the entry triggers them; the missing `validations/*.rb` of the 678-file list came from a boot that never
+  loaded `ActiveModel::Validations` (no `ActiveRecord::Base`), not from the tool (ActiveRecord is not installed in this
+  container: checked with a fake gem that globs its parts in `tests/bc2cpp/mrbbc_gem_sources.rb`). The list keeps CRuby's finish
+  order exactly, and `--report` warns about an order hazard: a file listed before a file it `require_relative`s at its top level
+  (a circular require).
 
 ## ActiveRecord as a closed program: the boot
 

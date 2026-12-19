@@ -1,1 +1,0 @@
-symbols with a NUL byte are not lowered yet (NotImplementedError)

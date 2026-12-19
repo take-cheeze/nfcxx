@@ -1463,6 +1463,20 @@ static MV sym_string(const MV *v) {
 /* a binary symbol is a different key from the UTF-8 symbol of the same bytes: its hash differs too, as in CRuby */
 #define sym_code(v) (bytes_code(sym_of(v), strlen(sym_of(v))) ^ (sym_encoding(sym_index(v)) == MRBBC_ENC_BINARY ? 0x9e3779b97f4a7c15ULL : 0))
   const char *n = sym_of(v);
+  if (strstr(n, "\xC0\x80") != NULL) {
+    /* a NUL byte of the name is stored as the two bytes C0 80 (mrbbc_intern, and the lowering's symbol literals) */
+    char *d = malloc(strlen(n) + 1);
+    long len = 0;
+    MV r;
+    if (d == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    for (; *n != '\0'; n++) {
+      if ((unsigned char)n[0] == 0xC0 && (unsigned char)n[1] == 0x80) { d[len++] = '\0'; n++; }
+      else d[len++] = *n;
+    }
+    r = new_str_enc(sym_encoding(sym_index(v)), d, len);
+    free(d);
+    return r;
+  }
   return new_str_enc(sym_encoding(sym_index(v)), n, (long)strlen(n));
 }
 
@@ -8004,7 +8018,10 @@ RT_SHARED void inspect_value(Buf *b, const MV *v) {
       /* mruby's sym_inspect: the name with no quotes when it is a plain one, else the String#inspect of the name */
       buf_char(b, ':');
       if (symname_plain(sym_of(v))) buf_str(b, sym_of(v));
-      else inspect_bytes_hex(b, sym_of(v), (long)strlen(sym_of(v)), 0);
+      else if (strstr(sym_of(v), "\xC0\x80") != NULL) {
+        MV t = sym_string(v);  /* (a NUL byte of the name is stored as C0 80: the String has the NUL) */
+        inspect_bytes_hex(b, str_of(&t)->p, str_of(&t)->len, 0);
+      } else inspect_bytes_hex(b, sym_of(v), (long)strlen(sym_of(v)), 0);
       break;
     case MRBBC_CLS: buf_str(b, cls_of(v)->name); break;
     case MRBBC_FOREIGN: buf_str(b, "#<ForeignObject>"); break;
@@ -13310,7 +13327,10 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) == MRBBC_STR) r = int_value(str_of(recv)->len);
       else if (tag_of(recv) == MRBBC_ARY) r = int_value(ary_of(recv)->len);
       else if (tag_of(recv) == MRBBC_HASH) r = int_value(hash_of(recv)->len);
-      else if (tag_of(recv) == MRBBC_SYM) r = int_value((int64_t)strlen(sym_of(recv)));
+      else if (tag_of(recv) == MRBBC_SYM) {
+        MV t = sym_string(recv);
+        r = int_value(str_of(&t)->len);
+      }
       else if (m == MRBBC_M_SIZE && tag_of(recv) == MRBBC_INT) r = int_value(8);  /* sizeof(mrb_int) */
       else if (m == MRBBC_M_SIZE && stat_obj_p(recv)) stat_read(&r, recv, "size");  /* File::Stat#size */
       else no_method(m == MRBBC_M_SIZE ? "size" : "length", recv);
@@ -15691,8 +15711,6 @@ void mrbbc_intern(MV *dst, const MV *string) {
   if (tag_of(string) != MRBBC_STR)
     mrbbc_raise("NotImplementedError", "INTERN of a non-String is not lowered yet");
   str = str_of(string);
-  if (memchr(str->p, '\0', (size_t)str->len) != NULL)
-    mrbbc_raise("NotImplementedError", "symbols with a NUL byte are not lowered yet");
   /* CRuby's String#to_sym: a symbol in the String's encoding (a BINARY one for non-ASCII binary bytes), and EncodingError
    * for bytes that are not valid in it */
   if (str->enc != MRBBC_ENC_BINARY) {
@@ -15718,14 +15736,28 @@ void mrbbc_intern(MV *dst, const MV *string) {
     const char *z = str->p;
     int binary;
     long id;
-    if (str_borrowed(str)) {
+    int nul = memchr(str->p, '\0', (size_t)str->len) != NULL;
+    if (nul) {
+      /* a NUL byte of a symbol's name is the two bytes C0 80 (an overlong NUL, which no valid name holds): sym_string and
+       * the inspect of a Symbol give the NUL back, and the lowering's symbol literals are stored the same way */
+      long k, n = 0;
+      for (k = 0; k < str->len; k++) n += str->p[k] == '\0' ? 2 : 1;
+      copy = malloc((size_t)n + 1);
+      if (copy == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+      for (k = 0, n = 0; k < str->len; k++) {
+        if (str->p[k] == '\0') { copy[n++] = (char)0xC0; copy[n++] = (char)0x80; }
+        else copy[n++] = str->p[k];
+      }
+      copy[n] = '\0';
+      z = copy;
+    } else if (str_borrowed(str)) {
       copy = malloc((size_t)str->len + 1);
       if (copy == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
       memcpy(copy, str->p, (size_t)str->len);
       copy[str->len] = '\0';
       z = copy;
     }
-    binary = str->enc == MRBBC_ENC_BINARY && !name_ascii_only(z);
+    binary = str->enc == MRBBC_ENC_BINARY && !(nul ? str_ascii_only(str) : name_ascii_only(z));
     id = intern_lookup_enc(z, binary);
     if (id >= 0) {
       free(copy);

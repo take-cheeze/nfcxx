@@ -37,6 +37,13 @@
 # of CRuby only by the names above; the table stays this small on purpose: a file the program needs and the runtime does not
 # have is a refusal the closed-world report (mrbbc_lower --report-all) names, which is better than a silent drop.
 #
+# `--report` also warns about an ORDER HAZARD: a file listed before a file it `require_relative`s at its top level (or in a class
+# or module body; MrbbcGemSources.order_hazards). That is a circular require (the file CRuby required from inside the other
+# one finishes first, so the requirer lands first): a class it reopens or a constant it reads may not be defined yet in a
+# closed program, which compiles the list in this order. The list itself is never reordered.
+# Files loaded through a glob (`Dir[File.expand_path("validations/*.rb", __dir__)].each { |f| require f }`) are in the list
+# like any other: it is the delta of $LOADED_FEATURES, so what the entry triggers is there (the entry must trigger it).
+#
 # The order is $LOADED_FEATURES's: a file is added to it after it has loaded, so a required file comes before its requirer
 # (the order a closed program needs: definitions first). CRuby runs the code of a requirer before a require in the middle of
 # it; the list cannot say that, so a boot that depends on it (a statement before the `require` that the required file reads)
@@ -141,6 +148,50 @@ module MrbbcGemSources
     kept << entry
     [kept, left]
   end
+
+  # The `require_relative 'x'` calls a file makes while it loads (at its top level, and in the bodies of its classes and
+  # modules, which run as the file loads; not in a def, a block, a lambda or a condition): the paths they name, as .rb files.
+  def self.top_level_relatives(path)
+    require 'prism'
+    found = []
+    walk = lambda do |node|
+      case node
+      when Prism::ProgramNode, Prism::StatementsNode, Prism::BeginNode
+        node.compact_child_nodes.each { |c| walk.call(c) }
+      when Prism::ClassNode, Prism::ModuleNode
+        walk.call(node.body) if node.body
+      when Prism::CallNode
+        if node.receiver.nil? && node.name == :require_relative && node.arguments&.arguments&.size == 1 &&
+           node.arguments.arguments.first.is_a?(Prism::StringNode)
+          name = node.arguments.arguments.first.unescaped
+          found << File.expand_path(name.end_with?('.rb') ? name : "#{name}.rb", File.dirname(path))
+        end
+      end
+    end
+    walk.call(Prism.parse_file(path).value)
+    found
+  end
+
+  # The order hazards of a list: [file, dependency] pairs where a file comes BEFORE a file it `require_relative`s while it loads.
+  # CRuby finishes a required file before its requirer, so this only happens with a circular require (the file that was
+  # required from inside the other one finishes first): a class the file reopens or a constant it reads is not defined yet when
+  # a closed program compiles the list in this order.
+  def self.order_hazards(kept)
+    index = {}
+    kept.each_with_index { |p, i| index[p] = i }
+    hazards = []
+    kept.each_with_index do |path, i|
+      next unless File.file?(path)
+      begin
+        top_level_relatives(path).each do |dep|
+          hazards << [path, dep] if index.key?(dep) && index[dep] > i
+        end
+      rescue StandardError, LoadError
+        next # (a file that does not parse is not CRuby's: nothing to say)
+      end
+    end
+    hazards
+  end
 end
 
 if $PROGRAM_NAME == __FILE__
@@ -175,4 +226,10 @@ if $PROGRAM_NAME == __FILE__
   end
   warn "#{features.size} files loaded, #{kept.size - 1 - (prelude ? 1 : 0)} kept (and the entry#{prelude ? ' and the prelude' : ''}), #{left.size} left out"
   left.each { |path, why| warn "  left out #{path}: #{why}" } if report
+  if report
+    MrbbcGemSources.order_hazards(kept).each do |path, dep|
+      warn "  warning: order hazard: #{path} require_relatives #{dep} at its top level, but the list has #{dep} after it " \
+           '(a circular require: what the file reopens or reads of it may not be defined yet)'
+    end
+  end
 end
