@@ -55,8 +55,11 @@ Node* Parser::parse_statement() {
     if (w == "break") { int l = t.line; advance(); return mk(N_BREAK, l); }
     if (w == "continue") { int l = t.line; advance(); return mk(N_CONTINUE, l); }
     if (w == "switch") return parse_switch();
-    static const char* unsup[] = {"try","throw","class","const","let","catch","finally","with","debugger","enum","export","import","extends","property"};
-    for (int i = 0; i < 14; i++) if (w == unsup[i]) {
+    if (w == "class") return parse_class();
+    if (w == "try") return parse_try();
+    if (w == "throw") return parse_throw();
+    static const char* unsup[] = {"const","let","with","debugger","enum","export","import","extends","property"};
+    for (int i = 0; i < 9; i++) if (w == unsup[i]) {
       int l = t.line;
       diagnostics.push_back(std::string("residual: unsupported statement '") + w + "'");
       advance();
@@ -461,6 +464,7 @@ Node* Parser::parse_primary() {
       if (t.value == "false") { advance(); Node* n = mk(N_LITERAL, line); n->strval = "false"; return n; }
       if (t.value == "null" || t.value == "undefined" || t.value == "void") { advance(); Node* n = mk(N_LITERAL, line); n->strval = "void"; return n; }
       if (t.value == "this") { advance(); return mk(N_THIS, line); }
+      if (t.value == "super") { advance(); return mk(N_SUPER, line); }
       if (t.value == "function") return parse_function();
       if (t.value == "new") return parse_new();
       {
@@ -678,9 +682,69 @@ Node* Parser::parse_switch() {
   return n;
 }
 
+Node* Parser::parse_try() {
+  int line = cur().line;
+  advance(); // consume try
+  Node* try_body = parse_statement();
+  std::string catch_param = "";
+  Node* catch_body = nullptr;
+  Node* finally_body = nullptr;
+  if (at_kw("catch")) {
+    advance(); // consume catch
+    if (at_op("(")) {
+      advance();
+      if (cur().kind == TK_IDENT || cur().kind == TK_KEYWORD) { catch_param = cur().value; advance(); }
+      if (at_op(")")) advance();
+    }
+    catch_body = parse_statement();
+  }
+  if (at_kw("finally")) {
+    advance(); // consume finally
+    finally_body = parse_statement();
+  }
+  Node* n = mk(N_TRY, line);
+  if (try_body) n->a.push_back(try_body);
+  Node* cp = mk(N_BLOCK, line); cp->s = catch_param; // store param name in s
+  if (catch_body) cp->a.push_back(catch_body);
+  n->a.push_back(cp);
+  if (finally_body) n->a.push_back(finally_body);
+  return n;
+}
+
+Node* Parser::parse_throw() {
+  int line = cur().line;
+  advance(); // consume throw
+  Node* expr = nullptr;
+  if (!at_op(";") && !at_op("}") && !eof()) expr = parse_expression();
+  if (at_op(";")) advance();
+  Node* n = mk(N_THROW, line);
+  if (expr) n->a.push_back(expr);
+  return n;
+}
+
+Node* Parser::parse_class() {
+  int line = cur().line;
+  advance(); // consume class
+  std::string name = "";
+  if (cur().kind == TK_IDENT || cur().kind == TK_KEYWORD) { name = cur().value; advance(); }
+  std::string base = "";
+  if (at_kw("extends")) {
+    advance();
+    if (cur().kind == TK_IDENT || cur().kind == TK_KEYWORD) { base = cur().value; advance(); }
+  }
+  Node* body = nullptr;
+  if (at_op("{")) body = parse_block();
+  else diagnostics.push_back("error: expected '{' after class name");
+  Node* n = mk(N_CLASS, line);
+  n->s = name;
+  n->strval = base; // base class name
+  if (body) n->a.push_back(body);
+  return n;
+}
+
 void print_ast(Node* n, int indent) {
   if (!n) { printf("%*s<null>\n", indent, ""); return; }
-  const char* names[] = {"PROGRAM","BLOCK","VAR","EXPR_STMT","IF","WHILE","DO_WHILE","FOR","FOR_IN","FOR_OF","RETURN","BREAK","CONTINUE","FUNCTION","SWITCH","CASE","DEFAULT","LITERAL","REF","THIS","ARRAY","OBJECT","DICTIONARY","MEMBER","INDEX","CALL","OPT_CHAIN","NEW","BINOP","TERNARY","UNARY","POSTFIX","ASSIGN","REGEX","UNKNOWN_EXPR","SKIP_STMT","ERROR_STMT"};
+  const char* names[] = {"PROGRAM","BLOCK","VAR","EXPR_STMT","IF","WHILE","DO_WHILE","FOR","FOR_IN","FOR_OF","RETURN","BREAK","CONTINUE","FUNCTION","SWITCH","CASE","DEFAULT","TRY","CATCH","FINALLY","THROW","CLASS","LITERAL","REF","THIS","SUPER","ARRAY","OBJECT","DICTIONARY","MEMBER","INDEX","CALL","OPT_CHAIN","NEW","BINOP","TERNARY","UNARY","POSTFIX","ASSIGN","REGEX","UNKNOWN_EXPR","SKIP_STMT","ERROR_STMT"};
   printf("%*s%s", indent, "", names[n->k]);
   if (!n->s.empty()) printf(" %s", n->s.c_str());
   if (n->k == N_LITERAL && !n->strval.empty()) printf(" %s", n->strval.c_str());
