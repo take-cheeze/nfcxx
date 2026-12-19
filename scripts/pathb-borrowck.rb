@@ -831,6 +831,9 @@ class BorrowCallEffects
     taken = (alias_result || []) + into.map { |t| t[:source] }
     taken.each_with_index do |s, i|
       taken.drop(i + 1).each do |t|
+        # The same shared range named twice (std::minmax's two members are each either argument): two shared loans of one range coexist.
+        # Other overlaps stay refused (a result that may point at offset 0 or at offset 4 of one object).
+        next if s[:kind] == 'shared' && t[:kind] == 'shared' && !s[:owned] && !t[:owned] && s[:arg] == t[:arg] && s[:offset] == t[:offset] && s[:width] == t[:width]
         if s[:arg] == t[:arg] && s[:offset] < t[:offset] + t[:width] && t[:offset] < s[:offset] + s[:width]
           raise refused, 'returned alias sources overlap'
         end
@@ -4709,6 +4712,7 @@ class LocalLifetime
     implicit = @implicit_loans[x.object_id] || {}
     # (into K OFF SOURCE): the pointer at OFF of argument K's one place now points into the source. It is a store of
     # that pointer: into argument memory under a summary it is an escape, as a store there is (weak_store).
+    stored = {}
     summary[:into].each_with_index do |t, k|
       dest = resolved[t[:arg]]
       if dest[4]
@@ -4729,7 +4733,10 @@ class LocalLifetime
         raise BorrowRefused, 'store of unknown pointer provenance into argument memory' if values.include?('unknown')
         diagnostic('contract-escape', root) if pointer_transfer(values).any? { |q| !escape_ok?(root, off + t[:offset], q) }
       end
-      state[pointer_key(root, off + t[:offset], 8)] = values
+      # Several effects for one pointer (std::minmax's `first` may be either argument) say it may point into any of the sources: the union.
+      key = pointer_key(root, off + t[:offset], 8)
+      state[key] = stored[key] ? (state[key] + values).uniq : values
+      stored[key] = true
     end
     lcf_after_call(summary, resolved, state)
     return ['external'] if summary[:external] # a fresh allocation: no local storage reaches it
@@ -6594,6 +6601,26 @@ def system_effects_vector_element(layouts, name)
   nil
 end
 
+# Whether `std::vector<ELEM>::emplace_back` of NARGS arguments, the one at hand of the type POINTEE (a string literal when LITERAL), keeps no
+# local address in the new element. One argument: the element is a pointer (checked by `keep`), a type whose copy keeps none, or the
+# argument's own type (a std::unique_ptr moved in). Two or more: a std::pair of two members that are such types or pointers, built from
+# scalars, string literals and pointers (a pointer argument is bounded by `keep`: external or null) only (a std::string argument may be an
+# lvalue or an rvalue, which the name pattern cannot tell apart; a user type's constructor may keep the address of any reference argument).
+def system_effects_emplace_element?(layouts, elem, pointee, literal, nargs)
+  if nargs == 1
+    return true if literal
+    return true if bh(elem) == 'ptr' || system_effects_copyable(layouts, elem) || same_system_type?(elem, pointee)
+    # A std::unique_ptr built from a pointer (`keep`: external or null): the constructor takes the pointer's value.
+    kept = system_effects_struct(elem)
+    return kept && bh(pointee) == 'ptr' && system_effects_unique_ptr?(layouts, kept)
+  end
+  return false unless nargs == 2 && (literal || bh(pointee) == 'ptr' || (pointee.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(pointee)))
+  name = system_effects_struct(elem)
+  fields = name && name.start_with?('_ZSt4pairI') ? layouts[name] : nil
+  return false unless fields && fields.length == 2
+  fields.all? { |ty| bh(unconst(ty)) == 'ptr' || system_effects_copyable(layouts, unconst(ty)) }
+end
+
 # Whether copying a value of type `ty` keeps no local address: a scalar that is not a pointer, a std::string, or a plain struct.
 def system_effects_copyable(layouts, ty, depth = 0)
   return true if ty.is_a?(String) && BorrowLayouts::PRIMITIVES.key?(ty)
@@ -6834,6 +6861,14 @@ def system_effects_instance(templates, f, layouts = {})
         break nil unless bh(pointee) == 'struct' && pointee[1].is_a?(IRStr) && pointee[1].to_s.start_with?(kind)
       else
         next ['read', pointee] if mode == 'peek'
+        # std::vector::emplace_back builds the element from its arguments (ninth batch): the vector's element must be a type that keeps no
+        # local address whatever it is built from (a scalar, a std::string, a plain struct, or a pointer, which `keep` bounds), or the
+        # argument's own type; with two or more arguments, a std::pair of such members built from scalars, string literals and pointers.
+        if (mode == 'copy' || mode == 'move') && i != first && t[:infix].start_with?('E12emplace_back') && t[:prefix].end_with?('St6vectorI')
+          elem = first_pointee && bh(first_pointee) == 'struct' ? system_effects_vector_element(layouts, first_pointee[1].to_s) : nil
+          literal = bh(pointee) == 'array' && pointee.length == 3 && unconst(pointee[2]) == 'char'
+          break nil unless elem && system_effects_emplace_element?(layouts, elem, pointee, literal, params.length - first - 1)
+        end
         # A pointer element: the call keeps a copy of the pointer, which must be external or null (apply_call_effects).
         next ['keep', pointee] if (mode == 'copy' || mode == 'move') && i != first && bh(pointee) == 'ptr'
         # A character array (a string literal forwarded to the key or value's constructor: `m.emplace("k", 1)`): the library builds
