@@ -68,6 +68,7 @@ struct Node {
   std::string strval;       // string/regex literal
   std::string strval2;      // regex flags
   bool is_int = true;
+  bool is_str = false;  // true for string literals
   std::vector<Node*> a;     // children (meaning per kind)
   std::vector<Node*> body;  // statement list for blocks/switch
   std::vector<std::unique_ptr<Node>> pool;  // ownership (not used here; arena-style)

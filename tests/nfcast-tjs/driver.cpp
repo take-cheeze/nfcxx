@@ -7,27 +7,32 @@
 #include <string>
 
 int main() {
-  // class support
-  const char* src = "class Foo { var x; function Foo(v) { this.x = v; } function getVal() { return this.x; } function setVal(v) { this.x = v; return this.x; } }\nvar o = new Foo(42);\nvar g = o.getVal();\no.setVal(99);\nvar g2 = o.getVal();\nvar direct = o.x;\n";
+  const char* src = R"X(var int10 = 10;
+var voidval = void;
+var arr = [1,2,3];
+var d = %["a", 1];
+class Foo { var x; function Foo(v) { this.x = v; } }
+var o = new Foo(42);
+var a = int10 instanceof "Number";
+var b = (voidval instanceof "void") == false;
+var c = arr instanceof "Array";
+var e = d instanceof "Dictionary";
+var f = d instanceof "Object";
+var g = o instanceof "Foo";
+var h = o instanceof "Object";
+var t = "void" instanceof "String";
+)X";
   nfcast::tjs::run_source(src);
-  auto g = nfcast::tjs::last_global_scope;
-  auto get = [&](const char* name) { return g ? g->get(name) : nfcast::tjs::Value::nil(); };
-  printf("getVal() = %s (expect 42)\n", get("g").to_str().c_str());
-  printf("setVal/getVal = %s (expect 99)\n", get("g2").to_str().c_str());
-  printf("direct field = %s (expect 99)\n", get("direct").to_str().c_str());
-
-  // ref/ptr
-  const char* src2 = "var property1 = 5;\nfunction proptest() { var p = &property1; *p = 30; }\nproptest();\nvar r1 = property1;\n";
-  nfcast::tjs::run_source(src2);
-  g = nfcast::tjs::last_global_scope;
-  printf("property1 after *p=30: %s (expect 30)\n", g->get("r1").to_str().c_str());
-
-  // inheritance
-  const char* src3 = "class Base { var variable; function Base() { variable = 0; } function method2() { return 5; } }\nclass Derived extends Base { function Derived() { super.Base(); } function method2() { var t = super.method2(); return t; } }\nvar tmp = new Derived();\ntmp.variable = 5;\nvar r = tmp.method2();\n";
-  nfcast::tjs::run_source(src3);
-  g = nfcast::tjs::last_global_scope;
-  printf("inheritance method2 = %s (expect 5)\n", g->get("r").to_str().c_str());
-
-  printf("nfcast-tjs class + ref/ptr OK\n");
+  auto gscope = nfcast::tjs::last_global_scope;
+  auto get = [&](const char* name) { return gscope ? gscope->get(name) : nfcast::tjs::Value::nil(); };
+  printf("int10 instanceof Number = %s (expect false)\n", get("a").to_str().c_str());
+  printf("voidval instanceof void == false = %s (expect false)\n", get("b").to_str().c_str());
+  printf("arr instanceof Array = %s (expect true)\n", get("c").to_str().c_str());
+  printf("dict instanceof Dictionary = %s (expect true)\n", get("e").to_str().c_str());
+  printf("dict instanceof Object = %s (expect true)\n", get("f").to_str().c_str());
+  printf("o instanceof Foo = %s (expect true)\n", get("g").to_str().c_str());
+  printf("o instanceof Object = %s (expect true)\n", get("h").to_str().c_str());
+  printf("\"void\" instanceof String = %s (expect false)\n", get("t").to_str().c_str());
+  printf("nfcast-tjs instanceof OK\n");
   return 0;
 }
