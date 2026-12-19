@@ -1,1 +1,1 @@
-- mrbbc: with `--sym-ids`, a def table row is 3 bytes (name index, flags and arity index) instead of 6; method numbers come from a short table of runs.
+- mrbbc: `--def-rows3` (with `--sym-ids`, runtime `-DMRBBC_DEF_ROWS3=1`) makes a def table row 3 bytes instead of 6, for a program that is one module.

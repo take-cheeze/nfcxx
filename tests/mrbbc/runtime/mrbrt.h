@@ -850,6 +850,7 @@ void mrbbc_sym(MV *dst, const char *name);
 #define MRBBC_SYMTAB_HEAD 256
 void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted);
 /* The two runs as one blob of names and a 16-bit offset for each of the n indexes (mrb_lower.cpp's pack_names). */
+/* -DMRBBC_DEF_ROWS3=1 (mrbbc_lower --def-rows3) */
 void mrbbc_def_compact(const void *rows, const void *pal, const void *segs, long nsegs);
 void mrbbc_symtab_init_blob(const char *names, const unsigned char *offs, long n, long split, long high);
 void mrbbc_symtab_extra(long total);
