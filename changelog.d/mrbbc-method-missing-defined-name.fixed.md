@@ -1,0 +1,1 @@
+mrbbc: a call whose name another class defines, on a receiver whose lookup misses, reaches the receiver's `method_missing` instead of raising NoMethodError. This holds for self calls (`def go = size` in a proxy) and for calls with a receiver on a class rooted at BasicObject. Before this a prelude `WeakMap#size` broke every `SimpleDelegator` that forwarded `size`.

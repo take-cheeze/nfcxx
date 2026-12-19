@@ -1,0 +1,1 @@
+mrbbc: `singleton_class.prepend(M)` on a class or module (ActiveSupport's `core_ext/enumerable.rb`) is Module#prepend of the singleton class, not Array#prepend: the modules go in front of the class's own class methods (`MClassX.spres`), and `super` in them continues at the class's methods, its extended modules and its superclasses' class methods.

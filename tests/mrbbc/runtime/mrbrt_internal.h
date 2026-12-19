@@ -558,6 +558,10 @@ typedef struct MClassX {
   /* a copy of Kernel (`::Kernel.dup`, delegate.rb's idiom): a module of the builtin Kernel's methods, which a class that includes it
    * answers (kcopy_included), whichever of them the program's class_eval undefs */
   uint8_t kcopy;
+  /* the modules `singleton_class.prepend` put in front of this class's own singleton methods (mrbbc_prepend_singleton), in
+   * the order they were added: the last is the first in the lookup of the class's class methods */
+  struct MClass **spres;
+  long nspre;
 } MClassX;
 
 typedef struct MClass {

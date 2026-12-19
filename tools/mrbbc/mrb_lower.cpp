@@ -10507,15 +10507,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (mrbbc_mm_wanted); any other receiver runs the builtin below. Calls with keywords or a splat are not guarded.
   // (a self call or send too when a class has BasicObject as its superclass: its instances have no Kernel functions either,
   // mrbbc_mm_wanted_self)
-  const bool mm_guard = !dispatch && !is_new && (mode == SendMode::kDirect || sh.basic_object) && k == 0 && n != 15 && !g_module_mode &&
-                        (sh.defined.count("method_missing") != 0 || sh.basic_object) && sh.defined.count(name) == 0 &&
+  // (a dispatch site's miss runs it too: a name some other class defines, a WeakMap's size, does not make this receiver's
+  // method_missing unreachable)
+  const bool mm_guard = !is_new && (mode == SendMode::kDirect || sh.basic_object || (dispatch && mode == SendMode::kSelf)) &&
+                        k == 0 && n != 15 && !g_module_mode && (sh.defined.count("method_missing") != 0 || sh.basic_object) &&
                         (!mruby_object_method_name(name) || kernel_method_name(name) || (sh.basic_object && !basic_object_method_name(name)));
   if (mm_guard) {
     // (the argument vector and the nil block are made before the branch: a temporary made in it is not visible in the other)
     const CallArgs ca = emit_call_args(c, "mgargv" + pc, c.reg(a), a, n, 0);
     const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "mgnil" + pc);
     const std::string w = c.fresh(), t = c.fresh();
-    c.line("(let " + w + " int (call int &\"" + std::string(mode != SendMode::kDirect ? "mrbbc_mm_wanted_self" : "mrbbc_mm_wanted") + "\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
+    c.line("(let " + w + " int (call int &\"" + std::string(mode != SendMode::kDirect && !dispatch ? "mrbbc_mm_wanted_self" : "mrbbc_mm_wanted") + "\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
     c.line("(let " + t + " bool (ne int " + w + " (const int 0)))");
     c.line("(if " + t + " (then");
     c.line("(eval (call void &\"mrbbc_method_missing\" " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " @\"" +
@@ -21305,6 +21307,16 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (object_method(name) && !own_class_def)
           refuse_method(name, "is an Object method, which a self call is not lowered for");
         const int direct_m = direct_self_target(sh, c, name, n, k, in.op == mrb::OP_SSENDB);
+        // a self call that no method of self may answer, in a program that defines method_missing (a proxy's, or a class
+        // rooted at BasicObject): the lookup, then self's method_missing (lower_send's dispatch miss), not the lookup's
+        // NoMethodError (`def go = size` in a class whose method_missing forwards, another class defining `size`)
+        if (direct_m < 0 && (sh.defined.count("method_missing") != 0 || sh.basic_object) && sh.defined.count(name) != 0 &&
+            name != "method_missing" && name != "respond_to_missing?" && name != "initialize" && name != "new" && k == 0 &&
+            n != 15 && !g_module_mode && sh.native_names.count(name) == 0) {
+          c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
+          lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
+          break;
+        }
         // CALL_INLINE: a straight-line callee is lowered as its body (no lookup, no call, no frame of its own)
         if ((c.esc == nullptr || !esc_blocked(*c.esc, c.pc)) && k == 0 && n != 15 && in.op != mrb::OP_SSENDB &&
             !c.fret_meth && !c.fret_acc && c.spec_name != name &&

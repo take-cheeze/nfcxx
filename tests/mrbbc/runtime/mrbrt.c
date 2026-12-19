@@ -3280,7 +3280,24 @@ void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc) {
   long k, i;
   MObj *o;
   if (tag_of(&argv[0]) == MRBBC_CLS) {
-    mrbbc_include(dst, &argv[0], argv, argc, 1);
+    /* a class's singleton class: the modules go in front of its own class methods (cls_xr(c)->spres, the last first) */
+    MClass *c = cls_of(&argv[0]);
+    if (argc == 0) mrbbc_raise("ArgumentError", "wrong number of arguments (given 0, expected 1+)");
+    for (k = 1; k <= argc; k++) {
+      if (tag_of(&argv[k]) != MRBBC_CLS || !cls_of(&argv[k])->is_module) {
+        char msg[300];
+        snprintf(msg, sizeof msg, "wrong argument type %s (expected Module)", class_name(&argv[k]));
+        mrbbc_raise("TypeError", msg);
+      }
+    }
+    for (k = argc; k >= 1; k--) {
+      MClass *m = cls_of(&argv[k]);
+      int seen = 0;
+      for (i = 0; i < cls_xr(c)->nspre && !seen; i++) seen = cls_xr(c)->spres[i] == m;
+      if (!seen) cls_list_add(&cls_x(c)->spres, &cls_x(c)->nspre, m);
+    }
+    meth_epoch++;
+    rc_fput(dst, argv[0]);
     return;
   }
   if (tag_of(&argv[0]) != MRBBC_OBJ)
@@ -3609,7 +3626,7 @@ RT_SHARED MV new_ary_value(long cap);
 /* recv.prepend(args) of a call with a receiver: a class's or module's prepend (mrbbc_prepend), otherwise Array#prepend
  * (mrbbc_send_more's unshift). args[0..nargs) are the arguments; nargs -1 is a splat, args[0] its Array. */
 void mrbbc_send_prepend(MV *dst, const MV *recv, const MV *args, long nargs) {
-  if (tag_of(recv) == MRBBC_CLS) {
+  if (tag_of(recv) == MRBBC_CLS || scl_owner(recv, NULL)) {
     MV *argv;
     const MV *src = args;
     long k, n = nargs;
@@ -3647,6 +3664,12 @@ static MHit find_sdef_chain_hit(MClass *c, const char *name) {
   MHit h = {NULL, -1};
   for (; c != NULL; c = c->super) {
     long sym = -2, i;
+    for (i = cls_xr(c)->nspre; i-- > 0;) {
+      MClass *m = cls_xr(c)->spres[i];
+      h = find_hit(m->defs, name, &sym);
+      if (h.node == NULL && cls_xr(m)->ninc != 0) h = find_in_incs_hit(m, name, NULL, &sym);
+      if (h.node != NULL) return h;
+    }
     h = find_hit(c->sdefs, name, &sym);
     if (h.node != NULL) return h;
     for (i = cls_xr(c)->next_; i-- > 0;) {
@@ -3875,6 +3898,27 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
   MDef buf;
   const MDef *d = NULL;
   super_builtin_name = NULL;
+  if (tag_of(self) == MRBBC_CLS && owner != NULL && owner->is_module) {
+    /* a module prepended to a class's singleton class: the modules prepended before it, then the class's own class methods and
+     * the modules it extends, then the superclasses' (find_sdef_chain_hit's order) */
+    MClass *c = cls_of(self);
+    int seen = 0;
+    for (; c != NULL && d == NULL; c = c->super) {
+      long i;
+      for (i = cls_xr(c)->nspre; i-- > 0 && d == NULL;) {
+        MClass *m = cls_xr(c)->spres[i];
+        if (!seen) { seen = m == owner; continue; }
+        d = find_def(m->defs, name, &buf);
+      }
+      if (seen && d == NULL) d = find_def(c->sdefs, name, &buf);
+      for (i = cls_xr(c)->next_; i-- > 0 && d == NULL && seen;) d = find_in_module(cls_xr(c)->exts[i], name, &buf);
+    }
+    if (seen) {
+      if (d != NULL) return check_arity(d, argc, kw);
+      d = find_chain(object_cls(), name, NULL, &buf);
+      if (d != NULL) return check_arity(d, argc, kw);
+    }
+  }
   if (tag_of(self) == MRBBC_OBJ && obj_ext(obj_of(self)) != NULL && owner != NULL && owner->is_module) {
     /* a module prepended to the object's singleton class (mrbbc_prepend_singleton): the modules prepended before it, the
      * object's own singleton methods, the modules it extends, then its class */
