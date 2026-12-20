@@ -30636,6 +30636,7 @@ int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV 
     const unsigned cls = arm[0] | arm[1] << 8;
     if (((const char *const *)names)[cls & 0x7fff] != cname || ((cls & 0x8000) && !*loaded)) continue;
     if (!(id & 0x8000)) return (int)id;
+#if !MRBBC_NO_SYMTAB /* (--sym-ids, which the table's lowering needs) */
     mrbbc_method_frame(0);
     if (id & 0x4000) {
       const int sym = arm[4] | arm[5] << 8;
@@ -30648,6 +30649,7 @@ int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV 
       else mrbbc_getiv_i(recv, recv, sym);
     }
     return -2;
+#endif
   }
   return -1;
 }
