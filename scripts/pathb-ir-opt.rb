@@ -773,6 +773,16 @@ def call_statement(s)
   end
 end
 
+# Whether nothing in body can throw, by itself: no exception construct but the guard, and no call but of a routine the
+# module does not define that never throws. A noexcept function of that kind needs no handler that terminates, inlined or not.
+def quiet_leaf?(body)
+  return false if atoms_of(body).any? { |a| a.to_s.start_with?("eh-", "throw") && a.to_s != "eh-noexcept" }
+  callees = []
+  unknown = [false]
+  direct_callees(body, callees, unknown)
+  !unknown[0] && callees.all? { |c| nothrow_extern?(c) }
+end
+
 # The facts of a callee that every call site of it needs: its return, parameters, slots, statements and returned operand.
 # Computed once per callee (inline_pass keeps them while the callee is unchanged): a call site used to scan the whole callee.
 def callee_info(fn)
@@ -787,7 +797,7 @@ def callee_info(fn)
   # each with the callee's list (eh-spec-pad; a pad of a nested copy keeps its own list).
   safe = spec_form && spec_inlinable?(fn)
   eh = { pads: body.select { |f| head(f) == "eh-pad" }, types: ehty ? ehty.drop(1) : [],
-         noexcept: body.any? { |f| head(f) == "eh-noexcept" },
+         noexcept: body.any? { |f| head(f) == "eh-noexcept" } && !quiet_leaf?(body),
          specs: body.select { |f| head(f) == "eh-spec-pad" }.group_by { |f| f[1] }.transform_values { |fs| fs.map { |f| f.drop(2) } },
          own: spec_form && !safe ? spec_form.drop(1) : nil }
   eh = nil if eh[:pads].empty? && !eh[:noexcept] && eh[:types].empty? && eh[:own].nil?
@@ -2840,6 +2850,20 @@ def leaf_eh_function(f, bad)
   [g, n]
 end
 
+# Its (eh-noexcept) goes: QBE would give it a personality, an exception table and a handler that calls std::terminate.
+def drop_unused_guards_pass(forms, report)
+  n = 0
+  forms = forms.map do |f|
+    next f unless head(f) == "function" && f.any? { |c| head(c) == "eh-noexcept" }
+    rest = f.reject { |c| head(c) == "eh-noexcept" }
+    next f unless quiet_leaf?(rest.drop(2))
+    n += 1
+    rest
+  end
+  $stderr.write("pathb-ir-opt: dropped #{n} unused noexcept guard(s)\n") if report
+  forms
+end
+
 def strip_leaf_eh_pass(forms, report)
   total = 0
   $leaf_defs = {}
@@ -3957,6 +3981,7 @@ def main(argv)
     forms = hoist_pure_pass(forms, report) if hoist
     # a function whose calls were all inlined (or are atomics) is a leaf now: its frames, and those of the bodies copied into it
     forms = strip_leaf_eh_pass(forms, report) if strip_leaf && inline
+    forms = drop_unused_guards_pass(forms, report) if strip_leaf
     # the callees that the inliner copied into every caller are not reached any more
     forms = prune_pass(forms, prune, report) if prune && inline
     forms = shrink_eh_frames_pass(forms, report) if shrink_eh

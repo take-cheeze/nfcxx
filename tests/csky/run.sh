@@ -106,7 +106,7 @@ export -f build
 export -f one
 
 if [ $# -eq 0 ]; then
-	set -- "$root"/tests/cases/*.cpp "$root"/tests/cases/*.cc "$root"/tests/c/*.c "$here"/cases/*.c
+	set -- "$root"/tests/cases/*.cpp "$root"/tests/cases/*.cc "$root"/tests/c/*.c "$here"/cases/*.c "$here"/cases/*.cpp
 fi
 log=$work/log
 for x in "$@"; do [ -f "$x" ] && echo "$x"; done | xargs -P "${NFCXX_JOBS:-12}" -I{} bash -c 'one {}' >"$log"
