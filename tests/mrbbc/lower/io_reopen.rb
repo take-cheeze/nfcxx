@@ -1,11 +1,12 @@
-# Lowering check for IO#reopen (1 and 2 args, path and IO/File) and IO#clone
-def redirect_streams
-  old_stdout = $stdout.clone
-  old_stderr = $stderr.clone
-  $stdout.reopen("/dev/null", "w")
-  $stderr.reopen(File.new("/dev/null", "w"))
-  $stdout.reopen(old_stdout) if old_stdout
-  $stderr.reopen(old_stderr) if old_stderr
+# reopening IO, File and Dir (ActiveSupport's core_ext/object/json.rb `class IO; def as_json`): the class is the runtime's own; the
+# reopening itself runs (the lowering tests have no host layer, so a read of the IO constant is not made here)
+class IO
+  def as_json(options = nil) = "io"
 end
-
-:reopen_lowered
+class File
+  def self.marker = :file_marker
+end
+class Dir
+  def self.marker = :dir_marker
+end
+:reopened

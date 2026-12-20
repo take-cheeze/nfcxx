@@ -1,2 +1,0 @@
-class CustomString < String
-end

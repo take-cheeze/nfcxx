@@ -1,0 +1,1 @@
+mrbbc: `String#to_sym` / `intern` of a String with a NUL byte works (the runtime stores the NUL as C0 80, as the lowering does for symbol literals); a symbol's `to_s`, `name`, `inspect` and `size` give the NUL back.

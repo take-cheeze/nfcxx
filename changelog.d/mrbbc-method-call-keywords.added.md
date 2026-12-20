@@ -1,0 +1,1 @@
+mrbbc: `Method#[]` (and a Proc's) with keyword arguments goes through the program's keyword call like `call` and `.()`; tests for `Method#call`, `to_proc`, `UnboundMethod#bind(...).call` and `bind_call` with keywords.

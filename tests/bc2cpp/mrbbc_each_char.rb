@@ -61,7 +61,7 @@ Dir.mktmpdir('mrbbc-each-char') do |dir|
       raise "#{name}: #{out.inspect} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error})")
       checks += 1
     end
-    { 'arity' => '"a".each_char(1) { 0 }', 'no_block' => '"a".each_char' }.each do |name, body|
+    { 'arity' => '"a".each_char(1) { 0 }' }.each do |name, body|
       test = File.join(dir, "#{name}.rb")
       File.write(test, body + "\n")
       env = { 'OUT_DIR' => dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => dir }

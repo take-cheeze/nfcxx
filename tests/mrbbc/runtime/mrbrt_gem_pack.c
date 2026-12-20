@@ -11,7 +11,7 @@
  * byte); spaces between directives are ignored. The packed String is ASCII-8BIT, or UTF-8 when its first directive is U.
  * H and h: a String of hex digits (high or low nibble first); m: base64. Strings: a (NUL padded), A (space padded; unpack strips trailing spaces and NULs) and Z (NUL padded; unpack stops
  * at the first NUL), whose count is a width in bytes (* the whole String; pack's Z* adds a NUL).
- * Other directives (B b M u w, @ X, P p) are not lowered. */
+ * @: an absolute offset (pack pads with NULs or cuts the String there; unpack moves there). Other directives (B b M u w, X, P p) are not lowered. */
 typedef struct PackDir { char ch; int size, sign, big, flt; long count; int star, str; } PackDir;
 
 /* The next directive of fmt at *pos (0 at the end). */
@@ -39,6 +39,7 @@ static int pack_next(const MStr *fmt, long *pos, PackDir *d) {
     case 'E': case 'd': case 'D': d->size = 8; d->flt = 1; break;
     case 'G': d->size = 8; d->flt = 1; d->big = 1; break;
     case 'x': d->size = 1; break;
+    case '@': d->size = 0; break; /* the absolute offset of the count: pack pads with NULs or cuts, unpack moves there */
     case 'H': case 'h': d->size = 0; break; /* a hex String (pack only): its count is of nibbles */
     case 'm': d->size = 0; break; /* base64 of a String: pack's count is the bytes of a line, m0 unbroken (unpack: strict) */
     case 'a': case 'A': case 'Z': d->size = 1; d->str = 1; break;
@@ -95,6 +96,12 @@ void mrbbc_pack(MV *dst, const MV *recv, const MV *fmt_v) {
     long count = d.star ? (d.ch == 'x' ? 0 : ary_of(recv)->len - item) : d.count;
     if (first && d.ch == 'U') enc = MRBBC_ENC_UTF8;
     first = 0;
+    if (d.ch == '@') {
+      long want = d.star ? 0 : d.count, have = str_of(&out)->len;
+      if (want < have) str_of(&out)->len = want;
+      for (; have < want; have++) mrbbc_str_append(&out, "", 1);
+      continue;
+    }
     if (d.str) {
       /* a, A, Z: one String element, its bytes cut or padded to the width */
       const MV *v;
@@ -328,6 +335,12 @@ static void unpack_into(MV *out, const MStr *s, const MStr *fmt, int one, MV *fi
       at += n;
       if (one) { *first = v; return; }
       mrbbc_ary_push(out, &v);
+      continue;
+    }
+    if (d.ch == '@') {
+      long want = d.star ? 0 : d.count;
+      if (want > s->len) mrbbc_raise("ArgumentError", "@ outside of string");
+      at = want;
       continue;
     }
     if (d.ch == 'x') {

@@ -136,6 +136,110 @@ static long tr_list(const MStr *set, unsigned char *out, long cap, int *neg, int
   return n;
 }
 
+
+/* tr and tr_s with a set that has a non-ASCII character (URI's `tr(".+-", "\u01C0\u01C1\u01C2")`): the receiver and the sets are
+ * decoded as UTF-8 characters, the sets' ranges expanded in code points, and each character maps by position as the ASCII
+ * form does. A byte that is no UTF-8 sequence stands for itself. */
+static long tr_decode(const unsigned char *p, long len, long *at) {
+  unsigned char c = p[*at];
+  long n = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1, v, k;
+  if (n == 1 || *at + n > len) { (*at)++; return c; }
+  v = c & (0xFF >> (n + 1));
+  for (k = 1; k < n; k++) {
+    if ((p[*at + k] & 0xC0) != 0x80) { (*at)++; return c; }
+    v = (v << 6) | (p[*at + k] & 0x3F);
+  }
+  *at += n;
+  return v;
+}
+
+static void tr_encode(Buf *b, long cp) {
+  char o[4];
+  if (cp < 0x80) { buf_char(b, (char)cp); return; }
+  if (cp < 0x800) { o[0] = (char)(0xC0 | (cp >> 6)); o[1] = (char)(0x80 | (cp & 0x3F)); buf_put(b, o, 2); return; }
+  if (cp < 0x10000) {
+    o[0] = (char)(0xE0 | (cp >> 12)); o[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); o[2] = (char)(0x80 | (cp & 0x3F));
+    buf_put(b, o, 3);
+    return;
+  }
+  o[0] = (char)(0xF0 | (cp >> 18)); o[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); o[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+  o[3] = (char)(0x80 | (cp & 0x3F));
+  buf_put(b, o, 4);
+}
+
+/* a set's code points in order with ranges expanded and a backslash taking the next character; *neg for a leading ^ (from only) */
+static long tr_wide_list(const MStr *set, long *out, long cap, int *neg, int from) {
+  long i = 0, n = 0;
+  *neg = 0;
+  if (from && set->len > 1 && set->p[0] == '^') { *neg = 1; i = 1; }
+  while (i < set->len) {
+    long lo, hi, c;
+    if (set->p[i] == '\\' && i + 1 < set->len) i++;
+    lo = tr_decode((const unsigned char *)set->p, set->len, &i);
+    hi = lo;
+    if (i + 1 < set->len && set->p[i] == '-') {
+      long j = i + 1;
+      hi = tr_decode((const unsigned char *)set->p, set->len, &j);
+      if (lo > hi) mrbbc_raise("ArgumentError", "invalid range in string transliteration");
+      i = j;
+    }
+    for (c = lo; c <= hi; c++) {
+      if (n == cap) mrbbc_raise("NotImplementedError", "String#tr with a set this long is not lowered yet");
+      out[n++] = c;
+    }
+  }
+  return n;
+}
+
+static int tr_has_wide(const MStr *set) {
+  long i;
+  for (i = 0; i < set->len; i++)
+    if ((unsigned char)set->p[i] >= 0x80) return 1;
+  return 0;
+}
+
+static void str_tr_wide(MV *dst, const MV *recv, const MV *from, const MV *to, int squeeze, int bang) {
+  long fl[1024], tl[1024], i = 0, nf, nt, k, prev = -3;
+  int neg, tneg, changed = 0;
+  const MStr *s = str_of(recv);
+  Buf b = BUF_INIT;
+  nf = tr_wide_list(str_of(from), fl, 1024, &neg, 1);
+  nt = tr_wide_list(str_of(to), tl, 1024, &tneg, 0);
+  while (i < s->len) {
+    long start = i, cp = tr_decode((const unsigned char *)s->p, s->len, &i), hit = -1, m;
+    for (k = nf; k-- > 0;)
+      if (fl[k] == cp) hit = k;
+    if (neg) m = hit < 0 ? (nt ? tl[nt - 1] : -2) : -1;
+    else m = hit < 0 ? -1 : (nt ? tl[hit < nt ? hit : nt - 1] : -2);
+    if (m == -1) {
+      buf_put(&b, s->p + start, (size_t)(i - start));
+      prev = -3;
+    } else {
+      changed = 1;
+      if (m != -2 && !(squeeze && prev == m)) tr_encode(&b, m);
+      prev = m == -2 ? prev : m;
+    }
+  }
+  if (bang) {
+    if (!changed) {
+      buf_release(&b);
+      mv_fstore(dst, nil_value());
+      return;
+    }
+    check_mutable(recv);
+    mrbbc_str_resize((MV *)recv, 0);
+    mrbbc_str_append((MV *)recv, b.p ? b.p : "", (long)b.n);
+    buf_release(&b);
+    mv_fstore(dst, *recv);
+    return;
+  }
+  {
+    MV out = new_str_enc(s->enc, b.p ? b.p : "", (long)b.n);
+    buf_release(&b);
+    mv_fstore(dst, out);
+  }
+}
+
 /* tr (squeeze 0) and tr_s (squeeze 1) of the String recv from the set from to the list to (the last of to stands for the
  * positions past its end; an empty to deletes). A multi-byte character is in a negated set only. The bang forms change recv
  * and give nil when nothing changed. */
@@ -153,6 +257,10 @@ RT_SHARED void str_tr(MV *dst, const MV *recv, const MV *from, const MV *to, int
   if (bad) {
     snprintf(msg, sizeof msg, "no implicit conversion of %s into String", type_text(bad));
     mrbbc_raise("TypeError", msg);
+  }
+  if (tr_has_wide(str_of(from)) || tr_has_wide(str_of(to))) {
+    str_tr_wide(dst, recv, from, to, squeeze, bang);
+    return;
   }
   nf = tr_list(str_of(from), fl, (long)sizeof fl, &neg, 1);
   nt = tr_list(str_of(to), tl, (long)sizeof tl, &tneg, 0);

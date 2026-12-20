@@ -999,6 +999,7 @@ jobs:
               MRBBC_BACKEND=c bundle exec tests/mrbbc/lower/run.sh
               bundle exec tests/mrbbc/source_positions/run.sh
               bundle exec tests/mrbbc/rerun/run.sh
+              bundle exec tests/mrbbc/backtrace/run.sh
               MRBBC_BACKEND=nfcast-rb bundle exec tests/mrbbc/lower/run.sh
               # the tier's host links the libuv runtime (the lowering suite's host does not)
               sudo apt-get update -qq || true; sudo apt-get install -y -qq libuv1-dev pkg-config
@@ -1290,9 +1291,14 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_mruby41_runtime.rb
           bundle exec ruby tests/bc2cpp/mrbbc_nil_p.rb
           bundle exec ruby tests/bc2cpp/mrbbc_patterns_mm.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_string_subclass.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_stringio.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_missing_features.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_param.rb
           bundle exec ruby tests/bc2cpp/mrbbc_apost.rb
           bundle exec ruby tests/bc2cpp/mrbbc_block_rescue.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_gem_sources.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_activesupport_boot.rb  # skips without ACTIVESUPPORT_GEMS
           bundle exec ruby tests/bc2cpp/mrbbc_classvars.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding.rb
           bundle exec ruby tests/bc2cpp/mrbbc_encoding_objects.rb

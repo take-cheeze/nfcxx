@@ -1,0 +1,1 @@
+[:bag_concat, [1, 2, 3], :bag_sort_by, [1, 2, 3], :bag_delete, 1, :bag_divmod, [3, 1], :bag_merge, 2, :bag_between, true, :bag_times, [0, 1], :bag_find_index, 1, :bag_finite, true]

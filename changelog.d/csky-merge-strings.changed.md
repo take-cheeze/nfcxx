@@ -1,0 +1,1 @@
+- csky: equal string literals are merged by the linker.

@@ -1,0 +1,1 @@
+- `--target=csky`: asm constraints `a`/`b` and `r0`-`r7`/`lr` clobbers, smaller code, optional code merger (`NFCXX_CSKY_MERGER`). Fixes `__builtin_*_overflow` and 64-bit bit builtins on targets with a 32-bit `long`.

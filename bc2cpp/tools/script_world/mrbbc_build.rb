@@ -63,6 +63,8 @@ module ScriptWorldMrbbcBuild
                'OUT_SYMBOL' => 'program', 'BC2CPP_MRBBC_LOWER' => lower)
     # the build's gems reach the lowering, as they choose the runtime's gem parts the build links (gem_args)
     env.merge!(ENV.slice('BC2CPP_MRBBC_GEMS', 'BC2CPP_MRBBC_WITHOUT_GEMS', 'BC2CPP_MRBBC_UNUSED_GEMS'))
+    # several sources are a closed list (every file a `require` names is among them): a require loads nothing the program lacks
+    env['MRBBC_CLOSED_REQUIRES'] = '1' if sources.size > 1
     ruby_env, ruby = self.ruby
     # a Ruby script without the .rb extension (scripts/pathb-ssa-build) is still Ruby source
     input = sources.all? { |path| File.extname(path) == '.rb' } ? [] : ['--input=ruby']

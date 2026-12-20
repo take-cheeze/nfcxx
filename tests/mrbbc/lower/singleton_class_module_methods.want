@@ -1,0 +1,1 @@
+[[10, 30], :still_private, :still_private, [:changed, :newpriv, :private], [:a, :c], "#<Class:Holder>", false, true, :declared, false, :extra, true]

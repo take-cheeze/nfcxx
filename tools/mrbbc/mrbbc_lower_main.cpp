@@ -1,7 +1,7 @@
 // mrbbc_lower: prints the Path B IR module of an mruby 4.0 RITE file on stdout
 // (tools/mrbbc/mrb_lower.hpp).
 //
-//   mrbbc_lower [--value=8|4|16] [--pointer=8|4] [--export-i64=NAME ...]
+//   mrbbc_lower [--closed-requires] [--value=8|4|16] [--pointer=8|4] [--export-i64=NAME ...]
 //   program.rite > program.ir mrbbc_lower --report-all program.rite
 //
 // --value is the layout of a register (mrb_lower.hpp, LowerOptions); the
@@ -52,6 +52,7 @@
 // scanned and of those with a refusal; it exits 3 when there is any refusal, 0
 // when the program would lower.
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -226,6 +227,94 @@ bool read_typed_natives(const std::string& file,
   return true;
 }
 
+// The table of gen_names.rb --table: owner, method, symbol, arity, visibility, params (tab-separated); '#' lines are comments.
+// The symbol is a C identifier (nfcx_shim_<symbol> is the direct entry), the arity a fixed count (-1 for a variable one, which
+// is read and never called directly), the visibility public, private or protected, and the params "-" (no type information)
+// or the parameter types, one per argument (int64_t, double or bool; empty for none). A duplicate owner and method is an error.
+bool read_untyped_natives(const std::string& file,
+                          std::vector<mrbbc::UntypedNative>& out,
+                          std::string& error) {
+  std::ifstream in(file);
+  if (!in) {
+    error = file + ": cannot open";
+    return false;
+  }
+  std::set<std::pair<std::string, std::string>> seen;
+  for (std::string line; std::getline(in, line);) {
+    if (line.empty() || line[0] == '#')
+      continue;
+    std::vector<std::string> cols;
+    for (std::size_t at = 0;;) {
+      const std::size_t tab = line.find('\t', at);
+      cols.push_back(line.substr(
+          at, tab == std::string::npos ? std::string::npos : tab - at));
+      if (tab == std::string::npos)
+        break;
+      at = tab + 1;
+    }
+    if (cols.size() != 6 || cols[0].empty() || cols[1].empty() ||
+        cols[2].empty()) {
+      error = file +
+              ": a row needs owner, method, symbol, arity, visibility and "
+              "params (tab-separated): " +
+              line;
+      return false;
+    }
+    mrbbc::UntypedNative u;
+    u.owner = cols[0];
+    u.method = cols[1];
+    u.symbol = cols[2];
+    for (const char ch : u.symbol) {
+      if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_')) {
+        error = file + ": " + u.owner + "#" + u.method + ": symbol " +
+                u.symbol + " is not a C identifier";
+        return false;
+      }
+    }
+    const std::string digits = cols[3][0] == '-' ? cols[3].substr(1) : cols[3];
+    if (digits.empty() || digits.size() > 6 ||
+        digits.find_first_not_of("0123456789") != std::string::npos) {
+      error = file + ": " + u.owner + "#" + u.method + ": arity " + cols[3] +
+              " is not a number";
+      return false;
+    }
+    u.arity = std::stoi(cols[3]);
+    if (cols[4] != "public" && cols[4] != "private" && cols[4] != "protected") {
+      error = file + ": " + u.owner + "#" + u.method + ": visibility " +
+              cols[4] + " is not public, private or protected";
+      return false;
+    }
+    u.visibility = cols[4];
+    if (cols[5] != "-") {
+      // a typed row: one parameter type per argument, each one the typed shim's
+      u.typed = true;
+      std::stringstream types(cols[5]);
+      for (std::string type; std::getline(types, type, ',');) {
+        if (type != "int64_t" && type != "double" && type != "bool") {
+          error = file + ": " + u.owner + "#" + u.method + ": parameter type " +
+                  type + " is not int64_t, double or bool";
+          return false;
+        }
+        u.params.push_back(type);
+      }
+      const bool trailing = !cols[5].empty() && cols[5].back() == ',';
+      if (trailing || u.arity < 0 ||
+          u.params.size() != static_cast<std::size_t>(u.arity)) {
+        error = file + ": " + u.owner + "#" + u.method + ": params " +
+                cols[5] + " do not give one type per argument (arity " +
+                cols[3] + ")";
+        return false;
+      }
+    }
+    if (!seen.insert({u.owner, u.method}).second) {
+      error = file + ": " + u.owner + "#" + u.method + " is declared twice";
+      return false;
+    }
+    out.push_back(std::move(u));
+  }
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -254,6 +343,9 @@ int main(int argc, char** argv) {
       options.static_const_list = arg.substr(20);
     } else if (arg == "--static-const-report") {
       options.static_const_report = true;
+    } else if (arg == "--closed-requires") {
+      // every file a require names is compiled in (a list of sources): a require loads nothing the program lacks (MRBBC_CLOSED_REQUIRES)
+      setenv("MRBBC_CLOSED_REQUIRES", "1", 1);
     } else if (arg == "--no-ic") {
       options.no_ic = true;
     } else if (arg.rfind("--call-error-bytes=", 0) == 0) {
@@ -420,6 +512,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s\n", error.c_str());
         return 1;
       }
+    } else if (arg.compare(0, 18, "--untyped-natives=") == 0) {
+      std::string error;
+      if (!read_untyped_natives(arg.substr(18), options.untyped_natives,
+                                error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
+        return 1;
+      }
     } else if (arg.compare(0, 9, "--module=") == 0) {
       // METHOD_BASE,BLOCK_BASE: an open-world module (mrb_lower.hpp,
       // LowerOptions::module_mode)
@@ -457,7 +556,7 @@ int main(int argc, char** argv) {
   if (!dump_layer.empty() && !usage)
     return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-recv-guards] [--recv-guards-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--ivar-slot-hints] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--native-owners=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-recv-guards] [--recv-guards-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--ivar-slot-hints] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);

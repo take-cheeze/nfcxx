@@ -10,6 +10,20 @@ require 'tmpdir'
 require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
 
 programs = {
+  'defined_call' => <<~'RUBY',
+    # defined?(Const.call) of a constant that is not defined is nil (CRuby), not the constant's NameError
+    class K; def self.hi = 1; end
+    out = [defined?(Nope), defined?(Nope.make), defined?(Nope::X.make(1)), defined?(K.hi), defined?(K.nope), defined?(Nope.make(1))]
+    $stdout.write(out.inspect + "\n")
+    0
+  RUBY
+  'regexp_delimiters' => <<~'RUBY',
+    # the escaped delimiter of a %r literal keeps its backslash when it is a regexp metacharacter (CRuby's text), else loses it
+    out = [%r[a\[b\]c].source, %r!a\!b!.source, %r{a\{b\}}.source, %r(a\(b\)).source, %r|a\|b|.source, %r<a\<b\>>.source,
+           %r-a\-b-.source, %r[a\[b\]c].match?("a[b]c")]
+    $stdout.write(out.inspect + "\n")
+    0
+  RUBY
   'protected' => <<~'RUBY',
     module Cmp
       protected def key = @k

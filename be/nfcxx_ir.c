@@ -4570,11 +4570,15 @@ static int ir_bit_name(const char *n, int *bits)
   return 0;
 }
 
+/* The IR's 64-bit integer types, which long is only on an LP64 target. */
+static const char *ir_u64(void) { return targ_sizeof_long == 8 ? "unsigned_long" : "unsigned_long_long"; }
+static const char *ir_s64(void) { return targ_sizeof_long == 8 ? "long" : "long_long"; }
+
 static ir_val ir_bit_builtin(an_expr_node_ptr e, int kind, int bits)
 {
   an_expr_node_ptr arg = ir_operand(e, 1);
-  const char *ut = bits == 64 ? "unsigned_long" : "unsigned_int";
-  const char *st = bits == 64 ? "long" : "int";
+  const char *ut = bits == 64 ? ir_u64() : "unsigned_int";
+  const char *st = bits == 64 ? ir_s64() : "int";
   ir_val a;
   char *x, *r = NULL;
   if (arg == NULL || ir_operand(e, 2) != NULL || !ir_is_integer(arg->type) || ir_is_i128(arg->type)) return ir_gap(e->type, "builtin bit operation (arguments)", 0, (int)eok_call);
@@ -4660,7 +4664,7 @@ static int ir_bit_generic(an_expr_node_ptr e, const char *name, ir_val *out)
   }
   bits = (int)(ir_size_of(arg->type) * 8);
   w = bits > 32 ? 64 : 32;
-  ut = w == 64 ? "unsigned_long" : "unsigned_int";
+  ut = w == 64 ? ir_u64() : "unsigned_int";
   a = ir_rval(arg);
   x = ir_cv(ut, a.s);
   if (bits < w) x = ir_o2("and", ut, x, ir_k(ut, (1ULL << bits) - 1));
@@ -4678,7 +4682,7 @@ static int ir_bit_generic(an_expr_node_ptr e, const char *name, ir_val *out)
     case 6: {
       /* clrsbg: as clrsb on the value sign-extended from its own width (an unsigned type is read as signed); the
          extension adds w - bits redundant sign bits, which are taken off again */
-      const char *st = w == 64 ? "long" : "int";
+      const char *st = w == 64 ? ir_s64() : "int";
       char *sx = ir_cv(st, x);
       char *sg, *y;
       if (bits < w) sx = ir_sh(0, st, ir_sh(1, st, sx, w - bits), w - bits);
@@ -4872,7 +4876,7 @@ static ir_val ir_builtin_overflow(an_expr_node_ptr e, int op, int pred)
   ir_val x, y, p;
   char *ov;
   int sg;
-  const char *U = "unsigned_long";
+  const char *U = ir_u64();
   if (n0 == NULL || n1 == NULL || n2 == NULL || ir_operand(e, 4) != NULL) return ir_gap(e->type, "builtin overflow (arguments)", 0, (int)eok_call);
   if (pred) {
     rt = skip_typerefs(n2->type);
@@ -4934,8 +4938,8 @@ static ir_val ir_builtin_overflow(an_expr_node_ptr e, int op, int pred)
     unsigned long long wr = ir_size_of(rt) * 8ULL;
     char *zero = ir_k(U, 0);
     char *X = ir_cv(U, x.s), *Y = ir_cv(U, y.s);
-    char *hx = sx ? ir_cv(U, ir_sh(0, "long", ir_cv("long", x.s), 63)) : zero;
-    char *hy = sy ? ir_cv(U, ir_sh(0, "long", ir_cv("long", y.s), 63)) : zero;
+    char *hx = sx ? ir_cv(U, ir_sh(0, ir_s64(), ir_cv(ir_s64(), x.s), 63)) : zero;
+    char *hy = sy ? ir_cv(U, ir_sh(0, ir_s64(), ir_cv(ir_s64(), y.s), 63)) : zero;
     char *lo, *hi, *stored, *ext, *t, *ov64 = NULL;
     if (op != 2) {
       char *c;
@@ -4975,7 +4979,7 @@ static ir_val ir_builtin_overflow(an_expr_node_ptr e, int op, int pred)
     }
     stored = ir_cv(ir_valtext(rt), lo);
     if (!pred) ir_store(rt, p.s, stored, 0);
-    ext = sg ? ir_cv(U, ir_sh(0, "long", ir_cv("long", lo), 63)) : zero;
+    ext = sg ? ir_cv(U, ir_sh(0, ir_s64(), ir_cv(ir_s64(), lo), 63)) : zero;
     t = ir_o2("xor", U, hi, ext);
     if (wr < 64) t = ir_o2("or", U, t, ir_o2("xor", U, ir_cv(U, stored), lo));
     if (ov64 != NULL) t = ir_o2("or", U, t, ir_cv(U, ov64));
@@ -8526,7 +8530,8 @@ static const char *ir_asm_clobber(a_named_register r, int *ignore)
   *ignore = 0;
   if (r == anr_memory || r == anr_flags) { *ignore = 1; return NULL; }
   if (r >= anr_f0 && r <= anr_f15) { *ignore = 1; return NULL; }
-  if (r == anr_a || r == anr_b || r == anr_c || r == anr_d || r == anr_si || r == anr_di || (r >= anr_r8 && r <= anr_r15))
+  if (r == anr_a || r == anr_b || r == anr_c || r == anr_d || r == anr_si || r == anr_di || (r >= anr_r8 && r <= anr_r15) ||
+      (r >= anr_csky_r0 && r <= anr_csky_r7)) /* (C-SKY's r0 to r7, named only for that target) */
     return named_register_names[r];
   return NULL;
 }

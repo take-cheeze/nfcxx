@@ -1,0 +1,1 @@
+mrbbc: `retry` in a rescue clause of a begin/rescue/ensure (also with else, and in a method body's rescue with an ensure) is lowered: the rescue region jumps back to the start of the body and the ensure clause runs once, at the end (ActiveRecord's `with_raw_connection`).

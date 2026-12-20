@@ -67,8 +67,10 @@ int mrbbc_world_start(MV* ret);
 namespace {
 nfcast_rb::Module* g_m;
 using UserCall = void (*)(int, MV*, MV*, MV*, long);
+using UserCallKw = void (*)(int, MV*, MV*, MV*, long, long);
 using UserYield = void (*)(MV*, const MV*, MV*, long);
 UserCall g_user_call;
+UserCallKw g_user_call_kw;  // null when the program has no keyword dispatcher
 UserYield g_user_yield;
 
 using nfcast_rb_tier::env_or;
@@ -120,6 +122,12 @@ void print_stats() {
 }  // namespace
 
 extern "C" void mrbbc_user_call(int id, MV* ret, MV* argv, MV* blk, long argc) { g_user_call(id, ret, argv, blk, argc); }
+// the runtime's calls with keyword arguments (a Method#call with keywords, to_enum's): the program's dispatcher, or the keyword hash
+// as the last positional argument when it has none
+extern "C" void mrbbc_user_call_kw(int id, MV* ret, MV* argv, MV* blk, long argc, long kw) {
+  if (g_user_call_kw) g_user_call_kw(id, ret, argv, blk, argc, kw);
+  else g_user_call(id, ret, argv, blk, argc + (kw == 1 ? 1 : 0));
+}
 extern "C" void mrbbc_user_yield(MV* ret, const MV* blk, MV* argv, long argc) { g_user_yield(ret, blk, argv, argc); }
 
 int main(int argc, char** argv) {
@@ -213,6 +221,7 @@ int main(int argc, char** argv) {
   }
   auto entry = reinterpret_cast<void (*)(MV*)>(nfcast_rb::function_address(g_m, "mrb_irep_0"));
   g_user_call = reinterpret_cast<UserCall>(nfcast_rb::function_address(g_m, "mrbbc_user_call"));
+  g_user_call_kw = reinterpret_cast<UserCallKw>(nfcast_rb::function_address(g_m, "mrbbc_user_call_kw"));
   g_user_yield = reinterpret_cast<UserYield>(nfcast_rb::function_address(g_m, "mrbbc_user_yield"));
   if (!entry || !g_user_call || !g_user_yield) {
     std::fprintf(stderr, "nfcast-rb: %s: not a program (no mrb_irep_0, mrbbc_user_call or mrbbc_user_yield)\n", argv[1]);

@@ -1,0 +1,4 @@
+digest/md5 md5
+digest/sha1 sha1
+digest/sha2 sha2
+digest/rmd160 rmd160

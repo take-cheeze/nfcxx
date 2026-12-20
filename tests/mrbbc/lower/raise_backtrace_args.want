@@ -1,0 +1,1 @@
+[[E1, "one"], [E1, "two"], [E1, "three"], [TypeError, "backtrace must be an Array of String or an Array of Thread::Backtrace::Location"], [E1, "splat"], [E1, "splat"], [RuntimeError, "plain"]]

@@ -590,6 +590,10 @@ extern "C" void mrbbc_user_call(int id, MV* ret, MV* argv, MV* blk, long argc) {
   if (!nfcast_rb::g_world) mrbbc_raise("NotImplementedError", "nfcast-rb: no World");
   nfcast_rb::g_world->user_call(id, ret, argv, blk, argc, 0);
 }
+extern "C" void mrbbc_user_call_kw(int id, MV* ret, MV* argv, MV* blk, long argc, long kw) {
+  if (!nfcast_rb::g_world) mrbbc_raise("NotImplementedError", "nfcast-rb: no World");
+  nfcast_rb::g_world->user_call(id, ret, argv, blk, argc, kw);
+}
 extern "C" void mrbbc_user_yield(MV* ret, const MV* blk, MV* argv, long argc) {
   if (!nfcast_rb::g_world) mrbbc_raise("NotImplementedError", "nfcast-rb: no World");
   nfcast_rb::g_world->user_yield(ret, blk, argv, argc);

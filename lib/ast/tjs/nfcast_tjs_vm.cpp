@@ -20,6 +20,9 @@ static VM* g_vm = nullptr;
 static void exec_stmts(const std::vector<Node*>& stmts, Scope& scope, VM& vm);
 static void exec_stmt(Node* n, Scope& scope, VM& vm);
 
+struct BreakSignal {};
+struct ContinueSignal {};
+
 // ---- VM implementation ----
 
 // Helper to create a native function object
@@ -308,7 +311,10 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
         if (v.tag == VT_BOOL) return Value::string("boolean");
         if (v.tag == VT_INT || v.tag == VT_FLOAT) return Value::string("number");
         if (v.tag == VT_STR) return Value::string("string");
-        if (v.tag == VT_OBJ) return Value::string("object");
+        if (v.tag == VT_OBJ) {
+          if (v.o && v.o->kind == Obj::OK_FUNC) return Value::string("function");
+          return Value::string("object");
+        }
         return Value::string("undefined");
       }
       if (op == "delete") {
@@ -459,11 +465,14 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
           auto fn_scope = std::make_shared<Scope>(callee.o->closure ? callee.o->closure : vm.global);
           fn_scope->this_obj = callee.o->this_obj;
           for (size_t i = 0; i < callee.o->params.size(); i++) {
-            Value v = (i < args.size()) ? args[i] : Value::nil();
+            bool has_arg = (i < args.size());
+            Value v = has_arg ? args[i] : Value::nil();
+            bool use_default = (!has_arg || v.tag == VT_NIL);
+            if (use_default && i < callee.o->param_defaults.size() && callee.o->param_defaults[i]) {
+              v = eval_node(callee.o->param_defaults[i], *fn_scope, vm);
+            }
             if (!callee.o->params[i].empty()) fn_scope->define(callee.o->params[i], v);
           }
-          // handle default values
-          // (defaults are stored in params as "name=default" - simplified: skip for M4)
           try {
             if (callee.o->body->k == N_BLOCK) exec_stmts(callee.o->body->a, *fn_scope, vm);
             else exec_stmt(callee.o->body, *fn_scope, vm);
@@ -501,9 +510,11 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
                 if (mit->second->k == N_FUNCTION) {
                   for (Node* pp : mit->second->a) {
                     if (!pp) continue;
-                    if (pp->k == N_REF) fn->params.push_back(pp->s);
-                    else if (pp->k == N_ASSIGN && !pp->a.empty() && pp->a[0] && pp->a[0]->k == N_REF) fn->params.push_back(pp->a[0]->s);
-                    else if (pp->k == N_LITERAL && pp->strval == "void") fn->params.push_back("");
+                    if (pp->k == N_REF) { fn->params.push_back(pp->s); fn->param_defaults.push_back(nullptr); }
+                    else if (pp->k == N_ASSIGN && !pp->a.empty() && pp->a[0] && pp->a[0]->k == N_REF) {
+                      fn->params.push_back(pp->a[0]->s);
+                      fn->param_defaults.push_back(pp->a.size() > 1 ? pp->a[1] : nullptr);
+                    } else if (pp->k == N_LITERAL && pp->strval == "void") { fn->params.push_back(""); fn->param_defaults.push_back(nullptr); }
                   }
                 }
                 return Value::object(fn);
@@ -528,7 +539,7 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
           if (m.tag == VT_OBJ && m.o && m.o->native) return m;
           return m;
         }
-        if (obj.o->kind == Obj::OK_ARRAY && prop == "length") return Value::integer(obj.o->arr.size());
+        if (obj.o->kind == Obj::OK_ARRAY && (prop == "length" || prop == "count")) return Value::integer((std::int64_t)obj.o->arr.size());
       }
       return Value::nil();
     }
@@ -602,17 +613,21 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
         auto fn_scope = std::make_shared<Scope>(vm.global);
         fn_scope->this_obj = inst;
         std::vector<std::string> params;
+        std::vector<Node*> ctor_defs;
         if (ctor->k == N_FUNCTION) {
           for (Node* p : ctor->a) {
             if (!p) continue;
-            if (p->k == N_REF) params.push_back(p->s);
-            else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) params.push_back(p->a[0]->s);
-            else if (p->k == N_LITERAL && p->strval == "void") params.push_back("");
+            if (p->k == N_REF) { params.push_back(p->s); ctor_defs.push_back(nullptr); }
+            else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) { params.push_back(p->a[0]->s); ctor_defs.push_back(p->a.size() > 1 ? p->a[1] : nullptr); }
+            else if (p->k == N_LITERAL && p->strval == "void") { params.push_back(""); ctor_defs.push_back(nullptr); }
           }
         }
         for (size_t i = 0; i < params.size(); i++) {
           if (params[i].empty()) continue;
-          Value v = (i < args.size()) ? args[i] : Value::nil();
+          bool has_arg = (i < args.size());
+          Value v = has_arg ? args[i] : Value::nil();
+          bool use_default = (!has_arg || v.tag == VT_NIL);
+          if (use_default && i < ctor_defs.size() && ctor_defs[i]) v = eval_node(ctor_defs[i], *fn_scope, vm);
           fn_scope->define(params[i], v);
         }
         try {
@@ -739,13 +754,19 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       while (true) {
         Value cond = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
         if (!cond.truthy()) break;
-        if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        try {
+          if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        } catch (const BreakSignal&) { break; }
+          catch (const ContinueSignal&) { continue; }
       }
       break;
     }
     case N_DO_WHILE: {
       do {
-        if (n->a.size() > 0 && n->a[0]) exec_stmt(n->a[0], scope, vm);
+        try {
+          if (n->a.size() > 0 && n->a[0]) exec_stmt(n->a[0], scope, vm);
+        } catch (const BreakSignal&) { break; }
+          catch (const ContinueSignal&) { /* fall through to condition */ }
         Value cond = eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
         if (!cond.truthy()) break;
       } while (true);
@@ -760,7 +781,10 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       while (true) {
         Value cond = (n->a.size() > 1 && n->a[1]) ? eval_node(n->a[1], scope, vm) : Value::boolean(true);
         if (!cond.truthy()) break;
-        if (n->a.size() > 3 && n->a[3]) exec_stmt(n->a[3], scope, vm);
+        try {
+          if (n->a.size() > 3 && n->a[3]) exec_stmt(n->a[3], scope, vm);
+        } catch (const BreakSignal&) { break; }
+          catch (const ContinueSignal&) { /* go to update */ }
         if (n->a.size() > 2 && n->a[2]) eval_node(n->a[2], scope, vm);
       }
       break;
@@ -776,7 +800,10 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       }
       for (auto& key : keys) {
         scope.set(n->s, key);
-        if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        try {
+          if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        } catch (const BreakSignal&) { break; }
+          catch (const ContinueSignal&) { continue; }
       }
       break;
     }
@@ -790,7 +817,10 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       }
       for (auto& v : vals) {
         scope.set(n->s, v);
-        if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        try {
+          if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        } catch (const BreakSignal&) { break; }
+          catch (const ContinueSignal&) { continue; }
       }
       break;
     }
@@ -800,6 +830,8 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       if (!n->a.empty()) v = eval_node(n->a[0], scope, vm);
       throw v; // use throw as return signal
     }
+    case N_BREAK: { throw BreakSignal(); }
+    case N_CONTINUE: { throw ContinueSignal(); }
     case N_BLOCK: {
       for (Node* st : n->a) exec_stmt(st, scope, vm);
       break;
@@ -812,9 +844,11 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       // Collect param names
       for (Node* p : n->a) {
         if (!p) continue;
-        if (p->k == N_REF) fn->params.push_back(p->s);
-        else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) fn->params.push_back(p->a[0]->s);
-        else if (p->k == N_LITERAL && p->strval == "void") fn->params.push_back(""); // empty param
+        if (p->k == N_REF) { fn->params.push_back(p->s); fn->param_defaults.push_back(nullptr); }
+        else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) {
+          fn->params.push_back(p->a[0]->s);
+          fn->param_defaults.push_back(p->a.size() > 1 ? p->a[1] : nullptr);
+        } else if (p->k == N_LITERAL && p->strval == "void") { fn->params.push_back(""); fn->param_defaults.push_back(nullptr); }
       }
       fn->closure = scope.shared_from_this();
       if (!n->body.empty()) fn->body = n->body[0];
@@ -827,21 +861,24 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
     case N_SWITCH: {
       Value expr = (n->a.size() > 0) ? eval_node(n->a[0], scope, vm) : Value::nil();
       bool matched = false;
-      for (size_t i = 1; i < n->a.size(); i++) {
-        Node* c = n->a[i];
-        if (!c) continue;
-        if (c->k == N_CASE) {
-          if (!matched) {
-            Value cv = (c->a.size() > 0) ? eval_node(c->a[0], scope, vm) : Value::nil();
-            if (expr.to_str() != cv.to_str() || expr.tag != cv.tag) continue; // no match
-            matched = true;
+      try {
+        for (size_t i = 1; i < n->a.size(); i++) {
+          Node* c = n->a[i];
+          if (!c) continue;
+          if (c->k == N_CASE) {
+            if (!matched) {
+              Value cv = (c->a.size() > 0) ? eval_node(c->a[0], scope, vm) : Value::nil();
+              bool eq = (expr.tag == cv.tag && expr.to_str() == cv.to_str());
+              if (!eq) continue;
+              matched = true;
+            }
+            for (size_t j = 1; j < c->a.size(); j++) exec_stmt(c->a[j], scope, vm);
+          } else if (c->k == N_DEFAULT) {
+            if (!matched) matched = true;
+            if (matched) for (Node* st : c->a) exec_stmt(st, scope, vm);
           }
-          for (size_t j = 1; j < c->a.size(); j++) exec_stmt(c->a[j], scope, vm);
-        } else if (c->k == N_DEFAULT) {
-          if (!matched) matched = true; // fall through to default
-          if (matched) for (Node* st : c->a) exec_stmt(st, scope, vm);
         }
-      }
+      } catch (const BreakSignal&) { /* break exits switch */ }
       break;
     }
     case N_THROW: {

@@ -71,6 +71,12 @@ the program (`test/NAME/app.rb`) under CRuby and lowered, and the two outputs mu
   value, so the layer's `rb_include_module` skips the nil module that date includes). The program prints only what both
   give alike: no Rational is printed.
 
+A test directory may also hold (see `test/run.sh`): `inline`, the gem's own Ruby files (relative to the gem's root) that go before
+`app.rb` in the lowered program and are on CRuby's load path (`date_rb`, `bigdecimal_rb`, `digest`: `require 'date'` runs date.rb, whose
+`require 'date_core'` loads the extension); `natives`, more method names the lowering takes as dynamic sends; `features`, `FEATURE INIT`
+lines for the extension's other `require` features (`CX_FEATURE_MAP`: `digest/md5` is `Init_md5`); and `system`, which runs the CRuby
+side on the system's copy of the extension. `scripts/mrbbc-cx-ext.rb --build` links the same extensions into a closed program.
+
 An extension's source is compiled with `-Werror=implicit-function-declaration`: a function or macro the layer lacks is
 an error there, not a wrong call at run time. `MRBBC_GC_THRESHOLD=1` collects at every allocation in the lowered run;
 `CRUBY_COMPAT_ONLY=a,b` runs only the tests named.

@@ -1,0 +1,1 @@
+`scripts/mrbbc-gem-sources.rb --report` warns about an order hazard: a file listed before a file it `require_relative`s at its top level (a circular require); the list keeps CRuby's load order. A test shows that files loaded through a `Dir[...]` glob are listed.
