@@ -889,6 +889,26 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_static_optout == $MRBBC_LOWER_ONL
   fi
 fi
 
+# A short-name include in a nested class is looked up as Ruby's cref lookup does (A::B, then A, then the top level). With
+# one definition of M (include_nested_static: A::M) the include is static and B's send of hi binds direct; with two (the
+# top level's M too: include_nested_ambiguous) the scan refuses the include, so no send binds direct (the stderr count).
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ include_nested_static == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/include_nested_static.rite" "$dir/include_nested_static.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" "$work/include_nested_static.rite" 2>&1 > /dev/null | sed -n 's/^direct_static_sends: \([0-9]*\) sends.*/\1/p')
+  if [ -z "$on" ] || [ "$on" = 0 ]; then
+    echo "FAIL include_nested_static: $on sends bound direct (the include of A::M is static: more than 0 expected)"
+    fail=1
+  fi
+fi
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ include_nested_ambiguous == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/include_nested_ambiguous.rite" "$dir/include_nested_ambiguous.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" "$work/include_nested_ambiguous.rite" 2>&1 > /dev/null | sed -n 's/^direct_static_sends: \([0-9]*\) sends.*/\1/p')
+  if [ -z "$on" ] || [ "$on" != 0 ]; then
+    echo "FAIL include_nested_ambiguous: $on sends bound direct (0 expected: M is defined twice, the include is refused)"
+    fail=1
+  fi
+fi
+
 # A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the
 # name of the ancestor is not the name of the module it holds, so the ancestor check by name cannot see it (the census's
 # ancestors_unknown=1). Without that, a read of X through the ancestors binds the top-level X (const_alias_ancestor.rb).
