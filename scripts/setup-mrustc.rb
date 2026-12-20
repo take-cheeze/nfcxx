@@ -46,5 +46,10 @@ make_env = { "RUSTC_VERSION" => "1.90.0", "MRUSTC_TARGET_VER" => "1.90", "OUTDIR
 run!(make_env, "make", "-C", src, "-j#{jobs}")
 run!(make_env, "make", "-C", src, "RUSTCSRC")
 run!(make_env, "make", "-C", src, "-f", "minicargo.mk", "LIBS")
+# The optional fork server (Linux): keeps the frontend resident across builds.
+session = "\#{root}/scripts/setup-mrustc-session.sh"
+if RUBY_PLATFORM.include?("linux") && File.executable?(session)
+  system(session) || warn("setup-mrustc: mrustc-session build skipped")
+end
 File.write(stamp, "#{tree}\n")
 puts "setup-mrustc: #{src}/bin/mrustc and #{src}/output-1.90.0 built"
