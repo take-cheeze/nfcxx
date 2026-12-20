@@ -2170,6 +2170,18 @@ copied to RAM first). `--ivar-slot-hints` passes a method's ivar's slot in its c
 against the receiver's layout), at the cost of an argument at every site. An attribute reader or writer of a class takes the
 slot of its name in the class's layout the same way (its owner's layout; a module's accessor has none and keeps the lookup).
 
+A method or accessor of a module has no class layout of its own: any class that includes the module (directly, through
+another module, or by a superclass) can receive it. Under `--ivar-slot-hints` (with `--no-ic --sym-ids`) its instance
+variables get a slot hint (`mrbbc_getiv_s`, `mrbbc_setiv_s`) by `module_slot_hint` only when the closed world shows
+every receiver: the program's classes whose ancestors include the module each have a layout that holds the name, and no
+mixin into an undeclared (core) class, dynamic definition, prepend, extend or eval could add another receiver. The hint
+is the slot most receivers have the name at (the lowest on a tie). A receiver whose layout has the name elsewhere, or
+at no slot, takes the name lookup at run time, since `mrbbc_getiv_s` checks the slot against the receiver's ROM layout:
+a wrong hint costs time, never a value. `ivar_module_slots.rb` has no dynamic ivar site; `ivar_module_slots_break.rb`
+keeps the lookup for the one read of a name that a class including the module never sets. A short constant name in
+`include Named` inside a nested class is not resolved by the mixin scan (the qualified `include Outer::Named` is), so
+such a module keeps the lookup too.
+
 An instance variable without a slot of its object (a name learned after the object was made, or past a full layout) is
 an entry of the object's list (`MObj.iv`, an `IvList` of symbol and value, a `GC_IVL` block that only its object refers
 to; the object marks its values). The variables are in the order they were set: while the slots set rise in that order

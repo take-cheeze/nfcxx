@@ -57,6 +57,7 @@ Node* Parser::parse_statement() {
     if (w == "switch") return parse_switch();
     if (w == "class") return parse_class();
     if (w == "try") return parse_try();
+    if (w == "invalidate") return parse_invalidate();
     if (w == "throw") return parse_throw();
     static const char* unsup[] = {"const","let","with","debugger","enum","export","import","extends","property"};
     for (int i = 0; i < 9; i++) if (w == unsup[i]) {
@@ -452,7 +453,7 @@ Node* Parser::parse_primary() {
       }
     case TK_STRING:
       advance();
-      { Node* n = mk(N_LITERAL, line); n->strval = t.value; n->is_int = false; return n; }
+      { Node* n = mk(N_LITERAL, line); n->strval = t.value; n->is_int = false; n->is_str = true; return n; }
     case TK_REGEX:
       advance();
       { Node* n = mk(N_REGEX, line); n->strval = t.value; n->strval2 = ""; return n; }
@@ -742,9 +743,19 @@ Node* Parser::parse_class() {
   return n;
 }
 
+Node* Parser::parse_invalidate() {
+  int line = cur().line;
+  advance(); // consume invalidate
+  Node* expr = parse_expression();
+  if (at_op(";")) advance();
+  Node* n = mk(N_INVALIDATE, line);
+  n->a.push_back(expr);
+  return n;
+}
+
 void print_ast(Node* n, int indent) {
   if (!n) { printf("%*s<null>\n", indent, ""); return; }
-  const char* names[] = {"PROGRAM","BLOCK","VAR","EXPR_STMT","IF","WHILE","DO_WHILE","FOR","FOR_IN","FOR_OF","RETURN","BREAK","CONTINUE","FUNCTION","SWITCH","CASE","DEFAULT","TRY","CATCH","FINALLY","THROW","CLASS","LITERAL","REF","THIS","SUPER","ARRAY","OBJECT","DICTIONARY","MEMBER","INDEX","CALL","OPT_CHAIN","NEW","BINOP","TERNARY","UNARY","POSTFIX","ASSIGN","REGEX","UNKNOWN_EXPR","SKIP_STMT","ERROR_STMT"};
+  const char* names[] = {"PROGRAM","BLOCK","VAR","EXPR_STMT","IF","WHILE","DO_WHILE","FOR","FOR_IN","FOR_OF","RETURN","BREAK","CONTINUE","FUNCTION","SWITCH","CASE","DEFAULT","TRY","CATCH","FINALLY","THROW","CLASS","INVALIDATE","LITERAL","REF","THIS","SUPER","ARRAY","OBJECT","DICTIONARY","MEMBER","INDEX","CALL","OPT_CHAIN","NEW","BINOP","TERNARY","UNARY","POSTFIX","ASSIGN","REGEX","UNKNOWN_EXPR","SKIP_STMT","ERROR_STMT"};
   printf("%*s%s", indent, "", names[n->k]);
   if (!n->s.empty()) printf(" %s", n->s.c_str());
   if (n->k == N_LITERAL && !n->strval.empty()) printf(" %s", n->strval.c_str());

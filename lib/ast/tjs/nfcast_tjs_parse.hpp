@@ -31,6 +31,7 @@ enum NK {
   N_SWITCH,
   N_CLASS,
   N_TRY,
+  N_INVALIDATE,
   N_CATCH,
   N_FINALLY,
   N_THROW,
@@ -68,6 +69,7 @@ struct Node {
   std::string strval;       // string/regex literal
   std::string strval2;      // regex flags
   bool is_int = true;
+  bool is_str = false;  // true for string literals
   std::vector<Node*> a;     // children (meaning per kind)
   std::vector<Node*> body;  // statement list for blocks/switch
   std::vector<std::unique_ptr<Node>> pool;  // ownership (not used here; arena-style)
@@ -108,6 +110,7 @@ struct Parser {
   Node* parse_switch();
   Node* parse_class();
   Node* parse_try();
+  Node* parse_invalidate();
   Node* parse_throw();
   Node* parse_expression();
   Node* parse_assignment();

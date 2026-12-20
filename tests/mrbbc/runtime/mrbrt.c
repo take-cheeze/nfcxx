@@ -2203,7 +2203,7 @@ static MClass *object_cls(void) {
   static MClass *object;
   if (object == NULL) {
     object = gc_alloc(GC_CLS, sizeof *object);
-    object->key = object->name = "Object";
+    object->name = "Object";
   }
   return object;
 }
@@ -3447,7 +3447,7 @@ void mrbbc_prepend_singleton(MV *dst, MV *argv, long argc) {
     if (obj_ext(o) == NULL) {
       IvList *l = obj_x(o);
       MClass *x = gc_alloc(GC_CLS, sizeof *x);
-      x->key = x->name = "";
+      x->name = "";
       l->ext = x;
     }
     for (i = 0; i < cls_xr(obj_ext(o))->ninc; i++) seen = seen || cls_xr(obj_ext(o))->incs[i] == m;
@@ -3580,7 +3580,7 @@ RT_SHARED MClass *kernel_module(void) {
   if (kernel_mod == NULL) {
     MClass *object = object_cls();
     MClass *kernel = gc_alloc(GC_CLS, sizeof *kernel);
-    kernel->key = kernel->name = "Kernel";
+    kernel->name = "Kernel";
     kernel->is_module = 1;
     /* Kernel precedes all other includes in insertion order, so lookup visits it last. */
     cls_list_add(&cls_x(object)->incs, &cls_x(object)->ninc, kernel);
@@ -3600,7 +3600,7 @@ static MClass *enumerable_mod;
 static MClass *enumerable_module(void) {
   if (enumerable_mod == NULL) {
     MClass *m = gc_alloc(GC_CLS, sizeof *m);
-    m->key = m->name = "Enumerable";
+    m->name = "Enumerable";
     m->is_module = 1;
     m->next = class_registry;
     class_registry = m;
@@ -3617,7 +3617,7 @@ static MClass *comparable_mod;
 static MClass *comparable_module(void) {
   if (comparable_mod == NULL) {
     MClass *m = gc_alloc(GC_CLS, sizeof *m);
-    m->key = m->name = "Comparable";
+    m->name = "Comparable";
     m->is_module = 1;
     m->next = class_registry;
     class_registry = m;
@@ -3673,20 +3673,19 @@ void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which
     }
   }
   check_mutable(&self);
-  /* each module, the last first (CRuby's rb_mod_include / rb_obj_extend): its append_features (extend_object) and then its hook,
-   * included (extended). A program's own append_features (ActiveSupport::Concern's, which the module extends) runs in place of
-   * the inclusion, which its `super` makes (mrbbc_super_builtin) */
+  /* each module, the last first: its append_features (extend_object). A program's own append_features (ActiveSupport::Concern's,
+   * which the module extends) runs in place of the inclusion, which its `super` makes (mrbbc_super_builtin), and then the hook,
+   * included, at once (CRuby's order); the other modules are appended first and their hooks run after all of them */
   for (k = argc; k >= 1; k--) {
     MClass *m = cls_of(&argv[k]);
-    MDef buf;
-    const MDef *hook;
     if (which == 0) {
+      MDef buf;
       const MDef *af = find_sdef_chain(m, "append_features", &buf);
       if (af != NULL) {
         MV ignored, module = argv[k];
-        int id = check_arity(af, 1, 0);
         MDef hbuf;
-        call_user(&ignored, id, &module, &self);
+        const MDef *hook;
+        call_user(&ignored, check_arity(af, 1, 0), &module, &self);
         if (mrbbc_unwinding()) return;
         hook = find_sdef_chain(m, "included", &hbuf);
         if (hook != NULL) {
@@ -3698,22 +3697,27 @@ void mrbbc_include(MV *dst, const MV *recv, const MV *argv, long argc, int which
       include_native(target, m);
     } else if (tag_of(&self) == MRBBC_CLS) {
       MClass *c = cls_of(&self);
-      if (!extends_module(&self, m)) cls_list_add(&cls_x(c)->exts, &cls_x(c)->next_, m);
+      if (extends_module(&self, m)) continue;
+      cls_list_add(&cls_x(c)->exts, &cls_x(c)->next_, m);
     } else {
       MObj *o = obj_of(&self);
-      if (!extends_module(&self, m)) {
-        if (obj_ext(o) == NULL) {
-          IvList *l = obj_x(o);
-          MClass *x = gc_alloc(GC_CLS, sizeof *x);
-          x->key = x->name = "";
-          l->ext = x;
-        }
-        cls_list_add(&cls_x(obj_ext(o))->exts, &cls_x(obj_ext(o))->next_, m);
+      if (extends_module(&self, m)) continue;
+      if (obj_ext(o) == NULL) {
+        IvList *l = obj_x(o);
+        MClass *x = gc_alloc(GC_CLS, sizeof *x);
+        x->name = "";
+        l->ext = x;
       }
+      cls_list_add(&cls_x(obj_ext(o))->exts, &cls_x(obj_ext(o))->next_, m);
     }
-    /* then the module's hook, as CRuby calls it after append_features (extend_object): M.included(base) for include,
-     * M.extended(obj) for extend */
-    hook = find_sdef_chain(m, which == 0 ? "included" : "extended", &buf);
+  }
+  /* then each module's hook, as CRuby calls it after append_features (extend_object): M.included(base) for include,
+   * M.extended(obj) for extend, last module first */
+  for (k = argc; k >= 1; k--) {
+    MDef buf, abuf;
+    const MDef *hook;
+    if (which == 0 && find_sdef_chain(cls_of(&argv[k]), "append_features", &abuf) != NULL) continue;  /* (its hook has run) */
+    hook = find_sdef_chain(cls_of(&argv[k]), which == 0 ? "included" : "extended", &buf);
     if (hook != NULL) {
       MV ignored, module = argv[k];
       call_user(&ignored, check_arity(hook, 1, 0), &module, &self);
@@ -4551,7 +4555,7 @@ static int find_init_rest2(const MV *obj, long argc, long kw) {
 static MClass *find_class(const char *key) {
   MClass *c;
   for (c = class_registry; c != NULL; c = c->next) {
-    if (!c->anon && strcmp(c->key, key) == 0 && strcmp(c->name, key) == 0) return c;
+    if (!c->anon && strcmp(c->name, key) == 0) return c;
   }
   return NULL;
 }
@@ -4894,7 +4898,6 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
       mrbbc_raise("NotImplementedError", msg);
     }
     c = gc_alloc(GC_CLS, sizeof *c);
-    c->key = name;
     if (outer == object_cls()) {
       c->name = name;
     } else if (full != NULL && static_full_name(full, outer->name, name)) {
@@ -4908,7 +4911,6 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
       gc_grow(c, n);
     }
     c->defs = NULL;
-    c->ivars = NULL;
     c->super = is_module ? NULL : (sup != NULL ? sup : object_cls());
     if (!is_module) inherit_members(c, sup);
     meth_epoch++;
@@ -4985,7 +4987,7 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
     size_t n = 32 + strlen(name);
     char *full = alloc(n);
     snprintf(full, n, "#<Class:0x%0*lx>::%s", (int)(2 * sizeof(void *)), (unsigned long)(uintptr_t)outer, name);
-    c->key = c->name = full;
+    c->name = full;
     c->own_name = 1;
     gc_grow(c, n);
   }
@@ -5357,7 +5359,6 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     if (cls_of(val)->own_name) free((void *)cls_of(val)->name);
     cls_of(val)->own_name = 0;
     cls_of(val)->name = name;
-    cls_of(val)->key = name;
     cls_of(val)->anon = 0;
   } else if (tag_of(val) == MRBBC_CLS && cls_of(val)->anon && !c->anon && !cls_of(val)->own_name) {
     /* a constant of a named class or module (A::X = Data.define(...)): the full name, as CRuby gives it */
@@ -5368,7 +5369,6 @@ void mrbbc_setconst(const MV *target, const char *name, const MV *val) {
     k->name = full;
     k->own_name = 1;
     gc_grow(k, n);
-    k->key = name;
     k->anon = 0;
   }
 }
@@ -6454,7 +6454,7 @@ static long obj_ivar_count(MObj *o) {
 static void freeze_object(const MV *v) {
   if (HDR(ptr_of(v))->frozen) return; /* (a static object is frozen already, and cannot be written) */
   HDR(ptr_of(v))->frozen = 1;
-  if ((tag_of(v) == MRBBC_OBJ && obj_has_ivars(obj_of(v))) || (tag_of(v) == MRBBC_CLS && cls_of(v)->ivars != NULL))
+  if ((tag_of(v) == MRBBC_OBJ && obj_has_ivars(obj_of(v))) || (tag_of(v) == MRBBC_CLS && cls_xr(cls_of(v))->ivars != NULL))
     ivar_epoch++;
 }
 
@@ -6510,7 +6510,8 @@ static MV *ivar_ref(const MV *self, const char *name) {
     return h != NULL ? obj_ivar_named(obj_of(h), name) : NULL;
   }
   if (tag_of(self) == MRBBC_CLS) {
-    MIvar *v = ivar_node(&cls_of(self)->ivars, name);
+    MClassX *x = cls_of(self)->x;
+    MIvar *v = x != NULL ? ivar_node(&x->ivars, name) : NULL;
     return v != NULL ? &v->val : NULL;
   }
   return NULL;
@@ -6632,7 +6633,7 @@ static MV *ivar_ref_i(const MV *self, int sym) {
   }
   if (tag_of(self) == MRBBC_CLS) {
     MIvar *v;
-    for (v = cls_of(self)->ivars; v != NULL; v = v->next) {
+    for (v = cls_xr(cls_of(self))->ivars; v != NULL; v = v->next) {
       if (v->sym == sid) return &v->val;
     }
     return NULL;
@@ -6741,7 +6742,7 @@ static MClass *cvar_scope(const MV *self) {
 static MIvar *cvar_node(MClass *c, const char *name) {
   for (; c != NULL; c = c->super) {
     MIvar *v;
-    for (v = c->ivars; v != NULL; v = v->next) {
+    for (v = cls_xr(c)->ivars; v != NULL; v = v->next) {
       if (strcmp(v->name, name) == 0) return v;
     }
   }
@@ -6875,9 +6876,9 @@ static void ivar_set(const MV *self, const char *name, long sym, const MV *val) 
     MClass *c = cls_of(self);
     MIvar *n = NULL;
     if (name != NULL) {
-      n = ivar_node(&c->ivars, name);
+      n = c->x != NULL ? ivar_node(&c->x->ivars, name) : NULL;
     } else {
-      for (n = c->ivars; n != NULL; n = n->next) {
+      for (n = cls_xr(c)->ivars; n != NULL; n = n->next) {
         if (n->sym == sym) break;
       }
     }
@@ -6888,8 +6889,8 @@ static void ivar_set(const MV *self, const char *name, long sym, const MV *val) 
     n = gc_alloc(GC_IVAR, sizeof(MIvar));
     n->name = name;
     n->sym = sym >= 0 ? sym : intern(name);
-    n->next = c->ivars;
-    c->ivars = n;
+    n->next = cls_xr(c)->ivars;
+    cls_x(c)->ivars = n;
     v = &n->val;
   } else if (ivholder(self, 1) != NULL) {
     ivar_set(ivholder(self, 1), name, sym, val);
@@ -6909,7 +6910,7 @@ void mrbbc_getiv_i(MV *dst, const MV *self, int name) {
     return;
   }
   if (tag_of(self) == MRBBC_CLS && (symtab == NULL || name >= symtab_n)) {
-    MIvar *iv = cls_of(self)->ivars;
+    MIvar *iv = cls_xr(cls_of(self))->ivars;
     long sym = sym_static_id(name);
     while (iv != NULL && iv->sym != sym) iv = iv->next;
     rc_fput(dst, iv != NULL ? iv->val : nil_value());
@@ -12902,7 +12903,7 @@ static MClass *basic_cls;
 static MClass *basic_object_cls(void) {
   if (basic_cls == NULL) {
     MClass *c = gc_alloc(GC_CLS, sizeof *c);
-    c->key = c->name = "BasicObject";
+    c->name = "BasicObject";
     basic_cls = c;
   }
   return basic_cls;
@@ -13095,7 +13096,7 @@ RT_SHARED MClass *builtin_cls(int k) {
   if (k == BC_FLOAT_DOMAIN_ERROR) sup = builtin_cls(BC_RANGE_ERROR);
   if (k == BC_ENC_UNDEF || k == BC_ENC_INVALID || k == BC_ENC_COMPAT) sup = builtin_cls(BC_ENCODING_ERROR);
   c = gc_alloc(GC_CLS, sizeof *c);
-  c->key = c->name = names[k];
+  c->name = names[k];
   c->super = sup;
   meth_epoch++;
   if (k == BC_MONITOR_MIXIN || k == BC_SIGNAL) c->is_module = 1;
@@ -14367,7 +14368,7 @@ static void send0_full(MV *dst, const MV *recv, int m) {
       if (tag_of(recv) == MRBBC_CLS && cls_of(recv)->is_module && (cls_of(recv) == kernel_mod || cls_xr(cls_of(recv))->kcopy)) {
         /* Kernel.dup: an anonymous module of Kernel's builtin methods (a closed world has no method table of it to copy) */
         MClass *c = gc_alloc(GC_CLS, sizeof *c);
-        c->key = c->name = "Module";
+        c->name = "Module";
         c->is_module = 1;
         c->anon = 1;
         cls_x(c)->anon_id = ++anon_class_seq;
@@ -17572,7 +17573,7 @@ static void wi_cls_list(WImg *w, WBuf *b, MClass *const *v, long n) {
 }
 static void wi_class_body(WImg *w, WBuf *b, const MClass *c) {
   long i;
-  wb_str(b, c->key);
+  wb_str(b, cls_plain_name(c));
   wb_str(b, c->name);
   wb_byte(b, c->anon);
   wb_byte(b, c->is_module);
@@ -17590,7 +17591,7 @@ static void wi_class_body(WImg *w, WBuf *b, const MClass *c) {
   wi_defs(w, b, c->sdefs);
   wi_consts(w, b, c->consts);
   wi_consts(w, b, cls_xr(c)->sconsts);
-  wi_ivars(w, b, c->ivars);
+  wi_ivars(w, b, cls_xr(c)->ivars);
 }
 static void wi_obj_body(WImg *w, WBuf *b, MObj *o) {
   wi_defs(w, b, obj_sdefs(o));
@@ -18228,8 +18229,8 @@ static void ri_ivars(RImg *r, const MV *self) {
       MIvar *node = gc_alloc(GC_IVAR, sizeof(MIvar));
       node->name = names[i];
       node->sym = intern(names[i]);
-      node->next = c->ivars;
-      c->ivars = node;
+      node->next = cls_xr(c)->ivars;
+      cls_x(c)->ivars = node;
       v = &node->val;
     }
     rc_push_item(v, vals[i]);
@@ -18261,7 +18262,6 @@ static void ri_class_body(RImg *r, MClass *c, int fill_only) {
       free(layout);
       return;
     }
-    c->key = key;
     c->name = name;
     c->anon = anon;
     c->is_module = is_module;
@@ -18289,7 +18289,7 @@ static void ri_class_body(RImg *r, MClass *c, int fill_only) {
   ri_defs(r, &c->sdefs);
   ri_consts(r, &c->consts);
   ri_consts(r, &cls_x(c)->sconsts);
-  c->ivars = NULL;
+  if (c->x != NULL) c->x->ivars = NULL;
   ri_ivars(r, &self);
 }
 static void ri_obj_body(RImg *r, MObj *o) {
@@ -23602,7 +23602,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   if (argc == 0 && tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_MODULE)) {
     /* Module.new: an anonymous module (named by the constant that first holds it) */
     c = gc_alloc(GC_CLS, sizeof *c);
-    c->key = c->name = "Module";
+    c->name = "Module";
     c->is_module = 1;
     c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
@@ -23617,7 +23617,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
     sup = cls_of(superclass);
   }
   c = gc_alloc(GC_CLS, sizeof *c);
-  c->key = c->name = "Class";
+  c->name = "Class";
   c->super = sup;
   inherit_members(c, sup);
   meth_epoch++;
@@ -23652,7 +23652,7 @@ void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclas
   if (argc == 0 && tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_MODULE)) {
     /* Module.new { }: an anonymous module (named by the constant that first holds it), its block run with it as self */
     MClass *c = gc_alloc(GC_CLS, sizeof *c);
-    c->key = c->name = "Module";
+    c->name = "Module";
     c->is_module = 1;
     c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
@@ -23711,7 +23711,7 @@ void mrbbc_data_define(MV *dst, const MV *recv) {
   if (tag_of(recv) != MRBBC_CLS || cls_of(recv) != builtin_cls(BC_DATA))
     mrbbc_raise("NotImplementedError", "define of a receiver other than the builtin Data is not lowered yet");
   c = gc_alloc(GC_CLS, sizeof *c);
-  c->key = c->name = "Data";
+  c->name = "Data";
   c->super = builtin_cls(BC_DATA);
   meth_epoch++;
   c->is_data = 1;
@@ -25443,7 +25443,7 @@ static MClass *host_class(const char *name) {
     strcpy(own, name);
     c = gc_alloc(GC_CLS, sizeof *c);
     /* the name is the class's own: an Errno class's comes from a caller's buffer (host_error) */
-    c->key = c->name = own;
+    c->name = own;
     c->own_name = 1;
     /* Errno::X (the host's errors) is a SystemCallError */
     c->super = strncmp(name, "Errno::", 7) == 0 ? builtin_cls(BC_SYSTEM_CALL_ERROR) : root;
@@ -25759,7 +25759,7 @@ static void host_write(MV *dst, int fd, const MV *data, int owned) {
 /* ---- Struct: the classes of Struct.new with literal member names (the lowering gives each accessor its method number) ---- */
 void mrbbc_struct_new(MV *dst) {
   MClass *c = gc_alloc(GC_CLS, sizeof *c);
-  c->key = c->name = "Struct";
+  c->name = "Struct";
   c->super = builtin_cls(BC_STRUCT);
   meth_epoch++;
   c->is_struct = 1;
@@ -29722,7 +29722,7 @@ static void traverse(const void *p) {
       long k;
       mark_obj(c->defs);
       mark_obj(c->sdefs);
-      mark_obj(c->ivars);
+      mark_obj(cls_xr(c)->ivars);
       mark_obj(c->super);
       mark_obj(c->next);
 #if RC_VERIFY_ON
@@ -29946,7 +29946,7 @@ static void mark_root_set(void) {
   for (i = 0; i < (size_t)BC_COUNT; i++) mark_obj(bcls[i]);
   mark_obj(class_registry);
   mark_obj(object_cls()->defs);
-  mark_obj(object_cls()->ivars);
+  mark_obj(cls_xr(object_cls())->ivars);
   mark_obj(gvar_head);
   mark_value(&main_value);
   for (i = 0; i < owner_count; i++) mark_obj(owner_cls(&owner_ranges[i]));
@@ -32854,7 +32854,7 @@ static MV *ivar_at(const MV *self, long i, long *sym) {
   if (tag_of(self) == MRBBC_CLS) {
     MIvar *v;
     long k = 0;
-    for (v = cls_of(self)->ivars; v != NULL; v = v->next, k++) {
+    for (v = cls_xr(cls_of(self))->ivars; v != NULL; v = v->next, k++) {
       if (k == i) {
         *sym = v->sym;
         return &v->val;
@@ -32871,7 +32871,7 @@ long mrbbc_ivar_count(const MV *self) {
     const MV *h = ivholder(self, 0);
     return h != NULL ? obj_ivar_count(obj_of(h)) : 0;
   }
-  if (tag_of(self) == MRBBC_CLS) for (v = cls_of(self)->ivars; v != NULL; v = v->next) n++;
+  if (tag_of(self) == MRBBC_CLS) for (v = cls_xr(cls_of(self))->ivars; v != NULL; v = v->next) n++;
   return n;
 }
 const char *mrbbc_ivar_name(const MV *self, long i) {
@@ -35640,7 +35640,7 @@ static void cvar_names(MV *dst, MClass *c, int inherit) {
   for (; c != NULL; c = inherit ? c->super : NULL) {
     MIvar *v;
     long start = ary_of(&roots[0])->len, i, j;
-    for (v = c->ivars; v != NULL; v = v->next) {
+    for (v = cls_xr(c)->ivars; v != NULL; v = v->next) {
       int seen = 0;
       if (v->name[0] != '@' || v->name[1] != '@') continue;
       for (i = 0; i < start && !seen; i++) seen = strcmp(sym_of(&ary_of(&roots[0])->items[i]), v->name) == 0;
@@ -36000,7 +36000,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
           obj_ivar_remove(obj_of(&self), v);
         } else {
           MIvar **pp;
-          for (pp = &cls_of(&self)->ivars; &(*pp)->val != v; pp = &(*pp)->next) {}
+          for (pp = &cls_x(cls_of(&self))->ivars; &(*pp)->val != v; pp = &(*pp)->next) {}
           *pp = (*pp)->next;
           ivar_epoch++; /* the instance variable caches may hold the node */
         }
@@ -36062,7 +36062,7 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         rc_fput(dst, out);
         return;
       }
-      if (cls_of(recv) == object_cls() || cls_of(recv)->key == NULL || (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls))
+      if (cls_of(recv) == object_cls() || cls_of(recv)->name == NULL || core_class(cls_of(recv)->name) == cls_of(recv))
         mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
       instance_method_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]),
                             which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 : 2);
@@ -37049,7 +37049,7 @@ static MClass *sys_class(const char *name) {
     size_t i = 0;
     while (strcmp(name, sys_names[i]) != 0) i++;
     c = gc_alloc(GC_CLS, sizeof *c);
-    c->key = c->name = sys_names[i];
+    c->name = sys_names[i];
     c->is_module = strcmp(name, "Math") == 0 || strcmp(name, "Process") == 0 || strcmp(name, "GC") == 0;
     c->super = object_cls();
     meth_epoch++;
@@ -38279,7 +38279,7 @@ static MClass *uri_make_class(const char *name, MClass *super, int module) {
   MClass *c = find_full(name);
   if (c != NULL) return c;
   c = gc_alloc(GC_CLS, sizeof *c);
-  c->key = c->name = name;
+  c->name = name;
   c->is_module = module;
   c->super = module ? NULL : super;
   meth_epoch++;

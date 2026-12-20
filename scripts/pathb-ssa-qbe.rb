@@ -1389,9 +1389,7 @@ end
       # startup_gdt_descr (.init.data) would be in .text.
       fsec = @form.drop(2).find { |p| p.is_a?(Array) && head(p) == "section" }
       sect = fsec && ops.any? { |o| %w[sym msym].include?(o[:kind]) } ? fsec[1].raw.delete('"') : nil
-      raise QbeUnsupported, "inline assembly on csky" if Qbe.csky
-
-      name, text = Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
+      name, text = Qbe.csky ? Qbe.asm_block_csky(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.ptr32 ? Qbe.asm_block32(item[1].raw.delete('"'), ops, clobbers, labels) : Qbe.asm_block(item[1].raw.delete('"'), ops, clobbers, labels, sect)
       (@link[:asm_texts] ||= {})[name] ||= text
       # The operand block: a cell for each operand, of the machine's word (8 bytes; 4 on the 32-bit targets, where an operand of
       # 8 bytes, a register pair, is refused).
@@ -2124,7 +2122,11 @@ end
         a = op(item[2])
         safe_check(item[2], a, Qbe.size(item[1]))
         asan_check(item[2], a, Qbe.size(item[1]), "store")
-        @lines << "  #{Qbe.store_op(item[1])} #{v}, #{a}"
+        if Qbe.size(item[1]) > 1 && unaligned?(item[2])
+          byte_store(v, Qbe.cls(item[1]), Qbe.size(item[1]), a)
+        else
+          @lines << "  #{Qbe.store_op(item[1])} #{v}, #{a}"
+        end
       when "store.v" then volatile_store_lines(item)
       # `(copy N DST SRC)`: N bytes from SRC to DST (the interpreter's copy_cells).
       when "copy"
@@ -2140,6 +2142,11 @@ end
         src = op(item[3])
         dst = op(item[2])
         n = Qbe.int_lit(item[1])
+        # csky: a packed aggregate's words are not where a load may read them
+        if Qbe.csky && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
+          @lines << "  call $memmove(w #{dst}, w #{src}, w #{n})"
+          return
+        end
         safe_check(item[2], dst, n)
         safe_check(item[3], src, n)
         asan_check(item[3], src, n, "load")
@@ -2307,7 +2314,7 @@ end
 
     def let_lines(r, t, rv)
       dst = reg(r)
-      (@ptr_defs ||= {})[r] = rv if %w[offset bitcast index].include?(head(rv))
+      (@ptr_defs ||= {})[r] = rv if %w[offset bitcast index unaligned-ptr].include?(head(rv))
       if Qbe.asan && %w[offset bitcast].include?(head(rv)) && (k = asan_slot_addr(rv))
         @asan_known[r] = k
       end
@@ -2466,6 +2473,8 @@ end
         @lines << "  #{dst} =l call $__pathb_#{head(rv)}()"
         @lines << "  call $__pathb_barrier()"
       when "bitcast" then bitcast_lines(dst, rv)
+      # csky: an address a load or store must not use whole (see unaligned?)
+      when "unaligned-ptr" then @lines << "  #{dst} =#{Qbe.kp} copy #{op(rv[2])}"
       when "bfload", "bfload.v" then bfload_lines(dst, rv)
       when "offset"
         base = op(rv[1])
@@ -2486,7 +2495,15 @@ end
         a = op(rv[2])
         safe_check(rv[2], a, Qbe.size(rv[1]))
         asan_check(rv[2], a, Qbe.size(rv[1]), "load")
-        if unqual(rv[1]) == "bool"
+        if Qbe.size(rv[1]) > 1 && unaligned?(rv[2])
+          if Qbe.size(rv[1]) == 2 && Qbe.load_op(rv[1]) == "loadsh"
+            raw = fresh
+            byte_load(raw, "w", 2, a)
+            @lines << "  #{dst} =#{Qbe.cls(rv[1])} extsh #{raw}"
+          else
+            byte_load(dst, Qbe.cls(rv[1]), Qbe.size(rv[1]), a)
+          end
+        elsif unqual(rv[1]) == "bool"
           raw = fresh
           @lines << "  #{raw} =w loadub #{a}"
           @lines << "  #{dst} =w cnew #{raw}, 0"
@@ -2736,6 +2753,73 @@ end
     # extracts WIDTH bits from bit BOFF (little-endian bit numbering), sign- or zero-extended to T. The extraction is a
     # shift pair, never an `and` with a low mask. `(bfstore T UNIT ADDR BOFF WIDTH VALUE)` replaces those bits of the
     # unit, leaves the others alone, and stores the whole unit back.
+    # Whether the address x is one that (unaligned-ptr ...) made, or an offset from one (csky traps on a misaligned access).
+    def unaligned?(x, depth = 0)
+      rv = x.is_a?(String) && depth < 16 && @ptr_defs && @ptr_defs[x]
+      return false unless rv
+
+      case head(rv)
+      when "unaligned-ptr" then true
+      when "offset", "index" then unaligned?(rv[1], depth + 1)
+      when "bitcast" then unaligned?(rv[2], depth + 1)
+      else false
+      end
+    end
+
+    # A little-endian access of size bytes at a, one byte at a time, into or from a value of class cls.
+    def byte_load(dst, cls, size, a)
+      words = (size + 3) / 4
+      parts = (0...words).map do |w|
+        acc = nil
+        [size - 4 * w, 4].min.times do |i|
+          at = fresh
+          @lines << "  #{at} =w add #{a}, #{4 * w + i}"
+          b = fresh
+          @lines << "  #{b} =w loadub #{at}"
+          if i > 0
+            sh = fresh
+            @lines << "  #{sh} =w shl #{b}, #{8 * i}"
+            b = fresh
+            @lines << "  #{b} =w or #{acc}, #{sh}"
+          end
+          acc = b
+        end
+        acc
+      end
+      if words == 1
+        @lines << "  #{dst} =#{cls == "s" ? "s cast" : "#{cls} copy"} #{parts[0]}"
+      else
+        lo = fresh
+        @lines << "  #{lo} =l extuw #{parts[0]}"
+        hi = fresh
+        @lines << "  #{hi} =l extuw #{parts[1]}"
+        up = fresh
+        @lines << "  #{up} =l shl #{hi}, 32"
+        v = fresh
+        @lines << "  #{v} =l or #{lo}, #{up}"
+        @lines << "  #{dst} =#{cls == "d" ? "d cast" : "l copy"} #{v}"
+      end
+    end
+
+    def byte_store(v, cls, size, a)
+      if cls == "s" || cls == "d"
+        bits = fresh
+        @lines << "  #{bits} =#{cls == "s" ? "w" : "l"} cast #{v}"
+        v = bits
+        cls = cls == "s" ? "w" : "l"
+      end
+      size.times do |i|
+        b = v
+        if i > 0
+          b = fresh
+          @lines << "  #{b} =#{cls} shr #{v}, #{8 * i}"
+        end
+        at = fresh
+        @lines << "  #{at} =w add #{a}, #{i}"
+        @lines << "  storeb #{b}, #{at}"
+      end
+    end
+
     def bf_args(x, nargs)
       raise QbeUnsupported, "#{head(x)} form" unless x.length == nargs
 
@@ -2789,7 +2873,11 @@ end
       rb = uc == "l" ? 64 : 32
       t = fresh
       asan_check(rv[3], op(rv[3]), unit, "load")
-      @lines << "  #{t} =#{uc} #{Qbe::BF_LOAD[unit]} #{op(rv[3])}"
+      if unit > 1 && unaligned?(rv[3])
+        byte_load(t, uc, unit, op(rv[3]))
+      else
+        @lines << "  #{t} =#{uc} #{Qbe::BF_LOAD[unit]} #{op(rv[3])}"
+      end
       if rb - boff - width > 0
         t2 = fresh
         @lines << "  #{t2} =#{uc} shl #{t}, #{rb - boff - width}"
@@ -2829,7 +2917,12 @@ end
       end
       old = fresh
       asan_check(x[3], addr, unit, "store")
-      @lines << "  #{old} =#{uc} #{Qbe::BF_LOAD[unit]} #{addr}"
+      split = unit > 1 && unaligned?(x[3])
+      if split
+        byte_load(old, uc, unit, addr)
+      else
+        @lines << "  #{old} =#{uc} #{Qbe::BF_LOAD[unit]} #{addr}"
+      end
       # The value is cut to the field in the register width: a unit narrower than the register keeps high bits otherwise.
       rb = uc == "l" ? 64 : 32
       if width < rb
@@ -2863,7 +2956,11 @@ end
         nw = fresh
         @lines << "  #{nw} =#{uc} or #{keep}, #{v}"
       end
-      @lines << "  #{Qbe::BF_STORE[unit]} #{nw}, #{addr}"
+      if split
+        byte_store(nw, uc, unit, addr)
+      else
+        @lines << "  #{Qbe::BF_STORE[unit]} #{nw}, #{addr}"
+      end
     end
 
     # `(bitcast (ptr T) P)`: a pointer reinterpreted as a pointer keeps its address (the interpreter's rule). Any other
@@ -2874,7 +2971,8 @@ end
       src = rv[2]
       src_type = src.is_a?(String) ? @types[src] : nil
       pointer = src.is_a?(Ref) || (src_type && head(unqual(src_type)) == "ptr") ||
-                (src.is_a?(Array) && %w[null addr].include?(head(src)))
+                (src.is_a?(Array) && %w[null addr].include?(head(src))) ||
+                (src.is_a?(Array) && head(src) == "const" && head(unqual(src[1])) == "ptr")   # an MMIO or load address
       raise QbeUnsupported, "bitcast of #{sx(src)}" unless pointer
 
       @lines << "  #{dst} =#{Qbe.kp} copy #{op(src)}"
@@ -4033,6 +4131,99 @@ end
       lines << ".L#{sym}_#{li + 1}:" << "\tmovl $#{li + 1}, %#{regs[gi]}" << "\tjmp .L#{sym}_exit"
     end
     lines << ".size #{sym}, .-#{sym}"
+    [sym, lines.join("\n") + "\n"]
+  end
+
+  # The csky form of asm_block32: a helper that takes the operand block in r0. Operands get r1-r3, r12, r13, then the
+  # callee-saved r4-r11, which the helper keeps, as it keeps r15; the block pointer waits on the stack, so a template
+  # may name r0.
+  CSKY_ASM_POOL = %w[r1 r2 r3 r12 r13 r4 r5 r6 r7 r8 r9 r10 r11].freeze
+  def self.asm_block_csky(hex, ops, clobbers = [], labels = [])
+    tpl = [hex].pack("H*")
+    raise QbeUnsupported, "asm goto on csky" unless labels.empty?
+
+    clob = {}
+    clobbers.each do |c|
+      r = { "sp" => "r14", "lr" => "r15" }.fetch(c, c)
+      raise QbeUnsupported, "asm: clobber of #{c}" unless r =~ /\Ar\d+\z/ && r != "r14"
+
+      clob[r] = true
+    end
+    regs = Array.new(ops.size)
+    used = {}
+    ops.each_with_index do |o, i|
+      raise QbeUnsupported, "asm: constraint #{o[:code]} on csky" if %w[flag gsel].include?(o[:kind])
+      next if tied_code?(o[:code]) || ASM_NOREG.include?(o[:kind])
+      raise QbeUnsupported, "asm: constraint #{o[:code]} on csky" unless o[:kind] == "mem" || o[:code] == "r"
+
+      regs[i] = CSKY_ASM_POOL.find { |r| !used[r] && !clob[r] }
+      raise QbeUnsupported, "asm: more operands than registers" if regs[i].nil?
+
+      used[regs[i]] = true
+    end
+    ops.each_with_index do |o, i|
+      next unless tied_code?(o[:code])
+
+      src = o[:code].to_i
+      raise QbeUnsupported, "asm: a tied operand names an operand with no register" if src >= ops.size || regs[src].nil?
+
+      regs[i] = regs[src]
+    end
+    body = +""
+    i = 0
+    while i < tpl.size
+      if tpl[i] != "%"
+        body << tpl[i]
+        i += 1
+        next
+      end
+      if tpl[i + 1] == "%" || tpl[i + 1] == "="
+        body << (tpl[i + 1] == "%" ? "%" : "0")
+        i += 2
+        next
+      end
+      if tpl[i + 1] == "["
+        close = tpl.index("]", i + 2)
+        raise QbeUnsupported, "asm template: an unterminated %[name]" if close.nil?
+
+        idx = ops.index { |o| o[:name] == tpl[(i + 2)...close] }
+        k = close + 1
+      else
+        k = i + 1
+        k += 1 while k < tpl.size && DIGITS.include?(tpl[k])
+        idx = k > i + 1 ? tpl[(i + 1)...k].to_i : nil
+      end
+      raise QbeUnsupported, "asm template: a % that is not an operand (#{tpl[i, 3].inspect})" if idx.nil? || idx >= ops.size
+
+      o = ops[idx]
+      body << case o[:kind]
+              when "imm" then o[:imm].to_s
+              when "sym", "msym" then o[:off] && o[:off] != 0 ? "#{o[:sym]}+#{o[:off]}" : o[:sym].to_s
+              when "mem" then "(#{regs[idx]}, 0)"
+              else regs[idx]
+              end
+      i = k
+    end
+    saved = CSKY_ASM_POOL.select { |r| (used[r] || clob[r]) && r[1..].to_i.between?(4, 11) }
+    saved += clob.keys.select { |r| r[1..].to_i.between?(4, 11) && !saved.include?(r) }
+    saved << "r15"
+    frame = 4 * (saved.size + 1)
+    digest = sha1_hex("csky|#{hex}|#{ops.map { |o| [o[:kind], o[:code], o[:size], o[:sym], o[:off], o[:imm]].join(",") }.join(";")}|#{clobbers.join(",")}")[0, 12]
+    sym = "__pathb_asm_#{digest}"
+    lines = [".section .text.#{sym},\"axG\",@progbits,#{sym},comdat", ".weak #{sym}", ".type #{sym}, @function", "#{sym}:",
+             "\tsubi sp, sp, #{frame}"]
+    saved.each_with_index { |r, n| lines << "\tst.w #{r}, (sp, #{4 * n})" }
+    lines << "\tst.w r0, (sp, #{4 * saved.size})"
+    ops.each_with_index do |o, n|
+      lines << "\tld.w #{regs[n]}, (r0, #{4 * n})" if %w[in inout mem].include?(o[:kind])
+    end
+    lines << body.chomp
+    lines << "\tld.w r0, (sp, #{4 * saved.size})"
+    ops.each_with_index do |o, n|
+      lines << "\tst.w #{regs[n]}, (r0, #{4 * n})" if %w[out inout].include?(o[:kind])
+    end
+    saved.each_with_index { |r, n| lines << "\tld.w #{r}, (sp, #{4 * n})" }
+    lines << "\taddi sp, sp, #{frame}" << "\trts" << ".size #{sym}, .-#{sym}"
     [sym, lines.join("\n") + "\n"]
   end
 

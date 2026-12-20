@@ -58,10 +58,27 @@ module PathbCskyDispatch
 
   def call_kw(name, stmts, sym)
     args = %w[%1 %2 %3 %4 %5]
-    return unless stmts.length >= 34 && stmts.length.even? && call_of(stmts[-2], sym)&.last == ["%0", *args]
+    return unless call_of(stmts[-2], sym)&.last == ["%0", *args]
 
-    list = arms(stmts[0...-2], "%0", sym)
+    # an older lowering packs the positional and keyword counts into one argument first:
+    # (let %6 long (wshl long %4 (const int 2))) (let %7 long (or long %6 %5)), the arms then pass %1 %2 %3 %7
+    pre = +""
+    value = args.to_h { |a| [a, "%p#{a[1..]}"] }
+    body = stmts[0...-2]
+    while (l = body.first).is_a?(Array) && l[0] == "let" && (e = l[3]).is_a?(Array) && %w[wshl or].include?(e[0])
+      x, y = e.drop(2).map { |v| v.is_a?(Array) && v[0] == "const" ? v[2] : value[v] }
+      return unless x && y
+
+      value[l[1]] = "%c#{l[1][1..]}"
+      pre << "\t#{value[l[1]]} =w #{e[0] == "or" ? "or" : "shl"} #{x}, #{y}\n"
+      body = body.drop(1)
+    end
+    return unless body.length >= 32 && body.length.even?
+
+    list = arms(body, "%0", sym)
     return unless list
+
+    passed = nil
 
     # an entry calls its method with the dispatcher's arguments, or mrbbc_no_method with a name
     pruned = []
@@ -69,14 +86,14 @@ module PathbCskyDispatch
       return unless calls.length == 1
 
       f, a = calls[0]
-      if a == args
+      if f != "mrbbc_no_method" && a.all? { |v| value.key?(v) } && (passed ||= a) == a
         "w $#{f}"
       elsif f == "mrbbc_no_method" && a.length == 2 && a[0] == "%2" && a[1].respond_to?(:sigil) && a[1].sigil == "@"
         pruned[k] = true
         "w $#{sym.call(a[1].raw)}"
       end
     end
-    return unless entries.all?
+    return unless entries.all? && passed
 
     n = entries.length
     native = call_of(stmts[-2], sym)[0]
@@ -84,9 +101,9 @@ module PathbCskyDispatch
     [name, table("#{name}.tbl", entries) + table("#{name}.pruned", bits(n) { |k| pruned[k] }) +
       "export function $#{name}(#{ps}) {\n@start\n\t%in =w cultw %p0, #{n}\n\tjnz %in, @in, @out\n@in\n" +
       test_bit("#{name}.pruned", "%p0") +
-      "\t%x =w mul %p0, 4\n\t%e =w add $#{name}.tbl, %x\n\t%f =w loadw %e\n\tjnz %bit, @none, @call\n" \
+      pre + "\t%x =w mul %p0, 4\n\t%e =w add $#{name}.tbl, %x\n\t%f =w loadw %e\n\tjnz %bit, @none, @call\n" \
       "@none\n\tcall $mrbbc_no_method(w %p2, w %f)\n\tret\n" \
-      "@call\n\tcall %f(w %p1, w %p2, w %p3, w %p4, w %p5)\n\tret\n" \
+      "@call\n\tcall %f(#{passed.map { |v| "w #{value[v]}" }.join(", ")})\n\tret\n" \
       "@out\n\tcall $#{native}(#{ps})\n\tret\n}\n"]
   end
 
