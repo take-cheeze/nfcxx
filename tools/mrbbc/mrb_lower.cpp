@@ -25217,7 +25217,7 @@ const std::set<std::string> &implicit_call_names() {
   static const std::set<std::string> names = {
       "initialize", "initialize_copy", "initialize_clone", "initialize_dup", "to_s", "inspect", "==", "!=", "!", "equal?",
       "hash", "eql?", "<=>", "===", "=~", "each", "each_pair", "call", "coerce", "method_missing", "respond_to_missing?",
-      "respond_to?", "inherited", "included", "extended", "prepended", "method_added", "singleton_method_added",
+      "respond_to?", "inherited", "included", "extended", "prepended", "append_features", "method_added", "singleton_method_added",
       "const_missing", "to_str", "to_ary", "to_a", "to_proc", "to_hash", "to_h", "to_int", "to_i", "to_f", "to_r", "to_c",
       "to_sym", "succ", "size", "length", "begin", "end", "first", "last", "exclude_end?", "exception", "message",
       "backtrace", "full_message", "detailed_message", "cause", "new", "allocate", "dup", "clone", "freeze", "frozen?",
