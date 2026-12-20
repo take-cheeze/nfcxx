@@ -1,0 +1,1 @@
+- csky: `__builtin_*_overflow` and the 64-bit bit builtins were lowered with a 32-bit `long`, giving wrong products and flags.
