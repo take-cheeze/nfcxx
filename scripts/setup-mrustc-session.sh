@@ -3,6 +3,11 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 compiler=${MRUSTC:-$root/build/mrustc/src/bin/mrustc}
+out=$(dirname "$compiler")/mrustc-session
+src_cpp="$root/scripts/mrustc-session.cpp"
+if [ "${FORCE:-0}" != 1 ] && [ -x "$out" ] && [ "$out" -nt "$compiler" ] && [ "$out" -nt "$src_cpp" ] && [ "$out" -nt "$0" ]; then
+  exit 0
+fi
 cd "$(dirname "$compiler")/.."
 parse=$(nm -u .obj/main.o | awk '/_Z11Parse_Crate/ {print $NF}')
 hir=$(nm -u .obj/ast/crate.o | awk '/_Z15HIR_Deserialise/ {print $NF}')
@@ -13,6 +18,6 @@ visit=$(nm -u .obj/hir_conv/bind.o | awk '/_ZN3HIR7Visitor11visit_crate/ {print 
 "${CXX:-c++}" -std=c++14 -O2 -Isrc/include -Isrc -Itools/common \
   "-DDROP_SYMBOL=\"$drop\"" -Wl,--wrap="$drop" \
   "-DBIND_SYMBOL=\"$bind\"" "-DVISIT_SYMBOL=\"$visit\"" -Wl,--wrap="$bind",--wrap="$visit" \
-  "-DPARSE_SYMBOL=\"$parse\"" "-DHIR_SYMBOL=\"$hir\"" "$root/scripts/mrustc-session.cpp" \
+  "-DPARSE_SYMBOL=\"$parse\"" "-DHIR_SYMBOL=\"$hir\"" "$src_cpp" \
   .obj/main.o -Wl,--wrap="$parse",--wrap="$hir",--whole-archive bin/mrustc.a \
-  -Wl,--no-whole-archive bin/common_lib.a -lz -s -o bin/mrustc-session
+  -Wl,--no-whole-archive bin/common_lib.a -lz -s -o "$out"
