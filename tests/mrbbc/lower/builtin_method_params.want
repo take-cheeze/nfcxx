@@ -1,0 +1,1 @@
+[UnboundMethod, [], 0, Integer, [[:req]], 1, -1, [[:rest]], Comparable, 0, [[:rest]], -1, [[:opt, :n]], [[:rest]], 0, -1, [[:req]], Array, Kernel, Method, 0, [], Integer, 0, [[:rest]], "&", "...", "&", "&", NameError, 0, Integer, UnboundMethod, TypeError]

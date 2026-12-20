@@ -866,6 +866,16 @@ through these gaps, each with a lower test (CRuby's `.want`) or a differential t
 - `super` in the `new` of a module a class extends (`SafeInitialization`) reaches Class#new (`class_new_dyn`: allocate, find and
   run initialize), `singleton_class.send :alias_method, :private_new, :new` (and the `send` family naming `alias_method` on a
   singleton class) is an alias site, and `private_class_method :new` is accepted (a `new` with a receiver is not refused).
+- Method and UnboundMethod of the builtin methods of the core classes (`Integer.public_instance_method(:to_f)`,
+  `3.method(:to_f)`, ActiveSupport's `Delegation.generate`): `arity`, `parameters`, `owner`, `unbind` and `bind` come from a table
+  of CRuby 3.3's public instance methods of Integer, Float, Numeric, String, Symbol, Array, Hash, Range, nil, true, false,
+  Comparable, Enumerable, Kernel, Object and BasicObject (`builtin_params`, made by `scripts/gen-mrbbc-builtin-params.rb`). The
+  program's own methods are found first; a name no class of the chain owns is a NameError; a class the table does not cover
+  (Proc, Exception, Struct, ...) keeps the old answer; a call through such a Method is refused (NotImplementedError). Tests
+  `builtin_method_params`, `builtin_method_params_program`, `rterr/builtin_method_call`. `Array#intersect?` when the program defines an
+  `intersect?` too (the prelude's Set) falls to the builtin for an Array receiver (`intersect_program_defines`).
 
 Not done: the real json parser and generator, BigDecimal and Date are not run by the interpreter (the stand-ins above); the boot
-still stops further on (see the boot log's last round).
+still stops further on: `class AcceptsMultiparameterTime < Module` (a Module subclass whose `initialize` calls `include` and
+`define_method` on the new module; ActiveModel's Date, DateTime and Time types and `SecurePassword::InstanceMethodsOnActivation`)
+is a large gap, since a module value has no class of its own to dispatch instance methods on.

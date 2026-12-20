@@ -1,0 +1,1 @@
+[-2, [[:req, :a], [:opt, :b]], 0, Integer, 1, [[:rest, :a]], Kernel, 0, Kernel, 1, 1, [[:req]], 0, [[:opt, :n]], NameError, NameError]

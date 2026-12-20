@@ -1,0 +1,1 @@
+mrbbc: `Array#intersect?` works in a program that defines an `intersect?` of its own (the prelude's Set): an Array receiver falls to the builtin, so ActiveSupport's `parameters.map(&:first).intersect?(...)` runs.
