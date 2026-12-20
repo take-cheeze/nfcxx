@@ -121,6 +121,12 @@ struct Scope : public std::enable_shared_from_this<Scope> {
     vars[name] = v;
   }
   void define(const std::string& name, const Value& v) { vars[name] = v; }
+  bool erase(const std::string& name) {
+    auto it = vars.find(name);
+    if (it != vars.end()) { vars.erase(it); return true; }
+    if (parent) return parent->erase(name);
+    return true;
+  }
 };
 
 // ---- VM ------------------------------------------------------------------

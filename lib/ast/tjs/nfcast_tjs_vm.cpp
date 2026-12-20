@@ -20,6 +20,9 @@ static VM* g_vm = nullptr;
 static void exec_stmts(const std::vector<Node*>& stmts, Scope& scope, VM& vm);
 static void exec_stmt(Node* n, Scope& scope, VM& vm);
 
+struct BreakSignal {};
+struct ContinueSignal {};
+
 // ---- VM implementation ----
 
 // Helper to create a native function object
@@ -287,10 +290,14 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
           bound->method_name = l.o->method_name;
           bound->bound_receiver = r;
           bound->native = l.o->native;
-
           return Value::object(bound);
         }
-        // For other functions, just return l (no binding in M4).
+        // Bind a user-defined function: copy and set this_obj.
+        if (l.tag == VT_OBJ && l.o && (l.o->body || l.o->native)) {
+          auto bound = std::make_shared<Obj>(*l.o);
+          bound->this_obj = r;
+          return Value::object(bound);
+        }
         return l;
       }
       return apply_binop(op, l, r);
@@ -307,7 +314,41 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
         if (v.tag == VT_OBJ) return Value::string("object");
         return Value::string("undefined");
       }
-      if (op == "delete") return Value::boolean(true);
+      if (op == "delete") {
+        Node* target = n->a.size() > 0 ? n->a[0] : nullptr;
+        if (target && target->k == N_INDEX) {
+          Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
+          Value idx = eval_node(target->a.size() > 1 ? target->a[1] : nullptr, scope, vm);
+          if (obj.tag == VT_OBJ && obj.o) {
+            if (obj.o->kind == Obj::OK_HASH) {
+              std::string k = (idx.tag == VT_STR) ? idx.s : idx.to_str();
+              auto& e = obj.o->entries;
+              e.erase(std::remove_if(e.begin(), e.end(), [&](const std::pair<std::string,Value>& kv){ return kv.first == k; }), e.end());
+              return Value::boolean(true);
+            }
+            if (obj.o->kind == Obj::OK_ARRAY) {
+              long long ii = (idx.tag == VT_INT) ? idx.i : (idx.tag == VT_FLOAT ? (long long)idx.d : -1);
+              if (ii >= 0 && ii < (long long)obj.o->arr.size()) obj.o->arr.erase(obj.o->arr.begin() + ii);
+              return Value::boolean(true);
+            }
+          }
+          return Value::boolean(true);
+        }
+        if (target && target->k == N_MEMBER) {
+          Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
+          if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_HASH) {
+            const std::string& k = target->s;
+            auto& e = obj.o->entries;
+            e.erase(std::remove_if(e.begin(), e.end(), [&](const std::pair<std::string,Value>& kv){ return kv.first == k; }), e.end());
+          }
+          return Value::boolean(true);
+        }
+        if (target && target->k == N_REF) {
+          scope.erase(target->s);
+          return Value::boolean(true);
+        }
+        return Value::boolean(true);
+      }
       Value v = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
       if (op == "!") return Value::boolean(!v.truthy());
       if (op == "-") {
@@ -490,7 +531,7 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
           if (m.tag == VT_OBJ && m.o && m.o->native) return m;
           return m;
         }
-        if (obj.o->kind == Obj::OK_ARRAY && prop == "length") return Value::integer(obj.o->arr.size());
+        if (obj.o->kind == Obj::OK_ARRAY && (prop == "length" || prop == "count")) return Value::integer(obj.o->arr.size());
       }
       return Value::nil();
     }
@@ -701,13 +742,19 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       while (true) {
         Value cond = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
         if (!cond.truthy()) break;
-        if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        try {
+          if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        } catch (const BreakSignal&) { break; }
+          catch (const ContinueSignal&) { continue; }
       }
       break;
     }
     case N_DO_WHILE: {
       do {
-        if (n->a.size() > 0 && n->a[0]) exec_stmt(n->a[0], scope, vm);
+        try {
+          if (n->a.size() > 0 && n->a[0]) exec_stmt(n->a[0], scope, vm);
+        } catch (const BreakSignal&) { break; }
+          catch (const ContinueSignal&) { /* fall through to condition */ }
         Value cond = eval_node(n->a.size() > 1 ? n->a[1] : nullptr, scope, vm);
         if (!cond.truthy()) break;
       } while (true);
@@ -722,7 +769,10 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       while (true) {
         Value cond = (n->a.size() > 1 && n->a[1]) ? eval_node(n->a[1], scope, vm) : Value::boolean(true);
         if (!cond.truthy()) break;
-        if (n->a.size() > 3 && n->a[3]) exec_stmt(n->a[3], scope, vm);
+        try {
+          if (n->a.size() > 3 && n->a[3]) exec_stmt(n->a[3], scope, vm);
+        } catch (const BreakSignal&) { break; }
+          catch (const ContinueSignal&) { /* go to update */ }
         if (n->a.size() > 2 && n->a[2]) eval_node(n->a[2], scope, vm);
       }
       break;
@@ -738,7 +788,10 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       }
       for (auto& key : keys) {
         scope.set(n->s, key);
-        if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        try {
+          if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        } catch (const BreakSignal&) { break; }
+          catch (const ContinueSignal&) { continue; }
       }
       break;
     }
@@ -752,7 +805,10 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       }
       for (auto& v : vals) {
         scope.set(n->s, v);
-        if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        try {
+          if (n->a.size() > 1 && n->a[1]) exec_stmt(n->a[1], scope, vm);
+        } catch (const BreakSignal&) { break; }
+          catch (const ContinueSignal&) { continue; }
       }
       break;
     }
@@ -762,6 +818,8 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       if (!n->a.empty()) v = eval_node(n->a[0], scope, vm);
       throw v; // use throw as return signal
     }
+    case N_BREAK: { throw BreakSignal(); }
+    case N_CONTINUE: { throw ContinueSignal(); }
     case N_BLOCK: {
       for (Node* st : n->a) exec_stmt(st, scope, vm);
       break;
@@ -789,21 +847,25 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
     case N_SWITCH: {
       Value expr = (n->a.size() > 0) ? eval_node(n->a[0], scope, vm) : Value::nil();
       bool matched = false;
-      for (size_t i = 1; i < n->a.size(); i++) {
-        Node* c = n->a[i];
-        if (!c) continue;
-        if (c->k == N_CASE) {
-          if (!matched) {
-            Value cv = (c->a.size() > 0) ? eval_node(c->a[0], scope, vm) : Value::nil();
-            if (expr.to_str() != cv.to_str() || expr.tag != cv.tag) continue; // no match
-            matched = true;
+      bool broke = false;
+      try {
+        for (size_t i = 1; i < n->a.size() && !broke; i++) {
+          Node* c = n->a[i];
+          if (!c) continue;
+          if (c->k == N_CASE) {
+            if (!matched) {
+              Value cv = (c->a.size() > 0) ? eval_node(c->a[0], scope, vm) : Value::nil();
+              bool eq = (expr.tag == cv.tag && expr.to_str() == cv.to_str());
+              if (!eq) continue;
+              matched = true;
+            }
+            for (size_t j = 1; j < c->a.size(); j++) exec_stmt(c->a[j], scope, vm);
+          } else if (c->k == N_DEFAULT) {
+            if (!matched) matched = true;
+            if (matched) for (Node* st : c->a) exec_stmt(st, scope, vm);
           }
-          for (size_t j = 1; j < c->a.size(); j++) exec_stmt(c->a[j], scope, vm);
-        } else if (c->k == N_DEFAULT) {
-          if (!matched) matched = true; // fall through to default
-          if (matched) for (Node* st : c->a) exec_stmt(st, scope, vm);
         }
-      }
+      } catch (const BreakSignal&) { /* break exits switch */ }
       break;
     }
     case N_THROW: {

@@ -1,0 +1,1 @@
+- **nfcast-tjs**: implement `delete` on dictionary/array/member/ref targets, bind `incontextof` for user-defined/native functions (sets `this`), add `break`/`continue` signal handling for loops/switch/for-in/for-of, and expose Array `count`/`length`. Matches the host-CRuby TJS2 seed semantics.
