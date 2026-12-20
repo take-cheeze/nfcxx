@@ -1,0 +1,13 @@
+hero size hero -2 hero shown
+mage size hero -2 hero shown
+box size - -
+2 - -
+3 - -
+hero size odd -2 hero shown
+4
+[5, 8]
+[6, 10]
+private
+private
+no hit
+nil
