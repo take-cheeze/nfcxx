@@ -874,7 +874,10 @@ void Asm::directive(const std::string &d, const std::string &args) {
 		loc_directive(args);
 	else if (d.compare(0, 5, ".cfi_") == 0)
 		cfi_directive(d, args);
-	else if (d == ".literals")
+	else if (d == ".import" || d == ".export") {
+		if (d == ".export") // .import only names a symbol
+			binding([](Sym *s) { s->global = true; });
+	} else if (d == ".literals")
 		dump_literals(false);
 	else
 		fatal("unknown directive " + d);

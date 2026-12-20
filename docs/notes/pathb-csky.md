@@ -12,6 +12,18 @@ The driver takes `-c`, `-o`, `-I -D -U -include -isystem -std= -g` and, when lin
 `-T`, `-nostartfiles`, `-l`, `-L`, `-Wl,`). It adds `libnfcxxcsky.a` (`lib/csky`). Startup code, the linker script and
 system calls are the program's.
 
+## The assembler
+
+Objects are assembled by `tools/csky-as` (built on first use by `scripts/csky-as.rb`), which writes what
+`csky-elf-as -mcpu=ck803` writes, except for the producer string of the `.debug_info` it adds to a `-g` object and
+for `subi sp, n` above 508, which GNU as 2.47 encodes wrongly. It covers CK803's integer instructions, the data,
+section and symbol directives, `.macro`/`.rept`, `.cfi_*` and `.loc`; no FPU, DSP, coprocessor or cache
+instructions, `@GOT`-style suffixes or `.if`. `NFCXX_CSKY_AS=gas` (or another command) assembles with that instead.
+The toolchain still links.
+
+`scripts/csky-as-check.rb FILE.s...` compares the two assemblers' objects; `scripts/csky-as-fuzz.rb DIR` writes
+random sources for it.
+
 ## Atomics
 
 CK803 has no atomic instructions and the toolchain no libatomic. `lib/csky/atomic.c` provides `__atomic_*` and

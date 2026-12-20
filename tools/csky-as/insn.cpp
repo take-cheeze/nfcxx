@@ -165,7 +165,10 @@ int need_reg(const std::string &s) {
 std::vector<std::string> in_parens(const std::string &s) {
 	if (s.size() < 2 || s.front() != '(' || s.back() != ')')
 		fatal("memory operand expected: " + s);
-	return split_args(s.substr(1, s.size() - 2));
+	std::vector<std::string> v = split_args(s.substr(1, s.size() - 2));
+	if (v.empty() || v.size() > 2)
+		fatal("memory operand expected: " + s);
+	return v;
 }
 
 std::vector<int> reg_list(const std::vector<std::string> &items) {

@@ -554,7 +554,15 @@ if csky == 1
     run!("python3", "-I", merger, "--as", "#{csky_prefix}as -mcpu=ck803", s_path, merged)
     s_path = merged
   end
-  run!("#{csky_prefix}gcc", "-mcpu=ck803", *asopt.map { |x| "-Wa,#{x}" }, "-c", "-o", out, s_path)
+  # NFCXX_CSKY_AS: another assembler with GNU as's command line ("gas": the toolchain's)
+  csky_as = ENV["NFCXX_CSKY_AS"].to_s
+  if csky_as == "gas"
+    csky_as = "#{csky_prefix}as"
+  elsif csky_as.empty?
+    run!(RUBY, File.join(ROOT, "scripts", "csky-as.rb"), "--quiet") # builds it when a source changed
+    csky_as = File.join(ROOT, "build", "csky", "csky-as")
+  end
+  run!(csky_as, "-mcpu=ck803", *asopt, "-o", out, s_path)
 elsif mingw == 1
   run!(ENV["NFCXX_MINGW_AS"].to_s.empty? ? "x86_64-w64-mingw32-as" : ENV["NFCXX_MINGW_AS"], *asopt, "-o", out, s_path)
 elsif !ENV["NFCXX_GCC"].to_s.empty?
