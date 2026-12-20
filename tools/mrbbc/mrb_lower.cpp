@@ -8105,6 +8105,42 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       call = sym_at(irep, in.args[1], in.pc);
       return call == "include" || call == "prepend";
     };
+    // Ruby's lexical lookup of the constant name read at a cref (scope: the include site's class, "A::B"): the program's
+    // one class or module of that name, which the cref or an enclosing scope defines (A::B, then A, then the top level).
+    // "" when the name has more than one definition in the program (a nearer one or an ancestor's could be the one the
+    // lookup finds, and which one depends on the order the loads run in), when a SETCONST assigns the name, or when the
+    // one definition is not in those scopes (the lookup would go on to the ancestors, which this scan does not follow).
+    auto lexical_const = [&](const std::string &name, const std::string &scope) -> std::string {
+      if (name.empty() || setconst_names.count(name) != 0) return std::string();
+      std::set<std::string> defs;
+      for (const std::string &full : class_full) {
+        if (last(full) == name) defs.insert(full);
+      }
+      for (const std::string &full : module_full) {
+        if (last(full) == name) defs.insert(full);
+      }
+      if (defs.size() != 1) return std::string();
+      const std::string &def = *defs.begin();
+      std::string prefix = scope;
+      for (;;) {
+        if ((prefix.empty() ? name : prefix + "::" + name) == def) return def;
+        if (prefix.empty()) return std::string();
+        const std::size_t p = prefix.rfind(':');
+        prefix = p == std::string::npos ? std::string() : prefix.substr(0, p);
+        while (!prefix.empty() && prefix.back() == ':') prefix.pop_back();
+      }
+    };
+    // a constant path as const_path gives it ("A::B"): its first segment looked up lexically from scope, the rest as
+    // members of the program's class or module that gives. "" when that does not resolve in the closed world.
+    auto resolve_path = [&](const std::string &path, const std::string &scope) -> std::string {
+      if (path.empty()) return std::string();
+      const std::size_t p = path.find("::");
+      const std::string head = lexical_const(path.substr(0, p), scope);
+      if (head.empty()) return std::string();
+      if (p == std::string::npos) return head;
+      const std::string full = head + path.substr(p);
+      return class_full.count(full) != 0 || module_full.count(full) != 0 ? full : std::string();
+    };
     for (const auto &d : decoded) {
       std::string call;
       for (std::size_t i = 0; i < d.second.size(); ++i) {
@@ -8114,23 +8150,22 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
           continue;
         }
         const mrb::Insn &in = d.second[i];
-        std::string target = scope_of(d.first);
+        const std::string cref = scope_of(d.first);
+        std::string target = cref;
         if (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB) {
-          target = const_path(*d.first, d.second, i, in.args[0]);
+          target = resolve_path(const_path(*d.first, d.second, i, in.args[0]), cref);
           if (target.empty()) {
             g_chain_unknown_global = true;
             continue;
           }
-        } else if (!scope_of(d.first).empty()) {
-          target = scope_of(d.first);
         }
         const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
         const unsigned n = zero ? 0 : (in.args.at(2) & 0x0f);
         bool bad = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB || n == 15;
         std::vector<std::string> mods;
         for (unsigned a = 1; a <= n && !bad; ++a) {
-          std::string m = const_path(*d.first, d.second, i, in.args[0] + a);
-          if (!m.empty() && (class_full.count(m) != 0 || module_full.count(m) != 0))
+          std::string m = resolve_path(const_path(*d.first, d.second, i, in.args[0] + a), cref);
+          if (!m.empty())
             mods.push_back(std::move(m));
           else
             bad = true;
