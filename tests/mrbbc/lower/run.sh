@@ -27,7 +27,7 @@
 # RT_LIBS goes to the end of each program's link (for -DMRBBC_GC_MMTK=1: tools/mmtk-mrbbc's archive -lpthread -ldl; or
 # tests/mrbbc/mmtk/run.sh, which builds the archive and sets both).
 # MRBBC_BACKEND=c emits C instead of QBE IL (scripts/pathb-c-emit.rb) and compiles it with $CC (cc; -std=c99 -O1, warnings
-# as errors; MRBBC_C_CFLAGS replaces -O1). MRBBC_TARGET=armhf (implies the C backend) lowers for ILP32 (--pointer=4),
+# as errors; MRBBC_C_CFLAGS replaces -O1; MRBBC_C_EMIT_FLAGS goes to the C emitter). MRBBC_TARGET=armhf (implies the C backend) lowers for ILP32 (--pointer=4),
 # cross-compiles the program, the runtime and Onigmo for 32-bit Arm Linux in Thumb-2 (arm-linux-gnueabihf-gcc, static)
 # and runs each program under qemu-arm; it skips (77) without those tools. MRBBC_TARGET=cortex-m4 is a Cortex-M4F
 # (tests/mrbbc/cortex-m4; the Wio Terminal's part): ILP32, arm-none-eabi-gcc with newlib (-Os), each program linked to
@@ -169,9 +169,11 @@ qbe_emit() {
 c_emit_exe=$("$root/scripts/mrb.rb" --which "$root/scripts/pathb-c-emit.rb") || exit 1
 c_emit() {
   if [ -n "$c_emit_exe" ]; then
-    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$c_emit_exe" "$@"
+    # shellcheck disable=SC2086
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$c_emit_exe" ${MRBBC_C_EMIT_FLAGS:-} "$@"
   else
-    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$@"
+    # shellcheck disable=SC2086
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" ${MRBBC_C_EMIT_FLAGS:-} "$@"
   fi
 }
 VALUE=${MRBBC_VALUE:-8}
