@@ -889,6 +889,18 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_static_optout == $MRBBC_LOWER_ONL
   fi
 fi
 
+# A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the
+# name of the ancestor is not the name of the module it holds, so the ancestor check by name cannot see it (the census's
+# ancestors_unknown=1). Without that, a read of X through the ancestors binds the top-level X (const_alias_ancestor.rb).
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_alias_ancestor == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/const_alias_ancestor.rite" "$dir/const_alias_ancestor.rb" > /dev/null 2>&1
+  unknown=$("$work/lower" --value="$VALUE" --sym-names --closed-consts --static-const --static-const-report "$work/const_alias_ancestor.rite" 2>&1 > /dev/null | grep -c '^  ancestors_unknown=1$')
+  if [ "$unknown" != 1 ]; then
+    echo "FAIL const_alias_ancestor: the ancestors are not unknown for an include of a constant the program assigns ($unknown census lines, 1 expected)"
+    fail=1
+  fi
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "mrbbc-lower: FAILED"
   exit 1
