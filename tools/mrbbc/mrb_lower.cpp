@@ -11582,8 +11582,9 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
 // Whether a method or block body is lexically in the body of a core class the program reopens (`class Integer ... end` at
 // the top level, not a `class << obj` body): its self is a value of that class, whose core methods its self calls reach.
 bool core_class_scope(const Shared &sh, const mrb::Irep &irep) {
-  static const char *const core[] = {"Array", "FalseClass", "Float", "Hash", "Integer", "NilClass", "Range", "String",
-                                     "Symbol", "Time", "TrueClass"};
+  static const char *const core[] = {"Array", "Exception", "FalseClass", "Float", "Hash", "Integer", "MatchData", "NilClass",
+                                     "Numeric", "Proc", "Range", "Regexp", "Set", "String", "Struct", "Symbol", "Time",
+                                     "TrueClass"};
   auto it = sh.lexical.find(&irep);
   if (it == sh.lexical.end()) return false;
   for (const char *name : core) {

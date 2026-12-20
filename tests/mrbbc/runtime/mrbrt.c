@@ -4840,7 +4840,8 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
         {"Integer", BC_INTEGER}, {"Float", BC_FLOAT}, {"String", BC_STRING}, {"Symbol", BC_SYMBOL}, {"Array", BC_ARRAY},
         {"Hash", BC_HASH}, {"Range", BC_RANGE}, {"NilClass", BC_NIL}, {"TrueClass", BC_TRUE}, {"FalseClass", BC_FALSE},
         {"Module", BC_MODULE}, {"Class", BC_CLASS}, {"Time", BC_TIME}, {"Rational", BC_RATIONAL}, {"Complex", BC_COMPLEX},
-        {"Numeric", BC_NUMERIC}, {"Struct", BC_STRUCT}};
+        {"Numeric", BC_NUMERIC}, {"Struct", BC_STRUCT}, {"Regexp", BC_REGEXP}, {"Proc", BC_PROC}, {"Exception", BC_EXCEPTION},
+        {"MatchData", BC_MATCH}, {"Set", BC_SET}};
     size_t i;
     for (i = 0; i < sizeof values / sizeof values[0]; i++) {
       if (strcmp(values[i].name, name) == 0) {
