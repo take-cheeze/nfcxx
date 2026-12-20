@@ -7,7 +7,7 @@
 # classes from it; a name it lacks is NameError (public_instance_method) or refused. The text is CRuby 3.3's; regenerate
 # with `ruby scripts/gen-mrbbc-builtin-params.rb` and paste the output between the BUILTIN_PARAMS markers.
 CLASSES = [BasicObject, Kernel, Object, Comparable, Enumerable, Numeric, Integer, Float, String, Symbol, Array, Hash, Range,
-           NilClass, TrueClass, FalseClass].freeze
+           NilClass, TrueClass, FalseClass, Time].freeze
 
 CLASSES.each do |c|
   names = c.public_instance_methods(false).sort

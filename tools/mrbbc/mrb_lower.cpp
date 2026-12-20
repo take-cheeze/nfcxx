@@ -107,7 +107,7 @@ constexpr int kCxCause = 0, kCxSetBacktrace = 1, kCxBacktraceLocations = 2, kCxF
               kCxPrivateInstanceMethods = 20, kCxDeconstruct = 21, kCxDeconstructKeys = 22,
               kCxPatValues = 23, kCxExcept = 24, kCxLastMatch = 25,
               kCxRegexpUnion = 26, kCxRegexpEscape = 27, kCxInstanceVariables = 28,
-              kCxRemoveConst = 29, kCxConstants = 30;
+              kCxRemoveConst = 29, kCxConstants = 30, kCxProtectedInstanceMethods = 31;
 // Kernel#rand and srand, a generator's rand, Random#seed, Array#shuffle, shuffle! and sample (enum mrbbc_random; append only)
 constexpr int kRndKernelRand = 0, kRndRand = 1, kRndSrand = 2, kRndSeed = 3, kRndShuffle = 4, kRndShuffleBang = 5,
               kRndSample = 6, kRndKernelSrand = 7;
@@ -132,6 +132,7 @@ int core_extra_method(const std::string &name, unsigned n) {
   if (n <= 1 && name == "instance_methods") return kCxInstanceMethods;
   if (n <= 1 && name == "public_instance_methods") return kCxPublicInstanceMethods;
   if (n <= 1 && name == "private_instance_methods") return kCxPrivateInstanceMethods;
+  if (n <= 1 && name == "protected_instance_methods") return kCxProtectedInstanceMethods;
   if (n == 0 && name == "lazy") return kCxLazy;
   if (n == 0 && name == "force") return kCxForce;
   // the pattern-matching protocol (an array pattern's deconstruct, a hash pattern's deconstruct_keys) of Array, Hash and
@@ -10287,6 +10288,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     return;
   }
   // Module#ruby2_keywords(names...) (a `class << self` body's call is an explicit one on the singleton class): nil
+  // Proc#ruby2_keywords (no argument: delegate.rb's `lambda { |*args, &block| ... }.ruby2_keywords`) is the Proc itself
+  if (!dispatch && !has_blk && name == "ruby2_keywords" && k == 0 && n == 0) {
+    sh.shadow.insert(name);
+    c.line("(eval (call void &\"mrbbc_ruby2_keywords\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a) + " (const long 0)))");
+    return;
+  }
   if (!dispatch && !has_blk && name == "ruby2_keywords" && k == 0 && n != 15) {
     store_tag(c, c.reg(a), kTagNil);
     return;
@@ -12283,7 +12290,7 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   if (name == "message") return n == 0;
   // the class variable reflection, const_set, remove_instance_variable and instance_methods of self (mrbbc_core_extra)
   const int extra = core_extra_method(name, n);
-  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxPrivateInstanceMethods || extra == kCxInstanceVariables ||
+  if ((extra >= kCxCvarGet && extra <= kCxPublicInstanceMethods) || extra == kCxPrivateInstanceMethods || extra == kCxProtectedInstanceMethods || extra == kCxInstanceVariables ||
       extra == kCxConstants || extra == kCxSetBacktrace)
     return true;
   int which = 0;
@@ -21567,7 +21574,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             ((n == 0 && (name == "name" || name == "ancestors" || name == "constants" || name == "superclass" ||
                          name == "instance_variables")) ||
              (n <= 1 && (name == "instance_methods" || name == "public_instance_methods" ||
-                         name == "private_instance_methods")))) {
+                         name == "private_instance_methods" || name == "protected_instance_methods")))) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;

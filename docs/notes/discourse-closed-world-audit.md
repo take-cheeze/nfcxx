@@ -880,8 +880,17 @@ through these gaps, each with a lower test (CRuby's `.want`) or a differential t
   instance methods, `initialize` runs with the module as self, `super(&blk)` is `Module#initialize`'s module_eval). A program with
   such a class turns the direct static rules off (`direct_disabled`): a method of Foo runs on a module, which no static layout or
   receiver fact may take for an instance. Tests `module_subclass`, `module_subclass_break`.
+- `Module#protected_instance_methods`, and `public_instance_methods` / `instance_methods` of Time (a core class the
+  `builtin_params` table covers; DelegateClass(::Time) of ActiveRecord::Type::Time). Tests `protected_instance_methods`,
+  `core_public_instance_methods`.
+- `Proc#ruby2_keywords` is the Proc itself (delegate.rb's `Delegator.delegating_block`). Test `proc_ruby2_keywords`.
+
+Open (the boot's next stop): `DelegateClass(::Time)` (`ActiveRecord::Type::Time < DelegateClass(::Time)`, delegate.rb:418) calls
+`define_method(name, delegating_block)` for every public method of Time by a name known only at run time, among them names the
+lowering calls as builtins (`ceil`, `floor`, `round`, `+`, `hash`, ...): `define_method of 'ceil', a name the lowering calls as a
+builtin, is not lowered yet`. Those names are the closed world's shadow set (`mrbbc_dyn_shadow`): a call of one is lowered without a
+lookup of the program's methods, so a run-time define_method of it must be refused or every such call site made dynamic. Large:
+it needs a decision on which builtin-named calls may reach a program's method.
 
 Not done: the real json parser and generator, BigDecimal and Date are not run by the interpreter (the stand-ins above); the boot
-still stops further on: `class AcceptsMultiparameterTime < Module` (a Module subclass whose `initialize` calls `include` and
-`define_method` on the new module; ActiveModel's Date, DateTime and Time types and `SecurePassword::InstanceMethodsOnActivation`)
-is a large gap, since a module value has no class of its own to dispatch instance methods on.
+still stops further on, at the `DelegateClass(::Time)` of ActiveRecord::Type::Time (see Open above).

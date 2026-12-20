@@ -5495,6 +5495,10 @@ void mrbbc_deprecate_constant(MV *dst, const MV *recv, const MV *argv, long argc
 void mrbbc_ruby2_keywords(MV *dst, const MV *recv, const MV *argv, long argc) {
   (void)argv;
   (void)argc;
+  if (tag_of(recv) == MRBBC_BLK) { /* Proc#ruby2_keywords: the Proc itself */
+    rc_fput(dst, *recv);
+    return;
+  }
   if (tag_of(recv) != MRBBC_CLS) no_method("ruby2_keywords", recv);
   rc_fput(dst, nil_value());
 }
@@ -13291,7 +13295,7 @@ static void scl_list_names(MV *out, MV *seen, const MDef *list, int mode) {
     for (k = 0; k < ary_of(seen)->len && !is_seen; k++) is_seen = same_value(&ary_of(seen)->items[k], &sym);
     if (is_seen) continue;
     mrbbc_ary_push(seen, &sym);
-    if (mode == 2 ? vis != 1 : (vis == 1 || (mode == 1 && vis == 2))) continue;
+    if (mode == 2 ? vis != 1 : mode == 3 ? vis != 2 : (vis == 1 || (mode == 1 && vis == 2))) continue;
     mrbbc_ary_push(out, &sym);
   }
   free(order);
@@ -21867,6 +21871,61 @@ static const struct {
     {"FalseClass", "inspect", "L"},
     {"FalseClass", "to_s", "L"},
     {"FalseClass", "|", "L req"},
+    {"Time", "+", "L req"},
+    {"Time", "-", "L req"},
+    {"Time", "<=>", "L req"},
+    {"Time", "asctime", "L"},
+    {"Time", "ceil", "L rest"},
+    {"Time", "ctime", "L"},
+    {"Time", "day", "L"},
+    {"Time", "deconstruct_keys", "L req"},
+    {"Time", "dst?", "L"},
+    {"Time", "eql?", "L req"},
+    {"Time", "floor", "L rest"},
+    {"Time", "friday?", "L"},
+    {"Time", "getgm", "L"},
+    {"Time", "getlocal", "L rest"},
+    {"Time", "getutc", "L"},
+    {"Time", "gmt?", "L"},
+    {"Time", "gmt_offset", "L"},
+    {"Time", "gmtime", "L"},
+    {"Time", "gmtoff", "L"},
+    {"Time", "hash", "L"},
+    {"Time", "hour", "L"},
+    {"Time", "inspect", "L"},
+    {"Time", "isdst", "L"},
+    {"Time", "localtime", "L rest"},
+    {"Time", "mday", "L"},
+    {"Time", "min", "L"},
+    {"Time", "mon", "L"},
+    {"Time", "monday?", "L"},
+    {"Time", "month", "L"},
+    {"Time", "nsec", "L"},
+    {"Time", "round", "L rest"},
+    {"Time", "saturday?", "L"},
+    {"Time", "sec", "L"},
+    {"Time", "strftime", "L req"},
+    {"Time", "subsec", "L"},
+    {"Time", "sunday?", "L"},
+    {"Time", "thursday?", "L"},
+    {"Time", "to_a", "L"},
+    {"Time", "to_f", "L"},
+    {"Time", "to_i", "L"},
+    {"Time", "to_r", "L"},
+    {"Time", "to_s", "L"},
+    {"Time", "tuesday?", "L"},
+    {"Time", "tv_nsec", "L"},
+    {"Time", "tv_sec", "L"},
+    {"Time", "tv_usec", "L"},
+    {"Time", "usec", "L"},
+    {"Time", "utc", "L"},
+    {"Time", "utc?", "L"},
+    {"Time", "utc_offset", "L"},
+    {"Time", "wday", "L"},
+    {"Time", "wednesday?", "L"},
+    {"Time", "yday", "L"},
+    {"Time", "year", "L"},
+    {"Time", "zone", "L"},
 /* BUILTIN_PARAMS end */
 };
 
@@ -21881,6 +21940,7 @@ static const struct {
                  {"Array", {"Array", "Enumerable", "Object", "Kernel", "BasicObject", NULL}},
                  {"Hash", {"Hash", "Enumerable", "Object", "Kernel", "BasicObject", NULL}},
                  {"Range", {"Range", "Enumerable", "Object", "Kernel", "BasicObject", NULL}},
+                 {"Time", {"Time", "Comparable", "Object", "Kernel", "BasicObject", NULL}},
                  {"NilClass", {"NilClass", "Object", "Kernel", "BasicObject", NULL}},
                  {"TrueClass", {"TrueClass", "Object", "Kernel", "BasicObject", NULL}},
                  {"FalseClass", {"FalseClass", "Object", "Kernel", "BasicObject", NULL}},
@@ -21912,6 +21972,50 @@ static int builtin_param_lookup(MClass *cls, const char *key, int *known) {
     for (j = 0; j < sizeof builtin_params / sizeof builtin_params[0]; j++)
       if (strcmp(builtin_params[j].cls, chain[k]) == 0 && strcmp(builtin_params[j].name, key) == 0) return (int)j;
   return -1;
+}
+
+/* The public instance methods of the core class c that builtin_params covers, as Symbols: those its table rows list for c and, with
+ * inherit, for the rest of its chain (Comparable, Object, Kernel, BasicObject), then the program's own public methods of c
+ * (a reopening). 0 when c is no such class (the caller raises). delegate.rb's DelegateClass(::Time) reads them. */
+static int bp_public_names(MV *dst, MClass *c, int inherit) {
+  const char *const *chain = NULL;
+  MV roots[1];
+  MrbbcGCFrame frame;
+  size_t k, j;
+  long i, m;
+  if (c->name == NULL || bp_class(c->name) != c) return 0;
+  for (k = 0; k < sizeof bp_chains / sizeof bp_chains[0]; k++)
+    if (strcmp(bp_chains[k].name, c->name) == 0) chain = bp_chains[k].chain;
+  if (chain == NULL) return 0;
+  mrbbc_gc_enter(&frame, roots, 1);
+  rc_fput(&roots[0], new_ary_value(64));
+  for (k = 0; chain[k] != NULL && (inherit || k == 0); k++) {
+    for (j = 0; j < sizeof builtin_params / sizeof builtin_params[0]; j++) {
+      MV sym;
+      int seen = 0;
+      if (strcmp(builtin_params[j].cls, chain[k]) != 0) continue;
+      sym = sym_value(intern(builtin_params[j].name));
+      for (m = 0; m < ary_of(&roots[0])->len && !seen; m++) seen = same_value(&ary_of(&roots[0])->items[m], &sym);
+      if (!seen) mrbbc_ary_push(&roots[0], &sym);
+    }
+  }
+  /* the program's public methods of the class itself */
+  {
+    MV own = nil_value();
+    int mark;
+    mrbbc_ary_new(&own, 8);
+    mark = gc_protect(&own);
+    instance_method_names(&own, c, 0, 1);
+    for (i = 0; i < ary_of(&own)->len; i++) {
+      int seen = 0;
+      for (m = 0; m < ary_of(&roots[0])->len && !seen; m++) seen = same_value(&ary_of(&roots[0])->items[m], &ary_of(&own)->items[i]);
+      if (!seen) mrbbc_ary_push(&roots[0], &ary_of(&own)->items[i]);
+    }
+    gc_unprotect(mark);
+  }
+  rc_fput(dst, roots[0]);
+  mrbbc_gc_leave(&frame);
+  return 1;
 }
 
 /* The Method (unbound: the UnboundMethod, self the class it came from) of table entry bi; self is the receiver or the class */
@@ -36543,8 +36647,8 @@ static void instance_method_names(MV *dst, MClass *c, int inherit, int mode) {
       for (k = 0; k < ary_of(&roots[1])->len && !seen; k++) seen = same_value(&ary_of(&roots[1])->items[k], &sym);
       if (seen) continue;
       mrbbc_ary_push(&roots[1], &sym);
-      if (mode == 2) {
-        if (vis != 1) continue;
+      if (mode == 2 || mode == 3) {
+        if (vis != (mode == 2 ? 1 : 2)) continue;
       } else {
         if (vis == 1 || (mode == 1 && vis == 2)) continue;
       }
@@ -36559,7 +36663,7 @@ static void instance_method_names(MV *dst, MClass *c, int inherit, int mode) {
     static const char *const priv[] = {"initialize", "method_missing", "singleton_method_added", "singleton_method_removed",
                                        "singleton_method_undefined", NULL};
     const char *const *names = mode == 2 ? priv : pub;
-    for (k = 0; names[k] != NULL; k++) {
+    for (k = 0; mode != 3 && names[k] != NULL; k++) {
       MV sym = sym_value(intern(names[k]));
       long m;
       int seen = 0;
@@ -36884,16 +36988,25 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
     case MRBBC_CX_INSTANCE_METHODS:
     case MRBBC_CX_PUBLIC_INSTANCE_METHODS:
     case MRBBC_CX_PRIVATE_INSTANCE_METHODS:
+    case MRBBC_CX_PROTECTED_INSTANCE_METHODS:
       if (scl_owner(recv, &roots_owner)) {
         arity_range(nargs, 0, 1);
         scl_method_names(dst, &roots_owner, nargs == 0 || mrbbc_truthy_ptr(&args[0]),
-                         which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 : 2);
+                         which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 :
+                         which == MRBBC_CX_PROTECTED_INSTANCE_METHODS ? 3 : 2);
         return;
       }
       if (tag_of(recv) != MRBBC_CLS)
         no_method(which == MRBBC_CX_INSTANCE_METHODS ? "instance_methods" :
-                  which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? "public_instance_methods" : "private_instance_methods", recv);
+                  which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? "public_instance_methods" :
+                  which == MRBBC_CX_PROTECTED_INSTANCE_METHODS ? "protected_instance_methods" : "private_instance_methods", recv);
       arity_range(nargs, 0, 1);
+      if (which == MRBBC_CX_PROTECTED_INSTANCE_METHODS && (cls_of(recv) == object_cls() || cls_of(recv)->name == NULL ||
+                                                           (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls))) {
+        /* the core classes define no protected method (CRuby's Integer, Time, Object and the others answer []) */
+        rc_fput(dst, new_ary_value(0));
+        return;
+      }
       if (cls_of(recv) == builtin_cls(BC_SET) && which != MRBBC_CX_PRIVATE_INSTANCE_METHODS && nargs == 1 && !mrbbc_truthy_ptr(&args[0])) {
         /* Set.instance_methods(false): CRuby's public ones (concurrent-ruby's make_synchronized_on_cruby wraps each of them) */
         static const char *const set_methods[] = {
@@ -36914,10 +37027,14 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
         rc_fput(dst, out);
         return;
       }
+      if (which != MRBBC_CX_PRIVATE_INSTANCE_METHODS && cls_of(recv) != object_cls() && cls_of(recv) != basic_cls &&
+          bp_public_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0])))
+        return; /* a core class the table of builtin_params covers (Time): its public methods (it has no protected ones) */
       if (cls_of(recv) == object_cls() || cls_of(recv)->name == NULL || (core_class(cls_of(recv)->name) == cls_of(recv) && cls_of(recv) != basic_cls))
         mrbbc_raise("NotImplementedError", "the instance methods of a core class are not lowered yet");
       instance_method_names(dst, cls_of(recv), nargs == 0 || mrbbc_truthy_ptr(&args[0]),
-                            which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 : 2);
+                            which == MRBBC_CX_INSTANCE_METHODS ? 0 : which == MRBBC_CX_PUBLIC_INSTANCE_METHODS ? 1 :
+                            which == MRBBC_CX_PROTECTED_INSTANCE_METHODS ? 3 : 2);
       return;
     case MRBBC_CX_LAZY:
       arity_range(nargs, 0, 0);
