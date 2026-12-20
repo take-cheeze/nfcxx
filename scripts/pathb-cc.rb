@@ -405,6 +405,8 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
     irpasses << "--shrink-eh-frames" if passes.include?("inline")
     # csky: code is what a microcontroller is short of; the inliner's usual limits grow the engine's C++ by a sixth
     irpasses << "--max-callee=40" << "--max-growth=1.0" if passes.include?("inline") && csky == 1
+    # ... or NFCXX_CSKY_INLINE's options instead (a later option wins): a unit built for speed rather than size
+    irpasses.concat(ENV.fetch("NFCXX_CSKY_INLINE", "").split) if passes.include?("inline") && csky == 1
     raw_ir = "#{ir}.raw"
     FileUtils.cp(ir, raw_ir)
     raw = 1
