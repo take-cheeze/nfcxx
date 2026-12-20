@@ -2407,6 +2407,12 @@ static void set_def_sym_id(MDef *d, long sym) {
 }
 
 #define ROW_SEARCH_BY_INDEX 32 /* rows past which one binary search costs less than the rows' strcmps */
+/* whether the row's name n is name: the first two bytes before the call (a method table's names often share a first
+ * letter, and x, x= and x? a longer start) */
+static inline __attribute__((always_inline)) int row_name_is(const char *n, const char *name) {
+  return n == name || (n[0] == name[0] && (n[0] == '\0' || n[1] == name[1]) && strcmp(n, name) == 0);
+}
+
 static MHit find_hit(MDef *d, const char *name, long *sym) {
   MHit h = {NULL, -1};
   if (name == NULL) {
@@ -2456,7 +2462,7 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
 #endif
       for (i = r->n; i-- > 0;) {
         const char *n = mrun_name(r, i);
-        if (n == name || (n != sym_placeholder && n[0] == name[0] && strcmp(n, name) == 0)) {
+        if (n == name || (n != sym_placeholder && row_name_is(n, name))) {
           h.node = d;
           h.row = i;
           return h;
@@ -2469,7 +2475,7 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
       int i;
       for (i = r->n; i-- > 0;) {
         const char *n = nrun_name(r, i);
-        if (n == name || (n[0] == name[0] && strcmp(n, name) == 0)) {
+        if (row_name_is(n, name)) {
           h.node = d;
           h.row = i;
           return h;
