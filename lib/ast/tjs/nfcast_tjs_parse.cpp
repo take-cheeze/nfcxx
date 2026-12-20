@@ -58,8 +58,9 @@ Node* Parser::parse_statement() {
     if (w == "class") return parse_class();
     if (w == "try") return parse_try();
     if (w == "invalidate") return parse_invalidate();
+    if (w == "property") return parse_property();
     if (w == "throw") return parse_throw();
-    static const char* unsup[] = {"const","let","with","debugger","enum","export","import","extends","property"};
+    static const char* unsup[] = {"const","let","with","debugger","enum","export","import","extends"};
     for (int i = 0; i < 9; i++) if (w == unsup[i]) {
       int l = t.line;
       diagnostics.push_back(std::string("residual: unsupported statement '") + w + "'");
@@ -753,9 +754,63 @@ Node* Parser::parse_invalidate() {
   return n;
 }
 
+Node* Parser::parse_property() {
+  int line = cur().line;
+  advance(); // consume property
+  std::string name = "";
+  if (cur().kind == TK_IDENT || cur().kind == TK_KEYWORD) { name = cur().value; advance(); }
+  Node* n = mk(N_PROPERTY, line);
+  n->s = name;
+  // a[0] = getter (function node or null), a[1] = setter
+  Node* getter = nullptr;
+  Node* setter = nullptr;
+  if (at_op("{")) {
+    advance();
+    while (!eof() && !at_op("}")) {
+      if (cur().kind == TK_KEYWORD && (cur().value == "getter" || cur().value == "setter")) {
+        bool is_get = (cur().value == "getter");
+        int fl = cur().line; advance();
+        // optional name (ignored) and param list
+        if (cur().kind == TK_IDENT || (cur().kind == TK_KEYWORD && cur().value != "function")) {
+          // could be 'getter()' or 'getter name()' - consume stray name if followed by '('
+          Token nxt = (i + 1 < T.size()) ? T[i+1] : T.back();
+          if (nxt.kind == TK_OP && nxt.value == "(") { /* name before params */ }
+        }
+        std::vector<Node*> params;
+        if (at_op("(")) {
+          advance();
+          while (!eof() && !at_op(")")) {
+            if (at_op(",")) { advance(); continue; }
+            if (cur().kind == TK_IDENT || cur().kind == TK_KEYWORD) {
+              Node* p = mk(N_REF, cur().line); p->s = cur().value; advance();
+              params.push_back(p);
+            } else { advance(); }
+            if (at_op(",")) advance();
+          }
+          if (at_op(")")) advance();
+        }
+        Node* body = parse_block();
+        Node* fn = mk(N_FUNCTION, fl);
+        fn->s = is_get ? (name + "_getter") : (name + "_setter");
+        for (Node* p : params) fn->a.push_back(p);
+        if (body) fn->body.push_back(body);
+        if (is_get) getter = fn; else setter = fn;
+      } else {
+        // skip unknown token inside property block
+        advance();
+      }
+    }
+    if (at_op("}")) advance();
+  }
+  n->a.push_back(getter);
+  n->a.push_back(setter);
+  if (at_op(";")) advance();
+  return n;
+}
+
 void print_ast(Node* n, int indent) {
   if (!n) { printf("%*s<null>\n", indent, ""); return; }
-  const char* names[] = {"PROGRAM","BLOCK","VAR","EXPR_STMT","IF","WHILE","DO_WHILE","FOR","FOR_IN","FOR_OF","RETURN","BREAK","CONTINUE","FUNCTION","SWITCH","CASE","DEFAULT","TRY","CATCH","FINALLY","THROW","CLASS","INVALIDATE","LITERAL","REF","THIS","SUPER","ARRAY","OBJECT","DICTIONARY","MEMBER","INDEX","CALL","OPT_CHAIN","NEW","BINOP","TERNARY","UNARY","POSTFIX","ASSIGN","REGEX","UNKNOWN_EXPR","SKIP_STMT","ERROR_STMT"};
+  const char* names[] = {"PROGRAM","BLOCK","VAR","EXPR_STMT","IF","WHILE","DO_WHILE","FOR","FOR_IN","FOR_OF","RETURN","BREAK","CONTINUE","FUNCTION","SWITCH","CASE","DEFAULT","TRY","CATCH","FINALLY","THROW","CLASS","INVALIDATE","PROPERTY","LITERAL","REF","THIS","SUPER","ARRAY","OBJECT","DICTIONARY","MEMBER","INDEX","CALL","OPT_CHAIN","NEW","BINOP","TERNARY","UNARY","POSTFIX","ASSIGN","REGEX","UNKNOWN_EXPR","SKIP_STMT","ERROR_STMT"};
   printf("%*s%s", indent, "", names[n->k]);
   if (!n->s.empty()) printf(" %s", n->s.c_str());
   if (n->k == N_LITERAL && !n->strval.empty()) printf(" %s", n->strval.c_str());

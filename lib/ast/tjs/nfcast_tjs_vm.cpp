@@ -156,6 +156,38 @@ static std::string utf16_substr(const std::string& s, long long start, long long
 
 static VM* g_vm = nullptr;
 static void exec_stmts(const std::vector<Node*>& stmts, Scope& scope, VM& vm);
+
+static Value eval_node(Node* n, Scope& scope, VM& vm);
+static void exec_stmt(Node* n, Scope& scope, VM& vm);
+static void exec_stmts(const std::vector<Node*>& stmts, Scope& scope, VM& vm);
+
+static Value call_fn_node(Node* fn, const std::vector<Value>& args, Scope& closure, VM& vm, Value this_obj) {
+  if (!fn) return Value::nil();
+  auto fn_scope = std::make_shared<Scope>(closure.shared_from_this());
+  fn_scope->this_obj = this_obj;
+  if (fn->k == N_FUNCTION) {
+    for (size_t i = 0; i < fn->a.size(); i++) {
+      Node* p = fn->a[i];
+      if (!p) continue;
+      std::string pname;
+      Node* def = nullptr;
+      if (p->k == N_REF) { pname = p->s; }
+      else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) { pname = p->a[0]->s; def = (p->a.size()>1?p->a[1]:nullptr); }
+      if (pname.empty()) continue;
+      bool has_arg = (i < args.size());
+      Value v = has_arg ? args[i] : Value::nil();
+      if ((!has_arg || v.tag == VT_NIL) && def) v = eval_node(def, *fn_scope, vm);
+      fn_scope->define(pname, v);
+    }
+  }
+  try {
+    if (!fn->body.empty() && fn->body[0]) {
+      if (fn->body[0]->k == N_BLOCK) exec_stmts(fn->body[0]->a, *fn_scope, vm);
+      else exec_stmt(fn->body[0], *fn_scope, vm);
+    }
+  } catch (const Value& ret) { return ret; }
+  return Value::nil();
+}
 static void exec_stmt(Node* n, Scope& scope, VM& vm);
 
 struct BreakSignal {};
@@ -337,9 +369,7 @@ static Value read_target(Node* target, Scope& scope, VM& vm);
 
 static void write_target(Node* target, const Value& value, Scope& scope, VM& vm);
 
-static Value eval_node(Node* n, Scope& scope, VM& vm);
-static void exec_stmt(Node* n, Scope& scope, VM& vm);
-static void exec_stmts(const std::vector<Node*>& stmts, Scope& scope, VM& vm);
+
 
 static Value eval_node(Node* n, Scope& scope, VM& vm) {
   if (!n) return Value::nil();
@@ -368,6 +398,11 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
       return Value::string(n->strval);
     }
     case N_REF: {
+      auto pit = vm.properties.find(n->s);
+      if (pit != vm.properties.end() && pit->second.getter) {
+        Scope* cs = pit->second.closure ? pit->second.closure.get() : &scope;
+        return call_fn_node(pit->second.getter, {}, *cs, vm, Value::nil());
+      }
       return scope.get(n->s);
     }
     case N_THIS: {
@@ -657,6 +692,10 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
                 }
                 return Value::object(fn);
               }
+              auto git = cls->getters.find(prop);
+              if (git != cls->getters.end() && git->second) {
+                return call_fn_node(git->second, {}, *vm.global, vm, obj);
+              }
               if (std::find(cls->fields.begin(), cls->fields.end(), prop) != cls->fields.end()) {
                 if (obj.o->has(prop)) return obj.o->get(prop);
                 return Value::nil();
@@ -889,7 +928,14 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
 
 static Value read_target(Node* target, Scope& scope, VM& vm) {
   if (!target) return Value::nil();
-  if (target->k == N_REF) return scope.get(target->s);
+  if (target->k == N_REF) {
+    auto pit = vm.properties.find(target->s);
+    if (pit != vm.properties.end() && pit->second.getter) {
+      Scope* cs = pit->second.closure ? pit->second.closure.get() : &scope;
+      return call_fn_node(pit->second.getter, {}, *cs, vm, Value::nil());
+    }
+    return scope.get(target->s);
+  }
   if (target->k == N_UNARY && target->s == "*") {
     Value v = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
     if (v.tag == VT_OBJ && v.o && v.o->kind == Obj::OK_REF) {
@@ -899,8 +945,20 @@ static Value read_target(Node* target, Scope& scope, VM& vm) {
   }
   if (target->k == N_MEMBER) {
     Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
-    if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_HASH) return obj.o->get(target->s);
-    if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_ARRAY && target->s == "length") return Value::integer(obj.o->arr.size());
+    if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_HASH) {
+      if (!obj.o->class_name.empty()) {
+        auto cit = vm.classes.find(obj.o->class_name);
+        if (cit != vm.classes.end()) {
+          auto git = cit->second->getters.find(target->s);
+          if (git != cit->second->getters.end() && git->second) {
+            return call_fn_node(git->second, {}, *vm.global, vm, obj);
+          }
+        }
+      }
+      return obj.o->get(target->s);
+    }
+    if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_ARRAY && (target->s == "length" || target->s == "count")) return Value::integer((std::int64_t)obj.o->arr.size());
+    if (obj.tag == VT_STR && target->s == "length") return Value::integer((std::int64_t)utf16_len(obj.s));
     return Value::nil();
   }
   if (target->k == N_INDEX) {
@@ -914,6 +972,14 @@ static Value read_target(Node* target, Scope& scope, VM& vm) {
         if (idx.tag == VT_STR) return obj.o->get(idx.s);
       }
     }
+    if (obj.tag == VT_STR) {
+      long long i = -1;
+      if (idx.tag == VT_INT) i = idx.i;
+      else if (idx.tag == VT_FLOAT) i = (long long)idx.d;
+      std::string ch = utf16_char_at(obj.s, i);
+      if (ch.empty() && (size_t)i >= utf16_len(obj.s)) throw std::runtime_error("string index out of range");
+      return Value::string(ch);
+    }
     return Value::nil();
   }
   return Value::nil();
@@ -921,7 +987,16 @@ static Value read_target(Node* target, Scope& scope, VM& vm) {
 
 static void write_target(Node* target, const Value& value, Scope& scope, VM& vm) {
   if (!target) return;
-  if (target->k == N_REF) { scope.set(target->s, value); return; }
+  if (target->k == N_REF) {
+    auto pit = vm.properties.find(target->s);
+    if (pit != vm.properties.end() && pit->second.setter) {
+      Scope* cs = pit->second.closure ? pit->second.closure.get() : &scope;
+      call_fn_node(pit->second.setter, {value}, *cs, vm, Value::nil());
+      return;
+    }
+    scope.set(target->s, value);
+    return;
+  }
   if (target->k == N_UNARY && target->s == "*") {
     Value v = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
     if (v.tag == VT_OBJ && v.o && v.o->kind == Obj::OK_REF) {
@@ -931,7 +1006,19 @@ static void write_target(Node* target, const Value& value, Scope& scope, VM& vm)
   }
   if (target->k == N_MEMBER) {
     Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
-    if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_HASH) obj.o->set(target->s, value);
+    if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_HASH) {
+      if (!obj.o->class_name.empty()) {
+        auto cit = vm.classes.find(obj.o->class_name);
+        if (cit != vm.classes.end()) {
+          auto sit = cit->second->setters.find(target->s);
+          if (sit != cit->second->setters.end() && sit->second) {
+            call_fn_node(sit->second, {value}, *vm.global, vm, obj);
+            return;
+          }
+        }
+      }
+      obj.o->set(target->s, value);
+    }
     return;
   }
   if (target->k == N_INDEX) {
@@ -1177,6 +1264,14 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       }
       break;
     }
+    case N_PROPERTY: {
+      PropDef pd;
+      pd.getter = (n->a.size() > 0) ? n->a[0] : nullptr;
+      pd.setter = (n->a.size() > 1) ? n->a[1] : nullptr;
+      pd.closure = scope.shared_from_this();
+      vm.properties[n->s] = pd;
+      break;
+    }
     case N_CLASS: {
       auto cls = std::make_shared<ClassDef>();
       cls->name = n->s;
@@ -1191,6 +1286,9 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
             for (Node* decl : st->a) {
               if (decl && !decl->s.empty()) cls->fields.push_back(decl->s);
             }
+          } else if (st->k == N_PROPERTY) {
+            if (st->a.size() > 0 && st->a[0]) cls->getters[st->s] = st->a[0];
+            if (st->a.size() > 1 && st->a[1]) cls->setters[st->s] = st->a[1];
           }
         }
       }

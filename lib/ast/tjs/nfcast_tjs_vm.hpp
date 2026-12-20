@@ -51,6 +51,7 @@ struct Value {
   }
 };
 
+struct Scope;
 struct ClassDef {
   std::string name;
   std::string base;
@@ -58,6 +59,12 @@ struct ClassDef {
   std::map<std::string, Node*> getters;   // property name -> getter function
   std::map<std::string, Node*> setters;   // property name -> setter function
   std::vector<std::string> fields;
+};
+
+struct PropDef {
+  Node* getter = nullptr;
+  Node* setter = nullptr;
+  std::shared_ptr<Scope> closure;
 };
 
 
@@ -134,6 +141,7 @@ struct Scope : public std::enable_shared_from_this<Scope> {
 struct VM {
   std::shared_ptr<Scope> global;
   std::map<std::string, std::shared_ptr<ClassDef>> classes;
+  std::map<std::string, PropDef> properties; // global properties
   std::vector<Value> stack;
   std::vector<std::shared_ptr<Scope>> scope_stack; // for function calls
   std::shared_ptr<Scope> current_scope;
