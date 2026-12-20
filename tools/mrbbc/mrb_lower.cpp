@@ -10423,7 +10423,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // String receiver has no program method, so the dispatch falls through to it
   // unshift and prepend also when the program defines one (a class wrapping an Array, whose prepend forwards to the Array's):
   // the program's own receiver is found first, and the Array's builtin answers the rest
-  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || (n == 0 && name == "lines") || name == "unshift" || name == "prepend"))
+  // slice, except, dig, values_at and concat also when the program defines one (a class's slice(*keys)): the program's own receiver
+  // is found first, and the core receiver's builtin answers the rest (`options.slice(*PARSER_OPTIONS)` on a Hash)
+  const bool splat_fallback = name == "slice" || name == "except" || name == "dig" || name == "values_at" || name == "concat";
+  const int send_more = (!has_blk && k == 0 && (!dispatch || zip_fallback || splat_fallback || (n == 0 && name == "lines") || name == "unshift" || name == "prepend"))
       ? ((n == 1 || n == 2) && name == "slice!" ? kXSliceBang : n <= 1 && name == "rotate" ? kXRotate :
          n <= 1 && name == "rotate!" ? kXRotateBang :
          (name == "unshift" || name == "prepend") ? (n == 15 ? kXUnshiftSplat : kXUnshift) :
