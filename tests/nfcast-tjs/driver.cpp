@@ -59,6 +59,10 @@ var cont = 0;
 for (var m = 0; m < 5; m++) { if (m == 2) continue; cont++; }
 var has_a = "a" in %["a",1];
 var has_z = "z" in %["a",1];
+
+function add(a, b = 10) { return a + b; }
+var def1 = add(1);
+var def2 = add(1, 2);
 )SRC";
   nfcast::tjs::run_source(src);
   auto g = nfcast::tjs::last_global_scope;
@@ -89,6 +93,8 @@ var has_z = "z" in %["a",1];
   check("continue", get("cont").to_str(), "4");
   check("in operator true", get("has_a").to_str(), "true");
   check("in operator false", get("has_z").to_str(), "false");
+  check("default param used", get("def1").to_str(), "11");
+  check("default param overridden", get("def2").to_str(), "3");
   printf("nfcast-tjs OK\n");
   return 0;
 }

@@ -465,11 +465,14 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
           auto fn_scope = std::make_shared<Scope>(callee.o->closure ? callee.o->closure : vm.global);
           fn_scope->this_obj = callee.o->this_obj;
           for (size_t i = 0; i < callee.o->params.size(); i++) {
-            Value v = (i < args.size()) ? args[i] : Value::nil();
+            bool has_arg = (i < args.size());
+            Value v = has_arg ? args[i] : Value::nil();
+            bool use_default = (!has_arg || v.tag == VT_NIL);
+            if (use_default && i < callee.o->param_defaults.size() && callee.o->param_defaults[i]) {
+              v = eval_node(callee.o->param_defaults[i], *fn_scope, vm);
+            }
             if (!callee.o->params[i].empty()) fn_scope->define(callee.o->params[i], v);
           }
-          // handle default values
-          // (defaults are stored in params as "name=default" - simplified: skip for M4)
           try {
             if (callee.o->body->k == N_BLOCK) exec_stmts(callee.o->body->a, *fn_scope, vm);
             else exec_stmt(callee.o->body, *fn_scope, vm);
@@ -507,9 +510,11 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
                 if (mit->second->k == N_FUNCTION) {
                   for (Node* pp : mit->second->a) {
                     if (!pp) continue;
-                    if (pp->k == N_REF) fn->params.push_back(pp->s);
-                    else if (pp->k == N_ASSIGN && !pp->a.empty() && pp->a[0] && pp->a[0]->k == N_REF) fn->params.push_back(pp->a[0]->s);
-                    else if (pp->k == N_LITERAL && pp->strval == "void") fn->params.push_back("");
+                    if (pp->k == N_REF) { fn->params.push_back(pp->s); fn->param_defaults.push_back(nullptr); }
+                    else if (pp->k == N_ASSIGN && !pp->a.empty() && pp->a[0] && pp->a[0]->k == N_REF) {
+                      fn->params.push_back(pp->a[0]->s);
+                      fn->param_defaults.push_back(pp->a.size() > 1 ? pp->a[1] : nullptr);
+                    } else if (pp->k == N_LITERAL && pp->strval == "void") { fn->params.push_back(""); fn->param_defaults.push_back(nullptr); }
                   }
                 }
                 return Value::object(fn);
@@ -608,17 +613,21 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
         auto fn_scope = std::make_shared<Scope>(vm.global);
         fn_scope->this_obj = inst;
         std::vector<std::string> params;
+        std::vector<Node*> ctor_defs;
         if (ctor->k == N_FUNCTION) {
           for (Node* p : ctor->a) {
             if (!p) continue;
-            if (p->k == N_REF) params.push_back(p->s);
-            else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) params.push_back(p->a[0]->s);
-            else if (p->k == N_LITERAL && p->strval == "void") params.push_back("");
+            if (p->k == N_REF) { params.push_back(p->s); ctor_defs.push_back(nullptr); }
+            else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) { params.push_back(p->a[0]->s); ctor_defs.push_back(p->a.size() > 1 ? p->a[1] : nullptr); }
+            else if (p->k == N_LITERAL && p->strval == "void") { params.push_back(""); ctor_defs.push_back(nullptr); }
           }
         }
         for (size_t i = 0; i < params.size(); i++) {
           if (params[i].empty()) continue;
-          Value v = (i < args.size()) ? args[i] : Value::nil();
+          bool has_arg = (i < args.size());
+          Value v = has_arg ? args[i] : Value::nil();
+          bool use_default = (!has_arg || v.tag == VT_NIL);
+          if (use_default && i < ctor_defs.size() && ctor_defs[i]) v = eval_node(ctor_defs[i], *fn_scope, vm);
           fn_scope->define(params[i], v);
         }
         try {
@@ -835,9 +844,11 @@ static void exec_stmt(Node* n, Scope& scope, VM& vm) {
       // Collect param names
       for (Node* p : n->a) {
         if (!p) continue;
-        if (p->k == N_REF) fn->params.push_back(p->s);
-        else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) fn->params.push_back(p->a[0]->s);
-        else if (p->k == N_LITERAL && p->strval == "void") fn->params.push_back(""); // empty param
+        if (p->k == N_REF) { fn->params.push_back(p->s); fn->param_defaults.push_back(nullptr); }
+        else if (p->k == N_ASSIGN && !p->a.empty() && p->a[0] && p->a[0]->k == N_REF) {
+          fn->params.push_back(p->a[0]->s);
+          fn->param_defaults.push_back(p->a.size() > 1 ? p->a[1] : nullptr);
+        } else if (p->k == N_LITERAL && p->strval == "void") { fn->params.push_back(""); fn->param_defaults.push_back(nullptr); }
       }
       fn->closure = scope.shared_from_this();
       if (!n->body.empty()) fn->body = n->body[0];
