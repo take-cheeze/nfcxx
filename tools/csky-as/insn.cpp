@@ -761,7 +761,7 @@ struct Enc {
 				fix(R_IMM16BY4, parse_expr(as, a[0].substr(1, a[0].size() - 2)), 4);
 				return w32(0xeac00000, 1);
 			}
-			return literal32(0xeac00000, label(0), true, 1);
+			return literal32(0xeac00000, parse_expr(as, a[0]), true, 1);
 		case K::Grs:
 			count(2);
 			{

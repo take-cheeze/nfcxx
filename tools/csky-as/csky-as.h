@@ -176,6 +176,18 @@ struct Asm {
 	int dwarf_version = 0; // 0: from the input
 	std::vector<std::string> idents;
 
+	struct Macro {
+		std::vector<std::pair<std::string, std::string>> params; // name, default
+		std::vector<std::string> body;
+	};
+	std::unordered_map<std::string, Macro> macros;
+	unsigned expansions = 0; // \@
+	int depth = 0;
+
+	typedef std::vector<std::pair<int, std::string>> Lines; // line number, statement
+	bool run(const Lines &lines); // false: .end
+	void expand(const Macro &m, const std::string &args);
+
 	Sym *sym(const std::string &name);
 	Sym *temp_sym();
 	Sym *here_sym(); // a label at the current position

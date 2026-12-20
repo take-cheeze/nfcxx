@@ -882,6 +882,123 @@ void Asm::directive(const std::string &d, const std::string &args) {
 
 // ---- statements ----
 
+static std::string first_word(const std::string &s) {
+	std::string t = trim(s);
+	size_t i = 0;
+	while (i < t.size() && t[i] != ' ' && t[i] != '\t')
+		i++;
+	return t.substr(0, i);
+}
+
+void Asm::expand(const Macro &m, const std::string &args) {
+	// arguments are separated by commas, or by blanks when there is no comma
+	std::vector<std::string> a = split_args(args);
+	if (a.size() == 1 && m.params.size() > 1) {
+		std::istringstream in(a[0]);
+		a.clear();
+		for (std::string w; in >> w;)
+			a.push_back(w);
+	}
+	if (a.size() > m.params.size())
+		fatal("too many macro arguments");
+	std::map<std::string, std::string> values;
+	for (size_t i = 0; i < m.params.size(); i++)
+		values[m.params[i].first] = i < a.size() && !a[i].empty() ? a[i] : m.params[i].second;
+	std::string at = std::to_string(expansions++);
+	Lines lines;
+	for (const std::string &b : m.body) {
+		std::string out;
+		for (size_t i = 0; i < b.size(); i++) {
+			if (b[i] != '\\' || i + 1 >= b.size()) {
+				out += b[i];
+				continue;
+			}
+			if (b[i + 1] == '@') {
+				out += at;
+				i++;
+				continue;
+			}
+			if (b.compare(i + 1, 2, "()") == 0) {
+				i += 2;
+				continue;
+			}
+			size_t j = i + 1;
+			while (j < b.size() && (isalnum((unsigned char)b[j]) || b[j] == '_'))
+				j++;
+			auto v = values.find(b.substr(i + 1, j - i - 1));
+			if (v == values.end())
+				out += b[i];
+			else {
+				out += v->second;
+				i = j - 1;
+			}
+		}
+		lines.push_back({lineno, out});
+	}
+	if (++depth > 100)
+		fatal("macros nested too deeply");
+	run(lines);
+	depth--;
+}
+
+bool Asm::run(const Lines &lines) {
+	for (size_t i = 0; i < lines.size(); i++) {
+		lineno = lines[i].first;
+		std::string s = trim(lines[i].second), op = first_word(s);
+		if (s == ".end")
+			return false;
+		if (op != ".macro" && op != ".rept") {
+			auto m = macros.find(op);
+			if (m != macros.end())
+				expand(m->second, trim(s.substr(op.size())));
+			else
+				statement(s);
+			continue;
+		}
+		std::string head = trim(s.substr(op.size()));
+		Lines body;
+		int nest = 1;
+		for (i++; i < lines.size(); i++) {
+			std::string w = first_word(lines[i].second);
+			if (w == ".macro" || w == ".rept")
+				nest++;
+			else if ((w == ".endm" || w == ".endr") && !--nest)
+				break;
+			body.push_back(lines[i]);
+		}
+		if (i == lines.size())
+			fatal(op + " without its end");
+		if (op == ".rept") {
+			int64_t n;
+			if (!constant(parse_expr(*this, head), n))
+				fatal(".rept: constant expected");
+			while (n-- > 0)
+				if (!run(body))
+					return false;
+			continue;
+		}
+		size_t e = head.find_first_of(" \t,");
+		std::string name = head.substr(0, e);
+		Macro m;
+		std::istringstream in(e == std::string::npos ? "" : head.substr(e));
+		std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		for (char &c : all)
+			if (c == ',')
+				c = ' ';
+		std::istringstream words(all);
+		for (std::string w; words >> w;) {
+			size_t eq = w.find('=');
+			std::string p = w.substr(0, eq);
+			p = p.substr(0, p.find(':'));
+			m.params.push_back({p, eq == std::string::npos ? "" : w.substr(eq + 1)});
+		}
+		for (auto &l : body)
+			m.body.push_back(l.second);
+		macros[name] = m;
+	}
+	return true;
+}
+
 void Asm::statement(const std::string &stmt) {
 	std::string s = trim(stmt);
 	// labels
@@ -932,8 +1049,8 @@ void Asm::statement(const std::string &stmt) {
 }
 
 // The source without comments, one statement per entry, with line numbers.
-static std::vector<std::pair<int, std::string>> statements(const std::string &src) {
-	std::vector<std::pair<int, std::string>> out;
+static Asm::Lines statements(const std::string &src) {
+	Asm::Lines out;
 	std::string cur;
 	int line = 1, start = 1;
 	for (size_t i = 0; i < src.size(); i++) {
@@ -1014,12 +1131,7 @@ int main(int argc, char **argv) {
 	as.data = as.section(".data", "", 1, 3, 0);
 	as.bss = as.section(".bss", "", 8, 3, 0);
 	as.cur = as.text;
-	for (auto &st : statements(src)) {
-		as.lineno = st.first;
-		if (trim(st.second) == ".end")
-			break;
-		as.statement(st.second);
-	}
+	as.run(statements(src));
 	as.finish();
 	as.relax();
 	as.line_finish();
