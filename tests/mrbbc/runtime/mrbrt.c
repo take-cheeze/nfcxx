@@ -4805,8 +4805,12 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     outer = cls_of(target);
   }
   if (!native && outer == object_cls() &&
-      (strcmp(name, "File") == 0 || strcmp(name, "IO") == 0 || strcmp(name, "Dir") == 0))
-    mrbbc_raise("NotImplementedError", "reopening a host class is not lowered yet");
+      (strcmp(name, "File") == 0 || strcmp(name, "IO") == 0 || strcmp(name, "Dir") == 0)) {
+    /* the runtime's own File, IO or Dir class (host_class) is reopened: the defs go on it (ActiveSupport's `class IO; def as_json`),
+     * and a superclass restated (`class File < IO`) is the one it has */
+    set_obj(dst, MRBBC_CLS, host_class(name));
+    return;
+  }
   if (tag_of(super) != MRBBC_NIL) {
     char msg[160];
     if (tag_of(super) != MRBBC_CLS) {
