@@ -1,0 +1,1 @@
+- `--target=csky`: `__builtin_setjmp`/`longjmp`/`unwind_init`, variable length arrays, `asm goto`, packed structs by value, smaller and faster generated code.

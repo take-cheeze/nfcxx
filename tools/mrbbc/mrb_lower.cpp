@@ -6554,6 +6554,14 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
     for (const mrb::Irep &child : irep.reps) walk(child);
   };
   walk(root);
+  // an ancestor named by a constant the program assigns (`M2 = M; include M2`, `B = A; class K < B`): the module or class
+  // it names is not the one its last name does, so the ancestor check by name cannot see it
+  for (const std::string &a : sh.ancestor_names) {
+    for (const std::string &full : sh.def_nonclass) {
+      const std::size_t p = full.rfind("::");
+      if ((p == std::string::npos ? full : full.substr(p + 2)) == a) sh.ancestors_unknown = true;
+    }
+  }
   static_const_prepare_hook(sh, root);
 }
 
@@ -7058,9 +7066,12 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
     auto def_of = [&](const mrb::Irep &irep, const std::string &name) -> std::string {
       if (name.empty()) return "?";
       const CRes r = const_resolve(sh, irep, name);
-      if (r.kind == CKind::Lexical || r.kind == CKind::Top) return r.def;
-      if (r.kind == CKind::Native) return name;
-      return "?";
+      std::string got = "?";
+      if (r.kind == CKind::Lexical || r.kind == CKind::Top) got = r.def;
+      else if (r.kind == CKind::Native) got = name;
+      // a constant the program assigns holds whatever the assignment gave it (a module under another name): not known
+      if (sh.def_nonclass.count(got) != 0) return "?";
+      return got;
     };
     for (const Shared::ClassDecl &cd : sh.class_decls) {
       const std::string sup = cd.sup_state == 1 ? def_of(*cd.irep, cd.sup) : cd.sup_state == 3 ? std::string("?") : std::string();

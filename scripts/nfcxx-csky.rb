@@ -36,8 +36,13 @@ until args.empty?
   when /\A-[IDU]./, /\A-isystem./, /\A-idirafter./, /\A-std=/, "-g", /\A-g[0-3]\z/, "-ffreestanding", "-nostdinc",
        "-funsigned-char", "-fsigned-char", "-fshort-wchar", /\A--ir-opt=/, /\A--keep=/
     front << a
-  when /\A-O/, /\A-W[^l]/, "-Wall", "-fexceptions", "-ffunction-sections", "-fdata-sections", "-fno-rtti", /\A-mcpu=ck803/
-    nil   # Path B always optimizes; the rest has no effect on it
+  # Path B always optimizes; the headers ask by these macros (libstdc++ keeps its assertions, with their names and file
+  # paths as strings, in a build that is not optimized)
+  when "-O0" then nil
+  when "-Os", "-Oz" then front.push("-D__OPTIMIZE__", "-D__OPTIMIZE_SIZE__")
+  when /\A-O/ then front.push("-D__OPTIMIZE__")
+  when /\A-W[^l]/, "-Wall", "-fexceptions", "-ffunction-sections", "-fdata-sections", "-fno-rtti", /\A-mcpu=ck803/
+    nil   # no effect on Path B
   when "-x" then die("--target=csky: -x is not supported")
   when /\.(c|cc|cpp|cxx|C)\z/
     a.start_with?("-") ? link << a : (sources[link.size] = a; link << nil)

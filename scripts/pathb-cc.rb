@@ -403,6 +403,8 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
     # functions are inlined as before. NFCXX_INLINE_MAX_CALLER=0 turns the cap off.
     irpasses << "--max-caller=#{ENV.fetch("NFCXX_INLINE_MAX_CALLER", "30000")}" if passes.include?("inline")
     irpasses << "--shrink-eh-frames" if passes.include?("inline")
+    # csky: code is what a microcontroller is short of; the inliner's usual limits grow the engine's C++ by a sixth
+    irpasses << "--max-callee=40" << "--max-growth=1.0" if passes.include?("inline") && csky == 1
     raw_ir = "#{ir}.raw"
     FileUtils.cp(ir, raw_ir)
     raw = 1
