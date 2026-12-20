@@ -856,15 +856,8 @@ static size_t pool_chunk_upper(uintptr_t p) {
 }
 
 static PoolChunk *pool_chunk_of(uintptr_t p) {
-  /* marking and sweeping ask about neighbouring objects: the last chunk found is checked before the search (chunks do not
-   * overlap, so any that holds p is the one) */
-  static size_t last;
-  size_t i;
-  if (last < pool_nchunks && p - pool_chunks[last].base < POOL_CHUNK) return &pool_chunks[last];
-  i = pool_chunk_upper(p);
-  if (i == 0 || p - pool_chunks[i - 1].base >= POOL_CHUNK) return NULL;
-  last = i - 1;
-  return &pool_chunks[i - 1];
+  size_t i = pool_chunk_upper(p);
+  return i != 0 && p - pool_chunks[i - 1].base < POOL_CHUNK ? &pool_chunks[i - 1] : NULL;
 }
 
 static int pool_chunk_add(const char *chunk) {
@@ -5858,27 +5851,8 @@ static long ivl_find_rom_scan(const unsigned char *p, long n, long k) {
   }
   return -1;
 }
-/* a class with many variables is searched over and over for the same few: a ROM layout never changes, so the slot found in
- * one stays the answer for (layout, length, index) */
-#define IVL_MEMO 64
-static struct IvlMemo { const unsigned char *ivl; uint16_t k; uint8_t n, j; } ivl_memo[IVL_MEMO];
 static long ivl_find_rom(const MClass *c, long k) {
-  const unsigned char *p = c->ivl;
-  const unsigned n = c->ivl_n;
-  struct IvlMemo *m;
-  long j;
-  if (k < 0) return -1;
-  if (n <= 8) return ivl_find_rom_scan(p, (long)n, k);
-  m = &ivl_memo[((size_t)k ^ (size_t)(uintptr_t)p >> 1) & (IVL_MEMO - 1)];
-  if (m->ivl == p && m->k == k && m->n == n) return m->j;
-  j = ivl_find_rom_scan(p, (long)n, k);
-  if (j >= 0) {
-    m->ivl = p;
-    m->k = (uint16_t)k;
-    m->n = (uint8_t)n;
-    m->j = (uint8_t)j;
-  }
-  return j;
+  return k < 0 ? -1 : ivl_find_rom_scan(c->ivl, (long)c->ivl_n, k);
 }
 /* the slot of the symbol sym in c's layout, or -1 */
 static long ivl_find(const MClass *c, long sym) {
@@ -15879,21 +15853,10 @@ static int gem_token(const char *tokens, const char *cls, int singleton) {
 }
 
 static int program_class(const MClass *c) {
-  /* the answers lately given: a registered class stays registered, and one that was not is still not while nothing has been
-   * put in front of the registry since (the builtin classes are not in it, so a miss walks all of it) */
-  static struct { const MClass *c, *head; int in; } seen[16];
-  const size_t at = (size_t)((uintptr_t)c >> 4) & 15;
-  const MClass *r;
-  if (c->anon || c->is_struct || c->is_data) return 1;
-  if (seen[at].c == c) {
-    if (seen[at].in) return 1;
-    if (seen[at].head == class_registry) return 0;
+  for (r = class_registry; r != NULL; r = r->next) {
+    if (r == c) return 1;
   }
-  for (r = class_registry; r != NULL && r != c; r = r->next) {}
-  seen[at].c = c;
-  seen[at].head = class_registry;
-  seen[at].in = r != NULL;
-  return r != NULL;
+  return 0;
 }
 
 static int gem_removed(const MV *recv, const char *name, const char *tokens) {
