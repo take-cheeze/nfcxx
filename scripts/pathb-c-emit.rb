@@ -2,9 +2,11 @@
 # backend"), so any C compiler builds a lowered program: the host's cc, a cross gcc for 32-bit Arm (armhf Linux), or
 # arm-none-eabi-gcc for a Cortex-M such as the Wio Terminal's ATSAMD51 (QBE has no 32-bit Arm target).
 #
-# Usage: scripts/mrb.rb scripts/pathb-c-emit.rb [--presym=HEADER] [FILE.ir | -]
+# Usage: scripts/mrb.rb scripts/pathb-c-emit.rb [--presym=HEADER] [--pack-call-names] [FILE.ir | -]
 # C on stdout (reads stdin for '-' or no argument). --presym: also define nfcx_presym_names, the table of HEADER
 # (gen_presym.rb's) for a program built with -DNFCX_PRESYM_EXTERN, its names in the symbol blob not stored again.
+# --pack-call-names (with mrbbc_lower --sym-ids): a send's name (its offset in the symbol blob) and its meta go in one
+# constant, not an address of its own.
 #
 # Exit status:
 #   0  the C was written
@@ -198,8 +200,9 @@ end
 # ------------------------------------------------------------------ the emitter
 
 class CEmit
-  def initialize(presym = nil)
+  def initialize(presym = nil, pack_call_names = false)
     @presym = presym
+    @pack_call_names = pack_call_names
     @out = []
     @long_bytes = nil
     @ptr_bytes = nil
@@ -373,10 +376,12 @@ class CEmit
     end
     o.concat(tail_aliases(@aliases))
     o.concat(presym_table) if @presym
+    wrapper = @pack_call_names ? pack_call_names(body) : []
     globals.each { |g| o << emit_global(g) if @data_used[g[1].to_s] }
     o << ""
     fns.each { |f| o << prototype(f[1].to_s) + ";" }
     o << ""
+    o.concat(wrapper)
     o.concat(body)
     o.join("\n") + "\n"
   end
@@ -392,6 +397,29 @@ class CEmit
       "  " + (at ? "#{blob} + #{at}" : lit) + ","
     end
     ["const char *const nfcx_presym_names[#{rows.size}] = {", *rows, "};"]
+  end
+
+  PACK_META = 13 # bits of a mrbbc_find_and_call_nb4 meta; the name's offset in the blob takes the other 19
+
+  # Rewrite each mrbbc_find_and_call_nb4 whose meta and name fit one constant, and return the function they call.
+  def pack_call_names(body)
+    at = @aliases.to_h
+    call = /(?<![\w])mrbbc_find_and_call_nb4\(\(long\)(\d+)L, (r\d+), (r\d+), \(void \*\)(d_\w+)\)/
+    packed = false
+    body.each do |fn|
+      fn.gsub!(call) do |m|
+        meta = $1.to_i
+        off = at[$4]
+        next m unless off && meta < (1 << PACK_META) && off < (1 << (32 - PACK_META))
+        packed = true
+        "mrbbc_find_and_call_nbk(#{meta | (off << PACK_META)}UL, #{$2}, #{$3})"
+      end
+    end
+    return [] unless packed
+    ["static __attribute__((noinline)) int mrbbc_find_and_call_nbk(unsigned long k, MV *self, MV *dst) {",
+     "  return mrbbc_find_and_call_nb4((long)(k & #{(1 << PACK_META) - 1}UL), self, dst,",
+     "                                 (void *)(#{@data["mrbbc_symblob"]} + (k >> #{PACK_META})));",
+     "}", ""]
   end
 
   def c_comment(s)
@@ -1191,15 +1219,16 @@ end
 
 def main(argv)
   presym = argv.find { |a| a.start_with?("--presym=") }
-  argv -= [presym]
+  pack = argv.include?("--pack-call-names")
+  argv -= [presym, "--pack-call-names"]
   presym &&= read_text(presym.delete_prefix("--presym="))
   if argv.length > 1
-    $stderr.write("usage: pathb-c-emit.rb [--presym=HEADER] [FILE.ir | -]\n")
+    $stderr.write("usage: pathb-c-emit.rb [--presym=HEADER] [--pack-call-names] [FILE.ir | -]\n")
     return 1
   end
   src = (argv.empty? || argv[0] == "-") ? $stdin.read : read_text(argv[0])
   begin
-    out = CEmit.new(presym).emit_module(parse_forms(tokenize(src)))
+    out = CEmit.new(presym, pack).emit_module(parse_forms(tokenize(src)))
   rescue Refused => e
     $stderr.write("refused: #{e.message}\n")
     return 3
