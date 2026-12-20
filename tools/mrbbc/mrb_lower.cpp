@@ -996,6 +996,7 @@ bool g_visibility_used = false;  // the program names a visibility keyword: expl
 bool g_loads_code = false;
 const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
 const std::vector<UntypedNative> *g_untyped_natives = nullptr;  // --untyped-natives' table
+const std::vector<ModuleNative> *g_module_natives = nullptr;  // --module-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
 bool g_no_flt_inline = false;
@@ -10251,6 +10252,32 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       const std::string blk = nil_block(c, "sgnil" + std::to_string(in.pc) + sfx);
       c.line(method_call(sh, m, ca.argv, c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " + ca.kw));
       emit_unwind_check(c);
+      g_direct_sites.insert({&c.irep, in.pc});
+      return;
+    }
+  }
+  // MODULE_NATIVE: a native module function on the constant module, whose C entry does the call when its arguments have the
+  // types it takes (else it gives 0 and the send dispatches). The program must not give the module a method of the name.
+  if (plain_recv && ty_is_mod(c.send_fact) && g_module_natives != nullptr && !g_module_mode && !g_chain_unknown_global &&
+      bindable_name(sh, name, true) && g_binding.foreign_singletons.count(name) == 0) {
+    const std::string &owner = g_fact_classes.at(static_cast<std::size_t>(c.send_fact - kTyModBase));
+    const ModuleNative *row = nullptr;
+    for (const ModuleNative &m : *g_module_natives) {
+      if (m.owner == owner && m.method == name && m.arity == static_cast<int>(n)) row = &m;
+    }
+    if (row != nullptr && g_binding.singletons.count({owner, name}) == 0 && !direct_visibility_blocked(sh, owner, name)) {
+      std::string call = "nfcx_modfn_" + row->symbol + "\" " + c.reg(a);
+      for (unsigned i = 1; i <= n; ++i) call += " " + c.reg(a + i);
+      const std::string ran = c.fresh(), no = c.fresh();
+      c.line("(let " + ran + " int (call int &\"" + call + "))");
+      c.line("(let " + no + " bool (eq int " + ran + " (const int 0)))");
+      c.line("(if " + no + " (then");
+      c.no_recv_guard = true;
+      lower_send(c, sh, in, name, a, n, k, has_blk, mode, sfx + "m", closed_blk);
+      c.no_recv_guard = false;
+      c.line(") (else");
+      emit_unwind_check(c);
+      c.line("))");
       g_direct_sites.insert({&c.irep, in.pc});
       return;
     }
@@ -26052,6 +26079,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
+  g_module_natives = &options.module_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -26082,6 +26110,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   sh.keep_names.insert(options.keep_names.begin(), options.keep_names.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   for (const UntypedNative &u : options.untyped_natives) sh.native_names.insert(u.method);  // and an untyped one
+  for (const ModuleNative &m : options.module_natives) sh.native_names.insert(m.method);
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
@@ -26169,6 +26198,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
+  g_module_natives = &options.module_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
@@ -26186,6 +26216,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   sh.keep_names.insert(options.keep_names.begin(), options.keep_names.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   for (const UntypedNative &u : options.untyped_natives) sh.native_names.insert(u.method);  // and an untyped one
+  for (const ModuleNative &m : options.module_natives) sh.native_names.insert(m.method);
   if (g_module_mode) sh.native_names.insert("initialize");
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
@@ -26794,6 +26825,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
   g_untyped_natives = &options.untyped_natives;
+  g_module_natives = &options.module_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -26819,6 +26851,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   sh.keep_names.insert(options.keep_names.begin(), options.keep_names.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
   for (const UntypedNative &u : options.untyped_natives) sh.native_names.insert(u.method);  // and an untyped one
+  for (const ModuleNative &m : options.module_natives) sh.native_names.insert(m.method);
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
