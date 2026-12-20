@@ -958,6 +958,7 @@ bool g_visibility_used = false;  // the program names a visibility keyword: expl
 // nowhere may be the loaded file's, so a self call of one is refused rather than a NoMethodError (type_class_prepare)
 bool g_loads_code = false;
 const std::vector<TypedNative> *g_typed_natives = nullptr;  // --typed-natives' table
+const std::vector<UntypedNative> *g_untyped_natives = nullptr;  // --untyped-natives' table
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
 bool g_no_flt_inline = false;
@@ -8797,10 +8798,19 @@ void exact_core_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std
 // guarded by a class test of the row's owner (emitted by lower_send, NATIVE_WRAPPER; c.typed_guard), and a receiver of any
 // other class takes the dispatch. An exact instance (the result of a `new` the program's own `new` and `allocate` never
 // touch, ty_inst_x) names its class exactly, so the table's owner must be that class.
+void untyped_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts,
+                            const std::string &name, unsigned n);
+
 void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts) {
   c.typed_pc = SIZE_MAX;
   c.typed_guard.clear();
-  if (g_typed_natives == nullptr || in.op != mrb::OP_SEND) return;
+  if (g_typed_natives == nullptr) return;
+  if (in.op == mrb::OP_SEND0 && in.args.at(1) < c.irep.syms.size()) {
+    // a send with no arguments: only an untyped row takes it (the typed rows are SEND's, as before)
+    untyped_direct_prepare(c, sh, in, facts, sym_at(c.irep, in.args.at(1), in.pc), 0);
+    return;
+  }
+  if (in.op != mrb::OP_SEND) return;
   const unsigned n = in.args.at(2) & 0x0f, k = in.args.at(2) >> 4;
   if (n >= 15 || k != 0 || in.args.at(1) >= c.irep.syms.size()) return;
   const auto rf = facts.find(in.args.at(0));
@@ -8829,7 +8839,11 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
     }
     if (rows != 1) row = nullptr;
   }
-  if (row == nullptr || row->params.size() != n) return;
+  if (row == nullptr) {
+    untyped_direct_prepare(c, sh, in, facts, name, n);
+    return;
+  }
+  if (row->params.size() != n) return;
   if (!name_is_builtin_only(sh, name)) return;
   std::vector<std::string> params;
   for (unsigned i = 1; i <= n; ++i) {
@@ -8842,6 +8856,67 @@ void typed_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const s
   c.typed_pc = in.pc;
   c.typed_sym = row->symbol;
   c.typed_params = params;
+  if (rf == facts.end()) c.typed_guard = row->owner;
+}
+
+// The untyped native a send calls directly (untyped_direct_prepare; emit_typed_direct): the table's row of the name for the
+// receiver's owner (a proven receiver), or the one row of the name when no typed row has it (an unproven receiver, guarded by
+// the owner's class word as a typed row is). The row must be public, of a fixed arity the send's argument count matches, and
+// its owner a class the program defines. The arguments are the boxed registers (MV). A row with no type information takes no
+// Float argument (one may be held unboxed); a derived row (typed: its mrb_get_args format's types) takes each argument whose
+// fact is its parameter's type (small Integer, Float or bool), and dispatches otherwise. The name is the table's alone
+// (name_is_builtin_only), as for a typed row.
+void untyped_direct_prepare(Ctx &c, const Shared &sh, const mrb::Insn &in, const std::map<std::uint32_t, int> &facts,
+                            const std::string &name, unsigned n) {
+  if (g_untyped_natives == nullptr) return;
+  const auto rf = facts.find(in.args.at(0));
+  const UntypedNative *row = nullptr;
+  if (rf != facts.end() && !ty_is_inst(rf->second) && !ty_is_inst_x(rf->second)) return;  // not an instance: no owner is proven
+  if (rf != facts.end()) {
+    const int kind = rf->second;
+    const std::string owner = g_fact_classes.at(static_cast<std::size_t>(ty_is_inst_x(kind) ? inst_x_id(kind) : (kind - kTyObj) / 2));
+    for (const UntypedNative &u : *g_untyped_natives) {
+      if (u.owner == owner && u.method == name) row = &u;
+    }
+  } else {
+    // a typed row of the name is the typed rules' (typed_direct_prepare): the guard takes one owner only
+    if (g_typed_natives != nullptr) {
+      for (const TypedNative &t : *g_typed_natives) {
+        if (t.method == name) return;
+      }
+    }
+    unsigned rows = 0;
+    for (const UntypedNative &u : *g_untyped_natives) {
+      if (u.method == name) {
+        row = &u;
+        ++rows;
+      }
+    }
+    if (rows != 1) row = nullptr;
+  }
+  if (row == nullptr || row->visibility != "public" || row->arity < 0 || static_cast<unsigned>(row->arity) != n) return;
+  if (row->symbol.empty() || g_class_chain.count(row->owner) == 0 || !name_is_builtin_only(sh, name)) return;
+  if (direct_visibility_blocked(sh, row->owner, name)) return;  // the program makes the name private or protected somewhere
+  for (unsigned i = 1; i <= n; ++i) {
+    const auto f = facts.find(in.args.at(0) + i);
+    if (!row->typed) {
+      if (f != facts.end() && f->second == kTyFlt) return;  // no type information: a Float is refused, as before
+      continue;
+    }
+    // a derived row: each argument's fact is its parameter's type (typed_direct_prepare's check), else the send dispatches
+    const std::string &t = row->params[i - 1];
+    const int want = t == "int64_t" ? kTySmall : t == "double" ? kTyFlt : kTyBool;
+    if (f == facts.end() || f->second != want) return;
+  }
+  // at a specialized site with a Float argument, the Float may be held unboxed (the note in lower_send's plain_recv), and no
+  // guard boxes it at this call: the send dispatches, for a derived row too, and the lowering says so
+  if (c.spec_name == name && std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) != 0) {
+    if (row->typed) std::fprintf(stderr, "mrbbc_lower: note: %s: a derived native's Float argument at a specialized site is dispatched (no guard boxes it)\n", name.c_str());
+    return;
+  }
+  c.typed_pc = in.pc;
+  c.typed_sym = row->symbol;
+  c.typed_params.assign(n, "MV");
   if (rf == facts.end()) c.typed_guard = row->owner;
 }
 
@@ -9585,6 +9660,10 @@ void emit_typed_direct(Ctx &c, const mrb::Insn &in, unsigned a) {
   for (std::size_t i = 0; i < c.typed_params.size(); ++i) {
     const std::string addr = c.reg(a + 1 + static_cast<unsigned>(i));
     const std::string &t = c.typed_params[i];
+    if (t == "MV") {  // an untyped native's argument: its boxed register (untyped_direct_prepare)
+      call += " " + addr;
+      continue;
+    }
     std::string v = c.fresh();
     if (t == "double") {
       v = flt_load(c, addr);
@@ -25072,6 +25151,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_call_facts = options.call_facts;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
+  g_untyped_natives = &options.untyped_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -25099,6 +25179,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   sh.keep_names.insert(options.keep_names.begin(), options.keep_names.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
+  for (const UntypedNative &u : options.untyped_natives) sh.native_names.insert(u.method);  // and an untyped one
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
@@ -25185,6 +25266,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_call_facts = options.call_facts;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
+  g_untyped_natives = &options.untyped_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_sym_ids = options.sym_ids && !options.module_mode;
@@ -25199,6 +25281,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   sh.keep_names.insert(options.keep_names.begin(), options.keep_names.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
+  for (const UntypedNative &u : options.untyped_natives) sh.native_names.insert(u.method);  // and an untyped one
   if (g_module_mode) sh.native_names.insert("initialize");
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);
@@ -25799,6 +25882,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_call_facts = options.call_facts;
   g_static_dyn_sends = options.static_dynamic_sends;
   g_typed_natives = &options.typed_natives;
+  g_untyped_natives = &options.untyped_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
   g_enter_inline = !options.no_enter_inline;
@@ -25821,6 +25905,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   sh.native_names.insert(options.native_methods.begin(), options.native_methods.end());
   sh.keep_names.insert(options.keep_names.begin(), options.keep_names.end());
   for (const TypedNative &t : options.typed_natives) sh.native_names.insert(t.method);  // a typed native is a native method
+  for (const UntypedNative &u : options.untyped_natives) sh.native_names.insert(u.method);  // and an untyped one
   if (g_module_mode) sh.native_names.insert("initialize");  // an earlier or later module's initialize is looked up too
   if (options.prune_uncalled) sh.pruned = prune_uncalled_bodies(module, options);
   setup_gems(sh, module, options);

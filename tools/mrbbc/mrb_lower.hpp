@@ -24,6 +24,21 @@ struct TypedNative {
   std::vector<std::string> params;
 };
 
+// An untyped native (tests/mrbbc/runtime/cruby_compat/gen_names.rb --table writes the table): the Ruby owner and method it
+// defines, the C symbol of its function (nfcx_shim_<symbol> is its direct entry: MV *ret, MV *self and one MV * per argument),
+// its arity, its visibility ("public", "private" or "protected") and its parameter types. A row with no type information
+// (typed == false: a CRuby rb_define_method, or any row the table gives "-") takes its arguments as they are. A derived row
+// (typed == true: an mruby native whose mrb_get_args format gives its types, int64_t, double or bool) takes an argument only
+// when the argument's fact is the parameter's type (untyped_direct_prepare). Only a public row of a fixed arity is ever called
+// directly; the others, and any name the table does not give, are dispatched.
+struct UntypedNative {
+  std::string owner, method, symbol;
+  int arity = -1;
+  std::string visibility = "public";
+  bool typed = false;
+  std::vector<std::string> params;  // the parameter types of a typed row, one per argument
+};
+
 // The value layout of the registers: value_bytes 8 (a 64-bit tagged word, the default), 4 (a 32-bit word) or 16 (a tag
 // byte and an int64). The runtime must be built with the same MRBBC_VALUE (tests/mrbbc/runtime/mrbrt.h).
 struct LowerOptions {
@@ -32,6 +47,10 @@ struct LowerOptions {
   // row's C entry point directly (typed_direct_prepare), so the program must link nfcx_shim_<symbol> (--shims). A send to an
   // unproven receiver is tested for the row's owner's class first (NATIVE_WRAPPER), when the program defines that class.
   std::vector<TypedNative> typed_natives;
+  // --untyped-natives=FILE: the table of untyped natives (gen_names.rb --table). A send the facts prove to a public row's owner
+  // (or an unproven receiver, when no typed row and only this one has the name) calls the row's nfcx_shim_<symbol> with the
+  // boxed argument registers (untyped_direct_prepare); the program must link that shim. Everything else dispatches.
+  std::vector<UntypedNative> untyped_natives;
   // --world-methods=FILE: the method table of the world the boot recorded (tools/world/world_methods.rb writes it from a
   // manifest). Read only to annotate the census: a "not defined by the program" refusal says whether the world defines its
   // name along its owner's chain. Nothing is lowered differently.
