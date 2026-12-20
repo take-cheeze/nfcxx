@@ -641,7 +641,8 @@ static const unsigned char kind_tags[GC_TIME + 1] = {
     MRBBC_INT,     MRBBC_STR, MRBBC_ARY,   MRBBC_HASH,    MRBBC_INT, MRBBC_OBJ,   MRBBC_INT,   MRBBC_INT,  MRBBC_CLS,
     MRBBC_INT,     MRBBC_BLK, MRBBC_FOREIGN, MRBBC_FLT,   MRBBC_REGEXP, MRBBC_MATCH, MRBBC_RANGE, MRBBC_BIG, MRBBC_CPX,
     MRBBC_TIME};
-static inline int kind_tag(int kind) { return (unsigned)kind <= GC_TIME ? kind_tags[kind] : MRBBC_INT; }
+/* (every tag_of of a heap value goes through it: a call of its own costs more than the lookup) */
+static inline __attribute__((always_inline)) int kind_tag(int kind) { return (unsigned)kind <= GC_TIME ? kind_tags[kind] : MRBBC_INT; }
 #endif
 
 /* The value representation (mrbrt.h, MRBBC_VALUE). The rest of the runtime reads and makes values only through these. */
