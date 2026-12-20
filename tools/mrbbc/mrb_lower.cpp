@@ -408,6 +408,7 @@ struct Shared {
   std::vector<std::pair<std::string, std::string>> aliases;  // alias name -> original name (ALIAS)
   std::map<std::string, std::vector<int>> methods_named;  // a name -> the numbers of the method bodies its TDEFs give
   // direct_static_prepare: what could subclass a class, or bind a name other than its one definition
+  bool static_mixins = false;                    // LowerOptions::static_mixins
   bool direct_disabled = false;                 // a refinement, prepend, extend, eval, or a removal of a method by name
   bool visibility_all = false;                  // bare private/protected at top level or dynamic visibility call
   std::set<std::string> visibility_scopes;      // class/module scopes that call bare private/protected/module_function
@@ -7915,7 +7916,8 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           // (an explicit receiver and a name with an argument: `mod.send(method, module)`)
           if ((name == "send" || name == "__send__" || name == "public_send") && (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB)) {
             std::string lit;
-            if (n == 15 || (n >= 2 && !literal_name(*irep, insns, i, in.args[0] + 1, lit))) sh.direct_disabled = true;
+            if (!sh.static_mixins && (n == 15 || (n >= 2 && !literal_name(*irep, insns, i, in.args[0] + 1, lit))))
+              sh.direct_disabled = true;
           }
           if (name == "new" && !zero && in.args[2] != 0) new_with_arg = true;
           if (name == "private" || name == "protected" || name == "module_function" || name == "private_class_method") {
@@ -25866,6 +25868,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   collect_define_methods(sh);
   const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
+  sh.static_mixins = options.static_mixins;
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
@@ -25969,6 +25972,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   collect_define_methods(sh);
   const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
+  sh.static_mixins = options.static_mixins;
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
@@ -26033,6 +26037,16 @@ namespace {
 // the runtime ahead of mrb_irep_0's code (every other function of the module runs after it).
 // Every name the module emits as a literal (sh.symbols, a map so sorted as strcmp sorts) is the table
 // mrbbc_static_names, which the runtime's check bsearches (mrbbc_static_names_init, called first thing in mrb_irep_0).
+// --static-mixins: the runtime refuses a computed send of include, extend or prepend, which the direct binding rules out
+void forbid_dynamic_mixins(Shared &sh) {
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) throw std::runtime_error("--static-mixins: the module has no mrb_irep_0");
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  text.insert(body, "  (eval (call void &\"mrbbc_static_mixins\"))\n");
+}
+
 void static_names_table(Shared &sh) {
   for (const std::string &name : sh.defined) symbol_data(sh, name);  // a def's name is a static name too
   for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
@@ -26600,6 +26614,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   collect_define_methods(sh);
   const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
+  sh.static_mixins = options.static_mixins;
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
@@ -26889,6 +26904,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   }
   // (static names first: the def names it adds become ROM symbols too; number_sym_ids's call still goes first in mrb_irep_0)
   if (g_static_dyn_sends && !g_no_sym_names) static_names_table(sh);
+  if (sh.static_mixins) forbid_dynamic_mixins(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.symtab_at.empty()) const_rom_data(sh, root);

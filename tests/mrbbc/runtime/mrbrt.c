@@ -16685,6 +16685,8 @@ static void static_dyn_check(const char *key) {
   mrbbc_raise("NotImplementedError", msg);
 }
 
+static int static_mixins; /* (--static-mixins) */
+void mrbbc_static_mixins(void) { static_mixins = 1; }
 void mrbbc_static_names_init(const char *const *names, long n) {
   static_names = names;
   static_nnames = n;
@@ -20054,7 +20056,7 @@ int mrbbc_send1_dyn(MV *dst, const MV *recv, const MV *name, const MV *arg) {
       mrbbc_acc_fn(dst, recv, arg, 1, acc[t].which);
       goto done;
     }
-  if ((strcmp(key, "include") == 0 || strcmp(key, "extend") == 0 || strcmp(key, "prepend") == 0) &&
+  if ((strcmp(key, "include") == 0 || strcmp(key, "extend") == 0 || strcmp(key, "prepend") == 0) && !static_mixins &&
       (tag_of(recv) == MRBBC_CLS || (tag_of(recv) == MRBBC_OBJ && key[0] == 'e'))) {
     /* mod.send(:include, M), send(:extend, M) and send(:prepend, M) of a name known at run time (concurrent-ruby's ReInclude) */
     MV iv[2];
