@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <string>
@@ -15,10 +16,14 @@
 namespace nfcast {
 namespace tjs {
 
+static VM* g_vm = nullptr;
+static void exec_stmts(const std::vector<Node*>& stmts, Scope& scope, VM& vm);
+static void exec_stmt(Node* n, Scope& scope, VM& vm);
+
 // ---- VM implementation ----
 
 // Helper to create a native function object
-static std::shared_ptr<Obj> make_native(const std::string& name, std::function<Value(const std::vector<Value>&)> fn) {
+static std::shared_ptr<Obj> make_native(const std::string& name, std::function<Value(const std::vector<Value>&, Scope&)> fn) {
   auto o = std::make_shared<Obj>();
   o->kind = Obj::OK_FUNC;
   o->name = name;
@@ -31,7 +36,7 @@ static void seed_builtins(std::shared_ptr<Scope> scope) {
   // Debug.message
   auto debug = std::make_shared<Obj>();
   debug->kind = Obj::OK_HASH;
-  debug->set("message", Value::object(make_native("Debug.message", [](const std::vector<Value>& args) -> Value {
+  debug->set("message", Value::object(make_native("Debug.message", [](const std::vector<Value>& args, Scope& scope) -> Value {
     for (size_t i = 0; i < args.size(); i++) {
       if (i > 0) std::cerr << " ";
       std::cerr << (args[i].tag == VT_NIL ? "void" : args[i].to_str());
@@ -44,10 +49,19 @@ static void seed_builtins(std::shared_ptr<Scope> scope) {
   // Scripts
   auto scripts = std::make_shared<Obj>();
   scripts->kind = Obj::OK_HASH;
-  scripts->set("execStorage", Value::object(make_native("Scripts.execStorage", [](const std::vector<Value>& args) -> Value {
-    throw std::runtime_error("eval seed does not support Scripts.execStorage yet");
+  scripts->set("execStorage", Value::object(make_native("Scripts.execStorage", [](const std::vector<Value>& args, Scope& scope) -> Value {
+    if (args.empty() || args[0].tag != VT_STR) throw std::runtime_error("Scripts.execStorage: expected a string path");
+    std::ifstream f(args[0].s);
+    if (!f) throw std::runtime_error("Scripts.execStorage: cannot open " + args[0].s);
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    f.close();
+    // Parse and execute in the current scope.
+    Node* ast = parse(content);
+    if (!ast) throw std::runtime_error("Scripts.execStorage: parse failed");
+    exec_stmts(ast->a, scope, *g_vm);
+    return Value::nil();
   })));
-  scripts->set("dump", Value::object(make_native("Scripts.dump", [](const std::vector<Value>& args) -> Value {
+  scripts->set("dump", Value::object(make_native("Scripts.dump", [](const std::vector<Value>& args, Scope& scope) -> Value {
     throw std::runtime_error("eval seed does not support Scripts.dump yet");
   })));
   scope->define("Scripts", Value::object(scripts));
@@ -402,7 +416,7 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
             }
           }
         }
-        if (callee.o->native) return callee.o->native(args);
+        if (callee.o->native) return callee.o->native(args, scope);
         if (callee.o->body) {
           auto fn_scope = std::make_shared<Scope>(callee.o->closure ? callee.o->closure : vm.global);
           fn_scope->this_obj = callee.o->this_obj;
@@ -898,6 +912,7 @@ Value run_source(std::string_view src) {
   if (!ast) return Value::nil();
   // M4: tree-walk interpreter (port of tjs_interpreter.rb)
   VM vm;
+  g_vm = &vm;
   try {
     exec_stmts(ast->a, *vm.global, vm);
   } catch (const Value& ret) {
