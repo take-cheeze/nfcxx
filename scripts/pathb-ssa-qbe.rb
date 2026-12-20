@@ -1079,6 +1079,9 @@ module Qbe
         # A slot carries its own size and alignment (slot NAME TYPE SIZE ALIGN); a scalar's size is also its type's.
         size, align = group[i] || slot_size_align(s)
         a = [16, 8, 4, 2].find { |k| align >= k } || 1
+        # csky: QBE moves an aggregate (a by-value argument or result) in halfwords and words, which trap off their
+        # alignment: every object of the frame is at least word aligned
+        a = 4 if Qbe.csky && a < 4
         # csky aligns long long and double on 4 (gcc's BIGGEST_ALIGNMENT), and its frames are only word aligned: an 8 would
         # make every such slot a dynamic allocation
         a = 4 if Qbe.csky && a == 8
@@ -2144,7 +2147,24 @@ end
         n = Qbe.int_lit(item[1])
         # csky: a packed aggregate's words are not where a load may read them
         if Qbe.csky && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
-          @lines << "  call $memmove(w #{dst}, w #{src}, w #{n})"
+          # byte by byte (QBE turns a short memmove of a known length back into word moves); every byte is read
+          # before one is written, as a blit does
+          if n <= 64
+            bytes = (0...n).map do |i|
+              at = fresh
+              @lines << "  #{at} =w add #{src}, #{i}"
+              b = fresh
+              @lines << "  #{b} =w loadub #{at}"
+              b
+            end
+            bytes.each_with_index do |b, i|
+              at = fresh
+              @lines << "  #{at} =w add #{dst}, #{i}"
+              @lines << "  storeb #{b}, #{at}"
+            end
+          else
+            @lines << "  call $memmove(w #{dst}, w #{src}, w #{n})"
+          end
           return
         end
         safe_check(item[2], dst, n)
@@ -2265,7 +2285,7 @@ end
     # A function that calls one that returns twice (setjmp and its kin) keeps its slots in memory: QBE does not know
     # that the function returns twice, and it would promote a slot to a temporary holding the value from the setjmp
     # call. Passing each slot's address to an empty helper makes the address escape, as pathb-qbe-emit.rb does.
-    RETURNS_TWICE = %w[setjmp _setjmp sigsetjmp __sigsetjmp savectx vfork getcontext].freeze
+    RETURNS_TWICE = %w[setjmp _setjmp sigsetjmp __sigsetjmp savectx vfork getcontext __pathb_bsetjmp].freeze
 
     def returns_twice?(x)
       return false unless x.is_a?(Array)
@@ -4140,8 +4160,6 @@ end
   CSKY_ASM_POOL = %w[r1 r2 r3 r12 r13 r4 r5 r6 r7 r8 r9 r10 r11].freeze
   def self.asm_block_csky(hex, ops, clobbers = [], labels = [])
     tpl = [hex].pack("H*")
-    raise QbeUnsupported, "asm goto on csky" unless labels.empty?
-
     clob = {}
     clobbers.each do |c|
       r = { "sp" => "r14", "lr" => "r15" }.fetch(c, c)
@@ -4152,9 +4170,10 @@ end
     regs = Array.new(ops.size)
     used = {}
     ops.each_with_index do |o, i|
-      raise QbeUnsupported, "asm: constraint #{o[:code]} on csky" if %w[flag gsel].include?(o[:kind])
+      raise QbeUnsupported, "asm: a flag output on csky" if o[:kind] == "flag"
       next if tied_code?(o[:code]) || ASM_NOREG.include?(o[:kind])
-      raise QbeUnsupported, "asm: constraint #{o[:code]} on csky" unless o[:kind] == "mem" || o[:code] == "r"
+      # (gsel: the label an asm goto took, which the helper returns as a number)
+      raise QbeUnsupported, "asm: constraint #{o[:code]} on csky" unless %w[mem gsel].include?(o[:kind]) || o[:code] == "r"
 
       regs[i] = CSKY_ASM_POOL.find { |r| !used[r] && !clob[r] }
       raise QbeUnsupported, "asm: more operands than registers" if regs[i].nil?
@@ -4169,6 +4188,8 @@ end
 
       regs[i] = regs[src]
     end
+    nreal = ops.count { |o| o[:kind] != "gsel" }
+    parts = []
     body = +""
     i = 0
     while i < tpl.size
@@ -4182,16 +4203,27 @@ end
         i += 2
         next
       end
-      if tpl[i + 1] == "["
-        close = tpl.index("]", i + 2)
+      label = tpl[i + 1] == "l"
+      j = label ? i + 2 : i + 1
+      if tpl[j] == "["
+        close = tpl.index("]", j + 1)
         raise QbeUnsupported, "asm template: an unterminated %[name]" if close.nil?
 
-        idx = ops.index { |o| o[:name] == tpl[(i + 2)...close] }
+        name = tpl[(j + 1)...close]
+        idx = label ? labels.index(name)&.+(nreal) : ops.index { |o| o[:name] == name }
         k = close + 1
       else
-        k = i + 1
+        k = j
         k += 1 while k < tpl.size && DIGITS.include?(tpl[k])
-        idx = k > i + 1 ? tpl[(i + 1)...k].to_i : nil
+        idx = k > j ? tpl[j...k].to_i : nil
+      end
+      if label
+        raise QbeUnsupported, "asm template: a %l that names no label" if idx.nil? || idx < nreal || idx - nreal >= labels.size
+
+        parts << body << (idx - nreal + 1)
+        body = +""
+        i = k
+        next
       end
       raise QbeUnsupported, "asm template: a % that is not an operand (#{tpl[i, 3].inspect})" if idx.nil? || idx >= ops.size
 
@@ -4204,12 +4236,14 @@ end
               end
       i = k
     end
+    parts << body
     saved = CSKY_ASM_POOL.select { |r| (used[r] || clob[r]) && r[1..].to_i.between?(4, 11) }
     saved += clob.keys.select { |r| r[1..].to_i.between?(4, 11) && !saved.include?(r) }
     saved << "r15"
     frame = 4 * (saved.size + 1)
-    digest = sha1_hex("csky|#{hex}|#{ops.map { |o| [o[:kind], o[:code], o[:size], o[:sym], o[:off], o[:imm]].join(",") }.join(";")}|#{clobbers.join(",")}")[0, 12]
+    digest = sha1_hex("csky|#{hex}|#{ops.map { |o| [o[:kind], o[:code], o[:size], o[:sym], o[:off], o[:imm]].join(",") }.join(";")}|#{clobbers.join(",")}|#{labels.join(",")}")[0, 12]
     sym = "__pathb_asm_#{digest}"
+    body = parts.map { |x| x.is_a?(Integer) ? ".L#{sym}_#{x}" : x }.join
     lines = [".section .text.#{sym},\"axG\",@progbits,#{sym},comdat", ".weak #{sym}", ".type #{sym}, @function", "#{sym}:",
              "\tsubi sp, sp, #{frame}"]
     saved.each_with_index { |r, n| lines << "\tst.w #{r}, (sp, #{4 * n})" }
@@ -4217,13 +4251,20 @@ end
     ops.each_with_index do |o, n|
       lines << "\tld.w #{regs[n]}, (r0, #{4 * n})" if %w[in inout mem].include?(o[:kind])
     end
+    gi = ops.index { |o| o[:kind] == "gsel" }
+    lines << "\tmovi #{regs[gi]}, 0" if gi
     lines << body.chomp
+    lines << ".L#{sym}_exit:" unless labels.empty?
     lines << "\tld.w r0, (sp, #{4 * saved.size})"
     ops.each_with_index do |o, n|
-      lines << "\tst.w #{regs[n]}, (r0, #{4 * n})" if %w[out inout].include?(o[:kind])
+      lines << "\tst.w #{regs[n]}, (r0, #{4 * n})" if %w[out inout gsel].include?(o[:kind])
     end
     saved.each_with_index { |r, n| lines << "\tld.w #{r}, (sp, #{4 * n})" }
-    lines << "\taddi sp, sp, #{frame}" << "\trts" << ".size #{sym}, .-#{sym}"
+    lines << "\taddi sp, sp, #{frame}" << "\trts"
+    labels.each_with_index do |_, n|
+      lines << ".L#{sym}_#{n + 1}:" << "\tmovi #{regs[gi]}, #{n + 1}" << "\tjbr .L#{sym}_exit"
+    end
+    lines << ".size #{sym}, .-#{sym}"
     [sym, lines.join("\n") + "\n"]
   end
 

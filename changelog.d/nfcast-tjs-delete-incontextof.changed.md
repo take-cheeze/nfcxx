@@ -1,0 +1,1 @@
+- **nfcast-tjs**: implement `delete` on dictionary/array/member/ref targets and bind `incontextof` for user-defined/native functions (sets `this`), matching the host-CRuby TJS2 seed semantics.

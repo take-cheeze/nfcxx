@@ -27,7 +27,7 @@
 # RT_LIBS goes to the end of each program's link (for -DMRBBC_GC_MMTK=1: tools/mmtk-mrbbc's archive -lpthread -ldl; or
 # tests/mrbbc/mmtk/run.sh, which builds the archive and sets both).
 # MRBBC_BACKEND=c emits C instead of QBE IL (scripts/pathb-c-emit.rb) and compiles it with $CC (cc; -std=c99 -O1, warnings
-# as errors; MRBBC_C_CFLAGS replaces -O1). MRBBC_TARGET=armhf (implies the C backend) lowers for ILP32 (--pointer=4),
+# as errors; MRBBC_C_CFLAGS replaces -O1; MRBBC_C_EMIT_FLAGS goes to the C emitter). MRBBC_TARGET=armhf (implies the C backend) lowers for ILP32 (--pointer=4),
 # cross-compiles the program, the runtime and Onigmo for 32-bit Arm Linux in Thumb-2 (arm-linux-gnueabihf-gcc, static)
 # and runs each program under qemu-arm; it skips (77) without those tools. MRBBC_TARGET=cortex-m4 is a Cortex-M4F
 # (tests/mrbbc/cortex-m4; the Wio Terminal's part): ILP32, arm-none-eabi-gcc with newlib (-Os), each program linked to
@@ -169,9 +169,11 @@ qbe_emit() {
 c_emit_exe=$("$root/scripts/mrb.rb" --which "$root/scripts/pathb-c-emit.rb") || exit 1
 c_emit() {
   if [ -n "$c_emit_exe" ]; then
-    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$c_emit_exe" "$@"
+    # shellcheck disable=SC2086
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$c_emit_exe" ${MRBBC_C_EMIT_FLAGS:-} "$@"
   else
-    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" "$@"
+    # shellcheck disable=SC2086
+    env -u MRBBC_GC_THRESHOLD -u MRBBC_GC_STATS "$root/scripts/mrb.rb" "$root/scripts/pathb-c-emit.rb" ${MRBBC_C_EMIT_FLAGS:-} "$@"
   fi
 }
 VALUE=${MRBBC_VALUE:-8}
@@ -621,10 +623,12 @@ fi
 # mrbbc_setiv_s with the slot last); without the flag the accessors take the name lookup (ivar_attr_slots.rb)
 if "$MRBC" -o "$work/attr.rite" "$dir/ivar_attr_slots.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints "$work/attr.rite" > "$work/attr.ir" &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/attr.rite" > "$work/attr_plain.ir"; then
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids "$work/attr.rite" > "$work/attr_plain.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --sym-ids --ivar-slot-hints --no-accessor-slot-hints "$work/attr.rite" > "$work/attr_noacc.ir"; then
   if ! grep -q '^  (eval (call void &"mrbbc_getiv_s" %0 %1 (const int [0-9]*) (const int [0-9]*)))$' "$work/attr.ir" ||
     ! grep -q '^  (eval (call void &"mrbbc_setiv_s" %1 (const int [0-9]*) %6 (const int [0-9]*)))$' "$work/attr.ir" ||
-    grep -q '&"mrbbc_\(getiv\|setiv\)_s"' "$work/attr_plain.ir"; then
+    grep -q '&"mrbbc_\(getiv\|setiv\)_s"' "$work/attr_plain.ir" ||
+    grep -q '^  (eval (call void &"mrbbc_getiv_s" %0 %1 ' "$work/attr_noacc.ir"; then
     echo "FAIL attr slots: the accessors of --ivar-slot-hints are not in their slot form"
     fail=1
   fi
@@ -881,6 +885,38 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ direct_static_optout == $MRBBC_LOWER_ONL
   off=$("$work/lower" --value="$VALUE" --no-direct-static-sends "$work/direct_static_optout.rite" 2>&1 > /dev/null | grep -c '^direct_static_sends:')
   if [ -z "$on" ] || [ "$on" = 0 ] || [ "$off" != 0 ]; then
     echo "FAIL direct_static_optout: $on sends bound direct by default (more than 0 expected), $off counts with --no-direct-static-sends (0 expected)"
+    fail=1
+  fi
+fi
+
+# A short-name include in a nested class is looked up as Ruby's cref lookup does (A::B, then A, then the top level). With
+# one definition of M (include_nested_static: A::M) the include is static and B's send of hi binds direct; with two (the
+# top level's M too: include_nested_ambiguous) the scan refuses the include, so no send binds direct (the stderr count).
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ include_nested_static == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/include_nested_static.rite" "$dir/include_nested_static.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" "$work/include_nested_static.rite" 2>&1 > /dev/null | sed -n 's/^direct_static_sends: \([0-9]*\) sends.*/\1/p')
+  if [ -z "$on" ] || [ "$on" = 0 ]; then
+    echo "FAIL include_nested_static: $on sends bound direct (the include of A::M is static: more than 0 expected)"
+    fail=1
+  fi
+fi
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ include_nested_ambiguous == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/include_nested_ambiguous.rite" "$dir/include_nested_ambiguous.rb" > /dev/null 2>&1
+  on=$("$work/lower" --value="$VALUE" "$work/include_nested_ambiguous.rite" 2>&1 > /dev/null | sed -n 's/^direct_static_sends: \([0-9]*\) sends.*/\1/p')
+  if [ -z "$on" ] || [ "$on" != 0 ]; then
+    echo "FAIL include_nested_ambiguous: $on sends bound direct (0 expected: M is defined twice, the include is refused)"
+    fail=1
+  fi
+fi
+
+# A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the
+# name of the ancestor is not the name of the module it holds, so the ancestor check by name cannot see it (the census's
+# ancestors_unknown=1). Without that, a read of X through the ancestors binds the top-level X (const_alias_ancestor.rb).
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ const_alias_ancestor == $MRBBC_LOWER_ONLY ]]; then
+  mrbc -o "$work/const_alias_ancestor.rite" "$dir/const_alias_ancestor.rb" > /dev/null 2>&1
+  unknown=$("$work/lower" --value="$VALUE" --sym-names --closed-consts --static-const --static-const-report "$work/const_alias_ancestor.rite" 2>&1 > /dev/null | grep -c '^  ancestors_unknown=1$')
+  if [ "$unknown" != 1 ]; then
+    echo "FAIL const_alias_ancestor: the ancestors are not unknown for an include of a constant the program assigns ($unknown census lines, 1 expected)"
     fail=1
   fi
 fi

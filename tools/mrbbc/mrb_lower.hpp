@@ -150,6 +150,9 @@ struct LowerOptions {
   // layout (mrbbc_getiv_s): no scan of the layout, for one more argument at each site (flash). Attribute accessors of a class
   // (attr_reader, attr_writer) pass theirs the same way (accessor_slot).
   bool ivar_slot_hints = false;
+  // --no-accessor-slot-hints: accessors take the name lookup under --ivar-slot-hints too. Equal accessor bodies of different
+  // slots cannot be merged, so this trades a few percent fewer accessor instructions for flash.
+  bool no_accessor_slot_hints = false;
   // --def-rows3 (--sym-ids): 3-byte def table rows (mrbrt.c's mrbbc_def_compact; the runtime built -DMRBBC_DEF_ROWS3=1),
   // for a program that is one module: the runtime keeps one set of the tables they are read with
   bool def_rows3 = false;

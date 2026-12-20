@@ -1,0 +1,1 @@
+- mrbbc runtime: cheaper method and instance-variable lookup paths, notably on 32-bit targets.

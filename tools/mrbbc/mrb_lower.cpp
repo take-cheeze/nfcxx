@@ -982,6 +982,7 @@ bool g_sym_ids = false;
 bool g_strip_symtab = false;
 bool g_no_sym_names = false;
 bool g_ivar_slot_hints = false;  // LowerOptions::ivar_slot_hints
+bool g_accessor_slot_hints = true;  // LowerOptions::no_accessor_slot_hints
 bool g_def_rows3 = false;        // LowerOptions::def_rows3
 bool g_def_rom = true;  // DEF_ROM (LowerOptions::no_def_rom)
 bool g_const_rom = true;  // CONST_ROM (LowerOptions::no_const_rom; --sym-ids only: a node's name is a static symbol)
@@ -2796,6 +2797,56 @@ void const_rom_data(Shared &sh, const mrb::Irep &root) {
 }
 
 // A body's instructions from one pc to another that run no code but definitions, literal loads, constant sets and the
+// Whether R[a] is set again, or the body returns, before any instruction from insns[k] on reads it: a def's symbol in R[a]
+// is not stored then. Only for a temporary (no closure or handler reads one), along the fall-through path, over the
+// instructions a class body is made of; anything else counts as a read.
+static bool def_value_dead(const std::vector<mrb::Insn> &insns, std::size_t k, std::uint32_t a, std::uint32_t nlocals) {
+  if (a < nlocals) return false;
+  for (; k < insns.size(); ++k) {
+    const mrb::Insn &in = insns[k];
+    const std::uint32_t r = in.args.empty() ? 0 : in.args[0];
+    switch (in.op) {
+      case mrb::OP_NOP: case mrb::OP_EXT1: case mrb::OP_EXT2: case mrb::OP_EXT3: case mrb::OP_DEBUG:
+        break;
+      // writes R[r] and reads no register
+      case mrb::OP_LOADI8: case mrb::OP_LOADINEG: case mrb::OP_LOADI__1: case mrb::OP_LOADI_0: case mrb::OP_LOADI_1:
+      case mrb::OP_LOADI_2: case mrb::OP_LOADI_3: case mrb::OP_LOADI_4: case mrb::OP_LOADI_5: case mrb::OP_LOADI_6:
+      case mrb::OP_LOADI_7: case mrb::OP_LOADI16: case mrb::OP_LOADI32: case mrb::OP_LOADL: case mrb::OP_LOADSYM:
+      case mrb::OP_SYMBOL: case mrb::OP_STRING: case mrb::OP_LOADNIL: case mrb::OP_LOADSELF: case mrb::OP_LOADTRUE:
+      case mrb::OP_LOADFALSE: case mrb::OP_GETCONST: case mrb::OP_GETGV: case mrb::OP_GETIV: case mrb::OP_TCLASS:
+      case mrb::OP_OCLASS: case mrb::OP_TDEF:
+        if (r == a) return true;
+        break;
+      case mrb::OP_MOVE:
+        if (in.args[1] == a) return false;
+        if (r == a) return true;
+        break;
+      // a call on self writes R[r] and reads only above it
+      case mrb::OP_SSEND: case mrb::OP_SSEND0: case mrb::OP_SSENDB:
+        if (r == a) return true;
+        if (r > a) break;
+        return false;
+      // reads R[r] and above only
+      case mrb::OP_SEND: case mrb::OP_SEND0: case mrb::OP_SENDB: case mrb::OP_ARRAY: case mrb::OP_HASH:
+      case mrb::OP_SETCONST: case mrb::OP_SETIV: case mrb::OP_SCLASS: case mrb::OP_CLASS: case mrb::OP_MODULE:
+      case mrb::OP_EXEC: case mrb::OP_DEF:
+        if (r > a) break;
+        if ((in.op == mrb::OP_SETCONST || in.op == mrb::OP_SETIV || in.op == mrb::OP_EXEC || in.op == mrb::OP_SCLASS ||
+             in.op == mrb::OP_MODULE) && r != a)
+          break;
+        if ((in.op == mrb::OP_CLASS || in.op == mrb::OP_DEF) && r + 1 < a) break;
+        return false;
+      case mrb::OP_RETURN:
+        return r != a;
+      case mrb::OP_STOP:
+        return true;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 // visibility and accessor calls of a class body: nothing in between can call a method, so a row's visibility set by a later
 // `private :name` is the same to every observer whether it changes at the call or at the def (def_rom_fold).
 bool def_rom_inert(const Shared &sh, const mrb::Irep &irep, std::size_t from, std::size_t to) {
@@ -5457,7 +5508,7 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
     const std::string name = sym_iv_arg(sh, acc.first);
     // (--ivar-slot-hints: mrbbc_getiv_s checks the receiver's layout; a module's accessor has no layout of its own, IVAR_MODULE)
     long slot = accessor_slot(sh, m);
-    if (slot < 0) slot = module_slot_hint(sh, module_of_accessor(sh, m), acc.first);
+    if (slot < 0 && g_accessor_slot_hints) slot = module_slot_hint(sh, module_of_accessor(sh, m), acc.first);
     const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
     if (acc.second) {
       const std::string v = c.fresh();
@@ -6504,6 +6555,14 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
     for (const mrb::Irep &child : irep.reps) walk(child);
   };
   walk(root);
+  // an ancestor named by a constant the program assigns (`M2 = M; include M2`, `B = A; class K < B`): the module or class
+  // it names is not the one its last name does, so the ancestor check by name cannot see it
+  for (const std::string &a : sh.ancestor_names) {
+    for (const std::string &full : sh.def_nonclass) {
+      const std::size_t p = full.rfind("::");
+      if ((p == std::string::npos ? full : full.substr(p + 2)) == a) sh.ancestors_unknown = true;
+    }
+  }
   static_const_prepare_hook(sh, root);
 }
 
@@ -7008,9 +7067,12 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
     auto def_of = [&](const mrb::Irep &irep, const std::string &name) -> std::string {
       if (name.empty()) return "?";
       const CRes r = const_resolve(sh, irep, name);
-      if (r.kind == CKind::Lexical || r.kind == CKind::Top) return r.def;
-      if (r.kind == CKind::Native) return name;
-      return "?";
+      std::string got = "?";
+      if (r.kind == CKind::Lexical || r.kind == CKind::Top) got = r.def;
+      else if (r.kind == CKind::Native) got = name;
+      // a constant the program assigns holds whatever the assignment gave it (a module under another name): not known
+      if (sh.def_nonclass.count(got) != 0) return "?";
+      return got;
     };
     for (const Shared::ClassDecl &cd : sh.class_decls) {
       const std::string sup = cd.sup_state == 1 ? def_of(*cd.irep, cd.sup) : cd.sup_state == 3 ? std::string("?") : std::string();
@@ -8055,6 +8117,42 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       call = sym_at(irep, in.args[1], in.pc);
       return call == "include" || call == "prepend";
     };
+    // Ruby's lexical lookup of the constant name read at a cref (scope: the include site's class, "A::B"): the program's
+    // one class or module of that name, which the cref or an enclosing scope defines (A::B, then A, then the top level).
+    // "" when the name has more than one definition in the program (a nearer one or an ancestor's could be the one the
+    // lookup finds, and which one depends on the order the loads run in), when a SETCONST assigns the name, or when the
+    // one definition is not in those scopes (the lookup would go on to the ancestors, which this scan does not follow).
+    auto lexical_const = [&](const std::string &name, const std::string &scope) -> std::string {
+      if (name.empty() || setconst_names.count(name) != 0) return std::string();
+      std::set<std::string> defs;
+      for (const std::string &full : class_full) {
+        if (last(full) == name) defs.insert(full);
+      }
+      for (const std::string &full : module_full) {
+        if (last(full) == name) defs.insert(full);
+      }
+      if (defs.size() != 1) return std::string();
+      const std::string &def = *defs.begin();
+      std::string prefix = scope;
+      for (;;) {
+        if ((prefix.empty() ? name : prefix + "::" + name) == def) return def;
+        if (prefix.empty()) return std::string();
+        const std::size_t p = prefix.rfind(':');
+        prefix = p == std::string::npos ? std::string() : prefix.substr(0, p);
+        while (!prefix.empty() && prefix.back() == ':') prefix.pop_back();
+      }
+    };
+    // a constant path as const_path gives it ("A::B"): its first segment looked up lexically from scope, the rest as
+    // members of the program's class or module that gives. "" when that does not resolve in the closed world.
+    auto resolve_path = [&](const std::string &path, const std::string &scope) -> std::string {
+      if (path.empty()) return std::string();
+      const std::size_t p = path.find("::");
+      const std::string head = lexical_const(path.substr(0, p), scope);
+      if (head.empty()) return std::string();
+      if (p == std::string::npos) return head;
+      const std::string full = head + path.substr(p);
+      return class_full.count(full) != 0 || module_full.count(full) != 0 ? full : std::string();
+    };
     for (const auto &d : decoded) {
       std::string call;
       for (std::size_t i = 0; i < d.second.size(); ++i) {
@@ -8064,23 +8162,22 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
           continue;
         }
         const mrb::Insn &in = d.second[i];
-        std::string target = scope_of(d.first);
+        const std::string cref = scope_of(d.first);
+        std::string target = cref;
         if (in.op == mrb::OP_SEND || in.op == mrb::OP_SENDB) {
-          target = const_path(*d.first, d.second, i, in.args[0]);
+          target = resolve_path(const_path(*d.first, d.second, i, in.args[0]), cref);
           if (target.empty()) {
             g_chain_unknown_global = true;
             continue;
           }
-        } else if (!scope_of(d.first).empty()) {
-          target = scope_of(d.first);
         }
         const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
         const unsigned n = zero ? 0 : (in.args.at(2) & 0x0f);
         bool bad = in.op == mrb::OP_SENDB || in.op == mrb::OP_SSENDB || n == 15;
         std::vector<std::string> mods;
         for (unsigned a = 1; a <= n && !bad; ++a) {
-          std::string m = const_path(*d.first, d.second, i, in.args[0] + a);
-          if (!m.empty() && (class_full.count(m) != 0 || module_full.count(m) != 0))
+          std::string m = resolve_path(const_path(*d.first, d.second, i, in.args[0] + a), cref);
+          if (!m.empty())
             mods.push_back(std::move(m));
           else
             bad = true;
@@ -8133,7 +8230,7 @@ std::string ivar_cref(std::string s) {
 // layout, so a subclass's instance (a layout of its own) takes the lookup. The owner is acc_owners (a class body's
 // attr_reader or attr_writer; a module's accessor has no layout).
 long accessor_slot(const Shared &sh, int m) {
-  if (!g_no_ic || !g_sym_ids || !g_ivar_slot_hints) return -1;
+  if (!g_no_ic || !g_sym_ids || !g_ivar_slot_hints || !g_accessor_slot_hints) return -1;
   const auto &acc = sh.accessors.at(m);
   if (g_strip_symtab && sh.keep_names.count(acc.first) != 0) return -1;
   const auto owner = sh.acc_owners.find(m);
@@ -18939,7 +19036,6 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
   auto &pvf_return = std::get<81>(plans);
   auto &pvf_upvar = std::get<82>(plans);
   auto &reg2 = std::get<83>(plans);
-  auto &reg_overwritten = std::get<84>(plans);
   auto &region_at = std::get<85>(plans);
   auto &regions = std::get<86>(plans);
   auto &rescue = std::get<87>(plans);
@@ -19810,8 +19906,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           // a single def too: the runtime keeps a table's rows in static data (a run node, not a method entry per def)
           if (def_row_fits(rows[0])) {
             c.line(def_rows_call(c, sh, how, rows, how == 4 ? c.reg(0) : std::string("$\"visibility\"")));
-            if (!reg_overwritten(j, x[0]))
-              c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, rows.back().name) + "))");
+            const std::string sym = sym_str_arg(sh, rows.back().name);  // (the name is in the symbol table either way)
+            if (!def_value_dead(insns, j, x[0], irep.nlocals))
+              c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym + "))");
             def_run_end = j;
             break;
           }
@@ -19833,7 +19930,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         } else {
           c.line("(eval (call void &\"mrbbc_def_mode\" " + sym_cstr(sh, name) + " " + id + " $\"visibility\"))");
         }
-        if (!reg_overwritten(idx + 1, x[0])) c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
+        const std::string sym = sym_str_arg(sh, name);  // (the name is in the symbol table either way)
+        if (!def_value_dead(insns, idx + 1, x[0], irep.nlocals)) c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym + "))");
         break;
       }
       case mrb::OP_LAMBDA:
@@ -24395,7 +24493,7 @@ void lower_accessor(Shared &sh, int id) {
   const auto &acc = sh.accessors.at(id);
   const std::string ivar = sym_iv_arg(sh, acc.first);
   long slot = accessor_slot(sh, id);  // (--ivar-slot-hints: mrbbc_getiv_s and mrbbc_setiv_s check the receiver's layout)
-  if (slot < 0 && g_no_ic) slot = module_slot_hint(sh, module_of_accessor(sh, id), acc.first);  // IVAR_MODULE
+  if (slot < 0 && g_no_ic && g_accessor_slot_hints) slot = module_slot_hint(sh, module_of_accessor(sh, id), acc.first);  // IVAR_MODULE
   const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
   std::ostringstream fn;
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
@@ -25164,6 +25262,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
   g_def_rom = !options.no_def_rom;
   g_const_rom = !options.no_const_rom;
@@ -25273,6 +25372,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
   set_module_options(options);
   Shared sh;
@@ -25895,6 +25995,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
   set_module_options(options);
   const mrb::Irep &root = module.root;
