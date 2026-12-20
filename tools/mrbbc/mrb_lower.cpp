@@ -145,7 +145,7 @@ int core_extra_method(const std::string &name, unsigned n) {
   // Regexp.last_match and last_match(n): the last match ($~) and its group n; any other receiver is NoMethodError
   if (n <= 1 && name == "last_match") return kCxLastMatch;
   // Regexp.union(pattern, ...) or union(array) and Regexp.escape/quote(string) (any other receiver is NoMethodError)
-  if (n <= 14 && name == "union") return kCxRegexpUnion;
+  if ((n <= 14 || n == 15) && name == "union") return kCxRegexpUnion;  // (n 15: `union(*patterns)`, the Array is the one argument)
   if (n == 1 && (name == "escape" || name == "quote")) return kCxRegexpEscape;
   if (n == 0 && name == "instance_variables") return kCxInstanceVariables;
   return -1;
@@ -10627,7 +10627,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                           send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
   // (the child process calls take a splat's elements as their arguments, its keyword hash as their options)
   if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send && !str_any && !blk_call &&
-      core_more < 0 && !bind_call_n &&
+      core_more < 0 && !bind_call_n && !(core_extra == kCxRegexpUnion && n == 15) &&
       !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn")))
     refuse("with a splat of arguments is not lowered yet");
   if (!dispatch && !is_new && n == 15 && k != 0 && !proc_send && !bind_call_n) refuse("with a splat and keyword arguments is not lowered yet");
@@ -11092,7 +11092,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (core_extra >= 0) {
     // the arguments are R[a+1] .. R[a+n] (R[a] with none, not read); no program code runs
     c.line("(eval (call void &\"mrbbc_core_extra\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
-           " (const long " + num(n) + ") (const int " + num(core_extra) + ")))");
+           " (const long " + num(n == 15 ? 1 : n) + ") (const int " + num(core_extra) + ")))");
   } else if (core_more >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read); the block, when the call has
     // one, is after them
