@@ -1241,13 +1241,59 @@ def eval_binop(op, l, r, types, locals, params, param_reg, stmts, regi, hint_ty 
   rt, regi = coerce_to(ty, rt, rpt, stmts, regi)
   unsigned = ty.include?("unsigned")
   is_float = ty == "float" || ty == "double"
-  # Unsigned div/rem by power-of-two constant: shift/mask (avoids hardware div).
+  # Unsigned div/rem by constant: power-of-two shift/mask, or <=32-bit magic multiply.
+  # 64-bit magic-mulhi expands one div into many ALU ops and regressed code size/runtime.
   if !is_float && unsigned && (op == "/" || op == "%") && (m = rt.match(/\A\(const \S+ (\d+)\)\z/))
     d = m[1].to_i
-    if d > 0 && (d & (d - 1)) == 0
-      shift = d.bit_length - 1
-      code = op == "/" ? "(cshr #{ty} #{lt} (const #{ty} #{shift}))" : "(and #{ty} #{lt} (const #{ty} #{d - 1}))"
-      return [code, ty, regi]
+    bits = {"unsigned_char"=>8,"unsigned_short"=>16,"unsigned int"=>32,"unsigned_long"=>64}[ty]
+    if bits && d > 0 && d < (1 << bits)
+      if (d & (d - 1)) == 0
+        shift = d.bit_length - 1
+        code = op == "/" ? "(cshr #{ty} #{lt} (const #{ty} #{shift}))" : "(and #{ty} #{lt} (const #{ty} #{d - 1}))"
+        return [code, ty, regi]
+      elsif bits <= 32
+        wty = bits <= 8 ? "unsigned_short" : (bits <= 16 ? "unsigned int" : "unsigned_long")
+        nc = ((1 << bits) - 1) - (((1 << bits) - 1) % d)
+        p = bits - 1
+        while (1 << p) < nc * (d - 1 - ((1 << p) - 1) % d)
+          p += 1
+        end
+        mag = ((1 << p) + d - 1 - ((1 << p) - 1) % d) / d
+        shift = p - bits
+        if mag < (1 << bits)
+          r1 = regi; regi += 1; stmts << "(let %#{r1} #{wty} (iconv #{wty} #{lt}))"
+          r2 = regi; regi += 1; stmts << "(let %#{r2} #{wty} (wmul #{wty} %#{r1} (const #{wty} #{mag})))"
+          r3 = regi; regi += 1; stmts << "(let %#{r3} #{wty} (cshr #{wty} %#{r2} (const #{wty} #{bits})))"
+          r4 = regi; regi += 1; stmts << "(let %#{r4} #{ty} (iconv #{ty} %#{r3}))"
+          q = r4
+          if shift > 0
+            r5 = regi; regi += 1; stmts << "(let %#{r5} #{ty} (cshr #{ty} %#{r4} (const #{ty} #{shift})))"
+            q = r5
+          end
+        else
+          mag2 = mag - (1 << bits)
+          r1 = regi; regi += 1; stmts << "(let %#{r1} #{wty} (iconv #{wty} #{lt}))"
+          r2 = regi; regi += 1; stmts << "(let %#{r2} #{wty} (wmul #{wty} %#{r1} (const #{wty} #{mag2})))"
+          r3 = regi; regi += 1; stmts << "(let %#{r3} #{wty} (cshr #{wty} %#{r2} (const #{wty} #{bits})))"
+          r4 = regi; regi += 1; stmts << "(let %#{r4} #{ty} (iconv #{ty} %#{r3}))"
+          r5 = regi; regi += 1; stmts << "(let %#{r5} #{ty} (wsub #{ty} #{lt} %#{r4}))"
+          r6 = regi; regi += 1; stmts << "(let %#{r6} #{ty} (cshr #{ty} %#{r5} (const #{ty} 1)))"
+          r7 = regi; regi += 1; stmts << "(let %#{r7} #{ty} (wadd #{ty} %#{r6} %#{r4}))"
+          q = r7
+          sh2 = shift - 1
+          if sh2 > 0
+            r8 = regi; regi += 1; stmts << "(let %#{r8} #{ty} (cshr #{ty} %#{r7} (const #{ty} #{sh2})))"
+            q = r8
+          end
+        end
+        if op == "/"
+          return ["%#{q}", ty, regi]
+        else
+          rq = regi; regi += 1; stmts << "(let %#{rq} #{ty} (wmul #{ty} %#{q} (const #{ty} #{d})))"
+          rr = regi; regi += 1; stmts << "(let %#{rr} #{ty} (wsub #{ty} #{lt} %#{rq}))"
+          return ["%#{rr}", ty, regi]
+        end
+      end
     end
   end
   code = case op
