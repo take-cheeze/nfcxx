@@ -37,6 +37,17 @@ def run!(*cmd, **io)
   exit($?.exitstatus || 127)
 end
 
+# NFCXX_CSKY_AS: another assembler with GNU as's command line ("gas": the toolchain's). A method, not top-level locals:
+# the compiled helper refuses the script once the top level uses a few more registers.
+def csky_assembler(prefix)
+  as = ENV["NFCXX_CSKY_AS"].to_s
+  return "#{prefix}as" if as == "gas"
+  return as unless as.empty?
+
+  run!(RUBY, File.join(ROOT, "scripts", "csky-as.rb"), "--quiet") # builds it when a source changed
+  File.join(ROOT, "build", "csky", "csky-as")
+end
+
 # The status of a command, whatever it is (a killed command has 128 + the signal).
 def status_of(*cmd, **io)
   return 0 if system(*cmd, **io)
@@ -554,15 +565,7 @@ if csky == 1
     run!("python3", "-I", merger, "--as", "#{csky_prefix}as -mcpu=ck803", s_path, merged)
     s_path = merged
   end
-  # NFCXX_CSKY_AS: another assembler with GNU as's command line ("gas": the toolchain's)
-  csky_as = ENV["NFCXX_CSKY_AS"].to_s
-  if csky_as == "gas"
-    csky_as = "#{csky_prefix}as"
-  elsif csky_as.empty?
-    run!(RUBY, File.join(ROOT, "scripts", "csky-as.rb"), "--quiet") # builds it when a source changed
-    csky_as = File.join(ROOT, "build", "csky", "csky-as")
-  end
-  run!(csky_as, "-mcpu=ck803", *asopt, "-o", out, s_path)
+  run!(csky_assembler(csky_prefix), "-mcpu=ck803", *asopt, "-o", out, s_path)
 elsif mingw == 1
   run!(ENV["NFCXX_MINGW_AS"].to_s.empty? ? "x86_64-w64-mingw32-as" : ENV["NFCXX_MINGW_AS"], *asopt, "-o", out, s_path)
 elsif !ENV["NFCXX_GCC"].to_s.empty?
