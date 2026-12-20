@@ -1,0 +1,1 @@
+- `memcpy` of up to 16 constant bytes is inlined on x86-64 as on csky.

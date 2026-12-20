@@ -1,0 +1,1 @@
+- csky: `r8` is allocated to values in functions that need no frame pointer.
