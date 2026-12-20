@@ -120,18 +120,13 @@ static inline int nfcx_native_call_cxx(mrb_func_t fn, mrb_value self, mrb_value 
 }
 #endif
 
-/* the runtime's hook: runs the native method id (0 when id is not one of ours). argv[0] is self, argv[1..argc] the arguments. */
-static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc) {
-  int k = id - MRBBC_NATIVE_ID_BASE;
+/* runs the C function fn as a native method call: its frame (self, the arguments, the block, proc), rooted while it runs.
+ * argv[0] is self, argv[1..argc] the arguments, blk the block (nil when none). The direct entries (untyped shims) call it too. */
+static inline int nfcx_native_invoke(mrb_func_t fn, struct RProc *proc, MV *ret, MV *argv, MV *blk, long argc) {
   nfcx_frame f;
   MV *buf;
   MrbbcGCFrame gc;
   mrb_value r;
-  const nfcx_native *e;
-  mrb_func_t fn;
-  if (k < 0 || k >= nfcx_native_ids) return 0;
-  e = nfcx_native_at(k);
-  fn = e->rows != NULL ? e->rows[k - e->first].fn : e->fn;
   if (nfcx_frame_n == nfcx_frame_cap) {
     int cap = nfcx_frame_cap ? nfcx_frame_cap * 2 : 16;
     nfcx_frame *p = (nfcx_frame *)realloc(nfcx_frames, sizeof *p * (size_t)cap);
@@ -152,7 +147,7 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   f.argc = argc;
   f.argv = buf + 1;
   f.blk = buf[argc + 1];
-  f.proc = e->proc;
+  f.proc = proc;
   nfcx_frames[nfcx_frame_n++] = f;
   const long arena = mrbbc_arena_save();
 #ifdef NFCX_MRUBY_CXX_EXCEPTION
@@ -184,6 +179,17 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
 #endif
   *ret = r;
   return 1;
+}
+
+/* the runtime's hook: runs the native method id (0 when id is not one of ours). argv[0] is self, argv[1..argc] the arguments. */
+static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc) {
+  int k = id - MRBBC_NATIVE_ID_BASE;
+  const nfcx_native *e;
+  mrb_func_t fn;
+  if (k < 0 || k >= nfcx_native_ids) return 0;
+  e = nfcx_native_at(k);
+  fn = e->rows != NULL ? e->rows[k - e->first].fn : e->fn;
+  return nfcx_native_invoke(fn, e->proc, ret, argv, blk, argc);
 }
 
 static inline int nfcx_dup_alloc(MV *made, const MV *recv);  /* below, with the data objects */
