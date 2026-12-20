@@ -487,7 +487,7 @@ void Asm::dump_literals(bool force) {
 	}
 }
 
-uint32_t Asm::enter_literal(Expr *e, bool pcrel) {
+uint32_t Asm::enter_literal(Expr *e, bool pcrel, bool unshared) {
 	if (pool.size() >= MAX_POOL - 2)
 		dump_literals(true);
 	if (pool.empty()) {
@@ -495,7 +495,7 @@ uint32_t Asm::enter_literal(Expr *e, bool pcrel) {
 		poolspan = 0;
 	}
 	// gas shares entries of the same symbol and addend
-	Lit l = {e, nullptr, 0, pcrel};
+	Lit l = {e, nullptr, 0, pcrel, unshared};
 	bool shared = true;
 	if (e->op == 'n')
 		l.c = e->n;
@@ -509,7 +509,7 @@ uint32_t Asm::enter_literal(Expr *e, bool pcrel) {
 	if (shared)
 		for (size_t i = 0; i < pool.size(); i++)
 			if ((pool[i].e->op == 'n' || pool[i].sym) && pool[i].sym == l.sym && pool[i].c == l.c &&
-			    pool[i].pcrel == pcrel)
+			    pool[i].pcrel == pcrel && !pool[i].first)
 				return (uint32_t)i * 4;
 	pool.push_back(l);
 	return (uint32_t)(pool.size() - 1) * 4;
@@ -1100,9 +1100,19 @@ int main(int argc, char **argv) {
 		if (a == "-o" && i + 1 < argc)
 			out = argv[++i];
 		else if (a.compare(0, 6, "-mcpu=") == 0 || a.compare(0, 7, "-march=") == 0) {
-			if (a.find("=ck803") == std::string::npos)
-				fatal("only ck803 is supported");
-		} else if (a.compare(0, 9, "--gdwarf-") == 0)
+			std::string cpu = a.substr(a.find('=') + 1);
+			if (cpu != "ck803" && cpu != "ck803e" && cpu != "ck803f" && cpu != "ck803ef")
+				fatal("only ck803, ck803e, ck803f and ck803ef are supported");
+			as.dsp = cpu.find('e', 5) != std::string::npos;
+			as.fpu = cpu.find('f', 5) != std::string::npos;
+		} else if (a.compare(0, 12, "-mfloat-abi=") == 0) {
+			std::string abi = a.substr(12);
+			as.float_abi = abi == "soft" ? 1 : abi == "softfp" ? 2 : abi == "hard" ? 3 : 0;
+			if (!as.float_abi)
+				fatal("unknown float ABI " + abi);
+		} else if (a == "-mhard-float")
+			continue; // changes nothing for these CPUs
+		 else if (a.compare(0, 9, "--gdwarf-") == 0)
 			as.dwarf_version = atoi(a.c_str() + 9);
 		else if (a == "-mlittle-endian" || a == "-EL")
 			continue;

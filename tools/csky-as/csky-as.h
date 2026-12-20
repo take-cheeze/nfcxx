@@ -50,7 +50,7 @@ struct Sym {
 
 enum RType {
 	R_NONE = 0, R_ADDR32 = 1, R_PCREL32 = 5, R_IMM26BY2 = 19, R_IMM16BY2 = 20, R_IMM16BY4 = 21, R_IMM10BY2 = 22,
-	R_HI16 = 24, R_LO16 = 25, R_IMM18BY2 = 43, R_IMM7BY4 = 50,
+	R_HI16 = 24, R_LO16 = 25, R_IMM18BY2 = 43, R_IMM7BY4 = 50, R_FLRW8 = 59,
 	// resolved here or rejected, never written
 	R_DATA8 = 200, R_DATA16, R_DATA64,
 };
@@ -88,6 +88,7 @@ struct Lit {
 	Sym *sym;
 	int64_t c;
 	bool pcrel; // jsri and jmpi do not share with lrw
+	bool first;  // never shared
 };
 
 struct Section {
@@ -148,6 +149,9 @@ struct LineFile {
 };
 
 struct Asm {
+	bool first_insn = true;
+	bool dsp = false, fpu = false; // -mcpu=ck803e, ck803f, ck803ef
+	int float_abi = 0;             // -mfloat-abi: 1 soft, 2 softfp, 3 hard
 	std::vector<Section *> sections;
 	std::map<std::pair<std::string, std::string>, Section *> by_name; // name, group
 	std::unordered_map<std::string, Sym *> symtab;
@@ -211,7 +215,7 @@ struct Asm {
 	void align_to(int p2, uint8_t fill, int max);
 	void mapping(int state);
 	void dump_literals(bool force);
-	uint32_t enter_literal(Expr *e, bool pcrel = false); // offset of the entry from pool_sym
+	uint32_t enter_literal(Expr *e, bool pcrel = false, bool unshared = false); // offset of the entry from pool_sym
 	void check_literals(int transfer, unsigned len);
 
 	void statement(const std::string &stmt);

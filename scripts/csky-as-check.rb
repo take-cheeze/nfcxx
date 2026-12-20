@@ -3,7 +3,8 @@
 #
 # Assembles each FILE.s with csky-as and with csky-elf-as and compares the two objects: e_flags, every section's
 # header, bytes and relocations, the groups and the symbols. Section and symbol order are not compared.
-# Usage: scripts/csky-as-check.rb [-v] [--keep DIR] FILE.s...   (CSKY_PREFIX, CSKY_AS_BIN)
+# Usage: scripts/csky-as-check.rb [-v] [--keep DIR] FILE.s...   (CSKY_PREFIX, CSKY_AS_BIN, CSKY_CPU)
+# A first line "# csky-as-flags: ..." gives a file its own assembler flags.
 require "tmpdir"
 require "open3"
 require "etc"
@@ -105,8 +106,10 @@ Dir.mktmpdir("csky-as-check") do |tmp|
         o = File.join(dir, "#{i}.ours.o")
         src = File.expand_path(f)
         flags = File.foreach(src).any? { |l| l =~ /^\s*\.loc\s.*\bview\b/ } ? ["--gdwarf-5"] : []
-        _, ge, gs = Open3.capture3("#{PREFIX}as", "-mcpu=ck803", *flags, "-o", g, src)
-        _, oe, os = Open3.capture3(OURS, "-mcpu=ck803", *flags, "-o", o, src)
+        given = File.open(src, &:gets).to_s[/\A# csky-as-flags: (.*)/, 1]
+        cpu = given ? given.split : ["-mcpu=#{ENV["CSKY_CPU"] || "ck803"}"]
+        _, ge, gs = Open3.capture3("#{PREFIX}as", *cpu, *flags, "-o", g, src)
+        _, oe, os = Open3.capture3(OURS, *cpu, *flags, "-o", o, src)
         results[i] =
           if !gs.success? then os.success? ? [:laxer, ge.lines.grep(/Error/).first] : [:both, nil]
           elsif !os.success? then [:error, oe.lines.first]
