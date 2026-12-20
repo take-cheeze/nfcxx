@@ -510,3 +510,16 @@ end
 # gems compare versions with at load (`Gem::Version.new(JSON::VERSION) >= Gem::Version.new("2.15.2")`)
 module Gem
 end
+
+# Marshal: the runtime has none (mruby-marshal is a C gem it does not link): the constant exists, so a gem that lists it
+# (ActiveSupport::Messages::Metadata's ENVELOPE_SERIALIZERS) loads, and a dump or a load raises NotImplementedError
+module Marshal
+  MAJOR_VERSION = 4
+  MINOR_VERSION = 8
+
+  def self.dump(object, *args) = raise(NotImplementedError, "Marshal.dump is not in a closed program")
+  def self.load(source, *args) = raise(NotImplementedError, "Marshal.load is not in a closed program")
+  class << self
+    alias restore load
+  end
+end
