@@ -3,6 +3,8 @@
 # and by csky-elf-g++, both run, their status against the case's `// EXPECT:`. `// SOURCES:` files are built the same
 # way, a `// GCC:` file always by csky-elf-g++, and X86-ONLY cases are skipped, as in tests/run.sh. Needs CSKY_PREFIX (csky-elf-) and
 # CSKY_QEMU (XuanTie's qemu-cskyv2); exits 0 when skipped. Usage: tests/csky/run.sh [-v] [FILE...]
+# CSKY_CPU (ck803, ck803e, ck803ef, ...) and CSKY_FLOAT_ABI=softfp build both compilers' programs; CSKY_QEMU_CPU
+# overrides the CPU qemu emulates
 #
 # A case is counted as
 #   pass    nfcxx's program gives the expected status
@@ -18,6 +20,14 @@ if ! command -v "${P}g++" >/dev/null || ! "$Q" --version >/dev/null 2>&1; then
 	exit 0
 fi
 export CSKY_PREFIX=$P
+CPU=${CSKY_CPU:-ck803}
+MACHINE="-mcpu=$CPU${CSKY_FLOAT_ABI:+ -mfloat-abi=$CSKY_FLOAT_ABI}"
+# ld refuses DSP objects beside the toolchain's libraries without this (they carry no DSP attribute)
+case $CPU in *803e*) MISMATCH=-Wl,--no-warn-mismatch ;; *) MISMATCH= ;; esac
+# (qemu runs the HI/LO multiplies on no ck803 model: CSKY_QEMU_CPU=ck807e runs a small program that uses them, but not
+# every ck803 program, as a ck807 has no 8 bit lrw16 offsets)
+QCPU=${CSKY_QEMU_CPU:-$CPU}
+export CPU MACHINE MISMATCH QCPU
 verbose=0
 [ "${1:-}" = -v ] && { verbose=1; shift; }
 work=$(mktemp -d)
@@ -33,7 +43,7 @@ export rt
 link() { # link OUT OBJ...
 	local out=$1
 	shift
-	"${P}g++" -mcpu=ck803 -nostartfiles -nostdlib -Wl,-Ttext-segment=0x10000 -Wl,--no-warn-rwx-segments \
+	"${P}g++" $MACHINE $MISMATCH -nostartfiles -nostdlib -Wl,-Ttext-segment=0x10000 -Wl,--no-warn-rwx-segments \
 		"$work/start.o" "$work/sys.o" "$work/lock.o" "$(f crti.o)" "$(f crtbegin.o)" "$@" \
 		-Wl,--start-group "$rt" -lstdc++ -lm -lc -lnosys -lgcc -Wl,--end-group "$(f crtend.o)" "$(f crtn.o)" -o "$out"
 }
@@ -54,9 +64,9 @@ build() {
 		esac
 		stage=compile
 		if [ "$by" = gcc ] || [ "$src" = "$companion" ]; then
-			timeout 120 "${P}g++" -mcpu=ck803 -Os "${std[@]}" -c "$src" -o "$o" || return 1
+			timeout 120 "${P}g++" $MACHINE -Os "${std[@]}" -c "$src" -o "$o" || return 1
 		else
-			timeout 300 "$drv" --target=csky -c "$src" -o "$o" || return 1
+			timeout 300 "$drv" --target=csky $MACHINE -c "$src" -o "$o" || return 1
 		fi
 		objs+=("$o")
 	done
@@ -85,12 +95,12 @@ one() {
 	fi
 	g=none
 	if build "$d/g" gcc "${files[@]}" >"$d/g.err" 2>&1; then
-		(cd "$d" && timeout 20 "$Q" -cpu ck803 ./g >/dev/null 2>&1)
+		(cd "$d" && timeout 20 "$Q" -cpu "$QCPU" ./g >/dev/null 2>&1)
 		g=$?
 	fi
 	n=none
 	if build "$d/n" nfcxx "${files[@]}" >"$d/n.err" 2>&1; then
-		(cd "$d" && timeout 20 "$Q" -cpu ck803 ./n >/dev/null 2>&1)
+		(cd "$d" && timeout 20 "$Q" -cpu "$QCPU" ./n >/dev/null 2>&1)
 		n=$?
 	fi
 	if [ "$n" = "$expect" ]; then

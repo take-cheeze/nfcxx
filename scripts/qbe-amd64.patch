@@ -52,7 +52,7 @@ index 71d8795..ca974bf 100644
 +++ b/ops.h
 @@ -46,0 +47 @@ O(shl,     T(w,l,e,e, w,w,e,e), F(1,1,0,0,0,0,0,0,0,0)) X(1,1,0) V(1)
 +O(xbsf,    T(w,l,e,e, x,x,x,x), F(0,0,0,0,0,0,0,0,0,0)) X(1,0,0) V(0)  /* amd64: bit scan forward, nonzero operand */
-@@ -271,0 +273,3 @@ O(vecgtw, T(e,e,e,d, e,e,e,d), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,0) V(0)   /* pcmpgt
+@@ -285,0 +287,3 @@ O(vecgtw, T(e,e,e,d, e,e,e,d), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,0) V(0)   /* pcmpgt
 +O(vecaddq, T(e,e,e,d, e,e,e,d), F(0,0,0,1,0,0,0,0,0,0)) X(0,0,1) V(0)
 +O(vecsubk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)
 +O(vecandk, T(e,e,e,d, e,e,e,l), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,1) V(0)

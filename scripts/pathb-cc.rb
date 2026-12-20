@@ -164,6 +164,8 @@ timeout_s = ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty? ? "300" : ENV["NFCXX_PATHB_TI
 timeout_given = !ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty?   # an explicit limit is kept for every stage (see the SSA route)
 dump_opts = []
 csky = 0    # --target=csky: bare-metal CK803
+csky_cpu = "ck803" # --csky-cpu: ck803e has DSP, ck803f an FPU, ck803ef both
+csky_fp = "soft"   # --csky-float-abi=softfp: the FPU computes floats, which calls still pass in general registers
 mingw = 0   # --target=mingw64: Windows x64 (docs/notes/pathb-windows.md)
 debug_on = 0   # -g: a line table (the IR's (loc ...) statements become QBE's dbgloc lines)
 ir_count = nil # --profile-ir[=MODE][,STORAGE]: block counters for Ir per line (scripts/pathb-ircount.rb, docs/notes/profile-ir.md)
@@ -187,6 +189,8 @@ while !args.empty?
   when "--i386", "--target=linux_i686" then i386 = 1
   when "--target=mingw64" then mingw = 1
   when "--target=csky" then csky = 1
+  when /\A--csky-cpu=(ck803e?f?)\z/ then csky_cpu = Regexp.last_match(1)
+  when /\A--csky-float-abi=(soft|softfp)\z/ then csky_fp = Regexp.last_match(1)
   when "--regparm=3" then regparm = 1
   when /\A--regparm=/ then die("pathb-cc: #{x}: only -mregparm=3 is supported")
   when "--m16" then m16 = 1
@@ -253,6 +257,15 @@ if csky == 1
   die("pathb-cc: --target=csky: no --asan, --safe-pointers or --profile") if asan_on == 1 || safe_on == 1 || prof_on == 1
   dump_opts << "--target=csky"
   i386opt = ["--target=csky"]
+  die("pathb-cc: --csky-float-abi=softfp needs a CPU with an FPU") if csky_fp == "softfp" && !csky_cpu.end_with?("f")
+  # what csky-elf-g++ defines for these on top of the plain CK803's macros
+  dsp = csky_cpu.end_with?("803e", "803ef")
+  opts.push("-D__CSKY_DSP__=1", "-D__csky_dsp__=1") if dsp
+  if csky_fp == "softfp"
+    i386opt = ["--target=csky_fpu"]
+    opts.push("-U__CSKY_SOFT_FLOAT__", "-U__csky_soft_float__")
+    %w[HARD_FLOAT HARD_FLOAT_FPU_SF FPUV2 SOFT_FLOAT_ABI].each { |m| opts.push("-D__CSKY_#{m}__=1", "-D__csky_#{m.downcase}__=1") }
+  end
   uchar = 1 unless opts.include?("-fsigned-char") || opts.include?("-fno-unsigned-char")
   nounwind = 1 if File.extname(src) == ".c"
   vectorize = 0
@@ -551,7 +564,7 @@ if csky == 1
   merger = ENV["NFCXX_CSKY_MERGER"].to_s
   unless merger.empty?
     merged = File.join(tmp, "#{n}.merged.s")
-    run!("python3", "-I", merger, "--as", "#{csky_prefix}as -mcpu=ck803", s_path, merged)
+    run!("python3", "-I", merger, "--as", "#{csky_prefix}as -mcpu=#{csky_cpu}", s_path, merged)
     s_path = merged
   end
   # NFCXX_CSKY_AS: another assembler with GNU as's command line ("gas": the toolchain's)
@@ -562,7 +575,7 @@ if csky == 1
     run!(RUBY, File.join(ROOT, "scripts", "csky-as.rb"), "--quiet") # builds it when a source changed
     csky_as = File.join(ROOT, "build", "csky", "csky-as")
   end
-  run!(csky_as, "-mcpu=ck803", *asopt, "-o", out, s_path)
+  run!(csky_as, "-mcpu=#{csky_cpu}", *asopt, "-o", out, s_path)
 elsif mingw == 1
   run!(ENV["NFCXX_MINGW_AS"].to_s.empty? ? "x86_64-w64-mingw32-as" : ENV["NFCXX_MINGW_AS"], *asopt, "-o", out, s_path)
 elsif !ENV["NFCXX_GCC"].to_s.empty?
@@ -577,7 +590,9 @@ end
 if vec_obj
   die("pathb-cc: #{src}: the GNU vector helpers are not built for --target=mingw64", 3) if mingw == 1
   joined = File.join(tmp, "#{n}.joined.o")
-  run!(csky == 1 ? "#{csky_prefix}ld" : "ld", "-r", "-o", joined, out, vec_obj)
+  # (the helpers carry no DSP attribute, which ld refuses to mix: see scripts/nfcxx-csky.rb)
+  mix = csky == 1 && csky_cpu.end_with?("803e", "803ef") ? ["--no-warn-mismatch"] : []
+  run!(csky == 1 ? "#{csky_prefix}ld" : "ld", *mix, "-r", "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)
   FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
 end
