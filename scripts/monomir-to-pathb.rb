@@ -1241,6 +1241,15 @@ def eval_binop(op, l, r, types, locals, params, param_reg, stmts, regi, hint_ty 
   rt, regi = coerce_to(ty, rt, rpt, stmts, regi)
   unsigned = ty.include?("unsigned")
   is_float = ty == "float" || ty == "double"
+  # Unsigned div/rem by power-of-two constant: shift/mask (avoids hardware div).
+  if !is_float && unsigned && (op == "/" || op == "%") && (m = rt.match(/\A\(const \S+ (\d+)\)\z/))
+    d = m[1].to_i
+    if d > 0 && (d & (d - 1)) == 0
+      shift = d.bit_length - 1
+      code = op == "/" ? "(cshr #{ty} #{lt} (const #{ty} #{shift}))" : "(and #{ty} #{lt} (const #{ty} #{d - 1}))"
+      return [code, ty, regi]
+    end
+  end
   code = case op
   when "+" then is_float ? "(fadd #{ty} #{lt} #{rt})" : "(wadd #{ty} #{lt} #{rt})"
   when "-" then is_float ? "(fsub #{ty} #{lt} #{rt})" : "(wsub #{ty} #{lt} #{rt})"
