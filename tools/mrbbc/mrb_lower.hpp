@@ -131,6 +131,9 @@ struct LowerOptions {
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;
+  // --static-mixins: the program's computed sends (`x.send(name, arg)`) never include, extend or prepend -- the runtime
+  // raises NotImplementedError if one does -- so they do not turn the direct binding of static sends off.
+  bool static_mixins = false;
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
   // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
   bool flat_dispatch = false;

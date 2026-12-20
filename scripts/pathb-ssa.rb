@@ -542,6 +542,105 @@ end
 
 # ---- SSA construction -----------------------------------------------------------------------------------------------
 
+# A 4-byte struct that is only copied whole or read and written as one word (mrb_value, a handle class) is that word: its
+# slot is retyped to it and its copies become a load and a store, so the slot is promoted like a scalar. An inlined call
+# otherwise passes such a value through memory several times over.
+WORD_TYPES = %w[int unsigned_int long unsigned_long].freeze
+
+def word_slot_use(x, cands, regs, ok)
+  return ok.call(x) if x.is_a?(Ref) && x.sigil == "$"
+  return ok.call(regs[x]) if x.is_a?(String) && regs.key?(x)
+  return unless x.is_a?(Array)
+
+  h = head(x)
+  if h == "let" && (s = x[3]).is_a?(Array) && head(s) == "offset" && s[2].to_i.zero? && s[1].is_a?(Ref) && s[1].sigil == "$"
+    return
+  end
+
+  x.each_with_index do |y, i|
+    slot = y.is_a?(Ref) && y.sigil == "$" ? "$#{y.raw}" : (y.is_a?(String) ? regs[y] : nil)
+    unless slot && cands.key?(slot)
+      word_slot_use(y, cands, regs, ok)
+      next
+    end
+    if (h == "load" || h == "store") && i == 2 && (WORD_TYPES.include?(x[1]) || head(x[1]) == "ptr")
+      cands[slot] << x[1]
+    elsif h == "copy" && (i == 2 || i == 3) && x[1].to_i == 4 && x[4] && x[4].to_i >= 4
+      # (the type comes from the slot's loads and stores)
+    elsif !((h == "life-start" || h == "life-end" || h == "decl" || h == "scope-end") && i == 1 && y.is_a?(Ref))
+      cands.delete(slot)
+    end
+  end
+end
+
+def scalarize_word_structs(fn)
+  cands = {}
+  fn.slots.each do |s|
+    cands["$#{s[1].raw}"] = [] if head(s[2]) == "struct" && s[3].to_i == 4 && s[4].to_i >= 4
+  end
+  return if cands.empty?
+
+  regs = {}   # a register bound to offset 0 of a candidate => the slot
+  find = lambda do |x|
+    next unless x.is_a?(Array)
+    if head(x) == "let" && x[1].is_a?(String) && head(x[3]) == "offset" && x[3][2].to_i.zero?
+      r = x[3][1]
+      regs[x[1]] = "$#{r.raw}" if r.is_a?(Ref) && r.sigil == "$" && cands.key?("$#{r.raw}")
+    end
+    x.each { |y| find.call(y) }
+  end
+  code = fn.body + (fn.pads || [])
+  code.each { |st| find.call(st) }
+  drop = ->(y) { key = y.is_a?(Ref) ? "$#{y.raw}" : y; cands.delete(key) }
+  code.each { |st| word_slot_use(st, cands, regs, drop) }
+  types = {}
+  cands.each do |k, used|
+    u = used.uniq
+    types[k] = u.empty? ? "unsigned_int" : u[0] if u.size <= 1
+  end
+  return if types.empty?
+
+  fresh = 1_000_000
+  addr = lambda do |y|
+    key = y.is_a?(Ref) && y.sigil == "$" ? "$#{y.raw}" : regs[y]
+    key && types.key?(key) ? [Ref.new("$", key[1..]), types[key]] : [y, nil]
+  end
+  rewrite = lambda do |x|
+    next [x] unless x.is_a?(Array)
+
+    h = head(x)
+    next [] if h == "let" && regs.key?(x[1]) && types.key?(regs[x[1]])
+
+    if h == "copy"
+      d, dt = addr.call(x[2])
+      s, st = addr.call(x[3])
+      t = dt || st
+      if t
+        r = "%#{fresh += 1}"
+        next [["let", r, t, ["load", t, s]], ["store", t, d, r]]
+      end
+    end
+    out = []
+    x.each_with_index do |y, i|
+      if y.is_a?(String) && regs.key?(y) && types.key?(regs[y])
+        out << addr.call(y)[0]
+      elsif y.is_a?(Array)
+        r = rewrite.call(y)
+        out.concat(r)
+      else
+        out << y
+      end
+    end
+    [out]
+  end
+  fn.body = fn.body.flat_map { |st| rewrite.call(st) }
+  fn.pads = fn.pads.flat_map { |st| rewrite.call(st) } if fn.pads
+  fn.slots = fn.slots.map do |s|
+    t = types["$#{s[1].raw}"]
+    t ? [s[0], s[1], t, *s[3..]] : s
+  end
+end
+
 # Scalar slots that are used only as the address of a load or store of their own type. Returns "$name" => type.
 # The second result is true when the code calls a function that returns twice (_setjmp: a try block of the C++ EH lowering): the
 # slots in the first result are then only candidates (Converter#drop_live_across_setjmp keeps the ones live after the call).
@@ -681,6 +780,7 @@ class Converter
   def initialize(fn)
     @fn = fn
     @void = fn.ret[1] == "void"
+    scalarize_word_structs(fn) if $word_structs
     @promoted, twice = promotable_slots(fn)
     cfg = Cfg.new.build(fn.body, @void, fn.pads || [], fn.spec_pads || {}, fn_spec_tail(fn))
     @cfg = cfg.blocks

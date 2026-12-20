@@ -37,6 +37,17 @@ def run!(*cmd, **io)
   exit($?.exitstatus || 127)
 end
 
+# NFCXX_CSKY_AS: another assembler with GNU as's command line ("gas": the toolchain's). A method, not top-level locals:
+# the compiled helper refuses the script once the top level uses a few more registers.
+def csky_assembler(prefix)
+  as = ENV["NFCXX_CSKY_AS"].to_s
+  return "#{prefix}as" if as == "gas"
+  return as unless as.empty?
+
+  run!(RUBY, File.join(ROOT, "scripts", "csky-as.rb"), "--quiet") # builds it when a source changed
+  File.join(ROOT, "build", "csky", "csky-as")
+end
+
 # The status of a command, whatever it is (a killed command has 128 + the signal).
 def status_of(*cmd, **io)
   return 0 if system(*cmd, **io)
@@ -405,6 +416,8 @@ if !passes.empty? && passes != "none" && passes != "off" && ENV["PATHB_IR"].to_s
     irpasses << "--shrink-eh-frames" if passes.include?("inline")
     # csky: code is what a microcontroller is short of; the inliner's usual limits grow the engine's C++ by a sixth
     irpasses << "--max-callee=40" << "--max-growth=1.0" if passes.include?("inline") && csky == 1
+    # ... or NFCXX_CSKY_INLINE's options instead (a later option wins): a unit built for speed rather than size
+    irpasses.concat(ENV.fetch("NFCXX_CSKY_INLINE", "").split) if passes.include?("inline") && csky == 1
     raw_ir = "#{ir}.raw"
     FileUtils.cp(ir, raw_ir)
     raw = 1
@@ -554,7 +567,7 @@ if csky == 1
     run!("python3", "-I", merger, "--as", "#{csky_prefix}as -mcpu=ck803", s_path, merged)
     s_path = merged
   end
-  run!("#{csky_prefix}gcc", "-mcpu=ck803", *asopt.map { |x| "-Wa,#{x}" }, "-c", "-o", out, s_path)
+  run!(csky_assembler(csky_prefix), "-mcpu=ck803", *asopt, "-o", out, s_path)
 elsif mingw == 1
   run!(ENV["NFCXX_MINGW_AS"].to_s.empty? ? "x86_64-w64-mingw32-as" : ENV["NFCXX_MINGW_AS"], *asopt, "-o", out, s_path)
 elsif !ENV["NFCXX_GCC"].to_s.empty?
