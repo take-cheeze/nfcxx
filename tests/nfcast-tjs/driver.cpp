@@ -43,6 +43,26 @@ var dobj = %["a", 1, "b", 2, "c", 3];
 delete dobj["b"];
 var del_count = 0;
 var del_has_b = 0;
+
+var typeof_fn = typeof fctx;
+var typeof_num = typeof 1;
+var arr = [1,2,3,4];
+var sum_for = 0;
+for (var i = 0; i < arr.count; i++) { sum_for += arr[i]; }
+var sum_in = 0;
+for (var k in %["a",1,"b",2]) { sum_in += 1; }
+var sum_of = 0;
+for (var v of [10,20,30]) { sum_of += v; }
+var brk = 0;
+for (var j = 0; j < 10; j++) { if (j == 3) break; brk++; }
+var cont = 0;
+for (var m = 0; m < 5; m++) { if (m == 2) continue; cont++; }
+var has_a = "a" in %["a",1];
+var has_z = "z" in %["a",1];
+
+function add(a, b = 10) { return a + b; }
+var def1 = add(1);
+var def2 = add(1, 2);
 )SRC";
   nfcast::tjs::run_source(src);
   auto g = nfcast::tjs::last_global_scope;
@@ -64,6 +84,17 @@ var del_has_b = 0;
   check("incontextof binds this", get("rctx").to_str(), "7");
   check("delete dict size", dcount, "2");
   check("delete dict removed key", hasb, "false");
+  check("typeof function", get("typeof_fn").to_str(), "function");
+  check("typeof number", get("typeof_num").to_str(), "number");
+  check("for loop sum", get("sum_for").to_str(), "10");
+  check("for..in count keys", get("sum_in").to_str(), "2");
+  check("for..of sum values", get("sum_of").to_str(), "60");
+  check("break", get("brk").to_str(), "3");
+  check("continue", get("cont").to_str(), "4");
+  check("in operator true", get("has_a").to_str(), "true");
+  check("in operator false", get("has_z").to_str(), "false");
+  check("default param used", get("def1").to_str(), "11");
+  check("default param overridden", get("def2").to_str(), "3");
   printf("nfcast-tjs OK\n");
   return 0;
 }

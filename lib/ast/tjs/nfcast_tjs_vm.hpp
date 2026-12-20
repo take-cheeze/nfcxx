@@ -71,6 +71,7 @@ struct Obj {
   Code* code = nullptr;
   Node* body = nullptr;
   std::vector<std::string> params;
+  std::vector<Node*> param_defaults; // aligned with params; nullptr = no default
   std::shared_ptr<struct Scope> closure;
   // native
   std::function<Value(const std::vector<Value>&, Scope&)> native;
