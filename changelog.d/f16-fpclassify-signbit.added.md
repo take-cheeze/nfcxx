@@ -1,0 +1,1 @@
+- Path B: \`fpclassify\` and \`signbit\` on \`_Float16\` are lowered instead of refused (via \`__nfcxx_f16_fpclassify\` / \`__nfcxx_f16_signbit\`).

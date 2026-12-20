@@ -620,6 +620,8 @@ int __nfcxx_f16_lt(unsigned a, unsigned b) { return f16_to_float(a) < f16_to_flo
 int __nfcxx_f16_le(unsigned a, unsigned b) { return f16_to_float(a) <= f16_to_float(b); }
 int __nfcxx_f16_gt(unsigned a, unsigned b) { return f16_to_float(a) > f16_to_float(b); }
 int __nfcxx_f16_ge(unsigned a, unsigned b) { return f16_to_float(a) >= f16_to_float(b); }
+int __nfcxx_f16_fpclassify(unsigned h) { float f = f16_to_float(h); return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, f); }
+int __nfcxx_f16_signbit(unsigned h) { float f = f16_to_float(h); return __builtin_signbit(f) != 0; }
 
 /* long double to binary16, rounded once from the exact value (x86-64: the 10 x87 bytes, as the other helpers of this file) */
 #if defined(__x86_64__)
