@@ -15158,16 +15158,19 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     }
     return;
   }
+  /* method_defined?(name, false) and the visibility forms with the inherit flag false: the methods of the class itself (its own
+   * defs, not its ancestors' or Object's builtins: IPAddr.method_defined?(:as_json, false)) */
+  const int own_only = n == 2 && which != MRBBC_S_CONST_DEFINED && !mrbbc_truthy_ptr(second);
   if (which == MRBBC_S_METHOD_DEFINED) {
-    rc_fput(dst, bool_value(find_chain(c, name, NULL, &buf) != NULL));
+    rc_fput(dst, bool_value((own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf)) != NULL));
     return;
   }
   if (which != MRBBC_S_CONST_DEFINED) {
     /* private_, protected_ and public_method_defined?: an instance method of that visibility */
-    const MDef *d = find_chain(c, name, NULL, &buf);
+    const MDef *d = own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf);
     const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
     /* Object's and Kernel's builtins: Kernel's functions are private, the rest public */
-    if (d == NULL && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
+    if (d == NULL && !own_only && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
     else rc_fput(dst, bool_value(d != NULL && (int)d->visibility == want));
     return;
   }

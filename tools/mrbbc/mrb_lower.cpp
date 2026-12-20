@@ -10242,7 +10242,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool str_setbyte = !has_blk && n == 2 && k == 0 && name == "setbyte";
   // method_defined? and const_defined? (one or two arguments for the latter) of a class or module (mrbbc_mod_query)
   const bool mod_query = !has_blk && k == 0 && mod_query_method(name, which) &&
-                         (n == 1 || (n == 2 && name == "const_defined?"));
+                         (n == 1 || n == 2);  // (the second argument: const_defined?'s and the *_method_defined?'s inherit flag)
   // tap takes no arguments (a block is required at run time, but the call lowers without one too); then/yield_self and
   // loop take no arguments and require the block (mrbbc_tap, mrbbc_then, mrbbc_loop)
   const bool tap = n == 0 && k == 0 && name == "tap";
@@ -12094,7 +12094,7 @@ bool self_builtin(const std::string &name, unsigned n, bool has_blk = false) {
   if (str_idx_method(name, which)) return n == 1 || n == 2;
   if (str_just_method(name, which)) return n == 1 || n == 2;
   if (name == "setbyte") return n == 2;
-  if (mod_query_method(name, which)) return n == 1 || (n == 2 && name == "const_defined?");
+  if (mod_query_method(name, which)) return n == 1 || n == 2;
   if (name == "tap") return n == 0;
   // dup, clone, freeze and frozen? of self: the SEND0 builtins (a program object's copy runs its initialize_copy)
   if (name == "dup" || name == "clone" || name == "freeze" || name == "frozen?") return n == 0;
