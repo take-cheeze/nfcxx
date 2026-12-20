@@ -30,6 +30,10 @@ cases=(
   tjs2/test_string.tjs
   tjs2/test_class.tjs
   tjs2/test.tjs
+  in_operator/test_in.tjs
+  issue226/TestClass.tjs
+  issue226/TestForSyntax.tjs
+  issue226/startup.tjs
 )
 
 pass=0
