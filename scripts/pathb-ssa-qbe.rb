@@ -2411,7 +2411,7 @@ end
       when "cf2i" then float_to_int_lines(dst, t, rv[2])
       when "call"
         if (to = small_memcpy(rv))
-          @lines << "  #{dst} =w copy #{to}"
+          @lines << "  #{dst} =#{c} copy #{to}"
         elsif nonzero_scan?(rv)
           @lines << "  #{dst} =l xbsf #{op(rv[3])}"
         elsif atomic_fetch?(rv)
