@@ -287,10 +287,14 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
           bound->method_name = l.o->method_name;
           bound->bound_receiver = r;
           bound->native = l.o->native;
-
           return Value::object(bound);
         }
-        // For other functions, just return l (no binding in M4).
+        // Bind a user-defined function: copy and set this_obj.
+        if (l.tag == VT_OBJ && l.o && (l.o->body || l.o->native)) {
+          auto bound = std::make_shared<Obj>(*l.o);
+          bound->this_obj = r;
+          return Value::object(bound);
+        }
         return l;
       }
       return apply_binop(op, l, r);
@@ -307,7 +311,41 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
         if (v.tag == VT_OBJ) return Value::string("object");
         return Value::string("undefined");
       }
-      if (op == "delete") return Value::boolean(true);
+      if (op == "delete") {
+        Node* target = n->a.size() > 0 ? n->a[0] : nullptr;
+        if (target && target->k == N_INDEX) {
+          Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
+          Value idx = eval_node(target->a.size() > 1 ? target->a[1] : nullptr, scope, vm);
+          if (obj.tag == VT_OBJ && obj.o) {
+            if (obj.o->kind == Obj::OK_HASH) {
+              std::string k = (idx.tag == VT_STR) ? idx.s : idx.to_str();
+              auto& e = obj.o->entries;
+              e.erase(std::remove_if(e.begin(), e.end(), [&](const std::pair<std::string,Value>& kv){ return kv.first == k; }), e.end());
+              return Value::boolean(true);
+            }
+            if (obj.o->kind == Obj::OK_ARRAY) {
+              long long ii = (idx.tag == VT_INT) ? idx.i : (idx.tag == VT_FLOAT ? (long long)idx.d : -1);
+              if (ii >= 0 && ii < (long long)obj.o->arr.size()) obj.o->arr.erase(obj.o->arr.begin() + ii);
+              return Value::boolean(true);
+            }
+          }
+          return Value::boolean(true);
+        }
+        if (target && target->k == N_MEMBER) {
+          Value obj = eval_node(target->a.size() > 0 ? target->a[0] : nullptr, scope, vm);
+          if (obj.tag == VT_OBJ && obj.o && obj.o->kind == Obj::OK_HASH) {
+            const std::string& k = target->s;
+            auto& e = obj.o->entries;
+            e.erase(std::remove_if(e.begin(), e.end(), [&](const std::pair<std::string,Value>& kv){ return kv.first == k; }), e.end());
+          }
+          return Value::boolean(true);
+        }
+        if (target && target->k == N_REF) {
+          scope.erase(target->s);
+          return Value::boolean(true);
+        }
+        return Value::boolean(true);
+      }
       Value v = eval_node(n->a.size() > 0 ? n->a[0] : nullptr, scope, vm);
       if (op == "!") return Value::boolean(!v.truthy());
       if (op == "-") {
