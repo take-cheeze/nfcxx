@@ -8844,9 +8844,13 @@ void ivar_layout_tables(Shared &sh) {
       add_data(sh, item, bytes);
       continue;
     }
+    // symbol_data appends its (data ...) line to sh.data: resolve every name before writing the global, or a name
+    // not yet seen splices its data line into the initializer (under --strip-symtab, @-names are not pre-created).
+    std::vector<std::string> items;
+    for (const std::string &n : names) items.push_back(symbol_data(sh, n));
     sh.data << "(global \"" << item << "\" (const (array " << names.size() << " (ptr char))) " << names.size() * pb << " " << pb
             << " (static) (init";
-    for (std::size_t i = 0; i < names.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << symbol_data(sh, names[i]) << "\" 0)";
+    for (std::size_t i = 0; i < names.size(); ++i) sh.data << " (addr " << i * pb << " (ptr char) @\"" << items[i] << "\" 0)";
     sh.data << "))\n";
   }
   if (!idx) return;
