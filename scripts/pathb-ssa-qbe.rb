@@ -2225,6 +2225,8 @@ end
 
         # --profile: an exception that leaves the function resumes through here, and the exit hook runs first.
         @lines << "  call $__nfcxx_prof_exit_addr(l $#{prof_symbol})" if Qbe.prof && resume_eval?(item)
+        return if small_memcpy(item[1])
+
         sret, dest, sym, args = call_parts(item[1])
         if sret.nil? || sret.shape == "empty"
           @lines << "  call #{sym}(#{args.join(', ')})"
@@ -2407,7 +2409,9 @@ end
       when "fconv" then float_conv_lines(dst, t, rv[2])
       when "cf2i" then float_to_int_lines(dst, t, rv[2])
       when "call"
-        if nonzero_scan?(rv)
+        if (to = small_memcpy(rv))
+          @lines << "  #{dst} =w copy #{to}"
+        elsif nonzero_scan?(rv)
           @lines << "  #{dst} =l xbsf #{op(rv[3])}"
         elsif atomic_fetch?(rv)
           atomic_fetch_lines(dst, c, rv)
@@ -3107,7 +3111,8 @@ end
         check_call(both, 2)
       end
       d = const_int_value(rv[3])
-      if signed && w == 32 && d && d >= 3 && (d & (d - 1)) != 0 && const_int_value(rv[2]).nil?
+      # (csky has a divide instruction and no 32x32->64 multiply: the magic number would be a libcall)
+      if signed && !Qbe.csky && w == 32 && d && d >= 3 && (d & (d - 1)) != 0 && const_int_value(rv[2]).nil?
         return magic_div32_lines(dst, head(rv) == "crem", a, d)
       end
       name = head(rv) == "cdiv" ? (signed ? "div" : "udiv") : (signed ? "rem" : "urem")
@@ -3672,6 +3677,18 @@ end
         val = neg
       end
       @lines << "  #{dst} =#{w} xadd #{addr}, #{val}"
+    end
+
+    # csky: memcpy of a few constant bytes is a blit (loads and stores, as gcc writes it), not a call. The destination
+    # operand, or nil when C is no such call.
+    def small_memcpy(c)
+      return nil unless Qbe.csky && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
+      return nil unless head(c[5]) == "const" && (n = Qbe.int_lit(c[5][2])) > 0 && n <= 16
+
+      src = op(c[4])
+      dst = op(c[3])
+      @lines << "  blit #{src}, #{dst}, #{n}"
+      dst
     end
 
     def call_text(c)
