@@ -4741,7 +4741,12 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
   }
   if (strcmp(name, "fpclassify") == 0) {
     an_expr_node_ptr xa = ir_operand(e, 6);
-    if (xa != NULL && ir_is_f16(xa->type)) { *out = ir_gap(e->type, "op fpclassify (_Float16)", 0, (int)eok_call); return 1; }
+    if (xa != NULL && ir_is_f16(xa->type)) {
+      ir_val xh = ir_rval(xa);
+      ir_note(0, eok_call, 1);
+      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_f16_fpclassify\" %s)", it, xh.s)), e->type);
+      return 1;
+    }
     if (xa != NULL && ir_is_float(xa->type) && ir_size_of(xa->type) <= 8) {
       /* libm's classification returns the FP_* values of the same <math.h> that supplied the five constants */
       ir_val x = ir_rval(xa);
@@ -4759,7 +4764,12 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
     int single = ir_size_of(a1->type) == 4;
     char *r;
     ir_note(0, eok_call, 1);
-    if (ir_is_f16(a1->type) && strcmp(name, "signbit") == 0) { *out = ir_gap(e->type, "op signbit (_Float16)", 0, (int)eok_call); return 1; }
+    if (ir_is_f16(a1->type) && strcmp(name, "signbit") == 0) {
+      ir_val xs = ir_rval(a1);
+      ir_note(0, eok_call, 1);
+      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_f16_signbit\" %s)", it, xs.s)), e->type);
+      return 1;
+    }
     if (strcmp(name, "signbit") == 0) {
       *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"%s\" %s)", it, IR_LIBM_TYPED("__signbit", single), x.s)), e->type);
       return 1;
