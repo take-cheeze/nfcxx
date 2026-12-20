@@ -19780,8 +19780,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           // a single def too: the runtime keeps a table's rows in static data (a run node, not a method entry per def)
           if (def_row_fits(rows[0])) {
             c.line(def_rows_call(c, sh, how, rows, how == 4 ? c.reg(0) : std::string("$\"visibility\"")));
+            const std::string sym = sym_str_arg(sh, rows.back().name);  // (the name is in the symbol table either way)
             if (!def_value_dead(insns, j, x[0], irep.nlocals))
-              c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, rows.back().name) + "))");
+              c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym + "))");
             def_run_end = j;
             break;
           }
@@ -19803,7 +19804,8 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         } else {
           c.line("(eval (call void &\"mrbbc_def_mode\" " + sym_cstr(sh, name) + " " + id + " $\"visibility\"))");
         }
-        if (!def_value_dead(insns, idx + 1, x[0], irep.nlocals)) c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym_str_arg(sh, name) + "))");
+        const std::string sym = sym_str_arg(sh, name);  // (the name is in the symbol table either way)
+        if (!def_value_dead(insns, idx + 1, x[0], irep.nlocals)) c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" " + c.reg(x[0]) + " " + sym + "))");
         break;
       }
       case mrb::OP_LAMBDA:
