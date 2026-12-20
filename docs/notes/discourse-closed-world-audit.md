@@ -324,7 +324,7 @@ files comes from CRuby running the boot:
 
 ```
 ruby scripts/mrbbc-gem-sources.rb ENTRY.rb [--gem-home DIR] [-o sources.txt] [--report] [--no-prelude]
-bundle exec ruby tests/bc2cpp/mrbbc_gem_sources.rb      # a fake gem directory in a tmpdir: 36 checks
+bundle exec ruby tests/bc2cpp/mrbbc_gem_sources.rb      # a fake gem directory in a tmpdir
 ```
 
 The tool runs ENTRY under CRuby (a subprocess; `--gem-home` sets `GEM_HOME` and `GEM_PATH`), records the `$LOADED_FEATURES`
@@ -351,6 +351,43 @@ a gem's; `forwardable.rb`, `logger`, `timeout.rb` and `json/*.rb` are not provid
 runtime lacks should be a refusal that `mrbbc_lower --report-all` names, not a silent drop. One caveat of the order:
 `$LOADED_FEATURES` puts a required file before its requirer, while CRuby runs a requirer's statements before a `require` in
 the middle of it; a boot that depends on that must be checked by running the program.
+
+**Nested loads: a requirer is split.** The caveat above is real for a gem that uses `autoload` (ActiveRecord): CRuby loads an
+autoloaded file (or a `require` in the middle of a file) right there, while the requirer's body runs, so the nested file may
+read what the requirer defined before that point (`activerecord/relation.rb` defines `Relation::VALUE_METHODS`, then its
+`include FinderMethods, ...` line reaches the `Merger` autoload, and `relation/merger.rb` reads `VALUE_METHODS`). Listing the
+nested file before its requirer fails with `uninitialized constant ActiveRecord::Relation::VALUE_METHODS`. The closed program has
+no autoload (the prelude's `autoload` is a no-op), so the tool puts the order into the list instead:
+
+- the `-r` hook wraps `Kernel#require` and `require_relative` (an `autoload` reaches `require` through `funcall`, so a Ruby wrapper
+  sees it; `Module#prepend` on `Kernel`) and records each require that loaded files: the calling file and line
+  (`caller_locations`), the files it added to `$LOADED_FEATURES`. A call is NESTED when its caller is the file the enclosing
+  require call is loading (the last file of that call's delta);
+- the planner (`split_nested`) parses the requirer with Prism, finds the statement that holds the trigger line (descending through
+  `module` / `class` bodies) and cuts before it: part 1 is the file up to there, then the nested files in CRuby's order, then part 2.
+  Parts are files `OUTPUT.parts/NAME-HASH.N.rb`: the enclosing `module X; class Y` openers are repeated (no superclass: the class
+  exists), a bare `private` in effect is repeated, the `# frozen_string_literal` comment is repeated, and part 2 is padded with blank
+  lines so every line keeps its original number (a backtrace names the part's path with the original line; the last line of a
+  part names the original file). `hoist_tail_requires` and the order-hazard warning keep working (hazards read the original
+  file's `require_relative`s and compare original positions);
+- a split that is not made is reported by `--report` as `unresolved nested load` and the file stays whole: the trigger is inside a
+  method body or a block (the statement that runs later is not the statement that holds the line; `validations.rb`'s
+  `eager_autoload` block, `xml_mini.rb`), a local variable assigned before the cut is read after it (a part is a scope of its
+  own), a class body that is not a plain list of statements, or a part that does not parse. A file whose only statements before the
+  trigger are requires (or conditionals that only require) is not split: nothing of its own comes first, and a file whose requires
+  come last is the `hoist_tail_requires` case.
+
+ActiveRecord boot after the split (`tests/mrbbc/activerecord/boot.rb`, `scripts/mrbbc-eval-units.rb discover --interp`): the boot
+gets past `Relation::Merger` and the 11 rounds that follow (the eval units of `class_attribute`, `attr_atomic`, ...), then stops at
+`ActiveRecord::Promise`'s `define_method(m, ::Object.instance_method(m))` for `:class`, `:respond_to?`, `:is_a?` (fixed: an
+`instance_method` of a builtin Object method, and the names of a literal `each` become program names). The next gap, not fixed:
+`ActiveSupport::Delegation.generate(self, [:to_f, :positive?, ...], to: :@value, as: Integer)` (`duration.rb:224`) calls
+`Integer.public_instance_method(:to_f).parameters`; the runtime has no Method / UnboundMethod of a builtin method of a builtin class
+(`NameError: undefined method 'to_f' for class 'Integer'`), which needs a table of the builtins' arities (a builtin's
+`parameters` is `[]`, `[[:req]]` ... as CRuby's).
+
+`tests/bc2cpp/mrbbc_gem_sources.rb` builds a fake gem (a constant, an autoload that reads it, more code) into a program and compares
+it with CRuby. The ActiveRecord boot list splits 72 points (relation.rb, deprecation.rb, active_model.rb, psych.rb ...).
 
 ActiveSupport 8.1.4.1 (`require 'active_support'` and `core_ext/object/blank`, entry `boot.rb`, gems installed to a
 directory): 56 files are loaded, 53 of them from gems (`securerandom` among them) and 3 from CRuby's stdlib (`set.rb`,

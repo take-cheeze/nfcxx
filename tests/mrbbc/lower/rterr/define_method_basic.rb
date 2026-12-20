@@ -2,7 +2,7 @@
 # receiver as self, reading the locals of the scope it was made in
 class Shape
   define_method(:area) { |w, h| w * h }
-  %w[red green].each { |c| define_method("#{c}?") { @color == c } }
+  (%w[red] + [%w[gre en].join]).each { |c| define_method("#{c}?") { @color == c } } # (names computed at run time: not literals)
   define_method(:color=) { |c| @color = c }
   def self.constant(name, value)
     define_method(name) { value }

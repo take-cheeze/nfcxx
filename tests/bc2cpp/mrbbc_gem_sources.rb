@@ -111,14 +111,15 @@ Dir.mktmpdir('mrbbc-gem-sources') do |dir|
   check.call(tail_list == %w[main.rb tail.rb tail_boot.rb], "a trailing require is listed after its requirer: #{tail_list.inspect}")
 
   # files loaded through a Dir[] glob are in the list, in $LOADED_FEATURES order, and --report names the order hazard of a
-  # circular require_relative (the file required from inside the other one finishes first, so it is listed before it)
+  # circular require_relative (the file required from inside the other one finishes first, so it is listed before it; circ_b has nothing of its own before
+  # the require, so there is no point to split it at)
   glob_lib = File.join(dir, 'globlib')
   FileUtils.mkdir_p(File.join(glob_lib, 'parts'))
   File.write(File.join(glob_lib, 'main.rb'), "module Main; end\nDir[File.expand_path('parts/*.rb', __dir__)].sort.each { |f| require f }\n")
   File.write(File.join(glob_lib, 'parts', 'one.rb'), "module Main; ONE = 1; end\n")
   File.write(File.join(glob_lib, 'parts', 'two.rb'), "module Main; TWO = ONE + 1; end\n")
   File.write(File.join(glob_lib, 'circ_a.rb'), "require_relative 'circ_b'\nmodule Circ; A = 1; end\n")
-  File.write(File.join(glob_lib, 'circ_b.rb'), "module Circ; end\nrequire_relative 'circ_a'\nmodule Circ; B = 2; end\n")
+  File.write(File.join(glob_lib, 'circ_b.rb'), "require_relative 'circ_a'\nmodule Circ; B = 2; end\n")
   File.write(File.join(glob_lib, 'late.rb'), "def late = 1\nrequire_relative 'circ_b' if false\nclass K; def m = (require_relative 'circ_a'); end\n")
   glob_entry = File.join(dir, 'glob_boot.rb')
   File.write(glob_entry, "require_relative 'globlib/main'\nrequire_relative 'globlib/circ_b'\nrequire_relative 'globlib/late'\n")
@@ -132,6 +133,100 @@ Dir.mktmpdir('mrbbc-gem-sources') do |dir|
              "--report names the circular require_relative: #{g_err}")
   _o2, g_err2, = Open3.capture3(RbConfig.ruby, tool, glob_entry, '--no-prelude')
   check.call(g_err2.lines.grep(/order hazard/).empty?, 'the hazard is a --report line only')
+
+  # a NESTED load: a file that an autoload reference (or a require in the middle of a file) triggers loads right there, while its
+  # requirer is still running, so it can read what the requirer defined before the trigger. $LOADED_FEATURES lists it before the
+  # requirer; the tool splits the requirer at the statement holding the trigger: part 1, the nested file, part 2 (module / class
+  # openers repeated, lines kept, the magic comment repeated, a bare `private` kept in effect), and a built program prints
+  # what CRuby prints.
+  nest_lib = File.join(dir, 'nestlib')
+  FileUtils.mkdir_p(File.join(nest_lib, 'fg'))
+  File.write(File.join(nest_lib, 'fg.rb'), <<~RUBY)
+    # frozen_string_literal: true
+
+    module Fg
+      autoload :Merger, 'fg/merger'
+      class Rel < Array
+        VALUES = %i[a b c].freeze
+        scratch = 1
+        private
+        def hidden = scratch_free
+        NORM = Merger::NORMAL
+        public
+        def reveal = hidden
+        private
+        def scratch_free = :hidden_ok
+      end
+      AFTER = Rel::NORM.size
+      LITERAL_FROZEN = 'lit'.frozen?
+    end
+  RUBY
+  File.write(File.join(nest_lib, 'fg', 'merger.rb'), <<~RUBY)
+    module Fg
+      class Rel
+        class Merger
+          NORMAL = Rel::VALUES - [:a]
+        end
+      end
+    end
+  RUBY
+  nest_entry = File.join(dir, 'nest_boot.rb')
+  File.write(nest_entry, <<~RUBY)
+    $LOAD_PATH.unshift File.join(__dir__, 'nestlib')
+    require 'fg'
+    p Fg::AFTER, Fg::Rel::NORM, Fg::LITERAL_FROZEN, Fg::Rel.new.reveal, Fg::Rel.private_instance_methods(false).sort
+    p((Fg::Rel.new.hidden rescue :private))
+  RUBY
+  nest_list = File.join(dir, 'nest.txt')
+  _o, n_err, n_st = Open3.capture3(RbConfig.ruby, tool, nest_entry, '-o', nest_list, '--report', '--no-prelude')
+  check.call(n_st.success?, "the nested boot failed: #{n_err}")
+  n_rel = File.readlines(nest_list, chomp: true).map { |l| l.delete_prefix(dir + '/') }
+  check.call(n_rel.map { |l| l.sub(/-[0-9a-f]{6}\./, '-H.') } ==
+             %w[nest.txt.parts/fg-H.1.rb nestlib/fg/merger.rb nest.txt.parts/fg-H.2.rb nest_boot.rb],
+             "the requirer is split around the nested file: #{n_rel.inspect}")
+  check.call(n_err.include?('split nested load') && n_err.include?('merger.rb'), "--report names the split: #{n_err}")
+  part1, part2 = File.read(File.join(dir, n_rel[0])), File.read(File.join(dir, n_rel[2]))
+  check.call(part1.lines.first.include?('frozen_string_literal') && part1.include?('VALUES =') && !part1.include?('NORM ='),
+             'part 1 is the requirer up to the trigger statement')
+  check.call(part2.lines.first.include?('frozen_string_literal'), 'the magic comment is repeated in part 2')
+  nl = part2.lines.index { |l| l.include?('NORM = Merger::NORMAL') }
+  check.call(nl == File.read(File.join(nest_lib, 'fg.rb')).lines.index { |l| l.include?('NORM = Merger::NORMAL') },
+             'part 2 keeps the original line numbers')
+  check.call(part2.lines[nl].start_with?('module Fg; class Rel; private; '), "part 2 repeats the openers and the visibility: #{part2.lines[nl]}")
+  expected_nest, = Open3.capture3(RbConfig.ruby, nest_entry)
+  require_relative '../../bc2cpp/tools/script_world/mrbbc_build'
+  ENV['MRBBC_LOWER_LENIENT'] = '1' # (rubygems/version.rb's YAML coder methods are not lowered, and the program never runs them)
+  nest_list_pre = File.join(dir, 'nest_pre.txt')
+  _o, e_pre, st_pre = Open3.capture3(RbConfig.ruby, tool, nest_entry, '-o', nest_list_pre)
+  check.call(st_pre.success?, "the nested boot with the prelude failed: #{e_pre}")
+  exe = ScriptWorldMrbbcBuild.build(sources: File.readlines(nest_list_pre, chomp: true), output: File.join(dir, 'nest'), value: '8')
+  out, err, st = Open3.capture3(exe)
+  check.call(st.success? && err.empty? && out == expected_nest, "the built program prints what CRuby prints:\n#{out}#{err}\nwant:\n#{expected_nest}")
+
+  # a trigger the tool cannot place (inside a method body) or a split that would lose a local variable is not split, and --report says so
+  haz_lib = File.join(dir, 'hazlib')
+  FileUtils.mkdir_p(haz_lib)
+  File.write(File.join(haz_lib, 'inner.rb'), "module Haz; Inner = 1; end\n")
+  File.write(File.join(haz_lib, 'inner2.rb'), "module Haz; Inner2 = 2; end\n")
+  File.write(File.join(haz_lib, 'haz.rb'), <<~RUBY)
+    module Haz
+      autoload :Inner, 'inner'
+      autoload :Inner2, 'inner2'
+      OWN = 1
+      def self.m = Inner
+      m
+      keep = 5
+      X = Inner2
+      Y = keep
+    end
+  RUBY
+  haz_entry = File.join(dir, 'haz_boot.rb')
+  File.write(haz_entry, "$LOAD_PATH.unshift File.join(__dir__, 'hazlib')\nrequire 'haz'\nHaz")
+  h_out, h_err, h_st = Open3.capture3(RbConfig.ruby, tool, haz_entry, '-o', File.join(dir, 'haz.txt'), '--report', '--no-prelude')
+  check.call(h_st.success?, "the hazard boot failed: #{h_err}")
+  h_list = File.readlines(File.join(dir, 'haz.txt'), chomp: true).map { |l| File.basename(l) }
+  check.call(h_list == %w[inner.rb inner2.rb haz.rb haz_boot.rb], "an unplaceable trigger leaves the file whole: #{h_list.inspect}")
+  check.call(h_err.include?('inside a method body') && h_err.include?('local variable keep'), "--report names both hazards: #{h_err}")
 
   # the exclusion table, on paths
   require tool
