@@ -71,6 +71,9 @@ struct LowerOptions {
   // of these names is lowered like a program method's, with the native hook as its fallback (mrbbc_native_user_call).
   // "initialize" is one too: a `new` of a class calls its native initialize only when it is listed here.
   std::vector<std::string> native_methods;
+  // --native-owners=FILE: every class or module name the natives' C sources mention, so no other class has a native method.
+  // RECV_GUARD then binds a name natives define too (`size`) for the classes that are not listed.
+  std::vector<std::string> native_owners;
   // mrbgem layers (mrb_gems.hpp): the gems of the program's mruby build. gems_set: only the gems in gems (and their
   // dependencies); without_gems: gems taken out (and the gems that depend on them). The builtins and classes of a gem that
   // is out are not there for the program: a call of one is NoMethodError, a constant of one NameError. Default: every gem.

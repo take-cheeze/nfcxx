@@ -496,6 +496,16 @@ int main(int argc, char** argv) {
       for (std::string line; std::getline(names, line);)
         if (!line.empty())
           options.native_methods.push_back(line);
+    } else if (arg.compare(0, 16, "--native-owners=") == 0) {
+      // the class names the natives' sources mention, one per line
+      std::ifstream names(arg.substr(16));
+      if (!names) {
+        std::fprintf(stderr, "%s: cannot open\n", arg.substr(16).c_str());
+        return 1;
+      }
+      for (std::string line; std::getline(names, line);)
+        if (!line.empty())
+          options.native_owners.push_back(line);
     } else if (arg.compare(0, 16, "--typed-natives=") == 0) {
       std::string error;
       if (!read_typed_natives(arg.substr(16), options.typed_natives, error)) {
@@ -546,7 +556,7 @@ int main(int argc, char** argv) {
   if (!dump_layer.empty() && !usage)
     return dump_gem_layer(dump_layer);
   if (usage || path == nullptr) {
-    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-recv-guards] [--recv-guards-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--ivar-slot-hints] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
+    std::fprintf(stderr, "usage: %s [--value=8|4|16] [--pointer=8|4] [--no-ic] [--static-const] [--static-const-only=FILE] [--static-const-list=FILE] [--static-const-report] [--call-error-bytes=N] [--no-live-roots] [--no-ver-loops] [--no-ver-regions] [--shared-dispatch] [--flat-dispatch] [--no-direct-static-sends] [--no-recv-guards] [--recv-guards-in=FILE] [--no-flt-inline] [--no-enter-inline] [--no-send-ic-inline] [--no-inline-calls] [--no-def-rom] [--no-const-rom] [--no-rt-direct] [--no-mul-inline] [--ivar-slot-hints] [--no-accessor-slot-hints] [--def-rows3] [--sym-ids|--strip-symtab|--sym-names|--no-sym-names|--no-symtab] [--world-enter] [--export-i64=NAME ...] [--native-method=NAME ...] [--native-methods=FILE] [--native-owners=FILE] [--typed-natives=FILE] [--untyped-natives=FILE] [--module=METHOD_BASE,BLOCK_BASE] [--prune-uncalled[=strict]] [--entry-point=OWNER#METHOD[/ARGC] ...] [--keep-name=NAME ...] [--keep-names=FILE] [--gems=GEM,...] [--without-gem=GEM ...] [--without-unused-gems] [--trace-reflection] [--report-all|--report-owners] [--world-methods=FILE] program.rite\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] --list-gems\n"
                  "       %s [--gems=GEM,...] [--without-gem=GEM ...] (--unused-gems | --without-unused-gems --list-gems) program.rite\n"
                  "       %s --dump-layer=core|GEM\n", argv[0], argv[0], argv[0], argv[0]);

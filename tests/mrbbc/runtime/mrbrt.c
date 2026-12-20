@@ -32859,6 +32859,43 @@ long mrbbc_obj_cls_word(const MV *v) { return tag_of(v) == MRBBC_OBJ ? (long)(ui
 void mrbbc_cls_word_set(long *cell, const MV *cls) {
   if (tag_of(cls) == MRBBC_CLS) *cell = (long)(uintptr_t)cls_of(cls);
 }
+int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV *recv) {
+  const unsigned char *row = (const unsigned char *)rows;
+  const unsigned char *arm = row + 7;
+  const char *cname;
+  unsigned i, id;
+  if (tag_of(recv) != MRBBC_OBJ) return -1;
+  cname = obj_of(recv)->cls->name;
+  for (i = 0; i < row[6]; i++, arm += id & 0x8000 ? 6 : 4) {
+    id = arm[2] | arm[3] << 8;
+    const unsigned cls = arm[0] | arm[1] << 8;
+    if (((const char *const *)names)[cls & 0x7fff] != cname || ((cls & 0x8000) && !*loaded)) continue;
+    if (!(id & 0x8000)) return (int)id;
+#if !MRBBC_NO_SYMTAB /* (--sym-ids, which the table's lowering needs) */
+    mrbbc_method_frame(0);
+    if (id & 0x4000) {
+      const int sym = arm[4] | arm[5] << 8;
+      if (id & 0x3fff) mrbbc_setiv_s(recv, sym, recv + 1, (int)(id & 0x3fff) - 1);
+      else mrbbc_setiv_i(recv, sym, recv + 1);
+      rc_fput(recv, recv[1]);
+    } else {
+      const int sym = arm[4] | arm[5] << 8;
+      if (id & 0x3fff) mrbbc_getiv_s(recv, recv, sym, (int)(id & 0x3fff) - 1);
+      else mrbbc_getiv_i(recv, recv, sym);
+    }
+    return -2;
+#endif
+  }
+  return -1;
+}
+long mrbbc_guard_meta(const char *rows) {
+  const unsigned char *row = (const unsigned char *)rows;
+  return (long)((uint32_t)row[0] | (uint32_t)row[1] << 8 | (uint32_t)row[2] << 16 | (uint32_t)row[3] << 24);
+}
+const char *mrbbc_guard_name(const char *rows, const void *names) {
+  const unsigned char *row = (const unsigned char *)rows;
+  return ((const char *const *)names)[row[4] | row[5] << 8];
+}
 const char *mrbbc_class_name(const MV *cls) { return cls_of(cls)->name; }
 const char *mrbbc_type_name(const MV *v) { return type_text(v); }
 
