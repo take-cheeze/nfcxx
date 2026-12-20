@@ -1,0 +1,1 @@
+- mrbbc: a guarded send's lookup passes the selector's index, as the shared dispatcher takes it (`--sym-ids`).

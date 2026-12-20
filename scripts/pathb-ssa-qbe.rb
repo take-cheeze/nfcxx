@@ -1053,7 +1053,7 @@ module Qbe
     end
 
     def allocs
-      @lines << "  %sretbuf =#{Qbe.kp} alloc#{@sret.align >= 16 ? 16 : 8} #{[@sret.size, 1].max}" if @sret
+      @lines << "  %sretbuf =#{Qbe.kp} alloc#{@sret.align >= 16 ? 16 : Qbe.csky && @sret.align <= 4 ? 4 : 8} #{[@sret.size, 1].max}" if @sret
       @sp_objs << ["%sretbuf", @sret.size + Qbe::SP_NOPAD] if @sret && @sret.size > 0 && Qbe.safe
       @empty_bufs.each do |name|
         @lines << "  #{name} =#{Qbe.kp} alloc8 8"
@@ -2146,8 +2146,12 @@ end
         src = op(item[3])
         dst = op(item[2])
         n = Qbe.int_lit(item[1])
+        # csky: QBE cannot see that a blit's pointers are aligned and copies bytes; the IR says they are
+        if Qbe.csky && item[4] && Qbe.int_lit(item[4]) >= 4 && n % 4 == 0 && n <= 32
+          word_copy_lines(src, dst, n)
+          return
         # csky: a packed aggregate's words are not where a load may read them
-        if Qbe.csky && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
+        elsif Qbe.csky && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
           # byte by byte (QBE turns a short memmove of a known length back into word moves); every byte is read
           # before one is written, as a blit does
           if n <= 64
@@ -2222,6 +2226,8 @@ end
 
         # --profile: an exception that leaves the function resumes through here, and the exit hook runs first.
         @lines << "  call $__nfcxx_prof_exit_addr(l $#{prof_symbol})" if Qbe.prof && resume_eval?(item)
+        return if small_memcpy(item[1])
+
         sret, dest, sym, args = call_parts(item[1])
         if sret.nil? || sret.shape == "empty"
           @lines << "  call #{sym}(#{args.join(', ')})"
@@ -2231,7 +2237,12 @@ end
           @lines << "  #{t} =#{sret.tn} call #{sym}(#{args.join(', ')})"
           # Keeping the address local lets QBE share result slots across calls.
           if sret.size.to_i <= 4096
-            copy_lines(t, dest, sret.size)
+            # csky: words, where both are word aligned (see "copy")
+            if Qbe.csky && sret.align >= 4 && sret.size % 4 == 0 && sret.size <= 32
+              word_copy_lines(t, dest, sret.size)
+            else
+              copy_lines(t, dest, sret.size)
+            end
           else
             @lines << "  call $memmove(#{Qbe.kp} #{dest}, #{Qbe.kp} #{t}, #{Qbe.kp} #{sret.size})"
           end
@@ -2399,7 +2410,9 @@ end
       when "fconv" then float_conv_lines(dst, t, rv[2])
       when "cf2i" then float_to_int_lines(dst, t, rv[2])
       when "call"
-        if nonzero_scan?(rv)
+        if (to = small_memcpy(rv))
+          @lines << "  #{dst} =w copy #{to}"
+        elsif nonzero_scan?(rv)
           @lines << "  #{dst} =l xbsf #{op(rv[3])}"
         elsif atomic_fetch?(rv)
           atomic_fetch_lines(dst, c, rv)
@@ -2580,6 +2593,22 @@ end
         @lines << "  #{dst} =w ext#{Qbe::EXT[t]} #{xo}"
       else
         @lines << "  #{dst} =#{dc} copy #{xo}"
+      end
+    end
+
+    # N (a multiple of 4) bytes between word-aligned addresses, every word read before one is written.
+    def word_copy_lines(src, dst, n)
+      words = (0...n / 4).map do |i|
+        at = fresh
+        @lines << "  #{at} =w add #{src}, #{i * 4}"
+        w = fresh
+        @lines << "  #{w} =w loadw #{at}"
+        w
+      end
+      words.each_with_index do |w, i|
+        at = fresh
+        @lines << "  #{at} =w add #{dst}, #{i * 4}"
+        @lines << "  storew #{w}, #{at}"
       end
     end
 
@@ -3083,7 +3112,8 @@ end
         check_call(both, 2)
       end
       d = const_int_value(rv[3])
-      if signed && w == 32 && d && d >= 3 && (d & (d - 1)) != 0 && const_int_value(rv[2]).nil?
+      # (csky has a divide instruction and no 32x32->64 multiply: the magic number would be a libcall)
+      if signed && !Qbe.csky && w == 32 && d && d >= 3 && (d & (d - 1)) != 0 && const_int_value(rv[2]).nil?
         return magic_div32_lines(dst, head(rv) == "crem", a, d)
       end
       name = head(rv) == "cdiv" ? (signed ? "div" : "udiv") : (signed ? "rem" : "urem")
@@ -3648,6 +3678,18 @@ end
         val = neg
       end
       @lines << "  #{dst} =#{w} xadd #{addr}, #{val}"
+    end
+
+    # csky: memcpy of a few constant bytes is a blit (loads and stores, as gcc writes it), not a call. The destination
+    # operand, or nil when C is no such call.
+    def small_memcpy(c)
+      return nil unless Qbe.csky && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
+      return nil unless head(c[5]) == "const" && (n = Qbe.int_lit(c[5][2])) > 0 && n <= 16
+
+      src = op(c[4])
+      dst = op(c[3])
+      @lines << "  blit #{src}, #{dst}, #{n}"
+      dst
     end
 
     def call_text(c)

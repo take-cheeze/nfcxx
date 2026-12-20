@@ -882,6 +882,8 @@ void mrbbc_def_compact(const void *rows, const void *pal, const void *segs, long
 void mrbbc_symtab_init_blob(const char *names, const unsigned char *offs, long n, long split, long high);
 void mrbbc_symtab_extra(long total);
 /* the module's static names (sorted), handed over before its other code runs; see mrbbc_find_dyn */
+/* --static-mixins: a computed send of include, extend or prepend is refused */
+void mrbbc_static_mixins(void);
 void mrbbc_static_names_init(const char *const *names, long n);
 int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, long argc, long kw);
 int mrbbc_find_any_i(const MV *self, int sym, long argc, long kw);
@@ -1198,14 +1200,14 @@ void mrbbc_obj_class(MV *dst, const MV *v);
 int mrbbc_obj_is_a_name(const MV *v, const char *cls_name);
 long mrbbc_obj_cls_word(const MV *v);
 void mrbbc_cls_word_set(long *cell, const MV *cls);
-/* RECV_GUARD_TABLE: a row is a little-endian meta (4 bytes), name index (2) and count (1), then per arm a class name index
+/* RECV_GUARD_TABLE: a row is a little-endian meta (4 bytes), selector (the name's symbol index, 2) and count (1), then per arm a class name index
  * and a method number (2 bytes each), or for an accessor 0x8000 | writer << 14 | slot + 1 and its variable's symbol index.
  * names[class name index] is the address the class was named with; bit 15 of the index: the arm waits for *loaded.
  * mrbbc_guard_run, on the arm naming recv's exact class: the method number; or -2 once it has run an accessor on recv (a
  * writer's value in recv[1], the result in recv[0]). -1: no arm. */
 int mrbbc_guard_run(const char *row, const void *names, const char *loaded, MV *recv);
 long mrbbc_guard_meta(const char *row);
-const char *mrbbc_guard_name(const char *row, const void *names);
+int mrbbc_guard_selector(const char *row);
 const char *mrbbc_class_name(const MV *cls);
 /* the name of a value's type in an error message ("wrong argument type NAME (expected Integer)"): its class, or nil, true
  * and false for those */
