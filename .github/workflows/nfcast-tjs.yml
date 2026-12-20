@@ -1,0 +1,27 @@
+name: nfcast-tjs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lib/ast/tjs/**'
+      - 'tests/nfcast-tjs/**'
+      - '.github/workflows/nfcast-tjs.yml'
+  pull_request:
+    paths:
+      - 'lib/ast/tjs/**'
+      - 'tests/nfcast-tjs/**'
+      - '.github/workflows/nfcast-tjs.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nfcast-tjs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: nfcast-tjs smoke
+        run: bash tests/nfcast-tjs/run.sh
