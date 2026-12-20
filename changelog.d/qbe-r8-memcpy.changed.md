@@ -1,0 +1,1 @@
+- QBE csky: `r8` is allocatable in functions without a frame pointer. x86-64: small `memcpy` is inlined.

@@ -2411,7 +2411,7 @@ end
       when "cf2i" then float_to_int_lines(dst, t, rv[2])
       when "call"
         if (to = small_memcpy(rv))
-          @lines << "  #{dst} =w copy #{to}"
+          @lines << "  #{dst} =#{c} copy #{to}"
         elsif nonzero_scan?(rv)
           @lines << "  #{dst} =l xbsf #{op(rv[3])}"
         elsif atomic_fetch?(rv)
@@ -3680,10 +3680,10 @@ end
       @lines << "  #{dst} =#{w} xadd #{addr}, #{val}"
     end
 
-    # csky: memcpy of a few constant bytes is a blit (loads and stores, as gcc writes it), not a call. The destination
+    # csky and x86-64: memcpy of a few constant bytes is a blit (loads and stores, as gcc writes it), not a call. The destination
     # operand, or nil when C is no such call.
     def small_memcpy(c)
-      return nil unless Qbe.csky && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
+      return nil unless (Qbe.csky || (!Qbe.ptr32 && !Qbe.aarch64)) && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
       return nil unless head(c[5]) == "const" && (n = Qbe.int_lit(c[5][2])) > 0 && n <= 16
 
       src = op(c[4])
