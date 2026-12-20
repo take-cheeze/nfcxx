@@ -274,6 +274,10 @@ typedef struct MStr {
   size_t cap;
   char *p;
   unsigned char enc;  /* MRBBC_ENC_*: the encoding tag (0, UTF-8, for every string a constructor makes) */
+  /* 1: an instance of a program's subclass of String (str_sub_new): it keeps its bytes in a buffer of its own, and the
+   * class and the holder of its instance variables (StrSub) are in the inline buffer's place. 0 for every other String
+   * (the byte is in the padding after enc, which a static String of the lowering leaves zero). */
+  unsigned char sub;
   /* str_ascii_only's cache: the length at which every byte was seen to be ASCII, 0 when unknown. check_mutable clears it
    * (every mutation of a String passes there first), and a length that differs makes it stale, so String#[i, n] on a long
    * ASCII text (a tokenizer's loop) scans the text once rather than once per call. */
@@ -361,7 +365,18 @@ typedef struct RuntimeGuard {
     mrbbc_gc_leave(&set_f_);                                        \
   } while (0)
 
-enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE };
+enum { LZ_MAP, LZ_SELECT, LZ_REJECT, LZ_FILTER_MAP, LZ_TAKE_WHILE, LZ_TAKE, LZ_EACH_SLICE, LZ_DROP_WHILE, LZ_WITH_INDEX };
+/* A walk over the values a to_enum Enumerator's producer yields (enumobj_walk): fn gets each value and answers 0 (go on), 1
+ * (stop: the producer is left by a break, so its ensure clauses run) or 2 (stop with an unwind of the callback's own pending). */
+typedef struct EnumWalk EnumWalk;
+struct EnumWalk {
+  int (*fn)(EnumWalk *w, const MV *item);
+  void *ctx;
+  MV home; /* the identity of the break (a GC frame of no roots has it as its base) */
+  int stopped;
+};
+RT_SHARED int enumobj_value(const MV *v);
+RT_SHARED void enumobj_walk(MV *dst, const MV *e, EnumWalk *w);
 
 typedef struct MAry {
   long len, cap;
@@ -543,6 +558,13 @@ typedef struct MClassX {
   /* the order an anonymous class or module was made in (1, 2, ...): its key in MRBBC_EVAL_UNITS. Here, not in MClass: that is
    * held to a 64-byte pool class on a 32-bit target (mrbbc_small_class in mrbrt.c) and only anonymous classes have one. */
   long anon_id;
+  /* a copy of Kernel (`::Kernel.dup`, delegate.rb's idiom): a module of the builtin Kernel's methods, which a class that includes it
+   * answers (kcopy_included), whichever of them the program's class_eval undefs */
+  uint8_t kcopy;
+  /* the modules `singleton_class.prepend` put in front of this class's own singleton methods (mrbbc_prepend_singleton), in
+   * the order they were added: the last is the first in the lookup of the class's class methods */
+  struct MClass **spres;
+  long nspre;
   MIvar *ivars;         /* its own instance variables (@x in a class method or body) and class variables */
 } MClassX;
 
@@ -621,7 +643,7 @@ enum { BC_INTEGER, BC_NUMERIC, BC_NIL, BC_TRUE, BC_FALSE, BC_STRING, BC_ARRAY, B
        BC_UNCAUGHT_THROW_ERROR, BC_LOCATION, BC_RANDOM, BC_LAZY, BC_TIME, BC_NO_MATCHING_PATTERN_ERROR, BC_REGEXP_ERROR,
        BC_SCRIPT_ERROR, BC_NOT_IMPLEMENTED_ERROR, BC_IO_ERROR, BC_EOF_ERROR, BC_RANGE_ERROR, BC_WEAKREF,
        BC_WEAKREF_REF_ERROR, BC_FLOAT_DOMAIN_ERROR, BC_SIGNAL, BC_PATHNAME, BC_QUEUE, BC_RATIONAL, BC_ENUMERATOR,
-       BC_SYSTEM_EXIT, BC_COUNT };
+       BC_SYSTEM_EXIT, BC_UNBOUND_METHOD, BC_SINGLETON_CLASS, BC_COUNT };
 
 /* what a method's owner is: an instance method of the class, a singleton method of the class (its owner's superclass chain
  * of singleton methods is what a SUPER looks in), or a singleton method of an object (owners[id] is NULL; a SUPER looks in

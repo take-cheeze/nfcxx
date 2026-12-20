@@ -41,6 +41,8 @@ RT_SHARED void lazy_of(MV *dst, const MV *recv) {
     const MRange *r = (const MRange *)ptr_of(recv);
     if (tag_of(&r->first) != MRBBC_INT || (tag_of(&r->last) != MRBBC_INT && tag_of(&r->last) != MRBBC_NIL))
       mrbbc_raise("NotImplementedError", "lazy of a Range of non-Integers is not lowered yet");
+  } else if (enumobj_value(recv)) {
+    /* a to_enum Enumerator: its producer runs as the Lazy is consumed, a value at a time (enumobj_walk) */
   } else if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) {
     if (tag_of(recv) == MRBBC_OBJ) mrbbc_raise("NotImplementedError", "lazy of an object is not lowered yet");
     no_method("lazy", recv);
@@ -152,6 +154,20 @@ static int lazy_push(LazyRun *run, long i, const MV *v) {
         if (rc == LZ_GO && taken >= int_of(&roots[2])) rc = LZ_END + (int)i;
         break;
       }
+      case LZ_WITH_INDEX: {
+        /* each_with_index / with_index(offset) without a block: the pair [value, index] goes on (the stage's value is the offset) */
+        MV *idx = &ary_of(&run->roots[3])->items[i];
+        int64_t at = int_of(idx);
+        mv_set_counted(idx, int_value(at + 1));
+        mv_fstore(&roots[1], new_ary_value(2));
+        mrbbc_ary_push(&roots[1], &roots[0]);
+        {
+          MV n = int_value(at + (tag_of(&roots[2]) == MRBBC_INT ? int_of(&roots[2]) : 0));
+          mrbbc_ary_push(&roots[1], &n);
+        }
+        rc = lazy_push(run, i + 1, &roots[1]);
+        break;
+      }
       case LZ_EACH_SLICE: {
         MV *buf = &ary_of(&run->roots[3])->items[i];
         if (tag_of(buf) == MRBBC_NIL) {
@@ -194,6 +210,19 @@ static int lazy_flush(LazyRun *run, long from) {
   return LZ_GO;
 }
 
+/* the callback of an Enumerator source: each value goes through the stages; the walk stops once they are done */
+typedef struct LazyWalk {
+  LazyRun *run;
+  int rc;
+} LazyWalk;
+
+static int lazy_walk_fn(EnumWalk *w, const MV *item) {
+  LazyWalk *lw = w->ctx;
+  lw->rc = lazy_push(lw->run, 0, item);
+  if (lw->rc == LZ_GO) return 0;
+  return lw->rc == LZ_UNWIND ? 2 : 1;
+}
+
 /* Runs the Lazy: into an Array of at most limit elements (-1: all; one: the first element or nil instead), or yielding each
  * to each_blk (the value is then nil; the caller gives the receiver) */
 RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk, int one) {
@@ -232,6 +261,19 @@ RT_SHARED void lazy_force(MV *dst, const MV *lz, long limit, const MV *each_blk,
         MV item = int_value(k);
         rc = lazy_push(&run, 0, &item);
       }
+    } else if (enumobj_value(&src)) {
+      LazyWalk lw;
+      EnumWalk w;
+      MV scratch = nil_value();
+      int m2 = gc_protect(&scratch);
+      lw.run = &run;
+      lw.rc = LZ_GO;
+      w.fn = lazy_walk_fn;
+      w.ctx = &lw;
+      enumobj_walk(&scratch, &src, &w);
+      gc_unprotect(m2);
+      rc = lw.rc;
+      if (rc == LZ_GO && mrbbc_unwinding()) rc = LZ_UNWIND;
     } else if (tag_of(&src) == MRBBC_ARY) {
       for (i = 0; rc == LZ_GO && i < ary_of(&src)->len; i++) {
         MV item = ary_of(&src)->items[i];

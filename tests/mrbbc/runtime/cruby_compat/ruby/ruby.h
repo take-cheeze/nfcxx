@@ -408,6 +408,14 @@ VALUE rb_int_positive_p(VALUE x);
 #define NUM2ULL(v) rb_num2ull(v)
 #define NUM2INT(v) ((int)rb_num2int(v))
 #define NUM2UINT(v) ((unsigned int)rb_num2uint(v))
+/* user and group ids (etc) */
+#include <sys/types.h>
+typedef uid_t rb_uid_t;
+typedef gid_t rb_gid_t;
+#define UIDT2NUM(v) UINT2NUM(v)
+#define GIDT2NUM(v) UINT2NUM(v)
+#define NUM2UIDT(v) ((rb_uid_t)NUM2UINT(v))
+#define NUM2GIDT(v) ((rb_gid_t)NUM2UINT(v))
 #define NUM2SHORT(v) rb_num2short(v)
 #define NUM2USHORT(v) rb_num2ushort(v)
 #define NUM2SIZET(v) ((size_t)rb_num2ulong(v))
@@ -680,6 +688,11 @@ long rb_cx_str_len(VALUE str);
 #define RSTRING_EMBED_LEN_MAX 23
 VALUE rb_str_new(const char *ptr, long len);
 VALUE rb_str_new_cstr(const char *ptr);
+void rb_must_asciicompat(VALUE str);
+VALUE rb_str_locktmp(VALUE str);
+VALUE rb_str_unlocktmp(VALUE str);
+VALUE rb_lastline_set(VALUE val);
+#define ASSUME(x) ((void)0)
 VALUE rb_str_new_shared(VALUE str);
 VALUE rb_str_new_frozen(VALUE str);
 VALUE rb_str_new_with_class(VALUE obj, const char *ptr, long len);

@@ -19,18 +19,29 @@ struct cx_feature {
   void (*init)(void);
   int loaded;
 };
+/* CX_FEATURE_MAP: features whose name is not the Init function's: -DCX_FEATURE_MAP='XA("digest/md5", md5)' loads Init_md5
+ * at require 'digest/md5' (CRuby's md5.so is the feature digest/md5) */
+#ifndef CX_FEATURE_MAP
+#define CX_FEATURE_MAP
+#endif
 #ifdef CX_FEATURES
 #define X(name) void Init_##name(void);
+#define XA(feature, name) void Init_##name(void);
 CX_FEATURES
+CX_FEATURE_MAP
 #undef X
+#undef XA
 #define X(name) {#name, Init_##name, 0},
-static struct cx_feature cx_features[] = {CX_FEATURES {NULL, NULL, 0}};
+#define XA(feature, name) {feature, Init_##name, 0},
+static struct cx_feature cx_features[] = {CX_FEATURES CX_FEATURE_MAP {NULL, NULL, 0}};
 #undef X
+#undef XA
 /* Kernel#require through the runtime's host hook: a feature in the table is loaded once (true), then false, as CRuby's */
 static int cx_require(MV *dst, const MV *feature) {
   const char *data;
   long size;
   if (!mrbbc_str_view(feature, &data, &size)) return 0;
+  if (size > 3 && memcmp(data + size - 3, ".so", 3) == 0) size -= 3; /* require 'bigdecimal.so' is the feature bigdecimal */
   for (struct cx_feature *f = cx_features; f->name; f++) {
     if (strlen(f->name) == (size_t)size && memcmp(f->name, data, size) == 0) {
       if (!f->loaded) {

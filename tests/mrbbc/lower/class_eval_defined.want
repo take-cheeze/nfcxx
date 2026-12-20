@@ -1,0 +1,1 @@
+[:hooked, :hooked2, 5, 6, 7, 3, 4, [:ms_class_eval, [1], :a], [:ms_module_eval, :b], [:ms_class_exec, [2], :c], [:ms_module_exec, :d], [:ms_instance_exec, [9], :e], [:ms_instance_eval, :f], :blk_def, 1, Tgt, Tgt]

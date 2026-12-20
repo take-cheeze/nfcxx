@@ -1,0 +1,1 @@
+[true, false, "id = 1", "id = name", "Frag", ["id", "name"], "Expected node", ["id"], "String", true, true, -1, ["id", "name"], true, true, true, true, true, 1, true, false, true, true, 10, "NoMethodError", ["SqlLit", "SqlLit"], "id,name", "id-z", "id:name", false, "Integer", 1, 3, 6, true, true, "ID", true, true]

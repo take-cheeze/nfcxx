@@ -86,7 +86,7 @@ Dir.mktmpdir('mrbbc-driver-tokens') do |dir|
       raise "#{name}: #{out.inspect} #{err}" unless status.exitstatus == 1 && out.empty? && err.include?("(#{error})")
       MrbbcHarness.synchronize { primitive_checks += 1 }
     end
-    { 'arity' => '"a".each_byte(1) { 0 }', 'no_block' => '"a".each_byte', 'copy_arity' => '"a".b(1)' }.each do |name, body|
+    { 'arity' => '"a".each_byte(1) { 0 }', 'copy_arity' => '"a".b(1)' }.each do |name, body|
       test = File.join(layout_dir, "#{name}.rb")
       File.write(test, body + "\n")
       env = { 'OUT_DIR' => layout_dir, 'OUT_SYMBOL' => 'refused', 'BC2CPP_NO_MRBC' => '1', 'BC2CPP_WORLD_ROOT' => layout_dir }

@@ -1,0 +1,1 @@
+["Lit", true, true, true, false, false, "ABC!", "<abc>", 3, 3, "String", "String", true, true, true, true, "\"abc\"", "String", "abcx", 1, 1, "b", "ab", "aXc", "aYc", :abc, "String", :str, "Lit", "abcdef", "abc", false, true, "x/y", "abc-abc", 1, true, true, "Lit", ["a", "b"]]

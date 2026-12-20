@@ -1,0 +1,1 @@
+- mrbbc: `scripts/mrbbc-gem-sources.rb ENTRY.rb [--gem-home DIR] [-o sources.txt]` writes the closed-world source list of a gem boot (the files CRuby loads, in load order, minus those the runtime provides: Set, Monitor, SecureRandom, rubygems/bundler, native extensions), and a `module` in a block (a constant of the block's lexical scope) is lowered.

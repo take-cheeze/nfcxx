@@ -1,7 +1,7 @@
 // mrbbc_lower: prints the Path B IR module of an mruby 4.0 RITE file on stdout
 // (tools/mrbbc/mrb_lower.hpp).
 //
-//   mrbbc_lower [--value=8|4|16] [--pointer=8|4] [--export-i64=NAME ...]
+//   mrbbc_lower [--closed-requires] [--value=8|4|16] [--pointer=8|4] [--export-i64=NAME ...]
 //   program.rite > program.ir mrbbc_lower --report-all program.rite
 //
 // --value is the layout of a register (mrb_lower.hpp, LowerOptions); the
@@ -343,6 +343,9 @@ int main(int argc, char** argv) {
       options.static_const_list = arg.substr(20);
     } else if (arg == "--static-const-report") {
       options.static_const_report = true;
+    } else if (arg == "--closed-requires") {
+      // every file a require names is compiled in (a list of sources): a require loads nothing the program lacks (MRBBC_CLOSED_REQUIRES)
+      setenv("MRBBC_CLOSED_REQUIRES", "1", 1);
     } else if (arg == "--no-ic") {
       options.no_ic = true;
     } else if (arg.rfind("--call-error-bytes=", 0) == 0) {

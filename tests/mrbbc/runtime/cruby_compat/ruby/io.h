@@ -4,6 +4,7 @@
 #ifndef NFCX_CRUBY_IO_H
 #define NFCX_CRUBY_IO_H
 #include "ruby.h"
+#include "ruby/encoding.h" /* CRuby's ruby/io.h includes it: zlib.c names rb_encoding with only <ruby.h> and <ruby/io.h> */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -17,6 +18,9 @@ VALUE rb_io_gets(VALUE io);
 VALUE rb_io_close(VALUE io);
 VALUE rb_io_flush(VALUE io);
 VALUE rb_io_print(int argc, const VALUE *argv, VALUE out);
+VALUE rb_io_addstr(VALUE io, VALUE str);
+VALUE rb_io_printf(int argc, const VALUE *argv, VALUE out);
+VALUE rb_file_open_str(VALUE fname, const char *modestr);
 #define RB_WAITFD_IN 1
 #define RB_WAITFD_PRI 2
 #define RB_WAITFD_OUT 4

@@ -1699,6 +1699,20 @@ module MrbcRb
       last ? t : nil
     end
 
+    # Whether a node of class klass (a break, a next, a redo) is in nodes and belongs to the loop around them: not in a block, a lambda,
+    # a def, a class or module body, or a loop of its own (those have their own).
+    def loop_jump_inside?(nodes, klass)
+      Array(nodes).any? do |n|
+        next false unless n.is_a?(Prism::Node)
+        next true if n.is_a?(klass)
+        next false if n.is_a?(Prism::BlockNode) || n.is_a?(Prism::LambdaNode) || n.is_a?(Prism::DefNode) || n.is_a?(Prism::ClassNode) ||
+                      n.is_a?(Prism::ModuleNode) || n.is_a?(Prism::SingletonClassNode) || n.is_a?(Prism::WhileNode) ||
+                      n.is_a?(Prism::UntilNode) || n.is_a?(Prism::ForNode)
+
+        loop_jump_inside?(n.compact_child_nodes, klass)
+      end
+    end
+
     # `begin ... end while cond` (codegen_while_mod): a JMP at the start skips the test, the first time, to the body; the test is
     # then generated as in a plain loop, ahead of the NOP, and the body follows. A constant condition is not covered.
     def post_test_loop(node, last:, until_loop:, forever:, t:)
@@ -1716,6 +1730,21 @@ module MrbcRb
       if once
         raise Unsupported, 'begin/end loop run once as a value' if last
 
+        # `begin ... break if x ... end until true` (time.rb's Time.make_time): a loop of one pass, so a break leaves it
+        if loop_jump_inside?(stmts, Prism::BreakNode)
+          raise Unsupported, 'next or redo in a begin/end loop run once' if loop_jump_inside?(stmts, Prism::NextNode) || loop_jump_inside?(stmts, Prism::RedoNode)
+
+          lp = Loop.new(nil, @code.size, [])
+          @labels << lp.pc0
+          @loops << lp
+          begin
+            branch(stmts, nil, need: false)
+          ensure
+            @loops.pop
+          end
+          lp.breaks.each { |j| dispatch(j) }
+          return nil
+        end
         branch(stmts, nil, need: false)
         return nil
       end
@@ -4269,6 +4298,10 @@ module MrbcRb
       end
     end
 
+    # With --mruby41 (CRuby's text), the delimiters of a %r literal that keep their backslash when escaped in its text: they are regexp metacharacters, as CRuby's
+    # `%r[a\[b]`, `%r|a\|b|` and `%r<a\<b>` keep it (Prism's text, which this reproduces); the others (`%r!a\!b!`) lose it
+    REGEXP_META_DELIMITERS = '|*+.?^$()[]{}<>'
+
     # The text of a regular expression's pattern as the fork's parser keeps it: the source between the delimiters, with an
     # escaped `/` unescaped and every other backslash sequence kept raw. Anything else escaped by the parser (\u) is not
     # reproduced.
@@ -4285,8 +4318,8 @@ module MrbcRb
 
           if nxt == '/' && slash
             out << '/'
-          elsif !slash && (nxt == node.opening_loc.slice[-1] || nxt == node.closing_loc.slice[0])
-            out << nxt # an escaped delimiter loses its backslash (milestone 12)
+          elsif !slash && (nxt == node.opening_loc.slice[-1] || nxt == node.closing_loc.slice[0]) && !(MrbcRb.options[:mruby41] && REGEXP_META_DELIMITERS.include?(nxt))
+            out << nxt # an escaped delimiter loses its backslash (milestone 12), unless it is a regexp metacharacter (CRuby's `%r[\[]`)
           elsif nxt == "\n" # a continuation inside a regexp is dropped (verified with mrbc -v)
             nil
           else
@@ -4771,6 +4804,9 @@ module MrbcRb
     # reads of this scope's keywords are rebuilt as calls; a write, a read inside a nested scope, or a name an enclosing scope
     # has as a local (the parser would read that one) is Unsupported.
     def kw_default_vcalls(param, names)
+      # --mruby41 compiles CRuby programs (the closed world's route): a default that names an earlier keyword reads its local, as
+      # CRuby does (`def m(a: 1, b: a)`; ActiveSupport's class_attribute); the fork's parser reads a method call
+      return param if MrbcRb.options[:mruby41]
       return param unless reads_local?(param.value, names)
 
       value = vcall_rewrite(param.value, names)
@@ -5258,8 +5294,19 @@ module MrbcRb
         # An attribute or index assignment is an assignment node to the fork.
         return defined_str(r, 'assignment') if expr.name.to_s.end_with?('=') && !%i[== === != <= >=].include?(expr.name)
 
-        defined_respond_to(expr, r)
-        defined_bool_to_str(r, 'method')
+        # --mruby41 (CRuby's meaning): a constant receiver that is not defined makes the call undefined (nil), where the fork
+        # raises the NameError of the constant
+        recv = expr.receiver && unparen(expr.receiver)
+        if MrbcRb.options[:mruby41] && (recv.is_a?(Prism::ConstantReadNode) || recv.is_a?(Prism::ConstantPathNode))
+          defined_const(recv, r)
+          undefined = emit_jump(:JMPNIL, r)
+          defined_respond_to(expr, r)
+          defined_bool_to_str(r, 'method')
+          dispatch(undefined)
+        else
+          defined_respond_to(expr, r)
+          defined_bool_to_str(r, 'method')
+        end
       else raise Unsupported, "defined? of #{expr.class.name.split('::').last}"
       end
     end

@@ -1,0 +1,1 @@
+mrbbc: the closed-world prelude has a StringIO in Ruby (the runtime has none; `class Stream < StringIO` in ActiveSupport::Gzip needs it at load), a Socket constants stub (socket.rb is left out of source lists), `Thread.each_caller_location`, the pack/unpack `@` directive, and `class Numeric; def ...` methods reach Integer and Float.

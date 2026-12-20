@@ -57,7 +57,8 @@ checks, plus mutation, frozen receivers, invalid types/arities and unsupported c
 follows the pinned mruby's initial-length loop: appended elements are not visited and a frozen empty array is
 returned unchanged. The mutation fixture's `.want` was recorded with the pinned mruby interpreter; these cases
 are deliberately not compared with MRI's different mutation semantics. `String.new` remains explicitly refused
-at runtime, as does subclassing core String; exposing the constant must not create incorrectly tagged objects.
+at runtime; exposing the constant must not create incorrectly tagged objects (a program's subclass of String is an instance of the
+class whose bytes are a String's: `string_subclass*.rb`).
 
 ## Email part selection
 

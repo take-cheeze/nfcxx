@@ -1,2 +1,2 @@
 args = ["x"]
-raise(*args)
+raise(*args, cause: nil)

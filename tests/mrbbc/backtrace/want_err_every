@@ -1,0 +1,17 @@
+PROG: raised undefined method 'run' for NilClass (NoMethodError)
+	from Util.go a.rb:21
+	from <main> b.rb:3
+PROG: raised undefined method '[]' for NilClass (NoMethodError)
+	from Job.build a.rb:15
+	from block in Job a.rb:10
+	from Job#helper a.rb:9
+	from Base#run a.rb:3
+	from Util.go a.rb:21
+	from <main> b.rb:7
+PROG: undefined method '[]' for NilClass (NoMethodError)
+	from Job.build a.rb:15
+	from block in Job a.rb:10
+	from Job#helper a.rb:9
+	from Base#run a.rb:3
+	from Util.go a.rb:21
+	from <main> b.rb:7
