@@ -15879,19 +15879,21 @@ static int gem_token(const char *tokens, const char *cls, int singleton) {
 }
 
 static int program_class(const MClass *c) {
-  /* a registered class stays registered, so the ones found lately are not walked for again */
-  static const MClass *found[8];
-  const size_t at = (size_t)((uintptr_t)c >> 4) & 7;
+  /* the answers lately given: a registered class stays registered, and one that was not is still not while nothing has been
+   * put in front of the registry since (the builtin classes are not in it, so a miss walks all of it) */
+  static struct { const MClass *c, *head; int in; } seen[16];
+  const size_t at = (size_t)((uintptr_t)c >> 4) & 15;
   const MClass *r;
   if (c->anon || c->is_struct || c->is_data) return 1;
-  if (found[at] == c) return 1;
-  for (r = class_registry; r != NULL; r = r->next) {
-    if (r == c) {
-      found[at] = c;
-      return 1;
-    }
+  if (seen[at].c == c) {
+    if (seen[at].in) return 1;
+    if (seen[at].head == class_registry) return 0;
   }
-  return 0;
+  for (r = class_registry; r != NULL && r != c; r = r->next) {}
+  seen[at].c = c;
+  seen[at].head = class_registry;
+  seen[at].in = r != NULL;
+  return r != NULL;
 }
 
 static int gem_removed(const MV *recv, const char *name, const char *tokens) {
