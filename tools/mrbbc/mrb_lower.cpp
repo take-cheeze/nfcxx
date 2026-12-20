@@ -2391,6 +2391,7 @@ std::string sym_ns_arg(Shared &sh, const std::string &name) {
 }
 std::string sym_ns_fn(const std::string &fn) { return g_no_sym_names ? fn + "_i" : fn; }
 
+
 // String-only name argument and call for ops that still need the C string under --strip-symtab (constants, globals, defs).
 std::string sym_str_arg(Shared &sh, const std::string &name) {
   if (g_no_sym_names) {
@@ -2403,6 +2404,13 @@ std::string sym_str_arg(Shared &sh, const std::string &name) {
 std::string sym_str_fn(const std::string &fn) {
   return (g_sym_ids && (!g_strip_symtab || g_no_sym_names)) ? fn + "_i" : fn;
 }
+// The selector of a send through the shared dispatcher (mrbbc_find_and_call*): under --sym-ids its index into
+// mrbbc_symtab, which the runtime matches against a method table's rows without comparing names.
+std::string sym_send_arg(Shared &sh, const std::string &name) {
+  return g_no_sym_names ? sym_arg(sh, name) : sym_str_arg(sh, name);
+}
+std::string sym_send_fn(const std::string &fn) { return g_no_sym_names ? fn + "_i" : sym_str_fn(fn); }
+
 std::string sym_cstr(Shared &sh, const std::string &name) {
   if (g_no_sym_names) sh.str_sym_names.insert(name);
   return "@\"" + symbol_data(sh, name) + "\"";
@@ -11544,20 +11552,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
         if (sd_argv == c.reg(a)) {
           sh.find_and_call_nb4 = true;
           call = "(call int &\"mrbbc_find_and_call_nb4\" (const long " + std::to_string(m) + ") " +
-                 c.reg(0) + " " + sd_argv + " " + sym_ns_arg(sh, name) + ")";
+                 c.reg(0) + " " + sd_argv + " " + sym_send_arg(sh, name) + ")";
         } else {
           call = "(call int &\"mrbbc_find_and_call_nb\" (const long " + std::to_string(m) + ") " +
                  c.reg(0) + " " +
-                 c.reg(a) + " " + sd_argv + " " + sym_ns_arg(sh, name) + ")";
+                 c.reg(a) + " " + sd_argv + " " + sym_send_arg(sh, name) + ")";
         }
       } else {
         sh.find_and_call_blk = true;
         call = "(call int &\"mrbbc_find_and_call_blk\" (const long " + std::to_string(meta) + ") " + c.reg(0) + " " +
-               c.reg(a) + " " + sd_argv + " " + sd_blk + " " + sym_ns_arg(sh, name) + ")";
+               c.reg(a) + " " + sd_argv + " " + sd_blk + " " + sym_send_arg(sh, name) + ")";
       }
     } else {
       call = "(call int &\"mrbbc_find_and_call\" (const long " + std::to_string(f_arg) + ") " + c.reg(0) + " " +
-             c.reg(a) + " " + sd_argv + " " + sd_blk + " " + sym_ns_arg(sh, name) + " " + sd_argc + " " + sd_kw + ")";
+             c.reg(a) + " " + sd_argv + " " + sd_blk + " " + sym_send_arg(sh, name) + " " + sd_argc + " " + sd_kw + ")";
     }
     if (nb_unwind) {
       const std::string r = c.fresh(), p = c.fresh();
@@ -21771,7 +21779,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
               sh.find_and_call_blk = true;
               c.line("(eval (call int &\"mrbbc_find_and_call_blk\" (const long " + std::to_string(meta) + ") " + c.reg(0) +
                      " " + c.reg(x[0]) + " " + ca.argv + " " + c.reg(block_reg(x[0], n, k)) + " " +
-                     sym_ns_arg(sh, name) + "))");
+                     sym_send_arg(sh, name) + "))");
             } else {
               sh.find_and_call_nb = true;
               // NB_UNWIND (see lower_send): the result is the unwind flag
@@ -21781,11 +21789,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                 sh.find_and_call_nb4 = true;
                 call = "(call int &\"mrbbc_find_and_call_nb4\" (const long " +
                        std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) + ") " + c.reg(0) + " " +
-                       ca.argv + " " + sym_ns_arg(sh, name) + ")";
+                       ca.argv + " " + sym_send_arg(sh, name) + ")";
               } else {
                 call = "(call int &\"mrbbc_find_and_call_nb\" (const long " +
                        std::to_string(meta | (nb_unwind ? 1 << 10 : 0)) + ") " + c.reg(0) + " " +
-                       c.reg(x[0]) + " " + ca.argv + " " + sym_ns_arg(sh, name) + ")";
+                       c.reg(x[0]) + " " + ca.argv + " " + sym_send_arg(sh, name) + ")";
               }
               if (nb_unwind) {
                 const std::string r = c.fresh(), p = c.fresh();
@@ -21800,7 +21808,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             const std::string blk =
                 in.op == mrb::OP_SSENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "nil" + std::to_string(in.pc));
             c.line("(eval (call int &\"mrbbc_find_and_call\" (const long 8) " + c.reg(0) + " " + c.reg(x[0]) + " " +
-                   ca.argv + " " + blk + " " + sym_ns_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
+                   ca.argv + " " + blk + " " + sym_send_arg(sh, name) + " " + ca.argc + " " + ca.kw + "))");
           }
         } else {
           const std::string id = c.fresh();
@@ -26785,7 +26793,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
         << "  (return %7))\n";
     sh.functions += out.str();
   }
-  const std::string fc_sym_ty = g_no_sym_names ? "int" : "(ptr (const char))";
+  const std::string fc_sym_ty = sym_send_fn("") == "_i" ? "int" : "(ptr (const char))";
   if (sh.find_and_call) {
     std::ostringstream fc;
     fc << "(function \"mrbbc_find_and_call\" (ret int) (params (param %0 \"finder\" long)"
@@ -26794,18 +26802,18 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << " (param %5 \"sym\" " << fc_sym_ty << ") (param %6 \"argc\" long) (param %7 \"kw\" long))\n"
        // the finder (0 any, 1 an explicit receiver's, else self's) through the runtime's send cache (mrbbc_find_shared)
        << "  (let %8 long (and long %0 (const long 9)))\n"
-       << "  (let %10 int (call int &\"" << sym_ns_fn("mrbbc_find_shared") << "\" %8 %1 %3 %5 %6 %7))\n"
+       << "  (let %10 int (call int &\"" << sym_send_fn("mrbbc_find_shared") << "\" %8 %1 %3 %5 %6 %7))\n"
        << "  (let %13 bool (ne int %10 (const int -1)))\n"
        << "  (if %13 (then\n"
        << "    (eval (call void &\"mrbbc_user_call_kw\" %10 %2 %3 %4 %6 %7))\n"
        << "  ) (else\n"
        << "    (let %14 long (and long %0 (const long 6)))\n"
        << "    (let %15 bool (eq long %14 (const long 2)))\n"
-       << "    (if %15 (then (eval (call void &\"" << sym_ns_fn("mrbbc_no_method") << "\" %2 %5))))\n"
+       << "    (if %15 (then (eval (call void &\"" << sym_send_fn("mrbbc_no_method") << "\" %2 %5))))\n"
        << "    (let %16 bool (eq long %14 (const long 4)))\n"
-       << "    (if %16 (then (eval (call void &\"" << sym_ns_fn("mrbbc_send_fail") << "\" %2 %5 (const int 0)))))\n"
+       << "    (if %16 (then (eval (call void &\"" << sym_send_fn("mrbbc_send_fail") << "\" %2 %5 (const int 0)))))\n"
        << "    (let %17 bool (eq long %14 (const long 6)))\n"
-       << "    (if %17 (then (eval (call void &\"" << sym_ns_fn("mrbbc_send_fail") << "\" %2 %5 (const int 1)))))\n"
+       << "    (if %17 (then (eval (call void &\"" << sym_send_fn("mrbbc_send_fail") << "\" %2 %5 (const int 1)))))\n"
        << "  ))\n"
        << "  (return %10))\n";
     sh.functions += fc.str();
