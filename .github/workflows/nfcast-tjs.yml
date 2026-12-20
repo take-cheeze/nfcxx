@@ -25,3 +25,5 @@ jobs:
       - uses: actions/checkout@v7
       - name: nfcast-tjs smoke
         run: bash tests/nfcast-tjs/run.sh
+      - name: nfcast-tjs krkrz test_scripts (selected)
+        run: bash tests/nfcast-tjs/krkrz/run.sh
