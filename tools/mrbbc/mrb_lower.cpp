@@ -25356,6 +25356,13 @@ void collect_define_methods(Shared &sh) {
   for (const auto &nc : sh.dm_name_candidates) {
     if (sh.defined.count(nc.second) == 0) names.insert(nc.first);
   }
+  // a define_method whose name is a parameter of the block of `[:a, :b].each do |m| ... end` or of a method every call of which
+  // passes literals (dm_names above, without a wildcard): those are names the program defines too (ActiveRecord::Promise's
+  // `[:class, :respond_to?, :is_a?].each { |m| define_method(m, ::Object.instance_method(m)) }`: a call of `class` dispatches)
+  for (const auto &site : sh.dm_names) {
+    const std::string &pat = site.second;
+    if (!pat.empty() && pat.find_first_of("*\x01\\") == std::string::npos && sh.defined.count("define_method") == 0) names.insert(pat);
+  }
   for (const std::string &name : names) {
     sh.defined.insert(name);
     sh.in_class.insert(name);

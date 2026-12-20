@@ -21244,8 +21244,8 @@ void mrbbc_instance_method(MV *dst, const MV *cls, const MV *name, int pub) {
   d = find_chain(cls_of(cls), key, &where, &mbuf);
   if (d == NULL && cls_of(cls)->is_module) d = find_in_module(cls_of(cls), key, &mbuf);
   if (d == NULL || d->id < 0 || (pub && d->visibility != 0)) {
-    if (d == NULL && cls_of(cls) == kernel_mod && object_method_name(key) && !pub) {
-      /* ::Kernel.instance_method(:respond_to?) (delegate.rb's): the builtin by its name, run on the receiver bind_call gives
+    if (d == NULL && (cls_of(cls) == kernel_mod || cls_of(cls) == object_cls()) && object_method_name(key) && !pub) {
+      /* ::Kernel.instance_method(:respond_to?) (delegate.rb's), ::Object.instance_method(:class) (ActiveRecord::Promise's): the builtin by its name, run on the receiver bind_call gives
        * (the ALIAS_BUILTIN number of the name, as `alias_method :new, :old` of a builtin has) */
       memset(&mbuf, 0, sizeof mbuf);
       mbuf.id = alias_builtin_id(key);
