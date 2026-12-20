@@ -981,6 +981,7 @@ bool g_sym_ids = false;
 bool g_strip_symtab = false;
 bool g_no_sym_names = false;
 bool g_ivar_slot_hints = false;  // LowerOptions::ivar_slot_hints
+bool g_accessor_slot_hints = true;  // LowerOptions::no_accessor_slot_hints
 bool g_def_rows3 = false;        // LowerOptions::def_rows3
 bool g_def_rom = true;  // DEF_ROM (LowerOptions::no_def_rom)
 bool g_const_rom = true;  // CONST_ROM (LowerOptions::no_const_rom; --sym-ids only: a node's name is a static symbol)
@@ -5456,7 +5457,7 @@ void emit_accessor_inline(Ctx &c, Shared &sh, int m, const std::string &ret, con
     const std::string name = sym_iv_arg(sh, acc.first);
     // (--ivar-slot-hints: mrbbc_getiv_s checks the receiver's layout; a module's accessor has no layout of its own, IVAR_MODULE)
     long slot = accessor_slot(sh, m);
-    if (slot < 0) slot = module_slot_hint(sh, module_of_accessor(sh, m), acc.first);
+    if (slot < 0 && g_accessor_slot_hints) slot = module_slot_hint(sh, module_of_accessor(sh, m), acc.first);
     const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
     if (acc.second) {
       const std::string v = c.fresh();
@@ -8132,7 +8133,7 @@ std::string ivar_cref(std::string s) {
 // layout, so a subclass's instance (a layout of its own) takes the lookup. The owner is acc_owners (a class body's
 // attr_reader or attr_writer; a module's accessor has no layout).
 long accessor_slot(const Shared &sh, int m) {
-  if (!g_no_ic || !g_sym_ids || !g_ivar_slot_hints) return -1;
+  if (!g_no_ic || !g_sym_ids || !g_ivar_slot_hints || !g_accessor_slot_hints) return -1;
   const auto &acc = sh.accessors.at(m);
   if (g_strip_symtab && sh.keep_names.count(acc.first) != 0) return -1;
   const auto owner = sh.acc_owners.find(m);
@@ -24316,7 +24317,7 @@ void lower_accessor(Shared &sh, int id) {
   const auto &acc = sh.accessors.at(id);
   const std::string ivar = sym_iv_arg(sh, acc.first);
   long slot = accessor_slot(sh, id);  // (--ivar-slot-hints: mrbbc_getiv_s and mrbbc_setiv_s check the receiver's layout)
-  if (slot < 0 && g_no_ic) slot = module_slot_hint(sh, module_of_accessor(sh, id), acc.first);  // IVAR_MODULE
+  if (slot < 0 && g_no_ic && g_accessor_slot_hints) slot = module_slot_hint(sh, module_of_accessor(sh, id), acc.first);  // IVAR_MODULE
   const std::string hint = slot >= 0 ? " (const int " + std::to_string(slot) + ")" : std::string();
   std::ostringstream fn;
   fn << "(function \"mrb_m" << id << "\" (ret int) (params (param %0 \"ret\" (ptr (struct \"MV\")))"
@@ -25084,6 +25085,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
   g_def_rom = !options.no_def_rom;
   g_const_rom = !options.no_const_rom;
@@ -25191,6 +25193,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
   set_module_options(options);
   Shared sh;
@@ -25811,6 +25814,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
   g_ivar_slot_hints = options.ivar_slot_hints;
+  g_accessor_slot_hints = !options.no_accessor_slot_hints;
   g_def_rows3 = options.def_rows3;
   set_module_options(options);
   const mrb::Irep &root = module.root;
