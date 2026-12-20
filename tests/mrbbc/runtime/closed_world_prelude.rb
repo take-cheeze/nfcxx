@@ -523,3 +523,31 @@ module Marshal
     alias restore load
   end
 end
+
+# OpenSSL: the runtime has no libcrypto. The constants a gem names at load exist (ActiveSupport::MessageEncryptor rescues
+# OpenSSL::Cipher::CipherError, KeyGenerator reads OpenSSL::Digest), and any use of a cipher, a digest or an HMAC raises
+# NotImplementedError
+module OpenSSL
+  class OpenSSLError < StandardError; end
+
+  class Cipher
+    class CipherError < OpenSSLError; end
+
+    def self.new(*) = raise(NotImplementedError, "OpenSSL::Cipher is not in a closed program")
+  end
+
+  class Digest
+    def self.new(*) = raise(NotImplementedError, "OpenSSL::Digest is not in a closed program")
+  end
+
+  class HMAC
+    def self.new(*) = raise(NotImplementedError, "OpenSSL::HMAC is not in a closed program")
+  end
+
+  module PKCS5
+    def self.pbkdf2_hmac(*) = raise(NotImplementedError, "OpenSSL::PKCS5 is not in a closed program")
+  end
+
+  VERSION = "0.0.0"
+  OPENSSL_VERSION = "closed program"
+end

@@ -10479,7 +10479,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // the methods of Set, Mutex and Monitor, to_set and eql? (mrbbc_set_send, by name)
   const bool set_send = set_send_method(name, n, k, has_blk);
   // Hash#merge! with keyword pairs and no positional argument (h.merge!(a: 1)): the pairs form the other Hash, as merge's
-  const bool merge_bang_kw = !has_blk && n == 0 && k != 0 && name == "merge!";
+  const bool merge_bang_kw = !has_blk && n == 0 && k != 0 && (name == "merge!" || name == "update");
   // Float#floor, Integer#floor, Time#floor and Rational#floor with no argument (mrbbc_floor)
   const bool floor_plain = !has_blk && n == 0 && k == 0 && name == "floor";
   // Integer#to_s(base) (mrbbc_int_to_s_base): the digits of an Integer in base 2 to 36

@@ -205,7 +205,7 @@ module MrbbcCxExt
     prog = File.join(work, 'program.rb')
     File.write(prog, all)
     native_names = (run!(*ruby, File.join(CX, 'gen_names.rb'), *files).split + natives).uniq.join(',')
-    env = { 'BC2CPP_MRBBC_NATIVE' => native_names, 'OUT_DIR' => work, 'OUT_SYMBOL' => 'app' }
+    env = { 'BC2CPP_MRBBC_NATIVE' => native_names, 'OUT_DIR' => work, 'OUT_SYMBOL' => 'app', 'MRBBC_CLOSED_REQUIRES' => '1' }  # (the gems' files are inlined: a require loads nothing)
     File.write(File.join(work, 'app.ir'), run_env(env, *ruby, File.join(ROOT, 'bc2cpp/tools/bc2cpp/bc2cpp.rb'), '--mrbbc-value=8', prog))
     File.write(File.join(work, 'app.ssa'), run!(*ruby, File.join(ROOT, 'scripts/pathb-qbe-emit.rb'), File.join(work, 'app.ir')))
     File.write(File.join(work, 'app.s'), run!(File.join(ROOT, 'build/qbe/qbe'), File.join(work, 'app.ssa')))
