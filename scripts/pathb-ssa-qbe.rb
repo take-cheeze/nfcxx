@@ -4778,7 +4778,10 @@ data += wides.map { |k, name| "data $#{name} = align 8 { l #{k} }" }
       Qbe.sp_objects << [symbol(name), total]
     end
     body = parts.empty? ? "z 0" : parts.join(", ")
-    [bytes, "data $#{symbol(name)} = align #{elem} { #{body} }"]
+    # csky: a narrow string with its terminator alone goes where the linker keeps one copy of equal ones (as gcc's
+    # -fmerge-all-constants; QBE writes "aMS" for the name), in a section of its own so that --gc-sections drops it
+    merge = Qbe.csky && elem == 1 && !Qbe.safe && bytes.size > 1 && bytes[-1] == 0 && bytes[0...-1].none?(0)
+    [bytes, "#{merge ? "section \".rodata.str1.1.#{symbol(name).delete('"')}\" " : ""}data $#{symbol(name)} = align #{elem} { #{body} }"]
   end
 
   # The bytes a quoted SSA string denotes: the escapes \\, \", \n, \t and \ooo (one to three octal digits).
