@@ -384,6 +384,12 @@ static void scl_name(Buf *b, const MV *owner);
 static int is_main_object(const MV *v);
 RT_SHARED void no_method(const char *name, const MV *recv) __attribute__((noreturn));
 static MClass *class_registry = NULL;
+/* The class joins the registry, which it never leaves: registered says so without a walk (program_class). */
+static void register_class(MClass *c) {
+  c->next = class_registry;
+  class_registry = c;
+  c->registered = 1;
+}
 static long anon_class_seq = 0; /* anonymous classes and modules made so far (MClass.anon_id) */
 static int gem_const_hidden(const char *name); /* mrbgem layers: a class of a removed gem */
 static int host_argc;
@@ -1357,9 +1363,15 @@ static long sym_run_find(const char *name, long lo, long hi) {
   return -1;
 }
 
+/* The selector a send passed with its index (mrbbc_find_shared_i, the lowering's static binding): a name of the table,
+ * whose index never changes */
+static const char *sel_name;
+static long sel_idx;
+
 /* The static index of name, or -1 */
 static long sym_static_find(const char *name) {
   long head, k;
+  if (name == sel_name && name != NULL) return sel_idx;
   if (symtab_sorted == NULL) return -1;
   head = symtab_runs && symtab_n > MRBBC_SYMTAB_HEAD ? MRBBC_SYMTAB_HEAD : symtab_n;
   k = sym_run_find(name, 0, head);
@@ -2436,6 +2448,12 @@ static void set_def_sym_id(MDef *d, long sym) {
 }
 
 #define ROW_SEARCH_BY_INDEX 32 /* rows past which one binary search costs less than the rows' strcmps */
+/* whether the row's name n is name: the first two bytes before the call (a method table's names often share a first
+ * letter, and x, x= and x? a longer start) */
+static inline __attribute__((always_inline)) int row_name_is(const char *n, const char *name) {
+  return n == name || (n[0] == name[0] && (n[0] == '\0' || n[1] == name[1]) && strcmp(n, name) == 0);
+}
+
 static MHit find_hit(MDef *d, const char *name, long *sym) {
   MHit h = {NULL, -1};
   if (name == NULL) {
@@ -2471,7 +2489,7 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
 #if !MRBBC_NO_SYMTAB
       /* a blob's names are distinct strings (mrb_lower.cpp's pack_names), so a long run of index rows is searched by the
        * name's index instead of reading each row's name */
-      if (r->names == NULL && sym_table.offs != NULL && r->n >= ROW_SEARCH_BY_INDEX) {
+      if (r->names == NULL && sym_table.offs != NULL && (name == sel_name || r->n >= ROW_SEARCH_BY_INDEX)) {
         if (at == -2) at = sym_static_find(name);
         for (i = r->n; at >= 0 && i-- > 0;) {
           if (drow_sym(r->info + DROW_IDX * (size_t)i) == at) {
@@ -2485,7 +2503,7 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
 #endif
       for (i = r->n; i-- > 0;) {
         const char *n = mrun_name(r, i);
-        if (n == name || (n != sym_placeholder && n[0] == name[0] && strcmp(n, name) == 0)) {
+        if (n == name || (n != sym_placeholder && row_name_is(n, name))) {
           h.node = d;
           h.row = i;
           return h;
@@ -2498,7 +2516,7 @@ static MHit find_hit(MDef *d, const char *name, long *sym) {
       int i;
       for (i = r->n; i-- > 0;) {
         const char *n = nrun_name(r, i);
-        if (n == name || (n[0] == name[0] && strcmp(n, name) == 0)) {
+        if (row_name_is(n, name)) {
           h.node = d;
           h.row = i;
           return h;
@@ -3594,8 +3612,7 @@ RT_SHARED MClass *kernel_module(void) {
     cls_list_add(&cls_x(object)->incs, &cls_x(object)->ninc, kernel);
     memmove(cls_x(object)->incs + 1, cls_x(object)->incs, (size_t)(cls_x(object)->ninc - 1) * sizeof *cls_x(object)->incs);
     cls_x(object)->incs[0] = kernel;
-    kernel->next = class_registry;
-    class_registry = kernel;
+    register_class(kernel);
     kernel_mod = kernel;
   }
   return kernel_mod;
@@ -3610,8 +3627,7 @@ static MClass *enumerable_module(void) {
     MClass *m = gc_alloc(GC_CLS, sizeof *m);
     m->name = "Enumerable";
     m->is_module = 1;
-    m->next = class_registry;
-    class_registry = m;
+    register_class(m);
     enumerable_mod = m;
     meth_epoch++;
   }
@@ -3627,8 +3643,7 @@ static MClass *comparable_module(void) {
     MClass *m = gc_alloc(GC_CLS, sizeof *m);
     m->name = "Comparable";
     m->is_module = 1;
-    m->next = class_registry;
-    class_registry = m;
+    register_class(m);
     comparable_mod = m;
     meth_epoch++;
   }
@@ -4925,8 +4940,7 @@ static void define_type(MV *dst, const MV *cbase, const MV *super, const char *n
     c->is_module = is_module;
     c->is_native = 0;
     c->consts = NULL;
-    c->next = class_registry;
-    class_registry = c;
+    register_class(c);
   } else if (sup != NULL && c->super != sup) {
     char msg[256];
     snprintf(msg, sizeof msg, "superclass mismatch for %s", c->name);
@@ -5002,8 +5016,7 @@ void mrbbc_class_singleton(MV *dst, const MV *cbase, const MV *super, const char
   c->super = is_module ? NULL : (sup != NULL ? sup : object_cls());
   c->is_module = is_module != 0;
   meth_epoch++;
-  c->next = class_registry;
-  class_registry = c;
+  register_class(c);
   set_obj(dst, MRBBC_CLS, c);
   mrbbc_setconst_singleton(target, name, dst);
 }
@@ -16732,7 +16745,9 @@ int mrbbc_find_shared_i(long finder, const MV *self, const MV *recv, int sym, lo
     find_sym_override = SYM_STATIC_BASE + sym;
     return mrbbc_find_shared(finder, self, recv, NULL, argc, kw);
   }
-  return mrbbc_find_shared(finder, self, recv, sym_at(sym), argc, kw);
+  sel_name = sym_at(sym);
+  sel_idx = sym;
+  return mrbbc_find_shared(finder, self, recv, sel_name, argc, kw);
 #else
   (void)finder; (void)self; (void)recv; (void)sym; (void)argc; (void)kw;
   return -1;
@@ -16842,12 +16857,7 @@ static int gem_token(const char *tokens, const char *cls, int singleton) {
 }
 
 static int program_class(const MClass *c) {
-  const MClass *r;
-  if (c->anon || c->is_struct || c->is_data) return 1;
-  for (r = class_registry; r != NULL; r = r->next) {
-    if (r == c) return 1;
-  }
-  return 0;
+  return c->anon || c->is_struct || c->is_data || c->registered;
 }
 
 static int gem_removed(const MV *recv, const char *name, const char *tokens) {
@@ -18701,6 +18711,7 @@ static void world_restore_main(MV *ret) {
       ri_fail(&r, "a registry without a class");
       break;
     }
+    c->registered = 1;
     *tail = c;
     tail = &c->next;
   }
@@ -23644,8 +23655,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
     c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
     meth_epoch++;
-    c->next = class_registry;
-    class_registry = c;
+    register_class(c);
     set_obj(dst, MRBBC_CLS, c);
     return;
   }
@@ -23661,8 +23671,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
   /* registered (as a class is, for the name lookups of a raise and a rescue): named by its constant, see mrbbc_setconst */
-  c->next = class_registry;
-  class_registry = c;
+  register_class(c);
   set_obj(dst, MRBBC_CLS, c);
 }
 
@@ -23694,8 +23703,7 @@ void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclas
     c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
     meth_epoch++;
-    c->next = class_registry;
-    class_registry = c;
+    register_class(c);
     set_obj(dst, MRBBC_CLS, c);
     mrbbc_class_exec(dst, blk);
     return;
@@ -23754,8 +23762,7 @@ void mrbbc_data_define(MV *dst, const MV *recv) {
   c->is_data = 1;
   c->anon = 1;
     cls_x(c)->anon_id = ++anon_class_seq;
-  c->next = class_registry;
-  class_registry = c;
+  register_class(c);
   set_obj(dst, MRBBC_CLS, c);
 }
 
@@ -25485,8 +25492,7 @@ static MClass *host_class(const char *name) {
     /* Errno::X (the host's errors) is a SystemCallError */
     c->super = strncmp(name, "Errno::", 7) == 0 ? builtin_cls(BC_SYSTEM_CALL_ERROR) : root;
     meth_epoch++;
-    c->next = class_registry;
-    class_registry = c;
+    register_class(c);
   }
   return c;
 }
@@ -32855,6 +32861,43 @@ long mrbbc_obj_cls_word(const MV *v) { return tag_of(v) == MRBBC_OBJ ? (long)(ui
 void mrbbc_cls_word_set(long *cell, const MV *cls) {
   if (tag_of(cls) == MRBBC_CLS) *cell = (long)(uintptr_t)cls_of(cls);
 }
+int mrbbc_guard_run(const char *rows, const void *names, const char *loaded, MV *recv) {
+  const unsigned char *row = (const unsigned char *)rows;
+  const unsigned char *arm = row + 7;
+  const char *cname;
+  unsigned i, id;
+  if (tag_of(recv) != MRBBC_OBJ) return -1;
+  cname = obj_of(recv)->cls->name;
+  for (i = 0; i < row[6]; i++, arm += id & 0x8000 ? 6 : 4) {
+    id = arm[2] | arm[3] << 8;
+    const unsigned cls = arm[0] | arm[1] << 8;
+    if (((const char *const *)names)[cls & 0x7fff] != cname || ((cls & 0x8000) && !*loaded)) continue;
+    if (!(id & 0x8000)) return (int)id;
+#if !MRBBC_NO_SYMTAB /* (--sym-ids, which the table's lowering needs) */
+    mrbbc_method_frame(0);
+    if (id & 0x4000) {
+      const int sym = arm[4] | arm[5] << 8;
+      if (id & 0x3fff) mrbbc_setiv_s(recv, sym, recv + 1, (int)(id & 0x3fff) - 1);
+      else mrbbc_setiv_i(recv, sym, recv + 1);
+      rc_fput(recv, recv[1]);
+    } else {
+      const int sym = arm[4] | arm[5] << 8;
+      if (id & 0x3fff) mrbbc_getiv_s(recv, recv, sym, (int)(id & 0x3fff) - 1);
+      else mrbbc_getiv_i(recv, recv, sym);
+    }
+    return -2;
+#endif
+  }
+  return -1;
+}
+long mrbbc_guard_meta(const char *rows) {
+  const unsigned char *row = (const unsigned char *)rows;
+  return (long)((uint32_t)row[0] | (uint32_t)row[1] << 8 | (uint32_t)row[2] << 16 | (uint32_t)row[3] << 24);
+}
+const char *mrbbc_guard_name(const char *rows, const void *names) {
+  const unsigned char *row = (const unsigned char *)rows;
+  return ((const char *const *)names)[row[4] | row[5] << 8];
+}
 const char *mrbbc_class_name(const MV *cls) { return cls_of(cls)->name; }
 const char *mrbbc_type_name(const MV *v) { return type_text(v); }
 
@@ -37090,8 +37133,7 @@ static MClass *sys_class(const char *name) {
     c->is_module = strcmp(name, "Math") == 0 || strcmp(name, "Process") == 0 || strcmp(name, "GC") == 0;
     c->super = object_cls();
     meth_epoch++;
-    c->next = class_registry;
-    class_registry = c;
+    register_class(c);
   }
   return c;
 }
@@ -38320,8 +38362,7 @@ static MClass *uri_make_class(const char *name, MClass *super, int module) {
   c->is_module = module;
   c->super = module ? NULL : super;
   meth_epoch++;
-  c->next = class_registry;
-  class_registry = c;
+  register_class(c);
   return c;
 }
 
