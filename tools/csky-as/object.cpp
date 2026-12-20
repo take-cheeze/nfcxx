@@ -342,7 +342,7 @@ static uint32_t insn_at(const std::vector<uint8_t> &out, uint32_t at, int size) 
 
 static void apply_pcrel(Section *s, uint32_t at, const Fixup &f, int64_t val) {
 	std::vector<uint8_t> &out = s->out;
-	int shift = f.type == R_IMM16BY4 || f.type == R_IMM7BY4 ? 2 : 1;
+	int shift = f.type == R_IMM16BY4 || f.type == R_IMM7BY4 || f.type == R_FLRW8 ? 2 : 1;
 	if (shift == 2)
 		val += 2;
 	val >>= shift;
@@ -354,16 +354,19 @@ static void apply_pcrel(Section *s, uint32_t at, const Fixup &f, int64_t val) {
 	case R_IMM16BY4: hi = 0xffff, lo = 0; break;
 	case R_IMM10BY2: hi = 0x1ff, lo = -0x200; break;
 	case R_IMM7BY4: hi = 254, lo = 0; break;
+	case R_FLRW8: hi = 255, lo = 0; break;
 	default: fatal("relocation not supported");
 	}
 	if (val < lo || val > hi)
 		fatal("branch or literal out of range");
 	uint32_t insn = insn_at(out, at, f.size);
 	uint32_t mask = f.type == R_IMM26BY2 ? 0x3ffffff : f.type == R_IMM18BY2 ? 0x3ffff
-	                : f.type == R_IMM10BY2 ? 0x3ff : f.type == R_IMM7BY4 ? 0xff : 0xffff;
+	                : f.type == R_IMM10BY2 ? 0x3ff : f.type == R_IMM7BY4 || f.type == R_FLRW8 ? 0xff : 0xffff;
 	uint32_t v = (uint32_t)val & mask;
 	if (f.type == R_IMM7BY4)
 		insn = v >= 0x80 ? (insn & 0xe0) | ((~v & 0x60) << 3) | (~v & 0x1f) : insn | (v & 0x60) << 3 | (v & 0x1f);
+	else if (f.type == R_FLRW8)
+		insn |= (v & 0xf) << 4 | (v & 0xf0) << 17;
 	else
 		insn |= v;
 	if (f.size == 2)
@@ -493,13 +496,36 @@ void Asm::attributes(Sym *s, int &type, Expr *&size) {
 }
 
 void Asm::write(const std::string &path) {
-	// the attributes of -mcpu=ck803: arch "ck803", cpu "ck803s", ISA flags
-	static const uint8_t blob[] = {0x41, 0x21, 0, 0, 0, 'c', 's', 'k', 'y', 0, 1, 0x18, 0, 0, 0,
-	                                     4, 'c', 'k', '8', '0', '3', 0, 5, 'c', 'k', '8', '0', '3', 's', 0,
-	                                     6, 0xce, 0xd0, 2};
+	// .csky.attributes: arch "ck803", the CPU name gas gives a plain ck803 only, ISA flags and the DSP and FPU tags
+	std::string tags("\4ck803\0", 7);
+	if (!dsp && !fpu)
+		tags += std::string("\5ck803s\0", 8);
+	tags += '\6';
+	std::vector<uint8_t> isa;
+	put_uleb(isa, fpu ? (dsp ? 0xab0a80e : 0xa00a80e) : dsp ? 0xb0a80e : 0xa84e);
+	tags.append(isa.begin(), isa.end());
+	if (dsp)
+		tags += std::string("\10\1", 2);
+	if (fpu) {
+		tags += std::string("\20\2", 2); // FPUv2
+		if (float_abi) {
+			tags += '\21';
+			tags += (char)float_abi;
+		}
+		tags += std::string("\25IEEE 754\0\26\2", 12); // single precision
+	}
+	std::string blob = "A";
+	auto word = [&](size_t v) {
+		for (int i = 0; i < 4; i++)
+			blob += (char)(v >> (8 * i));
+	};
+	word(tags.size() + 14);
+	blob += std::string("csky\0\1", 6);
+	word(tags.size() + 5);
+	blob += tags;
 	Section *attr = section(".csky.attributes", "", 0x70000001, 0, 0);
-	attr->out.assign(blob, blob + sizeof blob);
-	attr->size = sizeof blob;
+	attr->out.assign(blob.begin(), blob.end());
+	attr->size = (uint32_t)blob.size();
 
 	std::vector<Shdr> sh(1);
 	Strtab shstr, str;
@@ -700,7 +726,7 @@ void Asm::write(const std::string &path) {
 	le(e, 0, 4);
 	le(e, 0, 4);
 	le(e, shoff, 4);
-	le(e, 0x21000009, 4); // ABI v2, ck803
+	le(e, 0x21000009u | (dsp ? 0x4000 : 0) | (fpu ? 0x2000 : 0), 4); // ABI v2, ck803
 	le(e, 52, 2);
 	le(e, 0, 2);
 	le(e, 0, 2);
