@@ -15853,6 +15853,8 @@ static int gem_token(const char *tokens, const char *cls, int singleton) {
 }
 
 static int program_class(const MClass *c) {
+  const MClass *r;
+  if (c->anon || c->is_struct || c->is_data) return 1;
   for (r = class_registry; r != NULL; r = r->next) {
     if (r == c) return 1;
   }
