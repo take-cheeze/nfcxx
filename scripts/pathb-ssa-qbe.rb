@@ -4169,13 +4169,20 @@ end
     end
     regs = Array.new(ops.size)
     used = {}
-    ops.each_with_index do |o, i|
+    # the operands with the fewest registers to choose from first
+    ops.each_with_index.sort_by { |o, i| [{ "b" => 0, "a" => 1 }.fetch(o[:code], 2), i] }.each do |o, i|
       raise QbeUnsupported, "asm: a flag output on csky" if o[:kind] == "flag"
       next if tied_code?(o[:code]) || ASM_NOREG.include?(o[:kind])
       # (gsel: the label an asm goto took, which the helper returns as a number)
-      raise QbeUnsupported, "asm: constraint #{o[:code]} on csky" unless %w[mem gsel].include?(o[:kind]) || o[:code] == "r"
+      # "a" is the low registers r0 to r7 (r0 holds the block), "b" is r1
+      raise QbeUnsupported, "asm: constraint #{o[:code]} on csky" unless %w[mem gsel].include?(o[:kind]) || %w[r a b].include?(o[:code])
 
-      regs[i] = CSKY_ASM_POOL.find { |r| !used[r] && !clob[r] }
+      pool = case o[:code]
+             when "a" then CSKY_ASM_POOL.select { |r| r[1..].to_i < 8 }
+             when "b" then ["r1"]
+             else CSKY_ASM_POOL
+             end
+      regs[i] = pool.find { |r| !used[r] && !clob[r] }
       raise QbeUnsupported, "asm: more operands than registers" if regs[i].nil?
 
       used[regs[i]] = true
@@ -4771,7 +4778,10 @@ data += wides.map { |k, name| "data $#{name} = align 8 { l #{k} }" }
       Qbe.sp_objects << [symbol(name), total]
     end
     body = parts.empty? ? "z 0" : parts.join(", ")
-    [bytes, "data $#{symbol(name)} = align #{elem} { #{body} }"]
+    # csky: a narrow string with its terminator alone goes where the linker keeps one copy of equal ones (as gcc's
+    # -fmerge-all-constants; QBE writes "aMS" for the name), in a section of its own so that --gc-sections drops it
+    merge = Qbe.csky && elem == 1 && !Qbe.safe && bytes.size > 1 && bytes[-1] == 0 && bytes[0...-1].none?(0)
+    [bytes, "#{merge ? "section \".rodata.str1.1.#{symbol(name).delete('"')}\" " : ""}data $#{symbol(name)} = align #{elem} { #{body} }"]
   end
 
   # The bytes a quoted SSA string denotes: the escapes \\, \", \n, \t and \ooo (one to three octal digits).
