@@ -1052,7 +1052,7 @@ module Qbe
     end
 
     def allocs
-      @lines << "  %sretbuf =#{Qbe.kp} alloc#{@sret.align >= 16 ? 16 : 8} #{[@sret.size, 1].max}" if @sret
+      @lines << "  %sretbuf =#{Qbe.kp} alloc#{@sret.align >= 16 ? 16 : Qbe.csky && @sret.align <= 4 ? 4 : 8} #{[@sret.size, 1].max}" if @sret
       @sp_objs << ["%sretbuf", @sret.size + Qbe::SP_NOPAD] if @sret && @sret.size > 0 && Qbe.safe
       @empty_bufs.each do |name|
         @lines << "  #{name} =#{Qbe.kp} alloc8 8"
@@ -2145,8 +2145,12 @@ end
         src = op(item[3])
         dst = op(item[2])
         n = Qbe.int_lit(item[1])
+        # csky: QBE cannot see that a blit's pointers are aligned and copies bytes; the IR says they are
+        if Qbe.csky && item[4] && Qbe.int_lit(item[4]) >= 4 && n % 4 == 0 && n <= 32
+          word_copy_lines(src, dst, n)
+          return
         # csky: a packed aggregate's words are not where a load may read them
-        if Qbe.csky && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
+        elsif Qbe.csky && item[4] && Qbe.int_lit(item[4]) < [n, 4].min
           # byte by byte (QBE turns a short memmove of a known length back into word moves); every byte is read
           # before one is written, as a blit does
           if n <= 64
@@ -2230,7 +2234,12 @@ end
           @lines << "  #{t} =#{sret.tn} call #{sym}(#{args.join(', ')})"
           # Keeping the address local lets QBE share result slots across calls.
           if sret.size.to_i <= 4096
-            copy_lines(t, dest, sret.size)
+            # csky: words, where both are word aligned (see "copy")
+            if Qbe.csky && sret.align >= 4 && sret.size % 4 == 0 && sret.size <= 32
+              word_copy_lines(t, dest, sret.size)
+            else
+              copy_lines(t, dest, sret.size)
+            end
           else
             @lines << "  call $memmove(#{Qbe.kp} #{dest}, #{Qbe.kp} #{t}, #{Qbe.kp} #{sret.size})"
           end
@@ -2579,6 +2588,22 @@ end
         @lines << "  #{dst} =w ext#{Qbe::EXT[t]} #{xo}"
       else
         @lines << "  #{dst} =#{dc} copy #{xo}"
+      end
+    end
+
+    # N (a multiple of 4) bytes between word-aligned addresses, every word read before one is written.
+    def word_copy_lines(src, dst, n)
+      words = (0...n / 4).map do |i|
+        at = fresh
+        @lines << "  #{at} =w add #{src}, #{i * 4}"
+        w = fresh
+        @lines << "  #{w} =w loadw #{at}"
+        w
+      end
+      words.each_with_index do |w, i|
+        at = fresh
+        @lines << "  #{at} =w add #{dst}, #{i * 4}"
+        @lines << "  storew #{w}, #{at}"
       end
     end
 

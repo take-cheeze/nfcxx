@@ -778,6 +778,7 @@ first_line = ir_text[0, ir_text.index("\n") || ir_text.size]
 $ilp32 = first_line.include?("(pointer 4)")
 $llp64 = first_line.include?("(long 4)") && first_line.include?("(pointer 8)")
 $uchar = $target32 == "csky"
+$word_structs = $target32 == "csky"
 error_exit("an LLP64 IR (pathb-dump --target=mingw64) is for Windows x64: PATHB_QBE_TARGET=amd64_win") if $llp64 && qbe_target != "amd64_win"
 if $ilp32 != !$target32.nil?
   error_exit($ilp32 ? "a 32-bit IR needs --target=i386 or --target=i386_regparm3" : "--target=#{$target32} needs a 32-bit IR (pathb-dump --target=linux_i686)")
