@@ -76,7 +76,8 @@ uint32_t var_size(Var v, int state) {
 	case Var::Jbr: return state == 0 ? 2 : state == 1 ? 4 : 10;
 	case Var::Jbt: return state == 0 ? 2 : state == 1 ? 4 : 12;
 	case Var::Jcompz: return state == 0 ? 4 : 14;
-	case Var::PoolBr:
+	case Var::Br:
+	case Var::Bcond:
 	case Var::Lrw: return state == 0 ? 2 : 4;
 	default: return 0;
 	}
@@ -287,6 +288,8 @@ static void convert(Asm &as, Section *sec, Frag &f) {
 			else
 				put16(d, op | (imm >> 5) << 8 | (imm & 0x1f));
 		} else {
+			if (disp > 0x10000) // as far as gas lets a relaxed lrw go
+				fatal("literal pool out of range");
 			if (!local)
 				fix((uint32_t)d.size(), R_IMM16BY4, true, f.e);
 			put32insn(d, 0xea800000 | ((op & 0xe0) >> 5) << 16 | (imm & 0xffff));
@@ -305,12 +308,12 @@ static void convert(Asm &as, Section *sec, Frag &f) {
 		literal(pad);
 		return;
 	}
-	uint32_t op = f.var == Var::PoolBr ? 0x0400 : f.insn;
+	uint32_t op = f.insn;
 	if (f.state == 0) {
 		put16(d, op | ((disp >> 1) & 0x3ff));
 		return;
 	}
-	bool uncond = f.var != Var::Jbt;
+	bool uncond = f.var != Var::Jbt && f.var != Var::Bcond;
 	if (f.state == 1) {
 		uint32_t insn = uncond ? 0xe8000000 : op == 0x0800 ? 0xe8600000 : 0xe8400000;
 		if (!local)
@@ -476,14 +479,27 @@ void le(std::string &s, uint64_t v, int n) {
 
 } // namespace
 
+void Asm::attributes(Sym *s, int &type, Expr *&size) {
+	type = s->type;
+	size = s->size;
+	std::set<Sym *> seen;
+	for (Sym *t = s; t->equ && !t->sec && t->equ->op == 's' && seen.insert(t).second;) {
+		t = t->equ->sym;
+		if (!type)
+			type = t->type;
+		if (!size)
+			size = t->size;
+	}
+}
+
 void Asm::write(const std::string &path) {
 	// the attributes of -mcpu=ck803: arch "ck803", cpu "ck803s", ISA flags
-	static const uint8_t attributes[] = {0x41, 0x21, 0, 0, 0, 'c', 's', 'k', 'y', 0, 1, 0x18, 0, 0, 0,
+	static const uint8_t blob[] = {0x41, 0x21, 0, 0, 0, 'c', 's', 'k', 'y', 0, 1, 0x18, 0, 0, 0,
 	                                     4, 'c', 'k', '8', '0', '3', 0, 5, 'c', 'k', '8', '0', '3', 's', 0,
 	                                     6, 0xce, 0xd0, 2};
 	Section *attr = section(".csky.attributes", "", 0x70000001, 0, 0);
-	attr->out.assign(attributes, attributes + sizeof attributes);
-	attr->size = sizeof attributes;
+	attr->out.assign(blob, blob + sizeof blob);
+	attr->size = sizeof blob;
 
 	std::vector<Shdr> sh(1);
 	Strtab shstr, str;
@@ -571,23 +587,10 @@ void Asm::write(const std::string &path) {
 		bool defined = here || s->common || s->group_at;
 		if (s->temp() && !s->in_reloc && !s->mapping)
 			continue;
-		if (!defined && !s->in_reloc && !s->global && !s->weak && !s->visibility && !s->type && !s->size)
-			continue;
 		int bind = s->weak ? 2 : s->global || !defined ? 1 : 0;
-		int type = s->type;
-		Expr *size = s->size;
-		// an alias takes the type and size of what it names
-		for (Sym *t = s; t->equ && !t->sec && (!type || !size);) {
-			Value v = eval(t->equ);
-			Expr *e = t->equ;
-			if (e->op != 's' || e->sym == t || !v.ok)
-				break;
-			t = e->sym;
-			if (!type)
-				type = t->type;
-			if (!size)
-				size = t->size;
-		}
+		int type;
+		Expr *size;
+		attributes(s, type, size);
 		if (here && sec && (sec->flags & 0x400) && type == 1)
 			type = 6;
 		int64_t n = 0;

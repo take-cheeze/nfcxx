@@ -64,7 +64,7 @@ struct Fixup {
 	int line = 0;
 };
 
-enum class Var { None, Align, Jbr, Jbt, Jcompz, PoolBr, Lrw, Leb, Space, Org, CfaAdvance };
+enum class Var { None, Align, Jbr, Jbt, Jcompz, Br, Bcond, Lrw, Leb, Space, Org, CfaAdvance };
 
 // A run of fixed bytes followed by one part whose size is found by relaxation (gas's frag).
 struct Frag {
@@ -87,6 +87,7 @@ struct Lit {
 	Expr *e;
 	Sym *sym;
 	int64_t c;
+	bool pcrel; // jsri and jmpi do not share with lrw
 };
 
 struct Section {
@@ -186,6 +187,7 @@ struct Asm {
 	// follows .set chains to a (symbol, offset) pair; a defined alias of a defined symbol stays itself
 	bool locate(Sym *s, Section *&sec, Frag *&frag, int64_t &off);
 	bool constant(Expr *e, int64_t &v); // known now
+	void attributes(Sym *s, int &type, Expr *&size); // an alias takes those of what it names
 
 	void emit8(uint8_t v) { cur->cur().data.push_back(v); }
 	void emit(uint64_t v, int n) {
@@ -197,7 +199,7 @@ struct Asm {
 	void align_to(int p2, uint8_t fill, int max);
 	void mapping(int state);
 	void dump_literals(bool force);
-	uint32_t enter_literal(Expr *e); // offset of the entry from pool_sym
+	uint32_t enter_literal(Expr *e, bool pcrel = false); // offset of the entry from pool_sym
 	void check_literals(int transfer, unsigned len);
 
 	void statement(const std::string &stmt);

@@ -278,7 +278,8 @@ void frames(Asm &as, bool eh) {
 		size_t skip = 0;
 		for (size_t c = cies.size(); c-- && !cie;) {
 			const Cie &x = cies[c];
-			if (x.fde->per_enc != f.per_enc || x.fde->lsda_enc != f.lsda_enc || !same_expr(x.fde->per, f.per))
+			// .debug_frame has no personality or LSDA to tell CIEs apart
+			if (eh && (x.fde->per_enc != f.per_enc || x.fde->lsda_enc != f.lsda_enc || !same_expr(x.fde->per, f.per)))
 				continue;
 			size_t i = 0;
 			while (i < x.n && i < f.insns.size() && initial(x.fde->insns[i], &f.insns[i]))
@@ -887,9 +888,15 @@ void Asm::line_finish() {
 	bool external = false, internal = false;
 	for (Sym *s : syms) {
 		int64_t size = 0;
-		if (s->type != 2 || !s->sec || !s->size)
+		int type;
+		Expr *e;
+		Section *sec;
+		Frag *frag;
+		int64_t off;
+		attributes(s, type, e);
+		if (type != 2 || !e || !locate(s, sec, frag, off))
 			continue;
-		Value v = eval(s->size);
+		Value v = eval(e);
 		if (v.add && v.sub && v.add->frag && v.sub->frag)
 			size = (int64_t)at(v.add) - at(v.sub) + v.c;
 		else if (!v.add && !v.sub)
@@ -897,7 +904,7 @@ void Asm::line_finish() {
 		if (!size)
 			continue;
 		fns.push_back({s, size});
-		(s->global || s->weak ? external : internal) = true;
+		(s->global && !s->weak ? external : internal) = true; // weak is not "external" to gas
 	}
 
 	cur = abbrev;
@@ -1007,7 +1014,7 @@ void Asm::line_finish() {
 				uleb(*this, 2);
 				address_of(*this, names[i]);
 				if (ext_form == 0x0c)
-					emit8(fns[i].s->global || fns[i].s->weak);
+					emit8(fns[i].s->global && !fns[i].s->weak);
 				if (version > 2)
 					uleb(*this, tag);
 				address_of(*this, fns[i].s);

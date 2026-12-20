@@ -471,7 +471,9 @@ void Asm::dump_literals(bool force) {
 	if (force) {
 		over = temp_sym();
 		mapping(1);
-		var(Var::PoolBr, 2).e = symref(over);
+		Frag &br = var(Var::Br, 2);
+		br.e = symref(over);
+		br.insn = 0x0400;
 	}
 	mapping(2);
 	align_to(2, 0, 3);
@@ -485,7 +487,7 @@ void Asm::dump_literals(bool force) {
 	}
 }
 
-uint32_t Asm::enter_literal(Expr *e) {
+uint32_t Asm::enter_literal(Expr *e, bool pcrel) {
 	if (pool.size() >= MAX_POOL - 2)
 		dump_literals(true);
 	if (pool.empty()) {
@@ -493,7 +495,7 @@ uint32_t Asm::enter_literal(Expr *e) {
 		poolspan = 0;
 	}
 	// gas shares entries of the same symbol and addend
-	Lit l = {e, nullptr, 0};
+	Lit l = {e, nullptr, 0, pcrel};
 	bool shared = true;
 	if (e->op == 'n')
 		l.c = e->n;
@@ -506,7 +508,8 @@ uint32_t Asm::enter_literal(Expr *e) {
 		shared = false;
 	if (shared)
 		for (size_t i = 0; i < pool.size(); i++)
-			if ((pool[i].e->op == 'n' || pool[i].sym) && pool[i].sym == l.sym && pool[i].c == l.c)
+			if ((pool[i].e->op == 'n' || pool[i].sym) && pool[i].sym == l.sym && pool[i].c == l.c &&
+			    pool[i].pcrel == pcrel)
 				return (uint32_t)i * 4;
 	pool.push_back(l);
 	return (uint32_t)(pool.size() - 1) * 4;

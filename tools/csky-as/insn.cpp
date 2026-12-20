@@ -28,7 +28,7 @@ const std::unordered_map<std::string, Op> &table() {
 		{"ipush", {K::Fixed16, 0x1462}}, {"ipop", {K::Fixed16, 0x1463}},
 		{"wsc", {K::Fixed32, 0xc0003c20}}, {"rte", {K::Fixed32, 0xc0004020, 2}}, {"rfi", {K::Fixed32, 0xc0004420, 2}},
 		{"stop", {K::Fixed32, 0xc0004820}}, {"wait", {K::Fixed32, 0xc0004c20}}, {"doze", {K::Fixed32, 0xc0005020}},
-		{"we", {K::Fixed32, 0xc0005420}}, {"se", {K::Fixed32, 0xc0005820}}, {"idly4", {K::Fixed32, 0xc0601c20}},
+		{"idly4", {K::Fixed32, 0xc0601c20}},
 		{"rts", {K::Rts, 0x783c}},
 		{"sync", {K::Sync, 0xc0000420}},
 		{"trap", {K::ImmAt, 0xc0002020, 10, 3}}, {"sce", {K::ImmAt, 0xc0001820, 21, 15}},
@@ -243,10 +243,11 @@ struct Enc {
 		f.insn = insn;
 		done(2, transfer, worst);
 	}
-	void literal32(uint32_t insn, Expr *e) { // a 32 bit instruction that loads from the pool
-		uint32_t off = as.enter_literal(e);
+	// a 32 bit instruction that loads from the pool
+	void literal32(uint32_t insn, Expr *e, bool pcrel = false, int transfer = 0) {
+		uint32_t off = as.enter_literal(e, pcrel);
 		fix(R_IMM16BY4, binop('+', symref(as.pool_sym), num(off)), 4);
-		w32(insn);
+		w32(insn, transfer);
 	}
 	void movi(int rz, int64_t v) {
 		if (rz < 8 && v <= 0xff && ok16())
@@ -278,6 +279,7 @@ struct Enc {
 			return w32(0xe4000000 | rz << 21 | rx << 16 | (uint32_t)(v - 1));
 		fatal("operands do not fit");
 	}
+	// (gas truncates "subi sp, n" above 0x1fc into the 16 bit form; this does not)
 	void subi(int rz, int rx, int64_t v, bool three) {
 		if (!three) {
 			if (rz == 14 && v >= 0 && v <= 0x1fc && !(v & 3) && ok16())
@@ -348,8 +350,12 @@ struct Enc {
 			return w32(i32 | rz | rx << 16 | ry << 21);
 		}
 		case K::Addc:
-			if (a.size() == 2)
-				return addc_like(r(0), r(0), r(1), false, i16, i32, false);
+			if (a.size() == 2) { // gas puts rz second in the 32 bit form
+				int rz = r(0), ry = r(1);
+				if (rz < 16 && ry < 16 && ok16())
+					return w16(i16 | rz << 6 | ry << 2);
+				return w32(i32 | rz | ry << 16 | rz << 21);
+			}
 			count(3);
 			return addc_like(r(0), r(1), r(2), true, i16, i32, true);
 		case K::Alu:
@@ -715,8 +721,12 @@ struct Enc {
 				fix(op.f == 2 ? R_IMM26BY2 : R_IMM16BY2, e, 4);
 				return w32(i32, op.f == 1);
 			}
-			fix(R_IMM10BY2, e, 2);
-			return w16(i16, op.f == 1);
+			if (force == 16) {
+				fix(R_IMM10BY2, e, 2);
+				return w16(i16, op.f == 1);
+			}
+			// br, bt and bf grow to 32 bits, but no further
+			return relaxed(op.f == 1 ? Var::Br : Var::Bcond, (uint16_t)i16, e, 2, op.f == 1);
 		}
 		case K::Bez: {
 			count(2);
@@ -744,11 +754,14 @@ struct Enc {
 			return w32(0xe0000000);
 		case K::Jsri:
 			count(1);
-			return literal32(0xeae00000, parse_expr(as, a[0]));
+			return literal32(0xeae00000, parse_expr(as, a[0]), true);
 		case K::Jmpi:
 			count(1);
-			fix(R_IMM16BY4, label(0), 4);
-			return w32(0xeac00000, 1);
+			if (a[0].size() > 2 && a[0][0] == '[') { // the word at a label
+				fix(R_IMM16BY4, parse_expr(as, a[0].substr(1, a[0].size() - 2)), 4);
+				return w32(0xeac00000, 1);
+			}
+			return literal32(0xeac00000, label(0), true, 1);
 		case K::Grs:
 			count(2);
 			{
