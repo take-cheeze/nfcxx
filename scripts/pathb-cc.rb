@@ -547,6 +547,13 @@ unless keep.empty?
 end
 
 if csky == 1
+  # NFCXX_CSKY_MERGER: QBE's tools/csky-outline.py, which shares repeated instruction runs (exceptions unwind as before)
+  merger = ENV["NFCXX_CSKY_MERGER"].to_s
+  unless merger.empty?
+    merged = File.join(tmp, "#{n}.merged.s")
+    run!("python3", "-I", merger, "--as", "#{csky_prefix}as -mcpu=ck803", s_path, merged)
+    s_path = merged
+  end
   run!("#{csky_prefix}gcc", "-mcpu=ck803", *asopt.map { |x| "-Wa,#{x}" }, "-c", "-o", out, s_path)
 elsif mingw == 1
   run!(ENV["NFCXX_MINGW_AS"].to_s.empty? ? "x86_64-w64-mingw32-as" : ENV["NFCXX_MINGW_AS"], *asopt, "-o", out, s_path)
