@@ -16,6 +16,144 @@
 namespace nfcast {
 namespace tjs {
 
+static size_t utf16_len(const std::string& s) {
+  size_t n = 0;
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = (unsigned char)s[i];
+    size_t len = 1;
+    if ((c & 0x80) == 0) len = 1;
+    else if ((c & 0xE0) == 0xC0) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    if (i + len > s.size()) len = 1;
+    // decode codepoint
+    uint32_t cp = c;
+    if (len == 2) cp = ((c & 0x1F) << 6) | ((unsigned char)s[i+1] & 0x3F);
+    else if (len == 3) cp = ((c & 0x0F) << 12) | (((unsigned char)s[i+1] & 0x3F) << 6) | ((unsigned char)s[i+2] & 0x3F);
+    else if (len == 4) cp = ((c & 0x07) << 18) | (((unsigned char)s[i+1] & 0x3F) << 12) | (((unsigned char)s[i+2] & 0x3F) << 6) | ((unsigned char)s[i+3] & 0x3F);
+    n += (cp >= 0x10000) ? 2 : 1;
+    i += len;
+  }
+  return n;
+}
+
+static std::string utf16_char_at(const std::string& s, long long idx) {
+  if (idx < 0) return "";
+  size_t n = 0;
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = (unsigned char)s[i];
+    size_t len = 1;
+    if ((c & 0x80) == 0) len = 1;
+    else if ((c & 0xE0) == 0xC0) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    if (i + len > s.size()) len = 1;
+    uint32_t cp = c;
+    if (len == 2) cp = ((c & 0x1F) << 6) | ((unsigned char)s[i+1] & 0x3F);
+    else if (len == 3) cp = ((c & 0x0F) << 12) | (((unsigned char)s[i+1] & 0x3F) << 6) | ((unsigned char)s[i+2] & 0x3F);
+    else if (len == 4) cp = ((c & 0x07) << 18) | (((unsigned char)s[i+1] & 0x3F) << 12) | (((unsigned char)s[i+2] & 0x3F) << 6) | ((unsigned char)s[i+3] & 0x3F);
+    size_t units = (cp >= 0x10000) ? 2 : 1;
+    if ((long long)n == idx) {
+      // return the whole codepoint as UTF-8 (TJS charAt returns a char)
+      return s.substr(i, len);
+    }
+    // if surrogate pair and idx points to second unit, return empty-ish surrogate not representable; return ""
+    if (units == 2 && (long long)(n + 1) == idx) return "";
+    n += units;
+    i += len;
+  }
+  return "";
+}
+
+static long long utf16_index_of(const std::string& s, const std::string& needle, size_t start_units) {
+  // convert start_units (UTF-16) to byte offset
+  size_t n = 0; size_t byte_start = s.size();
+  for (size_t i = 0; i < s.size();) {
+    unsigned char c = (unsigned char)s[i];
+    size_t len = 1;
+    if ((c & 0x80) == 0) len = 1;
+    else if ((c & 0xE0) == 0xC0) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    if (i + len > s.size()) len = 1;
+    uint32_t cp = c;
+    if (len == 2) cp = ((c & 0x1F) << 6) | ((unsigned char)s[i+1] & 0x3F);
+    else if (len == 3) cp = ((c & 0x0F) << 12) | (((unsigned char)s[i+1] & 0x3F) << 6) | ((unsigned char)s[i+2] & 0x3F);
+    else if (len == 4) cp = ((c & 0x07) << 18) | (((unsigned char)s[i+1] & 0x3F) << 12) | (((unsigned char)s[i+2] & 0x3F) << 6) | ((unsigned char)s[i+3] & 0x3F);
+    if (n >= start_units) { byte_start = i; break; }
+    n += (cp >= 0x10000) ? 2 : 1;
+    i += len;
+  }
+  if (start_units == 0) byte_start = 0;
+  if (byte_start > s.size()) return -1;
+  size_t pos = s.find(needle, byte_start);
+  if (pos == std::string::npos) return -1;
+  // convert byte pos to utf16 units
+  size_t units = 0;
+  for (size_t i = 0; i < pos && i < s.size();) {
+    unsigned char c = (unsigned char)s[i];
+    size_t len = 1;
+    if ((c & 0x80) == 0) len = 1;
+    else if ((c & 0xE0) == 0xC0) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    if (i + len > s.size()) len = 1;
+    uint32_t cp = c;
+    if (len == 2) cp = ((c & 0x1F) << 6) | ((unsigned char)s[i+1] & 0x3F);
+    else if (len == 3) cp = ((c & 0x0F) << 12) | (((unsigned char)s[i+1] & 0x3F) << 6) | ((unsigned char)s[i+2] & 0x3F);
+    else if (len == 4) cp = ((c & 0x07) << 18) | (((unsigned char)s[i+1] & 0x3F) << 12) | (((unsigned char)s[i+2] & 0x3F) << 6) | ((unsigned char)s[i+3] & 0x3F);
+    units += (cp >= 0x10000) ? 2 : 1;
+    i += len;
+  }
+  return (long long)units;
+}
+
+static std::string utf16_substr(const std::string& s, long long start, long long len, bool is_substr) {
+  if (start < 0) start = 0;
+  size_t total = utf16_len(s);
+  size_t sstart = (size_t)start;
+  size_t slen;
+  if (is_substr) {
+    if (len < 0) len = 0;
+    slen = (size_t)len;
+  } else {
+    long long end = len;
+    if (end < 0) end = 0;
+    size_t send = (size_t)end;
+    if (send > total) send = total;
+    if (sstart > send) { size_t tmp=sstart; sstart=send; send=tmp; }
+    slen = (send > sstart) ? (send - sstart) : 0;
+  }
+  if (sstart > total) sstart = total;
+  if (sstart + slen > total) slen = total - sstart;
+  // extract by utf16 units
+  std::string out;
+  size_t n = 0; bool taking = false; size_t taken = 0;
+  for (size_t i = 0; i < s.size() && taken < slen;) {
+    unsigned char c = (unsigned char)s[i];
+    size_t clen = 1;
+    if ((c & 0x80) == 0) clen = 1;
+    else if ((c & 0xE0) == 0xC0) clen = 2;
+    else if ((c & 0xF0) == 0xE0) clen = 3;
+    else if ((c & 0xF8) == 0xF0) clen = 4;
+    if (i + clen > s.size()) clen = 1;
+    uint32_t cp = c;
+    if (clen == 2) cp = ((c & 0x1F) << 6) | ((unsigned char)s[i+1] & 0x3F);
+    else if (clen == 3) cp = ((c & 0x0F) << 12) | (((unsigned char)s[i+1] & 0x3F) << 6) | ((unsigned char)s[i+2] & 0x3F);
+    else if (clen == 4) cp = ((c & 0x07) << 18) | (((unsigned char)s[i+1] & 0x3F) << 12) | (((unsigned char)s[i+2] & 0x3F) << 6) | ((unsigned char)s[i+3] & 0x3F);
+    size_t units = (cp >= 0x10000) ? 2 : 1;
+    if (n >= sstart && taken < slen) {
+      out.append(s, i, clen);
+      taken += units;
+      (void)taking;
+    }
+    n += units;
+    i += clen;
+    if (n >= sstart + slen && taken >= slen) break;
+  }
+  return out;
+}
+
 static VM* g_vm = nullptr;
 static void exec_stmts(const std::vector<Node*>& stmts, Scope& scope, VM& vm);
 static void exec_stmt(Node* n, Scope& scope, VM& vm);
@@ -541,6 +679,92 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
         }
         if (obj.o->kind == Obj::OK_ARRAY && (prop == "length" || prop == "count")) return Value::integer((std::int64_t)obj.o->arr.size());
       }
+      if (obj.tag == VT_STR) {
+        if (prop == "length") return Value::integer((std::int64_t)utf16_len(obj.s));
+        auto make_str_native = [&](const std::string& name, std::function<Value(const std::vector<Value>&, Scope&)> fn) -> Value {
+          auto o = std::make_shared<Obj>(); o->kind = Obj::OK_FUNC; o->name = name; o->native = fn; return Value::object(o);
+        };
+        if (prop == "charAt") {
+          std::string s = obj.s;
+          return make_str_native("charAt", [s](const std::vector<Value>& args, Scope&) -> Value {
+            long long idx = args.empty() ? 0 : (args[0].tag == VT_INT ? args[0].i : (long long)args[0].d);
+            return Value::string(utf16_char_at(s, idx));
+          });
+        }
+        if (prop == "indexOf") {
+          std::string s = obj.s;
+          return make_str_native("indexOf", [s](const std::vector<Value>& args, Scope&) -> Value {
+            if (args.empty()) return Value::integer(-1);
+            std::string needle = (args[0].tag == VT_STR) ? args[0].s : args[0].to_str();
+            size_t start = 0;
+            if (args.size() > 1) {
+              long long st = (args[1].tag == VT_INT) ? args[1].i : (long long)args[1].d;
+              if (st > 0) start = (size_t)st;
+            }
+            return Value::integer(utf16_index_of(s, needle, start));
+          });
+        }
+        if (prop == "substring" || prop == "substr") {
+          std::string s = obj.s;
+          bool is_substr = (prop == "substr" || prop == "substring");
+          return make_str_native(prop, [s, is_substr](const std::vector<Value>& args, Scope&) -> Value {
+            long long a0 = args.empty() ? 0 : (args[0].tag == VT_INT ? args[0].i : (long long)args[0].d);
+            long long a1 = (args.size() > 1) ? (args[1].tag == VT_INT ? args[1].i : (long long)args[1].d) : (long long)utf16_len(s);
+            return Value::string(utf16_substr(s, a0, a1, is_substr));
+          });
+        }
+        if (prop == "toLowerCase" || prop == "toUpperCase") {
+          std::string s = obj.s;
+          bool lower = (prop == "toLowerCase");
+          return make_str_native(prop, [s, lower](const std::vector<Value>&, Scope&) -> Value {
+            std::string out = s;
+            for (char& c : out) c = lower ? (char)std::tolower((unsigned char)c) : (char)std::toupper((unsigned char)c);
+            return Value::string(out);
+          });
+        }
+        if (prop == "sprintf") {
+          std::string fmt = obj.s;
+          return make_str_native("sprintf", [fmt](const std::vector<Value>& args, Scope&) -> Value {
+            std::string out; size_t argi = 0;
+            for (size_t i = 0; i < fmt.size(); i++) {
+              if (fmt[i] != '%') { out.push_back(fmt[i]); continue; }
+              if (i + 1 < fmt.size() && fmt[i+1] == '%') { out.push_back('%'); i++; continue; }
+              size_t j = i + 1;
+              bool zero = false; int width = 0;
+              if (j < fmt.size() && fmt[j] == '0') { zero = true; j++; }
+              while (j < fmt.size() && std::isdigit((unsigned char)fmt[j])) { width = width*10 + (fmt[j]-'0'); j++; }
+              if (j >= fmt.size()) { out.push_back('%'); break; }
+              char spec = fmt[j]; i = j;
+              if (argi >= args.size()) { out.push_back('%'); out.push_back(spec); continue; }
+              const Value& a = args[argi++];
+              char buf[128];
+              if (spec == 'd') { std::snprintf(buf, sizeof(buf), zero ? "%0*d" : "%*d", width, (int)(a.tag==VT_INT?a.i:(long long)a.d)); out += buf; }
+              else if (spec == 'X' || spec == 'x') { std::snprintf(buf, sizeof(buf), zero ? (spec=='X'?"%0*X":"%0*x") : (spec=='X'?"%*X":"%*x"), width, (unsigned int)(a.tag==VT_INT?a.i:(long long)a.d)); out += buf; }
+              else if (spec == 'c') { std::string ch = (a.tag==VT_STR)?a.s:std::string(1,(char)(a.tag==VT_INT?a.i:(long long)a.d)); out += ch; }
+              else if (spec == 's') { std::string sv = (a.tag==VT_STR)?a.s:a.to_str(); out += sv; }
+              else { out.push_back('%'); out.push_back(spec); }
+            }
+            return Value::string(out);
+          });
+        }
+        if (prop == "replace") {
+          std::string s = obj.s;
+          return make_str_native("replace", [s](const std::vector<Value>& args, Scope&) -> Value {
+            if (args.size() < 2) return Value::string(s);
+            // regex arg not supported; handle string needle
+            if (args[0].tag == VT_STR) {
+              std::string needle = args[0].s;
+              std::string repl = (args[1].tag == VT_STR) ? args[1].s : args[1].to_str();
+              size_t pos = s.find(needle);
+              if (pos == std::string::npos) return Value::string(s);
+              std::string out = s.substr(0,pos) + repl + s.substr(pos + needle.size());
+              return Value::string(out);
+            }
+            // regex object not supported: return original
+            return Value::string(s);
+          });
+        }
+      }
       return Value::nil();
     }
     case N_INDEX: {
@@ -556,6 +780,17 @@ static Value eval_node(Node* n, Scope& scope, VM& vm) {
           // numeric index on hash
           return obj.o->get(std::to_string(idx.i)); // simplified
         }
+      }
+      if (obj.tag == VT_STR) {
+        long long i = -1;
+        if (idx.tag == VT_INT) i = idx.i;
+        else if (idx.tag == VT_FLOAT) i = (long long)idx.d;
+        if (i < 0) throw std::runtime_error("string index out of range");
+        // UTF-16 indexed access
+        std::string ch = utf16_char_at(obj.s, i);
+        // out of range -> throw (matches TJS2 behavior expected by tests)
+        if (ch.empty() && (size_t)i >= utf16_len(obj.s)) throw std::runtime_error("string index out of range");
+        return Value::string(ch);
       }
       return Value::nil();
     }
@@ -712,6 +947,8 @@ static void write_target(Node* target, const Value& value, Scope& scope, VM& vm)
       if (obj.o->kind == Obj::OK_HASH) {
         if (idx.tag == VT_STR) obj.o->set(idx.s, value);
       }
+    } else if (obj.tag == VT_STR) {
+      throw std::runtime_error("cannot assign to string index");
     }
     return;
   }

@@ -27,6 +27,7 @@ cases=(
   tjs2/test_misc.tjs
   tjs2/test_with.tjs
   tjs2/test_real_format.tjs
+  tjs2/test_string.tjs
   tjs2/test.tjs
 )
 
