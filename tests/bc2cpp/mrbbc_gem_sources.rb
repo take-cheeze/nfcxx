@@ -74,7 +74,9 @@ Dir.mktmpdir('mrbbc-gem-sources') do |dir|
     next if name == 'set.rb' && Gem::Version.new(RUBY_VERSION) >= Gem::Version.new('3.5')
     check.call(stderr.match?(%r{left out \S*#{Regexp.escape(name)}: }), "--report names #{name}")
   end
-  check.call(list.none? { |p| p =~ %r{/(?:rubygems|bundler)(?:\.rb|/)} }, 'rubygems and bundler are left out')
+  check.call(list.none? { |p| p =~ %r{/(?:rubygems|bundler)(?:\.rb|/)} && !p.end_with?('/rubygems/version.rb', '/rubygems/deprecate.rb') },
+             'rubygems and bundler are left out (but Gem::Version and the deprecate.rb it requires)')
+  check.call(list.any? { |p| p.end_with?('/rubygems/version.rb') }, 'rubygems/version.rb is in the list')
   check.call(list.uniq == list, 'no file twice')
 
   # without -o: the list on stdout, and the same
@@ -85,7 +87,9 @@ Dir.mktmpdir('mrbbc-gem-sources') do |dir|
   out_np = File.join(dir, 'sources-np.txt')
   _o, e_np, st_np = Open3.capture3(RbConfig.ruby, tool, entry, '--gem-home', home, '-o', out_np, '--no-prelude')
   check.call(st_np.success?, "--no-prelude failed: #{e_np}")
-  check.call(File.readlines(out_np, chomp: true) == list.drop(1), '--no-prelude leaves the prelude out and nothing else')
+  # (the prelude brings rubygems/version.rb and deprecate.rb after it: Gem::Version needs the prelude's `module Gem`)
+  check.call(File.readlines(out_np, chomp: true) == list.drop(1).reject { |p| p.end_with?('/rubygems/version.rb', '/rubygems/deprecate.rb') },
+             '--no-prelude leaves the prelude out and nothing else')
 
   # a failing entry is an error, not a short list
   bad = File.join(dir, 'bad.rb')

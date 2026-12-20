@@ -505,3 +505,8 @@ class ConditionVariable
   def broadcast = self
   def marshal_dump = raise(TypeError, "can't dump #{self.class}")
 end
+
+# Gem: rubygems itself is not in a closed program; the list has rubygems/version.rb (Gem::Version) after the prelude, which
+# gems compare versions with at load (`Gem::Version.new(JSON::VERSION) >= Gem::Version.new("2.15.2")`)
+module Gem
+end

@@ -1,4 +1,4 @@
-# an optional require that CRuby cannot load raises LoadError in the closed program too (MRBBC_MISSING_FEATURES)
+# Gem::Version (the list has rubygems/version.rb) and an optional require that CRuby cannot load raises LoadError in the closed program too (MRBBC_MISSING_FEATURES)
 loaded = begin
   require 'definitely_not_installed_feature_x'
   true
@@ -17,4 +17,5 @@ present = begin
 rescue LoadError
   :missing
 end
-puts [loaded, versioned, present].inspect
+gem_version = [Gem::Version.new('1.10.0') > Gem::Version.new('1.9.0'), Gem::Version.new('2.0.0.rc1').prerelease?, (Gem::Version.new('3.1') <=> Gem::Version.new('3.1.0')), Gem::Version.new('1.2.3').segments]
+puts [loaded, versioned, present, gem_version].inspect

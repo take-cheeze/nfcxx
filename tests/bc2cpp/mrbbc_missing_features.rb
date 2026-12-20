@@ -24,6 +24,7 @@ Dir.mktmpdir('mrbbc-missing') do |dir|
   sources = File.readlines(list, chomp: true)
   missing = sources.find { |path| path.end_with?('.missing_features.rb') }
   raise "no MRBBC_MISSING_FEATURES file in #{sources}" unless missing && File.read(missing).include?('definitely_not_installed_feature_x')
+  ENV['MRBBC_LOWER_LENIENT'] = '1'  # (rubygems/version.rb's YAML coder methods are not lowered, and the program never runs them)
   exe = ScriptWorldMrbbcBuild.build(sources: sources, output: File.join(dir, 'missing'), value: '8')
   out, err, st = Open3.capture3(exe)
   raise "missing features:\n#{out}#{err}\nwant:\n#{expected}" unless st.success? && err.empty? && out == expected

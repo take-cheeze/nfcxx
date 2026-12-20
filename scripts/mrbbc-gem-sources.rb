@@ -31,7 +31,8 @@
 #                        thread); the closed-world prelude has a Timeout that runs the block without a limit
 #   securerandom.rb      the securerandom gem or stdlib file: the runtime has SecureRandom (random_number, hex, uuid ...)
 #   random/formatter.rb  Random::Formatter, which securerandom.rb includes: the runtime's SecureRandom does not need it
-#   rubygems, bundler    rubygems.rb, rubygems/**, bundler.rb, bundler/**, bundled_gems.rb: the loader of the host Ruby, not
+#   rubygems, bundler    rubygems.rb, rubygems/**, bundler.rb, bundler/**, bundled_gems.rb: the loader of the host Ruby, not (the list
+#                        has rubygems/version.rb and deprecate.rb after the prelude: Gem::Version is plain Ruby gems compare with)
 #                        the program's (a compiled program has no gem paths); `require` is a no-op there is nothing to load
 #   did_you_mean, error_highlight, syntax_suggest, rbconfig.rb
 #                        host diagnostics and host configuration CRuby loads for its own sake, not requires of the program
@@ -157,9 +158,18 @@ module MrbbcGemSources
 
   # [kept, left_out(path, reason)] for a recorded run; the entry is the last of the kept, the prelude (with prelude: true)
   # the first. The prelude is never a CRuby feature: CRuby runs the entry without it.
+  # Gem::Version (rubygems/version.rb and the deprecate.rb it requires): CRuby loads rubygems before the hook, so they are not in the
+  # recorded delta, and rubygems itself is left out (EXCLUDES); a gem's `Gem::Version.new(...)` compare needs only these two
+  def self.rubygems_version_files(dirs)
+    %w[rubygems/deprecate.rb rubygems/version.rb].filter_map do |name|
+      dirs.map { |d| File.join(d, name) }.find { |path| File.file?(path) }
+    end
+  end
+
   def self.plan(entry, features, dirs, prelude: false)
     entry = File.realpath(entry)
     kept = prelude ? [PRELUDE] : []
+    kept.concat(rubygems_version_files(dirs)) if prelude
     left = []
     features.each do |path|
       next if path == entry
