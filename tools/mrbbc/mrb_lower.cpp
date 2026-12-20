@@ -458,6 +458,10 @@ struct Shared {
     bool needs_class_self;
   };
   std::vector<EvalCandidate> eval_candidates;
+  // the program has a class that inherits Module (`class Foo < Module`, or a subclass of one): its new makes a module value
+  // (mrbbc_alloc), whose instance methods run with a module as self; module_sub_names are those classes' plain names
+  bool module_subclass = false;
+  std::set<std::string> module_sub_names;
   std::set<const mrb::Irep *> hash_subclass_bodies;  // the bodies of `class X < Hash` and `< Array` (core_class_scope)
   // Owner facts recorded by collect, for report_refusals' owner lines (--report-owners): the class body whose TDEF gives each
   // method body, and each class body's superclass ("" for none, "?" when it is not a constant or nil)
@@ -4624,6 +4628,9 @@ bool dyn_attr_site(const Shared &sh, const mrb::Irep &irep, Kind kind, const std
   const std::string &name = sym_at(irep, in.args[1], in.pc);
   if (name != "attr_reader" && name != "attr_writer" && name != "attr_accessor") return false;
   if (kind == Kind::Block) return true;
+  // an instance method of a program subclass of Module runs with a module value as self (module_subclass): its attr_* defines
+  // accessors on that module, at run time
+  if (kind == Kind::Method) return sh.module_subclass;
   return kind == Kind::Class && sh.sclass_bodies.count(&irep) == 0 && attr_names(irep, insns, i).empty();
 }
 
@@ -5117,6 +5124,14 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
         }
         pending_super[in.args[0]] = path;
         if (path == "BasicObject") sh.basic_object = true;
+        {
+          const std::size_t cut = path.find_last_of(':');
+          const std::string last = cut == std::string::npos ? path : path.substr(cut + 1);
+          if (last == "Module" || sh.module_sub_names.count(last) != 0) {
+            sh.module_subclass = true;
+            sh.module_sub_names.insert(sym_at(irep, in.args[1], in.pc));
+          }
+        }
       }
       // `class A::B` (or `class A::B::C`) at the top level: the base R[a] is a constant chain (GETCONST A, GETMCNST B), after
       // which only the superclass R[a+1] is loaded. The body's cref is the one class A::B, not A then B: the scope is written
@@ -7876,6 +7891,9 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
             if (w.op == mrb::OP_LOADNIL) break;
             if (w.op == mrb::OP_GETCONST || w.op == mrb::OP_GETMCNST) {
               sh.direct_no_subclass.insert(sym_at(*irep, w.args[1], w.pc));
+              // `class Foo < Module`: Foo.new is a module value, which answers Foo's instance methods and is no instance of Foo's
+              // layout; no static binding or receiver fact may take a call of those methods for an instance's
+              if (sym_at(*irep, w.args[1], w.pc) == "Module") sh.direct_disabled = true;
             } else {
               sh.direct_disabled = true;
             }
@@ -7896,8 +7914,11 @@ void direct_static_prepare(Shared &sh, const mrb::Irep &root) {
           // a constant bound to another class (C = D): a subclass through C is a subclass of D, so D's name is poisoned
           for (std::size_t j = i; j-- > 0 && i - j <= 6;) {
             if (insns[j].args.empty() || insns[j].args[0] != in.args[0]) continue;
-            if (insns[j].op == mrb::OP_GETCONST || insns[j].op == mrb::OP_GETMCNST)
+            if (insns[j].op == mrb::OP_GETCONST || insns[j].op == mrb::OP_GETMCNST) {
               sh.direct_no_subclass.insert(sym_at(*irep, insns[j].args[1], insns[j].pc));
+              // `X = Module` then `class Foo < X`: a Module subclass by another name
+              if (sym_at(*irep, insns[j].args[1], insns[j].pc) == "Module") sh.direct_disabled = true;
+            }
             break;
           }
           break;

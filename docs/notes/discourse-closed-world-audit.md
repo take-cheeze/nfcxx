@@ -875,6 +875,12 @@ through these gaps, each with a lower test (CRuby's `.want`) or a differential t
   `builtin_method_params`, `builtin_method_params_program`, `rterr/builtin_method_call`. `Array#intersect?` when the program defines an
   `intersect?` too (the prelude's Set) falls to the builtin for an Array receiver (`intersect_program_defines`).
 
+- `class Foo < Module` (ActiveModel's `AcceptsMultiparameterTime`, `SecurePassword::InstanceMethodsOnActivation`): `Foo.new(...)`
+  is a module value whose class is Foo (`MClassX::mcls`: `class_of_value` and the singleton-method lookup of the value see Foo's
+  instance methods, `initialize` runs with the module as self, `super(&blk)` is `Module#initialize`'s module_eval). A program with
+  such a class turns the direct static rules off (`direct_disabled`): a method of Foo runs on a module, which no static layout or
+  receiver fact may take for an instance. Tests `module_subclass`, `module_subclass_break`.
+
 Not done: the real json parser and generator, BigDecimal and Date are not run by the interpreter (the stand-ins above); the boot
 still stops further on: `class AcceptsMultiparameterTime < Module` (a Module subclass whose `initialize` calls `include` and
 `define_method` on the new module; ActiveModel's Date, DateTime and Time types and `SecurePassword::InstanceMethodsOnActivation`)

@@ -3823,6 +3823,7 @@ void mrbbc_def_singleton_mode(const MV *recv, const char *name, int id, long min
  * modules a class extends (mrbbc_include) follow its own singleton methods, the last extended first. */
 static MHit find_sdef_chain_hit(MClass *c, const char *name) {
   MHit h = {NULL, -1};
+  MClass *mod = c;
   for (; c != NULL; c = c->super) {
     long sym = -2, i;
     for (i = cls_xr(c)->nspre; i-- > 0;) {
@@ -3840,6 +3841,8 @@ static MHit find_sdef_chain_hit(MClass *c, const char *name) {
       if (h.node != NULL) return h;
     }
   }
+  /* a module value of a program subclass of Module: after its singleton methods, the instance methods of that class */
+  if (mod != NULL && mod->is_module && cls_xr(mod)->mcls != NULL) return find_chain_walk(cls_xr(mod)->mcls, name, NULL);
   return h;
 }
 
@@ -4195,6 +4198,12 @@ static int super_lookup(const MV *self, MClass *owner, int kind, const char *nam
     super_builtin_name = name;
     return -1;
   }
+  if (strcmp(name, "initialize") == 0 && tag_of(self) == MRBBC_CLS && cls_of(self)->is_module && kw == 0 && argc == 0) {
+    /* Module#initialize of a module value of a program subclass of Module (`super(&blk)`): the block runs as Module.new's does
+     * (mrbbc_super_builtin) */
+    super_builtin_name = name;
+    return -1;
+  }
   if (strcmp(name, "initialize") == 0) {
     if (argc + (kw == 1) != 0) {
       char msg[128];
@@ -4521,6 +4530,17 @@ static int find_init_rest2(const MV *obj, long argc, long kw) {
     d = find_chain(hash_of(obj)->cls, "initialize", NULL, &buf);
     if (d != NULL) return check_arity(d, argc, kw);
     hash_init(obj, &obj[1], argc, kw);
+    return -1;
+  }
+  if (tag_of(obj) == MRBBC_CLS) {
+    /* a module value of a program subclass of Module: the program's initialize, else Module#initialize (no argument) */
+    d = cls_xr(cls_of(obj))->mcls != NULL ? find_chain(cls_xr(cls_of(obj))->mcls, "initialize", NULL, &buf) : NULL;
+    if (d != NULL) return check_arity(d, argc, kw);
+    if (argc + (kw == 1) != 0) {
+      char msg[128];
+      snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 0)", argc + (kw == 1));
+      mrbbc_raise("ArgumentError", msg);
+    }
     return -1;
   }
   if (obj_of(obj)->cls == builtin_cls(BC_RANDOM)) {
@@ -6060,6 +6080,33 @@ static void hash_init(const MV *hash, const MV *argv, long argc, long kw) {
   hash_of(hash)->fl.has_dflt = given == 1;
 }
 
+/* Whether c is a program subclass of the builtin Module (`class Foo < Module`), not Module itself or Class */
+static int module_subclass(MClass *c) {
+  MClass *m = builtin_cls(BC_MODULE);
+  if (c == NULL || c == m || c == builtin_cls(BC_CLASS)) return 0;
+  for (c = c->super; c != NULL; c = c->super) {
+    if (c == m) return 1;
+    if (c == builtin_cls(BC_CLASS)) return 0;
+  }
+  return 0;
+}
+
+/* A new anonymous module (Module.new's, named by the constant that first holds it). cls is the program subclass of Module it is
+ * an instance of (Foo.new of `class Foo < Module`), or NULL for Module itself: the module value then answers the instance
+ * methods of cls (find_sdef_chain_hit) and is its instance (class_of_value). */
+static void module_value_new(MV *dst, MClass *cls) {
+  MClass *c = gc_alloc(GC_CLS, sizeof *c);
+  c->name = "Module";
+  c->is_module = 1;
+  c->anon = 1;
+  cls_x(c)->anon_id = ++anon_class_seq;
+  cls_x(c)->mcls = cls;
+  meth_epoch++;
+  c->next = class_registry;
+  class_registry = c;
+  set_obj(dst, MRBBC_CLS, c);
+}
+
 void mrbbc_alloc(MV *dst, const MV *cls) {
   MObj *o;
   if (tag_of(cls) != MRBBC_CLS) mrbbc_no_method(cls, "new");
@@ -6070,6 +6117,11 @@ void mrbbc_alloc(MV *dst, const MV *cls) {
     mrbbc_raise("NotImplementedError", "Hash.new without a block is not lowered yet");
   if (cls_of(cls) == builtin_cls(BC_RANGE))
     mrbbc_raise("NotImplementedError", "constructing core Range is not lowered; use a literal");
+  if (module_subclass(cls_of(cls))) {
+    /* a program subclass of Module: a module value of the class, which its initialize (mrbbc_find_init) sets up */
+    module_value_new(dst, cls_of(cls));
+    return;
+  }
   if (ary_subclass(cls_of(cls))) {
     /* a program subclass of Array: an empty Array of the class, which its initialize (mrbbc_find_init) may fill */
     ary_sub_new(dst, cls_of(cls));
@@ -13293,7 +13345,9 @@ static void scl_method_names(MV *dst, const MV *owner, int inherit, int mode) {
 static MClass *class_of_value(const MV *v) {
   switch (tag_of(v)) {
     case MRBBC_OBJ: return bcls[BC_SINGLETON_CLASS] != NULL && obj_of(v)->cls == bcls[BC_SINGLETON_CLASS] ? builtin_cls(BC_CLASS) : obj_of(v)->cls;
-    case MRBBC_CLS: return builtin_cls(cls_of(v)->is_module ? BC_MODULE : BC_CLASS);
+    case MRBBC_CLS:
+      if (cls_xr(cls_of(v))->mcls != NULL) return cls_xr(cls_of(v))->mcls; /* a module made by a program subclass of Module */
+      return builtin_cls(cls_of(v)->is_module ? BC_MODULE : BC_CLASS);
     case MRBBC_NIL: return builtin_cls(BC_NIL);
     case MRBBC_TRUE: return builtin_cls(BC_TRUE);
     case MRBBC_FALSE: return builtin_cls(BC_FALSE);
@@ -24409,15 +24463,7 @@ void mrbbc_class_new(MV *dst, const MV *recv, long argc, const MV *superclass) {
   }
   if (argc == 0 && tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_MODULE)) {
     /* Module.new: an anonymous module (named by the constant that first holds it) */
-    c = gc_alloc(GC_CLS, sizeof *c);
-    c->name = "Module";
-    c->is_module = 1;
-    c->anon = 1;
-    cls_x(c)->anon_id = ++anon_class_seq;
-    meth_epoch++;
-    c->next = class_registry;
-    class_registry = c;
-    set_obj(dst, MRBBC_CLS, c);
+    module_value_new(dst, NULL);
     return;
   }
   if (argc == 1) {
@@ -24459,15 +24505,7 @@ void mrbbc_class_exec(const MV *cls, const MV *blk) {
 void mrbbc_class_new_blk(MV *dst, const MV *recv, long argc, const MV *superclass, const MV *blk) {
   if (argc == 0 && tag_of(recv) == MRBBC_CLS && cls_of(recv) == builtin_cls(BC_MODULE)) {
     /* Module.new { }: an anonymous module (named by the constant that first holds it), its block run with it as self */
-    MClass *c = gc_alloc(GC_CLS, sizeof *c);
-    c->name = "Module";
-    c->is_module = 1;
-    c->anon = 1;
-    cls_x(c)->anon_id = ++anon_class_seq;
-    meth_epoch++;
-    c->next = class_registry;
-    class_registry = c;
-    set_obj(dst, MRBBC_CLS, c);
+    module_value_new(dst, NULL);
     mrbbc_class_exec(dst, blk);
     return;
   }
@@ -24731,6 +24769,12 @@ void mrbbc_super_builtin(MV *dst, MV *argv, long argc, long kw) {
   }
   if (strcmp(name, "respond_to_missing?") == 0) {
     rc_fput(dst, bool_value(0));
+    return;
+  }
+  if (strcmp(name, "initialize") == 0 && tag_of(&argv[0]) == MRBBC_CLS) {
+    /* Module#initialize { }: the block is run with the module as self and as its argument (Module.new { }'s) */
+    if (super_block_given != NULL && tag_of(super_block_given) == MRBBC_BLK) mrbbc_class_exec(&argv[0], super_block_given);
+    rc_fput(dst, nil_value());
     return;
   }
   if (strcmp(name, "respond_to?") == 0) {

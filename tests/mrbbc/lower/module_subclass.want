@@ -1,0 +1,1 @@
+[:a, [:base, :a], 5, NoMethodError, :b, :c, Tagged, true, true, false, true, true, "Tagged(c)", :c, "Tagged(z)", true, Tagged, "Tagged(a)", :p, Tagged, Plain, true, Module, [Tagged, Module], :hi, 3, Blocky, [:hi, :n], true, [:base, :seen, :tag]]

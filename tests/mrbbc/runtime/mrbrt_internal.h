@@ -566,6 +566,9 @@ typedef struct MClassX {
   struct MClass **spres;
   long nspre;
   MIvar *ivars;         /* its own instance variables (@x in a class method or body) and class variables */
+  /* a module made by `new` of a program subclass of Module (`class Foo < Module`; module_value_new): that subclass, the class of
+   * the module value. Its instance methods answer a call of the value (find_sdef_chain_hit) and `class`, is_a? and === see it. */
+  struct MClass *mcls;
 } MClassX;
 
 typedef struct MClass {
