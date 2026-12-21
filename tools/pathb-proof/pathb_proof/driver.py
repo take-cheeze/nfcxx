@@ -1,4 +1,4 @@
-"""CLI driver for Path B proof verification."""
+"""CLI driver for Path B proof verification (powered by Lean 4 + NfcxxIR, no Z3)."""
 
 from __future__ import annotations
 
@@ -9,10 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import z3
-
-from . import lean_kernel, spec as spec_mod
-from .ir_parse import Func, Module, demangle, parse_module
+from . import lean_prover, spec as spec_mod
+from .ir_parse import Func, Module, parse_module
 from .symexec import Obligation, UnsupportedConstruct, Verifier
 from .target import Environment, LanguageModel, TargetInfo
 
@@ -34,45 +32,11 @@ def _emit_pathb_ir(source: Path, std: str, extra_args: list[str], include_contra
     return proc.stdout
 
 
-def _format_val(val: z3.ExprRef) -> str:
-    if z3.is_true(val):
-        return "true"
-    if z3.is_false(val):
-        return "false"
-    if isinstance(val, z3.BitVecNumRef):
-        return str(val.as_signed_long())
-    if isinstance(val, z3.FPNumRef):
-        return str(val)
-    return str(val)
-
-
-def _solve_obligation(ob: Obligation, timeout_ms: int = 5000) -> tuple[str, dict[str, str]]:
-    s = z3.Solver()
-    s.set("timeout", timeout_ms)
-    for c in ob.path_cond:
-        s.add(c)
-    s.add(z3.Not(ob.condition))
-    res = s.check()
-    if res == z3.unsat:
-        return "proved", {}
-    if res == z3.sat:
-        m = s.model()
-        ce: dict[str, str] = {}
-        for name, expr in ob.watched.items():
-            try:
-                ev = m.eval(expr, model_completion=True)
-                ce[name] = _format_val(ev)
-            except Exception:
-                pass
-        return "refuted", ce
-    return "unknown", {}
-
-
 def _find_lock_cycle(edges: list[tuple[str, str]]) -> list[str] | None:
     adj: dict[str, list[str]] = {}
     for a, b in edges:
         adj.setdefault(a, []).append(b)
-    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    state: dict[str, int] = {}
     parent: dict[str, str] = {}
 
     def dfs(u: str) -> list[str] | None:
@@ -124,7 +88,6 @@ def verify_module(
     show_env: bool = False,
     ir_text: str = "",
     emit_lean: Path | None = None,
-    use_lean_kernel: bool = False,
     out_stream=None,
 ) -> int:
     out = out_stream or sys.stdout
@@ -142,9 +105,9 @@ def verify_module(
     all_trusted: set[str] = set()
     all_unverified: set[str] = set()
     all_stdlib: set[str] = set()
-    proved_func_vcs: list[tuple[Func, list[Obligation]]] = []
+
+    collected: list[tuple[Func, spec_mod.FunctionSpec | None, spec_mod.FunctionSpec | None, list[Obligation], bool, int]] = []
     any_failed = False
-    checked_count = 0
 
     for mname, func in module.functions.items():
         if not _is_user_function(func, module.source_name) and not (only and (func.demangled in only or mname in only)):
@@ -160,19 +123,10 @@ def verify_module(
         if not check_all and merged is None and not only:
             continue
 
-        checked_count += 1
-        out.write(f"\n── function {func.demangled} [{mname}] ──\n")
-        if src_spec and file_spec:
-            out.write("  contracts from: specification file + source\n")
-        elif src_spec:
-            out.write("  contracts from: source\n")
-        elif file_spec:
-            out.write("  contracts from: specification file\n")
-
         try:
             verifier.verify_function(func, merged)
         except UnsupportedConstruct as e:
-            out.write(f"  [unsupported] {e}\n")
+            out.write(f"\n── function {func.demangled} [{mname}] ──\n  [unsupported] {e}\n")
             any_failed = True
             continue
 
@@ -180,13 +134,28 @@ def verify_module(
         all_trusted.update(verifier.trusted_externs)
         all_unverified.update(verifier.unverified_externs)
         all_stdlib.update(verifier.used_stdlib)
+        collected.append((func, file_spec, src_spec, list(verifier.obligations), verifier.total_correctness, verifier.bounded_loops))
+
+    func_vcs = [(func, obs) for func, _, _, obs, _, _ in collected]
+    vc_results = lean_prover.solve_obligations_lean(func_vcs, ir_text=ir_text, emit_lean_path=emit_lean) if func_vcs else {}
+
+    ob_cursor = 0
+    for func, file_spec, src_spec, obs, total_corr, bounded_loops in collected:
+        out.write(f"\n── function {func.demangled} [{func.name}] ──\n")
+        if src_spec and file_spec:
+            out.write("  contracts from: specification file + source\n")
+        elif src_spec:
+            out.write("  contracts from: source\n")
+        elif file_spec:
+            out.write("  contracts from: specification file\n")
 
         proved_n = 0
         refuted_n = 0
         unknown_n = 0
         failures: list[tuple[Obligation, str, dict[str, str]]] = []
-        for ob in verifier.obligations:
-            status, ce = _solve_obligation(ob)
+        for ob in obs:
+            status, ce = vc_results.get(ob_cursor, ("unknown", {}))
+            ob_cursor += 1
             if status == "proved":
                 proved_n += 1
             elif status == "refuted":
@@ -196,10 +165,10 @@ def verify_module(
                 unknown_n += 1
                 failures.append((ob, status, ce))
 
-        out.write(f"  verification conditions: {len(verifier.obligations)} (proved {proved_n} / refuted {refuted_n} / unknown {unknown_n})\n")
+        out.write(f"  verification conditions: {len(obs)} (proved {proved_n} / refuted {refuted_n} / unknown {unknown_n})\n")
         for ob, status, ce in failures:
             loc_str = f" at {ob.loc[0]}:{ob.loc[1]}" if ob.loc else ""
-            out.write(f"  [{ 'counterexample' if status == 'refuted' else 'unknown' }] {ob.kind}{loc_str}\n")
+            out.write(f"  [{'counterexample' if status == 'refuted' else 'unknown'}] {ob.kind}{loc_str}\n")
             out.write(f"         {ob.message}\n")
             if ce:
                 ce_str = ", ".join(f"{k} = {v}" for k, v in sorted(ce.items()))
@@ -209,13 +178,12 @@ def verify_module(
             out.write("  → not proved\n")
             any_failed = True
         else:
-            if verifier.total_correctness:
-                out.write("  → proved: no undefined behaviour, always terminates, postconditions hold (total correctness)\n")
-            elif verifier.bounded_loops > 0:
-                out.write("  → proved: no undefined behaviour, postconditions hold (bounded loop check)\n")
+            if total_corr:
+                out.write("  → proved (Lean 4): no undefined behaviour, always terminates, postconditions hold (total correctness)\n")
+            elif bounded_loops > 0:
+                out.write("  → proved (Lean 4): no undefined behaviour, postconditions hold (bounded loop check)\n")
             else:
-                out.write("  → proved: no undefined behaviour, postconditions hold (partial correctness)\n")
-            proved_func_vcs.append((func, list(verifier.obligations)))
+                out.write("  → proved (Lean 4): no undefined behaviour, postconditions hold (partial correctness)\n")
 
     cyc = _find_lock_cycle(all_lock_edges)
     if cyc:
@@ -229,26 +197,14 @@ def verify_module(
     if all_stdlib:
         out.write(f"Standard library contracts applied: {', '.join(sorted(all_stdlib))}\n")
 
-    if checked_count == 0 and not any_failed:
+    if not collected and not any_failed:
         out.write("pathb-proof: no functions with contracts (use --all to check all functions for UB)\n")
-
-    if not any_failed and (emit_lean is not None or use_lean_kernel) and proved_func_vcs:
-        lean_src, lean_n, total_n = lean_kernel.emit_lean_proofs(proved_func_vcs, module.source_name or "module")
-        if emit_lean is not None:
-            emit_lean.write_text(lean_src, encoding="utf-8")
-            out.write(f"Lean 4 proof certificate written to {emit_lean} ({lean_n}/{total_n} VCs in Lean omega/decide fragment)\n")
-        if use_lean_kernel:
-            ok, msg = lean_kernel.check_with_lean_kernel(ir_text, lean_src)
-            if not ok:
-                out.write(f"[lean-kernel] FAILED: {msg}\n")
-                return 1
-            out.write(f"Lean 4 kernel: verified {lean_n}/{total_n} VCs (NfcxxIR); {msg}\n")
 
     return 1 if any_failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Path B C++ theorem prover (proof_cpp equivalent)")
+    ap = argparse.ArgumentParser(description="Path B C++ theorem prover (Lean 4 + NfcxxIR, proof_cpp equivalent)")
     ap.add_argument("source", help="C++ source file (or Path B IR file with --ir-file)")
     ap.add_argument("--std", default="c++17", help="C++ standard (default: c++17)")
     ap.add_argument("--spec", help="Path to .proof specification file")
@@ -258,8 +214,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--env", dest="show_env", action="store_true", help="Print target environment and language model")
     ap.add_argument("--ir-file", action="store_true", help="Input is already a Path B IR file")
     ap.add_argument("--no-contract-header", action="store_true", help="Do not auto-include lib/proof_cpp_contract.h")
-    ap.add_argument("--emit-lean", help="Write Lean 4 proof certificate to FILE")
-    ap.add_argument("--lean-kernel", action="store_true", help="Verify proved VCs and IR using nfcxx's Lean 4 kernel")
+    ap.add_argument("--emit-lean", help="Write Lean 4 proof module to FILE")
+    ap.add_argument("--lean-kernel", action="store_true", help="(default: all proofs run through Lean 4 kernel)")
     args, extra = ap.parse_known_args(argv)
 
     src = Path(args.source)
@@ -287,7 +243,6 @@ def main(argv: list[str] | None = None) -> int:
         show_env=args.show_env,
         ir_text=ir_text,
         emit_lean=Path(args.emit_lean) if args.emit_lean else None,
-        use_lean_kernel=args.lean_kernel,
     )
 
 
