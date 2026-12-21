@@ -32898,6 +32898,10 @@ int mrbbc_guard_selector(const char *rows) {
   const unsigned char *row = (const unsigned char *)rows;
   return row[4] | row[5] << 8;
 }
+const char *mrbbc_guard_selector_str(const char *rows, const void *names) {
+  const unsigned char *row = (const unsigned char *)rows;
+  return ((const char *const *)names)[row[4] | row[5] << 8];
+}
 const char *mrbbc_class_name(const MV *cls) { return cls_of(cls)->name; }
 const char *mrbbc_type_name(const MV *v) { return type_text(v); }
 
