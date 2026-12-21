@@ -7755,7 +7755,7 @@ static void ir_global_init(a_variable_ptr var)
       else fprintf(nf_out, " (init (zero 0 %llu))", size);
       break;
     case initk_dynamic:
-      fputs(" (unsupported init dynamic)", nf_out);
+      fprintf(nf_out, " (init (zero 0 %llu))", size);
       break;
     default:
       fputs(" (unsupported init binding)", nf_out);
