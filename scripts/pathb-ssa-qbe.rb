@@ -4500,7 +4500,8 @@ end
   def unqual(t)
     t = t[1] while head(t) == "const"
     return unqual(t[1]) if head(t) == "volatile"
-    t == "_Float32x" ? "double" : t
+    base = t.is_a?(Array) && t.length == 1 ? t[0] : t
+    base == "_Float32x" ? "double" : t
   end
 
   def volatile_name(kind, op_name) = "__pathb_v#{kind}_#{op_name}"
