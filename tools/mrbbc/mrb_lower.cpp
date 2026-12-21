@@ -27206,7 +27206,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     }
   }
   // (static names first: the def names it adds become ROM symbols too; number_sym_ids's call still goes first in mrb_irep_0)
-  if (g_static_dyn_sends && !g_no_sym_names) static_names_table(sh);
+  // only mrbbc_find_dyn reads mrbbc_static_names (static_dyn_check in mrbrt.c)
+  if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
+    static_names_table(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   guard_rows_data(sh);
