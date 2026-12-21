@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-py=${PATHB_PROOF_PYTHON:-python3}
-PYTHONPATH="$root/tools/pathb-proof${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m pathb_proof.driver "$@"
+ruby_bin=${RUBY:-ruby}
+exec "$ruby_bin" "$root/tools/pathb-proof/lib/driver.rb" "$@"
