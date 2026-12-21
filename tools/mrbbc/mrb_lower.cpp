@@ -5862,9 +5862,10 @@ bool emit_method_branches(Ctx &c, Shared &sh, const std::string &name, const std
   }
   // a method define_method made has the define_method body's number, whatever its name (one known only at run time too)
   if (sh.dm_id >= 0) ids.push_back(sh.dm_id);
-  if (va != nullptr) emit_vargs_prelude(c, *va, id, argv, ids, !(g_shared_dispatch && ids.size() > 1));
+  const bool asked = !(g_shared_dispatch && ids.size() > 1) && !sh.singleton_alias_dyn;
+  if (va != nullptr) emit_vargs_prelude(c, *va, id, argv, ids, asked);
   const PblkSite *pb = pblk_take(c, name);  // a literal block whose closure is a record (pblk_sites)
-  if (pb != nullptr) pblk_prelude(c, *pb, id, ids, !(g_shared_dispatch && ids.size() > 1));
+  if (pb != nullptr) pblk_prelude(c, *pb, id, ids, asked);
   if (pb == nullptr && va == nullptr) spec_farg_prelude(c, name, id, argv, ids);  // (Float arguments passed unboxed)
   // Call facts: the arms of methods off the receiver's class chain are never taken (call_facts_send_prepare)
   if (only != nullptr) ids.erase(std::remove_if(ids.begin(), ids.end(), [&](int m) { return only->count(m) == 0; }), ids.end());
@@ -6733,7 +6734,7 @@ void const_scope_prepare(Shared &sh, const mrb::Irep &root) {
           std::string lit;
           const bool zero_args = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
           const unsigned sn = zero_args ? 0 : (in.args.at(2) & 0x0fu);
-          if (sn == 15 || (sn >= 1 && !literal_name(irep, insns, i, in.args[0] + 1, lit))) sh.inc_unknown = true;
+          if (!sh.static_mixins && (sn == 15 || (sn >= 1 && !literal_name(irep, insns, i, in.args[0] + 1, lit)))) sh.inc_unknown = true;
         }
         if (call != "include" && call != "prepend") continue;
         const bool zero = in.op == mrb::OP_SEND0 || in.op == mrb::OP_SSEND0;
@@ -26093,9 +26094,9 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  sh.static_mixins = options.static_mixins;
   const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
-  sh.static_mixins = options.static_mixins;
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
@@ -26198,9 +26199,9 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  sh.static_mixins = options.static_mixins;
   const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
-  sh.static_mixins = options.static_mixins;
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
@@ -26842,9 +26843,9 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  sh.static_mixins = options.static_mixins;
   const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
-  sh.static_mixins = options.static_mixins;
   if (options.direct_static_sends) direct_static_prepare(sh, module.root);
   else shape_proof_prepare(module.root);
   type_class_prepare(sh, module.root);
