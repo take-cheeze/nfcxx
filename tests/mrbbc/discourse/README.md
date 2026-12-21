@@ -703,3 +703,41 @@ The Ruby 3.3 reference prints a Hash as `{"a"=>1}` and mrbbc as `{"a" => 1}`, so
 (a mention at the start, after punctuation, inside an address, with `-`, `_` and a trailing `_`, nil and empty), the known
 usernames, a `known_usernames:` argument, mentions turned off, and `unicode_usernames` on. The fixtures give `User`,
 `SiteSetting`, `ERB::Util`, `UrlHelper`, `PrettyText::Helpers` and `Discourse.base_path`.
+
+## Misc whole files
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_misc.rb` compiles `json_api_kit/page/limits.rb`, `json_api_kit/bad_parameter.rb`,
+`validators/objects_setting_validator.rb`, `second_factor/actions/confirm_email.rb`, `middleware/missing_avatars.rb` and
+`disk_cache_eviction.rb` whole and unchanged (with `json_api_kit/error.rb` and `bad_request.rb`), and compares six groups with CRuby
+in three value layouts and default/stress GC (36 checks). `misc_fixtures.rb` supplies Discourse.base_path, I18n.t, a schema validator,
+the second-factor Base, Rails.root and FileUtils.rm_f, and a JSON.parse stand-in (CRuby loads the real json). The driver prepares a
+scratch directory per run (an avatar-less `public/`, a `cache/` of five files with fixed mtimes). Hashes are printed through `to_a`
+because the Ruby reference is 3.3. The eviction group found `min_by(n)`, now in the runtime (`tests/mrbbc/lower/array_min_by_count.rb`).
+
+## Batch 3
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch3.rb` compiles `middleware/default_headers.rb`, `middleware/processing_request.rb`
+and `backup_restore/factory.rb` whole (three groups, 18 checks) against CRuby. `batch3_fixtures.rb` supplies Rails' default headers,
+SiteSetting, `Hash#except` and the BackupRestore classes the factory builds. It found the Set splat bug (`except(*SET)` kept every key).
+
+## Batch 4
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch4.rb` compiles `xml_cleaner.rb`, `email/poller.rb`,
+`admin_dashboard/reports/resolved_report.rb`, `seed_data/admin_dashboard_sections.rb`, `json_api_kit/adapter/definition.rb` and
+`theme_store/directory_importer.rb` whole (six groups, 36 checks) against CRuby. `batch4_fixtures.rb` supplies the dashboard table,
+the importer base class and FileUtils.mkdir_p / cp_r. Strings with non-ASCII text are printed as bytes (the runtime's `inspect`
+escapes them). It found the `/u` regexp and `Dir.glob(base:)` gaps.
+
+## Batch 5
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch5.rb` compiles the seven pagination `Direction` and `Nulls` files of
+`json_api_kit/adapters/active_record` whole (two groups, 12 checks) against CRuby: the `case` factories and their errors, `==`,
+`eql?` and `hash` (a Direction as a Hash key), and the SQL fragments. Only the `Adapter` base class is a fixture.
+
+## Batch 6
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch6.rb` compiles `seed_data/admin_dashboard_reports.rb`,
+`admin_dashboard/reports/mounter.rb`, `email_templates_finder.rb`, `reviewable/editable_fields.rb` and `sidekiq_logster_reporter.rb`
+whole (five groups, 30 checks) against CRuby. `batch6_fixtures.rb` supplies the report table, SiteSetting, the registry, Discourse's
+errors, Reviewable's Collection and Item, a Logster recorder and an Enumerable stand-in (the runtime has none for program classes).
+The sidekiq group found that an exception made by `new` and not raised had a backtrace.

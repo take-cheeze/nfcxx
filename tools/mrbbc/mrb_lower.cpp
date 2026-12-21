@@ -10760,6 +10760,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Dir.glob(pattern) { |path| } on the constant Dir (mrbbc_dir_glob_blk): each match yielded, nil
   const bool dir_glob_blk = has_blk && n == 1 && k == 0 && name == "glob" && !native && mode == SendMode::kDirect &&
                             (sh.host_const_recv == "Dir" || sh.host_const_maybe == "Dir");
+  // Dir.glob(pattern, base: dir) with or without a block on the constant Dir (mrbbc_dir_glob_base)
+  const bool dir_glob_base = n == 1 && k == 1 && name == "glob" && !native && mode == SendMode::kDirect &&
+                             (sh.host_const_recv == "Dir" || sh.host_const_maybe == "Dir");
   // find_index with a block, of an Array, a Hash or a Range (mrbbc_find_index_blk)
   const bool find_index_blk = has_blk && n == 0 && k == 0 && name == "find_index";
   // String#each_line([sep][, chomp: bool]) { |line| } and IO#each_line (mrbbc_each_line): the keyword pair, when there is
@@ -10828,7 +10831,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                             (n == 0 && (name == "each_line" || name == "uniq" || name == "uniq!" || name == "bsearch" || name == "bsearch_index" ||
                         name == "each_pair" || name == "partition" || name == "max_by" || name == "min_by" || name == "sum" ||
                         name == "sort_by!")) ||
-                            (n == 1 && (name == "grep" || name == "grep_v"));
+                            (n == 1 && (name == "grep" || name == "grep_v" || name == "min_by" || name == "max_by"));
   const int blk_misc = (has_blk && k == 0 && (!dispatch || blk_fallback))
       ? (n == 0 && name == "count" ? kBCount : n == 0 && name == "none?" ? kBNone : n == 0 && name == "delete_if" ? kBDeleteIf :
          n == 0 && name == "sort" ? kBSort : n == 0 && name == "sort!" ? kBSortBang : n <= 1 && name == "inject" ? kBInject :
@@ -10839,7 +10842,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
          n == 1 && name == "each_slice" ? kBEachSlice : n == 1 && name == "grep" ? kBGrep :
          n == 1 && name == "grep_v" ? kBGrepV : n <= 2 && name == "fill" ? kBFill : n == 0 && name == "uniq" ? kBUniq :
          n == 0 && name == "uniq!" ? kBUniqBang : n == 0 && name == "partition" ? kBPartition :
-         n == 0 && name == "sort_by!" ? kBSortByBang : n == 0 && name == "max_by" ? kBMaxBy : n == 0 && name == "min_by" ? kBMinBy :
+         n == 0 && name == "sort_by!" ? kBSortByBang : n <= 1 && name == "max_by" ? kBMaxBy : n <= 1 && name == "min_by" ? kBMinBy :
          n == 0 && name == "each_pair" ? kBEachPair : n == 0 && name == "sum" ? kBSum : n == 0 && name == "bsearch" ? kBBsearch : n == 0 && name == "bsearch_index" ? kBBsearchIndex :
          // without a program method of the name, each_line has its own lowering (mrbbc_each_line)
          n == 0 && name == "each_line" && dispatch ? kBEachLine : -1)
@@ -11031,7 +11034,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   if (!dispatch && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
       !pattern_str && !acc_fn && !join_sep && !iterate && !iterate2 && !host && !file_open && !round && !round_half && !ivar_get && !ivar_set && !ivar_def &&
       !const_get && !remove_const && !str1 && !str_any && !str_squeeze && !str_codepoints && !str_grapheme_clusters && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !str_scrub && !str_scrub_bang && !encode_kw && !str_setbyte && !mod_query && !tap &&
-      !then_yield && !instance_eval_block && !eval_blk_dyn && !inst_exec_dyn && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !autoload_noop && !math1 && !hash_merge && !hash_merge_blk && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
+      !then_yield && !instance_eval_block && !eval_blk_dyn && !inst_exec_dyn && !loop && !reverse_each && !each_with_index && !has_key && !zero_new_blk && !ary_max_blk && !ary_index_blk && !ary_rindex_blk && !dir_foreach && !dir_glob_blk && !dir_glob_base && !math2 && !regex_at && !find_index_blk && !each_line && !hash_delete_blk && !array_new_blk && !to_h_pairs && !enum_pairs && !any_plain && !blk_call && !fetch_blk && !fetch_dflt && !pack_one && !first_n && !key_of && !ary_insert && !ary_splice && !eval_string && !autoload_noop && !math1 && !hash_merge && !hash_merge_blk && !merge_kw && !between && !eql_one && !chars_plain && !lines_plain && !times_plain && !int_step && !int_to_s_base && !floor_plain && !divmod_one && !sort_by_blk && flt_pred < 0 && !int_times && !concat_one &&
       send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !method_new && !inst_method && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
       !fiber_resume && !fiber_transfer && !fiber_yield && !fiber_alive && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !signal_send && !pathname_send)
   {
@@ -11056,7 +11059,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // a builtin call of a name the program does not define never looks at the program's methods: no run-time accessor may
   // take that name (mrbbc_attr_dyn)
   if (!dispatch) sh.shadow.insert(name);
-  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && random_fn < 0 && !time_send && !proc_send && !uri && !bind_call_n) refuse("with keyword arguments is not lowered yet");
+  if (!dispatch && !is_new && k != 0 && !first_kw && !encode_kw && !merge_kw && !merge_bang_kw && !push && !round_half && !each_line && !dir_glob_base && random_fn < 0 && !time_send && !proc_send && !uri && !bind_call_n) refuse("with keyword arguments is not lowered yet");
   // dig, except, slice, values_at, concat, insert and product take a splat's elements as their arguments (mrbbc_send_more's negative count)
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
                           send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
@@ -11637,6 +11640,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_hash_delete_blk\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " +
            c.reg(blk_reg) + "))");
     emit_unwind_check(c);
+  } else if (dir_glob_base) {
+    const CallArgs ca = emit_call_args(c, "dgbargv" + pc, c.reg(a), a, n, 0);
+    c.line("(eval (call void &\"mrbbc_dir_glob_base\" " + c.reg(a) + " " + ca.argv + " " + c.reg(a + n + 1) + " " + c.reg(a + n + 2) +
+           " " + c.reg(has_blk ? blk_reg : a) + " (const int " + std::string(has_blk ? "1" : "0") + ")))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (dir_glob_blk) {
     const CallArgs ca = emit_call_args(c, "dgargv" + pc, c.reg(a), a, n, 0);
     c.line("(eval (call void &\"mrbbc_dir_glob_blk\" " + c.reg(a) + " " + ca.argv + " " + c.reg(blk_reg) + "))");

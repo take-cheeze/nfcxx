@@ -372,6 +372,8 @@ Dir.mktmpdir('mrbbc-uv') do |dir|
     r << [FileUtils.mkdir_p("d/e/f"), FileUtils.mkdir_p(["d/e", "g"]), Dir.exist?("d/e/f"), Dir.children("d").sort, Dir.entries("d/e").sort, Dir.empty?("d/e/f"), Dir.empty?("d"), Dir.empty?("f.txt")]
     r << [FileUtils.touch("d/e/f/t.rb"), FileUtils.touch(["d/x.rb", "d/.hidden.rb"]), File.rename("f.txt", "d/f.txt"), FileUtils.cp("d/f.txt", "g"), FileUtils.mv("g/f.txt", "g/h.txt")]
     r << [Dir.glob("**/*"), Dir.glob("**/*.rb"), Dir["d/**/*.rb"], Dir["{g,d}/*"], Dir["**/"], Dir["*/"], Dir["d/../g/*"], Dir["nope/*"], Dir["d"], Dir["d//x.rb"], Dir["./d/*"], Dir["[dg]*"], Dir["?"], Dir["*", "g/*"], Dir.glob(["g/*", "d/*"]), Dir["d/.*"], Dir["**/.hidden.rb"]]
+    based = []
+    r << [Dir.glob("*", base: "d") { |e| based << e }, based.sort, Dir.glob("**/*.rb", base: "d").sort, Dir.glob("*.nope", base: "d"), Dir.glob("*", base: "d/").sort]
     seen = []
     r << [Dir.foreach("d") { |e| seen << e }, seen.sort, Dir.foreach("d") { |e| break :stopped }, (Dir.foreach("nope") { |e| e } rescue $!.class)]
     r << [File.chmod(0600, "d/x.rb", "g/h.txt"), File.symlink?("d/x.rb"), File.delete("d/x.rb"), File.unlink("g/h.txt", "d/f.txt"), Dir.mkdir("m"), Dir.rmdir("m"), Dir.mkdir("m", 0700), Dir.unlink("m")]

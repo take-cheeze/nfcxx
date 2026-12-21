@@ -4433,6 +4433,10 @@ static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
     rc_fput(&roots[1], *arg);
   }
   mrbbc_setiv(&roots[0], "mesg", &roots[1]);
+  {
+    MV t = bool_value(1);
+    mrbbc_setiv(&roots[0], "unraised", &t);  /* no backtrace until it is raised (exc_unraised) */
+  }
   mrbbc_gc_leave(&frame);
 }
 
@@ -7791,6 +7795,23 @@ void mrbbc_errinfo_pop(void) {
 static int ivar_defined(const MV *self, const char *key);
 static int stat_obj_p(const MV *v);
 static int stat_read(MV *dst, const MV *recv, const char *name);
+/* An exception made by Exception.new (exception_init) has no backtrace until it is raised: it carries "unraised" = true, which
+ * raise_new clears (a raise of the object) and backtrace and backtrace_locations read (nil while it is true). An exception the
+ * runtime makes by class is a raised one and never has the ivar. */
+static int exc_unraised(const MV *exc) {
+  MV v;
+  if (tag_of(exc) != MRBBC_OBJ || !ivar_defined(exc, "unraised")) return 0;
+  mrbbc_getiv(&v, exc, "unraised");
+  return tag_of(&v) == MRBBC_TRUE;
+}
+
+static void exc_mark_raised(const MV *exc) {
+  if (tag_of(exc) == MRBBC_OBJ && ivar_defined(exc, "unraised")) {
+    MV f = bool_value(0);
+    mrbbc_setiv(exc, "unraised", &f);
+  }
+}
+
 static MV explicit_cause = MRBBC_NIL_INIT;
 static int explicit_cause_set, cause_busy;
 
@@ -7824,6 +7845,7 @@ static void raise_bt_set(const MV *exc) {
 static void raise_new(const char *cls, const char *message, const MV *exception) {
   MV cause;
   int given = explicit_cause_set;
+  if (exception != NULL) exc_mark_raised(exception);
 #if MRBBC_SOURCE_POSITIONS
   if (strcmp(cls, THROW_KIND) != 0 && strcmp(cls, "NoMemoryError") != 0) {
     raise_n = mrbbc_source_positions(raise_files, raise_lines, 64);
@@ -9258,8 +9280,8 @@ void mrbbc_splat(MV *dst, const MV *v) {
     ary_of(&out)->len = a->len;
   } else if (tag_of(&src) == MRBBC_NIL) {
     out = new_ary_value(0);
-  } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH || enumobj_value(&src)) {
-    /* a Range's or a Hash's (or a to_enum Enumerator's) to_a (a new Array): `[*0..4096]`, as vm.c's splat calls to_a */
+  } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH || enumobj_value(&src) || (is_set(&src) && id < 0)) {
+    /* a Range's or a Hash's (a Set's too: `except(*SET)`) (or a to_enum Enumerator's) to_a (a new Array): `[*0..4096]`, as vm.c's splat calls to_a */
     mrbbc_send0(&out, &src, MRBBC_M_TO_A);
   } else if (id >= 0) {
     MV r;
@@ -11654,11 +11676,12 @@ static void regex_init(const MV *obj, long argc, long kw) {
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..3)", given);
     mrbbc_raise("ArgumentError", msg);
   }
-  /* the encoding argument: "n" or "N" (what a /.../n literal passes, codegen.c), and nil, are taken; the others are not */
+  /* the encoding argument: "n" or "N" (what a /.../n literal passes, codegen.c), "u" or "U" (/.../u) and nil, are taken; the others are not */
   if (kw != 0) mrbbc_raise("NotImplementedError", "the keyword arguments of Regexp.new are not lowered yet");
   if (given == 3) {
     const MV *e = &obj[3];
     if (tag_of(e) == MRBBC_STR && str_of(e)->len == 1 && (str_of(e)->p[0] == 'n' || str_of(e)->p[0] == 'N')) flags = RX_NOENC;
+    else if (tag_of(e) == MRBBC_STR && str_of(e)->len == 1 && (str_of(e)->p[0] == 'u' || str_of(e)->p[0] == 'U')) flags = 0;  /* /.../u: UTF-8, the default */
     else if (tag_of(e) != MRBBC_NIL) mrbbc_raise("NotImplementedError", "the encoding argument of Regexp.new is not lowered yet");
   }
   if (tag_of(pat) == MRBBC_REGEXP) {
@@ -24369,6 +24392,74 @@ static void dir_each_blk(MV *dst, MV *argv, const MV *blk, const char *host) {
 void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk) { dir_each_blk(dst, argv, blk, "entries"); }
 void mrbbc_dir_glob_blk(MV *dst, MV *argv, const MV *blk) { dir_each_blk(dst, argv, blk, "glob"); }
 
+static const MStr *host_path_arg(const MV *v);
+
+/* Dir.glob(pattern, base: dir) with or without a block (the lowering passes the keyword pair): the matches of dir/pattern, each
+ * with the "dir/" prefix dropped, as an Array or yielded (nil then). Another keyword is ArgumentError; a nil base is no base. */
+void mrbbc_dir_glob_base(MV *dst, MV *argv, const MV *key, const MV *base, const MV *blk, int has_blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(key) != MRBBC_SYM || strcmp(sym_of(key), "base") != 0) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "unknown keyword: %s", tag_of(key) == MRBBC_SYM ? sym_of(key) : "?");
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (has_blk) iter_block_check(blk);
+  mrbbc_gc_enter(&frame, roots, 6);
+  rc_fput(&roots[0], has_blk ? *blk : nil_value());
+  rc_fput(&roots[1], new_ary_value(0));
+  if (tag_of(base) == MRBBC_NIL || (tag_of(base) == MRBBC_STR && str_of(base)->len == 0)) {
+    mrbbc_host_const_send(&roots[1], argv, 1, "glob");
+  } else {
+    const MStr *b = host_path_arg(base);
+    Buf prefix = BUF_INIT;
+    MV joined;
+    long plen;
+    buf_put(&prefix, b->p, (size_t)b->len);
+    if (prefix.n == 0 || prefix.p[prefix.n - 1] != '/') buf_char(&prefix, '/');
+    plen = (long)prefix.n;
+    rc_fput(&roots[2], argv[1]);
+    {
+      const MStr *pat = host_path_arg(&roots[2]);
+      buf_put(&prefix, pat->p, (size_t)pat->len);
+    }
+    joined = new_str_value(prefix.p, (long)prefix.n);
+    rc_fput(&roots[3], joined);
+    buf_release(&prefix);
+    {
+      MV gargv[2];
+      gargv[0] = argv[0];
+      gargv[1] = roots[3];
+      rc_fput(&roots[4], nil_value());
+      mrbbc_host_const_send(&roots[4], gargv, 1, "glob");
+    }
+    for (i = 0; i < ary_of(&roots[4])->len; i++) {
+      const MStr *m = str_of(&ary_of(&roots[4])->items[i]);
+      rc_fput(&roots[5], new_str_value(m->p + plen, m->len - plen));
+      mrbbc_ary_push(&roots[1], &roots[5]);
+    }
+  }
+  if (!has_blk) {
+    rc_fput(dst, roots[1]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  {
+    MV self = nil_value();
+    MV item;
+    rc_fput(&roots[2], self);
+    for (i = 0; i < ary_of(&roots[1])->len; i++) {
+      rc_fput(&roots[3], ary_of(&roots[1])->items[i]);
+      mrbbc_yield(&roots[4], &roots[0], &roots[2], 1);
+      if (mrbbc_unwinding()) break;
+    }
+    (void)item;
+  }
+  rc_fput(dst, nil_value());
+  mrbbc_gc_leave(&frame);
+}
+
 /* Hash#delete(key) { |key| }: the removed value when the key is present; otherwise the block's value for the key. */
 void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk) {
   MV roots[7];
@@ -35456,6 +35547,10 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
         mrbbc_getiv(dst, recv, "bt");
         return;
       }
+      if (exc_unraised(recv)) {  /* Exception.new, not raised yet: nil */
+        rc_fput(dst, nil_value());
+        return;
+      }
       line = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
       mark = gc_protect(&line);
       rc_fput(dst, new_ary_value(1));
@@ -35855,6 +35950,10 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       /* the stand-in of the raise's location (see location_new), as backtrace's one String */
       if (!exception_value(recv)) no_method("backtrace_locations", recv);
       arity_range(nargs, 0, 0);
+      if (exc_unraised(recv)) {
+        rc_fput(dst, nil_value());
+        return;
+      }
 #if MRBBC_SOURCE_POSITIONS
       {
         /* with source positions: a location of each "file:line" of the raise (raise_bt_set) */
@@ -36627,6 +36726,43 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
       return;
     }
     mrbbc_gc_leave(&sframe);
+  }
+  if ((which == MRBBC_B_MAX_BY || which == MRBBC_B_MIN_BY) && nargs == 1) {
+    /* min_by(n) and max_by(n) with a block: the n least (greatest) elements by block value, as sort_by's order (a
+     * Hash's pairs; max_by in descending order); a negative n is ArgumentError, nil is the plain form */
+    MV by[5];
+    MrbbcGCFrame bframe;
+    long take, len, j;
+    if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) no_method(names[which], recv);
+    if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM) {
+      mrbbc_raise("NotImplementedError", which == MRBBC_B_MAX_BY ? "max_by without a block is not lowered yet"
+                                                                   : "min_by without a block is not lowered yet");
+    }
+    if (tag_of(&args[0]) == MRBBC_NIL) {
+      blk_misc_more(dst, recv, blk, which, names[which]);
+      return;
+    }
+    if (tag_of(&args[0]) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+    take = int_of(&args[0]);
+    if (take < 0) mrbbc_raise("ArgumentError", "negative size");
+    mrbbc_gc_enter(&bframe, by, 5);
+    rc_fput(&by[0], *recv);
+    rc_fput(&by[1], *blk);
+    if (tag_of(&by[0]) == MRBBC_HASH) mrbbc_send0(&by[0], &by[0], MRBBC_M_TO_A);
+    mrbbc_ary_sort_by_blk(&by[2], &by[0], &by[1]);
+    if (!mrbbc_unwinding()) {
+      len = ary_of(&by[2])->len;
+      if (take > len) take = len;
+      rc_fput(&by[3], new_ary_value(take));
+      for (j = 0; j < take; j++) {
+        MV item = which == MRBBC_B_MAX_BY ? ary_of(&by[2])->items[len - 1 - j] : ary_of(&by[2])->items[j];
+        rc_fput(&by[4], item);
+        mrbbc_ary_push(&by[3], &by[4]);
+      }
+      rc_fput(dst, by[3]);
+    }
+    mrbbc_gc_leave(&bframe);
+    return;
   }
   if (which >= MRBBC_B_PARTITION) {
     blk_misc_more(dst, recv, blk, which, names[which]);

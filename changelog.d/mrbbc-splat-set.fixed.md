@@ -1,0 +1,1 @@
+- mrbbc: splatting a Set (`[*set]`, `f(*set)`, `hash.except(*set)`) gives its elements instead of an Array holding the Set.

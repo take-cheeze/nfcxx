@@ -1,0 +1,1 @@
+- mrbbc: `backtrace` and `backtrace_locations` of an exception made by `new` and not raised are nil, as CRuby's.
