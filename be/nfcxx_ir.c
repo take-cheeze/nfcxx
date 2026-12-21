@@ -4741,7 +4741,12 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
   }
   if (strcmp(name, "fpclassify") == 0) {
     an_expr_node_ptr xa = ir_operand(e, 6);
-    if (xa != NULL && ir_is_f16(xa->type)) { *out = ir_gap(e->type, "op fpclassify (_Float16)", 0, (int)eok_call); return 1; }
+    if (xa != NULL && ir_is_f16(xa->type)) {
+      ir_val xh = ir_rval(xa);
+      ir_note(0, eok_call, 1);
+      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_f16_fpclassify\" %s)", it, xh.s)), e->type);
+      return 1;
+    }
     if (xa != NULL && ir_is_float(xa->type) && ir_size_of(xa->type) <= 8) {
       /* libm's classification returns the FP_* values of the same <math.h> that supplied the five constants */
       ir_val x = ir_rval(xa);
@@ -4759,7 +4764,12 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
     int single = ir_size_of(a1->type) == 4;
     char *r;
     ir_note(0, eok_call, 1);
-    if (ir_is_f16(a1->type) && strcmp(name, "signbit") == 0) { *out = ir_gap(e->type, "op signbit (_Float16)", 0, (int)eok_call); return 1; }
+    if (ir_is_f16(a1->type) && strcmp(name, "signbit") == 0) {
+      ir_val xs = ir_rval(a1);
+      ir_note(0, eok_call, 1);
+      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_f16_signbit\" %s)", it, xs.s)), e->type);
+      return 1;
+    }
     if (strcmp(name, "signbit") == 0) {
       *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"%s\" %s)", it, IR_LIBM_TYPED("__signbit", single), x.s)), e->type);
       return 1;
@@ -6032,6 +6042,20 @@ static int ir_f128_wrapped(const char *sym)
     "_ZSt8to_charsPcS_DF128_",
     "_ZSt8to_charsPcS_DF128_St12chars_format",
     "_ZSt8to_charsPcS_DF128_St12chars_formati",
+    "acosf128", "acoshf128", "asinf128", "asinhf128", "atanf128", "atanhf128",
+    "cbrtf128", "ceilf128", "cosf128", "coshf128", "erfcf128", "erff128",
+    "exp2f128", "expf128", "expm1f128", "floorf128", "lgammaf128",
+    "log10f128", "log1pf128", "log2f128", "logbf128", "logf128",
+    "nearbyintf128", "rintf128", "roundf128", "sinf128", "sinhf128",
+    "sqrtf128", "tanf128", "tanhf128", "tgammaf128", "truncf128",
+    "atan2f128", "copysignf128", "fdimf128", "fmaxf128", "fminf128",
+    "fmodf128", "hypotf128", "nextafterf128", "powf128", "remainderf128",
+    "fmaf128",
+    "ilogbf128",
+    "ldexpf128", "scalbnf128", "scalblnf128",
+    "frexpf128", "modff128", "remquof128",
+    "llrintf128", "llroundf128", "lrintf128", "lroundf128",
+    "__iseqsigf128", "__issignalingf128",
   };
   size_t i;
   for (i = 0; i < sizeof tab / sizeof tab[0]; i++) if (strcmp(sym, tab[i]) == 0) return 1;

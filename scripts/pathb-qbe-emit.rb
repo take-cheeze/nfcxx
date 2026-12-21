@@ -876,6 +876,7 @@ SCALARS = {
   "unsigned_long_long" => ["int", 8, false, false],
   "float" => ["float", 4],
   "double" => ["float", 8],
+  "_Float32x" => ["float", 8],
 }
 
 def parse_type(x)

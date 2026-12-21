@@ -482,6 +482,64 @@ void *__nfcxx_f128w_nansf128(void *ret, const char *tag) { return f128_nan_wr(re
 void *__nfcxx_f128w_nansq(void *ret, const char *tag) { return f128_nan_wr(ret, tag, 1); }
 void *__nfcxx_f128w_huge_valf128(void *ret) { f128_bits_wr(ret, 0x7fff000000000000ULL, 0); return ret; }
 
+void *__nfcxx_f128w_acosf128(void *ret, const void *a) { f128_wr(ret, acosf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_acoshf128(void *ret, const void *a) { f128_wr(ret, acoshf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_asinf128(void *ret, const void *a) { f128_wr(ret, asinf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_asinhf128(void *ret, const void *a) { f128_wr(ret, asinhf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_atanf128(void *ret, const void *a) { f128_wr(ret, atanf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_atanhf128(void *ret, const void *a) { f128_wr(ret, atanhf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_cbrtf128(void *ret, const void *a) { f128_wr(ret, cbrtf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_ceilf128(void *ret, const void *a) { f128_wr(ret, ceilf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_cosf128(void *ret, const void *a) { f128_wr(ret, cosf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_coshf128(void *ret, const void *a) { f128_wr(ret, coshf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_erfcf128(void *ret, const void *a) { f128_wr(ret, erfcf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_erff128(void *ret, const void *a) { f128_wr(ret, erff128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_exp2f128(void *ret, const void *a) { f128_wr(ret, exp2f128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_expf128(void *ret, const void *a) { f128_wr(ret, expf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_expm1f128(void *ret, const void *a) { f128_wr(ret, expm1f128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_floorf128(void *ret, const void *a) { f128_wr(ret, floorf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_lgammaf128(void *ret, const void *a) { f128_wr(ret, lgammaf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_log10f128(void *ret, const void *a) { f128_wr(ret, log10f128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_log1pf128(void *ret, const void *a) { f128_wr(ret, log1pf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_log2f128(void *ret, const void *a) { f128_wr(ret, log2f128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_logbf128(void *ret, const void *a) { f128_wr(ret, logbf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_logf128(void *ret, const void *a) { f128_wr(ret, logf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_nearbyintf128(void *ret, const void *a) { f128_wr(ret, nearbyintf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_rintf128(void *ret, const void *a) { f128_wr(ret, rintf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_roundf128(void *ret, const void *a) { f128_wr(ret, roundf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_sinf128(void *ret, const void *a) { f128_wr(ret, sinf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_sinhf128(void *ret, const void *a) { f128_wr(ret, sinhf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_sqrtf128(void *ret, const void *a) { f128_wr(ret, sqrtf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_tanf128(void *ret, const void *a) { f128_wr(ret, tanf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_tanhf128(void *ret, const void *a) { f128_wr(ret, tanhf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_tgammaf128(void *ret, const void *a) { f128_wr(ret, tgammaf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_truncf128(void *ret, const void *a) { f128_wr(ret, truncf128(f128_rd(a))); return ret; }
+void *__nfcxx_f128w_atan2f128(void *ret, const void *a, const void *b) { f128_wr(ret, atan2f128(f128_rd(a), f128_rd(b))); return ret; }
+void *__nfcxx_f128w_copysignf128(void *ret, const void *a, const void *b) { f128_wr(ret, copysignf128(f128_rd(a), f128_rd(b))); return ret; }
+void *__nfcxx_f128w_fdimf128(void *ret, const void *a, const void *b) { f128_wr(ret, fdimf128(f128_rd(a), f128_rd(b))); return ret; }
+void *__nfcxx_f128w_fmaxf128(void *ret, const void *a, const void *b) { f128_wr(ret, fmaxf128(f128_rd(a), f128_rd(b))); return ret; }
+void *__nfcxx_f128w_fminf128(void *ret, const void *a, const void *b) { f128_wr(ret, fminf128(f128_rd(a), f128_rd(b))); return ret; }
+void *__nfcxx_f128w_fmodf128(void *ret, const void *a, const void *b) { f128_wr(ret, fmodf128(f128_rd(a), f128_rd(b))); return ret; }
+void *__nfcxx_f128w_hypotf128(void *ret, const void *a, const void *b) { f128_wr(ret, hypotf128(f128_rd(a), f128_rd(b))); return ret; }
+void *__nfcxx_f128w_nextafterf128(void *ret, const void *a, const void *b) { f128_wr(ret, nextafterf128(f128_rd(a), f128_rd(b))); return ret; }
+void *__nfcxx_f128w_powf128(void *ret, const void *a, const void *b) { f128_wr(ret, powf128(f128_rd(a), f128_rd(b))); return ret; }
+void *__nfcxx_f128w_remainderf128(void *ret, const void *a, const void *b) { f128_wr(ret, remainderf128(f128_rd(a), f128_rd(b))); return ret; }
+void *__nfcxx_f128w_fmaf128(void *ret, const void *a, const void *b, const void *c) { f128_wr(ret, fmaf128(f128_rd(a), f128_rd(b), f128_rd(c))); return ret; }
+int __nfcxx_f128w_ilogbf128(const void *a) { return ilogbf128(f128_rd(a)); }
+void *__nfcxx_f128w_ldexpf128(void *ret, const void *a, int b) { f128_wr(ret, ldexpf128(f128_rd(a), b)); return ret; }
+void *__nfcxx_f128w_scalbnf128(void *ret, const void *a, int b) { f128_wr(ret, scalbnf128(f128_rd(a), b)); return ret; }
+void *__nfcxx_f128w_scalblnf128(void *ret, const void *a, long b) { f128_wr(ret, scalblnf128(f128_rd(a), b)); return ret; }
+void *__nfcxx_f128w_frexpf128(void *ret, const void *a, void *e) { f128_wr(ret, frexpf128(f128_rd(a), (int*)e)); return ret; }
+void *__nfcxx_f128w_modff128(void *ret, const void *a, void *ip) { f128_wr(ret, modff128(f128_rd(a), (f128*)ip)); return ret; }
+void *__nfcxx_f128w_remquof128(void *ret, const void *a, const void *b, void *q) { f128_wr(ret, remquof128(f128_rd(a), f128_rd(b), (int*)q)); return ret; }
+long long __nfcxx_f128w_llrintf128(const void *a) { return llrintf128(f128_rd(a)); }
+long long __nfcxx_f128w_llroundf128(const void *a) { return llroundf128(f128_rd(a)); }
+long __nfcxx_f128w_lrintf128(const void *a) { return lrintf128(f128_rd(a)); }
+long __nfcxx_f128w_lroundf128(const void *a) { return lroundf128(f128_rd(a)); }
+int __nfcxx_f128w___iseqsigf128(const void *a, const void *b) { return __iseqsig(f128_rd(a), f128_rd(b)); }
+int __nfcxx_f128w___issignalingf128(const void *a) { return __issignaling(f128_rd(a)); }
+
+
 #if defined(__x86_64__)
 /* std::to_chars(char*, char*, _Float128) and its two overloads of libstdc++.so (the formatter of <format> calls them).
    x86-64 only: the aarch64 libstdc++ has no _Float128 overloads of to_chars. */
@@ -620,6 +678,8 @@ int __nfcxx_f16_lt(unsigned a, unsigned b) { return f16_to_float(a) < f16_to_flo
 int __nfcxx_f16_le(unsigned a, unsigned b) { return f16_to_float(a) <= f16_to_float(b); }
 int __nfcxx_f16_gt(unsigned a, unsigned b) { return f16_to_float(a) > f16_to_float(b); }
 int __nfcxx_f16_ge(unsigned a, unsigned b) { return f16_to_float(a) >= f16_to_float(b); }
+int __nfcxx_f16_fpclassify(unsigned h) { float f = f16_to_float(h); return __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, f); }
+int __nfcxx_f16_signbit(unsigned h) { float f = f16_to_float(h); return __builtin_signbit(f) != 0; }
 
 /* long double to binary16, rounded once from the exact value (x86-64: the 10 x87 bytes, as the other helpers of this file) */
 #if defined(__x86_64__)
