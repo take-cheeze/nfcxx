@@ -5,6 +5,23 @@ float) through Path B and QBE's csky target, against csky-elf-gcc's newlib and l
 gcc's. The toolchain is found through `CSKY_PREFIX` (default `csky-elf-`); `scripts/setup-pathb.sh` must see it, to
 write the front end's predefined macros (`lib_linux_csky`).
 
+## Obtaining the toolchain
+
+The C-SKY toolchain is T-Head's (Xuantie) `csky-elfabiv2` GCC for CK803. It is not packaged by most distributions;
+download a prebuilt binary from the community mirror
+[crosstyan/Xuantie-800-gcc-elf-newlib-prebuilt](https://github.com/crosstyan/Xuantie-800-gcc-elf-newlib-prebuilt)
+(release `v0.1.1`, asset `Xuantie-800-gcc-elf-newlib-x86_64.tar.xz`) or from T-Head's own developer portal, extract
+it and point `CSKY_PREFIX` at its `bin/csky-elf-`:
+
+```sh
+tar -xf Xuantie-800-gcc-elf-newlib-x86_64.tar.xz
+export CSKY_PREFIX=/path/to/extracted/bin/csky-elf-
+```
+
+`scripts/setup-pathb.sh` picks it up automatically once `csky-elf-g++` is on `PATH` (via `CSKY_PREFIX`), and writes
+`lib_linux_csky/predefined_macros.txt`. Without the toolchain the front end builds but the C-SKY target's predefined
+macros are missing, so `tests/csky/run.sh` cannot run.
+
 The front end is EDG's `linux_csky` target configuration (3rd/edg): ILP32, plain `char` unsigned, `wchar_t` is `long`,
 `long double` is `double`, `long long` and `double` aligned on 4.
 
