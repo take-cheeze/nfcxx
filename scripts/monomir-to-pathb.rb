@@ -13,37 +13,42 @@
 require "digest/sha2"
 
 def split_top(s)
-  res = []; depth = 0; cur = ""; instr = false; esc = false
-  s.each_char do |c|
+  res = []
+  depth = 0
+  instr = false
+  esc = false
+  start = 0
+  len = s.bytesize
+  i = 0
+  while i < len
+    b = s.getbyte(i)
     if instr
-      cur << c
       if esc
         esc = false
-      elsif c == "\\"
+      elsif b == 92 # \
         esc = true
-      elsif c == "\""
+      elsif b == 34 # "
         instr = false
       end
-      next
+    elsif b == 34 # "
+      instr = true
+    elsif b == 40 || b == 91 || b == 123 || b == 60 # ( [ { <
+      depth += 1
+    elsif b == 41 || b == 93 || b == 125 # ) ] }
+      depth -= 1
+    elsif b == 62 # >
+      depth -= 1 if i > start && s.getbyte(i - 1) != 45 # -
+    elsif b == 44 && depth == 0 # ,
+      part = s.byteslice(start, i - start)
+      part.strip!
+      res << part
+      start = i + 1
     end
-    if c == "\""
-      instr = true; cur << c
-    elsif c == "(" || c == "[" || c == "{" || c == "<"
-      depth += 1; cur << c
-    elsif c == ")" || c == "]" || c == "}"
-      depth -= 1; cur << c
-    elsif c == ">"
-      if cur.size > 0 && cur[-1] != "-"
-        depth -= 1
-      end
-      cur << c
-    elsif c == "," && depth == 0
-      res << cur.strip; cur = ""
-    else
-      cur << c
-    end
+    i += 1
   end
-  res << cur.strip unless cur.strip.empty?
+  tail = s.byteslice(start, len - start)
+  tail.strip!
+  res << tail unless tail.empty?
   res
 end
 
