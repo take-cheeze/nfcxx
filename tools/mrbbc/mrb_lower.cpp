@@ -10140,10 +10140,11 @@ std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, c
     out += static_cast<char>(v & 0xff);
     out += static_cast<char>((v >> 8) & 0xff);
   };
-  // the miss's selector: an index into mrbbc_symtab with --no-sym-names, else into mrbbc_gnames (no symtab strings needed)
-  const std::string selector = g_no_sym_names ? sym_send_arg(sh, name) : "";
+  // the miss's selector: an index into mrbbc_symtab when mrbbc_find_and_call_nb takes an int id, else into mrbbc_gnames
+  const bool sel_is_id = sym_send_fn("") == "_i";
+  const std::string selector = sel_is_id ? sym_send_arg(sh, name) : "";
   std::size_t sel_gname = 0;
-  if (!g_no_sym_names) {
+  if (!sel_is_id) {
     const std::string sel_item = symbol_data(sh, name);
     const auto sel_named = sh.guard_name_ids.emplace(sel_item, sh.guard_names.size());
     if (sel_named.second) sh.guard_names.push_back(sel_item);
@@ -10178,7 +10179,7 @@ std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, c
   std::string row;
   u16(row, static_cast<std::size_t>(meta) & 0xffff);
   u16(row, static_cast<std::size_t>(meta) >> 16);
-  u16(row, g_no_sym_names ? 0 : sel_gname);
+  u16(row, sel_is_id ? 0 : sel_gname);
   row += static_cast<char>(count);
   const std::size_t head = row.size();
   row += arms;
@@ -10186,7 +10187,7 @@ std::string guard_call(Ctx &c, Shared &sh, long meta, const std::string &name, c
   for (const auto &[at, id] : syms) key += "," + std::to_string(at) + ":" + std::to_string(id);
   const auto found = sh.guard_row_at.emplace(key, sh.guard_rows.size());
   if (found.second) {
-    if (g_no_sym_names)
+    if (sel_is_id)
       sh.guard_syms.push_back({sh.guard_rows.size() + 4, std::stoul(selector.substr(selector.find('\001') + 1))});
     for (const auto &[at, id] : syms) sh.guard_syms.push_back({sh.guard_rows.size() + head + at, id});
     sh.guard_rows += row;
@@ -27115,8 +27116,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
        << "  (let %7 long (call long &\"mrbbc_guard_meta\" %3))\n"
        << "  (let %6 bool (eq int %5 (const int -1)))\n"
        << "  (if %6 (then\n"
-       << (g_no_sym_names ? "    (let %18 int (call int &\"mrbbc_guard_selector\" %3))\n"
-                          : "    (let %18 (ptr (const char)) (call (ptr (const char)) &\"mrbbc_guard_selector_str\" %3 %17))\n")
+       << (fc_sym_ty == "int" ? "    (let %18 int (call int &\"mrbbc_guard_selector\" %3))\n"
+                              : "    (let %18 (ptr (const char)) (call (ptr (const char)) &\"mrbbc_guard_selector_str\" %3 %17))\n")
        << "    (let %19 int (call int &\"mrbbc_find_and_call_nb\" %7 %1 %2 %2 %18))\n"
        << "    (return %19)))\n"
        << "  (let %20 bool (lt.s int (const int -1) %5))\n"
