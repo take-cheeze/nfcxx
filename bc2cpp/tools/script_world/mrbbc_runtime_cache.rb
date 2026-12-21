@@ -17,9 +17,19 @@ module MrbbcRuntimeCache
   ROOT = File.expand_path('../../..', __dir__)
   RUNTIME = File.join(ROOT, 'tests/mrbbc/runtime')
 
-  # The host layer a hosted build links (mrbrt_uv.h), by MRBBC_HOST_BACKEND: libuv (the default), posix, or the path of
-  # a C file of the caller's own, which mrbrt_host_default.c completes.
-  def self.host_backend = ENV['MRBBC_HOST_BACKEND'].to_s.empty? ? 'libuv' : ENV['MRBBC_HOST_BACKEND']
+  # The host layer a hosted build links (mrbrt_uv.h), by MRBBC_HOST_BACKEND: libuv (when pkg-config finds it),
+  # posix (the fallback when libuv is absent), or the path of a C file of the caller's own, which mrbrt_host_default.c completes.
+  def self.host_backend
+    env = ENV['MRBBC_HOST_BACKEND'].to_s
+    return env unless env.empty?
+
+    @default_host_backend ||= begin
+      _, st = Open3.capture2e('pkg-config', '--exists', 'libuv')
+      st.success? ? 'libuv' : 'posix'
+    rescue SystemCallError
+      'posix'
+    end
+  end
 
   def self.host_sources
     case host_backend

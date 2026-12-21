@@ -21,6 +21,8 @@ static Libraries libraries;
 static std::set<const HIR::Crate*> bound;
 static bool binding;
 static const HIR::Crate* child_root;
+static HIR::Crate prebound_root;
+static bool prebound_sorted;
 
 // A child compiles exactly one binary. Walking the bound HIR to free its
 // heap just before exit dirties the parent's shared pages. Leave this one
@@ -52,6 +54,31 @@ void session_visit(HIR::Visitor* visitor, HIR::Crate& crate)
 {
     if (!binding || !bound.count(&crate))
         visit(visitor, crate);
+}
+
+extern void sort_impls(HIR::Crate&) asm("__real_" SORT_IMPL_SYMBOL);
+extern void session_sort_impls(HIR::Crate&) asm("__wrap_" SORT_IMPL_SYMBOL);
+void session_sort_impls(HIR::Crate& crate)
+{
+    if (!prebound_sorted || crate.m_ext_crates.size() != bound.size()) {
+        sort_impls(crate);
+        return;
+    }
+    for (const auto& ec : crate.m_ext_crates) {
+        if (!bound.count(ec.second.m_data.operator->())) {
+            sort_impls(crate);
+            return;
+        }
+    }
+    // Single-shot child: move the pre-indexed stdlib tables directly in.
+    prebound_sorted = false;
+    auto saved = std::move(crate.m_ext_crates);
+    crate.m_all_type_impls = std::move(prebound_root.m_all_type_impls);
+    crate.m_all_trait_impls = std::move(prebound_root.m_all_trait_impls);
+    crate.m_all_marker_impls = std::move(prebound_root.m_all_marker_impls);
+    crate.m_inherent_method_cache = std::move(prebound_root.m_inherent_method_cache);
+    sort_impls(crate);
+    crate.m_ext_crates = std::move(saved);
 }
 
 // GNU ld redirects calls in mrustc's existing objects. The build
@@ -110,21 +137,24 @@ static bool complete_graph(const std::string& dir)
 static void prebind(const std::string& dir)
 {
     const bool complete = complete_graph(dir);
-    static HIR::Crate root;
     for (auto& lib : libraries) {
         auto& crate = *lib.second;
         // With an incomplete graph only dependency-free core is safe.
         if (!complete && (lib.first != dir + "/libcore.rlib" || !crate.m_ext_crates.empty()))
             continue;
-        root.m_lang_items.insert(crate.m_lang_items.begin(), crate.m_lang_items.end());
-        root.m_ext_crates[crate.m_crate_name].m_path = lib.first;
-        root.m_ext_crates[crate.m_crate_name].m_data = std::move(lib.second);
+        prebound_root.m_lang_items.insert(crate.m_lang_items.begin(), crate.m_lang_items.end());
+        prebound_root.m_ext_crates[crate.m_crate_name].m_path = lib.first;
+        prebound_root.m_ext_crates[crate.m_crate_name].m_data = std::move(lib.second);
         bound.insert(&crate);
     }
     if (bound.empty())
         return;
-    bind_crate(root);
-    for (auto& dep : root.m_ext_crates)
+    bind_crate(prebound_root);
+    if (complete) {
+        sort_impls(prebound_root);
+        prebound_sorted = true;
+    }
+    for (auto& dep : prebound_root.m_ext_crates)
         libraries.at(dep.second.m_path) = std::move(dep.second.m_data);
 }
 
