@@ -32,7 +32,13 @@ qbe=${QBE:-$root/build/qbe/qbe}
 [ -x "$qbe" ] || skip "no QBE at $qbe (scripts/setup-qbe.sh)"
 command -v "${CC:-cc}" >/dev/null 2>&1 || skip "no C compiler (${CC:-cc})"
 command -v "${CXX:-c++}" >/dev/null 2>&1 || [ -x "$root/build/mrbbc/mrbbc_lower" ] || skip "no C++ compiler for mrbbc_lower (${CXX:-c++})"
-command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libuv || skip "no libuv development files (pkg-config libuv; e.g. apt install libuv1-dev pkg-config)"
+if [ -z "${MRBBC_HOST_BACKEND:-}" ]; then
+  if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libuv; then
+    export MRBBC_HOST_BACKEND=libuv
+  else
+    export MRBBC_HOST_BACKEND=posix
+  fi
+fi
 [ -f "${MRBBC_NARAKU_SRC:-$root/3rd/naraku}/Makefile" ] || [ -f "${MRBBC_NARAKU_DIR:-$root/build/mrbbc-naraku}/naraku/build/libnaraku.a" ] ||
   skip "no Naraku (git submodule update --init 3rd/naraku)"
 command -v bundle >/dev/null 2>&1 || skip "no bundler (gem install bundler, then bundle install)"

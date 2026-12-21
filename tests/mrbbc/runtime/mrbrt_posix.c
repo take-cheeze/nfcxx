@@ -13,6 +13,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#ifndef __EMSCRIPTEN__
+#include <poll.h>
+#endif
 #include <signal.h>
 #include <stdio.h> /* rename */
 #include <stdlib.h>
@@ -20,6 +23,9 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#ifndef __EMSCRIPTEN__
+#include <sys/wait.h>
+#endif
 #include <unistd.h>
 
 extern char **environ;
@@ -255,7 +261,8 @@ nomem:
 
 int mrbbc_uv_fnmatch(const char *pattern, const char *name) { return fnmatch(pattern, name, FNM_PERIOD) == 0; }
 
-/* ---- child processes: none on this host ---- */
+/* ---- child processes ---- */
+#ifdef __EMSCRIPTEN__
 int mrbbc_uv_child_run(const MrbbcUvChildOpts *opts, MrbbcUvCapture *cap, int *pid, int *status) {
   (void)opts; (void)pid; (void)status;
   cap->out = cap->err = NULL;
@@ -272,6 +279,222 @@ int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
   (void)pid; (void)nohang; (void)done_pid; (void)status;
   return 1; /* ECHILD: no child was spawned */
 }
+#else
+static int posix_wait_status(int ws) {
+  return WIFSIGNALED(ws) ? (WTERMSIG(ws) & 0x7f) : (WIFEXITED(ws) ? ((WEXITSTATUS(ws) & 0xff) << 8) : ws);
+}
+
+static int posix_set_cloexec(int fd) {
+  int fl = fcntl(fd, F_GETFD);
+  return fl < 0 ? -1 : fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
+static int posix_set_nonblock(int fd) {
+  int fl = fcntl(fd, F_GETFL);
+  return fl < 0 ? -1 : fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+static void posix_close_pair(int p[2]) {
+  if (p[0] >= 0) close(p[0]);
+  if (p[1] >= 0) close(p[1]);
+  p[0] = p[1] = -1;
+}
+
+static int posix_buf_append(char **buf, size_t *len, size_t *cap, const char *data, size_t n) {
+  if (*len + n > *cap) {
+    size_t ncap = *cap ? *cap * 2 : 4096;
+    char *nbuf;
+    while (ncap < *len + n) ncap *= 2;
+    nbuf = realloc(*buf, ncap);
+    if (nbuf == NULL) return -1;
+    *buf = nbuf;
+    *cap = ncap;
+  }
+  memcpy(*buf + *len, data, n);
+  *len += n;
+  return 0;
+}
+
+static int posix_spawn_impl(const MrbbcUvChildOpts *opts, int in_p[2], int out_p[2], int err_p[2], int *out_pid) {
+  int exec_p[2] = {-1, -1};
+  pid_t child;
+  int child_err = 0;
+  ssize_t r;
+
+  if (pipe(exec_p) != 0) return FAIL();
+  if (posix_set_cloexec(exec_p[0]) != 0 || posix_set_cloexec(exec_p[1]) != 0) {
+    int e = FAIL();
+    posix_close_pair(exec_p);
+    return e;
+  }
+
+  child = fork();
+  if (child < 0) {
+    int e = FAIL();
+    posix_close_pair(exec_p);
+    return e;
+  }
+  if (child == 0) {
+    int e;
+    close(exec_p[0]);
+    if (in_p[0] >= 0) {
+      if (in_p[0] != 0 && dup2(in_p[0], 0) < 0) goto child_fail;
+      posix_close_pair(in_p);
+    }
+    if (out_p[1] >= 0) {
+      if (out_p[1] != 1 && dup2(out_p[1], 1) < 0) goto child_fail;
+    } else if (opts->out_fd >= 0 && opts->out_fd != 1) {
+      if (dup2(opts->out_fd, 1) < 0) goto child_fail;
+    }
+    if (opts->err_mode == MRBBC_UV_TO_OUT) {
+      if (dup2(1, 2) < 0) goto child_fail;
+    } else if (err_p[1] >= 0) {
+      if (err_p[1] != 2 && dup2(err_p[1], 2) < 0) goto child_fail;
+    } else if (opts->err_fd >= 0 && opts->err_fd != 2) {
+      if (dup2(opts->err_fd, 2) < 0) goto child_fail;
+    }
+    if (out_p[0] >= 0) posix_close_pair(out_p);
+    if (err_p[0] >= 0) posix_close_pair(err_p);
+    if (opts->cwd != NULL && chdir(opts->cwd) != 0) goto child_fail;
+    if (opts->env != NULL) environ = opts->env;
+    execvp(opts->file, opts->args);
+  child_fail:
+    e = errno;
+    while (write(exec_p[1], &e, sizeof e) < 0 && errno == EINTR) {}
+    _exit(127);
+  }
+
+  close(exec_p[1]);
+  do {
+    r = read(exec_p[0], &child_err, sizeof child_err);
+  } while (r < 0 && errno == EINTR);
+  close(exec_p[0]);
+  if (r > 0) {
+    int ws;
+    while (waitpid(child, &ws, 0) < 0 && errno == EINTR) {}
+    return -child_err;
+  }
+  *out_pid = (int)child;
+  return 0;
+}
+
+int mrbbc_uv_child_run(const MrbbcUvChildOpts *opts, MrbbcUvCapture *cap, int *pid, int *status) {
+  int in_p[2] = {-1, -1}, out_p[2] = {-1, -1}, err_p[2] = {-1, -1};
+  int child = -1, err = 0, ws = 0;
+  size_t in_pos = 0, out_cap = 0, err_cap = 0;
+  size_t out_len = 0, err_len = 0;
+  char *out_buf = NULL, *err_buf = NULL;
+
+  cap->out = cap->err = NULL;
+  cap->out_len = cap->err_len = 0;
+
+  if (opts->in_mode == MRBBC_UV_FEED && pipe(in_p) != 0) { err = FAIL(); goto done; }
+  if (opts->out_mode == MRBBC_UV_CAPTURE && pipe(out_p) != 0) { err = FAIL(); goto done; }
+  if (opts->err_mode == MRBBC_UV_CAPTURE && pipe(err_p) != 0) { err = FAIL(); goto done; }
+
+  err = posix_spawn_impl(opts, in_p, out_p, err_p, &child);
+  if (in_p[0] >= 0) { close(in_p[0]); in_p[0] = -1; }
+  if (out_p[1] >= 0) { close(out_p[1]); out_p[1] = -1; }
+  if (err_p[1] >= 0) { close(err_p[1]); err_p[1] = -1; }
+  if (err != 0) goto done;
+
+  if (in_p[1] >= 0) {
+    if (opts->in_len == 0 || opts->in_data == NULL) {
+      close(in_p[1]);
+      in_p[1] = -1;
+    } else {
+      posix_set_nonblock(in_p[1]);
+    }
+  }
+  if (out_p[0] >= 0) posix_set_nonblock(out_p[0]);
+  if (err_p[0] >= 0) posix_set_nonblock(err_p[0]);
+
+  while (in_p[1] >= 0 || out_p[0] >= 0 || err_p[0] >= 0) {
+    struct pollfd pfds[3];
+    int n = 0, in_i = -1, out_i = -1, err_i = -1, pr;
+    char tmp[8192];
+    if (in_p[1] >= 0) { in_i = n; pfds[n].fd = in_p[1]; pfds[n].events = POLLOUT; pfds[n].revents = 0; n++; }
+    if (out_p[0] >= 0) { out_i = n; pfds[n].fd = out_p[0]; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+    if (err_p[0] >= 0) { err_i = n; pfds[n].fd = err_p[0]; pfds[n].events = POLLIN; pfds[n].revents = 0; n++; }
+    do {
+      pr = poll(pfds, (nfds_t)n, -1);
+    } while (pr < 0 && errno == EINTR);
+    if (pr < 0) { err = FAIL(); break; }
+
+    if (in_i >= 0 && (pfds[in_i].revents & (POLLOUT | POLLERR | POLLHUP))) {
+      ssize_t w = write(in_p[1], opts->in_data + in_pos, opts->in_len - in_pos);
+      if (w > 0) {
+        in_pos += (size_t)w;
+        if (in_pos >= opts->in_len) { close(in_p[1]); in_p[1] = -1; }
+      } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        close(in_p[1]); in_p[1] = -1; /* child closed stdin early (EPIPE, etc.) */
+      }
+    }
+    if (out_i >= 0 && (pfds[out_i].revents & (POLLIN | POLLERR | POLLHUP))) {
+      ssize_t r = read(out_p[0], tmp, sizeof tmp);
+      if (r > 0) {
+        if (posix_buf_append(&out_buf, &out_len, &out_cap, tmp, (size_t)r) != 0) { err = -ENOMEM; break; }
+      } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        close(out_p[0]); out_p[0] = -1;
+      }
+    }
+    if (err_i >= 0 && (pfds[err_i].revents & (POLLIN | POLLERR | POLLHUP))) {
+      ssize_t r = read(err_p[0], tmp, sizeof tmp);
+      if (r > 0) {
+        if (posix_buf_append(&err_buf, &err_len, &err_cap, tmp, (size_t)r) != 0) { err = -ENOMEM; break; }
+      } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        close(err_p[0]); err_p[0] = -1;
+      }
+    }
+  }
+
+  posix_close_pair(in_p);
+  posix_close_pair(out_p);
+  posix_close_pair(err_p);
+  while (waitpid(child, &ws, 0) < 0) {
+    if (errno != EINTR) { err = FAIL(); break; }
+  }
+  if (err == 0) {
+    cap->out = out_buf;
+    cap->out_len = out_len;
+    cap->err = err_buf;
+    cap->err_len = err_len;
+    out_buf = err_buf = NULL;
+    if (pid != NULL) *pid = child;
+    if (status != NULL) *status = posix_wait_status(ws);
+  }
+
+done:
+  posix_close_pair(in_p);
+  posix_close_pair(out_p);
+  posix_close_pair(err_p);
+  free(out_buf);
+  free(err_buf);
+  return err;
+}
+
+int mrbbc_uv_child_spawn(const MrbbcUvChildOpts *opts, int *pid) {
+  int none[2] = {-1, -1};
+  return posix_spawn_impl(opts, none, none, none, pid);
+}
+
+int mrbbc_uv_child_wait(int pid, int nohang, int *done_pid, int *status) {
+  int ws = 0;
+  pid_t r;
+  do {
+    r = waitpid((pid_t)pid, &ws, nohang ? WNOHANG : 0);
+  } while (r < 0 && errno == EINTR);
+  if (r < 0) return errno == ECHILD ? 1 : FAIL();
+  if (r == 0) {
+    if (done_pid != NULL) *done_pid = 0;
+    if (status != NULL) *status = 0;
+    return 0;
+  }
+  if (done_pid != NULL) *done_pid = (int)r;
+  if (status != NULL) *status = posix_wait_status(ws);
+  return 0;
+}
+#endif
 
 int mrbbc_uv_getpid(void) { return (int)getpid(); }
 
