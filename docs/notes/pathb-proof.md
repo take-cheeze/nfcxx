@@ -1,18 +1,20 @@
 # Path B proof verification (`pathb-proof`)
 
-Status: implemented on the Path B C++ route, powered by **Lean 4** (`lean/NfcxxIR`, `omega`, `bv_decide`, `decide`) with **zero Z3 / external solver dependency**.
+Status: implemented on the Path B C++ route in **Ruby**, powered by **Lean 4** (`lean/NfcxxIR`, `omega`, `bv_decide`, `decide`) with **zero Python or Z3 dependency**.
 
 Original inspiration and contract notation: **[faithandbrave/proof_cpp](https://github.com/faithandbrave/proof_cpp)** (Akira Takahashi).
 
 ## Overview
 
-`pathb-proof` lowers C++ functions to Path B mid-level IR (`be/nfcxx_ir.c`, `pathb-dump --ir --proof`), performs symbolic execution to generate verification conditions (`tools/pathb-proof/`), and discharges all verification conditions using **Lean 4** (`NfcxxIR.Proof`, `omega`, `bv_decide`, `decide`).
+`pathb-proof` lowers C++ functions to Path B mid-level IR (`be/nfcxx_ir.c`, `pathb-dump --ir --proof`), performs symbolic execution in Ruby (`tools/pathb-proof/lib/`) to generate verification conditions, and discharges all verification conditions using **Lean 4** (`NfcxxIR.Proof`, `omega`, `bv_decide`, `decide`).
+
+> Note: Lean proof checking currently invokes the external Lean 4 toolchain (`lake env lean`) rather than running self-hosted inside nfcxx. `nfcxx` does have a separate experimental LCNF-to-Path-B-IR lowerer (`tools/lean/lean_lower`), which does not execute Lean's elaborator or tactics (`omega`, `bv_decide`).
 
 ```
-C++ source ──cpfe (--ir --proof)──▶ Path B IR ──▶ [ pathb-proof (symexec) ]
+C++ source ──cpfe (--ir --proof)──▶ Path B IR ──▶ [ pathb-proof (Ruby symexec) ]
                                                         │
                                                         ▼
-                                     Lean 4 (lean/NfcxxIR + omega / bv_decide)
+                                     Lean 4 (lake env lean + NfcxxIR)
                                      ──▶ proved / counterexample
 ```
 
