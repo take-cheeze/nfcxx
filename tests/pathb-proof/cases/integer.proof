@@ -1,0 +1,13 @@
+fn midpoint_naive (lo : int) (hi : int) -> int {
+    requires { 0 <= lo && lo <= hi }
+    ensures  { result == (lo + hi) / 2 }
+}
+
+fn midpoint_safe (lo : int) (hi : int) -> int {
+    requires { 0 <= lo && lo <= hi }
+    ensures  { result == (lo + hi) / 2 }
+}
+
+fn shift_left (x : int) (n : int) -> int {
+    requires { 0 <= n && n < 32 }
+}

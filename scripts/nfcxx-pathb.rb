@@ -147,6 +147,14 @@ def borrowck_gate(lines, argv, on)
   lines << ["CHECK", "exit"]
 end
 
+def proof_gate(lines, argv, on)
+  return unless on
+  gate = argv.dup
+  gate.insert(1, "--proof-gate")
+  lines << ["RUN", *gate]
+  lines << ["CHECK", "exit"]
+end
+
 PATHB_CC = "ROOT/scripts/pathb-cc.rb".freeze
 LIBC = "ROOT/build/edg/lib/libC.a".freeze
 # --profile (docs/notes/profiler.md, "Path B"): the program's functions call the hooks (pathb-cc.rb --profile). The profiler
@@ -160,7 +168,7 @@ IR_RT = "nfcxx_ir.c".freeze
 PROF_WRAP = "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free".freeze
 CHOICES = %w[default pathb gcc].freeze
 # the environment variables the plan reads (the bash's defaults for the linker and the dialect): their values are the facts'
-PLAN_ENV = %w[NFCXX_LD NFCXX_DIALECT NFCXX_BORROWCK].freeze
+PLAN_ENV = %w[NFCXX_LD NFCXX_DIALECT NFCXX_BORROWCK NFCXX_PROOF].freeze
 # the -fsanitize= checks the bash implements (its sanitize block; docs/notes/ubsan.md)
 SANITIZE_CHECKS = %w[undefined signed-integer-overflow integer-divide-by-zero shift bounds null unreachable return
                      float-cast-overflow].freeze
@@ -659,10 +667,15 @@ class Plan
     @facts.env_value("NFCXX_BORROWCK") == "1"
   end
 
+  def proof_on?
+    @facts.env_value("NFCXX_PROOF") == "1"
+  end
+
   def pathb_cc(source, dst)
     cuda = @cuda_unit ? ["--cuda"] : []   # cuda_opts of the bash: the host copy of a .cu input is compiled with --cuda
     argv = [PATHB_CC, *@pb_flags, "-std=c++#{@std}", *@cflags, *@pb_pre, *cuda, source, "-o", dst]
     borrowck_gate(@lines, argv, borrowck_on?)
+    proof_gate(@lines, argv, proof_on?)
     @lines << ["RUN", *argv]
     @facts.status(source)
   end

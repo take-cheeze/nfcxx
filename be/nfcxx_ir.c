@@ -1319,6 +1319,76 @@ static int ir_borrow = 0;               /* NFCXX_PATHB_BORROW=1: print the (decl
 static int ir_restrict_attr = 0;       /* NFCXX_IR_RESTRICT=1 (CUDA device units): a `const T *__restrict__` parameter is marked (noalias-ro) */
 static int ir_noinline_attr = 0;       /* NFCXX_IR_NOINLINE=1: a function with __attribute__((noinline)) has a (noinline) head, which the inliner respects */
 static int ir_valist_ptr = 0;         /* NFCXX_IR_VALIST_PTR=1 (pathb-dump --target=linux_i686 or mingw64): va_list is `char *`, the pointer to the next argument (i386, Windows x64), not the System V tag */
+static int ir_proof = 0;              /* NFCXX_IR_PROOF=1 (pathb-dump --proof): proof annotations, noexcept, ref params */
+
+static a_routine_ptr *ir_proof_decls = NULL;
+static size_t ir_proof_decls_n = 0;
+static size_t ir_proof_decls_cap = 0;
+
+static int ir_proof_is_noexcept(a_routine_ptr r)
+{
+  a_type_ptr t;
+  an_exception_specification_ptr es;
+  if (r == NULL || r->type == NULL) return 0;
+  t = skip_typerefs(r->type);
+  if (t == NULL || t->kind != tk_routine || t->variant.routine.extra_info == NULL) return 0;
+  es = t->variant.routine.extra_info->exception_specification;
+  if (es == NULL || es->throw_any || es->arg_cached || es->copy_from_prototype) return 0;
+  return es->is_noexcept || es->variant.exception_specification_type_list == NULL;
+}
+
+static int ir_proof_has_annotate(an_attribute_ptr ap)
+{
+  for (; ap != NULL; ap = ap->next) {
+    if (ap->name != NULL && strcmp(ap->name, "annotate") == 0) return 1;
+  }
+  return 0;
+}
+
+static void ir_proof_emit_annotates(an_attribute_ptr ap, FILE *f, const char *prefix)
+{
+  for (; ap != NULL; ap = ap->next) {
+    an_attribute_arg_ptr aap;
+    if (ap->name == NULL || strcmp(ap->name, "annotate") != 0) continue;
+    for (aap = ap->arguments; aap != NULL; aap = aap->next) {
+      if (aap->kind == (an_attribute_arg_kind)aak_constant && aap->variant.constant != NULL &&
+          aap->variant.constant->kind == ck_string) {
+        fputs(prefix, f);
+        fputs("(annotate ", f);
+        nf_put_quoted_name(aap->variant.constant->variant.string.value);
+        fputc(')', f);
+      } else if ((aap->kind == (an_attribute_arg_kind)aak_token || aap->kind == (an_attribute_arg_kind)aak_raw_token) &&
+                 aap->variant.token != NULL && aap->variant.token[0] == '"') {
+        size_t len = strlen(aap->variant.token);
+        if (len >= 2) {
+          char *tmp = (char *)malloc(len - 1);
+          memcpy(tmp, aap->variant.token + 1, len - 2);
+          tmp[len - 2] = '\0';
+          fputs(prefix, f);
+          fputs("(annotate ", f);
+          nf_put_quoted_name(tmp);
+          fputc(')', f);
+          free(tmp);
+        }
+      }
+    }
+  }
+}
+
+static void ir_proof_record_rout(a_routine_ptr r)
+{
+  size_t i;
+  if (!ir_proof || r == NULL || r->function_def_number != NULL_function_def_number) return;
+  if (!ir_proof_has_annotate(r->source_corresp.attributes) && !ir_proof_is_noexcept(r)) return;
+  for (i = 0; i < ir_proof_decls_n; i++) {
+    if (ir_proof_decls[i] == r) return;
+  }
+  if (ir_proof_decls_n == ir_proof_decls_cap) {
+    ir_proof_decls_cap = ir_proof_decls_cap ? ir_proof_decls_cap * 2 : 32;
+    ir_proof_decls = (a_routine_ptr *)realloc(ir_proof_decls, ir_proof_decls_cap * sizeof(a_routine_ptr));
+  }
+  ir_proof_decls[ir_proof_decls_n++] = r;
+}
 static int ir_auto_zero = 0;            /* NFCXX_IR_AUTO_INIT=zero: -ftrivial-auto-var-init=zero, see ir_decl_zero */
 static int ir_scopes = 0;               /* NFCXX_IR_SCOPES=1: print only (decl $"x" val|ref) at a local's declaration and (scope-end $"x") where its
                                            scope ends (block end, return, a jump out of it), for AddressSanitizer's use after scope */
@@ -3198,6 +3268,7 @@ static ir_val ir_lval(an_expr_node_ptr e)
   if (e->kind == enk_routine) {
     /* A function designator (the operand of & outside a constant expression, for example `throw &f`): its address. */
     ir_note(2, enk_routine, 1);
+    ir_proof_record_rout(e->variant.routine.ptr);
     return ir_mk_addr(ir_fmt("&\"%s\"", ir_name_or(ir_rout_sym(e->variant.routine.ptr), "fn")), e->type, 0);
   }
   if (ir_is_memval(e->type)) return ir_rval(e);
@@ -4775,7 +4846,12 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
   }
   if (strcmp(name, "fpclassify") == 0) {
     an_expr_node_ptr xa = ir_operand(e, 6);
-    if (xa != NULL && ir_is_f16(xa->type)) { *out = ir_gap(e->type, "op fpclassify (_Float16)", 0, (int)eok_call); return 1; }
+    if (xa != NULL && ir_is_f16(xa->type)) {
+      ir_val xh = ir_rval(xa);
+      ir_note(0, eok_call, 1);
+      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_f16_fpclassify\" %s)", it, xh.s)), e->type);
+      return 1;
+    }
     if (xa != NULL && ir_is_float(xa->type) && ir_size_of(xa->type) <= 8) {
       /* libm's classification returns the FP_* values of the same <math.h> that supplied the five constants */
       ir_val x = ir_rval(xa);
@@ -4793,7 +4869,12 @@ static int ir_float_builtin(an_expr_node_ptr e, const char *name, ir_val *out)
     int single = ir_size_of(a1->type) == 4;
     char *r;
     ir_note(0, eok_call, 1);
-    if (ir_is_f16(a1->type) && strcmp(name, "signbit") == 0) { *out = ir_gap(e->type, "op signbit (_Float16)", 0, (int)eok_call); return 1; }
+    if (ir_is_f16(a1->type) && strcmp(name, "signbit") == 0) {
+      ir_val xs = ir_rval(a1);
+      ir_note(0, eok_call, 1);
+      *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"__nfcxx_f16_signbit\" %s)", it, xs.s)), e->type);
+      return 1;
+    }
     if (strcmp(name, "signbit") == 0) {
       *out = ir_mk_value(ir_let(it, ir_fmt("(call %s &\"%s\" %s)", it, IR_LIBM_TYPED("__signbit", single), x.s)), e->type);
       return 1;
@@ -6092,6 +6173,20 @@ static int ir_f128_wrapped(const char *sym)
     "_ZSt8to_charsPcS_DF128_",
     "_ZSt8to_charsPcS_DF128_St12chars_format",
     "_ZSt8to_charsPcS_DF128_St12chars_formati",
+    "acosf128", "acoshf128", "asinf128", "asinhf128", "atanf128", "atanhf128",
+    "cbrtf128", "ceilf128", "cosf128", "coshf128", "erfcf128", "erff128",
+    "exp2f128", "expf128", "expm1f128", "floorf128", "lgammaf128",
+    "log10f128", "log1pf128", "log2f128", "logbf128", "logf128",
+    "nearbyintf128", "rintf128", "roundf128", "sinf128", "sinhf128",
+    "sqrtf128", "tanf128", "tanhf128", "tgammaf128", "truncf128",
+    "atan2f128", "copysignf128", "fdimf128", "fmaxf128", "fminf128",
+    "fmodf128", "hypotf128", "nextafterf128", "powf128", "remainderf128",
+    "fmaf128",
+    "ilogbf128",
+    "ldexpf128", "scalbnf128", "scalblnf128",
+    "frexpf128", "modff128", "remquof128",
+    "llrintf128", "llroundf128", "lrintf128", "lroundf128",
+    "__iseqsigf128", "__issignalingf128",
   };
   size_t i;
   for (i = 0; i < sizeof tab / sizeof tab[0]; i++) if (strcmp(sym, tab[i]) == 0) return 1;
@@ -7815,7 +7910,7 @@ static void ir_global_init(a_variable_ptr var)
       else fprintf(nf_out, " (init (zero 0 %llu))", size);
       break;
     case initk_dynamic:
-      fputs(" (unsupported init dynamic)", nf_out);
+      fprintf(nf_out, " (init (zero 0 %llu))", size);
       break;
     default:
       fputs(" (unsupported init binding)", nf_out);
@@ -7846,6 +7941,7 @@ static void ir_global_print(a_variable_ptr var, const char *name)
     fprintf(nf_out, " (section \"%s\"%s)", var->section, (get_type_qualifiers(var->type) & TQ_CONST) ? " ro" : "");
   if (var->has_gnu_used_attribute && var->storage_class != sc_extern) fputs(" (used)", nf_out); /* kept though nothing refers to it */
 #endif
+  if (ir_proof) ir_proof_emit_annotates(var->source_corresp.attributes, nf_out, " ");
   ir_global_init(var);
   fputs(")\n", nf_out);
   ir_buf_end(&g);
@@ -9862,6 +9958,15 @@ static void ir_function(a_routine_ptr rout)
   ir_buf_write(&params, nf_out);
   fputs(")", nf_out);
   if (rout->nfcxx_unchecked) fputs("\n  (unchecked)", nf_out); /* [[nfcxx::unchecked]]: the borrow checker does not check this function */
+  if (ir_proof) {
+    int pidx = 0;
+    a_variable_ptr pvar;
+    if (ir_proof_is_noexcept(rout)) fputs("\n  (noexcept)", nf_out);
+    ir_proof_emit_annotates(rout->source_corresp.attributes, nf_out, "\n  ");
+    for (pvar = scope->variant.routine.parameters; pvar != NULL; pvar = pvar->next, pidx++) {
+      if (ir_is_ref_type(pvar->type)) fprintf(nf_out, "\n  (param-nonnull %d)", pidx);
+    }
+  }
   /* (system): the function is declared in a system header (libstdc++, libc). The borrow checker trusts a declared contract of
      such a function instead of checking its body against it (docs/notes/pathb-borrowck.md, "System functions"). */
   {
@@ -10118,6 +10223,11 @@ void nfcxx_ir_back_end(void)
     const char *vp = getenv("NFCXX_IR_VALIST_PTR");
     ir_valist_ptr = vp != NULL && strcmp(vp, "1") == 0;
   }
+  {
+    const char *pf = getenv("NFCXX_IR_PROOF");
+    ir_proof = pf != NULL && strcmp(pf, "1") == 0;
+  }
+  ir_proof_decls_n = 0;
   nf_ld_blob = 1; /* long double types print as a 16-byte array in the IR */
   ir_buf_open(&ir_out_globals);
   ir_buf_open(&ir_out_types);
@@ -10145,7 +10255,23 @@ void nfcxx_ir_back_end(void)
   for (rout = scope->routines; rout != NULL; rout = rout->next) ir_reserve_name(ir_rout_sym(rout));
   for (rout = scope->routines; rout != NULL; rout = rout->next) {
     if (rout->is_tls_init_alias && rout->function_def_number == NULL_function_def_number) ir_tls_init_alias(rout, scope);
-    else ir_function(rout);
+    else {
+      ir_proof_record_rout(rout);
+      ir_function(rout);
+    }
+  }
+  if (ir_proof && ir_proof_decls_n > 0) {
+    size_t i;
+    ir_buf_begin(&ir_out_funcs);
+    for (i = 0; i < ir_proof_decls_n; i++) {
+      a_routine_ptr r = ir_proof_decls[i];
+      fputs("\n(fn-decl ", nf_out);
+      nf_put_quoted_name(ir_rout_sym(r));
+      if (ir_proof_is_noexcept(r)) fputs(" (noexcept)", nf_out);
+      ir_proof_emit_annotates(r->source_corresp.attributes, nf_out, " ");
+      fputs(")", nf_out);
+    }
+    ir_buf_end(&ir_out_funcs);
   }
   /* The intrinsic bodies the emitted ones refer to; emitting one can queue more. */
   ir_intr_draining = 1;

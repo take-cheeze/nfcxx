@@ -121,6 +121,11 @@ if borrowck
   end
   ENV["NFCXX_BORROWCK"] = borrowck == "-fborrowck" ? "1" : "0"
 end
+proof_flag = ARGV.reverse.find { |a| a == "-fproof" || a == "-fno-proof" }
+ARGV.reject! { |a| a == "-fproof" || a == "-fno-proof" }
+if proof_flag
+  ENV["NFCXX_PROOF"] = proof_flag == "-fproof" ? "1" : "0"
+end
 require_relative "nfcxx-iseq-cache"
 ENV["RUBYOPT"] = [*ENV["RUBYOPT"].to_s.split.reject { |opt| opt.match?(%r{\A-r\S*bundler/setup\z}) || opt == NfcxxIseqCacheOpt::RUBYOPT },
                   "--disable=gems", *NfcxxIseqCacheOpt::RUBYOPT].join(" ")

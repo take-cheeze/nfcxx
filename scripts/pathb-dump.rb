@@ -54,6 +54,11 @@ while i < args.size
   when "--ir-scopes" then env["NFCXX_IR_SCOPES"] = "1"
   when "--ir-noinline" then env["NFCXX_IR_NOINLINE"] = "1"
   when "--borrow" then env["NFCXX_PATHB_BORROW"] = "1"
+  when "--proof"
+    env["NFCXX_IR_PROOF"] = "1"
+    env["NFCXX_IR_NSW"] = "1"
+    env["NFCXX_IR_LOC"] = "1"
+    env["NFCXX_IR_SCOPES"] = "1"
   when /\A--sanitize=/ then env["NFCXX_IR_SANITIZE"] = arg.delete_prefix("--sanitize=")
   when /\A--overflow=/ then env["NFCXX_IR_OVERFLOW"] = arg.delete_prefix("--overflow=")
   # --nsw: signed + - * that C++ leaves undefined on overflow are nadd, nsub, nmul (be/nfcxx_ir.c ir_nsw; the CUDA device

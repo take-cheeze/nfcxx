@@ -39,6 +39,14 @@ struct UntypedNative {
   std::vector<std::string> params;  // the parameter types of a typed row, one per argument
 };
 
+// A native module function with a C entry of its own (the host writes both): `int nfcx_modfn_<symbol>(MV *ret, MV *a1, ...)`,
+// which calls it and gives 1, or gives 0 with nothing done when an argument is not of the type it takes. ret may be the
+// register of the receiver; a raise is left pending, as a send's.
+struct ModuleNative {
+  std::string owner, method, symbol;
+  int arity = 0;
+};
+
 // The value layout of the registers: value_bytes 8 (a 64-bit tagged word, the default), 4 (a 32-bit word) or 16 (a tag
 // byte and an int64). The runtime must be built with the same MRBBC_VALUE (tests/mrbbc/runtime/mrbrt.h).
 struct LowerOptions {
@@ -51,6 +59,9 @@ struct LowerOptions {
   // (or an unproven receiver, when no typed row and only this one has the name) calls the row's nfcx_shim_<symbol> with the
   // boxed argument registers (untyped_direct_prepare); the program must link that shim. Everything else dispatches.
   std::vector<UntypedNative> untyped_natives;
+  // --module-natives=FILE: the table of module functions a send on the constant module calls directly (ModuleNative rows;
+  // nfcx_modfn_shims.h declares their entries).
+  std::vector<ModuleNative> module_natives;
   // --world-methods=FILE: the method table of the world the boot recorded (tools/world/world_methods.rb writes it from a
   // manifest). Read only to annotate the census: a "not defined by the program" refusal says whether the world defines its
   // name along its owner's chain. Nothing is lowered differently.

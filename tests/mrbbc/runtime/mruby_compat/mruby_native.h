@@ -192,6 +192,40 @@ static inline int nfcx_native_hook(int id, MV *ret, MV *argv, MV *blk, long argc
   return nfcx_native_invoke(fn, e->proc, ret, argv, blk, argc);
 }
 
+/* a native called from the lowered code itself (--module-natives' entry points), with no call frame (body reads no
+ * mrb_get_args): body's value in *ret, its raise left pending as the hook leaves one, and the arena it used let go */
+template <class F>
+static inline void nfcx_direct_native(MV *ret, F body) {
+  const long arena = mrbbc_arena_save();
+  mrb_value r = mrb_nil_value();
+#ifdef NFCX_MRUBY_CXX_EXCEPTION
+  int failed = 0, saved = nfcx_runtime_zone;
+  mrb_value exc = mrb_nil_value();
+  nfcx_runtime_zone = 0;
+  try {
+    r = body();
+  } catch (const nfcx_cxx_raise &e) {
+    exc = e.exc;
+    failed = 1;
+  } catch (...) {
+    failed = 2;
+  }
+  nfcx_runtime_zone = saved;
+  if (failed == 0) nfcx_rc_count(r);
+  mrbbc_arena_restore(arena);
+  if (failed == 1) {
+    mrb_value none = mrb_nil_value();
+    mrbbc_raise_call(&exc, 1, &none);
+  }
+  if (failed == 2) (mrbbc_raise)("RuntimeError", "a C++ exception left a native method");
+#else
+  r = body();
+  nfcx_rc_count(r);
+  mrbbc_arena_restore(arena);
+#endif
+  *ret = r;
+}
+
 static inline int nfcx_dup_alloc(MV *made, const MV *recv);  /* below, with the data objects */
 /* installed by nfcx_state_init: the hooks of the mrbbc runtime, and the state the C functions get */
 static inline void nfcx_native_install(mrb_state *M) {

@@ -351,6 +351,8 @@ class CEmit
     o << "#include \"mrbrt.h\""
     # the typed natives' C entry points (gen_typed_natives.rb --shims): the prototypes a call to one needs
     o << "#include \"nfcx_typed_shims.h\"" if text_of(forms).include?("nfcx_shim_")
+    # --module-natives' entry points, declared by the host
+    o << "#include \"nfcx_modfn_shims.h\"" if text_of(forms).include?("nfcx_modfn_")
     o << ""
     o << "/* the IR's data model and value layout: a different target or MRBBC_VALUE is a compile error */"
     o << "typedef char mrbbc_c_long_bytes[sizeof(long) == #{@long_bytes} ? 1 : -1];"
