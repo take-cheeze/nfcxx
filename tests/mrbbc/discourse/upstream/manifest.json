@@ -222,6 +222,9 @@
     "badge_posts_view_manager.rb": "622c02f1df8248751e8a8828bbf12b6bed1c1a1df16eeb2da6f10eb194e63bd3",
     "admin_dashboard/reports/layout_updater.rb": "e52cd5a02d9325093c087abdaddd3f034e0a3e25365d2bbf7547e75dfad252fb",
     "stylesheet/manager/scss_checker.rb": "55c0faa82cc338ec0416016c51310f257dfefde8f6ce58e1e34f074339f4b8ef",
-    "validators/pop3_polling_enabled_setting_validator.rb": "897a1d0a0fc6cf1952178ca6de7f9fd657a66c0e9cf39f74e5d543db994f54c5"
+    "validators/pop3_polling_enabled_setting_validator.rb": "897a1d0a0fc6cf1952178ca6de7f9fd657a66c0e9cf39f74e5d543db994f54c5",
+    "onebox/normalizer.rb": "ce4f61c65cb0644d295f2eb2ffe1d6c7fae6003fcdc4ae4575037f6812ed65cf",
+    "highlight_js.rb": "bbb2e1cae3e7ce6853f028f671dac9465b0e380cc87fa0eb9e254e8512a357b3",
+    "faker/discourse.rb": "ff43e695ebcc38e0488578836e97bb59f578595e297badad36105507cc9a07a4"
   }
 }

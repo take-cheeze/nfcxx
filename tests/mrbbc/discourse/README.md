@@ -758,3 +758,11 @@ Query and Requested bases (the real Requested uses `it`), limits and anchors. It
 that records the SQL it is given (the heredocs are compared byte for byte), the report table and registry, Theme's query chain,
 SiteSetting, I18n and the e-mail settings validator; `ref_lib/net/pop.rb` is an empty stand-in for the net-pop gem on the reference's
 load path. `mrbbc_discourse_validators.rb` leaves the POP3 validator to this test.
+
+## Batch 9
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch9.rb` compiles `onebox/normalizer.rb`, `highlight_js.rb` and `faker/discourse.rb` whole
+(three groups, 18 checks) against CRuby. `batch9_fixtures.rb` supplies HTMLEntities, Sanitize, Onebox::Helpers, the vendored-assets
+directory (a scratch directory the driver prepares with language files), the multisite and global settings, a Digest::SHA1 stand-in and
+Faker::Base; `ref_lib/faker.rb` is an empty stand-in for the faker gem on the reference's load path. The `highlight` group found the
+GC-stress bug in `host_class` (a host error was not rescued).

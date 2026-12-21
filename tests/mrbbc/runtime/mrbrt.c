@@ -25576,14 +25576,16 @@ static MClass *host_class(const char *name) {
   MClass *c = find_class(name);
   if (c == NULL) {
     MClass *root = object_cls();
+    /* Errno::X (the host's errors) is a SystemCallError. Its class is made before the new one: builtin_cls may allocate, and a
+     * collection then (GC stress) frees a class that is not registered yet */
+    MClass *sup = strncmp(name, "Errno::", 7) == 0 ? builtin_cls(BC_SYSTEM_CALL_ERROR) : root;
     char *own = alloc(strlen(name) + 1);
     strcpy(own, name);
     c = gc_alloc(GC_CLS, sizeof *c);
     /* the name is the class's own: an Errno class's comes from a caller's buffer (host_error) */
     c->name = own;
     c->own_name = 1;
-    /* Errno::X (the host's errors) is a SystemCallError */
-    c->super = strncmp(name, "Errno::", 7) == 0 ? builtin_cls(BC_SYSTEM_CALL_ERROR) : root;
+    c->super = sup;
     meth_epoch++;
     register_class(c);
   }
