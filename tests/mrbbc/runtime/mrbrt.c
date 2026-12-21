@@ -36624,6 +36624,43 @@ void mrbbc_blk_misc(MV *dst, const MV *recv, const MV *blk, const MV *args, long
     }
     mrbbc_gc_leave(&sframe);
   }
+  if ((which == MRBBC_B_MAX_BY || which == MRBBC_B_MIN_BY) && nargs == 1) {
+    /* min_by(n) and max_by(n) with a block: the n least (greatest) elements by block value, as sort_by's order (a
+     * Hash's pairs; max_by in descending order); a negative n is ArgumentError, nil is the plain form */
+    MV by[5];
+    MrbbcGCFrame bframe;
+    long take, len, j;
+    if (tag_of(recv) != MRBBC_ARY && tag_of(recv) != MRBBC_HASH) no_method(names[which], recv);
+    if (tag_of(blk) != MRBBC_BLK && tag_of(blk) != MRBBC_SYM) {
+      mrbbc_raise("NotImplementedError", which == MRBBC_B_MAX_BY ? "max_by without a block is not lowered yet"
+                                                                   : "min_by without a block is not lowered yet");
+    }
+    if (tag_of(&args[0]) == MRBBC_NIL) {
+      blk_misc_more(dst, recv, blk, which, names[which]);
+      return;
+    }
+    if (tag_of(&args[0]) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+    take = int_of(&args[0]);
+    if (take < 0) mrbbc_raise("ArgumentError", "negative size");
+    mrbbc_gc_enter(&bframe, by, 5);
+    rc_fput(&by[0], *recv);
+    rc_fput(&by[1], *blk);
+    if (tag_of(&by[0]) == MRBBC_HASH) mrbbc_send0(&by[0], &by[0], MRBBC_M_TO_A);
+    mrbbc_ary_sort_by_blk(&by[2], &by[0], &by[1]);
+    if (!mrbbc_unwinding()) {
+      len = ary_of(&by[2])->len;
+      if (take > len) take = len;
+      rc_fput(&by[3], new_ary_value(take));
+      for (j = 0; j < take; j++) {
+        MV item = which == MRBBC_B_MAX_BY ? ary_of(&by[2])->items[len - 1 - j] : ary_of(&by[2])->items[j];
+        rc_fput(&by[4], item);
+        mrbbc_ary_push(&by[3], &by[4]);
+      }
+      rc_fput(dst, by[3]);
+    }
+    mrbbc_gc_leave(&bframe);
+    return;
+  }
   if (which >= MRBBC_B_PARTITION) {
     blk_misc_more(dst, recv, blk, which, names[which]);
     return;

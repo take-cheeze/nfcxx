@@ -174,6 +174,12 @@
     "validators/email_address_validator.rb": "9caa27fc6d9ac6fc8885b7e63e9006e28f6c56958864b79b76f9ee6851a9f2cf",
     "site_settings/dependency_graph.rb": "0550791a432a2e0fb8c20919735f4a228fdc3d8b7d7795eedee9de11a01e50cb",
     "json_api_kit/api_version.rb": "27a6de1e96222682206b4f58cc3e435db92a19520491cad27aeb586386698af2",
-    "plaintext_mentions.rb": "9b4fe8abc60723124ccccefab339758c00dfa035ac11b035751bc0945b3ba964"
+    "plaintext_mentions.rb": "9b4fe8abc60723124ccccefab339758c00dfa035ac11b035751bc0945b3ba964",
+    "json_api_kit/page/limits.rb": "524def87fce59f747ba4d813d09ab74f86e6c65024e4d53dded1027adf7611af",
+    "json_api_kit/bad_parameter.rb": "9f322c4f6403520a406c108f4f52be1cfe7c8ff832a3c564d0af9efe17b48c12",
+    "validators/objects_setting_validator.rb": "0c9e22b819dd93085f5bb8f53bcbc88a186cfa20dc758f12849f595a19007fe3",
+    "second_factor/actions/confirm_email.rb": "46a59f449702e6091fbcb7e1c979d1d1f35e3c41bb75fce219a89ea53808c151",
+    "middleware/missing_avatars.rb": "709ddd595851a13e15cb735bc46516ac36f76c44f1220eb0252259a67f5ff169",
+    "disk_cache_eviction.rb": "b7bb1b431a27b82442b2a5f575067c3a5c32d569584caefb28d9c60d7d94b048"
   }
 }
