@@ -1,0 +1,13 @@
+fn sum_to (n : int) -> int {
+    requires { 0 <= n && n <= 1000 }
+    invariant { 0 <= i && i <= n }
+    invariant { s == i * (i - 1) / 2 }
+    decreases { n - i }
+    ensures   { result == n * (n - 1) / 2 }
+}
+
+fn digit_sum (n : int) -> int {
+    requires { 0 <= n }
+    decreases { n }
+    ensures   { 0 <= result && result <= n }
+}
