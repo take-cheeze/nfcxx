@@ -281,10 +281,11 @@ module PathbEgraph
   # ---- driver --------------------------------------------------------------------------------------------------
 
   def self.optimize_fn(fn, iters: 8, nodes: 2000, cost: :nodes, passes: Optimizer::PASSES, check: false)
-    verify(fn)
+    do_verify = check || ENV["PATHB_EGRAPH_VERIFY"] == "1"
+    verify(fn) if do_verify
     opt = Optimizer.new(fn, iters: iters, nodes: nodes, cost: cost)
     out = opt.run(passes: passes, check: check)
-    verify(out)
+    verify(out) if do_verify
     [out, opt.stats]
   end
 

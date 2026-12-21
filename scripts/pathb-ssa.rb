@@ -173,7 +173,11 @@ def sx(x)
   end
 end
 
-def head(x) = x.is_a?(Array) && x[0].is_a?(String) ? x[0] : nil
+def head(x)
+  return nil unless x.is_a?(Array)
+  h = x[0]
+  h.is_a?(String) ? h : nil
+end
 def reg?(x) = x.is_a?(String) && x.start_with?("%")
 def slot_key(a) = a.is_a?(Ref) && a.sigil == "$" ? "$#{a.raw}" : nil
 def scalar_type?(t) = !(AGG_HEADS.include?(head(t)) || t == "long_double" || t == "void")
