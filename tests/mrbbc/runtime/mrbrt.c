@@ -11654,11 +11654,12 @@ static void regex_init(const MV *obj, long argc, long kw) {
     snprintf(msg, sizeof msg, "wrong number of arguments (given %ld, expected 1..3)", given);
     mrbbc_raise("ArgumentError", msg);
   }
-  /* the encoding argument: "n" or "N" (what a /.../n literal passes, codegen.c), and nil, are taken; the others are not */
+  /* the encoding argument: "n" or "N" (what a /.../n literal passes, codegen.c), "u" or "U" (/.../u) and nil, are taken; the others are not */
   if (kw != 0) mrbbc_raise("NotImplementedError", "the keyword arguments of Regexp.new are not lowered yet");
   if (given == 3) {
     const MV *e = &obj[3];
     if (tag_of(e) == MRBBC_STR && str_of(e)->len == 1 && (str_of(e)->p[0] == 'n' || str_of(e)->p[0] == 'N')) flags = RX_NOENC;
+    else if (tag_of(e) == MRBBC_STR && str_of(e)->len == 1 && (str_of(e)->p[0] == 'u' || str_of(e)->p[0] == 'U')) flags = 0;  /* /.../u: UTF-8, the default */
     else if (tag_of(e) != MRBBC_NIL) mrbbc_raise("NotImplementedError", "the encoding argument of Regexp.new is not lowered yet");
   }
   if (tag_of(pat) == MRBBC_REGEXP) {
@@ -24368,6 +24369,74 @@ static void dir_each_blk(MV *dst, MV *argv, const MV *blk, const char *host) {
 
 void mrbbc_dir_foreach(MV *dst, MV *argv, const MV *blk) { dir_each_blk(dst, argv, blk, "entries"); }
 void mrbbc_dir_glob_blk(MV *dst, MV *argv, const MV *blk) { dir_each_blk(dst, argv, blk, "glob"); }
+
+static const MStr *host_path_arg(const MV *v);
+
+/* Dir.glob(pattern, base: dir) with or without a block (the lowering passes the keyword pair): the matches of dir/pattern, each
+ * with the "dir/" prefix dropped, as an Array or yielded (nil then). Another keyword is ArgumentError; a nil base is no base. */
+void mrbbc_dir_glob_base(MV *dst, MV *argv, const MV *key, const MV *base, const MV *blk, int has_blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  long i;
+  if (tag_of(key) != MRBBC_SYM || strcmp(sym_of(key), "base") != 0) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "unknown keyword: %s", tag_of(key) == MRBBC_SYM ? sym_of(key) : "?");
+    mrbbc_raise("ArgumentError", msg);
+  }
+  if (has_blk) iter_block_check(blk);
+  mrbbc_gc_enter(&frame, roots, 6);
+  rc_fput(&roots[0], has_blk ? *blk : nil_value());
+  rc_fput(&roots[1], new_ary_value(0));
+  if (tag_of(base) == MRBBC_NIL || (tag_of(base) == MRBBC_STR && str_of(base)->len == 0)) {
+    mrbbc_host_const_send(&roots[1], argv, 1, "glob");
+  } else {
+    const MStr *b = host_path_arg(base);
+    Buf prefix = BUF_INIT;
+    MV joined;
+    long plen;
+    buf_put(&prefix, b->p, (size_t)b->len);
+    if (prefix.n == 0 || prefix.p[prefix.n - 1] != '/') buf_char(&prefix, '/');
+    plen = (long)prefix.n;
+    rc_fput(&roots[2], argv[1]);
+    {
+      const MStr *pat = host_path_arg(&roots[2]);
+      buf_put(&prefix, pat->p, (size_t)pat->len);
+    }
+    joined = new_str_value(prefix.p, (long)prefix.n);
+    rc_fput(&roots[3], joined);
+    buf_release(&prefix);
+    {
+      MV gargv[2];
+      gargv[0] = argv[0];
+      gargv[1] = roots[3];
+      rc_fput(&roots[4], nil_value());
+      mrbbc_host_const_send(&roots[4], gargv, 1, "glob");
+    }
+    for (i = 0; i < ary_of(&roots[4])->len; i++) {
+      const MStr *m = str_of(&ary_of(&roots[4])->items[i]);
+      rc_fput(&roots[5], new_str_value(m->p + plen, m->len - plen));
+      mrbbc_ary_push(&roots[1], &roots[5]);
+    }
+  }
+  if (!has_blk) {
+    rc_fput(dst, roots[1]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  {
+    MV self = nil_value();
+    MV item;
+    rc_fput(&roots[2], self);
+    for (i = 0; i < ary_of(&roots[1])->len; i++) {
+      rc_fput(&roots[3], ary_of(&roots[1])->items[i]);
+      mrbbc_yield(&roots[4], &roots[0], &roots[2], 1);
+      if (mrbbc_unwinding()) break;
+    }
+    (void)item;
+  }
+  rc_fput(dst, nil_value());
+  mrbbc_gc_leave(&frame);
+}
 
 /* Hash#delete(key) { |key| }: the removed value when the key is present; otherwise the block's value for the key. */
 void mrbbc_hash_delete_blk(MV *dst, const MV *recv, const MV *key, const MV *blk) {

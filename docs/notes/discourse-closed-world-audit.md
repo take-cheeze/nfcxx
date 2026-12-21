@@ -160,6 +160,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_rt.rb` | `request_tracker/rate_limiters/stack.rb`, `plaintext_mentions.rb`, `validators/email_address_validator.rb`, `site_settings/dependency_graph.rb`, `json_api_kit/api_version.rb` (with TSort, Date, Mail and BadRequest stand-ins; the reference uses the real `tsort` and `date`) |
 | `mrbbc_discourse_misc.rb` | `json_api_kit/page/limits.rb`, `json_api_kit/bad_parameter.rb`, `validators/objects_setting_validator.rb`, `second_factor/actions/confirm_email.rb`, `middleware/missing_avatars.rb`, `disk_cache_eviction.rb` (with Discourse, I18n, schema-validator, Rails.root and FileUtils fixtures and a small JSON.parse stand-in; the reference uses the real `json`; the driver prepares a scratch directory with fixed mtimes) |
 | `mrbbc_discourse_batch3.rb` | `middleware/default_headers.rb`, `middleware/processing_request.rb`, `backup_restore/factory.rb` (with Rails config, SiteSetting and BackupRestore class stand-ins) |
+| `mrbbc_discourse_batch4.rb` | `xml_cleaner.rb`, `email/poller.rb`, `admin_dashboard/reports/resolved_report.rb`, `seed_data/admin_dashboard_sections.rb`, `json_api_kit/adapter/definition.rb`, `theme_store/directory_importer.rb` (with an in-memory dashboard table, the importer base and FileUtils stand-ins; the driver prepares a scratch directory) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -254,6 +255,11 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
   builtin-named method (`slice`, `empty?`): the call sites are already bound to the builtin, so only a static `def` of the name
   in the program (or a lowered `delegate` macro that expands to one) can make them dispatch. Not done.
 - Not run here: `json_api_kit/document/contents.rb` uses `it`, which needs a Ruby 3.4 reference (the container has 3.3).
+- Fixed: a `/.../u` regexp literal (`Regexp.new(src, flags, "u")`: UTF-8, the default) is accepted; `XmlCleaner::INVALID_CHARACTERS`
+  is one (`tests/mrbbc/lower/regexp_u_flag.rb`). `Regexp#options` of it lacks CRuby's FIXEDENCODING bit (16): not modelled.
+- Fixed: `Dir.glob(pattern, base: dir)` with and without a block (`ThemeStore::DirectoryImporter`): the matches of `dir/pattern`
+  with the `dir/` prefix dropped (the `host_fs` case of `tests/bc2cpp/mrbbc_uv.rb`). Other keywords of `Dir.glob` (`flags:`, `sort:`) are not lowered.
+- Open: `image_processing/output_file.rb` needs `Tempfile.create` and `IO.copy_stream`, which the runtime does not have.
 
 ## Build time of the dynamic-name paths
 

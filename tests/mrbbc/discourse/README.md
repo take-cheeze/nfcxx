@@ -719,3 +719,11 @@ because the Ruby reference is 3.3. The eviction group found `min_by(n)`, now in 
 `bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch3.rb` compiles `middleware/default_headers.rb`, `middleware/processing_request.rb`
 and `backup_restore/factory.rb` whole (three groups, 18 checks) against CRuby. `batch3_fixtures.rb` supplies Rails' default headers,
 SiteSetting, `Hash#except` and the BackupRestore classes the factory builds. It found the Set splat bug (`except(*SET)` kept every key).
+
+## Batch 4
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch4.rb` compiles `xml_cleaner.rb`, `email/poller.rb`,
+`admin_dashboard/reports/resolved_report.rb`, `seed_data/admin_dashboard_sections.rb`, `json_api_kit/adapter/definition.rb` and
+`theme_store/directory_importer.rb` whole (six groups, 36 checks) against CRuby. `batch4_fixtures.rb` supplies the dashboard table,
+the importer base class and FileUtils.mkdir_p / cp_r. Strings with non-ASCII text are printed as bytes (the runtime's `inspect`
+escapes them). It found the `/u` regexp and `Dir.glob(base:)` gaps.

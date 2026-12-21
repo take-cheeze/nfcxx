@@ -183,6 +183,12 @@
     "disk_cache_eviction.rb": "b7bb1b431a27b82442b2a5f575067c3a5c32d569584caefb28d9c60d7d94b048",
     "middleware/default_headers.rb": "1ee14a5a33a40376b8f22be96633a21bf0addae86c98484bf2252a314825b5d4",
     "middleware/processing_request.rb": "541129bbdddc0017c89ea2e94d699787bc17e83de19bdd16955927441e1134db",
-    "backup_restore/factory.rb": "a8d3faa135d4c40b4b09ad42be1a06da968add49d6581bb007157af8e6510d83"
+    "backup_restore/factory.rb": "a8d3faa135d4c40b4b09ad42be1a06da968add49d6581bb007157af8e6510d83",
+    "xml_cleaner.rb": "bee8273e79c12a26f109f713fad4e41f27c1a524e3b9de3c2cc60bd2729a9fde",
+    "email/poller.rb": "679a43de9572effd296bf50e55a082d29c07184f896559ba484cd63452644215",
+    "admin_dashboard/reports/resolved_report.rb": "cc5a1d644ecfa3348f2bda32a6500e9e0e03efc5182aea7dcbb7c520e8daaba9",
+    "seed_data/admin_dashboard_sections.rb": "bec95fab1aa61b3d523b1859f19b496b923545c0a39d477e6d19d77edcdf8215",
+    "json_api_kit/adapter/definition.rb": "7ee8186568425b90e6c5865f4c399bd4f6145a24a147b3a55b05d99726166d07",
+    "theme_store/directory_importer.rb": "5688483a1a6bb997e74c9663db9fc10dff1f8f32c6b9d029408fd4f8c5b5ca43"
   }
 }
