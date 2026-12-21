@@ -6,5 +6,6 @@ class Bag
 end
 def rest(*items) = items
 set = Set.new(%w[a b])
-[[*set], rest(*set), { "a" => 1, "c" => 2 }.reject { |k, _| [*set].include?(k) }.to_a, [*Bag.new], rest(*Bag.new), [*5], [*nil],
+result = [[*set], rest(*set), { "a" => 1, "c" => 2 }.reject { |k, _| [*set].include?(k) }.to_a, [*Bag.new], rest(*Bag.new), [*5], [*nil],
  [*Set.new], rest(*Set[3, 1, 2]).sort]
+result

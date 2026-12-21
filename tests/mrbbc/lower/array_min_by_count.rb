@@ -7,7 +7,7 @@ class Ranking
 end
 
 words = %w[apple fig bananas pear strawberry]
-[
+result = [
   words.min_by(2) { |w| w.size },
   words.max_by(2) { |w| w.size },
   words.min_by(0) { |w| w.size },
@@ -20,3 +20,4 @@ words = %w[apple fig bananas pear strawberry]
   Ranking.new([3, 1, 2]).min_by(2),
   words.min_by(nil) { |w| w.size },
 ]
+result
