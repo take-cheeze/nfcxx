@@ -709,7 +709,7 @@ fi
 # method is found, else the unwind flag), with no call of mrbbc_unwinding after it.
 printf 'class C\n  def size = 1\nend\ndef f(x) = x.size\n[f(C.new), f([1, 2])]\n' > "$work/nb_found.rb"
 if "$MRBC" -o "$work/nb_found.rite" "$work/nb_found.rb" > /dev/null 2>&1 &&
-  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch "$work/nb_found.rite" > "$work/nb_found.ir" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-recv-guards "$work/nb_found.rite" > "$work/nb_found.ir" &&
   awk '/^\(function / { body = ($2 ~ /^"mrb_m[0-9]+"/) }
        body && /call int &"mrbbc_find_and_call_nb4?" \(const long [0-9]+\)/ {
          m = $0; sub(/.*\(const long /, "", m); sub(/\).*/, "", m); if (int(m / 1024) % 2 == 1 && int(m / 4096) % 2 == 1) found++ }
