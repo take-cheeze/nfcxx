@@ -159,6 +159,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_site_more.rb` | `json_api_kit/request/collection.rb`, `request/individual.rb`, `request/family/other.rb`, the five `request/contract/*` and five `request/input/*` subclasses, `json_api_kit/declarations/relationship/to_one.rb`, `json_api_kit/default_sorts.rb`, `discourse_id.rb`, `discourse_lograge.rb`, `tag_localization_creator.rb`, `vendored_assets.rb`, `flag_query.rb`, `smtp_provider_overrides.rb`, `dsa/appeal_instructions.rb`, `markdown_endpoint/vary_middleware.rb`, `sidekiq/suppress_user_email_errors.rb`, `gc_stat_instrumenter.rb`, `request_tracker/rate_limiters/user.rb` (with Contract/Input/SiteSetting/Guardian/Jobs/GC fixtures) |
 | `mrbbc_discourse_rt.rb` | `request_tracker/rate_limiters/stack.rb`, `plaintext_mentions.rb`, `validators/email_address_validator.rb`, `site_settings/dependency_graph.rb`, `json_api_kit/api_version.rb` (with TSort, Date, Mail and BadRequest stand-ins; the reference uses the real `tsort` and `date`) |
 | `mrbbc_discourse_misc.rb` | `json_api_kit/page/limits.rb`, `json_api_kit/bad_parameter.rb`, `validators/objects_setting_validator.rb`, `second_factor/actions/confirm_email.rb`, `middleware/missing_avatars.rb`, `disk_cache_eviction.rb` (with Discourse, I18n, schema-validator, Rails.root and FileUtils fixtures and a small JSON.parse stand-in; the reference uses the real `json`; the driver prepares a scratch directory with fixed mtimes) |
+| `mrbbc_discourse_batch3.rb` | `middleware/default_headers.rb`, `middleware/processing_request.rb`, `backup_restore/factory.rb` (with Rails config, SiteSetting and BackupRestore class stand-ins) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -246,6 +247,13 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
   `files.min_by(evict_count) { File.mtime(f) }`): the n least or greatest by block value in `sort_by`'s order, `nil` as the plain
   form, a negative n is ArgumentError. CRuby's order of equal keys is unspecified, so the test uses distinct keys. A program's own
   `min_by(n)` is still found first (`tests/mrbbc/lower/array_min_by_count.rb`).
+- Fixed: a Set splatted (`except(*EXCLUDED_HEADERS)`, `[*set]`, `f(*set)`) gives its elements, as CRuby's splat calling `to_a`; it
+  was the array of the Set itself (`tests/mrbbc/lower/splat_set.rb`).
+- Open: `delegate :empty?, to: :records` and `delegate :slice, :merge, to: :to_h` (`json_api_kit/included.rb`,
+  `service/base/raw_params.rb`) need a `Module#delegate` that calls `define_method` with a computed name; mrbbc refuses it for a
+  builtin-named method (`slice`, `empty?`): the call sites are already bound to the builtin, so only a static `def` of the name
+  in the program (or a lowered `delegate` macro that expands to one) can make them dispatch. Not done.
+- Not run here: `json_api_kit/document/contents.rb` uses `it`, which needs a Ruby 3.4 reference (the container has 3.3).
 
 ## Build time of the dynamic-name paths
 

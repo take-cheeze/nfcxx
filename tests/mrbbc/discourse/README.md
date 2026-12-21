@@ -713,3 +713,9 @@ in three value layouts and default/stress GC (36 checks). `misc_fixtures.rb` sup
 the second-factor Base, Rails.root and FileUtils.rm_f, and a JSON.parse stand-in (CRuby loads the real json). The driver prepares a
 scratch directory per run (an avatar-less `public/`, a `cache/` of five files with fixed mtimes). Hashes are printed through `to_a`
 because the Ruby reference is 3.3. The eviction group found `min_by(n)`, now in the runtime (`tests/mrbbc/lower/array_min_by_count.rb`).
+
+## Batch 3
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch3.rb` compiles `middleware/default_headers.rb`, `middleware/processing_request.rb`
+and `backup_restore/factory.rb` whole (three groups, 18 checks) against CRuby. `batch3_fixtures.rb` supplies Rails' default headers,
+SiteSetting, `Hash#except` and the BackupRestore classes the factory builds. It found the Set splat bug (`except(*SET)` kept every key).

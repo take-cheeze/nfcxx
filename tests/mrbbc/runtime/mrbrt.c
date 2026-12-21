@@ -9258,8 +9258,8 @@ void mrbbc_splat(MV *dst, const MV *v) {
     ary_of(&out)->len = a->len;
   } else if (tag_of(&src) == MRBBC_NIL) {
     out = new_ary_value(0);
-  } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH || enumobj_value(&src)) {
-    /* a Range's or a Hash's (or a to_enum Enumerator's) to_a (a new Array): `[*0..4096]`, as vm.c's splat calls to_a */
+  } else if (tag_of(&src) == MRBBC_RANGE || tag_of(&src) == MRBBC_HASH || enumobj_value(&src) || (is_set(&src) && id < 0)) {
+    /* a Range's or a Hash's (a Set's too: `except(*SET)`) (or a to_enum Enumerator's) to_a (a new Array): `[*0..4096]`, as vm.c's splat calls to_a */
     mrbbc_send0(&out, &src, MRBBC_M_TO_A);
   } else if (id >= 0) {
     MV r;

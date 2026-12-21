@@ -180,6 +180,9 @@
     "validators/objects_setting_validator.rb": "0c9e22b819dd93085f5bb8f53bcbc88a186cfa20dc758f12849f595a19007fe3",
     "second_factor/actions/confirm_email.rb": "46a59f449702e6091fbcb7e1c979d1d1f35e3c41bb75fce219a89ea53808c151",
     "middleware/missing_avatars.rb": "709ddd595851a13e15cb735bc46516ac36f76c44f1220eb0252259a67f5ff169",
-    "disk_cache_eviction.rb": "b7bb1b431a27b82442b2a5f575067c3a5c32d569584caefb28d9c60d7d94b048"
+    "disk_cache_eviction.rb": "b7bb1b431a27b82442b2a5f575067c3a5c32d569584caefb28d9c60d7d94b048",
+    "middleware/default_headers.rb": "1ee14a5a33a40376b8f22be96633a21bf0addae86c98484bf2252a314825b5d4",
+    "middleware/processing_request.rb": "541129bbdddc0017c89ea2e94d699787bc17e83de19bdd16955927441e1134db",
+    "backup_restore/factory.rb": "a8d3faa135d4c40b4b09ad42be1a06da968add49d6581bb007157af8e6510d83"
   }
 }
