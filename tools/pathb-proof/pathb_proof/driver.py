@@ -11,7 +11,7 @@ from pathlib import Path
 
 import z3
 
-from . import spec as spec_mod
+from . import lean_kernel, spec as spec_mod
 from .ir_parse import Func, Module, demangle, parse_module
 from .symexec import Obligation, UnsupportedConstruct, Verifier
 from .target import Environment, LanguageModel, TargetInfo
@@ -122,6 +122,9 @@ def verify_module(
     check_all: bool = False,
     check_nan: bool = False,
     show_env: bool = False,
+    ir_text: str = "",
+    emit_lean: Path | None = None,
+    use_lean_kernel: bool = False,
     out_stream=None,
 ) -> int:
     out = out_stream or sys.stdout
@@ -139,6 +142,7 @@ def verify_module(
     all_trusted: set[str] = set()
     all_unverified: set[str] = set()
     all_stdlib: set[str] = set()
+    proved_func_vcs: list[tuple[Func, list[Obligation]]] = []
     any_failed = False
     checked_count = 0
 
@@ -211,6 +215,7 @@ def verify_module(
                 out.write("  → proved: no undefined behaviour, postconditions hold (bounded loop check)\n")
             else:
                 out.write("  → proved: no undefined behaviour, postconditions hold (partial correctness)\n")
+            proved_func_vcs.append((func, list(verifier.obligations)))
 
     cyc = _find_lock_cycle(all_lock_edges)
     if cyc:
@@ -227,6 +232,18 @@ def verify_module(
     if checked_count == 0 and not any_failed:
         out.write("pathb-proof: no functions with contracts (use --all to check all functions for UB)\n")
 
+    if not any_failed and (emit_lean is not None or use_lean_kernel) and proved_func_vcs:
+        lean_src, lean_n, total_n = lean_kernel.emit_lean_proofs(proved_func_vcs, module.source_name or "module")
+        if emit_lean is not None:
+            emit_lean.write_text(lean_src, encoding="utf-8")
+            out.write(f"Lean 4 proof certificate written to {emit_lean} ({lean_n}/{total_n} VCs in Lean omega/decide fragment)\n")
+        if use_lean_kernel:
+            ok, msg = lean_kernel.check_with_lean_kernel(ir_text, lean_src)
+            if not ok:
+                out.write(f"[lean-kernel] FAILED: {msg}\n")
+                return 1
+            out.write(f"Lean 4 kernel: verified {lean_n}/{total_n} VCs (NfcxxIR); {msg}\n")
+
     return 1 if any_failed else 0
 
 
@@ -241,6 +258,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--env", dest="show_env", action="store_true", help="Print target environment and language model")
     ap.add_argument("--ir-file", action="store_true", help="Input is already a Path B IR file")
     ap.add_argument("--no-contract-header", action="store_true", help="Do not auto-include lib/proof_cpp_contract.h")
+    ap.add_argument("--emit-lean", help="Write Lean 4 proof certificate to FILE")
+    ap.add_argument("--lean-kernel", action="store_true", help="Verify proved VCs and IR using nfcxx's Lean 4 kernel")
     args, extra = ap.parse_known_args(argv)
 
     src = Path(args.source)
@@ -266,6 +285,9 @@ def main(argv: list[str] | None = None) -> int:
         check_all=args.check_all,
         check_nan=args.check_nan,
         show_env=args.show_env,
+        ir_text=ir_text,
+        emit_lean=Path(args.emit_lean) if args.emit_lean else None,
+        use_lean_kernel=args.lean_kernel,
     )
 
 

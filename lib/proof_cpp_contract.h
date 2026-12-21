@@ -1,4 +1,5 @@
 // In-source contract and resource annotations for Path B proof verification (pathb-proof).
+// Modeled after https://github.com/faithandbrave/proof_cpp (`include/proof_cpp_contract.h`).
 // Expands pre/post/invariant/acquires/releases/allocates/frees/guarded_by/owns into
 // GNU/Clang-style annotate attributes preserved in Path B IR under --proof.
 #pragma once

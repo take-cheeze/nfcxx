@@ -88,5 +88,19 @@ else
   fail=$((fail + 1))
 fi
 
+# 7. Lean 4 kernel proof verification (if lake is available)
+if command -v lake >/dev/null 2>&1 || [ -x "$HOME/.elan/bin/lake" ]; then
+  export PATH="$HOME/.elan/bin:$PATH"
+  check_case "lean_kernel_in_source" 0 "Lean 4 kernel: verified 2/2 VCs" "$cases/in_source.cpp" --lean-kernel
+  check_case "lean_kernel_midpoint_safe" 0 "Lean 4 kernel: verified 5/5 VCs" "$cases/integer.cpp" --only=midpoint_safe --lean-kernel
+  if ruby "$pathbcc" --proof-gate --proof-lean-kernel "$cases/in_source.cpp" >/dev/null 2>&1; then
+    echo "pass pathb_cc_proof_lean_kernel"
+    pass=$((pass + 1))
+  else
+    echo "FAIL pathb_cc_proof_lean_kernel"
+    fail=$((fail + 1))
+  fi
+fi
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]

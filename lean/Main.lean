@@ -178,6 +178,25 @@ def main (args : List String) : IO UInt32 := do
           IO.eprintln s!"{f}: invalid: {Nfcxx.Poly.explain src tgt 0}"
           failed := true
     return if failed then 1 else 0
+  | "proof" :: files =>
+    if files.isEmpty then
+      IO.eprintln "usage: nfcxx_ir proof FILE..."
+      return 2
+    let mut failed := false
+    for f in files do
+      let src ← IO.FS.readFile f
+      match parseFile src with
+      | .error e =>
+        IO.eprintln s!"{f}: {e}"
+        failed := true
+      | .ok forms =>
+        match Nfcxx.IR.Proof.summarizeForms forms with
+        | .error e =>
+          IO.eprintln s!"{f}: {e}"
+          failed := true
+        | .ok s =>
+          IO.println s!"{f}: ok: {s.functions} functions, {s.fnDecls} fn-decls, {s.annotations} annotations, {s.noexceptFns} noexcept"
+    return if failed then 1 else 0
   | ["print", f] => do
     match ← printOne f with
     | .ok () => return 0

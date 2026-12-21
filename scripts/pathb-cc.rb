@@ -183,6 +183,7 @@ while !args.empty?
   when "--proof" then proof_on = 1
   when "--proof-all" then proof_opts << "--all"
   when "--proof-check-nan" then proof_opts << "--check-nan"
+  when "--proof-lean-kernel" then proof_opts << "--lean-kernel"
   when /\A--proof-spec=/ then proof_opts << "--spec=#{x.delete_prefix("--proof-spec=")}"
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
