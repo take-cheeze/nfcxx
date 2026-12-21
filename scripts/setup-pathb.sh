@@ -74,9 +74,9 @@ cp "$root"/be/nfcxx_be.c "$root"/be/nfcxx_be.h "$root"/be/nfcxx_be_int.h "$root"
 rm -f "$tree/src/attribute.c"   # a symlink into the EDG checkout: the patched table must be a file of its own
 sed -e 's/^  "_Clang",$/  "_Clang",\n  "sycl",/' \
     -e 's/^  { "carries_dependency", "", "c+", ak_carries_dependency },$/&\n  { "reqd_sub_group_size", "(ci)", "c+[sycl]", ak_unrecognized },/' \
-    -e 's/^  { "unused", "", "gx", ak_unused },$/&\n  { "uninitialized", "", "gx", ak_unrecognized },/' \
+    -e 's/^  { "unused", "", "gx", ak_unused },$/&\n  { "uninitialized", "", "gx", ak_unrecognized },\n  { "annotate", "(sn)", "gx", ak_unrecognized },/' \
   "$src/src/attribute.c" > "$tree/src/attribute.c"
-grep -q '"reqd_sub_group_size", "(ci)"' "$tree/src/attribute.c" && grep -q '"uninitialized", ""' "$tree/src/attribute.c" && grep -q '^  "sycl",$' "$tree/src/attribute.c" ||
+grep -q '"reqd_sub_group_size", "(ci)"' "$tree/src/attribute.c" && grep -q '"uninitialized", ""' "$tree/src/attribute.c" && grep -q '"annotate", "(sn)"' "$tree/src/attribute.c" && grep -q '^  "sycl",$' "$tree/src/attribute.c" ||
   { echo "setup-pathb: attribute table patch failed" >&2; exit 1; }
 
 # 2. Macro config. Same lowering options as linux-gcc-release, but the C back end (and its C++ sibling) off.

@@ -1,0 +1,26 @@
+fn set_to (p : int*) (v : int) -> void {
+    requires { p != nullptr }
+    modifies { p }
+    ensures  { *p == v }
+}
+
+fn fill_prefix (p : int*) (n : int) -> void {
+    requires { p != nullptr && 0 <= n }
+    modifies { p[0 .. n - 1] }
+}
+
+fn use_written -> int {
+    ensures { result == 42 }
+}
+
+fn use_untouched -> int {
+    ensures { result == 2 }
+}
+
+fn keeps_tail -> int {
+    ensures { result == 42 }
+}
+
+fn forgets_prefix -> int {
+    ensures { result == 42 }
+}

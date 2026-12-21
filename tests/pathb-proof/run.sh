@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cases="$root/tests/pathb-proof/cases"
+prover="$root/scripts/pathb-proof"
+pathbcc="$root/scripts/pathb-cc.rb"
+
+if [ ! -x "$root/build/pathb/cmake/bin/cpfe" ] || [ ! -x "$root/build/pathb-proof/.venv/bin/python" ]; then
+  echo "pathb-proof tests skipped (run scripts/setup-pathb.sh and scripts/setup-pathb-proof.sh)"
+  exit 77
+fi
+
+pass=0
+fail=0
+
+check_case() {
+  local name=$1
+  local expect_rc=$2
+  local expect_pat=$3
+  shift 3
+  local out rc
+  set +e
+  out=$("$prover" "$@" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" -ne "$expect_rc" ]; then
+    echo "FAIL $name: expected exit $expect_rc, got $rc"
+    echo "$out"
+    fail=$((fail + 1))
+    return
+  fi
+  if [ -n "$expect_pat" ] && ! echo "$out" | grep -qE "$expect_pat"; then
+    echo "FAIL $name: output missing /$expect_pat/"
+    echo "$out"
+    fail=$((fail + 1))
+    return
+  fi
+  echo "pass $name"
+  pass=$((pass + 1))
+}
+
+# 1. Integer arithmetic & C++17 vs C++20 shift
+check_case "midpoint_safe" 0 "proved" "$cases/integer.cpp" --only=midpoint_safe
+check_case "midpoint_naive" 1 "signed integer overflow" "$cases/integer.cpp" --only=midpoint_naive
+check_case "shift_cpp17" 1 "left shift of negative value" "$cases/integer.cpp" --only=shift_left --std=c++17
+check_case "shift_cpp20" 0 "proved" "$cases/integer.cpp" --only=shift_left --std=c++20
+
+# 2. Loop invariants & recursion termination (total correctness)
+check_case "loop_and_rec" 0 "total correctness" "$cases/loop_rec.cpp"
+
+# 3. Contracts & frame conditions
+check_case "frame_ok" 0 "proved" "$cases/contract_frame.cpp" --only=use_written,use_untouched,keeps_tail
+check_case "frame_forgets_prefix" 1 "postcondition" "$cases/contract_frame.cpp" --only=forgets_prefix
+
+# 4. Concurrency: mutexes, data race, deadlock cycle
+check_case "concurrency_good" 0 "proved" "$cases/concurrency.cpp" --only=good --all
+check_case "concurrency_forgot" 1 "forgotten lock release" "$cases/concurrency.cpp" --only=forgot --all
+check_case "concurrency_race" 1 "data race" "$cases/concurrency.cpp" --only=racy_read --all
+check_case "concurrency_deadlock" 1 "deadlock: the acquisition order has a cycle" "$cases/concurrency.cpp" --only=order_ab,order_ba --all
+
+# 5. Stdlib, optional, vector, invalidation, noexcept
+check_case "opt_checked" 0 "proved" "$cases/stdlib_safety.cpp" --only=opt_checked --all
+check_case "opt_unchecked" 1 "engaged this" "$cases/stdlib_safety.cpp" --only=opt_unchecked --all
+check_case "vec_checked" 0 "proved" "$cases/stdlib_safety.cpp" --only=vec_checked --all
+check_case "vec_unchecked" 1 "arg1 < size this" "$cases/stdlib_safety.cpp" --only=vec_unchecked --all
+check_case "ref_invalidation" 1 "invalidated reference" "$cases/stdlib_safety.cpp" --only=dangling_ref --all
+check_case "noexcept_escape" 1 "escapes noexcept function" "$cases/stdlib_safety.cpp" --only=safe_at_noexcept --all
+
+# 6. In-source contracts & pathb-cc.rb --proof-gate / --proof integration
+check_case "in_source" 0 "proved" "$cases/in_source.cpp"
+
+tmpobj=$(mktemp --suffix=.o)
+trap 'rm -f "$tmpobj"' EXIT
+if ruby "$pathbcc" --proof-gate "$cases/in_source.cpp" >/dev/null 2>&1; then
+  echo "pass pathb_cc_proof_gate"
+  pass=$((pass + 1))
+else
+  echo "FAIL pathb_cc_proof_gate"
+  fail=$((fail + 1))
+fi
+
+if ruby "$pathbcc" --proof "$cases/in_source.cpp" -o "$tmpobj" >/dev/null 2>&1 && [ -s "$tmpobj" ]; then
+  echo "pass pathb_cc_proof_compile"
+  pass=$((pass + 1))
+else
+  echo "FAIL pathb_cc_proof_compile"
+  fail=$((fail + 1))
+fi
+
+# 7. Lean 4 kernel proof verification (if lake is available)
+if command -v lake >/dev/null 2>&1 || [ -x "$HOME/.elan/bin/lake" ]; then
+  export PATH="$HOME/.elan/bin:$PATH"
+  check_case "lean_kernel_in_source" 0 "Lean 4 kernel: verified 2/2 VCs" "$cases/in_source.cpp" --lean-kernel
+  check_case "lean_kernel_midpoint_safe" 0 "Lean 4 kernel: verified 5/5 VCs" "$cases/integer.cpp" --only=midpoint_safe --lean-kernel
+  if ruby "$pathbcc" --proof-gate --proof-lean-kernel "$cases/in_source.cpp" >/dev/null 2>&1; then
+    echo "pass pathb_cc_proof_lean_kernel"
+    pass=$((pass + 1))
+  else
+    echo "FAIL pathb_cc_proof_lean_kernel"
+    fail=$((fail + 1))
+  fi
+fi
+
+echo "passed $pass, failed $fail"
+[ "$fail" -eq 0 ]

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+py=${PATHB_PROOF_PYTHON:-$root/build/pathb-proof/.venv/bin/python}
+if [ ! -x "$py" ]; then
+  echo "pathb-proof: Z3 venv not found at $py; run scripts/setup-pathb-proof.sh" >&2
+  exit 1
+fi
+PYTHONPATH="$root/tools/pathb-proof${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m pathb_proof.driver "$@"

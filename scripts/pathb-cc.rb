@@ -169,6 +169,10 @@ trapchk = 0
 trapimp = 0
 uchar = 0
 borrow_gate = 0   # --borrow-gate
+proof_gate = 0    # --proof-gate (check with pathb-proof and stop)
+proof_on = 0      # --proof (check with pathb-proof before compiling)
+proof_opts = []
+proof_std = "c++17"
 ld_trap = ((ENV["PATHB_LONG_DOUBLE"].to_s.empty? ? ENV["NFCXX_LONG_DOUBLE"].to_s : ENV["PATHB_LONG_DOUBLE"]) == "trap") ? 1 : 0
 keep = ENV["PATHB_KEEP"].to_s
 timeout_s = ENV["NFCXX_PATHB_TIMEOUT"].to_s.empty? ? "300" : ENV["NFCXX_PATHB_TIMEOUT"]
@@ -188,6 +192,12 @@ while !args.empty?
   case x
   when "-o" then out = args.shift.to_s
   when "--borrow-gate" then borrow_gate = 1   # the driver's -fborrowck gate: check, then stop (no object)
+  when "--proof-gate" then proof_gate = 1
+  when "--proof" then proof_on = 1
+  when "--proof-all" then proof_opts << "--all"
+  when "--proof-check-nan" then proof_opts << "--check-nan"
+  when "--proof-lean-kernel" then proof_opts << "--lean-kernel"
+  when /\A--proof-spec=/ then proof_opts << "--spec=#{x.delete_prefix("--proof-spec=")}"
   when "--safe-pointers" then safe_on = 1
   when "--asan" then asan_on = 1
   when "--profile-ir" then ir_count = "clone"
@@ -238,6 +248,7 @@ while !args.empty?
   when "-include" then opts.push("-include", args.shift.to_s)
   when /\A-[IDU]./, /\A-std=c\+\+/, "-std=c89", "-std=c99", "-std=c11", "-std=c17", "-std=c18", "-std=c23",
        "--freestanding", "--eh-runtime", "--cuda"
+    proof_std = x.delete_prefix("-std=") if x.start_with?("-std=c++")
     opts << x
   when /\A-/ then nil
   else src = x
@@ -338,20 +349,27 @@ vec_list = File.join(tmp, "#{n}.vh")
 # (the front end's environment, not ENV, which a compiled build cannot change: the front end is the one that reads it)
 vec_env = { "NFCXX_IR_VEC_HELPERS" => vec_list }
 vec_obj = nil
+if proof_gate == 1 || proof_on == 1
+  contract_hdr = File.join(ROOT, "lib", "proof_cpp_contract.h")
+  opts.push("-include", contract_hdr) if File.file?(contract_hdr)
+end
+
 if ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
-  frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *dump_opts, *opts, src, out: ir)
-  warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
-  exit frc unless frc == 0
-  if File.size?(vec_list)
-    vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : "c++")
-    if vec_why
-      warn("pathb-cc: #{src}: #{vec_why}")
-      unless keep.empty?
-        FileUtils.mkdir_p(keep)
-        FileUtils.cp([vec_list, File.join(tmp, "vh.cc")].select { |f| File.file?(f) }, keep)
+  if proof_gate == 0
+    frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *dump_opts, *opts, src, out: ir)
+    warn("pathb-cc: #{src}: the front end ran over #{timeout_s} s (--timeout) and was stopped") if frc == 124
+    exit frc unless frc == 0
+    if File.size?(vec_list)
+      vec_obj, vec_why = PathbVecHelpers.build(vec_list, tmp, csky == 1 ? "#{csky_prefix}g++" : "c++")
+      if vec_why
+        warn("pathb-cc: #{src}: #{vec_why}")
+        unless keep.empty?
+          FileUtils.mkdir_p(keep)
+          FileUtils.cp([vec_list, File.join(tmp, "vh.cc")].select { |f| File.file?(f) }, keep)
+        end
+        exit 3
       end
-      exit 3
     end
   end
 else
@@ -398,6 +416,23 @@ if borrow_gate == 1
   else
     die("pathb-cc: #{src}: borrow check: the checker failed (status #{crc})", 1)
   end
+end
+
+if proof_gate == 1 || proof_on == 1
+  pir = File.join(tmp, "#{n}.proof.ir")
+  prc = tmo_status(timeout_s, *dump_cmd, "--ir", "--proof", *dump_opts, *opts, src, out: pir)
+  die("pathb-cc: #{src}: proof check: the front end failed (status #{prc})", 1) unless prc == 0
+  spec_path = src.sub(/\.[^.]*\z/, ".proof")
+  spec_args = !proof_opts.any? { |o| o.start_with?("--spec=") } && File.file?(spec_path) ? ["--spec=#{spec_path}"] : []
+  prover_out = File.join(tmp, "proof.out")
+  prover = [File.join(ROOT, "scripts", "pathb-proof"), "--ir-file", "--std=#{proof_std}", *spec_args, *proof_opts, pir]
+  vrc = status_of(*prover, out: prover_out, err: [:child, :out])
+  report = File.file?(prover_out) ? File.read(prover_out) : ""
+  if vrc != 0
+    $stderr.write("pathb-cc: #{src}: proof check failed:\n#{report}")
+    exit vrc
+  end
+  exit 0 if proof_gate == 1
 end
 
 # -funsigned-char: the IR's plain char is renamed unsigned_char, outside the quoted names and strings
