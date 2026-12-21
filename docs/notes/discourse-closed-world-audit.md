@@ -164,6 +164,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_batch5.rb` | `json_api_kit/adapters/active_record/pagination/direction.rb` and its `ascending`/`descending`, `pagination/nulls.rb` and its `first`/`last`/`undeclared` (with an Adapter base-class stand-in; value equality, `hash` keys, the `case` factories and their ArgumentError) |
 | `mrbbc_discourse_batch6.rb` | `seed_data/admin_dashboard_reports.rb`, `admin_dashboard/reports/mounter.rb`, `email_templates_finder.rb`, `reviewable/editable_fields.rb`, `sidekiq_logster_reporter.rb` (with an in-memory report table, SiteSetting, registry, Discourse errors, Reviewable's Collection/Item, a Logster recorder, and a small Enumerable stand-in) |
 | `mrbbc_discourse_batch7.rb` | the JSON:API ActiveRecord adapter's `pagination/paginator.rb` (`Forwards`, `Backwards`), `empty_page.rb`, `around.rb`, `row.rb`, `order/position.rb`, `page/window.rb`, `page/per_owner.rb`, `page/requested/{after,before,first,around}.rb`, `query/collection.rb` (with an Order, Cursor and Window over a plain Array, the Query and Requested bases, limits and anchors: next/previous cursors forwards and backwards, a probe window, the cursor and segment errors) |
+| `mrbbc_discourse_batch8.rb` | `migration/base_dropper.rb`, `column_dropper.rb`, `table_dropper.rb` (their `<<~SQL` heredocs with `$rcr$` and interpolation, byte for byte, against a DB that records the SQL), `badge_posts_view_manager.rb`, `admin_dashboard/reports/layout_updater.rb`, `stylesheet/manager/scss_checker.rb` (against a recording relation chain), `validators/pop3_polling_enabled_setting_validator.rb` (`rescue *CONST`, `begin/rescue/else` memoized; the reference gets an empty `net/pop`) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -279,6 +280,8 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
 - Not run here: the pagination files that use `it`, `delegate` or `define_method` (`cursor.rb`, `keyset.rb`, `keyset/key.rb`,
   `order.rb`, `order/segment*.rb`, `predicate.rb`, `predicate/term.rb`, `scan.rb`, `window.rb`, `numbered_rows.rb`, `page_per_owner.rb`,
   `page/requested.rb`); the batch-7 fixtures stand in for them.
+- Note: a fixture that calls `respond_to?(:to_a)` on a builtin is refused (`respond_to? of a builtin method is not lowered yet`); the
+  batch-8 relation fixture matches with `case` on Hash and Array instead. No runtime gap was found by batch 8.
 
 ## Build time of the dynamic-name paths
 

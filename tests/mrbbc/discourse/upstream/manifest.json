@@ -215,6 +215,13 @@
     "json_api_kit/adapters/active_record/page/requested/before.rb": "7a8027e90ea7cae2bc2baa174bd21633bd278c18a4fe493b4893646075013469",
     "json_api_kit/adapters/active_record/page/requested/first.rb": "4429e6f2e0aa234b632b5ce3d61e7f209937fd6bbe1b7578360f3e7779eb0107",
     "json_api_kit/adapters/active_record/page/requested/around.rb": "333f7e082f62426c0df19e3e8e0386686f77364c148f7bb2632a304c6e3bcc5e",
-    "json_api_kit/adapters/active_record/query/collection.rb": "d4415bf3b367a3cf00c5aaa65bc9376c3a0c412505b1be179c23a9b2e27a3683"
+    "json_api_kit/adapters/active_record/query/collection.rb": "d4415bf3b367a3cf00c5aaa65bc9376c3a0c412505b1be179c23a9b2e27a3683",
+    "migration/base_dropper.rb": "c099798ca8656348fb904261227910ebcd330ae1f8a1c7acdc70efd83e1eeb21",
+    "migration/column_dropper.rb": "eff32af4e299ad471c82b3d42555af195295b116af43e09cce6f0230014c2331",
+    "migration/table_dropper.rb": "18390dd47c79754ca943830905c7e01e5456e1f3c626ae50d576ba877f1cb866",
+    "badge_posts_view_manager.rb": "622c02f1df8248751e8a8828bbf12b6bed1c1a1df16eeb2da6f10eb194e63bd3",
+    "admin_dashboard/reports/layout_updater.rb": "e52cd5a02d9325093c087abdaddd3f034e0a3e25365d2bbf7547e75dfad252fb",
+    "stylesheet/manager/scss_checker.rb": "55c0faa82cc338ec0416016c51310f257dfefde8f6ce58e1e34f074339f4b8ef",
+    "validators/pop3_polling_enabled_setting_validator.rb": "897a1d0a0fc6cf1952178ca6de7f9fd657a66c0e9cf39f74e5d543db994f54c5"
   }
 }

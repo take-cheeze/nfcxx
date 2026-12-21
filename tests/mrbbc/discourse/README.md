@@ -749,3 +749,12 @@ The sidekiq group found that an exception made by `new` and not raised had a bac
 `page/window.rb`, `page/per_owner.rb`, the four `page/requested/*`, `query/collection.rb`; five groups, 30 checks) against CRuby.
 `batch7_fixtures.rb` supplies an Order (ascending or descending, one segment), Cursor and Window over a plain Array of Integers, the
 Query and Requested bases (the real Requested uses `it`), limits and anchors. It found that `KeyError` was not a class.
+
+## Batch 8
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch8.rb` compiles `migration/base_dropper.rb`, `column_dropper.rb`,
+`table_dropper.rb`, `badge_posts_view_manager.rb`, `admin_dashboard/reports/layout_updater.rb`, `stylesheet/manager/scss_checker.rb` and
+`validators/pop3_polling_enabled_setting_validator.rb` whole (six groups, 36 checks) against CRuby. `batch8_fixtures.rb` supplies a DB
+that records the SQL it is given (the heredocs are compared byte for byte), the report table and registry, Theme's query chain,
+SiteSetting, I18n and the e-mail settings validator; `ref_lib/net/pop.rb` is an empty stand-in for the net-pop gem on the reference's
+load path. `mrbbc_discourse_validators.rb` leaves the POP3 validator to this test.
