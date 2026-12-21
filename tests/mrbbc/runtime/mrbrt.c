@@ -4433,6 +4433,10 @@ static void exception_init(const MV *obj, const MV *arg, long argc, long kw) {
     rc_fput(&roots[1], *arg);
   }
   mrbbc_setiv(&roots[0], "mesg", &roots[1]);
+  {
+    MV t = bool_value(1);
+    mrbbc_setiv(&roots[0], "unraised", &t);  /* no backtrace until it is raised (exc_unraised) */
+  }
   mrbbc_gc_leave(&frame);
 }
 
@@ -7791,6 +7795,23 @@ void mrbbc_errinfo_pop(void) {
 static int ivar_defined(const MV *self, const char *key);
 static int stat_obj_p(const MV *v);
 static int stat_read(MV *dst, const MV *recv, const char *name);
+/* An exception made by Exception.new (exception_init) has no backtrace until it is raised: it carries "unraised" = true, which
+ * raise_new clears (a raise of the object) and backtrace and backtrace_locations read (nil while it is true). An exception the
+ * runtime makes by class is a raised one and never has the ivar. */
+static int exc_unraised(const MV *exc) {
+  MV v;
+  if (tag_of(exc) != MRBBC_OBJ || !ivar_defined(exc, "unraised")) return 0;
+  mrbbc_getiv(&v, exc, "unraised");
+  return tag_of(&v) == MRBBC_TRUE;
+}
+
+static void exc_mark_raised(const MV *exc) {
+  if (tag_of(exc) == MRBBC_OBJ && ivar_defined(exc, "unraised")) {
+    MV f = bool_value(0);
+    mrbbc_setiv(exc, "unraised", &f);
+  }
+}
+
 static MV explicit_cause = MRBBC_NIL_INIT;
 static int explicit_cause_set, cause_busy;
 
@@ -7824,6 +7845,7 @@ static void raise_bt_set(const MV *exc) {
 static void raise_new(const char *cls, const char *message, const MV *exception) {
   MV cause;
   int given = explicit_cause_set;
+  if (exception != NULL) exc_mark_raised(exception);
 #if MRBBC_SOURCE_POSITIONS
   if (strcmp(cls, THROW_KIND) != 0 && strcmp(cls, "NoMemoryError") != 0) {
     raise_n = mrbbc_source_positions(raise_files, raise_lines, 64);
@@ -35521,6 +35543,10 @@ void mrbbc_core_more(MV *dst, const MV *recv, const MV *blk, const MV *args, lon
         mrbbc_getiv(dst, recv, "bt");
         return;
       }
+      if (exc_unraised(recv)) {  /* Exception.new, not raised yet: nil */
+        rc_fput(dst, nil_value());
+        return;
+      }
       line = new_str_value(mrbbc_progname, (long)strlen(mrbbc_progname));
       mark = gc_protect(&line);
       rc_fput(dst, new_ary_value(1));
@@ -35920,6 +35946,10 @@ void mrbbc_core_extra(MV *dst, const MV *recv, const MV *blk, const MV *args, lo
       /* the stand-in of the raise's location (see location_new), as backtrace's one String */
       if (!exception_value(recv)) no_method("backtrace_locations", recv);
       arity_range(nargs, 0, 0);
+      if (exc_unraised(recv)) {
+        rc_fput(dst, nil_value());
+        return;
+      }
 #if MRBBC_SOURCE_POSITIONS
       {
         /* with source positions: a location of each "file:line" of the raise (raise_bt_set) */

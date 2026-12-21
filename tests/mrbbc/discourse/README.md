@@ -733,3 +733,11 @@ escapes them). It found the `/u` regexp and `Dir.glob(base:)` gaps.
 `bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch5.rb` compiles the seven pagination `Direction` and `Nulls` files of
 `json_api_kit/adapters/active_record` whole (two groups, 12 checks) against CRuby: the `case` factories and their errors, `==`,
 `eql?` and `hash` (a Direction as a Hash key), and the SQL fragments. Only the `Adapter` base class is a fixture.
+
+## Batch 6
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch6.rb` compiles `seed_data/admin_dashboard_reports.rb`,
+`admin_dashboard/reports/mounter.rb`, `email_templates_finder.rb`, `reviewable/editable_fields.rb` and `sidekiq_logster_reporter.rb`
+whole (five groups, 30 checks) against CRuby. `batch6_fixtures.rb` supplies the report table, SiteSetting, the registry, Discourse's
+errors, Reviewable's Collection and Item, a Logster recorder and an Enumerable stand-in (the runtime has none for program classes).
+The sidekiq group found that an exception made by `new` and not raised had a backtrace.

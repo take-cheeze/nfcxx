@@ -162,6 +162,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_batch3.rb` | `middleware/default_headers.rb`, `middleware/processing_request.rb`, `backup_restore/factory.rb` (with Rails config, SiteSetting and BackupRestore class stand-ins) |
 | `mrbbc_discourse_batch4.rb` | `xml_cleaner.rb`, `email/poller.rb`, `admin_dashboard/reports/resolved_report.rb`, `seed_data/admin_dashboard_sections.rb`, `json_api_kit/adapter/definition.rb`, `theme_store/directory_importer.rb` (with an in-memory dashboard table, the importer base and FileUtils stand-ins; the driver prepares a scratch directory) |
 | `mrbbc_discourse_batch5.rb` | `json_api_kit/adapters/active_record/pagination/direction.rb` and its `ascending`/`descending`, `pagination/nulls.rb` and its `first`/`last`/`undeclared` (with an Adapter base-class stand-in; value equality, `hash` keys, the `case` factories and their ArgumentError) |
+| `mrbbc_discourse_batch6.rb` | `seed_data/admin_dashboard_reports.rb`, `admin_dashboard/reports/mounter.rb`, `email_templates_finder.rb`, `reviewable/editable_fields.rb`, `sidekiq_logster_reporter.rb` (with an in-memory report table, SiteSetting, registry, Discourse errors, Reviewable's Collection/Item, a Logster recorder, and a small Enumerable stand-in) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -264,6 +265,12 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
 - Not run here: `json_api_kit/adapters/active_record/columns.rb` and `columns/all.rb` use `it` (a Ruby 3.4 reference is needed).
   `nulls/undeclared.rb` and the `Direction` classes are refused by the census alone (they call each other) and lower in the
   family's world: a census refusal of a method another file defines is not a gap.
+- Fixed: `Exception#backtrace` and `backtrace_locations` of an exception made by `new` and not raised are `nil` (CRuby's); the
+  runtime gave the one-element stand-in Array to every exception (`SidekiqLogsterReporter` reads `ex.backtrace` of one). `new` marks
+  the object (`unraised`), a raise of it clears the mark; `set_backtrace` still wins (`tests/mrbbc/lower/exception_unraised_backtrace.rb`).
+- Note: the runtime does not give a program's class `Enumerable#map` / `count` / `first`: a world compiles mruby's `mrblib/enum.rb`
+  (a program that includes Enumerable without it gets NoMethodError). The batch-6 fixtures carry a three-method stand-in.
+- Not run here: `service/base/step.rb`, `only_if_step.rb` and `transaction_step.rb` (the step uses `it`; Ruby 3.4 reference).
 
 ## Build time of the dynamic-name paths
 

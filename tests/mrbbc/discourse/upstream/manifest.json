@@ -196,6 +196,11 @@
     "json_api_kit/adapters/active_record/pagination/nulls.rb": "a3ebc95d5f6824abfbdd785eb7fe904782d3a134391970aaf03fdd7bae8bc034",
     "json_api_kit/adapters/active_record/pagination/nulls/first.rb": "26d833eda5be9b6b702307ef5c3fe049c72e998d3140cb459e89de3600580a1d",
     "json_api_kit/adapters/active_record/pagination/nulls/last.rb": "2dd27964cc92a881dce4471a364e31b7994814aa95b6f74f6d33a4c362a56088",
-    "json_api_kit/adapters/active_record/pagination/nulls/undeclared.rb": "a834cc417955681916bf62f17c0824e61c649663b1009527b806542e78b10941"
+    "json_api_kit/adapters/active_record/pagination/nulls/undeclared.rb": "a834cc417955681916bf62f17c0824e61c649663b1009527b806542e78b10941",
+    "seed_data/admin_dashboard_reports.rb": "089d43c3837aa7c1a67ee71f6887aa56fb5c448221c60dc0e53f7b205bffb914",
+    "admin_dashboard/reports/mounter.rb": "ad4aae0c68de455651fdb6baa7668c4eabaf874497f133c839e1e56d8e0e355c",
+    "email_templates_finder.rb": "b6599f7188154717bd0ca2c5aecabc298e5ec312257ea3f4e5be74161a1602dd",
+    "reviewable/editable_fields.rb": "bb682b49fa1bce46ad2acb312fc5c83107c658384f05de8306fba7ce72389219",
+    "sidekiq_logster_reporter.rb": "423b772042ca6b9982ff57ad28a01f03d9e6f89f900d09cd752183113f475d2f"
   }
 }
