@@ -8626,8 +8626,7 @@ static const char *ir_asm_clobber(a_named_register r, int *ignore)
   *ignore = 0;
   if (r == anr_memory || r == anr_flags) { *ignore = 1; return NULL; }
   if (r >= anr_f0 && r <= anr_f15) { *ignore = 1; return NULL; }
-  if (r == anr_a || r == anr_b || r == anr_c || r == anr_d || r == anr_si || r == anr_di || (r >= anr_r8 && r <= anr_r15) ||
-      (r >= anr_csky_r0 && r <= anr_csky_r7)) /* (C-SKY's r0 to r7, named only for that target) */
+  if (r == anr_a || r == anr_b || r == anr_c || r == anr_d || r == anr_si || r == anr_di || (r >= anr_r8 && r <= anr_r15))
     return named_register_names[r];
   return NULL;
 }
