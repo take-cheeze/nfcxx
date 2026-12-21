@@ -27,3 +27,15 @@
 #if !defined(owns)
 #  define owns(...) __attribute__((annotate("owns:" #__VA_ARGS__)))
 #endif
+
+#if !defined(proof_assert)
+#  ifdef __cplusplus
+extern "C" void __proof_assert(int cond);
+extern "C" void __proof_assume(int cond);
+#  else
+void __proof_assert(int cond);
+void __proof_assume(int cond);
+#  endif
+#  define proof_assert(...) __proof_assert((int)(__VA_ARGS__))
+#  define proof_assume(...) __proof_assume((int)(__VA_ARGS__))
+#endif

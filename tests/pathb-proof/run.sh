@@ -117,5 +117,22 @@ else
   fail=$((fail + 1))
 fi
 
+# 9. Self-hosted prover unit tests (udiv/urem, int parity, arrays, BV, FP)
+if env PATH="/usr/local/bin:/usr/bin:/bin" ruby "$root/tests/pathb-proof/test_self_prover.rb" >/dev/null 2>&1; then
+  echo "pass self_prover_units"
+  pass=$((pass + 1))
+else
+  echo "FAIL self_prover_units"
+  env PATH="/usr/local/bin:/usr/bin:/bin" ruby "$root/tests/pathb-proof/test_self_prover.rb" || true
+  fail=$((fail + 1))
+fi
+
+# 10. Upstream proof_cpp features: in-body proof_assert/proof_assume & memcpy overlap
+check_case "assert_assume_ok" 0 "proved" "$cases/assert_assume.cpp" --only=assert_ok --all
+check_case "assert_assume_bad" 1 "proof_assert" "$cases/assert_assume.cpp" --only=assert_bad --all
+check_case "memcpy_disjoint" 0 "proved" "$cases/memcpy_overlap.cpp" --only=copy_disjoint --all
+check_case "memcpy_overlap" 1 "overlapping memcpy" "$cases/memcpy_overlap.cpp" --only=copy_overlap --all
+check_case "memcpy_distinct_locals" 0 "proved" "$cases/memcpy_overlap.cpp" --only=copy_distinct_locals --all
+
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ]
