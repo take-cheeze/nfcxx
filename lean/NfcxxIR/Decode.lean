@@ -247,7 +247,11 @@ def decodeParam : SExp → Except String Param
   | SExp.list [SExp.atom "sret", n, t] => do
       .ok (Param.sret (← regNum n) (← decodeTy t))
   | SExp.list [SExp.atom "param", n, nm, SExp.list [SExp.atom "byval", t]] => do
-      .ok (Param.byval (← regNum n) (← quoted nm) (← decodeTy t))
+      .ok (Param.byval (← regNum n) (← quoted nm) (← decodeTy t) none)
+  | SExp.list [SExp.atom "param", n, nm, SExp.list [SExp.atom "byval", t, s, a]] => do
+      let size ← natAtom s
+      let align ← natAtom a
+      .ok (Param.byval (← regNum n) (← quoted nm) (← decodeTy t) (some (size, align)))
   | SExp.list [SExp.atom "param", n, nm, t] => do
       .ok (Param.named (← regNum n) (← quoted nm) (← decodeTy t))
   | SExp.list [SExp.atom "ellipsis"] => .ok Param.ellipsis

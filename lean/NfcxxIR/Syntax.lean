@@ -133,7 +133,9 @@ inductive Stmt where
 inductive Param where
   | sret : Nat → Ty → Param
   | named : Nat → String → Ty → Param
-  | byval : Nat → String → Ty → Param
+  /-- `(param %N "NAME" (byval TYPE)` or, from the emitter, `(param %N "NAME" (byval TYPE SIZE ALIGN))`: the copy's size and
+  alignment when they are written. -/
+  | byval : Nat → String → Ty → Option (Nat × Nat) → Param
   | ellipsis
 
 /-- A stack slot `(slot "NAME" TYPE BYTES ALIGN)`. -/
