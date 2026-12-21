@@ -1,51 +1,69 @@
 # Path B proof verification (`pathb-proof`)
 
-Status: implemented on the Path B C++ route in **Ruby**, powered by **Lean 4** (`lean/NfcxxIR`, `omega`, `bv_decide`, `decide`) with **zero Python or Z3 dependency**.
+Status: implemented on the Path B C++ route in **Ruby** with a **self-hosted prover** by default (zero external `lean`, `lake`, `python`, or `z3` required at runtime), plus an optional **Lean 4** kernel backend (`--lean-kernel` / `--prover=lean`).
 
 Original inspiration and contract notation: **[faithandbrave/proof_cpp](https://github.com/faithandbrave/proof_cpp)** (Akira Takahashi).
 
 ## Overview
 
-`pathb-proof` lowers C++ functions to Path B mid-level IR (`be/nfcxx_ir.c`, `pathb-dump --ir --proof`), performs symbolic execution in Ruby (`tools/pathb-proof/lib/`) to generate verification conditions, and discharges all verification conditions using **Lean 4** (`NfcxxIR.Proof`, `omega`, `bv_decide`, `decide`).
+`pathb-proof` lowers C++ functions to Path B mid-level IR (`be/nfcxx_ir.c`, `pathb-dump --ir --proof`), performs symbolic execution in Ruby (`tools/pathb-proof/lib/`) to generate verification conditions, and discharges them with:
 
-> Note: Lean proof checking currently invokes the external Lean 4 toolchain (`lake env lean`) rather than running self-hosted inside nfcxx. `nfcxx` does have a separate experimental LCNF-to-Path-B-IR lowerer (`tools/lean/lean_lower`), which does not execute Lean's elaborator or tactics (`omega`, `bv_decide`).
+1. **Self-hosted prover (default, `tools/pathb-proof/lib/self_prover.rb`)** — pure Ruby, no external solver or theorem prover required.
+2. **Lean 4 kernel backend (opt-in, `--lean-kernel` / `--prover=lean`)** — invokes external `lake env lean` with `lean/NfcxxIR` (`omega`, `bv_decide`, `decide`).
 
 ```
 C++ source ──cpfe (--ir --proof)──▶ Path B IR ──▶ [ pathb-proof (Ruby symexec) ]
                                                         │
+                              ┌─────────────────────────┴──────────────────────────┐
+                              ▼ (default)                                          ▼ (--lean-kernel)
+                  self_prover.rb (pure Ruby)                       Lean 4 (lake env lean + NfcxxIR)
+                  LIA / BV bit-blast / FP SAT                      omega / bv_decide / Proof lemmas
+                              └─────────────────────────┬──────────────────────────┘
                                                         ▼
-                                     Lean 4 (lake env lean + NfcxxIR)
-                                     ──▶ proved / counterexample
+                                             proved / counterexample
 ```
 
 ## Setup
 
 ```sh
 scripts/setup-pathb.sh          # builds cpfe with annotate / --proof IR support
-scripts/setup-pathb-proof.sh    # builds Lean 4 NfcxxIR & nfcxx_ir
+scripts/setup-pathb-proof.sh    # optional: builds Lean 4 NfcxxIR & nfcxx_ir for --lean-kernel
 ```
+
+The default self-hosted backend requires no additional setup beyond `cpfe` and Ruby.
 
 ## Usage
 
 Standalone prover:
 
 ```sh
-scripts/pathb-proof foo.cpp
+scripts/pathb-proof foo.cpp                          # self-hosted (default)
 scripts/pathb-proof foo.cpp --all --std=c++20 --check-nan
-scripts/pathb-proof foo.cpp --emit-lean=foo_proof.lean
+scripts/pathb-proof foo.cpp --lean-kernel            # opt-in Lean 4 backend
+scripts/pathb-proof foo.cpp --lean-kernel --emit-lean=foo_proof.lean
 ```
 
 Path B compiler (`scripts/pathb-cc.rb`) and driver (`scripts/nfcxx.rb`):
 
 ```sh
 ruby scripts/pathb-cc.rb --proof-gate foo.cpp
+ruby scripts/pathb-cc.rb --proof-gate --proof-lean-kernel foo.cpp
 ruby scripts/pathb-cc.rb --proof foo.cpp -o foo.o
 ./nfcxx -fproof foo.cpp
 ```
 
-## How Lean 4 discharges all VCs
+## Backends
 
-- **`bv_decide` (Lean 4 built-in SAT/bitvector solver)**: signed integer overflow, shifts (`c++17` vs `c++20+`), division by zero / `INT_MIN / -1`, array `bounds`, `nonnull`, `std::optional` / `std::vector` preconditions, and **concrete counterexamples** on refutation.
+### Self-hosted prover (`tools/pathb-proof/lib/self_prover.rb`, default)
+
+- **Linear Integer Arithmetic (`LIAContext` + `solve_lia_conjunction`)**: arbitrary-precision integer interval propagation, equality substitution, Fourier-Motzkin elimination with witness reconstruction, array `store` / `arrayRangeHavoc` elimination with congruence axioms, shared `sdiv`/`srem` modeling for positive constant divisors, and triangular sum lemmas (`sum_step`, `sum_bound`, `sum_nonneg`).
+- **Fixed-width bit-vectors (`solve_bv`)**: bit-blasting (`add`/`sub`/`neg`/`mul` by constant, shifts, bitwise ops, signed/unsigned comparisons, `sext`/`zext`/`trunc`, `ite`) into a pure-Ruby DPLL SAT solver with occurrence-list BCP and concrete counterexample extraction.
+- **Abstract IEEE-754 float model (`solve_fp`)**: Tseitin encoding + DPLL SAT for `--check-nan`, `isnan`, `isinf`, `isfinite` across `fadd`/`fsub`/`fmul`/`fdiv`, producing `NaN`/`Inf`/`0.0`/`finite` counterexamples.
+- Tradeoff: zero external dependencies, but does not produce a Lean-kernel-checked certificate.
+
+### Lean 4 kernel backend (`tools/pathb-proof/lib/lean_prover.rb`, `--lean-kernel`)
+
+- **`bv_decide`**: signed integer overflow, shifts (`c++17` vs `c++20+`), division by zero / `INT_MIN / -1`, array `bounds`, `nonnull`, `std::optional` / `std::vector` preconditions, and concrete counterexamples.
 - **`omega` + `NfcxxIR.Proof` lemmas**: mathematical-integer contracts, loop invariants (`sum_step`, `sum_bound`), termination (`decreases`), and `modifies { p[lo .. hi] }` array frame conditions (`arrayRangeHavoc`).
-- **Abstract IEEE-754 float model (`bv_decide`)**: `--check-nan`, `isnan`, `isinf`, `isfinite` propagation across `fadd`/`fsub`/`fmul`/`fdiv`.
 - **`nfcxx_ir proof FILE...`**: validates Path B `--proof` IR forms (`annotate`, `noexcept`, `param-nonnull`, `fn-decl`) in Lean 4 (`lean/NfcxxIR/Proof.lean`).
+- Note: invokes the external Lean 4 toolchain (`lake env lean`). `nfcxx` also has a separate experimental LCNF-to-Path-B-IR lowerer (`tools/lean/lean_lower`), which does not execute Lean's elaborator or tactics.
