@@ -7,9 +7,13 @@ prover="$root/scripts/pathb-proof"
 pathbcc="$root/scripts/pathb-cc.rb"
 
 export PATH="$HOME/.elan/bin:$PATH"
-if [ ! -x "$root/build/pathb/cmake/bin/cpfe" ] || ! command -v lake >/dev/null 2>&1; then
-  echo "pathb-proof tests skipped (need build/pathb/cmake/bin/cpfe and Lean 4 lake)"
+if [ ! -x "$root/build/pathb/cmake/bin/cpfe" ]; then
+  echo "pathb-proof tests skipped (need build/pathb/cmake/bin/cpfe)"
   exit 77
+fi
+has_lean=0
+if command -v lake >/dev/null 2>&1; then
+  has_lean=1
 fi
 
 pass=0
@@ -89,14 +93,27 @@ else
   fail=$((fail + 1))
 fi
 
-# 7. Lean 4 kernel proof verification (default backend)
-check_case "lean_kernel_in_source" 0 "proved \(Lean 4\)" "$cases/in_source.cpp"
-check_case "lean_kernel_midpoint_safe" 0 "proved \(Lean 4\)" "$cases/integer.cpp" --only=midpoint_safe
-if ruby "$pathbcc" --proof-gate --proof-lean-kernel "$cases/in_source.cpp" >/dev/null 2>&1; then
-  echo "pass pathb_cc_proof_lean_kernel"
+# 7. Lean 4 kernel proof verification (opt-in backend)
+if [ "$has_lean" -eq 1 ]; then
+  check_case "lean_kernel_in_source" 0 "proved \(Lean 4\)" "$cases/in_source.cpp" --lean-kernel
+  check_case "lean_kernel_midpoint_safe" 0 "proved \(Lean 4\)" "$cases/integer.cpp" --only=midpoint_safe --lean-kernel
+  if ruby "$pathbcc" --proof-gate --proof-lean-kernel "$cases/in_source.cpp" >/dev/null 2>&1; then
+    echo "pass pathb_cc_proof_lean_kernel"
+    pass=$((pass + 1))
+  else
+    echo "FAIL pathb_cc_proof_lean_kernel"
+    fail=$((fail + 1))
+  fi
+else
+  echo "skip lean_kernel_* (Lean 4 lake not found)"
+fi
+
+# 8. Self-hosted prover explicitly verified with no Lean/Lake in PATH
+if env PATH="/usr/local/bin:/usr/bin:/bin" "$prover" "$cases/in_source.cpp" --self-hosted 2>&1 | grep -qE "proved \(self-hosted\)"; then
+  echo "pass self_hosted_no_lean_in_path"
   pass=$((pass + 1))
 else
-  echo "FAIL pathb_cc_proof_lean_kernel"
+  echo "FAIL self_hosted_no_lean_in_path"
   fail=$((fail + 1))
 fi
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env ruby
-# CLI driver for Path B proof verification (Ruby + Lean 4 + NfcxxIR, no Python or Z3).
+# CLI driver for Path B proof verification (Ruby; self-hosted prover or optional Lean 4).
 require "open3"
 require_relative "ir_parse"
 require_relative "lean_prover"
+require_relative "self_prover"
 require_relative "spec"
 require_relative "symexec"
 require_relative "target"
@@ -73,7 +74,7 @@ module PathbProof
     end
 
     def self.verify_module(mod, specs_map, std: "c++17", only: nil, check_all: false, check_nan: false,
-                           show_env: false, ir_text: "", emit_lean: nil, out: $stdout)
+                           show_env: false, ir_text: "", emit_lean: nil, prover: "self", out: $stdout)
       target = TargetInfo.from_layout(mod.layout)
       lang = LanguageModel.new(std: std)
       env = Environment.new(target, lang)
@@ -117,7 +118,15 @@ module PathbProof
       end
 
       func_vcs = collected.map { |func, _, _, obs, _, _| [func, obs] }
-      vc_results = func_vcs.empty? ? {} : LeanProver.solve_obligations_lean(func_vcs, ir_text: ir_text, emit_lean_path: emit_lean)
+      use_lean = (prover == "lean")
+      vc_results = if func_vcs.empty?
+                     {}
+                   elsif use_lean
+                     LeanProver.solve_obligations_lean(func_vcs, ir_text: ir_text, emit_lean_path: emit_lean)
+                   else
+                     SelfProver.solve_obligations_self(func_vcs)
+                   end
+      prover_label = use_lean ? "Lean 4" : "self-hosted"
 
       ob_cursor = 0
       collected.each do |func, file_spec, src_spec, obs, total_corr, bounded_loops|
@@ -163,11 +172,11 @@ module PathbProof
           out.puts "  → not proved"
           any_failed = true
         elsif total_corr
-          out.puts "  → proved (Lean 4): no undefined behaviour, always terminates, postconditions hold (total correctness)"
+          out.puts "  → proved (#{prover_label}): no undefined behaviour, always terminates, postconditions hold (total correctness)"
         elsif bounded_loops > 0
-          out.puts "  → proved (Lean 4): no undefined behaviour, postconditions hold (bounded loop check)"
+          out.puts "  → proved (#{prover_label}): no undefined behaviour, postconditions hold (bounded loop check)"
         else
-          out.puts "  → proved (Lean 4): no undefined behaviour, postconditions hold (partial correctness)"
+          out.puts "  → proved (#{prover_label}): no undefined behaviour, postconditions hold (partial correctness)"
         end
       end
 
@@ -196,6 +205,7 @@ module PathbProof
       ir_file = false
       no_contract_header = false
       emit_lean = nil
+      prover = "self"
       source = nil
       extra = []
 
@@ -208,7 +218,10 @@ module PathbProof
         when "--env" then show_env = true
         when "--ir-file" then ir_file = true
         when "--no-contract-header" then no_contract_header = true
-        when "--lean-kernel" then nil # default
+        when "--lean-kernel" then prover = "lean"
+        when "--self-hosted", "--no-lean" then prover = "self"
+        when /\A--prover=(.+)\z/ then prover = Regexp.last_match(1)
+        when "--prover" then i += 1; prover = argv[i]
         when /\A--std=(.+)\z/ then std = Regexp.last_match(1)
         when "--std" then i += 1; std = argv[i]
         when /\A--spec=(.+)\z/ then spec_opt = Regexp.last_match(1)
@@ -229,7 +242,7 @@ module PathbProof
       end
 
       unless source
-        warn "usage: pathb-proof SOURCE [--std=c++17] [--spec=FILE] [--only=F1,F2] [--all] [--check-nan] [--env] [--ir-file] [--emit-lean=FILE]"
+        warn "usage: pathb-proof SOURCE [--std=c++17] [--spec=FILE] [--only=F1,F2] [--all] [--check-nan] [--env] [--ir-file] [--prover=self|lean] [--self-hosted] [--lean-kernel] [--emit-lean=FILE]"
         return 2
       end
 
@@ -251,7 +264,8 @@ module PathbProof
         check_nan: check_nan,
         show_env: show_env,
         ir_text: ir_text,
-        emit_lean: emit_lean
+        emit_lean: emit_lean,
+        prover: prover
       )
     end
   end
