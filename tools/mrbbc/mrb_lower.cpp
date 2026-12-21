@@ -2482,7 +2482,7 @@ bool def_row_fits(const DefRow &r) {
 std::string def_table(Shared &sh, const std::vector<DefRow> &rows) {
   const std::size_t start = sh.def_names.size();
   for (const DefRow &r : rows) {
-    if (g_strip_symtab) {
+    if (g_no_sym_names) {
       sym_id_register(sh, r.name);
       sh.def_names.push_back(r.name);
     } else {
@@ -3024,7 +3024,7 @@ void def_rom_fold(Shared &sh) {
     for (const std::string &name : v.names) {
       if (calls[{v.irep, name}] != 1) continue;
       std::string item;
-      if (g_strip_symtab) {
+      if (g_no_sym_names) {
         item = name;
       } else {
         const auto sym = sh.symbols.find(name);
