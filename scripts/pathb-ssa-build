@@ -304,7 +304,7 @@ CSKY_HELPERS = {
 
 # The assembly lines of the helper NAME for TARGET: the x86-64 text of ASM_HELPERS, or the arm64 one (ELF, or Apple's form).
 def asm_helper(name, target)
-  if target == "csky"
+  if target.start_with?("csky")
     # QBE's csky back end writes these two in the calling function itself, whose frame they read
     return [] if name == "retaddr" || name == "frameaddr"
 
@@ -738,7 +738,7 @@ while args.first&.start_with?("-") && args.first != "-"
   when "--pic" then pic = true
   when "--no-pie" then no_pie = true   # -fno-PIE: a function address is the symbol, not a cell
   when "--trap-checks" then trap_checks = true   # a failed check is the trap instruction, not a call of abort (no libc)
-  when /\A--target=(i386|i386_regparm3|csky)\z/ then $target32 = $1
+  when /\A--target=(i386|i386_regparm3|csky|csky_fpu)\z/ then $target32 = $1
   when "--m16" then m16 = true
   when /\A--il=(.+)\z/ then $il_path = $1   # keep the QBE IL (debugging)
   when "--il-only" then $il_only = true
@@ -777,8 +777,9 @@ ir_text = File.read(file)
 first_line = ir_text[0, ir_text.index("\n") || ir_text.size]
 $ilp32 = first_line.include?("(pointer 4)")
 $llp64 = first_line.include?("(long 4)") && first_line.include?("(pointer 8)")
-$uchar = $target32 == "csky"
-$word_structs = $target32 == "csky"
+csky = $target32 == "csky" || $target32 == "csky_fpu"
+$uchar = csky
+$word_structs = csky
 error_exit("an LLP64 IR (pathb-dump --target=mingw64) is for Windows x64: PATHB_QBE_TARGET=amd64_win") if $llp64 && qbe_target != "amd64_win"
 if $ilp32 != !$target32.nil?
   error_exit($ilp32 ? "a 32-bit IR needs --target=i386 or --target=i386_regparm3" : "--target=#{$target32} needs a 32-bit IR (pathb-dump --target=linux_i686)")
@@ -790,7 +791,8 @@ Qbe.regparm3 = $target32 == "i386_regparm3"
 if $ilp32
   $qbe_flags += ["-t", $target32]
   # QBE's csky target has jump tables and unwind tables; CK803 has no atomic instructions, so those are libatomic calls
-  Qbe.csky = $target32 == "csky"
+  Qbe.csky = csky
+  Qbe.hardfp = $target32 == "csky_fpu"
   Qbe.xadd = Qbe.cmpxchg = false if Qbe.csky
   $qbe_flags << "-m16" if m16
 end
@@ -846,7 +848,7 @@ end
 functions = ssa_forms.select { |f| head(f) == "ssa-function" }
 # csky: mrbbc's dispatchers as tables (scripts/pathb-csky-dispatch.rb), in place of their functions
 dispatch = {}
-if $target32 == "csky"
+if csky
   ir_forms.select { |f| head(f) == "function" }.each do |f|
     name, text = PathbCskyDispatch.il(f, ->(raw) { Qbe.symbol(raw).delete_prefix("$") })
     dispatch[name] = [f, text] if name

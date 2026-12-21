@@ -6,8 +6,46 @@
 require "fileutils"
 
 class Gen
-  def initialize(seed)
+  def initialize(seed, cpu)
     @r = Random.new(seed)
+    @cpu = cpu
+    @dsp = cpu.end_with?("803e", "803ef")
+    @fpu = cpu.end_with?("803f", "803ef")
+  end
+
+  def flags
+    abi = @fpu ? pick("", "", " -mfloat-abi=soft", " -mfloat-abi=softfp", " -mfloat-abi=hard", " -mhard-float") : ""
+    "# csky-as-flags: -mcpu=#{@cpu}#{abi}\n"
+  end
+
+  def freg = "#{pick("vr", "fr")}#{@r.rand(16)}"
+  def gpr = "r#{@r.rand(32)}"
+
+  def dsp
+    case @r.rand(4)
+    when 0 then "#{pick(*%w[mulu mulua mulus muls mulsa mulss mulsha mulshs mulswa mulsws vmulsh vmulsha vmulshs vmulsw vmulswa vmulsws])} #{gpr}, #{gpr}"
+    when 1 then "#{pick("mfhi", "mflo", "mfhis", "mflos", "mthi", "mtlo")} #{gpr}"
+    when 2 then pick("mulsw #{gpr}, #{gpr}, #{gpr}", "mulsw #{gpr}, #{gpr}")
+    else "mvtc"
+    end
+  end
+
+  def fpu
+    case @r.rand(12)
+    when 0 then "#{pick(*%w[fadds fsubs fmuls fnmuls fmacs fmscs fnmacs fnmscs fdivs])} #{freg}, #{freg}, #{freg}"
+    when 1 then "#{pick(*%w[fmovs fabss fnegs frecips fsqrts fsitos fuitos])} #{freg}, #{freg}"
+    when 2 then "#{pick("fstosi", "fstoui")}.#{pick("rn", "rz", "rpi", "rni")} #{freg}, #{freg}"
+    when 3 then pick("fcmpzhss #{freg}", "fcmpzlss #{freg}", "fcmpznes #{freg}", "fcmpzuos #{freg}", "fcmphss #{freg}, #{freg}", "fcmplts #{freg}, #{freg}", "fcmpnes #{freg}, #{freg}", "fcmpuos #{freg}, #{freg}")
+    when 4 then pick("fmfvrl #{gpr}, #{freg}", "fmtvrl #{freg}, #{gpr}")
+    when 5 then "#{pick("flds", "fsts")} #{freg}, (#{gpr}#{pick("", ", #{imm(0, 255) * 4}")})"
+    when 6 then "#{pick("fldrs", "fstrs")} #{freg}, (#{gpr}, #{gpr} << #{imm(0, 3)})"
+    when 7
+      a = @r.rand(0..14)
+      "#{pick("fldms", "fstms")} vr#{a}-vr#{@r.rand(a..15)}, (#{gpr})"
+    when 8 then "fmovis #{freg}, #{pick("", "-")}#{(256 + @r.rand(256)) * 2.0**-(8 + pick(-3, -1, 0, 1, 4)) }"
+    when 9, 10 then "flrws #{freg}, #{pick("1", "1.5", "-2.25", "3.14159", "1e10", "0.1", "#{@r.rand(1000)}.#{@r.rand(1000)}")}"
+    else pick("mtcr #{gpr}, cr<#{pick(1, 2)}, 2>", "mfcr #{gpr}, cr<#{pick(0, 1, 2)}, 2>", "mfcr #{gpr}, #{pick("fid", "fcr", "fesr")}")
+    end
   end
 
   def pick(*a) = a[@r.rand(a.size)]
@@ -21,6 +59,9 @@ class Gen
   def same_or(a, max = 31) = @r.rand(2).zero? ? a : reg(max)
 
   def instruction
+    return dsp if @dsp && @r.rand(5).zero?
+    return fpu if @fpu && @r.rand(4).zero?
+
     z = reg
     x = same_or(z)
     y = same_or(z)
@@ -37,7 +78,7 @@ class Gen
     when 9 then "subi #{z == "r14" ? "r3" : z}, #{pick(imm(1, 8), imm(1, 256), imm(1, 4096))}"
     when 10 then "addi #{z}, #{x}, #{pick(imm(1, 8), imm(1, 256), imm(1, 4096))}"
     when 11 then "subi #{z}, #{x}, #{pick(imm(1, 8), imm(1, 256), imm(1, 4096))}"
-    when 12 then pick("addi #{z}, sp, #{imm(0, 255) * 4 + pick(0, 0, 4)}", "addi sp, sp, #{pick(imm(0, 127) * 4, imm(1, 1024) * 4)}", "subi sp, sp, #{pick(imm(0, 127) * 4, imm(1, 1024) * 4)}", "addi #{z}, r28, #{imm(1, 0x40000)}", "addi sp, #{imm(1, 127) * 4}", "subi sp, #{imm(1, 127) * 4}")
+    when 12 then pick("addi #{z}, sp, #{imm(1, 255) * 4}", "addi sp, sp, #{pick(imm(0, 127) * 4, imm(1, 1024) * 4)}", "subi sp, sp, #{pick(imm(0, 127) * 4, imm(1, 1024) * 4)}", "addi #{z}, r28, #{imm(1, 0x40000)}", "addi sp, #{imm(1, 127) * 4}", "subi sp, #{imm(1, 127) * 4}")
     when 13 then "#{pick("lsli", "lsri", "asri", "rotli")} #{z}, #{x}, #{imm(0, 31)}"
     when 14 then "#{pick("lsli", "lsri", "rotli")} #{z}, #{imm(0, 31)}"
     when 15 then pick("lslc #{z}, #{x}, #{imm(1, 32)}", "lsrc #{z}, #{x}, #{imm(1, 32)}", "asrc #{z}, #{x}, #{imm(1, 32)}", "xsr #{z}, #{x}, #{imm(1, 32)}", "rotri #{z}, #{x}, #{imm(1, 31)}", "asrc #{z}", "lslc #{z}", "lsrc #{z}", "xsr #{z}")
@@ -63,7 +104,7 @@ class Gen
       pick("ldm r#{a}-r#{a + @r.rand(1..5)}, (#{x})", "stm r#{a}-r#{a + @r.rand(1..5)}, (#{x})", "ldq r4-r7, (#{x})", "stq r4-r7, (#{x})")
     when 25 then "#{pick("divs", "divu", "ixh", "ixw")} #{z}, #{pick("#{x}, ", "")}#{y}"
     when 26 then pick("abs #{z}", "abs #{z}, #{x}", "brev #{z}", "brev #{z}, #{x}", "ff0 #{z}, #{x}", "ff1 #{z}, #{x}", "ff1 #{z}", "bgenr #{z}, #{x}", "xtrb0 #{z}, #{x}", "xtrb1 #{z}, #{x}", "xtrb2 #{z}, #{x}", "xtrb3 #{z}, #{x}", "ixd #{z}, #{x}, #{y}", "rsub #{z}, #{x}, #{y}", "rsub #{z}, #{y}")
-    when 27 then pick("mul.u32 #{z}, #{x}, #{y}", "mul.s32 #{z}, #{x}, #{y}", "mula.u32 #{z}, #{x}, #{y}", "mula.s32 #{z}, #{x}, #{y}", "mula.32.l #{z}, #{x}, #{y}", "mulall.s16.s #{z}, #{x}, #{y}")
+    when 27 then @dsp || @fpu ? "nop" : pick("mul.u32 #{z}, #{x}, #{y}", "mul.s32 #{z}, #{x}, #{y}", "mula.u32 #{z}, #{x}, #{y}", "mula.s32 #{z}, #{x}, #{y}", "mula.32.l #{z}, #{x}, #{y}", "mulall.s16.s #{z}, #{x}, #{y}")
     when 28 then pick("jmp #{z}", "jsr #{z}", "rts", "bkpt", "nop", "setc", "clrc", "rte", "rfi", "wait", "doze", "stop", "sync", "sync #{imm(0, 31)}", "trap #{imm(0, 3)}", "idly #{imm(0, 32)}", "sce #{imm(0, 15)}", "nie", "nir", "ipush", "ipop", "wsc", "idly4")
     when 29
       cr = pick("psr", "vbr", "epsr", "epc", "ss0", "ss4", "gcr", "gsr", "cr<#{imm(0, 31)}, #{imm(0, 3)}>", "cr<#{imm(0, 31)},0>", "usp".then { "cr<14, 1>" })
@@ -170,6 +211,6 @@ count = Integer(ARGV[1] || 200)
 seed = Integer(ARGV[2] || 1)
 FileUtils.mkdir_p(dir)
 count.times do |i|
-  g = Gen.new(seed * 100_003 + i)
-  File.write(File.join(dir, "#{i.even? ? "i" : "f"}#{i}.s"), i.even? ? g.instructions : g.program)
+  g = Gen.new(seed * 100_003 + i, ENV["CSKY_CPU"] || %w[ck803 ck803 ck803e ck803f ck803ef ck803ef][i % 6])
+  File.write(File.join(dir, "#{i.even? ? "i" : "f"}#{i}.s"), g.flags + (i.even? ? g.instructions : g.program))
 end

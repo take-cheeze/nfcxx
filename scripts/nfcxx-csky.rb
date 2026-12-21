@@ -22,10 +22,17 @@ out = nil
 front = []   # options of the compile
 link = []    # everything the link takes, in order: a source is replaced by its object
 sources = {} # index into link => source
+cpu = "ck803"
+float_abi = "soft"
 until args.empty?
   a = args.shift
   case a
   when "--target=csky" then nil
+  when /\A-mcpu=(ck803e?f?)\z/ then cpu = Regexp.last_match(1)
+  when "-mfloat-abi=soft", "-mfloat-abi=softfp", "-msoft-float" then float_abi = a.end_with?("softfp") ? "softfp" : "soft"
+  # floats in FPU registers across calls: the libraries here pass them in the general ones
+  when "-mfloat-abi=hard", "-mhard-float" then die("--target=csky: only -mfloat-abi=soft and softfp are supported")
+  when /\A-mcpu=/ then die("--target=csky: unsupported CPU #{a}")
   when "-c" then compile_only = true
   when "-S", "-E", "--emit-c", "-shared" then die("--target=csky: #{a} is not supported")
   when "-o" then out = args.shift or die("-o needs a file")
@@ -41,7 +48,7 @@ until args.empty?
   when "-O0" then nil
   when "-Os", "-Oz" then front.push("-D__OPTIMIZE__", "-D__OPTIMIZE_SIZE__")
   when /\A-O/ then front.push("-D__OPTIMIZE__")
-  when /\A-W[^l]/, "-Wall", "-fexceptions", "-ffunction-sections", "-fdata-sections", "-fno-rtti", /\A-mcpu=ck803/
+  when /\A-W[^l]/, "-Wall", "-fexceptions", "-ffunction-sections", "-fdata-sections", "-fno-rtti"
     nil   # no effect on Path B
   when "-x" then die("--target=csky: -x is not supported")
   when /\.(c|cc|cpp|cxx|C)\z/
@@ -58,6 +65,12 @@ end
 die("no input files") if sources.empty? && link.empty?
 die("-o with -c takes one source") if compile_only && out && sources.size > 1
 
+die("--target=csky: -mfloat-abi=softfp needs -mcpu=ck803f or ck803ef") if float_abi == "softfp" && !cpu.end_with?("f")
+machine = ["-mcpu=#{cpu}"]
+machine << "-mfloat-abi=#{float_abi}" if float_abi == "softfp"
+# ld refuses to mix DSP objects with the toolchain's ck803 libraries, which carry no DSP attribute
+link_machine = cpu.end_with?("803e", "803ef") ? machine + ["-Wl,--no-warn-mismatch"] : machine
+front += ["--csky-cpu=#{cpu}", "--csky-float-abi=#{float_abi}"]
 pathb_cc = File.join(__dir__, "pathb-cc.rb")
 status = 0
 Dir.mktmpdir("nfcxx-csky") do |tmp|
@@ -81,7 +94,7 @@ Dir.mktmpdir("nfcxx-csky") do |tmp|
   rt = IO.popen({ "CSKY_PREFIX" => prefix }, [RbConfig.ruby, File.join(__dir__, "csky-rt.rb")], &:read).chomp
   die("cannot build lib/csky", 1) unless $?.success?
   link << rt
-  system("#{prefix}#{cc_driver && sources.values.all? { |s| s.end_with?(".c") } ? "gcc" : "g++"}", "-mcpu=ck803", *link,
+  system("#{prefix}#{cc_driver && sources.values.all? { |s| s.end_with?(".c") } ? "gcc" : "g++"}", *link_machine, *link,
          "-o", out || "a.out")
   status = $?.exitstatus || 1
 end

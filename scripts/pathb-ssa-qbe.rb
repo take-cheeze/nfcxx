@@ -189,7 +189,7 @@ module Qbe
     # interpose (not static) is read through the GOT or a pointer cell, never as a PC-relative reference, which ld rejects for
     # a symbol of a shared object (R_X86_64_PC32 "can not be used when making a shared object").
     # darwin: the module is for a Darwin target (the builder sets it from the host; a closed script world has no RbConfig).
-    attr_accessor :ptr32, :csky, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :debug_lines, :cxx
+    attr_accessor :ptr32, :csky, :hardfp, :regparm3, :xadd, :cmpxchg, :jtab, :safe, :asan, :prof, :darwin, :got_extern, :pic, :module_has_data, :sp_objects, :sp_funcs, :asan_objects, :aarch64, :hidden_thunks, :trap_checks, :no_pie, :nothrow, :debug_lines, :cxx
   end
   # --asan, milestone 2: the redzone on each side of a slot that stays in memory (poisoned at the function's entry, unpoisoned
   # before its return). 32 bytes, as the qbe backend's (docs/notes/asan.md).
@@ -209,6 +209,7 @@ module Qbe
   # (scripts/pathb-ssa-build renames the IR's tokens), long long stays class l. docs/notes/nfcc-pathb.md, 3rd/qbe/doc/i386.txt.
   self.ptr32 = false
   self.csky = false      # the 32-bit C-SKY target (--target=csky)
+  self.hardfp = false    # csky_fpu: an FPU that computes single precision only
   self.regparm3 = false   # the 32-bit target passes the first three word arguments in registers (-mregparm=3)
   # --asan (NFCXX_PATHB_ASAN=1, docs/notes/asan-plan.md): a call of libasan's check before each access through a computed address.
   self.asan = false
@@ -2410,7 +2411,7 @@ end
       when "cf2i" then float_to_int_lines(dst, t, rv[2])
       when "call"
         if (to = small_memcpy(rv))
-          @lines << "  #{dst} =w copy #{to}"
+          @lines << "  #{dst} =#{c} copy #{to}"
         elsif nonzero_scan?(rv)
           @lines << "  #{dst} =l xbsf #{op(rv[3])}"
         elsif atomic_fetch?(rv)
@@ -3679,10 +3680,10 @@ end
       @lines << "  #{dst} =#{w} xadd #{addr}, #{val}"
     end
 
-    # csky: memcpy of a few constant bytes is a blit (loads and stores, as gcc writes it), not a call. The destination
+    # csky and x86-64: memcpy of a few constant bytes is a blit (loads and stores, as gcc writes it), not a call. The destination
     # operand, or nil when C is no such call.
     def small_memcpy(c)
-      return nil unless Qbe.csky && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
+      return nil unless (Qbe.csky || (!Qbe.ptr32 && !Qbe.aarch64)) && !Qbe.safe && !Qbe.asan && c.size == 6 && c[2].is_a?(Ref) && c[2].raw == '"memcpy"'
       return nil unless head(c[5]) == "const" && (n = Qbe.int_lit(c[5][2])) > 0 && n <= 16
 
       src = op(c[4])
@@ -3833,6 +3834,11 @@ end
         @lines << "  #{d} =d call $__nfcxx_f16_to_f64(w #{xv})"
         xv = d
         src = "double"
+      end
+      # A single precision FPU converts a float itself. (The range checks are none on the 32-bit targets: see check_call.)
+      if src == "float" && Qbe.hardfp && w <= 32
+        @lines << "  #{dst} =#{Qbe.cls(t)} #{signed ? 'stosi' : 'stoui'} #{xv}"
+        return
       end
       if src == "float"
         widened = fresh

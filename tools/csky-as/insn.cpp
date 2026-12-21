@@ -2,6 +2,7 @@
 #include "csky-as.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -11,6 +12,10 @@ enum class K {
 	ShiftImm, ShiftImm32, ShiftOimm, Bit, Btsti, Imm12, Ori, Movih, Movi, Bmaski, Bgeni, Not, Neg, Rsubi, Rotlc,
 	Count1, Ins, BitField, Addi, Subi, Ld, LdIdx, Ldm, Ldq, Push, Jmp, Branch, Bez, Jbr, Jbt, Jbez, Jbsr, Jsri, Jmpi,
 	Lrw, Grs, Psr, Mtcr, Mfcr, Sync, ImmAt,
+	// DSP
+	DspMac, DspRz, DspRx, Mulsw, Mvtc,
+	// FPU: frz, frx, fry is 0_3, 16_19, 21_24
+	F3, F2, Fx, Fxy, Fmfvr, Fmtvr, Fld, Fldr, Fldm, Fmovis, Flrws,
 };
 
 struct Op {
@@ -123,8 +128,52 @@ const std::unordered_map<std::string, Op> &table() {
 		{"jbsr", {K::Jbsr}}, {"jsri", {K::Jsri}}, {"jmpi", {K::Jmpi}}, {"lrw", {K::Lrw}}, {"grs", {K::Grs}},
 		{"psrclr", {K::Psr, 0, 0xc0007020}}, {"psrset", {K::Psr, 0, 0xc0007420}},
 		{"mtcr", {K::Mtcr}}, {"mfcr", {K::Mfcr}}, {"idly", {K::ImmAt, 0xc0001c20, 21, -1}},
+		// DSP (ck803e, ck803ef)
+		{"mulu", {K::DspMac, 0, 0xc4008820}}, {"mulua", {K::DspMac, 0, 0xc4008840}},
+		{"mulus", {K::DspMac, 0, 0xc4008880}}, {"muls", {K::DspMac, 0, 0xc4008c20}},
+		{"mulsa", {K::DspMac, 0, 0xc4008c40}}, {"mulss", {K::DspMac, 0, 0xc4008c80}},
+		{"mulsha", {K::DspMac, 0, 0xc4009040}}, {"mulshs", {K::DspMac, 0, 0xc4009080}},
+		{"mulswa", {K::DspMac, 0, 0xc4009440}}, {"mulsws", {K::DspMac, 0, 0xc4009500}},
+		{"vmulsh", {K::DspMac, 0, 0xc400b020}}, {"vmulsha", {K::DspMac, 0, 0xc400b040}},
+		{"vmulshs", {K::DspMac, 0, 0xc400b080}}, {"vmulsw", {K::DspMac, 0, 0xc400b420}},
+		{"vmulswa", {K::DspMac, 0, 0xc400b440}}, {"vmulsws", {K::DspMac, 0, 0xc400b480}},
+		{"mfhis", {K::DspRz, 0, 0xc4009820}}, {"mflos", {K::DspRz, 0, 0xc4009880}},
+		{"mfhi", {K::DspRz, 0, 0xc4009c20}}, {"mflo", {K::DspRz, 0, 0xc4009c80}},
+		{"mthi", {K::DspRx, 0, 0xc4009c40}}, {"mtlo", {K::DspRx, 0, 0xc4009d00}},
+		{"mulsw", {K::Mulsw, 0, 0xc4009420}}, {"mvtc", {K::Mvtc, 0, 0xc4009a00}},
+		// FPUv2, single precision (ck803f, ck803ef)
+		{"fadds", {K::F3, 0, 0xf4000000}}, {"fsubs", {K::F3, 0, 0xf4000020}}, {"fmuls", {K::F3, 0, 0xf4000200}},
+		{"fnmuls", {K::F3, 0, 0xf4000220}}, {"fmacs", {K::F3, 0, 0xf4000280}}, {"fmscs", {K::F3, 0, 0xf40002a0}},
+		{"fnmacs", {K::F3, 0, 0xf40002c0}}, {"fnmscs", {K::F3, 0, 0xf40002e0}}, {"fdivs", {K::F3, 0, 0xf4000300}},
+		{"fmovs", {K::F2, 0, 0xf4000080}}, {"fabss", {K::F2, 0, 0xf40000c0}}, {"fnegs", {K::F2, 0, 0xf40000e0}},
+		{"frecips", {K::F2, 0, 0xf4000320}}, {"fsqrts", {K::F2, 0, 0xf4000340}},
+		{"fstosi.rn", {K::F2, 0, 0xf4001800}}, {"fstosi.rz", {K::F2, 0, 0xf4001820}},
+		{"fstosi.rpi", {K::F2, 0, 0xf4001840}}, {"fstosi.rni", {K::F2, 0, 0xf4001860}},
+		{"fstoui.rn", {K::F2, 0, 0xf4001880}}, {"fstoui.rz", {K::F2, 0, 0xf40018a0}},
+		{"fstoui.rpi", {K::F2, 0, 0xf40018c0}}, {"fstoui.rni", {K::F2, 0, 0xf40018e0}},
+		{"fsitos", {K::F2, 0, 0xf4001a00}}, {"fuitos", {K::F2, 0, 0xf4001a20}},
+		{"fcmpzhss", {K::Fx, 0, 0xf4000100}}, {"fcmpzlss", {K::Fx, 0, 0xf4000120}},
+		{"fcmpznes", {K::Fx, 0, 0xf4000140}}, {"fcmpzuos", {K::Fx, 0, 0xf4000160}},
+		{"fcmphss", {K::Fxy, 0, 0xf4000180}}, {"fcmplts", {K::Fxy, 0, 0xf40001a0}},
+		{"fcmpnes", {K::Fxy, 0, 0xf40001c0}}, {"fcmpuos", {K::Fxy, 0, 0xf40001e0}},
+		{"fmfvrl", {K::Fmfvr, 0, 0xf4001b20}}, {"fmtvrl", {K::Fmtvr, 0, 0xf4001b60}},
+		{"flds", {K::Fld, 0, 0xf4002000}}, {"fsts", {K::Fld, 0, 0xf4002400}},
+		{"fldrs", {K::Fldr, 0, 0xf4002800}}, {"fstrs", {K::Fldr, 0, 0xf4002c00}},
+		{"fldms", {K::Fldm, 0, 0xf4003000}}, {"fstms", {K::Fldm, 0, 0xf4003400}},
+		{"fmovis", {K::Fmovis, 0, 0xf4001c00}}, {"flrws", {K::Flrws, 0, 0xf4003800}},
 	};
 	return t;
+}
+
+// vr0..vr15, also written fr0..fr15
+int freg_of(const std::string &s) {
+	if (s.size() < 3 || s.size() > 4 || s[1] != 'r' || (s[0] != 'v' && s[0] != 'f'))
+		return -1;
+	for (size_t i = 2; i < s.size(); i++)
+		if (!isdigit((unsigned char)s[i]))
+			return -1;
+	int n = atoi(s.c_str() + 2);
+	return n < 16 ? n : -1;
 }
 
 int reg_of(const std::string &s) {
@@ -198,6 +247,19 @@ struct Enc {
 			fatal("wrong number of operands");
 	}
 	int r(size_t i) { return need_reg(a[i]); }
+	int f(size_t i) {
+		int n = freg_of(a[i]);
+		if (n < 0)
+			fatal("FPU register expected: " + a[i]);
+		return n;
+	}
+	double number(const std::string &s) {
+		char *end;
+		double v = strtod(s.c_str(), &end);
+		if (s.empty() || *end || (s.size() > 1 && s[0] == '0' && isalpha((unsigned char)s[1])))
+			fatal("floating point constant expected: " + s);
+		return v;
+	}
 	int64_t imm(size_t i, int64_t lo, int64_t hi) {
 		int64_t v;
 		if (!as.constant(parse_expr(as, a[i]), v))
@@ -829,6 +891,107 @@ struct Enc {
 				return w32(0xc0006420 | r(0) << 16 | rn | sel << 21);
 			return w32(0xc0006020 | r(0) | rn << 16 | sel << 21);
 		}
+		case K::DspMac:
+			count(2);
+			return w32(i32 | r(0) << 16 | r(1) << 21);
+		case K::DspRz:
+			count(1);
+			return w32(i32 | r(0));
+		case K::DspRx:
+			count(1);
+			return w32(i32 | r(0) << 16);
+		case K::Mulsw: {
+			int rz = r(0), rx = rz;
+			if (a.size() == 3)
+				rx = r(1);
+			else
+				count(2);
+			return w32(i32 | rz | rx << 16 | r(a.size() - 1) << 21);
+		}
+		case K::Mvtc:
+			count(0);
+			return w32(i32);
+		case K::F3:
+			count(3);
+			return w32(i32 | f(0) | f(1) << 16 | f(2) << 21);
+		case K::F2:
+			count(2);
+			return w32(i32 | f(0) | f(1) << 16);
+		case K::Fx:
+			count(1);
+			return w32(i32 | f(0) << 16);
+		case K::Fxy:
+			count(2);
+			return w32(i32 | f(0) << 16 | f(1) << 21);
+		case K::Fmfvr:
+			count(2);
+			return w32(i32 | r(0) | f(1) << 16);
+		case K::Fmtvr:
+			count(2);
+			return w32(i32 | f(0) | r(1) << 16);
+		case K::Fld: {
+			count(2);
+			int frz = f(0);
+			std::vector<std::string> m = in_parens(a[1]);
+			int64_t off = 0;
+			if (m.size() > 1 && !as.constant(parse_expr(as, m[1]), off))
+				fatal("constant offset expected");
+			if (off < 0 || off > 1020 || off % 4)
+				fatal("offset out of range");
+			uint32_t s = (uint32_t)off / 4;
+			return w32(i32 | frz | need_reg(m[0]) << 16 | (s & 0xf) << 4 | (s >> 4) << 21);
+		}
+		case K::Fldr: {
+			count(2);
+			int frz = f(0);
+			std::vector<std::string> m = in_parens(a[1]);
+			size_t p = m.back().find("<<");
+			int64_t sh = 0;
+			if (m.size() != 2 || p == std::string::npos ||
+			    !as.constant(parse_expr(as, m[1].substr(p + 2)), sh) || sh < 0 || sh > 3)
+				fatal("(rx, ry << n) expected");
+			return w32(i32 | frz | need_reg(m[0]) << 16 | need_reg(trim(m[1].substr(0, p))) << 21 | (uint32_t)sh << 5);
+		}
+		case K::Fldm: {
+			count(2);
+			size_t dash = a[0].find('-');
+			if (dash == std::string::npos)
+				fatal("register range expected");
+			int lo = freg_of(trim(a[0].substr(0, dash))), hi = freg_of(trim(a[0].substr(dash + 1)));
+			if (lo < 0 || hi < lo)
+				fatal("bad register range: " + a[0]);
+			return w32(i32 | lo | (hi - lo) << 21 | need_reg(in_parens(a[1])[0]) << 16);
+		}
+		case K::Fmovis: {
+			// +-(256 + m) * 2^(-n - 8) with m and n small: the top mantissa bits and the exponent of the double
+			count(2);
+			int frz = f(0);
+			double v = number(a[1]);
+			uint64_t bits;
+			memcpy(&bits, &v, 8);
+			int exp = 11 - (int)(((bits >> 52) & 0x7ff) - 1023);
+			if ((bits & 0x00000fffffffffffull) || exp < 0 || exp > 15)
+				fatal("constant out of range");
+			uint32_t mant = (bits >> 44) & 0xff;
+			return w32(i32 | frz | (mant & 0xf) << 4 | (mant & 0xf0) << 17 | exp << 16 | (uint32_t)(bits >> 63) << 20);
+		}
+		case K::Flrws: {
+			count(2);
+			int frz = f(0);
+			Expr *ref;
+			if (a[1].size() > 2 && a[1].front() == '[' && a[1].back() == ']')
+				ref = parse_expr(as, a[1].substr(1, a[1].size() - 2));
+			else {
+				float v = (float)number(a[1]);
+				uint32_t bits;
+				memcpy(&bits, &v, 4);
+				// (gas never shares the entry of a file's first instruction here: its reloc type is still unset)
+				uint32_t off = as.enter_literal(num(bits), false, as.first_insn);
+				ref = binop('+', symref(as.pool_sym), num(off));
+			}
+			fix(R_FLRW8, ref, 4);
+			return w32(i32 | frz);
+		}
 		}
 	}
 
@@ -838,6 +1001,13 @@ struct Enc {
 			{"ss2", 8}, {"ss3", 9}, {"ss4", 10}, {"gcr", 11}, {"gsr", 12}, {"cpid", 13}, {"dcsr", 14},
 			{"cfr", 17}, {"ccr", 18}, {"capr", 19}, {"pacr", 20}, {"prsr", 21}, {"cir", 22}, {"ccr2", 23},
 			{"cer2", 25}, {"rvbr", 28}, {"rmr", 29}, {"mpid", 30}, {"chr", 31}};
+		static const std::pair<const char *, int> fpu_names[] = {{"fid", 0}, {"fcr", 1}, {"fesr", 2}}; // bank 2
+		for (auto &p : fpu_names)
+			if (s == p.first) {
+				rn = p.second;
+				sel = 2;
+				return;
+			}
 		sel = 0;
 		for (auto &p : names)
 			if (s == p.first) {
@@ -871,8 +1041,17 @@ void Asm::instruction(const std::string &name, const std::string &args) {
 	}
 	if (it == table().end())
 		fatal("unknown instruction " + name);
+	K kind = it->second.kind;
+	// the 32 bit multiplies are of release 1, which gas gives a plain ck803 only
+	bool r1 = it->first.compare(0, 4, "mul.") == 0 || it->first.compare(0, 5, "mula.") == 0 ||
+	          it->first.compare(0, 7, "mulall.") == 0;
+	if (r1 && (dsp || fpu))
+		fatal(name + " is not on -mcpu=ck803e, ck803f or ck803ef");
+	if ((kind >= K::DspMac && kind <= K::Mvtc && !dsp) || (kind >= K::F3 && !fpu))
+		fatal(name + " needs a CPU with " + (kind >= K::F3 ? "an FPU (-mcpu=ck803ef)" : "DSP (-mcpu=ck803e)"));
 	mapping(1);
 	line_insn();
 	std::vector<std::string> a = split_args(args);
 	Enc(*this, it->second, a, force).run();
+	first_insn = false;
 }

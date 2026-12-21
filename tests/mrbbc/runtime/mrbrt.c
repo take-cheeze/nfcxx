@@ -2297,7 +2297,7 @@ static const char *nrun_name(const MNRun *r, int i) {
 #define DROW_IDX (MRBBC_DEF_ROWS3 ? 3 : 6)       /* bytes of a row without a names table */
 #define DROW_IDX_SYM (MRBBC_DEF_ROWS3 ? 0 : 4)   /* where its symbol index is */
 static size_t drow_bytes(const char *const *names) { return names != NULL ? 4 : DROW_IDX; }
-static long drow_sym(const unsigned char *info) { return info[DROW_IDX_SYM] | info[DROW_IDX_SYM + 1] << 8; }
+static inline __attribute__((always_inline)) long drow_sym(const unsigned char *info) { return info[DROW_IDX_SYM] | info[DROW_IDX_SYM + 1] << 8; }
 #if MRBBC_DEF_ROWS3
 /* The 3-byte rows' other fields. drow_pal: 3 bytes per entry, the flags, min and max. drow_segs: 4 bytes per run of rows
  * whose method numbers follow one another, its first row and that row's number, in row order. */
@@ -2359,7 +2359,7 @@ static const char *drow_name(const char *const *names, const unsigned char *info
   (void)info;
   return names[i];
 }
-static const char *mrun_name(const MRun *r, int i) { return drow_name(r->names, r->info, i); }
+static inline __attribute__((always_inline)) const char *mrun_name(const MRun *r, int i) { return drow_name(r->names, r->info, i); }
 static const char *run_name(const MDef *d, int i) {
   return HDR(d)->kind == GC_RUN ? mrun_name((const MRun *)d, i) : nrun_name((const MNRun *)d, i);
 }
