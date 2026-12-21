@@ -189,6 +189,13 @@
     "admin_dashboard/reports/resolved_report.rb": "cc5a1d644ecfa3348f2bda32a6500e9e0e03efc5182aea7dcbb7c520e8daaba9",
     "seed_data/admin_dashboard_sections.rb": "bec95fab1aa61b3d523b1859f19b496b923545c0a39d477e6d19d77edcdf8215",
     "json_api_kit/adapter/definition.rb": "7ee8186568425b90e6c5865f4c399bd4f6145a24a147b3a55b05d99726166d07",
-    "theme_store/directory_importer.rb": "5688483a1a6bb997e74c9663db9fc10dff1f8f32c6b9d029408fd4f8c5b5ca43"
+    "theme_store/directory_importer.rb": "5688483a1a6bb997e74c9663db9fc10dff1f8f32c6b9d029408fd4f8c5b5ca43",
+    "json_api_kit/adapters/active_record/pagination/direction.rb": "669c93af86bfe85e713c37aa0bb0c05d4550b6d66eafec73ddf727835e5eb7a5",
+    "json_api_kit/adapters/active_record/pagination/direction/ascending.rb": "15f5d116e528722c776dd6a79ca63c040a4543603819432e5522ddefb626d61c",
+    "json_api_kit/adapters/active_record/pagination/direction/descending.rb": "6a1630254c3b9799ed64487b2aa7d501cc7c2ef7aa5eec050c564670867ff7e6",
+    "json_api_kit/adapters/active_record/pagination/nulls.rb": "a3ebc95d5f6824abfbdd785eb7fe904782d3a134391970aaf03fdd7bae8bc034",
+    "json_api_kit/adapters/active_record/pagination/nulls/first.rb": "26d833eda5be9b6b702307ef5c3fe049c72e998d3140cb459e89de3600580a1d",
+    "json_api_kit/adapters/active_record/pagination/nulls/last.rb": "2dd27964cc92a881dce4471a364e31b7994814aa95b6f74f6d33a4c362a56088",
+    "json_api_kit/adapters/active_record/pagination/nulls/undeclared.rb": "a834cc417955681916bf62f17c0824e61c649663b1009527b806542e78b10941"
   }
 }

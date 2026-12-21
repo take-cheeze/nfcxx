@@ -727,3 +727,9 @@ SiteSetting, `Hash#except` and the BackupRestore classes the factory builds. It 
 `theme_store/directory_importer.rb` whole (six groups, 36 checks) against CRuby. `batch4_fixtures.rb` supplies the dashboard table,
 the importer base class and FileUtils.mkdir_p / cp_r. Strings with non-ASCII text are printed as bytes (the runtime's `inspect`
 escapes them). It found the `/u` regexp and `Dir.glob(base:)` gaps.
+
+## Batch 5
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch5.rb` compiles the seven pagination `Direction` and `Nulls` files of
+`json_api_kit/adapters/active_record` whole (two groups, 12 checks) against CRuby: the `case` factories and their errors, `==`,
+`eql?` and `hash` (a Direction as a Hash key), and the SQL fragments. Only the `Adapter` base class is a fixture.

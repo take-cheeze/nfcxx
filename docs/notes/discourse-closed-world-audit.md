@@ -161,6 +161,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_misc.rb` | `json_api_kit/page/limits.rb`, `json_api_kit/bad_parameter.rb`, `validators/objects_setting_validator.rb`, `second_factor/actions/confirm_email.rb`, `middleware/missing_avatars.rb`, `disk_cache_eviction.rb` (with Discourse, I18n, schema-validator, Rails.root and FileUtils fixtures and a small JSON.parse stand-in; the reference uses the real `json`; the driver prepares a scratch directory with fixed mtimes) |
 | `mrbbc_discourse_batch3.rb` | `middleware/default_headers.rb`, `middleware/processing_request.rb`, `backup_restore/factory.rb` (with Rails config, SiteSetting and BackupRestore class stand-ins) |
 | `mrbbc_discourse_batch4.rb` | `xml_cleaner.rb`, `email/poller.rb`, `admin_dashboard/reports/resolved_report.rb`, `seed_data/admin_dashboard_sections.rb`, `json_api_kit/adapter/definition.rb`, `theme_store/directory_importer.rb` (with an in-memory dashboard table, the importer base and FileUtils stand-ins; the driver prepares a scratch directory) |
+| `mrbbc_discourse_batch5.rb` | `json_api_kit/adapters/active_record/pagination/direction.rb` and its `ascending`/`descending`, `pagination/nulls.rb` and its `first`/`last`/`undeclared` (with an Adapter base-class stand-in; value equality, `hash` keys, the `case` factories and their ArgumentError) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -260,6 +261,9 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
 - Fixed: `Dir.glob(pattern, base: dir)` with and without a block (`ThemeStore::DirectoryImporter`): the matches of `dir/pattern`
   with the `dir/` prefix dropped (the `host_fs` case of `tests/bc2cpp/mrbbc_uv.rb`). Other keywords of `Dir.glob` (`flags:`, `sort:`) are not lowered.
 - Open: `image_processing/output_file.rb` needs `Tempfile.create` and `IO.copy_stream`, which the runtime does not have.
+- Not run here: `json_api_kit/adapters/active_record/columns.rb` and `columns/all.rb` use `it` (a Ruby 3.4 reference is needed).
+  `nulls/undeclared.rb` and the `Direction` classes are refused by the census alone (they call each other) and lower in the
+  family's world: a census refusal of a method another file defines is not a gap.
 
 ## Build time of the dynamic-name paths
 
