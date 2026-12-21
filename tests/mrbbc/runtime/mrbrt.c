@@ -30118,6 +30118,30 @@ static int rc_trace_keeps(GCHdr *h) {
 #endif
 }
 #endif
+#if MRBBC_GC_BITS
+/* The objects of the pool by their live bits (the current chunk's up to pool_next), then the big ones of the set. fn may free
+ * the object it is given (its bit and its slot are cleared, which the walk has read already). */
+static void bits_each(void (*fn)(GCHdr *, void *), void *ctx) {
+  size_t i, w;
+  for (i = 0; i < pool_nchunks; i++) {
+    PoolChunk *c = &pool_chunks[i];
+    char *base = (char *)c->base;
+    size_t limit = pool_end == base + POOL_CHUNK ? (size_t)(pool_next - base) / POOL_G : POOL_CHUNK / POOL_G;
+    for (w = 0; w * 32 < limit; w++) {
+      uint32_t bits = c->used[w];
+      while (bits != 0) {
+        size_t g = w * 32 + (size_t)__builtin_ctz(bits);
+        bits &= bits - 1;
+        if (g < limit) fn((GCHdr *)(void *)(base + g * POOL_G), ctx);
+      }
+    }
+  }
+  for (i = 0; i < obj_cap; i++) {
+    void *p = obj_set[i];
+    if (p != NULL && p != GC_TOMB) fn(HDR(p), ctx);
+  }
+}
+#endif
 #if !GC_TRACE_ON
 #elif MRBBC_GC_WALK
 static void sweep(void) {
@@ -30160,28 +30184,6 @@ static void sweep(void) {
   gc_live = live;
 }
 #elif MRBBC_GC_BITS
-/* The objects of the pool by their live bits (the current chunk's up to pool_next), then the big ones of the set. fn may free
- * the object it is given (its bit and its slot are cleared, which the walk has read already). */
-static void bits_each(void (*fn)(GCHdr *, void *), void *ctx) {
-  size_t i, w;
-  for (i = 0; i < pool_nchunks; i++) {
-    PoolChunk *c = &pool_chunks[i];
-    char *base = (char *)c->base;
-    size_t limit = pool_end == base + POOL_CHUNK ? (size_t)(pool_next - base) / POOL_G : POOL_CHUNK / POOL_G;
-    for (w = 0; w * 32 < limit; w++) {
-      uint32_t bits = c->used[w];
-      while (bits != 0) {
-        size_t g = w * 32 + (size_t)__builtin_ctz(bits);
-        bits &= bits - 1;
-        if (g < limit) fn((GCHdr *)(void *)(base + g * POOL_G), ctx);
-      }
-    }
-  }
-  for (i = 0; i < obj_cap; i++) {
-    void *p = obj_set[i];
-    if (p != NULL && p != GC_TOMB) fn(HDR(p), ctx);
-  }
-}
 static void sweep_one(GCHdr *h, void *ctx) {
   size_t *live = ctx;
   if (h->stack) return; /* a Float literal's box (mrbbc_flt_lit): never freed */
