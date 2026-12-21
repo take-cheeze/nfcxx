@@ -27211,6 +27211,17 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
     static_names_table(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
+  if (!options.sym_map.empty()) {
+    std::ofstream out(options.sym_map);
+    if (!out) throw std::runtime_error("cannot write " + options.sym_map);
+    std::vector<const std::string *> by_id(sh.symtab_at.size(), nullptr);
+    for (const auto &[item, id] : sh.symtab_at) {
+      if (id < by_id.size()) by_id[id] = &item;
+    }
+    for (std::size_t i = 0; i < by_id.size(); ++i) {
+      if (by_id[i] != nullptr) out << i << '\t' << *by_id[i] << '\n';
+    }
+  }
   guard_rows_data(sh);
   if (sh.sinit_used) esc_sinit_data(sh);
   if (!sh.symtab_at.empty()) const_rom_data(sh, root);

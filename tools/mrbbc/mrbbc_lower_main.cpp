@@ -434,6 +434,8 @@ int main(int argc, char** argv) {
       options.no_mul_inline = true;
     } else if (arg == "--def-rows3") {
       options.def_rows3 = true;
+    } else if (arg.rfind("--sym-map=", 0) == 0) {
+      options.sym_map = arg.substr(10);
     } else if (arg == "--ivar-slot-hints") {
       options.ivar_slot_hints = true;
     } else if (arg == "--no-accessor-slot-hints") {

@@ -153,6 +153,7 @@ struct LowerOptions {
   std::string closed_native;  // --closed-native=FILE: the core and host constants (one per line) read once at the start of the program
   std::string static_const_only;  // --static-const-only=FILE: only the constants it lists (full names, one per line) get a slot
   std::string static_const_list;  // --static-const-list=FILE
+  std::string sym_map;            // --sym-map=FILE: write "<index>\t<name>" for every entry of mrbbc_symtab (for offline tools under --strip-symtab)
   bool static_const_report = false;  // --static-const-report: the GETCONST sites by how statically they resolve, to stderr
   bool no_const_rom = false;       // CONST_ROM off: a constant's entry is made on the heap (mrbbc_setconst)
   // --no-inline-calls: a direct-bound call of a straight-line method (CALL_INLINE) is lowered as a call, not inlined into the
