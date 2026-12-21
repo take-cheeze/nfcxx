@@ -46,7 +46,7 @@ lower() { # lower RB NAME: $work/NAME.ir (the RITE of a value program precompile
     mv "$work/pre/$2.rite" "$work/$2.rite"
   else
     "$MRBC" -o "$work/$2.rite" "$1" > /dev/null 2>&1
-  fi && "$work/lower" "$work/$2.rite" > "$work/$2.ir" 2> /dev/null
+  fi && "$work/lower" --no-closed-consts "$work/$2.rite" > "$work/$2.ir" 2> /dev/null
 }
 
 # one value program: every way of running it gives the interpreter's output and status

@@ -131,9 +131,10 @@ struct LowerOptions {
   // A computed send of a name the program does not use statically (send, __send__ or public_send) is not a rebinding site for the
   // facts: the runtime (mrbbc_find_dyn) refuses such a name before its lookup. --no-static-dynamic-sends disables it.
   bool static_dynamic_sends = true;
-  // --static-mixins: the program's computed sends (`x.send(name, arg)`) never include, extend or prepend -- the runtime
-  // raises NotImplementedError if one does -- so they do not turn the direct binding of static sends off.
-  bool static_mixins = false;
+  // Static mixins (on by default; --no-static-mixins turns it off): the program's computed sends (`x.send(name, arg)`)
+  // never include, extend or prepend -- the runtime raises NotImplementedError if one does -- so they do not turn off
+  // direct binding of static sends or ancestor constant resolution.
+  bool static_mixins = true;
   // The id dispatchers (mrbbc_user_call, _call_kw, _yield) as one flat chain of tests instead of a halving tree: a C compiler
   // makes the chain a jump table, a few bytes per id, where the tree costs a compare and a branch per id.
   bool flat_dispatch = false;
@@ -146,9 +147,10 @@ struct LowerOptions {
   // --static-const: a GETCONST of a constant the program defines at a site the lowering knows reads a slot that the site's
   // CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while the slot holds no value; word layouts only
   bool static_const = false;
-  // --closed-consts: the closed world's constants are resolved when lowering (an Integer, nil, true or false constant is inlined, a
-  // class or a value is one global its definition writes), with no lookup, no check and no cache; word layouts only
-  bool closed_consts = false;
+  // Closed constants (on by default; --no-closed-consts turns it off): the closed world's constants are resolved when
+  // lowering (an Integer, nil, true or false constant is inlined, a class or a value is one global its definition writes),
+  // with no lookup, no check and no cache; word layouts only. Off automatically when the program mutates or hooks constants.
+  bool closed_consts = true;
   std::string closed_host;    // --closed-host=FILE: the host's constants (set before RPG2k#initialize runs), read once at its start
   std::string closed_native;  // --closed-native=FILE: the core and host constants (one per line) read once at the start of the program
   std::string static_const_only;  // --static-const-only=FILE: only the constants it lists (full names, one per line) get a slot
