@@ -1035,6 +1035,55 @@ module PathbProof
       callee = expr[2].name
       arg_vals = expr[3..].map { |a| eval_op(a, st) }
 
+      # In-body proof_assert / proof_assume (modeled after proof_cpp 23-assert).
+      if callee == "__proof_assert" && !arg_vals.empty?
+        aval = arg_vals[0][0]
+        cond = SymExpr.s_is_bool(aval) ? aval : SymExpr.s_not(SymExpr::SBinOp.new("eq", aval, SymExpr::SBVVal.new(0, SymExpr.s_width(aval)), 1))
+        add_ob("assertion", "proof_assert holds at this program point", cond, st, "", prefer_int: true)
+        return [SymExpr::SBVVal.new(0, 32), nil]
+      end
+      if callee == "__proof_assume" && !arg_vals.empty?
+        aval = arg_vals[0][0]
+        cond = SymExpr.s_is_bool(aval) ? aval : SymExpr.s_not(SymExpr::SBinOp.new("eq", aval, SymExpr::SBVVal.new(0, SymExpr.s_width(aval)), 1))
+        st.path_cond << cond
+        return [SymExpr::SBVVal.new(0, 32), nil]
+      end
+
+      # C standard memcpy overlap UB check (modeled after proof_cpp 18-cmemory/memcpy).
+      if %w[memcpy __builtin_memcpy].include?(callee) && arg_vals.length >= 3
+        dst_val, dst_meta = arg_vals[0]
+        src_val, src_meta = arg_vals[1]
+        n_val, = arg_vals[2]
+        n128 = SymExpr.s_zext(n_val, SPEC_BV_WIDTH)
+        zero128 = SymExpr::SBVVal.new(0, SPEC_BV_WIDTH)
+        if dst_meta && src_meta && dst_meta.base_id == src_meta.base_id
+          d_off = SymExpr.s_sext(dst_meta.offset, SPEC_BV_WIDTH)
+          s_off = SymExpr.s_sext(src_meta.offset, SPEC_BV_WIDTH)
+          disjoint = SymExpr.s_or(
+            SymExpr::SBinOp.new("eq", n128, zero128, 1),
+            SymExpr::SBinOp.new("sle", SymExpr::SBinOp.new("add", d_off, n128, SPEC_BV_WIDTH), s_off, 1),
+            SymExpr::SBinOp.new("sle", SymExpr::SBinOp.new("add", s_off, n128, SPEC_BV_WIDTH), d_off, 1)
+          )
+          add_ob("undefined behaviour: overlapping memcpy",
+                 "memcpy source and destination ranges must not overlap",
+                 disjoint, st, "", prefer_int: true)
+        elsif dst_meta && src_meta &&
+              (dst_meta.base_id.start_with?("slot:", "heap:") && src_meta.base_id.start_with?("slot:", "heap:"))
+          # Distinct local or heap objects are guaranteed non-overlapping.
+        else
+          d128 = SymExpr.s_zext(dst_val, SPEC_BV_WIDTH)
+          s128 = SymExpr.s_zext(src_val, SPEC_BV_WIDTH)
+          disjoint = SymExpr.s_or(
+            SymExpr::SBinOp.new("eq", n128, zero128, 1),
+            SymExpr::SBinOp.new("sle", SymExpr::SBinOp.new("add", d128, n128, SPEC_BV_WIDTH), s128, 1),
+            SymExpr::SBinOp.new("sle", SymExpr::SBinOp.new("add", s128, n128, SPEC_BV_WIDTH), d128, 1)
+          )
+          add_ob("undefined behaviour: overlapping memcpy",
+                 "memcpy source and destination ranges must not overlap",
+                 disjoint, st, "", prefer_int: true)
+        end
+      end
+
       if callee == @cur_func.name && !@entry_decreases.empty?
         callee_state = State.new
         callee_state.path_cond = st.path_cond.dup

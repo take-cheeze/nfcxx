@@ -848,6 +848,10 @@ module PathbProof
               return SymExpr::SBVVal.new(tdiv(l.value, r.value), 128) if r.value != 0
             when "srem"
               return SymExpr::SBVVal.new(l.value - tdiv(l.value, r.value) * r.value, 128) if r.value != 0
+            when "udiv"
+              return SymExpr::SBVVal.new(l.value.div(r.value), 128) if r.value > 0 && l.value >= 0
+            when "urem"
+              return SymExpr::SBVVal.new(l.value % r.value, 128) if r.value > 0 && l.value >= 0
             when "eq" then return SymExpr::SBoolVal.new(l.value == r.value)
             when "ne" then return SymExpr::SBoolVal.new(l.value != r.value)
             when "slt", "ult" then return SymExpr::SBoolVal.new(l.value < r.value)
@@ -881,7 +885,7 @@ module PathbProof
           end
 
           # Division / remainder by positive constant `c`:
-          # l = c * q + rem, -(c-1) <= rem <= c-1, sign-consistent with l.
+          # sdiv/srem: l = c * q + rem, -(c-1) <= rem <= c-1, sign-consistent with l.
           if %w[sdiv srem].include?(expr.op) && r.is_a?(SymExpr::SBVVal) && r.value > 0
             c = r.value
             return l if expr.op == "sdiv" && c == 1
@@ -889,6 +893,17 @@ module PathbProof
 
             q, rem = div_rem_vars(l, c)
             return expr.op == "sdiv" ? q : rem
+          end
+
+          # Unsigned division / remainder by positive constant `c`:
+          # udiv/urem: l = c * q + rem, 0 <= rem <= c - 1.
+          if %w[udiv urem].include?(expr.op) && r.is_a?(SymExpr::SBVVal) && r.value > 0
+            c = r.value
+            return l if expr.op == "udiv" && c == 1
+            return SymExpr::SBVVal.new(0, 128) if expr.op == "urem" && c == 1
+
+            q, rem = udiv_urem_vars(l, c)
+            return expr.op == "udiv" ? q : rem
           end
 
           return SymExpr::SBinOp.new(expr.op, l, r, expr.width, expr.signed)
@@ -965,6 +980,23 @@ module PathbProof
         [q, rem]
       end
 
+      def udiv_urem_vars(l, c)
+        key = [:udiv, l, c]
+        return @div_cache[key] if @div_cache.key?(key)
+
+        q = fresh("uq_")
+        rem = fresh("ur_")
+        @extra_constraints << SymExpr::SBinOp.new(
+          "eq", l,
+          SymExpr::SBinOp.new("add", SymExpr::SBinOp.new("mul", SymExpr::SBVVal.new(c, 128), q, 128), rem, 128),
+          1
+        )
+        @extra_constraints << SymExpr::SBinOp.new("sge", rem, SymExpr::SBVVal.new(0, 128), 1)
+        @extra_constraints << SymExpr::SBinOp.new("sle", rem, SymExpr::SBVVal.new(c - 1, 128), 1)
+        @div_cache[key] = [q, rem]
+        [q, rem]
+      end
+
       def tri_var(base)
         return @tri_cache[base] if @tri_cache.key?(base)
 
@@ -1023,7 +1055,7 @@ module PathbProof
 
     # Check satisfiability of a conjunction of linear inequalities (each `lin <= 0`).
     # Returns [:sat, model_hash], [:unsat, nil], or [:unknown, nil].
-    def self.solve_lia_conjunction(ineqs, max_fm_steps: 200)
+    def self.solve_lia_conjunction(ineqs, max_fm_steps: 200, branch_depth: 6)
       work = []
       ineqs.each do |l|
         norm = lin_gcd_normalize(l)
@@ -1261,7 +1293,18 @@ module PathbProof
           lb = bound if lb.nil? || bound > lb
         end
         if !lb.nil? && !ub.nil? && lb > ub
-          # Rational-feasible but integer gap (rare): return :unknown unless we branch
+          # Rational-feasible but integer gap: branch on `v <= ub` vs `v >= lb`.
+          return [:unknown, nil] if branch_depth <= 0
+
+          left_c = { v => 1, nil => -ub }   # v <= ub
+          right_c = { v => -1, nil => lb }  # v >= lb
+          st1, m1 = solve_lia_conjunction(work + [left_c], max_fm_steps: max_fm_steps, branch_depth: branch_depth - 1)
+          return [st1, m1] if st1 == :sat
+
+          st2, m2 = solve_lia_conjunction(work + [right_c], max_fm_steps: max_fm_steps, branch_depth: branch_depth - 1)
+          return [:unsat, nil] if st1 == :unsat && st2 == :unsat
+          return [st2, m2] if st2 == :sat
+
           return [:unknown, nil]
         end
         model[v] = if !lb.nil?
