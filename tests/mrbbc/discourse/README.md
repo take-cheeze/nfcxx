@@ -741,3 +741,11 @@ escapes them). It found the `/u` regexp and `Dir.glob(base:)` gaps.
 whole (five groups, 30 checks) against CRuby. `batch6_fixtures.rb` supplies the report table, SiteSetting, the registry, Discourse's
 errors, Reviewable's Collection and Item, a Logster recorder and an Enumerable stand-in (the runtime has none for program classes).
 The sidekiq group found that an exception made by `new` and not raised had a backtrace.
+
+## Batch 7
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch7.rb` compiles fourteen files of `json_api_kit/adapters/active_record` whole
+(`pagination/paginator.rb` with `Forwards` and `Backwards`, `empty_page.rb`, `around.rb`, `row.rb`, `order/position.rb`,
+`page/window.rb`, `page/per_owner.rb`, the four `page/requested/*`, `query/collection.rb`; five groups, 30 checks) against CRuby.
+`batch7_fixtures.rb` supplies an Order (ascending or descending, one segment), Cursor and Window over a plain Array of Integers, the
+Query and Requested bases (the real Requested uses `it`), limits and anchors. It found that `KeyError` was not a class.

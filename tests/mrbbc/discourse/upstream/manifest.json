@@ -201,6 +201,20 @@
     "admin_dashboard/reports/mounter.rb": "ad4aae0c68de455651fdb6baa7668c4eabaf874497f133c839e1e56d8e0e355c",
     "email_templates_finder.rb": "b6599f7188154717bd0ca2c5aecabc298e5ec312257ea3f4e5be74161a1602dd",
     "reviewable/editable_fields.rb": "bb682b49fa1bce46ad2acb312fc5c83107c658384f05de8306fba7ce72389219",
-    "sidekiq_logster_reporter.rb": "423b772042ca6b9982ff57ad28a01f03d9e6f89f900d09cd752183113f475d2f"
+    "sidekiq_logster_reporter.rb": "423b772042ca6b9982ff57ad28a01f03d9e6f89f900d09cd752183113f475d2f",
+    "json_api_kit/adapters/active_record/pagination/paginator.rb": "78a934cd114cbed49638235b09c522bcf39d9be00c13e01d70b8b2363033b80e",
+    "json_api_kit/adapters/active_record/pagination/paginator/forwards.rb": "09bd4de1ee24817b39f906d095ef9d81b55aeaa107a35b15cb84b147ee1c4699",
+    "json_api_kit/adapters/active_record/pagination/paginator/backwards.rb": "6dd17f97803164425042e8f22f88e94115b12f6aae63dfeff4bec16eaf1b8433",
+    "json_api_kit/adapters/active_record/pagination/empty_page.rb": "912a605d89ba3e92c8c9f6eb4c868bac901869e2ee4531aa51b0bb38d8c5b49e",
+    "json_api_kit/adapters/active_record/pagination/around.rb": "7891e22e9fc9a7974b539457241aa0cddff1ea982711198e5d3ba41bc3e8927b",
+    "json_api_kit/adapters/active_record/pagination/row.rb": "1152982e0443e9f9ac9c7b5c03b1903d29083a1269ac8e16e16296df9f8edf8c",
+    "json_api_kit/adapters/active_record/pagination/order/position.rb": "56ac1b2d8c700cc96a289801abf148559d8d2b9da4b389fd56e2b83af6974c59",
+    "json_api_kit/adapters/active_record/page/window.rb": "e84f884c46e645d55a23f843f4c8be5c9a81f686cd8e0fed953b2c7616cfd039",
+    "json_api_kit/adapters/active_record/page/per_owner.rb": "b28d4670779c8fbb7d9d49353b5a242cdf95b0032cf1393fc63d0f525085e0d0",
+    "json_api_kit/adapters/active_record/page/requested/after.rb": "b81c2309fb2d23c0efef2129a88257cc30770378559c478eef1f28f02b8972ec",
+    "json_api_kit/adapters/active_record/page/requested/before.rb": "7a8027e90ea7cae2bc2baa174bd21633bd278c18a4fe493b4893646075013469",
+    "json_api_kit/adapters/active_record/page/requested/first.rb": "4429e6f2e0aa234b632b5ce3d61e7f209937fd6bbe1b7578360f3e7779eb0107",
+    "json_api_kit/adapters/active_record/page/requested/around.rb": "333f7e082f62426c0df19e3e8e0386686f77364c148f7bb2632a304c6e3bcc5e",
+    "json_api_kit/adapters/active_record/query/collection.rb": "d4415bf3b367a3cf00c5aaa65bc9376c3a0c412505b1be179c23a9b2e27a3683"
   }
 }
