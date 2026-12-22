@@ -1,0 +1,13 @@
+module Blinky (
+    i_clk: input  clock   ,
+    o_led: output logic<6>,
+) {
+    var count: logic<28>;
+
+    always_ff (i_clk) {
+        count += 1;
+    }
+
+    // The board's LEDs are active low.
+    assign o_led = ~count[27:22];
+}
