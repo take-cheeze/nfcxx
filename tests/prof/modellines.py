@@ -10,7 +10,7 @@ import sys
 
 def model(exe, path, run):
     out = subprocess.run([exe, path, str(run)], check=True, capture_output=True, text=True).stdout
-    return out, {f[0]: f[1:] for f in (line.split() for line in out.splitlines()) if len(f) == 7}
+    return out, {f[0]: f[1:] for f in (line.split() for line in out.splitlines()) if len(f) in (7, 8)}
 
 
 def main():
@@ -27,6 +27,22 @@ CREATE TABLE ir_lines(run_id INTEGER, object TEXT, file TEXT, function TEXT, lin
 -- 2 G instr/s and 4 GB/s: the roofs meet at 0.5 instructions a byte
 INSERT INTO runs VALUES (1, 'clock         : 2.000 GHz
 mem bandwidth : 4.00 GB/s');
+-- a record with the measured peak and caches: 8 G instr/s; L1 100, L2 20, DRAM 4 GB/s
+INSERT INTO runs VALUES (4, 'clock         : 2.000 GHz (dependent add chain)
+peak instr    : 8.00 G instr/s (independent adds and loads)
+L1 bandwidth  : 100.00 GB/s (32-byte loads; 50.00 with 8-byte)
+L2 bandwidth  : 20.00 GB/s (32-byte loads; 10.00 with 8-byte)
+mem bandwidth : 4.00 GB/s (streaming read)');
+INSERT INTO runs VALUES (5, (SELECT machine FROM runs WHERE run_id = 4));
+INSERT INTO sites VALUES (4, 1, 'far', NULL, 0, 4000);
+INSERT INTO sites VALUES (4, 2, 'mid', NULL, 0, 200);
+INSERT INTO sites VALUES (4, 3, 'near', NULL, 0, 25);
+-- intensities 4, 1, 0.2, 0.05: the roofs meet at 2 (DRAM), 0.4 (L2) and 0.08 (L1)
+INSERT INTO ir_lines VALUES (4, 'p', 'a.c', 'cpu', 1, 4000, 500, 500, 0, 0, 0);
+INSERT INTO ir_lines VALUES (4, 'p', 'a.c', 'far', 2, 1000, 500, 500, 0, 0, 0);
+INSERT INTO ir_lines VALUES (4, 'p', 'a.c', 'mid', 3, 200, 500, 500, 0, 0, 0);
+INSERT INTO ir_lines VALUES (4, 'p', 'a.c', 'near', 4, 50, 500, 500, 0, 0, 0);
+INSERT INTO sites VALUES (5, 1, 'proxy', 400, 100, 100);
 INSERT INTO runs VALUES (2, NULL);
 INSERT INTO runs VALUES (3, NULL);
 INSERT INTO sites VALUES (1, 1, 'dense', NULL, 0, 1000);
@@ -51,6 +67,17 @@ INSERT INTO ir_lines VALUES (3, 'p', 'a.c', 'dense', 1, 10, NULL, NULL, NULL, NU
     assert out.count("twice") == 2 and rows["twice"] == ["8", "0", "inf", "2.00", "n/a", "compute"], out
     assert "2 accesses of unknown size" in out, out
     assert out.index("stream") < out.index("dense"), out  # by traffic
+    assert "clock x 1 IPC" in out, out
+    out, rows = model(exe, path, 4)
+    assert "8.00 G instr/s (measured); GB/s: L1 100.00, L2 20.00, DRAM 4.00" in out, out
+    # function: work, traffic, intensity, attainable (L1's ceiling), eff, bound, data
+    assert rows["cpu"] == ["4000", "1000", "4.0000", "8.00", "n/a", "compute", "n/a"], out
+    assert rows["far"] == ["1000", "1000", "1.0000", "8.00", "3.1%", "mem-if-DRAM", "DRAM"], out
+    assert rows["mid"] == ["200", "1000", "0.2000", "8.00", "12.5%", "mem-if-L2", "L2"], out
+    assert rows["near"] == ["50", "1000", "0.0500", "5.00", "40.0%", "memory", "L1"], out
+    out, rows = model(exe, path, 5)
+    assert "PROXY" in out and "peak 8.00 G instr/s (measured), DRAM bandwidth 4.00" in out, out
+    assert rows["proxy"] == ["400", "100", "4.0000", "8.00", "50.0%", "compute"], out
     out, rows = model(exe, path, 2)
     assert "no clock or bandwidth" in out and rows["dense"] == ["10", "8", "1.2500", "n/a", "n/a", "n/a"], out
     out, rows = model(exe, path, 3)

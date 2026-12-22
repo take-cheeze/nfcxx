@@ -15,10 +15,14 @@
 #                            luajit/bind/bind.lua runs with NFCAST_BIND=1 (early binding of library fields), plain and with the tier;
 #                            luajit/ffi/ffi.lua with NFCAST_FFI=1 (the ffi library), likewise
 #   - tests/ast/counts/loop.lua  the node-evaluation count (State::stats.node_evals, in a -DNFCAST_COUNT_NODES build) of a known program: 28
+#   - tests/ast/counts/*.lua  the counts per line of that build (NFCAST_COUNT_LINES, lines.py): lines.lua, bytes.lua, grow.lua, and
+#                            sql.lua for the SQL machine (needs SQLite's source: scripts/setup-sqlvm.sh fetches it; skipped without)
 #   NFCXX_BACKEND=pathb|gcc|qbe   (default: pathb and gcc)
 #                            cases/inline_loops.lua ends in a deep recursion (pcall of an infinite one) that the engine cuts at
 #                            State::max_depth = 1500 levels, a depth it sizes for about 1 KB of C++ stack per level: on Path B it needs
 #                            the stack of the frames of the SSA route (docs/notes/pathb-ssa-qbe.md, "Frames"), not gcc's
+#   - tests/ast/counts/jitbytes.lua  the bytes per line of the JIT's counters and of the count build, exact; no tier takes work
+#                            over in either count run
 #   - tests/ast/jit.cpp      the machine-code tier for loops (docs/notes/ast.md, "JIT") against the interpreter, with its counters;
 #                            the driver cases also run once with the tier on and --jit (the seventh configuration)
 #   - tests/ast/profile/jit_hot.lua  the driver's --jit-profile report (the sampling profiler of the loops, nfcast_jitprof.hpp) names
@@ -220,7 +224,15 @@ for be in $backends; do
       { echo "FAIL $be ast jit tier-up without a C tier"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
     tu NFCAST_JIT_TIERUP=0 && grep -q "jit_tierups=0$" "$out/tierup.err" && grep -q "^tier-osr: runs=0 " "$out/tierup.err" ||
       { echo "FAIL $be ast jit tier-up off"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
-    [ $tu_ok = 1 ] && echo "ok   $be ast jit tier-up: jit_count.lua's loops leave machine code for the C tier at 100 iterations, stay in it when the C tier fails, and never leave with NFCAST_JIT_TIERUP=0"
+    # A count run keeps the C tier out: no tier-up, and the file is the one a run without the tier-up writes.
+    for t in 0 100; do
+      tu NFCAST_JIT_TIERUP=$t NFCAST_JIT_COUNT="$out/tierup.$t.cg" && grep -q "jit_tierups=0$" "$out/tierup.err" &&
+        grep -q "^tier-osr: runs=0 " "$out/tierup.err" && grep -q " compiles=0 " "$out/tierup.err" ||
+        { echo "FAIL $be ast jit counts with the tier-up at $t"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
+    done
+    cmp -s <(grep -v '^pid:' "$out/tierup.0.cg") <(grep -v '^pid:' "$out/tierup.100.cg") ||
+      { echo "FAIL $be ast jit counts: the tier-up changed the counts"; tu_ok=0; fail=1; }
+    [ $tu_ok = 1 ] && echo "ok   $be ast jit tier-up: jit_count.lua's loops leave machine code for the C tier at 100 iterations, stay in it when the C tier fails, and never leave with NFCAST_JIT_TIERUP=0 or in a count run"
     # With the profile on too (NFCAST_TIER_PROFILE, NFCXX_PROFILE), the samples go into the profile file as the 0xFFFFFFFB chunk
     # (docs/notes/profile-format.md, "JIT instruction samples"), which only it names the loop in by its long name.
     rm -f "$out/jitprof.prof"
@@ -262,6 +274,18 @@ for be in $backends; do
     else
       echo "FAIL $be ast line counts"; cat "$out/lines.err"; fail=1
     fi
+    if (cd tests/ast/counts && NFCAST_COUNT_LINES="$cdir/bytes.cg" NFCXX_BACKEND=$be "$cdir/driver" bytes.lua > "$out/bytes.out") &&
+       python3 -I tests/ast/counts/lines.py bytes "$cdir/bytes.cg"; then
+      echo "ok   $be ast byte counts: the bytes each line of tests/ast/counts/bytes.lua reads and writes, built-ins included"
+    else
+      echo "FAIL $be ast byte counts"; fail=1
+    fi
+    if (cd tests/ast/counts && NFCAST_FFI=1 NFCAST_COUNT_LINES="$cdir/grow.cg" NFCXX_BACKEND=$be "$cdir/driver" grow.lua > "$out/grow.out") &&
+       python3 -I tests/ast/counts/lines.py grow "$cdir/grow.cg"; then
+      echo "ok   $be ast growth counts: the bytes of table growth, next's scan, pattern re-reads and ffi strings (tests/ast/counts/grow.lua)"
+    else
+      echo "FAIL $be ast growth counts"; fail=1
+    fi
     if [ -n "${LUA:-}" ] && "$LUA" -v 2>&1 | grep -q '^Lua 5\.4\.9\b'; then
       if (cd tests/ast/counts && "$LUA" ../../lua54bc/dump.lua lines.lua "$cdir/lines.luac" full) &&
          NFCAST_COUNT_LINES="$cdir/lines.bc.cg" NFCXX_BACKEND=$be "$cdir/driver" "$cdir/lines.luac" > "$out/lines.bc.out" &&
@@ -270,6 +294,52 @@ for be in $backends; do
       else
         echo "FAIL $be ast bytecode line counts"; fail=1
       fi
+      if (cd tests/ast/counts && "$LUA" ../../lua54bc/dump.lua bytes.lua "$cdir/bytes.luac" full) &&
+         NFCAST_COUNT_LINES="$cdir/bytes.bc.cg" NFCXX_BACKEND=$be "$cdir/driver" "$cdir/bytes.luac" > "$out/bytes.bc.out" &&
+         cmp -s "$out/bytes.out" "$out/bytes.bc.out" && python3 -I tests/ast/counts/lines.py bytes "$cdir/bytes.bc.cg"; then
+        echo "ok   $be ast bytecode byte counts: the same bytes per line as the AST interpreter's"
+      else
+        echo "FAIL $be ast bytecode byte counts"; fail=1
+      fi
+      if (cd tests/ast/counts && "$LUA" ../../lua54bc/dump.lua grow.lua "$cdir/grow.luac" full) &&
+         NFCAST_FFI=1 NFCAST_COUNT_LINES="$cdir/grow.bc.cg" NFCXX_BACKEND=$be "$cdir/driver" "$cdir/grow.luac" > "$out/grow.bc.out" &&
+         cmp -s "$out/grow.out" "$out/grow.bc.out" && python3 -I tests/ast/counts/lines.py grow "$cdir/grow.bc.cg"; then
+        echo "ok   $be ast bytecode growth counts: the same bytes per line as the AST interpreter's"
+      else
+        echo "FAIL $be ast bytecode growth counts"; fail=1
+      fi
+    fi
+  fi
+  # The SQL machine's counts per instruction: the count build once more with the machine, SQLite and the driver with the sql library.
+  if [ -x "$cdir/driver" ]; then
+    if ! NFCXX_BACKEND=$be scripts/setup-sqlvm.sh > "$cdir/sqlvm.log" 2>&1 && [ ! -f build/sqlite/src/sqlite3.c ]; then
+      echo "skip $be ast sql counts: no SQLite source (scripts/setup-sqlite.sh --src-only)"
+    else
+      sobjs=("$cdir/sql_machine.o" "$cdir/sql_driver.o"); spids=(); sbad=0
+      (NFCXX_BACKEND=$be ./nfcxx -c -O2 -DNFCAST_COUNT_NODES -I lib/ast -I build/sqlvm/src lib/ast/nfcast_sqlvm.cpp -o "$cdir/sql_machine.o" > "$cdir/sql_machine.o.log" 2>&1) & spids+=($!)
+      (NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast -I build/sqlvm/src tests/ast/sqlvm/driver.cpp -o "$cdir/sql_driver.o" > "$cdir/sql_driver.o.log" 2>&1) & spids+=($!)
+      for p in "${spids[@]}"; do wait "$p" || sbad=1; done
+      for o in "${cobjs[@]}"; do [ "$(basename "$o")" = driver.o ] || sobjs+=("$o"); done
+      if [ $sbad = 0 ] && NFCXX_BACKEND=$be ./nfcxx "${sobjs[@]}" "build/sqlvm/$be/nfcast_sqlvm_shim.o" -o "$cdir/sqldriver" -lpthread -ldl -lm > "$cdir/sqllink.log" 2>&1 &&
+         (cd tests/ast/counts && NFCAST_COUNT_LINES="$cdir/sql.cg" "$cdir/sqldriver" sql.lua > "$out/sql.out") &&
+         python3 -I tests/ast/counts/lines.py sql "$cdir/sql.cg" "$out/sql.out"; then
+        echo "ok   $be ast sql counts: each instruction of the statements of tests/ast/counts/sql.lua, with the column and record bytes"
+      else
+        echo "FAIL $be ast sql counts"; head -10 "$cdir"/sql*.log | grep -v prelinker; fail=1
+      fi
+    fi
+    # The bytes of the JIT's counters (docs/notes/ast.md, "JIT counts") against the count build's, on one program: exact figures for
+    # both. And with the line counts no compiled tier runs, so that the file has the whole program.
+    jb() { (cd tests/ast/counts && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=100 NFCAST_TIER_CACHE="$out/tcache/jitbytes" "$@"); }
+    if jb NFCAST_COUNT_LINES="$cdir/jitbytes.cg" "$cdir/driver" --stats --jit jitbytes.lua > "$out/jitbytes.out" 2> "$out/jitbytes.err" &&
+       grep -q " compiles=0 " "$out/jitbytes.err" && grep -q "jit_compiled=0 " "$out/jitbytes.err" &&
+       python3 -I tests/ast/counts/lines.py jitinterp "$cdir/jitbytes.cg" &&
+       jb NFCAST_JIT_COUNT="$out/jitbytes.cg" "$out/driver" --stats --jit jitbytes.lua > "$out/jitbytes.jit.out" 2> "$out/jitbytes.jit.err" &&
+       cmp -s "$out/jitbytes.out" "$out/jitbytes.jit.out" && grep -q " compiles=0 " "$out/jitbytes.jit.err" &&
+       python3 -I tests/ast/counts/lines.py jit "$out/jitbytes.cg"; then
+      echo "ok   $be ast jit byte counts: the JIT's bytes per line of tests/ast/counts/jitbytes.lua are the interpreter's, no tier taking work over"
+    else
+      echo "FAIL $be ast jit byte counts"; cat "$out/jitbytes.err" "$out/jitbytes.jit.err" 2>/dev/null; fail=1
     fi
   fi
   [ $cnt_ok = 1 ] && echo "ok   $be ast node counts: tests/ast/counts/loop.lua makes 28 node evaluations in the count build (-DNFCAST_COUNT_NODES), 0 in the default build"

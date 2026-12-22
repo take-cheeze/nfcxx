@@ -1,0 +1,1 @@
+- `tools/prof/complexity` takes the least time of the runs of one size for a `--profile` site, not the mean, counts time fits within 2% as alike, and says when a size was run once only: single or averaged runs gave unstable verdicts.

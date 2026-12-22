@@ -3,7 +3,9 @@
  *
  *   complexity DB [--top N] [RUN...]
  *
- * The runs are those given, or every run of DB that has a size (prof2sql --size). Two or more runs of one size are averaged.
+ * The runs are those given, or every run of DB that has a size (prof2sql --size). Two or more runs of one size are averaged,
+ * except for the times: what else the machine does only adds to a time, so the least one is taken. Times also count two fits
+ * within TIME_NOISE of each other as alike. One run a size is not enough for times, and the output says so.
  * Each quantity is fitted as y = a + b g(n) for g = 1, log n, n, n log n, n^2 and n^3:
  *   per source line and for the whole program (ir_lines, from --profile-ir): instructions, and bytes loaded and stored
  *   per site (sites, from --profile): exclusive time and allocated bytes
@@ -29,6 +31,7 @@
 #define MAX_SIZES 256
 #define MODELS 6
 #define NOISE 0.002 /* errors below this are exact fits */
+#define TIME_NOISE 0.02 /* the same for times: the least of a few runs still varies by about this much */
 #define CLOSE 1.5   /* a fit within this factor of the best is about as good */
 #define UNFIT 0.10
 
@@ -74,8 +77,8 @@ static double fit(int m, const double *y, double floor) {
   return sqrt(err / nsizes);
 }
 
-/* the verdict on Y into OUT */
-static void classify(const double *y, char *out, size_t size) {
+/* the verdict on Y into OUT; errors below NOISE_FLOOR are not told apart */
+static void classify(const double *y, double noise_floor, char *out, size_t size) {
   double err[MODELS], best = HUGE_VAL, max = 0, limit;
   int i, m, first = -1, second = -1;
   for (i = 0; i < nsizes; i++)
@@ -92,11 +95,11 @@ static void classify(const double *y, char *out, size_t size) {
     snprintf(out, size, "none");
     return;
   }
-  limit = best * CLOSE > NOISE ? best * CLOSE : NOISE;
+  limit = best * CLOSE > noise_floor ? best * CLOSE : noise_floor;
   for (m = 0; m < MODELS && second < 0; m++) {
     if (err[m] > limit) continue;
     if (first < 0) first = m;
-    else if (best > NOISE) second = m;
+    else if (best > noise_floor) second = m;
   }
   if (second < 0) snprintf(out, size, "%s", model_names[first]);
   else snprintf(out, size, "%s|%s", model_names[first], model_names[second]);
@@ -152,7 +155,8 @@ static const char *short_key(const char *key) {
   return *p == ':' ? start : key;
 }
 
-static void print_table(table *t, const char *what, const char *const names[2], size_t top) {
+/* NOISE0 is the noise floor of the first quantity; the second is always a count */
+static void print_table(table *t, const char *what, const char *const names[2], double noise0, size_t top) {
   size_t i;
   int q;
   if (t->n == 0) return;
@@ -162,7 +166,7 @@ static void print_table(table *t, const char *what, const char *const names[2], 
     printf("%-40s", short_key(t->v[i].key));
     for (q = 0; q < 2; q++) {
       char verdict[32], exp[16];
-      classify(t->v[i].y[q], verdict, sizeof verdict);
+      classify(t->v[i].y[q], q == 0 ? noise0 : NOISE, verdict, sizeof verdict);
       exponent(t->v[i].y[q], exp, sizeof exp);
       printf(" %-14s %5s %14.0f ", verdict, exp, t->v[i].y[q][nsizes - 1]);
     }
@@ -198,8 +202,9 @@ static int size_index(double n) {
 }
 
 /* Fills T from the rows (key, size, quantity 0, quantity 1) of a query: each is the sum over one size's runs that have
- * the table, and COUNTS says how many those are, so the value is their mean (a key missing from a run counts as zero). */
-static void collect(table *t, sqlite3_stmt *st, const double *counts) {
+ * the table, and COUNTS says how many those are, so the value is their mean (a key missing from a run counts as zero).
+ * With LEAST, quantity 0 is already the least of those runs' values and is taken as it is. */
+static void collect(table *t, sqlite3_stmt *st, const double *counts, int least) {
   int rc;
   while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
     const char *key = (const char *)sqlite3_column_text(st, 0);
@@ -207,7 +212,7 @@ static void collect(table *t, sqlite3_stmt *st, const double *counts) {
     series *s;
     if (i < 0 || key == NULL) continue;
     s = row(t, key);
-    for (q = 0; q < 2; q++) s->y[q][i] = sqlite3_column_double(st, 2 + q) / counts[i];
+    for (q = 0; q < 2; q++) s->y[q][i] = sqlite3_column_double(st, 2 + q) / (least && q == 0 ? 1 : counts[i]);
   }
   if (rc != SQLITE_DONE) exit(fail("read error"));
   sqlite3_finalize(st);
@@ -291,29 +296,33 @@ int main(int argc, char **argv) {
                        " FROM ir_lines l JOIN runs r USING (run_id) WHERE l.run_id IN (%s) GROUP BY r.input_size;"
                      : "SELECT 'whole program', r.input_size, SUM(l.instructions), 0"
                        " FROM ir_lines l JOIN runs r USING (run_id) WHERE l.run_id IN (%s) GROUP BY r.input_size;");
-    collect(&total, st, counts);
+    collect(&total, st, counts, 0);
     st = query(bytes ? "SELECT l.file || ':' || l.line || ' ' || l.function AS k, r.input_size, SUM(l.instructions),"
                        " SUM(l.load_bytes + l.store_bytes) FROM ir_lines l JOIN runs r USING (run_id)"
                        " WHERE l.run_id IN (%s) GROUP BY k, r.input_size ORDER BY k;"
                      : "SELECT l.file || ':' || l.line || ' ' || l.function AS k, r.input_size, SUM(l.instructions), 0"
                        " FROM ir_lines l JOIN runs r USING (run_id) WHERE l.run_id IN (%s) GROUP BY k, r.input_size ORDER BY k;");
-    collect(&lines, st, counts);
+    collect(&lines, st, counts, 0);
     order_by = 0;
-    print_table(&total, "", line_names, 1);
-    print_table(&lines, "line", line_names, top);
+    print_table(&total, "", line_names, NOISE, 1);
+    print_table(&lines, "line", line_names, NOISE, top);
     if (bytes) { /* a line can move far more than its instructions show: a bulk copy */
       order_by = 1;
-      print_table(&lines, "line, by bytes", line_names, top);
+      print_table(&lines, "line, by bytes", line_names, NOISE, top);
     }
   }
   read_sizes("sites", counts);
   if (enough("--profile")) {
     found = 1;
-    st = query("SELECT s.name AS k, r.input_size, SUM(s.exclusive_ns), SUM(s.alloc_bytes) FROM sites s JOIN runs r USING (run_id)"
-               " WHERE s.run_id IN (%s) GROUP BY k, r.input_size ORDER BY k;");
-    collect(&sites, st, counts);
+    for (i = 0; i < nsizes && counts[i] >= 2; i++) {}
+    if (i < nsizes) printf("  one run at some sizes: the times are unreliable; repeat each size (the least time is taken)\n");
+    /* a run's rows of one name are summed first (two objects may each have a static function of that name) */
+    st = query("SELECT k, input_size, MIN(ns), SUM(bytes) FROM (SELECT s.name AS k, r.input_size AS input_size,"
+               " SUM(s.exclusive_ns) AS ns, SUM(s.alloc_bytes) AS bytes FROM sites s JOIN runs r USING (run_id)"
+               " WHERE s.run_id IN (%s) GROUP BY k, s.run_id) GROUP BY k, input_size ORDER BY k;");
+    collect(&sites, st, counts, 1);
     order_by = 0;
-    print_table(&sites, "site", site_names, top);
+    print_table(&sites, "site", site_names, TIME_NOISE, top);
   }
   sqlite3_close(db);
   free(run_list);

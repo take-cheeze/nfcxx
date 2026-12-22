@@ -147,6 +147,15 @@ def mach_eh_archive(root, out, ldrt_lib)
   lib
 end
 
+# A -static link: GCC ships no libgcc_s.a (the unwinder is libgcc_eh.a there), and the links name -lgcc_s, the script below
+# too. The driver adds -L of this directory to a -static link (scripts/nfcxx-pathb.rb), where the name is a script for gcc_eh.
+static_stub = "#{out}/static/libgcc_s.a"
+unless File.file?(static_stub)
+  FileUtils.mkdir_p("#{out}/static")
+  File.write("#{static_stub}.#{Process.pid}", "INPUT ( -lgcc_eh )\n")
+  File.rename("#{static_stub}.#{Process.pid}", static_stub)
+end
+
 cpfe = env("PATHB_CPFE") || "#{root}/build/pathb/cmake/bin/cpfe"
 darwin = Open3.capture2("uname", "-s")[0].chomp == "Darwin"
 if File.file?(File.join(File.dirname(cpfe), "eh-tables")) && !cc_bin.include?("cosmocc") && darwin

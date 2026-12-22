@@ -124,6 +124,7 @@ struct GlobalNode : Node {
   int target_kind() const override { return 3; }
   Value eval(Frame& f) override {
     count_node(f, *this);
+    count_bytes_at(*this, sizeof(Value), 0);
     Table* g = f.S->globals;
     long i = cache;
     if (static_cast<unsigned long>(i) < g->hcap && g->nodes[i].key.t == T_STR && g->nodes[i].key.o == name) {
@@ -144,6 +145,7 @@ struct GlobalNode : Node {
   void assign(Frame& f, const Value& v) {
     State& S = *f.S;
     Table* g = S.globals;
+    count_bytes_at(*this, 0, sizeof(Value));
     long i = cache;
     if (!(static_cast<unsigned long>(i) < g->hcap && g->nodes[i].key.t == T_STR && g->nodes[i].key.o == name)) {
       i = g->find_str(name);
@@ -927,6 +929,7 @@ struct IndexBase : Node {
     } else {
       k = key_->eval(f);
     }
+    count_bytes_at(*this, sizeof(Value), 0);
     return get(f, o, k);
   }
   // The value of o[k] once both are evaluated.
@@ -1074,6 +1077,7 @@ struct FieldBase : Node {
   Value eval(Frame& f) override {
     count_node(f, *this);
     Value o = obj_->eval(f);
+    count_bytes_at(*this, sizeof(Value), 0);
     return get(f, o);
   }
   virtual Value get(Frame& f, const Value& o) = 0;
@@ -1244,6 +1248,7 @@ struct SetIndexBase : Node {
         v = val_->eval(f);
       }
     }
+    count_bytes_at(*this, 0, sizeof(Value));
     put(f, o, k, v);
     return Value();
   }
@@ -1302,6 +1307,7 @@ struct SetFieldBase : Node {
     } else {
       v = val_->eval(f);
     }
+    count_bytes_at(*this, 0, sizeof(Value));
     put(f, o, v);
     return Value();
   }
@@ -1571,7 +1577,11 @@ struct MethodBase : Node {
     run(f, r);
     return C_NORMAL;
   }
-  void run(Frame& f, Rets& out) { run_with(f, out, obj_->eval(f)); }
+  void run(Frame& f, Rets& out) {
+    Value o = obj_->eval(f);
+    count_bytes_at(*this, sizeof(Value), 0);  // the method looked up
+    run_with(f, out, o);
+  }
   // The call once the receiver is evaluated.
   virtual void run_with(Frame& f, Rets& out, const Value& o) = 0;
 
@@ -1755,9 +1765,11 @@ struct TableNode : Node {
         if (i + 1 == last && it.val->is_multi()) {
           Rets r;
           it.val->evalMulti(f, r);
+          count_bytes_at(*this, 0, sizeof(Value) * static_cast<std::size_t>(r.n));
           for (int k = 0; k < r.n; ++k) store_pos(S, t, idx++, r.p[k]);
         } else {
           Value v = it.val->eval(f);
+          count_bytes_at(*this, 0, sizeof(Value));
           store_pos(S, t, idx++, v);
         }
       } else {
@@ -1777,6 +1789,7 @@ struct TableNode : Node {
           f.line = line;
           S.rt_error("table index is NaN");
         }
+        count_bytes_at(*this, 0, sizeof(Value));
         t->set(S, k, v);
       }
     }
@@ -2289,7 +2302,7 @@ struct ForInNode : Node {
       for (;;) {
         Value key, val;
         bool found = false;
-        while (pos < t->asize + t->hcap) {
+        while (pos < t->asize + t->hcap) {  // an empty slot passed is a value read, as in Table::next
           if (pos < t->asize) {
             if (!t->arr[pos].is_nil()) {
               key = Value::integer(static_cast<std::int64_t>(pos) + 1);
@@ -2306,8 +2319,10 @@ struct ForInNode : Node {
           }
           ++pos;
           if (found) break;
+          count_bytes_at(*this, sizeof(Value), 0);
         }
         if (!found) break;
+        count_bytes_at(*this, 2 * sizeof(Value), 0);
         bind(f, key, val);
         int c = body_->exec(f);
         if (c == C_BREAK) break;
@@ -2328,6 +2343,7 @@ struct ForInNode : Node {
           v = index_slow(S, Value::table(t), Value::integer(i), nullptr);
         }
         if (v.is_nil()) break;
+        count_bytes_at(*this, sizeof(Value), 0);
         bind(f, Value::integer(i), v);
         int c = body_->exec(f);
         if (c == C_BREAK) break;
@@ -2346,6 +2362,7 @@ struct ForInNode : Node {
       S.top = ab + 3;
       Rets r;
       f.line = line;
+      count_bytes_at(*this, 0, 0);  // what the iterator reads is the `for`'s, not the body's last line's
       call_value(S, ab[0], ab + 1, 2, r, nullptr);
       S.top = ab;
       Value first = r.first();
@@ -2514,6 +2531,7 @@ struct VarargPackNode : Node {
     State& S = *f.S;
     Table* t = S.new_table(static_cast<std::uint32_t>(f.nva), 1);
     Value tv = Value::table(t);
+    count_bytes_at(*this, 0, sizeof(Value) * static_cast<std::size_t>(f.nva + 1));
     for (int i = 0; i < f.nva; ++i) t->set_int(S, i + 1, f.va[i]);
     t->set_str(S, S.str("n"), Value::integer(f.nva));
     return tv;

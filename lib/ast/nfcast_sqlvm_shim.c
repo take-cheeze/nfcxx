@@ -406,6 +406,14 @@ void nfcsq_get(sqlite3_stmt *st, int reg, nfcsq_val *out) {
 
 void nfcsq_get_result(sqlite3_stmt *st, int reg, nfcsq_val *out) { plain(&((Vdbe *)st)->aMem[reg], out); }
 
+long long nfcsq_size(sqlite3_stmt *st, int reg) {
+  Mem *m = &((Vdbe *)st)->aMem[reg];
+  u16 f = m->flags;
+  if (f & MEM_Null) return 0;
+  if (f & (MEM_Str | MEM_Blob)) return (long long)m->n + ((f & MEM_Zero) ? m->u.nZero : 0);
+  return (f & (MEM_Int | MEM_Real | MEM_IntReal)) ? 8 : 0;
+}
+
 void nfcsq_value(sqlite3_value *v, nfcsq_val *out) { plain((Mem *)v, out); }
 
 void nfcsq_set(sqlite3_stmt *st, int reg, const nfcsq_val *v) {

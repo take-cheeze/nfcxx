@@ -17,8 +17,8 @@
 #define NFCXX_ISA_AVX512F (1u << 4)
 
 /* flags for nfcxx_machine_probe_ex() */
-#define NFCXX_MACHINE_SKIP_CLOCK (1u << 0)
-#define NFCXX_MACHINE_SKIP_BW (1u << 1)
+#define NFCXX_MACHINE_SKIP_CLOCK (1u << 0) /* the clock and the peak instruction rate */
+#define NFCXX_MACHINE_SKIP_BW (1u << 1)    /* the L1, L2 and memory bandwidths */
 
 typedef struct nfcxx_machine {
   int ncpu_online;     /* sysconf(_SC_NPROCESSORS_ONLN) */
@@ -34,7 +34,13 @@ typedef struct nfcxx_machine {
   char cpu_model[128]; /* from "model name" in /proc/cpuinfo */
   uint32_t isa_flags;  /* NFCXX_ISA_* bits */
   double clock_ghz;    /* dependent integer add chain, best of 5 */
-  double mem_bw_gbs;   /* streaming read-sum, best of 3, GB = 1e9 bytes */
+  double mem_bw_gbs;   /* streaming read, best of 3, GB = 1e9 bytes */
+  double peak_gips;    /* independent instructions retired per ns (G instr/s), best of 7 */
+  double l1_bw_gbs;    /* read bandwidth from L1d with the widest loads (bw_vec_bytes) */
+  double l2_bw_gbs;    /* the same from L2 */
+  double l1_bw8_gbs;   /* read bandwidth from L1d with 8-byte loads */
+  double l2_bw8_gbs;   /* the same from L2 */
+  uint32_t bw_vec_bytes; /* the load width of l1_bw_gbs, l2_bw_gbs and mem_bw_gbs */
 } nfcxx_machine;
 
 /* Fills *m with everything. Returns 0 on success, -1 if m is NULL. */

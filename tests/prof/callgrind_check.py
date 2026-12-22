@@ -77,10 +77,10 @@ def parse(path):
                 callee = ref(line[4:])
                 fn(callee)
             elif line.startswith("calls="):
-                count, a, b = line[6:].split()
+                # the target is relative to the last cost line's position and does not replace it (as in callgrind's
+                # dump.c): the cost line that follows gives the call's own position relative to the one before it
+                count, a, _ = line[6:].split()
                 target = pos(a, ipos)
-                ipos = target
-                lpos = pos(b, lpos)
                 calls_to[callee] = calls_to.get(callee, 0) + int(count)
                 if fn(callee)["entry"] is None:
                     fn(callee)["entry"] = target

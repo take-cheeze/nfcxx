@@ -138,7 +138,9 @@ void b_tostring(State& S, Args a, Rets& r, Native&) {
     r.push(a.v[0]);
     return;
   }
-  r.push(S.strv(S.tostring(a.v[0])));
+  auto text = S.tostring(a.v[0]);
+  count_bytes(0, text.size());
+  r.push(S.strv(text));
 }
 
 void b_tonumber(State& S, Args a, Rets& r, Native&) {
@@ -147,7 +149,7 @@ void b_tonumber(State& S, Args a, Rets& r, Native&) {
     Value out;
     if (a.v[0].is_number()) {
       r.push(a.v[0]);
-    } else if (a.v[0].t == T_STR && string_to_number(a.v[0].s()->view(), &out)) {
+    } else if (a.v[0].t == T_STR && (count_bytes(a.v[0].s()->len, 0), true) && string_to_number(a.v[0].s()->view(), &out)) {
       r.push(out);
     } else {
       r.push(Value());
@@ -158,6 +160,7 @@ void b_tonumber(State& S, Args a, Rets& r, Native&) {
   if (a.v[0].t != T_STR) type_err(S, a, 1, "tonumber", "string");
   if (base < 2 || base > 36) S.arg_error(2, "tonumber", "base out of range");
   std::string_view sv = a.v[0].s()->view();
+  count_bytes(sv.size(), 0);
   std::size_t i = 0;
   while (i < sv.size() && std::isspace(static_cast<unsigned char>(sv[i]))) ++i;
   bool neg = false;
@@ -193,6 +196,7 @@ void b_next(State& S, Args a, Rets& r, Native&) {
   Table* t = check_table(S, a, 1, "next");
   Value k = a[1], v;
   if (t->next(S, k, v)) {
+    count_bytes(2 * sizeof(Value), 0);
     r.push(k);
     r.push(v);
   } else {
@@ -213,6 +217,7 @@ void b_ipairs_iter(State& S, Args a, Rets& r, Native&) {
     r.push(Value());
     return;
   }
+  count_bytes(sizeof(Value), 0);
   r.push(Value::integer(i));
   r.push(v);
 }
@@ -243,6 +248,7 @@ void b_pairs(State& S, Args a, Rets& r, Native&) {
 void b_rawget(State& S, Args a, Rets& r, Native&) {
   Table* t = check_table(S, a, 1, "rawget");
   check_any(S, a, 2, "rawget");
+  count_bytes(sizeof(Value), 0);
   r.push(t->get(a.v[1]));
 }
 
@@ -252,6 +258,7 @@ void b_rawset(State& S, Args a, Rets& r, Native&) {
   check_any(S, a, 3, "rawset");
   if (a.v[1].is_nil()) S.rt_error("table index is nil");
   if (a.v[1].t == T_FLT && a.v[1].d != a.v[1].d) S.rt_error("table index is NaN");
+  count_bytes(0, sizeof(Value));
   t->set(S, a.v[1], a.v[2]);
   r.push(a.v[0]);
 }
@@ -467,6 +474,8 @@ void s_sub(State& S, Args a, Rets& r, Native&) {
   String* s = check_str(S, a, 1, "sub");
   std::int64_t i = posrelat_start(check_int(S, a, 2, "sub"), s->len);
   std::int64_t j = getendpos(opt_int(S, a, 3, "sub", -1), s->len);
+  std::uint64_t n = i <= j ? static_cast<std::uint64_t>(j - i + 1) : 0;
+  count_bytes(n, n);
   if (i <= j) r.push(S.strv(std::string_view(s->data() + i - 1, static_cast<std::size_t>(j - i + 1))));
   else r.push(S.strv(""));
 }
@@ -475,6 +484,7 @@ void s_upper(State& S, Args a, Rets& r, Native&) {
   String* s = check_str(S, a, 1, "upper");
   std::string out(s->view());
   for (char& c : out) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  count_bytes(out.size(), out.size());
   r.push(S.strv(out));
 }
 
@@ -482,6 +492,7 @@ void s_lower(State& S, Args a, Rets& r, Native&) {
   String* s = check_str(S, a, 1, "lower");
   std::string out(s->view());
   for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  count_bytes(out.size(), out.size());
   r.push(S.strv(out));
 }
 
@@ -489,6 +500,7 @@ void s_reverse(State& S, Args a, Rets& r, Native&) {
   String* s = check_str(S, a, 1, "reverse");
   std::string out(s->view());
   std::reverse(out.begin(), out.end());
+  count_bytes(out.size(), out.size());
   r.push(S.strv(out));
 }
 
@@ -508,6 +520,7 @@ void s_rep(State& S, Args a, Rets& r, Native&) {
     out.append(s->data(), s->len);
     if (i + 1 < n) out += sep;
   }
+  count_bytes(out.size(), out.size());
   r.push(S.strv(out));
 }
 
@@ -516,6 +529,7 @@ void s_byte(State& S, Args a, Rets& r, Native&) {
   std::int64_t pi = opt_int(S, a, 2, "byte", 1);
   std::int64_t i = posrelat_start(pi, s->len);
   std::int64_t j = getendpos(opt_int(S, a, 3, "byte", pi), s->len);
+  if (i <= j) count_bytes(static_cast<std::uint64_t>(j - i + 1), 0);
   for (std::int64_t k = i; k <= j; ++k) r.push(Value::integer(static_cast<unsigned char>(s->data()[k - 1])));
 }
 
@@ -526,6 +540,7 @@ void s_char(State& S, Args a, Rets& r, Native&) {
     if (static_cast<std::uint64_t>(c) > 255) S.arg_error(i, "char", "value out of range");
     out.push_back(static_cast<char>(c));
   }
+  count_bytes(0, out.size());
   r.push(S.strv(out));
 }
 
@@ -547,7 +562,21 @@ struct MatchState {
     const char* init;
     std::ptrdiff_t len;
   } capture[kMaxCaptures];
+#ifdef NFCAST_COUNT_NODES
+  std::uint64_t reads;  // the subject bytes the matcher read, a byte read again after backtracking counted again
+#endif
 };
+#ifdef NFCAST_COUNT_NODES
+inline void examined(MatchState* ms, std::size_t n) { ms->reads += n; }
+// the reads since the last call, charged to the running line
+inline void count_match(MatchState* ms, std::uint64_t store = 0) {
+  count_bytes(ms->reads, store);
+  ms->reads = 0;
+}
+#else
+inline void examined(MatchState*, std::size_t) {}
+inline void count_match(MatchState*, std::uint64_t = 0) {}
+#endif
 
 inline int uchar(char c) { return static_cast<unsigned char>(c); }
 
@@ -624,6 +653,7 @@ int match_bracket_class(int c, const char* p, const char* ec) {
 
 int single_match(MatchState* ms, const char* s, const char* p, const char* ep) {
   if (s >= ms->src_end) return 0;
+  examined(ms, 1);
   int c = uchar(*s);
   switch (*p) {
     case '.': return 1;
@@ -635,9 +665,11 @@ int single_match(MatchState* ms, const char* s, const char* p, const char* ep) {
 
 const char* match_balance(MatchState* ms, const char* s, const char* p) {
   if (p >= ms->p_end - 1) ms->S->rt_error("malformed pattern (missing arguments to '%b')");
+  if (s < ms->src_end) examined(ms, 1);
   if (*s != *p) return nullptr;
   int b = *p, e = *(p + 1), cont = 1;
   while (++s < ms->src_end) {
+    examined(ms, 1);
     if (*s == e) {
       if (--cont == 0) return s + 1;
     } else if (*s == b) {
@@ -689,8 +721,9 @@ const char* end_capture(MatchState* ms, const char* s, const char* p) {
 const char* match_capture(MatchState* ms, const char* s, int l) {
   l = check_capture(ms, l);
   std::size_t len = static_cast<std::size_t>(ms->capture[l].len);
-  if (static_cast<std::size_t>(ms->src_end - s) >= len && std::memcmp(ms->capture[l].init, s, len) == 0) return s + len;
-  return nullptr;
+  if (static_cast<std::size_t>(ms->src_end - s) < len) return nullptr;
+  examined(ms, len);
+  return std::memcmp(ms->capture[l].init, s, len) == 0 ? s + len : nullptr;
 }
 
 const char* match(MatchState* ms, const char* s, const char* p) {
@@ -721,6 +754,7 @@ init:
             if (*p != '[') ms->S->rt_error("missing '[' after '%f' in pattern");
             const char* ep = class_end(ms, p);
             char previous = (s == ms->src_init) ? '\0' : *(s - 1);
+            examined(ms, (s != ms->src_init) + (s < ms->src_end));
             if (!match_bracket_class(uchar(previous), p, ep - 1) && match_bracket_class(uchar(*s), p, ep - 1)) {
               p = ep;
               goto init;
@@ -800,6 +834,9 @@ void prep_state(MatchState* ms, State* S, const char* s, std::size_t ls, const c
   ms->src_end = s + ls;
   ms->p_end = p + lp;
   ms->level = 0;
+#ifdef NFCAST_COUNT_NODES
+  ms->reads = 0;
+#endif
 }
 
 bool no_specials(const char* p, std::size_t l) {
@@ -836,6 +873,7 @@ void str_find_aux(State& S, Args a, Rets& r, bool find) {
   }
   if (find && ((a.n >= 4 && a.v[3].truthy()) || no_specials(p, lp))) {
     const char* s2 = mem_find(s + init, ls - static_cast<std::size_t>(init), p, lp);
+    count_bytes(s2 ? static_cast<std::uint64_t>(s2 + lp - (s + init)) : ls - static_cast<std::size_t>(init), 0);
     if (s2) {
       r.push(Value::integer(s2 - s + 1));
       r.push(Value::integer(static_cast<std::int64_t>(s2 - s + static_cast<std::ptrdiff_t>(lp))));
@@ -855,6 +893,7 @@ void str_find_aux(State& S, Args a, Rets& r, bool find) {
       ms.matchdepth = kMaxCCalls;
       const char* e = match(&ms, s1, p);
       if (e != nullptr) {
+        count_match(&ms);
         if (find) {
           r.push(Value::integer(s1 - s + 1));
           r.push(Value::integer(e - s));
@@ -865,6 +904,7 @@ void str_find_aux(State& S, Args a, Rets& r, bool find) {
         return;
       }
     } while (s1++ < ms.src_end && !anchor);
+    count_match(&ms);
   }
   r.push(Value());
 }
@@ -886,12 +926,14 @@ void gmatch_iter(State& S, Args, Rets& r, Native& self) {
     const char* e = match(&ms, src, ps->data());
     if (e != nullptr && (e - ss->data()) != last) {
       std::int64_t np = e - ss->data();
+      count_match(&ms);
       st->set_int(S, 3, Value::integer(np));
       st->set_int(S, 4, Value::integer(np));
       push_captures(&ms, src, e, r);
       return;
     }
   }
+  count_match(&ms);
   st->set_int(S, 3, Value::integer(static_cast<std::int64_t>(ss->len) + 1));
   r.push(Value());
 }
@@ -990,6 +1032,7 @@ void s_gsub(State& S, Args a, Rets& r, Native&) {
       }
       src = lastmatch = e;
     } else if (src < ms.src_end) {
+      examined(&ms, 1);  // copied to the result
       b.push_back(*src++);
     } else {
       break;
@@ -997,6 +1040,8 @@ void s_gsub(State& S, Args a, Rets& r, Native&) {
     if (anchor) break;
   }
   b.append(src, static_cast<std::size_t>(ms.src_end - src));
+  examined(&ms, static_cast<std::size_t>(ms.src_end - src));
+  count_match(&ms, b.size());
   r.push(S.strv(b));
   r.push(Value::integer(n));
 }
@@ -1164,6 +1209,7 @@ void s_format(State& S, Args a, Rets& r, Native&) {
       if (nb > 0) b.append(buff, static_cast<std::size_t>(nb));
     }
   }
+  count_bytes(0, b.size());
   r.push(S.strv(b));
 }
 
@@ -1180,6 +1226,7 @@ std::int64_t len_of(State& S, Args a, int i, const char* fname) {
 
 Value geti(State& S, const Value& t, std::int64_t i) {
   Table* tb = t.tab();
+  count_bytes(sizeof(Value), 0);
   Value v = tb->get_int(i);
   if (v.is_nil() && tb->meta) return index_slow(S, t, Value::integer(i), nullptr);
   return v;
@@ -1187,6 +1234,7 @@ Value geti(State& S, const Value& t, std::int64_t i) {
 
 void seti(State& S, const Value& t, std::int64_t i, const Value& v) {
   Table* tb = t.tab();
+  count_bytes(0, sizeof(Value));
   if (tb->meta) setindex_slow(S, t, Value::integer(i), v, nullptr);
   else tb->set_int(S, i, v);
 }
@@ -1231,6 +1279,7 @@ void t_concat(State& S, Args a, Rets& r, Native&) {
     else S.rt_error(std::string("invalid value (") + State::type_name(v) + ") at index " + std::to_string(i) + " in table for 'concat'");
     if (i != j) b += sep;
   }
+  count_bytes(b.size(), b.size());
   r.push(S.strv(b));
 }
 
@@ -1246,6 +1295,7 @@ void t_unpack(State& S, Args a, Rets& r, Native&) {
 }
 
 void t_pack(State& S, Args a, Rets& r, Native&) {
+  count_bytes(0, sizeof(Value) * static_cast<std::size_t>(a.n + 1));
   Table* t = S.new_table(static_cast<std::uint32_t>(a.n), 1);
   for (int i = 0; i < a.n; ++i) t->set_int(S, i + 1, a.v[i]);
   t->set_str(S, S.str("n"), Value::integer(a.n));
@@ -1294,6 +1344,7 @@ struct Sorter {
     msort(v, tmp, lo, mid);
     msort(v, tmp, mid, hi);
     std::size_t i = lo, j = mid, k = lo;
+    count_bytes(2 * sizeof(Value) * (hi - lo), 2 * sizeof(Value) * (hi - lo));  // into TMP and back
     while (i < mid && j < hi) {
       if (less(v[j], v[i])) tmp[k++] = v[j++];
       else tmp[k++] = v[i++];
@@ -1697,6 +1748,7 @@ void t_clear(State& S, Args a, Rets& r, Native&) {
   Table* t = check_table(S, a, 1, "clear");
   for (std::uint32_t i = 0; i < t->asize; ++i) t->arr[i] = Value();
   for (std::uint32_t i = 0; i < t->hcap; ++i) t->nodes[i].val = Value();  // dead keys, as a removal leaves them
+  count_bytes(0, sizeof(Value) * (static_cast<std::size_t>(t->asize) + t->hcap));
   t->absent = 0;
 }
 
@@ -1824,11 +1876,14 @@ HostMember* FfiBuf::member(State&, String* name) {
       r.push(Value::integer(static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(b->bytes.data()))));
     }, "address"));
     m["get"].reset(new BufMethod([](State& S, FfiBuf* b, Args a, Rets& r) {
-      r.push(Value::integer(b->bytes[buf_index(S, b, a[0], "get")]));
+      std::size_t i = buf_index(S, b, a[0], "get");
+      count_bytes(1, 0);
+      r.push(Value::integer(b->bytes[i]));
     }, "get"));
     m["set"].reset(new BufMethod([](State& S, FfiBuf* b, Args a, Rets&) {
       std::size_t i = buf_index(S, b, a[0], "set");
       if (a[1].t != T_INT) S.rt_error("set: the byte must be an integer");
+      count_bytes(0, 1);
       b->bytes[i] = static_cast<unsigned char>(a[1].i);
     }, "set"));
     m["string"].reset(new BufMethod([](State& S, FfiBuf* b, Args a, Rets& r) {
@@ -1839,6 +1894,7 @@ HostMember* FfiBuf::member(State&, String* name) {
         if (a[0].t != T_INT || a[0].i < 0 || static_cast<std::uint64_t>(a[0].i) > b->bytes.size()) S.rt_error("string: length out of range");
         len = static_cast<std::size_t>(a[0].i);
       }
+      count_bytes(len, len);
       r.push(S.strv(std::string_view(reinterpret_cast<const char*>(b->bytes.data()), len)));
     }, "string"));
     return m;
@@ -1888,6 +1944,7 @@ void ffi_call_native(State& S, Args a, Rets& r, Native& self) {
         } else if (v.t == T_STR) {
           if (t && !ptr) bad("number expected");
           else {
+            count_bytes(v.s()->len, 0);
             strings.emplace_back(v.s()->view());
             call.pointer(strings.back().c_str());
           }
@@ -1909,7 +1966,16 @@ void ffi_call_native(State& S, Args a, Rets& r, Native& self) {
     case cdef::Type::Bool: r.push(Value::boolean(res.i != 0)); break;
     case cdef::Type::Float: r.push(Value::number(res.f)); break;
     case cdef::Type::Double: r.push(Value::number(res.d)); break;
-    case cdef::Type::Str: r.push(res.p ? S.strv(static_cast<const char*>(res.p)) : Value()); break;
+    case cdef::Type::Str: {
+      if (!res.p) {
+        r.push(Value());
+        break;
+      }
+      std::string_view text = static_cast<const char*>(res.p);
+      count_bytes(text.size(), text.size());
+      r.push(S.strv(text));
+      break;
+    }
     case cdef::Type::Ptr:
       r.push(res.p ? Value::integer(static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(res.p))) : Value());
       break;
@@ -1969,19 +2035,23 @@ void ffi_string(State& S, Args a, Rets& r, Native&) {  // ffi.string(buffer or a
   else if (a[0].t == T_INT) p = reinterpret_cast<const char*>(static_cast<std::intptr_t>(a[0].i));
   else if (!a[0].is_nil()) S.arg_error(1, "string", "address or buffer expected");
   if (!p) S.rt_error("ffi.string: a NULL pointer");
+  std::string_view text;
   if (a[1].is_nil()) {
-    r.push(S.strv(p));
+    text = p;
   } else {
     std::int64_t n = check_int(S, a, 2, "string");
     if (n < 0) S.rt_error("ffi.string: negative length");
-    r.push(S.strv(std::string_view(p, static_cast<std::size_t>(n))));
+    text = std::string_view(p, static_cast<std::size_t>(n));
   }
+  count_bytes(text.size(), text.size());
+  r.push(S.strv(text));
 }
 void ffi_buffer(State& S, Args a, Rets& r, Native&) {  // ffi.buffer(size) zeroed, or ffi.buffer(string) with a NUL after it
   FfiBuf* b = S.new_host<FfiBuf>();
   Value bv = Value::host(b);
   if (a[0].t == T_STR) {
     std::string_view s = a[0].s()->view();
+    count_bytes(s.size(), s.size());
     b->bytes.assign(s.begin(), s.end());
     b->bytes.push_back(0);
   } else {

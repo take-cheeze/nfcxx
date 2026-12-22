@@ -854,7 +854,7 @@ class Plan
     end
     host_libs = @freestanding ? [] : ["-lstdc++", "-lgcc_s"]
     atomic = @freestanding ? [] : ["-latomic"]
-    argv = ["cc", *asan_c, *ldopts, "-o", @out, *sprt, *@c_objs, *rt, *pobjs, *plink, ldrt, *shim, *vla,
+    argv = ["cc", *asan_c, *ldopts, *static_libs(ldrt), "-o", @out, *sprt, *@c_objs, *rt, *pobjs, *plink, ldrt, *shim, *vla,
             LIBC, *host_libs, "-lpthread", "-lm", *atomic]
     traced("link", "pathb") { @lines << ["RUN", *argv] }
   end
@@ -890,6 +890,11 @@ class Plan
     end
   end
 
+  # -static: where -lgcc_s is found (scripts/pathb-ldrt.rb writes it beside its archive)
+  def static_libs(ldrt)
+    @files.include?("-static") ? ["-L#{File.dirname(ldrt)}/static"] : []
+  end
+
   # A link argument as it goes to cc: the CUB archive (scripts/cuda-cub.rb's path, when it has one) goes before the -lcudart it
   # needs, as the other link routes place it. A shared link has no CUB archive.
   def link_option(x)
@@ -907,7 +912,8 @@ class Plan
     cvla = @asan ? [fact_path("asan-vla")] : []
     rt = profile_runtime_objects
     files = @files.flat_map { |x| link_option(x) }
-    argv = ["cc", *asan_c, *ldopts, *@c_objs, *rt, *files, *cvla, "-o", @out, ldrt, LIBC, "-lstdc++", "-lm", "-latomic"]
+    argv = ["cc", *asan_c, *ldopts, *static_libs(ldrt), *@c_objs, *rt, *files, *cvla, "-o", @out, ldrt, LIBC, "-lstdc++", "-lm",
+            "-latomic"]
     @lines << ["RUN", *argv]
   end
 end

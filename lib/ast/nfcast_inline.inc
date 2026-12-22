@@ -581,6 +581,7 @@ struct InlineCall : CallBase {
   // The machine-code tier's replay (CallBase::replay_) takes the place of the call, as in CallBase::run: no inlined body runs.
   Value eval(Frame& f) override {
     count_node(f, *this);
+    CountScope keep;
     if (replay_ && replay_->f == &f) return replay_->v;
     Value* ab;
     int n = prepare(f, ab);
@@ -597,6 +598,7 @@ struct InlineCall : CallBase {
   }
   void evalMulti(Frame& f, Rets& out) override {
     count_node(f, *this);
+    CountScope keep;
     if (replay_ && replay_->f == &f) {
       out.push(replay_->v);
       return;
@@ -609,6 +611,7 @@ struct InlineCall : CallBase {
   int exec(Frame& f) override {
     if (replay_ && replay_->f == &f) {
       count_node(f, *this);
+      CountScope keep;
       return C_NORMAL;
     }
     eval(f);  // counts the node
@@ -663,6 +666,7 @@ struct MethodInline : MethodBase {
     return n;
   }
   void run_with(Frame& f, Rets& out, const Value& o) override {
+    CountScope keep;
     if (o.t != T_TAB) {
       ++f.S->stats.deopts;
       respec<MethodGen>(f, this, obj_, name_, args_)->run_with(f, out, o);
@@ -676,6 +680,7 @@ struct MethodInline : MethodBase {
   }
   Value eval(Frame& f) override {
     count_node(f, *this);
+    CountScope keep;
     Value o = obj_->eval(f);
     Value r;
     if (o.t != T_TAB) {

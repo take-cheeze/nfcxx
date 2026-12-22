@@ -75,6 +75,10 @@ struct Code {
     // of the loop (a slot the loop reuses in two blocks has one register per declaration; the live-ins are in every site). Table
     // registers are not written back: the frame holds the table.
     std::vector<int> bail_slots, bail_regs;
+    // For the counters (STMT, COND): the bytes of the unit that the code had not counted when it left here, and the line they belong to.
+    // The interpreter runs the unit, and run() adds these to the loop's counts (docs/notes/ast.md, "JIT counts").
+    std::uint32_t redo_lb = 0, redo_sb = 0;
+    int line = 0;
   };
   std::vector<Site> sites;
 
@@ -105,6 +109,7 @@ struct Code {
     std::uint32_t offset;  // in the code as mapped
     std::uint32_t seg;
     int line;
+    std::uint32_t lb = 0, sb = 0;  // the bytes of table elements and globals it reads and writes each time it runs
   };
   std::vector<CountInsn> count_insns;
   struct CountCall {  // a call the code makes (`mov rax, imm64; call rax`): to the interpreter's helpers

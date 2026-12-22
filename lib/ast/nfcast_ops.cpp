@@ -399,6 +399,7 @@ Value concat_slow(State& S, Value* vals, int n, Node** nodes, bool compound) {
   if (all) {
     std::string buf;
     for (int i = 0; i < n; ++i) append_piece(buf, vals[i]);
+    count_bytes(buf.size(), buf.size());
     return S.strv(buf);
   }
   // Right to left, pairwise, as Lua does; the accumulator lives in the slot of the operand it replaces.
@@ -408,6 +409,7 @@ Value concat_slow(State& S, Value* vals, int n, Node** nodes, bool compound) {
       std::string buf;
       append_piece(buf, a);
       append_piece(buf, b);
+      count_bytes(buf.size(), buf.size());
       vals[i] = S.strv(buf);
       continue;
     }
@@ -453,6 +455,7 @@ static void enter_closure(State& S, Frame& fr, Closure* cl, Value* base, int n) 
 }
 
 void call_closure(State& S, Closure* cl, Value* args, int n, Rets& out, bool from_native) {
+  CountScope keep;
   if (S.tier && tier_dispatch(S, cl, args, n, out)) return;  // a hot numeric kernel runs as native code (nfcast_tier.cpp)
   if (S.depth >= S.max_depth) S.rt_error("stack overflow");
   Value* base = args;

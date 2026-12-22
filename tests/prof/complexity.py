@@ -66,6 +66,22 @@ CREATE TABLE sites(run_id INTEGER, name TEXT, exclusive_ns INTEGER, alloc_bytes 
         assert (row[0], row[3]) == (instr, nbytes), (line, row, p.stdout)
     site = rows(p.stdout, "site")["noisy"]
     assert site[0].startswith("n") and "n^2" not in site[0] and site[3] == "n", (site, p.stdout)
+    assert "one run at some sizes" in p.stdout, p.stdout
+    # repeated sizes: a time takes the least run, so a run slowed at every other size does not count; bytes are averaged
+    for run_id, n in enumerate(SIZES, 1):
+        again = len(SIZES) + run_id
+        db.execute("INSERT INTO runs VALUES (?, ?)", (again, n))
+        db.execute("INSERT INTO sites VALUES (?, 'slowed', ?, ?)", (run_id, 40 * n, 16 * n))
+        db.execute("INSERT INTO sites VALUES (?, 'slowed', ?, ?)", (again, 40 * n * (3 if run_id % 2 else 1), 48 * n))
+        db.execute("INSERT INTO sites VALUES (?, 'noisy', ?, ?)", (again, 80 * n, 16 * n))
+    db.commit()
+    p = run(tool, path)
+    assert p.returncode == 0 and "one run at some sizes" not in p.stdout, p.stdout
+    site = rows(p.stdout, "site")["slowed"]
+    assert (site[0], site[2], site[3], site[5]) == ("n", str(40 * SIZES[-1]), "n", str(32 * SIZES[-1])), (site, p.stdout)
+    db.execute("DELETE FROM runs WHERE run_id > ?", (len(SIZES),))
+    db.execute("DELETE FROM sites WHERE run_id > ? OR name = 'slowed'", (len(SIZES),))
+    db.commit()
     # too few sizes, and runs without a size, are refused
     p = run(tool, path, "1", "2", "3")
     assert p.returncode == 1 and "3 sizes, at least 4" in p.stdout, (p.stdout, p.stderr)

@@ -133,15 +133,39 @@ inline Proto* owner_proto(Frame& f) {
 }
 
 // The counts of a count build (NFCAST_COUNT_NODES), per source line: the counter of line LINE of P's chunk and function, which
-// lives for the rest of the process. NFCAST_COUNT_LINES=FILE writes them at exit (nfcast_core.cpp).
+// lives for the rest of the process. NFCAST_COUNT_LINES=FILE writes them at exit (nfcast_core.cpp). N is the node evaluations or
+// instructions; LB and SB the bytes read from and written to tables, strings and buffers.
 #ifdef NFCAST_COUNT_NODES
-std::uint64_t* line_count_slot(const Proto& P, int line);
+struct LineCount {
+  std::uint64_t n = 0, lb = 0, sb = 0;
+};
+LineCount* line_count_slot(const Proto& P, int line);
+LineCount* line_count_slot(const std::string& file, const std::string& function, int line);  // the SQL machine's (nfcast_sqlvm.cpp)
+extern thread_local LineCount* count_at;  // the line now running, which a built-in's bytes are charged to
+inline void count_bytes(std::uint64_t load, std::uint64_t store) {
+  if (count_at) {
+    count_at->lb += load;
+    count_at->sb += store;
+  }
+}
+// Around what runs other lines and comes back (a call, an inlined body): the bytes after it are the caller's again.
+struct CountScope {
+  LineCount* saved = count_at;
+  CountScope() {}
+  CountScope(const CountScope&) = delete;
+  ~CountScope() { count_at = saved; }
+};
+#else
+inline void count_bytes(std::uint64_t, std::uint64_t) {}
+struct CountScope {
+  CountScope() {}
+};
 #endif
 
 struct Node {
   int line = 0;
 #ifdef NFCAST_COUNT_NODES
-  std::uint64_t* count = nullptr;  // the counter of this node's line, looked up when the node first runs
+  LineCount* count = nullptr;  // the counter of this node's line, looked up when the node first runs
 #endif
   Node** slot = nullptr;  // where the parent holds this node; a rewrite stores the replacement there
   bool tail = false;      // a call that is the whole of a `return`: a tail call (set by ReturnNode; a rewrite keeps it)
@@ -191,10 +215,20 @@ __attribute__((noinline, cold)) inline void count_first(Frame& f, Node& n) { n.c
 inline void count_node(Frame& f, Node& n) {
   ++f.S->stats.node_evals;
   if (__builtin_expect(!n.count, 0)) count_first(f, n);
-  ++*n.count;
+  ++n.count->n;
+  count_at = n.count;
+}
+// Bytes of a node's own access, after count_node(f, n): charged to the node's line, whatever ran in between.
+inline void count_bytes_at(Node& n, std::uint64_t load, std::uint64_t store) {
+  if (n.count) {
+    n.count->lb += load;
+    n.count->sb += store;
+    count_at = n.count;
+  }
 }
 #else
 inline void count_node(Frame&, Node&) {}
+inline void count_bytes_at(Node&, std::uint64_t, std::uint64_t) {}
 #endif
 
 // The value a call returns while the machine-code tier finishes the statement it was in (nfcast_jit.cpp, "The calls"): set on the call

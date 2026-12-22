@@ -280,6 +280,7 @@ int run(Frame& f, const Code& c, TierLoopState& st, std::uint64_t& bailouts) {
       return finish_call(f, c, s, ctx, R, st);
     }
     ++bailouts;
+    if (c.count_rec && (s.redo_lb || s.redo_sb)) count_redo(c, s.line, s.redo_lb, s.redo_sb);
     if (s.kind == Code::Site::STMT) {
       s.node->exec(f);
       entry = s.entry;
@@ -362,6 +363,14 @@ class Asm {
     else lines.push_back(Code::PcLine{at, line});
     if (lines.size() >= 2 && lines[lines.size() - 2].line == lines.back().line) lines.pop_back();
   }
+
+  // For the counters: the instruction emitted next reads LB and writes SB bytes of guest data (a table element, a global) each time
+  // it runs, the sizes the interpreters' line counts use. It changes no code.
+  struct Access {
+    std::uint32_t at, lb, sb;
+  };
+  std::vector<Access> accesses;
+  void access(std::uint32_t lb, std::uint32_t sb) { accesses.push_back(Access{static_cast<std::uint32_t>(b.size()), lb, sb}); }
 
   int label() {
     labels_.push_back(-1);
@@ -866,6 +875,14 @@ struct Gen {
     int jump_if = 0;              // U_COND: the truth value that jumps to TARGET
     int entry_t = 0, entry_f = 0; // U_COND: the entry numbers, 0 until a site needs them
     bool called = false;          // a call was emitted in the unit: an operation after it cannot be deopted (it would run the call again)
+    // For the counters: the bytes of the accesses emitted so far (the nested units' too), and per deopt site of this unit the bytes
+    // emitted before it.
+    std::uint32_t lb = 0, sb = 0;
+    struct Deopt {
+      std::size_t site;
+      std::uint32_t lb, sb;
+    };
+    std::vector<Deopt> deopts;
   };
   std::vector<Unit> units;
   std::vector<Code::Site> sites;  // SITES[k - 1] is the site numbered k (the value the code leaves with in EAX)
@@ -926,6 +943,64 @@ struct Gen {
     AtLine(const AtLine&) = delete;
     AtLine& operator=(const AtLine&) = delete;
   };
+
+  // An access of the code emitted next (Asm::access), part of the unit being generated.
+  void access(std::uint32_t lb, std::uint32_t sb) {
+    a.access(lb, sb);
+    if (!units.empty()) {
+      units.back().lb += lb;
+      units.back().sb += sb;
+    }
+  }
+  // Ends the innermost unit: what each of its sites leaves uncounted is the rest of the unit's bytes.
+  void pop_unit() {
+    Unit u = std::move(units.back());
+    units.pop_back();
+    for (const Unit::Deopt& d : u.deopts) {
+      sites[d.site].redo_lb = u.lb - d.lb;
+      sites[d.site].redo_sb = u.sb - d.sb;
+    }
+    if (!units.empty()) {
+      units.back().lb += u.lb;
+      units.back().sb += u.sb;
+    }
+  }
+
+  // The two arms of a conditional expression: only one runs, so the unit's bytes after them count the larger, and the sites inside an
+  // arm are set so that what they leave uncounted is the rest of their own path.
+  struct ArmBytes {
+    std::uint32_t lb0 = 0, sb0 = 0, lb1 = 0, sb1 = 0;
+    std::size_t s0 = 0, s1 = 0;
+  };
+  ArmBytes begin_arms() {
+    ArmBytes m;
+    if (!units.empty()) {
+      m.lb0 = units.back().lb;
+      m.sb0 = units.back().sb;
+      m.s0 = units.back().deopts.size();
+    }
+    return m;
+  }
+  void next_arm(ArmBytes& m) {
+    if (units.empty()) return;
+    Unit& u = units.back();
+    m.lb1 = u.lb;
+    m.sb1 = u.sb;
+    m.s1 = u.deopts.size();
+    u.lb = m.lb0;
+    u.sb = m.sb0;
+  }
+  void end_arms(const ArmBytes& m) {
+    if (units.empty()) return;
+    Unit& u = units.back();
+    std::uint32_t lb = std::max(m.lb1, u.lb), sb = std::max(m.sb1, u.sb);
+    for (std::size_t i = m.s0; i < u.deopts.size(); ++i) {
+      u.deopts[i].lb += lb - (i < m.s1 ? m.lb1 : u.lb);
+      u.deopts[i].sb += sb - (i < m.s1 ? m.sb1 : u.sb);
+    }
+    u.lb = lb;
+    u.sb = sb;
+  }
 
   static Unit make_unit(Node* n, int kind) {
     Unit u;
@@ -1071,12 +1146,15 @@ struct Gen {
         if (a.pushes() > 0 || args_depth > 0) return failt("a conditional expression inside another expression's operands");
         int els = a.label(), end = a.label();
         if (!branch(v.kids[0], false, els)) return TY_NONE;
+        ArmBytes arms = begin_arms();
         int t1 = expr(v.kids[1], expect);
         if (t1 == TY_NONE) return TY_NONE;
         a.jmp(end);
         a.bind(els);
+        next_arm(arms);
         int t2 = expr(v.kids[2], expect);
         if (t2 == TY_NONE) return TY_NONE;
+        end_arms(arms);
         if (t1 != t2) return failt("a conditional expression whose two values are of different kinds (an integer and a float)");
         a.bind(end);
         return t1;
@@ -1149,6 +1227,7 @@ struct Gen {
     a.movzx_eax_mem8(RCX);
     a.cmp_eax_imm8(static_cast<std::uint8_t>(flt ? T_FLT : T_INT));
     if (!tdeopt(CC_NE)) return TY_NONE;
+    access(sizeof(Value), 0);
     a.load64_mem(RAX, RCX, 8);
     return flt ? TY_FLT : TY_INT;
   }
@@ -1188,6 +1267,7 @@ struct Gen {
       a.movzx_eax_mem8(RCX);
       a.test_eax_eax();
       if (!tdeopt(CC_E)) return false;  // a nil: a hole, or a lookup that a metatable could answer
+      access(sizeof(Value), 0);
       a.mov_rr_pub(R8, RAX);
       a.load64_mem(R9, RCX, 8);
     } else if (vv.kind == TierView::K_CONST && (vv.k.t == T_NIL || vv.k.t == T_TRUE || vv.k.t == T_FALSE)) {
@@ -1211,6 +1291,7 @@ struct Gen {
     a.load64_mem(RCX, RDX, kTableOff.arr);
     a.shl_r_imm8(R10, 4);
     a.add_rr(RCX, R10);
+    access(0, sizeof(Value));
     a.store8_mem(RCX, 0, R8);
     a.store64_mem(RCX, 8, R9);
     a.store8_imm_mem(RDX, kTableOff.absent, 0);
@@ -1464,6 +1545,7 @@ struct Gen {
     a.mov_rr_pub(RDX, RSP);  // the arguments
     a.mov_imm(RCX, m);
     a.mov_imm(R8, code_want | (fmask << 8));
+    if (fv.kind == TierView::K_GLOBAL) access(sizeof(Value), 0);  // the helper reads the function from the globals
     call_c(reinterpret_cast<std::uintptr_t>(&jit_call_helper));
     if (m > 0) a.release(m);
     if (!units.empty()) units.back().called = true;
@@ -1542,6 +1624,8 @@ struct Gen {
       s.bail_slots.push_back(kv.first);
       s.bail_regs.push_back(kv.second);
     }
+    s.line = line_stack.empty() ? 0 : line_stack.back();
+    u.deopts.push_back(Unit::Deopt{sites.size(), u.lb, u.sb});
     sites.push_back(s);
     stubs.push_back(a.label());
     return static_cast<int>(sites.size());
@@ -1613,7 +1697,7 @@ struct Gen {
     tab_ok = true;
     bool r = branch_(n, jump_if, target);
     tab_ok = saved;
-    units.pop_back();
+    pop_unit();
     a.bind(fall);  // the code after the condition: where a false condition (a true one, for jump_if false) goes on
     return r;
   }
@@ -1627,7 +1711,7 @@ struct Gen {
     tab_ok = false;
     int t = expr(n);
     tab_ok = saved;
-    units.pop_back();
+    pop_unit();
     return t;
   }
 
@@ -1670,6 +1754,7 @@ struct Gen {
         if (tr < 0) return false;
         if (expr(v.kids[1]) != TY_INT) return fail("a table read at a key that is not an integer expression");
         if (!elem_addr(tr)) return false;
+        access(sizeof(Value), 0);  // the element's truth is read (a nil goes to the interpreter, which reads it again: see new_site)
         a.movzx_eax_mem8(RCX);
         int true_l = a.label(), false_l = a.label(), end = a.label();
         a.cmp_eax_imm8(T_TRUE);
@@ -1812,7 +1897,7 @@ struct Gen {
         bool r = v.kind == TierView::K_DECL ? decl(v) : assign(v);
         tab_ok = saved;
         int cont = units.back().cont;
-        units.pop_back();
+        pop_unit();
         a.bind(cont);
         return r;
       }
@@ -1824,7 +1909,7 @@ struct Gen {
         bool r = setindex(v);
         tab_ok = saved;
         int cont = units.back().cont;
-        units.pop_back();
+        pop_unit();
         a.bind(cont);
         return r;
       }
@@ -1851,7 +1936,7 @@ struct Gen {
       case TierView::K_CALL: {  // a call whose result is not used: no kind to check
         units.push_back(make_unit(n, U_STMT));
         int t = call_expr(n, WANT_DISCARD);
-        units.pop_back();
+        pop_unit();
         return t != TY_NONE;
       }
       default:
@@ -2433,7 +2518,7 @@ static void add_counters(const Asm& a, std::size_t page, Counted& out) {
       else break;
     return line;
   };
-  std::size_t si = 0;
+  std::size_t si = 0, ai = 0;  // AI: the next of a.accesses (ascending)
   for (std::size_t k = 0; k < st.size(); ++k) {
     std::size_t at = st[k], end = k + 1 < st.size() ? st[k + 1] : b.size();
     if (si < starts.size() && starts[si] == at) {  // the update of segment SI
@@ -2463,7 +2548,12 @@ static void add_counters(const Asm& a, std::size_t page, Counted& out) {
     std::uint32_t here = static_cast<std::uint32_t>(out.b.size());
     out.starts.push_back(here);
     int line = line_at(at);
-    out.insns.push_back(Code::CountInsn{here, static_cast<std::uint32_t>(si - 1), line});
+    Code::CountInsn ci{here, static_cast<std::uint32_t>(si - 1), line};
+    for (; ai < a.accesses.size() && a.accesses[ai].at <= at; ++ai) {
+      ci.lb += a.accesses[ai].lb;
+      ci.sb += a.accesses[ai].sb;
+    }
+    out.insns.push_back(ci);
     // a call of an absolute address: `mov rax, imm64` (48 B8) right before `call rax` (FF D0)
     if (end - at == 2 && b[at] == 0xFF && b[at + 1] == 0xD0 && k > 0 && at - st[k - 1] == 10 && b[st[k - 1]] == 0x48 &&
         b[st[k - 1] + 1] == 0xB8) {

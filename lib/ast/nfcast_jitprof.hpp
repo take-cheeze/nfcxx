@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nfcast {
@@ -30,12 +31,15 @@ void prof_unregister(Code& c);
 // mapped; Code::~Code unregisters it, which keeps its counts.
 void count_register(Code& c);
 void count_unregister(Code& c);
+// Bytes that the interpreter's run of a deopted unit reads and writes and the code had not counted (Code::Site::redo_lb, redo_sb).
+void count_redo(const Code& c, int line, std::uint32_t lb, std::uint32_t sb);
 
 // Exact counts of the loops' instructions (docs/notes/ast.md, "JIT counts"): a counter per straight run of the machine code, so each
 // instruction's count is known, and with the encoder's lines the instructions retired (Ir) per Lua line, as callgrind would count them
 // in the code. Switched on by the environment, read when the first loop is compiled:
 //  - NFCAST_JIT_COUNT=FILE: the counts are written at exit to FILE in callgrind's format ("%p" in the name is the process id): a
 //    function per loop (its Code::symbol), its Lua lines, and its calls of the interpreter's helpers. callgrind_annotate reads it.
+//    Its events are those of the interpreters' line counts (Ir Dlb Dsb ...): the bytes are the guest's, 16 a table element or global.
 //  - NFCXX_PROFILE_IR=FILE in a program built with `nfcxx --profile-ir` (the runtime of lib/prof/nfcxx_ir.c is linked in): the loops
 //    are registered with that runtime and are in its file with the program's own functions (docs/notes/profile-ir.md).
 // The loops compiled while it is off have no counters and cost nothing.
@@ -54,6 +58,9 @@ struct LoopCounts {
   std::uint32_t nseg = 0, flag_safe = 0;     // segments, and the updates made without touching the flags
   std::uint64_t ir = 0;                      // the loop's instructions retired (not the counters')
   std::map<int, std::uint64_t> line_ir;      // per Lua line
+  // The bytes of table elements and globals read and written, with the interpreters' sizes (16 per value), not the machine's.
+  std::uint64_t load_bytes = 0, store_bytes = 0;
+  std::map<int, std::pair<std::uint64_t, std::uint64_t>> line_bytes;  // per Lua line: {read, written}; the lines that have some
   std::vector<std::uint64_t> insn_counts;    // per instruction of the loop (Code::count_insns' order): how often it ran
   std::vector<std::uint32_t> insn_offsets;   // their offsets in the code
   std::vector<int> insn_lines;               // their Lua lines

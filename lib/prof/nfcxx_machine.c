@@ -1,17 +1,21 @@
 /* Run-time hardware probe for the roofline model (see nfcxx_machine.h).
  *
- * Clock estimate: a chain of 10^7 dependent 64-bit adds, each add separated
- * from the next by an empty asm barrier so the compiler cannot fold them. On
- * x86 and most other cores a simple add has a one-cycle latency, so
- * adds / elapsed-ns is the core clock in GHz. Timed with CLOCK_MONOTONIC, best
- * of 5 runs. Turbo states and VM steal time make it approximate.
+ * The runtime is compiled with whatever optimization the program asked for (-O0 included), so on x86-64 and aarch64 every
+ * timed loop is inline asm: the compiler cannot fold, spill or vectorise it, and the numbers do not depend on the flags.
+ * Other architectures use C loops with empty asm barriers, compiled at -O2 where the compiler allows it.
  *
- * Bandwidth: a read-sum over a buffer of 2 * L3 bytes (256 MB when the L3 size
- * is unknown), touched once before timing. Eight accumulators keep the loads
- * independent. Best of 3 passes, bytes / elapsed-s / 1e9. This is single-thread
- * bandwidth.
+ * Clock estimate: a chain of 10^7 dependent 64-bit register adds. A simple add has a one-cycle latency on x86 and most
+ * other cores, so adds / elapsed-ns is the core clock in GHz. The addend is in a register: "add reg, imm" chains are
+ * folded at register rename on recent Intel cores and would look many times faster than the clock.
  *
- * Define NFCXX_MACHINE_QUICK to make nfcxx_machine_probe() skip both timings. */
+ * Peak instruction rate: the best of two loops of independent instructions, one of register adds on eight registers and one
+ * that mixes in L1 loads (load ports add to the ALUs on wide cores). Loop counter and branch count as instructions.
+ *
+ * Bandwidth: reads of a buffer half the L1d size, half the L2 size, and just over the L3 size (256 MB when unknown), eight
+ * independent loads per iteration, touched once before timing. L1 and L2 are measured with 8-byte loads and with the widest
+ * vector loads the CPU has; memory with the widest. All are single-thread. Each figure is the best of several runs, GB = 1e9.
+ *
+ * Define NFCXX_MACHINE_QUICK to make nfcxx_machine_probe() skip the timings. */
 #define _POSIX_C_SOURCE 200809L
 #define _GNU_SOURCE /* sched_getaffinity() and CPU_COUNT() are GNU in glibc */
 
@@ -32,11 +36,19 @@
 
 #define NFCXX_CLOCK_ADDS 10000000u /* dependent adds per clock run */
 #define NFCXX_CLOCK_RUNS 5
+#define NFCXX_PEAK_ITERS 2000000u
+#define NFCXX_PEAK_RUNS 7
 #define NFCXX_BW_RUNS 3
+#define NFCXX_CACHE_BW_RUNS 7
+#define NFCXX_CACHE_BW_BYTES ((uint64_t)128 << 20) /* read per cache run */
 #define NFCXX_BW_DEFAULT_BYTES ((uint64_t)256 << 20)
+#define NFCXX_L1_DEFAULT_BYTES ((uint64_t)32 << 10)
+#define NFCXX_L2_DEFAULT_BYTES ((uint64_t)256 << 10)
 
-/* Sink for measured values so the optimizer cannot drop the work. */
+#if !defined(__x86_64__) && !defined(__aarch64__)
+/* Sink for the C loops' values so the optimizer cannot drop the work. */
 static volatile uint64_t g_sink;
+#endif
 
 static double now_s(void) {
   struct timespec ts;
@@ -167,75 +179,220 @@ static uint32_t probe_isa(void) { return 0; }
 #endif
 
 #if defined(__GNUC__)
-/* Read through a volatile so the increment is not a compile-time constant:
- * an "add reg, imm" can be folded away at rename on recent Intel cores, which
- * would make the chain look many times faster than the clock. */
+/* The addend is read through a volatile, so no compiler can turn it into an immediate. */
 static volatile uint64_t g_one = 1;
 
-/* Returns GHz from a dependent add chain (add reg, reg; latency 1). */
-static double measure_clock_ghz(void) {
-  double best = 1e30;
-  int r;
-  uint64_t sink = 0;
-  for (r = 0; r < NFCXX_CLOCK_RUNS; r++) {
-    uint64_t x = (uint64_t)r;
-    uint64_t one = g_one;
-    uint32_t i;
-    double t0 = now_s();
-    for (i = 0; i < NFCXX_CLOCK_ADDS / 8; i++) {
-#define NFCXX_DEP_ADD() do { x += one; __asm__ volatile("" : "+r"(x)); } while (0)
-      NFCXX_DEP_ADD(); NFCXX_DEP_ADD(); NFCXX_DEP_ADD(); NFCXX_DEP_ADD();
-      NFCXX_DEP_ADD(); NFCXX_DEP_ADD(); NFCXX_DEP_ADD(); NFCXX_DEP_ADD();
-#undef NFCXX_DEP_ADD
-    }
-    double t = now_s() - t0;
-    sink += x;
-    if (t < best) best = t;
-  }
-  g_sink = sink;
-  return best > 0 ? (double)NFCXX_CLOCK_ADDS / best / 1e9 : 0.0;
-}
+/* the asm loops need no optimization; the C ones of other architectures ask for it */
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__x86_64__) && !defined(__aarch64__)
+#define NFCXX_OPT __attribute__((optimize("O2"), noinline))
 #else
-static double measure_clock_ghz(void) { return 0.0; } /* needs GNU asm barrier */
+#define NFCXX_OPT __attribute__((noinline))
 #endif
 
-/* Eight independent accumulators; n is a multiple of 8. */
-static uint64_t read_sum(const uint64_t *p, size_t n) {
-  uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
-  size_t i;
-  for (i = 0; i < n; i += 8) {
-    a0 += p[i]; a1 += p[i + 1]; a2 += p[i + 2]; a3 += p[i + 3];
-    a4 += p[i + 4]; a5 += p[i + 5]; a6 += p[i + 6]; a7 += p[i + 7];
-  }
-  return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
-}
+#if defined(__x86_64__)
+#define NFCXX_ADD(r) "add %[one], %%" r "\n\t"
+#define NFCXX_ADD8 NFCXX_ADD("rax") NFCXX_ADD("rcx") NFCXX_ADD("rdx") NFCXX_ADD("rsi") \
+  NFCXX_ADD("rdi") NFCXX_ADD("r8") NFCXX_ADD("r9") NFCXX_ADD("r10")
+#define NFCXX_LOAD(off, r) "mov " #off "(%[p]), %%" r "\n\t"
+#define NFCXX_LOOP(body) \
+  __asm__ volatile(".p2align 4\n1:\n\t" body "dec %[n]\n\tjnz 1b\n" : [n] "+r"(n) : [one] "r"(one), [p] "r"(p) \
+                   : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "memory")
 
-/* Returns GB/s from a streaming read over a buffer larger than the L3. */
-static double measure_bw_gbs(uint64_t l3_size) {
-  /* Just over the L3 size: the spec only asks for "larger than L3", and a
- * larger buffer costs page faults and time on machines with a big L3. */
-  uint64_t bytes = l3_size ? l3_size + ((uint64_t)1 << 20) : NFCXX_BW_DEFAULT_BYTES;
-  uint64_t *buf;
-  size_t n;
+/* Runs N iterations of one loop and returns the instructions of an iteration. */
+static unsigned run_chain(uint64_t n, uint64_t one, const uint64_t *p) {
+  NFCXX_LOOP(NFCXX_ADD("rax") NFCXX_ADD("rax") NFCXX_ADD("rax") NFCXX_ADD("rax")
+             NFCXX_ADD("rax") NFCXX_ADD("rax") NFCXX_ADD("rax") NFCXX_ADD("rax"));
+  return 8 + 2;
+}
+static unsigned run_adds(uint64_t n, uint64_t one, const uint64_t *p) {
+  NFCXX_LOOP(NFCXX_ADD8 NFCXX_ADD8 NFCXX_ADD8);
+  return 24 + 2;
+}
+static unsigned run_mixed(uint64_t n, uint64_t one, const uint64_t *p) {
+  NFCXX_LOOP(NFCXX_ADD8 NFCXX_LOAD(0, "rax") NFCXX_LOAD(8, "rcx") NFCXX_ADD8 NFCXX_LOAD(16, "rdx")
+             NFCXX_LOAD(24, "rsi") NFCXX_ADD("rdi") NFCXX_ADD("r8") NFCXX_ADD("r9") NFCXX_ADD("r10"));
+  return 24 + 2;
+}
+#elif defined(__aarch64__)
+#define NFCXX_ADD(r) "add " r ", " r ", %[one]\n\t"
+#define NFCXX_ADD8 NFCXX_ADD("x9") NFCXX_ADD("x10") NFCXX_ADD("x11") NFCXX_ADD("x12") \
+  NFCXX_ADD("x13") NFCXX_ADD("x14") NFCXX_ADD("x15") NFCXX_ADD("x16")
+#define NFCXX_LOAD(off, r) "ldr " r ", [%[p], #" #off "]\n\t"
+#define NFCXX_LOOP(body) \
+  __asm__ volatile(".p2align 4\n1:\n\t" body "subs %[n], %[n], #1\n\tb.ne 1b\n" : [n] "+r"(n) \
+                   : [one] "r"(one), [p] "r"(p) : "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "cc", "memory")
+
+static unsigned run_chain(uint64_t n, uint64_t one, const uint64_t *p) {
+  NFCXX_LOOP(NFCXX_ADD("x9") NFCXX_ADD("x9") NFCXX_ADD("x9") NFCXX_ADD("x9")
+             NFCXX_ADD("x9") NFCXX_ADD("x9") NFCXX_ADD("x9") NFCXX_ADD("x9"));
+  return 8 + 2;
+}
+static unsigned run_adds(uint64_t n, uint64_t one, const uint64_t *p) {
+  NFCXX_LOOP(NFCXX_ADD8 NFCXX_ADD8 NFCXX_ADD8);
+  return 24 + 2;
+}
+static unsigned run_mixed(uint64_t n, uint64_t one, const uint64_t *p) {
+  NFCXX_LOOP(NFCXX_ADD8 NFCXX_LOAD(0, "x9") NFCXX_LOAD(8, "x10") NFCXX_ADD8 NFCXX_LOAD(16, "x11")
+             NFCXX_LOAD(24, "x12") NFCXX_ADD("x13") NFCXX_ADD("x14") NFCXX_ADD("x15") NFCXX_ADD("x16"));
+  return 24 + 2;
+}
+#else
+#define NFCXX_KEEP(v) __asm__ volatile("" : "+r"(v))
+NFCXX_OPT static unsigned run_chain(uint64_t n, uint64_t one, const uint64_t *p) {
+  uint64_t x = 0;
+  (void)p;
+  do {
+    int i;
+    for (i = 0; i < 8; i++) { x += one; NFCXX_KEEP(x); }
+  } while (--n != 0);
+  g_sink = x;
+  return 8; /* the loop overhead depends on the compiler: not counted */
+}
+NFCXX_OPT static unsigned run_adds(uint64_t n, uint64_t one, const uint64_t *p) {
+  uint64_t a = 0, b = 1, c = 2, d = 3;
+  (void)p;
+  do {
+    a += one; NFCXX_KEEP(a); b += one; NFCXX_KEEP(b); c += one; NFCXX_KEEP(c); d += one; NFCXX_KEEP(d);
+    a += one; NFCXX_KEEP(a); b += one; NFCXX_KEEP(b); c += one; NFCXX_KEEP(c); d += one; NFCXX_KEEP(d);
+  } while (--n != 0);
+  g_sink = a + b + c + d;
+  return 8;
+}
+NFCXX_OPT static unsigned run_mixed(uint64_t n, uint64_t one, const uint64_t *p) { return run_adds(n, one, p); }
+#endif
+
+typedef unsigned (*nfcxx_loop_fn)(uint64_t, uint64_t, const uint64_t *);
+
+/* Instructions per ns (that is, G instructions per second) of ITERS iterations of LOOP, best of RUNS. */
+static double loop_rate(nfcxx_loop_fn loop, uint64_t iters, int runs) {
+  static uint64_t words[8];
   double best = 1e30;
+  unsigned insns = 0;
   int r;
-  uint64_t sink = 0;
-  bytes &= ~(uint64_t)63;
-  if (bytes < 64) return 0.0;
-  buf = malloc((size_t)bytes);
-  if (!buf) return 0.0;
-  memset(buf, 0x5a, (size_t)bytes); /* first touch, so pages are mapped */
-  n = (size_t)(bytes / sizeof(uint64_t));
-  for (r = 0; r < NFCXX_BW_RUNS; r++) {
+  for (r = 0; r < runs; r++) {
+    uint64_t one = g_one;
     double t0 = now_s();
-    sink += read_sum(buf, n);
+    insns = loop(iters, one, words);
     double t = now_s() - t0;
     if (t < best) best = t;
   }
-  g_sink = sink;
-  free(buf);
-  return best > 0 ? (double)bytes / best / 1e9 : 0.0;
+  return best > 0 ? (double)iters * insns / best / 1e9 : 0.0;
 }
+
+static double measure_clock_ghz(void) {
+  double rate = loop_rate(run_chain, NFCXX_CLOCK_ADDS / 8, NFCXX_CLOCK_RUNS);
+#if defined(__x86_64__) || defined(__aarch64__)
+  rate *= 8.0 / 10.0; /* the adds of the chain only: the counter and branch run beside it */
+#endif
+  return rate;
+}
+
+static double measure_peak_gips(void) {
+  double a = loop_rate(run_adds, NFCXX_PEAK_ITERS, NFCXX_PEAK_RUNS);
+  double m = loop_rate(run_mixed, NFCXX_PEAK_ITERS, NFCXX_PEAK_RUNS);
+  return a > m ? a : m;
+}
+
+/* One pass over BYTES (a multiple of 512) at P with WIDTH-byte loads, eight per iteration. */
+NFCXX_OPT static void read_pass(const unsigned char *p, uint64_t bytes, unsigned width) {
+  const unsigned char *end = p + bytes;
+#if defined(__x86_64__)
+#define NFCXX_PASS(insn, step, r0, r1, r2, r3, r4, r5, r6, r7, o1, o2, o3, o4, o5, o6, o7)                        \
+  __asm__ volatile(".p2align 4\n1:\n\t" insn " (%[p]), %%" r0 "\n\t" insn " " o1 "(%[p]), %%" r1 "\n\t"          \
+                   insn " " o2 "(%[p]), %%" r2 "\n\t" insn " " o3 "(%[p]), %%" r3 "\n\t"                         \
+                   insn " " o4 "(%[p]), %%" r4 "\n\t" insn " " o5 "(%[p]), %%" r5 "\n\t"                         \
+                   insn " " o6 "(%[p]), %%" r6 "\n\t" insn " " o7 "(%[p]), %%" r7 "\n\t"                         \
+                   "add $" step ", %[p]\n\tcmp %[end], %[p]\n\tjb 1b\n" : [p] "+r"(p) : [end] "r"(end)           \
+                   : "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", \
+                     "xmm5", "xmm6", "xmm7", "memory")
+  if (width == 64)
+    NFCXX_PASS("vmovdqu64", "512", "zmm0", "zmm1", "zmm2", "zmm3", "zmm4", "zmm5", "zmm6", "zmm7",
+               "64", "128", "192", "256", "320", "384", "448");
+  else if (width == 32)
+    NFCXX_PASS("vmovdqu", "256", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7",
+               "32", "64", "96", "128", "160", "192", "224");
+  else if (width == 16)
+    NFCXX_PASS("movdqu", "128", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+               "16", "32", "48", "64", "80", "96", "112");
+  else
+    NFCXX_PASS("mov", "64", "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "8", "16", "24", "32", "40", "48", "56");
+  if (width >= 32) __asm__ volatile("vzeroupper");
+#elif defined(__aarch64__)
+  if (width == 16)
+    __asm__ volatile(".p2align 4\n1:\n\tldp q0, q1, [%[p]]\n\tldp q2, q3, [%[p], #32]\n\tldp q4, q5, [%[p], #64]\n\t"
+                     "ldp q6, q7, [%[p], #96]\n\tadd %[p], %[p], #128\n\tcmp %[p], %[end]\n\tb.lo 1b\n"
+                     : [p] "+r"(p) : [end] "r"(end) : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory");
+  else
+    __asm__ volatile(".p2align 4\n1:\n\tldr x9, [%[p]]\n\tldr x10, [%[p], #8]\n\tldr x11, [%[p], #16]\n\t"
+                     "ldr x12, [%[p], #24]\n\tldr x13, [%[p], #32]\n\tldr x14, [%[p], #40]\n\tldr x15, [%[p], #48]\n\t"
+                     "ldr x16, [%[p], #56]\n\tadd %[p], %[p], #64\n\tcmp %[p], %[end]\n\tb.lo 1b\n"
+                     : [p] "+r"(p) : [end] "r"(end)
+                     : "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "cc", "memory");
+#else
+  const uint64_t *q = (const uint64_t *)p, *qend = (const uint64_t *)end;
+  uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+  (void)width;
+  for (; q < qend; q += 4) {
+    a0 += q[0]; a1 += q[1]; a2 += q[2]; a3 += q[3];
+  }
+  g_sink = a0 + a1 + a2 + a3;
+#endif
+}
+
+static unsigned vec_width(uint32_t isa) {
+#if defined(__x86_64__)
+  if (isa & NFCXX_ISA_AVX512F) return 64;
+  if (isa & NFCXX_ISA_AVX) return 32;
+  return 16;
+#elif defined(__aarch64__)
+  (void)isa;
+  return 16;
+#else
+  (void)isa;
+  return 8;
+#endif
+}
+
+/* GB/s of reading a BYTES buffer repeatedly, TOTAL bytes a run (at least one pass), best of RUNS. */
+static double measure_bw_gbs(uint64_t bytes, unsigned width, uint64_t total, int runs) {
+  void *buf = NULL;
+  double best = 1e30;
+  uint64_t passes, i;
+  int r;
+  bytes &= ~(uint64_t)511;
+  if (bytes < 512) return 0.0;
+  if (posix_memalign(&buf, 64, (size_t)bytes) != 0) return 0.0;
+  memset(buf, 0x5a, (size_t)bytes); /* first touch, so pages are mapped */
+  passes = total / bytes;
+  if (passes < 1) passes = 1;
+  for (r = 0; r < runs; r++) {
+    double t0 = now_s();
+    for (i = 0; i < passes; i++) read_pass((const unsigned char *)buf, bytes, width);
+    double t = now_s() - t0;
+    if (t < best) best = t;
+  }
+  free(buf);
+  return best > 0 ? (double)bytes * (double)passes / best / 1e9 : 0.0;
+}
+
+static void measure_bandwidths(nfcxx_machine *m) {
+  uint64_t l1 = m->l1d_size ? m->l1d_size / 2 : NFCXX_L1_DEFAULT_BYTES / 2;
+  uint64_t l2 = m->l2_size ? m->l2_size / 2 : NFCXX_L2_DEFAULT_BYTES / 2;
+  /* just over the L3: a larger buffer costs page faults and time on machines with a big L3 */
+  uint64_t mem = m->l3_size ? m->l3_size + ((uint64_t)1 << 20) : NFCXX_BW_DEFAULT_BYTES;
+  unsigned w = vec_width(m->isa_flags);
+  m->bw_vec_bytes = w;
+  m->l1_bw8_gbs = measure_bw_gbs(l1, 8, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS);
+  m->l2_bw8_gbs = measure_bw_gbs(l2, 8, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS);
+  m->l1_bw_gbs = w > 8 ? measure_bw_gbs(l1, w, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS) : m->l1_bw8_gbs;
+  m->l2_bw_gbs = w > 8 ? measure_bw_gbs(l2, w, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS) : m->l2_bw8_gbs;
+  m->mem_bw_gbs = measure_bw_gbs(mem, w, 0, NFCXX_BW_RUNS);
+}
+#else /* needs GNU asm */
+static double measure_clock_ghz(void) { return 0.0; }
+static double measure_peak_gips(void) { return 0.0; }
+static void measure_bandwidths(nfcxx_machine *m) { (void)m; }
+#endif
 
 int nfcxx_machine_probe_ex(nfcxx_machine *m, unsigned flags) {
   long v;
@@ -265,8 +422,11 @@ int nfcxx_machine_probe_ex(nfcxx_machine *m, unsigned flags) {
   probe_model(m);
   m->isa_flags = probe_isa();
 
-  if (!(flags & NFCXX_MACHINE_SKIP_CLOCK)) m->clock_ghz = measure_clock_ghz();
-  if (!(flags & NFCXX_MACHINE_SKIP_BW)) m->mem_bw_gbs = measure_bw_gbs(m->l3_size);
+  if (!(flags & NFCXX_MACHINE_SKIP_CLOCK)) {
+    m->clock_ghz = measure_clock_ghz();
+    m->peak_gips = measure_peak_gips();
+  }
+  if (!(flags & NFCXX_MACHINE_SKIP_BW)) measure_bandwidths(m);
   return 0;
 }
 
@@ -302,6 +462,13 @@ static void cache_line(struct outbuf *o, const char *name, uint64_t size, uint32
     outf(o, "%-14s: unknown\n", name);
 }
 
+static void cache_bw(struct outbuf *o, const char *name, double wide, double narrow, unsigned width) {
+  if (wide > 0)
+    outf(o, "%-14s: %.2f GB/s (%u-byte loads; %.2f with 8-byte)\n", name, wide, width, narrow);
+  else
+    outf(o, "%-14s: not measured\n", name);
+}
+
 size_t nfcxx_machine_format(const nfcxx_machine *m, char *buf, size_t cap) {
   struct outbuf o;
   o.buf = buf;
@@ -329,8 +496,14 @@ size_t nfcxx_machine_format(const nfcxx_machine *m, char *buf, size_t cap) {
     outf(&o, "%-14s: %.3f GHz (dependent add chain)\n", "clock", m->clock_ghz);
   else
     outf(&o, "%-14s: not measured\n", "clock");
+  if (m->peak_gips > 0)
+    outf(&o, "%-14s: %.2f G instr/s (independent adds and loads)\n", "peak instr", m->peak_gips);
+  else
+    outf(&o, "%-14s: not measured\n", "peak instr");
+  cache_bw(&o, "L1 bandwidth", m->l1_bw_gbs, m->l1_bw8_gbs, m->bw_vec_bytes);
+  cache_bw(&o, "L2 bandwidth", m->l2_bw_gbs, m->l2_bw8_gbs, m->bw_vec_bytes);
   if (m->mem_bw_gbs > 0)
-    outf(&o, "%-14s: %.2f GB/s (streaming read-sum)\n", "mem bandwidth", m->mem_bw_gbs);
+    outf(&o, "%-14s: %.2f GB/s (streaming read)\n", "mem bandwidth", m->mem_bw_gbs);
   else
     outf(&o, "%-14s: not measured\n", "mem bandwidth");
   return o.len;
