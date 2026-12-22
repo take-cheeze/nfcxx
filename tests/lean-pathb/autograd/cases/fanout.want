@@ -1,0 +1,17 @@
+seed d_seed 3
+node d_0 Sign r
+node d_1 Mul d_seed d_0
+ones d_2 3
+node d_3 Sub d_2 s
+node d_4 Mul s d_3
+node d_5 Mul d_seed d_4
+node d_6 Mul d_5 e
+node d_7 Neg d_6
+node d_8 Neg d_7
+node d_9 Mul d_7 x
+node d_10 Add d_1 d_9
+node d_11 Mul d_7 x
+node d_12 Add d_10 d_11
+grad x d_12
+grad y d_8
+exit 0

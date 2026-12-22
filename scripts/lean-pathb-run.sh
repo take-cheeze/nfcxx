@@ -2,17 +2,25 @@
 # Typecheck a Lean 4 file (verifying all proofs), export ENTRY_DECL via LeanPathB,
 # lower through lean_lower -> pathb-qbe-emit.rb -> QBE -> cc, and run it.
 #
-# Usage: scripts/lean-pathb-run.sh [-o OUT] FILE.lean ENTRY_DECL [ARGS...]
+# Usage: scripts/lean-pathb-run.sh [-o OUT | -l OUT] FILE.lean ENTRY_DECL [ARGS...]
 #   -o OUT  keep the program as OUT instead of running it (ARGS are then not allowed)
+#   -l OUT  build a shared library OUT from the module and the runtime, without the driver, for a host program:
+#           ENTRY_DECL must be a `String -> String` function, which the host calls through leanrt_call_string
+#           (tests/lean-pathb/runtime/leanrt.h)
 #   ARGS    the command line of the program (a `main : List String -> IO _` entry reads them)
 set -euo pipefail
 out_bin=
+out_lib=
 if [ "${1:-}" = -o ]; then
   out_bin=${2:?-o needs a path}
   shift 2
+elif [ "${1:-}" = -l ]; then
+  out_lib=${2:?-l needs a path}
+  out_bin=$out_lib
+  shift 2
 fi
 if [ "$#" -lt 2 ] || { [ -n "$out_bin" ] && [ "$#" -ne 2 ]; }; then
-  echo "usage: $0 [-o OUT] FILE.lean ENTRY_DECL [ARGS...]" >&2
+  echo "usage: $0 [-o OUT | -l OUT] FILE.lean ENTRY_DECL [ARGS...]" >&2
   exit 2
 fi
 src_file=$1
@@ -48,7 +56,11 @@ dynlib_flag=()
 if [ -f "$lean_path/libLeanPathB-Export-1.so" ]; then
   dynlib_flag=(--load-dynlib="$lean_path/libLeanPathB-Export-1.so")
 fi
-LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >/dev/null
+# Lean reports its errors on stdout (a refusal of the exporter among them): show them when it fails.
+if ! LEAN_PATH="$lean_path" lean "${dynlib_flag[@]}" "$work/Run.lean" >"$work/lean.log" 2>&1; then
+  cat "$work/lean.log" >&2
+  exit 1
+fi
 
 cache="${TMPDIR:-/tmp}/lean-pathb-cache-$(id -u)"
 mkdir -p "$cache"
@@ -92,6 +104,18 @@ ruby_yjit=""
 "$lower_bin" "$work/out.lcnf" > "$work/out.ir"
 "$ruby_bin" $ruby_yjit "$root/scripts/pathb-qbe-emit.rb" --inline-copies "$work/out.ir" > "$work/out.ssa"
 "$qbe" "$work/out.ssa" > "$work/out.s"
+if [ -n "$out_lib" ]; then
+  # The runtime as position-independent code; -Bsymbolic binds the module's calls to its own runtime, which the
+  # QBE assembly (direct calls and RIP-relative data) needs in a shared object.
+  leanrt_pic="$cache/leanrt.$gmp_tag.pic.o"
+  if [ ! -f "$leanrt_pic" ] || [ "$root/tests/lean-pathb/runtime/leanrt.c" -nt "$leanrt_pic" ] || [ "$root/tests/lean-pathb/runtime/leanrt.h" -nt "$leanrt_pic" ]; then
+    cc -std=c99 -O2 -fPIC $gmp_cflags -c -o "$leanrt_pic.tmp.$$" "$root/tests/lean-pathb/runtime/leanrt.c"
+    mv -f "$leanrt_pic.tmp.$$" "$leanrt_pic"
+  fi
+  cc -shared -fPIC -Wl,-Bsymbolic -o "$work/out.so" "$work/out.s" "$leanrt_pic" $gmp_ld -ldl -pthread -lm
+  mv -f "$work/out.so" "$out_lib"
+  exit 0
+fi
 cc -rdynamic -o "$work/out.bin" "$work/out.s" "$leanrt_obj" "$driver_obj" $gmp_ld -ldl -pthread -lm
 if [ -n "$out_bin" ]; then
   mv -f "$work/out.bin" "$out_bin"

@@ -13,6 +13,7 @@
 #ifndef NFCXX_LEAN_LEANRT_H
 #define NFCXX_LEAN_LEANRT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef uint64_t LO;
@@ -134,7 +135,18 @@ extern long leanrt_tier_calls[256];
 extern long leanrt_tier_hot_at[256]; /* lowered calls: note_call + tier_try in one call */
 void leanrt_register_ops(long fn_id, const char *ops);
 
-/* Panic: prints "panic: <msg>" on stderr and exits with 1, like Lean. */
+/* Library entry: a module whose entry is `String -> String` can be linked into a host program (no driver).
+ * leanrt_call_string runs the entry on the n bytes at `in` and returns the result as a malloc'ed, NUL-terminated
+ * string (its length in *out_len when out_len is not NULL); the caller frees it with leanrt_free_string. Calls are
+ * serialized, run on a thread with a large stack, and never compile a tier. A panic inside the call does not end
+ * the process: the call returns NULL and leanrt_last_panic gives the message.
+ * leanrt_lib_arg is the extern the entry wrapper (fun 0) reads its argument through. */
+char *leanrt_call_string(const char *in, size_t n, size_t *out_len);
+void leanrt_free_string(char *s);
+const char *leanrt_last_panic(void);
+void leanrt_lib_arg(LO *dst, LO *argv);
+
+/* Panic: prints "panic: <msg>" on stderr and exits with 1, like Lean (inside leanrt_call_string: fails the call). */
 void leanrt_panic(const char *msg);
 /* Print a value as Lean's toString shows it (numbers, strings, #[...] arrays, (tag fields) constructors). */
 void leanrt_print_value(LO v);

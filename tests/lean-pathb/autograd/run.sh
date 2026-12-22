@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# The proved autograd (lean/Autograd), used as the code that runs.
+#
+# lake checks the proofs (Lean's kernel) and builds onnx_autograd with Lean's C backend. nfcxx then compiles the same
+# definitions, LeanPathB -> lean_lower -> pathb-qbe-emit.rb -> QBE -> cc, twice: as a program, and as a shared library
+# (lean-pathb-run.sh -l) that a host without a Lean runtime calls through leanrt_call_string. On every case in cases/
+# the three must print the same lines, and those must be the lines in the .want file.
+#
+# Exit 77 (skip) when lean, lake, ruby, or QBE is not available.
+set -u
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../../.." && pwd)"
+qbe=${QBE:-}
+[ -n "$qbe" ] || for c in "$root/build/qbe/qbe" "$root/3rd/qbe/qbe"; do [ -x "$c" ] && { qbe=$c; break; }; done
+if ! command -v lean >/dev/null 2>&1 || ! command -v lake >/dev/null 2>&1 || ! command -v ruby >/dev/null 2>&1 ||
+   [ -z "$qbe" ] || [ ! -x "$qbe" ]; then
+  echo "SKIP tests/lean-pathb/autograd: need lean, lake, ruby, and QBE"
+  exit 77
+fi
+(cd "$root/lean" && lake build Autograd LeanPathB onnx_autograd >/dev/null) || { echo "FAIL: lake build"; exit 1; }
+ref="$root/lean/.lake/build/bin/onnx_autograd"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/lean-pathb-autograd-XXXXXX")
+trap 'rm -rf "$work"' EXIT
+fail=0
+
+# The theorem is there, and rests on nothing but Lean's own axioms (no sorry).
+printf 'import Autograd\n#print axioms Nfcxx.Autograd.backward_correct\n' > "$work/Axioms.lean"
+axioms=$(cd "$root/lean" && lake env lean "$work/Axioms.lean" 2>&1)
+case "$axioms" in
+  *sorryAx*|*error*) echo "FAIL: backward_correct: $axioms"; fail=1 ;;
+  *"depends on axioms: [propext, Quot.sound]"*|*"does not depend on any axioms"*) ;;
+  *) echo "FAIL: backward_correct depends on unexpected axioms: $axioms"; fail=1 ;;
+esac
+
+export LEANPATHB_SKIP_LAKE=1
+self="$work/onnx_autograd"
+lib="$work/libonnx_autograd.so"
+if ! QBE="$qbe" bash "$root/scripts/lean-pathb-run.sh" -o "$self" "$root/lean/AutogradMain.lean" main \
+     >"$work/build.log" 2>&1; then
+  cat "$work/build.log"; echo "FAIL: building onnx_autograd with nfcxx"; exit 1
+fi
+if ! QBE="$qbe" bash "$root/scripts/lean-pathb-run.sh" -l "$lib" "$root/lean/AutogradMain.lean" \
+     Nfcxx.Autograd.differentiateText >"$work/build.log" 2>&1; then
+  cat "$work/build.log"; echo "FAIL: building the autograd library with nfcxx"; exit 1
+fi
+if ! cc -O1 -o "$work/host" "$here/host.c" "$lib" -Wl,-rpath,"$work" 2>"$work/build.log"; then
+  cat "$work/build.log"; echo "FAIL: linking the host program against the library"; exit 1
+fi
+
+cd "$here/cases" || exit 1
+n=0
+for f in *.txt; do
+  want=$(cat "${f%.txt}.want")
+  a=$("$ref" "$f" 2>&1; echo "exit $?")
+  b=$("$self" "$f" 2>&1; echo "exit $?")
+  n=$((n + 1))
+  if [ "$a" != "$want" ]; then
+    echo "FAIL $f: the lake build differs from ${f%.txt}.want"; fail=1
+    diff <(printf '%s\n' "$want") <(printf '%s\n' "$a") | head -n 8
+  fi
+  if [ "$b" != "$a" ]; then
+    echo "FAIL $f: the nfcxx build differs from the lake build"; fail=1
+    diff <(printf '%s\n' "$a") <(printf '%s\n' "$b") | head -n 8
+  fi
+  # The library entry gives the same lines after `ok`, or the same reason after `error: `.
+  c=$("$work/host" "$f" 2>&1 | tail -n +2)
+  case "$want" in
+    *"exit 0") exp=$(printf 'ok\n%s' "$(printf '%s\n' "$want" | sed '$d')") ;;
+    *) exp=$(printf '%s\n' "$want" | sed '$d' | sed 's/^onnx_autograd: /error: /') ;;
+  esac
+  if [ "$c" != "$exp" ]; then
+    echo "FAIL $f: the library entry differs"; fail=1
+    diff <(printf '%s\n' "$exp") <(printf '%s\n' "$c") | head -n 8
+  fi
+done
+
+# One host process, many calls: the runtime's state carries over from call to call.
+many=$("$work/host" mlp.txt fanout.txt mlp.txt err_op.txt mlp.txt 2>&1 | grep -c '^ok$')
+[ "$many" = 4 ] || { echo "FAIL: five calls in one host process gave $many results, want 4"; fail=1; }
+
+# Under the driver a String -> String entry takes the first command-line argument.
+d=$(QBE="$qbe" bash "$root/scripts/lean-pathb-run.sh" "$root/lean/AutogradMain.lean" \
+      Nfcxx.Autograd.differentiateText "$(cat input_is_output.txt)" 2>&1)
+case "$d" in
+  *"seed grad_seed 4 4"*"grad a grad_seed"*) ;;
+  *) echo "FAIL: String -> String entry under the driver printed: $d"; fail=1 ;;
+esac
+
+if [ "$fail" -ne 0 ]; then
+  echo "lean-pathb/autograd: FAILED"
+  exit 1
+fi
+echo "lean-pathb/autograd: backward_correct checks; $n cases agree between lake, the nfcxx program and the nfcxx library"

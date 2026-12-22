@@ -2793,7 +2793,17 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         | .forallE _ _ b _ => pure (b.getAppFn.isConstOf ``IO, b.getAppFn.isConstOf ``IO)
         | _ => pure (false, false)
     | none => pure (false, false)
-  let order : Array Name := if entryIO then #[`__entry_io] ++ order0 else order0
+  -- A `String → String` entry is a library entry: fun 0 is a wrapper that takes the argument from the runtime
+  -- (`leanrt_call_string` sets it; under the driver it is the first command-line argument) and returns the result.
+  let entryStr ← match names[0]? with
+    | some e => do
+      let info ← getConstInfo e
+      match info.type with
+      | .forallE _ d b _ => pure (d.isConstOf ``String && b.isConstOf ``String)
+      | _ => pure false
+    | none => pure false
+  let order : Array Name :=
+    if entryIO then #[`__entry_io] ++ order0 else if entryStr then #[`__entry_str] ++ order0 else order0
   let wrapBase := order.size
   let mut idx : Std.HashMap Name Nat := {}
   let mut i := 0
@@ -2831,6 +2841,10 @@ partial def exportLeanPathB (names : Array Name) (out : System.FilePath) (attemp
         forms := forms.push s!"(fun __entry_io (params) (locals 4)\n(world 0)\n(extern 1 \"leanrt_cli_args\")\n(call 2 {target} 1 0)\n(extern 3 \"leanrt_io_main_exit\" 2)\n(return 3))"
       else
         forms := forms.push s!"(fun __entry_io (params) (locals 3)\n(world 0)\n(call 1 {target} 0)\n(return 1))"
+      continue
+    if m == `__entry_str then
+      let target := idx[names[0]!]?.getD 0
+      forms := forms.push s!"(fun __entry_str (params) (locals 2)\n(extern 0 \"leanrt_lib_arg\")\n(call 1 {target} 0)\n(return 1))"
       continue
     match unit.decls[m]? with
     | none => throwError s!"refused: internal error (missing {m})"

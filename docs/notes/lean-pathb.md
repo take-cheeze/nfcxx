@@ -602,3 +602,29 @@ What remains of the gap to Lean AOT on the checker: the lowered code of the lexe
 still goes through memory and every value is a tagged word), while the runtime side (allocation, freeing, string
 building) now costs less than Lean's (`lean_dec_ref_cold`, `lean_free_small` and `lean_alloc_small` alone are
 0.58G there).
+
+## Library entry (2026-12-22)
+
+A module can be linked into a host program instead of the driver. `scripts/lean-pathb-run.sh -l OUT.so FILE ENTRY`
+builds a shared library from the lowered module and the runtime (compiled `-fPIC`, linked `-Bsymbolic`: the QBE
+assembly calls the runtime directly and addresses its data RIP-relative). `ENTRY` must have type `String → String`.
+
+- The exporter gives such an entry a wrapper as fun 0 (`__entry_str`, like `__entry_io`): it takes the argument from
+  the extern `leanrt_lib_arg` and returns the entry's result.
+- The host calls `char *leanrt_call_string(const char *in, size_t n, size_t *out_len)` (`leanrt.h`) and frees the
+  result with `leanrt_free_string`. Each call runs `leanf_0` on its own thread with the driver's 512 MiB stack; calls
+  are serialized by a mutex (the runtime's pools are not locked); the tier is off, so no C compiler runs inside the
+  host.
+- A panic during a call ends the call's thread, not the process: `leanrt_call_string` returns NULL and
+  `leanrt_last_panic` gives the message. What the call had allocated is not freed.
+- Under the driver the same entry takes the first command-line argument (or the empty string) and prints its result.
+
+`String.toNat?` and `String.toInt?` were compiled only with GMP, so a program using them did not link on a machine
+without `gmp.h`. They are now always there; without GMP a number that does not fit a small value reads as `none`.
+`lean-pathb-run.sh` now prints Lean's output when the export fails (a refusal went to `/dev/null`).
+
+First user: the proved autograd (`lean/Autograd`, `lean/README.md`), `tests/lean-pathb/autograd/run.sh`.
+
+Known gap found on the way: `tests/lean-pathb/selfhost/run.sh` fails before and after this change, because
+`lean/NfcxxIR/Poly.lean` uses `List.head!` and the exporter refuses it (a generic definition whose `Inhabited`
+instance the compiler does not specialize away).

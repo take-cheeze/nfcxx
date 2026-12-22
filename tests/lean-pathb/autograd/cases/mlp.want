@@ -1,0 +1,15 @@
+seed grad_seed 2 4
+node grad_0 Mul grad_seed s
+node grad_1 Mul grad_seed t
+node grad_2 Mul t t
+ones grad_3 2 4
+node grad_4 Sub grad_3 grad_2
+node grad_5 Mul grad_0 grad_4
+node grad_6 Transpose w
+node grad_7 MatMul grad_5 grad_6
+node grad_8 Transpose x
+node grad_9 MatMul grad_8 grad_5
+grad x grad_7
+grad w grad_9
+grad s grad_1
+exit 0

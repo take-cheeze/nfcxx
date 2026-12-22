@@ -52,3 +52,36 @@ holds when `tgt` runs `src`'s instances, each once, with every conflicting pair 
 `tgt` then ends in `src`'s state, for any meaning of the instances that respects their read and write locations.
 
     nfcxx_ir poly FILE...   # traces from scripts/uopgen/uopgen.rb --validate --trace=FILE
+
+## Autograd (`Autograd/`, `onnx_autograd`)
+
+Reverse-mode differentiation of a straight-line tensor program, with the gradient emitted as more instructions of the
+same kind (ONNX nodes), and a proof that the emitted gradient is right. The function that is proved, `backward`
+(`Autograd/Graph.lean`), is the function that runs: `onnx_autograd` and the library build call it, and nothing is
+copied out of the proof into another language.
+
+- `Autograd/Algebra.lean`: a commutative ring by its axioms (no Mathlib), finite sums, tensors as functions of a
+  multi-index, the inner product over a shape, and the adjoint identities of the matrix product and the transpose.
+- `Autograd/Graph.lean`: the instructions (`Add`, `Sub`, `Mul`, `Neg`, `Identity`, `Exp`, `Tanh`, `Sigmoid`, `Relu`,
+  `Sign`, a tensor of ones, `MatMul` and `Transpose` of matrices), their values (`evalOp`), their tangents (`tanOp`:
+  the table of derivatives, which is the specification), the shape check (`wfProg`) and `backward`.
+- `Autograd/Correct.lean`: `backward_correct`. For a program that passes `wfProg`, any input values, any seed `g` and
+  any input tangents `d`, the sum over the inputs of `⟨grad j, d j⟩` equals `⟨g, tangent of the output along d⟩`: the
+  gradients are the transpose of the derivative. It holds in every commutative ring, for every choice of the
+  transcendental functions, for programs of any length and tensors of any size, and depends on `propext` and
+  `Quot.sound` only.
+- `Autograd/Text.lean`, `AutogradMain.lean`: the text format and `onnx_autograd FILE`.
+
+What the theorem does not cover: the text layer (names in, lines out); that `evalOp` is what an ONNX runtime computes
+for these operators; floating point (the proof is over a ring); and the derivative table itself, which is the
+definition of "derivative" here (`relu' = sign ∘ relu`, so 0 at the kink). Operands of an elementwise instruction must
+have the same shape: there is no broadcasting yet, and a program that needs it is refused by `wfProg`.
+
+    cd lean && lake build Autograd onnx_autograd      # checks the proofs
+    .lake/build/bin/onnx_autograd ../tests/lean-pathb/autograd/cases/mlp.txt
+    ../scripts/lean-pathb-run.sh -o onnx_autograd AutogradMain.lean main                               # nfcxx build
+    ../scripts/lean-pathb-run.sh -l libonnx_autograd.so AutogradMain.lean Nfcxx.Autograd.differentiateText
+    ../tests/lean-pathb/autograd/run.sh               # the three builds agree on every case
+
+The last build is a shared library for a host program (onnxsim): the host calls `leanrt_call_string` with the program
+text and gets the gradient lines back (docs/notes/lean-pathb.md, "Library entry").

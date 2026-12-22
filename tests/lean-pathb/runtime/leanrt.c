@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1035,6 +1036,7 @@ void leanrt_io_eprintln(LO *dst, LO *argv) {
   make_ok(dst, &unit, &world);
 }
 
+static int g_tier_enabled_cache = -1; /* tier_enabled(): -1 until LEANTIER is read */
 static int g_cli_argc = 0;
 static char **g_cli_argv = NULL;
 
@@ -1870,6 +1872,10 @@ const void *leanrt_bignum_mpz(const LO *o) {
   return ((const BigNum *)(uintptr_t)*o)->v;
 }
 
+#endif
+
+/* String.toNat? and String.toInt? do not need GMP for a number that fits a small value; without GMP a larger
+   one reads as none. */
 void leanrt_string_tonat(LO *dst, LO *argv) {
   if (!is_kind(argv[0], LEANRT_STRING)) leanrt_panic("String.toNat? of a non-String value");
   const char *p = str_chars(argv[0]);
@@ -1930,6 +1936,7 @@ void leanrt_string_toint(LO *dst, LO *argv) {
   leanrt_string_tonat(dst, argv);
 }
 
+#ifdef LEANRT_HAVE_GMP
 static void nat_binop_gmp(LO *dst, const LO *a, const LO *b, char op) {
   mpz_t x, y, r;
   mpz_inits(x, y, r, NULL);
@@ -2542,10 +2549,83 @@ void leanrt_int_tostring(LO *dst, LO *argv) {
   leanrt_string_append(dst, args);  /* takes both */
 }
 
+/* Library entry (leanrt.h): the argument of the running leanrt_call_string, and how a panic ends it. */
+static const char *g_lib_arg = NULL;
+static size_t g_lib_arg_len = 0;
+static int g_lib_on_thread = 0;
+static pthread_t g_lib_thread;
+static char g_lib_panic[256];
+static pthread_mutex_t g_lib_lock = PTHREAD_MUTEX_INITIALIZER;
+
 void leanrt_panic(const char *msg) {
+  if (g_lib_on_thread && pthread_equal(pthread_self(), g_lib_thread)) {
+    snprintf(g_lib_panic, sizeof g_lib_panic, "%s", msg);
+    pthread_exit(NULL); /* the host survives; what the call had allocated is not freed */
+  }
   fprintf(stderr, "panic: %s\n", msg);
   exit(1);
 }
+
+void leanrt_lib_arg(LO *dst, LO *argv) {
+  (void)argv;
+  if (g_lib_arg) {
+    *dst = new_str(g_lib_arg, (long)g_lib_arg_len, "", 0);
+  } else {
+    /* Under the driver: the first command-line argument, or the empty string. */
+    const char *s = (g_cli_argc > 1 && g_cli_argv[1]) ? g_cli_argv[1] : "";
+    *dst = new_str(s, (long)strlen(s), "", 0);
+  }
+}
+
+static void *lib_run(void *p) {
+  LO args = LEANRT_BOX(0);
+  g_lib_thread = pthread_self();
+  g_lib_on_thread = 1;
+  leanf_0((LO *)p, &args);
+  return p;
+}
+
+char *leanrt_call_string(const char *in, size_t n, size_t *out_len) {
+  LO result = 0;
+  char *out = NULL;
+  pthread_attr_t attr;
+  pthread_t th;
+  void *done = NULL;
+  pthread_mutex_lock(&g_lib_lock);
+  g_tier_enabled_cache = 0; /* a host does not get a C compiler run behind its back */
+  g_lib_arg = in ? in : "";
+  g_lib_arg_len = in ? n : 0;
+  g_lib_panic[0] = '\0';
+  /* Lowered frames live on the C stack (driver.c): the same 512 MiB, lazily committed. */
+  if (pthread_attr_init(&attr) == 0) {
+    if (pthread_attr_setstacksize(&attr, (size_t)512 << 20) == 0 && pthread_create(&th, &attr, lib_run, &result) == 0) {
+      pthread_join(th, &done);
+    } else {
+      snprintf(g_lib_panic, sizeof g_lib_panic, "could not start the thread of the call");
+    }
+    pthread_attr_destroy(&attr);
+  }
+  g_lib_on_thread = 0;
+  g_lib_arg = NULL;
+  if (done && is_kind(result, LEANRT_STRING)) {
+    long len = str_len(result);
+    out = malloc((size_t)len + 1);
+    if (out) {
+      memcpy(out, str_chars(result), (size_t)len);
+      out[len] = '\0';
+      if (out_len) *out_len = (size_t)len;
+    }
+  } else if (done) {
+    snprintf(g_lib_panic, sizeof g_lib_panic, "the entry did not return a String");
+  }
+  if (done) leanrt_dec(&result);
+  pthread_mutex_unlock(&g_lib_lock);
+  return out;
+}
+
+void leanrt_free_string(char *s) { free(s); }
+
+const char *leanrt_last_panic(void) { return g_lib_panic; }
 
 void leanrt_check_unbound(LO *g, const char *name) {
   if (*g == 0) {
@@ -2601,7 +2681,7 @@ static long g_tier_compiled = 0, g_tier_cache_hits = 0, g_tier_guard_misses = 0,
 static int g_tier_stats_done = 0;
 
 static long g_tier_threshold_cache = -1;
-static int g_tier_enabled_cache = -1;
+/* defined before the library entry */
 
 static long tier_threshold(void) {
   if (g_tier_threshold_cache < 0) {
