@@ -101,7 +101,9 @@ These are from before loop nests were flattened ([veryl-hls.md](veryl-hls.md)). 
 the simulation's SoC and 785 with its copies; on the board that was not measured again.
 
 The SDRAM's pins have no timing constraints in LiteX's SoC with these tools. One of five builds here did not pass the BIOS's
-memory test, and the same netlist placed with another seed did: `SEED=N` for `run.sh`, which says so when it happens.
+memory test, and the same netlist placed with another seed did: `SEED=N` for `run.sh`, which says so when it happens. A sixth,
+with the flattened `matmul`, stopped in the middle of that test both times it was loaded, and each time the board's USB serial
+port answered nothing afterwards, for any design, until the board was plugged in again.
 
 LiteX was the git version of 2026-12-22. It calls the tools `yosys` and `nextpnr-himbaechel`; the script gives YoWASP's those names.
 The firmware's C++ can also come from nfcxx: `--freestanding --emit-c --target=linux_riscv32` and a RISC-V GCC for the C. Path B has
