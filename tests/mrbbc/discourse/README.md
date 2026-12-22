@@ -793,3 +793,10 @@ Base64, CGI, an HMAC stand-in, ActiveModel::Errors and Rails.env. It found that 
 stripped length, censored words), `distributed_memoizer.rb`, `embed_mode_handler.rb`, `rate_limiter/limit_exceeded.rb` and
 `request_tracker/rate_limiters/base.rb` whole (eight groups, 48 checks) against CRuby, with the stand-ins of `batch13_fixtures.rb`.
 The four validators are left out of `mrbbc_discourse_validators.rb`'s count.
+
+## Batch 14
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch14.rb` compiles two validators (unicode username allowlist, user password),
+`bot_user.rb`, `theme_resolver.rb`, `json_api_kit/path.rb`, `group_self_membership.rb`, `unread.rb` and
+`request_tracker/rate_limiters/health_check.rb` whole (eight groups, 48 checks) against CRuby, with the stand-ins of
+`batch14_fixtures.rb`. The two validators are left out of `mrbbc_discourse_validators.rb`'s count.

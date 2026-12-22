@@ -243,6 +243,14 @@
     "distributed_memoizer.rb": "67f054f3f31ed0dee896bda2cfd4bcf08dfbb5d202209a0f8e1334edc53b62fd",
     "embed_mode_handler.rb": "23a45b88849ee68a72f5b23a53c08e9c28ca279c9cff2b6e0ceab11ca44d0185",
     "rate_limiter/limit_exceeded.rb": "bc3c8f9028aa91bee460b35a9bc28c65f5d49700c9c1ea891badaca029649f17",
-    "request_tracker/rate_limiters/base.rb": "48d6aed8959edaea16202b35ee1081e3d5389bf0e986a0cbc287453a87fcf657"
+    "request_tracker/rate_limiters/base.rb": "48d6aed8959edaea16202b35ee1081e3d5389bf0e986a0cbc287453a87fcf657",
+    "validators/unicode_username_allowlist_validator.rb": "e8ffb510f4a5c170f9035a11d0684a5a1fa3b160be9d14a5d7f36c758165902f",
+    "validators/user_password_validator.rb": "88255b4ac8de5e03de2ed3c4f32c497bbb76698e328afcd7cfa7f2784983f01c",
+    "bot_user.rb": "bc7e13d2100a207301a7207c456e87165e16fe002b354183aa921864dd331312",
+    "theme_resolver.rb": "4e70b3cfa8a25ab5fe63a1d9382644cd4fd83b74be5cb44eec57fbf5f6b79e0c",
+    "json_api_kit/path.rb": "5b55f73e3da46c1413570eb10ed11ed084f36fb7ac646c9ba45f50491644fdd1",
+    "group_self_membership.rb": "7977f48fb835c01c1b5fa622289a9702057ed03be88283cd5d992eea3b318d96",
+    "unread.rb": "b116c466fdbd1e39735d53c46e753bfb6c1666568bd3ebd2b040656f58bf32ef",
+    "request_tracker/rate_limiters/health_check.rb": "e89ffe547720ac5b454a9cd2f96480df53d975f4a8f07b940f9914c46d15aa91"
   }
 }
