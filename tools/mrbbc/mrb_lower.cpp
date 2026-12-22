@@ -22339,7 +22339,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             // (format and sprintf of no argument are no Kernel call, which needs a format string: the program's method)
             !(name == "p" || name == "puts" || name == "print" || name == "raise" || name == "new" ||
               ((name == "format" || name == "sprintf") && n != 0) || name == "loop" || name == "lambda" || name == "proc" || name == "block_given?" ||
-              name == "require" || name == "initialize" || name == "send")) {
+              name == "require" || (name == "initialize" && !(kind == Kind::Class && n == 0)) || name == "send")) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, false, SendMode::kSelf);
           break;
