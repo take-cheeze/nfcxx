@@ -31,7 +31,7 @@ module NfcxxLinkArgs
   #   cuda_home:    CUDA_HOME ("" when unset)
   #   dir:          ->(path) { the path is an existing directory }
   #   cub:          ->() { the CUB archive's path ("" when none); called for each -lcudart of a link }
-  #   static_libs:  ->() { scripts/static-libs.rb's directory ("" when it fails); called for -static on a link }
+  #   static_libs:  ->() { scripts/static-libs.rb's directory ("" when it fails); called for a static option on a link }
   #   ecp_arg:      ->(arg) { the argument as eccp receives it }
   def edg_options(files, compile_only:, cuda_home:, dir:, cub:, static_libs:, ecp_arg:)
     eflist = []
@@ -65,16 +65,21 @@ module NfcxxLinkArgs
       when /\A-Wl,(--whole-archive|--no-whole-archive|--start-group|--end-group|--as-needed|-Bstatic|-Bdynamic)(,|\z)/
         raise Refused, "nfcxx: #{f}: an order-dependent link option cannot be kept with C++ inputs (docs/notes/cxx-driver.md)"
       when /\A-Wl,/ then eflist.push("--c_to_obj_option", ecp_arg.call(f))
-      # eccp does not know -static, so it goes to the C compiler that compiles and links. A link takes scripts/static-libs.rb's
-      # libraries in place of the system's (see there).
-      when "-static"
-        eflist.push("--c_to_obj_option", "-static")
+      # eccp does not know these, so they go to the C compiler that compiles and links. A static link takes
+      # scripts/static-libs.rb's libraries in place of the system's (see there).
+      when "-static", "-static-pie", "-static-libgcc", "-static-libstdc++"
+        eflist.push("--c_to_obj_option", f) if f == "-static" || !compile_only
         unless compile_only
           libs = static_libs.call
-          raise Refused, "nfcxx: -static: scripts/static-libs.rb could not prepare the static libraries" if libs.empty?
+          raise Refused, "nfcxx: #{f}: scripts/static-libs.rb could not prepare the static libraries" if libs.empty?
 
-          eflist.push("--c_to_obj_option", "-L#{libs}")
+          eflist.push("--c_to_obj_option", "-L#{libs}/libstdc++") unless f == "-static-libgcc"
+          eflist.push("--c_to_obj_option", "-L#{libs}/libgcc") unless f == "-static-libstdc++"
         end
+      # link options without a meaning for a compile. eccp's link still names libstdc++, libgcc_s, libm and libpthread under
+      # -nostdlib and -nodefaultlibs, as Path B's does.
+      when "-shared-libgcc", "-no-pie", "-nostartfiles", "-nodefaultlibs", "-nostdlib", "-nolibc"
+        eflist.push("--c_to_obj_option", f) unless compile_only
       else eflist << ecp_arg.call(f)
       end
     end

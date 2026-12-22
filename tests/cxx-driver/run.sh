@@ -77,6 +77,33 @@ EOC
     bad "-static: two definitions of main are an error" "the link succeeded"
   elif grep -q "multiple definition" <<<"$out"; then ok "-static: two definitions of main are an error"
   else bad "-static: two definitions of main are an error" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
+  # The other link options eccp does not know: the ELF type and which of the two C++ runtime libraries stay shared.
+  linkopt() { # NAME WANT OPTION...: WANT is "TYPE LIBRARY..." of the linked program, which must also run
+    local name=$1 want=$2 got l; shift 2
+    if ! out=$("$nfcxx" "$@" "$tmp/src/st.cpp" -o "$tmp/st_opt" 2>&1); then bad "$name" "$(head -3 <<<"$out" | tr '\n' ' ')"; return; fi
+    got=$(readelf -hW "$tmp/st_opt" | awk '$1 == "Type:" { print $2 }')
+    for l in libstdc++ libgcc_s; do readelf -dW "$tmp/st_opt" | grep -q "NEEDED.*$l" && got="$got $l"; done
+    if [ "$got" = "$want" ] && [ "$("$tmp/st_opt")" = boom ]; then ok "$name"; else bad "$name" "got '$got', want '$want'"; fi
+  }
+  linkopt "-static-pie" "DYN" -static-pie
+  linkopt "-static-libgcc" "DYN libstdc++" -static-libgcc
+  linkopt "-static-libstdc++" "DYN libgcc_s" -static-libstdc++
+  linkopt "-static-libstdc++ -static-libgcc" "DYN" -static-libstdc++ -static-libgcc
+  linkopt "-shared-libgcc" "DYN libstdc++ libgcc_s" -shared-libgcc
+  linkopt "-no-pie" "EXEC libstdc++ libgcc_s" -no-pie
+  # -nostartfiles: the program's own _start, which main never follows
+  cat > "$tmp/src/nostart.cpp" <<'EOC'
+#include <stdlib.h>
+extern "C" void _start() { _Exit(7); }
+EOC
+  "$nfcxx" -nostartfiles "$tmp/src/nostart.cpp" -o "$tmp/nostart" > "$tmp/nostart.log" 2>&1 && "$tmp/nostart"
+  got=$?
+  [ "$got" -eq 7 ] && ok "-nostartfiles" || bad "-nostartfiles" "exit $got, want 7: $(head -3 "$tmp/nostart.log" | tr '\n' ' ')"
+  # -nostdlib: no C library, so a call to puts is an undefined reference
+  printf '#include <stdio.h>\nint main() { return puts("x"); }\n' > "$tmp/src/nostdlib.cpp"
+  if out=$("$nfcxx" -nostdlib "$tmp/src/nostdlib.cpp" -o "$tmp/nostdlib" 2>&1); then bad "-nostdlib drops the C library" "the link succeeded"
+  elif grep -q "undefined reference.*puts" <<<"$out"; then ok "-nostdlib drops the C library"
+  else bad "-nostdlib drops the C library" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
 fi
 # find_package(Torch)'s form: -Wl,--no-as-needed,LIB -Wl,--as-needed keeps LIB in DT_NEEDED although the program does
 # not reference it (one --no-as-needed for the whole link; the library stays an input in place). ELF only.

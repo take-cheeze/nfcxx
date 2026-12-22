@@ -275,7 +275,7 @@ def run_loop(args, state, ld_available)
       # allocation counts. A dynamic link: nfcxx_alloc.c defines malloc, calloc, realloc and free (forwarding to glibc's
       # __libc_*), and libc's PLT calls reach them. A static link cannot define them (libc.a's malloc.o would clash), so
       # nfcxx_alloc_wrap.c (nfcxx_alloc.c with the __wrap_ names) is linked with --wrap, which also covers libc.a's calls.
-      static_link = args.include?("-static")
+      static_link = args.include?("-static") || args.include?("-static-pie")
       alloc_src = static_link ? "nfcxx_alloc_wrap.c" : "nfcxx_alloc.c"
       [File.join(prof_dir, "nfcxx_prof.c"), File.join(prof_dir, "nfcxx_prof_cyg.c"),
        File.join(prof_dir, "nfcxx_machine.c"), File.join(prof_dir, alloc_src)].each do |src|

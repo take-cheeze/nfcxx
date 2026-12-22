@@ -22,6 +22,7 @@ require_relative "nfcxx-setup-state"
 require_relative "trace"
 require_relative "nfcxx-emit-c"
 require_relative "nfcxx-mrbbc"
+require_relative "pathb-static"
 
 module NfcxxBody
   ROOT = File.expand_path("..", __dir__)
@@ -814,8 +815,8 @@ module NfcxxBody
         ldrt, = capture(*program_cmd("pathb-ldrt.rb"))
         cxx = RbConfig::CONFIG["host_os"] =~ /darwin/ ? ["-lc++"] : ["-lstdc++"]
         atomic = RbConfig::CONFIG["host_os"] =~ /darwin/ ? [] : ["-latomic"]
-        st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *a("cobjs"), *linkf, *cvla, "-o", v("out"), ldrt.chomp,
-                     libc_a, *cxx, "-lm", *atomic, env: @env)
+        st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *PathbStatic.dirs(linkf, ldrt.chomp), *a("cobjs"), *linkf, *cvla,
+                     "-o", v("out"), ldrt.chomp, libc_a, *cxx, "-lm", *atomic, env: @env)
       else
         st = run_cmd(gcc_cc, *a("asan_c"), *@a["ldopts"], *a("cobjs"), *a("files"), "-o", v("out"), env: @env)
       end
@@ -1019,8 +1020,8 @@ module NfcxxBody
       st = cosmo_link(pobjs, plink, ldrt.chomp, sprt, t)
       raise Exit.new(st)
     end
-    st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *sprt, *@a["cobjs"], *pobjs, *plink, ldrt.chomp, *@a["shim"], *@a["vlart"],
-                 libc_a, *cxx.split, "-lpthread", "-lm", *atomic.split, "-o", v("out"), env: @env)
+    st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *PathbStatic.dirs(plink, ldrt.chomp), *sprt, *@a["cobjs"], *pobjs, *plink,
+                 ldrt.chomp, *@a["shim"], *@a["vlart"], libc_a, *cxx.split, "-lpthread", "-lm", *atomic.split, "-o", v("out"), env: @env)
     trace_end(t, "link", "pathb")
     raise Exit.new(st)
   end

@@ -1,10 +1,11 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# The libraries a -static C++ link of the gcc backend takes in place of the system's (scripts/nfcxx-linkargs.rb adds -L of the
-# directory). Prints the directory, build/static-link, and writes in it, when stale:
-#   libgcc_s.a    GCC ships none (the unwinder is libgcc_eh.a there), and eccp's links name -lgcc_s: a linker script
-#   libstdc++.a   the system's, with the symbols that EDG's runtime (build/edg/lib/libC.a) and the EH shim (build/ehshim) also
+# The libraries a static C++ link of the gcc backend (-static, -static-pie, -static-libstdc++, -static-libgcc) takes in place of
+# the system's. Prints the directory, build/static-link, and writes in it, when stale (scripts/nfcxx-linkargs.rb adds -L of the
+# subdirectories a link needs: eccp's links name -lstdc++ and -lgcc_s themselves, and only the .a is found there):
+#   libgcc/libgcc_s.a         GCC ships none (the unwinder is libgcc_eh.a there): a linker script
+#   libstdc++/libstdc++.a     the system's, with the symbols that EDG's runtime (build/edg/lib/libC.a) and the EH shim (build/ehshim) also
 #                 define made weak. A dynamic link lets theirs take precedence over libstdc++.so's; a static link of two strong
 #                 definitions is an error instead. Weakening libstdc++'s copy, not passing --allow-multiple-definition,
 #                 keeps a program's own duplicate definitions an error.
@@ -18,8 +19,8 @@ out = "#{root}/build/static-link"
 cc = ENV.fetch("NFCXX_CC", "gcc")
 
 def run(*cmd)
-  stdout, status = Open3.capture2(*cmd)
-  abort "static-libs: #{cmd.first} failed" unless status.success?
+  stdout, stderr, status = Open3.capture3(*cmd) # nm notes each member without symbols
+  abort "#{stderr}static-libs: #{cmd.first} failed" unless status.success?
   stdout
 end
 
@@ -40,10 +41,11 @@ abort "static-libs: #{cc} has no libstdc++.a" unless File.absolute_path?(system_
 ours = ["#{root}/build/edg/lib/libC.a", *Dir["#{ENV.fetch("NFCXX_EHSHIM_DIR", "#{root}/build/ehshim")}/*.o"].sort]
 inputs = [system_lib, *ours, __FILE__]
 
-FileUtils.mkdir_p(out)
-replace("#{out}/libgcc_s.a") { |tmp| File.write(tmp, "INPUT ( -lgcc_eh )\n") } unless File.file?("#{out}/libgcc_s.a")
+FileUtils.mkdir_p(["#{out}/libgcc", "#{out}/libstdc++"])
+gcc_s = "#{out}/libgcc/libgcc_s.a"
+replace(gcc_s) { |tmp| File.write(tmp, "INPUT ( -lgcc_eh )\n") } unless File.file?(gcc_s)
 
-lib = "#{out}/libstdc++.a"
+lib = "#{out}/libstdc++/libstdc++.a"
 stamp = "#{lib}.inputs"
 want = inputs.map { |f| "#{f} #{File.size(f)} #{File.mtime(f).to_r}\n" }.join
 unless File.file?(lib) && File.file?(stamp) && File.read(stamp) == want
