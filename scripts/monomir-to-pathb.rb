@@ -72,6 +72,8 @@ def fat_rest?(rest, types = nil)
   false
 end
 
+EMPTY_OPS = [].freeze
+
 def type_size_align(ty, types)
   ty = ty.strip
   case ty
@@ -82,32 +84,36 @@ def type_size_align(ty, types)
   when "i128","u128" then return [16,8]
   when "()" then return [0,1]
   end
-  if ty.start_with?("&") || ty.start_with?("*const") || ty.start_with?("*mut") || ty.start_with?("*move")
-    rest = ty.sub(/^&mut\s+|^&move\s+|^&\s*|^\*const\s+|^\*mut\s+|^\*move\s+/, "")
-    if fat_rest?(rest, types)
-      return [16, 8]
+  if $tsa_cache_types.equal?(types) && $tsa_cache_len == types.size
+    hit = $tsa_cache[ty]
+    return hit if hit
+  else
+    $tsa_cache_types = types
+    $tsa_cache_len = types.size
+    $tsa_cache = {}
+  end
+  res =
+    if ty.start_with?("&") || ty.start_with?("*const") || ty.start_with?("*mut") || ty.start_with?("*move")
+      rest = ty.sub(/\A(?:&mut\s+|&move\s+|&\s*|\*const\s+|\*mut\s+|\*move\s+)/, "")
+      fat_rest?(rest, types) ? [16, 8] : [8, 8]
+    elsif ty.start_with?("[") && ty.include?(";")
+      inner, n = ty[1...-1].split(";", 2)
+      es, ea = type_size_align(inner.strip, types)
+      [es * n.strip.to_i, ea]
+    elsif ty.start_with?("[") && ty.end_with?("]")
+      [16, 8]
+    # A function item's type (`fn NAME`, a struct field of a closure that captured it) is zero-sized; a pointer is 8.
+    elsif ty.match?(/\Afn\s+[A-Za-z_]/)
+      [0, 1]
+    elsif ty.start_with?("fn")
+      [8, 8]
+    elsif types.key?(ty)
+      t = types[ty]
+      [t[:size], t[:align]]
+    else
+      [8, 8]
     end
-    return [8,8]
-  end
-  if ty.start_with?("[") && ty.include?(";")
-    inner, n = ty[1...-1].split(";", 2).map(&:strip)
-    es, ea = type_size_align(inner, types)
-    n = n.to_i
-    return [es * n, ea]
-  end
-  if ty.start_with?("[") && ty.end_with?("]")
-    return [16, 8]
-  end
-  # A function item's type (`fn NAME`, a struct field of a closure that captured it) is zero-sized; a pointer is 8.
-  return [0, 1] if ty.match?(/\Afn\s+[A-Za-z_]/)
-  if ty.start_with?("fn")
-    return [8,8]
-  end
-  if types.key?(ty)
-    t = types[ty]
-    return [t[:size], t[:align]]
-  end
-  [8,8]
+  $tsa_cache[ty] = res
 end
 
 # The statements that clear the object at ADDR of Rust type TY to zero with typed stores, or nil when
@@ -197,53 +203,66 @@ end
 def rust_type_to_pathb(ty, types)
   ty = ty.strip
   case ty
-  when "i8" then "signed_char"
-  when "u8" then "unsigned_char"
-  when "i16" then "short"
-  when "u16" then "unsigned_short"
-  when "i32" then "int"
-  when "u32" then "unsigned_int"
-  when "i64" then "long"
-  when "u64" then "unsigned_long"
-  when "i128" then "(struct \"i128\")"
-  when "u128" then "(struct \"u128\")"
-  when "isize" then "long"
-  when "usize" then "unsigned_long"
-  when "f32" then "float"
-  when "f64" then "double"
-  when "bool" then "bool"
-  when "char" then "unsigned_int"
-  when "()" then "void"
-  when "!" then "void"
-  else
-    if ty.start_with?("&") || ty.start_with?("*const") || ty.start_with?("*mut") || ty.start_with?("*move")
-      rest = ty.sub(/^&mut\s+|^&move\s+|^&\s*|^\*const\s+|^\*mut\s+|^\*move\s+/, "")
-      if fat_rest?(rest, types)
-        return "(struct #{ty.inspect})"
-      end
-      return "(ptr #{rust_type_to_pathb(rest, types)})"
+  when "i8" then return "signed_char"
+  when "u8" then return "unsigned_char"
+  when "i16" then return "short"
+  when "u16" then return "unsigned_short"
+  when "i32" then return "int"
+  when "u32" then return "unsigned_int"
+  when "i64" then return "long"
+  when "u64" then return "unsigned_long"
+  when "i128" then return "(struct \"i128\")"
+  when "u128" then return "(struct \"u128\")"
+  when "isize" then return "long"
+  when "usize" then return "unsigned_long"
+  when "f32" then return "float"
+  when "f64" then return "double"
+  when "bool" then return "bool"
+  when "char" then return "unsigned_int"
+  when "()" then return "void"
+  when "!" then return "void"
+  end
+  if $rtp_cache_types.equal?(types) && $rtp_cache_len == types.size && $rtp_cache_borrow == $borrow
+    hit = $rtp_cache[ty]
+    if hit
+      $array_types[ty] = true if $array_types && !$borrow && ty.start_with?("[") && ty.include?(";")
+      return hit
     end
-    if ty.start_with?("[")
+  else
+    $rtp_cache_types = types
+    $rtp_cache_len = types.size
+    $rtp_cache_borrow = $borrow
+    $rtp_cache = {}
+  end
+  res =
+    if ty.start_with?("&") || ty.start_with?("*const") || ty.start_with?("*mut") || ty.start_with?("*move")
+      rest = ty.sub(/\A(?:&mut\s+|&move\s+|&\s*|\*const\s+|\*mut\s+|\*move\s+)/, "")
+      if fat_rest?(rest, types)
+        "(struct #{ty.inspect})"
+      else
+        "(ptr #{rust_type_to_pathb(rest, types)})"
+      end
+    elsif ty.start_with?("[")
       if ty.include?(";") && $borrow
         # The checker follows provenance through array types: keep them arrays there.
         k = ty.rindex(";")
-        return "(array #{ty[k + 1...-1].strip.to_i} #{rust_type_to_pathb(ty[1...k], types)})"
+        "(array #{ty[k + 1...-1].strip.to_i} #{rust_type_to_pathb(ty[1...k], types)})"
       elsif ty.include?(";")
         # A fixed-size array is an aggregate named by its Rust type, as mrustc's C wraps it in a struct: it is passed
         # and returned by value with the abi-type of its elements (declared at the end of the module).
         $array_types[ty] = true if $array_types
-        return "(struct #{ty.inspect})"
+        "(struct #{ty.inspect})"
       else
         inner = ty[1...-1].strip
-        return "(array ? #{rust_type_to_pathb(inner, types)})"
+        "(array ? #{rust_type_to_pathb(inner, types)})"
       end
-    end
-    if ty.include?("fn") && (ty.include?("extern") || ty.include?("unsafe") || ty.strip.start_with?("fn"))
+    elsif ty.include?("fn") && (ty.include?("extern") || ty.include?("unsafe") || ty.start_with?("fn"))
       # A function pointer is a pointer-sized scalar (a bare function type is not an object type in Path B).
-      return "(ptr (fn void ()))"
+      "(ptr (fn void ()))"
+    else
+      "(struct #{ty.inspect})"
     end
-    "(struct #{ty.inspect})"
-  end
+  $rtp_cache[ty] = res
 end
 
 # A for loop normally calls Iterator::next and immediately switches on the
@@ -354,21 +373,24 @@ end
 def parse_place(expr)
   s = expr.strip
   s = s[1..-1].strip if s.start_with?("=")
+  if !s.include?(".") && !s.include?("@") && !s.include?("[") && !(s.start_with?("(*") && s.end_with?(")"))
+    return {root: s, derefs: 0, wrappers: EMPTY_OPS, inner: EMPTY_OPS, outer: EMPTY_OPS, ops: EMPTY_OPS}
+  end
   events = []
   loop do
-    m = s.match(/^(.*)\.(\d+)$/)
+    m = s.match(/\A(.*)\.(\d+)\z/)
     if m
       events << {k: :field, idx: m[2].to_i}
       s = m[1].strip
       next
     end
-    m = s.match(/^(.*)@(\d+)$/)
+    m = s.match(/\A(.*)@(\d+)\z/)
     if m
       events << {k: :downcast, idx: m[2].to_i}
       s = m[1].strip
       next
     end
-    m = s.match(/^(.*)\[([A-Za-z0-9_]+)\]$/)
+    m = s.match(/\A(.*)\[([A-Za-z0-9_]+)\]\z/)
     if m
       events << {k: :index, idx: m[2].strip}
       s = m[1].strip
@@ -381,8 +403,14 @@ def parse_place(expr)
     end
     break
   end
+  if events.empty?
+    return {root: s, derefs: 0, wrappers: EMPTY_OPS, inner: EMPTY_OPS, outer: EMPTY_OPS, ops: EMPTY_OPS}
+  end
   ops = events.reverse
   nderef = ops.count { |o| o[:k] == :deref }
+  if nderef == 0
+    return {root: s, derefs: 0, wrappers: ops, inner: ops, outer: EMPTY_OPS, ops: ops}
+  end
   pre_deref = []
   post_deref = []
   seen_deref = false
