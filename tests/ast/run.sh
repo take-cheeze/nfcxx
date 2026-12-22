@@ -27,6 +27,8 @@
 #                            over in either count run
 #   - tests/ast/counts/merged.lua, jitbytes.lua  a merged count run (NFCAST_COUNT_LINES and NFCAST_JIT_COUNT, merged.py): the line
 #                            file's bytes are those of a run with no tier, and its Mi the JIT file's instructions
+#   - tests/ast/counts/tier.lua  a count run the C tier takes part in (NFCAST_COUNT_LINES and NFCAST_TIER_COUNT=1, tier.py): the exact
+#                            bytes of every line, with no tier, with the C tier and with the JIT as well; guest.cpp likewise
 #   - tests/ast/jit.cpp      the machine-code tier for loops (docs/notes/ast.md, "JIT") against the interpreter, with its counters;
 #                            the driver cases also run once with the tier on and --jit (the seventh configuration)
 #   - tests/ast/profile/jit_hot.lua  the driver's --jit-profile report (the sampling profiler of the loops, nfcast_jitprof.hpp) names
@@ -42,7 +44,7 @@
 cd "$(dirname "$0")/../.."
 backends=${NFCXX_BACKEND:-"pathb gcc"}
 srcs=(lib/ast/nfcast_core.cpp lib/ast/nfcast_ops.cpp lib/ast/nfcast_parse.cpp lib/ast/nfcast_nodes.cpp lib/ast/nfcast_lib.cpp lib/ast/nfcast_tier.cpp lib/ast/nfcast_jit.cpp lib/ast/nfcast_jitprof.cpp lib/ast/nfcast_bytecode.cpp tools/lua54bc/lua54_chunk.cpp)
-unset NFCAST_TIER NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM NFCAST_EXT NFCAST_BIND NFCAST_FFI
+unset NFCAST_TIER NFCAST_TIER_COUNT NFCAST_TIER_THRESHOLD NFCAST_TIER_DEBUG NFCAST_GC_STRESS NFCAST_INLINE NFCAST_INLINE_WARM NFCAST_EXT NFCAST_BIND NFCAST_FFI
 export NFCXX="$PWD/nfcxx"   # the tier finds the driver itself, but the cases run from another directory
 fail=0; tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 for be in $backends; do
@@ -348,8 +350,13 @@ for be in $backends; do
        NFCAST_COUNT_LINES="$cdir/guest.cg" "$cdir/guest" > "$out/guest.out" &&
        python3 -I tests/ast/counts/guest.py host "$cdir/guest.cg" &&
        NFCAST_COUNT_LINES="$out/guest0.cg" "$out/guest" > "$out/guest0.out" && [ ! -e "$out/guest0.cg" ] &&
-       cmp -s "$out/guest.out" "$out/guest0.out"; then
-      echo "ok   $be ast host byte counts: what natives and host objects report (tests/ast/counts/guest.cpp), nothing in the default build"
+       cmp -s "$out/guest.out" "$out/guest0.out" &&
+       NFCAST_COUNT_LINES="$cdir/guest.t.cg" NFCAST_TIER_COUNT=1 NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=10 NFCAST_TIER_CACHE="$out/tcache/guest" NFCXX_BACKEND=$be "$cdir/guest" > "$out/guest.t.out" 2> "$out/guest.t.err" &&
+       python3 -I tests/ast/counts/guest.py host "$cdir/guest.t.cg" && cmp -s "$out/guest.out" "$out/guest.t.out" &&
+       grep -q "native_calls=0 .*line 14: ineligible: a call of 'tap', a native, in a count run; line 18: compiled" "$out/guest.t.err" &&
+       NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=10 NFCAST_TIER_CACHE="$out/tcache/guest" NFCXX_BACKEND=$be "$cdir/guest" > "$out/guest.t.out" 2> "$out/guest.t.err" &&
+       ! grep -q " native_calls=0 " "$out/guest.t.err"; then
+      echo "ok   $be ast host byte counts: what natives and host objects report (tests/ast/counts/guest.cpp), also beside the C tier, nothing in the default build"
     else
       echo "FAIL $be ast host byte counts"; head -10 "$cdir"/guest*.log | grep -v prelinker; fail=1
     fi
@@ -380,13 +387,34 @@ for be in $backends; do
     else
       echo "FAIL $be ast merged counts"; cat "$out/jitbytes.m.err" "$out/merged.err" 2>/dev/null; fail=1
     fi
+    # The C tier taking part in a count run (docs/notes/ast.md, "Counts per line", "The C tier"): the bytes of tier.lua's lines are those
+    # of a run with no tier, one function run and one loop abandoned half way among them. The default build ignores the switch: it runs
+    # in the same cache and must find nothing there, and what it generates is the same text with the switch and without.
+    tc() { (cd tests/ast/counts && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=10 NFCAST_TIER_CACHE="$out/tcache/tiercount" "$@" tier.lua); }
+    if tc NFCAST_COUNT_LINES="$cdir/tier.i.cg" "$cdir/driver" --stats > "$out/tier.i.out" 2> "$out/tier.i.err" &&
+       grep -q " compiles=0 " "$out/tier.i.err" &&
+       tc NFCAST_COUNT_LINES="$cdir/tier.cg" NFCAST_TIER_COUNT=1 "$cdir/driver" --stats > "$out/tier.out" 2> "$out/tier.err" &&
+       cmp -s "$out/tier.i.out" "$out/tier.out" && grep -q " aborts=1)" "$out/tier.err" && grep -q "^tier-osr: runs=10 bailouts=1 " "$out/tier.err" &&
+       ! grep -q " calls=0 " "$out/tier.err" && [ "$(cat "$out"/tcache/tiercount/*.cpp | grep -c '++cx->fv')" -gt 0 ] &&
+       tc NFCAST_COUNT_LINES="$cdir/tier.j.cg" NFCAST_JIT_COUNT="$out/tier.jj.cg" NFCAST_TIER_COUNT=1 "$cdir/driver" --jit --stats > "$out/tier.j.out" 2> "$out/tier.j.err" &&
+       cmp -s "$out/tier.i.out" "$out/tier.j.out" && grep -q " jit_compiled=1 " "$out/tier.j.err" &&
+       python3 -I tests/ast/counts/tier.py "$cdir/tier.i.cg" "$cdir/tier.cg" "$cdir/tier.j.cg" &&
+       tc NFCAST_COUNT_LINES="$out/tier0.cg" NFCAST_TIER_COUNT=1 "$out/driver" --stats > "$out/tier.0.out" 2> "$out/tier.0.err" &&
+       cmp -s "$out/tier.i.out" "$out/tier.0.out" && [ ! -e "$out/tier0.cg" ] && grep -q " cache_hits=0 " "$out/tier.0.err" &&
+       tc "$out/driver" --stats > "$out/tier.0.out" 2> "$out/tier.0.err" && grep -q " compiles=0 " "$out/tier.0.err"; then
+      echo "ok   $be ast tier counts: with the C tier counting, the bytes of the lines of tests/ast/counts/tier.lua are those of a run with no tier"
+    else
+      echo "FAIL $be ast tier counts"; cat "$out"/tier.*err 2>/dev/null; fail=1
+    fi
     # tools/prof/prof2sql.c on that file (needs SQLite's library)
-    rm -f "$out/merged.db"
+    rm -f "$out/merged.db" "$out/tier.db"
     if printf '#include <sqlite3.h>\nint main(void) { return 0; }\n' | gcc -x c - -lsqlite3 -o "$out/has_sqlite" 2>/dev/null; then
       if gcc -std=c11 -O2 -Wall -Wextra -Werror tools/prof/prof2sql.c -lsqlite3 -o "$out/prof2sql" &&
          "$out/prof2sql" "$cdir/merged.cg" "$out/merged.db" --size 1000 > /dev/null &&
-         python3 -I tests/ast/counts/merged.py db "$cdir/merged.cg" "$out/merged.db"; then
-        echo "ok   $be ast merged counts in prof2sql: node evaluations and machine instructions in columns of their own"
+         python3 -I tests/ast/counts/merged.py db "$cdir/merged.cg" "$out/merged.db" &&
+         "$out/prof2sql" "$cdir/tier.cg" "$out/tier.db" --size 1000 > /dev/null &&
+         python3 -I tests/ast/counts/tier.py db "$cdir/tier.cg" "$out/tier.db"; then
+        echo "ok   $be ast merged counts in prof2sql: node evaluations, machine instructions and the C tier's passes in columns of their own"
       else
         echo "FAIL $be ast merged counts in prof2sql"; fail=1
       fi

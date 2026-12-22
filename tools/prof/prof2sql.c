@@ -23,7 +23,8 @@
  * costs go to ir_lines, one row per object, file, function and line: Ir, and the bytes loaded and stored when the file has
  * the events Dlb Dsb Slb Ssb Du (NFCXX_PROFILE_IR_BYTES=1; NULL without them). Call lines carry inclusive estimates and are
  * not stored. A merged nfcast count run (docs/notes/ast.md, "Counts per line") has the event Mi as well, the machine
- * instructions of the JIT's loops: it goes to jit_instructions (NULL without it), and is never added to instructions.
+ * instructions of the JIT's loops: it goes to jit_instructions (NULL without it), and is never added to instructions. One in which
+ * the C tier took part has Ci, the passes of its compiled code (loop iterations and function entries): tier_passes, likewise.
  *
  * The nfcast JIT's instruction samples (chunk tid 0xFFFFFFFB, docs/notes/profile-format.md, "JIT instruction samples") go to
  * jit_regions, one row per compiled loop, and jit_insns, one row per instruction of it. A region's site is the site of its runs
@@ -37,7 +38,7 @@
  *   jit_regions(run_id, region, site, symbol, name, seq, freed, samples, code), primary key (run_id, region)
  *   jit_insns(run_id, region, offset, length, line, samples), primary key (run_id, region, offset)
  *   ir_lines(run_id, object, file, function, line, instructions, load_bytes, store_bytes, stack_load_bytes,
- *            stack_store_bytes, unsized, jit_instructions), primary key (run_id, object, file, function, line)
+ *            stack_store_bytes, unsized, jit_instructions, tier_passes), primary key (run_id, object, file, function, line)
  *
  * The schema version is PRAGMA user_version (SCHEMA_VERSION below). Opening a database runs migrate(): the tables are created
  * if missing, and each column the current schema has but the database lacks is added with ALTER TABLE ... ADD COLUMN. Rows
@@ -610,8 +611,9 @@ static int exec(sqlite3 *db, const char *sql) {
  * of version 1 to version 2. migrate() is column-driven: it adds whichever column of added_columns the table lacks, so a
  * database of any earlier layout reaches the current one.
  */
-/* 3: jit_regions, jit_insns and the runs.jit_samples_* columns; 4: ir_lines; 5: runs.input_size; 6: ir_lines.jit_instructions */
-#define SCHEMA_VERSION 6
+/* 3: jit_regions, jit_insns and the runs.jit_samples_* columns; 4: ir_lines; 5: runs.input_size; 6: ir_lines.jit_instructions;
+   7: ir_lines.tier_passes */
+#define SCHEMA_VERSION 7
 
 typedef struct {
   const char *table;
@@ -632,6 +634,7 @@ static const column_spec added_columns[] = {
     {"runs", "jit_samples_in_jit", "INTEGER NOT NULL DEFAULT 0"},
     {"runs", "input_size", "REAL"},
     {"ir_lines", "jit_instructions", "INTEGER"},
+    {"ir_lines", "tier_passes", "INTEGER"},
 };
 
 /* whether TABLE has COLUMN, by PRAGMA table_info */
@@ -787,6 +790,9 @@ out:
 /* ---- a callgrind-format file by line (--profile-ir): its self costs into ir_lines ---- */
 
 #define IR_EVENTS 6
+#define IR_MI IR_EVENTS /* nfcast's own events, each in its own column */
+#define IR_CI (IR_EVENTS + 1)
+#define IR_ALL (IR_EVENTS + 2)
 static const char *const ir_event_names[IR_EVENTS] = {"Ir", "Dlb", "Dsb", "Slb", "Ssb", "Du"};
 
 /* the name of a "(id) name", "(id)" or plain name field; NULL on a bad one */
@@ -805,7 +811,7 @@ static int store_lines(sqlite3 *db, sqlite3_int64 run_id, FILE *f) {
   char *line = NULL, *ob = NULL, *fl = NULL, *cur_file = NULL, *fn = NULL;
   size_t cap = 0;
   ssize_t n;
-  int column[16], ncolumns = 0, have_ir = 0, have_bytes = 0, have_mi = 0, saw_positions = 0, skip = 0, rc = 1;
+  int column[16], ncolumns = 0, have_ir = 0, have_bytes = 0, have_mi = 0, have_ci = 0, saw_positions = 0, skip = 0, rc = 1;
   uint64_t pos = 0;
   const char *bad = NULL;
   sqlite3_stmt *ins = NULL;
@@ -815,14 +821,15 @@ static int store_lines(sqlite3 *db, sqlite3_int64 run_id, FILE *f) {
   /* a position has several cost lines (instructions, bytes; a file named again): they add up */
   if (sqlite3_prepare_v2(db,
                          "INSERT INTO ir_lines(run_id, object, file, function, line, instructions, load_bytes, store_bytes,"
-                         " stack_load_bytes, stack_store_bytes, unsized, jit_instructions)"
-                         " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+                         " stack_load_bytes, stack_store_bytes, unsized, jit_instructions, tier_passes)"
+                         " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
                          " ON CONFLICT(run_id, object, file, function, line) DO UPDATE SET"
                          " instructions = instructions + excluded.instructions, load_bytes = load_bytes + excluded.load_bytes,"
                          " store_bytes = store_bytes + excluded.store_bytes,"
                          " stack_load_bytes = stack_load_bytes + excluded.stack_load_bytes,"
                          " stack_store_bytes = stack_store_bytes + excluded.stack_store_bytes, unsized = unsized + excluded.unsized,"
-                         " jit_instructions = jit_instructions + excluded.jit_instructions;",
+                         " jit_instructions = jit_instructions + excluded.jit_instructions,"
+                         " tier_passes = tier_passes + excluded.tier_passes;",
                          -1, &ins, NULL) != SQLITE_OK) {
     fprintf(stderr, "prof2sql: %s\n", sqlite3_errmsg(db));
     goto out;
@@ -841,7 +848,8 @@ static int store_lines(sqlite3 *db, sqlite3_int64 run_id, FILE *f) {
         column[ncolumns] = -1;
         for (k = 0; k < IR_EVENTS; k++)
           if (strcmp(tok, ir_event_names[k]) == 0) column[ncolumns] = k;
-        if (strcmp(tok, "Mi") == 0) column[ncolumns] = IR_EVENTS, have_mi = 1;
+        if (strcmp(tok, "Mi") == 0) column[ncolumns] = IR_MI, have_mi = 1;
+        if (strcmp(tok, "Ci") == 0) column[ncolumns] = IR_CI, have_ci = 1;
         if (column[ncolumns] == 0) have_ir = 1;
         else if (column[ncolumns] > 0 && column[ncolumns] < IR_EVENTS) bytes++;
       }
@@ -864,7 +872,7 @@ static int store_lines(sqlite3 *db, sqlite3_int64 run_id, FILE *f) {
     } else if (strncmp(s, "calls=", 6) == 0) {
       skip = 1;
     } else if (s[0] == '*' || s[0] == '+' || s[0] == '-' || (s[0] >= '0' && s[0] <= '9')) {
-      uint64_t cost[IR_EVENTS + 1] = {0}; /* the last: Mi */
+      uint64_t cost[IR_ALL] = {0};
       char *tok, *save = NULL;
       int i, k;
       tok = strtok_r(s, " ", &save);
@@ -890,8 +898,10 @@ static int store_lines(sqlite3 *db, sqlite3_int64 run_id, FILE *f) {
         if (have_bytes) sqlite3_bind_int64(ins, 6 + k, (sqlite3_int64)cost[k]);
         else sqlite3_bind_null(ins, 6 + k);
       }
-      if (have_mi) sqlite3_bind_int64(ins, 12, (sqlite3_int64)cost[IR_EVENTS]);
+      if (have_mi) sqlite3_bind_int64(ins, 12, (sqlite3_int64)cost[IR_MI]);
       else sqlite3_bind_null(ins, 12);
+      if (have_ci) sqlite3_bind_int64(ins, 13, (sqlite3_int64)cost[IR_CI]);
+      else sqlite3_bind_null(ins, 13);
       if (sqlite3_step(ins) != SQLITE_DONE) bad = sqlite3_errmsg(db);
     }
   }

@@ -9,7 +9,8 @@
  * Each quantity is fitted as y = a + b g(n) for g = 1, log n, n, n log n, n^2 and n^3:
  *   per source line and for the whole program (ir_lines, from --profile-ir): instructions, and bytes loaded and stored
  *   per source line of loops in machine code (ir_lines.jit_instructions, a merged nfcast count run): machine instructions.
- *     The other column then counts the interpreter's own work only; the two units are not added
+ *   and of what the C tier compiled (ir_lines.tier_passes, a count run it took part in): loop iterations and function entries.
+ *     "instructions" then counts the interpreter's own work only; no two units are added
  *   per site (sites, from --profile): exclusive time and allocated bytes
  * The fit is least squares on the relative error, so that the large sizes do not outweigh the small ones; a is what does not
  * grow (start-up, set-up). The answer is the simplest g whose error is close to the best one's:
@@ -235,15 +236,39 @@ static void read_sizes(const char *from, double *counts) {
   sqlite3_finalize(st);
 }
 
-/* whether a run fitted here has lines with machine instructions (the column is missing from a database of an older layout) */
-static int has_jit_instructions(void) {
+/* what nfcast ran as native code, in a unit and a column of ir_lines of its own */
+typedef struct {
+  const char *column, *what, *title, *unit;
+} native_unit;
+static const native_unit native_units[2] = {
+    {"jit_instructions", "machine code (nfcast's JIT)", "line, in machine code", "machine instr"},
+    {"tier_passes", "compiled code (nfcast's C tier)", "line, in compiled code (loop iterations, function entries)", "passes"},
+};
+
+/* whether a run fitted here has lines with that unit (the column is missing from a database of an older layout) */
+static int has_native(const native_unit *u) {
   sqlite3_stmt *st = NULL;
   int have = 0;
-  char *sql = sqlite3_mprintf("SELECT 1 FROM ir_lines WHERE run_id IN (%s) AND jit_instructions > 0 LIMIT 1;", run_list);
+  char *sql = sqlite3_mprintf("SELECT 1 FROM ir_lines WHERE run_id IN (%s) AND %s > 0 LIMIT 1;", run_list, u->column);
   if (sql != NULL && sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) have = sqlite3_step(st) == SQLITE_ROW;
   sqlite3_finalize(st);
   sqlite3_free(sql);
   return have;
+}
+
+/* the fits per line of the unit U, with the line's bytes (all of them, whatever ran it) */
+static void fit_native(const native_unit *u, const double *counts, int bytes, size_t top) {
+  const char *names[2] = {u->unit, "bytes"};
+  table t = {0};
+  char sql[512];
+  snprintf(sql, sizeof sql,
+           "SELECT l.file || ':' || l.line || ' ' || l.function AS k, r.input_size, SUM(l.%s), %s"
+           " FROM ir_lines l JOIN runs r USING (run_id)"
+           " WHERE l.run_id IN (%%s) AND l.%s > 0 GROUP BY k, r.input_size ORDER BY k;",
+           u->column, bytes ? "SUM(l.load_bytes + l.store_bytes)" : "0", u->column);
+  collect(&t, query(sql), counts, 0);
+  order_by = 0;
+  print_table(&t, u->title, names, NOISE, top);
 }
 
 static int enough(const char *what) {
@@ -264,7 +289,7 @@ int main(int argc, char **argv) {
   table total = {0}, lines = {0}, sites = {0};
   double counts[MAX_SIZES];
   size_t top = 20, len = 0;
-  int i, found = 0, bytes;
+  int i, found = 0, bytes, native[2] = {0, 0};
   sqlite3_stmt *st;
 
   if (argc < 2) return fail("usage: complexity DB [--top N] [RUN...]");
@@ -317,27 +342,17 @@ int main(int argc, char **argv) {
                        " FROM ir_lines l JOIN runs r USING (run_id) WHERE l.run_id IN (%s) GROUP BY k, r.input_size ORDER BY k;");
     collect(&lines, st, counts, 0);
     order_by = 0;
-    if (has_jit_instructions())
-      printf("  some lines ran in machine code (nfcast's JIT): \"instructions\" counts the interpreter's part only\n");
+    for (i = 0; i < 2; i++)
+      if ((native[i] = has_native(&native_units[i])))
+        printf("  some lines ran in %s: \"instructions\" counts the interpreter's part only\n", native_units[i].what);
     print_table(&total, "", line_names, NOISE, 1);
     print_table(&lines, "line", line_names, NOISE, top);
     if (bytes) { /* a line can move far more than its instructions show: a bulk copy */
       order_by = 1;
       print_table(&lines, "line, by bytes", line_names, NOISE, top);
     }
-    if (has_jit_instructions()) {
-      static const char *const jit_names[2] = {"machine instr", "bytes"};
-      table jit = {0};
-      st = query(bytes ? "SELECT l.file || ':' || l.line || ' ' || l.function AS k, r.input_size, SUM(l.jit_instructions),"
-                         " SUM(l.load_bytes + l.store_bytes) FROM ir_lines l JOIN runs r USING (run_id)"
-                         " WHERE l.run_id IN (%s) AND l.jit_instructions > 0 GROUP BY k, r.input_size ORDER BY k;"
-                       : "SELECT l.file || ':' || l.line || ' ' || l.function AS k, r.input_size, SUM(l.jit_instructions), 0"
-                         " FROM ir_lines l JOIN runs r USING (run_id)"
-                         " WHERE l.run_id IN (%s) AND l.jit_instructions > 0 GROUP BY k, r.input_size ORDER BY k;");
-      collect(&jit, st, counts, 0);
-      order_by = 0;
-      print_table(&jit, "line, in machine code", jit_names, NOISE, top);
-    }
+    for (i = 0; i < 2; i++)
+      if (native[i]) fit_native(&native_units[i], counts, bytes, top);
   }
   read_sizes("sites", counts);
   if (enough("--profile")) {

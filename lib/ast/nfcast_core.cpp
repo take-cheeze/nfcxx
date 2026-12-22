@@ -865,31 +865,35 @@ void write_line_counts() {
     std::fprintf(stderr, "nfcast counts: cannot write %s\n", lc.path.c_str());
     return;
   }
-  unsigned long long n = 0, lb = 0, sb = 0, mi = 0;
+  unsigned long long n = 0, lb = 0, sb = 0, mi = 0, ci = 0;
   for (const auto& e : lc.by_line) {
     n += e.second.n;
     lb += e.second.lb;
     sb += e.second.sb;
     mi += e.second.mi;
+    ci += e.second.ci;
   }
   const bool merged = line_counts_extra != nullptr;  // the file then has a column of machine instructions, Mi
+  const bool tier = line_counts_tier();  // and one of the passes of the C tier's code, Ci
   // the events of a --profile-ir file with NFCXX_PROFILE_IR_BYTES=1; there is no stack or unsized traffic to report
-  auto cost = [merged](unsigned long long ir, unsigned long long l, unsigned long long s, unsigned long long m) {
+  auto cost = [merged, tier](unsigned long long ir, unsigned long long l, unsigned long long s, unsigned long long m, unsigned long long c) {
     std::string r = std::to_string(ir) + " " + std::to_string(l) + " " + std::to_string(s) + " 0 0 0";
     if (merged) r += " " + std::to_string(m);
+    if (tier) r += " " + std::to_string(c);
     return r;
   };
-  std::string all = cost(n, lb, sb, mi);
-  std::fprintf(f, "# callgrind format\nversion: 1\ncreator: nfcast line counts\npart: 1\n\npositions: line\n"
-                  "events: Ir Dlb Dsb Slb Ssb Du%s\nsummary: %s\ntotals: %s\n\nob=nfcast\n",
-               merged ? " Mi" : "", all.c_str(), all.c_str());
+  std::string all = cost(n, lb, sb, mi, ci);
+  std::fprintf(f, "# callgrind format\nversion: 1\ncreator: nfcast line counts\npart: 1\n%s\npositions: line\n"
+                  "events: Ir Dlb Dsb Slb Ssb Du%s%s\nsummary: %s\ntotals: %s\n\nob=nfcast\n",
+               tier ? "desc: Ir: omits what the C tier ran as compiled code (Ci: its loop iterations and function entries)\n" : "",
+               merged ? " Mi" : "", tier ? " Ci" : "", all.c_str(), all.c_str());
   const std::pair<std::string, std::string>* last = nullptr;
   for (const auto& e : lc.by_line) {
     if (!last || *last != e.first.first) {
       last = &e.first.first;
       std::fprintf(f, "fl=%s\nfn=%s\n", count_name(last->first).c_str(), count_name(last->second).c_str());
     }
-    std::fprintf(f, "%d %s\n", e.first.second > 0 ? e.first.second : 0, cost(e.second.n, e.second.lb, e.second.sb, e.second.mi).c_str());
+    std::fprintf(f, "%d %s\n", e.first.second > 0 ? e.first.second : 0, cost(e.second.n, e.second.lb, e.second.sb, e.second.mi, e.second.ci).c_str());
   }
   std::fclose(f);
 }

@@ -3,7 +3,7 @@
 # machine and the allocation totals, sites without self_instructions and the allocation counts; the CREATE statements of
 # commit 188e7da03) gets one run and two sites. The current prof2sql then opens it, adds the missing columns, keeps the old
 # rows (new columns 0 or NULL), and imports a cprog profile, twice. The checks then read the database: the columns exist,
-# PRAGMA user_version is 6, the old rows are unchanged, and the new rows are filled.
+# PRAGMA user_version is 7, the old rows are unchanged, and the new rows are filled.
 # PROF2SQL_SRC names another prof2sql.c to test, e.g. origin/main's, to show the failure before the change.
 set -eu
 cd "$(dirname "$0")/../.."
@@ -67,10 +67,10 @@ for table, name in (("runs", "allocs"), ("runs", "alloc_bytes"), ("runs", "frees
 if columns("runs")["machine"][3] != 0 or columns("sites")["self_instructions"][3] != 0:
     fail("machine and self_instructions should allow NULL")
 
-# 2. the schema version is recorded (6); the JIT's and the line tables are created, empty here
+# 2. the schema version is recorded (7); the JIT's and the line tables are created, empty here
 version = db.execute("PRAGMA user_version").fetchone()[0]
-if version != 6:
-    fail("PRAGMA user_version is %d, expected 6" % version)
+if version != 7:
+    fail("PRAGMA user_version is %d, expected 7" % version)
 for table in ("jit_regions", "jit_insns", "ir_lines"):
     if db.execute("SELECT COUNT(*) FROM %s" % table).fetchone()[0] != 0:
         fail("%s should exist and be empty (the profile has no JIT samples or lines)" % table)

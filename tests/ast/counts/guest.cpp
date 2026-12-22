@@ -1,6 +1,7 @@
 // A host that reports the bytes of its natives and host objects (State::report_bytes; docs/notes/ast.md, "Counts per line"), for
 // tests/ast/counts/guest.py. The script's line numbers are the ones guest.py expects.
 #include <cstdio>
+#include <cstdlib>
 
 #include "nfcast.hpp"
 
@@ -53,6 +54,11 @@ void each(State& S, Args a, Rets&, nfcast::Native&) {
   S.call(a[0], nullptr, 0, out);
   S.report_bytes(100, 10);
 }
+// tap(i): a native compiled code could call (Native::tier_sig), which reports eight bytes; a count run leaves its callers interpreted
+void tap(State& S, Args a, Rets& out, nfcast::Native&) {
+  S.report_bytes(8, 0);
+  out.push(a[0]);
+}
 
 const char kScript[] =
     "local function f()\n"          // 1
@@ -64,7 +70,15 @@ const char kScript[] =
     "sink.size = sink.size + 1\n"   // 7
     "for i = 1, 3 do\n"             // 8
     "  consume('1234567')\n"        // 9
-    "end\n";                        // 10
+    "end\n"                         // 10
+    "local function k(i)\n"         // 11
+    "  return tap(i) + 1\n"         // 12
+    "end\n"                         // 13
+    "for i = 1, 50 do k(i) end\n"   // 14
+    "local function g()\n"          // 15
+    "  return K\n"                  // 16
+    "end\n"                         // 17
+    "for i = 1, 50 do g() end\n";   // 18
 
 }  // namespace
 
@@ -74,15 +88,24 @@ int main() {
   S.globals->set_str(S, S.str("consume"), Value::function(S.new_native(consume, "consume")));
   S.globals->set_str(S, S.str("each"), Value::function(S.new_native(each, "each")));
   S.globals->set_str(S, S.str("sink"), Value::host(S.new_host<Sink>()));
+  nfcast::Native* t = S.new_native(tap, "tap");
+  t->tier_sig = "i>i";
+  S.globals->set_str(S, S.str("tap"), Value::function(t));
+  S.globals->set_str(S, S.str("K"), Value::integer(1));
   std::string err;
   nfcast::Closure* cl = S.load(kScript, "guest", &err);
   if (!cl) {
     std::printf("%s\n", err.c_str());
     return 1;
   }
+  S.pin(Value::function(cl));
   Rets out;
   S.call(Value::function(cl), nullptr, 0, out);
   S.report_bytes(1000, 1000);  // no script running: dropped
+  // With the tier on (NFCAST_TIER) the loops at lines 14 and 18 are compiled; in a count run the first, which calls tap, is not.
   std::printf("done\n");
+  if (std::getenv("NFCAST_TIER"))
+    std::fprintf(stderr, "compiled=%llu native_calls=%llu %s\n", static_cast<unsigned long long>(S.stats.tier_compiled),
+               static_cast<unsigned long long>(S.stats.tier_native_calls), S.tier_loops(Value::function(cl)).c_str());
   return 0;
 }

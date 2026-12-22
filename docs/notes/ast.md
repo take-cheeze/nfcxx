@@ -377,6 +377,7 @@ S.enable_tier(t);          // t.mode = nfcast::TierOptions::Async: compile in th
 For the test drivers the environment does the same when the `State` is created: `NFCAST_TIER=sync|async|0`,
 `NFCAST_TIER_THRESHOLD=n` (calls and loop iterations; the tests use 1), `NFCAST_TIER_CACHE=dir`, `NFCAST_TIER_RT=dir` (where
 `nfcast_tier_rt.h` is, if not next to `nfcast_tier.cpp`), `NFCAST_TIER_DEBUG=1` (what it compiles, loads and refuses, on stderr),
+`NFCAST_TIER_COUNT=1` (take part in a count run: "Counts per line", "The C tier"),
 `NFCAST_TIER_PROFILE=1` (the compiled functions call the profiler runtime on entry and exit, the shared objects depend on
 `libnfcxx_prof.so` (built once into the cache from `lib/prof`), the compiles use the gcc back end, and the cache key includes the flag;
 `NFCXX_PROFILE` names the file the records go to. The process has one runtime, so a run that compiles several units writes one profile
@@ -1061,8 +1062,8 @@ that the interpreter finishes after a call returned another kind of value, and w
 in one file, use a count build with `NFCAST_COUNT_LINES` as well ("Counts per line", "With the JIT"). The `NFCXX_PROFILE_IR` path has no bytes for the
 loops: the byte events of that runtime are machine bytes, and the two are not mixed.
 
-**The C tier stays out of a count run.** The C++ it generates counts nothing, so what it took over would be missing from the
-file (why it does not count: "Counts per line", "The C tier"). While the JIT counts (`NFCAST_JIT_COUNT`, `NFCXX_PROFILE_IR` or `count::enable`, with the JIT on), it compiles no
+**The C tier stays out of a count run.** What it took over would be missing from this file, which is of the JIT's loops (it can take
+part in the counts per line: "Counts per line", "The C tier"). While the JIT counts (`NFCAST_JIT_COUNT`, `NFCXX_PROFILE_IR` or `count::enable`, with the JIT on), it compiles no
 function and no loop and the loops do not tier up ("JIT tier-up"), so the counts go on for as long as a loop runs. Loops the
 JIT refuses stay interpreted. 
 
@@ -1566,7 +1567,8 @@ complexity runs.db
   is not one).
 - What the C tier and the JIT run as native code counts nothing by itself, so while `NFCAST_COUNT_LINES` is set neither takes
   work over (whatever `NFCAST_TIER` and `--jit` say): the file holds the whole run. The growth of a line belongs to the program,
-  not to the interpreter that runs it. The one exception is the JIT with `NFCAST_JIT_COUNT` set too, below.
+  not to the interpreter that runs it. Each can be asked to take part, with code that counts: the JIT by `NFCAST_JIT_COUNT`, the C
+  tier by `NFCAST_TIER_COUNT=1`, both below.
 - Bytes (`Dlb` read, `Dsb` written) are what the script reaches in tables, strings and `string.buffer`/ffi buffers, not what the
   interpreter's machine code moves: 16 for a table value (a global, a field and a method looked up among them), a string's
   length. Locals and registers count nothing. A built-in counts the sizes it was given: the elements `table.insert`, `remove`,
@@ -1599,6 +1601,8 @@ complexity runs.db
 - Not counted: `#`, `print`, the lookups probing a hash table, what a native or a host object does not report, the pieces a
   metamethod works on by itself (its own lines count). `Ir` still counts a built-in call as the one node or instruction it is: its work shows in the
   bytes.
+- A known gap: the AST interpreter does not count the store of a global (`X = 1`, `function f() end`) nor the stores of an
+  assignment to several fields or elements (`t.a, t.b = 1, 2`). The bytecode interpreter counts both.
 - The counters are plain adds: two threads running one line at once can lose an update.
 - `tests/ast/counts/guest.cpp` with `guest.py` checks what a host reports.
 - `tests/ast/counts/lines.lua`, `bytes.lua` and `grow.lua` with `lines.py` check both (`tests/ast/run.sh`; the bytecode half needs `LUA`). Cost over a count
@@ -1627,11 +1631,39 @@ the JIT takes loops over, and the `NFCAST_COUNT_LINES` file still describes the 
 
 #### The C tier
 
-The C tier has no counts, and stays off in a count run. There is no instruction count to give its code (the C++ compiler decides
-what each line becomes), and its bytes would need the accounting of every access written a second time in the code generator:
-for whole functions as well as loops, with its inlining, and undone when a compiled run is abandoned and replayed by the
-interpreter. A count run's figures for bytes are already exact without it, since the growth of a line belongs to the program. No
-count code is generated, so no cache key was needed: a count run compiles nothing.
+The C tier stays off in a count run unless it is asked in: `NFCAST_TIER_COUNT=1` beside `NFCAST_COUNT_LINES`, in a count build, with
+the tier on (`NFCAST_TIER=sync` or `async`). The point is speed, not other figures: `for i = 1, n do if i % 3 == 0 then s = s + K else
+s = s + 1 end end` took 0.7 to 0.9 s for 200 million iterations, where the interpreter took 0.73 s for 20 million (the same compiled
+code without counts: 0.11 to 0.14 s; gcc back end, one run each).
+
+- `Dlb` and `Dsb` are each line's bytes, exactly those of a run with no tier. A kernel has no tables, strings or global stores, so all
+  it can move is the globals it reads: 16 for a value and 16 for the function a call names. Locals and upvalues are free, compiled
+  or not. There is no `Dsb` to count.
+- `Ir` stays the interpreter's node evaluations and leaves out what ran compiled; the file says so in a `desc:` line, which
+  `callgrind_annotate` prints. There is no instruction count per line to give (the C++ compiler decides what each line becomes).
+- `Ci` is the compiled code's own unit, an event of its own: an iteration of a loop, at the loop's line, and an entry of a function
+  (a tail call is one), at its first line. It is never added to `Ir`. `prof2sql` stores it as `ir_lines.tier_passes`, and `complexity`
+  fits it in a table of its own.
+- How it is counted. The lowering gives every global read, loop and function a **count site**, and one helper of the generator
+  (`Gen::tick`) writes `++cx->fv[k].i` where the program evaluates it, on words that follow the unit's free variables in the
+  array the engine fills at entry. A read with a site is an operand with a side effect to the generator, which already keeps
+  those in order, in their branch, and never drops them. The engine zeroes the words at entry (`bind`) and adds them to the lines
+  only when the run has ended (`commit`, where the assigned upvalues are written back).
+- **An abandoned run** therefore leaves nothing, and the interpreter that redoes the call, or goes on with the loop from the
+  iteration it was taken over at, counts it once. A `return` or `break` out of a loop that was taken over ends the run like any other.
+  Callees are functions of the same unit with sites of their own, charged to their own lines, whether the interpreter would have
+  inlined them or not.
+- **What it refuses**: a function or loop that calls a native with a tier signature. What a native reports (`State::report_bytes`) goes
+  to the line the interpreter ran last, which depends on how its nodes have specialized, and a native that ends the process would
+  lose the counts of the run it was called from. It stays interpreted, and `tier_state` / `tier_loops` say `... a native, in a count run`.
+  With natives out, a compiled run ends only by returning or by being abandoned. Loops that touch tables are not kernels in any run, so a
+  table's growth is always counted by the interpreter.
+- The cache key of a count run differs (also for a unit with no site), so no shared object is common to count runs and others.
+  Without the switch the generated text and the keys are what they were.
+- With `NFCAST_JIT_COUNT` and `--jit` as well, the JIT has the loops it accepts and the C tier the functions and the other loops; the file
+  has `Mi` and `Ci`. There is no tier-up. `NFCAST_JIT_COUNT` without `NFCAST_COUNT_LINES` still keeps the C tier out: its file is of the
+  JIT's loops only.
+- `tests/ast/counts/tier.lua` with `tier.py`, and `guest.cpp`, check the figures (`tests/ast/run.sh`).
 
 #### The SQL machine
 

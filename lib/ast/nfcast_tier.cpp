@@ -57,6 +57,33 @@ const std::size_t kMaxVersions = 4;
 const int kMaxInstances = 48;
 const unsigned kMaxRejects = 3;
 
+// ---- count runs (docs/notes/ast.md, "Counts per line") ---------------------------------------------------------------------------
+// A count build writing its line counts (NFCAST_COUNT_LINES): no tier takes work over but the ones asked to take part, the JIT with
+// NFCAST_JIT_COUNT (jit::count::merged) and the C tier with NFCAST_TIER_COUNT=1 (tier_counts).
+bool counting_lines() {
+#ifdef NFCAST_COUNT_NODES
+  static const bool on = [] {
+    const char* p = std::getenv("NFCAST_COUNT_LINES");
+    return p && *p;
+  }();
+  return on;
+#else
+  return false;
+#endif
+}
+
+// Whether the generated code counts, so that the C tier can run in a count run. It counts at each site (ProtoIR::sites), in words
+// after the unit's free variables (nfcr_Ctx::fv), which the engine zeroes at entry and adds to the line counts only when the run has
+// ended (bind, commit): a run that is abandoned leaves nothing, and the interpreter that redoes it counts it. The answer never changes
+// in a process, so all the code it loads counts or none does.
+bool tier_counts() {
+  static const bool on = [] {
+    const char* p = std::getenv("NFCAST_TIER_COUNT");
+    return counting_lines() && p && *p && std::strcmp(p, "0") != 0;
+  }();
+  return on;
+}
+
 // ---- types ---------------------------------------------------------------------------------------------------------------------
 // The static types of the compiled code. Y_V: no value (a function that returns nothing). Y_Q: a value that is only good for its
 // truth (`a and 5` with a boolean a): it may be a condition but not stored, passed or returned. Y_N: a number that is an integer or
@@ -134,6 +161,7 @@ struct IExpr {
   int var = -1;  // Var
   int fv = -1;   // Free
   int dep = -1;  // Call; NCall: the native (the function's NatRef)
+  int site = -1;  // Free, Call: the count site of the global it reads (ProtoIR::sites); -1: it reads an upvalue or a local
   bool neg = false;  // Eq: ~=
   std::string nsig;  // NCall: the native's tier signature
   std::vector<IExpr*> kids;
@@ -148,6 +176,15 @@ struct IStmt {
   bool has_else = false;
   bool tail = false;  // Return: `return f(...)`, a tail call (a self call of the function is a loop, see Gen::self_tail)
   int osr = 0;  // the loop at which a unit for on-stack replacement starts: 1 `while` or `repeat`, 2 an integer `for`, 3 a float `for` (no header)
+  int site = -1;  // a loop: the count site of its iterations
+};
+
+// What a count run (tier_counts) counts in a function: a global read (a value or the function a call names, sizeof(Value) bytes), or a
+// pass of the code (an iteration of a loop, an entry of the function). Nothing else a kernel does moves bytes (locals and upvalues are
+// free). The sites are numbered as the function is lowered, so the code depends on their order and not on their lines.
+struct CountSite {
+  int line;
+  bool pass;
 };
 
 struct FreeVar {
@@ -186,6 +223,9 @@ struct ProtoIR {
   std::vector<std::unique_ptr<IExpr>> exprs;
   std::vector<std::unique_ptr<IStmt>> stmts;
   int fvbase = 0;  // where this function's free variables start in the unit's array
+  std::vector<CountSite> sites;
+  int sbase = 0;         // where this function's count sites start in the unit's
+  int entry_site = -1;   // the entries of the function (not for a loop that is taken over)
   // The function's parameters are variables PVARS[0..nparams). For a unit that starts at a loop (on-stack replacement) the first
   // function is not a function but that loop: its "parameters" are the locals of the running function that the loop reads or
   // assigns without having declared them (IN_SLOTS, their slots in the interpreter's frame), found while the loop is lowered.
@@ -223,6 +263,15 @@ struct MProto {
   // (on-stack replacement) "nfcast_tier:<chunk>:<loop line>:loop in <function>".
   std::uint32_t site = 0;
   std::string pname;
+  // A count run: the function's count sites, whose words start at SBASE, and the names its lines are counted under.
+  struct Count {
+    int line;
+    bool pass;
+    mutable struct LineCount* at;  // the line's counter, looked up when there is something to add (a line with nothing has no row)
+  };
+  std::vector<Count> counts;
+  int sbase = 0;
+  std::string chunk, fname;
 };
 
 // The site of the function numbered P in a unit, of serial SERIAL (its identity in the tier, unique to the function within a run;
@@ -241,6 +290,7 @@ std::uint32_t tier_site(std::uint64_t serial, int p) {
 struct UnitMeta {
   std::vector<MProto> protos;  // [0] is the function that was asked for
   int nfv = 0;
+  int nsites = 0;  // the words after the free variables that count (0 unless tier_counts)
   int nnat = 0;  // natives the unit calls: a run of such a unit has buffers of its own (a native may run other compiled code)
   int max_nslots = 0;
 };
@@ -418,6 +468,7 @@ struct Unit {
   std::vector<std::unique_ptr<ProtoIR>> protos;
   std::vector<Closure*> closures;  // the closure each function was reached through (only valid while building)
   int nfv = 0;
+  int nsites = 0;
   int nnat = 0;
   int max_nslots = 0;
   Node* osr_loop = nullptr;  // a unit for on-stack replacement: the loop that its first function is (the closure is the one that runs it)
@@ -494,6 +545,10 @@ struct Builder {
     return s;
   }
   int new_var() { return P.nvars++; }
+  int new_site(int line, bool pass) {
+    P.sites.push_back(CountSite{line, pass});
+    return static_cast<int>(P.sites.size()) - 1;
+  }
   int bind_slot(int slot) {
     if (slot < 0 || slot >= static_cast<int>(slot_var.size())) {
       fail.set("internal: local slot out of range");
@@ -547,6 +602,7 @@ struct Builder {
         if (v.captured) return fail.set("a loop variable captured by a closure"), nullptr;
         IStmt* s = mk_stmt(IStmt::For, v.line);
         s->osr = U.osr_style == TierLoopState::FOR_INT ? 2 : 3;
+        s->site = new_site(v.line, true);
         int var = bind_slot(v.slots[0]);
         if (var < 0) return nullptr;
         s->vars.push_back(var);
@@ -582,6 +638,7 @@ struct Builder {
       slot_var[static_cast<std::size_t>(k)] = new_var();
       P.pvars.push_back(slot_var[static_cast<std::size_t>(k)]);
     }
+    P.entry_site = new_site(p->linedefined, true);
     P.body = stmt(p->body);
     return !fail.failed() && P.body;
   }
@@ -625,6 +682,9 @@ struct Builder {
     bool ok = gt != std::string::npos && gt + 2 == sig.size() && std::string("ifnbv").find(sig[gt + 1]) != std::string::npos;
     for (std::size_t i = 0; ok && i < gt; ++i) ok = std::string("ifnb").find(sig[i]) != std::string::npos;
     std::string what = kind == 1 ? "'" + name + "'" : std::string("a native");
+    // What a native reports (State::report_bytes) goes to the line the interpreter ran last, which depends on how its nodes have
+    // specialized; and one that ends the process would take the counts of the run with it.
+    if (tier_counts()) return fail.set("a call of " + what + ", a native, in a count run"), nullptr;
     if (!ok) return fail.set("a call of " + what + ", whose tier signature '" + sig + "' is not one"), nullptr;
     if (v.kids.size() - 1 != gt) return fail.set("a call of " + what + " with a different number of arguments than its tier signature has"), nullptr;
     if (gt > 12) return fail.set("a call of a native with more than 12 arguments"), nullptr;
@@ -719,6 +779,7 @@ struct Builder {
     }
     IExpr* e = mk_expr(IExpr::Call, v.line);
     e->dep = dep;
+    if (kind == 1) e->site = new_site(fv.line, false);
     for (std::size_t i = 1; i < v.kids.size(); ++i) {
       IExpr* a = expr(v.kids[i]);
       if (!a) return nullptr;
@@ -766,6 +827,7 @@ struct Builder {
         if (t == Y_UNK) return nullptr;
         IExpr* e = mk_expr(IExpr::Free, v.line);
         e->fv = free_index(kind, idx, name, t);
+        if (kind == 1) e->site = new_site(v.line, false);
         return e;
       }
       case TV::K_ARITH: {
@@ -885,6 +947,7 @@ struct Builder {
       }
       case TV::K_WHILE: {
         IStmt* s = mk_stmt(IStmt::While, v.line);
+        s->site = new_site(v.line, true);
         IExpr* c = expr(v.cond);
         if (!c) return nullptr;
         s->exprs.push_back(c);
@@ -895,6 +958,7 @@ struct Builder {
       }
       case TV::K_REPEAT: {
         IStmt* s = mk_stmt(IStmt::Repeat, v.line);
+        s->site = new_site(v.line, true);
         IStmt* b = stmt(v.blocks[0]);  // the condition sees the body's locals: the body first
         if (!b) return nullptr;
         s->blocks.push_back(b);
@@ -906,6 +970,7 @@ struct Builder {
       case TV::K_FOR: {
         if (v.captured) return fail.set("a loop variable captured by a closure"), nullptr;
         IStmt* s = mk_stmt(IStmt::For, v.line);
+        s->site = new_site(v.line, true);
         for (std::size_t i = 0; i < 3; ++i) {
           if (!v.kids[i]) {
             if (i == 2) break;
@@ -959,15 +1024,18 @@ bool build_unit(State& S, Unit& U, Closure* cl, Fail& f, Node* osr_loop = nullpt
       return false;
     }
   }
-  int base = 0, nbase = 0;
+  int base = 0, nbase = 0, sbase = 0;
   for (std::unique_ptr<ProtoIR>& p : U.protos) {
     p->fvbase = base;
     base += static_cast<int>(p->fvs.size());
     p->nbase = nbase;
     nbase += static_cast<int>(p->nats.size());
+    p->sbase = sbase;
+    sbase += static_cast<int>(p->sites.size());
     if (p->nslots > U.max_nslots) U.max_nslots = p->nslots;
   }
   U.nfv = base;
+  U.nsites = sbase;
   U.nnat = nbase;
   return true;
 }
@@ -1043,6 +1111,7 @@ std::uint64_t merkle_unit(const Unit& U, const std::vector<Ty>& sig, const UnitM
   h = mix(h, static_cast<std::uint64_t>(m.nnat));
   h = mix(h, static_cast<std::uint64_t>(m.max_nslots));
   if (profile) h = mix(h, 0x70726f67);  // instrumented code is a different version (plain code is hashed as it always was); linked to the shared runtime
+  if (tier_counts()) h = mix(h, 0x636e7473);  // so is code that counts
   std::size_t at = 0;
   if (all) {
     at = all->size();
@@ -1544,6 +1613,7 @@ struct Gen {
   bool jumps = false;     // a tail call of another instance was written as a jump (tail_jump): the calls go through the wrappers
   std::map<std::string, std::string> nhelpers;  // the functions calls of natives go through (native_helper), by name
 
+  bool count = tier_counts();  // the code counts (tick)
   bool prof = false;      // TierOptions::profile: the functions call the profiler runtime (kProfRt) on entry and before each return
 
   Gen(Unit& u, Infer& i, bool profile = false) : U(u), in(i), prof(profile) {}
@@ -1556,6 +1626,12 @@ struct Gen {
 
   // The site of the function (the profile's number for it, tier_site).
   std::uint32_t site_of(int p) const { return tier_site(U.protos[static_cast<std::size_t>(p)]->serial, p); }
+  // Counts one at SITE of the function being written, in a count run (tier_counts): a statement, so it must be written where the
+  // control flow of the program evaluates what is counted. An expression with a site is `impure`, which sees to that.
+  void tick(int site) {
+    if (count && site >= 0) cur += "++cx->fv[" + num(2 * U.nfv + proto().sbase + site) + "].i;\n";
+  }
+
   // The profiler calls around the function being written (empty when the tier does not profile).
   std::string enter() { return prof ? "nfct_penter(cx, " + num(site_of(inst().proto)) + "u);\n" : ""; }
   std::string leave() { return prof ? "nfct_pexit(" + num(site_of(inst().proto)) + "u);\n" : ""; }
@@ -1590,6 +1666,7 @@ struct Gen {
 
   bool impure(const IExpr* e) {
     if (e->k == IExpr::Call || e->k == IExpr::NCall) return true;
+    if (count && e->site >= 0) return true;  // a global read that is counted: in its place, and not dropped
     if (e->k == IExpr::Arith) {
       if ((e->op == AR_MOD || e->op == AR_IDIV) && ty(e) != Y_F) {  // two integers at run time may divide by zero
         const IExpr* d = e->kids[1];
@@ -1672,6 +1749,7 @@ struct Gen {
         return e->ci ? "1" : "0";
       case IExpr::Var: return vname(e->var);
       case IExpr::Free: {
+        tick(e->site);
         Ty ft = in.fvty[static_cast<std::size_t>(proto().fvbase + e->fv)];
         std::string a = "cx->fv[" + num(2 * (proto().fvbase + e->fv)) + "]";
         if (ft == Y_N) return "nfct_fvn(&" + a + ")";
@@ -1790,6 +1868,7 @@ struct Gen {
       case IExpr::Call: {
         const Dep& d = proto().deps[static_cast<std::size_t>(e->dep)];
         (void)d;
+        tick(e->site);
         std::vector<std::string> o = operands(e->kids);
         std::string s = "nfct_c" + num(inst().cinst[static_cast<std::size_t>(e->id)]) + "(cx";
         for (const std::string& a : o) s += ", " + a;
@@ -1843,10 +1922,11 @@ struct Gen {
   // The body of a loop: its own block (a `continue` jumps out of it, past no declaration), then the label a `continue` goes to, at
   // the end of the iteration (before the increment of a `for`, the condition of a `repeat`).
   std::vector<std::string> conts_;
-  void loop_body(const IStmt* s) {
+  void loop_body(const IStmt* loop) {
     conts_.push_back("nfct_k" + num(ntmp++));
     cur += "{\n";
-    emit_block(s);
+    tick(loop->site);
+    emit_block(loop->blocks[0]);
     cur += "}\n" + conts_.back() + ":;\n";
     conts_.pop_back();
   }
@@ -1933,13 +2013,13 @@ struct Gen {
         } else {
           cur += "for (;;) {\n" + pre + "if (!" + c + ") break;\n";
         }
-        loop_body(s->blocks[0]);
+        loop_body(s);
         cur += "}\n";
         break;
       }
       case IStmt::Repeat: {
         cur += "for (;;) {\n";
-        loop_body(s->blocks[0]);
+        loop_body(s);
         std::string c = cond(s->exprs[0]);
         cur += "if (" + c + ") break;\n}\n";
         break;
@@ -2000,6 +2080,7 @@ struct Gen {
   void self_tail(const IExpr* e) {
     Inst& I = inst();
     ProtoIR& P = proto();
+    tick(e->site);
     std::vector<std::string> o = operands(e->kids);
     std::vector<std::string> t;
     for (std::size_t k = 0; k < o.size(); ++k) {
@@ -2028,6 +2109,7 @@ struct Gen {
   void tail_jump(const IExpr* e) {
     int j = inst().cinst[static_cast<std::size_t>(e->id)];
     const Inst& J = in.insts[static_cast<std::size_t>(j)];
+    tick(e->site);
     std::vector<std::string> o = operands(e->kids);
     std::vector<std::string> t;
     for (std::size_t k = 0; k < o.size(); ++k) {
@@ -2123,7 +2205,7 @@ struct Gen {
       cur += "if (go" + id + " && (" + st + " > 0 ? " + i0 + " > " + lim + " : " + i0 + " < " + lim + ")) go" + id + " = 0;\n";
       cur += "if (go" + id + ") {\nnfcr_u64 " + cnt + " = nfcr_forcount(" + i0 + ", " + lim + ", " + st + ");\nnfcr_i64 " + ix + " = " + i0 + ";\nfor (;;) {\n";
       cur += var + " = " + conv(ix, Y_I, vt) + ";\n";
-      loop_body(s->blocks[0]);
+      loop_body(s);
       cur += "if (" + cnt + "-- == 0) break;\n" + ix + " = nfcr_add(" + ix + ", " + st + ");\n}\n}\n";
     } else {  // a float loop
       cur += "double " + ix + " = " + D(o[0], ts) + ";\ndouble " + lim + " = " + D(o[1], tl) + ";\ndouble " + st + " = " +
@@ -2133,7 +2215,7 @@ struct Gen {
       cur += "for (int f" + id + " = 1; f" + id + " ? !(0 < " + st + " ? " + lim + " < " + ix + " : " + ix + " < " + lim + ") : (0 < " + st + " ? " + ix + " <= " + lim +
              " : " + lim + " <= " + ix + "); " + ix + " += " + st + ", f" + id + " = 0) {\n";
       cur += var + " = " + conv(ix, Y_F, vt) + ";\n";
-      loop_body(s->blocks[0]);
+      loop_body(s);
       cur += "}\n";
     }
     cur += "}\n";
@@ -2147,11 +2229,11 @@ struct Gen {
     std::string var = vname(s->vars[0]);
     if (s->osr == 2) {
       cur += "{\nnfcr_i64 ox = e0;\nnfcr_u64 oc = e1;\nnfcr_i64 os = e2;\nfor (;;) {\n" + var + " = " + conv("ox", Y_I, vt) + ";\n";
-      loop_body(s->blocks[0]);
+      loop_body(s);
       cur += "if (oc-- == 0) break;\nox = nfcr_add(ox, os);\n}\n}\n";
     } else {
       cur += "{\ndouble ox = e0;\ndouble ol = e1;\ndouble os = e2;\nfor (; os > 0 ? ox <= ol : ol <= ox; ox += os) {\n" + var + " = " + conv("ox", Y_F, vt) + ";\n";
-      loop_body(s->blocks[0]);
+      loop_body(s);
       cur += "}\n}\n";
     }
   }
@@ -2247,6 +2329,7 @@ struct Gen {
     cur += "if (cx->depth >= cx->maxd) nfct_bail(cx);\n++cx->depth;\n";
     std::size_t top = cur.size();  // after the depth is counted: a self tail call starts the body again without counting it
     top_used = false;
+    tick(P.entry_site);
     emit_block(P.body);
     if (top_used) cur.insert(top, "nfct_top:;\n");
     if (can_complete(P.body)) cur += leave() + "--cx->depth;\n";
@@ -2633,6 +2716,7 @@ void start_build(State& S, Version* v, const std::string& src) {
   // Instrumented code (and its link) never shares an entry with plain code; and the runtime it links against is part of the key (its
   // path names a hash of its sources, build_prof_lib), so a unit is not taken from the cache with a RUNPATH to an older runtime.
   if (T->opt.profile) k += "\n//profile:gcc+prof-so:" + T->prof_lib;
+  if (tier_counts()) k += "\n//counts";  // nor does code that counts, even a unit without a site, whose text is the plain one
   std::string key = bld::hash_hex(k);
   std::string base = T->cache + "/nfcast-tier-" + key;
   v->so = base + ".so";
@@ -2692,9 +2776,16 @@ UnitMeta make_meta(const Unit& U) {
     for (const Dep& d : p->deps) mp.deps.push_back(MDep{d.kind, d.idx, d.name, d.callee, d.cell});
     mp.nats = p->nats;
     mp.nbase = p->nbase;
+    if (tier_counts()) {
+      for (const CountSite& c : p->sites) mp.counts.push_back(MProto::Count{c.line, c.pass, nullptr});
+      mp.sbase = p->sbase;
+      mp.chunk = U.closures[i]->proto->chunk;
+      mp.fname = U.closures[i]->proto->name;
+    }
     m.protos.push_back(std::move(mp));
   }
   m.nfv = U.nfv;
+  if (tier_counts()) m.nsites = U.nsites;
   m.nnat = U.nnat;
   m.max_nslots = U.max_nslots;
   return m;
@@ -2820,7 +2911,8 @@ bool bind(State& S, Closure* root, const UnitMeta& m, std::vector<Closure*>& clo
           const std::vector<std::pair<Cell*, bool>>* extra, std::vector<Native*>* nats) {
   TierState* T = S.tier;
   clos.assign(m.protos.size(), nullptr);
-  fv.resize(2 * static_cast<std::size_t>(m.nfv));
+  fv.resize(2 * static_cast<std::size_t>(m.nfv) + static_cast<std::size_t>(m.nsites));
+  for (std::size_t j = 2 * static_cast<std::size_t>(m.nfv); j < fv.size(); ++j) fv[j].i = 0;
   if (m.nnat && !nats) return false;
   if (nats) nats->assign(static_cast<std::size_t>(m.nnat), nullptr);
   clos[0] = root;
@@ -2874,8 +2966,28 @@ bool bind(State& S, Closure* root, const UnitMeta& m, std::vector<Closure*>& clo
   return true;
 }
 
-// The run has ended: the upvalues it assigned get their values.
+// What a run counted (tier_counts) goes to its lines: called when it has ended, never for one that was abandoned.
+void commit_counts(const UnitMeta& m, const std::vector<nfcr_W>& fv) {
+#ifdef NFCAST_COUNT_NODES
+  if (!m.nsites) return;
+  for (const MProto& mp : m.protos)
+    for (std::size_t j = 0; j < mp.counts.size(); ++j) {
+      std::uint64_t n = static_cast<std::uint64_t>(fv[static_cast<std::size_t>(2 * m.nfv + mp.sbase) + j].i);
+      if (!n) continue;
+      const MProto::Count& c = mp.counts[j];
+      if (!c.at) c.at = line_count_slot(mp.chunk, mp.fname, c.line);
+      if (c.pass) c.at->ci += n;
+      else c.at->lb += n * sizeof(Value);  // a global read, as GlobalNode counts it
+    }
+#else
+  (void)m;
+  (void)fv;
+#endif
+}
+
+// The run has ended: the upvalues it assigned get their values, and what it counted is added.
 void commit(const UnitMeta& m, const std::vector<Closure*>& clos, const std::vector<nfcr_W>& fv) {
+  commit_counts(m, fv);
   for (std::size_t p = 0; p < m.protos.size(); ++p) {
     if (!clos[p]) continue;
     const MProto& mp = m.protos[p];
@@ -3307,23 +3419,9 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
   return 2;
 }
 
-// A count build writing its line counts (NFCAST_COUNT_LINES): compiled code counts nothing there, so no tier takes work over (but
-// the JIT with NFCAST_JIT_COUNT, whose counts are added to the file: tier_loop).
-bool counting_lines() {
-#ifdef NFCAST_COUNT_NODES
-  static const bool on = [] {
-    const char* p = std::getenv("NFCAST_COUNT_LINES");
-    return p && *p;
-  }();
-  return on;
-#else
-  return false;
-#endif
-}
-
-// A count run keeps the C tier out: its code counts nothing, so what it took over would be missing from the counts (of the lines, or
-// of the JIT's loops: NFCAST_JIT_COUNT, NFCXX_PROFILE_IR).
-bool counting(const TierState* T) { return counting_lines() || (T->opt.jit && jit::count::enabled()); }
+// A count run keeps the C tier out unless it was asked to take part (tier_counts): what it took over would be missing from the counts
+// of the lines, or of the JIT's loops (NFCAST_JIT_COUNT, NFCXX_PROFILE_IR).
+bool counting(const TierState* T) { return !tier_counts() && (counting_lines() || (T->opt.jit && jit::count::enabled())); }
 
 bool want_compile(TierState* T, TierProto* tp, std::uint32_t count, std::uint32_t threshold) {
   if (T->opt.mode == TierOptions::Off) return false;
@@ -3333,6 +3431,10 @@ bool want_compile(TierState* T, TierProto* tp, std::uint32_t count, std::uint32_
 }
 
 }  // namespace
+
+#ifdef NFCAST_COUNT_NODES
+bool line_counts_tier() { return tier_counts(); }
+#endif
 
 // ---- the hooks ------------------------------------------------------------------------------------------------------------------
 bool tier_replay(State& S, Native* nat, Rets& out) {
@@ -3489,8 +3591,10 @@ int tier_loop(Frame& f, Node* loop, TierLoop*& hook, TierLoopState& st, bool edg
   State& S = *f.S;
   TierState* T = S.tier;
   if (T->opt.mode == TierOptions::Off || (!T->opt.osr && !T->opt.jit) || f.inlined) return 0;
-  // With line counts no tier takes work over, but for the JIT in a merged run (jit::count::merged), whose figures join them.
-  if (counting_lines() && !(T->opt.jit && jit::count::merged())) return 0;
+  // With line counts a tier takes work over only when its figures join them: the JIT in a merged run (jit::count::merged), the C tier
+  // when it counts (tier_counts).
+  const bool use_jit = T->opt.jit && (!counting_lines() || jit::count::merged());
+  if (counting_lines() && !use_jit && !tier_counts()) return 0;
   TierLoop* tl = hook;
   if (!tl) {
     Proto* p = f.cl->proto;
@@ -3502,12 +3606,12 @@ int tier_loop(Frame& f, Node* loop, TierLoop*& hook, TierLoopState& st, bool edg
   }
   // The machine code first; after its tier-up (tl->jit_tierup), the C tier first, and the machine code while the C tier has nothing
   // ready for this entry (still compiling, the guard of its versions failed, or the loop is not one it compiles).
-  if (T->opt.jit && !tl->jit_tierup)
+  if (use_jit && !tl->jit_tierup)
     if (int r = jit_take_over(S, f, loop, tl, st, edge)) return r;
   // After a tier-up the interpreter sees one edge per threshold of iterations, not every 16th: an asynchronous compile is polled at each.
   if (tl->jit_tierup && edge && !T->pending.empty()) poll_pending(S);
   if (int r = tier_osr(S, f, loop, tl, st, edge)) return r;
-  if (T->opt.jit && tl->jit_tierup) {
+  if (use_jit && tl->jit_tierup) {
     // The C tier will not have it (the loop cannot be lowered, or every version it built failed or was turned down, and a version is
     // not built again for the same types): the machine code keeps the loop and stops counting.
     bool gave_up = tl->dead;

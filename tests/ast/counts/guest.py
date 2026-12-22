@@ -25,7 +25,8 @@ def read(path):
 # guest.cpp, a global or a field looked up being 16 bytes. Line 2 runs twice: consume and its two bytes. Line 4: the same with five.
 # Line 5: each, and the 100 and 10 it reports after calling f twice (the caller's line, not f's). Line 6: sink, the method, the
 # three bytes it stores. Line 7: sink twice, the two field accesses (a read, a write) and the eight bytes the host reports for each.
-# Line 9, three times: consume and seven bytes. What main() reports with no script running is dropped.
+# Line 9, three times: consume and seven bytes. Line 12, fifty times: tap and the eight bytes it reports; line 16, fifty times: K.
+# The same with the C tier counting (NFCAST_TIER_COUNT=1). What main() reports with no script running is dropped.
 HOST = {
     2: (2 * (16 + 2), 0),
     4: (16 + 5, 0),
@@ -33,6 +34,8 @@ HOST = {
     6: (2 * 16, 3),
     7: (3 * 16 + 8, 16 + 8),
     9: (3 * (16 + 7), 0),
+    12: (50 * (16 + 8), 0),
+    16: (50 * 16, 0),
 }
 
 # guest_sql.lua: per statement, {(opcode, address + 1): (read, written)}, every instruction with bytes. A value is its length or 8.

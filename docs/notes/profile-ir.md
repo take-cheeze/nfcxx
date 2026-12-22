@@ -58,7 +58,8 @@ What the figures are, and are not:
 
 `tools/prof/prof2sql.c` imports the file, with or without the byte events, into
 `ir_lines(run_id, object, file, function, line, instructions, load_bytes, store_bytes, stack_load_bytes, stack_store_bytes,
-unsized)`; the byte columns are NULL without the events. Self costs only.
+unsized, jit_instructions, tier_passes)`; the byte columns are NULL without the events, and the last two are nfcast's
+(docs/notes/ast.md, "Counts per line"). Self costs only.
 
 ```
 prof2sql prog.cg DB             # a run of its own
