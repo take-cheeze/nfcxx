@@ -607,6 +607,7 @@ int main(int argc, char** argv) {
   try {
     mrb::Module m = mrb::read_module(bytes.data(), bytes.size());
     mrbbc::kernel_calls_as_self_calls(m);
+    mrbbc::scope_object_singleton_constants(m);
     if (unused_gems || without_unused) {
       std::string why;
       const std::vector<std::string> out = mrbbc::unused_gems(m, options, &why);

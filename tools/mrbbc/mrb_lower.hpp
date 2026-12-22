@@ -221,6 +221,10 @@ struct LowerOptions {
 // and no def, singleton def or alias of the program has the name. Returns the number of calls rewritten.
 std::size_t kernel_calls_as_self_calls(mrb::Module &module);
 
+// Renames the constants of each `class << OBJ` body of an object the enclosing body made (`OBJ = Object.new`) to names of
+// the site's own, which the lowering keeps as Object's: the body, its defs and its blocks read them as before.
+void scope_object_singleton_constants(mrb::Module &module);
+
 // The gems of the build (options.gems, gems_set, without_gems) the module can leave out: taken out together (with the
 // gems that depend on them, which are listed too), they hide no method or class the program can name, so its lowering is
 // the same without them. Empty, with *why set, when the program may name any method (it makes Symbols at run time and

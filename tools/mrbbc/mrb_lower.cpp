@@ -23040,6 +23040,11 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
                sym_str_arg(sh, sym_at(irep, x[1], in.pc)) + " " + c.reg(x[0]) + "))");
         break;
       case mrb::OP_SETCONST: {
+        // (a constant of an object's `class << OBJ` body, renamed by scope_object_singleton_constants: Object's)
+        if (const std::string &cn = sym_at(irep, x[1], in.pc); cn.find('#') != std::string::npos) {
+          c.line("(eval (call void &\"mrbbc_setconst_object\" " + sym_cstr(sh, cn) + " " + c.reg(x[0]) + "))");
+          break;
+        }
         // Syms[b] = R[a] in the class body (self is the class), or at the top level (the object's constants)
         if (const_rom) {
           // CONST_ROM: R[a] holds an immediate the lowering knows (an Integer it tracks, or the nil, true or false loaded
@@ -23581,6 +23586,8 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       if (kind == Kind::Class && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) continue;
       if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
+      if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sym_at(irep, in.args[1], in.pc).find('#') != std::string::npos)
+        continue;
       // in a `class << self` body of a class: an instance variable is the singleton class's, a class variable the class's own
       // (CRuby's cvar scope skips singleton classes); both are lowered below
       if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0 &&
@@ -27865,6 +27872,59 @@ std::size_t kernel_rewrite(mrb::Irep &irep, const std::set<std::string> &defined
 }
 
 }  // namespace
+
+namespace {
+// The constants a `class << OBJ` body and the defs and blocks in it name `names`: renamed to names[x], a symbol appended to
+// the irep and patched into the instruction (a nested class body keeps its own).
+void rename_constants(mrb::Irep &irep, const std::map<std::string, std::string> &names) {
+  std::set<std::size_t> nested;
+  for (const mrb::Insn &in : decode_lowered(irep)) {
+    if (in.op == mrb::OP_EXEC) nested.insert(in.args[1]);
+    if (in.op != mrb::OP_GETCONST && in.op != mrb::OP_SETCONST) continue;
+    const auto it = names.find(sym_at(irep, in.args[1], in.pc));
+    if (it == names.end()) continue;
+    std::size_t at = 0;
+    while (at < irep.syms.size() && irep.syms[at] != it->second) ++at;
+    if (at == irep.syms.size()) {
+      irep.syms.push_back(it->second);
+      irep.sym_null.push_back(false);
+    }
+    if (at > 0xff || in.pc + 2 >= irep.iseq.size() || irep.iseq[in.pc] != in.op)
+      throw Refused("refused: the constants of a class << body of an object are past the lowering's reach");
+    irep.iseq[in.pc + 2] = static_cast<std::uint8_t>(at);
+  }
+  for (std::size_t r = 0; r < irep.reps.size(); ++r)
+    if (nested.count(r) == 0) rename_constants(irep.reps[r], names);
+}
+
+// `OBJ = ...; class << OBJ` in a body that runs once (the main program or a class or module body), as tmpdir's RANDOM: the
+// constants the body sets are its singleton class's, which only it and its defs and blocks see. An object's singleton class
+// keeps no constants at run time, so each is renamed to a name of the site's own, a constant of Object.
+void scope_singleton_constants(mrb::Irep &irep, unsigned &site) {
+  const std::vector<mrb::Insn> insns = decode_lowered(irep);
+  std::set<std::string> made;  // the constants this body set before
+  for (std::size_t i = 0; i < insns.size(); ++i) {
+    const mrb::Insn &in = insns[i];
+    if (in.op == mrb::OP_SETCONST) made.insert(sym_at(irep, in.args[1], in.pc));
+    if (in.op != mrb::OP_EXEC || in.args[1] >= irep.reps.size()) continue;
+    mrb::Irep &body = irep.reps[in.args[1]];
+    scope_singleton_constants(body, site);
+    if (i < 2 || insns[i - 1].op != mrb::OP_SCLASS || insns[i - 2].op != mrb::OP_GETCONST ||
+        insns[i - 2].args[0] != in.args[0] || made.count(sym_at(irep, insns[i - 2].args[1], insns[i - 2].pc)) == 0)
+      continue;
+    std::map<std::string, std::string> names;
+    const std::string mark = "#" + std::to_string(++site);
+    for (const mrb::Insn &s : decode_lowered(body))
+      if (s.op == mrb::OP_SETCONST) names[sym_at(body, s.args[1], s.pc)] = sym_at(body, s.args[1], s.pc) + mark;
+    if (!names.empty()) rename_constants(body, names);
+  }
+}
+}  // namespace
+
+void scope_object_singleton_constants(mrb::Module &module) {
+  unsigned site = 0;
+  scope_singleton_constants(module.root, site);
+}
 
 std::size_t kernel_calls_as_self_calls(mrb::Module &module) {
   std::set<std::string> defined;
