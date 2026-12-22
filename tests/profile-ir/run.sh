@@ -106,6 +106,25 @@ $chk calls "$out/eh.cg" "$mid" "$leaf" 10
 agree "$out/eh.cg" "$out/eh_g" eh.cpp 18 "$leaf" "$mid" "$top"
 echo "  --profile-ir: eh.cpp agrees with nfcgrind$([ "$have_vg" = 1 ] && echo " and callgrind")"
 
+# bytes loaded and stored (NFCXX_PROFILE_IR_BYTES): kernels whose traffic is known by hand, the same in every mode that counts
+for m in clone always cold gated; do
+  build "$out/bytes_$m" --profile-ir=$m tests/profile-ir/bytes.c
+  NFCXX_PROFILE_IR="$PWD/$out/bytes_$m.cg" NFCXX_PROFILE_IR_BYTES=1 "$out/bytes_$m" > /dev/null
+  cg=()
+  if [ "$have_vg" = 1 ] && [ "$m" = clone ]; then
+    build "$out/bytes_g" -g tests/profile-ir/bytes.c
+    valgrind --tool=cachegrind --cache-sim=yes --cachegrind-out-file="$out/bytes.cgr" "$out/bytes_g" > /dev/null 2>&1
+    cg=("$out/bytes.cgr")
+  fi
+  python3 tests/profile-ir/bytes.py tests/profile-ir/bytes.c "$out/bytes_$m.cg" "${cg[@]}" > "$out/bytes_$m.cmp" ||
+    { cat "$out/bytes_$m.cmp"; exit 1; }
+  $chk summary "$out/bytes_$m.cg" > /dev/null
+done
+# without the variable the file has Ir alone
+NFCXX_PROFILE_IR="$PWD/$out/bytes_off.cg" "$out/bytes_clone" > /dev/null
+grep -qx "events: Ir" "$out/bytes_off.cg"
+echo "  --profile-ir: bytes loaded and stored$([ "$have_vg" = 1 ] && echo " (agree with cachegrind)")"
+
 # per-thread counters, shared objects, fork (mt.c): 8 threads in one loop count exactly (as callgrind, which runs them one at
 # a time); a linked --pic shared object (global counters) and a dlopen'd one closed before exit go to the program's file; the
 # forked child writes FILE.PID, counting from the fork
@@ -132,6 +151,11 @@ if [ "$have_vg" = 1 ]; then
     { cat "$out/mt.vg.cmp"; exit 1; }
   grep -q "ok   line tests/profile-ir/mt.c:15 .*=16000000 " "$out/mt.vg.cmp"
 fi
+# bytes across threads and objects (one closed before exit, whose tables the runtime copies): the same Ir, and bytes too
+NFCXX_PROFILE_IR="$PWD/$out/mtb.cg" NFCXX_PROFILE_IR_BYTES=1 "$out/mt" "$PWD/$out/mtplug.so" > /dev/null
+test "$($chk fn "$out/mtb.cg" worker)" = "$($chk fn "$out/mt.cg" worker)"
+test "$($chk fn "$out/mtb.cg" plug_twice)" = 21
+grep -qx "events: Ir Dlb Dsb Slb Ssb Du" "$out/mtb.cg"
 # atomic counters are exact too; global ones lose updates under contention (not checked: it depends on the machine)
 build "$out/mt_atomic" --profile-ir=atomic -pthread tests/profile-ir/mt.c -L"$out" -lmtlib -Wl,-rpath,"$PWD/$out" -ldl
 NFCXX_PROFILE_IR="$PWD/$out/mt_atomic.cg" "$out/mt_atomic" > /dev/null

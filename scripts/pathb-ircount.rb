@@ -44,12 +44,103 @@ end
 src, dst = args
 lines = File.read(src).lines.map(&:chomp)
 
-# the update of counter N, by where the counters live (docs/notes/profile-ir.md, "Counter storage")
+# the update of counter N, by where the counters live (docs/notes/profile-ir.md, "Counter storage"): by one for a segment,
+# by the call's size argument (%rdx) for a bulk copy
 UPDATE = case storage
-         when "tls" then ->(n) { "\taddq $1, %fs:__nfcxx_ir_tcnt@tpoff+#{8 * n}" } # this thread's (local-exec: executables only)
-         when "atomic" then ->(n) { "\tlock addq $1, .Lnfcxx_ir_cnt+#{8 * n}(%rip)" }
-         else ->(n) { "\taddq $1, .Lnfcxx_ir_cnt+#{8 * n}(%rip)" }
+         when "tls" then ->(n, by = "$1") { "\taddq #{by}, %fs:__nfcxx_ir_tcnt@tpoff+#{8 * n}" } # this thread's (executables only)
+         when "atomic" then ->(n, by = "$1") { "\tlock addq #{by}, .Lnfcxx_ir_cnt+#{8 * n}(%rip)" }
+         else ->(n, by = "$1") { "\taddq #{by}, .Lnfcxx_ir_cnt+#{8 * n}(%rip)" }
          end
+
+# Bytes loaded and stored (docs/notes/profile-ir.md, "Bytes loaded and stored"): the explicit memory operands of each
+# instruction, decoded from its text. An access through %rsp or %rbp is a stack access, counted apart.
+INT_SIZE = { "b" => 1, "w" => 2, "l" => 4, "q" => 8 }.freeze
+SUFFIXED = /\A(?:lock\s+)?(mov|add|sub|adc|sbb|and|or|xor|cmp|test|imul|mul|div|idiv|inc|dec|neg|not|shl|shr|sar|rol|ror|xchg|xadd|cmpxchg|push|pop|bsf|bsr|popcnt|lzcnt|tzcnt|bt)([bwlq])?\z/.freeze
+# the last operand is only read
+READS_ONLY = /\A(?:cmp[bwlq]?|test[bwlq]?|u?comis[sd]|push[wq]?|bt[wlq]?|i?div[bwlq]?|mul[bwlq]?|fld[slt]?|fild(?:s|l|ll|q)?)\z/.freeze
+# the last operand is only written
+WRITES_ONLY = /\A(?:v?mov[a-z0-9]*|set[a-z]+|pop[wq]?|fstp?[slt]?|fistt?p?(?:s|l|ll|q)?)\z/.freeze
+
+# the width of mnemonic mn's memory operand, or nil when this does not know it
+def mem_width(mn, ops)
+  m = mn.sub(/\Alock\s+/, "")
+  case m
+  when /\Amov[sz]([bwl])[wlq]\z/ then INT_SIZE[Regexp.last_match(1)]
+  when /\Av?mov(?:ss|d)\z/, /\Av?(?:add|sub|mul|div|min|max|sqrt)ss\z/, /\Av?u?comiss\z/, /\Av?cvtss2/, /\Av?cvttss2/ then 4
+  when /\Av?movsd\z/, /\Av?(?:add|sub|mul|div|min|max|sqrt)sd\z/, /\Av?u?comisd\z/, /\Av?cvtsd2/, /\Av?cvttsd2/, /\Av?mov[lh]p[sd]\z/ then 8
+  when /\Acvtsi2s[sd]([lq])?\z/ then Regexp.last_match(1) == "q" ? 8 : 4
+  when /\Av?mov(?:[au]p[sd]|dq[au])\z/, /\Av?(?:add|sub|mul|div|min|max|sqrt)p[sd]\z/, /\Av?(?:and|andn|or|xor)p[sd]\z/,
+       /\Av?p(?:add|sub|and|andn|or|xor|mull|mul|cmpeq|cmpgt|shuf|unpck)[a-z]*\z/
+    case ops.join(",")
+    when /%zmm/ then 64
+    when /%ymm/ then 32
+    else 16
+    end
+  when "movq", "vmovq" then 8
+  when "filds" then 2
+  when "flds", "fsts", "fstps", "fildl", "fistl", "fistpl" then 4
+  when "fldl", "fstl", "fstpl", "fildll", "fildq", "fistpll", "fistpq" then 8
+  when "fldt", "fstpt" then 10
+  when /\Aset/ then 1
+  when SUFFIXED
+    suffix = Regexp.last_match(2)
+    return INT_SIZE[suffix] if suffix
+    return 8 if %w[push pop].include?(Regexp.last_match(1))
+
+    case ops.last.to_s # no suffix: the register operand gives the width
+    when /\A%(?:r[a-z]{2}|r\d+)\z/ then 8
+    when /\A%(?:e[a-z]{2}|r\d+d)\z/ then 4
+    when /\A%(?:[a-d]x|[sd]i|[sb]p|r\d+w)\z/ then 2
+    when /\A%(?:[a-d][lh]|[sd]il|[sb]pl|r\d+b)\z/ then 1
+    end
+  end
+end
+
+# [load, store, stack load, stack store, accesses of unknown width] of one instruction
+def mem_bytes(text)
+  c = [0, 0, 0, 0, 0]
+  t = text.sub(/\s+#.*\z/, "")
+  mn, rest = t.split(/\s+/, 2)
+  mn, rest = "#{mn} #{rest.to_s.split(/\s+/, 2)[0]}", rest.to_s.split(/\s+/, 2)[1] if mn == "lock"
+  base = mn.sub(/\Alock /, "")
+  return c if base.match?(/\A(?:lea|nop|prefetch|endbr)/)
+
+  if base.start_with?("rep") # a string instruction: its size is in %rcx at run time
+    c[4] += 1
+    return c
+  end
+  ops = rest.to_s.scan(/(?:"[^"]*"|\([^)]*\)|[^,])+/).map(&:strip)
+  # the implicit stack accesses
+  case base
+  when /\Apush/, /\Acall/ then c[3] += 8
+  when /\Apop/, /\Aret/, "leave" then c[2] += 8
+  end
+  return c if base.match?(/\Aj/) && !ops.first.to_s.start_with?("*") || base.match?(/\Acall/) && !ops.first.to_s.start_with?("*")
+
+  ops.each_with_index do |op, k|
+    o = op.delete_prefix("*")
+    next if o.start_with?("$") || (o.start_with?("%") && !o.match?(/\A%[fg]s:/))
+
+    width = base.match?(/\A(?:call|jmp)/) ? 8 : mem_width(mn, ops)
+    unless width
+      c[4] += 1
+      next
+    end
+    last = k == ops.length - 1
+    load = !last || !base.match?(WRITES_ONLY) || base.match?(/\Acvt/)
+    store = last && !base.match?(READS_ONLY) && !base.match?(/\A(?:call|jmp|cvt)/)
+    # one-operand imul reads; xchg and xadd write their first operand too
+    store = false if ops.length == 1 && base.match?(/\Aimul/)
+    store = true if base.match?(/\A(?:xchg|xadd)/)
+    stack = o.match?(/\(%[re][sb]p\b/)
+    c[stack ? 2 : 0] += width if load
+    c[stack ? 3 : 1] += width if store
+  end
+  c
+end
+
+# the bytes a bulk call moves per byte of its size argument: [load, store]
+BULK = { "memcpy" => [1, 1], "memmove" => [1, 1], "mempcpy" => [1, 1], "memset" => [0, 1] }.freeze
 
 FLAG_READERS = /\A(j(?!mp\b)[a-z]+|set[a-z]+|cmov[a-z]+|adc[bwlq]?|sbb[bwlq]?|rc[lr][bwlq]?|pushf[wq]?|lahf|cmc)\b/.freeze
 
@@ -73,6 +164,7 @@ prev_section = ".text"
 nseg = 0
 costs = []  # [seg, fn, file, line, ninstr]
 calls = []  # [seg, fn, file, line, callee]
+mems = []   # [counter, fn, file, line, load, store, stack load, stack store, unknown]: bytes per count of the counter
 out = []
 skipped = []
 
@@ -117,6 +209,9 @@ while i < lines.length
   plan = []        # per body line: segment number to put before it (nil: none)
   seg_cost = []    # [seg, file, line] counts
   seg_calls = []
+  seg_mem = []     # [counter, file, line, bytes...]
+  bulk = {}        # body line of a bulk call -> its byte counter
+  nid = nseg       # the function's counters: its segments and bulk calls
   cur = nil        # the open segment, or nil when the next instruction starts one
   bad = nil
   body.each_with_index do |bl, k|
@@ -137,12 +232,20 @@ while i < lines.length
     mn = bt.split(/\s+/, 2)[0]
     if cur.nil?
       bad ||= "#{name}: a block starts with #{mn}, which reads the flags" if mn.match?(FLAG_READERS)
-      cur = nseg + plan.compact.length
+      cur = nid
+      nid += 1
       # the update goes after an endbr64 at the start of the segment, else before the instruction
       plan[mn.start_with?("endbr") ? k + 1 : k] = cur
     end
     path, ln = st_loc[st_sec]
     seg_cost << [cur, path ? str.call(path) : 0, ln]
+    mb = mem_bytes(bt)
+    seg_mem << [cur, path ? str.call(path) : 0, ln, *mb] unless mb.all?(&:zero?)
+    if mn.match?(/\A(?:call|jmp)/) && (per = BULK[bt.split(/\s+/, 2)[1].to_s.sub(/@PLT\z/, "")])
+      bulk[k] = nid
+      seg_mem << [nid, path ? str.call(path) : 0, ln, *per, 0, 0, 0]
+      nid += 1
+    end
     case mn
     when /\Acall/
       target = bt.split(/\s+/, 2)[1].to_s
@@ -196,6 +299,7 @@ while i < lines.length
       next if bt.match?(/\A\.(hidden|weak|globl|local)\s/)
 
       out << UPDATE.call(plan[k]) if plan[k]
+      out << UPDATE.call(bulk[k], "%rdx") if bulk[k]
       if k.zero?
         out << "#{cname}:"
       elsif bt == ".type #{name}, @function"
@@ -228,15 +332,28 @@ while i < lines.length
         out << "\t.byte 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00"
       end
     end
+    if (b = bulk[k]) && fmode != "nop"
+      case fmode
+      when "cold"
+        out << "\tcmpb $0, .Lnfcxx_ir_on(%rip)" << "\tjne .Lnfcxx_ir_c#{b}" << ".Lnfcxx_ir_r#{b}:"
+        stubs << ".Lnfcxx_ir_c#{b}:" << UPDATE.call(b, "%rdx") << "\tjmp .Lnfcxx_ir_r#{b}"
+      when "gated"
+        out << "\tcmpb $0, .Lnfcxx_ir_on(%rip)" << "\tje .Lnfcxx_ir_s#{b}" << UPDATE.call(b, "%rdx") << ".Lnfcxx_ir_s#{b}:"
+      else
+        out << UPDATE.call(b, "%rdx")
+      end
+    end
     out << bl
   end
   # cold: the updates, out of the way of the code that runs when counting is off
   out << "\t.pushsection .text.unlikely.nfcxx_ir,\"ax\",@progbits" << stubs << "\t.popsection" unless stubs.empty?
   out.flatten!
-  nseg += plan.compact.length
+  nseg = nid
   # merge the instructions of one (segment, file, line)
   seg_cost.tally.each { |(sg, f, ln), n| costs << [sg, fn, f, ln, n] }
   seg_calls.tally.each { |(sg, f, ln, callee), n| n.times { calls << [sg, fn, f, ln, callee] } }
+  # merge the bytes of one (counter, file, line)
+  seg_mem.group_by { |r| r[0, 3] }.each { |(sg, f, ln), rs| mems << [sg, fn, f, ln, *rs.map { |r| r[3..] }.transpose.map(&:sum)] }
   loc = st_loc
   section = st_sec
   i = stop + 1
@@ -259,13 +376,17 @@ if nseg.positive?
   out << ".Lnfcxx_ir_call:"
   calls.each { |c| out << "\t.long #{c.join(", ")}" }
   out << "\t.long 0"
+  out << ".Lnfcxx_ir_mem:"
+  mems.each { |c| out << "\t.long #{c.join(", ")}" }
+  out << "\t.long 0"
   out << "\t.data"
   out << "\t.balign 8"
-  # the descriptor (struct nfcxx_ir_desc in lib/prof/nfcxx_ir.c, version 2)
+  # the descriptor (struct nfcxx_ir_desc in lib/prof/nfcxx_ir.c, version 3)
   out << ".Lnfcxx_ir_desc:"
-  out << "\t.quad 2, #{nseg}, .Lnfcxx_ir_cnt, .Lnfcxx_ir_on, .Lnfcxx_ir_str, .Lnfcxx_ir_cost, #{costs.length}, " \
+  out << "\t.quad 3, #{nseg}, .Lnfcxx_ir_cnt, .Lnfcxx_ir_on, .Lnfcxx_ir_str, .Lnfcxx_ir_cost, #{costs.length}, " \
          ".Lnfcxx_ir_call, #{calls.length}, 0, #{%w[global tls atomic].index(storage)}, " \
-         "#{storage == "tls" ? ".Lnfcxx_ir_tls" : "0"}, .Lnfcxx_ir_strings_end-.Lnfcxx_ir_str"
+         "#{storage == "tls" ? ".Lnfcxx_ir_tls" : "0"}, .Lnfcxx_ir_strings_end-.Lnfcxx_ir_str, " \
+         ".Lnfcxx_ir_mem, #{mems.length}"
   out << ".Lnfcxx_ir_on:"
   out << "\t.byte 0"
   out << "\t.bss"
