@@ -208,13 +208,37 @@ It prints, for the whole program and per source line, the growth of instructions
 start-up and set-up, so no baseline run is needed. The verdict is the simplest `g` about as good as the best; `n|n log n`
 says two fit about alike, `none` that nothing fits within 10%. `exp` is the exponent between the two largest sizes.
 
+Times need more than one run a size. What else the machine does only adds to a time, so of the runs of one size the least
+time is taken (bytes are averaged), and two fits within 2% of each other count as alike (counts: 0.2%). The tool says so
+when a size has one run only:
+
+```
+for i in 1 2 3 4 5; do for n in 1000 2000 4000 8000 16000 32000; do
+  NFCXX_PROFILE=p.prof ./prog $n        # built with --profile
+  prof2sql p.prof DB --size $n
+done; done
+complexity DB
+```
+
+Checked on a program with functions of known growth on a 4-core VM (constant, linear, binary search, `qsort`, insertion sort,
+a triple loop, `malloc`/`free`; sizes 1000 to 32000):
+
+- **One run a size** (400 resamples of 15 sweeps): the verdict was `none` for the linear function in about half and for the
+  constant one in over a third, and a constant function was sometimes `n^3`.
+- **The least of five runs**: the resamples named every one of them right. Real sweeps are a little worse than resamples of
+  interleaved ones: a constant function can come out `1|log n`, and a linear one `none` once in some tens of sweeps.
+- **The mean of five runs** was worse than the least: one slow run in five is enough to make a linear function `n|n log n`.
+- **A busy machine** (8 busy loops on 4 cores): a function that runs longer than a time slice is interrupted in every run
+  (the time is wall time) and reads `none`. No wrong class was seen, only `none`. `tests/prof/complexity.sh` therefore
+  checks the rules on a database written by hand and no real time.
+
 Limits:
 
 - It describes the inputs run, not the worst case, and needs at least 4 sizes; under a range of 8x it warns.
 - One size variable: sweep one of two independent sizes (rows, edges) at a time.
 - Every run in the database with a size is used, so keep one program's sweep to a database, or name the runs.
 - A sum of terms is named by the one that fits, and a small higher term can hide at small sizes.
-- Time is noisy, and short sites are mostly the hooks' own cost.
+- Time is noisy (above), and short sites are mostly the hooks' own cost.
 
 ## Roofline proxy (implemented)
 
