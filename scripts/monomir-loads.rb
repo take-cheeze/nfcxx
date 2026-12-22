@@ -20,7 +20,7 @@ module MonomirLoads
       next unless fields && fields.all? { |f| f[:type].match?(INT) }
       next unless fields.map { |f| f[:off] }.uniq.size == fields.size
       int = fields.dig(field.to_i, :type)
-      next unless int && locals.assoc(src)&.last == int
+      next unless int && locals.find { |k, _| k == src }&.last == int
       place = "(*#{arg}).#{field}"
       lines = blocks.values.flat_map(&:lines)
       init = "\t\tASSIGN #{src} = =#{place};"

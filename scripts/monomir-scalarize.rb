@@ -14,20 +14,22 @@ module MonomirScalarize
     when /\ACAST ((?:var|arg)\d+) as (\w+)\z/
       src, ty = $1, $2
       return unless UNSIGNED_MAX[ty] && UNSIGNED_MAX[types[src]]
-      return [upper.fetch(src, UNSIGNED_MAX[types[src]]), UNSIGNED_MAX[ty]].min
+      a = upper.fetch(src, UNSIGNED_MAX[types[src]])
+      b = UNSIGNED_MAX[ty]
+      return a < b ? a : b
     when /\ABINOP ((?:var|arg)\d+) (>>|&|%|<|<=) \+?(\d+) (\w+)\z/
       src, op, value, ty = $1, $2, $3.to_i, $4
       max = UNSIGNED_MAX[types[src]]
       return unless max && (ty == types[src] || op == ">>")
       limit = upper.fetch(src, max)
       case op
-      when ">>" then limit >> value if value < max.bit_length
-      when "%" then [limit, value - 1].min if value.between?(1, max)
+      when ">>" then limit >> value if value < int_bit_length(max)
+      when "%" then (limit < value - 1 ? limit : value - 1) if value.between?(1, max)
       when "&"
         # Every bit the input could set must survive the mask.
-        needed = (1 << limit.bit_length) - 1
+        needed = (1 << int_bit_length(limit)) - 1
         yield "=#{src}" if (needed & value) == needed
-        [limit, value].min
+        limit < value ? limit : value
       when "<", "<="
         yield "true" if value <= max && (op == "<" ? limit < value : limit <= value)
         nil
@@ -43,7 +45,7 @@ module MonomirScalarize
     upper = paths.first.dup
     paths.drop(1).each do |path|
       upper.delete_if { |name, _| !path.key?(name) }
-      upper.each_key { |name| upper[name] = [upper[name], path[name]].max }
+      upper.each_key { |name| upper[name] = upper[name] > path[name] ? upper[name] : path[name] }
     end
     upper
   end
@@ -284,7 +286,7 @@ module MonomirScalarize
     return 8 unless arm && arm[:off] == 0
     variant = types[arm[:type]]
     field = variant && variant[:fields][0]
-    return 8 unless field && field[:off] == 8 && locals.assoc(vals.first)&.last == field[:type]
+    return 8 unless field && field[:off] == 8 && locals.find { |k, _| k == vals.first }&.last == field[:type]
     size = types.dig(field[:type], :size)
     size ? 8 + (size / 8) * 8 : 8
   end
@@ -415,7 +417,7 @@ module MonomirScalarize
     end
     candidates.select do |v, _|
       mentions = first[v]
-      next false unless mentions.value?(true)
+      next false unless mentions.any? { |_, v| v == true }
       work = ["0"]
       visited = {}
       until work.empty?
