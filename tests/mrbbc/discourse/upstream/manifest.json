@@ -225,6 +225,10 @@
     "validators/pop3_polling_enabled_setting_validator.rb": "897a1d0a0fc6cf1952178ca6de7f9fd657a66c0e9cf39f74e5d543db994f54c5",
     "onebox/normalizer.rb": "ce4f61c65cb0644d295f2eb2ffe1d6c7fae6003fcdc4ae4575037f6812ed65cf",
     "highlight_js.rb": "bbb2e1cae3e7ce6853f028f671dac9465b0e380cc87fa0eb9e254e8512a357b3",
-    "faker/discourse.rb": "ff43e695ebcc38e0488578836e97bb59f578595e297badad36105507cc9a07a4"
+    "faker/discourse.rb": "ff43e695ebcc38e0488578836e97bb59f578595e297badad36105507cc9a07a4",
+    "final_destination/connector.rb": "13b1bfe151cfa6a278bdf47cb9e0d68366d28c79ef72fa97da8b07d890a190d8",
+    "topic_retriever.rb": "ea3f18c86d7ab1aa45706b8ff92fb0d14e91afd6070cee108e230f5f36deaef5",
+    "json_api_kit/version_change/declarations.rb": "1295e746f3f101c80962c332dcaaa7ecd088f1f3f58357242abb0e17b9ef71ad",
+    "json_api_kit/resource.rb": "0c23823efd9b0602e606bf2308e376780b6e83098499763a04e0be60875353a3"
   }
 }
