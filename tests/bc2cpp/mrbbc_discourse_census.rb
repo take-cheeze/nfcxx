@@ -3,7 +3,12 @@
 
 # How much of Discourse's plain-Ruby library mrbbc lowers, file by file (docs/notes/mrbbc-pathb.md, "Discourse census").
 #
-#   bundle exec ruby tests/bc2cpp/mrbbc_discourse_census.rb [--max-refusals N] [--max-own N] [--refusals] [--require-checkout]
+#   bundle exec ruby tests/bc2cpp/mrbbc_discourse_census.rb [--world gemfile|lib] [--max-refusals N] [--max-own N] [--refusals]
+#                                                           [--require-checkout] [--manifest FILE]
+#     --world gemfile|lib  gemfile (the default when the boot manifest exists): the whole production boot, every Gemfile
+#                          dependency it loads included, compiled as ONE closed program (scripts/discourse-world-sources.rb),
+#                          run with the Ruby that booted; lib: each lib/**/*.rb alone (the default without a manifest). --only,
+#                          --names, --max-own and --jobs' grouping apply to lib.
 #                                                           [--only GLOB] [--jobs N] [--names N]
 #     --max-refusals N    fail (exit 1) when there are more than N refusals in all: a guard for progress
 #     --max-own N         fail (exit 1) when more than N of them are mrbbc's own (forms, opcodes and mruby core methods)
@@ -54,7 +59,56 @@ OptionParser.new do |o|
   o.on('--only GLOB') { |v| options[:only] = v }
   o.on('--jobs N', Integer) { |v| options[:jobs] = [v, 1].max }
   o.on('--names N', Integer) { |v| options[:names] = v }
+  o.on('--world WORLD', %w[gemfile lib]) { |v| options[:world] = v }
+  o.on('--manifest FILE') { |v| options[:manifest] = File.expand_path(v) }
 end.parse!
+
+require_relative '../../scripts/discourse-world-sources'
+manifest = options[:manifest] || DiscourseWorldSources::MANIFEST
+options[:world] ||= File.file?(manifest) && !options[:only] ? 'gemfile' : 'lib'
+
+# The Gemfile world: the files that compile alone, then all of them as one program, lowered with --report-all.
+if options[:world] == 'gemfile'
+  abort "no boot manifest at #{manifest}: run scripts/discourse-discover.sh (or --world lib)" unless File.file?(manifest)
+  lower = ENV.fetch('BC2CPP_MRBBC_LOWER', File.join(ROOT, 'build/mrbbc/mrbbc_lower'))
+  abort 'run scripts/setup-mrbbc.sh first' unless File.executable?(lower)
+  mrbc = File.join(ROOT, 'bc2cpp/tools/mrbc_rb/bin/mrbc_rb')
+  files, dropped = DiscourseWorldSources.list(manifest)
+  Dir.mktmpdir('mrbbc-discourse-world') do |dir|
+    queue = Queue.new
+    files.each_with_index { |file, i| queue << [file, i] }
+    queue.close
+    failed = Queue.new
+    Array.new(options[:jobs]) do
+      Thread.new do
+        while (file, i = queue.pop)
+          out = File.join(dir, "#{i}.mrb")
+          _, err, status = Open3.capture3({ 'LANG' => 'C.UTF-8' }, RbConfig.ruby, mrbc, '--mruby41', '-o', out, file)
+          failed << [file, err[/Unsupported\([^)]*\)/] || err.lines.first.to_s.strip[0, 120]] unless status.success?
+          File.delete(out) if File.file?(out)
+        end
+      end
+    end.each(&:join)
+    bad = Array.new(failed.size) { failed.pop }.to_h
+    good = files - bad.keys
+    world = File.join(dir, 'world.mrb')
+    _, err, status = Open3.capture3({ 'LANG' => 'C.UTF-8' }, RbConfig.ruby, mrbc, '--mruby41', '-o', world, *good)
+    abort "the world does not compile:\n#{err[0, 2000]}" unless status.success?
+
+    report, err, status = Open3.capture3(lower, '--report-all', world)
+    abort "mrbbc_lower failed on the world:\n#{err[0, 2000]}" unless [0, 3].include?(status.exitstatus)
+
+    lines = report.lines(chomp: true)
+    puts "world: gemfile (#{manifest}); files #{files.size}, not compiled #{bad.size}; left out " +
+         dropped.map { |k, v| "#{k} #{v}" }.join(', ')
+    bad.values.tally.sort_by { |why, n| [-n, why] }.each { |why, n| puts format('%4d  %s', n, why) }
+    puts err[/report: .*/]
+    lines.map { |l| l.sub(/\A.*?: (?:refused|stopped): /, '').sub(/ \(pc \d+\)\z/, '').gsub(/'[^']*'/, "'X'") }
+         .tally.sort_by { |why, n| [-n, why] }.first(15).each { |why, n| puts format('%4d  %s', n, why[0, 150]) }
+    puts lines if options[:refusals]
+    exit(options[:max_refusals] && lines.size > options[:max_refusals] ? 1 : 0)
+  end
+end
 
 pin = File.read(File.join(ROOT, 'worlds/discourse/PIN')).strip
 skip = lambda do |why|
