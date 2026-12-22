@@ -1508,6 +1508,7 @@ counts, `docs/notes/profiler.md`, "Next steps", item 3).
   nothing; a loop or call they hand back to the interpreter counts from there.
 - Build: compiled in only with `-DNFCAST_COUNT_NODES` (`count_node`, `nfcast_impl.hpp`, is empty otherwise). The default build has
   no check and no increment, so `node_evals` is 0 there. A count build is the whole engine compiled with the define.
+- By line as well: "Counts per line" below.
 - Check: `tests/ast/counts/loop.lua` makes 28 evaluations in a count build (the file works them out line by line: the first two
   iterations of `s = s + i` are still recording their operands, so their operands are dispatched; the last three run the specialized
   node). `tests/ast/run.sh` builds the count driver (`$out/count/driver`), checks the 28, and checks that the default driver says 0.
@@ -1524,6 +1525,30 @@ counts, `docs/notes/profiler.md`, "Next steps", item 3).
 
 An earlier version checked a runtime switch in every node; that cost +5.4% with the switch off, which is why the count is now
 compiled in only on request.
+
+### Counts per line
+
+`NFCAST_COUNT_LINES=FILE` in a count build writes, at exit, how often each source line ran, in callgrind's format (`positions:
+line`, one event, `Ir`), a function per script function. `callgrind_annotate`, KCachegrind and `tools/prof/prof2sql.c` read it, so
+`tools/prof/complexity.c` can say how each line grows with the input (docs/notes/profiler-model.md, "Growth with the input size"):
+
+```
+for n in 500 1000 2000 4000 8000; do
+  NFCAST_COUNT_LINES=$n.cg driver prog$n.lua && prof2sql $n.cg runs.db --size $n
+done
+complexity runs.db
+```
+
+- The unit depends on the interpreter, so do not mix or compare the two. The AST interpreter counts node evaluations (the lines
+  add up to `node_evals`). The bytecode interpreter counts instructions dispatched (an `MMBIN` that the arithmetic before it skips
+  is not one).
+- Run it with the tier and the JIT off (their default): what they run as native code counts nothing. The growth of a line belongs
+  to the program, not to the interpreter that runs it.
+- Not counted: the work inside a built-in or a host function (`table.sort`, concatenating strings, `table.insert` shifting
+  elements), so a line that calls one looks cheaper than it is; bytes; the SQLite bytecode machine.
+- The counters are plain adds: two threads running one line at once can lose an update.
+- `tests/ast/counts/lines.lua` with `lines.py` checks both (`tests/ast/run.sh`; the bytecode half needs `LUA`). Cost over a count
+  build without the lines: +12% instructions on a loop of `s = s + i`, +6% on `fib(20)` (cachegrind, gcc back end).
 
 ## Speed
 

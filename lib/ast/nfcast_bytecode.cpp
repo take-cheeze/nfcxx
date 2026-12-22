@@ -35,6 +35,9 @@ struct BcBody : Node {
   std::vector<Value> kst;          // the constants (strings are also in the Proto's consts, for the collector)
   std::vector<int> linev;          // the source line of each instruction (-1 in a stripped chunk)
   std::vector<BcLocal> locs;       // the named locals, in order of declaration
+#ifdef NFCAST_COUNT_NODES
+  std::vector<std::uint64_t*> counts;  // per instruction, the counter of its line (filled as they run)
+#endif
   std::vector<std::string> upnames;  // the upvalue names ("?" without debug information)
   std::vector<Node*> names;        // the name nodes of the operands of each instruction (see name_of in exec); created on demand
   std::unordered_map<int, std::vector<Node*>> concat_names;  // the same for the operands of a CONCAT
@@ -1050,6 +1053,14 @@ int BcBody::exec(Frame& f) {
   for (;;) {
     const L::Insn i = r.code[r.pc++];
     f.line = r.lines[r.pc - 1];
+#ifdef NFCAST_COUNT_NODES
+    {  // one instruction dispatched, counted at its line (State::stats.node_evals counts the AST's nodes only)
+      if (counts.size() != insns.size()) counts.resize(insns.size(), nullptr);
+      std::uint64_t*& c = counts[r.pc - 1];
+      if (!c) c = line_count_slot(*P, f.line);
+      ++*c;
+    }
+#endif
     int rc;
     switch (i.op()) {
       case L::MOVE: case L::LOADI: case L::LOADF: case L::LOADK: case L::LOADKX: case L::LOADFALSE: case L::LFALSESKIP:

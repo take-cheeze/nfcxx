@@ -132,16 +132,17 @@ inline Proto* owner_proto(Frame& f) {
   return r->cl->proto;
 }
 
-// One node evaluation, for State::stats.node_evals: the first thing the eval, evalMulti or exec of a node does. Compiled in only
-// when NFCAST_COUNT_NODES is defined (a count build, tests/ast/run.sh): the default build has no check and no increment.
+// The counts of a count build (NFCAST_COUNT_NODES), per source line: the counter of line LINE of P's chunk and function, which
+// lives for the rest of the process. NFCAST_COUNT_LINES=FILE writes them at exit (nfcast_core.cpp).
 #ifdef NFCAST_COUNT_NODES
-inline void count_node(Frame& f) { ++f.S->stats.node_evals; }
-#else
-inline void count_node(Frame&) {}
+std::uint64_t* line_count_slot(const Proto& P, int line);
 #endif
 
 struct Node {
   int line = 0;
+#ifdef NFCAST_COUNT_NODES
+  std::uint64_t* count = nullptr;  // the counter of this node's line, looked up when the node first runs
+#endif
   Node** slot = nullptr;  // where the parent holds this node; a rewrite stores the replacement there
   bool tail = false;      // a call that is the whole of a `return`: a tail call (set by ReturnNode; a rewrite keeps it)
   bool compound = false;  // the operator of a compound assignment (`a += b`): its metamethod gets a third argument, true (a rewrite keeps it)
@@ -179,6 +180,22 @@ struct Node {
     if (slot) *slot = neu;
   }
 };
+
+// One node evaluation: the first thing the eval, evalMulti or exec of a node does. It counts into State::stats.node_evals and
+// the node's line. Compiled in only when NFCAST_COUNT_NODES is defined (a count build, tests/ast/run.sh): the default build has
+// no check and no increment.
+#ifdef NFCAST_COUNT_NODES
+// (A node is in one function's arena and runs only in that function, so the counter it finds first stays right.) The lookup is
+// out of line: inlined, its call costs every eval method a stack frame.
+__attribute__((noinline, cold)) inline void count_first(Frame& f, Node& n) { n.count = line_count_slot(*f.cl->proto, n.line); }
+inline void count_node(Frame& f, Node& n) {
+  ++f.S->stats.node_evals;
+  if (__builtin_expect(!n.count, 0)) count_first(f, n);
+  ++*n.count;
+}
+#else
+inline void count_node(Frame&, Node&) {}
+#endif
 
 // The value a call returns while the machine-code tier finishes the statement it was in (nfcast_jit.cpp, "The calls"): set on the call
 // node for the duration of the replay, and only in frame F.
