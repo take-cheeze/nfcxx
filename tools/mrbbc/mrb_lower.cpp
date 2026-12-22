@@ -13321,7 +13321,7 @@ bool lambda_is_strict(const mrb::Irep &body) {
   return true;
 }
 
-// Builtin iterators as loops in the caller (iter_inline). `recv.each { |x| }`, `map`/`collect`, `each_with_index`,
+// Builtin iterators as loops in the caller (iter_inline). `recv.each { |x| }`, `map`/`collect`, `each_with_index`, `each_index`,
 // `select`/`filter`, `reject`, `inject`/`reduce` (with or without an initial value), `sum`, `count`, `any?`, `all?`,
 // `each_with_object(obj)`, `each_pair`, `each_key`, `each_value`, `n.times`, `upto(m)`, `downto(m)` and `step(m[, by])` of a
 // name the program does not define (the closed world of the builtins lower_send already takes) run the block with no
@@ -13339,7 +13339,7 @@ bool lambda_is_strict(const mrb::Irep &body) {
 enum IterKind : int {
   kItEach = 0, kItMap = 1, kItTimes = 2, kItUpto = 3, kItDownto = 4, kItEachWithIndex = 5, kItSelect = 6, kItReject = 7,
   kItInjectInit = 8, kItInject = 9, kItSum = 10, kItCount = 11, kItAny = 12, kItAll = 13, kItEachWithObject = 14,
-  kItStep1 = 15, kItStep2 = 16, kItEachPair = 17, kItEachKey = 18, kItEachValue = 19
+  kItStep1 = 15, kItStep2 = 16, kItEachPair = 17, kItEachKey = 18, kItEachValue = 19, kItEachIndex = 22
 };
 constexpr int kItPairs2 = 256;        // the runtime's MRBBC_IT_PAIRS2
 constexpr std::size_t kItSlots = 10;  // the runtime's MRBBC_IT_SLOTS
@@ -13364,6 +13364,7 @@ int iter_kind_of(const std::string &name, unsigned n) {
     if (name == "map" || name == "collect") return kItMap;
     if (name == "times") return kItTimes;
     if (name == "each_with_index") return kItEachWithIndex;
+    if (name == "each_index") return kItEachIndex;
     if (name == "select" || name == "filter") return kItSelect;
     if (name == "reject") return kItReject;
     if (name == "inject" || name == "reduce") return kItInject;
@@ -13802,7 +13803,7 @@ void emit_flt_iter_loop(Ctx &c, Shared &sh, const IterSite &s, const std::string
 bool pvf_drops(int kind) {
   return kind == kItEach || kind == kItTimes || kind == kItUpto || kind == kItDownto || kind == kItEachWithIndex ||
          kind == kItEachWithObject || kind == kItStep1 || kind == kItStep2 || kind == kItEachPair || kind == kItEachKey ||
-         kind == kItEachValue;
+         kind == kItEachValue || kind == kItEachIndex;
 }
 
 // The site's loop, then `slow` (the closure and lower_send's call) for a receiver that is not the builtin's. A break out of
@@ -13837,11 +13838,11 @@ void emit_iter_inline(Ctx &c, Shared &sh, const IterSite &s, unsigned a, std::si
   c.line("(label " + l_loop + ")");
   const std::string more = c.fresh(), done = c.fresh();
   // the step: an Array's item for the kinds that take one (mrbbc_it_ary), an Array's item or a Hash's pair or a Range's
-  // Integer for each (mrbbc_it_each), the next Integer of times, upto and downto (mrbbc_it_int), and mrbbc_it_next for the
+  // Integer for each (mrbbc_it_each), the next Integer of times, upto, downto and each_index (mrbbc_it_int), and mrbbc_it_next for the
   // others
   const bool ary1 = s.kind == kItMap || s.kind == kItSelect || s.kind == kItReject || s.kind == kItSum ||
                     s.kind == kItCount || s.kind == kItAny || s.kind == kItAll;
-  if (s.kind == kItTimes || s.kind == kItUpto || s.kind == kItDownto) {
+  if (s.kind == kItTimes || s.kind == kItUpto || s.kind == kItDownto || s.kind == kItEachIndex) {
     c.line("(let " + more + " int (call int &\"mrbbc_it_int\" " + st + " " + kind + "))");
   } else if (!s.vext.empty()) {
     c.line("(let " + more + " int (call int &\"mrbbc_it_vstep\" " + st + " " + s.vext + "))");  // (vrest_iter_site)

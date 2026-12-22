@@ -273,10 +273,8 @@ static inline RClass *mrb_class_real(RClass *c) { return c; }
  * object's own variable */
 static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *name);
 static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v);
-static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym) { return nfcx_iv_get(M, obj, nfcx_sym_name(sym)); }
-static inline void mrb_iv_set(mrb_state *M, mrb_value obj, mrb_sym sym, mrb_value v) {
-  nfcx_iv_set(M, obj, nfcx_sym_name(sym), v);
-}
+static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym);
+static inline void mrb_iv_set(mrb_state *M, mrb_value obj, mrb_sym sym, mrb_value v);
 
 /* an object of class c (the type is mruby's MRB_TT_OBJECT) */
 inline RObject *mrb_obj_alloc(mrb_state *M, int type, RClass *c) {

@@ -513,6 +513,9 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 #define MRBBC_IVAR_IC_BYTES 48
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *ic);
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
+/* the data of the foreign object of domain that self's variable name holds, or NULL: with n (a power of two) such cells,
+ * one chosen by self's class */
+void *mrbbc_ivar_foreign(const MV *self, const char *name, const void *domain, void *cells, unsigned n);
 void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *ic);
 void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *v, void *ic);
 /* mrbbc_find (finder 0), mrbbc_find_send (1) or mrbbc_find_any (2) at a send site with an inline cache, ic: a zeroed static
@@ -1344,6 +1347,7 @@ enum {
   MRBBC_IT_SELECT = 6, MRBBC_IT_REJECT = 7, MRBBC_IT_INJECT_INIT = 8, MRBBC_IT_INJECT = 9, MRBBC_IT_SUM = 10, MRBBC_IT_COUNT = 11,
   MRBBC_IT_ANY = 12, MRBBC_IT_ALL = 13, MRBBC_IT_EACH_WITH_OBJECT = 14, MRBBC_IT_STEP1 = 15, MRBBC_IT_STEP2 = 16,
   MRBBC_IT_EACH_PAIR = 17, MRBBC_IT_EACH_KEY = 18, MRBBC_IT_EACH_VALUE = 19, MRBBC_IT_HASH_EACH = 20, MRBBC_IT_RANGE_EACH = 21,
+  MRBBC_IT_EACH_INDEX = 22,
   MRBBC_IT_PAIRS2 = 256, MRBBC_IT_SLOTS = 10
 };
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind);

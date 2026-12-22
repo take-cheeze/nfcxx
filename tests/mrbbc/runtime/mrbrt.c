@@ -886,8 +886,14 @@ static size_t pool_chunk_upper(uintptr_t p) {
 }
 
 static PoolChunk *pool_chunk_of(uintptr_t p) {
-  size_t i = pool_chunk_upper(p);
-  return i != 0 && p - pool_chunks[i - 1].base < POOL_CHUNK ? &pool_chunks[i - 1] : NULL;
+  /* the chunk found last is tried first: objects made or freed together are near each other */
+  static size_t last;
+  size_t i;
+  if (last < pool_nchunks && p - pool_chunks[last].base < POOL_CHUNK) return &pool_chunks[last];
+  i = pool_chunk_upper(p);
+  if (i == 0 || p - pool_chunks[i - 1].base >= POOL_CHUNK) return NULL;
+  last = i - 1;
+  return &pool_chunks[i - 1];
 }
 
 static int pool_chunk_add(const char *chunk) {
@@ -1301,6 +1307,11 @@ static const char sym_placeholder[] = "<sym>";
 typedef struct SymAlias { uint16_t k; uint16_t pad; long id; } SymAlias;
 static SymAlias *sym_alias;
 static long sym_alias_n;
+#if !MRBBC_SMALL_SYMBOLS
+/* a bit per static index that has an alias: most have none, and need no search */
+static unsigned char *sym_alias_bits;
+static long sym_alias_bits_n; /* the indexes it covers */
+#endif
 
 /* Static name k < symtab_n. A blob's offsets are little-endian 16-bit; one below sym_table.high of an index from
  * sym_table.split on is past 64 KiB (mrb_lower.cpp's pack_names). Inlined where lookups walk names, a call elsewhere. */
@@ -1340,6 +1351,9 @@ static unsigned char sym_encoding(long id) {
 /* The id of static name k: its alias when the name was interned first, else SYM_STATIC_BASE + k */
 static long sym_static_id(long k) {
   long lo = 0, hi = sym_alias_n;
+#if !MRBBC_SMALL_SYMBOLS
+  if (k >= 0 && k < sym_alias_bits_n && !(sym_alias_bits[k >> 3] >> (k & 7) & 1)) return SYM_STATIC_BASE + k;
+#endif
   while (lo < hi) {
     long mid = lo + (hi - lo) / 2;
     if (sym_alias[mid].k < k) lo = mid + 1;
@@ -2204,6 +2218,16 @@ static void symtab_install(const void *names, const unsigned char *offs, long n,
     sym_alias[a].id = j;
     sym_alias_n++;
   }
+#if !MRBBC_SMALL_SYMBOLS
+  {
+    /* (without it every id is searched for) */
+    unsigned char *bits = calloc((size_t)n / 8 + 1, 1);
+    free(sym_alias_bits);
+    sym_alias_bits = bits;
+    sym_alias_bits_n = bits != NULL ? n : 0;
+    for (j = 0; bits != NULL && j < sym_alias_n; j++) bits[sym_alias[j].k >> 3] |= (unsigned char)(1 << (sym_alias[j].k & 7));
+  }
+#endif
 }
 void mrbbc_symtab_init(const char *const *names, long n, const unsigned char *sorted) {
   symtab_install(names, NULL, n, sorted);
@@ -6725,6 +6749,37 @@ void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *cell) {
     return;
   }
   rc_fput(dst, nil_value());
+}
+
+/* A cell of mrbbc_ivar_foreign: the variable's symbol, and its slot + 1 (0: none) in the layout of the last class that used
+ * the cell, with what names it there (ivar_ic_lkey: a layout is trusted only where it has the variable in that slot) */
+typedef struct ForeignIvar { long sym1, lkey; unsigned slot1; } ForeignIvar;
+typedef char foreign_ivar_fits[sizeof(ForeignIvar) <= MRBBC_IVAR_IC_BYTES ? 1 : -1];
+void *mrbbc_ivar_foreign(const MV *self, const char *name, const void *domain, void *cells, unsigned n) {
+  ForeignIvar *f;
+  MObj *o;
+  uint32_t k;
+  const MV *v;
+  if (tag_of(self) != MRBBC_OBJ) {
+    v = ivar_ref(self, name);
+    return v != NULL ? mrbbc_foreign_data(v, domain) : NULL;
+  }
+  o = obj_of(self);
+  k = ((uint32_t)((uintptr_t)o->cls >> 3) * 2654435761u >> 16) & (n - 1);
+  f = (ForeignIvar *)((char *)cells + k * MRBBC_IVAR_IC_BYTES);
+  if (f->sym1 == 0) {
+    const long sym = intern_lookup(name);
+    if (sym < 0) return NULL; /* no object has one yet */
+    f->sym1 = sym + 1;
+  }
+  if (o->nslot > 0 && (f->slot1 == 0 || f->slot1 > o->cls->ivl_n || ivar_ic_lkey(o->cls, (long)f->slot1 - 1) != f->lkey)) {
+    const long j = ivl_find(o->cls, f->sym1 - 1);
+    f->slot1 = (unsigned)(j + 1);
+    if (j >= 0) f->lkey = ivar_ic_lkey(o->cls, j);
+  }
+  /* (an object older than the slot has the variable on its list) */
+  v = obj_ivar_at(o, o->nslot > 0 ? (long)f->slot1 - 1 : -1, f->sym1 - 1);
+  return v != NULL ? mrbbc_foreign_data(v, domain) : NULL;
 }
 
 /* mrbbc_getiv_ic for a Float operator (mrb_lower.cpp's emit_getiv with give): an instance variable that holds an unboxed
@@ -13903,12 +13958,17 @@ static void send0_full(MV *dst, const MV *recv, int m) {
 #ifdef MRBBC_USED_SEND0
   if (!MRBBC_USED_SEND0(m)) __builtin_unreachable(); /* mrbbc_send0 refused the others: the compiler drops their cases */
 #endif
-  if (tag_of(recv) == MRBBC_CPX && cpx_send0(dst, recv, m)) return;
-  if (tag_of(recv) == MRBBC_TIME && time_send0(dst, recv, m)) return;
-  if (tag_of(recv) == MRBBC_RANGE && range_send0(dst, recv, m)) return;
-  if (tag_of(recv) == MRBBC_OBJ && is_set(recv) && set_send0(dst, recv, m)) return;
-  if (tag_of(recv) == MRBBC_OBJ && enumobj_value(recv) && enumobj_send0(dst, recv, m)) return;
-  if (is_rational(recv) && rat_send0(dst, recv, m)) return;
+  switch (tag_of(recv)) {
+    case MRBBC_CPX: if (cpx_send0(dst, recv, m)) return; break;
+    case MRBBC_TIME: if (time_send0(dst, recv, m)) return; break;
+    case MRBBC_RANGE: if (range_send0(dst, recv, m)) return; break;
+    case MRBBC_OBJ:
+      if (is_set(recv) && set_send0(dst, recv, m)) return;
+      if (enumobj_value(recv) && enumobj_send0(dst, recv, m)) return;
+      if (is_rational(recv) && rat_send0(dst, recv, m)) return;
+      break;
+    default: break;
+  }
   if (m >= MRBBC_M_CHR) {
     send0_more(dst, recv, m);
     return;
@@ -20139,7 +20199,7 @@ static void alias_builtin_call(const char *old, MV *ret, MV *argv, MV *blk, long
   rc_fput(ret, out);
   mrbbc_gc_leave(&gc);
 }
-void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
+static __attribute__((noinline)) void native_user_call_rest(int id, MV *ret, MV *argv, MV *blk, long argc) {
   /* the lowered dispatcher calls this after its program branches, so a program method's id is already served: ignore it */
   if (id < MRBBC_NATIVE_ID_BASE) {
     if (module_hook != NULL && id >= 0) module_hook(id, ret, argv, blk, argc, 0);
@@ -20154,6 +20214,14 @@ void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
   }
   if (native_hook == NULL || !native_hook(id, ret, argv, blk, argc))
     mrbbc_raise("NotImplementedError", "a method of this program has no body in the runtime");
+}
+void mrbbc_native_user_call(int id, MV *ret, MV *argv, MV *blk, long argc) {
+  if (id < MRBBC_NATIVE_ID_BASE && module_hook == NULL) return; /* (served by the dispatcher, or no method: see below) */
+  /* a registered native's id: the others need registers saved */
+  if (id >= MRBBC_NATIVE_ID_BASE && id < MRBBC_ALIAS_ID_BASE && id < MRBBC_FILE_IO_ID_BASE && native_hook != NULL &&
+      native_hook(id, ret, argv, blk, argc))
+    return;
+  native_user_call_rest(id, ret, argv, blk, argc);
 }
 void mrbbc_native_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, long kw) {
   if (id < MRBBC_NATIVE_ID_BASE && module_hook != NULL) {
@@ -23140,7 +23208,7 @@ void mrbbc_int_times_ary(MV *dst, const MV *recv) {
 }
 
 /* The builtin iterators the lowering runs as a loop in the caller (mrb_lower.cpp's iter_inline): each, map, each_with_index,
- * select (filter), reject, inject (reduce), sum, count, any?, all? and each_with_object of an Array, Hash#each (each_pair),
+ * each_index, select (filter), reject, inject (reduce), sum, count, any?, all? and each_with_object of an Array, Hash#each (each_pair),
  * each_key and each_value, Range#each of Integers, and Integer#times, upto, downto and step. The loop calls the block's
  * function directly, with no closure and no yield. st is a slot of MRBBC_IT_SLOTS values in the caller's frame (a root):
  * st[0] the receiver, st[1] the limit (or each_with_object's object, or a Hash#each's pairs), st[2] the next index or
@@ -23335,7 +23403,7 @@ long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int 
   /* inject(sym) { } is the runtime's (mruby takes the Symbol as the operator) */
   if (kind == MRBBC_IT_INJECT_INIT && tag_of(&args[0]) == MRBBC_SYM) return 0;
   if (tag == MRBBC_ARY) {
-    if (!it_ary_kind(kind) || ARY_MULTI(ptr_of(recv))) return 0;
+    if ((!it_ary_kind(kind) && kind != MRBBC_IT_EACH_INDEX) || ARY_MULTI(ptr_of(recv))) return 0;
     (void)ary_of(recv);  /* (its items boxed for good: it_ary_step reads them without ary_of) */
   } else if (kind == MRBBC_IT_EACH && tag == MRBBC_HASH) {
     dyn = MRBBC_IT_HASH_EACH;
@@ -23375,6 +23443,10 @@ long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int 
       rc_fset(&st[1], args[0]);
       rc_fset(&st[2], *recv);
       st[8] = int_value(dyn == MRBBC_IT_STEP2 ? int_of(&args[1]) : 1);
+      break;
+    case MRBBC_IT_EACH_INDEX:
+      /* (the count is taken once, as mrbbc_iter's each_index takes it) */
+      rc_fset(&st[1], int_value((int64_t)ary_of(&st[0])->len - 1));
       break;
     case MRBBC_IT_RANGE_EACH:
       rc_fset(&st[1], int_value(to));
@@ -23462,7 +23534,7 @@ int mrbbc_it_each(MV *st) {
   return mrbbc_it_next(st);
 }
 
-/* The step of times, upto and downto (the kind of the site): the next Integer into st[4] */
+/* The step of times, upto, downto and each_index (the kind of the site): the next Integer into st[4] */
 int mrbbc_it_int(MV *st, int kind) {
   const int64_t i = int_of(&st[2]);
   if (kind == MRBBC_IT_TIMES ? i >= int_of(&st[0]) : kind == MRBBC_IT_DOWNTO ? i < int_of(&st[1]) : i > int_of(&st[1]))

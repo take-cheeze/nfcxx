@@ -3091,7 +3091,7 @@ The loops of "Blocks that do not escape" now take blocks made by blocks, and ele
   `reject` site is not one (a Lazy keeps those blocks): it runs through the yield path, with a heap frame, and its own
   sites still run as loops.
 - **More builtins.** `each_with_index`, `select`/`filter`, `reject`, `inject`/`reduce` with and without an initial value,
-  `sum`, `count`, `any?` and `all?` with a block, and `each_with_object(obj)` of an Array; `each` and `each_pair` of a
+  `sum`, `count`, `any?` and `all?` with a block, `each_index`, and `each_with_object(obj)` of an Array; `each` and `each_pair` of a
   Hash, `each_key` and `each_value`; `each` of a Range of Integers; and `Integer#step(limit[, step])`. The slot is ten
   values now: the receiver, the limit (or each_with_object's object, or a Hash's pairs), the index, the block's argv
   (self and one or two arguments), the block's value, the result being made, step's step (or each_key's count), and the
