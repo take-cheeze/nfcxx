@@ -21643,11 +21643,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                 : kind == Kind::Block && sh.block_method.count(&irep) != 0 ? sh.block_method.at(&irep)
                                                                                            : nullptr;
         // Kernel#format and sprintf(fmt, *args) of a program that defines neither (or when owner_chain_clear lifts it, or runtime fallback)
-        if ((name == "format" || name == "sprintf") && k == 0 && in.op != mrb::OP_SSENDB) {
+        // keywords are the last argument, as Kernel's own format takes them (a `**h` splat stays refused: an empty one is none)
+        if ((name == "format" || name == "sprintf") && (k == 0 || (k != 15 && n != 15)) && in.op != mrb::OP_SSENDB) {
           const bool sd = !owner_chain_clear(sh, home, name) &&
                           self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
-          const CallArgs ca = emit_call_args(c, "fargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
-          c.line("(eval (call void &\"mrbbc_format_argv\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          const CallArgs ca = emit_call_args(c, "fargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_format_argv\" " + c.reg(x[0]) + " " + ca.argv + " " +
+                 (k != 0 ? "(const long " + num(n + 1) + ")" : ca.argc) + "))");
           if (sd) c.line("))");
           break;
         }
