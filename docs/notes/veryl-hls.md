@@ -127,13 +127,13 @@ and `numpy` Python packages; `PYTHON=` names the interpreter):
 
 | layers | cycles |
 | --- | --- |
-| 64 to 16 | 1364 |
-| 64 to 32 to 10 | 3257 |
-| 784 to 32 to 10 | 26297 |
+| 64 to 16 | 1396 |
+| 64 to 32 to 10 | 3341 |
+| 784 to 32 to 10 | 26381 |
 
 The last has the sizes of a digit classifier but random weights. With every RAM in block RAM (and a harness that only
 loads them) it takes 17 of the Tang Nano 20K's 46 block RAMs, 3 multipliers and about 2100 LUT4, and places and routes
-at 112 MHz, so 26297 cycles would be about 1 ms at the board's 27 MHz. The tool also reports hold-time violations; the
+at 112 MHz, so 26381 cycles would be about 1 ms at the board's 27 MHz. The tool also reports hold-time violations; the
 ten worst, which are all it lists, start at the harness's load register. It has not run on a board.
 
 ## Aliasing
