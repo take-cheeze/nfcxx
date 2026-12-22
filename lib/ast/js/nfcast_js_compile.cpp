@@ -326,6 +326,15 @@ struct Compiler {
       case OP_GET_PRIVATE: case OP_HAS_PRIVATE: case OP_SET_FIELDS: case OP_STATIC_BLOCK: case OP_SET_HOME: fall = -1; break;
       case OP_SET_PRIVATE: case OP_STATIC_FIELD: fall = -2; break;
       case OP_DEFINE_PRIVATE: fall = -3; break;
+      case OP_YIELD:
+        fall = 0;
+        if (in.b & 1) jumps = true, jump = -1;
+        break;
+      case OP_DELEGATE:
+        fall = 0;
+        jump = -1;
+        jumps = true;
+        break;
       case OP_POP: case OP_INIT_LOCAL: case OP_INIT_CELL: case OP_DEF_GLOBAL: case OP_SET_PROP: case OP_GET_ELEM:
       case OP_DELETE_ELEM: case OP_SET_SUPER_ELEM: case OP_ARRAY_PUSH: case OP_ARRAY_SPREAD: case OP_INIT_PROP: case OP_OBJ_SPREAD: case OP_SET_PROTO:
       case OP_OBJ_REST:
@@ -438,6 +447,9 @@ struct Compiler {
     p->fkind = fn->flags & FF_ARROW ? F_ARROW : fn->flags & FF_CLASS_CTOR ? (fn->flags & FF_DERIVED ? F_CLASS_DERIVED : F_CLASS_BASE) : fn->flags & FF_METHOD ? F_METHOD : F_NORMAL;
     p->strict = fs->p->strict || (fn->flags & FF_STRICT);
     f.is_arrow = fn->flags & FF_ARROW;
+    p->is_generator = fn->flags & FF_GENERATOR;
+    p->is_async = fn->flags & FF_ASYNC;
+    if (p->is_generator && p->is_async) fail("Async generator functions are not supported", fn->line);
     int save_line = line;
     std::vector<std::u16string> save_labels;
     save_labels.swap(pending_labels);
@@ -713,6 +725,7 @@ struct Compiler {
         std::vector<std::u16string> labels;
         labels.swap(pending_labels);
         bool of = n->t == N_FOROF;
+        if (n->flags & 1) return fail("for await loops are not supported", n->line);
         Node* head = n->a;
         // `for (var x = init in obj)` is legacy syntax: the initializer runs first.
         if (head->t == N_VAR && head->k[0]->b) {
@@ -760,7 +773,7 @@ struct Compiler {
       case N_TRY: {
         int fin_h = -1, catch_h = -1;
         if (n->d) {
-          fin_h = emit(OP_TRY_PUSH);
+          fin_h = emit(OP_TRY_PUSH, 0, 1);
           push_ctl(Ctl::TRY);
           fs->ctl.back().finally = n->d;
         }
@@ -1448,6 +1461,28 @@ struct Compiler {
         break;
       }
       case N_NEWTARGET: emit(OP_PUSH_NEW_TARGET); break;
+      case N_AWAIT:
+        expr(n->a);
+        emit(OP_YIELD, 0, 2);
+        break;
+      case N_YIELD:
+        if (n->flags & 1) {
+          // yield*: each value the delegate gives is yielded as it is; what is sent in goes to the delegate's next()
+          expr(n->a);
+          emit(OP_FOR_OF_INIT);
+          emit(OP_PUSH_UNDEF);
+          int top = here();
+          int next = emit(OP_DELEGATE);
+          int y = emit(OP_YIELD, 0, 1);
+          emit(OP_JMP, top);
+          patch(next);
+          patch(y);
+        } else {
+          if (n->a) expr(n->a);
+          else emit(OP_PUSH_UNDEF);
+          emit(OP_YIELD);
+        }
+        break;
       case N_TAGGED: {
         Node* c = n->a;
         if (c->t == N_MEMBER && c->a->t == N_SUPER) {

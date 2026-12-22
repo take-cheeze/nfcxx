@@ -66,6 +66,7 @@ enum Class : std::uint8_t {
   C_MAP,
   C_SET,
   C_ITER,
+  C_GENERATOR,
   C_HOST
 };
 
@@ -141,7 +142,7 @@ enum Op : std::uint8_t {
   X(INIT_PROP) X(INIT_ELEM) X(DEFINE_MEMBER) X(OBJ_SPREAD) X(SET_PROTO) X(OBJ_REST) X(CHECK_OBJ)                             \
   X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
   X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
-  X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY)
+  X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY) X(YIELD) X(DELEGATE)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -175,6 +176,7 @@ struct FuncProto : GcObj {
   std::uint8_t fkind = F_NORMAL;
   bool strict = false;
   bool is_script = false;
+  bool is_generator = false, is_async = false;
   Str* name = nullptr;
   std::shared_ptr<std::string> filename;
 };
@@ -199,6 +201,27 @@ struct Function : Object {
 // What the caller does with a frame's result.
 enum RetKind : std::uint8_t { R_NORMAL, R_SUPER, R_DISCARD, R_FOROF };
 
+// A generator, or the activation of an async function: its frame while it is not running.
+enum GenState : std::uint8_t { G_START, G_SUSPENDED, G_RUNNING, G_DONE };
+
+struct GenObj : Object {
+  struct SavedHandler {
+    int pc, sp;  // offsets: into the code, and from the bottom of `stack`
+    bool finally;
+  };
+  Function* fn = nullptr;
+  std::vector<Value> stack;  // the callee and `this` slots, the locals, the operands
+  std::vector<SavedHandler> handlers;
+  int pc = 0;
+  Value thisv, new_target;
+  GenState state = G_START;
+  bool is_async = false;    // an async function: `await` suspends it, its completion settles `resolve` / `reject`
+  bool delegating = false;  // suspended in yield*: the delegate is the top of `stack`
+  int delegate_exit = 0;
+  Value ret;                // the value of a return() making its way out through finally blocks
+  Value resolve, reject;
+};
+
 struct Frame {
   Function* fn;
   FuncProto* code;
@@ -210,12 +233,14 @@ struct Frame {
   bool construct;  // the result is `this` unless the function returns an object
   bool entry;      // the bottom frame of a run(): returning from it returns to C
   int aux;         // R_FOROF: the loop's exit
+  GenObj* gen;     // the generator this frame is the running activation of
 };
 
 struct Handler {
   Frame* frame;
   const Ins* pc;
   Value* sp;
+  bool finally;  // a finally block's handler: it also sees a generator's return()
 };
 
 // A property key: an array index, or an atom / Symbol.
@@ -270,6 +295,9 @@ struct StateImpl {
   Symbol *sym_iterator = nullptr, *sym_asyncIterator = nullptr, *sym_hasInstance = nullptr, *sym_toPrimitive = nullptr,
          *sym_toStringTag = nullptr, *sym_species = nullptr, *sym_isConcatSpreadable = nullptr, *sym_unscopables = nullptr;
   std::vector<std::pair<Str*, Symbol*>> sym_registry;  // Symbol.for
+  Object* generator_proto = nullptr;
+  std::vector<Value> jobs;  // the promise job queue
+  std::size_t job_head = 0;
   Object* generics = nullptr;  // the prelude's array methods for receivers that are not arrays
   Str *a_length, *a_prototype, *a_constructor, *a_name, *a_message, *a_stack, *a_toString, *a_valueOf, *a_next, *a_done,
       *a_value, *a_get, *a_set, *a_enumerable, *a_configurable, *a_writable, *a_empty, *a_undefined, *a_null, *a_true,
@@ -397,6 +425,13 @@ struct StateImpl {
   // The call at the top of the stack ([fn, this, args...]): a native runs at once, a closure gets a frame.
   bool do_call(int nargs, RetKind rk, bool construct, Value new_target, int aux = 0);
   bool run();
+  // Continues a generator (MODE 0: next(V), 1: throw(V), 2: return(V)): its frame is pushed, or the result delivered.
+  bool resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux);
+  // The same on the C stack, until the frame suspends or ends: OUT is the yielded, awaited or returned value.
+  bool resume_nested(GenObj* g, int mode, Value v, Value& out);
+  bool async_step(GenObj* co, int mode, Value v);
+  void run_jobs();
+  Value iter_result(Value v, bool done);
   // ORDINARY skips a Symbol.hasInstance method (it is what the default one runs).
   bool instance_of(Value v, Value ctor, bool& out, bool ordinary = false);
 
@@ -409,6 +444,8 @@ struct StateImpl {
 // Function.prototype.call and apply: do_call recognizes them and calls their target in place.
 NRes fn_call(State& S, const CallArgs& a, void*);
 NRes fn_apply(State& S, const CallArgs& a, void*);
+// A generator's next / throw / return (data: the mode): do_call resumes the generator's frame in place.
+NRes gen_resume(State& S, const CallArgs& a, void* data);
 
 // nfcast_js_more.cpp: Reflect, the symbol registry and well-known symbols, the URI functions.
 void init_lib_more(StateImpl& I);

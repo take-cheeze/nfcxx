@@ -31,13 +31,15 @@ enum NodeType : unsigned char {
   N_SPREAD,    // ...a
   N_OPTCHAIN,  // a: a chain holding an optional link: a null link makes the whole chain undefined
   N_NEWTARGET, // new.target
+  N_YIELD,     // a: the operand or null; flags: 1 = yield*
+  N_AWAIT,     // a
   N_TAGGED,    // a: the tag; b: N_TEMPLATE (strs: the cooked strings, then the raw ones)
   // statements
   N_VAR,       // op: 'v' (var), 'l' (let), 'c' (const); k: N_DECL
   N_DECL,      // a: target; b: init
   N_FUNCDECL,  // a: N_FUNC
   N_CLASSDECL, // a: N_CLASS
-  N_RETURN, N_IF, N_FOR, N_FORIN, N_FOROF, N_WHILE, N_DOWHILE, N_BREAK, N_CONTINUE, N_THROW,
+  N_RETURN, N_IF, N_FOR, N_FORIN, N_FOROF /* flags: 1 = for await */, N_WHILE, N_DOWHILE, N_BREAK, N_CONTINUE, N_THROW,
   N_TRY,       // a: block; b: catch parameter (or null); c: catch block (or null); d: finally block (or null)
   N_SWITCH,    // a: discriminant; k: N_CASE
   N_CASE,      // a: test (null: default); k: statements
@@ -49,7 +51,7 @@ enum NodeType : unsigned char {
 enum PropKind { PK_INIT, PK_GET, PK_SET, PK_METHOD, PK_SPREAD, PK_FIELD, PK_STATIC_BLOCK };
 // PF_PRIVATE: the name (a: N_STR "#x") is a private one.
 enum { PF_COMPUTED = 1, PF_STATIC = 2, PF_SHORTHAND = 4, PF_PRIVATE = 8 };
-enum { FF_ARROW = 1, FF_METHOD = 2, FF_EXPR_BODY = 4, FF_CLASS_CTOR = 8, FF_DERIVED = 16, FF_STRICT = 32 };
+enum { FF_ARROW = 1, FF_METHOD = 2, FF_EXPR_BODY = 4, FF_CLASS_CTOR = 8, FF_DERIVED = 16, FF_STRICT = 32, FF_GENERATOR = 64, FF_ASYNC = 128 };
 
 // Binary and unary operators are numbered by this enum (Node::op).
 enum Tok : int {

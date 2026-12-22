@@ -180,7 +180,9 @@ void StateImpl::materialize(Function* f) {
   f->materialized = true;
   add_prop(f, a_length, Value::number(f->length), P_CONFIG);
   add_prop(f, a_name, sv(f->name ? f->name : a_empty), P_CONFIG);
-  if (f->fkind == F_NORMAL) {
+  if (f->code && f->code->is_generator) {
+    add_prop(f, a_prototype, ov(new_object(generator_proto)), P_WRITABLE);  // what its generators inherit from
+  } else if (f->fkind == F_NORMAL && !(f->code && f->code->is_async)) {
     Object* proto = new_object();
     add_prop(proto, a_constructor, ov(f), P_WRITABLE | P_CONFIG);
     add_prop(f, a_prototype, ov(proto), P_WRITABLE);
@@ -227,6 +229,7 @@ void StateImpl::free_obj(GcObj* o) {
         case C_MAP:
         case C_SET: delete static_cast<MapObj*>(b); break;
         case C_ITER: delete static_cast<IterObj*>(b); break;
+        case C_GENERATOR: delete static_cast<GenObj*>(b); break;
         case C_HOST: {
           HostObj* h = static_cast<HostObj*>(b);
           if (h->hcls) h->hcls->finalize(h->data);
@@ -257,9 +260,12 @@ void StateImpl::collect() {
     mark_obj(f->code);
     mark_value(f->thisv);
     mark_value(f->new_target);
+    mark_obj(f->gen);
   }
   if (has_exc) mark_value(exc);
   for (Value& v : pins) mark_value(v);
+  for (Value& v : jobs) mark_value(v);
+  mark_obj(generator_proto);
   while (!mark_stack.empty()) {
     GcObj* o = mark_stack.back();
     mark_stack.pop_back();
@@ -316,6 +322,17 @@ void StateImpl::collect() {
             IterObj* it = static_cast<IterObj*>(b);
             mark_value(it->target);
             for (Value& v : it->keys) mark_value(v);
+            break;
+          }
+          case C_GENERATOR: {
+            GenObj* g = static_cast<GenObj*>(b);
+            mark_obj(g->fn);
+            for (Value& v : g->stack) mark_value(v);
+            mark_value(g->thisv);
+            mark_value(g->new_target);
+            mark_value(g->ret);
+            mark_value(g->resolve);
+            mark_value(g->reject);
             break;
           }
           case C_HOST: {

@@ -410,6 +410,7 @@ struct Parser {
   std::size_t p = 0;
   int depth = 0;
   bool no_in = false;  // inside a for statement's head: `in` is not an operator
+  int ctx = 0;         // FF_GENERATOR: `yield` is an operator here; FF_ASYNC: `await` is
 
   Parser(Ast& a, std::vector<Token> t) : ast(a), toks(std::move(t)) {}
 
@@ -550,8 +551,11 @@ struct Parser {
         return n;
       }
       if (w == "async" && peek().t == TK_ID && peek().text == "function" && !peek().nl) {
-        fail("async functions are not supported");
-        return mk(N_EMPTY);
+        Node* n = mk(N_FUNCDECL, line);
+        next();
+        next();
+        n->a = function(FF_ASYNC, true);
+        return n;
       }
       if (w == "class") {
         Node* n = mk(N_CLASSDECL, line);
@@ -703,6 +707,7 @@ struct Parser {
   Node* for_() {
     int line = tok().line;
     next();
+    bool await = (ctx & FF_ASYNC) && eat_kw("await");
     expect("(");
     Node* init = nullptr;
     bool save = no_in;
@@ -716,6 +721,7 @@ struct Parser {
     no_in = save;
     if (init && (is_kw("of") || is_kw("in"))) {
       Node* n = mk(is_kw("of") ? N_FOROF : N_FORIN, line);
+      n->flags = await && is_kw("of");
       next();
       if (init->t == N_VAR && (init->k.size() != 1 || (init->k[0]->b && n->t == N_FOROF))) fail("Invalid left-hand side in for-loop");
       n->a = init;
@@ -762,23 +768,37 @@ struct Parser {
   Node* function(int flags, bool need_name) {
     Node* fn = mk(N_FUNC);
     fn->flags = flags;
-    if (is("*")) {
-      fail("Generator functions are not supported");
-      return fn;
-    }
+    if (eat("*")) fn->flags |= FF_GENERATOR;
     if (tok().t == TK_ID && !is("(")) fn->s = utf8_to_utf16(binding_name());
     else if (need_name) unexpected();
+    int save = ctx;
+    ctx = fn->flags & (FF_GENERATOR | FF_ASYNC);
     params(fn);
     body(fn);
+    ctx = save;
     return fn;
   }
 
   Node* method(int flags) {
     Node* fn = mk(N_FUNC);
     fn->flags = flags | FF_METHOD;
+    int save = ctx;
+    ctx = fn->flags & (FF_GENERATOR | FF_ASYNC);
     params(fn);
     body(fn);
+    ctx = save;
     return fn;
+  }
+
+  // The `async` and `*` before a method's name: FF_ASYNC and FF_GENERATOR.
+  int method_prefix() {
+    int flags = 0;
+    if (modifier("async") && !peek().nl) {
+      next();
+      flags |= FF_ASYNC;
+    }
+    if (eat("*")) flags |= FF_GENERATOR;
+    return flags;
   }
 
   // A property name of an object literal or class member into PROP (a: key; PF_COMPUTED).
@@ -838,12 +858,10 @@ struct Parser {
         c->k.push_back(m);
         continue;
       }
-      if (modifier("async") || is("*")) {
-        fail("async and generator class members are not supported");
-        break;
-      }
+      int prefix = method_prefix();
       m->op = PK_METHOD;
-      if (modifier("get")) m->op = PK_GET, next();
+      if (prefix) {
+      } else if (modifier("get")) m->op = PK_GET, next();
       else if (modifier("set")) m->op = PK_SET, next();
       if (tok().t == TK_ID && tok().text[0] == '#') {
         if (tok().text == "#constructor") fail("Classes may not have a private field named '#constructor'");
@@ -851,7 +869,7 @@ struct Parser {
       }
       prop_name(m);
       if (!is("(")) {
-        if (m->op != PK_METHOD) {
+        if (m->op != PK_METHOD || prefix) {
           unexpected();
           break;
         }
@@ -868,7 +886,8 @@ struct Parser {
         continue;
       }
       bool is_ctor = m->op == PK_METHOD && !(m->flags & (PF_STATIC | PF_COMPUTED)) && m->a->s == u"constructor";
-      m->b = method(FF_STRICT | (is_ctor ? FF_CLASS_CTOR | (c->a ? FF_DERIVED : 0) : 0));
+      if (is_ctor && prefix) fail("Class constructor may not be a generator or an async method");
+      m->b = method(FF_STRICT | prefix | (is_ctor ? FF_CLASS_CTOR | (c->a ? FF_DERIVED : 0) : 0));
       if (is_ctor) {
         m->b->flags &= ~FF_METHOD;
         m->b->flags |= FF_CLASS_CTOR;
@@ -932,6 +951,8 @@ struct Parser {
   Node* arrow(Node* fn) {
     expect("=>");
     fn->flags |= FF_ARROW;
+    int save_ctx = ctx;
+    ctx = fn->flags & FF_ASYNC;
     if (is("{")) {
       body(fn);
     } else {
@@ -940,6 +961,7 @@ struct Parser {
       no_in = save;
       fn->flags |= FF_EXPR_BODY;
     }
+    ctx = save_ctx;
     return fn;
   }
 
@@ -966,6 +988,43 @@ struct Parser {
         next();
         return arrow(fn);
       }
+    }
+    if (is_kw("async") && !peek().nl) {
+      if (peek().t == TK_ID && !reserved(peek().text) && peek_is("=>", 2) && !peek(2).nl) {
+        next();
+        Node* fn = mk(N_FUNC);
+        fn->flags = FF_ASYNC;
+        Node* pm = mk(N_PARAM);
+        pm->a = ident(tok().text, tok().line);
+        fn->k.push_back(pm);
+        next();
+        return arrow(fn);
+      }
+      if (peek_is("(")) {
+        p++;
+        bool ahead = arrow_ahead();
+        p--;
+        if (ahead) {
+          next();
+          Node* fn = mk(N_FUNC);
+          fn->flags = FF_ASYNC;
+          int save = ctx;
+          ctx = FF_ASYNC;
+          params(fn);
+          ctx = save;
+          return arrow(fn);
+        }
+      }
+    }
+    if ((ctx & FF_GENERATOR) && is_kw("yield")) {
+      Node* n = mk(N_YIELD);
+      next();
+      bool operand = !tok().nl && !eof() && !is(")") && !is("]") && !is("}") && !is(",") && !is(";") && !is(":") && !is_kw("in") && !is_kw("of");
+      if (operand) {
+        if (eat("*")) n->flags = 1;
+        n->a = assign();
+      }
+      return n;
     }
     if (is("(") && arrow_ahead()) {
       Node* fn = mk(N_FUNC);
@@ -1069,6 +1128,12 @@ struct Parser {
     if (op) {
       Node* n = mk(N_UNARY);
       n->op = op;
+      next();
+      n->a = unary();
+      return n;
+    }
+    if ((ctx & FF_ASYNC) && is_kw("await")) {
+      Node* n = mk(N_AWAIT);
       next();
       n->a = unary();
       return n;
@@ -1277,9 +1342,10 @@ struct Parser {
           return function(0, false);
         }
         if (w == "class") return class_(false);
-        if (w == "async" && peek().t == TK_ID && peek().text == "function" && !peek().nl) {
-          fail("async functions are not supported");
-          return mk(N_EMPTY);
+        if (w == "async" && !t.escaped && peek().t == TK_ID && peek().text == "function" && !peek().nl) {
+          next();
+          next();
+          return function(FF_ASYNC, false);
         }
         if (reserved(w) && !t.escaped) {
           unexpected();
@@ -1341,9 +1407,10 @@ struct Parser {
             if (eat("...")) {
               pr->op = PK_SPREAD;
               pr->b = assign();
-            } else if (modifier("async") || is("*")) {
-              fail("async and generator methods are not supported");
-              break;
+            } else if (int prefix = method_prefix()) {
+              pr->op = PK_METHOD;
+              prop_name(pr);
+              pr->b = method(prefix);
             } else if (modifier("get") || modifier("set")) {
               pr->op = is_kw("get") ? PK_GET : PK_SET;
               next();

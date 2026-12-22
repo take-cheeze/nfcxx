@@ -24,6 +24,7 @@ static bool stack_overflow(StateImpl& I) { return I.throw_error("RangeError", "M
 
 bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out) {
   ensure_stack();
+  has_exc = false;
   if (!is_callable(fn)) return throw_type("%s is not a function", inspect(fn, 1).c_str());
   if (sp + n + 10 > stack_end) return stack_overflow(*this);
   Value* save = sp;
@@ -31,7 +32,7 @@ bool StateImpl::call(Value fn, Value thisv, const Value* args, int n, Value& out
   *sp++ = thisv;
   for (int i = 0; i < n; i++) *sp++ = args[i];
   Frame* before = fp;
-  if (!do_call(n, R_NORMAL, false, Value())) {
+  if (!do_call(n, R_NORMAL, false, Value()) && fp == before) {
     sp = save;
     return false;
   }
@@ -151,6 +152,13 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
     }
     return do_call(nargs, rk, false, Value(), aux);
   }
+  if (fn->fkind == F_NATIVE && fn->native == gen_resume && !construct) {
+    Value self = argv[-1], v = nargs > 0 ? argv[0] : Value();
+    if (self.t != T_OBJ || as_obj(self)->cls != C_GENERATOR || static_cast<GenObj*>(as_obj(self))->is_async)
+      return throw_type("%s method called on incompatible receiver %s", utf16_to_utf8(fn->name->s).c_str(), inspect(self, 1).c_str());
+    sp = argv - 2;
+    return resume_gen(static_cast<GenObj*>(as_obj(self)), static_cast<int>(reinterpret_cast<std::intptr_t>(fn->data)), v, rk, aux);
+  }
   if (fn->fkind == F_NATIVE) {
     if (construct && !fn->ctor) return throw_type("%s is not a constructor", fn->name && !fn->name->s.empty() ? utf16_to_utf8(fn->name->s).c_str() : "function");
     CallArgs a;
@@ -170,7 +178,7 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   FuncProto* p = fn->code;
   std::uint8_t kind = fn->fkind;
   if (construct) {
-    if (kind == F_ARROW || kind == F_METHOD) return throw_type("%s is not a constructor", inspect(ov(fn), 1).c_str());
+    if (kind == F_ARROW || kind == F_METHOD || p->is_generator || p->is_async) return throw_type("%s is not a constructor", inspect(ov(fn), 1).c_str());
   } else if (kind == F_CLASS_BASE || kind == F_CLASS_DERIVED) {
     return throw_type("Class constructor %s cannot be invoked without 'new'", fn->name ? utf16_to_utf8(fn->name->s).c_str() : "");
   }
@@ -234,8 +242,186 @@ bool StateImpl::do_call(int nargs, RetKind rk, bool construct, Value new_target,
   f->construct = construct;
   f->entry = false;
   f->aux = aux;
+  f->gen = nullptr;
+  if (p->is_generator || p->is_async) {
+    // The activation is not run now: it becomes a generator (or an async function's coroutine) holding the frame.
+    GenObj* g = new GenObj;
+    g->cls = C_GENERATOR;
+    g->proto = generator_proto;
+    link(g, G_OBJ);
+    g->fn = fn;
+    g->thisv = thisv;
+    g->new_target = f->new_target;
+    g->stack.assign(argv - 2, sp);
+    g->pc = 0;
+    fp--;
+    sp = argv - 2;
+    if (!p->is_async) {
+      Value pv = get_data(fn, a_prototype);
+      if (pv.t == T_OBJ) g->proto = as_obj(pv);
+      return deliver(*this, ov(g), rk, aux);
+    }
+    // An async function: it runs now, up to its first await; the caller gets the promise of its result.
+    g->is_async = true;
+    *sp++ = ov(g);  // rooted while JavaScript runs below
+    Value cap, promise;
+    bool ok = call(get_data(generics, intern_ascii("promiseCap")), Value(), nullptr, 0, cap);
+    if (ok) {
+      Array* c = static_cast<Array*>(as_obj(cap));
+      promise = c->elems[0];
+      g->resolve = c->elems[1];
+      g->reject = c->elems[2];
+      *sp++ = promise;
+      ok = async_step(g, 0, Value());
+      sp--;
+    }
+    sp--;
+    return ok && deliver(*this, promise, rk, aux);
+  }
   return true;
 }
+
+Value StateImpl::iter_result(Value v, bool done) {
+  Object* r = new_object();
+  add_prop(r, a_value, v, P_ALL);
+  add_prop(r, a_done, Value::boolean(done), P_ALL);
+  return ov(r);
+}
+
+bool StateImpl::resume_gen(GenObj* g, int mode, Value v, RetKind rk, int aux) {
+  if (g->state == G_RUNNING) return throw_type("Generator is already running");
+  if (g->state == G_SUSPENDED && g->delegating && mode != 0) {
+    // Suspended in yield*: throw() and return() go to the delegate first.
+    Value it = g->stack.back(), m;
+    if (it.t == T_OBJ && as_obj(it)->cls != C_ITER) {
+      if (!get(it, intern_ascii(mode == 1 ? "throw" : "return"), m)) return false;
+      if (is_callable(m)) {
+        g->state = G_RUNNING;
+        Value r, d, x;
+        bool ok = call(m, it, &v, 1, r);
+        g->state = G_SUSPENDED;
+        if (!ok) {
+          g->delegating = false;
+          Value e = exc;
+          has_exc = false;
+          return resume_gen(g, 1, e, rk, aux);
+        }
+        if (r.t != T_OBJ) return throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
+        if (!get(r, a_done, d) || !get(r, a_value, x)) return false;
+        if (!truthy(d)) return deliver(*this, g->is_async ? x : iter_result(x, false), rk, aux);
+        g->delegating = false;
+        if (mode == 2) return resume_gen(g, 2, x, rk, aux);
+        g->stack.pop_back();  // the delegate is done: the yield* expression is its value
+        g->pc = g->delegate_exit;
+        return resume_gen(g, 0, x, rk, aux);
+      }
+      if (mode == 1) {
+        // No throw method: the delegate is closed and the protocol violation reported.
+        Value ret;
+        if (!get(it, intern_ascii("return"), ret)) return false;
+        Value ignored;
+        if (is_callable(ret) && !call(ret, it, nullptr, 0, ignored)) return false;
+        g->delegating = false;
+        throw_type("The iterator does not provide a 'throw' method");
+        Value e = exc;
+        has_exc = false;
+        return resume_gen(g, 1, e, rk, aux);
+      }
+    }
+    g->delegating = false;
+  }
+  if (g->state == G_DONE || (g->state == G_START && mode != 0)) {
+    g->state = G_DONE;
+    g->stack.clear();
+    if (mode == 1) return throw_value(v);
+    return deliver(*this, g->is_async ? v : iter_result(mode == 2 ? v : Value(), true), rk, aux);
+  }
+  FuncProto* p = g->fn->code;
+  if (fp + 1 >= frames_end || fp - frames >= S.max_depth || sp + g->stack.size() + p->max_stack + 12 > stack_end) return throw_error("RangeError", "Maximum call stack size exceeded");
+  Value* bottom = sp;
+  for (Value& x : g->stack) *sp++ = x;
+  bool started = g->state == G_SUSPENDED;
+  Frame* f = ++fp;
+  f->fn = g->fn;
+  f->code = p;
+  f->pc = p->code.data() + g->pc;
+  f->base = bottom + 2;
+  f->thisv = g->thisv;
+  f->new_target = g->new_target;
+  f->rk = rk;
+  f->construct = false;
+  f->entry = false;
+  f->aux = aux;
+  f->gen = g;
+  for (auto& h : g->handlers) handlers.push_back(Handler{f, p->code.data() + h.pc, bottom + h.sp, h.finally});
+  g->handlers.clear();
+  g->stack.clear();
+  g->state = G_RUNNING;
+  g->delegating = false;
+  if (!started) return true;
+  if (mode == 0) {
+    *sp++ = v;
+    return true;
+  }
+  if (mode == 1) return throw_value(v);
+  g->ret = v;
+  return throw_value(Value::uninit());  // the frame's finally blocks run, then it returns g->ret (do_throw)
+}
+
+bool StateImpl::resume_nested(GenObj* g, int mode, Value v, Value& out) {
+  ensure_stack();
+  if (run_depth > 180) return throw_error("RangeError", "Maximum call stack size exceeded");
+  Value* save = sp;
+  Frame* before = fp;
+  bool ok = resume_gen(g, mode, v, R_NORMAL, 0);
+  if (fp != before) {
+    fp->entry = true;
+    ok = run();
+  }
+  if (ok) out = sp[-1];
+  sp = save;
+  return ok;
+}
+
+static NRes async_continue(State& S, const CallArgs& a, void* data) {
+  // `this` is the coroutine (the function is bound to it); data: 0 the awaited promise was fulfilled, 1 rejected
+  GenObj* co = static_cast<GenObj*>(as_obj(a.this_val));
+  if (!S.I->async_step(co, data ? 1 : 0, a[0])) return NRes::err();
+  return NRes::ret();
+}
+
+bool StateImpl::async_step(GenObj* co, int mode, Value v) {
+  Value out, ignored;
+  if (!resume_nested(co, mode, v, out)) {
+    Value e = exc;
+    has_exc = false;
+    return call(co->reject, Value(), &e, 1, ignored);
+  }
+  if (co->state == G_DONE) return call(co->resolve, Value(), &out, 1, ignored);
+  // Awaiting OUT: the coroutine goes on when it settles.
+  Value args[3] = {out, Value(), Value()};
+  for (int i = 0; i < 2; i++) {
+    Function* b = new_function(F_BOUND);
+    b->target = new_native("", async_continue, 1, reinterpret_cast<void*>(static_cast<std::intptr_t>(i)));
+    b->bound_this = ov(co);
+    args[1 + i] = ov(b);
+  }
+  return call(get_data(generics, intern_ascii("awaitValue")), Value(), args, 3, ignored);
+}
+
+void StateImpl::run_jobs() {
+  while (job_head < jobs.size()) {
+    Value fn = jobs[job_head++], ignored;
+    if (!call(fn, Value(), nullptr, 0, ignored)) {
+      Result r = error_result();
+      S.err("Uncaught (in a promise job) " + r.exc_type + (r.exc_type.empty() ? "" : ": ") + r.message + "\n");
+    }
+  }
+  jobs.clear();
+  job_head = 0;
+}
+
+NRes gen_resume(State& S, const CallArgs& a, void*) { return S.error("TypeError", "A generator method was called in a way nfcast-js does not support"); }
 
 bool StateImpl::instance_of(Value v, Value ctor, bool& out, bool ordinary) {
   if (!ordinary && ctor.t == T_OBJ) {
@@ -387,14 +573,20 @@ bool StateImpl::run() {
   Value* base;
   FuncProto* code;
   Value rv;
+  Ins in;
+  bool raise = has_exc;  // entered with an exception to raise in the top frame (a generator's throw() or return())
 reload:
   f = fp;
   pc = f->pc;
   base = f->base;
   code = f->code;
   for (;;) {
+    if (raise) {
+      raise = false;
+      goto do_throw;
+    }
     if ((gc_pending || S.gc_stress) && run_depth == 1) collect();
-    const Ins in = *pc++;
+    in = *pc++;
     f->pc = pc;
     switch (in.op) {
       case OP_PUSH_CONST: *sp++ = code->consts[in.a]; break;
@@ -972,6 +1164,10 @@ reload:
         RetKind rk = f->rk;
         int aux = f->aux;
         bool was_entry = f->entry;
+        if (f->gen) {
+          f->gen->state = G_DONE;
+          if (!f->gen->is_async) rv = iter_result(rv, true);
+        }
         sp = f->base - 2;
         fp--;
         if (was_entry) {
@@ -981,6 +1177,61 @@ reload:
         }
         CHECK(deliver(*this, rv, rk, aux));
         goto reload;
+      }
+      case OP_YIELD: {
+        // b: 1 inside yield* (a: where the expression ends), 2 an await
+        GenObj* g = f->gen;
+        Value v = *--sp;
+        g->pc = static_cast<int>(pc - code->code.data());
+        g->stack.assign(f->base - 2, sp);
+        std::size_t first = handlers.size();
+        while (first > 0 && handlers[first - 1].frame == f) first--;
+        for (std::size_t i = first; i < handlers.size(); i++)
+          g->handlers.push_back(GenObj::SavedHandler{static_cast<int>(handlers[i].pc - code->code.data()), static_cast<int>(handlers[i].sp - (f->base - 2)), handlers[i].finally});
+        handlers.resize(first);
+        g->state = G_SUSPENDED;
+        g->delegating = in.b & 1;
+        g->delegate_exit = in.a;
+        RetKind rk = f->rk;
+        int aux = f->aux;
+        bool was_entry = f->entry;
+        sp = f->base - 2;
+        fp--;
+        if (!g->is_async) v = iter_result(v, false);
+        if (was_entry) {
+          *sp++ = v;
+          run_depth--;
+          return true;
+        }
+        CHECK(deliver(*this, v, rk, aux));
+        goto reload;
+      }
+      case OP_DELEGATE: {
+        // [delegate, value to send]: its next result's value is left to yield, or the expression ends with it
+        Value it = sp[-2], x;
+        bool done;
+        if (as_obj(it)->cls == C_ITER) {
+          iter_step(static_cast<IterObj*>(as_obj(it)), x, done);
+        } else {
+          Value next, r, d;
+          CHECK(get(it, a_next, next));
+          CHECK(call(next, it, sp - 1, 1, r));
+          if (r.t != T_OBJ) {
+            throw_type("Iterator result %s is not an object", inspect(r, 1).c_str());
+            goto do_throw;
+          }
+          CHECK(get(r, a_done, d));
+          done = truthy(d);
+          CHECK(get(r, a_value, x));
+        }
+        if (done) {
+          sp[-2] = x;
+          sp--;
+          pc = code->code.data() + in.a;
+        } else {
+          sp[-1] = x;
+        }
+        break;
       }
       case OP_THROW:
         exc = *--sp;
@@ -1320,7 +1571,7 @@ reload:
       }
 
       // ---- exceptions and iteration ----
-      case OP_TRY_PUSH: handlers.push_back(Handler{f, code->code.data() + in.a, sp}); break;
+      case OP_TRY_PUSH: handlers.push_back(Handler{f, code->code.data() + in.a, sp, in.b != 0}); break;
       case OP_TRY_POP: handlers.pop_back(); break;
       case OP_FOR_IN_INIT: {
         IterObj* it = new_iter(IT_KEYS, IW_KEYS, Value());
@@ -1416,10 +1667,30 @@ reload:
     continue;
 
   do_throw:
+    if (exc.is_uninit()) {
+      // A generator's return(): only the finally blocks of its own frame see it; then the frame returns the value.
+      while (!handlers.empty() && handlers.back().frame == fp) {
+        Handler h = handlers.back();
+        handlers.pop_back();
+        if (!h.finally) continue;
+        sp = h.sp;
+        *sp++ = exc;
+        has_exc = false;
+        fp->pc = h.pc;
+        goto reload;
+      }
+      has_exc = false;
+      exc = Value();
+      f = fp;
+      rv = f->gen->ret;
+      goto do_return;
+    }
     while (!handlers.empty() && handlers.back().frame >= entry) {
       Handler h = handlers.back();
       handlers.pop_back();
       if (h.frame > fp) continue;
+      for (Frame* q = fp; q > h.frame; q--)
+        if (q->gen) q->gen->state = G_DONE;
       fp = h.frame;
       sp = h.sp;
       *sp++ = exc;
@@ -1427,6 +1698,8 @@ reload:
       fp->pc = h.pc;
       goto reload;
     }
+    for (Frame* q = fp; q >= entry; q--)
+      if (q->gen) q->gen->state = G_DONE;
     sp = entry->base - 2;
     fp = entry - 1;
     run_depth--;
@@ -1465,6 +1738,12 @@ Result State::exec(std::string_view src, std::string_view filename) {
   Function* fn = I->new_closure(p);
   Result r;
   if (!I->call(ov(fn), ov(I->global), nullptr, 0, r.value)) return I->error_result();
+  if (!I->run_depth && I->job_head < I->jobs.size()) {
+    int pin = this->pin(r.value);
+    I->run_jobs();
+    r.value = pinned(pin);
+    unpin(pin);
+  }
   return r;
 }
 
@@ -1472,7 +1751,17 @@ Result State::call(Value fn, Value this_val, const std::vector<Value>& args) {
   I->has_exc = false;
   Result r;
   if (!I->call(fn, this_val, args.data(), static_cast<int>(args.size()), r.value)) return I->error_result();
+  if (!I->run_depth && I->job_head < I->jobs.size()) {
+    int pin = this->pin(r.value);
+    I->run_jobs();
+    r.value = pinned(pin);
+    unpin(pin);
+  }
   return r;
+}
+
+void State::run_jobs() {
+  if (!I->run_depth) I->run_jobs();
 }
 
 Result State::construct(Value fn, const std::vector<Value>& args) {

@@ -137,6 +137,8 @@ struct State {
   Result exec(std::string_view src, std::string_view filename = "<script>");
   Result call(Value fn, Value this_val, const std::vector<Value>& args);
   Result construct(Value fn, const std::vector<Value>& args);
+  // Runs the promise jobs that are queued (exec and call do it before they return).
+  void run_jobs();
   // A full collection.
   void collect();
 

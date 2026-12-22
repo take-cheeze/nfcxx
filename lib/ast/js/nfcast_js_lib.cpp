@@ -943,6 +943,12 @@ FN(symbol_ctor) {
   return NRes::ret(mk(T_SYM, I.new_symbol(d)));
 }
 
+// The prelude's `enqueue(function)`: a promise job.
+FN(prelude_enqueue) {
+  S.I->jobs.push_back(a[0]);
+  return NRes::ret();
+}
+
 // The prelude's `def(object, name, function)`: a writable, configurable, non-enumerable method.
 FN(prelude_def) {
   StateImpl& I = *S.I;
@@ -957,7 +963,7 @@ FN(prelude_def) {
 }
 
 // Built-ins that call back into JavaScript are written in JavaScript: their callbacks are ordinary frames, not nested runs.
-static const char kPrelude[] = R"JS((function (def, G) {
+static const char kPrelude[] = R"JS((function (def, G, enqueue) {
   'use strict';
   var AP = Array.prototype;
   function toObj(x) { if (x === undefined || x === null) throw new TypeError('Array.prototype method called on null or undefined'); return Object(x); }
@@ -1252,6 +1258,163 @@ static const char kPrelude[] = R"JS((function (def, G) {
   }
   def(AggregateError.prototype, 'name', 'AggregateError');
   def(globalThis, 'AggregateError', AggregateError);
+  function isObj(x) { return (typeof x === 'object' && x !== null) || typeof x === 'function'; }
+  function species(o, D) {
+    var C = o.constructor;
+    if (C === undefined) return D;
+    if (!isObj(C)) throw new TypeError('The constructor property is not an object');
+    var S = C[Symbol.species];
+    return S === undefined || S === null ? D : S;
+  }
+  class Promise {
+    #state = 0;  // 0 pending, 1 fulfilled, 2 rejected
+    #value = undefined;
+    #reactions = [];
+    constructor(executor) {
+      if (typeof executor !== 'function') throw new TypeError('Promise resolver ' + String(executor) + ' is not a function');
+      var fns = Promise.#resolvers(this);
+      try { executor(fns[0], fns[1]); } catch (e) { fns[1](e); }
+    }
+    static #resolvers(p) {
+      var done = false;
+      return [function (v) { if (done) return; done = true; Promise.#resolve(p, v); },
+              function (r) { if (done) return; done = true; Promise.#settle(p, 2, r); }];
+    }
+    static #resolve(p, v) {
+      if (v === p) return Promise.#settle(p, 2, new TypeError('Chaining cycle detected for promise'));
+      if (!isObj(v)) return Promise.#settle(p, 1, v);
+      var then;
+      try { then = v.then; } catch (e) { return Promise.#settle(p, 2, e); }
+      if (typeof then !== 'function') return Promise.#settle(p, 1, v);
+      enqueue(function () {
+        var fns = Promise.#resolvers(p);
+        try { then.call(v, fns[0], fns[1]); } catch (e) { fns[1](e); }
+      });
+    }
+    static #settle(p, state, value) {
+      var rs = p.#reactions;
+      p.#state = state;
+      p.#value = value;
+      p.#reactions = undefined;
+      for (var i = 0; i < rs.length; i++) Promise.#schedule(rs[i], state, value);
+    }
+    static #schedule(r, state, value) {
+      enqueue(function () {
+        var h = state === 1 ? r.onF : r.onR, res;
+        if (typeof h !== 'function') {
+          if (r.cap) (state === 1 ? r.cap.resolve : r.cap.reject)(value);
+          return;
+        }
+        try { res = h(value); } catch (e) { if (r.cap) r.cap.reject(e); return; }
+        if (r.cap) r.cap.resolve(res);
+      });
+    }
+    static #cap(C) {
+      if (typeof C !== 'function') throw new TypeError(String(C) + ' is not a constructor');
+      var cap = { promise: undefined, resolve: undefined, reject: undefined };
+      cap.promise = new C(function (res, rej) {
+        if (cap.resolve !== undefined || cap.reject !== undefined) throw new TypeError('Promise executor has already been invoked with non-undefined arguments');
+        cap.resolve = res;
+        cap.reject = rej;
+      });
+      if (typeof cap.resolve !== 'function' || typeof cap.reject !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
+      return cap;
+    }
+    static #react(p, r) {
+      if (p.#state === 0) p.#reactions.push(r);
+      else Promise.#schedule(r, p.#state, p.#value);
+    }
+    then(onF, onR) {
+      if (!isObj(this) || !(#state in this)) throw new TypeError('Method Promise.prototype.then called on incompatible receiver ' + String(this));
+      var r = { cap: Promise.#cap(species(this, Promise)), onF: onF, onR: onR };
+      Promise.#react(this, r);
+      return r.cap.promise;
+    }
+    catch(onR) { return this.then(undefined, onR); }
+    finally(f) {
+      if (!isObj(this)) throw new TypeError('Promise.prototype.finally called on a non-object');
+      var C = species(this, Promise);
+      if (typeof f !== 'function') return this.then(f, f);
+      return this.then(function (v) { return C.resolve(f()).then(function () { return v; }); },
+                       function (e) { return C.resolve(f()).then(function () { throw e; }); });
+    }
+    static resolve(v) {
+      if (!isObj(this)) throw new TypeError('PromiseResolve called on non-object');
+      if (isObj(v) && #state in v && v.constructor === this) return v;
+      var cap = Promise.#cap(this);
+      cap.resolve(v);
+      return cap.promise;
+    }
+    static reject(r) {
+      var cap = Promise.#cap(this);
+      cap.reject(r);
+      return cap.promise;
+    }
+    static withResolvers() {
+      var cap = Promise.#cap(this);
+      return { promise: cap.promise, resolve: cap.resolve, reject: cap.reject };
+    }
+    static try(f, ...args) {
+      if (!isObj(this)) throw new TypeError('Promise.try called on non-object');
+      var cap = Promise.#cap(this);
+      try { cap.resolve(f(...args)); } catch (e) { cap.reject(e); }
+      return cap.promise;
+    }
+    // all (0), allSettled (1), any (2), race (3)
+    static #combine(C, iterable, mode) {
+      var cap = Promise.#cap(C);
+      try {
+        var resolve = C.resolve;
+        if (typeof resolve !== 'function') throw new TypeError('Promise resolve or reject function is not callable');
+        var values = [], remaining = 1, index = 0;
+        var finish = function () {
+          if (mode === 2) { var err = new AggregateError([], 'All promises were rejected'); def(err, 'errors', values); cap.reject(err); }
+          else cap.resolve(values);
+        };
+        for (var item of iterable) {
+          var next = resolve.call(C, item);
+          if (mode === 3) { next.then(cap.resolve, cap.reject); continue; }
+          (function (i) {
+            var called = false;
+            values.push(undefined);
+            remaining++;
+            var slot = function (wrap) {
+              return function (v) {
+                if (called) return;
+                called = true;
+                values[i] = wrap ? wrap(v) : v;
+                if (--remaining === 0) finish();
+              };
+            };
+            if (mode === 0) next.then(slot(), cap.reject);
+            else if (mode === 1) next.then(slot(function (v) { return { status: 'fulfilled', value: v }; }), slot(function (e) { return { status: 'rejected', reason: e }; }));
+            else next.then(cap.resolve, slot());
+          })(index++);
+        }
+        if (mode !== 3 && --remaining === 0) finish();
+      } catch (e) { cap.reject(e); }
+      return cap.promise;
+    }
+    static all(iterable) { return Promise.#combine(this, iterable, 0); }
+    static allSettled(iterable) { return Promise.#combine(this, iterable, 1); }
+    static any(iterable) { return Promise.#combine(this, iterable, 2); }
+    static race(iterable) { return Promise.#combine(this, iterable, 3); }
+    static get [Symbol.species]() { return this; }
+    static {
+      G.promiseCap = function () {
+        var res, rej, p = new Promise(function (a, b) { res = a; rej = b; });
+        return [p, res, rej];
+      };
+      // What `await v` does: V as a promise, with the two continuations as its reactions (no derived promise).
+      G.awaitValue = function (v, onF, onR) {
+        var p = isObj(v) && #state in v && v.constructor === Promise ? v : new Promise(function (res) { res(v); });
+        Promise.#react(p, { cap: undefined, onF: onF, onR: onR });
+      };
+    }
+  }
+  Object.defineProperty(Promise.prototype, Symbol.toStringTag, { value: 'Promise', configurable: true });
+  def(globalThis, 'Promise', Promise);
+  def(globalThis, 'queueMicrotask', function queueMicrotask(f) { callable(f); enqueue(f); });
   def(Object, 'fromEntries', function fromEntries(entries) {
     var o = {};
     for (var e of entries) o[e[0]] = e[1];
@@ -1446,8 +1609,13 @@ void StateImpl::init_lib() {
   init_lib_more(*this);
   generics = new_object(nullptr);
   Value installer, ignored;
-  Value prelude_args[2] = {ov(new_native("def", prelude_def, 3)), ov(generics)};
-  if (!run_source(*this, kPrelude, "<prelude>", installer) || !call(installer, Value(), prelude_args, 2, ignored)) {
+  generator_proto = new_object(iter_proto);
+  def(generator_proto, "next", gen_resume, 1, num(0));
+  def(generator_proto, "throw", gen_resume, 1, num(1));
+  def(generator_proto, "return", gen_resume, 1, num(2));
+  add_prop(generator_proto, sym_toStringTag, sv(intern_ascii("Generator")), P_CONFIG);
+  Value prelude_args[3] = {ov(new_native("def", prelude_def, 3)), ov(generics), ov(new_native("enqueue", prelude_enqueue, 1))};
+  if (!run_source(*this, kPrelude, "<prelude>", installer) || !call(installer, Value(), prelude_args, 3, ignored)) {
     Result r = error_result();
     fprintf(stderr, "nfcast-js: the prelude failed: %s: %s\n%s\n", r.exc_type.c_str(), r.message.c_str(), r.stack.c_str());
     abort();
