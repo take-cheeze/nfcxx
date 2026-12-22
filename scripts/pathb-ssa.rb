@@ -27,12 +27,12 @@ Blk = Struct.new(:instrs, :term, :loc, :eh, :reached)  # loc: the (loc FILE LINE
 # eh (zero-cost exception tables, docs/notes/pathb-zero-cost-eh.md): the landing pad its calls unwind to (N of (eh-state N), 0
 # none), or :term (a landing pad's own code: a throw calls std::terminate). reached: some reached block jumps to it.
 Phi = Struct.new(:var, :name, :type, :inc)
-Unsupported = Class.new(StandardError)
+class Unsupported < StandardError; end
 # A run that takes more steps than its budget (Machine#initialize). An Unsupported, so a caller that does not budget
 # a run sees the same outcome as for any other run it cannot model.
-StepLimit = Class.new(Unsupported)
-Fail = Class.new(StandardError)
-Trap = Class.new(StandardError)
+class StepLimit < Unsupported; end
+class Fail < StandardError; end
+class Trap < StandardError; end
 # A longjmp: the jump buffer's address and the value. The frame that holds the matching _setjmp resumes there.
 class LongJump < StandardError
   attr_reader :buf, :value

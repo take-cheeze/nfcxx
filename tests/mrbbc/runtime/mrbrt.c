@@ -1369,13 +1369,36 @@ static const char *sel_name;
 static long sel_idx;
 
 /* The static index of name, or -1 */
+#ifndef MRBBC_NO_SYM_CACHE
+typedef struct SymStaticCache { const char *name; long idx; } SymStaticCache;
+#if MRBBC_SMALL_SYMBOLS
+#define SYM_STATIC_CACHE_SIZE 32
+#else
+#define SYM_STATIC_CACHE_SIZE 256
+#endif
+static SymStaticCache sym_static_cache[SYM_STATIC_CACHE_SIZE];
+#endif
 static long sym_static_find(const char *name) {
   long head, k;
   if (name == sel_name && name != NULL) return sel_idx;
   if (symtab_sorted == NULL) return -1;
+#ifndef MRBBC_NO_SYM_CACHE
+  SymStaticCache *e = &sym_static_cache[((uintptr_t)name >> 3) & (SYM_STATIC_CACHE_SIZE - 1)];
+  if (e->name == name && e->idx >= 0 && e->idx < symtab_n) {
+    const char *at = sym_at_hot(e->idx);
+    if (at[0] == name[0] && strcmp(at, name) == 0) return e->idx;
+  }
+#endif
   head = symtab_runs && symtab_n > MRBBC_SYMTAB_HEAD ? MRBBC_SYMTAB_HEAD : symtab_n;
   k = sym_run_find(name, 0, head);
-  return k >= 0 ? k : sym_run_find(name, head, symtab_n);
+  if (k < 0) k = sym_run_find(name, head, symtab_n);
+#ifndef MRBBC_NO_SYM_CACHE
+  if (k >= 0) {
+    e->name = name;
+    e->idx = k;
+  }
+#endif
+  return k;
 }
 #endif
 
@@ -2447,7 +2470,7 @@ static void set_def_sym_id(MDef *d, long sym) {
 #endif
 }
 
-#define ROW_SEARCH_BY_INDEX 32 /* rows past which one binary search costs less than the rows' strcmps */
+#define ROW_SEARCH_BY_INDEX 8 /* rows past which the cached index lookup costs less than the rows' strcmps */
 /* whether the row's name n is name: the first two bytes before the call (a method table's names often share a first
  * letter, and x, x= and x? a longer start) */
 static inline __attribute__((always_inline)) int row_name_is(const char *n, const char *name) {
