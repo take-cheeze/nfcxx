@@ -1,9 +1,9 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #
-# Random x86-64, i386 or arm64 sources for scripts/qbe-as-check.rb, of the forms qbe-as takes: every instruction form QBE and Path B
+# Random x86-64, i386, arm64 or riscv64 sources for scripts/qbe-as-check.rb, of the forms qbe-as takes: every instruction form QBE and Path B
 # use, and functions that stress branch relaxation, alignment, unwind and line tables, symbols and sections.
-# Usage: scripts/qbe-as-fuzz.rb [--arch=x86_64|i386|arm64] DIR [COUNT] [SEED]
+# Usage: scripts/qbe-as-fuzz.rb [--arch=x86_64|i386|arm64|riscv64] DIR [COUNT] [SEED]
 require "fileutils"
 
 class Gen
@@ -387,11 +387,81 @@ class Arm64Gen < Gen
   def tls_use = ["\tadd x0, x0, #:tprel_hi12:tb+4, lsl #12", "\tadd x0, x0, #:tprel_lo12_nc:tb+4", "\tadrp x1, :gottprel:tv", "\tldr x1, [x1, #:gottprel_lo12:tv]"]
 end
 
+# The forms of riscv64.cpp. No unwind or line tables: they are refused.
+class Riscv64Gen < Gen
+  X = %w[zero ra sp gp tp fp x5 x18 x31] + (0..7).map { |i| "a#{i}" } + (0..6).map { |i| "t#{i}" } + (0..11).map { |i| "s#{i}" }
+  F = (0..11).flat_map { |i| ["ft#{i}", "fs#{i}"] } + (0..7).map { |i| "fa#{i}" } + %w[f0 f31]
+  RM = ["", "", "", ", rtz", ", rne", ", rdn", ", rup", ", rmm", ", dyn"].freeze
+
+  def reg(_ = nil) = pick(*X)
+  def dest = pick(*X.drop(1))
+  def freg = pick(*F)
+  def at = "#{sym}#{pick("", "", "+#{@r.rand(1..5000)}", "-#{@r.rand(1..9)}")}"
+  def small = pick(0, 1, -1, 2047, -2048, @r.rand(-2048..2047), "0x#{@r.rand(2048).to_s(16)}")
+  def wide = [@r.rand(1 << @r.rand(1..64)) * pick(1, 1, -1), (1 << @r.rand(64)) - pick(0, 1, 2048, 2049), @r.rand(1 << 20) << @r.rand(44)].sample(random: @r).then { |v| v < -(1 << 63) ? 0 : v }
+  def mem = pick("#{small}(#{reg})", "#{small}(#{reg})", "(#{reg})", "%lo(#{at})(#{reg})", "%tprel_lo(ext_tls#{pick("", "+8")})(#{reg})")
+
+  def insn
+    case @r.rand(24)
+    when 0..3 then "#{pick(*%w[add sub sll slt sltu xor srl sra or and addw subw sllw srlw sraw mul mulh mulhu mulhsu div divu rem remu mulw divw divuw remw remuw])} #{reg}, #{reg}, #{reg}"
+    when 4, 5 then "#{pick(*%w[addi slti sltiu xori ori andi addiw add slt sltu xor or and addw])} #{reg}, #{reg}, #{small}"
+    when 6 then "#{pick(*%w[slli srli srai sll srl sra])} #{reg}, #{reg}, #{@r.rand(64)}"
+    when 7 then "#{pick(*%w[slliw srliw sraiw sllw srlw sraw])} #{reg}, #{reg}, #{@r.rand(32)}"
+    when 8, 9 then "#{pick(*%w[lb lh lw ld lbu lhu lwu sb sh sw sd])} #{reg}, #{mem}"
+    when 10 then "#{pick(*%w[flw fld fsw fsd])} #{freg}, #{mem}"
+    when 11 then pick("#{pick(*%w[lb lh lw ld lbu lhu lwu])} #{dest}, #{at}", "#{pick(*%w[sb sh sw sd])} #{reg}, #{at}, t0", "#{pick(*%w[flw fld fsw fsd])} #{freg}, #{at}, t1")
+    when 12, 13 then "li #{reg}, #{wide}"
+    when 14 then pick("lui #{reg}, #{@r.rand(1 << 20)}", "auipc #{reg}, #{@r.rand(1 << 20)}", "lui #{reg}, %hi(#{at})", "addi #{reg}, #{reg}, %lo(#{at})", "lui #{reg}, %tprel_hi(ext_tls)#{pick("", "+3")}", "add #{reg}, #{reg}, tp, %tprel_add(ext_tls)", "addi #{reg}, #{reg}, %tprel_lo(ext_tls)+3")
+    when 15 then "#{pick("lla", "lla", "lga")} #{dest}, #{at}".sub(/\Alga (\w+), .*/, 'lga \1, ext')
+    when 16 then "#{pick(*%w[mv not neg negw sext.b sext.h sext.w zext.b zext.h zext.w seqz snez sltz sgtz])} #{reg}, #{reg}"
+    when 17 then pick("jr #{reg}", "jalr #{reg}", "jalr #{reg}, #{reg}", "jalr #{reg}, #{reg}, #{small}", "jalr #{reg}, #{small}(#{reg})", "ret", "ebreak", "ecall", "nop", "fence", "fence #{pick("rw", "r", "iorw")}, #{pick("w", "rw", "o")}", "fence.i", "fence.tso", "sgt#{pick("", "u")} #{reg}, #{reg}, #{reg}")
+    when 18 then pick("csrr #{reg}, #{pick("fcsr", "cycle", "0x300")}", "csrw frm, #{reg}", "csrrs #{reg}, fflags, #{reg}", "csrrwi #{reg}, 3, #{@r.rand(32)}", "rdcycle #{reg}", "rdtime #{reg}", "frcsr #{reg}")
+    when 19
+      o = pick("", ".aq", ".rl", ".aqrl")
+      s = pick("w", "d")
+      pick("lr.#{s}#{o} #{reg}, (#{reg})", "sc.#{s}#{o} #{reg}, #{reg}, (#{reg})", "amo#{pick(*%w[swap add xor and or min max minu maxu])}.#{s}#{o} #{reg}, #{reg}, #{pick("", "0")}(#{reg})")
+    else float
+    end
+  end
+
+  def float
+    k = pick("s", "d")
+    f = -> { freg }
+    i = pick("w", "wu", "l", "lu")
+    case @r.rand(9)
+    when 0, 1 then "#{pick(*%w[fadd fsub fmul fdiv])}.#{k} #{f.()}, #{f.()}, #{f.()}#{pick(*RM)}"
+    when 2 then "#{pick(*%w[fsgnj fsgnjn fsgnjx fmin fmax])}.#{k} #{f.()}, #{f.()}, #{f.()}"
+    when 3 then "#{pick(*%w[fmadd fmsub fnmadd fnmsub])}.#{k} #{f.()}, #{f.()}, #{f.()}, #{f.()}#{pick(*RM)}"
+    when 4 then "#{pick(*%w[fmv fneg fabs])}.#{k} #{f.()}, #{f.()}"
+    when 5 then "#{pick(*%w[feq flt fle fgt fge])}.#{k} #{reg}, #{f.()}, #{f.()}"
+    when 6 then "fcvt.#{i}.#{k} #{reg}, #{f.()}#{pick(*RM)}"
+    when 7 then "fcvt.#{k}.#{i} #{f.()}, #{reg}#{k == "d" && i.start_with?("w") ? "" : pick(*RM)}"
+    else pick("fsqrt.#{k} #{f.()}, #{f.()}#{pick(*RM)}", "fcvt.s.d #{f.()}, #{f.()}#{pick(*RM)}", "fcvt.d.s #{f.()}, #{f.()}", "fclass.#{k} #{reg}, #{f.()}", "fmv.x.w #{reg}, #{f.()}", "fmv.x.d #{reg}, #{f.()}", "fmv.w.x #{f.()}, #{reg}", "fmv.d.x #{f.()}, #{reg}")
+    end
+  end
+
+  def branch(labels)
+    t = pick(*labels)
+    t = pick("ext", "glob", "wk", "ext+4", "loc", "f1") if @r.rand(6).zero?
+    pick("#{pick(*%w[beq bne blt bge bltu bgeu bgt ble bgtu bleu])} #{reg}, #{reg}, #{t}", "#{pick(*%w[beqz bnez bltz bgez bgtz blez])} #{reg}, #{t}", "j #{t}", "jal #{t}", "#{pick("call", "tail")} #{pick(t, sym, "ext@plt")}")
+  end
+
+  def data(labels) = super.gsub(/\.[us]leb128.*/, ".dword 5").gsub(/\.(?=short|long)/, ".")
+  def code_data(labels) = pick(".word #{@r.rand(1 << 32)}", ".quad #{sym}", ".word #{pick(*labels)}-#{pick(*labels)}", ".half 1, 2", ".word #{sym}-.", ".ascii \"abcd\"", ".dword #{pick(*labels)}-#{labels[0]}")
+  def skip = ".zero #{4 * pick(@r.rand(1..40), @r.rand(400..1100))}"
+  def padding = "\t#{pick(".p2align #{pick(2, 3, 4, 5, 6)}#{pick("", "", ",,8", ",,12")}", ".align #{pick(2, 3, 4)}", ".balign 16")}"
+  def prologue = ["\tadd sp, sp, -16", "\tsd ra, 8(sp)"]
+  def cfi_insn = "\tnop"
+  def lcom_use = "\tlla a0, lcom"
+  def tls_use = ["\tlui a0, %tprel_hi(tb)", "\tadd a0, a0, tp, %tprel_add(tb+4)", "\taddi a0, a0, %tprel_lo(tb+4)"]
+  def file = super.lines.grep_v(/\A\t\.(cfi_|loc |file )/).join
+end
+
 if $PROGRAM_NAME == __FILE__
   arch = ARGV.grep(/\A--arch=/).last
-  gen = { nil => Gen, "--arch=x86_64" => Gen, "--arch=i386" => I386Gen, "--arch=arm64" => Arm64Gen }[arch] or abort "qbe-as-fuzz: #{arch}?"
+  gen = { nil => Gen, "--arch=x86_64" => Gen, "--arch=i386" => I386Gen, "--arch=arm64" => Arm64Gen, "--arch=riscv64" => Riscv64Gen }[arch] or abort "qbe-as-fuzz: #{arch}?"
   dir, count, seed = ARGV.reject { |a| a.start_with?("--arch=") }
-  abort "usage: qbe-as-fuzz.rb [--arch=x86_64|i386|arm64] DIR [COUNT] [SEED]" unless dir
+  abort "usage: qbe-as-fuzz.rb [--arch=x86_64|i386|arm64|riscv64] DIR [COUNT] [SEED]" unless dir
   FileUtils.mkdir_p(dir)
   seed = (seed || 1).to_i
   (count || 200).to_i.times { |i| File.write(File.join(dir, format("f%05d.s", i)), gen.new(seed * 1_000_003 + i).file) }

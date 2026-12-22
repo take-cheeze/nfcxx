@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #
-# The x86-64 and arm64 assembler NFCXX_PATHB_AS=qbe-as uses (tools/qbe-as). Prints its path, building it with the host C++
+# The x86-64, arm64 and riscv64 assembler NFCXX_PATHB_AS=qbe-as uses (tools/qbe-as). Prints its path, building it with the host C++
 # compiler (CXX) first when it is missing or older than a source.
 #   --lib     the shared library qbemir loads (tools/qbe-as/libqbe-as.h) in place of the command
 #   --out=DIR in DIR (build/qbe-as), for another machine's CXX

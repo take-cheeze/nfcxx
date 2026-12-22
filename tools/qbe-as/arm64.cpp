@@ -331,7 +331,7 @@ struct Encoder {
 
 	// ---- checks and emission ----
 
-	void word(uint32_t w) { as.arm64_word(w); }
+	void word(uint32_t w) { as.risc_word(w); }
 	void word(uint32_t w, const Value &v, uint8_t type, bool pcrel) {
 		if (as.cur->nobits())
 			refuse("code in a section with no contents");
@@ -1153,6 +1153,11 @@ void Asm::map(char state) {
 	cur->mapping = state;
 	Sym *s = mark();
 	s->name = state == 'x' ? "$x" : "$d";
+	if (state == 'x' && arch == Arch::RISCV64 && !cur->said_arch) {
+		cur->said_arch = true;
+		names.push_back(std::string("$x") + RISCV_ARCH);
+		s->name = names.back();
+	}
 	s->mapping = true;
 }
 
@@ -1170,19 +1175,25 @@ void Asm::drop_mappings() {
 		if (addr(l.second) == l.first->size())
 			l.second->mapping = false;
 	for (Sym &s : syms)
-		if (!s.mapping && (s.name == "$x" || s.name == "$d") && s.sec)
+		if (!s.mapping && !s.name.empty() && s.name[0] == '$' && s.sec)
 			s.name = {};
 }
 
-void Asm::arm64_word(uint32_t v) {
+void Asm::risc_place() {
 	if (cur->nobits())
 		refuse("code in a section with no contents");
+	if (arch == Arch::RISCV64 && !cur->exec())
+		refuse("code in a section that is not code");
 	line_insn();
 	map('x');
 	if ((cur->here() - cur->code_base) % 4)
 		refuse("instruction at an address that is not a multiple of 4");
-	if (cur->align < 4)
+	if (cur->align < 4 && arch == Arch::ARM64)
 		cur->align = 4;
+}
+
+void Asm::risc_word(uint32_t v) {
+	risc_place();
 	emit(v, 4);
 }
 
@@ -1195,7 +1206,7 @@ void Asm::arm64_instruction(std::string_view name) {
 		if (!e.zr(e.o[0]) || !e.zr(e.o[1]) || e.wide(e.o[1]) || (word && !e.wide(e.o[0])))
 			e.bad();
 		if (word && !sign)
-			return arm64_word(0x2a0003e0 | e.rm(e.o[1]) | e.o[0].r);
+			return risc_word(0x2a0003e0 | e.rm(e.o[1]) | e.o[0].r);
 		return e.bitfield(sign ? 0 : 2, sign && e.wide(e.o[0]), e.o[0].r, e.o[1].r, 0, name[3] == 'b' ? 7 : word ? 31 : 15);
 	}
 	e.run();

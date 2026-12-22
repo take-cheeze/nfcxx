@@ -20,12 +20,14 @@ int main(int argc, char **argv) {
 			as.arch = Arch::I386;
 		else if (a == "--arch=arm64")
 			as.arch = Arch::ARM64;
+		else if (a == "--arch=riscv64")
+			as.arch = Arch::RISCV64;
 		else if (a == "--noexecstack")
 			as.noexecstack = true;
 		else if (a == "-mrelax-relocations=no" || a == "-mrelax-relocations=yes")
 			as.relax_relocs = a.back() == 's';
 		else if (a == "--help") {
-			puts("usage: qbe-as [--arch=x86_64|i386|arm64] [--noexecstack] [-mrelax-relocations=yes|no] -o FILE.o FILE.s");
+			puts("usage: qbe-as [--arch=x86_64|i386|arm64|riscv64] [--noexecstack] [-mrelax-relocations=yes|no] -o FILE.o FILE.s");
 			puts("Exit status 3: something in FILE.s or the options is not supported.");
 			return 0;
 		} else if ((a.size() > 1 && a[0] == '-') || !as.input.empty()) {

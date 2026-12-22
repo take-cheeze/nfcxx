@@ -4,7 +4,7 @@
 # Assembles each FILE.s with qbe-as and with GNU as and compares the two objects: every section's header, bytes and
 # relocations, the groups and the symbols. Section, symbol and relocation order are not compared, and strings a debug
 # section refers to are compared by their text (the producer's differs).
-# Usage: scripts/qbe-as-check.rb [-v] [--arch=x86_64|i386|arm64] [--allow-refused] [--as-opt=OPT] FILE.s...   (AS, QBE_AS_BIN)
+# Usage: scripts/qbe-as-check.rb [-v] [--arch=x86_64|i386|arm64|riscv64] [--allow-refused] [--as-opt=OPT] FILE.s...   (AS, QBE_AS_BIN)
 #   A file qbe-as refuses (status 3) that GNU as takes is a failure, unless --allow-refused.
 require "tmpdir"
 require "open3"
@@ -13,10 +13,14 @@ require "etc"
 ROOT = File.expand_path("..", __dir__)
 ARCH = ARGV.grep(/\A--arch=/).last.to_s.delete_prefix("--arch=").then { |a| a.empty? ? "x86_64" : a }
 ARGV.reject! { |a| a.start_with?("--arch=") }
-abort "qbe-as-check: --arch is x86_64, i386 or arm64" unless %w[x86_64 i386 arm64].include?(ARCH)
-cross = ARCH == "arm64" && RbConfig::CONFIG["host_cpu"] !~ /aarch64|arm64/ ? "aarch64-linux-gnu-as" : "as"
+abort "qbe-as-check: --arch is x86_64, i386, arm64 or riscv64" unless %w[x86_64 i386 arm64 riscv64].include?(ARCH)
+host = RbConfig::CONFIG["host_cpu"]
+cross = if ARCH == "arm64" && host !~ /aarch64|arm64/ then "aarch64-linux-gnu-as"
+        elsif ARCH == "riscv64" && host !~ /riscv64/ then "riscv64-linux-gnu-as"
+        else "as"
+        end
 GAS = ENV["AS"].to_s.empty? ? cross : ENV["AS"]
-GAS_OPTS = { "x86_64" => ["--64"], "i386" => ["--32"] }.fetch(ARCH, [])
+GAS_OPTS = { "x86_64" => ["--64"], "i386" => ["--32"], "riscv64" => ["-mno-relax"] }.fetch(ARCH, [])
 OURS = ENV["QBE_AS_BIN"].to_s.empty? ? File.join(ROOT, "build/qbe-as/qbe-as") : ENV["QBE_AS_BIN"]
 
 def read_obj(path)
@@ -87,7 +91,7 @@ def read_obj(path)
       size = data.bytesize
     end
     sections[h[:key]] = { type: h[:type], flags: h[:flags], align: [h[:align], 1].max, ent: h[:ent], size: size,
-                          data: data, relocs: relocs.sort_by(&:first) }
+                          data: data, relocs: relocs.sort_by { |r| r.first(2) } }
   end
   groups = shdrs.select { |h| h[:type] == 17 }.map { |h| [h[:key], h[:data].unpack("V*").drop(1).map { |m| shdrs[m][:key] }.sort] }
   { ident: d[0, 16], sections: sections, groups: groups.sort, symbols: symtab ? ids.drop(1).sort_by(&:inspect) : [["no .symtab"]] }
@@ -121,7 +125,7 @@ verbose = !ARGV.delete("-v").nil?
 allow = !ARGV.delete("--allow-refused").nil?
 opts, files = ARGV.partition { |a| a.start_with?("--as-opt=") }
 opts = opts.map { |a| a.delete_prefix("--as-opt=") }
-abort "usage: qbe-as-check.rb [-v] [--arch=x86_64|i386|arm64] [--allow-refused] [--as-opt=OPT] FILE.s..." if files.empty?
+abort "usage: qbe-as-check.rb [-v] [--arch=x86_64|i386|arm64|riscv64] [--allow-refused] [--as-opt=OPT] FILE.s..." if files.empty?
 abort "qbe-as-check: no #{OURS} (scripts/qbe-as.rb builds it)" unless File.executable?(OURS)
 Dir.mktmpdir("qbe-as-check") do |tmp|
   queue = Queue.new

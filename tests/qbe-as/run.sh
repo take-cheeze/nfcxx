@@ -1,18 +1,19 @@
 #!/bin/bash
-# tools/qbe-as, the x86-64, i386 and arm64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
+# tools/qbe-as, the x86-64, i386, arm64 and riscv64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
 # and cases-*/, code paddings of every length, random sources, QBE's own tests and Path B's output; what it must refuse; the
 # library; and the driver's NFCXX_PATHB_AS. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
 # build/qbe. The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
-# is run, aarch64-linux-gnu-gcc and qemu-aarch64).
+# is run, aarch64-linux-gnu-gcc and qemu-aarch64), and the riscv64 part the same for riscv64.
 #   tests/qbe-as/run.sh   (QBE_AS_FUZZ: random sources, default 1000; QBE_AS_SEED; JOBS)
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$repo" || exit 1
 host=$(uname -m)
 gas() { "$1" --version 2> /dev/null | grep -q 'GNU assembler'; }
-x86=0 arm64=0
+x86=0 arm64=0 riscv64=0
 [ "$host" = x86_64 ] && gas as && x86=1
 if [ "$host" = aarch64 ]; then cross=; else cross=aarch64-linux-gnu-; fi
 gas "${cross}as" && arm64=1
+if [ "$host" = riscv64 ]; then gas as; else gas riscv64-linux-gnu-as; fi && riscv64=1
 [ $x86$arm64 != 00 ] || { echo "qbe-as: skipped (needs GNU as for x86-64 or arm64)"; exit 0; }
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 jobs=${JOBS:-$(nproc)}
@@ -75,6 +76,35 @@ int main() {
 C
 }
 
+# a program with thread-local data, which prints 650 81.25
+cat > "$work/p.ssa" <<'Q'
+thread data $t = { w 40 }
+data $f = { b "%d %g\n", b 0 }
+function w $g(w %n) {
+@start
+	%c =w csltw %n, 2
+	jnz %c, @one, @more
+@one
+	ret %n
+@more
+	%a =w sub %n, 1
+	%b =w sub %n, 2
+	%x =w call $g(w %a)
+	%y =w call $g(w %b)
+	%r =w add %x, %y
+	ret %r
+}
+export function w $main() {
+@start
+	%v =w loadw thread $t
+	%x =w call $g(w 15)
+	%s =w add %v, %x
+	%d =d swtof %s
+	%e =d div %d, d_8
+	%r =w call $printf(l $f, ..., w %s, d %e)
+	ret 0
+}
+Q
 arm64_tests() {
   check "arm64 cases" --arch=arm64 tests/qbe-as/cases-arm64/*.s
   fuzz arm64
@@ -114,36 +144,8 @@ L
     command -v "${cross}gcc" > /dev/null && command -v qemu-aarch64 > /dev/null || { echo "qbe-as: no arm64 program is run (no ${cross}gcc or qemu-aarch64)"; return; }
     run="qemu-aarch64 -L /usr/aarch64-linux-gnu"
   fi
-  cat > "$work/a64.ssa" <<'Q'
-thread data $t = { w 40 }
-data $f = { b "%d %g\n", b 0 }
-function w $g(w %n) {
-@start
-	%c =w csltw %n, 2
-	jnz %c, @one, @more
-@one
-	ret %n
-@more
-	%a =w sub %n, 1
-	%b =w sub %n, 2
-	%x =w call $g(w %a)
-	%y =w call $g(w %b)
-	%r =w add %x, %y
-	ret %r
-}
-export function w $main() {
-@start
-	%v =w loadw thread $t
-	%x =w call $g(w 15)
-	%s =w add %v, %x
-	%d =d swtof %s
-	%e =d div %d, d_8
-	%r =w call $printf(l $f, ..., w %s, d %e)
-	ret 0
-}
-Q
   [ -x build/qbe/qbe ] || return
-  build/qbe/qbe -t arm64 "$work/a64.ssa" > "$work/a64.s" && "$bin" --arch=arm64 -o "$work/a64.o" "$work/a64.s" &&
+  build/qbe/qbe -t arm64 "$work/p.ssa" > "$work/a64.s" && "$bin" --arch=arm64 -o "$work/a64.o" "$work/a64.s" &&
     "${cross}gcc" "$work/a64.o" -o "$work/a64" && [ "$($run "$work/a64")" = "650 81.25" ] && echo "ok arm64 program" || { echo "FAIL arm64 program"; fail=1; }
   # the driver: C++ with exceptions
   [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] || return
@@ -188,7 +190,60 @@ L
   done
   check "Path B's output for i386" --arch=i386 "$work"/i386*/*.s
 }
+riscv64_tests() {
+  check "riscv64 cases" --arch=riscv64 tests/qbe-as/cases-riscv64/*.s
+  fuzz riscv64
+  check "riscv64 random sources" --arch=riscv64 "$work"/fuzz-riscv64/*/*.s
+  refuses riscv64 <<'L'
+\tfrobnicate a0
+\tadd a0, a1
+\tadd a0, a1, 2048
+\tadd a0, a1, foo
+\tsub a0, a1, 1
+\tslliw a0, a1, 32
+\tlw a0, 2048(a1)
+\tsw a0, foo
+\tlw zero, foo
+\tfadd.d a0, fa0, fa1
+\tfadd.d fa0, fa1, fa2, foo
+\tlui a0, 0x100000
+\tlui a0, %lo(foo)
+\taddi a0, a0, %foo(bar)
+\tlla zero, foo
+\tla a0, foo
+\tc.nop
+\tvadd.vv v1, v2, v3
+\tcsrr a0, mstatus
+\tj 1f
+\t.option rvc
+\tbeqz a0, 8
+\t.byte 1\n\tnop
+\t.byte 1
+\t.uleb128 a-b
+\t.data\n\tnop
+\t.short foo
+\t.set ., 4
+\t.globl .L
+.Lx:\t.size .Lx, foo
+x:\tlui a0, %tprel_hi(x)
+f:\t.cfi_startproc\n\t.cfi_endproc
+\t.file 1 "a.c"\n\t.loc 1 1\n\tnop
+L
+  [ -x build/qbe/qbe ] || return
+  qbe_tests rv64
+  rm -f "$work/qbe-rv64/tls.ssa.s" # refused: %tprel_hi(i)+3 has GNU as add i's own offset twice
+  check "QBE's tests for riscv64" --arch=riscv64 "$work"/qbe-rv64/*.s
+  local run= c=
+  if [ "$host" != riscv64 ]; then
+    c=riscv64-linux-gnu-
+    command -v ${c}gcc > /dev/null && command -v qemu-riscv64 > /dev/null || { echo "qbe-as: no riscv64 program is run (no ${c}gcc or qemu-riscv64)"; return; }
+    run="qemu-riscv64 -L /usr/riscv64-linux-gnu"
+  fi
+  build/qbe/qbe -t rv64 "$work/p.ssa" > "$work/rv.s" && "$bin" --arch=riscv64 -o "$work/rv.o" "$work/rv.s" &&
+    ${c}gcc "$work/rv.o" -o "$work/rv" && [ "$($run "$work/rv")" = "650 81.25" ] && echo "ok riscv64 program" || { echo "FAIL riscv64 program"; fail=1; }
+}
 [ $arm64 = 1 ] && arm64_tests || echo "qbe-as: no GNU as for arm64: that part is skipped"
+[ $riscv64 = 1 ] && riscv64_tests || echo "qbe-as: no GNU as for riscv64: that part is skipped"
 if [ $x86 = 0 ]; then
   library tests/qbe-as/cases-arm64/*.s
   [ $fail = 0 ] && echo "qbe-as: ok"

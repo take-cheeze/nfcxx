@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The assembler of qbemir's inline asm (docs/notes/qbe-mir.md, "Inline asm"): tools/qbe-as in process on x86-64 and
-# aarch64, and cc for what it refuses, for QBEMIR_AS=gas and without libqbe-as.so. Each way gives the same result.
+# The assembler of qbemir's inline asm (docs/notes/qbe-mir.md, "Inline asm"): tools/qbe-as in process on x86-64,
+# aarch64 and riscv64, and cc for what it refuses, for QBEMIR_AS=gas and without libqbe-as.so. Each way gives the same result.
 #   tests/qbe-mir/asm.sh                    build first: scripts/setup-qbe-mir.sh; QBEMIR_ARCH: arch.sh
 set -u
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -8,7 +8,8 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 case $qmarch in
 x86_64) body=('	leal 2(%rdi), %eax' '	addl counter(%rip), %eax' '	ret') ;;
 aarch64) body=('	add w0, w0, #2' '	adrp x1, counter' '	ldr w1, [x1, #:lo12:counter]' '	add w0, w0, w1' '	ret') ;;
-*) echo "qbe-mir asm: skipped (x86-64 and aarch64 only)"; exit 0 ;;
+riscv64) body=('	addiw a0, a0, 2' '	lla a1, counter' '	lw a1, 0(a1)' '	addw a0, a0, a1' '	ret') ;;
+*) echo "qbe-mir asm: skipped (x86-64, aarch64 and riscv64 only)"; exit 0 ;;
 esac
 qm=$qmdir
 [ -x "$qm/qbemir-run" ] && [ -f "$qm/libqbe-as.so" ] ||

@@ -48,6 +48,8 @@ int cfi_register(Asm &as) {
 
 void Asm::cfi_directive(std::string_view d) {
 	d.remove_prefix(5);
+	if (arch == Arch::RISCV64) // gas leaves most of the table to the linker
+		refuse("directive not supported: .cfi_" + std::string(d));
 	if (d == "startproc") {
 		if (fde)
 			refuse("nested .cfi_startproc");
@@ -383,6 +385,8 @@ void Asm::file_directive() {
 }
 
 void Asm::loc_directive() {
+	if (arch == Arch::RISCV64)
+		refuse("directive not supported: .loc");
 	if (loc_pending)
 		line_insn();
 	auto number = [&]() {
