@@ -143,7 +143,10 @@ blocks.each_value do |instrs|
       loads[reg] = base
       next
     end
-    if op == "iconv"
+    if rv.is_a?(String) || op == "const" # a copy: what `&&` and `?:` leave behind
+      defs[reg] = [rv]
+      expr = resize.call(rv, values[reg][1])
+    elsif op == "iconv"
       src_op = rv[2]
       defs[reg] = [src_op]
       expr = if strip.call(type) == "bool" then "#{operand.call(src_op)} != #{literal.call(width_of.call(src_op), 0)}"

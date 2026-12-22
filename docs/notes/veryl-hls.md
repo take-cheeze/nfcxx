@@ -40,11 +40,17 @@ Yosys `synth_gowin` `stat` of the module alone. "Before" is the first version, w
 | `clip` | 6 | 318 | 233 | 815 | 211 | 0 |
 | `mix` before | 41 | 3831 | 599 | 446 | 301 | 0 |
 | `mix` | 10 | 1146 | 333 | 368 | 327 | 0 |
+| `fir` (16 taps, 64 samples, 904 multiply-adds) | 5 | 2906 | 137 | 199 | 258 | 1 |
+| `matmul` (8x8, 512 multiply-adds) | 5 | 1170 | 168 | 248 | 379 | 1 |
 
 Chaining lengthens the logic paths. Placed and routed with a block RAM on each port (a throwaway harness, not in the
 repository), `nextpnr` reports for `dot` 221 MHz before and 188 MHz now, `clip` 227 and 102 MHz, `mix` 205 and
 193 MHz; all are above the board's 27 MHz. For `clip` and `mix`, before and after alike, it also reports hold-time
 violations on paths into the RAM addresses, whose cause has not been looked into.
+
+`fir` and `matmul` have no first-version figures. In the same harness `nextpnr` reports 165 and 134 MHz for them, with
+no hold-time violations. `fir` takes about 3 cycles for each multiply-add because `k < 16 && k <= n` becomes a branch
+with a `phi`, which ends the state: with the bound computed before the loop it takes 2002 cycles.
 
 Yosys maps `dot`'s 32-bit multiply of two sign-extended `int16_t` to one 18-bit multiplier without help.
 
