@@ -97,6 +97,9 @@ and 4. Firmware built by GCC runs 200 random trials of each right. An 8x8 `matmu
 | the kernel copying, from `start` to the end of the interrupt | 1439 |
 | the cache flush after that | 141 |
 
+These are from before loop nests were flattened ([veryl-hls.md](veryl-hls.md)). Since then `matmul` takes 519 cycles in
+the simulation's SoC and 785 with its copies; on the board that was not measured again.
+
 The SDRAM's pins have no timing constraints in LiteX's SoC with these tools. One of five builds here did not pass the BIOS's
 memory test, and the same netlist placed with another seed did: `SEED=N` for `run.sh`, which says so when it happens.
 

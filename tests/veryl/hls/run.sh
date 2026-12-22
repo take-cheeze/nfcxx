@@ -9,14 +9,17 @@ for need in "$root/build/pathb/cmake/bin/cpfe" "$veryl"; do
   [ -x "$need" ] || { echo "skip: no $need"; exit 0; }
 done
 command -v verilator >/dev/null || { echo "skip: no verilator"; exit 0; }
-kernels="dot clip mix fir matmul pipe matvec axpy pairs"
+kernels="dot clip mix fir matmul pipe matvec axpy pairs prefix rowsum rank"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/src"
 printf '[project]\nname = "hls"\nversion = "0.1.0"\n[build]\nsources = ["src"]\ntarget = {type = "directory", path = "target"}\n' >"$tmp/Veryl.toml"
 # Each kernel in each mode: with the loops pipelined and two, one or no registers around a multiplier, then one state after
 # another. They are independent, so they run at the same time.
-modes=(--mult-registers=2 --mult-registers=1 --mult-registers=0 --no-pipeline)
+# The generator also gives a floor for the cycles (one access to a memory a cycle). With pipelines, these have to be within
+# 16 cycles of theirs: their loop nests are one pipeline each.
+modes=(--mult-registers=2 --mult-registers=1 --mult-registers=0 --no-flatten --no-pipeline)
+near="dot fir matmul matvec axpy rank"
 check() {
   local mode=$1 k=$2 d=$tmp/$1/$2 ir=$2 tb=tb_$2.cpp
   local -a flags=(--depth=64)
@@ -25,17 +28,29 @@ check() {
     matvec) flags=(--depth=a=64,x=8,y=8 --lanes=a=4,x=4,y=2 --unroll=4) ;;
     axpy) flags=(--depth=64 --lanes=a=4,x=4,y=4 --unroll=4) number=1 ;;
     pairs) flags=(--depth=64 --lanes=a=4,y=4 --unroll=4) number=2 ;;
+    rowsum) number=1 ;;
+    rank) flags=(--depth=64 --unroll=8) number=2 ;;
   esac
-  case $k in matvec | axpy | pairs) ir=wide tb=tb_wide.cpp ;; esac
+  case $k in
+    matvec | axpy | pairs) ir=wide tb=tb_wide.cpp ;;
+    prefix | rowsum | rank) ir=nest tb=tb_nest.cpp ;;
+  esac
   mkdir -p "$d/src"
   cp "$tmp/Veryl.toml" "$d/"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top=$k "${flags[@]}" $mode "$tmp/$ir.ir" >"$d/src/$k.veryl"
   (cd "$d" && "$veryl" build --quiet)
   verilator --cc --exe --build -Wno-fatal --top-module hls_$k --Mdir "$d/obj" -CFLAGS "-I$here -DKERNEL=$number" \
     "$d/target/$k.sv" "$here/$tb" >"$d/log" 2>&1 || { cat "$d/log"; return 1; }
-  "$d/obj/Vhls_$k"
+  local out floor cycles
+  out=$("$d/obj/Vhls_$k") || { echo "$out"; return 1; }
+  floor=$(sed -n '1s/.*at least \([0-9]*\) cycles.*/\1/p' "$d/src/$k.veryl")
+  cycles=$(echo "$out" | sed -n 's/.* \([0-9]*\) cycles.*/\1/p')
+  echo "$out${floor:+, floor $floor}"
+  case " $near " in *" $k "*) ;; *) return 0 ;; esac
+  case $mode in --no-*) return 0 ;; esac
+  [ -n "$floor" ] && [ "$cycles" -ge "$floor" ] && [ "$cycles" -le $((floor + 16)) ] || { echo "FAIL: $k is not near its floor"; return 1; }
 }
-for k in dot clip mix fir matmul pipe wide; do ruby "$root/scripts/pathb-dump.rb" --ir "$here/$k.cpp" >"$tmp/$k.ir"; done
+for k in dot clip mix fir matmul pipe wide nest; do ruby "$root/scripts/pathb-dump.rb" --ir "$here/$k.cpp" >"$tmp/$k.ir"; done
 pids=()
 for mode in "${modes[@]}"; do
   for k in $kernels; do
