@@ -1621,6 +1621,38 @@ A statement run on nfcast ("SQLite bytecode" below) has no source lines, so its 
   reads and writes, and statements SQLite runs itself (`exec`, and the `sqlite3_step` that `db:rows` falls back to).
 - `tests/ast/counts/sql.lua` checks every instruction with bytes, and the sums (`tests/ast/run.sh`).
 
+#### What a count build costs
+
+Measured at commit `fbb55383` (nfcxx gcc back end, `-O2`), the default build against the same sources with
+`-DNFCAST_COUNT_NODES`; the tier and the JIT off (their default). Instructions are cachegrind's (`--cache-sim=no`). Wall time is
+the best of runs made while other builds loaded the 4-CPU VM (load 9 to 12 for most): 22 runs of the default build and 44 of the
+count build, half of those with `NFCAST_COUNT_LINES` set. Trust the instructions; the times only show the order of size.
+
+| Program | default | count build | instructions | default, wall | count build, wall (best; median) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `accum` | 714.4 M | 924.5 M | +29.4% | 49 ms | +18%; +17% |
+| `fib` | 456.5 M | 567.3 M | +24.3% | 30 ms | +31%; +23% |
+| `getters` | 1650.9 M | 1948.2 M | +18.0% | 108 ms | +18%; +20% |
+| `helpers` | 1728.5 M | 2095.8 M | +21.2% | 103 ms | +29%; +18% |
+| `integrate` | 851.4 M | 1062.2 M | +24.8% | 48 ms | +34%; +25% |
+| `intloop` | 916.7 M | 1159.9 M | +26.5% | 57 ms | +36%; +28% |
+| `mandel` | 235.4 M | 297.2 M | +26.3% | 17 ms | +22%; +35% |
+| `osr` | 1357.4 M | 1734.3 M | +27.8% | 92 ms | +25%; +27% |
+| `tables` | 2014.7 M | 2796.4 M | +38.8% | 174 ms | +26%; +26% |
+| `strings` | 812.0 M | 882.4 M | +8.7% | 69 ms | +12%; +10% |
+| `sort` | 785.9 M | 1289.8 M | +64.1% | 70 ms | +36%; +43% |
+| SQL machine | 4397.2 M | 5896.0 M | +34.1% | 266 ms | +31%; +30% |
+
+- The first eight are `tests/ast/bench/*.lua` with smaller sizes (`fib(27)`, and loop counts cut 10 to 15 times). `tables`
+  appends to and rewrites an array of 400,000, walks a 100,000-key hash with `pairs` and updates two fields; `strings` builds
+  60,000 pieces and runs `concat`, `gmatch`, `format`, `find`, `upper`, `sub` and `gsub`; `sort` sorts 100,000 integers, then
+  3,000 `table.insert`/`remove` at the front of 1,000. The SQL one inserts 30,000 rows and runs four `SELECT`s five times
+  (a filtered aggregate, one returning rows, a `GROUP BY` and a recursive CTE).
+- A count build always counts, per line and with bytes: `NFCAST_COUNT_LINES` only adds writing the file at exit (under 0.05% of
+  the instructions here). So node counts alone cost the same as lines and bytes.
+- The bytecode interpreter was not measured (it needs a Lua to dump the chunks).
+- The "+3.1%" of `intloop` under "Stats" is of the node counter alone, before the per-line counts were added.
+
 ## Speed
 
 Measured once, on the host compiler (g++ -O2 for this engine, gcc -O2 for the reference Lua 5.4.9), best of three, seconds. Indicative
