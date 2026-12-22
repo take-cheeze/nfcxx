@@ -149,12 +149,13 @@ def sql(path, output):
 
 # jitbytes.lua. The interpreter runs 1000 iterations of each loop. Line 6 and 7 store one element each. Line 17 reads a[k] 1000
 # times and b[k] 950 times; line 22 reads two elements for 500 values of i and one for the other 500; line 25 reads the global id.
+# Lines 5, 9 and 12 also grow arrays from 4 to 1024 places, copying 4 + 8 + ... + 512 = 1020 values (three arrays on line 5).
 INTERP = {
-    5: (0, 3 * 16000),
+    5: (3 * 16320, 3 * (16000 + 16320)),
     6: (0, 16),
     7: (0, 16),
-    9: (0, 16000),
-    12: (16000, 16000),
+    9: (16320, 16000 + 16320),
+    12: (16000 + 16320, 16000 + 16320),
     13: (32000, 16000),
     17: (16000 + 950 * 16, 0),
     18: (16000, 0),
@@ -163,7 +164,7 @@ INTERP = {
     27: (48, 0),  # print, a[1000], c[1000]
 }
 # The machine code takes each loop over after 100 iterations, so it counts the other 900 as the interpreter does: 9/10 of the
-# lines above (line 17: b[k] is read for every one of those). The stores of lines 9, 12 and 13 into growing arrays, the nil of
+# lines above without the growth, which the JIT's counters do not see (line 17: b[k] is read for every one of those). The stores of lines 9, 12 and 13 into growing arrays, the nil of
 # line 18 and the float of line 22 are accesses the code leaves to the interpreter.
 JIT = {
     5: (0, 3 * 14400),

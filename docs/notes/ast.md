@@ -1037,6 +1037,8 @@ first loop is compiled:
   loop (its `nfcast_jit:<chunk>:<line>:<kind>` symbol), its Lua lines, and its calls of the interpreter's helpers (`jit_pow`,
   `jit_call_helper`, ...) with their counts. `callgrind_annotate` and KCachegrind read it. `NFCAST_JIT_COUNT_INSTR=1` writes it per
   instruction instead (`positions: instr line`, the addresses the code was mapped at).
+- The loops' bytes leave out what a table growing copies (the interpreter's counts include it), also for a store the code leaves to
+  the interpreter.
 - `NFCXX_PROFILE_IR=FILE` in a program built with `./nfcxx --profile-ir` (docs/notes/profile-ir.md): each loop is registered with that
   runtime as an object of its own, so the file has the interpreter's C++ functions and the JIT's loops together, each by its Ir.
   A call edge from a loop names the helper by the JIT's name for it (`nfcast::jit::jit_pow`), not by the compiled function's name
