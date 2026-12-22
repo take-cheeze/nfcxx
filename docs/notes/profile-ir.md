@@ -54,6 +54,21 @@ What the figures are, and are not:
   above, made directly; not `memcmp`, `strcpy` or `read`) and the C++ library.
 - The bytes are self costs. The estimated inclusive costs of calls are for `Ir` only.
 
+### Into SQLite
+
+`tools/prof/prof2sql.c` imports the file, with or without the byte events, into
+`ir_lines(run_id, object, file, function, line, instructions, load_bytes, store_bytes, stack_load_bytes, stack_store_bytes,
+unsized)`; the byte columns are NULL without the events. Self costs only.
+
+```
+prof2sql prog.cg DB             # a run of its own
+prof2sql prog.prof DB prog.cg   # added to the run of a --profile profile
+sqlite3 DB 'SELECT file, line, SUM(load_bytes + store_bytes) b FROM ir_lines WHERE run_id = 1 GROUP BY 1, 2 ORDER BY b DESC'
+```
+
+With a profile, nothing checks that the two files are of the same program or input: that is the caller's to arrange. The rows
+are not joined to `sites` (a line's function is a demangled name, a site is an address).
+
 `tests/profile-ir/bytes.c` checks sum, `saxpy`, matrix multiply, a byte fill and the bulk calls against counts worked out by
 hand, in the clone, always, cold and gated modes, and against cachegrind's accesses times their width when valgrind is installed.
 

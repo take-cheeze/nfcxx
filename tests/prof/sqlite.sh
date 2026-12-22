@@ -24,4 +24,14 @@ $cc -std=c11 -O2 -Wall -Wextra -Werror -I lib/prof tests/prof/jitchunk.c lib/pro
 NFCXX_PROFILE="$PWD/$out/jitchunk.prof" "$out/jitchunk" write
 "$out/prof2sql" "$out/jitchunk.prof" "$out/prof.db"
 "$out/jitchunk" check "$out/prof.db"
+# --profile-ir's file by line (tests/prof/irlines.py checks the rows): as a run of its own, with and without the bytes, and
+# added to the run of a --profile profile
+./nfcxx --profile-ir tests/profile-ir/bytes.c -o "$out/irbytes" > "$out/irbytes.build.log" 2>&1
+NFCXX_PROFILE_IR="$PWD/$out/irbytes.cg" NFCXX_PROFILE_IR_BYTES=1 "$out/irbytes" > /dev/null
+NFCXX_PROFILE_IR="$PWD/$out/irplain.cg" "$out/irbytes" > /dev/null
+rm -f "$out/ir.db"
+"$out/prof2sql" "$out/irbytes.cg" "$out/ir.db"
+"$out/prof2sql" "$out/irplain.cg" "$out/ir.db"
+"$out/prof2sql" "$out/cprog_db.prof" "$out/ir.db" "$out/irbytes.cg"
+python3 tests/prof/irlines.py "$out/ir.db" tests/profile-ir/bytes.c "$out/irbytes.cg" "$out/irplain.cg"
 echo "PASS tests/prof sqlite"

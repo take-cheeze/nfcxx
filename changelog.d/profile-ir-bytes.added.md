@@ -1,1 +1,2 @@
 - `--profile-ir` programs also report bytes loaded and stored per source line, with `NFCXX_PROFILE_IR_BYTES=1` (docs/notes/profile-ir.md).
+- `prof2sql` imports a `--profile-ir` file into the `ir_lines` table, on its own or added to a `--profile` run.

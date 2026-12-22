@@ -1,6 +1,8 @@
 /* prof2sql: imports a profile written by lib/prof (format version 1) into a SQLite database.
  *
  *   prof2sql PROFILE DB [CALLGRIND_OUT]
+ *   prof2sql LINES DB                    a callgrind-format file by line (--profile-ir's) as a run of its own
+ *   prof2sql PROFILE DB LINES            the same file, its lines added to the profile's run
  *
  * Each import adds one row to `runs` and one row per site to `sites`. The per-site figures come from walking each thread's
  * calls: calls is the number of enters, inclusive_ns the time between an enter and its exit, and exclusive_ns the same time
@@ -16,6 +18,11 @@
  * count of a C site (docs/notes/profiler.md, "Compute counts"). See cg_* below for how a site is matched to a callgrind
  * function, and tests/prof/callgrind.sh for the cross-check. Without it the column is NULL.
  *
+ * LINES is a callgrind-format file with `positions: line`, as --profile-ir writes it (docs/notes/profile-ir.md). Its self
+ * costs go to ir_lines, one row per object, file, function and line: Ir, and the bytes loaded and stored when the file has
+ * the events Dlb Dsb Slb Ssb Du (NFCXX_PROFILE_IR_BYTES=1; NULL without them). Call lines carry inclusive estimates and are
+ * not stored.
+ *
  * The nfcast JIT's instruction samples (chunk tid 0xFFFFFFFB, docs/notes/profile-format.md, "JIT instruction samples") go to
  * jit_regions, one row per compiled loop, and jit_insns, one row per instruction of it. A region's site is the site of its runs
  * in `sites` (the same hash of the loop's symbol), so the two join on (run_id, site).
@@ -27,6 +34,8 @@
  *   primary key (run_id, site)
  *   jit_regions(run_id, region, site, symbol, name, seq, freed, samples, code), primary key (run_id, region)
  *   jit_insns(run_id, region, offset, length, line, samples), primary key (run_id, region, offset)
+ *   ir_lines(run_id, object, file, function, line, instructions, load_bytes, store_bytes, stack_load_bytes,
+ *            stack_store_bytes, unsized), primary key (run_id, object, file, function, line)
  *
  * The schema version is PRAGMA user_version (SCHEMA_VERSION below). Opening a database runs migrate(): the tables are created
  * if missing, and each column the current schema has but the database lacks is added with ALTER TABLE ... ADD COLUMN. Rows
@@ -599,7 +608,7 @@ static int exec(sqlite3 *db, const char *sql) {
  * of version 1 to version 2. migrate() is column-driven: it adds whichever column of added_columns the table lacks, so a
  * database of any earlier layout reaches the current one.
  */
-#define SCHEMA_VERSION 3 /* 3: jit_regions, jit_insns and the runs.jit_samples_* columns */
+#define SCHEMA_VERSION 4 /* 3: jit_regions, jit_insns and the runs.jit_samples_* columns; 4: ir_lines */
 
 typedef struct {
   const char *table;
@@ -660,7 +669,11 @@ static int migrate(sqlite3 *db) {
                " samples INTEGER NOT NULL, code BLOB NOT NULL, PRIMARY KEY (run_id, region));") != 0 ||
       exec(db, "CREATE TABLE IF NOT EXISTS jit_insns(run_id INTEGER NOT NULL, region INTEGER NOT NULL, offset INTEGER NOT NULL,"
                " length INTEGER NOT NULL, line INTEGER NOT NULL, samples INTEGER NOT NULL,"
-               " PRIMARY KEY (run_id, region, offset), FOREIGN KEY (run_id, region) REFERENCES jit_regions(run_id, region));") != 0)
+               " PRIMARY KEY (run_id, region, offset), FOREIGN KEY (run_id, region) REFERENCES jit_regions(run_id, region));") != 0 ||
+      exec(db, "CREATE TABLE IF NOT EXISTS ir_lines(run_id INTEGER NOT NULL REFERENCES runs(run_id), object TEXT NOT NULL,"
+               " file TEXT NOT NULL, function TEXT NOT NULL, line INTEGER NOT NULL, instructions INTEGER NOT NULL,"
+               " load_bytes INTEGER, store_bytes INTEGER, stack_load_bytes INTEGER, stack_store_bytes INTEGER, unsized INTEGER,"
+               " PRIMARY KEY (run_id, object, file, function, line));") != 0)
     goto fail;
   for (i = 0; i < sizeof added_columns / sizeof added_columns[0]; i++) {
     const column_spec *c = &added_columns[i];
@@ -766,7 +779,144 @@ out:
   return rc;
 }
 
-static int store(sqlite3 *db, const char *source, const importer *im, uint32_t version) {
+/* ---- a callgrind-format file by line (--profile-ir): its self costs into ir_lines ---- */
+
+#define IR_EVENTS 6
+static const char *const ir_event_names[IR_EVENTS] = {"Ir", "Dlb", "Dsb", "Slb", "Ssb", "Du"};
+
+/* the name of a "(id) name", "(id)" or plain name field; NULL on a bad one */
+static const char *ir_name(cg_table *t, const char *s) { return *s == '(' ? cg_name_ref(t, s) : s; }
+
+static int set_name(char **dst, const char *name) {
+  char *copy = name ? strdup(name) : NULL;
+  if (copy == NULL) return 1;
+  free(*dst);
+  *dst = copy;
+  return 0;
+}
+
+static int store_lines(sqlite3 *db, sqlite3_int64 run_id, FILE *f) {
+  cg_table obs, files, fns; /* only their name compression tables are used */
+  char *line = NULL, *ob = NULL, *fl = NULL, *cur_file = NULL, *fn = NULL;
+  size_t cap = 0;
+  ssize_t n;
+  int column[16], ncolumns = 0, have_ir = 0, have_bytes = 0, saw_positions = 0, skip = 0, rc = 1;
+  uint64_t pos = 0;
+  const char *bad = NULL;
+  sqlite3_stmt *ins = NULL;
+  memset(&obs, 0, sizeof obs);
+  memset(&files, 0, sizeof files);
+  memset(&fns, 0, sizeof fns);
+  /* a position has several cost lines (instructions, bytes; a file named again): they add up */
+  if (sqlite3_prepare_v2(db,
+                         "INSERT INTO ir_lines(run_id, object, file, function, line, instructions, load_bytes, store_bytes,"
+                         " stack_load_bytes, stack_store_bytes, unsized) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+                         " ON CONFLICT(run_id, object, file, function, line) DO UPDATE SET"
+                         " instructions = instructions + excluded.instructions, load_bytes = load_bytes + excluded.load_bytes,"
+                         " store_bytes = store_bytes + excluded.store_bytes,"
+                         " stack_load_bytes = stack_load_bytes + excluded.stack_load_bytes,"
+                         " stack_store_bytes = stack_store_bytes + excluded.stack_store_bytes, unsized = unsized + excluded.unsized;",
+                         -1, &ins, NULL) != SQLITE_OK) {
+    fprintf(stderr, "prof2sql: %s\n", sqlite3_errmsg(db));
+    goto out;
+  }
+  while (bad == NULL && (n = getline(&line, &cap, f)) != -1) {
+    char *s = line;
+    if (n > 0 && s[n - 1] == '\n') s[n - 1] = '\0';
+    if (strncmp(s, "positions:", 10) == 0) {
+      if (strcmp(s + 10, " line") != 0) bad = "lines can only be imported from `positions: line`";
+      saw_positions = 1;
+    } else if (strncmp(s, "events:", 7) == 0) {
+      char *tok, *save = NULL;
+      int bytes = 0;
+      for (tok = strtok_r(s + 7, " ", &save); tok && ncolumns < 16; tok = strtok_r(NULL, " ", &save), ncolumns++) {
+        int k;
+        column[ncolumns] = -1;
+        for (k = 0; k < IR_EVENTS; k++)
+          if (strcmp(tok, ir_event_names[k]) == 0) column[ncolumns] = k;
+        if (column[ncolumns] == 0) have_ir = 1;
+        else if (column[ncolumns] > 0) bytes++;
+      }
+      have_bytes = bytes == IR_EVENTS - 1;
+    } else if (strncmp(s, "ob=", 3) == 0) {
+      if (set_name(&ob, ir_name(&obs, s + 3))) bad = "bad object name";
+    } else if (strncmp(s, "fl=", 3) == 0) {
+      if (set_name(&fl, ir_name(&files, s + 3)) || set_name(&cur_file, fl)) bad = "bad file name";
+    } else if (strncmp(s, "fi=", 3) == 0 || strncmp(s, "fe=", 3) == 0) {
+      if (set_name(&cur_file, ir_name(&files, s + 3))) bad = "bad file name";
+    } else if (strncmp(s, "fn=", 3) == 0) {
+      if (set_name(&fn, ir_name(&fns, s + 3)) || (fl && set_name(&cur_file, fl))) bad = "bad function name";
+      /* a called object, file or function: its line may be the one that defines the name's id */
+    } else if (strncmp(s, "cob=", 4) == 0) {
+      if (!ir_name(&obs, s + 4)) bad = "bad object name";
+    } else if (strncmp(s, "cfi=", 4) == 0 || strncmp(s, "cfl=", 4) == 0) {
+      if (!ir_name(&files, s + 4)) bad = "bad file name";
+    } else if (strncmp(s, "cfn=", 4) == 0) {
+      if (!ir_name(&fns, s + 4)) bad = "bad function name";
+    } else if (strncmp(s, "calls=", 6) == 0) {
+      skip = 1;
+    } else if (s[0] == '*' || s[0] == '+' || s[0] == '-' || (s[0] >= '0' && s[0] <= '9')) {
+      uint64_t cost[IR_EVENTS] = {0};
+      char *tok, *save = NULL;
+      int i, k;
+      tok = strtok_r(s, " ", &save);
+      pos = cg_pos(tok, pos);
+      if (skip) {
+        skip = 0;
+        continue;
+      }
+      for (i = 0; i < ncolumns && (tok = strtok_r(NULL, " ", &save)) != NULL; i++)
+        if (column[i] >= 0) cost[column[i]] = strtoull(tok, NULL, 10);
+      if (!saw_positions || !have_ir || fn == NULL) {
+        bad = "a cost line before positions, events: Ir and fn=";
+        continue;
+      }
+      sqlite3_reset(ins);
+      sqlite3_bind_int64(ins, 1, run_id);
+      sqlite3_bind_text(ins, 2, ob ? ob : "", -1, SQLITE_STATIC);
+      sqlite3_bind_text(ins, 3, cur_file ? cur_file : "", -1, SQLITE_STATIC);
+      sqlite3_bind_text(ins, 4, fn, -1, SQLITE_STATIC);
+      sqlite3_bind_int64(ins, 5, (sqlite3_int64)pos);
+      sqlite3_bind_int64(ins, 6, (sqlite3_int64)cost[0]);
+      for (k = 1; k < IR_EVENTS; k++) {
+        if (have_bytes) sqlite3_bind_int64(ins, 6 + k, (sqlite3_int64)cost[k]);
+        else sqlite3_bind_null(ins, 6 + k);
+      }
+      if (sqlite3_step(ins) != SQLITE_DONE) bad = sqlite3_errmsg(db);
+    }
+  }
+  if (bad == NULL && ferror(f)) bad = "read error";
+  if (bad == NULL && !(saw_positions && have_ir)) bad = "no positions and events: Ir lines";
+  if (bad != NULL) fprintf(stderr, "prof2sql: %s\n", bad);
+  else rc = 0;
+out:
+  sqlite3_finalize(ins);
+  free(line);
+  free(ob);
+  free(fl);
+  free(cur_file);
+  free(fn);
+  free_callgrind(&obs);
+  free_callgrind(&files);
+  free_callgrind(&fns);
+  return rc;
+}
+
+/* whether F's positions are lines (--profile-ir), rather than the instr line of --dump-instr=yes; F is rewound */
+static int by_line(FILE *f) {
+  char buf[256];
+  int r = 0;
+  while (fgets(buf, sizeof buf, f) != NULL)
+    if (strncmp(buf, "positions:", 10) == 0) {
+      r = strcmp(buf + 10, " line\n") == 0;
+      break;
+    }
+  rewind(f);
+  return r;
+}
+
+/* The run of IM (read from SOURCE), and the lines of LINES when not NULL, in one transaction. */
+static int store(sqlite3 *db, const char *source, const importer *im, uint32_t version, FILE *lines) {
   sqlite3_stmt *ins_run = NULL, *ins_site = NULL;
   sqlite3_int64 run_id;
   size_t i;
@@ -816,12 +966,14 @@ static int store(sqlite3 *db, const char *source, const importer *im, uint32_t v
     if (sqlite3_step(ins_site) != SQLITE_DONE) goto out;
   }
   if (store_jit(db, run_id, im) != 0) goto out;
+  if (lines != NULL && store_lines(db, run_id, lines) != 0) goto out;
   rc = 0;
 out:
   sqlite3_finalize(ins_run);
   sqlite3_finalize(ins_site);
   if (rc != 0) {
-    fprintf(stderr, "prof2sql: %s\n", sqlite3_errmsg(db));
+    /* a bad JIT chunk or line file has said why already */
+    if (sqlite3_errcode(db) != SQLITE_OK && sqlite3_errcode(db) != SQLITE_DONE) fprintf(stderr, "prof2sql: %s\n", sqlite3_errmsg(db));
     exec(db, "ROLLBACK;");
     return 1;
   }
@@ -843,19 +995,32 @@ int main(int argc, char **argv) {
   sqlite3 *db = NULL;
   importer im;
   uint32_t version = 0;
+  FILE *lines = NULL;
+  char head[20] = {0};
   int rc;
-  if (argc != 3 && argc != 4) return die("usage: prof2sql PROFILE DB [CALLGRIND_OUT]");
+  if (argc != 3 && argc != 4) return die("usage: prof2sql PROFILE DB [CALLGRIND_OUT | LINES], or prof2sql LINES DB");
   f = fopen(argv[1], "rb");
   if (f == NULL) {
     fprintf(stderr, "prof2sql: cannot open %s: %s\n", argv[1], strerror(errno));
     return 1;
   }
   memset(&im, 0, sizeof im);
-  rc = read_profile(f, &im, &version);
-  fclose(f);
-  if (rc != 0) {
-    free_importer(&im);
-    return rc;
+  if (fread(head, 1, sizeof head - 2, f) == sizeof head - 2 && strcmp(head, "# callgrind format") == 0) {
+    /* lines alone: a run with no events */
+    if (argc != 3) {
+      fclose(f);
+      return die("a callgrind-format PROFILE takes no third argument");
+    }
+    rewind(f);
+    lines = f;
+  } else {
+    rewind(f);
+    rc = read_profile(f, &im, &version);
+    fclose(f);
+    if (rc != 0) {
+      free_importer(&im);
+      return rc;
+    }
   }
   if (argc == 4) {
     cg_table cg;
@@ -865,25 +1030,31 @@ int main(int argc, char **argv) {
       free_importer(&im);
       return 1;
     }
-    memset(&cg, 0, sizeof cg);
-    rc = read_callgrind(cf, &cg);
-    fclose(cf);
-    if (rc == 0) map_callgrind(&im, &cg);
-    free_callgrind(&cg);
-    if (rc != 0) {
-      free_importer(&im);
-      return rc;
+    if (by_line(cf)) {
+      lines = cf;
+    } else {
+      memset(&cg, 0, sizeof cg);
+      rc = read_callgrind(cf, &cg);
+      fclose(cf);
+      if (rc == 0) map_callgrind(&im, &cg);
+      free_callgrind(&cg);
+      if (rc != 0) {
+        free_importer(&im);
+        return rc;
+      }
     }
   }
   if (sqlite3_open(argv[2], &db) != SQLITE_OK) {
     fprintf(stderr, "prof2sql: cannot open %s: %s\n", argv[2], sqlite3_errmsg(db));
     sqlite3_close(db);
     free_importer(&im);
+    if (lines != NULL) fclose(lines);
     return 1;
   }
   rc = migrate(db);
-  if (rc == 0) rc = store(db, argv[1], &im, version);
+  if (rc == 0) rc = store(db, argv[1], &im, version, lines);
   sqlite3_close(db);
+  if (lines != NULL) fclose(lines);
   free_importer(&im);
   return rc;
 }
