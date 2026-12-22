@@ -37419,7 +37419,7 @@ void mrbbc_eval_string(MV *dst, const MV *recv, const char *name, const MV *src)
  * Float, for the ids of Process::CLOCK_REALTIME, CLOCK_MONOTONIC and CLOCK_PROCESS_CPUTIME_ID (Linux's 0, 1 and 2).
  * GC.stat is a Hash of the collector's count, heap_live_slots (the objects not swept) and total_allocated_objects. These
  * are the classes only when the program defines no class of the name. */
-static const char *const sys_names[] = {"Thread", "Process", "GC", "Math"};
+static const char *const sys_names[] = {"Thread", "Process", "GC", "Math", "ObjectSpace"};
 
 static int sys_name(const char *name) {
   size_t i;
@@ -37435,7 +37435,7 @@ static MClass *sys_class(const char *name) {
     while (strcmp(name, sys_names[i]) != 0) i++;
     c = gc_alloc(GC_CLS, sizeof *c);
     c->name = sys_names[i];
-    c->is_module = strcmp(name, "Math") == 0 || strcmp(name, "Process") == 0 || strcmp(name, "GC") == 0;
+    c->is_module = strcmp(name, "Thread") != 0;
     c->super = object_cls();
     meth_epoch++;
     register_class(c);
@@ -37547,6 +37547,65 @@ static void thread_aset(const MV *key, const MV *v) {
 #if !MRBBC_SEPARATE_GEMS
 #include "mrbrt_gem_math.c"
 #endif
+
+/* ObjectSpace.each_object(mod) of a class or module of the program (or a gem's): every live object that is one, after a full
+ * collection, in an Array made before any of them is yielded. With a block each is yielded and the value is their count;
+ * without one the value is an enumerator of them. A builtin class or module, or no argument, is a NotImplementedError: the
+ * heap holds the runtime's own objects too, and not every value of those classes. */
+typedef struct EachObj { MClass *mod; MV *out; long n; } EachObj;
+static void each_object_cb(GCHdr *h, void *ctx) {
+  EachObj *e = ctx;
+  MV v;
+  if (h->kind != GC_OBJ) return;
+  set_obj(&v, MRBBC_OBJ, (MObj *)(void *)(h + 1));
+  if (obj_of(&v)->cls == NULL || !(has_ancestor(obj_of(&v)->cls, e->mod) || extends_module(&v, e->mod))) return;
+  if (e->out != NULL) {
+    MAry *a = ary_of(e->out);
+    if (a->len >= e->n) return;
+    rc_push_item(&a->items[a->len++], v);
+  } else {
+    e->n++;
+  }
+}
+
+void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  EachObj e = {NULL, NULL, 0};
+  long i;
+  int k;
+  if (!sys_is(recv, "ObjectSpace")) no_method("each_object", recv);
+  if (argc == 0) mrbbc_raise("NotImplementedError", "ObjectSpace.each_object of every object is not lowered yet");
+  if (tag_of(mod) != MRBBC_CLS) mrbbc_raise("TypeError", "class or module required");
+  e.mod = cls_of(mod);
+  for (k = 0; k < BC_COUNT; k++)
+    if (builtin_cls(k) == e.mod) break;
+  if (k < BC_COUNT || e.mod == object_cls())
+    mrbbc_raise("NotImplementedError", "ObjectSpace.each_object of a builtin class is not lowered yet");
+  mrbbc_gc_enter(&frame, roots, 6);
+  rc_fput(&roots[0], *mod);
+  if (blk != NULL) rc_fput(&roots[1], *blk);
+  gc_collect();
+  gc_each_object(each_object_cb, &e);
+  rc_fput(&roots[2], new_ary_value(e.n));
+  e.out = &roots[2];
+  gc_each_object(each_object_cb, &e);
+  if (tag_of(&roots[1]) == MRBBC_NIL) {
+    MV each;
+    rc_fput(&roots[3], roots[2]);
+    mrbbc_sym(&roots[4], "each");
+    mrbbc_to_enum(&each, &roots[3], 1);
+    rc_fput(dst, each);
+  } else {
+    for (i = 0; i < ary_of(&roots[2])->len; i++) {
+      rc_fput(&roots[4], ary_of(&roots[2])->items[i]); /* roots[3] is the yield's self slot (nil), [4] its argument */
+      mrbbc_yield(&roots[5], &roots[1], &roots[3], 1);
+      if (mrbbc_unwinding()) break;
+    }
+    rc_fput(dst, int_value(ary_of(&roots[2])->len));
+  }
+  mrbbc_gc_leave(&frame);
+}
 
 static void sys_send0(MV *dst, const MV *recv, int m) {
   if (m == MRBBC_M_START) {

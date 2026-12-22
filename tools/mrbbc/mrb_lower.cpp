@@ -7522,7 +7522,7 @@ std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::
     if (w.op != mrb::OP_GETCONST && w.op != mrb::OP_GETMCNST) return "";
     const std::string name = sym_at(irep, w.args.at(1), w.pc);
     if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils" && name != "Process" && name != "Open3" &&
-        name != "Base64" && name != "SecureRandom")
+        name != "Base64" && name != "SecureRandom" && name != "ObjectSpace")
       return "";
     if (w.op == mrb::OP_GETMCNST) {
       // `::File`: the OCLASS right before it put Object in the same register
@@ -10508,6 +10508,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
+  // ObjectSpace.each_object on the constant ObjectSpace is the host's also when the program defines a method of the name
+  if (name == "each_object" && sh.host_const_recv == "ObjectSpace") dispatch = false;
   // File.basename(path) and File.extname(path) on the constant File: the host's (mrbbc_send_more) also when the program
   // defines a method of the name (a top-level basename, private on every object): File's singleton method comes first
   if (dispatch && !native && !has_blk && n == 1 && k == 0 && mode == SendMode::kDirect && sh.host_const_recv == "File" &&
@@ -10554,6 +10556,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval (call void &\"mrbbc_host_const_send_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
              c.reg(a + n + 1) + " " + c.reg(a + n + 2) + " @\"" + symbol_data(sh, name) + "\"))");
     }
+    return;
+  }
+  // ObjectSpace.each_object(mod) { } of a program that defines none (mrbbc_each_object; another receiver is a NoMethodError).
+  // Stack objects are off for a program that names it (stk_prepare), so every instance is in the heap it walks.
+  if (name == "each_object" && !dispatch && k == 0 && n <= 1) {
+    const std::string mod = n == 1 ? c.reg(a + 1) : nil_block(c, "eomod" + std::to_string(in.pc) + sfx);
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, 0)) : nil_block(c, "eoblk" + std::to_string(in.pc) + sfx);
+    c.line("(eval (call void &\"mrbbc_each_object\" " + c.reg(a) + " " + c.reg(a) + " " + mod + " (const long " + num(n) + ") " +
+           blk + "))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
     return;
   }
   // to_enum(:m, args, key: value) (and with a size block): the keyword Hash is the last argument of the Enumerator, which its
