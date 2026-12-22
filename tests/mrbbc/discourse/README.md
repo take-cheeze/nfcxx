@@ -766,3 +766,10 @@ load path. `mrbbc_discourse_validators.rb` leaves the POP3 validator to this tes
 directory (a scratch directory the driver prepares with language files), the multisite and global settings, a Digest::SHA1 stand-in and
 Faker::Base; `ref_lib/faker.rb` is an empty stand-in for the faker gem on the reference's load path. The `highlight` group found the
 GC-stress bug in `host_class` (a host error was not rescued).
+
+## Batch 10
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch10.rb` compiles `final_destination/connector.rb`, `topic_retriever.rb`,
+`json_api_kit/version_change/declarations.rb` and `json_api_kit/resource.rb` whole (four groups, 24 checks) against CRuby.
+`batch10_fixtures.rb` supplies Socket and Addrinfo.ip, a redis, the embedding lookups, the declaration classes the version change
+builds, and the Resource's (empty) included modules and Edition.
