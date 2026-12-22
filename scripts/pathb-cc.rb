@@ -163,6 +163,8 @@ emitter = ENV["NFCXX_PATHB_EMITTER"].to_s.empty? ? "ssa" : ENV["NFCXX_PATHB_EMIT
 nofp = 0
 nounwind = 0
 vectorize = nil
+fsections = 0   # -ffunction-sections, -fdata-sections: pathb-ssa-build --function-sections, --data-sections
+dsections = 0
 assoc = 0   # --vectorize-assoc: float reductions are vectorized (reassociated), qbe -F
 avx2 = 0
 trapchk = 0
@@ -233,6 +235,10 @@ while !args.empty?
   when "--no-vectorize" then vectorize = 0
   when "--vectorize-assoc" then assoc = 1
   when "--avx2" then avx2 = 1
+  when "-ffunction-sections" then fsections = 1   # a section per function, per object: the last of the two forms wins
+  when "-fno-function-sections" then fsections = 0
+  when "-fdata-sections" then dsections = 1
+  when "-fno-data-sections" then dsections = 0
   when "-funsigned-char", "-fno-signed-char" then uchar = 1; opts << x
   when "-fsigned-char", "-fno-unsigned-char" then uchar = 0; opts << x
   when "-nostdinc", "-ffreestanding" then trapimp = 1; opts << x
@@ -502,6 +508,11 @@ die("pathb-cc: --vectorize-assoc needs --vectorize") if assoc != 0 && vectorize 
 ldopt << "--vectorize-assoc" if assoc != 0
 die("pathb-cc: --avx2 needs --vectorize") if avx2 != 0 && vectorize == 0
 ldopt << "--avx2" if avx2 != 0
+# ELF only (Mach-O's linker drops by symbol, and csky's QBE target already has a section for each); the mruby emitter has no such mode
+if emitter == "ssa" && uname_s == "Linux" && qbe_target != "amd64_win"
+  ldopt << "--function-sections" if fsections != 0
+  ldopt << "--data-sections" if dsections != 0
+end
 trapimp = 1 if nofp != 0
 # --trap-checks is added when asked, or when the free-standing checks need it (the SSA emitter has the mode)
 ldopt << "--trap-checks" if trapchk == 1 || (trapimp == 1 && emitter == "ssa")
@@ -530,6 +541,8 @@ if il_only
   ldopt.delete("--vectorize")   # QBE's own pass: nothing in the IL
   ldopt.delete("--vectorize-assoc")
   ldopt.delete("--avx2")
+  ldopt.delete("--function-sections")   # applied to the IL on its way to QBE
+  ldopt.delete("--data-sections")
 end
 il_opts = il_only ? ["--il=#{out}", "--il-only"] : []
 ssa_args = ["--qbe=#{qbe}", "-o", s_path, *il_opts, *i386opt, *pic, *nopie, *ldopt, *safe, *asan, *prof, *prof_cxx, *debug, ir]

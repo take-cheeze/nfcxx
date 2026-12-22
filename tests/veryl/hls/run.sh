@@ -9,28 +9,51 @@ for need in "$root/build/pathb/cmake/bin/cpfe" "$veryl"; do
   [ -x "$need" ] || { echo "skip: no $need"; exit 0; }
 done
 command -v verilator >/dev/null || { echo "skip: no verilator"; exit 0; }
-kernels="dot clip mix fir matmul pipe"
+kernels="dot clip mix fir matmul pipe matvec axpy pairs"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/src"
 printf '[project]\nname = "hls"\nversion = "0.1.0"\n[build]\nsources = ["src"]\ntarget = {type = "directory", path = "target"}\n' >"$tmp/Veryl.toml"
-# Each kernel twice: with the loops pipelined, then one state after another.
-for mode in "" --no-pipeline; do
-  rm -rf "$tmp/src" "$tmp/target"
-  mkdir "$tmp/src"
+# Each kernel in each mode: with the loops pipelined and two, one or no registers around a multiplier, then one state after
+# another. They are independent, so they run at the same time.
+modes=(--mult-registers=2 --mult-registers=1 --mult-registers=0 --no-pipeline)
+check() {
+  local mode=$1 k=$2 d=$tmp/$1/$2 ir=$2 tb=tb_$2.cpp
+  local -a flags=(--depth=64)
+  local number=0
+  case $k in # the kernels of wide.cpp
+    matvec) flags=(--depth=a=64,x=8,y=8 --lanes=a=4,x=4,y=2 --unroll=4) ;;
+    axpy) flags=(--depth=64 --lanes=a=4,x=4,y=4 --unroll=4) number=1 ;;
+    pairs) flags=(--depth=64 --lanes=a=4,y=4 --unroll=4) number=2 ;;
+  esac
+  case $k in matvec | axpy | pairs) ir=wide tb=tb_wide.cpp ;; esac
+  mkdir -p "$d/src"
+  cp "$tmp/Veryl.toml" "$d/"
+  ruby "$root/scripts/pathb-veryl-emit.rb" --top=$k "${flags[@]}" $mode "$tmp/$ir.ir" >"$d/src/$k.veryl"
+  (cd "$d" && "$veryl" build --quiet)
+  verilator --cc --exe --build -Wno-fatal --top-module hls_$k --Mdir "$d/obj" -CFLAGS "-I$here -DKERNEL=$number" \
+    "$d/target/$k.sv" "$here/$tb" >"$d/log" 2>&1 || { cat "$d/log"; return 1; }
+  "$d/obj/Vhls_$k"
+}
+for k in dot clip mix fir matmul pipe wide; do ruby "$root/scripts/pathb-dump.rb" --ir "$here/$k.cpp" >"$tmp/$k.ir"; done
+pids=()
+for mode in "${modes[@]}"; do
   for k in $kernels; do
-    ruby "$root/scripts/pathb-dump.rb" --ir "$here/$k.cpp" >"$tmp/$k.ir"
-    ruby "$root/scripts/pathb-veryl-emit.rb" --top=$k --depth=64 $mode "$tmp/$k.ir" >"$tmp/src/$k.veryl"
-  done
-  (cd "$tmp" && "$veryl" build --quiet)
-  echo "-- ${mode:-pipelined}"
-  for k in $kernels; do
-    rm -rf "$tmp/obj_$k"
-    verilator --cc --exe --build -Wno-fatal --top-module hls_$k --Mdir "$tmp/obj_$k" -CFLAGS "-I$here" \
-      "$tmp/target/$k.sv" "$here/tb_$k.cpp" >"$tmp/$k.log" 2>&1 || { cat "$tmp/$k.log"; exit 1; }
-    "$tmp/obj_$k/Vhls_$k"
+    (set -e; check "$mode" "$k") >"$tmp/$k$mode.out" 2>&1 &
+    pids+=($!)
   done
 done
+status=0
+n=0
+for mode in "${modes[@]}"; do
+  echo "-- $mode"
+  for k in $kernels; do
+    wait "${pids[n]}" || { echo "FAIL: $k $mode"; status=1; }
+    cat "$tmp/$k$mode.out"
+    n=$((n + 1))
+  done
+done
+[ "$status" = 0 ] || exit 1
 
 # An array of 64 accesses against a memory of 32 must stop with o_error, and a construct outside the subset is refused.
 printf 'extern "C" int quot(int a, int b) { return a / b; }\n' >"$tmp/quot.cpp"

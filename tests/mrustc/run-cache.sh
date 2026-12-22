@@ -11,7 +11,7 @@ check() {
   local status=$1 expected=$2
   shift 2
   : >cache.log
-  "$driver" --cache=objects --cache-log=cache.log main.rs -o program "$@"
+  NFCXX_PATHB_SSA_BUILD_BACKEND=ruby "$driver" --cache=objects --cache-log=cache.log main.rs -o program "$@"
   grep -q "^mrustc $status " cache.log || { cat cache.log; exit 1; }
   [[ $(./program) == "$expected" ]]
   rm program

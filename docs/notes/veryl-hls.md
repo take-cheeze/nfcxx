@@ -24,8 +24,17 @@ tests/veryl/hls/run.sh                             # simulation against the host
   A loop stays unpipelined when an address or the loop condition depends on the previous iteration's load, when it
   branches or has an inner loop, or when a value other than a `phi` of its header is used after it. `--no-pipeline`
   turns this off.
+- In a pipeline a product of two variables has registers before and after the multiplier, two more stages. An iteration
+  still starts every cycle, but each entry to the loop costs two cycles more. `--mult-registers=1` leaves out the ones
+  before, `0` both. A loop where the product feeds its own next iteration's operands gets none.
 - A pointer parameter `p` is a memory port (`o_p_addr`, `i_p_rdata`, `o_p_we`, `o_p_wdata`) on a synchronous RAM of
   `--depth` elements outside the module (`--depth=64,w=1024` gives `w` another size). An index outside it stops the module with `o_error`.
+- `--unroll=N` writes out each innermost loop that always runs the same number of times, at most N (not the loops around
+  it), and `--lanes=a=4` makes the port of `a` four elements wide, with a write enable for each. A pipelined loop can then
+  touch up to four elements of `a` an iteration, if their indices differ by constants and they are in one row (elements
+  4r to 4r+3). What cannot be decided when it is compiled is checked when it runs: a group that crosses rows raises `o_error`, although the
+  C++ is valid. Stores have to fill the row. What one iteration adds to a running sum is added up as a tree first, with
+  a register after every two additions. Both options are off by default.
 - A scalar parameter is an input. `i_start` starts a call, `o_done` and `o_result` end it.
 
 ## Accepted subset
@@ -38,7 +47,8 @@ indexed from a pointer parameter. Everything else is refused with exit 3, among 
 
 `tests/veryl/hls`, `--depth=64`. Cycles are from Verilator (`clip` and `pipe` depend on the data: the last trial).
 "Unpipelined" is `--no-pipeline`. Cells are from Yosys `synth_gowin` `stat` of the pipelined module alone. MHz is from
-`nextpnr` with a block RAM on each port, in a throwaway harness that is not in the repository.
+`nextpnr` with a block RAM on each port, in a throwaway harness that is not in the repository. All of it is with
+`--mult-registers=0`; the default has more cycles for `dot`, `fir` and `matmul` (below).
 
 | Kernel | Cycles unpipelined | Cycles | Flip-flops | LUTs | ALU | MULT18X18 | MHz |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -86,12 +96,20 @@ the PLL's dividers changed between them, against nextpnr's estimate for the same
 
 With small LUTs untimed the estimates were 105 to 186 MHz.
 
+These were measured without registers around the multiplier. With them (144 MHz was the highest tried):
+
+| Kernel | Registers | Cycles | Highest right MHz | Time |
+| --- | --- | --- | --- | --- |
+| `dot` | 0, 1, 2 | 68, 69, 70 | 99, 108, 144 | 0.69, 0.64, 0.49 us |
+| `fir` | 0, 1, 2 | 1162, 1226, 1290 | 90, 108, 135 | 12.9, 11.4, 9.6 us |
+| `matmul` | 0, 1, 2 | 786, 850, 914 | 90, 117, 144 | 8.7, 7.3, 6.3 us |
+
 ## Not done
 
-- A multiplier is chained with the RAM before it and the adder after it in one cycle, which limits `dot`, `fir` and
-  `matmul`. Its pipeline registers are not used.
+- Outside a pipelined loop a multiplier is still chained with what is before and after it in one cycle. The registers
+  around it are flip-flops of the fabric, not the ones inside the DSP block.
 - Each entry to a pipelined loop fills and drains it, so short inner loops gain less. Outer loops are not flattened.
-- No loop with more than one access to a memory an iteration, no unrolling, bit-width narrowing or resource sharing.
+- Several accesses to a memory an iteration only within a row of `--lanes`, no partial unrolling, no bit-width narrowing or resource sharing.
   No limit on the logic chained into one cycle.
 - An out-of-range index stops a pipeline with `o_error`; what earlier iterations still had in flight is not stored.
 
@@ -115,14 +133,28 @@ and `numpy` Python packages; `PYTHON=` names the interpreter):
 
 | layers | cycles |
 | --- | --- |
-| 64 to 16 | 1364 |
-| 64 to 32 to 10 | 3257 |
-| 784 to 32 to 10 | 26297 |
+| 64 to 16 | 1396 |
+| 64 to 32 to 10 | 3341 |
+| 784 to 32 to 10 | 26381 |
 
 The last has the sizes of a digit classifier but random weights. With every RAM in block RAM (and a harness that only
 loads them) it takes 17 of the Tang Nano 20K's 46 block RAMs, 3 multipliers and about 2100 LUT4, and places and routes
-at 112 MHz, so 26297 cycles would be about 1 ms at the board's 27 MHz. The tool also reports hold-time violations; the
-ten worst, which are all it lists, start at the harness's load register. It has not run on a board.
+at 112 MHz, so 26381 cycles would be about 1 ms at the board's 27 MHz. The tool also reports hold-time violations; the
+ten worst, which are all it lists, start at the harness's load register.
+
+`--lanes=2|4|8` computes that many products a cycle. `x`, `w<i>` and `h<i>` are then that many elements wide, the inputs of every
+layer have to be a multiple, and `weights<i>.bin` has one output's weights after another. On the board, 100 inputs each equal
+to onnxruntime:
+
+| Layers | Products a cycle | Cycles | MHz | Time |
+| --- | --- | --- | --- | --- |
+| 64 to 16 | 1 | 1396 | 81 | 17.2 us |
+| 64 to 16 | 8 | 532 | 81 | 6.6 us |
+| 784 to 32 to 10 | 1 | 26381 | 72 | 366 us |
+| 784 to 32 to 10 | 4 | 7367 | 72 | 102 us |
+
+In simulation the last takes 4233 cycles with 8. The two-layer models miss 81 MHz in nextpnr's estimate (77). Of the 33
+cycles an output of the first layer takes with 8, only 8 start products; the rest fills and drains the pipeline and searches.
 
 ## Aliasing
 

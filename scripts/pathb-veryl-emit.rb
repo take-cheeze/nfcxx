@@ -7,7 +7,14 @@
 # synchronous RAM of --depth elements (ARRAY=N: another size for that parameter) outside the module, read data one cycle after the address. An index outside it
 # raises o_error.
 # Anything not handled is refused (exit 3), never dropped.
-#   scripts/pathb-veryl-emit.rb --top=NAME --depth=N[,ARRAY=N...] [--module=NAME] [--no-pipeline] FILE.ir > kernel.veryl
+# In a pipeline a product of two variables gets registers around the multiplier (--mult-registers): 1 after it, 2 (the
+# default) before it as well, 0 none.
+# For several iterations at once: --unroll=N writes out each innermost loop that always runs the same number of times, at
+# most N, and --lanes=ARRAY=N makes the port of ARRAY N elements wide (N a power of two that divides its depth). A pipeline
+# can then use up to N elements an iteration if they are in one row, elements r*N to r*N+N-1, and at a constant distance
+# from each other. A group that is not in one row raises o_error, as an index outside the array does.
+#   scripts/pathb-veryl-emit.rb --top=NAME --depth=N[,ARRAY=N...] [--module=NAME] [--no-pipeline] [--mult-registers=N]
+#     [--unroll=N] [--lanes=ARRAY=N,...] FILE.ir > kernel.veryl
 require "rbconfig"
 
 def refuse(why)
@@ -19,11 +26,13 @@ opts = {}
 file = nil
 ARGV.each do |arg|
   if arg == "--no-pipeline" then opts["no-pipeline"] = true
-  elsif arg =~ /\A--(top|depth|module)=(.+)\z/ then opts[$1] = $2
+  elsif arg =~ /\A--(top|depth|module|mult-registers|unroll|lanes)=(.+)\z/ then opts[$1] = $2
   else file = arg
   end
 end
-abort "usage: pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] [--no-pipeline] FILE.ir" unless file && opts["top"] && opts["depth"]
+abort "usage: pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] [--no-pipeline] [--mult-registers=0|1|2] [--unroll=N] [--lanes=ARRAY=N,...] FILE.ir" unless file && opts["top"] && opts["depth"]
+mult_registers = Integer(opts.fetch("mult-registers", "2"))
+abort "--mult-registers is 0, 1 or 2" unless (0..2).cover?(mult_registers)
 default_depth = nil
 depth_of = {}
 opts["depth"].split(",").each do |part|
@@ -31,6 +40,10 @@ opts["depth"].split(",").each do |part|
   name ? depth_of[name] = Integer(n) : default_depth = Integer(n)
 end
 abort "--depth must be at least 2" if [default_depth, *depth_of.values].compact.any? { |n| n < 2 }
+
+lanes_of = opts.fetch("lanes", "").split(",").to_h { |part| part =~ /\A(\w+)=(\d+)\z/ ? [$1, $2.to_i] : abort("--lanes is ARRAY=N,...") }
+abort "--lanes: a power of two, at least 2" unless lanes_of.values.all? { |n| n >= 2 && n & (n - 1) == 0 }
+unroll = Integer(opts.fetch("unroll", "0"))
 
 text = IO.popen([RbConfig.ruby, "#{__dir__}/pathb-ssa.rb", file], &:read)
 abort "pathb-veryl-emit: pathb-ssa.rb failed" unless $?.success?
@@ -73,9 +86,14 @@ params.each do |p|
 end
 ret = fn.find { |x| x.is_a?(Array) && x[0] == "ret" && x.size == 2 }[1]
 ret_width = ret == "void" ? 0 : int_type.call(ret)[0]
-abits = depths.transform_values { |n| (n - 1).bit_length }
-unknown = depth_of.keys - depths.keys
-abort "--depth names no pointer parameter: #{unknown.join(', ')}" unless unknown.empty?
+{ "depth" => depth_of, "lanes" => lanes_of }.each do |option, given|
+  unknown = given.keys - depths.keys
+  abort "--#{option} names no pointer parameter: #{unknown.join(', ')}" unless unknown.empty?
+end
+lanes = depths.to_h { |name, _| [name, lanes_of.fetch(name, 1)] }
+lanes.each { |name, n| abort "--lanes=#{name}=#{n} needs a depth of two rows or more, all of them full" if depths[name] % n != 0 || depths[name] / n < 2 }
+column_bits = lanes.transform_values { |n| (n - 1).bit_length }
+abits = depths.to_h { |name, n| [name, (n / lanes[name] - 1).bit_length] } # of the row
 refuse "a local that stays in memory" if fn.any? { |x| x.is_a?(Array) && x[0] == "slot" }
 blocks = fn.select { |x| x.is_a?(Array) && x[0] == "bb" }.to_h { |x| [x[1], x.drop(2)] }
 
@@ -124,11 +142,144 @@ loop do
   end
 end
 
+# The body of the loop with header `head`, if that is one path of blocks: [blocks, exit, whether the condition ends it].
+loop_at = lambda do |head, pred_count|
+  term = blocks[head].last
+  next unless term[0] == "condbr"
+  found = nil
+  [[term[2], term[3], false], [term[3], term[2], true]].each do |first_block, other, neg|
+    path = []
+    l = first_block
+    while l != head && !path.include?(l) && pred_count[l] == 1 && blocks[l].last[0] == "br" && blocks[l].none? { |i| i[0] == "phi" }
+      path << l
+      l = blocks[l].last[1]
+    end
+    found = [path, other, neg] if l == head && !path.empty?
+  end
+  found
+end
+count_preds = lambda do
+  count = Hash.new(0)
+  blocks.each_key { |l| successors.call(l).each { |to| count[to] += 1 } }
+  count
+end
+constant = ->(o) { o.is_a?(Array) && o[0] == "const" }
+number_of = ->(o) { o[2] == "true" ? 1 : o[2] == "false" ? 0 : Integer(o[2]) }
+substitute = ->(x, env) { x.is_a?(Array) ? x.map { |y| substitute.call(y, env) } : env.fetch(x, x) }
+
+# --unroll: a loop whose condition is known in every iteration becomes its iterations one after another.
+FOLD = { "wadd" => :+, "wsub" => :-, "wmul" => :*, "and" => :&, "or" => :|, "xor" => :^, "eq" => :==, "ne" => :!=,
+         "lt.s" => :<, "lt.u" => :<, "le.s" => :<=, "le.u" => :<= }.freeze
+# The value of a "let", if that takes no hardware: a constant or another value.
+fold = lambda do |type, rv|
+  next rv if rv.is_a?(String) || constant.call(rv)
+  op = rv[0]
+  a, b = rv[2], rv[3]
+  as_type = lambda do |v|
+    next ["const", type, v == 0 ? "false" : "true"] if strip.call(type) == "bool"
+    w, signed = int_type.call(type)
+    v &= (1 << w) - 1
+    ["const", type, (signed && v[w - 1] == 1 ? v - (1 << w) : v).to_s]
+  end
+  if op == "wadd" && constant.call(b) && number_of.call(b) == 0 then a
+  elsif op == "wadd" && constant.call(a) && number_of.call(a) == 0 then b
+  elsif op == "iconv" && constant.call(a) then as_type.call(number_of.call(a))
+  elsif FOLD[op] && constant.call(a) && constant.call(b)
+    v = number_of.call(a).send(FOLD[op], number_of.call(b))
+    as_type.call(v == true ? 1 : v == false ? 0 : v)
+  end
+end
+copies = 0
+if unroll > 0
+  pred_count = count_preds.call
+  innermost = blocks.keys.select { |head| loop_at.call(head, pred_count) } # not the loops around those
+  innermost.each do |head|
+    chain, exit_to, negate = loop_at.call(head, pred_count)
+    term = blocks[head].last
+    phis, header = blocks[head][0...-1].partition { |i| i[0] == "phi" }
+    next unless phis.all? { |i| i.size == 5 }
+    body = chain.flat_map { |l| blocks[l][0...-1] }
+    env = phis.to_h { |i| [i[1], i.drop(3).find { |x| x[0] != chain.last }[1]] }
+    out = []
+    names = copies
+    issue = lambda do |instrs|
+      instrs.each do |i|
+        i = substitute.call(i, env.reject { |k, _| k == i[1] && i[0] == "let" })
+        next out << i unless i[0] == "let"
+        value = fold.call(i[2], i[3])
+        next env[i[1]] = value if value
+        env[i[1]] = "%u#{names += 1}"
+        out << ["let", env[i[1]], *i.drop(2)]
+      end
+    end
+    done = (0..unroll).any? do |trip|
+      issue.call(header)
+      cond = substitute.call(term[1], env)
+      break false unless constant.call(cond)
+      next true if (number_of.call(cond) == 1) == negate
+      break false if trip == unroll
+      issue.call(body)
+      env = env.merge(phis.to_h { |i| [i[1], substitute.call(i.drop(3).find { |x| x[0] == chain.last }[1], env)] })
+      false
+    end
+    next unless done
+    copies = names
+    chain.each { |l| blocks.delete(l) }
+    blocks[head] = [*out, ["br", exit_to]]
+    blocks.each { |l, instrs| blocks[l] = substitute.call(instrs, env) unless l == head }
+  end
+end
+
+# What a loop adds to a running sum in one iteration is added up first, as a balanced tree, so that only one addition
+# depends on the iteration before. `sums` are the ones with a register after them. Additions wrap around, so their order does not matter.
+sums = []
+if unroll > 0
+  uses = Hash.new(0)
+  count_uses = ->(x) { x.is_a?(Array) ? x.each { |y| count_uses.call(y) } : uses[x] += 1 }
+  blocks.each_value { |instrs| instrs.each { |i| count_uses.call(i[0] == "let" ? i.drop(3) : i[0] == "phi" ? i.drop(3) : i) } }
+  pred_count = count_preds.call
+  blocks.each_key do |head|
+    chain, = loop_at.call(head, pred_count)
+    next unless chain
+    made_in = chain.flat_map { |l| blocks[l].select { |i| i[0] == "let" }.map { |i| [i[1], [l, i]] } }.to_h
+    blocks[head].select { |i| i[0] == "phi" }.each do |phi|
+      total = phi.drop(3).find { |x| x[0] == chain.last }[1]
+      next unless total.is_a?(String) && made_in.key?(total)
+      inner = []
+      leaves = lambda do |o|
+        _, let = made_in[o] if o.is_a?(String)
+        next [o] unless let && let[3][0] == "wadd" && let[2] == phi[2] && (o == total || uses[o] == 1)
+        inner << o unless o == total
+        leaves.call(let[3][2]) + leaves.call(let[3][3])
+      end
+      terms = leaves.call(total)
+      next unless terms.count(phi[1]) == 1 && terms.size > 2
+      terms.delete(phi[1])
+      at, let = made_in[total]
+      added = []
+      (1..).each do |level|
+        break if terms.size == 1
+        terms = terms.each_slice(2).map do |a, b|
+          next a unless b
+          added << ["let", "%u#{copies += 1}", phi[2], [*let[3][0, 2], a, b]]
+          added.last[1]
+        end
+        sums.concat(terms) if level.even? || terms.size == 1 # a register after every two additions
+      end
+      sums.uniq!
+      chain.each { |l| blocks[l].reject! { |i| i[0] == "let" && inner.include?(i[1]) } }
+      place = blocks[at].index { |i| i[0] == "let" && i[1] == total }
+      blocks[at][place, 1] = [*added, ["let", total, phi[2], [*let[3][0, 2], phi[1], terms[0]]]]
+    end
+  end
+end
+
 registers = [] # [name, width]: phi values and the value each load last read
 wires = []     # [name, width]: everything else, so dependent operations chain within a cycle
 addresses = {} # "%6" => [pointer register, index operand]
 loads = {}     # "%7" => pointer register
 defs = {}      # "%3" => the operands its wire reads
+lets = {}      # "%3" => what it is computed from
 declare = lambda do |reg, type, list|
   w, s = int_type.call(type)
   name = "v_#{reg.delete_prefix('%')}"
@@ -148,6 +299,7 @@ blocks.each_value do |instrs|
       next if %w[index bitcast].include?(rv[0]) && strip.call(type).is_a?(Array)
       declare.call(reg, type, wires)
       registers << ["r_#{reg.delete_prefix('%')}", values[reg][1]] if rv[0] == "load"
+      lets[reg] = rv
     end
   end
 end
@@ -155,6 +307,7 @@ end
 literal = ->(w, v) { "#{w}'h#{(v & ((1 << w) - 1)).to_s(16)}" }
 stage = {}      # value of a pipelined loop => the stage that has it
 reading = [nil] # the stage whose logic is being printed, nil outside a pipeline
+widened = {}   # value => the narrower value it extends, delayed in its place
 delayed = Hash.new(0) # value => the last stage that reads a delayed copy of it
 named = lambda do |o|
   name = values[o][0]
@@ -182,8 +335,11 @@ width_of = ->(o) { o.is_a?(Array) ? int_type.call(o[1])[0] : values.fetch(o)[1] 
 # The value of operand o at w bits, extended by its own signedness.
 resize = lambda do |o, w|
   return literal.call(w, o[2] == "true" ? 1 : Integer(o[2])) if o.is_a?(Array) && o[0] == "const" && o[2] != "false"
-name, from, signed = values[o] || [nil, width_of.call(o), false]
-name = operand.call(o)
+  _, from, signed = values[o] || [nil, width_of.call(o), false]
+  if reading[0] && widened.key?(o) && stage.fetch(o, reading[0]) < reading[0] && w <= from
+    next resize.call(widened[o], w)
+  end
+  name = operand.call(o)
   if from == w then name
   elsif from > w then "#{name}[#{w - 1}:0]"
   elsif signed then "{#{name}[#{from - 1}] repeat #{w - from}, #{name}}"
@@ -219,6 +375,9 @@ blocks.each_value do |instrs|
       refuse "load from something other than a pointer parameter" unless base
       loads[reg] = base
     else
+      if rv[0] == "iconv" && rv[2].is_a?(String) && strip.call(i[2]) != "bool" && width_of.call(rv[2]) < values[reg][1]
+        widened[reg] = rv[2]
+      end
       defs[reg] = if rv.is_a?(String) || rv[0] == "const" then [rv]
                   elsif rv[0] == "select" then rv.drop(1)
                   elsif %w[iconv not wneg cshl cshr].include?(rv[0]) then [rv[2]]
@@ -231,26 +390,43 @@ end
 # A pipeline: an innermost loop whose body is one path, with each memory accessed at most once an iteration, so that no
 # order between iterations has to be kept. A new iteration starts each cycle. Values live in the stage that has them:
 # a load's data one stage after its address, a phi in the stage that computes its next value.
+# An index as a sum: its low 32 bits are the sum of value * factor, and of the factor of nil.
+linear = lambda do |o|
+  next { nil => number_of.call(o) } if constant.call(o)
+  rv = lets[o]
+  op, _, a, b = rv.is_a?(Array) ? rv : nil
+  scaled = ->(x, by) { linear.call(x).transform_values { |v| v * by } }
+  wide = ->(x) { constant.call(x) || values[x][1] >= 32 } # narrower ones wrap around earlier
+  next linear.call(rv) if rv.is_a?(String)
+  next { o => 1 } unless wide.call(o)
+  case op
+  when "wadd", "wsub" then linear.call(a).merge(scaled.call(b, op == "wadd" ? 1 : -1)) { |_, x, y| x + y }
+  when "wmul"
+    if constant.call(b) then scaled.call(a, number_of.call(b))
+    elsif constant.call(a) then scaled.call(b, number_of.call(a))
+    else { o => 1 }
+    end
+  when "cshl" then constant.call(b) ? scaled.call(a, 1 << number_of.call(b)) : { o => 1 }
+  when "iconv" then wide.call(a) ? linear.call(a) : { o => 1 }
+  else { o => 1 }
+  end
+end
+# The distance of index b from index a if it is constant.
+distance = lambda do |a, b|
+  difference = linear.call(b).merge(linear.call(a).transform_values(&:-@)) { |_, x, y| x + y }
+  fixed = difference.delete(nil) || 0
+  next unless difference.values.all? { |v| v % (1 << 32) == 0 }
+  fixed %= 1 << 32
+  fixed[31] == 1 ? fixed - (1 << 32) : fixed
+end
 owner = {}
 pipelines = {} # header => {body:, exit:, instrs:, stages:, accesses:, cond:, negate:}
-pred_count = Hash.new(0)
-blocks.each_key { |l| successors.call(l).each { |to| pred_count[to] += 1 } }
+pred_count = count_preds.call
+column = {} # load of a memory with lanes => its element of the row, if that is always the same one
 blocks.each do |head, instrs|
   break if opts["no-pipeline"]
   term = instrs.last
-  next unless term[0] == "condbr"
-  chain = nil
-  exit_to = nil
-  negate = false
-  [[term[2], term[3], false], [term[3], term[2], true]].each do |first_block, other, neg|
-    path = []
-    l = first_block
-    while l != head && !path.include?(l) && pred_count[l] == 1 && blocks[l].last[0] == "br" && blocks[l].none? { |i| i[0] == "phi" }
-      path << l
-      l = blocks[l].last[1]
-    end
-    chain, exit_to, negate = path, other, neg if l == head && !path.empty?
-  end
+  chain, exit_to, negate = loop_at.call(head, pred_count)
   next unless chain
   header = instrs[0...-1]
   body = chain.flat_map { |l| blocks[l][0...-1] }
@@ -262,34 +438,66 @@ blocks.each do |head, instrs|
     base, idx = pointer_of.call(addr)
     { instr: i, base: base, idx: idx, data: (i[3] if i[0] == "store") }
   end
-  next if accesses.any? { |x| x[:base].nil? } || accesses.map { |x| x[:base] }.uniq.size != accesses.size
-  local = {}
-  all.each { |i| local[i[1]] = 0 if i[0] == "phi" || (i[0] == "let" && !addresses.key?(i[1])) }
-  of = ->(o) { local.fetch(o, 0) }
-  settled = (0..8).any? do
-    before = local.dup
-    all.each do |i|
-      case i[0]
-      when "phi" then local[i[1]] = of.call(i.drop(3).find { |x| x[0] == chain.last }[1])
-      when "let"
-        next if addresses.key?(i[1])
-        local[i[1]] = if loads.key?(i[1]) then of.call(pointer_of.call(i[3][2])[1]) + 1
-                      else defs[i[1]].map { |o| of.call(o) }.max || 0
-                      end
-      end
+  next if accesses.any? { |x| x[:base].nil? }
+  # Several accesses to one memory are one access if they can only be in the same row: `group` has all of them with their
+  # distance from the lowest one, which stands for them.
+  columns = {}
+  accesses = accesses.group_by { |x| x[:base] }.map do |base, group|
+    next group[0] if group.size == 1
+    n = lanes[pointers[base][0]]
+    from_first = group.map { |x| distance.call(group[0][:idx], x[:idx]) }
+    break unless from_first.all?
+    from_lowest = from_first.map { |d| d - from_first.min }
+    span = from_lowest.max
+    break if span >= n
+    if group[0][:data] # a whole row, each element once
+      break unless group.all? { |x| x[:data] } && from_lowest.sort == [*0...n]
+    else
+      break if group.any? { |x| x[:data] }
+      group.zip(from_lowest) { |x, d| columns[x[:instr][1]] = d } if span == n - 1
     end
-    before == local
+    group[from_lowest.index(0)].merge(group: group.zip(from_lowest), span: span)
   end
-  next unless settled && of.call(term[1]) == 0 # a recurrence through memory, or a condition that waits for data
+  next unless accesses
+  # `local` is the first stage that can use a value. A product is computed in the stage before that, from operands that
+  # were there one stage earlier still (with 2 registers); where that does not work out, without registers.
+  products = all.select { |i| i[0] == "let" && i[3][0] == "wmul" && i[3].drop(2).all?(String) }.map { |i| i[1] }
+  local = nil
+  registered = [mult_registers, 0].uniq.find do |count|
+    local = {}
+    all.each { |i| local[i[1]] = 0 if i[0] == "phi" || (i[0] == "let" && !addresses.key?(i[1])) }
+    extra = products.to_h { |o| [o, count] }
+    sums.each { |o| extra[o] = 1 if local.key?(o) && count > 0 }
+    settled = (0..8).any? do
+      before = local.dup
+      all.each do |i|
+        case i[0]
+        when "phi" then local[i[1]] = local.fetch(i.drop(3).find { |x| x[0] == chain.last }[1], 0)
+        when "let"
+          next if addresses.key?(i[1])
+          local[i[1]] = if loads.key?(i[1]) then local.fetch(pointer_of.call(i[3][2])[1], 0) + 1
+                        else (defs[i[1]].map { |o| local.fetch(o, 0) }.max || 0) + extra.fetch(i[1], 0)
+                        end
+        end
+      end
+      before == local
+    end
+    same = accesses.all? { |x| x[:group].nil? || x[:group].map { |y, _| local.fetch(y[:idx], 0) }.uniq.size == 1 }
+    settled && same && local.fetch(term[1], 0) == 0 # else a recurrence through memory, or a condition that waits for data
+  end
+  next unless registered
+  of = ->(o) { local.fetch(o, 0) }
   # Only the header's phis hold their last value once the pipeline has drained.
   inside = local.keys - header.filter_map { |i| i[1] if i[0] == "phi" }
   outside = blocks.reject { |l, _| l == head || chain.include?(l) }.values.flatten
   next unless (inside & outside).empty?
   accesses.each do |x|
-    x[:stage] = [of.call(x[:idx]), x[:data] ? of.call(x[:data]) : 0].max
+    x[:stage] = [x, *x[:group]&.map(&:first)].map { |y| [of.call(y[:idx]), y[:data] ? of.call(y[:data]) : 0].max }.max
   end
   stages = (local.values + accesses.map { |x| x[:stage] }).max.to_i + 1
   stage.merge!(local)
+  [*products, *sums.select { |o| local.key?(o) }].each { |o| stage[o] -= 1 } if registered > 0
+  column.merge!(columns)
   local.each_key { |o| owner[o] = head }
   pipelines[head] = { last: chain.last, exit: exit_to, phis: header.select { |i| i[0] == "phi" }, stages: stages,
                       accesses: accesses, cond: term[1], negate: negate, id: pipelines.size }
@@ -348,6 +556,31 @@ needs = lambda do |o|
   loads_of[o] ||= loads.key?(o) ? [o] : defs.fetch(o, []).flat_map { |x| needs.call(x) }.uniq
 end
 
+# The port of a memory with lanes. `outside` is the condition that raises o_error, `row` the address and `columns` the
+# assignments that remember which element of the row each load wants.
+at_row = lambda do |name, idx, span = 0|
+  bits = column_bits[name]
+  index = resize.call(idx, 32)
+  low = resize.call(idx, bits) if bits > 0
+  outside = "#{index} >= 32'd#{depths[name]}"
+  outside = "(#{outside} || #{low} >: #{bits}'d#{lanes[name] - 1 - span})" if span > 0
+  row = if bits == 0 then resize.call(idx, abits[name])
+        elsif constant.call(idx) then literal.call(abits[name], number_of.call(idx) >> bits)
+        else "((#{index}) >> #{bits}) as #{abits[name]}"
+        end
+  [row, outside]
+end
+columns_of = lambda do |name, loaded| # [load, index]...
+  next [] if lanes[name] == 1
+  loaded.reject { |reg, _| column.key?(reg) }.map { |reg, idx| "c_#{reg.delete_prefix('%')} = #{resize.call(idx, column_bits[name])};" }
+end
+write = lambda do |name, width, idx, data, enable|
+  value = resize.call(data, width)
+  next ["o_#{name}_wdata = #{value};", "o_#{name}_we = #{enable};"] if lanes[name] == 1
+  ["o_#{name}_wdata = {#{value} repeat #{lanes[name]}};",
+   "o_#{name}_we = if #{enable} ? #{lanes[name]}'d1 << #{resize.call(idx, column_bits[name])} : 0;"]
+end
+
 # A state is a point of the program, [block, instruction, loads issued the cycle before whose data arrives now].
 numbers = {}
 queue = []
@@ -376,12 +609,13 @@ walk = lambda do |block, k, busy, fresh, seen, branches|
   stop = ->(at) { [[], ["st = @#{state_of.call([block, at, fresh])};"]] }
   waits = ->(*ops) { ops.any? { |o| !(needs.call(o) & fresh).empty? } }
   # An access to port `base` at `idx`, with what follows it nested under the range check.
-  access = lambda do |base, idx, comb, rest|
+  access = lambda do |base, idx, comb, columns, rest|
     name = pointers[base][0]
     depth = depths[name]
     index = resize.call(idx, 32)
     rest_comb, rest_ff = rest.call(name)
-    [["o_#{name}_addr = #{resize.call(idx, abits[name])};", *comb,
+    rest_ff = columns + rest_ff
+    [["o_#{name}_addr = #{at_row.call(name, idx)[0]};", *comb,
       *(rest_comb.empty? ? [] : ["if #{index} <: 32'd#{depth} {", *rest_comb, "}"])],
      ["if #{index} >= 32'd#{depth} {", "o_error = 1;", "st = 0;", "} else {", *rest_ff, "}"]]
   end
@@ -402,15 +636,15 @@ walk = lambda do |block, k, busy, fresh, seen, branches|
     next walk.call(block, k + 1, busy, fresh, seen, branches) unless i[3][0] == "load"
     base, idx = pointer_of.call(i[3][2])
     next stop.call(k) if busy.include?(base) || waits.call(idx)
-    access.call(base, idx, [], ->(_) { walk.call(block, k + 1, busy + [base], fresh + [i[1]], seen, branches) })
+    access.call(base, idx, [], columns_of.call(pointers[base][0], [[i[1], idx]]), ->(_) { walk.call(block, k + 1, busy + [base], fresh + [i[1]], seen, branches) })
   when "store"
     base, idx = pointer_of.call(i[2])
     refuse "store to something other than a pointer parameter" unless base
     next stop.call(k) if busy.include?(base) || waits.call(idx, i[3])
     index = resize.call(idx, 32)
-    data = ["o_#{pointers[base][0]}_wdata = #{resize.call(i[3], pointers[base][1][0])};",
-            "o_#{pointers[base][0]}_we = #{index} <: 32'd#{depths[pointers[base][0]]};"]
-    access.call(base, idx, data, ->(_) { walk.call(block, k + 1, busy + [base], fresh, seen, branches) })
+    name = pointers[base][0]
+    data = write.call(name, pointers[base][1][0], idx, i[3], "#{index} <: 32'd#{depths[name]}")
+    access.call(base, idx, data, [], ->(_) { walk.call(block, k + 1, busy + [base], fresh, seen, branches) })
   when "br"
     # A phi source that is still in flight cannot be copied yet.
     next stop.call(k) if phi_copies.call(block, i[1]).any? { |_, v| waits.call(v) }
@@ -447,14 +681,18 @@ pipeline_state = lambda do |head|
   pl[:accesses].each do |x|
     at_stage.call(x[:stage]) do
       port, (ew, _) = pointers[x[:base]]
-      depth = depths[port]
-      index = resize.call(x[:idx], 32)
-      lines = ["o_#{port}_addr = #{resize.call(x[:idx], abits[port])};"]
-      if x[:data]
-        lines += ["o_#{port}_wdata = #{resize.call(x[:data], ew)};", "o_#{port}_we = #{index} <: 32'd#{depth};"]
+      row, outside = at_row.call(port, x[:idx], x.fetch(:span, 0))
+      lines = ["o_#{port}_addr = #{row};"]
+      if x[:data] && x[:group]
+        elements = x[:group].sort_by { |_, d| -d }.map { |y, _| resize.call(y[:data], ew) }
+        lines += ["o_#{port}_wdata = {#{elements.join(', ')}};", "o_#{port}_we = if #{outside} ? 0 : #{literal.call(lanes[port], -1)};"]
+      elsif x[:data]
+        lines += write.call(port, ew, x[:idx], x[:data], "#{resize.call(x[:idx], 32)} <: 32'd#{depths[port]}")
+      else
+        ff.concat(columns_of.call(port, (x[:group] || [[x]]).map { |y, _| [y[:instr][1], y[:idx]] }))
       end
       comb.push("if #{active.call(x[:stage])} {", *lines, "}")
-      errors.push("if #{active.call(x[:stage])} && #{index} >= 32'd#{depth} {", "o_error = 1;", "st = 0;", "}")
+      errors.push("if #{active.call(x[:stage])} && #{outside} {", "o_error = 1;", "st = 0;", "}")
     end
   end
   pl[:phis].each do |phi|
@@ -474,6 +712,16 @@ end
 first = blocks.keys.first
 state_of.call([first, 0, []])
 states = [] # state n + 1 is states[n]: {ff:, comb:}; state 0 is idle
+data_of = lambda do |reg|
+  name, (w, _) = pointers[loads[reg]]
+  next "i_#{name}_rdata" if lanes[name] == 1
+  next "i_#{name}_rdata[#{(column[reg] + 1) * w - 1}:#{column[reg] * w}]" if column.key?(reg)
+  "i_#{name}_rdata[{c_#{reg.delete_prefix('%')}, #{(w - 1).bit_length}'h0}+:#{w}]"
+end
+loads.each do |reg, base|
+  bits = column_bits[pointers[base][0]]
+  registers << ["c_#{reg.delete_prefix('%')}", bits] if bits > 0 && !column.key?(reg)
+end
 arriving = Hash.new { |h, reg| h[reg] = [] } # load => the states in which its data arrives
 until queue.empty?
   block, k, pending = queue.shift
@@ -483,20 +731,22 @@ until queue.empty?
     if !pipelines.key?(block) then walk.call(block, k, [], [], [block], 0)
     elsif !pending.empty? then [[], ["st = @#{state_of.call([block, 0, []])};"]]
     else
-      pipelines[block][:accesses].each { |x| arriving[x[:instr][1]] << number unless x[:data] }
+      pipelines[block][:accesses].each do |x|
+        (x[:group] || [[x]]).each { |y, _| arriving[y[:instr][1]] << number unless y[:data] }
+      end
       pipeline_state.call(block)
     end
-  captures = pending.map { |reg| "r_#{reg.delete_prefix('%')} = i_#{pointers[loads[reg]][0]}_rdata;" }
+  captures = pending.map { |reg| "r_#{reg.delete_prefix('%')} = #{data_of.call(reg)};" }
   states << { comb: comb, ff: captures + ff }
   refuse "more than 1000 states" if states.size > 1000
 end
 sbits = states.size.bit_length
 states.each { |s| s[:ff].map! { |l| l.sub(/st = @(\d+);/) { "st = #{sbits}'d#{$1};" } } }
 # A load's value: the RAM's output in the cycle it arrives, the captured copy afterwards.
-loads.each do |reg, base|
+loads.each_key do |reg|
   name, register = values[reg][0], "r_#{reg.delete_prefix('%')}"
   here = arriving.fetch(reg, []).map { |n| "st == #{sbits}'d#{n}" }.join(" || ")
-  assigns << "assign #{name} = if #{here.empty? ? '1\'b0' : here} ? i_#{pointers[base][0]}_rdata : #{register};"
+  assigns << "assign #{name} = if #{here.empty? ? '1\'b0' : here} ? #{data_of.call(reg)} : #{register};"
 end
 
 shifts = Hash.new { |h, k| h[k] = [] } # pipeline header => the assignments of its delayed copies
@@ -522,8 +772,8 @@ ports = ["i_clk: input clock", "i_rst: input reset", "i_start: input logic", "o_
 ports << "o_result: output logic<#{ret_width}>" if ret_width > 0
 scalars.each { |n, w| ports << "i_#{n}: input logic<#{w}>" }
 pointers.each_value do |n, (w, _)|
-  ports += ["o_#{n}_addr: output logic<#{abits[n]}>", "i_#{n}_rdata: input logic<#{w}>",
-            "o_#{n}_we: output logic", "o_#{n}_wdata: output logic<#{w}>"]
+  ports += ["o_#{n}_addr: output logic<#{abits[n]}>", "i_#{n}_rdata: input logic<#{w * lanes[n]}>",
+            "o_#{n}_we: output logic#{"<#{lanes[n]}>" if lanes[n] > 1}", "o_#{n}_wdata: output logic<#{w * lanes[n]}>"]
 end
 out = +"// Generated by scripts/pathb-veryl-emit.rb from #{opts['top']}: #{states.size} states.\nmodule #{name} (\n"
 ports.each { |p| out << "    #{p},\n" }

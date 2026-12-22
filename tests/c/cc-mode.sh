@@ -206,6 +206,30 @@ EOF
     rejects "-ffast-math" "ffast-math" -ffast-math -c util.c -o rej.o
     rejects "-funsigned-char" "funsigned-char" -funsigned-char -c util.c -o rej.o
   fi
+  rejects "-pedantic-errors" "pedantic-errors" -pedantic-errors -c util.c -o rej.o
+  if "$nfcc" -pedantic -c util.c -o ped.o 2>/dev/null; then ok "-pedantic is accepted (a warning option)"
+  else bad "-pedantic is accepted" "refused"; fi
+  if [ $b = pathb ] && [ "$(uname -s)" = Linux ]; then
+    # a section per function and object, so that ld's --gc-sections drops the dead ones: each refers to a symbol nothing defines.
+    # dead_sw's jump table must not keep it although main's is in use.
+    cat > gcsec.c <<'EOF'
+extern int missing(int); extern int missing_v;
+int live_z[4]; int live_d = 3; static int st = 7; __thread int tz; __thread int td = 5;
+int dead(int x) { return missing(x); }
+int *dead_p = &missing_v;
+__attribute__((section("mysec"))) int kept(int x) { return x + st++; }
+#define SW(F, A) int F(int x) { switch (x) { case 0: return A; case 1: return 9; case 2: return 1; case 3: return 77; case 4: return 8; \
+  case 5: return 13; case 6: return 21; } return -1; }
+SW(sw, 5) SW(dead_sw, missing(5))
+int main(int c, char **v) { live_z[1] = c; tz = 2; return live_z[1] + live_d + kept(1) + sw(c + 2) + tz + td - 96; }
+EOF
+    if "$nfcc" -O2 -ffunction-sections -fdata-sections gcsec.c -Wl,--gc-sections -o gcsec 2>/dev/null && ./gcsec; then
+      ok "pathb: -ffunction-sections -fdata-sections with --gc-sections drops dead code and data"
+    else bad "pathb: -ffunction-sections -fdata-sections" "the link kept a dead definition, or the program failed"; fi
+    if "$nfcc" -O2 -ffunction-sections -fno-function-sections -fdata-sections -fno-data-sections -S gcsec.c -o gcsec.s 2>/dev/null \
+       && ! grep -qE '\.(text|data|bss)\.(main|sw|live)' gcsec.s; then ok "pathb: -fno-function-sections -fno-data-sections, given last, win"
+    else bad "pathb: -fno-function-sections" "a section per definition"; fi
+  fi
   rejects "--coverage" "coverage" --coverage -c util.c -o rej.o
   rejects "-std=c++17" "C++" -std=c++17 -c util.c -o rej.o
   rejects "-x c++" "c++" -x c++ -c util.c -o rej.o
