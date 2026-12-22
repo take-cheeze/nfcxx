@@ -15,6 +15,12 @@
 #   - (extern) declarations of an object the module now defines are dropped; else one is kept, a weak one only when every
 #     unit declares it weak. (declare "f" (weak)) likewise: dropped when the module defines f or a unit refers to f without it.
 #   - (abi-type ...) and (x87-thunk call ...) lines are kept once.
+# --internalize=FILE (the link of a program; FILE: one symbol per line, the names that the other files of the link define or
+# refer to): an external definition of the merged module, strong or COMDAT, whose name is not in FILE becomes (static). Then
+# the passes treat it as any internal definition: one that every caller inlined is dropped, one with a single call is inlined
+# whatever its size. Not for a (weak attr) definition, an alias or its target, a function with an x87 entry thunk, a (used)
+# or (section ...) definition, and not at all when a merged unit has an inline asm block (its template may spell a name).
+# The count is the last line of standard output, "internal N".
 # A unit is left out when: its layout line differs from the first unit's; it has a top-level form this script does not know;
 # an (abi-type) of its own differs from a merged unit's of the same name; it needs a rename and has an inline asm block (the
 # template may spell the name), or the name belongs to an alias or an x87 thunk.
@@ -128,8 +134,8 @@ module PathbLtoMerge
         else
           u.forms.each do |f|
             if f.head == "abi-type"
-              abi[f.name] ||= f.text
-              u.why = "its (abi-type #{f.name}) differs from another unit's" if abi[f.name] != f.text
+              abi[f.name] ||= f.text.strip   # (the blank line before a function belongs to the form's text)
+              u.why = "its (abi-type #{f.name}) differs from another unit's" if abi[f.name] != f.text.strip
             elsif internal?(f) && mentions[f.name] > 1
               u.renames[f.name] = "#{f.name[0...-1]}.lto#{u.index}\""
             end
@@ -165,8 +171,27 @@ module PathbLtoMerge
     end
   end
 
+  # FORM, an external definition, as an internal one
+  def internal_text(form)
+    text = form.text
+    if form.head == "function"
+      return text.sub("  (weak)\n", "  (static)\n") if form.linkage == :weak
+      at = text.index("\n  (params")
+      eol = at && text.index("\n", at + 1)
+      return nil unless eol
+      return text[0..eol] + "  (static)\n" + text[(eol + 1)..]
+    end
+    first = text[/\A[^\n]*/]
+    bare = first.gsub(STRING) { |m| "\"" + "S" * (m.bytesize - 2) + "\"" }   # same length, no parentheses from names
+    return text.sub(" (weak)", " (static)") if form.linkage == :weak && bare.index(" (weak)") == first.index(" (weak)")
+    at = [" (thread)", " (init", " (unsupported init"].map { |m| bare.index(m) }.compact.min
+    return nil unless at && form.linkage == :strong
+    text[0...at] + " (static)" + text[at..]
+  end
+
   # The merged module's text, or nil with a message when two units define the same strong symbol.
-  def merge(joined)
+  # NAMED: nil, or the names that must stay external (--internalize).
+  def merge(joined, named = nil)
     # the definition kept for each external symbol: [unit index, rank]
     best = {}
     clash = nil
@@ -202,6 +227,21 @@ module PathbLtoMerge
       u.fn_refs.each_key { |n| strong_decl[n] = true unless mine[n] || u.renames.key?(n) }
     end
 
+    # --internalize: the names that may not become internal whatever the list says
+    pinned = {}
+    if named
+      named = nil if joined.any? { |u| u.forms.any? { |f| f.head == "function" && f.text.include?("(asm-block ") } }
+      joined.each do |u|
+        u.forms.each do |f|
+          pinned[f.name] = true if f.head == "alias" || (f.head == "x87-thunk" && f.extra.start_with?("entry"))
+          pinned[f.extra] = true if f.head == "alias"
+          pinned[f.name] = true if f.head == "function" && f.text.lines.first(16).any? { |l| l.start_with?("  (used)", "  (section ") }
+          pinned[f.name] = true if f.head == "global" && f.text[/\A[^\n]*/].gsub(STRING, "S") =~ / \((?:used|section)\b/
+        end
+      end
+    end
+    internalized = 0
+
     out = [joined[0].header.sub(/\A\(ir-module "(?:[^"\\]|\\.)*"/, '(ir-module "lto"')]
     out << "\n" unless out[0].end_with?("\n\n")
     seen = {}
@@ -215,8 +255,8 @@ module PathbLtoMerge
           if f.extra.start_with?("entry")
             next unless best[f.name] && best[f.name][0] == u.index
           else
-            next if seen[[:thunk, f.text]]
-            seen[[:thunk, f.text]] = true
+            next if seen[[:thunk, f.text.strip]]
+            seen[[:thunk, f.text.strip]] = true
           end
         when "declare"
           next if best[f.name] || strong_decl[f.name] || seen[[:declare, f.name]]
@@ -233,6 +273,14 @@ module PathbLtoMerge
           end
         end
         text = f.text
+        if named && !f.decl && !internal?(f) && (f.head == "function" || f.head == "global") && f.linkage != :weakattr &&
+           !pinned[f.name] && !named[f.name[1...-1]]
+          made = internal_text(f)
+          if made
+            text = made
+            internalized += 1
+          end
+        end
         unless u.renames.empty?
           text = rename(text, u.renames)
           if internal?(f) && u.renames.key?(f.name)
@@ -243,11 +291,12 @@ module PathbLtoMerge
         out << "\n" unless text.end_with?("\n")
       end
     end
-    [out.join, nil]
+    [out.join, nil, internalized]
   end
 
   def main(argv)
     out = nil
+    named_file = nil
     files = []
     args = argv.dup
     until args.empty?
@@ -255,6 +304,7 @@ module PathbLtoMerge
       case a
       when "-o" then out = args.shift
       when "--report" then nil
+      when /\A--internalize=/ then named_file = a.delete_prefix("--internalize=")
       when /\A-/ then (warn("pathb-lto-merge: unknown option #{a}"); return 2)
       else files << a
       end
@@ -270,7 +320,16 @@ module PathbLtoMerge
     end
     units = files.each_with_index.map { |f, i| parse_unit(f, i) }
     joined = plan(units)
-    text, clash = joined.size >= 2 ? merge(joined) : [nil, nil]
+    named = nil
+    if named_file
+      unless File.file?(named_file)
+        warn("pathb-lto-merge: no such file: #{named_file}")
+        return 2
+      end
+      named = {}
+      File.foreach(named_file, chomp: true) { |l| named[l] = true unless l.empty? }
+    end
+    text, clash, count = joined.size >= 2 ? merge(joined, named) : [nil, nil, 0]
     units.each do |u|
       if u.why then puts "left #{u.path}: #{u.why}"
       elsif text then puts "merged #{u.path}"
@@ -278,6 +337,7 @@ module PathbLtoMerge
       end
     end
     return 3 unless text
+    puts "internal #{count}" if named
     File.binwrite(out, text)
     0
   end

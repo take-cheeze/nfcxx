@@ -3,3 +3,6 @@
   (`scripts/pathb-lto-merge.rb`) and compiles it again, so the inliner works across translation units. It was accepted and
   ignored before. `-fno-lto` undoes it; `NFCXX_LTO_VERBOSE=1` reports what was merged. `docs/notes/pathb-lto.md`,
   `tests/lto/run.sh`.
+  In a program, a definition that no other file of the link names becomes internal (`NFCXX_LTO_INTERNALIZE=0` turns that
+  off); the members of an archive that the link takes are merged; AddressSanitizer, safe-pointer and profiled units and
+  units with GNU vector helpers carry their IR too.

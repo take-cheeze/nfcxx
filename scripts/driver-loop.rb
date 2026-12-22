@@ -947,10 +947,11 @@ def link_mode(state, env)
       atomic = ["-latomic"]
     end
     edg = env.edg_build || "#{env.root}/build/edg"
+    link = [env.host, *objs, *state.ld, "-o", out, lazy_value(env.ldrt), "-L#{edg}/lib", "-lC", *cxx_libs, "-lm", *atomic]
     # -flto (docs/notes/pathb-lto.md): the objects that carry IR become one object, in the real driver only (the oracle prints
     # the link as written)
-    objs = $nfcc_effects.lto_objects(objs, env) if $nfcc_effects && $nfcc_effects.respond_to?(:lto_objects)
-    run_cmd([env.host, *objs, *state.ld, "-o", out, lazy_value(env.ldrt), "-L#{edg}/lib", "-lC", *cxx_libs, "-lm", *atomic])
+    link = $nfcc_effects.lto_link(link, env) if $nfcc_effects && $nfcc_effects.respond_to?(:lto_link)
+    run_cmd(link)
   elsif state.backend == "cil"
     qcc = "#{env.root}/scripts/cil-cc.rb"
     run_cmd([qcc, *objs, *state.ld, "-o", out])

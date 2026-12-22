@@ -23,33 +23,48 @@ shared object. Its content is gzip of
     nfcxx-lto 1 OPTIONS      one line: the code options of this compile, separated by \x1f
     the IR text              as the front end wrote it, before the IR passes (after -funsigned-char's renaming)
 
+A unit with GNU vector helpers (`docs/notes/pathb-vectors.md`: a native object of weak hidden functions that the IR calls)
+gets a second section, `.nfcxx.lto.vh`, with that object's bytes; the link puts it next to the merged module's object.
+
 The objects are "fat" in gcc's terms: each is a complete object. A link without `-flto`, a link by another driver, an archive
 and `ld -r` all work on them as on any object, and every way the link-time step can fail ends in the ordinary link of the
 same files.
 
 OPTIONS are the options of `pathb-cc.rb` that change the code and that the compile of the merged module must repeat
-(`LTO_SAME` in the script: `--pic`, `--no-pie`, `-g`, `--ir-opt=`, the vectorizer's, `-ffunction-sections`, ...). The front
-end's options (`-I`, `-D`, `-std=`) are not part of it: they are already in the IR.
+(`LTO_SAME` in the script: `--pic`, `--no-pie`, `-g`, `--ir-opt=`, the vectorizer's, `-ffunction-sections`, `--asan`,
+`--safe-pointers`, `--profile`, `--profile-ir`, ...). The front end's options (`-I`, `-D`, `-std=`, `-fsanitize=undefined`,
+whose checks are IR statements) are not part of it: they are already in the IR. So AddressSanitizer units merge with each
+other and not with plain units, and their module is compiled as they were (no inlining, the checks on every access).
 
-The IR is not stored, with a message, for a unit compiled with `--asan`, `--safe-pointers`, `--profile`, `--profile-ir`,
-`-fsanitize=` (their checks and counters are per unit), for a `.cu` host unit, for a unit with GNU vector helpers (a native
-object of that unit), and for the other targets (`--i386`, `--target=mingw64`, `--target=csky`, Mach-O).
+The IR is not stored, with a message, for a `.cu` host unit and for the other targets (`--i386`, `--target=mingw64`,
+`--target=csky`, Mach-O: see "What is not done").
 
 ## What a link does
 
-The Path B link of both drivers hands its objects and libraries to `scripts/pathb-lto.rb` when `-flto` is on the link's
-command line. That script
+The Path B link of both drivers hands its whole link command to `scripts/pathb-lto.rb` when `-flto` is on the command line.
+That script
 
-1. reads `.nfcxx.lto` from each `.o` argument (its own ELF section reader; archives and shared objects are not looked into,
-   and an object that `ld -r` joined from several units is left alone);
-2. groups the units by their OPTIONS line. A group of one is left alone;
-3. merges each group with `scripts/pathb-lto-merge.rb` (below);
-4. compiles the merged module with `scripts/pathb-cc.rb --lto-ir=FILE OPTIONS`: no front end, then the same passes and the same
+1. reads `.nfcxx.lto` from each `.o` argument (its own ELF section reader; an object that `ld -r` joined from several units
+   is left alone);
+2. runs the link once, into its temporary directory, with `-Wl,--trace` and a link map. The trace names every file the
+   linker read (the start files and the C library too), and the map names the archive members it took. When that link
+   fails (an undefined symbol, say), steps 3 and 6 are skipped and the real link reports the error;
+3. reads the IR of the archive members the link took, for an archive named on the command line (its own `ar` reader; a thin
+   archive, an archive with two members of one name, and an archive found through `-l` are not looked into);
+4. groups the units by their OPTIONS line. A group of one is left alone;
+5. merges each group with `scripts/pathb-lto-merge.rb` (below);
+6. for a program, collects with `nm` every symbol that the other files of the trace define or refer to, and merges again
+   with `--internalize` (below);
+7. compiles the merged module with `scripts/pathb-cc.rb --lto-ir=FILE OPTIONS`: no front end, then the same passes and the same
    route as a unit;
-5. prints the link's list with the first merged object replaced by the new one and the other merged ones removed.
+8. prints the link command with the first merged object replaced by the new one (and the vector helpers of the merged
+   units), the other merged objects removed, and each archive that gave members replaced by a copy without them (`ar d`).
 
-Then the link runs as before on that list. When the merge refuses or the merged module does not compile, the list is the one
+Then the driver runs that command. When the merge refuses or the merged module does not compile, the command is the one
 given and a message names the reason.
+
+Only the members the linker took are merged, because taking a member is what decides whether its definitions and its
+static initializers are part of the program: `tests/lto/run.sh` has an archive whose other member defines `main` too.
 
 ## The merge
 
@@ -82,13 +97,35 @@ Why the renaming rule is "another unit spells the name", not "another unit defin
 B's call of an external `f()` that a third object defines would otherwise meet in one module, and B's call would bind to
 A's function. `tests/lto/src/c1.c` and `c2.c` have that case (`outside`).
 
+## Internal definitions
+
+In a program, a function or object of the merged module that nothing else in the link names does not need to be a symbol.
+`pathb-lto-merge.rb --internalize=FILE` marks such a definition `(static)`, strong or COMDAT, and the passes then treat it
+as any internal one: dropped once every call of it is inlined, and inlined whatever its size when it has one call
+(`find_called_once` of `scripts/pathb-ir-opt.rb`).
+
+FILE lists the names that must stay: every symbol, defined or undefined, of every other file the linker read (`nm -g` of the
+objects and archives, `nm -D` of the shared libraries; the members that joined the module are left out). Defined counts as
+much as undefined: a program that defines `malloc` or `operator new` replaces the library's, and the library's own calls
+must still reach it. `main` stays because the start file refers to it.
+
+Nothing is made internal
+
+- with `-shared`, `-r`, `-rdynamic`, or any link option outside a list of options known not to export or name symbols
+  (`PLAIN*` in `scripts/pathb-lto.rb`: a `-Wl,--wrap=`, `-u`, a linker script or a version script turns the step off);
+- for a `(weak attr)` definition (another file may override it), an alias and its target, a function with an x87 entry
+  thunk, and a `(used)` or `(section ...)` definition;
+- when a merged unit has an inline asm block, whose template may spell a name;
+- when the link with the map failed, or `nm` fails on one of the files;
+- with `NFCXX_LTO_INTERNALIZE=0`.
+
 ## What is not done
 
-- **Symbols are not internalized.** A strong definition stays an external symbol of the merged object even when only merged
-  units use it, so the function is still emitted after every call of it was inlined. That needs the list of symbols the
-  rest of the link refers to (the other objects, the archives, and the shared libraries, which may call into the program:
-  a replaced `operator new`, for one). `-ffunction-sections -Wl,--gc-sections` drops the unused copies in the meantime.
-- **Archives.** The members of a `.a` built from `-flto` objects are linked as they are.
+- **Archives through `-l`.** Only an archive named by its path is looked into.
+- **Other targets.** The IR travels in an ELF section and the link step is in the hosted drivers' Path B link: not for
+  `--freestanding` links (the i386 target is one), MinGW (`--target=mingw64`), C-SKY and Mach-O.
+- **Line numbers of inlined code.** With `-g`, the statements of a function inlined from another unit carry no line of
+  their own, as inside one unit.
 - **Slim objects.** Every unit is compiled twice, once at `-c` and once in the merged module, and the merged module is one
   `pathb-cc.rb` run on one core. `-fno-fat-lto-objects` is accepted and changes nothing.
 - **`-shared`.** A Path B link of a shared object merges its objects like a program's. A call of an exported function from
@@ -102,13 +139,22 @@ A's function. `tests/lto/src/c1.c` and `c2.c` have that case (`outside`).
 
 | | plain link | `-flto` |
 | --- | ---: | ---: |
-| compile of the five units | 43 s | 43 s (the IR section adds about 80 KB per object) |
-| link | 0.3 s | 37.6 s |
-| `.text` | 459,641 B | 389,281 B (-15.3%) |
-| assembling a 480 KB file, mean of 5 | 8 to 9 ms | 8 to 9 ms |
+| | plain link | `-flto`, `NFCXX_LTO_INTERNALIZE=0` | `-flto` |
+| --- | ---: | ---: | ---: |
+| compile of the five units | 43 s | 43 s (the IR section adds about 80 KB per object) | 43 s |
+| link | 0.3 s | 37.6 s | 84 s |
+| of which the merged module's compile | | 35 s | 78 s |
+| `.text` of the program | 459,641 B | 389,281 B (-15.3%) | 379,805 B (-17.4%) |
+| assembling a 480 KB file, mean of 5 | 8 to 9 ms | 8 to 9 ms | not measured |
 
-Both programs write the same object for that input. The size drops because each COMDAT function is compiled once for the
-whole program and the pruning sees every unit; the run time of this program does not change. No larger program was measured.
+All three programs write the same object for that input. The size drops because each COMDAT function is compiled once for
+the whole program and the pruning sees every unit; the run time of this program does not change. No larger program was
+measured.
+
+Internal definitions (4,148 here, 35 of them strong) cost more than they give on this program: the IR passes go from 24 s
+to 65 s, because every function with one call is then inlined whatever its size, for 2.2% of the module's `.text`. Making
+only the 35 strong definitions internal was worse on both counts (60 s, and 2.1% larger than with none). So the step is on
+by default for the size, and `NFCXX_LTO_INTERNALIZE=0` is the faster link.
 
 `tests/multi-tu` (`main.cpp a.cpp b.cpp c.cpp`): `.text` 74,529 B plain, 61,946 B with `-flto`; `tests/multi-tu/run.sh` passes
 with `NFCXX_LTO=1` in the environment.

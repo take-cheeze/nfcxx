@@ -167,10 +167,11 @@ class NfccEffects
     raise PathbExit.new(1)
   end
 
-  # -flto (NFCXX_LTO=1, docs/notes/pathb-lto.md): the Path B link's objects, where those that carry their unit's IR are
-  # replaced by one object compiled from the merged module (scripts/pathb-lto.rb); as given when that step fails.
-  def lto_objects(objs, env)
-    return objs unless ENV["NFCXX_LTO"] == "1" && objs.count { |f| f.end_with?(".o") } > 1
+  # -flto (NFCXX_LTO=1, docs/notes/pathb-lto.md): the Path B link command, where the objects and archive members that carry
+  # their unit's IR are replaced by one object compiled from the merged module (scripts/pathb-lto.rb); as given when that
+  # step fails.
+  def lto_link(objs, env)
+    return objs unless ENV["NFCXX_LTO"] == "1" && objs.any? { |f| f.end_with?(".o", ".a") }
 
     $stdout.flush
     $stderr.flush

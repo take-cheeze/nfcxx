@@ -1019,18 +1019,18 @@ module NfcxxBody
       st = cosmo_link(pobjs, plink, ldrt.chomp, sprt, t)
       raise Exit.new(st)
     end
-    lobjs = lto_objects([*@a["cobjs"], *pobjs, *plink], ptmp)
-    st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *sprt, *lobjs, ldrt.chomp, *@a["shim"], *@a["vlart"],
-                 libc_a, *cxx.split, "-lpthread", "-lm", *atomic.split, "-o", v("out"), env: @env)
+    link = lto_link([cc, *a("asan_c"), *@a["ldopts"], *sprt, *@a["cobjs"], *pobjs, *plink, ldrt.chomp, *@a["shim"], *@a["vlart"],
+                     libc_a, *cxx.split, "-lpthread", "-lm", *atomic.split, "-o", v("out")], ptmp)
+    st = run_cmd(*link, env: @env)
     trace_end(t, "link", "pathb")
     raise Exit.new(st)
   end
 
-  # -flto (NFCXX_LTO=1, docs/notes/pathb-lto.md): the link's objects and libraries, where the objects that carry their unit's
-  # IR are replaced by one object compiled from the merged module (scripts/pathb-lto.rb). The list as given when that step
-  # fails: the objects are complete objects.
-  def lto_objects(list, tmp)
-    return list unless (@env["NFCXX_LTO"] || ENV["NFCXX_LTO"]) == "1" && list.count { |f| f.end_with?(".o") } > 1
+  # -flto (NFCXX_LTO=1, docs/notes/pathb-lto.md): the link command, where the objects and archive members that carry their
+  # unit's IR are replaced by one object compiled from the merged module (scripts/pathb-lto.rb). The command as given when
+  # that step fails: the objects are complete objects.
+  def lto_link(list, tmp)
+    return list unless (@env["NFCXX_LTO"] || ENV["NFCXX_LTO"]) == "1" && list.any? { |f| f.end_with?(".o", ".a") }
 
     t = trace_start
     out, err, st = capture(*program_cmd("pathb-lto.rb"), "--dir=#{File.join(tmp, "lto")}", "--", *list, env: @env)

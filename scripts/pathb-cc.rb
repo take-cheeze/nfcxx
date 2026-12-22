@@ -86,34 +86,40 @@ end
 LTO = { on: false, ir: nil, flags: [], off: nil }
 
 # The options of this compile that the compile of the merged module must repeat: what changes the code, not what the front end
-# reads. Units merge only when these are the same. An option under which the IR is not stored sets LTO[:off] to it: the checks
-# and counters are made per unit (--asan, --safe-pointers, --profile), and the other targets have no section to carry the IR.
+# reads. Units merge only when these are the same (so a unit with --asan merges with the other --asan units only). An option
+# under which the IR is not stored sets LTO[:off] to it: the other targets have no section to carry the IR, and a .cu host
+# unit belongs to its device unit.
 LTO_SAME = ["--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
             "--no-fp", "--no-unwind", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "-ffunction-sections",
-            "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding"].freeze
-LTO_SAME_PREFIX = ["--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout="].freeze
-LTO_OFF = ["--safe-pointers", "--asan", "--profile", "--target=mingw64", "--target=csky", "--cuda", "--borrow-gate", "--proof-gate",
-           "--proof"].freeze
+            "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding", "--asan",
+            "--safe-pointers", "--profile"].freeze
+LTO_SAME_PREFIX = ["--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout=", "--profile-ir"].freeze
+LTO_OFF = ["--target=mingw64", "--target=csky", "--cuda", "--borrow-gate", "--proof-gate"].freeze
 def lto_scan(args)
   LTO[:on] = true if ENV["NFCXX_LTO"] == "1"   # the drivers' -flto
   args.each do |x|
     if x == "--lto" then LTO[:on] = true
     elsif x.start_with?("--lto-ir=") then LTO[:ir] = x.delete_prefix("--lto-ir=")
     elsif LTO_SAME.include?(x) || LTO_SAME_PREFIX.any? { |p| x.start_with?(p) } then LTO[:flags] << x
-    elsif LTO_OFF.include?(x) || x.start_with?("--profile-ir", "--sanitize=") then LTO[:off] ||= x
+    elsif x == "--lto-c" then LTO[:c] = true   # the merged module of C units (--profile: no exit hook on unwind)
+    elsif LTO_OFF.include?(x) then LTO[:off] ||= x
     elsif x =~ /\A-g(gdb)?[0-3]?\z/ then LTO[:flags] << x   # the IR's (loc "FILE" LINE) statements name their file
     end
   end
 end
 
 # Store the IR in the object OUT. Returns nil, or why it is not stored (the object stays a plain object).
-def lto_embed(ir_path, out, tmp)
+# EXTRA: code options that came from the environment or the source's kind. VEC: the unit's GNU vector helpers (a native
+# object, weak hidden functions the IR calls), or nil: they are stored too (.nfcxx.lto.vh), and the link adds them to the
+# merged module's object.
+def lto_embed(ir_path, out, tmp, extra, vec)
   return "objcopy is not on PATH" if ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, "objcopy")) }
   payload = File.join(tmp, "lto.payload")
-  File.binwrite(payload, "nfcxx-lto 1 #{LTO[:flags].join("\x1f")}\n" + File.binread(ir_path))
+  File.binwrite(payload, "nfcxx-lto 1 #{(LTO[:flags] + extra).uniq.join("\x1f")}\n" + File.binread(ir_path))
   return "gzip failed" unless system("gzip", "-1", "-n", "-f", payload)
-  ok = system("objcopy", "--add-section", ".nfcxx.lto=#{payload}.gz", "--set-section-flags", ".nfcxx.lto=exclude,readonly", out)
-  ok ? nil : "objcopy failed"
+  add = ["--add-section", ".nfcxx.lto=#{payload}.gz", "--set-section-flags", ".nfcxx.lto=exclude,readonly"]
+  add.push("--add-section", ".nfcxx.lto.vh=#{vec}", "--set-section-flags", ".nfcxx.lto.vh=exclude,readonly") if vec
+  system("objcopy", *add, out) ? nil : "objcopy failed"
 end
 
 # the first line of a file (empty when there is none): head -1
@@ -309,7 +315,7 @@ while !args.empty?
   when "-isystem", "-idirafter" then opts.push(x, args.shift.to_s)
   when /\A-isystem./, /\A-idirafter./ then opts << x
   when /\A--keep=/ then keep = x.delete_prefix("--keep=")
-  when "--lto", /\A--lto-ir=/ then nil   # lto_scan
+  when "--lto", "--lto-c", /\A--lto-ir=/ then nil   # lto_scan
   when /\A--timeout=/ then timeout_s = x.delete_prefix("--timeout="); timeout_given = true
   when "-I", "-D", "-U" then opts << "#{x}#{args.shift}"
   when "--modules" then opts << "--modules"
@@ -390,7 +396,7 @@ if safe_on == 1
 end
 prof = prof_on == 1 ? ["--profile"] : []
 # --profile of a C++ unit (any source but a .c file): the SSA route gives the profiled functions their exit hook on unwind
-prof_cxx = prof_on == 1 && File.extname(src) != ".c" ? ["--cxx"] : []
+prof_cxx = prof_on == 1 && File.extname(src) != ".c" && !LTO[:c] ? ["--cxx"] : []
 asan = []
 if asan_on == 1
   asan = ["--asan"]
@@ -718,13 +724,18 @@ if vec_obj
   FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
 end
 
-# --lto: the IR as the front end wrote it (before the passes) joins the object. Not for a unit with GNU vector helpers: they
-# are a native object of this unit, which the merged module's compile would not have.
+# --lto: the IR as the front end wrote it (before the passes) joins the object, with the unit's GNU vector helpers when it has any
 if LTO[:on] && !LTO[:ir]
-  why = LTO[:off] ? "#{LTO[:off]} is per unit" : nil
-  why ||= "the unit has GNU vector helpers" if vec_obj
+  why = LTO[:off] ? "not with #{LTO[:off]}" : nil
   why ||= "ELF on x86-64 Linux only" unless uname_s == "Linux" && qbe_target == "amd64_sysv" && i386 == 0
   why ||= "the IR was given (PATHB_IR)" unless ENV["PATHB_IR"].to_s.empty?
-  why ||= lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp)
+  if why.nil?
+    extra = []
+    extra << "--safe-pointers" if safe_on == 1
+    extra << "--asan" if asan_on == 1
+    extra << "--lto-c" if prof_on == 1 && File.extname(src) == ".c"
+    extra << "--long-double=trap" if ld_trap == 1
+    why = lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp, extra, vec_obj)
+  end
   warn("pathb-cc: #{src}: -flto: the IR is not stored (#{why}); the object links as without -flto") if why
 end
