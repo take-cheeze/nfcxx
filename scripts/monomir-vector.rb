@@ -12,8 +12,8 @@ module MonomirVector
 
   def unroll(blocks, locals, params = [])
     types = locals.to_h
-    masked_sum(blocks, locals, types, params) if ENV["MRUSTC_MONOMIR_VECTORIZE"] == "1" && types.value?(WORD_ITER)
-    return unless types.value?(ITER)
+    masked_sum(blocks, locals, types, params) if ENV["MRUSTC_MONOMIR_VECTORIZE"] == "1" && types.any? { |_, v| v == WORD_ITER }
+    return unless types.any? { |_, v| v == ITER }
 
     blocks.to_a.each do |header, text|
       next unless text.include?(" = &mut ")
@@ -85,7 +85,7 @@ module MonomirVector
       next unless [item, key, mapped, masked].all? { |name| types[name] == "u32" }
       source_type = source.start_with?("arg") ? params[source[3..].to_i] : types[source]
       next unless types[wide] == "u64" && types[sum] == "u64" && %w[u32 usize u64].include?(source_type)
-      next if v.value?(source) || [item, key, mapped, masked, wide, sum].include?(source)
+      next if v.any? { |_, val| val == source } || [item, key, mapped, masked, wide, sum].include?(source)
       next unless private_step?(blocks, v, item, sum, key, mapped, masked, wide)
 
       first = blocks.keys.map(&:to_i).max + 1
@@ -243,7 +243,7 @@ module MonomirVector
 
   def batch_push(blocks, locals)
     types = locals.to_h
-    return unless types.value?(VEC)
+    return unless types.any? { |_, v| v == VEC }
     blocks.to_a.each do |id, text|
       next unless text.include?(" < ")
       v = MonomirLoops.match_iter(blocks, PUSH, {HEAD: id})

@@ -1,5 +1,3 @@
-require "digest"
-
 # Local loop transformations for the code generator. The borrow checker
 # and the C backend see the original MIR.
 module MonomirLoops
@@ -172,7 +170,7 @@ module MonomirLoops
           next if remaining.match?(/\b#{arg}\b/)
           specialized = inline_closure(callee[:body], site, code, arg)
           next unless specialized
-          name = "ZRclosure_#{Digest::SHA256.hexdigest(call[1] + ":" + table)}"
+          name = "ZRclosure_#{MonomirSha256.hexdigest(call[1] + ":" + table)}"
           new_header = header.sub(call[1], name).sub(", #{dyn}): ", ", #{self_ty}): ")
           actual = ptr
           if (split = split_captures(body, make, ptr, self_ty, specialized, types, arg))
@@ -302,11 +300,11 @@ module MonomirLoops
       next unless text.include?("MAKEDST ")
       count = text[/MAKEDST var\d+, ([2-8]) usize;/, 1]
       next unless count && (v = byte_iter(blocks, start, count))
-      next unless locals.assoc(v[:array])&.last == "[u8; #{count}]"
+      next unless locals.find { |k, _| k == v[:array] }&.last == "[u8; #{count}]"
       body = blocks[v[:BODY]]
       next unless body && blocks[v[:EXIT]]
       read = body.match(/\A\t\tASSIGN (var\d+) = =\(\*#{v[:payload]}\);\n/)
-      next unless read && body.lines.size <= 10 && locals.assoc(read[1])&.last == "u8"
+      next unless read && body.lines.size <= 10 && locals.find { |k, _| k == read[1] }&.last == "u8"
       next unless body.lines.last.match?(/\A\t\tCALL .* goto #{v[:HEAD]} else #{v[:PANIC]}\z/)
       next unless blocks[v[:PANIC]] == "\t\tDIVERGE"
       next unless blocks[v[:EXIT]].match?(/\A\t\tASSIGN #{v[:present]} = false;\n\t\tDROP #{v[:receiver]};\n\t\tGOTO \d+\z/)

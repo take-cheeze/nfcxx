@@ -326,7 +326,7 @@ module MonomirStd
     (SUMMARIES + CELL_SUMMARIES).each do |re, effects, result|
       m = re.match(path)
       next unless m
-      return nil if m.names.include?('t') && !SCALARS.include?(m[:t])
+      return nil if re.source.include?('(?<t>') && !SCALARS.include?(m[:t])
       params, ret = @sigs[name]
       return nil unless params.length == effects.length
       args = []
@@ -370,7 +370,7 @@ module MonomirStd
     KEPT.each do |entry|
       m = entry[0].match(path)
       next unless m
-      t = m.names.include?('t') ? m[:t].delete(' ') : nil
+      t = entry[0].source.include?('(?<t>') ? m[:t].delete(' ') : nil
       return nil unless t.nil? || SCALARS.include?(t.delete('&'))
       return [entry, t && t.start_with?('&') ? 8 : 0]
     end

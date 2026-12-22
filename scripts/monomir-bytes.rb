@@ -11,7 +11,7 @@ module MonomirBytes
     types = locals.to_h
     bounds.each do |id, (array, width, upper)|
       next unless live.include?(id) && types[array] == "[u8; #{width}]"
-      first = (upper.bit_length + 7) / 8
+      first = (int_bit_length(upper) + 7) / 8
       next if first >= width
       read = /^\t\tASSIGN (var\d+) = =#{array}\[(\d+)\];$/
       users = live.select { |n| blocks[n].match?(/\b#{array}\b/) }
@@ -44,7 +44,7 @@ module MonomirBytes
 
   def combine(blocks, users, live, types)
     steps = users.to_h { |n| [n, STEP.match(blocks[n])] }
-    return if steps.empty? || steps.value?(nil)
+    return if steps.empty? || steps.any? { |_, v| v.nil? }
     sample = steps.values.first
     temps = %i[byte old wide mix].map { |key| sample[key] }
     return unless temps.uniq == temps && types[temps.first] == "u8"

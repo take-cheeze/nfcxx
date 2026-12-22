@@ -5,7 +5,7 @@ module MonomirAlloc
 
   def prune(plans, functions)
     return if plans.empty?
-    called = plans.values.flatten(1).map(&:first).to_h { |name| [name, true] }
+    called = plans.values.flat_map { |v| v }.map(&:first).to_h { |name| [name, true] }
     functions.each do |fn|
       body = fn[:body]
       next unless body

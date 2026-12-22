@@ -152,6 +152,13 @@ module NfcxxMrbbc
   end + [
     Helper.new(name: "pathb-ssa", var: "NFCXX_PATHB_SSA_BACKEND", build: %w[scripts/pathb-ssa.rb scripts/pathb-ssa-main.rb],
                stale: [], status: true, script: "pathb-ssa.rb"),
+    Helper.new(name: "monomir-to-pathb", var: "NFCXX_MONOMIR_TO_PATHB_BACKEND",
+               build: %w[scripts/monomir-no-cache.rb scripts/monomir-std.rb scripts/monomir-scalarize.rb
+                         scripts/monomir-loops.rb scripts/monomir-inline.rb scripts/monomir-drops.rb
+                         scripts/monomir-alloc.rb scripts/monomir-offset.rb scripts/monomir-vector.rb
+                         scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb
+                         scripts/monomir-to-pathb.rb],
+               stale: [], status: false, script: "monomir-to-pathb.rb"),
   ]).freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze
