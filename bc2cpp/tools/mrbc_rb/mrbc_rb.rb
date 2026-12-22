@@ -5903,13 +5903,18 @@ module MrbcRb
         blk = node.block
         raise Unsupported, 'anonymous block argument' if blk.is_a?(Prism::BlockArgumentNode) && !blk.expression
 
-        n, = gen_args(nil, a, node.arguments&.arguments || [])
-        if literal
-          block_literal(literal)
-        elsif blk
-          operand_into(unparen(blk.expression), @sp)
+        if node.arguments&.arguments&.last.is_a?(Prism::ForwardingArgumentsNode) # `super(a, ...)`: `*`, `**` and `&` forwarded
+          args, forwarded = forwarding_arguments(node)
+          n, = gen_args(forwarded, a, args, node.rparen_loc&.start_line)
         else
-          block_move(ainfo, lv, scope.nil?)
+          n, = gen_args(nil, a, node.arguments&.arguments || [])
+          if literal
+            block_literal(literal)
+          elsif blk
+            operand_into(unparen(blk.expression), @sp)
+          else
+            block_move(ainfo, lv, scope.nil?)
+          end
         end
       end
       @sp = a
