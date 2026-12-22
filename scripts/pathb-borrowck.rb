@@ -2721,11 +2721,14 @@ class LocalLifetime
   end
 
   def byte_key(root, off)
-    'byte:' + @slot_info[root][0].to_s + ':' + off.to_s
+    slot_keys = (@byte_keys ||= {})[root] ||= {}
+    slot_keys[off] ||= "byte:#{@slot_info[root][0]}:#{off}".freeze
   end
 
   def pointer_key(root, off, width)
-    'pointer:' + @slot_info[root][0].to_s + ':' + off.to_s + ':' + width.to_s
+    slot_keys = (@pointer_keys ||= {})[root] ||= {}
+    pk = (off << 16) | width
+    slot_keys[pk] ||= "pointer:#{@slot_info[root][0]}:#{off}:#{width}".freeze
   end
 
   def overlaps(a, n, b, m)
@@ -3434,27 +3437,30 @@ class LocalLifetime
     f = state['flag:' + flag] || ['?']
     return nil unless f.include?(v) || f.include?('?')
     if f == [v]
-      return guard_object_keys(flag, state, gi).to_h { |k| [k, state[k] || ['unknown']] }
+      return guard_object_keys(flag, state, gi).to_h { |k| [k, state[k] || UNKNOWN_VAL] }
     end
-    pre = "guard#{v}:#{flag}:"
-    return :top unless state[pre.chomp(':')]
+    flag_pre = "guard#{v}:#{flag}".freeze
+    return :top unless state[flag_pre]
+    pre = "#{flag_pre}:".freeze
+    plen = pre.length
     h = {}
-    (gi ? guard_built(gi)[:guards] : state.keys).each { |k| h[k[pre.length..]] = state[k] if k.start_with?(pre) }
+    (gi ? guard_built(gi)[:guards] : state.keys).each { |k| h[k[plen..]] = state[k] if k.start_with?(pre) }
     h
   end
 
   # Drops the shadows of F's objects. gkeys, when given, lists the guard entries of the state: it is kept up to date.
   def guard_shadow_drop(flag, state, gkeys = nil)
     %w[0 1].each do |v|
-      pre = "guard#{v}:#{flag}"
+      pre = "guard#{v}:#{flag}".freeze
+      pre_c = "#{pre}:".freeze
       if gkeys
         gkeys.delete_if do |k|
-          hit = k == pre || k.start_with?(pre + ':')
+          hit = k == pre || k.start_with?(pre_c)
           state.delete(k) if hit
           hit
         end
       else
-        state.delete_if { |k, _| k == pre || k.start_with?(pre + ':') }
+        state.delete_if { |k, _| k == pre || k.start_with?(pre_c) }
       end
     end
   end
@@ -6632,8 +6638,16 @@ class LocalLifetime
         out = transfer(@nodes[id][0], incoming[id].dup)
         next if out.nil? # an arm no path reaches (assume-flag)
         guard_shadow_keep(incoming[id], out) unless @guard_flags.empty?
-        @nodes[id][1].each do |succ|
-          flow.call(succ, expire ? expire_dead_loans(out.dup, @needed[succ]) : out)
+        succs = @nodes[id][1]
+        excs = @exc[id]
+        reuse_out = expire && succs.length == 1 && (excs.nil? || excs.empty?)
+        succs.each do |succ|
+          edge = if expire
+                   expire_dead_loans(reuse_out ? out : out.dup, @needed[succ])
+                 else
+                   out
+                 end
+          flow.call(succ, edge)
         end
         (@exc[id] || []).each do |handler, frame, slots|
           joined = join_states(incoming[id], out)
