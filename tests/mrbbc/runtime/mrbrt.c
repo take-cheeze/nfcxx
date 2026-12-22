@@ -9858,6 +9858,34 @@ static int key_code(const MV *x, uint64_t *out, int depth) {
       }
       break;
     }
+#if !MRBBC_GC_MMTK
+    /* a class or module is the key it is (key_eql's same_value). The collector does not move it. */
+    case MRBBC_CLS: c = (uint64_t)(uintptr_t)ptr_of(x) >> 4; break;
+    case MRBBC_OBJ: {
+      /* key_eql's cases in its order. The kinds it compares by value in ways of their own, and an instance whose class
+       * has a program eql? or hash, keep no code. A Struct or Data instance has its class's and its members' (a member
+       * with no code leaves none). Any other instance is the key it is. Without these, one such key turned the index
+       * off, and every lookup of the Hash walked its keys. */
+      const MObj *o = obj_of(x);
+      if (is_rational(x) || is_pathname(x) || is_set(x)) return 0;
+      if (user_method(x, "eql?", 1) >= 0 || user_method(x, "hash", 0) >= 0) return 0;
+      c = (uint64_t)(uintptr_t)o->cls >> 4;
+      if (o->cls->is_struct || o->cls->is_data) {
+        long i;
+        if (depth >= 8) return 0;
+        for (i = 0; i < cls_xr(o->cls)->nsmembers; i++) {
+          MV m = nil_value();
+          uint64_t e;
+          mrbbc_getiv(&m, x, cls_xr(o->cls)->smembers[i]);
+          if (!key_code(&m, &e, depth + 1)) return 0;
+          c = mix64(c * 31 + e);
+        }
+      } else {
+        c ^= (uint64_t)(uintptr_t)o >> 4;
+      }
+      break;
+    }
+#endif
     default: return 0;
   }
   *out = mix64(c + (uint64_t)t * UINT64_C(0x9E3779B97F4A7C15));
