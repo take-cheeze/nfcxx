@@ -60,8 +60,21 @@ static int run(Kernel k) {
     while ((status = result(k.status)) == 0)
         if (limit++ > 100000) return 0;
     uint32_t cycles = result(k.cycles);
-    if (cycles == 0 || cycles > 5000) return 0;
+    if (status != 3 && (cycles == 0 || cycles > 5000)) return 0;
     return status;
+}
+#define DMA(K, P, F) csr_##K##_dma_##P##_##F
+static uint32_t place(int slot, const void *data, int size) {
+    store(MAIN_RAM_BASE + slot * 0x100, data, size);
+    return MAIN_RAM_BASE + slot * 0x100;
+}
+static void fetch(void *to, uint32_t address, int size) { load(to, address, size); }
+static bool event() { // the interrupt line and the pending bit, which this clears
+    bool line = dut.irq >> irq_matmul & 1;
+    bool pending = result(csr_matmul_ev_pending) & 1;
+    set(csr_matmul_ev_pending, 1);
+    dut.eval();
+    return line && pending && !(dut.irq >> irq_matmul & 1);
 }
 static void report(const char *what, int n) { std::printf("%s %d\n", what, n); }
 #include "check.h"
@@ -70,7 +83,17 @@ int main(int argc, char **argv) {
     dut.rst = 1;
     for (int i = 0; i < 5; i++) tick();
     dut.rst = 0;
+    set(csr_matmul_ev_enable, 1);
     if (!check_all(argc > 1 ? std::atoi(argv[1]) : 100)) return 1;
+    // what the copies cost on this bus, whose memory answers in a cycle
+    set(DMA(matmul, a, load), sizeof a), set(DMA(matmul, b, load), sizeof b), set(DMA(matmul, c, base), MAIN_RAM_BASE + 0x200);
+    set(DMA(matmul, c, store), sizeof hw);
+    set(MATMUL.start, 1);
+    long busy = 0;
+    for (tick(); !(dut.irq >> irq_matmul & 1); tick())
+        if (busy++ > 5000) return std::puts("FAIL: the last run"), 1;
+    if (result(MATMUL.status) != 1) return std::puts("FAIL: the last run"), 1;
+    std::printf("matmul: %u cycles, %ld with the copies of 512 bytes\n", result(MATMUL.cycles), busy);
     if (!collided) return std::puts("FAIL: no access to a running kernel's memory was refused"), 1;
     return 0;
 }
