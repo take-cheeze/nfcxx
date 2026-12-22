@@ -29,6 +29,12 @@ tests/veryl/hls/run.sh                             # simulation against the host
   before, `0` both. A loop where the product feeds its own next iteration's operands gets none.
 - A pointer parameter `p` is a memory port (`o_p_addr`, `i_p_rdata`, `o_p_we`, `o_p_wdata`) on a synchronous RAM of
   `--depth` elements outside the module (`--depth=64,w=1024` gives `w` another size). An index outside it stops the module with `o_error`.
+- `--unroll=N` writes out each innermost loop that always runs the same number of times, at most N (not the loops around
+  it), and `--lanes=a=4` makes the port of `a` four elements wide, with a write enable for each. A pipelined loop can then
+  touch up to four elements of `a` an iteration, if their indices differ by constants and they are in one row (elements
+  4r to 4r+3). What cannot be decided when it is compiled is checked when it runs: a group that crosses rows raises `o_error`, although the
+  C++ is valid. Stores have to fill the row. What one iteration adds to a running sum is added up as a tree first, with
+  a register after every two additions. Both options are off by default.
 - A scalar parameter is an input. `i_start` starts a call, `o_done` and `o_result` end it.
 
 ## Accepted subset
@@ -103,7 +109,7 @@ These were measured without registers around the multiplier. With them (144 MHz 
 - Outside a pipelined loop a multiplier is still chained with what is before and after it in one cycle. The registers
   around it are flip-flops of the fabric, not the ones inside the DSP block.
 - Each entry to a pipelined loop fills and drains it, so short inner loops gain less. Outer loops are not flattened.
-- No loop with more than one access to a memory an iteration, no unrolling, bit-width narrowing or resource sharing.
+- Several accesses to a memory an iteration only within a row of `--lanes`, no partial unrolling, no bit-width narrowing or resource sharing.
   No limit on the logic chained into one cycle.
 - An out-of-range index stops a pipeline with `o_error`; what earlier iterations still had in flight is not stored.
 
@@ -134,7 +140,21 @@ and `numpy` Python packages; `PYTHON=` names the interpreter):
 The last has the sizes of a digit classifier but random weights. With every RAM in block RAM (and a harness that only
 loads them) it takes 17 of the Tang Nano 20K's 46 block RAMs, 3 multipliers and about 2100 LUT4, and places and routes
 at 112 MHz, so 26381 cycles would be about 1 ms at the board's 27 MHz. The tool also reports hold-time violations; the
-ten worst, which are all it lists, start at the harness's load register. It has not run on a board.
+ten worst, which are all it lists, start at the harness's load register.
+
+`--lanes=2|4|8` computes that many products a cycle. `x`, `w<i>` and `h<i>` are then that many elements wide, the inputs of every
+layer have to be a multiple, and `weights<i>.bin` has one output's weights after another. On the board, 100 inputs each equal
+to onnxruntime:
+
+| Layers | Products a cycle | Cycles | MHz | Time |
+| --- | --- | --- | --- | --- |
+| 64 to 16 | 1 | 1396 | 81 | 17.2 us |
+| 64 to 16 | 8 | 532 | 81 | 6.6 us |
+| 784 to 32 to 10 | 1 | 26381 | 72 | 366 us |
+| 784 to 32 to 10 | 4 | 7367 | 72 | 102 us |
+
+In simulation the last takes 4233 cycles with 8. The two-layer models miss 81 MHz in nextpnr's estimate (77). Of the 33
+cycles an output of the first layer takes with 8, only 8 start products; the rest fills and drains the pipeline and searches.
 
 ## Aliasing
 

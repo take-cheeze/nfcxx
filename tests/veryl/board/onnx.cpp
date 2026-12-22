@@ -11,6 +11,8 @@ static std::vector<uint8_t> file(const std::string &path) {
     return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {});
 }
 
+using Row = std::conditional_t<LANES == 8, uint64_t, std::conditional_t<LANES == 4, uint32_t, std::conditional_t<LANES == 2, uint16_t, uint8_t>>>;
+
 int main(int argc, char **argv) {
     std::string dir = argv[1];
     auto xs = file(dir + "/inputs.bin"), ys = file(dir + "/expected.bin");
@@ -26,17 +28,17 @@ int main(int argc, char **argv) {
     for (int i = 0; i < LAYERS; i++) {
         auto w = file(dir + "/weights" + std::to_string(i) + ".bin"), t = file(dir + "/thresholds" + std::to_string(i) + ".bin");
         if (w.size() != (size_t)weights[i] || t.size() != 1024) fail("file sizes");
-        b.store(1 + 2 * i, w.data(), weights[i]);
+        b.store(1 + 2 * i, (const Row *)w.data(), weights[i] / LANES);
         b.store(2 + 2 * i, (const int32_t *)t.data(), 256);
     }
     for (size_t t = 0; t < trials; t++) {
         uint8_t y[M * N];
         std::memset(y, 0x55, sizeof y);
         b.store(out, y, M * N);
-        b.store(0, &xs[t * M * K], M * K);
+        b.store(0, (const Row *)&xs[t * M * K], M * K / LANES);
         if (b.go() != 1) fail("no o_done");
         b.load(out, y, M * N);
         if (std::memcmp(y, &ys[t * M * N], M * N)) fail("onnx trial " + std::to_string(t));
     }
-    std::printf("ok: onnx, %d layer(s), %dx%d to %dx%d, %zu trials equal onnxruntime, %u cycles\n", LAYERS, M, K, M, N, trials, b.cycles);
+    std::printf("ok: onnx, %d layer(s), %dx%d to %dx%d, %d a cycle, %zu trials equal onnxruntime, %u cycles\n", LAYERS, M, K, M, N, LANES, trials, b.cycles);
 }

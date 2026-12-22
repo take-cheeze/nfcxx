@@ -9,7 +9,7 @@ for need in "$root/build/pathb/cmake/bin/cpfe" "$veryl"; do
   [ -x "$need" ] || { echo "skip: no $need"; exit 0; }
 done
 command -v verilator >/dev/null || { echo "skip: no verilator"; exit 0; }
-kernels="dot clip mix fir matmul pipe"
+kernels="dot clip mix fir matmul pipe matvec axpy pairs"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/src"
@@ -18,16 +18,24 @@ printf '[project]\nname = "hls"\nversion = "0.1.0"\n[build]\nsources = ["src"]\n
 # another. They are independent, so they run at the same time.
 modes=(--mult-registers=2 --mult-registers=1 --mult-registers=0 --no-pipeline)
 check() {
-  local mode=$1 k=$2 d=$tmp/$1/$2
+  local mode=$1 k=$2 d=$tmp/$1/$2 ir=$2 tb=tb_$2.cpp
+  local -a flags=(--depth=64)
+  local number=0
+  case $k in # the kernels of wide.cpp
+    matvec) flags=(--depth=a=64,x=8,y=8 --lanes=a=4,x=4,y=2 --unroll=4) ;;
+    axpy) flags=(--depth=64 --lanes=a=4,x=4,y=4 --unroll=4) number=1 ;;
+    pairs) flags=(--depth=64 --lanes=a=4,y=4 --unroll=4) number=2 ;;
+  esac
+  case $k in matvec | axpy | pairs) ir=wide tb=tb_wide.cpp ;; esac
   mkdir -p "$d/src"
   cp "$tmp/Veryl.toml" "$d/"
-  ruby "$root/scripts/pathb-veryl-emit.rb" --top=$k --depth=64 $mode "$tmp/$k.ir" >"$d/src/$k.veryl"
+  ruby "$root/scripts/pathb-veryl-emit.rb" --top=$k "${flags[@]}" $mode "$tmp/$ir.ir" >"$d/src/$k.veryl"
   (cd "$d" && "$veryl" build --quiet)
-  verilator --cc --exe --build -Wno-fatal --top-module hls_$k --Mdir "$d/obj" -CFLAGS "-I$here" \
-    "$d/target/$k.sv" "$here/tb_$k.cpp" >"$d/log" 2>&1 || { cat "$d/log"; return 1; }
+  verilator --cc --exe --build -Wno-fatal --top-module hls_$k --Mdir "$d/obj" -CFLAGS "-I$here -DKERNEL=$number" \
+    "$d/target/$k.sv" "$here/$tb" >"$d/log" 2>&1 || { cat "$d/log"; return 1; }
   "$d/obj/Vhls_$k"
 }
-for k in $kernels; do ruby "$root/scripts/pathb-dump.rb" --ir "$here/$k.cpp" >"$tmp/$k.ir"; done
+for k in dot clip mix fir matmul pipe wide; do ruby "$root/scripts/pathb-dump.rb" --ir "$here/$k.cpp" >"$tmp/$k.ir"; done
 pids=()
 for mode in "${modes[@]}"; do
   for k in $kernels; do
