@@ -2946,6 +2946,20 @@ static bool def_value_dead(const std::vector<mrb::Insn> &insns, std::size_t k, s
   return false;
 }
 
+// Whether a freeze of an Array, Hash or String is the core's (no program body overrides freeze on them or their ancestors;
+// a `class << self` method like Graphics.freeze is not in freeze_bodies).
+bool core_freeze_ok(const Shared &sh) {
+  if (sh.freeze_other) return false;
+  for (const mrb::Irep *body : sh.freeze_bodies) {
+    const auto lx = sh.lexical.find(body);
+    const std::string scope = lx == sh.lexical.end() ? std::string() : lx->second;
+    if (scope.empty() || scope == "Array" || scope == "Hash" || scope == "String" || scope == "Object" ||
+        scope == "Kernel" || scope == "BasicObject" || scope == "Comparable" || scope == "Enumerable")
+      return false;
+  }
+  return true;
+}
+
 // visibility and accessor calls of a class body: nothing in between can call a method, so a row's visibility set by a later
 // `private :name` is the same to every observer whether it changes at the call or at the def (def_rom_fold).
 bool def_rom_inert(const Shared &sh, const mrb::Irep &irep, std::size_t from, std::size_t to) {
@@ -2954,13 +2968,7 @@ bool def_rom_inert(const Shared &sh, const mrb::Irep &irep, std::size_t from, st
   auto it = decoded.find(&irep);
   if (it == decoded.end()) it = decoded.emplace(&irep, decode_lowered(irep)).first;
   // a freeze of a literal Array, Hash or String (a constant's value) is the core's when the program reopens none of them
-  bool core_freeze = !sh.freeze_other;
-  for (const mrb::Irep *body : sh.freeze_bodies) {
-    const auto lx = sh.lexical.find(body);
-    const std::string scope = lx == sh.lexical.end() ? std::string() : lx->second;
-    core_freeze = core_freeze && scope != "Array" && scope != "Hash" && scope != "String" && scope != "Object" && scope != "Kernel" &&
-                  scope != "BasicObject" && scope != "Comparable" && scope != "Enumerable" && !scope.empty();
-  }
+  const bool core_freeze = core_freeze_ok(sh);
   std::set<std::uint32_t> literal;  // the registers a literal Array, Hash or String was made in
   // The registers holding a constant, by its name: `Color.new(0, 0, 0)` of a native value class (a type of the C++ runtime that
   // no Ruby body reopens) runs no Ruby code.
@@ -10294,6 +10302,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
                           (c.spec_name != name || std::count(c.spec_tys.begin(), c.spec_tys.end(), kTyFlt) == 0) &&
                           c.recv_pc != in.pc && !c.no_recv_guard && (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
                           (c.kind == Kind::Method || c.kind == Kind::Block);
+  if (mode == SendMode::kDirect && !has_blk && k == 0 && name == "freeze" && n == 0 && !g_module_mode &&
+      (in.op == mrb::OP_SEND || in.op == mrb::OP_SEND0) &&
+      (c.send_fact == kTyArr || c.send_fact == kTyStr || c.send_fact == kTyHsh) && core_freeze_ok(sh) &&
+      sh.direct_no_bind.count("freeze") == 0) {
+    c.line("(eval (call void &\"mrbbc_send0\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(kMFreeze) + ")))");
+    g_direct_sites.insert({&c.irep, in.pc});
+    return;
+  }
   if (plain_recv && (ty_is_mod(c.send_fact) || ty_is_cls(c.send_fact))) {
     const bool is_class = ty_is_cls(c.send_fact);
     const std::size_t id = static_cast<std::size_t>(is_class ? (c.send_fact - kTyObj - 1) / 2 : c.send_fact - kTyModBase);
