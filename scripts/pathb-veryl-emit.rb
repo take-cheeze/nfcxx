@@ -1,8 +1,10 @@
 #!/usr/bin/env ruby
 # Path B to Veryl (prototype, docs/notes/veryl-hls.md): one function of a stage 2 IR module becomes a state machine.
-# The IR is first put in SSA form (scripts/pathb-ssa.rb). One register per SSA value, one arithmetic operation, memory
-# access or jump per state, no chaining and no pipelining. A pointer parameter is a memory port: synchronous RAM of
-# --depth elements outside the module, read data one cycle after the address. An index outside it raises o_error.
+# The IR is first put in SSA form (scripts/pathb-ssa.rb). Operations are wires, so dependent ones chain within a cycle;
+# phi values and loaded data are registers. A state lasts until it needs a RAM port a second time, data it has only just
+# asked for, or a register that changes at the clock edge. No pipelining. A pointer parameter is a memory port:
+# synchronous RAM of --depth elements outside the module, read data one cycle after the address. An index outside it
+# raises o_error.
 # Anything not handled is refused (exit 3), never dropped.
 #   scripts/pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] FILE.ir > kernel.veryl
 require "rbconfig"
@@ -66,24 +68,30 @@ ret_width = ret == "void" ? 0 : int_type.call(ret)[0]
 refuse "a local that stays in memory" if fn.any? { |x| x.is_a?(Array) && x[0] == "slot" }
 blocks = fn.select { |x| x.is_a?(Array) && x[0] == "bb" }.to_h { |x| [x[1], x.drop(2)] }
 
-registers = []
-wires = []
+registers = [] # [name, width]: phi values and the value each load last read
+wires = []     # [name, width]: everything else, so dependent operations chain within a cycle
 addresses = {} # "%6" => [pointer register, index operand]
-declare = lambda do |reg, type, kind|
+loads = {}     # "%7" => pointer register
+defs = {}      # "%3" => the operands its wire reads
+declare = lambda do |reg, type, list|
   w, s = int_type.call(type)
   name = "v_#{reg.delete_prefix('%')}"
   values[reg] = [name, w, s]
-  (kind == :wire ? wires : registers) << [name, w]
-  name
+  list << [name, w]
+end
+pointer_of = lambda do |o|
+  addresses[o] || (pointers[o] && [o, ["const", "int", "0"]])
 end
 # Every value is declared before any use is printed: a phi may name a value of a later block.
 blocks.each_value do |instrs|
   instrs.each do |i|
     case i[0]
-    when "phi" then declare.call(i[1], i[2], :reg)
+    when "phi" then declare.call(i[1], i[2], registers)
     when "let"
-      next if %w[index bitcast].include?(i[3][0]) && strip.call(i[2]).is_a?(Array)
-      declare.call(i[1], i[2], %w[iconv].include?(i[3][0]) ? :wire : :reg)
+      reg, type, rv = i[1], i[2], i[3]
+      next if %w[index bitcast].include?(rv[0]) && strip.call(type).is_a?(Array)
+      declare.call(reg, type, wires)
+      registers << ["r_#{reg.delete_prefix('%')}", values[reg][1]] if rv[0] == "load"
     end
   end
 end
@@ -108,87 +116,167 @@ end
 BINARY = { "wadd" => "+", "wsub" => "-", "wmul" => "*", "and" => "&", "or" => "|", "xor" => "^",
            "eq" => "==", "ne" => "!=", "lt.s" => "<:", "lt.u" => "<:", "le.s" => "<=", "le.u" => "<=" }.freeze
 
+# The wires: one assign for each operation.
 assigns = []
-states = []                                 # state n + 1 is states[n]: {ff:, comb:}; state 0 is idle
-entry = {}
-jumps = []
-blocks.each do |label, instrs|
-  entry[label] = states.size + 1
+blocks.each_value do |instrs|
   instrs.each do |i|
-    step = { ff: [], comb: [] }
-    nxt = states.size + 2
-    case i[0]
-    when "phi", "loc", "likely", "unlikely" then next
-    when "let"
-      reg, type, rv = i[1], i[2], i[3]
-      op = rv[0]
-      if op == "index"
-        base, idx, size = rv[1], rv[2], rv[3]
-        ptr = pointers[base] or refuse("index of something other than a pointer parameter")
-        refuse "element size #{size}" unless Integer(size) * 8 == ptr[1][0]
-        addresses[reg] = [base, idx]
-        next
-      elsif op == "iconv"
-        w, = int_type.call(type)
-        src = rv[2]
-        expr = strip.call(type) == "bool" ? "#{operand.call(src)} != #{literal.call(width_of.call(src), 0)}" : resize.call(src, w)
-        assigns << "assign #{values[reg][0]} = #{expr};"
-        next
-      elsif op == "load"
-        base, idx = addresses[rv[2]] || (pointers[rv[2]] && [rv[2], ["const", "int", "0"]])
-        refuse "load from something other than a pointer parameter" unless base
-        name = pointers[base][0]
-        index = resize.call(idx, 32)
-        step[:comb] << "o_#{name}_addr = #{resize.call(idx, abits)};"
-        step[:ff] << "if #{index} >= 32'd#{depth} {\n o_error = 1;\n st = 0;\n } else {\n st = #{nxt};\n }"
-        states << step
-        states << { ff: ["#{values[reg][0]} = i_#{name}_rdata;", "st = #{nxt + 1};"], comb: [] }
-        next
-      elsif BINARY[op]
-        a, b = rv[2], rv[3]
-        w = width_of.call(a)
-        a_text, b_text = resize.call(a, w), resize.call(b, w)
-        a_text, b_text = "$signed(#{a_text})", "$signed(#{b_text})" if op.end_with?(".s")
-        step[:ff] << "#{values[reg][0]} = #{a_text} #{BINARY[op]} #{b_text};"
-      elsif op == "not" || op == "wneg"
-        src = resize.call(rv[2], values[reg][1])
-        step[:ff] << "#{values[reg][0]} = #{op == 'not' ? "~#{src}" : "#{literal.call(values[reg][1], 0)} - #{src}"};"
-      else
-        refuse "operation #{op}"
-      end
-      step[:ff] << "st = #{nxt};"
-    when "store"
-      base, idx = addresses[i[2]] || (pointers[i[2]] && [i[2], ["const", "int", "0"]])
-      refuse "store to something other than a pointer parameter" unless base
-      name, (ew, _) = pointers[base]
-      index = resize.call(idx, 32)
-      step[:comb] << "o_#{name}_addr = #{resize.call(idx, abits)};"
-      step[:comb] << "o_#{name}_wdata = #{resize.call(i[3], ew)};"
-      step[:comb] << "o_#{name}_we = #{index} <: 32'd#{depth};"
-      step[:ff] << "if #{index} >= 32'd#{depth} {\n o_error = 1;\n st = 0;\n } else {\n st = #{nxt};\n }"
-    when "br", "condbr", "ret"
-      jumps << [step, label, i]
-    else
-      refuse "instruction #{i[0]}"
+    next unless i[0] == "let"
+    reg, type, rv = i[1], i[2], i[3]
+    op = rv[0]
+    if op == "index"
+      base, idx, size = rv[1], rv[2], rv[3]
+      ptr = pointers[base] or refuse("index of something other than a pointer parameter")
+      refuse "element size #{size}" unless Integer(size) * 8 == ptr[1][0]
+      addresses[reg] = [base, idx]
     end
-    states << step
+  end
+end
+blocks.each_value do |instrs|
+  instrs.each do |i|
+    next unless i[0] == "let"
+    reg, type, rv = i[1], i[2], i[3]
+    op = rv[0]
+    next if op == "index"
+    if op == "load"
+      base, = pointer_of.call(rv[2])
+      refuse "load from something other than a pointer parameter" unless base
+      loads[reg] = base
+      next
+    end
+    if op == "iconv"
+      src_op = rv[2]
+      defs[reg] = [src_op]
+      expr = if strip.call(type) == "bool" then "#{operand.call(src_op)} != #{literal.call(width_of.call(src_op), 0)}"
+             else resize.call(src_op, int_type.call(type)[0])
+             end
+    elsif BINARY[op]
+      a, b = rv[2], rv[3]
+      defs[reg] = [a, b]
+      w = width_of.call(a)
+      a_text, b_text = resize.call(a, w), resize.call(b, w)
+      a_text, b_text = "$signed(#{a_text})", "$signed(#{b_text})" if op.end_with?(".s")
+      expr = "#{a_text} #{BINARY[op]} #{b_text}"
+    elsif op == "not" || op == "wneg"
+      defs[reg] = [rv[2]]
+      value = resize.call(rv[2], values[reg][1])
+      expr = op == "not" ? "~#{value}" : "#{literal.call(values[reg][1], 0)} - #{value}"
+    else
+      refuse "operation #{op}"
+    end
+    assigns << "assign #{values[reg][0]} = #{expr};"
   end
 end
 
-# The assignments of the phis of `to` on the edge from `from` (non-blocking, so they are parallel), then the jump.
-edge = lambda do |from, to|
-  copies = blocks.fetch(to).select { |i| i[0] == "phi" }.map do |phi|
-    arm = phi.drop(3).find { |a| a[0] == from } or refuse("phi without an arm for block #{from}")
-    "#{values[phi[1]][0]} = #{resize.call(arm[1], values[phi[1]][1])};"
-  end
-  (copies + ["st = #{entry.fetch(to)};"]).join("\n ")
+# The loads whose data an operand reads, through any chain of wires.
+loads_of = {}
+needs = lambda do |o|
+  next [] unless o.is_a?(String)
+  loads_of[o] ||= loads.key?(o) ? [o] : defs.fetch(o, []).flat_map { |x| needs.call(x) }.uniq
 end
-jumps.each do |step, label, i|
-  step[:ff] << case i[0]
-               when "br" then edge.call(label, i[1])
-               when "condbr" then "if #{operand.call(i[1])} {\n #{edge.call(label, i[2])}\n } else {\n #{edge.call(label, i[3])}\n }"
-               else [("o_result = #{resize.call(i[1], ret_width)};" if ret_width > 0), "o_done = 1;", "st = 0;"].compact.join("\n ")
-               end
+
+# A state is a point of the program, [block, instruction, loads issued the cycle before whose data arrives now].
+numbers = {}
+queue = []
+state_of = lambda do |point|
+  numbers[point] ||= begin
+    queue << point
+    numbers.size + 1
+  end
+end
+
+# The phi assignments of the edge from `from` to `to` (non-blocking, so parallel), without the ones that change nothing.
+phi_copies = lambda do |from, to|
+  blocks.fetch(to).select { |i| i[0] == "phi" }.filter_map do |phi|
+    arm = phi.drop(3).find { |a| a[0] == from } or refuse("phi without an arm for block #{from}")
+    [phi[1], arm[1]] unless arm[1] == phi[1]
+  end
+end
+
+MAX_BRANCHES = 4 # per state: a chain of diamonds would otherwise double the text at each one
+
+# The logic of one cycle from (block, k). `busy` are the ports used, `fresh` the loads issued, both in this cycle. Returns
+# [combinational lines, clocked lines]. The cycle ends where it needs a busy port, the data of a fresh load or a
+# register that an edge is about to change; `seen` stops a loop with none of these.
+walk = lambda do |block, k, busy, fresh, seen, branches|
+  instrs = blocks.fetch(block)
+  stop = ->(at) { [[], ["st = @#{state_of.call([block, at, fresh])};"]] }
+  waits = ->(*ops) { ops.any? { |o| !(needs.call(o) & fresh).empty? } }
+  # An access to port `base` at `idx`, with what follows it nested under the range check.
+  access = lambda do |base, idx, comb, rest|
+    name = pointers[base][0]
+    index = resize.call(idx, 32)
+    rest_comb, rest_ff = rest.call(name)
+    [["o_#{name}_addr = #{resize.call(idx, abits)};", *comb,
+      *(rest_comb.empty? ? [] : ["if #{index} <: 32'd#{depth} {", *rest_comb, "}"])],
+     ["if #{index} >= 32'd#{depth} {", "o_error = 1;", "st = 0;", "} else {", *rest_ff, "}"]]
+  end
+  # The edge to `to`: phi assignments end the cycle, otherwise it goes on into `to`.
+  edge = lambda do |to, at, depth_now|
+    copies = phi_copies.call(block, to)
+    if copies.empty? && !seen.include?(to)
+      next walk.call(to, 0, busy, fresh, seen + [to], depth_now)
+    end
+    return_to = "st = @#{state_of.call([to, 0, fresh])};"
+    [[], copies.map { |dst, v| "#{values[dst][0]} = #{resize.call(v, values[dst][1])};" } + [return_to]]
+  end
+
+  i = instrs[k]
+  case i[0]
+  when "phi", "loc", "likely", "unlikely" then walk.call(block, k + 1, busy, fresh, seen, branches)
+  when "let"
+    next walk.call(block, k + 1, busy, fresh, seen, branches) unless i[3][0] == "load"
+    base, idx = pointer_of.call(i[3][2])
+    next stop.call(k) if busy.include?(base) || waits.call(idx)
+    access.call(base, idx, [], ->(_) { walk.call(block, k + 1, busy + [base], fresh + [i[1]], seen, branches) })
+  when "store"
+    base, idx = pointer_of.call(i[2])
+    refuse "store to something other than a pointer parameter" unless base
+    next stop.call(k) if busy.include?(base) || waits.call(idx, i[3])
+    index = resize.call(idx, 32)
+    data = ["o_#{pointers[base][0]}_wdata = #{resize.call(i[3], pointers[base][1][0])};",
+            "o_#{pointers[base][0]}_we = #{index} <: 32'd#{depth};"]
+    access.call(base, idx, data, ->(_) { walk.call(block, k + 1, busy + [base], fresh, seen, branches) })
+  when "br"
+    # A phi source that is still in flight cannot be copied yet.
+    next stop.call(k) if phi_copies.call(block, i[1]).any? { |_, v| waits.call(v) }
+    edge.call(i[1], k, branches)
+  when "condbr"
+    arms = [i[2], i[3]]
+    next stop.call(k) if branches >= MAX_BRANCHES || waits.call(i[1]) ||
+                         arms.any? { |to| phi_copies.call(block, to).any? { |_, v| waits.call(v) } }
+    yes = edge.call(i[2], k, branches + 1)
+    no = edge.call(i[3], k, branches + 1)
+    cond = operand.call(i[1])
+    comb = yes[0].empty? && no[0].empty? ? [] : ["if #{cond} {", *yes[0], "} else {", *no[0], "}"]
+    [comb, ["if #{cond} {", *yes[1], "} else {", *no[1], "}"]]
+  when "ret"
+    next stop.call(k) if ret_width > 0 && waits.call(i[1])
+    [[], [("o_result = #{resize.call(i[1], ret_width)};" if ret_width > 0), "o_done = 1;", "st = 0;"].compact]
+  else
+    refuse "instruction #{i[0]}"
+  end
+end
+
+first = blocks.keys.first
+state_of.call([first, 0, []])
+states = [] # state n + 1 is states[n]: {ff:, comb:}; state 0 is idle
+arriving = Hash.new { |h, reg| h[reg] = [] } # load => the states in which its data arrives
+until queue.empty?
+  block, k, pending = queue.shift
+  number = numbers.fetch([block, k, pending])
+  pending.each { |reg| arriving[reg] << number }
+  comb, ff = walk.call(block, k, [], [], [block], 0)
+  captures = pending.map { |reg| "r_#{reg.delete_prefix('%')} = i_#{pointers[loads[reg]][0]}_rdata;" }
+  states << { comb: comb, ff: captures + ff }
+  refuse "more than 1000 states" if states.size > 1000
+end
+sbits = states.size.bit_length
+states.each { |s| s[:ff].map! { |l| l.sub(/st = @(\d+);/) { "st = #{sbits}'d#{$1};" } } }
+# A load's value: the RAM's output in the cycle it arrives, the captured copy afterwards.
+loads.each do |reg, base|
+  name, register = values[reg][0], "r_#{reg.delete_prefix('%')}"
+  here = arriving.fetch(reg, []).map { |n| "st == #{sbits}'d#{n}" }.join(" || ")
+  assigns << "assign #{name} = if #{here.empty? ? '1\'b0' : here} ? i_#{pointers[base][0]}_rdata : #{register};"
 end
 
 name = opts["module"] || opts["top"]
@@ -199,7 +287,6 @@ pointers.each_value do |n, (w, _)|
   ports += ["o_#{n}_addr: output logic<#{abits}>", "i_#{n}_rdata: input logic<#{w}>",
             "o_#{n}_we: output logic", "o_#{n}_wdata: output logic<#{w}>"]
 end
-sbits = states.size.bit_length
 out = +"// Generated by scripts/pathb-veryl-emit.rb from #{opts['top']}: #{states.size} states.\nmodule #{name} (\n"
 ports.each { |p| out << "    #{p},\n" }
 out << ") {\n    var st: logic<#{sbits}>;\n"
@@ -218,7 +305,7 @@ out << "            st = 0;\n            o_done = 0;\n            o_error = 0;\n
 out << "            o_result = 0;\n" if ret_width > 0
 registers.each { |n, _| out << "            #{n} = 0;\n" }
 out << "        } else {\n            case st {\n"
-out << "            #{sbits}'d0: {\n if i_start {\n o_done = 0;\n o_error = 0;\n st = #{entry.fetch(blocks.keys.first)};\n }\n }\n"
+out << "            #{sbits}'d0: {\n if i_start {\n o_done = 0;\n o_error = 0;\n st = #{sbits}'d1;\n }\n }\n"
 states.each_with_index { |s, n| out << "            #{sbits}'d#{n + 1}: {\n #{s[:ff].join("\n ")}\n }\n" }
 out << "            default: {\n st = 0;\n }\n            }\n        }\n    }\n}\n"
 puts out

@@ -13,12 +13,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/src"
 printf '[project]\nname = "hls"\nversion = "0.1.0"\n[build]\nsources = ["src"]\ntarget = {type = "directory", path = "target"}\n' >"$tmp/Veryl.toml"
-for k in dot clip; do
+for k in dot clip mix; do
   ruby "$root/scripts/pathb-dump.rb" --ir "$here/$k.cpp" >"$tmp/$k.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top=$k --depth=64 "$tmp/$k.ir" >"$tmp/src/$k.veryl"
 done
 (cd "$tmp" && "$veryl" build --quiet)
-for k in dot clip; do
+for k in dot clip mix; do
   verilator --cc --exe --build -Wno-fatal --top-module hls_$k --Mdir "$tmp/obj_$k" -CFLAGS "-I$here" \
     "$tmp/target/$k.sv" "$here/tb_$k.cpp" >"$tmp/$k.log" 2>&1 || { cat "$tmp/$k.log"; exit 1; }
   "$tmp/obj_$k/Vhls_$k"

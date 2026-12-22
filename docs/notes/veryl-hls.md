@@ -12,8 +12,11 @@ tests/veryl/hls/run.sh                             # simulation against the host
 ## How it lowers
 
 - The IR is put in SSA form by `scripts/pathb-ssa.rb`, which also promotes the scalar locals.
-- One register per SSA value. Each arithmetic operation, comparison and jump takes one state, a load two (address, then
-  data) and a store one. Conversions are wires. A `phi` is assigned on the edge into its block.
+- Each operation is a wire, so dependent operations chain within a cycle. `phi` values and loaded data are registers;
+  a load's wire is the RAM's output in the cycle it arrives and the register afterwards.
+- A state lasts until it needs a RAM port a second time, data it has only just asked for, or a register that changes
+  at the clock edge (a `phi` on the edge taken). Blocks that only jump cost nothing. Loads from different pointers can
+  be issued in one cycle.
 - A pointer parameter `p` is a memory port (`o_p_addr`, `i_p_rdata`, `o_p_we`, `o_p_wdata`) on a synchronous RAM of
   `--depth` elements outside the module. An index outside it stops the module with `o_error`.
 - A scalar parameter is an input. `i_start` starts a call, `o_done` and `o_result` end it.
@@ -26,21 +29,29 @@ indexed from a pointer parameter. Everything else is refused with exit 3, among 
 
 ## Measured
 
-`tests/veryl/hls`, `--depth=64`. Cycles are from Verilator; cells are from Yosys `synth_gowin` `stat`, without the RAMs.
+`tests/veryl/hls`, `--depth=64`. Cycles are from Verilator (`clip` depends on the data: the last trial). Cells are from
+Yosys `synth_gowin` `stat` of the module alone. "Before" is the first version, with one operation per state.
 
-| Kernel | States | Cycles | Flip-flops | ALU | MULT18X18 |
-| --- | --- | --- | --- | --- | --- |
-| `dot` (64 `int16_t` pairs) | 15 | 773 | 243 | 90 | 1 |
-| `clip` (64 `int32_t`, stores) | 27 | 1100 (last trial; depends on the data) | 417 | 184 | 0 |
+| Kernel | States | Cycles | Flip-flops | LUTs | ALU | MULT18X18 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `dot` before | 15 | 773 | 243 | 91 | 90 | 1 |
+| `dot` | 3 | 130 | 134 | 118 | 90 | 1 |
+| `clip` before | 27 | 1100 | 417 | 193 | 184 | 0 |
+| `clip` | 6 | 318 | 233 | 815 | 211 | 0 |
+| `mix` before | 41 | 3831 | 599 | 446 | 301 | 0 |
+| `mix` | 10 | 1146 | 333 | 368 | 327 | 0 |
+
+Chaining lengthens the logic paths. Placed and routed with a block RAM on each port (a throwaway harness, not in the
+repository), `nextpnr` reports for `dot` 221 MHz before and 188 MHz now, `clip` 227 and 102 MHz, `mix` 205 and
+193 MHz; all are above the board's 27 MHz. For `clip` and `mix`, before and after alike, it also reports hold-time
+violations on paths into the RAM addresses, whose cause has not been looked into.
 
 Yosys maps `dot`'s 32-bit multiply of two sign-extended `int16_t` to one 18-bit multiplier without help.
 
 ## Not done
 
-- No timing check: neither module has been placed and routed, so no clock frequency is known.
 - Nothing has run on the Tang Nano 20K. There is no top level that connects the memory ports to block RAM.
-- No optimization: empty jump states, no chaining of operations in a cycle, no bit-width narrowing, no resource sharing,
-  no pipelining.
+- No pipelining, bit-width narrowing or resource sharing. No limit on the logic chained into one cycle.
 
 ## Aliasing
 
