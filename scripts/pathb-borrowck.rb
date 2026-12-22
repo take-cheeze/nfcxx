@@ -51,7 +51,7 @@ def read_string(text, i)
   i += 1
   n = text.bytesize
   # Fast path: most IR strings have no escapes; never scan past the closing quote.
-  q = text.byteindex('"', i)
+  q = text.index('"', i)
   if q
     slice = text.byteslice(i, q - i)
     return [slice.bytes, q + 1] unless slice.include?('\\')
