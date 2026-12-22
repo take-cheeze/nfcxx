@@ -1,0 +1,8 @@
+IO_LOC "i_clk" 4;
+IO_PORT "i_clk" IO_TYPE=LVCMOS33;
+IO_LOC "o_led[0]" 15;
+IO_LOC "o_led[1]" 16;
+IO_LOC "o_led[2]" 17;
+IO_LOC "o_led[3]" 18;
+IO_LOC "o_led[4]" 19;
+IO_LOC "o_led[5]" 20;

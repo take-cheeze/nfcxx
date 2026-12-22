@@ -1,0 +1,8 @@
+# Build output (scripts/veryl-build.rb)
+.build/
+/target
+/dependencies
+*.f
+*.fs
+*.json
+Veryl.lock
