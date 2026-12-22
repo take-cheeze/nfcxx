@@ -5,4 +5,6 @@
   `tests/lto/run.sh`.
   In a program, a definition that no other file of the link names becomes internal (`NFCXX_LTO_INTERNALIZE=0` turns that
   off); the members of an archive that the link takes are merged; AddressSanitizer, safe-pointer and profiled units and
-  units with GNU vector helpers carry their IR too.
+  units with GNU vector helpers carry their IR too. `--freestanding` links take the step as well.
+- gcc backend: `nfcxx --backend=gcc -flto` is gcc's link-time optimization of the generated C (it failed with "eccp: unknown
+  option: -flto"): the objects carry gcc's intermediate code with the COMDAT symbols weak, and the link gets `-flto=auto`.

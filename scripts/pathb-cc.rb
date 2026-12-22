@@ -737,5 +737,6 @@ if LTO[:on] && !LTO[:ir]
     extra << "--long-double=trap" if ld_trap == 1
     why = lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp, extra, vec_obj)
   end
-  warn("pathb-cc: #{src}: -flto: the IR is not stored (#{why}); the object links as without -flto") if why
+  # (said only when asked: -flto in a build's flags is not a mistake on a target that has no section for the IR)
+  warn("pathb-cc: #{src}: -flto: the IR is not stored (#{why}); the object links as without -flto") if why && ENV["NFCXX_LTO_VERBOSE"] == "1"
 end

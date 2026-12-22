@@ -158,12 +158,23 @@ def run_command(env, argv, out: nil)
   $stdout.flush
   $stderr.flush
   opts = out ? { out: out } : {}
+  # -flto (NFCXX_LTO=1, docs/notes/pathb-lto.md): a link by cc of objects that carry their unit's IR is the link of their
+  # merged module (scripts/pathb-lto.rb rewrites the command; the command as given when that step fails)
+  lto_dir = nil
+  if (env["NFCXX_LTO"] || ENV["NFCXX_LTO"]) == "1" && argv[0] == "cc" && out.nil? && (argv & %w[-c -S -E -M -MM]).empty? &&
+     argv.any? { |a| a.end_with?(".o", ".a") }
+    lto_dir = Dir.mktmpdir("nfcxx-lto")
+    text, st = Open3.capture2(env, RbConfig.ruby, File.join(__dir__, "pathb-lto.rb"), "--dir=#{lto_dir}", "--", *argv)
+    argv = text.split("\n") if st.success? && !text.empty?
+  end
   pid = Process.spawn(env, [argv[0], argv[0]], *argv[1..], **opts)
   Process.wait(pid)
   $?.exitstatus || 128 + $?.termsig
 rescue SystemCallError => e
   $stderr.puts "nfcxx-run: #{argv[0]}: #{e.message}"
   e.is_a?(Errno::ENOENT) ? 127 : 126
+ensure
+  FileUtils.rm_rf(lto_dir) if lto_dir
 end
 
 # RUN ensure_tool DIR OUT: the bash's ensure_tool. OUT is fresh when it is executable and no source file of DIR (the top

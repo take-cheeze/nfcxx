@@ -1,8 +1,9 @@
 # Path B link-time optimization (`-flto`)
 
 `nfcxx -flto` and `nfcc -flto` on the Path B back end: the inliner and the other IR passes of `scripts/pathb-ir-opt.rb` run on
-all the units of a link at once, not on each unit alone. x86-64 Linux (ELF). Test: `tests/lto/run.sh`. The gcc backend
-(`--backend=gcc`) accepts the option and ignores it, as both backends did before.
+all the units of a link at once, not on each unit alone. x86-64 Linux (ELF). Test: `tests/lto/run.sh`. On the gcc backend
+the option is gcc's own link-time optimization ("The gcc backend" below). Before, Path B accepted the option and ignored
+it, and `nfcxx --backend=gcc -flto` failed ("eccp: unknown option: -flto").
 
     ./nfcxx -O2 -flto -c a.cpp -o a.o        # a.o: the object as without -flto, and the unit's IR in the section .nfcxx.lto
     ./nfcxx -O2 -flto -c b.cpp -o b.o
@@ -49,8 +50,8 @@ That script
 2. runs the link once, into its temporary directory, with `-Wl,--trace` and a link map. The trace names every file the
    linker read (the start files and the C library too), and the map names the archive members it took. When that link
    fails (an undefined symbol, say), steps 3 and 6 are skipped and the real link reports the error;
-3. reads the IR of the archive members the link took, for an archive named on the command line (its own `ar` reader; a thin
-   archive, an archive with two members of one name, and an archive found through `-l` are not looked into);
+3. reads the IR of the archive members the link took, for an archive named on the command line by its path or by `-lNAME`
+   (its own `ar` reader; a thin archive and an archive with two members of one name are not looked into);
 4. groups the units by their OPTIONS line. A group of one is left alone;
 5. merges each group with `scripts/pathb-lto-merge.rb` (below);
 6. for a program, collects with `nm` every symbol that the other files of the trace define or refer to, and merges again
@@ -119,11 +120,34 @@ Nothing is made internal
 - when the link with the map failed, or `nm` fails on one of the files;
 - with `NFCXX_LTO_INTERNALIZE=0`.
 
+## The gcc backend
+
+With `--backend=gcc` (and for a program that Path B does not build, which the driver builds again with gcc) `-flto` is
+gcc's link-time optimization of EDG's generated C. `scripts/gcc-cc.rb`, the C compiler of that backend, reads `NFCXX_LTO`:
+
+- **Compile.** The usual compile runs first: it stops at the assembly, and `scripts/weak-symbols.rb` appends the `.weak`
+  directives (`docs/notes/multi-tu.md`). gcc's link-time step resolves symbols by what the intermediate code declares, not by
+  those directives, so two units' copies of a member that is strong in the C would be a duplicate definition. A second
+  compile therefore takes the C as EDG wrote it, with one `#pragma weak NAME` in front for every name that got a `.weak`
+  directive, and `-flto -ffat-lto-objects`. Its assembly, with the directives again, is the object. The copy of the C
+  without the COMDAT functions' weak attribute (filter 6 of the script, which lets gcc inline them inside a unit) is not
+  used for it: at link time gcc knows which copy the link keeps and inlines a weak function itself.
+- **Link.** `-flto=auto` is added to the link. `-fno-lto` at the link adds gcc's `-fno-lto`, which takes the objects' own
+  code: gcc's linker plugin otherwise runs the step on any object that carries intermediate code, whatever the options.
+
+The objects are fat here too, so they link by a driver that knows nothing of this. Not for clang as the C compiler, and not
+on macOS (the weak attribute is what ld64 merges by).
+
+`tests/multi-tu` (`main.cpp a.cpp b.cpp c.cpp`), gcc backend: `.text` 182,792 B plain, 180,976 B with `-flto`;
+`tests/multi-tu/run.sh` passes with `NFCXX_LTO=1 NFCXX_BACKEND=gcc`.
+
 ## What is not done
 
-- **Archives through `-l`.** Only an archive named by its path is looked into.
-- **Other targets.** The IR travels in an ELF section and the link step is in the hosted drivers' Path B link: not for
-  `--freestanding` links (the i386 target is one), MinGW (`--target=mingw64`), C-SKY and Mach-O.
+- **Other targets.** The IR travels in a section of an x86-64 ELF object, and the link step runs where a driver links with
+  `cc`: the hosted links of nfcxx and nfcc and the `--freestanding` link. Not done: i386 (`pathb-cc.rb --i386` has no
+  driver link to hook), MinGW (`--target=mingw64`, COFF), C-SKY (`scripts/nfcxx-csky.rb`, its own link) and Mach-O. A
+  compile for those stores no IR and says so only with `NFCXX_LTO_VERBOSE=1`. Neither a MinGW nor a C-SKY toolchain was at
+  hand to test with.
 - **Line numbers of inlined code.** With `-g`, the statements of a function inlined from another unit carry no line of
   their own, as inside one unit.
 - **Slim objects.** Every unit is compiled twice, once at `-c` and once in the merged module, and the merged module is one

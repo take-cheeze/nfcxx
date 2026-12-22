@@ -208,7 +208,7 @@ module PathbLto
       unit = stored_unit(File.binread(cmd[i]))
       (groups[unit[0]] ||= []) << [i, cmd[i], unit[1], nil, unit[2]] if unit
     end
-    return cmd if groups.empty? && archives.none? { |i| File.binread(cmd[i]).include?(SECTION) }
+    return cmd if groups.empty? && archives.empty? && cmd.none? { |a| a.start_with?("-l") }
 
     traced = trace_link(cmd, dir)
     note("the link with a map did not succeed: archives are not looked into and nothing is made internal") unless traced
@@ -216,9 +216,17 @@ module PathbLto
     # the archive members this link takes that carry IR
     by_archive = {}
     cmd.each_with_index { |a, i| by_archive[real(a)] ||= i if archives.include?(i) }
+    # -lNAME that the linker resolved to an archive: the one traced libNAME.a, when there is exactly one
+    cmd.each_with_index do |a, i|
+      next unless a =~ /\A-l(.+)\z/ && i > 0 && !WITH_ARG.include?(cmd[i - 1])
+      found = taken.keys.select { |f| File.basename(f) == "lib#{Regexp.last_match(1)}.a" }
+      next unless found.size == 1 && !by_archive.key?(found[0])
+      by_archive[found[0]] = i
+      archives << i
+    end
     taken.each do |ar, members|
       at = by_archive[ar]
-      next unless at   # an archive found through -l or a start file: not rewritten
+      next unless at   # a start file's or the compiler's own archive: not rewritten
       table = ar_members(ar)
       next unless table && table.map(&:first).uniq.size == table.size   # two members of one name: left alone
       File.open(ar, "rb") do |f|
@@ -226,7 +234,7 @@ module PathbLto
           next unless members.include?(name)
           f.seek(off)
           unit = stored_unit(f.read(size))
-          (groups[unit[0]] ||= []) << [at, "#{cmd[at]}(#{name})", unit[1], [ar, name], unit[2]] if unit
+          (groups[unit[0]] ||= []) << [at, "#{File.basename(ar)}(#{name})", unit[1], [ar, name], unit[2]] if unit
         end
       end
     end
@@ -317,7 +325,8 @@ module PathbLto
     cmd.each_with_index do |a, i|
       if archives.include?(i)
         out.concat(replace[i] || [])
-        out << (copies[real(a)] || a)
+        ar = by_archive.key(i)
+        out << (copies[ar] || a)
       elsif replace[i] then out.concat(replace[i])
       elsif !drop[i] then out << a
       end

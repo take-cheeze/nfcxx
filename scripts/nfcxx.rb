@@ -89,7 +89,7 @@
 #                  aborts. -fno-safe-pointers turns it off.
 #   -flto (NFCXX_LTO=1): link-time optimization on Path B. A compile stores the unit's IR in its object (which stays a complete
 #                  object), and a link with -flto compiles the objects that carry IR again as one module, so functions are
-#                  inlined across translation units. -fno-lto undoes it. x86-64 Linux; the gcc backend ignores it.
+#                  inlined across translation units. -fno-lto undoes it. x86-64 Linux. On the gcc backend it is gcc's -flto.
 #                  docs/notes/pathb-lto.md, tests/lto/run.sh.
 #   -fborrowck: the local borrow checker before each Path B compile (docs/notes/pathb-borrowck.md, "Driver"): a lifetime
 #                  error fails the build with its diagnostic; a construct the checker refuses is a note. -fno-borrowck is the
@@ -128,7 +128,7 @@ end
 # -flto[=N|auto|jobserver|thin|full] / -fno-lto (the last wins): link-time optimization on Path B (docs/notes/pathb-lto.md).
 # Exported as NFCXX_LTO for scripts/pathb-cc.rb (a compile stores the unit's IR in its object) and for the Path B link, which
 # merges the objects that carry IR (scripts/pathb-lto.rb). The option stays on the command line: the routes accept it, and it
-# is part of the compile cache's key. The gcc backend ignores it, as before.
+# is part of the compile cache's key. On the gcc backend scripts/gcc-cc.rb reads the variable (gcc's own -flto).
 lto_flag = ARGV.reverse.find { |a| a == "-flto" || a.start_with?("-flto=") || a == "-fno-lto" }
 ENV["NFCXX_LTO"] = lto_flag == "-fno-lto" ? "0" : "1" if lto_flag
 proof_flag = ARGV.reverse.find { |a| a == "-fproof" || a == "-fno-proof" }

@@ -100,8 +100,9 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
      ! nm c-ar | grep -q unused_fn; then
     ok "C: the archive member the link takes is merged, the other member is not taken"
   else bad "C: an archive" "$out"; fi
-  if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c3.o -L. -lc2 -o c-l 2>&1) && [ "$(./c-l)" = "c1 8 101 7" ]; then
-    ok "C: the same archive through -l links (not looked into)"
+  if out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c3.o -L. -lc2 -o c-l 2>&1) && [ "$(./c-l)" = "c1 8 101 7" ] &&
+     grep -q 'libc2.a(c2.o): merged' <<<"$out" && [ "$(calls c-l main twice)" = 0 ]; then
+    ok "C: the same archive through -l"
   else bad "C: an archive through -l" "$out"; fi
   if out=$(NFCXX_PATHB_CC=false "$nfcc" -flto c1.o c2.o c3.o -o c-fb 2>&1) && [ "$(./c-fb)" = "c1 8 101 7" ] && grep -q 'did not compile' <<<"$out"; then
     ok "C: a merged module that does not compile: a message, and the link of the objects as they are"
@@ -149,4 +150,20 @@ if out=$("$nfcxx" -std=c++17 -flto -c "$s/x1.cpp" -o x1.o 2>&1 && "$nfcxx" -std=
     else bad "C++: next to a g++ object" "$out"; fi
   fi
 else bad "C++: compile" "$out"; fi
+
+# the gcc backend: the objects carry gcc's intermediate code and the link runs gcc's link-time step
+if [ -x "$root/build/edg/bin/eccp" ] && ! cc --version 2>/dev/null | grep -qi clang; then
+  export NFCXX_BACKEND=gcc
+  if out=$("$nfcxx" -std=c++17 -O2 -flto -c "$s/x1.cpp" -o gx1.o 2>&1 && "$nfcxx" -std=c++17 -O2 -flto -c "$s/x2.cpp" -o gx2.o 2>&1) &&
+     readelf -SW gx1.o | grep -q '\.gnu\.lto_'; then
+    if out=$("$nfcxx" -flto gx1.o gx2.o -o gx-lto 2>&1) && [ "$(./gx-lto)" = "all checks passed" ] && ! nm gx-lto | grep -q ' T _Z6sum_toi$'; then
+      ok "gcc backend: -flto objects carry gcc's intermediate code, and the link runs gcc's step (sum_to() is no longer external)"
+    else bad "gcc backend: -flto link" "$out"; fi
+    if out=$("$nfcxx" -flto -fno-lto gx1.o gx2.o -o gx-plain 2>&1) && [ "$(./gx-plain)" = "all checks passed" ] && nm gx-plain | grep -q ' T _Z6sum_toi$'; then
+      ok "gcc backend: -fno-lto links the same objects by their own code"
+    else bad "gcc backend: -fno-lto link" "$out"; fi
+  else bad "gcc backend: -flto compile" "$out"; fi
+else
+  echo "skip the gcc backend: no eccp, or cc is clang"
+fi
 exit $fail
