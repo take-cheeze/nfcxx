@@ -4654,6 +4654,26 @@ of `RPG2k#initialize`. A constant of a `class << x` body is `Outer::<<::NAME` an
 `--static-const-report` counts the reads by outcome and lists the
 names that stay lookups. Not valid where a read before an `include` or a definition in a method must raise.
 
+CORE_CONSTS (on with closed constants, `--no-core-consts` turns it off): the classes and modules of the core layer
+(`Array`, `String`, `Hash`, `Integer`, `Float`, `Symbol`, `Object`, `Kernel`, `Comparable`, `StandardError` and the like)
+exist before the program's first instruction and stay the objects they are, so a read of one is the same global read once
+at the start, without a `--closed-native` file. It applies where the resolution is sure the name is the core's: no
+definition of the name in a scope the read sees, or a top-level `class`/`module` that reopens it. A name the program
+assigns in any scope (`Array = x`, `M::String = y`) is left to the lookup, and so is a read the resolution only knows by
+its last name. Only the class itself is taken to exist at the start: `Object::Item` and `String::LIMIT` may be the
+program's own, defined later, so a member read through a core constant keeps its rule (the member rule above is for
+`--closed-native`'s names). In `scripts/pathb-ssa-build`, 295 of 373 reads that stayed lookups became globals.
+
+ISA_INLINE (`--no-isa-inline` turns it off): `x.is_a?(Array)`, `x.kind_of?(String)` and `x.is_a?(Hash)`, where the
+argument is the `GETCONST` just before the send and resolves to the core class (no definition of the name the read could
+see), in a closed program with a word layout as wide as a pointer. The lowered code reads the receiver's word and, for a
+heap value, its kind byte: an Array, String or Hash is of the class when its kind is the class's (an instance of a
+program subclass has the kind too), and a small Integer is of none. Every other receiver calls `mrbbc_reflect` as
+before, since an instance may be a `BasicObject` or need the full answer. The test sits in the branch of the send that is
+the builtin's: a program `is_a?` or `kind_of?` is found by the lookup before it. `tests/mrbbc/lower/isa_inline.rb` has the
+receivers and `isa_inline_shadow.rb` the programs that break each assumption (a constant of the name in a module, a
+class with its own `is_a?`, a reopened core class).
+
 ### Super
 
 `SUPER a b` (`super` in a method): R[a] = the method of the superclass of the class the current method is defined in,

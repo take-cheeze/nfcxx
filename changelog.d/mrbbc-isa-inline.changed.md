@@ -1,0 +1,1 @@
+mrbbc decides `is_a?` and `kind_of?` against the core Array, String and Hash inline, and reads core class constants from a global set at the start of a closed program. The compiled `pathb-ssa-build` runs 12% fewer instructions on a Rust module. `--no-isa-inline` and `--no-core-consts` turn the two rules off.

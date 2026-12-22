@@ -142,6 +142,13 @@ struct LowerOptions {
   // inlined at each operator site, which a flash-bound target cannot afford.
   bool no_flt_inline = false;
   bool no_enter_inline = false;    // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
+  // ISA_INLINE off (--no-isa-inline): x.is_a?(Array), kind_of?(String) and the like always call mrbbc_reflect. On, with a
+  // closed program and a word layout, a test against Array, String or Hash named by the core constant is decided inline
+  // for the common receivers (an Array, String or Hash, or a small Integer); any other receiver calls the runtime.
+  bool no_isa_inline = false;
+  // CORE_CONSTS off (--no-core-consts): only --closed-native's names are read once at the start. On, with closed constants,
+  // the core classes and modules that every program starts with are among them unless the program assigns the name.
+  bool no_core_consts = false;
   bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
   // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site

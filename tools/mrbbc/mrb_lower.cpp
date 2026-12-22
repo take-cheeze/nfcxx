@@ -553,6 +553,7 @@ struct Shared {
   std::map<std::pair<const mrb::Irep *, std::size_t>, std::string> def_site;
   std::map<std::string, int> def_count;
   bool private_constants = false;  // the program calls private_constant: an A::B read must check it
+  bool closed_world_consts = false;  // closed_const_prepare ran to its end: no const_set, remove_const, const_get, autoload or eval
   std::set<std::string> def_nonclass;  // the constants a SETCONST defines (a CLASS or MODULE only gives a name one class)
   // closed_const_prepare: what each constant the program defines turns into at its reads (an immediate, or a global the definition
   // writes once), by full name; the order the load-time code runs its instructions in
@@ -706,6 +707,10 @@ bool g_static_const = false;     // --static-const (static_const_prepare)
 bool g_closed_consts = false;    // --closed-consts (closed_const_prepare)
 std::set<std::string> g_closed_host;  // --closed-host=FILE: the host's constants, set after the load and before RPG2k#initialize runs
 std::map<std::string, std::string> g_closed_native;  // --closed-native=FILE: a core or host constant that exists when the program starts -> its path ("Rect" is "RGSS::Rect")
+// the names CORE_CONSTS added to g_closed_native. Only the class or module itself is known to exist at the start: a
+// member the program reads through one (Object::Item, String::LIMIT) may be the program's own, defined later.
+std::set<std::string> g_core_const_names;
+bool g_closed_native_listed = false;  // --closed-native was given: `A::B` of a listed constant is read at the start too
 struct ClosedRes {
   int kind = 0;  // 0 a lookup, 1 an immediate, 2 a global
   int imm_kind = 0;
@@ -729,6 +734,8 @@ void set_module_options(const LowerOptions &options) {
   g_static_const = options.static_const;
   g_closed_consts = options.closed_consts;
   g_closed_native.clear();
+  g_core_const_names.clear();
+  g_closed_native_listed = !options.closed_native.empty();
   g_closed_host.clear();
   if (!options.closed_host.empty()) {
     std::ifstream in(options.closed_host);
@@ -877,6 +884,10 @@ struct Ctx {
   std::string typed_guard;
   // A push or << on an Array of exact class (exact_core_prepare): the instruction it is at (SIZE_MAX: none)
   std::size_t exact_arr_pc = SIZE_MAX;
+  // ISA_INLINE: the is_a? or kind_of? send whose argument is the core Array, String or Hash (isa_core_kind): the
+  // instruction it is at (SIZE_MAX: none) and the object kind of that class's values
+  std::size_t isa_pc = SIZE_MAX;
+  int isa_kind = 0;
   // Call facts (call_facts_send_prepare): the send the narrowed arms are for, and the method numbers those arms keep
   const mrb::Insn *cf_insn = nullptr;
   std::set<int> cf_keep;
@@ -1003,6 +1014,8 @@ const std::vector<ModuleNative> *g_module_natives = nullptr;  // --module-native
 std::set<std::pair<const mrb::Irep *, std::size_t>> g_direct_sites;  // the sends bound direct, by body and pc (counted)
 
 bool g_no_flt_inline = false;
+bool g_isa_inline = true;   // ISA_INLINE (emit_isa_core)
+bool g_core_consts = true;  // CORE_CONSTS (closed_const_prepare)
 // ENTER_INLINE (root_frame): a word-layout method with only required parameters binds its common call in its prologue.
 bool g_enter_inline = true;
 // SEND_IC_INLINE (emit_find_ic): a send site takes its inline cache's hit in place
@@ -1803,6 +1816,38 @@ void emit_ary_size(Ctx &c, const std::string &dst, const std::string &recv, cons
   else store_int(c, dst, len);
   c.line("(goto " + done + ")");
   close_ifs(c, opened);
+}
+
+// ISA_INLINE: r = r.is_a?(C) for C the core Array, String or Hash (kind: the GC kind of its values), then a jump to
+// `done`, when r holds a value the kind byte or the word decides: an Array, String or Hash (an instance of a program
+// subclass has the kind too) is of C when its kind is C's, and a small Integer is of none. Any other receiver falls
+// through to the caller's runtime call (an instance may be a BasicObject, which has no is_a?).
+constexpr int kGcStr = 1, kGcHash = 3;
+void emit_isa_core(Ctx &c, const std::string &r, int kind, const std::string &done) {
+  const std::string wt = wty(), w = load_word(c, r);
+  std::string m = c.fresh(), al = c.fresh(), nz = c.fresh(), pp = c.fresh(), p = c.fresh(), kp = c.fresh(), k = c.fresh();
+  c.line("(let " + m + " " + wt + " (and " + wt + " " + w + " " + wconst(7) + "))");
+  c.line("(let " + al + " bool (eq " + wt + " " + m + " " + wconst(0) + "))");
+  c.line("(let " + nz + " bool (ne " + wt + " " + w + " " + wconst(0) + "))");
+  c.line("(if " + al + " (then (if " + nz + " (then");
+  c.line("(let " + pp + " (ptr (ptr unsigned_char)) (offset " + r + " 0))");
+  c.line("(let " + p + " (ptr unsigned_char) (load (ptr unsigned_char) " + pp + "))");
+  c.line("(let " + kp + " (ptr unsigned_char) (offset " + p + " -" + std::to_string(kKindBeforeObject) + "))");
+  c.line("(let " + k + " unsigned_char (load unsigned_char " + kp + "))");
+  for (int other : {kGcStr, kGcAry, kGcHash}) {
+    const std::string is = c.fresh();
+    c.line("(let " + is + " bool (eq unsigned_char " + k + " (const unsigned_char " + num(other) + ")))");
+    c.line("(if " + is + " (then");
+    store_tag(c, r, other == kind ? kTagTrue : kTagFalse);
+    c.line("(goto " + done + ")");
+    c.line("))");
+  }
+  c.line("))))");
+  const std::string small = word_is_int(c, w);
+  c.line("(if " + small + " (then");
+  store_tag(c, r, kTagFalse);
+  c.line("(goto " + done + ")");
+  c.line("))");
 }
 
 // A register whose Float the operator that wrote it left unboxed (float_unbox in lower_irep): the double, and the bool
@@ -7238,7 +7283,8 @@ ClosedRes closed_const(Shared &sh, const mrb::Irep &irep, std::size_t pc, const 
       break;
     case CKind::Dynamic: none.why = "stays a lookup: defined at an unknown place"; break;
     case CKind::Lenient:
-      if (g_closed_native.count(name) != 0) {
+      // (a name CORE_CONSTS added is the core's only where the resolution is sure of it)
+      if (g_closed_native.count(name) != 0 && g_core_const_names.count(name) == 0) {
         def = "\x01native:" + name;
         break;
       }
@@ -7264,7 +7310,9 @@ std::string closed_native_path(Shared &sh, const mrb::Irep &irep, const std::vec
     const std::string rname = sym_at(irep, prev.args.at(1), prev.pc);
     const CRes r = const_resolve(sh, irep, rname);
     const auto nat = g_closed_native.find(rname);
-    if (nat != g_closed_native.end() && (r.kind == CKind::Native || r.kind == CKind::Lenient || r.kind == CKind::Top)) recv = nat->second;
+    if (nat != g_closed_native.end() && g_core_const_names.count(rname) == 0 &&
+        (r.kind == CKind::Native || r.kind == CKind::Lenient || r.kind == CKind::Top))
+      recv = nat->second;
     else if (r.kind == CKind::Lexical || r.kind == CKind::Top) recv = r.def;
     else if (r.kind == CKind::Ancestor) {
       std::string why;
@@ -7296,7 +7344,7 @@ ClosedRes closed_mcnst(Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
       else if (d != sh.const_defs.end() && d->second.count("?") == 0 && d->second.count(name) != 0) def = name;
     }
   }
-  if (def.empty() && !g_closed_native.empty()) {
+  if (def.empty() && g_closed_native_listed) {
     const std::string path = closed_native_path(sh, irep, insns, landing, i);
     if (!path.empty()) {
       g_closed_native.emplace(path, path);
@@ -7311,7 +7359,28 @@ ClosedRes closed_mcnst(Shared &sh, const mrb::Irep &irep, const std::vector<mrb:
   return closed_for_def(sh, irep, insns[i].pc, def);
 }
 
+// ISA_INLINE: the GC kind of the core class an is_a? or kind_of? send at insns[idx] tests (0: no such send). The argument
+// is the GETCONST just before it, of Array, String or Hash, in a closed program that defines no constant of the name in
+// any scope the read could see (const_resolve: Native), so the constant is the core class. Whether the receiver's is_a? is
+// the builtin is lower_send's question, which reaches the inline test only in its builtin branch.
+int isa_core_kind(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
+                  const std::set<std::size_t> &landing, std::size_t idx) {
+  if (!g_isa_inline || !sh.closed_world_consts || !word_layout() || g_value_bytes != g_pointer_bytes) return 0;
+  const mrb::Insn &in = insns[idx], &prev = insns[idx - 1];
+  if (in.op != mrb::OP_SEND || in.ext != 0 || in.args.size() < 3 || in.args[2] != 1) return 0;
+  const std::string name = sym_at(irep, in.args[1], in.pc);
+  if (name != "is_a?" && name != "kind_of?") return 0;
+  if (prev.op != mrb::OP_GETCONST || prev.ext != 0 || prev.args.size() < 2 || prev.args[0] != in.args[0] + 1 ||
+      landing.count(in.pc) != 0)
+    return 0;
+  const std::string cls = sym_at(irep, prev.args[1], prev.pc);
+  const int kind = cls == "Array" ? kGcAry : cls == "String" ? kGcStr : cls == "Hash" ? kGcHash : 0;
+  if (kind == 0 || const_resolve(sh, irep, cls).kind != CKind::Native) return 0;
+  return kind;
+}
+
 void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
+  sh.closed_world_consts = false;
   if (!g_closed_consts) return;
   sh.closed.clear();
   sh.load_seq.clear();
@@ -7339,6 +7408,23 @@ void closed_const_prepare(Shared &sh, const mrb::Irep &root) {
       if (send && sym_at(*irep, in.args.at(1), in.pc) == "private_constant") sh.private_constants = true;
     }
     for (const mrb::Irep &child : irep->reps) todo.push_back(&child);
+  }
+  sh.closed_world_consts = true;
+  // CORE_CONSTS: the classes and modules of the core layer, which exist before the program's first instruction and stay
+  // the objects they are, are read once at the start like --closed-native's names. A name the program assigns (in any
+  // scope: `Array = x`) is left to the lookup.
+  if (g_core_consts) {
+    static const char *const core[] = {"Array", "BasicObject", "Class", "Comparable", "Enumerable", "Exception", "FalseClass",
+                                       "Float", "Hash", "Integer", "Kernel", "Module", "NameError", "NilClass",
+                                       "NoMethodError", "Numeric", "Object", "Proc", "Range", "StandardError", "String",
+                                       "Symbol", "TrueClass"};
+    for (const char *name : core) {
+      bool assigned = false;
+      const std::string tail = std::string("::") + name;
+      for (const std::string &full : sh.def_nonclass)
+        assigned = assigned || full == name || (full.size() > tail.size() && full.compare(full.size() - tail.size(), tail.size(), tail) == 0);
+      if (!assigned && g_closed_native.emplace(name, name).second) g_core_const_names.insert(name);
+    }
   }
   // the program's superclasses and includes by the constants they name
   {
@@ -11450,8 +11536,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   } else if (reflect) {
     // the reflection of R[a] with R[a+1] (is_a? and kind_of? take a class or module; respond_to? a name): it may run the
     // program's to_s for an error message, so the unwind check follows it
+    std::string done;
+    if (c.isa_pc == in.pc) {
+      done = done_label(c);
+      emit_isa_core(c, c.reg(a), c.isa_kind, done);
+    }
     emit_call_checked(c, "mrbbc_reflect", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
            num(which) + ")");
+    if (!done.empty()) c.line("(label " + done + ")");
   } else if (reflect2) {
     // respond_to?(name, include_all) of R[a] (mrbbc_respond_to)
     emit_call_checked(c, "mrbbc_respond_to", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
@@ -20175,6 +20267,11 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
       }
     }
     if (!lit_skip && !sh.reflect_sites.empty()) emit_reflect_site(c, sh, irep, in);
+    c.isa_pc = SIZE_MAX;
+    if (!lit_skip && idx > 0) {
+      const int kind = isa_core_kind(sh, irep, insns, landing, idx);
+      if (kind != 0) c.isa_pc = in.pc, c.isa_kind = kind;
+    }
     // FREEZE_FOLD: a send the facts decide is its bool (freeze_fold_answer); a register that is an unboxed local keeps its send
     const int fold = !lit_skip && idx >= def_run_end && elided_pc != in.pc && fused_pc != in.pc
                          ? freeze_fold_answer(sh, irep, in, tyf[idx]) : -1;
@@ -26345,6 +26442,8 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
+  g_isa_inline = !options.no_isa_inline;
+  g_core_consts = !options.no_core_consts;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;
@@ -26466,6 +26565,8 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
+  g_isa_inline = !options.no_isa_inline;
+  g_core_consts = !options.no_core_consts;
   g_sym_ids = options.sym_ids && !options.module_mode;
   g_strip_symtab = options.strip_symtab && !options.module_mode;
   g_no_sym_names = options.no_sym_names && !options.module_mode;
@@ -27105,6 +27206,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   g_module_natives = &options.module_natives;
   g_direct_sites.clear();
   g_no_flt_inline = options.no_flt_inline;
+  g_isa_inline = !options.no_isa_inline;
+  g_core_consts = !options.no_core_consts;
   g_enter_inline = !options.no_enter_inline;
   g_send_ic_inline = !options.no_send_ic_inline;
   g_inline_calls = !options.no_inline_calls;

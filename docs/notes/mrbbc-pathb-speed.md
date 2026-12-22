@@ -450,6 +450,28 @@ Single compiles with `./nfcxx` (best of 5):
 `eh_libstdcxx_throw` is slower because its 2.37 MB ir-opt input is now native, where it is at par or slightly slower
 and uses 564 MB. Its 1.4 MB SSA input stays on CRuby. The suite as a whole is faster, because most units are small.
 
+## Type tests, core constants and object keys (pathb-ssa-build on Rust IR)
+
+The input is the 565 KB IR of `tests/mrustc/speed.rs -O` from the monomir route. A perf profile of the helper put 13%
+of the time in lowered code and the rest in the runtime: allocation and collection about a quarter, Hash lookups 9%,
+dispatch 7%, and `mrbbc_reflect` alone 5%. The SSA passes walk s-expressions and ask `x.is_a?(Array)`,
+`x.is_a?(String)` and `x.is_a?(Ref)` 3.2 million times in the run, each a runtime call after a lookup of the constant
+by name.
+
+- ISA_INLINE and CORE_CONSTS (`docs/notes/mrbbc-pathb.md`) decide the test against a core class inline and read core
+  constants from a global. `mrbbc_reflect_u` went from 3,204,469 calls to 603,596 (the tests against program classes
+  and Integer), and the constant lookups left the profile.
+- callgrind: 3,405 M instructions before, 2,991 M after (12% fewer), with the same assembly output. Wall time on a
+  shared 4-core host was about 520 ms before and 466 ms after in the quieter of two interleaved rounds.
+- A Hash with a key that had no code (an instance, a Struct value, a class) turned its index off and walked its keys on
+  every lookup. Those keys now have codes that follow `key_eql`. It does not show in this helper, whose keys are Strings
+  and Arrays, but 20,000 inserts and lookups by instance and by Struct value went from 51.8 s to 0.04 s.
+
+What the profile shows next, by inclusive instructions: Hash indexing through `mrbbc_getidx` (7%, about 390
+instructions a call with the key's code and comparison), `mrbbc_binop` (4%), `mrbbc_regex_send` (3.9%, half of it
+`when SomeClass`), `mrbbc_hash_has_key` (3.9%), self sends through an inline cache (`mrbbc_find_ic_self`, 3.6%, 850,269
+calls), `mrbbc_gc_enter` (3.4%) and `mrbbc_it_begin` (3.2%).
+
 ## Reproducing
 
 1. Build the helpers: `ruby scripts/setup-mrbbc-scripts.rb --all`. The binaries go to `build/mrbbc-scripts/`.
