@@ -33,3 +33,6 @@ eccp:
   -o
   a.o
 -- files
+time.log
+-- time log (category, name, unit)
+gcc	gcc	a.cpp

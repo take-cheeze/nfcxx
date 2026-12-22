@@ -15,7 +15,8 @@ trap 'rm -rf "$work"' EXIT
 # the environment is pinned, as in tests/driver-setup-stage/run.sh: the cases run a copy of the repository without build/ (the
 # driver reads ROOT/build for QBE, the EH shim, EDG's libC.a and cosmocc's tree), so the result does not depend on the checkout's build
 repo=$work/root
-mkdir -p "$repo" && (cd "$src" && tar --exclude=./build --exclude=./.git -cf - .) | (cd "$repo" && tar -xf -) || exit 1
+mkdir -p "$repo" && (cd "$src" && tar --exclude=./build --exclude=./.git --exclude=./.claude --exclude=./3rd -cf - .) | (cd "$repo" && tar -xf -) || exit 1
+ln -s "$src/3rd" "$repo/3rd"   # gigabytes of sources that no case writes to
 ruby "$repo/scripts/nfcxx-ensure-tool.rb" "$repo/tools/cuda-rewrite" "$repo/build/cuda-rewrite" >/dev/null 2>&1 || true
 mkdir -p "$work/src" "$work/tmp" "$work/stub/bin" "$work/edgbase/lib_linux_aarch64" "$work/edgbase/lib_linux_armv7" \
   "$work/k1om/bin"

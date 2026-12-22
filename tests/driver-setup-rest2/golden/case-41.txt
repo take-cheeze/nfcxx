@@ -85,6 +85,7 @@ trace.json
 -- trace names
       1 "name":"EH shim"
       1 "name":"VLA runtime (asan)"
+      2 "name":"gcc"
       2 "name":"host C++ headers"
       2 "name":"nfcxx"
-      2 "name":"trace_end"
+      1 "name":"trace_end"

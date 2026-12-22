@@ -37,3 +37,4 @@ eccp:
 time.log
 -- time log (category, name, unit)
 driver	host C++ headers	a.cpp
+gcc	gcc	a.cpp
