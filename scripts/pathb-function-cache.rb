@@ -22,8 +22,12 @@ class PathbFunctionCache
     version = Digest::SHA256.new
     version << (JSON_ERRORS.empty? ? "text" : "json")
     version << RUBY_DESCRIPTION << text.each_line.first << atom_mode.to_s
-    %w[pathb-ssa-build pathb-ssa.rb pathb-egraph.rb pathb-ssa-qbe.rb pathb-nothrow.rb pathb-function-cache.rb].each do |name|
-      version << Digest::SHA256.file(File.join(__dir__, name)).digest
+    if defined?($pathb_ssa_source_digest) && $pathb_ssa_source_digest
+      version << $pathb_ssa_source_digest
+    else
+      %w[pathb-ssa-build pathb-ssa.rb pathb-egraph.rb pathb-ssa-qbe.rb pathb-nothrow.rb pathb-function-cache.rb].each do |name|
+        version << Digest::SHA256.file(File.join(__dir__, name)).digest
+      end
     end
     dir = File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "ssa", version.hexdigest)
     Qbe.singleton_class.prepend(PathbCachedEmission)
