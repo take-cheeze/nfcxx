@@ -117,7 +117,7 @@ qbemir (`undefined symbol __pathb_asm_...`).
 
 Now `qbemir_add_il` gathers the decoded texts of every unit (each distinct text once: two units with the same asm have
 the same weak helper), and `qbemir_link`, before MIR links, has an assembler make an object of them
-(on x86-64 `tools/qbe-as` in process, `build/qbe-mir/libqbe-as.so`; for what it refuses, without that library, with
+(on x86-64, arm64 and riscv64 `tools/qbe-as` in process, `build/qbe-mir/libqbe-as.so`; for what it refuses, without that library, with
 `QBEMIR_AS=gas` and on other targets `${CC:-cc} -c -x assembler`, one child process per context) and loads that object in process (`qbemir-elf.c`): the
 sections copied into a mapping, the code part made read and execute, the relocations applied. The object's undefined
 symbols are looked up as an asm operand means them: the IL's definitions, local ones too (`"m"(static_var)`,
@@ -1059,6 +1059,7 @@ submodule, merged into `nfcxx`:
 - **Tiering:** the stub is `auipc t1, 0; ld t1, 16(t1); jr t1` and the 8-byte target (24 bytes, each stub at a 16-byte
   boundary, the cache flushed after writing it); a call through the stub's cell loads its target word at 16;
   tierhot keeps ft0-ft11 and fa0-fa7 around the call.
+- **Inline asm:** assembled in process by `tools/qbe-as` as on x86-64; one with `.cfi_*` goes to `cc`.
 - **Exceptions:** the test after a call with a landing pad reads this thread's flag at `tp + off` (`lui`, `add tp`,
   `ld`; TLS variant I: initial-exec data at one offset from tp in every thread, 0 included).
 - **Frame records** (`__pathb_retaddr`, `__pathb_frameaddr` callers): in s0, MIR's frame pointer, which is sljit's
@@ -1121,7 +1122,7 @@ AArch64 Linux, LP64 with AAPCS64, tried under qemu-user (`qemu-aarch64`) with Ub
 - **Code cache:** ABS64, SELF64 and MOVW64 (`qarch_relsize`, `qarch_patchcall`: the four `movz`/`movk` immediates).
   The whole image loads as on x86-64, sljit's and tiered code included.
 - **GDB:** `EM_AARCH64` objects; MIR's prologue for GDB ends at `mov x29, sp` after the `str x29`.
-- **Inline asm:** `R_AARCH64_ABS64`/`32`, `PREL64`/`32`, `CALL26`/`JUMP26` (through a 16-byte stub `ldr x16, 8;
+- **Inline asm:** assembled in process by `tools/qbe-as` as on x86-64. `R_AARCH64_ABS64`/`32`, `PREL64`/`32`, `CALL26`/`JUMP26` (through a 16-byte stub `ldr x16, 8;
   br x16` when out of reach), `CONDBR19`, `TSTBR14`, `LD_PREL_LO19`, `ADR_PREL_LO21`, `ADR_PREL_PG_HI21` with the
   `ADD_ABS_LO12_NC` and `LDST*_ABS_LO12_NC` ones, `MOVW_UABS_G0..G3`, and the GOT ones (`ADR_GOT_PAGE`,
   `LD64_GOT_LO12_NC`) through slots of their own.
@@ -1161,6 +1162,7 @@ AArch64 Linux, LP64 with AAPCS64, tried under qemu-user (`qemu-aarch64`) with Ub
 | `sljit.sh --cases` | 96 and 96 (`--eager`) passed; 94 with every function sljit's (`vararg1`, `vararg2` left to MIR: `tests/qbe-mir/sljit/refused-aarch64`); `frame_chain.ssa` with some functions MIR's ok; exceptions (and dynamic allocs) ok, also from the code cache; the kernels agree with MIR; `cases.sh --sljit` as `cases.sh` |
 | `tierup.sh` | ok (QBE's tests at 1 and 2, kernels, exceptions, landing pads; 1, 5 and 100 threads; in the background too) |
 | `cases.sh` (Path B's arm64 IL) | 71 ok, 6 failed, 1 skipped, 1 x86-only (`cpu_supports`): x86-64's 5 known failures (nfcxx's step) and `eh_exception_ptr` (below); the frame and return address cases pass |
+| `asm.sh` | 8 passed, 0 failed |
 | `lex-boundary.sh` | ok |
 
 **Not done:**
