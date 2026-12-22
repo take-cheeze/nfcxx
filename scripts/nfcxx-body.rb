@@ -89,7 +89,11 @@ module NfcxxBody
     @env = env
     @argv = argv.dup
     file = argv.reverse.find { |a| a.start_with?("--trace=") }&.delete_prefix("--trace=") || env["NFCXX_TRACE"].to_s
-    @trace_t0 = NfccxxTrace.begin_trace(file, env: env) unless file.empty?
+    begin
+      @trace_t0 = NfccxxTrace.begin_trace(file, env: env) unless file.empty?
+    rescue SystemCallError
+      env.delete("NFCXX_TRACE")   # the refusal is what the run reports
+    end
     $stderr.write(message)
     status
   ensure
@@ -425,7 +429,12 @@ module NfcxxBody
     file = v("trace")
     return if file.empty?
 
-    @trace_t0 = NfccxxTrace.begin_trace(file, env: @env)
+    begin
+      @trace_t0 = NfccxxTrace.begin_trace(file, env: @env)
+    rescue SystemCallError => e
+      @env.delete("NFCXX_TRACE")   # nothing to add spans to
+      fail!("nfcxx: cannot write the trace file: #{e.message.sub(" @ rb_sysopen", "")}", 1)
+    end
     # the spans of this run are written as they end; the pending file the children see stays empty (the bash batched them there)
     @env["NFCXX_TRACE_PENDING"] = File.join(@owned_root, "nfcxx-trace-pending.#{Process.pid}")
     File.write(@env["NFCXX_TRACE_PENDING"], "")

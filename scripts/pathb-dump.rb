@@ -32,6 +32,7 @@ target = ""
 eh_runtime = false
 cuda_device = !ENV["NFCXX_PATHB_CUDA"].to_s.empty?
 nostdinc = false
+no_rtti = false
 isys = []
 idafter = []
 # the front end's environment settings (ENV's, which it inherits, plus these; nil unsets): given to its system call, not
@@ -97,6 +98,7 @@ while i < args.size
                    "-D__WCHAR_MIN__=0", "-D__WCHAR_WIDTH__=16", "-D__SIZEOF_WCHAR_T__=2")
   when "-ffreestanding" then user_opts.push("--diag_suppress=predef_macro_redefined", "-D__STDC_HOSTED__=0")
   when /\A--diag_/ then user_opts << arg
+  when "--no_rtti" then no_rtti = true   # nfcxx -fno-rtti
   # C++26 static reflection in EDG (docs/notes/reflection.md): nfcxx -freflection reaches here as --set_flag=reflection
   when "-freflection", "--set_flag=reflection" then user_opts << "--set_flag=reflection" unless user_opts.include?("--set_flag=reflection")
   when "-include"
@@ -124,6 +126,7 @@ std = (files[0].end_with?(".c") ? "--c17" : "--c++23") if std.empty?
 if std.start_with?("--c++")
   lang = "c++"
   dialect = "--g++"
+  user_opts << "--no_rtti" if no_rtti
 else
   lang = "c"
   dialect = "--gcc"

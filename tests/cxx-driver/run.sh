@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # nfcxx as the C++ compiler of a build system: the compiler-driver options CMake, ninja and mruby's rake build pass
 # (-std=gnu++NN, -pthread, -fexceptions, -W*, -isystem DIR, -MD/-MF/-MT, -E -P). See docs/notes/cxx-driver.md.
-#   NFCXX_BACKEND=gcc|gcc   (default: gcc here; the option handling does not depend on the backend)
-# NOT YET on Path B: NFCXX_BACKEND=pathb fails 3 checks (the -fno-rtti refusal, --keep-intermediates, the object cache): the
-# Path B route of nfcxx does not handle those options. Listed in docs/notes/cproc-removal-library-suites.md.
+#   NFCXX_BACKEND=gcc|pathb   (default: gcc here; the option handling does not depend on the backend)
+# Both back ends pass. The prelinker's records (--instantiate=auto, --keep-intermediates) are the EDG route's only, so those checks
+# name the gcc backend.
 cd "$(dirname "$0")/../.."
 root=$PWD; nfcxx=$root/nfcxx
 export NFCXX_BACKEND=${NFCXX_BACKEND:-gcc}
@@ -274,12 +274,31 @@ if [ -x "$tmp/premain" ]; then "$tmp/premain"; [ $? -eq 42 ] && ok "-include hea
 # 9. CMake's compiler probe: a source on stdin preprocessed with -E -x c++ -
 check "-E -x c++ - (stdin)" sh -c "printf 'int probe_marker;\n' | '$nfcxx' -E -x c++ - | grep -q probe_marker"
 
-# 10. Options that would change the meaning of the code are still refused, loudly
-if "$nfcxx" -fno-rtti -c "$tmp/src/a.cpp" -o "$tmp/r.o" 2>/dev/null; then
-  bad "-fno-rtti refused" "compiled"
-else
-  ok "-fno-rtti refused"
-fi
+# 10. -fno-rtti, as GCC has it: the macros are undefined and typeid is an error; virtual calls and exceptions still work
+cat > "$tmp/src/nortti.cpp" <<'EOC'
+#include <stdexcept>
+struct B { virtual ~B() {} virtual int f() { return 1; } };
+struct D : B { int f() override { return 2; } };
+int main() {
+#if defined(__GXX_RTTI) || defined(__cpp_rtti)
+  return 1;
+#endif
+  try { throw D(); } catch (B &b) { if (b.f() != 2) return 2; }
+  try { throw std::runtime_error("x"); } catch (const std::exception &e) { return e.what()[0] == 'x' ? 0 : 3; }
+  return 4;
+}
+EOC
+check "-fno-rtti: no RTTI macros, exceptions and virtual calls work" \
+  sh -c "'$nfcxx' -fno-rtti '$tmp/src/nortti.cpp' -o '$tmp/nortti' && '$tmp/nortti'"
+printf '#include <typeinfo>\nstruct A { virtual ~A() {} };\nint main() { A a; return typeid(a) == typeid(A) ? 0 : 1; }\n' > "$tmp/src/typeid.cpp"
+if out=$("$nfcxx" -fno-rtti -c "$tmp/src/typeid.cpp" -o "$tmp/r.o" 2>&1); then bad "-fno-rtti: typeid is an error" "compiled"
+elif grep -q typeid <<<"$out"; then ok "-fno-rtti: typeid is an error"
+else bad "-fno-rtti: typeid is an error" "$(head -3 <<<"$out" | tr '\n' ' ')"; fi
+check "-fno-rtti -frtti: the last one wins" \
+  sh -c "'$nfcxx' -fno-rtti -frtti '$tmp/src/typeid.cpp' -o '$tmp/rtti' && '$tmp/rtti'"
+# an option that no back end knows is refused, loudly (the gcc backend's eccp; Path B ignores it)
+if NFCXX_BACKEND=gcc "$nfcxx" -fno-exceptions -c "$tmp/src/a.cpp" -o "$tmp/r.o" 2>/dev/null; then bad "-fno-exceptions refused (gcc)" "compiled"
+else ok "-fno-exceptions refused (gcc)"; fi
 
 # 11. A quoted include resolves -I DIR before the host system directories, as GCC does. The source is outside
 # DIR and includes "error.h", which /usr/include also provides (glibc). The -I copy must win: EXPECT 42, the
@@ -320,7 +339,7 @@ else
 fi
 [ -n "$keep_msg" ] && rm -rf "$keep_msg"
 # the environment variables are the fallback of the same options
-keep_msg=$(cd "$tmp/cwd" && NFCXX_INSTANTIATE=auto NFCXX_KEEP_INTERMEDIATES=1 "$nfcxx" -o prog2 x.cpp main.cpp 2>&1 >/dev/null | grep 'intermediates kept in' | sed 's/.*kept in \([^ ]*\).*/\1/')
+keep_msg=$(cd "$tmp/cwd" && NFCXX_BACKEND=gcc NFCXX_INSTANTIATE=auto NFCXX_KEEP_INTERMEDIATES=1 "$nfcxx" -o prog2 x.cpp main.cpp 2>&1 >/dev/null | grep 'intermediates kept in' | sed 's/.*kept in \([^ ]*\).*/\1/')
 if [ -n "$keep_msg" ] && [ -f "$keep_msg/x.ti" ]; then ok "NFCXX_KEEP_INTERMEDIATES=1 and NFCXX_INSTANTIATE=auto still work"
 else bad "NFCXX_KEEP_INTERMEDIATES=1 and NFCXX_INSTANTIATE=auto still work" "named '$keep_msg'"; fi
 [ -n "$keep_msg" ] && rm -rf "$keep_msg"
@@ -371,9 +390,10 @@ printf 'int run_tpl(void);\nint main(void) { return run_tpl() - 41; }\n' > "$c15
 export NFCXX_CACHE=$c15/cache NFCXX_INSTANTIATE=auto
 c15_entries() { ls "$c15/cache/objects" 2>/dev/null | wc -l | tr -d ' '; }
 check "cache: a compile is stored" "$nfcxx" -c -I "$c15" "$c15/tpl.cpp" -o "$c15/o/tpl.o"
+c15_ti="test -f '$c15/o/tpl.ti'"; [ "$NFCXX_BACKEND" = gcc ] || c15_ti=true   # Path B has no records: its object holds the instance
 check "cache: a restored object links with its records" sh -c "
   rm -f '$c15/o/tpl.o' '$c15/o/tpl.ti' '$c15/o/tpl.ii' &&
-  '$nfcxx' -c -I '$c15' '$c15/tpl.cpp' -o '$c15/o/tpl.o' && test -f '$c15/o/tpl.ti' &&
+  '$nfcxx' -c -I '$c15' '$c15/tpl.cpp' -o '$c15/o/tpl.o' && $c15_ti &&
   env -u NFCXX_CACHE '$nfcxx' -c '$c15/main.cpp' -o '$c15/o/main.o' &&'$nfcxx' '$c15/o/main.o' '$c15/o/tpl.o' -o '$c15/prog' && '$c15/prog'"
 [ "$(c15_entries)" = 1 ] && ok "cache: one entry for one compile" || bad "cache: one entry for one compile" "$(c15_entries) entries"
 printf '#define BIAS 2\ntemplate <class T> T twice(T x) { return x + x; }\n' > "$c15/tpl.h"

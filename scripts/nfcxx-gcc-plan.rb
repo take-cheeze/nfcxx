@@ -667,6 +667,8 @@ class Plan
       # -freflection: C++26 static reflection in EDG (docs/notes/reflection.md), as scripts/nfcxx-loop.rb
       elsif a == "-freflection" then @diag_opts << "--set_flag=reflection" unless @diag_opts.include?("--set_flag=reflection")
       elsif a == "-fno-reflection" then @diag_opts.delete("--set_flag=reflection")
+      elsif a == "-fno-rtti" then @diag_opts << "--no_rtti" unless @diag_opts.include?("--no_rtti")
+      elsif a == "-frtti" then @diag_opts.delete("--no_rtti")
       elsif a.start_with?("-W") || a == "-w" then nil
       elsif a.start_with?("-m") then @isa_opts << a
       elsif a == "-MD" || a == "-MMD" then @depmode = a

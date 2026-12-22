@@ -104,8 +104,12 @@ functions taken from `nfcxx`). The live service is not reachable from the develo
 workflow is the test of the real one. The GitHub Actions cache is 10 GB per repository and is shared with sccache and
 `actions/cache`; the workflows do not set `NFCXX_CACHE_REMOTE` yet.
 
-Refused (eccp says `unknown option`): `-fno-rtti`, `-fno-exceptions`, and every other option not in the table, since
-each of them would change the meaning of the code or is not implemented.
+`-fno-rtti` and `-frtti` (the last one wins) are EDG's `--no_rtti` on both back ends: `typeid` is an error, `__GXX_RTTI` and
+`__cpp_rtti` are undefined, and exceptions still work.
+
+Refused on the gcc back end (eccp says `unknown option`): `-fno-exceptions`, and every other option not in the table, since each
+of them would change the meaning of the code or is not implemented. Path B ignores such an option: a program built with
+`-fno-exceptions` there still has exceptions, and `__cpp_exceptions` stays defined.
 
 ## The rpg-maker-clone desktop target, built with nfcxx as CXX (2026-10-10)
 

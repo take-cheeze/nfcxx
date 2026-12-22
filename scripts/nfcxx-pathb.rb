@@ -491,6 +491,10 @@ class Plan
         @diag << "--set_flag=reflection" unless @diag.include?("--set_flag=reflection")
       elsif x == "-fno-reflection"
         @diag.delete("--set_flag=reflection")
+      elsif x == "-fno-rtti"
+        @diag << "--no_rtti" unless @diag.include?("--no_rtti")
+      elsif x == "-frtti"
+        @diag.delete("--no_rtti")
       elsif x.match?(/\A-g(gdb)?[0-3]?\z/)
         @files << x
         @dbg_g = x # also pathb-cc.rb -g: the object's line table (pb_flags)

@@ -350,6 +350,9 @@ def run_loop(args, state, ld_available)
     # -freflection: C++26 static reflection (P2996, P3394 annotations) in EDG (docs/notes/reflection.md); GCC 16's spelling
     elsif a == "-freflection" then state.diag_opts << "--set_flag=reflection" unless state.diag_opts.include?("--set_flag=reflection")
     elsif a == "-fno-reflection" then state.diag_opts.delete("--set_flag=reflection")
+    # EDG refuses typeid and dynamic_cast then, and leaves __GXX_RTTI and __cpp_rtti undefined, as GCC does
+    elsif a == "-fno-rtti" then state.diag_opts << "--no_rtti" unless state.diag_opts.include?("--no_rtti")
+    elsif a == "-frtti" then state.diag_opts.delete("--no_rtti")
     elsif starts_with?(a, "-W") || a == "-w" then nil
     elsif a == "-ftree-vectorize" || a == "-fno-tree-vectorize"
       # the loop vectorizer of Path B (pathb-cc.rb --vectorize, --no-vectorize): not a file, not dumped (bash: vec_pb)
