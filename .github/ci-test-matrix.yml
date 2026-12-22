@@ -47,7 +47,9 @@
     ninja -C tools/pathb-ptx-emit
     tests/gpu/run_interp.sh
     tests/poly/asan-go.sh
-- name: freestanding lib, builtins, trace, C inputs, cc mode
+# The profiler's tests (tests/prof, tests/profile-ir, tests/nfcgrind) are here for this leg's Path B harness: about 2 minutes. They
+# need valgrind (callgrind, cachegrind) and libsqlite3 (tools/prof/prof2sql.c). They run one after another: several share build/prof.
+- name: freestanding lib, builtins, trace, C inputs, cc mode, profiler
   pathb: true
   run: |
     tests/lib/run.sh
@@ -61,6 +63,8 @@
     cat "$plogs/target.log" "$plogs/builtins.log" "$plogs/trace.log" "$plogs/cc-mode.log"
     rm -rf "$plogs"
     [ "$pfail" = 0 ]
+    sudo apt-get install -y -q valgrind libsqlite3-dev
+    for f in tests/prof/*.sh tests/profile-ir/run.sh tests/nfcgrind/run.sh; do echo "== $f"; bash "$f"; done
 - name: --cosmo, AddressSanitizer (gcc and Path B backends), multi-TU, EH shim, eh-unwind, and EH unwinder (NFCXX_EH_UNWIND=1)
   pathb: true   # ASAN_BACKEND=pathb and tests/ehshim/run.sh need the Path B harness
   env:
