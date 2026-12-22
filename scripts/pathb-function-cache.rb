@@ -170,7 +170,7 @@ module PathbCachedEmission
       @emission_hits = @emission_misses = 0
       at_exit { report_emission }
     end
-    key = Digest::SHA256.hexdigest(Marshal.dump(form))
+    key = emission_key(ctx, form)
     path = File.join(@emission_dir, key)
     cached = read_emission(path, key)
     if cached
@@ -192,9 +192,28 @@ module PathbCachedEmission
     !ctx[:link][:asm_texts] && ctx[:link][:ubfiles].empty? && hidden_thunks.empty?
   end
 
+  def emission_key(ctx, form)
+    refs = {}
+    collect_symbol_refs(form, refs)
+    syms = refs.keys.sort
+    local_refs = {}
+    syms.each do |n|
+      quoted = %("#{n}")
+      local_refs[n] = ctx[:refs][n] if ctx[:refs].key?(n)
+      local_refs[quoted] = ctx[:refs][quoted] if ctx[:refs].key?(quoted)
+    end
+    local_funcs = if ctx[:link].key?(:funcs)
+                    syms.select { |n| ctx[:link][:funcs].include?(Qbe.symbol(n)) || ctx[:link][:funcs].include?(Qbe.symbol(%("#{n}"))) }
+                  else
+                    :none
+                  end
+    local_nothrow = syms.select { |n| nothrow.key?(n) || nothrow.key?(Qbe.symbol(%("#{n}"))) }
+    extra_link = ctx[:link].reject { |k, _| k == :funcs || k == :asm_texts || k == :ubfiles }
+    Digest::SHA256.hexdigest(Marshal.dump([form, local_refs, local_funcs, local_nothrow, extra_link, ctx[:abi]]))
+  end
+
   def emission_directory(ctx)
-    inputs = [@emission_version, ctx[:refs], ctx[:abi], ctx[:link], nothrow,
-              module_has_data, got_extern, pic, no_pie, trap_checks, xadd, cmpxchg, jtab]
+    inputs = [@emission_version, module_has_data, got_extern, pic, no_pie, trap_checks, xadd, cmpxchg, jtab]
     version = Digest::SHA256.hexdigest(Marshal.dump(inputs))
     dir = File.join(ENV.fetch("NFCXX_CACHE"), "mrustc", "emission", version)
     FileUtils.mkdir_p(dir)
