@@ -4,10 +4,10 @@
 # phi values and loaded data are registers. A state lasts until it needs a RAM port a second time, data it has only just
 # asked for, or a register that changes at the clock edge. Innermost straight-line loops that touch each memory once are
 # pipelined, one iteration a cycle (--no-pipeline: not). A pointer parameter is a memory port:
-# synchronous RAM of --depth elements outside the module, read data one cycle after the address. An index outside it
+# synchronous RAM of --depth elements (ARRAY=N: another size for that parameter) outside the module, read data one cycle after the address. An index outside it
 # raises o_error.
 # Anything not handled is refused (exit 3), never dropped.
-#   scripts/pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] [--no-pipeline] FILE.ir > kernel.veryl
+#   scripts/pathb-veryl-emit.rb --top=NAME --depth=N[,ARRAY=N...] [--module=NAME] [--no-pipeline] FILE.ir > kernel.veryl
 require "rbconfig"
 
 def refuse(why)
@@ -23,10 +23,14 @@ ARGV.each do |arg|
   else file = arg
   end
 end
-abort "usage: pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] FILE.ir" unless file && opts["top"] && opts["depth"]
-depth = Integer(opts["depth"])
-abort "--depth must be at least 2" if depth < 2
-abits = (depth - 1).bit_length
+abort "usage: pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] [--no-pipeline] FILE.ir" unless file && opts["top"] && opts["depth"]
+default_depth = nil
+depth_of = {}
+opts["depth"].split(",").each do |part|
+  name, n = part.include?("=") ? part.split("=", 2) : [nil, part]
+  name ? depth_of[name] = Integer(n) : default_depth = Integer(n)
+end
+abort "--depth must be at least 2" if [default_depth, *depth_of.values].compact.any? { |n| n < 2 }
 
 text = IO.popen([RbConfig.ruby, "#{__dir__}/pathb-ssa.rb", file], &:read)
 abort "pathb-veryl-emit: pathb-ssa.rb failed" unless $?.success?
@@ -53,12 +57,14 @@ int_type = ->(t) { WIDTHS[strip.call(t)] or refuse("type #{t.inspect}") }
 values = {}   # "%3" => [name, width, signed]
 pointers = {} # "%0" => [port name, element type]
 scalars = []
+depths = {}   # port name => elements
 params = fn.find { |x| x.is_a?(Array) && x[0] == "params" }.drop(1)
 params.each do |p|
   refuse "parameter #{p.inspect}" unless p[0] == "param"
   reg, name, type = p[1], p[2][1..-2], strip.call(p[3])
   if type.is_a?(Array) && type[0] == "ptr"
     pointers[reg] = [name, int_type.call(type[1])]
+    depths[name] = depth_of.fetch(name, default_depth) or abort "no --depth for #{name}"
   else
     w, s = int_type.call(type)
     values[reg] = ["i_#{name}", w, s]
@@ -67,6 +73,9 @@ params.each do |p|
 end
 ret = fn.find { |x| x.is_a?(Array) && x[0] == "ret" && x.size == 2 }[1]
 ret_width = ret == "void" ? 0 : int_type.call(ret)[0]
+abits = depths.transform_values { |n| (n - 1).bit_length }
+unknown = depth_of.keys - depths.keys
+abort "--depth names no pointer parameter: #{unknown.join(', ')}" unless unknown.empty?
 refuse "a local that stays in memory" if fn.any? { |x| x.is_a?(Array) && x[0] == "slot" }
 blocks = fn.select { |x| x.is_a?(Array) && x[0] == "bb" }.to_h { |x| [x[1], x.drop(2)] }
 
@@ -212,7 +221,7 @@ blocks.each_value do |instrs|
     else
       defs[reg] = if rv.is_a?(String) || rv[0] == "const" then [rv]
                   elsif rv[0] == "select" then rv.drop(1)
-                  elsif %w[iconv not wneg].include?(rv[0]) then [rv[2]]
+                  elsif %w[iconv not wneg cshl cshr].include?(rv[0]) then [rv[2]]
                   else rv.drop(2)
                   end
     end
@@ -306,6 +315,18 @@ blocks.each_value do |instrs|
       a_text, b_text = resize.call(a, w), resize.call(b, w)
       a_text, b_text = "$signed(#{a_text})", "$signed(#{b_text})" if op.end_with?(".s")
       expr = "#{a_text} #{BINARY[op]} #{b_text}"
+    elsif op == "cshl" || op == "cshr" # only by a constant in range, where the C check cannot fail
+      by = rv[3]
+      w = values[reg][1]
+      refuse "shift by a value that is not a constant" unless by.is_a?(Array) && by[0] == "const" && !rv[2].is_a?(Array)
+      k = Integer(by[2])
+      refuse "shift by #{k} of #{w} bits" unless k >= 0 && k < w
+      value = resize.call(rv[2], w)
+      expr = if k == 0 then value
+             elsif op == "cshl" then "{#{value}[#{w - 1 - k}:0], #{k}'h0}"
+             elsif values[reg][2] then "{#{value}[#{w - 1}] repeat #{k}, #{value}[#{w - 1}:#{k}]}"
+             else "{#{k}'h0, #{value}[#{w - 1}:#{k}]}"
+             end
     elsif op == "select"
       w = values[reg][1]
       expr = "if #{operand.call(rv[1])} ? #{resize.call(rv[2], w)} : #{resize.call(rv[3], w)}"
@@ -357,9 +378,10 @@ walk = lambda do |block, k, busy, fresh, seen, branches|
   # An access to port `base` at `idx`, with what follows it nested under the range check.
   access = lambda do |base, idx, comb, rest|
     name = pointers[base][0]
+    depth = depths[name]
     index = resize.call(idx, 32)
     rest_comb, rest_ff = rest.call(name)
-    [["o_#{name}_addr = #{resize.call(idx, abits)};", *comb,
+    [["o_#{name}_addr = #{resize.call(idx, abits[name])};", *comb,
       *(rest_comb.empty? ? [] : ["if #{index} <: 32'd#{depth} {", *rest_comb, "}"])],
      ["if #{index} >= 32'd#{depth} {", "o_error = 1;", "st = 0;", "} else {", *rest_ff, "}"]]
   end
@@ -387,7 +409,7 @@ walk = lambda do |block, k, busy, fresh, seen, branches|
     next stop.call(k) if busy.include?(base) || waits.call(idx, i[3])
     index = resize.call(idx, 32)
     data = ["o_#{pointers[base][0]}_wdata = #{resize.call(i[3], pointers[base][1][0])};",
-            "o_#{pointers[base][0]}_we = #{index} <: 32'd#{depth};"]
+            "o_#{pointers[base][0]}_we = #{index} <: 32'd#{depths[pointers[base][0]]};"]
     access.call(base, idx, data, ->(_) { walk.call(block, k + 1, busy + [base], fresh, seen, branches) })
   when "br"
     # A phi source that is still in flight cannot be copied yet.
@@ -425,8 +447,9 @@ pipeline_state = lambda do |head|
   pl[:accesses].each do |x|
     at_stage.call(x[:stage]) do
       port, (ew, _) = pointers[x[:base]]
+      depth = depths[port]
       index = resize.call(x[:idx], 32)
-      lines = ["o_#{port}_addr = #{resize.call(x[:idx], abits)};"]
+      lines = ["o_#{port}_addr = #{resize.call(x[:idx], abits[port])};"]
       if x[:data]
         lines += ["o_#{port}_wdata = #{resize.call(x[:data], ew)};", "o_#{port}_we = #{index} <: 32'd#{depth};"]
       end
@@ -499,7 +522,7 @@ ports = ["i_clk: input clock", "i_rst: input reset", "i_start: input logic", "o_
 ports << "o_result: output logic<#{ret_width}>" if ret_width > 0
 scalars.each { |n, w| ports << "i_#{n}: input logic<#{w}>" }
 pointers.each_value do |n, (w, _)|
-  ports += ["o_#{n}_addr: output logic<#{abits}>", "i_#{n}_rdata: input logic<#{w}>",
+  ports += ["o_#{n}_addr: output logic<#{abits[n]}>", "i_#{n}_rdata: input logic<#{w}>",
             "o_#{n}_we: output logic", "o_#{n}_wdata: output logic<#{w}>"]
 end
 out = +"// Generated by scripts/pathb-veryl-emit.rb from #{opts['top']}: #{states.size} states.\nmodule #{name} (\n"

@@ -25,13 +25,13 @@ tests/veryl/hls/run.sh                             # simulation against the host
   branches or has an inner loop, or when a value other than a `phi` of its header is used after it. `--no-pipeline`
   turns this off.
 - A pointer parameter `p` is a memory port (`o_p_addr`, `i_p_rdata`, `o_p_we`, `o_p_wdata`) on a synchronous RAM of
-  `--depth` elements outside the module. An index outside it stops the module with `o_error`.
+  `--depth` elements outside the module (`--depth=64,w=1024` gives `w` another size). An index outside it stops the module with `o_error`.
 - A scalar parameter is an input. `i_start` starts a call, `o_done` and `o_result` end it.
 
 ## Accepted subset
 
-Integer and `bool` values, `+ - *`, bit operations, comparisons, conversions, loops and branches, and loads and stores
-indexed from a pointer parameter. Everything else is refused with exit 3, among them: calls, division, shifts,
+Integer and `bool` values, `+ - *`, shifts by a constant, bit operations, comparisons, conversions, loops and branches, and loads and stores
+indexed from a pointer parameter. Everything else is refused with exit 3, among them: calls, division, shifts by a variable,
 `switch`, local arrays, globals, pointer arithmetic other than indexing and floating point.
 
 ## Measured
@@ -63,6 +63,24 @@ Yosys maps `dot`'s 32-bit multiply of two sign-extended `int16_t` to one 18-bit 
 - No loop with more than one access to a memory an iteration, no unrolling, bit-width narrowing or resource sharing.
   No limit on the logic chained into one cycle.
 - An out-of-range index stops a pipeline with `o_error`; what earlier iterations still had in flight is not stored.
+
+## ONNX input
+
+`scripts/onnx-veryl.rb MODEL.onnx OUTDIR` takes a model of one int8 `QLinearMatMul` with an optional `Relu`, writes it
+as a C++ kernel and lowers that as above. Anything else is refused. It does not go through `lib/uop`.
+
+The float32 requantization has no hardware multiplier. Its result only rises with the sum, so the generator finds, by
+float32 arithmetic, the smallest sum for each of the 256 outputs, and the kernel searches that table (the RAM port `t`)
+in 8 steps. An exact integer multiply and shift is not the same: at a scale of 0.02 * 0.01 / 0.5 the sum -318750 gives
+-127 exactly and -128 in float32, which is what onnxruntime returns.
+
+The ports are RAMs: `x` (M*K int8), `w` (K*N int8), `t` (256 int32) and `y` (M*N int8). `w` and `t` are not built into
+the hardware; whoever drives the module loads them.
+
+`tests/veryl/onnx/run.sh` compares four models over 100 random inputs each with onnxruntime (it needs the `onnx`,
+`onnxruntime` and `numpy` Python packages; `PYTHON=` names the interpreter). A 1x64x16 layer takes 1364 cycles, about
+85 an output, of which the search is about 16. With `t`, `w` and `x` in the harness's RAMs it places and routes at
+121 MHz, with 1 multiplier.
 
 ## Aliasing
 
