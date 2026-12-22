@@ -38,7 +38,7 @@ end
 
 system_lib = run(cc, "-print-file-name=libstdc++.a").chomp
 abort "static-libs: #{cc} has no libstdc++.a" unless File.absolute_path?(system_lib) && File.file?(system_lib)
-ours = ["#{root}/build/edg/lib/libC.a", *Dir["#{ENV.fetch("NFCXX_EHSHIM_DIR", "#{root}/build/ehshim")}/*.o"].sort]
+ours = ["#{root}/build/edg/lib/libC.a", *Dir["#{ENV.fetch("NFCXX_EHSHIM_DIR", "#{root}/build/ehshim")}/*.o"].sort.select { |f| File.size?(f) }]
 inputs = [system_lib, *ours, __FILE__]
 
 FileUtils.mkdir_p(["#{out}/libgcc", "#{out}/libstdc++"])
