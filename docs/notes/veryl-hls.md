@@ -49,16 +49,30 @@ indexed from a pointer parameter. Everything else is refused with exit 3, among 
 | `clip` (branches: not pipelined) | 318 | 318 | 233 | 815 | 211 | 0 | 101 |
 | `pipe` (hazard test) | 95 | 36 | 200 | 445 | 221 | 2 | 152 |
 
-All are above the board's 27 MHz. For `clip`, `mix` and `pipe`, `nextpnr` also reports hold-time violations, whose
-cause has not been looked into.
+All are above the board's 27 MHz. The hold-time violations `nextpnr` reports with 32-bit block RAMs are false
+([veryl-fpga.md](veryl-fpga.md)).
 
 The first version, one operation a state, took 773 cycles for `dot`, 1100 for `clip` and 3831 for `mix`.
 
 Yosys maps `dot`'s 32-bit multiply of two sign-extended `int16_t` to one 18-bit multiplier without help.
 
+## On the Tang Nano 20K
+
+`scripts/veryl-board.rb KERNEL.veryl OUTDIR` writes a top level with a block RAM on each memory port and a UART (1 Mbaud)
+in front of them: the host fills the RAMs and the scalar inputs, starts the kernel and reads back the status, the cycle
+count, the result and the RAMs. The commands are in the script's header, a C++ host side is `tests/veryl/board/link.h`.
+
+```
+tests/veryl/board/run.sh                      # the same top level in Verilator, down to the UART pins
+TTY=/dev/ttyUSB1 tests/veryl/board/run.sh     # on the board, loaded into SRAM (about 1 min)
+```
+
+On a board all six kernels equal the host's results in 200 random trials each, `dot` with a memory that is too small
+raises `o_error`, and a 1x64x16 ONNX layer equals onnxruntime in 100 trials. The cycle counts are those of the simulation.
+
 ## Not done
 
-- Nothing has run on the Tang Nano 20K. There is no top level that connects the memory ports to block RAM.
+- The board runs at its 27 MHz oscillator; the PLL is not used, so the MHz above are only nextpnr's estimates.
 - Each entry to a pipelined loop fills and drains it, so short inner loops gain less. Outer loops are not flattened.
 - No loop with more than one access to a memory an iteration, no unrolling, bit-width narrowing or resource sharing.
   No limit on the logic chained into one cycle.
