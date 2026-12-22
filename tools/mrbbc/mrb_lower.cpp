@@ -3497,6 +3497,17 @@ bool method_missing_call(const Shared &sh, unsigned k, bool has_blk) {
 
 // A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
 // globals of mruby ($_, $DEBUG, $VERBOSE, ...) or the host's ($stdin, $stdout, $stderr, $0, $PROGRAM_NAME).
+// $-w is $VERBOSE and $> is $stdout (CRuby's other names of them).
+std::string canonical_global(const std::string &s) { return s == "$-w" ? "$VERBOSE" : s == "$>" ? "$stdout" : s; }
+
+// $1, $2, ... $13: the capture's number, or -10 (no numbered reference).
+int numbered_group(const std::string &s) {
+  if (s.size() < 2 || s.size() > 6 || s[0] != '$' || s[1] < '1' || s[1] > '9') return -10;
+  for (std::size_t i = 2; i < s.size(); ++i)
+    if (s[i] < '0' || s[i] > '9') return -10;
+  return std::stoi(s.substr(1));
+}
+
 bool plain_global(const std::string &s) {
   static const char *const reserved[] = {"_", "DEBUG", "VERBOSE", "LOAD_PATH", "LOADED_FEATURES", "FILENAME",
                                          "PROGRAM_NAME", "stdin", "stdout", "stderr"};
@@ -22522,7 +22533,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       }
       case mrb::OP_GETGV: {
         // R[a] = $Syms[b]: the program's globals (mrbbc_setglobal), or the host's standard streams and $0
-        const std::string name = sym_at(irep, x[1], in.pc);
+        const std::string name = canonical_global(sym_at(irep, x[1], in.pc));
+        // $, and $\ (the separators of print and join) read as their default nil: a write of one is refused below
+        if (name == "$," || name == "$\\") {
+          store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
         if (name == "$!") {
           // the exception of the running rescue clause, nil outside one (see the errinfo notes at the clause's pops); a clause
           // whose pops are not tracked (two regions, an unknown end) and an ensure clause are refused; the clause of an extra
@@ -22546,9 +22562,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           c.line("(eval (call void &\"mrbbc_child_status\" " + c.reg(x[0]) + "))");
           break;
         }
-        // the last match's globals ($~ and $1..$9, $&, $`, $', $+; mrbbc_match_global)
+        // the last match's globals ($~, $1.., $&, $`, $', $+; mrbbc_match_global)
         const int mg = name == "$~" ? kMgMatch : name == "$&" ? 0 : name == "$`" ? kMgPre : name == "$'" ? kMgPost :
-                       name == "$+" ? kMgLastGroup : (name.size() == 2 && name[1] >= '1' && name[1] <= '9') ? name[1] - '0' : -10;
+                       name == "$+" ? kMgLastGroup : numbered_group(name);
         if (mg != -10) {
           c.line("(eval (call void &\"mrbbc_match_global\" " + c.reg(x[0]) + " (const int " + num(mg) + ")))");
           break;
@@ -22564,7 +22580,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       case mrb::OP_SETGV: {
         // $Syms[b] = R[a]: a program's global, or $stdin, $stdout and $stderr (a value of the program's in place of the
         // stream, mrbbc_getglobal); $0 and mruby's special globals are refused (plain_global)
-        const std::string name = sym_at(irep, x[1], in.pc);
+        const std::string name = canonical_global(sym_at(irep, x[1], in.pc));
         if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$VERBOSE" &&
             name != "$DEBUG")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
