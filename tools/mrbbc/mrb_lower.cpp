@@ -8495,6 +8495,33 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
       }
     }
   }
+  // Object.include(M) exposes M's unique constants to bare GETCONST anywhere (e.g. `class Object; include RGSS; end`
+  // makes Input resolve to RGSS::Input).
+  if (!g_chain_unknown_global && g_chain_unknown.count("Object") == 0) {
+    const auto obj_inc = g_includes.find("Object");
+    if (obj_inc != g_includes.end() && !obj_inc->second.empty()) {
+      for (const auto &d : decoded) {
+        for (const mrb::Insn &in : d.second) {
+          if (in.op != mrb::OP_GETCONST) continue;
+          const auto key = std::make_pair(d.first, in.pc);
+          if (g_const_fact.count(key) != 0) continue;
+          const std::string name = sym_at(*d.first, in.args[1], in.pc);
+          const auto e = ending.find(name);
+          if (e == ending.end() || e->second.second != 1) continue;
+          const std::string &full = e->second.first;
+          const std::size_t p = full.rfind("::");
+          if (p == std::string::npos) continue;
+          const std::string base = full.substr(0, p);
+          if (std::find(obj_inc->second.begin(), obj_inc->second.end(), base) == obj_inc->second.end()) continue;
+          if (class_full.count(full) != 0 && module_full.count(full) == 0 && assigned.count(name) == 0 &&
+              g_class_chain.count(full) != 0)
+            g_const_fact[key] = ty_cls(fact_class(full));
+          else if (module_full.count(full) != 0 && class_full.count(full) == 0 && setconst_names.count(name) == 0)
+            g_const_fact[key] = ty_mod(fact_class(full));
+        }
+      }
+    }
+  }
   // Class#new: the program defines no `new`, aliases none, and leaves Class's dispatch alone
   g_new_safe = sh.defined.count("new") == 0 && sh.native_names.count("new") == 0 && sh.dm_id < 0 && sh.direct_no_bind.count("new") == 0;
   for (const auto &a : sh.aliases) {
