@@ -278,3 +278,52 @@ the median fell from 499 to 474 ms. Both sessions used `-O`, separate cache
 directories and the same compiler and QBE. Each pair alternated build order
 and checked program output after timing. These local measurements include
 linking and exclude the first build. The edit timings overlap across runs.
+
+## Starting the frontend from a saved library image
+
+The [snapshot compiler](mrustc-monomir.md#starting-from-a-saved-library-image-on-linux-x86-64)
+is the driver's default on Linux x86-64. Measure the frontend alone with the
+previous compiler as the baseline. Compile once first so the image exists.
+
+```sh
+MRUSTC=build/mrustc/src/bin/mrustc-snapshot \
+  python3 tests/mrustc/compare-frontend.py --baseline /path/to/previous/mrustc --trials 9 [source.rs]
+```
+
+Nine alternating pairs with `-O` on a 4-core Xeon at 2.1 GHz (a cloud
+container), each a new process, each pair's MIR compared byte for byte.
+The baseline is the compiler of tree `c0ea3310`. Medians in milliseconds.
+
+| Source | Previous mrustc | Snapshot compiler |
+| --- | ---: | ---: |
+| `hello.rs` | 1093.1 | 9.9 |
+| `speed.rs` | 1176.7 | 72.3 |
+| `hashing.rs` | 1257.7 | 160.5 |
+
+The ordinary compiler with the two frontend patches and no image took 1135.4 ms
+for `speed.rs` against 1178.2 ms in a separate seven-pair run. For scale, a
+whole `rustc -O` compile and link of `speed.rs` takes about 180 ms on this host.
+
+What is left in the frontend is the program's own work: `hashing.rs` spends
+its time monomorphising and inlining the standard library's hash map.
+
+The shared benchmark with Relax `044548143`, rustc 1.97.0 and LLD 18.1.3 on
+the same host, five rotated trials with `--optimized --session`. `nfcxx before`
+is the driver of `5ec965a9` using the same compiler without an image.
+Medians in milliseconds.
+
+| Tool | First output | Repeat | Edit |
+| --- | ---: | ---: | ---: |
+| nfcxx before | 2075.81 | 70.35 | 1780.17 |
+| nfcxx | 1011.58 | 73.30 | 722.79 |
+| nfcxx session | 1998.11 | 45.78 | 591.63 |
+| rustc | 180.75 | 177.23 | 190.16 |
+| Relax | 510.78 | 43.90 | 117.30 |
+
+Checksums matched on every pass. The first nfcxx build in each trial wrote
+the image, so its first output includes loading the libraries. The session
+row starts its own compiler parent, which does not read the image. After an
+edit the frontend is now about a tenth of the standalone build. The rest
+is MIR translation and SSA construction in Ruby, QBE, the assembler and the
+link. This host has no compiled `pathb-ssa-build`, so those stages ran in Ruby.
+

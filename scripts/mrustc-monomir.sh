@@ -9,7 +9,10 @@
 #   NFCXX_SSA_OBJECT_CACHE=1  experimental per-function objects (Linux x86-64 with NFCXX_CACHE)
 #   NFCXX_CACHE=DIR    reuse compiled objects (--cache=DIR, --cache-log=FILE)
 #   scripts/mrustc-monomir.sh prog.rs -o prog [mrustc flags...]
-#   MRUSTC=<bin>      mrustc binary (default build/mrustc/src/bin/mrustc, from scripts/setup-mrustc.sh)
+#   MRUSTC=<bin>      mrustc binary (default build/mrustc/src/bin/mrustc, from scripts/setup-mrustc.sh; on Linux x86-64
+#                     its sibling mrustc-snapshot when built, which starts from a saved image of the bound std)
+#   NFCXX_MRUSTC_SNAPSHOT=0  use the ordinary binary; NFCXX_MRUSTC_SNAPSHOT_DIR=<dir> holds the images
+#                     (default <MRUSTC_STD>/nfcxx-snapshot)
 #   MRUSTC_STD=<dir>  directory with the standard library objects (default build/mrustc/src/output-1.90.0)
 #   MRUSTC_NFCC_KEEP=1  keep the intermediate files, for debugging
 #   MRUSTC_MONOMIR_OWN=1  translate every function of the dump (static), so none comes from the gcc-built std
@@ -19,6 +22,12 @@ start=$PWD
 cd "$(dirname "$0")/.."
 root=$PWD
 mrustc=${MRUSTC:-$root/build/mrustc/src/bin/mrustc}
+# The snapshot compiler takes the same command line and writes the same MIR. It must be
+# the build of this very compiler (scripts/setup-mrustc-session.sh makes it after each one).
+if [ -z "${MRUSTC:-}" ] && [ "${NFCXX_MRUSTC_SNAPSHOT:-}" != 0 ] && [ -x "$mrustc-snapshot" ] &&
+   [ "$mrustc-snapshot" -nt "$mrustc" ]; then
+  mrustc=$mrustc-snapshot
+fi
 std=${MRUSTC_STD:-$root/build/mrustc/src/output-1.90.0}
 
 # The arguments are paths of the caller's directory, so they are made absolute before the cd above has any effect.

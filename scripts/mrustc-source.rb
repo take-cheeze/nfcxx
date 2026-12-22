@@ -38,11 +38,13 @@ Dir.chdir(src) do
       git_output("apply", "--cached", "-", env: index, input: extra)
       git_output("apply", "--cached", File.join(__dir__, "mrustc-inline.patch"), env: index)
       git_output("apply", "--cached", File.join(__dir__, "mrustc-reader.patch"), env: index)
+      # Incremental interned-string order and one walk for a library's link functions.
+      git_output("apply", "--cached", File.join(__dir__, "mrustc-frontend.patch"), env: index)
       actual = git_output("write-tree", env: index).strip
       abort "setup-mrustc: unexpected source tree #{actual}" unless actual == tree
     end
     commit = git_output("-c", "user.name=nfcxx", "-c", "user.email=nfcxx@localhost",
-                        "commit-tree", tree, "-p", inline, "-m", "Inline small monomorphised functions and accelerate metadata reads")
+                        "commit-tree", tree, "-p", inline, "-m", "Inline small monomorphised functions and speed up the frontend")
     git_output("checkout", "--quiet", "--detach", commit.strip)
   end
 end

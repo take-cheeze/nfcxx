@@ -279,6 +279,73 @@ experimental object cache can supply machine code.
 The local cache has no eviction policy. Remove its `mrustc/lowered`,
 `mrustc/ssa` and `mrustc/emission` subdirectories to reclaim this storage.
 
+### Starting from a saved library image on Linux x86-64
+
+A fresh mrustc spends most of a small build reading the metadata of core, alloc
+and std and binding their paths. `scripts/setup-mrustc.sh` therefore also builds
+`bin/mrustc-snapshot` next to `bin/mrustc`, and the driver uses it when `MRUSTC`
+is unset. It takes the same command line and writes the same MIR. Its first
+compile loads and binds the libraries as usual and then saves the result, the
+compiler's heap and globals, to `$MRUSTC_STD/nfcxx-snapshot/<key>.image` from a
+background process. Later compiles map that file and start at the parser.
+Pages are read as the compile touches them and are private to the process.
+
+```sh
+scripts/mrustc-monomir.sh tests/mrustc/hello.rs -o build/hello      # loads the libraries, saves the image
+scripts/mrustc-monomir.sh tests/mrustc/hello.rs -o build/hello      # starts from the image
+NFCXX_MRUSTC_SNAPSHOT=0 scripts/mrustc-monomir.sh tests/mrustc/hello.rs -o build/hello   # the ordinary compiler
+```
+
+No process stays behind, so this also serves builds that are not edits of one
+file, such as a test suite. Other settings:
+
+- `NFCXX_MRUSTC_SNAPSHOT_DIR=<dir>` keeps the images elsewhere (an absolute path).
+- `NFCXX_MRUSTC_SNAPSHOT_LOG=<file>` appends one line per compile: `restored`,
+  `prepared` (this compile loaded the libraries) or `direct` (see below).
+- `NFCXX_MRUSTC_SNAPSHOT_WAIT=1` makes the compile wait until the image is written.
+
+An image is about 265 MB for the whole standard library graph. There is one per
+library directory, target, set of `MRUSTC_*` variables and binding mode, and a
+newer one replaces it. Delete the `nfcxx-snapshot` directory to reclaim the space.
+
+How it stays correct (`scripts/mrustc-snapshot.cpp`):
+
+- The helper is the pinned compiler's own objects, linked statically at fixed
+  addresses with an allocator that serves the compiler from one mapping at a
+  fixed address. Pointers in the image are therefore valid in every process of
+  that executable. `scripts/setup-mrustc-session.sh` builds it and must run
+  after each compiler build. The driver ignores a helper older than `bin/mrustc`.
+- libc's own allocations (exit handlers, stdio buffers, the vDSO's link map)
+  come from a second heap that is never saved. Before writing, the helper scans
+  the image for words that point into that heap or the stack and writes nothing
+  if it finds one.
+- The image is taken before mrustc reads the real command line: `main` runs once
+  with only the library directory and target, stops at the parser, and then runs
+  again with the real arguments. A restored process is in the state of that
+  second run's start.
+- An image records the executable, the state hash of the process at the start
+  of `main`, and the device, inode, size and times of every metadata file it
+  was built from. A mismatch in any of them, or a short file, means the
+  libraries are loaded again and the image is replaced.
+- Only command lines of the shape the session accepts start from an image: one
+  source, one absolute `-L` directory, `-o`, `--edition`, `-O`, `-g`, `--cfg`,
+  `--crate-name`, `--crate-tag`, `--crate-type bin`, `--extern`, `--target` and
+  the `-C` values of the driver. Anything else compiles the ordinary way in the
+  same process. As in a session, `--extern` binds only core ahead of time,
+  since a named crate could replace one of the graph.
+
+Trust the image directory as you trust the library directory: the file is
+mapped as compiler state without further checks of its contents.
+`tests/mrustc/run-snapshot.sh` compares the MIR with the ordinary compiler's and
+checks invalidation, damaged images and diagnostics.
+
+The pinned compiler also carries two frontend patches
+(`scripts/mrustc-frontend.patch`). Interned strings keep an ordering value with
+gaps, so a new identifier takes a value between its neighbours instead of
+renumbering every string of the loaded libraries. The link functions of a
+loaded library crate are listed once per crate instead of by a walk over every
+module for each enumeration, and the helpers make those lists ahead of time.
+
 ### Persistent compiler session on Linux
 
 Build the optional helper after `scripts/setup-mrustc.sh`. It uses GNU ld's

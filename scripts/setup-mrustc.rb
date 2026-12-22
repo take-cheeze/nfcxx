@@ -13,10 +13,10 @@ Dir.chdir(root)
 work = "#{root}/build/mrustc"
 src = "#{work}/src"
 # Replay the fork's fixes (including the borrow checker's scope ends) on upstream.
-# Verify the complete tree including the inline metadata and leaf inliner.
+# Verify the complete tree including the inline metadata, the leaf inliner and the frontend patches.
 url = ENV["MRUSTC_REPO"]
 url = "https://github.com/take-cheeze/mrustc" if url.nil? || url.empty?
-tree = "c0ea3310a8147f58f576f7beead43f1cda4201b4"
+tree = "4231d7e75c54e4178f9dc032bb6e0fc4b0640f16"
 stamp = "#{work}/built-tree"
 jobs = ENV["PARLEVEL"]
 jobs = Etc.nprocessors.to_s if jobs.nil? || jobs.empty?
@@ -28,8 +28,19 @@ def run!(*cmd, **opts)
   exit(status.exitstatus || 1) unless status.success?
 end
 
+# The optional helpers (Linux): the fork server that keeps the frontend resident across
+# builds, and the compiler that starts from a saved image of the bound standard library.
+# They are linked from the compiler's build objects.
+helpers = lambda do
+  session = "#{root}/scripts/setup-mrustc-session.sh"
+  if RUBY_PLATFORM.include?("linux") && File.executable?(session) && File.file?("#{src}/.obj/main.o")
+    system(session) || warn("setup-mrustc: mrustc-session build skipped")
+  end
+end
+
 if ENV["FORCE"] != "1" && File.file?(stamp) && File.read(stamp).strip == tree &&
    File.executable?("#{src}/bin/mrustc") && File.file?("#{src}/output-1.90.0/libstd.rlib.o")
+  helpers.call
   exit 0
 end
 unless File.exist?("#{src}/.git")
@@ -46,10 +57,6 @@ make_env = { "RUSTC_VERSION" => "1.90.0", "MRUSTC_TARGET_VER" => "1.90", "OUTDIR
 run!(make_env, "make", "-C", src, "-j#{jobs}")
 run!(make_env, "make", "-C", src, "RUSTCSRC")
 run!(make_env, "make", "-C", src, "-f", "minicargo.mk", "LIBS")
-# The optional fork server (Linux): keeps the frontend resident across builds.
-session = "\#{root}/scripts/setup-mrustc-session.sh"
-if RUBY_PLATFORM.include?("linux") && File.executable?(session)
-  system(session) || warn("setup-mrustc: mrustc-session build skipped")
-end
+helpers.call
 File.write(stamp, "#{tree}\n")
 puts "setup-mrustc: #{src}/bin/mrustc and #{src}/output-1.90.0 built"
