@@ -19135,6 +19135,17 @@ void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) {
   send_fail(recv, name_cstr(name, buf, sizeof buf), pub);
 }
 
+/* `obj.send` (public_send, __send__) with no name: the number of obj's own method of that name, else (none, or a private one
+ * for an explicit call) the private method's NoMethodError or the builtin's ArgumentError. */
+int mrbbc_find_no_name(const MV *recv, const MV *name, int pub) {
+  char buf[256];
+  const char *key = name_cstr(name, buf, sizeof buf);
+  int id = pub ? mrbbc_find_send(recv, key, 0, 0) : mrbbc_find_any(recv, key, 0, 0);
+  if (id >= 0) return id;
+  if (pub && mrbbc_find_any(recv, key, 0, 0) >= 0) send_fail(recv, key, 1);
+  mrbbc_raise("ArgumentError", "no method name given");
+}
+
 static int ivar_defined(const MV *self, const char *key) { return ivar_ref(self, key) != NULL; }
 /* whether the object or class has the instance variable, by the name as stored ("@a", or a hidden one without the @: the CRuby
  * layer's rb_ivar_defined of an extension's internal "metadata") */

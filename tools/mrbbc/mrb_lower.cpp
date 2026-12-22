@@ -11997,6 +11997,27 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
   };
+  if (n == 0 && k == 0 && sh.defined.count(name) != 0) {
+    // `obj.send` with nothing to send, the program defining the name (Email::Sender#send): the receiver's own method runs;
+    // a receiver with none keeps the builtin, which raises for want of a name
+    const std::string slot = c.uniq();
+    c.add_slot(slot, kV());
+    c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" $\"" + slot + "\" " + sym_str_arg(sh, name) + "))");
+    const int pub = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB ? 0 : 1;
+    const CallArgs ca = emit_call_args(c, "noargv" + c.uniq(), c.reg(a), a, 0, 0);
+    const std::string blk = has_blk ? c.reg(block_reg(a, 0, 0)) : nil_block(c, "nnil" + c.uniq());
+    const std::string id = c.fresh();
+    c.line("(let " + id + " int (call int &\"mrbbc_find_no_name\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+    c.line("(eval (call void &\"mrbbc_user_call_kw\" " + id + " " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " +
+           ca.kw + "))");
+    sh.user_call_kw = true;
+    if (has_blk) {
+      emit_block_site(c, c.reg(a), in.pc + in.len);
+    } else {
+      emit_unwind_check(c);
+    }
+    return;
+  }
   if (n == 0) refuse("with no name or keyword arguments is not lowered yet");
   // singleton_class.send(:alias_method, new, old) (singleton_alias_site): the alias of the receiver's singleton, its names R[a+2], R[a+3]
   if (n == 3 && k == 0 && !has_blk && sh.singleton_alias_sites.count({&c.irep, in.pc}) != 0) {

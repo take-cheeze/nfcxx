@@ -1112,6 +1112,7 @@ void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((n
  * any other receiver (mrbbc_arity_fail in mrbrt.c). */
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
+int mrbbc_find_no_name(const MV *recv, const MV *name, int pub);
 int mrbbc_ivar_defined(const MV *self, const char *key); /* a stored name: "@a", or a hidden one without the @ */
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
 /* attr_reader, attr_writer and attr_accessor (kind 0, 1, 2) of names known at run time (argv[1..argc]) on the class self: the
