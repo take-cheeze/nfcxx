@@ -4606,6 +4606,17 @@ bool sclass_self_op(int op) {
   }
 }
 
+// class_eval or module_eval with no block in an ordinary block of a `class << obj` body (Faraday's request methods): the
+// block's self is the body's, so the call is on the singleton class of R0, as sclass_singleton_call's are
+const mrb::Irep *sclass_home(const Shared &sh, const mrb::Irep &irep, Kind kind);
+bool sclass_block_eval(const Shared &sh, const mrb::Irep &irep, Kind kind, const mrb::Insn &in) {
+  if (kind != Kind::Block || in.op != mrb::OP_SSEND || sh.instance_blocks.count(&irep) != 0 ||
+      sh.class_blocks.count(&irep) != 0 || sclass_home(sh, irep, kind) == nullptr)
+    return false;
+  const std::string &name = sym_at(irep, in.args[1], in.pc);
+  return name == "class_eval" || name == "module_eval";
+}
+
 // A self call in a `class << obj` body that is none of the calls sclass_call lowers (attr_*, private ...) and none of the
 // Kernel functions the body's self does not matter to: the call is a call on the body's self, the singleton class of the object
 // (`class << self; delegate :a, to: :b; end`, private_constant, ruby2_keywords, a gem's class macro), lowered as an explicit call
@@ -11290,7 +11301,9 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // a module: another module's or a native method, looked up at run time (emit_native_call), else NoMethodError
     if (g_module_mode) native = true;
     else if (!dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk) &&
-             !(mode == SendMode::kDirect && !is_new && method_missing_forwards(sh, n)) &&
+             // (not another builtin's name: a socket call the runtime lacks stays refused. div is Integer's, which takes neither
+             // a block nor keywords, so such a call is a program object's: Builder's, through method_missing)
+             !(mode == SendMode::kDirect && !is_new && method_missing_forwards(sh, n) && (!mruby_builtin_name(name) || name == "div")) &&
              // MRBBC_LOWER_UNKNOWN_SENDS=1 (scripts/mrbbc-eval-units.rb discover --interp): the program of a round that has
              // not seen every string of its eval yet calls methods those strings define; the call is looked up at run time
              // (a NoMethodError) instead of refused, and the next round has the methods
@@ -21271,7 +21284,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (kind == Kind::Class && sh.attr_sites.count({&irep, in.pc}) != 0) name = attr_call_name(irep, insns, idx);
         emit_gem_guard(c, c.reg(0), name);
         // a call in a `class << obj` body that sclass_call does not take: a call on the singleton class of self
-        if (kind == Kind::Class && sclass_singleton_call(sh, irep, insns, idx)) {
+        if ((kind == Kind::Class && sclass_singleton_call(sh, irep, insns, idx)) || sclass_block_eval(sh, irep, kind, in)) {
           c.line("(eval (call void &\"mrbbc_singleton_class\" " + c.reg(x[0]) + " " + c.reg(0) + "))");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB, SendMode::kSelf);
           break;
@@ -23504,6 +23517,7 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       if (kind == Kind::Class && in.op == mrb::OP_SSEND && sh.defined.count(sym_at(irep, in.args[1], in.pc)) == 0 &&
           dyn_attr_site(sh, irep, kind, insns, i))
         continue;
+      if (sclass_block_eval(sh, irep, kind, in)) continue;
       // class_eval and module_eval with no block are of a String, which raises whatever self is (excon's and Faraday's request
       // methods)
       if (in.op == mrb::OP_SSEND) {
