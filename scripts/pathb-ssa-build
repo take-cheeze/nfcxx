@@ -105,9 +105,9 @@ def read_atom(t)
   c = t.getbyte(0)
   t = -t   # (a frozen copy, or t if it is frozen: a caller's string is not frozen in place)
   $read_atoms[t] = if c == 34 # "
-                     Str.new(t)
+                     Str.new(t).freeze
                    elsif t.length > 1 && t.getbyte(1) == 34 && (c == 36 || c == 64 || c == 38)
-                     Ref.new(-t[0], -t[1..])
+                     Ref.new(-t[0], -t[1..]).freeze
                    elsif atom_mode && t == "long"
                      "int"
                    elsif $uchar && t == "char"
@@ -122,14 +122,19 @@ end
 # String#scan over TOKEN_RE (no capture groups, so each match is its token). It is what the mrbbc lowering supports: a
 # StringScanner is not (the compiled helper stops at the first token).
 def read_forms(text)
+  mode = $ilp32 || $llp64
+  if $read_atoms_mode != mode
+    $read_atoms = {}
+    $read_atoms_mode = mode
+  end
+  atoms = $read_atoms
   stack = []
   cur = []
   text.scan(TOKEN_RE) do |t|
-    c = t.bytesize == 1 ? t.getbyte(0) : 0
-    if c == 40 # (
+    if t == "("
       stack.push(cur)
       cur = []
-    elsif c == 41 # )
+    elsif t == ")"
       raise Fail, "unbalanced parentheses" if stack.empty?
 
       done = cur
@@ -137,7 +142,7 @@ def read_forms(text)
       cur << done
       normalise_const!(done) if done[0] == "const" && done.size >= 3 && done[1].is_a?(String) && done[2].is_a?(String)
     else
-      cur << ($read_atoms_mode == atom_mode && $read_atoms[t] || read_atom(t))
+      cur << (atoms[t] || read_atom(t))
     end
   end
   raise Fail, "unbalanced parentheses" unless stack.empty?
@@ -487,11 +492,11 @@ end
 # read back as itself (an empty string, or one with a space, a parenthesis or a quote) makes the form go through the text.
 REFORM_PLAIN_RE = /\A[^\s()"]+\z/
 REFORM_SIGILS = { "$" => true, "@" => true, "&" => true }.freeze
-ReformText = Class.new(StandardError)
+class ReformText < StandardError; end
 
 # A token is the atom read_forms gives for it (read_atom): a string atom is frozen and shared, which the reader's are too.
 def reform_s(e)
-  a = $read_atoms_mode == atom_mode && $read_atoms[e]
+  a = $read_atoms_mode == ($ilp32 || $llp64) && $read_atoms[e]
   return a if a.is_a?(String)
   raise ReformText unless e.match?(REFORM_PLAIN_RE)
 
@@ -510,10 +515,12 @@ def reform_x(x)
   when String then reform_s(x)
   when Integer then $reform_ints[x] ||= read_atom(x.to_s)
   when Ref
+    return x if x.frozen?
     raise ReformText unless x.sigil.is_a?(String) && REFORM_SIGILS.key?(x.sigil) && x.raw.is_a?(String) && x.raw.start_with?('"')
 
     read_atom(x.sigil + x.raw)
   when Str
+    return x if x.frozen?
     raise ReformText unless x.raw.is_a?(String) && x.raw.start_with?('"')
 
     read_atom(x.raw)
