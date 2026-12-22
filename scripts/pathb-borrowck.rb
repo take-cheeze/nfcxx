@@ -77,7 +77,7 @@ def read_string(text, i)
         out << ((e - 48) * 64 + (text.getbyte(i + 1) - 48) * 8 + (text.getbyte(i + 2) - 48))
         i += 3
       else
-        raise BadIR, "unknown escape \#{e.chr} in IR string"
+        raise BadIR, "unknown escape \\#{e.chr} in IR string"
       end
     else
       out << c
