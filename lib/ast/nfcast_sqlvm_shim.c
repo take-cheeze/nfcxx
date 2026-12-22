@@ -187,7 +187,10 @@ static int describe(Vdbe *p, int pc, nfcsq_op *o) {
     case OP_Affinity: case OP_TypeCheck: rd(o, op->p1, op->p1 + op->p2 - 1); wr(o, op->p1, op->p1 + op->p2 - 1); break;
     case OP_Insert: rd(o, op->p2, op->p2); rd(o, op->p3, op->p3); break;
     case OP_IdxInsert: case OP_SorterInsert: rd(o, op->p2, op->p2); break;
-    case OP_IdxDelete: rd(o, op->p2, op->p2 + op->p3 - 1); break;
+    case OP_IdxDelete:  /* P5 registers of key; P3, when set, a record to insert, which it may set to NULL */
+      rd(o, op->p2, op->p2 + op->p5 - 1);
+      if (op->p3 > 0) { rd(o, op->p3, op->p3); wr(o, op->p3, op->p3); }
+      break;
     case OP_SorterCompare: rd(o, op->p3, op->p3); break;
     /* ---- functions ---- */
     case OP_Function: case OP_PureFunc: {
