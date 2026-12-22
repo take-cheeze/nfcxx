@@ -39,9 +39,8 @@ jobs:
       - name: Download the C-SKY toolchain
         run: |
           mkdir -p /tmp/csky
-          gh release download v0.1.1 --repo crosstyan/Xuantie-800-gcc-elf-newlib-prebuilt \
-            --pattern "Xuantie-800-gcc-elf-newlib-x86_64.tar.xz" --dir /tmp/csky
-          tar -xf /tmp/csky/Xuantie-800-gcc-elf-newlib-x86_64.tar.xz -C /tmp/csky
+          curl -fsSL -o /tmp/csky/toolchain.tar.xz             https://github.com/crosstyan/Xuantie-800-gcc-elf-newlib-prebuilt/releases/download/v0.1.1/Xuantie-800-gcc-elf-newlib-x86_64.tar.xz
+          tar -xf /tmp/csky/toolchain.tar.xz -C /tmp/csky
           echo "CSKY_PREFIX=/tmp/csky/Xuantie-800-gcc-elf-newlib-x86_64/bin/csky-unknown-elf-" >> "$GITHUB_ENV"
 
       - name: Build the Path B harness
