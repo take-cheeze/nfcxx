@@ -292,6 +292,12 @@ for be in $backends; do
     else
       echo "FAIL $be ast growth counts"; fail=1
     fi
+    if (cd tests/ast/counts && NFCAST_COUNT_LINES="$cdir/stores.cg" NFCXX_BACKEND=$be "$cdir/driver" stores.lua > "$out/stores.out") &&
+       python3 -I tests/ast/counts/stores.py "$cdir/stores.cg"; then
+      echo "ok   $be ast store counts: the bytes stored to globals and by assignments with several targets (tests/ast/counts/stores.lua)"
+    else
+      echo "FAIL $be ast store counts"; fail=1
+    fi
     if [ -n "${LUA:-}" ] && "$LUA" -v 2>&1 | grep -q '^Lua 5\.4\.9\b'; then
       if (cd tests/ast/counts && "$LUA" ../../lua54bc/dump.lua lines.lua "$cdir/lines.luac" full) &&
          NFCAST_COUNT_LINES="$cdir/lines.bc.cg" NFCXX_BACKEND=$be "$cdir/driver" "$cdir/lines.luac" > "$out/lines.bc.out" &&
@@ -313,6 +319,13 @@ for be in $backends; do
         echo "ok   $be ast bytecode growth counts: the same bytes per line as the AST interpreter's"
       else
         echo "FAIL $be ast bytecode growth counts"; fail=1
+      fi
+      if (cd tests/ast/counts && "$LUA" ../../lua54bc/dump.lua stores.lua "$cdir/stores.luac" full) &&
+         NFCAST_COUNT_LINES="$cdir/stores.bc.cg" NFCXX_BACKEND=$be "$cdir/driver" "$cdir/stores.luac" > "$out/stores.bc.out" &&
+         cmp -s "$out/stores.out" "$out/stores.bc.out" && python3 -I tests/ast/counts/stores.py "$cdir/stores.bc.cg"; then
+        echo "ok   $be ast bytecode store counts: the same bytes per line as the AST interpreter's"
+      else
+        echo "FAIL $be ast bytecode store counts"; fail=1
       fi
     fi
   fi

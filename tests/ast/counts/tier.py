@@ -34,6 +34,8 @@ MAIN = "main chunk"
 V = 16  # a table value: a global, a field, an element
 # (function, line): the bytes read and written, in every run. The lines that are missing have none.
 BYTES = {
+    (MAIN, 3): (0, 3 * V),                          # globals stored, here and by the four `function`s
+    (MAIN, 4): (0, V), (MAIN, 17): (0, V), (MAIN, 18): (0, V), (MAIN, 19): (0, V),
     ("function 'add'", 4): (100 * V, 0),
     ("local 'poly'", 6): (100 * 2 * V, 0),
     (MAIN, 10): (1000 * V, 0),
@@ -60,9 +62,6 @@ BYTES = {
     (MAIN, 44): (100 * V, 0),
     (MAIN, 45): (V, 0),
 }
-# Lines that store globals: compared between the runs, without a figure (the AST interpreter does not count such a store,
-# docs/notes/ast.md, "Counts per line").
-STORES = {(MAIN, n) for n in (3, 4, 17, 18, 19)}
 # The passes of compiled code with the tier at threshold 10: a loop is taken over after 10 iterations, a function compiled at its
 # tenth call. A loop's are its iterations (at the loop's line), a function's its entries, tail calls included (at its first line).
 PASSES = {
@@ -79,7 +78,7 @@ def nonzero(rows):
 
 def check_bytes(path, rows):
     got = nonzero(rows)
-    for k in sorted((set(BYTES) | set(got)) - STORES):
+    for k in sorted(set(BYTES) | set(got)):
         assert got.get(k) == BYTES.get(k), (path, k, got.get(k), BYTES.get(k))
 
 

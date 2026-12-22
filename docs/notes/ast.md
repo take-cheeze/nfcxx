@@ -1601,8 +1601,8 @@ complexity runs.db
 - Not counted: `#`, `print`, the lookups probing a hash table, what a native or a host object does not report, the pieces a
   metamethod works on by itself (its own lines count). `Ir` still counts a built-in call as the one node or instruction it is: its work shows in the
   bytes.
-- A known gap: the AST interpreter does not count the store of a global (`X = 1`, `function f() end`) nor the stores of an
-  assignment to several fields or elements (`t.a, t.b = 1, 2`). The bytecode interpreter counts both.
+- `tests/ast/counts/stores.lua` with `stores.py` checks the stores of globals (`X = 1`, `function f() end`) and of assignments
+  with several targets (`t.a, t.b = 1, 2`): the same figures from both interpreters.
 - The counters are plain adds: two threads running one line at once can lose an update.
 - `tests/ast/counts/guest.cpp` with `guest.py` checks what a host reports.
 - `tests/ast/counts/lines.lua`, `bytes.lua` and `grow.lua` with `lines.py` check both (`tests/ast/run.sh`; the bytecode half needs `LUA`). Cost over a count
