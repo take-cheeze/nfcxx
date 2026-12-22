@@ -11,9 +11,9 @@
  * Peak instruction rate: the best of two loops of independent instructions, one of register adds on eight registers and one
  * that mixes in L1 loads (load ports add to the ALUs on wide cores). Loop counter and branch count as instructions.
  *
- * Bandwidth: reads of a buffer half the L1d size, half the L2 size, and just over the L3 size (256 MB when unknown), eight
- * independent loads per iteration, touched once before timing. L1 and L2 are measured with 8-byte loads and with the widest
- * vector loads the CPU has; memory with the widest. All are single-thread. Each figure is the best of several runs, GB = 1e9.
+ * Bandwidth: reads of a buffer half the L1d size, half the L2 size, four times the L2 size but no more than half the L3 (for
+ * L3), and just over the L3 size (256 MB when unknown), eight independent loads per iteration, touched once before timing.
+ * The caches are measured with 8-byte loads and with the widest vector loads the CPU has; memory with the widest. All are single-thread. Each figure is the best of several runs, GB = 1e9.
  *
  * Define NFCXX_MACHINE_QUICK to make nfcxx_machine_probe() skip the timings. */
 #define _POSIX_C_SOURCE 200809L
@@ -378,6 +378,9 @@ static double measure_bw_gbs(uint64_t bytes, unsigned width, uint64_t total, int
 static void measure_bandwidths(nfcxx_machine *m) {
   uint64_t l1 = m->l1d_size ? m->l1d_size / 2 : NFCXX_L1_DEFAULT_BYTES / 2;
   uint64_t l2 = m->l2_size ? m->l2_size / 2 : NFCXX_L2_DEFAULT_BYTES / 2;
+  /* Not half the L3: a VM can report far more than one core gets (504 MiB against a plateau that ends below 128), and the
+   * L3 is shared. Four times the L2 is past it; a buffer under twice the L2 would partly stay there, so no figure then. */
+  uint64_t l2_full = 2 * l2, l3 = m->l3_size / 2 < 4 * l2_full ? m->l3_size / 2 : 4 * l2_full;
   /* just over the L3: a larger buffer costs page faults and time on machines with a big L3 */
   uint64_t mem = m->l3_size ? m->l3_size + ((uint64_t)1 << 20) : NFCXX_BW_DEFAULT_BYTES;
   unsigned w = vec_width(m->isa_flags);
@@ -386,6 +389,10 @@ static void measure_bandwidths(nfcxx_machine *m) {
   m->l2_bw8_gbs = measure_bw_gbs(l2, 8, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS);
   m->l1_bw_gbs = w > 8 ? measure_bw_gbs(l1, w, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS) : m->l1_bw8_gbs;
   m->l2_bw_gbs = w > 8 ? measure_bw_gbs(l2, w, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS) : m->l2_bw8_gbs;
+  if (m->l3_size && l3 >= 2 * l2_full) {
+    m->l3_bw8_gbs = measure_bw_gbs(l3, 8, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS);
+    m->l3_bw_gbs = w > 8 ? measure_bw_gbs(l3, w, NFCXX_CACHE_BW_BYTES, NFCXX_CACHE_BW_RUNS) : m->l3_bw8_gbs;
+  }
   m->mem_bw_gbs = measure_bw_gbs(mem, w, 0, NFCXX_BW_RUNS);
 }
 #else /* needs GNU asm */
@@ -502,6 +509,7 @@ size_t nfcxx_machine_format(const nfcxx_machine *m, char *buf, size_t cap) {
     outf(&o, "%-14s: not measured\n", "peak instr");
   cache_bw(&o, "L1 bandwidth", m->l1_bw_gbs, m->l1_bw8_gbs, m->bw_vec_bytes);
   cache_bw(&o, "L2 bandwidth", m->l2_bw_gbs, m->l2_bw8_gbs, m->bw_vec_bytes);
+  cache_bw(&o, "L3 bandwidth", m->l3_bw_gbs, m->l3_bw8_gbs, m->bw_vec_bytes);
   if (m->mem_bw_gbs > 0)
     outf(&o, "%-14s: %.2f GB/s (streaming read)\n", "mem bandwidth", m->mem_bw_gbs);
   else

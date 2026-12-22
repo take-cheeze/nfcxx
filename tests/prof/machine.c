@@ -50,16 +50,22 @@ int main(void) {
   CHECK(strstr(text, "\npeak instr    : ") != NULL, "no peak line");
   CHECK(strstr(text, "\nL1 bandwidth  : ") != NULL, "no L1 line");
   CHECK(strstr(text, "\nL2 bandwidth  : ") != NULL, "no L2 line");
+  CHECK(strstr(text, "\nL3 bandwidth  : ") != NULL, "no L3 line");
+  if (m.l3_size >= 4 * m.l2_size && m.l3_size > 0 && m.l2_size > 0)
+    CHECK(m.l3_bw_gbs > 0 && m.l3_bw8_gbs > 0, "L3 bandwidth not measured");
+  if (m.l3_size == 0) CHECK(m.l3_bw_gbs == 0 && m.l3_bw8_gbs == 0, "L3 bandwidth without an L3");
   if (m.peak_gips < 1.2 * m.clock_ghz)
     printf("warning: peak %.2f G instr/s is no higher than the clock (a 1-wide core, or a loaded host)\n", m.peak_gips);
-  if (m.l1_bw_gbs < m.l2_bw_gbs || m.l2_bw_gbs < m.mem_bw_gbs)
-    printf("warning: bandwidths are not L1 >= L2 >= memory\n");
+  if (m.l1_bw_gbs < m.l2_bw_gbs || m.l2_bw_gbs < m.mem_bw_gbs ||
+      (m.l3_bw_gbs > 0 && (m.l2_bw_gbs < m.l3_bw_gbs || m.l3_bw_gbs < m.mem_bw_gbs)))
+    printf("warning: bandwidths are not L1 >= L2 >= L3 >= memory\n");
 #endif
 
   /* the skip flags leave the figures out and say so */
   nfcxx_machine_probe_ex(&q, NFCXX_MACHINE_SKIP_CLOCK | NFCXX_MACHINE_SKIP_BW);
   nfcxx_machine_format(&q, text, sizeof text);
-  CHECK(q.clock_ghz == 0 && q.peak_gips == 0 && q.l1_bw_gbs == 0 && q.l2_bw_gbs == 0 && q.mem_bw_gbs == 0,
+  CHECK(q.clock_ghz == 0 && q.peak_gips == 0 && q.l1_bw_gbs == 0 && q.l2_bw_gbs == 0 && q.l3_bw_gbs == 0 &&
+            q.mem_bw_gbs == 0,
         "skipped measurements have values");
   CHECK(strstr(text, "peak instr    : not measured") && strstr(text, "L1 bandwidth  : not measured"),
         "skipped measurements are not reported as such");

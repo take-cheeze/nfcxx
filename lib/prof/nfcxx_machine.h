@@ -18,7 +18,7 @@
 
 /* flags for nfcxx_machine_probe_ex() */
 #define NFCXX_MACHINE_SKIP_CLOCK (1u << 0) /* the clock and the peak instruction rate */
-#define NFCXX_MACHINE_SKIP_BW (1u << 1)    /* the L1, L2 and memory bandwidths */
+#define NFCXX_MACHINE_SKIP_BW (1u << 1)    /* the L1, L2, L3 and memory bandwidths */
 
 typedef struct nfcxx_machine {
   int ncpu_online;     /* sysconf(_SC_NPROCESSORS_ONLN) */
@@ -40,7 +40,9 @@ typedef struct nfcxx_machine {
   double l2_bw_gbs;    /* the same from L2 */
   double l1_bw8_gbs;   /* read bandwidth from L1d with 8-byte loads */
   double l2_bw8_gbs;   /* the same from L2 */
-  uint32_t bw_vec_bytes; /* the load width of l1_bw_gbs, l2_bw_gbs and mem_bw_gbs */
+  uint32_t bw_vec_bytes; /* the load width of l1_bw_gbs, l2_bw_gbs, l3_bw_gbs and mem_bw_gbs */
+  double l3_bw_gbs;      /* as l1_bw_gbs from L3; 0 when there is no L3 or it is too small beside L2 to tell apart */
+  double l3_bw8_gbs;
 } nfcxx_machine;
 
 /* Fills *m with everything. Returns 0 on success, -1 if m is NULL. */

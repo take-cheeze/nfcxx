@@ -11,7 +11,7 @@ Three kinds of data, kept apart so that each can be reused:
 | Input | Source | Where it is stored |
 | --- | --- | --- |
 | **Program behaviour**: per-site calls, inclusive and exclusive time, timeline | `lib/prof` profile file | SQLite, `runs` and `sites` (done: `tools/prof/prof2sql.c`) |
-| **Machine parameters**: cores, cache sizes and line sizes, ISA flags, clock, measured peak instruction rate and L1, L2 and memory bandwidth (flop rate later) | `lib/prof/nfcxx_machine` probe | SQLite, the text in `runs.machine` (a `machines` table is planned) |
+| **Machine parameters**: cores, cache sizes and line sizes, ISA flags, clock, measured peak instruction rate and L1, L2, L3 and memory bandwidth (flop rate later) | `lib/prof/nfcxx_machine` probe | SQLite, the text in `runs.machine` (a `machines` table is planned) |
 | **Workload counts**: allocations and bytes, compute operations, input sizes | counters (planned); compute operations for C from callgrind | SQLite, `sites` columns (`self_instructions` done) and `size_samples` (planned) |
 
 The model reads the three and writes predictions and diagnoses. It never reads the hardware directly, so a model run on
@@ -134,6 +134,7 @@ larger than the L3.
 | `clock` | a chain of dependent register adds (latency 1), so adds per ns is the clock in GHz |
 | `peak instr` | instructions per ns, the best of independent adds on eight registers and the same mixed with L1 loads; the loop counter and branch are counted |
 | `L1 bandwidth`, `L2 bandwidth` | reads of a buffer half the cache's size, with the widest vector loads the CPU has (16, 32 or 64 bytes), and with 8-byte loads beside it |
+| `L3 bandwidth` | the same from a buffer four times L2, at most half of L3 |
 | `mem bandwidth` | a streaming read of a buffer just larger than the L3, with the widest loads |
 
 All are single-thread and the best of several runs. On x86-64 and aarch64 the timed loops are inline asm, so the figures do
@@ -142,8 +143,21 @@ folded away by recent Intel cores, so the addend is always a register. Other arc
 on the compiler.
 
 One VM (Xeon model 167, nominally 2.30 GHz, 4 CPUs, other work running): clock 3.8 GHz, peak 21 G instr/s (5.5 per cycle),
-L1 420 to 460 GB/s (64-byte; 88 with 8-byte), L2 160 to 195 (45), memory 11 to 17. The spread is the host's noise; memory
-varies the most. aarch64 loops have been assembled but not run.
+L1 420 to 460 GB/s (64-byte; 88 with 8-byte), L2 160 to 205 (45), L3 23 to 29 (19 to 28), memory 11 to 17. The spread is
+the host's noise; memory varies the most.
+
+**L3 buffer size.** The VM reports a 504 MiB L3, but a sweep of buffer sizes shows one plateau from 4 to 32 MiB (23 to 29
+GB/s) and memory's speed from 128 MiB, so half of the reported L3 would have measured DRAM. Four times L2 (8 MiB here) is
+past L2 and well inside what a core gets. The figure is therefore one core's near-L3 rate, not the whole cache's. It is
+`not measured` when there is no L3, or when half of it is less than twice L2.
+
+**Other builds** (GCC 13, no warnings, `tests/prof/machine.c` passes):
+
+- aarch64: the asm loops run to the end under `qemu-aarch64` (user mode). Its rates are the emulator's, so only that they
+  run is checked; they have not run on aarch64 hardware.
+- 32-bit x86 (`gcc -m32`) takes the C loops, natively on the x86-64 VM above. They run, but the figures are far too low to
+  be roofs: L1 and L2 both about 14 GB/s and a peak of about 3 G instr/s, against 88 (8-byte) and 21 from the 64-bit asm
+  of the same machine. Roofline figures of a 32-bit profile are not usable.
 
 ## Roofline from the bytes (implemented)
 
@@ -163,16 +177,17 @@ Nothing records which level of memory a function's bytes came from, so the choic
 
 | Record | `attainable` and `eff` | `bound` |
 | --- | --- | --- |
-| peak and L1 (current probe) | `min(peak, L1 x intensity)`, a ceiling | `compute`, `mem-if-DRAM`, `mem-if-L2` or `memory`; plus a `data` column |
+| peak and L1 (current probe) | `min(peak, L1 x intensity)`, a ceiling | `compute`, `mem-if-DRAM`, `mem-if-L3`, `mem-if-L2` or `memory`; plus a `data` column |
 | clock and memory only (older probe) | `min(clock x 1 IPC, DRAM x intensity)`, the pessimistic case | `compute` or `memory` |
 | no clock or bandwidth | `n/a` | `n/a` |
 
 - `bound` with the cache figures: `compute` means compute-bound even with every byte from memory; `memory` means
-  memory-bound even with every byte from L1; `mem-if-L2` and `mem-if-DRAM` mean memory-bound only if the data comes from
-  that level or farther.
-- `data` is the farthest level whose roof still allows the measured rate: `DRAM`, `L2` or `L1` (`none` without traffic), and
+  memory-bound even with every byte from L1; `mem-if-L2`, `mem-if-L3` and `mem-if-DRAM` mean memory-bound only if the data
+  comes from that level or farther.
+- `data` is the farthest level whose roof still allows the measured rate: `DRAM`, `L3`, `L2` or `L1` (`none` without traffic), and
   `over` when the rate is above every roof. It is a limit, not a measurement: a slow function fed from L1 also reads `DRAM`.
-- L3 is not measured. Data there arrives faster than the DRAM roof, so such a function reads `L2` in `data`.
+- A record without the L3 line (an older probe, or an L3 that was not measured) has no L3 roof: data there arrives faster
+  than the DRAM roof, so such a function reads `L2` in `data`, and `mem-if-L3` is not given.
 
 ### What remains approximate
 
