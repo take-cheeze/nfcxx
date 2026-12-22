@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <type_traits>
 
 /* a counting runtime (MRBBC_RC, MRBBC_RC_VERIFY): a value the layer stores in a counted slot (a frame's, a register) is counted
  * there, because leaving the frame or overwriting the register releases it */
@@ -91,14 +92,19 @@ static inline int nfcx_native_add(uintptr_t owner, const char *name, mrb_func_t 
   return MRBBC_NATIVE_ID_BASE + e->first;
 }
 
-/* the entry of id offset k (0 <= k < nfcx_native_ids) */
+/* the entry of id offset k (0 <= k < nfcx_native_ids). The entry last found for a k is tried first: an entry never moves in
+ * the registry nor changes its ids. */
+inline unsigned short nfcx_native_hint[128];
 static inline const nfcx_native *nfcx_native_at(int k) {
+  unsigned short *hint = &nfcx_native_hint[k & 127];
   int lo = 0, hi = nfcx_native_n - 1;
+  if (k - nfcx_natives[*hint].first >= 0 && k - nfcx_natives[*hint].first < nfcx_natives[*hint].n) return &nfcx_natives[*hint];
   while (lo < hi) {
     int mid = (lo + hi + 1) / 2;
     if (nfcx_natives[mid].first <= k) lo = mid;
     else hi = mid - 1;
   }
+  if (lo <= 0xffff) *hint = (unsigned short)lo;
   return &nfcx_natives[lo];
 }
 
@@ -124,7 +130,7 @@ static inline int nfcx_native_call_cxx(mrb_func_t fn, mrb_value self, mrb_value 
  * argv[0] is self, argv[1..argc] the arguments, blk the block (nil when none). The direct entries (untyped shims) call it too. */
 static inline int nfcx_native_invoke(mrb_func_t fn, struct RProc *proc, MV *ret, MV *argv, MV *blk, long argc) {
   nfcx_frame f;
-  MV *buf;
+  MV small[8], *buf = small;
   MrbbcGCFrame gc;
   mrb_value r;
   if (nfcx_frame_n == nfcx_frame_cap) {
@@ -136,8 +142,10 @@ static inline int nfcx_native_invoke(mrb_func_t fn, struct RProc *proc, MV *ret,
   }
   /* the call's values live in a buffer the collector scans while the method runs: self, the arguments, then the block. The
    * buffer is filled after mrbbc_gc_enter, which clears the slots it roots. */
-  buf = (MV *)malloc(sizeof(MV) * (size_t)(argc + 2));
-  if (buf == NULL) (mrbbc_raise)("NoMemoryError", "failed to allocate memory");
+  if (argc + 2 > 8) {
+    buf = (MV *)malloc(sizeof(MV) * (size_t)(argc + 2));
+    if (buf == NULL) (mrbbc_raise)("NoMemoryError", "failed to allocate memory");
+  }
   mrbbc_gc_enter(&gc, buf, argc + 2);
   for (long j = 0; j <= argc + 1; j++) {
     buf[j] = j <= argc ? argv[j] : *blk;
@@ -162,7 +170,7 @@ static inline int nfcx_native_invoke(mrb_func_t fn, struct RProc *proc, MV *ret,
     if (failed == 0) nfcx_rc_count(r);  /* (the caller's register, before the arena lets go of r) */
     mrbbc_arena_restore(arena);
     mrbbc_gc_leave(&gc);
-    free(buf);
+    if (buf != small) free(buf);
     if (failed == 1) {
       mrb_value none = mrb_nil_value();
       mrbbc_raise_call(&exc, 1, &none);
@@ -175,7 +183,7 @@ static inline int nfcx_native_invoke(mrb_func_t fn, struct RProc *proc, MV *ret,
   nfcx_rc_count(r);  /* (the caller's register, before the arena lets go of r) */
   mrbbc_arena_restore(arena);
   mrbbc_gc_leave(&gc);
-  free(buf);
+  if (buf != small) free(buf);
 #endif
   *ret = r;
   return 1;
@@ -364,6 +372,12 @@ static inline void nfcx_mt_define(mrb_state *M, RClass *c, const nfcx_mt_row *ro
  * Keywords (':') and floats are not supported yet. */
 static inline double mrb_as_float(mrb_state *M, mrb_value v);  /* below, with the API batch */
 static inline int nfcx_spec_takes(char c) { return c == 's' || c == 'd' ? 2 : 1; }
+static inline int nfcx_spec_known(char c) {
+  switch (c) {
+    case 'o': case 'S': case 'A': case 'H': case 'i': case 'b': case 'n': case 'z': case 's': case 'f': case 'd': return 1;
+    default: return 0;
+  }
+}
 
 static inline char *nfcx_cstr_copy(mrb_value s) {
   mrb_int n = RSTRING_LEN(s);
@@ -392,7 +406,7 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
     if (*p == '|') seen_opt = 1;
     else if (*p == '*') rest = 1;
     else if (*p == '&' || *p == '!' || *p == '?') continue;
-    else if (strchr("oSAHibnzsfd", *p) != NULL) {
+    else if (nfcx_spec_known(*p)) {
       if (rest) mrbbc_raise("NotImplementedError", "mrb_get_args: a specifier after * is not supported yet");
       if (seen_opt) opt++;
       else req++;
@@ -486,12 +500,59 @@ __attribute__((noinline, noclone)) inline mrb_int nfcx_get_args_v(mrb_state *M, 
   return argc;
 }
 
-static inline mrb_int mrb_get_args(mrb_state *M, const char *fmt, ...) {
+#ifndef NFCX_ARGS_INLINE
+#if !defined(__EMSCRIPTEN__) && (defined(__unix__) || defined(__APPLE__) || defined(_WIN32)) /* (not where code size matters) */
+#define NFCX_ARGS_INLINE 1
+#else
+#define NFCX_ARGS_INLINE 0
+#endif
+#endif
+#if NFCX_ARGS_INLINE
+/* The usual calls of mrb_get_args, resolved where they are written (the format is a literal): required o, S, A, H, i and b,
+ * with the arguments they ask for. 0 for any other format or argument: nfcx_get_args_v then does it all, errors included. */
+static inline __attribute__((always_inline)) int nfcx_args_direct(const MV *argv, const char *fmt) {
+  (void)argv;
+  return *fmt == 0;
+}
+template <class T, class... R>
+static inline __attribute__((always_inline)) int nfcx_args_direct(const MV *argv, const char *fmt, T *out, R... rest) {
+  if constexpr (std::is_same<T, mrb_value>::value) {
+    if (*fmt == 'S') {
+      if (mrbbc_tag(argv) != MRBBC_STR) return 0;
+    } else if (*fmt == 'A') {
+      if (mrbbc_tag(argv) != MRBBC_ARY) return 0;
+    } else if (*fmt == 'H') {
+      if (mrbbc_tag(argv) != MRBBC_HASH) return 0;
+    } else if (*fmt != 'o') {
+      return 0;
+    }
+    *out = *argv;
+  } else if constexpr (std::is_same<T, mrb_int>::value) {
+    if (*fmt != 'i' || mrbbc_tag(argv) != MRBBC_INT) return 0;
+    *out = mrb_fixnum(*argv);
+  } else if constexpr (std::is_same<T, mrb_bool>::value) {
+    if (*fmt != 'b') return 0;
+    *out = mrb_test(*argv);
+  } else {
+    return 0;
+  }
+  return nfcx_args_direct(argv + 1, fmt + 1, rest...);
+}
+#endif
+static inline mrb_int nfcx_get_args_slow(mrb_state *M, const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   mrb_int argc = nfcx_get_args_v(M, fmt, ap);
   va_end(ap);
   return argc;
+}
+template <class... T>
+static inline __attribute__((always_inline)) mrb_int mrb_get_args(mrb_state *M, const char *fmt, T... out) {
+#if NFCX_ARGS_INLINE
+  const nfcx_frame *f = nfcx_top_frame();
+  if (f->argc == (mrb_int)sizeof...(T) && nfcx_args_direct(f->argv, fmt, out...)) return f->argc;
+#endif
+  return nfcx_get_args_slow(M, fmt, out...);
 }
 
 static inline mrb_value mrb_get_arg1(mrb_state *M) {
@@ -596,10 +657,36 @@ inline void nfcx_data_mark(void *box_v) {
       mrbbc_gc_mark((const MV *)((const char *)(*b->slot) + b->t->ivars[i].offset));
 }
 
+/* The runtime's inline caches of the ivars natives name by symbol, a cell per symbol (a symbol that takes another's cell
+ * empties it first): the variable's slot is known without a lookup of its name. */
+#ifndef NFCX_IV_CELLS
+#if defined(__unix__) || defined(__APPLE__) || defined(_WIN32) /* (as mrbrt's MRBBC_SMALL_SYMBOLS) */
+#define NFCX_IV_CELLS 64
+#else
+#define NFCX_IV_CELLS 8 /* (little RAM) */
+#endif
+#endif
+struct nfcx_iv_cell {
+  union { char b[MRBBC_IVAR_IC_BYTES]; long long l; double d; void *p; } ic;
+  mrb_sym sym;
+  const char *name; /* the runtime's own string of the name, which it knows by its address */
+};
+inline nfcx_iv_cell nfcx_iv_cells[NFCX_IV_CELLS];
+static inline nfcx_iv_cell *nfcx_iv_cell_of(mrb_sym sym) {
+  nfcx_iv_cell *c = &nfcx_iv_cells[(size_t)sym % NFCX_IV_CELLS];
+  if (c->sym != sym) {
+    mrb_value name = mrb_symbol_value(sym);
+    memset(&c->ic, 0, sizeof c->ic);
+    c->sym = sym;
+    c->name = mrbbc_sym_name(mrbbc_sym_index(&name));
+  }
+  return c;
+}
+
+#define NFCX_DATA_CELLS (NFCX_IV_CELLS / 4) /* (a power of two) */
+inline char nfcx_data_cells[NFCX_DATA_CELLS][MRBBC_IVAR_IC_BYTES] __attribute__((aligned(8)));
 static inline nfcx_data_box *nfcx_data_box_of(mrb_value v) {
-  mrb_value box;
-  mrbbc_getiv(&box, &v, nfcx_data_ivar);
-  return (nfcx_data_box *)mrbbc_foreign_data(&box, &nfcx_data_domain_tag);
+  return (nfcx_data_box *)mrbbc_ivar_foreign(&v, nfcx_data_ivar, &nfcx_data_domain_tag, nfcx_data_cells, NFCX_DATA_CELLS);
 }
 
 static inline void mrb_data_init(mrb_value v, void *p, const mrb_data_type *t) {
@@ -688,15 +775,9 @@ static inline const struct mrb_data_ivar *nfcx_data_slot(const mrb_data_type *t,
   return NULL;
 }
 
-static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *name) {
-  nfcx_data_box *b = nfcx_data_box_of(obj);
-  const struct mrb_data_ivar *s = b != NULL ? nfcx_data_slot(b->t, name) : NULL;
-  mrb_value out;
+/* the value of the described ivar s of the data object whose box is b */
+static inline mrb_value nfcx_data_iv_get(mrb_state *M, nfcx_data_box *b, const struct mrb_data_ivar *s) {
   (void)M;
-  if (s == NULL) {
-    mrbbc_getiv(&out, &obj, name);
-    return nfcx_out(out);
-  }
   {
     const char *p = (const char *)(*b->slot) + s->offset;
     switch (s->kind) {
@@ -714,14 +795,8 @@ static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *nam
   return mrb_nil_value();
 }
 
-static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v) {
-  nfcx_data_box *b = nfcx_data_box_of(obj);
-  const struct mrb_data_ivar *s = b != NULL ? nfcx_data_slot(b->t, name) : NULL;
+static inline void nfcx_data_iv_set(mrb_state *M, nfcx_data_box *b, const struct mrb_data_ivar *s, mrb_value v) {
   (void)M;
-  if (s == NULL) {
-    mrbbc_setiv(&obj, name, &v);
-    return;
-  }
   {
     char *p = (char *)(*b->slot) + s->offset;
     switch (s->kind) {
@@ -737,6 +812,49 @@ static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mr
       }
       default: mrbbc_raise("NotImplementedError", "a data ivar of this kind is not supported");
     }
+  }
+}
+
+static inline mrb_value nfcx_iv_get(mrb_state *M, mrb_value obj, const char *name) {
+  nfcx_data_box *b = nfcx_data_box_of(obj);
+  const struct mrb_data_ivar *s = b != NULL ? nfcx_data_slot(b->t, name) : NULL;
+  mrb_value out;
+  if (s != NULL) return nfcx_data_iv_get(M, b, s);
+  mrbbc_getiv(&out, &obj, name);
+  return nfcx_out(out);
+}
+
+static inline void nfcx_iv_set(mrb_state *M, mrb_value obj, const char *name, mrb_value v) {
+  nfcx_data_box *b = nfcx_data_box_of(obj);
+  const struct mrb_data_ivar *s = b != NULL ? nfcx_data_slot(b->t, name) : NULL;
+  if (s != NULL) nfcx_data_iv_set(M, b, s, v);
+  else mrbbc_setiv(&obj, name, &v);
+}
+
+static inline const struct mrb_data_ivar *nfcx_data_slot_sym(const mrb_data_type *t, mrb_sym sym) {
+  size_t i;
+  if (t == NULL || t->ivars == NULL) return NULL;
+  for (i = 0; i < t->ivar_count; i++)
+    if (t->ivars[i].sym == sym) return &t->ivars[i];
+  return NULL;
+}
+static inline mrb_value mrb_iv_get(mrb_state *M, mrb_value obj, mrb_sym sym) {
+  nfcx_data_box *b = nfcx_data_box_of(obj);
+  const struct mrb_data_ivar *s = b != NULL ? nfcx_data_slot_sym(b->t, sym) : NULL;
+  mrb_value out;
+  if (s != NULL) return nfcx_data_iv_get(M, b, s);
+  nfcx_iv_cell *c = nfcx_iv_cell_of(sym);
+  mrbbc_getiv_ic(&out, &obj, c->name, c->ic.b);
+  return nfcx_out(out);
+}
+static inline void mrb_iv_set(mrb_state *M, mrb_value obj, mrb_sym sym, mrb_value v) {
+  nfcx_data_box *b = nfcx_data_box_of(obj);
+  const struct mrb_data_ivar *s = b != NULL ? nfcx_data_slot_sym(b->t, sym) : NULL;
+  if (s != NULL) {
+    nfcx_data_iv_set(M, b, s, v);
+  } else {
+    nfcx_iv_cell *c = nfcx_iv_cell_of(sym);
+    mrbbc_setiv_ic(&obj, c->name, &v, c->ic.b);
   }
 }
 
@@ -899,7 +1017,11 @@ static inline mrb_bool mrb_const_defined(mrb_state *M, mrb_value mod, mrb_sym sy
 static inline RClass *mrb_module_get_id(mrb_state *M, mrb_sym sym) { return mrb_class_get(M, nfcx_sym_name(sym)); }
 static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, const char *name);  /* below */
 static inline RClass *mrb_class_get_under_id(mrb_state *M, RClass *outer, mrb_sym sym) {
-  return mrb_class_get_under_id(M, outer, nfcx_sym_name(sym));
+  mrb_value o, v;
+  if (outer == NULL || (outer->builtin && strcmp(outer->name, "Object") == 0)) return mrb_class_get(M, nfcx_sym_name(sym));
+  o = nfcx_class_value(outer);
+  mrbbc_getmcnst(&v, &o, nfcx_sym_name(sym)); /* (a symbol's name stays, so the lookup is cached) */
+  return nfcx_class_of_value(v);
 }
 
 /* a call by symbol, with its arguments as an array */
