@@ -49,7 +49,8 @@ indexed from a pointer parameter. Everything else is refused with exit 3, among 
 | `clip` (branches: not pipelined) | 318 | 318 | 233 | 815 | 211 | 0 | 101 |
 | `pipe` (hazard test) | 95 | 36 | 200 | 445 | 221 | 2 | 152 |
 
-All are above the board's 27 MHz. The hold-time violations `nextpnr` reports with 32-bit block RAMs are false
+These MHz are too high: nextpnr left out the paths through small LUTs and multipliers (see the measured ones below).
+The hold-time violations `nextpnr` reports with 32-bit block RAMs are false
 ([veryl-fpga.md](veryl-fpga.md)).
 
 The first version, one operation a state, took 773 cycles for `dot`, 1100 for `clip` and 3831 for `mix`.
@@ -70,9 +71,25 @@ TTY=/dev/ttyUSB1 tests/veryl/board/run.sh     # on the board, loaded into SRAM (
 On a board all six kernels equal the host's results in 200 random trials each, `dot` with a memory that is too small
 raises `o_error`, and a 1x64x16 ONNX layer equals onnxruntime in 100 trials. The cycle counts are those of the simulation.
 
+`MHZ=N` runs the board, and `--mhz=N` of `veryl-board.rb` the top level, from the PLL. All of the above also passes at
+81 MHz. The highest clock at which 60 trials were right, on one board at room temperature, in steps of 9 MHz with only
+the PLL's dividers changed between them, against nextpnr's estimate for the same placement:
+
+| Kernel | Multipliers | nextpnr MHz | Highest right MHz |
+| --- | --- | --- | --- |
+| `clip` | 0 | 81 | 99 |
+| `mix` | 0 | 92 | 135 |
+| `pipe` | 2 | 96 | 126 |
+| `dot` | 1 | 118 | 99 |
+| `fir` | 1 | 93 | 90 |
+| `matmul` | 1 | 98 | 90 |
+
+With small LUTs untimed the estimates were 105 to 186 MHz.
+
 ## Not done
 
-- The board runs at its 27 MHz oscillator; the PLL is not used, so the MHz above are only nextpnr's estimates.
+- A multiplier is chained with the RAM before it and the adder after it in one cycle, which limits `dot`, `fir` and
+  `matmul`. Its pipeline registers are not used.
 - Each entry to a pipelined loop fills and drains it, so short inner loops gain less. Outer loops are not flattened.
 - No loop with more than one access to a memory an iteration, no unrolling, bit-width narrowing or resource sharing.
   No limit on the logic chained into one cycle.

@@ -3,6 +3,7 @@
 #   tests/veryl/board/run.sh                       in Verilator, down to the UART pins
 #   TTY=/dev/ttyUSB1 tests/veryl/board/run.sh      on a Tang Nano 20K: builds the bitstreams and loads each into SRAM
 #                                                  with $LOADER (default openFPGALoader); the flash is not written
+# MHZ=N clocks it from the PLL instead of the 27 MHz oscillator (a whole number, for the simulation's sake).
 # Skips what it has no tools for: scripts/setup-pathb.sh and setup-veryl.rb must have run; the ONNX layer needs $PYTHON
 # (default python3) with onnx, onnxruntime and numpy. TRIALS= sets the trials of a kernel (10 simulated, 200 on the board).
 set -euo pipefail
@@ -11,6 +12,7 @@ root=$(cd "$here/../../.." && pwd)
 python=${PYTHON:-python3}
 loader=${LOADER:-openFPGALoader}
 tty=${TTY:-}
+mhz=${MHZ:-27}
 trials=${TRIALS:-$([ -n "$tty" ] && echo 200 || echo 10)}
 for need in "$root/build/pathb/cmake/bin/cpfe" "$root/build/veryl/bin/veryl"; do
   [ -x "$need" ] || { echo "skip: no $need"; exit 0; }
@@ -38,19 +40,20 @@ build() {
     ruby "$root/scripts/pathb-dump.rb" --ir "$root/tests/veryl/hls/$top.cpp" >"$d/kernel.ir"
     ruby "$root/scripts/pathb-veryl-emit.rb" --top=$top --depth=$depth "$d/kernel.ir" >"$d/kernel.veryl"
   fi
-  ruby "$root/scripts/veryl-board.rb" "$d/kernel.veryl" "$d/board"
+  ruby "$root/scripts/veryl-board.rb" "--mhz=$mhz" "$d/kernel.veryl" "$d/board"
   if [ -n "$tty" ]; then
-    ruby "$root/scripts/veryl-build.rb" "$d/board" board_Top
+    ruby "$root/scripts/veryl-build.rb" "--mhz=$mhz" "$d/board" board_Top
     g++ "${flags[@]}" "$source" -o "$d/test"
   else
     (cd "$d/board" && "$root/build/veryl/bin/veryl" build --quiet)
-    verilator --cc --exe --build -Wno-fatal --top-module board_Top --Mdir "$d/obj" -CFLAGS "${flags[*]} -DSIM=27" \
-      "$d"/board/target/*.sv "$source"
+    verilator --cc --exe --build -Wno-fatal --top-module board_Top --Mdir "$d/obj" -CFLAGS "${flags[*]} -DSIM=$mhz" \
+      "$d"/board/target/*.sv "$here/pll.sv" "$source"
     ln -s obj/Vboard_Top "$d/test"
   fi
 }
 run() {
   local d=$tmp/$1
+  if [ -n "$tty" ]; then exec 9>"${TMPDIR:-/tmp}/veryl-board.lock"; flock 9; fi # one kernel at a time on the board
   if [ -n "$tty" ]; then
     "$loader" -b tangnano20k "$d/board/board_Top.fs" >"$d/load.log" 2>&1 || { cat "$d/load.log"; echo "FAIL: loading $1"; return 1; }
   fi
@@ -68,7 +71,7 @@ for i in "${!names[@]}"; do
     echo "FAIL: building ${names[i]}"
     tail -20 "$tmp/${names[i]}.log"
     status=1
-  elif ! run "${names[i]}"; then
+  elif ! (run "${names[i]}"); then
     status=1
   fi
 done
