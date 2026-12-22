@@ -39,4 +39,10 @@ The six LEDs count in binary (the lowest changes about 6 times a second) and sta
 - nextpnr 0.11.1 stops with false hold violations on the `ADB` pins of a single-port block RAM 32 or 36 bits wide
   ([YosysHQ/nextpnr#1803](https://github.com/YosysHQ/nextpnr/issues/1803): it counts one check four times). Splitting the
   RAM into 16-bit halves avoids them without `--timing-allow-fail`.
+- nextpnr 0.11.1 has no timing for `LUT1` to `LUT3` and leaves the paths through them out of its maximum frequency.
+  `veryl-build.rb` maps them to `LUT4` (`scripts/veryl-lut4.v`). Upstream has the timing since.
+- There is no timing for `MULT18X18` either, in nextpnr or in Apycula's database. `veryl-build.rb` warns: a design with
+  multipliers can fail below the frequency nextpnr reports.
+- `veryl-build.rb --mhz=N` asks for N MHz. The PLL (`rPLL`) works; `scripts/veryl-board.rb --mhz=N` sets it up.
+- Do not hold the board's serial port open while openFPGALoader runs: the port gives no answers afterwards.
 - Not done: simulation of a Veryl design (Verilator's C++ built by nfcxx, or Veryl's own simulator), and a CI job.

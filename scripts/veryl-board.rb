@@ -2,7 +2,8 @@
 # Wrap a kernel of scripts/pathb-veryl-emit.rb for the Tang Nano 20K (docs/notes/veryl-hls.md): the generated top level puts
 # a synchronous RAM on each memory port and a UART command interface in front of them. OUTDIR becomes a Veryl project for
 # scripts/veryl-build.rb OUTDIR board_Top.
-#   scripts/veryl-board.rb [--baud=N] KERNEL.veryl OUTDIR
+#   scripts/veryl-board.rb [--baud=N] [--mhz=N] KERNEL.veryl OUTDIR
+# --mhz runs all of it from the PLL instead of the 27 MHz oscillator; give veryl-build.rb the same --mhz.
 #
 # Commands from the host. Elements are little endian, in the fewest bytes that hold them; COUNT is 16 bits.
 #   P                    answers K
@@ -11,17 +12,34 @@
 #   S INDEX value        sets a scalar input. INDEX counts them in the module's order
 #   G                    runs the kernel. Answers a status byte (1 done, 2 o_error, 3 stopped by a byte sent meanwhile), the
 #                        cycles in 4 bytes and, if the kernel has one, the result
-# A command left unfinished for 2^22 cycles (0.16 s) is dropped.
+# A command left unfinished for about 0.2 s is dropped.
 require "fileutils"
 
-CLOCK = 27_000_000
+OSCILLATOR = 27
 baud = 1_000_000
-files = ARGV.reject { |arg| arg =~ /\A--baud=(\d+)\z/ && (baud = $1.to_i) }
-abort "usage: scripts/veryl-board.rb [--baud=N] KERNEL.veryl OUTDIR" unless files.size == 2 && files.none? { |f| f.start_with?("-") }
+mhz = OSCILLATOR
+files = ARGV.reject do |arg|
+  case arg
+  when /\A--baud=(\d+)\z/ then baud = $1.to_i
+  when /\A--mhz=(\d+)\z/ then mhz = $1.to_i
+  end
+end
+abort "usage: scripts/veryl-board.rb [--baud=N] [--mhz=N] KERNEL.veryl OUTDIR" unless files.size == 2 && files.none? { |f| f.start_with?("-") }
 kernel, outdir = files
-divisor = (CLOCK / baud.to_f).round
-abort "veryl-board: #{baud} baud is not within 2% of a divisor of #{CLOCK} Hz" if
-  divisor < 4 || divisor > 65_535 || (CLOCK / divisor.to_f / baud - 1).abs > 0.02
+clock = mhz * 1_000_000
+divisor = (clock / baud.to_f).round
+abort "veryl-board: #{baud} baud is not within 2% of a divisor of #{clock} Hz" if
+  divisor < 4 || divisor > 65_535 || (clock / divisor.to_f / baud - 1).abs > 0.02
+
+# The PLL gives 27 MHz * (fbdiv + 1) / (idiv + 1), from an oscillator at odiv times that, which must be in 500..1250 MHz.
+pll = nil
+if mhz != OSCILLATOR
+  idiv = (0..8).find { |i| (mhz * (i + 1) % OSCILLATOR).zero? && mhz * (i + 1) / OSCILLATOR <= 64 }
+  odiv = [2, 4, 8, 16, 32, 48, 64].find { |o| (500..1250).cover?(mhz * o) }
+  abort "veryl-board: the PLL does not make #{mhz} MHz of #{OSCILLATOR}" unless idiv && odiv
+  pll = { idiv: idiv, fbdiv: mhz * (idiv + 1) / OSCILLATOR - 1, odiv: odiv }
+end
+idle_bits = (clock * 0.12).to_i.bit_length
 
 text = File.read(kernel)
 name, header = text.match(/^module (\w+) \(\n(.*?)^\) \{/m)&.captures
@@ -41,6 +59,7 @@ sizes = ->(widths) { widths.each_with_index.map { |w, i| "            8'd#{i}: s
 wrap = ->(cond, a, b) { "if #{cond} ? #{a} : #{b}" }
 extend_to = ->(expr, from, to) { from == to ? expr : "{#{to - from}'h0, #{expr}}" }
 
+clk = pll ? "clk" : "i_clk" # one clock for everything
 declarations = []
 lines = []
 memories.each do |m|
@@ -59,7 +78,7 @@ memories.each do |m|
     ram = "ram_#{m}_#{low}"
     declarations.push("#[sv(\"ram_style=\\\"block\\\"\")]", "var #{ram}: logic<#{high - low + 1}> [#{1 << a}];")
     lines << <<~VERYL
-      always_ff (i_clk) {
+      always_ff (#{clk}) {
           if w_#{m} {
               #{ram}[a_#{m}] = d_#{m}[#{high}:#{low}];
           } else {
@@ -72,14 +91,14 @@ end
 scalars.each_with_index do |s, i|
   declarations << "var k_#{s}: logic<#{width[s]}>;"
   lines << <<~VERYL
-    always_ff (i_clk) {
+    always_ff (#{clk}) {
         if set && port == 8'd#{i} {
             k_#{s} = #{element.call(width[s])};
         }
     }
   VERYL
 end
-connections = ["i_clk", "i_rst: kernel_rst", "i_start: start", "o_done: done", "o_error: error"]
+connections = ["i_clk: #{clk}", "i_rst: kernel_rst", "i_start: start", "o_done: done", "o_error: error"]
 connections << "o_result: result" if result
 memories.each do |m|
   connections.push("o_#{m}_addr: k_#{m}_addr", "i_#{m}_rdata: q_#{m}", "o_#{m}_we: k_#{m}_we", "o_#{m}_wdata: k_#{m}_wdata")
@@ -87,12 +106,43 @@ end
 scalars.each { |s| connections << "#{s}: k_#{s}" }
 reply = result ? "{#{extend_to.call("result", result, data - 40)}, cycles, status}" : extend_to.call("{cycles, status}", 40, data)
 
+clocking = if pll
+             <<~VERYL
+               var clk: clock;
+               inst pll: $sv::rPLL #(
+                   FCLKIN   : "#{OSCILLATOR}",
+                   IDIV_SEL : #{pll[:idiv]},
+                   FBDIV_SEL: #{pll[:fbdiv]},
+                   ODIV_SEL : #{pll[:odiv]},
+                   DEVICE   : "GW2AR-18C",
+               ) (
+                   CLKIN   : i_clk ,
+                   CLKFB   : 1'b0  ,
+                   RESET   : 1'b0  ,
+                   RESET_P : 1'b0  ,
+                   FBDSEL  : 6'h0  ,
+                   IDSEL   : 6'h0  ,
+                   ODSEL   : 6'h0  ,
+                   PSDA    : 4'h0  ,
+                   DUTYDA  : 4'h0  ,
+                   FDLY    : 4'h0  ,
+                   CLKOUT  : clk   ,
+                   LOCK    : locked,
+                   CLKOUTP : _     ,
+                   CLKOUTD : _     ,
+                   CLKOUTD3: _     ,
+               );
+             VERYL
+           else
+             "assign locked = 1'b1;\n"
+           end
+
 top = <<~VERYL
   // Generated by scripts/veryl-board.rb for the kernel #{name}.
   module Top #(
       param DIV: u32 = #{divisor}, // clock cycles a bit
   ) (
-      i_clk: input  clock   ,
+      i_clk: input  #{pll ? 'logic' : 'clock'}   , // the oscillator
       i_rx : input  logic   ,
       o_tx : output logic   ,
       o_led: output logic<6>,
@@ -106,7 +156,7 @@ top = <<~VERYL
       var data   : logic<#{data}>;
       var left   : logic<4> ;
       var size   : logic<4> ;
-      var idle   : logic<22>;
+      var idle   : logic<#{idle_bits}>;
       var store  : logic    ; // the element in `data` goes to the RAM
       var set    : logic    ; // or to a scalar
       var start  : logic    ;
@@ -121,12 +171,16 @@ top = <<~VERYL
       #{"var result : logic<#{result}>;" if result}
   #{declarations.join("\n").gsub(/^/, "    ")}
 
+      var locked: logic;
+  #{clocking.gsub(/^(?=.)/, "    ")}
       // Registers power up as 0, so this holds the reset for the first 15 cycles.
       var por  : logic<4>;
       var ready: logic   ;
       var alive: logic   ;
-      always_ff (i_clk) {
-          if por != 4'd15 {
+      always_ff (#{clk}) {
+          if !locked {
+              por = 0;
+          } else if por != 4'd15 {
               por += 1;
           }
           ready = por == 4'd15;
@@ -143,7 +197,7 @@ top = <<~VERYL
       var rx_bit : logic<4> ;
       var rx_byte: logic<8> ;
       var got    : logic    ;
-      always_ff (i_clk, rst) {
+      always_ff (#{clk}, rst) {
           if_reset {
               rx_sync = 3'b111;
               rx_time = 0;
@@ -186,7 +240,7 @@ top = <<~VERYL
       assign sending = tx_left != 0;
       assign send    = state == 3'd5 && left != 0 && !sending;
       assign o_tx    = tx_bits[0];
-      always_ff (i_clk, rst) {
+      always_ff (#{clk}, rst) {
           if_reset {
               tx_bits = 10'h3ff;
               tx_left = 0;
@@ -225,7 +279,7 @@ top = <<~VERYL
           }
       }
 
-      always_ff (i_clk, rst) {
+      always_ff (#{clk}, rst) {
           if_reset {
               state   = 0;
               command = 0;
