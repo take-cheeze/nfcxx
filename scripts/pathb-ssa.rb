@@ -1939,7 +1939,10 @@ end
 
       addr_of(f[2])
     when "iconv" then canon(val(f[2]), f[1])
-    when *FBIN.keys then round_float(val(f[2]).send(FBIN[head(f)], val(f[3])), f[1])
+    when "fadd" then round_float(val(f[2]) + val(f[3]), f[1])
+    when "fsub" then round_float(val(f[2]) - val(f[3]), f[1])
+    when "fmul" then round_float(val(f[2]) * val(f[3]), f[1])
+    when "fdiv" then round_float(val(f[2]) / val(f[3]), f[1])
     when "fneg" then -val(f[2])
     # A wrapping negation, and `not`: a complement of an integer's bits, a logical negation of a bool (the emitter's rule).
     when "wneg" then canon(-val(f[2]), f[1])
@@ -1952,8 +1955,13 @@ end
     when "and" then canon(val(f[2]) & val(f[3]), f[1])
     when "or" then canon(val(f[2]) | val(f[3]), f[1])
     when "xor" then canon(val(f[2]) ^ val(f[3]), f[1])
-    when *BIN.keys then canon(val(f[2]).send(BIN[head(f)], val(f[3])), f[1])
-    when *CMP.keys then val(f[2]).send(CMP[head(f)], val(f[3])) ? 1 : 0
+    when "wadd" then canon(val(f[2]) + val(f[3]), f[1])
+    when "wsub" then canon(val(f[2]) - val(f[3]), f[1])
+    when "wmul" then canon(val(f[2]) * val(f[3]), f[1])
+    when "lt.s", "lt.u", "lt.f" then val(f[2]) < val(f[3]) ? 1 : 0
+    when "le.s", "le.u", "le.f" then val(f[2]) <= val(f[3]) ? 1 : 0
+    when "eq" then val(f[2]) == val(f[3]) ? 1 : 0
+    when "ne" then val(f[2]) != val(f[3]) ? 1 : 0
     when "cdiv", "crem"
       a = val(f[2])
       b = val(f[3])
