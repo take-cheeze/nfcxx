@@ -3543,181 +3543,109 @@ bool operator_symbol(const std::string &s) {
   return false;
 }
 
+// A method name and the code a runtime entry takes for it.
+struct NameCode {
+  const char *name;
+  int code;
+};
+// The code of NAME in TABLE (the first row of the name); false, and CODE as it was, for a name that is not there.
+template <std::size_t N>
+bool name_code(const NameCode (&table)[N], const std::string &name, int &code) {
+  for (const NameCode &row : table) {
+    if (name == row.name) {
+      code = row.code;
+      return true;
+    }
+  }
+  return false;
+}
+
 // The method of a SEND0 (no argument) the runtime implements, by its name (enum mrbbc_method); false for any other.
 bool zero_arg_method(const std::string &name, int &code) {
-  if (name == "__to_int") code = kMToInt;
-  else if (name == "__svalue") code = kMSvalue;
-  else if (name == "path") code = kMPath;
-  else if (name == "hash") code = kMHash;
-  else if (name == "to_s") code = kMToS;
-  else if (name == "size") code = kMSize;
-  else if (name == "bytesize") code = kMBytesize;
-  else if (name == "b") code = kMBinary;
-  else if (name == "begin") code = kMRangeBegin;
-  else if (name == "end") code = kMRangeEnd;
-  else if (name == "exclude_end?") code = kMRangeExclude;
-  else if (name == "max") code = kMMax;
-  else if (name == "length") code = kMLength;
-  else if (name == "!") code = kMNot;
-  else if (name == "inspect") code = kMInspect;
-  else if (name == "first") code = kMFirst;
-  else if (name == "last") code = kMLast;
-  else if (name == "reverse") code = kMReverse;
-  else if (name == "join") code = kMJoin;
-  else if (name == "message") code = kMMessage;
-  else if (name == "name") code = kMName;
-  else if (name == "superclass") code = kMSuperclass;
-  else if (name == "class") code = kMClass;
-  else if (name == "frozen?") code = kMFrozen;
-  else if (name == "freeze") code = kMFreeze;
-  else if (name == "dup") code = kMDup;
-  else if (name == "clone") code = kMClone;
-  else if (name == "nil?") code = kMNilP;
-  else if (name == "empty?") code = kMEmptyP;
-  else if (name == "to_sym") code = kMToSym;
-  else if (name == "intern") code = kMIntern;
-  else if (name == "to_i") code = kMToI;
-  else if (name == "ord") code = kMOrd;
-  else if (name == "object_id" || name == "__id__") code = kMObjectId;
-  else if (name == "source") code = kMSource;
-  else if (name == "captures") code = kMCaptures;
-  else if (name == "pre_match") code = kMPreMatch;
-  else if (name == "post_match") code = kMPostMatch;
-  else if (name == "abs") code = kMAbs;
-  else if (name == "positive?") code = kMPositiveP;
-  else if (name == "negative?") code = kMNegativeP;
-  else if (name == "nonzero?") code = kMNonzeroP;
-  else if (name == "to_a" || name == "entries") code = kMToA;
-  else if (name == "valid_encoding?") code = kMValidEncoding;
-  else if (name == "ascii_only?") code = kMAsciiOnly;
-  else if (name == "succ" || name == "next") code = kMSucc;
-  else if (name == "id2name") code = kMId2name;
-  else if (name == "encoding") code = kMEncoding;
-  else if (name == "~") code = kMInvert;
-  else if (name == "zero?") code = kMZeroP;
-  else if (name == "to_f") code = kMToF;
-  else if (name == "infinite?") code = kMInfiniteP;
-  else if (name == "-@") code = kMUminus;
-  else if (name == "nan?") code = kMNanP;
-  else if (name == "truncate") code = kMTruncate;
-  else if (name == "clear") code = kMClear;
-  else if (name == "shift") code = kMShift;
-  else if (name == "keys") code = kMKeys;
-  else if (name == "values") code = kMValues;
-  else if (name == "sort") code = kMSort;
-  else if (name == "tally") code = kMTally;
-  else if (name == "uniq") code = kMUniq;
-  else if (name == "even?") code = kMEvenP;
-  else if (name == "odd?") code = kMOddP;
-  else if (name == "pop") code = kMPop;
-  else if (name == "chr") code = kMChr;
-  else if (name == "min") code = kMMin;
-  else if (name == "minmax") code = kMMinmax;  // Array#minmax with no block: [min, max]
-  else if (name == "flatten") code = kMFlatten;
-  else if (name == "compact") code = kMCompact;
-  else if (name == "chars") code = kMChars;
-  else if (name == "bytes") code = kMBytes;
-  else if (name == "+@") code = kMUplus;
-  else if (name == "count") code = kMCount;
-  else if (name == "current") code = kMCurrent;  // Thread.current
-  else if (name == "stat") code = kMStat;        // GC.stat
-  else if (name == "start") code = kMStart;      // GC.start
-  else if (name == "each_index") code = kMEachIndex;  // without a block: the Array of the indices
-  else if (name == "bit_length") code = kMBitLength;
-  else if (name == "split") code = kMSplit;           // no argument: awk-style, as split(" ")
-  else if (name == "ancestors") code = kMAncestors;   // Module#ancestors (with the modules a class includes)
-  else if (name == "invert") code = kMHashInvert;     // Hash#invert
-  else if (name == "uniq!") code = kMUniqBang;
-  // the parts of a Complex (and Numeric's of an Integer or a Float)
-  else if (name == "real") code = kMReal;
-  else if (name == "imaginary" || name == "imag") code = kMImag;
-  else if (name == "conjugate" || name == "conj") code = kMConj;
-  else if (name == "arg" || name == "angle" || name == "phase") code = kMArg;
-  else if (name == "abs2") code = kMAbs2;
-  else if (name == "rectangular" || name == "rect") code = kMRect;
-  else if (name == "polar") code = kMPolar;
-  else if (name == "real?") code = kMRealP;
-  else if (name == "compare_by_identity") code = kMCompareByIdentity;
-  else if (name == "sum") code = kMSum;               // String#sum (16 bits) and Array#sum of Integers
-  else if (name == "__times_ary") code = kMTimesAry;  // a blockless Integer#times a map, each, ... consumes (OP_SEND0)
-  else if (name == "to_r") code = kMToR;
-  else if (name == "numerator") code = kMNumerator;
-  else if (name == "denominator") code = kMDenominator;
-  else if (name == "singleton_class?") code = kMSingletonClassP;
-  else if (name == "peek") code = kMPeek;       // Enumerator#peek (to_enum's object)
-  else if (name == "rewind") code = kMRewind;   // Enumerator#rewind
-  else if (name == "each") code = kMEach;       // each without a block: the Enumerator (an Array stands for it)
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"__to_int", kMToInt}, {"__svalue", kMSvalue}, {"path", kMPath}, {"hash", kMHash}, {"to_s", kMToS}, {"size", kMSize},
+      {"bytesize", kMBytesize}, {"b", kMBinary}, {"begin", kMRangeBegin}, {"end", kMRangeEnd},
+      {"exclude_end?", kMRangeExclude}, {"max", kMMax}, {"length", kMLength}, {"!", kMNot}, {"inspect", kMInspect},
+      {"first", kMFirst}, {"last", kMLast}, {"reverse", kMReverse}, {"join", kMJoin}, {"message", kMMessage},
+      {"name", kMName}, {"superclass", kMSuperclass}, {"class", kMClass}, {"frozen?", kMFrozen}, {"freeze", kMFreeze},
+      {"dup", kMDup}, {"clone", kMClone}, {"nil?", kMNilP}, {"empty?", kMEmptyP}, {"to_sym", kMToSym}, {"intern", kMIntern},
+      {"to_i", kMToI}, {"ord", kMOrd}, {"object_id", kMObjectId}, {"__id__", kMObjectId}, {"source", kMSource},
+      {"captures", kMCaptures}, {"pre_match", kMPreMatch}, {"post_match", kMPostMatch}, {"abs", kMAbs},
+      {"positive?", kMPositiveP}, {"negative?", kMNegativeP}, {"nonzero?", kMNonzeroP}, {"to_a", kMToA}, {"entries", kMToA},
+      {"valid_encoding?", kMValidEncoding}, {"ascii_only?", kMAsciiOnly}, {"succ", kMSucc}, {"next", kMSucc},
+      {"id2name", kMId2name}, {"encoding", kMEncoding}, {"~", kMInvert}, {"zero?", kMZeroP}, {"to_f", kMToF},
+      {"infinite?", kMInfiniteP}, {"-@", kMUminus}, {"nan?", kMNanP}, {"truncate", kMTruncate}, {"clear", kMClear},
+      {"shift", kMShift}, {"keys", kMKeys}, {"values", kMValues}, {"sort", kMSort}, {"tally", kMTally}, {"uniq", kMUniq},
+      {"even?", kMEvenP}, {"odd?", kMOddP}, {"pop", kMPop}, {"chr", kMChr}, {"min", kMMin},
+      {"minmax", kMMinmax},  // Array#minmax with no block: [min, max]
+      {"flatten", kMFlatten}, {"compact", kMCompact}, {"chars", kMChars}, {"bytes", kMBytes}, {"+@", kMUplus},
+      {"count", kMCount},
+      {"current", kMCurrent},  // Thread.current
+      {"stat", kMStat},  // GC.stat
+      {"start", kMStart},  // GC.start
+      {"each_index", kMEachIndex},  // without a block: the Array of the indices
+      {"bit_length", kMBitLength},
+      {"split", kMSplit},  // no argument: awk-style, as split(" ")
+      {"ancestors", kMAncestors},  // Module#ancestors (with the modules a class includes)
+      {"invert", kMHashInvert},  // Hash#invert
+      {"uniq!", kMUniqBang},
+      // the parts of a Complex (and Numeric's of an Integer or a Float)
+      {"real", kMReal}, {"imaginary", kMImag}, {"imag", kMImag}, {"conjugate", kMConj}, {"conj", kMConj}, {"arg", kMArg},
+      {"angle", kMArg}, {"phase", kMArg}, {"abs2", kMAbs2}, {"rectangular", kMRect}, {"rect", kMRect}, {"polar", kMPolar},
+      {"real?", kMRealP}, {"compare_by_identity", kMCompareByIdentity},
+      {"sum", kMSum},  // String#sum (16 bits) and Array#sum of Integers
+      {"__times_ary", kMTimesAry},  // a blockless Integer#times a map, each, ... consumes (OP_SEND0)
+      {"to_r", kMToR}, {"numerator", kMNumerator}, {"denominator", kMDenominator}, {"singleton_class?", kMSingletonClassP},
+      {"peek", kMPeek},  // Enumerator#peek (to_enum's object)
+      {"rewind", kMRewind},  // Enumerator#rewind
+      {"each", kMEach},  // each without a block: the Enumerator (an Array stands for it)
+  };
+  return name_code(kCodes, name, code);
 }
 
 // The one-argument String (and Array) builtins of a SEND (mrbbc_str_one, by its code): include?, delete_prefix,
 // delete_suffix and their bang forms, partition, rpartition, casecmp, casecmp?, equal? and getbyte. False for any other
 // name.
 bool str1_method(const std::string &name, int &which) {
-  if (name == "include?") which = kStrInclude;
-  else if (name == "delete_prefix") which = kStrDelPrefix;
-  else if (name == "delete_suffix") which = kStrDelSuffix;
-  else if (name == "partition") which = kStrPartition;
-  else if (name == "rpartition") which = kStrRpartition;
-  else if (name == "casecmp") which = kStrCasecmp;
-  else if (name == "casecmp?") which = kStrCasecmpP;
-  else if (name == "equal?") which = kStrEqual;
-  else if (name == "getbyte") which = kStrGetbyte;
-  else if (name == "delete_prefix!") which = kStrDelPrefixBang;
-  else if (name == "delete_suffix!") which = kStrDelSuffixBang;
-  else if (name == "anybits?") which = kStrAnybits;
-  else if (name == "allbits?") which = kStrAllbits;
-  else if (name == "nobits?") which = kStrNobits;
-  else if (name == "force_encoding") which = kStrForceEncoding;
-  else if (name == "encode") which = kStrEncode;
-  else if (name == "encode!") which = kStrEncodeBang;
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"include?", kStrInclude}, {"delete_prefix", kStrDelPrefix}, {"delete_suffix", kStrDelSuffix},
+      {"partition", kStrPartition}, {"rpartition", kStrRpartition}, {"casecmp", kStrCasecmp}, {"casecmp?", kStrCasecmpP},
+      {"equal?", kStrEqual}, {"getbyte", kStrGetbyte}, {"delete_prefix!", kStrDelPrefixBang},
+      {"delete_suffix!", kStrDelSuffixBang}, {"anybits?", kStrAnybits}, {"allbits?", kStrAllbits}, {"nobits?", kStrNobits},
+      {"force_encoding", kStrForceEncoding}, {"encode", kStrEncode}, {"encode!", kStrEncodeBang},
+  };
+  return name_code(kCodes, name, which);
 }
 
 // The chomp-family methods (mrbbc_str_chomp, by its code): chomp, chomp!, chop and chop!. False for any other name.
 bool str_chomp_method(const std::string &name, int &which) {
-  if (name == "chomp") which = kStrChomp;
-  else if (name == "chomp!") which = kStrChompBang;
-  else if (name == "chop") which = kStrChop;
-  else if (name == "chop!") which = kStrChopBang;
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"chomp", kStrChomp}, {"chomp!", kStrChompBang}, {"chop", kStrChop}, {"chop!", kStrChopBang},
+  };
+  return name_code(kCodes, name, which);
 }
 
 // The mutating String builtins of no argument (mrbbc_str_mut, by its code): strip, lstrip, rstrip and the case mappings
 // downcase, upcase, capitalize and swapcase, each with its bang form. False for any other name.
 bool str_mut_method(const std::string &name, int &which) {
-  if (name == "strip") which = kStrStrip;
-  else if (name == "lstrip") which = kStrLstrip;
-  else if (name == "rstrip") which = kStrRstrip;
-  else if (name == "strip!") which = kStrStripBang;
-  else if (name == "lstrip!") which = kStrLstripBang;
-  else if (name == "rstrip!") which = kStrRstripBang;
-  else if (name == "downcase") which = kStrDowncase;
-  else if (name == "upcase") which = kStrUpcase;
-  else if (name == "capitalize") which = kStrCapitalize;
-  else if (name == "swapcase") which = kStrSwapcase;
-  else if (name == "downcase!") which = kStrDowncaseBang;
-  else if (name == "upcase!") which = kStrUpcaseBang;
-  else if (name == "capitalize!") which = kStrCapitalizeBang;
-  else if (name == "swapcase!") which = kStrSwapcaseBang;
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"strip", kStrStrip}, {"lstrip", kStrLstrip}, {"rstrip", kStrRstrip}, {"strip!", kStrStripBang},
+      {"lstrip!", kStrLstripBang}, {"rstrip!", kStrRstripBang}, {"downcase", kStrDowncase}, {"upcase", kStrUpcase},
+      {"capitalize", kStrCapitalize}, {"swapcase", kStrSwapcase}, {"downcase!", kStrDowncaseBang},
+      {"upcase!", kStrUpcaseBang}, {"capitalize!", kStrCapitalizeBang}, {"swapcase!", kStrSwapcaseBang},
+  };
+  return name_code(kCodes, name, which);
 }
 
 // The metaprogramming declarations of a self call in the main program or a class body (mrbbc_metadef, by its code):
 // alias_method (exactly two arguments), module_function (any number) and private_class_method (at least one). False for
 // any other name.
 bool metadef_method(const std::string &name, int &which) {
-  if (name == "alias_method") which = kMetaAlias;
-  else if (name == "module_function") which = kMetaModuleFunc;
-  else if (name == "private_class_method") which = kMetaPrivateClass;
-  else if (name == "remove_method") which = kMetaRemove;
-  else if (name == "undef_method") which = kMetaUndef;
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"alias_method", kMetaAlias}, {"module_function", kMetaModuleFunc}, {"private_class_method", kMetaPrivateClass},
+      {"remove_method", kMetaRemove}, {"undef_method", kMetaUndef},
+  };
+  return name_code(kCodes, name, which);
 }
 
 // The Module methods of a class or module value and of a singleton class value (mrbbc_mod_op, by its code) that a call with an
@@ -3728,17 +3656,12 @@ constexpr int kMoSingletonP = 0, kMoAttrReader = 1, kMoAttrWriter = 2, kMoAttrAc
               kMoUndef = 6, kMoPrivate = 7, kMoPublic = 8, kMoProtected = 9;
 bool mod_op_method(const std::string &name, unsigned n, int &op) {
   if (n == 15) return false;
-  if (name == "singleton_class?") op = kMoSingletonP;
-  else if (name == "attr_reader") op = kMoAttrReader;
-  else if (name == "attr_writer") op = kMoAttrWriter;
-  else if (name == "attr_accessor") op = kMoAttrAccessor;
-  else if (name == "alias_method") op = kMoAlias;
-  else if (name == "remove_method") op = kMoRemove;
-  else if (name == "undef_method") op = kMoUndef;
-  else if (name == "private") op = kMoPrivate;
-  else if (name == "public") op = kMoPublic;
-  else if (name == "protected") op = kMoProtected;
-  else return false;
+  static const NameCode kCodes[] = {
+      {"singleton_class?", kMoSingletonP}, {"attr_reader", kMoAttrReader}, {"attr_writer", kMoAttrWriter},
+      {"attr_accessor", kMoAttrAccessor}, {"alias_method", kMoAlias}, {"remove_method", kMoRemove},
+      {"undef_method", kMoUndef}, {"private", kMoPrivate}, {"public", kMoPublic}, {"protected", kMoProtected},
+  };
+  if (!name_code(kCodes, name, op)) return false;
   if (op == kMoSingletonP) return n == 0;
   if (op == kMoAlias) return n == 2;
   return n >= 1;
@@ -3746,52 +3669,47 @@ bool mod_op_method(const std::string &name, unsigned n, int &op) {
 
 // byteslice, index, rindex and find_index (mrbbc_str_idx, by its code), one or two arguments. False for any other name.
 bool str_idx_method(const std::string &name, int &which) {
-  if (name == "byteslice") which = kStrByteslice;
-  else if (name == "index") which = kStrIndex;
-  else if (name == "rindex") which = kStrRindex;
-  else if (name == "find_index") which = kStrFindIndex;
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"byteslice", kStrByteslice}, {"index", kStrIndex}, {"rindex", kStrRindex}, {"find_index", kStrFindIndex},
+  };
+  return name_code(kCodes, name, which);
 }
 
 // center, ljust and rjust (mrbbc_str_justify, by its code), one or two arguments. False for any other name.
 bool str_just_method(const std::string &name, int &which) {
-  if (name == "center") which = kStrCenter;
-  else if (name == "ljust") which = kStrLjust;
-  else if (name == "rjust") which = kStrRjust;
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"center", kStrCenter}, {"ljust", kStrLjust}, {"rjust", kStrRjust},
+  };
+  return name_code(kCodes, name, which);
 }
 
 // The one-argument reflection builtins of a class or module (mrbbc_mod_query, by its code): method_defined? and
 // const_defined? (one or two arguments for the latter). False for any other name.
 bool mod_query_method(const std::string &name, int &which) {
-  if (name == "method_defined?") which = kModMethodDefined;
-  else if (name == "const_defined?") which = kModConstDefined;
-  else if (name == "private_method_defined?") which = kModPrivateMethodDefined;
-  else if (name == "protected_method_defined?") which = kModProtectedMethodDefined;
-  else if (name == "public_method_defined?") which = kModPublicMethodDefined;
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"method_defined?", kModMethodDefined}, {"const_defined?", kModConstDefined},
+      {"private_method_defined?", kModPrivateMethodDefined}, {"protected_method_defined?", kModProtectedMethodDefined},
+      {"public_method_defined?", kModPublicMethodDefined},
+  };
+  return name_code(kCodes, name, which);
 }
 
 // The reflection method of a SEND with one argument (is_a?, kind_of?, respond_to?, instance_of?); false for any other name.
 bool reflection_method(const std::string &name, int &which) {
-  if (name == "is_a?" || name == "kind_of?") which = kRIsA;
-  else if (name == "respond_to?") which = kRRespondTo;
-  else if (name == "instance_of?") which = kRInstanceOf;
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"is_a?", kRIsA}, {"kind_of?", kRIsA}, {"respond_to?", kRRespondTo}, {"instance_of?", kRInstanceOf},
+  };
+  return name_code(kCodes, name, which);
 }
 
 // The method of a SEND with one argument that mrbbc_regex_send runs (=~, ===, match? and match); false for any other name.
 bool regex_method(const std::string &name, int &which) {
-  if (name == "=~") which = kRxMatchOp;
-  else if (name == "===" || name == "__case_eqq") which = kRxEqq;  // mruby's case/when tests with __case_eqq
-  else if (name == "match?") which = kRxMatchP;
-  else if (name == "match") which = kRxMatch;
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"=~", kRxMatchOp}, {"===", kRxEqq},
+      {"__case_eqq", kRxEqq},  // mruby's case/when tests with __case_eqq
+      {"match?", kRxMatchP}, {"match", kRxMatch},
+  };
+  return name_code(kCodes, name, which);
 }
 
 
@@ -3821,25 +3739,12 @@ bool acc_method(const std::string &name, int &code, unsigned &lo, unsigned &hi) 
 
 // The operator of a SEND with one argument (`a.+(b)`, which is the same as the opcode ADD when a is an integer).
 bool binary_method(const std::string &name, int &op) {
-  if (name == "+") op = kOpAdd;
-  else if (name == "-") op = kOpSub;
-  else if (name == "*") op = kOpMul;
-  else if (name == "/") op = kOpDiv;
-  else if (name == "==") op = kOpEq;
-  else if (name == "!=") op = kOpNeq;
-  else if (name == "<") op = kOpLt;
-  else if (name == "<=") op = kOpLe;
-  else if (name == ">") op = kOpGt;
-  else if (name == ">=") op = kOpGe;
-  else if (name == "**") op = kOpPow;
-  else if (name == "%") op = kOpMod;
-  else if (name == "&") op = kOpAnd;
-  else if (name == "|") op = kOpOr;
-  else if (name == "^") op = kOpXor;
-  else if (name == "<=>") op = kOpCmp;
-  else if (name == ">>") op = kOpShr;
-  else return false;
-  return true;
+  static const NameCode kCodes[] = {
+      {"+", kOpAdd}, {"-", kOpSub}, {"*", kOpMul}, {"/", kOpDiv}, {"==", kOpEq}, {"!=", kOpNeq}, {"<", kOpLt}, {"<=", kOpLe},
+      {">", kOpGt}, {">=", kOpGe}, {"**", kOpPow}, {"%", kOpMod}, {"&", kOpAnd}, {"|", kOpOr}, {"^", kOpXor}, {"<=>", kOpCmp},
+      {">>", kOpShr},
+  };
+  return name_code(kCodes, name, op);
 }
 
 // Time's methods that the runtime answers by name (mrbbc_time_send), with n arguments and k keyword pairs: the class methods
@@ -10388,25 +10293,52 @@ void guard_rows_data(Shared &sh) {
   add_data(sh, "mrbbc_garms", sh.guard_rows);
 }
 
-// SEND_ROWS: the builtins lower_send runs as one runtime call on the call's own registers. A row is the names (separated by
-// spaces), the block (0: none, 1: one, 2: either), the argument counts it takes (lo..hi), the runtime's entry, its arguments
-// (emit_send_row), the code a 'c' argument passes, and what follows the call: 'u' the unwind check (the entry may run the
-// program), 'b' the block's site. No row takes keywords. lower_send's chain tries the rows after new, include and the
+// SEND_CALL: a builtin lower_send runs as one runtime call on the registers of the call: the runtime's entry, its arguments
+// (emit_send_call), the code a 'c' argument passes, what follows the call ('u': the unwind check, where the entry may run
+// the program; 'b': the block's site; 'B': the block's site when the call has one; 'U': that, else the unwind check), and
+// the prefix of the frame slots an argument vector or a nil block takes.
+struct SendCall {
+  const char *fn, *args;
+  int code;
+  char after;
+  const char *slot = "";
+};
+// The call a SendCall is written for: R[a] is the receiver and the result, n and k the argument and keyword counts.
+struct SendSite {
+  const std::string &name, &pc;
+  unsigned a, n, k, blk_reg;
+  bool has_blk;
+  std::size_t next_pc;
+};
+// SEND_ROWS: the builtins that are a SendCall for a name (or names, separated by spaces), a block (0: none, 1: one, 2: either)
+// and a range of argument counts (lo..hi), without keywords. lower_send's chain tries the rows after new, include and the
 // zero-argument builtins and before every other arm, so a row must not have the name, block and count of an arm that is to win.
 struct SendRow {
   const char *names;
   char blk;
   unsigned char lo, hi;
-  const char *fn, *args;
-  int code;
-  char after;
+  SendCall call;
 };
 const SendRow kSendRows[] = {
     {"method", 0, 1, 1, "mrbbc_method_new", "rr1", 0, ' '},
+    // Method#owner, receiver and to_proc
+    {"owner", 0, 0, 0, "mrbbc_method_query", "rrc", 1, ' '},
+    {"receiver", 0, 0, 0, "mrbbc_method_query", "rrc", 2, ' '},
+    {"to_proc", 0, 0, 0, "mrbbc_method_query", "rrc", 3, ' '},
+    // [] of no argument or of three or more: no Array, Hash or String builtin takes these, a Proc or a Method does
+    {"[]", 0, 0, 0, "mrbbc_aref_any", "rvC", 0, 'u', "a"},
+    {"[]", 0, 3, 14, "mrbbc_aref_any", "rvC", 0, 'u', "a"},
     {"instance_method", 0, 1, 1, "mrbbc_instance_method", "rr1c", 0, ' '},
     {"public_instance_method", 0, 1, 1, "mrbbc_instance_method", "rr1c", 1, ' '},
     // (a block is ignored, as mruby's does; the elements' to_s may run the program)
     {"join", 2, 1, 1, "mrbbc_join", "rr1", 0, 'u'},
+    // start_with? and end_with? of any number of prefixes (each must be a String), or of a splat's Array of them
+    {"start_with?", 0, 15, 15, "mrbbc_str_any_splat", "rr1c", 0, ' '},
+    {"end_with?", 0, 15, 15, "mrbbc_str_any_splat", "rr1c", 1, ' '},
+    {"start_with?", 0, 0, 14, "mrbbc_str_any", "rvNc", 0, ' ', "str"},
+    {"end_with?", 0, 0, 14, "mrbbc_str_any", "rvNc", 1, ' ', "str"},
+    {"squeeze", 0, 0, 14, "mrbbc_str_squeeze", "rvNc", 0, ' ', "sqz"},
+    {"squeeze!", 0, 0, 14, "mrbbc_str_squeeze", "rvNc", 1, ' ', "sqz"},
     {"codepoints", 0, 0, 0, "mrbbc_str_codepoints", "rr", 0, ' '},
     {"grapheme_clusters", 0, 0, 0, "mrbbc_str_grapheme_clusters", "rr", 0, ' '},
     {"scrub", 0, 0, 1, "mrbbc_str_scrub", "rron", 0, ' '},
@@ -10491,6 +10423,9 @@ const SendRow kSendRows[] = {
     {"pack", 0, 1, 1, "mrbbc_pack", "rr1", 0, ' '},
     {"unpack", 0, 1, 1, "mrbbc_unpack", "rr1", 0, ' '},
     {"unpack1", 0, 1, 1, "mrbbc_unpack1", "rr1", 0, ' '},
+    // call (and .()) of a block or lambda value, a splat of arguments too; a program's own call is dispatched before
+    {"call", 1, 0, 15, "mrbbc_blk_call_blk", "rvCb", 0, 'b', "b"},
+    {"call", 0, 0, 15, "mrbbc_blk_call", "rvC", 0, ' ', "b"},
     {"any?", 0, 0, 0, "mrbbc_any", "rr", 0, ' '},
     {"delete", 1, 1, 1, "mrbbc_hash_delete_blk", "rr1b", 0, 'u'},
     {"rindex", 1, 0, 0, "mrbbc_ary_rindex_blk", "rrb", 0, 'b'},
@@ -10499,7 +10434,16 @@ const SendRow kSendRows[] = {
     {"sort_by", 1, 0, 0, "mrbbc_ary_sort_by_blk", "rrb", 0, 'u'},
     // new with a block and no argument: the class is told at run time
     {"new", 1, 0, 0, "mrbbc_new_blk", "rrb", 0, 'b'},
+    // (a Fiber's switch runs the program on another stack and comes back: no pending return or break crosses it)
+    {"resume", 0, 0, 14, "mrbbc_fiber_resume", "rvC", 0, ' ', "f"},
+    {"transfer", 0, 0, 14, "mrbbc_fiber_transfer", "rvC", 0, ' ', "f"},
+    {"yield", 0, 0, 14, "mrbbc_fiber_yield", "rvC", 0, ' ', "f"},
     {"alive?", 0, 0, 0, "mrbbc_fiber_alive", "rr", 0, ' '},
+    // File.open: without a block no program code runs (the IO is the value, or the runtime raises)
+    {"open", 2, 1, 3, "mrbbc_file_open", "rr1nB", 0, 'B', "fo"},
+    {"trap", 2, 1, 2, "mrbbc_signal_send", "rvCBs", 0, 'B', "sig"},
+    {"list", 0, 0, 0, "mrbbc_signal_send", "rvCBs", 0, ' ', "sig"},
+    {"signame", 0, 1, 1, "mrbbc_signal_send", "rvCBs", 0, ' ', "sig"},
     // the instance variable named by the first argument (a get and a defined? pass it twice, a set its value)
     {"instance_variable_get", 0, 1, 1, "mrbbc_ivar_dyn", "rr11c", kIvarGet, ' '},
     {"instance_variable_set", 0, 2, 2, "mrbbc_ivar_dyn", "rr12c", kIvarSet, ' '},
@@ -10520,27 +10464,42 @@ const SendRow *send_row(const std::string &name, unsigned n, bool has_blk) {
   return nullptr;
 }
 
-// The call of a row. Its arguments, in order: r the receiver's register R[a] (the result's too), 1 to 3 the argument's
-// R[a+i], o the first argument or R[a] when the call has none (not read then), b the block, n the argument count, s the
-// method's name, c the row's code.
-void emit_send_row(Ctx &c, Shared &sh, const SendRow &r, const std::string &name, unsigned a, unsigned n, unsigned blk_reg,
-                   std::size_t next_pc) {
-  std::string call = "(eval (call void &\"" + std::string(r.fn) + "\"";
-  for (const char *p = r.args; *p != '\0'; ++p) {
-    call += ' ';
-    switch (*p) {
-      case 'r': call += c.reg(a); break;
-      case 'o': call += c.reg(n != 0 ? a + 1 : a); break;
-      case 'b': call += c.reg(blk_reg); break;
-      case 'n': call += "(const long " + num(n) + ")"; break;
-      case 's': call += "@\"" + symbol_data(sh, name) + "\""; break;
-      case 'c': call += "(const int " + num(r.code) + ")"; break;
-      default: call += c.reg(a + static_cast<unsigned>(*p - '0')); break;
+// The arguments of a SendCall, in order: r the receiver's register R[a] (the result's too), 1 to 3 the argument's R[a+i],
+// o the first argument and p the second, or R[a] when the call has none (not read then), b the block, B the block or nil,
+// n the argument count and N one more (the receiver's too), s the method's name, c the code, v the argument vector (the
+// receiver first; V with the keywords), C its count and K its keyword flag.
+void emit_send_call(Ctx &c, Shared &sh, const SendSite &s, const SendCall &call) {
+  const std::string args = call.args, slot = call.slot;
+  CallArgs ca;
+  if (args.find_first_of("vV") != std::string::npos) {
+    ca = emit_call_args(c, slot + "argv" + s.pc, c.reg(s.a), s.a, s.n, args.find('V') != std::string::npos ? s.k : 0);
+  }
+  std::string blk;
+  if (args.find('B') != std::string::npos) blk = s.has_blk ? c.reg(s.blk_reg) : nil_block(c, slot + "nil" + s.pc);
+  std::string text = "(eval (call void &\"" + std::string(call.fn) + "\"";
+  for (const char ch : args) {
+    text += ' ';
+    switch (ch) {
+      case 'r': text += c.reg(s.a); break;
+      case 'o': text += c.reg(s.n != 0 ? s.a + 1 : s.a); break;
+      case 'p': text += c.reg(s.n == 2 ? s.a + 2 : s.a); break;
+      case 'b': text += c.reg(s.blk_reg); break;
+      case 'B': text += blk; break;
+      case 'n': text += "(const long " + num(s.n) + ")"; break;
+      case 'N': text += "(const long " + num(s.n + 1) + ")"; break;
+      case 's': text += "@\"" + symbol_data(sh, s.name) + "\""; break;
+      case 'c': text += "(const int " + num(call.code) + ")"; break;
+      case 'v':
+      case 'V': text += ca.argv; break;
+      case 'C': text += ca.argc; break;
+      case 'K': text += ca.kw; break;
+      default: text += c.reg(s.a + static_cast<unsigned>(ch - '0')); break;
     }
   }
-  c.line(call + "))");
-  if (r.after == 'b') emit_block_site(c, c.reg(a), next_pc);
-  else if (r.after == 'u') emit_unwind_check(c);
+  c.line(text + "))");
+  const bool site = call.after == 'b' || ((call.after == 'B' || call.after == 'U') && s.has_blk);
+  if (site) emit_block_site(c, c.reg(s.a), s.next_pc);
+  else if (call.after == 'u' || call.after == 'U') emit_unwind_check(c);
 }
 
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
@@ -10998,10 +10957,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool reflect = !has_blk && n == 1 && k == 0 && reflection_method(name, which);
   // the one-argument String (and Array) builtins (mrbbc_str_one)
   const bool str1 = !has_blk && n == 1 && k == 0 && str1_method(name, which);
-  // start_with? and end_with? take any number of prefix arguments (none: false), passed as an argument vector
-  const bool str_any = !has_blk && k == 0 && (name == "start_with?" || name == "end_with?");
-  // squeeze and squeeze! of any number of character sets (mrbbc_str_squeeze)
-  const bool str_squeeze = !has_blk && k == 0 && n != 15 && (name == "squeeze" || name == "squeeze!");
   // chomp and chomp! take zero or one argument, chop and chop! none (mrbbc_str_chomp, by its code)
   const bool str_chomp = !has_blk && k == 0 && str_chomp_method(name, which) &&
                          (which == kStrChomp || which == kStrChompBang ? n <= 1 : n == 0);
@@ -11064,13 +11019,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (without a block too: an Enumerator's with_index(offset) / with_object(obj) is another Enumerator, mrbbc_with_index's nil block)
   const bool with_index_enum = k == 0 && n <= 1 && name == "with_index" && wi_kind < 0 && (has_blk || !dispatch);
   const bool with_object = k == 0 && n == 1 && name == "with_object" && (has_blk || !dispatch);
-  // Fiber#resume(args), Fiber#transfer(args), Fiber.yield(args) and Fiber#alive? (mrbbc_fiber_resume, mrbbc_fiber_transfer,
-  // mrbbc_fiber_yield, mrbbc_fiber_alive): the runtime raises NoMethodError for another receiver. Fiber is a builtin
-  // constant, so Fiber.yield is not a send on an unknown constant (unknown_const_recv). Fiber.current is the zero-argument
-  // builtin current (kMCurrent, as Thread.current).
-  const bool fiber_resume = !has_blk && k == 0 && n <= 14 && name == "resume";
-  const bool fiber_transfer = !has_blk && k == 0 && n <= 14 && name == "transfer";
-  const bool fiber_yield = !has_blk && k == 0 && n <= 14 && name == "yield";
   // WeakRef#__getobj__ and WeakRef#weakref_alive? (mrbbc_weakref_getobj, mrbbc_weakref_alive_p): the runtime raises NoMethodError
   // for another receiver. A program that defines the name itself keeps its own method (sh.defined).
   const bool weakref_getobj = !has_blk && k == 0 && n == 0 && name == "__getobj__" && sh.defined.count(name) == 0;
@@ -11093,10 +11041,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // for the limit
   const bool enum_pairs = !has_blk && n == 0 && k == 0 &&
       (name == "each_with_index" || (name == "with_index" && sh.char_index_sites.count({&c.irep, in.pc}) != 0));
-  // call (and .()) with positional arguments, or a splat of them (`callable.call(*values)`, n 15: emit_call_args spreads the
-  // Array), on a block or lambda value: mrbbc_blk_call yields it (a program's own call is dispatched)
-  // (when the program defines call too, this runs in the branch for a receiver none of its classes answers: a block value)
-  const bool blk_call = k == 0 && name == "call" && n <= 15;
   // Hash#fetch(key, default)
   const bool fetch_dflt = !has_blk && n == 2 && k == 0 && name == "fetch";
   // String#to_i(base), count(obj), Array#take(n), Array#delete_at(index) and replace(other), any?(pattern), none?(pattern),
@@ -11220,8 +11164,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // the child process calls (mrbbc_process_send): a Process::Status's queries on any receiver (a NoMethodError at run time
   // for another one), and on the constant Process (host_const_name) pid, last_status, wait, waitpid, wait2 and spawn, on
   // Open3 capture2, capture2e and capture3 (keywords are their options)
-  const bool signal_send = k == 0 && ((name == "trap" && (n == 1 || n == 2)) ||
-                                      (!has_blk && ((name == "list" && n == 0) || (name == "signame" && n == 1))));
   const bool proc_send = !has_blk && mode == SendMode::kDirect &&
       ((n == 0 && k == 0 &&
         (name == "success?" || name == "exitstatus" || name == "exited?" || name == "signaled?" || name == "termsig" ||
@@ -11239,10 +11181,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // fallback of a program's eql? for a receiver of no program eql?
   const bool eql_one = !has_blk && n == 1 && k == 0 && name == "eql?";
   const bool remove_const = !has_blk && n == 1 && k == 0 && name == "remove_const";
-  // File.open of one to three arguments (mrbbc_file_open): a reading block gets an IO of the file's content, a writing one
-  // (a "w" or "a" mode, or open(2) flags) an IO of the open file; without a block the IO is the value
-  const bool file_open = k == 0 && n >= 1 && n <= 3 && name == "open";
-  // Method#owner, receiver and to_proc (mrbbc_method_query)
   // Method#unbind, UnboundMethod#bind and bind_call (mrbbc_method_unbind, mrbbc_method_bind, mrbbc_method_bind_call),
   // when the program defines none of them
   const bool unbind_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "unbind";
@@ -11251,10 +11189,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // Klass.allocate: an instance of the class with no initialize run (mrbbc_alloc, as new makes one), when the program
   // defines no allocate
   const bool allocate_call = !dispatch && !has_blk && n == 0 && k == 0 && name == "allocate";
-  // [] of no argument or of three or more: no Array, Hash or String builtin takes these, a Proc or a Method does (mrbbc_aref_any)
-  const bool aref_any = !has_blk && k == 0 && name == "[]" && (n == 0 || (n >= 3 && n <= 14));
-  const int method_query = (!has_blk && n == 0 && k == 0)
-      ? (name == "owner" ? 1 : name == "receiver" ? 2 : name == "to_proc" ? 3 : -1) : -1;
   // Proc#arity, parameters and lambda?, and Method#arity and parameters (mrbbc_proc_query, from the program's parameter
   // lists: param_shapes_data)
   // Removing proc-ext also removes mruby-method. A program-defined parameters reader then needs no shape tables.
@@ -11284,11 +11218,11 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     return;
   }
   if (!dispatch && row == nullptr && !is_new && !zero && !binary && !append && !push && !reflect && !reflect2 && !regex &&
-      !pattern_str && !acc_fn && !host && !file_open && !round_half &&
-      !remove_const && !str1 && !str_any && !str_squeeze && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !encode_kw && !mod_query && !tap &&
-      !eval_blk_dyn && !inst_exec_dyn && !each_with_index && !dir_foreach && !dir_glob_blk && !dir_glob_base && !each_line && !array_new_blk && !enum_pairs && !blk_call && !fetch_dflt && !autoload_noop && !merge_kw && !eql_one &&
-      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && method_query < 0 && proc_query < 0 && !aref_any && send_more < 0 &&
-      !fiber_resume && !fiber_transfer && !fiber_yield && !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !signal_send && !pathname_send)
+      !pattern_str && !acc_fn && !host && !round_half &&
+      !remove_const && !str1 && !str_chomp && !str_mut && !str_case_opt && !str_idx && !str_just && !encode_kw && !mod_query && !tap &&
+      !eval_blk_dyn && !inst_exec_dyn && !each_with_index && !dir_foreach && !dir_glob_blk && !dir_glob_base && !each_line && !array_new_blk && !enum_pairs && !fetch_dflt && !autoload_noop && !merge_kw && !eql_one &&
+      send1_more < 0 && blk_misc < 0 && core_more < 0 && core_extra < 0 && random_fn < 0 && !merge_bang_kw && !unbind_call && !bind_call1 && !bind_call_n && !allocate_call && proc_query < 0 && send_more < 0 &&
+      !weakref_getobj && !weakref_alive && !include_call && wi_kind < 0 && !with_index_enum && !with_object && !time_send && !stat_send && !proc_send && !uri && !set_send && !pathname_send)
   {
     if (sh.unknown_const_recv == in.pc && !g_module_mode) {
       // the receiver's GETCONST raised NameError already, unless the runtime has the constant: then it refuses at run time
@@ -11316,7 +11250,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const bool splat_more = send_more == kXDig || send_more == kXExcept || send_more == kXSlice || send_more == kXValuesAt ||
                           send_more == kXConcat || send_more == kXInsert || send_more == kXProduct;
   // (the child process calls take a splat's elements as their arguments, its keyword hash as their options)
-  if (!dispatch && n == 15 && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send && !str_any && !blk_call &&
+  if (!dispatch && n == 15 && row == nullptr && send_more != kXUnshiftSplat && !splat_more && !is_new && !include_call && !proc_send &&
       core_more < 0 && !bind_call_n && !(core_extra == kCxRegexpUnion && n == 15) &&
       !(mode == SendMode::kSelf && (name == "puts" || name == "print" || name == "warn")))
     refuse("with a splat of arguments is not lowered yet");
@@ -11325,6 +11259,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   const std::string pc = std::to_string(in.pc) + sfx;
   // the block of the call is after the arguments and the keyword pairs
   const unsigned blk_reg = block_reg(a, n, k);
+  const SendSite site{name, pc, a, n, k, blk_reg, has_blk, in.pc + in.len};
   const int direct_m = dispatch && mode == SendMode::kSelf ? direct_self_target(sh, c, name, n, k, has_blk)
                        : (dispatch && mode == SendMode::kDirect && !has_blk && c.recv_pc == in.pc) ? c.recv_m : -1;
   // CALL_INLINE: a straight-line callee is lowered as its body (no lookup, no call, no frame of its own)
@@ -11461,9 +11396,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       emit_new(c, sh, a, n, k, pc, has_blk ? c.reg(block_reg(a, n, k)) : "");
     }
   } else if (include_call) {
-    const CallArgs ca = emit_call_args(c, "incargv" + pc, c.reg(a), a, n, 0);
-    c.line("(eval (call void &\"mrbbc_include\" " + c.reg(a) + " " + c.reg(a) + " " + ca.argv + " " + ca.argc + " (const int " +
-           num(name == "include" ? 0 : 1) + ")))");
+    emit_send_call(c, sh, site, {"mrbbc_include", "rrvCc", name == "include" ? 0 : 1, ' ', "inc"});
   } else if (zero) {
     // Array#size and length inline (emit_ary_size); with a program's method of the name (dispatch), this is the branch
     // its lookup did not find one in, so the receiver's is the builtin
@@ -11476,7 +11409,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     if (!done.empty()) c.line("(label " + done + ")");
     if (code == kMJoin) emit_unwind_check(c);
   } else if (row != nullptr) {
-    emit_send_row(c, sh, *row, name, a, n, blk_reg, in.pc + in.len);
+    emit_send_call(c, sh, site, row->call);
   } else if (unbind_call) {
     c.line("(eval (call void &\"mrbbc_method_unbind\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (bind_call1) {
@@ -11496,12 +11429,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.add_slot(obj, kV());
     c.line("(eval (call void &\"mrbbc_alloc\" $\"" + obj + "\" " + c.reg(a) + "))");
     c.line("(copy " + vsize() + " " + c.reg(a) + " $\"" + obj + "\")");
-  } else if (aref_any) {
-    const CallArgs ca = emit_call_args(c, "aargv" + pc, c.reg(a), a, n, 0);
-    c.line("(eval (call void &\"mrbbc_aref_any\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
-    emit_unwind_check(c);
-  } else if (method_query >= 0) {
-    c.line("(eval (call void &\"mrbbc_method_query\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(method_query) + ")))");
   } else if (proc_query >= 0) {
     sh.param_shapes = true;
     c.line("(eval (call void &\"mrbbc_proc_query\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(proc_query) +
@@ -11542,48 +11469,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_call_checked(c, "mrbbc_respond_to", c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) +
            " (const long 2)");
   } else if (str1) {
-    // a one-argument String (or Array) builtin of R[a] with R[a+1] (mrbbc_str_one); no program code runs in these
-    c.line("(eval (call void &\"mrbbc_str_one\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
-           num(which) + ")))");
-  } else if (str_any && n == 15) {
-    // start_with?(*prefixes) and end_with?(*suffixes): the splat's Array R[a+1] holds the prefixes (mrbbc_str_any_splat)
-    c.line("(eval (call void &\"mrbbc_str_any_splat\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
-           num(name == "start_with?" ? 0 : 1) + ")))");
-  } else if (str_squeeze) {
-    // squeeze and squeeze! of R[a] with the sets R[a+1..a+n], in a vector of their own, self first (as start_with?'s)
-    const CallArgs ca = emit_call_args(c, "sqzargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
-    c.line("(eval (call void &\"mrbbc_str_squeeze\" " + c.reg(a) + " " + ca.argv + " (const long " + num(n + 1) +
-           ") (const int " + num(name == "squeeze!" ? 1 : 0) + ")))");
-  } else if (str_any) {
-    // start_with? and end_with? of R[a] with any number of prefixes: the arguments go in a vector of their own, self
-    // first (as a call's does); the count is the vector's (self and the prefixes). Each prefix must be a String (a
-    // TypeError for any other, in order, as mruby converts them).
-    const CallArgs ca = emit_call_args(c, "strargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
-    c.line("(eval (call void &\"mrbbc_str_any\" " + c.reg(a) + " " + ca.argv + " (const long " + num(n + 1) +
-           ") (const int " + num(name == "start_with?" ? 0 : 1) + ")))");
+    emit_send_call(c, sh, site, {"mrbbc_str_one", "rr1c", which, ' '});
   } else if (str_chomp) {
-    // chomp, chomp!, chop and chop! of R[a] (the argument, when given, is R[a+1]; R[a] stands in without one, as round's
-    // digits do). No program code runs in these.
-    c.line("(eval (call void &\"mrbbc_str_chomp\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(n ? a + 1 : a) +
-           " (const long " + num(n) + ") (const int " + num(which) + ")))");
+    emit_send_call(c, sh, site, {"mrbbc_str_chomp", "rronc", which, ' '});
   } else if (str_mut) {
-    // strip, lstrip, rstrip and the case mappings of R[a], and their bang forms, which mutate the receiver in place
-    c.line("(eval (call void &\"mrbbc_str_mut\" " + c.reg(a) + " " + c.reg(a) + " (const int " + num(which) + ")))");
+    emit_send_call(c, sh, site, {"mrbbc_str_mut", "rrc", which, ' '});
   } else if (str_case_opt) {
-    // a case mapping of R[a] with its options R[a+1..a+n] (a vector, the receiver first, as start_with?'s)
-    const CallArgs ca = emit_call_args(c, "caseargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
-    c.line("(eval (call void &\"mrbbc_str_case_opts\" " + c.reg(a) + " " + ca.argv + " (const long " + num(n + 1) +
-           ") (const int " + num(which) + ")))");
+    emit_send_call(c, sh, site, {"mrbbc_str_case_opts", "rvNc", which, ' ', "case"});
   } else if (str_idx) {
-    // byteslice, index and rindex of R[a] (one or two arguments; the second is R[a] itself when absent, as round's is)
-    c.line("(eval (call void &\"mrbbc_str_idx\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
-           num(n) + ") " + c.reg(n == 2 ? a + 2 : a) + " (const int " + num(which) + ")))");
-    emit_unwind_check(c);
+    emit_send_call(c, sh, site, {"mrbbc_str_idx", "rr1npc", which, 'u'});
   } else if (str_just) {
-    // center, ljust and rjust of R[a] with the width R[a+1] and the pad R[a+2] (R[a] stands in when absent, as byteslice's does)
-    c.line("(eval (call void &\"mrbbc_str_justify\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
-           num(n) + ") " + c.reg(n == 2 ? a + 2 : a) + " (const int " + num(which) + ")))");
-    emit_unwind_check(c);
+    emit_send_call(c, sh, site, {"mrbbc_str_justify", "rr1npc", which, 'u'});
   } else if (merge_kw && k == 15) {
     // merge(**h): R[a+1] is already the keyword Hash (built by HASH and HASHCAT), so it is the other Hash
     c.line("(eval (call void &\"mrbbc_hash_merge\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
@@ -11638,26 +11534,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     emit_unwind_check(c);
   } else if (mod_query) {
-    // method_defined? and const_defined? of the class or module R[a], with the name R[a+1] (and the inherit flag R[a+2]
-    // for const_defined? with two arguments; R[a] itself stands in without one, as round's digits do)
-    c.line("(eval (call void &\"mrbbc_mod_query\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
-           num(n) + ") " + c.reg(n == 2 ? a + 2 : a) + " (const int " + num(which) + ")))");
+    emit_send_call(c, sh, site, {"mrbbc_mod_query", "rr1npc", which, ' '});
   } else if (tap) {
     // tap yields R[a] to its block and gives R[a] (without a block it is LocalJumpError, as a yield without one is)
-    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "tapnil" + pc);
-    c.line("(eval (call void &\"mrbbc_tap\" " + c.reg(a) + " " + c.reg(a) + " " + blk + "))");
-    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    emit_send_call(c, sh, site, {"mrbbc_tap", "rrB", 0, 'B', "tap"});
   } else if (eval_blk_dyn) {
-    const CallArgs ca = emit_call_args(c, "evargv" + pc, c.reg(a), a, n, 0);
-    const int ek = name == "class_exec" || name == "module_exec" ? kEvalClassExec : kEvalClass;
-    c.line("(eval (call void &\"mrbbc_eval_blk_val\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
-           c.reg(block_reg(a, n, 0)) + " (const int " + num(ek) + ") @\"" + symbol_data(sh, name) + "\"))");
-    emit_block_site(c, c.reg(a), in.pc + in.len);
+    emit_send_call(c, sh, site, {"mrbbc_eval_blk_val", "rvCbcs", name == "class_exec" || name == "module_exec" ? kEvalClassExec : kEvalClass, 'b', "ev"});
   } else if (inst_exec_dyn) {
-    const CallArgs ca = emit_call_args(c, "ieargv" + pc, c.reg(a), a, n, 0);
-    c.line("(eval (call void &\"mrbbc_instance_exec\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
-           c.reg(block_reg(a, n, 0)) + "))");
-    emit_block_site(c, c.reg(a), in.pc + in.len);
+    emit_send_call(c, sh, site, {"mrbbc_instance_exec", "rvCb", 0, 'b', "ie"});
   } else if (regex) {
     // =~, ===, match? and match of R[a] with R[a+1] (mrbbc_regex_send). === of a program object runs its ==, so the unwind
     // check follows it, as the reflection's does.
@@ -11680,10 +11564,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            num(rx_which) + ")");
     if (!done.empty()) c.line("(label " + done + ")");
   } else if (acc_fn) {
-    // the Hash or Array accessor of R[a] with R[a+1..R[a+n] (mrbbc_acc_fn): fetch, delete and the two-argument [];
     // No program code runs in these, so no unwind check
-    c.line("(eval (call void &\"mrbbc_acc_fn\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) +
-           " (const long " + num(n) + ") (const int " + num(acc_which) + ")))");
+    emit_send_call(c, sh, site, {"mrbbc_acc_fn", "rr1nc", acc_which, ' '});
   } else if (pattern_str) {
     // the receiver is a String: the replacement and the pattern are R[a+2] and R[a+1]; no program code runs in these
     if (name == "scan") {
@@ -11714,9 +11596,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_each_with_index\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + "))");
     emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (send1_more >= 0) {
-    c.line("(eval (call void &\"mrbbc_send1_more\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const int " +
-           num(send1_more) + ")))");
-    emit_unwind_check(c);
+    emit_send_call(c, sh, site, {"mrbbc_send1_more", "rr1c", send1_more, 'u'});
   } else if (send_more >= 0) {
     // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read); a splat's Array is R[a+1]
     const long nargs = send_more == kXUnshiftSplat ? 1 : n == 15 ? -1 : static_cast<long>(n);
@@ -11750,19 +11630,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // exception(message) clones the receiver, which runs the program's initialize_copy when it defines one
     else if (core_more == kCmException) emit_unwind_check(c);
   } else if (set_send) {
-    // the receiver and the arguments in a vector, the block (or nil), and the name (mrbbc_set_send)
-    const CallArgs ca = emit_call_args(c, "setargv" + pc, c.reg(a), a, n, 0);
-    const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "setnil" + pc);
-    c.line("(eval (call void &\"mrbbc_set_send\" " + c.reg(a) + " " + ca.argv + " (const long " + num(n) + ") " + blk +
-           " @\"" + symbol_data(sh, name) + "\"))");
     // a program's eql? and hash may run (Set membership), and synchronize yields
-    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
-    else emit_unwind_check(c);
+    emit_send_call(c, sh, site, {"mrbbc_set_send", "rvnBs", 0, 'U', "set"});
   } else if (blk_misc >= 0) {
-    // the arguments are R[a+1] .. R[a+n] (a pointer to the first; with none, R[a], not read)
-    c.line("(eval (call void &\"mrbbc_blk_misc\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " +
-           c.reg(n ? a + 1 : a) + " (const long " + num(n) + ") (const int " + num(blk_misc) + ")))");
-    emit_block_site(c, c.reg(a), in.pc + in.len);
+    emit_send_call(c, sh, site, {"mrbbc_blk_misc", "rrbonc", blk_misc, 'b'});
   } else if (each_line) {
     // the separator is R[a+1] when given, the keyword pair R[a+n+1] and R[a+n+2] (R[a] when absent: not read)
     c.line("(eval (call void &\"mrbbc_each_line\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(blk_reg) + " " +
@@ -11773,14 +11644,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_eql\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (fetch_dflt) {
     c.line("(eval (call void &\"mrbbc_hash_fetch_dflt\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + c.reg(a + 2) + "))");
-  } else if (blk_call) {
-    const CallArgs ca = emit_call_args(c, "bargv" + pc, c.reg(a), a, n, k);
-    if (has_blk) {
-      c.line("(eval (call void &\"mrbbc_blk_call_blk\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + c.reg(blk_reg) + "))");
-      emit_block_site(c, c.reg(a), in.pc + in.len);
-    } else {
-      c.line("(eval (call void &\"mrbbc_blk_call\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
-    }
   } else if (enum_pairs) {
     c.line("(eval (call void &\"mrbbc_ary_each_with_index\" " + c.reg(a) + " " + c.reg(a) + "))");
   } else if (array_new_blk) {
@@ -11792,28 +11655,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
            " " + c.reg(has_blk ? blk_reg : a) + " (const int " + std::string(has_blk ? "1" : "0") + ")))");
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (dir_glob_blk) {
-    const CallArgs ca = emit_call_args(c, "dgargv" + pc, c.reg(a), a, n, 0);
-    c.line("(eval (call void &\"mrbbc_dir_glob_blk\" " + c.reg(a) + " " + ca.argv + " " + c.reg(blk_reg) + "))");
-    emit_block_site(c, c.reg(a), in.pc + in.len);
+    emit_send_call(c, sh, site, {"mrbbc_dir_glob_blk", "rvb", 0, 'b', "dg"});
   } else if (dir_foreach) {
-    const CallArgs ca = emit_call_args(c, "dfargv" + pc, c.reg(a), a, n, 0);
-    c.line("(eval (call void &\"mrbbc_dir_foreach\" " + c.reg(a) + " " + ca.argv + " " + c.reg(blk_reg) + "))");
-    emit_block_site(c, c.reg(a), in.pc + in.len);
-  } else if (fiber_resume || fiber_transfer || fiber_yield) {
-    // the switch runs the program on another stack and comes back here: no pending return or break crosses it
-    const CallArgs ca = emit_call_args(c, "fargv" + pc, c.reg(a), a, n, k);
-    c.line(std::string("(eval (call void &\"") +
-           (fiber_resume ? "mrbbc_fiber_resume" : fiber_transfer ? "mrbbc_fiber_transfer" : "mrbbc_fiber_yield") + "\" " + c.reg(a) + " " +
-           ca.argv + " " + ca.argc + "))");
+    emit_send_call(c, sh, site, {"mrbbc_dir_foreach", "rvb", 0, 'b', "df"});
   } else if (weakref_getobj || weakref_alive) {
     c.line("(eval (call void &\"" + std::string(weakref_getobj ? "mrbbc_weakref_getobj" : "mrbbc_weakref_alive_p") + "\" " +
            c.reg(a) + " " + c.reg(a) + "))");
-  } else if (file_open) {
-    // without a block no program code runs: the IO is the value (or the runtime raises)
-    const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "fonil" + pc);
-    c.line("(eval (call void &\"mrbbc_file_open\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " (const long " +
-           num(n) + ") " + blk + "))");
-    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (autoload_noop) {
     // Kernel#autoload and Module#autoload (and autoload?) that no program method answers: every source of a closed program is
     // compiled in, so nothing is left to load on a reference, and no constant is registered for one (autoload? is nil)
@@ -11827,12 +11674,6 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"" + std::string(fn) + "\" " + ca.argv + " " + ca.argc + "))");
     emit_unwind_check(c);
     store_tag(c, c.reg(a), kTagNil);
-  } else if (signal_send) {
-    const CallArgs ca = emit_call_args(c, "sigargv" + pc, c.reg(a), a, n, 0);
-    const std::string blk = has_blk ? c.reg(blk_reg) : nil_block(c, "signil" + pc);
-    c.line("(eval (call void &\"mrbbc_signal_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + blk + " @\"" +
-           symbol_data(sh, name) + "\"))");
-    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
   } else if (uri) {
     // encode_www_form's to_s of a key or a value may be the program's: the unwind check follows. Its keyword pairs are its
     // Hash, built in a slot (as merge's) and passed as the one argument (R[a+1], the first pair's key, is free then)
@@ -11852,13 +11693,10 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_uri_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" + symbol_data(sh, name) + "\"))");
     emit_unwind_check(c);
   } else if (pathname_send) {
-    const CallArgs ca = emit_call_args(c, "pnargv" + pc, c.reg(a), a, n, 0);
-    c.line("(eval (call void &\"mrbbc_pathname_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" + symbol_data(sh, name) + "\"))");
+    emit_send_call(c, sh, site, {"mrbbc_pathname_send", "rvCs", 0, ' ', "pn"});
   } else if (host) {
     // a stream's to_s of an argument may be the program's: the unwind check follows
-    const CallArgs ca = emit_call_args(c, "hargv" + pc, c.reg(a), a, n, 0);
-    c.line("(eval (call void &\"mrbbc_host_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " @\"" + symbol_data(sh, name) + "\"))");
-    emit_unwind_check(c);
+    emit_send_call(c, sh, site, {"mrbbc_host_send", "rvCs", 0, 'u', "h"});
   } else if (remove_const) {
     c.line("(eval (call void &\"mrbbc_remove_const\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + "))");
   } else if (binary) {
@@ -11867,18 +11705,12 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     c.line("(eval (call void &\"mrbbc_round_half\" " + c.reg(a) + " " + c.reg(a) + " (const long " + num(n) + ") " +
            c.reg(n ? a + 1 : a) + " " + c.reg(a + n + 1) + " " + c.reg(a + n + 2) + "))");
   } else if (proc_send) {
-    // the child process call of the name (mrbbc_process_send), the keyword hash after the arguments; no program code runs
-    const CallArgs ca = emit_call_args(c, "procargv" + pc, c.reg(a), a, n, k);
-    c.line("(eval (call void &\"mrbbc_process_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + ca.kw + " @\"" +
-           symbol_data(sh, name) + "\"))");
+    // the keyword hash after the arguments; no program code runs
+    emit_send_call(c, sh, site, {"mrbbc_process_send", "rVCKs", 0, ' ', "proc"});
   } else if (stat_send) {
-    // File::Stat's method of the name (mrbbc_stat_send)
-    c.line("(eval (call void &\"mrbbc_stat_send\" " + c.reg(a) + " " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
+    emit_send_call(c, sh, site, {"mrbbc_stat_send", "rrs", 0, ' '});
   } else if (time_send) {
-    // Time's method of the name (mrbbc_time_send), the keyword hash after the arguments
-    const CallArgs ca = emit_call_args(c, "timeargv" + pc, c.reg(a), a, n, k);
-    c.line("(eval (call void &\"mrbbc_time_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + ca.kw + " @\"" +
-           symbol_data(sh, name) + "\"))");
+    emit_send_call(c, sh, site, {"mrbbc_time_send", "rVCKs", 0, ' ', "time"});
   } else if (dispatch && method_missing_call(sh, k, has_blk) && mode != SendMode::kPublic) {
     // no method of the name: the receiver's method_missing(:name, *args) (mrbbc_method_missing), NoMethodError without one
     const CallArgs ca = emit_call_args(c, "mmargv" + pc, c.reg(a), a, n, 0);
