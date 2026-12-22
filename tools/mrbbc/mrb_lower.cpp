@@ -5253,7 +5253,8 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
       }
     }
     if ((in.op == mrb::OP_GETCONST || in.op == mrb::OP_SSEND) && sym_at(irep, in.args[1], in.pc) == "URI") sh.uses_uri = true;
-    if (in.op == mrb::OP_ALIAS && (kind == Kind::Main || kind == Kind::Class)) {
+    // (a block's ALIAS declares its name too: lower_insn lowers the ones of a block of no method and of a class block)
+    if (in.op == mrb::OP_ALIAS) {
       const std::string name = sym_at(irep, in.args[0], in.pc);
       sh.aliases.emplace_back(name, sym_at(irep, in.args[1], in.pc));
       sh.defined.insert(name);
@@ -20773,13 +20774,19 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         break;
       }
       case mrb::OP_ALIAS: {
-        if (kind != Kind::Main && kind != Kind::Class && !(kind == Kind::Block && sh.class_blocks.count(&irep) != 0))
+        // a block of no method (`prepended do ... end`, a class_eval of a class the program does not define) aliases where its
+        // defs go: self's methods when self is a class or a module at run time, Object's otherwise; an instance_eval block
+        // among the receiver's singleton methods
+        const bool loose_block = kind == Kind::Block && sh.class_blocks.count(&irep) == 0 && sh.block_method.count(&irep) == 0;
+        if (kind != Kind::Main && kind != Kind::Class && !loose_block &&
+            !(kind == Kind::Block && sh.class_blocks.count(&irep) != 0))
           throw Refused("refused: ALIAS outside a class body or the main program (pc " + std::to_string(in.pc) + ")");
         const std::string name = sym_at(irep, x[0], in.pc), old = sym_at(irep, x[1], in.pc);
         if ((!plain_symbol(name) && !operator_symbol(name)) || (!plain_symbol(old) && !operator_symbol(old)))
           throw Refused("refused: ALIAS of a name that is not plain or an operator (pc " + std::to_string(in.pc) + ")");
         // in a `class << obj` body (self is obj): an alias among obj's singleton methods
-        const char *fn = sh.sclass_bodies.count(&irep) != 0 ? "mrbbc_alias_singleton" : "mrbbc_alias";
+        const bool singleton_alias = sh.sclass_bodies.count(&irep) != 0 || (loose_block && sh.instance_blocks.count(&irep) != 0);
+        const char *fn = singleton_alias ? "mrbbc_alias_singleton" : "mrbbc_alias";
         c.line("(eval (call void &\"" + std::string(fn) + "\" " + c.reg(0) + " " + sym_cstr(sh, name) + " " +
                sym_cstr(sh, old) + "))");
         break;
