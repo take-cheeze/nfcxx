@@ -100,7 +100,7 @@ run_ssa() {
     auto|ruby|mrbbc) ;;
     *) echo "NFCXX_PATHB_SSA_BUILD_BACKEND must be auto, ruby or mrbbc" >&2; return 2 ;;
   esac
-  if [ -z "$cache_state" ] && [ "$mode" != ruby ]; then
+  if { [ -z "$cache_state" ] || [ "$mode" = mrbbc ]; } && [ "$mode" != ruby ]; then
     . "$root/scripts/nfcxx-mrbbc-fresh.sh"
     if nfcxx_mrbbc_fresh "$root" "$exe"; then
       if [ "$mode" = mrbbc ] || [ "$bytes" -le "$limit" ]; then
