@@ -43,7 +43,7 @@ int main(void) {
     printf("warning: clock %.3f GHz outside 0.3..6.0 (VM or unmeasured)\n", m.clock_ghz);
   if (m.mem_bw_gbs <= 0)
     printf("warning: memory bandwidth not measured\n");
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__i386__)
   CHECK(m.peak_gips > 0, "peak instruction rate not measured");
   CHECK(m.l1_bw_gbs > 0 && m.l1_bw8_gbs > 0, "L1 bandwidth not measured");
   CHECK(m.l2_bw_gbs > 0 && m.l2_bw8_gbs > 0, "L2 bandwidth not measured");

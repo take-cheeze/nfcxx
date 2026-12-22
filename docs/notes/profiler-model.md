@@ -154,10 +154,13 @@ past L2 and well inside what a core gets. The figure is therefore one core's nea
 **Other builds** (GCC 13, no warnings, `tests/prof/machine.c` passes):
 
 - aarch64: the asm loops run to the end under `qemu-aarch64` (user mode). Its rates are the emulator's, so only that they
-  run is checked; they have not run on aarch64 hardware.
-- 32-bit x86 (`gcc -m32`) takes the C loops, natively on the x86-64 VM above. They run, but the figures are far too low to
-  be roofs: L1 and L2 both about 14 GB/s and a peak of about 3 G instr/s, against 88 (8-byte) and 21 from the 64-bit asm
-  of the same machine. Roofline figures of a 32-bit profile are not usable.
+  run is checked there. CI's arm64 job runs `tests/prof/machine.sh` on hardware and prints the figures in its log.
+- 32-bit x86 (`gcc -m32`) has asm loops of its own. Three scratch registers are left beside the loop's operands, and 24 adds
+  on three registers are three dependency chains (three a cycle at most), so the peak loop uses `lea`, which does not read its
+  destination. The 8-byte loads are SSE2's `movq`. On one VM (Xeon, nominally 2.10 GHz), five 32-bit builds against two 64-bit
+  ones: peak 17 to 22 G instr/s (19), L1 361 to 431 GB/s (399 to 402; 8-byte 74 to 94 against 77 to 80), L2 152 to 178 (169 to
+  172). The C loops that it took before gave about 3 G instr/s and 14 GB/s.
+- Other architectures still take the C loops: treat their figures as lower bounds, not roofs.
 
 ## Roofline from the bytes (implemented)
 

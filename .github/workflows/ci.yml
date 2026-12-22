@@ -308,6 +308,8 @@ jobs:
               tests/c/cc-mode.sh
               tests/cxx-driver/run.sh
               tests/determinism/run.sh
+              # the profiler's machine probe: its arm64 loops, on hardware (docs/notes/profiler-model.md)
+              tests/prof/machine.sh
     name: arm64 ${{ matrix.name }}
     env:
       SCCACHE_GHA_ENABLED: "true"

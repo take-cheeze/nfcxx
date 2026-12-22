@@ -48,7 +48,7 @@
     tests/gpu/run_interp.sh
     tests/poly/asan-go.sh
 # The profiler's tests (tests/prof, tests/profile-ir, tests/nfcgrind) are here for this leg's Path B harness: about 2 minutes. They
-# need valgrind (callgrind, cachegrind) and libsqlite3 (tools/prof/prof2sql.c). They run one after another: several share build/prof.
+# need valgrind (callgrind, cachegrind), libsqlite3 (tools/prof/prof2sql.c) and g++-multilib (the machine probe's 32-bit build). They run one after another: several share build/prof.
 - name: freestanding lib, builtins, trace, C inputs, cc mode, profiler
   pathb: true
   run: |
@@ -63,7 +63,8 @@
     cat "$plogs/target.log" "$plogs/builtins.log" "$plogs/trace.log" "$plogs/cc-mode.log"
     rm -rf "$plogs"
     [ "$pfail" = 0 ]
-    sudo apt-get install -y -q valgrind libsqlite3-dev
+    sudo apt-get install -y -q valgrind libsqlite3-dev g++-multilib
+    export NFCXX_REQUIRE_M32=1
     for f in tests/prof/*.sh tests/profile-ir/run.sh tests/nfcgrind/run.sh; do echo "== $f"; bash "$f"; done
 - name: --cosmo, AddressSanitizer (gcc and Path B backends), multi-TU, EH shim, eh-unwind, and EH unwinder (NFCXX_EH_UNWIND=1)
   pathb: true   # ASAN_BACKEND=pathb and tests/ehshim/run.sh need the Path B harness
