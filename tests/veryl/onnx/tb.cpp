@@ -1,51 +1,78 @@
-// Runs the generated layer on the inputs of make_model.py and compares each output byte with onnxruntime's.
+// Runs the generated module on the inputs of make_model.py and compares each output byte with onnxruntime's.
 #include "../hls/tb.h"
-#include "Vhls_onnx_layer.h"
+#include "Vhls_onnx_model.h"
 #include "dims.h"
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <string>
 #include <vector>
 
-static std::vector<uint8_t> load(const std::string &path) {
+static std::vector<uint8_t> load(const std::string &path, size_t size) {
     std::ifstream in(path, std::ios::binary);
-    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {});
+    std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(in), {});
+    if (bytes.size() != size) {
+        std::printf("FAIL: %s has %zu bytes, not %zu\n", path.c_str(), bytes.size(), size);
+        std::exit(1);
+    }
+    return bytes;
 }
 
-int main(int, char **argv) {
+int main(int argc, char **argv) {
     std::string dir = argv[1];
-    auto w = load(dir + "/weights.bin"), xs = load(dir + "/inputs.bin"), ys = load(dir + "/expected.bin"),
-         ts = load(dir + "/thresholds.bin");
-    const size_t trials = xs.size() / (M * K);
-    if (w.size() != K * N || ts.size() != 1024 || trials == 0 || ys.size() != trials * M * N) {
-        std::puts("FAIL: the files do not have the expected sizes");
-        return 1;
-    }
-    int32_t thresholds[256];
-    std::memcpy(thresholds, ts.data(), sizeof thresholds);
-    Vhls_onnx_layer dut;
+    const size_t trials = std::atoi(argv[2]);
+    auto xs = load(dir + "/inputs.bin", trials * M * K), ys = load(dir + "/expected.bin", trials * M * N);
+#define DECLARE_LAYER(i)                                                                                       \
+    auto w##i = load(dir + "/weights" #i ".bin", W##i);                                                        \
+    int32_t t##i[256];                                                                                         \
+    std::memcpy(t##i, load(dir + "/thresholds" #i ".bin", sizeof t##i).data(), sizeof t##i);                   \
+    uint8_t next_w##i = 0;                                                                                     \
+    int32_t next_t##i = 0;
+    FOR_LAYERS(DECLARE_LAYER)
+    Vhls_onnx_model dut;
     reset(dut);
-    long cycles = 0, saturated = 0;
-    for (size_t t = 0; t < trials; t++) {
-        uint8_t y[M * N], next_x = 0, next_w = 0;
-        int32_t next_t = 0;
+    long cycles = 0;
+    std::set<int> seen;
+    for (size_t trial = 0; trial < trials; trial++) {
+        uint8_t y[M * N], next_x = 0, next_y = 0;
         std::memset(y, 0x55, sizeof y);
+#define DECLARE_HIDDEN(i)                                                                                      \
+    uint8_t h##i[H##i], next_h##i = 0;                                                                         \
+    std::memset(h##i, 0x55, sizeof h##i);
+        FOR_HIDDEN(DECLARE_HIDDEN)
         cycles = run(dut, [&] {
-            next_x = xs[t * M * K + dut.o_x_addr];
-            next_w = w[dut.o_w_addr];
-            next_t = thresholds[dut.o_t_addr];
+            next_x = xs[trial * M * K + dut.o_x_addr];
+            next_y = y[dut.o_y_addr];
             if (dut.o_y_we) y[dut.o_y_addr] = dut.o_y_wdata;
-            return [&] { dut.i_x_rdata = next_x; dut.i_w_rdata = next_w; dut.i_t_rdata = next_t; dut.i_y_rdata = 0; };
+#define READ_LAYER(i)                                                                                          \
+    next_w##i = w##i[dut.o_w##i##_addr];                                                                       \
+    next_t##i = t##i[dut.o_t##i##_addr];
+            FOR_LAYERS(READ_LAYER)
+#define ACCESS_HIDDEN(i)                                                                                       \
+    next_h##i = h##i[dut.o_h##i##_addr];                                                                       \
+    if (dut.o_h##i##_we) h##i[dut.o_h##i##_addr] = dut.o_h##i##_wdata;
+            FOR_HIDDEN(ACCESS_HIDDEN)
+            return [&] {
+                dut.i_x_rdata = next_x;
+                dut.i_y_rdata = next_y;
+#define DRIVE_LAYER(i)                                                                                         \
+    dut.i_w##i##_rdata = next_w##i;                                                                            \
+    dut.i_t##i##_rdata = next_t##i;
+                FOR_LAYERS(DRIVE_LAYER)
+#define DRIVE_HIDDEN(i) dut.i_h##i##_rdata = next_h##i;
+                FOR_HIDDEN(DRIVE_HIDDEN)
+            };
         });
         for (int i = 0; i < M * N; i++) {
-            if (dut.o_error || y[i] != ys[t * M * N + i]) {
-                std::printf("FAIL: trial %zu element %d: got %d, want %d\n", t, i, (int8_t)y[i], (int8_t)ys[t * M * N + i]);
+            if (dut.o_error || y[i] != ys[trial * M * N + i]) {
+                std::printf("FAIL: trial %zu element %d: got %d, want %d\n", trial, i, (int8_t)y[i],
+                            (int8_t)ys[trial * M * N + i]);
                 return 1;
             }
-            saturated += y[i] == 127 || y[i] == 128;
+            seen.insert(y[i]);
         }
     }
-    std::printf("ok: %zu trials of %dx%dx%d equal onnxruntime, %ld cycles each, %ld%% of the outputs saturated\n", trials,
-                M, K, N, cycles, 100 * saturated / (long)(trials * M * N));
+    std::printf("ok: %zu trials of %d layer(s), %dx%d to %dx%d, equal onnxruntime, %ld cycles each, %zu distinct outputs\n",
+                trials, LAYERS, M, K, M, N, cycles, seen.size());
 }
