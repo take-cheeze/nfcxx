@@ -1019,10 +1019,24 @@ module NfcxxBody
       st = cosmo_link(pobjs, plink, ldrt.chomp, sprt, t)
       raise Exit.new(st)
     end
-    st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *sprt, *@a["cobjs"], *pobjs, *plink, ldrt.chomp, *@a["shim"], *@a["vlart"],
+    lobjs = lto_objects([*@a["cobjs"], *pobjs, *plink], ptmp)
+    st = run_cmd(cc, *a("asan_c"), *@a["ldopts"], *sprt, *lobjs, ldrt.chomp, *@a["shim"], *@a["vlart"],
                  libc_a, *cxx.split, "-lpthread", "-lm", *atomic.split, "-o", v("out"), env: @env)
     trace_end(t, "link", "pathb")
     raise Exit.new(st)
+  end
+
+  # -flto (NFCXX_LTO=1, docs/notes/pathb-lto.md): the link's objects and libraries, where the objects that carry their unit's
+  # IR are replaced by one object compiled from the merged module (scripts/pathb-lto.rb). The list as given when that step
+  # fails: the objects are complete objects.
+  def lto_objects(list, tmp)
+    return list unless (@env["NFCXX_LTO"] || ENV["NFCXX_LTO"]) == "1" && list.count { |f| f.end_with?(".o") } > 1
+
+    t = trace_start
+    out, err, st = capture(*program_cmd("pathb-lto.rb"), "--dir=#{File.join(tmp, "lto")}", "--", *list, env: @env)
+    $stderr.write(err)
+    trace_end(t, "link-time optimization", "pathb")
+    st == 0 && !out.empty? ? out.split("\n") : list
   end
 
   # --cosmo with Path B: cosmocc's x86_64 link (ape.o, crt.o, its linker script and libraries), the ELF fixed up and packaged as APE

@@ -167,6 +167,17 @@ class NfccEffects
     raise PathbExit.new(1)
   end
 
+  # -flto (NFCXX_LTO=1, docs/notes/pathb-lto.md): the Path B link's objects, where those that carry their unit's IR are
+  # replaced by one object compiled from the merged module (scripts/pathb-lto.rb); as given when that step fails.
+  def lto_objects(objs, env)
+    return objs unless ENV["NFCXX_LTO"] == "1" && objs.count { |f| f.end_with?(".o") } > 1
+
+    $stdout.flush
+    $stderr.flush
+    out, ok = capture_stdout([RbConfig.ruby, File.join(ROOT, "scripts/pathb-lto.rb"), "--dir=#{env.tmp}/lto", "--", *objs], err: $stderr)
+    ok && !out.empty? ? out.split("\n") : objs
+  end
+
   # exec: the process is replaced, so the temporary directory goes first
   def exec(argv)
     $stdout.flush
@@ -185,6 +196,11 @@ if $PROGRAM_NAME == __FILE__
   $nfcc_setup = ->(config) { front_setup(config) }
   $nfcc_effects = NfccEffects.new
   argv = ARGV.dup
+  # -flto[=VALUE] / -fno-lto (the last wins): link-time optimization on Path B (docs/notes/pathb-lto.md), exported as NFCXX_LTO
+  # for scripts/pathb-cc.rb and the link. -flto=VALUE is read as -flto (the value is gcc's partitioning, which there is none of).
+  lto_flag = argv.reverse.find { |a| a == "-flto" || a.start_with?("-flto=") || a == "-fno-lto" }
+  ENV["NFCXX_LTO"] = lto_flag == "-fno-lto" ? "0" : "1" if lto_flag
+  argv = argv.map { |a| a.start_with?("-flto=") ? "-flto" : a }
   # .hs inputs (docs/notes/haskell.md): MicroHs translates them to C first; the rest of nfcc sees only C
   require_relative "nfcc-hs"
   hs_tmp = nil

@@ -10,6 +10,7 @@
 # variable as a fallback, and the flag wins when both are given.
 #   --keep=DIR, --timeout=SEC (NFCXX_PATHB_TIMEOUT, default 300; 0: no limit; a stage over it is stopped with status 124),
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
+#   --lto (NFCXX_LTO=1), --lto-ir=FILE (link-time optimization, docs/notes/pathb-lto.md),
 #   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2.
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
 # NFCXX_PATHB_AS=qbe-as assembles x86-64 Linux objects with tools/qbe-as (docs/notes/pathb-qbe-as.md).
@@ -76,6 +77,43 @@ def status_of(*cmd, **io)
   return 0 if system(*cmd, **io)
 
   $?.exitstatus || (128 + ($?.termsig || 0))
+end
+
+# Link-time optimization (docs/notes/pathb-lto.md). --lto: the object also carries the unit's IR, as the front end wrote it, in
+# the section .nfcxx.lto (SHF_EXCLUDE: the link drops it), so the object is complete and links as any other. --lto-ir=FILE: the
+# input is an IR module (the units of a link merged by scripts/pathb-lto-merge.rb) and the IR passes run on it.
+# A constant, not top-level locals (see csky_assembler).
+LTO = { on: false, ir: nil, flags: [], off: nil }
+
+# The options of this compile that the compile of the merged module must repeat: what changes the code, not what the front end
+# reads. Units merge only when these are the same. An option under which the IR is not stored sets LTO[:off] to it: the checks
+# and counters are made per unit (--asan, --safe-pointers, --profile), and the other targets have no section to carry the IR.
+LTO_SAME = ["--no-pie", "--i386", "--target=linux_i686", "--regparm=3", "--m16", "--pic", "--long-double=trap", "--trap-checks",
+            "--no-fp", "--no-unwind", "--vectorize", "--no-vectorize", "--vectorize-assoc", "--avx2", "-ffunction-sections",
+            "-fno-function-sections", "-fdata-sections", "-fno-data-sections", "-nostdinc", "-ffreestanding"].freeze
+LTO_SAME_PREFIX = ["--ir-opt=", "--ir-opt-max=", "--emitter=", "--as-opt=", "--timeout="].freeze
+LTO_OFF = ["--safe-pointers", "--asan", "--profile", "--target=mingw64", "--target=csky", "--cuda", "--borrow-gate", "--proof-gate",
+           "--proof"].freeze
+def lto_scan(args)
+  LTO[:on] = true if ENV["NFCXX_LTO"] == "1"   # the drivers' -flto
+  args.each do |x|
+    if x == "--lto" then LTO[:on] = true
+    elsif x.start_with?("--lto-ir=") then LTO[:ir] = x.delete_prefix("--lto-ir=")
+    elsif LTO_SAME.include?(x) || LTO_SAME_PREFIX.any? { |p| x.start_with?(p) } then LTO[:flags] << x
+    elsif LTO_OFF.include?(x) || x.start_with?("--profile-ir", "--sanitize=") then LTO[:off] ||= x
+    elsif x =~ /\A-g(gdb)?[0-3]?\z/ then LTO[:flags] << x   # the IR's (loc "FILE" LINE) statements name their file
+    end
+  end
+end
+
+# Store the IR in the object OUT. Returns nil, or why it is not stored (the object stays a plain object).
+def lto_embed(ir_path, out, tmp)
+  return "objcopy is not on PATH" if ENV["PATH"].to_s.split(":").none? { |d| File.executable?(File.join(d, "objcopy")) }
+  payload = File.join(tmp, "lto.payload")
+  File.binwrite(payload, "nfcxx-lto 1 #{LTO[:flags].join("\x1f")}\n" + File.binread(ir_path))
+  return "gzip failed" unless system("gzip", "-1", "-n", "-f", payload)
+  ok = system("objcopy", "--add-section", ".nfcxx.lto=#{payload}.gz", "--set-section-flags", ".nfcxx.lto=exclude,readonly", out)
+  ok ? nil : "objcopy failed"
 end
 
 # the first line of a file (empty when there is none): head -1
@@ -211,6 +249,7 @@ debug_on = 0   # -g: a line table (the IR's (loc ...) statements become QBE's db
 ir_count = nil # --profile-ir[=MODE][,STORAGE]: block counters for Ir per line (scripts/pathb-ircount.rb, docs/notes/profile-ir.md)
 ir_storage = nil # where the counters live: tls (the default without --pic), global (with --pic), atomic
 
+lto_scan(ARGV)
 args = ARGV.dup
 while !args.empty?
   x = args.shift
@@ -270,6 +309,7 @@ while !args.empty?
   when "-isystem", "-idirafter" then opts.push(x, args.shift.to_s)
   when /\A-isystem./, /\A-idirafter./ then opts << x
   when /\A--keep=/ then keep = x.delete_prefix("--keep=")
+  when "--lto", /\A--lto-ir=/ then nil   # lto_scan
   when /\A--timeout=/ then timeout_s = x.delete_prefix("--timeout="); timeout_given = true
   when "-I", "-D", "-U" then opts << "#{x}#{args.shift}"
   when "--modules" then opts << "--modules"
@@ -283,6 +323,7 @@ while !args.empty?
   else src = x
   end
 end
+src = LTO[:ir] if src.empty? && LTO[:ir]
 die("pathb-cc: no input file") if src.empty?
 
 # The 32-bit x86 target: the front end reads it as EDG's linux_i686, QBE's i386 or i386_regparm3, and a 32-bit object
@@ -383,7 +424,9 @@ if proof_gate == 1 || proof_on == 1
   opts.push("-include", contract_hdr) if File.file?(contract_hdr)
 end
 
-if ENV["PATHB_IR"].to_s.empty?
+if LTO[:ir]
+  FileUtils.cp(LTO[:ir], ir)   # the merged module of a link: no front end, then the passes as on a unit
+elsif ENV["PATHB_IR"].to_s.empty?
   dump_opts << "--ir-noinline" if emitter == "ssa"   # the SSA route's inliner honours noinline
   if proof_gate == 0
     frc = tmo_status(timeout_s, vec_env, *dump_cmd, "--ir", *dump_opts, *opts, src, out: ir)
@@ -673,4 +716,15 @@ if vec_obj
   run!(csky == 1 ? "#{csky_prefix}ld" : "ld", *mix, "-r", "-o", joined, out, vec_obj)
   FileUtils.mv(joined, out)
   FileUtils.cp([vec_list, File.join(tmp, "vh.cc")], keep) unless keep.empty?
+end
+
+# --lto: the IR as the front end wrote it (before the passes) joins the object. Not for a unit with GNU vector helpers: they
+# are a native object of this unit, which the merged module's compile would not have.
+if LTO[:on] && !LTO[:ir]
+  why = LTO[:off] ? "#{LTO[:off]} is per unit" : nil
+  why ||= "the unit has GNU vector helpers" if vec_obj
+  why ||= "ELF on x86-64 Linux only" unless uname_s == "Linux" && qbe_target == "amd64_sysv" && i386 == 0
+  why ||= "the IR was given (PATHB_IR)" unless ENV["PATHB_IR"].to_s.empty?
+  why ||= lto_embed(raw == 1 ? "#{ir}.raw" : ir, out, tmp)
+  warn("pathb-cc: #{src}: -flto: the IR is not stored (#{why}); the object links as without -flto") if why
 end
