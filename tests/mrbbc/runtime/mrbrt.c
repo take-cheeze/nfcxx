@@ -7677,6 +7677,18 @@ void mrbbc_undef(const MV *target, const char *name, int singleton) {
   add_def(list, persist_name(name), -1, 0, 0, 0);
 }
 
+/* For a static-ID symbol with no string table entry (--no-sym-names), sets find_sym_override and returns NULL so
+ * find_chain/find_def/add_def match by symbol index; otherwise returns the symbol's C string. */
+static const char *sym_static_name(const MV *v) {
+#if !MRBBC_NO_SYMTAB
+  if (sym_static_p(sym_index(v)) && sym_index(v) >= SYM_STATIC_BASE + symtab_n) {
+    find_sym_override = sym_index(v);
+    return NULL;
+  }
+#endif
+  return sym_of(v);
+}
+
 void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, int visibility) {
   MDef buf, **list = NULL;
   long i;
@@ -7696,12 +7708,12 @@ void mrbbc_visibility_singleton(MV *dst, const MV *self, MV *argv, long argc, in
       mrbbc_raise("TypeError", msg);
     }
     /* a String names the method as a Symbol does */
-    name = tag_of(&argv[i]) == MRBBC_SYM ? sym_of(&argv[i]) : persist_name(name_cstr(&argv[i], held, sizeof held));
+    name = tag_of(&argv[i]) == MRBBC_SYM ? sym_static_name(&argv[i]) : persist_name(name_cstr(&argv[i], held, sizeof held));
     found = tag_of(self) == MRBBC_CLS ? find_sdef_chain(cls_of(self), name, &buf) : find_obj_sdef(self, name, &buf);
     if (found == NULL) {
       char msg[512];
-      if (builtin_name(name)) mrbbc_raise("NotImplementedError", "visibility of a builtin method is not lowered yet");
-      snprintf(msg, sizeof msg, "undefined method '%s' for class #<Class:%s>", name,
+      if (name != NULL && builtin_name(name)) mrbbc_raise("NotImplementedError", "visibility of a builtin method is not lowered yet");
+      snprintf(msg, sizeof msg, "undefined method '%s' for class #<Class:%s>", name != NULL ? name : sym_placeholder,
                tag_of(self) == MRBBC_CLS ? cls_of(self)->name : class_name(self));
       mrbbc_raise("NameError", msg);
     }
@@ -7751,12 +7763,12 @@ void mrbbc_visibility(MV *dst, const MV *self, MV *mode, MV *argv, long argc, in
         snprintf(msg, sizeof msg, "wrong argument type %s (expected Symbol)", type);
         mrbbc_raise("TypeError", msg);
       }
-      name = tag_of(&argv[i]) == MRBBC_SYM ? sym_of(&argv[i]) : persist_name(name_cstr(&argv[i], held, sizeof held));
+      name = tag_of(&argv[i]) == MRBBC_SYM ? sym_static_name(&argv[i]) : persist_name(name_cstr(&argv[i], held, sizeof held));
       found = find_chain(c, name, &where, &buf);
       if (found == NULL) {
         char msg[512];
-        if (builtin_name(name)) mrbbc_raise("NotImplementedError", "visibility of a builtin method is not lowered yet");
-        snprintf(msg, sizeof msg, "undefined method '%s' for class %s", name, c->name);
+        if (name != NULL && builtin_name(name)) mrbbc_raise("NotImplementedError", "visibility of a builtin method is not lowered yet");
+        snprintf(msg, sizeof msg, "undefined method '%s' for class %s", name != NULL ? name : sym_placeholder, c->name);
         mrbbc_raise("NameError", msg);
       }
       /* a row of c's own list with the visibility already: nothing changes (a static run's row stays in place) */
@@ -15229,7 +15241,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     no_method(names[which], recv);
   }
   if (!sing) c = cls_of(recv);
-  if (tag_of(arg) == MRBBC_SYM) name = sym_of(arg);
+  if (tag_of(arg) == MRBBC_SYM) name = which != MRBBC_S_CONST_DEFINED ? sym_static_name(arg) : sym_of(arg);
   else if (tag_of(arg) == MRBBC_STR) name = name_cstr(arg, held, sizeof held);
   else not_a_name(arg);
   if (sing) {
@@ -15240,10 +15252,10 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     const int undefined = (d = scl_find(&owner, name, &buf)) != NULL && d->id < 0;
     if (undefined) d = NULL;
     if (which == MRBBC_S_METHOD_DEFINED) {
-      rc_fput(dst, bool_value(d != NULL || (!undefined && (object_method_name(name) || builtin_name(name)))));
+      rc_fput(dst, bool_value(d != NULL || (!undefined && name != NULL && (object_method_name(name) || builtin_name(name)))));
     } else {
       const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
-      if (d == NULL && !undefined && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
+      if (d == NULL && !undefined && name != NULL && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
       else rc_fput(dst, bool_value(d != NULL && (int)d->visibility == want));
     }
     return;
@@ -15260,7 +15272,7 @@ void mrbbc_mod_query(MV *dst, const MV *recv, const MV *arg, long n, const MV *s
     const MDef *d = own_only ? find_def(c->defs, name, &buf) : find_chain(c, name, NULL, &buf);
     const int want = which == MRBBC_S_PRIVATE_METHOD_DEFINED ? 1 : which == MRBBC_S_PROTECTED_METHOD_DEFINED ? 2 : 0;
     /* Object's and Kernel's builtins: Kernel's functions are private, the rest public */
-    if (d == NULL && !own_only && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
+    if (d == NULL && !own_only && name != NULL && object_method_name(name)) rc_fput(dst, bool_value(kernel_function_name(name) == (want == 1) && want != 2));
     else rc_fput(dst, bool_value(d != NULL && (int)d->visibility == want));
     return;
   }
