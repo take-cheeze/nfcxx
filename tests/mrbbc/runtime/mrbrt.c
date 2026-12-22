@@ -26117,6 +26117,82 @@ static void host_error(int code) {
   mrbbc_raise(cls, host_errno_text(code));
 }
 
+/* __mrbbc_sock(op, ...) of closed_world_prelude.rb (argv[1] is op): 0 resolve(host) -> the addresses, nil when unknown;
+ * 1 connect(ip, port, timeout) -> fd; 2 recv(fd, n) -> String, nil at the end, :wait; 3 send(fd, string) -> count or :wait;
+ * 4 close(fd); 5 wait(fd, writing, timeout) -> true or false; 6 setsockopt(fd, level, option, value). */
+static const char *host_string(const MV *v, int path);
+static double sock_timeout(const MV *v) {
+  return tag_of(v) == MRBBC_INT ? (double)int_of(v) : tag_of(v) == MRBBC_FLT ? flt_of(v) : -1.0;
+}
+static long sock_int(const MV *v) {
+  if (tag_of(v) != MRBBC_INT) mrbbc_raise("TypeError", "no implicit conversion into Integer");
+  return (long)int_of(v);
+}
+void mrbbc_sock(MV *dst, MV *argv, long argc) {
+  long op = argc > 0 ? sock_int(&argv[1]) : -1, r = 0;
+  const long want = op == 0 || op == 4 ? 2 : op == 6 ? 5 : op == 2 || op == 3 ? 3 : 4;
+  if (argc != want || op < 0 || op > 6) mrbbc_raise("ArgumentError", "bad socket operation");
+  if (op == 0) {
+    char ips[MRBBC_UV_ADDRS][MRBBC_UV_ADDR];
+    const int n = mrbbc_uv_resolve(host_string(&argv[2], 1), ips);
+    MV roots[2];
+    MrbbcGCFrame frame;
+    int i;
+    if (n <= 0) {
+      rc_fput(dst, nil_value());
+      return;
+    }
+    mrbbc_gc_enter(&frame, roots, 2);
+    rc_fput(&roots[0], new_ary_value(n));
+    for (i = 0; i < n; i++) {
+      rc_fput(&roots[1], new_str_value(ips[i], (long)strlen(ips[i])));
+      mrbbc_ary_push(&roots[0], &roots[1]);
+    }
+    rc_fput(dst, roots[0]);
+    mrbbc_gc_leave(&frame);
+    return;
+  }
+  if (op == 1) {
+    r = mrbbc_uv_tcp_connect(host_string(&argv[2], 1), (int)sock_int(&argv[3]), sock_timeout(&argv[4]));
+    if (r < 0) host_error((int)r);
+    rc_fput(dst, int_value(r));
+    return;
+  }
+  {
+    const int fd = (int)sock_int(&argv[2]);
+    if (op == 2) {
+      long size = sock_int(&argv[3]);
+      char local[4096], *buf = local;
+      if (size < 0) mrbbc_raise("ArgumentError", "negative length given");
+      if (size > (long)sizeof local) size = size > 1 << 20 ? 1 << 20 : size;
+      if (size > (long)sizeof local && (buf = malloc((size_t)size)) == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+      r = size == 0 ? 0 : mrbbc_uv_recv(fd, buf, size);
+      if (r > 0 || (r == 0 && size == 0)) rc_fput(dst, new_str_enc(MRBBC_ENC_BINARY, buf, r));
+      if (buf != local) free(buf);
+      if (r > 0 || (r == 0 && size == 0)) return;
+      if (r == 0) rc_fput(dst, nil_value());
+    } else if (op == 3) {
+      if (tag_of(&argv[3]) != MRBBC_STR) mrbbc_raise("TypeError", "no implicit conversion into String");
+      r = mrbbc_uv_send(fd, str_of(&argv[3])->p, str_of(&argv[3])->len);
+      if (r >= 0) rc_fput(dst, int_value(r));
+    } else if (op == 4) {
+      r = mrbbc_uv_close(fd);
+      if (r >= 0) rc_fput(dst, nil_value());
+    } else if (op == 5) {
+      r = mrbbc_uv_wait(fd, tag_of(&argv[3]) == MRBBC_TRUE, sock_timeout(&argv[4]));
+      if (r >= 0) rc_fput(dst, bool_value(r != 0));
+    } else {
+      r = mrbbc_uv_setsockopt(fd, (int)sock_int(&argv[3]), (int)sock_int(&argv[4]), (int)sock_int(&argv[5]));
+      if (r >= 0) rc_fput(dst, nil_value());
+    }
+    if (r == -EAGAIN) {
+      mrbbc_sym(dst, "wait");
+      return;
+    }
+    if (r < 0) host_error((int)r);
+  }
+}
+
 /* A failed open of a File: CRuby names the call and the path ("No such file or directory @ rb_sysopen - PATH"). */
 static void host_open_error(int code, const char *path) {
   /* sized by the path (at most the 4096 bytes it was): a rescued open's raise runs on the program's stack */
@@ -26210,6 +26286,13 @@ static void host_write(MV *dst, int fd, const MV *data, int owned) {
   if (n < 0 || closed < 0) host_error(n < 0 ? (int)n : closed);
   if (sent != s->len) mrbbc_raise("IOError", "write made no progress");
   rc_fput(dst, int_value(sent));
+}
+#else
+void mrbbc_sock(MV *dst, MV *argv, long argc) {
+  (void)dst;
+  (void)argv;
+  (void)argc;
+  mrbbc_raise("NotImplementedError", "sockets need a host runtime (MRBBC_LIBUV)");
 }
 #endif
 

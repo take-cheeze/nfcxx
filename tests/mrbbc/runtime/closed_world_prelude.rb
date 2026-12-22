@@ -154,11 +154,314 @@ def Thread.each_caller_location
   nil
 end
 
-# Socket: a closed program opens no sockets (socket.rb is left out of its sources); ipaddr.rb's class body reads these
-class Socket
+# TCP client sockets: the part of socket.so (left out of a closed program's sources) that Discourse's clients use (redis-client,
+# net-http, net-imap, net-pop, excon), over the runtime's mrbbc_sock. No servers, no UDP or Unix sockets and no TLS (OpenSSL is
+# a native extension); name resolution blocks without a time limit (resolv_timeout is not kept). A host runtime only.
+class SocketError < StandardError
+end
+
+class IO
+  module WaitReadable
+  end
+
+  module WaitWritable
+  end
+
+  class EAGAINWaitReadable < Errno::EAGAIN
+    include WaitReadable
+  end
+
+  class EAGAINWaitWritable < Errno::EAGAIN
+    include WaitWritable
+  end
+end
+
+class Addrinfo
+  attr_reader :ip_address, :ip_port
+
+  def self.tcp(host, port)
+    getaddrinfo(host, port).first
+  end
+
+  def self.getaddrinfo(nodename, service, family = nil, socktype = nil, protocol = nil, flags = nil, timeout: nil)
+    ips = __mrbbc_sock(0, nodename.to_s)
+    raise SocketError, "getaddrinfo: Name or service not known" unless ips
+    ips.map { |ip| new(ip, service.to_i) }
+  end
+
+  def initialize(ip_address, ip_port)
+    @ip_address = ip_address
+    @ip_port = ip_port
+  end
+
+  def afamily = @ip_address.include?(":") ? 10 : 2
+  def ipv6? = afamily == 10
+  def ipv4? = afamily == 2
+
+  def connect(timeout: nil)
+    socket = Socket.__open(__mrbbc_sock(1, @ip_address, @ip_port, timeout))
+    return socket unless block_given?
+    begin
+      yield socket
+    ensure
+      socket.close unless socket.closed?
+    end
+  end
+end
+
+class BasicSocket
+  attr_accessor :autoclose, :sync
+
+  def self.__open(fd)
+    socket = allocate
+    socket.__adopt(fd)
+    socket
+  end
+
+  def __adopt(fd)
+    @fd = fd
+    @rbuf = "".b
+    @sync = true
+    @autoclose = true
+    self
+  end
+
+  def fileno
+    __check
+    @fd
+  end
+
+  def closed? = @fd.nil?
+  def to_io = self
+  def binmode = self
+  def flush = self
+
+  def close
+    return if @fd.nil?
+    fd = @fd
+    @fd = nil
+    __mrbbc_sock(4, fd)
+    nil
+  end
+
+  def __check
+    raise IOError, "closed stream" if @fd.nil?
+  end
+
+  def wait_readable(timeout = nil)
+    __check
+    return self unless @rbuf.empty?
+    __mrbbc_sock(5, @fd, false, timeout) ? self : nil
+  end
+
+  def wait_writable(timeout = nil)
+    __check
+    __mrbbc_sock(5, @fd, true, timeout) ? self : nil
+  end
+
+  def setsockopt(level, option = nil, value = nil)
+    __check
+    level = __level(level)
+    __mrbbc_sock(6, @fd, level, __option(level, option), value == true ? 1 : value == false ? 0 : value.to_i)
+    0
+  end
+
+  def __level(level)
+    case level.to_s
+    when "SOL_SOCKET", "SOCKET" then 1
+    when "IPPROTO_TCP", "TCP" then 6
+    else level.to_i
+    end
+  end
+
+  # (Linux's numbers)
+  def __option(level, option)
+    case option.to_s
+    when "SO_KEEPALIVE", "KEEPALIVE" then 9
+    when "SO_REUSEADDR", "REUSEADDR" then 2
+    when "TCP_NODELAY", "NODELAY" then 1
+    when "TCP_KEEPIDLE", "KEEPIDLE" then 4
+    when "TCP_KEEPINTVL", "KEEPINTVL" then 5
+    when "TCP_KEEPCNT", "KEEPCNT" then 6
+    else option.to_i
+    end
+  end
+
+  # the next bytes: nil at the end, :wait when none have come
+  def __recv(size)
+    __check
+    return __mrbbc_sock(2, @fd, size) if @rbuf.empty?
+    data = @rbuf.byteslice(0, size)
+    @rbuf = @rbuf.byteslice(data.bytesize, @rbuf.bytesize - data.bytesize)
+    data
+  end
+
+  def read_nonblock(size, buffer = nil, exception: true)
+    data = __recv(size)
+    if data == :wait
+      raise IO::EAGAINWaitReadable, "Resource temporarily unavailable - read would block" if exception
+      return :wait_readable
+    end
+    if data.nil?
+      raise EOFError, "end of file reached" if exception
+      return nil
+    end
+    buffer ? buffer.replace(data) : data
+  end
+
+  def write_nonblock(string, exception: true)
+    __check
+    sent = __mrbbc_sock(3, @fd, string.to_s)
+    return sent unless sent == :wait
+    raise IO::EAGAINWaitWritable, "Resource temporarily unavailable - write would block" if exception
+    :wait_writable
+  end
+
+  def readpartial(size, buffer = nil)
+    data = __recv(size)
+    while data == :wait
+      wait_readable
+      data = __recv(size)
+    end
+    raise EOFError, "end of file reached" if data.nil?
+    buffer ? buffer.replace(data) : data
+  end
+
+  def read(size = nil, buffer = nil)
+    result = "".b
+    until size && result.bytesize >= size
+      data = __recv(size ? size - result.bytesize : 16384)
+      break if data.nil?
+      data == :wait ? wait_readable : result << data
+    end
+    buffer&.replace(result)
+    return nil if size && size > 0 && result.empty?
+    buffer || result
+  end
+
+  def gets(separator = "\n", limit = nil, chomp: false)
+    __check
+    mark = separator.to_s.b
+    at = @rbuf.index(mark)
+    until at || (limit && @rbuf.bytesize >= limit)
+      data = __mrbbc_sock(2, @fd, 16384)
+      break if data.nil?
+      if data == :wait
+        __mrbbc_sock(5, @fd, false, nil)
+      else
+        @rbuf = @rbuf + data
+        at = @rbuf.index(mark)
+      end
+    end
+    return nil if @rbuf.empty?
+    size = at ? at + mark.bytesize : @rbuf.bytesize
+    size = limit if limit && limit < size
+    line = __recv(size)
+    chomp ? line.chomp(separator) : line
+  end
+
+  def readline(separator = "\n", limit = nil, chomp: false)
+    gets(separator, limit, chomp: chomp) || raise(EOFError, "end of file reached")
+  end
+
+  def eof?
+    __check
+    return false unless @rbuf.empty?
+    loop do
+      data = __mrbbc_sock(2, @fd, 1)
+      return true if data.nil?
+      if data == :wait
+        __mrbbc_sock(5, @fd, false, nil)
+      else
+        @rbuf = data
+        return false
+      end
+    end
+  end
+
+  def write(*strings)
+    __check
+    total = 0
+    strings.each do |string|
+      string = string.to_s.b
+      done = 0
+      while done < string.bytesize
+        sent = __mrbbc_sock(3, @fd, string.byteslice(done, string.bytesize - done))
+        sent == :wait ? wait_writable : done += sent
+      end
+      total += done
+    end
+    total
+  end
+
+  def <<(string)
+    write(string)
+    self
+  end
+
+  # a connected socket, as CRuby's
+  def connect_nonblock(address = nil, exception: true)
+    __check
+    raise Errno::EISCONN, "Socket is already connected" if exception
+    0
+  end
+end
+
+class IPSocket < BasicSocket
+end
+
+class Socket < BasicSocket
   AF_UNSPEC = 0
   AF_INET = 2
   AF_INET6 = 10
+  SOCK_STREAM = 1
+  SOL_SOCKET = 1
+  SO_REUSEADDR = 2
+  SO_KEEPALIVE = 9
+  IPPROTO_TCP = 6
+  TCP_NODELAY = 1
+  TCP_KEEPIDLE = 4
+  TCP_KEEPINTVL = 5
+  TCP_KEEPCNT = 6
+
+  def self.tcp(host, port, local_host = nil, local_port = nil, connect_timeout: nil, resolv_timeout: nil, open_timeout: nil, fast_fallback: true)
+    raise NotImplementedError, "a local address for a socket is not supported" if local_host || local_port
+    last = nil
+    socket = nil
+    Addrinfo.getaddrinfo(host, port).each do |address|
+      begin
+        socket = address.connect(timeout: connect_timeout || open_timeout)
+        break
+      rescue SystemCallError => e
+        last = e
+      end
+    end
+    raise last unless socket
+    return socket unless block_given?
+    begin
+      yield socket
+    ensure
+      socket.close unless socket.closed?
+    end
+  end
+end
+
+class TCPSocket < IPSocket
+  def self.for_fd(fd) = __open(fd)
+
+  def self.open(host, port, local_host = nil, local_port = nil, connect_timeout: nil, open_timeout: nil)
+    socket = __open(Socket.tcp(host, port, local_host, local_port, connect_timeout: connect_timeout || open_timeout).fileno)
+    return socket unless block_given?
+    begin
+      yield socket
+    ensure
+      socket.close unless socket.closed?
+    end
+  end
+
+  def self.new(host, port, local_host = nil, local_port = nil, connect_timeout: nil, open_timeout: nil)
+    self.open(host, port, local_host, local_port, connect_timeout: connect_timeout, open_timeout: open_timeout)
+  end
 end
 
 # StringIO: an IO over a String (Logger, ActiveSupport::Gzip::Stream < StringIO, Marshal and cache coders). The runtime has none;

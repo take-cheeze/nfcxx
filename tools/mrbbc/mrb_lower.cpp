@@ -21427,6 +21427,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           c.line("(eval (call void &\"mrbbc_global_variables\" " + c.reg(x[0]) + "))");
           break;
         }
+        // closed_world_prelude.rb's syscalls (mrbbc_sock), with self's vector
+        if (name == "__mrbbc_sock" && k == 0 && n != 15 && in.op != mrb::OP_SSENDB && sh.defined.count(name) == 0) {
+          const CallArgs ca = emit_call_args(c, "sockargv" + std::to_string(in.pc), c.reg(0), x[0], n, 0);
+          c.line("(eval (call void &\"mrbbc_sock\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          emit_unwind_check(c);
+          break;
+        }
         if (name == kGvarAlias) {  // the alias is collect_gvar_aliases's renaming: the call does nothing
           if (kind != Kind::Main || g_module_mode)
             throw Refused("refused: alias of a global variable outside the main program (pc " + std::to_string(in.pc) + ")");

@@ -427,6 +427,8 @@ void mrbbc_method_bind_call(MV *dst, MV *argv, long argc, long kw);
 void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk, long kw);
 void mrbbc_combination(MV *dst, const MV *recv, const MV *num, const MV *blk);
 void mrbbc_list_all_objects(void);
+/* the socket calls of closed_world_prelude.rb (a host runtime only: MRBBC_LIBUV) */
+void mrbbc_sock(MV *dst, MV *argv, long argc);
 void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
