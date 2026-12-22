@@ -202,6 +202,16 @@ static void nops(Arch arch, std::vector<uint8_t> &out, uint64_t n, bool after_da
 			out.insert(out.end(), {0x1f, 0x20, 0x03, 0xd5});
 		return;
 	}
+	static const uint8_t pattern32[8][8] = {
+		{0x90},
+		{0x66, 0x90},
+		{0x8d, 0x76, 0x00},
+		{0x8d, 0x74, 0x26, 0x00},
+		{0x2e, 0x8d, 0x74, 0x26, 0x00},
+		{0x8d, 0xb6, 0x00, 0x00, 0x00, 0x00},
+		{0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00},
+		{0x2e, 0x8d, 0xb4, 0x26, 0x00, 0x00, 0x00, 0x00},
+	};
 	static const uint8_t pattern[11][11] = {
 		{0x90},
 		{0x66, 0x90},
@@ -219,7 +229,8 @@ static void nops(Arch arch, std::vector<uint8_t> &out, uint64_t n, bool after_da
 		out.push_back(0x90);
 		n--;
 	}
-	if (n / 11 > 7) { // a jump over the rest
+	const size_t longest = arch == Arch::I386 ? 8 : 11;
+	if (n / longest > (arch == Arch::I386 ? 2 : 7)) { // a jump over the rest
 		if (n - 2 < 128) {
 			out.push_back(0xeb);
 			out.push_back((uint8_t)(n -= 2));
@@ -231,8 +242,9 @@ static void nops(Arch arch, std::vector<uint8_t> &out, uint64_t n, bool after_da
 		}
 	}
 	while (n) {
-		size_t k = std::min<uint64_t>(n, 11);
-		out.insert(out.end(), pattern[k - 1], pattern[k - 1] + k);
+		size_t k = std::min<uint64_t>(n, longest);
+		const uint8_t *b = arch == Arch::I386 ? pattern32[k - 1] : pattern[k - 1];
+		out.insert(out.end(), b, b + k);
 		n -= k;
 	}
 }
@@ -240,6 +252,19 @@ static void nops(Arch arch, std::vector<uint8_t> &out, uint64_t n, bool after_da
 static void store(std::vector<uint8_t> &out, uint64_t at, uint64_t v, int n) {
 	for (int i = 0; i < n; i++)
 		out[at + i] = (uint8_t)(v >> (8 * i));
+}
+
+static uint32_t i386_reloc(uint8_t type) {
+	switch (type) {
+	case R_32: case R_32S: return 1;
+	case R_PC32: return 2;
+	case R_PLT32: return 4;
+	case R_16: return 20;
+	case R_PC16: return 21;
+	case R_8: return 22;
+	case R_PC8: return 23;
+	default: refuse("relocation not supported");
+	}
 }
 
 // A field of the section: its value, or a relocation.
@@ -251,6 +276,7 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 		return x >= -half && x < (pcrel || type == R_32S ? half : 2 * half);
 	};
 	v = as.settle(v);
+	const bool difference = v.sub;
 	if (v.sub) { // x - y, y in this section, is relative to here
 		if (v.sub->sec != &s || pcrel)
 			refuse("difference of symbols in different sections");
@@ -299,7 +325,10 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 			store(s.out, at, (uint64_t)x, size);
 			return;
 		}
-		type = type == R_CALL || ((forced || t->global) && v.c == -4) ? R_PLT32 : R_PC32;
+		if (as.arch == Arch::I386)
+			type = R_PC32; // (an explicit @plt has its own type)
+		else
+			type = type == R_CALL || ((forced || t->global) && v.c == -4) ? R_PLT32 : R_PC32;
 		break;
 	case R_PC8: case R_PC16: case R_PC32: case R_PC64:
 		if (here && !t->global) {
@@ -320,16 +349,23 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 	bool absolute = type == R_64 || type == R_32 || type == R_32S || type == R_16 || type == R_8;
 	bool field = type >= A_FIRST && type <= A_LAST && !t->tls;
 	bool relative = type == R_PC8 || type == R_PC16 || type == R_PC32 || type == R_PC64 || type == R_PLT32;
+	// into a mergeable section gas keeps the symbol when there is an offset, and for what is relative: on i386 not for a call
+	bool keep = as.arch == Arch::I386 && relative && !difference ? v.c != -4 : relative || v.c;
 	// a local symbol becomes its section and an offset, where gas does that
 	if ((absolute || relative || field) && !forced && !t->global && !t->section_sym && !(t->sec->flags & 0x400) &&
-	    !((t->sec->flags & 0x10) && (relative || v.c)) && !(t->sec != &s && !t->sec->group.empty() && !t->temp())) {
+	    !((t->sec->flags & 0x10) && keep) && !(t->sec != &s && !t->sec->group.empty() && !t->temp())) {
 		v.c += (int64_t)as.addr(t);
 		t = t->sec->sym;
 		if (type == R_PLT32)
 			type = R_PC32;
 	}
 	t->in_reloc = true;
-	s.relocs.push_back({at, arm64 ? arm64_reloc(type) : type, t, v.c});
+	if (as.elf32()) { // the addend is in the field
+		if (t->name == "_GLOBAL_OFFSET_TABLE_")
+			refuse("reference to _GLOBAL_OFFSET_TABLE_");
+		store(s.out, at, (uint64_t)v.c, size);
+	}
+	s.relocs.push_back({at, arm64 ? arm64_reloc(type) : as.elf32() ? i386_reloc(type) : type, t, v.c});
 }
 
 static void convert(Asm &as, Section &s) {
@@ -453,7 +489,7 @@ struct Shdr {
 	const void *data = nullptr;
 };
 
-struct ElfSym {
+struct ElfSym { // (as in ELF64)
 	uint32_t name;
 	uint8_t info, other;
 	uint16_t shndx;
@@ -463,7 +499,16 @@ struct ElfRela {
 	uint64_t off, info;
 	int64_t addend;
 };
+struct ElfRel32 {
+	uint32_t off, info;
+};
+struct ElfSym32 {
+	uint32_t name, value, size;
+	uint8_t info, other;
+	uint16_t shndx;
+};
 static_assert(sizeof(ElfSym) == 24 && sizeof(ElfRela) == 24, "ELF layout");
+static_assert(sizeof(ElfSym32) == 16 && sizeof(ElfRel32) == 8, "ELF layout");
 
 } // namespace
 
@@ -471,6 +516,8 @@ std::string Asm::write() {
 	std::vector<Shdr> sh(1);
 	Strtab shstr, str;
 	line = 0;
+	const bool e32 = elf32();
+	const uint64_t word = e32 ? 4 : 8;
 
 	// group sections come first
 	std::vector<std::pair<std::string, std::vector<uint32_t>>> groups; // the signature, the contents
@@ -503,14 +550,15 @@ std::string Asm::write() {
 			sh.push_back(h);
 			continue;
 		}
-		h.name = shstr.add(".rela" + s.name) + 5; // the name is the end of that of its relocations
+		const uint32_t prefix = e32 ? 4 : 5;
+		h.name = shstr.add((e32 ? ".rel" : ".rela") + s.name) + prefix; // the name is the end of that of its relocations
 		sh.push_back(h);
 		Shdr r;
-		r.name = h.name - 5;
-		r.type = 4;
+		r.name = h.name - prefix;
+		r.type = e32 ? 9 : 4;
 		r.flags = 0x40 | (g ? 0x200 : 0);
-		r.align = 8;
-		r.entsize = 24;
+		r.align = word;
+		r.entsize = e32 ? 8 : 24;
 		r.info = (uint32_t)s.index;
 		if (g)
 			g->push_back((uint32_t)sh.size());
@@ -592,29 +640,46 @@ std::string Asm::write() {
 		h.size = 4 * groups[i].second.size();
 	}
 	std::deque<std::vector<ElfRela>> relas;
+	std::deque<std::vector<ElfRel32>> rels;
 	for (Section &s : sections) {
 		if (s.relocs.empty())
 			continue;
+		Shdr &h = sh[(size_t)s.index + 1];
+		h.link = symtab_index;
+		if (e32) {
+			rels.emplace_back();
+			std::vector<ElfRel32> &r = rels.back();
+			for (const Reloc &x : s.relocs) {
+				if (x.sym->index >= 1 << 24)
+					refuse("too many symbols");
+				r.push_back({(uint32_t)x.off, (uint32_t)x.sym->index << 8 | x.type});
+			}
+			h.data = r.data();
+			h.size = 8 * r.size();
+			continue;
+		}
 		relas.emplace_back();
 		std::vector<ElfRela> &r = relas.back();
 		r.reserve(s.relocs.size());
 		for (const Reloc &x : s.relocs)
 			r.push_back({x.off, (uint64_t)x.sym->index << 32 | x.type, x.addend});
-		Shdr &h = sh[(size_t)s.index + 1];
-		h.link = symtab_index;
 		h.data = r.data();
 		h.size = 24 * r.size();
 	}
+	std::vector<ElfSym32> syms32;
+	if (e32)
+		for (const ElfSym &s : locals)
+			syms32.push_back({s.name, (uint32_t)s.value, (uint32_t)s.size, s.info, s.other, s.shndx});
 	Shdr h;
 	if (locals.size() > 1) {
 		h.name = shstr.add(".symtab");
 		h.type = 2;
-		h.align = 8;
-		h.entsize = 24;
+		h.align = word;
+		h.entsize = e32 ? 16 : 24;
 		h.link = symtab_index + 1;
 		h.info = nlocal;
-		h.data = locals.data();
-		h.size = 24 * locals.size();
+		h.data = e32 ? (const void *)syms32.data() : locals.data();
+		h.size = h.entsize * locals.size();
 		sh.push_back(h);
 		h = Shdr();
 		h.name = shstr.add(".strtab");
@@ -630,8 +695,9 @@ std::string Asm::write() {
 	h.size = shstr.s.size();
 	sh.push_back(h);
 
-	std::string out(64, '\0');
-	size_t total = 64;
+	const size_t ehsize = e32 ? 52 : 64, shsize = e32 ? 40 : 64;
+	std::string out(ehsize, '\0');
+	size_t total = ehsize;
 	for (const Shdr &x : sh)
 		total += x.type == 8 ? 64 : x.size + x.align + 64;
 	out.reserve(total);
@@ -646,38 +712,45 @@ std::string Asm::write() {
 		if (sh[i].type != 8 && sh[i].size)
 			out.append((const char *)sh[i].data, sh[i].size);
 	}
-	out.resize((out.size() + 7) & ~(size_t)7);
+	out.resize((out.size() + word - 1) & ~(size_t)(word - 1));
 	uint64_t shoff = out.size();
+	if (e32 && shoff > INT32_MAX)
+		refuse("the object is too large");
+	const int w = (int)word; // the size of an address, an offset
 	for (const Shdr &x : sh) {
+		if (e32 && x.size > UINT32_MAX)
+			refuse("a section is too large");
 		le(x.name, 4);
 		le(x.type, 4);
-		le(x.flags, 8);
-		le(0, 8);
-		le(x.offset, 8);
-		le(x.size, 8);
+		le(x.flags, w);
+		le(0, w);
+		le(x.offset, w);
+		le(x.size, w);
 		le(x.link, 4);
 		le(x.info, 4);
-		le(x.type ? x.align : 0, 8);
-		le(x.entsize, 8);
+		le(x.type ? x.align : 0, w);
+		le(x.entsize, w);
 	}
 	std::string body;
 	body.swap(out);
 	out.assign("\x7f" "ELF\2\1\1\0\0\0\0\0\0\0\0\0", 16);
+	if (e32)
+		out[4] = 1;
 	if (gnu_osabi)
 		out[7] = 3;
 	le(1, 2);
-	le(arch == Arch::ARM64 ? 183 : 62, 2); // e_machine
+	le(arch == Arch::ARM64 ? 183 : e32 ? 3 : 62, 2); // e_machine
 	le(1, 4);
-	le(0, 8);
-	le(0, 8);
-	le(shoff, 8);
+	le(0, w);
+	le(0, w);
+	le(shoff, w);
 	le(0, 4);
-	le(64, 2);
+	le(ehsize, 2);
 	le(0, 2);
 	le(0, 2);
-	le(64, 2);
+	le(shsize, 2);
 	le(sh.size(), 2);
 	le(sh.size() - 1, 2);
-	body.replace(0, 64, out);
+	body.replace(0, ehsize, out);
 	return body;
 }

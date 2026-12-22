@@ -1,4 +1,4 @@
-// x86-64 instructions in AT&T syntax, with the encodings GNU as chooses.
+// x86-64 and i386 instructions in AT&T syntax, with the encodings GNU as chooses.
 #include "qbe-as.h"
 
 #include <climits>
@@ -53,7 +53,7 @@ struct Insn {
 	const char *raw = nullptr;
 	uint8_t nraw = 0;
 };
-enum { LOCK = 1, REP = 2, UNARY = 4, SCALAR = 8 };
+enum { LOCK = 1, REP = 2, UNARY = 4, SCALAR = 8, ONLY64 = 16, ONLY32 = 32 };
 
 const struct {
 	const char *n;
@@ -113,19 +113,20 @@ struct Raw {
 };
 #define RAW(n, s, f) {n, s, sizeof(s) - 1, f}
 const Raw raws[] = {
-	RAW("leave", "\xc9", 0), RAW("leaveq", "\xc9", 0), RAW("ud2", "\x0f\x0b", 0), RAW("nop", "\x90", REP),
+	RAW("leave", "\xc9", 0), RAW("leaveq", "\xc9", ONLY64), RAW("leavel", "\xc9", ONLY32), RAW("ud2", "\x0f\x0b", 0), RAW("nop", "\x90", REP),
 	RAW("endbr64", "\xf3\x0f\x1e\xfa", 0), RAW("mfence", "\x0f\xae\xf0", 0), RAW("lfence", "\x0f\xae\xe8", 0),
 	RAW("sfence", "\x0f\xae\xf8", 0), RAW("pause", "\xf3\x90", 0), RAW("rdtsc", "\x0f\x31", 0),
-	RAW("rdtscp", "\x0f\x01\xf9", 0), RAW("cpuid", "\x0f\xa2", 0), RAW("syscall", "\x0f\x05", 0), RAW("hlt", "\xf4", 0),
+	RAW("rdtscp", "\x0f\x01\xf9", 0), RAW("cpuid", "\x0f\xa2", 0), RAW("syscall", "\x0f\x05", ONLY64), RAW("hlt", "\xf4", 0),
 	RAW("int3", "\xcc", 0), RAW("cld", "\xfc", 0), RAW("std", "\xfd", 0), RAW("clc", "\xf8", 0), RAW("stc", "\xf9", 0),
 	RAW("cmc", "\xf5", 0), RAW("cli", "\xfa", 0), RAW("sti", "\xfb", 0), RAW("lahf", "\x9f", 0), RAW("sahf", "\x9e", 0),
-	RAW("cltd", "\x99", 0), RAW("cdq", "\x99", 0), RAW("cqto", "\x48\x99", 0), RAW("cqo", "\x48\x99", 0),
-	RAW("cwtd", "\x66\x99", 0), RAW("cltq", "\x48\x98", 0), RAW("cdqe", "\x48\x98", 0), RAW("cwtl", "\x98", 0),
-	RAW("cbtw", "\x66\x98", 0), RAW("pushf", "\x9c", 0), RAW("pushfq", "\x9c", 0), RAW("popf", "\x9d", 0),
-	RAW("popfq", "\x9d", 0), RAW("movsb", "\xa4", REP), RAW("movsl", "\xa5", REP), RAW("movsq", "\x48\xa5", REP),
-	RAW("stosb", "\xaa", REP), RAW("stosl", "\xab", REP), RAW("stosq", "\x48\xab", REP), RAW("lodsb", "\xac", REP),
-	RAW("lodsl", "\xad", REP), RAW("lodsq", "\x48\xad", REP), RAW("scasb", "\xae", REP), RAW("scasl", "\xaf", REP),
-	RAW("scasq", "\x48\xaf", REP), RAW("cmpsb", "\xa6", REP), RAW("cmpsl", "\xa7", REP), RAW("cmpsq", "\x48\xa7", REP),
+	RAW("cltd", "\x99", 0), RAW("cdq", "\x99", 0), RAW("cqto", "\x48\x99", ONLY64), RAW("cqo", "\x48\x99", ONLY64),
+	RAW("cwtd", "\x66\x99", 0), RAW("cltq", "\x48\x98", ONLY64), RAW("cdqe", "\x48\x98", ONLY64), RAW("cwtl", "\x98", 0),
+	RAW("cbtw", "\x66\x98", 0), RAW("pushf", "\x9c", 0), RAW("pushfq", "\x9c", ONLY64), RAW("pushfl", "\x9c", ONLY32), RAW("popf", "\x9d", 0),
+	RAW("popfq", "\x9d", ONLY64), RAW("popfl", "\x9d", ONLY32), RAW("pushal", "\x60", ONLY32),
+	RAW("popal", "\x61", ONLY32), RAW("movsb", "\xa4", REP), RAW("movsl", "\xa5", REP), RAW("movsq", "\x48\xa5", REP | ONLY64),
+	RAW("stosb", "\xaa", REP), RAW("stosl", "\xab", REP), RAW("stosq", "\x48\xab", REP | ONLY64), RAW("lodsb", "\xac", REP),
+	RAW("lodsl", "\xad", REP), RAW("lodsq", "\x48\xad", REP | ONLY64), RAW("scasb", "\xae", REP), RAW("scasl", "\xaf", REP),
+	RAW("scasq", "\x48\xaf", REP | ONLY64), RAW("cmpsb", "\xa6", REP), RAW("cmpsl", "\xa7", REP), RAW("cmpsq", "\x48\xa7", REP | ONLY64),
 	RAW("emms", "\x0f\x77", 0), RAW("fnop", "\xd9\xd0", 0), RAW("fchs", "\xd9\xe0", 0), RAW("fabs", "\xd9\xe1", 0),
 	RAW("ftst", "\xd9\xe4", 0), RAW("fxam", "\xd9\xe5", 0), RAW("fld1", "\xd9\xe8", 0), RAW("fldl2t", "\xd9\xe9", 0),
 	RAW("fldl2e", "\xd9\xea", 0), RAW("fldpi", "\xd9\xeb", 0), RAW("fldlg2", "\xd9\xec", 0), RAW("fldln2", "\xd9\xed", 0),
@@ -231,16 +232,18 @@ struct Table {
 		sized("lzcnt", make(F_LOAD, 0xf3, 1, 0xbd), false);
 		add("cmpxchg8b", make(F_RM, 0, 1, 0xc7, 1, LOCK));
 		add("cmpxchg16b", make(F_RM, 0, 1, 0xc7, 1, LOCK)).size = 8;
-		for (const char *n : {"jmp", "jmpq"})
-			add(n, make(F_JMP, 0, 0, 0xe9, 4));
-		for (const char *n : {"call", "callq"})
-			add(n, make(F_CALL, 0, 0, 0xe8, 2));
-		for (const char *n : {"push", "pushq"})
-			add(n, make(F_PUSH, 0, 0, 0xff, 6));
-		for (const char *n : {"pop", "popq"})
-			add(n, make(F_POP, 0, 0, 0x8f, 0));
-		for (const char *n : {"ret", "retq"})
-			add(n, make(F_RET, 0, 0, 0xc3, 0, REP));
+		static const struct {
+			const char *suffix;
+			uint8_t only;
+		} words[] = {{"", 0}, {"q", ONLY64}, {"l", ONLY32}};
+		for (auto &w : words) {
+			std::string x = w.suffix;
+			add("jmp" + x, make(F_JMP, 0, 0, 0xe9, 4, w.only));
+			add("call" + x, make(F_CALL, 0, 0, 0xe8, 2, w.only));
+			add("push" + x, make(F_PUSH, 0, 0, 0xff, 6, w.only));
+			add("pop" + x, make(F_POP, 0, 0, 0x8f, 0, w.only));
+			add("ret" + x, make(F_RET, 0, 0, 0xc3, 0, REP | w.only));
+		}
 		for (const char *n : {"bswap", "bswapl", "bswapq"})
 			add(n, make(F_BSWAP, 0, 1, 0xc8)).size = n[5] == 'l' ? 4 : n[5] == 'q' ? 8 : 0;
 		add("int", make(F_INT, 0, 0, 0xcd));
@@ -250,7 +253,7 @@ struct Table {
 		for (const char *n : {"repne", "repnz"})
 			add(n, make(F_PREFIX, 0, 0, 0xf2));
 		add("data16", make(F_PREFIX, 0, 0, 0x66));
-		add("rex64", make(F_PREFIX, 0, 0, 0x48));
+		add("rex64", make(F_PREFIX, 0, 0, 0x48, 0, ONLY64));
 		static const struct {
 			const char *n;
 			uint8_t map, op, ext;
@@ -363,6 +366,8 @@ struct Encoder {
 	uint8_t lock = 0, rep = 0;
 	Op ops[4];
 	int n = 0;
+	const bool i386 = as.arch == Arch::I386;
+	const Class address = i386 ? R32 : R64;
 	Encoder(Asm &a, std::string_view i) : as(a), name(i) {}
 	bool relaxed_got = false; // the instruction is one of those whose GOT load the linker may rewrite
 	bool is_lea = false;
@@ -398,6 +403,8 @@ struct Encoder {
 			}
 			refuse("register not supported: %" + std::string(r));
 		}
+		if (i386 && (o.cls == R64 || o.num > 7 || (o.cls == R8 && o.num > 3 && !o.high)))
+			refuse("register not supported on i386: %" + std::string(r));
 		return o;
 	}
 
@@ -474,6 +481,8 @@ struct Encoder {
 		if (!paren) {
 			o.v = as.expr(&o.rel);
 			o.disp = true;
+			if (i386 && o.v.constant() && o.v.c > INT32_MAX && o.v.c <= (int64_t)UINT32_MAX)
+				o.v.c = (int32_t)o.v.c;
 		}
 		if (!as.eat('('))
 			return o;
@@ -482,14 +491,14 @@ struct Encoder {
 			as.ws();
 			if (*as.p != '%')
 				refuse("register expected");
-			if (!strncmp(as.p, "%rip", 4)) {
+			if (!i386 && !strncmp(as.p, "%rip", 4)) {
 				as.p += 4;
 				o.rip = true;
 				return (int8_t)-1;
 			}
 			Op r = reg_operand();
-			if (r.cls != R64)
-				refuse("address register is not 64-bit");
+			if (r.cls != address)
+				refuse("address register not supported");
 			return (int8_t)r.num;
 		};
 		if (*as.p != ',' && *as.p != ')')
@@ -552,6 +561,8 @@ struct Encoder {
 				s = size_of(ops[k]);
 			} else if (ops[k].kind == Op::Reg)
 				bad();
+		if (i386 && s == 8)
+			bad();
 		if (!s)
 			refuse("operand size not known: " + std::string(name));
 		return s;
@@ -656,6 +667,10 @@ struct Encoder {
 		}
 		if (rm.rel == R_GOTPCREL)
 			refuse("@gotpcrel without %rip");
+		if (i386 && rm.base < 0 && rm.index < 0) {
+			as.byte(reg | 5);
+			return displacement(rm, trailing, rex);
+		}
 		int scale = rm.scale << 6, index = rm.index < 0 ? 4 : rm.index & 7;
 		if (rm.base < 0) {
 			as.byte(reg | 4);
@@ -825,6 +840,16 @@ struct Encoder {
 
 	// ---- instructions ----
 
+	// i386: between %al, %ax or %eax and an address
+	bool short_mov(const Op &m, const Op &r, int s, uint8_t op) {
+		if (!i386 || !m.mem() || m.base >= 0 || m.index >= 0 || r.num)
+			return false;
+		prefixes(&m, s, 0);
+		as.byte(op | (s > 1));
+		displacement(m, 0, false);
+		return true;
+	}
+
 	void want(int k) {
 		if (n != k)
 			bad();
@@ -834,7 +859,7 @@ struct Encoder {
 		want(1);
 		Op &t = ops[0];
 		if (t.star || t.kind != Op::Mem) {
-			if (!t.star || cc >= 0 || t.imm() || (t.kind == Op::Reg && t.cls != R64))
+			if (!t.star || cc >= 0 || t.imm() || (t.kind == Op::Reg && t.cls != address))
 				bad();
 			relaxed_got = true;
 			emit(4, 0, 0, 0xff, nullptr, i.ext, t); // 64-bit without REX.W
@@ -863,6 +888,12 @@ struct Encoder {
 		for (int k = 0; d->has_equ && d->equ.add && k < 100; k++)
 			d = d->equ.add;
 		bool defined = d->sec || d->has_equ || d->common;
+		if (i386) {
+			if (t.rel && defined)
+				refuse("@plt of a symbol defined here");
+			t.v.c -= 4;
+			return as.fixup(t.v, 4, t.rel ? R_PLT32 : R_PC32, true);
+		}
 		bool plt = t.rel || (!t.v.c && (s->weak || !defined || s->global || s->common));
 		t.v.c -= 4;
 		as.fixup(t.v, 4, plt ? R_CALL : R_PC32, true);
@@ -870,6 +901,10 @@ struct Encoder {
 
 	void run(const Insn &i) {
 		Op &a = ops[0], &b = ops[1];
+		if (i.flags & (i386 ? ONLY64 : ONLY32))
+			refuse("instruction not supported: " + std::string(name));
+		if (i386 && i.size == 8 && i.form != F_MOV)
+			bad();
 		if (lock && !((i.flags & LOCK) && i.form != F_SSE && n && (ops[n - 1].mem() || (i.form == F_XCHG && a.mem()))))
 			refuse("lock " + std::string(name) + " is not supported");
 		if (rep && (!(i.flags & REP) || (i.form != F_NONE && i.form != F_RET)))
@@ -979,9 +1014,11 @@ struct Encoder {
 			} else if (a.mem()) {
 				if (!b.gpr())
 					bad();
+				if (short_mov(a, b, s, 0xa0))
+					return;
 				relaxed_got = s >= 4;
 				emit(s, 0, 0, s > 1 ? 0x8b : 0x8a, &b, 0, a);
-			} else
+			} else if (!short_mov(b, a, s, 0xa2))
 				emit(s, 0, 0, s > 1 ? 0x89 : 0x88, &a, 0, b);
 			return;
 		}
@@ -1006,7 +1043,7 @@ struct Encoder {
 			want(2);
 			if (!a.mem() || a.seg || !b.gpr() || b.is(R8))
 				bad();
-			if (!a.rip && !b.is(R64) && (!a.v.constant() || (a.base < 0 && a.index < 0))) // gas picks another relocation
+			if (!i386 && !a.rip && !b.is(R64) && (!a.v.constant() || (a.base < 0 && a.index < 0))) // gas picks another relocation
 				bad();
 			is_lea = true;
 			emit(size(i, 1, 1), 0, 0, 0x8d, &b, 0, a);
@@ -1071,6 +1108,11 @@ struct Encoder {
 			int s = size(i, 0, 0);
 			if (a.imm())
 				bad();
+			if (i386 && i.op == 0xfe && a.gpr() && s > 1) {
+				prefixes(nullptr, s, 0);
+				as.byte(0x40 | i.ext << 3 | a.num);
+				return;
+			}
 			return emit(s, 0, 0, i.op | (s > 1), nullptr, i.ext, a);
 		}
 		case F_XCHG: {
@@ -1080,7 +1122,7 @@ struct Encoder {
 			int s = size(i, 0, 1);
 			if (a.gpr() && b.gpr() && s > 1 && (a.num == 0 || b.num == 0)) {
 				const Op &o = a.num == 0 ? b : a;
-				if (o.num || s != 4) { // xchgl %eax, %eax clears the upper half: not a nop
+				if (o.num || s != 4 || i386) { // xchgl %eax, %eax clears the upper half: not a nop
 					if (!o.num && s == 8) { // xchgq %rax, %rax is gas's nop
 						as.byte(0x90);
 						return;
@@ -1138,19 +1180,20 @@ struct Encoder {
 		case F_PUSH:
 			want(1);
 			if (a.imm()) {
-				if (imm8(a, 8)) {
+				const int s = i386 ? 4 : 8;
+				if (imm8(a, s)) {
 					as.byte(0x6a);
 					as.byte((int)a.v.c);
 				} else {
 					as.byte(0x68);
-					immediate(a, 8);
+					immediate(a, s);
 				}
 				return;
 			}
 			[[fallthrough]];
 		case F_POP:
 			want(1);
-			if (a.is(R64)) {
+			if (a.is(address)) {
 				rex(false, nullptr, &a);
 				as.byte((i.form == F_PUSH ? 0x50 : 0x58) | (a.num & 7));
 			} else if (a.mem())
@@ -1295,6 +1338,8 @@ void Asm::instruction(std::string_view name) {
 			refuse("instruction not supported: " + std::string(e.name));
 		const Insn &i = it->second;
 		if (i.form == F_PREFIX) {
+			if ((i.flags & ONLY64) && arch == Arch::I386)
+				refuse("instruction not supported: " + std::string(e.name));
 			if (at_end()) { // on its own
 				if (e.lock || e.rep)
 					refuse("two prefixes");

@@ -1,7 +1,7 @@
 # The assembler for QBE's output
 
-`tools/qbe-as` assembles what QBE (`amd64_sysv`, `arm64`) and Path B write into an x86-64 or arm64 ELF object (`--arch=x86_64`,
-`--arch=arm64`; the host's by default). Path B's driver uses it when asked:
+`tools/qbe-as` assembles what QBE (`amd64_sysv`, `i386`, `arm64`) and Path B write into an x86-64, i386 or arm64 ELF object
+(`--arch=x86_64`, `--arch=i386`, `--arch=arm64`; the host's by default). Path B's driver uses it when asked:
 
 ```
 NFCXX_PATHB_AS=qbe-as ./nfcxx a.cpp -o a
@@ -9,7 +9,7 @@ NFCXX_PATHB_AS=qbe-as ./nfcxx a.cpp -o a
 
 `scripts/pathb-cc.rb` then builds it on first use (`scripts/qbe-as.rb`, into `build/qbe-as`) and runs it in place of
 `cc -c`. Unset or `gas` keeps GNU as. It is used for x86-64 and arm64 (`PATHB_QBE_TARGET=arm64`, or an arm64
-host) Linux objects only: `--i386`, `--target=mingw64`, `--target=csky` and the other hosts keep their assemblers. The linker is still the toolchain's.
+host) and `--i386` Linux objects only: `--m16`, `--target=mingw64`, `--target=csky` and the other hosts keep their assemblers. The linker is still the toolchain's.
 
 Two in-process compilers use it by default, with `cc` for what it refuses:
 
@@ -44,7 +44,10 @@ exclusive and acquire/release accesses, and the `:lo12:`, `:got:`, `:got_lo12:`,
 pools (`ldr x0, =5`), symbols as immediates, later architectures (LSE, SVE), LEB128 in code, and alignment after data that is not
 a multiple of 4 bytes.
 
-The parts for one architecture are `x86.cpp` and `arm64.cpp`; `parse.cpp`, `object.cpp` and `dwarf.cpp` are shared.
+On i386 it takes the same instructions less those of 64-bit mode. Not: the GOT and thread-local operands (QBE's `i386` writes
+none), 16-bit code.
+
+The parts for one architecture are `x86.cpp` (both x86 ones) and `arm64.cpp`; `parse.cpp`, `object.cpp` and `dwarf.cpp` are shared.
 
 ## GNU as behaviour that is easy to get wrong
 
@@ -57,6 +60,8 @@ The parts for one architecture are `x86.cpp` and `arm64.cpp`; `parse.cpp`, `obje
   prefix on its own it starts with a one-byte nop.
 - A reference to a mergeable section keeps its symbol, even a `.L` one, when it is relative or has an offset.
 - Local commons (`.local` and `.comm`) go behind everything else in `.bss`.
+- i386 objects have `.rel` sections, with the addend in the field; a call is `R_386_PC32` unless it says `@PLT`; `%eax` and an
+  address have a short `mov`, and the padding is made of `lea`, with a jump from 24 bytes on.
 - On arm64 every section has a symbol, and mapping symbols (`$x`, `$d`) mark where code and data change. In data sections `$d` comes
   only with the first alignment or fill, `.eh_frame`'s is behind the contents of the first CIE, and one that nothing follows is
   dropped.
@@ -73,4 +78,4 @@ either; not starting the `cc` driver saves another 1.5 ms.
 `tests/qbe-as/run.sh` compares objects with GNU as's (for arm64: `aarch64-linux-gnu-as` on another host) for its cases, every padding length, random sources, QBE's tests and Path
 B's output, checks what must be refused and the library (`lib.c`, 8 threads), and runs programs built with it (the arm64 ones under
 qemu-user). `scripts/qbe-as-check.rb FILE.s...` compares the two
-assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones. Both take `--arch=arm64`.
+assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones. Both take `--arch=`.

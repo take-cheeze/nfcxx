@@ -1,8 +1,8 @@
 #!/bin/bash
-# tools/qbe-as, the x86-64 and arm64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
-# and cases-arm64/, code paddings of every length, random sources, QBE's own tests and Path B's output; what it must refuse; the
+# tools/qbe-as, the x86-64, i386 and arm64 assembler: its objects against GNU as's (scripts/qbe-as-check.rb) for the sources in cases/
+# and cases-*/, code paddings of every length, random sources, QBE's own tests and Path B's output; what it must refuse; the
 # library; and the driver's NFCXX_PATHB_AS. Path B's output and the driver need the Path B harness (scripts/setup-pathb.sh) and
-# build/qbe. The x86-64 part needs an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
+# build/qbe. The x86 parts need an x86-64 host, the arm64 part an arm64 one or aarch64-linux-gnu-as (and for the program that
 # is run, aarch64-linux-gnu-gcc and qemu-aarch64).
 #   tests/qbe-as/run.sh   (QBE_AS_FUZZ: random sources, default 1000; QBE_AS_SEED; JOBS)
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -152,12 +152,49 @@ Q
     "${cross}g++" "$work/a64cc.o" -o "$work/a64cc.out" && [ "$($run "$work/a64cc.out")" = "$program_out" ] || { echo "FAIL arm64 driver"; fail=1; }
   check "arm64 driver" --arch=arm64 "$work"/a64cc/*.s
 }
+i386_tests() {
+  check "i386 cases" --arch=i386 tests/qbe-as/cases-i386/*.s
+  fuzz i386
+  check "i386 random sources" --arch=i386 "$work"/fuzz-i386/*/*.s
+  refuses i386 <<'L'
+\tmovq %rax, %rbx
+\tmovl (%rax), %eax
+\tmovl foo(%rip), %eax
+\tmovb %sil, %al
+\tmovl %r8d, %eax
+\taddps %xmm8, %xmm0
+\tpushq $1
+\tcqto
+\tcmpq $1, (%eax)
+\tcvtsi2sdq (%eax), %xmm0
+\tmovl foo@GOT(%ebx), %eax
+\taddl $_GLOBAL_OFFSET_TABLE_, %ebx
+\tmovw (%bx), %ax
+\t.code16gcc
+\t.code64
+\t.quad foo
+L
+  if [ -x build/qbe/qbe ]; then
+    qbe_tests i386
+    check "QBE's tests for i386" --arch=i386 "$work"/qbe-i386/*.s
+  fi
+  [ -x "${PATHB_CPFE:-build/pathb/cmake/bin/cpfe}" ] || return
+  local c o=()
+  for c in tests/pathb-i386/cases/{basic,calls,misc}.c; do
+    for o in "" --regparm=3 -g; do
+      NFCXX_PATHB_AS=qbe-as scripts/pathb-cc.rb --i386 $o --keep="$work/i386$o" -c "$c" -o "$work/i386.o" && [ "$(od -An -tx1 -j4 -N1 "$work/i386.o")" = " 01" ] ||
+        { echo "FAIL i386 driver: $c $o"; fail=1; }
+    done
+  done
+  check "Path B's output for i386" --arch=i386 "$work"/i386*/*.s
+}
 [ $arm64 = 1 ] && arm64_tests || echo "qbe-as: no GNU as for arm64: that part is skipped"
 if [ $x86 = 0 ]; then
   library tests/qbe-as/cases-arm64/*.s
   [ $fail = 0 ] && echo "qbe-as: ok"
   exit $fail
 fi
+i386_tests
 
 check cases tests/qbe-as/cases/*.s
 check "without relaxed GOT relocations" --as-opt=-mrelax-relocations=no tests/qbe-as/cases/*.s

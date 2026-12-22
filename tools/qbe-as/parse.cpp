@@ -99,7 +99,7 @@ void Asm::align(uint64_t bytes, int fill, uint32_t max) {
 	Frag f;
 	f.kind = Frag::Align;
 	f.p2 = (uint8_t)__builtin_ctzll(bytes);
-	f.code = (fill < 0 || (fill == 0x90 && arch == Arch::X86_64)) && cur->exec();
+	f.code = (fill < 0 || (fill == 0x90 && arch != Arch::ARM64)) && cur->exec();
 	f.after_data = cur->after_data;
 	f.fill = fill < 0 ? 0 : (uint8_t)fill;
 	if (cur->nobits() && f.fill)
@@ -126,6 +126,8 @@ void Asm::data_value(const Value &v, int size, uint8_t rel) {
 	}
 	if (arch == Arch::ARM64 && (cur->exec() || cur->mapping == 'x'))
 		map('d');
+	if (elf32() && (rel || (size == 8 && !v.constant())))
+		refuse("relocation not supported in data");
 	if (rel) {
 		if (rel == R_TPOFF32 && size == 8)
 			rel = R_TPOFF64;
@@ -290,7 +292,7 @@ struct Parser {
 			refuse("expression expected");
 		v.add = as.sym(n);
 		if (*as.p == '@') {
-			if (as.arch != Arch::X86_64)
+			if (as.arch == Arch::ARM64)
 				refuse("relocation not supported");
 			as.p++;
 			std::string s;
@@ -303,7 +305,7 @@ struct Parser {
 			            {"tlsgd", R_TLSGD}, {"tlsld", R_TLSLD}, {"dtpoff", R_DTPOFF32}};
 			for (auto &r : rels)
 				if (s == r.n) {
-					if (!rel || *rel)
+					if (!rel || *rel || (as.arch == Arch::I386 && r.r != R_PLT32))
 						break;
 					*rel = r.r;
 					if (r.r != R_PLT32)
@@ -542,7 +544,7 @@ void Asm::section_directive(bool push) {
 		s = old->second;
 	else {
 		if (type >= 14 && type <= 16)
-			entsize = 8;
+			entsize = (uint32_t)address_size();
 		s = section(n, group, type, given ? flags : dflags, entsize);
 	}
 	if (push)
@@ -598,7 +600,7 @@ void Asm::directive(std::string_view d) {
 			refuse("directive not supported in code: " + str(d));
 		if ((what == D_ASCII || what == D_ASCIZ) && (cur->exec() || cur->mapping == 'x'))
 			map('d');
-	} else if (what == D_INST || what == D_ARCH || d == ".xword" || d == ".dword")
+	} else if ((what == D_NOTHING && arch != Arch::X86_64) || what == D_INST || what == D_ARCH || d == ".xword" || d == ".dword")
 		refuse("directive not supported: " + str(d));
 	auto symbol = [&]() {
 		std::string_view n = name();

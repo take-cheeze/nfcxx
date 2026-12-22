@@ -117,7 +117,7 @@ qbemir (`undefined symbol __pathb_asm_...`).
 
 Now `qbemir_add_il` gathers the decoded texts of every unit (each distinct text once: two units with the same asm have
 the same weak helper), and `qbemir_link`, before MIR links, has an assembler make an object of them
-(on x86-64 `tools/qbe-as` in process, `build/qbe-mir/libqbe-as.so`; for what it refuses, without that library, with
+(on x86-64 and arm64 `tools/qbe-as` in process, `build/qbe-mir/libqbe-as.so`; for what it refuses, without that library, with
 `QBEMIR_AS=gas` and on other targets `${CC:-cc} -c -x assembler`, one child process per context) and loads that object in process (`qbemir-elf.c`): the
 sections copied into a mapping, the code part made read and execute, the relocations applied. The object's undefined
 symbols are looked up as an asm operand means them: the IL's definitions, local ones too (`"m"(static_var)`,

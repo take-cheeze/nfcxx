@@ -4,7 +4,7 @@
 # Assembles each FILE.s with qbe-as and with GNU as and compares the two objects: every section's header, bytes and
 # relocations, the groups and the symbols. Section, symbol and relocation order are not compared, and strings a debug
 # section refers to are compared by their text (the producer's differs).
-# Usage: scripts/qbe-as-check.rb [-v] [--arch=x86_64|arm64] [--allow-refused] [--as-opt=OPT] FILE.s...   (AS, QBE_AS_BIN)
+# Usage: scripts/qbe-as-check.rb [-v] [--arch=x86_64|i386|arm64] [--allow-refused] [--as-opt=OPT] FILE.s...   (AS, QBE_AS_BIN)
 #   A file qbe-as refuses (status 3) that GNU as takes is a failure, unless --allow-refused.
 require "tmpdir"
 require "open3"
@@ -13,18 +13,19 @@ require "etc"
 ROOT = File.expand_path("..", __dir__)
 ARCH = ARGV.grep(/\A--arch=/).last.to_s.delete_prefix("--arch=").then { |a| a.empty? ? "x86_64" : a }
 ARGV.reject! { |a| a.start_with?("--arch=") }
-abort "qbe-as-check: --arch is x86_64 or arm64" unless %w[x86_64 arm64].include?(ARCH)
+abort "qbe-as-check: --arch is x86_64, i386 or arm64" unless %w[x86_64 i386 arm64].include?(ARCH)
 cross = ARCH == "arm64" && RbConfig::CONFIG["host_cpu"] !~ /aarch64|arm64/ ? "aarch64-linux-gnu-as" : "as"
 GAS = ENV["AS"].to_s.empty? ? cross : ENV["AS"]
-GAS_OPTS = ARCH == "x86_64" ? ["--64"] : []
+GAS_OPTS = { "x86_64" => ["--64"], "i386" => ["--32"] }.fetch(ARCH, [])
 OURS = ENV["QBE_AS_BIN"].to_s.empty? ? File.join(ROOT, "build/qbe-as/qbe-as") : ENV["QBE_AS_BIN"]
 
 def read_obj(path)
   d = File.binread(path)
-  shoff = d[40, 8].unpack1("Q<")
-  num, strndx = d[60, 4].unpack("vv")
+  e32 = d.getbyte(4) == 1
+  shoff = e32 ? d[32, 4].unpack1("V") : d[40, 8].unpack1("Q<")
+  num, strndx = d[e32 ? 48 : 60, 4].unpack("vv")
   shdrs = (0...num).map do |i|
-    name, type, fl, _addr, off, size, link, info, align, ent = d[shoff + 64 * i, 64].unpack("VVQ<4VVQ<2")
+    name, type, fl, _addr, off, size, link, info, align, ent = (e32 ? d[shoff + 40 * i, 40].unpack("V*") : d[shoff + 64 * i, 64].unpack("VVQ<4VVQ<2"))
     { name_off: name, type: type, flags: fl, size: size, link: link, info: info, align: align, ent: ent,
       data: type == 8 ? "" : d[off, size] }
   end
@@ -32,8 +33,12 @@ def read_obj(path)
   shdrs.each { |h| h[:name] = str.(shdrs[strndx][:data], h[:name_off]) }
   symtab = shdrs.find { |h| h[:type] == 2 }
   strtab = symtab ? shdrs[symtab[:link]][:data] : ""
-  syms = (0...(symtab ? symtab[:size] / 24 : 0)).map do |i|
-    name, info, other, shndx, value, size = symtab[:data][24 * i, 24].unpack("VCCvQ<Q<")
+  syms = (0...(symtab ? symtab[:size] / (e32 ? 16 : 24) : 0)).map do |i|
+    if e32
+      name, value, size, info, other, shndx = symtab[:data][16 * i, 16].unpack("VVVCCv")
+    else
+      name, info, other, shndx, value, size = symtab[:data][24 * i, 24].unpack("VCCvQ<Q<")
+    end
     { name: str.(strtab, name), value: value, size: size, info: info, other: other, shndx: shndx }
   end
   group_of = {}
@@ -54,20 +59,28 @@ def read_obj(path)
   ids = syms.map(&sym_id)
   sections = {}
   relas = {}
-  shdrs.each { |r| relas[r[:info]] = r if r[:type] == 4 }
+  shdrs.each { |r| relas[r[:info]] = r if [4, 9].include?(r[:type]) }
   shdrs.each_with_index do |h, i|
-    next if i == 0 || [2, 3, 4, 17].include?(h[:type])
-    relocs = relas[i] ? relas[i][:data].unpack("Q<*").each_slice(3).map do |off, inf, add|
+    next if i == 0 || [2, 3, 4, 9, 17].include?(h[:type])
+    entries = relas[i] ? relas[i][:data].unpack(e32 ? "V*" : "Q<*").each_slice(e32 ? 2 : 3).to_a : []
+    relocs = entries.map do |off, inf, add|
+      # (REL: the addend is in the section's bytes, which are compared)
+      inf = (inf >> 8) << 32 | (inf & 255) if e32
       s = syms[inf >> 32]
-      add = [add].pack("Q<").unpack1("q<")
+      add = e32 ? 0 : [add].pack("Q<").unpack1("q<")
+      add = h[:data][off, 4].unpack1("V") if e32 && h[:type] != 8 && s[:info] & 15 == 3 && shdrs[s[:shndx]][:name] == ".debug_str"
       if s[:info] & 15 == 3 && shdrs[s[:shndx]][:name] == ".debug_str"
         text = str.(shdrs[s[:shndx]][:data], add)
         [off, inf & 0xffffffff, :string, text.sub(/\A(GNU AS|qbe-as) [0-9.]+\z/, "producer")]
       else
         [off, inf & 0xffffffff, ids[inf >> 32], add]
       end
-    end : []
+    end
     data = h[:data]
+    if e32 # the offsets of strings, which are compared as such
+      data = data.dup
+      relocs.each { |off, _, kind| data[off, 4] = "\0\0\0\0" if kind == :string }
+    end
     size = h[:size]
     if h[:name] == ".debug_str"
       data = data.sub(/(GNU AS|qbe-as) [0-9.]+\0/, "producer\0")
@@ -108,7 +121,7 @@ verbose = !ARGV.delete("-v").nil?
 allow = !ARGV.delete("--allow-refused").nil?
 opts, files = ARGV.partition { |a| a.start_with?("--as-opt=") }
 opts = opts.map { |a| a.delete_prefix("--as-opt=") }
-abort "usage: qbe-as-check.rb [-v] [--arch=x86_64|arm64] [--allow-refused] [--as-opt=OPT] FILE.s..." if files.empty?
+abort "usage: qbe-as-check.rb [-v] [--arch=x86_64|i386|arm64] [--allow-refused] [--as-opt=OPT] FILE.s..." if files.empty?
 abort "qbe-as-check: no #{OURS} (scripts/qbe-as.rb builds it)" unless File.executable?(OURS)
 Dir.mktmpdir("qbe-as-check") do |tmp|
   queue = Queue.new

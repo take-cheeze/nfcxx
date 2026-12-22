@@ -1,4 +1,4 @@
-// qbe-as: the ELF assembler for the assembly QBE (amd64_sysv, arm64) and Path B write. What it accepts it assembles as
+// qbe-as: the ELF assembler for the assembly QBE (amd64_sysv, i386, arm64) and Path B write. What it accepts it assembles as
 // GNU as does; anything else it refuses, for the caller to hand to another assembler. The command is main.cpp (a refusal
 // is exit status 3), the library lib.cpp (libqbe-as.h).
 #pragma once
@@ -14,7 +14,7 @@ struct Refusal {
 };
 [[noreturn]] void refuse(const std::string &msg); // throws a Refusal; Asm::assemble adds file:line
 
-enum class Arch : uint8_t { X86_64, ARM64 };
+enum class Arch : uint8_t { X86_64, I386, ARM64 };
 #if defined(__aarch64__)
 constexpr Arch HOST_ARCH = Arch::ARM64;
 #else
@@ -145,6 +145,8 @@ struct Asm {
 	Arch arch = HOST_ARCH;
 	std::string input, comp_dir;
 	bool relax_relocs = true, noexecstack = false;
+	bool elf32() const { return arch == Arch::I386; }
+	int address_size() const { return elf32() ? 4 : 8; }
 
 	const char *p = nullptr; // the cursor
 	int line = 1;

@@ -1,9 +1,9 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #
-# Random x86-64 or arm64 sources for scripts/qbe-as-check.rb, of the forms qbe-as takes: every instruction form QBE and Path B
+# Random x86-64, i386 or arm64 sources for scripts/qbe-as-check.rb, of the forms qbe-as takes: every instruction form QBE and Path B
 # use, and functions that stress branch relaxation, alignment, unwind and line tables, symbols and sections.
-# Usage: scripts/qbe-as-fuzz.rb [--arch=x86_64|arm64] DIR [COUNT] [SEED]
+# Usage: scripts/qbe-as-fuzz.rb [--arch=x86_64|i386|arm64] DIR [COUNT] [SEED]
 require "fileutils"
 
 class Gen
@@ -27,7 +27,7 @@ class Gen
   end
 
   def pick(*a) = a[@r.rand(a.size)]
-  def reg(s) = "%#{pick(*REGS[s])}"
+  def reg(s) = "%#{pick(*self.class::REGS[s])}"
   def xmm = "%xmm#{@r.rand(16)}"
   def ymm = "%ymm#{@r.rand(16)}"
   def size(byte: true) = byte ? pick("b", "w", "l", "q") : pick("w", "l", "q")
@@ -210,6 +210,50 @@ class Gen
   end
 end
 
+# The same with 32-bit registers, less what is x86-64's alone.
+class I386Gen < Gen
+  REGS = { "b" => %w[al cl dl bl ah ch dh bh], "w" => W.first(8), "l" => L.first(8), "q" => L.first(8) }.freeze
+
+  def xmm = "%xmm#{@r.rand(8)}"
+  def ymm = "%ymm#{@r.rand(8)}"
+
+  def mem
+    b = reg("l")
+    i = reg("l").sub("sp", "ax")
+    d = pick(disp, disp, "0xfffffff8", "0x80001234")
+    a = pick("#{disp}(#{b})", "#{d}(#{b})", "#{d}(#{b}, #{i}, #{pick(1, 2, 4, 8)})", "#{disp}(#{b},#{i})", "#{d}(,#{i},#{pick(2, 4, 8)})", sym, "#{sym}+#{@r.rand(1..90)}",
+             "#{sym}-#{@r.rand(1..9)}", "0x#{@r.rand(1 << 32).to_s(16)}", "#{sym}(#{b})", "#{sym}+4(,#{i},8)")
+    @r.rand(12).zero? ? "%#{pick("f", "g")}s:#{a}" : a
+  end
+
+  def insn
+    return pick("pushl $#{sym}", "leal #{sym}, #{reg("l")}", "leal #{sym}+3(#{reg("l")}), #{reg("l")}", "pushfl", "popfl", "pushal", "popal", "leavel", "cmpxchg8b #{mem}", "addl $#{sym}, #{rm("l")}") if @r.rand(20).zero?
+    loop do
+      s = super.sub(/\A(push|pop)q /, "\\1l ").sub("bswapq", "bswapl").sub(", %esp, ", ", %eax, ")
+      op = s.sub(/\A(rep|repz|repe|repne|lock) /, "")
+      return s unless op =~ /\A(cqto|cltq|syscall|movslq|movabsq|cmpxchg16b)/ || s =~ /\Amovq .*, %e|%rip|%r[a-z0-9]|@|q %(e|[a-d][xlh]|[sbd][pi])/ || (op =~ /\A[a-z0-9]+q\b/ && op !~ /\A(p(?!opcnt)|v|fi|movq %xmm\d, |movq .*%xmm)/)
+    end
+  end
+
+  def branch(labels)
+    t = pick(*labels)
+    case @r.rand(12)
+    when 0..5 then "j#{pick(*CC)} #{t}"
+    when 6..8 then "jmp #{t}"
+    when 9 then "#{pick("call", "calll")} #{pick(sym, "ext@plt", "ext@PLT", t, "*#{reg("l")}", "*#{mem}")}"
+    when 10 then "jmp #{pick("ext", "glob", "loc", "hid", "ext@plt", "*#{reg("l")}", "*tab(,%eax,4)")}"
+    else "j#{pick(*CC)} #{pick("ext", "glob", "loc", "wk", "ext+4")}"
+    end
+  end
+
+  def data(labels) = super.sub(/\.quad (?=[A-Za-z.])/, ".long ")
+  def prologue = ["\tpushl %ebp", "\t.cfi_def_cfa_offset 8", "\t.cfi_offset %ebp, -8", "\tmovl %esp, %ebp", "\t.cfi_def_cfa_register %ebp"]
+  def cfi_insn = pick("\t.cfi_offset %ebx, -12", "\t.cfi_offset 6, -#{4 * @r.rand(3..40)}", "\t.cfi_def_cfa %esp, 4", "\t.cfi_adjust_cfa_offset 4", "\t.cfi_escape 0x2e, 0x10")
+  def lcom_use = "\tmovl lcom, %eax"
+  def tls_use = []
+  def file = super.gsub(/\.quad (?=[A-Za-z.])/, ".long ")
+end
+
 # The forms of arm64.cpp: valid ones, as a source with one that qbe-as refuses tells nothing. (What only one of the two
 # takes was found with random operands instead; the encoder's tables are the list of the mnemonics.)
 class Arm64Gen < Gen
@@ -345,9 +389,9 @@ end
 
 if $PROGRAM_NAME == __FILE__
   arch = ARGV.grep(/\A--arch=/).last
-  gen = { nil => Gen, "--arch=x86_64" => Gen, "--arch=arm64" => Arm64Gen }[arch] or abort "qbe-as-fuzz: #{arch}?"
+  gen = { nil => Gen, "--arch=x86_64" => Gen, "--arch=i386" => I386Gen, "--arch=arm64" => Arm64Gen }[arch] or abort "qbe-as-fuzz: #{arch}?"
   dir, count, seed = ARGV.reject { |a| a.start_with?("--arch=") }
-  abort "usage: qbe-as-fuzz.rb [--arch=x86_64|arm64] DIR [COUNT] [SEED]" unless dir
+  abort "usage: qbe-as-fuzz.rb [--arch=x86_64|i386|arm64] DIR [COUNT] [SEED]" unless dir
   FileUtils.mkdir_p(dir)
   seed = (seed || 1).to_i
   (count || 200).to_i.times { |i| File.write(File.join(dir, format("f%05d.s", i)), gen.new(seed * 1_000_003 + i).file) }

@@ -56,7 +56,7 @@ def own_assembler?(target, asopt, s_path, out, err)
   return false if as.empty? || as == "gas"
 
   die("pathb-cc: NFCXX_PATHB_AS=#{as}: qbe-as or gas") unless as == "qbe-as"
-  arch = { "amd64_sysv" => "x86_64", "arm64" => "arm64" }[target] or return false
+  arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64" }[target] or return false
 
   exe = File.join(ROOT, "build", "qbe-as", "qbe-as")
   srcs = %w[qbe-as.h main.cpp parse.cpp x86.cpp arm64.cpp object.cpp dwarf.cpp].map { |f| File.join(ROOT, "tools", "qbe-as", f) }
@@ -657,7 +657,7 @@ elsif mingw == 1
 elsif !ENV["NFCXX_GCC"].to_s.empty?
   # cosmocc does not take assembly input; the QBE output is x86_64 ELF, as gcc-cc does (--cosmo)
   run!("as", *asopt, "-o", out, s_path)
-elsif cc32.empty? && own_assembler?(qbe_target, asopt, s_path, out, File.join(tmp, "#{n}.as"))
+elsif m16 == 0 && own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File.join(tmp, "#{n}.as"))
   # done
 else
   asw = asopt.map { |x| "-Wa,#{x}" }
