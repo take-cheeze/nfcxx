@@ -780,3 +780,9 @@ builds, and the Resource's (empty) included modules and Edition.
 checks) against CRuby. Both define their accessors with a splatted constant. `batch11_fixtures.rb` supplies JSON.load_file,
 ActiveSupport's `truncate`, `ends_with?`, `in?` and `with_indifferent_access`, and the user, group, associated-group and
 name-suggester classes. `Auth::Result` found that equal Hashes were distinct keys.
+
+## Batch 12
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch12.rb` compiles `discourse_connect_base.rb`, `has_errors.rb`, `post_action_result.rb`
+and `rake_helpers.rb` whole (six groups, 36 checks) against CRuby. `batch12_fixtures.rb` supplies durations, Rack's query codec,
+Base64, CGI, an HMAC stand-in, ActiveModel::Errors and Rails.env. It found that `raise object, message` was a TypeError.

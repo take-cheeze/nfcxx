@@ -1,0 +1,1 @@
+- mrbbc runtime: `raise object, message` of an exception object raises a copy with that message instead of a TypeError.

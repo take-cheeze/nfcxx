@@ -7956,6 +7956,21 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     mrbbc_getiv(&message, first, "mesg");
     raise_new(obj_of(first)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "", first);
   }
+  /* raise object, message: object.exception(message), a clone of the object carrying the message (the object keeps its own) */
+  if (tag_of(first) == MRBBC_OBJ && n == 2 && exception_class(obj_of(first)->cls)) {
+    MClass *c = obj_of(first)->cls;
+    MV r[2];
+    MrbbcGCFrame frame;
+    if (find_chain(c, "exception", NULL, &buf) != NULL || find_chain(c, "to_s", NULL, &buf) != NULL ||
+        find_chain(c, "message", NULL, &buf) != NULL)
+      mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
+    if (tag_of(second) != MRBBC_STR) mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+    mrbbc_gc_enter(&frame, r, 2);
+    rc_fput(&r[0], *second);
+    mrbbc_send0(&r[1], first, MRBBC_M_CLONE);
+    mrbbc_setiv(&r[1], "mesg", &r[0]);
+    raise_new(c->name, str_of(&r[0])->p, &r[1]);
+  }
   if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
     mrbbc_raise("TypeError", "exception class/object expected");
   if (exception_class(cls_of(first))) {

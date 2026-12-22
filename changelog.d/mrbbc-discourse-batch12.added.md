@@ -1,0 +1,1 @@
+- mrbbc compiles `DiscourseConnectBase`, `HasErrors`, `PostActionResult` and `RakeHelpers` whole (`tests/bc2cpp/mrbbc_discourse_batch12.rb`).

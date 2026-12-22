@@ -231,6 +231,10 @@
     "json_api_kit/version_change/declarations.rb": "1295e746f3f101c80962c332dcaaa7ecd088f1f3f58357242abb0e17b9ef71ad",
     "json_api_kit/resource.rb": "0c23823efd9b0602e606bf2308e376780b6e83098499763a04e0be60875353a3",
     "plugin/metadata.rb": "bb4385aefff30f0612c2866702a9ed7619e18b19252f2c4002afd0ba4c6965a5",
-    "auth/result.rb": "ebd764aa1139a51d4492ec57dbbcea139900a0a296993b7395f96ccb020c0104"
+    "auth/result.rb": "ebd764aa1139a51d4492ec57dbbcea139900a0a296993b7395f96ccb020c0104",
+    "discourse_connect_base.rb": "042b62c26ba4800976e75d540a429d66625fe66c3f7bee69188193ae9648d66b",
+    "has_errors.rb": "54fba9291e223739e1227a2b336c3ec5d91847ae73d0a68a1e7af4a71920ec9b",
+    "post_action_result.rb": "4d10301a7724de21003b3d575312d2a0ed001864654cec043d98b936fdba8ab5",
+    "rake_helpers.rb": "f844e0609204296022b514f88ace5fa6eabb6df2df74e772a70838fce49c3f7c"
   }
 }
