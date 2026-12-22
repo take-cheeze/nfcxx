@@ -4626,6 +4626,19 @@ const mrb::Irep *dm_home(const Shared &sh, const mrb::Irep *b) {
   return nullptr;
 }
 
+// The `->` lambda body the block irep is in, with no `lambda { }` or define_method block between them; nullptr for none.
+const mrb::Irep *enclosing_arrow(const Shared &sh, const mrb::Irep &irep) {
+  for (const mrb::Irep *b = &irep; sh.block_ids.count(b) != 0;) {
+    const auto lit = sh.literal_block_of.find(b);
+    if (lit != sh.literal_block_of.end() && sh.defined.count(lit->second) == 0) return nullptr;
+    if (b != &irep && sh.lambda_bodies.count(b) != 0) return b;
+    const auto cr = sh.creator.find(b);
+    if (cr == sh.creator.end()) return nullptr;
+    b = cr->second;
+  }
+  return nullptr;
+}
+
 // The frame of the define_method body dm (dm_home) as an operand of the block irep, which is dm or a block in it: its own frame
 // (R(0)), the frame it was made in (%3), or a frame of its closure's (mrbbc_upframe, see GETUPVAR).
 std::string dm_frame(Ctx &c, const Shared &sh, const mrb::Irep &irep, const mrb::Irep *dm) {
@@ -20673,10 +20686,6 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             if (explicit_return)
               throw Refused("refused: a lambda with return or break is not lowered yet (pc " + std::to_string(in.pc) + ")");
           }
-          for (const mrb::Irep &child : body.reps) {
-            if (subtree_has(child, [](const mrb::Insn &i) { return i.op == mrb::OP_RETURN_BLK; }))
-              throw Refused("refused: a return in a block within a lambda is not lowered yet (pc " + std::to_string(in.pc) + ")");
-          }
         }
         const std::string clo = "clo" + std::to_string(in.pc);
         c.add_slot(clo, kV());  // unused by the runtime, which makes the closure (Clo) on the heap
@@ -22951,6 +22960,20 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             break;
           }
         }
+        // A `->` lambda around the block (nearer than any `lambda { }` or define_method block): the return leaves the lambda, so
+        // its home is the frame of the lambda's body, which takes it at its unwind exit (emit_unwind_check)
+        if (const mrb::Irep *arrow = enclosing_arrow(sh, irep)) {
+          if (ensure && in.pc >= ens && &c == &hc) {
+            const std::string rq = c.fresh();
+            c.line("(let " + rq + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+            c.line("(store long " + rq + " (const long 0))");
+          }
+          emit_pops(c, pops(in.pc, SIZE_MAX));
+          const std::string target = dm_frame(c, sh, irep, arrow);
+          c.line("(eval (call void &\"mrbbc_return_block\" " + c.reg(x[0]) + " " + target + "))");
+          c.line("(return)");
+          break;
+        }
         // A block in a define_method body (dm_body): the return leaves the method, whose mrbbc_dm_call takes it, as the
         // body's home is the block's (below, as for any home).
         // A block whose home is a class body otherwise: a class body is no frame a return can leave, so the return is CRuby's
@@ -22960,11 +22983,10 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         // class body there instead.)
         if (sh.top_blocks.count(&irep) != 0 && sh.main_blocks.count(&irep) == 0 && dm_body == nullptr) {
           const mrb::Irep *b = &irep;
-          std::string held;  // the nearest literal or lambda body the return is in: "lambda", "define_method", "->", or none
+          std::string held;  // the nearest literal body the return is in: "lambda", "define_method", or none
           while (b != nullptr && sh.block_ids.count(b) != 0) {
             auto lit = sh.literal_block_of.find(b);
             if (lit != sh.literal_block_of.end() && sh.defined.count(lit->second) == 0) { held = lit->second; break; }
-            if (sh.lambda_bodies.count(b) != 0) { held = "->"; break; }
             auto cr = sh.creator.find(b);
             b = cr == sh.creator.end() ? nullptr : cr->second;
           }

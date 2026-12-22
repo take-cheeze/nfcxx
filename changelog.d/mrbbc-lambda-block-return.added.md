@@ -1,0 +1,1 @@
+- mrbbc lowers a `return` in a block inside a `->` lambda: it leaves the lambda, as CRuby's does.
