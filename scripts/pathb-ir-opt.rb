@@ -29,6 +29,13 @@
 #
 # Exit status: 0 written; 1 malformed IR (on stderr).
 
+# YJIT, where the Ruby has it (3.3 or later, built with it): the passes take about half the time on a large module (a
+# link-time module of 11.7 MB: 26 s to 12 s, docs/notes/pathb-lto.md), and the output is the same. PATHB_IR_OPT_JIT=0 keeps
+# the interpreter (the variable of scripts/pathb-ir-opt-par.rb). A Ruby without YJIT runs as before.
+if RUBY_ENGINE == "ruby" && defined?(RubyVM::YJIT) && RubyVM::YJIT.respond_to?(:enable) && ENV["PATHB_IR_OPT_JIT"] != "0"   # (CRuby only: mruby's defined? raises on RubyVM)
+  RubyVM::YJIT.enable
+end
+
 class BadIR < StandardError; end
 
 # A map keyed by object identity (what Hash#compare_by_identity gave): the key is its object_id, and the entry keeps the
@@ -1363,6 +1370,8 @@ def inline_pass(forms, max_depth, report)
       end
       total += fn_count(forms[i]) - before - (st[:once_nodes] || 0)
       fns[name] = forms[i]
+      # the new form's largest id is the last one the copies took (its next visit would otherwise walk it for that)
+      ids[forms[i]] = st[:next] - 1
       reasons.delete(name)
       reasons.delete("#{name}\0local-arg")
       reasons.delete([name, :slot_arg])
@@ -3050,6 +3059,7 @@ end
 # when a reached function or object names it: the other top-level forms of a module (static tables of host code, for one)
 # are not roots, so the functions that only they name are dropped too. A name shared by two forms keeps both (a conservative
 # match on the name, never a miss).
+$prune_quoted = IdentityMap.new
 def prune_pass(forms, substr, report)
   nodes = {}
   forms.each { |f| nodes[unq(f[1])] = f if %w[function global data].include?(head(f)) }
@@ -3105,7 +3115,11 @@ def prune_pass(forms, substr, report)
     next if seen[n]
     seen[n] = true
     if nodes.key?(n)
-      (named ? named[n] : quoted_names(nodes[n].drop(2), [])).each { |c| queue << c if (nodes.key?(c) || entries.key?(c)) && !seen[c] }
+      # (the names of a node are kept while the node is the same object: a module is pruned up to three times, and the
+      # later passes leave most of its functions as they were)
+      node = nodes[n]
+      names = named ? named[n] : $prune_quoted.fetch(node) { $prune_quoted[node] = quoted_names(node.drop(2), []).uniq }
+      names.each { |c| queue << c if (nodes.key?(c) || entries.key?(c)) && !seen[c] }
     end
     (entries[n] || []).each { |t| queue << t unless seen[t] }
   end
@@ -3313,53 +3327,96 @@ def hp_map(roots, args, st)
   out.uniq
 end
 
-def hp_summary(f, st, defs, summ)
-  # (the sets are Hashes in insertion order: a function that inlined many callees has thousands of roots, and an Array
-  # union per store or load was quadratic in them. The link-time module of docs/notes/pathb-lto.md spent 40 of its 65 s here.)
-  w = {}
-  r = {}
-  opaque = false
-  all_forms(f).each do |x|
-    h = head(x)
-    if HP_OPAQUE_HEADS.include?(h)
-      opaque = true
-    elsif h == "store"
-      hp_roots(x[2], st).each { |q| w[q] = true }
-    elsif h == "load"
-      hp_roots(x[2], st).each { |q| r[q] = true }
-    elsif h == "call"
-      callee = x[2]
-      if callee.is_a?(String) && callee.start_with?("&\"") && defs.key?(unq(callee))
-        s = summ[unq(callee)]
-        if s[:opaque]
-          opaque = true
-        else
-          args = hp_args(x)
-          hp_map(s[:w], args, st).each { |q| w[q] = true }
-          hp_map(s[:r], args, st).each { |q| r[q] = true }
-        end
-      else
-        opaque = true
-      end
-    end
-  end
-  { w: w.keys.reject { |q| q.start_with?("L:") }, r: r.keys.reject { |q| q.start_with?("L:") }, opaque: opaque }
-end
-
 def hp_same?(a, b)
   a[:opaque] == b[:opaque] && a[:w].sort == b[:w].sort && a[:r].sort == b[:r].sort
 end
 
+# One walk of a function for its summary: nil when it has an opaque operation of its own or calls outside the module, else
+# its stores, loads and calls of module functions, in the function's order: [:w, ADDRESS], [:r, ADDRESS], [:call, NAME, ARGS].
+def hp_items(f, defs)
+  items = []
+  all_forms(f).each do |x|
+    h = head(x)
+    if HP_OPAQUE_HEADS.include?(h)
+      return nil
+    elsif h == "store"
+      items << [:w, x[2]]
+    elsif h == "load"
+      items << [:r, x[2]]
+    elsif h == "call"
+      callee = x[2]
+      return nil unless callee.is_a?(String) && callee.start_with?("&\"") && defs.key?(unq(callee))
+      items << [:call, unq(callee), hp_args(x)]
+    end
+  end
+  items
+end
+
+# The state of function g (hp_state), computed when first asked for: an opaque function without a loop never needs one.
+def hp_state_of(states, defs, g)
+  states[g] = hp_state(defs[g]) unless states.key?(g)
+  states[g]
+end
+
 # The summaries of the module's functions: the least fixed point over the calls.
+# What a summary's readers use is its opaque flag and, only when that is false, its writes and reads (hp_loop_info,
+# hp_memo_candidate?). So a function that is opaque by itself (most are: a call outside the module is enough) has its summary
+# at once, with no state and no roots, and takes no part in the rounds. For the others, the roots of their own stores and
+# loads do not depend on the summaries and are computed once, and a round computes a function again only when a callee's
+# summary changed since its last computation, which gives what computing it again would.
 def hp_summaries(defs, states)
   summ = {}
-  defs.each_key { |g| summ[g] = { w: [], r: [], opaque: false } }
+  items = {}
+  callees = {}
+  open = []
+  defs.each do |g, f|
+    its = hp_items(f, defs)
+    if its.nil?
+      summ[g] = { w: [], r: [], opaque: true }
+      next
+    end
+    st = hp_state_of(states, defs, g)
+    items[g] = its.map { |i| i[0] == :call ? i : [i[0], hp_roots(i[1], st)] }
+    callees[g] = its.select { |i| i[0] == :call }.map { |i| i[1] }.uniq
+    summ[g] = { w: [], r: [], opaque: false }
+    open << g
+  end
+  tick = 0
+  changed_at = {}
+  computed_at = {}
   loop do
     changed = false
-    defs.each do |g, f|
-      s = hp_summary(f, states[g], defs, summ)
+    open.each do |g|
+      next if summ[g][:opaque]
+      at = computed_at[g]
+      next if at && callees[g].none? { |c| (changed_at[c] || 0) > at }
+      st = states[g]
+      w = {}
+      r = {}
+      opaque = false
+      items[g].each do |i|
+        if i[0] == :w
+          i[1].each { |q| w[q] = true }
+        elsif i[0] == :r
+          i[1].each { |q| r[q] = true }
+        else
+          s = summ[i[1]]
+          if s[:opaque]
+            opaque = true
+            break
+          end
+          hp_map(s[:w], i[2], st).each { |q| w[q] = true }
+          hp_map(s[:r], i[2], st).each { |q| r[q] = true }
+        end
+      end
+      computed_at[g] = tick
+      s = if opaque then { w: [], r: [], opaque: true }
+          else { w: w.keys.reject { |q| q.start_with?("L:") }, r: r.keys.reject { |q| q.start_with?("L:") }, opaque: false }
+          end
       unless hp_same?(s, summ[g])
         summ[g] = s
+        tick += 1
+        changed_at[g] = tick
         changed = true
       end
     end
@@ -3477,8 +3534,7 @@ end
 def hoist_pure_pass(forms, report)
   defs = {}
   forms.each { |f| defs[unq(f[1])] = f if head(f) == "function" }
-  states = {}
-  defs.each { |g, f| states[g] = hp_state(f) }
+  states = {}   # filled when a function's state is first needed (hp_state_of)
   summ = hp_summaries(defs, states)
   bad = throwing_functions(forms)
   pure = {}
@@ -3486,7 +3542,7 @@ def hoist_pure_pass(forms, report)
   total = 0
   forms = forms.map do |f|
     next f unless head(f) == "function" && count_heads(f, "loop") > 0
-    env = { st: states[unq(f[1])], defs: defs, summ: summ, pure: pure, counter: 0, slots: [],
+    env = { st: hp_state_of(states, defs, unq(f[1])), defs: defs, summ: summ, pure: pure, counter: 0, slots: [],
             next_id: max_id(f) + 1 }
     children = hp_rewrite(f.drop(2), nil, env)
     next f if env[:counter] == 0
@@ -4002,6 +4058,9 @@ def main(argv)
     forms = strip_eh_pass(forms, report) if strip_eh
     forms = strip_leaf_eh_pass(forms, report) if strip_leaf
     forms = inline_pass(forms, max_depth, report) if inline
+    # the callees that the inliner copied into every caller are not reached any more: the passes below would analyse them
+    # for nothing (they are more than half of a link-time module's functions). The pruning after them still runs.
+    forms = prune_pass(forms, prune, false) if prune && inline
     # the calls the inliner exposed, and the pure calls of loops (hoist_pure_pass)
     forms = hoist_pure_pass(forms, report) if hoist
     # a function whose calls were all inlined (or are atomics) is a leaf now: its frames, and those of the bodies copied into it

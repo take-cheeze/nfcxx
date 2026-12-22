@@ -89,7 +89,7 @@ if out=$("$nfcc" -O2 -flto -c "$s/c1.c" -o c1.o 2>&1 && "$nfcc" -O2 -flto -c "$s
   # -fno-lto after -flto; a unit with other code options stays its own object; an archive member is not looked into
   "$nfcc" -O2 -flto -fno-lto -c "$s/c2.c" -o c2n.o 2>/dev/null && ! has_ir c2n.o && ok "C: -fno-lto, given last, wins" || bad "C: -fno-lto"
   if "$nfcc" -O2 -flto -fPIC -c "$s/c2.c" -o c2p.o 2>/dev/null && out=$(NFCXX_LTO_VERBOSE=1 "$nfcc" -flto c1.o c2p.o c3.o -o c-pic 2>&1) &&
-     [ "$(./c-pic)" = "c1 8 101 7" ] && grep -q 'c2p.o: no other object with the same code options' <<<"$out"; then
+     [ "$(./c-pic)" = "c1 8 101 7" ] && grep -q 'c2p.o: left as it is (no other object with the same code options' <<<"$out"; then
     ok "C: an object compiled with other code options (-fPIC) is not merged"
   else bad "C: other code options" "$out"; fi
   # an archive: the member the link takes (c2.o) is merged, the one it does not take (unused.o, which defines main too) is not
