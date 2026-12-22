@@ -1,0 +1,31 @@
+	.globl g
+	.weak w
+	.hidden h
+	.globl h
+g:	call sym+4
+	jmp sym+4
+	jc sym-4
+	call g+4
+	call w+4
+	jmp g+4
+	jmp w+4
+	call l+4
+	jmp l+4
+w: nop
+h: nop
+	call h
+	call h+1
+	call w
+	jmp w
+	.section .text.b,"ax"
+l: nop
+	call g
+	call g+4
+	jmp g+8
+	jmp h
+	call h
+	jmp h+1
+	call l+1
+	jmp l+1
+	jne w
+	jne w+2

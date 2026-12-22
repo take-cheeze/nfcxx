@@ -564,6 +564,8 @@ jobs:
             - "scripts/mrb.rb"
             - "lib/ast/rb/**"
             - "tests/nfcast-rb/**"
+            - "tools/qbe-as/**"
+            - "scripts/qbe-as.rb"
             - "scripts/nfcast-rb-build.rb"
             - "scripts/mrbbc-world-dump.rb"
             - "scripts/mrbbc-world-image.rb"
@@ -764,6 +766,7 @@ jobs:
             run: |
               tests/pathb-qbe/run.sh
               tests/pathb-eh-tables/run.sh --all
+              tests/qbe-as/run.sh
               tests/pathb-debug/run.sh
               tests/vectorize/run.sh
               tests/vectorize/packed.sh
@@ -1291,6 +1294,7 @@ jobs:
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch12.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch13.rb
           bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch14.rb
+          bundle exec ruby tests/bc2cpp/mrbbc_gem_forms.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_units.rb
           bundle exec ruby tests/bc2cpp/mrbbc_eval_bake.rb
           bundle exec ruby tests/bc2cpp/mrbbc_rescue.rb

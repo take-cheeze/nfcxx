@@ -42,6 +42,11 @@ module NfcastRbBuild
   # inputs' times moved)
   def up_to_date?(out = DEFAULT) = NfcxxMrbbc.up_to_date!(out, settings)
 
+  # its compiled tier's assembler, on the hosts it assembles for (nfcast_rb_tier.inc: cc without it)
+  def build_assembler(cap)
+    cap.call('ruby', File.join(ROOT, 'scripts/qbe-as.rb'), '--quiet') if RUBY_PLATFORM.start_with?('x86_64-linux')
+  end
+
   def build(out = DEFAULT)
     out = File.expand_path(out)
     cap = ScriptWorldMrbbcBuild.method(:capture)
@@ -53,6 +58,7 @@ module NfcastRbBuild
               *Shellwords.split(ENV.fetch('RT_CFLAGS', '')), "-I#{onig_inc}", *uv.grep(/\A-I/)]
     objects = MrbbcRuntimeCache.runtime_objects(cc, cflags)
     objects.concat(MrbbcRuntimeCache.host_objects(cc, cflags)) if hosted?
+    build_assembler(cap)
     src = File.join(ROOT, 'lib/ast/rb')
     FileUtils.mkdir_p(File.dirname(out))
     sources = [File.join(src, 'nfcast_rb.cpp'), File.join(src, 'nfcast_rb_main.cpp')]
@@ -66,7 +72,8 @@ module NfcastRbBuild
     runtime = File.join(ROOT, 'tests/mrbbc/runtime')
     c_files = ['mrbrt.c', *MrbbcRuntimeCache::GEM_PARTS.values].map { |c| File.join(runtime, c) }
     c_files += MrbbcRuntimeCache.host_sources if hosted?
-    inputs = [*sources, *Dir[File.join(src, '*.{hpp,inc}')], *ScriptWorldMrbbcBuild.c_dependencies(cc, [*cflags, "-I#{runtime}"], c_files), onig_lib,
+    inputs = [*sources, *Dir[File.join(src, '*.{hpp,inc}')], *Dir[File.join(ROOT, 'tools/qbe-as/*.{cpp,h}')],
+              *ScriptWorldMrbbcBuild.c_dependencies(cc, [*cflags, "-I#{runtime}"], c_files), onig_lib,
               __FILE__, File.join(ROOT, 'bc2cpp/tools/script_world/mrbbc_build.rb'),
               File.join(ROOT, 'bc2cpp/tools/script_world/mrbbc_runtime_cache.rb')]
     NfcxxMrbbc.write_stamp(out, settings, inputs.map { |p| NfcxxMrbbc.stamp_name(p) }.uniq)

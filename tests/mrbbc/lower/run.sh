@@ -42,7 +42,7 @@
 # program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
-# value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, hash_eql_keys, attr_const_names, key_error_class, exception_unraised_backtrace, array_min_by_count, splat_set, regexp_u_flag, ary_splice, format_more,
+# value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, each_object, to_enum_splat, sclass_ivar, sclass_body_vars, kernel_hash, format_keywords, lambda_block_return, send_own_method, global_aliases, hash_eql_keys, attr_const_names, key_error_class, exception_unraised_backtrace, array_min_by_count, splat_set, regexp_u_flag, ary_splice, format_more,
 # float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, respond_b, allocate_class, global_variables_defined, setmcnst_colon3, respond_object_methods, object_inspect_default, remove_const_value, visibility_method_defined, cmp_float_array, range_string, range_generic, module_eval_any_receiver, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 # (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
@@ -913,6 +913,41 @@ if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ include_nested_ambiguous == $MRBBC_LOWER
     echo "FAIL include_nested_ambiguous: $on sends bound direct (0 expected: M is defined twice, the include is refused)"
     fail=1
   fi
+fi
+
+# --module-natives: a send on the constant module calls the host's entry, also where the escape plan watches an argument (seek's
+# parameters) and with a literal alias_method in the program; not when the program gives the module a method of the name.
+if [ -z "${MRBBC_LOWER_ONLY:-}" ] || [[ module_natives == $MRBBC_LOWER_ONLY ]]; then
+  echo "Mod seek mod_seek 2" > "$work/module_natives.txt"
+  cat > "$work/module_natives.rb" <<'RUBY'
+module Mod
+  class List
+    def initialize(s)
+      @s = s
+    end
+
+    def seek(codes)
+      Mod.seek(@s, codes)
+    end
+
+    def one
+      1
+    end
+    alias_method :uno, :one
+  end
+end
+Mod::List.new("a").seek([1])
+RUBY
+  { cat "$work/module_natives.rb"; printf 'module Mod\n  def self.seek(a, b)\n    2\n  end\nend\n'; } > "$work/module_natives_own.rb"
+  for want in "module_natives yes" "module_natives_own no"; do
+    name=${want% *}
+    mrbc -o "$work/$name.rite" "$work/$name.rb" > /dev/null 2>&1
+    got=$("$work/lower" --value="$VALUE" --native-method=seek --module-natives="$work/module_natives.txt" "$work/$name.rite" 2> /dev/null | grep -q 'nfcx_modfn_mod_seek' && echo yes || echo no)
+    if [ "$got" != "${want#* }" ]; then
+      echo "FAIL $name: calls the host's entry: $got (${want#* } expected)"
+      fail=1
+    fi
+  done
 fi
 
 # A constant the program assigns (M2 = M) named as an ancestor (include M2, class K2 < B) makes the ancestors unknown: the

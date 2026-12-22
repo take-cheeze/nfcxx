@@ -1,0 +1,655 @@
+// Relaxation, relocations and the ELF object, following gas's relax_segment, adjust_reloc_syms and tc-i386.c.
+#include "qbe-as.h"
+
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstring>
+
+void put_uleb(std::vector<uint8_t> &out, uint64_t v) {
+	do {
+		uint8_t b = v & 0x7f;
+		v >>= 7;
+		out.push_back(v ? b | 0x80 : b);
+	} while (v);
+}
+
+void put_sleb(std::vector<uint8_t> &out, int64_t v) {
+	for (;;) {
+		uint8_t b = v & 0x7f;
+		v >>= 7;
+		bool done = (v == 0 && !(b & 0x40)) || (v == -1 && (b & 0x40));
+		out.push_back(done ? b : b | 0x80);
+		if (done)
+			return;
+	}
+}
+
+// ---- symbols defined by .set ----
+
+// The label (or undefined symbol) and offset a .set symbol stands for.
+static void resolve_equ(Asm &as, Sym *s) {
+	if (!s->has_equ || s->abs || s->sec)
+		return;
+	if (s->resolving)
+		refuse("circular .set of " + std::string(s->name));
+	s->resolving = true;
+	Value v = s->equ;
+	if (v.sub)
+		refuse(".set to a difference that is not constant");
+	if (v.add) {
+		resolve_equ(as, v.add);
+		if (v.add->abs)
+			v = Value{nullptr, nullptr, v.c + v.add->equ.c};
+	}
+	s->resolving = false;
+	if (!v.add) {
+		s->equ = v;
+		s->abs = true;
+		return;
+	}
+	Sym *t = v.add;
+	if (t->sec) {
+		s->sec = t->sec;
+		s->off = t->off;
+		s->frag = t->frag;
+		s->plus = t->plus + v.c;
+		if (!s->type)
+			s->type = t->type;
+		if (!s->has_size && t->has_size) {
+			s->has_size = true;
+			s->size = t->size;
+		}
+		return;
+	}
+	if (t->common || s->global || s->weak)
+		refuse(".set to a symbol that is not defined here");
+	if (t->has_equ) // an alias of an undefined symbol
+		v = Value{t->equ.add, nullptr, v.c + t->equ.c};
+	s->equ = v;
+}
+
+Value Asm::settle(Value v) const {
+	for (Sym **e : {&v.add, &v.sub}) {
+		Sym *s = *e;
+		if (!s || !s->has_equ || s->sec)
+			continue;
+		if (s->abs) {
+			v.c += e == &v.add ? s->equ.c : -s->equ.c;
+			*e = nullptr;
+		} else {
+			v.c += e == &v.add ? s->equ.c : -s->equ.c;
+			*e = s->equ.add;
+		}
+	}
+	if (v.add && v.sub && v.add->sec && v.add->sec == v.sub->sec) {
+		v.c += (int64_t)(addr(v.add) - addr(v.sub));
+		v.add = v.sub = nullptr;
+	}
+	return v;
+}
+
+// ---- relaxation ----
+
+static bool relaxes(const Section *s, const Value &v) {
+	return v.add && !v.sub && v.add->sec == s && !v.add->weak && !v.add->ifunc() && !v.add->unique;
+}
+
+static int64_t number(Asm &as, const Frag &f) {
+	Value v = as.settle(f.v);
+	if (!v.constant()) {
+		as.line = f.line;
+		refuse("expression is not constant");
+	}
+	return v.c;
+}
+
+static size_t leb_size(const Frag &f, int64_t n) {
+	std::vector<uint8_t> b;
+	if (f.kind == Frag::Sleb)
+		put_sleb(b, n);
+	else
+		put_uleb(b, (uint64_t)n);
+	return b.size();
+}
+
+static bool relax(Asm &as, Section &s) {
+	bool changed = false;
+	size_t n = s.frags.size();
+	for (int pass = 0;; pass++) {
+		if (pass > 1000)
+			refuse("relaxation does not settle in " + s.name);
+		bool again = false;
+		int64_t stretch = 0;
+		for (size_t i = 0; i < n; i++) {
+			Frag &f = s.frags[i];
+			s.before[i] += (uint64_t)stretch;
+			uint64_t at = f.off + s.before[i], size = f.size;
+			switch (f.kind) {
+			case Frag::Align:
+				size = (0 - at) & (((uint64_t)1 << f.p2) - 1);
+				if (f.max && size > f.max)
+					size = 0;
+				break;
+			case Frag::Uleb:
+			case Frag::Sleb: size = leb_size(f, number(as, f)); break;
+			case Frag::Jmp:
+			case Frag::Jcc: {
+				if (f.wide)
+					break;
+				const Sym *t = f.v.add;
+				int64_t target = (int64_t)as.addr(t) + f.v.c, from = (int64_t)at + 1;
+				if (stretch && t->frag > i) { // not moved yet on this pass
+					uint32_t region = t->frag < n ? s.frags[t->frag].region : s.frags[n - 1].region + (s.frags[n - 1].kind == Frag::Align);
+					if (stretch < 0 || region == f.region)
+						target += stretch;
+					else if (target < from)
+						target = (int64_t)(at + size);
+				}
+				int64_t disp = target - from - 1;
+				if (disp < -128 || disp > 127) {
+					f.wide = true;
+					size = f.kind == Frag::Jmp ? 5 : 6;
+				}
+				break;
+			}
+			}
+			if (size != f.size) {
+				stretch += (int64_t)(size - f.size);
+				f.size = size;
+				again = changed = true;
+			}
+		}
+		s.before[n] += (uint64_t)stretch;
+		if (!again)
+			return changed;
+	}
+}
+
+static void start_relax(Section &s) {
+	uint64_t sum = 0;
+	uint32_t region = 0;
+	s.before.reserve(s.frags.size() + 1);
+	for (Frag &f : s.frags) {
+		s.before.push_back(sum);
+		f.region = region;
+		switch (f.kind) {
+		case Frag::Align:
+			f.size = (0 - (f.off + sum)) & (((uint64_t)1 << f.p2) - 1);
+			if (f.max && f.size > f.max)
+				f.size = 0;
+			region++;
+			break;
+		case Frag::Jmp:
+		case Frag::Jcc:
+			f.wide = !relaxes(&s, f.v);
+			f.size = !f.wide ? 2 : f.kind == Frag::Jmp ? 5 : 6;
+			break;
+		default: break;
+		}
+		sum += f.size;
+	}
+	s.before.push_back(sum);
+}
+
+// ---- the bytes of the variable parts ----
+
+static void nops(std::vector<uint8_t> &out, uint64_t n, bool after_data) {
+	static const uint8_t pattern[11][11] = {
+		{0x90},
+		{0x66, 0x90},
+		{0x0f, 0x1f, 0x00},
+		{0x0f, 0x1f, 0x40, 0x00},
+		{0x0f, 0x1f, 0x44, 0x00, 0x00},
+		{0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00},
+		{0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00},
+		{0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+		{0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+		{0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+		{0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+	};
+	if (n && after_data) { // the data may be the start of an instruction, which the padding must not become part of
+		out.push_back(0x90);
+		n--;
+	}
+	if (n / 11 > 7) { // a jump over the rest
+		if (n - 2 < 128) {
+			out.push_back(0xeb);
+			out.push_back((uint8_t)(n -= 2));
+		} else {
+			n -= 5;
+			out.push_back(0xe9);
+			for (int i = 0; i < 4; i++)
+				out.push_back((uint8_t)(n >> (8 * i)));
+		}
+	}
+	while (n) {
+		size_t k = std::min<uint64_t>(n, 11);
+		out.insert(out.end(), pattern[k - 1], pattern[k - 1] + k);
+		n -= k;
+	}
+}
+
+static void store(std::vector<uint8_t> &out, uint64_t at, uint64_t v, int n) {
+	for (int i = 0; i < n; i++)
+		out[at + i] = (uint8_t)(v >> (8 * i));
+}
+
+// A field of the section: its value, or a relocation.
+static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t type, bool pcrel) {
+	auto fits = [&](int64_t x) {
+		if (size == 8)
+			return true;
+		int64_t half = (int64_t)1 << (8 * size - 1);
+		return x >= -half && x < (pcrel || type == R_32S ? half : 2 * half);
+	};
+	v = as.settle(v);
+	if (v.sub) { // x - y, y in this section, is relative to here
+		if (v.sub->sec != &s || pcrel)
+			refuse("difference of symbols in different sections");
+		if (type != R_64 && type != R_32 && type != R_16 && type != R_8)
+			refuse("difference of symbols in an instruction");
+		v.c += (int64_t)(at - as.addr(v.sub));
+		v.sub = nullptr;
+		type = type == R_64 ? R_PC64 : type == R_32 ? R_PC32 : type == R_16 ? R_PC16 : R_PC8;
+		pcrel = true;
+		if (!v.add)
+			refuse("a negated symbol");
+	}
+	if (!v.add) {
+		if (pcrel || (type != R_64 && type != R_32 && type != R_32S && type != R_16 && type != R_8))
+			refuse("a constant where a symbol is needed");
+		if (!fits(v.c))
+			refuse("value does not fit");
+		store(s.out, at, (uint64_t)v.c, size);
+		return;
+	}
+	Sym *t = v.add;
+	bool forced = t->weak || t->ifunc() || t->unique || !t->sec;
+	bool here = t->sec == &s && !forced;
+	switch (type) {
+	case R_BRANCH:
+	case R_CALL:
+		if (here && !(t->global && type == R_CALL)) {
+			int64_t x = (int64_t)as.addr(t) + v.c - (int64_t)at;
+			if (!fits(x))
+				refuse("branch out of range");
+			store(s.out, at, (uint64_t)x, size);
+			return;
+		}
+		type = type == R_CALL || ((forced || t->global) && v.c == -4) ? R_PLT32 : R_PC32;
+		break;
+	case R_PC8: case R_PC16: case R_PC32: case R_PC64:
+		if (here && !t->global) {
+			int64_t x = (int64_t)as.addr(t) + v.c - (int64_t)at;
+			if (!fits(x))
+				refuse("value does not fit");
+			store(s.out, at, (uint64_t)x, size);
+			return;
+		}
+		break;
+	case R_GOTTPOFF: case R_TLSGD: case R_TLSLD: case R_TPOFF32: case R_TPOFF64: case R_DTPOFF32: case R_DTPOFF64:
+		if (t->sec && !(t->sec->flags & 0x400))
+			refuse("thread-local access to " + std::string(t->name));
+		t->tls = true;
+		break;
+	default: break;
+	}
+	bool absolute = type == R_64 || type == R_32 || type == R_32S || type == R_16 || type == R_8;
+	bool relative = type == R_PC8 || type == R_PC16 || type == R_PC32 || type == R_PC64 || type == R_PLT32;
+	// a local symbol becomes its section and an offset, where gas does that
+	if ((absolute || relative) && !forced && !t->global && !t->section_sym && !(t->sec->flags & 0x400) &&
+	    !((t->sec->flags & 0x10) && (relative || v.c)) && !(t->sec != &s && !t->sec->group.empty() && !t->temp())) {
+		v.c += (int64_t)as.addr(t);
+		t = t->sec->sym;
+		if (type == R_PLT32)
+			type = R_PC32;
+	}
+	t->in_reloc = true;
+	s.relocs.push_back({at, type, t, v.c});
+}
+
+static void convert(Asm &as, Section &s) {
+	if (s.nobits())
+		return;
+	std::vector<uint8_t> &out = s.out;
+	out.reserve(s.size());
+	uint64_t done = 0;
+	size_t fix = 0;
+	std::vector<size_t> wide; // the branches that may need a relocation
+	auto copy = [&](uint64_t to) {
+		out.insert(out.end(), s.data.begin() + (ptrdiff_t)done, s.data.begin() + (ptrdiff_t)to);
+		done = to;
+	};
+	for (size_t i = 0; i < s.frags.size(); i++) {
+		const Frag &f = s.frags[i];
+		copy(f.off);
+		switch (f.kind) {
+		case Frag::Align:
+			if (f.code)
+				nops(out, f.size, f.after_data);
+			else
+				out.insert(out.end(), f.size, f.fill);
+			break;
+		case Frag::Uleb: put_uleb(out, (uint64_t)number(as, f)); break;
+		case Frag::Sleb: put_sleb(out, number(as, f)); break;
+		case Frag::Jmp:
+		case Frag::Jcc:
+			if (!f.wide) {
+				out.push_back(f.kind == Frag::Jmp ? 0xeb : (uint8_t)(0x70 | f.cc));
+				out.push_back((uint8_t)(as.addr(f.v.add) + (uint64_t)f.v.c - out.size() - 1));
+				break;
+			}
+			if (f.kind == Frag::Jmp)
+				out.push_back(0xe9);
+			else {
+				out.push_back(0x0f);
+				out.push_back((uint8_t)(0x80 | f.cc));
+			}
+			out.insert(out.end(), 4, 0);
+			wide.push_back(i);
+			break;
+		}
+	}
+	copy(s.data.size());
+	// the relocations in the order of their places
+	auto branch = [&](const Frag &f, size_t i) {
+		as.line = f.line;
+		Value v = f.v;
+		v.c -= 4;
+		apply(as, s, f.off + s.before[i] + f.size - 4, v, 4, R_BRANCH, true);
+	};
+	for (size_t i : wide) {
+		for (; fix < s.fixups.size() && s.fixups[fix].frag <= i; fix++) {
+			const Fixup &x = s.fixups[fix];
+			as.line = x.line;
+			apply(as, s, x.off + s.before[x.frag], x.v, x.size, x.type, x.pcrel);
+		}
+		branch(s.frags[i], i);
+	}
+	for (; fix < s.fixups.size(); fix++) {
+		const Fixup &x = s.fixups[fix];
+		as.line = x.line;
+		apply(as, s, x.off + s.before[x.frag], x.v, x.size, x.type, x.pcrel);
+	}
+}
+
+void Asm::finish() {
+	line = 0;
+	for (Sym &s : syms) {
+		if (!s.section_sym && !s.name.empty() && by_name.count(std::string(s.name)))
+			refuse("a symbol with the name of a section: " + std::string(s.name));
+		resolve_equ(*this, &s);
+	}
+	for (Section &s : sections)
+		start_relax(s);
+	for (bool again = true; again;) {
+		again = false;
+		for (Section &s : sections)
+			if (!s.frags.empty())
+				again |= relax(*this, s);
+	}
+	// the tables made from the code: their contents need no relaxation, as the addresses are known now
+	write_frames();
+	write_lines();
+	if (noexecstack && !by_name.count(".note.GNU-stack"))
+		section(".note.GNU-stack", "", 1, 0, 0);
+	for (Section &s : sections) {
+		if (s.before.empty())
+			s.before.push_back(0);
+		line = 0;
+		if ((s.flags & 0x10) && s.entsize && s.size() % s.entsize)
+			refuse("a part of an entry at the end of " + s.name);
+		convert(*this, s);
+	}
+}
+
+// ---- ELF ----
+
+namespace {
+
+struct Strtab {
+	std::string s = std::string(1, '\0');
+	uint32_t add(std::string_view n) {
+		if (n.empty())
+			return 0;
+		uint32_t o = (uint32_t)s.size();
+		s.append(n);
+		s += '\0';
+		return o;
+	}
+};
+
+struct Shdr {
+	uint32_t name = 0, type = 0;
+	uint64_t flags = 0, offset = 0, size = 0;
+	uint32_t link = 0, info = 0;
+	uint64_t align = 1, entsize = 0;
+	const void *data = nullptr;
+};
+
+struct ElfSym {
+	uint32_t name;
+	uint8_t info, other;
+	uint16_t shndx;
+	uint64_t value, size;
+};
+struct ElfRela {
+	uint64_t off, info;
+	int64_t addend;
+};
+static_assert(sizeof(ElfSym) == 24 && sizeof(ElfRela) == 24, "ELF layout");
+
+} // namespace
+
+std::string Asm::write() {
+	std::vector<Shdr> sh(1);
+	Strtab shstr, str;
+	line = 0;
+
+	// group sections come first
+	std::vector<std::pair<std::string, std::vector<uint32_t>>> groups; // the signature, the contents
+	std::unordered_map<std::string, size_t> group_index;
+	std::vector<size_t> group_section;
+	for (Section &s : sections)
+		if (!s.group.empty() && group_index.emplace(s.group, groups.size()).second) {
+			groups.push_back({s.group, {1}});
+			group_section.push_back(sh.size());
+			Shdr h;
+			h.name = groups.size() == 1 ? shstr.add(".group") : sh[group_section[0]].name;
+			h.type = 17;
+			h.align = h.entsize = 4;
+			sh.push_back(h);
+		}
+	for (Section &s : sections) {
+		s.index = (int)sh.size();
+		Shdr h;
+		h.type = s.type;
+		h.flags = s.flags;
+		h.align = s.align;
+		h.entsize = s.entsize;
+		h.size = s.size();
+		h.data = s.out.data();
+		std::vector<uint32_t> *g = s.group.empty() ? nullptr : &groups[group_index[s.group]].second;
+		if (g)
+			g->push_back((uint32_t)s.index);
+		if (s.relocs.empty()) {
+			h.name = shstr.add(s.name);
+			sh.push_back(h);
+			continue;
+		}
+		h.name = shstr.add(".rela" + s.name) + 5; // the name is the end of that of its relocations
+		sh.push_back(h);
+		Shdr r;
+		r.name = h.name - 5;
+		r.type = 4;
+		r.flags = 0x40 | (g ? 0x200 : 0);
+		r.align = 8;
+		r.entsize = 24;
+		r.info = (uint32_t)s.index;
+		if (g)
+			g->push_back((uint32_t)sh.size());
+		sh.push_back(r);
+	}
+	if (sh.size() >= 0xff00)
+		refuse("too many sections");
+
+	for (size_t i = 0; i < groups.size(); i++) { // the signature is the symbol of the group's name
+		names.push_back(groups[i].first);
+		Sym *s = sym(names.back());
+		if (!s->sec && !s->has_equ && !s->common && !s->global && !s->weak)
+			s->group = (int)group_section[i]; // the group section itself defines it
+		if (!s->sec && !s->has_equ && !s->common && (!s->group || s->in_reloc))
+			refuse("the name of a group that nothing defines is used: " + groups[i].first);
+		s->in_reloc = true;
+	}
+
+	// symbols: locals first
+	std::vector<ElfSym> locals(1), globals;
+	std::vector<Sym *> global_syms;
+	for (std::string_view f : file_syms)
+		locals.push_back({str.add(f), 4, 0, 0xfff1, 0, 0});
+	for (Sym &s : syms) {
+		if (s.section_sym) {
+			if (s.in_reloc) {
+				s.index = (int)locals.size();
+				locals.push_back({0, 3, 0, (uint16_t)s.sec->index, 0, 0});
+			}
+			continue;
+		}
+		if (s.temp() && !s.in_reloc)
+			continue;
+		if (s.name.empty())
+			refuse("a relocation needs a name for a numbered label");
+		bool defined = s.sec || s.abs || s.common || s.group;
+		if (!defined && s.has_size)
+			refuse(".size of " + std::string(s.name) + ", which is not defined");
+		if (!defined && (s.has_equ || (s.weak && !s.in_reloc)))
+			continue; // another name of an undefined symbol, or a weak one nothing uses
+		if (s.local && (!defined || s.global || s.weak))
+			refuse(".local of a symbol that is not local: " + std::string(s.name));
+		int bind = s.unique ? 10 : s.weak ? 2 : s.global || s.common || !defined ? 1 : 0;
+		int type = s.type;
+		if ((type < 2 && s.tls) || (s.sec && (s.sec->flags & 0x400)))
+			type = 6;
+		int64_t size = 0;
+		if (s.has_size) {
+			Value v = settle(s.size);
+			if (!v.constant())
+				refuse(".size of " + std::string(s.name) + " is not constant");
+			size = v.c;
+		}
+		ElfSym o = {str.add(s.name), (uint8_t)(bind << 4 | type), s.visibility,
+		            (uint16_t)(s.abs ? 0xfff1 : s.common ? 0xfff2 : s.sec ? s.sec->index : s.group),
+		            s.abs ? (uint64_t)s.equ.c : s.common ? s.common_align : s.sec ? addr(&s) : 0, (uint64_t)size};
+		if (bind) {
+			global_syms.push_back(&s);
+			globals.push_back(o);
+		} else {
+			s.index = (int)locals.size();
+			locals.push_back(o);
+		}
+	}
+	for (size_t i = 0; i < global_syms.size(); i++)
+		global_syms[i]->index = (int)(locals.size() + i);
+	uint32_t nlocal = (uint32_t)locals.size();
+	locals.insert(locals.end(), globals.begin(), globals.end());
+
+	uint32_t symtab_index = (uint32_t)sh.size();
+	for (size_t i = 0; i < groups.size(); i++) {
+		Shdr &h = sh[group_section[i]];
+		h.link = symtab_index;
+		h.info = (uint32_t)symtab[groups[i].first]->index;
+		h.data = groups[i].second.data();
+		h.size = 4 * groups[i].second.size();
+	}
+	std::deque<std::vector<ElfRela>> relas;
+	for (Section &s : sections) {
+		if (s.relocs.empty())
+			continue;
+		relas.emplace_back();
+		std::vector<ElfRela> &r = relas.back();
+		r.reserve(s.relocs.size());
+		for (const Reloc &x : s.relocs)
+			r.push_back({x.off, (uint64_t)x.sym->index << 32 | x.type, x.addend});
+		Shdr &h = sh[(size_t)s.index + 1];
+		h.link = symtab_index;
+		h.data = r.data();
+		h.size = 24 * r.size();
+	}
+	Shdr h;
+	if (locals.size() > 1) {
+		h.name = shstr.add(".symtab");
+		h.type = 2;
+		h.align = 8;
+		h.entsize = 24;
+		h.link = symtab_index + 1;
+		h.info = nlocal;
+		h.data = locals.data();
+		h.size = 24 * locals.size();
+		sh.push_back(h);
+		h = Shdr();
+		h.name = shstr.add(".strtab");
+		h.type = 3;
+		h.data = str.s.data();
+		h.size = str.s.size();
+		sh.push_back(h);
+		h = Shdr();
+	}
+	h.name = shstr.add(".shstrtab");
+	h.type = 3;
+	h.data = shstr.s.data();
+	h.size = shstr.s.size();
+	sh.push_back(h);
+
+	std::string out(64, '\0');
+	size_t total = 64;
+	for (const Shdr &x : sh)
+		total += x.type == 8 ? 64 : x.size + x.align + 64;
+	out.reserve(total);
+	auto le = [&](uint64_t v, int n) {
+		for (int i = 0; i < n; i++)
+			out += (char)(v >> (8 * i));
+	};
+	for (size_t i = 1; i < sh.size(); i++) {
+		if (sh[i].type != 8)
+			out.resize((out.size() + sh[i].align - 1) & ~(sh[i].align - 1));
+		sh[i].offset = out.size();
+		if (sh[i].type != 8 && sh[i].size)
+			out.append((const char *)sh[i].data, sh[i].size);
+	}
+	out.resize((out.size() + 7) & ~(size_t)7);
+	uint64_t shoff = out.size();
+	for (const Shdr &x : sh) {
+		le(x.name, 4);
+		le(x.type, 4);
+		le(x.flags, 8);
+		le(0, 8);
+		le(x.offset, 8);
+		le(x.size, 8);
+		le(x.link, 4);
+		le(x.info, 4);
+		le(x.type ? x.align : 0, 8);
+		le(x.entsize, 8);
+	}
+	std::string body;
+	body.swap(out);
+	out.assign("\x7f" "ELF\2\1\1\0\0\0\0\0\0\0\0\0", 16);
+	if (gnu_osabi)
+		out[7] = 3;
+	le(1, 2);
+	le(62, 2); // EM_X86_64
+	le(1, 4);
+	le(0, 8);
+	le(0, 8);
+	le(shoff, 8);
+	le(0, 4);
+	le(64, 2);
+	le(0, 2);
+	le(0, 2);
+	le(64, 2);
+	le(sh.size(), 2);
+	le(sh.size() - 1, 2);
+	body.replace(0, 64, out);
+	return body;
+}

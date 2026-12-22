@@ -1,0 +1,865 @@
+// The source: statements, expressions and directives.
+#include "qbe-as.h"
+
+#include <cerrno>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+void refuse(const std::string &msg) { throw Refusal{msg}; }
+
+namespace {
+
+struct Chars {
+	uint8_t t[256] = {}; // 1: in a name, 2: starts one
+	Chars() {
+		for (int c = 0; c < 256; c++) {
+			bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c >= 0x80;
+			t[c] = alpha ? 3 : (c >= '0' && c <= '9') || c == '$' ? 1 : 0;
+		}
+	}
+} chars;
+
+bool in_name(char c) { return chars.t[(uint8_t)c] & 1; }
+bool starts_name(char c) { return chars.t[(uint8_t)c] & 2; }
+
+std::string str(std::string_view s) { return std::string(s); }
+
+} // namespace
+
+// ---- symbols and sections ----
+
+Sym *Asm::sym(std::string_view n) {
+	auto r = symtab.try_emplace(n, nullptr);
+	if (r.second) {
+		syms.emplace_back();
+		syms.back().name = n;
+		r.first->second = &syms.back();
+	}
+	return r.first->second;
+}
+
+Sym *Asm::mark() {
+	syms.emplace_back();
+	Sym *s = &syms.back();
+	s->sec = cur;
+	s->off = cur->here();
+	s->frag = (uint32_t)cur->frags.size();
+	return s;
+}
+
+void Asm::label(Sym *s) {
+	if (s->name.substr(0, 2) == "..")
+		refuse("symbol name not supported: " + str(s->name));
+	if (s->sec || s->has_equ || s->common)
+		refuse("symbol defined twice: " + str(s->name));
+	s->sec = cur;
+	s->off = cur->here();
+	s->frag = (uint32_t)cur->frags.size();
+}
+
+Section *Asm::section(const std::string &n, const std::string &group, uint32_t type, uint64_t flags, uint32_t entsize) {
+	Section *&s = by_name[group.empty() ? n : n + '\n' + group];
+	if (!s) {
+		sections.emplace_back();
+		s = &sections.back();
+		s->name = n;
+		s->group = group;
+		s->type = type;
+		s->flags = flags;
+		s->entsize = entsize;
+		syms.emplace_back();
+		s->sym = &syms.back();
+		s->sym->sec = s;
+		s->sym->section_sym = true;
+	} else if (s->type != type || s->flags != flags || s->entsize != entsize)
+		refuse("section attributes changed: " + n);
+	return s;
+}
+
+void Asm::change(Section *s) {
+	prev = cur;
+	cur = s;
+}
+
+void Asm::align(uint64_t bytes, int fill, uint32_t max) {
+	if (bytes & (bytes - 1))
+		refuse("alignment is not a power of 2");
+	if (bytes <= 1)
+		return;
+	if (bytes > (1u << 28))
+		refuse("alignment too large");
+	Frag f;
+	f.kind = Frag::Align;
+	f.p2 = (uint8_t)__builtin_ctzll(bytes);
+	f.code = (fill < 0 || fill == 0x90) && cur->exec();
+	f.after_data = cur->after_data;
+	f.fill = fill < 0 ? 0 : (uint8_t)fill;
+	if (cur->nobits() && f.fill)
+		refuse("data in a section with no contents");
+	f.max = max;
+	f.line = line;
+	f.off = cur->here();
+	cur->frags.push_back(f);
+	if (bytes > cur->align)
+		cur->align = bytes;
+}
+
+void Asm::fixup(const Value &v, int size, RType type, bool pcrel) {
+	cur->fixups.push_back({cur->data.size(), (uint32_t)cur->frags.size(), line, v, (uint8_t)size, type, pcrel});
+	emit(0, size);
+}
+
+void Asm::data_value(const Value &v, int size, uint8_t rel) {
+	if (cur->nobits()) {
+		if (!v.constant() || v.c)
+			refuse("data in a section with no contents");
+		cur->nobits_size += size;
+		return;
+	}
+	if (rel) {
+		if (rel == R_TPOFF32 && size == 8)
+			rel = R_TPOFF64;
+		else if (rel == R_DTPOFF32 && size == 8)
+			rel = R_DTPOFF64;
+		else if ((rel != R_TPOFF32 && rel != R_DTPOFF32) || size != 4)
+			refuse("relocation not supported in data");
+		return fixup(v, size, (RType)rel);
+	}
+	if (!v.constant())
+		return fixup(v, size, size == 8 ? R_64 : size == 4 ? R_32 : size == 2 ? R_16 : R_8);
+	if (size < 8 && (v.c >= (int64_t)1 << (8 * size) || v.c < -((int64_t)1 << (8 * size - 1))))
+		refuse("value does not fit");
+	emit((uint64_t)v.c, size);
+}
+
+// ---- lexing ----
+
+void Asm::ws() {
+	for (;;) {
+		while (*p == ' ' || *p == '\t' || *p == '\r')
+			p++;
+		if (*p != '/')
+			return;
+		if (p[1] != '*')
+			refuse("unexpected /");
+		for (p += 2; !(p[0] == '*' && p[1] == '/'); p++) {
+			if (!*p)
+				refuse("end of file in a comment");
+			if (*p == '\n')
+				line++;
+		}
+		p += 2;
+	}
+}
+
+void Asm::expect(char c) {
+	if (!eat(c))
+		refuse(std::string("'") + c + "' expected");
+}
+
+std::string Asm::string() {
+	expect('"');
+	std::string s;
+	for (;; p++) {
+		char c = *p;
+		if (c == '"') {
+			p++;
+			return s;
+		}
+		if (!c || c == '\n')
+			refuse("unterminated string");
+		if (c != '\\') {
+			s += c;
+			continue;
+		}
+		c = *++p;
+		switch (c) {
+		case 'n': s += '\n'; break;
+		case 't': s += '\t'; break;
+		case 'r': s += '\r'; break;
+		case 'b': s += '\b'; break;
+		case 'f': s += '\f'; break;
+		case 'v': s += '\v'; break;
+		case '\\': case '"': s += c; break;
+		case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': {
+			int v = 0;
+			for (int i = 0; i < 3 && *p >= '0' && *p <= '7'; i++, p++)
+				v = v * 8 + (*p - '0');
+			p--;
+			s += (char)v;
+			break;
+		}
+		default: refuse("escape not supported in a string");
+		}
+	}
+}
+
+std::string_view Asm::name() {
+	ws();
+	if (*p == '"') {
+		const char *q = p + 1;
+		while (*q && *q != '"' && *q != '\\' && *q != '\n')
+			q++;
+		if (*q == '"') {
+			std::string_view n(p + 1, (size_t)(q - p - 1));
+			p = q + 1;
+			if (n.empty())
+				refuse("empty name");
+			return n;
+		}
+		names.push_back(string());
+		return names.back();
+	}
+	if (!starts_name(*p))
+		return {};
+	const char *q = p;
+	while (in_name(*q))
+		q++;
+	std::string_view n(p, (size_t)(q - p));
+	p = q;
+	return n;
+}
+
+std::string_view Asm::word() { // up to a blank, a comma or the end of the statement
+	ws();
+	const char *q = p;
+	while (*q && !strchr(" \t\r\n,;#/", *q))
+		q++;
+	std::string_view w(p, (size_t)(q - p));
+	p = q;
+	return w;
+}
+
+// ---- expressions ----
+
+namespace {
+
+struct Parser {
+	Asm &as;
+	uint8_t *rel;
+
+	Value term() {
+		as.ws();
+		char c = *as.p;
+		if (c >= '0' && c <= '9')
+			return number();
+		if (c == '-' || c == '~' || c == '+') {
+			as.p++;
+			Value v = term();
+			if (c == '+')
+				return v;
+			if (c == '~') {
+				if (!v.constant())
+					refuse("~ of a symbol");
+				v.c = ~v.c;
+				return v;
+			}
+			std::swap(v.add, v.sub);
+			v.c = (int64_t)(0 - (uint64_t)v.c);
+			return v;
+		}
+		if (c == '(') {
+			as.p++;
+			Value v = sum();
+			as.expect(')');
+			return v;
+		}
+		Value v;
+		if (c == '.' && !in_name(as.p[1])) {
+			as.p++;
+			v.add = as.mark();
+			return v;
+		}
+		std::string_view n = as.name();
+		if (n.empty())
+			refuse("expression expected");
+		v.add = as.sym(n);
+		if (*as.p == '@') {
+			as.p++;
+			std::string s;
+			for (; in_name(*as.p); as.p++)
+				s += (char)(*as.p | 0x20);
+			static const struct {
+				const char *n;
+				uint8_t r;
+			} rels[] = {{"plt", R_PLT32}, {"gotpcrel", R_GOTPCREL}, {"tpoff", R_TPOFF32}, {"gottpoff", R_GOTTPOFF},
+			            {"tlsgd", R_TLSGD}, {"tlsld", R_TLSLD}, {"dtpoff", R_DTPOFF32}};
+			for (auto &r : rels)
+				if (s == r.n) {
+					if (!rel || *rel)
+						break;
+					*rel = r.r;
+					if (r.r != R_PLT32)
+						as.sym("_GLOBAL_OFFSET_TABLE_"); // as gas does
+					return v;
+				}
+			refuse("relocation not supported: @" + s);
+		}
+		if (v.add->has_equ && v.add->equ.constant())
+			return v.add->equ;
+		return v;
+	}
+
+	Value number() {
+		const char *q = as.p;
+		uint64_t n = 0;
+		if (q[0] == '0' && (q[1] == 'b' || q[1] == 'B') && (q[2] == '0' || q[2] == '1'))
+			refuse("binary number");
+		if (*q >= '0' && *q <= '9' && !(q[0] == '0' && (q[1] == 'x' || q[1] == 'X'))) {
+			while (*q >= '0' && *q <= '9')
+				q++;
+			if ((*q == 'b' || *q == 'f') && !in_name(q[1])) {
+				int64_t k = strtoll(as.p, nullptr, 10);
+				bool back = *q == 'b';
+				as.p = q + 1;
+				auto &d = as.numbered[k];
+				Value v;
+				if (back) {
+					if (!d.first)
+						refuse("no such label before here");
+					v.add = d.first;
+				} else {
+					if (!d.second) {
+						as.syms.emplace_back();
+						d.second = &as.syms.back();
+					}
+					v.add = d.second;
+				}
+				return v;
+			}
+		}
+		char *end;
+		errno = 0;
+		n = strtoull(as.p, &end, 0);
+		if (errno || in_name(*end))
+			refuse("bad number");
+		as.p = end;
+		Value v;
+		v.c = (int64_t)n;
+		return v;
+	}
+
+	Value product() {
+		Value a = term();
+		for (;;) {
+			as.ws();
+			char c = *as.p;
+			if (c == '*' || c == '%')
+				as.p++;
+			else if ((c == '<' || c == '>') && as.p[1] == c)
+				as.p += 2;
+			else
+				return a;
+			Value b = term();
+			if (!a.constant() || !b.constant())
+				refuse("operator on a symbol");
+			if (c == '*')
+				a.c = (int64_t)((uint64_t)a.c * (uint64_t)b.c);
+			else if (c == '%') {
+				if (b.c <= 0)
+					refuse("remainder by zero or less");
+				a.c %= b.c;
+			} else if (b.c < 0 || b.c > 63)
+				refuse("bad shift count");
+			else
+				a.c = (int64_t)(c == '<' ? (uint64_t)a.c << b.c : (uint64_t)a.c >> b.c);
+		}
+	}
+
+	Value bits() {
+		Value a = product();
+		for (;;) {
+			as.ws();
+			char c = *as.p;
+			if (c != '|' && c != '&' && c != '^')
+				return a;
+			as.p++;
+			Value b = product();
+			if (!a.constant() || !b.constant())
+				refuse("operator on a symbol");
+			a.c = c == '|' ? a.c | b.c : c == '&' ? a.c & b.c : a.c ^ b.c;
+		}
+	}
+
+	Value sum() {
+		Value a = bits();
+		for (;;) {
+			as.ws();
+			char c = *as.p;
+			if (c != '+' && c != '-')
+				return a;
+			as.p++;
+			Value b = bits();
+			if (c == '-') {
+				std::swap(b.add, b.sub);
+				b.c = (int64_t)(0 - (uint64_t)b.c);
+			}
+			if (a.add && a.add == b.sub)
+				a.add = b.sub = nullptr;
+			if (a.sub && a.sub == b.add)
+				a.sub = b.add = nullptr;
+			if ((a.add && b.add) || (a.sub && b.sub))
+				refuse("expression with too many symbols");
+			if (b.add)
+				a.add = b.add;
+			if (b.sub)
+				a.sub = b.sub;
+			a.c = (int64_t)((uint64_t)a.c + (uint64_t)b.c);
+		}
+	}
+};
+
+} // namespace
+
+Value Asm::expr(uint8_t *rel) { return Parser{*this, rel}.sum(); }
+
+int64_t Asm::constant() {
+	Value v = expr();
+	if (!v.constant())
+		refuse("constant expected");
+	return v.c;
+}
+
+// ---- directives ----
+
+namespace {
+
+// the attributes gas gives the section names it knows
+void known_section(const std::string &n, uint32_t &type, uint64_t &flags) {
+	auto is = [&](const char *p) {
+		size_t k = strlen(p);
+		return n.compare(0, k, p) == 0 && (n.size() == k || n[k] == '.');
+	};
+	type = 1;
+	flags = 0;
+	if (is(".text") || n == ".init" || n == ".fini")
+		flags = 6;
+	else if (is(".rodata"))
+		flags = 2;
+	else if (is(".data") || is(".ctors") || is(".dtors"))
+		flags = 3;
+	else if (is(".bss"))
+		flags = 3, type = 8;
+	else if (is(".tdata"))
+		flags = 0x403;
+	else if (is(".tbss"))
+		flags = 0x403, type = 8;
+	else if (is(".init_array"))
+		flags = 3, type = 14;
+	else if (is(".fini_array"))
+		flags = 3, type = 15;
+	else if (is(".preinit_array"))
+		flags = 3, type = 16;
+	else if (is(".note") && n != ".note.GNU-stack")
+		type = 7;
+}
+
+} // namespace
+
+void Asm::section_directive(bool push) {
+	std::string n;
+	ws();
+	if (*p == '"')
+		n = str(name());
+	else {
+		n = str(word());
+		for (char c : n)
+			if (!in_name(c) && c != '-')
+				refuse("section name not supported: " + n);
+	}
+	if (n.empty())
+		refuse("section name expected");
+	uint32_t dtype, type = 0, entsize = 0;
+	uint64_t dflags, flags = 0;
+	std::string group;
+	known_section(n, dtype, dflags);
+	bool given = false;
+	if (eat(',')) {
+		given = true;
+		for (char c : string())
+			switch (c) {
+			case 'a': flags |= 2; break;
+			case 'w': flags |= 1; break;
+			case 'x': flags |= 4; break;
+			case 'M': flags |= 0x10; break;
+			case 'S': flags |= 0x20; break;
+			case 'G': flags |= 0x200; break;
+			case 'T': flags |= 0x400; break;
+			case 'e': flags |= 0x80000000u; break;
+			default: refuse("section flag not supported");
+			}
+		if (dflags & ~flags)
+			refuse("unusual attributes for " + n);
+		if (eat(',')) {
+			ws();
+			if (*p != '@' && *p != '%')
+				refuse("section type expected");
+			p++;
+			std::string_view t = word();
+			type = t == "progbits" ? 1 : t == "nobits" ? 8 : t == "note" ? 7 : t == "init_array" ? 14
+			       : t == "fini_array" ? 15 : t == "preinit_array" ? 16 : 0;
+			if (!type)
+				refuse("section type not supported: " + str(t));
+			if (type != dtype && dtype != 1)
+				refuse("unusual type for " + n);
+		}
+		if (flags & 0x10) {
+			expect(',');
+			entsize = (uint32_t)constant();
+		}
+		if (flags & 0x200) {
+			expect(',');
+			group = str(name());
+			if (group.empty())
+				refuse("group name expected");
+			expect(',');
+			if (word() != "comdat")
+				refuse("only comdat groups are supported");
+		}
+	}
+	if (!type)
+		type = dtype;
+	auto old = by_name.find(group.empty() ? n : n + '\n' + group);
+	Section *s;
+	if (!given && old != by_name.end())
+		s = old->second;
+	else {
+		if (type >= 14 && type <= 16)
+			entsize = 8;
+		s = section(n, group, type, given ? flags : dflags, entsize);
+	}
+	if (push)
+		stack.push_back({cur, prev});
+	change(s);
+}
+
+namespace {
+
+enum Dir {
+	D_TEXT, D_DATA, D_BSS, D_SECTION, D_PUSH, D_POP, D_PREVIOUS, D_GLOBL, D_WEAK, D_HIDDEN, D_PROTECTED, D_INTERNAL,
+	D_LOCAL, D_TYPE, D_SIZE, D_SET, D_COMM, D_1, D_2, D_4, D_8, D_ASCII, D_ASCIZ, D_FILL, D_ZERO, D_BALIGN, D_P2ALIGN,
+	D_ULEB, D_SLEB, D_FILE, D_LOC, D_NOTHING,
+};
+
+const std::unordered_map<std::string_view, Dir> directives = {
+	{".text", D_TEXT}, {".data", D_DATA}, {".bss", D_BSS}, {".section", D_SECTION}, {".pushsection", D_PUSH},
+	{".popsection", D_POP}, {".previous", D_PREVIOUS}, {".globl", D_GLOBL}, {".global", D_GLOBL}, {".weak", D_WEAK},
+	{".hidden", D_HIDDEN}, {".protected", D_PROTECTED}, {".internal", D_INTERNAL}, {".local", D_LOCAL},
+	{".type", D_TYPE}, {".size", D_SIZE}, {".set", D_SET}, {".equ", D_SET}, {".comm", D_COMM}, {".byte", D_1},
+	{".short", D_2}, {".value", D_2}, {".word", D_2}, {".2byte", D_2}, {".hword", D_2}, {".int", D_4}, {".long", D_4},
+	{".4byte", D_4}, {".quad", D_8}, {".8byte", D_8}, {".ascii", D_ASCII}, {".asciz", D_ASCIZ}, {".string", D_ASCIZ},
+	{".fill", D_FILL}, {".zero", D_ZERO}, {".skip", D_ZERO}, {".space", D_ZERO}, {".balign", D_BALIGN},
+	{".align", D_BALIGN}, {".p2align", D_P2ALIGN}, {".uleb128", D_ULEB}, {".sleb128", D_SLEB}, {".file", D_FILE},
+	{".loc", D_LOC}, {".code64", D_NOTHING},
+};
+
+} // namespace
+
+void Asm::assign(Sym *s) {
+	Value v = expr();
+	if (s->sec || s->has_equ || s->common)
+		refuse("symbol defined twice: " + str(s->name));
+	s->equ = v;
+	s->has_equ = true;
+}
+
+void Asm::directive(std::string_view d) {
+	if (d.substr(0, 5) == ".cfi_")
+		return cfi_directive(d);
+	auto it = directives.find(d);
+	if (it == directives.end())
+		refuse("directive not supported: " + str(d));
+	auto symbol = [&]() {
+		std::string_view n = name();
+		if (n.empty())
+			refuse("symbol expected");
+		return sym(n);
+	};
+	auto each = [&](auto f) {
+		do
+			f(symbol());
+		while (eat(','));
+	};
+	auto ints = [&](int n) {
+		if (at_end())
+			refuse("value expected");
+		do {
+			uint8_t rel = 0;
+			Value v = expr(&rel);
+			data_value(v, n, rel);
+		} while (eat(','));
+	};
+	auto zeros = [&](uint64_t n, uint8_t v) {
+		if (n > (uint64_t)1 << 40)
+			refuse("size out of range");
+		if (cur->nobits()) {
+			if (v)
+				refuse("data in a section with no contents");
+			cur->nobits_size += n;
+		} else if (n > INT32_MAX)
+			refuse("too much data");
+		else
+			cur->data.insert(cur->data.end(), n, v);
+	};
+	if ((it->second >= D_1 && it->second <= D_ZERO) || it->second == D_ULEB || it->second == D_SLEB)
+		cur->after_data = true;
+	switch (it->second) {
+	case D_TEXT: change(text); break;
+	case D_DATA: change(data); break;
+	case D_BSS: change(bss); break;
+	case D_SECTION: section_directive(false); break;
+	case D_PUSH: section_directive(true); break;
+	case D_POP:
+		if (stack.empty())
+			refuse(".popsection without .pushsection");
+		cur = stack.back().first;
+		prev = stack.back().second;
+		stack.pop_back();
+		break;
+	case D_PREVIOUS:
+		if (!prev)
+			refuse(".previous without a section change");
+		std::swap(cur, prev);
+		break;
+	case D_GLOBL: each([](Sym *s) { s->global = true; }); break;
+	case D_WEAK: each([](Sym *s) { s->weak = true; }); break;
+	case D_INTERNAL: each([](Sym *s) { s->visibility = 1; }); break;
+	case D_HIDDEN: each([](Sym *s) { s->visibility = 2; }); break;
+	case D_PROTECTED: each([](Sym *s) { s->visibility = 3; }); break;
+	case D_LOCAL: each([](Sym *s) { s->local = true; }); break;
+	case D_TYPE: {
+		Sym *s = symbol();
+		eat(',');
+		ws();
+		if (*p == '@' || *p == '%')
+			p++;
+		std::string_view t = word();
+		if (t == "function" || t == "STT_FUNC")
+			s->type = 2;
+		else if (t == "object" || t == "STT_OBJECT")
+			s->type = 1;
+		else if (t == "notype" || t == "STT_NOTYPE")
+			s->type = 0;
+		else if (t == "tls_object" || t == "STT_TLS")
+			s->type = 6;
+		else if (t == "gnu_indirect_function") {
+			s->type = 10;
+			gnu_osabi = true;
+		} else if (t == "gnu_unique_object") {
+			s->type = 1;
+			s->unique = s->global = gnu_osabi = true;
+		} else
+			refuse("symbol type not supported: " + str(t));
+		break;
+	}
+	case D_SIZE: {
+		Sym *s = symbol();
+		expect(',');
+		if (s->has_size)
+			refuse("second .size of " + str(s->name));
+		s->size = expr();
+		s->has_size = true;
+		break;
+	}
+	case D_SET: {
+		Sym *s = symbol();
+		expect(',');
+		assign(s);
+		break;
+	}
+	case D_COMM: {
+		Sym *s = symbol();
+		expect(',');
+		int64_t n = constant(), a;
+		if (!eat(','))
+			refuse(".comm without an alignment");
+		a = constant();
+		if (n < 0 || a <= 0 || (a & (a - 1)))
+			refuse("bad .comm");
+		if (s->sec || s->has_equ || s->common)
+			refuse("symbol defined twice: " + str(s->name));
+		if (s->local) { // in .bss
+			Section *save = cur, *save_prev = prev;
+			cur = bss;
+			align((uint64_t)a, 0, 0);
+			label(s);
+			zeros((uint64_t)n, 0);
+			cur = save;
+			prev = save_prev;
+		} else {
+			s->common = true;
+			s->common_size = (uint64_t)n;
+			s->common_align = (uint64_t)a;
+		}
+		s->type = 1;
+		s->size = Value{nullptr, nullptr, n};
+		s->has_size = true;
+		break;
+	}
+	case D_1: ints(1); break;
+	case D_2: ints(2); break;
+	case D_4: ints(4); break;
+	case D_8: ints(8); break;
+	case D_ASCII:
+	case D_ASCIZ:
+		if (cur->nobits())
+			refuse("data in a section with no contents");
+		do {
+			std::string s = string();
+			cur->data.insert(cur->data.end(), s.begin(), s.end());
+			if (it->second == D_ASCIZ)
+				byte(0);
+		} while (eat(','));
+		break;
+	case D_FILL: {
+		int64_t n = constant(), size = 1, v = 0;
+		if (eat(','))
+			size = constant();
+		if (eat(','))
+			v = constant();
+		if (n < 0 || (size != 1 && v))
+			refuse(".fill form not supported");
+		if (size < 0 || size > 8)
+			refuse("bad .fill size");
+		if (n > ((int64_t)1 << 40))
+			refuse("size out of range");
+		zeros((uint64_t)n * (uint64_t)size, (uint8_t)v);
+		break;
+	}
+	case D_ZERO: {
+		int64_t n = constant(), v = 0;
+		if (eat(','))
+			v = constant();
+		if (n < 0)
+			refuse("negative size");
+		zeros((uint64_t)n, (uint8_t)v);
+		break;
+	}
+	case D_BALIGN:
+	case D_P2ALIGN: {
+		int64_t n = constant(), fill = -1, max = 0;
+		if (eat(',')) {
+			ws();
+			if (*p != ',')
+				fill = constant() & 0xff;
+			if (eat(','))
+				max = constant();
+		}
+		if (n < 0 || max < 0 || (it->second == D_P2ALIGN && n > 28))
+			refuse("bad alignment");
+		align(it->second == D_P2ALIGN ? (uint64_t)1 << n : (uint64_t)n, (int)fill, (uint32_t)max);
+		break;
+	}
+	case D_ULEB:
+	case D_SLEB: {
+		if (cur->nobits())
+			refuse("data in a section with no contents");
+		bool sign = it->second == D_SLEB;
+		do {
+			Value v = expr();
+			if (v.constant()) {
+				if (sign)
+					put_sleb(cur->data, v.c);
+				else
+					put_uleb(cur->data, (uint64_t)v.c);
+				continue;
+			}
+			Frag f;
+			f.kind = sign ? Frag::Sleb : Frag::Uleb;
+			f.v = v;
+			f.line = line;
+			f.off = cur->here();
+			f.size = 1;
+			cur->frags.push_back(f);
+		} while (eat(','));
+		break;
+	}
+	case D_FILE: file_directive(); break;
+	case D_LOC: loc_directive(); break;
+	case D_NOTHING: break;
+	}
+}
+
+void Asm::run(const char *src) {
+	p = src;
+	symtab.reserve(4096);
+	text = cur = section(".text", "", 1, 6, 0);
+	data = section(".data", "", 1, 3, 0);
+	bss = section(".bss", "", 8, 3, 0);
+	for (;;) {
+		ws();
+		char c = *p;
+		if (c == '\n') {
+			line++;
+			p++;
+			continue;
+		}
+		if (c == ';') {
+			p++;
+			continue;
+		}
+		if (c == '#') {
+			while (*p && *p != '\n')
+				p++;
+			continue;
+		}
+		if (!c)
+			break;
+		if (c >= '0' && c <= '9') { // 1:
+			char *end;
+			int64_t n = strtoll(p, &end, 10);
+			if (*end != ':')
+				refuse("statement expected");
+			p = end + 1;
+			auto &d = numbered[n];
+			if (d.second) {
+				label(d.second);
+				d.first = d.second;
+				d.second = nullptr;
+			} else
+				d.first = mark();
+			continue;
+		}
+		bool quoted = c == '"';
+		std::string_view n = name();
+		if (n.empty())
+			refuse("statement expected");
+		if (*p == ':') {
+			p++;
+			label(sym(n));
+			continue;
+		}
+		if (*p == '=' || ((*p == ' ' || *p == '\t') && p[1] == '=')) {
+			eat('=');
+			assign(sym(n));
+		} else if (quoted)
+			refuse("statement expected");
+		else if (n[0] == '.')
+			directive(n);
+		else
+			instruction(n);
+		if (!at_end())
+			refuse("junk at the end of the statement: " + str(word()));
+	}
+	for (auto &d : numbered)
+		if (d.second.second)
+			refuse("a label " + std::to_string(d.first) + "f is not defined");
+	if (fde)
+		refuse("missing .cfi_endproc");
+}
+
+bool Asm::assemble(const std::string &src, std::string &out) {
+	try {
+		if (memchr(src.data(), 0, src.size()))
+			refuse("a NUL byte in the source");
+		run(src.c_str());
+		finish();
+		out = write();
+		return true;
+	} catch (const Refusal &r) {
+		out = input + ":" + std::to_string(line) + ": " + r.msg;
+		return false;
+	}
+}

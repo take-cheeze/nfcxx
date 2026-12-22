@@ -1,0 +1,1 @@
+- mrbbc lowers `$10` and up, `$-w` (`$VERBOSE`), `$>` (`$stdout`) and reads of `$,` and `$\` (nil; a write is still refused).

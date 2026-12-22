@@ -1,7 +1,9 @@
 // The compile behind nfcast-rb's compiled tier, shared by the host (nfcast_rb_main.cpp) and the World
-// (nfcast_rb_world.cpp): the module's IR through pathb-qbe-emit, QBE and cc -shared into a shared object that
+// (nfcast_rb_world.cpp): the module's IR through pathb-qbe-emit, QBE, qbe-as and ld (or cc -shared) into a shared object that
 // use_compiled loads, kept in a cache directory under the digest of the IR, the tools and the runtime it links against.
 //   NFCAST_RB_CACHE=DIR  (default ${XDG_CACHE_HOME:-~/.cache}/nfcast-rb), NFCAST_RB_EMIT, QBE, CC, NFCAST_RB_VERBOSE
+//   NFCAST_RB_AS=FILE    qbe-as (default: the repository's build/qbe-as/qbe-as on x86-64 Linux, when it is built and CC is not
+//                        set); cc: assemble and link with $CC. What qbe-as refuses goes to $CC too.
 #ifndef NFCAST_RB_ROOT
 #define NFCAST_RB_ROOT "."
 #endif
@@ -32,7 +34,7 @@ std::string quote(const std::string& s) {
 }
 
 struct Tier {
-  std::string ir_text, dir, key, so, emit, emit_cmd, qbe, cc;
+  std::string ir_text, dir, key, so, emit, emit_cmd, qbe, as, cc;
   std::string tmp;  // the compile's temporary files' prefix (compile_command)
   std::uint64_t after = 2000;
   bool started = false;
@@ -74,11 +76,16 @@ bool tier_setup(Tier& t, const std::string& ir_text, const std::string& runtime)
   }
   t.qbe = env_or("QBE", NFCAST_RB_ROOT "/build/qbe/qbe");
   t.cc = env_or("CC", "cc");
+  t.as.clear();
+#if defined(__x86_64__) && defined(__linux__)
+  t.as = env_or("NFCAST_RB_AS", *env_or("CC", "") ? "cc" : NFCAST_RB_ROOT "/build/qbe-as/qbe-as");
+  if (t.as == "cc" || access(t.as.c_str(), X_OK) != 0) t.as.clear();
+#endif
   t.after = std::strtoull(env_or("NFCAST_RB_TIER_AFTER", "2000"), nullptr, 10);
   // the entry's name: the IR, the tools that compile it and the runtime it links against (this executable)
   // (the first line names the module after the file it was lowered from, a temporary one: not part of the key)
   std::string id = ir_text.substr(ir_text.find('\n') + 1) + "\n" + file_identity(t.emit) + "\n" + file_identity(t.qbe) +
-                   "\n" + t.cc + "\n" + file_identity(runtime);
+                   "\n" + t.cc + "\n" + (t.as.empty() ? "" : file_identity(t.as) + "\n") + file_identity(runtime);
   char buf[40];
   std::snprintf(buf, sizeof buf, "%016llx%016llx", static_cast<unsigned long long>(fnv(id, 14695981039346656037ull)),
                 static_cast<unsigned long long>(fnv(id, 0x6c62272e07bb0142ull)));
@@ -97,9 +104,12 @@ bool tier_setup(Tier& t, const std::string& ir_text, const std::string& runtime)
 std::string compile_command(Tier& t) {
   t.tmp = t.dir + "/." + t.key + "." + std::to_string(getpid());
   const std::string& tmp = t.tmp;
+  std::string link = quote(t.cc) + " -shared -Wl,-Bsymbolic -o " + quote(tmp + ".so") + " " + quote(tmp + ".s");
+  if (!t.as.empty())  // the object needs nothing of cc's start files and libraries: its undefined symbols are the host's
+    link = "{ { " + quote(t.as) + " -o " + quote(tmp + ".o") + " " + quote(tmp + ".s") +
+           " && ld -shared --eh-frame-hdr -Bsymbolic -o " + quote(tmp + ".so") + " " + quote(tmp + ".o") + "; } || " + link + "; }";
   return "set -e; trap 'rm -f " + quote(tmp) + ".*' EXIT; build() { " + t.emit_cmd + " > " + quote(tmp + ".ssa") +
-         " && " + quote(t.qbe) + " " + quote(tmp + ".ssa") + " > " + quote(tmp + ".s") + " && " + quote(t.cc) +
-         " -shared -Wl,-Bsymbolic -o " + quote(tmp + ".so") + " " + quote(tmp + ".s") + "; }; build " +
+         " && " + quote(t.qbe) + " " + quote(tmp + ".ssa") + " > " + quote(tmp + ".s") + " && " + link + "; }; build " +
          quote(tmp + ".ir") + " || build " + quote(tmp + ".plain.ir") + "; mv -f " + quote(tmp + ".so") + " " + quote(t.so);
 }
 // the module the tier compiles: the program's IR and its functions' on-stack replacement entries (nfcast_rb::osr_ir)

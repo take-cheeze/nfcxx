@@ -423,6 +423,8 @@ void mrbbc_method_unbind(MV *dst, const MV *m);
 void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj);
 void mrbbc_method_bind_call(MV *dst, MV *argv, long argc, long kw);
 void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk, long kw);
+void mrbbc_list_all_objects(void);
+void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk);
@@ -513,6 +515,9 @@ void mrbbc_setiv(const MV *self, const char *name, const MV *v);
 #define MRBBC_IVAR_IC_BYTES 48
 void mrbbc_getiv_ic(MV *dst, const MV *self, const char *name, void *ic);
 void mrbbc_setiv_ic(const MV *self, const char *name, const MV *v, void *ic);
+/* the data of the foreign object of domain that self's variable name holds, or NULL: with n (a power of two) such cells,
+ * one chosen by self's class */
+void *mrbbc_ivar_foreign(const MV *self, const char *name, const void *domain, void *cells, unsigned n);
 void mrbbc_getiv_ic_i(MV *dst, const MV *self, int sym, void *ic);
 void mrbbc_setiv_ic_i(const MV *self, int sym, const MV *v, void *ic);
 /* mrbbc_find (finder 0), mrbbc_find_send (1) or mrbbc_find_any (2) at a send site with an inline cache, ic: a zeroed static
@@ -1112,6 +1117,7 @@ void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((n
  * any other receiver (mrbbc_arity_fail in mrbrt.c). */
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
+int mrbbc_find_no_name(const MV *recv, const MV *name, int pub);
 int mrbbc_ivar_defined(const MV *self, const char *key); /* a stored name: "@a", or a hidden one without the @ */
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
 /* attr_reader, attr_writer and attr_accessor (kind 0, 1, 2) of names known at run time (argv[1..argc]) on the class self: the
@@ -1290,6 +1296,7 @@ void mrbbc_kernel_float(MV *dst, MV *argv, long argc);
 /* Kernel#Array(value): argv[0] is self, argv[1] the value. nil is [], an Array itself, a Hash its pairs, an Integer Range its
  * Integers, and any other value [value]; an object of the program with to_ary or to_a is not lowered. */
 void mrbbc_kernel_array(MV *dst, MV *argv, long argc);
+void mrbbc_kernel_hash(MV *dst, MV *argv, long argc);
 /* Kernel#sleep(seconds): argv[1] is the time, an Integer or a Float; the value is the whole seconds slept (mruby's) */
 void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc);
 void mrbbc_kernel_trap(MV *dst, MV *argv, long argc, const MV *blk);
@@ -1344,6 +1351,7 @@ enum {
   MRBBC_IT_SELECT = 6, MRBBC_IT_REJECT = 7, MRBBC_IT_INJECT_INIT = 8, MRBBC_IT_INJECT = 9, MRBBC_IT_SUM = 10, MRBBC_IT_COUNT = 11,
   MRBBC_IT_ANY = 12, MRBBC_IT_ALL = 13, MRBBC_IT_EACH_WITH_OBJECT = 14, MRBBC_IT_STEP1 = 15, MRBBC_IT_STEP2 = 16,
   MRBBC_IT_EACH_PAIR = 17, MRBBC_IT_EACH_KEY = 18, MRBBC_IT_EACH_VALUE = 19, MRBBC_IT_HASH_EACH = 20, MRBBC_IT_RANGE_EACH = 21,
+  MRBBC_IT_EACH_INDEX = 22,
   MRBBC_IT_PAIRS2 = 256, MRBBC_IT_SLOTS = 10
 };
 long mrbbc_it_begin(MV *st, const MV *recv, const MV *args, const MV *self, int kind);
