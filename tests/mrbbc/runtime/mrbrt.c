@@ -19245,14 +19245,17 @@ int mrbbc_mm_wanted_self(const MV *recv, const char *name) {
   return basic_rooted(recv) ? mrbbc_mm_wanted(recv, name) : 0;
 }
 
+extern void mrbbc_user_call_kw(int id, MV *ret, MV *argv, MV *blk, long argc, long kw) __attribute__((weak));
+
 /* A call no method answered, in a program that defines method_missing: the receiver's method_missing (a private one too)
- * with the name as a Symbol before the arguments (argv[1..argc]); NoMethodError when it has none. */
-void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const char *name) {
+ * with the name as a Symbol before the arguments (argv[1..argc]); NoMethodError when it has none. kw: the call's keyword
+ * flag (mrbbc_kw_flag), with the keyword Hash after the arguments (argv[argc + 1]). */
+void mrbbc_method_missing_kw(MV *ret, const MV *argv, MV *blk, long argc, long kw, const char *name) {
   MDef buf;
   const MV *recv = &argv[0];
   const MDef *d = NULL;
   MV *v;
-  long k;
+  long k, n = argc + (kw != 0 ? 1 : 0);
   if (tag_of(recv) == MRBBC_OBJ) {
     d = find_obj_sdef(recv, "method_missing", &buf);
     if (d == NULL) d = find_chain(obj_of(recv)->cls, "method_missing", NULL, &buf);
@@ -19262,24 +19265,31 @@ void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const cha
     d = find_chain(class_of_value(recv) != NULL ? class_of_value(recv) : object_cls(), "method_missing", NULL, &buf);
   }
   if (d == NULL || d->id < 0) no_method(name, recv);
-  check_arity(d, argc + 1, 0);
-  if (argc < 7) {
+  check_arity(d, argc + 1, kw);
+  if (kw != 0 && mrbbc_user_call_kw == NULL)
+    mrbbc_raise("NotImplementedError", "method_missing with keyword arguments is not lowered in this program");
+  if (n < 7) {
     MV local[8];
     MrbbcGCFrame frame;
-    mrbbc_gc_enter(&frame, local, argc + 2);
+    mrbbc_gc_enter(&frame, local, n + 2);
     rc_fput(&local[0], *recv);
     rc_fput(&local[1], sym_value(intern(name)));
-    for (k = 0; k < argc; k++) rc_fput(&local[k + 2], argv[k + 1]);
-    mrbbc_user_call(d->id, ret, local, blk, argc + 1);
+    for (k = 0; k < n; k++) rc_fput(&local[k + 2], argv[k + 1]);
+    if (kw != 0) mrbbc_user_call_kw(d->id, ret, local, blk, argc + 1, kw);
+    else mrbbc_user_call(d->id, ret, local, blk, argc + 1);
     mrbbc_gc_leave(&frame);
     return;
   }
-  v = gc_alloc(GC_VEC, (size_t)(argc + 2) * sizeof(MV));
+  v = gc_alloc(GC_VEC, (size_t)(n + 2) * sizeof(MV));
   mv_store_counted(&v[0], *recv);
   mv_store_counted(&v[1], sym_value(intern(name)));
-  for (k = 0; k < argc; k++) mv_store_counted(&v[k + 2], argv[k + 1]);
+  for (k = 0; k < n; k++) mv_store_counted(&v[k + 2], argv[k + 1]);
   if (gc_top != NULL) gc_top->pin = v;
-  mrbbc_user_call(d->id, ret, v, blk, argc + 1);
+  if (kw != 0) mrbbc_user_call_kw(d->id, ret, v, blk, argc + 1, kw);
+  else mrbbc_user_call(d->id, ret, v, blk, argc + 1);
+}
+void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const char *name) {
+  mrbbc_method_missing_kw(ret, argv, blk, argc, 0, name);
 }
 
 int mrbbc_send_splat(MV *ret, const MV *recv, const MV *ary, MV *blk, int pub) {

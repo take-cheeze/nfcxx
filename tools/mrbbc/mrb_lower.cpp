@@ -3503,6 +3503,9 @@ bool method_missing_call(const Shared &sh, unsigned k, bool has_blk) {
   return k == 0 && !has_blk && sh.defined.count("method_missing") != 0;
 }
 
+// The same for an explicit send with a block or keywords, which lower_send forwards to it (mrbbc_method_missing_kw).
+bool method_missing_forwards(const Shared &sh, unsigned n) { return n != 15 && sh.defined.count("method_missing") != 0; }
+
 // A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
 // globals of mruby ($_, $DEBUG, $VERBOSE, ...) or the host's ($stdin, $stdout, $stderr, $0, $PROGRAM_NAME).
 // $-w is $VERBOSE and $> is $stdout (CRuby's other names of them).
@@ -10388,6 +10391,19 @@ void guard_rows_data(Shared &sh) {
   add_data(sh, "mrbbc_garms", sh.guard_rows);
 }
 
+// recv's method_missing(:name, ...) of a call no method answers (argv: the receiver, the positional arguments, then the
+// keyword Hash of a call with keywords, k != 0)
+void method_missing_line(Ctx &c, Shared &sh, const std::string &name, const std::string &ret, const CallArgs &ca,
+                         const std::string &blk, unsigned k) {
+  const std::string head = ret + " " + ca.argv + " " + blk + " " + ca.argc;
+  if (k == 0) {
+    c.line("(eval (call void &\"mrbbc_method_missing\" " + head + " @\"" + symbol_data(sh, name) + "\"))");
+    return;
+  }
+  sh.user_call_kw = true;
+  c.line("(eval (call void &\"mrbbc_method_missing_kw\" " + head + " " + ca.kw + " @\"" + symbol_data(sh, name) + "\"))");
+}
+
 void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name, unsigned a, unsigned n, unsigned k,
                 bool has_blk, SendMode mode = SendMode::kDirect, const std::string &sfx = "", bool closed_blk = false) {
   struct ArmsScope {
@@ -11273,6 +11289,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     // a module: another module's or a native method, looked up at run time (emit_native_call), else NoMethodError
     if (g_module_mode) native = true;
     else if (!dyn_attr_call(sh, name, n, k, has_blk) && !dyn_dm_call(sh, name, n, k, has_blk) && !method_missing_call(sh, k, has_blk) &&
+             !(mode == SendMode::kDirect && !is_new && method_missing_forwards(sh, n)) &&
              // MRBBC_LOWER_UNKNOWN_SENDS=1 (scripts/mrbbc-eval-units.rb discover --interp): the program of a round that has
              // not seen every string of its eval yet calls methods those strings define; the call is looked up at run time
              // (a NoMethodError) instead of refused, and the next round has the methods
@@ -11402,18 +11419,17 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   // (a dispatch site's miss runs it too: a name some other class defines, a WeakMap's size, does not make this receiver's
   // method_missing unreachable)
   const bool mm_guard = !is_new && (mode == SendMode::kDirect || sh.basic_object || (dispatch && mode == SendMode::kSelf)) &&
-                        k == 0 && n != 15 && !g_module_mode && (sh.defined.count("method_missing") != 0 || sh.basic_object) &&
+                        (k == 0 || mode == SendMode::kDirect) && n != 15 && !g_module_mode && (sh.defined.count("method_missing") != 0 || sh.basic_object) &&
                         (!mruby_object_method_name(name) || kernel_method_name(name) || (sh.basic_object && !basic_object_method_name(name)));
   if (mm_guard) {
     // (the argument vector and the nil block are made before the branch: a temporary made in it is not visible in the other)
-    const CallArgs ca = emit_call_args(c, "mgargv" + pc, c.reg(a), a, n, 0);
+    const CallArgs ca = emit_call_args(c, "mgargv" + pc, c.reg(a), a, n, k);
     const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "mgnil" + pc);
     const std::string w = c.fresh(), t = c.fresh();
     c.line("(let " + w + " int (call int &\"" + std::string(mode != SendMode::kDirect && !dispatch ? "mrbbc_mm_wanted_self" : "mrbbc_mm_wanted") + "\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
     c.line("(let " + t + " bool (ne int " + w + " (const int 0)))");
     c.line("(if " + t + " (then");
-    c.line("(eval (call void &\"mrbbc_method_missing\" " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " @\"" +
-           symbol_data(sh, name) + "\"))");
+    method_missing_line(c, sh, name, c.reg(a), ca, blk, k);
     if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
     else emit_unwind_check(c);
     c.line(") (else");
@@ -11996,13 +12012,13 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     const CallArgs ca = emit_call_args(c, "timeargv" + pc, c.reg(a), a, n, k);
     c.line("(eval (call void &\"mrbbc_time_send\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " + ca.kw + " @\"" +
            symbol_data(sh, name) + "\"))");
-  } else if (dispatch && method_missing_call(sh, k, has_blk) && mode != SendMode::kPublic) {
+  } else if (dispatch && method_missing_forwards(sh, n) && mode != SendMode::kPublic) {
     // no method of the name: the receiver's method_missing(:name, *args) (mrbbc_method_missing), NoMethodError without one
-    const CallArgs ca = emit_call_args(c, "mmargv" + pc, c.reg(a), a, n, 0);
-    const std::string blk = nil_block(c, "mmnil" + pc);
-    c.line("(eval (call void &\"mrbbc_method_missing\" " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " @\"" +
-           symbol_data(sh, name) + "\"))");
-    emit_unwind_check(c);
+    const CallArgs ca = emit_call_args(c, "mmargv" + pc, c.reg(a), a, n, k);
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, k)) : nil_block(c, "mmnil" + pc);
+    method_missing_line(c, sh, name, c.reg(a), ca, blk, k);
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
   } else if (mode == SendMode::kDirect || mode == SendMode::kSelf) {
     c.line("(eval (call void &\"mrbbc_no_method\" " + c.reg(a) + " @\"" + symbol_data(sh, name) + "\"))");
   } else {

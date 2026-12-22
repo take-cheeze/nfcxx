@@ -359,6 +359,7 @@ void mrbbc_user_call(int id, MV *ret, MV *argv, MV *blk, long argc);
 /* A call no method answered in a program that defines method_missing: the receiver's method_missing(:name, *argv[1..argc]),
  * or NoMethodError */
 void mrbbc_method_missing(MV *ret, const MV *argv, MV *blk, long argc, const char *name);
+void mrbbc_method_missing_kw(MV *ret, const MV *argv, MV *blk, long argc, long kw, const char *name);
 /* Native methods (a C function a native gem registers, see mruby_compat): their ids start at MRBBC_NATIVE_ID_BASE, above the
  * program's method numbers. The lowered mrbbc_user_call hands an id it does not know to mrbbc_native_user_call, which calls the
  * hook the gem installed. The hook returns 0 when it has no body for the id. A program has fewer methods than the base (the
