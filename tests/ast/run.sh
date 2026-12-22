@@ -254,6 +254,24 @@ for be in $backends; do
      ! grep -q " node_evals=0$" "$out/counts0.err"; then
     echo "FAIL $be ast node counts: the default build counted"; tail -1 "$out/counts0.err"; cnt_ok=0; fail=1
   fi
+  # Counts per line (docs/notes/ast.md, "Counts per line"): NFCAST_COUNT_LINES in the count build, from both interpreters.
+  if [ -x "$cdir/driver" ]; then
+    if (cd tests/ast/counts && NFCAST_COUNT_LINES="$cdir/lines.cg" NFCXX_BACKEND=$be "$cdir/driver" --stats lines.lua > "$out/lines.out" 2> "$out/lines.err") &&
+       python3 -I tests/ast/counts/lines.py ast "$cdir/lines.cg" "$(sed -n 's/.* node_evals=//p' "$out/lines.err")"; then
+      echo "ok   $be ast line counts: the lines of tests/ast/counts/lines.lua add up to node_evals"
+    else
+      echo "FAIL $be ast line counts"; cat "$out/lines.err"; fail=1
+    fi
+    if [ -n "${LUA:-}" ] && "$LUA" -v 2>&1 | grep -q '^Lua 5\.4\.9\b'; then
+      if (cd tests/ast/counts && "$LUA" ../../lua54bc/dump.lua lines.lua "$cdir/lines.luac" full) &&
+         NFCAST_COUNT_LINES="$cdir/lines.bc.cg" NFCXX_BACKEND=$be "$cdir/driver" "$cdir/lines.luac" > "$out/lines.bc.out" &&
+         cmp -s "$out/lines.out" "$out/lines.bc.out" && python3 -I tests/ast/counts/lines.py bytecode "$cdir/lines.bc.cg"; then
+        echo "ok   $be ast bytecode line counts: the instructions of each line of tests/ast/counts/lines.lua"
+      else
+        echo "FAIL $be ast bytecode line counts"; fail=1
+      fi
+    fi
+  fi
   [ $cnt_ok = 1 ] && echo "ok   $be ast node counts: tests/ast/counts/loop.lua makes 28 node evaluations in the count build (-DNFCAST_COUNT_NODES), 0 in the default build"
   # Lua 5.4 binary chunks (docs/notes/ast.md, "Bytecode"): the reference Lua dumps each program, and the driver runs the dump.
   if [ -z "${LUA:-}" ] || ! "$LUA" -v 2>&1 | grep -q '^Lua 5\.4\.9\b'; then
