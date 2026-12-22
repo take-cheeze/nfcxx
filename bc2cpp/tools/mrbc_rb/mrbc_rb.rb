@@ -159,7 +159,7 @@ module MrbcRb
 
   # Like compile, returning a Result.
   def self.compile_result(source, filename)
-    source = fork_source(source)
+    source = keyword_overflow(fork_source(source))
     result = Prism.parse(source, filepath: filename)
     raise Error, "parse error: #{result.errors.map(&:message).join('; ')}" unless result.errors.empty?
 
@@ -263,6 +263,51 @@ module MrbcRb
   # * `for (a, b), c in x`: the fork's grammar takes the list of targets whose first one is parenthesized, Prism reads the
   #   parentheses as the start of an expression (a syntax error). Parentheses around the whole list are the same list.
   NIL_BLOCK_NAME = '__nil_block__'
+
+  # ENTER holds 31 keyword parameters. A `def` with more (Stripe's generated request classes) is rewritten to take `**` and assign
+  # each local from it, in order (a default may read an earlier one), with CRuby's missing and unknown keyword errors. Only the
+  # parameter list is replaced, its newlines kept, so line numbers do not move; a method with a `**` of its own is left as it is.
+  KEYWORD_LIMIT = 0x1f
+  KEYWORD_HASH = '__mrbbc_kw'
+
+  def self.keyword_overflow(source)
+    return source if source.scan(/[A-Za-z_]\w*:/).size <= KEYWORD_LIMIT
+
+    defs = []
+    todo = [Prism.parse(source).value]
+    until todo.empty?
+      node = todo.pop
+      todo.concat(node.compact_child_nodes)
+      next unless node.is_a?(Prism::DefNode)
+
+      params = node.parameters
+      next unless params && params.keywords.size > KEYWORD_LIMIT && params.keyword_rest.nil? && node.rparen_loc
+
+      defs << node
+    end
+    return source if defs.empty?
+
+    bytes = source.b
+    defs.sort_by { |d| -d.location.start_offset }.each do |node|
+      keywords = node.parameters.keywords
+      from = keywords.first.location.start_offset
+      to = keywords.last.location.end_offset
+      names = keywords.map { |k| k.name.to_s }
+      assigns = keywords.map do |k|
+        name = k.name.to_s
+        given = "#{KEYWORD_HASH}.key?(:#{name}) ? #{KEYWORD_HASH}[:#{name}] : "
+        missing = "raise(ArgumentError, 'missing keyword: :#{name}')"
+        fallback = k.is_a?(Prism::OptionalKeywordParameterNode) ? "(#{k.value.location.slice.b.tr("\n", ' ')})" : missing
+        "#{name} = #{given}#{fallback}"
+      end
+      unknown = "#{KEYWORD_HASH}.each_key { |k| raise(ArgumentError, \"unknown keyword: \#{k.inspect}\") unless " \
+                "[#{names.map { |n| ":#{n}" }.join(', ')}].include?(k) }"
+      body_at = node.rparen_loc.end_offset
+      bytes[body_at, 0] = "; #{unknown}; #{assigns.join('; ')};".b
+      bytes[from...to] = ("\n" * bytes[from...to].count("\n") + "**#{KEYWORD_HASH}").b
+    end
+    bytes.force_encoding(source.encoding)
+  end
 
   def self.fork_source(source)
     # At the very end of a file without a newline the fork's lexer reads `x:` as a plain word, the colon is dropped (verified:
@@ -393,7 +438,7 @@ module MrbcRb
       raise Unsupported, 'a pair without a value at the end of a file' if i < files.size - 1 && tail.match?(/\w:(?!:)[ \t]*(#[^\n]*)?\z/)
       raise Unsupported, 'endless range at the end of a file' if i < files.size - 1 && source.match?(/\.\.\.?(?:[ \t\r\n]|#[^\n]*)*\z/)
 
-      source = fork_source(source)
+      source = keyword_overflow(fork_source(source))
       result = Prism.parse(source, filepath: filename, scopes: [locals.dup], line: 1 + offset)
       unless result.errors.empty?
         raise Unsupported, 'a leading dot joined to the last line of the previous file does not parse' if joined.include?(i)
@@ -446,7 +491,7 @@ module MrbcRb
       if nxt && !source.end_with?("\n") && joins_previous?(nxt.first)
         raise Unsupported, 'a comment line before the leading dot' unless nxt.first.b.match?(/\A[ \t\f\v\r]*(?:\.(?!\.)|&\.)/n)
 
-        result = Prism.parse(fork_source(source), filepath: name)
+        result = Prism.parse(keyword_overflow(fork_source(source)), filepath: name)
         stmts = result.value.statements.body
         last = stmts.last
         lines = source.b.count("\n") + 1
@@ -6067,7 +6112,8 @@ module MrbcRb
 
     def pat_parse_inner(node)
       case node
-      when Prism::IntegerNode, Prism::FloatNode, Prism::NilNode, Prism::TrueNode, Prism::FalseNode, Prism::ConstantReadNode
+      when Prism::IntegerNode, Prism::FloatNode, Prism::NilNode, Prism::TrueNode, Prism::FalseNode, Prism::ConstantReadNode,
+           Prism::RegularExpressionNode, Prism::InterpolatedRegularExpressionNode # `in /re/`: `/re/ === value`
         [:value, node]
       when Prism::StringNode
         # The fork's lexer returns tSTRING_BEG for a double-quoted string, never the tSTRING the grammar wants (a syntax error);
