@@ -122,11 +122,11 @@ def link_key(hash, tmp, link_ld, link_cc)
     return unless File.file?(crate)
 
     st = File.stat(crate)
-    [crate, st.dev, st.ino, st.size, st.ctime.to_r]
+    [crate.b, st.dev, st.ino, st.size, st.ctime.to_r]
   end
   cc_st = File.stat(link_cc)
-  cc_stamp = [link_cc, cc_st.dev, cc_st.ino, cc_st.size, cc_st.ctime.to_r]
-  SHA256.hexdigest(Marshal.dump([hash, link_ld.to_s, cc_stamp, stamps]))
+  cc_stamp = [link_cc.b, cc_st.dev, cc_st.ino, cc_st.size, cc_st.ctime.to_r]
+  SHA256.hexdigest(Marshal.dump([hash.b, link_ld.to_s.b, cc_stamp, stamps]))
 end
 
 def link_lookup(cache, hash, tmp, link_out, link_ld, link_cc)
