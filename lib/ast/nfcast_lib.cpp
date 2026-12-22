@@ -562,7 +562,21 @@ struct MatchState {
     const char* init;
     std::ptrdiff_t len;
   } capture[kMaxCaptures];
+#ifdef NFCAST_COUNT_NODES
+  std::uint64_t reads;  // the subject bytes the matcher read, a byte read again after backtracking counted again
+#endif
 };
+#ifdef NFCAST_COUNT_NODES
+inline void examined(MatchState* ms, std::size_t n) { ms->reads += n; }
+// the reads since the last call, charged to the running line
+inline void count_match(MatchState* ms, std::uint64_t store = 0) {
+  count_bytes(ms->reads, store);
+  ms->reads = 0;
+}
+#else
+inline void examined(MatchState*, std::size_t) {}
+inline void count_match(MatchState*, std::uint64_t = 0) {}
+#endif
 
 inline int uchar(char c) { return static_cast<unsigned char>(c); }
 
@@ -639,6 +653,7 @@ int match_bracket_class(int c, const char* p, const char* ec) {
 
 int single_match(MatchState* ms, const char* s, const char* p, const char* ep) {
   if (s >= ms->src_end) return 0;
+  examined(ms, 1);
   int c = uchar(*s);
   switch (*p) {
     case '.': return 1;
@@ -650,9 +665,11 @@ int single_match(MatchState* ms, const char* s, const char* p, const char* ep) {
 
 const char* match_balance(MatchState* ms, const char* s, const char* p) {
   if (p >= ms->p_end - 1) ms->S->rt_error("malformed pattern (missing arguments to '%b')");
+  if (s < ms->src_end) examined(ms, 1);
   if (*s != *p) return nullptr;
   int b = *p, e = *(p + 1), cont = 1;
   while (++s < ms->src_end) {
+    examined(ms, 1);
     if (*s == e) {
       if (--cont == 0) return s + 1;
     } else if (*s == b) {
@@ -704,8 +721,9 @@ const char* end_capture(MatchState* ms, const char* s, const char* p) {
 const char* match_capture(MatchState* ms, const char* s, int l) {
   l = check_capture(ms, l);
   std::size_t len = static_cast<std::size_t>(ms->capture[l].len);
-  if (static_cast<std::size_t>(ms->src_end - s) >= len && std::memcmp(ms->capture[l].init, s, len) == 0) return s + len;
-  return nullptr;
+  if (static_cast<std::size_t>(ms->src_end - s) < len) return nullptr;
+  examined(ms, len);
+  return std::memcmp(ms->capture[l].init, s, len) == 0 ? s + len : nullptr;
 }
 
 const char* match(MatchState* ms, const char* s, const char* p) {
@@ -736,6 +754,7 @@ init:
             if (*p != '[') ms->S->rt_error("missing '[' after '%f' in pattern");
             const char* ep = class_end(ms, p);
             char previous = (s == ms->src_init) ? '\0' : *(s - 1);
+            examined(ms, (s != ms->src_init) + (s < ms->src_end));
             if (!match_bracket_class(uchar(previous), p, ep - 1) && match_bracket_class(uchar(*s), p, ep - 1)) {
               p = ep;
               goto init;
@@ -815,6 +834,9 @@ void prep_state(MatchState* ms, State* S, const char* s, std::size_t ls, const c
   ms->src_end = s + ls;
   ms->p_end = p + lp;
   ms->level = 0;
+#ifdef NFCAST_COUNT_NODES
+  ms->reads = 0;
+#endif
 }
 
 bool no_specials(const char* p, std::size_t l) {
@@ -871,7 +893,7 @@ void str_find_aux(State& S, Args a, Rets& r, bool find) {
       ms.matchdepth = kMaxCCalls;
       const char* e = match(&ms, s1, p);
       if (e != nullptr) {
-        count_bytes(static_cast<std::uint64_t>(e - (s + init)), 0);
+        count_match(&ms);
         if (find) {
           r.push(Value::integer(s1 - s + 1));
           r.push(Value::integer(e - s));
@@ -882,7 +904,7 @@ void str_find_aux(State& S, Args a, Rets& r, bool find) {
         return;
       }
     } while (s1++ < ms.src_end && !anchor);
-    count_bytes(ls - static_cast<std::size_t>(init), 0);
+    count_match(&ms);
   }
   r.push(Value());
 }
@@ -904,14 +926,14 @@ void gmatch_iter(State& S, Args, Rets& r, Native& self) {
     const char* e = match(&ms, src, ps->data());
     if (e != nullptr && (e - ss->data()) != last) {
       std::int64_t np = e - ss->data();
-      count_bytes(static_cast<std::uint64_t>(np - pos), 0);
+      count_match(&ms);
       st->set_int(S, 3, Value::integer(np));
       st->set_int(S, 4, Value::integer(np));
       push_captures(&ms, src, e, r);
       return;
     }
   }
-  if (pos <= static_cast<std::int64_t>(ss->len)) count_bytes(ss->len - static_cast<std::uint64_t>(pos), 0);
+  count_match(&ms);
   st->set_int(S, 3, Value::integer(static_cast<std::int64_t>(ss->len) + 1));
   r.push(Value());
 }
@@ -1010,6 +1032,7 @@ void s_gsub(State& S, Args a, Rets& r, Native&) {
       }
       src = lastmatch = e;
     } else if (src < ms.src_end) {
+      examined(&ms, 1);  // copied to the result
       b.push_back(*src++);
     } else {
       break;
@@ -1017,7 +1040,8 @@ void s_gsub(State& S, Args a, Rets& r, Native&) {
     if (anchor) break;
   }
   b.append(src, static_cast<std::size_t>(ms.src_end - src));
-  count_bytes(srcl, b.size());
+  examined(&ms, static_cast<std::size_t>(ms.src_end - src));
+  count_match(&ms, b.size());
   r.push(S.strv(b));
   r.push(Value::integer(n));
 }
@@ -1920,6 +1944,7 @@ void ffi_call_native(State& S, Args a, Rets& r, Native& self) {
         } else if (v.t == T_STR) {
           if (t && !ptr) bad("number expected");
           else {
+            count_bytes(v.s()->len, 0);
             strings.emplace_back(v.s()->view());
             call.pointer(strings.back().c_str());
           }
@@ -1941,7 +1966,16 @@ void ffi_call_native(State& S, Args a, Rets& r, Native& self) {
     case cdef::Type::Bool: r.push(Value::boolean(res.i != 0)); break;
     case cdef::Type::Float: r.push(Value::number(res.f)); break;
     case cdef::Type::Double: r.push(Value::number(res.d)); break;
-    case cdef::Type::Str: r.push(res.p ? S.strv(static_cast<const char*>(res.p)) : Value()); break;
+    case cdef::Type::Str: {
+      if (!res.p) {
+        r.push(Value());
+        break;
+      }
+      std::string_view text = static_cast<const char*>(res.p);
+      count_bytes(text.size(), text.size());
+      r.push(S.strv(text));
+      break;
+    }
     case cdef::Type::Ptr:
       r.push(res.p ? Value::integer(static_cast<std::int64_t>(reinterpret_cast<std::intptr_t>(res.p))) : Value());
       break;
@@ -2001,19 +2035,23 @@ void ffi_string(State& S, Args a, Rets& r, Native&) {  // ffi.string(buffer or a
   else if (a[0].t == T_INT) p = reinterpret_cast<const char*>(static_cast<std::intptr_t>(a[0].i));
   else if (!a[0].is_nil()) S.arg_error(1, "string", "address or buffer expected");
   if (!p) S.rt_error("ffi.string: a NULL pointer");
+  std::string_view text;
   if (a[1].is_nil()) {
-    r.push(S.strv(p));
+    text = p;
   } else {
     std::int64_t n = check_int(S, a, 2, "string");
     if (n < 0) S.rt_error("ffi.string: negative length");
-    r.push(S.strv(std::string_view(p, static_cast<std::size_t>(n))));
+    text = std::string_view(p, static_cast<std::size_t>(n));
   }
+  count_bytes(text.size(), text.size());
+  r.push(S.strv(text));
 }
 void ffi_buffer(State& S, Args a, Rets& r, Native&) {  // ffi.buffer(size) zeroed, or ffi.buffer(string) with a NUL after it
   FfiBuf* b = S.new_host<FfiBuf>();
   Value bv = Value::host(b);
   if (a[0].t == T_STR) {
     std::string_view s = a[0].s()->view();
+    count_bytes(s.size(), s.size());
     b->bytes.assign(s.begin(), s.end());
     b->bytes.push_back(0);
   } else {

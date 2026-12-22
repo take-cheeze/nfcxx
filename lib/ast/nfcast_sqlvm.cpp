@@ -48,7 +48,11 @@ struct BlobLen : HostMember {
   void call(State& S, HostObject*, Args, Rets&) override { S.rt_error("blob.len is not a method"); }
 };
 struct BlobBytes : HostMember {
-  Value get(State& S, HostObject* self) override { return S.strv(static_cast<SqlBlob*>(self)->bytes); }
+  Value get(State& S, HostObject* self) override {
+    const std::string& b = static_cast<SqlBlob*>(self)->bytes;
+    count_bytes(b.size(), b.size());
+    return S.strv(b);
+  }
   void set(State& S, HostObject*, const Value&) override { S.rt_error("blob.bytes is read-only"); }
   void call(State& S, HostObject*, Args, Rets&) override { S.rt_error("blob.bytes is not a method"); }
 };
@@ -171,6 +175,43 @@ void sql_trampoline(sqlite3_context* ctx, int argc, sqlite3_value** argv) {
   }
 }
 
+#ifdef NFCAST_COUNT_NODES
+// ---- the counts of a count build (docs/notes/ast.md, "Counts per line") ----
+// The "line" of an instruction is its address as EXPLAIN lists it plus one (0 is callgrind's unknown), the function its opcode and
+// the statement's text, the file "sql".
+enum : std::uint8_t { D_NONE, D_COLUMN, D_RECORD_READ, D_ROWID, D_INSERT, D_RECORD_WRITE };
+std::uint8_t data_of(const nfcsq_op& o) {
+  std::string_view n = o.name ? o.name : "";
+  // OPFLAG_TYPEOFARG (0x80; with OPFLAG_LENGTHARG, octet_length): only the type or the byte count is wanted, not the content
+  if (n == "Column") return (o.p5 & 0x80) ? D_NONE : D_COLUMN;
+  if (n == "RowData" || n == "SorterData") return D_RECORD_READ;
+  if (n == "Rowid" || n == "IdxRowid") return D_ROWID;
+  if (n == "Insert") return D_INSERT;
+  if (n == "IdxInsert" || n == "SorterInsert") return D_RECORD_WRITE;
+  return D_NONE;
+}
+// SQL on one line, at most 80 bytes of it, then a hash of all of it so that two statements are not one.
+std::string count_label(const char* sql) {
+  std::string s;
+  for (const char* p = sql ? sql : ""; *p; ++p) {
+    if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+      if (!s.empty() && s.back() != ' ') s += ' ';
+    } else {
+      s += *p;
+    }
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == ';')) s.pop_back();
+  if (s.size() > 80) {
+    std::uint32_t h = 2166136261u;
+    for (char c : s) h = (h ^ static_cast<unsigned char>(c)) * 16777619u;
+    char tail[16];
+    std::snprintf(tail, sizeof tail, "~%08x", static_cast<unsigned>(h));
+    s = s.substr(0, 80) + tail;
+  }
+  return s;
+}
+#endif
+
 enum : std::uint8_t { R_STALE = 1, R_DIRTY = 2, R_LISTED = 4 /* compact() only */ };
 const int kSqlBodyKind = 0x5351;  // Node::node_kind of a SqlBody
 
@@ -186,6 +227,11 @@ struct SqlBody : Node {
   bool running = false;
   SqlStats stats;
   const std::function<void(const Value*, int)>* sink = nullptr;  // sql_run: rows go here instead of into a table
+#ifdef NFCAST_COUNT_NODES
+  std::vector<LineCount*> counts;  // per instruction, the counter of its line (filled as they run)
+  std::vector<std::uint8_t> data;  // per instruction, what record data it moves (data_of)
+  std::string label;
+#endif
 
   ~SqlBody() override {
     nfcsq_prog_free(ops);
@@ -202,6 +248,12 @@ struct SqlBody : Node {
     const char* refuse = nullptr;
     if (nfcsq_prog(st, &ops, &nop, &nmem, &nvar, &refuse) != SQLITE_OK) return refuse ? refuse : "the program";
     kval.assign(static_cast<std::size_t>(nop), Value());
+#ifdef NFCAST_COUNT_NODES
+    counts.assign(static_cast<std::size_t>(nop), nullptr);  // the program changed: the opcodes at these addresses may have
+    data.resize(static_cast<std::size_t>(nop));
+    for (int pc = 0; pc < nop; ++pc) data[static_cast<std::size_t>(pc)] = data_of(ops[pc]);
+    label = count_label(sqlite3_sql(st));
+#endif
     for (int pc = 0; pc < nop; ++pc) {
       const nfcsq_op& o = ops[pc];
       if (o.kind == NFCSQ_K_STRING) {
@@ -237,6 +289,44 @@ struct Machine {
   std::uint64_t rows = 0;
 
   Machine(State& s, SqlBody& body) : S(s), b(body), st(body.st) {}
+
+#ifdef NFCAST_COUNT_NODES
+  unsigned long long frames_seen = 0;  // carry.frame_steps already counted
+  // One instruction of the program dispatched: counted at its line, which also gets the bytes of what it calls.
+  void count_dispatch(int pc) {
+    LineCount*& c = b.counts[static_cast<std::size_t>(pc)];
+    if (!c) {
+      const char* name = b.ops[pc].name;
+      c = line_count_slot("sql", std::string(name ? name : "?") + " " + b.label, pc + 1);
+    }
+    ++c->n;
+    count_at = c;
+  }
+  // The instructions of sub-programs (triggers, foreign key actions) run since the last call: the OP_Program's.
+  void count_frames(int pc) {
+    LineCount* c = b.counts[static_cast<std::size_t>(pc)];
+    if (c) c->n += carry.frame_steps - frames_seen;
+    frames_seen = carry.frame_steps;
+  }
+  // After SQLite ran the instruction at PC: the column or record data it read or wrote.
+  void count_data(int pc) {
+    LineCount* c = b.counts[static_cast<std::size_t>(pc)];
+    const nfcsq_op& o = b.ops[pc];
+    if (!c) return;
+    auto size = [this](int reg) { return static_cast<std::uint64_t>(nfcsq_size(st, reg)); };
+    switch (b.data[static_cast<std::size_t>(pc)]) {
+      case D_COLUMN: c->lb += size(o.p3); break;
+      case D_RECORD_READ: case D_ROWID: c->lb += size(o.p2); break;
+      case D_INSERT: c->sb += size(o.p2) + size(o.p3); break;  // the record and the rowid
+      case D_RECORD_WRITE: c->sb += size(o.p2); break;
+      default: break;
+    }
+  }
+#else
+  void count_dispatch(int) {}
+  void count_frames(int) {}
+  void count_data(int) {}
+#endif
   ~Machine() {
     // Left by an exception (a script error in a function, a conversion error): abort the statement as SQLite aborts one.
     if (started) {
@@ -321,12 +411,15 @@ struct Machine {
   // interpreter, which saves the work of entering and leaving it at each one. Called from C: throws nothing.
   static int cont(void* ctx, int pc) {
     Machine& m = *static_cast<Machine*>(ctx);
+    m.count_frames(m.cur);
     m.stale_after(m.b.ops[m.cur]);
     if (pc < 0 || pc >= m.b.nop) return 0;
     const nfcsq_op& o = m.b.ops[pc];
     if (o.kind != NFCSQ_K_GENERIC) return 0;
+    m.count_data(m.cur);  // here when it goes on; when this returns 0, after nfcsq_step1 returns
     m.flush_for(o);
     m.cur = pc;
+    m.count_dispatch(pc);
     ++m.b.stats.generic;
     return 1;
   }
@@ -358,6 +451,15 @@ struct Machine {
         cols[k] = to_value(S, v);
       }
     }
+#ifdef NFCAST_COUNT_NODES
+    for (int k = 0; k < n; ++k) {  // the values the statement hands out
+      std::string_view blob;
+      std::uint64_t size = cols[k].is_number() ? 8 : 0;
+      if (cols[k].t == T_STR) size = cols[k].s()->len;
+      else if (sql_blob_bytes(cols[k], &blob)) size = blob.size();
+      count_bytes(0, size);
+    }
+#endif
     ++rows;
     ++b.stats.rows;
     if (b.sink) {
@@ -426,6 +528,7 @@ bool Machine::run(Frame& f, Table* out) {
     }
     const nfcsq_op& o = ops[pc];
     int next = pc + 1;
+    count_dispatch(pc);
     switch (o.kind) {
       case NFCSQ_K_GOTO: next = o.p2; break;
       case NFCSQ_K_GOSUB: put(o.p1, Value::integer(pc)); next = o.p2; break;
@@ -739,7 +842,12 @@ bool Machine::run(Frame& f, Table* out) {
     cur = pc;
     rc = nfcsq_step1(st, &carry, pc, &next);
     b.stats.sub_steps += carry.frame_steps;
+    count_frames(cur);
     carry.frame_steps = 0;
+#ifdef NFCAST_COUNT_NODES
+    frames_seen = 0;
+#endif
+    if (rc == NFCSQ_STEPPED_RC || rc == SQLITE_DONE || rc == SQLITE_ROW) count_data(cur);
     stale_after(ops[cur]);
     if (rc == NFCSQ_STEPPED_RC) {
       pc = next;
@@ -1078,7 +1186,11 @@ void lib_open(State& S, Args a, Rets& r, Native&) {
   r.push(Value::host(d));
 }
 
-void lib_blob(State& S, Args a, Rets& r, Native&) { r.push(sql_blob(S, str_arg(S, a, 0, "blob"))); }
+void lib_blob(State& S, Args a, Rets& r, Native&) {
+  std::string_view bytes = str_arg(S, a, 0, "blob");
+  count_bytes(bytes.size(), bytes.size());
+  r.push(sql_blob(S, bytes));
+}
 
 void lib_stats(State& S, Args a, Rets& r, Native&) {
   if (a.n < 1 || !sql_is_statement(a.v[0])) S.arg_error(1, "stats", "SQL statement expected");

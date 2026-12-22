@@ -140,6 +140,7 @@ struct LineCount {
   std::uint64_t n = 0, lb = 0, sb = 0;
 };
 LineCount* line_count_slot(const Proto& P, int line);
+LineCount* line_count_slot(const std::string& file, const std::string& function, int line);  // the SQL machine's (nfcast_sqlvm.cpp)
 extern thread_local LineCount* count_at;  // the line now running, which a built-in's bytes are charged to
 inline void count_bytes(std::uint64_t load, std::uint64_t store) {
   if (count_at) {

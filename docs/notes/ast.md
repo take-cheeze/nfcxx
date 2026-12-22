@@ -1548,15 +1548,55 @@ complexity runs.db
   interpreter's machine code moves: 16 for a table value (a global, a field and a method looked up among them), a string's
   length. Locals and registers count nothing. A built-in counts the sizes it was given: the elements `table.insert`, `remove`,
   `move`, `unpack` and `concat` shift or read; `table.sort`'s reads, writes and merge steps (so n log n); the bytes a `string`
-  function or `..` reads and builds; `find`, `match` and `gmatch` the subject up to the match (not what a pattern re-reads when it
-  backtracks).
-- A built-in's bytes go to the line that was running when it was called (of a call spread over lines, that of its last argument).
-- Not counted: a table growing (the rehash), `next`'s search past empty slots, `#`, `print`, host functions, the pieces a
-  metamethod works on by itself (its own lines count), and the SQLite bytecode machine. `Ir` still counts a built-in call as the
-  one node or instruction it is: its work shows in the bytes.
+  function or `..` reads and builds.
+- A table growing counts what it copies: an array resize reads and writes the elements it had (16 each); a rehash reads every old
+  hash node and writes the live ones (32 each); a key that moves from the hash part into the array is 16 read and written.
+  Zeroing the new memory counts nothing, as creating a table or a buffer does not. The bytes go to the line that stored.
+- `next`, `pairs` and `for k, v in next, t`: an entry handed out is 32 bytes read, an empty slot passed (array or hash) 16. A
+  whole walk therefore grows with the table's capacity, not only with its entries.
+- `find`, `match`, `gmatch` and `gsub` count the subject bytes the matcher reads, again each time it backtracks over them or tries
+  the next start (so `find("aaaa", "a*b")` is quadratic here too); `%b` what it scans, `%f` the two bytes at its place, a back
+  reference the length it compares. `gsub` adds the bytes it copies and writes its result. A plain `find` reads the subject up to
+  the match.
+- `ffi`: the C strings passed (read) and returned (read and written), `ffi.string`, and `ffi.buffer(s)`. What the C function
+  itself reads and writes is not known.
+- A built-in's bytes go to the line that was running when it was called (of a call spread over lines, that of its last argument);
+  an iterator's to the line of its `for`.
+- Not counted: `#`, `print`, the lookups probing a hash table, host functions and host objects registered by the embedding program
+  (the engine cannot tell what they read: a string passed to one may never be looked at), the pieces a metamethod works on by
+  itself (its own lines count). `Ir` still counts a built-in call as the one node or instruction it is: its work shows in the
+  bytes.
 - The counters are plain adds: two threads running one line at once can lose an update.
-- `tests/ast/counts/lines.lua` and `bytes.lua` with `lines.py` check both (`tests/ast/run.sh`; the bytecode half needs `LUA`). Cost over a count
+- `tests/ast/counts/lines.lua`, `bytes.lua` and `grow.lua` with `lines.py` check both (`tests/ast/run.sh`; the bytecode half needs `LUA`). Cost over a count
   build without the lines: +31% instructions on a loop of `s = s + i`, +16% on `fib(20)` (cachegrind, gcc back end).
+
+#### The SQL machine
+
+A statement run on nfcast ("SQLite bytecode" below) has no source lines, so its counts are per instruction:
+
+- The file is `sql`, the function `OPCODE SQL` (the statement on one line, cut at 80 bytes with a hash of the whole), and the
+  line the instruction's address as `EXPLAIN` and `sql.listing` give it plus one (callgrind's line 0 means unknown).
+  `complexity` prints such a row as `sql:13 Column SELECT ...`. Keep the SQL text the same across sizes (bind parameters), or the
+  rows of two runs do not match. A schema change that prepares a statement again can put another instruction at an address: it
+  then has a row of its own, or shares one with the old program's same opcode.
+- `Ir` is the instructions dispatched, whether nfcast or SQLite's code ran them. The instructions of a trigger's or a foreign key
+  action's sub-program are those of the `Program` that entered it. So a statement's lines add up to
+  `native + generic + sub_steps` of `sql.stats`.
+- Bytes are column and record data, with the size of a value its length (text, blob) or 8 (a number), and 0 for NULL:
+
+| Instruction | Read | Written |
+| --- | --- | --- |
+| `Column` | the value (not for `typeof` and `octet_length`, which do not read it) | |
+| `Rowid`, `IdxRowid` | 8 | |
+| `RowData`, `SorterData` | the record | |
+| `Insert` | | the record and the rowid |
+| `IdxInsert`, `SorterInsert` | | the record |
+| `ResultRow` | | the values handed out (and what the array of rows copies as it grows) |
+
+- Registers are free, as locals are: `MakeRecord`, `Concat` and the arithmetic count none. Not counted either: what the b-tree
+  reads to seek and to skip columns, the sorter's merges, aggregates, built-in SQL functions, `Delete`, what a sub-program
+  reads and writes, and statements SQLite runs itself (`exec`, and the `sqlite3_step` that `db:rows` falls back to).
+- `tests/ast/counts/sql.lua` checks every instruction with bytes, and the sums (`tests/ast/run.sh`).
 
 ## Speed
 

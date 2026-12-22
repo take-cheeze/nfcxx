@@ -282,6 +282,7 @@ void Table::reserve_array(State& S, std::uint32_t n) {
   check_limit(S, static_cast<std::size_t>(ncap - acap) * sizeof(Value));
   Value* na = static_cast<Value*>(std::realloc(arr, static_cast<std::size_t>(ncap) * sizeof(Value)));
   if (!na) throw std::bad_alloc();
+  count_bytes(sizeof(Value) * static_cast<std::size_t>(asize), sizeof(Value) * static_cast<std::size_t>(asize));  // the elements copied
   S.bytes += static_cast<std::size_t>(ncap - acap) * sizeof(Value);
   arr = na;
   acap = ncap;
@@ -305,6 +306,7 @@ static void rehash(State& S, Table* t, std::uint32_t extra) {
     nn[j] = o;
     ++used;
   }
+  count_bytes(sizeof(TNode) * static_cast<std::size_t>(t->hcap), sizeof(TNode) * static_cast<std::size_t>(used));  // every old slot read
   S.bytes += static_cast<std::size_t>(cap) * sizeof(TNode);
   S.bytes -= static_cast<std::size_t>(t->hcap) * sizeof(TNode);
   std::free(t->nodes);
@@ -349,6 +351,7 @@ void Table::absorb(State& S) {
     if (n < 0 || nodes[n].val.is_nil()) break;
     reserve_array(S, asize + 1);
     arr[asize++] = nodes[n].val;
+    count_bytes(sizeof(Value), sizeof(Value));
     nodes[n].val = Value();
   }
 }
@@ -417,18 +420,23 @@ bool Table::next(State& S, Value& key, Value& val) const {
       idx = asize + static_cast<std::uint32_t>(n) + 1;
     }
   }
-  for (; idx < asize; ++idx)
+  // an empty slot passed is a value read (the entry returned is counted by the caller, b_next)
+  for (; idx < asize; ++idx) {
     if (!arr[idx].is_nil()) {
       key = Value::integer(static_cast<std::int64_t>(idx) + 1);
       val = arr[idx];
       return true;
     }
-  for (std::uint32_t j = idx - asize; j < hcap; ++j)
+    count_bytes(sizeof(Value), 0);
+  }
+  for (std::uint32_t j = idx - asize; j < hcap; ++j) {
     if (!nodes[j].val.is_nil()) {
       key = nodes[j].key;
       val = nodes[j].val;
       return true;
     }
+    count_bytes(sizeof(Value), 0);
+  }
   return false;
 }
 
@@ -895,11 +903,13 @@ LineCounts& line_counts() {
 
 thread_local LineCount* count_at = nullptr;
 
-LineCount* line_count_slot(const Proto& P, int line) {
+LineCount* line_count_slot(const std::string& file, const std::string& function, int line) {
   LineCounts& lc = line_counts();
   std::lock_guard<std::mutex> lk(lc.mu);
-  return &lc.by_line[{{P.chunk, P.name}, line}];
+  return &lc.by_line[{{file, function}, line}];
 }
+
+LineCount* line_count_slot(const Proto& P, int line) { return line_count_slot(P.chunk, P.name, line); }
 #endif
 
 }  // namespace nfcast

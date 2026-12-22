@@ -2302,7 +2302,7 @@ struct ForInNode : Node {
       for (;;) {
         Value key, val;
         bool found = false;
-        while (pos < t->asize + t->hcap) {
+        while (pos < t->asize + t->hcap) {  // an empty slot passed is a value read, as in Table::next
           if (pos < t->asize) {
             if (!t->arr[pos].is_nil()) {
               key = Value::integer(static_cast<std::int64_t>(pos) + 1);
@@ -2319,6 +2319,7 @@ struct ForInNode : Node {
           }
           ++pos;
           if (found) break;
+          count_bytes_at(*this, sizeof(Value), 0);
         }
         if (!found) break;
         count_bytes_at(*this, 2 * sizeof(Value), 0);
@@ -2361,6 +2362,7 @@ struct ForInNode : Node {
       S.top = ab + 3;
       Rets r;
       f.line = line;
+      count_bytes_at(*this, 0, 0);  // what the iterator reads is the `for`'s, not the body's last line's
       call_value(S, ab[0], ab + 1, 2, r, nullptr);
       S.top = ab;
       Value first = r.first();

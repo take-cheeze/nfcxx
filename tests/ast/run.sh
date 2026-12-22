@@ -15,6 +15,8 @@
 #                            luajit/bind/bind.lua runs with NFCAST_BIND=1 (early binding of library fields), plain and with the tier;
 #                            luajit/ffi/ffi.lua with NFCAST_FFI=1 (the ffi library), likewise
 #   - tests/ast/counts/loop.lua  the node-evaluation count (State::stats.node_evals, in a -DNFCAST_COUNT_NODES build) of a known program: 28
+#   - tests/ast/counts/*.lua  the counts per line of that build (NFCAST_COUNT_LINES, lines.py): lines.lua, bytes.lua, grow.lua, and
+#                            sql.lua for the SQL machine (needs SQLite's source: scripts/setup-sqlvm.sh fetches it; skipped without)
 #   NFCXX_BACKEND=pathb|gcc|qbe   (default: pathb and gcc)
 #                            cases/inline_loops.lua ends in a deep recursion (pcall of an infinite one) that the engine cuts at
 #                            State::max_depth = 1500 levels, a depth it sizes for about 1 KB of C++ stack per level: on Path B it needs
@@ -268,6 +270,12 @@ for be in $backends; do
     else
       echo "FAIL $be ast byte counts"; fail=1
     fi
+    if (cd tests/ast/counts && NFCAST_FFI=1 NFCAST_COUNT_LINES="$cdir/grow.cg" NFCXX_BACKEND=$be "$cdir/driver" grow.lua > "$out/grow.out") &&
+       python3 -I tests/ast/counts/lines.py grow "$cdir/grow.cg"; then
+      echo "ok   $be ast growth counts: the bytes of table growth, next's scan, pattern re-reads and ffi strings (tests/ast/counts/grow.lua)"
+    else
+      echo "FAIL $be ast growth counts"; fail=1
+    fi
     if [ -n "${LUA:-}" ] && "$LUA" -v 2>&1 | grep -q '^Lua 5\.4\.9\b'; then
       if (cd tests/ast/counts && "$LUA" ../../lua54bc/dump.lua lines.lua "$cdir/lines.luac" full) &&
          NFCAST_COUNT_LINES="$cdir/lines.bc.cg" NFCXX_BACKEND=$be "$cdir/driver" "$cdir/lines.luac" > "$out/lines.bc.out" &&
@@ -282,6 +290,32 @@ for be in $backends; do
         echo "ok   $be ast bytecode byte counts: the same bytes per line as the AST interpreter's"
       else
         echo "FAIL $be ast bytecode byte counts"; fail=1
+      fi
+      if (cd tests/ast/counts && "$LUA" ../../lua54bc/dump.lua grow.lua "$cdir/grow.luac" full) &&
+         NFCAST_FFI=1 NFCAST_COUNT_LINES="$cdir/grow.bc.cg" NFCXX_BACKEND=$be "$cdir/driver" "$cdir/grow.luac" > "$out/grow.bc.out" &&
+         cmp -s "$out/grow.out" "$out/grow.bc.out" && python3 -I tests/ast/counts/lines.py grow "$cdir/grow.bc.cg"; then
+        echo "ok   $be ast bytecode growth counts: the same bytes per line as the AST interpreter's"
+      else
+        echo "FAIL $be ast bytecode growth counts"; fail=1
+      fi
+    fi
+  fi
+  # The SQL machine's counts per instruction: the count build once more with the machine, SQLite and the driver with the sql library.
+  if [ -x "$cdir/driver" ]; then
+    if ! NFCXX_BACKEND=$be scripts/setup-sqlvm.sh > "$cdir/sqlvm.log" 2>&1 && [ ! -f build/sqlite/src/sqlite3.c ]; then
+      echo "skip $be ast sql counts: no SQLite source (scripts/setup-sqlite.sh --src-only)"
+    else
+      sobjs=("$cdir/sql_machine.o" "$cdir/sql_driver.o"); spids=(); sbad=0
+      (NFCXX_BACKEND=$be ./nfcxx -c -O2 -DNFCAST_COUNT_NODES -I lib/ast -I build/sqlvm/src lib/ast/nfcast_sqlvm.cpp -o "$cdir/sql_machine.o" > "$cdir/sql_machine.o.log" 2>&1) & spids+=($!)
+      (NFCXX_BACKEND=$be ./nfcxx -c -O2 -I lib/ast -I build/sqlvm/src tests/ast/sqlvm/driver.cpp -o "$cdir/sql_driver.o" > "$cdir/sql_driver.o.log" 2>&1) & spids+=($!)
+      for p in "${spids[@]}"; do wait "$p" || sbad=1; done
+      for o in "${cobjs[@]}"; do [ "$(basename "$o")" = driver.o ] || sobjs+=("$o"); done
+      if [ $sbad = 0 ] && NFCXX_BACKEND=$be ./nfcxx "${sobjs[@]}" "build/sqlvm/$be/nfcast_sqlvm_shim.o" -o "$cdir/sqldriver" -lpthread -ldl -lm > "$cdir/sqllink.log" 2>&1 &&
+         (cd tests/ast/counts && NFCAST_COUNT_LINES="$cdir/sql.cg" "$cdir/sqldriver" sql.lua > "$out/sql.out") &&
+         python3 -I tests/ast/counts/lines.py sql "$cdir/sql.cg" "$out/sql.out"; then
+        echo "ok   $be ast sql counts: each instruction of the statements of tests/ast/counts/sql.lua, with the column and record bytes"
+      else
+        echo "FAIL $be ast sql counts"; head -10 "$cdir"/sql*.log | grep -v prelinker; fail=1
       fi
     fi
   fi
