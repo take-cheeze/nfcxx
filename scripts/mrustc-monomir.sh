@@ -42,20 +42,35 @@ tmp=$(mktemp -d)
 # MRUSTC_NFCC_KEEP=1 keeps the intermediate files (the mir, the Path B IR, the QBE) for debugging.
 [ -n "${MRUSTC_NFCC_KEEP:-}" ] || trap 'rm -rf "$tmp"' EXIT
 
+if [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 && -z ${NFCXX_LD+x} ]] && command -v ld.lld >/dev/null; then
+  NFCXX_LD=lld
+fi
+link_cc=$(command -v cc || true)
+link_out=""
+link_ld=${NFCXX_LD:-}
+
 cache_request() {
   if [ -z "${NFCXX_MRUSTC_CACHE_SESSION:-}" ]; then
-    ruby --disable-gems scripts/mrustc-cache.rb "$@"
+    NFCXX_LINK_OUT=$link_out NFCXX_LD=$link_ld NFCXX_LINK_CC=$link_cc \
+      ruby --disable-gems scripts/mrustc-cache.rb "$@"
     return
   fi
   # NUL framing preserves spaces, newlines and empty flag values.
   local result
-  printf '%s\0' "$#" "${NFCXX_CACHE_LOG:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" "$@" >&6 || return 1
+  printf '%s\0' "$#" "${NFCXX_CACHE_LOG:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" "$link_out" "$link_ld" "$link_cc" "$@" >&6 || return 1
   IFS= read -r result <&6 || return 1
   if [ "$1" = probe ]; then
     [ "$result" = hit ]
   elif [ -n "$result" ]; then
     printf '%s\n' "$result"
   fi
+}
+
+backend_request() {
+  local result
+  printf '%s\0' "$#" "$@" >&7 || return 1
+  IFS= read -r result <&7 || return 1
+  [ "$result" = 0 ]
 }
 
 cache_state=""
@@ -69,7 +84,10 @@ if [ -n "${NFCXX_CACHE:-}" ]; then
     export MRUSTC_AS MRUSTC_PARTIAL_LD
   fi
   cache_args=("$cache" "$tmp" "$src" "$mrustc" "$std" "$(command -v as)" "${extra[@]}")
+  link_out=$out
   cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
+  link_out=""
+  [ "$cache_state" != hit_linked ] || exit 0
 fi
 
 compile_frontend() {
@@ -123,6 +141,43 @@ compile_backend() {
   # MRUSTC_MONOMIR_OWN=1: every function of the dump is defined here (static), not only the ones the gcc-built objects lack,
   # so that the translated standard library code runs too (the library crates of scripts/monomir-lib.sh are like that).
   own=(); [ -z "${MRUSTC_MONOMIR_OWN:-}" ] || own=(--linkage /dev/null)
+  if [ "${NFCXX_MRUSTC_BACKEND_SESSION:-}" = 1 ]; then
+    local tr_fn_cache=0 ssa_fn_cache=0 obj_cache=0
+    if [ -n "${NFCXX_CACHE:-}" ] || [ -n "$cache_state" ]; then
+      local _nfcxx_cache=${NFCXX_CACHE:-$cache}
+      case $_nfcxx_cache in /*) ;; *) _nfcxx_cache=$start/$_nfcxx_cache ;; esac
+      export NFCXX_CACHE="$_nfcxx_cache"
+      ssa_fn_cache=1
+    fi
+    if [ -n "$cache_state" ]; then
+      if [ "${NFCXX_SSA_OBJECT_CACHE:-}" = 1 ] && [ -n "${MRUSTC_PARTIAL_LD:-}" ]; then
+        obj_cache=1
+      fi
+      if [ -f "$tmp/mir-context" ] && [ -z "${MRUSTC_MONOMIR_OWN:-}" ]; then
+        tr_fn_cache=1
+      fi
+    fi
+    backend_request compile "${backend_err_log:-}" "$vectorize" "${NFCXX_CACHE:-}" "${NFCXX_CACHE_LOG:-}" \
+      "$tr_fn_cache" "$ssa_fn_cache" "$obj_cache" "${NFCXX_SSA_JOBS:-}" "${MRUSTC_AS:-}" "${MRUSTC_PARTIAL_LD:-}" \
+      "$tmp/prog.mir" "$tmp/prog.ir" "$tmp/prog.s" ${own[@]+"${own[@]}"} -- ${backend[@]+"${backend[@]}"} ||
+      { echo "mrustc-monomir: backend session failed" >&2; exit 1; }
+    if grep -q '_x24_' "$tmp/prog.s"; then sed -i "s/_x24_/\$/g" "$tmp/prog.s" || exit 1; fi   # Undo QBE escaping of hashed symbols.
+    as "$tmp/prog.s" -o "$tmp/prog.o" || { echo "mrustc-monomir: as failed" >&2; exit 1; }
+    shopt -s nullglob
+    local parts=("$tmp"/leaf-*.o "$tmp"/parts/*.o)
+    shopt -u nullglob
+    if [ ${#parts[@]} -gt 0 ]; then
+      local start=$EPOCHREALTIME
+      "$MRUSTC_PARTIAL_LD" -r "$tmp/prog.o" "${parts[@]}" -o "$tmp/combined.o" || exit 1
+      mv "$tmp/combined.o" "$tmp/prog.o" || exit 1
+      if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
+        local ms=$(( ( ${EPOCHREALTIME/./} - ${start/./} ) / 1000 ))
+        echo "mrustc-partial ${#parts[@]} objects ${ms}ms" >>"$NFCXX_CACHE_LOG"
+      fi
+    fi
+    sed -n 's/^crate "\(.*\)\.mir";$/\1.o/p' "$tmp/prog.mir" > "$tmp/crates" || exit 1
+    return
+  fi
   local compiler=(ruby --disable-gems -r"$root/scripts/nfcxx-iseq-cache.rb")
   local ssa=("${compiler[@]}") translate=("${compiler[@]}")
   # Reuse per-function SSA/QBE results across edits whenever a cache dir is set.
@@ -184,7 +239,10 @@ store_key=""
 if [ "$cache_state" != hit ]; then
   compile_frontend
   if [ "$cache_state" = frontend ]; then
+    link_out=$out
     cache_state=$(cache_request lookup "${cache_args[@]}") || cache_state=""
+    link_out=""
+    [ "$cache_state" != hit_linked ] || exit 0
   elif [ -n "$cache_state" ] && [ -d "$cache/mrustc/mir" ] && [ -f "$tmp/mir-context" ] &&
        cache_request probe "$cache" "$tmp"; then
     if [ -n "${NFCXX_CACHE_LOG:-}" ]; then
@@ -198,6 +256,7 @@ if [ "$cache_state" != hit ]; then
   if [ -n "$cache_state" ]; then
     # Never suppress a diagnostic on a later hit. Keep warning-producing
     # compilations out of the cache and forward failures to the caller.
+    backend_err_log="$tmp/backend.log"
     (compile_backend) 2>"$tmp/backend.log" || {
       cat "$tmp/backend.log" >&2
       exit 1
@@ -220,9 +279,6 @@ while IFS= read -r crate; do
   crate_objs+=("$crate")
 done < "$tmp/crates"
 [ ${#crate_objs[@]} -gt 0 ] || { echo "mrustc-monomir: no crate dependencies in mir" >&2; exit 1; }
-if [[ $OSTYPE == linux* && $HOSTTYPE == x86_64 && -z ${NFCXX_LD+x} ]] && command -v ld.lld >/dev/null; then
-  NFCXX_LD=lld
-fi
 # Cache publication rechecks the toolchain and copies the link inputs.
 # Both consumers only read these files. Wait for both before cleaning up,
 # even on a link failure, and preserve the linker's status.
@@ -235,5 +291,14 @@ cc ${NFCXX_LD:+"-fuse-ld=$NFCXX_LD"} -o "$out" "$tmp/prog.o" "${crate_objs[@]}" 
   -lutil -lrt -lpthread -lm -ldl -lc -lgcc_s -latomic || link_status=$?
 if [ -n "$store_key" ]; then
   wait "$store_pid" || true
+fi
+if [ "$link_status" -eq 0 ] && [ -n "${NFCXX_CACHE:-}" ] && [ -n "$cache_state" ]; then
+  link_out=$out
+  if [ -n "$store_key" ]; then
+    cache_request link-store "$cache" "$tmp" "$store_key" || true
+  else
+    cache_request link-store "${cache_args[@]}" || true
+  fi
+  link_out=""
 fi
 exit "$link_status"

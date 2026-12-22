@@ -1819,7 +1819,12 @@ module PathbEgraph
                           vals[0].is_a?(Float) && vals[1].is_a?(Float)
 
         a, b = vals
-        r = round_float(a.send({ "fadd" => :+, "fsub" => :-, "fmul" => :*, "fdiv" => :/ }[nd.op], b), t)
+        r = case nd.op
+            when "fadd" then round_float(a + b, t)
+            when "fsub" then round_float(a - b, t)
+            when "fmul" then round_float(a * b, t)
+            when "fdiv" then round_float(a / b, t)
+            end
         r if finite_float?(r)
       when "fneg"
         return nil unless vals.size == 1 && float_type?(t) && nd.args[0] == t && vals[0].is_a?(Float)
