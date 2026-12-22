@@ -33,7 +33,10 @@ The six LEDs count in binary (the lowest changes about 6 times a second) and sta
 
 ## Status
 
-- The blinky builds and passes nextpnr's timing check at 27 MHz. It has not been run on a board.
-- The pin numbers (clock 4, LEDs 15 to 20, active low) are not checked against the board. If no LED lights up, compare
-  them with Sipeed's schematic first.
+- The blinky builds, passes nextpnr's timing check at 27 MHz and loads into a board's SRAM (openFPGALoader 1.2.0).
+- The clock (pin 4) and the UART (pin 69 out, 70 in, the board's second serial port) work on a board: the kernels of
+  [veryl-hls.md](veryl-hls.md) run there. The blinky counts on the LEDs (15 to 20, active low).
+- nextpnr 0.11.1 stops with false hold violations on the `ADB` pins of a single-port block RAM 32 or 36 bits wide
+  ([YosysHQ/nextpnr#1803](https://github.com/YosysHQ/nextpnr/issues/1803): it counts one check four times). Splitting the
+  RAM into 16-bit halves avoids them without `--timing-allow-fail`.
 - Not done: simulation of a Veryl design (Verilator's C++ built by nfcxx, or Veryl's own simulator), and a CI job.
