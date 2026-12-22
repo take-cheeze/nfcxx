@@ -21038,6 +21038,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           store_tag(c, c.reg(x[0]), kTagNil);
           break;
         }
+        // the same read three or more blocks deep (level = depth, past the method's env): nil too
+        if (kind == Kind::Block && sh.depth.at(&irep) >= 3 && x[2] == static_cast<unsigned>(sh.depth.at(&irep)) &&
+            in.op == mrb::OP_GETUPVAR && sh.block_method.count(&irep) != 0 &&
+            static_cast<long>(x[1]) == params_of(*sh.block_method.at(&irep)).block_slot() && dm_body == nullptr) {
+          store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
         if (kind == Kind::Block && sh.depth.at(&irep) == 2 && x[2] == 1) {
           const mrb::Irep *owner = sh.frame_owner.at(&irep);
           if (x[1] >= owner->nlocals) {

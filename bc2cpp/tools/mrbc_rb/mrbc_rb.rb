@@ -5927,7 +5927,9 @@ module MrbcRb
       return emit(:LOADNIL, @sp) if no_method # super outside a method: nil in place of the block
 
       off = ((ainfo >> 7) & 0x3f) + ((ainfo >> 6) & 1) + ((ainfo >> 1) & 0x1f) + (ainfo & 1) + 1
-      lv.zero? ? gen_move(@sp, off, false) : emit(:GETUPVAR, @sp, off, lv)
+      # (extended: the level of the method's frame, lv - 1, so the block is the method's, as CRuby's; mrbc's lv reads one
+      # scope past it, which is nil on mruby and past the outermost scope three blocks deep)
+      lv.zero? ? gen_move(@sp, off, false) : emit(:GETUPVAR, @sp, off, extended? ? lv - 1 : lv)
     end
 
     # codegen_super (`super(a)`, `super a`, `super()`) and codegen_zsuper (bare `super`). Without arguments the method's own
