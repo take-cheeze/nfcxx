@@ -17,9 +17,10 @@ ldrt=$(scripts/pathb-ldrt.rb)
 for f in nfcxx_prof nfcxx_prof_cyg nfcxx_machine nfcxx_alloc; do
   $cc -std=gnu11 -O2 -pthread -Ilib/prof -c lib/prof/$f.c -o "$out/$f.o"
 done
+# nfcxx_alloc.c defines malloc and free itself, as in the driver's dynamic link: no --wrap
 c++ -O1 -std=c++17 -pthread -rdynamic -Ilib/prof "$out/ehprog.o" "$out/nfcxx_prof.o" "$out/nfcxx_prof_cyg.o" \
   "$out/nfcxx_machine.o" "$out/nfcxx_alloc.o" $ldrt -lstdc++ -lgcc_s -lpthread -lm -latomic \
-  -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free -o "$out/ehprog" 2> "$out/link.log" ||
+  -o "$out/ehprog" 2> "$out/link.log" ||
   { cat "$out/link.log" >&2; exit 1; }
 env -u NFCXX_PROFILE "$out/ehprog" | grep -q "^caught 7 destructed 1$"
 test ! -e "$out/noenv.prof"
