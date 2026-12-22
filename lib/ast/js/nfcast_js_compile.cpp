@@ -187,6 +187,7 @@ struct Compiler {
     if (r.k == Ref::LOCAL) emit(OP_GET_LOCAL, r.idx, tdz);
     else if (r.k == Ref::UPVAL) emit(OP_GET_UPVAL, r.idx, tdz);
     else if (name == u"undefined") emit(OP_PUSH_UNDEF);
+    else if (name[0] == '#') fail("Private field '" + utf16_to_utf8(name) + "' must be declared in an enclosing class");
     else emit(OP_GET_GLOBAL, konst(name));
   }
   // Assigns the top of the stack, which stays.
@@ -321,6 +322,10 @@ struct Compiler {
         fall = 1;
         break;
       case OP_DUP2: case OP_GET_SUPER_METHOD: fall = 2; break;
+      case OP_NEW_PRIVATE: fall = 1; break;
+      case OP_GET_PRIVATE: case OP_HAS_PRIVATE: case OP_SET_FIELDS: case OP_STATIC_BLOCK: case OP_SET_HOME: fall = -1; break;
+      case OP_SET_PRIVATE: case OP_STATIC_FIELD: fall = -2; break;
+      case OP_DEFINE_PRIVATE: fall = -3; break;
       case OP_POP: case OP_INIT_LOCAL: case OP_INIT_CELL: case OP_DEF_GLOBAL: case OP_SET_PROP: case OP_GET_ELEM:
       case OP_DELETE_ELEM: case OP_SET_SUPER_ELEM: case OP_ARRAY_PUSH: case OP_ARRAY_SPREAD: case OP_INIT_PROP: case OP_OBJ_SPREAD: case OP_SET_PROTO:
       case OP_OBJ_REST:
@@ -475,6 +480,7 @@ struct Compiler {
     if (is_expr && !fn->s.empty() && !(fn->flags & (FF_ARROW | FF_METHOD)) && !f.fscope->vars.count(fn->s)) p->self_slot = declare(fn->s, V_VAR, true);
     if (!(fn->flags & FF_EXPR_BODY)) hoist_vars(fn->a->k);
 
+    if (p->fkind == F_CLASS_BASE) emit(OP_INIT_FIELDS);
     i = 0;
     for (Node* pm : fn->k) {
       int slot = pm->flags & 1 ? p->rest_slot : i++;
@@ -868,7 +874,7 @@ struct Compiler {
         expr(t->b);
         emit(OP_ROT3);
         emit(OP_ROT3);
-        emit(OP_SET_ELEM);
+        emit(set_op(t));
         emit(OP_POP);
         break;
       case N_ASSIGN: {  // target = default
@@ -937,6 +943,9 @@ struct Compiler {
 
   // ---- expressions ----
 
+  static Op get_op(Node* index) { return index->flags & 2 ? OP_GET_PRIVATE : OP_GET_ELEM; }
+  static Op set_op(Node* index) { return index->flags & 2 ? OP_SET_PRIVATE : OP_SET_ELEM; }
+
   static Op binary_op(int op) {
     switch (op) {
       case O_ADD: return OP_ADD;
@@ -1001,19 +1010,160 @@ struct Compiler {
     return konst(s) + 1;
   }
 
+  // A function the compiler makes up (a class's field initializers, a static block): BODY emits its code.
+  template <class F>
+  int synth(const std::u16string& name, F body) {
+    FS f;
+    f.parent = fs;
+    f.p = new_proto(name);
+    fs->p->protos.push_back(f.p);
+    int index = static_cast<int>(fs->p->protos.size()) - 1;
+    f.p->fkind = F_METHOD;
+    f.p->strict = true;
+    int save_line = line;
+    std::vector<std::u16string> save_labels;
+    save_labels.swap(pending_labels);
+    fs = &f;
+    push_scope();
+    f.fscope = f.scope;
+    body();
+    finish(f);
+    fs = f.parent;
+    line = save_line;
+    pending_labels.swap(save_labels);
+    return index;
+  }
+
+  // Leaves the constructor on the stack. The class has a scope of its own: its name, one variable per private name
+  // (holding the name's symbol, made anew each time the class is evaluated), and what the field initializers need later
+  // (computed keys, the private methods).
   void class_(Node* c, const std::u16string* hint) {
-    if (c->a) expr(c->a);
+    push_scope();
     std::u16string name = !c->s.empty() ? c->s : hint ? *hint : std::u16string();
+    int self = c->s.empty() ? -1 : declare(c->s, V_CONST, false);
+    if (self >= 0) emit(OP_INIT_SLOT, self);
+    std::vector<std::u16string> privates;
+    for (Node* m : c->k)
+      if (m->flags & PF_PRIVATE) {
+        bool seen = false;
+        for (auto& p : privates) seen |= p == m->a->s;
+        if (!seen) privates.push_back(m->a->s);
+      }
+    for (auto& p : privates) {
+      int slot = declare(p, V_CONST, false);
+      emit(OP_INIT_SLOT, slot);
+      emit(OP_NEW_PRIVATE, konst(p));
+      emit(OP_INIT_LOCAL, slot);
+    }
+    if (c->a) expr(c->a);
     emit(OP_CLOSURE, function(c->b, &name, false));
     emit(OP_MAKE_CLASS, c->a ? 1 : 0);
+    if (self >= 0) {
+      emit(OP_SWAP);
+      emit(OP_DUP);
+      emit(OP_INIT_LOCAL, self);
+      emit(OP_SWAP);
+    }
+    struct Later {
+      Node* m;
+      std::u16string var;  // the class-scope variable with the computed key or the private method
+    };
+    std::vector<Later> instance;
+    int hidden = 0;
+    auto hide = [&]() {
+      std::u16string var = u"%" + utf8_to_utf16(std::to_string(hidden++));
+      emit(OP_INIT_SLOT, declare(var, V_LET, false));
+      return var;
+    };
     for (Node* m : c->k) {
       line = m->line;
-      if (m->flags & PF_COMPUTED) expr(m->a);
-      else push_str(m->a->s);
-      emit(OP_CLOSURE, function(m->b, m->flags & PF_COMPUTED ? nullptr : &m->a->s, false));
-      emit(OP_DEFINE_MEMBER, m->op == PK_GET ? 1 : m->op == PK_SET ? 2 : 0, 2 | (m->flags & PF_STATIC ? 4 : 0));
+      bool computed = m->flags & PF_COMPUTED, priv = m->flags & PF_PRIVATE, is_static = m->flags & PF_STATIC;
+      const std::u16string* fname = computed ? nullptr : &m->a->s;
+      if (m->op == PK_STATIC_BLOCK) {
+        emit(OP_CLOSURE, synth(u"", [&] {
+          hoist_vars(m->b->k);
+          block_decls(m->b->k);
+          for (Node* st : m->b->k) statement(st);
+          emit(OP_RETURN_UNDEF);
+        }));
+        emit(OP_STATIC_BLOCK);
+      } else if (m->op == PK_FIELD) {
+        if (is_static) {
+          if (priv) load_ident(m->a->s);
+          else if (computed) expr(m->a);
+          else push_str(m->a->s);
+          emit(OP_CLOSURE, synth(u"", [&] {
+            if (m->b) expr(m->b, fname);
+            else emit(OP_PUSH_UNDEF);
+            emit(OP_RETURN);
+          }));
+          emit(OP_STATIC_FIELD, priv ? 1 : 0);
+        } else {
+          Later l{m, u""};
+          if (computed) {
+            l.var = hide();
+            expr(m->a);
+            emit(OP_TO_PROPKEY);
+            init_ident(l.var);
+          }
+          instance.push_back(l);
+        }
+      } else if (priv) {
+        int kind = m->op == PK_GET ? 2 : m->op == PK_SET ? 3 : 1;
+        if (is_static) {
+          emit(OP_DUP2);
+          emit(OP_POP);
+          load_ident(m->a->s);
+          emit(OP_CLOSURE, function(m->b, fname, false));
+          emit(OP_DEFINE_PRIVATE, kind, 1);
+        } else {
+          Later l{m, hide()};
+          emit(OP_DUP);
+          emit(OP_CLOSURE, function(m->b, fname, false));
+          emit(OP_SET_HOME);
+          init_ident(l.var);
+          instance.push_back(l);
+        }
+      } else {
+        if (computed) expr(m->a);
+        else push_str(m->a->s);
+        emit(OP_CLOSURE, function(m->b, fname, false));
+        emit(OP_DEFINE_MEMBER, m->op == PK_GET ? 1 : m->op == PK_SET ? 2 : 0, 2 | (is_static ? 4 : 0));
+      }
+    }
+    if (!instance.empty()) {
+      emit(OP_CLOSURE, synth(u"", [&] {
+        for (int pass = 0; pass < 2; pass++)  // the private methods first, then the fields in order
+          for (Later& l : instance) {
+            Node* m = l.m;
+            bool field = m->op == PK_FIELD;
+            if (field != (pass == 1)) continue;
+            line = m->line;
+            emit(OP_PUSH_THIS);
+            if (!field) {
+              load_ident(m->a->s);
+              load_ident(l.var);
+              emit(OP_DEFINE_PRIVATE, m->op == PK_GET ? 2 : m->op == PK_SET ? 3 : 1);
+              continue;
+            }
+            if (m->flags & PF_PRIVATE) load_ident(m->a->s);
+            else if (m->flags & PF_COMPUTED) load_ident(l.var);
+            else push_str(m->a->s);
+            if (m->b) expr(m->b, m->flags & PF_COMPUTED ? nullptr : &m->a->s);
+            else emit(OP_PUSH_UNDEF);
+            if (m->flags & PF_PRIVATE) {
+              emit(OP_DEFINE_PRIVATE, 0);
+            } else {
+              emit(OP_INIT_ELEM);
+              emit(OP_POP);
+            }
+          }
+        emit(OP_RETURN_UNDEF);
+      }));
+      emit(OP_SET_FIELDS);
     }
     emit(OP_POP);
+    pop_scope();
   }
 
   void expr(Node* n, const std::u16string* hint = nullptr) {
@@ -1176,16 +1326,16 @@ struct Compiler {
           expr(t->a);
           expr(t->b);
           emit(OP_DUP2);
-          emit(OP_GET_ELEM);
+          emit(get_op(t));
           if (prefix) {
             emit(step);
-            emit(OP_SET_ELEM);
+            emit(set_op(t));
           } else {
             emit(OP_TONUM);
             emit(OP_DUP);
             emit(OP_ROT4);
             emit(step);
-            emit(OP_SET_ELEM);
+            emit(set_op(t));
             emit(OP_POP);
           }
         }
@@ -1195,7 +1345,8 @@ struct Compiler {
         expr(n->a);
         expr(n->b);
         line = n->line;
-        emit(binary_op(n->op));
+        if (n->op == O_IN && n->a->t == N_IDENT && n->a->s[0] == '#') emit(OP_HAS_PRIVATE);
+        else emit(binary_op(n->op));
         break;
       case N_LOGICAL: {
         expr(n->a);
@@ -1223,6 +1374,7 @@ struct Compiler {
           bool spread = arguments(n->k);
           line = n->line;
           emit(spread ? OP_SUPER_CALL_SPREAD : OP_SUPER_CALL, static_cast<int>(n->k.size()));
+          emit(OP_INIT_FIELDS);
           break;
         }
         if (c->t == N_MEMBER && c->a->t == N_SUPER) {
@@ -1240,7 +1392,7 @@ struct Compiler {
           expr(c->a);
           if (c->flags & 1) opt_jump(0);
           expr(c->b);
-          emit(OP_GET_METHOD_ELEM);
+          emit(c->flags & 2 ? OP_GET_PRIVATE_METHOD : OP_GET_METHOD_ELEM);
         } else {
           expr(c);
           emit(OP_PUSH_UNDEF);
@@ -1279,7 +1431,7 @@ struct Compiler {
         if (n->flags & 1) opt_jump(0);
         expr(n->b);
         line = n->line;
-        emit(OP_GET_ELEM);
+        emit(get_op(n));
         break;
       case N_SEQ:
         for (std::size_t i = 0; i < n->k.size(); i++) {
@@ -1306,7 +1458,7 @@ struct Compiler {
         } else if (c->t == N_INDEX && c->a->t != N_SUPER) {
           expr(c->a);
           expr(c->b);
-          emit(OP_GET_METHOD_ELEM);
+          emit(c->flags & 2 ? OP_GET_PRIVATE_METHOD : OP_GET_METHOD_ELEM);
         } else {
           expr(c);
           emit(OP_PUSH_UNDEF);
@@ -1366,7 +1518,7 @@ struct Compiler {
           expr(t->b);
           expr(n->b);
           line = n->line;
-          emit(OP_SET_ELEM);
+          emit(set_op(t));
           break;
         default:
           expr(n->b);
@@ -1399,10 +1551,10 @@ struct Compiler {
         expr(t->a);
         expr(t->b);
         emit(OP_DUP2);
-        emit(OP_GET_ELEM);
+        emit(get_op(t));
         int j = emit(jop);
         expr(n->b);
-        emit(OP_SET_ELEM);
+        emit(set_op(t));
         int jend = emit(OP_JMP);
         patch(j);
         emit(OP_ROT3);
@@ -1431,11 +1583,11 @@ struct Compiler {
       expr(t->a);
       expr(t->b);
       emit(OP_DUP2);
-      emit(OP_GET_ELEM);
+      emit(get_op(t));
       expr(n->b);
       line = n->line;
       emit(bop);
-      emit(OP_SET_ELEM);
+      emit(set_op(t));
     }
   }
 };

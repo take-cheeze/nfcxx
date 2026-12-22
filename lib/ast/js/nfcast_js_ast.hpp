@@ -26,7 +26,7 @@ enum NodeType : unsigned char {
   N_CALL,      // a: callee; k: arguments; flags: 1 = optional (?.())
   N_NEW,       // a: callee; k: arguments
   N_MEMBER,    // a.s; flags: 1 = optional
-  N_INDEX,     // a[b]; flags: 1 = optional
+  N_INDEX,     // a[b]; flags: 1 = optional, 2 = a.#b (b: N_IDENT "#b", the class scope's variable holding the private name)
   N_SEQ,       // k
   N_SPREAD,    // ...a
   N_OPTCHAIN,  // a: a chain holding an optional link: a null link makes the whole chain undefined
@@ -45,8 +45,10 @@ enum NodeType : unsigned char {
   N_LABELED    // s: label; a: statement
 };
 
-enum PropKind { PK_INIT, PK_GET, PK_SET, PK_METHOD, PK_SPREAD };
-enum { PF_COMPUTED = 1, PF_STATIC = 2, PF_SHORTHAND = 4 };
+// PK_FIELD: a class field (b: the initializer or null); PK_STATIC_BLOCK: b is the block.
+enum PropKind { PK_INIT, PK_GET, PK_SET, PK_METHOD, PK_SPREAD, PK_FIELD, PK_STATIC_BLOCK };
+// PF_PRIVATE: the name (a: N_STR "#x") is a private one.
+enum { PF_COMPUTED = 1, PF_STATIC = 2, PF_SHORTHAND = 4, PF_PRIVATE = 8 };
 enum { FF_ARROW = 1, FF_METHOD = 2, FF_EXPR_BODY = 4, FF_CLASS_CTOR = 8, FF_DERIVED = 16, FF_STRICT = 32 };
 
 // Binary and unary operators are numbered by this enum (Node::op).

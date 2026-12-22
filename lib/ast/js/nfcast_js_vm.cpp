@@ -1157,6 +1157,168 @@ reload:
         break;
       }
 
+      // ---- classes: private names, fields, static blocks ----
+      case OP_NEW_PRIVATE: {
+        Symbol* y = new_symbol(as_str(code->consts[in.a]));
+        y->priv = true;
+        *sp++ = mk(T_SYM, y);
+        break;
+      }
+      case OP_GET_PRIVATE:
+      case OP_GET_PRIVATE_METHOD: {
+        Value b = sp[-2];
+        Symbol* y = static_cast<Symbol*>(sp[-1].p);
+        Prop* p = b.t == T_OBJ ? find_own(as_obj(b), y) : nullptr;
+        if (!p) {
+          throw_type("Cannot read private member %s from an object whose class did not declare it", utf16_to_utf8(y->desc->s).c_str());
+          goto do_throw;
+        }
+        Value v = p->v;
+        if (p->flags & P_ACCESSOR) {
+          Value getter = static_cast<Accessor*>(v.p)->get;
+          if (!is_callable(getter)) {
+            throw_type("'%s' was defined without a getter", utf16_to_utf8(y->desc->s).c_str());
+            goto do_throw;
+          }
+          if (in.op == OP_GET_PRIVATE) {
+            sp[-2] = getter;
+            sp[-1] = b;
+            CHECK(do_call(0, R_NORMAL, false, Value()));
+            goto reload;
+          }
+          CHECK(call(getter, b, nullptr, 0, v));
+        }
+        if (in.op == OP_GET_PRIVATE) {
+          sp[-2] = v;
+          sp--;
+        } else {
+          sp[-2] = v;
+          sp[-1] = b;
+        }
+        break;
+      }
+      case OP_SET_PRIVATE: {
+        Value b = sp[-3], v = sp[-1];
+        Symbol* y = static_cast<Symbol*>(sp[-2].p);
+        Prop* p = b.t == T_OBJ ? find_own(as_obj(b), y) : nullptr;
+        if (!p) {
+          throw_type("Cannot write private member %s to an object whose class did not declare it", utf16_to_utf8(y->desc->s).c_str());
+          goto do_throw;
+        }
+        sp[-3] = v;
+        if (p->flags & P_ACCESSOR) {
+          Value setter = static_cast<Accessor*>(p->v.p)->set;
+          if (!is_callable(setter)) {
+            throw_type("'%s' was defined without a setter", utf16_to_utf8(y->desc->s).c_str());
+            goto do_throw;
+          }
+          sp[-2] = setter;
+          sp[-1] = b;
+          *sp++ = v;
+          CHECK(do_call(1, R_DISCARD, false, Value()));
+          goto reload;
+        }
+        if (!(p->flags & P_WRITABLE)) {
+          throw_type("Private method '%s' is not writable", utf16_to_utf8(y->desc->s).c_str());
+          goto do_throw;
+        }
+        p->v = v;
+        sp -= 2;
+        break;
+      }
+      case OP_HAS_PRIVATE: {
+        if (sp[-1].t != T_OBJ) {
+          throw_type("Cannot use 'in' operator to search for a private field in %s", inspect(sp[-1], 1).c_str());
+          goto do_throw;
+        }
+        sp[-2] = Value::boolean(find_own(as_obj(sp[-1]), sp[-2].p) != nullptr);
+        sp--;
+        break;
+      }
+      case OP_DEFINE_PRIVATE: {
+        // [object, name, value]; a: 0 a field, 1 a method, 2 a getter, 3 a setter
+        Symbol* y = static_cast<Symbol*>(sp[-2].p);
+        if (sp[-3].t != T_OBJ) {
+          throw_type("Cannot define private member %s on a value that is not an object", utf16_to_utf8(y->desc->s).c_str());
+          goto do_throw;
+        }
+        Object* o = as_obj(sp[-3]);
+        Prop* p = find_own(o, y);
+        if (in.b & 1) static_cast<Function*>(as_obj(sp[-1]))->home = o;
+        if (in.a >= 2) {
+          Accessor* acc;
+          if (p && (p->flags & P_ACCESSOR) && !is_callable(in.a == 2 ? static_cast<Accessor*>(p->v.p)->get : static_cast<Accessor*>(p->v.p)->set)) {
+            acc = static_cast<Accessor*>(p->v.p);
+          } else if (p) {
+            throw_type("Cannot initialize %s twice on the same object", utf16_to_utf8(y->desc->s).c_str());
+            goto do_throw;
+          } else {
+            acc = new Accessor;
+            link(acc, G_ACC);
+            add_prop(o, y, mk(T_OBJ, acc), P_ACCESSOR);
+          }
+          (in.a == 2 ? acc->get : acc->set) = sp[-1];
+        } else {
+          if (p) {
+            throw_type("Cannot initialize %s twice on the same object", utf16_to_utf8(y->desc->s).c_str());
+            goto do_throw;
+          }
+          add_prop(o, y, sp[-1], in.a == 0 ? P_WRITABLE : 0);
+        }
+        sp -= 3;
+        break;
+      }
+      case OP_INIT_FIELDS:
+        if (f->fn->fields) {
+          *sp++ = ov(f->fn->fields);
+          *sp++ = f->thisv;
+          CHECK(do_call(0, R_DISCARD, false, Value()));
+          goto reload;
+        }
+        break;
+      case OP_SET_FIELDS: {
+        Function* fields = static_cast<Function*>(as_obj(sp[-1]));
+        fields->home = as_obj(sp[-2]);
+        static_cast<Function*>(as_obj(sp[-3]))->fields = fields;
+        sp--;
+        break;
+      }
+      case OP_STATIC_FIELD:
+      case OP_STATIC_BLOCK: {
+        // [constructor, prototype, (key,) function]: the function runs with the constructor as `this`
+        bool field = in.op == OP_STATIC_FIELD;
+        Value ctor = sp[field ? -4 : -3], v;
+        static_cast<Function*>(as_obj(sp[-1]))->home = as_obj(ctor);
+        CHECK(call(sp[-1], ctor, nullptr, 0, v));
+        if (field) {
+          if (in.a) {
+            if (find_own(as_obj(ctor), sp[-2].p)) {
+              throw_type("Cannot initialize a private static field twice");
+              goto do_throw;
+            }
+            add_prop(as_obj(ctor), sp[-2].p, v, P_WRITABLE);
+          } else {
+            Key k;
+            CHECK(to_key(sp[-2], k));
+            CHECK(define_own(as_obj(ctor), k, v, P_ALL));
+          }
+          sp--;
+        }
+        sp--;
+        break;
+      }
+      case OP_SET_HOME:
+        static_cast<Function*>(as_obj(sp[-1]))->home = as_obj(sp[-2]);
+        sp[-2] = sp[-1];
+        sp--;
+        break;
+      case OP_TO_PROPKEY: {
+        Key k;
+        CHECK(to_key(sp[-1], k));
+        sp[-1] = key_value(k);
+        break;
+      }
+
       // ---- exceptions and iteration ----
       case OP_TRY_PUSH: handlers.push_back(Handler{f, code->code.data() + in.a, sp}); break;
       case OP_TRY_POP: handlers.pop_back(); break;

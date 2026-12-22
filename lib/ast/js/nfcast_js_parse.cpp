@@ -277,8 +277,9 @@ struct Lexer {
       if ((c >= '0' && c <= '9') || (c == '.' && at(i + 1) >= '0' && at(i + 1) <= '9')) {
         t.t = TK_NUM;
         number(t);
-      } else if (id_start(c) || c == '\\') {
+      } else if (id_start(c) || c == '\\' || (c == '#' && id_start(static_cast<unsigned char>(at(i + 1))))) {
         t.t = TK_ID;
+        if (c == '#') t.text.push_back(src[i++]);
         while (i < src.size() && (id_part(static_cast<unsigned char>(src[i])) || src[i] == '\\')) {
           if (src[i] == '\\') {
             if (at(i + 1) != 'u') return fail("Invalid Unicode escape sequence");
@@ -493,7 +494,7 @@ struct Parser {
   }
 
   std::string binding_name() {
-    if (tok().t != TK_ID || reserved(tok().text)) {
+    if (tok().t != TK_ID || reserved(tok().text) || tok().text[0] == '#') {
       unexpected();
       return "_";
     }
@@ -828,17 +829,43 @@ struct Parser {
         next();
         m->flags |= PF_STATIC;
       }
-      if (modifier("async") || is("*") || is("#")) {
-        fail("async, generator and private class members are not supported");
+      if ((m->flags & PF_STATIC) && is("{")) {
+        m->op = PK_STATIC_BLOCK;
+        bool save = no_in;
+        no_in = false;
+        m->b = block();
+        no_in = save;
+        c->k.push_back(m);
+        continue;
+      }
+      if (modifier("async") || is("*")) {
+        fail("async and generator class members are not supported");
         break;
       }
       m->op = PK_METHOD;
       if (modifier("get")) m->op = PK_GET, next();
       else if (modifier("set")) m->op = PK_SET, next();
+      if (tok().t == TK_ID && tok().text[0] == '#') {
+        if (tok().text == "#constructor") fail("Classes may not have a private field named '#constructor'");
+        m->flags |= PF_PRIVATE;
+      }
       prop_name(m);
       if (!is("(")) {
-        fail("Class fields are not supported");
-        break;
+        if (m->op != PK_METHOD) {
+          unexpected();
+          break;
+        }
+        m->op = PK_FIELD;
+        if (!(m->flags & (PF_COMPUTED | PF_PRIVATE)) && (m->a->s == u"constructor" || ((m->flags & PF_STATIC) && m->a->s == u"prototype"))) fail("Classes may not have a field named '" + utf16_to_utf8(m->a->s) + "'");
+        if (eat("=")) {
+          bool save = no_in;
+          no_in = false;
+          m->b = assign();
+          no_in = save;
+        }
+        semicolon();
+        c->k.push_back(m);
+        continue;
       }
       bool is_ctor = m->op == PK_METHOD && !(m->flags & (PF_STATIC | PF_COMPUTED)) && m->a->s == u"constructor";
       m->b = method(FF_STRICT | (is_ctor ? FF_CLASS_CTOR | (c->a ? FF_DERIVED : 0) : 0));
@@ -1113,6 +1140,16 @@ struct Parser {
             unexpected();
             break;
           }
+          if (tok().text[0] == '#') {
+            Node* n = mk(N_INDEX, line);
+            n->a = e;
+            n->b = ident(tok().text, line);
+            n->flags = 2 | (opt ? 1 : 0);
+            next();
+            e = n;
+            chain |= opt;
+            continue;
+          }
           Node* n = mk(N_MEMBER, line);
           n->a = e;
           n->s = utf8_to_utf16(tok().text);
@@ -1244,12 +1281,13 @@ struct Parser {
           fail("async functions are not supported");
           return mk(N_EMPTY);
         }
-        if (reserved(w)) {
+        if (reserved(w) && !t.escaped) {
           unexpected();
           return mk(N_EMPTY);
         }
         Node* n = ident(w, line);
         next();
+        if (w[0] == '#' && !(is_kw("in") && !no_in)) unexpected();
         return n;
       }
       case TK_PUNCT: {

@@ -32,6 +32,7 @@ struct Str : GcObj {
 
 struct Symbol : GcObj {
   Str* desc = nullptr;
+  bool priv = false;  // a class's private name (#x): never listed among an object's keys
 };
 
 struct Cell : GcObj {
@@ -138,7 +139,9 @@ enum Op : std::uint8_t {
   X(CALL) X(NEW) X(CALL_SPREAD) X(NEW_SPREAD) X(SUPER_CALL) X(SUPER_CALL_SPREAD) X(RETURN) X(RETURN_UNDEF) X(THROW)          \
   X(NEW_OBJECT) X(NEW_ARRAY) X(ARRAY_PUSH) X(ARRAY_HOLE) X(ARRAY_SPREAD) X(TO_ARRAY) X(SLICE_FROM)                           \
   X(INIT_PROP) X(INIT_ELEM) X(DEFINE_MEMBER) X(OBJ_SPREAD) X(SET_PROTO) X(OBJ_REST) X(CHECK_OBJ)                             \
-  X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST)
+  X(CLOSURE) X(MAKE_CLASS) X(TRY_PUSH) X(TRY_POP) X(FOR_IN_INIT) X(FOR_IN_NEXT) X(FOR_OF_INIT) X(FOR_OF_NEXT) X(THROW_CONST) \
+  X(GET_PRIVATE) X(SET_PRIVATE) X(GET_PRIVATE_METHOD) X(HAS_PRIVATE) X(DEFINE_PRIVATE) X(NEW_PRIVATE) X(INIT_FIELDS) X(SET_FIELDS) \
+  X(STATIC_FIELD) X(STATIC_BLOCK) X(SET_HOME) X(TO_PROPKEY)
 #define X(n) OP_##n,
   NFCAST_JS_OPS(X)
 #undef X
@@ -189,6 +192,7 @@ struct Function : Object {
   Value bound_this;        // F_ARROW: the `this` it closed over; F_BOUND: the bound one
   Object* home = nullptr;  // methods: the object `super` starts from
   Function* target = nullptr;  // F_BOUND
+  Function* fields = nullptr;  // a class constructor: what initializes an instance's fields and private methods
   std::vector<Value> bound_args;
 };
 

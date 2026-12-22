@@ -296,6 +296,7 @@ void StateImpl::collect() {
             mark_value(f->bound_this);
             mark_obj(f->home);
             mark_obj(f->target);
+            mark_obj(f->fields);
             mark_obj(f->name);
             for (Value& v : f->bound_args) mark_value(v);
             break;
@@ -810,7 +811,7 @@ void StateImpl::own_keys(Object* o, std::vector<Value>& out, bool only_enumerabl
   }
   if (symbols)
     for (Prop& p : o->props)
-      if (p.key->gk == G_SYM && !(only_enumerable && !(p.flags & P_ENUM))) out.push_back(mk(T_SYM, p.key));
+      if (p.key->gk == G_SYM && !static_cast<Symbol*>(p.key)->priv && !(only_enumerable && !(p.flags & P_ENUM))) out.push_back(mk(T_SYM, p.key));
 }
 
 // ---- conversions ----
