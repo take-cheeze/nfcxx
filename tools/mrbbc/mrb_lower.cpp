@@ -639,6 +639,8 @@ struct Shared {
   // a define_method or an alias_method of a name the lowering does not see: a send of a literal name the program does not
   // define looks it up at run time, as a name value (lower_send_family)
   bool dyn_names = false;
+  // the run-time accessor sites (dyn_attr_site) of a class body, for hint_const_attr_names
+  std::vector<std::pair<const mrb::Irep *, std::size_t>> dyn_attr_calls;
   // --trace-reflection (LowerOptions::trace_reflection, trace_reflection_sites): the reflective call sites of the method
   // bodies, by their irep and pc -> the body's method number and the site's path in it ("1.0": the irep is the body's child 1's
   // child 0; "": the body itself)
@@ -5043,6 +5045,37 @@ const mrb::Irep *static_dm_body(const Shared &sh, const mrb::Irep &irep, const s
   return &body;
 }
 
+// `attr_accessor(*FIELDS)` (and attr_reader, attr_writer) of a constant assigned a literal Symbol or String array: the names are
+// still defined at run time, from the Array the constant holds then (mrbbc_attr_dyn), but the lowering counts them as names the
+// program defines, so a call of one looks a method up first instead of being bound to a builtin of the name (`metadata.name`
+// beside Module#name). A wrong or missing hint cannot bind a call to the wrong method: a name that is not hinted is refused at run
+// time as before (mrbbc_dyn_shadow), and a hinted name that is never defined is dispatched as any program name is.
+void hint_const_attr_names(Shared &sh) {
+  for (const auto &site : sh.dyn_attr_calls) {
+    const mrb::Irep &irep = *site.first;
+    const std::vector<mrb::Insn> insns = decode_lowered(irep);
+    const std::size_t i = site.second;
+    const std::string call = sym_at(irep, insns[i].args[1], insns[i].pc);
+    // the argument-setting instructions before the call: the splatted constant is read there
+    for (std::size_t j = i; j > 0 && i - j < 8;) {
+      const mrb::Insn &w = insns[--j];
+      if (w.op == mrb::OP_SSEND || w.op == mrb::OP_SEND || w.op == mrb::OP_SEND0 || w.op == mrb::OP_SSEND0) break;
+      if (w.op != mrb::OP_GETCONST) continue;
+      const auto it = sh.const_string_arrays.find(sym_at(irep, w.args.at(1), w.pc));
+      if (it == sh.const_string_arrays.end()) continue;
+      for (const std::string &attr : it->second) {
+        if (!plain_symbol(attr)) continue;
+        for (bool writer : {false, true}) {
+          if (writer ? call == "attr_reader" : call == "attr_writer") continue;
+          const std::string mname = writer ? attr + "=" : attr;
+          sh.defined.insert(mname);
+          sh.in_class.insert(mname);
+        }
+      }
+    }
+  }
+}
+
 void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool home_prog, const mrb::Irep *method) {
   // what each child is: a method body (TDEF), a block body (BLOCK) or a class body (EXEC), and for a block whether its home
   // is not a method (the block is made by the main program, a class body, or a block of one of those)
@@ -5232,6 +5265,7 @@ void collect(Shared &sh, const mrb::Irep &irep, Kind kind, bool home_main, bool 
     }
     // an attr_* whose names are known only at run time (dyn_attr_site): the run-time reader and writer bodies it needs
     if (dyn_attr_site(sh, irep, kind, insns, i)) {
+      if (kind == Kind::Class) sh.dyn_attr_calls.emplace_back(&irep, i);
       const auto scope = sh.lexical.find(&irep);
       if (scope != sh.lexical.end() && !scope->second.empty()) sh.dyn_scopes.insert(scope->second);
       const std::string call = sym_at(irep, in.args[1], in.pc);
@@ -26141,6 +26175,7 @@ std::vector<std::string> report_refusals(const mrb::Module &module, const LowerO
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
   const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
@@ -26248,6 +26283,7 @@ std::vector<std::string> report_facts(const mrb::Module &module, const LowerOpti
   setup_gems(sh, module, options);
   collect(sh, module.root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
   const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);
@@ -26894,6 +26930,7 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   setup_gems(sh, module, options);
   collect(sh, root, Kind::Main, true, true, nullptr);
   collect_define_methods(sh);
+  hint_const_attr_names(sh);
   sh.static_mixins = options.static_mixins;
   const_scope_prepare(sh, module.root);
   block_self_prepare(sh, module.root);

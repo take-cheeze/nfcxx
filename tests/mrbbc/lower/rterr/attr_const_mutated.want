@@ -1,0 +1,1 @@
+attr_accessor of 'name', a name the lowering calls as a builtin, is not lowered yet (NotImplementedError)

@@ -167,6 +167,7 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_batch8.rb` | `migration/base_dropper.rb`, `column_dropper.rb`, `table_dropper.rb` (their `<<~SQL` heredocs with `$rcr$` and interpolation, byte for byte, against a DB that records the SQL), `badge_posts_view_manager.rb`, `admin_dashboard/reports/layout_updater.rb`, `stylesheet/manager/scss_checker.rb` (against a recording relation chain), `validators/pop3_polling_enabled_setting_validator.rb` (`rescue *CONST`, `begin/rescue/else` memoized; the reference gets an empty `net/pop`) |
 | `mrbbc_discourse_batch9.rb` | `onebox/normalizer.rb` (a private `method_missing` and `respond_to_missing?`, `end_with?(*suffixes)`), `highlight_js.rb` (a `rescue Errno::ENOENT` in a `filter_map` block, a heredoc, a class-level cache; against a scratch directory of language files), `faker/discourse.rb` (with HTMLEntities, Sanitize, Onebox::Helpers, Faker::Base stand-ins; the reference gets an empty `faker.rb`) |
 | `mrbbc_discourse_batch10.rb` | `final_destination/connector.rb`, `topic_retriever.rb`, `json_api_kit/version_change/declarations.rb` (anonymous `**` forwarding, block passing), `json_api_kit/resource.rb` (a shared resource cache, `Class.new(KeyError)`; with Socket/Addrinfo, redis, embedding and declaration-class stand-ins and empty included modules) |
+| `mrbbc_discourse_batch11.rb` | `plugin/metadata.rb` and `auth/result.rb` (`attr_accessor(*FIELDS)` of a constant, two of the generated accessors overridden, `public_send` of a computed writer name, `retry`, `defined?(@ivar)`; with JSON.load_file, ActiveSupport methods, user, group and name-suggester stand-ins) |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -288,11 +289,14 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
   was not rescued by any clause: `host_class` made the new `Errno::X` class with `gc_alloc` and only then asked for `SystemCallError`
   (`builtin_cls` may allocate), so a collection freed the unregistered class. The superclass is looked up first now. Batch 9's
   `highlight` group (a `rescue Errno::ENOENT` in a block, run with stress GC) is the regression guard.
-- Open: `attr_accessor(*FIELDS)` with a constant Array of symbols (`plugin/metadata.rb`): the names are known only at run time, so a
-  call site of a builtin-named accessor (`metadata.name`) is already bound to the builtin and the runtime refuses the late definition
-  ("attr_accessor of 'name', a name the lowering calls as a builtin, is not lowered yet"). A fix would resolve a splatted constant of
-  literal symbols to attr names in the lowering (a new closed-world static rule: needs a test with the constant reassigned or built at
-  run time, which must stay on the dynamic path). Not done.
+- Fixed: `attr_accessor(*FIELDS)` (and `attr_reader`, `attr_writer`) of a constant assigned a literal Symbol or String Array
+  (`plugin/metadata.rb`, `auth/result.rb`). The accessors are still defined at run time from the Array the constant holds then
+  (`mrbbc_attr_dyn`); the lowering now counts the literal names as the program's (`hint_const_attr_names`), so a call of a
+  builtin-named one (`metadata.name`) looks a method up first. A constant mutated or reassigned so that a builtin name was not hinted
+  is refused at run time as before, never bound to the builtin (`tests/mrbbc/lower/attr_const_names.rb`,
+  `tests/mrbbc/lower/rterr/attr_const_mutated.rb`). Run-time names need `--sym-names`, as before.
+- Fixed: `Hash#eql?` compared by identity, so equal Hashes were distinct keys (`uniq`, `-`, `&`, `|`, lookups, `eql?`); `Auth::Result`
+  dedupes associated groups with `uniq` (`tests/mrbbc/lower/hash_eql_keys.rb`).
 
 ## Build time of the dynamic-name paths
 

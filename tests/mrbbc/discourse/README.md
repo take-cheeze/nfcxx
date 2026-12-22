@@ -773,3 +773,10 @@ GC-stress bug in `host_class` (a host error was not rescued).
 `json_api_kit/version_change/declarations.rb` and `json_api_kit/resource.rb` whole (four groups, 24 checks) against CRuby.
 `batch10_fixtures.rb` supplies Socket and Addrinfo.ip, a redis, the embedding lookups, the declaration classes the version change
 builds, and the Resource's (empty) included modules and Edition.
+
+## Batch 11
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch11.rb` compiles `plugin/metadata.rb` and `auth/result.rb` whole (six groups, 36
+checks) against CRuby. Both define their accessors with a splatted constant. `batch11_fixtures.rb` supplies JSON.load_file,
+ActiveSupport's `truncate`, `ends_with?`, `in?` and `with_indifferent_access`, and the user, group, associated-group and
+name-suggester classes. `Auth::Result` found that equal Hashes were distinct keys.

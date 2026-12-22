@@ -229,6 +229,8 @@
     "final_destination/connector.rb": "13b1bfe151cfa6a278bdf47cb9e0d68366d28c79ef72fa97da8b07d890a190d8",
     "topic_retriever.rb": "ea3f18c86d7ab1aa45706b8ff92fb0d14e91afd6070cee108e230f5f36deaef5",
     "json_api_kit/version_change/declarations.rb": "1295e746f3f101c80962c332dcaaa7ecd088f1f3f58357242abb0e17b9ef71ad",
-    "json_api_kit/resource.rb": "0c23823efd9b0602e606bf2308e376780b6e83098499763a04e0be60875353a3"
+    "json_api_kit/resource.rb": "0c23823efd9b0602e606bf2308e376780b6e83098499763a04e0be60875353a3",
+    "plugin/metadata.rb": "bb4385aefff30f0612c2866702a9ed7619e18b19252f2c4002afd0ba4c6965a5",
+    "auth/result.rb": "ebd764aa1139a51d4492ec57dbbcea139900a0a296993b7395f96ccb020c0104"
   }
 }
