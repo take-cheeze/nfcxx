@@ -154,12 +154,12 @@ FOK_PATTERNS = %w[
 
 
 # Path B (backend pathb) options, bash's pathb_option: flags with an effect, the options with no effect on QBE's code.
-PATHB_PBF_FLAGS = %w[-funsigned-char -fno-signed-char -fsigned-char -fno-unsigned-char -ffreestanding].freeze
+PATHB_PBF_FLAGS = %w[-ffunction-sections -fno-function-sections -fdata-sections -fno-data-sections -funsigned-char -fno-signed-char -fsigned-char -fno-unsigned-char -ffreestanding].freeze
 PATHB_TRIVIAL = %w[-ftrivial-auto-var-init=zero -ftrivial-auto-var-init=uninitialized].freeze
 PATHB_NOFP = %w[-mno-sse -mno-sse2 -mno-80387 -msoft-float].freeze
 PATHB_NOPIE = %w[-fno-PIE -fno-pie -fno-PIC -fno-pic].freeze
 PATHB_NO_EFFECT = %w[-fno-stack-check -fno-stack-clash-protection -fno-allow-store-data-races -fno-optimize-sibling-calls
-                     -foptimize-sibling-calls -fno-function-sections -fno-data-sections -fstrict-flex-arrays=* -fconserve-stack
+                     -foptimize-sibling-calls -fstrict-flex-arrays=* -fconserve-stack
                      -falign-labels=* -mno-mmx -mno-3dnow -mno-avx -mno-avx2 -mno-avx512* -mno-ssse3 -mno-sse3 -mno-sse4*
                      -mno-fma -mno-bmi* -mno-popcnt -mno-fp-ret-in-387 -mskip-rax-setup -mno-red-zone -mred-zone].freeze
 
@@ -530,7 +530,7 @@ def run_loop(args, state)
       apply_wp_option(a, state)
     elsif a.start_with?("-Wa,")
       state.asf << a
-    elsif a == "-w" || a.start_with?("-W")
+    elsif a == "-w" || a.start_with?("-W") || a == "-pedantic"
       nil
     elsif a == "-Ofast"
       die("#{a} is not supported (changes floating-point semantics)")
