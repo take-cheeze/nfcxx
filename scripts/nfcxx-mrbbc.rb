@@ -152,6 +152,11 @@ module NfcxxMrbbc
   end + [
     Helper.new(name: "pathb-ssa", var: "NFCXX_PATHB_SSA_BACKEND", build: %w[scripts/pathb-ssa.rb scripts/pathb-ssa-main.rb],
                stale: [], status: true, script: "pathb-ssa.rb"),
+  ]).freeze
+
+  # Multi-file opt-in native builds (setup-mrbbc-scripts.rb --script=NAME) that are not part of --all or MRB_SCRIPT_LIST
+  # (which tests/mrb-mrbbc checks for single-file scripts listed on worlds-mrbbc.list).
+  OPT_IN_SCRIPT_LIST = [
     Helper.new(name: "monomir-to-pathb", var: "NFCXX_MONOMIR_TO_PATHB_BACKEND",
                build: %w[scripts/monomir-no-cache.rb scripts/monomir-std.rb scripts/monomir-scalarize.rb
                          scripts/monomir-loops.rb scripts/monomir-inline.rb scripts/monomir-drops.rb
@@ -159,12 +164,12 @@ module NfcxxMrbbc
                          scripts/monomir-copies.rb scripts/monomir-loads.rb scripts/monomir-bytes.rb
                          scripts/monomir-to-pathb.rb],
                stale: [], status: false, script: "monomir-to-pathb.rb"),
-  ]).freeze
+  ].freeze
 
   HELPERS = HELPER_LIST.to_h { |h| [h.name, h] }.freeze
 
-  # every native build: the driver's helpers and mrb.rb's scripts (what setup-mrbbc-scripts.rb --script=NAME accepts)
-  BUILDS = (HELPER_LIST + MRB_SCRIPT_LIST).to_h { |h| [h.name, h] }.freeze
+  # every native build: the driver's helpers, mrb.rb's scripts and opt-in builds (what setup-mrbbc-scripts.rb --script=NAME accepts)
+  BUILDS = (HELPER_LIST + MRB_SCRIPT_LIST + OPT_IN_SCRIPT_LIST).to_h { |h| [h.name, h] }.freeze
 
   # the helper that replaces the Ruby subprocess SCRIPT (a file name under scripts/), or nil
   def for_script(script) = HELPER_LIST.find { |h| h.script == script }
