@@ -5972,7 +5972,16 @@ module MrbcRb
           args, forwarded = forwarding_arguments(node)
           n, = gen_args(forwarded, a, args, node.rparen_loc&.start_line)
         else
-          n, = gen_args(nil, a, node.arguments&.arguments || [])
+          # (extended: `super()` in a block is `super(*[])`, so that a define_method body's super() does not look like its bare
+          # super, which CRuby refuses at run time)
+          if extended? && (scope.nil? || lv.positive?) && (node.arguments&.arguments || []).empty?
+            emit(:ARRAY, pos, 0)
+            @sp = pos + 1
+            @nregs = [@nregs, @sp].max
+            n = 15
+          else
+            n, = gen_args(nil, a, node.arguments&.arguments || [])
+          end
           if literal
             block_literal(literal)
           elsif blk
