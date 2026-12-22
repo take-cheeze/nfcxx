@@ -80,7 +80,8 @@ Planned:
   `runs.machine_id` to link each run to the machine it ran on.
 - `sites.allocs`, `sites.alloc_bytes`, and `sites.intensity` (computed). `compute_ops` is `self_instructions` for C (callgrind
   Ir, which counts the hook set-up too); nfcast will need its own count from node evaluations.
-- `size_samples(run_id, site, size, cost_ns)`: the points of the size fit, bucketed by power of two.
+- `size_samples(run_id, site, size, cost_ns)`: sizes of single calls within a run. The fit over whole runs uses
+  `runs.input_size` ("Growth with the input size").
 - `edges(run_id, from_id, to_id, kind)` for `waits_for` and the call tree, for the critical path.
 
 The exporter that reads the file and the importer keep the schema version in a table, so a database made by an older
@@ -143,6 +144,33 @@ prof2sql p.prof DB p.cg && model DB
   of that name; else it is n/a. Static functions (sites named `+0x<offset>`) and C++ functions (a mangled site against a
   demangled function) do not match. The two builds can also differ in what is inlined.
 - A lines-only run has no machine record: the intensity is printed, the bound is not.
+
+## Growth with the input size (implemented)
+
+`tools/prof/complexity.c` (test: `tests/prof/complexity.sh`) fits how each quantity grows over runs of one program at several
+input sizes. Nothing records a run's size by itself: it is given at import.
+
+```
+for n in 1000 2000 4000 8000 16000 32000; do
+  NFCXX_PROFILE_IR=$n.cg NFCXX_PROFILE_IR_BYTES=1 ./prog $n     # built with --profile-ir
+  prof2sql $n.cg DB --size $n
+done
+complexity DB            # or: complexity DB --top 50 RUN...
+```
+
+It prints, for the whole program and per source line, the growth of instructions and of bytes loaded and stored, and, for
+`--profile` runs, per site the growth of exclusive time and allocated bytes (not peak memory). Each is fitted as
+`a + b g(n)`, `g` one of 1, log n, n, n log n, n^2, n^3, by least squares on the relative error; `a` takes the constant
+start-up and set-up, so no baseline run is needed. The verdict is the simplest `g` about as good as the best; `n|n log n`
+says two fit about alike, `none` that nothing fits within 10%. `exp` is the exponent between the two largest sizes.
+
+Limits:
+
+- It describes the inputs run, not the worst case, and needs at least 4 sizes; under a range of 8x it warns.
+- One size variable: sweep one of two independent sizes (rows, edges) at a time.
+- Every run in the database with a size is used, so keep one program's sweep to a database, or name the runs.
+- A sum of terms is named by the one that fits, and a small higher term can hide at small sizes.
+- Time is noisy, and short sites are mostly the hooks' own cost.
 
 ## Roofline proxy (implemented)
 

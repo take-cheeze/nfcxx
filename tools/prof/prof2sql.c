@@ -3,6 +3,7 @@
  *   prof2sql PROFILE DB [CALLGRIND_OUT]
  *   prof2sql LINES DB                    a callgrind-format file by line (--profile-ir's) as a run of its own
  *   prof2sql PROFILE DB LINES            the same file, its lines added to the profile's run
+ * Each form takes --size N as well: the size of the run's input, kept in runs.input_size for tools/prof/complexity.c.
  *
  * Each import adds one row to `runs` and one row per site to `sites`. The per-site figures come from walking each thread's
  * calls: calls is the number of enters, inclusive_ns the time between an enter and its exit, and exclusive_ns the same time
@@ -29,7 +30,7 @@
  *
  * Schema (docs/notes/profiler-model.md):
  *   runs(run_id, source, imported_at, format_version, events, threads, open_calls, machine, allocs, alloc_bytes, frees,
- *        jit_samples_total, jit_samples_in_jit)
+ *        jit_samples_total, jit_samples_in_jit, input_size)
  *   sites(run_id, site, name, calls, inclusive_ns, exclusive_ns, self_instructions, allocs, alloc_bytes, frees),
  *   primary key (run_id, site)
  *   jit_regions(run_id, region, site, symbol, name, seq, freed, samples, code), primary key (run_id, region)
@@ -608,7 +609,7 @@ static int exec(sqlite3 *db, const char *sql) {
  * of version 1 to version 2. migrate() is column-driven: it adds whichever column of added_columns the table lacks, so a
  * database of any earlier layout reaches the current one.
  */
-#define SCHEMA_VERSION 4 /* 3: jit_regions, jit_insns and the runs.jit_samples_* columns; 4: ir_lines */
+#define SCHEMA_VERSION 5 /* 3: jit_regions, jit_insns and the runs.jit_samples_* columns; 4: ir_lines; 5: runs.input_size */
 
 typedef struct {
   const char *table;
@@ -627,6 +628,7 @@ static const column_spec added_columns[] = {
     {"sites", "frees", "INTEGER NOT NULL DEFAULT 0"},
     {"runs", "jit_samples_total", "INTEGER NOT NULL DEFAULT 0"},
     {"runs", "jit_samples_in_jit", "INTEGER NOT NULL DEFAULT 0"},
+    {"runs", "input_size", "REAL"},
 };
 
 /* whether TABLE has COLUMN, by PRAGMA table_info */
@@ -916,7 +918,7 @@ static int by_line(FILE *f) {
 }
 
 /* The run of IM (read from SOURCE), and the lines of LINES when not NULL, in one transaction. */
-static int store(sqlite3 *db, const char *source, const importer *im, uint32_t version, FILE *lines) {
+static int store(sqlite3 *db, const char *source, const importer *im, uint32_t version, FILE *lines, double input_size) {
   sqlite3_stmt *ins_run = NULL, *ins_site = NULL;
   sqlite3_int64 run_id;
   size_t i;
@@ -939,6 +941,14 @@ static int store(sqlite3 *db, const char *source, const importer *im, uint32_t v
   sqlite3_bind_int64(ins_run, 9, (sqlite3_int64)im->frees);
   if (sqlite3_step(ins_run) != SQLITE_DONE) goto out;
   run_id = sqlite3_last_insert_rowid(db);
+  if (input_size > 0) {
+    sqlite3_stmt *up = NULL;
+    int ok = sqlite3_prepare_v2(db, "UPDATE runs SET input_size = ?2 WHERE run_id = ?1;", -1, &up, NULL) == SQLITE_OK &&
+             sqlite3_bind_int64(up, 1, run_id) == SQLITE_OK && sqlite3_bind_double(up, 2, input_size) == SQLITE_OK &&
+             sqlite3_step(up) == SQLITE_DONE;
+    sqlite3_finalize(up);
+    if (!ok) goto out;
+  }
   if (sqlite3_prepare_v2(db,
                          "INSERT INTO sites(run_id, site, name, calls, inclusive_ns, exclusive_ns, self_instructions, allocs, alloc_bytes, frees)"
                          " VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
@@ -997,7 +1007,17 @@ int main(int argc, char **argv) {
   uint32_t version = 0;
   FILE *lines = NULL;
   char head[20] = {0};
-  int rc;
+  double input_size = 0;
+  int rc, i;
+  for (i = 1; i + 1 < argc; i++) {
+    char *end;
+    if (strcmp(argv[i], "--size") != 0) continue;
+    input_size = strtod(argv[i + 1], &end);
+    if (*end != '\0' || !(input_size > 0)) return die("--size needs a positive number");
+    memmove(&argv[i], &argv[i + 2], (size_t)(argc - i - 2) * sizeof *argv);
+    argc -= 2;
+    break;
+  }
   if (argc != 3 && argc != 4) return die("usage: prof2sql PROFILE DB [CALLGRIND_OUT | LINES], or prof2sql LINES DB");
   f = fopen(argv[1], "rb");
   if (f == NULL) {
@@ -1052,7 +1072,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   rc = migrate(db);
-  if (rc == 0) rc = store(db, argv[1], &im, version, lines);
+  if (rc == 0) rc = store(db, argv[1], &im, version, lines, input_size);
   sqlite3_close(db);
   if (lines != NULL) fclose(lines);
   free_importer(&im);
