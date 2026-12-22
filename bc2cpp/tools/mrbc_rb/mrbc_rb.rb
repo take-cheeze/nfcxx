@@ -1267,7 +1267,8 @@ module MrbcRb
            Prism::InstanceVariableReadNode, Prism::ClassVariableReadNode, Prism::GlobalVariableReadNode, Prism::ArrayNode, Prism::HashNode,
            Prism::RegularExpressionNode, Prism::InterpolatedRegularExpressionNode, Prism::MatchLastLineNode, Prism::InterpolatedMatchLastLineNode # built at the closing delimiter, like `)`
         nil
-      when Prism::LocalVariableReadNode, Prism::ConstantReadNode, Prism::StringNode, Prism::InterpolatedStringNode, Prism::ConstantPathNode
+      when Prism::LocalVariableReadNode, Prism::ConstantReadNode, Prism::StringNode, Prism::InterpolatedStringNode, Prism::ConstantPathNode,
+           Prism::NumberedReferenceReadNode, Prism::BackReferenceReadNode
         @leading_dot[recv] = op.start_line
       when Prism::CallNode
         # A call with a block ends in its `}` or `end`: it is built without the next token, like one ending in `)`.
@@ -6050,6 +6051,16 @@ module MrbcRb
     # A pattern as the fork's parser reads it: [:value, node], [:var, name], [:alt, l, r], [:as, pat, name], [:pin, name],
     # [:array, pre, rest, post], [:find, pre, elems, post], [:hash, pairs, rest] (rest nil, :nil, :any or [:var, name]).
     def pat_parse(node)
+      # `Const[...]`, `Const(...)`: `Const === value`, then the pattern inside (the fork's parser has none)
+      if (node.is_a?(Prism::ArrayPatternNode) || node.is_a?(Prism::HashPatternNode) || node.is_a?(Prism::FindPatternNode)) && node.constant
+        raise Unsupported, 'pattern constant path' unless pat_const_path?(node.constant)
+
+        return [:const, node.constant, pat_parse_inner(node)]
+      end
+      pat_parse_inner(node)
+    end
+
+    def pat_parse_inner(node)
       case node
       when Prism::IntegerNode, Prism::FloatNode, Prism::NilNode, Prism::TrueNode, Prism::FalseNode, Prism::ConstantReadNode
         [:value, node]
@@ -6091,8 +6102,6 @@ module MrbcRb
 
         [:as, pat_parse(node.value), t.depth.zero? ? t.name : nil]
       when Prism::ArrayPatternNode
-        raise Unsupported, 'constant array pattern' if node.constant
-
         rest = node.rest
         raise Unsupported, 'implicit rest pattern' if rest.is_a?(Prism::ImplicitRestNode)
 
@@ -6100,12 +6109,8 @@ module MrbcRb
 
         [:array, node.requireds.map { |e| pat_parse(e) }, rest ? pat_rest(rest) : nil, node.posts.map { |e| pat_parse(e) }]
       when Prism::FindPatternNode
-        raise Unsupported, 'constant find pattern' if node.constant
-
         [:find, pat_rest(node.left), node.requireds.map { |e| pat_parse(e) }, pat_rest(node.right)]
       when Prism::HashPatternNode
-        raise Unsupported, 'constant hash pattern' if node.constant
-
         pat_hash_parse(node)
       else
         raise Unsupported, "pattern #{node.class.name.split('::').last}"
@@ -6160,6 +6165,11 @@ module MrbcRb
         operand_into(pat[1], @sp)
         pat_push
         pat_eqq(target, fails)
+      when :const
+        operand_into(pat[1], @sp)
+        pat_push
+        pat_eqq(target, fails)
+        pat_gen(pat[2], target, fails, known)
       when :var
         pgm(local_register(pat[1]), target, true) if pat[1]
       when :alt
