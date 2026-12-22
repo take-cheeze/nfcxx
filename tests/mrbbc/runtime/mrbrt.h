@@ -411,6 +411,7 @@ void mrbbc_yield(MV *ret, const MV *blk, MV *argv, long argc);
  * data is kept (marked) with the block; mrbbc_cblock_data reads it. lambda makes it a lambda (Proc#lambda?), of any arity. */
 typedef void (*MrbbcCBlockFn)(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed);
 void mrbbc_cblock(MV *dst, MrbbcCBlockFn fn, const MV *data, int lambda);
+void mrbbc_sym_lambda(MV *dst, const MV *sym);
 void mrbbc_cblock_data(MV *dst, const MV *blk);
 void mrbbc_call_any(MV *ret, const MV *recv, MV *argv, long argc);
 /* recv.method(name) and method(name) (Kernel#method): a Method value, a block value (MRBBC_BLK, class Method) that keeps the
@@ -423,6 +424,7 @@ void mrbbc_method_unbind(MV *dst, const MV *m);
 void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj);
 void mrbbc_method_bind_call(MV *dst, MV *argv, long argc, long kw);
 void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk, long kw);
+void mrbbc_combination(MV *dst, const MV *recv, const MV *num, const MV *blk);
 void mrbbc_list_all_objects(void);
 void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);

@@ -10396,6 +10396,21 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     ~ArmsScope() { c.guard_arms = saved; }
   } arms_scope{c, c.guard_arms};
   c.guard_arms.clear();
+  // each_with_object(all: All) { } (Journey::Route): the keywords are the memo, a Hash of them
+  if (name == "each_with_object" && has_blk && n == 0 && k != 0 && sh.defined.count(name) == 0) {
+    if (k != 15) {
+      const std::string memo = "ewomemo" + std::to_string(in.pc) + sfx;
+      c.add_slot(memo, kV());
+      c.line("(eval (call void &\"mrbbc_hash_new\" $\"" + memo + "\" (const long " + num(k) + ")))");
+      for (unsigned i = 0; i < k; ++i) {
+        c.line("(eval (call void &\"mrbbc_hash_set\" $\"" + memo + "\" " + c.reg(a + 1 + 2 * i) + " " + c.reg(a + 2 + 2 * i) + "))");
+      }
+      c.line("(copy " + vsize() + " " + c.reg(a + 2) + " " + c.reg(block_reg(a, 0, k)) + ")");
+      c.line("(copy " + vsize() + " " + c.reg(a + 1) + " $\"" + memo + "\")");
+    }
+    n = 1;
+    k = 0;
+  }
   auto refuse = [&](const std::string &why) {
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
@@ -10585,6 +10600,14 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
       c.line("(eval (call void &\"mrbbc_host_const_send_kw\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + " " +
              c.reg(a + n + 1) + " " + c.reg(a + n + 2) + " @\"" + symbol_data(sh, name) + "\"))");
     }
+    return;
+  }
+  // Array#combination(k), with or without a block, of a program that defines none (mrbbc_combination)
+  if (name == "combination" && !dispatch && k == 0 && n == 1) {
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, 0)) : nil_block(c, "cbblk" + std::to_string(in.pc) + sfx);
+    c.line("(eval (call void &\"mrbbc_combination\" " + c.reg(a) + " " + c.reg(a) + " " + c.reg(a + 1) + " " + blk + "))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
     return;
   }
   // ObjectSpace.each_object(mod) { } of a program that defines none (mrbbc_each_object; another receiver is a NoMethodError).
@@ -21824,7 +21847,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           const mrb::Insn *blk_in = prev < insns.size() ? &insns[prev] : nullptr;
           const mrb::Irep *lam = blk_in && blk_in->op == mrb::OP_BLOCK && blk_in->args[0] == breg
                                      ? &child_at(irep, blk_in->args[1], blk_in->pc) : nullptr;
-          const bool returns = lam ? subtree_has(*lam, [](const mrb::Insn &i) { return i.op == mrb::OP_RETURN_BLK; }) : true;
+          // lambda(&:name) (Faraday::Adapter): a Symbol's Proc has no return, and is a lambda (mrbbc_sym_lambda)
+          const bool symbol = blk_in && blk_in->op == mrb::OP_LOADSYM && blk_in->args[0] == breg;
+          const bool returns = lam ? subtree_has(*lam, [](const mrb::Insn &i) { return i.op == mrb::OP_RETURN_BLK; }) : !symbol;
           if (lam) {
             for (const mrb::Insn &b : decode_lowered(*lam)) {
               if (b.op == mrb::OP_BREAK)
@@ -21834,7 +21859,9 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             throw Refused("refused: lambda with a block that is not a literal is not lowered yet (pc " + std::to_string(in.pc) + ")");
           }
           const bool sd = self_dispatch_open(c.reg(breg), true);
-          if (returns) {
+          if (symbol) {
+            c.line("(eval (call void &\"mrbbc_sym_lambda\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
+          } else if (returns) {
             c.line("(eval (call void &\"mrbbc_lambda_returns\" " + c.reg(x[0]) + " " + c.reg(breg) + "))");
           } else {
             c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(breg) + ")");

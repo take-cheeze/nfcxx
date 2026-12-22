@@ -7303,6 +7303,13 @@ void mrbbc_cblock(MV *dst, MrbbcCBlockFn fn, const MV *data, int lambda) {
   mrbbc_gc_leave(&frame);
 }
 
+/* lambda(&:name): a lambda that calls name on its first argument with the rest, as a `&:name` block is yielded */
+static void sym_lambda_call(MV *ret, const MV *blk, MV *argv, long argc, const MV *passed) {
+  (void)passed;
+  mrbbc_yield(ret, &clo_of(blk)->cdata, argv, argc);
+}
+void mrbbc_sym_lambda(MV *dst, const MV *sym) { mrbbc_cblock(dst, sym_lambda_call, sym, 1); }
+
 void mrbbc_cblock_data(MV *dst, const MV *blk) {
   if (tag_of(blk) != MRBBC_BLK || clo_of(blk)->cfun == NULL) mrbbc_raise("TypeError", "not a block made of a C function");
   rc_fput(dst, clo_of(blk)->cdata);
@@ -37711,6 +37718,56 @@ static void each_object_cb(GCHdr *h, void *ctx) {
   } else {
     e->n++;
   }
+}
+
+/* Array#combination(k): the k-element combinations of a copy of the array, in CRuby's order (of the indices). With a block
+ * each is yielded and the value is the receiver; without one the value is an enumerator of them. */
+void mrbbc_combination(MV *dst, const MV *recv, const MV *num, const MV *blk) {
+  MV roots[6];
+  MrbbcGCFrame frame;
+  long n, k, i, j, *at;
+  int each = tag_of(blk) == MRBBC_NIL;
+  if (tag_of(recv) != MRBBC_ARY) no_method("combination", recv);
+  if (tag_of(num) != MRBBC_INT) mrbbc_raise("NotImplementedError", "combination of a length that is not an Integer is not lowered yet");
+  k = (long)int_of(num);
+  n = ary_of(recv)->len;
+  mrbbc_gc_enter(&frame, roots, 6);
+  rc_fput(&roots[0], *recv);
+  rc_fput(&roots[1], *blk);
+  rc_fput(&roots[2], new_ary_value(n));
+  for (i = 0; i < n; i++) rc_push_item(&ary_of(&roots[2])->items[ary_of(&roots[2])->len++], ary_of(&roots[0])->items[i]);
+  if (each) rc_fput(&roots[3], new_ary_value(0));
+  if (k >= 0 && k <= n) {
+    at = malloc((size_t)(k + 1) * sizeof *at);
+    if (at == NULL) mrbbc_raise("NoMemoryError", "failed to allocate memory");
+    for (i = 0; i < k; i++) at[i] = i;
+    for (;;) {
+      rc_fput(&roots[5], new_ary_value(k));
+      for (i = 0; i < k; i++)
+        rc_push_item(&ary_of(&roots[5])->items[ary_of(&roots[5])->len++], ary_of(&roots[2])->items[at[i]]);
+      if (each) {
+        mrbbc_ary_push(&roots[3], &roots[5]);
+      } else {
+        /* (roots[4] is the yield's self slot, nil, [5] its argument) */
+        MV ignored = nil_value();
+        mrbbc_yield(&ignored, &roots[1], &roots[4], 1);
+        if (mrbbc_unwinding()) break;
+      }
+      for (i = k - 1; i >= 0 && at[i] == n - k + i; i--) {}
+      if (i < 0) break;
+      at[i]++;
+      for (j = i + 1; j < k; j++) at[j] = at[j - 1] + 1;
+    }
+    free(at);
+  }
+  if (each) {
+    mrbbc_sym(&roots[4], "each");
+    mrbbc_to_enum(&roots[5], &roots[3], 1);
+    rc_fput(dst, roots[5]);
+  } else {
+    rc_fput(dst, roots[0]);
+  }
+  mrbbc_gc_leave(&frame);
 }
 
 void mrbbc_list_all_objects(void) {
