@@ -3624,7 +3624,7 @@ qbesljit_putlink(QbeSljit *s, size_t n, const uint64_t *val)
 {
 	SFn *f = &s->fn[n];
 	uint64_t *ty = 0;
-	QslPrologue g;
+	QslPrologue g = {0};
 
 	if (f->eh)
 		ty = xalloc(((size_t)f->eh->nty + 1) * sizeof *ty);
