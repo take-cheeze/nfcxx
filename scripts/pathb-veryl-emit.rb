@@ -7,7 +7,10 @@
 # synchronous RAM of --depth elements (ARRAY=N: another size for that parameter) outside the module, read data one cycle after the address. An index outside it
 # raises o_error.
 # Anything not handled is refused (exit 3), never dropped.
-#   scripts/pathb-veryl-emit.rb --top=NAME --depth=N[,ARRAY=N...] [--module=NAME] [--no-pipeline] FILE.ir > kernel.veryl
+# In a pipeline a product of two variables gets registers around the multiplier (--mult-registers): 1 after it, 2 (the
+# default) before it as well, 0 none.
+#   scripts/pathb-veryl-emit.rb --top=NAME --depth=N[,ARRAY=N...] [--module=NAME] [--no-pipeline] [--mult-registers=N]
+#     FILE.ir > kernel.veryl
 require "rbconfig"
 
 def refuse(why)
@@ -19,11 +22,13 @@ opts = {}
 file = nil
 ARGV.each do |arg|
   if arg == "--no-pipeline" then opts["no-pipeline"] = true
-  elsif arg =~ /\A--(top|depth|module)=(.+)\z/ then opts[$1] = $2
+  elsif arg =~ /\A--(top|depth|module|mult-registers)=(.+)\z/ then opts[$1] = $2
   else file = arg
   end
 end
-abort "usage: pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] [--no-pipeline] FILE.ir" unless file && opts["top"] && opts["depth"]
+abort "usage: pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] [--no-pipeline] [--mult-registers=0|1|2] FILE.ir" unless file && opts["top"] && opts["depth"]
+mult_registers = Integer(opts.fetch("mult-registers", "2"))
+abort "--mult-registers is 0, 1 or 2" unless (0..2).cover?(mult_registers)
 default_depth = nil
 depth_of = {}
 opts["depth"].split(",").each do |part|
@@ -155,6 +160,7 @@ end
 literal = ->(w, v) { "#{w}'h#{(v & ((1 << w) - 1)).to_s(16)}" }
 stage = {}      # value of a pipelined loop => the stage that has it
 reading = [nil] # the stage whose logic is being printed, nil outside a pipeline
+widened = {}   # value => the narrower value it extends, delayed in its place
 delayed = Hash.new(0) # value => the last stage that reads a delayed copy of it
 named = lambda do |o|
   name = values[o][0]
@@ -182,8 +188,11 @@ width_of = ->(o) { o.is_a?(Array) ? int_type.call(o[1])[0] : values.fetch(o)[1] 
 # The value of operand o at w bits, extended by its own signedness.
 resize = lambda do |o, w|
   return literal.call(w, o[2] == "true" ? 1 : Integer(o[2])) if o.is_a?(Array) && o[0] == "const" && o[2] != "false"
-name, from, signed = values[o] || [nil, width_of.call(o), false]
-name = operand.call(o)
+  _, from, signed = values[o] || [nil, width_of.call(o), false]
+  if reading[0] && widened.key?(o) && stage.fetch(o, reading[0]) < reading[0] && w <= from
+    next resize.call(widened[o], w)
+  end
+  name = operand.call(o)
   if from == w then name
   elsif from > w then "#{name}[#{w - 1}:0]"
   elsif signed then "{#{name}[#{from - 1}] repeat #{w - from}, #{name}}"
@@ -219,6 +228,9 @@ blocks.each_value do |instrs|
       refuse "load from something other than a pointer parameter" unless base
       loads[reg] = base
     else
+      if rv[0] == "iconv" && rv[2].is_a?(String) && strip.call(i[2]) != "bool" && width_of.call(rv[2]) < values[reg][1]
+        widened[reg] = rv[2]
+      end
       defs[reg] = if rv.is_a?(String) || rv[0] == "const" then [rv]
                   elsif rv[0] == "select" then rv.drop(1)
                   elsif %w[iconv not wneg cshl cshr].include?(rv[0]) then [rv[2]]
@@ -263,24 +275,31 @@ blocks.each do |head, instrs|
     { instr: i, base: base, idx: idx, data: (i[3] if i[0] == "store") }
   end
   next if accesses.any? { |x| x[:base].nil? } || accesses.map { |x| x[:base] }.uniq.size != accesses.size
-  local = {}
-  all.each { |i| local[i[1]] = 0 if i[0] == "phi" || (i[0] == "let" && !addresses.key?(i[1])) }
-  of = ->(o) { local.fetch(o, 0) }
-  settled = (0..8).any? do
-    before = local.dup
-    all.each do |i|
-      case i[0]
-      when "phi" then local[i[1]] = of.call(i.drop(3).find { |x| x[0] == chain.last }[1])
-      when "let"
-        next if addresses.key?(i[1])
-        local[i[1]] = if loads.key?(i[1]) then of.call(pointer_of.call(i[3][2])[1]) + 1
-                      else defs[i[1]].map { |o| of.call(o) }.max || 0
-                      end
+  # `local` is the first stage that can use a value. A product is computed in the stage before that, from operands that
+  # were there one stage earlier still (with 2 registers); where that does not work out, without registers.
+  products = all.select { |i| i[0] == "let" && i[3][0] == "wmul" && i[3].drop(2).all?(String) }.map { |i| i[1] }
+  local = nil
+  registered = [mult_registers, 0].uniq.find do |count|
+    local = {}
+    all.each { |i| local[i[1]] = 0 if i[0] == "phi" || (i[0] == "let" && !addresses.key?(i[1])) }
+    settled = (0..8).any? do
+      before = local.dup
+      all.each do |i|
+        case i[0]
+        when "phi" then local[i[1]] = local.fetch(i.drop(3).find { |x| x[0] == chain.last }[1], 0)
+        when "let"
+          next if addresses.key?(i[1])
+          local[i[1]] = if loads.key?(i[1]) then local.fetch(pointer_of.call(i[3][2])[1], 0) + 1
+                        else (defs[i[1]].map { |o| local.fetch(o, 0) }.max || 0) + (products.include?(i[1]) ? count : 0)
+                        end
+        end
       end
+      before == local
     end
-    before == local
+    settled && local.fetch(term[1], 0) == 0 # else a recurrence through memory, or a condition that waits for data
   end
-  next unless settled && of.call(term[1]) == 0 # a recurrence through memory, or a condition that waits for data
+  next unless registered
+  of = ->(o) { local.fetch(o, 0) }
   # Only the header's phis hold their last value once the pipeline has drained.
   inside = local.keys - header.filter_map { |i| i[1] if i[0] == "phi" }
   outside = blocks.reject { |l, _| l == head || chain.include?(l) }.values.flatten
@@ -290,6 +309,7 @@ blocks.each do |head, instrs|
   end
   stages = (local.values + accesses.map { |x| x[:stage] }).max.to_i + 1
   stage.merge!(local)
+  products.each { |o| stage[o] -= 1 } if registered > 0
   local.each_key { |o| owner[o] = head }
   pipelines[head] = { last: chain.last, exit: exit_to, phis: header.select { |i| i[0] == "phi" }, stages: stages,
                       accesses: accesses, cond: term[1], negate: negate, id: pipelines.size }

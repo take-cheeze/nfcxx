@@ -24,6 +24,9 @@ tests/veryl/hls/run.sh                             # simulation against the host
   A loop stays unpipelined when an address or the loop condition depends on the previous iteration's load, when it
   branches or has an inner loop, or when a value other than a `phi` of its header is used after it. `--no-pipeline`
   turns this off.
+- In a pipeline a product of two variables has registers before and after the multiplier, two more stages. An iteration
+  still starts every cycle, but each entry to the loop costs two cycles more. `--mult-registers=1` leaves out the ones
+  before, `0` both. A loop where the product feeds its own next iteration's operands gets none.
 - A pointer parameter `p` is a memory port (`o_p_addr`, `i_p_rdata`, `o_p_we`, `o_p_wdata`) on a synchronous RAM of
   `--depth` elements outside the module (`--depth=64,w=1024` gives `w` another size). An index outside it stops the module with `o_error`.
 - A scalar parameter is an input. `i_start` starts a call, `o_done` and `o_result` end it.
@@ -38,7 +41,8 @@ indexed from a pointer parameter. Everything else is refused with exit 3, among 
 
 `tests/veryl/hls`, `--depth=64`. Cycles are from Verilator (`clip` and `pipe` depend on the data: the last trial).
 "Unpipelined" is `--no-pipeline`. Cells are from Yosys `synth_gowin` `stat` of the pipelined module alone. MHz is from
-`nextpnr` with a block RAM on each port, in a throwaway harness that is not in the repository.
+`nextpnr` with a block RAM on each port, in a throwaway harness that is not in the repository. All of it is with
+`--mult-registers=0`; the default has more cycles for `dot`, `fir` and `matmul` (below).
 
 | Kernel | Cycles unpipelined | Cycles | Flip-flops | LUTs | ALU | MULT18X18 | MHz |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -86,10 +90,18 @@ the PLL's dividers changed between them, against nextpnr's estimate for the same
 
 With small LUTs untimed the estimates were 105 to 186 MHz.
 
+These were measured without registers around the multiplier. With them (144 MHz was the highest tried):
+
+| Kernel | Registers | Cycles | Highest right MHz | Time |
+| --- | --- | --- | --- | --- |
+| `dot` | 0, 1, 2 | 68, 69, 70 | 99, 108, 144 | 0.69, 0.64, 0.49 us |
+| `fir` | 0, 1, 2 | 1162, 1226, 1290 | 90, 108, 135 | 12.9, 11.4, 9.6 us |
+| `matmul` | 0, 1, 2 | 786, 850, 914 | 90, 117, 144 | 8.7, 7.3, 6.3 us |
+
 ## Not done
 
-- A multiplier is chained with the RAM before it and the adder after it in one cycle, which limits `dot`, `fir` and
-  `matmul`. Its pipeline registers are not used.
+- Outside a pipelined loop a multiplier is still chained with what is before and after it in one cycle. The registers
+  around it are flip-flops of the fabric, not the ones inside the DSP block.
 - Each entry to a pipelined loop fills and drains it, so short inner loops gain less. Outer loops are not flattened.
 - No loop with more than one access to a memory an iteration, no unrolling, bit-width narrowing or resource sharing.
   No limit on the logic chained into one cycle.
