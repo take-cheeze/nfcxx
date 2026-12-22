@@ -123,4 +123,26 @@ IR
   for entry in asm/mrustc/emission/*/*; do printf truncated >"$entry"; done
   compare_asm
 fi
+# The compiled SSA helper has no cache hooks. A cold build that used it fills the function
+# cache afterwards, so that the next edit reuses the unchanged functions.
+. "$root/scripts/nfcxx-mrbbc-fresh.sh"
+if nfcxx_mrbbc_fresh "$root" "$root/build/mrbbc-scripts/pathb-ssa-build"; then
+  cat >main.rs <<EOF
+#[inline(never)] fn unchanged(x: i32) -> i32 { x * 2 }
+#[inline(never)] fn changed(x: i32) -> i32 { x + 1 }
+fn main() { println!("{}", changed(unchanged(5))); }
+EOF
+  "$driver" --cache=warm main.rs -o program
+  [[ $(./program) == 11 ]]
+  for _ in $(seq 100); do
+    [ -n "$(ls warm/mrustc/ssa/* 2>/dev/null)" ] && break
+    sleep 0.1
+  done
+  sleep 1
+  sed -i.bak 's/x + 1/x + 2/' main.rs
+  : >cache.log
+  "$driver" --cache=warm --cache-log=cache.log main.rs -o program
+  [[ $(./program) == 12 ]]
+  grep -Eq '^mrustc-ssa hits=[1-9]' cache.log || { cat cache.log; exit 1; }
+fi
 echo "mrustc cache checks passed"

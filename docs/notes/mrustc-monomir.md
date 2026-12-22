@@ -276,6 +276,11 @@ locations go through the emitter. The log entry `mrustc-emission hits=54 misses=
 counts text reuse. QBE still compiles the resulting module unless the
 experimental object cache can supply machine code.
 
+The compiled `pathb-ssa-build` has none of these hooks. When a build with a
+cache directory used it because the function cache was still empty, the driver
+then fills that cache in the background from a copy of the IR, with the Ruby
+helper. The next edit finds the unchanged functions there.
+
 The local cache has no eviction policy. Remove its `mrustc/lowered`,
 `mrustc/ssa` and `mrustc/emission` subdirectories to reclaim this storage.
 
@@ -348,8 +353,14 @@ module for each enumeration, and the helpers make those lists ahead of time.
 
 ### Persistent compiler session on Linux
 
-Build the optional helper after `scripts/setup-mrustc.sh`. It uses GNU ld's
-`--wrap`, `nm` and the pinned compiler's build objects. Rebuild it whenever you
+A session keeps the Ruby backend and the cache helper loaded between builds.
+When the snapshot compiler above is built, the session runs it for each build
+and starts no compiler parent, so its first build does not wait for the
+libraries to load. Otherwise, or with `NFCXX_MRUSTC_SNAPSHOT=0`, it starts the
+fork server described below.
+
+Build the optional helpers after `scripts/setup-mrustc.sh`. They use GNU ld's
+`--wrap`, `nm` and the pinned compiler's build objects. Rebuild them whenever you
 rebuild mrustc. Start a session for one Rust 2021 program with
 
 ```sh

@@ -327,3 +327,33 @@ edit the frontend is now about a tenth of the standalone build. The rest
 is MIR translation and SSA construction in Ruby, QBE, the assembler and the
 link. This host has no compiled `pathb-ssa-build`, so those stages ran in Ruby.
 
+### With the compiled helpers and a session on the image
+
+A later run on the same host with the compiled helpers built
+(`scripts/setup-mrbbc-scripts.sh`), five rotated trials, `--optimized --session`.
+`nfcxx before` is the driver of `4bf287fe`. Medians in milliseconds.
+
+| Tool | First output | Repeat | Edit |
+| --- | ---: | ---: | ---: |
+| nfcxx before | 1182.45 | 68.66 | 755.52 |
+| nfcxx | 1046.40 | 70.53 | 724.95 |
+| nfcxx session | 969.34 | 45.22 | 590.61 |
+| rustc | 194.94 | 184.56 | 189.29 |
+| Relax | 526.14 | 45.26 | 123.85 |
+
+The session now runs the snapshot compiler, so its first output no longer
+includes a compiler parent loading the libraries (1998 ms in the run above).
+After a cold build with the compiled SSA helper the driver fills the function
+cache in the background, which the edit then uses.
+
+A process timeline of one standalone edit (`strace -f -tt -e trace=execve`,
+which adds some overhead) shows where the rest goes: cache lookup 46 ms,
+mrustc 74 ms, MIR probe 18 ms, `monomir-to-pathb.rb` 153 ms,
+`pathb-ssa-build` 418 ms including 48 ms of QBE, assembler 8 ms, link 86 ms,
+cache writes 33 ms. Shell glue between them is about 20 ms.
+Sampling both Ruby stages shows no single hot spot: string scanning, garbage
+collection and cache key hashing lead, each under a fifth of its stage.
+On this host the compiled SSA helper took 529 to 570 ms for the whole module
+against 490 to 552 ms for the Ruby helper on four processes, and YJIT (Ruby 4.0.6)
+made the translator slower. Mold linked in 48 to 54 ms against 56 to 65 ms for LLD.
+

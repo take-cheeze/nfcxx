@@ -41,7 +41,15 @@ while i < flags.size
   i += 1
 end
 
-unless File.executable?(server) && File.mtime(server) >= File.mtime(compiler)
+# The snapshot compiler starts each build from a saved image of the bound libraries, which
+# is the state a fork server's child inherits. With it no compiler parent is needed, and
+# the first build does not wait for one to load the libraries.
+snapshot_compiler = "#{compiler}-snapshot"
+unless ENV["NFCXX_MRUSTC_SNAPSHOT"] != "0" && ENV["MRUSTC"].to_s.empty? && File.executable?(snapshot_compiler) &&
+       File.mtime(snapshot_compiler) >= File.mtime(compiler)
+  snapshot_compiler = nil
+end
+unless snapshot_compiler || (File.executable?(server) && File.mtime(server) >= File.mtime(compiler))
   abort "Run scripts/setup-mrustc-session.sh after building mrustc"
 end
 
@@ -55,19 +63,23 @@ def snapshot(std)
 end
 
 def with_server(root, server, src, std, flags, dir)
-  env = { "MRUSTC" => server, "MRUSTC_STD" => std, "NFCXX_MRUSTC_SESSION_DIR" => dir,
+  env = { "MRUSTC" => server, "MRUSTC_STD" => std,
           "MRUSTC_TARGET_VER" => ENV.fetch("MRUSTC_TARGET_VER", "1.90") }
-  requests, send_request = IO.pipe
-  results, send_result = IO.pipe
-  [requests, send_request, results, send_result].each { |io| io.nonblock = false }
-  parent_env = env.merge("NFCXX_SESSION_PREBIND" => flags.include?("--extern") ? nil : "1")
-  pid = spawn(parent_env, server, src, "-o", "#{dir}/prog", "-L", std, "--edition", "2021",
-              "-C", "codegen-type=monomir", *flags, chdir: root, in: requests, 3 => send_result,
-              [:out, :err] => ["#{dir}/log", "a"])
-  requests.close
-  send_result.close
-  begin
+  pipes = {}
+  unless server.end_with?("-snapshot")
+    env["NFCXX_MRUSTC_SESSION_DIR"] = dir
+    requests, send_request = IO.pipe
+    results, send_result = IO.pipe
+    [requests, send_request, results, send_result].each { |io| io.nonblock = false }
+    parent_env = env.merge("NFCXX_SESSION_PREBIND" => flags.include?("--extern") ? nil : "1")
+    pid = spawn(parent_env, server, src, "-o", "#{dir}/prog", "-L", std, "--edition", "2021",
+                "-C", "codegen-type=monomir", *flags, chdir: root, in: requests, 3 => send_result,
+                [:out, :err] => ["#{dir}/log", "a"])
+    requests.close
+    send_result.close
     pipes = { 8 => send_request, 9 => results }
+  end
+  begin
     backend_client, backend_worker = UNIXSocket.pair
     backend_client.nonblock = backend_worker.nonblock = false
     backend_pid = spawn(env, "ruby", "--disable-gems", "scripts/mrustc-backend-session.rb",
@@ -90,14 +102,17 @@ def with_server(root, server, src, std, flags, dir)
     Process.wait(cache_pid) if cache_pid
     backend_client&.close
     Process.wait(backend_pid) if backend_pid
-    send_request.close
-    results.close
-    _, status = Process.wait2(pid)
-    abort "mrustc session exited unexpectedly" unless status.success?
+    if pid
+      send_request.close
+      results.close
+      _, status = Process.wait2(pid)
+      abort "mrustc session exited unexpectedly" unless status.success?
+    end
   end
 end
 
 $stdout.sync = true
+server = snapshot_compiler if snapshot_compiler
 tools = [compiler, server, "#{root}/scripts/mrustc-cache.rb", "#{root}/scripts/mrustc-backend-session.rb"]
 toolchain = tools.map { |path| stamp(path) }
 inputs = snapshot(std)

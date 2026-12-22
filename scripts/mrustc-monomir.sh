@@ -117,6 +117,18 @@ compile_frontend() {
   [ -f "$tmp/prog.mir" ] || { echo "mrustc-monomir: mrustc wrote no mir" >&2; exit 1; }
 }
 
+# The compiled helper has no cache hooks, so a build that used it leaves the function cache
+# empty and the next edit would take the same path. Fill the cache from a copy of the IR,
+# in the background: the Ruby helper with its hooks finds the functions already there.
+warm_ssa_cache() {
+  local dir
+  dir=$(mktemp -d) || return 0
+  cp "$tmp/prog.ir" "$dir/prog.ir" || { rm -rf "$dir"; return 0; }
+  ( unset NFCXX_CACHE_LOG
+    nice "${ssa[@]}" "${entry[@]}" "$root/scripts/pathb-ssa-build" "$@" -o "$dir/prog.s" "$dir/prog.ir"
+    rm -rf "$dir" ) </dev/null >/dev/null 2>&1 &
+}
+
 # Function and object caching install Ruby hooks in pathb-ssa-build.
 # Only replace the standalone SSA invocation, leaving those hooks intact.
 run_ssa() {
@@ -131,7 +143,10 @@ run_ssa() {
     . "$root/scripts/nfcxx-mrbbc-fresh.sh"
     if nfcxx_mrbbc_fresh "$root" "$exe"; then
       if [ "$mode" = mrbbc ] || [ "$bytes" -le "$limit" ]; then
-        "$exe" "$@" && return 0
+        if "$exe" "$@"; then
+          [ -z "$cache_state" ] || [ "$mode" != auto ] || warm_ssa_cache ${backend[@]+"${backend[@]}"}
+          return 0
+        fi
         [ "$mode" = auto ] || return 1
       fi
     elif [ "$mode" = mrbbc ]; then
