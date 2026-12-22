@@ -6142,9 +6142,12 @@ module MrbcRb
         [:var, node.depth.zero? ? node.name : nil]
       when Prism::PinnedVariableNode
         v = node.variable
-        raise Unsupported, 'pin of a non-local' unless v.is_a?(Prism::LocalVariableReadNode) && v.depth.zero?
+        # `^@x`, `^$x`, `^@@x` and `^x` of an enclosing scope: the value `===`
+        return [:pin, v.name] if v.is_a?(Prism::LocalVariableReadNode) && v.depth.zero?
 
-        [:pin, v.name]
+        [:value, v]
+      when Prism::PinnedExpressionNode # `^(expr)`
+        [:value, node.expression]
       when Prism::AlternationPatternNode
         [:alt, pat_parse(node.left), pat_parse(node.right)]
       when Prism::CapturePatternNode
