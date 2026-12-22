@@ -166,8 +166,8 @@ on macOS (the weak attribute is what ld64 merges by).
 | | plain link | `-flto`, `NFCXX_LTO_INTERNALIZE=0` | `-flto` |
 | --- | ---: | ---: | ---: |
 | compile of the five units | 43 s | 43 s (the IR section adds about 80 KB per object) | 43 s |
-| link | 0.3 s | 37.6 s | 84 s |
-| of which the merged module's compile | | 35 s | 78 s |
+| link | 0.3 s | 27 s | 41 s |
+| of which the IR passes on the merged module | | 17 s | 26 s |
 | `.text` of the program | 459,641 B | 389,281 B (-15.3%) | 379,805 B (-17.4%) |
 | assembling a 480 KB file, mean of 5 | 8 to 9 ms | 8 to 9 ms | not measured |
 
@@ -175,10 +175,19 @@ All three programs write the same object for that input. The size drops because 
 the whole program and the pruning sees every unit; the run time of this program does not change. No larger program was
 measured.
 
-Internal definitions (4,148 here, 35 of them strong) cost more than they give on this program: the IR passes go from 24 s
-to 65 s, because every function with one call is then inlined whatever its size, for 2.2% of the module's `.text`. Making
-only the 35 strong definitions internal was worse on both counts (60 s, and 2.1% larger than with none). So the step is on
-by default for the size, and `NFCXX_LTO_INTERNALIZE=0` is the faster link.
+Internal definitions (4,148 here, 35 of them strong) make the link half as long again for 2.2% of the module's `.text`:
+every function with one call is then inlined whatever its size, and the functions that take them in are long (147,000 IR
+forms for the longest). Making only the 35 strong definitions internal was worse on both counts (larger than with none).
+The step is on by default for the size, and `NFCXX_LTO_INTERNALIZE=0` is the faster link.
+
+The first measurement of this link was 84 s (37.6 s with no internal definitions), 65 s of it in the IR passes, and a
+profile put 73% of that in `--hoist-pure`'s analysis, not in the inliner: its sets of written and read roots were Arrays
+joined with `|` at every store and load, which is quadratic in a long function, and its per-function fixed point swept
+every form of the function once per round, registers first and stores after, 24 rounds for the longest. The sets are
+Hashes now, a round reads only the lets and the statements that move an address, and after the first round both are taken
+in one sweep in the function's order. The passes write the same IR as before for these two modules and for the 356 IR
+files of `tests/pathb-ir`, `tests/pathb-ir-opt` and `tests/mruby/pathb-edge`; the change is in every Path B compile, not only
+in a link (24 s to 17 s on the module without internal definitions).
 
 `tests/multi-tu` (`main.cpp a.cpp b.cpp c.cpp`): `.text` 74,529 B plain, 61,946 B with `-flto`; `tests/multi-tu/run.sh` passes
 with `NFCXX_LTO=1` in the environment.

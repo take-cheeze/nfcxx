@@ -3216,20 +3216,41 @@ def hp_state(f)
     end
   end
   forms = all_forms(f)
-  forms.each { |x| st[:setregs][x[1]] = true if head(x) == "set" }
+  # the forms each round reads, in the order of the function: its lets, and the statements through which an address leaves
+  # (a round over every form of a function that inlined many callees, 24 rounds over 147,000 forms, was most of this pass)
+  lets = []
+  effects = []
+  steps = []
+  forms.each do |x|
+    case head(x)
+    when "set"
+      st[:setregs][x[1]] = true
+      effects << x
+      steps << x
+    when "let"
+      lets << x
+      steps << x
+    when "call", "return", "store"
+      effects << x
+      steps << x
+    end
+  end
+  # The first round is two sweeps, every let and then every effect, so that an effect reads the roots of each register. The
+  # later rounds take the lets and effects together in the function's order: a slot that a store widens reaches the loads
+  # after it in the same round, and a long function settles in a few rounds instead of one per link of its longest chain
+  # of stores and loads (24 rounds on a function of 147,000 forms).
+  first = true
   loop do
     changed = false
-    forms.each do |x|
-      next unless head(x) == "let"
-      st[:types][x[1]] = x[2]
-      r = st[:setregs].key?(x[1]) ? [HP_U] : hp_roots(x[3], st)
-      if st[:regs][x[1]] != r
-        st[:regs][x[1]] = r
-        changed = true
-      end
-    end
-    forms.each do |x|
+    (first ? lets + effects : steps).each do |x|
       case head(x)
+      when "let"
+        st[:types][x[1]] = x[2]
+        r = st[:setregs].key?(x[1]) ? [HP_U] : hp_roots(x[3], st)
+        if st[:regs][x[1]] != r
+          st[:regs][x[1]] = r
+          changed = true
+        end
       when "call"
         hp_args(x).each { |a| changed = true if hp_escape(hp_roots(a, st), st) }
       when "return"
@@ -3253,6 +3274,7 @@ def hp_state(f)
         end
       end
     end
+    first = false
     break unless changed
   end
   st
@@ -3292,17 +3314,19 @@ def hp_map(roots, args, st)
 end
 
 def hp_summary(f, st, defs, summ)
-  w = []
-  r = []
+  # (the sets are Hashes in insertion order: a function that inlined many callees has thousands of roots, and an Array
+  # union per store or load was quadratic in them. The link-time module of docs/notes/pathb-lto.md spent 40 of its 65 s here.)
+  w = {}
+  r = {}
   opaque = false
   all_forms(f).each do |x|
     h = head(x)
     if HP_OPAQUE_HEADS.include?(h)
       opaque = true
     elsif h == "store"
-      w |= hp_roots(x[2], st)
+      hp_roots(x[2], st).each { |q| w[q] = true }
     elsif h == "load"
-      r |= hp_roots(x[2], st)
+      hp_roots(x[2], st).each { |q| r[q] = true }
     elsif h == "call"
       callee = x[2]
       if callee.is_a?(String) && callee.start_with?("&\"") && defs.key?(unq(callee))
@@ -3310,15 +3334,16 @@ def hp_summary(f, st, defs, summ)
         if s[:opaque]
           opaque = true
         else
-          w |= hp_map(s[:w], hp_args(x), st)
-          r |= hp_map(s[:r], hp_args(x), st)
+          args = hp_args(x)
+          hp_map(s[:w], args, st).each { |q| w[q] = true }
+          hp_map(s[:r], args, st).each { |q| r[q] = true }
         end
       else
         opaque = true
       end
     end
   end
-  { w: w.reject { |q| q.start_with?("L:") }, r: r.reject { |q| q.start_with?("L:") }, opaque: opaque }
+  { w: w.keys.reject { |q| q.start_with?("L:") }, r: r.keys.reject { |q| q.start_with?("L:") }, opaque: opaque }
 end
 
 def hp_same?(a, b)
@@ -3351,7 +3376,7 @@ end
 
 # The loop's writes (normalised to the caller's roots), its defined registers, and whether it has an opaque operation.
 def hp_loop_info(loop, st, defs, summ)
-  w = []
+  w = {}
   dset = {}
   opaque = false
   all_forms(loop).each do |x|
@@ -3362,7 +3387,7 @@ def hp_loop_info(loop, st, defs, summ)
     if HP_OPAQUE_HEADS.include?(h)
       opaque = true
     elsif h == "store"
-      w |= hp_roots(x[2], st)
+      hp_roots(x[2], st).each { |q| w[q] = true }
     elsif h == "call"
       callee = x[2]
       if callee.is_a?(String) && callee.start_with?("&\"") && defs.key?(unq(callee))
@@ -3370,14 +3395,14 @@ def hp_loop_info(loop, st, defs, summ)
         if s[:opaque]
           opaque = true
         else
-          w |= hp_map(s[:w], hp_args(x), st)
+          hp_map(s[:w], hp_args(x), st).each { |q| w[q] = true }
         end
       else
         opaque = true
       end
     end
   end
-  { w: hp_norm(w), defs: dset, opaque: opaque, flags: [] }
+  { w: hp_norm(w.keys), defs: dset, opaque: opaque, flags: [] }
 end
 
 def hp_invariant?(a, defs)
