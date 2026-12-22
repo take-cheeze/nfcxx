@@ -25201,6 +25201,20 @@ void mrbbc_kernel_array(MV *dst, MV *argv, long argc) {
   rc_fput(dst, out);
 }
 
+/* Kernel#Hash(value): nil and an empty Array are {}, a Hash is itself; an object of the program with to_hash would convert
+ * itself (not lowered), any other value is CRuby's TypeError. */
+void mrbbc_kernel_hash(MV *dst, MV *argv, long argc) {
+  const MV *v = &argv[1];
+  char msg[160];
+  (void)argc;
+  if (tag_of(v) == MRBBC_HASH) { rc_fput(dst, *v); return; }
+  if (tag_of(v) == MRBBC_NIL || (tag_of(v) == MRBBC_ARY && ary_of(v)->len == 0)) { mrbbc_hash_new(dst, 0); return; }
+  if (tag_of(v) == MRBBC_OBJ && user_method(v, "to_hash", 0) >= 0)
+    mrbbc_raise("NotImplementedError", "Hash() of an object with to_hash is not lowered yet");
+  snprintf(msg, sizeof msg, "can't convert %s into Hash", class_name(v));
+  mrbbc_raise("TypeError", msg);
+}
+
 /* Kernel#Float(value) (CRuby's rb_f_float): a Float itself, an Integer converted, a String read strictly (CRuby's
  * ArgumentError otherwise), nil and the other kinds CRuby's TypeError; exc 0 (exception: false) gives nil for those. A String
  * with underscores, a hexadecimal one or NaN and Infinity spellings, a program object with to_f and the runtime's other

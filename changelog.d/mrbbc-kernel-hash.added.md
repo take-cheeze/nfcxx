@@ -1,0 +1,1 @@
+- mrbbc lowers `Kernel#Hash`.

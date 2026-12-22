@@ -1291,6 +1291,7 @@ void mrbbc_kernel_float(MV *dst, MV *argv, long argc);
 /* Kernel#Array(value): argv[0] is self, argv[1] the value. nil is [], an Array itself, a Hash its pairs, an Integer Range its
  * Integers, and any other value [value]; an object of the program with to_ary or to_a is not lowered. */
 void mrbbc_kernel_array(MV *dst, MV *argv, long argc);
+void mrbbc_kernel_hash(MV *dst, MV *argv, long argc);
 /* Kernel#sleep(seconds): argv[1] is the time, an Integer or a Float; the value is the whole seconds slept (mruby's) */
 void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc);
 void mrbbc_kernel_trap(MV *dst, MV *argv, long argc, const MV *blk);
