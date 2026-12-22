@@ -167,6 +167,10 @@ output is compared with CRuby (`tests/mrbbc/discourse/README.md` lists the cases
 | `mrbbc_discourse_batch8.rb` | `migration/base_dropper.rb`, `column_dropper.rb`, `table_dropper.rb` (their `<<~SQL` heredocs with `$rcr$` and interpolation, byte for byte, against a DB that records the SQL), `badge_posts_view_manager.rb`, `admin_dashboard/reports/layout_updater.rb`, `stylesheet/manager/scss_checker.rb` (against a recording relation chain), `validators/pop3_polling_enabled_setting_validator.rb` (`rescue *CONST`, `begin/rescue/else` memoized; the reference gets an empty `net/pop`) |
 | `mrbbc_discourse_batch9.rb` | `onebox/normalizer.rb` (a private `method_missing` and `respond_to_missing?`, `end_with?(*suffixes)`), `highlight_js.rb` (a `rescue Errno::ENOENT` in a `filter_map` block, a heredoc, a class-level cache; against a scratch directory of language files), `faker/discourse.rb` (with HTMLEntities, Sanitize, Onebox::Helpers, Faker::Base stand-ins; the reference gets an empty `faker.rb`) |
 | `mrbbc_discourse_batch10.rb` | `final_destination/connector.rb`, `topic_retriever.rb`, `json_api_kit/version_change/declarations.rb` (anonymous `**` forwarding, block passing), `json_api_kit/resource.rb` (a shared resource cache, `Class.new(KeyError)`; with Socket/Addrinfo, redis, embedding and declaration-class stand-ins and empty included modules) |
+| `mrbbc_discourse_batch11.rb` | `plugin/metadata.rb` and `auth/result.rb` (`attr_accessor(*FIELDS)` of a constant, two of the generated accessors overridden, `public_send` of a computed writer name, `retry`, `defined?(@ivar)`; with JSON.load_file, ActiveSupport methods, user, group and name-suggester stand-ins) |
+| `mrbbc_discourse_batch12.rb` | `discourse_connect_base.rb` (`attr_accessor(*ACCESSORS)`, `public_send` of computed names, signed payloads, heredoc errors), `has_errors.rb` with `post_action_result.rb` (`raise Rollback.new, message`), `rake_helpers.rb` (format strings, `ENV`); with Base64, CGI, Rack query, HMAC, errors and Rails.env stand-ins |
+| `mrbbc_discourse_batch13.rb` | `validators/emoji_picker_pinned_groups`, `integer_setting`, `stripped_length`, `censored_words` validators, `distributed_memoizer.rb`, `embed_mode_handler.rb`, `rate_limiter/limit_exceeded.rb`, `request_tracker/rate_limiters/base.rb` (with I18n, Emoji, ActiveModel::EachValidator, WordWatcher, redis, DistributedMutex and Request stand-ins) |
+| `mrbbc_discourse_batch14.rb` | `validators/unicode_username_allowlist` and `user_password` validators, `bot_user.rb`, `theme_resolver.rb`, `json_api_kit/path.rb` (`==`, `alias eql?`, `hash`, `protected`), `group_self_membership.rb`, `unread.rb`, `request_tracker/rate_limiters/health_check.rb` (after `base.rb`); with model, redis-like store and guardian stand-ins |
 
 The other tests (`mrbbc_discourse.rb`, `_email`, `_parts`, `_auth`, `_referrer`, `_site`, `_host`) extract single methods with
 Prism and replace their Rails dependencies with named fixtures. That is 163 whole files; most of them are among the 223 that lower cleanly.
@@ -288,11 +292,21 @@ Runtime and lowering gaps met while compiling whole files. Fixed ones are listed
   was not rescued by any clause: `host_class` made the new `Errno::X` class with `gc_alloc` and only then asked for `SystemCallError`
   (`builtin_cls` may allocate), so a collection freed the unregistered class. The superclass is looked up first now. Batch 9's
   `highlight` group (a `rescue Errno::ENOENT` in a block, run with stress GC) is the regression guard.
-- Open: `attr_accessor(*FIELDS)` with a constant Array of symbols (`plugin/metadata.rb`): the names are known only at run time, so a
-  call site of a builtin-named accessor (`metadata.name`) is already bound to the builtin and the runtime refuses the late definition
-  ("attr_accessor of 'name', a name the lowering calls as a builtin, is not lowered yet"). A fix would resolve a splatted constant of
-  literal symbols to attr names in the lowering (a new closed-world static rule: needs a test with the constant reassigned or built at
-  run time, which must stay on the dynamic path). Not done.
+- Fixed: `attr_accessor(*FIELDS)` (and `attr_reader`, `attr_writer`) of a constant assigned a literal Symbol or String Array
+  (`plugin/metadata.rb`, `auth/result.rb`). The accessors are still defined at run time from the Array the constant holds then
+  (`mrbbc_attr_dyn`); the lowering now counts the literal names as the program's (`hint_const_attr_names`), so a call of a
+  builtin-named one (`metadata.name`) looks a method up first. A constant mutated or reassigned so that a builtin name was not hinted
+  is refused at run time as before, never bound to the builtin (`tests/mrbbc/lower/attr_const_names.rb`,
+  `tests/mrbbc/lower/rterr/attr_const_mutated.rb`). Run-time names need `--sym-names`, as before.
+- Fixed: `Hash#eql?` compared by identity, so equal Hashes were distinct keys (`uniq`, `-`, `&`, `|`, lookups, `eql?`); `Auth::Result`
+  dedupes associated groups with `uniq` (`tests/mrbbc/lower/hash_eql_keys.rb`).
+- Fixed: `raise object, message` of an exception object (`raise ActiveRecord::Rollback.new, errors.join(...)`) was a TypeError; it
+  raises a copy of the object with the message (`Exception#exception`), and a class with its own `exception`, `to_s` or `message` stays
+  refused (`tests/mrbbc/lower/raise_object_message.rb`).
+- Note: reopening a core exception class (`class StandardError`) is refused ("reopening a core class StandardError is not lowered
+  yet"); the batch-12 fixture defines `blank?` on Object instead.
+- Note: reopening a constant assigned `Struct.new(...)` with `class Name` does not reach the same class (`def self.x` there is not
+  found on it); the batch-13 fixture writes a plain class. Not looked into.
 
 ## Build time of the dynamic-name paths
 

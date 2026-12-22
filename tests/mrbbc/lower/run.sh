@@ -42,7 +42,7 @@
 # program the pinned mruby build cannot run: that build has no send, public_send or instance_variable_get (mruby-metaprog
 # is not in its gem set). Each .want is the pinned run of the same file with send and public_send rewritten to __send__ (the
 # same result for a public method; send_splat, the splat forms, too), checked by hand where the rewrite does not apply. Two more kinds: a program whose
-# value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, key_error_class, exception_unraised_backtrace, array_min_by_count, splat_set, regexp_u_flag, ary_splice, format_more,
+# value the runtime takes from CRuby where mruby differs or lacks the method (int_invert_big, hash_eql_keys, attr_const_names, key_error_class, exception_unraised_backtrace, array_min_by_count, splat_set, regexp_u_flag, ary_splice, format_more,
 # float_to_s, module_function_mode, def_table_runs, def_rom_chain, builtins_qbe, sym_block_more, struct_inspect, pack_hex, respond_b, allocate_class, global_variables_defined, setmcnst_colon3, respond_object_methods, object_inspect_default, remove_const_value, visibility_method_defined, cmp_float_array, range_string, range_generic, module_eval_any_receiver, math_fns, math_two_args, regexp_match_at, sort_by_arrays,
 # bool_ops_struct_keys, regex_block_forms, ary_fill, int_bitref, complex_ops, complex_palette, int_shift_floor, obj_opsend
 # (its `1 + n` with an object whose coerce returns an N: CRuby's N, where the pinned mruby raises TypeError): CRuby's value;
@@ -305,7 +305,7 @@ build() {
   local flags=$LOWER_FLAGS
   [ -f "${rb%.rb}.flags" ] && flags="$flags $(cat "${rb%.rb}.flags")"
   # a moving collector (MRBBC_GC_MMTK) keeps no global that holds an object: the constant slots and closed constants are left out
-  case "$RT_CFLAGS" in *MRBBC_GC_MMTK=1*) flags="$(printf '%s\n' "$flags" | sed -E 's/--(static-const|closed-consts)( |$)//g; s/--(static-const-only|closed-native|closed-host)=[^ ]*//g') --no-closed-consts" ;; esac
+  case "$RT_CFLAGS" in *MRBBC_GC_MMTK=1*) flags="$(printf '%s\n' "$flags" | sed -E 's/--(static-const|closed-consts)( |$)//g; s/--(static-const-only|closed-native|closed-host)=[^ ]*//g') --no-closed-consts --no-static-const" ;; esac
   # shellcheck disable=SC2086
   "$work/lower" --value="$VALUE" --pointer="$POINTER" $flags "$work/$base.rite" > "$work/$base.ir" 2> "$work/$base.err" \
     || { echo "lowering: $(cat "$work/$base.err")"; return 1; }
@@ -806,6 +806,12 @@ if mrbc -o "$work/entry.rite" "$dir/embed/entry_points.rb" > /dev/null 2>&1 &&
   "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --prune-uncalled $RC_COUNTS \
     '--entry-point=Game#frame/0' '--entry-point=Game#change_frame' "$work/entry.rite" > "$work/entry.ir" 2> "$work/entry.err" &&
   grep -q '1 method bodies of 1 names left out' "$work/entry.err" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch $RC_COUNTS \
+    '--entry-point=Game#frame/0' '--entry-point=Game#change_frame' "$work/entry.rite" 2> "$work/entry-default.err" > /dev/null &&
+  grep -q '1 method bodies of 1 names left out' "$work/entry-default.err" &&
+  "$work/lower" --value="$VALUE" --pointer="$POINTER" --no-ic --shared-dispatch --no-prune-uncalled $RC_COUNTS \
+    '--entry-point=Game#frame/0' '--entry-point=Game#change_frame' "$work/entry.rite" 2> "$work/entry-keep.err" > /dev/null &&
+  ! grep -q 'left out' "$work/entry-keep.err" &&
   awk '/^\(function / { entry = ($2 == "\"mrbbc_entry_Game_frame\"") }
        entry && /call int &"mrbbc_find_any"/ { lookup = 1 }
        entry && /call void &"mrb_m[0-9]+"/ { direct = 1 }

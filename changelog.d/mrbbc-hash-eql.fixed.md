@@ -1,0 +1,1 @@
+- mrbbc runtime: `Hash#eql?` compares content, so equal Hashes are one key (`uniq`, `-`, `&`, `|`, lookups); it compared identity.

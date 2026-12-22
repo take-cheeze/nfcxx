@@ -64,7 +64,7 @@ program() {
 lowered() {
   local rb=$1 v=$2 out=$3
   shift 3
-  "$MRBC" -o "$out.rite" "$rb" > /dev/null 2>&1 && "$work/lower" --value="$v" --no-closed-consts "$@" "$out.rite" > "$out"
+  "$MRBC" -o "$out.rite" "$rb" > /dev/null 2>&1 && "$work/lower" --value="$v" --no-closed-consts --no-static-const "$@" "$out.rite" > "$out"
 }
 
 # --- app.rb: the image from nfcast-rb at the entry

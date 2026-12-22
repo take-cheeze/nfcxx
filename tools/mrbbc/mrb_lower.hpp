@@ -144,9 +144,11 @@ struct LowerOptions {
   bool no_enter_inline = false;    // ENTER_INLINE off: every method entry calls mrbbc_method_enter_bind
   bool no_send_ic_inline = false;  // SEND_IC_INLINE off: every send site calls mrbbc_find_ic
   bool no_def_rom = false;         // DEF_ROM off: a def table's run is made on the heap (mrbbc_def_table_slice)
-  // --static-const: a GETCONST of a constant the program defines at a site the lowering knows reads a slot that the site's
-  // CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while the slot holds no value; word layouts only
-  bool static_const = false;
+  // Constant slots (on by default; --no-static-const turns them off): a GETCONST of a constant the program defines at a site
+  // the lowering knows reads a slot that the site's CLASS, MODULE or SETCONST writes (mrbbc_getconst_ds), the lookup only while
+  // the slot holds no value; word layouts only, not with --strip-symtab. The slots are no GC roots: a moving collector
+  // (MRBBC_GC_MMTK) needs --no-static-const.
+  bool static_const = true;
   // Closed constants (on by default; --no-closed-consts turns it off): the closed world's constants are resolved when
   // lowering (an Integer, nil, true or false constant is inlined, a class or a value is one global its definition writes),
   // with no lookup, no check and no cache; word layouts only. Off automatically when the program mutates or hooks constants.

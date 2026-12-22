@@ -773,3 +773,30 @@ GC-stress bug in `host_class` (a host error was not rescued).
 `json_api_kit/version_change/declarations.rb` and `json_api_kit/resource.rb` whole (four groups, 24 checks) against CRuby.
 `batch10_fixtures.rb` supplies Socket and Addrinfo.ip, a redis, the embedding lookups, the declaration classes the version change
 builds, and the Resource's (empty) included modules and Edition.
+
+## Batch 11
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch11.rb` compiles `plugin/metadata.rb` and `auth/result.rb` whole (six groups, 36
+checks) against CRuby. Both define their accessors with a splatted constant. `batch11_fixtures.rb` supplies JSON.load_file,
+ActiveSupport's `truncate`, `ends_with?`, `in?` and `with_indifferent_access`, and the user, group, associated-group and
+name-suggester classes. `Auth::Result` found that equal Hashes were distinct keys.
+
+## Batch 12
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch12.rb` compiles `discourse_connect_base.rb`, `has_errors.rb`, `post_action_result.rb`
+and `rake_helpers.rb` whole (six groups, 36 checks) against CRuby. `batch12_fixtures.rb` supplies durations, Rack's query codec,
+Base64, CGI, an HMAC stand-in, ActiveModel::Errors and Rails.env. It found that `raise object, message` was a TypeError.
+
+## Batch 13
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch13.rb` compiles four validators (emoji picker pinned groups, integer setting,
+stripped length, censored words), `distributed_memoizer.rb`, `embed_mode_handler.rb`, `rate_limiter/limit_exceeded.rb` and
+`request_tracker/rate_limiters/base.rb` whole (eight groups, 48 checks) against CRuby, with the stand-ins of `batch13_fixtures.rb`.
+The four validators are left out of `mrbbc_discourse_validators.rb`'s count.
+
+## Batch 14
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_batch14.rb` compiles two validators (unicode username allowlist, user password),
+`bot_user.rb`, `theme_resolver.rb`, `json_api_kit/path.rb`, `group_self_membership.rb`, `unread.rb` and
+`request_tracker/rate_limiters/health_check.rb` whole (eight groups, 48 checks) against CRuby, with the stand-ins of
+`batch14_fixtures.rb`. The two validators are left out of `mrbbc_discourse_validators.rb`'s count.

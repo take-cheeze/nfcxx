@@ -7968,6 +7968,21 @@ void mrbbc_raise_call(const MV *first, long n, const MV *second) {
     mrbbc_getiv(&message, first, "mesg");
     raise_new(obj_of(first)->cls->name, tag_of(&message) == MRBBC_STR ? str_of(&message)->p : "", first);
   }
+  /* raise object, message: object.exception(message), a clone of the object carrying the message (the object keeps its own) */
+  if (tag_of(first) == MRBBC_OBJ && n == 2 && exception_class(obj_of(first)->cls)) {
+    MClass *c = obj_of(first)->cls;
+    MV r[2];
+    MrbbcGCFrame frame;
+    if (find_chain(c, "exception", NULL, &buf) != NULL || find_chain(c, "to_s", NULL, &buf) != NULL ||
+        find_chain(c, "message", NULL, &buf) != NULL)
+      mrbbc_raise("NotImplementedError", "custom exception construction/formatting is not lowered yet");
+    if (tag_of(second) != MRBBC_STR) mrbbc_raise("NotImplementedError", "non-String exception messages are not lowered yet");
+    mrbbc_gc_enter(&frame, r, 2);
+    rc_fput(&r[0], *second);
+    mrbbc_send0(&r[1], first, MRBBC_M_CLONE);
+    mrbbc_setiv(&r[1], "mesg", &r[0]);
+    raise_new(c->name, str_of(&r[0])->p, &r[1]);
+  }
   if (tag_of(first) != MRBBC_CLS || cls_of(first)->is_module)
     mrbbc_raise("TypeError", "exception class/object expected");
   if (exception_class(cls_of(first))) {
@@ -9662,6 +9677,21 @@ static int key_eql(const MV *x, const MV *y) {
     case MRBBC_BIG: return big_cmp_mv(x, y) == 0;
     case MRBBC_STR: return str_of(x)->len == str_of(y)->len && memcmp(str_of(x)->p, str_of(y)->p, (size_t)str_of(y)->len) == 0;
     case MRBBC_NIL: case MRBBC_TRUE: case MRBBC_FALSE: return 1;
+    case MRBBC_HASH: {
+      /* Hash#eql?: the same keys (in any order), each value eql? to the other's ({a: 1} and {a: 1.0} differ) */
+      const MHash *a = hash_of(x), *b = hash_of(y);
+      int pushed, eq = 1;
+      if (a == b) return 1;
+      if (a->len != b->len || a->fl.ident != b->fl.ident) return 0;
+      if (eq_seen(a, b, 1)) return 1;
+      pushed = eq_push(a, b, 1);
+      for (i = 0; eq && i < a->len && i < b->len; i++) {
+        long k = hash_index(b, &a->keys[i]);
+        eq = k >= 0 && key_eql(&a->vals[i], &b->vals[k]);
+      }
+      if (pushed) eq_depth--;
+      return eq;
+    }
     case MRBBC_RANGE: return value_eq(x, y);
     case MRBBC_TIME: return time_key_cmp(x, y) == 0; /* Time#eql?: the same instant */
     case MRBBC_CPX: /* Complex#eql?: the parts eql? */
@@ -9878,6 +9908,7 @@ static long hash_index_linear(const MHash *h, const MV *key) {
       case MRBBC_OBJ:
       case MRBBC_CPX:
       case MRBBC_TIME:
+      case MRBBC_HASH:
         if (key_eql(x, key)) return k;
         break;
       case MRBBC_BLK:

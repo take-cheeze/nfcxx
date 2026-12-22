@@ -26,9 +26,12 @@ raise 'Discourse fixture pin is stale' unless manifest.fetch('pin') == File.read
 
 # (email_address_validator.rb is compiled by mrbbc_discourse_rt.rb, with its Mail stand-in, and objects_setting_validator.rb by
 # mrbbc_discourse_misc.rb, with its schema-validator and JSON stand-ins, and pop3_polling_enabled_setting_validator.rb by
-# mrbbc_discourse_batch8.rb)
+# mrbbc_discourse_batch8.rb, and the validators of mrbbc_discourse_batch13.rb and batch14.rb there)
 OTHER_TESTS = %w[validators/email_address_validator.rb validators/objects_setting_validator.rb
-                 validators/pop3_polling_enabled_setting_validator.rb].freeze
+                 validators/pop3_polling_enabled_setting_validator.rb
+                 validators/emoji_picker_pinned_groups_validator.rb validators/integer_setting_validator.rb
+                 validators/stripped_length_validator.rb validators/censored_words_validator.rb
+                 validators/unicode_username_allowlist_validator.rb validators/user_password_validator.rb].freeze
 names = manifest.fetch('files').keys.grep(%r{\Avalidators/}).reject { |n| OTHER_TESTS.include?(n) }.sort
 raise "expected 30 validators, the manifest has #{names.size}" unless names.size == 30
 

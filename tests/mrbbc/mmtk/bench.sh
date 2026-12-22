@@ -61,7 +61,7 @@ status=0
 for n in "${names[@]}"; do
   rb=$dir/$n.rb
   "${mrbc_cmd[@]}" "$MRBC" -o "$work/$n.rite" "$rb" > /dev/null 2>&1 || { echo "$n: mrbc refused it"; status=1; continue; }
-  "$work/lower" --value=8 --pointer=8 "$work/$n.rite" > "$work/$n.ir" 2> "$work/$n.err" || { echo "$n: lowering: $(cat "$work/$n.err")"; status=1; continue; }
+  "$work/lower" --value=8 --pointer=8 --no-closed-consts --no-static-const "$work/$n.rite" > "$work/$n.ir" 2> "$work/$n.err" || { echo "$n: lowering: $(cat "$work/$n.err")"; status=1; continue; }
   qbe_emit "$work/$n.ir" > "$work/$n.ssa" 2> "$work/$n.err" && "$QBE" "$work/$n.ssa" > "$work/$n.s" 2> "$work/$n.err" ||
     { echo "$n: emit: $(cat "$work/$n.err")"; status=1; continue; }
   cc -o "$work/$n-own" "$work/$n.s" "$work/mrbrt-own.o" "$work/driver-own.o" "$onig_lib" -lm || { status=1; continue; }

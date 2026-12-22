@@ -132,6 +132,8 @@ module Bc2cppBackend
     if rt_cflags.include?('MRBBC_RC_DEFERRED=1') then lower_args << '--rc-heap-counts'
     elsif rt_cflags.match?(/MRBBC_RC_VERIFY|MRBBC_RC=1/) then lower_args << '--rc-counts'
     end
+    # a moving collector keeps no global that holds an object: no constant slots, no closed constants
+    lower_args.push('--no-static-const', '--no-closed-consts') if rt_cflags.include?('MRBBC_GC_MMTK=1')
     # a runtime with source positions (RT_CFLAGS=-DMRBBC_SOURCE_POSITIONS=1) needs the lowering's: each frame keeps the file and
     # line of its last call and its method's name, for the backtrace of an uncaught error (docs/notes/mrbbc-pathb.md)
     lower_args << '--source-positions' if rt_cflags.match?(/MRBBC_SOURCE_POSITIONS=1/)
