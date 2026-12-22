@@ -13342,6 +13342,42 @@ bool iter_block_creator_ok(const Shared &sh, const mrb::Irep &irep) {
   return sh.depth.count(&irep) != 0;
 }
 
+// Whether any program body could override `name` on Array, Hash, Range or Integer (so iter_inline must not bypass dispatch).
+bool iter_core_overridden(const Shared &sh, const std::string &name) {
+  if (sh.native_names.count(name) != 0) {
+    if (sh.native_owners.empty()) return true;
+    for (const char *core : {"Array", "Hash", "Range", "Integer", "Numeric", "Object", "BasicObject", "Kernel",
+                             "Comparable", "Enumerable"}) {
+      if (sh.native_owners.count(core) != 0) return true;
+    }
+  }
+  if (sh.defined.count(name) == 0) return false;
+  if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_names || sh.top.count(name) != 0 ||
+      g_binding.foreign_singletons.count(name) != 0 || sh.direct_no_bind.count(name) != 0)
+    return true;
+  for (const auto &al : sh.aliases) {
+    if (al.first == name || al.second == name) return true;
+  }
+  const auto named = sh.methods_named.find(name);
+  if (named == sh.methods_named.end()) return true;
+  for (const int m : named->second) {
+    if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return true;
+    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
+    if (body == nullptr) return true;
+    if (sh.singleton_bodies.count(body) != 0) continue;
+    const auto mc = sh.method_class.find(body);
+    if (mc == sh.method_class.end() || sh.hash_subclass_bodies.count(mc->second) != 0) return true;
+    const auto lx = sh.lexical.find(mc->second);
+    if (lx == sh.lexical.end() || lx->second.empty()) return true;
+    const std::string &scope = lx->second;
+    if (scope == "Array" || scope == "Hash" || scope == "Range" || scope == "Integer" || scope == "Numeric" ||
+        scope == "Object" || scope == "BasicObject" || scope == "Kernel" || scope == "Comparable" ||
+        scope == "Enumerable")
+      return true;
+  }
+  return false;
+}
+
 std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::Irep &irep, const std::vector<mrb::Insn> &insns,
                                                   Kind kind);
 
@@ -13415,7 +13451,7 @@ std::map<std::size_t, IterSite> iter_inline_sites(const Shared &sh, const mrb::I
     const std::string &name = sym_at(irep, in.args[1], in.pc);
     const int ik = iter_kind_of(name, n);
     if (ik < 0 || prev.args[0] != block_reg(a, n, 0) || prev.args[0] < irep.nlocals) continue;
-    if (sh.defined.count(name) != 0 || sh.native_names.count(name) != 0) continue;
+    if (iter_core_overridden(sh, name)) continue;
     if (landing.count(in.pc) != 0 || enum_sites.count(in.pc) != 0) continue;
     // each_with_index of a blockless map, each, select ... is that call's with_index (mrbbc_with_index, lower_irep's fusion)
     if (ik == kItEachWithIndex) {
