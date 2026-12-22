@@ -444,10 +444,8 @@ functions of the sljit bench (360 KB; `tests/qbe-mir/sljit/bench.c`, eager). Ins
 | of which QBE's parser | 137M | 26M | 162M | 28M |
 | translate, time | 32 ms | 18 ms | 20 ms | 9.5 ms |
 
-The pinned `3rd/qbe` (`010391d9`) does not have the parser changes below: it reads with `fgetc` and clears the tables
-again, so the "after" columns hold only with that branch merged.
-
-The parser (the fork's branch `qbemir-parse-speed` of `3rd/qbe`; QBE's output is unchanged, see
+The parser (written on the fork's branch `qbemir-parse-speed`; the pin was without it for a while, and has it again since
+`114af96`; QBE's output is unchanged, see
 `docs/notes/pathb-qbe-parser-performance.md`):
 - **Table clears.** The temps' and blocks' hash tables (64 KB each) were cleared after every function: 128 KB of
   `memset` per function, whatever its size, 32% of the whole translation. Entries now carry the function's generation,
