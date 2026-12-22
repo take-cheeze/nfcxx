@@ -9390,6 +9390,7 @@ bool may_inherit(const Shared &sh, const std::string &start, const std::string &
 std::string body_cref(const Shared &sh, const mrb::Irep *body);
 
 int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, const std::string &name) {
+  if (g_chain_unknown_global || g_subclass_unknown || g_reopened.count(caller_scope) != 0) return -1;
   if (kCoreSuper.count(caller_scope) != 0 || caller_scope == "Object" || caller_scope == "BasicObject" || caller_scope == "Kernel") return -1;
   if (sh.direct_disabled || sh.dm_id >= 0 || sh.dyn_reader >= 0 || sh.dyn_writer >= 0) return -1;
   if (sh.top.count(name) != 0 || sh.native_names.count(name) != 0 || sh.direct_no_bind.count(name) != 0) return -1;
@@ -9517,6 +9518,7 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
     }
     return -1;
   }
+  if (no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
   const int m = *ids.begin();
   if (m == sh.dm_id || !method_bindable(sh, m, -1)) return -1;
   const std::string home_raw = method_home_raw(sh, m);
