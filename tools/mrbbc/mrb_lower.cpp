@@ -8214,8 +8214,10 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
         const std::string full = scope.empty() ? name : scope + "::" + name;
         // `class A::B`: the base is a constant chain loaded into R[a] just before the CLASS (the name is not the one scope)
         bool chain = false;
-        for (std::size_t j = i; j-- > 0 && i - j <= 8;) {
-          if (insns[j].op == mrb::OP_GETMCNST && insns[j].args[0] == in.args[0]) chain = true;
+        for (std::size_t j = i; j-- > 0;) {
+          if (insns[j].args.empty() || insns[j].args[0] != in.args[0]) continue;
+          chain = insns[j].op == mrb::OP_GETMCNST || insns[j].op == mrb::OP_GETCONST;
+          break;
         }
         if (in.op == mrb::OP_CLASS) class_full.insert(full);
         else module_full.insert(full);
@@ -8234,6 +8236,28 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
             else if (w.op == mrb::OP_GETCONST) {
               sd.kind = 2;
               sd.name = sym_at(*irep, w.args[1], w.pc);
+            } else if (w.op == mrb::OP_GETMCNST) {
+              std::string path = sym_at(*irep, w.args[1], w.pc);
+              bool ok = false;
+              for (std::size_t q = j; q-- > 0 && j - q <= 8;) {
+                const mrb::Insn &u = insns[q];
+                if (u.op == mrb::OP_JMP || u.op == mrb::OP_JMPIF || u.op == mrb::OP_JMPNOT || u.op == mrb::OP_JMPNIL ||
+                    u.op == mrb::OP_JMPUW) break;
+                if (u.args.empty() || u.args[0] != sup) continue;
+                if (u.op == mrb::OP_GETMCNST) {
+                  path = sym_at(*irep, u.args[1], u.pc) + "::" + path;
+                  continue;
+                }
+                if (u.op == mrb::OP_GETCONST) {
+                  path = sym_at(*irep, u.args[1], u.pc) + "::" + path;
+                  ok = true;
+                }
+                break;
+              }
+              if (ok) {
+                sd.kind = 2;
+                sd.name = path;
+              }
             }
             break;
           }
@@ -8254,6 +8278,20 @@ void type_class_prepare(Shared &sh, const mrb::Irep &root) {
   // A superclass constant, looked up from the scope outward (the nearest program class of that name, else a core one).
   // "?" is refused: a name the program assigns, a module, or one the lookup cannot place.
   auto resolve = [&](const std::string &name, const std::string &scope) -> std::string {
+    if (const std::size_t sep = name.find("::"); sep != std::string::npos) {
+      const std::string head_name = name.substr(0, sep), tail = name.substr(sep + 2);
+      if (assigned.count(head_name) != 0) return "?";
+      std::string prefix = scope;
+      for (;;) {
+        const std::string head = prefix.empty() ? head_name : prefix + "::" + head_name;
+        const std::string cand = head + "::" + tail;
+        if (class_full.count(cand) != 0 && module_full.count(cand) == 0) return cand;
+        if (prefix.empty()) return "?";
+        const std::size_t p = prefix.rfind(':');
+        prefix = p == std::string::npos ? std::string() : prefix.substr(0, p);
+        while (!prefix.empty() && prefix.back() == ':') prefix.pop_back();
+      }
+    }
     if (assigned.count(name) != 0) return "?";
     std::string prefix = scope;
     for (;;) {
@@ -9009,6 +9047,8 @@ int chain_method_on(const Shared &sh, const std::string &scope, const std::strin
 // The method an explicit receiver's send binds to with no lookup (recv_direct_prepare): unique_method_on, for a name that is
 // not one Ruby calls implicitly private, in a program with no visibility keyword (g_visibility_used), so every def is public
 // and the explicit call finds it as the lookup would.
+bool is_foreign_singleton(const std::string &name);
+
 // When every class in the program is in g_class_chain (!g_subclass_unknown && !g_chain_unknown_global) and scope's
 // subclasses are all known, return the method m if scope and every subclass of scope resolve name to the exact same m.
 int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const std::string &name, long n) {
@@ -9017,6 +9057,11 @@ int subclass_uniform_method_on(const Shared &sh, const std::string &scope, const
   const auto named = sh.methods_named.find(name);
   if (named == sh.methods_named.end()) return -1;
   for (const int m2 : named->second) {
+    if (m2 >= 0 && static_cast<std::size_t>(m2) < sh.methods.size()) {
+      const mrb::Irep *body2 = sh.methods[static_cast<std::size_t>(m2)];
+      if (body2 != nullptr && sh.singleton_bodies.count(body2) != 0 && !is_foreign_singleton(name))
+        continue;
+    }
     if (!method_bindable(sh, m2, -1)) return -1;
   }
   const int m = chain_method_on(sh, scope, name, n);
@@ -9351,22 +9396,12 @@ int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, co
   for (const auto &al : sh.aliases) {
     if (al.first == name || al.second == name) return -1;
   }
-  for (const auto &acc : sh.accessors) {
-    std::string base = acc.second.first;
-    if (!base.empty() && base[0] == '@') base.erase(0, 1);
-    if (acc.second.second ? base + "=" == name : base == name) return -1;
-  }
   std::vector<std::string> chain;
   if (!class_chain(sh, caller_scope, chain)) return -1;
   const auto named = sh.methods_named.find(name);
   if (named == sh.methods_named.end()) return -1;
   auto home_of = [&](int m) {
-    if (m < 0 || static_cast<std::size_t>(m) >= sh.methods.size()) return std::string();
-    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(m)];
-    if (body == nullptr) return std::string();
-    const auto home = sh.lexical.find(body);
-    if (home == sh.lexical.end()) return std::string();
-    std::string where = home->second;
+    std::string where = method_home_raw(sh, m);
     for (char &ch : where) {
       if (ch == '|') ch = ':';
     }
@@ -9381,8 +9416,7 @@ int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, co
       found = m;
     }
     if (found == -2) continue;
-    const mrb::Irep *body = sh.methods[static_cast<std::size_t>(found)];
-    if (sh.accessors.count(found) != 0 || sh.pruned.count(body) != 0 || sh.instance_defs.count(body) == 0) return -1;
+    if (!method_bindable(sh, found, -1)) return -1;
     win_m = found;
     break;
   }
@@ -9390,8 +9424,17 @@ int self_uniform_method_on(const Shared &sh, const std::string &caller_scope, co
   for (const int m2 : named->second) {
     if (m2 == win_m) continue;
     if (m2 < 0 || static_cast<std::size_t>(m2) >= sh.methods.size()) return -1;
-    const mrb::Irep *body2 = sh.methods[static_cast<std::size_t>(m2)];
-    if (body2 == nullptr || sh.instance_defs.count(body2) == 0) return -1;
+    if (sh.accessors.count(m2) != 0) {
+      if (sh.acc_owners.count(m2) == 0) return -1;
+    } else {
+      const mrb::Irep *body2 = sh.methods[static_cast<std::size_t>(m2)];
+      if (body2 == nullptr) return -1;
+      if (sh.singleton_bodies.count(body2) != 0) {
+        if (is_foreign_singleton(name)) return -1;
+        continue;
+      }
+      if (sh.instance_defs.count(body2) == 0) return -1;
+    }
     const std::string home2 = home_of(m2);
     if (home2.empty() || home2 == "?") return -1;
     if (std::find(chain.begin(), chain.end(), home2) != chain.end()) continue;
@@ -9419,7 +9462,17 @@ int direct_target_under(const Shared &sh, const Ctx &c, const std::string &name,
   if (sh.native_names.count(name) != 0 || no_bind.count(name) != 0) return -1;
   const auto caller = sh.lexical.find(&c.irep);
   if (caller == sh.lexical.end() || caller->second.empty()) return -1;
-  if (no_subclass.count(last_name_segment(caller->second)) != 0) return -1;
+  std::string caller_norm = caller->second;
+  for (char &ch : caller_norm) {
+    if (ch == '|') ch = ':';
+  }
+  if (kCoreSuper.count(caller_norm) != 0 || caller_norm == "Object" || caller_norm == "BasicObject" ||
+      caller_norm == "Kernel")
+    return -1;
+  for (const mrb::Irep *mb : sh.module_bodies) {
+    if (body_cref(sh, mb) == caller_norm) return -1;
+  }
+  (void)no_subclass;
   // the numbers emit_method_branches tests for the name
   std::set<int> ids;
   const auto named = sh.methods_named.find(name);
@@ -9892,6 +9945,7 @@ struct SendBinding {
   std::set<const mrb::Irep *> guarded;       // with LowerOptions::recv_guards_in, the bodies and blocks that may guard
 };
 SendBinding g_binding;
+bool is_foreign_singleton(const std::string &name) { return g_binding.foreign_singletons.count(name) != 0; }
 bool g_recv_guards = true;  // LowerOptions::recv_guards
 bool g_recv_guards_all = true;  // no LowerOptions::recv_guards_in
 
