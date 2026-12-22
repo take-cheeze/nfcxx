@@ -2,7 +2,8 @@
 # Build qbemir (tools/qbe-mir; docs/notes/qbe-mir.md): QBE IL compiled to machine code in memory by MIR, in process.
 #   build/qbe-mir/libqbemir.a   the library (qbemir.h): QBE's parser, the translator, MIR and c2mir
 #   build/qbe-mir/libqbemir.so  the same, exporting only qbemir_* (lib/eval dlopens it: NFCEVAL_JIT=qbemir)
-#   build/qbe-mir/libqbe-as.so  tools/qbe-as, which qbemir loads for a unit's inline asm (x86-64; else and without it: cc)
+#   build/qbe-mir/libqbe-as.so  tools/qbe-as, which qbemir loads for a unit's inline asm (x86-64 and
+#                               aarch64; else and without it: cc)
 #   build/qbe-mir/qbemir-run    runs IL (and C drivers through c2mir) in its own process
 # MIR is the submodule 3rd/mir: the fork take-cheeze/mir, where each change to MIR is a branch on upstream
 # (vnmakarov/mir):
@@ -60,11 +61,14 @@ build=$(cat "$t/qbemir.c" "$t/qbemir-cache.c" "$t/qbemir-elf.c" "$t/qbesljit.c" 
   "$mir"/mir.c "$mir"/mir.h "$mir"/mir-gen.c "$mir"/mir-gen.h "$mir"/mir-gen-$arch.c "$mir"/mir-$arch.c | sha1sum | cut -c1-16)
 "$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE -DQBEMIR_BUILD="\"$build\"" -Wall -Wno-unused-parameter -I"$out/o" -I"$q" -I"$mir" -I"$mir/c2mir" \
   -c "$t/qbemir.c" -o "$out/o/qbemir.o" & pids+=($!)
-# x86-64's inline asm is assembled in process by tools/qbe-as, a shared object of its own that qbemir loads when it needs it
+# x86-64's and aarch64's inline asm is assembled in process by tools/qbe-as, a shared object of its own that qbemir loads when
+# it needs it (for another machine than this one, made with that machine's C++ compiler)
 asflags=()
-if [ "$arch" = x86_64 ]; then
+if [ "$arch" = x86_64 ] || [ "$arch" = aarch64 ]; then
   asflags=(-DQBEMIR_AS_LIB="\"$out/libqbe-as.so\"")
-  (ruby "$root/scripts/qbe-as.rb" --lib --quiet && cp "$root/build/qbe-as/libqbe-as.so" "$out/libqbe-as.so") \
+  (if [ "$arch" = "$(uname -m)" ]; then
+     ruby "$root/scripts/qbe-as.rb" --lib --quiet && cp "$root/build/qbe-as/libqbe-as.so" "$out/libqbe-as.so"
+   else CXX=${CXX:-$arch-linux-gnu-g++} ruby "$root/scripts/qbe-as.rb" --lib --quiet --out="$out"; fi) \
     || echo "setup-qbe-mir: no libqbe-as.so: inline asm goes to cc" >&2 & pids+=($!)
 fi
 "$cc" -O2 -fPIC -g -std=gnu11 -D_GNU_SOURCE "${asflags[@]}" -Wall -c "$t/qbemir-elf.c" -o "$out/o/qbemir-elf.o" & pids+=($!)

@@ -4,14 +4,19 @@
 # Assembles each FILE.s with qbe-as and with GNU as and compares the two objects: every section's header, bytes and
 # relocations, the groups and the symbols. Section, symbol and relocation order are not compared, and strings a debug
 # section refers to are compared by their text (the producer's differs).
-# Usage: scripts/qbe-as-check.rb [-v] [--allow-refused] [--as-opt=OPT] FILE.s...   (AS, QBE_AS_BIN)
+# Usage: scripts/qbe-as-check.rb [-v] [--arch=x86_64|arm64] [--allow-refused] [--as-opt=OPT] FILE.s...   (AS, QBE_AS_BIN)
 #   A file qbe-as refuses (status 3) that GNU as takes is a failure, unless --allow-refused.
 require "tmpdir"
 require "open3"
 require "etc"
 
 ROOT = File.expand_path("..", __dir__)
-GAS = ENV["AS"].to_s.empty? ? "as" : ENV["AS"]
+ARCH = ARGV.grep(/\A--arch=/).last.to_s.delete_prefix("--arch=").then { |a| a.empty? ? "x86_64" : a }
+ARGV.reject! { |a| a.start_with?("--arch=") }
+abort "qbe-as-check: --arch is x86_64 or arm64" unless %w[x86_64 arm64].include?(ARCH)
+cross = ARCH == "arm64" && RbConfig::CONFIG["host_cpu"] !~ /aarch64|arm64/ ? "aarch64-linux-gnu-as" : "as"
+GAS = ENV["AS"].to_s.empty? ? cross : ENV["AS"]
+GAS_OPTS = ARCH == "x86_64" ? ["--64"] : []
 OURS = ENV["QBE_AS_BIN"].to_s.empty? ? File.join(ROOT, "build/qbe-as/qbe-as") : ENV["QBE_AS_BIN"]
 
 def read_obj(path)
@@ -103,7 +108,7 @@ verbose = !ARGV.delete("-v").nil?
 allow = !ARGV.delete("--allow-refused").nil?
 opts, files = ARGV.partition { |a| a.start_with?("--as-opt=") }
 opts = opts.map { |a| a.delete_prefix("--as-opt=") }
-abort "usage: qbe-as-check.rb [-v] [--allow-refused] [--as-opt=OPT] FILE.s..." if files.empty?
+abort "usage: qbe-as-check.rb [-v] [--arch=x86_64|arm64] [--allow-refused] [--as-opt=OPT] FILE.s..." if files.empty?
 abort "qbe-as-check: no #{OURS} (scripts/qbe-as.rb builds it)" unless File.executable?(OURS)
 Dir.mktmpdir("qbe-as-check") do |tmp|
   queue = Queue.new
@@ -112,8 +117,8 @@ Dir.mktmpdir("qbe-as-check") do |tmp|
   check = lambda do |src, i|
     g = File.join(tmp, "#{i}.gas.o")
     o = File.join(tmp, "#{i}.ours.o")
-    ge, gs = Open3.capture2e(GAS, "--64", *opts, "-o", g, src)
-    oe, os = Open3.capture2e(OURS, "--64", *opts, "-o", o, src)
+    ge, gs = Open3.capture2e(GAS, *GAS_OPTS, *opts, "-o", g, src)
+    oe, os = Open3.capture2e(OURS, "--arch=#{ARCH}", *opts, "-o", o, src)
     next [:error, "status #{os.exitstatus || "signal #{os.termsig}"}: #{oe.lines.first}"] unless os.success? || os.exitstatus == 3
     next os.success? ? [:laxer, ge.lines.grep(/Error/).first] : [:both, nil] unless gs.success?
     next [:refused, oe.lines.first] unless os.success?

@@ -85,7 +85,7 @@ covers say so.
 | [uop-metis.md](notes/uop-metis.md) | Axelera Metis AIPU (Voyager SDK) op-support & partition estimator in Ruby (`scripts/uopgen/targets/metis.rb`): 31 opset-17 ops, static constraint checks, and AIPU/CPU partitioning from `graph_json` (`tests/uop/metis/run.sh`). |
 | [pathb-longdouble.md](notes/pathb-longdouble.md) | Path B `long double`: 16-byte objects, helper calls compiled by gcc, x87 thunks for the C calling convention; tests and named limits. |
 | [pathb-select-flags.md](notes/pathb-select-flags.md) | A select keeps its compare's flags (QBE fork `amd64/isel.c`, `3rd/qbe` at 65122ff): the branchy kernel 0.63 s to 0.48 s, checksums unchanged, the SSA-to-QBE regression passes. |
-| [pathb-qbe-as.md](notes/pathb-qbe-as.md) | `NFCXX_PATHB_AS=qbe-as`: the x86-64 assembler for QBE's output, `tools/qbe-as`, what it takes, how it is kept equal to GNU as, and the fallback. `tests/qbe-as/run.sh`. |
+| [pathb-qbe-as.md](notes/pathb-qbe-as.md) | `NFCXX_PATHB_AS=qbe-as`: the x86-64 and arm64 assembler for QBE's output, `tools/qbe-as`, what it takes, how it is kept equal to GNU as, and the fallback. `tests/qbe-as/run.sh`. |
 | [pathb-default.md](notes/pathb-default.md) | Path B as the default backend on x86-64 Linux: when it is chosen, what falls back to qbe, the per-program fallback, and how to go back (`NFCXX_BACKEND=qbe`). |
 | [pathb-stage1.md](notes/pathb-stage1.md) | Path B harness: a `cpfe` with our own back end that dumps EDG's lowered IL (historical; harness still used). |
 | [pathb-stage2.md](notes/pathb-stage2.md) | The mid-level IR: structured control flow, typed three-address form, explicit checks; spec and coverage. |

@@ -194,7 +194,14 @@ static void start_relax(Section &s) {
 
 // ---- the bytes of the variable parts ----
 
-static void nops(std::vector<uint8_t> &out, uint64_t n, bool after_data) {
+static void nops(Arch arch, std::vector<uint8_t> &out, uint64_t n, bool after_data) {
+	if (arch == Arch::ARM64) {
+		if (n % 4)
+			refuse("alignment after data in code");
+		for (; n; n -= 4)
+			out.insert(out.end(), {0x1f, 0x20, 0x03, 0xd5});
+		return;
+	}
 	static const uint8_t pattern[11][11] = {
 		{0x90},
 		{0x66, 0x90},
@@ -256,6 +263,8 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 		if (!v.add)
 			refuse("a negated symbol");
 	}
+	if (type >= A_FIRST && type <= A_LAST && (v.sub || !v.add))
+		refuse("a symbol is needed");
 	if (!v.add) {
 		if (pcrel || (type != R_64 && type != R_32 && type != R_32S && type != R_16 && type != R_8))
 			refuse("a constant where a symbol is needed");
@@ -267,7 +276,20 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 	Sym *t = v.add;
 	bool forced = t->weak || t->ifunc() || t->unique || !t->sec;
 	bool here = t->sec == &s && !forced;
+	bool arm64 = as.arch == Arch::ARM64;
 	switch (type) {
+	case A_CALL26: case A_JUMP26: case A_CONDBR19: case A_TSTBR14: case A_ADR21:
+		if (here && !t->global) {
+			if (!arm64_field(type, (int64_t)as.addr(t) + v.c - (int64_t)at, &s.out[at]))
+				refuse("branch out of range");
+			return;
+		}
+		break;
+	case A_TPREL_HI12: case A_TPREL_LO12: case A_TPREL_LO12_NC: case A_GOTTPREL_PAGE: case A_GOTTPREL_LO12:
+		if (t->sec && !(t->sec->flags & 0x400))
+			refuse("thread-local access to " + std::string(t->name));
+		t->tls = true;
+		break;
 	case R_BRANCH:
 	case R_CALL:
 		if (here && !(t->global && type == R_CALL)) {
@@ -296,9 +318,10 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 	default: break;
 	}
 	bool absolute = type == R_64 || type == R_32 || type == R_32S || type == R_16 || type == R_8;
+	bool field = type >= A_FIRST && type <= A_LAST && !t->tls;
 	bool relative = type == R_PC8 || type == R_PC16 || type == R_PC32 || type == R_PC64 || type == R_PLT32;
 	// a local symbol becomes its section and an offset, where gas does that
-	if ((absolute || relative) && !forced && !t->global && !t->section_sym && !(t->sec->flags & 0x400) &&
+	if ((absolute || relative || field) && !forced && !t->global && !t->section_sym && !(t->sec->flags & 0x400) &&
 	    !((t->sec->flags & 0x10) && (relative || v.c)) && !(t->sec != &s && !t->sec->group.empty() && !t->temp())) {
 		v.c += (int64_t)as.addr(t);
 		t = t->sec->sym;
@@ -306,7 +329,7 @@ static void apply(Asm &as, Section &s, uint64_t at, Value v, int size, uint8_t t
 			type = R_PC32;
 	}
 	t->in_reloc = true;
-	s.relocs.push_back({at, type, t, v.c});
+	s.relocs.push_back({at, arm64 ? arm64_reloc(type) : type, t, v.c});
 }
 
 static void convert(Asm &as, Section &s) {
@@ -327,7 +350,7 @@ static void convert(Asm &as, Section &s) {
 		switch (f.kind) {
 		case Frag::Align:
 			if (f.code)
-				nops(out, f.size, f.after_data);
+				nops(as.arch, out, f.size, f.after_data);
 			else
 				out.insert(out.end(), f.size, f.fill);
 			break;
@@ -389,6 +412,8 @@ void Asm::finish() {
 			if (!s.frags.empty())
 				again |= relax(*this, s);
 	}
+	if (arch == Arch::ARM64)
+		drop_mappings();
 	// the tables made from the code: their contents need no relaxation, as the addresses are known now
 	write_frames();
 	write_lines();
@@ -507,11 +532,14 @@ std::string Asm::write() {
 	// symbols: locals first
 	std::vector<ElfSym> locals(1), globals;
 	std::vector<Sym *> global_syms;
+	if (arch == Arch::ARM64) // gas keeps every section's symbol there
+		for (size_t i : group_section)
+			locals.push_back({0, 3, 0, (uint16_t)i, 0, 0});
 	for (std::string_view f : file_syms)
 		locals.push_back({str.add(f), 4, 0, 0xfff1, 0, 0});
 	for (Sym &s : syms) {
 		if (s.section_sym) {
-			if (s.in_reloc) {
+			if (s.in_reloc || arch == Arch::ARM64) {
 				s.index = (int)locals.size();
 				locals.push_back({0, 3, 0, (uint16_t)s.sec->index, 0, 0});
 			}
@@ -638,7 +666,7 @@ std::string Asm::write() {
 	if (gnu_osabi)
 		out[7] = 3;
 	le(1, 2);
-	le(62, 2); // EM_X86_64
+	le(arch == Arch::ARM64 ? 183 : 62, 2); // e_machine
 	le(1, 4);
 	le(0, 8);
 	le(0, 8);

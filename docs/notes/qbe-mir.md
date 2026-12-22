@@ -1121,7 +1121,7 @@ AArch64 Linux, LP64 with AAPCS64, tried under qemu-user (`qemu-aarch64`) with Ub
 - **Code cache:** ABS64, SELF64 and MOVW64 (`qarch_relsize`, `qarch_patchcall`: the four `movz`/`movk` immediates).
   The whole image loads as on x86-64, sljit's and tiered code included.
 - **GDB:** `EM_AARCH64` objects; MIR's prologue for GDB ends at `mov x29, sp` after the `str x29`.
-- **Inline asm:** `R_AARCH64_ABS64`/`32`, `PREL64`/`32`, `CALL26`/`JUMP26` (through a 16-byte stub `ldr x16, 8;
+- **Inline asm:** assembled in process by `tools/qbe-as` as on x86-64. `R_AARCH64_ABS64`/`32`, `PREL64`/`32`, `CALL26`/`JUMP26` (through a 16-byte stub `ldr x16, 8;
   br x16` when out of reach), `CONDBR19`, `TSTBR14`, `LD_PREL_LO19`, `ADR_PREL_LO21`, `ADR_PREL_PG_HI21` with the
   `ADD_ABS_LO12_NC` and `LDST*_ABS_LO12_NC` ones, `MOVW_UABS_G0..G3`, and the GOT ones (`ADR_GOT_PAGE`,
   `LD64_GOT_LO12_NC`) through slots of their own.
@@ -1161,6 +1161,7 @@ AArch64 Linux, LP64 with AAPCS64, tried under qemu-user (`qemu-aarch64`) with Ub
 | `sljit.sh --cases` | 96 and 96 (`--eager`) passed; 94 with every function sljit's (`vararg1`, `vararg2` left to MIR: `tests/qbe-mir/sljit/refused-aarch64`); `frame_chain.ssa` with some functions MIR's ok; exceptions (and dynamic allocs) ok, also from the code cache; the kernels agree with MIR; `cases.sh --sljit` as `cases.sh` |
 | `tierup.sh` | ok (QBE's tests at 1 and 2, kernels, exceptions, landing pads; 1, 5 and 100 threads; in the background too) |
 | `cases.sh` (Path B's arm64 IL) | 71 ok, 6 failed, 1 skipped, 1 x86-only (`cpu_supports`): x86-64's 5 known failures (nfcxx's step) and `eh_exception_ptr` (below); the frame and return address cases pass |
+| `asm.sh` | 8 passed, 0 failed |
 | `lex-boundary.sh` | ok |
 
 **Not done:**

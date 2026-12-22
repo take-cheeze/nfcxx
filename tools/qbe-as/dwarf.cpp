@@ -14,6 +14,13 @@ enum { ADVANCE = 0x40, OFFSET = 0x80, RESTORE = 0xc0, RAW = 0x100 };
 
 int cfi_register(Asm &as) {
 	as.ws();
+	if (as.arch == Arch::ARM64 && !(*as.p >= '0' && *as.p <= '9')) {
+		std::string_view n = as.name();
+		int r = arm64_dwarf_register(n);
+		if (r < 0)
+			refuse("register not supported: " + std::string(n));
+		return r;
+	}
 	if (*as.p != '%') {
 		int64_t n = as.constant();
 		if (n < 0 || n > 200)
@@ -40,6 +47,8 @@ void Asm::cfi_directive(std::string_view d) {
 		if (!at_end())
 			refuse(".cfi_startproc with an argument");
 		fdes.emplace_back();
+		if (arch == Arch::ARM64)
+			fdes.back().cfa_offset = 0;
 		fde = &fdes.back();
 		fde->start = fde->last = mark();
 		fde->line = line;
@@ -148,6 +157,7 @@ bool initial(const CfiInsn &i, const CfiInsn *j) {
 
 struct Frames {
 	Asm &as;
+	uint64_t code_align;
 	uint64_t at = 0; // the address of the last advance
 
 	void insn(const CfiInsn &i) {
@@ -157,6 +167,9 @@ struct Frames {
 			at += n;
 			if (!n)
 				return;
+			if (n % code_align)
+				refuse("unaligned code in .cfi_startproc");
+			n /= code_align;
 			if (n < 0x40)
 				as.byte(ADVANCE | (int)n);
 			else if (n < 0x100) {
@@ -241,7 +254,8 @@ void Asm::write_frames() {
 		refuse("both .cfi_startproc and an .eh_frame section");
 	cur = section(".eh_frame", "", 1, 2, 0);
 	cur->align = 8;
-	Frames w{*this};
+	bool arm64 = arch == Arch::ARM64;
+	Frames w{*this, arm64 ? 4u : 1u};
 	std::vector<Cie> cies;
 	size_t left = fdes.size();
 	for (const Fde &f : fdes) {
@@ -271,9 +285,9 @@ void Asm::write_frames() {
 				byte('L');
 			byte('R');
 			byte(0);
-			uleb(*this, 1);  // code alignment
+			uleb(*this, w.code_align);
 			sleb(*this, -8); // data alignment
-			byte(16);        // return column
+			byte(arm64 ? 30 : 16); // return column
 			uleb(*this, 1 + (f.lsda_enc != 0xff) + (f.per_enc != 0xff ? 5 : 0));
 			if (f.per_enc != 0xff) {
 				byte(f.per_enc);
@@ -282,10 +296,16 @@ void Asm::write_frames() {
 			if (f.lsda_enc != 0xff)
 				byte(f.lsda_enc);
 			byte(0x1b); // pcrel sdata4
-			w.insn({0x0c, 7, 8, nullptr, {}});
-			w.insn({OFFSET, 16, -8, nullptr, {}});
+			if (arm64)
+				w.insn({0x0c, 31, 0, nullptr, {}});
+			else {
+				w.insn({0x0c, 7, 8, nullptr, {}});
+				w.insn({OFFSET, 16, -8, nullptr, {}});
+			}
 			for (size_t i = 0; i < x.n; i++)
 				w.insn(f.insns[i]);
+			if (arm64)
+				map('d'); // (as gas: at the padding of the first CIE, not before it)
 			w.end(p, false);
 			cies.push_back(x);
 			cie = &cies.back();
@@ -511,7 +531,8 @@ void Asm::write_lines() {
 	size_t total = begin_length(*this);
 	emit(version, 2);
 	size_t header = begin_length(*this);
-	byte(1); // minimum instruction length
+	const uint64_t min_insn = arch == Arch::ARM64 ? 4 : 1;
+	byte((int)min_insn); // minimum instruction length
 	byte(1); // is_stmt
 	byte(-5);
 	byte(14);
@@ -569,12 +590,14 @@ void Asm::write_lines() {
 				refer(*this, e.at, 0, 8);
 				advance(*this, delta, 0);
 			} else
-				advance(*this, delta, at - last);
+				advance(*this, delta, (at - last) / min_insn);
+			if ((at - last) % min_insn)
+				refuse("unaligned code with .loc");
 			first = false;
 			ln = e.line;
 			last = at;
 		}
-		advance(*this, END_SEQUENCE, seg.first->size() - last);
+		advance(*this, END_SEQUENCE, (seg.first->size() - last) / min_insn);
 	}
 	end_length(*this, total);
 

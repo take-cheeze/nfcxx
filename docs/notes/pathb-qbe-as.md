@@ -1,20 +1,21 @@
-# The x86-64 assembler for QBE's output
+# The assembler for QBE's output
 
-`tools/qbe-as` assembles what QBE (`amd64_sysv`) and Path B write into an x86-64 ELF object. Path B's driver uses it when asked:
+`tools/qbe-as` assembles what QBE (`amd64_sysv`, `arm64`) and Path B write into an x86-64 or arm64 ELF object (`--arch=x86_64`,
+`--arch=arm64`; the host's by default). Path B's driver uses it when asked:
 
 ```
 NFCXX_PATHB_AS=qbe-as ./nfcxx a.cpp -o a
 ```
 
 `scripts/pathb-cc.rb` then builds it on first use (`scripts/qbe-as.rb`, into `build/qbe-as`) and runs it in place of
-`cc -c`. Unset or `gas` keeps GNU as. It is used for x86-64 Linux objects only: `--i386`, `--target=mingw64`, `--target=csky`
-and the other hosts keep their assemblers. The linker is still the toolchain's.
+`cc -c`. Unset or `gas` keeps GNU as. It is used for x86-64 and arm64 (`PATHB_QBE_TARGET=arm64`, or an arm64
+host) Linux objects only: `--i386`, `--target=mingw64`, `--target=csky` and the other hosts keep their assemblers. The linker is still the toolchain's.
 
-Two in-process compilers use it by default on x86-64, with `cc` for what it refuses:
+Two in-process compilers use it by default, with `cc` for what it refuses:
 
-- qbemir's inline asm (`docs/notes/qbe-mir.md`, "Inline asm"), through the library below; `QBEMIR_AS=gas` turns it off;
-- nfcast-rb's compiled tier (`docs/notes/nfcast-rb.md`, "The compile"): `qbe-as` and `ld -shared` in place of
-  `cc -shared`; `NFCAST_RB_AS=cc` turns it off.
+- on x86-64 and arm64, qbemir's inline asm (`docs/notes/qbe-mir.md`, "Inline asm"), through the library below; `QBEMIR_AS=gas` turns it off;
+- on x86-64, nfcast-rb's compiled tier (`docs/notes/nfcast-rb.md`, "The compile"): `qbe-as` and `ld -shared` in place of
+  `cc -shared`; `NFCAST_RB_AS=cc` turns it off. On arm64 it is used only when `NFCAST_RB_AS` names it: that host was not run with it.
 
 The sljit and MIR tiers and nfcast's loop JIT keep their own encoders: they write code into memory without going through text.
 
@@ -38,6 +39,13 @@ It takes the general instructions, SSE to SSE4.1 as QBE and Path B use them, som
 relocations, COMDAT groups, `.cfi_*` and `.loc`. Not: macros, `.if`, expressions of symbols other than a difference, AVX-512,
 code for other modes, and forms GNU as takes only with a warning or a guess (no operand size, an immediate it shortens).
 
+For arm64 it takes the general ARMv8-A instructions, scalar floating point, the Advanced SIMD QBE writes (and a little more), the
+exclusive and acquire/release accesses, and the `:lo12:`, `:got:`, `:got_lo12:`, `:tprel_*:` and `:gottprel*:` operands. Not: literal
+pools (`ldr x0, =5`), symbols as immediates, later architectures (LSE, SVE), LEB128 in code, and alignment after data that is not
+a multiple of 4 bytes.
+
+The parts for one architecture are `x86.cpp` and `arm64.cpp`; `parse.cpp`, `object.cpp` and `dwarf.cpp` are shared.
+
 ## GNU as behaviour that is easy to get wrong
 
 - A `call` picks `PLT32` or `PC32` when it is read, by what is known of the symbol so far (`PLT32` when undefined, weak, global
@@ -48,6 +56,12 @@ code for other modes, and forms GNU as takes only with a warning or a guess (no 
 - Code padding is 11-byte nops with the shorter one last, behind a `jmp` from 88 bytes on. After data (`.byte`, `.skip`) or a
   prefix on its own it starts with a one-byte nop.
 - A reference to a mergeable section keeps its symbol, even a `.L` one, when it is relative or has an offset.
+- Local commons (`.local` and `.comm`) go behind everything else in `.bss`.
+- On arm64 every section has a symbol, and mapping symbols (`$x`, `$d`) mark where code and data change. In data sections `$d` comes
+  only with the first alignment or fill, `.eh_frame`'s is behind the contents of the first CIE, and one that nothing follows is
+  dropped.
+- On arm64 only an undefined, global or weak target of a branch keeps its relocation; an `adrp` always has one. The reference of an
+  instruction to a mergeable section takes the section's symbol, unless it has an offset.
 
 ## Speed
 
@@ -56,6 +70,7 @@ either; not starting the `cc` driver saves another 1.5 ms.
 
 ## Tests
 
-`tests/qbe-as/run.sh` compares objects with GNU as's for its cases, every padding length, random sources, QBE's tests and Path
-B's output, checks what must be refused and the library (`lib.c`, 8 threads), and runs a program built with it. `scripts/qbe-as-check.rb FILE.s...` compares the two
-assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones.
+`tests/qbe-as/run.sh` compares objects with GNU as's (for arm64: `aarch64-linux-gnu-as` on another host) for its cases, every padding length, random sources, QBE's tests and Path
+B's output, checks what must be refused and the library (`lib.c`, 8 threads), and runs programs built with it (the arm64 ones under
+qemu-user). `scripts/qbe-as-check.rb FILE.s...` compares the two
+assemblers on any source; `scripts/qbe-as-fuzz.rb DIR [COUNT] [SEED]` writes random ones. Both take `--arch=arm64`.

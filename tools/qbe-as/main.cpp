@@ -11,13 +11,15 @@ int main(int argc, char **argv) {
 		if (a == "-o" && i + 1 < argc)
 			out = argv[++i];
 		else if (a == "--64")
-			;
+			as.arch = Arch::X86_64;
+		else if (a == "--arch=x86_64" || a == "--arch=arm64")
+			as.arch = a.back() == '4' && a[7] == 'a' ? Arch::ARM64 : Arch::X86_64;
 		else if (a == "--noexecstack")
 			as.noexecstack = true;
 		else if (a == "-mrelax-relocations=no" || a == "-mrelax-relocations=yes")
 			as.relax_relocs = a.back() == 's';
 		else if (a == "--help") {
-			puts("usage: qbe-as [--64] [--noexecstack] [-mrelax-relocations=yes|no] -o FILE.o FILE.s");
+			puts("usage: qbe-as [--arch=x86_64|arm64] [--noexecstack] [-mrelax-relocations=yes|no] -o FILE.o FILE.s");
 			puts("Exit status 3: something in FILE.s or the options is not supported.");
 			return 0;
 		} else if ((a.size() > 1 && a[0] == '-') || !as.input.empty()) {
