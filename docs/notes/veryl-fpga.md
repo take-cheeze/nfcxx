@@ -46,3 +46,28 @@ The six LEDs count in binary (the lowest changes about 6 times a second) and sta
 - `veryl-build.rb --mhz=N` asks for N MHz. The PLL (`rPLL`) works; `scripts/veryl-board.rb --mhz=N` sets it up.
 - Do not hold the board's serial port open while openFPGALoader runs: the port gives no answers afterwards.
 - Not done: simulation of a Veryl design (Verilator's C++ built by nfcxx, or Veryl's own simulator), and a CI job.
+
+## LiteX
+
+`scripts/veryl_litex.py` puts a kernel of `scripts/pathb-veryl-emit.rb` into a [LiteX](https://github.com/enjoy-digital/litex) SoC:
+`add_kernel(soc, "matmul.veryl")` makes each memory port a RAM on the bus, with the layout of the C array, and gives the start,
+status, cycle count, result and scalar arguments CSRs. A program on the SoC's CPU then does
+
+```
+memcpy((void *)MATMUL_A_BASE, a, sizeof a);
+matmul_start_write(1);
+while (matmul_status_read() == 0) {}          // 1: finished, 2: o_error
+memcpy(c, (void *)MATMUL_C_BASE, sizeof c);
+```
+
+A bus access to a kernel's RAMs while it runs is answered with a bus error. There is no interrupt and no DMA: the CPU polls and copies.
+
+`tests/veryl/litex/run.sh` checks it over the bus in Verilator, and with `TTY=` on the board. There LiteX's own SoC for the Tang
+Nano 20K (VexRiscv at 48 MHz, 8 MiB SDRAM, BIOS) with `matmul`, `pipe` and `dot` in it builds with Yosys, nextpnr and Apycula in about
+12 minutes (without the kernels 7). It takes 48% of the LUTs, 26 of 46 block RAMs and 8 of 48 multipliers; LiteX alone 31%, 26 and
+4. Firmware built by GCC runs 200 random trials of each right. An 8x8 `matmul` is 915 cycles in the kernel, 3200 with the copies, and
+6696 on the CPU.
+
+LiteX was the git version of 2026-12-22. It calls the tools `yosys` and `nextpnr-himbaechel`; the script gives YoWASP's those names.
+The firmware's C++ can also come from nfcxx: `--freestanding --emit-c --target=linux_riscv32` and a RISC-V GCC for the C. Path B has
+no RISC-V back end, so nfcxx does not replace that GCC. LiteX's BIOS and libraries were not tried with nfcc.
