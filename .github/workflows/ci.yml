@@ -299,6 +299,7 @@ jobs:
               # QBE's arm64 exception tables (pads reading x0 and x1, the LSDA), against g++: the EH probes (--all adds
               # programs that need x86 inline assembly or the x86 long double, which this target refuses)
               tests/pathb-eh-tables/run.sh
+              tests/qbe-as/run.sh
               if [ "$GCC_BACKEND" = 1 ]; then NFCXX_BACKEND=gcc tests/run.sh; fi
               tests/lib/run.sh
               tests/target/run.sh

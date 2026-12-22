@@ -12,7 +12,7 @@
 #   --safe-pointers, --asan, --sanitize=LIST, --ir-opt=LIST, --ir-opt-max=BYTES, --emitter=ssa|mruby, --i386, --regparm=3,
 #   --m16, --target=mingw64 (Windows x64), --pic, --no-pie, --long-double=trap, --trap-checks, --no-fp, --as-opt=OPT, --vectorize-assoc, --no-unwind, --vectorize (default on amd64 Linux with the SSA emitter), --no-vectorize, --avx2.
 # Exit status: 0 done; 3 the IR has a node, type or marker the emitter refuses (reason on stderr); anything else failed.
-# NFCXX_PATHB_AS=qbe-as assembles x86-64 Linux objects with tools/qbe-as (docs/notes/pathb-qbe-as.md).
+# NFCXX_PATHB_AS=qbe-as assembles x86-64, arm64 and riscv64 Linux objects with tools/qbe-as (docs/notes/pathb-qbe-as.md).
 # Needs the Path B harness (scripts/setup-pathb.sh; PATHB_CPFE, PATHB_BASE) and build/qbe/qbe (QBE).
 require "fileutils"
 require "open3"
@@ -49,21 +49,21 @@ def csky_assembler(prefix)
   File.join(ROOT, "build", "csky", "csky-as")
 end
 
-# NFCXX_PATHB_AS=qbe-as: assemble x86-64 ELF with tools/qbe-as, whose objects are GNU as's. False when that is not asked for
+# NFCXX_PATHB_AS=qbe-as: assemble x86-64, arm64 and riscv64 ELF with tools/qbe-as, whose objects are GNU as's. False when that is not asked for
 # or it refuses the file (status 3), which "cc -c" then assembles. ERR: a file for its messages.
 def own_assembler?(target, asopt, s_path, out, err)
   as = ENV["NFCXX_PATHB_AS"].to_s
   return false if as.empty? || as == "gas"
 
   die("pathb-cc: NFCXX_PATHB_AS=#{as}: qbe-as or gas") unless as == "qbe-as"
-  return false unless target == "amd64_sysv"
+  arch = { "amd64_sysv" => "x86_64", "i386" => "i386", "arm64" => "arm64", "rv64" => "riscv64" }[target] or return false
 
   exe = File.join(ROOT, "build", "qbe-as", "qbe-as")
-  srcs = %w[qbe-as.h main.cpp parse.cpp x86.cpp object.cpp dwarf.cpp].map { |f| File.join(ROOT, "tools", "qbe-as", f) }
+  srcs = %w[qbe-as.h main.cpp parse.cpp x86.cpp arm64.cpp riscv64.cpp object.cpp dwarf.cpp].map { |f| File.join(ROOT, "tools", "qbe-as", f) }
   unless File.file?(exe) && srcs.none? { |f| File.mtime(f) > File.mtime(exe) }
     run!(RUBY, File.join(ROOT, "scripts", "qbe-as.rb"), "--quiet")
   end
-  rc = status_of(exe, *asopt, "-o", out, s_path, err: err)
+  rc = status_of(exe, "--arch=#{arch}", *asopt, "-o", out, s_path, err: err)
   return true if rc == 0
   return false if rc == 3
 
@@ -658,7 +658,7 @@ elsif mingw == 1
 elsif !ENV["NFCXX_GCC"].to_s.empty?
   # cosmocc does not take assembly input; the QBE output is x86_64 ELF, as gcc-cc does (--cosmo)
   run!("as", *asopt, "-o", out, s_path)
-elsif cc32.empty? && own_assembler?(qbe_target, asopt, s_path, out, File.join(tmp, "#{n}.as"))
+elsif m16 == 0 && own_assembler?(cc32.empty? ? qbe_target : "i386", asopt, s_path, out, File.join(tmp, "#{n}.as"))
   # done
 else
   asw = asopt.map { |x| "-Wa,#{x}" }

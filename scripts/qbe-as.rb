@@ -1,9 +1,10 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 #
-# The x86-64 assembler NFCXX_PATHB_AS=qbe-as uses (tools/qbe-as). Prints its path, building it with the host C++
+# The x86-64, arm64 and riscv64 assembler NFCXX_PATHB_AS=qbe-as uses (tools/qbe-as). Prints its path, building it with the host C++
 # compiler (CXX) first when it is missing or older than a source.
 #   --lib     the shared library qbemir loads (tools/qbe-as/libqbe-as.h) in place of the command
+#   --out=DIR in DIR (build/qbe-as), for another machine's CXX
 #   --quiet   print nothing
 require "fileutils"
 require "tmpdir"
@@ -11,7 +12,7 @@ require "tmpdir"
 root = File.expand_path("..", __dir__)
 lib = ARGV.include?("--lib")
 all = Dir.glob("#{root}/tools/qbe-as/*.{cpp,h}").sort
-out = "#{root}/build/qbe-as"
+out = ARGV.grep(/\A--out=./).last.to_s.delete_prefix("--out=").then { |d| d.empty? ? "#{root}/build/qbe-as" : File.expand_path(d) }
 name = lib ? "libqbe-as.so" : "qbe-as"
 bin = "#{out}/#{name}"
 if !File.file?(bin) || all.any? { |s| File.mtime(s) > File.mtime(bin) }
