@@ -1,0 +1,1 @@
+- `tools/prof/model` estimates the roofline from the bytes a `--profile-ir` run loaded and stored, when the run has them, instead of allocated bytes.

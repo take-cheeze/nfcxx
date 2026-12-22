@@ -27,4 +27,17 @@ grep -Eq "^\+0x[0-9a-f]+ +[0-9]+ +[0-9]+ .* (compute|memory)$" "$out/bench.model
 # a profile without the measurements says so, rather than inventing a peak
 "$out/prof2sql" "$out/plain.prof" "$out/plain.db" > /dev/null 2>&1
 "$out/model" "$out/plain.db" | grep -q "no clock or bandwidth"
+# with a --profile-ir file that has the bytes, the rows are its functions: the rules on a database written by hand, then a
+# real file added to a measured profile of the same program
+python3 tests/prof/modellines.py "$out/model" "$out/hand.db"
+./nfcxx --profile tests/profile-ir/bytes.c -o "$out/bytes_prof" >> "$out/build.log" 2>&1
+./nfcxx --profile-ir tests/profile-ir/bytes.c -o "$out/bytes_ir" >> "$out/build.log" 2>&1
+NFCXX_PROFILE="$PWD/$out/bytes.prof" NFCXX_PROFILE_BENCH=1 "$out/bytes_prof" > /dev/null
+NFCXX_PROFILE_IR="$PWD/$out/bytes.cg" NFCXX_PROFILE_IR_BYTES=1 "$out/bytes_ir" > /dev/null
+rm -f "$out/lines.db"
+"$out/prof2sql" "$out/bytes.prof" "$out/lines.db" "$out/bytes.cg"
+"$out/model" "$out/lines.db" > "$out/lines.model"
+cat "$out/lines.model"
+grep -q "roofline from --profile-ir" "$out/lines.model"
+grep -Eq "^main +[0-9]+ +[0-9]+ .* [0-9.]+% (compute|memory)$" "$out/lines.model"
 echo "PASS tests/prof model"

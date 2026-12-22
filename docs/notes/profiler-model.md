@@ -69,7 +69,7 @@ What exists (`tools/prof/prof2sql.c`, test `tests/prof/sqlite.sh`):
 - `jit_regions` and `jit_insns`: the nfcast JIT's per-instruction samples (schema version 3, `docs/notes/profile-format.md`,
   "JIT instruction samples"), joined to `sites` on `(run_id, site)`.
 - `ir_lines`: per-line instructions and bytes loaded and stored of a `--profile-ir` run (schema version 4,
-  `docs/notes/profile-ir.md`, "Into SQLite"). The model does not read it yet.
+  `docs/notes/profile-ir.md`, "Into SQLite"). The model reads its bytes ("Roofline from the bytes").
 - `sites(run_id, site, name, calls, inclusive_ns, exclusive_ns, self_instructions)`, key `(run_id, site)`. The last column
   is the compute count of a C site: callgrind's self Ir of its function, NULL unless prof2sql is given a callgrind file
   (`docs/notes/profiler.md`, "Compute counts").
@@ -122,9 +122,31 @@ compiler.
 4. Amdahl bound from the critical path.
 5. ECM and LogP, when loop counters and the synchronisation probe exist.
 
+## Roofline from the bytes (implemented)
+
+When the run has a `--profile-ir` file with the byte events (`NFCXX_PROFILE_IR_BYTES=1`, added with `prof2sql`), `model`
+makes one row per function of `ir_lines` instead of one per site: work is its instructions, traffic the bytes it loaded and
+stored, the stack's left out. No callgrind run is needed.
+
+```
+NFCXX_PROFILE=p.prof NFCXX_PROFILE_BENCH=1 ./prog_profile    # built with --profile
+NFCXX_PROFILE_IR=p.cg NFCXX_PROFILE_IR_BYTES=1 ./prog_ir     # built with --profile-ir
+prof2sql p.prof DB p.cg && model DB
+```
+
+- **The roof is the DRAM's.** The bytes are between registers and memory; the machine record has only the streaming
+  bandwidth of memory. So "memory" is what holds when every byte misses every cache. A cache bandwidth in the probe, or a
+  miss count, would tighten it.
+- **An efficiency above 100% is expected.** The peak assumes one instruction per cycle, and cores retire more; data that
+  stays in a cache also arrives faster than the roof allows. `tests/profile-ir/bytes.c`'s `main` shows 468% on a VM here.
+- **Time comes from the other build.** The efficiency needs a site of the same name as the function, and only one function
+  of that name; else it is n/a. Static functions (sites named `+0x<offset>`) and C++ functions (a mangled site against a
+  demangled function) do not match. The two builds can also differ in what is inlined.
+- A lines-only run has no machine record: the intensity is printed, the bound is not.
+
 ## Roofline proxy (implemented)
 
-`tools/prof/model.c` (test: `tests/prof/model.sh`) applies the roofline per site, with proxies because no hardware counters
+Without the bytes, `tools/prof/model.c` (test: `tests/prof/model.sh`) applies the roofline per site, with proxies because no hardware counters
 exist here: work is callgrind's self instructions (`sites.self_instructions`), traffic is the bytes the site requested from the
 heap (`sites.alloc_bytes`), the peak is the machine record's clock times one instruction per cycle, and the bandwidth is the
 machine record's streaming bandwidth. The clock and bandwidth need a profile taken with `NFCXX_PROFILE_BENCH=1`; without them
