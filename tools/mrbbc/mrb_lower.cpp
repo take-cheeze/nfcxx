@@ -22625,6 +22625,17 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       case mrb::OP_SETIV: {
         // R[a] = self.@Syms[b] (GETIV), or self.@Syms[b] = R[a] (SETIV); self is R(0): the main object at the top level
         const std::string raw = sym_at(irep, x[1], in.pc);
+        // (in a `class << self` body of a class, R(0) is the class but the body's self is its singleton class)
+        if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
+          const std::string meta = "scliv" + std::to_string(in.pc);
+          c.add_slot(meta, kV());
+          c.line("(eval (call void &\"mrbbc_singleton_class\" $\"" + meta + "\" " + c.reg(0) + "))");
+          if (in.op == mrb::OP_GETIV)
+            c.line("(eval (call void &\"mrbbc_getiv\" " + c.reg(x[0]) + " $\"" + meta + "\" " + sym_cstr(sh, raw) + "))");
+          else
+            c.line("(eval (call void &\"mrbbc_setiv\" $\"" + meta + "\" " + sym_cstr(sh, raw) + " " + c.reg(x[0]) + "))");
+          break;
+        }
         const std::string sym = sym_ns_arg(sh, raw);
         if (g_no_ic) {
           const std::string name = sym_iv_arg(sh, raw);
@@ -23340,6 +23351,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       if (kind == Kind::Class && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) continue;
       if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
+      // in a `class << self` body of a class: an instance variable is the singleton class's, a class variable the class's own
+      // (CRuby's cvar scope skips singleton classes); both are lowered below
+      if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0 &&
+          (in.op == mrb::OP_GETIV || in.op == mrb::OP_SETIV || in.op == mrb::OP_GETCV || in.op == mrb::OP_SETCV))
+        continue;
       // a class or module opened in a `class << self` body of a class (CLASS or MODULE, then the EXEC of its body unless the
       // body is empty): one of the singleton class (mrbbc_class_singleton)
       if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
