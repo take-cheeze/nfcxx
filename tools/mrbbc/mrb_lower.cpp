@@ -2437,7 +2437,7 @@ std::string sym_iv_arg(Shared &sh, const std::string &name) {
   return (g_strip_symtab && sh.keep_names.count(name) != 0) ? sym_str_arg(sh, name) : sym_arg(sh, name);
 }
 std::string sym_iv_fn(const Shared &sh, const std::string &name, const std::string &fn) {
-  return (g_strip_symtab && sh.keep_names.count(name) != 0) ? fn : sym_fn(fn);
+  return (g_strip_symtab && sh.keep_names.count(name) != 0) ? sym_str_fn(fn) : sym_fn(fn);
 }
 
 // A string literal's bytes as a data item, shared by every literal with the same bytes (the runtime copies or freezes it).
