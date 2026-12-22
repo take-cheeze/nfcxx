@@ -64,7 +64,7 @@
     rm -rf "$plogs"
     [ "$pfail" = 0 ]
     sudo apt-get install -y -q valgrind libsqlite3-dev g++-multilib
-    export NFCXX_REQUIRE_M32=1
+    export PROF_REQUIRE_M32=1   # not NFCXX_*: the driver leaves its Path B plan when it sees a variable of its own it does not know
     for f in tests/prof/*.sh tests/profile-ir/run.sh tests/nfcgrind/run.sh; do echo "== $f"; bash "$f"; done
 - name: --cosmo, AddressSanitizer (gcc and Path B backends), multi-TU, EH shim, eh-unwind, and EH unwinder (NFCXX_EH_UNWIND=1)
   pathb: true   # ASAN_BACKEND=pathb and tests/ehshim/run.sh need the Path B harness

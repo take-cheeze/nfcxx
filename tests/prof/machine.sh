@@ -20,7 +20,7 @@ if [ "$(uname -m)" = x86_64 ]; then
         lib/prof/nfcxx_machine.c tests/prof/machine.c -o "$out/machine32" -lm
       "$out/machine32"
     done
-  elif [ "${NFCXX_REQUIRE_M32:-0}" = 1 ]; then
+  elif [ "${PROF_REQUIRE_M32:-0}" = 1 ]; then
     echo "FAIL: ${CC:-gcc} -m32 does not link (g++-multilib)"; exit 1
   else
     echo "SKIP: ${CC:-gcc} -m32 does not link; the 32-bit probe is not checked"
