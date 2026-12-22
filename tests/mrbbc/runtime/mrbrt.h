@@ -1112,6 +1112,7 @@ void mrbbc_send_fail(const MV *recv, const char *name, int pub) __attribute__((n
  * any other receiver (mrbbc_arity_fail in mrbrt.c). */
 void mrbbc_arity_fail(const MV *recv, const char *name, long given) __attribute__((noreturn));
 void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) __attribute__((noreturn));
+int mrbbc_find_no_name(const MV *recv, const MV *name, int pub);
 int mrbbc_ivar_defined(const MV *self, const char *key); /* a stored name: "@a", or a hidden one without the @ */
 void mrbbc_ivar_dyn(MV *dst, const MV *self, const MV *name, const MV *val, int op);
 /* attr_reader, attr_writer and attr_accessor (kind 0, 1, 2) of names known at run time (argv[1..argc]) on the class self: the
@@ -1290,6 +1291,7 @@ void mrbbc_kernel_float(MV *dst, MV *argv, long argc);
 /* Kernel#Array(value): argv[0] is self, argv[1] the value. nil is [], an Array itself, a Hash its pairs, an Integer Range its
  * Integers, and any other value [value]; an object of the program with to_ary or to_a is not lowered. */
 void mrbbc_kernel_array(MV *dst, MV *argv, long argc);
+void mrbbc_kernel_hash(MV *dst, MV *argv, long argc);
 /* Kernel#sleep(seconds): argv[1] is the time, an Integer or a Float; the value is the whole seconds slept (mruby's) */
 void mrbbc_kernel_sleep(MV *dst, MV *argv, long argc);
 void mrbbc_kernel_trap(MV *dst, MV *argv, long argc, const MV *blk);

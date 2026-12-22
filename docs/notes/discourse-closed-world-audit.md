@@ -61,6 +61,27 @@ Occurrence counts by text match, so they are approximate: comments and strings a
 - The 1,121 regex-literal sites in Discourse's files are not a blocker by themselves (Onigmo covers them), but they need
   the regex runtime to pass their own tests.
 
+## The whole Gemfile world, lowered statically
+
+`bundle exec ruby tests/bc2cpp/mrbbc_discourse_census.rb` (the default `--world gemfile` once `scripts/discourse-discover.sh` has
+written its manifest) compiles every Ruby file the production boot loads as one closed program and lowers it with `--report-all`.
+Measured 2026-12-22 with Ruby 4.0.6 (the lockfile names 4.0.7):
+
+- 8,698 files (about 1.1 million lines) in the list; 1 does not compile (`English.rb`, which aliases global variables).
+- 50 refusals in 36 of 162,923 functions; the largest kinds are a block passed to a builtin, mostly
+  `ObjectSpace.each_object` (12), the bodies of `class << self` (about 12 over several forms), `alias` in a block whose class is
+  chosen at run time, as `ActiveSupport::Concern`'s `prepended` (10), and socket calls (7).
+
+The first measurement had 35 files that did not compile and 121 refusals in 69 of 146,475 functions. The emitter forms the gems
+needed are behind `mrbc_rb --mruby41` (`tests/bc2cpp/mrbbc_gem_forms.rb`); the lowering gained numbered captures past `$9`,
+`$-w`, `$>`, reads of `$,` and `$\`, a program method named `send` called with nothing, a `return` in a block inside a `->`
+lambda, `format` with keywords and `Kernel#Hash`.
+
+**What this does not show.** It is the lowering's up-front refusals only. No binary was built and the boot was not run: the
+43 native extensions are left out, the boot's eval-generated compilations (12,991 above) are not reproduced, closed constants are
+off (the program defines `const_missing`), and anything refused only at run time is not counted. ActiveRecord still stops partway
+as a closed program (below).
+
 ## cext production-mode refusals: triage
 
 The cext2mrbgem converter (`tools/cext2mrbgem/convert_mrbgem.rb`, since removed: the CRuby layer covers its corpus) refused

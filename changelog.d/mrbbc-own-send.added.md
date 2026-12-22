@@ -1,0 +1,1 @@
+- mrbbc lowers a program method named `send` (`public_send`, `__send__`) called with no arguments, as `Email::Sender#send` is.

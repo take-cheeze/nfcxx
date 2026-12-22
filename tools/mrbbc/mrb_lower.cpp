@@ -3414,7 +3414,9 @@ void emit_setiv(Ctx &c, const std::string &ic, const std::string &self, const st
 
 // A symbol that prints as :NAME with no quotes: an identifier, optionally ending in ?, ! or =.
 bool plain_symbol(const std::string &s) {
-  auto alpha = [](char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'; };
+  auto alpha = [](char ch) {  // (a non-ASCII byte is part of an identifier, as in CRuby)
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || static_cast<unsigned char>(ch) >= 0x80;
+  };
   auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
   if (s.empty() || !alpha(s[0])) return false;
   std::size_t i = 1;
@@ -3503,6 +3505,17 @@ bool method_missing_call(const Shared &sh, unsigned k, bool has_blk) {
 
 // A global variable the runtime keeps for the program ($name, with a plain identifier after the $): not one of the special
 // globals of mruby ($_, $DEBUG, $VERBOSE, ...) or the host's ($stdin, $stdout, $stderr, $0, $PROGRAM_NAME).
+// $-w is $VERBOSE and $> is $stdout (CRuby's other names of them).
+std::string canonical_global(const std::string &s) { return s == "$-w" ? "$VERBOSE" : s == "$>" ? "$stdout" : s; }
+
+// $1, $2, ... $13: the capture's number, or -10 (no numbered reference).
+int numbered_group(const std::string &s) {
+  if (s.size() < 2 || s.size() > 6 || s[0] != '$' || s[1] < '1' || s[1] > '9') return -10;
+  for (std::size_t i = 2; i < s.size(); ++i)
+    if (s[i] < '0' || s[i] > '9') return -10;
+  return std::stoi(s.substr(1));
+}
+
 bool plain_global(const std::string &s) {
   static const char *const reserved[] = {"_", "DEBUG", "VERBOSE", "LOAD_PATH", "LOADED_FEATURES", "FILENAME",
                                          "PROGRAM_NAME", "stdin", "stdout", "stderr"};
@@ -4617,6 +4630,19 @@ const mrb::Irep *dm_home(const Shared &sh, const mrb::Irep *b) {
     if (sh.dm_bodies.count(b) != 0) return b;
     auto it = sh.creator.find(b);
     b = it == sh.creator.end() ? nullptr : it->second;
+  }
+  return nullptr;
+}
+
+// The `->` lambda body the block irep is in, with no `lambda { }` or define_method block between them; nullptr for none.
+const mrb::Irep *enclosing_arrow(const Shared &sh, const mrb::Irep &irep) {
+  for (const mrb::Irep *b = &irep; sh.block_ids.count(b) != 0;) {
+    const auto lit = sh.literal_block_of.find(b);
+    if (lit != sh.literal_block_of.end() && sh.defined.count(lit->second) == 0) return nullptr;
+    if (b != &irep && sh.lambda_bodies.count(b) != 0) return b;
+    const auto cr = sh.creator.find(b);
+    if (cr == sh.creator.end()) return nullptr;
+    b = cr->second;
   }
   return nullptr;
 }
@@ -12083,6 +12109,27 @@ void lower_send_family(Ctx &c, Shared &sh, const mrb::Insn &in, const mrb::Irep 
     throw Refused("refused: " + std::string(in.name) + " of method '" + name + "' " + why + " (pc " +
                   std::to_string(in.pc) + ")");
   };
+  if (n == 0 && k == 0 && sh.defined.count(name) != 0) {
+    // `obj.send` with nothing to send, the program defining the name (Email::Sender#send): the receiver's own method runs;
+    // a receiver with none keeps the builtin, which raises for want of a name
+    const std::string slot = c.uniq();
+    c.add_slot(slot, kV());
+    c.line("(eval (call void &\"" + sym_str_fn("mrbbc_sym") + "\" $\"" + slot + "\" " + sym_str_arg(sh, name) + "))");
+    const int pub = in.op == mrb::OP_SSEND || in.op == mrb::OP_SSEND0 || in.op == mrb::OP_SSENDB ? 0 : 1;
+    const CallArgs ca = emit_call_args(c, "noargv" + c.uniq(), c.reg(a), a, 0, 0);
+    const std::string blk = has_blk ? c.reg(block_reg(a, 0, 0)) : nil_block(c, "nnil" + c.uniq());
+    const std::string id = c.fresh();
+    c.line("(let " + id + " int (call int &\"mrbbc_find_no_name\" " + c.reg(a) + " $\"" + slot + "\" (const int " + num(pub) + ")))");
+    c.line("(eval (call void &\"mrbbc_user_call_kw\" " + id + " " + c.reg(a) + " " + ca.argv + " " + blk + " " + ca.argc + " " +
+           ca.kw + "))");
+    sh.user_call_kw = true;
+    if (has_blk) {
+      emit_block_site(c, c.reg(a), in.pc + in.len);
+    } else {
+      emit_unwind_check(c);
+    }
+    return;
+  }
   if (n == 0) refuse("with no name or keyword arguments is not lowered yet");
   // singleton_class.send(:alias_method, new, old) (singleton_alias_site): the alias of the receiver's singleton, its names R[a+2], R[a+3]
   if (n == 3 && k == 0 && !has_blk && sh.singleton_alias_sites.count({&c.irep, in.pc}) != 0) {
@@ -20738,10 +20785,6 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
             if (explicit_return)
               throw Refused("refused: a lambda with return or break is not lowered yet (pc " + std::to_string(in.pc) + ")");
           }
-          for (const mrb::Irep &child : body.reps) {
-            if (subtree_has(child, [](const mrb::Insn &i) { return i.op == mrb::OP_RETURN_BLK; }))
-              throw Refused("refused: a return in a block within a lambda is not lowered yet (pc " + std::to_string(in.pc) + ")");
-          }
         }
         const std::string clo = "clo" + std::to_string(in.pc);
         c.add_slot(clo, kV());  // unused by the runtime, which makes the closure (Clo) on the heap
@@ -21699,11 +21742,13 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
                                 : kind == Kind::Block && sh.block_method.count(&irep) != 0 ? sh.block_method.at(&irep)
                                                                                            : nullptr;
         // Kernel#format and sprintf(fmt, *args) of a program that defines neither (or when owner_chain_clear lifts it, or runtime fallback)
-        if ((name == "format" || name == "sprintf") && k == 0 && in.op != mrb::OP_SSENDB) {
+        // keywords are the last argument, as Kernel's own format takes them (a `**h` splat stays refused: an empty one is none)
+        if ((name == "format" || name == "sprintf") && (k == 0 || (k != 15 && n != 15)) && in.op != mrb::OP_SSENDB) {
           const bool sd = !owner_chain_clear(sh, home, name) &&
                           self_dispatch_open(nil_block(c, "sdnil" + std::to_string(in.pc)), false);
-          const CallArgs ca = emit_call_args(c, "fargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, 0);
-          c.line("(eval (call void &\"mrbbc_format_argv\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          const CallArgs ca = emit_call_args(c, "fargv" + std::to_string(in.pc), c.reg(x[0]), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_format_argv\" " + c.reg(x[0]) + " " + ca.argv + " " +
+                 (k != 0 ? "(const long " + num(n + 1) + ")" : ca.argc) + "))");
           if (sd) c.line("))");
           break;
         }
@@ -21779,6 +21824,12 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
         if (name == "Array" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
           const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
           c.line("(eval (call void &\"mrbbc_kernel_array\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
+          break;
+        }
+        // Kernel#Hash of one argument (mrbbc_kernel_hash): nil and [] are {}, a Hash is itself
+        if (name == "Hash" && sh.defined.count(name) == 0 && k == 0 && n == 1 && in.op != mrb::OP_SSENDB) {
+          const CallArgs ca = emit_call_args(c, "argv" + std::to_string(in.pc), c.reg(0), x[0], n, k);
+          c.line("(eval (call void &\"mrbbc_kernel_hash\" " + c.reg(x[0]) + " " + ca.argv + " " + ca.argc + "))");
           break;
         }
         // Kernel#sleep of a time (mrbbc_kernel_sleep); sleep with no argument would sleep for ever (not lowered)
@@ -22534,7 +22585,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             const std::string id = c.fresh(), missing = c.fresh();
             const std::string blk = in.op == mrb::OP_SENDB ? c.reg(block_reg(x[0], n, k)) : nil_block(c, "sfnil" + std::to_string(in.pc));
             if (g_no_ic) {
-              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_any") + "\" " + c.reg(x[0]) + " " + sym_ns_arg(sh, name) +
+              c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_send_self") + "\" " + c.reg(0) + " " + c.reg(x[0]) + " " + sym_ns_arg(sh, name) +
                      " " + ca.argc + " " + ca.kw + "))");
             } else {
               c.line("(let " + id + " int (call int &\"" + sym_ns_fn("mrbbc_find_ic") + "\" (const int 1) " + c.reg(x[0]) + " " +
@@ -22619,7 +22670,12 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       }
       case mrb::OP_GETGV: {
         // R[a] = $Syms[b]: the program's globals (mrbbc_setglobal), or the host's standard streams and $0
-        const std::string name = sym_at(irep, x[1], in.pc);
+        const std::string name = canonical_global(sym_at(irep, x[1], in.pc));
+        // $, and $\ (the separators of print and join) read as their default nil: a write of one is refused below
+        if (name == "$," || name == "$\\") {
+          store_tag(c, c.reg(x[0]), kTagNil);
+          break;
+        }
         if (name == "$!") {
           // the exception of the running rescue clause, nil outside one (see the errinfo notes at the clause's pops); a clause
           // whose pops are not tracked (two regions, an unknown end) and an ensure clause are refused; the clause of an extra
@@ -22643,9 +22699,9 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
           c.line("(eval (call void &\"mrbbc_child_status\" " + c.reg(x[0]) + "))");
           break;
         }
-        // the last match's globals ($~ and $1..$9, $&, $`, $', $+; mrbbc_match_global)
+        // the last match's globals ($~, $1.., $&, $`, $', $+; mrbbc_match_global)
         const int mg = name == "$~" ? kMgMatch : name == "$&" ? 0 : name == "$`" ? kMgPre : name == "$'" ? kMgPost :
-                       name == "$+" ? kMgLastGroup : (name.size() == 2 && name[1] >= '1' && name[1] <= '9') ? name[1] - '0' : -10;
+                       name == "$+" ? kMgLastGroup : numbered_group(name);
         if (mg != -10) {
           c.line("(eval (call void &\"mrbbc_match_global\" " + c.reg(x[0]) + " (const int " + num(mg) + ")))");
           break;
@@ -22661,7 +22717,7 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       case mrb::OP_SETGV: {
         // $Syms[b] = R[a]: a program's global, or $stdin, $stdout and $stderr (a value of the program's in place of the
         // stream, mrbbc_getglobal); $0 and mruby's special globals are refused (plain_global)
-        const std::string name = sym_at(irep, x[1], in.pc);
+        const std::string name = canonical_global(sym_at(irep, x[1], in.pc));
         if (!plain_global(name) && name != "$stdin" && name != "$stdout" && name != "$stderr" && name != "$VERBOSE" &&
             name != "$DEBUG")
           throw Refused("refused: global '" + name + "' is not lowered yet (pc " + std::to_string(in.pc) + ")");
@@ -23011,6 +23067,20 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
             break;
           }
         }
+        // A `->` lambda around the block (nearer than any `lambda { }` or define_method block): the return leaves the lambda, so
+        // its home is the frame of the lambda's body, which takes it at its unwind exit (emit_unwind_check)
+        if (const mrb::Irep *arrow = enclosing_arrow(sh, irep)) {
+          if (ensure && in.pc >= ens && &c == &hc) {
+            const std::string rq = c.fresh();
+            c.line("(let " + rq + " (ptr unsigned_char) (offset $\"retpend\" 0))");
+            c.line("(store long " + rq + " (const long 0))");
+          }
+          emit_pops(c, pops(in.pc, SIZE_MAX));
+          const std::string target = dm_frame(c, sh, irep, arrow);
+          c.line("(eval (call void &\"mrbbc_return_block\" " + c.reg(x[0]) + " " + target + "))");
+          c.line("(return)");
+          break;
+        }
         // A block in a define_method body (dm_body): the return leaves the method, whose mrbbc_dm_call takes it, as the
         // body's home is the block's (below, as for any home).
         // A block whose home is a class body otherwise: a class body is no frame a return can leave, so the return is CRuby's
@@ -23020,11 +23090,10 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
         // class body there instead.)
         if (sh.top_blocks.count(&irep) != 0 && sh.main_blocks.count(&irep) == 0 && dm_body == nullptr) {
           const mrb::Irep *b = &irep;
-          std::string held;  // the nearest literal or lambda body the return is in: "lambda", "define_method", "->", or none
+          std::string held;  // the nearest literal body the return is in: "lambda", "define_method", or none
           while (b != nullptr && sh.block_ids.count(b) != 0) {
             auto lit = sh.literal_block_of.find(b);
             if (lit != sh.literal_block_of.end() && sh.defined.count(lit->second) == 0) { held = lit->second; break; }
-            if (sh.lambda_bodies.count(b) != 0) { held = "->"; break; }
             auto cr = sh.creator.find(b);
             b = cr == sh.creator.end() ? nullptr : cr->second;
           }

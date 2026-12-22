@@ -19203,6 +19203,17 @@ void mrbbc_send_fail_dyn(const MV *recv, const MV *name, int pub) {
   send_fail(recv, name_cstr(name, buf, sizeof buf), pub);
 }
 
+/* `obj.send` (public_send, __send__) with no name: the number of obj's own method of that name, else (none, or a private one
+ * for an explicit call) the private method's NoMethodError or the builtin's ArgumentError. */
+int mrbbc_find_no_name(const MV *recv, const MV *name, int pub) {
+  char buf[256];
+  const char *key = name_cstr(name, buf, sizeof buf);
+  int id = pub ? mrbbc_find_send(recv, key, 0, 0) : mrbbc_find_any(recv, key, 0, 0);
+  if (id >= 0) return id;
+  if (pub && mrbbc_find_any(recv, key, 0, 0) >= 0) send_fail(recv, key, 1);
+  mrbbc_raise("ArgumentError", "no method name given");
+}
+
 static int ivar_defined(const MV *self, const char *key) { return ivar_ref(self, key) != NULL; }
 /* whether the object or class has the instance variable, by the name as stored ("@a", or a hidden one without the @: the CRuby
  * layer's rb_ivar_defined of an extension's internal "metadata") */
@@ -25188,6 +25199,20 @@ void mrbbc_kernel_array(MV *dst, MV *argv, long argc) {
   out = new_ary_value(1);
   mrbbc_ary_push(&out, v);
   rc_fput(dst, out);
+}
+
+/* Kernel#Hash(value): nil and an empty Array are {}, a Hash is itself; an object of the program with to_hash would convert
+ * itself (not lowered), any other value is CRuby's TypeError. */
+void mrbbc_kernel_hash(MV *dst, MV *argv, long argc) {
+  const MV *v = &argv[1];
+  char msg[160];
+  (void)argc;
+  if (tag_of(v) == MRBBC_HASH) { rc_fput(dst, *v); return; }
+  if (tag_of(v) == MRBBC_NIL || (tag_of(v) == MRBBC_ARY && ary_of(v)->len == 0)) { mrbbc_hash_new(dst, 0); return; }
+  if (tag_of(v) == MRBBC_OBJ && user_method(v, "to_hash", 0) >= 0)
+    mrbbc_raise("NotImplementedError", "Hash() of an object with to_hash is not lowered yet");
+  snprintf(msg, sizeof msg, "can't convert %s into Hash", class_name(v));
+  mrbbc_raise("TypeError", msg);
 }
 
 /* Kernel#Float(value) (CRuby's rb_f_float): a Float itself, an Integer converted, a String read strictly (CRuby's
