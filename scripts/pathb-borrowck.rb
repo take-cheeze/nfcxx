@@ -54,7 +54,7 @@ def read_string(text, i)
   q = text.byteindex('"', i)
   if q
     slice = text.byteslice(i, q - i)
-    return [slice.bytes, q + 1] unless slice.include?('\')
+    return [slice.bytes, q + 1] unless slice.include?('\\')
   end
   out = []
   while true
