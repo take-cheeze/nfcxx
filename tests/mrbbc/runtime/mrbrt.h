@@ -423,6 +423,8 @@ void mrbbc_method_unbind(MV *dst, const MV *m);
 void mrbbc_method_bind(MV *dst, const MV *um, const MV *obj);
 void mrbbc_method_bind_call(MV *dst, MV *argv, long argc, long kw);
 void mrbbc_method_bind_call_blk(MV *dst, MV *argv, long argc, const MV *blk, long kw);
+void mrbbc_list_all_objects(void);
+void mrbbc_each_object(MV *dst, const MV *recv, const MV *mod, long argc, const MV *blk);
 void mrbbc_to_enum(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw(MV *ret, MV *argv, long argc);
 void mrbbc_to_enum_kw_size(MV *ret, MV *argv, long argc, const MV *blk);

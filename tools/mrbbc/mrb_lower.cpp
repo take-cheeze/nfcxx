@@ -7529,7 +7529,7 @@ std::string host_const_name(const Shared &sh, const mrb::Irep &irep, const std::
     if (w.op != mrb::OP_GETCONST && w.op != mrb::OP_GETMCNST) return "";
     const std::string name = sym_at(irep, w.args.at(1), w.pc);
     if (name != "File" && name != "Dir" && name != "IO" && name != "FileUtils" && name != "Process" && name != "Open3" &&
-        name != "Base64" && name != "SecureRandom")
+        name != "Base64" && name != "SecureRandom" && name != "ObjectSpace")
       return "";
     if (w.op == mrb::OP_GETMCNST) {
       // `::File`: the OCLASS right before it put Object in the same register
@@ -10537,6 +10537,8 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
   bool native = sh.native_names.count(name) != 0;
   // (a name only a run-time accessor may answer dispatches too, see below)
   bool dispatch = sh.defined.count(name) != 0 || native;
+  // ObjectSpace.each_object on the constant ObjectSpace is the host's also when the program defines a method of the name
+  if (name == "each_object" && sh.host_const_recv == "ObjectSpace") dispatch = false;
   // File.basename(path) and File.extname(path) on the constant File: the host's (mrbbc_send_more) also when the program
   // defines a method of the name (a top-level basename, private on every object): File's singleton method comes first
   if (dispatch && !native && !has_blk && n == 1 && k == 0 && mode == SendMode::kDirect && sh.host_const_recv == "File" &&
@@ -10585,9 +10587,20 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     }
     return;
   }
+  // ObjectSpace.each_object(mod) { } of a program that defines none (mrbbc_each_object; another receiver is a NoMethodError).
+  // Stack objects are off for a program that names it (stk_prepare), so every instance is in the heap it walks.
+  if (name == "each_object" && !dispatch && k == 0 && n <= 1) {
+    const std::string mod = n == 1 ? c.reg(a + 1) : nil_block(c, "eomod" + std::to_string(in.pc) + sfx);
+    const std::string blk = has_blk ? c.reg(block_reg(a, n, 0)) : nil_block(c, "eoblk" + std::to_string(in.pc) + sfx);
+    c.line("(eval (call void &\"mrbbc_each_object\" " + c.reg(a) + " " + c.reg(a) + " " + mod + " (const long " + num(n) + ") " +
+           blk + "))");
+    if (has_blk) emit_block_site(c, c.reg(a), in.pc + in.len);
+    else emit_unwind_check(c);
+    return;
+  }
   // to_enum(:m, args, key: value) (and with a size block): the keyword Hash is the last argument of the Enumerator, which its
   // each passes to the method as keywords (mrbbc_to_enum_kw; the runtime calls mrbbc_user_call_kw, which the program then has)
-  if ((name == "to_enum" || name == "enum_for") && !dispatch && k != 0 && n <= 14) {
+  if ((name == "to_enum" || name == "enum_for") && !dispatch && k != 0 && n <= 15) {
     sh.user_call_kw = true;
     const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, k);
     if (has_blk) {
@@ -10607,7 +10620,7 @@ void lower_send(Ctx &c, Shared &sh, const mrb::Insn &in, const std::string &name
     emit_unwind_check(c);
     return;
   }
-  if ((name == "to_enum" || name == "enum_for") && !dispatch && !has_blk && k == 0 && n <= 14) {
+  if ((name == "to_enum" || name == "enum_for") && !dispatch && !has_blk && k == 0 && n <= 15) {
     const CallArgs ca = emit_call_args(c, "eargv" + std::to_string(in.pc) + sfx, c.reg(a), a, n, 0);
     c.line("(eval (call void &\"mrbbc_to_enum\" " + c.reg(a) + " " + ca.argv + " " + ca.argc + "))");
     emit_unwind_check(c);
@@ -21854,7 +21867,7 @@ void lower_insn(std::tuple<P &...> plans, std::size_t idx) {
           }
         }
         if ((name == "to_enum" || name == "enum_for") && sh.defined.count(name) == 0 && sh.native_names.count(name) == 0 &&
-            n <= 14) {
+            (n <= 14 || (n == 15 && in.op != mrb::OP_SSENDB))) {
           c.line("(copy " + vsize() + " " + c.reg(x[0]) + " " + c.reg(0) + ")");
           lower_send(c, sh, in, name, x[0], n, k, in.op == mrb::OP_SSENDB);
           break;
@@ -22709,6 +22722,17 @@ if ((name == "times" || name == "each_byte") && in.op == mrb::OP_SEND0 && n == 0
       case mrb::OP_SETIV: {
         // R[a] = self.@Syms[b] (GETIV), or self.@Syms[b] = R[a] (SETIV); self is R(0): the main object at the top level
         const std::string raw = sym_at(irep, x[1], in.pc);
+        // (in a `class << self` body of a class, R(0) is the class but the body's self is its singleton class)
+        if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
+          const std::string meta = "scliv" + std::to_string(in.pc);
+          c.add_slot(meta, kV());
+          c.line("(eval (call void &\"mrbbc_singleton_class\" $\"" + meta + "\" " + c.reg(0) + "))");
+          if (in.op == mrb::OP_GETIV)
+            c.line("(eval (call void &\"mrbbc_getiv\" " + c.reg(x[0]) + " $\"" + meta + "\" " + sym_cstr(sh, raw) + "))");
+          else
+            c.line("(eval (call void &\"mrbbc_setiv\" $\"" + meta + "\" " + sym_cstr(sh, raw) + " " + c.reg(x[0]) + "))");
+          break;
+        }
         const std::string sym = sym_ns_arg(sh, raw);
         if (g_no_ic) {
           const std::string name = sym_iv_arg(sh, raw);
@@ -23424,6 +23448,11 @@ void lower_irep(Shared &sh, const mrb::Irep &irep, const std::string &fname, Kin
       }
       if (kind == Kind::Class && (in.op == mrb::OP_ALIAS || in.op == mrb::OP_UNDEF)) continue;
       if (kind == Kind::Class && in.op == mrb::OP_SETCONST && sh.sclass_self.count(&irep) != 0) continue;
+      // in a `class << self` body of a class: an instance variable is the singleton class's, a class variable the class's own
+      // (CRuby's cvar scope skips singleton classes); both are lowered below
+      if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0 &&
+          (in.op == mrb::OP_GETIV || in.op == mrb::OP_SETIV || in.op == mrb::OP_GETCV || in.op == mrb::OP_SETCV))
+        continue;
       // a class or module opened in a `class << self` body of a class (CLASS or MODULE, then the EXEC of its body unless the
       // body is empty): one of the singleton class (mrbbc_class_singleton)
       if (kind == Kind::Class && sh.sclass_self.count(&irep) != 0) {
@@ -26613,6 +26642,17 @@ void forbid_dynamic_mixins(Shared &sh) {
   text.insert(body, "  (eval (call void &\"mrbbc_static_mixins\"))\n");
 }
 
+// A program that calls ObjectSpace.each_object: the runtime's walk needs every object listed (under MMTk only the ones its
+// sweep frees something of are), so mrb_irep_0 says so before it allocates.
+void list_all_objects(Shared &sh) {
+  std::string &text = sh.functions;
+  std::size_t body = text.find("(function \"mrb_irep_0\" ");
+  if (body == std::string::npos) throw std::runtime_error("each_object: the module has no mrb_irep_0");
+  body = text.find('\n', body) + 1;
+  while (text.compare(body, 8, "  (slot ") == 0) body = text.find('\n', body) + 1;
+  text.insert(body, "  (eval (call void &\"mrbbc_list_all_objects\"))\n");
+}
+
 void static_names_table(Shared &sh) {
   for (const std::string &name : sh.defined) symbol_data(sh, name);  // a def's name is a static name too
   for (const auto &named : sh.methods_named) symbol_data(sh, named.first);
@@ -27518,6 +27558,8 @@ std::string lower_module(const mrb::Module &module, const std::string &source_na
   if (g_static_dyn_sends && !g_no_sym_names && sh.functions.find("&\"mrbbc_find_dyn\"") != std::string::npos)
     static_names_table(sh);
   if (sh.static_mixins) forbid_dynamic_mixins(sh);
+  // ObjectSpace.each_object: every object goes on the runtime's list from the start (mrbbc_list_all_objects)
+  if (sh.functions.find("&\"mrbbc_each_object\"") != std::string::npos) list_all_objects(sh);
   if (!sh.sym_id_items.empty()) number_sym_ids(sh);
   if (!options.sym_map.empty()) {
     std::ofstream out(options.sym_map);
