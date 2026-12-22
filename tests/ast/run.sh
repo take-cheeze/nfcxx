@@ -21,6 +21,8 @@
 #                            cases/inline_loops.lua ends in a deep recursion (pcall of an infinite one) that the engine cuts at
 #                            State::max_depth = 1500 levels, a depth it sizes for about 1 KB of C++ stack per level: on Path B it needs
 #                            the stack of the frames of the SSA route (docs/notes/pathb-ssa-qbe.md, "Frames"), not gcc's
+#   - tests/ast/counts/jitbytes.lua  the bytes per line of the JIT's counters and of the count build, exact; no tier takes work
+#                            over in either count run
 #   - tests/ast/jit.cpp      the machine-code tier for loops (docs/notes/ast.md, "JIT") against the interpreter, with its counters;
 #                            the driver cases also run once with the tier on and --jit (the seventh configuration)
 #   - tests/ast/profile/jit_hot.lua  the driver's --jit-profile report (the sampling profiler of the loops, nfcast_jitprof.hpp) names
@@ -222,7 +224,15 @@ for be in $backends; do
       { echo "FAIL $be ast jit tier-up without a C tier"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
     tu NFCAST_JIT_TIERUP=0 && grep -q "jit_tierups=0$" "$out/tierup.err" && grep -q "^tier-osr: runs=0 " "$out/tierup.err" ||
       { echo "FAIL $be ast jit tier-up off"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
-    [ $tu_ok = 1 ] && echo "ok   $be ast jit tier-up: jit_count.lua's loops leave machine code for the C tier at 100 iterations, stay in it when the C tier fails, and never leave with NFCAST_JIT_TIERUP=0"
+    # A count run keeps the C tier out: no tier-up, and the file is the one a run without the tier-up writes.
+    for t in 0 100; do
+      tu NFCAST_JIT_TIERUP=$t NFCAST_JIT_COUNT="$out/tierup.$t.cg" && grep -q "jit_tierups=0$" "$out/tierup.err" &&
+        grep -q "^tier-osr: runs=0 " "$out/tierup.err" && grep -q " compiles=0 " "$out/tierup.err" ||
+        { echo "FAIL $be ast jit counts with the tier-up at $t"; cat "$out/tierup.out" "$out/tierup.err"; tu_ok=0; fail=1; }
+    done
+    cmp -s <(grep -v '^pid:' "$out/tierup.0.cg") <(grep -v '^pid:' "$out/tierup.100.cg") ||
+      { echo "FAIL $be ast jit counts: the tier-up changed the counts"; tu_ok=0; fail=1; }
+    [ $tu_ok = 1 ] && echo "ok   $be ast jit tier-up: jit_count.lua's loops leave machine code for the C tier at 100 iterations, stay in it when the C tier fails, and never leave with NFCAST_JIT_TIERUP=0 or in a count run"
     # With the profile on too (NFCAST_TIER_PROFILE, NFCXX_PROFILE), the samples go into the profile file as the 0xFFFFFFFB chunk
     # (docs/notes/profile-format.md, "JIT instruction samples"), which only it names the loop in by its long name.
     rm -f "$out/jitprof.prof"
@@ -317,6 +327,19 @@ for be in $backends; do
       else
         echo "FAIL $be ast sql counts"; head -10 "$cdir"/sql*.log | grep -v prelinker; fail=1
       fi
+    fi
+    # The bytes of the JIT's counters (docs/notes/ast.md, "JIT counts") against the count build's, on one program: exact figures for
+    # both. And with the line counts no compiled tier runs, so that the file has the whole program.
+    jb() { (cd tests/ast/counts && env NFCXX_BACKEND=$be NFCAST_TIER=sync NFCAST_TIER_THRESHOLD=100 NFCAST_TIER_CACHE="$out/tcache/jitbytes" "$@"); }
+    if jb NFCAST_COUNT_LINES="$cdir/jitbytes.cg" "$cdir/driver" --stats --jit jitbytes.lua > "$out/jitbytes.out" 2> "$out/jitbytes.err" &&
+       grep -q " compiles=0 " "$out/jitbytes.err" && grep -q "jit_compiled=0 " "$out/jitbytes.err" &&
+       python3 -I tests/ast/counts/lines.py jitinterp "$cdir/jitbytes.cg" &&
+       jb NFCAST_JIT_COUNT="$out/jitbytes.cg" "$out/driver" --stats --jit jitbytes.lua > "$out/jitbytes.jit.out" 2> "$out/jitbytes.jit.err" &&
+       cmp -s "$out/jitbytes.out" "$out/jitbytes.jit.out" && grep -q " compiles=0 " "$out/jitbytes.jit.err" &&
+       python3 -I tests/ast/counts/lines.py jit "$out/jitbytes.cg"; then
+      echo "ok   $be ast jit byte counts: the JIT's bytes per line of tests/ast/counts/jitbytes.lua are the interpreter's, no tier taking work over"
+    else
+      echo "FAIL $be ast jit byte counts"; cat "$out/jitbytes.err" "$out/jitbytes.jit.err" 2>/dev/null; fail=1
     fi
   fi
   [ $cnt_ok = 1 ] && echo "ok   $be ast node counts: tests/ast/counts/loop.lua makes 28 node evaluations in the count build (-DNFCAST_COUNT_NODES), 0 in the default build"

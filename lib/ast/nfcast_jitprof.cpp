@@ -674,12 +674,24 @@ struct CountRec {
   std::uint64_t* live = nullptr;     // the counters while the code is mapped
   std::vector<std::uint64_t> kept;   // their copy once it is freed
   bool freed = false;
+  std::map<int, std::pair<std::uint64_t, std::uint64_t>> redo;  // per line: the bytes of the deopted units (count_redo)
   IrDesc desc{};
   bool in_ir = false;
   std::string str;
   std::vector<std::uint32_t> cost, call;
   std::uint8_t on = 0;
   const std::uint64_t* counts() const { return freed ? kept.data() : live; }
+  // Per line: {bytes read, bytes written}.
+  std::map<int, std::pair<std::uint64_t, std::uint64_t>> bytes() const {
+    std::map<int, std::pair<std::uint64_t, std::uint64_t>> per = redo;
+    const std::uint64_t* cnt = counts();
+    for (const Code::CountInsn& in : insns)
+      if ((in.lb || in.sb) && cnt[in.seg]) {
+        per[in.line].first += in.lb * cnt[in.seg];
+        per[in.line].second += in.sb * cnt[in.seg];
+      }
+    return per;
+  }
 };
 
 struct CountBook {
@@ -792,6 +804,14 @@ void count_unregister(Code& c) {
   c.count_rec = nullptr;
 }
 
+void count_redo(const Code& c, int line, std::uint32_t lb, std::uint32_t sb) {
+  CountBook& bk = count_book();
+  std::lock_guard<std::mutex> lk(bk.mu);
+  auto& e = static_cast<CountRec*>(c.count_rec)->redo[line];
+  e.first += lb;
+  e.second += sb;
+}
+
 namespace count {
 
 bool enabled() {
@@ -833,6 +853,11 @@ LoopCounts counts_of(const CountRec& r) {
     lc.ir += n;
     lc.line_ir[in.line] += n;
   }
+  lc.line_bytes = r.bytes();
+  for (const auto& e : lc.line_bytes) {
+    lc.load_bytes += e.second.first;
+    lc.store_bytes += e.second.second;
+  }
   return lc;
 }
 }  // namespace
@@ -864,7 +889,7 @@ bool write(const std::string& path_in) {
   const char* ins = std::getenv("NFCAST_JIT_COUNT_INSTR");
   bool instr = ins && *ins && std::strcmp(ins, "0") != 0;
   std::string body;
-  std::uint64_t total = 0;
+  std::uint64_t total = 0, total_lb = 0, total_sb = 0;
   {
     CountBook& bk = count_book();
     std::lock_guard<std::mutex> lk(bk.mu);
@@ -879,15 +904,30 @@ bool write(const std::string& path_in) {
       total += self;
       body += "\nob=nfcast JIT\nfl=" + r.chunk + "\nfn=" + r.symbol + "\n";
       char a[32];
+      // a cost line: Ir Dlb Dsb, and no stack or unsized traffic (as the interpreters' line counts)
+      auto cost = [](std::uint64_t ir, std::uint64_t lb, std::uint64_t sb) {
+        return std::to_string(ir) + " " + std::to_string(lb) + " " + std::to_string(sb) + " 0 0 0\n";
+      };
+      for (const auto& e : r.bytes()) {
+        total_lb += e.second.first;
+        total_sb += e.second.second;
+      }
       if (instr) {
         for (const Code::CountInsn& in : r.insns) {
-          if (!cnt[in.seg]) continue;
+          std::uint64_t n = cnt[in.seg];
+          if (!n) continue;
           std::snprintf(a, sizeof a, "0x%llx ", static_cast<unsigned long long>(r.base + in.offset));
-          body += a + std::to_string(in.line) + " " + std::to_string(cnt[in.seg]) + "\n";
+          body += a + std::to_string(in.line) + " " + cost(n, in.lb * n, in.sb * n);
+        }
+        for (const auto& e : r.redo) {  // no instruction of the loop made these: at the address of its first one
+          std::snprintf(a, sizeof a, "0x%llx ", static_cast<unsigned long long>(r.base + r.insns.front().offset));
+          body += a + std::to_string(e.first) + " " + cost(0, e.second.first, e.second.second);
         }
       } else {
+        std::map<int, std::pair<std::uint64_t, std::uint64_t>> by = r.bytes();
         for (const auto& e : per)
-          if (e.second) body += std::to_string(e.first) + " " + std::to_string(e.second) + "\n";
+          if (e.second) by[e.first];  // every line that ran or moved bytes
+        for (const auto& e : by) body += std::to_string(e.first) + " " + cost(per[e.first], e.second.first, e.second.second);
       }
       for (std::size_t k = 0; k < r.calls.size(); ++k) {
         std::uint64_t n = cnt[r.calls[k].seg];
@@ -904,8 +944,11 @@ bool write(const std::string& path_in) {
 #if defined(__linux__) || defined(__APPLE__)
   pid = static_cast<long>(getpid());
 #endif
-  std::fprintf(f, "# callgrind format\nversion: 1\ncreator: nfcast JIT counters\npid: %ld\npart: 1\n\npositions: %s\nevents: Ir\n"
-               "summary: %llu\ntotals: %llu\n", pid, instr ? "instr line" : "line", static_cast<unsigned long long>(total), static_cast<unsigned long long>(total));
+  std::fprintf(f, "# callgrind format\nversion: 1\ncreator: nfcast JIT counters\npid: %ld\npart: 1\n\npositions: %s\n"
+               "events: Ir Dlb Dsb Slb Ssb Du\nsummary: %llu %llu %llu 0 0 0\ntotals: %llu %llu %llu 0 0 0\n", pid,
+               instr ? "instr line" : "line", static_cast<unsigned long long>(total), static_cast<unsigned long long>(total_lb),
+               static_cast<unsigned long long>(total_sb), static_cast<unsigned long long>(total),
+               static_cast<unsigned long long>(total_lb), static_cast<unsigned long long>(total_sb));
   std::fputs(body.c_str(), f);
   return std::fclose(f) == 0;
 }
@@ -917,6 +960,7 @@ void reset() {
   for (auto& r : bk.recs) {
     if (r->freed && !r->in_ir) continue;  // a record given to the --profile-ir runtime stays: it holds its descriptor
     if (r->live) std::memset(r->live, 0, 8 * r->nseg);
+    r->redo.clear();
     keep.push_back(std::move(r));
   }
   bk.recs.swap(keep);

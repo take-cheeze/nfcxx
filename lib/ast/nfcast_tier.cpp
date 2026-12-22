@@ -3307,6 +3307,23 @@ int osr_run(State& S, Frame& f, Version* v, const TierLoopState& st) {
   return 2;
 }
 
+// A count build writing its line counts (NFCAST_COUNT_LINES): compiled code counts nothing there, so no tier takes work over.
+bool counting_lines() {
+#ifdef NFCAST_COUNT_NODES
+  static const bool on = [] {
+    const char* p = std::getenv("NFCAST_COUNT_LINES");
+    return p && *p;
+  }();
+  return on;
+#else
+  return false;
+#endif
+}
+
+// A count run keeps the C tier out: its code counts nothing, so what it took over would be missing from the counts (of the lines, or
+// of the JIT's loops: NFCAST_JIT_COUNT, NFCXX_PROFILE_IR).
+bool counting(const TierState* T) { return counting_lines() || (T->opt.jit && jit::count::enabled()); }
+
 bool want_compile(TierState* T, TierProto* tp, std::uint32_t count, std::uint32_t threshold) {
   if (T->opt.mode == TierOptions::Off) return false;
   if (count < threshold) return false;
@@ -3358,7 +3375,8 @@ bool tier_dispatch(State& S, Closure* cl, Value* args, int n, Rets& out) {
   if (matched) return false;  // it ran and fell back (already counted)
   ++tp->calls;
   std::vector<Ty> sig;
-  if (!given_up && want_compile(T, tp, tp->calls, T->opt.threshold) && signature(args, n, p->nparams, sig) && !find_version(tp, sig)) {
+  if (!given_up && want_compile(T, tp, tp->calls, T->opt.threshold) && signature(args, n, p->nparams, sig) && !find_version(tp, sig) &&
+      !counting(T)) {
     request(S, tp, cl, sig);
     bool ready2 = false, given2 = false;
     if (try_versions(S, tp, cl, args, n, out, &ready2, &matched, &given2)) return true;  // a synchronous compile is ready now
@@ -3389,7 +3407,7 @@ void tier_backedge(Frame& f) {
     if (t == Y_UNK) return;
     sig.push_back(t);
   }
-  if (find_version(tp, sig)) return;
+  if (find_version(tp, sig) || counting(T)) return;
   request(S, tp, f.cl, sig);
 }
 
@@ -3452,7 +3470,7 @@ int jit_take_over(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& s
   if (tl->jit_refused || !edge) return 0;
   if (++tl->jit_edges < T->opt.loop_threshold) return 0;
   std::string why;
-  std::unique_ptr<jit::Code> c = jit::compile(loop, st.kind, f, why, T->opt.osr ? T->opt.jit_tierup : 0);
+  std::unique_ptr<jit::Code> c = jit::compile(loop, st.kind, f, why, T->opt.osr && !jit::count::enabled() ? T->opt.jit_tierup : 0);
   if (!c) {
     tl->jit_refused = true;
     ++S.stats.jit_refused;
@@ -3469,7 +3487,7 @@ int tier_osr(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& st, bo
 int tier_loop(Frame& f, Node* loop, TierLoop*& hook, TierLoopState& st, bool edge) {
   State& S = *f.S;
   TierState* T = S.tier;
-  if (T->opt.mode == TierOptions::Off || (!T->opt.osr && !T->opt.jit) || f.inlined) return 0;
+  if (T->opt.mode == TierOptions::Off || (!T->opt.osr && !T->opt.jit) || f.inlined || counting_lines()) return 0;
   TierLoop* tl = hook;
   if (!tl) {
     Proto* p = f.cl->proto;
@@ -3529,7 +3547,7 @@ int tier_osr(State& S, Frame& f, Node* loop, TierLoop* tl, TierLoopState& st, bo
       }
     }
   }
-  if (edge && tl->edges >= tl->next_try && tl->vers.size() < kMaxVersions) {
+  if (edge && tl->edges >= tl->next_try && tl->vers.size() < kMaxVersions && !counting(T)) {
     Proto* p = f.cl->proto;
     TierProto* tp = p->tier ? p->tier : new_tier_proto(S, p);
     osr_request(S, tp, tl, f, loop, st.kind);

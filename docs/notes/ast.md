@@ -1030,7 +1030,8 @@ for its own signals, but a signal that arrives while `stop()` puts it back may b
 
 The sampler above says where the time goes, roughly; the counters say exactly how often every instruction of a compiled loop ran, and
 so the instructions retired (Ir) per Lua line, as callgrind counts them (`lib/ast/nfcast_jit.cpp`, `add_counters`; the runtime is in
-`lib/ast/nfcast_jitprof.cpp`, `count`). Opt-in, read when the first loop is compiled:
+`lib/ast/nfcast_jitprof.cpp`, `count`). The file also has the bytes each line reads and writes (below). Opt-in, read when the
+first loop is compiled:
 
 - `NFCAST_JIT_COUNT=FILE` (`%p` in the name is the process id): the counts are written at exit in callgrind's format, a function per
   loop (its `nfcast_jit:<chunk>:<line>:<kind>` symbol), its Lua lines, and its calls of the interpreter's helpers (`jit_pow`,
@@ -1041,9 +1042,27 @@ so the instructions retired (Ir) per Lua line, as callgrind counts them (`lib/as
   A call edge from a loop names the helper by the JIT's name for it (`nfcast::jit::jit_pow`), not by the compiled function's name
   in that file (EDG's name of a function in an anonymous namespace), so the two are not joined.
 - From C++: `jit::count::enable(path)`, `enabled()`, `for_each(f)` (per loop: its Ir, its Ir per line, and every instruction's count,
-  offset and line; the loops whose code is gone are kept), `write(path)`, `reset()`.
+  offset and line, and its bytes per line; the loops whose code is gone are kept), `write(path)`, `reset()`.
 
 With it off, nothing changes: the code is the same bytes, and `compile` reads the variables once.
+
+**Bytes.** The file's events are those of "Counts per line": `Ir Dlb Dsb Slb Ssb Du` (the last three are 0), so `prof2sql`
+imports it and `complexity` fits the bytes. `Dlb` and `Dsb` mean what they mean there, not what the machine code moves: 16 for a
+table element read or stored (an element tested in a condition, or copied into a store, is a read), and 16 for the global a
+call of a global function reads. Locals, upvalues and registers count nothing. No counter is added for them: the encoder notes
+which instructions make an access, and each ran as often as its segment. An access the code leaves to the interpreter (a deopt:
+a store that grows the table, a nil, an element of another kind) is added when it leaves, so those figures too are the
+interpreter's. `tests/ast/counts/jitbytes.lua` checks both against exact figures: after the takeover the JIT's bytes of a line
+are the count build's for the same iterations. What is not there: the iterations before the takeover (`loop_threshold` of them,
+run by the interpreter), the functions the loops call, loops the JIT refuses, and the rest of an iteration (and of the loop)
+that the interpreter finishes after a call returned another kind of value. The `NFCXX_PROFILE_IR` path has no bytes for the
+loops: the byte events of that runtime are machine bytes, and the two are not mixed.
+
+**The C tier stays out of a count run.** The C++ it generates counts nothing, so what it took over would be missing from the
+file. While the JIT counts (`NFCAST_JIT_COUNT`, `NFCXX_PROFILE_IR` or `count::enable`, with the JIT on), it compiles no
+function and no loop and the loops do not tier up ("JIT tier-up"), so the counts go on for as long as a loop runs. Loops the
+JIT refuses stay interpreted. Counting in the C tier was not done: there is no instruction count to give it (the C++ compiler
+decides what each line becomes), and nothing of the cache would change.
 
 **How.** The code is generated as before; then it is laid out again with an update before each segment, a straight run of the code
 entered only at its first instruction: the entry, every jump target, the instruction after every conditional jump, jump and return.
@@ -1079,7 +1098,7 @@ It is the same cost, for the same reason, as `--profile-ir`'s (docs/notes/profil
 
 **Limits.** The counters are plain adds, as the loops run on the thread that compiled them; two threads running one loop's code at
 once could lose an update. A loop compiled before counting was switched on has no counters. Only the loops are counted: the
-interpreter and the C tier are not (`--profile-ir` counts the interpreter when it is built with it).
+interpreter is not (`--profile-ir` counts it when it is built with it; a count build counts it by line).
 
 ### JIT tier-up: the loop's count asks the C tier for it
 
@@ -1120,7 +1139,8 @@ alone does and a long one gains the C tier's speed:
 | the first loop, 1.6 billion iterations | 3.20 s | 3.22 s | 3.30 s | 3.16 s | 2.64 s |
 
 `tests/ast/run.sh` runs `jit_count.lua` with `NFCAST_JIT_TIERUP=100` (three of its loops are taken over by the C tier, with the same
-output), without a C tier (each loop leaves once, then stays in machine code), and with `NFCAST_JIT_TIERUP=0`.
+output), without a C tier (each loop leaves once, then stays in machine code), with `NFCAST_JIT_TIERUP=0`, and in a count run
+(`NFCAST_JIT_COUNT`: no tier-up, and the same file whatever the threshold; see "JIT counts").
 
 ## Bytecode
 
@@ -1542,8 +1562,9 @@ complexity runs.db
 - The unit depends on the interpreter, so do not mix or compare the two. The AST interpreter counts node evaluations (the lines
   add up to `node_evals`). The bytecode interpreter counts instructions dispatched (an `MMBIN` that the arithmetic before it skips
   is not one).
-- Run it with the tier and the JIT off (their default): what they run as native code counts nothing. The growth of a line belongs
-  to the program, not to the interpreter that runs it.
+- What the C tier and the JIT run as native code counts nothing, so while `NFCAST_COUNT_LINES` is set neither takes work over
+  (whatever `NFCAST_TIER` and `--jit` say): the file holds the whole run. The growth of a line belongs to the program, not to
+  the interpreter that runs it. For the loops' machine instructions, see "JIT counts".
 - Bytes (`Dlb` read, `Dsb` written) are what the script reaches in tables, strings and `string.buffer`/ffi buffers, not what the
   interpreter's machine code moves: 16 for a table value (a global, a field and a method looked up among them), a string's
   length. Locals and registers count nothing. A built-in counts the sizes it was given: the elements `table.insert`, `remove`,

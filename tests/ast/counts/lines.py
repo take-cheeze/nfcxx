@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Checks the counts per line of a count build (docs/notes/ast.md, "Counts per line") of tests/ast/counts/*.lua.
+"""Checks the counts per line of a count build (docs/notes/ast.md, "Counts per line") of tests/ast/counts/*.lua, and of
+jitbytes.lua the bytes of the count build and of the JIT's counters (docs/notes/ast.md, "JIT counts").
 
     lines.py ast FILE NODE_EVALS   the AST interpreter: the lines add up to State::stats.node_evals
     lines.py bytecode FILE         the bytecode interpreter: instructions per line, as luac -l places them
     lines.py bytes FILE            either interpreter on bytes.lua: the bytes read and written per line
     lines.py grow FILE             either interpreter on grow.lua: table growth, next's scan, pattern re-reads, ffi strings
     lines.py sql FILE OUTPUT       sql.lua (the SQL machine): per statement and instruction, against OUTPUT (sql.stats, sql.listing)
+    lines.py jitinterp FILE        the AST interpreter on jitbytes.lua: the bytes per line
+    lines.py jit FILE              NFCAST_JIT_COUNT on jitbytes.lua with NFCAST_TIER_THRESHOLD=100: the bytes per line of the loops
 """
 import sys
 
@@ -13,9 +16,12 @@ import sys
 def read(path):
     """Returns ({(function, line): count}, {line: (loaded, stored)})."""
     counts, traffic, total, fn = {}, {}, None, None
+    call = False
     for line in open(path):
         line = line.strip()
-        if line.startswith("totals:"):
+        if line.startswith("calls=") or call:  # a call record of the JIT's file: not a cost of the line
+            call = not call
+        elif line.startswith("totals:"):
             total = int(line.split()[1])
         elif line.startswith("fn="):
             fn = line[3:]
@@ -141,13 +147,43 @@ def sql(path, output):
             assert [n for op, n in mine.values() if op == "Program"] == [100 + sub_steps] and sub_steps == 1600, (sub_steps, mine)
 
 
+# jitbytes.lua. The interpreter runs 1000 iterations of each loop. Line 6 and 7 store one element each. Line 17 reads a[k] 1000
+# times and b[k] 950 times; line 22 reads two elements for 500 values of i and one for the other 500; line 25 reads the global id.
+INTERP = {
+    5: (0, 3 * 16000),
+    6: (0, 16),
+    7: (0, 16),
+    9: (0, 16000),
+    12: (16000, 16000),
+    13: (32000, 16000),
+    17: (16000 + 950 * 16, 0),
+    18: (16000, 0),
+    22: (500 * 32 + 500 * 16, 0),
+    25: (16000, 0),
+    27: (48, 0),  # print, a[1000], c[1000]
+}
+# The machine code takes each loop over after 100 iterations, so it counts the other 900 as the interpreter does: 9/10 of the
+# lines above (line 17: b[k] is read for every one of those). The stores of lines 9, 12 and 13 into growing arrays, the nil of
+# line 18 and the float of line 22 are accesses the code leaves to the interpreter.
+JIT = {
+    5: (0, 3 * 14400),
+    9: (0, 14400),
+    12: (14400, 14400),
+    13: (28800, 14400),
+    17: (28800, 0),
+    18: (14400, 0),
+    22: (450 * 32 + 450 * 16, 0),
+    25: (14400, 0),
+}
+
+
 def main():
     if sys.argv[1] == "sql":
         return sql(sys.argv[2], sys.argv[3])
     kind, (counts, traffic) = sys.argv[1], read(sys.argv[2])
-    if kind in ("bytes", "grow"):
+    if kind in ("bytes", "grow", "jitinterp", "jit"):
         got = {at: t for at, t in traffic.items() if t != (0, 0)}
-        want = BYTES if kind == "bytes" else GROW
+        want = {"bytes": BYTES, "grow": GROW, "jitinterp": INTERP, "jit": JIT}[kind]
         assert got == want, {at: (got.get(at), want.get(at)) for at in got.keys() | want.keys() if got.get(at) != want.get(at)}
         return
     by_line = {}
