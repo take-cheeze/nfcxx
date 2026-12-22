@@ -50,12 +50,16 @@ enum Form : uint8_t {
 	F_LI, F_LLA, F_LGA, F_CALL, F_TAIL, F_J, F_JAL, F_JR, F_JALR, F_FENCE, F_CSRR, F_CSRW, F_CSR3, F_CSRI, F_RDCSR,
 };
 
-struct Insn {
-	Form form;
-	uint32_t op;
-	uint8_t size = 0; // shift bits, F_EXTEND's shift, a conversion's register kinds
+struct Insn { // (no padding between the fields: the borrow checker reads a copy of it as uninitialized)
+	uint32_t op = 0;
 	uint32_t imm_op = 0; // F_R: the form with an immediate, or 0
+	Form form = F_FIXED;
+	uint8_t size = 0; // shift bits, F_EXTEND's shift, a conversion's register kinds
 	bool rm = false;  // takes a rounding mode
+
+	Insn() = default;
+	Insn(Form form, uint32_t op, uint8_t size = 0, uint32_t imm_op = 0, bool rm = false)
+		: op(op), imm_op(imm_op), form(form), size(size), rm(rm) {}
 };
 
 struct Table {
@@ -69,8 +73,8 @@ struct Table {
 			uint32_t bits;
 		} order[] = {{"", 0}, {".aq", 2}, {".rl", 1}, {".aqrl", 3}};
 		for (auto &o : order)
-			for (int d = 0; d < 2; d++)
-				t[n + (d ? ".d" : ".w") + o.suffix] = {f, r(f5 << 2 | o.bits, d ? 3 : 2, 0x2f)};
+			for (uint32_t d = 0; d < 2; d++)
+				t[n + (d ? ".d" : ".w") + o.suffix] = {f, r(f5 << 2 | o.bits, 2 + d, 0x2f)};
 	}
 
 	Table() {
