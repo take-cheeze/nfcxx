@@ -28,6 +28,12 @@
     tests/pathb-i386/realmode.sh
     tests/determinism/run.sh
     tests/float-to-int/run.sh
+- name: driver suites (tests/driver-*, tests/nfcxx-*; Path B and gcc options)
+  pathb: true
+  mrbbc: true   # the driver as it is installed: with its compiled helpers
+  run: |
+    tests/driver-suites.sh
+    NFCXX_BACKEND=pathb tests/cxx-driver/run.sh
 - name: "mruby scripts and lean-pathb (Lean LCNF to Path B: runtime, tier, Lean-generated fixtures)"
   # No Path B harness on purpose: with it, tests/mruby's pathb-qbe-emit oracle (tests/mruby/oracle) refuses file-scope asm
   # (exit 3) that scripts/pathb-qbe-emit.rb accepts (exit 0). lean-pathb does not need it either.
