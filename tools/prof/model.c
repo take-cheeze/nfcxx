@@ -3,7 +3,14 @@
  *   model DB [RUN]
  *
  * For each site of RUN (default: the latest run) it estimates whether the site is compute- or memory-bound. These are
- * PROXIES, not measurements (no hardware counters exist here):
+ * estimates, not measurements of the memory system (no hardware counters exist here). When the run has a --profile-ir file
+ * with the byte events (ir_lines, NFCXX_PROFILE_IR_BYTES=1), the rows are its functions:
+ *   work     = the instructions of the function's own code
+ *   traffic  = the bytes its instructions loaded and stored, the stack's left out
+ * and the efficiency is given where a site of the same name (and no second function of that name) has a time. The bytes
+ * are those between registers and memory, but the bandwidth is the DRAM's: the roof is the one for data that misses every
+ * cache, so a "memory" bound is the pessimistic case. An efficiency can pass 100%, by that and by the peak's 1 IPC.
+ * Without them the rows are the sites, with PROXIES:
  *   work     = self_instructions, the instructions of the site's own code (callgrind, see prof2sql)
  *   traffic  = alloc_bytes, the bytes the site requested from the heap (a stand-in for memory traffic)
  *   peak     = the core clock in GHz x 1 instruction per cycle (the machine record's clock)
@@ -39,6 +46,64 @@ static double machine_value(const char *text, const char *label) {
   }
 }
 
+/* The rows of a run that has the bytes: one per function of ir_lines. Returns 0 when printed, 1 on an error, and -1 when
+ * the run (or the database) has no bytes, so the sites are the rows. CLOCK_GHZ and BW_GBS are negative when not measured. */
+static int model_lines(sqlite3 *db, sqlite3_int64 run, double clock_ghz, double bw_gbs) {
+  sqlite3_stmt *st = NULL;
+  int rc, have = 0, roofs = clock_ghz > 0 && bw_gbs > 0;
+  double peak = clock_ghz, balance = roofs ? clock_ghz / bw_gbs : 0;
+  long long unsized = 0;
+  if (sqlite3_prepare_v2(db, "SELECT 1 FROM ir_lines WHERE run_id = ?1 AND load_bytes IS NOT NULL LIMIT 1;", -1, &st, NULL) !=
+      SQLITE_OK)
+    return -1; /* a database from before ir_lines */
+  sqlite3_bind_int64(st, 1, run);
+  have = sqlite3_step(st) == SQLITE_ROW;
+  sqlite3_finalize(st);
+  if (!have) return -1;
+  if (sqlite3_prepare_v2(db,
+        "WITH f AS (SELECT object, function, SUM(instructions) AS work, SUM(load_bytes + store_bytes) AS traffic,"
+        "                  SUM(unsized) AS unsized FROM ir_lines WHERE run_id = ?1 GROUP BY object, function)"
+        " SELECT function, work, traffic, unsized,"
+        "   CASE WHEN (SELECT COUNT(*) FROM f AS g WHERE g.function = f.function) = 1"
+        "         AND (SELECT COUNT(*) FROM sites WHERE run_id = ?1 AND name = f.function) = 1"
+        "        THEN (SELECT exclusive_ns FROM sites WHERE run_id = ?1 AND name = f.function) END"
+        " FROM f ORDER BY traffic DESC, work DESC, function, object;", -1, &st, NULL) != SQLITE_OK)
+    return fail("prepare");
+  sqlite3_bind_int64(st, 1, run);
+  printf("run %lld: roofline from --profile-ir (work = instructions, traffic = bytes loaded and stored, stack left out)\n",
+         (long long)run);
+  if (roofs) {
+    printf("  peak %.2f G instr/s (clock x 1 IPC), DRAM bandwidth %.2f GB/s, balance %.3f instr/byte\n", peak, bw_gbs, balance);
+    printf("  the roof takes every byte to come from DRAM: \"memory\" is the pessimistic case\n");
+    printf("  eff can pass 100%%: a core retires more than 1 instruction a cycle, and cached data is faster than DRAM\n");
+  } else {
+    printf("  no clock or bandwidth in the machine record (add the lines to a profile taken with NFCXX_PROFILE_BENCH=1)\n");
+  }
+  printf("%-20s %12s %12s %12s %12s %8s %s\n", "function", "work(Ir)", "traffic(B)", "intensity", "attainable", "eff",
+         "bound");
+  while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+    const char *name = (const char *)sqlite3_column_text(st, 0);
+    double work = (double)sqlite3_column_int64(st, 1);
+    double traffic = (double)sqlite3_column_int64(st, 2);
+    double excl_ns = (double)sqlite3_column_int64(st, 4); /* 0 when there is no site */
+    char intensity_s[32] = "inf", attainable_s[32] = "n/a", eff_s[32] = "n/a";
+    const char *bound = "n/a";
+    unsized += sqlite3_column_int64(st, 3);
+    if (traffic > 0) snprintf(intensity_s, sizeof intensity_s, "%.4f", work / traffic);
+    if (roofs) {
+      int compute = traffic <= 0 || work / traffic >= balance;
+      double attainable = compute ? peak : bw_gbs * (work / traffic);
+      snprintf(attainable_s, sizeof attainable_s, "%.2f", attainable);
+      bound = compute ? "compute" : "memory";
+      if (excl_ns > 0 && attainable > 0) snprintf(eff_s, sizeof eff_s, "%.1f%%", 100.0 * (work / excl_ns) / attainable);
+    }
+    printf("%-20s %12.0f %12.0f %12s %12s %8s %s\n", name, work, traffic, intensity_s, attainable_s, eff_s, bound);
+  }
+  sqlite3_finalize(st);
+  if (unsized > 0) printf("  %lld accesses of unknown size are not in the traffic\n", unsized);
+  return rc == SQLITE_DONE ? 0 : fail("read error");
+}
+
 int main(int argc, char **argv) {
   sqlite3 *db = NULL;
   sqlite3_stmt *st = NULL;
@@ -68,6 +133,12 @@ int main(int argc, char **argv) {
   sqlite3_finalize(st);
   clock_ghz = machine_value(machine, "clock");
   bw_gbs = machine_value(machine, "mem bandwidth");
+  rc = model_lines(db, run, clock_ghz, bw_gbs);
+  if (rc >= 0) {
+    free(machine_copy);
+    sqlite3_close(db);
+    return rc;
+  }
   if (clock_ghz < 0 || bw_gbs < 0) {
     printf("run %lld: no clock or bandwidth in the machine record (profile with NFCXX_PROFILE_BENCH=1)\n", (long long)run);
     free(machine_copy);

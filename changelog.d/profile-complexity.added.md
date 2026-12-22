@@ -1,0 +1,1 @@
+- `tools/prof/complexity` reports how instructions, bytes, time and allocations grow over runs at several input sizes, imported with `prof2sql --size N` (docs/notes/profiler-model.md).
