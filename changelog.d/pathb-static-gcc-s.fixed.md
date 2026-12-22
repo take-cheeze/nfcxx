@@ -1,0 +1,1 @@
+- Path B `-static` links work again: they failed with `cannot find -lgcc_s` (GCC ships no static `libgcc_s`); `-static` now takes `libgcc_eh` for it.
