@@ -2,11 +2,12 @@
 # Path B to Veryl (prototype, docs/notes/veryl-hls.md): one function of a stage 2 IR module becomes a state machine.
 # The IR is first put in SSA form (scripts/pathb-ssa.rb). Operations are wires, so dependent ones chain within a cycle;
 # phi values and loaded data are registers. A state lasts until it needs a RAM port a second time, data it has only just
-# asked for, or a register that changes at the clock edge. No pipelining. A pointer parameter is a memory port:
+# asked for, or a register that changes at the clock edge. Innermost straight-line loops that touch each memory once are
+# pipelined, one iteration a cycle (--no-pipeline: not). A pointer parameter is a memory port:
 # synchronous RAM of --depth elements outside the module, read data one cycle after the address. An index outside it
 # raises o_error.
 # Anything not handled is refused (exit 3), never dropped.
-#   scripts/pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] FILE.ir > kernel.veryl
+#   scripts/pathb-veryl-emit.rb --top=NAME --depth=N [--module=NAME] [--no-pipeline] FILE.ir > kernel.veryl
 require "rbconfig"
 
 def refuse(why)
@@ -17,7 +18,8 @@ end
 opts = {}
 file = nil
 ARGV.each do |arg|
-  if arg =~ /\A--(top|depth|module)=(.+)\z/ then opts[$1] = $2
+  if arg == "--no-pipeline" then opts["no-pipeline"] = true
+  elsif arg =~ /\A--(top|depth|module)=(.+)\z/ then opts[$1] = $2
   else file = arg
   end
 end
@@ -68,6 +70,51 @@ ret_width = ret == "void" ? 0 : int_type.call(ret)[0]
 refuse "a local that stays in memory" if fn.any? { |x| x.is_a?(Array) && x[0] == "slot" }
 blocks = fn.select { |x| x.is_a?(Array) && x[0] == "bb" }.to_h { |x| [x[1], x.drop(2)] }
 
+# If-conversion: a branch whose arms only compute (what `&&` and `?:` leave) becomes muxes in one block, so it costs no
+# cycle and a loop around it stays straight-line.
+successors = lambda do |label|
+  t = blocks[label].last
+  t[0] == "br" ? [t[1]] : t[0] == "condbr" ? [t[2], t[3]] : []
+end
+loop do
+  preds = Hash.new { |h, k| h[k] = [] }
+  blocks.each_key { |l| successors.call(l).each { |to| preds[to] << l } }
+  pure = lambda do |l, from|
+    preds[l] == [from] && blocks[l][-1][0] == "br" &&
+      blocks[l][0...-1].all? { |i| i[0] == "let" && i[3][0] != "load" }
+  end
+  found = blocks.keys.filter_map do |b|
+    t = blocks[b].last
+    next unless t[0] == "condbr" && t[2] != t[3]
+    arms = [t[2], t[3]]
+    joins = arms.map { |a| pure.call(a, b) ? blocks[a][-1][1] : nil }
+    join = if joins[0] && joins[0] == joins[1] then joins[0]
+           elsif joins[0] == arms[1] then arms[1]
+           elsif joins[1] == arms[0] then arms[0]
+           end
+    next unless join && join != b
+    from = arms.map { |a| a == join ? b : a } # the predecessor of the join on each side
+    next unless preds[join].sort == from.sort
+    [b, t[1], arms, join, from]
+  end.first
+  break unless found
+  b, cond, arms, join, from = found
+  body = blocks[b][0...-1]
+  arms.each { |a| body += blocks.delete(a)[0...-1] unless a == join }
+  blocks.delete(join).each do |i|
+    if i[0] == "phi"
+      pick = from.map { |f| i.drop(3).find { |x| x[0] == f }[1] }
+      body << ["let", i[1], i[2], ["select", cond, *pick]]
+    else
+      body << i
+    end
+  end
+  blocks[b] = body
+  blocks.each_value do |instrs|
+    instrs.each { |i| i.drop(3).each { |x| x[0] = b if x[0] == join } if i[0] == "phi" }
+  end
+end
+
 registers = [] # [name, width]: phi values and the value each load last read
 wires = []     # [name, width]: everything else, so dependent operations chain within a cycle
 addresses = {} # "%6" => [pointer register, index operand]
@@ -97,15 +144,37 @@ blocks.each_value do |instrs|
 end
 
 literal = ->(w, v) { "#{w}'h#{(v & ((1 << w) - 1)).to_s(16)}" }
+stage = {}      # value of a pipelined loop => the stage that has it
+reading = [nil] # the stage whose logic is being printed, nil outside a pipeline
+delayed = Hash.new(0) # value => the last stage that reads a delayed copy of it
+named = lambda do |o|
+  name = values[o][0]
+  at = reading[0]
+  next name unless at && stage.key?(o) && stage[o] < at
+  delayed[o] = [delayed[o], at].max
+  "p_#{o.delete_prefix('%')}_#{at}"
+end
+at_stage = lambda do |n, &block|
+  before = reading[0]
+  reading[0] = n
+  begin
+    block.call
+  ensure
+    reading[0] = before
+  end
+end
+
 operand = lambda do |o|
   return literal.call(int_type.call(o[1])[0], o[2] == "true" ? 1 : o[2] == "false" ? 0 : Integer(o[2])) if o.is_a?(Array) && o[0] == "const"
-  (values[o] or refuse("operand #{o.inspect}"))[0]
+  values[o] or refuse("operand #{o.inspect}")
+  named.call(o)
 end
 width_of = ->(o) { o.is_a?(Array) ? int_type.call(o[1])[0] : values.fetch(o)[1] }
 # The value of operand o at w bits, extended by its own signedness.
 resize = lambda do |o, w|
   return literal.call(w, o[2] == "true" ? 1 : Integer(o[2])) if o.is_a?(Array) && o[0] == "const" && o[2] != "false"
-  name, from, signed = values[o] || [operand.call(o), width_of.call(o), false]
+name, from, signed = values[o] || [nil, width_of.call(o), false]
+name = operand.call(o)
   if from == w then name
   elsif from > w then "#{name}[#{w - 1}:0]"
   elsif signed then "{#{name}[#{from - 1}] repeat #{w - from}, #{name}}"
@@ -134,39 +203,120 @@ end
 blocks.each_value do |instrs|
   instrs.each do |i|
     next unless i[0] == "let"
-    reg, type, rv = i[1], i[2], i[3]
-    op = rv[0]
-    next if op == "index"
-    if op == "load"
+    reg, rv = i[1], i[3]
+    next if rv[0] == "index"
+    if rv[0] == "load" && !rv.is_a?(String)
       base, = pointer_of.call(rv[2])
       refuse "load from something other than a pointer parameter" unless base
       loads[reg] = base
-      next
+    else
+      defs[reg] = if rv.is_a?(String) || rv[0] == "const" then [rv]
+                  elsif rv[0] == "select" then rv.drop(1)
+                  elsif %w[iconv not wneg].include?(rv[0]) then [rv[2]]
+                  else rv.drop(2)
+                  end
     end
+  end
+end
+
+# A pipeline: an innermost loop whose body is one path, with each memory accessed at most once an iteration, so that no
+# order between iterations has to be kept. A new iteration starts each cycle. Values live in the stage that has them:
+# a load's data one stage after its address, a phi in the stage that computes its next value.
+owner = {}
+pipelines = {} # header => {body:, exit:, instrs:, stages:, accesses:, cond:, negate:}
+pred_count = Hash.new(0)
+blocks.each_key { |l| successors.call(l).each { |to| pred_count[to] += 1 } }
+blocks.each do |head, instrs|
+  break if opts["no-pipeline"]
+  term = instrs.last
+  next unless term[0] == "condbr"
+  chain = nil
+  exit_to = nil
+  negate = false
+  [[term[2], term[3], false], [term[3], term[2], true]].each do |first_block, other, neg|
+    path = []
+    l = first_block
+    while l != head && !path.include?(l) && pred_count[l] == 1 && blocks[l].last[0] == "br" && blocks[l].none? { |i| i[0] == "phi" }
+      path << l
+      l = blocks[l].last[1]
+    end
+    chain, exit_to, negate = path, other, neg if l == head && !path.empty?
+  end
+  next unless chain
+  header = instrs[0...-1]
+  body = chain.flat_map { |l| blocks[l][0...-1] }
+  next if header.any? { |i| i[0] == "store" || (i[0] == "let" && loads.key?(i[1])) }
+  all = (header + body).reject { |i| %w[loc likely unlikely].include?(i[0]) }
+  accesses = all.filter_map do |i|
+    addr = i[0] == "store" ? i[2] : (loads.key?(i[1]) && i[0] == "let" ? i[3][2] : nil)
+    next unless addr
+    base, idx = pointer_of.call(addr)
+    { instr: i, base: base, idx: idx, data: (i[3] if i[0] == "store") }
+  end
+  next if accesses.any? { |x| x[:base].nil? } || accesses.map { |x| x[:base] }.uniq.size != accesses.size
+  local = {}
+  all.each { |i| local[i[1]] = 0 if i[0] == "phi" || (i[0] == "let" && !addresses.key?(i[1])) }
+  of = ->(o) { local.fetch(o, 0) }
+  settled = (0..8).any? do
+    before = local.dup
+    all.each do |i|
+      case i[0]
+      when "phi" then local[i[1]] = of.call(i.drop(3).find { |x| x[0] == chain.last }[1])
+      when "let"
+        next if addresses.key?(i[1])
+        local[i[1]] = if loads.key?(i[1]) then of.call(pointer_of.call(i[3][2])[1]) + 1
+                      else defs[i[1]].map { |o| of.call(o) }.max || 0
+                      end
+      end
+    end
+    before == local
+  end
+  next unless settled && of.call(term[1]) == 0 # a recurrence through memory, or a condition that waits for data
+  # Only the header's phis hold their last value once the pipeline has drained.
+  inside = local.keys - header.filter_map { |i| i[1] if i[0] == "phi" }
+  outside = blocks.reject { |l, _| l == head || chain.include?(l) }.values.flatten
+  next unless (inside & outside).empty?
+  accesses.each do |x|
+    x[:stage] = [of.call(x[:idx]), x[:data] ? of.call(x[:data]) : 0].max
+  end
+  stages = (local.values + accesses.map { |x| x[:stage] }).max.to_i + 1
+  stage.merge!(local)
+  local.each_key { |o| owner[o] = head }
+  pipelines[head] = { last: chain.last, exit: exit_to, phis: header.select { |i| i[0] == "phi" }, stages: stages,
+                      accesses: accesses, cond: term[1], negate: negate, id: pipelines.size }
+end
+
+blocks.each_value do |instrs|
+  instrs.each do |i|
+    next unless i[0] == "let"
+    reg, type, rv = i[1], i[2], i[3]
+    op = rv[0]
+    next if op == "index" || loads.key?(reg)
+    reading[0] = stage[reg]
     if rv.is_a?(String) || op == "const" # a copy: what `&&` and `?:` leave behind
-      defs[reg] = [rv]
       expr = resize.call(rv, values[reg][1])
     elsif op == "iconv"
       src_op = rv[2]
-      defs[reg] = [src_op]
       expr = if strip.call(type) == "bool" then "#{operand.call(src_op)} != #{literal.call(width_of.call(src_op), 0)}"
              else resize.call(src_op, int_type.call(type)[0])
              end
     elsif BINARY[op]
       a, b = rv[2], rv[3]
-      defs[reg] = [a, b]
       w = width_of.call(a)
       a_text, b_text = resize.call(a, w), resize.call(b, w)
       a_text, b_text = "$signed(#{a_text})", "$signed(#{b_text})" if op.end_with?(".s")
       expr = "#{a_text} #{BINARY[op]} #{b_text}"
+    elsif op == "select"
+      w = values[reg][1]
+      expr = "if #{operand.call(rv[1])} ? #{resize.call(rv[2], w)} : #{resize.call(rv[3], w)}"
     elsif op == "not" || op == "wneg"
-      defs[reg] = [rv[2]]
       value = resize.call(rv[2], values[reg][1])
       expr = op == "not" ? "~#{value}" : "#{literal.call(values[reg][1], 0)} - #{value}"
     else
       refuse "operation #{op}"
     end
     assigns << "assign #{values[reg][0]} = #{expr};"
+    reading[0] = nil
   end
 end
 
@@ -216,7 +366,7 @@ walk = lambda do |block, k, busy, fresh, seen, branches|
   # The edge to `to`: phi assignments end the cycle, otherwise it goes on into `to`.
   edge = lambda do |to, at, depth_now|
     copies = phi_copies.call(block, to)
-    if copies.empty? && !seen.include?(to)
+    if copies.empty? && !seen.include?(to) && !pipelines.key?(to)
       next walk.call(to, 0, busy, fresh, seen + [to], depth_now)
     end
     return_to = "st = @#{state_of.call([to, 0, fresh])};"
@@ -260,6 +410,44 @@ walk = lambda do |block, k, busy, fresh, seen, branches|
   end
 end
 
+# The one state of a pipelined loop. Stage 0 issues while the loop condition holds, stage s while vld_s; the loop is left
+# once the condition has failed and the last iteration is through.
+pipeline_state = lambda do |head|
+  pl = pipelines[head]
+  vld = ->(s) { "vld_#{pl[:id]}_#{s}" }
+  cond = at_stage.call(0) { operand.call(pl[:cond]) }
+  cond = "!#{cond}" if pl[:negate]
+  active = ->(s) { s == 0 ? cond : vld.call(s) }
+  comb = []
+  ff = []
+  errors = []
+  (1...pl[:stages]).each { |s| ff << "#{vld.call(s)} = #{active.call(s - 1)};" }
+  pl[:accesses].each do |x|
+    at_stage.call(x[:stage]) do
+      port, (ew, _) = pointers[x[:base]]
+      index = resize.call(x[:idx], 32)
+      lines = ["o_#{port}_addr = #{resize.call(x[:idx], abits)};"]
+      if x[:data]
+        lines += ["o_#{port}_wdata = #{resize.call(x[:data], ew)};", "o_#{port}_we = #{index} <: 32'd#{depth};"]
+      end
+      comb.push("if #{active.call(x[:stage])} {", *lines, "}")
+      errors.push("if #{active.call(x[:stage])} && #{index} >= 32'd#{depth} {", "o_error = 1;", "st = 0;", "}")
+    end
+  end
+  pl[:phis].each do |phi|
+    s = stage[phi[1]]
+    next_value = phi.drop(3).find { |x| x[0] == pl[:last] }[1]
+    next if next_value == phi[1]
+    at_stage.call(s) do
+      ff.push("if #{active.call(s)} {", "#{values[phi[1]][0]} = #{resize.call(next_value, values[phi[1]][1])};", "}")
+    end
+  end
+  drained = ["!(#{cond})", *(1...pl[:stages]).map { |s| "!#{vld.call(s)}" }].join(" && ")
+  out = phi_copies.call(head, pl[:exit]).map { |dst, v| "#{values[dst][0]} = #{resize.call(v, values[dst][1])};" }
+  ff.push("if #{drained} {", *out, "st = @#{state_of.call([pl[:exit], 0, []])};", "}")
+  [comb, ff + errors]
+end
+
 first = blocks.keys.first
 state_of.call([first, 0, []])
 states = [] # state n + 1 is states[n]: {ff:, comb:}; state 0 is idle
@@ -268,7 +456,13 @@ until queue.empty?
   block, k, pending = queue.shift
   number = numbers.fetch([block, k, pending])
   pending.each { |reg| arriving[reg] << number }
-  comb, ff = walk.call(block, k, [], [], [block], 0)
+  comb, ff =
+    if !pipelines.key?(block) then walk.call(block, k, [], [], [block], 0)
+    elsif !pending.empty? then [[], ["st = @#{state_of.call([block, 0, []])};"]]
+    else
+      pipelines[block][:accesses].each { |x| arriving[x[:instr][1]] << number unless x[:data] }
+      pipeline_state.call(block)
+    end
   captures = pending.map { |reg| "r_#{reg.delete_prefix('%')} = i_#{pointers[loads[reg]][0]}_rdata;" }
   states << { comb: comb, ff: captures + ff }
   refuse "more than 1000 states" if states.size > 1000
@@ -280,6 +474,24 @@ loads.each do |reg, base|
   name, register = values[reg][0], "r_#{reg.delete_prefix('%')}"
   here = arriving.fetch(reg, []).map { |n| "st == #{sbits}'d#{n}" }.join(" || ")
   assigns << "assign #{name} = if #{here.empty? ? '1\'b0' : here} ? i_#{pointers[base][0]}_rdata : #{register};"
+end
+
+shifts = Hash.new { |h, k| h[k] = [] } # pipeline header => the assignments of its delayed copies
+delayed.each do |o, last|
+  head = owner.fetch(o)
+  from = values[o][0]
+  ((stage[o] + 1)..last).each do |s|
+    to = "p_#{o.delete_prefix('%')}_#{s}"
+    registers << [to, values[o][1]]
+    shifts[head] << "#{to} = #{from};"
+    from = to
+  end
+end
+valids = pipelines.values.flat_map { |pl| (1...pl[:stages]).map { |s| "vld_#{pl[:id]}_#{s}" } }
+valids.each { |v| registers << [v, 1] }
+shifts.each do |head, lines|
+  n = numbers.fetch([head, 0, []])
+  states[n - 1][:ff] = lines + states[n - 1][:ff]
 end
 
 name = opts["module"] || opts["top"]
@@ -308,7 +520,7 @@ out << "            st = 0;\n            o_done = 0;\n            o_error = 0;\n
 out << "            o_result = 0;\n" if ret_width > 0
 registers.each { |n, _| out << "            #{n} = 0;\n" }
 out << "        } else {\n            case st {\n"
-out << "            #{sbits}'d0: {\n if i_start {\n o_done = 0;\n o_error = 0;\n st = #{sbits}'d1;\n }\n }\n"
+out << "            #{sbits}'d0: {\n if i_start {\n o_done = 0;\n o_error = 0;\n #{valids.map { |v| "#{v} = 0;" }.join("\n ")}\n st = #{sbits}'d1;\n }\n }\n"
 states.each_with_index { |s, n| out << "            #{sbits}'d#{n + 1}: {\n #{s[:ff].join("\n ")}\n }\n" }
 out << "            default: {\n st = 0;\n }\n            }\n        }\n    }\n}\n"
 puts out
