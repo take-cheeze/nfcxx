@@ -66,21 +66,32 @@ Yosys maps `dot`'s 32-bit multiply of two sign-extended `int16_t` to one 18-bit 
 
 ## ONNX input
 
-`scripts/onnx-veryl.rb MODEL.onnx OUTDIR` takes a model of one int8 `QLinearMatMul` with an optional `Relu`, writes it
-as a C++ kernel and lowers that as above. Anything else is refused. It does not go through `lib/uop`.
+`scripts/onnx-veryl.rb MODEL.onnx OUTDIR` takes a chain of int8 `QLinearMatMul`, each with an optional `Relu`, writes it
+as one C++ function with a loop nest for each layer, and lowers that as above into one state machine. Anything else is
+refused. It does not go through `lib/uop`.
 
 The float32 requantization has no hardware multiplier. Its result only rises with the sum, so the generator finds, by
 float32 arithmetic, the smallest sum for each of the 256 outputs, and the kernel searches that table (the RAM port `t`)
 in 8 steps. An exact integer multiply and shift is not the same: at a scale of 0.02 * 0.01 / 0.5 the sum -318750 gives
 -127 exactly and -128 in float32, which is what onnxruntime returns.
 
-The ports are RAMs: `x` (M*K int8), `w` (K*N int8), `t` (256 int32) and `y` (M*N int8). `w` and `t` are not built into
-the hardware; whoever drives the module loads them.
+The ports are RAMs: `x` (the input, int8), `y` (the output), and for layer i `w<i>` (int8 weights), `t<i>` (256 int32)
+and, between two layers, `h<i>` (int8). The weights and tables are not built into the hardware; whoever drives the
+module loads them.
 
-`tests/veryl/onnx/run.sh` compares four models over 100 random inputs each with onnxruntime (it needs the `onnx`,
-`onnxruntime` and `numpy` Python packages; `PYTHON=` names the interpreter). A 1x64x16 layer takes 1364 cycles, about
-85 an output, of which the search is about 16. With `t`, `w` and `x` in the harness's RAMs it places and routes at
-121 MHz, with 1 multiplier.
+`tests/veryl/onnx/run.sh` compares models of one to three layers with onnxruntime (it needs the `onnx`, `onnxruntime`
+and `numpy` Python packages; `PYTHON=` names the interpreter):
+
+| layers | cycles |
+| --- | --- |
+| 64 to 16 | 1364 |
+| 64 to 32 to 10 | 3257 |
+| 784 to 32 to 10 | 26297 |
+
+The last has the sizes of a digit classifier but random weights. With every RAM in block RAM (and a harness that only
+loads them) it takes 17 of the Tang Nano 20K's 46 block RAMs, 3 multipliers and about 2100 LUT4, and places and routes
+at 112 MHz, so 26297 cycles would be about 1 ms at the board's 27 MHz. The tool also reports hold-time violations; the
+ten worst, which are all it lists, start at the harness's load register. It has not run on a board.
 
 ## Aliasing
 
