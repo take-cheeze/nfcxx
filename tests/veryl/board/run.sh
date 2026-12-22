@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The kernels of tests/veryl/hls and one ONNX layer in the top level of scripts/veryl-board.rb, compared with the host.
+# The kernels of tests/veryl/hls and two ONNX models in the top level of scripts/veryl-board.rb, compared with the host.
 #   tests/veryl/board/run.sh                       in Verilator, down to the UART pins
 #   TTY=/dev/ttyUSB1 tests/veryl/board/run.sh      on a Tang Nano 20K: builds the bitstreams and loads each into SRAM
 #                                                  with $LOADER (default openFPGALoader); the flash is not written
+# KERNELS="dot mlp4" runs only those. The mlp models do not reach 81 MHz; 72 is enough.
 # MHZ=N clocks it from the PLL instead of the 27 MHz oscillator (a whole number, for the simulation's sake).
 # Skips what it has no tools for: scripts/setup-pathb.sh and setup-veryl.rb must have run; the ONNX layer needs $PYTHON
 # (default python3) with onnx, onnxruntime and numpy. TRIALS= sets the trials of a kernel (10 simulated, 200 on the board).
@@ -22,18 +23,27 @@ command -v "$tool" >/dev/null || { echo "skip: no $tool"; exit 0; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 names=(dot clip mix fir matmul pipe trap)
-if "$python" -c 'import numpy, onnx, onnxruntime' 2>/dev/null; then names+=(onnx); else echo "skip: onnx ($python lacks a package)"; fi
+if "$python" -c 'import numpy, onnx, onnxruntime' 2>/dev/null; then names+=(onnx onnx8 mlp mlp4); else echo "skip: onnx ($python lacks a package)"; fi
+if [ -n "${KERNELS:-}" ]; then read -ra names <<<"$KERNELS"; fi
 
 # Everything up to the program that talks to the board: $tmp/NAME/test, and the bitstream or the simulation in it.
 build() {
-  local k=$1 number=$2 d=$tmp/$1 source=$here/kernels.cpp
+  local k=$1 d=$tmp/$1 source=$here/kernels.cpp
+  local -a all=(dot clip mix fir matmul pipe trap)
+  local number=0 # in kernels.cpp
+  while [ $number -lt ${#all[@]} ] && [ "${all[number]}" != "$k" ]; do number=$((number + 1)); done
   local -a flags=(-O2 -std=c++20 "-I$here" "-I$d" "-DKERNEL=$number")
   mkdir -p "$d"
-  if [ "$k" = onnx ]; then
+  if [[ $k == onnx* || $k == mlp* ]]; then # NAME8: 8 products a cycle
+    local lanes=${k//[a-z]/}
+    local model="1 64 0.02 0 16,0.01,0,0.5,0,relu"
+    # the sizes of a digit classifier, random weights
+    if [[ $k == mlp* ]]; then model="1 784 0.02 0 32,0.01,0,1.5,0,relu 10,0.01,0,0.5,0,none"; fi
+    # shellcheck disable=SC2086
     source=$here/onnx.cpp
-    "$python" "$root/tests/veryl/onnx/make_model.py" "$d" 1 64 16 0.02 0 0.01 0 0.5 0 relu
-    ruby "$root/scripts/onnx-veryl.rb" "$d/model.onnx" "$d"
-    mv "$d/layer.veryl" "$d/kernel.veryl"
+    "$python" "$root/tests/veryl/onnx/make_model.py" "$d" 100 $model
+    ruby "$root/scripts/onnx-veryl.rb" "--lanes=${lanes:-1}" "$d/model.onnx" "$d"
+    mv "$d/model.veryl" "$d/kernel.veryl"
   else
     local top=$k depth=64
     if [ "$k" = trap ]; then top=dot depth=32; fi
@@ -57,12 +67,12 @@ run() {
   if [ -n "$tty" ]; then
     "$loader" -b tangnano20k "$d/board/board_Top.fs" >"$d/load.log" 2>&1 || { cat "$d/load.log"; echo "FAIL: loading $1"; return 1; }
   fi
-  if [ "$1" = onnx ]; then "$d/test" "$d" "$trials" $tty; else "$d/test" "$trials" $tty; fi
+  if [[ $1 == onnx* || $1 == mlp* ]]; then "$d/test" "$d" "$trials" $tty; else "$d/test" "$trials" $tty; fi
 }
 
 pids=()
 for i in "${!names[@]}"; do
-  (set -e; build "${names[i]}" "$i") >"$tmp/${names[i]}.log" 2>&1 &
+  (set -e; build "${names[i]}") >"$tmp/${names[i]}.log" 2>&1 &
   pids+=($!)
 done
 status=0

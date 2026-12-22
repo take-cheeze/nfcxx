@@ -7,6 +7,7 @@
 #include <iterator>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 static std::vector<uint8_t> load(const std::string &path, size_t size) {
@@ -19,6 +20,14 @@ static std::vector<uint8_t> load(const std::string &path, size_t size) {
     return bytes;
 }
 
+using Row = std::remove_reference_t<decltype(Vhls_onnx_model::i_x_rdata)>; // LANES elements
+static Row row(const uint8_t *from, int address) {
+    Row r;
+    static_assert(sizeof r == LANES);
+    std::memcpy(&r, from + address * LANES, LANES);
+    return r;
+}
+
 int main(int argc, char **argv) {
     std::string dir = argv[1];
     const size_t trials = std::atoi(argv[2]);
@@ -27,7 +36,7 @@ int main(int argc, char **argv) {
     auto w##i = load(dir + "/weights" #i ".bin", W##i);                                                        \
     int32_t t##i[256];                                                                                         \
     std::memcpy(t##i, load(dir + "/thresholds" #i ".bin", sizeof t##i).data(), sizeof t##i);                   \
-    uint8_t next_w##i = 0;                                                                                     \
+    Row next_w##i = 0;                                                                                         \
     int32_t next_t##i = 0;
     FOR_LAYERS(DECLARE_LAYER)
     Vhls_onnx_model dut;
@@ -35,23 +44,26 @@ int main(int argc, char **argv) {
     long cycles = 0;
     std::set<int> seen;
     for (size_t trial = 0; trial < trials; trial++) {
-        uint8_t y[M * N], next_x = 0, next_y = 0;
+        uint8_t y[M * N], next_y = 0;
+        Row next_x = 0;
         std::memset(y, 0x55, sizeof y);
 #define DECLARE_HIDDEN(i)                                                                                      \
-    uint8_t h##i[H##i], next_h##i = 0;                                                                         \
+    uint8_t h##i[H##i];                                                                                        \
+    Row next_h##i = 0;                                                                                         \
     std::memset(h##i, 0x55, sizeof h##i);
         FOR_HIDDEN(DECLARE_HIDDEN)
         cycles = run(dut, [&] {
-            next_x = xs[trial * M * K + dut.o_x_addr];
+            next_x = row(&xs[trial * M * K], dut.o_x_addr);
             next_y = y[dut.o_y_addr];
             if (dut.o_y_we) y[dut.o_y_addr] = dut.o_y_wdata;
 #define READ_LAYER(i)                                                                                          \
-    next_w##i = w##i[dut.o_w##i##_addr];                                                                       \
+    next_w##i = row(w##i.data(), dut.o_w##i##_addr);                                                           \
     next_t##i = t##i[dut.o_t##i##_addr];
             FOR_LAYERS(READ_LAYER)
 #define ACCESS_HIDDEN(i)                                                                                       \
-    next_h##i = h##i[dut.o_h##i##_addr];                                                                       \
-    if (dut.o_h##i##_we) h##i[dut.o_h##i##_addr] = dut.o_h##i##_wdata;
+    next_h##i = row(h##i, dut.o_h##i##_addr);                                                                  \
+    for (int l = 0; l < LANES; l++)                                                                            \
+        if (dut.o_h##i##_we >> l & 1) h##i[dut.o_h##i##_addr * LANES + l] = dut.o_h##i##_wdata >> 8 * l;
             FOR_HIDDEN(ACCESS_HIDDEN)
             return [&] {
                 dut.i_x_rdata = next_x;
@@ -73,6 +85,6 @@ int main(int argc, char **argv) {
             seen.insert(y[i]);
         }
     }
-    std::printf("ok: %zu trials of %d layer(s), %dx%d to %dx%d, equal onnxruntime, %ld cycles each, %zu distinct outputs\n",
-                trials, LAYERS, M, K, M, N, cycles, seen.size());
+    std::printf("ok: %zu trials of %d layer(s), %dx%d to %dx%d, %d a cycle, equal onnxruntime, %ld cycles each, %zu distinct outputs\n",
+                trials, LAYERS, M, K, M, N, LANES, cycles, seen.size());
 }

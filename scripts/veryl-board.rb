@@ -5,7 +5,7 @@
 #   scripts/veryl-board.rb [--baud=N] [--mhz=N] KERNEL.veryl OUTDIR
 # --mhz runs all of it from the PLL instead of the 27 MHz oscillator; give veryl-build.rb the same --mhz.
 #
-# Commands from the host. Elements are little endian, in the fewest bytes that hold them; COUNT is 16 bits.
+# Commands from the host. An element is what a memory port reads at once: a row of --lanes. Elements are little endian, in the fewest bytes that hold them; COUNT is 16 bits.
 #   P                    answers K
 #   W PORT COUNT data    writes COUNT elements from address 0. PORT counts the memory ports in the module's order
 #   R PORT COUNT         answers with COUNT elements from address 0
@@ -50,6 +50,7 @@ memories = ports.filter_map { |n, *| n[/\Ao_(\w+)_addr\z/, 1] }
 scalars = ports.filter_map { |n, dir, type, _| n if dir == "input" && type == "logic" && n != "i_start" } -
           memories.map { |m| "i_#{m}_rdata" }
 result = width["o_result"]
+wide = memories.find { |m| width["i_#{m}_rdata"] > 64 } and abort "veryl-board: a row of #{wide} has more than 64 bits"
 bytes = ->(w) { (w + 7) / 8 }
 
 # Bytes arrive into the top of `data`, so an element of B bytes ends up in its top 8B bits. Replies leave from the bottom.
@@ -64,22 +65,27 @@ declarations = []
 lines = []
 memories.each do |m|
   a, w = width["o_#{m}_addr"], width["i_#{m}_rdata"]
+  lanes = width["o_#{m}_we"] # a write enable for each element of the row
   index = memories.index(m)
-  declarations.push("var k_#{m}_addr: logic<#{a}>;", "var k_#{m}_we: logic;", "var k_#{m}_wdata: logic<#{w}>;", "var q_#{m}: logic<#{w}>;",
-                    "var a_#{m}: logic<#{a}>;", "var w_#{m}: logic;", "var d_#{m}: logic<#{w}>;")
+  enable = lanes > 1 ? "logic<#{lanes}>" : "logic"
+  here = "store && port == 8'd#{index}"
+  here = "{(#{here}) repeat #{lanes}}" if lanes > 1
+  declarations.push("var k_#{m}_addr: logic<#{a}>;", "var k_#{m}_we: #{enable};", "var k_#{m}_wdata: logic<#{w}>;", "var q_#{m}: logic<#{w}>;",
+                    "var a_#{m}: logic<#{a}>;", "var w_#{m}: #{enable};", "var d_#{m}: logic<#{w}>;")
   lines << <<~VERYL
     assign a_#{m} = #{wrap.call("running", "k_#{m}_addr", "addr[#{a - 1}:0]")};
-    assign w_#{m} = #{wrap.call("running", "k_#{m}_we", "store && port == 8'd#{index}")};
+    assign w_#{m} = #{wrap.call("running", "k_#{m}_we", here)};
     assign d_#{m} = #{wrap.call("running", "k_#{m}_wdata", element.call(w))};
   VERYL
   # 16 bits a RAM: nextpnr 0.11.1 reports false hold violations on one of 32 bits (YosysHQ/nextpnr#1803).
-  (0...w).step(16) do |low|
-    high = [low + 15, w - 1].min
+  bits = [16, w / lanes].min
+  (0...w).step(bits) do |low|
+    high = [low + bits - 1, w - 1].min
     ram = "ram_#{m}_#{low}"
     declarations.push("#[sv(\"ram_style=\\\"block\\\"\")]", "var #{ram}: logic<#{high - low + 1}> [#{1 << a}];")
     lines << <<~VERYL
       always_ff (#{clk}) {
-          if w_#{m} {
+          if w_#{m}#{"[#{low * lanes / w}]" if lanes > 1} {
               #{ram}[a_#{m}] = d_#{m}[#{high}:#{low}];
           } else {
               q_#{m}[#{high}:#{low}] = #{ram}[a_#{m}];

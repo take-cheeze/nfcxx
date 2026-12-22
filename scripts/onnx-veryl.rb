@@ -1,7 +1,9 @@
 #!/usr/bin/env ruby
 # ONNX to Veryl (prototype, docs/notes/veryl-hls.md): a chain of int8 QLinearMatMul, each with an optional Relu, becomes a
 # C++ kernel and, through Path B and scripts/pathb-veryl-emit.rb, one state machine. Anything else is refused (exit 3).
-#   scripts/onnx-veryl.rb MODEL.onnx OUTDIR
+#   scripts/onnx-veryl.rb [--lanes=N] MODEL.onnx OUTDIR
+# --lanes (2, 4 or 8) computes N products a cycle: the ports of x, w<i> and h<i> are N elements wide, the inputs of every
+# layer have to be a multiple of N, and weights<i>.bin has one output's weights after another instead of row-major order.
 # OUTDIR gets model.cpp, model.ir and model.veryl (module onnx_model). Its RAM ports: x (the input), y (the output), and
 # for layer i w<i> (int8 weights), t<i> (256 int32 thresholds) and h<i> (its output, but the last). Their contents for
 # w<i> and t<i> are weights<i>.bin (row-major) and thresholds<i>.bin (little-endian); dims.h has the sizes. Needs
@@ -15,8 +17,10 @@ def refuse(why)
   exit 3
 end
 
-abort "usage: onnx-veryl.rb MODEL.onnx OUTDIR" unless ARGV.size == 2
-model_path, outdir = ARGV
+lanes = 1
+args = ARGV.reject { |arg| arg =~ /\A--lanes=([1248])\z/ && (lanes = $1.to_i) }
+abort "usage: onnx-veryl.rb [--lanes=1|2|4|8] MODEL.onnx OUTDIR" unless args.size == 2 && args.none? { |a| a.start_with?("-") }
+model_path, outdir = args
 graph = UopGen::OnnxModel.load(model_path).graph
 inits = graph.initializers.is_a?(Hash) ? graph.initializers : graph.initializers.to_h { |t| [t.name, t] }
 
@@ -60,6 +64,7 @@ layers = chain.map do |matmul, relu|
   refuse "shapes do not multiply" unless w.dims.size == 2 && w.dims[0] == k
   n = w.dims[1]
   refuse "a tensor of one element" if [m * k, k * n, m * n].min < 2
+  refuse "#{lanes} lanes for a layer of #{k} inputs: not a multiple with two rows or more" if lanes > 1 && (k % lanes != 0 || k == lanes)
   x_zero, w_zero, y_zero = byte.call(xz), byte.call(wz), byte.call(yz)
   # Requantization, as onnxruntime computes it in float32: round(acc * scale) half to even, plus the zero point,
   # saturated.
@@ -85,7 +90,8 @@ end
 
 FileUtils.mkdir_p(outdir)
 layers.each_with_index do |l, i|
-  File.binwrite("#{outdir}/weights#{i}.bin", l[:weights])
+  weights = lanes == 1 ? l[:weights] : l[:weights].bytes.each_slice(l[:n]).to_a.transpose.flatten.pack("C*")
+  File.binwrite("#{outdir}/weights#{i}.bin", weights)
   File.binwrite("#{outdir}/thresholds#{i}.bin", l[:thresholds].pack("l<*"))
 end
 count = layers.size
@@ -94,6 +100,7 @@ File.write("#{outdir}/dims.h", <<~H)
   #define K #{inputs}
   #define N #{layers.last[:n]}
   #define LAYERS #{count}
+  #define LANES #{lanes}
   #define FOR_LAYERS(F) #{(0...count).map { |i| "F(#{i})" }.join(' ')}
   #define FOR_HIDDEN(F) #{(0...count - 1).map { |i| "F(#{i})" }.join(' ')}
   #{layers.each_with_index.map { |l, i| "#define W#{i} #{l[:k] * l[:n]}\n#define H#{i} #{m * l[:n]}" }.join("\n")}
@@ -107,13 +114,25 @@ params << "signed char y[]"
 loops = layers.each_with_index.map do |l, i|
   from = i == 0 ? "x" : "h#{i - 1}"
   to = i == count - 1 ? "y" : "h#{i}"
+  product = ->(a, b) { "acc += (#{from}[#{a}] - (#{l[:x_zero]})) * (w#{i}[#{b}] - (#{l[:w_zero]}));" }
+  sum = if lanes == 1
+          <<~CPP
+            for (int k = 0; k < #{l[:k]}; k++)
+                #{product.call("i * #{l[:k]} + k", "k * #{l[:n]} + j")}
+          CPP
+        else
+          <<~CPP
+            for (int k = 0; k < #{l[:k]}; k += #{lanes})
+                for (int l = 0; l < #{lanes}; l++)
+                    #{product.call("i * #{l[:k]} + k + l", "j * #{l[:k]} + k + l")}
+          CPP
+        end
   <<~CPP.gsub(/^(?=.)/, "    ")
     // Layer #{i}: #{m}x#{l[:k]} by #{l[:k]}x#{l[:n]}#{', Relu' if l[:relu]}.
     for (int i = 0; i < #{m}; i++)
         for (int j = 0; j < #{l[:n]}; j++) {
             int acc = 0;
-            for (int k = 0; k < #{l[:k]}; k++)
-                acc += (#{from}[i * #{l[:k]} + k] - (#{l[:x_zero]})) * (w#{i}[k * #{l[:n]} + j] - (#{l[:w_zero]}));
+    #{sum.chomp.gsub("\n", "\n        ").prepend("        ")}
             int u = 0; // requantize: the largest u with acc >= t[u]
             for (int step = 128; step > 0; step >>= 1)
                 if (acc >= t#{i}[u + step]) u += step;
@@ -131,10 +150,12 @@ CPP
 depth = ["x=#{m * inputs}", "y=#{m * layers.last[:n]}"]
 layers.each_with_index { |l, i| depth.push("w#{i}=#{l[:k] * l[:n]}", "t#{i}=256") }
 (0...count - 1).each { |i| depth << "h#{i}=#{m * layers[i][:n]}" }
+wide = ["x", *layers.each_index.map { |i| "w#{i}" }, *(0...count - 1).map { |i| "h#{i}" }].map { |port| "#{port}=#{lanes}" }
 ir = IO.popen([RbConfig.ruby, "#{__dir__}/pathb-dump.rb", "--ir", "#{outdir}/model.cpp"], &:read)
 abort "onnx-veryl: pathb-dump.rb failed" unless $?.success?
 File.write("#{outdir}/model.ir", ir)
 veryl = IO.popen([RbConfig.ruby, "#{__dir__}/pathb-veryl-emit.rb", "--top=onnx_model", "--depth=#{depth.join(',')}",
+                  *(["--lanes=#{wide.join(',')}", "--unroll=#{lanes}"] if lanes > 1),
                   "#{outdir}/model.ir"], &:read)
 exit $?.exitstatus unless $?.success?
 File.write("#{outdir}/model.veryl", veryl)
