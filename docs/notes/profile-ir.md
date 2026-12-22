@@ -23,6 +23,40 @@ another's, and it skips the line-table artifacts it met: a function's first inst
 it, and the code of a lambda with parameters (or of a line that opens or closes a function or lambda) the line of the first
 like it in the unit.
 
+## Bytes loaded and stored
+
+`NFCXX_PROFILE_IR_BYTES=1`, read at start-up with `NFCXX_PROFILE_IR`, adds five events to the file, per function and line:
+
+```
+NFCXX_PROFILE_IR=prog.cg NFCXX_PROFILE_IR_BYTES=1 ./prog
+callgrind_annotate prog.cg      # events: Ir Dlb Dsb Slb Ssb Du
+```
+
+| Event | Meaning |
+| --- | --- |
+| `Dlb`, `Dsb` | bytes loaded and stored, other than through `%rsp` and `%rbp` |
+| `Slb`, `Ssb` | bytes loaded and stored through `%rsp` and `%rbp`: spills, saved registers, return addresses |
+| `Du` | accesses whose size the rewriter does not know (an unknown mnemonic, a `rep` string instruction); not in the bytes |
+
+The program needs no rebuild, only a build with `--profile-ir`. The rewriter decodes each instruction's explicit memory operand
+and records bytes per segment, so the block counters give the totals and counting costs nothing more. The one addition at run
+time is for a direct call of `memcpy`, `memmove`, `mempcpy` or `memset`: its size (`%rdx`) is added to a counter of its own
+before the call.
+
+What the figures are, and are not:
+
+- They are the bytes the instructions move between registers and memory. They are **not** cache or DRAM traffic: a loop over a
+  small array touches many bytes and fetches few, and a sparse stride fetches whole lines.
+- They are what the compiled code does, not what the source says. A constant reloaded from the constant pool on every iteration
+  is a load (`saxpy` with a constant factor, inlined, loads 12 bytes an element, not 8).
+- A local array addressed directly off `%rbp` counts as stack; reached through another register, it does not.
+- Code that was not compiled with `--profile-ir` counts nothing, as for `Ir`: libc (other than the sizes of the four calls
+  above, made directly; not `memcmp`, `strcpy` or `read`) and the C++ library.
+- The bytes are self costs. The estimated inclusive costs of calls are for `Ir` only.
+
+`tests/profile-ir/bytes.c` checks sum, `saxpy`, matrix multiply, a byte fill and the bulk calls against counts worked out by
+hand, in the clone, always, cold and gated modes, and against cachegrind's accesses times their width when valgrind is installed.
+
 ## How
 
 `scripts/pathb-cc.rb --profile-ir` turns the line table on (as `-g` does) and passes QBE's assembly through
@@ -41,7 +75,7 @@ like it in the unit.
    every segment start. A segment that starts by reading the flags (`jcc`, `setcc`, `cmovcc`, `adc`, `sbb`, ...) would contradict
    that: its function is left uncounted with a warning (`tests/profile-ir/flags.s`).
 4. **Tables.** The counters (`.bss`; with tls storage, also `.tbss`), the flag that gates them, the string table, the per-line instruction counts and the
-   calls (`.rodata.nfcxx_ir`) and a descriptor (`.data`) go into the object, with an `.init_array` entry that passes the
+   calls and bytes (`.rodata.nfcxx_ir`) and a descriptor (`.data`) go into the object, with an `.init_array` entry that passes the
    descriptor to `__nfcxx_ir_register`, and a `.fini_array` entry that passes it to `__nfcxx_ir_unregister`.
 
 `lib/prof/nfcxx_ir.c` is the runtime, compiled by Path B without counters. The first registration reads `NFCXX_PROFILE_IR`

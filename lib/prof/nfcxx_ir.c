@@ -32,6 +32,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +41,7 @@
 
 enum { STORE_GLOBAL, STORE_TLS, STORE_ATOMIC };
 
-struct nfcxx_ir_desc { /* version 2, as scripts/pathb-ircount.rb writes it */
+struct nfcxx_ir_desc { /* version 3, as scripts/pathb-ircount.rb writes it (2: no mem table) */
   uint64_t version, nseg;
   uint64_t *cnt; /* the counts (tls: of the threads that have exited) */
   uint8_t *on;
@@ -53,6 +54,8 @@ struct nfcxx_ir_desc { /* version 2, as scripts/pathb-ircount.rb writes it */
   uint64_t storage;
   uint64_t *(*tls)(void); /* tls: the calling thread's counters */
   uint64_t str_len;
+  const uint32_t *mem; /* {counter, fn, file, line, load, store, stack load, stack store, unknown}: per count */
+  uint64_t nmem;
 };
 
 typedef struct Obj { /* a registered object */
@@ -72,7 +75,7 @@ typedef struct Block { /* one thread's counters of one tls object */
 struct nfcxx_ir_state {
   pthread_mutex_t lock;
   int config; /* -1: NFCXX_PROFILE_IR not read yet, 0: off, 1: on */
-  int written, any_tls, key_made;
+  int written, any_tls, key_made, bytes; /* bytes: NFCXX_PROFILE_IR_BYTES, the byte events too */
   char *out_path;
   Obj *objs;
   Block *blocks;
@@ -81,7 +84,7 @@ struct nfcxx_ir_state {
 
 void __nfcxx_ir_register(struct nfcxx_ir_desc *d);
 void __nfcxx_ir_unregister(struct nfcxx_ir_desc *d);
-__attribute__((visibility("default"))) struct nfcxx_ir_state __nfcxx_ir_state = {PTHREAD_MUTEX_INITIALIZER, -1, 0, 0, 0, NULL,
+__attribute__((visibility("default"))) struct nfcxx_ir_state __nfcxx_ir_state = {PTHREAD_MUTEX_INITIALIZER, -1, 0, 0, 0, 0, NULL,
                                                                                     NULL, NULL, 0};
 
 static struct nfcxx_ir_state *st(void) {
@@ -396,6 +399,15 @@ static void write_profile(void) {
   }
   uint64_t total = 0;
   for (size_t i = 0; i < nfns; i++) total += fns[i].self;
+  uint64_t tb[5] = {0};
+  if (s->bytes)
+    for (Obj *o = s->objs; o; o = o->next) {
+      struct nfcxx_ir_desc *d = o->d;
+      for (uint64_t i = 0; d->version >= 3 && i < d->nmem; i++) {
+        const uint32_t *c = d->mem + 9 * i;
+        for (int j = 0; j < 5; j++) tb[j] += d->cnt[c[0]] * c[4 + j];
+      }
+    }
   fprintf(f, "# callgrind format\nversion: 1\ncreator: nfcxx --profile-ir\npid: %d\ncmd:", (int)getpid());
   FILE *cl = fopen("/proc/self/cmdline", "r");
   if (cl) {
@@ -404,19 +416,24 @@ static void write_profile(void) {
     while ((ch = fgetc(cl)) != EOF) fputc(ch ? ch : ' ', f);
     fclose(cl);
   }
-  fprintf(f, "\npart: 1\n\npositions: line\nevents: Ir\nsummary: %llu\ntotals: %llu\n", (unsigned long long)total,
-          (unsigned long long)total);
+  char sum[160];
+  int sl = snprintf(sum, sizeof sum, "%llu", (unsigned long long)total);
+  for (int j = 0; s->bytes && j < 5; j++) sl += snprintf(sum + sl, sizeof sum - (size_t)sl, " %llu", (unsigned long long)tb[j]);
+  fprintf(f, "\npart: 1\n\npositions: line\nevents: Ir%s\nsummary: %s\ntotals: %s\n", s->bytes ? " Dlb Dsb Slb Ssb Du" : "",
+          sum, sum);
 
   Names obs = {0}, fls = {0}, fnn = {0}; /* the names stay allocated until exit */
   for (Obj *o = s->objs; o; o = o->next) {
     struct nfcxx_ir_desc *d = o->d;
     /* the tables are grouped by function, in the order of the assembly; every function has cost entries */
-    uint64_t ci = 0, ki = 0;
+    uint64_t ci = 0, ki = 0, mi = 0, nmem = s->bytes && d->version >= 3 ? d->nmem : 0;
     while (ci < d->ncost) {
       uint32_t fnoff = d->cost[5 * ci + 1];
       uint64_t c0 = ci, k0 = ki, self = 0;
       while (ci < d->ncost && d->cost[5 * ci + 1] == fnoff) self += d->cnt[d->cost[5 * ci]] * d->cost[5 * ci + 4], ci++;
       while (ki < d->ncall && d->call[5 * ki + 1] == fnoff) ki++;
+      uint64_t m0 = mi;
+      while (mi < nmem && d->mem[9 * mi + 1] == fnoff) mi++;
       if (!self) continue; /* never ran */
       char *own;
       const char *cur = d->str + d->cost[5 * c0 + 2];
@@ -430,6 +447,16 @@ static void write_profile(void) {
         if (!n) continue;
         if (strcmp(cur, d->str + c[2])) put_name(f, "fi", cur = d->str + c[2], &fls);
         fprintf(f, "%u %llu\n", c[3], (unsigned long long)n);
+      }
+      /* the bytes, as cost lines of their own with no Ir (callgrind adds the lines of one position) */
+      for (uint64_t k = m0; k < mi; k++) {
+        const uint32_t *c = d->mem + 9 * k;
+        uint64_t n = d->cnt[c[0]];
+        if (!n) continue;
+        if (strcmp(cur, d->str + c[2])) put_name(f, "fi", cur = d->str + c[2], &fls);
+        fprintf(f, "%u 0", c[3]);
+        for (int j = 0; j < 5; j++) fprintf(f, " %llu", (unsigned long long)(n * c[4 + j]));
+        fputc('\n', f);
       }
       for (uint64_t k = k0; k < ki; k++) {
         const uint32_t *c = d->call + 5 * k;
@@ -535,13 +562,15 @@ static void atfork_child(void) {
 /* ---- registration ---- */
 
 void __nfcxx_ir_register(struct nfcxx_ir_desc *d) {
-  if (d->version != 2) return;
+  if (d->version != 2 && d->version != 3) return;
   struct nfcxx_ir_state *s = st();
   pthread_mutex_lock(&s->lock);
   if (s->config < 0) {
     const char *p = getenv("NFCXX_PROFILE_IR");
     s->config = p && *p;
     if (s->config) {
+      const char *b = getenv("NFCXX_PROFILE_IR_BYTES");
+      s->bytes = b && *b && strcmp(b, "0");
       s->out_path = strdup(p);
       atexit(write_profile);
       pthread_atfork(NULL, NULL, atfork_child);
@@ -591,12 +620,18 @@ void __nfcxx_ir_unregister(struct nfcxx_ir_desc *d) {
         pp = &b->next;
       }
     }
-    struct nfcxx_ir_desc *c = malloc(sizeof *c);
+    struct nfcxx_ir_desc *c = calloc(1, sizeof *c);
     uint64_t *cnt = malloc(d->nseg * sizeof *cnt + 1);
     char *str = malloc(d->str_len + 1);
     uint32_t *cost = malloc(d->ncost * 5 * sizeof *cost + 1), *call = malloc(d->ncall * 5 * sizeof *call + 1);
     if (!c || !cnt || !str || !cost || !call) abort();
-    *c = *d;
+    memcpy(c, d, d->version >= 3 ? sizeof *c : offsetof(struct nfcxx_ir_desc, mem));
+    if (d->version >= 3) {
+      uint32_t *mem = malloc(d->nmem * 9 * sizeof *mem + 1);
+      if (!mem) abort();
+      memcpy(mem, d->mem, d->nmem * 9 * sizeof *mem);
+      c->mem = mem;
+    }
     memcpy(cnt, d->cnt, d->nseg * sizeof *cnt);
     memcpy(str, d->str, d->str_len);
     memcpy(cost, d->cost, d->ncost * 5 * sizeof *cost);

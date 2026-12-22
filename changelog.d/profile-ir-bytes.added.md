@@ -1,0 +1,1 @@
+- `--profile-ir` programs also report bytes loaded and stored per source line, with `NFCXX_PROFILE_IR_BYTES=1` (docs/notes/profile-ir.md).
