@@ -34,6 +34,7 @@ def read(path):
 # The bytes of every line, in both count builds' files: a table value is 16 bytes. Line 9 fills four tables (and they grow),
 # line 29's array grows too.
 BYTES = {
+    4: (0, 16), 5: (0, 16),  # `function` stores a global
     7: (65280, 129280), 8: (0, 16), 9: (0, 16), 12: (32000, 16000), 13: (16000, 16000), 16: (32000, 0), 19: (16000, 0),
     21: (32000, 0), 26: (16000, 0), 29: (32320, 32320), 32: (32000, 0), 35: (48000, 0), 37: (48, 0),
 }

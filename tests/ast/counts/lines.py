@@ -154,6 +154,7 @@ def sql(path, output):
 # times and b[k] 950 times; line 22 reads two elements for 500 values of i and one for the other 500; line 25 reads the global id.
 # Lines 5, 9 and 12 also grow arrays from 4 to 1024 places, copying 4 + 8 + ... + 512 = 1020 values (three arrays on line 5).
 INTERP = {
+    3: (0, 16),  # `function id` stores a global
     5: (3 * 16320, 3 * (16000 + 16320)),
     6: (0, 16),
     7: (0, 16),
