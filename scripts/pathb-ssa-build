@@ -709,6 +709,46 @@ def assemble(il)
   [asm, nil]
 end
 
+# The functions as the emitter takes them: the optimized ones (what reading PathbEgraph.optimize_forms's text gives), or with
+# --no-opt a copy of the converted ones.
+def optimize_ssa_function(form)
+  out, = PathbEgraph.optimize_fn(PathbEgraph.parse_fn(form))
+  if $reform_check && reform(PathbEgraph.render_form(out)) != read_forms(PathbEgraph.render(out))
+    error_exit("PathbEgraph.render_form differs from render: #{sx(form[1])}")
+  end
+  reform(PathbEgraph.render_form(out))
+end
+
+def optimize_ssa_functions(forms)
+  forms.flat_map { |form| optimize_ssa_function(form) }
+end
+
+# The text of an (asm-decl HEX) form: its hex digits as bytes, one line (a line ends with a newline for the assembler).
+def text_of_asm_decl(f)
+  text = [f[1].to_s].pack("H*")
+  text.end_with?("\n") ? text : text + "\n"
+end
+
+# NFCXX_SSA_CHUNK_MB=N: QBE runs on chunks of about N MB of functions (pathb-ssa-split.rb), not on the whole module at once.
+def assemble_split(il, file)
+  mb = ENV["NFCXX_SSA_CHUNK_MB"].to_s
+  return [*assemble(il), il] if mb.empty? || mb.to_f <= 0
+  # the unit's tag: FNV-1a (32-bit) of the file's name, in hex (Digest is not in the native build of this script)
+  h = 0x811c9dc5
+  File.basename(file.to_s).each_byte { |b| h = ((h ^ b) * 0x01000193) & 0xffffffff }
+  tag = format("%08x", h)
+  chunks, full = PathbSsaSplit.split_module(il, (mb.to_f * 1_000_000).to_i, tag)
+  return [*assemble(il), il] if chunks.length == 1
+  asms = []
+  chunks.each_with_index do |c, ci|
+    a, err = assemble(c)
+    return [nil, "chunk #{ci}/#{chunks.length}: #{err}", full] if a.nil?
+    asms << a
+  end
+  [PathbSsaSplit.join_asm(asms), nil, full]
+end
+
+def pathb_ssa_build_main(raw_args)
 output = nil
 no_opt = false
 no_prune = false
@@ -723,7 +763,7 @@ no_pie = false
 trap_checks = false
 m16 = false
 debug_lines = false
-args = ARGV.dup
+args = raw_args.dup
 usage_exit if args.empty?
 while args.first&.start_with?("-") && args.first != "-"
   flag = args.shift
@@ -838,20 +878,6 @@ globals = ssa_forms.select { |f| head(f) == "abi-type" } + globals
 # The string literals: top-level data forms, which the SSA text does not carry.
 globals += ir_forms.select { |f| head(f) == "data" }
 phase_lap("globals check")
-# The functions as the emitter takes them: the optimized ones (what reading PathbEgraph.optimize_forms's text gives), or with
-# --no-opt a copy of the converted ones.
-def optimize_ssa_function(form)
-  out, = PathbEgraph.optimize_fn(PathbEgraph.parse_fn(form))
-  if $reform_check && reform(PathbEgraph.render_form(out)) != read_forms(PathbEgraph.render(out))
-    error_exit("PathbEgraph.render_form differs from render: #{sx(form[1])}")
-  end
-  reform(PathbEgraph.render_form(out))
-end
-
-def optimize_ssa_functions(forms)
-  forms.flat_map { |form| optimize_ssa_function(form) }
-end
-
 functions = ssa_forms.select { |f| head(f) == "ssa-function" }
 # csky: mrbbc's dispatchers as tables (scripts/pathb-csky-dispatch.rb), in place of their functions
 dispatch = {}
@@ -926,12 +952,6 @@ end
 
 # File-scope asm (the IR's (asm-decl HEX) forms, from be/nfcxx_ir.c): its text goes into the object as it is, as a
 # pathb-text marker. A .cu's device image is defined this way (pathb-ptx-emit --embed), as the qbe route does.
-# The text of an (asm-decl HEX) form: its hex digits as bytes, one line (a line ends with a newline for the assembler).
-def text_of_asm_decl(f)
-  text = [f[1].to_s].pack("H*")
-  text.end_with?("\n") ? text : text + "\n"
-end
-
 asm_decl_markers = ir_forms.select { |f| head(f) == "asm-decl" }.map do |f|
   "# pathb-text #{[text_of_asm_decl(f)].pack("m0")}"
 end
@@ -942,13 +962,13 @@ il = ([data_text] + bodies + dispatch.values.map(&:last) + Qbe.ubfile_data(ctx[:
 x87_asm = x87_thunks_asm(x87_forms, il)
 if $ilp32 && (!x87_asm.empty? || il.include?("$__nfcxx_x87") || il.include?("__nfcxx_ldr_"))
   warn "pathb-ssa-build: refused: #{File.basename(file)}: long double is not supported on the 32-bit targets"
-  exit EXIT_PARTIAL
+  return EXIT_PARTIAL
 end
 thunk_refs = il.scan(/\$(__nfcxx_x87\w*)\(/).flatten.uniq
 missing = thunk_refs.reject { |s| x87_asm.include?("#{s}:") }
 unless missing.empty?
   warn "pathb-ssa-build: refused: #{File.basename(file)}: calls an x87 thunk with no form in the module: #{missing.first}"
-  exit EXIT_PARTIAL
+  return EXIT_PARTIAL
 end
 # The thunks are x86-64 assembly (the x86 forms) or AArch64 Linux assembly (the forms with a class string, see
 # scripts/pathb-a64-thunks.rb). The x86 text is refused on any other target, as before; an AArch64 form on a target that is
@@ -956,7 +976,7 @@ end
 x86_asm = x87_thunks_asm(x87_forms.reject { |f| x87_a64_form?(f) }, il)
 unless x86_asm.empty? || x87_target_x86_64?
   warn "pathb-ssa-build: refused: #{File.basename(file)}: long double ABI thunks (x87) are x86-64 assembly; target is #{x87_target_name}"
-  exit EXIT_PARTIAL
+  return EXIT_PARTIAL
 end
 phase_lap("IL markers")
 File.write($il_path, il) if $il_path
@@ -964,25 +984,7 @@ phase_lap("IL write")
 if $il_only
   phase_report
   skipped.each { |name, why| warn "pathb-ssa-build: not emitted: #{name}: #{why}" }
-  exit(skipped.empty? ? EXIT_OK : EXIT_PARTIAL)
-end
-# NFCXX_SSA_CHUNK_MB=N: QBE runs on chunks of about N MB of functions (pathb-ssa-split.rb), not on the whole module at once.
-def assemble_split(il, file)
-  mb = ENV["NFCXX_SSA_CHUNK_MB"].to_s
-  return [*assemble(il), il] if mb.empty? || mb.to_f <= 0
-  # the unit's tag: FNV-1a (32-bit) of the file's name, in hex (Digest is not in the native build of this script)
-  h = 0x811c9dc5
-  File.basename(file.to_s).each_byte { |b| h = ((h ^ b) * 0x01000193) & 0xffffffff }
-  tag = format("%08x", h)
-  chunks, full = PathbSsaSplit.split_module(il, (mb.to_f * 1_000_000).to_i, tag)
-  return [*assemble(il), il] if chunks.length == 1
-  asms = []
-  chunks.each_with_index do |c, ci|
-    a, err = assemble(c)
-    return [nil, "chunk #{ci}/#{chunks.length}: #{err}", full] if a.nil?
-    asms << a
-  end
-  [PathbSsaSplit.join_asm(asms), nil, full]
+  return(skipped.empty? ? EXIT_OK : EXIT_PARTIAL)
 end
 asm, qbe_err, il = assemble_split(il, file)
 phase_lap("QBE (process)")
@@ -991,11 +993,11 @@ error_exit("QBE failed: #{qbe_err.lines.first&.strip}") if asm.nil?
 # scripts/qbe-cc does. The inline asm thunks and the long double helpers appended below are the program's own, as with gcc.
 if no_fp && (hit = asm.lines.grep(/%[xyz]mm\d|%st\b|%st\(|^\s+f[a-z]+\s/).first)
   warn "pathb-ssa-build: refused: #{File.basename(file)}: the code QBE generated uses SSE or x87, which -mno-sse forbids: #{hit.strip}"
-  exit EXIT_NOFP
+  return EXIT_NOFP
 end
 if (why = apple_refusal(il, qbe_target))
   warn "pathb-ssa-build: refused: #{File.basename(file)}: #{why}"
-  exit EXIT_PARTIAL
+  return EXIT_PARTIAL
 end
 asm += marker_asm(il, qbe_target, asm)
 asm += x87_asm
@@ -1016,4 +1018,7 @@ end
 phase_lap("asm markers and write")
 phase_report
 skipped.each { |name, why| warn "pathb-ssa-build: not emitted: #{name}: #{why}" }
-exit(skipped.empty? ? EXIT_OK : EXIT_PARTIAL)
+skipped.empty? ? EXIT_OK : EXIT_PARTIAL
+end
+
+exit(pathb_ssa_build_main(ARGV)) unless $pathb_ssa_build_preload_only

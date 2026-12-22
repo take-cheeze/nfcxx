@@ -68,6 +68,13 @@ def with_server(root, server, src, std, flags, dir)
   send_result.close
   begin
     pipes = { 8 => send_request, 9 => results }
+    backend_client, backend_worker = UNIXSocket.pair
+    backend_client.nonblock = backend_worker.nonblock = false
+    backend_pid = spawn(env, "ruby", "--disable-gems", "scripts/mrustc-backend-session.rb",
+                        chdir: root, in: backend_worker, out: backend_worker)
+    backend_worker.close
+    pipes[7] = backend_client
+    env["NFCXX_MRUSTC_BACKEND_SESSION"] = "1"
     unless ENV["NFCXX_CACHE"].to_s.empty?
       client, worker = UNIXSocket.pair
       client.nonblock = worker.nonblock = false
@@ -81,6 +88,8 @@ def with_server(root, server, src, std, flags, dir)
   ensure
     client&.close
     Process.wait(cache_pid) if cache_pid
+    backend_client&.close
+    Process.wait(backend_pid) if backend_pid
     send_request.close
     results.close
     _, status = Process.wait2(pid)
@@ -89,7 +98,7 @@ def with_server(root, server, src, std, flags, dir)
 end
 
 $stdout.sync = true
-tools = [compiler, server, "#{root}/scripts/mrustc-cache.rb"]
+tools = [compiler, server, "#{root}/scripts/mrustc-cache.rb", "#{root}/scripts/mrustc-backend-session.rb"]
 toolchain = tools.map { |path| stamp(path) }
 inputs = snapshot(std)
 Dir.mktmpdir do |dir|

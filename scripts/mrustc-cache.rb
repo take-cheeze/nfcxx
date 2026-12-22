@@ -109,8 +109,96 @@ ensure
   FileUtils.rm_rf(staging) if staging && File.directory?(staging)
 end
 
+def link_key(hash, tmp, link_ld, link_cc)
+  return if hash.to_s.empty? || link_cc.to_s.empty? || !File.file?(link_cc)
+
+  crates_file = File.join(tmp, "crates")
+  return unless File.file?(crates_file)
+
+  crates = File.read(crates_file).lines.map(&:strip).reject(&:empty?)
+  return if crates.empty?
+
+  stamps = crates.map do |crate|
+    return unless File.file?(crate)
+
+    st = File.stat(crate)
+    [crate, st.dev, st.ino, st.size, st.ctime.to_r]
+  end
+  cc_st = File.stat(link_cc)
+  cc_stamp = [link_cc, cc_st.dev, cc_st.ino, cc_st.size, cc_st.ctime.to_r]
+  SHA256.hexdigest(Marshal.dump([hash, link_ld.to_s, cc_stamp, stamps]))
+end
+
+def link_lookup(cache, hash, tmp, link_out, link_ld, link_cc)
+  return false if link_out.to_s.empty? || link_cc.to_s.empty?
+
+  lk = link_key(hash, tmp, link_ld, link_cc)
+  return false unless lk
+
+  entry = File.join(cache, "mrustc", "linked", lk)
+  return false unless File.size?(entry)
+
+  require "fileutils"
+  require "tmpdir"
+  dir = File.dirname(link_out)
+  FileUtils.mkdir_p(dir)
+  mode = File.stat(entry).mode & 0o777
+  tmp_out = nil
+  File.open(entry, "rb") do |src|
+    Dir::Tmpname.create([File.basename(link_out), ".tmp"], dir) do |path|
+      tmp_out = path
+      File.open(tmp_out, "wb", mode) { |dst| IO.copy_stream(src, dst) }
+    end
+  end
+  File.chmod(mode, tmp_out)
+  File.rename(tmp_out, link_out)
+  true
+rescue SystemCallError
+  FileUtils.rm_f(tmp_out) if tmp_out
+  false
+end
+
+def link_store(cache, hash, tmp, link_out, link_ld, link_cc)
+  return if link_out.to_s.empty? || link_cc.to_s.empty? || !File.file?(link_out)
+
+  lk = link_key(hash, tmp, link_ld, link_cc)
+  return unless lk
+
+  entry = File.join(cache, "mrustc", "linked", lk)
+  return if File.size?(entry)
+
+  require "fileutils"
+  require "tmpdir"
+  parent = File.dirname(entry)
+  FileUtils.mkdir_p(parent)
+  mode = File.stat(link_out).mode & 0o777
+  tmp_entry = nil
+  File.open(link_out, "rb") do |src|
+    Dir::Tmpname.create([".link-", ".tmp"], parent) do |path|
+      tmp_entry = path
+      File.open(tmp_entry, "wb", mode) { |dst| IO.copy_stream(src, dst) }
+    end
+  end
+  File.chmod(mode, tmp_entry)
+  File.rename(tmp_entry, entry)
+rescue Errno::ENOTEMPTY, Errno::EEXIST
+  # Another compiler published the same immutable entry.
+ensure
+  FileUtils.rm_f(tmp_entry) if tmp_entry && File.exist?(tmp_entry)
+end
+
 def request(action, cache, tmp, src = nil, compiler = nil, std = nil, assembler = nil, *args)
   return probe(cache, tmp) ? "hit" : "miss" if action == "probe"
+
+  if action == "link-store"
+    hash = if compiler.nil? && std.nil? && assembler.nil? && args.empty?
+             src
+           else
+             key(tmp, src, compiler, std, assembler, args)
+           end
+    link_store(cache, hash, tmp, @link_out, @link_ld, @link_cc) if hash && hash != "frontend"
+    return nil
+  end
 
   hash = key(tmp, src, compiler, std, assembler, args)
   return hash if !hash || hash == "frontend"
@@ -126,7 +214,10 @@ def request(action, cache, tmp, src = nil, compiler = nil, std = nil, assembler 
         warn "mrustc-cache: #{e.message}"
       end
     end
-    return hit ? "hit" : hash
+    return hash unless hit
+    return "hit_linked" if link_lookup(cache, hash, tmp, @link_out, @link_ld, @link_cc)
+
+    return "hit"
   elsif action == hash
     require "fileutils"
     require "tmpdir"
@@ -135,6 +226,7 @@ def request(action, cache, tmp, src = nil, compiler = nil, std = nil, assembler 
       mir = mir_entry(cache, tmp)
       publish(mir, entry, link: true) unless File.directory?(mir)
     end
+    link_store(cache, hash, tmp, @link_out, @link_ld, @link_cc)
   end
   nil
 rescue SystemCallError => e
@@ -147,13 +239,19 @@ if ARGV == ["--session"]
   # partial linker. All other settings are inherited from the same parent.
   $stdout.sync = true
   while (count = STDIN.gets("\0", chomp: true))
-    log, assembler, linker, *args = Array.new(Integer(count) + 3) { STDIN.readline("\0", chomp: true) }
+    log, assembler, linker, link_out, link_ld, link_cc, *args = Array.new(Integer(count) + 6) { STDIN.readline("\0", chomp: true) }
     ENV["NFCXX_CACHE_LOG"] = log
     ENV["MRUSTC_AS"] = assembler.empty? ? nil : assembler
     ENV["MRUSTC_PARTIAL_LD"] = linker.empty? ? nil : linker
+    @link_out = link_out.empty? ? nil : link_out
+    @link_ld = link_ld
+    @link_cc = link_cc.empty? ? nil : link_cc
     puts request(*args).to_s
   end
 else
+  @link_out = ENV["NFCXX_LINK_OUT"].to_s.empty? ? nil : ENV["NFCXX_LINK_OUT"]
+  @link_ld = ENV["NFCXX_LD"].to_s
+  @link_cc = ENV["NFCXX_LINK_CC"].to_s.empty? ? nil : ENV["NFCXX_LINK_CC"]
   result = request(*ARGV)
   puts result if result
 end
