@@ -1,0 +1,51 @@
+name: C-SKY
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tests/csky/**"
+      - "lib/csky/**"
+      - "scripts/*csky*"
+      - "be/**"
+      - "3rd/qbe/csky/**"
+      - ".github/workflows/csky.yml"
+  pull_request:
+    paths:
+      - "tests/csky/**"
+      - "lib/csky/**"
+      - "scripts/*csky*"
+      - "be/**"
+      - "3rd/qbe/csky/**"
+      - ".github/workflows/csky.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  csky:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: ./.github/actions/toolchain
+        with:
+          packages: python3 ruby rake
+
+      - name: Download the C-SKY toolchain
+        run: |
+          mkdir -p /tmp/csky
+          gh release download v0.1.1 --repo crosstyan/Xuantie-800-gcc-elf-newlib-prebuilt \
+            --pattern "Xuantie-800-gcc-elf-newlib-x86_64.tar.xz" --dir /tmp/csky
+          tar -xf /tmp/csky/Xuantie-800-gcc-elf-newlib-x86_64.tar.xz -C /tmp/csky
+          echo "CSKY_PREFIX=/tmp/csky/Xuantie-800-gcc-elf-newlib-x86_64/bin/csky-unknown-elf-" >> "$GITHUB_ENV"
+
+      - name: Build the Path B harness
+        run: scripts/setup-pathb.sh
+
+      - name: Run the C-SKY tests
+        run: tests/csky/run.sh
