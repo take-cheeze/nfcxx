@@ -3,7 +3,8 @@
 #   tests/veryl/litex/run.sh                      over the SoC's bus in Verilator, without a CPU
 #   TTY=/dev/ttyUSB1 tests/veryl/litex/run.sh     on a Tang Nano 20K: builds LiteX's SoC for it (VexRiscv, SDRAM), loads it into
 #                                                 SRAM with $LOADER and runs firmware.cpp on its CPU. The flash is not written
-# The SoC takes about 12 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built.
+# The SoC takes about 8 minutes to place and route; SOC=DIR keeps it there and uses it if it is already built. SEED=N is
+# nextpnr's.
 # Skips unless scripts/setup-pathb.sh and setup-veryl.rb have run and $PYTHON (default python3) has litex (on the board also
 # litex-boards, litedram, the VexRiscv, picolibc and compiler-rt packages, meson, ninja and a riscv64-unknown-elf-gcc in PATH).
 set -euo pipefail
@@ -26,17 +27,19 @@ for k in matmul:64 pipe:64 dot:32; do # 32 elements are too few for dot
   name=${k%:*}
   ruby "$root/scripts/pathb-dump.rb" --ir "$here/../hls/$name.cpp" >"$tmp/$name.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top="$name" --depth="${k#*:}" "$tmp/$name.ir" >"$tmp/$name.veryl"
-  kernels+=("$tmp/$name.veryl")
+  dma=
+  if [ "$name" = matmul ]; then dma=dma:; fi # it copies by itself as well
+  kernels+=("$dma$tmp/$name.veryl")
 done
 
 if [ -z "$tty" ]; then
   # one kernel with lanes as well
   ruby "$root/scripts/pathb-dump.rb" --ir "$here/../hls/wide.cpp" >"$tmp/wide.ir"
   ruby "$root/scripts/pathb-veryl-emit.rb" --top=matvec --depth=a=64,x=8,y=8 --lanes=a=4,x=4,y=2 --unroll=4 "$tmp/wide.ir" >"$tmp/matvec.veryl"
-  (cd "$tmp" && "$python" -W ignore "$here/soc.py" sim "$tmp/soc" "${kernels[@]}" "$tmp/matvec.veryl") >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
+  (cd "$tmp" && "$python" -W ignore "$here/soc.py" sim "$tmp/soc" "${kernels[@]}" "dma:$tmp/matvec.veryl") >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
   verilator --cc --exe --build -Wno-fatal --top-module soc --Mdir "$tmp/obj" -CFLAGS "-O2 -std=c++20 -DWIDE -I$here -I$tmp/soc" \
     "$tmp/soc/gateware/soc.v" "$tmp"/soc/kernels/*/target/{matmul,pipe,dot,matvec}.sv "$here/sim.cpp" >"$tmp/log" 2>&1 || { tail -20 "$tmp/log"; exit 1; }
-  "$tmp/obj/Vsoc" "${TRIALS:-200}"
+  (cd "$tmp/soc/gateware" && "$tmp/obj/Vsoc" "${TRIALS:-200}") # where the memory's (empty) contents are
   exit
 fi
 
@@ -61,5 +64,9 @@ flock 9
 # litex_term wants a terminal. It answers the BIOS, which asks for a program once it has tested the SDRAM.
 timeout 50 script -qec "$python -m litex.tools.litex_term --kernel demo/demo.bin --exit-on END $tty" "$tmp/raw" >/dev/null < <(sleep 50) || true
 tr '\r' '\n' <"$tmp/raw" >"$tmp/log"
+if grep -aq 'Memtest KO' "$tmp/log"; then
+  echo "FAIL: this build's SDRAM does not pass the BIOS's memory test: its pins are not constrained. Build again with SEED=2"
+  exit 1
+fi
 grep -aE '^(ok|FAIL|matmul|TEST)' "$tmp/log" || tail -20 "$tmp/log"
 grep -aq '^TEST PASSED' "$tmp/log"
